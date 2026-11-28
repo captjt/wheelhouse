@@ -1,0 +1,164 @@
+#!/usr/bin/env bash
+# Agents on other hosts, end to end, on a scratch hub with stand-ins
+# (scripts/fake-rex with a Rex host, scripts/fake-hc with a Herdr machine):
+# the hosts are listed, their folders browsed, an agent started on each, the
+# hub follows them like this Mac's (a message reaches the one on the Rex
+# host, its status reaches its docket), and a hub that restarts before the
+# host answers keeps its agent. Nothing touches your Rex, your Herdr, your
+# hosts, GitHub, Linear, or ~/.config.
+#
+#   scripts/hosts-e2e.sh           # exits non-zero on the first failure
+#   KEEP=1 scripts/hosts-e2e.sh    # keep the scratch directory to look at
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/.." && pwd)
+t=$(cd "$(mktemp -d)" && pwd -P)
+port=${PORT:-7644}
+base="http://127.0.0.1:$port"
+hub=""
+stop_hub() {
+  if [ -n "$hub" ]; then
+    kill "$hub" 2>/dev/null || true
+    wait "$hub" 2>/dev/null || true
+    hub=""
+  fi
+}
+cleanup() {
+  stop_hub
+  if [ -n "${KEEP:-}" ]; then echo "kept $t"; else rm -rf "$t"; fi
+}
+trap cleanup EXIT
+
+step() { printf '\n== %s\n' "$*"; }
+ok() { printf '   ok: %s\n' "$*"; }
+fail() {
+  printf '\nFAIL: %s\n' "$*" >&2
+  printf '\nthe hub log:\n' >&2
+  tail -25 "$t/hub.log" >&2
+  exit 1
+}
+
+cargo build --release --quiet --manifest-path "$root/Cargo.toml"
+wh="$root/target/release/wh"
+
+# --- The worlds ----------------------------------------------------------------
+# This Mac: Rex's wheelhouse/planner. The Rex host "studio": a shell in its
+# "dev" session, and its own home with ~/git/app (a checkout) and ~/git/notes.
+# The Herdr machine "dgx": no terminals yet, a home with the same folders.
+mkdir -p "$t/home/code/api" "$t/studio/git/app/.git" "$t/studio/git/notes" "$t/studio/.hidden" "$t/dgx/git/app/.git" "$t/dgx/git/notes"
+at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+jq -n --arg home "$t/home" --arg api "$t/home/code/api" --arg sh "$t/studio" --arg at "$at" '{home: $home, pasted: [], keys: [], focused: [],
+  sessions: [{session_id: "session:wh", label: "wheelhouse", windows: [{window_id: "window:1", label: "planner",
+    blocks: [{block_id: "block:planner-1", label: "planner", cwd: $api, process: "claude", records: [{state: "idle", app: "claude-code", updated_at: $at}]}]}]}],
+  hosts: {studio: {home: $sh, pasted: [], keys: [], focused: [], sessions: [{session_id: "session:studio-dev", label: "dev", windows: [{window_id: "window:s1", label: "shell",
+    blocks: [{block_id: "block:studio-shell", label: "shell", cwd: $sh, process: "zsh", records: []}]}]}]}}}' >"$t/rex.json"
+jq -n --arg dgx "$t/dgx" '{terminals: [], sent: [], keys: [], focused: [], restarts: 0, n: 0, machines: [{name: "dgx", home: $dgx}]}' >"$t/hc.json"
+
+sock=$(mktemp -u /tmp/wh-hosts.XXXX).sock
+export HOME="$t/home" USER=you WH_STATE="$t/state" WH_SOCKET="$sock" WH_HTTP="127.0.0.1:$port" \
+  WH_TAILNET=off WH_NOTIFY=off WH_LINEAR_OFF=1 WH_GH=/usr/bin/false WH_TAILSCALE=/usr/bin/false \
+  WH_REX="$here/fake-rex" WH_WORLD="$t/rex.json" \
+  WH_HC="$here/fake-hc" WH_HC_WORLD="$t/hc.json" WH_HERDR_APP=/usr/bin/true \
+  WH_REVIEW_CONFIG="$t/none.lua" WH_BUILD_CONFIG="$t/none.lua" WH_BUILD_DATA="$t/build" WH_REVIEW_DATA="$t/review"
+unset CLAUDE_CONFIG_DIR CODEX_HOME REX_SESSION REX_BLOCK REX_CLIENT REX_SERVER HC_TERMINAL_ID HC_SCOPE HC_TERMINAL_SOCKET WH_SETTINGS WH_RUNTIME
+
+api() { curl -fsS -H 'x-wheelhouse: 1' -H 'content-type: application/json' "$@"; }
+code() { curl -s -o /dev/null -w '%{http_code}' -H 'x-wheelhouse: 1' -H 'content-type: application/json' "$@"; }
+start_hub() {
+  "$wh" serve >>"$t/hub.log" 2>&1 &
+  hub=$!
+  for _ in $(seq 60); do api "$base/api/state" >/dev/null 2>&1 && return 0; sleep 0.25; done
+  fail "the hub didn't start"
+}
+until_() { # what command...
+  local what=$1
+  shift
+  for _ in $(seq 60); do
+    "$@" >/dev/null 2>&1 && return 0
+    sleep 0.5
+  done
+  fail "$what"
+}
+state() { api "$base/api/state"; }
+has() { state | jq -e "$@"; }
+hosts() { api "$base/api/hosts"; }
+browse() { api "$base/api/hosts/browse?host=$1&path=$(jq -rn --arg p "$2" '$p | @uri')"; }
+set_studio() { # block jq-update-of-its-records
+  until mkdir "$t/rex.json.lock" 2>/dev/null; do sleep 0.05; done
+  jq --arg b "$1" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "(.hosts.studio.sessions[].windows[].blocks[] | select(.block_id == \$b) | .records) |= $2" "$t/rex.json" >"$t/rex.tmp" && mv "$t/rex.tmp" "$t/rex.json"
+  rmdir "$t/rex.json.lock"
+}
+
+start_hub
+
+# --- Hosts and their folders ---------------------------------------------------
+
+step "the hosts: this Mac, the Herdr machine and the Rex host"
+until_ "the Rex host isn't followed" sh -c "curl -fsS -H 'x-wheelhouse: 1' $base/api/hosts | jq -e '.[] | select(.id == \"rex:studio\") | .ready'"
+hosts | jq -e '[.[] | {id, kind, ready}] == [{id: "local", kind: "local", ready: true}, {id: "herdr:dgx", kind: "herdr", ready: true}, {id: "rex:studio", kind: "rex", ready: true}]' >/dev/null ||
+  fail "the hosts: $(hosts | jq -c '[.[] | {id, ready, note}]')"
+ok "local, herdr:dgx and rex:studio, each ready"
+
+step "each host's folders, by browsing"
+browse local "~" | jq -e '.path == "~" and ([.dirs[].name] == ["code"])' >/dev/null || fail "this Mac's home: $(browse local '~')"
+v=$(browse herdr:dgx "~/git")
+jq -e '.path == "~/git" and .parent == "~" and .dirs == [{name: "app", path: "~/git/app", repo: true}, {name: "notes", path: "~/git/notes", repo: false}]' <<<"$v" >/dev/null || fail "dgx's ~/git: $v"
+v=$(browse rex:studio "~")
+jq -e '[.dirs[].name] == ["git"]' <<<"$v" >/dev/null || fail "studio's home (no hidden folders): $v"
+v=$(browse rex:studio "~/git")
+jq -e '[.dirs[].name] == ["app", "notes"] and .path == "~/git"' <<<"$v" >/dev/null || fail "studio's ~/git: $v"
+[ "$(code "$base/api/hosts/browse?host=herdr:dgx&path=~/nope")" = 400 ] || fail "a missing folder isn't refused"
+[ "$(code "$base/api/hosts/browse?host=herdr:-rf&path=~")" = 400 ] || fail "a host that's a flag isn't refused"
+[ "$(code "$base/api/hosts/browse?host=local&path=code")" = 400 ] || fail "a relative folder isn't refused"
+[ "$(code "$base/api/hosts/browse?host=herdr:nope&path=~")" = 400 ] || fail "an unknown machine isn't refused"
+ok "~ and ~/git on each, checkouts marked where the host can tell; a missing folder, a flag, a relative path and an unknown machine refused"
+
+# --- Starting agents there ------------------------------------------------------
+
+step "an agent on the Herdr machine"
+r=$(api -X POST "$base/api/agents/start" -d '{"app": "claude-code", "host": "herdr:dgx", "cwd": "~/git/app", "prompt": "Fix the flaky test"}') || fail "starting on dgx"
+D_DGX=$(jq -r .docket <<<"$r")
+jq -e --arg c "$t/dgx/git/app" '.terminals[] | select(.address == "dgx/t1") | .cwd == $c and .labels["wh.pane"] != null' "$t/hc.json" >/dev/null ||
+  fail "no terminal dgx/t1 in ~/git/app there: $(jq -c .terminals "$t/hc.json")"
+until_ "the agent on dgx isn't followed" has --arg d "$D_DGX" '.agents[] | select(.block == "herdr:dgx/t1" and .docket == $d and .host == "dgx")'
+api "$base/api/dockets/$D_DGX" | jq -e '.docket.agent.host == "herdr:dgx"' >/dev/null || fail "$D_DGX's record doesn't say dgx: $(api "$base/api/dockets/$D_DGX" | jq -c '.docket.agent')"
+ok "$D_DGX: herdr:dgx/t1 in dgx's ~/git/app, followed, its record on herdr:dgx"
+
+step "an agent on the Rex host"
+r=$(curl -sS -H "x-wheelhouse: 1" -H "content-type: application/json" -X POST "$base/api/agents/start" -d '{"app": "claude-code", "host": "rex:studio", "cwd": "~/git/app", "prompt": "Ship it"}'); jq -e .docket <<<"$r" >/dev/null || fail "starting on studio: $r"
+D_STUDIO=$(jq -r .docket <<<"$r") B_STUDIO=$(jq -r .block <<<"$r")
+jq -e --arg b "$B_STUDIO" --arg c "$t/studio/git/app" '[.hosts.studio.sessions[] | select(.label == "wheelhouse") | .windows[].blocks[] | select(.block_id == $b and .cwd == $c)] | length == 1' "$t/rex.json" >/dev/null ||
+  fail "no pane $B_STUDIO in studio's wheelhouse session: $(jq -c .hosts.studio.sessions "$t/rex.json")"
+jq -e --arg b "$B_STUDIO" '[.sessions[].windows[].blocks[] | select(.block_id == $b)] | length == 0' "$t/rex.json" >/dev/null || fail "it opened on this Mac's Rex too"
+until_ "the agent on studio isn't followed" has --arg b "$B_STUDIO" --arg d "$D_STUDIO" '.agents[] | select(.block == $b and .docket == $d and .host == "studio")'
+has '.agents[] | select(.block == "block:planner-1" and .docket != null)' >/dev/null || fail "this Mac's planner lost its docket"
+ok "$D_STUDIO: $B_STUDIO in studio's own wheelhouse session, followed beside this Mac's planner"
+
+step "the hub reaches it on its host"
+"$wh" send --to "$B_STUDIO" "Also bump the version" >/dev/null || fail "sending to the agent on studio"
+until_ "the message didn't reach studio" jq -e --arg b "$B_STUDIO" '[.hosts.studio.pasted[] | select(.block == $b and (.text | contains("bump the version")))] | length == 1' "$t/rex.json"
+jq -e '[.pasted[]? | select(.text | contains("bump the version"))] | length == 0' "$t/rex.json" >/dev/null || fail "it was typed into this Mac's Rex"
+set_studio "$B_STUDIO" '[{state: "blocked", kind: "permission", app: "claude-code", msg: "Bash: cargo publish", updated_at: $at}]'
+until_ "its prompt didn't reach its docket" has --arg b "$B_STUDIO" '.agents[] | select(.block == $b and .state == "blocked")'
+until_ "its prompt isn't in asks" has --arg d "$D_STUDIO" '.asks[] | select(.docket == $d)'
+ok "a message typed in on studio, and its prompt on $D_STUDIO's asks"
+
+# --- A restart ------------------------------------------------------------------
+
+step "the hub restarts while the host is away"
+stop_hub
+# The host doesn't answer: the local server comes back first, and must not
+# take the host's agent for one of its own that went.
+until mkdir "$t/rex.json.lock" 2>/dev/null; do sleep 0.05; done
+jq '.hosts_off = .hosts | .hosts = {}' "$t/rex.json" >"$t/rex.tmp" && mv "$t/rex.tmp" "$t/rex.json"
+rmdir "$t/rex.json.lock"
+start_hub
+until_ "this Mac's Rex isn't followed again" has '.runtimes[] | select(.name == "rex" and .connected)'
+sleep 9 # past the grace an agent gets before its docket lets it go
+api "$base/api/dockets/$D_STUDIO" | jq -e '.docket.status == "in_progress" and (.docket.agents | map(select(.left == null)) | length) == 1' >/dev/null || fail "$D_STUDIO was let go: $(api "$base/api/dockets/$D_STUDIO" | jq -c '.docket | {status, agents}')"
+grep -q "release.*$B_STUDIO\|$B_STUDIO.*pane closed" "$t/hub.log" && fail "the hub released $B_STUDIO"
+ok "$D_STUDIO keeps its agent while studio is away"
+
+echo
+echo "Hosts: every step passed."

@@ -8,6 +8,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
 use crate::agents;
+use crate::hosts::Host;
 use crate::hub::{Shared, Who};
 use crate::record::fold::AgentRef;
 
@@ -33,15 +34,29 @@ fn expand(cwd: &str) -> String {
 }
 
 /// `docket`: an existing docket to work on, instead of a new one. It must be
-/// open; agents already on it stay, and this one joins them.
-pub async fn start(shared: &Shared, app: &str, cwd: &str, prompt: Option<&str>, title: Option<&str>, docket: Option<&str>) -> Result<Value> {
+/// open; agents already on it stay, and this one joins them. `host`: where
+/// (crate::hosts), this Mac when `None`. On a Herdr machine it opens in
+/// Herdr, on a Rex host in Rex, whichever runtime new agents open in.
+pub async fn start(shared: &Shared, app: &str, cwd: &str, prompt: Option<&str>, title: Option<&str>, docket: Option<&str>, host: Option<&str>) -> Result<Value> {
     let (bin, app) = program(app)?;
-    let cwd = expand(cwd);
-    if !std::path::Path::new(&cwd).is_dir() {
-        bail!("{cwd} isn't a folder on this Mac");
-    }
+    let host = crate::hosts::Host::parse(host.unwrap_or(""))?;
+    let (cwd, shown) = match &host {
+        Host::Local => {
+            let cwd = expand(cwd);
+            if !std::path::Path::new(&cwd).is_dir() {
+                bail!("{cwd} isn't a folder on this Mac");
+            }
+            let shown = crate::paths::tilde(&cwd);
+            (cwd, shown)
+        }
+        // The folder as that machine sees it; shown with the host's name.
+        remote => {
+            let abs = crate::hosts::resolve(remote, cwd).await?;
+            let shown = format!("{}:{abs}", crate::hosts::host_name(remote));
+            (abs, shown)
+        }
+    };
     let prompt = prompt.map(str::trim).filter(|p| !p.is_empty());
-    let shown = crate::paths::tilde(&cwd);
     let (docket, session, others, name) = {
         let mut core = shared.lock();
         let (t, src) = match (title.map(str::trim).filter(|t| !t.is_empty()), prompt.and_then(agents::title_from)) {
@@ -62,8 +77,8 @@ pub async fn start(shared: &Shared, app: &str, cwd: &str, prompt: Option<&str>, 
             }
             None => core.open(&Who::Owner, &t, json!({ "protocol": "agent", "title_source": src, "started": true }))?,
         };
-        let kind = crate::runtime::spawn_kind();
-        let session = core.mirror.sessions.values().find(|s| s.runtime == kind && s.label == SESSION).map(|s| s.session_id.clone());
+        let kind = runtime_for(&host);
+        let session = core.mirror.sessions.values().find(|s| s.runtime == kind && s.label == SESSION && s.host.as_deref() == host_of_session(&host)).map(|s| s.session_id.clone());
         let others = core.store.state(&id)?.map_or(0, |st| st.agents_on().filter(|a| agents::live(&core, &a.agent.block).is_some()).count());
         let name = pane_name(&core, &id);
         (id, session, others, name)
@@ -71,15 +86,24 @@ pub async fn start(shared: &Shared, app: &str, cwd: &str, prompt: Option<&str>, 
     // A runtime starts the agent from its own server, with its short login
     // PATH (`rex run` from Rex Server, `hc run` from herdr-core): no nvm,
     // pyenv or the rest `.zshrc` adds, so hooks that run `node` fail. It gets your shell's PATH, as Build's and Review's do.
-    let path = tokio::task::spawn_blocking(|| crate::review::agentcli::agent_path(&[])).await.context("reading your shell's PATH")?;
-    let mut argv = vec!["env".to_string(), format!("PATH={path}"), bin.to_string()];
+    let mut argv = match host {
+        Host::Local => {
+            let path = tokio::task::spawn_blocking(|| crate::review::agentcli::agent_path(&[])).await.context("reading your shell's PATH")?;
+            vec!["env".to_string(), format!("PATH={path}"), bin.to_string()]
+        }
+        // Another machine: its own login shell's PATH, not this Mac's.
+        _ => remote_argv(bin),
+    };
     if let Some(p) = prompt {
         argv.extend(prompt_args(app, p));
     }
-    let rt = crate::runtime::spawn_kind().get();
-    let created = rt.open(session.as_deref(), SESSION, &name, &cwd, &argv, crate::runtime::Place::Tab).await.with_context(|| format!("starting {bin} in {}", rt.kind().title()))?;
+    let rt = runtime_for(&host).get();
+    let created = rt
+        .open(session.as_deref(), SESSION, &name, &cwd, &argv, crate::runtime::Place::Tab, host.on())
+        .await
+        .with_context(|| format!("starting {bin} in {} on {}", rt.kind().title(), crate::hosts::host_name(&host)))?;
     let mut core = shared.lock();
-    let agent = AgentRef { app: app.into(), host: "local".into(), block: created.block_id.clone(), rex_session: SESSION.into(), pane: name.clone(), cwd: Some(shown) };
+    let agent = AgentRef { app: app.into(), host: host.id(), block: created.block_id.clone(), rex_session: SESSION.into(), pane: name.clone(), cwd: Some(shown) };
     // The runtime may have shown the new pane to the mirror first, and it got a
     // docket of its own: that one goes, and the pane is this docket's.
     if let Some(other) = core.agents.by_block.get(&created.block_id).map(|t| t.docket.clone()).filter(|d| *d != docket) {
@@ -96,6 +120,36 @@ pub async fn start(shared: &Shared, app: &str, cwd: &str, prompt: Option<&str>, 
     }
     Ok(json!({ "docket": docket, "block": created.block_id, "pane": format!("{SESSION}/{name}"), "others": others }))
 }
+
+/// The runtime an agent on `host` opens in: a Herdr machine's is Herdr, a
+/// Rex host's Rex, and this Mac's the one new agents open in.
+fn runtime_for(host: &Host) -> crate::runtime::Kind {
+    match host {
+        Host::Local => crate::runtime::spawn_kind(),
+        Host::Herdr(_) => crate::runtime::Kind::Herdr,
+        Host::Rex(_) => crate::runtime::Kind::Rex,
+    }
+}
+
+/// The `host` a session in the mirror carries for this host: a Rex host's
+/// label, and none for this Mac or a Herdr machine (herdr-core here holds
+/// every machine's terminals).
+fn host_of_session(host: &Host) -> Option<&str> {
+    match host {
+        Host::Rex(h) => Some(h),
+        _ => None,
+    }
+}
+
+/// The program on another machine, through its own shell started as you
+/// log in (interactive and login, as this Mac's PATH is read), so it gets
+/// that machine's PATH (nvm and the rest). The program and its arguments
+/// stay arguments, never shell text.
+fn remote_argv(bin: &str) -> Vec<String> {
+    vec!["/bin/sh".into(), "-c".into(), REMOTE_SH.into(), "sh".into(), bin.into()]
+}
+
+const REMOTE_SH: &str = r#"exec "${SHELL:-/bin/sh}" -i -l -c 'exec "$@"' sh "$@""#;
 
 /// The words after the program that give it its first prompt.
 fn prompt_args(app: &str, p: &str) -> Vec<String> {
@@ -209,6 +263,32 @@ pub async fn folders(shared: &Shared, docket: Option<&str>) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn another_machine_runs_the_agent_through_its_login_shell_with_its_words_as_words() {
+        let tmp = std::env::temp_dir().join(format!("wh-start-remote-{}", std::process::id()));
+        let _gone = crate::hub::TestDir(tmp.clone());
+        std::fs::create_dir_all(&tmp).unwrap();
+        // A "program" that prints its arguments one per line.
+        let prog = tmp.join("prog");
+        std::fs::write(&prog, "#!/bin/sh\nfor a in \"$@\"; do printf '[%s]\\n' \"$a\"; done\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut argv = remote_argv(&prog.to_string_lossy());
+        argv.extend(prompt_args("claude-code", "it's $(touch pwned) \"quoted\""));
+        let out = std::process::Command::new(&argv[0]).args(&argv[1..]).env("SHELL", "/bin/sh").env("HOME", &tmp).current_dir(&tmp).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "[--]\n[it's $(touch pwned) \"quoted\"]\n");
+        assert!(!tmp.join("pwned").exists(), "the prompt is never run");
+    }
+
+    #[test]
+    fn an_agent_on_a_host_opens_in_that_host_s_runtime() {
+        assert_eq!(runtime_for(&Host::Herdr("dgx".into())), crate::runtime::Kind::Herdr);
+        assert_eq!(runtime_for(&Host::Rex("studio".into())), crate::runtime::Kind::Rex);
+        assert_eq!(host_of_session(&Host::Rex("studio".into())), Some("studio"));
+        assert_eq!(host_of_session(&Host::Herdr("dgx".into())), None, "one Herdr space holds every machine's terminals");
+    }
 
     #[test]
     fn each_agent_gets_its_prompt_as_a_prompt() {

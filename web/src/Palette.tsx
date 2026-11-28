@@ -6,6 +6,7 @@ import { AttentionIcon } from "./Verify";
 import { attentionShown } from "./evidence";
 import { go, setTheme, useHub } from "./live";
 import { Kbd, Modal, useToast } from "./ui";
+import { WherePicker, lastHost, rememberFolder } from "./Where";
 import { onThisMac, usePane } from "./Pane";
 import { STATUSES, canStartAgent, startLabel } from "./views";
 import { inboxItems } from "./Inbox";
@@ -204,7 +205,9 @@ export function StartAgent({ id, prompt, onClose }: { id: string; prompt?: strin
   const toast = useToast();
   const d = hub.byId.get(id);
   const [folders, setFolders] = useState<string[]>([]);
-  const [cwd, setCwd] = useState(d?.agent?.cwd ?? "");
+  // An agent before it on another machine: there again.
+  const [host, setHost] = useState(d?.agent?.host && d.agent.host !== "local" ? d.agent.host : lastHost());
+  const [cwd, setCwd] = useState(d?.agent?.host && d.agent.host !== "local" ? (d.agent.cwd ?? "").replace(/^[^:/~]+:/, "") : (d?.agent?.cwd ?? ""));
   const [app, setApp] = useState<StartApp>(startAppFor(d?.agent?.app));
   // From the composer's /task: what to do, after reading the docket's brief.
   const [note, setNote] = useState(prompt ? `Read wh brief ${id}, then: ${prompt}` : `Read wh brief ${id}, then work on its intent.`);
@@ -214,7 +217,7 @@ export function StartAgent({ id, prompt, onClose }: { id: string; prompt?: strin
     get<{ folders: string[]; suggested: string | null }>(`/api/folders?docket=${encodeURIComponent(id)}`).then(
       (r) => {
         setFolders(r.folders);
-        if (r.suggested) setCwd((c) => c || r.suggested!);
+        if (r.suggested && host === "local") setCwd((c) => c || r.suggested!);
       },
       () => {},
     );
@@ -222,8 +225,9 @@ export function StartAgent({ id, prompt, onClose }: { id: string; prompt?: strin
   const startIt = () => {
     if (busy || !cwd.trim()) return;
     setBusy(true);
-    post<{ docket: string; pane?: string; others?: number }>("/api/agents/start", { app, cwd: cwd.trim(), prompt: note.trim() || undefined, docket: id }).then(
+    post<{ docket: string; pane?: string; others?: number }>("/api/agents/start", { app, cwd: cwd.trim(), prompt: note.trim() || undefined, docket: id, host }).then(
       (r) => {
+        rememberFolder(host, cwd.trim());
         const n = r.others ?? 0;
         toast(`${appName(app)} is on ${id}, in ${r.pane ?? `wheelhouse/${id}`}${n ? `, beside ${n} other agent${n > 1 ? "s" : ""}` : ""}`);
         // The composer's /task that asked for it is done with.
@@ -241,8 +245,8 @@ export function StartAgent({ id, prompt, onClose }: { id: string; prompt?: strin
     <Modal onClose={onClose} className="new-docket">
       <div className="nd-head">
         <span className="chip">{id}</span>
-        <span className="muted">›</span>
-        <span>{others.length ? "Add an agent" : "Start an agent"}</span>
+        <span className="muted nd-crumb">›</span>
+        <span className="nd-name">{others.length ? "Add an agent" : "Start an agent"}</span>
         <span className="spacer" />
         <span className="muted small nd-for" title={d?.title}>
           {d?.title}
@@ -262,28 +266,30 @@ export function StartAgent({ id, prompt, onClose }: { id: string; prompt?: strin
         onChange={(e) => setNote(e.target.value)}
         onKeyDown={keys}
       />
-      <div className="nd-row">
-        <label className="nd-label">Folder</label>
-        <input className="nd-input" list="wh-start-folders" placeholder="~/git/project" value={cwd} onChange={(e) => setCwd(e.target.value)} onKeyDown={keys} />
-        <datalist id="wh-start-folders">
-          {folders.map((f) => (
-            <option key={f} value={f} />
-          ))}
-        </datalist>
-      </div>
+      <WherePicker host={host} setHost={setHost} cwd={cwd} setCwd={setCwd} suggested={folders} onKeyDown={keys} />
       <div className="nd-row">
         <label className="nd-label">Agent</label>
         <AppPicker app={app} onPick={setApp} />
       </div>
       <div className="nd-foot">
-        <span className="muted small">A new tab in {spawnRuntime(hub.state)}'s wheelhouse session, named {id}. The agent works on this docket and reads its intent.</span>
+        <span className="muted small nd-hint">
+          {where(hub.state, host)}, named {id}. The agent works on this docket and reads its intent.
+        </span>
         <span className="spacer" />
-        <button className="btn btn-primary" disabled={!cwd.trim() || busy} onClick={startIt}>
+        <button className="btn btn-primary nd-go" disabled={!cwd.trim() || busy} onClick={startIt}>
           {busy ? "Starting…" : "Start agent"} <Kbd>⌘↩</Kbd>
         </button>
       </div>
     </Modal>
   );
+}
+
+/** Where a new agent's pane opens, in words, for the line beside Start. */
+function where(s: Parameters<typeof spawnRuntime>[0], host: string): string {
+  const [kind, name] = host.includes(":") ? host.split(/:(.*)/s) : ["local", ""];
+  if (kind === "herdr") return `A new terminal on ${name}, in Herdr's wheelhouse space`;
+  if (kind === "rex") return `A new tab in ${name}'s wheelhouse session, in Rex`;
+  return `A new tab in ${spawnRuntime(s)}'s wheelhouse session`;
 }
 
 /** Which agent to start: one button each. */
@@ -304,8 +310,18 @@ export function NewDocket({ onClose, linear, agent, call, docket }: { onClose: (
   const toast = useToast();
   const [mode, setMode] = useState<"blank" | "linear" | "agent" | "call">(call ? "call" : agent ? "agent" : linear ? "linear" : "blank");
   const [cwd, setCwd] = useState("");
+  const [host, setHost] = useState(lastHost);
   const [app, setApp] = useState<StartApp>("claude-code");
-  const folders = Array.from(new Set((hub.state?.dockets ?? []).map((d) => d.agent?.cwd).filter((c): c is string => !!c && !c.includes("/.local/share/")))).sort();
+  // Where agents have worked on this Mac, newest first.
+  const folders = Array.from(
+    new Set(
+      [...(hub.state?.dockets ?? [])]
+        .sort((a, b) => (b.updated_at ?? "").localeCompare(a.updated_at ?? ""))
+        .filter((d) => !d.agent?.host || d.agent.host === "local")
+        .map((d) => d.agent?.cwd)
+        .filter((c): c is string => !!c && !c.includes("/.local/share/")),
+    ),
+  );
   const [opening, setOpening] = useState<string | null>(null);
   const [title, setTitle] = useState("");
   const [note, setNote] = useState("");
@@ -326,11 +342,11 @@ export function NewDocket({ onClose, linear, agent, call, docket }: { onClose: (
   };
   const head = (
     <div className="nd-head">
-      <span className="chip">Wheelhouse</span>
-      <span className="muted">›</span>
-      <span>New docket</span>
+      <span className="chip nd-crumb">Wheelhouse</span>
+      <span className="muted nd-crumb">›</span>
+      <span className="nd-name">New docket</span>
       <span className="spacer" />
-      <div className="seg">
+      <div className="seg nd-modes">
         <button className={mode === "blank" ? "on" : ""} onClick={() => setMode("blank")} title="A blank docket">
           Blank
         </button>
@@ -351,9 +367,10 @@ export function NewDocket({ onClose, linear, agent, call, docket }: { onClose: (
     const startIt = () => {
       if (busy || !cwd.trim()) return;
       setBusy(true);
-      post<{ docket: string }>("/api/agents/start", { app, cwd: cwd.trim(), prompt: note, title: title || undefined }).then(
+      post<{ docket: string }>("/api/agents/start", { app, cwd: cwd.trim(), prompt: note, title: title || undefined, host }).then(
         (r) => {
-          toast(`${r.docket}: ${appName(app)} started in wheelhouse/${r.docket}`);
+          rememberFolder(host, cwd.trim());
+          toast(`${r.docket}: ${appName(app)} started in wheelhouse/${r.docket}${host === "local" ? "" : ` on ${host.replace(/^[a-z]+:/, "")}`}`);
           hub.reload();
           onClose();
           go(`/d/${r.docket}`);
@@ -376,23 +393,15 @@ export function NewDocket({ onClose, linear, agent, call, docket }: { onClose: (
           onChange={(e) => setNote(e.target.value)}
           onKeyDown={keys}
         />
-        <div className="nd-row">
-          <label className="nd-label">Folder</label>
-          <input className="nd-input" list="wh-folders" placeholder="~/git/project" value={cwd} onChange={(e) => setCwd(e.target.value)} onKeyDown={keys} />
-          <datalist id="wh-folders">
-            {folders.map((f) => (
-              <option key={f} value={f} />
-            ))}
-          </datalist>
-        </div>
+        <WherePicker host={host} setHost={setHost} cwd={cwd} setCwd={setCwd} suggested={folders} onKeyDown={keys} />
         <div className="nd-row">
           <label className="nd-label">Agent</label>
           <AppPicker app={app} onPick={setApp} />
         </div>
         <div className="nd-foot">
-          <span className="muted small">A new tab in {spawnRuntime(hub.state)}'s wheelhouse session, named after the docket.</span>
+          <span className="muted small nd-hint">{where(hub.state, host)}, named after the docket.</span>
           <span className="spacer" />
-          <button className="btn btn-primary" disabled={!cwd.trim() || busy} onClick={startIt}>
+          <button className="btn btn-primary nd-go" disabled={!cwd.trim() || busy} onClick={startIt}>
             {busy ? "Starting…" : "Start agent"} <Kbd>⌘↩</Kbd>
           </button>
         </div>
@@ -440,7 +449,7 @@ export function NewDocket({ onClose, linear, agent, call, docket }: { onClose: (
           <StatusIcon status="todo" size={12} /> To do
         </span>
         <span className="spacer" />
-        <button className="btn btn-primary" disabled={!title.trim() || busy} onClick={create}>
+        <button className="btn btn-primary nd-go" disabled={!title.trim() || busy} onClick={create}>
           Create docket <Kbd>⌘↩</Kbd>
         </button>
       </div>
@@ -504,7 +513,7 @@ function NewCall({ head, onClose, docket, onAdded }: { head: ReactNode; onClose:
       <input className="nd-title" placeholder="What the call was (Webhooks sync)" value={title} onChange={(e) => setTitle(e.target.value)} onKeyDown={keys} />
       <label className="nd-on small">
         <span className="muted">About</span>
-        <select value={on} onChange={(e) => setOn(e.target.value)}>
+        <select className="set-select" value={on} onChange={(e) => setOn(e.target.value)}>
           <option value="">No one docket: a docket of its own</option>
           {dockets.map((d) => (
             <option key={d.id} value={d.id}>
@@ -525,15 +534,15 @@ function NewCall({ head, onClose, docket, onAdded }: { head: ReactNode; onClose:
         onDrop={(e) => (e.preventDefault(), read(e.dataTransfer.files[0]))}
       />
       <div className="nd-foot">
-        <label className="btn btn-small btn-ghost">
+        <label className="btn btn-small btn-ghost nd-file">
           Choose file…
           <input type="file" accept=".txt,.vtt,.srt,.md,text/plain" hidden onChange={(e) => read(e.target.files?.[0])} />
         </label>
-        <span className="muted small">
+        <span className="muted small nd-hint">
           {on ? `The Listener reads it against ${on}: its intent, decisions and agents, and proposes.` : "The Listener reads it against your open dockets and proposes."} Nothing changes until you apply it.
         </span>
         <span className="spacer" />
-        <button className="btn btn-primary" disabled={!text.trim() || busy || text.length > CALL_MAX} onClick={add}>
+        <button className="btn btn-primary nd-go" disabled={!text.trim() || busy || text.length > CALL_MAX} onClick={add}>
           {busy ? "Adding…" : "Add call"} <Kbd>⌘↩</Kbd>
         </button>
       </div>

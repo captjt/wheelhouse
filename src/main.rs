@@ -26,6 +26,7 @@ mod calls;
 mod comments;
 mod compose;
 mod hooks;
+mod hosts;
 mod hub;
 mod images;
 mod linear;
@@ -944,6 +945,7 @@ fn serve() -> Result<()> {
         say!("state in {} ({tracked} agent dockets open)", paths::tilde(&dir.to_string_lossy()));
         supervise("live events", shared.clone(), hub::run_live);
         supervise("the Rex mirror", shared.clone(), runtime::rex::follow);
+        supervise("Rex hosts", shared.clone(), runtime::rex::follow_hosts);
         supervise("the Herdr mirror", shared.clone(), runtime::herdr::follow);
         supervise("agents", shared.clone(), agents::tick_loop);
         supervise("the tailnet", shared.clone(), tailnet::watch);

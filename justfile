@@ -58,6 +58,7 @@ e2e:
     scripts/build-e2e.sh rex
     PORT=7624 scripts/build-e2e.sh herdr
     scripts/runtimes-e2e.sh
+    scripts/hosts-e2e.sh
     scripts/shared-e2e.sh
     scripts/team-e2e.sh
 

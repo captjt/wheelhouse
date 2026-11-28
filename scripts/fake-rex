@@ -14,7 +14,9 @@
 # "label", "blocks": [{"block_id", "label", "cwd", "process", "records": [...]}]}]}],
 # "previews": {"<item id>": "markdown"}, "home": "/Users/you",
 # "hosts": {"<label>": {"home", "sessions": [...]}}}. Records are program
-# status records. Each of "hosts" is another Rex server, reached with -S.
+# status records. Each of "hosts" is another Rex server, reached with -S:
+# what's read and written then is that host's part. A pane's list_dir lists
+# real folders: "~" is its server's "home", a folder on this Mac.
 set -euo pipefail
 world=${WH_WORLD:?set WH_WORLD to a world file}
 
@@ -31,12 +33,12 @@ while [ $# -gt 0 ]; do
 done
 set -- "${args[@]}"
 
-# Change the world: a jq filter over the whole file, one writer at a time.
+# Change the world: a jq filter over this server's part, one writer at a time.
 edit() { # filter [jq args...]
   local f=$1
   shift
   until mkdir "$world.lock" 2>/dev/null; do sleep 0.05; done
-  if jq "$@" "$f" "$world" >"$world.tmp"; then mv "$world.tmp" "$world"; fi
+  if jq --arg srv "$srv" "$@" "if \$srv == \"\" then ($f) else .hosts[\$srv] |= ($f) end" "$world" >"$world.tmp"; then mv "$world.tmp" "$world"; fi
   rmdir "$world.lock"
 }
 
@@ -177,6 +179,18 @@ case "${1:-}" in
       program_status) block "$4" "$6" '{records: .records}' ;;
       process) block "$4" "$6" '{foreground: {name: .process, cwd: .cwd}, home: $w.home}' ;;
       pwd) block "$4" "$6" '{pwd: ("file://localhost" + .cwd)}' ;;
+      list_dir)
+        # Real folders under this server's home, never hidden ones.
+        home=$(q '$w.home // ""' | jq -r .)
+        p=$(jq -r '.path // "~"' <<<"$8")
+        case $p in "~") p=$home ;; "~/"*) p=$home/${p#"~/"} ;; esac
+        if [ ! -e "$p" ]; then status=missing; elif [ ! -d "$p" ]; then status=not_dir; else status=ok; fi
+        entries='[]'
+        if [ "$status" = ok ]; then
+          entries=$(cd "$p" && for d in *; do [ -d "$d" ] || continue; printf '%s\n' "$d"; done | jq -R '{name: .}' | jq -sc .)
+        fi
+        jq -nc --arg p "$p" --arg h "$home" --arg s "$status" --argjson e "$entries" '{path: $p, home: $h, status: $s, entries: $e, truncated: false}'
+        ;;
       *) echo '{}' ;;
     esac
     ;;

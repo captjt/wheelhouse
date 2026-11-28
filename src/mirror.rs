@@ -79,6 +79,10 @@ pub fn app_name(app: &str) -> &str {
 #[derive(Clone, Debug, Serialize)]
 pub struct Pane {
     pub runtime: Kind,
+    /// The machine it runs on, `None` for this Mac: a Rex host's label, or a
+    /// Herdr machine's name (`dgx` in `herdr:dgx/t7`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
     pub session_id: String,
     pub block_id: String,
     pub window_id: Option<String>,
@@ -97,8 +101,14 @@ pub struct Pane {
 
 impl Pane {
     pub fn new(session_id: &str, block_id: &str) -> Self {
+        let runtime = crate::runtime::of(block_id);
+        let host = match runtime {
+            Kind::Rex => crate::runtime::rex::host_of(block_id).or_else(|| crate::runtime::rex::host_of(session_id)),
+            Kind::Herdr => crate::runtime::herdr::machine_of(block_id).map(str::to_string),
+        };
         Pane {
-            runtime: crate::runtime::of(block_id),
+            runtime,
+            host,
             session_id: session_id.to_string(),
             block_id: block_id.to_string(),
             window_id: None,
@@ -169,6 +179,10 @@ pub struct Session {
     pub session_id: String,
     pub label: String,
     pub windows: Vec<Window>,
+    /// The Rex host it's on, `None` for the local server (a Herdr space
+    /// holds every machine's terminals).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
 }
 
 /// What a session snapshot holds, fetched outside the hub's lock.
@@ -203,6 +217,8 @@ pub struct Link {
 #[derive(Debug, Default, Serialize)]
 pub struct Mirror {
     pub links: BTreeMap<Kind, Link>,
+    /// Each Rex host's follower, by its label.
+    pub host_links: BTreeMap<String, Link>,
     pub sessions: BTreeMap<String, Session>,
     pub panes: BTreeMap<String, Pane>,
 }
@@ -220,19 +236,40 @@ impl Mirror {
         self.links.insert(k, Link { connected, error, installed });
     }
 
-    /// Whether the runtime of the pane or session `id` is followed now. A
-    /// mirror that lost its runtime may be stale.
+    pub fn set_host_link(&mut self, host: &str, connected: bool, error: Option<String>) {
+        self.host_links.insert(host.to_string(), Link { connected, error, installed: true });
+    }
+
+    pub fn drop_host_link(&mut self, host: &str) {
+        self.host_links.remove(host);
+    }
+
+    /// Whether the pane or session `id` is followed now: its runtime, or
+    /// for one on a Rex host, that host. A mirror that lost it may be stale.
     pub fn connected_for(&self, id: &str) -> bool {
-        self.links.get(&crate::runtime::of(id)).is_some_and(|l| l.connected)
+        let k = crate::runtime::of(id);
+        if k == Kind::Rex
+            && let Some(h) = crate::runtime::rex::host_of(id)
+        {
+            return self.host_links.get(&h).is_some_and(|l| l.connected);
+        }
+        self.links.get(&k).is_some_and(|l| l.connected)
     }
 
     /// Put `fresh` in place of everything this mirror holds for runtime
     /// `k`, keeping the other runtimes' parts. The panes that came, went or
     /// changed.
     pub fn replace(&mut self, k: Kind, fresh: Mirror) -> BTreeSet<String> {
+        self.replace_on(k, None, fresh)
+    }
+
+    /// As [`Mirror::replace`], for one of runtime `k`'s servers: a Rex
+    /// host's (`server`) or the local one's, keeping the others'. Herdr has
+    /// one server, here, for every machine.
+    pub fn replace_on(&mut self, k: Kind, server: Option<&str>, fresh: Mirror) -> BTreeSet<String> {
         let as_json = |p: &Pane| serde_json::to_value(p).ok();
         let old: BTreeMap<String, Pane> = {
-            let ids: Vec<String> = self.panes.values().filter(|p| p.runtime == k).map(|p| p.block_id.clone()).collect();
+            let ids: Vec<String> = self.panes.values().filter(|p| on_server(p.runtime, p.host.as_deref(), k, server)).map(|p| p.block_id.clone()).collect();
             ids.into_iter().filter_map(|b| self.panes.remove(&b).map(|p| (b, p))).collect()
         };
         let mut changed: BTreeSet<String> = old.keys().filter(|b| !fresh.panes.contains_key(*b)).cloned().collect();
@@ -242,7 +279,7 @@ impl Mirror {
             }
             self.panes.insert(b, p);
         }
-        self.sessions.retain(|_, s| s.runtime != k);
+        self.sessions.retain(|_, s| !on_server(s.runtime, s.host.as_deref(), k, server));
         self.sessions.extend(fresh.sessions);
         changed
     }
@@ -275,11 +312,13 @@ impl Mirror {
         changes
     }
 
-    /// Drop runtime `k`'s sessions that no longer exist.
-    pub fn retain_sessions(&mut self, k: Kind, live: &BTreeSet<String>) -> Changes {
+    /// Drop the sessions of runtime `k`'s server `server` (`None`: the
+    /// local one) that no longer exist.
+    pub fn retain_sessions_on(&mut self, k: Kind, server: Option<&str>, live: &BTreeSet<String>) -> Changes {
         let mut changes = Changes::default();
-        self.sessions.retain(|id, s| s.runtime != k || live.contains(id));
-        let gone: Vec<String> = self.panes.values().filter(|p| p.runtime == k && !live.contains(&p.session_id)).map(|p| p.block_id.clone()).collect();
+        self.sessions.retain(|id, s| !on_server(s.runtime, s.host.as_deref(), k, server) || live.contains(id));
+        let gone: Vec<String> =
+            self.panes.values().filter(|p| on_server(p.runtime, p.host.as_deref(), k, server) && !live.contains(&p.session_id)).map(|p| p.block_id.clone()).collect();
         for b in gone {
             self.panes.remove(&b);
             changes.panes.insert(b);
@@ -299,6 +338,12 @@ impl Mirror {
             p.refresh_cwd();
         }
     }
+}
+
+/// Whether something of runtime `runtime` on `host` is server `server`'s
+/// of runtime `k`: Rex has a server per host, Herdr one for every machine.
+fn on_server(runtime: Kind, host: Option<&str>, k: Kind, server: Option<&str>) -> bool {
+    runtime == k && (k != Kind::Rex || host == server)
 }
 
 /// Runtimes whose process name hides the program they run: Pi is `node`.
@@ -367,6 +412,57 @@ mod path_tests {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A Rex session with one pane, on a host or the local server.
+    fn rex_part(sid: &str, block: &str, host: Option<&str>) -> Mirror {
+        crate::runtime::rex::remember(sid, host);
+        crate::runtime::rex::remember(block, host);
+        let mut m = Mirror::default();
+        m.sessions.insert(sid.into(), Session { runtime: Kind::Rex, session_id: sid.into(), label: "wheelhouse".into(), windows: vec![], host: host.map(str::to_string) });
+        m.panes.insert(block.into(), Pane::new(sid, block));
+        m
+    }
+
+    #[test]
+    fn each_rex_server_s_part_is_its_own() {
+        let mut m = Mirror::default();
+        m.replace_on(Kind::Rex, None, rex_part("session:mt-local", "block:mt-local", None));
+        m.replace_on(Kind::Rex, Some("mt-studio"), rex_part("session:mt-studio", "block:mt-studio", Some("mt-studio")));
+        assert_eq!(m.panes["block:mt-studio"].host.as_deref(), Some("mt-studio"));
+        assert_eq!(m.panes["block:mt-local"].host, None);
+
+        // The local server's snapshot doesn't take the host's panes away, nor the other way round.
+        let changed = m.replace_on(Kind::Rex, None, rex_part("session:mt-local", "block:mt-local", None));
+        assert!(changed.is_empty());
+        assert!(m.panes.contains_key("block:mt-studio") && m.sessions.contains_key("session:mt-studio"));
+        let gone = m.retain_sessions_on(Kind::Rex, Some("mt-studio"), &BTreeSet::new()).panes;
+        assert_eq!(gone, BTreeSet::from(["block:mt-studio".to_string()]));
+        assert!(m.panes.contains_key("block:mt-local") && m.sessions.contains_key("session:mt-local"), "the local server's stay");
+        assert!(!m.sessions.contains_key("session:mt-studio"));
+        let gone = m.retain_sessions_on(Kind::Rex, None, &BTreeSet::new()).panes;
+        assert_eq!(gone, BTreeSet::from(["block:mt-local".to_string()]));
+    }
+
+    #[test]
+    fn a_pane_on_a_host_is_followed_when_its_host_is() {
+        let mut m = rex_part("session:mt-c", "block:mt-c", Some("mt-c-host"));
+        m.set_link(Kind::Rex, true, None, true);
+        assert!(!m.connected_for("block:mt-c"), "its host's follower hasn't connected");
+        m.set_host_link("mt-c-host", true, None);
+        assert!(m.connected_for("block:mt-c") && m.connected_for("session:mt-c"));
+        m.set_link(Kind::Rex, false, None, true);
+        assert!(m.connected_for("block:mt-c"), "the local server going doesn't take the host's with it");
+        m.drop_host_link("mt-c-host");
+        assert!(!m.connected_for("block:mt-c"));
+    }
+
+    #[test]
+    fn a_herdr_terminal_on_a_machine_says_which() {
+        assert_eq!(Pane::new("herdr:space:x", "herdr:dgx/t7").host.as_deref(), Some("dgx"));
+        assert_eq!(Pane::new("herdr:space:x", "herdr:t7").host, None);
+        assert_eq!(crate::runtime::host_id("herdr:dgx/t7"), "herdr:dgx");
+        assert_eq!(crate::runtime::host_id("herdr:t7"), "local");
+    }
 
     #[test]
     fn osc7_paths() {

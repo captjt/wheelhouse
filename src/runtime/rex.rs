@@ -43,22 +43,68 @@ pub fn rex_bin() -> PathBuf {
     crate::paths::home().join(APP_REX)
 }
 
-/// The local Rex server.
+/// A Rex server: the local one, or a host from `rex hosts` (`server`, its
+/// label, given to `rex -S`). A call about a session or pane on a host goes
+/// to that host's server, whichever `Rex` makes it: the followers keep
+/// which server each one is on ([`host_of`]).
 #[derive(Clone, Debug, Default)]
-pub struct Rex;
+pub struct Rex {
+    pub server: Option<String>,
+}
+
+/// Which Rex host each session and pane is on, by id: those on the local
+/// server aren't in it. Kept by the hosts' followers, and by the record for
+/// the agents it knows (so a host that's slow to answer at startup doesn't
+/// have its agents taken for this Mac's).
+static HOSTS: std::sync::Mutex<std::collections::BTreeMap<String, String>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn hosts_map() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<String, String>> {
+    HOSTS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The Rex host a session or pane id is on, `None` for the local server.
+pub fn host_of(id: &str) -> Option<String> {
+    hosts_map().get(id).cloned()
+}
+
+/// Note that the session or pane `id` is on `host` (`None`: the local server).
+pub fn remember(id: &str, host: Option<&str>) {
+    let mut m = hosts_map();
+    match host {
+        Some(h) => {
+            m.insert(id.to_string(), h.to_string());
+        }
+        None => {
+            m.remove(id);
+        }
+    }
+}
 
 impl Rex {
-    fn command(&self) -> Command {
+    pub fn on(server: Option<&str>) -> Self {
+        Rex { server: server.map(str::to_string) }
+    }
+
+    /// The server a call goes to: this `Rex`'s, else the host of the
+    /// session (`-s`) or pane (`-b`) it names.
+    fn server_for(&self, args: &[&str]) -> Option<String> {
+        self.server.clone().or_else(|| args.windows(2).filter(|w| w[0] == "-s" || w[0] == "-b").find_map(|w| host_of(w[1])))
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
         let mut c = Command::new(rex_bin());
         // Never let a pane's own location leak into the hub's calls.
-        c.env_remove("REX_SESSION").env_remove("REX_BLOCK").env_remove("REX_CLIENT");
+        c.env_remove("REX_SESSION").env_remove("REX_BLOCK").env_remove("REX_CLIENT").env_remove("REX_SERVER");
         c.arg("--autostart=false");
+        if let Some(h) = self.server_for(args) {
+            c.args(["-S", &h]);
+        }
         c.stdin(Stdio::null()).kill_on_drop(true);
         c
     }
 
     async fn run(&self, args: &[&str], stdin: Option<String>) -> Result<String> {
-        let mut c = self.command();
+        let mut c = self.command(args);
         c.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
         if stdin.is_some() {
             c.stdin(Stdio::piped());
@@ -213,7 +259,7 @@ impl Rex {
 
     /// Start `rex events --all --json`. Read lines from its stdout.
     pub fn events(&self) -> Result<Child> {
-        let mut c = self.command();
+        let mut c = self.command(&[]);
         c.args(["events", "--all", "--json"]).stdout(Stdio::piped()).stderr(Stdio::null());
         c.spawn().with_context(|| format!("running {}", rex_bin().display()))
     }
@@ -243,6 +289,60 @@ impl Rex {
     pub async fn session_list(&self) -> Result<Value> {
         self.api(None, "session.list", &json!({})).await
     }
+
+    /// The hosts in `rex hosts` (each with its `label`, and `reached`):
+    /// the local server's and your home's.
+    pub async fn hosts(&self) -> Result<Vec<Value>> {
+        if !rex_bin().is_file() {
+            return Ok(Vec::new());
+        }
+        let v = self.run_json(&["hosts", "list", "--json"], None).await?;
+        Ok(v["hosts"].as_array().cloned().unwrap_or_default())
+    }
+
+    /// The folders in `path` on the host `server`, through a terminal there
+    /// (Rex lists a folder only from a terminal on its machine): any of the
+    /// host's the hub follows. It can't say which are git checkouts.
+    pub async fn list_dirs(&self, server: &str, path: &str) -> Result<crate::hosts::Listing> {
+        let pane = HOST_TERMINALS.lock().unwrap_or_else(|e| e.into_inner()).get(server).cloned();
+        let Some((session, block)) = pane else { bail!("no terminal on {server} to read its folders from: open one there in Rex") };
+        let asked = if path.is_empty() { "~" } else { path };
+        let v = self.block_call(&session, &block, "list_dir", &json!({ "path": asked, "limit": 2000 })).await?;
+        match v["status"].as_str() {
+            Some("ok") => {}
+            Some("missing") => bail!("no folder {asked} on {server}"),
+            Some("not_dir") => bail!("{asked} isn't a folder on {server}"),
+            Some("denied") => bail!("{server} won't let Rex read {asked}"),
+            other => bail!("{server}: {}", other.unwrap_or("no answer")),
+        }
+        Ok(listing_of(&v))
+    }
+}
+
+/// A host's label in `rex hosts list --json`: on the entry, or on its `host`.
+pub fn host_label(h: &Value) -> Option<&str> {
+    h["label"].as_str().or_else(|| h["host"]["label"].as_str()).filter(|l| !l.is_empty())
+}
+
+/// A terminal on each Rex host, for listing its folders: `(session, block)`.
+static HOST_TERMINALS: std::sync::Mutex<std::collections::BTreeMap<String, (String, String)>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// What `list_dir` answered, as a host's listing: folders only, not hidden.
+fn listing_of(v: &Value) -> crate::hosts::Listing {
+    let mut l = crate::hosts::Listing { abs: v["path"].as_str().unwrap_or("/").to_string(), home: v["home"].as_str().unwrap_or_default().to_string(), ..Default::default() };
+    for e in v["entries"].as_array().into_iter().flatten() {
+        let Some(n) = e["name"].as_str() else { continue };
+        if e["file"].as_bool() == Some(true) || n.starts_with('.') || n.contains('/') || n.chars().any(char::is_control) {
+            continue;
+        }
+        if l.dirs.len() >= 400 {
+            l.more = true;
+            break;
+        }
+        l.dirs.push((n.to_string(), false));
+    }
+    l.more |= v["truncated"].as_bool() == Some(true);
+    l
 }
 
 /// The records in a `program_status` answer.
@@ -257,17 +357,30 @@ fn records_of(v: &Value) -> Vec<Record> {
 /// then its event stream, with the agent dockets reconciled on every
 /// change. Lost, it's followed again, backing off to 30s.
 pub async fn follow(shared: Shared) {
-    let rex = Rex;
+    follow_server(shared, None).await
+}
+
+/// Follow one Rex server, the local one (`None`) or a host's, for as long
+/// as the hub runs (or, for a host, until its follower is stopped).
+async fn follow_server(shared: Shared, server: Option<String>) {
+    let rex = Rex::on(server.as_deref());
+    let name = server.as_deref().map_or("Rex".to_string(), |h| format!("Rex on {h}"));
     let mut backoff = Duration::from_secs(1);
     loop {
         let started = std::time::Instant::now();
         let err = follow_once(&shared, &rex).await.err().map(|e| format!("{e:#}"));
         {
             let mut core = shared.lock();
-            core.mirror.set_link(Kind::Rex, false, err.clone(), rex_bin().is_file());
+            match &server {
+                None => core.mirror.set_link(Kind::Rex, false, err.clone(), rex_bin().is_file()),
+                Some(h) => core.mirror.set_host_link(h, false, err.clone()),
+            }
             core.live_changed();
         }
-        say!("lost Rex: {}", err.as_deref().unwrap_or("event stream ended"));
+        if let Some(h) = &server {
+            HOST_TERMINALS.lock().unwrap_or_else(|e| e.into_inner()).remove(h);
+        }
+        say!("lost {name}: {}", err.as_deref().unwrap_or("event stream ended"));
         if started.elapsed() > Duration::from_secs(60) {
             backoff = Duration::from_secs(1);
         }
@@ -276,7 +389,15 @@ pub async fn follow(shared: Shared) {
     }
 }
 
+/// Whether the pane `block` is this server's to judge: on it, by the
+/// mirror or the record. An agent on a host is never released because the
+/// local server doesn't have its pane, nor the other way round.
+fn mine(block: &str, server: Option<&str>) -> bool {
+    super::of(block) == Kind::Rex && host_of(block).as_deref() == server
+}
+
 async fn follow_once(shared: &Shared, rex: &Rex) -> Result<()> {
+    let server = rex.server.as_deref();
     // Start the stream before the snapshot, so nothing falls between them.
     let mut child = rex.events()?;
     let stdout = child.stdout.take().context("events stdout")?;
@@ -286,17 +407,25 @@ async fn follow_once(shared: &Shared, rex: &Rex) -> Result<()> {
     {
         let mut core = shared.lock();
         let mut m = Mirror::default();
-        apply_snapshot(&mut m, snap);
-        core.mirror.replace(Kind::Rex, m);
-        core.mirror.set_link(Kind::Rex, true, None, true);
-        // Every Rex pane now, and every agent in Rex the record thinks is
-        // open, so dockets whose panes went away while the hub was down are
-        // released. Other runtimes' agents are their followers'.
-        let mut all: BTreeSet<String> = core.mirror.panes.values().filter(|p| p.runtime == Kind::Rex).map(|p| p.block_id.clone()).collect();
-        all.extend(core.agents.by_block.keys().filter(|b| super::of(b) == Kind::Rex).cloned());
+        apply_snapshot(&mut m, snap, server);
+        core.mirror.replace_on(Kind::Rex, server, m);
+        match server {
+            None => core.mirror.set_link(Kind::Rex, true, None, true),
+            Some(h) => core.mirror.set_host_link(h, true, None),
+        }
+        note_terminal(&core.mirror, server);
+        // Every pane on this server now, and every agent the record thinks
+        // is open on it, so dockets whose panes went away while the hub was
+        // down are released. Other servers' and runtimes' agents are their
+        // followers'.
+        let mut all: BTreeSet<String> = core.mirror.panes.values().filter(|p| p.runtime == Kind::Rex && p.host.as_deref() == server).map(|p| p.block_id.clone()).collect();
+        all.extend(core.agents.by_block.keys().filter(|b| mine(b, server)).cloned());
         agents::reconcile(&mut core, all);
     }
-    say!("following Rex");
+    match server {
+        None => say!("following Rex"),
+        Some(h) => say!("following Rex on {h}"),
+    }
 
     let mut pending: BTreeSet<String> = BTreeSet::new();
     let mut pending_all = false;
@@ -307,7 +436,7 @@ async fn follow_once(shared: &Shared, rex: &Rex) -> Result<()> {
                 let Some(line) = line? else { bail!("event stream ended") };
                 let Ok(ev) = serde_json::from_str::<Value>(&line) else { continue };
                 let mut core = shared.lock();
-                let changes = apply_event(&mut core.mirror, &ev);
+                let changes = apply_event_on(&mut core.mirror, &ev, server);
                 if !changes.panes.is_empty() {
                     agents::reconcile(&mut core, changes.panes);
                 }
@@ -339,10 +468,16 @@ struct Snapshot {
     statuses: Vec<PaneStatus>,
 }
 
-fn apply_snapshot(m: &mut Mirror, snap: Snapshot) -> BTreeSet<String> {
+fn apply_snapshot(m: &mut Mirror, snap: Snapshot, server: Option<&str>) -> BTreeSet<String> {
     let mut changed = BTreeSet::new();
     if let Some(live) = &snap.all_sessions {
-        changed.extend(m.retain_sessions(Kind::Rex, live).panes);
+        changed.extend(m.retain_sessions_on(Kind::Rex, server, live).panes);
+    }
+    for s in &snap.sessions {
+        remember(&s.session.session_id, server);
+        for b in &s.blocks {
+            remember(&b.0, server);
+        }
     }
     for s in snap.sessions {
         changed.extend(m.apply_session(s).panes);
@@ -433,29 +568,93 @@ async fn fetch_session(rex: &Rex, sid: &str) -> Result<SessionSnapshot> {
                 .collect()
         })
         .unwrap_or_default();
-    Ok(SessionSnapshot { session: Session { runtime: Kind::Rex, session_id: sid.to_string(), label: view["label"].as_str().unwrap_or_default().to_string(), windows }, blocks })
+    let session = Session { runtime: Kind::Rex, session_id: sid.to_string(), label: view["label"].as_str().unwrap_or_default().to_string(), windows, host: rex.server.clone() };
+    Ok(SessionSnapshot { session, blocks })
 }
 
 /// Fetch some sessions again (or the whole list, with `None`). Status is
 /// fetched only for panes new to the mirror; events keep the rest current.
 async fn resync(shared: &Shared, rex: &Rex, only: Option<BTreeSet<String>>) -> Result<()> {
-    let known: BTreeSet<String> = shared.lock().mirror.panes.values().filter(|p| p.runtime == Kind::Rex).map(|p| p.block_id.clone()).collect();
+    let server = rex.server.as_deref();
+    let known: BTreeSet<String> = shared.lock().mirror.panes.values().filter(|p| p.runtime == Kind::Rex && p.host.as_deref() == server).map(|p| p.block_id.clone()).collect();
     let sessions = match only {
         Some(s) => s,
         None => {
             let list = rex.session_list().await?;
             let ids: BTreeSet<String> = list["sessions"].as_array().map(|a| a.iter().filter_map(|s| s["session_id"].as_str().map(str::to_string)).collect()).unwrap_or_default();
             let mut core = shared.lock();
-            let changed = core.mirror.retain_sessions(Kind::Rex, &ids).panes;
+            let changed = core.mirror.retain_sessions_on(Kind::Rex, server, &ids).panes;
             agents::reconcile(&mut core, changed);
             ids
         }
     };
     let snap = snapshot(rex, Some((sessions, known))).await?;
     let mut core = shared.lock();
-    let changed = apply_snapshot(&mut core.mirror, snap);
+    let changed = apply_snapshot(&mut core.mirror, snap, server);
+    note_terminal(&core.mirror, server);
     agents::reconcile(&mut core, changed);
     Ok(())
+}
+
+/// Keep a terminal on a host for listing its folders: one in its
+/// `wheelhouse` session first, else any.
+fn note_terminal(m: &Mirror, server: Option<&str>) {
+    let Some(h) = server else { return };
+    let mut terms: Vec<&Pane> = m.panes.values().filter(|p| p.runtime == Kind::Rex && p.host.as_deref() == Some(h) && p.creator == TERMINAL).collect();
+    terms.sort_by_key(|p| (m.session_label(&p.session_id) != crate::start::SESSION, p.block_id.clone()));
+    let mut t = HOST_TERMINALS.lock().unwrap_or_else(|e| e.into_inner());
+    match terms.first() {
+        Some(p) => {
+            t.insert(h.to_string(), (p.session_id.clone(), p.block_id.clone()));
+        }
+        None => {
+            t.remove(h);
+        }
+    }
+}
+
+/// Apply one line of a server's `rex events --all --json`: the local
+/// server's (`None`) or a host's, whose sessions and panes it notes as on
+/// that host.
+pub fn apply_event_on(m: &mut Mirror, ev: &Value, server: Option<&str>) -> Changes {
+    if let Some(h) = server {
+        let p = &ev["payload"];
+        if let Some(sid) = p["session_id"].as_str() {
+            remember(sid, Some(h));
+        }
+        if let Some(b) = p["event"]["payload"]["block_id"].as_str() {
+            remember(b, Some(h));
+        }
+    }
+    apply_event(m, ev)
+}
+
+/// The Rex hosts' followers: one for each host in `rex hosts`, started when
+/// it's added and stopped when it's taken out, the list read every minute.
+/// A host that's gone takes its panes out of the mirror with it.
+pub async fn follow_hosts(shared: Shared) {
+    let mut running: std::collections::BTreeMap<String, tokio::task::JoinHandle<()>> = std::collections::BTreeMap::new();
+    loop {
+        if let Ok(hosts) = Rex::default().hosts().await {
+            let labels: BTreeSet<String> = hosts.iter().filter_map(host_label).filter(|l| crate::hosts::Host::parse(&format!("rex:{l}")).is_ok()).map(str::to_string).collect();
+            for l in &labels {
+                running.entry(l.clone()).or_insert_with(|| tokio::spawn(follow_server(shared.clone(), Some(l.clone()))));
+            }
+            let gone: Vec<String> = running.keys().filter(|l| !labels.contains(*l)).cloned().collect();
+            for l in gone {
+                if let Some(t) = running.remove(&l) {
+                    t.abort();
+                }
+                HOST_TERMINALS.lock().unwrap_or_else(|e| e.into_inner()).remove(&l);
+                let mut core = shared.lock();
+                let changed = core.mirror.replace_on(Kind::Rex, Some(&l), Mirror::default());
+                core.mirror.drop_host_link(&l);
+                agents::reconcile(&mut core, changed);
+                say!("stopped following Rex on {l}: it's no longer in rex hosts");
+            }
+        }
+        sleep(Duration::from_secs(60)).await;
+    }
 }
 
 /// Apply one line of `rex events --all --json`.
@@ -549,4 +748,42 @@ fn apply_block_event(m: &mut Mirror, sid: &str, p: &Value, changes: &mut Changes
 
 fn s(v: &Value) -> Option<String> {
     v.as_str().map(str::to_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_call_goes_to_the_server_its_session_or_pane_is_on() {
+        remember("session:rt-a", Some("rt-studio"));
+        remember("block:rt-b", Some("rt-studio"));
+        let r = Rex::default();
+        assert_eq!(r.server_for(&["run", "-s", "session:rt-a", "--label", "x"]).as_deref(), Some("rt-studio"));
+        assert_eq!(r.server_for(&["send-key", "-s", "session:rt-local", "-b", "block:rt-b", "enter"]).as_deref(), Some("rt-studio"));
+        assert_eq!(r.server_for(&["run", "-s", "session:rt-local"]), None, "the local server's");
+        assert_eq!(r.server_for(&["session", "list"]), None);
+        assert_eq!(Rex::on(Some("rt-other")).server_for(&["new", "x"]).as_deref(), Some("rt-other"));
+        remember("session:rt-a", None);
+        assert_eq!(r.server_for(&["run", "-s", "session:rt-a"]), None, "forgotten");
+        // An agent the record says is on a host is that host's before its follower has it.
+        crate::runtime::note_host("block:rt-c", "rex:rt-studio");
+        crate::runtime::note_host("herdr:dgx/t1", "herdr:dgx");
+        assert_eq!(host_of("block:rt-c").as_deref(), Some("rt-studio"));
+        assert!(mine("block:rt-c", Some("rt-studio")) && !mine("block:rt-c", None), "the local server never releases it");
+        assert!(mine("block:rt-d", None) && !mine("herdr:t1", None));
+    }
+
+    #[test]
+    fn a_hosts_listing_is_read_by_label_and_list_dir_by_folders() {
+        assert_eq!(host_label(&json!({ "label": "studio" })), Some("studio"));
+        assert_eq!(host_label(&json!({ "host": { "label": "studio" } })), Some("studio"));
+        assert_eq!(host_label(&json!({ "host": {} })), None);
+        let l = listing_of(&json!({
+            "path": "/home/jt", "home": "/home/jt", "status": "ok", "truncated": true,
+            "entries": [{ "name": "git" }, { "name": ".cache" }, { "name": "notes.txt", "file": true }, { "name": "a/b" }]
+        }));
+        assert_eq!(l.dirs, vec![("git".to_string(), false)]);
+        assert!(l.more && l.abs == "/home/jt");
+    }
 }

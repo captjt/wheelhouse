@@ -44,6 +44,12 @@ pub fn pane_id(address: &str) -> String {
     format!("{PREFIX}{address}")
 }
 
+/// The machine a pane runs on: `dgx` for `herdr:dgx/t7`, none for one on
+/// this Mac (`herdr:t7`).
+pub fn machine_of(block: &str) -> Option<&str> {
+    block.strip_prefix(PREFIX)?.split_once('/').map(|(m, _)| m).filter(|m| !m.is_empty())
+}
+
 /// A pane id's terminal address: `herdr:t2h` → `t2h`.
 fn address(block: &str) -> &str {
     block.strip_prefix(PREFIX).unwrap_or(block)
@@ -165,7 +171,37 @@ impl Herdr {
 
     /// Start `argv` in a new terminal labelled for the space `name` and
     /// either a tab of its own or the anchor's.
-    pub async fn open(&self, name: &str, label: &str, cwd: &str, argv: &[String], place: Place<'_>) -> Result<Created> {
+    /// The machines herdr-core reaches (`hc machine ls`): each one's `name`,
+    /// `host`, and `state` (connected, connecting, needs_login, unreachable).
+    pub async fn machines(&self) -> Result<Vec<Value>> {
+        if !installed() {
+            bail!("herdr-core isn't installed");
+        }
+        let v = self.hc_json(&["machine", "ls", "--json"]).await?;
+        Ok(v["machines"].as_array().cloned().unwrap_or_default())
+    }
+
+    /// Run `argv` on `machine` with no terminal (`hc exec --on`), as given,
+    /// no shell between: what it wrote, or an error with what it said.
+    pub async fn exec_on(&self, machine: &str, argv: &[&str]) -> Result<Vec<u8>> {
+        use base64::Engine;
+        let mut args = vec!["exec", "--json", "--timeout", "20", "--on", machine, "--"];
+        args.extend(argv);
+        let v = self.hc_json(&args).await?;
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let out = b64.decode(v["stdout"].as_str().unwrap_or_default()).context("hc exec: its output")?;
+        if v["code"].as_i64() != Some(0) || v["timed_out"].as_bool() == Some(true) {
+            let err = b64.decode(v["stderr"].as_str().unwrap_or_default()).unwrap_or_default();
+            let err = String::from_utf8_lossy(&err);
+            let why = if v["timed_out"].as_bool() == Some(true) { "it took too long".to_string() } else { err.trim().chars().take(300).collect() };
+            bail!("on {machine}: {}", if why.is_empty() { format!("exit {}", v["code"]) } else { why });
+        }
+        Ok(out)
+    }
+
+    /// `on`: the machine to open it on (`hc run --on`), none for this Mac.
+    /// Its address is then `machine/t7`.
+    pub async fn open(&self, name: &str, label: &str, cwd: &str, argv: &[String], place: Place<'_>, on: Option<&str>) -> Result<Created> {
         let space = slug(name);
         let (tab, tab_name, new_tab) = match place {
             Place::Tab => (format!("{space}.{}", slug(label)), label.to_string(), true),
@@ -187,6 +223,9 @@ impl Herdr {
             format!("wh.pane={label}"),
         ];
         let mut args: Vec<&str> = vec!["run", "--bg", "--json", "--no-parent", "--no-notify", "--cwd", cwd];
+        if let Some(m) = on {
+            args.extend(["--on", m]);
+        }
         for l in &labels {
             args.extend(["--label", l]);
         }
@@ -325,6 +364,7 @@ fn build(terms: &BTreeMap<String, Term>) -> Mirror {
             session_id: sid.clone(),
             label: labels["wh.session"].as_str().or(where_space).map(str::to_string).unwrap_or_else(|| if space.is_empty() { "herdr".into() } else { space.to_string() }),
             windows: vec![],
+            host: None,
         });
         let window_id = labels["herdr.tab"].as_str().map(|t| format!("{TAB}{t}"));
         if let Some(w) = &window_id

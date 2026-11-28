@@ -87,6 +87,8 @@ pub fn load(core: &mut Core) -> Result<()> {
             if core.agents.by_block.get(&a.agent.block).is_some_and(|cur| cur.session.is_some() || a.session.is_none()) {
                 continue;
             }
+            // An agent on a Rex host stays that host's, even before its follower connects.
+            crate::runtime::note_host(&a.agent.block, &a.agent.host);
             core.agents.by_block.insert(a.agent.block.clone(), Tracked::on(&st.id, &a.agent.app, a.session.clone()));
         }
     }
@@ -169,11 +171,11 @@ pub fn tick(core: &mut Core) {
 fn agent_ref(core: &Core, p: &Pane) -> AgentRef {
     AgentRef {
         app: p.app().unwrap_or("agent").to_string(),
-        host: "local".into(),
+        host: crate::runtime::host_id(&p.block_id),
         block: p.block_id.clone(),
         rex_session: core.mirror.session_label(&p.session_id).to_string(),
         pane: p.label.clone(),
-        cwd: p.cwd.as_deref().map(crate::paths::tilde),
+        cwd: p.cwd.as_deref().map(|c| if p.host.is_some() { c.to_string() } else { crate::paths::tilde(c) }),
     }
 }
 
@@ -732,6 +734,9 @@ pub struct Live {
     pub block: String,
     /// The runtime the pane is in: `rex`, `herdr`.
     pub runtime: crate::runtime::Kind,
+    /// The machine it runs on (a Rex host, a Herdr machine), none for this Mac.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
     /// The record that the state comes from, for answering its prompt.
     pub record: Option<String>,
     /// Whether Wheelhouse can answer this prompt with a key.
@@ -766,6 +771,7 @@ pub fn live(core: &Core, block: &str) -> Option<Live> {
     Some(Live {
         block: block.to_string(),
         runtime: p.runtime,
+        host: p.host.clone(),
         record: h.map(|r| r.id.clone()),
         answerable,
         short,
@@ -778,7 +784,8 @@ pub fn live(core: &Core, block: &str) -> Option<Live> {
         since: h.and_then(|r| r.updated_at.clone()),
         rex_session: core.mirror.session_label(&p.session_id).to_string(),
         pane: p.label.clone(),
-        cwd: p.cwd.as_deref().map(crate::paths::tilde),
+        // A folder on another machine isn't under this Mac's home.
+        cwd: p.cwd.as_deref().map(|c| if p.host.is_some() { c.to_string() } else { crate::paths::tilde(c) }),
     })
 }
 
@@ -1388,9 +1395,10 @@ mod tests {
     #[test]
     fn a_reviews_panes_join_its_docket_which_only_the_protocol_ends() {
         let mut core = test_core();
-        core.mirror
-            .sessions
-            .insert("s1".into(), crate::mirror::Session { runtime: crate::runtime::Kind::Rex, session_id: "s1".into(), label: crate::review::session_name(), windows: vec![] });
+        core.mirror.sessions.insert(
+            "s1".into(),
+            crate::mirror::Session { runtime: crate::runtime::Kind::Rex, session_id: "s1".into(), label: crate::review::session_name(), windows: vec![], host: None },
+        );
         let mut p = crate::review::pr::Pr::new("acme/api", 341);
         p.title = Some("Add rate limiting".into());
         p.state = "reviewing".into();

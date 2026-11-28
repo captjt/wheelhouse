@@ -64,7 +64,7 @@ pub async fn open_in(shared: &Shared, name: &str, label: &str, cwd: &str, argv: 
     let rt = runtime::spawn_kind().get();
     let session = session_named(shared, name);
     let fresh = session.is_none();
-    let c = rt.open(session.as_deref(), name, label, cwd, argv, place).await?;
+    let c = rt.open(session.as_deref(), name, label, cwd, argv, place, None).await?;
     if fresh {
         // Wait for the mirror to see the new session, so the next pane
         // goes in it.

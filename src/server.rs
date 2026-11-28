@@ -86,6 +86,8 @@ pub fn router(shared: Shared) -> Router {
         .route("/api/leave", post(leave_docket))
         .route("/api/agents/start", post(start_agent))
         .route("/api/folders", get(folders_list))
+        .route("/api/hosts", get(hosts_list))
+        .route("/api/hosts/browse", get(hosts_browse))
         .route("/api/hub/stop", post(hub_stop))
         .route("/api/push/key", get(push_key))
         .route("/api/push/subscribe", post(push_subscribe))
@@ -1565,10 +1567,13 @@ struct StartReq {
     /// Work on this docket instead of opening a new one.
     #[serde(default)]
     docket: Option<String>,
+    /// Where: `local`, `herdr:<machine>` or `rex:<host>` (crate::hosts).
+    #[serde(default)]
+    host: Option<String>,
 }
 
 async fn start_agent(State(shared): State<Shared>, Json(req): Json<StartReq>) -> ApiResult {
-    crate::start::start(&shared, &req.app, &req.cwd, req.prompt.as_deref(), req.title.as_deref(), req.docket.as_deref())
+    crate::start::start(&shared, &req.app, &req.cwd, req.prompt.as_deref(), req.title.as_deref(), req.docket.as_deref(), req.host.as_deref())
         .await
         .map(Json)
         .map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))
@@ -1583,6 +1588,25 @@ struct FoldersQ {
 /// Where an agent could start, and where this docket's should.
 async fn folders_list(State(shared): State<Shared>, axum::extract::Query(q): axum::extract::Query<FoldersQ>) -> ApiResult {
     crate::start::folders(&shared, q.docket.as_deref()).await.map(Json).map_err(internal)
+}
+
+/// Where an agent can start: this Mac, each Herdr machine and each Rex host.
+async fn hosts_list(State(shared): State<Shared>) -> ApiResult {
+    Ok(Json(crate::hosts::list(&shared).await))
+}
+
+#[derive(Deserialize)]
+struct BrowseQ {
+    #[serde(default)]
+    host: String,
+    #[serde(default)]
+    path: String,
+}
+
+/// The folders in one folder on a host, to pick where an agent starts.
+async fn hosts_browse(axum::extract::Query(q): axum::extract::Query<BrowseQ>) -> ApiResult {
+    let host = crate::hosts::Host::parse(&q.host).map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    crate::hosts::browse(&host, &q.path).await.map(Json).map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))
 }
 
 /// Stop this hub, so `wh up` can hand over to launchd. Not on the tailnet.

@@ -15,6 +15,9 @@
 # answers a blocked agent, which goes idle. Adding to "restarts" ends the
 # event stream, as a core restart does. Run as herdr-app (WH_HERDR_APP
 # pointing at scripts/fake-herdr-app), `do agent.focus` is kept in "focused".
+# "machines": [{name, state, home}] are other machines: `run --on` one
+# starts a terminal there (`name/t7`), and `exec --on` runs on this Mac
+# with HOME and the folder set to its "home".
 set -euo pipefail
 world=${WH_HC_WORLD:?set WH_HC_WORLD to a world file}
 [ -f "$world" ] || echo '{"terminals": [], "sent": [], "n": 0}' >"$world"
@@ -53,10 +56,11 @@ case $cmd in
     ;;
   run)
     # run --bg --json --no-parent --no-notify --cwd DIR --label K=V... -- ARGV
-    cwd=/ labels='{}'
+    cwd=/ labels='{}' on=""
     while [ $# -gt 0 ] && [ "$1" != -- ]; do
       case $1 in
         --cwd) cwd=$2; shift ;;
+        --on) on=$2; shift ;;
         --label) labels=$(jq -c --arg kv "$2" '. + {($kv | split("=")[0]): ($kv | split("=")[1:] | join("="))}' <<<"$labels"); shift ;;
       esac
       shift
@@ -64,6 +68,14 @@ case $cmd in
     until mkdir "$world.lock" 2>/dev/null; do sleep 0.05; done
     n=$(( $(jq '.n // 0' "$world") + 1 ))
     addr="t$n"
+    if [ -n "$on" ]; then
+      if [ "$(jq --arg m "$on" '[.machines[]? | select(.name == $m)] | length' "$world")" = 0 ]; then
+        rmdir "$world.lock"
+        echo "{\"error\":{\"kind\":\"machine_unknown\",\"message\":\"no machine $on\"}}"
+        exit 1
+      fi
+      addr="$on/t$n"
+    fi
     jq --arg a "$addr" --arg c "$cwd" --argjson l "$labels" --argjson n "$n" --argjson ms "$(now_ms)" \
       '.n = $n | .terminals += [{address: $a, state: "live", cwd: $c, labels: $l, name: null,
          status: {state: "idle", app: "claude-code"}, status_ms: $ms, foreground: {name: "claude", cwd: $c}}]' \
@@ -131,6 +143,30 @@ case $cmd in
     ;;
   ls)
     jq -c '{terminals: [.terminals[] | select(.state == "live") | {address, state, cwd}]}' "$world"
+    ;;
+  machine)
+    # machine ls --json
+    jq -c '{machines: [.machines[]? | {name, host: .name, state: (.state // "connected"), target: .name, id: .name, version: "0"}]}' "$world"
+    ;;
+  exec)
+    # exec --json [--timeout N] [--on M] -- ARGV: run here, as if there.
+    on=""
+    while [ $# -gt 0 ] && [ "$1" != -- ]; do
+      case $1 in --on) on=$2; shift ;; --timeout) shift ;; esac
+      shift
+    done
+    shift
+    home=$HOME
+    if [ -n "$on" ]; then
+      home=$(jq -r --arg m "$on" '[.machines[]? | select(.name == $m) | .home][0] // empty' "$world")
+      [ -n "$home" ] || { echo "{\"error\":{\"kind\":\"machine_unknown\",\"message\":\"no machine $on\"}}"; exit 1; }
+    fi
+    out=$(mktemp) err=$(mktemp)
+    code=0
+    (cd "$home" && HOME=$home "$@") >"$out" 2>"$err" || code=$?
+    jq -nc --arg o "$(base64 <"$out" | tr -d '\n')" --arg e "$(base64 <"$err" | tr -d '\n')" --argjson c "$code" \
+      '{code: $c, stdout: $o, stderr: $e, truncated: false, timed_out: false, ms: 1, signal: null}'
+    rm -f "$out" "$err"
     ;;
   *) echo '{}' ;;
 esac

@@ -2074,6 +2074,379 @@ code {
   text-overflow: ellipsis;
 }
 
+/* ---- where an agent starts: a host and a folder (Where.tsx) ---- */
+.where {
+  display: flex;
+  flex-direction: column;
+}
+.where-hosts {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.where-host {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 13px;
+  border: 1px solid var(--line-2);
+  color: var(--text-2);
+  font-size: 12px;
+  max-width: 100%;
+}
+.where-host.on {
+  background: var(--sel);
+  border-color: color-mix(in oklch, var(--focus) 55%, var(--line-2));
+  color: var(--text);
+}
+.where-host:disabled {
+  opacity: 0.55;
+}
+.where-host-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.where-host-note {
+  color: var(--faint);
+  font-size: 11px;
+}
+.where-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+.where-dot.k-rex {
+  background: var(--working);
+}
+.where-dot.k-herdr {
+  background: var(--focus);
+}
+.where-field {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  gap: 6px;
+}
+.where-field .nd-input {
+  min-width: 0;
+}
+.where-browse {
+  flex: none;
+  height: auto;
+}
+.where-browse.on {
+  background: var(--sel);
+  color: var(--text);
+}
+.where-recent {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 2px 0 6px 62px;
+}
+.where-chip {
+  max-width: 100%;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 6px;
+  background: var(--hover);
+  color: var(--text-2);
+  font: 12px var(--mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.where-chip.on {
+  background: var(--sel);
+  color: var(--text);
+  box-shadow: 0 0 0 1px var(--line-2);
+}
+.where-browser {
+  margin: 2px 0 8px 62px;
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+  background: var(--control);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.where-browser.loading .where-list {
+  opacity: 0.6;
+}
+.where-crumbs {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--line);
+  font: 12px var(--mono);
+}
+.where-crumb {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  color: var(--faint);
+}
+.where-crumb button {
+  padding: 2px 4px;
+  border-radius: 4px;
+  color: var(--focus);
+}
+.where-crumb button:disabled {
+  color: var(--text);
+  font-weight: 600;
+}
+.where-filter {
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  background: transparent;
+  color: var(--text);
+  font: 12.5px var(--sans);
+  padding: 7px 10px;
+  outline: none;
+}
+.where-list {
+  max-height: 220px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 4px;
+}
+.where-dir {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 30px;
+  padding: 0 8px;
+  border-radius: 6px;
+  color: var(--text-2);
+  text-align: left;
+}
+.where-dir:hover {
+  background: var(--hover);
+}
+.where-dir > .glyph:first-child {
+  color: var(--muted);
+}
+.where-dir > .glyph:last-child {
+  color: var(--faint);
+}
+.where-dir-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+}
+.where-empty {
+  padding: 10px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.where-error {
+  color: var(--error);
+}
+.where-use {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-top: 1px solid var(--line);
+}
+.where-use-path {
+  flex: 1;
+  min-width: 0;
+  font: 12px var(--mono);
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  direction: rtl;
+  text-align: left;
+}
+
+/* ---- New docket and Start an agent on a phone: a sheet of their own ---- */
+.modal-sheet.new-docket .sheet-body {
+  overflow-y: auto;
+}
+.modal-sheet .nd-head {
+  flex-wrap: wrap;
+  row-gap: 10px;
+  margin-bottom: 14px;
+}
+.modal-sheet .nd-crumb {
+  display: none;
+}
+.modal-sheet .nd-name {
+  font-size: 17px;
+  font-weight: 600;
+  color: var(--text);
+}
+.modal-sheet .nd-for {
+  max-width: 60%;
+  font-size: 13px;
+}
+.modal-sheet .nd-modes {
+  flex-basis: 100%;
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  padding: 3px;
+  border-radius: 9px;
+}
+.modal-sheet.new-docket .nd-head .nd-modes button {
+  width: auto;
+  height: 32px;
+  padding: 0 4px;
+  border-radius: 7px;
+  font-size: 13px;
+  white-space: nowrap;
+}
+/* 16px or more: Safari zooms into a smaller field it focuses. */
+.modal-sheet .nd-title {
+  font-size: 21px;
+}
+.modal-sheet .nd-note,
+.modal-sheet .nd-input,
+.modal-sheet .where-filter,
+.modal-sheet .set-select {
+  font-size: 16px;
+}
+.modal-sheet .nd-note {
+  min-height: 96px;
+}
+.modal-sheet .nd-row {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  padding: 8px 0;
+}
+.modal-sheet .nd-label {
+  width: auto;
+  font-size: 12px;
+  font-weight: 500;
+}
+.modal-sheet .nd-input {
+  height: 40px;
+  padding: 0 11px;
+  border-radius: 9px;
+}
+.modal-sheet .where-browse {
+  padding: 0 12px;
+  border-radius: 9px;
+  font-size: 14px;
+}
+.modal-sheet .where-recent,
+.modal-sheet .where-browser {
+  margin-left: 0;
+  padding-left: 0;
+}
+.modal-sheet .where-recent {
+  margin-top: -2px;
+}
+.modal-sheet .where-host {
+  height: 34px;
+  padding: 0 13px;
+  border-radius: 17px;
+  font-size: 14px;
+}
+.modal-sheet .where-chip {
+  height: 32px;
+  padding: 0 11px;
+  font-size: 13px;
+}
+.modal-sheet .where-list {
+  max-height: 34vh;
+}
+.modal-sheet .where-dir {
+  min-height: 44px;
+  font-size: 15px;
+}
+.modal-sheet .where-dir-name {
+  font-size: 15px;
+}
+.modal-sheet .where-crumbs {
+  font-size: 14px;
+  padding: 8px 10px;
+}
+.modal-sheet .where-crumb button {
+  padding: 4px 6px;
+}
+.modal-sheet .where-use .btn {
+  height: 36px;
+  padding: 0 14px;
+  font-size: 14px;
+}
+.modal-sheet .nd-row .seg {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  padding: 3px;
+  border-radius: 9px;
+}
+.modal-sheet .nd-row .seg button {
+  height: 34px;
+  padding: 0 4px;
+  font-size: 13px;
+  border-radius: 7px;
+  white-space: nowrap;
+}
+.modal-sheet .nd-on {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  margin: 6px 0 10px;
+}
+.modal-sheet .nd-on .set-select {
+  height: 40px;
+  border-radius: 9px;
+}
+/* The action at the foot of the sheet, under the thumb; no keys on a phone. */
+.modal-sheet .kbd {
+  display: none;
+}
+.modal-sheet .nd-foot {
+  margin-top: auto;
+  flex-wrap: wrap;
+  row-gap: 10px;
+  padding-top: 14px;
+}
+.modal-sheet .nd-foot .spacer {
+  display: none;
+}
+.modal-sheet .nd-hint {
+  order: -1;
+  flex-basis: 100%;
+  line-height: 1.45;
+}
+.modal-sheet .nd-go {
+  flex: 1;
+  height: 46px;
+  justify-content: center;
+  border-radius: 11px;
+  font-size: 16px;
+}
+.modal-sheet .nd-file {
+  height: 46px;
+  padding: 0 14px;
+  border-radius: 11px;
+  font-size: 15px;
+  box-shadow: 0 0 0 1px var(--line-2);
+}
+.modal-sheet .nd-foot .chip {
+  height: 46px;
+  padding: 0 14px;
+  border-radius: 11px;
+  font-size: 14px;
+}
+
 /* ---- review previews ---- */
 
 .modal.preview-modal {

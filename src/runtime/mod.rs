@@ -59,7 +59,7 @@ impl Kind {
 
     pub fn get(self) -> Runtime {
         match self {
-            Kind::Rex => Runtime::Rex(rex::Rex),
+            Kind::Rex => Runtime::Rex(rex::Rex::default()),
             Kind::Herdr => Runtime::Herdr(herdr::Herdr),
         }
     }
@@ -69,6 +69,25 @@ impl Kind {
 /// of ours, so anything without one is Rex's.
 pub fn of(id: &str) -> Kind {
     if id.starts_with(herdr::PREFIX) { Kind::Herdr } else { Kind::Rex }
+}
+
+/// Where the pane `block` runs, as a host id (crate::hosts): `local`,
+/// `rex:<host>` or `herdr:<machine>`.
+pub fn host_id(block: &str) -> String {
+    match of(block) {
+        Kind::Rex => rex::host_of(block).map_or_else(|| "local".to_string(), |h| format!("rex:{h}")),
+        Kind::Herdr => herdr::machine_of(block).map_or_else(|| "local".to_string(), |m| format!("herdr:{m}")),
+    }
+}
+
+/// Note where an agent the record knows runs, from its `host`, so calls
+/// about its pane go to its server before that server's follower has it.
+pub fn note_host(block: &str, host: &str) {
+    if of(block) == Kind::Rex
+        && let Some(h) = host.strip_prefix("rex:")
+    {
+        rex::remember(block, Some(h));
+    }
 }
 
 /// The runtime of the pane or session `id`.
@@ -225,8 +244,10 @@ impl Runtime {
 
     /// Open `argv` in a pane labelled `label`, in `cwd`, without taking
     /// focus: in the session `session` (an id), or a new session named
-    /// `name` when it's `None`.
-    pub async fn open(&self, session: Option<&str>, name: &str, label: &str, cwd: &str, argv: &[String], place: Place<'_>) -> Result<Created> {
+    /// `name` when it's `None`. `on`: another machine (Herdr) or server
+    /// (Rex) to open it on, none for this Mac.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn open(&self, session: Option<&str>, name: &str, label: &str, cwd: &str, argv: &[String], place: Place<'_>, on: Option<&str>) -> Result<Created> {
         // An anchor in another runtime (the setting changed mid-task) can't
         // be split: the pane gets a tab of its own.
         let place = match place {
@@ -234,20 +255,30 @@ impl Runtime {
             p => p,
         };
         match self {
-            Runtime::Rex(r) => match session {
-                Some(sid) => {
-                    let split = match place {
-                        Place::Tab => None,
-                        Place::Beside { anchor, dir } => Some((dir, anchor)),
-                    };
-                    r.run_in(sid, label, cwd, argv, split).await
-                }
-                None => {
-                    let a: Vec<&str> = argv.iter().map(String::as_str).collect();
-                    r.start(None, name, label, cwd, &a).await
-                }
-            },
-            Runtime::Herdr(h) => h.open(name, label, cwd, argv, place).await,
+            Runtime::Rex(r) => {
+                let r = match on {
+                    Some(h) => rex::Rex::on(Some(h)),
+                    None => r.clone(),
+                };
+                let c = match session {
+                    Some(sid) => {
+                        let split = match place {
+                            Place::Tab => None,
+                            Place::Beside { anchor, dir } => Some((dir, anchor)),
+                        };
+                        r.run_in(sid, label, cwd, argv, split).await?
+                    }
+                    None => {
+                        let a: Vec<&str> = argv.iter().map(String::as_str).collect();
+                        r.start(None, name, label, cwd, &a).await?
+                    }
+                };
+                // Calls about it go to its server from now on.
+                rex::remember(&c.session_id, r.server.as_deref());
+                rex::remember(&c.block_id, r.server.as_deref());
+                Ok(c)
+            }
+            Runtime::Herdr(h) => h.open(name, label, cwd, argv, place, on).await,
         }
     }
 

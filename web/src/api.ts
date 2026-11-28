@@ -58,6 +58,8 @@ export type Live = {
   block: string;
   /** The runtime the pane is in (older hubs leave it out: Rex). */
   runtime?: RuntimeName;
+  /** The machine it runs on (a Rex host, a Herdr machine), none for this Mac. */
+  host?: string | null;
   record?: string | null;
   /** Wheelhouse can answer this prompt with a key (a Claude Code permission). */
   answerable?: boolean;
