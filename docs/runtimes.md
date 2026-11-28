@@ -47,6 +47,41 @@ running keeps its panes where they are: every pane is driven by its own
 runtime, whatever the setting says now. A pane opened beside one in the
 other runtime gets a tab of its own.
 
+## Agents on other hosts
+
+An agent can run on another machine: a **Herdr machine** (one you added
+with `hc machine add`) or a **Rex host** (one in `rex hosts`). New
+docket's Agent mode and Start an agent list them beside This Mac, and
+let you browse that host's folders or type a path there. Wheelhouse
+doesn't add hosts; set them up in Herdr or Rex, and they appear.
+
+| | Herdr machine | Rex host |
+| --- | --- | --- |
+| Opens with | `hc run --on dgx` | `rex -S studio run` |
+| Its pane | `herdr:dgx/t7` | its Rex block, on that server |
+| Followed by | the Herdr follower (herdr-core streams every machine's terminals) | a follower of its own, beside the local one |
+| Folders from | `hc exec --on dgx`, the path an argument | `list_dir`, through a terminal there |
+| Ready when | herdr-core says it's connected | its follower is connected |
+
+The hub follows each Rex host's server as it follows the local one, and
+keeps which server every session and pane is on, so a message, a key or
+an approval goes to the agent's own server. Each follower replaces only
+its own server's part of the mirror. An agent on a host is that host's
+from the record as soon as the hub starts, so a hub that comes back
+before the host answers never takes it for a pane that closed. A host
+taken out of `rex hosts` is stopped being followed within a minute.
+
+An agent on another machine runs through that machine's own login shell
+(`$SHELL -i -l`), so it gets that machine's PATH, not this Mac's. Its
+hooks and `wh` are that machine's affair: without them there, the docket
+still follows its status and you still approve, message and read it from
+Wheelhouse, but the agent can't run `wh brief` itself.
+
+```sh
+curl -s http://127.0.0.1:7500/api/hosts                       # every host, and whether it's ready
+curl -s 'http://127.0.0.1:7500/api/hosts/browse?host=herdr:dgx&path=~/git'
+```
+
 ## Agents across runtimes
 
 Agents in Rex and in Herdr work together as if they shared one
@@ -144,8 +179,9 @@ same. `Live` adds `runtime` for the apps, and `/api/state` lists
   agents tracked side by side.
 - `just e2e` runs the Build end to end twice: once in Rex
   (`scripts/fake-rex`), once in Herdr (`scripts/fake-hc`); then both
-  together (`scripts/runtimes-e2e.sh`), and several agents across both on
-  one docket (`scripts/shared-e2e.sh`).
+  together (`scripts/runtimes-e2e.sh`), agents on a Rex host and a Herdr
+  machine (`scripts/hosts-e2e.sh`), and several agents across both on one
+  docket (`scripts/shared-e2e.sh`).
 - `WH_HC` and `WH_HERDR_APP` move the hub's `hc` and `herdr-app`, as
   `WH_REX` moves `rex`. The e2e, the screenshots and Wheelhouse Dev set
   them, so none of them reaches your own Herdr.

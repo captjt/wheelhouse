@@ -21,7 +21,8 @@ pub fn session(shared: &Shared) -> Option<String> {
 pub fn session_named(shared: &Shared, name: &str) -> Option<String> {
     let kind = runtime::spawn_kind();
     let core = shared.lock();
-    core.mirror.sessions.values().find(|s| s.runtime == kind && s.label == name).map(|s| s.session_id.clone())
+    // This Mac's server's: a Rex host running Wheelhouse has sessions of its own by these names.
+    core.mirror.sessions.values().find(|s| s.runtime == kind && s.label == name && s.host.is_none()).map(|s| s.session_id.clone())
 }
 
 /// A pane's root state and when it last changed, or `None` if it's gone.
@@ -46,7 +47,7 @@ pub fn find_in(shared: &Shared, session: Option<&str>, name: &str, label: &str) 
         Some(s) => s.to_string(),
         None => {
             let kind = runtime::spawn_kind();
-            core.mirror.sessions.values().find(|s| s.runtime == kind && s.label == name)?.session_id.clone()
+            core.mirror.sessions.values().find(|s| s.runtime == kind && s.label == name && s.host.is_none())?.session_id.clone()
         }
     };
     core.mirror.panes.values().find(|p| p.session_id == sid && p.label == label).map(|p| p.block_id.clone())

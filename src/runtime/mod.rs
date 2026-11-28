@@ -273,9 +273,11 @@ impl Runtime {
                         r.start(None, name, label, cwd, &a).await?
                     }
                 };
-                // Calls about it go to its server from now on.
-                rex::remember(&c.session_id, r.server.as_deref());
-                rex::remember(&c.block_id, r.server.as_deref());
+                // Calls about it go to its server from now on: the one it
+                // was opened on, or the one its session was already on.
+                let server = r.server.clone().or_else(|| rex::host_of(&c.session_id));
+                rex::remember(&c.session_id, server.as_deref());
+                rex::remember(&c.block_id, server.as_deref());
                 Ok(c)
             }
             Runtime::Herdr(h) => h.open(name, label, cwd, argv, place, on).await,

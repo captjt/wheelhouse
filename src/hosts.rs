@@ -142,6 +142,18 @@ pub async fn browse(host: &Host, path: &str) -> Result<Value> {
 /// Where a folder resolves to on `host`, and that it's a folder there: the
 /// path an agent starts in. `~/x` becomes the host's own home's `x`.
 pub async fn resolve(host: &Host, path: &str) -> Result<String> {
+    // A Rex host lists folders only through a terminal there: with none, a
+    // full path is taken as it is (Rex refuses one that isn't there).
+    if let Host::Rex(h) = host
+        && !crate::runtime::rex::Rex::has_terminal(h)
+    {
+        let p = check_path(path)?;
+        if !p.starts_with('/') {
+            bail!("{h} has no terminal for Wheelhouse to read its folders from: give the folder's full path, from /");
+        }
+        let t = p.trim_end_matches('/');
+        return Ok(if t.is_empty() { "/".to_string() } else { t.to_string() });
+    }
     let v = browse(host, path).await.with_context(|| format!("{} isn't a folder on {}", path.trim(), host_name(host)))?;
     Ok(v["abs"].as_str().context("no folder")?.to_string())
 }

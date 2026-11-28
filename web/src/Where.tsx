@@ -10,6 +10,12 @@ import { store } from "./live";
 
 const LOCAL: HostInfo = { id: "local", kind: "local", name: "This Mac", title: "This Mac", state: "connected", ready: true };
 
+/** A host the hub hasn't said is there yet: shown, and not picked again. */
+function pending(id: string): HostInfo {
+  const [kind, name] = id.split(/:(.*)/s);
+  return { id, kind: kind === "rex" ? "rex" : "herdr", name: name || id, title: name || id, state: "checking", ready: false, note: "checking" };
+}
+
 /** The folders used last on each host, kept in this browser. */
 const recentStore = () => store<Record<string, string[]>>("startFolders", {});
 
@@ -32,18 +38,29 @@ export function WherePicker(p: {
   suggested?: string[];
   onKeyDown?: (e: React.KeyboardEvent) => void;
 }) {
-  const [hosts, setHosts] = useState<HostInfo[]>([LOCAL]);
+  // Until the hub answers, the host already picked shows as being checked,
+  // never as This Mac: what's shown is where it starts.
+  const [hosts, setHosts] = useState<HostInfo[]>(() => (p.host === "local" ? [LOCAL] : [LOCAL, pending(p.host)]));
   const [browsing, setBrowsing] = useState(false);
   useEffect(() => {
     let live = true;
+    // The host picked may have gone, or not be ready: This Mac, and none of that host's folder.
+    const fallBack = () => {
+      if (p.host === "local") return;
+      p.setHost("local");
+      p.setCwd("");
+    };
     get<HostInfo[]>("/api/hosts").then(
       (hs) => {
         if (!live) return;
         setHosts(hs.length ? hs : [LOCAL]);
-        // The host it last started on may have gone, or not be ready.
-        if (!hs.some((h) => h.id === p.host && h.ready)) p.setHost("local");
+        if (!hs.some((h) => h.id === p.host && h.ready)) fallBack();
       },
-      () => {},
+      () => {
+        if (!live) return;
+        setHosts([LOCAL]);
+        fallBack();
+      },
     );
     return () => {
       live = false;

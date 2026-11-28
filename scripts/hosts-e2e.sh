@@ -51,7 +51,7 @@ at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 jq -n --arg home "$t/home" --arg api "$t/home/code/api" --arg sh "$t/studio" --arg at "$at" '{home: $home, pasted: [], keys: [], focused: [],
   sessions: [{session_id: "session:wh", label: "wheelhouse", windows: [{window_id: "window:1", label: "planner",
     blocks: [{block_id: "block:planner-1", label: "planner", cwd: $api, process: "claude", records: [{state: "idle", app: "claude-code", updated_at: $at}]}]}]}],
-  hosts: {studio: {home: $sh, pasted: [], keys: [], focused: [], sessions: [{session_id: "session:studio-dev", label: "dev", windows: [{window_id: "window:s1", label: "shell",
+  hosts: {mac: {this_machine: true, sessions: []}, studio: {home: $sh, pasted: [], keys: [], focused: [], sessions: [{session_id: "session:studio-dev", label: "dev", windows: [{window_id: "window:s1", label: "shell",
     blocks: [{block_id: "block:studio-shell", label: "shell", cwd: $sh, process: "zsh", records: []}]}]}]}}}' >"$t/rex.json"
 jq -n --arg dgx "$t/dgx" '{terminals: [], sent: [], keys: [], focused: [], restarts: 0, n: 0, machines: [{name: "dgx", home: $dgx}]}' >"$t/hc.json"
 
@@ -98,7 +98,8 @@ step "the hosts: this Mac, the Herdr machine and the Rex host"
 until_ "the Rex host isn't followed" sh -c "curl -fsS -H 'x-wheelhouse: 1' $base/api/hosts | jq -e '.[] | select(.id == \"rex:studio\") | .ready'"
 hosts | jq -e '[.[] | {id, kind, ready}] == [{id: "local", kind: "local", ready: true}, {id: "herdr:dgx", kind: "herdr", ready: true}, {id: "rex:studio", kind: "rex", ready: true}]' >/dev/null ||
   fail "the hosts: $(hosts | jq -c '[.[] | {id, ready, note}]')"
-ok "local, herdr:dgx and rex:studio, each ready"
+grep -q "following Rex on mac" "$t/hub.log" && fail "the hub follows this Mac as a host of its own"
+ok "local, herdr:dgx and rex:studio, each ready; this Mac, listed as a host in your home, isn't one"
 
 step "each host's folders, by browsing"
 browse local "~" | jq -e '.path == "~" and ([.dirs[].name] == ["code"])' >/dev/null || fail "this Mac's home: $(browse local '~')"

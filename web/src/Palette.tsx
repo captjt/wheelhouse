@@ -205,9 +205,10 @@ export function StartAgent({ id, prompt, onClose }: { id: string; prompt?: strin
   const toast = useToast();
   const d = hub.byId.get(id);
   const [folders, setFolders] = useState<string[]>([]);
-  // An agent before it on another machine: there again.
-  const [host, setHost] = useState(d?.agent?.host && d.agent.host !== "local" ? d.agent.host : lastHost());
-  const [cwd, setCwd] = useState(d?.agent?.host && d.agent.host !== "local" ? (d.agent.cwd ?? "").replace(/^[^:/~]+:/, "") : (d?.agent?.cwd ?? ""));
+  // Where its agent before it was (this Mac included); the last host used only for a docket that had none.
+  const before = d?.agent ? d.agent.host || "local" : null;
+  const [host, setHost] = useState(before ?? lastHost());
+  const [cwd, setCwd] = useState(before && before !== "local" ? (d?.agent?.cwd ?? "").replace(/^[^:/~]+:/, "") : before ? (d?.agent?.cwd ?? "") : "");
   const [app, setApp] = useState<StartApp>(startAppFor(d?.agent?.app));
   // From the composer's /task: what to do, after reading the docket's brief.
   const [note, setNote] = useState(prompt ? `Read wh brief ${id}, then: ${prompt}` : `Read wh brief ${id}, then work on its intent.`);

@@ -73,6 +73,25 @@ whatever the setting says now.
   <Shot name="docket-herdr" alt="A docket whose agent runs in Herdr: its Herdr pane in the properties, and Open in Herdr" />
 </Shots>
 
+## Agents on other hosts
+
+An agent can run on another machine: a Herdr machine you added with
+`hc machine add`, or a Rex host in `rex hosts`. **New docket** (Agent) and
+**Start an agent** list them beside This Mac; pick one, then browse its folders
+or type a path there. Wheelhouse doesn't add hosts: set them up in Herdr or Rex,
+and they appear.
+
+- **A Herdr machine:** the agent opens with `hc run --on`, and herdr-core
+  streams its terminal with the rest.
+- **A Rex host:** the agent opens on that host's Rex server, and the hub follows
+  that server beside your own. Messages, keys and approvals go to the agent's
+  own server.
+
+An agent on another machine starts through that machine's login shell, so it
+gets that machine's PATH. Its docket follows its status, and you approve,
+message and read it from Wheelhouse; for the agent to run `wh brief` itself,
+`wh` and its hooks have to be on that machine too.
+
 ## Addresses
 
 When an agent messages another with `wh send --to`, it names it by an address:

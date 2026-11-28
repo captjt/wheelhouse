@@ -67,6 +67,11 @@ pub fn host_of(id: &str) -> Option<String> {
     hosts_map().get(id).cloned()
 }
 
+/// Forget every session and pane on `host`: it's gone from `rex hosts`.
+fn forget_host(host: &str) {
+    hosts_map().retain(|_, h| h != host);
+}
+
 /// Note that the session or pane `id` is on `host` (`None`: the local server).
 pub fn remember(id: &str, host: Option<&str>) {
     let mut m = hosts_map();
@@ -88,7 +93,9 @@ impl Rex {
     /// The server a call goes to: this `Rex`'s, else the host of the
     /// session (`-s`) or pane (`-b`) it names.
     fn server_for(&self, args: &[&str]) -> Option<String> {
-        self.server.clone().or_else(|| args.windows(2).filter(|w| w[0] == "-s" || w[0] == "-b").find_map(|w| host_of(w[1])))
+        // Up to `--`: after it are the program's own words.
+        let ours = args.iter().position(|a| *a == "--").map_or(args, |i| &args[..i]);
+        self.server.clone().or_else(|| ours.windows(2).filter(|w| w[0] == "-s" || w[0] == "-b").find_map(|w| host_of(w[1])))
     }
 
     fn command(&self, args: &[&str]) -> Command {
@@ -155,6 +162,8 @@ impl Rex {
     /// `rex focus` plus the app's `session.select`, so the pane is in front.
     pub async fn focus(&self, session: &str, block: &str, window: Option<&str>) -> Result<()> {
         self.run(&["focus", "-s", session, block], None).await?;
+        // The app's selection, on the pane's own server too.
+        let here = if self.server.is_some() { self.clone() } else { Rex::on(host_of(session).as_deref()) };
         let sel = format!("session_id={session}");
         let mut args = vec!["do", "session.select", &sel];
         let win;
@@ -163,7 +172,7 @@ impl Rex {
             args.push(&win);
         }
         // No app connected is fine: the pane is still focused in Rex.
-        let _ = self.run(&args, None).await;
+        let _ = here.run(&args, None).await;
         Ok(())
     }
 
@@ -290,14 +299,17 @@ impl Rex {
         self.api(None, "session.list", &json!({})).await
     }
 
-    /// The hosts in `rex hosts` (each with its `label`, and `reached`):
-    /// the local server's and your home's.
+    /// The other Rex servers in `rex hosts` (the local server's and your
+    /// home's), never this one: your home lists this Mac as a host for your
+    /// other devices, and following it as one would take its panes for
+    /// another machine's.
     pub async fn hosts(&self) -> Result<Vec<Value>> {
         if !rex_bin().is_file() {
             return Ok(Vec::new());
         }
+        let status = self.api(None, "server.status", &json!({})).await?;
         let v = self.run_json(&["hosts", "list", "--json"], None).await?;
-        Ok(v["hosts"].as_array().cloned().unwrap_or_default())
+        Ok(v["hosts"].as_array().into_iter().flatten().filter(|h| !is_this_server(h, &status)).cloned().collect())
     }
 
     /// The folders in `path` on the host `server`, through a terminal there
@@ -315,8 +327,31 @@ impl Rex {
             Some("denied") => bail!("{server} won't let Rex read {asked}"),
             other => bail!("{server}: {}", other.unwrap_or("no answer")),
         }
-        Ok(listing_of(&v))
+        listing_of(&v).with_context(|| format!("{server}: listing {asked}"))
     }
+
+    /// Whether the hub has a terminal on the host `server` to list its folders from.
+    pub fn has_terminal(server: &str) -> bool {
+        HOST_TERMINALS.lock().unwrap_or_else(|e| e.into_inner()).contains_key(server)
+    }
+}
+
+/// Whether a `rex hosts` entry is the server `status` (its `server.status`):
+/// marked as this machine, with its `host_id`, or reached at one of its own
+/// addresses.
+fn is_this_server(h: &Value, status: &Value) -> bool {
+    let field = |k: &str| if h[k].is_null() { &h["host"][k] } else { &h[k] };
+    if field("this_machine").as_bool() == Some(true) {
+        return true;
+    }
+    if let (Some(a), Some(b)) = (field("host_id").as_str(), status["host_id"].as_str())
+        && !a.is_empty()
+        && a == b
+    {
+        return true;
+    }
+    let mine: Vec<&str> = status["listeners"].as_array().into_iter().flatten().filter_map(|l| l["endpoint"].as_str()).collect();
+    field("endpoints").as_array().into_iter().flatten().filter_map(Value::as_str).any(|e| mine.contains(&e))
 }
 
 /// A host's label in `rex hosts list --json`: on the entry, or on its `host`.
@@ -328,8 +363,9 @@ pub fn host_label(h: &Value) -> Option<&str> {
 static HOST_TERMINALS: std::sync::Mutex<std::collections::BTreeMap<String, (String, String)>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// What `list_dir` answered, as a host's listing: folders only, not hidden.
-fn listing_of(v: &Value) -> crate::hosts::Listing {
-    let mut l = crate::hosts::Listing { abs: v["path"].as_str().unwrap_or("/").to_string(), home: v["home"].as_str().unwrap_or_default().to_string(), ..Default::default() };
+fn listing_of(v: &Value) -> Result<crate::hosts::Listing> {
+    let abs = v["path"].as_str().filter(|p| p.starts_with('/')).context("it didn't say which folder")?;
+    let mut l = crate::hosts::Listing { abs: abs.to_string(), home: v["home"].as_str().unwrap_or_default().to_string(), ..Default::default() };
     for e in v["entries"].as_array().into_iter().flatten() {
         let Some(n) = e["name"].as_str() else { continue };
         if e["file"].as_bool() == Some(true) || n.starts_with('.') || n.contains('/') || n.chars().any(char::is_control) {
@@ -342,7 +378,7 @@ fn listing_of(v: &Value) -> crate::hosts::Listing {
         l.dirs.push((n.to_string(), false));
     }
     l.more |= v["truncated"].as_bool() == Some(true);
-    l
+    Ok(l)
 }
 
 /// The records in a `program_status` answer.
@@ -626,7 +662,14 @@ pub fn apply_event_on(m: &mut Mirror, ev: &Value, server: Option<&str>) -> Chang
             remember(b, Some(h));
         }
     }
-    apply_event(m, ev)
+    let changes = apply_event(m, ev);
+    // A pane that closed is forgotten once the agents have seen it go.
+    if server.is_some() && ev["payload"]["event"]["type"].as_str() == Some("block_closed") {
+        for b in &changes.panes {
+            FORGET.lock().unwrap_or_else(|e| e.into_inner()).push(b.clone());
+        }
+    }
+    changes
 }
 
 /// The Rex hosts' followers: one for each host in `rex hosts`, started when
@@ -634,28 +677,59 @@ pub fn apply_event_on(m: &mut Mirror, ev: &Value, server: Option<&str>) -> Chang
 /// A host that's gone takes its panes out of the mirror with it.
 pub async fn follow_hosts(shared: Shared) {
     let mut running: std::collections::BTreeMap<String, tokio::task::JoinHandle<()>> = std::collections::BTreeMap::new();
+    // How many listings in a row each followed host has been missing from.
+    let mut missing: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
     loop {
         if let Ok(hosts) = Rex::default().hosts().await {
             let labels: BTreeSet<String> = hosts.iter().filter_map(host_label).filter(|l| crate::hosts::Host::parse(&format!("rex:{l}")).is_ok()).map(str::to_string).collect();
             for l in &labels {
+                missing.remove(l);
                 running.entry(l.clone()).or_insert_with(|| tokio::spawn(follow_server(shared.clone(), Some(l.clone()))));
             }
-            let gone: Vec<String> = running.keys().filter(|l| !labels.contains(*l)).cloned().collect();
-            for l in gone {
+            let absent: Vec<String> = running.keys().filter(|l| !labels.contains(*l)).cloned().collect();
+            for l in absent {
+                // Gone from one listing can be your home syncing: only a host
+                // missing from three in a row, minutes apart, is let go.
+                let n = missing.entry(l.clone()).or_insert(0);
+                *n += 1;
+                if *n < HOST_MISSES {
+                    continue;
+                }
+                missing.remove(&l);
                 if let Some(t) = running.remove(&l) {
                     t.abort();
+                    // Done before its part goes, so it can't put it back.
+                    let _ = t.await;
                 }
                 HOST_TERMINALS.lock().unwrap_or_else(|e| e.into_inner()).remove(&l);
-                let mut core = shared.lock();
-                let changed = core.mirror.replace_on(Kind::Rex, Some(&l), Mirror::default());
-                core.mirror.drop_host_link(&l);
-                agents::reconcile(&mut core, changed);
+                {
+                    let mut core = shared.lock();
+                    let changed = core.mirror.replace_on(Kind::Rex, Some(&l), Mirror::default());
+                    core.mirror.drop_host_link(&l);
+                    agents::reconcile(&mut core, changed);
+                    core.live_changed();
+                }
+                forget_host(&l);
                 say!("stopped following Rex on {l}: it's no longer in rex hosts");
+            }
+        }
+        // Panes that closed on a host, now the agents have seen them go.
+        let closed: Vec<String> = std::mem::take(&mut *FORGET.lock().unwrap_or_else(|e| e.into_inner()));
+        if !closed.is_empty() {
+            let core = shared.lock();
+            for b in closed.iter().filter(|b| !core.mirror.panes.contains_key(*b) && !core.agents.by_block.contains_key(*b)) {
+                remember(b, None);
             }
         }
         sleep(Duration::from_secs(60)).await;
     }
 }
+
+/// How many `rex hosts` listings in a row a host must be missing from before it's let go.
+const HOST_MISSES: u32 = 3;
+
+/// Host panes that closed, to forget once nothing tracks them.
+static FORGET: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 /// Apply one line of `rex events --all --json`.
 pub fn apply_event(m: &mut Mirror, ev: &Value) -> Changes {
@@ -775,6 +849,23 @@ mod tests {
     }
 
     #[test]
+    fn this_server_is_never_one_of_its_own_hosts() {
+        let status = json!({ "host_id": "me", "listeners": [{ "endpoint": "unix:///rex.sock" }, { "endpoint": "mac.ts.net:7600" }] });
+        assert!(is_this_server(&json!({ "label": "mac", "this_machine": true }), &status));
+        assert!(is_this_server(&json!({ "host": { "label": "mac", "host_id": "me" } }), &status));
+        assert!(is_this_server(&json!({ "label": "mac", "endpoints": ["mac.ts.net:7600"] }), &status));
+        assert!(!is_this_server(&json!({ "label": "studio", "host_id": "other", "endpoints": ["studio.ts.net"] }), &status));
+        assert!(!is_this_server(&json!({ "label": "studio", "host_id": "" }), &json!({ "host_id": "" })), "no id isn't a match");
+    }
+
+    #[test]
+    fn a_call_s_server_is_read_before_the_program_s_words() {
+        remember("session:rt-dd", Some("rt-dd-host"));
+        assert_eq!(Rex::default().server_for(&["run", "-s", "session:rt-local2", "--", "claude", "-s", "session:rt-dd"]), None);
+        remember("session:rt-dd", None);
+    }
+
+    #[test]
     fn a_hosts_listing_is_read_by_label_and_list_dir_by_folders() {
         assert_eq!(host_label(&json!({ "label": "studio" })), Some("studio"));
         assert_eq!(host_label(&json!({ "host": { "label": "studio" } })), Some("studio"));
@@ -782,8 +873,10 @@ mod tests {
         let l = listing_of(&json!({
             "path": "/home/jt", "home": "/home/jt", "status": "ok", "truncated": true,
             "entries": [{ "name": "git" }, { "name": ".cache" }, { "name": "notes.txt", "file": true }, { "name": "a/b" }]
-        }));
+        }))
+        .unwrap();
         assert_eq!(l.dirs, vec![("git".to_string(), false)]);
         assert!(l.more && l.abs == "/home/jt");
+        assert!(listing_of(&json!({ "status": "ok", "entries": [] })).is_err(), "no folder named: never /");
     }
 }

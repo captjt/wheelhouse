@@ -63,7 +63,7 @@ block() { # session block filter
 case "${1:-}" in
   hosts)
     # hosts list --json
-    jq -c '{hosts: [(.hosts // {}) | keys[] | {host: {label: .}}], home: {label: "mac", this_machine: true}}' "$world"
+    jq -c '{hosts: [(.hosts // {}) | to_entries[] | {host: ({label: .key} + (.value | {this_machine, host_id} | with_entries(select(.value != null))))}], home: {label: "mac", this_machine: true}}' "$world"
     ;;
   events)
     # Something happens only when the world file changes (a pane opened, an
