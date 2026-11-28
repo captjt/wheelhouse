@@ -40,6 +40,11 @@ check_sources() {
   [[ -n $(changelog_section "$v" | tr -d '[:space:]') ]] || die "CHANGELOG.md has no entry for $v"
 }
 
+# Whether version A is older than version B (X.Y.Z each).
+older() {
+  [[ $1 != "$2" && $(printf '%s\n%s\n' "$1" "$2" | sort -t. -k1,1n -k2,2n -k3,3n | head -1) == "$1" ]]
+}
+
 sha256() {
   if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi
 }

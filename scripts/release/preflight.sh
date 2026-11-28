@@ -19,6 +19,12 @@ check_version "$version"
 [[ $(git rev-parse "$tag^{commit}") == $(git rev-parse HEAD) ]] || die "the checkout isn't at $tag"
 git merge-base --is-ancestor HEAD origin/main || die "$tag isn't on main"
 check_sources "$version"
+# Never behind the latest: it'd become the latest release and image, and
+# the installer would take users back to it.
+latest=$(gh release view --repo "$REPO" --json tagName --jq .tagName 2>/dev/null || true)
+if [[ $latest =~ ^v[0-9] ]] && older "$version" "${latest#v}"; then
+  die "$tag is older than the latest release, $latest"
+fi
 
 build=true
 if git for-each-ref "refs/tags/$tag" --format='%(contents)' | grep -qxF "$LOCAL_TRAILER"; then

@@ -86,8 +86,14 @@ expect_refusal "a version that isn't X.Y.Z" "isn't a release version" "$r2" --ve
 expect_refusal "a version with more in it" "isn't a release version" "$r2" --version '1.0.1;touch x' --no-setup
 expect_refusal "--version with nothing after it" "--version needs" "$r2" --version
 expect_refusal "an option it doesn't take" "unknown option" "$r2" --force
+expect_pass "--help says what it takes" "$r2" --help
+check "  and it does" 'grep -q -- --no-attestation "$scratch/out"'
 expect_refusal "a local folder without --version" "needs --version" "$r2" --no-setup
 
+rm "$home/.local/bin/wh"
+ln -s /somewhere/else/wh "$home/.local/bin/wh"
+expect_refusal "a link of the user's where the link goes" "not the installer's wh" "$r2" --version 1.0.1 --no-setup --no-attestation
+check "  that link is untouched" '[[ $(readlink "$home/.local/bin/wh") == /somewhere/else/wh ]]'
 rm "$home/.local/bin/wh"
 echo "mine" > "$home/.local/bin/wh"
 expect_refusal "a file of the user's where the link goes" "is a file of its own" "$r2" --version 1.0.1 --no-setup --no-attestation

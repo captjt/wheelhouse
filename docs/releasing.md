@@ -67,10 +67,12 @@ anything else here.
      then takes the static `wh` out of it.
    - **`publish`** gathers the files
      ([assemble.sh](../scripts/release/assemble.sh)) and attests them.
-     It publishes the release as the latest
-     ([publish.sh](../scripts/release/publish.sh)). Then it pushes and
-     attests the image, and updates the formula
-     ([tap.sh](../scripts/release/tap.sh)).
+     It pushes and attests the image while the release is still a draft.
+     Then it publishes the release as the latest
+     ([publish.sh](../scripts/release/publish.sh)) and updates the
+     formula ([tap.sh](../scripts/release/tap.sh)).
+   - A tag older than the latest release builds nothing, so the
+     installer never takes users back.
 4. **Check** it as a user would. In a fresh macOS user account, run
    `brew install captjt/tap/wheelhouse && wh setup`, then `wh doctor`.
 
@@ -92,9 +94,10 @@ anything else here.
 
 - **A build fails.** Fix it on `main`, bump to the next patch version,
   and release that. A tag is never moved.
-- **`publish` fails part way.** Re-run the workflow. `publish.sh` fills
-  in a draft left by an earlier run, but never touches a published
-  release.
+- **`publish` fails part way.** Use **Re-run failed jobs**. It reuses
+  the run's builds: a draft is filled in again, and a release that's
+  published already is left as it is, so the run goes on to the formula.
+  (**Re-run all jobs** builds nothing for a published release.)
 - **Only the formula failed.** Run `TAP_TOKEN=… scripts/release/tap.sh
   X.Y.Z`. It takes the checksum from the published release's
   `SHA256SUMS`, never from a local build.

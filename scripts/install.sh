@@ -30,7 +30,13 @@ die() {
 }
 
 usage() {
-	sed -n '2,19p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//' || say "install.sh [--version X.Y.Z] [--no-setup] [--no-attestation]"
+	say "Install or upgrade Wheelhouse: wh and Wheelhouse.app in ~/.local/share/wheelhouse,"
+	say "linked from ~/.local/bin/wh, then wh setup."
+	say ""
+	say "  --version X.Y.Z    that release, not the latest"
+	say "  --no-setup         install only; run wh setup yourself"
+	say "  --no-attestation   skip the attestation check (a release built with"
+	say "                     just release-local has none)"
 }
 
 is_version() {
@@ -115,7 +121,8 @@ main() {
 	if [ -z "$attest" ]; then
 		say "  attestation not checked (--no-attestation)"
 	elif command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
-		gh attestation verify "$tmp/$file" --repo "$REPO" >"$tmp/attestation.log" 2>&1 ||
+		gh attestation verify "$tmp/$file" --repo "$REPO" \
+			--signer-workflow "$REPO/.github/workflows/release.yml" --source-ref "refs/tags/v$version" >"$tmp/attestation.log" 2>&1 ||
 			die "$file has no build attestation from $REPO's release workflow (gh attestation verify failed; --no-attestation skips this for a release built on a Mac)"
 		say "  built by $REPO's release workflow (attestation verified)"
 	else
@@ -134,6 +141,9 @@ main() {
 	link="$bin/wh"
 	if [ -e "$link" ] && [ ! -L "$link" ]; then
 		die "$link is a file of its own, not the installer's link: move it, then run this again"
+	fi
+	if [ -L "$link" ] && [ "$(readlink "$link")" != "$dest/bin/wh" ]; then
+		die "$link links to $(readlink "$link"), not the installer's wh: remove it, then run this again"
 	fi
 	mkdir -p "$share" "$bin"
 	staged="$share/.wheelhouse.new.$$"

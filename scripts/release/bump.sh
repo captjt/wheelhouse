@@ -13,6 +13,7 @@ source scripts/release/lib.sh
 version=${1:-}
 check_version "$version"
 ! git rev-parse -q --verify "refs/tags/v$version" >/dev/null || die "v$version is tagged already"
+! older "$version" "$(cargo_version)" || die "$version is older than $(cargo_version), the version now"
 grep -qx '## Unreleased' CHANGELOG.md || die "CHANGELOG.md has no '## Unreleased' section to release"
 [[ -n $(changelog_section Unreleased | tr -d '[:space:]') ]] || die "CHANGELOG.md's Unreleased section is empty: say what's in $version first"
 

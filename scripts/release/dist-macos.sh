@@ -27,7 +27,9 @@ check_sources "$version"
 [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]] || die "dist-macos.sh builds on an Apple silicon Mac"
 
 say "web app"
-(cd web && npm ci --no-audit --no-fund && npm run build)
+# As the Dockerfile does: no package's install script runs in a build
+# that gets attested.
+(cd web && npm ci --no-audit --no-fund --ignore-scripts && npm run build)
 say "wh"
 CARGO_PROFILE_RELEASE_STRIP=symbols cargo build --release --locked
 say "Wheelhouse.app"

@@ -1186,9 +1186,6 @@ fn print_review_status(v: &Value) {
     }
 }
 
-/// `wh skill [show|install|remove]`: the agents' skill. With a shared
-/// `~/.agents/skills`, it goes there and is linked into Claude Code's,
-/// Codex's and Antigravity's skills; otherwise it goes in `~/.claude/skills`.
 /// `wh setup`: `wh up`, `wh hooks install`, `wh skill install`, and the
 /// app beside this wh into Applications. Each step says what it did; run
 /// it again after every upgrade.
@@ -1215,6 +1212,9 @@ fn setup(no_app: bool) -> Result<()> {
     Ok(())
 }
 
+/// `wh skill [show|install|remove]`: the agents' skill. With a shared
+/// `~/.agents/skills`, it goes there and is linked into Claude Code's,
+/// Codex's and Antigravity's skills; otherwise it goes in `~/.claude/skills`.
 fn skill(action: Option<&str>) -> Result<()> {
     let home = paths::home();
     let shared = home.join(".agents/skills");
