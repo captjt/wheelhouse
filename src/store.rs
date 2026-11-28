@@ -167,6 +167,21 @@ CREATE TABLE IF NOT EXISTS usage (  -- derived: each transcript's model calls by
 CREATE INDEX IF NOT EXISTS usage_minute ON usage(minute);
 ";
 
+/// The schema this `wh` writes, kept in SQLite's `user_version`. Raise it
+/// with every change to `SCHEMA` or `migrate`, so an older `wh` (a
+/// downgrade, or a backup put back under a newer database) refuses the
+/// database instead of writing to a schema it doesn't know.
+pub const SCHEMA_VERSION: i64 = 1;
+
+/// Refuse a database a newer `wh` wrote. Before anything else touches it.
+fn check_version(conn: &Connection, path: &str) -> Result<()> {
+    let v: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if v > SCHEMA_VERSION {
+        bail!("{path} was written by a newer wh (schema {v}; this wh knows {SCHEMA_VERSION}). Install that version again, or a newer one");
+    }
+    Ok(())
+}
+
 /// Columns added after a table was first made.
 fn migrate(conn: &Connection) -> Result<()> {
     let has = |table: &str, col: &str| -> Result<bool> {
@@ -207,9 +222,11 @@ impl Store {
             std::fs::create_dir_all(dir)?;
         }
         let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+        check_version(&conn, &path.display().to_string())?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.execute_batch(SCHEMA)?;
         migrate(&conn)?;
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(Store { conn })
     }
 
@@ -218,6 +235,7 @@ impl Store {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA)?;
         migrate(&conn)?;
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(Store { conn })
     }
 
@@ -750,6 +768,46 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn scratch(name: &str) -> (std::path::PathBuf, crate::hub::TestDir) {
+        let dir = std::env::temp_dir().join(format!("wh-store-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        (dir.clone(), crate::hub::TestDir(dir))
+    }
+
+    #[test]
+    fn a_database_records_its_schema_version() {
+        let (dir, _gone) = scratch("version");
+        let db = dir.join("wheelhouse.db");
+        drop(Store::open(&db).unwrap());
+        let v: i64 = Connection::open(&db).unwrap().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(v, SCHEMA_VERSION);
+        // An older database (no version yet) opens, and is stamped.
+        Connection::open(&db).unwrap().pragma_update(None, "user_version", 0).unwrap();
+        drop(Store::open(&db).unwrap());
+        let v: i64 = Connection::open(&db).unwrap().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(v, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn a_database_from_a_newer_wh_is_refused_untouched() {
+        let (dir, _gone) = scratch("newer");
+        let db = dir.join("wheelhouse.db");
+        {
+            let c = Connection::open(&db).unwrap();
+            c.execute_batch("CREATE TABLE future (x INTEGER)").unwrap();
+            c.pragma_update(None, "user_version", SCHEMA_VERSION + 1).unwrap();
+        }
+        let e = Store::open(&db).err().expect("refused");
+        assert!(format!("{e:#}").contains("newer wh"), "{e:#}");
+        // Nothing of this wh's schema was written into it.
+        let c = Connection::open(&db).unwrap();
+        let tables: Vec<String> = c.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").unwrap().query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect();
+        assert_eq!(tables, ["future"]);
+        let v: i64 = c.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(v, SCHEMA_VERSION + 1);
+    }
 
     #[test]
     fn the_first_usage_table_is_made_again_and_its_snapshot_forgotten() {

@@ -620,12 +620,31 @@ pub fn admit(core: &mut Core, s: &Stored) -> Result<()> {
 
 // ---- joining and sharing ----
 
+/// A workspace hub this hub can talk to: the same protocol. One from
+/// before `hello` said (0.1.0) speaks protocol 1.
+fn protocol_ok(hello: &Value) -> Result<()> {
+    let theirs = match &hello["protocol"] {
+        Value::Null => 1,
+        v => v.as_u64().ok_or_else(|| anyhow!("the workspace hub's protocol doesn't read"))?,
+    };
+    let version = hello["version"].as_str().unwrap_or("0.1.0");
+    ensure!(
+        theirs == super::PROTOCOL,
+        "the workspace hub runs wh {version} (team protocol {theirs}), and this wh {} speaks protocol {}: {}",
+        env!("CARGO_PKG_VERSION"),
+        super::PROTOCOL,
+        if theirs > super::PROTOCOL { "upgrade this wh" } else { "the workspace hub needs upgrading first" }
+    );
+    Ok(())
+}
+
 /// What `wh team create` sends: a new workspace, made by this hub's owner.
 pub async fn create(shared: &Shared, url: &str, setup: &str, name: &str, prefix: &str, handle: &str, login: Option<String>) -> Result<Value> {
     ensure!(shared.lock().team.is_none(), "this hub is in a workspace already");
     ensure!(roster::handle_ok(handle), "{handle} isn't a handle: lowercase letters, digits, - and _, starting with a letter");
     ensure!(roster::prefix_ok(prefix), "{prefix} isn't a prefix: 2 to 10 capital letters and digits, starting with a letter");
     let hello = call_open(url, "GET", "/team/v1/hello", None).await?;
+    protocol_ok(&hello)?;
     ensure!(hello["workspace"] == false, "{url} has a workspace already ({})", hello["name"].as_str().unwrap_or("?"));
     let wid = hex::encode(&crate::record::keys::random32()[..16]);
     let log = format!("{prefix}-0");
@@ -739,6 +758,7 @@ pub async fn join(shared: &Shared, code: &str, login: Option<String>, name: Opti
     let seed = hex::decode(&c.s).filter(|s| s.len() == 32).ok_or_else(|| anyhow!("that invite code's secret doesn't read"))?;
     let ik = Key::from_seed("invite", &seed)?;
     let hello = call_open(&c.u, "GET", "/team/v1/hello", None).await?;
+    protocol_ok(&hello)?;
     ensure!(hello["id"].as_str() == Some(c.w.as_str()), "{} is another workspace than the invite's", c.u);
     let prefix = hello["prefix"].as_str().ok_or_else(|| anyhow!("the workspace didn't say its prefix"))?.to_string();
     ensure!(roster::prefix_ok(&prefix), "the workspace's prefix {prefix:?} isn't one");
@@ -1175,4 +1195,22 @@ pub fn gate_answered(core: &mut Core, ask: i64, choice: Option<&str>) -> Result<
     save_gates(core, &g)?;
     core.live_changed();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_workspace_hub_on_another_protocol_is_refused_with_who_upgrades() {
+        assert!(protocol_ok(&json!({ "workspace": true, "protocol": super::super::PROTOCOL, "version": "0.2.0" })).is_ok());
+        // From before hello said: protocol 1.
+        assert!(protocol_ok(&json!({ "workspace": false })).is_ok());
+        let newer = protocol_ok(&json!({ "protocol": super::super::PROTOCOL + 1, "version": "9.0.0" })).unwrap_err().to_string();
+        assert!(newer.contains("wh 9.0.0") && newer.contains("upgrade this wh"), "{newer}");
+        let older = protocol_ok(&json!({ "protocol": 0, "version": "0.0.1" })).unwrap_err().to_string();
+        assert!(older.contains("workspace hub needs upgrading first"), "{older}");
+        assert!(protocol_ok(&json!({ "protocol": "one" })).is_err());
+        assert!(protocol_ok(&json!({ "protocol": -1 })).is_err());
+    }
 }

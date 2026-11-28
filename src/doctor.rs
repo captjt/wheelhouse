@@ -174,10 +174,17 @@ pub fn run() -> Result<()> {
     }
 
     println!("\nApps");
-    let app = ["/Applications/Wheelhouse.app".into(), crate::paths::home().join("Applications/Wheelhouse.app")].into_iter().find(|p: &std::path::PathBuf| p.exists());
-    match app {
-        Some(p) => r.ok("mac app", &crate::paths::tilde(&p.display().to_string())),
-        None => r.note("mac app", "Wheelhouse.app isn't installed", "just app (needs Xcode 26)"),
+    let fix = if crate::app::bundled().is_some() { "wh setup" } else { "just app (needs Xcode 26)" };
+    match crate::app::installed() {
+        Some(p) => {
+            let shown = crate::paths::tilde(&p.display().to_string());
+            match crate::app::info(&p).map(|i| i.version) {
+                Some(v) if v == env!("CARGO_PKG_VERSION") => r.ok("mac app", &format!("{shown} {v}")),
+                Some(v) => r.warn("mac app", &format!("{shown} is {v}, but this wh is {}", env!("CARGO_PKG_VERSION")), fix),
+                None => r.warn("mac app", &format!("{shown} has no version it says"), fix),
+            }
+        }
+        None => r.note("mac app", "Wheelhouse.app isn't installed", fix),
     }
     completion(&mut r);
     let attention = state["attention"].as_array().map_or(0, Vec::len);
