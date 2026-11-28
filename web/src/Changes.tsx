@@ -297,11 +297,11 @@ function Changes({ id, embedded }: { id: string; embedded?: boolean }) {
         {view && (
           <span className="ch-range">
             <button ref={fromRef} className="btn btn-small ch-point" onClick={() => pick("from", fromRef.current)} title="What to compare from">
-              {view.from.label} <IconChevronDown size={11} />
+              <span className="ch-point-label">{view.from.label}</span> <IconChevronDown size={11} />
             </button>
             <span className="ch-arrow">→</span>
             <button ref={toRef} className="btn btn-small ch-point" onClick={() => pick("to", toRef.current)} title="What to compare to">
-              {view.to.label} <IconChevronDown size={11} />
+              <span className="ch-point-label">{view.to.label}</span> <IconChevronDown size={11} />
             </button>
           </span>
         )}

@@ -7131,8 +7131,16 @@ code {
 }
 .ch-point {
   max-width: 220px;
+  min-width: 0;
+}
+/* The label, not the button, gives way: a long one ends in an ellipsis, and the chevron stays. */
+.ch-point-label {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+.ch-point svg {
+  flex: none;
 }
 .ch-arrow {
   color: var(--faint);
@@ -7404,6 +7412,22 @@ code {
   display: flex;
   overflow: hidden;
   padding-bottom: 0;
+}
+/* A phone's bar: the title only fades in once a view scrolls as a whole,
+   which Changes doesn't (its file list says the counts), so it gives its room
+   to the two points. */
+.phone .changes .ch-title {
+  display: none;
+}
+.phone .changes .ch-range {
+  flex: 0 1 auto;
+}
+.phone .changes .ch-point {
+  padding: 0 10px;
+  min-width: 64px;
+}
+.phone .changes .ch-head > .btn {
+  flex: none;
 }
 /* The Mac app's web view: the whole window is the view. */
 .embed {
