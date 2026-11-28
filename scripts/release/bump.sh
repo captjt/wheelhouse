@@ -17,7 +17,13 @@ grep -qx '## Unreleased' CHANGELOG.md || die "CHANGELOG.md has no '## Unreleased
 [[ -n $(changelog_section Unreleased | tr -d '[:space:]') ]] || die "CHANGELOG.md's Unreleased section is empty: say what's in $version first"
 
 sed -i.bak "/^\[package\]/,/^\[/s/^version = \".*\"/version = \"$version\"/" Cargo.toml && rm Cargo.toml.bak
-cargo metadata --offline --format-version 1 >/dev/null
+# Cargo.lock's own entry, by hand: cargo would want the network for it,
+# and `cargo build --locked` (dist-macos.sh) refuses a lock that's wrong.
+awk -v v="$version" '
+  $0 == "name = \"wheelhouse\"" { print; mine = 1; next }
+  mine && /^version = / { print "version = \"" v "\""; mine = 0; next }
+  { print }
+' Cargo.lock > Cargo.lock.new && mv Cargo.lock.new Cargo.lock
 (cd web && npm version "$version" --no-git-tag-version --allow-same-version >/dev/null)
 awk -v v="$version" -v d="$(date +%Y-%m-%d)" '
   !done && $0 == "## Unreleased" { print; print ""; print "## " v " (" d ")"; done = 1; next }
