@@ -1,5 +1,39 @@
-import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Component, createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { renderInline, renderMarkdown } from "./markdown";
+
+// ---- a part that fails to draw ----
+
+/**
+ * What's inside it, or, when drawing that throws, a line saying so in its
+ * place: React otherwise unmounts the whole app, and leaves a blank screen.
+ * It tries again when `reset` changes (a new diff to draw, say).
+ */
+export class Catch extends Component<{ what: string; reset?: unknown; children: ReactNode }, { error: Error | null }> {
+  state: { error: Error | null } = { error: null };
+  static getDerivedStateFromError(error: Error) {
+    return { error };
+  }
+  componentDidCatch(error: Error) {
+    console.error(`${this.props.what} failed to draw`, error);
+  }
+  componentDidUpdate(prev: { reset?: unknown }) {
+    if (this.state.error && !Object.is(prev.reset, this.props.reset)) this.setState({ error: null });
+  }
+  render() {
+    const { error } = this.state;
+    if (!error) return this.props.children;
+    return (
+      <div className="view-empty catch">
+        <div>
+          {this.props.what} couldn't be shown: {error.message || String(error)}
+        </div>
+        <button className="btn btn-small" onClick={() => this.setState({ error: null })}>
+          Try again
+        </button>
+      </div>
+    );
+  }
+}
 
 // ---- the phone ----
 

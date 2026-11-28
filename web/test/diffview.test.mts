@@ -1,7 +1,7 @@
 // A docket's Changes view: its address, its file list, and when it changed.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { commentHere, commentPlace, countsLabel, diffPath, excerptOf, fenceFor, fileStatus, patchName, pickedLines, placeComments, sideLines, sortFiles, sourceLabel, splitPath, statKey, statusesOf, type DiffComment, type DiffFile, type DiffView } from "../src/diffview.ts";
+import { commentHere, commentPlace, countsLabel, diffPath, entryKeys, excerptOf, fenceFor, fileStatus, patchName, pickedLines, placeComments, sideLines, sortFiles, sourceLabel, splitPath, statKey, statusesOf, type DiffComment, type DiffFile, type DiffView } from "../src/diffview.ts";
 
 const f = (path: string, more: Partial<DiffFile> = {}): DiffFile => ({ path, added: 1, removed: 0, binary: false, untracked: false, ...more });
 
@@ -10,6 +10,17 @@ test("the diff's address carries only what was chosen, encoded", () => {
   assert.equal(diffPath("D-12", { from: "base", to: "work", stat: true }), "/api/dockets/D-12/diff?from=base&to=work&stat=1");
   assert.equal(diffPath("D-1", { path: "a b/c&d.ts", old_path: "x.ts" }), "/api/dockets/D-1/diff?path=a+b%2Fc%26d.ts&old_path=x.ts");
   assert.equal(diffPath("ACME/12"), "/api/dockets/ACME%2F12/diff");
+});
+
+test("each entry has its own key, even a path that's in the diff twice", () => {
+  // `git rm --cached` with the file still on disk: deleted, and new.
+  assert.deepEqual(entryKeys(["a.css", "b.ts", "a.css"]), ["a.css", "b.ts", "a.css (2)"]);
+  assert.deepEqual(entryKeys(["x", "x", "x"]), ["x", "x (2)", "x (3)"]);
+  // A real file already named like a repeat's key: the repeat takes another number.
+  assert.deepEqual(entryKeys(["x", "x (2)", "x"]), ["x", "x (2)", "x (3)"]);
+  assert.deepEqual(entryKeys([]), []);
+  const many = entryKeys(["a", "a", "a (2)", "a (3)", "a"]);
+  assert.equal(new Set(many).size, many.length);
 });
 
 test("files read by folder, then name", () => {

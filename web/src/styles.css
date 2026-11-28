@@ -7394,6 +7394,16 @@ code {
 }
 .ch-body.ch-phone .ch-diff {
   flex: 1;
+  padding-bottom: var(--safe-bottom, env(safe-area-inset-bottom));
+}
+/* Not a view that scrolls as a whole, as a phone's others do: the diff
+   scrolls in its own box, so it draws only the lines on screen. Grown to its
+   full height instead, a big diff draws every line at once, and the phone's
+   browser runs out of memory. */
+.phone .view.changes {
+  display: flex;
+  overflow: hidden;
+  padding-bottom: 0;
 }
 /* The Mac app's web view: the whole window is the view. */
 .embed {

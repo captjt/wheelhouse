@@ -14,6 +14,7 @@ import {
   commentPlace,
   countsLabel,
   diffPath,
+  entryKeys,
   excerptOf,
   fileStatus,
   pickedLines,
@@ -30,7 +31,7 @@ import {
 } from "./diffview";
 import { IconBack, IconChevronDown, IconRefresh } from "./icons";
 import { ago, go, store, useHub, useTheme } from "./live";
-import { Kbd, Prose, useKeys, useMenu, usePhone, useToast } from "./ui";
+import { Catch, Kbd, Prose, useKeys, useMenu, usePhone, useToast } from "./ui";
 
 /** How often a live checkout's counts are read again while the view is open. */
 const POLL_MS = 8000;
@@ -39,8 +40,10 @@ type Layout = "unified" | "split";
 
 /** What an annotation under a line holds: the comments on it, or the one you're writing. */
 type Note = { kind: "comments" | "draft"; list: DiffComment[] };
-/** Where you're writing a comment: a file's line or lines, on one side. */
-type Draft = { path: string; side: "additions" | "deletions"; line: number; end: number };
+/** Where you're writing a comment: a file's line or lines, on one side, in one of the diff's entries (`key`). */
+type Draft = { key: string; path: string; side: "additions" | "deletions"; line: number; end: number };
+/** A changed file, with its entry's own key: a path can be in a diff twice (deleted from git's index, and new on disk). */
+type Entry = DiffFile & { key: string };
 
 const POOL = {
   poolOptions: { workerFactory: () => new DiffsWorker(), poolSize: Math.min(3, Math.max(1, (navigator.hardwareConcurrency || 2) - 1)) },
@@ -69,7 +72,7 @@ function Changes({ id, embedded }: { id: string; embedded?: boolean }) {
   const [layout, setLayoutState] = useState<Layout>(() => store<Layout>("diffLayout", "split")[0]);
   const [active, setActive] = useState<string | null>(null);
   // Over the hub's cap: one file at a time, fetched on its own.
-  const [single, setSingle] = useState<{ file: DiffFile; patch: string } | null>(null);
+  const [single, setSingle] = useState<{ file: Entry; patch: string } | null>(null);
   const singleRef = useRef(single);
   singleRef.current = single;
   // The newest read wins: an older answer that comes back late is dropped.
@@ -96,7 +99,7 @@ function Changes({ id, embedded }: { id: string; embedded?: boolean }) {
 
   /** One file's own patch, for a diff too big to show whole. */
   const fetchOne = useCallback(
-    async (f: DiffFile) => {
+    async (f: Entry) => {
       const asked = rangeRef.current;
       try {
         const one = await get<DiffView>(diffPath(id, { from, to, path: f.path, old_path: f.old_path }));
@@ -160,7 +163,11 @@ function Changes({ id, embedded }: { id: string; embedded?: boolean }) {
     return () => window.clearInterval(t);
   }, [live, id, from, to, load]);
 
-  const files = useMemo(() => sortFiles(view?.files ?? []), [view]);
+  const files = useMemo(() => {
+    const all = view?.files ?? [];
+    const keys = entryKeys(all.map((f) => f.path));
+    return sortFiles(all.map((f, i): Entry => ({ ...f, key: keys[i] })));
+  }, [view]);
   const statuses = useMemo(() => statusesOf(view?.patch), [view]);
   const shown = useMemo(() => {
     const q = filter.trim().toLowerCase();
@@ -175,6 +182,7 @@ function Changes({ id, embedded }: { id: string; embedded?: boolean }) {
   // Comments can be written on a commit (both sides known) or the working tree (on its HEAD).
   const canComment = !!view && !!view.from.sha && view.source !== "record";
 
+  // Each entry's key is its file's: the patch and the file list name a path's entries in the same order.
   const items = useMemo<CodeViewItem<Note>[]>(() => {
     if (!patch) return [];
     let parsed: FileDiffMetadata[];
@@ -183,9 +191,11 @@ function Changes({ id, embedded }: { id: string; embedded?: boolean }) {
     } catch {
       return [];
     }
-    const order = new Map(files.map((f, i) => [f.path, i]));
+    const keys = entryKeys(parsed.map((fd) => fd.name));
+    const order = new Map(files.map((f, i) => [f.key, i]));
     return parsed
-      .map((fd) => {
+      .map((fd, i) => {
+        const key = keys[i];
         // One annotation per line and side, under the comment's last line.
         const at = new Map<string, DiffComment[]>();
         for (const c of placed.here.get(fd.name) ?? []) {
@@ -197,10 +207,10 @@ function Changes({ id, embedded }: { id: string; embedded?: boolean }) {
           return { side: side as "additions" | "deletions", lineNumber: Number(line), metadata: { kind: "comments", list } as Note };
         });
         // The draft first: annotations are drawn by their place in the list, so it keeps its own (and its text) when comments come and go.
-        if (draft?.path === fd.name && canComment) annotations.unshift({ side: draft.side, lineNumber: draft.end, metadata: { kind: "draft", list: [] } });
+        if (draft?.key === key && canComment) annotations.unshift({ side: draft.side, lineNumber: draft.end, metadata: { kind: "draft", list: [] } });
         // What it shows changed (the diff, or its comments): drawn again.
         const version = hash(`${drawn}|${annotations.map((a) => `${a.side}${a.lineNumber}${a.metadata.kind === "comments" ? a.metadata.list.map((c) => c.seq).join(".") : "d"}`).join("|")}`);
-        return { id: fd.name, type: "diff" as const, fileDiff: fd, annotations, version };
+        return { id: key, type: "diff" as const, fileDiff: fd, annotations, version };
       })
       .sort((a, b) => (order.get(a.id) ?? 1e9) - (order.get(b.id) ?? 1e9));
   }, [patch, files, placed, draft, drawn, canComment]);
@@ -211,23 +221,25 @@ function Changes({ id, embedded }: { id: string; embedded?: boolean }) {
     codeRef.current?.clearSelectedLines();
   };
 
-  const startDraft = (path: string, picked: { start: number; end: number; side?: "additions" | "deletions"; endSide?: "additions" | "deletions" }) => {
+  const startDraft = (key: string, picked: { start: number; end: number; side?: "additions" | "deletions"; endSide?: "additions" | "deletions" }) => {
     if (!canComment) return;
     const p = pickedLines(picked);
     if (p.end - p.line > 500) {
       codeRef.current?.clearSelectedLines();
       return toast("A comment spans at most 500 lines", "error");
     }
-    setDraft({ path, ...p });
+    const item = items.find((it) => it.id === key);
+    if (item?.type !== "diff") return;
+    setDraft({ key, path: item.fileDiff.name, ...p });
   };
 
   // Another range, or a source you can't comment on: a draft for the old one ends.
   useEffect(() => endDraft(), [range]);
 
-  const open = async (f: DiffFile) => {
-    setActive(f.path);
+  const open = async (f: Entry) => {
+    setActive(f.key);
     if (view?.patch) {
-      codeRef.current?.scrollTo({ type: "item", id: f.path, align: "start" });
+      codeRef.current?.scrollTo({ type: "item", id: f.key, align: "start" });
       return;
     }
     await fetchOne(f);
@@ -235,7 +247,7 @@ function Changes({ id, embedded }: { id: string; embedded?: boolean }) {
 
   const step = (d: number) => {
     if (!shown.length) return;
-    const i = Math.max(0, shown.findIndex((f) => f.path === active));
+    const i = Math.max(0, shown.findIndex((f) => f.key === active));
     const next = shown[Math.min(shown.length - 1, Math.max(0, active ? i + d : 0))];
     if (next) void open(next);
   };
@@ -325,43 +337,45 @@ function Changes({ id, embedded }: { id: string; embedded?: boolean }) {
             {view.too_big && !single ? (
               <div className="view-empty">This diff is too big to show at once. Pick a file to see its changes.</div>
             ) : (
-              <CodeView
-                ref={codeRef}
-                className="ch-code"
-                items={items}
-                renderCodeViewHeader={() => (placed.elsewhere.length ? <Elsewhere list={placed.elsewhere} onShow={(c) => (setFrom(c.diff.from), setTo(c.diff.to ?? "work"))} /> : null)}
-                renderAnnotation={(...args) => {
-                  const note = args[0].metadata;
-                  if (!note) return null;
-                  if (note.kind === "comments") return <Thread list={note.list} />;
-                  if (!draft || !view) return null;
-                  return (
-                    <CommentBox
-                      id={id}
-                      view={view}
-                      draft={draft}
-                      oldPath={files.find((f) => f.path === draft.path)?.old_path ?? null}
-                      excerpt={excerptOf(patch, draft.path, draft.side, draft.line, draft.end)}
-                      onCancel={endDraft}
-                      onDone={() => (endDraft(), void load(true))}
-                    />
-                  );
-                }}
-                options={{
-                  enableGutterUtility: canComment,
-                  onGutterUtilityClick: ((range: { start: number; end: number; side?: "additions" | "deletions"; endSide?: "additions" | "deletions" }, ctx?: { item?: { id: string } }) => {
-                    if (ctx?.item?.id) startDraft(ctx.item.id, range);
-                  }) as never,
-                  diffStyle: effective,
-                  themeType,
-                  theme: { dark: "pierre-dark", light: "pierre-light" },
-                  lineDiffType: "word-alt",
-                  diffIndicators: "bars",
-                  hunkSeparators: "line-info",
-                  overflow: phone ? "wrap" : "scroll",
-                  stickyHeaders: true,
-                }}
-              />
+              <Catch what="This diff" reset={drawn}>
+                <CodeView
+                  ref={codeRef}
+                  className="ch-code"
+                  items={items}
+                  renderCodeViewHeader={() => (placed.elsewhere.length ? <Elsewhere list={placed.elsewhere} onShow={(c) => (setFrom(c.diff.from), setTo(c.diff.to ?? "work"))} /> : null)}
+                  renderAnnotation={(...args) => {
+                    const note = args[0].metadata;
+                    if (!note) return null;
+                    if (note.kind === "comments") return <Thread list={note.list} />;
+                    if (!draft || !view) return null;
+                    return (
+                      <CommentBox
+                        id={id}
+                        view={view}
+                        draft={draft}
+                        oldPath={files.find((f) => f.path === draft.path)?.old_path ?? null}
+                        excerpt={excerptOf(patch, draft.path, draft.side, draft.line, draft.end)}
+                        onCancel={endDraft}
+                        onDone={() => (endDraft(), void load(true))}
+                      />
+                    );
+                  }}
+                  options={{
+                    enableGutterUtility: canComment,
+                    onGutterUtilityClick: ((range: { start: number; end: number; side?: "additions" | "deletions"; endSide?: "additions" | "deletions" }, ctx?: { item?: { id: string } }) => {
+                      if (ctx?.item?.id) startDraft(ctx.item.id, range);
+                    }) as never,
+                    diffStyle: effective,
+                    themeType,
+                    theme: { dark: "pierre-dark", light: "pierre-light" },
+                    lineDiffType: "word-alt",
+                    diffIndicators: "bars",
+                    hunkSeparators: "line-info",
+                    overflow: phone ? "wrap" : "scroll",
+                    stickyHeaders: true,
+                  }}
+                />
+              </Catch>
             )}
           </div>
         </div>
@@ -499,14 +513,14 @@ function Elsewhere({ list, onShow }: { list: DiffComment[]; onShow: (c: DiffComm
 }
 
 function FileList(p: {
-  files: DiffFile[];
+  files: Entry[];
   all: number;
   view: DiffView;
   statuses: Map<string, "A" | "D">;
   active: string | null;
   filter: string;
   setFilter: (s: string) => void;
-  onOpen: (f: DiffFile) => void;
+  onOpen: (f: Entry) => void;
   phone: boolean;
   comments: Map<string, DiffComment[]>;
 }) {
@@ -525,8 +539,8 @@ function FileList(p: {
               const { dir, name } = splitPath(f.path);
               const st = fileStatus(f, p.statuses);
               return (
-                <li key={f.path}>
-                  <button className={`ch-file${p.active === f.path ? " on" : ""}`} onClick={() => p.onOpen(f)} title={f.old_path ? `${f.old_path} → ${f.path}` : f.path}>
+                <li key={f.key}>
+                  <button className={`ch-file${p.active === f.key ? " on" : ""}`} onClick={() => p.onOpen(f)} title={f.old_path ? `${f.old_path} → ${f.path}` : f.path}>
                     <span className={`ch-st st-${st}`}>{st}</span>
                     <span className="ch-name">
                       {name}

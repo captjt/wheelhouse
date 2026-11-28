@@ -14,7 +14,7 @@ import { HubProvider, LiveProvider, go, useHub, useRoute, useTheme, type Theme }
 import { NewDocket, Palette, StartAgent } from "./Palette";
 import { PaneProvider } from "./Pane";
 import { PushHint, registerWorker } from "./Push";
-import { ToastProvider, typing, usePhone, useToast } from "./ui";
+import { Catch, ToastProvider, typing, usePhone, useToast } from "./ui";
 import { MoreSheet, TabBar, nav, popBack, tabs, usePullToRefresh, useScrolledViews, useSwipeBack } from "./mobile";
 import { lastList } from "./live";
 import { post } from "./api";
@@ -27,9 +27,11 @@ import "./styles.css";
 // A docket's code changes: its own chunk, with the highlighter, loaded on first open.
 const ChangesScreen = lazy(() => import("./Changes"));
 const changes = (id: string, embedded = false) => (
-  <Suspense fallback={<div className="view" />}>
-    <ChangesScreen key={id} id={id} embedded={embedded} />
-  </Suspense>
+  <Catch key={id} what="The changes" reset={id}>
+    <Suspense fallback={<div className="view" />}>
+      <ChangesScreen id={id} embedded={embedded} />
+    </Suspense>
+  </Catch>
 );
 
 const isOpen = (d: Docket) => d.status === "todo" || d.status === "in_progress";

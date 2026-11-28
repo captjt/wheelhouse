@@ -90,8 +90,29 @@ function nameOf(rest: string): string | null {
   return rest.slice(2 + n, 5 + n) === " b/" && rest.slice(5 + n) === name ? name : null;
 }
 
+/**
+ * A key for each of a diff's entries, in the order given: its path, or, for a
+ * second entry with the same path, the path and a number no other entry's path
+ * is. A file git no longer tracks but that's still on disk (`git rm --cached`)
+ * is in a working tree's diff twice: deleted, and new. The diff view needs one
+ * key per entry, and throws on a repeat.
+ */
+export function entryKeys(paths: string[]): string[] {
+  const taken = new Set(paths);
+  const used = new Set<string>();
+  return paths.map((p) => {
+    let k = p;
+    for (let n = 2; used.has(k); n++) {
+      k = `${p} (${n})`;
+      if (taken.has(k)) k = p;
+    }
+    used.add(k);
+    return k;
+  });
+}
+
 /** Files in the order a reader wants them: by folder, then name. */
-export function sortFiles(files: DiffFile[]): DiffFile[] {
+export function sortFiles<T extends DiffFile>(files: T[]): T[] {
   return [...files].sort((a, b) => {
     const x = splitPath(a.path);
     const y = splitPath(b.path);
