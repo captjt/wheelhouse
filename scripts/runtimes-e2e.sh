@@ -254,6 +254,51 @@ until_ "the queued prompts didn't go in" rex_got block:builder-2 "Also add a tes
 jq -e '[.pasted[] | select(.block == "block:builder-2" and (.text | contains("Also add a test\n\nThen update the changelog")))] | length == 1' "$t/rex.json" >/dev/null || fail "the two queued prompts didn't go in together: $(jq -c '[.pasted[] | select(.block == "block:builder-2") | .text]' "$t/rex.json")"
 ok "Send now typed into the working builder at once; two queued prompts went in as one when it went idle"
 
+step "Antigravity: its prompts, its picker and Send now"
+# Rex names it antigravity. Its keys depend on what its screen shows.
+fx="$here/../tests/fixtures/agy"
+agy() { # jq-records screen-file
+  until mkdir "$t/rex.json.lock" 2>/dev/null; do sleep 0.05; done
+  jq --argjson r "$1" --arg s "$(cat "$2")" '(.sessions[].windows[].blocks[] | select(.block_id == "block:builder-2")) |= (.records = $r | .screen = $s)' "$t/rex.json" >"$t/rex.tmp" && mv "$t/rex.tmp" "$t/rex.json"
+  rmdir "$t/rex.json.lock"
+}
+rec() { jq -nc --arg s "$1" --arg k "$2" --arg m "$3" --arg at "$(python3 -c 'import datetime as d; print(d.datetime.now(d.timezone.utc).isoformat(timespec="milliseconds"))')" '[{state: $s, app: "antigravity", updated_at: $at} + (if $k == "" then {} else {kind: $k, msg: $m} end)]'; }
+rex_keys() { jq -c '[.keys[] | select(.block == "block:builder-2") | .keys]' "$t/rex.json"; }
+agy "$(rec blocked permission 'Approve Bash: echo three > f.txt')" "$fx/command.txt"
+until_ "Antigravity's prompt isn't answerable" has ".dockets[] | select(.live.block == \"block:builder-2\") | .live.answerable and .live.app == \"agy\""
+D_AGY=$(docket_of block:builder-2)
+live() { state | jq -c --arg d "$D_AGY" '.dockets[] | select(.id == $d) | .live | {record, updated_at: .since, msg}'; }
+api -X POST "$base/api/dockets/$D_AGY/approve" -d "$(live)" | jq -e '.answer == "approve" and .cleared' >/dev/null || fail "Antigravity's command wasn't approved"
+rex_keys | jq -e '.[-1] == ["1"]' >/dev/null || fail "not 1 for its command: $(rex_keys)"
+# A folder to trust: Enter, with the cursor on "Yes".
+agy "$(rec blocked permission 'Trust this folder?')" "$fx/trust.txt"
+until_ "the trust prompt isn't seen" has ".dockets[] | select(.id == \"$D_AGY\") | .live.msg == \"Trust this folder?\""
+api -X POST "$base/api/dockets/$D_AGY/approve" -d "$(live)" | jq -e '.answer == "approve"' >/dev/null || fail "the folder wasn't trusted"
+rex_keys | jq -e '.[-1] == ["enter"]' >/dev/null || fail "not Enter for the folder: $(rex_keys)"
+# A screen it doesn't know as a prompt: no key.
+n=$(rex_keys | jq length)
+agy "$(rec blocked permission 'Approve Bash: ls')" "$fx/multi.txt"
+until_ "the next prompt isn't seen" has ".dockets[] | select(.id == \"$D_AGY\") | .live.msg == \"Approve Bash: ls\""
+[ "$(code -X POST "$base/api/dockets/$D_AGY/approve" -d "$(live)")" = 409 ] || fail "a prompt its screen doesn't show was approved"
+[ "$(rex_keys | jq length)" = "$n" ] || fail "a key went in for it: $(rex_keys)"
+# Its question picker: the last question, picked with its digit.
+agy "$(rec blocked question 'Which pets do you like?')" "$fx/last.txt"
+until_ "Antigravity's question isn't pickable" has ".dockets[] | select(.id == \"$D_AGY\") | .live.pickable"
+seen=$(api "$base/api/dockets/$D_AGY/picker")
+jq -e '.picker.question == "Which size?" and ([.picker.options[] | .kind] == ["choice", "choice", "other"]) and .typed' <<<"$seen" >/dev/null || fail "its picker: $(jq -c .picker <<<"$seen")"
+api -X POST "$base/api/dockets/$D_AGY/pick" -d "$(pick "Which size?" 2 Large "$(jq -r .since <<<"$seen")")" | jq -e '.did == "Which size? → Large"' >/dev/null || fail "Antigravity's pick"
+rex_keys | jq -e '.[-1] == ["2"]' >/dev/null || fail "not 2 for Large: $(rex_keys)"
+# Send now: typed in, then Alt+M once it shows it queued.
+agy "$(rec working '' '')" "$fx/queued.txt"
+until_ "Antigravity isn't working" has ".dockets[] | select(.id == \"$D_AGY\") | .live.state == \"working\" and .live.steer"
+api -X POST "$base/api/dockets/$D_AGY/send" -d '{"text": "Also include the word BANANA", "queue": true, "steer": true}' | jq -e '.steered' >/dev/null || fail "Send now didn't steer Antigravity"
+rex_got block:builder-2 "Also include the word BANANA" >/dev/null || fail "the steer wasn't typed"
+rex_keys | jq -e '.[-2:] == [["enter"], ["alt+m"]]' >/dev/null || fail "not Enter then Alt+M: $(rex_keys)"
+until mkdir "$t/rex.json.lock" 2>/dev/null; do sleep 0.05; done
+jq '(.sessions[].windows[].blocks[] | select(.block_id == "block:builder-2")) |= (del(.screen) | .records = [{state: "idle", app: "claude-code", updated_at: "'"$(date -u +%Y-%m-%dT%H:%M:%SZ)"'"}])' "$t/rex.json" >"$t/rex.tmp" && mv "$t/rex.tmp" "$t/rex.json"
+rmdir "$t/rex.json.lock"
+ok "approved with 1 (a command) and Enter (a folder) read off its screen, none for a screen it doesn't know; its picker read and picked with 2; Send now typed, then Alt+M"
+
 step "showing and reading a pane, in each runtime"
 api -X POST "$base/api/dockets/$D_HERDR/open" >/dev/null || fail "open in Herdr"
 jq -e '.focused == ["t2"]' "$t/hc.json" >/dev/null || fail "the Herdr app wasn't asked to show t2"

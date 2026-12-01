@@ -1,5 +1,5 @@
-//! Claude Code's question picker (its `AskUserQuestion` tool), answered
-//! from Wheelhouse.
+//! Claude Code's question picker (its `AskUserQuestion` tool), and
+//! Antigravity's, answered from Wheelhouse.
 //!
 //! Claude Code reports the picker as `blocked` on `question`, but its
 //! status says only the first question. The picker itself (each question's
@@ -17,6 +17,17 @@
 //!   first (it keeps its draft);
 //! - Right moves on from a question that takes several, Left goes back;
 //! - on the review, "1. Submit answers" sends them all.
+//!
+//! Antigravity's ([`parse_agy`]) draws one question at a time under
+//! "Question 1/2: …", its cursor a `>`, with no tabs and no review:
+//!
+//! - a digit picks an option (the next question, or on the last, sends them
+//!   all), or toggles it on a question that takes several;
+//! - "Write-in..." (or the words you wrote in before) opens a box under
+//!   "Your answer:", cleared and typed into as Claude Code's is; Esc leaves
+//!   it, without what was typed;
+//! - → moves on from a question that takes several, ← goes back, and Enter
+//!   sends them all from the last one.
 //!
 //! The guard is approve's: keys go in only if, read from the pane's runtime
 //! right now, it's still blocked on that one question (the same asking of
@@ -106,6 +117,24 @@ pub struct Picker {
     /// What's typed in that box already, open or not.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub draft: Option<String>,
+    /// Whose picker it is: the keys differ.
+    #[serde(skip)]
+    pub layout: Layout,
+    /// Antigravity's: ← goes back a question.
+    #[serde(skip)]
+    pub back: bool,
+    /// Antigravity's: the cursor is on the option for your own words, where
+    /// Enter opens its box rather than sending the answers.
+    #[serde(skip)]
+    pub on_other: bool,
+}
+
+/// Whose picker, read off whose screen.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Layout {
+    #[default]
+    Claude,
+    Agy,
 }
 
 impl Picker {
@@ -135,7 +164,15 @@ impl Picker {
 
 /// The agents whose picker Wheelhouse reads and answers.
 pub fn answers(app: &str) -> bool {
-    app == "claude-code"
+    matches!(app, "claude-code" | "agy")
+}
+
+/// The picker at the bottom of `app`'s screen, if one is there.
+pub fn parse_for(app: &str, screen: &str) -> Option<Picker> {
+    match app {
+        "agy" => parse_agy(screen),
+        _ => parse(screen),
+    }
 }
 
 /// The longest picker read off a screen, in lines: a question with four
@@ -178,19 +215,24 @@ fn tabs(l: &str) -> Option<(Vec<Tab>, bool)> {
 /// Descriptions sit further in, so a description's own "1. …" isn't one.
 /// `(n, rest, whether the cursor is on it)`.
 fn numbered(l: &str) -> Option<(u8, &str, bool)> {
+    numbered_at(l, '❯')
+}
+
+/// [`numbered`], with `cursor` for the cursor: Antigravity's is `>`.
+fn numbered_at(l: &str, cursor: char) -> Option<(u8, &str, bool)> {
     let t = l.trim_start_matches(' ');
     if l.len() - t.len() > 2 {
         return None;
     }
-    let cursor = t.starts_with('❯');
-    let t = t.strip_prefix('❯').map(str::trim_start).unwrap_or(t);
+    let on = t.starts_with(cursor);
+    let t = t.strip_prefix(cursor).map(str::trim_start).unwrap_or(t);
     let digits = t.len() - t.trim_start_matches(|c: char| c.is_ascii_digit()).len();
     if digits == 0 || digits > 2 {
         return None;
     }
     let n: u8 = t[..digits].parse().ok()?;
     let rest = t[digits..].strip_prefix(". ")?;
-    Some((n, rest.trim(), cursor))
+    Some((n, rest.trim(), on))
 }
 
 /// A line of text in the picker: without the cursor or the bar a long
@@ -230,7 +272,12 @@ type Raw = (u8, String, Vec<String>, bool);
 /// question with a numbered list in it is text above the run. `(index of
 /// option 1, options)`.
 fn options(lines: &[&str]) -> Option<(usize, Vec<Raw>)> {
-    let nums: Vec<(usize, u8)> = lines.iter().enumerate().filter_map(|(i, l)| numbered(l).map(|(n, ..)| (i, n))).collect();
+    options_at(lines, '❯')
+}
+
+/// [`options`], with `cursor` for the cursor.
+fn options_at(lines: &[&str], cursor: char) -> Option<(usize, Vec<Raw>)> {
+    let nums: Vec<(usize, u8)> = lines.iter().enumerate().filter_map(|(i, l)| numbered_at(l, cursor).map(|(n, ..)| (i, n))).collect();
     // From the last option up: each one before it is one less, down to 1.
     let mut k = nums.len().checked_sub(1)?;
     while nums[k].1 != 1 {
@@ -242,7 +289,7 @@ fn options(lines: &[&str]) -> Option<(usize, Vec<Raw>)> {
     let first = nums[k].0;
     let mut out: Vec<Raw> = Vec::new();
     for l in &lines[first..] {
-        match numbered(l) {
+        match numbered_at(l, cursor) {
             Some((n, rest, cursor)) => out.push((n, rest.to_string(), Vec::new(), cursor)),
             None => {
                 let w = words(l);
@@ -324,7 +371,22 @@ pub fn parse(screen: &str) -> Option<Picker> {
     // The box for your own words, open: the cursor on it, or the footer's
     // hint for editing it elsewhere.
     let typing = on_other || foot.contains("ctrl+g");
-    Some(Picker { tabs, submit_tab, review: false, question, multi, options: out, next, answers: Vec::new(), notes: Vec::new(), typing, draft })
+    Some(Picker {
+        tabs,
+        submit_tab,
+        review: false,
+        question,
+        multi,
+        options: out,
+        next,
+        answers: Vec::new(),
+        notes: Vec::new(),
+        typing,
+        draft,
+        layout: Layout::Claude,
+        back: false,
+        on_other: false,
+    })
 }
 
 fn review(tabs: Vec<Tab>, submit_tab: bool, body: &[&str]) -> Option<Picker> {
@@ -369,7 +431,139 @@ fn review(tabs: Vec<Tab>, submit_tab: bool, body: &[&str]) -> Option<Picker> {
     if !options.iter().any(|o| o.kind == Kind::Submit) {
         return None;
     }
-    Some(Picker { tabs, submit_tab, review: true, question: String::new(), multi: false, options, next: None, answers, notes, typing: false, draft: None })
+    Some(Picker {
+        tabs,
+        submit_tab,
+        review: true,
+        question: String::new(),
+        multi: false,
+        options,
+        next: None,
+        answers,
+        notes,
+        typing: false,
+        draft: None,
+        layout: Layout::Claude,
+        back: false,
+        on_other: false,
+    })
+}
+
+/// Antigravity's "Question 2/3: Which size?": `(2, 3, "Which size?")`.
+fn agy_header(l: &str) -> Option<(usize, usize, &str)> {
+    let (count, rest) = l.trim().strip_prefix("Question ")?.split_once(": ")?;
+    let (k, n) = count.split_once('/')?;
+    let (k, n): (usize, usize) = (k.parse().ok()?, n.parse().ok()?);
+    (k >= 1 && k <= n).then_some((k, n, rest.trim()))
+}
+
+/// What Antigravity's footer says Enter does on a question that takes
+/// several, when it sends the answers: [`Picker::next`].
+pub const AGY_SEND: &str = "Send";
+
+/// Antigravity's picker at the bottom of a pane's screen, if one is there:
+///
+/// ```text
+/// Question
+/// ─────────────
+///
+/// Question 1/2: Which pets do you like?
+///
+/// > 1. [ ] Cat
+///   2. [x] Dog
+///   3. Write-in...
+///
+///   ↑/↓ Navigate · → Next · space Toggle · enter Submit · esc Skip
+/// esc to cancel                                     Gemini 4 Neon · medium
+/// ```
+///
+/// With the box for your own words open, "Your answer:" and what's typed
+/// sit under the options, and the footer is "enter Submit · esc Back".
+pub fn parse_agy(screen: &str) -> Option<Picker> {
+    let lines: Vec<&str> = screen.lines().map(str::trim_end).collect();
+    let end = lines.iter().rposition(|l| !l.trim().is_empty())?;
+    // The footer, over the status bar.
+    let foot_at = (end.saturating_sub(1)..=end).rev().find(|&i| {
+        let f = lines[i].trim();
+        f.contains("esc Skip") || f.ends_with("esc Back")
+    })?;
+    let foot = lines[foot_at].trim();
+    // The question's line, the picker's top, a rule or two over it.
+    let floor = foot_at.saturating_sub(MAX_LINES);
+    let top = (floor..foot_at).rev().find(|&i| agy_header(lines[i]).is_some())?;
+    if !(top.saturating_sub(2)..top).any(|i| is_rule(lines[i])) {
+        return None;
+    }
+    let (k, of, first_words) = agy_header(lines[top])?;
+    let body = &lines[top + 1..foot_at];
+    // The box for your own words: open by the footer and its "Your answer:".
+    let boxed = body.iter().rposition(|l| l.trim() == "Your answer:");
+    let typing = foot.ends_with("esc Back");
+    if boxed.is_some() != typing || (!typing && !foot.starts_with("↑/↓ Navigate")) {
+        return None;
+    }
+    let (above, typed) = match boxed {
+        Some(i) => (&body[..i], &body[i + 1..]),
+        None => (body, &body[..0]),
+    };
+    let (first, opts) = options_at(above, '>')?;
+    let question = std::iter::once(first_words).chain(above[..first].iter().map(|l| words(l))).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
+    if question.is_empty() || opts.len() < 2 {
+        return None;
+    }
+    let others = opts.len();
+    let on_other = opts.last().is_some_and(|o| o.3);
+    let mut out: Vec<Opt> = Vec::new();
+    let mut draft = None;
+    for (i, (n, label, desc, _)) in opts.into_iter().enumerate() {
+        // An answer given already is marked, a written-in one too.
+        let raw_label = label.as_str();
+        let label = label.strip_prefix("✓ ").unwrap_or(&label).trim();
+        let (checked, label) = checkbox(label);
+        let kind = if i + 1 == others { Kind::Other } else { Kind::Choice };
+        if kind == Kind::Other {
+            // It's always there, last: "Write-in...", or what you wrote in
+            // before, ticked while it's the answer. Unticked, written-in
+            // words can't be told from a choice: answered in the pane.
+            let written = raw_label.starts_with("✓ ") && checked.is_none();
+            if checked.is_some() || !(label == "Write-in..." || written) {
+                return None;
+            }
+            let said = std::iter::once(label).chain(desc.iter().map(String::as_str)).collect::<Vec<_>>().join(" ");
+            draft = written.then_some(said);
+        }
+        let desc = (!desc.is_empty() && kind == Kind::Choice).then(|| desc.join(" "));
+        out.push(Opt { n, label: label.to_string(), description: desc, checked, kind });
+    }
+    if typing {
+        let words: Vec<&str> = typed.iter().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
+        draft = (!words.is_empty()).then(|| words.join(" "));
+    }
+    let multi = out.iter().any(|o| o.checked.is_some());
+    let next = if foot.contains("→ Next") {
+        Some("Next".to_string())
+    } else if multi && foot.contains("enter Submit") {
+        Some(AGY_SEND.to_string())
+    } else {
+        None
+    };
+    let tabs = vec![Tab { label: format!("Question {k} of {of}"), answered: false }];
+    Some(Picker {
+        tabs,
+        submit_tab: false,
+        review: false,
+        question,
+        multi,
+        options: out,
+        next,
+        answers: Vec::new(),
+        notes: Vec::new(),
+        typing,
+        draft,
+        layout: Layout::Agy,
+        back: foot.contains("← Back"),
+        on_other,
+    })
 }
 
 // ---- answering ----
@@ -426,8 +620,14 @@ pub fn plan(p: &Picker, act: &Act) -> Result<(Vec<Step>, String)> {
     }
     let about = if p.review { "the answers".to_string() } else { p.question.clone() };
     // The box for your own words is open: a digit (or an arrow) would go
-    // into it. Up leaves it, keeping what's typed there.
-    let leave: Vec<Step> = if p.typing { vec![Step::keys(&["up"])] } else { Vec::new() };
+    // into it. Up leaves Claude Code's, keeping what's typed there; Esc
+    // leaves Antigravity's, without it.
+    let agy = p.layout == Layout::Agy;
+    let leave: Vec<Step> = match (p.typing, agy) {
+        (false, _) => Vec::new(),
+        (true, false) => vec![Step::keys(&["up"])],
+        (true, true) => vec![Step::keys(&["escape"])],
+    };
     let then = |s: Step| leave.iter().cloned().chain(std::iter::once(s)).collect::<Vec<_>>();
     match act.action.as_str() {
         "pick" => {
@@ -486,10 +686,23 @@ pub fn plan(p: &Picker, act: &Act) -> Result<(Vec<Step>, String)> {
         }
         "next" => {
             let Some(next) = p.next.as_deref().filter(|_| p.multi) else { bail!("This question moves on when you pick an answer. Nothing was sent.") };
+            if agy && p.typing {
+                bail!("Your words are in the box in the pane: answer it there, or pick an option. Nothing was sent.");
+            }
+            if agy && next == AGY_SEND {
+                // Enter on the option for your own words opens its box: up
+                // to the one over it first (where Esc leaves the cursor too).
+                let mut keys = Vec::new();
+                if p.on_other || p.typing {
+                    keys.push("up");
+                }
+                keys.push("enter");
+                return Ok((then(Step::keys(&keys)), format!("{about}: sent the answers")));
+            }
             Ok((then(Step::keys(&["right"])), format!("{about}: {}", next.to_lowercase())))
         }
         "back" => {
-            if !p.submit_tab && p.tabs.len() < 2 {
+            if (agy && !p.back) || (!agy && !p.submit_tab && p.tabs.len() < 2) {
                 bail!("There's no question before this one. Nothing was sent.");
             }
             Ok((then(Step::keys(&["left"])), format!("{about}: back a question")))
@@ -498,10 +711,10 @@ pub fn plan(p: &Picker, act: &Act) -> Result<(Vec<Step>, String)> {
     }
 }
 
-/// The picker now, read from the pane's runtime.
-async fn read(session: &str, block: &str) -> Result<Option<Picker>> {
+/// `app`'s picker now, read from the pane's runtime.
+async fn read(app: &str, session: &str, block: &str) -> Result<Option<Picker>> {
     let screen = runtime::for_id(block).capture(session, block, CAPTURE).await?;
-    Ok(parse(&screen))
+    Ok(parse_for(app, &screen))
 }
 
 /// The picker on a docket's agent, if it's asking one, with when it was
@@ -519,7 +732,8 @@ pub async fn current(shared: &Shared, docket: &str, block: Option<&str>) -> Resu
         let records = runtime::for_id(&block).records(&session, &block).await?;
         if let Ok(r) = asking(&records) {
             since = r.updated_at.clone();
-            picker = read(&session, &block).await?.filter(|p| plain(Some(&p.text())));
+            let app = live.as_ref().map_or("", |l| l.app.as_str());
+            picker = read(app, &session, &block).await?.filter(|p| plain(Some(&p.text())));
         }
     }
     let typed = picker.as_ref().is_some_and(Picker::typed);
@@ -573,7 +787,7 @@ pub async fn answer(shared: &Shared, docket: &str, act: &Act) -> Result<Value> {
     if mirrored > 1 {
         bail!("{mirrored} prompts are waiting in that pane, so a key could answer the wrong one. Answer it in {where_}.");
     }
-    let Some(before) = read(&session, &block).await? else {
+    let Some(before) = read(&app, &session, &block).await? else {
         bail!("Wheelhouse can't read the question on the pane's screen. Answer it in {where_}.");
     };
     if !plain(Some(&before.text())) {
@@ -648,7 +862,7 @@ pub async fn answer(shared: &Shared, docket: &str, act: &Act) -> Result<Value> {
             return Ok(json!({ "did": said, "cleared": true, "picker": null, "recorded": recorded }));
         };
         let since = r.updated_at.clone();
-        if let Ok(Some(now)) = read(&session, &block).await
+        if let Ok(Some(now)) = read(&app, &session, &block).await
             && now != before
         {
             let typed = now.typed();
@@ -897,5 +1111,124 @@ Enter to select · Tab/Arrow keys to navigate · ctrl+g to edit in VS Code · Es
         assert!(!same_asking(asking(&q).unwrap(), None), "an app that didn't say");
         let untimed = Record { updated_at: None, ..r("blocked", Some("question"), "") };
         assert!(!same_asking(&untimed, None), "no time: never the same");
+    }
+
+    fn agy(name: &str) -> String {
+        std::fs::read_to_string(format!("{}/tests/fixtures/agy/{name}.txt", env!("CARGO_MANIFEST_DIR"))).unwrap()
+    }
+
+    fn flat(steps: &[Step]) -> Vec<String> {
+        steps
+            .iter()
+            .flat_map(|s| match s {
+                Step::Keys(k) => k.clone(),
+                Step::Text(t) => vec![format!("<{t}>")],
+            })
+            .collect()
+    }
+
+    #[test]
+    fn reads_antigravitys_question_that_takes_several() {
+        let p = parse_for("agy", &agy("multi")).expect("a picker");
+        assert_eq!(p.layout, Layout::Agy);
+        assert_eq!(p.question, "Which pets do you like?");
+        assert_eq!(p.tabs, vec![Tab { label: "Question 1 of 2".into(), answered: false }]);
+        assert!(p.multi && !p.review && !p.submit_tab && !p.typing && !p.back && !p.on_other);
+        assert_eq!(labels(&p), vec![(1, "Cat", Kind::Choice), (2, "Dog", Kind::Choice), (3, "Fish", Kind::Choice), (4, "Write-in...", Kind::Other)]);
+        assert_eq!(p.options.iter().map(|o| o.checked).collect::<Vec<_>>(), [Some(false), Some(false), Some(false), None]);
+        assert_eq!(p.next.as_deref(), Some("Next"));
+        assert!(!p.typed(), "your own words on one that takes several: in the pane");
+        // Claude Code's parser doesn't take it, nor the other way round.
+        assert!(parse(&agy("multi")).is_none());
+        assert!(parse_agy(ONE).is_none() && parse_agy(MULTI).is_none() && parse_agy(REVIEW).is_none());
+
+        let t = parse_agy(&agy("multi-ticked")).unwrap();
+        assert_eq!(t.options[1].checked, Some(true));
+        let (steps, said) = plan(&t, &Act { checked: Some(true), ..act("pick", "Which pets do you like?", Some(2), Some("Dog"), None) }).unwrap();
+        assert_eq!(flat(&steps), ["2"]);
+        assert_eq!(said, "Which pets do you like?: unticked “Dog”");
+        assert!(plan(&t, &Act { checked: Some(false), ..act("pick", "Which pets do you like?", Some(2), Some("Dog"), None) }).is_err(), "ticked since you saw it");
+        let (steps, _) = plan(&t, &act("next", "Which pets do you like?", None, None, None)).unwrap();
+        assert_eq!(flat(&steps), ["right"]);
+        assert!(plan(&t, &act("back", "Which pets do you like?", None, None, None)).is_err(), "the first question");
+    }
+
+    #[test]
+    fn sends_antigravitys_answers_from_the_last_question() {
+        let one = parse_agy(&agy("one-multi")).unwrap();
+        assert_eq!(one.question, "Which toppings?");
+        assert_eq!(one.next.as_deref(), Some(AGY_SEND));
+        let (steps, said) = plan(&one, &act("next", "Which toppings?", None, None, None)).unwrap();
+        assert_eq!(flat(&steps), ["enter"]);
+        assert_eq!(said, "Which toppings?: sent the answers");
+        // The cursor on "Write-in...": Enter would open its box.
+        let on_other = parse_agy(&agy("one-multi").replace("> 1. [ ] Cheese", "  1. [ ] Cheese").replace("  4. Write-in...", "> 4. Write-in...")).unwrap();
+        assert!(on_other.on_other);
+        assert_eq!(flat(&plan(&on_other, &act("next", "Which toppings?", None, None, None)).unwrap().0), ["up", "enter"]);
+
+        let last = parse_agy(&agy("last")).unwrap();
+        assert_eq!(last.question, "Which size?");
+        assert!(!last.multi && last.back && last.next.is_none() && last.typed());
+        assert_eq!(last.tabs[0].label, "Question 2 of 2");
+        assert_eq!(labels(&last), vec![(1, "Small", Kind::Choice), (2, "Large", Kind::Choice), (3, "Write-in...", Kind::Other)]);
+        let (steps, said) = plan(&last, &act("pick", "Which size?", Some(2), Some("Large"), None)).unwrap();
+        assert_eq!(flat(&steps), ["2"]);
+        assert_eq!(said, "Which size? → Large");
+        assert_eq!(flat(&plan(&last, &act("back", "Which size?", None, None, None)).unwrap().0), ["left"]);
+        assert!(plan(&last, &act("next", "Which size?", None, None, None)).is_err(), "one answer: it moves on when picked");
+        assert!(plan(&last, &act("pick", "Which pets do you like?", Some(2), Some("Large"), None)).is_err(), "another question now");
+    }
+
+    #[test]
+    fn writes_in_to_antigravity() {
+        let last = parse_agy(&agy("last")).unwrap();
+        assert!(last.draft.is_none());
+        let (steps, said) = plan(&last, &act("pick", "Which size?", Some(3), None, Some("Medium"))).unwrap();
+        assert_eq!(flat(&steps), ["3", "ctrl+e", "<Medium>"]);
+        assert_eq!(said, "Which size? → “Medium”");
+
+        // The box open, with words in it: they're cleared first; a digit
+        // would be typed into it, so Esc leaves it before picking.
+        let open = parse_agy(&agy("write-in")).unwrap();
+        assert!(open.typing && open.on_other && !open.back, "← in the box moves along your words");
+        assert_eq!(open.question, "Which size?");
+        assert_eq!(open.draft.as_deref(), Some("Medium"));
+        let (steps, _) = plan(&open, &act("pick", "Which size?", Some(3), None, Some("Large-ish"))).unwrap();
+        assert_eq!(flat(&steps)[0], "ctrl+e");
+        assert_eq!(flat(&steps).iter().filter(|k| *k == "backspace").count(), "Medium".len() + 1);
+        assert_eq!(flat(&steps).last().unwrap(), "<Large-ish>");
+        let (steps, _) = plan(&open, &act("pick", "Which size?", Some(1), Some("Small"), None)).unwrap();
+        assert_eq!(flat(&steps), ["escape", "1"]);
+
+        // Written in before: its words take the option's place, ticked.
+        let before = agy("last").replace("  3. Write-in...", "> 3. ✓ Mango please").replace("> 1. Small", "  1. Small");
+        let p = parse_agy(&before).unwrap();
+        assert_eq!(p.options[2].label, "Mango please");
+        assert_eq!(p.options[2].kind, Kind::Other);
+        assert_eq!(p.draft.as_deref(), Some("Mango please"));
+        let picked = agy("last").replace("> 1. Small", "> 1. ✓ Small");
+        assert_eq!(parse_agy(&picked).unwrap().options[0].label, "Small");
+        // Written in before but not the answer now, or no write-in at all:
+        // its last option can't be told from a choice, so it's the pane's.
+        assert!(parse_agy(&agy("last").replace("  3. Write-in...", "  3. Mango please")).is_none());
+        assert!(parse_agy(&agy("last").replace("  3. Write-in...", "  3. Medium")).is_none());
+        // Words in the box on one that takes several: Send would lose them.
+        let boxed =
+            agy("write-in").replace("  1. Small", "  1. [x] Small").replace("  2. Large", "  2. [ ] Large").replace("enter Submit All · esc Back", "enter Submit · esc Back");
+        let p = parse_agy(&boxed).unwrap();
+        assert!(p.multi && p.typing);
+        assert!(plan(&p, &act("next", "Which size?", None, None, None)).is_err());
+    }
+
+    #[test]
+    fn reads_antigravitys_picker_only_whole_and_at_the_bottom() {
+        assert!(parse_agy(&format!("{}\nsomething after\nand more\n", agy("last"))).is_none(), "something under it");
+        assert!(parse_agy(&agy("last").replace("Question 2/2: ", "Question 3/2: ")).is_none());
+        assert!(parse_agy(&agy("last").replace("Question 2/2: ", "")).is_none(), "no question line");
+        assert!(parse_agy(&agy("write-in").replace("  Your answer:", "")).is_none(), "a box with no box");
+        assert!(parse_agy(&agy("last").replace("  2. Large", "  4. Large")).is_none(), "options that don't count up");
+        assert!(parse_agy(&agy("command")).is_none() && parse_agy(&agy("edit")).is_none() && parse_agy(&agy("trust")).is_none(), "permission prompts");
+        assert!(parse_for("claude-code", &agy("last")).is_none());
+        assert!(parse_agy("").is_none());
     }
 }

@@ -1,0 +1,26 @@
+? Which pets do you like?
+> Dog
+? Which size?
+> Small
+
+  Got it: Dog and Small.
+
+────────────────────────────────────────────────────────────
+> Run exactly this shell command: echo three > f.txt
+
+● Ran (echo three > f.txt) (ctrl+o to expand)
+
+Command
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+Requesting permission for:
+   echo three > f.txt
+
+Run this command?
+> 1. Yes, run command
+  2. Yes, and always allow in this conversation for commands that start with 'echo three > f.txt'
+  3. Yes, and always allow for commands that start with 'echo three > f.txt' (Persist to settings.json)
+  4. No, cancel
+
+  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command
+esc to cancel                                                                                                                                                                                         Gemini 4 Neon · medium

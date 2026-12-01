@@ -23,7 +23,11 @@ gap.
 **An approval answers only the prompt you saw.** Before a key goes in,
 the hub reads the prompt from its runtime again, and sends nothing if it
 changed, has no time to tell it from a later one, or isn't the only
-prompt waiting in that pane (a subagent's included). One answer goes into
+prompt waiting in that pane (a subagent's included). Antigravity's keys
+depend on its prompt, so its screen is read too, and nothing is sent
+unless it shows a prompt Wheelhouse knows: a tool's, whose "1." is a
+"Yes" (never one that always allows) and whose last option is a "No", or
+trusting a folder with the cursor on "Yes". One answer goes into
 a pane at a time, so approving from two screens at once can't send a
 second key to the next prompt. A prompt whose text has characters that
 don't show (bidirectional overrides, zero-width or control characters)
@@ -62,7 +66,9 @@ Messages go in only between an agent's turns, only into an agent, and
 only while the hub can see the pane's runtime (Rex or Herdr): the pane is
 read from its runtime just before, so text never goes into a shell an
 agent left behind. The one exception is yours: **Send now** in Chat types
-into Claude Code or Codex while it works (it reads it at its next step),
+into Claude Code, Codex or Antigravity while it works (it reads it at its
+next step; Antigravity queues it, and Alt+M goes in only once its screen
+shows it queued),
 and never while it, or a subagent of it, waits on a prompt. One text goes into a pane at a time, and one whose
 Enter didn't go in is never pasted again. A message can't pass for
 another or for you (a line in it that starts like Wheelhouse's own headers

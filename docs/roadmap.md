@@ -33,8 +33,11 @@ them. [DESIGN.md](../DESIGN.md) has the full design and its milestones.
 
 - [x] The app: Inbox, Active, All, Done, Agents, a view per session (Rex's and Herdr's),
       lists and a board, docket pages, ⌘K, and light and dark themes
-- [x] Guarded approve and deny for Claude Code's permission prompts: a key
-      goes in only if the prompt is still the one you saw
+- [x] Guarded approve and deny for Claude Code's and Antigravity's
+      permission prompts: a key goes in only if the prompt is still the one
+      you saw
+- [x] Claude Code's and Antigravity's question pickers answered from the
+      app, and steering either (or Codex) mid-turn with Send now
 - [x] The pane from any device, and messages to an agent between turns
 - [x] Messages: `wh send --to me|PANE`, `reply`, `inbox`, `read`, `wait`,
       `name`, `whoami`; options as buttons; each one on the record
@@ -284,8 +287,8 @@ them. [DESIGN.md](../DESIGN.md) has the full design and its milestones.
 
 ### Elsewhere
 
-- [ ] Codex's and Antigravity's permission prompts answered from the app,
-      as Claude Code's are
+- [ ] Codex's permission prompts answered from the app, as Claude Code's
+      and Antigravity's are
 - [ ] Runtimes on other machines: Rex hosts (`rex -S`) and Herdr machines
       (`hc --on`)
 - [ ] More runtimes behind the same interface (tmux, Zellij)

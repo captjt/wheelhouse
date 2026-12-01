@@ -210,12 +210,45 @@ impl Runtime {
     /// it's waiting on.
     pub async fn steer(&self, session: &str, block: &str, text: &str) -> Result<()> {
         let _typing = Typing::wait(block).await?;
-        can_steer(&self.records(session, block).await?)?;
+        let records = self.records(session, block).await?;
+        can_steer(&records)?;
         let text = plain(text);
         match self {
-            Runtime::Rex(r) => r.submit(session, block, &text).await,
-            Runtime::Herdr(h) => h.submit(block, &text).await,
+            Runtime::Rex(r) => r.submit(session, block, &text).await?,
+            Runtime::Herdr(h) => h.submit(block, &text).await?,
         }
+        if is_agy(&records) {
+            self.agy_send_now(session, block).await;
+        }
+        Ok(())
+    }
+
+    /// Antigravity queues what's typed while it works, under its prompt
+    /// ("▸ … (alt+m to send immediately)"), for when the turn ends; Alt+M
+    /// hands it to the agent at its next step. Pressed only once the screen
+    /// shows it queued and the agent, read again, is still at work and not
+    /// waiting on a prompt (where Alt+M, an Esc and an m to some
+    /// terminals, could answer it): a turn that ended meanwhile took it as
+    /// a prompt already. Otherwise it stays queued for the turn's end.
+    async fn agy_send_now(&self, session: &str, block: &str) {
+        for wait in [100, 200, 300, 400, 500] {
+            tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+            let Ok(screen) = self.capture(session, block, 40).await else { continue };
+            if !agy_queued(&screen) {
+                continue;
+            }
+            let working = self
+                .records(session, block)
+                .await
+                .is_ok_and(|r| can_steer(&r).is_ok() && r.iter().find(|r| r.is_root()).is_some_and(|r| matches!(r.state.as_str(), "working" | "starting")));
+            if !working {
+                say!("{block}: Antigravity stopped working or is asking something; the message stays queued for its turn's end");
+            } else if let Err(e) = self.keys(session, block, &["alt+m"]).await {
+                say!("{block}: the message is queued for the turn's end; Alt+M didn't go in: {e:#}");
+            }
+            return;
+        }
+        say!("{block}: Antigravity didn't show the message queued; it goes in when the turn ends");
     }
 
     pub async fn keys(&self, session: &str, block: &str, keys: &[Key<'_>]) -> Result<()> {
@@ -332,9 +365,35 @@ pub fn between_turns(records: &[Record]) -> Result<()> {
 }
 
 /// Agents that take what's typed while they work, and read it at their
-/// next step: steering. Others get it when the turn ends.
+/// next step: steering. Others get it when the turn ends. Antigravity
+/// takes it with Alt+M ([`Runtime::steer`]).
 pub fn steers(app: &str) -> bool {
-    matches!(crate::mirror::canonical_app(app), "claude-code" | "codex")
+    matches!(crate::mirror::canonical_app(app), "claude-code" | "codex" | "agy")
+}
+
+/// Whether a pane's root record is Antigravity's.
+fn is_agy(records: &[Record]) -> bool {
+    records.iter().find(|r| r.is_root()).and_then(|r| r.effective_app.as_deref().or(r.app.as_deref())).is_some_and(|a| crate::mirror::canonical_app(a) == "agy")
+}
+
+/// Whether Antigravity's screen shows a message queued under its prompt,
+/// waiting for Alt+M: the hint ends the line right over the input box's
+/// rule, and the message (wrapped or not) starts with `▸` over it. The
+/// same words printed anywhere else on the screen don't count.
+fn agy_queued(screen: &str) -> bool {
+    let rule = |l: &str| {
+        let t = l.trim();
+        t.chars().count() >= 8 && t.chars().all(|c| c == '─')
+    };
+    let lines: Vec<&str> = screen.lines().map(str::trim_end).collect();
+    // The input box: a rule, the `>` line, a rule, then only its footer.
+    let Some(top) = (1..lines.len().saturating_sub(1)).rev().find(|&i| rule(lines[i]) && lines[i + 1].starts_with('>') && lines.get(i + 2).is_some_and(|l| rule(l))) else {
+        return false;
+    };
+    if !lines[top - 1].ends_with("(alt+m to send immediately)") {
+        return false;
+    }
+    lines[..top].iter().rev().take(12).take_while(|l| !rule(l) && !l.trim().is_empty()).any(|l| l.starts_with('▸'))
 }
 
 /// Whether a pane's records, read now, are an agent that can be steered:
@@ -413,16 +472,37 @@ mod tests {
     }
 
     #[test]
-    fn only_claude_and_codex_at_work_are_steered() {
+    fn only_agents_that_take_it_are_steered_at_work() {
         let rec = |state: &str, app: &str| Record { state: state.into(), app: Some(app.into()), ..Default::default() };
         assert!(can_steer(&[rec("working", "claude-code")]).is_ok());
         assert!(can_steer(&[rec("working", "codex")]).is_ok());
         assert!(can_steer(&[rec("idle", "claude-code")]).is_ok());
-        assert!(can_steer(&[rec("working", "agy")]).is_err(), "Antigravity gets it when the turn ends");
+        assert!(can_steer(&[rec("working", "agy")]).is_ok());
+        assert!(can_steer(&[rec("working", "antigravity")]).is_ok(), "Rex's own name for it");
+        assert!(can_steer(&[rec("working", "pi")]).is_err(), "Pi gets it when the turn ends");
+        assert!(can_steer(&[rec("blocked", "antigravity")]).is_err());
+        assert!(is_agy(&[rec("working", "antigravity")]) && !is_agy(&[rec("working", "claude-code")]) && !is_agy(&[]));
         assert!(can_steer(&[rec("blocked", "claude-code")]).is_err(), "never into a prompt it's waiting on");
         let sub = Record { id: "t1".into(), state: "blocked".into(), app: Some("claude-code".into()), ..Default::default() };
         assert!(can_steer(&[rec("working", "claude-code"), sub]).is_err(), "nor while a subagent waits");
         assert!(can_steer(&[]).is_err());
+    }
+
+    #[test]
+    fn antigravity_shows_what_it_queued() {
+        let rule = "─".repeat(40);
+        let screen = |queue: &str| format!("⣟  Loading...\n{queue}\n{rule}\n>\n{rule}\n  Press up to edit queued messages");
+        let real = std::fs::read_to_string(format!("{}/tests/fixtures/agy/queued.txt", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        assert!(agy_queued(&real));
+        assert!(agy_queued(&screen("▸ Also include BANANA. (alt+m to send immediately)")));
+        // A long one, wrapped.
+        assert!(agy_queued(&screen("▸ Also include BANANA and a lot more words\n  that wrap onto the next line (alt+m to send immediately)")));
+        // Sent with Alt+M already, or nothing queued.
+        assert!(!agy_queued(&screen("▸ Also include BANANA.\n  ⎿  Sending to agent...")));
+        assert!(!agy_queued(&format!("{rule}\n>\n{rule}\n? for shortcuts")));
+        // The same words printed by the agent, not over the input box.
+        assert!(!agy_queued(&format!("▸ say (alt+m to send immediately)\n● Done.\n{rule}\n>\n{rule}\n? for shortcuts")));
+        assert!(!agy_queued("▸ x (alt+m to send immediately)"));
     }
 
     #[test]

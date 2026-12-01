@@ -161,7 +161,7 @@ struct QuestionPicker<Fallback: View>: View {
                 .disabled(busy != nil)
             } else {
                 Text(p.question).font(.system(size: 13, weight: .semibold)).foregroundStyle(K.text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                if p.multi { Text("Pick any that apply, then \(p.next == "Submit" ? "review them" : "go on").").font(.system(size: 12)).foregroundStyle(K.muted) }
+                if p.multi { Text("Pick any that apply, then \(p.next == "Submit" ? "review them" : p.next == "Send" ? "send them" : "go on").").font(.system(size: 12)).foregroundStyle(K.muted) }
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach(p.options.filter { $0.kind == "choice" }) { o in
                         OptionRow(o: o, multi: p.multi, busy: busy == "pick-\(o.n)") { act("pick", o, on: p) }
@@ -180,7 +180,7 @@ struct QuestionPicker<Fallback: View>: View {
                 }
                 HStack(spacing: 6) {
                     if p.multi, let next = p.next {
-                        Button(next == "Submit" ? "Review" : "Next") { act("next", on: p) }
+                        Button(next == "Submit" ? "Review" : next == "Send" ? "Send" : "Next") { act("next", on: p) }
                             .buttonStyle(.borderedProminent).tint(K.accent)
                     }
                     if let chat = p.options.first(where: { $0.kind == "chat" }) {

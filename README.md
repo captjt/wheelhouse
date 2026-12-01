@@ -80,7 +80,8 @@ it doesn't matter which one an agent runs in:
   a session of the same name, addresses say which: `herdr:wheelhouse/D-12`.
 - **Talk to it while it works.** In Chat, what you send while an agent
   works is queued, and everything queued goes in together when its turn
-  ends; **Send now** (⌘⇧↩) steers Claude Code or Codex mid-turn instead.
+  ends; **Send now** (⌘⇧↩) steers Claude Code, Codex or Antigravity
+  mid-turn instead.
 - **Answer either the same way.** Approve a prompt, queue a prompt, read
   the screen, or **Open in Rex** / **Open in Herdr**, from the Mac, the
   menu bar or your phone. The prompt is read again from its own runtime
