@@ -732,7 +732,7 @@ struct SendReq {
     #[serde(default)]
     block: Option<String>,
     /// While it works: send it now, for it to read at its next step
-    /// (Claude Code, Codex), instead of when the turn ends.
+    /// (Claude Code, Codex, Antigravity), instead of when the turn ends.
     #[serde(default)]
     steer: bool,
 }

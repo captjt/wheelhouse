@@ -26,14 +26,77 @@ pub struct Seen {
     pub block: Option<String>,
 }
 
-/// Keys that answer a permission prompt: `(approve, deny)`. Only agents whose
-/// prompt was checked live get keys. Claude Code: "Do you want to proceed?"
-/// with "1. Yes" first and "Esc to cancel"; a digit picks its option outright.
-pub fn prompt_keys(app: &str) -> Option<(&'static [&'static str], &'static [&'static str])> {
+/// Keys that answer a permission prompt: `(approve, deny)`.
+type Keys = (&'static [&'static str], &'static [&'static str]);
+
+/// The agents whose permission prompts Wheelhouse answers: only those whose
+/// prompt was checked live.
+pub fn answers(app: &str) -> bool {
+    matches!(app, "claude-code" | "agy")
+}
+
+/// The keys for an agent whose prompt always takes the same ones. Claude
+/// Code: "Do you want to proceed?" with "1. Yes" first and "Esc to cancel";
+/// a digit picks its option outright. Antigravity's depend on the prompt,
+/// so they're read off its screen ([`agy_keys`]).
+pub fn prompt_keys(app: &str) -> Option<Keys> {
     match app {
         "claude-code" => Some((&["1"], &["escape"])),
         _ => None,
     }
+}
+
+/// The keys for the Antigravity prompt at the bottom of `screen`, if it's
+/// one Wheelhouse knows. Esc denies either one, as in the pane.
+///
+/// - A tool's ("Run this command?", "Allow creation of this file?"): its
+///   numbered options start at "1. Yes…" and end with "No…". A digit picks
+///   its option outright; "No" (or Esc) stops the turn, as Claude Code's does.
+/// - "Do you trust the contents of this project?" on a new folder: no
+///   numbers, so Enter takes "Yes, I trust this folder" only while the
+///   cursor is on it. Esc there is its "No, exit": Antigravity quits.
+///
+/// Anything else (its question picker, a prompt it adds later) gets no keys.
+pub fn agy_keys(screen: &str) -> Option<Keys> {
+    let lines: Vec<&str> = screen.lines().map(str::trim_end).filter(|l| !l.trim().is_empty()).collect();
+    // The footer, with the status bar under it.
+    let foot = lines.len().saturating_sub(2);
+    let at = (foot..lines.len()).rev().find(|&i| lines[i].trim_start().starts_with("↑/↓ Navigate"))?;
+    if lines[at].contains("esc Skip") {
+        return None;
+    }
+    let above = &lines[at.saturating_sub(20)..at];
+    if let [.., yes, no] = above
+        && *yes == "> Yes, I trust this folder"
+        && no.trim() == "No, exit"
+    {
+        return Some((&["enter"], &["escape"]));
+    }
+    // The options, from the footer up to "1.": a wrapped option's lines sit further in.
+    let mut opts: Vec<(u8, &str)> = Vec::new();
+    let mut ask = None;
+    for (i, l) in above.iter().enumerate().rev() {
+        let t = l.trim_start();
+        let indent = l.len() - t.len();
+        let t = t.strip_prefix("> ").unwrap_or(t);
+        let digits = t.len() - t.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        match t[digits..].strip_prefix(". ").filter(|_| indent <= 2 && (1..=2).contains(&digits)) {
+            Some(label) => {
+                opts.push((t[..digits].parse().ok()?, label));
+                if t.starts_with("1.") {
+                    ask = i.checked_sub(1).map(|q| above[q]);
+                    break;
+                }
+            }
+            None if opts.is_empty() || indent <= 2 => return None,
+            None => {}
+        }
+    }
+    opts.reverse();
+    let counts = opts.iter().enumerate().all(|(i, (n, _))| *n as usize == i + 1);
+    let (first, last) = (opts.first()?.1, opts.last()?.1);
+    (counts && opts.len() >= 2 && first.starts_with("Yes") && !first.contains("always") && last.starts_with("No") && ask.is_some_and(|q| q.trim_end().ends_with('?')))
+        .then_some((&["1"], &["escape"]))
 }
 
 async fn live_records(session: &str, block: &str) -> Result<Vec<Record>> {
@@ -123,9 +186,9 @@ pub async fn answer(shared: &Shared, docket: &str, approve: bool, seen: &Seen) -
         (p.session_id.clone(), p.block_id.clone(), p.app().unwrap_or_default().to_string(), mirrored)
     };
     let where_ = runtime::of(&block).title();
-    let Some((yes, no)) = prompt_keys(&app) else {
+    if !answers(&app) {
         bail!("Wheelhouse doesn't answer {}'s prompts yet. Answer it in {where_}.", app_name(&app));
-    };
+    }
     if !plain(seen.msg.as_deref()) {
         bail!("That prompt has characters in it that don't show, so what you'd approve isn't what you read. Answer it in {where_}.");
     }
@@ -145,6 +208,15 @@ pub async fn answer(shared: &Shared, docket: &str, approve: bool, seen: &Seen) -
         bail!("{waiting} prompts are waiting in that pane, so a key could answer the wrong one. Answer it in {where_}.");
     }
 
+    // Keys that depend on the prompt come from the screen, read now too.
+    let (yes, no) = match prompt_keys(&app) {
+        Some(k) => k,
+        None => {
+            let screen = runtime::for_id(&block).capture(&session, &block, 60).await?;
+            agy_keys(&screen)
+                .ok_or_else(|| anyhow!("Wheelhouse can't read {}'s prompt on the pane's screen, so it won't press keys there. Answer it in {where_}.", app_name(&app)))?
+        }
+    };
     let keys = if approve { yes } else { no };
     runtime::for_id(&block).keys(&session, &block, keys).await?;
     // The key went in: say so even if the record can't be written now.
@@ -222,5 +294,36 @@ mod tests {
     fn keys_only_for_checked_agents() {
         assert_eq!(prompt_keys("claude-code"), Some((&["1"][..], &["escape"][..])));
         assert!(prompt_keys("codex").is_none());
+        assert!(answers("claude-code") && answers("agy"));
+        assert!(!answers("codex") && !answers("pi"));
+    }
+
+    fn agy(name: &str) -> String {
+        std::fs::read_to_string(format!("{}/tests/fixtures/agy/{name}.txt", env!("CARGO_MANIFEST_DIR"))).unwrap()
+    }
+
+    #[test]
+    fn antigravity_keys_come_from_its_screen() {
+        let tool = Some((&["1"][..], &["escape"][..]));
+        assert_eq!(agy_keys(&agy("command")), tool, "Run this command?");
+        assert_eq!(agy_keys(&agy("edit")), tool, "Allow creation of this file?");
+        assert_eq!(agy_keys(&agy("trust")), Some((&["enter"][..], &["escape"][..])), "Trust this folder?");
+        // The cursor moved to "No, exit": Enter would quit it.
+        assert_eq!(agy_keys(&agy("trust").replace("> Yes, I trust", "  Yes, I trust").replace("  No, exit", "> No, exit")), None);
+        // Its question picker isn't a permission prompt.
+        assert_eq!(agy_keys(&agy("multi")), None);
+        assert_eq!(agy_keys(&agy("last")), None);
+        // A prompt whose first option isn't "Yes", or that ends without a "No".
+        assert_eq!(agy_keys(&agy("edit").replace("1. Yes, allow", "1. Allow")), None);
+        assert_eq!(agy_keys(&agy("edit").replace("2. No, deny", "2. Skip")), None);
+        // "1" would allow it for good.
+        assert_eq!(agy_keys(&agy("edit").replace("1. Yes, allow creation", "1. Yes, and always allow edits")), None);
+        // Something under the options that isn't the footer: not this prompt.
+        assert_eq!(agy_keys(&agy("command").replace("  4. No, cancel", "  4. No, cancel\nsomething else")), None);
+        assert_eq!(agy_keys(""), None);
+        assert_eq!(agy_keys("idle\n>\n? for shortcuts"), None);
+        // A long option wrapped onto a line further in is still that option.
+        let wrapped = agy("command").replace("(Persist to settings.json)", "\n     (Persist to settings.json)");
+        assert_eq!(agy_keys(&wrapped), tool);
     }
 }

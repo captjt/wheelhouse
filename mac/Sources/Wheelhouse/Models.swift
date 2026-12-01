@@ -88,7 +88,7 @@ struct Live: Hashable {
     var answerable: Bool { j["answerable"].bool }
     /// A question picker the hub reads and answers (Claude Code's): `QuestionPicker`.
     var pickable: Bool { j["pickable"].bool }
-    /// It takes a message mid-turn (steering): Claude Code, Codex.
+    /// It takes a message mid-turn (steering): Claude Code, Codex, Antigravity.
     var steer: Bool { j["steer"].bool }
     /// Answerable where it's shown cut short (a banner, a menu, a row): its
     /// text is short and on one line. An older hub doesn't say: answerable.

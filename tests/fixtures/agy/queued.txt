@@ -1,0 +1,11 @@
+────────────────────────────────────────────────────────────
+> Run this shell command: sleep 25 && echo finished.
+
+● Running (sleep 25 && echo finished) (ctrl+o to expand)
+⡿  Running command... 4s
+└ Tip: Use /fork to branch the conversation from an earlier point.
+▸ Also include the word BANANA (alt+m to send immediately)
+────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────
+  Press up to edit queued messages                                       Gemini 4 Neon · medium

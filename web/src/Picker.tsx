@@ -184,7 +184,7 @@ export function QuestionPicker({ d, live, fallback = null }: { d: Docket; live?:
       ) : (
         <>
           <div className="qp-q">{p.question}</div>
-          {p.multi && <div className="qp-hint">Pick any that apply, then {p.next === "Submit" ? "review them" : "go on"}.</div>}
+          {p.multi && <div className="qp-hint">Pick any that apply, then {p.next === "Submit" ? "review them" : p.next === "Send" ? "send them" : "go on"}.</div>}
           <div className="qp-opts" role={p.multi ? "group" : "radiogroup"} aria-label={p.question}>
             {choices.map((o) => (
               <button
@@ -224,7 +224,7 @@ export function QuestionPicker({ d, live, fallback = null }: { d: Docket; live?:
           <div className="qp-foot">
             {p.multi && p.next && (
               <button className="btn btn-primary" disabled={!!busy} onClick={act("next")}>
-                {busy === "next" ? "…" : p.next === "Submit" ? "Review" : "Next"}
+                {busy === "next" ? "…" : p.next === "Submit" ? "Review" : p.next === "Send" ? "Send" : "Next"}
               </button>
             )}
             {chat && (

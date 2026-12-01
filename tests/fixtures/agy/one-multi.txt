@@ -1,0 +1,26 @@
+> Run exactly this shell command: echo three > f.txt
+
+● Ran (echo three > f.txt) (ctrl+o to expand)
+
+────────────────────────────────────────────────────────────
+> Create a file g.txt containing hello, using your file edit tool.
+
+● Edited 1 file (g.txt) (ctrl+o to expand)
+
+────────────────────────────────────────────────────────────
+> Using your ask-user question tool, ask me one question: which toppings? Cheese, Ham, Olives, allow several. Do nothing else.
+
+? Which toppings?
+
+Question
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+Question 1/1: Which toppings?
+
+> 1. [ ] Cheese
+  2. [ ] Ham
+  3. [ ] Olives
+  4. Write-in...
+
+  ↑/↓ Navigate · space Toggle · enter Submit · esc Skip
+esc to cancel                                                                                                                                                                                         Gemini 4 Neon · medium

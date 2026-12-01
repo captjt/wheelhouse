@@ -1,0 +1,26 @@
+
+Command
+  ⎿  User declined the tool call
+
+────────────────────────────────────────────────────────────
+> Using your ask-user question tool once, ask me two questions in one call: (1) Which pets do I like? Options Cat, Dog, Fish, allow several. (2) Which size? Options Small, Large (single choice). Do nothing else.
+
+? Which pets do you like?
+? Which size?
+
+Question
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+Question 2/2: Which size?
+
+  1. Small
+  2. Large
+> 3. Write-in...
+
+  Your answer:
+  Medium
+
+
+
+  enter Submit All · esc Back
+esc to cancel                                                                                                                                                                                         Gemini 4 Neon · medium

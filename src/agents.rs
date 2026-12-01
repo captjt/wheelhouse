@@ -747,7 +747,8 @@ pub struct Live {
     /// Whether it's a question picker Wheelhouse reads and answers
     /// (`crate::picker`): the apps ask the hub for it.
     pub pickable: bool,
-    /// Whether it takes a message mid-turn (steering): Claude Code, Codex.
+    /// Whether it takes a message mid-turn (steering): Claude Code, Codex,
+    /// Antigravity.
     pub steer: bool,
     pub app: String,
     pub state: String,
@@ -765,7 +766,7 @@ pub fn live(core: &Core, block: &str) -> Option<Live> {
     // Answerable from Wheelhouse only when the prompt's text is what it
     // shows; `short` also from a banner or a menu, which cut it.
     let answerable = h.is_some_and(|r| r.state == "blocked" && r.kind.as_deref() == Some("permission") && crate::approve::plain(r.msg.as_deref()))
-        && p.app().and_then(crate::approve::prompt_keys).is_some();
+        && p.app().is_some_and(crate::approve::answers);
     let short = answerable && h.is_some_and(|r| crate::approve::short(r.msg.as_deref()));
     let pickable = h.is_some_and(|r| r.state == "blocked" && r.kind.as_deref() == Some("question")) && p.app().is_some_and(crate::picker::answers);
     Some(Live {
