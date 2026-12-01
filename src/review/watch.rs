@@ -279,6 +279,13 @@ async fn step(shared: &Shared, cfg: &Config, e: Pr, paused: bool, active: &mut u
                         rounds::start_checker(shared, &key).await?;
                         return Ok(None);
                     }
+                    // Done with the old head, but it couldn't be handed
+                    // the new commits (it still reads as at work): say so,
+                    // rather than wait without a word.
+                    if p.ready {
+                        let behind: Vec<String> = e.round_reviewer_list().into_iter().filter(|r| r.head.is_some() && r.head != e.round_head).map(|r| r.name).collect();
+                        return Ok(att("behind", format!("{} hasn't taken the new commits yet; look at its pane, or dismiss the round", behind.join(", ")), round));
+                    }
                     if let Some(name) = p.closed {
                         let text = if p.total > 1 { format!("the {name} reviewer's pane closed mid-round") } else { "the reviewer's pane closed mid-round".into() };
                         return Ok(att("pane-closed", text, round));
@@ -332,6 +339,12 @@ async fn step(shared: &Shared, cfg: &Config, e: Pr, paused: bool, active: &mut u
                                 return Ok(None);
                             }
                             rounds::Head::Settling if st == "HEAD_MOVED" => return Ok(None),
+                            // Its post was refused, but the head is back
+                            // where the round is: check again.
+                            rounds::Head::Same if st == "HEAD_MOVED" => {
+                                rounds::recheck(shared, &key).await?;
+                                return Ok(None);
+                            }
                             _ => {}
                         }
                     }

@@ -353,6 +353,7 @@ pub fn event(core: &mut Core, p: &Pr, kind: &str, data: Value, who: &Who) -> Res
             "Sent the commits up to {head} to {}.",
             d["to"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")).unwrap_or_else(|| "?".into())
         ),
+        "recheck" => format!("The checker's post was refused for a moved head, but the head is back at {head}: the checker checks again."),
         "repointed" if d["phase"] == "reviewer" => {
             format!("The head moved from {} to {head}, but the PR's own diff didn't change: the reviewers' drafts stand.", short(d.get("from")))
         }

@@ -20,6 +20,9 @@ use crate::record::fold::AgentRef;
 pub const STALE_WORKING: i64 = 300;
 /// An agent idle this long with its work unfinished has stalled.
 pub const STALLED: i64 = 600;
+/// A reviewer whose pane couldn't be opened again for its new commits waits
+/// this long before the next try.
+const REOPEN_BACKOFF: i64 = 120;
 
 const REVIEWER_PROMPT: &str = "Read .tmp/ground-rules.md, then .tmp/rounds/{n}/task.md, and do the task.";
 const CHECKER_PROMPT: &str = "Read .tmp/rounds/{n}/check.md and do it.";
@@ -1092,7 +1095,10 @@ fn set_aside_check(e: &mut Pr, old: &str) {
     let Some(wt) = e.worktree.as_deref() else { return };
     let out = Path::new(wt).join(format!(".tmp/rounds/{}", e.round));
     let from = out.join("review.verified.json");
-    if e.phase() == "awaiting" && from.exists() {
+    // Checked, whether or not the round got to wait for you on it: a check
+    // that finished while the pushes settled counts too.
+    let checked = e.phase() == "awaiting" || matches!(status(Path::new(wt)).as_str(), "AWAITING_APPROVAL" | "HEAD_MOVED");
+    if checked && from.exists() {
         let name = format!("review.verified-{}.json", short(old));
         if std::fs::rename(&from, out.join(&name)).is_ok() {
             e.prior_check = Some(name);
@@ -1100,6 +1106,40 @@ fn set_aside_check(e: &mut Pr, old: &str) {
     } else {
         let _ = std::fs::remove_file(&from);
     }
+}
+
+/// The checker stops, and the round is back with its reviewers, done: the
+/// watcher starts a checker again on its next step (and again after that,
+/// if one fails to start). A checked review it leaves is set aside for the
+/// next one to start from. Not saved: the caller saves.
+async fn stand_down(shared: &Shared, e: &mut Pr, old: &str) -> Result<()> {
+    if let (Some(b), Some(s)) = (pane_block(shared, e, e.checker_block.as_deref(), e.checker_pane.as_deref()), e.session_id.clone()) {
+        panes::close(&s, &b).await;
+    }
+    e.checker_pane = None;
+    e.checker_block = None;
+    set_aside_check(e, old);
+    e.phase = Some("reviewer".into());
+    // The checker wrote over the primary reviewer's status; it was done.
+    if let Some(r) = e.round_reviewer_list().first() {
+        let wt = PathBuf::from(r.worktree.as_deref().unwrap_or_default());
+        set_status(&wt, &r.awaits.as_deref().map_or_else(|| "READY_TO_POST".to_string(), |h| format!("READY_TO_POST {h}")))?;
+    }
+    Ok(())
+}
+
+/// The checker's post was refused for a moved head, but the head is where
+/// the round is again (pushed back, say): its checked review was for this
+/// head, so a checker checks it again rather than the round waiting on a
+/// status nothing answers.
+pub async fn recheck(shared: &Shared, key: &str) -> Result<()> {
+    let mut e = super::get(&shared.lock(), key)?.ok_or_else(|| anyhow!("{key} isn't tracked"))?;
+    let head = e.round_head.clone().unwrap_or_default();
+    stand_down(shared, &mut e, &head).await?;
+    let mut core = shared.lock();
+    super::save(&mut core, &mut e)?;
+    super::event(&mut core, &e, "recheck", json!({ "round": e.round, "head": head }), &Who::Hub)?;
+    Ok(())
 }
 
 /// The head moved during the round, and has held still. A checker at work
@@ -1117,18 +1157,7 @@ pub async fn follow_head(shared: &Shared, key: &str) -> Result<&'static str> {
     let phase = e.phase().to_string();
     let checkout = cfg.repos.get(&e.repo).map(|r| r.checkout.clone()).ok_or_else(|| anyhow!("{} isn't in the review config", e.repo))?;
     if phase != "reviewer" {
-        if let (Some(b), Some(s)) = (pane_block(shared, &e, e.checker_block.as_deref(), e.checker_pane.as_deref()), e.session_id.clone()) {
-            panes::close(&s, &b).await;
-        }
-        e.checker_pane = None;
-        e.checker_block = None;
-        set_aside_check(&mut e, &old);
-        e.phase = Some("reviewer".into());
-        // The checker wrote over the primary reviewer's status; it was done.
-        if let Some(r) = e.round_reviewer_list().first() {
-            let wt = PathBuf::from(r.worktree.as_deref().unwrap_or_default());
-            set_status(&wt, &r.awaits.as_deref().map_or_else(|| "READY_TO_POST".to_string(), |h| format!("READY_TO_POST {h}")))?;
-        }
+        stand_down(shared, &mut e, &old).await?;
     }
     // A round from before reviewers knew their heads: they reviewed this one.
     for n in e.round_reviewers.clone() {
@@ -1236,53 +1265,37 @@ pub async fn send_deltas(shared: &Shared, key: &str) -> Result<()> {
     let rs = e.round_reviewer_list();
     let mut anchor = rs.iter().find_map(|r| pane_block(shared, &e, r.block.as_deref(), r.pane.as_deref()));
     let mut sent = Vec::new();
+    let mut failed: Option<anyhow::Error> = None;
     for mut r in rs.clone() {
         let Some(from) = r.head.clone().filter(|h| *h != head) else { continue };
-        let wt = PathBuf::from(r.worktree.clone().unwrap_or_default());
-        let mut v = vars(&cfg, &e, round, Some(&r), &rs, &login, mode)?;
-        v.insert("MOVED_FROM", from.clone());
-        v.insert("MOVED_FROM_SHORT", short(&from));
-        let brief_path = wt.join(format!(".tmp/rounds/{round}/delta-{h7}.md"));
         let block = pane_block(shared, &e, r.block.as_deref(), r.pane.as_deref());
         let state = block.as_deref().and_then(|b| panes::state(shared, b)).map(|s| s.0);
-        let how = match (block, state.as_deref()) {
-            (Some(b), Some("working" | "starting")) => {
-                if !crate::runtime::steers(app_of(&r.agent)) {
-                    continue;
-                }
-                super::write_atomic(&brief_path, &render(&brief("delta.md"), &v))?;
-                let s = e.session_id.clone().unwrap_or_default();
-                if let Err(err) = crate::runtime::for_id(&b).steer(&s, &b, &prompt).await {
-                    say!("review: {key}: {} can't take the new commits yet: {err:#}", r.name);
-                    continue;
-                }
-                " (at its next step)"
-            }
-            (Some(b), Some("idle" | "done")) => {
-                git(&wt, &["checkout", "--detach", "--quiet", &head]).await?;
-                super::write_atomic(&brief_path, &render(&brief("delta.md"), &v))?;
-                set_status(&wt, &format!("WORKING round {round} delta"))?;
-                panes::deliver(shared, &e.session_id.clone().unwrap_or_default(), &b, &prompt).await?;
-                ""
-            }
-            (Some(_), _) => continue,
-            (None, _) => {
-                git(&wt, &["checkout", "--detach", "--quiet", &head]).await?;
-                super::write_atomic(&brief_path, &render(&brief("delta.md"), &v))?;
-                set_status(&wt, &format!("WORKING round {round} delta"))?;
-                let place = match &anchor {
-                    None => Place::Tab,
-                    Some(a) => Place::Beside { anchor: a, dir: "right" },
-                };
-                let resume = r.session.is_some();
-                let (_, b) = open_reviewer(shared, &cfg, &e, &docket, &mut r, resume, place, &prompt, round).await?;
-                anchor.get_or_insert(b);
-                " (in a pane opened again)"
-            }
+        // Who can take it now; the rest are skipped before anything is
+        // written or rendered, every step they stay busy.
+        let to = match (block, state.as_deref()) {
+            (Some(b), Some("working" | "starting")) if crate::runtime::steers(app_of(&r.agent)) => Send::Steer(b),
+            (Some(b), Some("idle" | "done")) => Send::Deliver(b),
+            (None, _) if r.reopen_failed_at.is_none_or(|t| epoch() - t >= REOPEN_BACKOFF) => Send::Open,
+            _ => continue,
         };
-        r.head = Some(head.clone());
-        r.awaits = Some(h7.clone());
-        sent.push(format!("{}{how}", r.name));
+        let opening = matches!(to, Send::Open);
+        let one = Delta { cfg: &cfg, e: &e, docket: &docket, login: &login, mode, rs: &rs, from: &from, head: &head, prompt: &prompt };
+        match send_one(shared, &one, &mut r, to, &mut anchor).await {
+            Ok(None) => continue,
+            Ok(Some(how)) => {
+                r.head = Some(head.clone());
+                r.awaits = Some(h7.clone());
+                r.reopen_failed_at = None;
+                sent.push(format!("{}{how}", r.name));
+            }
+            // Tried again on a later step; the others still get theirs now.
+            Err(err) => {
+                if opening {
+                    r.reopen_failed_at = Some(epoch());
+                }
+                failed.get_or_insert(err.context(format!("sending {} the new commits", r.name)));
+            }
+        }
         e.reviewers.insert(r.name.clone(), r);
         // Saved as each one goes: a later one failing doesn't send it twice.
         super::save(&mut shared.lock(), &mut e)?;
@@ -1291,7 +1304,70 @@ pub async fn send_deltas(shared: &Shared, key: &str) -> Result<()> {
         let mut core = shared.lock();
         super::event(&mut core, &e, "sent", json!({ "round": round, "head": head, "to": sent }), &Who::Hub)?;
     }
-    Ok(())
+    failed.map_or(Ok(()), Err)
+}
+
+/// How a reviewer gets what's new: typed in at its next step, as its next
+/// task, or in a pane opened again.
+enum Send {
+    Steer(String),
+    Deliver(String),
+    Open,
+}
+
+/// What every reviewer's delta shares.
+struct Delta<'a> {
+    cfg: &'a Config,
+    e: &'a Pr,
+    docket: &'a str,
+    login: &'a str,
+    mode: &'a str,
+    rs: &'a [Reviewer],
+    from: &'a str,
+    head: &'a str,
+    prompt: &'a str,
+}
+
+/// Send one reviewer its delta. `None`: it couldn't take it now (a steer
+/// it refused), to try again later.
+async fn send_one(shared: &Shared, d: &Delta<'_>, r: &mut Reviewer, to: Send, anchor: &mut Option<String>) -> Result<Option<&'static str>> {
+    let round = d.e.round;
+    let wt = PathBuf::from(r.worktree.clone().unwrap_or_default());
+    let mut v = vars(d.cfg, d.e, round, Some(r), d.rs, d.login, d.mode)?;
+    v.insert("MOVED_FROM", d.from.to_string());
+    v.insert("MOVED_FROM_SHORT", short(d.from));
+    let brief_path = wt.join(format!(".tmp/rounds/{round}/delta-{}.md", short(d.head)));
+    let session = d.e.session_id.clone().unwrap_or_default();
+    if !matches!(to, Send::Steer(_)) {
+        // Between turns, or its pane gone: the hub moves its worktree.
+        git(&wt, &["checkout", "--detach", "--quiet", d.head]).await?;
+    }
+    super::write_atomic(&brief_path, &render(&brief("delta.md"), &v))?;
+    match to {
+        Send::Steer(b) => {
+            if let Err(err) = crate::runtime::for_id(&b).steer(&session, &b, d.prompt).await {
+                say!("review: {}: {} can't take the new commits yet: {err:#}", d.e.key(), r.name);
+                return Ok(None);
+            }
+            Ok(Some(" (at its next step)"))
+        }
+        Send::Deliver(b) => {
+            set_status(&wt, &format!("WORKING round {round} delta"))?;
+            panes::deliver(shared, &session, &b, d.prompt).await?;
+            Ok(Some(""))
+        }
+        Send::Open => {
+            set_status(&wt, &format!("WORKING round {round} delta"))?;
+            let place = match anchor.as_deref() {
+                None => Place::Tab,
+                Some(a) => Place::Beside { anchor: a, dir: "right" },
+            };
+            let resume = r.session.is_some();
+            let (_, b) = open_reviewer(shared, d.cfg, d.e, d.docket, r, resume, place, d.prompt, round).await?;
+            anchor.get_or_insert(b);
+            Ok(Some(" (in a pane opened again)"))
+        }
+    }
 }
 
 // ---- Post, dismiss ----
@@ -2171,6 +2247,48 @@ esac
         let note = push_note(&e, &rs, "fa3f931bbbb", &v).unwrap();
         assert!(note.ends_with("A checker had already checked the drafts before the head moved: `.tmp/rounds/2/review.verified-532aff7.json`. Start from it, but check each finding again at fa3f931."), "{note}");
         assert!(push_note(&e, &rs[1..], "fa3f931bbbb", &v).unwrap().starts_with("A checker had already"), "after the reviewers caught up, the prior check alone");
+    }
+
+    #[tokio::test]
+    async fn a_finished_check_is_kept_and_a_refused_post_on_a_head_thats_back_is_checked_again() {
+        let wt = std::env::temp_dir().join(format!("wh-aside-{}", std::process::id()));
+        let _gone = crate::hub::TestDir(wt.clone());
+        let out = wt.join(".tmp/rounds/1");
+        std::fs::create_dir_all(&out).unwrap();
+        let verified = out.join("review.verified.json");
+        let mut e = Pr::new("o/api", 7);
+        e.round = 1;
+        e.state = "reviewing".into();
+        e.phase = Some("checking".into());
+        e.worktree = Some(wt.display().to_string());
+        // Half-checked: gone, so nothing reads it as the next check.
+        std::fs::write(&verified, "{}").unwrap();
+        set_status(&wt, "VERIFYING round 1").unwrap();
+        set_aside_check(&mut e, "532aff7aaaa");
+        assert!(!verified.exists() && e.prior_check.is_none());
+        // Checked while the pushes settled, before the round could wait
+        // for you on it: kept.
+        std::fs::write(&verified, "{}").unwrap();
+        set_status(&wt, "AWAITING_APPROVAL").unwrap();
+        set_aside_check(&mut e, "532aff7aaaa");
+        assert_eq!(e.prior_check.as_deref(), Some("review.verified-532aff7.json"));
+        assert!(out.join("review.verified-532aff7.json").exists());
+
+        // Its post was refused for a push, and the head went back.
+        let shared = Shared::new(crate::hub::test_core());
+        e.prior_check = None;
+        e.round_head = Some("fa3f931bbbb".into());
+        e.reviewers.insert("claude".into(), Reviewer { name: "claude".into(), primary: true, worktree: Some(wt.display().to_string()), ..Default::default() });
+        e.round_reviewers = vec!["claude".into()];
+        let d = super::super::save(&mut shared.lock(), &mut e).unwrap();
+        std::fs::write(&verified, "{}").unwrap();
+        set_status(&wt, "HEAD_MOVED").unwrap();
+        recheck(&shared, "o/api#7").await.unwrap();
+        let e = super::super::get(&shared.lock(), "o/api#7").unwrap().unwrap();
+        assert_eq!((e.phase(), status(&wt).as_str()), ("reviewer", "READY_TO_POST"), "the watcher starts a checker again");
+        assert_eq!(e.prior_check.as_deref(), Some("review.verified-fa3f931.json"));
+        let bodies: Vec<String> = shared.lock().store.entries(&d).unwrap().iter().filter_map(|x| x.entry().unwrap().body).collect();
+        assert!(bodies.iter().any(|b| b.contains("the head is back at fa3f931: the checker checks again")), "{bodies:?}");
     }
 
     #[test]

@@ -177,6 +177,10 @@ pub struct Reviewer {
     /// wrote before the message arrived doesn't count.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub awaits: Option<String>,
+    /// When opening its pane again, to hand it new commits, last failed
+    /// (epoch seconds): the next try waits a while.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reopen_failed_at: Option<i64>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }

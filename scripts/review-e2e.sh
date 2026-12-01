@@ -16,7 +16,9 @@
 # worktree behind: the hub moves it before the checker starts) → the checked review waits for you → two
 # small pushes a second apart: followed once, by the checker alone, which
 # starts from the checked review it replaces → the base merged in: the
-# checker checks again, and the reviewers aren't asked.
+# checker checks again, and the reviewers aren't asked → a push to a risky
+# path while the checker checks and a reviewer's pane is gone: the checker
+# stops, and each reviewer gets what's new since its own draft.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -276,5 +278,24 @@ until_ "the checker doesn't start on the merge" '.phase == "checking" and .round
 [ "$(pasted api-45 | wc -l)" = "$n_claude" ] && [ "$(pasted api-45-claude-2 | wc -l)" = "$n_claude2" ] || fail "a reviewer was asked again"
 "$wh" verify "$(docket)" >/dev/null || fail "the docket's record doesn't verify"
 ok "checked again at $(s7 "$c5"); the record verifies"
+
+# --- A push to auth/ with a reviewer's pane gone ----------------------------------
+
+step "a push to auth/ while the checker checks, and claude's pane is gone: its pane opens again"
+gone=$(block_of api-45)
+until mkdir "$t/world.json.lock" 2>/dev/null; do sleep 0.05; done
+jq --arg b "$gone" '(.sessions[].windows[]).blocks |= [.[] | select(.block_id != $b)]' "$t/world.json" >"$t/world.tmp" && mv "$t/world.tmp" "$t/world.json"
+rmdir "$t/world.json.lock"
+printf 'pub fn login() { check_lockout(); audit(); }\n' >"$author/auth/login.rs"
+g commit --quiet -am "fix: audit lockouts"
+c6=$(push)
+"$wh" review check >/dev/null
+until_said "Sent the commits up to $(s7 "$c6") to claude (in a pane opened again), claude-2."
+for _ in $(seq 20); do pasted api-45 | grep -qF "delta-$(s7 "$c6").md" && break; sleep 0.5; done
+pasted api-45 | grep -qF "delta-$(s7 "$c6").md" || fail "claude's new pane wasn't handed the commits"
+[ "$(at "$wt1")" = "$c6" ] && [ "$(at "$wt2")" = "$c6" ] || fail "a worktree isn't at $(s7 "$c6")"
+grep -qF "push-$(s7 "$c2").diff" "$wt2/.tmp/rounds/1/delta-$(s7 "$c6").md" || fail "claude-2 isn't sent what's new since its own draft"
+pr | jq -e '.phase == "reviewer"' >/dev/null || fail "the checker kept checking a head that's gone"
+ok "the checker stopped; both reviewers have what's new since their drafts, one in a pane opened again"
 
 printf '\nReview end to end, a push mid-round: every step passed.\n'
