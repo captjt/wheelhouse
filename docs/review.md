@@ -59,13 +59,10 @@ A PR is `OWNER/NAME N` or `OWNER/NAME#N`, such as `acme/api 341`.
    and the hub decides: it posts, or the round waits for you with the
    reason. Either way the post passes the refusals (below).
 5. **Later rounds.** A re-request starts the next round: the same sessions
-   resume with what changed (`delta.diff`). A push mid-round sends the
-   reviewers the new commits in the same round, or, if the PR's own diff
-   didn't change (the base was merged in), only re-runs the checker. The
-   hub reads the head live before a checked review waits for you, so it
-   never asks about a head that's gone; a push it sees while the checker
-   checks stops that check and follows at once; and a post refused because
-   the head moved makes it follow right away, not at the next scan.
+   resume with what changed (`delta.diff`). A push mid-round is followed
+   in the same round ([A push mid-round](#a-push-mid-round)). The hub
+   reads the head live before a checked review waits for you, so it never
+   asks about (or posts) a review of a head that's gone.
 6. **End.** Merge or close: tokens counted one last time, panes closed,
    worktrees and refs removed.
 
@@ -97,6 +94,40 @@ round's prep), the hub reads what the PR is for (`src/review/links.rs`):
 PRs the hub already followed before this was built were read once, one
 every few seconds, when the hub started.
 
+## A push mid-round
+
+The round follows a push without starting over:
+
+- **It waits for the pushes to stop.** The head has to hold still for
+  `settle_seconds` (two minutes by default) first, so pushes minutes apart
+  are followed once. Meanwhile the reviewers keep working, a checker keeps
+  checking, and a checked review neither asks you nor posts itself.
+- **A checker at work stops**: what it checks is stale. A checked review
+  that was waiting for you is kept beside the next one
+  (`review.verified-<head>.json`), for the next checker to start from.
+- **The base merged in** (the PR's own diff is the same): the reviewers'
+  drafts stand, and the checker checks again at the new head.
+- **Otherwise `on_push` decides** who looks at the new commits:
+  - `"checker"`: the checker reviews them itself, from what's new since
+    each draft's head (`push-<head>.diff` in the round's context), and
+    checks every finding at the new head. The reviewers aren't asked again;
+    ones still at work finish what they were doing.
+  - `"reviewers"`: each reviewer gets what's new since its own draft. One
+    at work is told at its next step (Claude Code, Codex and Antigravity
+    read a message mid-turn) and moves its worktree to the new head
+    itself; one between turns gets it as its next task, its worktree moved
+    for it. One asking you something, or Pi at work, gets it once it's
+    free. The hub never moves a worktree under an agent at work, and counts
+    a reviewer done only when its status names the new head
+    (`READY_TO_POST <head>`), not a status it wrote before the message.
+
+  Without an `on_push`, a push that changes fewer than 40 lines of the PR's
+  own diff goes to the checker, and a bigger one to the reviewers. What a
+  merge of the base brought into other files doesn't count.
+
+The record says each step: the push, who it went to and why, and whom the
+commits were sent to.
+
 ## Config
 
 `~/.config/wheelhouse/review.lua`, a Lua file that returns a table, read
@@ -113,6 +144,8 @@ points the hub at another file.
 | `post` | `"ask"` (you post), `"auto"` (the checker posts), a rule `{ auto = { … } }`, or a function ([Who posts](#who-posts)) | `"ask"` |
 | `max_rounds` | rounds at once (waiting on you doesn't count) | 3 |
 | `poll_seconds` | how often to check GitHub (at least 30) | 180 |
+| `settle_seconds` | how long a push mid-round waits for the head to hold still ([A push mid-round](#a-push-mid-round)) | 120 |
+| `on_push` | who follows a push mid-round: `"checker"`, `"reviewers"`, or `function(pr)` returning one; a repo's own wins | by size: under 40 lines, the checker |
 | `effort` | `{ review = …, check = … }`: a level, or `function(pr)` returning one | the agent's own |
 | `guides` | `review`, `style`, `merge_risk`, `check`: instructions, a file, `"bundled"`, `false`, or a function | style and merge risk bundled |
 | `agents` | `claude`/`codex`/`agy`/`pi`: `program`, `args`, `extra_args` (Pi's effort is its `--thinking`; an extension it needs, such as a provider's, goes in `extra_args` as `-e PATH`, since Wheelhouse starts it with `--no-extensions`) | |
@@ -126,6 +159,19 @@ then the top-level one. An effort function gets the PR: `repo`, `pr`,
 `labels`, `changed_files`, `touches(paths)`, and on later rounds
 `delta_lines`, `last_verdict`, `last_blocking`, `last_merge_risk`; the
 checker's also `drafted` and `drafted_blocking`.
+
+An `on_push` function gets the same PR, plus the push: `push_lines` and
+`push_files` (what it changes in the PR's own files), `push_commits`,
+`push_touches(paths)`, and `phase` (`reviewer`, `checking` or `awaiting`).
+One that fails or returns something else sends the push to the reviewers,
+and the record says why:
+
+```lua
+on_push = function(pr)
+  if pr.push_touches({ "/migrations/", "auth/" }) then return "reviewers" end
+  return pr.push_lines < 60 and "checker" or "reviewers"
+end,
+```
 
 A guide that's a file is a path starting with `/` or `~`, and it must
 exist. `guides.merge_risk = false` turns the merge risk off. The briefs are
@@ -195,7 +241,7 @@ The rules are in `src/review/post.rs`. Nothing posts when:
   list, or (with the merge-risk guide on) there's no merge risk;
 - any prose speaks in the first person, outside code;
 - the PR isn't open, or its head moved past the round's (the hub then
-  follows the new head on its own: see step 5).
+  follows the new head on its own: see [A push mid-round](#a-push-mid-round)).
 
 Only you, the PR's own checker in `auto` mode, or the hub when your rule
 holds, can post; only you can dismiss. Any other agent is refused.

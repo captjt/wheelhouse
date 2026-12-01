@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-pub(crate) const BUILT_IN: [(&str, &str); 14] = [
+pub(crate) const BUILT_IN: [(&str, &str); 15] = [
     ("ground-rules.md", include_str!("../../briefs/review/ground-rules.md")),
     ("round-1.md", include_str!("../../briefs/review/round-1.md")),
     ("round-n.md", include_str!("../../briefs/review/round-n.md")),
@@ -16,6 +16,7 @@ pub(crate) const BUILT_IN: [(&str, &str); 14] = [
     ("parts/parallel.md", include_str!("../../briefs/review/parts/parallel.md")),
     ("parts/post-ask.md", include_str!("../../briefs/review/parts/post-ask.md")),
     ("parts/post-auto.md", include_str!("../../briefs/review/parts/post-auto.md")),
+    ("parts/push-check.md", include_str!("../../briefs/review/parts/push-check.md")),
     ("parts/review-default.md", include_str!("../../briefs/review/parts/review-default.md")),
     ("review-draft.md", include_str!("../../briefs/review/review-draft.md")),
 ];

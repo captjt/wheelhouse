@@ -111,6 +111,18 @@ mod tests {
         let pr = json!({ "lines": 40, "files": ["db/migrations/1.sql"] });
         assert_eq!(call(&path, "effort.review", &pr).unwrap(), "xhigh");
         assert_eq!(call(&path, "post", &json!({})).unwrap(), "ask");
+        // A push mid-round: its own files, beside the PR's.
+        std::fs::write(
+            &path,
+            r#"return { on_push = function(pr)
+                  if pr.push_touches("/migrations/") or pr.push_lines >= 100 then return "reviewers" end
+                  return pr.touches("/migrations/") and "checker" or "checker" end }"#,
+        )
+        .unwrap();
+        let push = json!({ "files": ["db/migrations/1.sql"], "push_files": ["src/a.rs"], "push_lines": 3 });
+        assert_eq!(call(&path, "on_push", &push).unwrap(), "checker");
+        let push = json!({ "files": ["src/a.rs"], "push_files": ["db/migrations/2.sql"], "push_lines": 3 });
+        assert_eq!(call(&path, "on_push", &push).unwrap(), "reviewers");
         std::fs::write(&path, "return 1 +").unwrap();
         assert!(dump(&path).is_err());
         let _ = std::fs::remove_dir_all(&dir);

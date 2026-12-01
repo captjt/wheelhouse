@@ -29,6 +29,11 @@ pub struct Pr {
     /// The head when last seen on GitHub.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
+    /// When `head` last changed: a push mid-round waits until the head has
+    /// held still a while (`settle_seconds`), so pushes minutes apart are
+    /// followed once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_changed_at: Option<String>,
     /// The head the round in progress reviews.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub round_head: Option<String>,
@@ -108,6 +113,15 @@ pub struct Pr {
     pub reviewers: BTreeMap<String, Reviewer>,
     #[serde(default, deserialize_with = "list")]
     pub round_reviewers: Vec<String>,
+    /// A push mid-round went to the checker alone (`on_push`): it reviews
+    /// what's new since each reviewer's head, and checks the drafts there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub checker_follows: bool,
+    /// A checked review from before the head moved
+    /// (`review.verified-<head>.json` in the round's folder), for the next
+    /// checker to start from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_check: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reviewers_done: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -154,6 +168,19 @@ pub struct Reviewer {
     pub tokens_seen: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// The head this reviewer's draft is of, or will be once it finishes
+    /// what it was last sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    /// Sent the commits up to this head (short) mid-round: it's done only
+    /// when its status says `READY_TO_POST <this head>`, so a status it
+    /// wrote before the message arrived doesn't count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub awaits: Option<String>,
+    /// When opening its pane again, to hand it new commits, last failed
+    /// (epoch seconds): the next try waits a while.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reopen_failed_at: Option<i64>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }

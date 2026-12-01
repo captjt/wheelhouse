@@ -115,6 +115,9 @@ pub fn decide(e: Option<Pr>, o: &Obs, now: &str) -> (Option<Pr>, Vec<Event>) {
         ev(&mut out, "requested", json!({ "round": e.round + 1, "head": o.head, "note": "reopened" }));
     }
     if o.head.is_some() {
+        if e.head.is_some() && e.head != o.head {
+            e.head_changed_at = Some(now.to_string());
+        }
         e.head = o.head.clone();
     }
     (Some(e), out)
@@ -126,6 +129,8 @@ pub fn mark_started(e: &mut Pr, head: &str, now: &str) {
     e.state = "reviewing".into();
     e.round_head = Some(head.to_string());
     e.started_at = Some(now.to_string());
+    e.checker_follows = false;
+    e.prior_check = None;
 }
 
 /// What a round ended with: posted (`verdict` is GitHub's review state) or
@@ -298,11 +303,13 @@ mod tests {
         assert!(evs.is_empty());
 
         mark_started(&mut e, "a1", "t");
-        let (e, evs) = decide(Some(e), &obs(false, None, "c3"), "t");
+        let (e, evs) = decide(Some(e), &obs(false, None, "c3"), "t5");
         assert_eq!(kinds(&evs), ["head-moved"]);
-        // Once per new head.
-        let (e, evs) = decide(e, &obs(false, None, "c3"), "t");
+        assert_eq!(e.as_ref().unwrap().head_changed_at.as_deref(), Some("t5"), "the push's time, for the settle window");
+        // Once per new head, and the time is the push's, not the scan's.
+        let (e, evs) = decide(e, &obs(false, None, "c3"), "t6");
         assert!(evs.is_empty());
+        assert_eq!(e.as_ref().unwrap().head_changed_at.as_deref(), Some("t5"));
 
         let mut merged = obs(false, None, "c3");
         merged.state = "MERGED".into();

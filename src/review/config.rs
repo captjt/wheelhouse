@@ -15,6 +15,22 @@ pub const LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 /// The agents Review and Build run: Codex, Claude Code, Antigravity, Pi.
 pub const AGENTS: [&str; 4] = ["codex", "claude", "agy", "pi"];
 pub const MAX_REVIEWERS: usize = 4;
+/// A push mid-round waits this long for another before the round follows.
+pub const DEFAULT_SETTLE: u64 = 120;
+/// Without an `on_push` in review.lua, a push that changes fewer lines of
+/// the PR's own diff than this goes to the checker alone.
+pub const CHECKER_PUSH_LINES: i64 = 40;
+
+/// Who follows a push mid-round.
+#[derive(Clone, Debug, PartialEq)]
+pub enum OnPush {
+    /// The checker reviews the new commits itself, and checks the drafts
+    /// at the new head; the reviewers aren't asked again.
+    Checker,
+    /// The reviewers review the new commits (told at their next step if
+    /// they're still at work), then the checker checks.
+    Reviewers,
+}
 
 #[derive(Clone, Debug)]
 pub struct Repo {
@@ -52,6 +68,9 @@ pub struct Config {
     pub post: Post,
     pub max_rounds: usize,
     pub poll_seconds: u64,
+    /// How long a push mid-round waits for the head to hold still before
+    /// the round follows it, so pushes minutes apart are followed once.
+    pub settle_seconds: u64,
     pub caches: Vec<PathBuf>,
     pub agents: BTreeMap<String, AgentCfg>,
     /// Folders put first on the agents' PATH (node for a hook, say).
@@ -208,6 +227,14 @@ pub fn from_value(path: PathBuf, raw: Value) -> Result<Config> {
             AgentCfg { program: a["program"].as_str().map(str::to_string), args: a["args"].is_array().then(|| strings(&a["args"])), extra_args: strings(&a["extra_args"]) },
         );
     }
+    let pushes = std::iter::once(("on_push".to_string(), &raw["on_push"]))
+        .chain(raw["repos"].as_object().into_iter().flatten().map(|(k, r)| (format!("repos[\"{k}\"].on_push"), &r["on_push"])));
+    for (at, v) in pushes {
+        let ok = v.is_null() || is_fn(v).is_some() || matches!(v.as_str(), Some("checker" | "reviewers"));
+        if !ok {
+            bail!("{at} must be \"checker\", \"reviewers\", or a function that returns one, not {v}");
+        }
+    }
     for slot in raw["guides"].as_object().into_iter().flatten().map(|(k, _)| k) {
         if !matches!(slot.as_str(), "review" | "style" | "merge_risk" | "check") {
             bail!("guides.{slot}: the slots are review, style, merge_risk and check");
@@ -222,6 +249,7 @@ pub fn from_value(path: PathBuf, raw: Value) -> Result<Config> {
         post,
         max_rounds: raw["max_rounds"].as_u64().filter(|n| *n >= 1).unwrap_or(3) as usize,
         poll_seconds: raw["poll_seconds"].as_u64().unwrap_or(180).max(30),
+        settle_seconds: std::env::var("WH_REVIEW_SETTLE").ok().and_then(|v| v.parse().ok()).or(raw["settle_seconds"].as_u64()).unwrap_or(DEFAULT_SETTLE).min(3600),
         caches: caches.iter().map(|c| crate::paths::expand(c)).collect(),
         agents,
         path_dirs: strings(&raw["path"]).iter().map(|d| crate::paths::expand(d).display().to_string()).collect(),
@@ -310,6 +338,29 @@ impl Config {
     pub fn merge_risk_enabled(&self, repo: &str, entry: &Value) -> bool {
         self.guide(repo, "merge_risk", None, entry).ok().flatten().is_some()
     }
+
+    /// Who follows this push (`view` is the PR's effort view plus the
+    /// push's `push_lines`, `push_files`, `push_commits` and `phase`): the
+    /// repo's `on_push`, then the config's, else by size. With why, for the
+    /// record. A policy that fails or returns something else falls back to
+    /// the reviewers, the careful choice, and says so.
+    pub fn on_push(&self, repo: &str, view: &Value) -> (OnPush, String) {
+        let lines = view["push_lines"].as_i64().unwrap_or(i64::MAX);
+        let v = [&self.raw["repos"][repo]["on_push"], &self.raw["on_push"]].into_iter().find(|v| !v.is_null());
+        let Some(v) = v else {
+            return if lines < CHECKER_PUSH_LINES {
+                (OnPush::Checker, format!("it changes {lines} line{} of the PR's own diff", if lines == 1 { "" } else { "s" }))
+            } else {
+                (OnPush::Reviewers, format!("it changes {lines} lines of the PR's own diff"))
+            };
+        };
+        match self.value(v, view) {
+            Ok(Value::String(s)) if s == "checker" => (OnPush::Checker, "`on_push` in review.lua returned checker".into()),
+            Ok(Value::String(s)) if s == "reviewers" => (OnPush::Reviewers, "`on_push` in review.lua returned reviewers".into()),
+            Ok(other) => (OnPush::Reviewers, format!("`on_push` in review.lua returned {other}, not checker or reviewers")),
+            Err(e) => (OnPush::Reviewers, format!("`on_push` in review.lua failed: {}", format!("{e:#}").lines().next().unwrap_or("?"))),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -356,6 +407,29 @@ mod tests {
         let mut v = sample();
         v.as_object_mut().unwrap().remove("post");
         assert_eq!(from_value("/x".into(), v).unwrap().post, Post::Ask, "ask by default");
+    }
+
+    #[test]
+    fn a_push_goes_to_the_checker_or_the_reviewers() {
+        let c = from_value("/x".into(), sample()).unwrap();
+        assert_eq!(c.settle_seconds, std::env::var("WH_REVIEW_SETTLE").ok().and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_SETTLE));
+        let (who, why) = c.on_push("o/api", &json!({ "push_lines": 1 }));
+        assert_eq!((who, why.as_str()), (OnPush::Checker, "it changes 1 line of the PR's own diff"));
+        assert_eq!(c.on_push("o/api", &json!({ "push_lines": 40 })).0, OnPush::Reviewers, "by size, without a policy");
+        assert_eq!(c.on_push("o/api", &json!({})).0, OnPush::Reviewers, "a push it can't measure goes to the reviewers");
+        let mut v = sample();
+        v["on_push"] = json!("reviewers");
+        v["repos"]["o/web"] = json!({ "checkout": "~/git/web", "on_push": "checker" });
+        let c = from_value("/x".into(), v).unwrap();
+        assert_eq!(c.on_push("o/api", &json!({ "push_lines": 1 })).0, OnPush::Reviewers);
+        let (who, why) = c.on_push("o/web", &json!({ "push_lines": 900 }));
+        assert_eq!((who, why.as_str()), (OnPush::Checker, "`on_push` in review.lua returned checker"), "the repo's own first");
+        let mut v = sample();
+        v["repos"]["o/api"]["on_push"] = json!("sometimes");
+        assert_eq!(
+            from_value("/x".into(), v).unwrap_err().to_string(),
+            "repos[\"o/api\"].on_push must be \"checker\", \"reviewers\", or a function that returns one, not \"sometimes\""
+        );
     }
 
     #[test]
