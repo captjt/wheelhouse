@@ -74,6 +74,22 @@ Migrations live in db/migrations/ and must be reversible.
   -- Rounds running at once. A round waiting on you doesn't count.
   max_rounds = 3,
 
+  -- A push mid-round waits this long for the head to hold still, so pushes
+  -- minutes apart are followed once.
+  settle_seconds = 120,
+
+  -- Who looks at a push mid-round: "checker" (it reviews the new commits
+  -- itself and checks the drafts at the new head), "reviewers" (each gets
+  -- what's new since its draft, at its next step if it's still at work), or
+  -- a function of the PR returning one. It gets what effort gets, plus the
+  -- push: push_lines and push_files (what it changes in the PR's own files),
+  -- push_commits, push_touches(paths), and phase ("reviewer", "checking" or
+  -- "awaiting"). Without one, under 40 lines goes to the checker.
+  on_push = function(pr)
+    if pr.push_touches({ "db/migrations/", "auth/" }) then return "reviewers" end
+    return pr.push_lines < 60 and "checker" or "reviewers"
+  end,
+
   -- Effort: "low", "medium", "high", "xhigh" or "max", or nil for the
   -- agent's own setting. A reviewer's own effort wins, then the repo's, then
   -- this one.

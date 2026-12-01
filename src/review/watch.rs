@@ -207,7 +207,7 @@ fn att(kind: &str, text: impl Into<String>, round: i64) -> Option<Attention> {
     Some(Attention { kind: kind.into(), text: text.into(), round })
 }
 
-async fn step(shared: &Shared, cfg: &Config, mut e: Pr, paused: bool, active: &mut usize) -> Result<Option<Attention>> {
+async fn step(shared: &Shared, cfg: &Config, e: Pr, paused: bool, active: &mut usize) -> Result<Option<Attention>> {
     let key = e.key();
     match e.state.as_str() {
         "queued" => {
@@ -246,26 +246,37 @@ async fn step(shared: &Shared, cfg: &Config, mut e: Pr, paused: bool, active: &m
             match e.phase() {
                 "reviewer" => {
                     let p = rounds::progress(shared, &e);
+                    if let Some((name, why)) = p.blocked {
+                        let text = if p.total > 1 { format!("{name}: {why}") } else { why };
+                        return Ok(att("blocked", text, round));
+                    }
+                    // A push: followed once the head holds still, while the
+                    // reviewers work (read live when they're done, before
+                    // the checker starts on a head that's gone).
+                    match rounds::head_now(shared, &e, p.ready).await? {
+                        rounds::Head::Moved(_) => {
+                            set_doing(shared, Some(format!("Following {}'s new head", e.short())));
+                            rounds::follow_head(shared, &key).await?;
+                            return Ok(None);
+                        }
+                        rounds::Head::Settling if p.ready => return Ok(None),
+                        _ => {}
+                    }
+                    // What's new goes to each reviewer that can take it now.
+                    rounds::send_deltas(shared, &key).await?;
+                    let Some(mut e) = super::get(&shared.lock(), &key)? else { return Ok(None) };
+                    let p = rounds::progress(shared, &e);
                     if e.reviewers_done != Some(p.done) || e.reviewers_total != Some(p.total) {
                         e.reviewers_done = Some(p.done);
                         e.reviewers_total = Some(p.total);
                         super::save(&mut shared.lock(), &mut e)?;
                     }
-                    if let Some((name, why)) = p.blocked {
-                        let text = if p.total > 1 { format!("{name}: {why}") } else { why };
-                        return Ok(att("blocked", text, round));
-                    }
-                    if p.ready {
+                    if p.ready && rounds::caught_up(&e) {
                         if !p.stale.is_empty() {
                             say!("review: {key}: counting {} as done (still working, but finished a while ago)", p.stale.join(", "));
                         }
                         set_doing(shared, Some(format!("Checking {}", e.short())));
-                        let live = github::live_head(&e.repo, e.pr).await?;
-                        if Some(&live) == e.round_head.as_ref() {
-                            rounds::start_checker(shared, &key).await?;
-                        } else {
-                            rounds::follow_head(shared, &key, &live).await?;
-                        }
+                        rounds::start_checker(shared, &key).await?;
                         return Ok(None);
                     }
                     if let Some(name) = p.closed {
@@ -289,9 +300,14 @@ async fn step(shared: &Shared, cfg: &Config, mut e: Pr, paused: bool, active: &m
                         // live, not from the last scan, which can be minutes
                         // behind a push.
                         let first = phase != "awaiting";
-                        if let Some(live) = rounds::moved_head(shared, &e, first).await? {
-                            rounds::follow_head(shared, &key, &live).await?;
-                            return Ok(None);
+                        match rounds::head_now(shared, &e, first).await? {
+                            rounds::Head::Moved(_) => {
+                                rounds::follow_head(shared, &key).await?;
+                                return Ok(None);
+                            }
+                            // Neither asks you nor posts while pushes come in.
+                            rounds::Head::Settling => return Ok(None),
+                            rounds::Head::Same => {}
                         }
                         if first {
                             let mut core = shared.lock();
@@ -306,18 +322,18 @@ async fn step(shared: &Shared, cfg: &Config, mut e: Pr, paused: bool, active: &m
                             rounds::Decided::NotRule => Ok(att("ready", "the checked review is ready to post", round)),
                         };
                     }
-                    if phase == "checking" && st == "HEAD_MOVED" {
-                        let live = github::live_head(&e.repo, e.pr).await?;
-                        rounds::follow_head(shared, &key, &live).await?;
-                        return Ok(None);
-                    }
-                    // A push while the checker checks: what it's checking is
-                    // already stale, so follow now rather than when it ends.
-                    if phase == "checking"
-                        && let Some(live) = rounds::moved_head(shared, &e, false).await?
-                    {
-                        rounds::follow_head(shared, &key, &live).await?;
-                        return Ok(None);
+                    // A push while the checker checks (or a post it made
+                    // that was refused for one): what it checks is stale, so
+                    // follow once the head holds still, not when it ends.
+                    if phase == "checking" {
+                        match rounds::head_now(shared, &e, st == "HEAD_MOVED").await? {
+                            rounds::Head::Moved(_) => {
+                                rounds::follow_head(shared, &key).await?;
+                                return Ok(None);
+                            }
+                            rounds::Head::Settling if st == "HEAD_MOVED" => return Ok(None),
+                            _ => {}
+                        }
                     }
                     if phase == "checking" && st.starts_with("VERIFYING") {
                         let block = e

@@ -53,7 +53,8 @@ check-app:
 # with the agents' panes in Rex, once in Herdr. Then Rex and Herdr
 # together: agents in each messaging, approved and started across both.
 # Then several agents, in both, on one docket. Then teams: a workspace hub
-# and two members' hubs sharing a docket (docs/teams.md).
+# and two members' hubs sharing a docket (docs/teams.md). Then Review, when
+# the author pushes mid-round.
 e2e:
     scripts/build-e2e.sh rex
     PORT=7624 scripts/build-e2e.sh herdr
@@ -61,6 +62,7 @@ e2e:
     scripts/hosts-e2e.sh
     scripts/shared-e2e.sh
     scripts/team-e2e.sh
+    scripts/review-e2e.sh
 
 # The GCP Terraform for a workspace hub: formatting, validation, and its
 # tests against a mocked provider (no project needed). Needs Terraform 1.7+.

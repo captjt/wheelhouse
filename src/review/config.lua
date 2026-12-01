@@ -68,16 +68,21 @@ elseif mode == 'call' then
     f = type(f) == 'table' and (f[part] or f[tonumber(part)]) or nil
   end
   local pr = assert(loadstring('return ' .. arg[4]))()
-  -- A PR's paths, matched as plain substrings, as rex-reviewer does.
-  pr.touches = function(list)
-    if type(list) == 'string' then list = { list } end
-    for _, f in ipairs(pr.files or {}) do
-      for _, p in ipairs(list) do
-        if f:find(p, 1, true) then return true end
+  -- Paths matched as plain substrings, as rex-reviewer does: the PR's
+  -- (pr.touches), and a push's mid-round (pr.push_touches, for on_push).
+  local function touches(files)
+    return function(list)
+      if type(list) == 'string' then list = { list } end
+      for _, f in ipairs(files or {}) do
+        for _, p in ipairs(list) do
+          if f:find(p, 1, true) then return true end
+        end
       end
+      return false
     end
-    return false
   end
+  pr.touches = touches(pr.files)
+  pr.push_touches = touches(pr.push_files)
   if type(f) == 'function' then
     local ok2, r = pcall(f, pr)
     if not ok2 then io.stderr:write(tostring(r), '\n') os.exit(3) end

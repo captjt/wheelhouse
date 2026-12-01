@@ -319,6 +319,11 @@ fn short(h: Option<&Value>) -> String {
     h.and_then(Value::as_str).map(|s| s.chars().take(7).collect()).unwrap_or_else(|| "?".into())
 }
 
+/// `, because …` for an event that says why.
+fn because(d: &Value) -> String {
+    d["why"].as_str().map(|w| format!(", because {w}")).unwrap_or_default()
+}
+
 /// What happened to a PR, in words, on its docket.
 pub fn event(core: &mut Core, p: &Pr, kind: &str, data: Value, who: &Who) -> Result<()> {
     let Some(docket) = docket_of(core, &p.key()) else { return Ok(()) };
@@ -337,7 +342,20 @@ pub fn event(core: &mut Core, p: &Pr, kind: &str, data: Value, who: &Who) -> Res
         "started" => format!("Round {} started on {head}{}.", d["round"], d["note"].as_str().map(|n| format!(": {n}")).unwrap_or_default()),
         "checking" => format!("The checker is checking round {}{}.", d["round"], d["effort"].as_str().map(|e| format!(" ({e})")).unwrap_or_default()),
         "awaiting" => format!("Round {}'s checked review is ready to post.", d["round"]),
-        "delta" => format!("The head moved from {} to {head}: the reviewers review the new commits.", short(d.get("from"))),
+        "delta" => format!("The head moved from {} to {head}: the reviewers review the new commits{}.", short(d.get("from")), because(d)),
+        "to-checker" => format!(
+            "The head moved from {} to {head}: the checker reviews the new commits itself{}{}.",
+            short(d.get("from")),
+            if d["phase"] == "reviewer" { ", once the reviewers finish" } else { "" },
+            because(d)
+        ),
+        "sent" => format!(
+            "Sent the commits up to {head} to {}.",
+            d["to"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")).unwrap_or_else(|| "?".into())
+        ),
+        "repointed" if d["phase"] == "reviewer" => {
+            format!("The head moved from {} to {head}, but the PR's own diff didn't change: the reviewers' drafts stand.", short(d.get("from")))
+        }
         "repointed" => format!("The head moved from {} to {head}, but the PR's own diff didn't change: the checker checks again.", short(d.get("from"))),
         "decided" if d["auto"] == json!(true) => format!("Round {}'s checked review posts itself, by your rule: {}.", d["round"], d["why"].as_str().unwrap_or("?")),
         "decided" => format!("Round {}'s checked review waits for you: {}.", d["round"], d["why"].as_str().unwrap_or("?")),
