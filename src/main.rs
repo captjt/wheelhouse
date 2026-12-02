@@ -10,6 +10,7 @@ macro_rules! say {
 }
 
 mod agents;
+mod app;
 mod approve;
 mod artifacts;
 mod brief;
@@ -352,6 +353,14 @@ enum Cmd {
         #[arg(add = complete::words(complete::HOOKS))]
         action: Option<String>,
     },
+    /// Set up this Mac, or bring it up to this wh after an upgrade: the hub
+    /// at login, the agents' hooks and skill, and the Wheelhouse.app that
+    /// shipped with this wh.
+    Setup {
+        /// Leave Wheelhouse.app as it is.
+        #[arg(long)]
+        no_app: bool,
+    },
     /// Run the hub in the background, at login (a LaunchAgent);
     /// --workspace runs a workspace hub beside it instead (docs/teams.md).
     Up {
@@ -495,6 +504,7 @@ fn main() {
         Some(Cmd::Serve { workspace: true }) => team::workspace::serve(),
         Some(Cmd::Hook { agent, event }) => hooks::run(&agent, &event),
         Some(Cmd::Hooks { action }) => hooks::cli(action.as_deref()),
+        Some(Cmd::Setup { no_app }) => setup(no_app),
         Some(Cmd::Up { workspace: false }) => service::up(),
         Some(Cmd::Up { workspace: true }) => service::up_workspace(),
         Some(Cmd::Down { workspace: false }) => service::down(),
@@ -844,7 +854,7 @@ fn check(d: &str, wait: bool) -> Result<()> {
 /// `wh open D-12`: the docket in Wheelhouse.app if it's installed, else the
 /// web app on this Mac.
 fn open(docket: Option<String>) -> Result<()> {
-    let app = ["/Applications/Wheelhouse.app".into(), crate::paths::home().join("Applications/Wheelhouse.app")].into_iter().any(|p: std::path::PathBuf| p.exists());
+    let app = app::installed().is_some();
     let url = match (&docket, app) {
         (Some(d), true) => format!("wheelhouse://docket/{d}"),
         (None, true) => "wheelhouse://inbox".to_string(),
@@ -1174,6 +1184,32 @@ fn print_review_status(v: &Value) {
     if done > 0 {
         println!("  … and {done} done this week (wh review --json lists them)");
     }
+}
+
+/// `wh setup`: `wh up`, `wh hooks install`, `wh skill install`, and the
+/// app beside this wh into Applications. Each step says what it did; run
+/// it again after every upgrade.
+fn setup(no_app: bool) -> Result<()> {
+    service::up()?;
+    hooks::cli(Some("install"))?;
+    skill(Some("install"))?;
+    if no_app {
+        println!("Wheelhouse.app  left as it is (--no-app)");
+    } else if service::label() != service::LABEL {
+        println!("Wheelhouse.app  left as it is: this is a second hub ({}), and the app is the daily one's", service::label());
+    } else {
+        match app::bundled() {
+            Some(src) => match app::install(&src)? {
+                app::Outcome::Current(p, i) => println!("Wheelhouse.app  {} is {} already", paths::tilde(&p.to_string_lossy()), i.version),
+                app::Outcome::Installed { path, info, reopened } => {
+                    println!("Wheelhouse.app  {} {} installed{}", paths::tilde(&path.to_string_lossy()), info.version, if reopened { ", and opened again" } else { "" })
+                }
+            },
+            None => println!("Wheelhouse.app  none ships with this wh: from a checkout, `just app` builds it"),
+        }
+    }
+    println!("\nNext: `wh doctor` checks the rest (Rex or Herdr, gh, LuaJIT, the phone).");
+    Ok(())
 }
 
 /// `wh skill [show|install|remove]`: the agents' skill. With a shared

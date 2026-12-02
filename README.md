@@ -207,17 +207,15 @@ every engineer's hub keeps a copy it checks entry by entry.
 
 ## Requirements
 
-- macOS and [Rex](https://www.superlogical.com/rex), with the `rex` CLI, or
+- An Apple silicon Mac with macOS 14 or later
+- [Rex](https://www.superlogical.com/rex), with the `rex` CLI, or
   [Herdr](https://herdr.dev) ([herdr-core](https://herdr.dev/core/) 0.1.20
   or later, with the `hc` CLI), or both: see
   [docs/runtimes.md](docs/runtimes.md)
-- [Rust](https://rustup.rs) 1.88 or later, [Node](https://nodejs.org) 22.18
-  or later, and [just](https://github.com/casey/just) (`brew install just`)
-- Xcode 26 (Swift 6.2), for Wheelhouse.app
-- [LuaJIT](https://luajit.org) (`brew install luajit`), to read
-  `review.lua` and `build.lua`
 - [GitHub CLI](https://cli.github.com), signed in (`gh auth login`), for
   Review and Build
+- [LuaJIT](https://luajit.org), to read `review.lua` and `build.lua`
+  (Homebrew installs both with Wheelhouse)
 - Claude Code, and Codex, Antigravity (`agy`) or [Pi](https://pi.dev) (`pi`)
   if you want them as reviewers or builders
 - Optional: [Tailscale](https://tailscale.com) with HTTPS on, for the app
@@ -226,19 +224,51 @@ every engineer's hub keeps a copy it checks entry by entry.
 
 ## Install
 
+With [Homebrew](https://brew.sh):
+
+```sh
+brew install captjt/tap/wheelhouse
+wh setup
+```
+
+Or without it:
+
+```sh
+curl -fsSL https://github.com/captjt/wheelhouse/releases/latest/download/install.sh | sh
+```
+
+The installer checks the download against the release's `SHA256SUMS`,
+and, when `gh` is signed in, against the build attestation that GitHub
+made for it. It then puts `wh` and Wheelhouse.app in
+`~/.local/share/wheelhouse`, links `~/.local/bin/wh`, and runs `wh setup`.
+Nothing needs sudo.
+
+`wh setup` runs the hub at login as a LaunchAgent (`wh up`; logs with
+`wh logs`). It installs Claude Code's and Antigravity's hooks and Pi's
+extension (names from your prompts, turns with their last message, a new
+docket on `/clear` or Pi's `/new`), and the `wheelhouse` skill for agents.
+It also puts the Wheelhouse.app that came with this `wh` in Applications.
+To upgrade, run `brew upgrade wheelhouse && wh setup`, or run the
+installer again.
+
+Releases aren't notarized (there's no Apple Developer ID behind them).
+Neither Homebrew nor `curl` marks what it downloads for Gatekeeper, so
+the app opens without a prompt either way. A Mac set to run only
+notarized apps won't run it.
+[docs/releasing.md](docs/releasing.md) says how releases are made and how
+to check one.
+
+**From source** (Rust 1.88+, Node 22.18+, Xcode 26 and
+[just](https://github.com/casey/just)):
+
 ```sh
 git clone https://github.com/captjt/wheelhouse ~/src/wheelhouse
 cd ~/src/wheelhouse
 just setup
 ```
 
-`just setup` builds the hub (`wh`, in `~/.cargo/bin`, with the web app
-built in), runs it at login as a LaunchAgent (`wh up`; logs with
-`wh logs`), installs Claude Code's and Antigravity's hooks and Pi's
-extension (names from your prompts, turns with their last message, a new
-docket on `/clear` or Pi's `/new`) and the `wheelhouse`
-skill for agents, and puts Wheelhouse.app in `~/Applications`. Run it again
-after pulling to update (`just app` rebuilds only the Mac app).
+This builds the hub into `~/.cargo/bin`, then runs `wh setup` and
+`just app`. Run it again after pulling to update.
 
 Then:
 
@@ -316,6 +346,7 @@ approved: agents' panes have no GitHub token, and their pushes fail.
 | `wh review pickup\|preview\|post\|dismiss OWNER/NAME N` | Review a PR that didn't ask; a round's checked review |
 | `wh build`, `wh build start D-12\|owner/name#45\|ENG-142`, `discard`, `pause`, `resume` | The Build protocol |
 | `wh recap [today\|week\|30d]` | What happened, as Markdown |
+| `wh setup` | Set up this Mac, or bring it up to an upgraded `wh`: the hub at login, the hooks and skill, and Wheelhouse.app |
 | `wh up`, `down`, `logs`, `status` | The hub at login; its log; what it sees, Rex and Herdr each |
 | `wh web [--publish]` | The app's address on your tailnet |
 | `wh hooks [install\|remove]`, `wh skill [install\|remove]` | Claude Code's and Antigravity's hooks, and Pi's extension; the agents' skill |
@@ -404,6 +435,7 @@ doesn't.
 just check          # what a pull request needs to pass (there's no CI: run it)
 just e2e            # a Build end to end in Rex and in Herdr, both runtimes together, and several agents on one docket, with stand-ins for both, gh, GitHub and Linear
 just app            # build Wheelhouse.app into ~/Applications
+just bump 0.2.0     # a release's version and CHANGELOG entry, for its PR; then `just release 0.2.0` on main (docs/releasing.md)
 just dev-install    # Wheelhouse Dev: this checkout beside your everyday one, never meeting it
 just dev            # the web app with hot reload on :5180, against a running hub
 just screenshots    # the README's images, from a made-up world

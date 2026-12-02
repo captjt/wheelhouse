@@ -661,12 +661,13 @@ enum Badge {
 
 /// Running `wh` and friends, as from a login shell.
 enum Shell {
-    /// `wh`: on PATH, or where `cargo install` and Homebrew put it. Wheelhouse
-    /// Dev's is its own hub's, and never falls back to the daily one.
+    /// `wh`: on PATH, or where `cargo install`, the installer
+    /// (scripts/install.sh) and Homebrew put it. Wheelhouse Dev's is its own
+    /// hub's, and never falls back to the daily one.
     static var wh: String {
         if let own = Flavor.command { return own }
         let home = NSHomeDirectory()
-        for p in ["\(home)/.cargo/bin/wh", "/opt/homebrew/bin/wh", "/usr/local/bin/wh"] where FileManager.default.isExecutableFile(atPath: p) {
+        for p in ["\(home)/.cargo/bin/wh", "\(home)/.local/bin/wh", "/opt/homebrew/bin/wh", "/usr/local/bin/wh"] where FileManager.default.isExecutableFile(atPath: p) {
             return p
         }
         return "wh"
@@ -677,7 +678,7 @@ enum Shell {
         p.executableURL = URL(fileURLWithPath: "/usr/bin/env")
         p.arguments = [cmd] + args
         var env = ProcessInfo.processInfo.environment
-        env["PATH"] = "\(NSHomeDirectory())/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:" + (env["PATH"] ?? "/usr/bin:/bin")
+        env["PATH"] = "\(NSHomeDirectory())/.cargo/bin:\(NSHomeDirectory())/.local/bin:/opt/homebrew/bin:/usr/local/bin:" + (env["PATH"] ?? "/usr/bin:/bin")
         p.environment = env
         let pipe = Pipe()
         p.standardOutput = pipe

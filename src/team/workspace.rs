@@ -256,9 +256,11 @@ async fn hello(State(s): State<WsShared>, headers: HeaderMap) -> ApiResult {
         return Err(refuse(StatusCode::FORBIDDEN, "reach the workspace through tailscale serve"));
     }
     let ws = s.lock();
+    // `protocol` and `version` say what members talk to (docs/teams.md, Versions).
+    let (protocol, version) = (super::PROTOCOL, env!("CARGO_PKG_VERSION"));
     Ok(Json(match &ws.roster {
-        Some(r) => json!({ "workspace": true, "id": r.id, "name": r.name, "prefix": r.prefix }),
-        None => json!({ "workspace": false }),
+        Some(r) => json!({ "workspace": true, "id": r.id, "name": r.name, "prefix": r.prefix, "protocol": protocol, "version": version }),
+        None => json!({ "workspace": false, "protocol": protocol, "version": version }),
     }))
 }
 

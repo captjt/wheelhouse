@@ -244,7 +244,7 @@ signature is accepted once.
 
 | Route | Who | What |
 | --- | --- | --- |
-| `GET /team/v1/hello` | anyone on the tailnet | The workspace's id, name and prefix (or that it has none yet) |
+| `GET /team/v1/hello` | anyone on the tailnet | The workspace's id, name and prefix (or that it has none yet), its team `protocol` and its `wh` `version` |
 | `POST /team/v1/create` | holder of the setup code | The `workspace` entry and the creator's `key` entries |
 | `POST /team/v1/join` | holder of an invite | The `join` entry, then the joiner's `key` entries |
 | `GET /team/v1/changes?cursor=N&wait=S` | member | Waits up to S seconds for anything after N: the new cursor, the member log's length, each shared docket's length |
@@ -254,6 +254,23 @@ signature is accepted once.
 | `GET /team/v1/dockets/{id}?after=N` | member | That docket's entries after N |
 | `POST /team/v1/dockets/{id}` | member | One entry, for the workspace hub to order |
 | `GET /team/v1/blobs/{hex}`, `PUT` | member | A file a shared docket names (at most 25 MB); a `PUT` must hash to its name |
+
+### Versions
+
+Members upgrade `wh` when they like, so a workspace runs several
+versions at once. The team protocol is what has to match, not the version:
+
+- **Protocol 1 is everything under `/team/v1`, and it only grows.** A
+  release may add a route, a field or an entry kind, and a hub that
+  doesn't know one leaves it alone. It never renames or removes one, or
+  changes what one means.
+- **A change an older hub can't read is protocol 2**, under `/team/v2`,
+  in a major release of `wh`. The workspace hub is upgraded first, and it
+  serves both protocols until every member has moved.
+- **`hello` says which protocol a workspace hub speaks** (with its `wh`
+  version). `wh team create` and `wh team join` refuse one on another
+  protocol, and say which side needs upgrading. A workspace hub from
+  before `hello` said (0.1.0) speaks protocol 1.
 
 ## Running a workspace hub
 

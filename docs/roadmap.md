@@ -207,8 +207,12 @@ them. [DESIGN.md](../DESIGN.md) has the full design and its milestones.
 - [x] Notification sounds from peon-ping's packs, picked, heard and
       installed in Settings › Notifications, each file checked against the
       hash the registry pins
-- [ ] Signed and notarized builds, so a teammate can install it without
-      building it
+- [x] Releases a teammate can install without building them: a tag
+      builds and publishes them (`just release`), through a Homebrew
+      formula or the `curl` installer, then `wh setup`; attested, not
+      notarized ([releasing.md](releasing.md))
+- [ ] Notarized builds (an Apple Developer ID), for Macs that run only
+      notarized apps
 
 ### Teams ([teams.md](teams.md))
 

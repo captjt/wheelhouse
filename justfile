@@ -35,7 +35,8 @@ build: web
     cargo build --release
 
 # Every check a pull request needs to pass: formatting, the Rust tests and
-# clippy, the web app's types and tests, and the Mac app's build and tests.
+# clippy, the web app's types and tests, the Mac app's build and tests, and
+# the release scripts and workflow.
 check: deps
     cargo fmt --check
     cargo test
@@ -43,6 +44,14 @@ check: deps
     cd ./web && npm run typecheck && npm test
     just check-site
     just check-app
+    just check-release
+
+# Lint the release scripts, the installer and the workflow (brew install shellcheck actionlint).
+check-release:
+    shellcheck -x -P SCRIPTDIR/../.. scripts/release/*.sh
+    shellcheck -s sh scripts/install.sh
+    actionlint .github/workflows/release.yml
+    scripts/release/test-install.sh
 
 # The Mac app: its tests, and a release build. Needs Xcode 26 (Swift 6.2).
 check-app:
@@ -71,6 +80,22 @@ check-gcp:
     cd ./examples/workspace/gcp/module && terraform init -backend=false -input=false >/dev/null && terraform validate && terraform test
     cd ./examples/workspace/gcp/example && terraform init -backend=false -input=false >/dev/null && terraform validate
 
+# Set VERSION in Cargo, the web app and the CHANGELOG, for a release PR (docs/releasing.md).
+bump VERSION:
+    scripts/release/bump.sh "{{VERSION}}"
+
+# Tag VERSION on main once every check passes here; GitHub Actions builds and publishes it.
+release VERSION:
+    scripts/release/tag.sh "{{VERSION}}"
+
+# The whole release from this Mac instead of GitHub Actions (no build attestations).
+release-local VERSION:
+    scripts/release/local.sh "{{VERSION}}"
+
+# Build the macOS release tarball into dist/, without publishing anything.
+dist VERSION:
+    scripts/release/dist-macos.sh "{{VERSION}}" dist
+
 # Build Wheelhouse.app and put it in ~/Applications.
 app:
     ./mac/build.sh --install
@@ -83,12 +108,9 @@ fmt:
 install: web
     cargo install --path . --locked
 
-# Install, then run the hub at login (a LaunchAgent), with the agents'
-# hooks and skill, and the Mac app. Run it again after pulling to update.
+# Install, then wh setup (the hub at login, hooks, skill) and the Mac app; again after pulling.
 setup: install
-    wh up
-    wh hooks install
-    wh skill install
+    wh setup --no-app
     just app
 
 # On a copy of your dockets with nothing live: wh-dev, :7600, Wheelhouse

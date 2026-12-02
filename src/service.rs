@@ -82,7 +82,7 @@ fn launchd_has_it() -> Result<bool> {
 pub fn up() -> Result<()> {
     let label = label();
     second_hub_ok(&label, |var| std::env::var_os(var).is_some())?;
-    let exe = std::env::current_exe()?.canonicalize()?;
+    let exe = crate::paths::stable_exe()?;
     if exe.components().any(|c| c.as_os_str() == "target") {
         eprintln!("wh: note: running from a build folder ({}); `cargo install --path .` gives a stable path", exe.display());
     }
@@ -104,7 +104,9 @@ pub fn up() -> Result<()> {
     let rex_dir = crate::runtime::rex::rex_bin().parent().map(|p| p.display().to_string()).unwrap_or_default();
     let hc_dir = crate::runtime::herdr::hc_bin().parent().map(|p| p.display().to_string()).unwrap_or_default();
     let cargo = home().join(".cargo/bin").display().to_string();
-    let path = [rex_dir.as_str(), hc_dir.as_str(), "/opt/homebrew/bin", "/usr/local/bin", &cargo, "/usr/bin", "/bin", "/usr/sbin", "/sbin"].join(":");
+    // ~/.local/bin: where the installer links wh (scripts/install.sh).
+    let local = home().join(".local/bin").display().to_string();
+    let path = [rex_dir.as_str(), hc_dir.as_str(), "/opt/homebrew/bin", "/usr/local/bin", &cargo, &local, "/usr/bin", "/bin", "/usr/sbin", "/sbin"].join(":");
     let mut env = format!("    <key>PATH</key><string>{}</string>\n", xml(&path));
     // SHELL too: agents get your interactive shell's PATH, from the shell you use.
     // And what makes a second hub one: its label, config and what it leaves alone.
@@ -234,7 +236,7 @@ const WORKSPACE_LABEL: &str = "dev.wheelhouse.workspace";
 /// team on an always-on Mac (docs/teams.md). Its state and address are its
 /// own: `~/.local/state/wheelhouse-workspace` and 127.0.0.1:7700.
 pub fn up_workspace() -> Result<()> {
-    let exe = std::env::current_exe()?.canonicalize()?;
+    let exe = crate::paths::stable_exe()?;
     let addr = crate::team::workspace::http_addr()?;
     let log = home().join("Library/Logs/wheelhouse-workspace.log");
     let path = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"].join(":");

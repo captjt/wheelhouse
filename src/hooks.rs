@@ -103,8 +103,7 @@ pub fn pi_installed() -> bool {
 }
 
 fn wh_exe() -> Result<String> {
-    let exe = std::env::current_exe()?;
-    Ok(exe.canonicalize().unwrap_or(exe).to_string_lossy().into_owned())
+    Ok(crate::paths::stable_exe()?.to_string_lossy().into_owned())
 }
 
 fn command(agent: &str, event: &str) -> Result<String> {
