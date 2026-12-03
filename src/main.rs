@@ -30,6 +30,10 @@ mod hosts;
 mod hub;
 mod images;
 mod linear;
+mod memory;
+mod memory_cli;
+mod memory_find;
+mod memory_view;
 mod messages;
 mod mirror;
 mod notify;
@@ -91,6 +95,64 @@ enum Cmd {
         linear: Option<String>,
         #[arg(long, conflicts_with = "linear")]
         team: bool,
+    },
+    /// What Wheelhouse remembers about this repo that fits WORDS, or one
+    /// memory whole (--id). --all: also those waiting for a person (proposed, quarantined).
+    Recall {
+        words: Vec<String>,
+        #[arg(long)]
+        id: Option<String>,
+        /// owner/name; by default the repo you're in.
+        #[arg(long)]
+        repo: Option<String>,
+        #[arg(long, default_value_t = 5)]
+        limit: usize,
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Keep a memory for this repo: a convention, gotcha, decision or
+    /// preference later work should know. From an agent, it waits for you
+    /// to accept it before it's handed out unasked.
+    Remember {
+        text: String,
+        /// A few words naming it (default: its first line).
+        #[arg(long)]
+        subject: Option<String>,
+        /// One line on it, for lists (default: its first line).
+        #[arg(long)]
+        summary: Option<String>,
+        /// convention, gotcha, decision, preference or reference.
+        #[arg(long = "type")]
+        typ: Option<String>,
+        /// Where it comes from: file@sha, a PR, a Linear issue, D-12#4.
+        #[arg(long = "cite")]
+        cites: Vec<String>,
+        /// Untrusted input you read before writing it (a PR comment, a page).
+        #[arg(long)]
+        taint: Vec<String>,
+        /// The memory this one replaces (its id).
+        #[arg(long)]
+        replaces: Option<String>,
+        /// Other words for it: how someone who hasn't read it would ask
+        /// (symptoms, synonyms). Searched, never handed out.
+        #[arg(long)]
+        aka: Option<String>,
+        #[arg(long)]
+        repo: Option<String>,
+    },
+    /// Forget a memory: it's no longer handed out, and stays on the record.
+    Forget {
+        id: String,
+        #[arg(long)]
+        why: Option<String>,
+    },
+    /// Memory: list a repo's, accept an agent's, import a Claude Code memory
+    /// folder, or see what the hub has handed agents.
+    Memory {
+        #[command(subcommand)]
+        cmd: MemoryCmd,
     },
     /// Teams: your workspace, its members and shared dockets (docs/teams.md).
     /// Alone, how it is: connected, members, shared dockets, the outbox.
@@ -396,6 +458,45 @@ enum Cmd {
 }
 
 #[derive(Subcommand)]
+enum MemoryCmd {
+    /// A repo's memories, newest first (--all: agents' not yet accepted too).
+    List {
+        #[arg(long)]
+        repo: Option<String>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Accept an agent's memory as yours: one waiting (proposed, quarantined) is then handed out.
+    Accept { id: String },
+    /// Keep a Claude Code memory folder's files (~/.claude/projects/X/memory)
+    /// as this repo's memories. Again later: a changed file supersedes what it
+    /// gave, an unchanged one is skipped. Index files (mostly links) and
+    /// MEMORY.md are left out.
+    Import {
+        dir: PathBuf,
+        #[arg(long)]
+        repo: Option<String>,
+        /// Say what it would keep, and keep nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// What the hub has handed agents, and what each repo holds.
+    Stats {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Fetch the embedding model (bge-small-en-v1.5, about 135 MB, each file
+    /// checked against its pinned hash), so memory is found by meaning too.
+    Model,
+    /// Keep an Anthropic API key in the Keychain for the hub's model calls
+    /// (picking memories, writing their other words). Or set
+    /// WH_MEMORY_LLM=claude to use your own Claude Code instead.
+    Key,
+}
+
+#[derive(Subcommand)]
 enum TeamCmd {
     /// Make a workspace on a workspace hub (wh serve --workspace printed
     /// its setup code), with you as its first admin.
@@ -514,6 +615,12 @@ fn main() {
             t.and_then(|t| client::json("POST", "/api/team/new", Some(&json!({ "title": t })))).map(|v| println!("{}", v["docket"].as_str().unwrap_or("?")))
         }
         Some(Cmd::Team { cmd }) => team_cmd(cmd),
+        Some(Cmd::Recall { words, id, repo, limit, all, json }) => memory_cli::recall(words, id, repo, limit, all, json),
+        Some(Cmd::Remember { text, subject, summary, typ, cites, taint, replaces, aka, repo }) => {
+            memory_cli::remember(text, subject, summary, typ, cites, taint, replaces, aka, repo)
+        }
+        Some(Cmd::Forget { id, why }) => memory_cli::forget(id, why),
+        Some(Cmd::Memory { cmd }) => memory_cli::run(cmd),
         Some(Cmd::Link { docket, issue }) => {
             let d = normalize(&docket);
             client::json("POST", &format!("/api/dockets/{d}/linear"), Some(&json!({ "key": issue }))).map(|_| println!("{d} linked to {issue}"))

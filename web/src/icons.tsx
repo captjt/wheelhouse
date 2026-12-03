@@ -166,6 +166,9 @@ const glyph = (d: string, fill = false) =>
 export const IconInbox = glyph("M2.5 9.5 4 3.5h8l1.5 6v3h-11v-3ZM2.5 9.5H6l.8 1.5h2.4L10 9.5h3.5");
 export const IconActive = glyph("M8 2.5a5.5 5.5 0 1 0 0 11 5.5 5.5 0 0 0 0-11ZM8 5v3l2 1.5");
 export const IconLayers = glyph("M8 2.5 2.5 5.3 8 8.1l5.5-2.8L8 2.5ZM2.5 8 8 10.8 13.5 8M2.5 10.7 8 13.5l5.5-2.8");
+// Memory: a notebook. The map: memories as points.
+export const IconMemory = glyph("M4.5 2.5h7.5v9.5H4.5a1 1 0 0 0-1 1V3.5a1 1 0 0 1 1-1ZM3.5 13a1 1 0 0 0 1 .5H12M6.5 5.5h3");
+export const IconMap = glyph("M3.2 5a1.3 1.3 0 1 0 2.6 0 1.3 1.3 0 1 0-2.6 0ZM9.7 3.8a1.3 1.3 0 1 0 2.6 0 1.3 1.3 0 1 0-2.6 0ZM6.2 9.5a1.3 1.3 0 1 0 2.6 0 1.3 1.3 0 1 0-2.6 0ZM10.7 11.7a1.3 1.3 0 1 0 2.6 0 1.3 1.3 0 1 0-2.6 0ZM5.3 5.8l1.6 2.6M8.7 9 10 5M8.8 10.2l2 1");
 export const IconDone = glyph("M8 2.5a5.5 5.5 0 1 0 0 11 5.5 5.5 0 0 0 0-11ZM5.6 8.1l1.6 1.6 3.2-3.4");
 /** Two people: a workspace's members. */
 export const IconTeam = glyph("M6 7.5a2.25 2.25 0 1 0 0-4.5 2.25 2.25 0 0 0 0 4.5ZM2 13c0-2.2 1.8-3.75 4-3.75S10 10.8 10 13M11 7.25a1.9 1.9 0 1 0 0-3.8M11.5 9.4c1.5.3 2.5 1.6 2.5 3.6");

@@ -112,6 +112,17 @@ pub fn router(shared: Shared) -> Router {
         .route("/api/share", post(share_start))
         .route("/api/share/stop", post(share_stop))
         .route("/api/hook", post(hook))
+        .route("/api/memory", get(memory_list).post(memory_remember))
+        .route("/api/memory/recall", post(memory_recall))
+        .route("/api/memory/forget", post(memory_forget))
+        .route("/api/memory/accept", post(memory_accept))
+        .route("/api/memory/stats", get(memory_stats))
+        .route("/api/memory/repos", get(memory_repos))
+        .route("/api/memory/list", get(memory_view_list))
+        .route("/api/memory/one", get(memory_one))
+        .route("/api/memory/given", get(memory_given))
+        .route("/api/memory/preview", post(memory_preview))
+        .route("/api/memory/map", get(memory_map))
         .route("/api/events", get(events))
         .merge(crate::team::api::routes())
         .fallback(asset)
@@ -128,6 +139,8 @@ pub async fn serve(shared: Shared) -> Result<()> {
         let _ = std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600));
     }
     let app = router(shared.clone());
+    // Vectors and other words the memory search lacks (crate::memory_find).
+    crate::memory_find::warm(shared.clone());
     let tailnet_app = router(shared.clone()).layer(middleware::from_fn_with_state(shared.clone(), owner_only));
     let on_unix = async { axum::serve(unix, app.clone()).await.context("socket") };
     let on_http = async {
@@ -2254,11 +2267,332 @@ struct Hook {
     block: String,
     #[serde(default)]
     payload: Value,
+    /// The session's memory mode (`WH_MEMORY_MODE` where the agent runs).
+    #[serde(default)]
+    memory: Option<String>,
+    /// Hand each prompt its closest memories (`WH_MEMORY_AUTO`); unset, the hub's say.
+    #[serde(default)]
+    memory_auto: Option<bool>,
 }
 
 async fn hook(State(shared): State<Shared>, Json(req): Json<Hook>) -> ApiResult {
+    // A prompt's memory waits 4 s at the client (crate::hooks): answer by 3.5.
+    let by = tokio::time::Instant::now() + Duration::from_millis(3_500);
+    let mode = crate::memory::Mode::pick(req.memory.as_deref());
+    let auto = crate::memory::auto_pick(req.memory_auto);
+    let wanted = crate::memory::wanted(&req.agent, &req.event, mode, auto);
+    // The hook's own work first: memory can't hold it up.
+    let mut v = agents::hook(&mut shared.lock(), &req.event, &req.agent, &req.block, &req.payload).map_err(internal)?;
+    // Which repo: git, off the lock, with a deadline (the client waits 2s).
+    let repo = match req.payload["cwd"].as_str().filter(|_| wanted) {
+        Some(cwd) => {
+            let cwd = std::path::PathBuf::from(cwd);
+            tokio::time::timeout(Duration::from_millis(1_200), tokio::task::spawn_blocking(move || crate::memory::repo_of_dir(&cwd))).await.ok().and_then(Result::ok).flatten()
+        }
+        None => None,
+    };
+    if wanted && repo.is_some() {
+        let ask = crate::memory::HookAsk {
+            event: &req.event,
+            agent: &req.agent,
+            mode,
+            auto,
+            repo,
+            block: &req.block,
+            prompt: req.payload["prompt"].as_str(),
+            session: req.payload["session_id"].as_str(),
+        };
+        // Memory never fails a hook: the agent goes on without it.
+        let found = if req.event == "UserPromptSubmit" {
+            // Found in two steps (crate::memory_find), off the lock.
+            match (ask.repo.as_deref(), ask.prompt.filter(|p| !p.trim().is_empty())) {
+                (Some(repo), Some(q)) => match crate::memory_find::find(&shared, repo, q, crate::memory::HANDED, true, 3, by).await {
+                    Ok(f) => crate::memory::hand_hits(&mut shared.lock(), &ask, &f.hits, &f.how),
+                    Err(e) => Err(e),
+                },
+                _ => Ok(None),
+            }
+        } else {
+            crate::memory::on_hook(&mut shared.lock(), &ask)
+        };
+        match found {
+            Ok(Some(text)) => {
+                if let Some(o) = v.as_object_mut() {
+                    o.insert("context".into(), json!(text));
+                }
+            }
+            Ok(None) => {}
+            Err(e) => say!("memory for {}: {e:#}", req.block),
+        }
+    }
+    Ok(Json(v))
+}
+
+// ---- memory (crate::memory) ----
+
+/// Who a request from `block` is: an agent's pane (one the mirror shows, or
+/// one a hook put on a docket) makes it the agent's. Advisory: an agent can
+/// leave its pane's variables out, so a person's tier isn't proof (see
+/// crate::memory's notes on tiers).
+fn who_in(core: &crate::hub::Core, block: Option<&str>) -> Who {
+    let Some(b) = block.filter(|b| !b.is_empty()) else { return Who::Owner };
+    let pane = core.mirror.panes.get(b).filter(|p| p.is_agent());
+    let tracked = core.agents.by_block.get(b);
+    if pane.is_none() && tracked.is_none() {
+        return Who::Owner;
+    }
+    let app = pane.and_then(|p| p.app()).or(tracked.map(|t| t.app.as_str())).unwrap_or("agent").to_string();
+    Who::Agent { app, block: b.to_string(), session: tracked.and_then(|t| t.session.clone()) }
+}
+
+/// The repo a request names, else the one its folder is in (git, off the lock).
+async fn repo_in(repo: Option<&str>, cwd: Option<&str>) -> std::result::Result<String, (StatusCode, Json<Value>)> {
+    if let Some(r) = repo.map(str::trim).filter(|r| !r.is_empty()) {
+        return if crate::memory::valid_repo(r) { Ok(r.to_string()) } else { Err(fail(StatusCode::BAD_REQUEST, format!("`{r}` isn't a repo name (owner/name)"))) };
+    }
+    let Some(cwd) = cwd.map(std::path::PathBuf::from).filter(|c| c.is_absolute()) else {
+        return Err(fail(StatusCode::BAD_REQUEST, "which repo? give --repo, or run it in the repo's folder"));
+    };
+    let shown = cwd.display().to_string();
+    tokio::task::spawn_blocking(move || crate::memory::repo_of_dir(&cwd))
+        .await
+        .ok()
+        .flatten()
+        .ok_or_else(|| fail(StatusCode::BAD_REQUEST, format!("{shown} isn't in a git repo: give --repo")))
+}
+
+fn refused(e: anyhow::Error) -> (StatusCode, Json<Value>) {
+    fail(StatusCode::BAD_REQUEST, format!("{e:#}"))
+}
+
+#[derive(Deserialize)]
+struct MemoryWrite {
+    #[serde(flatten)]
+    write: crate::memory::Write,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    block: Option<String>,
+}
+
+async fn memory_remember(State(shared): State<Shared>, Json(mut req): Json<MemoryWrite>) -> ApiResult {
+    req.write.repo = repo_in(Some(&req.write.repo), req.cwd.as_deref()).await?;
+    let done = {
+        let mut core = shared.lock();
+        let who = who_in(&core, req.block.as_deref());
+        crate::memory::remember(&mut core, &who, req.write).map_err(refused)?
+    };
+    // Embed it, and give it other words, in the background.
+    crate::memory_find::warm(shared.clone());
+    Ok(Json(done))
+}
+
+#[derive(Deserialize)]
+struct MemoryRecall {
+    #[serde(default)]
+    query: Option<String>,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    repo: Option<String>,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+    /// Agents' memories not yet accepted too.
+    #[serde(default)]
+    all: bool,
+    #[serde(default)]
+    block: Option<String>,
+    #[serde(default)]
+    mode: Option<String>,
+}
+
+async fn memory_recall(State(shared): State<Shared>, Json(req): Json<MemoryRecall>) -> ApiResult {
+    use crate::memory as m;
+    if let Some(id) = req.id.as_deref() {
+        let core = shared.lock();
+        let found = m::get(core.store.conn(), id).map_err(refused)?.ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("no memory {id}")))?;
+        let text = m::render_one(&found);
+        let docket = req.block.as_deref().and_then(|b| core.agents.by_block.get(b)).map(|t| t.docket.clone());
+        let _ = m::log(
+            core.store.conn(),
+            "recall",
+            m::Mode::pick(req.mode.as_deref()),
+            Some(&found.repo),
+            docket.as_deref(),
+            req.block.as_deref(),
+            None,
+            text.len(),
+            std::slice::from_ref(&found.id),
+            Some("id"),
+        );
+        return Ok(Json(json!({ "text": text, "hits": [found.id], "repo": found.repo })));
+    }
+    let q = req.query.as_deref().map(str::trim).filter(|q| !q.is_empty()).ok_or_else(|| fail(StatusCode::BAD_REQUEST, "recall what? give some words, or --id"))?;
+    if q.len() > 2_000 {
+        return Err(fail(StatusCode::BAD_REQUEST, "a query is at most 2000 characters"));
+    }
+    let repo = repo_in(req.repo.as_deref(), req.cwd.as_deref()).await?;
+    let limit = req.limit.unwrap_or(5).clamp(1, 20);
+    let tiers: &[&str] = if req.all { &["accepted", "agent", "proposed", "quarantined"] } else { crate::memory::HANDED };
+    // The shortlist, by keywords and meaning; the agent asked, so it chooses.
+    let found = crate::memory_find::find(&shared, &repo, q, tiers, false, limit, tokio::time::Instant::now() + Duration::from_secs(5)).await.map_err(internal)?;
+    let (text, ids) = m::render_hits(&repo, q, &found.hits, 8_000);
+    let core = shared.lock();
+    let docket = req.block.as_deref().and_then(|b| core.agents.by_block.get(b)).map(|t| t.docket.clone());
+    let _ = m::log(core.store.conn(), "recall", m::Mode::pick(req.mode.as_deref()), Some(&repo), docket.as_deref(), req.block.as_deref(), None, text.len(), &ids, Some(&found.how));
+    Ok(Json(json!({ "text": text, "hits": ids, "repo": repo, "how": found.how })))
+}
+
+#[derive(Deserialize)]
+struct MemoryId {
+    id: String,
+    #[serde(default)]
+    why: Option<String>,
+    #[serde(default)]
+    block: Option<String>,
+}
+
+async fn memory_forget(State(shared): State<Shared>, Json(req): Json<MemoryId>) -> ApiResult {
     let mut core = shared.lock();
-    let v = agents::hook(&mut core, &req.event, &req.agent, &req.block, &req.payload).map_err(internal)?;
+    let who = who_in(&core, req.block.as_deref());
+    crate::memory::forget(&mut core, &who, &req.id, req.why.as_deref()).map(Json).map_err(refused)
+}
+
+async fn memory_accept(State(shared): State<Shared>, Json(req): Json<MemoryId>) -> ApiResult {
+    let mut core = shared.lock();
+    if matches!(who_in(&core, req.block.as_deref()), Who::Agent { .. }) {
+        return Err(fail(StatusCode::FORBIDDEN, "a person accepts a memory: from the app, or a shell that isn't an agent's"));
+    }
+    let done = crate::memory::accept(&mut core, &req.id).map_err(refused)?;
+    drop(core);
+    crate::memory_find::warm(shared.clone());
+    Ok(Json(done))
+}
+
+#[derive(Deserialize)]
+struct MemoryListQ {
+    #[serde(default)]
+    repo: Option<String>,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    all: bool,
+}
+
+async fn memory_list(State(shared): State<Shared>, axum::extract::Query(q): axum::extract::Query<MemoryListQ>) -> ApiResult {
+    let repo = repo_in(q.repo.as_deref(), q.cwd.as_deref()).await?;
+    let tiers: &[&str] = if q.all { &["accepted", "agent", "proposed", "quarantined"] } else { crate::memory::HANDED };
+    let core = shared.lock();
+    let mems = crate::memory::live(core.store.conn(), &repo, tiers, 1_000).map_err(internal)?;
+    Ok(Json(json!({ "repo": repo, "memories": mems })))
+}
+
+// ---- memory, as the app shows it (crate::memory_view) ----
+
+async fn memory_repos(State(shared): State<Shared>) -> ApiResult {
+    let core = shared.lock();
+    crate::memory_view::repos(core.store.conn()).map(Json).map_err(internal)
+}
+
+#[derive(Deserialize)]
+struct RepoQ {
+    repo: String,
+}
+
+fn repo_ok(r: &str) -> std::result::Result<&str, (StatusCode, Json<Value>)> {
+    let r = r.trim();
+    if crate::memory::valid_repo(r) { Ok(r) } else { Err(fail(StatusCode::BAD_REQUEST, format!("`{r}` isn't a repo name (owner/name)"))) }
+}
+
+async fn memory_view_list(State(shared): State<Shared>, axum::extract::Query(q): axum::extract::Query<RepoQ>) -> ApiResult {
+    let repo = repo_ok(&q.repo)?;
+    let core = shared.lock();
+    crate::memory_view::list(core.store.conn(), repo).map(Json).map_err(internal)
+}
+
+#[derive(Deserialize)]
+struct OneQ {
+    id: String,
+}
+
+async fn memory_one(State(shared): State<Shared>, axum::extract::Query(q): axum::extract::Query<OneQ>) -> ApiResult {
+    let core = shared.lock();
+    let mut v = crate::memory_view::one(core.store.conn(), &q.id).map_err(refused)?.ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("no memory {}", q.id)))?;
+    // The dockets it was handed to, by name.
+    if let Some(rows) = v["handed"].as_array_mut() {
+        for r in rows {
+            if let Some(d) = r["docket"].as_str().map(str::to_string)
+                && let Ok(Some(st)) = core.store.state(&d)
+            {
+                r["title"] = json!(st.title);
+            }
+        }
+    }
+    Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+struct GivenQ {
+    docket: String,
+}
+
+async fn memory_given(State(shared): State<Shared>, axum::extract::Query(q): axum::extract::Query<GivenQ>) -> ApiResult {
+    // A docket's id: letters, digits and dashes (D-12, ACME-3), and short.
+    let d = q.docket.trim();
+    if d.is_empty() || d.len() > 40 || !d.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return Err(fail(StatusCode::BAD_REQUEST, format!("`{d}` isn't a docket's id")));
+    }
+    let core = shared.lock();
+    crate::memory_view::given(core.store.conn(), d).map(Json).map_err(internal)
+}
+
+#[derive(Deserialize)]
+struct PreviewReq {
+    repo: String,
+    query: String,
+}
+
+/// What a prompt would be handed, found as the hook finds it, and why.
+/// Nothing is logged: no agent was given anything.
+async fn memory_preview(State(shared): State<Shared>, Json(req): Json<PreviewReq>) -> ApiResult {
+    let repo = repo_ok(&req.repo)?.to_string();
+    let q = req.query.trim();
+    if q.is_empty() || q.chars().count() > 2_000 {
+        return Err(fail(StatusCode::BAD_REQUEST, "a question of 1 to 2000 characters"));
+    }
+    let by = tokio::time::Instant::now() + Duration::from_millis(3_500);
+    let found = crate::memory_find::find(&shared, &repo, q, crate::memory::HANDED, true, 3, by).await.map_err(internal)?;
+    // As the hook would: what fits its budget, and nothing when the hub says no.
+    let fits = crate::memory::fitted(&repo, q, &found.hits).map(|(_, ids)| ids).unwrap_or_default();
+    Ok(Json(crate::memory_view::explained(&repo, q, &found, &fits, crate::memory::hub_says_no())))
+}
+
+async fn memory_map(State(shared): State<Shared>, axum::extract::Query(q): axum::extract::Query<RepoQ>) -> ApiResult {
+    let repo = repo_ok(&q.repo)?.to_string();
+    let (mems, vecs) = {
+        let core = shared.lock();
+        crate::memory_view::map_input(core.store.conn(), &repo).map_err(internal)?
+    };
+    // Laid out off the lock: a few hundred memories take a moment.
+    tokio::task::spawn_blocking(move || crate::memory_view::map(&repo, &mems, &vecs)).await.map(Json).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))
+}
+
+async fn memory_stats(State(shared): State<Shared>) -> ApiResult {
+    let llm = tokio::task::spawn_blocking(crate::memory_find::llm).await.map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
+    let core = shared.lock();
+    let mut v = crate::memory::stats(core.store.conn()).map_err(internal)?;
+    let count = |sql: &str| core.store.conn().query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap_or(0);
+    v["find"] = json!({
+        "embedding": crate::memory_find::embedding_on(),
+        "model": crate::memory_find::MODEL,
+        "llm": llm.name(),
+        // Only vectors made from a memory's text as it is now.
+        "vectors": count("SELECT COUNT(*) FROM memory WHERE expired_at IS NULL") - crate::memory_find::missing_vectors(core.store.conn(), usize::MAX).map_or(0, |m| m.len() as i64),
+        "with_other_words": count("SELECT COUNT(*) FROM memory WHERE expired_at IS NULL AND alt != ''"),
+        "live": count("SELECT COUNT(*) FROM memory WHERE expired_at IS NULL"),
+    });
     Ok(Json(v))
 }
 
@@ -2413,6 +2747,160 @@ mod tests {
         let status = res.status();
         let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
         (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    #[tokio::test]
+    async fn memory_goes_through_the_api_and_out_through_a_hook_only_when_asked() {
+        let (app, _) = app(None);
+        let here = env!("CARGO_MANIFEST_DIR");
+        // Kept by repo name, or by the folder it's in.
+        let (st, v) = post_json(&app, "/api/memory", json!({ "repo": "o/api", "body": "Keep the hub's lock short: no git under it.", "type": "gotcha" })).await;
+        assert_eq!((st, v["did"].as_str(), v["tier"].as_str()), (StatusCode::OK, Some("remembered"), Some("accepted")), "{v}");
+        let (st, v) = post_json(&app, "/api/memory", json!({ "body": "x", "cwd": "/" })).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+        let (st, _) = post_json(&app, "/api/memory", json!({ "repo": "../etc", "body": "x" })).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        let (st, v) = post_json(&app, "/api/memory", json!({ "repo": "o/api", "body": "sk-ant-api03-0123456789abcdefghijklmnopqrstuvwxyz" })).await;
+        assert!(st == StatusCode::BAD_REQUEST && v["error"].as_str().is_some_and(|e| e.contains("Anthropic key")), "{v}");
+        // Recall: words, an id, or neither.
+        let (st, v) = post_json(&app, "/api/memory/recall", json!({ "repo": "o/api", "query": "why no git under the lock" })).await;
+        assert_eq!((st, v["hits"].as_array().map(Vec::len)), (StatusCode::OK, Some(1)), "{v}");
+        let id = v["hits"][0].as_str().unwrap().to_string();
+        let (st, v) = post_json(&app, "/api/memory/recall", json!({ "id": &id[7..19] })).await;
+        assert!(st == StatusCode::OK && v["text"].as_str().unwrap().contains("no git under it"), "{v}");
+        assert_eq!(post_json(&app, "/api/memory/recall", json!({ "repo": "o/api" })).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(post_json(&app, "/api/memory/recall", json!({ "repo": "o/api", "query": "x".repeat(2_001) })).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(post_json(&app, "/api/memory/recall", json!({ "id": "0123456789ab" })).await.0, StatusCode::NOT_FOUND);
+        // This checkout's repo gets one too, through its folder.
+        let repo = crate::memory::repo_of_dir(std::path::Path::new(here));
+        let (st, v) = post_json(&app, "/api/memory", json!({ "body": "Run just check before a push.", "cwd": here })).await;
+        assert_eq!(st == StatusCode::OK, repo.is_some(), "{v}");
+        // A session that says nothing gets a pointer to its repo's memory; one that says off, nothing.
+        let hook = |mode: Option<&str>| json!({ "event": "SessionStart", "agent": "claude-code", "block": "b-mem", "payload": { "session_id": "s1", "cwd": here, "source": "startup" }, "memory": mode });
+        let (st, v) = post_json(&app, "/api/hook", hook(None)).await;
+        if std::env::var_os("WH_MEMORY_MODE").is_none() && repo.is_some() {
+            assert!(v["context"].as_str().is_some_and(|c| c.contains("wh recall")), "on by default: {v}");
+        }
+        let (st, v) = (st, post_json(&app, "/api/hook", hook(Some("off"))).await.1);
+        assert_eq!((st, v.get("context")), (StatusCode::OK, None), "off: {v}");
+        // An agent whose hook can't add context gets none, whatever it asks.
+        let mut agy = hook(Some("index"));
+        agy["agent"] = json!("agy");
+        agy["block"] = json!("b-agy");
+        let (st, v) = post_json(&app, "/api/hook", agy).await;
+        assert_eq!((st, v.get("context")), (StatusCode::OK, None), "{v}");
+        let (st, v) = post_json(&app, "/api/hook", hook(Some("index"))).await;
+        assert_eq!(st, StatusCode::OK);
+        if repo.is_some() {
+            assert!(v["context"].as_str().is_some_and(|c| c.contains("just check") && !c.contains("hub's lock")), "its own repo's only: {v}");
+        }
+        // A mode it doesn't know is off; a folder that isn't a repo gets nothing, and the hook still answers.
+        let (st, v) = post_json(&app, "/api/hook", hook(Some("everything"))).await;
+        assert_eq!((st, v.get("context")), (StatusCode::OK, None));
+        let mut nowhere = hook(Some("index"));
+        nowhere["payload"]["cwd"] = json!("/");
+        let (st, v) = post_json(&app, "/api/hook", nowhere).await;
+        assert_eq!((st, v.get("context")), (StatusCode::OK, None));
+        // An agent's (a pane its hook put on a docket) is its own note, used at once; it
+        // can't accept anything for a person, nor retire a person's memory.
+        let (st, v) = post_json(&app, "/api/memory", json!({ "repo": "o/api", "body": "Prefer small PRs.", "block": "b-mem" })).await;
+        assert_eq!((st, v["tier"].as_str()), (StatusCode::OK, Some("agent")), "{v}");
+        let proposed = v["id"].as_str().unwrap().to_string();
+        assert_eq!(post_json(&app, "/api/memory/accept", json!({ "id": proposed, "block": "b-mem" })).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(post_json(&app, "/api/memory/forget", json!({ "id": id, "block": "b-mem" })).await.0, StatusCode::BAD_REQUEST);
+        let (st, v) = post_json(&app, "/api/memory/accept", json!({ "id": proposed })).await;
+        assert_eq!((st, v["did"].as_str()), (StatusCode::OK, Some("accepted")), "{v}");
+        // Forget, twice.
+        let (st, v) = post_json(&app, "/api/memory/forget", json!({ "id": id, "why": "moved" })).await;
+        assert_eq!((st, v["did"].as_str()), (StatusCode::OK, Some("forgot")));
+        assert_eq!(post_json(&app, "/api/memory/forget", json!({ "id": id })).await.0, StatusCode::BAD_REQUEST);
+        let (st, v) = post_json(&app, "/api/memory/recall", json!({ "repo": "o/api", "query": "lock git" })).await;
+        assert_eq!((st, v["hits"].as_array().map(Vec::len)), (StatusCode::OK, Some(0)));
+    }
+
+    async fn get_json(app: &Router, uri: &str) -> (StatusCode, Value) {
+        let req = HttpRequest::builder().uri(uri).header("host", "127.0.0.1:7500");
+        let res = app.clone().oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 22).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    #[tokio::test]
+    async fn the_app_sees_a_repos_memory_its_story_and_what_an_agent_would_get() {
+        let shared = Shared::new(crate::hub::test_core());
+        let app = router(shared.clone());
+        let (_, a) = post_json(
+            &app,
+            "/api/memory",
+            json!({ "repo": "o/api", "subject": "lock-short", "body": "Keep the hub's lock short: no git under it. See [[release-signing]].", "type": "gotcha" }),
+        )
+        .await;
+        let (_, b) =
+            post_json(&app, "/api/memory", json!({ "repo": "o/api", "subject": "release-signing", "body": "Releases are signed with the notarization key on the build Mac." }))
+                .await;
+        let (a, b) = (a["id"].as_str().unwrap().to_string(), b["id"].as_str().unwrap().to_string());
+        // An agent handed one out on a docket.
+        crate::memory::log(
+            shared.lock().store.conn(),
+            "UserPromptSubmit",
+            crate::memory::Mode::Recall,
+            Some("o/api"),
+            Some("D-9"),
+            None,
+            None,
+            120,
+            std::slice::from_ref(&a),
+            Some("shortlist"),
+        )
+        .unwrap();
+
+        let (st, v) = get_json(&app, "/api/memory/repos").await;
+        assert_eq!((st, v["repos"][0]["repo"].as_str(), v["repos"][0]["live"].as_i64()), (StatusCode::OK, Some("o/api"), Some(2)), "{v}");
+        let (st, v) = get_json(&app, "/api/memory/list?repo=o/api").await;
+        let first = v["memories"].as_array().unwrap().iter().find(|m| m["id"] == json!(a)).unwrap().clone();
+        assert_eq!((st, first["handed"].as_i64(), first["new"].as_bool()), (StatusCode::OK, Some(1), Some(true)), "{v}");
+        assert!(first.get("body").is_none(), "a list leaves bodies out: {first}");
+        // A memory's story: its hand-outs, and the [[link]] by the name its text uses.
+        let (st, v) = get_json(&app, &format!("/api/memory/one?id={}", &a[7..19])).await;
+        assert_eq!(
+            (st, v["handed"][0]["docket"].as_str(), v["links"][0]["id"].as_str(), v["links"][0]["name"].as_str()),
+            (StatusCode::OK, Some("D-9"), Some(b.as_str()), Some("release-signing")),
+            "{v}"
+        );
+        let (_, v) = get_json(&app, &format!("/api/memory/one?id={}", &b[7..19])).await;
+        assert_eq!(v["backlinks"][0]["id"].as_str(), Some(a.as_str()), "{v}");
+        assert_eq!((v["memory"]["handed"].as_i64(), v["memory"]["body"].as_str().map(|b| b.contains("notarization"))), (Some(0), Some(true)), "its page has its body: {v}");
+        // What a docket's agents were given.
+        let (st, v) = get_json(&app, "/api/memory/given?docket=D-9").await;
+        assert_eq!((st, v["memories"][0]["id"].as_str(), v["memories"][0]["times"].as_i64()), (StatusCode::OK, Some(a.as_str()), Some(1)), "{v}");
+        // A preview: ranked, nothing logged.
+        let (st, v) = post_json(&app, "/api/memory/preview", json!({ "repo": "o/api", "query": "how are releases signed" })).await;
+        assert_eq!((st, v["handed"][0].as_str()), (StatusCode::OK, Some(b.as_str())), "{v}");
+        assert!(v["shortlist"][0]["keywords"].as_i64().is_some(), "{v}");
+        let logged: i64 = shared.lock().store.conn().query_row("SELECT count(*) FROM memory_log", [], |r| r.get(0)).unwrap();
+        assert_eq!(logged, 1, "a preview hands nothing out");
+        // The map: every memory placed, the link drawn once.
+        let (st, v) = get_json(&app, "/api/memory/map?repo=o/api").await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["points"].as_array().map(Vec::len).unwrap_or(0) + v["unplaced"].as_u64().unwrap_or(0) as usize, 2, "{v}");
+
+        // Untrusted input: a repo that isn't one, an id that isn't one, a question too long.
+        for bad in ["/api/memory/list?repo=../etc", "/api/memory/list?repo=", "/api/memory/map?repo=a/b/c", "/api/memory/one?id=zz", "/api/memory/given?docket=x%20y"] {
+            assert_eq!(get_json(&app, bad).await.0, StatusCode::BAD_REQUEST, "{bad}");
+        }
+        assert_eq!(get_json(&app, "/api/memory/one?id=0123456789ab").await.0, StatusCode::NOT_FOUND);
+        assert_eq!(post_json(&app, "/api/memory/preview", json!({ "repo": "o/api", "query": "x".repeat(2_001) })).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(post_json(&app, "/api/memory/preview", json!({ "repo": "o/api", "query": "  " })).await.0, StatusCode::BAD_REQUEST);
+        // An unknown repo is empty, not an error.
+        let (st, v) = get_json(&app, "/api/memory/list?repo=o/none").await;
+        assert_eq!((st, v["memories"].as_array().map(Vec::len)), (StatusCode::OK, Some(0)));
+        // Asking for repos with nothing to map keeps nothing.
+        let before = crate::memory_view::layouts_kept();
+        for i in 0..5 {
+            assert_eq!(get_json(&app, &format!("/api/memory/map?repo=o/none{i}")).await.0, StatusCode::OK);
+        }
+        assert!(crate::memory_view::layouts_kept() <= before + 1, "layouts kept for empty repos");
     }
 
     #[tokio::test]

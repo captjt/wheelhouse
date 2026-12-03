@@ -48,6 +48,10 @@ enum K {
     static let pi = Color(nsColor: rgb(0x0f8f84))
     /// Codex's, readable on a dark background too (for OpenAI in charts).
     static let codexInk = dyn(0x52545c, 0xcdced3)
+    /// Whose a memory is (as in the web app): a person's, an agent's, waiting for you.
+    static let memPerson = dyn(0x257de0, 0x338ced)
+    static let memAgent = dyn(0x00b894, 0x00a888)
+    static let memWaiting = dyn(0xf47230, 0xe76624)
 
     static func live(_ s: LiveState?) -> Color {
         switch s {

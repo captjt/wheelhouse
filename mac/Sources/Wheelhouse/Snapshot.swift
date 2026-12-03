@@ -54,6 +54,21 @@ enum Snapshot {
         Shot(name: "reviews", place: .reviews, select: "D-7"),
         Shot(name: "board", place: .all),
         Shot(name: "recap", place: .recap),
+        // Memory: a repo's list with one open, and the map (`WH_SNAP_MEMORY`: a memory's id).
+        Shot(name: "memory", place: .memory) { nav in
+            UserDefaults.standard.set("list", forKey: "memory:mode")
+            nav.select(ProcessInfo.processInfo.environment["WH_SNAP_MEMORY"], in: .memory)
+        },
+        // A docket's Memory section: what its agents were given (`WH_SNAP_GIVEN`: a docket that had some).
+        Shot(name: "docket-memory", place: .all, select: ProcessInfo.processInfo.environment["WH_SNAP_GIVEN"] ?? "D-6"),
+        Shot(name: "memory-ask", place: .memory) { nav in
+            UserDefaults.standard.set("map", forKey: "memory:mode")
+            nav.select(nil, in: .memory)
+        },
+        Shot(name: "memory-map", place: .memory) { nav in
+            UserDefaults.standard.set("map", forKey: "memory:mode")
+            nav.select(ProcessInfo.processInfo.environment["WH_SNAP_MEMORY"], in: .memory)
+        },
         // A docket's Calls section, and adding another call to it.
         Shot(name: "call", place: .all, select: snapCall) { _ in scroll("calls") },
         Shot(name: "call-add", place: .all, select: snapCall, target: .sheet) { nav in nav.addingCall = snapCall },

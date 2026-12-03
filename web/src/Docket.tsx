@@ -9,6 +9,7 @@ import { IconBack, IconBuild, IconInfo } from "./icons";
 import { AnswerButtons, PaneButton, onThisMac, usePane } from "./Pane";
 import { QuestionPicker } from "./Picker";
 import { DecisionsSection, IntentSection } from "./Intent";
+import { MemoryGiven } from "./Memory";
 import { CallsSection } from "./Call";
 import { NewCallModal, callable } from "./Palette";
 import { IconCall } from "./icons";
@@ -268,6 +269,7 @@ export function DocketScreen({ id, embedded }: { id: string; embedded?: boolean 
             </span>
           </Prop>
           <SharedProps d={d} />
+          <MemoryGiven docket={d.id} />
 
           <div className="props-section">Record</div>
           {ev && !verifying && ev.configured.length > 0 && open && (

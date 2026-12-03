@@ -134,6 +134,7 @@ impl Core {
             core.store.put_key(&id, &name, &at)?;
         }
         core.refold()?;
+        crate::memory::rebuild_if_stale(&mut core.store);
         crate::team::member::load(&mut core)?;
         Ok(core)
     }
@@ -193,6 +194,16 @@ impl Core {
 
     /// `append`, naming files (`sha256:<hex>`, already in the blob store).
     pub fn append_with(&mut self, docket: &str, kind: &str, who: &Who, body: Option<String>, data: Value, blobs: Vec<String>) -> Result<Stored> {
+        self.append_entry(docket, kind, who, body, data, blobs, None)
+    }
+
+    /// `append`, superseding an earlier entry (its id): a memory's new version.
+    pub fn append_replacing(&mut self, docket: &str, kind: &str, who: &Who, body: Option<String>, data: Value, replaces: Option<String>) -> Result<Stored> {
+        self.append_entry(docket, kind, who, body, data, Vec::new(), replaces)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_entry(&mut self, docket: &str, kind: &str, who: &Who, body: Option<String>, data: Value, blobs: Vec<String>, replaces: Option<String>) -> Result<Stored> {
         // A shared docket's entries are ordered by its workspace: signed
         // here, sent from the outbox. Nothing else but this hub's own `D-`
         // dockets is ever written here.
@@ -203,6 +214,7 @@ impl Core {
             None => docket,
         };
         if self.team.as_ref().is_some_and(|t| t.shares(docket)) {
+            anyhow::ensure!(replaces.is_none(), "a shared docket's entries don't replace others yet");
             return crate::team::member::append(self, docket, kind, who, body, data, blobs);
         }
         anyhow::ensure!(docket.starts_with("D-"), "{docket} isn't one of this hub's dockets");
@@ -212,6 +224,7 @@ impl Core {
         e.body = body;
         e.data = data;
         e.blobs = blobs;
+        e.replaces = replaces;
         let (envelope, keyid, new_key) = {
             let (key, new) = self.keys.get_or_create(&key_name)?;
             (Envelope::sign(&e.to_bytes(), key).to_string_compact(), key.keyid(), new)
@@ -224,6 +237,7 @@ impl Core {
             st.apply(s.seq, &s.chain, &e);
             Some(st)
         })?;
+        crate::memory::after_append(&mut self.store, &stored, &e);
         let _ = self.events.send(json!({ "type": "docket", "docket": docket }));
         Ok(stored)
     }

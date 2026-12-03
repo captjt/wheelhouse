@@ -33,19 +33,46 @@ pub fn run(agent: &str, event: &str) -> Result<()> {
     let mut input = String::new();
     let _ = std::io::stdin().take(4 << 20).read_to_string(&mut input);
     // Outside a runtime's pane (Rex, Herdr) there's nothing to put it on.
+    let mut context = None;
     if let Some(block) = crate::runtime::pane_from_env() {
         let payload: Value = serde_json::from_str(&input).unwrap_or(Value::Null);
-        let body = json!({ "event": event, "agent": agent, "block": block, "payload": payload });
-        if let Err(e) = crate::client::call("POST", "/api/hook", Some(&body), Duration::from_secs(2)) {
-            log(&format!("{event}: {e:#}"));
+        let mode = std::env::var("WH_MEMORY_MODE").ok();
+        let auto = std::env::var("WH_MEMORY_AUTO").ok().and_then(|s| crate::memory::switch(&s));
+        let mut body = json!({ "event": event, "agent": agent, "block": block, "payload": payload, "memory": mode });
+        // Only when the pane says: unset, the hub decides (crate::memory::auto_pick).
+        if let Some(a) = auto {
+            body["memory_auto"] = json!(a);
+        }
+        // A prompt's memory may need a model's pick (crate::memory_find), which
+        // the hub answers within 3.5 s; everything else answers at once.
+        let memory_off = mode.as_deref().and_then(crate::memory::Mode::parse) == Some(crate::memory::Mode::Off) || auto == Some(false);
+        let wait = Duration::from_secs(if event == "UserPromptSubmit" && !memory_off { 4 } else { 2 });
+        match crate::client::call("POST", "/api/hook", Some(&body), wait) {
+            Ok((200, bytes)) => context = context_in(&bytes),
+            Ok((code, _)) => log(&format!("{event}: the hub answered {code}")),
+            Err(e) => log(&format!("{event}: {e:#}")),
         }
     }
-    // Antigravity hooks expect a valid JSON object on stdout; Claude Code
-    // expects nothing (its stdout is added to the agent's context).
-    if agent == "agy" {
-        println!("{{}}");
+    if let Some(out) = output(agent, event, context.as_deref()) {
+        println!("{out}");
     }
     Ok(())
+}
+
+/// The memory the hub handed this hook, if any (`crate::memory`).
+fn context_in(bytes: &[u8]) -> Option<String> {
+    serde_json::from_slice::<Value>(bytes).ok()?["context"].as_str().map(str::to_string).filter(|c| !c.trim().is_empty())
+}
+
+/// What the hook prints. Antigravity hooks expect a JSON object. Claude Code
+/// adds a SessionStart or UserPromptSubmit hook's output to the agent's
+/// context: nothing, unless the hub handed it memory.
+fn output(agent: &str, event: &str, context: Option<&str>) -> Option<String> {
+    match (agent, event, context) {
+        ("agy", _, _) => Some("{}".into()),
+        ("claude-code", "SessionStart" | "UserPromptSubmit", Some(c)) => Some(json!({ "hookSpecificOutput": { "hookEventName": event, "additionalContext": c } }).to_string()),
+        _ => None,
+    }
 }
 
 fn log(line: &str) {
@@ -334,6 +361,27 @@ pub fn cli(action: Option<&str>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hook_prints_memory_only_where_its_agent_reads_it() {
+        let text = "## Memory for o/api\n\n- a \"quoted\" rule";
+        let c = Some(text);
+        let out: Value = serde_json::from_str(&output("claude-code", "SessionStart", c).unwrap()).unwrap();
+        assert_eq!(out["hookSpecificOutput"]["hookEventName"], "SessionStart");
+        assert_eq!(out["hookSpecificOutput"]["additionalContext"], text);
+        assert!(output("claude-code", "UserPromptSubmit", c).is_some());
+        // Stop's output isn't context; no memory, nothing; other agents, nothing.
+        assert_eq!(output("claude-code", "Stop", c), None);
+        assert_eq!(output("claude-code", "SessionStart", None), None);
+        assert_eq!(output("pi", "SessionStart", c), None);
+        // Antigravity always gets its object, memory or not.
+        assert_eq!(output("agy", "SessionStart", c).as_deref(), Some("{}"));
+        // What the hub sends back: only a non-empty context string counts.
+        assert_eq!(context_in(br#"{"docket":"D-1","context":"x"}"#).as_deref(), Some("x"));
+        for none in [&br#"{"docket":"D-1"}"#[..], br#"{"context":"  "}"#, br#"{"context":3}"#, b"not json", b""] {
+            assert_eq!(context_in(none), None);
+        }
+    }
 
     #[test]
     fn install_into_settings_with_no_hooks_yet() {
