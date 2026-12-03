@@ -2592,6 +2592,8 @@ async fn memory_stats(State(shared): State<Shared>) -> ApiResult {
         "vectors": count("SELECT COUNT(*) FROM memory WHERE expired_at IS NULL") - crate::memory_find::missing_vectors(core.store.conn(), usize::MAX).map_or(0, |m| m.len() as i64),
         "with_other_words": count("SELECT COUNT(*) FROM memory WHERE expired_at IS NULL AND alt != ''"),
         "live": count("SELECT COUNT(*) FROM memory WHERE expired_at IS NULL"),
+        // Why the hub hands nothing out, when it doesn't.
+        "off": crate::memory::hub_says_no(),
     });
     Ok(Json(v))
 }

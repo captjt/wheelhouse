@@ -172,6 +172,26 @@ pub fn run() -> Result<()> {
     } else {
         r.note("linear", "the hub has no key: it links issues a PR names, but can't read them", "wh setup-linear, so issues seed intents, comments come in, and intake works");
     }
+    println!("\nMemory");
+    let mem = get("/api/memory/stats").unwrap_or_default();
+    let find = &mem["find"];
+    if let Some(why) = find["off"].as_str() {
+        r.note("memory", why, "unset WH_MEMORY_MODE and WH_MEMORY_AUTO for the hub, then wh up");
+    } else if find.is_object() {
+        let repos = mem["repos"].as_array().map_or(0, Vec::len);
+        let live = find["live"].as_i64().unwrap_or(0);
+        r.ok("memory", &format!("{live} memories in {repos} repos, handed to Claude Code with each prompt"));
+        if find["embedding"] == true {
+            let (vectors, model) = (find["vectors"].as_i64().unwrap_or(0), find["model"].as_str().unwrap_or("the model"));
+            r.ok("meaning", &format!("found by keywords and meaning ({model}; {vectors} of {live} embedded)"));
+        } else {
+            r.note("meaning", "found by keywords alone: the embedding model isn't here", "wh memory model (about 135 MB)");
+        }
+        match find["llm"].as_str() {
+            Some("off") | None => r.note("pick", "no model picks: the closest above a floor are handed out", "wh memory key, or WH_MEMORY_LLM=claude to use your Claude Code"),
+            Some(l) => r.ok("pick", &format!("a model picks from the shortlist ({l})")),
+        }
+    }
 
     println!("\nApps");
     let app = ["/Applications/Wheelhouse.app".into(), crate::paths::home().join("Applications/Wheelhouse.app")].into_iter().find(|p: &std::path::PathBuf| p.exists());

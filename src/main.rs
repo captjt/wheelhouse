@@ -113,8 +113,9 @@ enum Cmd {
         json: bool,
     },
     /// Keep a memory for this repo: a convention, gotcha, decision or
-    /// preference later work should know. From an agent, it waits for you
-    /// to accept it before it's handed out unasked.
+    /// preference later work should know. From an agent, it's handed out at
+    /// once, labelled as an agent's note; a change to one you accepted, or
+    /// one written after untrusted input (--taint), waits for you.
     Remember {
         text: String,
         /// A few words naming it (default: its first line).
@@ -459,7 +460,7 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum MemoryCmd {
-    /// A repo's memories, newest first (--all: agents' not yet accepted too).
+    /// A repo's memories, newest first (--all: those waiting for you too).
     List {
         #[arg(long)]
         repo: Option<String>,
