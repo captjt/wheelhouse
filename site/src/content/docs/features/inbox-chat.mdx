@@ -97,6 +97,31 @@ send it the next thing.
 
 `↩` sends (or queues), and `⇧↩` is a new line. On a phone, the buttons send.
 
+### When a turn has ended
+
+What you queued for an agent, and every message to it (yours, and other
+agents'), goes in once its turn has ended and its pane has settled for a
+couple of seconds. Messages go one per turn, oldest first; what you queued
+goes in together, as one prompt.
+
+The runtime says when an agent is idle. Claude Code keeps saying it's working
+for as long as a background task runs, such as a dev server or a watcher it
+started, even after its turn ended. So for Claude Code, the hub also takes the
+word of its own hooks: a turn ended when its Stop hook said so, from the
+pane's own session, with no prompt since. A `claude -p` the agent runs in its
+pane doesn't count. Before typing, the hub reads the pane again, and types only
+when all of these hold:
+
+- Claude Code is in the foreground, not a shell.
+- Nothing is waiting on a prompt of its own, such as a permission or a
+  question.
+- Its screen shows no turn under way ("esc to interrupt" under the input box).
+- No turn started since the one the hub saw end.
+
+Otherwise it waits for the next time the turn ends. A new, resumed or cleared
+session hasn't ended a turn yet, and neither has a hub that just restarted: it
+waits for the runtime to say idle, or for the next Stop.
+
 When an agent replies to something you sent from Chat, the reply comes to your
 phone as a push, so you can put it down and walk away.
 

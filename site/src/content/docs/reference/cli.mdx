@@ -112,6 +112,47 @@ from a shell, where the messages are yours.
 A message to an agent waits until it's between turns, then it's pasted in. See
 [Agents on a docket](/concepts/agents/).
 
+## Memory
+
+What later work on a repo should know: conventions, decisions and their
+reasons, gotchas. Agents run these from their panes, and you can run them from
+a shell. Without `--repo`, a command works on the repo of the folder you're in
+(`owner/name`, from its `origin`). See [Memory](/features/memory/).
+
+| Command | What it does |
+| --- | --- |
+| `wh recall "words"` | The memories that fit a few words, each with where it came from |
+| `wh recall --id ID` | One memory, whole. An id is its first 12 hex digits, or at least 8 |
+| `wh recall … --all` | Also those waiting for a person: an agent's change to yours, and ones written after untrusted input |
+| `wh recall … --limit N` | How many to show. The default is 5 |
+| `wh remember "text"` | Keep a memory. From an agent's pane, it's handed out at once, labelled as the agent's note |
+| `wh forget ID [--why "…"]` | Stop handing a memory out. It stays on the record. An agent can't forget one a person wrote or accepted |
+| `wh memory list [--all]` | A repo's memories, newest first. `--all` adds those waiting for a person |
+| `wh memory accept ID` | Accept a memory as yours: one waiting is handed out from then on. Only from a shell, never from an agent's pane |
+| `wh memory import DIR [--dry-run]` | Keep a Claude Code memory folder (`~/.claude/projects/…/memory`) as the repo's memories. Again later, a changed file supersedes what it gave and an unchanged one is skipped. `MEMORY.md` and index files are left out |
+| `wh memory stats` | What each repo holds, and what the hub has handed agents |
+| `wh memory model` | Fetch the embedding model (bge-small-en-v1.5, about 135 MB, each file checked against its pinned hash), so memories are found by meaning too. The hub never fetches it on its own |
+| `wh memory key` | Keep an Anthropic API key in the Keychain for the hub's model calls: picking memories, and writing each one's other words |
+
+`recall`, `memory list` and `memory stats` take `--json`. `recall`,
+`remember`, `memory list` and `memory import` take `--repo owner/name`;
+`forget` and `memory accept` find the memory by its id.
+
+**Flags for `wh remember`:**
+
+| Flag | What it's for |
+| --- | --- |
+| `--subject "…"` | A few words naming it, up to 200 characters. The default is its first line |
+| `--summary "…"` | One line on it, for lists, up to 500 characters. The default is its first line |
+| `--type T` | `convention`, `gotcha`, `decision`, `preference` or `reference` |
+| `--cite C` | Where it comes from: `file@sha`, a PR, a Linear issue, `D-12#4`. Repeat it, up to 20 |
+| `--replaces ID` | A newer version of a memory. An agent's change to one a person wrote or accepted waits for that person |
+| `--taint "…"` | Untrusted input read before writing it, such as `"PR #12 comment"`. The memory is held until a person accepts it. Repeat it, up to 20 |
+| `--aka "…"` | How someone who hasn't read it would ask: symptoms, other words. Searched, never handed out |
+
+A memory is at most 64 KiB. One that looks like it holds a secret (a token, a
+key) is refused: a memory is signed and can't be scrubbed later.
+
 ## Review
 
 A PR is `OWNER/NAME N` or `OWNER/NAME#N`, such as `acme/api 341`.

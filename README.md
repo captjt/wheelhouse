@@ -33,6 +33,11 @@ On top of the record, Wheelhouse runs the work you'd otherwise babysit:
   its agents get the image itself, as a file they open, with what each pin
   says. Put mockups in the intent, and compare an agent's screenshot with
   what you asked for, side by side.
+- **Memory.** What later work on a repo should know, kept on the record
+  and shared by every agent on it: Claude Code is handed the memories
+  closest to each prompt, labelled with who wrote them and where they came
+  from. See what your agents know, what each was given, and accept, correct
+  or retire any of it.
 - **Recap.** What happened today, this week, or in 30 days, as a standup
   note, and the tokens all of it took, by provider and model, with what
   they cost at each model's API price.
@@ -168,6 +173,28 @@ and words in the system's own controls:
 The web app is the same Wheelhouse at http://127.0.0.1:7500, and on your
 phone over Tailscale.
 
+## Memory
+
+Agents keep what the next session needs with `wh remember`: a convention,
+a decision and its reason, a gotcha. Each memory is a signed entry on its
+repo's memory docket, versioned, never deleted. Claude Code's hooks hand
+each session the few closest to what it was just asked, found by keywords
+and meaning, within a budget, and log every hand-out.
+
+<table>
+  <tr>
+    <td><img src="docs/images/memory-light.png" alt="The web app's Memory place for acme/api: memories grouped by kind, each with how often agents were handed it, and one open beside them with where it came from, its versions and the dockets it reached"></td>
+    <td><img src="docs/images/mac-memory-map-dark.png" alt="Wheelhouse.app's memory map in dark mode: the repo's memories placed by meaning, sized by how often they're handed out"></td>
+  </tr>
+</table>
+
+Who wrote a memory decides how far it goes: yours is accepted, an agent's
+is handed out at once and labelled as an agent's note, and an agent's
+change to yours, or one written after reading untrusted input, waits for
+you. **What would an agent get for…** shows a question's ranking and where
+the budget cuts. `wh memory import` brings in Claude Code's own memory
+folders. See [docs/memory.md](docs/memory.md).
+
 ## Teams
 
 A **workspace** joins each engineer's own Wheelhouse into one: a wheelhouse
@@ -254,11 +281,17 @@ Then:
    titles (closed ones too, once you type a number), your messages and
    their options, agents' addresses for `wh send --to`, and the PRs Review
    follows. `wh doctor` says whether your shell has it.
-4. Optional, the phone: `wh web --publish` serves the app on your tailnet
+4. Optional, memory by meaning: `wh memory model` fetches the embedding
+   model (about 135 MB, checked against pinned hashes); without it,
+   memories are found by keywords. `wh memory key` keeps an Anthropic key
+   for picking among them (or set `WH_MEMORY_LLM=claude`). Bring in what
+   Claude Code already knows with `wh memory import
+   ~/.claude/projects/<project>/memory --repo owner/name`.
+5. Optional, the phone: `wh web --publish` serves the app on your tailnet
    at `https://<your-mac>.ts.net:7500`, to your Tailscale user only. Open it
    in Safari and add it to your Home Screen for the app and its
    notifications.
-5. Optional, Linear: `wh setup-linear` stores a read-only API key in the
+6. Optional, Linear: `wh setup-linear` stores a read-only API key in the
    Keychain.
 
 ## Review and Build
@@ -316,6 +349,8 @@ approved: agents' panes have no GitHub token, and their pushes fail.
 | `wh review pickup\|preview\|post\|dismiss OWNER/NAME N` | Review a PR that didn't ask; a round's checked review |
 | `wh build`, `wh build start D-12\|owner/name#45\|ENG-142`, `discard`, `pause`, `resume` | The Build protocol |
 | `wh recap [today\|week\|30d]` | What happened, as Markdown |
+| `wh remember "…" [--type T] [--cite C] [--replaces ID]`, `wh recall WORDS`, `wh forget ID` | Keep a memory for this repo, find what fits, retire one ([docs/memory.md](docs/memory.md)) |
+| `wh memory list\|accept\|import\|stats\|model\|key` | A repo's memories; accept an agent's; import a Claude Code memory folder; what agents were handed; fetch the embedding model; a key for the pick |
 | `wh up`, `down`, `logs`, `status` | The hub at login; its log; what it sees, Rex and Herdr each |
 | `wh web [--publish]` | The app's address on your tailnet |
 | `wh hooks [install\|remove]`, `wh skill [install\|remove]` | Claude Code's and Antigravity's hooks, and Pi's extension; the agents' skill |
@@ -324,7 +359,8 @@ approved: agents' panes have no GitHub token, and their pushes fail.
 | `wh import rex-reviewer` | Move over from rex-reviewer, once |
 
 Agents use `wh` from their panes too: `brief`, `intent`, `note`, `attach`,
-`send`, `reply`, `inbox`, `read`, `wait`, `name`, `whoami` and `share`. The
+`send`, `reply`, `inbox`, `read`, `wait`, `name`, `whoami`, `share`,
+`recall` and `remember`. The
 skill (`wh skill`) teaches them how.
 
 ## The app

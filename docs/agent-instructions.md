@@ -54,6 +54,12 @@ Load the wheelhouse skill for how.
   it with them; `wh send --to @D-N` reaches all of them.
 - A "[wheelhouse] Message #N" arrives: answer it with `wh reply N`, only
   with substance.
+- Memory lives in Wheelhouse, shared by every agent on the repo. Before
+  you rely on an assumption about how the repo works, `wh recall "a few
+  words"`. When you learn something later sessions need (a convention, a
+  decision and its reason, a gotcha), keep it with `wh remember "…"`, not
+  in your tool's own memory; correct one with `--replaces ID`. Never put
+  a secret in a memory.
 - You finish a task: end with a short summary of what changed, how it was
   checked, and what's left. It goes on the docket's record as the turn.
 ```

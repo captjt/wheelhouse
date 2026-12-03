@@ -36,6 +36,8 @@ enum Snapshot {
     static let snapDocket = ProcessInfo.processInfo.environment["WH_SNAP_DOCKET"] ?? "D-7"
     /// A docket whose agent runs in Herdr (`WH_SNAP_HERDR`): the made-up world's acme-web.
     static let snapHerdr = ProcessInfo.processInfo.environment["WH_SNAP_HERDR"] ?? "D-8"
+    /// The Review docket to show (`WH_SNAP_REVIEW`): its number moves as other dockets open first.
+    static let snapReview = ProcessInfo.processInfo.environment["WH_SNAP_REVIEW"] ?? "D-7"
     /// A docket whose code is on this Mac, for its Changes window (`WH_SNAP_CHANGES`).
     static let snapChanges = ProcessInfo.processInfo.environment["WH_SNAP_CHANGES"] ?? "D-6"
     /// A docket with a call on it (`WH_SNAP_CALL`): the made-up world's
@@ -51,7 +53,7 @@ enum Snapshot {
         Shot(name: "agents", place: .agents, select: snapHerdr),
         Shot(name: "docket-herdr", place: .active, select: snapHerdr),
         Shot(name: "chat", place: .active, select: "D-6") { _ in NotificationCenter.default.post(name: .snapshotTab, object: "chat") },
-        Shot(name: "reviews", place: .reviews, select: "D-7"),
+        Shot(name: "reviews", place: .reviews, select: snapReview),
         Shot(name: "board", place: .all),
         Shot(name: "recap", place: .recap),
         // Memory: a repo's list with one open, and the map (`WH_SNAP_MEMORY`: a memory's id).

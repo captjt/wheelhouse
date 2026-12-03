@@ -78,6 +78,7 @@ export default defineConfig({
             { label: "Recap", slug: "features/recap" },
             { label: "Calls", slug: "features/calls" },
             { label: "Images", slug: "features/images" },
+            { label: "Memory", slug: "features/memory" },
           ],
         },
         {

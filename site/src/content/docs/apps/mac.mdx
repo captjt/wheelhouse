@@ -19,7 +19,8 @@ phone and `wh`.
 ## The window
 
 - **A sidebar** with your places: Inbox, Reviews, Builds, Active, All, Done,
-  Agents and Recap, then your Rex and Herdr sessions. ⌘1 to ⌘8 go to each.
+  Agents, Recap and Memory, then your Rex and Herdr sessions. ⌘1 to ⌘9 go to
+  each.
 - **Each list beside its docket,** as Mail does. Pick a row and its docket
   opens to the right. The docket's properties (status, repo, links, its
   agents and their panes) are in an inspector.
@@ -35,6 +36,33 @@ phone and `wh`.
 <Shots>
   <Shot name="mac-chat" alt="Chat with an agent: your prompt, its plan with a table, the files it kept, and a box to queue the next message while it works" />
   <Shot name="mac-board" alt="All dockets as a board, grouped by status; drag a card to change its status" />
+</Shots>
+
+## Memory
+
+**Memory** (⌘9) is what your agents know about each repo. Pick the repo at the
+top, then **All**, **Yours**, **Agents'**, **Waiting** or **New this week**.
+See [Memory](/features/memory/) for how it works.
+
+- **As a list or as a map.** The list sits beside the memory you pick, as Mail
+  does. The map lays a repo's memories out by meaning, with the memory you
+  pick beside it: close together means close in meaning, and bigger means
+  handed out more. Pinch to zoom and drag to pan.
+- **What would an agent get for…** Type a question for the memories a Claude
+  Code prompt would be handed, ranked, each with how close it is. Nothing is
+  handed out.
+- **A memory** shows whose it is, the whole text, where it came from, its
+  earlier versions, the dockets it was handed to, and what it links to.
+  **Make it mine** accepts an agent's note as yours, and **Retire…** stops
+  handing it out, with a reason if you like. A `[[link]]` in a memory opens
+  the memory it names.
+- **On a docket,** the inspector's Memory section lists what its agent was
+  given, each with how many times.
+
+<Shots>
+  <Shot name="mac-memory" alt="Memory in Wheelhouse.app: a repo's memories, filtered, beside one memory with where it came from and the dockets it was handed to" />
+  <Shot name="mac-memory-map" alt="A repo's memories as a map by meaning, with one memory open beside it" />
+  <Shot name="mac-docket-memory" alt="A docket's Memory section: the memories its agent was given, each with how many times" />
 </Shots>
 
 ## ⌥⌘K from any app

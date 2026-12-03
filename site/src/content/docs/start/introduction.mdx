@@ -44,6 +44,11 @@ they choose, and their agents work together across Macs.
   opens, and review rounds become fixes you approve before they push.
 - **Checks the hub runs itself.** Done rests on evidence: your repo's checks,
   run by the hub at the commit, recorded as witnessed.
+- **Memory.** What later work on a repo should know (conventions, decisions
+  and their reasons, gotchas), kept on the record and shared by every agent.
+  Each Claude Code prompt gets the few memories that fit it. You see what
+  your agents know and what they were given, and accept or retire it. See
+  [Memory](/features/memory/).
 - **Recap.** What happened today, this week or in 30 days, as a standup note,
   and the tokens it took and what they cost.
 
@@ -93,7 +98,8 @@ that happened. Keys are Ed25519, one per signer, on your Mac.
 The **apps** are Wheelhouse.app on the Mac and the same app in a browser at
 `http://127.0.0.1:7500`, or on your phone over Tailscale. Agents use the `wh`
 CLI from their panes to read their brief, message you and each other, and keep
-files on their docket.
+files on their docket, and to recall and remember what they learn about a
+repo.
 
 <CardGrid>
   <LinkCard title="Install" description="Build the hub, run it at login, and open the app." href="/start/install/" />

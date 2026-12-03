@@ -112,6 +112,41 @@ Entries are chained by hash, and kept files are pinned by their hash.
 `wh verify`, or **Verified** on a docket, shows that nothing was changed,
 removed, added in between or reordered. See [The record](/concepts/record/).
 
+### Memory is trusted by who wrote it
+
+A [memory](/features/memory/) is handed to agents unasked, so what it says
+reaches every later session on the repo. How far it's trusted follows who
+signed it:
+
+- **Yours** (written, imported from your own terminal, or accepted) and
+  **agents' own** are handed out. An agent's is labelled as one.
+- **An agent's change to one of yours** waits beside it as a proposal. An agent
+  can't retire or rewrite a memory you wrote or accepted.
+- **A memory written after untrusted input** (a PR comment, a web page, a
+  teammate's message) is held until you accept it. The agent says what it read
+  with `--taint`; a newer version of a held memory stays held.
+- **A memory that looks like it holds a secret is refused,** and so is a
+  reason to retire one. A memory is signed onto the record, so it can't be
+  scrubbed later.
+
+Every hand-out says its memories are notes to check against the code, not
+instructions, and is logged with the docket it went to.
+
+What memory sends off your Mac is up to you:
+
+- **Meaning is found on your Mac.** The embedding model runs in the hub. It's
+  fetched only when you run `wh memory model`, from one pinned revision, and
+  each file is checked against its hash before it's kept. The hub never
+  fetches anything itself.
+- **A model call happens only when you set one up.** With `wh memory key` (an
+  Anthropic API key kept in the Keychain), the hub sends Haiku a prompt and
+  its shortlist's one-line summaries to pick from, and each memory's subject,
+  summary and first 1,500 characters to write its other words. With `WH_MEMORY_LLM=claude`, your own Claude Code does
+  it. Without either, no model is called.
+
+The gap: an agent running as you can call the hub as you, so it can accept or
+retire memories the way you can. The record shows who signed each one.
+
 ### Your state is yours
 
 `~/.local/state/wheelhouse` is readable only by you (0700). The keys, the

@@ -1,0 +1,215 @@
+---
+title: Memory
+description: What later work on a repo should know, kept on the record for every agent and session, handed to each agent as it fits the prompt, and shown to you with where it came from and who it was handed to.
+---
+
+import { Aside, CardGrid, LinkCard } from "@astrojs/starlight/components";
+import Shot from "../../../components/Shot.astro";
+
+**Memory** keeps what later work on a repo should know: conventions, decisions
+and their reasons, gotchas. Agents keep it as they work, and Wheelhouse hands
+each agent the few memories that fit what it was just asked. You see every
+memory, where it came from, and which agent was given it.
+
+Claude Code has a memory of its own, but it's one folder per project on one
+Mac, it has a size limit, and no other agent or session can see it. Wheelhouse
+keeps memory per repo, on the [record](/concepts/record/), for every agent you
+run there.
+
+<Shot name="memory" alt="Memory for a repo: the list of its memories with filters for Yours, Agents', Waiting and New this week, and one open beside it with where it came from, its earlier versions, and the dockets it was handed to" />
+
+## What a memory is
+
+A memory is a short note about one repo, written so someone new to it would
+understand it. Each one has:
+
+- **A subject:** a few words naming it.
+- **A summary:** one line, for lists and for picking.
+- **A type:** `convention`, `gotcha`, `decision`, `preference` or `reference`.
+  An import keeps Claude Code's own types (`feedback`, `project`, `user`).
+- **Where it comes from:** citations such as `src/retry.ts@3f2a91c`, a PR, a
+  Linear issue or a docket entry (`D-12#4`).
+- **Other words** (optional): how someone who hasn't read it would ask, such as
+  a symptom or a synonym. They help it be found, and they're never handed out.
+
+The repo is the one the agent's folder is a checkout of, by its GitHub remote,
+such as `acme/api`. A memory can link to another by name, as `[[release-signing]]`.
+
+## Who wrote it, and how sure it is
+
+How a memory is used follows who wrote it:
+
+| Kind | Who | Handed to agents |
+| --- | --- | --- |
+| **Yours** | You wrote it, imported it from your own terminal, or accepted it. | Yes. |
+| **Agents'** | An agent kept it. | Yes, at once, labelled as an agent's note. |
+| **Waiting** | An agent's change to one of yours, or a memory written after the agent read untrusted input. | No, until you accept it. |
+
+An agent can't retire or rewrite a memory you wrote or accepted. Its version
+waits beside yours as a proposed change, and yours stands until you accept the
+change. An agent that read a PR comment, a web page or a teammate's message
+before writing a memory says so (`--taint "PR #12 comment"`), and the memory
+waits for you. See [Security](/reference/security/#memory-is-trusted-by-who-wrote-it).
+
+A memory is never deleted. A newer version replaces it, and **Retire** stops it
+being handed out. Either way, the old version stays on the record.
+
+## How agents get it
+
+Claude Code's [hooks](/concepts/agents/#what-agents-get-from-memory) ask the hub
+for memory at two moments:
+
+- **When a session starts,** a line saying how many memories the repo has, and
+  to run `wh recall` before relying on an assumption about how the repo works.
+- **With each prompt,** the few memories closest to it (at most three), within
+  2,000 characters. When none fit the budget, the agent gets nothing rather
+  than a memory cut short.
+
+Each hand-out says the memories are notes to check against the code, not
+instructions, and says which are an agent's. Every hand-out is logged: a
+memory's page lists where it went, and each docket's details list what its
+agents were given.
+
+Agents also look and keep for themselves, as the
+[wheelhouse skill](/concepts/agents/#tell-your-agents) teaches them:
+
+```sh
+wh recall "release signing"        # what fits a few words, each with its source
+wh recall --id 350fc8798fab        # one memory, whole
+wh remember "Releases are signed in CI from a tag, not on a laptop." --type decision --cite PR#812
+wh remember "…" --replaces 350fc8798fab      # a newer version of one
+wh forget 350fc8798fab --why "moved to CI"
+```
+
+Only Claude Code is handed memory by its hooks. Codex, Antigravity and Pi can
+use `wh recall` and `wh remember` from their panes.
+
+### How much a session gets
+
+`WH_MEMORY_MODE` picks what a session gets when it starts:
+
+| Mode | At session start |
+| --- | --- |
+| `recall` (the default) | The line that points to `wh recall`. |
+| `index` | One line per memory, as Claude Code's own `MEMORY.md` does, within 6,000 characters. |
+| `digest` | The memories that fit the docket's title and intent best, whole, within 6,000 characters. |
+| `off` | Nothing, ever: no hand-outs and no work in the hub. |
+
+`WH_MEMORY_AUTO=0` stops the memories handed with each prompt. Set either in
+the hub's environment, for every session, or in an agent's own, for its
+sessions. The hub's `off` wins over a session's. The budgets and the other
+settings are under [Configuration](/reference/configuration/#memory).
+
+## How a memory is found
+
+Finding the memories for a prompt takes two steps:
+
+1. **A shortlist.** Keywords (over each memory and its other words) and meaning
+   each rank the repo's memories, and the two rankings are merged. Meaning
+   comes from a small embedding model, bge-small-en-v1.5, run in the hub on
+   your Mac.
+2. **A pick.** A small model (Haiku) reads the shortlist's one-line summaries
+   and the prompt, and names up to three that would help, or none. Without a
+   model to call, the hub takes the top of the shortlist, only those close
+   enough in meaning to the prompt.
+
+Each step falls back rather than fails. Without the embedding model, the
+shortlist is keywords alone. Without a model to pick, the top of the
+shortlist goes, and so it does when a pick fails or takes longer than 2.5
+seconds. The same model call writes each memory's other words, so keywords find
+a memory from words it doesn't use.
+
+Neither model is set up for you, and nothing is downloaded or spent until you
+set it up:
+
+```sh
+wh memory model     # fetch the embedding model (about 135 MB), each file checked against its pinned hash
+wh memory key       # keep an Anthropic API key in the Keychain, for the pick
+```
+
+Or set `WH_MEMORY_LLM=claude` to have your own Claude Code pick, paid for by
+your plan. `wh memory stats` says which of these the hub uses now.
+
+## In the app
+
+**Memory** in the sidebar (G then M) has a place for each repo with memories.
+On a phone it's under **More**.
+
+- **The list:** the repo's memories, newest first, with how often each was
+  handed out. Filter by **Yours**, **Agents'**, **Waiting** or **New this
+  week**. On a phone, the filters are one menu.
+- **A memory's page:** its text, where it came from, its earlier versions, the
+  dockets it was handed to and when, the memories it links to and from, and
+  the ones closest to it in meaning.
+  - **Make it mine** makes an agent's note yours. **Accept the change** accepts
+    an agent's proposed change to one of yours. **Accept** hands out one that
+    waited for untrusted input.
+  - **Retire** stops it being handed out, with a reason. It stays on the record.
+- **The map:** every memory placed by meaning, so close ones sit together.
+  Bigger dots were handed out more. Point at one to see its links. Pinch or
+  scroll to zoom.
+
+<Shot name="memory-map" alt="A repo's memories as a map by meaning: dots colored by whose they are, sized by how often they were handed out, with one memory's links drawn" />
+
+### What would an agent get?
+
+Type a prompt into **What would an agent get for…** (F) and press
+**Preview**. The hub runs the same search a hook would, and shows the
+shortlist with each memory's rank by keywords and by meaning, how close it is,
+and which ones an agent would be handed. One that was found but didn't fit the
+budget is marked **Over budget**. A preview hands nothing to anyone and isn't
+logged.
+
+<Shot name="memory-ask" alt="The preview for a prompt: an agent would get three memories, with the shortlist ranked by keywords and by meaning, a closeness bar for each, and the floor marked" />
+
+On the phone, the list shows each memory's full name with two lines of its
+summary under it.
+
+<Shot name="phone-memory" alt="Memory on a phone: the repo, one filter menu, List and Map, and the memories with their summaries" />
+
+## Bring in Claude Code's memory
+
+`wh memory import` keeps a Claude Code memory folder's notes as a repo's
+memories:
+
+```sh
+wh memory import ~/.claude/projects/-Users-you-code-api/memory --repo acme/api
+```
+
+- Each note becomes one memory, with its name, description and type. Index
+  files (mostly links) and `MEMORY.md` are left out.
+- Run it again later: a changed note replaces what it gave before, and an
+  unchanged one is skipped.
+- Run from your own terminal, the memories are yours. Run from an agent's pane,
+  they're an agent's notes until you make them yours.
+- A note that looks like it holds a secret is refused.
+
+<Aside type="caution" title="Name the repo">
+Without `--repo`, an import files every note under the repo you run it from,
+which is rarely the folder's. `--dry-run` lists what it would keep without
+asking the hub, so it can't tell which notes are unchanged.
+</Aside>
+
+## Tell your agents
+
+The [agent instructions](/concepts/agents/#tell-your-agents) and the
+wheelhouse skill tell agents to `wh recall` before relying on an assumption and
+to `wh remember` what the next session needs. If your instructions also tell
+Claude Code to keep its own memory, say which one wins in a Rex pane or a Herdr
+terminal, or an agent may keep a note in both places.
+
+## What it holds
+
+```sh
+wh memory stats
+```
+
+For each repo: how many memories are yours, agents' and waiting, how many were
+replaced, and about how many tokens they'd take. Then what the hub has handed
+agents, by kind of hand-out, and how memory is found now: by meaning or by
+keywords alone, and whether a model picks.
+
+<CardGrid>
+  <LinkCard title="Agents on a docket" description="What agents get from Wheelhouse, and what they do with wh." href="/concepts/agents/" />
+  <LinkCard title="Security" description="How a memory's trust follows who wrote it." href="/reference/security/#memory-is-trusted-by-who-wrote-it" />
+</CardGrid>
