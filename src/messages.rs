@@ -630,7 +630,11 @@ pub async fn deliver_loop(shared: Shared) {
                 let core = shared.lock();
                 with_images(&core, &m, render(&m, docket.as_deref()))
             };
-            let ok = crate::runtime::for_id(&block).submit(&session, &block, &text).await;
+            let rt = crate::runtime::for_id(&block);
+            let ok = match ended_at(&root) {
+                Some(at) => rt.submit_after_turn(&session, &block, &text, still_ended(&shared, &block, at)).await,
+                None => rt.submit(&session, &block, &text).await,
+            };
             let mut core = shared.lock();
             // Tried this turn, whatever happened: a paste that went in but
             // whose Enter failed isn't pasted again a second later.
@@ -691,20 +695,58 @@ fn ready(core: &Core, block: &str, last: &std::collections::HashMap<String, (Opt
         return None;
     }
     let root = p.root()?;
-    if root.state != "idle" && root.state != "done" {
-        return None;
-    }
-    let settled = root.updated_at.as_deref().and_then(crate::time::parse).is_some_and(|t| (time::OffsetDateTime::now_utc() - t) >= SETTLE);
-    if !settled {
-        return None;
-    }
+    let settled = |at: Option<&str>| at.and_then(crate::time::parse).is_some_and(|t| (time::OffsetDateTime::now_utc() - t) >= SETTLE);
+    let mark = if root.state == "idle" || root.state == "done" {
+        if !settled(root.updated_at.as_deref()) {
+            return None;
+        }
+        root.updated_at.clone()
+    } else {
+        // Claude Code says it's working while a background task runs, its
+        // turn over: its Stop hook's word, with no prompt since, counts.
+        let ended = hook_turn_ended(core, block, p)?;
+        if !settled(Some(&ended)) {
+            return None;
+        }
+        Some(format!("{AFTER_TURN}{ended}"))
+    };
     if let Some((upd, at)) = last.get(block)
-        && *upd == root.updated_at
+        && *upd == mark
         && at.elapsed() < Duration::from_secs(60)
     {
         return None;
     }
-    Some((p.session_id.clone(), root.updated_at.clone()))
+    Some((p.session_id.clone(), mark))
+}
+
+/// How `ready` marks a pane it found by its Stop hook rather than its
+/// runtime's status: typed in with [`crate::runtime::Runtime::submit_after_turn`].
+const AFTER_TURN: &str = "turn-ended:";
+
+/// The turn's end `ready` found by the Stop hook, if that's how it found it.
+fn ended_at(mark: &Option<String>) -> Option<&str> {
+    mark.as_deref().and_then(|m| m.strip_prefix(AFTER_TURN))
+}
+
+/// Whether that turn's end is still the pane's last word, just before
+/// typing: a prompt since (yours, in the pane) clears it.
+fn still_ended(shared: &Shared, block: &str, at: &str) -> impl Fn() -> bool {
+    let (shared, block, at) = (shared.clone(), block.to_string(), at.to_string());
+    move || shared.lock().agents.by_block.get(&block).and_then(|t| t.turn_ended.as_deref()) == Some(at.as_str())
+}
+
+/// When Claude Code's Stop hook said this pane's turn ended, if no prompt
+/// came since and its runtime agrees it's Claude Code at work, not waiting
+/// on a prompt of its own.
+fn hook_turn_ended(core: &Core, block: &str, p: &crate::mirror::Pane) -> Option<String> {
+    let ended = core.agents.by_block.get(block)?.turn_ended.clone()?;
+    // Claude Code itself in the foreground, not a shell it left behind.
+    if p.process.as_deref() != Some("claude") {
+        return None;
+    }
+    let records: Vec<crate::mirror::Record> = p.records.values().cloned().collect();
+    crate::runtime::at_prompt_with_background(&records).ok()?;
+    Some(ended)
 }
 
 /// Type the prompts you queued for agents that were working, as each one's
@@ -788,7 +830,11 @@ async fn deliver_prompts(shared: &Shared, last: &mut std::collections::HashMap<S
             let left: Vec<String> = core.store.prompts_sending(&docket, &claimed).unwrap_or_default();
             together(left.iter().map(String::as_str))
         };
-        let ok = crate::runtime::for_id(&block).submit(&session, &block, &body).await;
+        let rt = crate::runtime::for_id(&block);
+        let ok = match ended_at(&root) {
+            Some(at) => rt.submit_after_turn(&session, &block, &body, still_ended(shared, &block, at)).await,
+            None => rt.submit(&session, &block, &body).await,
+        };
         let mut core = shared.lock();
         last.insert(block.clone(), (root, Instant::now()));
         let key = format!("p{}", claimed[0]);
@@ -1068,6 +1114,74 @@ mod tests {
     fn queued_prompts_go_in_together_in_order() {
         assert_eq!(together(["Also run lint", "  ", "Then push it\n"].into_iter()), "Also run lint\n\nThen push it");
         assert_eq!(together(std::iter::empty()), "");
+    }
+
+    #[test]
+    fn a_message_waits_for_the_turns_end_not_for_background_tasks() {
+        use crate::runtime::Kind::Rex;
+        let mut core = test_core();
+        agent_in(&mut core, Rex, "wheelhouse", "block:r1", "planner");
+        agent_in(&mut core, Rex, "wheelhouse", "block:r2", "builder");
+        // Claude Code says it's working while a background task runs (a dev
+        // server, a test hub), between turns too.
+        let fg = json!({ "foreground": { "name": "claude", "cwd": "/w" } });
+        let working = |app: &str| vec![Record { state: "working".into(), app: Some(app.into()), updated_at: Some("2026-01-01T00:00:00Z".into()), ..Default::default() }];
+        core.mirror.apply_pane_status("session:wheelhouse", "block:r2", working("claude-code"), Some(&fg), None);
+        let from = caller(&core, Some("block:r1"));
+        send(&mut core, &from, "builder", None, "The share is up.", vec![]).unwrap();
+        let due = |core: &Core| plan(core, &Default::default()).into_iter().map(|d| (d.2, d.3)).collect::<Vec<_>>();
+        let stopped_a_while_ago = |core: &mut Core| core.agents.by_block.get_mut("block:r2").unwrap().turn_ended = Some("2026-01-01T00:00:05Z".into());
+        assert!(due(&core).is_empty(), "working, and no word that its turn ended");
+
+        // Its Stop hook: the turn ended. Settled first, then due, marked for
+        // the check that allows a background task.
+        // A `claude -p` the agent runs, in its pane: its Stop isn't the agent's.
+        core.agents.by_block.get_mut("block:r2").unwrap().session = Some("s-2".into());
+        agents::hook(&mut core, "Stop", "claude-code", "block:r2", &json!({ "session_id": "s-child", "last_assistant_message": "4" })).unwrap();
+        assert!(core.agents.by_block["block:r2"].turn_ended.is_none(), "another session's Stop");
+        agents::hook(&mut core, "Stop", "claude-code", "block:r2", &json!({ "session_id": "s-2", "last_assistant_message": "Shared it." })).unwrap();
+        assert!(due(&core).is_empty(), "not settled yet");
+        stopped_a_while_ago(&mut core);
+        let d = due(&core);
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].0, "block:r2");
+        assert!(ended_at(&d[0].1).is_some());
+        // Typed once: not again for the same turn's end within a minute.
+        let mut last = std::collections::HashMap::new();
+        last.insert("block:r2".to_string(), (d[0].1.clone(), Instant::now()));
+        assert!(plan(&core, &last).is_empty());
+
+        // A turn starts, by any prompt (the background task's own
+        // notification too): working means working again.
+        agents::hook(&mut core, "UserPromptSubmit", "claude-code", "block:r2", &json!({ "prompt": "<task-notification>done</task-notification>" })).unwrap();
+        assert!(due(&core).is_empty());
+        agents::hook(&mut core, "Stop", "claude-code", "block:r2", &json!({ "session_id": "s-2", "last_assistant_message": "Read it." })).unwrap();
+        stopped_a_while_ago(&mut core);
+        assert_eq!(due(&core).len(), 1);
+
+        // Never over a prompt it's waiting on.
+        let mut recs = working("claude-code");
+        recs.push(Record { id: "perm".into(), state: "blocked".into(), ..Default::default() });
+        core.mirror.apply_pane_status("session:wheelhouse", "block:r2", recs, Some(&fg), None);
+        assert!(due(&core).is_empty(), "waiting on a prompt");
+        // Nor another agent whose working was never checked to mean this.
+        core.mirror.apply_pane_status("session:wheelhouse", "block:r2", working("codex"), Some(&fg), None);
+        assert!(due(&core).is_empty(), "not Claude Code");
+        // Nor when the runtime lost the pane.
+        core.mirror.apply_pane_status("session:wheelhouse", "block:r2", working("claude-code"), Some(&fg), None);
+        assert_eq!(due(&core).len(), 1);
+        // Nor into a shell left behind with a stale record.
+        core.mirror.apply_pane_status("session:wheelhouse", "block:r2", working("claude-code"), Some(&json!({ "foreground": { "name": "zsh", "cwd": "/w" } })), None);
+        assert!(due(&core).is_empty(), "a shell in the foreground");
+        core.mirror.apply_pane_status("session:wheelhouse", "block:r2", working("claude-code"), Some(&fg), None);
+        assert_eq!(due(&core).len(), 1);
+        // A new or resumed session hasn't ended a turn.
+        agents::hook(&mut core, "SessionStart", "claude-code", "block:r2", &json!({ "session_id": "s-2", "source": "resume" })).unwrap();
+        assert!(due(&core).is_empty(), "a new session");
+        agents::hook(&mut core, "Stop", "claude-code", "block:r2", &json!({ "session_id": "s-2", "last_assistant_message": "Back." })).unwrap();
+        stopped_a_while_ago(&mut core);
+        core.mirror.set_link(Rex, false, None, true);
+        assert!(due(&core).is_empty(), "the mirror may be stale");
     }
 
     #[test]

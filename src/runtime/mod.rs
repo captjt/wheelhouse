@@ -192,6 +192,35 @@ impl Runtime {
         self.submit_checked(session, block, text, true).await
     }
 
+    /// Like [`Runtime::submit`], for an agent whose own Stop hook said its
+    /// turn ended while its runtime still says working (Claude Code with a
+    /// background task running): read from its runtime first, and typed
+    /// only into that agent at its prompt, never over a prompt it's
+    /// waiting on, never into a shell.
+    /// Its screen must show no turn under way either (another Stop hook
+    /// can keep the turn going, and says nothing the hub hears), and `still`
+    /// must hold after the wait: the hub's word that the turn it saw end is
+    /// the last one.
+    pub async fn submit_after_turn(&self, session: &str, block: &str, text: &str, still: impl Fn() -> bool) -> Result<()> {
+        let _typing = Typing::wait(block).await?;
+        let records = self.records(session, block).await?;
+        if between_turns(&records).is_err() {
+            at_prompt_with_background(&records)?;
+            let screen = self.capture(session, block, 40).await?;
+            if !claude_at_prompt(&screen) {
+                anyhow::bail!("Claude Code's screen shows a turn under way");
+            }
+        }
+        if !still() {
+            anyhow::bail!("a turn started since");
+        }
+        let text = plain(text);
+        match self {
+            Runtime::Rex(r) => r.submit(session, block, &text).await,
+            Runtime::Herdr(h) => h.submit(block, &text).await,
+        }
+    }
+
     /// Type `text` into a dialog the agent is waiting on (its question's
     /// box for your own words), then press Enter: the agent is blocked, by
     /// design, so nothing checks that it isn't. Only `crate::picker` calls
@@ -364,6 +393,39 @@ pub fn between_turns(records: &[Record]) -> Result<()> {
     anyhow::bail!("the pane isn't an agent between turns now ({})", root.map_or("no status", |r| r.state.as_str()))
 }
 
+/// Whether a pane's records, read now, can be Claude Code at its prompt
+/// with a background task running: its root record working, Claude Code's,
+/// and nothing waiting on a prompt. Only with its Stop hook's word that the
+/// turn ended ([`Runtime::submit_after_turn`]).
+pub fn at_prompt_with_background(records: &[Record]) -> Result<()> {
+    let root = records.iter().find(|r| r.is_root());
+    let app = root.and_then(|r| r.effective_app.as_deref().or(r.app.as_deref())).map(crate::mirror::canonical_app);
+    let waiting = records.iter().any(|r| r.state == "blocked");
+    match root {
+        Some(r) if !waiting && app == Some("claude-code") && r.state == "working" => Ok(()),
+        _ => anyhow::bail!("the pane isn't an agent between turns now ({})", root.map_or("no status", |r| r.state.as_str())),
+    }
+}
+
+/// Whether Claude Code's screen shows it at its prompt: under the input
+/// box's last rule, its footer, and no "esc to interrupt" (shown while a
+/// turn is under way). A screen it can't make out isn't one at its prompt.
+pub fn claude_at_prompt(screen: &str) -> bool {
+    let rule = |l: &str| {
+        let t = l.trim();
+        t.chars().count() >= 8 && t.chars().all(|c| c == '─')
+    };
+    let lines: Vec<&str> = screen.lines().map(str::trim_end).collect();
+    let Some(last) = lines.iter().rposition(|l| rule(l)) else { return false };
+    // The input box: a rule, the `❯` line(s), the rule found.
+    let input = lines[..last].iter().rev().take_while(|l| !rule(l)).count();
+    let top = last.checked_sub(input + 1);
+    if input == 0 || top.is_none_or(|t| !rule(lines[t])) {
+        return false;
+    }
+    !lines[last + 1..].iter().any(|l| l.contains("esc to interrupt"))
+}
+
 /// Agents that take what's typed while they work, and read it at their
 /// next step: steering. Others get it when the turn ends. Antigravity
 /// takes it with Alt+M ([`Runtime::steer`]).
@@ -474,6 +536,23 @@ mod tests {
     #[test]
     fn only_agents_that_take_it_are_steered_at_work() {
         let rec = |state: &str, app: &str| Record { state: state.into(), app: Some(app.into()), ..Default::default() };
+        // Claude Code at its prompt with a background task (its Stop hook's
+        // word): only Claude Code at work, never one waiting on a prompt.
+        assert!(at_prompt_with_background(&[rec("working", "claude-code")]).is_ok());
+        assert!(at_prompt_with_background(&[rec("idle", "claude-code")]).is_err(), "between_turns covers that");
+        assert!(at_prompt_with_background(&[rec("working", "codex")]).is_err());
+        assert!(at_prompt_with_background(&[rec("blocked", "claude-code")]).is_err());
+        assert!(at_prompt_with_background(&[rec("working", "claude-code"), Record { id: "p".into(), state: "blocked".into(), ..Default::default() }]).is_err());
+        assert!(at_prompt_with_background(&[]).is_err());
+        let rule = "─".repeat(40);
+        let mid = format!("✻ Calculating… (21s · ↓ 1.8k tokens)\n{rule}\n❯ \n{rule}\n  ⏵⏵ auto mode on · 1 shell · esc to interrupt · ↓ to manage\n");
+        let idle = format!("● Done.\n\n{rule}\n❯ \n{rule}\n  ⏵⏵ auto mode on · 1 shell · ↓ to manage\n");
+        assert!(!claude_at_prompt(&mid), "a turn under way");
+        assert!(claude_at_prompt(&idle));
+        assert!(!claude_at_prompt("$ ls\nfoo\n"), "no input box");
+        assert!(!claude_at_prompt(&format!("{rule}\n  footer\n")), "half a box");
+        // The words in what it said, above the box, don't count.
+        assert!(claude_at_prompt(&format!("press esc to interrupt it\n{rule}\n❯ \n{rule}\n  ⏵⏵ 1 shell\n")));
         assert!(can_steer(&[rec("working", "claude-code")]).is_ok());
         assert!(can_steer(&[rec("working", "codex")]).is_ok());
         assert!(can_steer(&[rec("idle", "claude-code")]).is_ok());
