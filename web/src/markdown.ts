@@ -171,8 +171,22 @@ function finish(root: DocumentFragment): DocumentFragment {
   return root;
 }
 
+// Rendered Markdown, by its text, the most recently used kept: enough for
+// a long docket's entries and its chat both, so reopening one or a refetch
+// renders nothing again.
 const cache = new Map<string, DocumentFragment>();
+const KEPT = 1500;
 const LIMIT = 400_000;
+
+/** A cached rendering, now the most recently used. */
+function hit<K, V>(m: Map<K, V>, k: K): V | undefined {
+  const v = m.get(k);
+  if (v !== undefined) {
+    m.delete(k);
+    m.set(k, v);
+  }
+  return v;
+}
 
 function pre(text: string): DocumentFragment {
   const f = document.createDocumentFragment();
@@ -189,8 +203,8 @@ function pre(text: string): DocumentFragment {
 export function renderMarkdown(text: string, opts: { images?: boolean } = {}): DocumentFragment {
   const images = opts.images !== false;
   const key = images ? text : `\u0000noimg\u0000${text}`;
-  const hit = cache.get(key);
-  if (hit) return hit;
+  const was = hit(cache, key);
+  if (was) return was;
   let frag: DocumentFragment;
   if (text.length > LIMIT) {
     frag = pre(`${text.slice(0, LIMIT)}\n…`);
@@ -203,7 +217,7 @@ export function renderMarkdown(text: string, opts: { images?: boolean } = {}): D
     }
     frag = html === null ? pre(text) : finish(purify(html, images ? [] : ["img", "picture"]));
   }
-  if (cache.size > 400) cache.delete(cache.keys().next().value as string);
+  if (cache.size >= KEPT) cache.delete(cache.keys().next().value as string);
   cache.set(key, frag);
   return frag;
 }
@@ -218,8 +232,8 @@ const inlineCache = new Map<string, DocumentFragment>();
  */
 export function renderInline(text: string, links = true): DocumentFragment {
   const k = `${links ? 1 : 0}${text}`;
-  const hit = inlineCache.get(k);
-  if (hit) return hit;
+  const was = hit(inlineCache, k);
+  if (was) return was;
   const line = text.slice(0, 4000).replace(/\s*\n\s*/g, " ").replace(/^\s*(#{1,6}\s+|[-*+]\s+|>\s*)/, "");
   let frag: DocumentFragment;
   try {
@@ -228,7 +242,7 @@ export function renderInline(text: string, links = true): DocumentFragment {
     frag = document.createDocumentFragment();
     frag.appendChild(document.createTextNode(line));
   }
-  if (inlineCache.size > 600) inlineCache.delete(inlineCache.keys().next().value as string);
+  if (inlineCache.size >= KEPT) inlineCache.delete(inlineCache.keys().next().value as string);
   inlineCache.set(k, frag);
   return frag;
 }

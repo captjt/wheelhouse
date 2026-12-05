@@ -7,7 +7,8 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { post } from "./api";
 import { IconList, IconMap, IconMemory, IconSearch, IconX } from "./icons";
-import { ago, agoLong, go, stamp, store, useData } from "./live";
+import { ago, agoLong, go, stamp, store, useData, useHub } from "./live";
+import { memoryDeps, type Change } from "./follow";
 import { LargeTitle } from "./mobile";
 import { Prose, useKeys, useMenu, useToast } from "./ui";
 
@@ -117,10 +118,23 @@ function parse(route: string[]): { repo: string | null; open: string | null } {
 }
 export const memoryPath = (repo: string, id?: string | null) => `/memory/${repo}${id ? `/@${short(id)}` : ""}`;
 
+/** Once a minute: what was handed out (counts, the map's use) changes with agents' prompts, on any docket. */
+const MEMORY_EVERY = 60_000;
+
+/** What Memory's pages follow: events on the repos' memory dockets (a
+ * memory kept, changed or retired), on a docket the app doesn't know yet (a
+ * repo's first memory opens its memory docket), and whatever can't be
+ * placed. Not every docket's notes and turns. */
+function useMemoryDeps(): (c: Change) => boolean {
+  const dockets = useHub().state?.dockets;
+  return useMemo(() => memoryDeps(dockets ?? []), [dockets]);
+}
+
 export function MemoryView({ route }: { route: string[] }) {
   const toast = useToast();
   const menu = useMenu();
-  const repos = useData<{ repos: RepoRow[] }>("/api/memory/repos");
+  const follows = useMemoryDeps();
+  const repos = useData<{ repos: RepoRow[] }>("/api/memory/repos", follows, { every: MEMORY_EVERY });
   const asked = parse(route);
   const [lastRepo] = store<string | null>("memory:repo", null);
   const all = repos.data?.repos ?? [];
@@ -131,7 +145,7 @@ export function MemoryView({ route }: { route: string[] }) {
   const [savedMode, keepMode] = store<Mode>("memory:mode", "list");
   const [mode, setMode] = useState<Mode>(savedMode);
   const [filter, setFilter] = useState<Filter>("all");
-  const list = useData<{ repo: string; memories: Mem[] }>(repo ? `/api/memory/list?repo=${encodeURIComponent(repo)}` : null);
+  const list = useData<{ repo: string; memories: Mem[] }>(repo ? `/api/memory/list?repo=${encodeURIComponent(repo)}` : null, follows, { every: MEMORY_EVERY });
   const mems = useMemo(() => (list.data && list.data.repo === repo ? list.data.memories : []), [list.data, repo]);
   const byShort = useMemo(() => new Map(mems.map((m) => [short(m.id), m])), [mems]);
   const openId = asked.open ? (byShort.get(asked.open)?.id ?? `sha256:${asked.open}`) : null;
@@ -457,7 +471,7 @@ function Closeness({ cos, floor }: { cos: number | null; floor: number }) {
 // ---- the map ----
 
 function MemoryMap({ repo, mems, shown, openId, preview, open }: { repo: string | null; mems: Mem[]; shown: Mem[]; openId: string | null; preview: Preview | null; open: (id: string) => void }) {
-  const map = useData<MapData>(repo ? `/api/memory/map?repo=${encodeURIComponent(repo)}` : null);
+  const map = useData<MapData>(repo ? `/api/memory/map?repo=${encodeURIComponent(repo)}` : null, useMemoryDeps(), { every: MEMORY_EVERY });
   const box = useRef<HTMLDivElement>(null);
   const [size, setSize] = useState({ w: 800, h: 600 });
   const [view, setView] = useState({ k: 1, x: 0, y: 0 });
@@ -640,7 +654,7 @@ const starPath = (x: number, y: number, R: number, r: number) =>
 
 function MemorySide({ id, close, open, reload }: { id: string; close: () => void; open: (id: string) => void; reload: () => void }) {
   const toast = useToast();
-  const one = useData<One>(`/api/memory/one?id=${encodeURIComponent(short(id))}`);
+  const one = useData<One>(`/api/memory/one?id=${encodeURIComponent(short(id))}`, useMemoryDeps(), { every: MEMORY_EVERY });
   const [retiring, setRetiring] = useState(false);
   const [why, setWhy] = useState("");
   const [busy, setBusy] = useState(false);
@@ -868,7 +882,7 @@ function linkNames(body: string, repo: string, links: (Brief & { name: string })
 // ---- on a docket: what its agents were given ----
 
 export function MemoryGiven({ docket }: { docket: string }) {
-  const g = useData<Given>(`/api/memory/given?docket=${encodeURIComponent(docket)}`);
+  const g = useData<Given>(`/api/memory/given?docket=${encodeURIComponent(docket)}`, { docket }, { gap: 10_000 });
   const [all, setAll] = useState(false);
   const d = g.data;
   if (!d || d.docket !== docket || !d.memories.length) return null;

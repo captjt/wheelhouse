@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import type { Docket } from "./api";
 import { AppAvatar, LiveIcon } from "./icons";
 import { ago, useData } from "./live";
@@ -31,15 +31,11 @@ const live = (s: Sub["state"]) => ({ running: "working", done: "done", idle: "id
 const word = (s: Sub["state"]) => ({ running: "Running", done: "Done", idle: "Quiet", stopped: "Stopped" })[s];
 
 export function SubagentsSection({ d }: { d: Docket }) {
-  const { data, reload } = useData<Answer>(`/api/dockets/${d.id}/subagents`);
+  // Subagents run in an agent's turn, read from its transcripts: its
+  // docket's events, every so often at most, and a look now and then.
+  const { data } = useData<Answer>(`/api/dockets/${d.id}/subagents`, { docket: d.id }, { every: POLL, gap: POLL });
   const [earlier, setEarlier] = useState(false);
   const [open, setOpen] = useState<string | null>(null);
-  useEffect(() => {
-    const t = window.setInterval(() => {
-      if (document.visibilityState === "visible") reload();
-    }, POLL);
-    return () => window.clearInterval(t);
-  }, [reload]);
 
   const agents = (data?.agents ?? []).filter((a) => a.subagents.length > 0);
   if (!data || agents.length === 0) return null;

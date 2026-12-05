@@ -47,25 +47,31 @@ function fullHeight(): number {
 /** Keep the app on the visible part of the screen. Returns a stop function. */
 export function keepOnScreen(): () => void {
   const vv = window.visualViewport;
+  // It runs a few times a second: the page's style changes only when a value does.
+  const put = (k: string, v: string | null) => {
+    if (root().getPropertyValue(k) === (v ?? "")) return;
+    if (v === null) root().removeProperty(k);
+    else root().setProperty(k, v);
+  };
   const sync = () => {
     if (window.scrollX || window.scrollY) window.scrollTo(0, 0);
     if (!vv) return;
     // Zoomed in with two fingers: the page is bigger than the screen on purpose.
     if (Math.abs(vv.scale - 1) > 0.01) {
-      root().removeProperty("--vv-top");
-      root().removeProperty("--vv-h");
+      put("--vv-top", null);
+      put("--vv-h", null);
       return;
     }
     const kb = Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop));
-    root().setProperty("--kb", kb > 80 ? `${kb}px` : "0px");
-    root().setProperty("--vv-top", `${Math.max(0, Math.round(vv.offsetTop))}px`);
+    put("--kb", kb > 80 ? `${kb}px` : "0px");
+    put("--vv-top", `${Math.max(0, Math.round(vv.offsetTop))}px`);
     // What the page is given, and no more: drawing past it is cut off.
-    root().setProperty("--vv-h", `${Math.round(vv.height)}px`);
+    put("--vv-h", `${Math.round(vv.height)}px`);
     // A page under the status bar that stops that much above the bottom.
     const full = fullHeight();
     const short = full - window.innerHeight;
-    if (full && short >= 20 && safeTop() >= short - 2) root().setProperty("--safe-bottom", "0px");
-    else root().removeProperty("--safe-bottom");
+    if (full && short >= 20 && safeTop() >= short - 2) put("--safe-bottom", "0px");
+    else put("--safe-bottom", null);
   };
   const later = (ms: number) => () => window.setTimeout(sync, ms);
   const focus = (e: FocusEvent) => {

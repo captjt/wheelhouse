@@ -1,83 +1,153 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { getText, paneRuntime, post, runtimeOf, runtimeTitle, type ApiError, type Docket, type HubState, type Live } from "./api";
+import { addEvent, affects, emptyChange, foldPage, isEmpty, lastSeq, merge, share, type Change, type Deps, type Paged } from "./follow";
 import { useToast } from "./ui";
 
-// One stream of the hub's events for the whole app. Each event bumps a
-// version; data fetches again when it moves.
-const Version = createContext({ n: 0, tick: 0 });
+// One stream of the hub's events for the whole app. Each burst of events
+// becomes a Change (follow.ts), and each read decides whether it's one it
+// follows: an open docket fetches again for its own events, not for every
+// agent's. Ages ("4m") move on with a clock of their own, fetching nothing.
+type Listener = (c: Change) => void;
+const Bus = createContext<Set<Listener>>(new Set());
+const Clock = createContext(0);
+
+/** The least time between two fetches of one read for events: under a steady stream, once a second. */
+const GAP = 1000;
+
+/** Out of sight longer than this, the app may have slept through events: it fetches everything when it's back. */
+const ASLEEP = 60_000;
 
 export function LiveProvider({ children }: { children: ReactNode }) {
-  const [version, setVersion] = useState({ n: 0, tick: 0 });
+  const [listeners] = useState(() => new Set<Listener>());
+  const [clock, setClock] = useState(0);
   useEffect(() => {
     let timer: number | undefined;
     let es: EventSource | null = null;
     let retry: number | undefined;
     // Events come in bursts: fetch 150 ms after the last, or at most a
     // second after the first, so a steady stream can't starve the app.
-    // While the app is hidden nothing fetches; it catches up when it's seen.
+    // While the app is hidden nothing fetches; what changed meanwhile is
+    // kept, and fetched when it's seen.
+    let pending = emptyChange();
     let first = 0;
-    let missed = false;
+    let hiddenAt = document.hidden ? performance.now() : 0;
+    const emit = (c: Change) => listeners.forEach((f) => f(c));
     const fire = () => {
       first = 0;
-      if (document.hidden) {
-        missed = true;
-        return;
-      }
-      setVersion((v) => ({ ...v, n: v.n + 1 }));
+      if (document.hidden || isEmpty(pending)) return;
+      const c = pending;
+      pending = emptyChange();
+      emit(c);
     };
-    const bump = () => {
+    const schedule = () => {
       window.clearTimeout(timer);
       const now = Date.now();
       if (!first) first = now;
       timer = window.setTimeout(fire, now - first > 1000 ? 0 : 150);
     };
+    const tick = () => setClock((n) => n + 1);
     const seen = () => {
-      if (!document.hidden && missed) {
-        missed = false;
-        setVersion((v) => ({ n: v.n + 1, tick: v.tick + 1 }));
+      if (document.hidden) {
+        hiddenAt = performance.now();
+        return;
       }
+      if (hiddenAt && performance.now() - hiddenAt > ASLEEP) merge(pending, { ...emptyChange(hiddenAt), all: true });
+      hiddenAt = 0;
+      tick();
+      fire();
     };
     document.addEventListener("visibilitychange", seen);
     const connect = () => {
       es = new EventSource("/api/events");
-      es.onmessage = bump;
-      es.onopen = bump;
+      es.onmessage = (m: MessageEvent<string>) => {
+        addEvent(pending, m.data, performance.now());
+        schedule();
+      };
+      // (Re)connected: what happened while it wasn't could be anything.
+      es.onopen = () => {
+        merge(pending, { ...emptyChange(performance.now()), all: true });
+        schedule();
+      };
       es.onerror = () => {
         es?.close();
         retry = window.setTimeout(connect, 2000);
       };
     };
     connect();
-    // A pull to refresh: everything fetches again, now.
-    const refresh = () => setVersion((v) => ({ n: v.n + 1, tick: v.tick + 1 }));
+    // A pull to refresh: everything fetches again, now, even what follows no events.
+    const refresh = () => {
+      emit({ ...emptyChange(performance.now()), refresh: true });
+      tick();
+    };
     window.addEventListener("wh:refresh", refresh);
-    // Ages ("4m") move on even when nothing happens.
-    const tick = window.setInterval(() => (document.hidden ? (missed = true) : setVersion((v) => ({ n: v.n + 1, tick: v.tick + 1 }))), 30000);
+    // Ages ("4m") move on even when nothing happens: a render, not a fetch.
+    const ages = window.setInterval(() => document.hidden || tick(), 30000);
     return () => {
       document.removeEventListener("visibilitychange", seen);
       window.removeEventListener("wh:refresh", refresh);
       es?.close();
       window.clearTimeout(timer);
       window.clearTimeout(retry);
-      window.clearInterval(tick);
+      window.clearInterval(ages);
     };
-  }, []);
-  return <Version.Provider value={version}>{children}</Version.Provider>;
+  }, [listeners]);
+  return (
+    <Bus.Provider value={listeners}>
+      <Clock.Provider value={clock}>{children}</Clock.Provider>
+    </Bus.Provider>
+  );
 }
 
-export function useData<T>(path: string | null): { data: T | null; error: string | null; reload: () => void } {
-  const version = useContext(Version);
+/** The ages' clock. What shows an age ("4m") and skips renders (memo) reads it, to move on with it. */
+export const useClock = () => useContext(Clock);
+
+/** Called with each burst of changes the hub's events describe. */
+export function useChanges(on: (c: Change) => void) {
+  const listeners = useContext(Bus);
+  const latest = useRef(on);
+  latest.current = on;
+  useEffect(() => {
+    const f: Listener = (c) => latest.current(c);
+    listeners.add(f);
+    return () => {
+      listeners.delete(f);
+    };
+  }, [listeners]);
+}
+
+/**
+ * A read of the hub's API that follows its events: it fetches again when a
+ * change it follows comes (`on`: see `Deps` in follow.ts), and with
+ * `every`, that often while the app is seen. An answer the same as the
+ * last is kept as it was; one that differs keeps the parts that didn't
+ * (`share`), so only what changed renders again. `gap`: the least time
+ * between two fetches for events (a second when not given). `paged`: a
+ * docket's page, which after its first read asks only for the entries past
+ * the last it holds (`?after=`, see `foldPage`); a reconnect or a pull to
+ * refresh reads it whole again.
+ */
+export function useData<T>(path: string | null, on: Deps = "any", opts: { every?: number; gap?: number; paged?: boolean } = {}): { data: T | null; error: string | null; reload: () => void } {
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [nonce, setNonce] = useState(0);
   // One fetch at a time; what changes meanwhile is fetched once after it.
-  // An answer the same as the last isn't re-rendered, except on the clock's
-  // tick, when ages move on.
-  // A fetch that's in flight when the version moves still lands, and the one
-  // asked for meanwhile runs after it, as the newest ask (`f.run`): neither
+  // A fetch that's in flight when another is asked for still lands, and
+  // the one asked for runs after it, as the newest ask (`f.run`): neither
   // is dropped because the effect re-ran.
-  const flight = useRef<{ busy: boolean; again: boolean; text: string | null; path: string | null; run: (() => void) | null; mounted: boolean }>({ busy: false, again: false, text: null, path: null, run: null, mounted: true });
-  const ticked = useRef(0);
+  const flight = useRef<{ busy: boolean; again: boolean; text: string | null; data: T | null; path: string | null; run: (() => void) | null; mounted: boolean; started: number; whole: boolean }>({
+    whole: true,
+    busy: false,
+    again: false,
+    text: null,
+    data: null,
+    path: null,
+    run: null,
+    mounted: true,
+    started: -Infinity,
+  });
+  const deps = useRef(on);
+  deps.current = on;
+  const paged = !!opts.paged;
   useEffect(() => {
     const f = flight.current;
     f.mounted = true;
@@ -91,21 +161,34 @@ export function useData<T>(path: string | null): { data: T | null; error: string
     if (f.path !== path) {
       f.path = path;
       f.text = null;
+      f.data = null;
+      f.started = -Infinity;
     }
-    const tick = version.tick !== ticked.current;
-    ticked.current = version.tick;
     const run = () => {
       f.busy = true;
       f.again = false;
-      getText(path)
+      f.started = performance.now();
+      // A page held asks only for what's past it, unless it's to be read whole.
+      const asked = paged && !f.whole && f.data ? lastSeq(f.data as unknown as Paged) : null;
+      f.whole = false;
+      const url = asked === null ? path : `${path}${path.includes("?") ? "&" : "?"}after=${asked}`;
+      getText(url)
         .then((text) => {
-          if (f.mounted && f.path === path && (tick || text !== f.text)) {
-            f.text = text;
-            setData(JSON.parse(text) as T);
+          // The same answer to the same ask: nothing to do.
+          const said = `${url}\n${text}`;
+          if (f.mounted && f.path === path && said !== f.text) {
+            f.text = said;
+            const got = JSON.parse(text) as T;
+            f.data = paged ? (foldPage(f.data as unknown as Paged | null, got as unknown as Paged, asked) as unknown as T) : share(f.data, got);
+            setData(f.data);
           }
           if (f.mounted && f.path === path) setError(null);
         })
-        .catch((e: Error) => f.mounted && f.path === path && setError(e.message))
+        .catch((e: Error) => {
+          // After a failure, the next read is whole.
+          f.whole = true;
+          if (f.mounted && f.path === path) setError(e.message);
+        })
         .finally(() => {
           f.busy = false;
           if (f.mounted && f.again) f.run?.();
@@ -114,8 +197,41 @@ export function useData<T>(path: string | null): { data: T | null; error: string
     f.run = run;
     if (f.busy) f.again = true;
     else run();
-  }, [path, version, nonce]);
+  }, [path, nonce]);
   const reload = useCallback(() => setNonce((n) => n + 1), []);
+  // The changes it follows. A fetch begun after the last of them came has
+  // them already; one begun less than `gap` ago waits out the rest of it,
+  // so a busy hub's reads come at most that often (yours, `reload`, don't wait).
+  const gap = opts.gap ?? GAP;
+  const later = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(later.current), []);
+  useChanges((c) => {
+    if (!path || !affects(deps.current, c)) return;
+    const f = flight.current;
+    // Reconnected, or asked to: read it whole, so a page always recovers.
+    if (c.all || c.refresh) f.whole = true;
+    if (c.refresh) return reload();
+    if (f.started >= c.at || later.current !== undefined) return;
+    const wait = f.started + gap - performance.now();
+    if (wait <= 0) return reload();
+    later.current = window.setTimeout(() => {
+      later.current = undefined;
+      reload();
+    }, wait);
+  });
+  // On its own, while it's seen: every so often, and when it's back after longer than that.
+  const every = opts.every;
+  useEffect(() => {
+    if (!path || !every) return;
+    const due = () => !document.hidden && performance.now() - flight.current.started >= every;
+    const t = window.setInterval(() => due() && reload(), Math.min(every, 5000));
+    const back = () => due() && reload();
+    document.addEventListener("visibilitychange", back);
+    return () => {
+      window.clearInterval(t);
+      document.removeEventListener("visibilitychange", back);
+    };
+  }, [path, every, reload]);
   return { data, error, reload };
 }
 
