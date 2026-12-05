@@ -37,13 +37,61 @@ struct InboxItem: Identifiable, Hashable {
     func hash(into h: inout Hasher) { h.combine(id) }
 }
 
+/// Reads that may overlap, in the order they started: one lands only if no
+/// read that started after it has landed already.
+struct Overtaking {
+    private var started = 0
+    private var landed = 0
+
+    /// A read starts: its number.
+    mutating func begin() -> Int {
+        started += 1
+        return started
+    }
+
+    /// Read `n` finished: whether it may land (none newer has).
+    mutating func land(_ n: Int) -> Bool {
+        guard n > landed else { return false }
+        landed = n
+        return true
+    }
+}
+
+/// A docket's change counter (`Store.changes(of:)`): one object each, so a
+/// change to one docket wakes only the views that show it.
+@Observable @MainActor
+final class Tick {
+    var n = 0
+}
+
 /// The app's one view of the hub: its state, kept live, and what you do to it.
 @Observable @MainActor
 final class Store {
     static let shared = Store()
 
     let hub = HubClient()
+    /// The whole of /api/state. A view that reads it draws again whenever
+    /// anything in it changes: a docket's page reads the pieces below, and
+    /// `docket(_:)`, which change only when they do.
     private(set) var state: HubState?
+    /// There's a state (the hub has answered once).
+    private(set) var hasState = false
+    /// `state`, read without following it (`docket(_:)` follows the docket's
+    /// own `Tick` instead).
+    @ObservationIgnored private var current: HubState?
+    /// Pieces of the state, each set only when it changes.
+    private(set) var messages: [Msg] = []
+    private(set) var owner = "you"
+    private(set) var tasks: [BuildTask] = []
+    private(set) var prs: [ReviewPr] = []
+    private(set) var reviewOn = false
+    private(set) var reviewPaused = false
+    /// How Review posts: "auto", or "ask".
+    private(set) var reviewPost: String?
+    private(set) var spawnRuntime = "Rex"
+    private(set) var buildRepos: [String] = []
+    /// This hub's member handle in its workspace, if it's in one.
+    private(set) var me: String?
     private(set) var error: String?
     /// Following the hub's events right now; and whether it ever has.
     private(set) var live = false {
@@ -51,8 +99,17 @@ final class Store {
     }
 
     private(set) var wasLive = false
-    /// Bumps on every change the hub reports, so open dockets reload.
-    private(set) var version = 0
+    /// What needs you, worked out once for each state (the sidebar, the
+    /// menu bar and the Dock read them often).
+    private(set) var inbox: [InboxItem] = []
+    private(set) var concerns: [Concern] = []
+    private(set) var urgent = 0
+    /// Bumps when a refresh is asked for (⌘R, after a write, another hub):
+    /// what reloads on its own clock (Recap) reloads now.
+    private(set) var refreshes = 0
+    /// Bumps when memory may have changed: a `memory` event, a refresh, or
+    /// following the hub again. Memory views reload on it.
+    private(set) var memoryChanges = 0
     private(set) var toasts: [Toast] = []
     /// Starting the hub (`wh up`) from the app.
     private(set) var startingHub = false
@@ -61,16 +118,42 @@ final class Store {
     private var refreshing = false
     private var again = false
     private var scheduled = false
+    /// The last /api/state, as it came, and its ETag: an answer the same
+    /// as the last is no change, and costs nothing more.
+    @ObservationIgnored private var stateBytes: Data?
+    @ObservationIgnored private var stateTag: String?
+    @ObservationIgnored private var stateMemo: JSONMemo = [:]
+    @ObservationIgnored private var order = Overtaking()
+    /// The dockets events named since the last refresh, and whether one
+    /// came that names none we can place (each open page reloads then).
+    @ObservationIgnored private var named: Set<String> = []
+    @ObservationIgnored private var everyone = false
+    /// Bumps when anything may have changed unseen (following the hub
+    /// again, a refresh, an event we can't place): an open page reads itself
+    /// whole then, not only the entries past its last.
+    @ObservationIgnored private(set) var epoch = 0
+    /// Each docket's change counter, made as a view first asks for it.
+    @ObservationIgnored private var ticks: [String: Tick] = [:]
 
     var dockets: [Docket] { state?.dockets ?? [] }
-    func docket(_ id: String?) -> Docket? { id.flatMap { state?.byId[$0] } }
+
+    /// One docket, as /api/state has it. A view that reads it draws again
+    /// when that docket changes, not when another does.
+    func docket(_ id: String?) -> Docket? {
+        guard let id else { return nil }
+        _ = tick(id).n
+        return current?.byId[id]
+    }
+
+    func task(for docket: String) -> BuildTask? { tasks.first { $0.docket == docket } }
+    func pr(for docket: String) -> ReviewPr? { prs.first { $0.docket == docket } }
 
     // ---- following the hub ----
 
     func start() {
         guard !started else { return }
         started = true
-        Task { await refresh() }
+        Task { await runRefresh(now: true) }
         Task { await follow() }
         // Times and anything missed: every 30 seconds, as the web app does.
         Task {
@@ -113,6 +196,7 @@ final class Store {
                         live = true
                         wait = 1
                         if ev["type"].str == "notify" { Notifier.shared.post(ev) }
+                        heard(ev)
                         bump()
                     }
                 } catch {}
@@ -124,6 +208,85 @@ final class Store {
             wait = min(wait * 2, 10)
         }
     }
+
+    /// What an event from the hub can change, for what's open to reload.
+    enum Reach: Equatable {
+        /// These dockets' pages (none: only what /api/state has).
+        case dockets(Set<String>)
+        /// Memory, and what /api/state has.
+        case memory
+        /// Anything: every open page, and memory.
+        case everything
+    }
+
+    /// What an event concerns (src/hub.rs and friends send them): the
+    /// dockets it names; every one for an event we can't place. The refresh
+    /// after it also reloads any docket whose line in /api/state changed
+    /// (how a `live` event that names none finds its dockets).
+    nonisolated static func reach(_ ev: JSON) -> Reach {
+        let docket = ev["docket"].text
+        switch ev["type"].str {
+        case "docket", "turn", "needs", "build":
+            return docket.map { .dockets([$0]) } ?? .everything
+        case "review":
+            // One without a docket changes only the Reviews list, in /api/state.
+            return .dockets(docket.map { [$0] } ?? [])
+        case "live":
+            // Some agent's state: the dockets it names, else the state's diff.
+            return .dockets(Set(ev["dockets"].array.compactMap(\.text)))
+        case "message", "notify":
+            // Messages are in /api/state; a docket page shows them from there.
+            return .dockets([])
+        case "memory":
+            return .memory
+        default:
+            // Connected again ("open", the hub's hello), a team's change, or
+            // one we can't read: anything may have changed meanwhile.
+            return .everything
+        }
+    }
+
+    /// Whether any of `ids` is a repo's memory docket (src/memory.rs opens
+    /// "Memory: <repo>", protocol none), as the web app tells (Memory.tsx).
+    nonisolated static func touchesMemory(_ ids: Set<String>, _ state: HubState?) -> Bool {
+        ids.contains { id in
+            guard let d = state?.byId[id] else { return false }
+            return d.proto == "none" && d.title.hasPrefix("Memory: ")
+        }
+    }
+
+    func heard(_ ev: JSON) {
+        if ["needs", "notify"].contains(ev["type"].str) { hurry = true }
+        switch Self.reach(ev) {
+        case let .dockets(ids):
+            named.formUnion(ids)
+        case .memory: memoryChanges += 1
+        case .everything:
+            everyone = true
+            epoch += 1
+            memoryChanges += 1
+        }
+    }
+
+    /// A docket's change counter: a view that shows the docket reads it
+    /// (`.task(id:)`) to reload when the docket changes, and only then.
+    func changes(of docket: String) -> Int {
+        tick(docket).n
+    }
+
+    private func tick(_ id: String) -> Tick {
+        if let t = ticks[id] { return t }
+        let t = Tick()
+        ticks[id] = t
+        return t
+    }
+
+    /// While the hub is busy (agents at work: an event every moment), a
+    /// refresh starts at most this often; each one redraws the lists.
+    static let busyGap: Duration = .milliseconds(500)
+    @ObservationIgnored private var lastRefresh = ContinuousClock.now - .seconds(60)
+    /// An agent asks you something: refresh without waiting out the gap.
+    @ObservationIgnored private var hurry = false
 
     /// Something changed: refresh soon, once for a burst of changes.
     func bump() {
@@ -140,37 +303,123 @@ final class Store {
         }
     }
 
-    private func runRefresh() async {
+    /// `now`: you asked for it (⌘R, a write): no waiting out the gap.
+    private func runRefresh(now: Bool = false) async {
         if refreshing {
             again = true
             return
         }
         refreshing = true
+        var first = now
         repeat {
             again = false
-            await refresh()
-            version += 1
+            let since = ContinuousClock.now - lastRefresh
+            if !first, !hurry, since < Self.busyGap {
+                try? await Task.sleep(for: Self.busyGap - since)
+            }
+            first = false
+            hurry = false
+            lastRefresh = .now
+            // What the events since the last refresh named, taken now: those
+            // that come while it runs are the next one's.
+            let names = named, all = everyone
+            named = []
+            everyone = false
+            // (The dockets whose line changed it bumps itself.)
+            let changed = await refresh()
+            // A repo's memory is kept on a docket of its own: its events are
+            // memory's. (Told after the refresh, so a new one is known.)
+            if !all, Self.touchesMemory(names.union(changed), current) { memoryChanges += 1 }
+            if all {
+                for t in ticks.values { t.n += 1 }
+            } else {
+                for id in names.subtracting(changed) { ticks[id]?.n += 1 }
+            }
         } while again
         refreshing = false
     }
 
-    func refresh() async {
+    /// Read /api/state again. Off the main thread: the read, the parse, and
+    /// the comparison with the last (an answer the same as the last stops
+    /// there). Dockets and the rest that didn't change keep their values, so
+    /// a list row of one that didn't change compares equal at once and isn't
+    /// drawn again. The dockets that changed (or came, or went).
+    @discardableResult
+    func refresh() async -> Set<String> {
+        // Refreshes can overlap (at launch, a notification's answer, the
+        // clock's): one that started before the last applied doesn't land
+        // after it, so the state never goes back.
+        let mine = order.begin()
         do {
-            let next = HubState(try await hub.get("/api/state"))
+            let got = try await hub.fetch("/api/state", etag: stateTag)
+            guard case let .new(bytes, tag) = got, bytes != stateBytes else {
+                // The same as before: the hub answers again, whatever failed before.
+                guard order.land(mine) else { return [] }
+                error = nil
+                Badge.update(urgent)
+                if let state { Notifier.shared.reconcile(state) }
+                return []
+            }
+            let before = state, memo = stateMemo
+            let (next, changed, nextMemo) = try await Task.detached(priority: .userInitiated) {
+                try HubState.read(bytes, over: before, memo: memo)
+            }.value
+            guard order.land(mine) else { return [] }
+            stateMemo = nextMemo
+            stateBytes = bytes
+            stateTag = tag
             Docket.me = next.team?.you
-            if next != state { state = next }
+            current = next
+            state = next
+            hasState = true
+            publish(next)
+            for id in changed { ticks[id]?.n += 1 }
             error = nil
+            let items = Self.inbox(next)
+            if items != inbox { inbox = items }
+            let worries = Self.concerns(next, inbox: items)
+            if worries != concerns { concerns = worries }
+            let n = Self.urgent(next)
+            if n != urgent { urgent = n }
             Notifier.shared.reconcile(next)
-            Badge.update(urgent)
+            Badge.update(n)
+            return changed
         } catch {
-            self.error = Self.words(error)
+            // A failure that a later answer already overtook says nothing.
+            guard order.land(mine) else { return [] }
+            if !(error is CancellationError) { self.error = Self.words(error) }
             Badge.update(0)
+            return []
         }
     }
 
-    /// Refresh now, and tell open dockets to reload.
+    /// Set each piece of the state a docket's page reads, if it changed.
+    private func publish(_ s: HubState) {
+        if s.messages != messages { messages = s.messages }
+        if s.owner != owner { owner = s.owner }
+        let t = s.tasks
+        if t != tasks { tasks = t }
+        let p = s.prs
+        if p != prs { prs = p }
+        let on = s.review?.enabled == true
+        if on != reviewOn { reviewOn = on }
+        let paused = s.review?.paused == true
+        if paused != reviewPaused { reviewPaused = paused }
+        let post = s.review?.j["post"].str
+        if post != reviewPost { reviewPost = post }
+        if s.spawnRuntime != spawnRuntime { spawnRuntime = s.spawnRuntime }
+        let r = s.build?.repos ?? []
+        if r != buildRepos { buildRepos = r }
+        if s.team?.you != me { me = s.team?.you }
+    }
+
+    /// Refresh now, and tell open dockets (and Recap, and Memory) to reload.
     func reload() {
-        Task { await runRefresh() }
+        everyone = true
+        epoch += 1
+        refreshes += 1
+        memoryChanges += 1
+        Task { await runRefresh(now: true) }
     }
 
     static func words(_ e: Error) -> String {
@@ -183,7 +432,9 @@ final class Store {
     }
 
     /// The hub isn't answering at all (as opposed to answering with an error).
-    var hubDown: Bool { state == nil && error == "The hub isn't running" }
+    /// (It reads `hasState`, not `state`: the window around everything
+    /// reads it, and needn't draw again for each change in the state.)
+    var hubDown: Bool { !hasState && error == "The hub isn't running" }
 
     /// Start the hub at login and now: `wh up`, as in a terminal.
     func startHub() {
@@ -207,8 +458,6 @@ final class Store {
     }
 
     // ---- what needs you ----
-
-    var inbox: [InboxItem] { Self.inbox(state) }
 
     nonisolated static func inbox(_ state: HubState?) -> [InboxItem] {
         guard let state else { return [] }
@@ -246,8 +495,7 @@ final class Store {
         return items.sorted { a, b in a.kind.rawValue != b.kind.rawValue ? a.kind.rawValue < b.kind.rawValue : (a.at ?? "") > (b.at ?? "") }
     }
 
-    /// What needs a look beyond your asks: the Inbox's Attention.
-    var concerns: [Concern] { Self.concerns(state, inbox: inbox) }
+    // `concerns`: what needs a look beyond your asks, the Inbox's Attention.
 
     /// The hub's attention list, less what's already an ask: a Review's or
     /// a Build's stop shows in the Inbox as its ask (a review to post, a
@@ -267,7 +515,7 @@ final class Store {
     }
 
     /// What needs you now: the Dock badge and the menu bar's count.
-    var urgent: Int {
+    nonisolated static func urgent(_ state: HubState?) -> Int {
         guard let s = state else { return 0 }
         return s.dockets.reduce(0) { n, d in n + d.lives.filter { $0.live.state == .blocked || $0.live.state == .error }.count } + s.messages.count + s.prs.filter { $0.attention != nil }.count + s.tasks.filter { $0.attention != nil }.count
     }
@@ -303,8 +551,10 @@ final class Store {
 
     // ---- dockets ----
 
-    func page(_ id: String) async throws -> DocketPage {
-        DocketPage(try await hub.get("/api/dockets/\(id)"))
+    /// A docket's page, read once (an open page reads through `PageLoader`).
+    nonisolated func page(_ id: String) async throws -> DocketPage {
+        let bytes = try await hub.data("/api/dockets/\(id)")
+        return try await Task.detached(priority: .userInitiated) { try DocketPage.read(bytes, over: nil) }.value
     }
 
     func setStatus(_ id: String, _ status: Status, undo: Status? = nil) {
@@ -650,6 +900,12 @@ func draftLine(_ p: ReviewPr) -> String? {
     guard let d = p.draft else { return nil }
     let ask = d.event == "APPROVE" ? "Approve" : d.event == "REQUEST_CHANGES" ? "Request changes" : d.event
     return [ask, "\(d.blocking) blocking, \(d.nonBlocking) non-blocking", d.mergeRisk.map { "merge risk \($0)" }].compactMap { $0 }.joined(separator: " · ")
+}
+
+/// Some of the app is on screen (not hidden, minimized or covered): what
+/// polls on a clock skips its turn when it isn't.
+@MainActor func onScreen() -> Bool {
+    NSApp?.occlusionState.contains(.visible) ?? true
 }
 
 /// The Dock icon's badge: what needs you.

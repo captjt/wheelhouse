@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// Talking to a docket's agents, as a conversation: what you asked, what
@@ -15,8 +16,16 @@ struct ChatView: View {
     @State private var only: String?
     /// Who the box sends to (a block); nil, the docket's lead.
     @State private var to: String?
+    /// The conversation, worked out once a page (not again for each key
+    /// you type in the box).
+    @State private var said = Said()
 
-    enum Item: Identifiable {
+    final class Said {
+        var page: JSON?
+        var lines: [(item: Item, block: String?)] = []
+    }
+
+    enum Item: Identifiable, Equatable {
         case you(Int, String, String, note: Bool, to: String?)
         /// `images`: false for words from outside (the Listener's), which load none.
         case agent(Int, String, String, app: String, who: String?, ask: [String]?, subject: String?, images: Bool = true)
@@ -35,6 +44,14 @@ struct ChatView: View {
     /// The conversation, each line with the agent it's by or to (nil: no
     /// one's in particular, such as your notes).
     private var lines: [(item: Item, block: String?)] {
+        if let p = said.page, p == page.j { return said.lines }
+        let out = conversation()
+        said.page = page.j
+        said.lines = out
+        return out
+    }
+
+    private func conversation() -> [(item: Item, block: String?)] {
         var out: [(item: Item, block: String?)] = []
         var session: [String: String] = [:]
         let named = d.crew.count > 1
@@ -106,7 +123,7 @@ struct ChatView: View {
             !items.contains { if case let .you(_, _, x, _, _) = $0 { return x.trimmingCharacters(in: .whitespacesAndNewlines) == t } else { return false } }
                 && !queued.contains { $0.body.trimmingCharacters(in: .whitespacesAndNewlines) == t }
         }
-        let asks = (store.state?.messages ?? []).filter { $0.docket == d.id }
+        let asks = store.messages.filter { $0.docket == d.id }
         // The agent the box sends to: the one picked, else the lead.
         let on = d.onAgents
         let target = d.member(block: to).flatMap { $0.on ? $0 : nil } ?? on.first
@@ -217,6 +234,32 @@ struct ChatView: View {
 
     @ViewBuilder
     private func bubble(_ it: Item) -> some View {
+        ChatBubble(it: it)
+    }
+
+    private func send(steer: Bool = false) {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        // The one picked, if it's still on; else the lead (no block).
+        let target = d.member(block: to).flatMap { $0.on ? $0 : nil }
+        let live = d.hasAgents ? (target ?? d.onAgents.first)?.live : d.live
+        guard !t.isEmpty, !busy, live != nil else { return }
+        busy = true
+        Task {
+            if await store.send(d.id, t, block: d.blockFor(target), steer: steer) {
+                text = ""
+                sent.append(t)
+            }
+            busy = false
+        }
+    }
+}
+
+/// One line of the conversation: its own view, so that one that didn't
+/// change isn't drawn again when the conversation is.
+private struct ChatBubble: View {
+    let it: ChatView.Item
+
+    var body: some View {
         switch it {
         case let .you(_, at, text, note, to):
             VStack(alignment: .trailing, spacing: 4) {
@@ -232,7 +275,11 @@ struct ChatView: View {
                     Text(who ?? appName(app)).font(.system(size: 12.5, weight: .semibold))
                     if let who, who != appName(app) { Text(appName(app)).foregroundStyle(K.muted) }
                     if ask != nil { Text("asked you\(subject.map { " · \($0)" } ?? "")").foregroundStyle(K.muted) }
-                    Text(agoLong(at)).foregroundStyle(K.faint).help(stamp(at))
+                    // Its age moves on its own clock: the bubble isn't drawn again for it.
+                    TimelineView(.periodic(from: .now, by: 30)) { _ in
+                        Text(agoLong(at)).foregroundStyle(K.faint)
+                    }
+                    .help(stamp(at))
                 }
                 .font(.system(size: 12.5))
                 Clamp(limit: 520) {
@@ -265,22 +312,6 @@ struct ChatView: View {
                 Text(text).font(.system(size: 11.5)).foregroundStyle(K.muted).fixedSize()
                 Rectangle().fill(K.line).frame(height: 1)
             }
-        }
-    }
-
-    private func send(steer: Bool = false) {
-        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        // The one picked, if it's still on; else the lead (no block).
-        let target = d.member(block: to).flatMap { $0.on ? $0 : nil }
-        let live = d.hasAgents ? (target ?? d.onAgents.first)?.live : d.live
-        guard !t.isEmpty, !busy, live != nil else { return }
-        busy = true
-        Task {
-            if await store.send(d.id, t, block: d.blockFor(target), steer: steer) {
-                text = ""
-                sent.append(t)
-            }
-            busy = false
         }
     }
 }
@@ -433,18 +464,65 @@ struct NowLine: View {
     }
 }
 
-/// Three dots, breathing: an agent at work. Drawn from the clock, not an
-/// animation, so they stay put when the conversation moves.
+/// Three dots, breathing: an agent at work. Core Animation runs them (see
+/// `Pulse`): nothing in SwiftUI re-runs frame by frame, and they stay put
+/// when the conversation moves.
 struct Dots: View {
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1 / 24)) { ctx in
-            let t = ctx.date.timeIntervalSinceReferenceDate
-            HStack(spacing: 3) {
-                ForEach(0 ..< 3) { i in
-                    Circle().fill(K.working).frame(width: 5, height: 5)
-                        .opacity(0.25 + 0.75 * (0.5 + 0.5 * sin(t * 4.5 - Double(i) * 0.9)))
-                }
-            }
+        DotsLayers().frame(width: DotsView.width, height: DotsView.side)
+    }
+}
+
+private struct DotsLayers: NSViewRepresentable {
+    func makeNSView(context: Context) -> DotsView { DotsView() }
+    func updateNSView(_ v: DotsView, context: Context) {}
+}
+
+final class DotsView: LayerView {
+    static let side: CGFloat = 5
+    static let gap: CGFloat = 3
+    static var width: CGFloat { side * 3 + gap * 2 }
+    /// The breath: opacity 0.25 + 0.75 × (½ + ½ sin(4.5 t − 0.9 i)) for dot i.
+    static let period = 2 * Double.pi / 4.5
+
+    private let dots = (0 ..< 3).map { _ in CALayer() }
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        for d in dots { layer?.addSublayer(d) }
+        recolor()
+    }
+
+    override func place() {
+        for (i, d) in dots.enumerated() {
+            d.frame = CGRect(x: CGFloat(i) * (Self.side + Self.gap), y: (bounds.height - Self.side) / 2, width: Self.side, height: Self.side)
+            d.cornerRadius = Self.side / 2
+        }
+    }
+
+    override func recolor() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let c = resolved(NSColor(K.working))
+        for d in dots { d.backgroundColor = c }
+        CATransaction.commit()
+    }
+
+    override func animate() {
+        // The sine, sampled finely enough that it reads as the curve.
+        let n = 24
+        let values = (0 ... n).map { k in 0.25 + 0.75 * (0.5 + 0.5 * sin(2 * Double.pi * Double(k) / Double(n))) }
+        for (i, d) in dots.enumerated() {
+            let a = CAKeyframeAnimation(keyPath: "opacity")
+            a.values = values
+            a.calculationMode = .linear
+            a.duration = Self.period
+            a.repeatCount = .infinity
+            // Each a little behind the one before it (0.9 rad at 4.5 rad/s).
+            a.timeOffset = Self.phase(Self.period, lag: 0.2 * Double(i))
+            a.isRemovedOnCompletion = false
+            d.opacity = 0.6
+            d.add(a, forKey: "breathe")
         }
     }
 }

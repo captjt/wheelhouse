@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 // The hub's answers, as the app reads them (see src/server.rs and
 // web/src/api.ts). Each type wraps its JSON and reads fields on demand, so a
@@ -547,6 +548,51 @@ struct HubState: Hashable {
     static func == (a: HubState, b: HubState) -> Bool { a.j == b.j }
     func hash(into h: inout Hasher) { h.combine(j) }
 
+    /// /api/state's bytes, read over the state before: what didn't change
+    /// (a docket, the Review list) keeps its value from before, so views
+    /// given it compare it equal at once and don't draw it again; and with
+    /// the last answer's `memo`, it isn't even parsed again. With the
+    /// dockets that changed, came or went, and the memo for the next read.
+    /// Off the main thread.
+    nonisolated static func read(_ bytes: Data, over before: HubState?, memo: JSONMemo = [:]) throws -> (state: HubState, changed: Set<String>, memo: JSONMemo) {
+        if let (j, next, fresh) = try JSON.parse(bytes, memo: memo, lists: ["dockets"]) {
+            var changed = Set(fresh.compactMap { $0["id"].str })
+            let now = Set(j["dockets"].array.compactMap { $0["id"].str })
+            for d in before?.dockets ?? [] where !now.contains(d.id) { changed.insert(d.id) }
+            return (HubState(j), changed, next)
+        }
+        let (state, changed) = try merged(bytes, over: before)
+        return (state, changed, [:])
+    }
+
+    /// The same, parsing it all: for an answer `JSON.parse(_:memo:lists:)`
+    /// can't split.
+    nonisolated static func merged(_ bytes: Data, over before: HubState?) throws -> (state: HubState, changed: Set<String>) {
+        let j = try JSON.parse(bytes)
+        guard case var .object(o) = j else { return (HubState(j), Set((before?.dockets ?? []).map(\.id))) }
+        let old = before?.j.object ?? [:]
+        for (k, v) in o where k != "dockets" {
+            if let w = old[k], w == v { o[k] = w }
+        }
+        var was: [String: JSON] = [:]
+        for d in before?.dockets ?? [] { was[d.id] = d.j }
+        var changed = Set<String>()
+        var seen = Set<String>()
+        let list = (o["dockets"] ?? .null).array.map { d -> JSON in
+            let id = d["id"].str ?? ""
+            seen.insert(id)
+            if let w = was[id], w == d { return w }
+            changed.insert(id)
+            return d
+        }
+        for id in was.keys where !seen.contains(id) { changed.insert(id) }
+        if o["dockets"] != nil {
+            let now = JSON.array(list)
+            o["dockets"] = old["dockets"].flatMap { $0 == now ? $0 : nil } ?? now
+        }
+        return (HubState(.object(o)), changed)
+    }
+
     var owner: String { j["owner"].str ?? "you" }
     var hooks: Bool { j["hooks"].bool }
     var linear: Bool { j["linear"].bool }
@@ -649,14 +695,99 @@ struct DocketPage: Hashable {
     let j: JSON
     let docket: Docket
     let entries: [Entry]
+    /// Its images, newest first (`DocketImage.all`), and the digests its
+    /// entries carry (`DocketImage.carried`): worked out once a page.
+    let images: [DocketImage]
+    let carried: Set<String>
     init(_ j: JSON) {
         self.j = j
         docket = Docket(j: j["docket"])
         entries = j["entries"].array.map(Entry.init)
+        images = DocketImage.all(entries)
+        carried = DocketImage.carried(entries)
     }
 
     static func == (a: DocketPage, b: DocketPage) -> Bool { a.j == b.j }
     func hash(into h: inout Hasher) { h.combine(j) }
+
+    /// A page's bytes, read over the page before: entries that didn't
+    /// change keep their values from before, so their rows compare equal at
+    /// once and aren't drawn again; and with the last answer's `memo`, they
+    /// aren't even parsed again. With the memo for the next read. Off the
+    /// main thread.
+    nonisolated static func read(_ bytes: Data, over before: DocketPage?, memo: JSONMemo) throws -> (page: DocketPage, memo: JSONMemo) {
+        if let (j, next, _) = try JSON.parse(bytes, memo: memo, lists: ["entries"]) {
+            return (DocketPage(j), next)
+        }
+        return (try read(bytes, over: before), [:])
+    }
+
+    /// An answer to `?after=asked` (nil: asked for the whole page), read
+    /// over the page held. The hub sends only the entries past `after` then
+    /// (entries never change once on the record): they go on the end of the
+    /// page held, when it ends where it was asked from. Nil when that can't
+    /// be: read the page whole. A hub that doesn't know `after` sends the
+    /// whole page, which replaces the one held.
+    nonisolated static func read(_ bytes: Data, asked: Int?, over held: DocketPage?, memo: JSONMemo) throws -> (page: DocketPage, memo: JSONMemo)? {
+        guard asked != nil else { return try read(bytes, over: held, memo: memo) }
+        let (j, next): (JSON, JSONMemo)
+        if let (v, m, _) = try JSON.parse(bytes, memo: memo, lists: ["entries"]) {
+            (j, next) = (v, m)
+        } else {
+            (j, next) = (try JSON.parse(bytes), [:])
+        }
+        // The whole page (no `after`): it's this answer's memo now.
+        guard j["after"].exists else { return (DocketPage(j), next) }
+        guard let merged = merged(j, asked: asked, over: held) else { return nil }
+        // Some entries: the memo of the last whole page stays.
+        return (DocketPage(merged), memo)
+    }
+
+    /// The rules for an answer to `?after=asked` over the page held: the
+    /// answer itself when it's the whole page (no `after`); the page held
+    /// with the new entries on its end when the answer's `after` is what was
+    /// asked, the page held ends there, and the docket's head isn't behind
+    /// it; else nil (read it whole).
+    nonisolated static func merged(_ j: JSON, asked: Int?, over held: DocketPage?) -> JSON? {
+        guard case var .object(o) = j else { return nil }
+        guard j["after"].exists else { return j }
+        o["after"] = nil
+        guard let asked else { return .object(o) }
+        guard j["after"].int == asked, let held, held.entries.last?.seq == asked else { return nil }
+        if let head = j["head"].int, head < asked { return nil }
+        let new = j["entries"].array.filter { ($0["seq"].int ?? 0) > asked }
+        let seqs = new.compactMap { $0["seq"].int }
+        // In order, each past the one before (as the record is): else read it whole.
+        guard seqs.count == new.count, zip(seqs, seqs.dropFirst()).allSatisfy({ $0 < $1 }) else { return nil }
+        let was = held.j["entries"]
+        o["entries"] = new.isEmpty ? was : .array(was.array + new)
+        // What didn't change keeps its value from before.
+        if let old = held.j.object {
+            for (k, v) in o where k != "entries" {
+                if let w = old[k], w == v { o[k] = w }
+            }
+        }
+        return .object(o)
+    }
+
+    /// The same, parsing it all.
+    nonisolated static func read(_ bytes: Data, over before: DocketPage?) throws -> DocketPage {
+        let j = try JSON.parse(bytes)
+        guard case var .object(o) = j, let old = before?.j.object else { return DocketPage(j) }
+        for (k, v) in o where k != "entries" {
+            if let w = old[k], w == v { o[k] = w }
+        }
+        if let now = o["entries"] {
+            var was: [Int: JSON] = [:]
+            for e in before?.entries ?? [] { was[e.seq] = e.j }
+            let list = JSON.array(now.array.map { e in
+                if let s = e["seq"].int, let w = was[s], w == e { return w }
+                return e
+            })
+            o["entries"] = old["entries"].flatMap { $0 == list ? $0 : nil } ?? list
+        }
+        return DocketPage(.object(o))
+    }
 
     var verify: Verify { Verify(j: j["verify"]) }
     /// What its done rests on: its checks, the checker's verdicts, its hold.
@@ -829,9 +960,19 @@ private let isoFrac: ISO8601DateFormatter = {
 
 private let isoPlain = ISO8601DateFormatter()
 
+/// Times read and written before: the same few hundred come again on each
+/// draw of a long docket, and reading one (or writing a stamp) is slow.
+private let seen = OSAllocatedUnfairLock(initialState: (dates: [String: Date](), stamps: [String: String]()))
+
 func date(_ iso: String?) -> Date? {
     guard let iso, !iso.isEmpty else { return nil }
-    return isoFrac.date(from: iso) ?? isoPlain.date(from: iso)
+    if let d = seen.withLock({ $0.dates[iso] }) { return d }
+    guard let d = isoFrac.date(from: iso) ?? isoPlain.date(from: iso) else { return nil }
+    seen.withLock {
+        if $0.dates.count > 20000 { $0.dates.removeAll() }
+        $0.dates[iso] = d
+    }
+    return d
 }
 
 /// How long ago, in the list's few characters: now, 5m, 3h, 2d, Mar 4.
@@ -856,7 +997,15 @@ func agoLong(_ iso: String?) -> String {
 /// A timestamp: Mar 4, 14:05.
 func stamp(_ iso: String?) -> String {
     guard let d = date(iso) else { return iso ?? "" }
-    return d.formatted(.dateTime.month(.abbreviated).day().hour(.twoDigits(amPM: .omitted)).minute())
+    // In the time zone it's written in: a new zone writes it anew.
+    let key = TimeZone.current.identifier + " " + (iso ?? "")
+    if let s = seen.withLock({ $0.stamps[key] }) { return s }
+    let s = d.formatted(.dateTime.month(.abbreviated).day().hour(.twoDigits(amPM: .omitted)).minute())
+    seen.withLock {
+        if $0.stamps.count > 20000 { $0.stamps.removeAll() }
+        $0.stamps[key] = s
+    }
+    return s
 }
 
 func shortPath(_ p: String?) -> String {

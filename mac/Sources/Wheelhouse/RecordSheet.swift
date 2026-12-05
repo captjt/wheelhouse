@@ -96,7 +96,7 @@ struct RecordSheet: View {
                         // A plain stack, not a lazy one: rows grow as they open,
                         // and a lazy stack re-placing them could loop (it hung).
                         VStack(spacing: 0) {
-                            ForEach(Array(shown)) { e in RecordRow(id: id, e: e, owner: store.state?.owner ?? "you", keyName: keyName(e.key)) }
+                            ForEach(Array(shown)) { e in RecordRow(id: id, e: e, owner: store.owner, keyName: keyName(e.key)) }
                         }
                         .background(K.elev, in: RoundedRectangle(cornerRadius: 10))
                         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(K.line))

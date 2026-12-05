@@ -35,6 +35,17 @@ final class HubClient: @unchecked Sendable {
         return URLSession(configuration: c)
     }()
 
+    /// Reads polled as things change (`fetch`): no cache of its own, so the
+    /// hub's 304 comes through as itself, and a big answer isn't kept twice.
+    private let fresh: URLSession = {
+        let c = URLSessionConfiguration.ephemeral
+        c.timeoutIntervalForRequest = 20
+        c.urlCache = nil
+        c.requestCachePolicy = .reloadIgnoringLocalCacheData
+        c.httpAdditionalHeaders = ["Accept": "application/json"]
+        return URLSession(configuration: c)
+    }()
+
     /// The event stream waits on the hub's keep-alives; it gets its own session.
     private let streaming: URLSession = {
         let c = URLSessionConfiguration.ephemeral
@@ -57,6 +68,26 @@ final class HubClient: @unchecked Sendable {
 
     func get(_ path: String, slow: Bool = false) async throws -> JSON {
         try JSON.parse(try await data(path, slow: slow))
+    }
+
+    /// What a read polled as things change found: the same as before (the
+    /// hub answered 304 to the last answer's ETag), or an answer.
+    enum Fetched: Sendable {
+        case same
+        case new(Data, tag: String?)
+    }
+
+    /// Read `path` again, sending the last answer's ETag: a hub that keeps
+    /// them answers 304 when nothing changed. One that doesn't answers in
+    /// full, and the caller compares the bytes with the last.
+    func fetch(_ path: String, etag: String?) async throws -> Fetched {
+        var req = URLRequest(url: url(path))
+        if let etag { req.setValue(etag, forHTTPHeaderField: "If-None-Match") }
+        let (data, res) = try await fresh.data(for: req)
+        let h = res as? HTTPURLResponse
+        if h?.statusCode == 304 { return .same }
+        try check(res, data)
+        return .new(data, tag: h?.value(forHTTPHeaderField: "ETag"))
     }
 
     @discardableResult
