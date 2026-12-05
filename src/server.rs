@@ -2116,6 +2116,10 @@ async fn verify_all(State(shared): State<Shared>) -> ApiResult {
         let mut reports = Vec::new();
         for id in ids {
             reports.push(shared.lock().verify_full(&id)?);
+            // The lock isn't fair: taken again at once, it's this loop's
+            // again before a hook waiting on it wakes. A moment between
+            // dockets lets what's waiting in.
+            std::thread::sleep(Duration::from_micros(500));
         }
         Ok::<_, anyhow::Error>(reports)
     })
