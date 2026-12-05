@@ -130,7 +130,9 @@ Nothing is fetched or spent until it's set up:
   never fetches anything itself.
 - `wh memory key` keeps an Anthropic API key in the Keychain for the pick
   (`WH_MEMORY_LLM=api`). `WH_MEMORY_LLM=claude` uses your own Claude Code
-  instead, which your plan pays for. `off` calls no model.
+  instead, which your plan pays for, but its start-up (about a second) puts
+  many picks past the deadline: on a working hub, 40 of 72 timed out and
+  fell back, after the prompt had waited. `off` calls no model.
 
 `wh doctor` says how memory is found now, and `wh up` carries the
 `WH_MEMORY_*` settings into the hub's LaunchAgent (never a key).

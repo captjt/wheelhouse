@@ -284,7 +284,7 @@ Then:
 4. Optional, memory by meaning: `wh memory model` fetches the embedding
    model (about 135 MB, checked against pinned hashes); without it,
    memories are found by keywords. `wh memory key` keeps an Anthropic key
-   for picking among them (or set `WH_MEMORY_LLM=claude`). Bring in what
+   for picking among them. Bring in what
    Claude Code already knows with `wh memory import
    ~/.claude/projects/<project>/memory --repo owner/name`.
 5. Optional, the phone: `wh web --publish` serves the app on your tailnet

@@ -128,7 +128,10 @@ wh memory key       # keep an Anthropic API key in the Keychain, for the pick
 ```
 
 Or set `WH_MEMORY_LLM=claude` to have your own Claude Code pick, paid for by
-your plan. `wh memory stats` says which of these the hub uses now.
+your plan. Claude Code takes about a second to start, so a pick through it
+often runs past the time limit: the prompt waits, then gets the closest few
+anyway. Prefer a key.
+`wh memory stats` says which of these the hub uses now.
 
 ## In the app
 
