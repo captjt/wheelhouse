@@ -2,7 +2,7 @@
 // which agent an entry was.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { agentLabel, agentOfEntry, agentsOn, appName, appOfName, entryBlock, liveAgents, startAppFor, startApps, type Docket, type DocketAgent, type Live } from "../src/api.ts";
+import { agentLabel, agentOfEntry, agentsOn, appName, appOfName, entryBlock, groupAgents, liveAgents, startAppFor, startApps, type Docket, type DocketAgent, type HubAgent, type Live } from "../src/api.ts";
 
 const live = (block: string, state: string): Live => ({ block, state, app: "claude-code", rex_session: "wheelhouse", pane: block });
 const agent = (block: string, o: Partial<DocketAgent> = {}): DocketAgent => ({
@@ -56,4 +56,30 @@ test("each agent Wheelhouse starts has its name, and a message's name gives its 
   assert.equal(startAppFor("antigravity"), "agy");
   assert.equal(startAppFor("rex"), "claude-code");
   assert.equal(startAppFor(undefined), "claude-code");
+});
+
+// The Agents view's groups: what needs you first, in a group and among dockets.
+test("agents group with what needs you first", () => {
+  const a = (block: string, state: string, docket: string | null, session = "s"): HubAgent => ({ ...live(block, state), docket, rex_session: session });
+  const agents = [
+    a("b1", "done", "D-9", "beta"),
+    a("b2", "working", "D-9", "beta"),
+    a("b3", "blocked", "D-2", "alpha"),
+    a("b4", "error", "D-5", "alpha"),
+    a("b5", "idle", "D-7", "beta"),
+    a("b6", "working", "D-8", "beta"),
+    a("b7", "done", null, "alpha"),
+  ];
+  const byDocket = groupAgents(agents, "docket");
+  // Needs you, then failed; then the docket with two agents; then newest first; none last by its number.
+  assert.deepEqual(
+    byDocket.map(([k]) => k),
+    ["D-2", "D-5", "D-9", "D-8", "D-7", "—"],
+  );
+  assert.deepEqual(byDocket.find(([k]) => k === "D-9")![1].map((x) => x.block), ["b2", "b1"], "working above finished");
+  const bySession = groupAgents(agents, "session");
+  assert.deepEqual(bySession.map(([k]) => k), ["alpha", "beta"]);
+  assert.deepEqual(bySession[0][1].map((x) => x.block), ["b3", "b4", "b7"]);
+  assert.deepEqual(bySession[1][1].map((x) => x.block), ["b2", "b6", "b1", "b5"], "same rank keeps the hub's order");
+  assert.deepEqual(groupAgents([], "docket"), []);
 });
