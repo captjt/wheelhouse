@@ -291,7 +291,7 @@ export function CheckOutput({ c, onClose }: { c: CheckRun; onClose: () => void }
  */
 export function RefusedDialog({ id, onClose }: { id: string; onClose: () => void }) {
   const hub = useHub();
-  const { data } = useData<DocketPage>(`/api/dockets/${id}`);
+  const { data } = useData<DocketPage>(`/api/dockets/${id}`, { docket: id });
   const [reason, setReason] = useState("");
   const [busy, setBusy] = useState<"run" | "close" | null>(null);
   const [err, setErr] = useState<string | null>(null);

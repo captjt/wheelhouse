@@ -1,8 +1,9 @@
-import { forwardRef, useEffect, useImperativeHandle, useRef, useState, type ReactNode } from "react";
+import { forwardRef, memo, useEffect, useImperativeHandle, useRef, useState, type ReactNode } from "react";
 import { Person, PersonDot } from "./Team";
 import { agentLabel, agentOfEntry, agentsOn, appName, entryBlock, liveAgents, mateOf, paneRuntime, runtimeOf, runtimeTitle, spawnRuntime, type CheckRun, type Docket, type DocketAgent, type DocketPage, type EntryView } from "./api";
 import { AppAvatar, HubAvatar, IconChevron, IconDown, IconDownload, IconShield, IconUp, LiveIcon, PersonAvatar, SessionIcon, StatusIcon, TitleText, liveWord, shortPath } from "./icons";
-import { ago, agoLong, go, lastList, stamp, useData, useHub } from "./live";
+import { ago, agoLong, go, lastList, stamp, useClock, useData, useHub } from "./live";
+import { liveKey } from "./follow";
 import { Kbd, Prose, Sheet, useKeys, useMenu, usePhone } from "./ui";
 import { nav } from "./mobile";
 import { IconBack, IconBuild, IconInfo } from "./icons";
@@ -44,7 +45,15 @@ export function DocketScreen({ id, embedded }: { id: string; embedded?: boolean 
   const pane = usePane();
   const toast = useToast();
   const [linking, setLinking] = useState<string | false>(false);
-  const { data, error, reload } = useData<DocketPage>(`/api/dockets/${id}`);
+  // Its own events, not every docket's; after the first read, only the entries past those it holds. A `live` event that doesn't say
+  // whose is followed through the hub's state instead: when the state's
+  // live view of this docket differs from the page's, the page is behind.
+  const { data, error, reload } = useData<DocketPage>(`/api/dockets/${id}`, { docket: id, live: false }, { paged: true });
+  const stateLive = liveKey(hub.byId.get(id));
+  const pageLive = liveKey(data?.docket);
+  useEffect(() => {
+    if (stateLive && pageLive && stateLive !== pageLive) reload();
+  }, [stateLive, pageLive, reload]);
   const menu = useMenu();
   const statusRef = useRef<HTMLButtonElement>(null);
   const titleRef = useRef<{ edit: () => void }>(null);
@@ -593,6 +602,8 @@ function AgentsProp({ d }: { d: Docket }) {
   );
 }
 
+const DIFF_EVERY = 15_000;
+
 /** The docket's code changes, counted: a click opens them (Changes.tsx). Only
  * on a docket whose code is on this Mac: a Build's or Review's worktree, or
  * the folder its agent works in. */
@@ -600,16 +611,29 @@ function ChangesProp({ d }: { d: Docket }) {
   const [v, setV] = useState<DiffView | null>(null);
   const [gone, setGone] = useState(false);
   const local = !d.shared_from;
+  // Read again as the docket moves on, but at most every 15 seconds: each
+  // read is a git diff on the hub, and a busy agent's docket moves often.
+  const last = useRef<{ id: string; at: number }>({ id: "", at: 0 });
+  // A read lands while this is the docket shown, even if it moved on meanwhile.
+  const shown = useRef<string | null>(d.id);
+  useEffect(() => {
+    shown.current = d.id;
+    return () => void (shown.current = null);
+  }, [d.id]);
   useEffect(() => {
     if (!local) return;
-    let on = true;
-    get<DiffView>(diffPath(d.id, { stat: true })).then(
-      (x) => on && (setV(x), setGone(false)),
-      () => on && setGone(true),
-    );
-    return () => {
-      on = false;
+    const id = d.id;
+    const read = () => {
+      last.current = { id, at: Date.now() };
+      get<DiffView>(diffPath(id, { stat: true })).then(
+        (x) => shown.current === id && (setV(x), setGone(false)),
+        () => shown.current === id && setGone(true),
+      );
     };
+    const wait = last.current.id === id ? last.current.at + DIFF_EVERY - Date.now() : 0;
+    if (wait <= 0) return void read();
+    const t = window.setTimeout(read, wait);
+    return () => window.clearTimeout(t);
   }, [d.id, d.updated_at, local]);
   if (!local || gone || !v) return null;
   const n = v.files.length;
@@ -646,7 +670,34 @@ function Prop({ label, children }: { label: string; children: ReactNode }) {
 
 // ---- the activity feed ----
 
-function Activity({ e, d, entries, owner, me, onOpen, onCheck }: { e: EntryView; d: Docket; entries: EntryView[]; owner: string; me?: string; onOpen: (e: EntryView) => void; onCheck: (c: CheckRun) => void }) {
+type ActivityProps = { e: EntryView; d: Docket; entries: EntryView[]; owner: string; me?: string; onOpen: (e: EntryView) => void; onCheck: (c: CheckRun) => void };
+
+/** What of a docket an entry's line reads: its id, and who its agents are (not their live state, which moves all the time). */
+const agentsKeys = new WeakMap<Docket, string>();
+function agentsKey(d: Docket): string {
+  let k = agentsKeys.get(d);
+  if (k === undefined) {
+    k = JSON.stringify([d.id, d.agent ?? null, (d.agents ?? []).map((a) => [a.block, a.app, a.role ?? null, a.pane ?? null, a.cwd ?? null])]);
+    agentsKeys.set(d, k);
+  }
+  return k;
+}
+
+/** An entry's line renders again only when something it shows changed: the
+ * entry, who the docket's agents are, or, for one that shows other entries
+ * (an image it carries, one it's compared with), the entries. Ages move on
+ * with the clock. */
+function sameActivity(a: ActivityProps, b: ActivityProps): boolean {
+  if (a.e !== b.e || a.owner !== b.owner || a.me !== b.me || a.onOpen !== b.onOpen || a.onCheck !== b.onCheck) return false;
+  if (a.d !== b.d && agentsKey(a.d) !== agentsKey(b.d)) return false;
+  const reads = b.e.kind === "artifact" || Array.isArray(b.e.data?.images);
+  return !reads || a.entries === b.entries;
+}
+
+const Activity = memo(ActivityLine, sameActivity);
+
+function ActivityLine({ e, d, entries, owner, me, onOpen, onCheck }: ActivityProps) {
+  useClock();
   // On a shared docket, whose it is: a teammate's (`sam`, `hub@sam`,
   // `codex@sam`) is named for them, never "You".
   const mate = mateOf(e.actor, d.id, me);

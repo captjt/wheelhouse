@@ -1,7 +1,7 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { agentLabel, agentOfEntry, appName, entryBlock, get, liveAgents, paneRuntime, post, runtimeOf, runtimeTitle, type Docket, type DocketAgent, type EntryView, type Live } from "./api";
 import { AppAvatar, IconDown, IconFile, IconSend, IconTerminal, LiveIcon, liveWord } from "./icons";
-import { agoLong, stamp, useHub } from "./live";
+import { agoLong, stamp, useClock, useHub } from "./live";
 import { MessageCard } from "./Messages";
 import { commentPlace } from "./diffview";
 import { AnswerButtons, usePane } from "./Pane";
@@ -84,6 +84,70 @@ function itemsOf(entries: EntryView[], dk: Docket): Item[] {
   }
   return out;
 }
+
+/** A long conversation shows its latest this many, past `CHAT_ALL`. */
+const CHAT_ALL = 200;
+const CHAT_LATEST = 150;
+
+/** Two of the conversation's items that show the same. Items are made again
+ * from the entries each render; what they show is what's compared. */
+function sameItem(a: { it: Item; onArtifact: (e: EntryView) => void }, b: { it: Item; onArtifact: (e: EntryView) => void }): boolean {
+  if (a.onArtifact !== b.onArtifact) return false;
+  const x = a.it as Record<string, unknown>;
+  const y = b.it as Record<string, unknown>;
+  const keys = Object.keys(y);
+  if (keys.length !== Object.keys(x).length) return false;
+  return keys.every((k) => x[k] === y[k] || (Array.isArray(y[k]) && Array.isArray(x[k]) && JSON.stringify(x[k]) === JSON.stringify(y[k])));
+}
+
+/** One item of the conversation: rendered again only when what it shows changed, or with the clock. */
+const ChatLine = memo(function ChatLine({ it, onArtifact }: { it: Item; onArtifact: (e: EntryView) => void }) {
+  useClock();
+  if (it.t === "you")
+    return (
+      <div className={`chat-you${it.note ? " note" : ""}`} title={stamp(it.at)}>
+        {it.note && <div className="chat-label">Your note on the record (not sent)</div>}
+        <Fold>
+          <Prose text={it.text} />
+        </Fold>
+      </div>
+    );
+  if (it.t === "agent" || it.t === "ask")
+    return (
+      <div className="chat-agent">
+        <div className="chat-who">
+          <AppAvatar app={it.app} size={18} />
+          <strong>{appName(it.app)}</strong>
+          {it.who && <span className="chat-role">{it.who}</span>}
+          {it.t === "ask" && <span className="muted">asked you{it.subject ? ` · ${it.subject}` : ""}</span>}
+          <span className="chat-at" title={stamp(it.at)}>
+            {agoLong(it.at)}
+          </span>
+        </div>
+        <Fold>
+          <Prose text={it.t === "ask" && it.options.length ? `${it.text}\n\nOptions: ${it.options.join(" · ")}` : it.text} />
+        </Fold>
+      </div>
+    );
+  if (it.t === "chose") return <div className="chat-you chose">Chose “{it.text}”</div>;
+  if (it.t === "file")
+    return (
+      <button className="chat-file" onClick={() => onArtifact(it.e)}>
+        <IconFile size={15} />
+        <span>
+          {it.e.body || it.e.data?.name}
+          <span className="muted"> · {it.e.data?.url ? "a link" : it.e.data?.name}</span>
+        </span>
+      </button>
+    );
+  if (it.t === "break")
+    return (
+      <div className="chat-break">
+        <span>{it.text}</span>
+      </div>
+    );
+  return <div className={`chat-sys tone-${it.tone ?? ""}`}>{it.text}</div>;
+}, sameItem);
 
 /** Long replies fold, so the conversation scrolls. */
 function Fold({ children }: { children: ReactNode }) {
@@ -283,56 +347,34 @@ export function ChatView({
       (e: Error) => toast(e.message, "error"),
     );
 
+  // A long conversation shows its latest; the rest are a tap away.
+  const [earlier, setEarlier] = useState(false);
+  const grew = useRef(0);
+  const shown = earlier || items.length <= CHAT_ALL ? items : items.slice(-CHAT_LATEST);
+  const showEarlier = () => {
+    grew.current = scroller.current?.scrollHeight ?? 0;
+    setEarlier(true);
+  };
+  // Where you were stays put as the earlier ones go in above it.
+  useLayoutEffect(() => {
+    const el = scroller.current;
+    if (!earlier || !el || !grew.current) return;
+    el.scrollTop += el.scrollHeight - grew.current;
+    grew.current = 0;
+  }, [earlier]);
   let lastAt = 0;
   const rows: ReactNode[] = [];
-  for (const it of items) {
+  if (shown.length < items.length)
+    rows.push(
+      <button key="earlier" className="btn btn-small btn-ghost chat-earlier" onClick={showEarlier}>
+        Show {items.length - shown.length} earlier
+      </button>,
+    );
+  for (const it of shown) {
     const at = Date.parse(it.at);
     if (lastAt && at - lastAt > 25 * 60 * 1000) rows.push(<div key={`t${it.seq}`} className="chat-time">{stamp(it.at)}</div>);
     lastAt = at;
-    if (it.t === "you")
-      rows.push(
-        <div key={it.seq} className={`chat-you${it.note ? " note" : ""}`} title={stamp(it.at)}>
-          {it.note && <div className="chat-label">Your note on the record (not sent)</div>}
-          <Fold>
-            <Prose text={it.text} />
-          </Fold>
-        </div>,
-      );
-    else if (it.t === "agent" || it.t === "ask")
-      rows.push(
-        <div key={it.seq} className="chat-agent">
-          <div className="chat-who">
-            <AppAvatar app={it.app} size={18} />
-            <strong>{appName(it.app)}</strong>
-            {it.who && <span className="chat-role">{it.who}</span>}
-            {it.t === "ask" && <span className="muted">asked you{it.subject ? ` · ${it.subject}` : ""}</span>}
-            <span className="chat-at" title={stamp(it.at)}>
-              {agoLong(it.at)}
-            </span>
-          </div>
-          <Fold>
-            <Prose text={it.t === "ask" && it.options.length ? `${it.text}\n\nOptions: ${it.options.join(" · ")}` : it.text} />
-          </Fold>
-        </div>,
-      );
-    else if (it.t === "chose") rows.push(<div key={it.seq} className="chat-you chose">Chose “{it.text}”</div>);
-    else if (it.t === "file")
-      rows.push(
-        <button key={it.seq} className="chat-file" onClick={() => onArtifact(it.e)}>
-          <IconFile size={15} />
-          <span>
-            {it.e.body || it.e.data?.name}
-            <span className="muted"> · {it.e.data?.url ? "a link" : it.e.data?.name}</span>
-          </span>
-        </button>,
-      );
-    else if (it.t === "break")
-      rows.push(
-        <div key={it.seq} className="chat-break">
-          <span>{it.text}</span>
-        </div>,
-      );
-    else rows.push(<div key={it.seq} className={`chat-sys tone-${it.tone ?? ""}`}>{it.text}</div>);
+    rows.push(<ChatLine key={it.seq} it={it} onArtifact={onArtifact} />);
   }
 
   return (

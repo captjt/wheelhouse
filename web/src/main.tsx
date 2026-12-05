@@ -11,7 +11,7 @@ import { ReviewsView } from "./Reviews";
 import { RecapView } from "./Recap";
 import { MemoryView } from "./Memory";
 import { BuildsView } from "./Builds";
-import { HubProvider, LiveProvider, go, useHub, useRoute, useTheme, type Theme } from "./live";
+import { HubProvider, LiveProvider, go, useClock, useHub, useRoute, useTheme, type Theme } from "./live";
 import { NewDocket, Palette, StartAgent } from "./Palette";
 import { PaneProvider } from "./Pane";
 import { PushHint, registerWorker } from "./Push";
@@ -155,6 +155,8 @@ function FlavorBadge({ flavor }: { flavor: Flavor }) {
 
 function App() {
   const hub = useHub();
+  // Ages ("4m") move on: the app renders again on the clock (what skips renders reads it itself).
+  useClock();
   const route = useRoute();
   const [palette, setPalette] = useState(false);
   const [creating, setCreating] = useState<false | "blank" | "linear" | "agent" | "call">(false);

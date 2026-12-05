@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { appName, followedRuntimes, liveAgents, quick, paneRuntime, runtimeOf, runtimeTitle, type Docket } from "./api";
 import { AppAvatar, IconBoard, IconChevronDown, IconEye, SessionChip, SessionIcon, TitleText, shortPath, IconCopy, IconDisplay, IconList, IconTerminal, LiveIcon, StatusIcon, liveWord } from "./icons";
-import { ago, go, lastList, store, useHub } from "./live";
+import { ago, go, lastList, store, useClock, useHub } from "./live";
 import { useKeys, useMenu, usePhone, type MenuItem } from "./ui";
 import { LargeTitle, SwipeRow, type SwipeAction } from "./mobile";
 import { IconAgents, IconCheck, IconPause, IconPlay, IconX } from "./icons";
@@ -129,6 +129,11 @@ export function DocketListView({
   // A phone shows the list; the board needs the width.
   const shown = phone ? "list" : layout;
 
+  // What rows' menus act through, read when they're used: a row that
+  // didn't change doesn't render again, so its handlers mustn't hold on to
+  // what was current when it last did.
+  const latest = useRef({ hub, pane, menu });
+  latest.current = { hub, pane, menu };
   const list = useMemo(() => (hub.state?.dockets ?? []).filter(filter), [hub.state, filter]);
   const groups = useMemo(() => groupDockets(list, group), [list, group]);
   const visible = useMemo(() => groups.flatMap((g) => (collapsed.has(g.key) ? [] : g.items)), [groups, collapsed]);
@@ -211,7 +216,7 @@ export function DocketListView({
               </div>
               <div className="board-cards">
                 {g.items.map((d) => (
-                  <Card key={d.id} d={d} onMenu={(e) => (e.preventDefault(), menu.open({ x: e.clientX, y: e.clientY }, rowMenu(d, hub, pane)))} />
+                  <Card key={d.id} d={d} onMenu={(e) => (e.preventDefault(), latest.current.menu.open({ x: e.clientX, y: e.clientY }, rowMenu(d, latest.current.hub, latest.current.pane)))} />
                 ))}
               </div>
             </div>
@@ -247,11 +252,11 @@ export function DocketListView({
                       d={d}
                       selected={!phone && sel === d.id}
                       onHover={() => setSel(d.id)}
-                      onStatus={(el) => menu.open(el, statusItems(d, (s) => hub.setStatus(d.id, s, d.status)), "Change status")}
+                      onStatus={(el) => latest.current.menu.open(el, statusItems(d, (s) => latest.current.hub.setStatus(d.id, s, d.status)), "Change status")}
                       onMenu={(e) => {
                         e.preventDefault();
                         setSel(d.id);
-                        menu.open({ x: e.clientX, y: e.clientY }, rowMenu(d, hub, pane));
+                        latest.current.menu.open({ x: e.clientX, y: e.clientY }, rowMenu(d, latest.current.hub, latest.current.pane));
                       }}
                     />
                   );
@@ -288,7 +293,18 @@ export function swipeEnd(d: Docket, hub: ReturnType<typeof useHub>): SwipeAction
   ];
 }
 
-export function Row({
+/** Props equal but for their handlers: rows' handlers are made anew each
+ * render, and read what they act through when they run (`latest`). */
+function sameData<P extends object>(a: P, b: P): boolean {
+  for (const k of Object.keys(b) as (keyof P)[]) if (typeof b[k] !== "function" && a[k] !== b[k]) return false;
+  return Object.keys(a).length === Object.keys(b).length;
+}
+
+/** A docket's row: it renders again when its docket changed (the hub's
+ * state keeps an unchanged one the same object), or with the clock. */
+export const Row = memo(RowLine, sameData);
+
+function RowLine({
   d,
   selected,
   onHover,
@@ -301,6 +317,7 @@ export function Row({
   onStatus?: (el: HTMLElement) => void;
   onMenu?: (e: React.MouseEvent) => void;
 }) {
+  useClock();
   const where = d.agent?.rex_session;
   const statusRef = useRef<HTMLButtonElement>(null);
   return (
@@ -342,7 +359,7 @@ export function Row({
   );
 }
 
-function Card({ d, onMenu }: { d: Docket; onMenu: (e: React.MouseEvent) => void }) {
+const Card = memo(function Card({ d, onMenu }: { d: Docket; onMenu: (e: React.MouseEvent) => void }) {
   return (
     <a className="card" href={`#/d/${d.id}`} onContextMenu={onMenu}>
       <div className="card-top">
@@ -366,7 +383,7 @@ function Card({ d, onMenu }: { d: Docket; onMenu: (e: React.MouseEvent) => void 
       </div>
     </a>
   );
-}
+}, sameData);
 
 // ---- agents ----
 

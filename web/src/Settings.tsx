@@ -31,6 +31,7 @@ import { diffCounts, foldDiff, lineDiff } from "./diff";
 import { MarkdownEditor, markdownKeys, type EditorHandle } from "./Editor";
 import { IconBuild, IconFile, IconPR, IconPause, IconPlay, IconPlus, IconSettings, IconShield } from "./icons";
 import { useData, useHub } from "./live";
+import type { Change } from "./follow";
 import { LargeTitle } from "./mobile";
 import { InlineMd, Kbd, Modal, useToast } from "./ui";
 
@@ -64,10 +65,14 @@ type Ctl = {
   openDoc: (id: string, fresh?: string) => void;
 };
 
+const SETTINGS_FOLLOW = (c: Change) => c.anyDocket || c.types.has("team") || c.types.has("build") || c.types.has("review");
+
 export function SettingsView({ section }: { section?: string }) {
   const hub = useHub();
   const toast = useToast();
-  const { data, error, reload } = useData<Settings>("/api/settings");
+  // Settings change by your hand (each change reloads it), with a team, or as
+  // Build and Review pause; the runtimes' agent counts move on their own.
+  const { data, error, reload } = useData<Settings>("/api/settings", SETTINGS_FOLLOW, { every: 30_000 });
   const [errs, setErrs] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState<string | null>(null);
   const [doc, setDoc] = useState<{ id: string; fresh?: string } | null>(null);
@@ -1059,7 +1064,7 @@ function DocBadge({ d }: { d: SettingsDoc }) {
 function DocEditor({ id, fresh, known, onClose, onSaved }: { id: string; fresh?: string; known?: SettingsDoc; onClose: () => void; onSaved: () => void }) {
   const toast = useToast();
   const isNew = fresh !== undefined && !known;
-  const { data, error } = useData<DocText>(isNew ? null : `/api/settings/doc?id=${encodeURIComponent(id)}`);
+  const { data, error } = useData<DocText>(isNew ? null : `/api/settings/doc?id=${encodeURIComponent(id)}`, "none");
   const [text, setText] = useState<string | null>(isNew ? fresh! : null);
   const [view, setView] = useState<"edit" | "compare">("edit");
   const [busy, setBusy] = useState<"save" | "reset" | null>(null);

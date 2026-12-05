@@ -774,29 +774,89 @@ fn agy_parent(root: &Path, id: &str) -> Option<String> {
     Some(sender.to_string())
 }
 
+/// What a conversation's files said while they're unchanged: its metadata
+/// (the folder it's in) and its caller. Reading them opens a database
+/// each, and Recap asks for every docket's conversations, so they're read
+/// again only when the database (or its WAL) changes.
+#[derive(Clone)]
+struct AgySeen {
+    stamp: AgyStamp,
+    blob: Vec<u8>,
+    /// Its caller, once its transcript has been read (one that wasn't
+    /// written yet is read again next time).
+    parent: Option<Option<String>>,
+}
+
+/// A conversation database's and its WAL's modified time and length.
+type AgyStamp = (Option<std::time::SystemTime>, u64, Option<std::time::SystemTime>, u64);
+
+fn agy_seen() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, AgySeen>> {
+    static C: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, AgySeen>>> = std::sync::OnceLock::new();
+    C.get_or_init(Default::default)
+}
+
+/// The caller of a conversation, and whether its transcript was there to say.
+fn agy_parent_read(root: &Path, id: &str) -> (Option<String>, bool) {
+    (agy_parent(root, id), agy_transcript(root, id).is_file())
+}
+
 /// Antigravity conversations in `cwd` that moved from `since` (seconds)
 /// on, subagents too, oldest first.
 pub fn agy_conversations(root: &Path, cwd: &Path, since: i64) -> Vec<AgyConversation> {
     let uri = file_uri(cwd);
+    let dir = root.join("conversations");
     let mut out = Vec::new();
-    for e in std::fs::read_dir(root.join("conversations")).into_iter().flatten().flatten() {
+    let mut listed = std::collections::HashSet::new();
+    let seen = agy_seen();
+    for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
         let p = e.path();
         if p.extension().is_none_or(|x| x != "db") {
             continue;
         }
         let Some(id) = p.file_stem().and_then(|s| s.to_str()).map(str::to_string) else { continue };
+        listed.insert(p.clone());
         let meta = e.metadata().ok();
-        let wal = std::fs::metadata(p.with_extension("db-wal")).ok().and_then(|m| epoch_of(m.modified()));
+        let wal_meta = std::fs::metadata(p.with_extension("db-wal")).ok();
+        let wal = wal_meta.as_ref().and_then(|m| epoch_of(m.modified()));
         let updated = meta.as_ref().and_then(|m| epoch_of(m.modified())).max(wal).unwrap_or(0);
         if updated < since {
             continue;
         }
-        if !agy_workspace_blob(&p).is_some_and(|b| holds_string(&b, &uri)) {
+        let stamp: AgyStamp = (
+            meta.as_ref().and_then(|m| m.modified().ok()),
+            meta.as_ref().map_or(0, |m| m.len()),
+            wal_meta.as_ref().and_then(|m| m.modified().ok()),
+            wal_meta.as_ref().map_or(0, |m| m.len()),
+        );
+        let known = seen.lock().unwrap_or_else(|e| e.into_inner()).get(&p).filter(|s| s.stamp == stamp).cloned();
+        let mut s = match known {
+            Some(s) => s,
+            // One that can't be read now isn't remembered: it's tried again.
+            None => match agy_workspace_blob(&p) {
+                Some(blob) => AgySeen { stamp, blob, parent: None },
+                None => continue,
+            },
+        };
+        if !holds_string(&s.blob, &uri) {
+            seen.lock().unwrap_or_else(|e| e.into_inner()).insert(p, s);
             continue;
         }
+        let parent = match s.parent.clone() {
+            Some(parent) => parent,
+            None => {
+                let (parent, read) = agy_parent_read(root, &id);
+                if read {
+                    s.parent = Some(parent.clone());
+                }
+                parent
+            }
+        };
+        seen.lock().unwrap_or_else(|e| e.into_inner()).insert(p, s);
         let created = meta.as_ref().and_then(|m| epoch_of(m.created())).unwrap_or(updated);
-        out.push(AgyConversation { parent: agy_parent(root, &id), id, created, updated });
+        out.push(AgyConversation { parent, id, created, updated });
     }
+    // Forget the ones that are gone from this folder.
+    seen.lock().unwrap_or_else(|e| e.into_inner()).retain(|k, _| !k.starts_with(&dir) || listed.contains(k));
     out.sort_by_key(|c| c.created);
     out
 }
@@ -1363,6 +1423,25 @@ mod tests {
         let ids: Vec<(&str, Option<&str>)> = cs.iter().map(|c| (c.id.as_str(), c.parent.as_deref())).collect();
         assert!(ids.contains(&("main", None)) && ids.contains(&("sub", Some("main"))) && ids.len() == 2, "/w/pr-7 isn't /w/pr-70: {ids:?}");
         assert!(agy_conversations(&root, &wt, i64::MAX).is_empty(), "nothing moved since then");
+
+        // Read again, it's the same (from what was kept)…
+        assert_eq!(agy_conversations(&root, &wt, 0), cs);
+        // …until a conversation's database changes: then it's read again.
+        let moved = root.join("conversations/elsewhere.db");
+        let c = rusqlite::Connection::open(&moved).unwrap();
+        let mut blob: Vec<u8> = c.query_row("select data from trajectory_metadata_blob", [], |r| r.get(0)).unwrap();
+        let (old, new) = (file_uri(&other), file_uri(&wt));
+        let at = blob.windows(old.len()).position(|w| w == old.as_slice()).unwrap();
+        blob.splice(at - 1..at + old.len(), std::iter::once(new.len() as u8).chain(new.iter().copied()));
+        c.execute("update trajectory_metadata_blob set data = ?1", [blob]).unwrap();
+        c.execute_batch("create table more (x); insert into more values (zeroblob(8192))").unwrap();
+        drop(c);
+        let ids: Vec<String> = agy_conversations(&root, &wt, 0).into_iter().map(|c| c.id).collect();
+        assert!(ids.contains(&"elsewhere".to_string()), "moved to /w/pr-7: {ids:?}");
+        // One that's gone isn't kept.
+        std::fs::remove_file(&moved).unwrap();
+        assert_eq!(agy_conversations(&root, &wt, 0), cs);
+        assert!(!agy_seen().lock().unwrap().contains_key(&moved), "forgotten");
 
         let r = agy_read(&root, "main");
         assert_eq!((r.model.as_deref(), r.effort.as_deref()), (Some("Gemini 4 Neon"), Some("high")));

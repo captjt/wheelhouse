@@ -38,7 +38,15 @@ pub struct Message {
 
 pub struct Store {
     conn: Connection,
+    /// Every docket's state, parsed, once `states` has read them: every
+    /// app reads them all on every refresh, and parsing them is most of
+    /// what that costs. The writes here keep it in step, each with the
+    /// state as read back from what it wrote.
+    parsed: std::sync::Mutex<Option<Parsed>>,
 }
+
+/// Dockets' states by (number, newest first; id).
+type Parsed = std::collections::BTreeMap<(std::cmp::Reverse<i64>, String), DocketState>;
 
 /// One entry waiting in the outbox for the workspace hub.
 #[derive(Clone, Debug, serde::Serialize)]
@@ -214,7 +222,7 @@ impl Store {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.execute_batch(SCHEMA)?;
         migrate(&conn)?;
-        Ok(Store { conn })
+        Ok(Store { conn, parsed: Default::default() })
     }
 
     #[cfg(test)]
@@ -222,7 +230,26 @@ impl Store {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA)?;
         migrate(&conn)?;
-        Ok(Store { conn })
+        Ok(Store { conn, parsed: Default::default() })
+    }
+
+    fn parsed(&self) -> std::sync::MutexGuard<'_, Option<Parsed>> {
+        self.parsed.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// After a write of `json` (a docket's state) committed: the parsed
+    /// states, if they're kept, have it too.
+    fn parsed_put(&self, json: &str) {
+        let mut p = self.parsed();
+        let Some(all) = p.as_mut() else { return };
+        match serde_json::from_str::<DocketState>(json) {
+            Ok(st) => {
+                all.insert((std::cmp::Reverse(docket_n(&st.id)), st.id.clone()), st);
+            }
+            // Can't happen (it was just written from one), but if it did,
+            // the store is read again rather than trusted.
+            Err(_) => *p = None,
+        }
     }
 
     /// The connection, for a module that keeps derived tables of its own
@@ -237,6 +264,8 @@ impl Store {
 
     #[cfg(test)]
     pub fn conn_for_tests(&self) -> &Connection {
+        // A test may write around the store: read it again after.
+        *self.parsed() = None;
         &self.conn
     }
 
@@ -423,13 +452,16 @@ impl Store {
             Some(s) => Some(serde_json::from_str(&s)?),
             None => None,
         };
+        let mut wrote = None;
         if let Some(st) = fold(&stored, was) {
-            tx.execute(
-                "INSERT INTO dockets (id, n, state) VALUES (?1, ?2, ?3) ON CONFLICT (id) DO UPDATE SET state = ?3",
-                params![st.id, docket_n(&st.id), serde_json::to_string(&st)?],
-            )?;
+            let json = serde_json::to_string(&st)?;
+            tx.execute("INSERT INTO dockets (id, n, state) VALUES (?1, ?2, ?3) ON CONFLICT (id) DO UPDATE SET state = ?3", params![st.id, docket_n(&st.id), json])?;
+            wrote = Some(json);
         }
         tx.commit()?;
+        if let Some(json) = wrote {
+            self.parsed_put(&json);
+        }
         Ok(stored)
     }
 
@@ -464,13 +496,16 @@ impl Store {
             Some(x) => Some(serde_json::from_str(&x)?),
             None => None,
         };
+        let mut wrote = None;
         if let Some(st) = fold(s, was) {
-            tx.execute(
-                "INSERT INTO dockets (id, n, state) VALUES (?1, ?2, ?3) ON CONFLICT (id) DO UPDATE SET state = ?3",
-                params![st.id, docket_n(&st.id), serde_json::to_string(&st)?],
-            )?;
+            let json = serde_json::to_string(&st)?;
+            tx.execute("INSERT INTO dockets (id, n, state) VALUES (?1, ?2, ?3) ON CONFLICT (id) DO UPDATE SET state = ?3", params![st.id, docket_n(&st.id), json])?;
+            wrote = Some(json);
         }
         tx.commit()?;
+        if let Some(json) = wrote {
+            self.parsed_put(&json);
+        }
         Ok(())
     }
 
@@ -502,10 +537,9 @@ impl Store {
 
     /// Save a docket's state as folded again from its entries.
     pub fn put_state(&mut self, st: &DocketState) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO dockets (id, n, state) VALUES (?1, ?2, ?3) ON CONFLICT (id) DO UPDATE SET state = ?3",
-            params![st.id, docket_n(&st.id), serde_json::to_string(st)?],
-        )?;
+        let json = serde_json::to_string(st)?;
+        self.conn.execute("INSERT INTO dockets (id, n, state) VALUES (?1, ?2, ?3) ON CONFLICT (id) DO UPDATE SET state = ?3", params![st.id, docket_n(&st.id), json])?;
+        self.parsed_put(&json);
         Ok(())
     }
 
@@ -554,6 +588,9 @@ impl Store {
     }
 
     pub fn state(&self, id: &str) -> Result<Option<DocketState>> {
+        if let Some(all) = self.parsed().as_ref() {
+            return Ok(all.get(&(std::cmp::Reverse(docket_n(id)), id.to_string())).cloned());
+        }
         let s: Option<String> = self.conn.query_row("SELECT state FROM dockets WHERE id = ?1", params![id], |r| r.get(0)).optional()?;
         Ok(match s {
             Some(s) => Some(serde_json::from_str(&s)?),
@@ -563,13 +600,18 @@ impl Store {
 
     /// Every docket, newest first.
     pub fn states(&self) -> Result<Vec<DocketState>> {
-        let mut st = self.conn.prepare("SELECT state FROM dockets ORDER BY n DESC")?;
-        let rows = st.query_map([], |r| r.get::<_, String>(0))?;
-        let mut out = Vec::new();
-        for s in rows {
-            out.push(serde_json::from_str(&s?)?);
+        let mut p = self.parsed();
+        if p.is_none() {
+            let mut st = self.conn.prepare("SELECT id, state FROM dockets")?;
+            let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            let mut all = Parsed::new();
+            for row in rows {
+                let (id, s) = row?;
+                all.insert((std::cmp::Reverse(docket_n(&id)), id), serde_json::from_str(&s)?);
+            }
+            *p = Some(all);
         }
-        Ok(out)
+        Ok(p.as_ref().map(|all| all.values().cloned().collect()).unwrap_or_default())
     }
 
     pub fn docket_ids(&self) -> Result<Vec<String>> {
@@ -764,6 +806,43 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the database holds, read past the parsed states.
+    fn on_disk(s: &Store) -> Vec<DocketState> {
+        let mut st = s.conn.prepare("SELECT state FROM dockets ORDER BY n DESC, id").unwrap();
+        st.query_map([], |r| r.get::<_, String>(0)).unwrap().map(|j| serde_json::from_str(&j.unwrap()).unwrap()).collect()
+    }
+
+    #[test]
+    fn the_parsed_states_stay_what_the_database_holds() {
+        let mut core = crate::hub::test_core();
+        let who = crate::hub::Who::Owner;
+        // Before anything's parsed: writes don't need them.
+        let a = core.open(&who, "One", serde_json::json!({})).unwrap();
+        assert_eq!(core.store.states().unwrap(), on_disk(&core.store));
+        // Parsed now: each write keeps them in step.
+        let b = core.open(&who, "Two", serde_json::json!({})).unwrap();
+        core.append(&a, "note", &who, Some("hi".into()), serde_json::json!({})).unwrap();
+        core.append(&b, "set", &who, None, serde_json::json!({ "title": "Two, renamed" })).unwrap();
+        let mut st = core.store.state(&a).unwrap().unwrap();
+        st.title = "Put back".into();
+        core.store.put_state(&st).unwrap();
+        let all = core.store.states().unwrap();
+        assert_eq!(all, on_disk(&core.store));
+        assert_eq!(all.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), [b.as_str(), a.as_str()], "newest first");
+        assert_eq!(core.store.state(&a).unwrap().unwrap().title, "Put back");
+        assert_eq!(core.store.state(&b).unwrap().unwrap().title, "Two, renamed");
+        assert_eq!(core.store.state("D-999").unwrap(), None);
+        // An entry whose fold leaves the state as it was.
+        let before = core.store.state(&a).unwrap();
+        core.store.append_folded(&a, "{}", "note", "now", "k", |_, _| None).unwrap();
+        assert_eq!(core.store.state(&a).unwrap(), before);
+        assert_eq!(core.store.states().unwrap(), on_disk(&core.store));
+        // Written around (a test's own SQL): read again.
+        core.store.conn_for_tests().execute("DELETE FROM dockets WHERE id = ?1", [&a]).unwrap();
+        assert_eq!(core.store.states().unwrap(), on_disk(&core.store));
+        assert_eq!(core.store.state(&a).unwrap(), None);
+    }
 
     #[test]
     fn the_first_usage_table_is_made_again_and_its_snapshot_forgotten() {

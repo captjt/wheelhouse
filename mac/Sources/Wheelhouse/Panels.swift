@@ -168,7 +168,7 @@ struct ReviewPanel: View {
     @State private var allRounds = false
 
     var body: some View {
-        if let rv = store.state?.review, rv.enabled, let p = store.state?.pr(for: d.id) {
+        if store.reviewOn, let p = store.pr(for: d.id) {
             let a = p.attention
             Panel(alert: a != nil) {
                 HStack(spacing: 7) {
@@ -185,10 +185,10 @@ struct ReviewPanel: View {
                 .font(.system(size: 12.5))
                 if p.state == "reviewing" || p.state == "queued" {
                     let at = p.state != "reviewing" ? -1 : p.phase == "checking" ? 1 : p.phase == "awaiting" ? 2 : 0
-                    let auto = (p.post ?? rv.j["post"].str) == "auto"
+                    let auto = (p.post ?? store.reviewPost) == "auto"
                     Steps(steps: auto ? ["Reviewers \(p.reviewersDone)/\(p.reviewersTotal)", "Checker", "Posted"] : ["Reviewers \(p.reviewersDone)/\(p.reviewersTotal)", "Checker", "Your call", "Posted"], at: auto && at >= 2 ? at - 1 : at)
                 } else {
-                    Text("\(phaseText(p, paused: rv.paused))\(p.postedAt.map { " · last posted \(agoLong($0))" } ?? "")").font(.system(size: 12)).foregroundStyle(K.muted)
+                    Text("\(phaseText(p, paused: store.reviewPaused))\(p.postedAt.map { " · last posted \(agoLong($0))" } ?? "")").font(.system(size: 12)).foregroundStyle(K.muted)
                 }
                 if p.state == "reviewing", !p.reviewers.isEmpty {
                     HStack(spacing: 6) {
@@ -293,7 +293,7 @@ struct BuildPanel: View {
     @Environment(Store.self) private var store
 
     var body: some View {
-        if let t = store.state?.task(for: d.id) {
+        if let t = store.task(for: d.id) {
             Panel(alert: t.attention != nil) {
                 HStack(spacing: 7) {
                     Image(systemName: "hammer").foregroundStyle(K.muted)

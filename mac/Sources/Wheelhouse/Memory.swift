@@ -169,9 +169,20 @@ struct MemoryScreen: View {
             }
         }
         .navigationSubtitle(repo.map { "\($0) · \(mems.count)" } ?? "")
-        .task(id: store.version) {
+        // As it opens, and when memory may have changed (a refresh, a
+        // `memory` event). An agent's `wh remember` sends no event of its own
+        // yet: look again once a minute while it's on screen.
+        .task(id: store.memoryChanges) {
             await loadRepos()
             await loadList()
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(60))
+                if Task.isCancelled { return }
+                if onScreen() {
+                    await loadRepos()
+                    await loadList()
+                }
+            }
         }
         .task(id: repo) {
             preview = nil
@@ -262,7 +273,7 @@ struct MemoryScreen: View {
     private func loadRepos() async {
         do {
             let d = try await store.hub.get("/api/memory/repos")
-            repos = d["repos"].array
+            if d["repos"].array != repos { repos = d["repos"].array }
             error = nil
             if repos.isEmpty { listed = "-" }
         } catch {
@@ -275,7 +286,7 @@ struct MemoryScreen: View {
         do {
             let d = try await store.hub.get("/api/memory/list?repo=\(q(repo))")
             guard d["repo"].str == repo else { return }
-            mems = d["memories"].array
+            if d["memories"].array != mems { mems = d["memories"].array }
             listed = repo
         } catch {
             store.toast("Couldn't read \(repo)'s memory: \(Store.words(error))", error: true)
@@ -618,14 +629,22 @@ struct MemoryDetail: View {
             }
         }
         .background(K.main)
-        .task(id: store.version) { await load() }
+        // As it opens, when memory changes, and once a minute while it's on screen.
+        .task(id: store.memoryChanges) {
+            await load()
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(60))
+                if Task.isCancelled { return }
+                if onScreen() { await load() }
+            }
+        }
     }
 
     private func load() async {
         do {
             let o = try await store.hub.get("/api/memory/one?id=\(q(shortId(id)))")
             guard shortId(o["memory"]["id"].str ?? "") == shortId(id) else { return }
-            one = o
+            if o != one { one = o }
             error = nil
         } catch {
             self.error = Store.words(error)
@@ -865,8 +884,10 @@ struct MemoryGivenSection: View {
                 }
             }
         }
-        .task(id: "\(docket) \(store.version)") {
-            given = try? await store.hub.get("/api/memory/given?docket=\(q(docket))")
+        // Hand-outs come with the docket's agents' prompts: again when it changes.
+        .task(id: "\(docket) \(store.changes(of: docket))") {
+            let g = try? await store.hub.get("/api/memory/given?docket=\(q(docket))")
+            if g != given { given = g }
         }
     }
 }

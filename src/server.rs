@@ -2,7 +2,8 @@
 //! socket for the CLI and the agents' hooks.
 //!
 //! - `GET /api/state`: dockets, what needs you, agents.
-//! - `GET /api/dockets/{id}`: one docket, its entries, and its check.
+//! - `GET /api/dockets/{id}`: one docket, its entries, and its check
+//!   (`?after=N`: only the entries after seq N).
 //! - `POST /api/dockets`, `/api/dockets/{id}/note`, `/set`, `/open`.
 //! - `GET /api/dockets/{id}/export`: JSON lines, checkable without the hub.
 //! - `POST /api/hook`: from `wh hook`.
@@ -126,8 +127,50 @@ pub fn router(shared: Shared) -> Router {
         .route("/api/events", get(events))
         .merge(crate::team::api::routes())
         .fallback(asset)
+        .layer(middleware::from_fn(etag))
         .layer(middleware::from_fn(guard))
         .with_state(shared)
+}
+
+/// A GET's JSON answer carries a tag of its bytes, and a client that
+/// already has those bytes (`If-None-Match`) gets 304 and no body: the
+/// apps fetch the whole state, and the docket they show, on every change
+/// anywhere, and most of it hasn't changed. Event streams and anything
+/// that isn't JSON pass as they are.
+async fn etag(req: Request, next: Next) -> Response {
+    if req.method() != Method::GET {
+        return next.run(req).await;
+    }
+    let have = req.headers().get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()).map(str::to_string);
+    let res = next.run(req).await;
+    let json = res.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|t| t.starts_with("application/json"));
+    if res.status() != StatusCode::OK || !json || res.headers().contains_key(header::ETAG) {
+        return res;
+    }
+    let (mut parts, body) = res.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, usize::MAX).await else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "the hub couldn't read its own answer").into_response();
+    };
+    let tag = format!("\"{}\"", record::hex::encode(&<sha2::Sha256 as sha2::Digest>::digest(&bytes)[..16]));
+    let Ok(value) = header::HeaderValue::from_str(&tag) else { return Response::from_parts(parts, axum::body::Body::from(bytes)) };
+    parts.headers.insert(header::ETAG, value.clone());
+    // Kept, but asked about again every time.
+    parts.headers.entry(header::CACHE_CONTROL).or_insert(header::HeaderValue::from_static("private, no-cache"));
+    if have.as_deref().is_some_and(|h| matches_tag(h, &tag)) {
+        let mut not = Response::new(axum::body::Body::empty());
+        *not.status_mut() = StatusCode::NOT_MODIFIED;
+        not.headers_mut().insert(header::ETAG, value);
+        if let Some(c) = parts.headers.get(header::CACHE_CONTROL) {
+            not.headers_mut().insert(header::CACHE_CONTROL, c.clone());
+        }
+        return not;
+    }
+    Response::from_parts(parts, axum::body::Body::from(bytes))
+}
+
+/// Whether an `If-None-Match` list names `tag` (weakly, as a GET compares).
+fn matches_tag(list: &str, tag: &str) -> bool {
+    list.split(',').map(str::trim).any(|t| t == "*" || t.trim_start_matches("W/") == tag)
 }
 
 pub async fn serve(shared: Shared) -> Result<()> {
@@ -391,13 +434,23 @@ async fn status(State(shared): State<Shared>) -> ApiResult {
     })))
 }
 
-async fn docket(State(shared): State<Shared>, Path(id): Path<String>) -> ApiResult {
+#[derive(Deserialize)]
+struct DocketQ {
+    /// Only the entries after this seq: the app has the rest. Entries never
+    /// change once on the record, so it keeps the ones it has and adds
+    /// these. A seq past the docket's last gets the whole page.
+    #[serde(default)]
+    after: Option<i64>,
+}
+
+async fn docket(State(shared): State<Shared>, Path(id): Path<String>, axum::extract::Query(q): axum::extract::Query<DocketQ>) -> ApiResult {
     let mut core = shared.lock();
     let st = core.store.state(&id).map_err(internal)?.ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("no docket {id}")))?;
     let keys: std::collections::BTreeMap<String, String> = core.store.keys().map_err(internal)?.into_iter().collect();
     let mut entries = Vec::new();
     let mut read = Vec::new();
-    for s in core.store.entries(&id).map_err(internal)? {
+    let stored = core.store.entries(&id).map_err(internal)?;
+    for s in &stored {
         let e = s.entry().map_err(internal)?;
         read.push(e.clone());
         let keyid = s.keyid();
@@ -416,10 +469,18 @@ async fn docket(State(shared): State<Shared>, Path(id): Path<String>) -> ApiResu
     }
     let report = core.verify(&id).map_err(internal)?;
     let queued: Vec<Value> = core.store.queued_prompts(Some(&id)).map_err(internal)?.into_iter().map(|(q, _, _, body, at)| json!({ "id": q, "body": body, "at": at })).collect();
-    let decisions: Vec<Value> = crate::decisions::of_stored(&core.store.entries(&id).map_err(internal)?).iter().map(crate::decisions::Decision::json).collect();
+    let decisions: Vec<Value> = crate::decisions::of_stored(&stored).iter().map(crate::decisions::Decision::json).collect();
     let numbered: Vec<(i64, record::Entry)> = entries.iter().filter_map(|v| v["seq"].as_i64()).zip(read.iter().cloned()).collect();
     let verify_view = crate::evidence::view(&core, &st, &numbered);
-    let mut page = json!({ "docket": view(&core, &st), "entries": entries, "verify": report, "queued": queued, "decisions": decisions, "evidence": verify_view });
+    let head = stored.last().map_or(0, |s| s.seq);
+    let after = q.after.filter(|a| (0..=head).contains(a));
+    if let Some(a) = after {
+        entries.retain(|v| v["seq"].as_i64().is_some_and(|n| n > a));
+    }
+    let mut page = json!({ "docket": view(&core, &st), "entries": entries, "head": head, "verify": report, "queued": queued, "decisions": decisions, "evidence": verify_view });
+    if let Some(a) = after {
+        page["after"] = json!(a);
+    }
     // Calls are kept on your own dockets only (never one shared with a team).
     if id.starts_with("D-") && st.shared_as.is_none() {
         let calls = crate::calls::view(&numbered, |c| crate::calls::is_listening(&id, c));
@@ -1753,10 +1814,18 @@ async fn recap(State(shared): State<Shared>, axum::extract::Query(q): axum::extr
             (start.format(&Rfc3339).unwrap_or_default(), end.format(&Rfc3339).unwrap_or_default(), label.to_string())
         }
     };
+    // Off the async workers: it reads a month of entries, taking the
+    // hub's lock for one docket at a time.
     let gathered = {
-        let core = shared.lock();
-        let now = time::OffsetDateTime::now_utc().unix_timestamp();
-        crate::recap::gather(&core, &since, &until).and_then(|g| Ok((g, crate::recap::bounds(&core, &since, &until, now)?)))
+        let shared = shared.clone();
+        let (since, until) = (since.clone(), until.clone());
+        tokio::task::spawn_blocking(move || {
+            let g = crate::recap::gather_shared(&shared, &since, &until)?;
+            let now = time::OffsetDateTime::now_utc().unix_timestamp();
+            Ok::<_, anyhow::Error>((g, crate::recap::bounds(&shared.lock(), &since, &until, now)?))
+        })
+        .await
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?
     };
     let ((out, work, names), (from, read_from, to)) = gathered.map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
     // The tokens: what the store keeps (it outlasts the transcripts), with
@@ -2629,9 +2698,12 @@ async fn events(State(shared): State<Shared>, axum::extract::Query(q): axum::ext
     // A hello at once, so a client knows it's connected before anything
     // changes (a named event: the web app's onmessage doesn't see it).
     let hello = tokio_stream::iter([Ok::<Event, axum::Error>(Event::default().event("hello").data("{}"))]);
-    let stream = hello.chain(BroadcastStream::new(rx).filter_map(|r| r.ok()).map(move |ev| {
+    // A client too slow to keep up misses events: it's told to read
+    // everything again (`resync`, a type the apps don't know, which they
+    // take as "anything may have changed"), never left behind unknowing.
+    let stream = hello.chain(BroadcastStream::new(rx).map(move |r| {
         let _held = &app;
-        Event::default().json_data(ev)
+        Event::default().json_data(r.unwrap_or_else(|_| json!({ "type": "resync" })))
     }));
     // nosniff: without it, URLSession (Wheelhouse.app) holds the first bytes
     // back to guess their type, and the stream looks dead for a while.
@@ -2829,6 +2901,144 @@ mod tests {
         let status = res.status();
         let bytes = axum::body::to_bytes(res.into_body(), 1 << 22).await.unwrap();
         (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    /// A GET with the headers given: its status, headers and body.
+    async fn get_with(app: &Router, uri: &str, headers: &[(&str, &str)]) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let mut req = HttpRequest::builder().uri(uri).header("host", "127.0.0.1:7500");
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        let res = app.clone().oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+        let (status, headers) = (res.status(), res.headers().clone());
+        (status, headers, axum::body::to_bytes(res.into_body(), 1 << 22).await.unwrap().to_vec())
+    }
+
+    #[tokio::test]
+    async fn an_answer_the_app_already_has_comes_back_as_304_with_no_body() {
+        let shared = Shared::new(crate::hub::test_core());
+        let app = router(shared.clone());
+        let id = shared.lock().open(&Who::Owner, "Tag me", json!({})).unwrap();
+        let (st, h, body) = get_with(&app, "/api/state", &[]).await;
+        assert_eq!(st, StatusCode::OK);
+        let tag = h.get(header::ETAG).and_then(|v| v.to_str().ok()).expect("a JSON answer has a tag").to_string();
+        assert_eq!(h.get(header::CACHE_CONTROL).unwrap(), "private, no-cache", "kept, but asked about each time");
+        assert!(!body.is_empty());
+
+        // The same bytes: 304, no body, the same tag.
+        let (st, h, body) = get_with(&app, "/api/state", &[("if-none-match", &tag)]).await;
+        assert_eq!(st, StatusCode::NOT_MODIFIED);
+        assert!(body.is_empty());
+        assert_eq!(h.get(header::ETAG).unwrap().to_str().unwrap(), tag);
+        // In a list, weak, or any.
+        for have in [format!("\"x\", {tag}"), format!("W/{tag}"), "*".to_string()] {
+            assert_eq!(get_with(&app, "/api/state", &[("if-none-match", &have)]).await.0, StatusCode::NOT_MODIFIED, "{have}");
+        }
+        // Another tag, or a garbled one: the whole answer.
+        for have in ["\"0\"", "garbage", ""] {
+            let (st, _, body) = get_with(&app, "/api/state", &[("if-none-match", have)]).await;
+            assert_eq!(st, StatusCode::OK, "{have:?}");
+            assert!(!body.is_empty());
+        }
+
+        // Something changed: a new tag, and the whole answer for the old one.
+        shared.lock().append(&id, "note", &Who::Owner, Some("moved".into()), json!({})).unwrap();
+        let (st, h, body) = get_with(&app, "/api/state", &[("if-none-match", &tag)]).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_ne!(h.get(header::ETAG).unwrap().to_str().unwrap(), tag);
+        assert!(!body.is_empty());
+
+        // A docket's page is tagged too; a missing one isn't (an error passes as it is).
+        let (st, h, _) = get_with(&app, &format!("/api/dockets/{id}"), &[]).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(h.contains_key(header::ETAG));
+        let (st, h, _) = get_with(&app, "/api/dockets/D-999", &[]).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        assert!(!h.contains_key(header::ETAG));
+        // A write isn't.
+        let req = HttpRequest::builder()
+            .method("POST")
+            .uri(format!("/api/dockets/{id}/note"))
+            .header("host", "127.0.0.1:7500")
+            .header("x-wheelhouse", "1")
+            .header("content-type", "application/json");
+        let res = app.clone().oneshot(req.body(Body::from(json!({ "body": "hi" }).to_string())).unwrap()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(!res.headers().contains_key(header::ETAG));
+    }
+
+    #[tokio::test]
+    async fn a_page_the_app_has_comes_with_only_the_entries_after_it() {
+        let shared = Shared::new(crate::hub::test_core());
+        let app = router(shared.clone());
+        let id = shared.lock().open(&Who::Owner, "Busy", json!({})).unwrap();
+        for i in 0..4 {
+            shared.lock().append(&id, "note", &Who::Owner, Some(format!("n{i}")), json!({})).unwrap();
+        }
+        let (st, whole) = get_json(&app, &format!("/api/dockets/{id}")).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(whole["head"], 5);
+        assert!(whole["after"].is_null());
+        assert_eq!(whole["entries"].as_array().unwrap().len(), 5);
+
+        let (_, part) = get_json(&app, &format!("/api/dockets/{id}?after=3")).await;
+        assert_eq!(part["after"], 3);
+        assert_eq!(part["head"], 5);
+        let seqs: Vec<i64> = part["entries"].as_array().unwrap().iter().map(|e| e["seq"].as_i64().unwrap()).collect();
+        assert_eq!(seqs, [4, 5]);
+        // The rest of the page is whole, and the same entries are the same bytes.
+        assert_eq!(part["docket"], whole["docket"]);
+        assert_eq!(part["entries"][0], whole["entries"][3]);
+        // Up to date: no entries, still a page.
+        let (_, none) = get_json(&app, &format!("/api/dockets/{id}?after=5")).await;
+        assert_eq!((none["after"].as_i64(), none["entries"].as_array().unwrap().len()), (Some(5), 0));
+        // Past its end (another hub's record, a restored database) or below
+        // its start: the whole page, so the app starts over.
+        for bad in ["99", "-1"] {
+            let (_, v) = get_json(&app, &format!("/api/dockets/{id}?after={bad}")).await;
+            assert!(v["after"].is_null(), "{bad}");
+            assert_eq!(v["entries"].as_array().unwrap().len(), 5, "{bad}");
+        }
+        // Not a number: refused, never a partial page taken for whole.
+        let (st, _) = get_json(&app, &format!("/api/dockets/{id}?after=x")).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn a_client_that_falls_behind_is_told_to_read_everything_again() {
+        let shared = Shared::new(crate::hub::test_core());
+        let app = router(shared.clone());
+        let req = HttpRequest::builder().uri("/api/events").header("host", "127.0.0.1:7500");
+        let res = app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+        let mut body = res.into_body().into_data_stream();
+        let hello = tokio::time::timeout(Duration::from_secs(5), body.next()).await.unwrap().unwrap().unwrap();
+        assert!(String::from_utf8_lossy(&hello).contains("hello"));
+        // More than the channel holds, while the client reads nothing.
+        {
+            let core = shared.lock();
+            for i in 0..1000 {
+                let _ = core.events.send(json!({ "type": "docket", "docket": format!("D-{i}") }));
+            }
+        }
+        let mut seen = String::new();
+        while !seen.contains("resync") {
+            let chunk = tokio::time::timeout(Duration::from_secs(5), body.next()).await.expect("told, not left behind").unwrap().unwrap();
+            seen.push_str(&String::from_utf8_lossy(&chunk));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_event_stream_isnt_held_back_to_be_tagged() {
+        let shared = Shared::new(crate::hub::test_core());
+        let app = router(shared.clone());
+        let req = HttpRequest::builder().uri("/api/events").header("host", "127.0.0.1:7500");
+        let res = tokio::time::timeout(Duration::from_secs(5), app.oneshot(req.body(Body::empty()).unwrap())).await.expect("the stream answers at once").unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(!res.headers().contains_key(header::ETAG));
+        // Its hello arrives without the stream ending.
+        let mut body = res.into_body().into_data_stream();
+        let first = tokio::time::timeout(Duration::from_secs(5), body.next()).await.expect("the hello isn't held").unwrap().unwrap();
+        assert!(String::from_utf8_lossy(&first).contains("hello"));
     }
 
     #[tokio::test]

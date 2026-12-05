@@ -87,8 +87,14 @@ fn kind_of(core: &Core, st: &crate::record::DocketState) -> Result<&'static str>
 /// A docket's agents, from its record, if it has any.
 fn work_of(core: &Core, st: &crate::record::DocketState) -> Result<Option<Work>> {
     let stored = core.store.entries(&st.id)?;
-    let claims = crate::subagents::claims(&stored.iter().filter_map(|s| s.entry().ok()).filter(|e| matches!(e.kind.as_str(), "open" | "claim" | "release")).collect::<Vec<_>>());
-    Ok((!claims.is_empty()).then(|| Work { id: st.id.clone(), claims }))
+    Ok(work_from(&st.id, &stored.iter().filter_map(|s| s.entry().ok()).collect::<Vec<_>>()))
+}
+
+/// A docket's agents, from its entries.
+fn work_from(id: &str, entries: &[crate::record::Entry]) -> Option<Work> {
+    let held: Vec<crate::record::Entry> = entries.iter().filter(|e| matches!(e.kind.as_str(), "open" | "claim" | "release")).cloned().collect();
+    let claims = crate::subagents::claims(&held);
+    (!claims.is_empty()).then(|| Work { id: id.to_string(), claims })
 }
 
 /// Every docket with agents, for a snapshot: an old docket's agent may
@@ -143,12 +149,26 @@ fn window(since: &str, until: &str) -> Result<Window> {
 /// Everything in the recap but its usage and Markdown, from the hub (under
 /// its lock), and the dockets whose agents' tokens count. `finish` reads
 /// their transcripts, without the lock.
+#[cfg(test)]
 pub fn gather(core: &Core, since: &str, until: &str) -> Result<(Value, Vec<Work>, Names)> {
+    gather_with(|| core, since, until)
+}
+
+/// `gather` on the hub, taking its lock for the reviews and then for one
+/// docket at a time: a recap over a month reads thousands of entries, and
+/// an agent's hook waits on the lock meanwhile.
+pub fn gather_shared(shared: &crate::hub::Shared, since: &str, until: &str) -> Result<(Value, Vec<Work>, Names)> {
+    gather_with(|| shared.lock(), since, until)
+}
+
+fn gather_with<G: std::ops::Deref<Target = Core>>(lock: impl Fn() -> G, since: &str, until: &str) -> Result<(Value, Vec<Work>, Names)> {
     let w = window(since, until)?;
     let prev = w.before();
     let days = w.days();
 
     // ---- Reviews ----
+    let guard = lock();
+    let core = &*guard;
     let prs = crate::review::all(core)?;
     let (mut posted, mut prev_posted, mut approved, mut changes, mut dismissed) = (0, 0, 0, 0, 0);
     let mut per_day = vec![0; days];
@@ -232,23 +252,28 @@ pub fn gather(core: &Core, since: &str, until: &str) -> Result<(Value, Vec<Work>
     let (mut b_opened, mut b_rounds, mut b_replies, mut b_merged) = (0, 0, 0, 0);
     let mut work = Vec::new();
     let mut names = Names::new();
-    for st in core.store.states()? {
-        let kind = kind_of(core, &st)?;
+    let states = core.store.states()?;
+    drop(guard);
+    for st in states {
+        // Under the lock: what the store has of it. Read off it.
+        let (kind, stored) = {
+            let core = lock();
+            let kind = kind_of(&core, &st)?;
+            let updated = at(Some(&st.updated_at));
+            let stored = if updated.is_some_and(|u| u < prev.since) { None } else { Some(core.store.entries(&st.id)?) };
+            (kind, stored)
+        };
         names.insert(st.id.clone(), (st.title.clone(), kind));
-        let updated = at(Some(&st.updated_at));
-        if updated.is_some_and(|u| u < prev.since) {
+        let Some(stored) = stored else { continue };
+        let entries: Vec<crate::record::Entry> = stored.iter().filter_map(|s| s.entry().ok()).collect();
+        work.extend(work_from(&st.id, &entries));
+        if at(Some(&st.updated_at)).is_some_and(|u| u < w.since) {
             continue;
         }
-        work.extend(work_of(core, &st)?);
-        if updated.is_some_and(|u| u < w.since) {
-            continue;
-        }
-        let stored = core.store.entries(&st.id)?;
         let mut d_turns = 0;
         let mut finished = None;
         let mut b: Option<Value> = None;
-        for s in &stored {
-            let Ok(e) = s.entry() else { continue };
+        for e in &entries {
             let t = at(Some(&e.at));
             if !w.has(t) {
                 continue;
@@ -312,7 +337,7 @@ pub fn gather(core: &Core, since: &str, until: &str) -> Result<(Value, Vec<Work>
             }
         }
         if let Some(mut x) = b {
-            if let Ok(Some(t)) = crate::build::get(core, &st.id) {
+            if let Ok(Some(t)) = crate::build::get(&lock(), &st.id) {
                 x["key"] = json!(t.key);
                 x["repo"] = json!(t.repo);
                 if x["url"].is_null() {
@@ -1074,6 +1099,16 @@ mod tests {
             "{md}"
         );
         assert!(md.contains("\n**Merged**\n- api#7: ✕ → ✓, 2 rounds"), "{md}");
+
+        // On the hub, taking the lock a docket at a time, it's the same.
+        let shared = crate::hub::Shared::new(core);
+        for (a, b) in [(since.as_str(), until.as_str()), ("2026-11-10T00:00:00Z", "2026-11-17T00:00:00Z")] {
+            let (out, work, names) = gather(&shared.lock(), a, b).unwrap();
+            let (out2, work2, names2) = gather_shared(&shared, a, b).unwrap();
+            assert_eq!(out, out2);
+            assert_eq!(names, names2);
+            assert_eq!(work.iter().map(|w| (&w.id, w.claims.len())).collect::<Vec<_>>(), work2.iter().map(|w| (&w.id, w.claims.len())).collect::<Vec<_>>());
+        }
     }
 
     fn call(at: &str, model: &str, provider: &str, tokens: [i64; 4]) -> crate::usage::Call {

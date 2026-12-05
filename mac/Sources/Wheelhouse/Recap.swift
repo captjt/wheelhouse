@@ -11,7 +11,6 @@ struct RecapScreen: View {
     @AppStorage("recap") private var period = "week"
     @State private var data: JSON?
     @State private var error: String?
-    @State private var loadedAt = Date.distantPast
 
     private var words: (now: String, before: String) {
         switch period {
@@ -29,8 +28,18 @@ struct RecapScreen: View {
                 Text(error.map { "Couldn't make the recap: \($0)" } ?? "").foregroundStyle(K.muted).padding(40)
             }
         }
-        .task(id: period) { await load() }
-        .task(id: store.version) { if Date().timeIntervalSince(loadedAt) > 15 { await load() } }
+        // Not on the hub's events (a recap takes the hub a second or more to
+        // make): as it opens, for another period, on a refresh (⌘R), and
+        // once a minute while it's on screen.
+        .task(id: period) {
+            await load()
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(60))
+                if Task.isCancelled { return }
+                if onScreen() { await load() }
+            }
+        }
+        .onChange(of: store.refreshes) { Task { await load() } }
         .toolbar {
             ToolbarItemGroup {
                 Picker("Period", selection: $period) {
@@ -59,9 +68,8 @@ struct RecapScreen: View {
             let d = try await store.hub.get("/api/recap?\(q.replacingOccurrences(of: "+", with: "%2B"))", slow: true)
             // A slower answer for the period before doesn't replace this one's.
             guard asked == period else { return }
-            data = d
+            if d != data { data = d }
             error = nil
-            loadedAt = Date()
         } catch {
             self.error = Store.words(error)
         }

@@ -766,8 +766,8 @@ fn expire(shared: &Shared) {
         }
     }
     for (id, docket, block, _, at) in core.store.queued_prompts(None).unwrap_or_default() {
-        if old(&at) && !core.mirror.panes.contains_key(&block) {
-            let _ = core.store.set_prompt_status(id, &docket, "cancelled");
+        if old(&at) && !core.mirror.panes.contains_key(&block) && core.store.set_prompt_status(id, &docket, "cancelled").unwrap_or(false) {
+            let _ = core.events.send(json!({ "type": "docket", "docket": docket }));
         }
     }
 }
@@ -863,6 +863,9 @@ async fn deliver_prompts(shared: &Shared, last: &mut std::collections::HashMap<S
             }
         }
         core.live_changed();
+        // The docket's page lists its queued prompts: each one that went
+        // in, or was given up, leaves it.
+        let _ = core.events.send(json!({ "type": "docket", "docket": docket }));
     }
 }
 
@@ -915,6 +918,23 @@ pub fn view(core: &Core, m: &Message) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_prompt_given_up_after_a_day_leaves_its_dockets_page() {
+        let mut core = crate::hub::test_core();
+        let id = core.open(&Who::Owner, "Waiting", json!({})).unwrap();
+        let q = core.store.queue_prompt(&id, "block:gone", "do it").unwrap();
+        core.store.conn_for_tests().execute("UPDATE prompt_queue SET created_at = '2020-01-01T00:00:00Z' WHERE id = ?1", [q]).unwrap();
+        let mut rx = core.events.subscribe();
+        let shared = Shared::new(core);
+        expire(&shared);
+        assert!(shared.lock().store.queued_prompts(Some(&id)).unwrap().is_empty());
+        let ev = rx.try_recv().expect("its page is told");
+        assert_eq!((ev["type"].as_str(), ev["docket"].as_str()), (Some("docket"), Some(id.as_str())));
+        // Nothing left to give up: no more events.
+        expire(&shared);
+        assert!(rx.try_recv().is_err());
+    }
     use crate::hub::test_core;
     use crate::mirror::Record;
 

@@ -45,10 +45,12 @@ struct DocketView: View {
 
     @Environment(Store.self) private var store
     @Environment(Nav.self) private var nav
-    @State private var page: DocketPage?
-    @State private var failure: String?
+    @State private var loader = PageLoader()
     @State private var tab: String?
     @State private var dropping = false
+
+    private var page: DocketPage? { loader.page(of: id) }
+    private var failure: String? { loader.failure }
 
     var body: some View {
         @Bindable var nav = nav
@@ -85,17 +87,20 @@ struct DocketView: View {
                 ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .task(id: store.version) { await load() }
+        // Again when this docket changes (an event names it, or its line in
+        // the hub's state changed), and only then: not for another's.
+        .task(id: "\(id) \(store.changes(of: id))") { loader.load(id, hub: store.hub, epoch: store.epoch) }
         // While the Listener reads a call, look again now and then: it can take minutes.
         .task(id: page?.calls?.contains(where: \.reading) == true) {
             guard page?.calls?.contains(where: \.reading) == true else { return }
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(3))
                 if Task.isCancelled { return }
-                await load()
+                loader.load(id, hub: store.hub, epoch: store.epoch)
             }
         }
         .onAppear { nav.current = id }
+        .onDisappear { loader.stop() }
         .focusedSceneValue(\.docket, embedded ? nil : DocketFocus(id: id, nav: nav))
         .onReceive(NotificationCenter.default.publisher(for: .snapshotTab)) { tab = $0.object as? String }
         .overlay {
@@ -111,16 +116,6 @@ struct DocketView: View {
             Task { for u in urls { u.isFileURL ? await store.attach(id, file: u) : await store.attach(id, link: u) } }
             return !urls.isEmpty
         } isTargeted: { dropping = $0 }
-    }
-
-    private func load() async {
-        do {
-            let p = try await store.page(id)
-            if p != page { page = p }
-            failure = nil
-        } catch {
-            if page == nil { failure = Store.words(error) }
-        }
     }
 
     @ToolbarContentBuilder
@@ -143,6 +138,122 @@ struct DocketView: View {
                 Button { nav.peek(d.id) } label: { Label("Peek", systemImage: "eye") }
                     .help("Peek at the agent's pane here")
             }
+        }
+    }
+}
+
+/// A docket's page, read as it changes: one read at a time, and one more
+/// after it if it changed again meanwhile (a read never starts over, so a
+/// busy docket's page still arrives). Once it has the page, it asks only for
+/// the entries past its last (`?after=N`) and puts them on the end; it reads
+/// the page whole again after a failed read, on a refresh or a reconnect
+/// (`Store.epoch`), or when the answer doesn't fit what it holds. The read,
+/// the parse and the comparison are off the main thread; an answer the
+/// same as the last (304, or the same bytes) changes nothing, and entries
+/// that didn't change keep their values, so their rows aren't drawn again.
+@MainActor @Observable
+final class PageLoader {
+    private(set) var page: DocketPage?
+    private(set) var failure: String?
+    @ObservationIgnored private var id: String?
+    @ObservationIgnored private var bytes: Data?
+    @ObservationIgnored private var tag: String?
+    /// What `bytes` and `tag` answered.
+    @ObservationIgnored private var path: String?
+    @ObservationIgnored private var memo: JSONMemo = [:]
+    /// The next read is of the whole page; and the `Store.epoch` the last
+    /// one was read in (a new one reads it whole).
+    @ObservationIgnored private var whole = true
+    @ObservationIgnored private var epoch = -1
+    @ObservationIgnored private var running: Task<Void, Never>?
+    @ObservationIgnored private var again = false
+
+    /// The page, if it's `id`'s. (It reads `page` either way, so a view
+    /// that asks before the first read still hears when it arrives.)
+    func page(of id: String) -> DocketPage? {
+        let p = page
+        return self.id == id ? p : nil
+    }
+
+    func load(_ id: String, hub: HubClient, epoch: Int) {
+        if epoch != self.epoch {
+            self.epoch = epoch
+            whole = true
+        }
+        if id != self.id {
+            stop()
+            self.id = id
+            page = nil
+            failure = nil
+            bytes = nil
+            tag = nil
+            path = nil
+            memo = [:]
+            whole = true
+        }
+        if running != nil {
+            again = true
+            return
+        }
+        running = Task { [weak self] in
+            var more = true
+            while more, !Task.isCancelled, let self {
+                self.again = false
+                await self.read(id, hub: hub)
+                more = self.again
+            }
+            if let self, self.id == id, !Task.isCancelled { self.running = nil }
+        }
+    }
+
+    /// Stop reading: the page is gone, or shows another docket.
+    func stop() {
+        running?.cancel()
+        running = nil
+        again = false
+    }
+
+    private func read(_ id: String, hub: HubClient) async {
+        let held = page
+        // The epoch it starts in: if a new one comes while it runs (a
+        // reconnect, a refresh, another hub), what it read is from before,
+        // and the page must be read whole again.
+        let started = epoch
+        let asked = whole ? nil : held?.entries.last?.seq
+        let at = "/api/dockets/\(id)" + (asked.map { "?after=\($0)" } ?? "")
+        do {
+            let got = try await hub.fetch(at, etag: at == path ? tag : nil)
+            guard !Task.isCancelled, self.id == id else { return }
+            guard case let .new(b, t) = got, at != path || b != bytes else {
+                failure = nil
+                return
+            }
+            let last = memo
+            let read = try await Task.detached(priority: .userInitiated) { try DocketPage.read(b, asked: asked, over: held, memo: last) }.value
+            guard !Task.isCancelled, self.id == id else { return }
+            guard epoch == started else {
+                whole = true
+                again = true
+                return
+            }
+            guard let (p, next) = read else {
+                // It doesn't fit what's held: read it whole, now.
+                whole = true
+                again = true
+                return
+            }
+            memo = next
+            bytes = b
+            tag = t
+            path = at
+            page = p
+            failure = nil
+            whole = false
+        } catch {
+            guard !Task.isCancelled, self.id == id else { return }
+            whole = true
+            // A page shown stays as it was; the next change reads it again.
+            if page == nil { failure = Store.words(error) }
         }
     }
 }
@@ -207,7 +318,7 @@ struct DocketBody: View {
             ReviewPanel(d: d)
             BuildPanel(d: d)
             SubagentsSection(d: d)
-            ForEach((store.state?.messages ?? []).filter { $0.docket == d.id }) { m in MessageCard(m: m) }
+            ForEach(store.messages.filter { $0.docket == d.id }) { m in MessageCard(m: m) }
             if !d.isCall { IntentSection(d: d, entries: page.entries) }
             if let calls = page.calls {
                 CallsSection(d: d, calls: calls, entries: page.entries, onAdd: d.callable ? { nav.addingCall = d.id } : nil).id("calls")
@@ -230,14 +341,14 @@ struct DocketBody: View {
                     Button("Show \(all.count - shown.count) earlier entries") { earlier = true }.buttonStyle(.link)
                 }
                 LazyVStack(alignment: .leading, spacing: 10) {
-                    ForEach(shown) { e in ActivityRow(e: e, d: d, owner: store.state?.owner ?? "you") }
+                    ForEach(shown) { e in ActivityRow(e: e, d: d, owner: store.owner) }
                 }
             }
             .id("activity")
             Composer(d: d)
         }
-        .environment(\.docketImages, DocketImage.all(page.entries))
-        .environment(\.carriedImages, DocketImage.carried(page.entries))
+        .environment(\.docketImages, page.images)
+        .environment(\.carriedImages, page.carried)
     }
 }
 
@@ -332,7 +443,7 @@ struct Chips: View {
                 .modifier(ChipLook())
                 .help(l.title ?? l.key)
             }
-            if store.state?.task(for: d.id) != nil {
+            if store.task(for: d.id) != nil {
                 HStack(spacing: 5) { Image(systemName: "hammer"); Text("Building") }.modifier(ChipLook())
             }
             ChangesChip(d: d)
@@ -411,7 +522,7 @@ struct Properties: View {
 
     var body: some View {
         let d = page.docket
-        let task = store.state?.task(for: d.id)
+        let task = store.task(for: d.id)
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 prop("Status") {
@@ -459,7 +570,7 @@ struct Properties: View {
                 if d.crew.isEmpty, task == nil, d.canStartAgent {
                     prop("Agent") {
                         Button("Start an agent…") { nav.starting = d.id }.buttonStyle(.link)
-                            .help("Start Claude Code, Codex, Antigravity or Pi on this docket, in a new \(store.state?.spawnRuntime ?? "Rex") pane")
+                            .help("Start Claude Code, Codex, Antigravity or Pi on this docket, in a new \(store.spawnRuntime) pane")
                     }
                 }
                 // The lead (or the one agent); the Agents section lists them all.
@@ -478,7 +589,7 @@ struct Properties: View {
                             Text(a.live.map { "\($0.state.word)\($0.since.map { " · \(ago($0))" } ?? "")" } ?? (a.on ? "Not running" : "Ended\(a.left.map { " · \($0)" } ?? "")"))
                             if d.canStartAgent {
                                 Button(on > 0 ? "Add one…" : "Start one…") { nav.starting = d.id }.buttonStyle(.link)
-                                    .help(on > 0 ? "Add an agent beside the \(plural(on, "one")) on this docket, in a new \(store.state?.spawnRuntime ?? "Rex") pane" : "Start an agent on this docket again, in a new \(store.state?.spawnRuntime ?? "Rex") pane")
+                                    .help(on > 0 ? "Add an agent beside the \(plural(on, "one")) on this docket, in a new \(store.spawnRuntime) pane" : "Start an agent on this docket again, in a new \(store.spawnRuntime) pane")
                             }
                         }
                     }
@@ -527,7 +638,7 @@ struct Properties: View {
                     }
                 }
                 if !d.owners.isEmpty {
-                    let me = store.state?.team?.you ?? ""
+                    let me = store.me ?? ""
                     Text("Team").sectionLabel().padding(.top, 18).padding(.bottom, 6)
                     prop("Owners") { HStack(spacing: 8) { ForEach(d.owners, id: \.self) { PersonChip(handle: $0, you: $0 == me) } } }
                     prop("Members") {
@@ -605,7 +716,7 @@ struct BuildItButton: View {
     let d: Docket
     @Environment(Store.self) private var store
     var body: some View {
-        let repos = store.state?.build?.repos ?? []
+        let repos = store.buildRepos
         if repos.count == 1 {
             Button("Build it", systemImage: "hammer") { store.build(d, into: repos[0]) }.buttonStyle(.link)
                 .help("Give this docket's intent to a builder and a checker, into \(repos[0])")
@@ -660,10 +771,10 @@ struct AgentsSection: View {
                     Text("Agents").font(.system(size: 13, weight: .semibold)).foregroundStyle(K.text)
                     Text(on.isEmpty ? "none on it now" : "\(on.count) on it").font(.system(size: 12)).foregroundStyle(K.muted)
                     Spacer()
-                    if d.canStartAgent, store.state?.task(for: d.id) == nil {
+                    if d.canStartAgent, store.task(for: d.id) == nil {
                         Button(on.isEmpty ? "Start an agent…" : "Add an agent…", systemImage: "plus") { nav.starting = d.id }
                             .buttonStyle(.link).font(.system(size: 12))
-                            .help(on.isEmpty ? "Start an agent on this docket, in a new \(store.state?.spawnRuntime ?? "Rex") pane" : "Add an agent beside the \(plural(on.count, "one")) on it, in a new \(store.state?.spawnRuntime ?? "Rex") pane")
+                            .help(on.isEmpty ? "Start an agent on this docket, in a new \(store.spawnRuntime) pane" : "Add an agent beside the \(plural(on.count, "one")) on it, in a new \(store.spawnRuntime) pane")
                     }
                 }
                 if !on.isEmpty {

@@ -166,18 +166,127 @@ struct LiveIcon: View {
     }
 }
 
-/// A working agent's pulse, drawn from the clock (an animation would also
-/// move it whenever its row moves).
-private struct Pulse: View {
+/// A working agent's pulse: a ring that swells and fades every 1.4 s around
+/// a dot. Core Animation runs it in the render server, so no SwiftUI body or
+/// layout runs for it frame by frame (a `TimelineView` re-ran the window's
+/// layout 24 times a second for each one); and a layer's animation doesn't
+/// move when its row does, as a SwiftUI one would. Every pulse keeps the
+/// same beat, from the clock.
+private struct Pulse: NSViewRepresentable {
     let color: Color
-    var body: some View {
-        TimelineView(.animation(minimumInterval: 1 / 24)) { ctx in
-            let p = ctx.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.4) / 1.4
-            ZStack {
-                Circle().fill(color.opacity(0.35)).scaleEffect(0.45 + 0.55 * p).opacity(1 - p)
-                Circle().fill(color).padding(3.5)
-            }
-        }
+    func makeNSView(context: Context) -> PulseView { PulseView() }
+    func updateNSView(_ v: PulseView, context: Context) { v.color = NSColor(color) }
+}
+
+/// A view that only draws (layers it animates): clicks and the pointer go
+/// to what's under it, the row it's in.
+class LayerView: NSView {
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        // Layer-hosting: the layers are this view's own.
+        layer = CALayer()
+        wantsLayer = true
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { nil }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        place()
+        CATransaction.commit()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        recolor()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil { animate() }
+    }
+
+    /// Lay out the layers in `bounds`.
+    func place() {}
+    /// Set their colors, in this view's appearance (light or dark).
+    func recolor() {}
+    /// (Re)start the animations: after a move to another window too.
+    func animate() {}
+
+    /// A color as this view's appearance shows it.
+    func resolved(_ c: NSColor, alpha: CGFloat = 1) -> CGColor {
+        var out = c.cgColor
+        effectiveAppearance.performAsCurrentDrawingAppearance { out = c.withAlphaComponent(c.alphaComponent * alpha).cgColor }
+        return out
+    }
+
+    /// Where a repeating animation of `period` seconds is now, by the clock:
+    /// so every one of them keeps the same beat, wherever it starts.
+    static func phase(_ period: Double, lag: Double = 0) -> Double {
+        let t = (Date().timeIntervalSinceReferenceDate - lag).truncatingRemainder(dividingBy: period)
+        return t < 0 ? t + period : t
+    }
+}
+
+final class PulseView: LayerView {
+    static let period = 1.4
+    var color = NSColor.systemGreen {
+        didSet { if color != oldValue { recolor() } }
+    }
+
+    private let halo = CALayer()
+    private let dot = CALayer()
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        layer?.addSublayer(halo)
+        layer?.addSublayer(dot)
+        // A still frame of it, should the animation not run.
+        halo.opacity = 0.7
+        halo.transform = CATransform3DMakeScale(0.6, 0.6, 1)
+        recolor()
+    }
+
+    override func place() {
+        // As `Circle()` draws: the largest that fits, in the middle.
+        let side = min(bounds.width, bounds.height)
+        let box = CGRect(x: bounds.midX - side / 2, y: bounds.midY - side / 2, width: side, height: side)
+        halo.bounds = CGRect(origin: .zero, size: box.size)
+        halo.position = CGPoint(x: box.midX, y: box.midY)
+        halo.cornerRadius = side / 2
+        let inner = box.insetBy(dx: 3.5, dy: 3.5)
+        let d = max(0, min(inner.width, inner.height))
+        dot.frame = CGRect(x: inner.midX - d / 2, y: inner.midY - d / 2, width: d, height: d)
+        dot.cornerRadius = d / 2
+    }
+
+    override func recolor() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        halo.backgroundColor = resolved(color, alpha: 0.35)
+        dot.backgroundColor = resolved(color)
+        CATransaction.commit()
+    }
+
+    override func animate() {
+        let grow = CABasicAnimation(keyPath: "transform.scale")
+        grow.fromValue = 0.45
+        grow.toValue = 1.0
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 1.0
+        fade.toValue = 0.0
+        let g = CAAnimationGroup()
+        g.animations = [grow, fade]
+        g.duration = Self.period
+        g.repeatCount = .infinity
+        g.timingFunction = CAMediaTimingFunction(name: .linear)
+        g.timeOffset = Self.phase(Self.period)
+        g.isRemovedOnCompletion = false
+        halo.add(g, forKey: "pulse")
     }
 }
 

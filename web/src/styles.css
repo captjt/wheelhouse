@@ -763,27 +763,37 @@ code {
   position: relative;
 }
 .li-working .pulse {
+  position: relative;
   width: 7px;
   height: 7px;
   border-radius: 50%;
   background: var(--working);
-  box-shadow: 0 0 0 0 color-mix(in srgb, var(--working) 60%, transparent);
+}
+/* The ring: scaled and faded, which the compositor does on its own. A
+   box-shadow that grows repaints every frame, on every working agent's dot. */
+.li-working .pulse::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--working) 55%, transparent);
   animation: pulse 1.8s infinite;
 }
 @keyframes pulse {
   0% {
-    box-shadow: 0 0 0 0 color-mix(in srgb, var(--working) 55%, transparent);
+    transform: scale(1);
+    opacity: 1;
   }
-  70% {
-    box-shadow: 0 0 0 6px color-mix(in srgb, var(--working) 0%, transparent);
-  }
+  70%,
   100% {
-    box-shadow: 0 0 0 0 transparent;
+    transform: scale(2.7);
+    opacity: 0;
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  .li-working .pulse {
+  .li-working .pulse::after {
     animation: none;
+    opacity: 0;
   }
 }
 
@@ -5678,7 +5688,8 @@ code {
     overflow-wrap: anywhere;
   }
 }
-.act-earlier {
+.act-earlier,
+.chat-earlier {
   align-self: center;
   margin: 4px 0 8px;
 }

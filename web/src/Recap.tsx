@@ -1,8 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { get } from "./api";
+import { useEffect, useState } from "react";
 import { AppAvatar, IconBuild, IconChart, IconClipboard, IconExternal, IconPR, StatusIcon } from "./icons";
 import { COST_FLOOR, costOf, costWords, money, moneyDelta, nothingPriced, priceWords, sparkTop, type Price } from "./cost";
-import { ago, useHub } from "./live";
+import { ago, useData } from "./live";
 import { RiskChip } from "./Reviews";
 import { InlineMd, useToast } from "./ui";
 import { LargeTitle } from "./mobile";
@@ -344,42 +343,25 @@ function UsageSection({ u, words }: { u: Usage; words: string }) {
   );
 }
 
+/** The recap takes the hub a second or more to make: it isn't made again for every event, only when it's opened, for another period, on pull to refresh, and once a minute while it's seen. */
+const RECAP_EVERY = 60_000;
+
 export function RecapView() {
-  const hub = useHub();
   const toast = useToast();
   const [period, setPeriod] = useState<Period>(() => (localStorage.getItem("wh:recap") as Period) || "week");
-  const [data, setData] = useState<RecapData | null>(null);
-  const [error, setError] = useState<string | null>(null);
   const meta = PERIODS.find((p) => p.key === period)!;
-  const last = useRef(0);
-  const asked = useRef(0);
-  const load = useMemo(
-    () => () => {
-      const b = bounds(period);
-      const q = new URLSearchParams({ since: b.since.toISOString(), until: b.until.toISOString(), label: meta.words });
-      last.current = Date.now();
-      // Only the latest ask's answer shows: a slow first read for one
-      // period doesn't land under another's.
-      const ask = ++asked.current;
-      get<RecapData>(`/api/recap?${q}`).then(
-        (d) => ask === asked.current && (setData(d), setError(null)),
-        (e: Error) => ask === asked.current && setError(e.message),
-      );
-    },
-    [period, meta.words],
-  );
+  // The same within a day; another day, another recap.
+  const b = bounds(period);
+  const path = `/api/recap?${new URLSearchParams({ since: b.since.toISOString(), until: b.until.toISOString(), label: meta.words })}`;
+  // Only the latest ask's answer shows: a slow read for one period doesn't land under another's.
+  const { data, error } = useData<RecapData>(path, "none", { every: RECAP_EVERY });
   useEffect(() => {
     try {
       localStorage.setItem("wh:recap", period);
     } catch {
       /* private mode */
     }
-    load();
-  }, [period, load]);
-  // Follow the hub, at most every 15 seconds.
-  useEffect(() => {
-    if (Date.now() - last.current > 15000) load();
-  }, [hub.state, load]);
+  }, [period]);
 
   const copy = () => {
     if (!data) return;

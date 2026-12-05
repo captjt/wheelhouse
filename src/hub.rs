@@ -84,8 +84,51 @@ impl Shared {
         Shared(Arc::new(Mutex::new(core)))
     }
 
-    pub fn lock(&self) -> MutexGuard<'_, Core> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    /// The hub, to itself. Everything waits while it's held (an agent's
+    /// hook, an approval, every app's refresh), so a hold or a wait longer
+    /// than `SLOW_LOCK` is logged with where it was taken.
+    #[track_caller]
+    pub fn lock(&self) -> CoreGuard<'_> {
+        let at = std::panic::Location::caller();
+        let asked = std::time::Instant::now();
+        let guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let waited = asked.elapsed();
+        if waited >= SLOW_LOCK {
+            say!("waited {} ms for the hub's lock at {at}", waited.as_millis());
+        }
+        CoreGuard { guard, at, since: std::time::Instant::now() }
+    }
+}
+
+/// A hold of the hub's lock this long, or a wait for it, is logged.
+const SLOW_LOCK: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// The hub, held (`Shared::lock`).
+pub struct CoreGuard<'a> {
+    guard: MutexGuard<'a, Core>,
+    at: &'static std::panic::Location<'static>,
+    since: std::time::Instant,
+}
+
+impl std::ops::Deref for CoreGuard<'_> {
+    type Target = Core;
+    fn deref(&self) -> &Core {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for CoreGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Core {
+        &mut self.guard
+    }
+}
+
+impl Drop for CoreGuard<'_> {
+    fn drop(&mut self) {
+        let held = self.since.elapsed();
+        if held >= SLOW_LOCK {
+            say!("held the hub's lock {} ms, taken at {}", held.as_millis(), self.at);
+        }
     }
 }
 
