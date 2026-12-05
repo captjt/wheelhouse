@@ -2107,12 +2107,22 @@ async fn share_stop(State(shared): State<Shared>, Json(req): Json<ShareStop>) ->
     Ok(Json(json!({ "stopped": n })))
 }
 
+/// Every docket's full check. Each record checks on its own, so the hub's
+/// lock is taken for one docket at a time (checking hundreds at once held
+/// every agent's hook for over a second), off the async workers.
 async fn verify_all(State(shared): State<Shared>) -> ApiResult {
-    let core = shared.lock();
-    let mut reports = Vec::new();
-    for id in core.store.docket_ids().map_err(internal)? {
-        reports.push(core.verify_full(&id).map_err(internal)?);
-    }
+    let reports = tokio::task::spawn_blocking(move || {
+        let ids = shared.lock().store.docket_ids()?;
+        let mut reports = Vec::new();
+        for id in ids {
+            reports.push(shared.lock().verify_full(&id)?);
+        }
+        Ok::<_, anyhow::Error>(reports)
+    })
+    .await
+    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?
+    .map_err(internal)?;
+    let mut reports: Vec<_> = reports;
     reports.sort_by_key(|r| r.docket.trim_start_matches("D-").parse::<i64>().unwrap_or(0));
     Ok(Json(json!({ "ok": reports.iter().all(|r| r.ok), "dockets": reports })))
 }
@@ -3025,6 +3035,29 @@ mod tests {
             let chunk = tokio::time::timeout(Duration::from_secs(5), body.next()).await.expect("told, not left behind").unwrap().unwrap();
             seen.push_str(&String::from_utf8_lossy(&chunk));
         }
+    }
+
+    #[tokio::test]
+    async fn verifying_every_docket_checks_each_and_says_which_was_changed() {
+        let shared = Shared::new(crate::hub::test_core());
+        let app = router(shared.clone());
+        let mut ids = Vec::new();
+        for t in ["One", "Two", "Three"] {
+            let id = shared.lock().open(&Who::Owner, t, json!({})).unwrap();
+            shared.lock().append(&id, "note", &Who::Owner, Some("hi".into()), json!({})).unwrap();
+            ids.push(id);
+        }
+        let (st, v) = get_json(&app, "/api/verify").await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(v["ok"], true);
+        let got: Vec<&str> = v["dockets"].as_array().unwrap().iter().map(|r| r["docket"].as_str().unwrap()).collect();
+        assert_eq!(got, ids.iter().map(String::as_str).collect::<Vec<_>>(), "every docket, in order");
+        // An entry changed underneath: that docket fails, the others don't.
+        shared.lock().store.conn_for_tests().execute("UPDATE entries SET envelope = replace(envelope, 'a', 'b') WHERE docket = ?1 AND seq = 2", [&ids[1]]).unwrap();
+        let (_, v) = get_json(&app, "/api/verify").await;
+        assert_eq!(v["ok"], false);
+        let oks: Vec<bool> = v["dockets"].as_array().unwrap().iter().map(|r| r["ok"].as_bool().unwrap()).collect();
+        assert_eq!(oks, [true, false, true]);
     }
 
     #[tokio::test]
