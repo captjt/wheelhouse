@@ -2588,12 +2588,15 @@ async fn memory_stats(State(shared): State<Shared>) -> ApiResult {
         "embedding": crate::memory_find::embedding_on(),
         "model": crate::memory_find::MODEL,
         "llm": llm.name(),
-        // Only vectors made from a memory's text as it is now.
-        "vectors": count("SELECT COUNT(*) FROM memory WHERE expired_at IS NULL") - crate::memory_find::missing_vectors(core.store.conn(), usize::MAX).map_or(0, |m| m.len() as i64),
+        // Only vectors made from a memory's text as it is now; unknown when that can't be read.
+        "vectors": crate::memory_find::missing_vectors(core.store.conn(), usize::MAX).ok().map(|m| count("SELECT COUNT(*) FROM memory WHERE expired_at IS NULL") - m.len() as i64),
         "with_other_words": count("SELECT COUNT(*) FROM memory WHERE expired_at IS NULL AND alt != ''"),
         "live": count("SELECT COUNT(*) FROM memory WHERE expired_at IS NULL"),
         // Why the hub hands nothing out, when it doesn't.
         "off": crate::memory::hub_says_no(),
+        // What WH_MEMORY_LLM asked for, beside what took effect (`llm`): a
+        // `claude` that isn't found, or `api` with no key, falls back to off.
+        "llm_asked": std::env::var("WH_MEMORY_LLM").unwrap_or_default().trim(),
     });
     Ok(Json(v))
 }

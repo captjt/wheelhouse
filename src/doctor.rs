@@ -173,25 +173,7 @@ pub fn run() -> Result<()> {
         r.note("linear", "the hub has no key: it links issues a PR names, but can't read them", "wh setup-linear, so issues seed intents, comments come in, and intake works");
     }
     println!("\nMemory");
-    let mem = get("/api/memory/stats").unwrap_or_default();
-    let find = &mem["find"];
-    if let Some(why) = find["off"].as_str() {
-        r.note("memory", why, "unset WH_MEMORY_MODE and WH_MEMORY_AUTO for the hub, then wh up");
-    } else if find.is_object() {
-        let repos = mem["repos"].as_array().map_or(0, Vec::len);
-        let live = find["live"].as_i64().unwrap_or(0);
-        r.ok("memory", &format!("{live} memories in {repos} repos, handed to Claude Code with each prompt"));
-        if find["embedding"] == true {
-            let (vectors, model) = (find["vectors"].as_i64().unwrap_or(0), find["model"].as_str().unwrap_or("the model"));
-            r.ok("meaning", &format!("found by keywords and meaning ({model}; {vectors} of {live} embedded)"));
-        } else {
-            r.note("meaning", "found by keywords alone: the embedding model isn't here", "wh memory model (about 135 MB)");
-        }
-        match find["llm"].as_str() {
-            Some("off") | None => r.note("pick", "no model picks: the closest above a floor are handed out", "wh memory key, or WH_MEMORY_LLM=claude to use your Claude Code"),
-            Some(l) => r.ok("pick", &format!("a model picks from the shortlist ({l})")),
-        }
-    }
+    memory(&mut r);
 
     println!("\nApps");
     let app = ["/Applications/Wheelhouse.app".into(), crate::paths::home().join("Applications/Wheelhouse.app")].into_iter().find(|p: &std::path::PathBuf| p.exists());
@@ -256,4 +238,45 @@ fn finish(r: Report) -> Result<()> {
         (b, _) => bail!("{b} problem{} to fix.", if b == 1 { "" } else { "s" }),
     }
     Ok(())
+}
+
+/// How the hub's memory is set up: what it holds and hands out, and how a
+/// prompt's memories are found.
+fn memory(r: &mut Report) {
+    let Some(mem) = get("/api/memory/stats").filter(|m| m["find"].is_object()) else {
+        r.warn("memory", "the hub didn't say how its memory is set up: it may be older than this wh", "wh up, to run this build's hub");
+        return;
+    };
+    let find = &mem["find"];
+    if let Some(why) = find["off"].as_str() {
+        // The message starts with the variable that turned it off.
+        let var = why.split_whitespace().next().unwrap_or("WH_MEMORY_MODE");
+        r.note("memory", why, &format!("unset {var} in the shell you run wh up from, then wh up"));
+        if var == "WH_MEMORY_MODE" {
+            return;
+        }
+    }
+    let repos = mem["repos"].as_array().cloned().unwrap_or_default();
+    let n = |field: &str| repos.iter().map(|x| x[field].as_i64().unwrap_or(0)).sum::<i64>();
+    let (handed, waiting) = (n("accepted") + n("agent"), n("pending"));
+    let held = repos.iter().filter(|x| ["accepted", "agent", "pending"].iter().any(|f| x[*f].as_i64().unwrap_or(0) > 0)).count();
+    let wait = if waiting > 0 { format!(", {waiting} waiting for you (wh memory list --all)") } else { String::new() };
+    r.ok("memory", &format!("{handed} memories handed out as prompts fit them, in {held} repos{wait}"));
+    let live = find["live"].as_i64().unwrap_or(0);
+    if find["embedding"] == true {
+        let model = find["model"].as_str().unwrap_or("the model");
+        let vectors = find["vectors"].as_i64().map_or("?".to_string(), |v| v.to_string());
+        r.ok("meaning", &format!("found by keywords and meaning ({model}; {vectors} of {live} embedded)"));
+    } else {
+        r.note("meaning", "found by keywords alone: the embedding model isn't here", "wh memory model (about 135 MB)");
+    }
+    let asked = find["llm_asked"].as_str().unwrap_or("");
+    match find["llm"].as_str() {
+        Some("off") | None if asked == "claude" => {
+            r.warn("pick", "WH_MEMORY_LLM=claude, but the hub found no claude, so no model picks", "export WH_CLAUDE=<path to claude>, then wh up")
+        }
+        Some("off") | None if asked == "api" => r.warn("pick", "WH_MEMORY_LLM=api, but the hub has no key, so no model picks", "wh memory key, then wh up"),
+        Some("off") | None => r.note("pick", "no model picks: the closest above a floor are handed out", "wh memory key, for a model to pick"),
+        Some(l) => r.ok("pick", &format!("a model picks from the shortlist ({l})")),
+    }
 }

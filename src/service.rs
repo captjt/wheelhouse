@@ -149,6 +149,10 @@ pub fn up() -> Result<()> {
         "WH_CLAUDE",
     ] {
         if let Ok(v) = std::env::var(var) {
+            // A pane's own switch would become every session's.
+            if matches!(var, "WH_MEMORY_MODE" | "WH_MEMORY_AUTO") {
+                println!("note: {var}={v} goes to the hub, where it applies to every session; unset it here and run wh up again if it was meant for one pane");
+            }
             env.push_str(&format!("    <key>{var}</key><string>{}</string>\n", xml(&v)));
         }
     }

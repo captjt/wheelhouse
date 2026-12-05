@@ -1107,7 +1107,10 @@ pub fn fitted(repo: &str, q: &str, hits: &[(Mem, String)]) -> Option<(String, Ve
 /// Why no agent is handed anything with a prompt, whatever it asks: the
 /// hub's own `WH_MEMORY_MODE` or `WH_MEMORY_AUTO` is off.
 pub fn hub_says_no() -> Option<&'static str> {
-    if hub_off() {
+    let typo = std::env::var("WH_MEMORY_MODE").ok().is_some_and(|s| Mode::parse(&s).is_none());
+    if typo {
+        Some("WH_MEMORY_MODE on this hub isn't recall, index, digest or off, so it counts as off: agents are handed nothing")
+    } else if hub_off() {
         Some("WH_MEMORY_MODE is off on this hub: agents are handed nothing")
     } else if !auto_pick(None) {
         Some("WH_MEMORY_AUTO is off on this hub: prompts are handed nothing; agents can still wh recall")
