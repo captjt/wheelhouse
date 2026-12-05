@@ -283,10 +283,30 @@ fn codex_tail(rollout: &str) -> (Option<&'static str>, Option<String>) {
 }
 
 /// Codex threads that began in `cwd` from `from` on, not themselves subagents.
-fn codex_threads(conn: &rusqlite::Connection, cwd: &Path, from: i64) -> Vec<(String, i64)> {
-    conn.prepare("select id, created_at from threads where cwd = ?1 and created_at >= ?2 and source not like '{%'")
-        .and_then(|mut st| st.query_map(rusqlite::params![cwd.to_string_lossy(), from], |r| Ok((r.get(0)?, r.get(1)?)))?.collect())
-        .unwrap_or_default()
+/// Codex threads that began in `cwd` from `from` (seconds) on, skipping
+/// subagents. Every folder's are read at once into `listings`, the first
+/// time: one pass over Codex's threads rather than one for each claim.
+fn codex_threads(conn: &rusqlite::Connection, listings: &mut Option<HashMap<PathBuf, Vec<(String, i64)>>>, cwd: &Path, from: i64) -> Vec<(String, i64)> {
+    let all = listings.get_or_insert_with(|| {
+        let mut by: HashMap<PathBuf, Vec<(String, i64)>> = HashMap::new();
+        let rows: Vec<(String, String, i64)> = conn
+            .prepare("select cwd, id, created_at from threads where source not like '{%'")
+            .and_then(|mut st| st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect())
+            .unwrap_or_default();
+        for (cwd, id, t) in rows {
+            by.entry(PathBuf::from(cwd)).or_default().push((id, t));
+        }
+        by
+    });
+    all.get(cwd).into_iter().flatten().filter(|(_, t)| *t >= from).cloned().collect()
+}
+
+/// Folders' session listings, read once for a run of dockets: Claude
+/// Code's projects and Codex's threads.
+#[derive(Default)]
+struct Listings {
+    claude: HashMap<PathBuf, Vec<(String, i64)>>,
+    codex: Option<HashMap<PathBuf, Vec<(String, i64)>>>,
 }
 
 /// Every subagent under `thread`, nested ones too (`depth` counts down).
@@ -398,13 +418,7 @@ type AgyByFolder = HashMap<PathBuf, Vec<agentcli::AgyConversation>>;
 
 /// The docket's agents' sessions, each (app, session) once with the claim
 /// it's under, and Antigravity's conversations by folder (for subagents).
-fn collect(
-    claims: &[Claim],
-    conn: Option<&rusqlite::Connection>,
-    agy_root: &Path,
-    pi_root: &Path,
-    listings: &mut HashMap<PathBuf, Vec<(String, i64)>>,
-) -> (BTreeMap<(String, String), Session>, AgyByFolder) {
+fn collect(claims: &[Claim], conn: Option<&rusqlite::Connection>, agy_root: &Path, pi_root: &Path, listings: &mut Listings) -> (BTreeMap<(String, String), Session>, AgyByFolder) {
     let mut sessions: BTreeMap<(String, String), Session> = BTreeMap::new();
     let mut put = |app: &str, s: String, c: &Claim, t: i64| {
         sessions.entry((app.to_string(), s)).or_insert_with(|| (c.label.clone(), c.round, c.cwd.clone(), t));
@@ -413,7 +427,7 @@ fn collect(
         match &c.session {
             Some(s) => put("claude", s.clone(), c, c.from),
             None => {
-                for (s, t) in claude_sessions(listings, &c.cwd, c.from - SLACK) {
+                for (s, t) in claude_sessions(&mut listings.claude, &c.cwd, c.from - SLACK) {
                     if owner(claims, "claude", &c.cwd, t).is_some_and(|o| std::ptr::eq(o, c)) {
                         put("claude", s, c, t);
                     }
@@ -423,7 +437,7 @@ fn collect(
     }
     if let Some(conn) = conn {
         for c in claims.iter().filter(|c| c.app == "codex") {
-            for (s, t) in codex_threads(conn, &c.cwd, c.from - SLACK) {
+            for (s, t) in codex_threads(conn, &mut listings.codex, &c.cwd, c.from - SLACK) {
                 if owner(claims, "codex", &c.cwd, t).is_some_and(|o| std::ptr::eq(o, c)) {
                     put("codex", s, c, t);
                 }
@@ -499,7 +513,7 @@ pub struct Finder {
     conn: Option<rusqlite::Connection>,
     agy_root: PathBuf,
     pi_root: PathBuf,
-    claude: HashMap<PathBuf, Vec<(String, i64)>>,
+    listings: Listings,
     codex: Option<CodexTree>,
 }
 
@@ -526,7 +540,7 @@ fn codex_tree(conn: &rusqlite::Connection) -> CodexTree {
 
 impl Finder {
     pub fn new() -> Self {
-        Finder { conn: agentcli::codex_conn(), agy_root: agentcli::agy_home(), pi_root: agentcli::pi_sessions_root(), claude: HashMap::new(), codex: None }
+        Finder { conn: agentcli::codex_conn(), agy_root: agentcli::agy_home(), pi_root: agentcli::pi_sessions_root(), listings: Listings::default(), codex: None }
     }
 
     /// Every file a docket's agents wrote their model calls to: each
@@ -534,7 +548,7 @@ impl Finder {
     /// held the session over. For the recap's usage; a path is the same
     /// file however it's reached.
     pub fn transcripts(&mut self, claims: &[Claim]) -> Vec<Transcript> {
-        let (sessions, agy) = collect(claims, self.conn.as_ref(), &self.agy_root, &self.pi_root, &mut self.claude);
+        let (sessions, agy) = collect(claims, self.conn.as_ref(), &self.agy_root, &self.pi_root, &mut self.listings);
         let mut found: Vec<(String, PathBuf, String)> = Vec::new();
         let mut all = Vec::new();
         for ((app, session), (_, _, cwd, _)) in sessions {
@@ -612,7 +626,7 @@ pub fn of(claims: &[Claim]) -> Value {
     let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
     let conn = agentcli::codex_conn();
     let agy_root = agentcli::agy_home();
-    let (sessions, agy) = collect(claims, conn.as_ref(), &agy_root, &agentcli::pi_sessions_root(), &mut HashMap::new());
+    let (sessions, agy) = collect(claims, conn.as_ref(), &agy_root, &agentcli::pi_sessions_root(), &mut Listings::default());
     let (mut running, mut total, mut tokens) = (0, 0, 0i64);
     let mut agents = Vec::new();
     for ((app, session), (label, round, cwd, began)) in sessions {
@@ -749,6 +763,29 @@ mod tests {
     }
 
     #[test]
+    fn codex_threads_are_read_once_and_found_by_folder_and_time() {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "create table threads (id text, cwd text, created_at integer, source text);
+             insert into threads values ('a', '/w/one', 100, 'cli'), ('b', '/w/one', 200, 'cli'), ('c', '/w/two', 150, 'vscode'),
+               ('sub', '/w/one', 300, '{\"subagent\":{}}');",
+        )
+        .unwrap();
+        let mut memo = None;
+        assert_eq!(codex_threads(&c, &mut memo, Path::new("/w/one"), 0), [("a".to_string(), 100), ("b".to_string(), 200)], "not its subagents");
+        assert_eq!(codex_threads(&c, &mut memo, Path::new("/w/one"), 150), [("b".to_string(), 200)]);
+        assert_eq!(codex_threads(&c, &mut memo, Path::new("/w/two"), 0), [("c".to_string(), 150)]);
+        assert!(codex_threads(&c, &mut memo, Path::new("/w/none"), 0).is_empty());
+        // Read once: a thread begun since isn't seen by the same run.
+        c.execute_batch("insert into threads values ('d', '/w/one', 400, 'cli')").unwrap();
+        assert_eq!(codex_threads(&c, &mut memo, Path::new("/w/one"), 0).len(), 2);
+        assert_eq!(codex_threads(&c, &mut None, Path::new("/w/one"), 0).len(), 3, "the next run sees it");
+        // A Codex whose table isn't what's expected: none, not a failure.
+        let bad = rusqlite::Connection::open_in_memory().unwrap();
+        assert!(codex_threads(&bad, &mut None, Path::new("/w/one"), 0).is_empty());
+    }
+
+    #[test]
     fn a_codex_rollouts_end_says_whether_its_done() {
         let dir = std::env::temp_dir().join(format!("wh-subagents-{}", std::process::id()));
         let _gone = crate::hub::TestDir(dir.clone());
@@ -858,7 +895,7 @@ mod tests {
         ];
         let cs = claims(&es);
         assert_eq!(cs.iter().map(|c| c.app.as_str()).collect::<Vec<_>>(), ["pi", "pi"]);
-        let mut f = Finder { conn: None, agy_root: root.join("none"), pi_root: root.clone(), claude: HashMap::new(), codex: None };
+        let mut f = Finder { conn: None, agy_root: root.join("none"), pi_root: root.clone(), listings: Listings::default(), codex: None };
         let mut paths: Vec<PathBuf> = f.transcripts(&cs).into_iter().map(|t| t.path).collect();
         paths.sort();
         let mut want = vec![named.clone(), moved.clone()];
