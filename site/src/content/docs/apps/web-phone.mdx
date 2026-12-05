@@ -8,8 +8,8 @@ import Shot from "../../../components/Shot.astro";
 import Shots from "../../../components/Shots.astro";
 
 The hub serves the web app itself. It's the same Wheelhouse as
-Wheelhouse.app: the same lists, dockets, Chat, Reviews, Builds, Recap and
-Settings, on the same record.
+Wheelhouse.app: the same lists, dockets, Chat, Reviews, Builds, Memory, Recap
+and Settings, on the same record.
 
 ## In a browser
 
@@ -82,6 +82,36 @@ On a phone the app is laid out natively, not as a shrunken desktop:
   <Shot name="phone-active" alt="The Active list on the phone, grouped by what needs you, with a tab bar" />
   <Shot name="phone-chat" alt="Chat on the phone: your prompt, the agent's plan with a table, the files it kept, and the agent working, with a box to queue the next message" />
   <Shot name="phone-inbox" alt="The Inbox on the phone, with a prompt to approve and a question with its answers as buttons" />
+</Shots>
+
+## Memory
+
+**Memory**, in the sidebar (on a phone, under **More**), is what your agents
+know about each repo, one repo at a time. See [Memory](/features/memory/) for
+how it works.
+
+- **The list**, grouped by kind, each memory with how often agents got it and
+  when it was kept. Pick what to show: **All**, **Yours**, **Agents'**,
+  **Waiting** (for you to accept) or **New this week**. On a phone, that's one
+  menu beside List and Map.
+- **What would an agent get for…** Type a question and **Preview**: the
+  memories a Claude Code prompt would be handed, ranked, each with how close
+  it is in meaning and the floor it had to clear. One that was found but had
+  no room left in the hook says **Over budget**. Previewing hands nothing out.
+- **The map**, by meaning: close together means close in meaning, and bigger
+  means handed out more. Point at one (tap, on a phone) for its `[[links]]`.
+  Drag to pan, and scroll or pinch to zoom.
+- **A memory's page:** whose it is, who kept it and when, the whole memory,
+  where it came from, its earlier versions, every time it was handed to an
+  agent (with the docket), and the memories it links to, is linked from, and
+  sits closest to. **Make it mine** accepts an agent's note as yours;
+  **Retire** stops handing it out, and it stays on the record.
+- **On a docket,** its details list the memories its agent was given, each
+  with how many times.
+
+<Shots>
+  <Shot name="memory" alt="Memory in the web app: a repo's memories grouped by kind, with filters, the question box for a preview, and one memory open beside the list" />
+  <Shot name="phone-memory" alt="Memory on the phone: the repo, a menu to filter, List and Map, and each memory's name with how often it was handed out and a two-line summary" />
 </Shots>
 
 ## Light, dark, or the system's

@@ -24,6 +24,7 @@ running a second hub, tests, and odd setups.
   - .history/ whatever a save in Settings replaced, stamped with the time
 - ~/.local/state/wheelhouse/ the record, keys, kept files and socket (0700)
   - wh.sock the CLI's and the hooks' socket
+  - models/ the embedding model memory is found by meaning with (`wh memory model`)
 - ~/.local/share/wheelhouse/
   - review/ each PR's working state
   - build/ each Build's working state
@@ -106,6 +107,34 @@ a Linear key from the Keychain.)
 | `WH_LINEAR_OFF` | unset | Set it to never call Linear |
 | `WH_LABEL` | `dev.wheelhouse.hub` | The LaunchAgent's label. Another one makes a second hub (below) |
 | `WH_WEB_DIR` | built in | Serve the web app from a folder on disk instead of the copy built into `wh`. `wh serve` only |
+
+### Memory
+
+How agents get [memory](/features/memory/). Two of these work per session too:
+set `WH_MEMORY_MODE` or `WH_MEMORY_AUTO` in an agent's own environment, before
+it starts, and its hooks ask the hub for that. The hub's `off` wins over
+any session's.
+
+| Variable | Default | What it is |
+| --- | --- | --- |
+| `WH_MEMORY_MODE` | `recall` | What a Claude Code session gets when it starts: `recall`, a line on how many memories the repo has and how to look; `index`, a line on each memory; `digest`, the memories that fit the docket best, whole; `off`, no memory at all. A value it doesn't know is `off` |
+| `WH_MEMORY_AUTO` | on | Each prompt also gets the few memories closest to it. `0` or `off`: none, though agents can still `wh recall` |
+| `WH_MEMORY_AUTO_BUDGET` | `2000` | The most characters a prompt's memories take |
+| `WH_MEMORY_INDEX_BUDGET` | `6000` | The most characters `index` takes |
+| `WH_MEMORY_DIGEST_BUDGET` | `6000` | The most characters `digest` takes |
+| `WH_MEMORY_LLM` | a key kept for Wheelhouse, else off | The model that picks memories from the shortlist and writes each one's other words (Claude Haiku 5.5): `api`, with an Anthropic API key; `claude`, your own Claude Code, which your plan pays for, though its start-up often puts the pick past `WH_MEMORY_PICK_MS`; `off`, none. Unset, it's `api` only when `WH_ANTHROPIC_KEY` or `wh memory key` gives a key, so nothing is spent unless you set it up. Without a model, a prompt gets up to three from the top of the shortlist, each close enough in meaning (`WH_MEMORY_FLOOR`) |
+| `WH_ANTHROPIC_KEY` | the Keychain (`wh memory key`) | The key for `api`. With `WH_MEMORY_LLM=api`, `ANTHROPIC_API_KEY` works too |
+| `WH_ANTHROPIC_ENDPOINT` | Anthropic's Messages API | Where `api` calls go |
+| `WH_CLAUDE` | `claude` on PATH, `~/.local/bin/claude` or `~/.claude/local/claude` | The Claude Code `claude` uses |
+| `WH_MEMORY_EMBED` | on | `off`: find memories by keywords alone, even with the model fetched |
+| `WH_MEMORY_FLOOR` | `0.635` | How close in meaning a memory must be to a prompt to be handed out without a model's pick, from 0 to 1 |
+| `WH_MEMORY_PICK_MS` | `2500` | How long the hub waits for the model's pick, in milliseconds, from 300 to 3500. Past it, it's handed out as if there were no model |
+
+<Aside>
+`wh up` copies these into its LaunchAgent, all but the API keys: keep a key
+in the Keychain with `wh memory key`. `wh doctor` says how memory is found
+now.
+</Aside>
 
 ## A second hub
 

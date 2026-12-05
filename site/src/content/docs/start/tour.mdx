@@ -37,6 +37,15 @@ mark it done, or give it an intent and make it a Build.
 
 <Shot name="mac-chat" alt="Chat with an agent: your prompt, its plan with a table, the files it kept, and a box to queue the next message while it works" />
 
+## It already knows the repo
+
+You ask a new agent why the release build fails on a fresh clone. Before it
+reads a file, its prompt comes with a memory an agent kept last week: the
+build needs `protoc`, and where to get it. It checks the note against the repo
+and goes on from there. When it learns something the next session should
+know, it keeps that too. Later you open Memory and see every docket the note
+was handed to. See [Memory](/features/memory/).
+
 ## An agent hits a prompt
 
 It wants to run the migration tests. You're in another app, so you approve it
@@ -58,8 +67,9 @@ pane between turns.
 ## You're away from your desk
 
 You open the agent's docket on your phone and tell it to cover the 4xx case too.
-It's mid-turn, so the message waits and goes in when the turn ends. Its reply
-comes back as a push.
+It's mid-turn, so the message waits and goes in when the turn ends, even if
+it left a dev server running in the background. Its reply comes back as a
+push.
 
 ## Before you close a docket
 

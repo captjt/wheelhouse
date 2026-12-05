@@ -238,6 +238,26 @@ them. [DESIGN.md](../DESIGN.md) has the full design and its milestones.
       `wh up --workspace` on a Mac
 - [ ] A live test with other engineers on a real repo
 
+### Memory ([memory.md](memory.md))
+
+- [x] Signed `memory` entries per repo, versioned and forgotten on the
+      record, with a projection rebuilt from it: `wh remember`, `recall`,
+      `forget`, `memory list`, `accept`, `stats`
+- [x] Trust by who wrote it: a person's accepted, an agent's handed out at
+      once and labelled, an agent's change to a person's or a tainted one
+      held for a person; secrets refused
+- [x] Found in two steps: keywords and meaning (bge-small, in the hub,
+      fetched by `wh memory model`) fused, then a small model's pick or the
+      closest above a floor
+- [x] Handed to Claude Code by its hooks: a pointer at session start, the
+      closest to each prompt within a budget, every hand-out logged
+- [x] `wh memory import` for Claude Code memory folders, again later for
+      what changed
+- [x] Memory in both apps: the list, a memory's page, the map by meaning,
+      what an agent would get for a question, and each docket's
+- [ ] Memory shared with a team's workspace
+- [ ] Hand-outs for Codex, Antigravity and Pi
+
 ## Next
 
 ### Build after the PR opens

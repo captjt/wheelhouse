@@ -10,7 +10,9 @@
 #   calls; an intent with acceptance; files kept with a docket; a message
 #   to you with options;
 # - Review history for acme/storefront, imported from a made-up
-#   rex-reviewer ledger.
+#   rex-reviewer ledger;
+# - acme/api's memory: people's and agents' notes, one waiting on a change,
+#   one held for untrusted input, handed to the agents by their prompts.
 #
 # The hub follows that world through scripts/fake-rex and scripts/fake-hc, with its own HOME,
 # state, socket and port; GitHub and Linear are stand-ins and nothing
@@ -61,6 +63,7 @@ echo '{"terminals": [], "sent": [], "keys": [], "focused": [], "restarts": 0, "n
   chmod +x run-tests lint
   printf 'export function deliver() {}\n' >deliver.ts
   git add -A && git commit --quiet -m "chore: start"
+  git remote add origin https://github.com/acme/api.git
 )
 
 # --- The world --------------------------------------------------------------
@@ -144,12 +147,22 @@ jq -n --arg at "$(ago 12)" \
 
 # --- The hub ----------------------------------------------------------------
 
+# Memory by meaning needs the embedding model (`wh memory model`): yours,
+# linked in read-only, when you have it. Without it the map is empty and
+# memories are found by keywords.
+model="${WH_STATE:-$HOME/.local/state/wheelhouse}/models"
+if [ -d "$model/bge-small-en-v1.5" ]; then
+  mkdir -p "$demo/state/models"
+  ln -s "$model/bge-small-en-v1.5" "$demo/state/models/bge-small-en-v1.5"
+fi
+
 export HOME="$demo/home" WH_STATE="$demo/state" WH_SOCKET="$demo/wh.sock" WH_HTTP="127.0.0.1:$port" \
   WH_TAILNET=off WH_NOTIFY=off WH_LINEAR_KEY=demo WH_LINEAR_ENDPOINT=http://127.0.0.1:9 \
   WH_REX="$here/fake-rex" WH_WORLD="$demo/world.json" \
   WH_HC="$here/fake-hc" WH_HC_WORLD="$demo/hc.json" WH_HERDR_APP=/usr/bin/true \
   WH_GH="$demo/gh" WH_REVIEW_CONFIG="$demo/review.lua" WH_BUILD_CONFIG="$demo/build.lua" \
-  REX_REVIEWER_STATE_DIR="$demo/reviewer" WH_LISTENER="$here/fake-listener" USER=you
+  REX_REVIEWER_STATE_DIR="$demo/reviewer" WH_LISTENER="$here/fake-listener" USER=you \
+  WH_MEMORY_LLM=off
 # Claude Code's hooks, in the made-up HOME, so the app shows them on. Never
 # your own config, even when this runs inside Claude Code.
 unset CLAUDE_CONFIG_DIR CODEX_HOME HC_TERMINAL_ID HC_SCOPE HC_TERMINAL_SOCKET
@@ -170,11 +183,58 @@ hook() { # pane (a Rex block's label, or herdr:tN) event payload
   case $b in herdr:*) ;; *) b="block:$b" ;; esac
   api -X POST "$base/api/hook" -d "$(jq -n --arg b "$b" --arg e "$2" --argjson p "$3" '{event: $e, agent: "claude-code", block: $b, payload: $p}')" >/dev/null
 }
-prompt() { hook "$1" UserPromptSubmit "$(jq -n --arg t "$2" --arg s "s-${1#herdr:}" '{session_id: $s, prompt: $t}')"; }
+# A prompt carries its pane's folder, as Claude Code's do: acme/api's get its memory.
+prompt() {
+  local cwd=""
+  case $1 in webhooks | checkout | search | migrations) cwd="$demo/home/code/acme-api" ;; esac
+  hook "$1" UserPromptSubmit "$(jq -n --arg t "$2" --arg s "s-${1#herdr:}" --arg c "$cwd" '{session_id: $s, prompt: $t} + (if $c == "" then {} else {cwd: $c} end)')"
+}
 reply() { hook "$1" Stop "$(jq -n --arg t "$2" '{last_assistant_message: $t}')"; sleep 4; }
 
 for b in webhooks checkout pricing docs; do
   hook "$b" SessionStart "$(jq -n --arg s "s-$b" '{session_id: $s, source: "startup"}')"
+done
+# acme/api's memory, before the prompts, so they're handed some. Yours
+# (no pane), then agents' (from their panes), one change waiting on yours,
+# and one held for the untrusted input it came from.
+remember() { api -X POST "$base/api/memory" -d "$(jq -n --arg r acme/api "$@" '$ARGS.named + {repo: $r} | if .cites then .cites |= split(",") else . end | if .taint then .taint |= [.] else . end')" | jq -r .id; }
+retries=$(remember --arg type decision --arg subject webhook-retries --arg summary "Retry a 5xx or a timeout 3 times with backoff and jitter; a 4xx is final" \
+  --arg cites "docs/webhooks.md,D-41" --arg aka "webhooks lost when the endpoint is down; how many times do we resend" \
+  --arg body "Webhook deliveries that fail with a 5xx or time out are retried 3 times, waiting 1s, 2s and 4s, each with up to 250 ms of jitter so one outage doesn't make every retry land at once. A 4xx is final: the endpoint said no, and resending won't change its mind. Each retry reuses the delivery id as its idempotency key ([[idempotency-keys]]), and is logged ([[retry-logging]]). Tested with the fake clock ([[fake-clock]]).")
+remember --arg type decision --arg subject idempotency-keys --arg summary "POSTs that create things take an Idempotency-Key, kept 24 hours" \
+  --arg body "POST endpoints that create things take an \`Idempotency-Key\` header; the response is kept in Redis for 24 hours and replayed for the same key. Webhook retries send the delivery id as the key, so a receiver sees each event once." >/dev/null
+pnpm=$(remember --arg type convention --arg subject pnpm-filter --arg summary "Run one package's tests with pnpm test --filter; the whole suite takes 9 minutes" \
+  --arg aka "tests are slow; how do I run only the webhook tests" \
+  --arg body "Run one package's tests with \`pnpm test --filter <package>\`, such as \`pnpm test --filter webhooks\`. The root \`pnpm test\` runs every package and takes about 9 minutes.")
+remember --arg type convention --arg subject fake-clock --arg summary "Tests that wait use the fake clock in test/clock.ts, never real timers" \
+  --arg body "Anything that waits (retries, timeouts, debounces) is tested with the fake clock in \`test/clock.ts\`: \`clock.advance(4000)\` instead of sleeping. Real timers made the webhook tests take 40 seconds and flake on CI." >/dev/null
+remember --arg type gotcha --arg subject migrations-on-the-replica --arg summary "Add columns with IF NOT EXISTS: the replica may have them already" \
+  --arg cites "D-38" --arg aka "migration fails on the replica: column already exists" \
+  --arg body "Migrations run on the primary and reach the replica by replication, but a hotfix once added \`orders.region\` to the replica by hand. Write \`ADD COLUMN IF NOT EXISTS\`, and check the replica's schema before a migration that touches it." >/dev/null
+remember --arg type convention --arg subject money-in-cents --arg summary "Money is integer cents (the Cents type), never floats" \
+  --arg body "Money is integer cents everywhere, typed \`Cents\`. The pricing service sends prices as strings; parse them with \`Cents.parse\`, never \`parseFloat\`." >/dev/null
+remember --arg type convention --arg subject problem-json-errors --arg summary "Errors are problem+json with a stable type URL; clients switch on type" \
+  --arg body "Errors are RFC 9457 \`application/problem+json\` with a stable \`type\` URL under https://api.acme.dev/problems/. Clients switch on \`type\`, never on \`detail\`, which is for people and may change." >/dev/null
+remember --arg type gotcha --arg subject openapi-is-generated --arg summary "docs/openapi.yaml is generated: edit the handlers' annotations" \
+  --arg body "\`docs/openapi.yaml\` is generated from the handlers' annotations by \`pnpm openapi\`. A hand edit is overwritten by the next build." >/dev/null
+remember --arg type preference --arg subject no-friday-deploys --arg summary "No deploys after 3 pm Pacific on Fridays" \
+  --arg body "No production deploys after 3 pm Pacific on a Friday. Merging is fine; the deploy waits for Monday." >/dev/null
+remember --arg type convention --arg subject retry-logging --arg summary "Each retry logs webhook.retry with attempt and delivery_id" --arg block block:webhooks \
+  --arg body "Each webhook retry logs \`webhook.retry\` with \`attempt\` (1 to 3) and \`delivery_id\`. Support searches the logs by delivery id, so every line about a delivery carries it." >/dev/null
+remember --arg type gotcha --arg subject cart-fixtures --arg summary "Build test carts with cartFrom(items): makeCart skips the tax lines" --arg block block:checkout \
+  --arg aka "checkout totals off by the tax in tests after the cart refactor" \
+  --arg body "Since the cart refactor, test carts come from \`cartFrom(items)\`. The old \`makeCart\` still exists but leaves out the tax lines, so totals come out short by the tax and the checkout tests fail on amounts." >/dev/null
+remember --arg type convention --arg subject pnpm-filter --arg replaces "$pnpm" --arg block block:search \
+  --arg summary "Run one package's tests with pnpm test --filter, with --run outside watch mode" \
+  --arg body "Run one package's tests with \`pnpm test --filter <package> -- --run\`. Without \`--run\`, Vitest stays in watch mode and an agent's command never ends." >/dev/null
+remember --arg type reference --arg subject public-rate-limit --arg taint "acme/api#88 review comment" --arg block block:migrations \
+  --arg summary "The public API allows 600 requests a minute per key" \
+  --arg body "The public API's rate limit is 600 requests a minute per key, with a burst of 50, per a reviewer on acme/api#88." >/dev/null
+# Their meaning, worked out in the background, before any prompt asks.
+for _ in $(seq 120); do
+  [ "$(sqlite3 "$demo/state/wheelhouse.db" "select count(*) from memory_vec" 2>/dev/null || echo 0)" -ge 12 ] && break
+  [ -d "$demo/state/models" ] || break
+  sleep 0.5
 done
 prompt webhooks "Retry failed webhook deliveries with backoff. A 5xx or a timeout is retried up to 3 times; a 4xx isn't. Tests for both."
 cat >"$demo/reply-webhooks.md" <<'EOF'
@@ -379,6 +439,19 @@ shot() { node "$here/shot.mjs" "$@" >/dev/null && echo "wrote ${2#"$root"/}"; }
 intent_js='document.querySelector(".docket-main")?.scrollTo(0, 0)'
 record_js='document.querySelector(".verify-chip")?.click(); new Promise(r => setTimeout(r, 900))'
 runtimes_js='document.getElementById("set-runtimes")?.scrollIntoView(); new Promise(r => setTimeout(r, 300))'
+# Memory: acme/api's list with webhook-retries open, the map, and what an
+# agent would get for a question.
+short=$(printf %s "${retries#sha256:}" | cut -c1-12)
+mem="#/memory/acme/api/@$short"
+map_js="[...document.querySelectorAll('[aria-label=View] button')].find(b => b.textContent === 'Map')?.click(); new Promise(r => setTimeout(r, 2500))"
+ask_js="(async () => {
+  const i = document.querySelector('.mem-ask input');
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(i, 'Why did the migration fail on the replica?');
+  i.dispatchEvent(new Event('input', { bubbles: true }));
+  await new Promise(r => setTimeout(r, 200));
+  [...document.querySelectorAll('.mem-ask button')].find(b => b.textContent === 'Preview')?.click();
+  await new Promise(r => setTimeout(r, 1500));
+})()"
 artifact_js='[...document.querySelectorAll(".art-card")].find(c => c.textContent.includes("Retry design"))?.click(); new Promise(r => setTimeout(r, 900))'
 # Images: a screenshot pasted into the composer and marked up (a box, an
 # arrow, two pins and their notes); the docket with what was sent and the
@@ -433,6 +506,10 @@ for look in light dark; do
   shot "$base/#/reviews" "$images/reviews-$look.png" "$look" desktop
   shot "$base/#/d/$W" "$images/record-$look.png" "$look" desktop "$record_js"
   shot "$base/#/recap" "$images/recap-$look.png" "$look" desktop
+  shot "$base/$mem" "$images/memory-$look.png" "$look" desktop
+  shot "$base/$mem" "$images/memory-map-$look.png" "$look" desktop "$map_js"
+  shot "$base/#/memory/acme/api" "$images/memory-ask-$look.png" "$look" desktop "$ask_js"
+  shot "$base/#/memory/acme/api" "$images/phone-memory-$look.png" "$look" phone
   shot "$base/#/d/$W/changes" "$images/changes-$look.png" "$look" desktop
   shot "$base/#/d/$W" "$images/call-$look.png" "$look" desktop 'document.querySelector(".calls")?.scrollIntoView({block: "start"})'
   shot "$base/#/settings" "$images/settings-$look.png" "$look" desktop
@@ -451,8 +528,12 @@ done
 # screen recording for your terminal, as screencapture does.
 if swift --version 2>/dev/null | grep -qE "Swift version (6\.[2-9]|[7-9])"; then
   (cd "$root/mac" && swift build -c release --product Wheelhouse >/dev/null)
-  WH_APP_HUB="$base" WH_SNAP_HERDR="$L" "$root/mac/.build/release/Wheelhouse" --snapshot "$images" \
-    --only "${MAC_SHOTS:-docket,inbox,chat,reviews,board,record,quick,shortcuts,window,menubar,verify,settings-orders,settings-agents,settings-guides,agents,docket-herdr,images}" | sed "s|$root/||"
+  # The Review docket, by its PR: its number moves as other dockets open first.
+  review=$(api "$base/api/state" | jq -r '[.dockets[] | select(.title | test("storefront#212"))][0].id // empty')
+  [ -n "$review" ] || { echo "no Review docket for storefront#212 in the made-up world" >&2; exit 1; }
+  WH_APP_HUB="$base" WH_SNAP_HERDR="$L" WH_SNAP_MEMORY="$short" WH_SNAP_GIVEN="$W" \
+    WH_SNAP_REVIEW="$review" "$root/mac/.build/release/Wheelhouse" --snapshot "$images" \
+    --only "${MAC_SHOTS:-docket,inbox,chat,reviews,board,record,quick,shortcuts,window,menubar,verify,settings-orders,settings-agents,settings-guides,agents,docket-herdr,images,memory,memory-map,docket-memory}" | sed "s|$root/||"
 else
   echo "skipped Wheelhouse.app's shots: they need Xcode 26 (Swift 6.2)"
 fi

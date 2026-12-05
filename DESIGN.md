@@ -552,6 +552,8 @@ Build also gains pre-review by landing second.
 | Names | The app is Wheelhouse.app, the CLI is `wh`, and Rex actions start with `wh_` | proposed |
 | Layout | One `wheelhouse` session per runtime (a Rex session, a Herdr space), with a tab per staffed docket and a pane per task | proposed |
 | Runtime | Rex and Herdr, behind the four verbs, followed at once; new agents open on one (`runtime`, Rex by default) | built |
+| Memory | Per repo, on the record as signed `memory` entries, handed to Claude Code by its hooks (the pointer at session start, the closest to each prompt) and logged. Trust follows who wrote it: an agent's is used at once, labelled; an agent's change to a person's, or one written after untrusted input, waits for a person (docs/memory.md) | built |
+| Between turns | A message or queued prompt goes into an agent between turns. Rex reports Claude Code working while a background task runs, so its own Stop hook (from the pane's session, no prompt since) also counts, with the pane read again before typing: Claude Code in the foreground, nothing waiting, no turn on screen | built |
 
 ## Not in v1
 

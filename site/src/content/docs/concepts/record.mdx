@@ -74,6 +74,29 @@ isn't a defense against a hostile agent with your account. See
 [Security](/reference/security/).
 </Aside>
 
+## Memory on the record
+
+A repo's [memories](/features/memory/) are on the record too, on a docket of
+their own: **Memory: acme/api**, made the first time something is remembered
+there, and closed, since it's kept rather than worked. Each memory is one
+signed `memory` entry, written by you, an agent or the hub, so how sure it is
+follows who signed it.
+
+- **A newer version** is a new entry that names the one it replaces. The old
+  one stays, marked replaced.
+- **Forgetting** (Retire, or `wh forget`) is a version with no text. The
+  memory stops being handed out, and every earlier version stays on the
+  record.
+- **Accepting** an agent's memory is the same text again, signed by you.
+
+Nothing is deleted. The hub works out the memories you see, and indexes them
+for search, from these entries, and rebuilds them whenever the way it reads
+them changes. A memory's vectors and other words aren't on the record: they're
+worked out from its text, and made again when the text changes.
+
+Since a memory is signed, it can't be scrubbed later. That's why Wheelhouse
+refuses a memory that looks like it holds a secret.
+
 ## Exporting a record
 
 A docket's record exports as JSON lines that check without the hub, with only

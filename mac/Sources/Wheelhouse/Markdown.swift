@@ -200,7 +200,7 @@ private struct Converter {
             case let l as Markdown.Link:
                 var s = st
                 // Only links that go somewhere safe: the web, mail, or a docket.
-                if let d = l.destination, let u = URL(string: d), ["https", "http", "mailto", "wheelhouse"].contains(u.scheme?.lowercased() ?? "") { s.link = u }
+                if let d = l.destination, let u = URL(string: d), ["https", "http", "mailto", "wheelhouse", Flavor.scheme].contains(u.scheme?.lowercased() ?? "") { s.link = u }
                 out += inline(Array(l.children), s, sz)
             case let i as Markdown.Image: out += plain(i.plainText.isEmpty ? "image" : i.plainText, st, sz)
             case is SoftBreak: out += plain(breaks ? "\n" : " ", st, sz)

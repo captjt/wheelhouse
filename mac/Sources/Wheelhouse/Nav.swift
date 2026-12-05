@@ -4,7 +4,7 @@ import SwiftUI
 
 /// The sidebar's places.
 enum Place: Hashable {
-    case inbox, reviews, builds, active, all, done, agents, recap, team
+    case inbox, reviews, builds, active, all, done, agents, recap, memory, team
     case session(String)
 
     var title: String {
@@ -17,6 +17,7 @@ enum Place: Hashable {
         case .done: "Done"
         case .agents: "Agents"
         case .recap: "Recap"
+        case .memory: "Memory"
         case .team: "Team"
         case let .session(s): s
         }
@@ -32,13 +33,14 @@ enum Place: Hashable {
         case .done: "checkmark.circle"
         case .agents: "terminal"
         case .recap: "chart.bar.xaxis"
+        case .memory: "book.closed"
         case .team: "person.2"
         case .session: "rectangle.split.3x1"
         }
     }
 
-    /// Its key in the Go menu (⌘1…⌘8) and after G (as in the web app).
-    static let order: [(Place, String)] = [(.inbox, "i"), (.reviews, "r"), (.builds, "b"), (.active, "a"), (.all, "d"), (.done, "x"), (.agents, "n"), (.recap, "p")]
+    /// Its key in the Go menu (⌘1…⌘9) and after G (as in the web app).
+    static let order: [(Place, String)] = [(.inbox, "i"), (.reviews, "r"), (.builds, "b"), (.active, "a"), (.all, "d"), (.done, "x"), (.agents, "n"), (.recap, "p"), (.memory, "m")]
 
     /// Which dockets a list shows.
     func shows(_ d: Docket) -> Bool {

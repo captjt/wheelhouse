@@ -70,7 +70,25 @@ Optional:
    - `~/.gemini/config/GEMINI.md`, for Antigravity
    - `~/.pi/agent/AGENTS.md`, for Pi
 
-4. Turn on tab completion. In `~/.zshrc`:
+4. Memory. Claude Code sessions get it from the start, found by keywords. To
+   find memories by meaning too, fetch the embedding model (about 135 MB):
+
+   ```sh
+   wh memory model
+   ```
+
+   For a model to pick the best few for each prompt, keep an Anthropic API key
+   with `wh memory key`. Without one, a prompt gets the closest few, which
+   finds nearly as many. To bring in what
+   Claude Code already remembers about a repo, import its memory folder:
+
+   ```sh
+   wh memory import ~/.claude/projects/-Users-you-src-api/memory --repo acme/api
+   ```
+
+   See [Memory](/features/memory/).
+
+5. Turn on tab completion. In `~/.zshrc`:
 
    ```sh
    eval "$(wh completions zsh)"
@@ -81,12 +99,12 @@ Optional:
    titles, your messages and their options, agents' addresses for
    `wh send --to`, and the PRs Review follows.
 
-5. Optional, your phone. `wh web --publish` serves the app on your tailnet at
+6. Optional, your phone. `wh web --publish` serves the app on your tailnet at
    `https://<your-mac>.ts.net:7500`, to your Tailscale user only. Open it in
    Safari and add it to your Home Screen for the app and its notifications. See
    [Web and phone](/apps/web-phone/).
 
-6. Optional, Linear. `wh setup-linear` stores a read-only API key in the
+7. Optional, Linear. `wh setup-linear` stores a read-only API key in the
    Keychain, so dockets can link issues and Build can start from them.
 
 </Steps>

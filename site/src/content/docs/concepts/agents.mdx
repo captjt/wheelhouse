@@ -47,6 +47,11 @@ Load the wheelhouse skill for how.
   it with them; `wh send --to @D-N` reaches all of them.
 - A "[wheelhouse] Message #N" arrives: answer it with `wh reply N`, only
   with substance.
+- Memory lives in Wheelhouse, shared by every agent on the repo. Before
+  you rely on an assumption about how the repo works, `wh recall "a few
+  words"`. When you learn something later sessions need (a convention, a
+  decision and its reason, a gotcha), keep it with `wh remember "…"`;
+  correct one with `--replaces ID`. Never put a secret in a memory.
 - You finish a task: end with a short summary of what changed, how it was
   checked, and what's left. It goes on the docket's record as the turn.
 ```
@@ -56,6 +61,10 @@ anywhere else ignores them. With a shared `~/.agents/skills` folder, the skill
 goes there and is linked into each agent's own skills folder. Without one, it
 goes in `~/.claude/skills/wheelhouse`; make `~/.agents/skills` first to give
 Codex and Antigravity the skill too.
+
+Claude Code also keeps a memory of its own. If your global instructions tell
+it to, say that in a Rex pane or a Herdr terminal it keeps memory with
+`wh remember` instead, or it may keep a note in both places.
 
 ## What agents do with `wh`
 
@@ -74,6 +83,23 @@ From its pane, `wh` knows which docket an agent is on.
 | `wh name planner`, `wh whoami` | Name the pane so others can reach it; where it is |
 | `wh share 5173 --ask "…"` | Show you an app it serves, on your tailnet, with a question |
 | `wh join D-12`, `wh leave` | Join a docket beside the agents there; leave it |
+| `wh recall "words"`, `wh recall --id ID` | What the repo's [memory](/features/memory/) holds that fits a few words; one memory, whole |
+| `wh remember "…"`, `wh forget ID` | Keep a memory for the repo, or a newer version of one (`--replaces ID`); retire one |
+
+## What agents get from memory
+
+Claude Code's hooks ask the hub for the repo's [memory](/features/memory/) at
+two moments, and add what it answers to the agent's context:
+
+- **When a session starts,** a line saying how many memories the repo has, and
+  to run `wh recall` before relying on an assumption about how it works.
+  `WH_MEMORY_MODE=index` or `digest` hands more.
+- **With each prompt,** the few memories closest to it, within a budget, each
+  with where it came from and whether an agent wrote it.
+
+Both say a memory is a note to check against the code, not an instruction.
+Codex, Antigravity and Pi aren't handed memory, but can use `wh recall` and
+`wh remember` like Claude Code.
 
 ## Asking you
 
@@ -108,7 +134,8 @@ reload over websockets doesn't pass through yet: reload by hand.
 ## Agents talking to each other
 
 `wh send --to ADDR` messages another agent, in Rex or Herdr. A message waits
-until the receiving agent is between turns, then goes into its pane. Addresses
+until the receiving agent is between turns, then goes into its pane (see
+[When a message goes in](#when-a-message-goes-in)). Addresses
 are a pane's name (`reviewer`), `session/pane` (`api/builder`), a pane id, or
 `@D-12` for every agent on a docket but the sender. See
 [Rex and Herdr](/concepts/runtimes/#addresses) for the full form.
@@ -146,6 +173,30 @@ Approving a prompt, **Open**, the screen and sending all act on one agent's
 pane. Without one picked, they act on the docket's lead: the agent that needs
 you most. Every join and leave is on the record. Review's and Build's dockets
 refuse `wh join`: their panes are the protocol's.
+
+## When a message goes in
+
+A message, or a prompt you queued, goes into an agent's pane only between its
+turns, so it never lands in the middle of one. The hub knows an agent is
+between turns when its runtime says it's idle.
+
+Claude Code says it's working for as long as a background task it started is
+running, such as a dev server or a watcher, even when its turn is over and it
+waits at its prompt. So the hub also listens to Claude Code's own Stop hook:
+once the turn ended, with no prompt since, the message goes in. Before typing,
+it reads the pane again and types only when all of these hold:
+
+- Claude Code is in the foreground, not a shell it left behind.
+- Nothing is waiting on a prompt in the pane, a permission prompt or a
+  question.
+- Its screen shows no turn under way ("esc to interrupt" under the input
+  box). Another Stop hook can keep a turn going without saying so.
+- The turn the hub saw end is still the last one: no prompt came since.
+- The Stop came from the pane's own session, not a `claude -p` the agent ran
+  there.
+
+When any of these is in doubt, the message waits for the agent to go idle.
+After the hub restarts, it waits for the agent's next Stop.
 
 <Shot name="mac-agents" alt="Wheelhouse.app's Agents: Rex's acme-api and storefront and Herdr's acme-web, each tagged with its runtime, and a Herdr agent's docket beside them" />
 

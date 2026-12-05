@@ -178,6 +178,8 @@ fn migrate(conn: &Connection) -> Result<()> {
         conn.execute_batch("ALTER TABLE messages ADD COLUMN preview TEXT")?;
     }
     conn.execute_batch("CREATE INDEX IF NOT EXISTS entries_id ON entries(docket, id)")?;
+    // Memory counts its entries on each write (crate::memory::rebuild_if_stale).
+    conn.execute_batch("CREATE INDEX IF NOT EXISTS entries_kind ON entries(kind)")?;
     // The first `usage` (keyed by path) never shipped: it's derived, so it's
     // made again, and the next snapshot keeps everything on disk anew.
     if has("usage", "path")? {
@@ -195,6 +197,8 @@ fn migrate(conn: &Connection) -> Result<()> {
     if !has("messages", "entry")? {
         conn.execute_batch("ALTER TABLE messages ADD COLUMN entry TEXT; CREATE INDEX IF NOT EXISTS messages_entry ON messages(entry)")?;
     }
+    conn.execute_batch(crate::memory::SCHEMA)?;
+    crate::memory::migrate(conn)?;
     // A prompt the hub was typing when it stopped may or may not have gone
     // in: it's never typed again.
     conn.execute_batch("UPDATE prompt_queue SET status = 'cancelled' WHERE status = 'sending'")?;
@@ -219,6 +223,16 @@ impl Store {
         conn.execute_batch(SCHEMA)?;
         migrate(&conn)?;
         Ok(Store { conn })
+    }
+
+    /// The connection, for a module that keeps derived tables of its own
+    /// (`crate::memory`).
+    pub(crate) fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
+    pub(crate) fn conn_mut(&mut self) -> &mut Connection {
+        &mut self.conn
     }
 
     #[cfg(test)]

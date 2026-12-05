@@ -45,11 +45,26 @@ pub struct Tracked {
     /// A prompt Wheelhouse already recorded (one it started the agent with,
     /// or sent mid-turn): the agent's own hook reports it again, once.
     pub pending_prompt: Option<String>,
+    /// When the agent's own Stop hook said its turn ended, with no prompt
+    /// since: it's at its prompt, whatever its runtime says. Claude Code
+    /// reports itself working while a background task runs (a dev server,
+    /// a watcher), between turns too, and messages would wait for that.
+    pub turn_ended: Option<String>,
 }
 
 impl Tracked {
     fn on(docket: &str, app: &str, session: Option<String>) -> Self {
-        Tracked { docket: docket.to_string(), app: app.to_string(), session, state: None, root: None, blocked_seen: None, missing_since: None, pending_prompt: None }
+        Tracked {
+            docket: docket.to_string(),
+            app: app.to_string(),
+            session,
+            state: None,
+            root: None,
+            blocked_seen: None,
+            missing_since: None,
+            pending_prompt: None,
+            turn_ended: None,
+        }
     }
 }
 
@@ -522,6 +537,10 @@ pub fn hook(core: &mut Core, event: &str, app: &str, block: &str, p: &Value) -> 
 
     match event {
         "SessionStart" => {
+            // A new, resumed or cleared session hasn't ended a turn yet.
+            if let Some(t) = core.agents.by_block.get_mut(block) {
+                t.turn_ended = None;
+            }
             let Some(s) = session else { return Ok(json!({})) };
             let t = core.agents.by_block[block].clone();
             if let Some(d) = resumed {
@@ -557,6 +576,11 @@ pub fn hook(core: &mut Core, event: &str, app: &str, block: &str, p: &Value) -> 
             }
         }
         "UserPromptSubmit" | "PreInvocation" => {
+            // A turn starts, whoever's prompt it is: yours, a message, or the
+            // harness's own (a task's notification).
+            if let Some(t) = core.agents.by_block.get_mut(block) {
+                t.turn_ended = None;
+            }
             // Antigravity calls PreInvocation before every model call in a
             // turn, repeating the prompt: only the first (0) is a new one.
             if event == "PreInvocation" && p["invocationNum"].as_i64().is_some_and(|n| n > 0) {
@@ -592,6 +616,14 @@ pub fn hook(core: &mut Core, event: &str, app: &str, block: &str, p: &Value) -> 
             // fires when you cancel or it fails, with no new words.
             if matches!(p["terminationReason"].as_str(), Some("USER_CANCELED" | "ERROR")) {
                 return Ok(json!({}));
+            }
+            // Only the pane's own session's: a `claude -p` the agent runs
+            // inherits its pane, and fires these hooks mid-turn.
+            if let Some(t) = core.agents.by_block.get_mut(block)
+                && session.is_some()
+                && t.session.as_deref() == session
+            {
+                t.turn_ended = Some(crate::time::now_ms());
             }
             let msg = p["last_assistant_message"].as_str().map(str::to_string).filter(|s| !s.trim().is_empty()).or_else(|| p["transcriptPath"].as_str().and_then(agy_last_message));
             if let Some(msg) = msg {

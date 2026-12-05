@@ -109,11 +109,50 @@ pub fn up() -> Result<()> {
     // SHELL too: agents get your interactive shell's PATH, from the shell you use.
     // And what makes a second hub one: its label, config and what it leaves alone.
     for var in [
-        "WH_STATE", "WH_SOCKET", "WH_HTTP", "WH_TAILNET", "WH_REX", "WH_HC", "WH_HERDR_APP", "WH_RUNTIME", "WH_OWNER", "WH_LABEL", "WH_FLAVOR", "WH_CONFIG", "WH_SETTINGS",
-        "WH_NOTIFY", "WH_LINEAR_OFF", "WH_REVIEW_CONFIG", "WH_BUILD_CONFIG", "WH_REVIEW_DATA", "WH_BUILD_DATA", "WH_REVIEW_CACHE", "WH_REVIEW_SESSION", "WH_BUILD_SESSION",
-        "WH_GH", "WH_TAILSCALE", "USER", "HOME", "SHELL",
+        "WH_STATE",
+        "WH_SOCKET",
+        "WH_HTTP",
+        "WH_TAILNET",
+        "WH_REX",
+        "WH_HC",
+        "WH_HERDR_APP",
+        "WH_RUNTIME",
+        "WH_OWNER",
+        "WH_LABEL",
+        "WH_FLAVOR",
+        "WH_CONFIG",
+        "WH_SETTINGS",
+        "WH_NOTIFY",
+        "WH_LINEAR_OFF",
+        "WH_REVIEW_CONFIG",
+        "WH_BUILD_CONFIG",
+        "WH_REVIEW_DATA",
+        "WH_BUILD_DATA",
+        "WH_REVIEW_CACHE",
+        "WH_REVIEW_SESSION",
+        "WH_BUILD_SESSION",
+        "WH_GH",
+        "WH_TAILSCALE",
+        "USER",
+        "HOME",
+        "SHELL",
+        // Memory's switches and budgets (never a key: `wh memory key` keeps it in the Keychain).
+        "WH_MEMORY_MODE",
+        "WH_MEMORY_AUTO",
+        "WH_MEMORY_AUTO_BUDGET",
+        "WH_MEMORY_INDEX_BUDGET",
+        "WH_MEMORY_DIGEST_BUDGET",
+        "WH_MEMORY_LLM",
+        "WH_MEMORY_EMBED",
+        "WH_MEMORY_FLOOR",
+        "WH_MEMORY_PICK_MS",
+        "WH_CLAUDE",
     ] {
         if let Ok(v) = std::env::var(var) {
+            // A pane's own switch would become every session's.
+            if matches!(var, "WH_MEMORY_MODE" | "WH_MEMORY_AUTO") {
+                println!("note: {var}={v} goes to the hub, where it applies to every session; unset it here and run wh up again if it was meant for one pane");
+            }
             env.push_str(&format!("    <key>{var}</key><string>{}</string>\n", xml(&v)));
         }
     }

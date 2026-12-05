@@ -5,10 +5,11 @@ import { connLine, type Docket, type Flavor } from "./api";
 import { DocketScreen } from "./Docket";
 import { InboxView, inboxItems } from "./Inbox";
 import { keepOnScreen } from "./viewport";
-import { IconActive, IconAgents, IconBuild, IconDone, IconHook, IconInbox, IconIssue, IconLayers, IconMenu, IconMonitor, IconMoon, IconChart, IconPlus, IconPR, IconSearch, IconSettings, IconSun, IconTeam, Logo, SessionIcon } from "./icons";
+import { IconActive, IconAgents, IconBuild, IconDone, IconHook, IconInbox, IconIssue, IconLayers, IconMemory, IconMenu, IconMonitor, IconMoon, IconChart, IconPlus, IconPR, IconSearch, IconSettings, IconSun, IconTeam, Logo, SessionIcon } from "./icons";
 import { TeamView } from "./Team";
 import { ReviewsView } from "./Reviews";
 import { RecapView } from "./Recap";
+import { MemoryView } from "./Memory";
 import { BuildsView } from "./Builds";
 import { HubProvider, LiveProvider, go, useHub, useRoute, useTheme, type Theme } from "./live";
 import { NewDocket, Palette, StartAgent } from "./Palette";
@@ -106,6 +107,7 @@ function RouteView({ route }: { route: string[] }) {
   if (page === "agents") return <AgentsView />;
   if (page === "reviews") return <ReviewsView />;
   if (page === "recap") return <RecapView />;
+  if (page === "memory") return <MemoryView route={route} />;
   if (page === "builds") return <BuildsView />;
   if (page === "team") return <TeamView />;
   if (page === "settings") return <SettingsView section={route[1]} />;
@@ -192,7 +194,7 @@ function App() {
   useEffect(() => {
     if (page === "d") return;
     const path = `/${route.map(encodeURIComponent).join("/")}` || "/view/active";
-    const titles: Record<string, string> = { share: "Share", inbox: "Inbox", reviews: "Reviews", builds: "Builds", recap: "Recap", agents: "Agents", team: "Team", settings: "Settings" };
+    const titles: Record<string, string> = { share: "Share", inbox: "Inbox", reviews: "Reviews", builds: "Builds", recap: "Recap", memory: "Memory", agents: "Agents", team: "Team", settings: "Settings" };
     const views: Record<string, string> = { active: "Active", all: "All dockets", done: "Done" };
     const title = page === "session" ? route[1] : page === "view" ? views[route[1] || "active"] : titles[page];
     if (!title) return;
@@ -220,7 +222,7 @@ function App() {
       if (pending.current) {
         window.clearTimeout(pending.current);
         pending.current = null;
-        const dest = { i: "/inbox", a: "/view/active", d: "/view/all", n: "/agents", x: "/view/done", r: "/reviews", p: "/recap", b: "/builds", s: "/settings" }[e.key];
+        const dest = { i: "/inbox", a: "/view/active", d: "/view/all", n: "/agents", x: "/view/done", r: "/reviews", p: "/recap", m: "/memory", b: "/builds", s: "/settings" }[e.key];
         if (dest) {
           e.preventDefault();
           go(dest);
@@ -254,7 +256,7 @@ function App() {
 
   const here = route.join("/");
   const item = (path: string, label: string, icon: React.ReactNode, count?: number, alert?: boolean) => (
-    <a className={`nav-item${here === path.slice(1) || (path === "/view/active" && here === "") || (path === "/settings" && here.startsWith("settings/")) ? " on" : ""}`} href={`#${path}`}>
+    <a className={`nav-item${here === path.slice(1) || (path === "/view/active" && here === "") || (path === "/settings" && here.startsWith("settings/")) || (path === "/memory" && here.startsWith("memory/")) ? " on" : ""}`} href={`#${path}`}>
       {icon}
       <span>{label}</span>
       {!!count && <span className={`nav-count${alert ? " alert" : ""}`}>{count}</span>}
@@ -344,6 +346,7 @@ function App() {
           {item("/view/done", "Done", <IconDone size={15} />)}
           {item("/agents", "Agents", <IconAgents size={15} />, counts.agents)}
           {hub.state?.team?.workspace && item("/team", hub.state.team.workspace.name, <IconTeam size={15} />, hub.state.team.dockets?.length, !hub.state.team.online || (hub.state.team.outbox ?? []).some((o) => o.status !== "queued"))}
+          {item("/memory", "Memory", <IconMemory size={15} />)}
           {item("/recap", "Recap", <IconChart size={15} />)}
         </nav>
         {sessions.length > 0 && (
@@ -463,6 +466,7 @@ function PhoneApp({
             { path: "/view/done", label: "Done", icon: <IconDone size={18} /> },
             { path: "/agents", label: "Agents", icon: <IconAgents size={18} />, count: agents },
             ...(workspace ? [{ path: "/team", label: workspace.name, icon: <IconTeam size={18} /> }] : []),
+            { path: "/memory", label: "Memory", icon: <IconMemory size={18} /> },
             { path: "/recap", label: "Recap", icon: <IconChart size={18} /> },
             { path: "/settings", label: "Settings", icon: <IconSettings size={18} /> },
           ]}

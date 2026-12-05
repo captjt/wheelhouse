@@ -23,6 +23,7 @@ struct RootView: View {
                     case .builds: BuildsScreen()
                     case .agents: AgentsScreen()
                     case .recap: RecapScreen()
+                    case .memory: MemoryScreen()
                     case .team: TeamScreen()
                     default: DocketsScreen(section: nav.section)
                     }
@@ -91,6 +92,10 @@ struct RootView: View {
         let parts = ([url.host] + url.pathComponents).compactMap { $0 }.filter { $0 != "/" }
         if parts.first == "docket", let id = parts.dropFirst().first {
             nav.show(id, store: store)
+        } else if parts.first == "memory", let id = parts.dropFirst().first {
+            // `wheelhouse://memory/<id>`: a [[link]] in a memory's text.
+            nav.select(id, in: .memory)
+            nav.go(.memory)
         } else if let s = Place.order.first(where: { "\($0.0)" == parts.first })?.0 {
             nav.go(s)
         }
@@ -135,6 +140,7 @@ struct Sidebar: View {
                         .tag(Place.team)
                 }
                 row(.recap)
+                row(.memory)
             }
             if !sessions.isEmpty {
                 Section("Sessions") {
@@ -298,7 +304,7 @@ struct ShortcutsSheet: View {
 
     private let groups: [(String, [(String, String)])] = [
         ("Anywhere", [(Flavor.chord, "\(Flavor.name) over any app: approve, answer, find a docket, start one")]),
-        ("Go", [("⌘K  or  /", "Search dockets and commands"), ("⌘1 … ⌘8", "Inbox, Reviews, Builds, Active, All, Done, Agents, Recap"), ("G, then I R B A D X N P", "The same, as in the web app"), ("⌘R", "Refresh"), ("⌘,", "Settings: standing orders, agents, repos, guides")]),
+        ("Go", [("⌘K  or  /", "Search dockets and commands"), ("⌘1 … ⌘9", "Inbox, Reviews, Builds, Active, All, Done, Agents, Recap, Memory"), ("G, then I R B A D X N P M", "The same, as in the web app"), ("⌘R", "Refresh"), ("⌘,", "Settings: standing orders, agents, repos, guides")]),
         ("Create", [("⌘N  or  C", "New docket"), ("⇧⌘N", "Start an agent on a new docket")]),
         ("A list", [("J K  or  ↑ ↓", "Move"), ("↩  or  double-click", "Open the docket in its own window"), ("O", "Show the agent's pane in Rex or Herdr"), ("S, then 1–4", "Change status"), ("E", "In the Inbox: done"), ("Swipe", "Done, Drop, Status; Approve, Deny, File in the Inbox")]),
         ("A docket", [("⇧⌘O", "Open the pane in Rex or Herdr"), ("⇧⌘P", "Peek at the pane"), ("⇧⌘R", "Read the record"), ("⌥⌘1 … ⌥⌘4", "To do, In progress, Done, Dropped"), ("⇧⌘U", "Run its checks"), ("⇧⌘H", "Hold, or resume"), ("⇧⌘A", "Start an agent on it"), ("Double-click the title", "Rename"), ("Drop a file", "Keep it with the docket, pinned by its hash")]),

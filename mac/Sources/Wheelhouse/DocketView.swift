@@ -556,6 +556,8 @@ struct Properties: View {
                     if let from = d.sharedFrom { prop("From") { Text(from).font(.system(size: 12, design: .monospaced)).foregroundStyle(.secondary) } }
                 }
 
+                MemoryGivenSection(docket: d.id)
+
                 Text("Record").sectionLabel().padding(.top, 18).padding(.bottom, 6)
                 prop("Check") {
                     Button { nav.record = d.id } label: {
