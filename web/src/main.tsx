@@ -23,9 +23,7 @@ import { AgentsView, DocketListView } from "./views";
 import { SettingsView } from "./Settings";
 import { HoldDialog, RefusedDialog } from "./Verify";
 import { ShareView } from "./Share";
-import "./styles.css";
-import "./runtime.css";
-import "./settings/settings.css";
+import "./styles/index.css";
 
 // A docket's code changes: its own chunk, with the highlighter, loaded on first open.
 const ChangesScreen = lazy(() => import("./Changes"));

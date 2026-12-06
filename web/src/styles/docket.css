@@ -1,0 +1,629 @@
+/* ---- a docket ---- */
+
+.crumb {
+  color: var(--muted);
+}
+.crumb:hover {
+  color: var(--text);
+}
+.view-head > .glyph {
+  color: var(--faint);
+}
+.crumb-here {
+  font-weight: 500;
+}
+.pager {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: 10px;
+}
+.pager .small {
+  margin-left: 6px;
+}
+.docket-body {
+  flex: 1;
+  display: flex;
+  min-height: 0;
+}
+.docket-main {
+  flex: 1;
+  min-width: 0;
+  overflow-y: auto;
+  padding: 32px 48px 60px;
+}
+.docket-col {
+  max-width: 760px;
+  margin: 0 auto;
+}
+.title {
+  font-size: 22px;
+  line-height: 1.3;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  margin: 0 0 6px -6px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  cursor: text;
+}
+.title:hover {
+  background: var(--hover);
+}
+.title .title-pre {
+  font-weight: 500;
+}
+.title-input {
+  display: block;
+  width: 100%;
+  font: 600 22px/1.3 var(--sans);
+  letter-spacing: -0.015em;
+  color: var(--text);
+  background: var(--hover);
+  border: 0;
+  outline: 1px solid var(--focus);
+  border-radius: 6px;
+  padding: 2px 6px;
+  resize: none;
+  margin: 0 0 6px -6px;
+  width: calc(100% + 6px);
+}
+.callout {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin-top: 14px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid;
+}
+.callout-blocked {
+  border-color: color-mix(in oklch, var(--blocked) 40%, transparent);
+  background: var(--warning-tint);
+}
+.callout-error {
+  border-color: color-mix(in oklch, var(--error) 40%, transparent);
+  background: var(--danger-tint);
+}
+.callout .li {
+  margin-top: 3px;
+}
+.callout-msg {
+  color: var(--text-2);
+  margin-top: 2px;
+  font-family: var(--mono);
+  font-size: 12px;
+}
+.activity-head {
+  display: flex;
+  align-items: center;
+  margin-top: 30px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--line);
+  font-weight: 500;
+}
+.verify-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 400;
+  cursor: help;
+}
+.verify-chip.ok {
+  color: var(--working);
+}
+.verify-chip.bad {
+  color: var(--error);
+}
+.activity {
+  display: flex;
+  flex-direction: column;
+  padding: 10px 0;
+  position: relative;
+}
+.act {
+  position: relative;
+}
+.act-sys {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr) auto;
+  column-gap: 10px;
+  align-items: start;
+  padding: 7px 0;
+  line-height: 19px;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.act-sys b {
+  color: var(--text-2);
+  font-weight: 500;
+}
+.act-sys.tone-blocked b {
+  color: var(--blocked);
+}
+.act-sys.tone-error b {
+  color: var(--error);
+}
+.act-avatar {
+  width: 18px;
+  height: 19px;
+  display: grid;
+  place-items: center;
+}
+.act-path {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--text-2);
+}
+.act-text {
+  flex: 1;
+  min-width: 0;
+}
+.act-text .si {
+  vertical-align: -2px;
+}
+.act-dot {
+  color: var(--faint);
+  margin: 0 2px;
+}
+.act-time {
+  color: var(--faint);
+  cursor: help;
+  white-space: nowrap;
+}
+.act-mark {
+  font-size: 10.5px;
+  color: var(--faint);
+  opacity: 0;
+  transition: opacity 0.1s;
+  flex: none;
+}
+.act:hover .act-mark {
+  opacity: 1;
+}
+/* Shown on hover only, so on a phone it would only take a line. */
+@media (hover: none) {
+  .act-card-head .act-mark {
+    display: none;
+  }
+}
+.act-mark.mark-witnessed {
+  color: var(--working);
+}
+.act-mark.mark-checkable {
+  color: var(--link);
+}
+.act-comment {
+  padding: 8px 0;
+}
+.act-card {
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--elev);
+  padding: 10px 14px 12px;
+}
+.tone-you .act-card {
+  border-color: color-mix(in srgb, var(--you) 22%, var(--line));
+}
+.act-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 7px;
+  margin-bottom: 6px;
+  font-size: 12.5px;
+}
+/* A long name ("sam's Claude Code") wraps the line, never into a column. */
+.act-card-head strong {
+  font-weight: 500;
+  white-space: nowrap;
+}
+.prose {
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.prose > :first-child {
+  margin-top: 0;
+}
+.prose > :last-child,
+.prose li > :last-child,
+.prose blockquote > :last-child,
+.prose details > :last-child {
+  margin-bottom: 0;
+}
+.prose p,
+.prose ul,
+.prose ol,
+.prose pre,
+.prose blockquote,
+.prose .prose-table,
+.prose details,
+.prose hr {
+  margin: 0 0 8px;
+}
+.prose ul,
+.prose ol {
+  padding-left: 20px;
+}
+.prose li {
+  margin: 2px 0;
+}
+.prose li > ul,
+.prose li > ol {
+  margin: 2px 0 0;
+}
+.prose li > p {
+  margin: 0 0 4px;
+}
+.prose ul:has(> li > input[type="checkbox"]),
+.prose ul:has(> li > p:first-child > input[type="checkbox"]) {
+  padding-left: 2px;
+}
+.prose li:has(> input[type="checkbox"]),
+.prose li:has(> p:first-child > input[type="checkbox"]) {
+  list-style: none;
+}
+.prose input[type="checkbox"] {
+  appearance: none;
+  -webkit-appearance: none;
+  flex: none;
+  width: 14px;
+  height: 14px;
+  margin: 0 7px 0 0;
+  vertical-align: -2px;
+  border: 1.5px solid var(--faint);
+  border-radius: 4px;
+  background: var(--main) center / 10px no-repeat;
+  cursor: default;
+}
+.prose input[type="checkbox"]:checked {
+  border-color: var(--accent);
+  background-color: var(--accent);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'%3E%3Cpath d='M2 5.2l2 2 4-4.4' fill='none' stroke='white' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+}
+.prose input[type="checkbox"]:not(:disabled) {
+  cursor: pointer;
+}
+.prose input[type="checkbox"]:not(:disabled):hover {
+  border-color: var(--accent);
+}
+.prose li:has(> input[type="checkbox"]:checked) {
+  color: var(--muted);
+}
+/* A list under a task item lines up with the task's text. */
+.prose li:has(> input[type="checkbox"]) > :is(ul, ol),
+.prose li:has(> p:first-child > input[type="checkbox"]) > :is(ul, ol) {
+  margin-left: 21px;
+}
+.prose h1,
+.prose h2,
+.prose h3,
+.prose h4,
+.prose h5,
+.prose h6 {
+  color: var(--text);
+  font-weight: 600;
+  line-height: 1.35;
+  margin: 14px 0 6px;
+  letter-spacing: -0.005em;
+}
+.prose h1 {
+  font-size: 1.42em;
+  letter-spacing: -0.012em;
+}
+.prose h2 {
+  font-size: 1.24em;
+  letter-spacing: -0.008em;
+}
+.prose h3 {
+  font-size: 1.1em;
+}
+.prose h4 {
+  font-size: 1em;
+}
+.prose h5 {
+  font-size: 0.93em;
+}
+.prose h6 {
+  font-size: 0.93em;
+  color: var(--muted);
+}
+.prose pre {
+  font: 12px/1.5 var(--mono);
+  background: var(--hover);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 8px 10px;
+  overflow-x: auto;
+  overflow-wrap: normal;
+  white-space: pre;
+}
+.prose pre code {
+  background: none;
+  padding: 0;
+  font-size: inherit;
+  border-radius: 0;
+}
+.prose blockquote {
+  padding: 0 0 0 12px;
+  border-left: 3px solid var(--line-2);
+  color: var(--muted);
+}
+.prose blockquote[data-alert] {
+  --alert: var(--accent);
+  border-left-color: var(--alert);
+  color: var(--text-2);
+}
+.prose blockquote[data-alert="tip"] {
+  --alert: var(--working);
+}
+.prose blockquote[data-alert="important"] {
+  --alert: oklch(58% 0.2 300);
+}
+.prose blockquote[data-alert="warning"] {
+  --alert: var(--blocked);
+}
+.prose blockquote[data-alert="caution"] {
+  --alert: var(--error);
+}
+.prose blockquote[data-alert] > p[data-alert-title] {
+  color: var(--alert);
+  font-weight: 600;
+  margin-bottom: 2px;
+}
+.prose section[data-footnotes] {
+  margin-top: 12px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+  font-size: 0.9em;
+  color: var(--muted);
+}
+.prose section[data-footnotes] > h2 {
+  font-size: 11px;
+  font-weight: 500;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--faint);
+  margin: 0 0 4px;
+}
+.prose sup a {
+  font-size: 0.85em;
+}
+.prose hr {
+  border: 0;
+  border-top: 1px solid var(--line);
+  margin: 12px 0;
+}
+.prose strong {
+  color: var(--text);
+  font-weight: 600;
+}
+.prose del {
+  color: var(--muted);
+}
+.prose a {
+  color: var(--link);
+  text-decoration: none;
+}
+.prose a:hover {
+  text-decoration: underline;
+}
+.prose a.docket-ref {
+  font-weight: 500;
+}
+.prose img {
+  max-width: 100%;
+  height: auto;
+  border-radius: 6px;
+}
+.prose kbd {
+  font: 11px var(--mono);
+  padding: 1px 5px;
+  border: 1px solid var(--line-2);
+  border-bottom-width: 2px;
+  border-radius: 4px;
+}
+.prose .prose-table {
+  overflow-x: auto;
+  max-width: 100%;
+}
+.prose table {
+  border-collapse: collapse;
+  font-size: 0.94em;
+  overflow-wrap: normal;
+}
+.prose th,
+.prose td {
+  border: 1px solid var(--line);
+  padding: 5px 9px;
+  text-align: left;
+  vertical-align: top;
+  min-width: 64px;
+}
+.prose td code,
+.prose th code {
+  white-space: nowrap;
+}
+.prose th {
+  color: var(--text);
+  font-weight: 600;
+  background: var(--hover);
+}
+.prose details {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 6px 10px;
+}
+.prose details[open] > summary {
+  margin-bottom: 6px;
+}
+.prose summary {
+  cursor: pointer;
+  color: var(--text);
+  font-weight: 500;
+}
+.clamp.clamped .clamp-body {
+  max-height: 240px;
+  overflow: hidden;
+  mask-image: linear-gradient(to bottom, #000 70%, transparent);
+}
+.clamp .link {
+  margin-top: 6px;
+}
+.composer {
+  margin-top: 10px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--elev);
+  padding: 10px 12px 8px;
+}
+.composer:focus-within {
+  border-color: color-mix(in oklch, var(--focus) 55%, var(--line-2));
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.composer textarea {
+  width: 100%;
+  border: 0;
+  outline: none;
+  resize: none;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+}
+.composer textarea::placeholder {
+  color: var(--faint);
+}
+.compose-sugg {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin: -2px -4px 6px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--line);
+}
+.compose-sugg button {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.compose-sugg button.on,
+.compose-sugg button:hover {
+  background: var(--hover);
+}
+.compose-warn {
+  color: var(--blocked);
+}
+.composer-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* properties */
+.props {
+  width: 280px;
+  flex: none;
+  border-left: 1px solid var(--line);
+  padding: 20px 16px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+/* A rail taller than the window scrolls; its rows never shrink into each other. */
+.props > * {
+  flex-shrink: 0;
+}
+.prop {
+  display: flex;
+  align-items: flex-start;
+  min-height: 32px;
+  gap: 8px;
+}
+.prop-label {
+  width: 72px;
+  flex: none;
+  color: var(--muted);
+  font-size: 12.5px;
+  padding-top: 7px;
+}
+.prop-value {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+}
+.prop-issues {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  min-width: 0;
+}
+.prop-btn,
+.prop-val {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 7px;
+  min-height: 30px;
+  padding: 5px 8px;
+  margin-left: -8px;
+  border-radius: 6px;
+  max-width: calc(100% + 8px);
+  line-height: 20px;
+  text-align: left;
+  font-weight: 500;
+  color: var(--text-2);
+}
+.prop-btn > .glyph,
+.prop-val > .glyph,
+.prop-btn > .si,
+.prop-val > .si,
+.prop-btn > .li,
+.prop-val > .li,
+.prop-btn > .avatar,
+.prop-val > .avatar,
+.prop-btn > .session-icon,
+.prop-val > .session-icon {
+  margin-top: 2px;
+  flex: none;
+}
+.prop-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.prop-val.mono-s,
+.prop-btn.mono-s {
+  font-weight: 400;
+}
+.prop-btn:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.prop-val.ok {
+  color: var(--working);
+  font-weight: 400;
+}
+.prop-val.bad {
+  color: var(--error);
+  font-weight: 400;
+}
+.prop-val .glyph {
+  flex: none;
+}
+.props-section {
+  margin: 18px 0 4px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+  font-size: 12px;
+  color: var(--muted);
+  font-weight: 500;
+}
+

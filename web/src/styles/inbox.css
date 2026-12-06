@@ -1,0 +1,136 @@
+/* ---- inbox ---- */
+
+.inbox-sum {
+  font-size: 12px;
+  padding: 0 8px;
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  border-radius: 11px;
+}
+.inbox-sum.blocked {
+  color: var(--blocked);
+  background: var(--warning-tint);
+}
+.inbox-sum.error {
+  color: var(--error);
+  background: var(--danger-tint);
+}
+.split {
+  flex: 1;
+  display: flex;
+  min-height: 0;
+}
+.split-list {
+  width: 380px;
+  flex: none;
+  border-right: 1px solid var(--line);
+  overflow-y: auto;
+}
+.split-detail {
+  flex: 1;
+  min-width: 0;
+}
+.inbox-item {
+  display: flex;
+  gap: 12px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--line);
+  cursor: pointer;
+}
+.inbox-item:hover {
+  background: var(--hover);
+}
+.inbox-item.sel {
+  background: var(--sel);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+.inbox-avatar {
+  position: relative;
+  flex: none;
+  display: inline-grid;
+  width: 22px;
+  height: 22px;
+  margin-top: 1px;
+}
+.inbox-badge {
+  position: absolute;
+  right: -4px;
+  bottom: -3px;
+  background: var(--main);
+  border-radius: 4px;
+  padding: 1px;
+  display: grid;
+}
+.inbox-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.inbox-top {
+  display: flex;
+  gap: 8px;
+}
+.inbox-title {
+  flex: 1;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.kind-done .inbox-title {
+  font-weight: 450;
+  color: var(--text-2);
+}
+.inbox-age {
+  color: var(--faint);
+  font-size: 12px;
+  flex: none;
+}
+.inbox-line {
+  color: var(--muted);
+  font-size: 12.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.inbox-line .row-id {
+  width: auto;
+  margin-right: 8px;
+}
+.kind-blocked .inbox-line {
+  color: var(--blocked);
+}
+.kind-error .inbox-line {
+  color: var(--error);
+}
+.inbox-zero {
+  flex-direction: column;
+  gap: 8px;
+}
+.inbox-zero .glyph {
+  color: var(--faint);
+}
+.inbox-zero-title {
+  color: var(--text);
+  font-weight: 500;
+  font-size: 15px;
+}
+.docket.embedded .docket-main {
+  padding: 18px 28px 40px;
+}
+.docket.embedded .props {
+  width: 240px;
+}
+.embedded-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.embedded-head .row-id {
+  width: auto;
+}
+

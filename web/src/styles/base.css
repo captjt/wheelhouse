@@ -1,0 +1,124 @@
+/* Wheelhouse. A dense, quiet, keyboard-first tracker UI. */
+
+/* Colors follow Cloudflare's Kumo design system (github.com/cloudflare/kumo):
+ * neutral oklch surfaces, Cloudflare blue for actions and links, Cloudflare
+ * orange for the brand, and Kumo's status colors with their tints.
+ * Every token is light-dark(): the mode follows the system, or
+ * <html data-mode="light|dark"> when you pick one. */
+:root {
+  color-scheme: light dark;
+
+  /* surfaces */
+  --frame: light-dark(oklch(97.8% 0 0), oklch(10% 0 0)); /* kumo canvas: behind everything */
+  --main: light-dark(#fff, oklch(16.5% 0 0)); /* kumo base: the content panel */
+  --elev: light-dark(#fff, oklch(19.5% 0 0)); /* cards on the panel */
+  --popover: light-dark(#fff, oklch(21.5% 0 0)); /* menus, dialogs, toasts */
+  --recessed: light-dark(oklch(97% 0 0), oklch(13.5% 0 0)); /* wells, the board */
+  --group: light-dark(oklch(98.3% 0 0), oklch(14.5% 0 0)); /* group headers */
+  --hover: light-dark(oklch(97% 0 0), oklch(20% 0 0));
+  --sel: light-dark(oklch(94.5% 0 0), oklch(23.5% 0 0));
+  --control: light-dark(#fff, oklch(21% 0.006 285.885)); /* kumo control */
+
+  /* lines */
+  --line: light-dark(oklch(93.5% 0 0), oklch(24.5% 0 0)); /* kumo hairline */
+  --line-2: light-dark(oklch(88.5% 0 0), oklch(32% 0 0)); /* kumo line */
+
+  /* text */
+  --text: light-dark(oklch(21% 0.006 285.885), oklch(97% 0 0)); /* kumo default */
+  --text-2: light-dark(oklch(36% 0 0), oklch(86% 0 0));
+  --muted: light-dark(oklch(55.6% 0 0), oklch(70.8% 0 0)); /* kumo subtle */
+  --faint: light-dark(oklch(70.8% 0 0), oklch(55.6% 0 0)); /* kumo placeholder */
+
+  /* brand and actions */
+  --brand: #f6821f; /* Cloudflare orange */
+  --brand-2: #fbad41;
+  --accent: light-dark(oklch(57.72% 0.2324 260), color-mix(in oklch, oklch(57.72% 0.2324 260), black 10%)); /* kumo brand */
+  --accent-hover: oklch(48.8% 0.243 264.376);
+  --accent-soft: light-dark(oklch(93.2% 0.032 255.6 / 0.65), oklch(38% 0.145 265.5 / 0.28)); /* kumo info tint */
+  --link: light-dark(oklch(42.4% 0.199 265.638), oklch(70.7% 0.165 254.624));
+  --focus: light-dark(oklch(57.72% 0.2324 260), oklch(70.7% 0.165 254.624));
+  --on-accent: #fff;
+
+  /* status */
+  --working: light-dark(oklch(59.6% 0.145 163.225), oklch(76.5% 0.177 163.223)); /* kumo success */
+  --blocked: light-dark(oklch(64.5% 0.168 50), oklch(75% 0.183 55.934)); /* kumo warning */
+  --error: light-dark(oklch(57.7% 0.245 27.325), oklch(70.4% 0.191 22.216)); /* kumo danger */
+  --progress: light-dark(oklch(75% 0.155 78), oklch(82% 0.15 84));
+  --done: var(--accent);
+  --todo: var(--faint);
+  --dropped: var(--faint);
+  --idle: var(--faint);
+  --you: oklch(54.6% 0.245 262.881);
+  --success-tint: light-dark(oklch(96.2% 0.043 156.7 / 0.8), oklch(39.3% 0.096 152.3 / 0.22));
+  --warning-tint: light-dark(oklch(96% 0.045 60 / 0.85), oklch(35.3% 0.079 65 / 0.37));
+  --danger-tint: light-dark(oklch(93.6% 0.032 17.7 / 0.7), oklch(42.9% 0.176 28.7 / 0.2));
+
+  /* depth */
+  --shadow-edge: light-dark(oklch(0% 0 0 / 0.12), oklch(100% 0 0 / 0.1));
+  --shadow-drop: light-dark(oklch(0% 0 0 / 0.08), oklch(0% 0 0 / 0.35));
+  --shadow: 0 0 0 1px var(--shadow-edge), 0 10px 30px var(--shadow-drop), 0 2px 6px var(--shadow-drop);
+  --scrim: light-dark(oklch(0% 0 0 / 0.18), oklch(0% 0 0 / 0.55));
+
+  --sans: "Inter Variable", Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, monospace;
+}
+:root[data-mode="light"] {
+  color-scheme: light;
+}
+:root[data-mode="dark"] {
+  color-scheme: dark;
+}
+
+* {
+  box-sizing: border-box;
+}
+html,
+body,
+#root {
+  height: 100%;
+}
+body {
+  margin: 0;
+  background: var(--frame);
+  color: var(--text);
+  font: 13px/1.5 var(--sans);
+  font-feature-settings: "cv11";
+  letter-spacing: -0.003em;
+  -webkit-font-smoothing: antialiased;
+}
+a {
+  color: inherit;
+  text-decoration: none;
+}
+button {
+  font: inherit;
+  color: inherit;
+  background: none;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+}
+code {
+  font-family: var(--mono);
+  font-size: 0.92em;
+  background: var(--sel);
+  border-radius: 4px;
+  padding: 0 4px;
+}
+.spacer {
+  flex: 1;
+}
+.muted {
+  color: var(--muted);
+}
+.small {
+  font-size: 12px;
+}
+.mono-s {
+  font-family: var(--mono);
+  font-size: 11.5px;
+}
+::selection {
+  background: var(--accent-soft);
+}
+
