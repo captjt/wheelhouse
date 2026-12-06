@@ -49,6 +49,7 @@ mod runtime;
 mod server;
 mod service;
 mod settings;
+mod settings_cli;
 mod start;
 mod store;
 mod subagents;
@@ -306,6 +307,11 @@ enum Cmd {
     Recap {
         #[arg(add = complete::words(complete::RECAP))]
         period: Option<String>,
+    },
+    /// Inspect, change, edit, and restore settings through the hub.
+    Settings {
+        #[command(subcommand)]
+        cmd: settings_cli::SettingsCmd,
     },
     /// The agents' skill for Wheelhouse: show, install, or remove.
     Skill {
@@ -671,6 +677,7 @@ fn main() {
             let p = period.as_deref().unwrap_or("week");
             client::json("GET", &format!("/api/recap?period={}", enc(p)), None).map(|v| print!("{}", v["markdown"].as_str().unwrap_or("")))
         }
+        Some(Cmd::Settings { cmd }) => settings_cli::run(cmd),
         Some(Cmd::Review { action, args, force, json }) => review_cmd(action.as_deref().unwrap_or("status"), &args, force, json),
         Some(Cmd::Share { port, title, ask, options, stop }) => {
             let block = crate::runtime::pane_from_env();
@@ -754,6 +761,10 @@ fn main() {
         Some(Cmd::Export { docket }) => client::text(&format!("/api/dockets/{}/export", normalize(&docket))).map(|t| print!("{t}")),
     };
     if let Err(e) = result {
+        if let Some(ex) = e.downcast_ref::<settings_cli::CliExit>() {
+            eprintln!("wh: {}", ex.1);
+            std::process::exit(ex.0);
+        }
         eprintln!("wh: {e:#}");
         std::process::exit(1);
     }

@@ -199,6 +199,62 @@ pub fn build_args() -> ArgValueCompleter {
     })
 }
 
+/// Settings sections: `wh settings list --section <Tab>`.
+pub fn setting_sections() -> ArgValueCandidates {
+    ArgValueCandidates::new(|| {
+        [("Review", "Review protocol"), ("Build", "Build protocol"), ("Agents", "Runtimes and agents"), ("Costs", "Model prices"), ("Guides", "Guides and briefs")]
+            .into_iter()
+            .map(|(k, h)| cand(k, h))
+            .collect()
+    })
+}
+
+/// Concrete setting keys from the hub's schema: `wh settings get|set <Tab>`.
+pub fn setting_keys() -> ArgValueCandidates {
+    ArgValueCandidates::new(|| {
+        if let Some(schema) = get("/api/settings/schema") {
+            let out: Vec<CompletionCandidate> = schema["settings"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|e| e.get("value").is_some() && e["access"].as_str() != Some("hidden"))
+                .filter_map(|e| Some(cand(e["key"].as_str()?, e["label"].as_str().unwrap_or(""))))
+                .collect();
+            if !out.is_empty() {
+                return out;
+            }
+        }
+        crate::settings::registry::REGISTRY.iter().filter(|s| !s.is_pattern() && s.access != crate::settings::registry::Access::Hidden).map(|s| cand(s.key, s.label)).collect()
+    })
+}
+
+/// Editable targets for `wh settings edit|history <Tab>`: `settings.json` plus doc ids.
+pub fn setting_targets() -> ArgValueCandidates {
+    ArgValueCandidates::new(|| {
+        let mut out = vec![cand("settings.json", "Settings overrides")];
+        if let Some(v) = get("/api/settings") {
+            for d in v["docs"].as_array().into_iter().flatten() {
+                if let Some(id) = d["id"].as_str() {
+                    out.push(cand(id, d["title"].as_str().unwrap_or("")));
+                }
+            }
+        }
+        out
+    })
+}
+
+/// Backup ids from `.history/`: `wh settings restore <Tab>`.
+pub fn history_ids() -> ArgValueCandidates {
+    ArgValueCandidates::new(|| {
+        get("/api/settings/history")
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|e| Some(cand(e["id"].as_str()?.to_string(), e["at"].as_str().unwrap_or("").to_string())))
+            .collect()
+    })
+}
+
 fn get(path: &str) -> Option<Value> {
     let (status, body) = crate::client::call("GET", path, None, PATIENCE).ok()?;
     (200..300).contains(&status).then(|| serde_json::from_slice(&body).ok())?
@@ -380,9 +436,11 @@ mod tests {
     #[test]
     fn commands_flags_and_fixed_words() {
         let top = tab(&["wh", ""]);
-        for c in ["show", "send", "review", "build", "completions", "doctor"] {
+        for c in ["show", "send", "review", "build", "settings", "completions", "doctor"] {
             assert!(top.contains(&c.to_string()), "{c} in {top:?}");
         }
+        assert_eq!(tab(&["wh", "settings", ""]), ["list", "get", "set", "edit", "history", "restore", "help"]);
+        assert_eq!(tab(&["wh", "settings", "list", "--section", ""]), ["Review", "Build", "Agents", "Costs", "Guides"]);
         assert!(!top.contains(&"hook".to_string()), "the hooks' own command stays hidden");
         assert_eq!(tab(&["wh", "rev"]), ["review"]);
         assert_eq!(tab(&["wh", "review", "p"]), ["pause", "post-mode", "pickup", "preview", "post"]);

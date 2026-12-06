@@ -215,8 +215,23 @@ wait_event "$prev" '.broken == null' 1500 >/dev/null || fail "restore didn't emi
 api "$base/api/settings/schema" | jq -e '.broken == null' >/dev/null || fail "schema still reports broken after restore"
 ok "broken JSON returned 422 with line/column, stayed untouched, emitted broken event, and recovered via history restore"
 
-# --- 6. Doc CAS + lock-hold budget --------------------------------------------
-step "doc hash/base CAS and hub lock-hold budget"
+# --- 6. Broken review.lua: broken event, schema banner, then recovery ---------
+step "broken review.lua sends broken event and recovers when fixed"
+sleep 0.25
+prev=$(ev_count)
+good_lua=$(cat "$t/cfg/review.lua")
+printf 'return { broken = [[\n' >"$t/cfg/review.lua"
+ev=$(wait_event "$prev" '.broken.file == "review.lua" and (.changed | index("file:review.lua"))' 2000) || fail "watcher didn't emit broken review.lua event"
+api "$base/api/settings/schema" | jq -e '.broken.file == "review.lua"' >/dev/null || fail "schema didn't report broken review.lua"
+sleep 0.25
+prev=$(ev_count)
+printf '%s\n-- restored\n' "$good_lua" >"$t/cfg/review.lua"
+wait_event "$prev" '.broken == null and (.changed | index("file:review.lua"))' 2000 >/dev/null || fail "review.lua recovery event missing"
+api "$base/api/settings/schema" | jq -e '.broken == null' >/dev/null || fail "schema still reports broken after review.lua fix"
+ok "broken review.lua emitted broken event + schema banner and recovered when fixed"
+
+# --- 7. Doc CAS ---------------------------------------------------------------
+step "doc hash/base CAS"
 d0=$(api "$base/api/settings/doc?id=guide/pr-style.md")
 h0=$(jq -r '.hash' <<<"$d0")
 [ -n "$h0" ] && [ "$h0" != null ] || fail "GET /api/settings/doc missing hash"
@@ -225,10 +240,77 @@ c_doc=$(curl -sS -o "$t/doc409.json" -w '%{http_code}' -H 'x-wheelhouse: 1' -H '
   -X POST "$base/api/settings/doc" -d "$(jq -nc --arg h "$h0" '{id:"guide/pr-style.md",text:"# Stale\n",base:$h}')")
 [ "$c_doc" = 409 ] || fail "stale doc save didn't 409: $c_doc $(cat "$t/doc409.json")"
 jq -e '.hash != "" and .text == "# Style v2\n"' "$t/doc409.json" >/dev/null || fail "doc 409 payload wrong: $(cat "$t/doc409.json")"
+ok "doc CAS returned 409 with current hash/text"
 
+# --- 8. wh settings CLI: list, get, set, edit (200 + 409 keep), history, restore
+step "wh settings list, get, set, edit, history and restore"
+"$wh" settings list --json | jq -e 'any(.[]; .key == "review.max_rounds")' >/dev/null || fail "wh settings list --json"
+"$wh" settings list --section Review | grep -q "review.max_rounds" || fail "wh settings list --section Review"
+
+sleep 0.25
+prev=$(ev_count)
+"$wh" settings set review.max_rounds 4 | grep -q "review.max_rounds = 4" || fail "wh settings set review.max_rounds"
+wait_event "$prev" '.changed | index("review.max_rounds")' 1500 >/dev/null || fail "wh settings set didn't send settings event"
+[ "$("$wh" settings get review.max_rounds)" = 4 ] || fail "wh settings get didn't return 4"
+"$wh" settings get review.max_rounds --json | jq -e '.value == 4 and .source == "settings"' >/dev/null || fail "wh settings get --json"
+
+# Out-of-range exits 2.
+rc=0
+err=$("$wh" settings set review.max_rounds 40 2>&1) || rc=$?
+[ "$rc" = 2 ] || fail "out-of-range set exited $rc instead of 2: $err"
+grep -q "review.max_rounds is 1 to 10, not 40" <<<"$err" || fail "wrong 400 error: $err"
+
+# Meta toggle via CLI vs /api/build/settings: same stored value and one event each.
+sleep 0.25
+prev=$(ev_count)
+"$wh" settings set build.paused true >/dev/null || fail "wh settings set build.paused true"
+wait_event "$prev" '.changed | index("build.paused")' 1500 >/dev/null || fail "wh settings set build.paused didn't emit event"
+[ "$("$wh" settings get build.paused)" = true ] || fail "build.paused wasn't true"
+sleep 0.25
+prev=$(ev_count)
+api -X POST "$base/api/build/settings" -d '{"paused":false}' >/dev/null
+wait_event "$prev" '.changed | index("build.paused")' 1500 >/dev/null || fail "/api/build/settings didn't emit event"
+[ "$("$wh" settings get build.paused)" = false ] || fail "build.paused wasn't false"
+
+# wh settings edit on settings.json succeeds via API.
+cat >"$t/ed-ok.sh" <<'SH'
+#!/bin/sh
+python3 -c 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); d.setdefault("build",{})["fix_loops"]=5; open(p,"w").write(json.dumps(d,indent=2)+"\n")' "$1"
+SH
+chmod +x "$t/ed-ok.sh"
+sleep 0.25
+prev=$(ev_count)
+VISUAL="" EDITOR="$t/ed-ok.sh" "$wh" settings edit >/dev/null || fail "wh settings edit failed"
+wait_event "$prev" '.changed | index("build.fix_loops")' 1500 >/dev/null || fail "wh settings edit didn't send settings event"
+[ "$("$wh" settings get build.fix_loops)" = 5 ] || fail "wh settings edit didn't update build.fix_loops"
+
+# wh settings edit on a doc when another write races: exits 1 and preserves user's text in a temp file.
+cat >"$t/ed-race.sh" <<SH
+#!/bin/sh
+curl -fsS -H 'x-wheelhouse: 1' -H 'content-type: application/json' -X POST "$base/api/settings/doc" -d '{"id":"guide/pr-style.md","text":"# Racing server edit\\n"}' >/dev/null
+printf '# My unsaved draft\\n' >"\$1"
+SH
+chmod +x "$t/ed-race.sh"
+rc=0
+out=$(VISUAL="" EDITOR="$t/ed-race.sh" "$wh" settings edit guide/pr-style.md 2>&1) || rc=$?
+[ "$rc" = 1 ] || fail "racing edit exited $rc instead of 1: $out"
+kept=$(sed -n 's/^your edits are kept at //p' <<<"$out")
+[ -n "$kept" ] && [ -f "$kept" ] || fail "racing edit didn't preserve temp file: $out"
+grep -q "My unsaved draft" "$kept" || fail "kept temp file lost user text: $(cat "$kept")"
+rm -f "$kept"
+
+# wh settings history + wh settings restore.
+hid=$("$wh" settings history settings.json --json | jq -r '.[0].id')
+[ -n "$hid" ] && [ "$hid" != null ] || fail "wh settings history empty"
+"$wh" settings restore "$hid" | grep -q "restored settings.json" || fail "wh settings restore"
+[ "$("$wh" settings get build.fix_loops)" = 2 ] || fail "restore didn't revert build.fix_loops to 2: $("$wh" settings get build.fix_loops)"
+ok "wh settings list/get/set/edit (including 409 kept draft)/history/restore all passed"
+
+# --- 9. Hub lock-hold budget --------------------------------------------------
+step "hub lock-hold budget"
 if grep -q "held the hub's lock" "$t/hub.log"; then
   fail "hub lock hold >= 250 ms detected: $(grep "held the hub's lock" "$t/hub.log")"
 fi
-ok "doc CAS returned 409 with current hash/text; 0 hub lock holds >= 250 ms"
+ok "0 hub lock holds >= 250 ms"
 
 printf '\nSettings end to end: every step passed.\n'

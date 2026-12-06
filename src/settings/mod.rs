@@ -969,12 +969,51 @@ pub fn reset_doc(id: &str) -> Result<()> {
 /// current effective value and source (`settings`, `lua`, `default`, or `db`),
 /// expanding pattern entries for each configured repo/team.
 pub fn schema(shared: &Shared) -> Value {
-    let (set, broken) = match load_checked() {
+    let (set, mut broken) = match load_checked() {
         Ok(s) => (s, None),
-        Err(SettingsError::Broken { error, line, column }) => (json!({}), Some(json!({ "error": error, "line": line, "column": column }))),
-        Err(e) => (json!({}), Some(json!({ "error": e.to_string(), "line": 1, "column": 1 }))),
+        Err(SettingsError::Broken { error, line, column }) => (json!({}), Some(json!({ "file": "settings.json", "error": error, "line": line, "column": column }))),
+        Err(e) => (json!({}), Some(json!({ "file": "settings.json", "error": format!("can't read settings.json: {e}"), "line": 0, "column": 0 }))),
     };
-    let (rraw, braw) = lua_raw().unwrap_or((Value::Null, json!({})));
+    let rp = crate::review::config::path();
+    let bp = crate::build::config::path();
+    let rraw = if rp.exists() {
+        match crate::review::lua::dump(&rp) {
+            Ok(v) => v,
+            Err(e) => {
+                if broken.is_none() {
+                    broken = Some(json!({ "file": "review.lua", "error": format!("{e:#}") }));
+                }
+                Value::Null
+            }
+        }
+    } else {
+        Value::Null
+    };
+    let braw = if bp.exists() {
+        match crate::review::lua::dump(&bp) {
+            Ok(v) => v,
+            Err(e) => {
+                if broken.is_none() {
+                    broken = Some(json!({ "file": "build.lua", "error": format!("{e:#}") }));
+                }
+                json!({})
+            }
+        }
+    } else {
+        json!({})
+    };
+    if broken.is_none()
+        && rp.exists()
+        && let Err(e) = crate::review::config::load()
+    {
+        broken = Some(json!({ "file": "review.lua", "error": format!("{e:#}") }));
+    }
+    if broken.is_none()
+        && bp.exists()
+        && let Err(e) = crate::build::config::load()
+    {
+        broken = Some(json!({ "file": "build.lua", "error": format!("{e:#}") }));
+    }
     let meta = MetaSnap::read(&shared.lock());
     let all_docs = docs();
 

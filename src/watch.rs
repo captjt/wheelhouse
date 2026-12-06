@@ -23,6 +23,20 @@ const FLUSH_EVERY: Duration = Duration::from_millis(100);
 struct FileStamp {
     mtime: Option<SystemTime>,
     size: u64,
+    mode: u32,
+}
+
+fn file_mode(m: &std::fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        m.mode()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = m;
+        0
+    }
 }
 
 fn stamp(p: &Path) -> Option<FileStamp> {
@@ -30,7 +44,7 @@ fn stamp(p: &Path) -> Option<FileStamp> {
     if !m.is_file() {
         return None;
     }
-    Some(FileStamp { mtime: m.modified().ok(), size: m.len() })
+    Some(FileStamp { mtime: m.modified().ok(), size: m.len(), mode: file_mode(&m) })
 }
 
 fn dir_stamps(root: &Path) -> BTreeMap<String, FileStamp> {
@@ -58,7 +72,7 @@ fn walk_dir(root: &Path, cur: &Path, out: &mut BTreeMap<String, FileStamp>) {
             && let Ok(rel) = p.strip_prefix(root)
         {
             let key = rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
-            out.insert(key, FileStamp { mtime: meta.modified().ok(), size: meta.len() });
+            out.insert(key, FileStamp { mtime: meta.modified().ok(), size: meta.len(), mode: file_mode(&meta) });
         }
     }
 }
@@ -76,8 +90,12 @@ pub struct State {
     pending_broken: Option<Option<FileStamp>>,
     /// Stamp for which a `broken` event was already emitted (prevents spam).
     reported_broken: Option<Option<FileStamp>>,
+    /// Last non-NotFound read error on `settings.json` (logged/sent once per transition).
+    reported_read_err: Option<String>,
     review_lua: Option<FileStamp>,
     build_lua: Option<FileStamp>,
+    broken_review_lua: Option<String>,
+    broken_build_lua: Option<String>,
     guides: BTreeMap<String, FileStamp>,
     briefs_build: BTreeMap<String, FileStamp>,
     briefs_review: BTreeMap<String, FileStamp>,
@@ -93,8 +111,11 @@ impl State {
         };
         self.pending_broken = None;
         self.reported_broken = None;
+        self.reported_read_err = None;
         self.review_lua = stamp(&crate::review::config::path());
         self.build_lua = stamp(&crate::build::config::path());
+        self.broken_review_lua = None;
+        self.broken_build_lua = None;
         let d = dir();
         self.guides = dir_stamps(&d.join("guides"));
         self.briefs_build = dir_stamps(&d.join("briefs/build"));
@@ -112,6 +133,7 @@ impl State {
         self.settings_parsed = parsed;
         self.pending_broken = None;
         self.reported_broken = None;
+        self.reported_read_err = None;
     }
 
     /// Record a guide or brief write/reset made through the API so the next
@@ -148,17 +170,18 @@ pub fn poll_once(shared: &Shared) -> Vec<String> {
     }
 
     let mut changed: Vec<String> = Vec::new();
-    let mut clear_caches = false;
+    let mut clear_review_cache = false;
+    let mut clear_build_cache = false;
     let mut broken_event: Option<Value> = None;
 
-    // 1. settings.json (uses parse guard; retries once on broken JSON)
+    // 1. settings.json (uses parse guard; retries once on broken JSON; reports read errors)
     let sp = settings_path();
     let cur_stamp = stamp(&sp);
-    if cur_stamp != st.settings_stamp || st.pending_broken.is_some() {
+    if cur_stamp != st.settings_stamp || st.pending_broken.is_some() || st.reported_read_err.is_some() {
         match std::fs::read_to_string(&sp) {
             Ok(text) => match parse_settings_json(&text) {
                 Ok(parsed) => {
-                    let was_broken = st.reported_broken.is_some();
+                    let was_broken = st.reported_broken.is_some() || st.reported_read_err.is_some();
                     let diff = diff_settings_keys(&st.settings_parsed, &parsed);
                     if !diff.is_empty() || was_broken {
                         if diff.is_empty() {
@@ -166,14 +189,17 @@ pub fn poll_once(shared: &Shared) -> Vec<String> {
                         } else {
                             changed.extend(diff);
                         }
-                        clear_caches = true;
+                        clear_review_cache = true;
+                        clear_build_cache = true;
                     }
                     st.settings_parsed = parsed;
                     st.settings_stamp = cur_stamp;
                     st.pending_broken = None;
                     st.reported_broken = None;
+                    st.reported_read_err = None;
                 }
                 Err(SettingsError::Broken { error, line, column }) => {
+                    st.reported_read_err = None;
                     if st.pending_broken.is_none() && st.reported_broken != Some(cur_stamp) {
                         // Mid-write guard: wait one more poll before emitting broken or touching caches.
                         st.pending_broken = Some(cur_stamp);
@@ -182,7 +208,7 @@ pub fn poll_once(shared: &Shared) -> Vec<String> {
                         if st.reported_broken != Some(cur_stamp) {
                             st.reported_broken = Some(cur_stamp);
                             st.settings_stamp = cur_stamp;
-                            broken_event = Some(json!({ "error": error, "line": line, "column": column }));
+                            broken_event = Some(json!({ "file": "settings.json", "error": error, "line": line, "column": column }));
                             changed.push("file:settings.json".into());
                         }
                     }
@@ -192,36 +218,89 @@ pub fn poll_once(shared: &Shared) -> Vec<String> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let empty = json!({});
                 let diff = diff_settings_keys(&st.settings_parsed, &empty);
-                let was_broken = st.reported_broken.is_some();
+                let was_broken = st.reported_broken.is_some() || st.reported_read_err.is_some();
                 if !diff.is_empty() || was_broken {
                     if diff.is_empty() {
                         changed.push("file:settings.json".into());
                     } else {
                         changed.extend(diff);
                     }
-                    clear_caches = true;
+                    clear_review_cache = true;
+                    clear_build_cache = true;
                 }
                 st.settings_parsed = empty;
                 st.settings_stamp = None;
                 st.pending_broken = None;
                 st.reported_broken = None;
+                st.reported_read_err = None;
             }
-            Err(_) => {}
+            Err(e) => {
+                let msg = format!("can't read settings.json: {e}");
+                if st.reported_read_err.as_deref() != Some(msg.as_str()) {
+                    say!("{msg}");
+                    st.reported_read_err = Some(msg.clone());
+                    st.pending_broken = None;
+                    st.reported_broken = None;
+                    st.settings_stamp = cur_stamp;
+                    broken_event = Some(json!({ "file": "settings.json", "error": msg, "line": 0, "column": 0 }));
+                    changed.push("file:settings.json".into());
+                }
+            }
         }
     }
 
-    // 2. review.lua and build.lua
+    // 2. review.lua and build.lua (test-load off the hub lock; keep cached config when broken)
     let rl = stamp(&crate::review::config::path());
     if rl != st.review_lua {
         st.review_lua = rl;
-        changed.push("file:review.lua".into());
-        clear_caches = true;
+        if rl.is_some() {
+            match crate::review::config::load() {
+                Ok(_) => {
+                    st.broken_review_lua = None;
+                    changed.push("file:review.lua".into());
+                    clear_review_cache = true;
+                    clear_build_cache = true;
+                }
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    st.broken_review_lua = Some(msg.clone());
+                    changed.push("file:review.lua".into());
+                    if broken_event.is_none() {
+                        broken_event = Some(json!({ "file": "review.lua", "error": msg }));
+                    }
+                }
+            }
+        } else {
+            st.broken_review_lua = None;
+            changed.push("file:review.lua".into());
+            clear_review_cache = true;
+            clear_build_cache = true;
+        }
     }
     let bl = stamp(&crate::build::config::path());
     if bl != st.build_lua {
         st.build_lua = bl;
-        changed.push("file:build.lua".into());
-        clear_caches = true;
+        if bl.is_some() {
+            match crate::build::config::load() {
+                Ok(_) => {
+                    st.broken_build_lua = None;
+                    changed.push("file:build.lua".into());
+                    clear_build_cache = true;
+                }
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    st.broken_build_lua = Some(msg.clone());
+                    changed.push("file:build.lua".into());
+                    if broken_event.is_none() {
+                        broken_event = Some(json!({ "file": "build.lua", "error": msg }));
+                    }
+                }
+            }
+        } else {
+            st.broken_build_lua = None;
+            changed.push("file:build.lua".into());
+            clear_build_cache = true;
+        }
     }
 
     // 3. guides/ and briefs/{build,review}/
@@ -233,11 +312,13 @@ pub fn poll_once(shared: &Shared) -> Vec<String> {
     if !changed.is_empty() {
         // Lock order: `settings_lock` is already held; take `Core` briefly (< 1 ms).
         let mut core = shared.lock();
-        if clear_caches {
-            core.build.config = None;
+        if clear_review_cache {
             core.review.config = None;
-            core.build.check_now.notify_one();
             core.review.check_now.notify_one();
+        }
+        if clear_build_cache {
+            core.build.config = None;
+            core.build.check_now.notify_one();
         }
         core.settings_changed_with_broken(&changed, broken_event);
     }
@@ -419,5 +500,94 @@ mod tests {
         assert_eq!(ev["changed"], json!(["review.max_rounds"]));
         assert!(ev.get("broken").is_none());
         assert!(shared.lock().review.config.is_none(), "recovery must invalidate config cache");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watcher_reports_unreadable_settings_json_once_and_recovers() {
+        use std::os::unix::fs::PermissionsExt;
+        let _lock = crate::settings::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_dir, shared, _env) = setup("unreadable");
+        crate::settings::apply_change(&shared, &json!({ "review": { "max_rounds": 4 } })).unwrap();
+        init(&shared);
+        let sp = settings_path();
+
+        struct RestorePerm(PathBuf);
+        impl Drop for RestorePerm {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o644));
+            }
+        }
+        let _perm = RestorePerm(sp.clone());
+
+        std::thread::sleep(Duration::from_millis(220));
+        let mut rx = shared.lock().events.subscribe();
+
+        std::fs::set_permissions(&sp, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let changed = poll_once(&shared);
+        assert_eq!(changed, vec!["file:settings.json"]);
+        let ev = rx.try_recv().expect("permission denied must emit broken settings event");
+        assert_eq!(ev["broken"]["line"], json!(0));
+        assert_eq!(ev["broken"]["column"], json!(0));
+        assert!(ev["broken"]["error"].as_str().unwrap().starts_with("can't read settings.json:"));
+
+        // Schema also shows broken with line 0, column 0.
+        let sch = crate::settings::schema(&shared);
+        assert_eq!(sch["broken"]["line"], json!(0));
+        assert_eq!(sch["broken"]["column"], json!(0));
+        assert!(sch["broken"]["error"].as_str().unwrap().starts_with("can't read settings.json:"));
+
+        // Second poll stays quiet while still unreadable.
+        std::thread::sleep(Duration::from_millis(220));
+        assert!(poll_once(&shared).is_empty());
+        assert!(rx.try_recv().is_err());
+
+        // Restore readability -> emits recovery event and clears schema.broken.
+        std::fs::set_permissions(&sp, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let changed = poll_once(&shared);
+        assert_eq!(changed, vec!["file:settings.json"]);
+        let ev = rx.try_recv().expect("recovery must emit settings event");
+        assert!(ev.get("broken").is_none());
+        let sch = crate::settings::schema(&shared);
+        assert!(sch.get("broken").is_none(), "schema must clear broken on recovery: {sch}");
+    }
+
+    #[test]
+    fn watcher_reports_broken_review_lua_keeps_cache_and_recovers() {
+        let _lock = crate::settings::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_dir, shared, _env) = setup("broken-lua");
+        init(&shared);
+        // Prime cached Review config.
+        let _ = crate::review::config(&shared).unwrap();
+        assert!(shared.lock().review.config.is_some());
+
+        std::thread::sleep(Duration::from_millis(220));
+        let mut rx = shared.lock().events.subscribe();
+        let rl_path = crate::review::config::path();
+        let good_lua = std::fs::read_to_string(&rl_path).unwrap();
+
+        // Break review.lua -> emits broken event, keeps cached config, schema shows broken.
+        std::fs::write(&rl_path, "return { broken = [[\n").unwrap();
+        let changed = poll_once(&shared);
+        assert_eq!(changed, vec!["file:review.lua"]);
+        let ev = rx.try_recv().expect("broken review.lua must emit settings event");
+        assert_eq!(ev["changed"], json!(["file:review.lua"]));
+        assert_eq!(ev["broken"]["file"], json!("review.lua"));
+        assert!(!ev["broken"]["error"].as_str().unwrap_or("").is_empty());
+        assert!(shared.lock().review.config.is_some(), "cached review config must stay when review.lua fails to load");
+
+        let sch = crate::settings::schema(&shared);
+        assert_eq!(sch["broken"]["file"], json!("review.lua"));
+
+        // Fix review.lua -> emits recovery event without broken, clears cache, clears schema.broken.
+        std::thread::sleep(Duration::from_millis(220));
+        std::fs::write(&rl_path, format!("{good_lua}\n-- fixed\n")).unwrap();
+        let changed = poll_once(&shared);
+        assert_eq!(changed, vec!["file:review.lua"]);
+        let ev = rx.try_recv().expect("fixed review.lua must emit recovery event");
+        assert!(ev.get("broken").is_none(), "recovery event must not carry broken: {ev}");
+        assert!(shared.lock().review.config.is_none(), "fixed review.lua must clear cache");
+        let sch = crate::settings::schema(&shared);
+        assert!(sch.get("broken").is_none(), "schema must clear broken when review.lua is fixed: {sch}");
     }
 }
