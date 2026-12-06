@@ -249,15 +249,13 @@ fn edit(target: Option<&str>) -> Result<()> {
 }
 
 fn edit_settings_json() -> Result<()> {
-    let (st, view) = api_call("GET", "/api/settings", None)?;
-    if !(200..300).contains(&st) {
-        return Err(status_err(st, &view));
-    }
+    // Single atomic snapshot: `set`, effective values for `expect`, and `version`
+    // come from one schema response so `expect` always matches what the user saw.
     let (st, schema) = api_call("GET", "/api/settings/schema", None)?;
     if !(200..300).contains(&st) {
         return Err(status_err(st, &schema));
     }
-    let orig_val = view["set"].clone();
+    let orig_val = schema.get("set").filter(|v| v.is_object()).cloned().unwrap_or_else(|| json!({}));
     let orig_text = serde_json::to_string_pretty(&orig_val)? + "\n";
     let tmp = create_private_temp("settings", "json", &orig_text)?;
 
@@ -360,7 +358,15 @@ fn history(file: Option<&str>, as_json: bool) -> Result<()> {
 }
 
 fn restore(id: &str) -> Result<()> {
-    let (st, v) = api_call("POST", "/api/settings/history/restore", Some(&json!({ "id": id })))?;
+    let mut body = json!({ "id": id });
+    if let Ok((st, list)) = api_call("GET", "/api/settings/history", None)
+        && (200..300).contains(&st)
+        && let Some(entry) = list.as_array().and_then(|a| a.iter().find(|e| e["id"].as_str() == Some(id)))
+        && let Some(hash) = entry["target_hash"].as_str().filter(|h| !h.is_empty())
+    {
+        body["base"] = json!(hash);
+    }
+    let (st, v) = api_call("POST", "/api/settings/history/restore", Some(&body))?;
     if !(200..300).contains(&st) {
         return Err(status_err(st, &v));
     }
@@ -404,6 +410,7 @@ fn create_private_temp_in(dir: &std::path::Path, stem: &str, ext: &str, contents
 fn run_editor(path: &std::path::Path) -> Result<()> {
     let editor =
         std::env::var("VISUAL").ok().filter(|s| !s.trim().is_empty()).or_else(|| std::env::var("EDITOR").ok().filter(|s| !s.trim().is_empty())).unwrap_or_else(|| "vi".to_string());
+    // Run via `sh -c` following git's convention so `EDITOR="code --wait"` works.
     let status = Command::new("/bin/sh").arg("-c").arg(format!("{editor} \"$1\"")).arg("--").arg(path).status().with_context(|| format!("starting editor `{editor}`"))?;
     if !status.success() {
         return Err(CliExit(1, format!("editor `{editor}` exited with {status}\nyour edits are kept at {}", path.display())).into());
@@ -440,18 +447,62 @@ fn insert_path(root: &mut Map<String, Value>, path: &[String], val: Value) {
     }
 }
 
-/// Compute a minimal patch (with `null` for removed keys) and a matching
-/// `expect` CAS map from `schema` for every changed key in an edited copy of
-/// `settings.json`.
+/// Recursively diff two JSON objects for settings merged key-by-key
+/// (`build.gates`, `checks`, `prices`), emitting explicit `null` for any member
+/// deleted in `edited` so recursive `settings::merge` removes it.
+fn object_patch_with_nulls(orig: &Value, edited: &Value) -> Value {
+    match (orig, edited) {
+        (Value::Object(o), Value::Object(e)) => {
+            let mut out = Map::new();
+            for (k, ev) in e {
+                match o.get(k) {
+                    Some(ov) if ov == ev => {}
+                    Some(ov) if ov.is_object() && ev.is_object() => {
+                        let sub = object_patch_with_nulls(ov, ev);
+                        if sub.as_object().is_some_and(|m| !m.is_empty()) {
+                            out.insert(k.clone(), sub);
+                        }
+                    }
+                    _ => {
+                        out.insert(k.clone(), ev.clone());
+                    }
+                }
+            }
+            for k in o.keys() {
+                if !e.contains_key(k) {
+                    out.insert(k.clone(), Value::Null);
+                }
+            }
+            Value::Object(out)
+        }
+        _ => edited.clone(),
+    }
+}
+
+fn is_merged_object_setting(key: &str) -> bool {
+    matches!(
+        crate::settings::registry::find(key).map(|(s, _)| s.kind),
+        Some(crate::settings::registry::Kind::Checks | crate::settings::registry::Kind::Gates | crate::settings::registry::Kind::Prices)
+    )
+}
+
+/// Compute a minimal patch (with `null` for removed keys and removed object
+/// members) and a matching `expect` CAS map from `schema` for every changed key
+/// in an edited copy of `settings.json`.
 pub(crate) fn build_edit_patch(orig: &Value, edited: &Value, schema: &Value) -> (Map<String, Value>, Map<String, Value>) {
     let mut patch = Map::new();
     let mut expect = Map::new();
     let keys = crate::settings::diff_settings_keys(orig, edited);
     for key in keys {
         let segs = key_to_segments(&key);
-        let new_val = lookup_path(edited, &segs).cloned().unwrap_or(Value::Null);
+        let old_val = lookup_path(orig, &segs).cloned().unwrap_or(Value::Null);
+        let new_val = match lookup_path(edited, &segs) {
+            Some(ev) if is_merged_object_setting(&key) && old_val.is_object() && ev.is_object() => object_patch_with_nulls(&old_val, ev),
+            Some(ev) => ev.clone(),
+            None => Value::Null,
+        };
         insert_path(&mut patch, &segs, new_val);
-        let cur_val = find_schema_entry(schema, &key).map(|e| e["value"].clone()).unwrap_or_else(|| lookup_path(orig, &segs).cloned().unwrap_or(Value::Null));
+        let cur_val = find_schema_entry(schema, &key).map(|e| e["value"].clone()).unwrap_or(old_val);
         expect.insert(key, cur_val);
     }
     // Also detect keys removed from `orig` that might be nested containers.
@@ -565,5 +616,46 @@ mod tests {
         assert_eq!(std::fs::metadata(&p2).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(std::fs::read_to_string(&p1).unwrap(), "{}\n");
         assert_eq!(std::fs::read_to_string(&p2).unwrap(), "{\"a\":1}\n");
+    }
+
+    #[test]
+    fn build_edit_patch_emits_null_for_deleted_check_and_deleted_gate() {
+        let orig = json!({
+            "build": {
+                "gates": { "open": "auto", "push": "auto" },
+                "repos": {
+                    "acme/api": {
+                        "checks": { "test": "cargo test", "lint": "cargo clippy" }
+                    }
+                }
+            }
+        });
+        let edited = json!({
+            "build": {
+                "gates": { "open": "auto" },
+                "repos": {
+                    "acme/api": {
+                        "checks": { "test": "cargo test" }
+                    }
+                }
+            }
+        });
+        let schema = json!({
+            "settings": [
+                { "key": "build.gates", "value": { "open": "auto", "push": "auto" } },
+                { "key": "build.repos.acme/api.checks", "value": { "test": "cargo test", "lint": "cargo clippy" } },
+            ]
+        });
+        let (patch, _expect) = build_edit_patch(&orig, &edited, &schema);
+        assert_eq!(patch["build"]["gates"]["push"], Value::Null, "removed gate must emit null: {patch:?}");
+        assert_eq!(patch["build"]["repos"]["acme/api"]["checks"]["lint"], Value::Null, "removed check must emit null: {patch:?}");
+
+        // Applying that patch via settings::merge actually removes both deleted members.
+        let mut merged = orig.clone();
+        crate::settings::merge(&mut merged, &Value::Object(patch));
+        assert!(merged["build"]["gates"].get("push").is_none());
+        assert_eq!(merged["build"]["gates"]["open"], json!("auto"));
+        assert!(merged["build"]["repos"]["acme/api"]["checks"].get("lint").is_none());
+        assert_eq!(merged["build"]["repos"]["acme/api"]["checks"]["test"], json!("cargo test"));
     }
 }

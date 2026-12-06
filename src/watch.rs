@@ -136,17 +136,32 @@ impl State {
         self.reported_read_err = None;
     }
 
-    /// Record a guide or brief write/reset made through the API so the next
-    /// poll sees the known stamp and stays quiet.
-    pub fn note_docs_written(&mut self) {
+    /// Record a single guide or brief write/reset made through the API so the
+    /// next poll stays quiet for that file without hiding hand edits to others.
+    pub fn note_doc_written(&mut self, p: &Path) {
         if !self.initialized {
             self.snapshot_all();
             return;
         }
         let d = dir();
-        self.guides = dir_stamps(&d.join("guides"));
-        self.briefs_build = dir_stamps(&d.join("briefs/build"));
-        self.briefs_review = dir_stamps(&d.join("briefs/review"));
+        let update_in = |root: PathBuf, map: &mut BTreeMap<String, FileStamp>| {
+            if let Ok(rel) = p.strip_prefix(&root) {
+                let key = rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
+                match stamp(p) {
+                    Some(st) => {
+                        map.insert(key, st);
+                    }
+                    None => {
+                        map.remove(&key);
+                    }
+                }
+                return true;
+            }
+            false
+        };
+        if !update_in(d.join("guides"), &mut self.guides) && !update_in(d.join("briefs/build"), &mut self.briefs_build) {
+            let _ = update_in(d.join("briefs/review"), &mut self.briefs_review);
+        }
     }
 }
 
@@ -589,5 +604,23 @@ mod tests {
         assert!(shared.lock().review.config.is_none(), "fixed review.lua must clear cache");
         let sch = crate::settings::schema(&shared);
         assert!(sch.get("broken").is_none(), "schema must clear broken when review.lua is fixed: {sch}");
+    }
+
+    #[test]
+    fn saving_one_doc_does_not_hide_another_docs_hand_edit() {
+        let _lock = crate::settings::ENV_LOCK.blocking_lock();
+        let (_dir, shared, _env) = setup("doc-stamp");
+        init(&shared);
+
+        let guides = crate::settings::dir().join("guides");
+        std::fs::create_dir_all(&guides).unwrap();
+
+        // Hand-edit doc B on disk, then save doc A via the hub API before the next poll.
+        std::fs::write(guides.join("doc-b.md"), "# Doc B hand edit\n").unwrap();
+        crate::settings::save_doc_with_hub(&shared, "guide/doc-a.md", "# Doc A api save\n", None).unwrap();
+
+        let changed = poll_once(&shared);
+        assert!(changed.contains(&"doc:guide/doc-b.md".to_string()), "doc B hand edit must still be reported: {changed:?}");
+        assert!(!changed.contains(&"doc:guide/doc-a.md".to_string()), "doc A api save must stay quiet: {changed:?}");
     }
 }

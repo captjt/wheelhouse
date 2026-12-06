@@ -406,7 +406,8 @@ function HistoryModal({ file, onClose, onRestored }: { file: string; onClose: ()
   const doRestore = () => {
     if (!selected || busy) return;
     setBusy(true);
-    restoreHistory(selected).then(
+    const base = entries?.find((e) => e.id === selected)?.target_hash;
+    restoreHistory(selected, base).then(
       (r) => {
         setBusy(false);
         toast(`Restored ${r.file} from backup`);
@@ -1515,7 +1516,8 @@ function DocEditor({ id, fresh, known, onClose, onSaved }: { id: string; fresh?:
     if (busy || !doc) return;
     setBusy("reset");
     ownSave.current = true;
-    post("/api/settings/doc/reset", { id }).then(
+    const base = data?.hash;
+    post("/api/settings/doc/reset", base !== undefined ? { id, base } : { id }).then(
       () => {
         setBusy(null);
         setDiskNotice(null);
@@ -1526,10 +1528,16 @@ function DocEditor({ id, fresh, known, onClose, onSaved }: { id: string; fresh?:
           ownSave.current = false;
         }, 400);
       },
-      (e: Error) => {
+      (e: ApiError) => {
         setBusy(null);
         ownSave.current = false;
-        setErr(e.message);
+        const dc = docConflictFrom409(e);
+        if (dc) {
+          setErr(null);
+          setDiskNotice(dc);
+        } else {
+          setErr(e.message);
+        }
       },
     );
   };

@@ -77,14 +77,55 @@ pub fn mtime() -> Option<std::time::SystemTime> {
     std::fs::metadata(path()).and_then(|m| m.modified()).ok()
 }
 
-pub fn sha256_hex(text: &str) -> String {
-    let sum = sha2::Sha256::digest(text.as_bytes());
+pub fn sha256_bytes(bytes: &[u8]) -> String {
+    let sum = sha2::Sha256::digest(bytes);
     let mut out = String::with_capacity(sum.len() * 2);
     for b in sum {
         use std::fmt::Write;
         let _ = write!(&mut out, "{b:02x}");
     }
     out
+}
+
+pub fn sha256_hex(text: &str) -> String {
+    sha256_bytes(text.as_bytes())
+}
+
+/// Reject any path that escapes Wheelhouse's config directory or traverses a
+/// symlink inside it (parents included).
+pub(crate) fn ensure_inside_config_dir(p: &Path) -> Result<(), SettingsError> {
+    let root = dir();
+    let rel = p.strip_prefix(&root).map_err(|_| SettingsError::Bad { error: "path escapes the config folder".into(), key: None })?;
+    for comp in rel.components() {
+        if !matches!(comp, std::path::Component::Normal(_)) {
+            return Err(SettingsError::Bad { error: "path escapes the config folder".into(), key: None });
+        }
+    }
+    let mut cur = root.clone();
+    if let Ok(meta) = std::fs::symlink_metadata(&cur)
+        && meta.file_type().is_symlink()
+    {
+        return Err(SettingsError::Bad { error: "config folder must not be a symlink".into(), key: None });
+    }
+    let root_canon = std::fs::canonicalize(&root).ok();
+    for comp in rel.components() {
+        cur.push(comp);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(SettingsError::Bad { error: format!("{} is a symlink, which isn't allowed inside the config folder", p.display()), key: None });
+                }
+                if let (Some(rc), Ok(cc)) = (&root_canon, std::fs::canonicalize(&cur))
+                    && !cc.starts_with(rc)
+                {
+                    return Err(SettingsError::Bad { error: format!("{} escapes the config folder", p.display()), key: None });
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => return Err(SettingsError::Internal(e.into())),
+        }
+    }
+    Ok(())
 }
 
 /// Parse settings.json text into a JSON object, preserving line and column on
@@ -685,39 +726,40 @@ fn apply_change_with_hooks<F: FnOnce()>(
 }
 
 /// Save a guide or brief under `settings_lock`, update the watcher's known
-/// stamps, and emit one `settings` event through [`Core::settings_changed`].
+/// stamp for that file only, and emit one `settings` event through [`Core::settings_changed`].
 pub fn save_doc_with_hub(shared: &Shared, id: &str, text: &str, base: Option<&str>) -> Result<Doc, SettingsError> {
     let io_lock = shared.lock().settings_lock.clone();
     let mut watch_state = io_lock.lock().unwrap_or_else(|e| e.into_inner());
     let d = save_doc_checked(id, text, base)?;
-    watch_state.note_docs_written();
+    watch_state.note_doc_written(&d.path);
     let changed = vec![format!("doc:{id}")];
     shared.lock().settings_changed(&changed);
     Ok(d)
 }
 
-/// Reset a guide or brief under `settings_lock`, update the watcher's known
-/// stamps, and emit one `settings` event through [`Core::settings_changed`].
-pub fn reset_doc_with_hub(shared: &Shared, id: &str) -> Result<Value, SettingsError> {
+/// Reset a guide or brief under `settings_lock` with optional CAS `base`,
+/// update the watcher's known stamp for that file only, and emit one `settings`
+/// event through [`Core::settings_changed`].
+pub fn reset_doc_with_hub(shared: &Shared, id: &str, base: Option<&str>) -> Result<Value, SettingsError> {
     let io_lock = shared.lock().settings_lock.clone();
     let mut watch_state = io_lock.lock().unwrap_or_else(|e| e.into_inner());
-    reset_doc(id).map_err(|e| SettingsError::Bad { error: format!("{e:#}"), key: Some(id.to_string()) })?;
-    watch_state.note_docs_written();
+    let removed_path = reset_doc_checked(id, base)?;
+    watch_state.note_doc_written(&removed_path);
     let changed = vec![format!("doc:{id}")];
     shared.lock().settings_changed(&changed);
     Ok(doc(id).map(|d| d.json(true)).unwrap_or_else(|_| json!({ "id": id, "removed": true })))
 }
 
 /// Restore a history entry under `settings_lock`, update the watcher's known
-/// stamps, clear config caches if needed, and emit one `settings` event.
+/// stamp for that file only, clear config caches if needed, and emit one `settings` event.
 pub fn restore_history_with_hub(shared: &Shared, id: &str, base: Option<&str>) -> Result<Value, SettingsError> {
     let io_lock = shared.lock().settings_lock.clone();
     let mut watch_state = io_lock.lock().unwrap_or_else(|e| e.into_inner());
     let restored = history::restore(id, base)?;
     if let Some(parsed) = restored.parsed_settings {
         watch_state.note_settings_written(parsed);
-    } else {
-        watch_state.note_docs_written();
+    } else if let Some(d) = &restored.doc {
+        watch_state.note_doc_written(&d.path);
     }
     let version = {
         let mut core = shared.lock();
@@ -759,8 +801,11 @@ fn values_equal_for_cas(key: &str, now: &Value, want: &Value) -> bool {
 
 /// Keep a file's current text in `.history/` before it's replaced.
 pub(crate) fn keep(p: &Path) -> Result<()> {
-    if !p.exists() {
+    if std::fs::symlink_metadata(p).is_err() {
         return Ok(());
+    }
+    if p.strip_prefix(dir()).is_ok() {
+        ensure_inside_config_dir(p).map_err(|e| anyhow!("{e}"))?;
     }
     let rel = p.strip_prefix(dir()).unwrap_or(p.file_name().map(Path::new).unwrap_or(p));
     let stamp = crate::time::now_ms().replace([':', '.'], "-");
@@ -771,6 +816,7 @@ pub(crate) fn keep(p: &Path) -> Result<()> {
         to = dir().join(".history").join(format!("{}.{stamp}-{n}", rel.display()));
         n += 1;
     }
+    ensure_inside_config_dir(&to).map_err(|e| anyhow!("{e}"))?;
     if let Some(d) = to.parent() {
         std::fs::create_dir_all(d)?;
     }
@@ -909,8 +955,14 @@ pub fn docs() -> Vec<Doc> {
             path: d.join("guides").join(name),
         });
     }
-    let mut own: Vec<PathBuf> =
-        std::fs::read_dir(d.join("guides")).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "md")).collect();
+    let mut own: Vec<PathBuf> = std::fs::read_dir(d.join("guides"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "md"))
+        .filter(|p| ensure_inside_config_dir(p).is_ok())
+        .collect();
     own.sort();
     for p in own {
         let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
@@ -935,13 +987,23 @@ pub fn docs() -> Vec<Doc> {
 }
 
 pub fn doc(id: &str) -> Result<Doc> {
-    docs().into_iter().find(|d| d.id == id).ok_or_else(|| anyhow!("there's no guide or brief {id}"))
+    let d = docs().into_iter().find(|d| d.id == id).ok_or_else(|| anyhow!("there's no guide or brief {id}"))?;
+    if std::fs::symlink_metadata(&d.path).is_ok() {
+        ensure_inside_config_dir(&d.path).map_err(|e| anyhow!("{e}"))?;
+    }
+    Ok(d)
 }
 
 /// A built-in guide's text, or yours when you've replaced it.
 pub fn guide_text(name: &str) -> String {
     let (_, _, _, builtin) = BUILT_IN_GUIDES.iter().find(|(n, ..)| *n == name).copied().unwrap_or(("", "", "", ""));
-    std::fs::read_to_string(dir().join("guides").join(name)).unwrap_or_else(|_| builtin.to_string())
+    let p = dir().join("guides").join(name);
+    if ensure_inside_config_dir(&p).is_ok()
+        && let Ok(s) = std::fs::read_to_string(&p)
+    {
+        return s;
+    }
+    builtin.to_string()
 }
 
 /// Where a guide is used: the config keys that name its file.
@@ -984,11 +1046,16 @@ pub fn used_in(p: &Path, review: &Value, build: &Value) -> Vec<String> {
 
 impl Doc {
     pub fn overridden(&self) -> bool {
-        self.builtin.is_some() && self.path.exists()
+        self.builtin.is_some() && ensure_inside_config_dir(&self.path).is_ok() && self.path.exists()
     }
 
     pub fn text(&self) -> String {
-        std::fs::read_to_string(&self.path).ok().or(self.builtin.map(str::to_string)).unwrap_or_default()
+        if ensure_inside_config_dir(&self.path).is_ok()
+            && let Ok(s) = std::fs::read_to_string(&self.path)
+        {
+            return s;
+        }
+        self.builtin.map(str::to_string).unwrap_or_default()
     }
 
     #[allow(dead_code)]
@@ -1045,6 +1112,7 @@ pub fn save_doc_checked(id: &str, text: &str, base: Option<&str>) -> Result<Doc,
             Doc { id: id.into(), kind: "guide", protocol: "", title: name.into(), about: String::new(), builtin: None, path: dir().join("guides").join(name) }
         }
     };
+    ensure_inside_config_dir(&d.path)?;
     if let Some(want) = base {
         let now_text = d.text();
         let now_hash = sha256_hex(&now_text);
@@ -1074,21 +1142,30 @@ pub fn save_doc(id: &str, text: &str) -> Result<Doc> {
 }
 
 /// Back to the built-in text (yours is kept in `.history/`), or, for a
-/// guide of your own, set aside, unless a config still names it.
-pub fn reset_doc(id: &str) -> Result<()> {
-    let d = doc(id)?;
+/// guide of your own, set aside, unless a config still names it. Enforces
+/// containment inside the config dir and optional compare-and-set on `base`.
+pub fn reset_doc_checked(id: &str, base: Option<&str>) -> Result<PathBuf, SettingsError> {
+    let d = doc(id).map_err(|e| SettingsError::Bad { error: format!("{e:#}"), key: Some(id.to_string()) })?;
+    ensure_inside_config_dir(&d.path)?;
     if !d.path.exists() {
-        bail!("{} is already the built-in one", d.title);
+        return Err(SettingsError::Bad { error: format!("{} is already the built-in one", d.title), key: Some(id.to_string()) });
+    }
+    if let Some(want) = base {
+        let now_text = d.text();
+        let now_hash = sha256_hex(&now_text);
+        if now_hash != want {
+            return Err(SettingsError::DocConflict { error: format!("{} changed on disk since you opened it", d.title), hash: now_hash, text: now_text });
+        }
     }
     if d.builtin.is_none() {
         let used = used_by(&d.path);
         if !used.is_empty() {
-            bail!("{} is still used by {}: point those elsewhere first", d.title, used.join(", "));
+            return Err(SettingsError::Bad { error: format!("{} is still used by {}: point those elsewhere first", d.title, used.join(", ")), key: Some(id.to_string()) });
         }
     }
-    keep(&d.path)?;
-    std::fs::remove_file(&d.path)?;
-    Ok(())
+    keep(&d.path).map_err(SettingsError::Internal)?;
+    std::fs::remove_file(&d.path).map_err(|e| SettingsError::Internal(e.into()))?;
+    Ok(d.path)
 }
 
 // ---- Schema (`GET /api/settings/schema`) ----
@@ -1211,6 +1288,7 @@ pub fn schema(shared: &Shared) -> Value {
 
     let mut out = json!({
         "version": meta.version,
+        "set": set,
         "settings": entries,
     });
     if !broken.is_empty() {
@@ -2057,5 +2135,61 @@ mod tests {
         let v = view_from_snap(&snap, b, r);
         assert_eq!(v["version"], json!(snap.version));
         assert!(v["docs"].as_array().is_some_and(|a| !a.is_empty()));
+    }
+
+    #[test]
+    fn doc_reset_enforces_base_and_history_hashes_broken_settings_bytes() {
+        let _lock = ENV_LOCK.blocking_lock();
+        let (_dir, shared, _env) = test_env("reset-cas");
+
+        let d1 = save_doc_with_hub(&shared, "guide/pr-style.md", "# Custom PR style\n", None).unwrap();
+        let h1 = d1.hash();
+        let err = reset_doc_with_hub(&shared, "guide/pr-style.md", Some("wrong-hash")).unwrap_err();
+        assert!(matches!(err, SettingsError::DocConflict { ref hash, .. } if hash == &h1), "{err:?}");
+        // Correct base resets cleanly.
+        reset_doc_with_hub(&shared, "guide/pr-style.md", Some(&h1)).unwrap();
+        assert!(!doc("guide/pr-style.md").unwrap().overridden());
+
+        // Create two settings saves so .history has a valid settings.json entry, then corrupt settings.json.
+        apply_change(&shared, &json!({ "build": { "fix_loops": 3 } })).unwrap();
+        apply_change(&shared, &json!({ "build": { "fix_loops": 5 } })).unwrap();
+        let raw_broken = b"{\n  \"build\": {\n    \"fix_loops\": 5\n  }\n  broken\n";
+        std::fs::write(path(), raw_broken).unwrap();
+
+        let hist = history::list(Some("settings.json")).unwrap();
+        assert!(!hist.is_empty());
+        assert_eq!(hist[0].target_hash, sha256_bytes(raw_broken), "target_hash must hash raw bytes of broken settings.json");
+        let err = restore_history_with_hub(&shared, &hist[0].id, Some("stale-hash")).unwrap_err();
+        assert!(matches!(err, SettingsError::DocConflict { .. }), "{err:?}");
+        restore_history_with_hub(&shared, &hist[0].id, Some(&hist[0].target_hash)).unwrap();
+        assert_eq!(load_checked().unwrap()["build"]["fix_loops"], json!(3));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_escaping_config_dir_are_skipped_and_refused() {
+        let _lock = ENV_LOCK.blocking_lock();
+        let (dir, _shared, _env) = test_env("symlink-escape");
+        let outside = dir.0.join("outside.md");
+        std::fs::write(&outside, "# Secret outside file\n").unwrap();
+        let guides_dir = super::dir().join("guides");
+        std::fs::create_dir_all(&guides_dir).unwrap();
+        let link = guides_dir.join("escape.md");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        // Discovery skips symlinked .md entries.
+        assert!(!docs().iter().any(|d| d.id == "guide/escape.md"), "symlink guide must be skipped");
+        // Save refuses to write through symlink.
+        let err = save_doc_checked("guide/escape.md", "# Overwrite attempt\n", None).unwrap_err();
+        assert!(matches!(err, SettingsError::Bad { .. }), "{err:?}");
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "# Secret outside file\n");
+        // Backup refuses symlinks inside config dir.
+        assert!(keep(&link).is_err());
+
+        // Also test symlink replacing a built-in guide override path: text() falls back to built-in and save refuses.
+        let builtin_link = guides_dir.join("pr-style.md");
+        std::os::unix::fs::symlink(&outside, &builtin_link).unwrap();
+        assert!(!guide_text("pr-style.md").contains("Secret outside file"));
+        assert!(save_doc_checked("guide/pr-style.md", "# Nope\n", None).is_err());
     }
 }

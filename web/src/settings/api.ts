@@ -57,6 +57,7 @@ export type HistoryEntry = {
   file: string;
   at: string;
   bytes: number;
+  target_hash?: string;
 };
 
 /** Format a conflicting value for "Changed elsewhere to X". CSS truncates long values to one line. */

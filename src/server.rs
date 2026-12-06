@@ -682,18 +682,28 @@ fn make_standing(shared: &Shared, id: &str, key: &str) -> ApiResult {
         return Err(fail(StatusCode::CONFLICT, "it has no answer yet"));
     }
     let rule = crate::decisions::rule(&d, &id);
-    let view = settings_now(shared);
-    let mut patch = json!({});
-    for part in ["build", "review"] {
-        let Some(r) = view[part]["config"]["repos"].get(&repo) else { continue };
-        if let Some(notes) = crate::decisions::with_rule(r["notes"].as_str().unwrap_or(""), &rule) {
-            patch[part] = json!({ "repos": { &repo: { "notes": notes } } });
+    for attempt in 0..2 {
+        let view = settings_now(shared);
+        let mut patch = json!({});
+        let mut expect = serde_json::Map::new();
+        for part in ["build", "review"] {
+            let Some(r) = view[part]["config"]["repos"].get(&repo) else { continue };
+            let orig_notes = r["notes"].as_str().unwrap_or("");
+            if let Some(notes) = crate::decisions::with_rule(orig_notes, &rule) {
+                patch[part] = json!({ "repos": { &repo: { "notes": notes } } });
+                expect.insert(format!("{part}.repos.{repo}.notes"), json!(orig_notes));
+            }
+        }
+        if patch.as_object().is_some_and(|o| o.is_empty()) {
+            return Err(fail(StatusCode::CONFLICT, format!("{repo} has no notes in Build's or Review's config, or the decision's there already")));
+        }
+        patch["expect"] = Value::Object(expect);
+        match crate::settings::apply_change(shared, &patch) {
+            Ok(_) => break,
+            Err(crate::settings::SettingsError::Conflict { .. }) if attempt == 0 => continue,
+            Err(e) => return Err(settings_err(e)),
         }
     }
-    if patch.as_object().is_some_and(|o| o.is_empty()) {
-        return Err(fail(StatusCode::CONFLICT, format!("{repo} has no notes in Build's or Review's config, or the decision's there already")));
-    }
-    crate::settings::apply_change(shared, &patch).map_err(settings_err)?;
     let mut core = shared.lock();
     let s = core.append(&id, "standing", &Who::Owner, Some(rule.clone()), json!({ "repo": repo, "key": d.key, "question": d.question, "answer": d.answer })).map_err(internal)?;
     Ok(Json(json!({ "seq": s.seq, "repo": repo, "rule": rule })))
@@ -1977,8 +1987,15 @@ async fn settings_doc_save(State(shared): State<Shared>, Json(req): Json<DocSave
     Ok(Json(d.json(true)))
 }
 
-async fn settings_doc_reset(State(shared): State<Shared>, Json(q): Json<DocQ>) -> ApiResult {
-    let v = tokio::task::spawn_blocking(move || crate::settings::reset_doc_with_hub(&shared, &q.id))
+#[derive(Deserialize)]
+struct DocReset {
+    id: String,
+    #[serde(default)]
+    base: Option<String>,
+}
+
+async fn settings_doc_reset(State(shared): State<Shared>, Json(q): Json<DocReset>) -> ApiResult {
+    let v = tokio::task::spawn_blocking(move || crate::settings::reset_doc_with_hub(&shared, &q.id, q.base.as_deref()))
         .await
         .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?
         .map_err(settings_err)?;
@@ -3796,5 +3813,78 @@ mod tests {
             assert_eq!(st, StatusCode::OK);
             assert_eq!(sch["broken"][0]["line"], json!(3));
         });
+    }
+
+    #[test]
+    fn two_racing_standing_decisions_both_survive() {
+        let _lock = crate::settings::ENV_LOCK.blocking_lock();
+        let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-standing-race-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        let cfg = dir.0.join("cfg");
+        let repo = dir.0.join("repo");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let settings_file = cfg.join("settings.json");
+        let review_lua = cfg.join("review.lua");
+        let build_lua = cfg.join("build.lua");
+        std::fs::write(&review_lua, format!("return {{ repos = {{ [\"acme/api\"] = {{ checkout = {:?}, notes = \"Initial note.\" }} }} }}\n", repo.display().to_string())).unwrap();
+
+        let prev: Vec<(&str, Option<std::ffi::OsString>)> =
+            ["WH_CONFIG", "WH_SETTINGS", "WH_REVIEW_CONFIG", "WH_BUILD_CONFIG"].into_iter().map(|k| (k, std::env::var_os(k))).collect();
+        unsafe {
+            std::env::set_var("WH_CONFIG", &cfg);
+            std::env::set_var("WH_SETTINGS", &settings_file);
+            std::env::set_var("WH_REVIEW_CONFIG", &review_lua);
+            std::env::set_var("WH_BUILD_CONFIG", &build_lua);
+        }
+        struct Restore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for (k, v) in self.0.drain(..).rev() {
+                    unsafe {
+                        match v {
+                            Some(val) => std::env::set_var(k, val),
+                            None => std::env::remove_var(k),
+                        }
+                    }
+                }
+            }
+        }
+        let _restore = Restore(prev);
+
+        let store = crate::store::Store::open(&dir.0.join("wh.db")).unwrap();
+        let keys = crate::record::Keyring::open(&dir.0.join("keys")).unwrap();
+        let mut core = crate::hub::Core::new(store, keys, "you").unwrap();
+        // Two dockets on the same repo, each with a distinct answered decision.
+        let d1 = core.open(&Who::Owner, "One", json!({ "agent": { "app": "claude-code", "host": "local", "block": "b1", "cwd": repo.display().to_string() } })).unwrap();
+        let d2 = core.open(&Who::Owner, "Two", json!({ "agent": { "app": "claude-code", "host": "local", "block": "b2", "cwd": repo.display().to_string() } })).unwrap();
+        core.append(&d1, "decision", &Who::Owner, Some("3 times".into()), json!({ "via": "composer", "subject": "Use retries?", "choice": "3 times" })).unwrap();
+        core.append(&d2, "decision", &Who::Owner, Some("JSON".into()), json!({ "via": "composer", "subject": "Log format?", "choice": "JSON" })).unwrap();
+        let k1 = crate::decisions::own_key("Use retries?");
+        let k2 = crate::decisions::own_key("Log format?");
+        let shared = Shared::new(core);
+        // Prime Build's config cache so `repo_of` resolves `repo` -> `acme/api`.
+        let _ = crate::build::config(&shared).unwrap();
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let s1 = shared.clone();
+        let b1 = barrier.clone();
+        let t1 = std::thread::spawn(move || {
+            b1.wait();
+            let _ = make_standing(&s1, &d1, &k1).unwrap();
+        });
+        let s2 = shared.clone();
+        let b2 = barrier.clone();
+        let t2 = std::thread::spawn(move || {
+            b2.wait();
+            let _ = make_standing(&s2, &d2, &k2).unwrap();
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        let saved = crate::settings::load_checked().unwrap();
+        let notes = saved["review"]["repos"]["acme/api"]["notes"].as_str().unwrap();
+        assert!(notes.contains("Use retries?"), "first decision missing: {notes}");
+        assert!(notes.contains("Log format?"), "second decision missing: {notes}");
     }
 }

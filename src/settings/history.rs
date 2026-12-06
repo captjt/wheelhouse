@@ -4,7 +4,7 @@
 use serde_json::{Value, json};
 use std::path::{Component, Path, PathBuf};
 
-use super::{Doc, SettingsError, dir, keep, path as settings_path, sha256_hex, write};
+use super::{Doc, SettingsError, dir, keep, path as settings_path, sha256_bytes, sha256_hex, write};
 
 #[derive(Clone, Debug)]
 pub struct HistoryEntry {
@@ -12,6 +12,7 @@ pub struct HistoryEntry {
     pub file: String,
     pub at: String,
     pub bytes: u64,
+    pub target_hash: String,
 }
 
 impl HistoryEntry {
@@ -21,8 +22,24 @@ impl HistoryEntry {
             "file": self.file,
             "at": self.at,
             "bytes": self.bytes,
+            "target_hash": self.target_hash,
         })
     }
+}
+
+/// SHA-256 of the current target file on disk (raw bytes for `settings.json`,
+/// including when broken; effective text for docs) for restore CAS checks.
+pub fn target_hash_for_file(file: &str) -> String {
+    if file == "settings.json" {
+        let bytes = std::fs::read(settings_path()).unwrap_or_default();
+        return sha256_bytes(&bytes);
+    }
+    if let Some(doc_id) = doc_id_for_rel(file)
+        && let Ok(d) = super::doc(&doc_id)
+    {
+        return sha256_hex(&d.text());
+    }
+    String::new()
 }
 
 pub fn history_dir() -> PathBuf {
@@ -131,6 +148,10 @@ pub fn list(file: Option<&str>) -> Result<Vec<HistoryEntry>, SettingsError> {
     if let Some(f) = filter {
         out.retain(|e| e.file == f);
     }
+    let mut hashes = std::collections::BTreeMap::<String, String>::new();
+    for e in &mut out {
+        e.target_hash = hashes.entry(e.file.clone()).or_insert_with(|| target_hash_for_file(&e.file)).clone();
+    }
     out.sort_by(|a, b| b.at.cmp(&a.at).then_with(|| b.id.cmp(&a.id)));
     Ok(out)
 }
@@ -149,7 +170,7 @@ fn collect(root: &Path, cur: &Path, out: &mut Vec<HistoryEntry>) -> anyhow::Resu
             let Ok(rel) = p.strip_prefix(root) else { continue };
             let id = rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
             let (file, at) = parse_entry_id(&id).unwrap_or_else(|| (id.clone(), String::new()));
-            out.push(HistoryEntry { id, file, at, bytes: meta.len() });
+            out.push(HistoryEntry { id, file, at, bytes: meta.len(), target_hash: String::new() });
         }
     }
     Ok(())
@@ -178,13 +199,14 @@ pub fn restore(id: &str, base: Option<&str>) -> Result<Restored, SettingsError> 
 
     if file == "settings.json" {
         let target = settings_path();
-        let cur_text = match std::fs::read_to_string(&target) {
-            Ok(s) => s,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        let cur_bytes = match std::fs::read(&target) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(SettingsError::Internal(e.into())),
         };
+        let cur_text = String::from_utf8_lossy(&cur_bytes).into_owned();
         if let Some(want) = base {
-            let now_hash = sha256_hex(&cur_text);
+            let now_hash = sha256_bytes(&cur_bytes);
             if now_hash != want {
                 return Err(SettingsError::DocConflict { error: "settings.json changed on disk since you opened it".into(), hash: now_hash, text: cur_text });
             }

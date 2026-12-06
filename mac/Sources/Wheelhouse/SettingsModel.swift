@@ -477,8 +477,10 @@ final class SettingsModel {
         return r
     }
 
-    func reset(_ id: String) async throws -> JSON {
-        let r = try await hub.post("/api/settings/doc/reset", ["id": id])
+    func reset(_ id: String, base: String? = nil) async throws -> JSON {
+        var body: [String: Any] = ["id": id]
+        if let base { body["base"] = base }
+        let r = try await hub.post("/api/settings/doc/reset", body)
         await load()
         return r
     }
@@ -495,8 +497,10 @@ final class SettingsModel {
         return try await hub.text("/api/settings/history/\(enc)")
     }
 
-    func restoreHistory(id: String) async throws -> JSON {
-        let r = try await hub.post("/api/settings/history/restore", ["id": id])
+    func restoreHistory(id: String, base: String? = nil) async throws -> JSON {
+        var body: [String: Any] = ["id": id]
+        if let base, !base.isEmpty { body["base"] = base }
+        let r = try await hub.post("/api/settings/history/restore", body)
         await load()
         Store.shared.reload()
         return r

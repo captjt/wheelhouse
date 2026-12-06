@@ -289,9 +289,10 @@ struct SettingsHistorySheet: View {
     private func restore() {
         guard let id = selected, !restoring else { return }
         restoring = true
+        let base = entries.first(where: { $0["id"].str == id })?["target_hash"].str
         Task {
             do {
-                _ = try await model.restoreHistory(id: id)
+                _ = try await model.restoreHistory(id: id, base: base)
                 Store.shared.toast("Restored \(file)")
                 dismiss()
             } catch {
@@ -1619,14 +1620,23 @@ struct DocEditor: View {
     private func reset() {
         busy = true
         ownSave = true
+        let base = loadedHash
         Task {
             do {
-                let r = try await model.reset(doc.id)
+                let r = try await model.reset(doc.id, base: base)
                 draft = nil
                 error = nil
                 diskNotice = nil
                 if r["removed"].bool { loaded = nil } else { loaded = r }
                 Store.shared.toast(doc.yours ? "Set aside \(doc.title)" : "\(doc.title) is the built-in again")
+            } catch let e as HubError {
+                ownSave = false
+                if let notice = SettingsLive.docConflictFrom409(e) {
+                    error = nil
+                    diskNotice = notice
+                } else {
+                    self.error = Store.words(e)
+                }
             } catch {
                 ownSave = false
                 self.error = Store.words(error)
