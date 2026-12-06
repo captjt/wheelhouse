@@ -1,6 +1,6 @@
 import { forwardRef, memo, useEffect, useImperativeHandle, useRef, useState, type ReactNode } from "react";
 import { Person, PersonDot } from "./Team";
-import { agentLabel, agentOfEntry, agentsOn, appName, entryBlock, liveAgents, mateOf, paneRuntime, runtimeOf, runtimeTitle, spawnRuntime, staleReason, type CheckRun, type Docket, type DocketAgent, type DocketPage, type EntryView } from "./api";
+import { agentLabel, agentOfEntry, agentsOn, appName, entryBlock, liveAgents, mateOf, paneRuntime, runtimeOf, runtimeTitle, spawnRuntime, staleAnswerReason, staleReason, type CheckRun, type Docket, type DocketAgent, type DocketPage, type EntryView } from "./api";
 import { AppAvatar, HubAvatar, IconChevron, IconDown, IconDownload, IconShield, IconUp, LiveIcon, PersonAvatar, SessionIcon, StatusIcon, TitleText, liveWord, shortPath } from "./icons";
 import { ago, agoLong, go, lastList, stamp, useClock, useData, useHub } from "./live";
 import { liveKey } from "./follow";
@@ -213,12 +213,9 @@ export function DocketScreen({ id, embedded }: { id: string; embedded?: boolean 
                     <span className="prop-text">Not running · Start one…</span>
                   </button>
                 ) : (
-                  <span className="prop-stack">
-                    <span className={`prop-val live-${d.live?.state || "gone"}`}>
-                      <LiveIcon state={d.live?.state ?? "idle"} />
-                      {d.live ? `${liveWord(d.live.state)}${d.live.since ? ` · ${ago(d.live.since)}` : ""}` : d.released ? `Ended · ${d.released}` : "Not running"}
-                    </span>
-                    <StaleChip live={d.live} />
+                  <span className={`prop-val live-${d.live?.state || "gone"}`}>
+                    <LiveIcon state={d.live?.state ?? "idle"} />
+                    {d.live ? `${liveWord(d.live.state)}${d.live.since ? ` · ${ago(d.live.since)}` : ""}` : d.released ? `Ended · ${d.released}` : "Not running"}
                   </span>
                 )}
               </Prop>
@@ -227,7 +224,11 @@ export function DocketScreen({ id, embedded }: { id: string; embedded?: boolean 
                   <button className="prop-btn" disabled={!!d.live.stale} onClick={() => !d.live?.stale && pane.act(d.id)} title={staleReason(hub.state, d.live) ?? (onThisMac() ? `Open ${d.agent.rex_session} / ${d.agent.pane} in ${paneRuntime(d)} (O)` : "View the pane (O)")}>
                     <SessionIcon name={d.agent.rex_session} size={14} />
                     <span className="prop-text">
-                      {d.live?.rex_session || d.agent.rex_session} <span className="muted">/ {d.live?.pane || d.agent.pane || "pane"}</span>
+                      {d.live?.rex_session || d.agent.rex_session}{" "}
+                      <span className="muted">
+                        / {d.live?.pane || d.agent.pane || "pane"}
+                        {d.live.stale ? " · lost" : ""}
+                      </span>
                     </span>
                   </button>
                 ) : (
@@ -433,6 +434,7 @@ export function DocketScreen({ id, embedded }: { id: string; embedded?: boolean 
               const l = a.live!;
               const who = agentsOn(d).length > 1 ? `${appName(a.app)} (${agentLabel(a)})` : appName(a.app);
               const rt = runtimeTitle(runtimeOf(a.block));
+              const answerWhy = staleAnswerReason(hub.state, l);
               return l.state === "blocked" ? (
                 <div key={a.block} className="callout callout-blocked">
                   <LiveIcon state="blocked" />
@@ -444,6 +446,7 @@ export function DocketScreen({ id, embedded }: { id: string; embedded?: boolean 
                       {agentsOn(d).length > 1 && <StaleChip live={l} />}
                     </div>
                     <QuestionPicker d={d} live={l} fallback={l.msg && <div className="callout-msg">{l.msg}</div>} />
+                    {answerWhy && <div className="callout-stale-note">{answerWhy}</div>}
                   </div>
                   <span className="spacer" />
                   {l.answerable ? (

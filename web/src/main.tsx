@@ -284,9 +284,9 @@ function App() {
       {hub.state && !hub.state.linear && !flavor && <LinearHint />}
       {!flavor && <PushHint />}
       {lost.map((r) => (
-        <button key={r.name} className="conn-warn-row" title="Open Settings › Runtime" onClick={() => go("/settings/runtimes")}>
+        <button key={r.name} className="conn-warn-row" title={`${r.detail} (open Settings › Runtime)`} onClick={() => go("/settings/runtimes")}>
           <span className="conn-dot warn" />
-          <span>{r.text}</span>
+          <span className="conn-text">{r.text}</span>
         </button>
       ))}
       <div className="conn">

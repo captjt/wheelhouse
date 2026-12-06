@@ -134,6 +134,9 @@ struct DocketView: View {
         ToolbarItemGroup {
             if let l = d.live {
                 let reason = store.state?.staleReason(for: l)
+                if l.stale {
+                    StaleChip(live: l, reason: reason)
+                }
                 Button { store.openInRex(d.id) } label: { Label("Open in \(d.runtime)", systemImage: "terminal") }
                     .disabled(reason != nil)
                     .help(reason ?? "Bring the agent's pane to the front in \(d.runtime) (O)")
@@ -306,6 +309,7 @@ struct DocketBody: View {
                 let runtime = x.agent?.runtime ?? d.runtime
                 let l = x.live
                 let reason = store.state?.staleReason(for: l)
+                let answerWhy = store.state?.staleAnswerReason(for: l)
                 if l.state == .blocked {
                     Callout(tone: .blocked) {
                         VStack(alignment: .leading, spacing: 4) {
@@ -315,6 +319,9 @@ struct DocketBody: View {
                             }
                             QuestionPicker(id: d.id, block: block, live: l) {
                                 if let m = l.msg { Text(m).font(.system(size: 12.5, design: .monospaced)).foregroundStyle(K.text2).textSelection(.enabled) }
+                            }
+                            if let answerWhy {
+                                Text(answerWhy).font(.system(size: 12)).foregroundStyle(K.muted).fixedSize(horizontal: false, vertical: true)
                             }
                         }
                         Spacer(minLength: 8)
@@ -453,7 +460,6 @@ struct Chips: View {
             .fixedSize()
             if let l = d.live {
                 HStack(spacing: 5) { LiveIcon(state: l.state, size: 12); Text(l.state.word) }.modifier(ChipLook(tint: K.live(l.state)))
-                StaleChip(live: l, reason: store.state?.staleReason(for: l))
             }
             if let r = d.review {
                 Link(destination: r.url ?? URL(string: "https://github.com")!) {
@@ -611,17 +617,14 @@ struct Properties: View {
                         }
                     }
                     prop("Now") {
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack(spacing: 6) {
-                                LiveIcon(state: a.live?.state ?? .idle, size: 12)
-                                Text(a.live.map { "\($0.state.word)\($0.since.map { " · \(ago($0))" } ?? "")" } ?? (a.on ? "Not running" : "Ended\(a.left.map { " · \($0)" } ?? "")"))
-                                    .lineLimit(1)
-                                if d.canStartAgent {
-                                    Button(on > 0 ? "Add one…" : "Start one…") { nav.starting = d.id }.buttonStyle(.link)
-                                        .help(on > 0 ? "Add an agent beside the \(plural(on, "one")) on this docket, in a new \(store.spawnRuntime) pane" : "Start an agent on this docket again, in a new \(store.spawnRuntime) pane")
-                                }
+                        HStack(spacing: 6) {
+                            LiveIcon(state: a.live?.state ?? .idle, size: 12)
+                            Text(a.live.map { "\($0.state.word)\($0.since.map { " · \(ago($0))" } ?? "")" } ?? (a.on ? "Not running" : "Ended\(a.left.map { " · \($0)" } ?? "")"))
+                                .lineLimit(1)
+                            if d.canStartAgent {
+                                Button(on > 0 ? "Add one…" : "Start one…") { nav.starting = d.id }.buttonStyle(.link)
+                                    .help(on > 0 ? "Add an agent beside the \(plural(on, "one")) on this docket, in a new \(store.spawnRuntime) pane" : "Start an agent on this docket again, in a new \(store.spawnRuntime) pane")
                             }
-                            StaleChip(live: a.live, reason: store.state?.staleReason(for: a.live))
                         }
                     }
                     prop(a.runtime) {
@@ -629,7 +632,14 @@ struct Properties: View {
                         Button {
                             if let l = a.live, !l.stale { store.openInRex(d.id, block: d.blockFor(a)) }
                         } label: {
-                            HStack(spacing: 6) { SessionIcon(name: a.rexSession, size: 14); Text(a.place) }
+                            HStack(spacing: 6) {
+                                SessionIcon(name: a.rexSession, size: 14)
+                                if a.live?.stale == true {
+                                    Text("\(a.place) · lost").foregroundStyle(K.muted)
+                                } else {
+                                    Text(a.place)
+                                }
+                            }
                         }
                         .buttonStyle(.plain)
                         .disabled(a.live == nil || reason != nil)
@@ -993,7 +1003,7 @@ struct Composer: View {
             if let staleWhy, warn == nil {
                 Text(staleWhy)
                     .font(.system(size: 11.5))
-                    .foregroundStyle(K.blocked)
+                    .foregroundStyle(K.muted)
                     .fixedSize(horizontal: false, vertical: true)
             }
             HStack {

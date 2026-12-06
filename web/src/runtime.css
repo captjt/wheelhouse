@@ -18,10 +18,23 @@
   white-space: nowrap;
 }
 
-.stale-note {
+/* Muted grey reason lines: orange is for asks, not for state. */
+.stale-note,
+.callout-stale-note,
+.inbox-stale-note {
   font-size: 12px;
   line-height: 1.4;
-  color: var(--blocked);
+  color: var(--muted);
+}
+
+.callout-stale-note {
+  margin-top: 4px;
+}
+
+.inbox-stale-note {
+  display: block;
+  margin-top: 4px;
+  font-size: 11.5px;
 }
 
 /* Plain-text reason beside composers (docket, chat, pane sheet). */
@@ -34,7 +47,7 @@
   padding: 7px max(16px, calc((100% - 780px) / 2)) 0;
   border-top: 1px solid var(--line);
   background: color-mix(in oklch, var(--main) 90%, transparent);
-  color: var(--blocked);
+  color: var(--muted);
   font-size: 12px;
   line-height: 1.4;
 }
@@ -45,7 +58,7 @@
 
 .ps-stale-bar {
   padding: 8px 14px 0;
-  color: var(--blocked);
+  color: var(--muted);
   font-size: 12px;
   line-height: 1.4;
 }
@@ -77,36 +90,28 @@
   background: var(--blocked);
 }
 
-/* Full-width clickable lost-runtime row above the theme switch, never truncated. */
+/* Single-line clickable lost-runtime row (same height as a sidebar nav-item). */
 .conn-warn-row {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   gap: 7px;
   width: 100%;
-  padding: 5px 8px;
+  height: 28px;
+  padding: 0 8px;
   margin-bottom: 4px;
   border-radius: 6px;
   background: var(--warning-tint);
   border: 1px solid color-mix(in oklch, var(--blocked) 25%, transparent);
   color: var(--blocked);
-  font-size: 11.5px;
-  line-height: 1.35;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
   text-align: left;
+  white-space: nowrap;
 }
 
 .conn-warn-row:hover {
   border-color: color-mix(in oklch, var(--blocked) 45%, transparent);
-}
-
-.conn-warn-row .conn-dot {
-  margin-top: 4px;
-}
-
-.prop-stack {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 4px;
 }
 
 .agent-row .row-title .stale-chip {
@@ -114,33 +119,67 @@
   vertical-align: middle;
 }
 
-/* Keep disabled actions in place so the layout never shifts on reconnect. */
+/* Disabled actions: neutral grey fill and muted text in Light and Dark,
+ * keeping their exact size and place so the layout never shifts on reconnect. */
+.btn:disabled,
+.btn-approve:disabled,
+.btn-primary:disabled,
+.chat-steer:disabled,
+.chat-send:disabled,
+.qp-opt:disabled {
+  background: var(--sel);
+  color: var(--faint);
+  box-shadow: inset 0 0 0 1px var(--line);
+  border-color: var(--line);
+  opacity: 1;
+  cursor: default;
+}
+
+.btn:disabled:hover,
+.btn-approve:disabled:hover,
+.btn-primary:disabled:hover,
+.chat-steer:disabled:hover,
+.chat-send:disabled:hover,
+.qp-opt:disabled:hover {
+  background: var(--sel);
+  color: var(--faint);
+  box-shadow: inset 0 0 0 1px var(--line);
+  border-color: var(--line);
+}
+
+.qp-opt:disabled .qp-opt-label,
+.qp-opt:disabled .qp-opt-desc,
+.qp-opt:disabled .qp-n {
+  color: var(--faint);
+  border-color: var(--line);
+}
+
 .icon-btn:disabled,
 .prop-btn:disabled,
 .menu-item:disabled,
 .sheet-item:disabled,
-.chat-steer:disabled,
-.qp-opt:disabled,
 .qp-other input:disabled,
 .seg button:disabled {
-  opacity: 0.45;
+  color: var(--faint);
+  opacity: 0.55;
   cursor: default;
 }
 
 .icon-btn:disabled:hover,
 .prop-btn:disabled:hover,
-.menu-item:disabled:hover,
-.qp-opt:disabled:hover {
+.menu-item:disabled:hover {
   background: none;
   box-shadow: none;
 }
 
-.btn-approve:disabled {
-  opacity: 0.45;
-  cursor: default;
+/* Settings › Runtime: uninstalled option tag and lost runtime status. */
+.set-seg button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  white-space: nowrap;
 }
 
-/* Settings › Runtime: uninstalled option tag and lost runtime status. */
 .rt-uninstalled {
   margin-left: 5px;
   font-size: 10.5px;

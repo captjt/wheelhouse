@@ -204,7 +204,7 @@ struct QuestionPicker<Fallback: View>: View {
             if let reason {
                 Text(reason)
                     .font(.system(size: 11.5))
-                    .foregroundStyle(K.blocked)
+                    .foregroundStyle(K.muted)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }

@@ -5,12 +5,14 @@ import { test } from "node:test";
 import {
   connLine,
   followedRuntimes,
+  lostRuntimes,
   openLabel,
   orderRuntimes,
   paneActions,
   paneRuntime,
   runtimeOf,
   spawnRuntime,
+  staleAnswerReason,
   staleBadge,
   staleReason,
   type Live,
@@ -57,18 +59,24 @@ test("the footer lists every lost runtime with its agents, and stays calm about 
   });
   // Herdr installed and disconnected, with 0 agents, while new agents open in Rex: still fine.
   assert.equal(connLine({ rex: off, runtimes: [rex(), herdr({ connected: false, agents: 0 })] }).ok, true);
-  // Herdr lost with 3 agents, even though Rex is the spawn runtime: flagged in the footer.
+  // Herdr lost with 3 agents, even though Rex is the spawn runtime: compact single-line footer with full reason in tooltip.
   const herdrLost = connLine({ rex: off, runtimes: [rex(), herdr({ connected: false, agents: 3, error: "Herdr isn't running" })] });
   assert.equal(herdrLost.ok, false);
   assert.equal(herdrLost.warn, true);
-  assert.equal(herdrLost.text, "Herdr isn't running · 3 agents");
+  assert.equal(herdrLost.text, "Herdr lost · 3 agents");
+  assert.equal(herdrLost.title, "Herdr isn't running · 3 agents (open Settings › Runtime)");
+  assert.deepEqual(
+    lostRuntimes({ runtimes: [rex(), herdr({ connected: false, agents: 3, error: "Herdr isn't running" })] }),
+    [{ name: "herdr", title: "Herdr", agents: 3, text: "Herdr lost · 3 agents", detail: "Herdr isn't running · 3 agents" }],
+  );
   // Both lost with agents: names both, Herdr first.
   const bothLost = connLine({
     rex: off,
     runtimes: [rex({ connected: false, agents: 2, error: "Rex isn't running" }), herdr({ connected: false, agents: 1, error: "Herdr isn't running" })],
   });
   assert.equal(bothLost.ok, false);
-  assert.equal(bothLost.text, "Herdr isn't running · 1 agent; Rex isn't running · 2 agents");
+  assert.equal(bothLost.text, "Herdr lost · 1 agent; Rex lost · 2 agents");
+  assert.equal(bothLost.title, "Herdr isn't running · 1 agent; Rex isn't running · 2 agents (open Settings › Runtime)");
   // Spawn runtime down with 0 agents: still flagged.
   const spawnDown = connLine({ rex: off, runtimes: [rex({ connected: false, agents: 0, error: "no server" }), herdr()] });
   assert.equal(spawnDown.ok, false);
@@ -106,6 +114,8 @@ test("a stale pane disables every action and reports the runtime's plain reason"
   assert.equal(staleBadge({ block: "block:1", runtime: "rex", stale: true }), "Rex lost");
   assert.equal(staleReason(state, liveBlocked), null);
   assert.equal(staleReason(state, staleBlocked), "Herdr isn't running: actions come back when it does");
+  assert.equal(staleAnswerReason(state, liveBlocked), null);
+  assert.equal(staleAnswerReason(state, staleBlocked), "Herdr isn't running: you can answer once it's back.");
 
   // Live pane: actions enabled.
   const onBlocked = paneActions(state, liveBlocked);

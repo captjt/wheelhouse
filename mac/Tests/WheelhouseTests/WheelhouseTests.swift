@@ -156,12 +156,13 @@ private func boxes(_ text: String) -> [(Int, Bool)] {
     #expect(orderRuntimes(both.runtimes).map(\.name) == ["herdr", "rex"])
     let noHerdr = try s(#"{"runtimes":[{"name":"rex","title":"Rex","connected":true,"installed":true,"spawn":true},{"name":"herdr","title":"Herdr","connected":false,"installed":false,"agents":0}]}"#)
     #expect(noHerdr.connection.ok && noHerdr.connection.text == "Following Rex")
-    // Herdr lost with 3 agents while Rex is still spawn+connected: flagged in the footer.
+    // Herdr lost with 3 agents while Rex is still spawn+connected: single-line footer with full detail for tooltip.
     let herdrLost = try s(#"{"runtimes":[{"name":"rex","title":"Rex","connected":true,"installed":true,"agents":2,"spawn":true},{"name":"herdr","title":"Herdr","connected":false,"installed":true,"agents":3,"error":"Herdr isn't running"}]}"#)
-    #expect(!herdrLost.connection.ok && herdrLost.connection.text == "Herdr isn't running · 3 agents")
+    #expect(!herdrLost.connection.ok && herdrLost.connection.text == "Herdr lost · 3 agents")
+    #expect(herdrLost.lostRuntimes.first?.detail == "Herdr isn't running · 3 agents")
     // Both lost with agents: names both, Herdr first.
     let bothLost = try s(#"{"runtimes":[{"name":"rex","title":"Rex","connected":false,"installed":true,"agents":2,"error":"Rex isn't running","spawn":true},{"name":"herdr","title":"Herdr","connected":false,"installed":true,"agents":1,"error":"Herdr isn't running"}]}"#)
-    #expect(!bothLost.connection.ok && bothLost.connection.text == "Herdr isn't running · 1 agent; Rex isn't running · 2 agents")
+    #expect(!bothLost.connection.ok && bothLost.connection.text == "Herdr lost · 1 agent; Rex lost · 2 agents")
     // Spawn runtime down with 0 agents: still flagged.
     let down = try s(#"{"runtimes":[{"name":"rex","title":"Rex","connected":true,"installed":true,"agents":1},{"name":"herdr","title":"Herdr","connected":false,"installed":true,"agents":0,"error":"no core","spawn":true}]}"#)
     #expect(!down.connection.ok && down.connection.text == "Herdr: no core")
@@ -188,6 +189,8 @@ private func boxes(_ text: String) -> [(Int, Bool)] {
     #expect(staleRex.staleBadge == "Rex lost")
     #expect(state.staleReason(for: liveBlocked) == nil)
     #expect(state.staleReason(for: staleBlocked) == "Herdr isn't running: actions come back when it does")
+    #expect(state.staleAnswerReason(for: liveBlocked) == nil)
+    #expect(state.staleAnswerReason(for: staleBlocked) == "Herdr isn't running: you can answer once it's back.")
 
     let on = state.paneActions(for: liveBlocked)
     #expect(on.canApprove && on.canDeny && on.canPick && on.canSend && on.canOpen)

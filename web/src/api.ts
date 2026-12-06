@@ -43,6 +43,18 @@ export function staleReason(
   return err.endsWith("isn't running") ? `${err}: actions come back when it does` : `${err}: actions come back when ${title} reconnects`;
 }
 
+/** One-line muted reason inside a stale ask callout or phone ask row. */
+export function staleAnswerReason(
+  s: Pick<HubState, "runtimes"> | null | undefined,
+  live?: Pick<Live, "block" | "runtime" | "stale"> | null,
+): string | null {
+  if (!live?.stale) return null;
+  const name = live.runtime ?? runtimeOf(live.block);
+  const title = runtimeTitle(name);
+  const err = s?.runtimes?.find((r) => r.name === name)?.error?.trim() || `${title} isn't running`;
+  return `${err}: you can answer once it's back.`;
+}
+
 /** Which pane actions are enabled right now, and why not when stale. */
 export function paneActions(s: Pick<HubState, "runtimes"> | null | undefined, live?: Live | null) {
   const stale = !!live?.stale;
@@ -718,17 +730,22 @@ export function actorName(actor: { type: string; id: unknown }, docket: string, 
   return whose + "Wheelhouse";
 }
 
-/** Every lost runtime (installed, disconnected) that still has agents, Herdr first. */
-export function lostRuntimes(s?: Pick<HubState, "runtimes"> | null): { name: RuntimeName; title: string; agents: number; text: string }[] {
+/** Every lost runtime (installed, disconnected) that still has agents, Herdr first.
+ * `text` fits one sidebar line ("Herdr lost · 2 agents"); `detail` carries the full reason. */
+export function lostRuntimes(s?: Pick<HubState, "runtimes"> | null): { name: RuntimeName; title: string; agents: number; text: string; detail: string }[] {
   if (!s?.runtimes) return [];
   return orderRuntimes(s.runtimes)
     .filter((r) => r.installed && !r.connected && r.agents > 0)
-    .map((r) => ({
-      name: r.name,
-      title: r.title,
-      agents: r.agents,
-      text: `${r.error?.trim() || `${r.title} isn't running`} · ${r.agents} agent${r.agents === 1 ? "" : "s"}`,
-    }));
+    .map((r) => {
+      const count = `${r.agents} agent${r.agents === 1 ? "" : "s"}`;
+      return {
+        name: r.name,
+        title: r.title,
+        agents: r.agents,
+        text: `${r.title} lost · ${count}`,
+        detail: `${r.error?.trim() || `${r.title} isn't running`} · ${count}`,
+      };
+    });
 }
 
 /** The footer's line: every lost runtime that still has agents, else a down
@@ -740,7 +757,8 @@ export function connLine(s: Pick<HubState, "rex" | "runtimes">): { ok: boolean; 
   const lost = lostRuntimes({ runtimes: rs });
   if (lost.length) {
     const text = lost.map((r) => r.text).join("; ");
-    return { ok: false, warn: true, text, title: `${text} (open Settings › Runtime)` };
+    const detail = lost.map((r) => r.detail).join("; ");
+    return { ok: false, warn: true, text, title: `${detail} (open Settings › Runtime)` };
   }
   const down = rs.find((r) => r.installed && !r.connected && (r.spawn || rs.every((x) => !x.connected)));
   if (down) {

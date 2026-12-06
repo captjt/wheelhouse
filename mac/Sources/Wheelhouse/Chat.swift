@@ -187,7 +187,7 @@ struct ChatView: View {
                 if let reason {
                     Text(reason)
                         .font(.system(size: 11.5))
-                        .foregroundStyle(K.blocked)
+                        .foregroundStyle(K.muted)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 HStack(alignment: .bottom, spacing: 10) {
@@ -400,6 +400,7 @@ struct NowLine: View {
         let app = agent.map { d.several ? $0.label : appName($0.app) } ?? appName(d.agent?.app)
         if let l = live {
             let reason = store.state?.staleReason(for: l)
+            let answerWhy = store.state?.staleAnswerReason(for: l)
             switch l.state {
             case .blocked:
                 Callout(tone: .blocked) {
@@ -410,6 +411,9 @@ struct NowLine: View {
                         }
                         QuestionPicker(id: d.id, block: block, live: l) {
                             if let m = l.msg { Text(m).font(.system(size: 12.5, design: .monospaced)).foregroundStyle(K.text2) }
+                        }
+                        if let answerWhy {
+                            Text(answerWhy).font(.system(size: 12)).foregroundStyle(K.muted).fixedSize(horizontal: false, vertical: true)
                         }
                     }
                     Spacer(minLength: 8)
@@ -659,7 +663,7 @@ struct PaneSheet: View {
                     if let staleWhy {
                         Text(staleWhy)
                             .font(.system(size: 11.5))
-                            .foregroundStyle(K.blocked)
+                            .foregroundStyle(K.muted)
                     }
                     HStack(alignment: .bottom, spacing: 8) {
                         Editor(text: $text, placeholder: why ?? (queues ? "Queue a message for \(app)…" : "Message \(app)…"), minHeight: 20, maxHeight: 120, onSubmit: { send(act) })

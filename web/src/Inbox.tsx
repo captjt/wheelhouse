@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { agentLabel, appName, liveAgents, quick, type Attention, type Docket, type Live, type Msg, type ReviewPr } from "./api";
+import { agentLabel, appName, liveAgents, quick, staleAnswerReason, type Attention, type Docket, type Live, type Msg, type ReviewPr } from "./api";
 import { AttentionIcon } from "./Verify";
 import { attentionShown } from "./evidence";
 import { ReviewActions, draftLine, waitsWhy } from "./Reviews";
@@ -233,9 +233,14 @@ export function InboxView() {
                     </span>
                   )}
                   {it.kind !== "message" && quick(it.live ?? it.d.live) && (
-                    <span className="inbox-actions">
-                      <AnswerButtons d={it.d} live={it.live} small />
-                    </span>
+                    <>
+                      <span className="inbox-actions">
+                        <AnswerButtons d={it.d} live={it.live} small />
+                      </span>
+                      {phone && staleAnswerReason(hub.state, it.live ?? it.d.live) && (
+                        <span className="inbox-stale-note">{staleAnswerReason(hub.state, it.live ?? it.d.live)}</span>
+                      )}
+                    </>
                   )}
                 </span>
               </a>

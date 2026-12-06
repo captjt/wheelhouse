@@ -638,6 +638,14 @@ struct HubState: Hashable {
         let msg = (err?.isEmpty == false ? err! : "\(title) isn't running")
         return msg.hasSuffix("isn't running") ? "\(msg): actions come back when it does" : "\(msg): actions come back when \(title) reconnects"
     }
+    /// One-line muted reason inside a stale ask callout.
+    func staleAnswerReason(for live: Live?) -> String? {
+        guard let live, live.stale else { return nil }
+        let title = live.runtime
+        let err = runtimes.first { $0.name == live.runtimeName }?.error?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let msg = (err?.isEmpty == false ? err! : "\(title) isn't running")
+        return "\(msg): you can answer once it's back."
+    }
     /// Which pane actions are enabled right now, and why not when stale.
     struct PaneActions: Equatable {
         let stale: Bool
@@ -666,13 +674,15 @@ struct HubState: Hashable {
         )
     }
     /// Every lost runtime (installed, disconnected) that still has agents, Herdr first.
-    var lostRuntimes: [(name: String, title: String, agents: Int, text: String)] {
+    /// `text` fits one sidebar line ("Herdr lost · 2 agents"); `detail` carries the full reason.
+    var lostRuntimes: [(name: String, title: String, agents: Int, text: String, detail: String)] {
         orderRuntimes(runtimes)
             .filter { $0.installed && !$0.connected && $0.agents > 0 }
             .map { r in
+                let count = "\(r.agents) agent\(r.agents == 1 ? "" : "s")"
                 let msg = r.error?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let base = (msg?.isEmpty == false ? msg! : "\(r.title) isn't running")
-                return (r.name, r.title, r.agents, "\(base) · \(r.agents) agent\(r.agents == 1 ? "" : "s")")
+                return (r.name, r.title, r.agents, "\(r.title) lost · \(count)", "\(base) · \(count)")
             }
     }
     /// The status line: every lost runtime that still has agents, else a down

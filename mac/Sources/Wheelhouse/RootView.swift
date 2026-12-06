@@ -194,22 +194,23 @@ struct SidebarFoot: View {
                 if !s.linear { hint("Linear off", "wh setup-linear", "Connect Linear to start dockets from issues and link issues to dockets.", symbol: "circle.hexagongrid") }
                 ForEach(s.lostRuntimes, id: \.name) { r in
                     Button { openRuntimeSettings() } label: {
-                        HStack(alignment: .top, spacing: 6) {
-                            Circle().fill(K.blocked).frame(width: 7, height: 7).padding(.top, 4)
+                        HStack(spacing: 6) {
+                            Circle().fill(K.blocked).frame(width: 7, height: 7)
                             Text(r.text)
-                                .font(.system(size: 11.5))
+                                .font(.system(size: 11.5, weight: .medium))
                                 .foregroundStyle(K.blocked)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            Spacer(minLength: 0)
                         }
                         .padding(.horizontal, 8)
-                        .padding(.vertical, 5)
+                        .frame(height: 26)
                         .background(K.warningTint, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                         .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(K.blocked.opacity(0.25)))
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .help("\(r.text) (open Settings › Runtime)")
+                    .help("\(r.detail) (open Settings › Runtime)")
                 }
             }
             HStack(spacing: 6) {

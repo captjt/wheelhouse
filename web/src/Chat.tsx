@@ -1,5 +1,5 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { agentLabel, agentOfEntry, appName, entryBlock, get, liveAgents, paneRuntime, post, runtimeOf, runtimeTitle, staleReason, type Docket, type DocketAgent, type EntryView, type Live } from "./api";
+import { agentLabel, agentOfEntry, appName, entryBlock, get, liveAgents, paneRuntime, post, runtimeOf, runtimeTitle, staleAnswerReason, staleReason, type Docket, type DocketAgent, type EntryView, type Live } from "./api";
 import { AppAvatar, IconDown, IconFile, IconSend, IconTerminal, LiveIcon, liveWord } from "./icons";
 import { agoLong, stamp, useClock, useHub } from "./live";
 import { MessageCard } from "./Messages";
@@ -181,6 +181,7 @@ function NowLine({ d, a, several, onTerminal }: { d: Docket; a?: DocketAgent; se
   const app = several && a ? `${appName(a.app)} (${agentLabel(a)})` : appName(a?.app ?? d.agent?.app);
   const l = a ? (a.live ?? null) : d.live;
   const reason = staleReason(hub.state, l);
+  const answerWhy = staleAnswerReason(hub.state, l);
   const q = a ? `?block=${encodeURIComponent(a.block)}` : "";
   const [peek, setPeek] = useState(false);
   const [tail, setTail] = useState<string>("");
@@ -226,6 +227,7 @@ function NowLine({ d, a, several, onTerminal }: { d: Docket; a?: DocketAgent; se
               <StaleChip live={l} />
             </div>
             <QuestionPicker d={d} live={l} fallback={l.msg && <div className="chat-now-msg">{l.msg}</div>} />
+            {answerWhy && <div className="callout-stale-note">{answerWhy}</div>}
           </div>
         </div>
         <div className="chat-now-actions">
