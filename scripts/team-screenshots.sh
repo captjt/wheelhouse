@@ -15,7 +15,7 @@
 #   because it looks like it holds a token.
 #
 # Your own Rex, hub, Tailscale and config are left alone. Needs jq, Node 22
-# or later, Google Chrome and, for Wheelhouse.app's shots, Xcode 26.
+# or later, uv (for Playwright WebKit) and, for Wheelhouse.app's shots, Xcode 26.
 #
 #   scripts/team-screenshots.sh           # render the screenshots
 #   scripts/team-screenshots.sh --serve   # keep the world running, with
@@ -224,7 +224,7 @@ fi
 
 # --- The shots ---------------------------------------------------------------------
 base="http://127.0.0.1:$(port_of alex)"
-shot() { node "$here/shot.mjs" "$@" >/dev/null && echo "wrote ${2#"$root"/}"; }
+shot() { HOME="${REAL_HOME:-$HOME}" uv run --with playwright --with pillow python -I "$here/shot.py" "$@" >/dev/null && echo "wrote ${2#"$root"/}"; }
 # Scroll a docket to its Activity: who wrote what, teammates by name.
 activity_js='(() => { const h = [...document.querySelectorAll("*")].find(x => x.children.length === 0 && x.textContent.trim() === "Activity"); h?.scrollIntoView({block: "start"}); return new Promise(r => setTimeout(r, 400)); })()'
 for look in light dark; do

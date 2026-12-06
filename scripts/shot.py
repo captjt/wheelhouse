@@ -1,0 +1,467 @@
+#!/usr/bin/env python3
+"""Deterministic Playwright WebKit screenshot and pixel-diff tool for Wheelhouse.
+
+Runs via `uv run --with playwright --with pillow python -I scripts/shot.py ...`
+(no new npm dependency). WebKit only:
+  - desktop: 1440x900 @2x
+  - phone:   390x844 @3x
+  - hero:    1280x800 @1x
+  - social:  1280x640 @1x
+
+Modes:
+  Single shot (drop-in for screenshots.sh and team-screenshots.sh):
+    shot.py URL OUT.png light|dark desktop|phone|hero|social [SCRIPT] [--now MS]
+
+  Batch manifest (one browser session for many shots):
+    shot.py --batch MANIFEST.json [--now MS]
+
+  Made-up world (every view screenshots.sh takes, plus Settings, Light & Dark):
+    shot.py --world BASE_URL OUT_DIR [--now MS] [--only images]
+
+  Pixel diff (exits non-zero on any changed, missing, or extra image):
+    shot.py --diff DIR_A DIR_B
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import sys
+import urllib.request
+from pathlib import Path
+
+SIZES = {
+    "desktop": (1440, 900, 2, False),
+    "phone": (390, 844, 3, True),
+    "hero": (1280, 800, 1, False),
+    "social": (1280, 640, 1, False),
+}
+
+DETERMINISTIC_CSS = """
+*, *::before, *::after {
+  animation: none !important;
+  animation-duration: 0s !important;
+  animation-delay: 0s !important;
+  transition: none !important;
+  transition-duration: 0s !important;
+  transition-delay: 0s !important;
+  scroll-behavior: auto !important;
+  caret-color: transparent !important;
+}
+::-webkit-scrollbar {
+  display: none !important;
+  width: 0 !important;
+  height: 0 !important;
+}
+* {
+  scrollbar-width: none !important;
+}
+"""
+
+
+def freeze_clock_js(now_ms: int) -> str:
+    return f"""
+(() => {{
+  const FIXED = {now_ms};
+  const RealDate = Date;
+  class FrozenDate extends RealDate {{
+    constructor(...args) {{
+      if (args.length === 0) super(FIXED);
+      else super(...args);
+    }}
+    static now() {{ return FIXED; }}
+  }}
+  const DateProxy = new Proxy(FrozenDate, {{
+    apply() {{ return new RealDate(FIXED).toString(); }},
+  }});
+  Object.defineProperty(window, "Date", {{
+    value: DateProxy,
+    writable: true,
+    configurable: true,
+  }});
+  // Clamp live background poll timestamps (e.g. review.last_scan_at) to the
+  // frozen clock so "Checked GitHub 1m ago" never drifts between runs.
+  const clampedIso = new RealDate(FIXED - 60000).toISOString().replace(/\\.\\d{{3}}Z$/, "Z");
+  const origFetch = window.fetch.bind(window);
+  window.fetch = async (input, init) => {{
+    const res = await origFetch(input, init);
+    const url = typeof input === "string" ? input : input instanceof Request ? input.url : String(input);
+    if (res.ok && /\\/api\\/state(\\?|$)/.test(url)) {{
+      try {{
+        const data = await res.clone().json();
+        if (data && typeof data === "object") {{
+          for (const k of ["review", "build"]) {{
+            const sec = data[k];
+            if (sec && typeof sec === "object") {{
+              if (sec.last_scan_at) sec.last_scan_at = clampedIso;
+              if (sec.last_scan) sec.last_scan = clampedIso;
+              if (sec.doing) sec.doing = null;
+            }}
+          }}
+          const headers = new Headers(res.headers);
+          headers.delete("content-length");
+          headers.delete("content-encoding");
+          return new Response(JSON.stringify(data), {{
+            status: res.status,
+            statusText: res.statusText,
+            headers,
+          }});
+        }}
+      }} catch {{}}
+    }}
+    return res;
+  }};
+}})();
+"""
+
+
+def inject_css_js() -> str:
+    css = json.dumps(DETERMINISTIC_CSS)
+    return f"""
+(() => {{
+  const inject = () => {{
+    if (document.querySelector("style[data-shot-deterministic]")) return;
+    const s = document.createElement("style");
+    s.setAttribute("data-shot-deterministic", "1");
+    s.textContent = {css};
+    (document.head || document.documentElement).appendChild(s);
+  }};
+  if (document.readyState === "loading") {{
+    document.addEventListener("DOMContentLoaded", inject, {{ once: true }});
+  }} else {{
+    inject();
+  }}
+}})();
+"""
+
+
+def parse_size(spec: str) -> tuple[int, int, int, bool]:
+    if spec in SIZES:
+        return SIZES[spec]
+    # WxH or WxH@S
+    scale = 1
+    dims = spec
+    if "@" in spec:
+        dims, s = spec.split("@", 1)
+        scale = int(s)
+    w_s, h_s = dims.lower().split("x", 1)
+    return int(w_s), int(h_s), scale, False
+
+
+def api_get(base: str, path: str):
+    req = urllib.request.Request(f"{base.rstrip('/')}{path}", headers={"x-wheelhouse": "1"})
+    with urllib.request.urlopen(req, timeout=15) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def parse_iso_ms(text: str | None) -> int | None:
+    if not text or not isinstance(text, str):
+        return None
+    try:
+        s = text[:-1] + "+00:00" if text.endswith("Z") else text
+        return int(dt.datetime.fromisoformat(s).timestamp() * 1000)
+    except ValueError:
+        return None
+
+
+def anchor_now_ms(base: str) -> int:
+    """Derive a deterministic clock from the hub's state so back-to-back runs
+    against the same made-up world always render identical relative ages."""
+    state = api_get(base, "/api/state")
+    latest = 0
+    for d in state.get("dockets", []):
+        for ts in (d.get("updated_at"), d.get("created_at"), (d.get("live") or {}).get("since")):
+            ms = parse_iso_ms(ts)
+            if ms and ms > latest:
+                latest = ms
+    if latest <= 0:
+        latest = int(dt.datetime(2026, 6, 1, 12, 0, 0, tzinfo=dt.timezone.utc).timestamp() * 1000)
+    # Anchor 2 minutes past the newest fixture timestamp, rounded to a whole minute.
+    return ((latest + 120_000) // 60_000) * 60_000
+
+
+def take_one(browser, item: dict, now_ms: int | None) -> None:
+    url = item["url"]
+    out = Path(item["out"])
+    scheme = item.get("scheme", "light")
+    size = item.get("size", "desktop")
+    script = item.get("script")
+    is_file = url.startswith("file://")
+    w, h, scale, mobile = parse_size(size)
+    init_wait = int(item.get("init_wait", 250 if is_file else int(os.environ.get("SHOT_INIT_WAIT", "1800"))))
+    shot_wait = int(item.get("shot_wait", 200 if is_file else int(os.environ.get("SHOT_WAIT", "1200"))))
+
+    out.parent.mkdir(parents=True, exist_ok=True)
+    ctx = browser.new_context(
+        viewport={"width": w, "height": h},
+        device_scale_factor=scale,
+        color_scheme=scheme,
+        is_mobile=mobile,
+        has_touch=mobile,
+        reduced_motion="reduce",
+    )
+    try:
+        page = ctx.new_page()
+        if now_ms is not None:
+            page.add_init_script(freeze_clock_js(now_ms))
+        page.add_init_script(inject_css_js())
+        page.goto(url, wait_until="load", timeout=30_000)
+        page.add_style_tag(content=DETERMINISTIC_CSS)
+        if init_wait > 0:
+            page.wait_for_timeout(init_wait)
+        if script:
+            page.evaluate("(code) => Promise.resolve((0, eval)(code))", script)
+        if shot_wait > 0:
+            page.wait_for_timeout(shot_wait)
+        # Wait for fonts, images, and two steady paint frames.
+        page.evaluate(
+            """async () => {
+              if (document.fonts && document.fonts.ready) await document.fonts.ready;
+              const imgs = [...document.images];
+              await Promise.all(imgs.map((img) => {
+                if (img.complete) return img.decode ? img.decode().catch(() => {}) : Promise.resolve();
+                return new Promise((res) => { img.onload = img.onerror = res; });
+              }));
+              await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            }"""
+        )
+        page.screenshot(path=str(out), animations="disabled")
+        print(f"wrote {out}")
+    finally:
+        ctx.close()
+
+
+def world_manifest(base: str, out_dir: Path, only: str | None = None) -> list[dict]:
+    """Build the full list of views screenshots.sh takes, plus Settings on phone."""
+    base = base.rstrip("/")
+    state = api_get(base, "/api/state")
+    dockets = state.get("dockets", [])
+
+    def find_docket(pred, fallback: str) -> str:
+        for d in dockets:
+            if pred(d):
+                return d["id"]
+        return fallback
+
+    w_id = find_docket(lambda d: (d.get("agent") or {}).get("pane") == "webhooks", "D-6")
+    l_id = find_docket(
+        lambda d: (d.get("agent") or {}).get("pane") == "herdr:t1"
+        or "landing" in (d.get("title") or "").lower(),
+        "D-8",
+    )
+
+    mems = api_get(base, "/api/memory?repo=acme/api")
+    if isinstance(mems, dict):
+        mems = mems.get("memories", [])
+    retries_id = next((m["id"] for m in mems if m.get("subject") == "webhook-retries"), "")
+    short = retries_id.removeprefix("sha256:")[:12]
+
+    imgs = api_get(base, f"/api/dockets/{l_id}/images").get("images", [])
+    hero = next((i.get("original") or i.get("digest") for i in imgs if i.get("image") == "reference"), "")
+
+    intent_js = 'document.querySelector(".docket-main")?.scrollTo(0, 0)'
+    record_js = 'document.querySelector(".verify-chip")?.click(); new Promise(r => setTimeout(r, 900))'
+    runtimes_js = 'document.getElementById("set-runtimes")?.scrollIntoView(); new Promise(r => setTimeout(r, 300))'
+    map_js = "[...document.querySelectorAll('[aria-label=View] button')].find(b => b.textContent === 'Map')?.click(); new Promise(r => setTimeout(r, 2500))"
+    ask_js = """(async () => {
+  const i = document.querySelector('.mem-ask input');
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(i, 'Why did the migration fail on the replica?');
+  i.dispatchEvent(new Event('input', { bubbles: true }));
+  await new Promise(r => setTimeout(r, 200));
+  [...document.querySelectorAll('.mem-ask button')].find(b => b.textContent === 'Preview')?.click();
+  await new Promise(r => setTimeout(r, 1500));
+})()"""
+    artifact_js = '[...document.querySelectorAll(".art-card")].find(c => c.textContent.includes("Retry design"))?.click(); new Promise(r => setTimeout(r, 900))'
+    markup_js = f"""(async () => {{
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const file = new File([await (await fetch('/api/blobs/{hero}?name=hero.png')).blob()], 'hero.png', {{ type: 'image/png' }});
+  const ta = document.querySelector('.composer textarea');
+  ta.scrollIntoView({{ block: 'center' }});
+  ta.focus();
+  const dt = new DataTransfer();
+  dt.items.add(file);
+  ta.dispatchEvent(new ClipboardEvent('paste', {{ clipboardData: dt, bubbles: true, cancelable: true }}));
+  await sleep(1500);
+  document.querySelector('.img-thumb').click();
+  await sleep(1200);
+  const c = document.querySelector('.markup-canvas');
+  const r = c.getBoundingClientRect();
+  const at = (x, y) => ({{ clientX: r.left + r.width * x, clientY: r.top + r.height * y }});
+  const ev = (type, p) => c.dispatchEvent(new PointerEvent(type, {{ ...p, bubbles: true, pointerId: 1, isPrimary: true, button: 0 }}));
+  const drag = async (a, b) => {{
+    ev('pointerdown', a);
+    await sleep(40);
+    for (let i = 1; i <= 6; i++) {{ ev('pointermove', {{ clientX: a.clientX + (b.clientX - a.clientX) * i / 6, clientY: a.clientY + (b.clientY - a.clientY) * i / 6 }}); await sleep(40); }}
+    ev('pointerup', b);
+    await sleep(80);
+  }};
+  const tool = async (k) => {{ window.dispatchEvent(new KeyboardEvent('keydown', {{ key: k }})); await sleep(60); }};
+  const click = async (p) => {{ ev('pointerdown', p); ev('pointerup', p); await sleep(60); }};
+  await tool('b'); await drag(at(0.385, 0.305), at(0.615, 0.375));
+  await tool('n'); await click(at(0.64, 0.34)); await click(at(0.625, 0.735));
+  await tool('a'); await drag(at(0.84, 0.9), at(0.655, 0.765));
+  const set = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+  const notes = ['Yearly and monthly as a toggle, yearly first', 'One filled button, on Team only; the others outlined'];
+  document.querySelectorAll('.markup-pin textarea').forEach((t, i) => {{ set.call(t, notes[i]); t.dispatchEvent(new Event('input', {{ bubbles: true }})); }});
+}})()"""
+    images_js = 'document.querySelector(".activity")?.lastElementChild?.scrollIntoView({ block: "end" }); new Promise(r => setTimeout(r, 400))'
+    compare_js = '[...document.querySelectorAll(".art-card")].find(c => c.textContent.includes("The hero as built"))?.click(); new Promise(r => setTimeout(r, 1500))'
+    phone_images_js = "[...document.querySelectorAll('.docket-seg button')].find(b => b.textContent === 'Docket')?.click(); new Promise(r => setTimeout(r, 600)).then(() => { [...document.querySelectorAll('.act-image')].pop()?.scrollIntoView({ block: 'center' }); return new Promise(r => setTimeout(r, 400)); })"
+    phone_artifact_js = f"[...document.querySelectorAll('.docket-seg button')].find(b => b.textContent === 'Docket')?.click(); new Promise(r => setTimeout(r, 600)).then(() => {{ {artifact_js} }})"
+    call_js = 'document.querySelector(".calls")?.scrollIntoView({block: "start"})'
+    mem = f"#/memory/acme/api/@{short}" if short else "#/memory/acme/api"
+
+    items: list[dict] = []
+    for look in ("light", "dark"):
+        if hero:
+            items.append({"url": f"{base}/#/d/{l_id}", "out": str(out_dir / f"images-markup-{look}.png"), "scheme": look, "size": "desktop", "script": markup_js})
+            items.append({"url": f"{base}/#/d/{l_id}", "out": str(out_dir / f"images-{look}.png"), "scheme": look, "size": "desktop", "script": images_js})
+            items.append({"url": f"{base}/#/d/{l_id}", "out": str(out_dir / f"images-compare-{look}.png"), "scheme": look, "size": "desktop", "script": compare_js})
+            items.append({"url": f"{base}/#/d/{l_id}", "out": str(out_dir / f"phone-images-{look}.png"), "scheme": look, "size": "phone", "script": phone_images_js})
+
+    if only == "images":
+        return items
+
+    for look in ("light", "dark"):
+        items.extend([
+            {"url": f"{base}/#/d/{w_id}", "out": str(out_dir / f"docket-{look}.png"), "scheme": look, "size": "desktop", "script": intent_js},
+            {"url": f"{base}/#/inbox", "out": str(out_dir / f"inbox-{look}.png"), "scheme": look, "size": "desktop"},
+            {"url": f"{base}/#/reviews", "out": str(out_dir / f"reviews-{look}.png"), "scheme": look, "size": "desktop"},
+            {"url": f"{base}/#/d/{w_id}", "out": str(out_dir / f"record-{look}.png"), "scheme": look, "size": "desktop", "script": record_js},
+            {"url": f"{base}/#/recap", "out": str(out_dir / f"recap-{look}.png"), "scheme": look, "size": "desktop"},
+            {"url": f"{base}/{mem}", "out": str(out_dir / f"memory-{look}.png"), "scheme": look, "size": "desktop"},
+            {"url": f"{base}/{mem}", "out": str(out_dir / f"memory-map-{look}.png"), "scheme": look, "size": "desktop", "script": map_js},
+            {"url": f"{base}/#/memory/acme/api", "out": str(out_dir / f"memory-ask-{look}.png"), "scheme": look, "size": "desktop", "script": ask_js},
+            {"url": f"{base}/#/memory/acme/api", "out": str(out_dir / f"phone-memory-{look}.png"), "scheme": look, "size": "phone"},
+            {"url": f"{base}/#/d/{w_id}/changes", "out": str(out_dir / f"changes-{look}.png"), "scheme": look, "size": "desktop"},
+            {"url": f"{base}/#/d/{w_id}", "out": str(out_dir / f"call-{look}.png"), "scheme": look, "size": "desktop", "script": call_js},
+            {"url": f"{base}/#/settings", "out": str(out_dir / f"settings-{look}.png"), "scheme": look, "size": "desktop"},
+            {"url": f"{base}/#/settings", "out": str(out_dir / f"phone-settings-{look}.png"), "scheme": look, "size": "phone"},
+            {"url": f"{base}/#/settings", "out": str(out_dir / f"runtimes-{look}.png"), "scheme": look, "size": "desktop", "script": runtimes_js},
+            {"url": f"{base}/#/agents", "out": str(out_dir / f"agents-{look}.png"), "scheme": look, "size": "desktop"},
+            {"url": f"{base}/#/d/{l_id}", "out": str(out_dir / f"docket-herdr-{look}.png"), "scheme": look, "size": "desktop", "script": intent_js},
+            {"url": f"{base}/#/d/{w_id}", "out": str(out_dir / f"phone-chat-{look}.png"), "scheme": look, "size": "phone"},
+            {"url": f"{base}/#/inbox", "out": str(out_dir / f"phone-inbox-{look}.png"), "scheme": look, "size": "phone"},
+            {"url": f"{base}/#/view/active", "out": str(out_dir / f"phone-active-{look}.png"), "scheme": look, "size": "phone"},
+            {"url": f"{base}/#/d/{w_id}", "out": str(out_dir / f"phone-artifact-{look}.png"), "scheme": look, "size": "phone", "script": phone_artifact_js},
+        ])
+    return items
+
+
+def run_batch(items: list[dict], now_ms: int | None) -> None:
+    from playwright.sync_api import sync_playwright
+
+    with sync_playwright() as p:
+        browser = p.webkit.launch()
+        try:
+            for item in items:
+                take_one(browser, item, now_ms)
+        finally:
+            browser.close()
+
+
+def run_diff(dir_a: Path, dir_b: Path) -> int:
+    from PIL import Image, ImageChops
+
+    if not dir_a.is_dir() or not dir_b.is_dir():
+        print(f"diff requires two directories: {dir_a} {dir_b}", file=sys.stderr)
+        return 2
+
+    files_a = {p.name: p for p in sorted(dir_a.glob("*.png"))}
+    files_b = {p.name: p for p in sorted(dir_b.glob("*.png"))}
+    all_names = sorted(set(files_a) | set(files_b))
+    if not all_names:
+        print("no PNG files found to diff", file=sys.stderr)
+        return 2
+
+    failures = 0
+    total_changed = 0
+    for name in all_names:
+        if name not in files_b:
+            print(f"{name}: MISSING in {dir_b}")
+            failures += 1
+            continue
+        if name not in files_a:
+            print(f"{name}: EXTRA in {dir_b}")
+            failures += 1
+            continue
+        with Image.open(files_a[name]) as ia_raw, Image.open(files_b[name]) as ib_raw:
+            ia = ia_raw.convert("RGBA")
+            ib = ib_raw.convert("RGBA")
+            if ia.size != ib.size:
+                print(f"{name}: SIZE MISMATCH {ia.size[0]}x{ia.size[1]} vs {ib.size[0]}x{ib.size[1]}")
+                failures += 1
+                continue
+            diff = ImageChops.difference(ia, ib)
+            r, g, b, a = diff.split()
+            mask = ImageChops.lighter(ImageChops.lighter(r, g), ImageChops.lighter(b, a))
+            changed = sum(mask.histogram()[1:])
+            total_changed += changed
+            print(f"{name}: {changed} changed pixels")
+            if changed > 0:
+                failures += 1
+
+    print(f"total: {total_changed} changed pixels across {len(all_names)} images ({failures} failures)")
+    return 0 if failures == 0 else 1
+
+
+def parse_now(args: list[str]) -> tuple[int | None, list[str]]:
+    now_ms = int(os.environ["WH_SHOT_NOW_MS"]) if os.environ.get("WH_SHOT_NOW_MS") else None
+    rest: list[str] = []
+    i = 0
+    while i < len(args):
+        if args[i] == "--now" and i + 1 < len(args):
+            now_ms = int(args[i + 1])
+            i += 2
+        else:
+            rest.append(args[i])
+            i += 1
+    return now_ms, rest
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) >= 3 and argv[0] == "--diff":
+        return run_diff(Path(argv[1]), Path(argv[2]))
+
+    now_ms, args = parse_now(argv)
+
+    if len(args) >= 2 and args[0] == "--batch":
+        manifest = json.loads(Path(args[1]).read_text(encoding="utf-8"))
+        run_batch(manifest, now_ms)
+        return 0
+
+    if len(args) >= 3 and args[0] == "--world":
+        base = args[1]
+        out_dir = Path(args[2])
+        only = None
+        if len(args) >= 5 and args[3] == "--only":
+            only = args[4]
+        if now_ms is None:
+            now_ms = anchor_now_ms(base)
+        items = world_manifest(base, out_dir, only=only)
+        run_batch(items, now_ms)
+        return 0
+
+    if len(args) < 2:
+        print(
+            "usage:\n"
+            "  shot.py URL OUT.png [light|dark] [desktop|phone|hero|social] [SCRIPT] [--now MS]\n"
+            "  shot.py --batch MANIFEST.json [--now MS]\n"
+            "  shot.py --world BASE_URL OUT_DIR [--now MS] [--only images]\n"
+            "  shot.py --diff DIR_A DIR_B",
+            file=sys.stderr,
+        )
+        return 2
+
+    url = args[0]
+    out = args[1]
+    scheme = args[2] if len(args) > 2 else "light"
+    size = args[3] if len(args) > 3 else "desktop"
+    script = args[4] if len(args) > 4 else None
+    run_batch([{"url": url, "out": out, "scheme": scheme, "size": size, "script": script}], now_ms)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

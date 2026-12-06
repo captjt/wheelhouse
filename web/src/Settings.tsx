@@ -51,7 +51,6 @@ import {
   type HistoryEntry,
   type SettingsSchema,
 } from "./settings/api";
-import "./settings/settings.css";
 import { InlineMd, Kbd, Modal, useToast } from "./ui";
 
 /**
