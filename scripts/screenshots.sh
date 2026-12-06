@@ -411,26 +411,52 @@ sleep 2
 # up with a box and numbered pins, sent with an instruction; then its
 # screenshot of what it built, attached against that. Rendered from
 # scripts/screens/hero.html, as a page of the made-up world.
+stage_hero_images() {
+  stage() { curl -fsS -H 'x-wheelhouse: 1' --data-binary @"$demo/$1.png" "$base/api/images?name=$2" | jq -r .digest; }
+  hero=$(stage hero hero.png)
+  marked=$(stage marked hero.png)
+  api -X POST "$base/api/dockets/$L/compose" -d "$(jq -n --arg m "$marked" --arg o "$hero" '{text: "@landing build the hero like this: the copy and the plans are final.", images: [{digest: $m, name: "hero.png", original: $o,
+    caption: "The new pricing hero: three plans, Team picked",
+    pins: [{n: 1, note: "Yearly and monthly as a toggle, yearly first"}, {n: 2, note: "One filled button, on Team only; the others outlined"}]}]}')" >/dev/null
+  ref=$(api "$base/api/dockets/$L/images" | jq -r '[.images[] | select(.image == "reference")][0].seq')
+  api -X POST "$base/api/dockets/$L/artifacts" -d "$(jq -n --rawfile b <(base64 <"$demo/built.png") --argjson ref "$ref" \
+    '{name: "hero-built.png", title: "The hero as built", content: ($b | gsub("\\s"; "")), against: $ref, block: "herdr:t1"}')" >/dev/null
+}
+
+if [ -n "$serve" ]; then
+  # --serve needs no Chrome: render the three hero images with Playwright
+  # WebKit if available, or skip them so the made-up world starts anywhere.
+  if command -v uv >/dev/null 2>&1 && uv run --with playwright python -I - "$here/screens/hero.html" "$demo" <<'PY' >/dev/null 2>&1
+import sys
+from pathlib import Path
+from playwright.sync_api import sync_playwright
+
+html = Path(sys.argv[1]).resolve().as_uri()
+out = Path(sys.argv[2])
+with sync_playwright() as p:
+    browser = p.webkit.launch()
+    page = browser.new_page(viewport={"width": 1280, "height": 800})
+    for v in ("hero", "marked", "built"):
+        page.goto(f"{html}?{v}", wait_until="load")
+        page.screenshot(path=str(out / f"{v}.png"))
+    browser.close()
+PY
+  then
+    stage_hero_images
+  else
+    echo "note: skipped demo hero images (Playwright WebKit not available)" >&2
+  fi
+  echo "The made-up world's hub: $base (Ctrl-C stops it)"
+  wait "$hub"
+  exit 0
+fi
+
 for v in hero marked built; do
   # A profile of its own and a mock keychain, as for the social preview below.
   "$chrome" --headless=new --disable-gpu --hide-scrollbars --use-mock-keychain --password-store=basic --no-first-run \
     --window-size=1280,800 --user-data-dir="$demo/chrome" --screenshot="$demo/$v.png" "file://$here/screens/hero.html?$v" >/dev/null 2>&1
 done
-stage() { curl -fsS -H 'x-wheelhouse: 1' --data-binary @"$demo/$1.png" "$base/api/images?name=$2" | jq -r .digest; }
-hero=$(stage hero hero.png)
-marked=$(stage marked hero.png)
-api -X POST "$base/api/dockets/$L/compose" -d "$(jq -n --arg m "$marked" --arg o "$hero" '{text: "@landing build the hero like this: the copy and the plans are final.", images: [{digest: $m, name: "hero.png", original: $o,
-  caption: "The new pricing hero: three plans, Team picked",
-  pins: [{n: 1, note: "Yearly and monthly as a toggle, yearly first"}, {n: 2, note: "One filled button, on Team only; the others outlined"}]}]}')" >/dev/null
-ref=$(api "$base/api/dockets/$L/images" | jq -r '[.images[] | select(.image == "reference")][0].seq')
-api -X POST "$base/api/dockets/$L/artifacts" -d "$(jq -n --rawfile b <(base64 <"$demo/built.png") --argjson ref "$ref" \
-  '{name: "hero-built.png", title: "The hero as built", content: ($b | gsub("\\s"; "")), against: $ref, block: "herdr:t1"}')" >/dev/null
-
-if [ -n "$serve" ]; then
-  echo "The made-up world's hub: $base (Ctrl-C stops it)"
-  wait "$hub"
-  exit 0
-fi
+stage_hero_images
 
 # --- The shots ---------------------------------------------------------------
 

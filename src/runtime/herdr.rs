@@ -114,13 +114,54 @@ fn should_check_socket() -> bool {
     std::env::var_os("WH_HC").is_none() || std::env::var_os("HC_SOCKET").is_some_and(|v| !v.is_empty())
 }
 
+/// Cached result of probing `herdr-core`'s socket, so bursts of `hc` calls
+/// don't reconnect before every command.
+#[derive(Default)]
+struct CoreProbe {
+    cached: Option<(bool, std::time::Instant)>,
+    logged_down: bool,
+}
+
+const CORE_CACHE_TTL: Duration = Duration::from_secs(2);
+
+static CORE_CHECK: std::sync::Mutex<CoreProbe> = std::sync::Mutex::new(CoreProbe { cached: None, logged_down: false });
+
+/// Drop the cached `core_running()` result so the next check probes immediately.
+fn invalidate_core_cache() {
+    CORE_CHECK.lock().unwrap_or_else(|e| e.into_inner()).cached = None;
+}
+
+fn core_running_with<F>(probe_state: &mut CoreProbe, now: std::time::Instant, paths: &[PathBuf], check: F) -> bool
+where
+    F: FnOnce(&[PathBuf]) -> bool,
+{
+    if let Some((ok, at)) = probe_state.cached
+        && now.saturating_duration_since(at) < CORE_CACHE_TTL
+    {
+        return ok;
+    }
+    let ok = check(paths);
+    probe_state.cached = Some((ok, now));
+    if ok {
+        probe_state.logged_down = false;
+    } else if !probe_state.logged_down {
+        probe_state.logged_down = true;
+        let tried = paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ");
+        say!("herdr-core isn't running (no socket at {tried})");
+    }
+    ok
+}
+
 /// Whether `herdr-core` is already listening on its socket, checked without
 /// invoking `hc` (which would auto-start the daemon under the hub's env).
+/// Cached for 2 s and invalidated on spawn or connect failures.
 fn core_running() -> bool {
     if !should_check_socket() {
         return true;
     }
-    hc_sockets().iter().any(|p| std::os::unix::net::UnixStream::connect(p).is_ok())
+    let paths = hc_sockets();
+    let mut state = CORE_CHECK.lock().unwrap_or_else(|e| e.into_inner());
+    core_running_with(&mut state, std::time::Instant::now(), &paths, |ps| ps.iter().any(|p| std::os::unix::net::UnixStream::connect(p).is_ok()))
 }
 
 /// The local herdr-core.
@@ -177,7 +218,15 @@ impl Herdr {
         if !core_running() {
             return Err(SpawnError("Herdr isn't running".into()).into());
         }
-        self.run_bin(hc_bin(), args).await
+        match self.run_bin(hc_bin(), args).await {
+            Ok(out) => Ok(out),
+            Err(e) => {
+                if e.downcast_ref::<SpawnError>().is_some() || is_unavailable(&format!("{e:#}")) {
+                    invalidate_core_cache();
+                }
+                Err(e)
+            }
+        }
     }
 
     async fn hc_json(&self, args: &[&str]) -> Result<Value> {
@@ -415,6 +464,17 @@ impl Herdr {
     }
 }
 
+/// Whether a failed `hc` call reported `unavailable` (core down/unreachable).
+fn is_unavailable(err: &str) -> bool {
+    if let Some(start) = err.find('{')
+        && let Ok(v) = serde_json::from_str::<Value>(&err[start..])
+        && let Some(kind) = v["error"]["kind"].as_str().or_else(|| v["error"]["data"]["kind"].as_str())
+    {
+        return kind == "unavailable";
+    }
+    false
+}
+
 /// Whether a failed `hc send` definitely never typed into the terminal:
 /// `unavailable` (core down/unreachable) or a pre-typing refusal kind
 /// (checked in both `error.kind` and JSON-RPC `error.data.kind`).
@@ -640,6 +700,7 @@ pub async fn follow(shared: Shared) {
         said_missing = false;
         let started = std::time::Instant::now();
         let err = follow_once(&shared).await.err().map(|e| format!("{e:#}"));
+        invalidate_core_cache();
         let plain = super::plain_link_error(Kind::Herdr, err.as_deref());
         {
             let mut core = shared.lock();
@@ -997,11 +1058,14 @@ mod tests {
             std::env::set_var("WH_HC", "/usr/bin/true");
             std::env::set_var("HC_SOCKET", &sock);
         }
+        invalidate_core_cache();
         assert!(!core_running(), "missing socket must report core not running");
         let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        invalidate_core_cache();
         assert!(core_running(), "listening socket must report core running");
         drop(listener);
         let _ = std::fs::remove_file(&sock);
+        invalidate_core_cache();
         assert!(!core_running(), "removed socket must report core not running again");
         match prev_hc {
             Some(v) => unsafe { std::env::set_var("WH_HC", v) },
@@ -1011,6 +1075,47 @@ mod tests {
             Some(v) => unsafe { std::env::set_var("HC_SOCKET", v) },
             None => unsafe { std::env::remove_var("HC_SOCKET") },
         }
+        invalidate_core_cache();
+    }
+
+    #[test]
+    fn core_running_cache_hits_expires_and_invalidates() {
+        let mut state = CoreProbe::default();
+        let paths = vec![PathBuf::from("/tmp/wh-test-missing.sock")];
+        let t0 = std::time::Instant::now();
+        let mut probes = 0usize;
+
+        // First call probes and caches false; logged_down flips true once.
+        assert!(!core_running_with(&mut state, t0, &paths, |_| {
+            probes += 1;
+            false
+        }));
+        assert_eq!(probes, 1);
+        assert!(state.logged_down);
+
+        // Within 2 s TTL: cache hit, no probe.
+        assert!(!core_running_with(&mut state, t0 + Duration::from_secs(1), &paths, |_| {
+            probes += 1;
+            true
+        }));
+        assert_eq!(probes, 1);
+
+        // Past 2 s TTL: re-probes, flips to true, resets logged_down.
+        assert!(core_running_with(&mut state, t0 + CORE_CACHE_TTL, &paths, |_| {
+            probes += 1;
+            true
+        }));
+        assert_eq!(probes, 2);
+        assert!(!state.logged_down);
+
+        // Invalidation forces immediate re-probe even within TTL.
+        state.cached = None;
+        assert!(!core_running_with(&mut state, t0 + CORE_CACHE_TTL + Duration::from_millis(100), &paths, |_| {
+            probes += 1;
+            false
+        }));
+        assert_eq!(probes, 3);
+        assert!(state.logged_down);
     }
 
     #[test]
