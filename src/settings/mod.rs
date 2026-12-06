@@ -317,15 +317,15 @@ fn check_meta_preconditions(shared: &Shared, change: &MetaChange) -> Result<(), 
     Ok(())
 }
 
-/// Apply DB meta toggles under `Core`'s lock, bumping `settings_version` and
-/// waking protocol loops. Used by `/api/build/settings`, `/api/review/settings`,
-/// and `POST /api/settings`.
+/// Apply DB meta toggles under `Core`'s lock, bumping `settings_version`,
+/// emitting the `settings` event, and waking protocol loops. Used by
+/// `/api/build/settings`, `/api/review/settings`, and `POST /api/settings`.
 pub fn apply_meta(shared: &Shared, change: &MetaChange) -> Result<Vec<String>, SettingsError> {
     check_meta_preconditions(shared, change)?;
     let mut core = shared.lock();
     let changed = write_meta_locked(&mut core, change)?;
     if !changed.is_empty() {
-        core.settings_version += 1;
+        core.settings_changed(&changed);
         core.live_changed();
     }
     Ok(changed)
@@ -448,7 +448,7 @@ pub struct ChangeOutcome {
 /// never interleave and `Core`'s lock is never held across file I/O or Lua.
 pub fn apply_change(shared: &Shared, body: &Value) -> Result<ChangeOutcome, SettingsError> {
     let io_lock = shared.lock().settings_lock.clone();
-    let _io_guard = io_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut watch_state = io_lock.lock().unwrap_or_else(|e| e.into_inner());
 
     let Some(obj) = body.as_object() else {
         return Err(SettingsError::Bad { error: "a change is an object: { \"build\": {…}, \"review\": {…} }".into(), key: None });
@@ -491,11 +491,12 @@ pub fn apply_change(shared: &Shared, body: &Value) -> Result<ChangeOutcome, Sett
         meta_change.review_post = Some("config".into());
     }
 
-    // Compare-and-set check against current effective values.
+    // Compare-and-set check against current effective values. Never guess when
+    // Lua fails to read: surface the Lua error as 422 instead of a false 409.
     if let Some(exp) = expect
         && !exp.is_empty()
     {
-        let (rraw, braw) = lua_raw().unwrap_or((Value::Null, json!({})));
+        let (rraw, braw) = lua_raw().map_err(|e| SettingsError::Broken { error: format!("{e:#}"), line: 1, column: 1 })?;
         let meta = MetaSnap::read(&shared.lock());
         let mut conflicts = Vec::new();
         for (k, want) in exp {
@@ -528,6 +529,7 @@ pub fn apply_change(shared: &Shared, body: &Value) -> Result<ChangeOutcome, Sett
         keep(&path()).map_err(SettingsError::Internal)?;
         let text = serde_json::to_string_pretty(&cur_settings).map_err(|e| SettingsError::Internal(e.into()))? + "\n";
         write(&path(), &text).map_err(SettingsError::Internal)?;
+        watch_state.note_settings_written(cur_settings);
     }
 
     let version = {
@@ -547,13 +549,70 @@ pub fn apply_change(shared: &Shared, body: &Value) -> Result<ChangeOutcome, Sett
             core.review.check_now.notify_one();
         }
         if has_file_patch || !meta_change.is_empty() {
-            core.settings_version += 1;
+            let v = core.settings_changed(&changed);
             core.live_changed();
+            v
+        } else {
+            core.settings_version
         }
-        core.settings_version
     };
 
     Ok(ChangeOutcome { changed, version })
+}
+
+/// Save a guide or brief under `settings_lock`, update the watcher's known
+/// stamps, and emit one `settings` event through [`Core::settings_changed`].
+pub fn save_doc_with_hub(shared: &Shared, id: &str, text: &str, base: Option<&str>) -> Result<Doc, SettingsError> {
+    let io_lock = shared.lock().settings_lock.clone();
+    let mut watch_state = io_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let d = save_doc_checked(id, text, base)?;
+    watch_state.note_docs_written();
+    let changed = vec![format!("doc:{id}")];
+    shared.lock().settings_changed(&changed);
+    Ok(d)
+}
+
+/// Reset a guide or brief under `settings_lock`, update the watcher's known
+/// stamps, and emit one `settings` event through [`Core::settings_changed`].
+pub fn reset_doc_with_hub(shared: &Shared, id: &str) -> Result<Value, SettingsError> {
+    let io_lock = shared.lock().settings_lock.clone();
+    let mut watch_state = io_lock.lock().unwrap_or_else(|e| e.into_inner());
+    reset_doc(id).map_err(|e| SettingsError::Bad { error: format!("{e:#}"), key: Some(id.to_string()) })?;
+    watch_state.note_docs_written();
+    let changed = vec![format!("doc:{id}")];
+    shared.lock().settings_changed(&changed);
+    Ok(doc(id).map(|d| d.json(true)).unwrap_or_else(|_| json!({ "id": id, "removed": true })))
+}
+
+/// Restore a history entry under `settings_lock`, update the watcher's known
+/// stamps, clear config caches if needed, and emit one `settings` event.
+pub fn restore_history_with_hub(shared: &Shared, id: &str, base: Option<&str>) -> Result<Value, SettingsError> {
+    let io_lock = shared.lock().settings_lock.clone();
+    let mut watch_state = io_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let restored = history::restore(id, base)?;
+    if let Some(parsed) = restored.parsed_settings {
+        watch_state.note_settings_written(parsed);
+    } else {
+        watch_state.note_docs_written();
+    }
+    let version = {
+        let mut core = shared.lock();
+        if restored.file == "settings.json" {
+            core.build.config = None;
+            core.review.config = None;
+            core.build.check_now.notify_one();
+            core.review.check_now.notify_one();
+        }
+        let v = core.settings_changed(&restored.changed);
+        core.live_changed();
+        v
+    };
+    Ok(json!({
+        "file": restored.file,
+        "version": version,
+        "changed": restored.changed,
+        "doc": restored.doc.map(|d| d.json(true)),
+    }))
 }
 
 fn short_val(v: &Value) -> String {

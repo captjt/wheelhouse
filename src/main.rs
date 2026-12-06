@@ -56,6 +56,7 @@ mod tailnet;
 mod team;
 mod time;
 mod usage;
+mod watch;
 
 use anyhow::{Context, Result, bail};
 use clap::{CommandFactory, Parser, Subcommand};
@@ -1052,6 +1053,7 @@ fn serve() -> Result<()> {
         let shared = hub::Shared::new(core);
         say!("state in {} ({tracked} agent dockets open)", paths::tilde(&dir.to_string_lossy()));
         supervise("live events", shared.clone(), hub::run_live);
+        supervise("settings watch", shared.clone(), watch::run);
         supervise("the Rex mirror", shared.clone(), runtime::rex::follow);
         supervise("Rex hosts", shared.clone(), runtime::rex::follow_hosts);
         supervise("the Herdr mirror", shared.clone(), runtime::herdr::follow);

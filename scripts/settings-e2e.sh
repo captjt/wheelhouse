@@ -1,0 +1,234 @@
+#!/bin/bash
+# Settings live watch, compare-and-set, parse guard, history, and lock budget,
+# end to end on a scratch hub with stand-ins. Nothing touches ~/.config, Rex,
+# Herdr, GitHub, or Linear.
+#
+#   scripts/settings-e2e.sh           # exits non-zero on the first failure
+#   KEEP=1 scripts/settings-e2e.sh    # leaves the temp dir behind
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/.." && pwd)
+t=$(mktemp -d)
+port=${PORT:-7638}
+base="http://127.0.0.1:$port"
+hub=""
+sse_pid=""
+sock=""
+cleanup() {
+  [ -n "$sse_pid" ] && kill "$sse_pid" 2>/dev/null || true
+  [ -n "$hub" ] && kill "$hub" 2>/dev/null || true
+  wait 2>/dev/null || true
+  [ -n "$sock" ] && rm -f "$sock"
+  if [ -n "${KEEP:-}" ]; then echo "kept $t"; else rm -rf "$t"; fi
+}
+trap cleanup EXIT
+
+step() { printf '\n== %s\n' "$1"; }
+ok() { printf '   ok: %s\n' "$1"; }
+fail() {
+  printf '\nFAIL: %s\n' "$1" >&2
+  [ -f "$t/hub.log" ] && { printf '\nthe hub log:\n' >&2; tail -n 60 "$t/hub.log" >&2; }
+  [ -f "$t/events.jsonl" ] && { printf '\nsettings events:\n' >&2; cat "$t/events.jsonl" >&2; }
+  exit 1
+}
+
+cargo build --release --quiet --manifest-path "$root/Cargo.toml"
+wh="$root/target/release/wh"
+
+mkdir -p "$t/home" "$t/cfg" "$t/state" "$t/repo/.git"
+at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+jq -n --arg home "$t/home" --arg r "$t/repo" --arg at "$at" '{home: $home, pasted: [], keys: [], focused: [], sessions: [
+  {session_id: "session:api", label: "api", windows: [{window_id: "window:1", label: "work",
+    blocks: [{block_id: "block:b1", label: "builder", cwd: $r, process: "claude", records: [{state: "idle", app: "claude-code", updated_at: $at}]}]}]}]}' >"$t/rex.json"
+jq -n '{terminals: [], sent: [], keys: [], focused: [], restarts: 0, n: 0}' >"$t/hc.json"
+
+cat >"$t/cfg/review.lua" <<LUA
+return {
+  repos = { ["acme/api"] = { checkout = "$t/repo", notes = "from lua" } },
+  max_rounds = 3,
+  post = "ask",
+}
+LUA
+
+sock=$(mktemp -u /tmp/wh-set.XXXX).sock
+export HOME="$t/home" USER=you WH_STATE="$t/state" WH_SOCKET="$sock" WH_HTTP="127.0.0.1:$port" \
+  WH_CONFIG="$t/cfg" WH_SETTINGS="$t/cfg/settings.json" \
+  WH_REVIEW_CONFIG="$t/cfg/review.lua" WH_BUILD_CONFIG="$t/cfg/build.lua" \
+  WH_BUILD_DATA="$t/build" WH_REVIEW_DATA="$t/review" \
+  WH_TAILNET=off WH_NOTIFY=off WH_LINEAR_OFF=1 WH_GH=/usr/bin/false WH_TAILSCALE=/usr/bin/false \
+  WH_REX="$here/fake-rex" WH_WORLD="$t/rex.json" \
+  WH_HC="$here/fake-hc" WH_HC_WORLD="$t/hc.json" WH_HERDR_APP="$here/fake-herdr-app"
+unset CLAUDE_CONFIG_DIR CODEX_HOME REX_SESSION REX_BLOCK REX_CLIENT HC_TERMINAL_ID HC_SCOPE HC_TERMINAL_SOCKET WH_RUNTIME
+
+api() { curl -fsS -H 'x-wheelhouse: 1' -H 'content-type: application/json' "$@"; }
+now_ms() { python3 -c 'import time; print(int(time.time() * 1000))'; }
+
+"$wh" serve >>"$t/hub.log" 2>&1 &
+hub=$!
+for _ in $(seq 60); do api "$base/api/state" >/dev/null 2>&1 && break; sleep 0.2; done
+api "$base/api/state" >/dev/null 2>&1 || fail "the hub didn't start"
+
+# Start an SSE listener capturing `settings` events with arrival timestamps.
+: >"$t/events.jsonl"
+python3 -u - "$base/api/events" "$t/events.jsonl" "$t/sse.ready" <<'PY' &
+import json, sys, time, urllib.request
+url, out_path, ready_path = sys.argv[1], sys.argv[2], sys.argv[3]
+req = urllib.request.Request(url, headers={"Accept": "text/event-stream"})
+with urllib.request.urlopen(req, timeout=120) as resp:
+    event_name = None
+    for raw in resp:
+        line = raw.decode("utf-8", "replace").rstrip("\r\n")
+        if line.startswith("event:"):
+            event_name = line[6:].strip()
+            if event_name == "hello":
+                open(ready_path, "w").write("ok\n")
+        elif line.startswith("data:"):
+            data = line[5:].strip()
+            if event_name == "hello":
+                event_name = None
+                continue
+            try:
+                obj = json.loads(data)
+            except Exception:
+                continue
+            if obj.get("type") == "settings":
+                obj["_at_ms"] = int(time.time() * 1000)
+                with open(out_path, "a") as f:
+                    f.write(json.dumps(obj) + "\n")
+                    f.flush()
+PY
+sse_pid=$!
+for _ in $(seq 50); do [ -f "$t/sse.ready" ] && break; sleep 0.1; done
+[ -f "$t/sse.ready" ] || fail "SSE stream never sent hello"
+# Let the watcher finish its baseline snapshot.
+sleep 0.3
+
+ev_count() { wc -l <"$t/events.jsonl" | tr -d ' '; }
+wait_event() { # prev_count jq_filter max_ms
+  local prev=$1 filt=$2 max_ms=${3:-2000} start now elapsed line
+  start=$(now_ms)
+  while true; do
+    line=$(tail -n +$((prev + 1)) "$t/events.jsonl" | jq -c "select($filt)" 2>/dev/null | head -n 1 || true)
+    if [ -n "$line" ]; then
+      printf '%s\n' "$line"
+      return 0
+    fi
+    now=$(now_ms)
+    elapsed=$((now - start))
+    [ "$elapsed" -ge "$max_ms" ] && return 1
+    sleep 0.05
+  done
+}
+
+# --- 1. Hand-edit settings.json -> settings event in < 2 s --------------------
+step "hand-edit settings.json sends settings event in < 2 s"
+prev=$(ev_count)
+t0=$(now_ms)
+printf '{\n  "review": {\n    "max_rounds": 5\n  }\n}\n' >"$t/cfg/settings.json.tmp"
+mv "$t/cfg/settings.json.tmp" "$t/cfg/settings.json"
+ev=$(wait_event "$prev" '.changed | index("review.max_rounds")' 2000) || fail "no settings event for hand-edit within 2 s"
+at_ms=$(jq -r '._at_ms' <<<"$ev")
+lat=$((at_ms - t0))
+[ "$lat" -lt 2000 ] || fail "hand-edit event took ${lat}ms (>= 2000ms)"
+api "$base/api/settings/schema" | jq -e '.settings[] | select(.key == "review.max_rounds") | (.value == 5 and .source == "settings")' >/dev/null || fail "schema didn't reflect hand-edit"
+api "$base/api/settings" | jq -e '.review.config.max_rounds == 5' >/dev/null || fail "GET /api/settings cache didn't reload"
+ok "settings event arrived in ${lat} ms naming review.max_rounds; schema and view updated"
+
+# --- 2. Hand-edit guide doc and review.lua ------------------------------------
+step "hand-edit guide doc and review.lua send settings events"
+sleep 0.25
+prev=$(ev_count)
+mkdir -p "$t/cfg/guides"
+printf '# Team rules\n\nKeep PRs small.\n' >"$t/cfg/guides/team-rules.md"
+wait_event "$prev" '.changed | index("doc:guide/team-rules.md")' 2000 >/dev/null || fail "no settings event for guide file"
+sleep 0.25
+prev=$(ev_count)
+printf '\n-- updated\n' >>"$t/cfg/review.lua"
+wait_event "$prev" '.changed | index("file:review.lua")' 2000 >/dev/null || fail "no settings event for review.lua"
+ok "guide edit emitted doc:guide/team-rules.md; review.lua edit emitted file:review.lua"
+
+# --- 3. Two racing curl saves with the same expect: exactly one 409 -----------
+step "two racing curl saves with the same expect: exactly one 200 and one 409"
+sleep 0.25
+prev=$(ev_count)
+curl -sS -o "$t/race1.json" -w '%{http_code}' -H 'x-wheelhouse: 1' -H 'content-type: application/json' \
+  -X POST "$base/api/settings" -d '{"review":{"max_rounds":6},"expect":{"review.max_rounds":5}}' >"$t/race1.code" &
+p1=$!
+curl -sS -o "$t/race2.json" -w '%{http_code}' -H 'x-wheelhouse: 1' -H 'content-type: application/json' \
+  -X POST "$base/api/settings" -d '{"review":{"max_rounds":7},"expect":{"review.max_rounds":5}}' >"$t/race2.code" &
+p2=$!
+wait "$p1" "$p2"
+c1=$(cat "$t/race1.code") c2=$(cat "$t/race2.code")
+if [ "$c1" = 200 ] && [ "$c2" = 409 ]; then
+  win="$t/race1.json" lose="$t/race2.json"
+elif [ "$c1" = 409 ] && [ "$c2" = 200 ]; then
+  win="$t/race2.json" lose="$t/race1.json"
+else
+  fail "expected one 200 and one 409, got $c1 and $c2 (r1=$(cat "$t/race1.json"), r2=$(cat "$t/race2.json"))"
+fi
+won_val=$(jq -r '.review.config.max_rounds' "$win")
+jq -e --argjson w "$won_val" '.conflicts[0].key == "review.max_rounds" and .conflicts[0].now == $w and (.version | type == "number")' "$lose" >/dev/null || fail "409 payload wrong: $(cat "$lose")"
+wait_event "$prev" '.changed | index("review.max_rounds")' 1500 >/dev/null || fail "winning save didn't send settings event"
+# Watcher must stay quiet after API save (no duplicate event over two poll cycles).
+after_win=$(ev_count)
+sleep 1.2
+[ "$(ev_count)" = "$after_win" ] || fail "watcher emitted duplicate event after API save: $(tail -n +$((after_win + 1)) "$t/events.jsonl")"
+ok "racing saves produced 200 (max_rounds=$won_val) and 409 with now=$won_val; watcher stayed quiet"
+
+# --- 4. Pausing Build sends the settings event (both endpoints) ---------------
+step "pausing Build via /api/build/settings and /api/settings sends one event each"
+prev=$(ev_count)
+api -X POST "$base/api/build/settings" -d '{"paused":true}' >/dev/null
+wait_event "$prev" '.changed | index("build.paused")' 1500 >/dev/null || fail "no settings event from /api/build/settings"
+api "$base/api/settings/schema" | jq -e '.settings[] | select(.key == "build.paused") | (.value == true and .source == "db")' >/dev/null || fail "schema build.paused != true"
+sleep 0.25
+prev=$(ev_count)
+api -X POST "$base/api/settings" -d '{"build":{"paused":false},"expect":{"build.paused":true}}' >/dev/null
+wait_event "$prev" '.changed | index("build.paused")' 1500 >/dev/null || fail "no settings event from POST /api/settings build.paused"
+api "$base/api/settings/schema" | jq -e '.settings[] | select(.key == "build.paused") | (.value == false and .source == "db")' >/dev/null || fail "schema build.paused != false"
+ok "both /api/build/settings and /api/settings updated build.paused and sent one settings event each"
+
+# --- 5. Broken JSON: 422, file untouched, broken event after retry, recovery --
+step "broken settings.json: 422, file untouched, broken event, then recovery"
+sleep 0.25
+prev=$(ev_count)
+printf '{\n  "review": {\n    "max_rounds": 4\n  }\n  "build": {}\n}\n' >"$t/cfg/settings.json"
+broken_before=$(cat "$t/cfg/settings.json")
+ev=$(wait_event "$prev" '.broken != null and (.changed | index("file:settings.json"))' 2500) || fail "watcher didn't emit broken settings event after retry"
+jq -e '.broken.line == 5 and .broken.column >= 1' <<<"$ev" >/dev/null || fail "broken event missing line/column: $ev"
+code_422=$(curl -sS -o "$t/broken.json" -w '%{http_code}' -H 'x-wheelhouse: 1' -H 'content-type: application/json' \
+  -X POST "$base/api/settings" -d '{"build":{"fix_loops":3}}')
+[ "$code_422" = 422 ] || fail "expected 422 on broken settings.json, got $code_422: $(cat "$t/broken.json")"
+jq -e '.line == 5 and .column >= 1' "$t/broken.json" >/dev/null || fail "422 body missing line/column: $(cat "$t/broken.json")"
+[ "$(cat "$t/cfg/settings.json")" = "$broken_before" ] || fail "broken settings.json was modified!"
+api "$base/api/settings/schema" | jq -e '.broken.line == 5 and .broken.column >= 1' >/dev/null || fail "schema missing broken banner"
+# Restore valid JSON via history restore (using the backup made before the race save).
+sleep 0.25
+prev=$(ev_count)
+hist_id=$(api "$base/api/settings/history?file=settings.json" | jq -r '.[0].id')
+[ -n "$hist_id" ] && [ "$hist_id" != null ] || fail "no settings.json history entry found"
+[ "$(curl -s -o /dev/null -w '%{http_code}' -H 'x-wheelhouse: 1' "$base/api/settings/history/settings.json.does-not-exist")" = 404 ] || fail "missing history id didn't return 404"
+[ "$(curl -s -o /dev/null -w '%{http_code}' -H 'x-wheelhouse: 1' -H 'content-type: application/json' -X POST "$base/api/settings/history/restore" -d '{"id":"../settings.json"}')" = 400 ] || fail "traversal id wasn't refused with 400"
+api -X POST "$base/api/settings/history/restore" -d "$(jq -nc --arg id "$hist_id" '{id: $id}')" >/dev/null
+wait_event "$prev" '.broken == null' 1500 >/dev/null || fail "restore didn't emit recovery settings event"
+api "$base/api/settings/schema" | jq -e '.broken == null' >/dev/null || fail "schema still reports broken after restore"
+ok "broken JSON returned 422 with line/column, stayed untouched, emitted broken event, and recovered via history restore"
+
+# --- 6. Doc CAS + lock-hold budget --------------------------------------------
+step "doc hash/base CAS and hub lock-hold budget"
+d0=$(api "$base/api/settings/doc?id=guide/pr-style.md")
+h0=$(jq -r '.hash' <<<"$d0")
+[ -n "$h0" ] && [ "$h0" != null ] || fail "GET /api/settings/doc missing hash"
+api -X POST "$base/api/settings/doc" -d "$(jq -nc --arg h "$h0" '{id:"guide/pr-style.md",text:"# Style v2\n",base:$h}')" >/dev/null
+c_doc=$(curl -sS -o "$t/doc409.json" -w '%{http_code}' -H 'x-wheelhouse: 1' -H 'content-type: application/json' \
+  -X POST "$base/api/settings/doc" -d "$(jq -nc --arg h "$h0" '{id:"guide/pr-style.md",text:"# Stale\n",base:$h}')")
+[ "$c_doc" = 409 ] || fail "stale doc save didn't 409: $c_doc $(cat "$t/doc409.json")"
+jq -e '.hash != "" and .text == "# Style v2\n"' "$t/doc409.json" >/dev/null || fail "doc 409 payload wrong: $(cat "$t/doc409.json")"
+
+if grep -q "held the hub's lock" "$t/hub.log"; then
+  fail "hub lock hold >= 250 ms detected: $(grep "held the hub's lock" "$t/hub.log")"
+fi
+ok "doc CAS returned 409 with current hash/text; 0 hub lock holds >= 250 ms"
+
+printf '\nSettings end to end: every step passed.\n'

@@ -78,8 +78,11 @@ pub fn resolve(id: &str) -> Result<PathBuf, SettingsError> {
     if !candidate.exists() {
         return Err(SettingsError::NotFound(format!("no history entry {id}")));
     }
-    let root_canon = std::fs::canonicalize(&root).map_err(|e| SettingsError::Internal(e.into()))?;
-    let file_canon = std::fs::canonicalize(&candidate).map_err(|e| SettingsError::Internal(e.into()))?;
+    let map_io = |e: std::io::Error| {
+        if e.kind() == std::io::ErrorKind::NotFound { SettingsError::NotFound(format!("no history entry {id}")) } else { SettingsError::Internal(e.into()) }
+    };
+    let root_canon = std::fs::canonicalize(&root).map_err(map_io)?;
+    let file_canon = std::fs::canonicalize(&candidate).map_err(map_io)?;
     if !file_canon.starts_with(&root_canon) || !file_canon.is_file() {
         return Err(SettingsError::Bad { error: "invalid history id: outside .history/".into(), key: None });
     }
@@ -163,6 +166,7 @@ pub struct Restored {
     pub file: String,
     pub doc: Option<Doc>,
     pub changed: Vec<String>,
+    pub parsed_settings: Option<Value>,
 }
 
 /// Restore a history entry through the same validation checks as a save,
@@ -201,12 +205,12 @@ pub fn restore(id: &str, base: Option<&str>) -> Result<Restored, SettingsError> 
         keep(&target).map_err(SettingsError::Internal)?;
         let out_text = serde_json::to_string_pretty(&parsed).map_err(|e| SettingsError::Internal(e.into()))? + "\n";
         write(&target, &out_text).map_err(SettingsError::Internal)?;
-        return Ok(Restored { file, doc: None, changed: if changed.is_empty() { vec!["file:settings.json".into()] } else { changed } });
+        return Ok(Restored { file, doc: None, changed: if changed.is_empty() { vec!["file:settings.json".into()] } else { changed }, parsed_settings: Some(parsed) });
     }
 
     if let Some(doc_id) = doc_id_for_rel(&file) {
         let doc = super::save_doc_checked(&doc_id, &text, base)?;
-        return Ok(Restored { file, doc: Some(doc), changed: vec![format!("doc:{doc_id}")] });
+        return Ok(Restored { file, doc: Some(doc), changed: vec![format!("doc:{doc_id}")], parsed_settings: None });
     }
 
     Err(SettingsError::Bad { error: format!("restoring {file} isn't supported"), key: None })

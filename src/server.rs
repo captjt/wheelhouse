@@ -637,7 +637,7 @@ struct Standing {
 /// Make a docket's decision standing for its repo: it joins the repo's
 /// notes, which every later brief there includes, reviewers' too.
 async fn standing(State(shared): State<Shared>, Path(id): Path<String>, Json(req): Json<Standing>) -> ApiResult {
-    make_standing(&shared, &id, &req.key)
+    tokio::task::spawn_blocking(move || make_standing(&shared, &id, &req.key)).await.map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?
 }
 
 /// The message a question on the record was asked by, as this hub knows
@@ -1086,9 +1086,12 @@ async fn run_command_with(shared: &Shared, id: String, cmd: crate::compose::Comm
             };
             let mut out = out;
             if let Some(k) = restand {
-                match make_standing(shared, &id, &k) {
-                    Ok(v) => out["standing"] = v["repo"].clone(),
-                    Err((_, Json(e))) => out["standing_error"] = e["error"].clone(),
+                let s_c = shared.clone();
+                let id_c = id.clone();
+                match tokio::task::spawn_blocking(move || make_standing(&s_c, &id_c, &k)).await {
+                    Ok(Ok(v)) => out["standing"] = v["repo"].clone(),
+                    Ok(Err((_, Json(e)))) => out["standing_error"] = e["error"].clone(),
+                    Err(e) => out["standing_error"] = json!(format!("{e}")),
                 }
             }
             Ok(Json(out))
@@ -1884,11 +1887,12 @@ struct ReviewSettings {
 }
 
 async fn review_settings(State(shared): State<Shared>, Json(req): Json<ReviewSettings>) -> ApiResult {
-    crate::settings::apply_meta(
-        &shared,
-        &crate::settings::MetaChange { review_enabled: req.enabled, review_paused: req.paused, review_post: req.post, force: req.force, ..Default::default() },
-    )
-    .map_err(settings_err)?;
+    let shared_c = shared.clone();
+    let change = crate::settings::MetaChange { review_enabled: req.enabled, review_paused: req.paused, review_post: req.post, force: req.force, ..Default::default() };
+    tokio::task::spawn_blocking(move || crate::settings::apply_meta(&shared_c, &change))
+        .await
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?
+        .map_err(settings_err)?;
     Ok(Json(crate::review::watch::status(&shared)))
 }
 
@@ -1916,18 +1920,26 @@ fn settings_now(shared: &Shared) -> Value {
 }
 
 async fn settings_view(State(shared): State<Shared>) -> ApiResult {
-    Ok(Json(settings_now(&shared)))
+    let v = tokio::task::spawn_blocking(move || settings_now(&shared)).await.map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
+    Ok(Json(v))
 }
 
 async fn settings_schema(State(shared): State<Shared>) -> ApiResult {
-    Ok(Json(crate::settings::schema(&shared)))
+    let v = tokio::task::spawn_blocking(move || crate::settings::schema(&shared)).await.map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
+    Ok(Json(v))
 }
 
 /// Change settings: `{ "build": {…}, "review": {…}, "expect": {…} }`, laid over
 /// what's set. `null` removes a value; `expect` enables per-key compare-and-set.
 async fn settings_change(State(shared): State<Shared>, Json(patch): Json<Value>) -> ApiResult {
-    crate::settings::apply_change(&shared, &patch).map_err(settings_err)?;
-    Ok(Json(settings_now(&shared)))
+    let v = tokio::task::spawn_blocking(move || {
+        crate::settings::apply_change(&shared, &patch)?;
+        Ok(settings_now(&shared))
+    })
+    .await
+    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?
+    .map_err(settings_err)?;
+    Ok(Json(v))
 }
 
 #[derive(Deserialize)]
@@ -1936,8 +1948,11 @@ struct DocQ {
 }
 
 async fn settings_doc(axum::extract::Query(q): axum::extract::Query<DocQ>) -> ApiResult {
-    let d = crate::settings::doc(&q.id).map_err(|e| fail(StatusCode::NOT_FOUND, format!("{e:#}")))?;
-    Ok(Json(d.json(true)))
+    let v = tokio::task::spawn_blocking(move || crate::settings::doc(&q.id).map(|d| d.json(true)))
+        .await
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?
+        .map_err(|e| fail(StatusCode::NOT_FOUND, format!("{e:#}")))?;
+    Ok(Json(v))
 }
 
 #[derive(Deserialize)]
@@ -1949,19 +1964,19 @@ struct DocSave {
 }
 
 async fn settings_doc_save(State(shared): State<Shared>, Json(req): Json<DocSave>) -> ApiResult {
-    let io_lock = shared.lock().settings_lock.clone();
-    let _g = io_lock.lock().unwrap_or_else(|e| e.into_inner());
-    let d = crate::settings::save_doc_checked(&req.id, &req.text, req.base.as_deref()).map_err(settings_err)?;
-    shared.lock().settings_version += 1;
+    let d = tokio::task::spawn_blocking(move || crate::settings::save_doc_with_hub(&shared, &req.id, &req.text, req.base.as_deref()))
+        .await
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?
+        .map_err(settings_err)?;
     Ok(Json(d.json(true)))
 }
 
 async fn settings_doc_reset(State(shared): State<Shared>, Json(q): Json<DocQ>) -> ApiResult {
-    let io_lock = shared.lock().settings_lock.clone();
-    let _g = io_lock.lock().unwrap_or_else(|e| e.into_inner());
-    crate::settings::reset_doc(&q.id).map_err(bad)?;
-    shared.lock().settings_version += 1;
-    Ok(Json(crate::settings::doc(&q.id).map(|d| d.json(true)).unwrap_or_else(|_| json!({ "id": q.id, "removed": true }))))
+    let v = tokio::task::spawn_blocking(move || crate::settings::reset_doc_with_hub(&shared, &q.id))
+        .await
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?
+        .map_err(settings_err)?;
+    Ok(Json(v))
 }
 
 #[derive(Deserialize)]
@@ -1971,12 +1986,18 @@ struct HistoryQ {
 }
 
 async fn settings_history_list(axum::extract::Query(q): axum::extract::Query<HistoryQ>) -> ApiResult {
-    let entries = crate::settings::history::list(q.file.as_deref()).map_err(settings_err)?;
+    let entries = tokio::task::spawn_blocking(move || crate::settings::history::list(q.file.as_deref()))
+        .await
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?
+        .map_err(settings_err)?;
     Ok(Json(Value::Array(entries.into_iter().map(|e| e.json()).collect())))
 }
 
 async fn settings_history_read(Path(id): Path<String>) -> std::result::Result<([(header::HeaderName, &'static str); 1], String), (StatusCode, Json<Value>)> {
-    let text = crate::settings::history::read(&id).map_err(settings_err)?;
+    let text = tokio::task::spawn_blocking(move || crate::settings::history::read(&id))
+        .await
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?
+        .map_err(settings_err)?;
     Ok(([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text))
 }
 
@@ -1988,27 +2009,11 @@ struct HistoryRestore {
 }
 
 async fn settings_history_restore(State(shared): State<Shared>, Json(req): Json<HistoryRestore>) -> ApiResult {
-    let io_lock = shared.lock().settings_lock.clone();
-    let _g = io_lock.lock().unwrap_or_else(|e| e.into_inner());
-    let restored = crate::settings::history::restore(&req.id, req.base.as_deref()).map_err(settings_err)?;
-    let version = {
-        let mut core = shared.lock();
-        if restored.file == "settings.json" {
-            core.build.config = None;
-            core.review.config = None;
-            core.build.check_now.notify_one();
-            core.review.check_now.notify_one();
-        }
-        core.settings_version += 1;
-        core.live_changed();
-        core.settings_version
-    };
-    Ok(Json(json!({
-        "file": restored.file,
-        "version": version,
-        "changed": restored.changed,
-        "doc": restored.doc.map(|d| d.json(true)),
-    })))
+    let v = tokio::task::spawn_blocking(move || crate::settings::restore_history_with_hub(&shared, &req.id, req.base.as_deref()))
+        .await
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?
+        .map_err(settings_err)?;
+    Ok(Json(v))
 }
 
 #[derive(Deserialize)]
@@ -3759,6 +3764,19 @@ mod tests {
             assert_eq!(crate::settings::load_checked().unwrap()["review"]["max_rounds"], json!(5));
             let (st, _) = post_json(&app, "/api/settings/history/restore", json!({ "id": "../settings.json" })).await;
             assert_eq!(st, StatusCode::BAD_REQUEST);
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri("/api/settings/history/settings.json.missing").header("host", "127.0.0.1:7500").body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "missing history id must return 404");
+
+            // Broken review.lua with CAS expect -> 422, never a false 409 conflict.
+            let good_lua = std::fs::read_to_string(&review_lua).unwrap();
+            std::fs::write(&review_lua, "return { broken = [[\n").unwrap();
+            let (st, err) = post_json(&app, "/api/settings", json!({ "review": { "max_rounds": 4 }, "expect": { "review.max_rounds": 5 } })).await;
+            assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "broken Lua must 422, not false 409: {err}");
+            std::fs::write(&review_lua, good_lua).unwrap();
 
             // Broken settings.json -> 422 with line/column, file untouched, schema carries `broken`.
             let bad_json = "{\n  \"review\": { \"max_rounds\": 5 }\n  \"build\": {}\n}\n";
