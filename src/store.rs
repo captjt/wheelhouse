@@ -378,6 +378,19 @@ impl Store {
         Ok(rows)
     }
 
+    /// The PRs with a docket whose links haven't been read (no `integrated_at`):
+    /// (key, body). Filtered here so the watcher, under the hub's lock every
+    /// step, needn't parse every PR. A body that isn't JSON is left out.
+    pub fn review_prs_to_integrate(&self) -> Result<Vec<(String, String)>> {
+        let mut st = self.conn.prepare(
+            "SELECT key, body FROM review_prs WHERE docket IS NOT NULL
+             AND CASE WHEN json_valid(body) THEN json_extract(body, '$.integrated_at') IS NULL ELSE 0 END
+             ORDER BY repo, pr",
+        )?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
     pub fn review_pr(&self, key: &str) -> Result<Option<(Option<String>, String)>> {
         Ok(self.conn.query_row("SELECT docket, body FROM review_prs WHERE key = ?1", params![key], |r| Ok((r.get(0)?, r.get(1)?))).optional()?)
     }
@@ -913,5 +926,18 @@ mod tests {
         drop(s);
         // Opened again: the mark a later snapshot set stays.
         assert_eq!(Store::open(&db).unwrap().meta_get("usage.snapshot").unwrap().as_deref(), Some("1800000100"));
+    }
+
+    #[test]
+    fn only_docketed_prs_not_yet_integrated_wait_to_be() {
+        let mut core = crate::hub::test_core();
+        let s = &mut core.store;
+        s.put_review_pr("o/a#1", "o/a", 1, Some("D-1"), r#"{"repo":"o/a","pr":1}"#).unwrap();
+        s.put_review_pr("o/a#2", "o/a", 2, Some("D-2"), r#"{"repo":"o/a","pr":2,"integrated_at":"2026-12-06T00:00:00Z"}"#).unwrap();
+        s.put_review_pr("o/a#3", "o/a", 3, None, r#"{"repo":"o/a","pr":3}"#).unwrap();
+        s.put_review_pr("o/a#4", "o/a", 4, Some("D-4"), "not json").unwrap();
+        s.put_review_pr("o/a#5", "o/a", 5, Some("D-5"), r#"{"repo":"o/a","pr":5,"integrated_at":null}"#).unwrap();
+        let keys: Vec<String> = s.review_prs_to_integrate().unwrap().into_iter().map(|(k, _)| k).collect();
+        assert_eq!(keys, ["o/a#1", "o/a#5"], "no docket, already integrated, or unreadable: left out");
     }
 }
