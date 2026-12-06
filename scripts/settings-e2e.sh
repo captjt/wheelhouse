@@ -240,16 +240,24 @@ c_doc=$(curl -sS -o "$t/doc409.json" -w '%{http_code}' -H 'x-wheelhouse: 1' -H '
   -X POST "$base/api/settings/doc" -d "$(jq -nc --arg h "$h0" '{id:"guide/pr-style.md",text:"# Stale\n",base:$h}')")
 [ "$c_doc" = 409 ] || fail "stale doc save didn't 409: $c_doc $(cat "$t/doc409.json")"
 jq -e '.hash != "" and .text == "# Style v2\n"' "$t/doc409.json" >/dev/null || fail "doc 409 payload wrong: $(cat "$t/doc409.json")"
-ok "doc CAS returned 409 with current hash/text"
+# New guide create with base: "" succeeds once, then refuses a racing create with 409.
+api -X POST "$base/api/settings/doc" -d '{"id":"guide/api-rules.md","text":"# API rules\n","base":""}' >/dev/null
+c_new=$(curl -sS -o "$t/doc-create409.json" -w '%{http_code}' -H 'x-wheelhouse: 1' -H 'content-type: application/json' \
+  -X POST "$base/api/settings/doc" -d '{"id":"guide/api-rules.md","text":"# Racing create\n","base":""}')
+[ "$c_new" = 409 ] || fail "duplicate guide create with base='' didn't 409: $c_new $(cat "$t/doc-create409.json")"
+jq -e '.hash != "" and .text == "# API rules\n"' "$t/doc-create409.json" >/dev/null || fail "create 409 payload wrong: $(cat "$t/doc-create409.json")"
+ok "doc CAS returned 409 with current hash/text (both edit and duplicate base='' create)"
 
 # --- 8. wh settings CLI: list, get, set, edit (200 + 409 keep), history, restore
 step "wh settings list, get, set, edit, history and restore"
 "$wh" settings list --json | jq -e 'any(.[]; .key == "review.max_rounds")' >/dev/null || fail "wh settings list --json"
-"$wh" settings list --section Review | grep -q "review.max_rounds" || fail "wh settings list --section Review"
+list_out=$("$wh" settings list --section Review) || fail "wh settings list --section Review"
+grep -q "review.max_rounds" <<<"$list_out" || fail "wh settings list --section Review"
 
 sleep 0.25
 prev=$(ev_count)
-"$wh" settings set review.max_rounds 4 | grep -q "review.max_rounds = 4" || fail "wh settings set review.max_rounds"
+set_out=$("$wh" settings set review.max_rounds 4) || fail "wh settings set review.max_rounds"
+grep -q "review.max_rounds = 4" <<<"$set_out" || fail "wh settings set review.max_rounds"
 wait_event "$prev" '.changed | index("review.max_rounds")' 1500 >/dev/null || fail "wh settings set didn't send settings event"
 [ "$("$wh" settings get review.max_rounds)" = 4 ] || fail "wh settings get didn't return 4"
 "$wh" settings get review.max_rounds --json | jq -e '.value == 4 and .source == "settings"' >/dev/null || fail "wh settings get --json"

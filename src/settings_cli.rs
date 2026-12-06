@@ -253,8 +253,7 @@ fn edit_settings_json() -> Result<()> {
     }
     let orig_val = view["set"].clone();
     let orig_text = serde_json::to_string_pretty(&orig_val)? + "\n";
-    let tmp = temp_edit_path("settings", "json");
-    std::fs::write(&tmp, &orig_text).with_context(|| format!("writing {}", tmp.display()))?;
+    let tmp = create_private_temp("settings", "json", &orig_text)?;
 
     run_editor(&tmp)?;
     let edited_text = std::fs::read_to_string(&tmp).with_context(|| format!("reading {}", tmp.display()))?;
@@ -296,14 +295,14 @@ fn edit_doc(id: &str) -> Result<()> {
     let (orig_text, base) = if (200..300).contains(&st) {
         (doc["text"].as_str().unwrap_or("").to_string(), doc["hash"].as_str().map(str::to_string))
     } else if st == 404 && id.starts_with("guide/") {
-        (String::new(), None)
+        // `base: ""` tells the hub this guide must not exist yet (409 on race).
+        (String::new(), Some(String::new()))
     } else {
         return Err(status_err(st, &doc));
     };
 
     let safe_name: String = id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
-    let tmp = temp_edit_path(&safe_name, "md");
-    std::fs::write(&tmp, &orig_text).with_context(|| format!("writing {}", tmp.display()))?;
+    let tmp = create_private_temp(&safe_name, "md", &orig_text)?;
 
     run_editor(&tmp)?;
     let edited = std::fs::read_to_string(&tmp).with_context(|| format!("reading {}", tmp.display()))?;
@@ -364,9 +363,36 @@ fn restore(id: &str) -> Result<()> {
     Ok(())
 }
 
-fn temp_edit_path(stem: &str, ext: &str) -> PathBuf {
+/// Create a brand-new, owner-only (`0o600`) temp file for `$EDITOR`, retrying
+/// on name collisions so drafts never follow symlinks or reuse existing paths.
+fn create_private_temp(stem: &str, ext: &str, contents: &str) -> Result<PathBuf> {
+    create_private_temp_in(&std::env::temp_dir(), stem, ext, contents)
+}
+
+fn create_private_temp_in(dir: &std::path::Path, stem: &str, ext: &str, contents: &str) -> Result<PathBuf> {
+    use std::io::Write;
     let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
-    std::env::temp_dir().join(format!("wh-{stem}-{}-{ms}.{ext}", std::process::id()))
+    let pid = std::process::id();
+    for attempt in 0u32..64 {
+        let name = if attempt == 0 { format!("wh-{stem}-{pid}-{ms}.{ext}") } else { format!("wh-{stem}-{pid}-{ms}-{attempt}.{ext}") };
+        let path = dir.join(name);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&path) {
+            Ok(mut file) => {
+                file.write_all(contents.as_bytes()).with_context(|| format!("writing {}", path.display()))?;
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(anyhow::Error::from(e)).with_context(|| format!("creating {}", path.display())),
+        }
+    }
+    anyhow::bail!("couldn't allocate a temp file in {}", dir.display())
 }
 
 fn run_editor(path: &std::path::Path) -> Result<()> {
@@ -512,5 +538,26 @@ mod tests {
         assert_eq!(expect["review.max_rounds"], json!(4));
         assert_eq!(expect["build.fix_loops"], json!(2));
         assert_eq!(expect["runtime"], json!("rex"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn edit_temp_draft_is_0600_and_never_overwrites_existing() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-edit-mode-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir_all(&dir.0).unwrap();
+
+        let p1 = create_private_temp_in(&dir.0, "settings", "json", "{}\n").unwrap();
+        let mode = std::fs::metadata(&p1).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "edit draft must be 0600, got {:o}", mode);
+        assert_eq!(std::fs::read_to_string(&p1).unwrap(), "{}\n");
+
+        // Creating another in the same millisecond retries and produces a distinct 0600 file.
+        let p2 = create_private_temp_in(&dir.0, "settings", "json", "{\"a\":1}\n").unwrap();
+        assert_ne!(p1, p2);
+        assert_eq!(std::fs::metadata(&p2).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read_to_string(&p1).unwrap(), "{}\n");
+        assert_eq!(std::fs::read_to_string(&p2).unwrap(), "{\"a\":1}\n");
     }
 }

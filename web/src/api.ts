@@ -647,7 +647,7 @@ export type CallView = {
 export type DocketPage = { docket: Docket; entries: EntryView[]; verify: Verify; queued?: { id: number; body: string; at: string }[]; decisions?: Decision[]; evidence?: Evidence; calls?: CallView[] };
 
 /** A refusal from the hub: its sentence, and its status (409: not now, or not on what was said). */
-export type ApiError = Error & { status?: number };
+export type ApiError = Error & { status?: number; body?: unknown };
 
 async function handle<T>(res: Response): Promise<T> {
   const text = await res.text();
@@ -661,6 +661,7 @@ async function handle<T>(res: Response): Promise<T> {
     const msg = typeof body === "object" && body && "error" in body ? String((body as { error: unknown }).error) : text;
     const err: ApiError = new Error(msg || `${res.status}`);
     err.status = res.status;
+    err.body = body;
     throw err;
   }
   return body as T;

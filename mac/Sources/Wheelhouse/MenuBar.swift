@@ -189,6 +189,7 @@ private struct PanelItem: View {
 /// Wheelhouse does on its own (Standing Orders, Agents, Repos, Guides &
 /// Briefs), kept by the hub. Each tab sizes the window for itself.
 struct SettingsView: View {
+    @Environment(Store.self) private var store
     @State private var model = SettingsModel()
     @AppStorage("settingsTab") private var tab = "general"
 
@@ -203,10 +204,14 @@ struct SettingsView: View {
             HubSettings().tabItem { Label("Hub", systemImage: "bolt.horizontal.circle") }.tag("hub")
         }
         .environment(model)
+        .onChange(of: store.settingsChanges) { _, _ in
+            Task { await model.handleEvent(store.lastSettingsEvent) }
+        }
         .onReceive(NotificationCenter.default.publisher(for: .snapshotPatch)) { n in
             // Snapshots: a change the hub refuses, to show where its words go.
             guard let (key, patch) = n.object as? (String, [String: Any]) else {
                 model.errors = [:]
+                model.conflicts = [:]
                 return
             }
             Task { await model.change(key, patch) }

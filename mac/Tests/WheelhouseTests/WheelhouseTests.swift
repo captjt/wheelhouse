@@ -411,3 +411,103 @@ private func docket(_ json: String) throws -> Docket { Docket(j: try JSON.parse(
     #expect(fenceFor("let x = 1") == "```")
     #expect(fenceFor("a ```` b") == "`````")
 }
+
+// ---- live settings (SettingsModel.swift, Store.swift) ----
+
+@Test func settingsEventReachesSettingsOnly() {
+    #expect(Store.reach(JSON(any: ["type": "settings", "changed": ["build.max_tasks"]])) == .settings)
+}
+
+@Test func liveSettingsUpdatesUneditedFieldAndFlagsEditedField() {
+    let keys = ["build.repos.acme/api.notes"]
+    let changed: Set<String> = ["build.repos.acme/api.notes"]
+
+    // Not editing (draft == nil): no conflict, so the field updates in place.
+    #expect(SettingsLive.fieldConflictOnLiveUpdate(keys: keys, changed: changed, draft: nil, serverValue: "Run cargo test.") == nil)
+
+    // Editing a different value: keep the draft and show the conflict notice.
+    let conflict = SettingsLive.fieldConflictOnLiveUpdate(keys: keys, changed: changed, draft: "My draft", serverValue: "Run cargo test.")
+    #expect(conflict == SettingsLive.FieldConflict(key: "build.repos.acme/api.notes", now: .string("Run cargo test."), label: "Changed elsewhere to \"Run cargo test.\""))
+
+    // Draft already matches the new server value: no conflict.
+    #expect(SettingsLive.fieldConflictOnLiveUpdate(keys: keys, changed: changed, draft: "Run cargo test.", serverValue: "Run cargo test.") == nil)
+}
+
+@Test func settingsConflictFrom409AndExpectExtraction() {
+    let err = HubError(
+        message: "conflict",
+        status: 409,
+        body: JSON(any: ["error": "conflict", "conflicts": [["key": "build.max_tasks", "expected": 2, "now": 5]]]),
+    )
+    #expect(SettingsLive.conflictFrom409(err) == SettingsLive.FieldConflict(key: "build.max_tasks", now: .number(5), label: "Changed elsewhere to 5"))
+    #expect(SettingsLive.conflictFrom409(HubError(message: "bad", status: 400)) == nil)
+
+    let schema = JSON(any: [
+        "version": 3,
+        "settings": [
+            ["key": "build.max_tasks", "value": 2],
+            ["key": "build.gates", "value": ["plan": "ask", "merge": "auto"]],
+        ],
+    ])
+    let exp1 = SettingsLive.extractExpect(schema: schema, patch: ["build": ["max_tasks": 4]])
+    #expect((exp1["build.max_tasks"] as? Double) == 2 || (exp1["build.max_tasks"] as? Int) == 2)
+    let exp2 = SettingsLive.extractExpect(schema: schema, patch: ["build": ["gates": ["plan": "auto"]]])
+    #expect(exp2["build.gates.plan"] as? String == "ask")
+}
+
+@Test func settingsDocChangedOnDiskAnd409Conflict() {
+    let changed: Set<String> = ["doc:guide/plan-format.md", "runtime"]
+    #expect(SettingsLive.docChanged(docId: "guide/plan-format.md", in: changed))
+    #expect(!SettingsLive.docChanged(docId: "guide/other.md", in: changed))
+
+    let err = HubError(
+        message: "conflict",
+        status: 409,
+        body: JSON(any: ["error": "conflict", "id": "guide/plan-format.md", "hash": "h123", "text": "# On disk\n"]),
+    )
+    #expect(SettingsLive.docConflictFrom409(err) == .conflict(hash: "h123", text: "# On disk\n"))
+    #expect(SettingsLive.docConflictFrom409(HubError(message: "bad", status: 422)) == nil)
+}
+
+@Test func settingsBrokenBannerNamesFileWithLineAndColumn() {
+    let jsonBroken = SettingsLive.brokenInfo(from: JSON(any: [
+        "file": "settings.json",
+        "line": 4,
+        "column": 3,
+        "error": "expected `,` or `}`",
+    ]))
+    #expect(jsonBroken == SettingsLive.BrokenInfo(
+        file: "settings.json",
+        heading: "settings.json couldn't load (line 4, column 3)",
+        detail: "expected `,` or `}`",
+        canHistory: true,
+    ))
+
+    let luaBroken = SettingsLive.brokenInfo(from: JSON(any: [
+        "file": "review.lua",
+        "line": 0,
+        "column": 0,
+        "error": "syntax error near 'end'",
+    ]))
+    #expect(luaBroken == SettingsLive.BrokenInfo(
+        file: "review.lua",
+        heading: "review.lua couldn't load",
+        detail: "syntax error near 'end'",
+        canHistory: false,
+    ))
+
+    let buildBroken = SettingsLive.brokenInfo(from: JSON(any: [
+        "file": "build.lua",
+        "line": 9,
+        "column": 0,
+        "error": "unexpected symbol",
+    ]))
+    #expect(buildBroken == SettingsLive.BrokenInfo(
+        file: "build.lua",
+        heading: "build.lua couldn't load (line 9)",
+        detail: "unexpected symbol",
+        canHistory: false,
+    ))
+
+    #expect(SettingsLive.brokenInfo(from: .null) == nil)
+}

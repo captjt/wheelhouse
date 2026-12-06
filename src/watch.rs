@@ -411,7 +411,7 @@ mod tests {
 
     #[test]
     fn watcher_detects_hand_edits_docs_lua_and_stays_quiet_after_api_save() {
-        let _lock = crate::settings::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = crate::settings::ENV_LOCK.blocking_lock();
         let (_dir, shared, _env) = setup("basic");
         init(&shared);
         let mut rx = shared.lock().events.subscribe();
@@ -460,7 +460,7 @@ mod tests {
 
     #[test]
     fn watcher_waits_one_poll_on_broken_json_then_emits_once_and_recovers() {
-        let _lock = crate::settings::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = crate::settings::ENV_LOCK.blocking_lock();
         let (_dir, shared, _env) = setup("broken");
         crate::settings::apply_change(&shared, &json!({ "review": { "max_rounds": 4 } })).unwrap();
         init(&shared);
@@ -506,7 +506,7 @@ mod tests {
     #[test]
     fn watcher_reports_unreadable_settings_json_once_and_recovers() {
         use std::os::unix::fs::PermissionsExt;
-        let _lock = crate::settings::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = crate::settings::ENV_LOCK.blocking_lock();
         let (_dir, shared, _env) = setup("unreadable");
         crate::settings::apply_change(&shared, &json!({ "review": { "max_rounds": 4 } })).unwrap();
         init(&shared);
@@ -554,7 +554,7 @@ mod tests {
 
     #[test]
     fn watcher_reports_broken_review_lua_keeps_cache_and_recovers() {
-        let _lock = crate::settings::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = crate::settings::ENV_LOCK.blocking_lock();
         let (_dir, shared, _env) = setup("broken-lua");
         init(&shared);
         // Prime cached Review config.

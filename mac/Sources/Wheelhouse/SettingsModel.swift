@@ -145,15 +145,144 @@ struct SettingsDoc: Hashable, Identifiable {
     var origin: String { !builtin ? "Yours" : overridden ? "Edited" : "Built in" }
 }
 
+/// Pure live-settings helpers (conflict notices, doc changed-on-disk notices,
+/// broken-file banner, and `expect` extraction) so Swift tests cover them
+/// without a window or hub.
+enum SettingsLive {
+    struct BrokenInfo: Equatable {
+        let file: String
+        let heading: String
+        let detail: String
+        let canHistory: Bool
+    }
+
+    struct FieldConflict: Equatable {
+        let key: String
+        let now: JSON
+        let label: String
+    }
+
+    enum DocNotice: Equatable {
+        case event
+        case conflict(hash: String, text: String)
+    }
+
+    static func formatValue(_ v: JSON) -> String {
+        switch v {
+        case .null: return "default"
+        case let .string(s):
+            let one = s.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines)
+            if one.isEmpty { return "(empty)" }
+            return one.count > 48 ? "\"\(one.prefix(47))…\"" : "\"\(one)\""
+        case let .bool(b): return b ? "true" : "false"
+        case let .number(n): return n == n.rounded() && abs(n) < 1e15 ? String(Int(n)) : String(n)
+        default:
+            if let data = try? JSONSerialization.data(withJSONObject: v.any), let s = String(data: data, encoding: .utf8) {
+                return s.count > 48 ? "\(s.prefix(47))…" : s
+            }
+            return "…"
+        }
+    }
+
+    static func brokenInfo(from broken: JSON?) -> BrokenInfo? {
+        guard let broken, broken.exists, let err = broken["error"].text else { return nil }
+        let file = broken["file"].text ?? "settings.json"
+        let line = broken["line"].int ?? 0
+        let col = broken["column"].int ?? 0
+        let loc = line > 0 ? (col > 0 ? " (line \(line), column \(col))" : " (line \(line))") : ""
+        return BrokenInfo(file: file, heading: "\(file) couldn't load\(loc)", detail: err, canHistory: file == "settings.json")
+    }
+
+    static func schemaValue(in schema: JSON?, key: String) -> JSON? {
+        guard let items = schema?["settings"].array else { return nil }
+        if let hit = items.first(where: { $0["key"].str == key && $0.object?["value"] != nil }) {
+            return hit["value"]
+        }
+        if key.hasPrefix("build.gates.") {
+            let gate = String(key.dropFirst("build.gates.".count))
+            if let gates = items.first(where: { $0["key"].str == "build.gates" })?["value"], let g = gates.object?[gate] {
+                return g
+            }
+        }
+        return nil
+    }
+
+    static func extractExpect(schema: JSON?, patch: [String: Any], override: [String: Any]? = nil) -> [String: Any] {
+        var out: [String: Any] = [:]
+        if let schema {
+            let known = Set(schema["settings"].array.compactMap { $0.object?["value"] != nil ? $0["key"].str : nil })
+            func walk(_ obj: [String: Any], _ at: [String]) {
+                for (k, v) in obj {
+                    if at.isEmpty, k == "expect" { continue }
+                    let next = at + [k]
+                    let key = next.joined(separator: ".")
+                    if next.count == 2, next[0] == "build", next[1] == "gates", let gates = v as? [String: Any] {
+                        for gk in gates.keys {
+                            let gkey = "build.gates.\(gk)"
+                            if let cur = schemaValue(in: schema, key: gkey) { out[gkey] = cur.any }
+                        }
+                        continue
+                    }
+                    if known.contains(key) {
+                        out[key] = (schemaValue(in: schema, key: key) ?? .null).any
+                        continue
+                    }
+                    if let sub = v as? [String: Any], !sub.isEmpty {
+                        walk(sub, next)
+                    } else if let cur = schemaValue(in: schema, key: key) {
+                        out[key] = cur.any
+                    }
+                }
+            }
+            walk(patch, [])
+        }
+        if let override {
+            for (k, v) in override { out[k] = v }
+        }
+        return out
+    }
+
+    static func conflictFrom409(_ error: HubError) -> FieldConflict? {
+        guard error.status == 409, let first = error.body["conflicts"].array.first, let key = first["key"].str else { return nil }
+        let now = first["now"]
+        return FieldConflict(key: key, now: now, label: "Changed elsewhere to \(formatValue(now))")
+    }
+
+    /// When a live `settings` event arrives: if the user is not editing
+    /// (`draft == nil`), return nil so the field updates in place; if editing
+    /// and the server value differs, return a conflict notice keeping the draft.
+    static func fieldConflictOnLiveUpdate(keys: [String], changed: Set<String>, draft: String?, serverValue: String) -> FieldConflict? {
+        guard let draft else { return nil }
+        guard let hit = keys.first(where: { changed.contains($0) }) else { return nil }
+        guard draft != serverValue else { return nil }
+        return FieldConflict(key: hit, now: .string(serverValue), label: "Changed elsewhere to \(formatValue(.string(serverValue)))")
+    }
+
+    static func docChanged(docId: String, in changed: Set<String>) -> Bool {
+        changed.contains("doc:\(docId)")
+    }
+
+    static func docConflictFrom409(_ error: HubError) -> DocNotice? {
+        guard error.status == 409, let hash = error.body["hash"].str, let text = error.body["text"].str else { return nil }
+        return .conflict(hash: hash, text: text)
+    }
+}
+
 /// Settings' state: the hub's view of it, and what each change said.
 @Observable @MainActor
 final class SettingsModel {
     private(set) var view: JSON?
+    private(set) var schema: JSON?
     private(set) var loadError: String?
     /// A change's error, by what caused it: shown beside that control.
     var errors: [String: String] = [:]
+    /// Per-control compare-and-set conflict notices ("Changed elsewhere to X: Keep mine / Use theirs").
+    var conflicts: [String: (conflict: SettingsLive.FieldConflict, retryPatch: [String: Any]?)] = [:]
     /// What a change did that's worth a word, by key.
     var notes: [String: String] = [:]
+    /// Keys from the most recent live `settings` event, with a monotonic sequence counter.
+    private(set) var lastChanged: Set<String> = []
+    private(set) var lastEventSeq = 0
     private(set) var busy: Set<String> = []
     private let hub: HubClient
 
@@ -167,6 +296,20 @@ final class SettingsModel {
     var orders: [JSON] { view?["orders"].array ?? [] }
     var docs: [SettingsDoc] { (view?["docs"].array ?? []).map(SettingsDoc.init) }
     func doc(_ id: String?) -> SettingsDoc? { docs.first { $0.id == id } }
+
+    var broken: SettingsLive.BrokenInfo? {
+        if let info = SettingsLive.brokenInfo(from: schema?["broken"]) { return info }
+        if let e = view?["set_error"].text {
+            return SettingsLive.brokenInfo(from: .object(["file": .string("settings.json"), "error": .string(e)]))
+        }
+        if let e = view?["review"]["error"].text {
+            return SettingsLive.brokenInfo(from: .object(["file": .string("review.lua"), "error": .string(e)]))
+        }
+        if let e = view?["build"]["error"].text {
+            return SettingsLive.brokenInfo(from: .object(["file": .string("build.lua"), "error": .string(e)]))
+        }
+        return nil
+    }
 
     /// build.lua or review.lua, by name.
     func lua(_ part: String) -> String {
@@ -182,28 +325,66 @@ final class SettingsModel {
 
     func load() async {
         do {
-            view = try await hub.get("/api/settings")
+            async let v = hub.get("/api/settings")
+            async let s = try? hub.get("/api/settings/schema")
+            view = try await v
+            schema = await s
             loadError = nil
         } catch {
             loadError = Store.words(error)
         }
     }
 
-    /// Change settings; on refusal, keep the hub's sentence by `key`.
+    /// React to a live `settings` event from the hub: refetch schema and view,
+    /// then publish the changed keys so open editors can notify or update in place.
+    func handleEvent(_ ev: SettingsEvent?) async {
+        await load()
+        lastChanged = ev?.changed ?? []
+        lastEventSeq += 1
+    }
+
+    /// Change settings with compare-and-set `expect`; on 409 conflict, record a
+    /// `ConflictNotice` instead of a generic error.
     @discardableResult
-    func change(_ key: String, _ patch: [String: Any]) async -> Bool {
+    func change(_ key: String, _ patch: [String: Any], expectOverride: [String: Any]? = nil) async -> Bool {
         busy.insert(key)
         defer { busy.remove(key) }
+        var body = patch
+        let expect = SettingsLive.extractExpect(schema: schema, patch: patch, override: expectOverride)
+        if !expect.isEmpty { body["expect"] = expect }
         do {
-            let r = try await hub.post("/api/settings", patch)
-            if r["orders"].exists { view = r } else { await load() }
+            let r = try await hub.post("/api/settings", body)
+            if r["orders"].exists { view = r }
+            schema = try? await hub.get("/api/settings/schema")
             errors[key] = nil
+            conflicts[key] = nil
             Store.shared.reload()
             return true
+        } catch let e as HubError {
+            if let c = SettingsLive.conflictFrom409(e) {
+                errors[key] = nil
+                conflicts[key] = (c, patch)
+                await load()
+            } else {
+                errors[key] = Store.words(e)
+            }
+            return false
         } catch {
             errors[key] = Store.words(error)
             return false
         }
+    }
+
+    func keepMine(_ key: String) async {
+        guard let item = conflicts[key], let patch = item.retryPatch else {
+            conflicts[key] = nil
+            return
+        }
+        await change(key, patch, expectOverride: [item.conflict.key: item.conflict.now.any])
+    }
+
+    func useTheirs(_ key: String) {
+        conflicts[key] = nil
     }
 
     /// Review's and Build's own switches (posting, pausing), as before.
@@ -228,8 +409,10 @@ final class SettingsModel {
         try await hub.get("/api/settings/doc?id=\(id.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? id)")
     }
 
-    func save(_ id: String, _ text: String) async throws -> JSON {
-        let r = try await hub.post("/api/settings/doc", ["id": id, "text": text])
+    func save(_ id: String, _ text: String, base: String? = nil) async throws -> JSON {
+        var body: [String: Any] = ["id": id, "text": text]
+        if let base { body["base"] = base }
+        let r = try await hub.post("/api/settings/doc", body)
         await load()
         return r
     }
@@ -237,6 +420,25 @@ final class SettingsModel {
     func reset(_ id: String) async throws -> JSON {
         let r = try await hub.post("/api/settings/doc/reset", ["id": id])
         await load()
+        return r
+    }
+
+    // ---- history ----
+
+    func history(file: String?) async throws -> [JSON] {
+        let q = file.map { "?file=\($0.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? $0)" } ?? ""
+        return try await hub.get("/api/settings/history\(q)").array
+    }
+
+    func historyText(id: String) async throws -> String {
+        let enc = id.split(separator: "/").map { String($0).addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? String($0) }.joined(separator: "/")
+        return try await hub.text("/api/settings/history/\(enc)")
+    }
+
+    func restoreHistory(id: String) async throws -> JSON {
+        let r = try await hub.post("/api/settings/history/restore", ["id": id])
+        await load()
+        Store.shared.reload()
         return r
     }
 }

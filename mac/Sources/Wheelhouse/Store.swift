@@ -64,6 +64,14 @@ final class Tick {
     var n = 0
 }
 
+/// One `settings` event from the hub's event stream.
+struct SettingsEvent: Equatable {
+    let seq: Int
+    let version: Int
+    let changed: Set<String>
+    let broken: JSON?
+}
+
 /// The app's one view of the hub: its state, kept live, and what you do to it.
 @Observable @MainActor
 final class Store {
@@ -110,6 +118,9 @@ final class Store {
     /// Bumps when memory may have changed: a `memory` event, a refresh, or
     /// following the hub again. Memory views reload on it.
     private(set) var memoryChanges = 0
+    /// Bumps when settings changed on disk, in the CLI, or in another app.
+    private(set) var settingsChanges = 0
+    private(set) var lastSettingsEvent: SettingsEvent?
     private(set) var toasts: [Toast] = []
     /// Starting the hub (`wh up`) from the app.
     private(set) var startingHub = false
@@ -215,6 +226,8 @@ final class Store {
         case dockets(Set<String>)
         /// Memory, and what /api/state has.
         case memory
+        /// Settings changed: reload open Settings windows and /api/state.
+        case settings
         /// Anything: every open page, and memory.
         case everything
     }
@@ -239,6 +252,8 @@ final class Store {
             return .dockets([])
         case "memory":
             return .memory
+        case "settings":
+            return .settings
         default:
             // Connected again ("open", the hub's hello), a team's change, or
             // one we can't read: anything may have changed meanwhile.
@@ -261,10 +276,20 @@ final class Store {
         case let .dockets(ids):
             named.formUnion(ids)
         case .memory: memoryChanges += 1
+        case .settings:
+            settingsChanges += 1
+            lastSettingsEvent = SettingsEvent(
+                seq: settingsChanges,
+                version: ev["version"].int ?? 0,
+                changed: Set(ev["changed"].strings),
+                broken: ev["broken"].exists ? ev["broken"] : nil
+            )
         case .everything:
             everyone = true
             epoch += 1
             memoryChanges += 1
+            settingsChanges += 1
+            lastSettingsEvent = SettingsEvent(seq: settingsChanges, version: 0, changed: [], broken: nil)
         }
     }
 

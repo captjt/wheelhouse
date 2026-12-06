@@ -1,0 +1,164 @@
+// Live settings helpers (src/settings/api.ts and src/follow.ts):
+// settings events, unedited live updates, field conflict notices (live event
+// and 409), guide/brief changed-on-disk notices, and the broken-file banner.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import type { ApiError } from "../src/api.ts";
+import { addEvent, emptyChange, merge } from "../src/follow.ts";
+import {
+  brokenBanner,
+  conflictFrom409,
+  docChangedInEvent,
+  docConflictFrom409,
+  extractExpect,
+  fieldConflictOnLiveUpdate,
+  formatConflictValue,
+  type SettingsSchema,
+} from "../src/settings/api.ts";
+
+function apiError(status: number, message: string, body?: unknown): ApiError {
+  return Object.assign(new Error(message), { status, body }) as ApiError;
+}
+
+const sampleSchema: SettingsSchema = {
+  version: 7,
+  broken: null,
+  settings: [
+    { key: "runtime", value: "herdr", source: "settings", type: { kind: "choice" }, default: "herdr", access: "edit", restart: false, section: "Agents", label: "Runtime", help: "" },
+    { key: "build.max_tasks", value: 2, source: "default", type: { kind: "int" }, default: 2, access: "edit", restart: false, section: "Agents", label: "Builds at once", help: "" },
+    { key: "build.gates", value: { plan: "ask", merge: "auto" }, source: "settings", type: { kind: "gates" }, default: {}, access: "edit", restart: false, section: "Standing Orders", label: "Gates", help: "" },
+    { key: "build.repos.acme/api.notes", value: "Run cargo test.", source: "settings", type: { kind: "string" }, default: "", access: "edit", restart: false, section: "Repos", label: "Notes", help: "" },
+  ],
+};
+
+test("follow collects changed keys from settings events and merges bursts", () => {
+  const a = emptyChange();
+  addEvent(a, JSON.stringify({ type: "settings", changed: ["build.max_tasks", "doc:guide/pr.md"], version: 2 }), 10);
+  assert.ok(a.types.has("settings"));
+  assert.ok(a.settingsChanged.has("build.max_tasks"));
+  assert.ok(a.settingsChanged.has("doc:guide/pr.md"));
+  assert.equal(a.anyDocket, false);
+
+  const b = emptyChange();
+  addEvent(b, JSON.stringify({ type: "settings", changed: ["runtime"], version: 3 }), 20);
+  const m = merge(emptyChange(), a);
+  merge(m, b);
+  assert.ok(m.settingsChanged.has("build.max_tasks"));
+  assert.ok(m.settingsChanged.has("doc:guide/pr.md"));
+  assert.ok(m.settingsChanged.has("runtime"));
+});
+
+test("live update on an unedited field produces no conflict so it updates in place", () => {
+  const c = fieldConflictOnLiveUpdate(
+    ["build.repos.acme/api.notes"],
+    new Set(["build.repos.acme/api.notes"]),
+    null,
+    "Run cargo test before every push.",
+  );
+  assert.equal(c, null);
+});
+
+test("live update on a field being edited keeps the draft and shows a conflict notice", () => {
+  const c = fieldConflictOnLiveUpdate(
+    ["build.repos.acme/api.notes"],
+    new Set(["build.repos.acme/api.notes"]),
+    "My unsaved edit",
+    "Run cargo test before every push.",
+  );
+  assert.ok(c);
+  assert.equal(c.key, "build.repos.acme/api.notes");
+  assert.equal(c.now, "Run cargo test before every push.");
+  assert.equal(c.label, 'Changed elsewhere to "Run cargo test before every push."');
+
+  // Matching the server value clears the conflict.
+  assert.equal(
+    fieldConflictOnLiveUpdate(
+      ["build.repos.acme/api.notes"],
+      new Set(["build.repos.acme/api.notes"]),
+      "Run cargo test before every push.",
+      "Run cargo test before every push.",
+    ),
+    null,
+  );
+});
+
+test("409 compare-and-set response turns into a field conflict notice", () => {
+  const err = apiError(409, "conflict", {
+    error: "conflict",
+    conflicts: [{ key: "build.max_tasks", expected: 2, now: 4 }],
+  });
+  const c = conflictFrom409(err);
+  assert.ok(c);
+  assert.equal(c.key, "build.max_tasks");
+  assert.equal(c.now, 4);
+  assert.equal(c.label, "Changed elsewhere to 4");
+
+  assert.equal(conflictFrom409(apiError(400, "bad value", { error: "bad" })), null);
+});
+
+test("extractExpect reads current values from the schema for every patched key", () => {
+  assert.deepEqual(extractExpect(sampleSchema, { build: { max_tasks: 5 } }), { "build.max_tasks": 2 });
+  assert.deepEqual(extractExpect(sampleSchema, { build: { gates: { plan: "auto" } } }), { "build.gates.plan": "ask" });
+  assert.deepEqual(extractExpect(sampleSchema, { runtime: "rex" }, { runtime: "herdr" }), { runtime: "herdr" });
+  assert.equal(formatConflictValue(null), "default");
+  assert.equal(formatConflictValue(""), "(empty)");
+});
+
+test("doc changed-on-disk detection and 409 doc conflict notice", () => {
+  const changed = new Set(["doc:guide/plan-format.md", "build.max_tasks"]);
+  assert.equal(docChangedInEvent("guide/plan-format.md", changed), true);
+  assert.equal(docChangedInEvent("guide/other.md", changed), false);
+
+  const err = apiError(409, "conflict", {
+    error: "conflict",
+    id: "guide/plan-format.md",
+    hash: "abc123",
+    text: "# Updated on disk\n",
+  });
+  const notice = docConflictFrom409(err);
+  assert.deepEqual(notice, { kind: "conflict", hash: "abc123", text: "# Updated on disk\n" });
+  assert.equal(docConflictFrom409(apiError(422, "invalid", { error: "bad" })), null);
+});
+
+test("broken banner names the file with line and column when known", () => {
+  const jsonBroken = brokenBanner({
+    file: "settings.json",
+    line: 4,
+    column: 3,
+    error: "expected `,` or `}`",
+  });
+  assert.deepEqual(jsonBroken, {
+    file: "settings.json",
+    heading: "settings.json couldn't load (line 4, column 3)",
+    detail: "expected `,` or `}`",
+    canHistory: true,
+  });
+
+  const luaBroken = brokenBanner({
+    file: "review.lua",
+    line: 0,
+    column: 0,
+    error: "syntax error near 'end'",
+  });
+  assert.deepEqual(luaBroken, {
+    file: "review.lua",
+    heading: "review.lua couldn't load",
+    detail: "syntax error near 'end'",
+    canHistory: false,
+  });
+
+  const buildBroken = brokenBanner({
+    file: "build.lua",
+    line: 12,
+    column: 0,
+    error: "unexpected symbol",
+  });
+  assert.deepEqual(buildBroken, {
+    file: "build.lua",
+    heading: "build.lua couldn't load (line 12)",
+    detail: "unexpected symbol",
+    canHistory: false,
+  });
+
+  assert.equal(brokenBanner(null), null);
+});

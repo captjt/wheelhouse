@@ -75,7 +75,7 @@ mod tests {
 
     #[test]
     fn brief_follows_wh_config() {
-        let _lock = crate::settings::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = crate::settings::ENV_LOCK.blocking_lock();
         let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-briefs-cfg-{}", std::process::id())));
         let _ = std::fs::remove_dir_all(&dir.0);
         let override_dir = dir.0.join("briefs/review");

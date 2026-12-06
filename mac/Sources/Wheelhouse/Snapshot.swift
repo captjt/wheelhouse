@@ -29,6 +29,8 @@ enum Snapshot {
         var target = Target.main
         /// The Settings tab, for a settings shot.
         var tab: String?
+        /// Only captured when explicitly named in `--only`.
+        var optIn = false
         var setup: (Nav) -> Void = { _ in }
     }
 
@@ -173,6 +175,39 @@ enum Snapshot {
                 NotificationCenter.default.post(name: .snapshotPatch, object: ("build.builder", SettingsPatch.make("build", ["builder"], ["agent": "gpt"])))
             }
         },
+        // Live settings checkpoint shots (opt-in via --only).
+        Shot(name: "settings-conflict", place: .inbox, target: .settings, tab: "repos", optIn: true) { _ in
+            UserDefaults.standard.set("acme/api", forKey: "settingsRepo")
+            Task {
+                let target = "Run cargo test before you push."
+                try? await Task.sleep(for: .milliseconds(400))
+                if let cur = try? await Store.shared.hub.get("/api/settings"),
+                   cur["build"]["config"]["repos"]["acme/api"]["notes"].str == target
+                {
+                    _ = try? await Store.shared.hub.post("/api/settings", SettingsPatch.make("build", ["repos", "acme/api", "notes"], "Run cargo test."))
+                    try? await Task.sleep(for: .milliseconds(350))
+                }
+                NotificationCenter.default.post(name: .snapshotRepoDraft, object: "Run just check before committing and keep migrations reversible.")
+                try? await Task.sleep(for: .milliseconds(250))
+                _ = try? await Store.shared.hub.post("/api/settings", SettingsPatch.make("build", ["repos", "acme/api", "notes"], target))
+            }
+        },
+        Shot(name: "settings-doc-changed", place: .inbox, target: .settings, tab: "guides", optIn: true) { _ in
+            UserDefaults.standard.set("guide/plan-format.md", forKey: "settingsGuide")
+            Task {
+                try? await Task.sleep(for: .milliseconds(500))
+                NotificationCenter.default.post(name: .snapshotGuideDraft, object: "\n- Keep rollback steps explicit.\n")
+                try? await Task.sleep(for: .milliseconds(250))
+                if let cur = try? await Store.shared.hub.get("/api/settings/doc?id=guide/plan-format.md"),
+                   let text = cur["text"].str
+                {
+                    let marker = "\n<!-- updated elsewhere -->\n"
+                    let next = text.hasSuffix(marker) ? String(text.dropLast(marker.count)) : text + marker
+                    _ = try? await Store.shared.hub.post("/api/settings/doc", ["id": "guide/plan-format.md", "text": next])
+                }
+            }
+        },
+        Shot(name: "settings-broken", place: .inbox, target: .settings, tab: "orders", optIn: true),
     ]
 
     /// Scroll the docket to a section, once it's there.
@@ -267,7 +302,7 @@ enum Snapshot {
             try? await Task.sleep(for: .seconds(1))
             for theme in ["light", "dark"] {
                 Appearance.apply(theme)
-                for shot in shots where only?.contains(shot.name) ?? true {
+                for shot in shots where only.map({ $0.contains(shot.name) }) ?? !shot.optIn {
                     let nav = Nav.main
                     reset(nav)
                     UserDefaults.standard.set(shot.name == "board" ? "board" : "list", forKey: "layout:\(shot.place)")
@@ -286,7 +321,7 @@ enum Snapshot {
                     if shot.target == .fixture { fixtureWindow = await fixture() }
                     if shot.target == .markup || shot.target == .compare { fixtureWindow = await imagesFixture(shot.target) }
                     shot.setup(nav)
-                    try? await Task.sleep(for: .seconds(1.8))
+                    try? await Task.sleep(for: .seconds(shot.optIn ? 2.4 : 1.8))
                     guard let main = mainWindow else {
                         print("no main window among \(NSApp.windows.map { "\($0.identifier?.rawValue ?? "-") \($0.title)" })")
                         continue
@@ -350,6 +385,8 @@ enum Snapshot {
         NotificationCenter.default.post(name: .snapshotOutput, object: nil)
         NotificationCenter.default.post(name: .snapshotCheck, object: nil)
         NotificationCenter.default.post(name: .snapshotGuide, object: "")
+        NotificationCenter.default.post(name: .snapshotGuideDraft, object: nil)
+        NotificationCenter.default.post(name: .snapshotRepoDraft, object: nil)
         NotificationCenter.default.post(name: .snapshotPatch, object: nil)
         NotificationCenter.default.post(name: .snapshotSounds, object: nil)
     }

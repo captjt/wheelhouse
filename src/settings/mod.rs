@@ -924,7 +924,11 @@ pub fn save_doc_checked(id: &str, text: &str, base: Option<&str>) -> Result<Doc,
     if let Some(want) = base {
         let now_text = d.text();
         let now_hash = sha256_hex(&now_text);
-        if now_hash != want {
+        if want.is_empty() {
+            if d.path.exists() || d.builtin.is_some() {
+                return Err(SettingsError::DocConflict { error: format!("{} already exists", d.title), hash: now_hash, text: now_text });
+            }
+        } else if now_hash != want {
             return Err(SettingsError::DocConflict { error: format!("{} changed on disk since you opened it", d.title), hash: now_hash, text: now_text });
         }
     }
@@ -1434,7 +1438,7 @@ pub fn view(
 }
 
 #[cfg(test)]
-pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[cfg(test)]
 mod tests {
@@ -1561,7 +1565,7 @@ mod tests {
 
     #[test]
     fn broken_settings_json_is_never_overwritten_and_schema_reports_line_column() {
-        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = ENV_LOCK.blocking_lock();
         let (_dir, shared, _env) = test_env("parse-guard");
         let broken_text = "{\n  \"review\": {\n    \"max_rounds\": 4\n  }\n  \"build\": {}\n}\n";
         std::fs::write(path(), broken_text).unwrap();
@@ -1587,7 +1591,7 @@ mod tests {
 
     #[test]
     fn compare_and_set_allows_distinct_keys_and_rejects_conflicting_key() {
-        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = ENV_LOCK.blocking_lock();
         let (_dir, shared, _env) = test_env("cas");
 
         // Initial effective values: review.max_rounds = 3 (lua), build.fix_loops = 2 (default).
@@ -1617,7 +1621,7 @@ mod tests {
 
     #[test]
     fn doc_save_enforces_base_sha256_and_returns_current_on_conflict() {
-        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = ENV_LOCK.blocking_lock();
         let (_dir, _shared, _env) = test_env("doc-cas");
 
         let d0 = doc("guide/pr-style.md").unwrap();
@@ -1636,11 +1640,23 @@ mod tests {
             }
             other => panic!("expected DocConflict 409, got {other:?}"),
         }
+
+        // Creating a brand-new guide with `base: ""` succeeds once, then 409s with the existing text.
+        let g1 = save_doc_checked("guide/new-rules.md", "# New rules\n", Some("")).unwrap();
+        let gh = g1.hash();
+        let err = save_doc_checked("guide/new-rules.md", "# Racing rules\n", Some("")).unwrap_err();
+        match err {
+            SettingsError::DocConflict { hash, text, .. } => {
+                assert_eq!(hash, gh);
+                assert_eq!(text, "# New rules\n");
+            }
+            other => panic!("expected DocConflict 409 on duplicate create, got {other:?}"),
+        }
     }
 
     #[test]
     fn history_lists_reads_restores_and_refuses_traversal() {
-        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = ENV_LOCK.blocking_lock();
         let (_dir, shared, _env) = test_env("history");
 
         // First save creates settings.json; second save backs up the first in .history/.
@@ -1675,7 +1691,7 @@ mod tests {
 
     #[test]
     fn meta_toggles_work_through_settings_and_direct_helper_equally() {
-        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = ENV_LOCK.blocking_lock();
         let (_dir, shared, _env) = test_env("meta");
 
         // Pause via POST /api/settings path.
@@ -1700,7 +1716,7 @@ mod tests {
 
     #[test]
     fn schema_expands_patterns_and_reports_sources() {
-        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = ENV_LOCK.blocking_lock();
         let (_dir, shared, _env) = test_env("schema");
 
         apply_change(&shared, &json!({ "review": { "max_rounds": 4 } })).unwrap();

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { orderRuntimes, post } from "./api";
+import { orderRuntimes, post, type ApiError } from "./api";
 import {
   AGENTS,
   PLAN_MODES,
@@ -30,9 +30,25 @@ import {
 import { diffCounts, foldDiff, lineDiff } from "./diff";
 import { MarkdownEditor, markdownKeys, type EditorHandle } from "./Editor";
 import { IconBuild, IconFile, IconPR, IconPause, IconPlay, IconPlus, IconSettings, IconShield } from "./icons";
-import { useData, useHub } from "./live";
+import { useChanges, useData, useHub } from "./live";
 import type { Change } from "./follow";
 import { LargeTitle } from "./mobile";
+import {
+  brokenBanner,
+  conflictFrom409,
+  docChangedInEvent,
+  docConflictFrom409,
+  extractExpect,
+  fetchHistory,
+  fieldConflictOnLiveUpdate,
+  readHistory,
+  restoreHistory,
+  type DocNotice,
+  type FieldConflict,
+  type HistoryEntry,
+  type SettingsSchema,
+} from "./settings/api";
+import "./settings/settings.css";
 import { InlineMd, Kbd, Modal, useToast } from "./ui";
 
 /**
@@ -53,30 +69,50 @@ const SECTIONS: [string, string][] = [
   ["files", "Where these live"],
 ];
 
-/** What each part of Settings needs: the view, and how to change it. */
+/** What each part of Settings needs: the view, schema, live events, and how to change it. */
 type Ctl = {
   s: Settings;
-  /** Send a patch; `where` names what it's for, so a refusal shows beside it. Resolves to the new view, or null. */
-  change: (where: string, patch: Record<string, unknown>, done?: string | ((s: Settings) => string)) => Promise<Settings | null>;
+  schema: SettingsSchema | null;
+  /** Send a patch with compare-and-set `expect`; `where` names what it's for. Resolves to the new view, or null. */
+  change: (
+    where: string,
+    patch: Record<string, unknown>,
+    done?: string | ((s: Settings) => string),
+    expectOverride?: Record<string, unknown>,
+  ) => Promise<Settings | null>;
   /** POST elsewhere (pauses, Review's post mode), with the same inline errors. */
   act: (where: string, url: string, body: unknown, done: string) => Promise<boolean>;
   errs: Record<string, string>;
+  conflicts: Record<string, FieldConflict>;
+  clearConflict: (where: string) => void;
+  keepMine: (where: string) => void;
+  lastEvent: { seq: number; changed: Set<string> };
   busy: string | null;
   openDoc: (id: string, fresh?: string) => void;
+  openHistory: (file?: string) => void;
 };
 
-const SETTINGS_FOLLOW = (c: Change) => c.anyDocket || c.types.has("team") || c.types.has("build") || c.types.has("review");
+const SETTINGS_FOLLOW = (c: Change) => c.types.has("settings") || c.anyDocket || c.types.has("team") || c.types.has("build") || c.types.has("review");
 
 export function SettingsView({ section }: { section?: string }) {
   const hub = useHub();
   const toast = useToast();
-  // Settings change by your hand (each change reloads it), with a team, or as
-  // Build and Review pause; the runtimes' agent counts move on their own.
-  const { data, error, reload } = useData<Settings>("/api/settings", SETTINGS_FOLLOW, { every: 30_000 });
+  // Follow live `settings` events directly (no 30 s polling).
+  const { data, error, reload } = useData<Settings>("/api/settings", SETTINGS_FOLLOW, { gap: 200 });
+  const { data: schema, reload: reloadSchema } = useData<SettingsSchema>("/api/settings/schema", SETTINGS_FOLLOW, { gap: 200 });
   const [errs, setErrs] = useState<Record<string, string>>({});
+  const [conflicts, setConflicts] = useState<Record<string, FieldConflict>>({});
   const [busy, setBusy] = useState<string | null>(null);
   const [doc, setDoc] = useState<{ id: string; fresh?: string } | null>(null);
+  const [historyFile, setHistoryFile] = useState<string | null>(null);
+  const [lastEvent, setLastEvent] = useState<{ seq: number; changed: Set<string> }>({ seq: 0, changed: new Set() });
   const [here, setHere_] = useState(section || "orders");
+
+  useChanges((c) => {
+    if (c.types.has("settings") && c.settingsChanged.size > 0) {
+      setLastEvent((prev) => ({ seq: prev.seq + 1, changed: new Set(c.settingsChanged) }));
+    }
+  });
 
   // Going to a section (from ⌘K or the list beside), once the page is there.
   useEffect(() => {
@@ -92,30 +128,70 @@ export function SettingsView({ section }: { section?: string }) {
       else delete n[where];
       return n;
     });
+  const setConflict = (where: string, c: FieldConflict | null) =>
+    setConflicts((prev) => {
+      const n = { ...prev };
+      if (c) n[where] = c;
+      else delete n[where];
+      return n;
+    });
+
+  const doChange = (
+    where: string,
+    patch: Record<string, unknown>,
+    done?: string | ((s: Settings) => string),
+    expectOverride?: Record<string, unknown>,
+  ): Promise<Settings | null> => {
+    setBusy(where);
+    const expect = extractExpect(schema, patch, expectOverride);
+    const payload = Object.keys(expect).length > 0 ? { ...patch, expect } : patch;
+    return post<Settings>("/api/settings", payload).then(
+      (s) => {
+        setBusy(null);
+        settle(where, null);
+        setConflict(where, null);
+        const msg = typeof done === "function" ? done(s) : done;
+        if (msg) toast(msg);
+        reload();
+        reloadSchema();
+        hub.reload();
+        return s;
+      },
+      (e: ApiError) => {
+        setBusy(null);
+        const c = conflictFrom409(e, patch, done);
+        if (c) {
+          settle(where, null);
+          setConflict(where, c);
+          reload();
+          reloadSchema();
+        } else {
+          settle(where, e.message);
+        }
+        return null;
+      },
+    );
+  };
+
   const ctl: Ctl | null = data && {
     s: data,
+    schema,
     errs,
+    conflicts,
+    clearConflict: (where) => setConflict(where, null),
+    keepMine: (where) => {
+      const c = conflicts[where];
+      if (!c?.retryPatch) {
+        setConflict(where, null);
+        return;
+      }
+      doChange(where, c.retryPatch, c.done, { [c.key]: c.now });
+    },
+    lastEvent,
     busy,
     openDoc: (id, fresh) => setDoc({ id, fresh }),
-    change: (where, patch, done) => {
-      setBusy(where);
-      return post<Settings>("/api/settings", patch).then(
-        (s) => {
-          setBusy(null);
-          settle(where, null);
-          const msg = typeof done === "function" ? done(s) : done;
-          if (msg) toast(msg);
-          reload();
-          hub.reload();
-          return s;
-        },
-        (e: Error) => {
-          setBusy(null);
-          settle(where, e.message);
-          return null;
-        },
-      );
-    },
+    openHistory: (file) => setHistoryFile(file ?? "settings.json"),
+    change: doChange,
     act: (where, url, body, done) => {
       setBusy(where);
       return post(url, body).then(
@@ -124,6 +200,7 @@ export function SettingsView({ section }: { section?: string }) {
           settle(where, null);
           toast(done);
           reload();
+          reloadSchema();
           hub.reload();
           return true;
         },
@@ -183,13 +260,7 @@ export function SettingsView({ section }: { section?: string }) {
           </nav>
           <div className="set-scroll" ref={scroller}>
             <div className="set-col">
-              {[data.set_error && `Your settings.json doesn't read, so nothing in it applies: ${data.set_error}`, data.build.error && `build.lua: ${data.build.error}`, data.review.error && `review.lua: ${data.review.error}`]
-                .filter(Boolean)
-                .map((m) => (
-                  <div key={m as string} className="callout callout-error set-callout">
-                    <span>{m}</span>
-                  </div>
-                ))}
+              <BrokenBanner schema={schema} data={data} onOpenHistory={(file) => setHistoryFile(file)} />
               <Orders c={ctl!} />
               <Gates c={ctl!} />
               <Runtimes c={ctl!} />
@@ -207,7 +278,14 @@ export function SettingsView({ section }: { section?: string }) {
           fresh={doc.fresh}
           known={data?.docs.find((d) => d.id === doc.id)}
           onClose={() => setDoc(null)}
-          onSaved={() => (reload(), hub.reload())}
+          onSaved={() => (reload(), reloadSchema(), hub.reload())}
+        />
+      )}
+      {historyFile !== null && (
+        <HistoryModal
+          file={historyFile}
+          onClose={() => setHistoryFile(null)}
+          onRestored={() => (reload(), reloadSchema(), hub.reload())}
         />
       )}
     </div>
@@ -215,6 +293,126 @@ export function SettingsView({ section }: { section?: string }) {
 }
 
 // ---- small parts ----
+
+function BrokenBanner({ schema, data, onOpenHistory }: { schema: SettingsSchema | null; data: Settings; onOpenHistory: (file: string) => void }) {
+  const fromSchema = brokenBanner(schema?.broken);
+  const fallback =
+    fromSchema ??
+    (data.set_error
+      ? brokenBanner({ file: "settings.json", error: data.set_error })
+      : data.review.error
+        ? brokenBanner({ file: "review.lua", error: data.review.error })
+        : data.build.error
+          ? brokenBanner({ file: "build.lua", error: data.build.error })
+          : null);
+  if (!fallback) return null;
+  return (
+    <div className="set-broken" role="alert">
+      <div className="set-broken-main">
+        <div className="set-broken-head">{fallback.heading}</div>
+        <div className="set-broken-detail">{fallback.detail}</div>
+      </div>
+      <button className="btn btn-small set-broken-action" onClick={() => onOpenHistory(fallback.canHistory ? fallback.file : "settings.json")}>
+        Open history
+      </button>
+    </div>
+  );
+}
+
+function ConflictNotice({ conflict, busy, onKeep, onUse }: { conflict: FieldConflict; busy?: boolean; onKeep: () => void; onUse: () => void }) {
+  return (
+    <div className="set-conflict" role="status">
+      <span className="set-conflict-text">{conflict.label}:</span>
+      <span className="set-conflict-acts">
+        <button className="btn btn-small btn-primary" disabled={busy} onClick={onKeep}>
+          Keep mine
+        </button>
+        <button className="btn btn-small" disabled={busy} onClick={onUse}>
+          Use theirs
+        </button>
+      </span>
+    </div>
+  );
+}
+
+function HistoryModal({ file, onClose, onRestored }: { file: string; onClose: () => void; onRestored: () => void }) {
+  const toast = useToast();
+  const [entries, setEntries] = useState<HistoryEntry[] | null>(null);
+  const [selected, setSelected] = useState<string | null>(null);
+  const [preview, setPreview] = useState<string>("");
+  const [err, setErr] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    fetchHistory(file).then(
+      (list) => {
+        setEntries(list);
+        if (list.length > 0) setSelected(list[0].id);
+      },
+      (e: Error) => setErr(e.message),
+    );
+  }, [file]);
+
+  useEffect(() => {
+    if (!selected) {
+      setPreview("");
+      return;
+    }
+    readHistory(selected).then(
+      (txt) => (setPreview(txt), setErr(null)),
+      (e: Error) => setErr(e.message),
+    );
+  }, [selected]);
+
+  const doRestore = () => {
+    if (!selected || busy) return;
+    setBusy(true);
+    restoreHistory(selected).then(
+      (r) => {
+        setBusy(false);
+        toast(`Restored ${r.file} from backup`);
+        onRestored();
+        onClose();
+      },
+      (e: Error) => (setBusy(false), setErr(e.message)),
+    );
+  };
+
+  return (
+    <Modal onClose={onClose} className="hist-modal">
+      <div className="hist-head">
+        <span className="hist-title">History · {file}</span>
+        <button className="btn btn-small btn-ghost" onClick={onClose}>
+          Close
+        </button>
+      </div>
+      {entries === null && !err ? (
+        <div className="hist-empty">Loading backups…</div>
+      ) : entries && entries.length === 0 ? (
+        <div className="hist-empty">No backups for {file} yet.</div>
+      ) : (
+        <div className="hist-body">
+          <div className="hist-list">
+            {(entries ?? []).map((e) => (
+              <button key={e.id} className={`hist-item${selected === e.id ? " on" : ""}`} onClick={() => setSelected(e.id)}>
+                <span>{e.at || e.id}</span>
+                <span className="hist-item-meta">{e.bytes} bytes</span>
+              </button>
+            ))}
+          </div>
+          <pre className="hist-preview">{preview}</pre>
+        </div>
+      )}
+      {err && <div className="set-err doc-err">{err}</div>}
+      <div className="hist-foot">
+        <span className="muted small">Restoring keeps the current file in .history first.</span>
+        <button className="btn btn-small btn-primary" disabled={!selected || busy} onClick={doRestore}>
+          {busy ? "Restoring…" : "Restore selected"}
+        </button>
+      </div>
+    </Modal>
+  );
+}
 
 function Section({ id, title, lead, action, children }: { id: string; title: string; lead?: ReactNode; action?: ReactNode; children: ReactNode }) {
   return (
@@ -231,8 +429,14 @@ function Section({ id, title, lead, action, children }: { id: string; title: str
 }
 
 function Err({ c, where }: { c: Ctl; where: string }) {
+  const conflict = c.conflicts[where];
   const e = c.errs[where];
-  return e ? <div className="set-err">{e}</div> : null;
+  return (
+    <>
+      {conflict && <ConflictNotice conflict={conflict} busy={c.busy === where} onKeep={() => c.keepMine(where)} onUse={() => c.clearConflict(where)} />}
+      {e && <div className="set-err">{e}</div>}
+    </>
+  );
 }
 
 /** "Set here", quietly, and the way back to the Lua's. */
@@ -731,19 +935,64 @@ function RepoCard({ c, slug }: { c: Ctl; slug: string }) {
   const r = c.s.review.config?.repos[slug];
   const checkout = b?.checkout ?? r?.checkout ?? "";
   const notesNow = b?.notes ?? r?.notes ?? "";
+  const baseNow = b?.base ?? "";
   const [notes, setNotes] = useState<string | null>(null);
   const [base, setBase] = useState<string | null>(null);
+  const [notesConflict, setNotesConflict] = useState<FieldConflict | null>(null);
+  const [baseConflict, setBaseConflict] = useState<FieldConflict | null>(null);
+  const prevNotesNow = useRef(notesNow);
+  const prevBaseNow = useRef(baseNow);
   const notesPaths: Path[] = [...(b ? [["build", "repos", slug, "notes"]] : []), ...(r ? [["review", "repos", slug, "notes"]] : [])];
+  const notesKeys = notesPaths.map((p) => p.join("."));
+  const baseKey = `build.repos.${slug}.base`;
   const w = (k: string) => `repo.${slug}.${k}`;
-  const saveNotes = () => {
+
+  // When a live `settings` event updates a repo field while the user is typing
+  // in it, keep their typed draft and show the conflict notice. When not
+  // editing (`notes === null` / `base === null`), the input updates in place.
+  useEffect(() => {
+    if (notesNow !== prevNotesNow.current) {
+      prevNotesNow.current = notesNow;
+      if (notes !== null && notes !== notesNow) {
+        setNotesConflict(fieldConflictOnLiveUpdate(notesKeys, new Set(notesKeys), notes, notesNow));
+      } else if (notes === null) {
+        setNotesConflict(null);
+      }
+    }
+  }, [notesNow, notes, slug]);
+
+  useEffect(() => {
+    if (baseNow !== prevBaseNow.current) {
+      prevBaseNow.current = baseNow;
+      if (base !== null && base.trim() !== baseNow) {
+        setBaseConflict(fieldConflictOnLiveUpdate([baseKey], new Set([baseKey]), base, baseNow));
+      } else if (base === null) {
+        setBaseConflict(null);
+      }
+    }
+  }, [baseNow, base, slug]);
+
+  const saveNotes = (expectOverride?: Record<string, unknown>) => {
     if (notes === null) return;
-    c.change(w("notes"), mergePatches(...notesPaths.map((p) => patchAt(p, notes))), `Saved ${slug}'s notes: agents there read them from now on`).then((s) => s && setNotes(null));
+    c.change(w("notes"), mergePatches(...notesPaths.map((p) => patchAt(p, notes))), `Saved ${slug}'s notes: agents there read them from now on`, expectOverride).then((s) => {
+      if (s) {
+        setNotes(null);
+        setNotesConflict(null);
+      }
+    });
   };
-  const saveBase = () => {
+  const saveBase = (expectOverride?: Record<string, unknown>) => {
     if (base === null) return;
     const v = base.trim();
-    c.change(w("base"), patchAt(["build", "repos", slug, "base"], v || null), v ? `${slug}'s Builds branch from ${v}` : `${slug}'s Builds branch from its default branch`).then((s) => s && setBase(null));
+    c.change(w("base"), patchAt(["build", "repos", slug, "base"], v || null), v ? `${slug}'s Builds branch from ${v}` : `${slug}'s Builds branch from its default branch`, expectOverride).then((s) => {
+      if (s) {
+        setBase(null);
+        setBaseConflict(null);
+      }
+    });
   };
+  const activeNotesConflict = notesConflict ?? c.conflicts[w("notes")] ?? null;
+  const activeBaseConflict = baseConflict ?? c.conflicts[w("base")] ?? null;
   const plan = b?.plan ?? "full";
   return (
     <div className="set-repo">
@@ -763,7 +1012,7 @@ function RepoCard({ c, slug }: { c: Ctl; slug: string }) {
             onChange={(e) => setNotes(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) return (e.preventDefault(), saveNotes());
-              if (e.key === "Escape") return (e.preventDefault(), setNotes(null));
+              if (e.key === "Escape") return (e.preventDefault(), setNotes(null), setNotesConflict(null), c.clearConflict(w("notes")));
               markdownKeys(e);
             }}
           />
@@ -772,40 +1021,60 @@ function RepoCard({ c, slug }: { c: Ctl; slug: string }) {
             <span className="spacer" />
             {notes !== null && notes !== notesNow && (
               <>
-                <button className="btn btn-small btn-ghost" onClick={() => setNotes(null)}>
+                <button className="btn btn-small btn-ghost" onClick={() => (setNotes(null), setNotesConflict(null), c.clearConflict(w("notes")))}>
                   Cancel
                 </button>
-                <button className="btn btn-small btn-primary" disabled={c.busy === w("notes")} onClick={saveNotes}>
+                <button className="btn btn-small btn-primary" disabled={c.busy === w("notes")} onClick={() => saveNotes()}>
                   Save <Kbd>⌘↩</Kbd>
                 </button>
               </>
             )}
           </div>
+          {activeNotesConflict && (
+            <ConflictNotice
+              conflict={activeNotesConflict}
+              busy={c.busy === w("notes")}
+              onKeep={() => {
+                const exp: Record<string, unknown> = {};
+                notesKeys.forEach((k) => (exp[k] = notesNow));
+                saveNotes(exp);
+              }}
+              onUse={() => (setNotes(null), setNotesConflict(null), c.clearConflict(w("notes")))}
+            />
+          )}
           <Here c={c} paths={notesPaths} part={b ? "build" : "review"} where={w("notes")} what={`${slug}'s notes`} />
-          <Err c={c} where={w("notes")} />
+          {c.errs[w("notes")] && <div className="set-err">{c.errs[w("notes")]}</div>}
         </Row>
         {b && (
           <Row label="Base branch">
             <span className="set-inline">
               <input
                 className="set-input mono-s"
-                value={base ?? b.base ?? ""}
+                value={base ?? baseNow}
                 placeholder="The default branch"
                 onChange={(e) => setBase(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.key === "Enter") (e.preventDefault(), saveBase());
-                  if (e.key === "Escape") (e.preventDefault(), setBase(null));
+                  if (e.key === "Escape") (e.preventDefault(), setBase(null), setBaseConflict(null), c.clearConflict(w("base")));
                 }}
               />
-              {base !== null && base.trim() !== (b.base ?? "") && (
-                <button className="btn btn-small btn-primary" disabled={c.busy === w("base")} onClick={saveBase}>
+              {base !== null && base.trim() !== baseNow && (
+                <button className="btn btn-small btn-primary" disabled={c.busy === w("base")} onClick={() => saveBase()}>
                   Save
                 </button>
               )}
             </span>
+            {activeBaseConflict && (
+              <ConflictNotice
+                conflict={activeBaseConflict}
+                busy={c.busy === w("base")}
+                onKeep={() => saveBase({ [baseKey]: baseNow || null })}
+                onUse={() => (setBase(null), setBaseConflict(null), c.clearConflict(w("base")))}
+              />
+            )}
             <span className="set-sentence">Builds branch from it, and their PRs go into it.</span>
             <Here c={c} paths={[["build", "repos", slug, "base"]]} part="build" where={w("base")} what={`${slug}'s base branch`} />
-            <Err c={c} where={w("base")} />
+            {c.errs[w("base")] && <div className="set-err">{c.errs[w("base")]}</div>}
           </Row>
         )}
         {b && (
@@ -1092,19 +1361,22 @@ function DocBadge({ d }: { d: SettingsDoc }) {
   return <span className="set-badge">Built in</span>;
 }
 
-/** A guide or brief: edit it, compare it with the built-in, save, or reset. */
+/** A guide or brief: edit it, compare it with the built-in, save with `base` CAS, or reset. */
 function DocEditor({ id, fresh, known, onClose, onSaved }: { id: string; fresh?: string; known?: SettingsDoc; onClose: () => void; onSaved: () => void }) {
   const toast = useToast();
   const isNew = fresh !== undefined && !known;
-  const { data, error } = useData<DocText>(isNew ? null : `/api/settings/doc?id=${encodeURIComponent(id)}`, "none");
+  const { data, error, reload: reloadDoc } = useData<DocText>(isNew ? null : `/api/settings/doc?id=${encodeURIComponent(id)}`, "none");
   const [text, setText] = useState<string | null>(isNew ? fresh! : null);
   const [view, setView] = useState<"edit" | "compare">("edit");
   const [busy, setBusy] = useState<"save" | "reset" | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  const [diskNotice, setDiskNotice] = useState<DocNotice | null>(null);
   const [leaving, setLeaving] = useState(false);
+  const ownSave = useRef(false);
   const area = useRef<EditorHandle>(null);
   const doc = data ?? known;
   const saved = data?.text ?? "";
+  const loadedHash = data?.hash;
   const value = text ?? saved;
   const dirty = isNew ? !!value.trim() : text !== null && text !== saved;
   const original = data?.original ?? null;
@@ -1118,31 +1390,79 @@ function DocEditor({ id, fresh, known, onClose, onSaved }: { id: string; fresh?:
     if (isNew) window.setTimeout(() => area.current?.focus(), 0);
   }, [isNew]);
 
-  const save = () => {
+  useChanges((c) => {
+    if (ownSave.current || isNew) return;
+    if (!c.types.has("settings") || !docChangedInEvent(id, c.settingsChanged)) return;
+    if (!dirty) {
+      reloadDoc();
+      setDiskNotice(null);
+    } else {
+      setDiskNotice({ kind: "event" });
+    }
+  });
+
+  const save = (overrideBase?: string) => {
     if (busy || !dirty) return;
     setBusy("save");
-    post<DocText>("/api/settings/doc", { id, text: value }).then(
+    ownSave.current = true;
+    const base = overrideBase !== undefined ? overrideBase : isNew ? "" : loadedHash;
+    post<DocText>("/api/settings/doc", base !== undefined ? { id, text: value, base } : { id, text: value }).then(
       (d) => {
         setBusy(null);
+        setDiskNotice(null);
         toast(isNew ? `Wrote ${d.title}: pick it as a repo's review guide under Repos` : `Saved ${d.title}: agents get it from now on`);
         onSaved();
         onClose();
+        window.setTimeout(() => {
+          ownSave.current = false;
+        }, 400);
       },
-      (e: Error) => (setBusy(null), setErr(e.message)),
+      (e: ApiError) => {
+        setBusy(null);
+        ownSave.current = false;
+        const c = docConflictFrom409(e);
+        if (c) {
+          setErr(null);
+          setDiskNotice(c);
+        } else {
+          setErr(e.message);
+        }
+      },
     );
   };
   const reset = () => {
     if (busy || !doc) return;
     setBusy("reset");
+    ownSave.current = true;
     post("/api/settings/doc/reset", { id }).then(
       () => {
         setBusy(null);
+        setDiskNotice(null);
         toast(doc.builtin ? `${doc.title} is back to the built-in one; yours is kept in .history` : `Set ${doc.title} aside; it's kept in .history`);
         onSaved();
         onClose();
+        window.setTimeout(() => {
+          ownSave.current = false;
+        }, 400);
       },
-      (e: Error) => (setBusy(null), setErr(e.message)),
+      (e: Error) => {
+        setBusy(null);
+        ownSave.current = false;
+        setErr(e.message);
+      },
     );
+  };
+  const reloadFromDisk = () => {
+    if (isNew && diskNotice?.kind === "conflict" && diskNotice.text !== undefined) {
+      setText(diskNotice.text);
+      setDiskNotice(null);
+      setErr(null);
+      return;
+    }
+    setText(null);
+    setDiskNotice(null);
+    setErr(null);
+    reloadDoc();
   };
   const tryClose = () => (dirty ? setLeaving(true) : onClose());
   const kind = !doc ? "Guide" : doc.kind === "guide" ? "Guide" : doc.protocol === "build" ? "Build's brief" : "Review's brief";
@@ -1172,6 +1492,25 @@ function DocEditor({ id, fresh, known, onClose, onSaved }: { id: string; fresh?:
           </span>
         )}
       </div>
+      {diskNotice && (
+        <div className="doc-changed" role="status">
+          <span className="doc-changed-text">This file changed on disk:</span>
+          <span className="doc-changed-acts">
+            <button className="btn btn-small btn-primary" disabled={!!busy} onClick={reloadFromDisk}>
+              Reload
+            </button>
+            {diskNotice.kind === "conflict" && diskNotice.hash !== undefined ? (
+              <button className="btn btn-small" disabled={!!busy} onClick={() => save(diskNotice.hash)}>
+                Keep mine
+              </button>
+            ) : (
+              <button className="btn btn-small" disabled={!!busy} onClick={() => setDiskNotice(null)}>
+                Keep editing
+              </button>
+            )}
+          </span>
+        </div>
+      )}
       {(doc?.about || (doc?.used_by.length ?? 0) > 0) && (
         <div className="doc-about">
           {doc?.about && <InlineMd text={doc.about} />}
@@ -1259,7 +1598,7 @@ function DocEditor({ id, fresh, known, onClose, onSaved }: { id: string; fresh?:
             <button className="btn btn-small" onClick={tryClose}>
               {dirty ? "Cancel" : "Close"}
             </button>
-            <button className="btn btn-small btn-primary" disabled={!dirty || !!busy} onClick={save}>
+            <button className="btn btn-small btn-primary" disabled={!dirty || !!busy} onClick={() => save()}>
               {busy === "save" ? "Saving…" : "Save"} <Kbd>⌘↩</Kbd>
             </button>
           </>

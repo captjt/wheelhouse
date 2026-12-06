@@ -31,11 +31,49 @@ struct SetHere: View {
     }
 }
 
-/// The hub's refusal, beside what caused it.
+/// Notice when a setting changed elsewhere while editing or on a 409 save.
+struct ConflictBanner: View {
+    let label: String
+    let busy: Bool
+    let keepMine: () -> Void
+    let useTheirs: () -> Void
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 8) {
+            Image(systemName: "arrow.triangle.2.circlepath")
+                .font(.system(size: 11.5))
+                .foregroundStyle(K.blocked)
+            Text("\(label):")
+                .font(.system(size: 11.5))
+                .foregroundStyle(K.text)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 4)
+            Button("Keep mine", action: keepMine)
+                .controlSize(.small)
+                .disabled(busy)
+            Button("Use theirs", action: useTheirs)
+                .controlSize(.small)
+                .disabled(busy)
+        }
+        .padding(.horizontal, 10).padding(.vertical, 6)
+        .background(K.warningTint.opacity(0.8), in: RoundedRectangle(cornerRadius: 7))
+        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(K.blocked.opacity(0.35)))
+    }
+}
+
+/// The hub's refusal or conflict notice, beside what caused it.
 struct ErrorLine: View {
     let key: String
     @Environment(SettingsModel.self) private var model
     var body: some View {
+        if let c = model.conflicts[key] {
+            ConflictBanner(
+                label: c.conflict.label,
+                busy: model.isBusy(key),
+                keepMine: { Task { await model.keepMine(key) } },
+                useTheirs: { model.useTheirs(key) },
+            )
+        }
         if let e = model.errors[key] {
             Label(e, systemImage: "exclamationmark.triangle.fill")
                 .font(.system(size: 11.5))
@@ -86,22 +124,170 @@ struct WhereItLives: View {
 /// The configs' own errors, at the top of a tab: they stop what's below.
 struct ConfigProblems: View {
     @Environment(SettingsModel.self) private var model
+    @State private var historyFile: String?
+
     var body: some View {
-        let problems: [(String, String)] = [
+        let broken = model.broken
+        let extra: [(String, String)] = [
             model.view?["set_error"].text.map { ("settings.json", $0) },
             model.view?["build"]["error"].text.map { (model.lua("build"), $0) },
             model.view?["review"]["error"].text.map { (model.lua("review"), $0) },
-        ].compactMap { $0 }
+        ].compactMap { $0 }.filter { $0.0 != broken?.file }
+
         if let e = model.loadError {
             Section { Label("Can't read the settings: \(e)", systemImage: "exclamationmark.triangle.fill").foregroundStyle(K.error) }
         }
-        if !problems.isEmpty {
+        if let broken {
             Section {
-                ForEach(problems, id: \.0) { file, e in
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(K.error)
+                        .padding(.top, 2)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(broken.heading)
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(K.error)
+                        Text(broken.detail)
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(K.text2)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                    }
+                    Spacer(minLength: 8)
+                    Button("Open history") {
+                        historyFile = broken.canHistory ? broken.file : "settings.json"
+                    }
+                    .controlSize(.small)
+                }
+                .padding(.vertical, 2)
+            }
+            .sheet(isPresented: Binding(get: { historyFile != nil }, set: { if !$0 { historyFile = nil } })) {
+                SettingsHistorySheet(file: historyFile ?? "settings.json")
+            }
+        }
+        if !extra.isEmpty {
+            Section {
+                ForEach(extra, id: \.0) { file, e in
                     Label { Text("\(file) doesn't load: \(e)") } icon: { Image(systemName: "exclamationmark.triangle.fill") }
                         .foregroundStyle(K.error).font(.system(size: 12)).textSelection(.enabled)
                 }
             }
+        }
+    }
+}
+
+/// Previous copies of settings.json (or a doc) from `.history/`, with preview and restore.
+struct SettingsHistorySheet: View {
+    let file: String
+    @Environment(SettingsModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    @State private var entries: [JSON] = []
+    @State private var selected: String?
+    @State private var preview: String?
+    @State private var loading = true
+    @State private var restoring = false
+    @State private var error: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(file) history").font(.system(size: 14, weight: .semibold))
+                    Text("Previous copies kept before each save. Pick one to inspect or restore.")
+                        .font(.system(size: 11.5)).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Close") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+            .padding(18)
+            Divider()
+            if loading {
+                ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if entries.isEmpty {
+                ContentUnavailableView("No history yet", systemImage: "clock.arrow.circlepath", description: Text("Backups appear here after the first save."))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                HStack(spacing: 0) {
+                    List(entries, id: \.["id"].str, selection: $selected) { e in
+                        let id = e["id"].str ?? ""
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(e["at"].str ?? id).font(.system(size: 12, weight: .medium))
+                            Text("\(e["bytes"].int ?? 0) B").font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
+                        }
+                        .tag(id)
+                        .padding(.vertical, 2)
+                    }
+                    .listStyle(.sidebar)
+                    .frame(width: 220)
+                    Divider()
+                    ScrollView {
+                        Text(preview ?? "Loading…")
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .textSelection(.enabled)
+                            .padding(14)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+            if let error {
+                Divider()
+                Label(error, systemImage: "exclamationmark.triangle.fill")
+                    .font(.system(size: 11.5)).foregroundStyle(K.error)
+                    .padding(.horizontal, 18).padding(.vertical, 8)
+            }
+            Divider()
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                Button(restoring ? "Restoring…" : "Restore This Version") { restore() }
+                    .buttonStyle(.borderedProminent).tint(K.accent)
+                    .disabled(selected == nil || restoring)
+            }
+            .padding(16)
+        }
+        .frame(width: 680, height: 460)
+        .task { await loadList() }
+        .onChange(of: selected) { _, next in
+            guard let next else { preview = nil; return }
+            Task { await loadPreview(next) }
+        }
+    }
+
+    private func loadList() async {
+        loading = true
+        do {
+            entries = try await model.history(file: file)
+            selected = entries.first?["id"].str
+            error = nil
+        } catch {
+            self.error = Store.words(error)
+        }
+        loading = false
+    }
+
+    private func loadPreview(_ id: String) async {
+        preview = nil
+        do {
+            preview = try await model.historyText(id: id)
+            error = nil
+        } catch {
+            self.error = Store.words(error)
+        }
+    }
+
+    private func restore() {
+        guard let id = selected, !restoring else { return }
+        restoring = true
+        Task {
+            do {
+                _ = try await model.restoreHistory(id: id)
+                Store.shared.toast("Restored \(file)")
+                dismiss()
+            } catch {
+                self.error = Store.words(error)
+            }
+            restoring = false
         }
     }
 }
@@ -485,6 +671,8 @@ struct RepoForm: View {
     @Environment(SettingsModel.self) private var model
     @State private var notes = ""
     @State private var base = ""
+    @State private var notesConflict: SettingsLive.FieldConflict?
+    @State private var baseConflict: SettingsLive.FieldConflict?
     @State private var loaded = false
     @State private var editing: CheckSpec?
     @State private var adding = false
@@ -522,7 +710,7 @@ struct RepoForm: View {
             }
             Section {
                 VStack(alignment: .leading, spacing: 8) {
-                    Editor(text: $notes, placeholder: "Rules agents follow in this repo. For example: Run `just check` before you commit. Don't touch the generated client.", minHeight: 76, maxHeight: 200, onSubmit: saveNotes)
+                    Editor(text: $notes, placeholder: "Rules agents follow in this repo. For example: Run `just check` before you commit. Don't touch the generated client.", minHeight: 76, maxHeight: 200, onSubmit: { saveNotes() })
                         .padding(7)
                         .background(K.main, in: RoundedRectangle(cornerRadius: 7))
                         .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(K.line2))
@@ -539,14 +727,34 @@ struct RepoForm: View {
                         }
                         Spacer()
                         if notes != savedNotes {
-                            Button("Revert") { notes = savedNotes }.controlSize(.small)
+                            Button("Revert") {
+                                notes = savedNotes
+                                notesConflict = nil
+                                model.useTheirs("notes")
+                            }.controlSize(.small)
                         }
                         Button("Save Notes") { saveNotes() }
                             .controlSize(.small)
                             .keyboardShortcut("s", modifiers: .command)
                             .disabled(notes == savedNotes || model.isBusy("notes"))
                     }
-                    ErrorLine(key: "notes")
+                    if let nc = notesConflict {
+                        ConflictBanner(
+                            label: nc.label,
+                            busy: model.isBusy("notes"),
+                            keepMine: {
+                                notesConflict = nil
+                                saveNotes(expectOverride: [nc.key: nc.now.any])
+                            },
+                            useTheirs: {
+                                notes = savedNotes
+                                notesConflict = nil
+                                model.useTheirs("notes")
+                            },
+                        )
+                    } else {
+                        ErrorLine(key: "notes")
+                    }
                 }
             } header: {
                 Text("Notes for agents")
@@ -563,13 +771,29 @@ struct RepoForm: View {
                                 .font(.system(size: 12.5, design: .monospaced))
                                 .frame(width: 200)
                                 .focused($baseFocused)
-                                .onSubmit(saveBase)
-                                .onChange(of: baseFocused) { _, f in if !f { saveBase() } }
+                                .onSubmit { saveBase() }
+                                .onChange(of: baseFocused) { _, f in if !f, baseConflict == nil { saveBase() } }
                         } label: {
                             Described(title: "Base branch", text: "Builds branch from it, and their PRs go into it.")
                         }
                         SetHere(part: "build", path: ["repos", slug, "base"], key: "base")
-                        ErrorLine(key: "base")
+                        if let bc = baseConflict {
+                            ConflictBanner(
+                                label: bc.label,
+                                busy: model.isBusy("base"),
+                                keepMine: {
+                                    baseConflict = nil
+                                    saveBase(expectOverride: [bc.key: bc.now.any])
+                                },
+                                useTheirs: {
+                                    base = b["base"].str ?? ""
+                                    baseConflict = nil
+                                    model.useTheirs("base")
+                                },
+                            )
+                        } else {
+                            ErrorLine(key: "base")
+                        }
                     }
                     VStack(alignment: .leading, spacing: 4) {
                         let plan = b["plan"].str ?? "full"
@@ -612,23 +836,60 @@ struct RepoForm: View {
             base = b["base"].str ?? ""
             loaded = true
         }
-        .onChange(of: savedNotes) { old, new in if notes == old { notes = new } }
-        .onChange(of: b["base"].str) { _, new in if !baseFocused { base = new ?? "" } }
+        .onChange(of: savedNotes) { old, new in
+            if notes == old {
+                notes = new
+                notesConflict = nil
+            } else if notes != new {
+                let keys = [inBuild ? "build.repos.\(slug).notes" : nil, inReview ? "review.repos.\(slug).notes" : nil].compactMap { $0 }
+                notesConflict = SettingsLive.fieldConflictOnLiveUpdate(keys: keys, changed: Set(keys), draft: notes, serverValue: new)
+            } else {
+                notesConflict = nil
+            }
+        }
+        .onChange(of: b["base"].str) { old, new in
+            let oldVal = old ?? ""
+            let newVal = new ?? ""
+            if !baseFocused, base == oldVal {
+                base = newVal
+                baseConflict = nil
+            } else if base != newVal {
+                baseConflict = SettingsLive.fieldConflictOnLiveUpdate(
+                    keys: ["build.repos.\(slug).base"],
+                    changed: ["build.repos.\(slug).base"],
+                    draft: base,
+                    serverValue: newVal,
+                )
+            } else {
+                baseConflict = nil
+            }
+        }
         .sheet(item: $editing) { c in CheckEditor(slug: slug, existing: c, taken: checks.map(\.name)) }
         .sheet(isPresented: $adding) { CheckEditor(slug: slug, existing: nil, taken: checks.map(\.name)) }
         .onReceive(NotificationCenter.default.publisher(for: .snapshotCheck)) { n in
             editing = checks.first { $0.name == n.object as? String }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .snapshotRepoDraft)) { n in
+            if let s = n.object as? String {
+                notes = s
+            } else {
+                notes = savedNotes
+                notesConflict = nil
+                base = b["base"].str ?? ""
+                baseConflict = nil
+            }
+        }
     }
 
-    private func saveNotes() {
+    private func saveNotes(expectOverride: [String: Any]? = nil) {
         let t = notes.trimmingCharacters(in: .whitespacesAndNewlines)
         guard t != savedNotes.trimmingCharacters(in: .whitespacesAndNewlines) else { return }
         var patch: [String: Any] = [:]
         // Both protocols' agents read the repo's notes.
         if inBuild || model.luaExists("build") { patch = SettingsPatch.make("build", ["repos", slug, "notes"], t) }
         if inReview, model.luaExists("review") { patch = SettingsPatch.merge(patch, SettingsPatch.make("review", ["repos", slug, "notes"], t)) }
-        Task { if await model.change("notes", patch) { notes = t } }
+        notesConflict = nil
+        Task { if await model.change("notes", patch, expectOverride: expectOverride) { notes = t } }
     }
 
     private func revertNotes() {
@@ -636,13 +897,15 @@ struct RepoForm: View {
         for part in ["build", "review"] where model.isSet(part, ["repos", slug, "notes"]) {
             patch = SettingsPatch.merge(patch, SettingsPatch.make(part, ["repos", slug, "notes"], nil))
         }
+        notesConflict = nil
         Task { await model.change("notes", patch) }
     }
 
-    private func saveBase() {
+    private func saveBase(expectOverride: [String: Any]? = nil) {
         let t = base.trimmingCharacters(in: .whitespacesAndNewlines)
         guard t != (b["base"].str ?? "") else { return }
-        Task { await model.change("base", SettingsPatch.make("build", ["repos", slug, "base"], t.isEmpty ? nil : t)) }
+        baseConflict = nil
+        Task { await model.change("base", SettingsPatch.make("build", ["repos", slug, "base"], t.isEmpty ? nil : t), expectOverride: expectOverride) }
     }
 }
 
@@ -1091,11 +1354,14 @@ struct DocEditor: View {
     @Environment(SettingsModel.self) private var model
     @State private var loaded: JSON?
     @State private var error: String?
+    @State private var diskNotice: SettingsLive.DocNotice?
+    @State private var ownSave = false
     @State private var busy = false
     @State private var compare = false
     @State private var confirmReset = false
 
     private var saved: String { loaded?["text"].str ?? "" }
+    private var loadedHash: String? { loaded?["hash"].str }
     private var original: String? { loaded?["original"].str }
     private var text: String { draft ?? saved }
     private var dirty: Bool { draft != nil && draft != saved }
@@ -1144,7 +1410,7 @@ struct DocEditor: View {
                     GeometryReader { g in
                         Editor(text: Binding(get: { text }, set: { draft = $0 == saved ? nil : $0 }),
                                minHeight: g.size.height - 20, maxHeight: g.size.height - 20,
-                               font: .monospacedSystemFont(ofSize: 12.5, weight: .regular), onSubmit: save)
+                               font: .monospacedSystemFont(ofSize: 12.5, weight: .regular), onSubmit: { save() })
                             .padding(.horizontal, 14).padding(.vertical, 10)
                     }
                 }
@@ -1158,6 +1424,30 @@ struct DocEditor: View {
                         Label("This leaves out \(gone.joined(separator: ", ")), which the built-in uses: agents won't be told what it fills in.", systemImage: "exclamationmark.triangle.fill")
                             .font(.system(size: 11.5)).foregroundStyle(K.blocked)
                     }
+                }
+                if let notice = diskNotice {
+                    HStack(alignment: .center, spacing: 8) {
+                        Image(systemName: "arrow.triangle.2.circlepath")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(K.blocked)
+                        Text("This file changed on disk:")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(K.text)
+                        Spacer(minLength: 4)
+                        Button("Reload") { reloadFromDisk() }
+                            .disabled(busy)
+                        switch notice {
+                        case .event:
+                            Button("Keep editing") { diskNotice = nil }
+                                .disabled(busy)
+                        case let .conflict(hash, _):
+                            Button("Keep mine") { save(overrideBase: hash) }
+                                .disabled(busy)
+                        }
+                    }
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .background(K.warningTint.opacity(0.8), in: RoundedRectangle(cornerRadius: 7))
+                    .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(K.blocked.opacity(0.35)))
                 }
                 if let error {
                     Label(error, systemImage: "exclamationmark.triangle.fill").font(.system(size: 11.5)).foregroundStyle(K.error).textSelection(.enabled)
@@ -1183,6 +1473,18 @@ struct DocEditor: View {
             .padding(.horizontal, 18).padding(.vertical, 12)
         }
         .task { await load() }
+        .onChange(of: model.lastEventSeq) { _, _ in
+            guard SettingsLive.docChanged(docId: doc.id, in: model.lastChanged) else { return }
+            if ownSave {
+                ownSave = false
+                return
+            }
+            if dirty {
+                diskNotice = .event
+            } else {
+                Task { await load() }
+            }
+        }
         .confirmationDialog(doc.yours ? "Set aside “\(doc.title)”?" : "Reset “\(doc.title)” to the built-in?", isPresented: $confirmReset) {
             Button(doc.yours ? "Set Aside" : "Reset", role: .destructive) { reset() }
         } message: {
@@ -1193,6 +1495,15 @@ struct DocEditor: View {
             guard let s = n.object as? String else { return }
             draft = s.isEmpty ? nil : saved.replacingOccurrences(of: s, with: "")
             compare = !s.isEmpty
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .snapshotGuideDraft)) { n in
+            if let append = n.object as? String {
+                draft = saved + append
+                compare = false
+            } else {
+                draft = nil
+                diskNotice = nil
+            }
         }
     }
 
@@ -1210,30 +1521,57 @@ struct DocEditor: View {
         } catch { self.error = Store.words(error) }
     }
 
-    private func save() {
+    private func reloadFromDisk() {
+        Task {
+            await load()
+            draft = nil
+            diskNotice = nil
+        }
+    }
+
+    private func save(overrideBase: String? = nil) {
         guard dirty, !busy else { return }
         busy = true
+        ownSave = true
+        let base = overrideBase ?? loadedHash
         Task {
             do {
-                loaded = try await model.save(doc.id, text)
+                loaded = try await model.save(doc.id, text, base: base)
                 draft = nil
                 error = nil
+                diskNotice = nil
                 Store.shared.toast("Saved \(doc.title): agents get it from their next brief")
-            } catch { self.error = Store.words(error) }
+            } catch let e as HubError {
+                ownSave = false
+                if let notice = SettingsLive.docConflictFrom409(e) {
+                    error = nil
+                    diskNotice = notice
+                } else {
+                    self.error = Store.words(e)
+                }
+            } catch {
+                ownSave = false
+                self.error = Store.words(error)
+            }
             busy = false
         }
     }
 
     private func reset() {
         busy = true
+        ownSave = true
         Task {
             do {
                 let r = try await model.reset(doc.id)
                 draft = nil
                 error = nil
+                diskNotice = nil
                 if r["removed"].bool { loaded = nil } else { loaded = r }
                 Store.shared.toast(doc.yours ? "Set aside \(doc.title)" : "\(doc.title) is the built-in again")
-            } catch { self.error = Store.words(error) }
+            } catch {
+                ownSave = false
+                self.error = Store.words(error)
+            }
             busy = false
         }
     }
@@ -1320,7 +1658,7 @@ struct NewGuideSheet: View {
         busy = true
         Task {
             do {
-                let r = try await model.save("guide/\(file)", "# \(name)\n\nWhat agents should look for, and how.\n")
+                let r = try await model.save("guide/\(file)", "# \(name)\n\nWhat agents should look for, and how.\n", base: "")
                 created(r["id"].str ?? "guide/\(file)")
                 dismiss()
             } catch { self.error = Store.words(error) }
@@ -1331,5 +1669,7 @@ struct NewGuideSheet: View {
 
 extension Notification.Name {
     static let snapshotGuide = Notification.Name("wheelhouse.snapshotGuide")
+    static let snapshotGuideDraft = Notification.Name("wheelhouse.snapshotGuideDraft")
+    static let snapshotRepoDraft = Notification.Name("wheelhouse.snapshotRepoDraft")
     static let snapshotCheck = Notification.Name("wheelhouse.snapshotCheck")
 }

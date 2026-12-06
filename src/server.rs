@@ -3664,7 +3664,7 @@ mod tests {
 
     #[test]
     fn settings_api_enforces_schema_ranges_cas_parse_guard_and_history() {
-        let _lock = crate::settings::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = crate::settings::ENV_LOCK.blocking_lock();
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
             let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-srv-set-{}", std::process::id())));
             let _ = std::fs::remove_dir_all(&dir.0);

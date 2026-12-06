@@ -1915,6 +1915,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_rule_decides_once_per_checked_review_and_says_why() {
+        let _env_lock = crate::settings::ENV_LOCK.lock().await;
         let wt = std::env::temp_dir().join(format!("wh-decide-{}", std::process::id()));
         let _gone = crate::hub::TestDir(wt.clone());
         let out = wt.join(".tmp/rounds/1");
@@ -2011,6 +2012,7 @@ esac
         std::fs::write(&gh, stub).unwrap();
         std::fs::set_permissions(&gh, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         // SAFETY: only this test's helpers run gh.
+        let _env_lock = crate::settings::ENV_LOCK.lock().await;
         unsafe { std::env::set_var("WH_GH", &gh) };
         let shared = Shared::new(crate::hub::test_core());
         let cfg = super::super::config::from_value(super::super::config::path(), json!({ "repos": { "acme/web": { "checkout": wt, "post": "ask" } } })).unwrap();

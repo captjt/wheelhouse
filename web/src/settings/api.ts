@@ -1,0 +1,216 @@
+// Live settings schema, compare-and-set conflict helpers, doc changed-on-disk
+// detection, broken-file banners, and backup history API. Pure logic is
+// exported so `npm test` covers it without a browser.
+
+import { get, getText, post, type ApiError } from "../api.ts";
+
+export type SchemaSource = "settings" | "lua" | "default" | "db";
+
+export type SchemaEntry = {
+  key: string;
+  section: string;
+  label: string;
+  help: string;
+  type: { kind: string; [k: string]: unknown };
+  default: unknown;
+  access: "edit" | "read_only" | "hidden";
+  restart: boolean;
+  value?: unknown;
+  source?: SchemaSource;
+};
+
+export type BrokenConfig = {
+  file?: string;
+  error: string;
+  line?: number;
+  column?: number;
+};
+
+export type SettingsSchema = {
+  version: number;
+  broken?: BrokenConfig | null;
+  settings: SchemaEntry[];
+};
+
+export type FieldConflict = {
+  key: string;
+  now: unknown;
+  label: string;
+  /** Patch to retry with updated `expect` if the user clicks "Keep mine". */
+  retryPatch?: Record<string, unknown>;
+  /** Toast text for the retried save. */
+  done?: string | ((s: import("../config").Settings) => string);
+};
+
+export type DocNotice = {
+  /** `"event"` while editing when the file changed on disk; `"conflict"` after a 409 on save. */
+  kind: "event" | "conflict";
+  /** Latest hash/text from a 409 response (used if the user chooses Keep mine or Reload). */
+  hash?: string;
+  text?: string;
+};
+
+export type HistoryEntry = {
+  id: string;
+  file: string;
+  at: string;
+  bytes: number;
+};
+
+/** Format a conflicting value concisely for "Changed elsewhere to X". */
+export function formatConflictValue(v: unknown): string {
+  if (v === null || v === undefined) return "default";
+  if (typeof v === "string") {
+    const one = v.replace(/\s+/g, " ").trim();
+    if (!one) return "(empty)";
+    return one.length > 48 ? `"${one.slice(0, 47)}…"` : `"${one}"`;
+  }
+  if (typeof v === "number" || typeof v === "boolean") return String(v);
+  const s = JSON.stringify(v);
+  return s.length > 48 ? `${s.slice(0, 47)}…` : s;
+}
+
+/** Look up a concrete setting's effective value from `/api/settings/schema`. */
+export function schemaValue(schema: SettingsSchema | null | undefined, key: string): unknown {
+  if (!schema) return undefined;
+  const hit = schema.settings.find((e) => e.key === key && "value" in e);
+  if (hit) return hit.value;
+  if (key.startsWith("build.gates.")) {
+    const gates = schema.settings.find((e) => e.key === "build.gates")?.value;
+    if (gates && typeof gates === "object" && !Array.isArray(gates)) {
+      return (gates as Record<string, unknown>)[key.slice("build.gates.".length)];
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Walk a patch object (`{ build: { repos: { "acme/api": { notes: "..." } } } }`)
+ * and build the `expect` map `{ [key]: currentValue }` from `schema`.
+ * Keys present in `overrideExpect` take precedence (used when retrying "Keep mine").
+ */
+export function extractExpect(
+  schema: SettingsSchema | null | undefined,
+  patch: Record<string, unknown>,
+  overrideExpect?: Record<string, unknown>,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (!schema) return overrideExpect ? { ...overrideExpect } : out;
+  const known = new Set(schema.settings.filter((e) => "value" in e).map((e) => e.key));
+  const walk = (obj: Record<string, unknown>, at: string[]) => {
+    for (const [k, v] of Object.entries(obj)) {
+      if (at.length === 0 && k === "expect") continue;
+      const next = [...at, k];
+      const key = next.join(".");
+      // Special-case `build.gates.<name>` so two different gates never conflict.
+      if (next.length === 2 && next[0] === "build" && next[1] === "gates" && v && typeof v === "object" && !Array.isArray(v)) {
+        for (const gk of Object.keys(v as Record<string, unknown>)) {
+          const gkey = `build.gates.${gk}`;
+          const cur = schemaValue(schema, gkey);
+          if (cur !== undefined) out[gkey] = cur;
+        }
+        continue;
+      }
+      if (known.has(key)) {
+        out[key] = schemaValue(schema, key) ?? null;
+        continue;
+      }
+      if (v && typeof v === "object" && !Array.isArray(v) && Object.keys(v).length > 0) {
+        walk(v as Record<string, unknown>, next);
+      } else {
+        const cur = schemaValue(schema, key);
+        if (cur !== undefined) out[key] = cur;
+      }
+    }
+  };
+  walk(patch, []);
+  if (overrideExpect) Object.assign(out, overrideExpect);
+  return out;
+}
+
+/** Parse a 409 conflict response from `POST /api/settings` into a `FieldConflict`. */
+export function conflictFrom409(
+  err: ApiError,
+  retryPatch?: Record<string, unknown>,
+  done?: FieldConflict["done"],
+): FieldConflict | null {
+  if (err.status !== 409) return null;
+  const body = err.body as { conflicts?: { key: string; now: unknown }[] } | undefined;
+  const first = body?.conflicts?.[0];
+  if (!first || typeof first.key !== "string") return null;
+  return {
+    key: first.key,
+    now: first.now,
+    label: `Changed elsewhere to ${formatConflictValue(first.now)}`,
+    retryPatch,
+    done,
+  };
+}
+
+/**
+ * Decide what happens when a `settings` event updates a field's server value:
+ * - If the user is NOT editing (`draft === null`), the field updates in place (returns `null`).
+ * - If the user IS editing and the key changed elsewhere to a value different
+ *   from their draft, keeps the draft and returns a `FieldConflict` notice.
+ */
+export function fieldConflictOnLiveUpdate(
+  keys: string[],
+  changed: Set<string>,
+  draft: string | null,
+  serverValue: string,
+): FieldConflict | null {
+  if (draft === null) return null;
+  const hit = keys.find((k) => changed.has(k));
+  if (!hit) return null;
+  if (draft === serverValue) return null;
+  return {
+    key: hit,
+    now: serverValue,
+    label: `Changed elsewhere to ${formatConflictValue(serverValue)}`,
+  };
+}
+
+/** Whether a `settings` event's `changed` set names the open guide/brief `docId`. */
+export function docChangedInEvent(docId: string, changed: Set<string>): boolean {
+  return changed.has(`doc:${docId}`);
+}
+
+/** Parse a 409 response from `POST /api/settings/doc` into a `DocNotice`. */
+export function docConflictFrom409(err: ApiError): DocNotice | null {
+  if (err.status !== 409) return null;
+  const body = err.body as { hash?: string; text?: string } | undefined;
+  if (!body || typeof body.hash !== "string" || typeof body.text !== "string") return null;
+  return { kind: "conflict", hash: body.hash, text: body.text };
+}
+
+/** Format a `broken` object from `/api/settings/schema` for the Settings banner. */
+export function brokenBanner(broken: BrokenConfig | null | undefined): { file: string; heading: string; detail: string; canHistory: boolean } | null {
+  if (!broken || !broken.error) return null;
+  const file = broken.file || "settings.json";
+  const where = typeof broken.line === "number" && broken.line > 0
+    ? typeof broken.column === "number" && broken.column > 0
+      ? ` (line ${broken.line}, column ${broken.column})`
+      : ` (line ${broken.line})`
+    : "";
+  return {
+    file,
+    heading: `${file} couldn't load${where}`,
+    detail: broken.error,
+    canHistory: file === "settings.json",
+  };
+}
+
+// ---- History API ----
+
+export function fetchHistory(file?: string): Promise<HistoryEntry[]> {
+  const q = file ? `?file=${encodeURIComponent(file)}` : "";
+  return get<HistoryEntry[]>(`/api/settings/history${q}`);
+}
+
+export function readHistory(id: string): Promise<string> {
+  return getText(`/api/settings/history/${id.split("/").map(encodeURIComponent).join("/")}`);
+}
+
+export function restoreHistory(id: string, base?: string): Promise<{ file: string; version: number; changed: string[] }> {
+  return post("/api/settings/history/restore", base !== undefined ? { id, base } : { id });
+}
