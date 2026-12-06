@@ -69,13 +69,22 @@ case "${1:-}" in
   events)
     # Something happens only when the world file changes (a pane opened, an
     # agent's status changed): then the hub reads it all again. Stay until
-    # the hub goes. Adding to "restarts" ends the stream.
+    # the hub goes. Adding to "restarts" ends the stream; "down": true exits
+    # with an error on stderr.
     # Each pane's records go out as status events too, as Rex sends them,
     # since the hub reads a pane it knows only from its events.
+    if [ "$(q '$w.down // false')" = true ]; then
+      echo "simulated rex server down" >&2
+      exit 1
+    fi
     restarts=$(q '$w.restarts // 0')
     prev_ids=$(q '[($w.sessions // [])[] | .windows[].blocks[] | {key: .block_id, value: [(.records // [])[] | (.id // "")]}] | from_entries')
     last=$(md5 -q "$world" 2>/dev/null || true)
     while kill -0 "$PPID" 2>/dev/null; do
+      if [ "$(q '$w.down // false')" = true ]; then
+        echo "simulated rex server down" >&2
+        exit 1
+      fi
       [ "$(q '$w.restarts // 0')" = "$restarts" ] || exit 0
       now=$(md5 -q "$world" 2>/dev/null || true)
       if [ "$now" != "$last" ]; then
@@ -157,7 +166,13 @@ case "${1:-}" in
         edit '.pasted += [{block: $p.block_id, text: $p.event.payload.text}]' --argjson p "$params"
         echo '{}'
         ;;
-      session.list) q '{sessions: [$w.sessions[] | {session_id, label}]}' ;;
+      session.list)
+        if [ "$(q '$w.down // false')" = true ]; then
+          echo "simulated rex server down" >&2
+          exit 1
+        fi
+        q '{sessions: [$w.sessions[] | {session_id, label}]}'
+        ;;
       session.view)
         q '$w.sessions[] | select(.session_id == $s)
           | {label, active_window_id: .windows[0].window_id, windows: [.windows[] | {window_id, label}]}' --arg s "$session"

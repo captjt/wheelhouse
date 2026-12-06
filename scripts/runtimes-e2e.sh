@@ -883,6 +883,91 @@ step_hc_env_wins() {
 }
 run_step "HC_TERMINAL_ID beats leaked REX_BLOCK (PB-12)" step_hc_env_wins
 
+step_pb3_never_starts_herdr_core() {
+  local spy="$t/spy-hc"
+  cat >"$spy" <<EOF
+#!/bin/bash
+echo "invoked \$*" >>"$t/spy-hc.called"
+exit 1
+EOF
+  chmod +x "$spy"
+  rm -f "$t/spy-hc.called"
+  check_no_autostart() {
+    local ebase=$1 _elog=$2
+    for _ in $(seq 40); do
+      api "$ebase/api/state" | jq -e '.runtimes[] | select(.name == "rex") | .connected' >/dev/null 2>&1 && break
+      sleep 0.25
+    done
+    sleep 3
+    if [ -s "$t/spy-hc.called" ]; then
+      fail "PB-3: hub invoked hc even though no herdr-core socket was listening: $(cat "$t/spy-hc.called")"
+      return 1
+    fi
+    local rt_json
+    rt_json=$(api "$ebase/api/state" | jq -c '.runtimes[] | select(.name == "herdr")')
+    if ! jq -e '.installed == true and .connected == false and .error == "Herdr isn'\''t running"' <<<"$rt_json" >/dev/null 2>&1; then
+      fail "PB-3: unexpected Herdr state when core isn't running: $rt_json"
+      return 1
+    fi
+    ok "hub never spawned hc when no socket was listening and reported 'Herdr isn't running' (PB-3)"
+  }
+  with_extra_hub pb3-no-autostart WH_HC="$spy" HC_SOCKET="$t/no-herdr-core.sock" -- check_no_autostart
+}
+run_step "hub never starts herdr-core itself (PB-3)" step_pb3_never_starts_herdr_core
+
+step_lost_runtime_stale_and_409() {
+  # Herdr goes down: panes stay with stale:true, error is plain, stderr logged,
+  # open and screen return 409 (never 500), then reconnect clears stale.
+  edit_hc '.down = true'
+  until_ "Herdr didn't show disconnected" has '.runtimes[] | select(.name == "herdr") | (.connected == false and .installed == true and .agents >= 1)' || { edit_hc '.down = false'; return 1; }
+  local h_rt h_open_sc h_screen_sc
+  h_rt=$(state | jq -c '.runtimes[] | select(.name == "herdr")')
+  if ! jq -e '(.error | type == "string") and (.error | length > 0) and (.error | contains("fake-hc") | not)' <<<"$h_rt" >/dev/null 2>&1; then
+    edit_hc '.down = false'
+    fail "lost Herdr runtime error isn't a plain sentence: $h_rt"
+    return 1
+  fi
+  has ".agents[] | select(.block == \"herdr:t2\") | .stale == true" >/dev/null || { edit_hc '.down = false'; fail "lost Herdr agent isn't marked stale"; return 1; }
+  has ".dockets[] | select(.id == \"$D_HERDR\") | .live.stale == true" >/dev/null || { edit_hc '.down = false'; fail "lost Herdr docket live isn't marked stale"; return 1; }
+  h_open_sc=$(code -X POST "$base/api/dockets/$D_HERDR/open")
+  h_screen_sc=$(code "$base/api/dockets/$D_HERDR/screen")
+  if [ "$h_open_sc" != 409 ] || [ "$h_screen_sc" != 409 ]; then
+    edit_hc '.down = false'
+    fail "lost Herdr /open ($h_open_sc) or /screen ($h_screen_sc) wasn't 409"
+    return 1
+  fi
+  grep -q "simulated herdr-core down" "$t/hub.log" || { edit_hc '.down = false'; fail "Herdr stderr wasn't kept in hub.log"; return 1; }
+  edit_hc '.down = false'
+  until_ "Herdr didn't reconnect after down" has '.runtimes[] | select(.name == "herdr") | .connected' || return 1
+  has ".dockets[] | select(.id == \"$D_HERDR\") | .live.stale == false" >/dev/null || { fail "reconnected Herdr docket still stale"; return 1; }
+
+  # Rex goes down: same parity guarantees.
+  edit_rex '.down = true'
+  until_ "Rex didn't show disconnected" has '.runtimes[] | select(.name == "rex") | (.connected == false and .installed == true and .agents >= 1)' || { edit_rex '.down = false'; return 1; }
+  local r_rt r_open_sc r_screen_sc
+  r_rt=$(state | jq -c '.runtimes[] | select(.name == "rex")')
+  if ! jq -e '(.error | type == "string") and (.error | length > 0) and (.error | contains("session.list") | not) and (.error | contains("fake-rex") | not)' <<<"$r_rt" >/dev/null 2>&1; then
+    edit_rex '.down = false'
+    fail "lost Rex runtime error isn't a plain sentence: $r_rt"
+    return 1
+  fi
+  has ".agents[] | select(.block == \"block:builder-2\") | .stale == true" >/dev/null || { edit_rex '.down = false'; fail "lost Rex agent isn't marked stale"; return 1; }
+  has ".dockets[] | select(.id == \"$D_REX\") | .live.stale == true" >/dev/null || { edit_rex '.down = false'; fail "lost Rex docket live isn't marked stale"; return 1; }
+  r_open_sc=$(code -X POST "$base/api/dockets/$D_REX/open")
+  r_screen_sc=$(code "$base/api/dockets/$D_REX/screen")
+  if [ "$r_open_sc" != 409 ] || [ "$r_screen_sc" != 409 ]; then
+    edit_rex '.down = false'
+    fail "lost Rex /open ($r_open_sc) or /screen ($r_screen_sc) wasn't 409"
+    return 1
+  fi
+  grep -q "simulated rex server down" "$t/hub.log" || { edit_rex '.down = false'; fail "Rex stderr wasn't kept in hub.log"; return 1; }
+  edit_rex '.down = false'
+  until_ "Rex didn't reconnect after down" has '.runtimes[] | select(.name == "rex") | .connected' || return 1
+  has ".dockets[] | select(.id == \"$D_REX\") | .live.stale == false" >/dev/null || { fail "reconnected Rex docket still stale"; return 1; }
+  ok "lost Herdr and Rex: stale:true on agents/dockets, plain error in runtimes[], stderr logged, /open & /screen 409, stale cleared on reconnect"
+}
+run_step "lost runtime: stale flag, plain error, stderr logged, 409 on open/screen" step_lost_runtime_stale_and_409
+
 if [ "$failures" -gt 0 ]; then
   printf '\n%d step(s) failed:\n' "$failures" >&2
   printf '  - %s\n' "${failed_steps[@]}" >&2

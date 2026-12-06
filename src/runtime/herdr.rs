@@ -86,6 +86,43 @@ pub fn installed() -> bool {
     hc_bin().is_file()
 }
 
+/// Candidate Unix socket paths where `herdr-core` listens for the active
+/// session (`$HC_SOCKET`, else XDG runtime/state dirs, else `~/.local/state`).
+fn hc_sockets() -> Vec<PathBuf> {
+    if let Some(p) = std::env::var_os("HC_SOCKET").filter(|v| !v.is_empty()) {
+        return vec![PathBuf::from(p)];
+    }
+    let session = std::env::var("HC_SESSION").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "default".into());
+    let sock = format!("{session}.sock");
+    let mut out = Vec::new();
+    if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+        let base = PathBuf::from(dir).join("herdr-core");
+        out.push(base.join(&session).join(&sock));
+        out.push(base.join(&sock));
+    }
+    if let Some(dir) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
+        out.push(PathBuf::from(dir).join("herdr-core").join(&session).join(&sock));
+    }
+    out.push(crate::paths::home().join(".local/state/herdr-core").join(&session).join(&sock));
+    out
+}
+
+/// Whether we probe for a listening `herdr-core` socket before spawning `hc`.
+/// Always on for real `hc` (so the hub never wakes/autostarts `herdr-core`),
+/// and also on when `HC_SOCKET` is explicitly set (e.g. PB-3 tests).
+fn should_check_socket() -> bool {
+    std::env::var_os("WH_HC").is_none() || std::env::var_os("HC_SOCKET").is_some_and(|v| !v.is_empty())
+}
+
+/// Whether `herdr-core` is already listening on its socket, checked without
+/// invoking `hc` (which would auto-start the daemon under the hub's env).
+fn core_running() -> bool {
+    if !should_check_socket() {
+        return true;
+    }
+    hc_sockets().iter().any(|p| std::os::unix::net::UnixStream::connect(p).is_ok())
+}
+
 /// The local herdr-core.
 #[derive(Clone, Debug, Default)]
 pub struct Herdr;
@@ -106,9 +143,15 @@ impl std::error::Error for SpawnError {}
 impl Herdr {
     fn command(&self, bin: PathBuf) -> Command {
         let mut c = Command::new(bin);
-        // Never let a terminal's own place leak into the hub's calls: hc
-        // takes the caller's terminal as a new one's parent.
-        c.env_remove("HC_TERMINAL_ID").env_remove("HC_SCOPE").env_remove("HC_TERMINAL_SOCKET");
+        // Never let a terminal's own place (from either runtime) leak into
+        // the hub's calls: hc takes the caller's terminal as a new one's parent.
+        c.env_remove("HC_TERMINAL_ID")
+            .env_remove("HC_SCOPE")
+            .env_remove("HC_TERMINAL_SOCKET")
+            .env_remove("REX_SESSION")
+            .env_remove("REX_BLOCK")
+            .env_remove("REX_CLIENT")
+            .env_remove("REX_SERVER");
         c.stdin(Stdio::null()).kill_on_drop(true);
         c
     }
@@ -131,6 +174,9 @@ impl Herdr {
     }
 
     async fn hc(&self, args: &[&str]) -> Result<String> {
+        if !core_running() {
+            return Err(SpawnError("Herdr isn't running".into()).into());
+        }
         self.run_bin(hc_bin(), args).await
     }
 
@@ -360,8 +406,11 @@ impl Herdr {
 
     /// `hc events --json`: a snapshot of every terminal, then one line per change.
     fn events(&self) -> Result<Child> {
+        if !core_running() {
+            bail!("Herdr isn't running");
+        }
         let mut c = self.command(hc_bin());
-        c.args(["events", "--json"]).stdout(Stdio::piped()).stderr(Stdio::null());
+        c.args(["events", "--json"]).stdout(Stdio::piped()).stderr(Stdio::piped());
         c.spawn().with_context(|| format!("running {}", hc_bin().display()))
     }
 }
@@ -591,9 +640,10 @@ pub async fn follow(shared: Shared) {
         said_missing = false;
         let started = std::time::Instant::now();
         let err = follow_once(&shared).await.err().map(|e| format!("{e:#}"));
+        let plain = super::plain_link_error(Kind::Herdr, err.as_deref());
         {
             let mut core = shared.lock();
-            core.mirror.set_link(Kind::Herdr, false, err.clone(), installed());
+            core.mirror.set_link(Kind::Herdr, false, Some(plain), installed());
             core.live_changed();
         }
         say!("lost Herdr: {}", err.as_deref().unwrap_or("event stream ended"));
@@ -659,6 +709,13 @@ async fn follow_once(shared: &Shared) -> Result<()> {
     let h = Herdr;
     let mut child = h.events()?;
     let stdout = child.stdout.take().context("events stdout")?;
+    let (stderr_task, stderr_last) = match child.stderr.take() {
+        Some(err) => {
+            let (t, l) = super::drain_stderr("Herdr".into(), err);
+            (Some(t), Some(l))
+        }
+        None => (None, None),
+    };
     let mut lines = BufReader::new(stdout).lines();
     let mut terms: BTreeMap<String, Term> = BTreeMap::new();
     let mut first = true;
@@ -667,7 +724,7 @@ async fn follow_once(shared: &Shared) -> Result<()> {
     // until it lands or the terminal goes away.
     let mut stale: BTreeMap<String, (u32, tokio::time::Instant)> = BTreeMap::new();
     let mut tick = tokio::time::interval(Duration::from_millis(300));
-    loop {
+    let res = loop {
         tokio::select! {
             _ = tick.tick(), if !stale.is_empty() => {
                 let now = tokio::time::Instant::now();
@@ -706,21 +763,34 @@ async fn follow_once(shared: &Shared) -> Result<()> {
                 }
             }
             line = lines.next_line() => {
-                let Some(line) = line? else { bail!("event stream ended") };
+                let line = match line {
+                    Ok(Some(l)) => l,
+                    Ok(None) => break Err(anyhow::anyhow!("event stream ended")),
+                    Err(e) => break Err(e.into()),
+                };
                 let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
-                match apply_event(&mut terms, &mut stale, &msg, tokio::time::Instant::now())? {
-                    EventEffect::Snapshot => {
+                match apply_event(&mut terms, &mut stale, &msg, tokio::time::Instant::now()) {
+                    Ok(EventEffect::Snapshot) => {
                         publish(shared, &terms, first);
                         if first {
                             say!("following Herdr");
                         }
                         first = false;
                     }
-                    EventEffect::Changed => publish(shared, &terms, false),
-                    EventEffect::Ignored => {}
+                    Ok(EventEffect::Changed) => publish(shared, &terms, false),
+                    Ok(EventEffect::Ignored) => {}
+                    Err(e) => break Err(e),
                 }
             }
         }
+    };
+    if let Some(task) = stderr_task {
+        let _ = tokio::time::timeout(Duration::from_millis(50), task).await;
+    }
+    let tail = stderr_last.and_then(|l| l.lock().unwrap_or_else(|e| e.into_inner()).clone());
+    match (res, tail) {
+        (Err(e), Some(t)) if e.to_string() == "event stream ended" => bail!("event stream ended: {t}"),
+        (r, _) => r,
     }
 }
 
@@ -892,17 +962,55 @@ mod tests {
         assert!(apply_event(&mut terms, &mut stale, &missed, now).is_err());
     }
 
+    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[tokio::test]
     async fn rejects_unknown_keys_before_calling_hc() {
-        let prev = std::env::var_os("WH_HC");
-        unsafe { std::env::set_var("WH_HC", "/usr/bin/true") };
+        let _guard = ENV_LOCK.lock().await;
+        let prev_hc = std::env::var_os("WH_HC");
+        let prev_sock = std::env::var_os("HC_SOCKET");
+        unsafe {
+            std::env::set_var("WH_HC", "/usr/bin/true");
+            std::env::remove_var("HC_SOCKET");
+        }
         let res = Herdr.keys("herdr:t1", &["meta+m"]).await;
-        match prev {
+        match prev_hc {
             Some(v) => unsafe { std::env::set_var("WH_HC", v) },
             None => unsafe { std::env::remove_var("WH_HC") },
         }
+        match prev_sock {
+            Some(v) => unsafe { std::env::set_var("HC_SOCKET", v) },
+            None => unsafe { std::env::remove_var("HC_SOCKET") },
+        }
         let err = res.expect_err("PB-9: unknown key must be refused before invoking hc");
         assert!(err.to_string().contains("meta+m"), "clear error naming the key: {err:#}");
+    }
+
+    #[tokio::test]
+    async fn core_running_checks_listening_socket_without_spawning_hc() {
+        let _guard = ENV_LOCK.lock().await;
+        let prev_hc = std::env::var_os("WH_HC");
+        let prev_sock = std::env::var_os("HC_SOCKET");
+        let sock = std::env::temp_dir().join(format!("wh-pb3-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock);
+        unsafe {
+            std::env::set_var("WH_HC", "/usr/bin/true");
+            std::env::set_var("HC_SOCKET", &sock);
+        }
+        assert!(!core_running(), "missing socket must report core not running");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        assert!(core_running(), "listening socket must report core running");
+        drop(listener);
+        let _ = std::fs::remove_file(&sock);
+        assert!(!core_running(), "removed socket must report core not running again");
+        match prev_hc {
+            Some(v) => unsafe { std::env::set_var("WH_HC", v) },
+            None => unsafe { std::env::remove_var("WH_HC") },
+        }
+        match prev_sock {
+            Some(v) => unsafe { std::env::set_var("HC_SOCKET", v) },
+            None => unsafe { std::env::remove_var("HC_SOCKET") },
+        }
     }
 
     #[test]

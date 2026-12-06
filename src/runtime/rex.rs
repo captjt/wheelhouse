@@ -43,6 +43,11 @@ pub fn rex_bin() -> PathBuf {
     crate::paths::home().join(APP_REX)
 }
 
+/// Whether the Rex CLI is on this Mac.
+pub fn installed() -> bool {
+    rex_bin().is_file()
+}
+
 /// A Rex server: the local one, or a host from `rex hosts` (`server`, its
 /// label, given to `rex -S`). A call about a session or pane on a host goes
 /// to that host's server, whichever `Rex` makes it: the followers keep
@@ -100,8 +105,14 @@ impl Rex {
 
     fn command(&self, args: &[&str]) -> Command {
         let mut c = Command::new(rex_bin());
-        // Never let a pane's own location leak into the hub's calls.
-        c.env_remove("REX_SESSION").env_remove("REX_BLOCK").env_remove("REX_CLIENT").env_remove("REX_SERVER");
+        // Never let a pane's own location (from either runtime) leak into the hub's calls.
+        c.env_remove("REX_SESSION")
+            .env_remove("REX_BLOCK")
+            .env_remove("REX_CLIENT")
+            .env_remove("REX_SERVER")
+            .env_remove("HC_TERMINAL_ID")
+            .env_remove("HC_SCOPE")
+            .env_remove("HC_TERMINAL_SOCKET");
         c.arg("--autostart=false");
         if let Some(h) = self.server_for(args) {
             c.args(["-S", &h]);
@@ -269,7 +280,7 @@ impl Rex {
     /// Start `rex events --all --json`. Read lines from its stdout.
     pub fn events(&self) -> Result<Child> {
         let mut c = self.command(&[]);
-        c.args(["events", "--all", "--json"]).stdout(Stdio::piped()).stderr(Stdio::null());
+        c.args(["events", "--all", "--json"]).stdout(Stdio::piped()).stderr(Stdio::piped());
         c.spawn().with_context(|| format!("running {}", rex_bin().display()))
     }
 
@@ -397,19 +408,38 @@ pub async fn follow(shared: Shared) {
 }
 
 /// Follow one Rex server, the local one (`None`) or a host's, for as long
-/// as the hub runs (or, for a host, until its follower is stopped).
+/// as the hub runs (or, for a host, until its follower is stopped). When
+/// local Rex isn't installed, clear its part of the mirror and check again
+/// every minute, quietly.
 async fn follow_server(shared: Shared, server: Option<String>) {
     let rex = Rex::on(server.as_deref());
     let name = server.as_deref().map_or("Rex".to_string(), |h| format!("Rex on {h}"));
     let mut backoff = Duration::from_secs(1);
+    let mut said_missing = false;
     loop {
+        if server.is_none() && !installed() {
+            {
+                let mut core = shared.lock();
+                if core.mirror.link(Kind::Rex).connected || !said_missing {
+                    let changed = core.mirror.replace_on(Kind::Rex, None, Mirror::default());
+                    core.mirror.set_link(Kind::Rex, false, None, false);
+                    agents::reconcile(&mut core, changed);
+                    core.live_changed();
+                }
+            }
+            said_missing = true;
+            sleep(Duration::from_secs(60)).await;
+            continue;
+        }
+        said_missing = false;
         let started = std::time::Instant::now();
         let err = follow_once(&shared, &rex).await.err().map(|e| format!("{e:#}"));
+        let plain = super::plain_link_error(Kind::Rex, err.as_deref());
         {
             let mut core = shared.lock();
             match &server {
-                None => core.mirror.set_link(Kind::Rex, false, err.clone(), rex_bin().is_file()),
-                Some(h) => core.mirror.set_host_link(h, false, err.clone()),
+                None => core.mirror.set_link(Kind::Rex, false, Some(plain), installed()),
+                Some(h) => core.mirror.set_host_link(h, false, Some(plain)),
             }
             core.live_changed();
         }
@@ -434,12 +464,28 @@ fn mine(block: &str, server: Option<&str>) -> bool {
 
 async fn follow_once(shared: &Shared, rex: &Rex) -> Result<()> {
     let server = rex.server.as_deref();
+    let label = server.map_or_else(|| "Rex".to_string(), |h| format!("Rex on {h}"));
     // Start the stream before the snapshot, so nothing falls between them.
     let mut child = rex.events()?;
     let stdout = child.stdout.take().context("events stdout")?;
+    let (stderr_task, stderr_last) = match child.stderr.take() {
+        Some(err) => {
+            let (t, l) = super::drain_stderr(label, err);
+            (Some(t), Some(l))
+        }
+        None => (None, None),
+    };
     let mut lines = BufReader::new(stdout).lines();
 
-    let snap = snapshot(rex, None).await?;
+    let snap = match snapshot(rex, None).await {
+        Ok(s) => s,
+        Err(e) => {
+            if let Some(task) = stderr_task {
+                task.abort();
+            }
+            return Err(e);
+        }
+    };
     {
         let mut core = shared.lock();
         let mut m = Mirror::default();
@@ -466,10 +512,14 @@ async fn follow_once(shared: &Shared, rex: &Rex) -> Result<()> {
     let mut pending: BTreeSet<String> = BTreeSet::new();
     let mut pending_all = false;
     let mut deadline: Option<Instant> = None;
-    loop {
+    let res: Result<()> = loop {
         tokio::select! {
             line = lines.next_line() => {
-                let Some(line) = line? else { bail!("event stream ended") };
+                let line = match line {
+                    Ok(Some(l)) => l,
+                    Ok(None) => break Err(anyhow::anyhow!("event stream ended")),
+                    Err(e) => break Err(e.into()),
+                };
                 let Ok(ev) = serde_json::from_str::<Value>(&line) else { continue };
                 let mut core = shared.lock();
                 let changes = apply_event_on(&mut core.mirror, &ev, server);
@@ -491,6 +541,14 @@ async fn follow_once(shared: &Shared, rex: &Rex) -> Result<()> {
                 }
             }
         }
+    };
+    if let Some(task) = stderr_task {
+        let _ = tokio::time::timeout(Duration::from_millis(50), task).await;
+    }
+    let tail = stderr_last.and_then(|l| l.lock().unwrap_or_else(|e| e.into_inner()).clone());
+    match (res, tail) {
+        (Err(e), Some(t)) if e.to_string() == "event stream ended" => bail!("event stream ended: {t}"),
+        (r, _) => r,
     }
 }
 

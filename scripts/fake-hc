@@ -201,6 +201,9 @@ def emit(obj):
 w = read_world()
 if w is None:
     sys.exit(0)
+if w.get("down") is True:
+    print("simulated herdr-core down", file=sys.stderr, flush=True)
+    sys.exit(1)
 
 restarts = w.get("restarts", 0)
 terms = {t["address"]: t for t in w.get("terminals", []) if "address" in t}
@@ -228,6 +231,9 @@ while parent_alive():
     w = read_world()
     if w is None:
         continue
+    if w.get("down") is True:
+        print("simulated herdr-core down", file=sys.stderr, flush=True)
+        sys.exit(1)
     if w.get("restarts", 0) != restarts:
         sys.exit(0)
     if w.get("missed") is True:
@@ -304,6 +310,10 @@ PY
     last=""
     restarts=$(jq '.restarts // 0' "$world")
     while kill -0 "$PPID" 2>/dev/null; do
+      if [ "$(jq -r '.down // false' "$world")" = true ]; then
+        echo "simulated herdr-core down" >&2
+        exit 1
+      fi
       [ "$(jq '.restarts // 0' "$world")" = "$restarts" ] || exit 0
       now=$(md5 -q "$world" 2>/dev/null || true)
       if [ "$now" != "$last" ]; then
@@ -325,11 +335,12 @@ PY
       shift
     done
     [ "${1:-}" = -- ] && shift
-    # Detect agent app from argv (skipping `env` and KEY=VAL prefixes).
+    # Detect agent app from argv (skipping `env`, `-u VAR`, and KEY=VAL prefixes).
     app="claude-code" fg="claude"
     while [ $# -gt 0 ]; do
       case $1 in
         env|*=*) shift ;;
+        -u) shift; [ $# -gt 0 ] && shift ;;
         *)
           case "$(basename "$1")" in
             codex) app="codex"; fg="codex" ;;

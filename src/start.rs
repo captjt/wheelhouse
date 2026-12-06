@@ -86,10 +86,24 @@ pub async fn start(shared: &Shared, app: &str, cwd: &str, prompt: Option<&str>, 
     // A runtime starts the agent from its own server, with its short login
     // PATH (`rex run` from Rex Server, `hc run` from herdr-core): no nvm,
     // pyenv or the rest `.zshrc` adds, so hooks that run `node` fail. It gets your shell's PATH, as Build's and Review's do.
+    let rt = runtime_for(&host).get();
     let mut argv = match host {
         Host::Local => {
             let path = tokio::task::spawn_blocking(|| crate::review::agentcli::agent_path(&[])).await.context("reading your shell's PATH")?;
-            vec!["env".to_string(), format!("PATH={path}"), bin.to_string()]
+            let mut v = vec!["env".to_string()];
+            // Strip the other runtime's pane variables so a leaked environment
+            // from one multiplexer never confuses hooks inside the other.
+            let unset: &[&str] = match rt.kind() {
+                crate::runtime::Kind::Herdr => &["REX_BLOCK", "REX_SESSION", "REX_CLIENT", "REX_SERVER"],
+                crate::runtime::Kind::Rex => &["HC_TERMINAL_ID", "HC_SCOPE", "HC_TERMINAL_SOCKET"],
+            };
+            for k in unset {
+                v.push("-u".into());
+                v.push((*k).into());
+            }
+            v.push(format!("PATH={path}"));
+            v.push(bin.to_string());
+            v
         }
         // Another machine: its own login shell's PATH, not this Mac's.
         _ => remote_argv(bin),
@@ -97,7 +111,6 @@ pub async fn start(shared: &Shared, app: &str, cwd: &str, prompt: Option<&str>, 
     if let Some(p) = prompt {
         argv.extend(prompt_args(app, p));
     }
-    let rt = runtime_for(&host).get();
     let created = rt
         .open(session.as_deref(), SESSION, &name, &cwd, &argv, crate::runtime::Place::Tab, host.on())
         .await

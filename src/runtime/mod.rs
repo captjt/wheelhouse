@@ -96,10 +96,11 @@ pub fn for_id(id: &str) -> Runtime {
 }
 
 /// The pane this process runs in, as a pane id, from the runtime's own
-/// variables: `REX_BLOCK` in Rex, `HC_TERMINAL_ID` in herdr-core.
+/// variables: `HC_TERMINAL_ID` wins over a leaked `REX_BLOCK` inside a
+/// Herdr terminal.
 pub fn pane_from_env() -> Option<String> {
     let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-    var("REX_BLOCK").or_else(|| var("HC_TERMINAL_ID").map(|t| herdr::pane_id(&t)))
+    var("HC_TERMINAL_ID").map(|t| herdr::pane_id(&t)).or_else(|| var("REX_BLOCK"))
 }
 
 /// Where Wheelhouse opens the agents it starts (`wh start`, Build, Review):
@@ -115,6 +116,56 @@ pub fn spawn_kind() -> Kind {
 pub fn link_json(m: &crate::mirror::Mirror, k: Kind) -> serde_json::Value {
     let l = m.link(k);
     serde_json::json!({ "connected": l.connected, "error": l.error, "installed": l.installed })
+}
+
+/// Turn a follower's raw CLI/stream error into a short, plain sentence for
+/// `/api/state` `runtimes[].error` (never raw CLI invocations or OS paths).
+pub fn plain_link_error(k: Kind, raw: Option<&str>) -> String {
+    let title = k.title();
+    let lower = raw.unwrap_or("").to_ascii_lowercase();
+    if lower.contains("missed events") {
+        format!("{title} dropped events; reconnecting")
+    } else if lower.contains("took over") || lower.contains("timed out") {
+        format!("{title} didn't answer in time")
+    } else if lower.contains("isn't running")
+        || lower.contains("not running")
+        || lower.contains("unavailable")
+        || lower.contains("connection refused")
+        || lower.contains("no such file")
+        || lower.contains("session.list")
+        || lower.contains("server not running")
+    {
+        format!("{title} isn't running")
+    } else if lower.is_empty() || lower.contains("event stream ended") {
+        format!("Lost connection to {title}")
+    } else {
+        format!("Can't reach {title} right now")
+    }
+}
+
+/// Drain a runtime follower's stderr in the background so it never blocks
+/// the child, logging non-empty lines (capped) and keeping the last line so
+/// a lost stream says why it ended.
+pub(crate) fn drain_stderr(name: String, stderr: tokio::process::ChildStderr) -> (tokio::task::JoinHandle<()>, std::sync::Arc<std::sync::Mutex<Option<String>>>) {
+    let last = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let out = last.clone();
+    let task = tokio::spawn(async move {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let mut lines = BufReader::new(stderr).lines();
+        let mut logged = 0usize;
+        while let Ok(Some(line)) = lines.next_line().await {
+            let clean: String = plain(&line).trim().chars().take(400).collect();
+            if clean.is_empty() {
+                continue;
+            }
+            *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(clean.clone());
+            if logged < 20 {
+                say!("{name} stderr: {clean}");
+                logged += 1;
+            }
+        }
+    });
+    (task, last)
 }
 
 /// Every runtime, for the apps and `wh status`: its name, whether it's
@@ -635,5 +686,15 @@ mod tests {
         assert!(pasted(&hc_err));
         assert!(!pasted(&plain_err));
         assert!(hc_err.to_string().contains("may have been typed into the pane before hc failed"));
+    }
+
+    #[test]
+    fn plain_link_error_never_leaks_raw_cli() {
+        assert_eq!(plain_link_error(Kind::Rex, Some("rex api call session.list -: ")), "Rex isn't running");
+        assert_eq!(plain_link_error(Kind::Herdr, Some("Herdr isn't running")), "Herdr isn't running");
+        assert_eq!(plain_link_error(Kind::Herdr, Some("hc missed events")), "Herdr dropped events; reconnecting");
+        assert_eq!(plain_link_error(Kind::Rex, Some("event stream ended: broken pipe")), "Lost connection to Rex");
+        assert_eq!(plain_link_error(Kind::Herdr, Some("hc events took over 30s")), "Herdr didn't answer in time");
+        assert_eq!(plain_link_error(Kind::Herdr, Some("unexpected exit 42")), "Can't reach Herdr right now");
     }
 }

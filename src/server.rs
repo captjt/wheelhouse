@@ -360,6 +360,7 @@ async fn state(State(shared): State<Shared>) -> ApiResult {
             "msg": l.msg,
             "since": l.since,
             "app": l.app,
+            "stale": l.stale,
         }));
     }
     asks.sort_by_key(|a| a["what"] != "blocked");
@@ -715,6 +716,9 @@ async fn open_in_rex(State(shared): State<Shared>, Path(id): Path<String>, axum:
     let (session, block, window) = {
         let core = shared.lock();
         let (_, b) = pane_of(&core, &id, q.block.as_deref())?;
+        if !core.mirror.connected_for(&b) {
+            return Err(fail(StatusCode::CONFLICT, format!("Wheelhouse can't see {} right now, so it can't open the pane", crate::runtime::of(&b).title())));
+        }
         let p = core.mirror.panes.get(&b).ok_or_else(|| fail(StatusCode::CONFLICT, "the pane closed"))?;
         (p.session_id.clone(), p.block_id.clone(), p.window_id.clone())
     };
@@ -736,10 +740,13 @@ async fn screen(State(shared): State<Shared>, Path(id): Path<String>, axum::extr
     let (session, block, live) = {
         let core = shared.lock();
         let (s, b) = pane_of(&core, &id, q.block.as_deref())?;
+        if !core.mirror.connected_for(&b) {
+            return Err(fail(StatusCode::CONFLICT, format!("Wheelhouse can't see {} right now, so it can't read the pane's screen", crate::runtime::of(&b).title())));
+        }
         let live = agents::live(&core, &b);
         (s, b, live)
     };
-    let text = crate::runtime::for_id(&block).capture(&session, &block, 400).await.map_err(internal)?;
+    let text = crate::runtime::for_id(&block).capture(&session, &block, 400).await.map_err(|e| fail(StatusCode::CONFLICT, format!("{e:#}")))?;
     Ok(Json(json!({ "text": text, "live": live, "at": crate::time::now_ms() })))
 }
 
