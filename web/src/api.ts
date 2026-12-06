@@ -21,6 +21,34 @@ export const agentsOn = (d?: Docket | null): DocketAgent[] => {
 };
 
 /** The agents on a docket whose panes are live now, the lead first. */
+/** An agent in the hub's state: a live pane, and the docket it's on. */
+export type HubAgent = Live & { docket?: string | null; role?: string | null };
+
+/** Where an agent sorts among others: what needs you, then what failed, then what's working, then the rest. */
+export const agentStateRank = (state?: string | null) => ({ blocked: 0, error: 1, working: 2, starting: 3 })[state ?? ""] ?? 4;
+
+/**
+ * The Agents view's groups: by the session each pane is in, or the docket
+ * each is on. In each group what needs you comes first. Dockets with an
+ * agent that needs you (or failed) go on top, then those with the most
+ * agents, then the newest; sessions go by name.
+ */
+export function groupAgents(agents: HubAgent[], by: "session" | "docket"): [string, HubAgent[]][] {
+  const keyOf = (a: HubAgent) => (by === "docket" ? a.docket || "—" : a.rex_session || "—");
+  const m = new Map<string, HubAgent[]>();
+  // A stable sort: agents of one rank keep the hub's order.
+  for (const a of [...agents].sort((x, y) => agentStateRank(x.state) - agentStateRank(y.state))) {
+    const k = keyOf(a);
+    m.set(k, [...(m.get(k) ?? []), a]);
+  }
+  const n = (k: string) => Number(k.replace(/^D-/, "")) || 0;
+  // A group's first agent is its most pressing; working and the rest weigh the same.
+  const urgent = (l: HubAgent[]) => Math.min(agentStateRank(l[0]?.state), 2);
+  return [...m.entries()].sort((a, b) =>
+    by === "docket" ? urgent(a[1]) - urgent(b[1]) || b[1].length - a[1].length || n(b[0]) - n(a[0]) : a[0].localeCompare(b[0]),
+  );
+}
+
 export const liveAgents = (d?: Docket | null): DocketAgent[] => {
   const on = agentsOn(d).filter((a) => a.live);
   return on.sort((a, b) => Number(b.block === d?.lead) - Number(a.block === d?.lead));
@@ -439,7 +467,7 @@ export type HubState = {
   team?: TeamStatus;
   dockets: Docket[];
   asks: Ask[];
-  agents: (Live & { docket?: string | null; role?: string | null })[];
+  agents: HubAgent[];
   attention?: Attention[];
 };
 

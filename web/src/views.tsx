@@ -1,5 +1,5 @@
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { appName, followedRuntimes, liveAgents, quick, paneRuntime, runtimeOf, runtimeTitle, type Docket } from "./api";
+import { appName, followedRuntimes, groupAgents, liveAgents, quick, paneRuntime, runtimeOf, runtimeTitle, type Docket, type HubAgent } from "./api";
 import { AppAvatar, IconBoard, IconChevronDown, IconEye, SessionChip, SessionIcon, TitleText, shortPath, IconCopy, IconDisplay, IconList, IconTerminal, LiveIcon, StatusIcon, liveWord } from "./icons";
 import { ago, go, lastList, store, useClock, useHub } from "./live";
 import { useKeys, useMenu, usePhone, type MenuItem } from "./ui";
@@ -389,6 +389,62 @@ const Card = memo(function Card({ d, onMenu }: { d: Docket; onMenu: (e: React.Mo
 
 const AGENTS_BY = "wh.agents.by";
 
+type AgentLine = HubAgent;
+
+/** An agent on a phone: what it's on and how it's doing on the first line,
+ * where it runs on the second, and what it's asking you, whole, when it
+ * needs you. The desktop's columns don't fit a phone's width. */
+function AgentPhoneRow({ a, d, by, runtimes, onPane }: { a: AgentLine; d?: Docket; by: "session" | "docket"; runtimes: number; onPane: () => void }) {
+  const runtime = runtimeTitle(a.runtime ?? runtimeOf(a.block));
+  const app = appName(a.app);
+  const title = by === "docket" ? a.role || app : d ? <TitleText d={d} /> : `${app}, on no docket`;
+  // The group's head names the session or docket, and the runtime when
+  // there's one; a pane named for its docket says nothing more.
+  const where = [
+    by === "docket" ? null : a.role,
+    by === "docket" ? a.rex_session : null,
+    runtimes > 1 ? runtime : null,
+    a.pane && a.pane !== a.docket ? `pane ${a.pane}` : null,
+    shortPath(a.cwd) || null,
+  ].filter(Boolean);
+  const asks = a.state === "blocked" && a.msg;
+  return (
+    <a className={`agent-prow state-${a.state}`} href={a.docket ? `#/d/${a.docket}` : undefined}>
+      <span className="ap-live">
+        <LiveIcon state={a.state} />
+      </span>
+      <span className="ap-title">{title}</span>
+      <span className={`ap-state state-${a.state}`}>
+        {liveWord(a.state) || a.state}
+        {a.since ? <span className="ap-since"> · {ago(a.since)}</span> : null}
+      </span>
+      <span className="ap-meta">
+        {by === "session" ? <span className="row-id">{a.docket || "—"}</span> : null}
+        <AppAvatar app={a.app} size={14} />
+        {by === "session" ? <span>{app}</span> : null}
+        {where.map((w, i) => (
+          <span key={i} className="ap-where">
+            {w}
+          </span>
+        ))}
+      </span>
+      {a.docket ? (
+        <button
+          className="icon-btn ap-pane"
+          aria-label={onThisMac() ? `Show pane in ${runtime}` : "View pane"}
+          onClick={(e) => {
+            e.preventDefault();
+            onPane();
+          }}
+        >
+          {onThisMac() ? <IconTerminal size={16} /> : <IconEye size={16} />}
+        </button>
+      ) : null}
+      {asks ? <span className="ap-asks">{a.msg}</span> : null}
+    </a>
+  );
+}
+
 export function AgentsView() {
   const hub = useHub();
   const pane = usePane();
@@ -409,14 +465,9 @@ export function AgentsView() {
       /* a private window: it's only for this visit */
     }
   };
-  const groups = useMemo(() => {
-    const m = new Map<string, NonNullable<typeof hub.state>["agents"]>();
-    const keyOf = (a: NonNullable<typeof hub.state>["agents"][number]) => (by === "docket" ? a.docket || "—" : a.rex_session || "—");
-    for (const a of hub.state?.agents ?? []) m.set(keyOf(a), [...(m.get(keyOf(a)) ?? []), a]);
-    // Dockets newest first, those with the most agents on top; sessions by name.
-    const n = (k: string) => Number(k.replace(/^D-/, "")) || 0;
-    return [...m.entries()].sort((a, b) => (by === "docket" ? b[1].length - a[1].length || n(b[0]) - n(a[0]) : a[0].localeCompare(b[0])));
-  }, [hub.state, by]);
+  const phone = usePhone();
+  useClock();
+  const groups = useMemo(() => groupAgents(hub.state?.agents ?? [], by), [hub.state, by]);
   const total = hub.state?.agents.length ?? 0;
   return (
     <div className="view">
@@ -440,85 +491,90 @@ export function AgentsView() {
         <div className="view-empty">No agents running in {followedRuntimes(hub.state)}.</div>
       ) : (
         <div className="list" style={{ ["--idch" as string]: Math.max(3, ...(hub.state?.agents ?? []).map((a) => (a.docket || "").length)) }}>
-          {groups.map(([session, list]) => (
-            <div key={session}>
-              <div className="group-head static">
-                {by === "docket" ? (
-                  <>
-                    <span className="row-id">{session}</span>
-                    <span className="group-label">{hub.byId.get(session)?.title ?? (session === "—" ? "On no docket" : "")}</span>
-                  </>
-                ) : (
-                  <>
-                    <SessionIcon name={session} size={14} />
-                    <span className="group-label">{session}</span>
-                  </>
-                )}
-                <span className="view-count">{list.length}</span>
-                {[...new Set(list.map((a) => runtimeTitle(a.runtime ?? runtimeOf(a.block))))].sort().map((r) => (
-                  <span key={r} className="runtime-tag" title={`In ${r}`}>
-                    {r}
-                  </span>
-                ))}
-              </div>
-              {list.map((a) => {
-                const d = a.docket ? hub.byId.get(a.docket) : undefined;
-                return (
-                  <a
-                    key={a.block}
-                    className="row agent-row"
-                    href={a.docket ? `#/d/${a.docket}` : undefined}
-                    onContextMenu={(e) => {
-                      if (!d) return;
-                      e.preventDefault();
-                      menu.open({ x: e.clientX, y: e.clientY }, rowMenu(d, hub, pane));
-                    }}
-                  >
-                    <span className="row-live">
-                      <LiveIcon state={a.state} />
+          {groups.map(([session, list]) => {
+            const runtimeNames = [...new Set(list.map((a) => runtimeTitle(a.runtime ?? runtimeOf(a.block))))].sort();
+            const runtimes = runtimeNames.length;
+            return (
+              <div key={session}>
+                <div className="group-head static">
+                  {by === "docket" ? (
+                    <>
+                      <span className="row-id">{session}</span>
+                      <span className="group-label">{hub.byId.get(session)?.title ?? (session === "—" ? "On no docket" : "")}</span>
+                    </>
+                  ) : (
+                    <>
+                      <SessionIcon name={session} size={14} />
+                      <span className="group-label">{session}</span>
+                    </>
+                  )}
+                  <span className="view-count">{list.length}</span>
+                  {runtimeNames.map((r) => (
+                    <span key={r} className="runtime-tag" title={`In ${r}`}>
+                      {r}
                     </span>
-                    <span className="row-id">{by === "docket" ? "" : a.docket || "—"}</span>
-                    <AppAvatar app={a.app} />
-                    <span className="row-title">
-                      {by === "docket" ? (
-                        <>
-                          {a.role || appName(a.app)}
-                          <span className="muted">
-                            {" "}
-                            · {a.rex_session || "—"} · {runtimeTitle(a.runtime ?? runtimeOf(a.block))}
-                          </span>
-                        </>
-                      ) : d ? (
-                        <TitleText d={d} />
-                      ) : (
-                        appName(a.app)
-                      )}
-                      {by === "session" && a.role ? <span className="muted"> · {a.role}</span> : null}
-                    </span>
-                    <span className={`agent-state state-${a.state}`} title={a.msg || ""}>
-                      {a.state === "blocked" && a.msg ? a.msg : liveWord(a.state)}
-                    </span>
-                    <span className="agent-pane" title={`Pane ${a.pane}`}>
-                      {a.pane || "pane"}
-                    </span>
-                    <span className="row-path" title={a.cwd || ""}>
-                      {shortPath(a.cwd)}
-                    </span>
-                    <button
-                      className="icon-btn"
-                      title={onThisMac() ? `Show pane in ${runtimeTitle(a.runtime ?? runtimeOf(a.block))}` : "View pane"}
-                      onClick={(e) => {
+                  ))}
+                </div>
+                {list.map((a) => {
+                  const d = a.docket ? hub.byId.get(a.docket) : undefined;
+                  if (phone) return <AgentPhoneRow key={a.block} a={a} d={d} by={by} runtimes={runtimes} onPane={() => a.docket && pane.act(a.docket, a.block)} />;
+                  return (
+                    <a
+                      key={a.block}
+                      className="row agent-row"
+                      href={a.docket ? `#/d/${a.docket}` : undefined}
+                      onContextMenu={(e) => {
+                        if (!d) return;
                         e.preventDefault();
-                        if (a.docket) pane.act(a.docket, a.block);
+                        menu.open({ x: e.clientX, y: e.clientY }, rowMenu(d, hub, pane));
                       }}
                     >
-                      {onThisMac() ? <IconTerminal size={14} /> : <IconEye size={14} />}
-                    </button>
-                  </a>
-                );
-              })}
-            </div>
-          ))}
+                      <span className="row-live">
+                        <LiveIcon state={a.state} />
+                      </span>
+                      <span className="row-id">{by === "docket" ? "" : a.docket || "—"}</span>
+                      <AppAvatar app={a.app} />
+                      <span className="row-title">
+                        {by === "docket" ? (
+                          <>
+                            {a.role || appName(a.app)}
+                            <span className="muted">
+                              {" "}
+                              · {a.rex_session || "—"} · {runtimeTitle(a.runtime ?? runtimeOf(a.block))}
+                            </span>
+                          </>
+                        ) : d ? (
+                          <TitleText d={d} />
+                        ) : (
+                          appName(a.app)
+                        )}
+                        {by === "session" && a.role ? <span className="muted"> · {a.role}</span> : null}
+                      </span>
+                      <span className={`agent-state state-${a.state}`} title={a.msg || ""}>
+                        {a.state === "blocked" && a.msg ? a.msg : liveWord(a.state)}
+                      </span>
+                      <span className="agent-pane" title={`Pane ${a.pane}`}>
+                        {a.pane || "pane"}
+                      </span>
+                      <span className="row-path" title={a.cwd || ""}>
+                        {shortPath(a.cwd)}
+                      </span>
+                      <button
+                        className="icon-btn"
+                        title={onThisMac() ? `Show pane in ${runtimeTitle(a.runtime ?? runtimeOf(a.block))}` : "View pane"}
+                        onClick={(e) => {
+                          e.preventDefault();
+                          if (a.docket) pane.act(a.docket, a.block);
+                        }}
+                      >
+                        {onThisMac() ? <IconTerminal size={14} /> : <IconEye size={14} />}
+                      </button>
+                    </a>
+                  );
+                })}
+              </div>
+            );
+          })}
         </div>
       )}
       {menu.node}
