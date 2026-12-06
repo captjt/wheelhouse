@@ -12,8 +12,9 @@
 #
 # The world is JSON: {"sessions": [{"session_id", "label", "windows": [{"window_id",
 # "label", "blocks": [{"block_id", "label", "cwd", "process", "records": [...]}]}]}],
-# "previews": {"<item id>": "markdown"}, "home": "/Users/you",
-# "hosts": {"<label>": {"home", "sessions": [...]}}}. Records are program
+# "previews": {"<item id>": "markdown"}, "home": "/Users/you", "restarts": 0,
+# "hosts": {"<label>": {"home", "sessions": [...]}}}. Adding to "restarts"
+# ends the event stream, as a server restart does. Records are program
 # status records. Each of "hosts" is another Rex server, reached with -S:
 # what's read and written then is that host's part. A pane's list_dir lists
 # real folders: "~" is its server's "home", a folder on this Mac.
@@ -68,19 +69,30 @@ case "${1:-}" in
   events)
     # Something happens only when the world file changes (a pane opened, an
     # agent's status changed): then the hub reads it all again. Stay until
-    # the hub goes.
+    # the hub goes. Adding to "restarts" ends the stream.
     # Each pane's records go out as status events too, as Rex sends them,
     # since the hub reads a pane it knows only from its events.
+    restarts=$(q '$w.restarts // 0')
+    prev_ids=$(q '[($w.sessions // [])[] | .windows[].blocks[] | {key: .block_id, value: [(.records // [])[] | (.id // "")]}] | from_entries')
     last=$(md5 -q "$world" 2>/dev/null || true)
     while kill -0 "$PPID" 2>/dev/null; do
+      [ "$(q '$w.restarts // 0')" = "$restarts" ] || exit 0
       now=$(md5 -q "$world" 2>/dev/null || true)
       if [ "$now" != "$last" ]; then
         last=$now
         echo '{"type":"session_world_changed"}'
-        q '$w.sessions[] as $s | $s.windows[].blocks[] as $b | $b.records[]? |
+        q '($w.sessions // [])[] as $s | $s.windows[].blocks[] as $b
+          | ([($b.records // [])[] | (.id // "")]) as $cur
+          | (($prev[$b.block_id] // []) - $cur) as $gone
+          | select(($gone | length) > 0)
+          | {type: "session_event", payload: {session_id: $s.session_id, event: {type: "block_event", payload: {
+              block_id: $b.block_id, creator_name: "com.superlogical.terminal", name: "program_status_removed",
+              payload: {ids: $gone}}}}}' --argjson prev "$prev_ids"
+        q '($w.sessions // [])[] as $s | $s.windows[].blocks[] as $b | $b.records[]? |
           {type: "session_event", payload: {session_id: $s.session_id, event: {type: "block_event", payload: {
             block_id: $b.block_id, creator_name: "com.superlogical.terminal", name: "program_status_changed",
             payload: {id: (.id // ""), record: .}}}}}'
+        prev_ids=$(q '[($w.sessions // [])[] | .windows[].blocks[] | {key: .block_id, value: [(.records // [])[] | (.id // "")]}] | from_entries')
       fi
       sleep 0.4
     done
@@ -206,7 +218,7 @@ case "${1:-}" in
     keys=$(printf '%s\n' "$@" | jq -R . | jq -sc .)
     edit '.keys += [{block: $b, keys: $k}]
       | if ($k == ["1"] or $k == ["escape"]) then
-          (.sessions[].windows[].blocks[] | select(.block_id == $b) | .records) |= map(if .state == "blocked" then {state: "idle", app, updated_at: $at} else . end)
+          (.sessions[].windows[].blocks[] | select(.block_id == $b) | .records) |= map(if .state == "blocked" then ({id, state: "idle", app, updated_at: $at} | with_entries(select(.value != null))) else . end)
         elif $k == ["enter"] then
           (.sessions[].windows[].blocks[] | select(.block_id == $b) | .records) |= map(.updated_at = $at)
         else . end' --arg b "$b" --argjson k "$keys" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)"

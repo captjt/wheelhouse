@@ -6,15 +6,27 @@
 # scripts/build-e2e.sh herdr runs a Build on it.
 #
 # The world is JSON: {"terminals": [{"address", "state", "cwd", "labels",
-# "status": {state, app, kind, msg}, "status_ms", "foreground": {name, cwd},
-# "screen"}], "sent": [{terminal, text}], "keys": [{terminal, keys}],
-# "focused": [address], "restarts": 0, "n": 0}. Starting a terminal adds one
-# running an idle Claude Code; removing it takes it out; what's sent to one
+# "title", "status": {state, app, kind, msg}, "status_ms",
+# "records": [{id, state, app, kind, msg, updated_at}],
+# "foreground": {name, cwd}, "screen"}], "sent": [{terminal, text}],
+# "keys": [{terminal, keys}], "focused": [address], "restarts": 0, "n": 0,
+# "stream": "snapshot"|"events", "missed": false, "fail_get": 0,
+# "send_fails_after_typing": false, "send_timeout": false}.
+#
+# Snapshot mode is the default: events emits a whole snapshot on each change.
+# With "stream": "events", events sends one initial snapshot and then
+# incremental event lines (created, removed, finished, status with
+# data.records, labels, title, foreground); "missed": true sends one missed
+# event and resets itself. A terminal may carry "records" (root plus
+# subagents); `get` returns only the root record, as real herdr-core does.
+# Starting a terminal adds one running an idle agent (detected from argv,
+# defaulting to claude-code); removing it takes it out; what's sent to one
 # is kept in "sent" (and the agent takes a quick turn: its status is
-# reported again), and the keys pressed in "keys". Pressing 1 or esc
-# answers a blocked agent, which goes idle. Adding to "restarts" ends the
-# event stream, as a core restart does. Run as herdr-app (WH_HERDR_APP
-# pointing at scripts/fake-herdr-app), `do agent.focus` is kept in "focused".
+# reported again), and the keys pressed in "keys" (validated against real
+# hc key names). Pressing 1 or esc answers a blocked agent or subagent,
+# which goes idle. Adding to "restarts" ends the event stream, as a core
+# restart does. Run as herdr-app (WH_HERDR_APP pointing at
+# scripts/fake-herdr-app), `do agent.focus` is kept in "focused".
 # "machines": [{name, state, home}] are other machines: `run --on` one
 # starts a terminal there (`name/t7`), and `exec --on` runs on this Mac
 # with HOME and the folder set to its "home".
@@ -34,14 +46,260 @@ term() { # address filter
   jq -c --arg t "$1" "[.terminals[] | select(.address == \$t)][0] | if . == null then error(\"no terminal \" + \$t) else $2 end" "$world"
 }
 
-now_ms() { python3 -c 'import time; print(int(time.time() * 1000))'; }
+now_ms() { python3 -I -c 'import time; print(int(time.time() * 1000))'; }
+now_iso() { python3 -I -c 'import datetime as d; print(d.datetime.now(d.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z")'; }
+
+# Validate a key name against hc's accepted spellings: named keys, single
+# printable ASCII characters, or modifier chords (ctrl/alt/shift + base).
+# Rejects unmapped spellings like "escape" or "return".
+valid_key() {
+  local k=$1
+  [ -n "$k" ] || return 1
+  local rest=$k
+  while [[ "$rest" == *+* ]]; do
+    local mod=${rest%%+*}
+    rest=${rest#*+}
+    case "$mod" in
+      ctrl|alt|shift) ;;
+      *) return 1 ;;
+    esac
+    [ -n "$rest" ] || return 1
+  done
+  case "$rest" in
+    enter|esc|tab|backspace|delete|space|up|down|left|right|home|end|pageup|pagedown|insert|f1|f2|f3|f4|f5|f6|f7|f8|f9|f10|f11|f12)
+      return 0 ;;
+  esac
+  # Single printable ASCII character (0x21..0x7E).
+  if [ "${#rest}" = 1 ]; then
+    local ord
+    ord=$(LC_CTYPE=C printf '%d' "'$rest")
+    [ "$ord" -ge 33 ] && [ "$ord" -le 126 ] && return 0
+  fi
+  return 1
+}
+
+# Normalize a terminal object to what real hc returns in snapshots and `get`:
+# root status + status_ms only, without subagent records.
+root_term_jq='
+  def root_rec:
+    if (.records | type) == "array" then
+      ([.records[] | select((.id // "") == "")][0] // null)
+    else null end;
+  (root_rec) as $rr |
+  if $rr != null then
+    .status = ($rr | del(.id, .updated_at, .status_ms)) |
+    .status_ms = ($rr.status_ms // .status_ms)
+  else . end |
+  del(.records)
+'
 
 cmd=${1:-}
 shift || true
 case $cmd in
   events)
-    # A snapshot now, and again each time the world changes: the hub takes
-    # each as the whole picture. Stay until the hub goes.
+    if [ "$(jq -r '.stream // "snapshot"' "$world" 2>/dev/null || echo snapshot)" = "events" ]; then
+      exec python3 -I -u - "$world" "$PPID" <<'PY'
+import datetime, json, os, sys, time
+
+world_path = sys.argv[1]
+ppid = int(sys.argv[2])
+lock_path = world_path + ".lock"
+
+def parent_alive():
+    try:
+        os.kill(ppid, 0)
+        return True
+    except OSError:
+        return False
+
+def read_world():
+    for _ in range(10):
+        try:
+            with open(world_path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            time.sleep(0.05)
+    return None
+
+def clear_missed():
+    while True:
+        try:
+            os.mkdir(lock_path)
+            break
+        except FileExistsError:
+            time.sleep(0.05)
+    try:
+        with open(world_path, "r", encoding="utf-8") as f:
+            w = json.load(f)
+        w["missed"] = False
+        tmp = world_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(w, f)
+        os.replace(tmp, world_path)
+    finally:
+        try:
+            os.rmdir(lock_path)
+        except OSError:
+            pass
+
+def parse_iso_ms(s):
+    if not isinstance(s, str) or not s:
+        return None
+    try:
+        dt = datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
+        return int(dt.timestamp() * 1000)
+    except Exception:
+        return None
+
+def root_status(t):
+    recs = t.get("records")
+    if isinstance(recs, list):
+        for r in recs:
+            if isinstance(r, dict) and not r.get("id"):
+                return {k: v for k, v in r.items() if k not in ("id", "updated_at", "status_ms")}
+    return t.get("status")
+
+def root_status_ms(t):
+    recs = t.get("records")
+    if isinstance(recs, list):
+        for r in recs:
+            if isinstance(r, dict) and not r.get("id"):
+                if r.get("status_ms") is not None:
+                    return r["status_ms"]
+                ms = parse_iso_ms(r.get("updated_at"))
+                if ms is not None:
+                    return ms
+    return t.get("status_ms")
+
+def sub_records(t):
+    recs = t.get("records")
+    out = {}
+    if isinstance(recs, list):
+        for r in recs:
+            if isinstance(r, dict) and r.get("id"):
+                out[r["id"]] = {k: v for k, v in r.items() if k != "id"}
+    elif isinstance(recs, dict):
+        for k, v in recs.items():
+            if k and isinstance(v, dict):
+                out[k] = v
+    return out
+
+def public_term(t):
+    res = {k: v for k, v in t.items() if k != "records"}
+    rs = root_status(t)
+    if rs is not None:
+        res["status"] = rs
+    ms = root_status_ms(t)
+    if ms is not None:
+        res["status_ms"] = ms
+    return res
+
+def emit(obj):
+    print(json.dumps(obj, separators=(",", ":")), flush=True)
+
+w = read_world()
+if w is None:
+    sys.exit(0)
+
+restarts = w.get("restarts", 0)
+terms = {t["address"]: t for t in w.get("terminals", []) if "address" in t}
+emit({
+    "channel": None,
+    "seq": 0,
+    "terminals": [public_term(t) for t in w.get("terminals", []) if t.get("state") == "live"],
+})
+for t in w.get("terminals", []):
+    if t.get("state") == "live":
+        subs = sub_records(t)
+        if subs:
+            emit({
+                "method": "event",
+                "params": {
+                    "terminal": t["address"],
+                    "type": "status",
+                    "data": {"status": root_status(t), "records": subs},
+                },
+            })
+
+prev = terms
+while parent_alive():
+    time.sleep(0.2)
+    w = read_world()
+    if w is None:
+        continue
+    if w.get("restarts", 0) != restarts:
+        sys.exit(0)
+    if w.get("missed") is True:
+        clear_missed()
+        emit({"method": "missed", "params": {}})
+        continue
+    curr = {t["address"]: t for t in w.get("terminals", []) if "address" in t}
+    for addr, pt in prev.items():
+        if addr not in curr:
+            if pt.get("state") == "live":
+                emit({"method": "event", "params": {"terminal": addr, "type": "removed", "data": {}}})
+    for addr, ct in curr.items():
+        pt = prev.get(addr)
+        if ct.get("state") != "live":
+            if pt is not None and pt.get("state") == "live":
+                emit({"method": "event", "params": {"terminal": addr, "type": "finished", "data": {}}})
+            continue
+        if pt is None or pt.get("state") != "live":
+            emit({"method": "event", "params": {"terminal": addr, "type": "created", "data": public_term(ct)}})
+            subs = sub_records(ct)
+            if subs:
+                emit({
+                    "method": "event",
+                    "params": {
+                        "terminal": addr,
+                        "type": "status",
+                        "data": {"status": root_status(ct), "records": subs},
+                    },
+                })
+            continue
+        if (root_status(ct) != root_status(pt)
+                or root_status_ms(ct) != root_status_ms(pt)
+                or sub_records(ct) != sub_records(pt)):
+            emit({
+                "method": "event",
+                "params": {
+                    "terminal": addr,
+                    "type": "status",
+                    "data": {"status": root_status(ct), "records": sub_records(ct)},
+                },
+            })
+        if ct.get("labels") != pt.get("labels"):
+            emit({
+                "method": "event",
+                "params": {
+                    "terminal": addr,
+                    "type": "labels",
+                    "data": {"labels": ct.get("labels", {})},
+                },
+            })
+        if ct.get("title") != pt.get("title"):
+            emit({
+                "method": "event",
+                "params": {
+                    "terminal": addr,
+                    "type": "title",
+                    "data": {"title": ct.get("title")},
+                },
+            })
+        if ct.get("foreground") != pt.get("foreground"):
+            emit({
+                "method": "event",
+                "params": {
+                    "terminal": addr,
+                    "type": "foreground",
+                    "data": ct.get("foreground"),
+                },
+            })
+    prev = curr
+PY
+    fi
+    # Snapshot mode (default): a snapshot now, and again each time the world
+    # changes: the hub takes each as the whole picture. Stay until the hub goes.
     last=""
     restarts=$(jq '.restarts // 0' "$world")
     while kill -0 "$PPID" 2>/dev/null; do
@@ -49,7 +307,7 @@ case $cmd in
       now=$(md5 -q "$world" 2>/dev/null || true)
       if [ "$now" != "$last" ]; then
         last=$now
-        jq -c '{channel: null, seq: 0, terminals: [.terminals[] | select(.state == "live")]}' "$world"
+        jq -c "{channel: null, seq: 0, terminals: [.terminals[] | select(.state == \"live\") | $root_term_jq]}" "$world"
       fi
       sleep 0.4
     done
@@ -65,6 +323,22 @@ case $cmd in
       esac
       shift
     done
+    [ "${1:-}" = -- ] && shift
+    # Detect agent app from argv (skipping `env` and KEY=VAL prefixes).
+    app="claude-code" fg="claude"
+    while [ $# -gt 0 ]; do
+      case $1 in
+        env|*=*) shift ;;
+        *)
+          case "$(basename "$1")" in
+            codex) app="codex"; fg="codex" ;;
+            pi) app="pi"; fg="pi" ;;
+            agy|antigravity) app="agy"; fg="agy" ;;
+          esac
+          break
+          ;;
+      esac
+    done
     until mkdir "$world.lock" 2>/dev/null; do sleep 0.05; done
     n=$(( $(jq '.n // 0' "$world") + 1 ))
     addr="t$n"
@@ -76,15 +350,24 @@ case $cmd in
       fi
       addr="$on/t$n"
     fi
-    jq --arg a "$addr" --arg c "$cwd" --argjson l "$labels" --argjson n "$n" --argjson ms "$(now_ms)" \
+    jq --arg a "$addr" --arg c "$cwd" --arg app "$app" --arg fg "$fg" --argjson l "$labels" --argjson n "$n" --argjson ms "$(now_ms)" \
       '.n = $n | .terminals += [{address: $a, state: "live", cwd: $c, labels: $l, name: null,
-         status: {state: "idle", app: "claude-code"}, status_ms: $ms, foreground: {name: "claude", cwd: $c}}]' \
+         status: {state: "idle", app: $app}, status_ms: $ms, foreground: {name: $fg, cwd: $c}}]' \
       "$world" >"$world.tmp" && mv "$world.tmp" "$world"
     rmdir "$world.lock"
     jq -nc --arg a "$addr" --arg c "$cwd" '{address: $a, cwd: $c, state: "live", turn: 0}'
     ;;
   get)
-    term "$1" '.'
+    until mkdir "$world.lock" 2>/dev/null; do sleep 0.05; done
+    fail_get=$(jq '.fail_get // 0' "$world")
+    if [ "$fail_get" -gt 0 ]; then
+      jq '.fail_get = ((.fail_get // 0) - 1)' "$world" >"$world.tmp" && mv "$world.tmp" "$world"
+      rmdir "$world.lock"
+      echo '{"error":{"kind":"io","message":"simulated hc get failure"}}' >&2
+      exit 1
+    fi
+    rmdir "$world.lock"
+    term "$1" "$root_term_jq"
     ;;
   send)
     # send TERMINAL [--json] [--force] [--] TEXT: after `--`, the text is
@@ -100,24 +383,61 @@ case $cmd in
     [ "${1:-}" = -- ] && shift
     x=${1:-}
     term "$t" '.address' >/dev/null
-    if [ "$force" = 0 ] && [ "$(term "$t" '.status.state // ""' | jq -r .)" = blocked ]; then
+    root_state=$(term "$t" "($root_term_jq) | .status.state // \"\"" | jq -r .)
+    if [ "$force" = 0 ] && [ "$root_state" = blocked ]; then
       echo '{"error":{"kind":"blocked","message":"the program is blocked; --force types anyway"}}'
       exit 1
     fi
+    send_timeout=$(jq -r --arg t "$t" '(.send_timeout // false) or ([.terminals[] | select(.address == $t) | .send_timeout // false][0] // false)' "$world")
+    if [ "$send_timeout" = true ]; then
+      edit '.sent += [{terminal: $t, text: $x}]' --arg t "$t" --arg x "$x"
+      sleep 40
+      exit 1
+    fi
+    fail_after=$(jq -r --arg t "$t" '(.send_fails_after_typing // false) or ([.terminals[] | select(.address == $t) | .send_fails_after_typing // false][0] // false)' "$world")
+    if [ "$fail_after" = true ]; then
+      edit '.sent += [{terminal: $t, text: $x}] | (.terminals[] | select(.address == $t)) |= (.status_ms = $ms | if (.records | type) == "array" then .records |= map(if (.id // "") == "" then .status_ms = $ms | .updated_at = $at else . end) else . end)' \
+        --arg t "$t" --arg x "$x" --argjson ms "$(now_ms)" --arg at "$(now_iso)"
+      echo '{"error":{"kind":"io","message":"send failed after typing"}}' >&2
+      exit 1
+    fi
     # The agent takes a quick turn: its status is reported again, now.
-    edit '.sent += [{terminal: $t, text: $x}] | (.terminals[] | select(.address == $t) | .status_ms) = $ms' --arg t "$t" --arg x "$x" --argjson ms "$(now_ms)"
+    edit '.sent += [{terminal: $t, text: $x}] | (.terminals[] | select(.address == $t)) |= (.status_ms = $ms | if (.records | type) == "array" then .records |= map(if (.id // "") == "" then .status_ms = $ms | .updated_at = $at else . end) else . end)' \
+      --arg t "$t" --arg x "$x" --argjson ms "$(now_ms)" --arg at "$(now_iso)"
     echo '{"sent": true}'
     ;;
   keys)
     # keys TERMINAL KEY... --json
     t=$1
     shift
-    keys=$(printf '%s\n' "$@" | grep -v '^--json$' | jq -R . | jq -sc .)
+    raw_keys=()
+    for arg in "$@"; do
+      [ "$arg" = --json ] && continue
+      if ! valid_key "$arg"; then
+        jq -nc --arg k "$arg" '{error: {kind: "invalid_key", message: ("unknown key: " + $k)}}' >&2
+        exit 1
+      fi
+      raw_keys+=("$arg")
+    done
+    if [ "${#raw_keys[@]}" = 0 ]; then
+      echo '{"error":{"kind":"invalid_key","message":"no keys given"}}' >&2
+      exit 1
+    fi
+    keys=$(printf '%s\n' "${raw_keys[@]}" | jq -R . | jq -sc .)
     term "$t" '.address' >/dev/null
     edit '.keys += [{terminal: $t, keys: $k}]
       | if ($k == ["1"] or $k == ["esc"]) then
-          (.terminals[] | select(.address == $t and .status.state == "blocked")) |= (.status = {state: "idle", app: .status.app} | .status_ms = $ms)
-        else . end' --arg t "$t" --argjson k "$keys" --argjson ms "$(now_ms)"
+          (.terminals[] | select(.address == $t)) |= (
+            (if .status.state == "blocked" then .status = {state: "idle", app: .status.app} | .status_ms = $ms else . end)
+            | if (.records | type) == "array" then
+                .records |= map(if .state == "blocked" then ({id, state: "idle", app, updated_at: $at} | with_entries(select(.value != null))) else . end)
+                | .status_ms = $ms
+              elif (.records | type) == "object" then
+                .records |= with_entries(if .value.state == "blocked" then .value = ({state: "idle", app: .value.app, updated_at: $at} | with_entries(select(.value != null))) else . end)
+                | .status_ms = $ms
+              else . end
+          )
+        else . end' --arg t "$t" --argjson k "$keys" --argjson ms "$(now_ms)" --arg at "$(now_iso)"
     echo '{}'
     ;;
   label)

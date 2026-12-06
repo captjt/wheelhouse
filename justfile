@@ -63,6 +63,7 @@ e2e:
     scripts/shared-e2e.sh
     scripts/team-e2e.sh
     scripts/review-e2e.sh
+    PORT=7636 WH_RUNTIME=herdr scripts/review-e2e.sh
 
 # The GCP Terraform for a workspace hub: formatting, validation, and its
 # tests against a mocked provider (no project needed). Needs Terraform 1.7+.

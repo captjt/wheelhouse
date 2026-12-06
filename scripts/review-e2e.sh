@@ -5,8 +5,10 @@
 # and the checker (writing their files, as the briefs ask). Nothing touches
 # your Rex, GitHub, Linear, or ~/.config.
 #
-#   scripts/review-e2e.sh          # run it; exits non-zero on the first failure
-#   KEEP=1 scripts/review-e2e.sh   # keep the scratch directory to look at
+#   scripts/review-e2e.sh                  # run it on Rex; exits non-zero on first failure
+#   WH_RUNTIME=herdr scripts/review-e2e.sh # the same, with the agents' panes in Herdr
+#   scripts/review-e2e.sh herdr            # same as WH_RUNTIME=herdr
+#   KEEP=1 scripts/review-e2e.sh           # keep the scratch directory to look at
 #
 # It goes: a round starts with two reviewers → a push to a risky path while
 # one works and the other asks a question: the first is told at its next
@@ -20,6 +22,9 @@
 # path while the checker checks and a reviewer's pane is gone: the checker
 # stops, and each reviewer gets what's new since its own draft.
 set -euo pipefail
+
+runtime=${1:-${WH_RUNTIME:-rex}}
+case $runtime in rex | herdr) ;; *) echo "usage: $0 [rex|herdr]" >&2; exit 2 ;; esac
 
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/.." && pwd)
@@ -108,6 +113,7 @@ chmod +x "$t/gh/gh"
 
 mkdir -p "$t/home" "$t/state"
 echo "{\"sessions\": [], \"home\": \"$t/home\"}" >"$t/world.json"
+echo '{"stream": "events", "terminals": [], "sent": [], "keys": [], "focused": [], "restarts": 0, "n": 0}' >"$t/hc.json"
 cat >"$t/review.lua" <<EOF
 return {
   repos = { ["acme/api"] = { checkout = "$t/checkout" } },
@@ -125,7 +131,7 @@ EOF
 git clone --quiet "$origin" "$t/checkout" 2>/dev/null
 
 export HOME="$t/home" USER=you WH_STATE="$t/state" WH_SOCKET="$t/wh.sock" WH_HTTP="127.0.0.1:$port" \
-  WH_TAILNET=off WH_NOTIFY=off WH_LINEAR_OFF=1 WH_RUNTIME=rex \
+  WH_TAILNET=off WH_NOTIFY=off WH_LINEAR_OFF=1 WH_RUNTIME="$runtime" \
   WH_REX="$here/fake-rex" WH_WORLD="$t/world.json" \
   WH_HC="$here/fake-hc" WH_HC_WORLD="$t/hc.json" WH_HERDR_APP=/usr/bin/true \
   WH_GH="$t/gh/gh" GH_DIR="$t/gh" ORIGIN="$origin" WH_GIT_BASE="$t/origin" \
@@ -159,18 +165,51 @@ until_said() { # text the record should come to hold
 }
 wt1="$t/review/worktrees/acme/api/pr-45"
 wt2="$t/review/worktrees/acme/api/pr-45-claude-2"
-block_of() { jq -r --arg l "$1" '[.sessions[].windows[].blocks[] | select(.label == $l) | .block_id][0] // empty' "$t/world.json"; }
-set_pane() { # label state: the agent in that pane goes working or idle
+block_of() {
+  if [ "$runtime" = herdr ]; then
+    jq -r --arg l "$1" '[.terminals[] | select(.labels["wh.pane"] == $l) | .address][0] // empty' "$t/hc.json"
+  else
+    jq -r --arg l "$1" '[.sessions[].windows[].blocks[] | select(.label == $l) | .block_id][0] // empty' "$t/world.json"
+  fi
+}
+set_pane() { # label state: the agent in that pane goes working, blocked or idle
   local b
   b=$(block_of "$1")
-  until mkdir "$t/world.json.lock" 2>/dev/null; do sleep 0.05; done
-  jq --arg b "$b" --arg s "$2" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-    '(.sessions[].windows[].blocks[] | select(.block_id == $b) | .records) |= [{state: $s, app: "claude-code", updated_at: $at}]' \
-    "$t/world.json" >"$t/world.tmp" && mv "$t/world.tmp" "$t/world.json"
-  rmdir "$t/world.json.lock"
+  if [ "$runtime" = herdr ]; then
+    local ms
+    ms=$(python3 -I -c 'import time; print(int(time.time() * 1000))')
+    until mkdir "$t/hc.json.lock" 2>/dev/null; do sleep 0.05; done
+    jq --arg a "$b" --arg s "$2" --argjson ms "$ms" \
+      '(.terminals[] | select(.address == $a)) |= (.status = {state: $s, app: "claude-code"} | .status_ms = $ms)' \
+      "$t/hc.json" >"$t/hc.tmp" && mv "$t/hc.tmp" "$t/hc.json"
+    rmdir "$t/hc.json.lock"
+  else
+    until mkdir "$t/world.json.lock" 2>/dev/null; do sleep 0.05; done
+    jq --arg b "$b" --arg s "$2" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+      '(.sessions[].windows[].blocks[] | select(.block_id == $b) | .records) |= [{state: $s, app: "claude-code", updated_at: $at}]' \
+      "$t/world.json" >"$t/world.tmp" && mv "$t/world.tmp" "$t/world.json"
+    rmdir "$t/world.json.lock"
+  fi
 }
 pasted() { # label: what was typed into that pane, one text a line
-  jq -r --arg b "$(block_of "$1")" '.pasted[]? | select(.block == $b) | .text' "$t/world.json"
+  if [ "$runtime" = herdr ]; then
+    jq -r --arg t "$(block_of "$1")" '.sent[]? | select(.terminal == $t) | .text' "$t/hc.json"
+  else
+    jq -r --arg b "$(block_of "$1")" '.pasted[]? | select(.block == $b) | .text' "$t/world.json"
+  fi
+}
+remove_pane() { # label
+  local gone
+  gone=$(block_of "$1")
+  if [ "$runtime" = herdr ]; then
+    until mkdir "$t/hc.json.lock" 2>/dev/null; do sleep 0.05; done
+    jq --arg a "$gone" '.terminals |= [.[] | select(.address != $a)]' "$t/hc.json" >"$t/hc.tmp" && mv "$t/hc.tmp" "$t/hc.json"
+    rmdir "$t/hc.json.lock"
+  else
+    until mkdir "$t/world.json.lock" 2>/dev/null; do sleep 0.05; done
+    jq --arg b "$gone" '(.sessions[].windows[]).blocks |= [.[] | select(.block_id != $b)]' "$t/world.json" >"$t/world.tmp" && mv "$t/world.tmp" "$t/world.json"
+    rmdir "$t/world.json.lock"
+  fi
 }
 at() { git -C "$1" rev-parse HEAD; }
 s7() { printf '%s' "${1:0:7}"; }
@@ -282,10 +321,7 @@ ok "checked again at $(s7 "$c5"); the record verifies"
 # --- A push to auth/ with a reviewer's pane gone ----------------------------------
 
 step "a push to auth/ while the checker checks, and claude's pane is gone: its pane opens again"
-gone=$(block_of api-45)
-until mkdir "$t/world.json.lock" 2>/dev/null; do sleep 0.05; done
-jq --arg b "$gone" '(.sessions[].windows[]).blocks |= [.[] | select(.block_id != $b)]' "$t/world.json" >"$t/world.tmp" && mv "$t/world.tmp" "$t/world.json"
-rmdir "$t/world.json.lock"
+remove_pane api-45
 printf 'pub fn login() { check_lockout(); audit(); }\n' >"$author/auth/login.rs"
 g commit --quiet -am "fix: audit lockouts"
 c6=$(push)
@@ -298,4 +334,4 @@ grep -qF "push-$(s7 "$c2").diff" "$wt2/.tmp/rounds/1/delta-$(s7 "$c6").md" || fa
 pr | jq -e '.phase == "reviewer"' >/dev/null || fail "the checker kept checking a head that's gone"
 ok "the checker stopped; both reviewers have what's new since their drafts, one in a pane opened again"
 
-printf '\nReview end to end, a push mid-round: every step passed.\n'
+printf '\nReview end to end (%s), a push mid-round: every step passed.\n' "$runtime"
