@@ -22,8 +22,7 @@ pub(crate) const BUILT_IN: [(&str, &str); 15] = [
 ];
 
 pub fn brief(name: &str) -> String {
-    let home = crate::paths::home();
-    if let Ok(s) = std::fs::read_to_string(home.join(".config/wheelhouse/briefs/review").join(name)) {
+    if let Ok(s) = std::fs::read_to_string(crate::settings::dir().join("briefs/review").join(name)) {
         return s;
     }
     BUILT_IN.iter().find(|(n, _)| *n == name).map(|(_, s)| s.to_string()).unwrap_or_else(|| panic!("no brief {name}"))
@@ -72,5 +71,27 @@ mod tests {
         for (name, _) in BUILT_IN {
             assert!(!brief(name).is_empty());
         }
+    }
+
+    #[test]
+    fn brief_follows_wh_config() {
+        let _lock = crate::settings::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-briefs-cfg-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        let override_dir = dir.0.join("briefs/review");
+        std::fs::create_dir_all(&override_dir).unwrap();
+        std::fs::write(override_dir.join("round-1.md"), "# Custom round 1 from WH_CONFIG\n").unwrap();
+
+        let prev = std::env::var_os("WH_CONFIG");
+        // SAFETY: serialized under `crate::settings::ENV_LOCK`.
+        unsafe { std::env::set_var("WH_CONFIG", &dir.0) };
+        let got = brief("round-1.md");
+        unsafe {
+            match prev {
+                Some(v) => std::env::set_var("WH_CONFIG", v),
+                None => std::env::remove_var("WH_CONFIG"),
+            }
+        }
+        assert_eq!(got, "# Custom round 1 from WH_CONFIG\n");
     }
 }

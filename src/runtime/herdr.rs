@@ -338,6 +338,9 @@ impl Herdr {
     /// `on`: the machine to open it on (`hc run --on`), none for this Mac.
     /// Its address is then `machine/t7`.
     pub async fn open(&self, name: &str, label: &str, cwd: &str, argv: &[String], place: Place<'_>, on: Option<&str>) -> Result<Created> {
+        if !installed() {
+            bail!("Herdr isn't installed: install herdr-core (https://herdr.dev/core/), or set runtime to rex in Settings");
+        }
         let space = slug(name);
         let (tab, tab_name, new_tab) = match place {
             Place::Tab => (format!("{space}.{}", slug(label)), label.to_string(), true),

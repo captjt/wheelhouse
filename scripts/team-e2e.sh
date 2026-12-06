@@ -75,7 +75,7 @@ for who in jordan sam; do
 done
 unset CLAUDE_CONFIG_DIR CODEX_HOME REX_SESSION REX_BLOCK REX_CLIENT HC_TERMINAL_ID HC_SCOPE HC_TERMINAL_SOCKET WH_SETTINGS WH_RUNTIME
 base_env=(WH_TAILNET=off WH_NOTIFY=off WH_LINEAR_OFF=1 WH_GH=/usr/bin/false WH_TAILSCALE=/usr/bin/false WH_HC=/usr/bin/false
-  WH_REX="$here/fake-rex" WH_REVIEW_CONFIG="$t/none.lua" WH_BUILD_CONFIG="$t/none.lua")
+  WH_RUNTIME=rex WH_REX="$here/fake-rex" WH_REVIEW_CONFIG="$t/none.lua" WH_BUILD_CONFIG="$t/none.lua")
 port_of() { if [ "$1" = jordan ]; then echo $((wsport + 1)); else echo $((wsport + 2)); fi; }
 sock() { echo "$t/$1/wh.sock"; }
 hub_env() { # who

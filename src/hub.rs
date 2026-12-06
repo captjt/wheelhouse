@@ -37,6 +37,11 @@ pub struct Core {
     /// Something live changed since the last `live` event went out: events
     /// go out at most a few times a second (`run_live`), not once per change.
     pub live_dirty: Arc<std::sync::atomic::AtomicBool>,
+    /// Monotonic settings version (starts at 1, bumped on every settings change).
+    pub settings_version: u64,
+    /// Serializes settings file/doc writes off the main `Core` mutex so racing
+    /// compare-and-set saves never interleave or hold the hub lock across I/O.
+    pub settings_lock: Arc<Mutex<()>>,
     /// Wheelhouse.app windows following the events: while one is, the app
     /// posts the Mac's notifications (with their actions), not the hub.
     pub mac_apps: Arc<std::sync::atomic::AtomicUsize>,
@@ -161,6 +166,8 @@ impl Core {
             review: Default::default(),
             build: Default::default(),
             live_dirty: Default::default(),
+            settings_version: 1,
+            settings_lock: Arc::new(Mutex::new(())),
             mac_apps: Default::default(),
             verified: Default::default(),
             team: None,

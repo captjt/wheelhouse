@@ -103,13 +103,30 @@ pub fn pane_from_env() -> Option<String> {
     var("HC_TERMINAL_ID").map(|t| herdr::pane_id(&t)).or_else(|| var("REX_BLOCK"))
 }
 
+/// The runtime Wheelhouse picks when neither `$WH_RUNTIME` nor `settings.json`
+/// sets one: Herdr if installed, else Rex if installed, else Herdr.
+fn default_spawn_kind_with(herdr_installed: bool, rex_installed: bool) -> Kind {
+    if herdr_installed {
+        Kind::Herdr
+    } else if rex_installed {
+        Kind::Rex
+    } else {
+        Kind::Herdr
+    }
+}
+
+/// The default runtime for new agents on this Mac right now.
+pub fn default_spawn_kind() -> Kind {
+    default_spawn_kind_with(herdr::installed(), rex::installed())
+}
+
 /// Where Wheelhouse opens the agents it starts (`wh start`, Build, Review):
-/// `$WH_RUNTIME`, else `runtime` in settings.json, else Rex.
+/// `$WH_RUNTIME`, else `runtime` in settings.json, else [`default_spawn_kind`].
 pub fn spawn_kind() -> Kind {
     if let Some(k) = std::env::var("WH_RUNTIME").ok().as_deref().and_then(Kind::parse) {
         return k;
     }
-    crate::settings::load().ok().and_then(|v| v["runtime"].as_str().and_then(Kind::parse)).unwrap_or(Kind::Rex)
+    crate::settings::load().ok().and_then(|v| v["runtime"].as_str().and_then(Kind::parse)).unwrap_or_else(default_spawn_kind)
 }
 
 /// One runtime's link, for the apps: `{connected, error, installed}`.
@@ -696,5 +713,13 @@ mod tests {
         assert_eq!(plain_link_error(Kind::Rex, Some("event stream ended: broken pipe")), "Lost connection to Rex");
         assert_eq!(plain_link_error(Kind::Herdr, Some("hc events took over 30s")), "Herdr didn't answer in time");
         assert_eq!(plain_link_error(Kind::Herdr, Some("unexpected exit 42")), "Can't reach Herdr right now");
+    }
+
+    #[test]
+    fn default_spawn_kind_prefers_herdr_then_installed_rex_then_herdr() {
+        assert_eq!(default_spawn_kind_with(true, true), Kind::Herdr);
+        assert_eq!(default_spawn_kind_with(true, false), Kind::Herdr);
+        assert_eq!(default_spawn_kind_with(false, true), Kind::Rex);
+        assert_eq!(default_spawn_kind_with(false, false), Kind::Herdr);
     }
 }

@@ -104,8 +104,12 @@ pub fn router(shared: Shared) -> Router {
         .route("/api/import/rex-reviewer", post(import_rex_reviewer))
         .route("/api/review/settings", post(review_settings))
         .route("/api/settings", get(settings_view).post(settings_change))
+        .route("/api/settings/schema", get(settings_schema))
         .route("/api/settings/doc", get(settings_doc).post(settings_doc_save))
         .route("/api/settings/doc/reset", post(settings_doc_reset))
+        .route("/api/settings/history", get(settings_history_list))
+        .route("/api/settings/history/restore", post(settings_history_restore))
+        .route("/api/settings/history/{*id}", get(settings_history_read))
         .route("/api/review/pickup", post(review_pickup))
         .route("/api/review/preview", post(review_native_preview))
         .route("/api/review/post", post(review_native_post))
@@ -689,10 +693,8 @@ fn make_standing(shared: &Shared, id: &str, key: &str) -> ApiResult {
     if patch.as_object().is_some_and(|o| o.is_empty()) {
         return Err(fail(StatusCode::CONFLICT, format!("{repo} has no notes in Build's or Review's config, or the decision's there already")));
     }
-    crate::settings::change(&patch).map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    crate::settings::apply_change(shared, &patch).map_err(settings_err)?;
     let mut core = shared.lock();
-    core.build.config = None;
-    core.review.config = None;
     let s = core.append(&id, "standing", &Who::Owner, Some(rule.clone()), json!({ "repo": repo, "key": d.key, "question": d.question, "answer": d.answer })).map_err(internal)?;
     Ok(Json(json!({ "seq": s.seq, "repo": repo, "rule": rule })))
 }
@@ -1763,9 +1765,7 @@ struct BuildSettings {
 }
 
 async fn build_settings(State(shared): State<Shared>, Json(req): Json<BuildSettings>) -> ApiResult {
-    if let Some(p) = req.paused {
-        shared.lock().store.meta_set("build.paused", if p { "1" } else { "0" }).map_err(internal)?;
-    }
+    crate::settings::apply_meta(&shared, &crate::settings::MetaChange { build_paused: req.paused, ..Default::default() }).map_err(settings_err)?;
     shared.lock().build.check_now.notify_one();
     Ok(Json(crate::build::watch::status(&shared)))
 }
@@ -1884,38 +1884,29 @@ struct ReviewSettings {
 }
 
 async fn review_settings(State(shared): State<Shared>, Json(req): Json<ReviewSettings>) -> ApiResult {
-    if req.enabled == Some(true) {
-        if crate::review::rex_reviewer_running() && !req.force {
-            return Err(fail(
-                StatusCode::CONFLICT,
-                "rex-reviewer's watcher is still running (paused or not): stop it first with rex-reviewer down, so two tools don't review the same PRs",
-            ));
-        }
-        crate::review::config(&shared).map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
-    }
-    let mut core = shared.lock();
-    if let Some(on) = req.enabled {
-        if on && core.store.meta_get("review.paused").map_err(internal)?.is_none() {
-            core.store.meta_set("review.paused", "1").map_err(internal)?;
-        }
-        core.store.meta_set("review.enabled", if on { "1" } else { "0" }).map_err(internal)?;
-    }
-    if let Some(p) = req.paused {
-        core.store.meta_set("review.paused", if p { "1" } else { "0" }).map_err(internal)?;
-    }
-    match req.post.as_deref() {
-        Some("ask" | "auto") => core.store.meta_set("review.post", req.post.as_deref().unwrap_or_default()).map_err(internal)?,
-        Some("config") => core.store.meta_set("review.post", "").map_err(internal)?,
-        Some(other) => return Err(fail(StatusCode::BAD_REQUEST, format!("post is ask, auto or config, not {other}"))),
-        None => {}
-    }
-    core.review.check_now.notify_one();
-    core.live_changed();
-    drop(core);
+    crate::settings::apply_meta(
+        &shared,
+        &crate::settings::MetaChange { review_enabled: req.enabled, review_paused: req.paused, review_post: req.post, force: req.force, ..Default::default() },
+    )
+    .map_err(settings_err)?;
     Ok(Json(crate::review::watch::status(&shared)))
 }
 
 // ---- Settings ----
+
+fn settings_err(e: crate::settings::SettingsError) -> (StatusCode, Json<Value>) {
+    use crate::settings::SettingsError;
+    match e {
+        SettingsError::Bad { error, key: Some(k) } => (StatusCode::BAD_REQUEST, Json(json!({ "error": error, "key": k }))),
+        SettingsError::Bad { error, key: None } => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))),
+        SettingsError::Conflict { error, conflicts, version } => (StatusCode::CONFLICT, Json(json!({ "error": error, "conflicts": conflicts, "version": version }))),
+        SettingsError::DocConflict { error, hash, text } => (StatusCode::CONFLICT, Json(json!({ "error": error, "hash": hash, "text": text }))),
+        SettingsError::RuntimeConflict(error) => (StatusCode::CONFLICT, Json(json!({ "error": error }))),
+        SettingsError::Broken { error, line, column } => (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({ "error": error, "line": line, "column": column }))),
+        SettingsError::NotFound(error) => (StatusCode::NOT_FOUND, Json(json!({ "error": error }))),
+        SettingsError::Internal(e) => internal(e),
+    }
+}
 
 fn settings_now(shared: &Shared) -> Value {
     let b = crate::build::config(shared).map_err(|e| format!("{e:#}"));
@@ -1928,23 +1919,14 @@ async fn settings_view(State(shared): State<Shared>) -> ApiResult {
     Ok(Json(settings_now(&shared)))
 }
 
-/// Change settings: `{ "build": {…}, "review": {…} }`, laid over what's
-/// set, as build.lua and review.lua are shaped. `null` removes a value.
+async fn settings_schema(State(shared): State<Shared>) -> ApiResult {
+    Ok(Json(crate::settings::schema(&shared)))
+}
+
+/// Change settings: `{ "build": {…}, "review": {…}, "expect": {…} }`, laid over
+/// what's set. `null` removes a value; `expect` enables per-key compare-and-set.
 async fn settings_change(State(shared): State<Shared>, Json(patch): Json<Value>) -> ApiResult {
-    crate::settings::change(&patch).map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
-    {
-        let mut core = shared.lock();
-        // Posting set in Settings is what you want now: it ends any
-        // `wh review post-mode ask|auto` that would override it.
-        if patch["review"].get("post").is_some() {
-            core.store.meta_set("review.post", "").map_err(internal)?;
-        }
-        core.build.config = None;
-        core.review.config = None;
-        core.build.check_now.notify_one();
-        core.review.check_now.notify_one();
-        core.live_changed();
-    }
+    crate::settings::apply_change(&shared, &patch).map_err(settings_err)?;
     Ok(Json(settings_now(&shared)))
 }
 
@@ -1962,16 +1944,71 @@ async fn settings_doc(axum::extract::Query(q): axum::extract::Query<DocQ>) -> Ap
 struct DocSave {
     id: String,
     text: String,
+    #[serde(default)]
+    base: Option<String>,
 }
 
-async fn settings_doc_save(Json(req): Json<DocSave>) -> ApiResult {
-    let d = crate::settings::save_doc(&req.id, &req.text).map_err(bad)?;
+async fn settings_doc_save(State(shared): State<Shared>, Json(req): Json<DocSave>) -> ApiResult {
+    let io_lock = shared.lock().settings_lock.clone();
+    let _g = io_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let d = crate::settings::save_doc_checked(&req.id, &req.text, req.base.as_deref()).map_err(settings_err)?;
+    shared.lock().settings_version += 1;
     Ok(Json(d.json(true)))
 }
 
-async fn settings_doc_reset(Json(q): Json<DocQ>) -> ApiResult {
+async fn settings_doc_reset(State(shared): State<Shared>, Json(q): Json<DocQ>) -> ApiResult {
+    let io_lock = shared.lock().settings_lock.clone();
+    let _g = io_lock.lock().unwrap_or_else(|e| e.into_inner());
     crate::settings::reset_doc(&q.id).map_err(bad)?;
+    shared.lock().settings_version += 1;
     Ok(Json(crate::settings::doc(&q.id).map(|d| d.json(true)).unwrap_or_else(|_| json!({ "id": q.id, "removed": true }))))
+}
+
+#[derive(Deserialize)]
+struct HistoryQ {
+    #[serde(default)]
+    file: Option<String>,
+}
+
+async fn settings_history_list(axum::extract::Query(q): axum::extract::Query<HistoryQ>) -> ApiResult {
+    let entries = crate::settings::history::list(q.file.as_deref()).map_err(settings_err)?;
+    Ok(Json(Value::Array(entries.into_iter().map(|e| e.json()).collect())))
+}
+
+async fn settings_history_read(Path(id): Path<String>) -> std::result::Result<([(header::HeaderName, &'static str); 1], String), (StatusCode, Json<Value>)> {
+    let text = crate::settings::history::read(&id).map_err(settings_err)?;
+    Ok(([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text))
+}
+
+#[derive(Deserialize)]
+struct HistoryRestore {
+    id: String,
+    #[serde(default)]
+    base: Option<String>,
+}
+
+async fn settings_history_restore(State(shared): State<Shared>, Json(req): Json<HistoryRestore>) -> ApiResult {
+    let io_lock = shared.lock().settings_lock.clone();
+    let _g = io_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let restored = crate::settings::history::restore(&req.id, req.base.as_deref()).map_err(settings_err)?;
+    let version = {
+        let mut core = shared.lock();
+        if restored.file == "settings.json" {
+            core.build.config = None;
+            core.review.config = None;
+            core.build.check_now.notify_one();
+            core.review.check_now.notify_one();
+        }
+        core.settings_version += 1;
+        core.live_changed();
+        core.settings_version
+    };
+    Ok(Json(json!({
+        "file": restored.file,
+        "version": version,
+        "changed": restored.changed,
+        "doc": restored.doc.map(|d| d.json(true)),
+    })))
 }
 
 #[derive(Deserialize)]
@@ -3618,5 +3655,122 @@ mod tests {
         assert_eq!(get(tailnet.clone(), "mac.tail1.ts.net:7500", None).await, StatusCode::FORBIDDEN);
         let (_, unknown) = app(None);
         assert_eq!(get(unknown, "mac.tail1.ts.net:7500", Some("you@example.com")).await, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn settings_api_enforces_schema_ranges_cas_parse_guard_and_history() {
+        let _lock = crate::settings::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-srv-set-{}", std::process::id())));
+            let _ = std::fs::remove_dir_all(&dir.0);
+            let cfg = dir.0.join("cfg");
+            let repo = dir.0.join("repo");
+            std::fs::create_dir_all(&cfg).unwrap();
+            std::fs::create_dir_all(repo.join(".git")).unwrap();
+            let review_lua = cfg.join("review.lua");
+            let build_lua = cfg.join("build.lua");
+            let settings_file = cfg.join("settings.json");
+            std::fs::write(&review_lua, format!("return {{ repos = {{ [\"acme/api\"] = {{ checkout = {:?} }} }}, max_rounds = 3 }}\n", repo.display().to_string())).unwrap();
+
+            struct Reset(Vec<(&'static str, Option<std::ffi::OsString>)>);
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    for (k, v) in self.0.drain(..).rev() {
+                        unsafe {
+                            match v {
+                                Some(val) => std::env::set_var(k, val),
+                                None => std::env::remove_var(k),
+                            }
+                        }
+                    }
+                }
+            }
+            let vars: [(&'static str, &std::path::Path); 4] =
+                [("WH_CONFIG", &cfg), ("WH_SETTINGS", &settings_file), ("WH_REVIEW_CONFIG", &review_lua), ("WH_BUILD_CONFIG", &build_lua)];
+            let mut prev = Vec::new();
+            for (k, p) in vars {
+                prev.push((k, std::env::var_os(k)));
+                unsafe { std::env::set_var(k, p) };
+            }
+            let _reset = Reset(prev);
+
+            let shared = Shared::new(crate::hub::test_core());
+            let app = router(shared.clone());
+
+            // GET /api/settings includes version; GET /api/settings/schema returns registry + values.
+            let (st, v) = get_json(&app, "/api/settings").await;
+            assert_eq!(st, StatusCode::OK);
+            assert_eq!(v["version"], json!(1));
+            let (st, sch) = get_json(&app, "/api/settings/schema").await;
+            assert_eq!(st, StatusCode::OK);
+            assert_eq!(sch["version"], json!(1));
+            assert!(sch.get("broken").is_none());
+
+            // Out-of-range int -> 400 with `{ error, key }`.
+            let (st, err) = post_json(&app, "/api/settings", json!({ "review": { "max_rounds": 40 } })).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{err}");
+            assert_eq!(err["key"], json!("review.max_rounds"));
+            assert_eq!(err["error"], json!("review.max_rounds is 1 to 10, not 40"));
+
+            // CAS save succeeds, then stale expect returns 409 with conflicts + version.
+            let (st, v) = post_json(&app, "/api/settings", json!({ "review": { "max_rounds": 5 }, "expect": { "review.max_rounds": 3 } })).await;
+            assert_eq!(st, StatusCode::OK, "{v}");
+            assert_eq!(v["version"], json!(2));
+            let (st, err) = post_json(&app, "/api/settings", json!({ "review": { "max_rounds": 6 }, "expect": { "review.max_rounds": 3 } })).await;
+            assert_eq!(st, StatusCode::CONFLICT, "{err}");
+            assert_eq!(err["conflicts"][0]["key"], json!("review.max_rounds"));
+            assert_eq!(err["conflicts"][0]["now"], json!(5));
+            assert_eq!(err["version"], json!(2));
+
+            // Meta toggle parity: POST /api/settings and POST /api/build/settings write the same value.
+            let (st, v) = post_json(&app, "/api/settings", json!({ "build": { "paused": true }, "expect": { "build.paused": false } })).await;
+            assert_eq!(st, StatusCode::OK, "{v}");
+            assert_eq!(shared.lock().store.meta_get("build.paused").unwrap().as_deref(), Some("1"));
+            let (st, _) = post_json(&app, "/api/build/settings", json!({ "paused": false })).await;
+            assert_eq!(st, StatusCode::OK);
+            assert_eq!(shared.lock().store.meta_get("build.paused").unwrap().as_deref(), Some("0"));
+
+            // Doc hash + base CAS 409.
+            let (st, d0) = get_json(&app, "/api/settings/doc?id=guide/pr-style.md").await;
+            assert_eq!(st, StatusCode::OK);
+            let h0 = d0["hash"].as_str().unwrap().to_string();
+            let (st, d1) = post_json(&app, "/api/settings/doc", json!({ "id": "guide/pr-style.md", "text": "# New style\n", "base": h0 })).await;
+            assert_eq!(st, StatusCode::OK, "{d1}");
+            let h1 = d1["hash"].as_str().unwrap().to_string();
+            assert_ne!(h0, h1);
+            let (st, err) = post_json(&app, "/api/settings/doc", json!({ "id": "guide/pr-style.md", "text": "# Stale\n", "base": h0 })).await;
+            assert_eq!(st, StatusCode::CONFLICT, "{err}");
+            assert_eq!(err["hash"], json!(h1));
+            assert_eq!(err["text"], json!("# New style\n"));
+
+            // History list, read, restore, and traversal refusal.
+            let (st, _) = post_json(&app, "/api/settings", json!({ "review": { "max_rounds": 7 } })).await;
+            assert_eq!(st, StatusCode::OK);
+            let (st, hist) = get_json(&app, "/api/settings/history?file=settings.json").await;
+            assert_eq!(st, StatusCode::OK, "{hist}");
+            let hid = hist[0]["id"].as_str().unwrap().to_string();
+            let resp =
+                app.clone().oneshot(Request::builder().uri(format!("/api/settings/history/{hid}")).header("host", "127.0.0.1:7500").body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = String::from_utf8(axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap().to_vec()).unwrap();
+            assert!(body.contains("\"max_rounds\": 5"), "{body}");
+            let (st, _) = post_json(&app, "/api/settings/history/restore", json!({ "id": hid })).await;
+            assert_eq!(st, StatusCode::OK);
+            assert_eq!(crate::settings::load_checked().unwrap()["review"]["max_rounds"], json!(5));
+            let (st, _) = post_json(&app, "/api/settings/history/restore", json!({ "id": "../settings.json" })).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST);
+
+            // Broken settings.json -> 422 with line/column, file untouched, schema carries `broken`.
+            let bad_json = "{\n  \"review\": { \"max_rounds\": 5 }\n  \"build\": {}\n}\n";
+            std::fs::write(&settings_file, bad_json).unwrap();
+            let (st, err) = post_json(&app, "/api/settings", json!({ "build": { "fix_loops": 4 } })).await;
+            assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+            assert_eq!(err["line"], json!(3));
+            assert!(err["column"].as_u64().unwrap() >= 1);
+            assert_eq!(std::fs::read_to_string(&settings_file).unwrap(), bad_json);
+            let (st, sch) = get_json(&app, "/api/settings/schema").await;
+            assert_eq!(st, StatusCode::OK);
+            assert_eq!(sch["broken"]["line"], json!(3));
+        });
     }
 }
