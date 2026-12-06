@@ -8,6 +8,7 @@ import { addEvent, emptyChange, merge } from "../src/follow.ts";
 import {
   brokenBanner,
   brokenControlReason,
+  sectionBrokenReason,
   conflictFrom409,
   docChangedInEvent,
   docConflictFrom409,
@@ -203,4 +204,18 @@ test("broken config disables controls in the broken file while leaving DB toggle
   assert.equal(brokenControlReason(brokenBuild, "build.paused"), null);
 
   assert.equal(brokenControlReason(null, "build.gates.plan"), null);
+
+  // Phone section-level notice shows once per affected section.
+  assert.equal(sectionBrokenReason(brokenSettings, "orders"), "Fix settings.json first");
+  assert.equal(sectionBrokenReason(brokenSettings, "gates"), "Fix settings.json first");
+  assert.equal(sectionBrokenReason(brokenSettings, "runtimes"), "Fix settings.json first");
+  assert.equal(sectionBrokenReason(brokenSettings, "agents"), "Fix settings.json first");
+  assert.equal(sectionBrokenReason(brokenSettings, "repos"), "Fix settings.json first");
+  assert.equal(sectionBrokenReason(brokenSettings, "guides"), null);
+  assert.equal(sectionBrokenReason(brokenReview, "orders"), "Fix review.lua first");
+  assert.equal(sectionBrokenReason(brokenReview, "gates"), null);
+  assert.equal(sectionBrokenReason(brokenReview, "runtimes"), null);
+  assert.equal(sectionBrokenReason(brokenBuild, "gates"), "Fix build.lua first");
+  assert.equal(sectionBrokenReason(brokenBuild, "orders"), null);
+  assert.equal(sectionBrokenReason(null, "gates"), null);
 });

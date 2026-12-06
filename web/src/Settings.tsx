@@ -36,6 +36,7 @@ import { LargeTitle } from "./mobile";
 import {
   brokenBanner,
   brokenControlReason,
+  sectionBrokenReason,
   conflictFrom409,
   docChangedInEvent,
   docConflictFrom409,
@@ -91,6 +92,7 @@ type Ctl = {
   lastEvent: { seq: number; changed: Set<string> };
   busy: string | null;
   lockFor: (key: string) => string | null;
+  sectionLock: (id: string) => string | null;
   openDoc: (id: string, fresh?: string) => void;
   openHistory: (file?: string) => void;
 };
@@ -204,6 +206,7 @@ export function SettingsView({ section }: { section?: string }) {
     lastEvent,
     busy,
     lockFor: (key) => brokenControlReason(activeBroken, key),
+    sectionLock: (id) => sectionBrokenReason(activeBroken, id),
     openDoc: (id, fresh) => setDoc({ id, fresh }),
     openHistory: (file) => setHistoryFile(file ?? "settings.json"),
     change: doChange,
@@ -447,7 +450,7 @@ function HistoryModal({ file, onClose, onRestored }: { file: string; onClose: ()
   );
 }
 
-function Section({ id, title, lead, action, children }: { id: string; title: string; lead?: ReactNode; action?: ReactNode; children: ReactNode }) {
+function Section({ id, title, lead, lockReason, action, children }: { id: string; title: string; lead?: ReactNode; lockReason?: string | null; action?: ReactNode; children: ReactNode }) {
   return (
     <section className="set-section" id={`set-${id}`}>
       <div className="set-head">
@@ -456,6 +459,7 @@ function Section({ id, title, lead, action, children }: { id: string; title: str
         {action}
       </div>
       {lead && <p className="set-lead">{lead}</p>}
+      <LockNote reason={lockReason} />
       {children}
     </section>
   );
@@ -510,25 +514,22 @@ function Seg<T extends string>({
 }) {
   const locked = !!lockReason;
   return (
-    <>
-      <span className={`seg seg-text set-seg${locked ? " is-disabled" : ""}`} role="radiogroup" aria-label={label} title={lockReason ?? undefined}>
-        {options.map((o) => (
-          <button
-            key={o.key}
-            role="radio"
-            aria-checked={value === o.key}
-            className={value === o.key ? "on" : ""}
-            disabled={disabled || locked || o.disabled}
-            title={lockReason ?? o.title}
-            onClick={() => !(disabled || locked || o.disabled) && value !== o.key && onPick(o.key)}
-          >
-            {o.label}
-            {o.note && <span className="rt-uninstalled">{o.note}</span>}
-          </button>
-        ))}
-      </span>
-      <LockNote reason={lockReason} />
-    </>
+    <span className={`seg seg-text set-seg${locked ? " is-disabled" : ""}`} role="radiogroup" aria-label={label} title={lockReason ?? undefined}>
+      {options.map((o) => (
+        <button
+          key={o.key}
+          role="radio"
+          aria-checked={value === o.key}
+          className={value === o.key ? "on" : ""}
+          disabled={disabled || locked || o.disabled}
+          title={lockReason ?? o.title}
+          onClick={() => !(disabled || locked || o.disabled) && value !== o.key && onPick(o.key)}
+        >
+          {o.label}
+          {o.note && <span className="rt-uninstalled">{o.note}</span>}
+        </button>
+      ))}
+    </span>
   );
 }
 
@@ -551,18 +552,15 @@ function Stepper({
 }) {
   const locked = !!lockReason;
   return (
-    <>
-      <span className={`set-stepper${locked ? " is-disabled" : ""}`} role="group" aria-label={label} title={lockReason ?? undefined}>
-        <button disabled={disabled || locked || value <= min} title={lockReason ?? undefined} onClick={() => onSet(value - 1)} aria-label={`Fewer ${label}`}>
-          −
-        </button>
-        <span className="set-step-n">{value}</span>
-        <button disabled={disabled || locked || value >= max} title={lockReason ?? undefined} onClick={() => onSet(value + 1)} aria-label={`More ${label}`}>
-          +
-        </button>
-      </span>
-      <LockNote reason={lockReason} />
-    </>
+    <span className={`set-stepper${locked ? " is-disabled" : ""}`} role="group" aria-label={label} title={lockReason ?? undefined}>
+      <button disabled={disabled || locked || value <= min} title={lockReason ?? undefined} onClick={() => onSet(value - 1)} aria-label={`Fewer ${label}`}>
+        −
+      </button>
+      <span className="set-step-n">{value}</span>
+      <button disabled={disabled || locked || value >= max} title={lockReason ?? undefined} onClick={() => onSet(value + 1)} aria-label={`More ${label}`}>
+        +
+      </button>
+    </span>
   );
 }
 
@@ -591,6 +589,7 @@ function Orders({ c }: { c: Ctl }) {
       id="orders"
       title="Standing orders"
       lead="What Wheelhouse does on its own, without asking first. They follow from the settings below; pause one to stop it starting anything new."
+      lockReason={c.sectionLock("orders")}
     >
       {groups.length === 0 && <div className="set-empty">No standing orders: Wheelhouse does nothing on its own until build.lua or review.lua sets some up.</div>}
       {groups.map(({ p, orders }) => {
@@ -655,7 +654,7 @@ function Gates({ c }: { c: Ctl }) {
   const b = c.s.build.config;
   if (!b) return null;
   return (
-    <Section id="gates" title="Gates" lead="Where a Build stops to ask you, and what it does on its own when it doesn't.">
+    <Section id="gates" title="Gates" lead="Where a Build stops to ask you, and what it does on its own when it doesn't." lockReason={c.sectionLock("gates")}>
       <div className="set-rows">
         {b.gates.map((g) => {
           const where = `gates.${g.key}`;
@@ -709,7 +708,7 @@ function Runtimes({ c }: { c: Ctl }) {
         ? "Not installed"
         : `${r.error?.trim() || "Connecting"}${r.agents > 0 ? ` · ${r.agents} agent${r.agents === 1 ? "" : "s"}` : ""}`;
   return (
-    <Section id="runtimes" title="Runtimes" lead="The terminals agents run in. Wheelhouse follows each one that's installed, and opens the agents it starts in one.">
+    <Section id="runtimes" title="Runtimes" lead="The terminals agents run in. Wheelhouse follows each one that's installed, and opens the agents it starts in one." lockReason={c.sectionLock("runtimes")}>
       <div className="set-rows">
         <Row label="New agents" note={rt.env ? <span className="set-sentence muted">WH_RUNTIME={rt.env} decides this for now.</span> : undefined}>
           <Seg
@@ -745,7 +744,7 @@ function Agents({ c }: { c: Ctl }) {
     c.change("agents.prereview", patchAt(["build", "prereview", "reviewers"], next), next.length ? `Pre-review: ${next.map(agentLabel).join(" and ")}` : "No pre-review: the PR opens without a blind review first");
   };
   return (
-    <Section id="agents" title="Agents" lead="Who does the work, and who checks it. Each runs in its own pane, in the runtime above.">
+    <Section id="agents" title="Agents" lead="Who does the work, and who checks it. Each runs in its own pane, in the runtime above." lockReason={c.sectionLock("agents")}>
       {b && (
         <div className="set-group">
           <div className="set-sub">
@@ -768,16 +767,13 @@ function Agents({ c }: { c: Ctl }) {
               {(() => {
                 const preLock = c.lockFor("build.prereview.reviewers");
                 return (
-                  <>
-                    <span className="set-chips" role="group" aria-label="Pre-review" title={preLock ?? undefined}>
-                      {AGENTS.map((a) => (
-                        <button key={a.key} className={`set-chip${pre.includes(a.key) ? " on" : ""}`} aria-pressed={pre.includes(a.key)} disabled={c.busy === "agents.prereview" || !!preLock} title={preLock ?? undefined} onClick={() => togglePre(a.key)}>
-                          {a.label}
-                        </button>
-                      ))}
-                    </span>
-                    <LockNote reason={preLock} />
-                  </>
+                  <span className="set-chips" role="group" aria-label="Pre-review" title={preLock ?? undefined}>
+                    {AGENTS.map((a) => (
+                      <button key={a.key} className={`set-chip${pre.includes(a.key) ? " on" : ""}`} aria-pressed={pre.includes(a.key)} disabled={c.busy === "agents.prereview" || !!preLock} title={preLock ?? undefined} onClick={() => togglePre(a.key)}>
+                        {a.label}
+                      </button>
+                    ))}
+                  </span>
                 );
               })()}
               <span className="set-sentence">{pre.length ? `${pre.map(agentLabel).join(" and ")} review${pre.length === 1 ? "s" : ""} the branch blind before the PR opens. Nothing is posted.` : "None: the PR opens without a blind review first."}</span>
@@ -993,7 +989,7 @@ function Posting({ c, slug }: { c: Ctl; slug?: string }) {
 function Repos({ c }: { c: Ctl }) {
   const slugs = repoSlugs(c.s);
   return (
-    <Section id="repos" title="Repos" lead="Each repo's rules for agents, its branch, its plan, the checks Wheelhouse runs itself, and its review guide.">
+    <Section id="repos" title="Repos" lead="Each repo's rules for agents, its branch, its plan, the checks Wheelhouse runs itself, and its review guide." lockReason={c.sectionLock("repos")}>
       {slugs.length === 0 && <div className="set-empty">No repos yet. Add one to build.lua or review.lua, with its checkout.</div>}
       {slugs.map((slug) => (
         <RepoCard key={slug} c={c} slug={slug} />
@@ -1092,7 +1088,6 @@ function RepoCard({ c, slug }: { c: Ctl; slug: string }) {
               markdownKeys(e);
             }}
           />
-          <LockNote reason={notesLock} />
           <div className="set-actions">
             <span className="set-sentence">{r && b ? "Builders, checkers and reviewers here read these first." : b ? "Builders and checkers here read these first." : "Reviewers here read these first."}</span>
             <span className="spacer" />
@@ -1143,7 +1138,6 @@ function RepoCard({ c, slug }: { c: Ctl; slug: string }) {
                 </button>
               )}
             </span>
-            <LockNote reason={baseLock} />
             {activeBaseConflict && (
               <ConflictNotice
                 conflict={activeBaseConflict}
@@ -1291,7 +1285,6 @@ function Checks({ c, slug, checks }: { c: Ctl; slug: string; checks: CheckSpec[]
           </button>
         )}
       </div>
-      <LockNote reason={lock} />
       {problem && !draft && <div className="set-err">{problem}</div>}
       <span className="set-sentence">Wheelhouse runs these itself, at the commit, before a PR opens or a round pushes, and writes down what it saw.</span>
       <Err c={c} where={where} />
@@ -1337,7 +1330,6 @@ function ReviewGuide({ c, slug }: { c: Ctl; slug: string }) {
           </button>
         )}
       </span>
-      <LockNote reason={lock} />
       <span className="set-sentence">{own.length ? "What reviewers here look for, beyond the usual: one of your guides." : "Write a guide of your own under Guides & briefs, then pick it here."}</span>
       <Here c={c} paths={[path]} part="review" where={where} what={`${slug}'s review guide`} />
       <Err c={c} where={where} />

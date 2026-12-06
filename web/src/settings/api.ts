@@ -244,6 +244,34 @@ export function brokenControlReason(
   return null;
 }
 
+/** Reason shown once under a Settings section heading on phone while a config file is broken. */
+export function sectionBrokenReason(
+  broken: { file?: string } | null | undefined,
+  sectionId: string,
+): string | null {
+  if (!broken) return null;
+  const file = broken.file || "settings.json";
+  switch (sectionId) {
+    case "orders":
+      return file === "settings.json" ? "Fix settings.json first" : file === "review.lua" ? "Fix review.lua first" : null;
+    case "gates":
+      return file === "settings.json" ? "Fix settings.json first" : file === "build.lua" ? "Fix build.lua first" : null;
+    case "runtimes":
+      return file === "settings.json" ? "Fix settings.json first" : null;
+    case "agents":
+    case "repos":
+      return file === "settings.json"
+        ? "Fix settings.json first"
+        : file === "review.lua"
+          ? "Fix review.lua first"
+          : file === "build.lua"
+            ? "Fix build.lua first"
+            : null;
+    default:
+      return null;
+  }
+}
+
 // ---- History API ----
 
 export function fetchHistory(file?: string): Promise<HistoryEntry[]> {

@@ -213,10 +213,10 @@
   cursor: default;
 }
 
-/* Reason line under disabled controls: tooltip on desktop, muted line on phone. */
+/* Reason line once under each affected section heading on phone; desktop uses per-control tooltips. */
 .set-lock-note {
   display: none;
-  margin-top: 4px;
+  margin: -4px 0 12px;
   font-size: 12px;
   color: var(--muted);
 }
