@@ -718,7 +718,7 @@ async fn open_in_rex(State(shared): State<Shared>, Path(id): Path<String>, axum:
         let p = core.mirror.panes.get(&b).ok_or_else(|| fail(StatusCode::CONFLICT, "the pane closed"))?;
         (p.session_id.clone(), p.block_id.clone(), p.window_id.clone())
     };
-    crate::runtime::for_id(&block).focus(&session, &block, window.as_deref()).await.map_err(internal)?;
+    crate::runtime::for_id(&block).focus(&session, &block, window.as_deref()).await.map_err(|e| fail(StatusCode::CONFLICT, format!("{e:#}")))?;
     Ok(Json(json!({ "ok": true })))
 }
 

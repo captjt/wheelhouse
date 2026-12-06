@@ -19,7 +19,7 @@
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
@@ -137,20 +137,41 @@ impl Herdr {
 
     /// Paste and press Enter: `hc send`, which waits out a person's
     /// unfinished draft and won't type into a program that's blocked.
+    /// Any failure that isn't a known pre-typing refusal may have already
+    /// typed into the terminal, so it's returned as `PastedNoEnter` and
+    /// never retried.
     pub async fn submit(&self, block: &str, text: &str) -> Result<()> {
         // After `--`, text that starts with `-` is text, never a flag.
-        self.hc(&["send", address(block), "--json", "--", text]).await.map(|_| ())
+        self.send_once(&["send", address(block), "--json", "--", text]).await
     }
 
     /// Paste and press Enter into the program's own dialog: `hc send
     /// --force`, which types even though it's blocked.
     pub async fn submit_into_dialog(&self, block: &str, text: &str) -> Result<()> {
-        self.hc(&["send", address(block), "--force", "--json", "--", text]).await.map(|_| ())
+        self.send_once(&["send", address(block), "--force", "--json", "--", text]).await
+    }
+
+    async fn send_once(&self, args: &[&str]) -> Result<()> {
+        if !installed() {
+            bail!("herdr-core isn't installed");
+        }
+        match self.hc(args).await {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                let msg = format!("{e:#}");
+                if refused_before_typing(&msg) { Err(e) } else { Err(super::PastedNoEnter(msg).into()) }
+            }
+        }
     }
 
     pub async fn keys(&self, block: &str, keys: &[&str]) -> Result<()> {
+        if keys.is_empty() {
+            bail!("hc keys: no keys given");
+        }
         let mut args = vec!["keys", address(block)];
-        args.extend(keys.iter().map(|k| hc_key(k)));
+        for k in keys {
+            args.push(hc_key(k)?);
+        }
         args.push("--json");
         self.hc(&args).await.map(|_| ())
     }
@@ -162,11 +183,14 @@ impl Herdr {
         Ok(all[all.len().saturating_sub(lines)..].join("\n"))
     }
 
-    /// The terminal's root status, read now. herdr-core's own record keeps
-    /// only the root; a subagent's records come with its events.
+    /// The terminal's status records, read now: root from `hc get`, merged
+    /// with the latest subagent records from `hc events` (`hc get` keeps
+    /// only the root record).
     pub async fn records(&self, block: &str) -> Result<Vec<Record>> {
+        let addr = address(block);
         let t = self.get(block).await?;
-        Ok(root_record(&t).into_iter().collect())
+        let sub = subagents_for(addr);
+        Ok(merge_records(root_record(&t), &sub))
     }
 
     /// Start `argv` in a new terminal labelled for the space `name` and
@@ -205,6 +229,9 @@ impl Herdr {
         let space = slug(name);
         let (tab, tab_name, new_tab) = match place {
             Place::Tab => (format!("{space}.{}", slug(label)), label.to_string(), true),
+            // `hc run` is layout-blind and has no split-direction flag: sharing
+            // the anchor's `herdr.tab` puts it in that tab wherever the Herdr
+            // app places splits (`dir` is ignored).
             Place::Beside { anchor, .. } => {
                 let a = self.get(anchor).await.context("the pane to open beside")?;
                 let labels = &a["labels"];
@@ -235,13 +262,38 @@ impl Herdr {
         let addr = v["address"].as_str().context("hc run: no address")?.to_string();
         if new_tab {
             // The app names a space it made after its first terminal's folder
-            // and a tab by its number; name them once it has placed this one.
+            // and a tab by its number; name them promptly once placed, retrying
+            // briefly in case the app hasn't adopted the terminal yet.
             let (space, tab, name, tab_name) = (space.clone(), tab.clone(), name.to_string(), tab_name);
             tokio::spawn(async move {
-                sleep(Duration::from_secs(3)).await;
+                if !app_bin().is_file() {
+                    return;
+                }
                 let h = Herdr;
-                let _ = h.app(&["do", "space.rename", &json!({ "id": space, "name": name }).to_string()]).await;
-                let _ = h.app(&["do", "tab.rename", &json!({ "id": tab, "name": tab_name }).to_string()]).await;
+                let mut space_ok = false;
+                let mut tab_ok = false;
+                let mut last_err = None;
+                for wait_ms in [250, 750, 2000] {
+                    sleep(Duration::from_millis(wait_ms)).await;
+                    if !space_ok {
+                        match h.app(&["do", "space.rename", &json!({ "id": space, "name": name }).to_string()]).await {
+                            Ok(_) => space_ok = true,
+                            Err(e) => last_err = Some(e),
+                        }
+                    }
+                    if !tab_ok {
+                        match h.app(&["do", "tab.rename", &json!({ "id": tab, "name": tab_name }).to_string()]).await {
+                            Ok(_) => tab_ok = true,
+                            Err(e) => last_err = Some(e),
+                        }
+                    }
+                    if space_ok && tab_ok {
+                        return;
+                    }
+                }
+                if let Some(e) = last_err {
+                    say!("Herdr app rename ({space}/{tab}): {e:#}");
+                }
             });
         }
         Ok(Created { session_id: format!("{SPACE}{space}"), window_id: Some(format!("{TAB}{tab}")), block_id: pane_id(&addr) })
@@ -255,8 +307,17 @@ impl Herdr {
     }
 
     pub async fn rename(&self, block: &str, name: &str) -> Result<()> {
+        let addr = address(block);
         let l = format!("wh.pane={name}");
-        self.hc(&["label", address(block), &l, "--json"]).await.map(|_| ())
+        self.hc(&["label", addr, &l, "--json"]).await?;
+        if app_bin().is_file()
+            && let Ok(t) = self.get(block).await
+            && let Some(tab) = t["labels"]["herdr.tab"].as_str().filter(|s| !s.is_empty())
+            && let Err(e) = self.app(&["do", "tab.rename", &json!({ "id": tab, "name": name }).to_string()]).await
+        {
+            say!("Herdr app tab.rename ({tab}): {e:#}");
+        }
+        Ok(())
     }
 
     async fn app(&self, args: &[&str]) -> Result<String> {
@@ -270,10 +331,11 @@ impl Herdr {
     /// Show the terminal in the Herdr app, in its tab, and bring the app
     /// to the front.
     pub async fn focus(&self, block: &str) -> Result<()> {
+        let addr = address(block);
         if !app_bin().is_file() {
-            bail!("the Herdr app isn't installed: the terminal is {} (`hc attach {}`)", address(block), address(block));
+            bail!("the Herdr app isn't installed: the terminal is {addr} (`hc attach {addr}`)");
         }
-        self.app(&["do", "agent.focus", &json!({ "terminal": address(block) }).to_string()]).await.context("the Herdr app isn't open")?;
+        self.app(&["do", "agent.focus", &json!({ "terminal": addr }).to_string()]).await.with_context(|| format!("the Herdr app isn't open: attach with `hc attach {addr}`"))?;
         let _ = tokio::process::Command::new("open").args(["-b", APP_BUNDLE]).status().await;
         Ok(())
     }
@@ -286,13 +348,87 @@ impl Herdr {
     }
 }
 
-/// Wheelhouse's key names in hc's spelling.
-fn hc_key(k: &str) -> &str {
-    match k {
+/// Whether a failed `hc send` definitely refused before typing any bytes.
+fn refused_before_typing(err: &str) -> bool {
+    if let Some(start) = err.find('{')
+        && let Ok(v) = serde_json::from_str::<Value>(&err[start..])
+        && let Some(kind) = v["error"]["kind"].as_str()
+    {
+        return matches!(kind, "blocked" | "agent_blocked" | "not_found" | "terminal_not_found" | "machine_unknown" | "invalid_args");
+    }
+    false
+}
+
+/// Wheelhouse's key names in hc's spelling. Rejects spellings real `hc keys`
+/// doesn't accept so a bad name fails loudly instead of slipping through.
+fn hc_key(k: &str) -> Result<&str> {
+    let mapped = match k {
         "escape" => "esc",
         "return" => "enter",
         other => other,
+    };
+    if is_valid_hc_key(mapped) { Ok(mapped) } else { bail!("unknown Herdr key: {k:?}") }
+}
+
+fn is_valid_hc_key(k: &str) -> bool {
+    if k.is_empty() {
+        return false;
     }
+    let mut rest = k;
+    while let Some((mod_, after)) = rest.split_once('+') {
+        if !matches!(mod_, "ctrl" | "alt" | "shift") || after.is_empty() {
+            return false;
+        }
+        rest = after;
+    }
+    matches!(
+        rest,
+        "enter"
+            | "esc"
+            | "tab"
+            | "backspace"
+            | "delete"
+            | "space"
+            | "up"
+            | "down"
+            | "left"
+            | "right"
+            | "home"
+            | "end"
+            | "pageup"
+            | "pagedown"
+            | "insert"
+            | "f1"
+            | "f2"
+            | "f3"
+            | "f4"
+            | "f5"
+            | "f6"
+            | "f7"
+            | "f8"
+            | "f9"
+            | "f10"
+            | "f11"
+            | "f12"
+    ) || (rest.len() == 1 && rest.bytes().next().is_some_and(|b| (0x21..=0x7e).contains(&b)))
+}
+
+/// Latest subagent status records per terminal address from `hc events`:
+/// `hc get` returns only the root record, so `Herdr::records` merges these in.
+static SUBAGENTS: std::sync::Mutex<BTreeMap<String, Vec<Record>>> = std::sync::Mutex::new(BTreeMap::new());
+
+fn subagents_for(addr: &str) -> Vec<Record> {
+    SUBAGENTS.lock().unwrap_or_else(|e| e.into_inner()).get(addr).cloned().unwrap_or_default()
+}
+
+fn sync_subagents(terms: &BTreeMap<String, Term>) {
+    let next: BTreeMap<String, Vec<Record>> =
+        terms.iter().filter(|(_, t)| t.rec["state"].as_str().is_none_or(|s| s == "live") && !t.sub.is_empty()).map(|(a, t)| (a.clone(), t.sub.clone())).collect();
+    *SUBAGENTS.lock().unwrap_or_else(|e| e.into_inner()) = next;
+}
+
+fn merge_records(root: Option<Record>, sub: &[Record]) -> Vec<Record> {
+    root.into_iter().chain(sub.iter().filter(|r| !r.is_root()).cloned()).collect()
 }
 
 /// A label value hc takes: the name, lowercased, with anything but
@@ -320,7 +456,7 @@ fn record_of(id: &str, v: &Value) -> Option<Record> {
         effective_app: None,
         title: str_of("title"),
         msg: str_of("msg"),
-        updated_at: str_of("updated_at"),
+        updated_at: str_of("updated_at").or_else(|| v["status_ms"].as_i64().and_then(crate::time::from_unix_ms)),
     })
 }
 
@@ -395,6 +531,7 @@ pub async fn follow(shared: Shared) {
     let mut said_missing = false;
     loop {
         if !installed() {
+            SUBAGENTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
             {
                 let mut core = shared.lock();
                 if core.mirror.link(Kind::Herdr).connected || !said_missing {
@@ -425,6 +562,56 @@ pub async fn follow(shared: Shared) {
     }
 }
 
+/// What applying one `hc events --json` line did.
+#[derive(Debug, PartialEq, Eq)]
+enum EventEffect {
+    Snapshot,
+    Changed,
+    Ignored,
+}
+
+/// Apply one parsed `hc events --json` line to `terms` and `stale`.
+/// Returns an error on `missed`, which tells the follower to resync from a
+/// fresh snapshot.
+fn apply_event(terms: &mut BTreeMap<String, Term>, stale: &mut BTreeMap<String, (u32, tokio::time::Instant)>, msg: &Value, now: tokio::time::Instant) -> Result<EventEffect> {
+    if let Some(all) = msg["terminals"].as_array() {
+        *terms = all.iter().filter_map(|t| Some((t["address"].as_str()?.to_string(), Term { rec: t.clone(), sub: vec![] }))).collect();
+        stale.clear();
+        return Ok(EventEffect::Snapshot);
+    }
+    match msg["method"].as_str() {
+        // Events were dropped: start again from a snapshot.
+        Some("missed") => bail!("hc missed events"),
+        Some("event") => {}
+        _ => return Ok(EventEffect::Ignored),
+    }
+    let p = &msg["params"];
+    let Some(addr) = p["terminal"].as_str().map(str::to_string) else { return Ok(EventEffect::Ignored) };
+    let data = &p["data"];
+    match p["type"].as_str().unwrap_or_default() {
+        "created" => {
+            terms.insert(addr.clone(), Term { rec: data.clone(), sub: vec![] });
+            stale.remove(&addr);
+        }
+        "removed" | "finished" => {
+            terms.remove(&addr);
+            stale.remove(&addr);
+        }
+        "status" => {
+            let t = terms.entry(addr.clone()).or_default();
+            t.rec["status"] = data["status"].clone();
+            t.rec["status_ms"] = json!(time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000);
+            t.sub = data["records"].as_object().map(|o| o.iter().filter(|(id, _)| !id.is_empty()).filter_map(|(id, r)| record_of(id, r)).collect()).unwrap_or_default();
+            stale.insert(addr, (0, now));
+        }
+        "labels" => terms.entry(addr).or_default().rec["labels"] = data["labels"].clone(),
+        "title" => terms.entry(addr).or_default().rec["title"] = data["title"].clone(),
+        "foreground" => terms.entry(addr).or_default().rec["foreground"] = data.clone(),
+        _ => return Ok(EventEffect::Ignored),
+    }
+    Ok(EventEffect::Changed)
+}
+
 async fn follow_once(shared: &Shared) -> Result<()> {
     let h = Herdr;
     let mut child = h.events()?;
@@ -433,65 +620,62 @@ async fn follow_once(shared: &Shared) -> Result<()> {
     let mut terms: BTreeMap<String, Term> = BTreeMap::new();
     let mut first = true;
     // Terminals whose status changed: read again with `hc get` for the
-    // exact report time the approval guard compares.
-    let mut stale: BTreeSet<String> = BTreeSet::new();
+    // exact report time the approval guard compares, retrying with backoff
+    // until it lands or the terminal goes away.
+    let mut stale: BTreeMap<String, (u32, tokio::time::Instant)> = BTreeMap::new();
     let mut tick = tokio::time::interval(Duration::from_millis(300));
     loop {
         tokio::select! {
             _ = tick.tick(), if !stale.is_empty() => {
-                for addr in std::mem::take(&mut stale) {
-                    let Ok(fresh) = h.get(&addr).await else { continue };
-                    if let Some(t) = terms.get_mut(&addr) {
-                        for k in ["status", "status_ms", "foreground", "labels", "title", "state"] {
-                            if let Some(v) = fresh.get(k) {
-                                t.rec[k] = v.clone();
+                let now = tokio::time::Instant::now();
+                let due: Vec<(String, u32)> = stale.iter().filter(|(addr, (_, at))| *at <= now && terms.contains_key(*addr)).map(|(a, (n, _))| (a.clone(), *n)).collect();
+                // Drop entries whose terminal is no longer tracked.
+                stale.retain(|addr, _| terms.contains_key(addr));
+                let mut updated = false;
+                for (addr, tries) in due {
+                    match h.get(&addr).await {
+                        Ok(fresh) => {
+                            stale.remove(&addr);
+                            if let Some(t) = terms.get_mut(&addr) {
+                                for k in ["status", "status_ms", "foreground", "labels", "title", "state"] {
+                                    if let Some(v) = fresh.get(k) {
+                                        t.rec[k] = v.clone();
+                                    }
+                                }
+                                updated = true;
+                            }
+                        }
+                        Err(e) => {
+                            let next_tries = tries.saturating_add(1);
+                            if tries == 0 {
+                                say!("Herdr refresh {addr} failed, will retry: {e:#}");
+                            }
+                            if terms.contains_key(&addr) {
+                                let shift = tries.min(4);
+                                let wait = Duration::from_millis(300u64.saturating_mul(1u64 << shift)).min(Duration::from_secs(5));
+                                stale.insert(addr, (next_tries, tokio::time::Instant::now() + wait));
                             }
                         }
                     }
                 }
-                publish(shared, &terms, false);
+                if updated {
+                    publish(shared, &terms, false);
+                }
             }
             line = lines.next_line() => {
                 let Some(line) = line? else { bail!("event stream ended") };
                 let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
-                if let Some(all) = msg["terminals"].as_array() {
-                    terms = all.iter().filter_map(|t| Some((t["address"].as_str()?.to_string(), Term { rec: t.clone(), sub: vec![] }))).collect();
-                    publish(shared, &terms, first);
-                    if first {
-                        say!("following Herdr");
+                match apply_event(&mut terms, &mut stale, &msg, tokio::time::Instant::now())? {
+                    EventEffect::Snapshot => {
+                        publish(shared, &terms, first);
+                        if first {
+                            say!("following Herdr");
+                        }
+                        first = false;
                     }
-                    first = false;
-                    continue;
+                    EventEffect::Changed => publish(shared, &terms, false),
+                    EventEffect::Ignored => {}
                 }
-                match msg["method"].as_str() {
-                    // Events were dropped: start again from a snapshot.
-                    Some("missed") => bail!("hc missed events"),
-                    Some("event") => {}
-                    _ => continue,
-                }
-                let p = &msg["params"];
-                let Some(addr) = p["terminal"].as_str().map(str::to_string) else { continue };
-                let data = &p["data"];
-                match p["type"].as_str().unwrap_or_default() {
-                    "created" => {
-                        terms.insert(addr, Term { rec: data.clone(), sub: vec![] });
-                    }
-                    "removed" | "finished" => {
-                        terms.remove(&addr);
-                    }
-                    "status" => {
-                        let t = terms.entry(addr.clone()).or_default();
-                        t.rec["status"] = data["status"].clone();
-                        t.rec["status_ms"] = json!(time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000);
-                        t.sub = data["records"].as_object().map(|o| o.iter().filter_map(|(id, r)| record_of(id, r)).collect()).unwrap_or_default();
-                        stale.insert(addr);
-                    }
-                    "labels" => terms.entry(addr).or_default().rec["labels"] = data["labels"].clone(),
-                    "title" => terms.entry(addr).or_default().rec["title"] = data["title"].clone(),
-                    "foreground" => terms.entry(addr).or_default().rec["foreground"] = data.clone(),
-                    _ => continue,
-                }
-                publish(shared, &terms, false);
             }
         }
     }
@@ -502,6 +686,7 @@ async fn follow_once(shared: &Shared) -> Result<()> {
 /// Herdr, so dockets whose terminals went away while the hub was down are
 /// released.
 fn publish(shared: &Shared, terms: &BTreeMap<String, Term>, first: bool) {
+    sync_subagents(terms);
     let m = build(terms);
     let mut core = shared.lock();
     let mut changed = core.mirror.replace(Kind::Herdr, m);
@@ -577,12 +762,75 @@ mod tests {
 
     #[test]
     fn keys_and_names() {
-        assert_eq!(hc_key("escape"), "esc");
-        assert_eq!(hc_key("1"), "1");
+        assert_eq!(hc_key("escape").unwrap(), "esc");
+        assert_eq!(hc_key("return").unwrap(), "enter");
+        assert_eq!(hc_key("1").unwrap(), "1");
+        assert_eq!(hc_key("left").unwrap(), "left");
+        assert_eq!(hc_key("right").unwrap(), "right");
+        assert_eq!(hc_key("up").unwrap(), "up");
+        assert_eq!(hc_key("ctrl+e").unwrap(), "ctrl+e");
+        assert_eq!(hc_key("alt+m").unwrap(), "alt+m");
+        assert_eq!(hc_key("backspace").unwrap(), "backspace");
+        for bad in ["", "meta+m", "bogus", "ctrl+", "ctrl+bogus", "\x1b"] {
+            assert!(hc_key(bad).is_err(), "{bad:?} should be rejected");
+        }
         assert_eq!(slug("wheelhouse-reviews"), "wheelhouse-reviews");
         assert_eq!(slug("D-12 · builder"), "d-12---builder");
         assert_eq!(address("herdr:t2h"), "t2h");
         assert_eq!(pane_id("t2h"), "herdr:t2h");
+    }
+
+    #[test]
+    fn send_refusals_vs_may_have_typed() {
+        assert!(refused_before_typing(r#"hc send: {"error":{"kind":"blocked","message":"blocked"}}"#));
+        assert!(refused_before_typing(r#"hc send: {"error":{"kind":"not_found","message":"no terminal"}}"#));
+        assert!(!refused_before_typing(r#"hc send: {"error":{"kind":"io","message":"send failed after typing"}}"#));
+        assert!(!refused_before_typing("hc send took over 30s"));
+    }
+
+    #[test]
+    fn incremental_events_update_terms_and_subagents() {
+        let mut terms = BTreeMap::new();
+        let mut stale = BTreeMap::new();
+        let now = tokio::time::Instant::now();
+
+        let snap = json!({"terminals": [{"address": "t1", "state": "live", "cwd": "/w", "labels": {"herdr.space": "s", "wh.pane": "a"}, "status": {"state": "idle", "app": "claude-code"}, "status_ms": 1000}]});
+        assert_eq!(apply_event(&mut terms, &mut stale, &snap, now).unwrap(), EventEffect::Snapshot);
+        assert!(terms.contains_key("t1"));
+
+        let created = json!({"method": "event", "params": {"terminal": "t2", "type": "created", "data": {"address": "t2", "state": "live", "cwd": "/w", "labels": {"herdr.space": "s", "wh.pane": "b"}, "status": {"state": "idle", "app": "claude-code"}, "status_ms": 2000}}});
+        assert_eq!(apply_event(&mut terms, &mut stale, &created, now).unwrap(), EventEffect::Changed);
+        assert!(terms.contains_key("t2"));
+
+        let status = json!({"method": "event", "params": {"terminal": "t2", "type": "status", "data": {
+            "status": {"state": "working", "app": "claude-code"},
+            "records": {
+                "": {"state": "working", "app": "claude-code"},
+                "sub1": {"state": "blocked", "kind": "permission", "app": "claude-code", "msg": "Run ls?", "updated_at": "2026-12-06T10:00:00Z"}
+            }
+        }}});
+        assert_eq!(apply_event(&mut terms, &mut stale, &status, now).unwrap(), EventEffect::Changed);
+        assert!(stale.contains_key("t2"));
+        assert_eq!(terms["t2"].sub.len(), 1);
+        assert_eq!(terms["t2"].sub[0].id, "sub1");
+        let merged = merge_records(root_record(&terms["t2"].rec), &terms["t2"].sub);
+        assert_eq!(merged.len(), 2);
+
+        let labels = json!({"method": "event", "params": {"terminal": "t2", "type": "labels", "data": {"labels": {"herdr.space": "s", "wh.pane": "critic"}}}});
+        assert_eq!(apply_event(&mut terms, &mut stale, &labels, now).unwrap(), EventEffect::Changed);
+        assert_eq!(terms["t2"].rec["labels"]["wh.pane"], "critic");
+
+        let fg = json!({"method": "event", "params": {"terminal": "t2", "type": "foreground", "data": {"name": "claude", "cwd": "/w/sub"}}});
+        assert_eq!(apply_event(&mut terms, &mut stale, &fg, now).unwrap(), EventEffect::Changed);
+        assert_eq!(terms["t2"].rec["foreground"]["cwd"], "/w/sub");
+
+        let finished = json!({"method": "event", "params": {"terminal": "t2", "type": "finished", "data": {}}});
+        assert_eq!(apply_event(&mut terms, &mut stale, &finished, now).unwrap(), EventEffect::Changed);
+        assert!(!terms.contains_key("t2"));
+        assert!(!stale.contains_key("t2"));
+
+        let missed = json!({"method": "missed", "params": {}});
+        assert!(apply_event(&mut terms, &mut stale, &missed, now).is_err());
     }
 
     #[tokio::test]
