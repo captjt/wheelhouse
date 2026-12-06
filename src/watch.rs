@@ -533,9 +533,9 @@ mod tests {
 
         // Schema also shows broken with line 0, column 0.
         let sch = crate::settings::schema(&shared);
-        assert_eq!(sch["broken"]["line"], json!(0));
-        assert_eq!(sch["broken"]["column"], json!(0));
-        assert!(sch["broken"]["error"].as_str().unwrap().starts_with("can't read settings.json:"));
+        assert_eq!(sch["broken"][0]["line"], json!(0));
+        assert_eq!(sch["broken"][0]["column"], json!(0));
+        assert!(sch["broken"][0]["error"].as_str().unwrap().starts_with("can't read settings.json:"));
 
         // Second poll stays quiet while still unreadable.
         std::thread::sleep(Duration::from_millis(220));
@@ -577,7 +577,7 @@ mod tests {
         assert!(shared.lock().review.config.is_some(), "cached review config must stay when review.lua fails to load");
 
         let sch = crate::settings::schema(&shared);
-        assert_eq!(sch["broken"]["file"], json!("review.lua"));
+        assert_eq!(sch["broken"][0]["file"], json!("review.lua"));
 
         // Fix review.lua -> emits recovery event without broken, clears cache, clears schema.broken.
         std::thread::sleep(Duration::from_millis(220));

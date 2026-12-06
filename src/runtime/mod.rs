@@ -188,7 +188,12 @@ pub(crate) fn drain_stderr(name: String, stderr: tokio::process::ChildStderr) ->
 /// Every runtime, for the apps and `wh status`: its name, whether it's
 /// followed, how many agents run in it, and whether new agents open there.
 pub fn status(m: &crate::mirror::Mirror) -> serde_json::Value {
-    let spawn = spawn_kind();
+    status_with_spawn(m, spawn_kind())
+}
+
+/// Pure in-memory runtime status using a pre-resolved `spawn` kind (no disk
+/// I/O, safe to call under the hub lock).
+pub fn status_with_spawn(m: &crate::mirror::Mirror, spawn: Kind) -> serde_json::Value {
     ALL.iter()
         .map(|&k| {
             let mut v = link_json(m, k);

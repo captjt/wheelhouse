@@ -140,7 +140,13 @@ fn list(section: Option<&str>, as_json: bool) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&items)?);
         return Ok(());
     }
-    if let Some(b) = schema.get("broken").filter(|v| v.is_object()) {
+    if let Some(arr) = schema.get("broken").and_then(Value::as_array) {
+        for b in arr {
+            let file = b["file"].as_str().unwrap_or("settings.json");
+            let err = b["error"].as_str().unwrap_or("broken config");
+            eprintln!("warning: {file}: {err}");
+        }
+    } else if let Some(b) = schema.get("broken").filter(|v| v.is_object()) {
         let file = b["file"].as_str().unwrap_or("settings.json");
         let err = b["error"].as_str().unwrap_or("broken config");
         eprintln!("warning: {file}: {err}");

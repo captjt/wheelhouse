@@ -35,7 +35,9 @@ import type { Change } from "./follow";
 import { LargeTitle } from "./mobile";
 import {
   brokenBanner,
+  brokenBanners,
   brokenControlReason,
+  normalizeBroken,
   sectionBrokenReason,
   conflictFrom409,
   docChangedInEvent,
@@ -177,16 +179,15 @@ export function SettingsView({ section }: { section?: string }) {
     );
   };
 
-  const activeBroken: BrokenConfig | null =
-    schema?.broken?.error
-      ? schema.broken
-      : data?.set_error
-        ? { file: "settings.json", error: data.set_error }
-        : data?.review.error
-          ? { file: "review.lua", error: data.review.error }
-          : data?.build.error
-            ? { file: "build.lua", error: data.build.error }
-            : null;
+  const activeBroken: BrokenConfig[] = (() => {
+    const list = normalizeBroken(schema?.broken);
+    if (list.length > 0) return list;
+    const out: BrokenConfig[] = [];
+    if (data?.set_error) out.push({ file: "settings.json", error: data.set_error });
+    if (data?.review.error) out.push({ file: "review.lua", error: data.review.error });
+    if (data?.build.error) out.push({ file: "build.lua", error: data.build.error });
+    return out;
+  })();
 
   const ctl: Ctl | null = data && {
     s: data,
@@ -326,27 +327,30 @@ function LockNote({ reason }: { reason?: string | null }) {
 }
 
 function BrokenBanner({ schema, data, onOpenHistory }: { schema: SettingsSchema | null; data: Settings; onOpenHistory: (file: string) => void }) {
-  const fromSchema = brokenBanner(schema?.broken);
-  const fallback =
-    fromSchema ??
-    (data.set_error
-      ? brokenBanner({ file: "settings.json", error: data.set_error })
-      : data.review.error
-        ? brokenBanner({ file: "review.lua", error: data.review.error })
-        : data.build.error
-          ? brokenBanner({ file: "build.lua", error: data.build.error })
-          : null);
-  if (!fallback) return null;
+  const fromSchema = brokenBanners(schema?.broken);
+  const items =
+    fromSchema.length > 0
+      ? fromSchema
+      : [
+          data.set_error ? brokenBanner({ file: "settings.json", error: data.set_error }) : null,
+          data.review.error ? brokenBanner({ file: "review.lua", error: data.review.error }) : null,
+          data.build.error ? brokenBanner({ file: "build.lua", error: data.build.error }) : null,
+        ].filter((b): b is NonNullable<typeof b> => b !== null);
+  if (items.length === 0) return null;
   return (
-    <div className="set-broken" role="alert">
-      <div className="set-broken-main">
-        <div className="set-broken-head">{fallback.heading}</div>
-        {fallback.detail && <div className="set-broken-detail">{fallback.detail}</div>}
-      </div>
-      <button className="btn btn-small set-broken-action" onClick={() => onOpenHistory(fallback.canHistory ? fallback.file : "settings.json")}>
-        Open history
-      </button>
-    </div>
+    <>
+      {items.map((item) => (
+        <div key={item.file} className="set-broken" role="alert">
+          <div className="set-broken-main">
+            <div className="set-broken-head">{item.heading}</div>
+            {item.detail && <div className="set-broken-detail">{item.detail}</div>}
+          </div>
+          <button className="btn btn-small set-broken-action" onClick={() => onOpenHistory(item.canHistory ? item.file : "settings.json")}>
+            Open history
+          </button>
+        </div>
+      ))}
+    </>
   );
 }
 

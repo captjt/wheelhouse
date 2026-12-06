@@ -202,7 +202,7 @@ code_422=$(curl -sS -o "$t/broken.json" -w '%{http_code}' -H 'x-wheelhouse: 1' -
 [ "$code_422" = 422 ] || fail "expected 422 on broken settings.json, got $code_422: $(cat "$t/broken.json")"
 jq -e '.line == 5 and .column >= 1' "$t/broken.json" >/dev/null || fail "422 body missing line/column: $(cat "$t/broken.json")"
 [ "$(cat "$t/cfg/settings.json")" = "$broken_before" ] || fail "broken settings.json was modified!"
-api "$base/api/settings/schema" | jq -e '.broken.line == 5 and .broken.column >= 1' >/dev/null || fail "schema missing broken banner"
+api "$base/api/settings/schema" | jq -e '.broken[0].line == 5 and .broken[0].column >= 1' >/dev/null || fail "schema missing broken banner"
 # Restore valid JSON via history restore (using the backup made before the race save).
 sleep 0.25
 prev=$(ev_count)
@@ -222,7 +222,7 @@ prev=$(ev_count)
 good_lua=$(cat "$t/cfg/review.lua")
 printf 'return { broken = [[\n' >"$t/cfg/review.lua"
 ev=$(wait_event "$prev" '.broken.file == "review.lua" and (.changed | index("file:review.lua"))' 2000) || fail "watcher didn't emit broken review.lua event"
-api "$base/api/settings/schema" | jq -e '.broken.file == "review.lua"' >/dev/null || fail "schema didn't report broken review.lua"
+api "$base/api/settings/schema" | jq -e 'any(.broken[]?; .file == "review.lua")' >/dev/null || fail "schema didn't report broken review.lua"
 sleep 0.25
 prev=$(ev_count)
 printf '%s\n-- restored\n' "$good_lua" >"$t/cfg/review.lua"

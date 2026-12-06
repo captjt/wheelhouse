@@ -28,7 +28,7 @@ export type BrokenConfig = {
 
 export type SettingsSchema = {
   version: number;
-  broken?: BrokenConfig | null;
+  broken?: BrokenConfig[] | BrokenConfig | null;
   settings: SchemaEntry[];
 };
 
@@ -208,7 +208,13 @@ export function cleanBrokenDetail(file: string, error: string, line?: number, co
   return d ? d : null;
 }
 
-/** Format a `broken` object from `/api/settings/schema` for the Settings banner. */
+/** Normalize `schema.broken` (list or legacy single object) into a list. */
+export function normalizeBroken(broken: BrokenConfig[] | BrokenConfig | null | undefined): BrokenConfig[] {
+  if (!broken) return [];
+  return Array.isArray(broken) ? broken.filter((b) => Boolean(b && b.error)) : broken.error ? [broken] : [];
+}
+
+/** Format a single `broken` object from `/api/settings/schema` for the Settings banner. */
 export function brokenBanner(broken: BrokenConfig | null | undefined): { file: string; heading: string; detail: string | null; canHistory: boolean } | null {
   if (!broken || !broken.error) return null;
   const file = broken.file || "settings.json";
@@ -227,46 +233,60 @@ export function brokenBanner(broken: BrokenConfig | null | undefined): { file: s
   };
 }
 
+/** Format all broken config entries from `/api/settings/schema`. */
+export function brokenBanners(broken: BrokenConfig[] | BrokenConfig | null | undefined): { file: string; heading: string; detail: string | null; canHistory: boolean }[] {
+  return normalizeBroken(broken)
+    .map((b) => brokenBanner(b))
+    .filter((b): b is { file: string; heading: string; detail: string | null; canHistory: boolean } => b !== null);
+}
+
 const DB_KEYS = new Set(["review.paused", "review.enabled", "review.post_override", "build.paused"]);
 
-/** Reason a setting control is disabled while a config file is broken, or null when editable. */
+/** Reason a setting control is disabled while any config file is broken, or null when editable. */
 export function brokenControlReason(
-  broken: { file?: string } | null | undefined,
+  broken: { file?: string } | { file?: string }[] | null | undefined,
   key: string,
   source?: SchemaSource,
 ): string | null {
   if (!broken) return null;
   if (source === "db" || DB_KEYS.has(key)) return null;
-  const file = broken.file || "settings.json";
-  if (file === "settings.json") return "Fix settings.json first";
-  if (file === "review.lua" && key.startsWith("review.")) return "Fix review.lua first";
-  if (file === "build.lua" && key.startsWith("build.")) return "Fix build.lua first";
+  const list = Array.isArray(broken) ? broken : [broken];
+  for (const b of list) {
+    const file = b.file || "settings.json";
+    if (file === "settings.json") return "Fix settings.json first";
+  }
+  for (const b of list) {
+    const file = b.file || "settings.json";
+    if (file === "review.lua" && key.startsWith("review.")) return "Fix review.lua first";
+    if (file === "build.lua" && key.startsWith("build.")) return "Fix build.lua first";
+  }
   return null;
 }
 
-/** Reason shown once under a Settings section heading on phone while a config file is broken. */
+/** Reason shown once under a Settings section heading on phone while any config file is broken. */
 export function sectionBrokenReason(
-  broken: { file?: string } | null | undefined,
+  broken: { file?: string } | { file?: string }[] | null | undefined,
   sectionId: string,
 ): string | null {
   if (!broken) return null;
-  const file = broken.file || "settings.json";
+  const list = Array.isArray(broken) ? broken : [broken];
+  const files = new Set(list.map((b) => b.file || "settings.json"));
+  if (files.has("settings.json")) {
+    return ["orders", "gates", "runtimes", "agents", "repos"].includes(sectionId) ? "Fix settings.json first" : null;
+  }
   switch (sectionId) {
     case "orders":
-      return file === "settings.json" ? "Fix settings.json first" : file === "review.lua" ? "Fix review.lua first" : null;
+      return files.has("review.lua") ? "Fix review.lua first" : null;
     case "gates":
-      return file === "settings.json" ? "Fix settings.json first" : file === "build.lua" ? "Fix build.lua first" : null;
+      return files.has("build.lua") ? "Fix build.lua first" : null;
     case "runtimes":
-      return file === "settings.json" ? "Fix settings.json first" : null;
+      return null;
     case "agents":
     case "repos":
-      return file === "settings.json"
-        ? "Fix settings.json first"
-        : file === "review.lua"
-          ? "Fix review.lua first"
-          : file === "build.lua"
-            ? "Fix build.lua first"
-            : null;
+      if (files.has("review.lua") && files.has("build.lua")) return "Fix review.lua and build.lua first";
+      if (files.has("review.lua")) return "Fix review.lua first";
+      if (files.has("build.lua")) return "Fix build.lua first";
+      return null;
     default:
       return null;
   }

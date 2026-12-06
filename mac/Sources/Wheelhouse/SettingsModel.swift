@@ -208,6 +208,14 @@ enum SettingsLive {
         return d.isEmpty ? nil : d
     }
 
+    static func brokenInfos(from broken: JSON?) -> [BrokenInfo] {
+        guard let broken, broken.exists else { return [] }
+        if case .array(let arr) = broken {
+            return arr.compactMap { brokenInfo(from: $0) }
+        }
+        return brokenInfo(from: broken).map { [$0] } ?? []
+    }
+
     static func brokenInfo(from broken: JSON?) -> BrokenInfo? {
         guard let broken, broken.exists, let err = broken["error"].text else { return nil }
         let file = broken["file"].text ?? "settings.json"
@@ -222,13 +230,17 @@ enum SettingsLive {
 
     private static let dbKeys: Set<String> = ["review.paused", "review.enabled", "review.post_override", "build.paused"]
 
-    static func brokenControlReason(broken: BrokenInfo?, key: String, source: String? = nil) -> String? {
-        guard let broken else { return nil }
+    static func brokenControlReason(broken: [BrokenInfo], key: String, source: String? = nil) -> String? {
+        if broken.isEmpty { return nil }
         if source == "db" || dbKeys.contains(key) { return nil }
-        if broken.file == "settings.json" { return "Fix settings.json first" }
-        if broken.file == "review.lua", key.hasPrefix("review.") { return "Fix review.lua first" }
-        if broken.file == "build.lua", key.hasPrefix("build.") { return "Fix build.lua first" }
+        if broken.contains(where: { $0.file == "settings.json" }) { return "Fix settings.json first" }
+        if broken.contains(where: { $0.file == "review.lua" }), key.hasPrefix("review.") { return "Fix review.lua first" }
+        if broken.contains(where: { $0.file == "build.lua" }), key.hasPrefix("build.") { return "Fix build.lua first" }
         return nil
+    }
+
+    static func brokenControlReason(broken: BrokenInfo?, key: String, source: String? = nil) -> String? {
+        brokenControlReason(broken: broken.map { [$0] } ?? [], key: key, source: source)
     }
 
     static func schemaValue(in schema: JSON?, key: String) -> JSON? {
@@ -337,22 +349,26 @@ final class SettingsModel {
     var docs: [SettingsDoc] { (view?["docs"].array ?? []).map(SettingsDoc.init) }
     func doc(_ id: String?) -> SettingsDoc? { docs.first { $0.id == id } }
 
-    var broken: SettingsLive.BrokenInfo? {
-        if let info = SettingsLive.brokenInfo(from: schema?["broken"]) { return info }
-        if let e = view?["set_error"].text {
-            return SettingsLive.brokenInfo(from: .object(["file": .string("settings.json"), "error": .string(e)]))
+    var brokenList: [SettingsLive.BrokenInfo] {
+        let fromSchema = SettingsLive.brokenInfos(from: schema?["broken"])
+        if !fromSchema.isEmpty { return fromSchema }
+        var out: [SettingsLive.BrokenInfo] = []
+        if let e = view?["set_error"].text, let info = SettingsLive.brokenInfo(from: .object(["file": .string("settings.json"), "error": .string(e)])) {
+            out.append(info)
         }
-        if let e = view?["review"]["error"].text {
-            return SettingsLive.brokenInfo(from: .object(["file": .string("review.lua"), "error": .string(e)]))
+        if let e = view?["review"]["error"].text, let info = SettingsLive.brokenInfo(from: .object(["file": .string("review.lua"), "error": .string(e)])) {
+            out.append(info)
         }
-        if let e = view?["build"]["error"].text {
-            return SettingsLive.brokenInfo(from: .object(["file": .string("build.lua"), "error": .string(e)]))
+        if let e = view?["build"]["error"].text, let info = SettingsLive.brokenInfo(from: .object(["file": .string("build.lua"), "error": .string(e)])) {
+            out.append(info)
         }
-        return nil
+        return out
     }
 
+    var broken: SettingsLive.BrokenInfo? { brokenList.first }
+
     func lockReason(for key: String) -> String? {
-        SettingsLive.brokenControlReason(broken: broken, key: key)
+        SettingsLive.brokenControlReason(broken: brokenList, key: key)
     }
 
     /// build.lua or review.lua, by name.

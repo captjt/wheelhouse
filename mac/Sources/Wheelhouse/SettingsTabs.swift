@@ -132,41 +132,44 @@ struct ConfigProblems: View {
     @State private var historyFile: String?
 
     var body: some View {
-        let broken = model.broken
+        let brokenItems = model.brokenList
+        let brokenFiles = Set(brokenItems.map(\.file))
         let extra: [(String, String)] = [
             model.view?["set_error"].text.map { ("settings.json", $0) },
             model.view?["build"]["error"].text.map { (model.lua("build"), $0) },
             model.view?["review"]["error"].text.map { (model.lua("review"), $0) },
-        ].compactMap { $0 }.filter { $0.0 != broken?.file }
+        ].compactMap { $0 }.filter { !brokenFiles.contains($0.0) }
 
         if let e = model.loadError {
             Section { Label("Can't read the settings: \(e)", systemImage: "exclamationmark.triangle.fill").foregroundStyle(K.error) }
         }
-        if let broken {
-            Section {
-                HStack(alignment: .top, spacing: 10) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(K.error)
-                        .padding(.top, 2)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(broken.heading)
-                            .font(.system(size: 12.5, weight: .semibold))
+        if !brokenItems.isEmpty {
+            ForEach(brokenItems, id: \.file) { broken in
+                Section {
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
                             .foregroundStyle(K.error)
-                        if let detail = broken.detail {
-                            Text(detail)
-                                .font(.system(size: 11.5, design: .monospaced))
-                                .foregroundStyle(K.muted)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .textSelection(.enabled)
+                            .padding(.top, 2)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(broken.heading)
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundStyle(K.error)
+                            if let detail = broken.detail {
+                                Text(detail)
+                                    .font(.system(size: 11.5, design: .monospaced))
+                                    .foregroundStyle(K.muted)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .textSelection(.enabled)
+                            }
                         }
+                        Spacer(minLength: 8)
+                        Button("Open history") {
+                            historyFile = broken.canHistory ? broken.file : "settings.json"
+                        }
+                        .controlSize(.small)
                     }
-                    Spacer(minLength: 8)
-                    Button("Open history") {
-                        historyFile = broken.canHistory ? broken.file : "settings.json"
-                    }
-                    .controlSize(.small)
+                    .padding(.vertical, 2)
                 }
-                .padding(.vertical, 2)
             }
             .sheet(isPresented: Binding(get: { historyFile != nil }, set: { if !$0 { historyFile = nil } })) {
                 SettingsHistorySheet(file: historyFile ?? "settings.json")

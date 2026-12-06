@@ -100,9 +100,19 @@ pub fn parse_settings_json(s: &str) -> Result<Value, SettingsError> {
 /// Read and parse `settings.json`, returning `{}` when missing or
 /// [`SettingsError::Broken`] when the file exists and doesn't parse.
 pub fn load_checked() -> Result<Value, SettingsError> {
-    match std::fs::read_to_string(path()) {
-        Ok(s) => parse_settings_json(&s),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(json!({})),
+    load_checked_with_bytes().map(|(v, _)| v)
+}
+
+/// Read `settings.json` raw bytes and parse them, keeping the exact bytes read
+/// so `apply_change` can detect external hand edits made during validation.
+fn load_checked_with_bytes() -> Result<(Value, Option<Vec<u8>>), SettingsError> {
+    match std::fs::read(path()) {
+        Ok(bytes) => {
+            let s = std::str::from_utf8(&bytes).map_err(|e| SettingsError::Broken { error: format!("settings.json isn't UTF-8: {e}"), line: 1, column: 1 })?;
+            let v = parse_settings_json(s)?;
+            Ok((v, Some(bytes)))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((json!({}), None)),
         Err(e) => Err(SettingsError::Internal(e.into())),
     }
 }
@@ -203,27 +213,67 @@ fn lua_raw() -> Result<(Value, Value)> {
     Ok((r, b))
 }
 
+/// Dump only the Lua config files needed (`need_review`, `need_build`),
+/// returning `Value::Null` / `{}` for any file not needed or when optional
+/// review.lua is broken during a Build-only save.
+fn lua_raw_scoped(need_review: bool, need_build: bool) -> Result<(Value, Value)> {
+    let rp = crate::review::config::path();
+    let bp = crate::build::config::path();
+    let r = if need_review {
+        if rp.exists() { crate::review::lua::dump(&rp)? } else { Value::Null }
+    } else if need_build && rp.exists() {
+        // Best-effort: Build inherits repos from review.lua when healthy, but a
+        // broken review.lua must not block Build-only saves.
+        crate::review::lua::dump(&rp).unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
+    let b = if need_build && bp.exists() { crate::review::lua::dump(&bp)? } else { json!({}) };
+    Ok((r, b))
+}
+
 /// Whether `s` (all of settings.json) loads with the Lua under it.
 pub fn check(s: &Value) -> Result<()> {
+    check_for_patch(s, s)
+}
+
+/// Validate only the protocol(s) touched by `patch` so a broken `review.lua`
+/// never blocks Build or top-level (`runtime`, `prices`) saves.
+pub(crate) fn check_for_patch(s: &Value, patch: &Value) -> Result<()> {
     if !s["runtime"].is_null() {
         let Some((rt, _)) = registry::find("runtime") else { bail!("runtime missing from registry") };
         rt.kind.validate("runtime", &s["runtime"]).map_err(|e| anyhow!("{e}"))?;
     }
-    let (rraw, braw) = lua_raw()?;
-    let review = if rraw.is_null() {
-        if s["review"].as_object().is_some_and(|o| !o.is_empty()) {
-            bail!("Review isn't set up (there's no review.lua), so its settings can't change yet");
+    let touches_review = patch.get("review").is_some();
+    let touches_build = patch.get("build").is_some();
+    if !touches_review && !touches_build {
+        return Ok(());
+    }
+    let (rraw, braw) = lua_raw_scoped(touches_review, touches_build)?;
+    let review = if touches_review {
+        if rraw.is_null() {
+            if s["review"].as_object().is_some_and(|o| !o.is_empty()) {
+                bail!("Review isn't set up (there's no review.lua), so its settings can't change yet");
+            }
+            None
+        } else {
+            let mut r = rraw;
+            lay(&mut r, &s["review"]);
+            Some(crate::review::config::from_value(crate::review::config::path(), r).context("Review's settings")?)
         }
-        None
-    } else {
+    } else if !rraw.is_null() {
         let mut r = rraw;
         lay(&mut r, &s["review"]);
-        Some(crate::review::config::from_value(crate::review::config::path(), r).context("Review's settings")?)
+        crate::review::config::from_value(crate::review::config::path(), r).ok()
+    } else {
+        None
     };
-    let mut b = braw;
-    lay(&mut b, &s["build"]);
-    let bp = crate::build::config::path();
-    crate::build::config::from_value(bp.exists().then_some(bp), b, review.as_ref()).context("Build's settings")?;
+    if touches_build {
+        let mut b = braw;
+        lay(&mut b, &s["build"]);
+        let bp = crate::build::config::path();
+        crate::build::config::from_value(bp.exists().then_some(bp), b, review.as_ref()).context("Build's settings")?;
+    }
     Ok(())
 }
 
@@ -317,10 +367,12 @@ fn check_meta_preconditions(shared: &Shared, change: &MetaChange) -> Result<(), 
     Ok(())
 }
 
-/// Apply DB meta toggles under `Core`'s lock, bumping `settings_version`,
-/// emitting the `settings` event, and waking protocol loops. Used by
-/// `/api/build/settings`, `/api/review/settings`, and `POST /api/settings`.
+/// Apply DB meta toggles under `settings_lock` then `Core`'s lock (documented
+/// lock order), bumping `settings_version`, emitting the `settings` event, and
+/// waking protocol loops. Used by `/api/build/settings` and `/api/review/settings`.
 pub fn apply_meta(shared: &Shared, change: &MetaChange) -> Result<Vec<String>, SettingsError> {
+    let io_lock = shared.lock().settings_lock.clone();
+    let _watch_guard = io_lock.lock().unwrap_or_else(|e| e.into_inner());
     check_meta_preconditions(shared, change)?;
     let mut core = shared.lock();
     let changed = write_meta_locked(&mut core, change)?;
@@ -447,6 +499,16 @@ pub struct ChangeOutcome {
 /// Serialized on `core.settings_lock` (not `Core`'s main mutex) so racing saves
 /// never interleave and `Core`'s lock is never held across file I/O or Lua.
 pub fn apply_change(shared: &Shared, body: &Value) -> Result<ChangeOutcome, SettingsError> {
+    apply_change_with_hooks(shared, body, || {}, None)
+}
+
+#[allow(clippy::type_complexity)]
+fn apply_change_with_hooks<F: FnOnce()>(
+    shared: &Shared,
+    body: &Value,
+    before_write: F,
+    meta_writer: Option<fn(&mut crate::hub::Core, &MetaChange) -> Result<Vec<String>, SettingsError>>,
+) -> Result<ChangeOutcome, SettingsError> {
     let io_lock = shared.lock().settings_lock.clone();
     let mut watch_state = io_lock.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -454,7 +516,8 @@ pub fn apply_change(shared: &Shared, body: &Value) -> Result<ChangeOutcome, Sett
         return Err(SettingsError::Bad { error: "a change is an object: { \"build\": {…}, \"review\": {…} }".into(), key: None });
     };
 
-    // Extract optional `expect` map before validating the patch keys.
+    // Extract optional `expect` map and validate every key against the registry
+    // (+ `build.gates.<gate>`) before touching files or Lua.
     let expect: Option<&Map<String, Value>> = match obj.get("expect") {
         None | Some(Value::Null) => None,
         Some(Value::Object(m)) => Some(m),
@@ -462,6 +525,13 @@ pub fn apply_change(shared: &Shared, body: &Value) -> Result<ChangeOutcome, Sett
             return Err(SettingsError::Bad { error: format!("expect must be an object, not {other}"), key: Some("expect".into()) });
         }
     };
+    let mut expect_targets: Vec<(&str, ExpectTarget, &Value)> = Vec::new();
+    if let Some(exp) = expect {
+        for (k, want) in exp {
+            let target = validate_expect_key(k)?;
+            expect_targets.push((k.as_str(), target, want));
+        }
+    }
     let mut patch_map = obj.clone();
     patch_map.remove("expect");
 
@@ -469,8 +539,10 @@ pub fn apply_change(shared: &Shared, body: &Value) -> Result<ChangeOutcome, Sett
     let file_patch = Value::Object(validated.settings_patch);
     let has_file_patch = file_patch.as_object().is_some_and(|m| !m.is_empty());
 
-    // Parse guard: never save over a broken settings.json.
-    let mut cur_settings = if has_file_patch || expect.is_some() { load_checked()? } else { json!({}) };
+    // Parse guard: never save over a broken settings.json. Keep the exact raw
+    // bytes read so we can detect an external hand edit before renaming.
+    let (mut cur_settings, read_bytes) = if has_file_patch || expect.is_some() { load_checked_with_bytes()? } else { (json!({}), None) };
+    let orig_settings = cur_settings.clone();
 
     // Build MetaChange from any `Store::Meta` keys in the patch, plus clearing
     // `review.post_override` whenever `review.post` is changed in settings.json.
@@ -491,18 +563,19 @@ pub fn apply_change(shared: &Shared, body: &Value) -> Result<ChangeOutcome, Sett
         meta_change.review_post = Some("config".into());
     }
 
-    // Compare-and-set check against current effective values. Never guess when
-    // Lua fails to read: surface the Lua error as 422 instead of a false 409.
-    if let Some(exp) = expect
-        && !exp.is_empty()
-    {
-        let (rraw, braw) = lua_raw().map_err(|e| SettingsError::Broken { error: format!("{e:#}"), line: 1, column: 1 })?;
+    // Compare-and-set check against current effective values. Only dump the
+    // Lua file(s) needed by the expected keys, and never guess when a required
+    // Lua file fails to load: surface the Lua error as 422 instead of a false 409.
+    if !expect_targets.is_empty() {
+        let need_review = expect_targets.iter().any(|(k, _, _)| k.starts_with("review."));
+        let need_build = expect_targets.iter().any(|(k, _, _)| k.starts_with("build."));
+        let (rraw, braw) = lua_raw_scoped(need_review, need_build).map_err(|e| SettingsError::Broken { error: format!("{e:#}"), line: 1, column: 1 })?;
         let meta = MetaSnap::read(&shared.lock());
         let mut conflicts = Vec::new();
-        for (k, want) in exp {
-            let now = effective_value_for_key(k, &cur_settings, &rraw, &braw, &meta);
+        for (k, target, want) in &expect_targets {
+            let now = effective_value_for_target(target, &cur_settings, &rraw, &braw, &meta);
             if !values_equal_for_cas(k, &now, want) {
-                conflicts.push(Conflict { key: k.clone(), now });
+                conflicts.push(Conflict { key: (*k).to_string(), now });
             }
         }
         if !conflicts.is_empty() {
@@ -516,6 +589,7 @@ pub fn apply_change(shared: &Shared, body: &Value) -> Result<ChangeOutcome, Sett
         check_meta_preconditions(shared, &meta_change)?;
     }
 
+    let file_changed: Vec<String> = validated.touched_keys.iter().filter(|k| registry::find(k).is_none_or(|(s, _)| s.store == Store::Settings)).cloned().collect();
     let mut changed = validated.touched_keys;
     if has_file_patch {
         check_checkouts(&file_patch)?;
@@ -525,28 +599,78 @@ pub fn apply_change(shared: &Shared, body: &Value) -> Result<ChangeOutcome, Sett
         merge(&mut cur_settings, &file_patch);
         prune(&mut cur_settings);
         check_prices(&file_patch, &cur_settings).map_err(|e| SettingsError::Bad { error: format!("{e:#}"), key: Some("prices".into()) })?;
-        check(&cur_settings).map_err(|e| SettingsError::Bad { error: format!("{e:#}"), key: None })?;
-        keep(&path()).map_err(SettingsError::Internal)?;
+        check_for_patch(&cur_settings, &file_patch).map_err(|e| SettingsError::Bad { error: format!("{e:#}"), key: None })?;
+
+        // Test hook to simulate an external hand edit during validation.
+        before_write();
+
+        // Re-read raw bytes immediately before writing: if an external editor
+        // saved settings.json while we were validating, refuse to overwrite it.
+        let sp = path();
+        let now_bytes = match std::fs::read(&sp) {
+            Ok(b) => Some(b),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(SettingsError::Internal(e.into())),
+        };
+        if now_bytes != read_bytes {
+            let now_val = match &now_bytes {
+                None => json!({}),
+                Some(b) => {
+                    let s = std::str::from_utf8(b).map_err(|e| SettingsError::Broken { error: format!("settings.json isn't UTF-8: {e}"), line: 1, column: 1 })?;
+                    parse_settings_json(s)?
+                }
+            };
+            let drifted = diff_settings_keys(&orig_settings, &now_val);
+            let (rraw, braw) = lua_raw_scoped(false, false).unwrap_or((Value::Null, json!({})));
+            let meta = MetaSnap::read(&shared.lock());
+            let mut conflicts = Vec::new();
+            let keys_to_report: Vec<String> = if drifted.is_empty() { vec!["file:settings.json".into()] } else { drifted };
+            for k in keys_to_report {
+                let now = match validate_expect_key(&k) {
+                    Ok(t) => effective_value_for_target(&t, &now_val, &rraw, &braw, &meta),
+                    Err(_) => Value::Null,
+                };
+                conflicts.push(Conflict { key: k, now });
+            }
+            let msg = conflicts.iter().map(|c| format!("{} changed to {} since you opened it", c.key, short_val(&c.now))).collect::<Vec<_>>().join("; ");
+            return Err(SettingsError::Conflict { error: msg, conflicts, version: meta.version });
+        }
+
+        keep(&sp).map_err(SettingsError::Internal)?;
         let text = serde_json::to_string_pretty(&cur_settings).map_err(|e| SettingsError::Internal(e.into()))? + "\n";
-        write(&path(), &text).map_err(SettingsError::Internal)?;
+        write(&sp, &text).map_err(SettingsError::Internal)?;
         watch_state.note_settings_written(cur_settings);
     }
 
     let version = {
         let mut core = shared.lock();
-        if !meta_change.is_empty() {
-            let meta_changed = write_meta_locked(&mut core, &meta_change)?;
-            for k in meta_changed {
-                if !changed.contains(&k) {
-                    changed.push(k);
-                }
-            }
-        }
         if has_file_patch {
             core.build.config = None;
             core.review.config = None;
             core.build.check_now.notify_one();
             core.review.check_now.notify_one();
+        }
+        if !meta_change.is_empty() {
+            let write_meta = meta_writer.unwrap_or(write_meta_locked);
+            match write_meta(&mut core, &meta_change) {
+                Ok(meta_changed) => {
+                    for k in meta_changed {
+                        if !changed.contains(&k) {
+                            changed.push(k);
+                        }
+                    }
+                }
+                Err(e) => {
+                    // Partial failure: settings.json was already written, so
+                    // emit the settings event for what did change before returning the error.
+                    if has_file_patch {
+                        let ev_keys = if file_changed.is_empty() { vec!["file:settings.json".into()] } else { file_changed };
+                        core.settings_changed(&ev_keys);
+                        core.live_changed();
+                    }
+                    return Err(e);
+                }
+            }
         }
         if has_file_patch || !meta_change.is_empty() {
             let v = core.settings_changed(&changed);
@@ -973,50 +1097,57 @@ pub fn reset_doc(id: &str) -> Result<()> {
 /// current effective value and source (`settings`, `lua`, `default`, or `db`),
 /// expanding pattern entries for each configured repo/team.
 pub fn schema(shared: &Shared) -> Value {
-    let (set, mut broken) = match load_checked() {
-        Ok(s) => (s, None),
-        Err(SettingsError::Broken { error, line, column }) => (json!({}), Some(json!({ "file": "settings.json", "error": error, "line": line, "column": column }))),
-        Err(e) => (json!({}), Some(json!({ "file": "settings.json", "error": format!("can't read settings.json: {e}"), "line": 0, "column": 0 }))),
+    let mut broken: Vec<Value> = Vec::new();
+    let set = match load_checked() {
+        Ok(s) => s,
+        Err(SettingsError::Broken { error, line, column }) => {
+            broken.push(json!({ "file": "settings.json", "error": error, "line": line, "column": column }));
+            json!({})
+        }
+        Err(e) => {
+            broken.push(json!({ "file": "settings.json", "error": format!("can't read settings.json: {e}"), "line": 0, "column": 0 }));
+            json!({})
+        }
     };
     let rp = crate::review::config::path();
     let bp = crate::build::config::path();
+    let mut review_broken = false;
     let rraw = if rp.exists() {
         match crate::review::lua::dump(&rp) {
             Ok(v) => v,
             Err(e) => {
-                if broken.is_none() {
-                    broken = Some(json!({ "file": "review.lua", "error": format!("{e:#}") }));
-                }
+                review_broken = true;
+                broken.push(json!({ "file": "review.lua", "error": format!("{e:#}") }));
                 Value::Null
             }
         }
     } else {
         Value::Null
     };
+    let mut build_broken = false;
     let braw = if bp.exists() {
         match crate::review::lua::dump(&bp) {
             Ok(v) => v,
             Err(e) => {
-                if broken.is_none() {
-                    broken = Some(json!({ "file": "build.lua", "error": format!("{e:#}") }));
-                }
+                build_broken = true;
+                broken.push(json!({ "file": "build.lua", "error": format!("{e:#}") }));
                 json!({})
             }
         }
     } else {
         json!({})
     };
-    if broken.is_none()
+    if !review_broken
         && rp.exists()
         && let Err(e) = crate::review::config::load()
     {
-        broken = Some(json!({ "file": "review.lua", "error": format!("{e:#}") }));
+        broken.push(json!({ "file": "review.lua", "error": format!("{e:#}") }));
     }
-    if broken.is_none()
+    if !build_broken
         && bp.exists()
         && let Err(e) = crate::build::config::load()
     {
-        broken = Some(json!({ "file": "build.lua", "error": format!("{e:#}") }));
+        broken.push(json!({ "file": "build.lua", "error": format!("{e:#}") }));
     }
     let meta = MetaSnap::read(&shared.lock());
     let all_docs = docs();
@@ -1082,8 +1213,8 @@ pub fn schema(shared: &Shared) -> Value {
         "version": meta.version,
         "settings": entries,
     });
-    if let Some(b) = broken {
-        out["broken"] = b;
+    if !broken.is_empty() {
+        out["broken"] = Value::Array(broken);
     }
     out
 }
@@ -1216,33 +1347,42 @@ fn lookup_segments<'a>(root: &'a Value, segs: &[String]) -> Option<&'a Value> {
     (!cur.is_null()).then_some(cur)
 }
 
-/// Resolve the current effective value for any key used in `expect`, including
-/// subkeys like `build.gates.push` or `prices.anthropic.Opus`.
-fn effective_value_for_key(key: &str, set: &Value, rraw: &Value, braw: &Value, meta: &MetaSnap) -> Value {
+enum ExpectTarget {
+    Setting(&'static Setting, Option<String>),
+    Gate(&'static str),
+}
+
+/// Validate an `expect` key against [`REGISTRY`] (excluding hidden and doc
+/// entries) plus `build.gates.<known_gate>`. Unknown keys return a 400 so
+/// `expect` can never probe or echo private Lua values.
+fn validate_expect_key(key: &str) -> Result<ExpectTarget, SettingsError> {
     if let Some((s, cap)) = registry::find(key) {
-        let (v, _) = value_and_source_for_setting(s, cap.as_deref(), set, rraw, braw, meta, &[]);
-        return v;
+        if s.access == registry::Access::Hidden || s.store == Store::Doc {
+            return Err(SettingsError::Bad { error: format!("unknown expect key {key}"), key: Some(key.to_string()) });
+        }
+        return Ok(ExpectTarget::Setting(s, cap));
     }
-    if let Some(gate) = key.strip_prefix("build.gates.") {
-        let (s, _) = registry::find("build.gates").expect("build.gates in registry");
-        let (gates, _) = value_and_source_for_setting(s, None, set, rraw, braw, meta, &[]);
-        return gates.get(gate).cloned().unwrap_or(Value::Null);
-    }
-    let segs: Vec<String> = key.split('.').map(str::to_string).collect();
-    if let Some(v) = lookup_segments(set, &segs) {
-        return v.clone();
-    }
-    if segs.first().map(String::as_str) == Some("build")
-        && let Some(v) = lookup_segments(braw, &segs[1..])
+    if let Some(gate) = key.strip_prefix("build.gates.")
+        && let Some((g, ..)) = GATES.iter().find(|(k, ..)| *k == gate)
     {
-        return v.clone();
+        return Ok(ExpectTarget::Gate(g));
     }
-    if segs.first().map(String::as_str) == Some("review")
-        && let Some(v) = lookup_segments(rraw, &segs[1..])
-    {
-        return v.clone();
+    Err(SettingsError::Bad { error: format!("unknown expect key {key}"), key: Some(key.to_string()) })
+}
+
+/// Resolve the current effective value for a validated `expect` key.
+fn effective_value_for_target(target: &ExpectTarget, set: &Value, rraw: &Value, braw: &Value, meta: &MetaSnap) -> Value {
+    match target {
+        ExpectTarget::Setting(s, cap) => {
+            let (v, _) = value_and_source_for_setting(s, cap.as_deref(), set, rraw, braw, meta, &[]);
+            v
+        }
+        ExpectTarget::Gate(gate) => {
+            let (s, _) = registry::find("build.gates").expect("build.gates in registry");
+            let (gates, _) = value_and_source_for_setting(s, None, set, rraw, braw, meta, &[]);
+            gates.get(*gate).cloned().unwrap_or(Value::Null)
+        }
     }
-    Value::Null
 }
 
 // ---- What Settings shows (`GET /api/settings`) ----
@@ -1284,8 +1424,42 @@ pub const GATES: [(&str, &str, &str, &str); 7] = [
     ("push", "Push", "Ask before pushing a round and posting its replies", "Push rounds and post replies when they're checked"),
 ];
 
+/// Pure in-memory + SQLite snapshot of the `Core` fields needed by
+/// `GET /api/settings`, captured under a brief lock so all file I/O runs after
+/// the hub lock is released.
+#[derive(Clone, Debug)]
+pub struct ViewSnap {
+    pub version: u64,
+    pub build_paused: bool,
+    pub review_enabled: bool,
+    pub review_paused: bool,
+    pub review_post_override: Option<crate::review::posting::Post>,
+    pub spawn: crate::runtime::Kind,
+    pub runtimes: Value,
+}
+
+impl ViewSnap {
+    /// Capture core fields under the hub lock using a pre-resolved `spawn`
+    /// kind (zero file I/O under the lock).
+    pub fn read(core: &crate::hub::Core, spawn: crate::runtime::Kind) -> Self {
+        ViewSnap {
+            version: core.settings_version,
+            build_paused: crate::build::paused(core),
+            review_enabled: crate::review::enabled(core),
+            review_paused: crate::review::paused(core),
+            review_post_override: crate::review::post_override(core),
+            spawn,
+            runtimes: crate::runtime::status_with_spawn(&core.mirror, spawn),
+        }
+    }
+
+    fn post_for(&self, cfg: &crate::review::config::Config, repo: Option<&str>) -> crate::review::posting::Post {
+        self.review_post_override.clone().unwrap_or_else(|| repo.map_or(&cfg.post, |r| cfg.post_for(r)).clone())
+    }
+}
+
 /// The standing orders, as sentences: what starts a protocol, and how it runs.
-pub fn orders(core: &crate::hub::Core, b: Option<&crate::build::config::Config>, r: Option<&crate::review::config::Config>) -> Vec<Value> {
+fn orders_from_snap(snap: &ViewSnap, b: Option<&crate::build::config::Config>, r: Option<&crate::review::config::Config>) -> Vec<Value> {
     let mut out = Vec::new();
     if let Some(r) = r {
         let repos: Vec<String> = r.repos.keys().cloned().collect();
@@ -1299,10 +1473,10 @@ pub fn orders(core: &crate::hub::Core, b: Option<&crate::build::config::Config>,
             }
             v
         };
-        let post = crate::review::post_for(core, r, None);
-        let on = crate::review::enabled(core);
+        let post = snap.post_for(r, None);
+        let on = snap.review_enabled;
         out.push(json!({
-            "protocol": "review", "on": on, "paused": on && crate::review::paused(core),
+            "protocol": "review", "on": on, "paused": on && snap.review_paused,
             "text": format!(
                 "When a PR in {} requests you, Review it with {}{}, check with {}, and {}.",
                 or(&repos),
@@ -1313,9 +1487,9 @@ pub fn orders(core: &crate::hub::Core, b: Option<&crate::build::config::Config>,
             ),
         }));
         // A repo that posts its own way, unless `wh review post-mode` set one way for all.
-        if crate::review::post_override(core).is_none() {
+        if snap.review_post_override.is_none() {
             for (slug, p) in r.repos.iter().filter_map(|(slug, x)| x.post.as_ref().filter(|p| **p != r.post).map(|p| (slug, p))) {
-                out.push(json!({ "protocol": "review", "on": on, "paused": on && crate::review::paused(core), "text": format!("In {slug}, a checked review {}.", p.outcome()) }));
+                out.push(json!({ "protocol": "review", "on": on, "paused": on && snap.review_paused, "text": format!("In {slug}, a checked review {}.", p.outcome()) }));
             }
         }
     }
@@ -1332,7 +1506,7 @@ pub fn orders(core: &crate::hub::Core, b: Option<&crate::build::config::Config>,
             },
             if asked.is_empty() { "never stop to ask you".to_string() } else { format!("ask you at {}", and(&asked)) }
         );
-        let paused = core.store.meta_get("build.paused").ok().flatten().as_deref() == Some("1");
+        let paused = snap.build_paused;
         if let Some(l) = &b.github_label {
             let repos: Vec<String> = b.repos.keys().cloned().collect();
             out.push(json!({ "protocol": "build", "on": true, "paused": paused, "text": format!("When an issue in {} assigned to you is labeled `{l}`, {}.", or(&repos), how) }));
@@ -1374,10 +1548,10 @@ pub fn orders(core: &crate::hub::Core, b: Option<&crate::build::config::Config>,
     out
 }
 
-/// Everything Settings shows (`GET /api/settings`, keeping its existing shape
-/// plus `version`).
-pub fn view(
-    core: &crate::hub::Core,
+/// Everything Settings shows (`GET /api/settings`), built from a [`ViewSnap`]
+/// with all file I/O running off the hub lock.
+pub fn view_from_snap(
+    snap: &ViewSnap,
     b: std::result::Result<std::sync::Arc<crate::build::config::Config>, String>,
     r: std::result::Result<std::sync::Arc<crate::review::config::Config>, String>,
 ) -> Value {
@@ -1405,9 +1579,9 @@ pub fn view(
     let review = match &r {
         Ok(c) => json!({
             "reviewers": c.reviewers.iter().map(|x| json!({ "name": x.name, "agent": x.agent })).collect::<Vec<_>>(),
-            "checker": c.checker, "post": crate::review::post_mode(core, c, None), "max_rounds": c.max_rounds,
-            "post_rule": c.post.json(), "post_override": crate::review::post_override(core).map(|p| p.kind()),
-            "enabled": crate::review::enabled(core),
+            "checker": c.checker, "post": snap.post_for(c, None).kind(), "max_rounds": c.max_rounds,
+            "post_rule": c.post.json(), "post_override": snap.review_post_override.as_ref().map(|p| p.kind()),
+            "enabled": snap.review_enabled,
             "guides": c.raw["guides"].clone(),
             "repos": c.repos.iter().map(|(slug, x)| (slug.clone(), json!({
                 "checkout": crate::paths::tilde(&x.checkout.display().to_string()), "notes": x.notes, "guides": c.raw["repos"][slug]["guides"].clone(),
@@ -1423,18 +1597,31 @@ pub fn view(
     let br = b.as_ref().map(|c| c.raw.clone()).unwrap_or_default();
     let doc_list: Vec<Value> = docs().iter().map(|d| d.json_in(false, Some((&rr, &br)))).collect();
     json!({
-        "version": core.settings_version,
+        "version": snap.version,
         "file": tilde(path()),
         "set": set,
         "set_error": set_error,
         "build": { "lua": tilde(crate::build::config::path()), "lua_exists": crate::build::config::path().exists(), "error": b.as_ref().err(), "config": build },
         "review": { "lua": tilde(crate::review::config::path()), "lua_exists": crate::review::config::path().exists(), "error": r.as_ref().err(), "config": review },
-        "orders": orders(core, b.as_deref().ok(), r.as_deref().ok()),
+        "orders": orders_from_snap(snap, b.as_deref().ok(), r.as_deref().ok()),
         // Where new agents open, and every runtime with whether it's followed.
-        "runtime": { "value": crate::runtime::spawn_kind(), "env": std::env::var("WH_RUNTIME").ok(), "runtimes": crate::runtime::status(&core.mirror) },
+        "runtime": { "value": snap.spawn, "env": std::env::var("WH_RUNTIME").ok(), "runtimes": snap.runtimes },
         "docs": doc_list,
         "history": tilde(dir().join(".history")),
     })
+}
+
+/// Everything Settings shows (`GET /api/settings`, keeping its existing shape
+/// plus `version`).
+#[cfg(test)]
+pub fn view(
+    core: &crate::hub::Core,
+    b: std::result::Result<std::sync::Arc<crate::build::config::Config>, String>,
+    r: std::result::Result<std::sync::Arc<crate::review::config::Config>, String>,
+) -> Value {
+    let spawn = crate::runtime::spawn_kind();
+    let snap = ViewSnap::read(core, spawn);
+    view_from_snap(&snap, b, r)
 }
 
 #[cfg(test)]
@@ -1582,10 +1769,10 @@ mod tests {
         // The broken file must be completely untouched.
         assert_eq!(std::fs::read_to_string(path()).unwrap(), broken_text);
 
-        // Schema still answers and carries `broken`.
+        // Schema still answers and carries `broken` list.
         let sch = schema(&shared);
-        assert_eq!(sch["broken"]["line"], json!(5));
-        assert!(sch["broken"]["column"].as_u64().unwrap() >= 1);
+        assert_eq!(sch["broken"][0]["line"], json!(5));
+        assert!(sch["broken"][0]["column"].as_u64().unwrap() >= 1);
         assert!(sch["settings"].as_array().is_some_and(|a| !a.is_empty()));
     }
 
@@ -1734,5 +1921,141 @@ mod tests {
         let concrete = list.iter().find(|x| x["key"] == "review.repos.acme/api.notes").unwrap();
         assert_eq!(concrete["value"], json!("from lua"));
         assert_eq!(concrete["source"], json!("lua"));
+    }
+
+    #[test]
+    fn expect_rejects_unknown_and_private_lua_keys_without_leaking() {
+        let _lock = ENV_LOCK.blocking_lock();
+        let (dir, shared, _env) = test_env("expect-no-leak");
+        let repo = dir.0.join("repo");
+        std::fs::write(
+            crate::review::config::path(),
+            format!(
+                "return {{ repos = {{ [\"acme/api\"] = {{ checkout = {:?} }} }}, agents = {{ claude = {{ program = \"/secret/token-wrapper\" }} }}, private_note = \"TOP_SECRET_VALUE\" }}\n",
+                repo.display().to_string()
+            ),
+        )
+        .unwrap();
+
+        for key in ["review.agents.claude.program", "review.private_note", "build.gates.bogus", "docs.guides", "totally.unknown"] {
+            let err = apply_change(&shared, &json!({ "build": { "fix_loops": 3 }, "expect": { key: "guess" } })).unwrap_err();
+            match err {
+                SettingsError::Bad { error, key: k } => {
+                    assert_eq!(k.as_deref(), Some(key));
+                    assert!(!error.contains("TOP_SECRET_VALUE"), "must not leak Lua value: {error}");
+                    assert!(!error.contains("token-wrapper"), "must not leak Lua program: {error}");
+                }
+                other => panic!("expected 400 Bad for unknown expect key {key}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn hand_edit_during_validation_returns_409_or_422_without_overwriting() {
+        let _lock = ENV_LOCK.blocking_lock();
+        let (_dir, shared, _env) = test_env("mid-edit");
+        apply_change(&shared, &json!({ "build": { "fix_loops": 3 } })).unwrap();
+
+        // Valid hand edit lands between read and write -> 409, hand edit preserved.
+        let sp = path();
+        let err = apply_change_with_hooks(
+            &shared,
+            &json!({ "build": { "max_tasks": 4 }, "expect": { "build.max_tasks": 2 } }),
+            || {
+                std::fs::write(&sp, "{\n  \"build\": {\n    \"fix_loops\": 7\n  }\n}\n").unwrap();
+            },
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err, SettingsError::Conflict { ref conflicts, .. } if conflicts.iter().any(|c| c.key == "build.fix_loops" && c.now == json!(7))), "{err:?}");
+        assert_eq!(load_checked().unwrap()["build"]["fix_loops"], json!(7), "hand edit must survive");
+        assert!(load_checked().unwrap()["build"]["max_tasks"].is_null(), "aborted write must not land");
+
+        // Broken hand edit lands between read and write -> 422, broken file untouched.
+        let broken_text = "{\n  \"build\": {\n    \"fix_loops\": 7\n  }\n  \"broken\": true\n}\n";
+        let err = apply_change_with_hooks(
+            &shared,
+            &json!({ "build": { "max_tasks": 4 } }),
+            || {
+                std::fs::write(&sp, broken_text).unwrap();
+            },
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err, SettingsError::Broken { line: 5, .. }), "{err:?}");
+        assert_eq!(std::fs::read_to_string(&sp).unwrap(), broken_text);
+    }
+
+    #[test]
+    fn build_saves_succeed_while_review_lua_is_broken_and_schema_lists_all_broken_files() {
+        let _lock = ENV_LOCK.blocking_lock();
+        let (_dir, shared, _env) = test_env("broken-list");
+
+        // Break review.lua only: Build saves (and top-level runtime saves) still succeed.
+        std::fs::write(crate::review::config::path(), "return { broken = [[\n").unwrap();
+        let out = apply_change(&shared, &json!({ "build": { "fix_loops": 4 }, "expect": { "build.fix_loops": 2 } })).unwrap();
+        assert_eq!(out.changed, vec!["build.fix_loops"]);
+        assert_eq!(load_checked().unwrap()["build"]["fix_loops"], json!(4));
+
+        // Review saves still fail cleanly while review.lua is broken.
+        assert!(apply_change(&shared, &json!({ "review": { "max_rounds": 4 } })).is_err());
+
+        // Break build.lua too: schema reports BOTH broken files in `broken`.
+        std::fs::write(crate::build::config::path(), "return { also_broken = [[\n").unwrap();
+        let sch = schema(&shared);
+        let list = sch["broken"].as_array().expect("broken must be a list");
+        let files: Vec<&str> = list.iter().filter_map(|b| b["file"].as_str()).collect();
+        assert_eq!(files, vec!["review.lua", "build.lua"]);
+    }
+
+    #[test]
+    fn partial_meta_failure_after_file_write_still_emits_settings_event() {
+        let _lock = ENV_LOCK.blocking_lock();
+        let (_dir, shared, _env) = test_env("partial-meta-fail");
+        let mut rx = shared.lock().events.subscribe();
+
+        fn fail_meta(_core: &mut crate::hub::Core, _change: &MetaChange) -> Result<Vec<String>, SettingsError> {
+            Err(SettingsError::Internal(anyhow!("simulated sqlite failure")))
+        }
+
+        let err = apply_change_with_hooks(&shared, &json!({ "review": { "post": "auto" } }), || {}, Some(fail_meta)).unwrap_err();
+        assert!(matches!(err, SettingsError::Internal(_)));
+
+        // settings.json was written, so an event for `review.post` must still have been broadcast.
+        assert_eq!(load_checked().unwrap()["review"]["post"], json!("auto"));
+        let ev = rx.try_recv().expect("must emit settings event for written file keys");
+        assert_eq!(ev["type"], json!("settings"));
+        assert!(ev["changed"].as_array().unwrap().iter().any(|k| k == "review.post"), "{ev}");
+    }
+
+    #[test]
+    fn apply_meta_respects_settings_lock_and_view_from_snap_needs_no_lock() {
+        let _lock = ENV_LOCK.blocking_lock();
+        let (_dir, shared, _env) = test_env("lock-order");
+
+        // Holding `settings_lock` must block `apply_meta` until released.
+        let io_lock = shared.lock().settings_lock.clone();
+        let guard = io_lock.lock().unwrap();
+        let shared_bg = shared.clone();
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_bg = done.clone();
+        let h = std::thread::spawn(move || {
+            apply_meta(&shared_bg, &MetaChange { build_paused: Some(true), ..Default::default() }).unwrap();
+            done_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(!done.load(std::sync::atomic::Ordering::SeqCst), "apply_meta must wait for settings_lock");
+        drop(guard);
+        h.join().unwrap();
+        assert!(done.load(std::sync::atomic::Ordering::SeqCst));
+
+        // ViewSnap can be captured under a brief lock, released, and rendered off-lock.
+        let spawn = crate::runtime::spawn_kind();
+        let snap = ViewSnap::read(&shared.lock(), spawn);
+        let b = crate::build::config(&shared).map_err(|e| format!("{e:#}"));
+        let r = crate::review::config(&shared).map_err(|e| format!("{e:#}"));
+        let v = view_from_snap(&snap, b, r);
+        assert_eq!(v["version"], json!(snap.version));
+        assert!(v["docs"].as_array().is_some_and(|a| !a.is_empty()));
     }
 }

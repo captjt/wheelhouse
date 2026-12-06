@@ -1768,7 +1768,12 @@ struct BuildSettings {
 }
 
 async fn build_settings(State(shared): State<Shared>, Json(req): Json<BuildSettings>) -> ApiResult {
-    crate::settings::apply_meta(&shared, &crate::settings::MetaChange { build_paused: req.paused, ..Default::default() }).map_err(settings_err)?;
+    let shared_c = shared.clone();
+    let change = crate::settings::MetaChange { build_paused: req.paused, ..Default::default() };
+    tokio::task::spawn_blocking(move || crate::settings::apply_meta(&shared_c, &change))
+        .await
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?
+        .map_err(settings_err)?;
     shared.lock().build.check_now.notify_one();
     Ok(Json(crate::build::watch::status(&shared)))
 }
@@ -1915,8 +1920,9 @@ fn settings_err(e: crate::settings::SettingsError) -> (StatusCode, Json<Value>) 
 fn settings_now(shared: &Shared) -> Value {
     let b = crate::build::config(shared).map_err(|e| format!("{e:#}"));
     let r = crate::review::config(shared).map_err(|e| format!("{e:#}"));
-    let core = shared.lock();
-    crate::settings::view(&core, b, r)
+    let spawn = crate::runtime::spawn_kind();
+    let snap = crate::settings::ViewSnap::read(&shared.lock(), spawn);
+    crate::settings::view_from_snap(&snap, b, r)
 }
 
 async fn settings_view(State(shared): State<Shared>) -> ApiResult {
@@ -3788,7 +3794,7 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&settings_file).unwrap(), bad_json);
             let (st, sch) = get_json(&app, "/api/settings/schema").await;
             assert_eq!(st, StatusCode::OK);
-            assert_eq!(sch["broken"]["line"], json!(3));
+            assert_eq!(sch["broken"][0]["line"], json!(3));
         });
     }
 }
