@@ -231,38 +231,72 @@ struct GateRow: View {
 
 // ---- runtimes ----
 
-/// Where new agents open (Rex or Herdr), and whether each runtime is
+/// Where new agents open (Herdr or Rex), and whether each runtime is
 /// followed. The hub follows every one that's installed, whatever this says.
 struct RuntimeSection: View {
     @Environment(SettingsModel.self) private var model
 
     var body: some View {
         let rt = model.view?["runtime"] ?? .null
-        let all = rt["runtimes"].array.map(RuntimeLink.init)
+        let all = orderRuntimes(rt["runtimes"].array.map(RuntimeLink.init))
+        let current = rt["value"].str ?? "herdr"
+        let locked = rt["env"].text != nil || model.busy.contains("runtime")
         if !all.isEmpty {
             Section {
-                VStack(alignment: .leading, spacing: 4) {
-                    Picker(selection: Binding(get: { rt["value"].str ?? "rex" }, set: { v in
-                        Task { await model.change("runtime", ["runtime": v]) }
-                    })) {
-                        ForEach(all, id: \.name) { r in Text(r.title).tag(r.name) }
-                    } label: {
-                        Described(title: "New agents open in", text: rt["env"].text.map { "WH_RUNTIME=\($0) decides this for now." } ?? "wh start, Build and Review open their panes here. Agents already running stay where they are.")
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(alignment: .top, spacing: 12) {
+                        Described(
+                            title: "New agents open in",
+                            text: rt["env"].text.map { "WH_RUNTIME=\($0) decides this for now." }
+                                ?? "wh start, Build and Review open their panes here. Agents already running stay where they are.",
+                        )
+                        Spacer(minLength: 8)
+                        HStack(spacing: 6) {
+                            ForEach(all, id: \.name) { r in
+                                let selected = current == r.name
+                                Button {
+                                    guard r.installed, !locked, !selected else { return }
+                                    Task { await model.change("runtime", ["runtime": r.name]) }
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Text(r.title).fontWeight(selected ? .semibold : .regular)
+                                        if !r.installed {
+                                            Text("Not installed").font(.system(size: 10.5)).foregroundStyle(K.faint)
+                                        }
+                                    }
+                                    .font(.system(size: 12))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 4)
+                                    .background(selected ? K.accentSoft : K.recessed, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                    .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(selected ? K.accent.opacity(0.55) : K.line2))
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(locked || !r.installed)
+                                .opacity(r.installed ? 1 : 0.5)
+                                .help(r.installed ? "Open new agents in \(r.title)" : "\(r.title) isn't installed on this Mac")
+                            }
+                        }
                     }
-                    .pickerStyle(.segmented).fixedSize()
-                    .disabled(rt["env"].text != nil || model.busy.contains("runtime"))
                     ErrorLine(key: "runtime")
                 }
                 ForEach(all, id: \.name) { r in
                     LabeledContent(r.title) {
-                        Text(r.connected ? "Following, \(r.agents) agent\(r.agents == 1 ? "" : "s")" : !r.installed ? "Not installed" : "Not connected: \(r.error ?? "connecting")")
-                            .foregroundStyle(r.connected || !r.installed ? .secondary : K.blocked)
+                        Text(statusText(for: r))
+                            .foregroundStyle(r.connected || !r.installed ? Color.secondary : K.blocked)
                     }
                 }
             } header: {
                 Text("Runtimes")
             }
         }
+    }
+
+    private func statusText(for r: RuntimeLink) -> String {
+        if r.connected { return "Following, \(r.agents) agent\(r.agents == 1 ? "" : "s")" }
+        if !r.installed { return "Not installed" }
+        let msg = r.error?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let base = (msg?.isEmpty == false ? msg! : "Connecting")
+        return r.agents > 0 ? "\(base) · \(r.agents) agent\(r.agents == 1 ? "" : "s")" : base
     }
 }
 

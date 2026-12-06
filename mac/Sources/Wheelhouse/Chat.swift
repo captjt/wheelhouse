@@ -129,11 +129,13 @@ struct ChatView: View {
         let target = d.member(block: to).flatMap { $0.on ? $0 : nil } ?? on.first
         let tlive = d.hasAgents ? target?.live : d.live
         let state = tlive?.state
-        let canSend = tlive != nil && state != .error
+        let reason = store.state?.staleReason(for: tlive)
+        let canSend = tlive != nil && state != .error && reason == nil
         let willQueue = state == .working || state == .starting || state == .blocked
         // While it works: ↩ queues it for the turn's end; Send now (⌘⇧↩)
         // steers the running turn, for an agent that reads it at its next step.
-        let canSteer = (state == .working || state == .starting) && tlive?.steer == true
+        let showSteer = (state == .working || state == .starting) && tlive?.steer == true
+        let canSteer = showSteer && canSend
         let empty = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let app = target.map { d.several ? $0.label : appName($0.app) } ?? appName(d.agent?.app)
         let now = d.lives.filter { only == nil || $0.agent?.block == only }
@@ -181,48 +183,56 @@ struct ChatView: View {
                 .onChange(of: d.lives.map { $0.live.state.rawValue }) { proxy.scrollTo("end", anchor: .bottom) }
             }
             Divider()
-            HStack(alignment: .bottom, spacing: 10) {
-                if on.count > 1 {
-                    Menu {
-                        ForEach(on) { a in
-                            Button { to = a.block } label: {
-                                Label("\(a.label) · \(a.live?.state.word ?? "Not running")", systemImage: a.block == target?.block ? "checkmark" : "")
+            VStack(alignment: .leading, spacing: 6) {
+                if let reason {
+                    Text(reason)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(K.blocked)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                HStack(alignment: .bottom, spacing: 10) {
+                    if on.count > 1 {
+                        Menu {
+                            ForEach(on) { a in
+                                Button { to = a.block } label: {
+                                    Label("\(a.label) · \(a.live?.state.word ?? "Not running")", systemImage: a.block == target?.block ? "checkmark" : "")
+                                }
                             }
+                        } label: {
+                            HStack(spacing: 5) { AppAvatar(app: target?.app, size: 14); Text(target?.label ?? "Agent").lineLimit(1) }
                         }
-                    } label: {
-                        HStack(spacing: 5) { AppAvatar(app: target?.app, size: 14); Text(target?.label ?? "Agent").lineLimit(1) }
-                    }
-                    .menuStyle(.button)
-                    .buttonStyle(ChipButton())
-                    .font(.system(size: 11.5, weight: .medium))
-                    .fixedSize()
-                    .padding(.bottom, 8)
-                    .help("Who it goes to: one of the \(on.count) agents on \(d.id)")
-                }
-                Editor(text: $text, placeholder: !canSend ? (tlive != nil ? "\(app) stopped with an error" : "\(app) isn't running") : willQueue ? "Queue a message for \(app)…" : "Message \(app)…", returnSends: true, minHeight: 20, maxHeight: 180, onSubmit: { send() })
-                    .padding(.horizontal, 10).padding(.vertical, 8)
-                    .background(K.elev, in: RoundedRectangle(cornerRadius: 10))
-                    .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(K.line))
-                    .disabled(!canSend)
-                if canSteer {
-                    Button("Send now") { send(steer: true) }
+                        .menuStyle(.button)
                         .buttonStyle(ChipButton())
-                        .font(.system(size: 12, weight: .semibold))
-                        .keyboardShortcut(.return, modifiers: [.command, .shift])
-                        .disabled(empty || busy)
-                        .padding(.bottom, 4)
-                        .help("Send now: \(app) reads it at its next step, without waiting for the turn to end (⌘⇧↩)")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .fixedSize()
+                        .padding(.bottom, 8)
+                        .help("Who it goes to: one of the \(on.count) agents on \(d.id)")
+                    }
+                    Editor(text: $text, placeholder: tlive == nil ? "\(app) isn't running" : state == .error ? "\(app) stopped with an error" : willQueue ? "Queue a message for \(app)…" : "Message \(app)…", returnSends: true, minHeight: 20, maxHeight: 180, onSubmit: { send() })
+                        .padding(.horizontal, 10).padding(.vertical, 8)
+                        .background(K.elev, in: RoundedRectangle(cornerRadius: 10))
+                        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(K.line))
+                        .disabled(!canSend)
+                    if showSteer {
+                        Button("Send now") { send(steer: true) }
+                            .buttonStyle(ChipButton())
+                            .font(.system(size: 12, weight: .semibold))
+                            .keyboardShortcut(.return, modifiers: [.command, .shift])
+                            .disabled(empty || busy || !canSteer)
+                            .padding(.bottom, 4)
+                            .help(reason ?? "Send now: \(app) reads it at its next step, without waiting for the turn to end (⌘⇧↩)")
+                    }
+                    Button(action: { send() }) {
+                        Image(systemName: willQueue ? "clock.arrow.circlepath" : "arrow.up")
+                            .font(.system(size: 13, weight: .bold))
+                            .frame(width: 30, height: 30)
+                            .background(empty || !canSend ? K.line2 : K.accent, in: Circle())
+                            .foregroundStyle(.white)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(empty || busy || !canSend)
+                    .help(reason ?? (willQueue ? "Queue it: everything queued goes in together when \(app)'s turn ends (↩)" : "Send to \(app) (↩; ⇧↩ for a new line)"))
                 }
-                Button(action: { send() }) {
-                    Image(systemName: willQueue ? "clock.arrow.circlepath" : "arrow.up")
-                        .font(.system(size: 13, weight: .bold))
-                        .frame(width: 30, height: 30)
-                        .background(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !canSend ? K.line2 : K.accent, in: Circle())
-                        .foregroundStyle(.white)
-                }
-                .buttonStyle(.plain)
-                .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || busy || !canSend)
-                .help(willQueue ? "Queue it: everything queued goes in together when \(app)'s turn ends (↩)" : "Send to \(app) (↩; ⇧↩ for a new line)")
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 12)
@@ -242,7 +252,7 @@ struct ChatView: View {
         // The one picked, if it's still on; else the lead (no block).
         let target = d.member(block: to).flatMap { $0.on ? $0 : nil }
         let live = d.hasAgents ? (target ?? d.onAgents.first)?.live : d.live
-        guard !t.isEmpty, !busy, live != nil else { return }
+        guard !t.isEmpty, !busy, let live, !live.stale else { return }
         busy = true
         Task {
             if await store.send(d.id, t, block: d.blockFor(target), steer: steer) {
@@ -389,24 +399,35 @@ struct NowLine: View {
     var body: some View {
         let app = agent.map { d.several ? $0.label : appName($0.app) } ?? appName(d.agent?.app)
         if let l = live {
+            let reason = store.state?.staleReason(for: l)
             switch l.state {
             case .blocked:
                 Callout(tone: .blocked) {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("\(app) is asking\(l.kind.map { " (\($0))" } ?? "")").font(.system(size: 13, weight: .semibold))
+                        HStack(spacing: 6) {
+                            Text("\(app) is asking\(l.kind.map { " (\($0))" } ?? "")").font(.system(size: 13, weight: .semibold))
+                            StaleChip(live: l, reason: reason)
+                        }
                         QuestionPicker(id: d.id, block: block, live: l) {
                             if let m = l.msg { Text(m).font(.system(size: 12.5, design: .monospaced)).foregroundStyle(K.text2) }
                         }
                     }
                     Spacer(minLength: 8)
                     if l.answerable { AnswerButtons(d: d, block: block, live: l, small: true) }
-                    Button("Terminal", systemImage: "terminal") { nav.peek(d.id, block: block) }.controlSize(.small)
+                    Button("Terminal", systemImage: "terminal") { nav.peek(d.id, block: block) }
+                        .controlSize(.small)
+                        .disabled(reason != nil)
+                        .help(reason ?? "Peek at the terminal")
                 }
             case .error:
                 HStack(spacing: 8) {
                     LiveIcon(state: .error, size: 15)
                     Text("\(app) stopped with an error\(l.msg.map { ": \($0)" } ?? ".")").foregroundStyle(K.error)
-                    Button("Look at the terminal") { nav.peek(d.id, block: block) }.buttonStyle(.link)
+                    StaleChip(live: l, reason: reason)
+                    Button("Look at the terminal") { nav.peek(d.id, block: block) }
+                        .buttonStyle(.link)
+                        .disabled(reason != nil)
+                        .help(reason ?? "Peek at the terminal")
                 }
                 .font(.system(size: 12.5))
             case .working, .starting:
@@ -416,11 +437,15 @@ struct NowLine: View {
                         TimelineView(.periodic(from: .now, by: 1)) { ctx in
                             Text("\(app) is \(l.state == .starting ? "starting" : "working")\(elapsed(l.since, ctx.date))").foregroundStyle(K.muted)
                         }
+                        StaleChip(live: l, reason: reason)
                         Spacer()
-                        Button(peek ? "Hide" : "Peek") { peek.toggle() }.buttonStyle(.link)
+                        Button(peek ? "Hide" : "Peek") { peek.toggle() }
+                            .buttonStyle(.link)
+                            .disabled(reason != nil)
+                            .help(reason ?? "Peek at the pane")
                     }
                     .font(.system(size: 12.5))
-                    if peek {
+                    if peek, reason == nil {
                         Text(tail.isEmpty ? "…" : tail)
                             .font(.system(size: 11, design: .monospaced))
                             .foregroundStyle(K.text2)
@@ -552,8 +577,9 @@ struct PaneSheet: View {
         let state = live?.state
         let several = d?.several == true
         let app = a.map { several ? $0.label : appName($0.app) } ?? appName(d?.agent?.app)
-        let runtime = a?.runtime ?? d?.runtime ?? "Rex"
-        let why: String? = gone ? "\(a.map { several ? $0.label : appName($0.app) } ?? "That agent") left \(id)." : state == .error ? "\(app) stopped with an error." : state == nil ? "The pane isn't open in \(runtime)." : nil
+        let runtime = a?.runtime ?? d?.runtime ?? "Herdr"
+        let staleWhy = store.state?.staleReason(for: live)
+        let why: String? = staleWhy ?? (gone ? "\(a.map { several ? $0.label : appName($0.app) } ?? "That agent") left \(id)." : state == .error ? "\(app) stopped with an error." : state == nil ? "The pane isn't open in \(runtime)." : nil)
         let queues = state == .working || state == .starting || state == .blocked
         let act = d?.blockFor(a)
         VStack(spacing: 0) {
@@ -565,6 +591,7 @@ struct PaneSheet: View {
                         IdText(id: id)
                         if several, let a { Text(a.label).fontWeight(.medium) }
                         if let s = state { LiveIcon(state: s, size: 11); Text(s.word) }
+                        StaleChip(live: live, reason: staleWhy)
                         if let a { Text(a.place).foregroundStyle(.secondary) }
                     }
                     .font(.system(size: 11.5))
@@ -579,6 +606,8 @@ struct PaneSheet: View {
                     .help("Which of \(d.id)'s agents to look at")
                 }
                 Button("Open in \(runtime)", systemImage: "terminal") { store.openInRex(id, block: act) }
+                    .disabled(staleWhy != nil)
+                    .help(staleWhy ?? "Bring the pane to the front in \(runtime)")
                 Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
             }
             .padding(14)
@@ -626,12 +655,20 @@ struct PaneSheet: View {
                 }
                 .padding(14)
             } else {
-                HStack(alignment: .bottom, spacing: 8) {
-                    Editor(text: $text, placeholder: why ?? (queues ? "Queue a message for \(app)…" : "Message \(app)…"), minHeight: 20, maxHeight: 120, onSubmit: { send(act) })
-                        .disabled(why != nil)
-                    Button(queues ? "Queue  ⌘↩" : "Send  ⌘↩") { send(act) }
-                        .buttonStyle(.borderedProminent).tint(K.accent)
-                        .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || busy || why != nil)
+                VStack(alignment: .leading, spacing: 6) {
+                    if let staleWhy {
+                        Text(staleWhy)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(K.blocked)
+                    }
+                    HStack(alignment: .bottom, spacing: 8) {
+                        Editor(text: $text, placeholder: why ?? (queues ? "Queue a message for \(app)…" : "Message \(app)…"), minHeight: 20, maxHeight: 120, onSubmit: { send(act) })
+                            .disabled(why != nil)
+                        Button(queues ? "Queue  ⌘↩" : "Send  ⌘↩") { send(act) }
+                            .buttonStyle(.borderedProminent).tint(K.accent)
+                            .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || busy || why != nil)
+                            .help(staleWhy ?? "")
+                    }
                 }
                 .padding(14)
             }

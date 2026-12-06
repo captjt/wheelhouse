@@ -590,8 +590,9 @@ step_herdr_not_installed() {
     done
     sleep 3
     api "$ebase/api/state" | jq -e '.runtimes[] | select(.name == "herdr") | (.installed == false and .connected == false and .error == null and .agents == 0)' >/dev/null || { fail "Herdr not-installed state: $(api "$ebase/api/state" | jq -c '.runtimes')"; return 1; }
+    api "$ebase/api/state" | jq -e '[.agents[] | select(.runtime == "rex") | .stale] | length > 0 and all(. == false)' >/dev/null || { fail "Rex panes didn't stay live when Herdr wasn't installed"; return 1; }
     [ "$(grep -c "lost Herdr" "$elog" || true)" = 0 ] || { fail "missing Herdr logged lost Herdr: $(grep 'lost Herdr' "$elog")"; return 1; }
-    ok "missing Herdr shows installed:false, error:null, 0 agents, and stays quiet"
+    ok "missing Herdr shows installed:false, error:null, 0 agents, stays quiet, and Rex panes stay live"
   }
   with_extra_hub no-herdr WH_HC="$t/no-such-hc" -- check_hc_missing
 }
@@ -927,8 +928,10 @@ step_lost_runtime_stale_and_409() {
     fail "lost Herdr runtime error isn't a plain sentence: $h_rt"
     return 1
   fi
-  has ".agents[] | select(.block == \"herdr:t2\") | .stale == true" >/dev/null || { edit_hc '.down = false'; fail "lost Herdr agent isn't marked stale"; return 1; }
+  has '[.agents[] | select(.runtime == "herdr") | .stale] | length > 0 and all(. == true)' >/dev/null || { edit_hc '.down = false'; fail "lost Herdr agents aren't all marked stale"; return 1; }
+  has '[.agents[] | select(.runtime == "rex") | .stale] | length > 0 and all(. == false)' >/dev/null || { edit_hc '.down = false'; fail "Rex agents didn't stay live while Herdr was lost"; return 1; }
   has ".dockets[] | select(.id == \"$D_HERDR\") | .live.stale == true" >/dev/null || { edit_hc '.down = false'; fail "lost Herdr docket live isn't marked stale"; return 1; }
+  has ".dockets[] | select(.id == \"$D_REX\") | .live.stale == false" >/dev/null || { edit_hc '.down = false'; fail "Rex docket didn't stay live while Herdr was lost"; return 1; }
   h_open_sc=$(code -X POST "$base/api/dockets/$D_HERDR/open")
   h_screen_sc=$(code "$base/api/dockets/$D_HERDR/screen")
   if [ "$h_open_sc" != 409 ] || [ "$h_screen_sc" != 409 ]; then
@@ -951,8 +954,10 @@ step_lost_runtime_stale_and_409() {
     fail "lost Rex runtime error isn't a plain sentence: $r_rt"
     return 1
   fi
-  has ".agents[] | select(.block == \"block:builder-2\") | .stale == true" >/dev/null || { edit_rex '.down = false'; fail "lost Rex agent isn't marked stale"; return 1; }
+  has '[.agents[] | select(.runtime == "rex") | .stale] | length > 0 and all(. == true)' >/dev/null || { edit_rex '.down = false'; fail "lost Rex agents aren't all marked stale"; return 1; }
+  has '[.agents[] | select(.runtime == "herdr") | .stale] | length > 0 and all(. == false)' >/dev/null || { edit_rex '.down = false'; fail "Herdr agents didn't stay live while Rex was lost"; return 1; }
   has ".dockets[] | select(.id == \"$D_REX\") | .live.stale == true" >/dev/null || { edit_rex '.down = false'; fail "lost Rex docket live isn't marked stale"; return 1; }
+  has ".dockets[] | select(.id == \"$D_HERDR\") | .live.stale == false" >/dev/null || { edit_rex '.down = false'; fail "Herdr docket didn't stay live while Rex was lost"; return 1; }
   r_open_sc=$(code -X POST "$base/api/dockets/$D_REX/open")
   r_screen_sc=$(code "$base/api/dockets/$D_REX/screen")
   if [ "$r_open_sc" != 409 ] || [ "$r_screen_sc" != 409 ]; then

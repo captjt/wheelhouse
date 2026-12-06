@@ -1,13 +1,13 @@
 import { forwardRef, memo, useEffect, useImperativeHandle, useRef, useState, type ReactNode } from "react";
 import { Person, PersonDot } from "./Team";
-import { agentLabel, agentOfEntry, agentsOn, appName, entryBlock, liveAgents, mateOf, paneRuntime, runtimeOf, runtimeTitle, spawnRuntime, type CheckRun, type Docket, type DocketAgent, type DocketPage, type EntryView } from "./api";
+import { agentLabel, agentOfEntry, agentsOn, appName, entryBlock, liveAgents, mateOf, paneRuntime, runtimeOf, runtimeTitle, spawnRuntime, staleReason, type CheckRun, type Docket, type DocketAgent, type DocketPage, type EntryView } from "./api";
 import { AppAvatar, HubAvatar, IconChevron, IconDown, IconDownload, IconShield, IconUp, LiveIcon, PersonAvatar, SessionIcon, StatusIcon, TitleText, liveWord, shortPath } from "./icons";
 import { ago, agoLong, go, lastList, stamp, useClock, useData, useHub } from "./live";
 import { liveKey } from "./follow";
 import { Kbd, Prose, Sheet, useKeys, useMenu, usePhone } from "./ui";
 import { nav } from "./mobile";
 import { IconBack, IconBuild, IconInfo } from "./icons";
-import { AnswerButtons, PaneButton, onThisMac, usePane } from "./Pane";
+import { AnswerButtons, PaneButton, StaleChip, onThisMac, usePane } from "./Pane";
 import { QuestionPicker } from "./Picker";
 import { DecisionsSection, IntentSection } from "./Intent";
 import { MemoryGiven } from "./Memory";
@@ -87,7 +87,7 @@ export function DocketScreen({ id, embedded }: { id: string; embedded?: boolean 
       k: () => step(-1),
       Escape: () => go(lastList.path),
       s: openStatus,
-      o: () => d?.live && pane.act(d.id),
+      o: () => d?.live && !d.live.stale && pane.act(d.id),
       r: () => titleRef.current?.edit(),
       m: () => composerRef.current?.focus(),
       d: () => go(`/d/${id}/changes`),
@@ -213,15 +213,18 @@ export function DocketScreen({ id, embedded }: { id: string; embedded?: boolean 
                     <span className="prop-text">Not running · Start one…</span>
                   </button>
                 ) : (
-                  <span className={`prop-val live-${d.live?.state || "gone"}`}>
-                    <LiveIcon state={d.live?.state ?? "idle"} />
-                    {d.live ? `${liveWord(d.live.state)}${d.live.since ? ` · ${ago(d.live.since)}` : ""}` : d.released ? `Ended · ${d.released}` : "Not running"}
+                  <span className="prop-stack">
+                    <span className={`prop-val live-${d.live?.state || "gone"}`}>
+                      <LiveIcon state={d.live?.state ?? "idle"} />
+                      {d.live ? `${liveWord(d.live.state)}${d.live.since ? ` · ${ago(d.live.since)}` : ""}` : d.released ? `Ended · ${d.released}` : "Not running"}
+                    </span>
+                    <StaleChip live={d.live} />
                   </span>
                 )}
               </Prop>
               <Prop label={paneRuntime(d)}>
                 {d.live ? (
-                  <button className="prop-btn" onClick={() => pane.act(d.id)} title={onThisMac() ? `Show ${d.agent.rex_session} / ${d.agent.pane} in ${paneRuntime(d)} (O)` : "View the pane (O)"}>
+                  <button className="prop-btn" disabled={!!d.live.stale} onClick={() => !d.live?.stale && pane.act(d.id)} title={staleReason(hub.state, d.live) ?? (onThisMac() ? `Open ${d.agent.rex_session} / ${d.agent.pane} in ${paneRuntime(d)} (O)` : "View the pane (O)")}>
                     <SessionIcon name={d.agent.rex_session} size={14} />
                     <span className="prop-text">
                       {d.live?.rex_session || d.agent.rex_session} <span className="muted">/ {d.live?.pane || d.agent.pane || "pane"}</span>
@@ -326,7 +329,7 @@ export function DocketScreen({ id, embedded }: { id: string; embedded?: boolean 
           {seg || <span className="m-nav-title">{d.id}</span>}
           <span className="m-nav-end">
             {d.live && (
-              <button className="icon-btn m-icon" onClick={() => pane.view(d.id)} aria-label="Terminal">
+              <button className="icon-btn m-icon" disabled={!!d.live.stale} title={staleReason(hub.state, d.live) ?? "Terminal"} onClick={() => !d.live?.stale && pane.view(d.id)} aria-label="Terminal">
                 <IconTerminal size={20} />
               </button>
             )}
@@ -358,7 +361,8 @@ export function DocketScreen({ id, embedded }: { id: string; embedded?: boolean 
           )}
           {seg}
           <span className="spacer" />
-          {d.live && <PaneButton id={d.id} />}
+          <StaleChip live={d.live} />
+          {d.live && <PaneButton id={d.id} live={d.live} />}
         </header>
       )}
 
@@ -373,8 +377,9 @@ export function DocketScreen({ id, embedded }: { id: string; embedded?: boolean 
               <a className="row-id" href={`#/d/${d.id}`}>
                 {d.id}
               </a>
+              <StaleChip live={d.live} />
               <span className="spacer" />
-              {d.live && <PaneButton id={d.id} small />}
+              {d.live && <PaneButton id={d.id} live={d.live} small />}
               <a className="btn btn-small" href={`#/d/${d.id}`}>
                 Open docket
               </a>
@@ -393,6 +398,7 @@ export function DocketScreen({ id, embedded }: { id: string; embedded?: boolean 
                   {liveWord(d.live.state)}
                 </span>
               )}
+              <StaleChip live={d.live} />
               {d.review && (
                 <a className="m-chip" href={d.review.url || "#"} target="_blank" rel="noreferrer">
                   <IconPR size={14} />
@@ -431,26 +437,32 @@ export function DocketScreen({ id, embedded }: { id: string; embedded?: boolean 
                 <div key={a.block} className="callout callout-blocked">
                   <LiveIcon state="blocked" />
                   <div>
-                    <strong>
-                      {who} is waiting on you{l.kind ? ` · ${l.kind}` : ""}
-                    </strong>
+                    <div className="callout-head-row">
+                      <strong>
+                        {who} is waiting on you{l.kind ? ` · ${l.kind}` : ""}
+                      </strong>
+                      {agentsOn(d).length > 1 && <StaleChip live={l} />}
+                    </div>
                     <QuestionPicker d={d} live={l} fallback={l.msg && <div className="callout-msg">{l.msg}</div>} />
                   </div>
                   <span className="spacer" />
                   {l.answerable ? (
                     <span className="callout-actions">
                       <AnswerButtons d={d} live={l} small />
-                      <PaneButton id={d.id} block={a.block} small />
+                      <PaneButton id={d.id} block={a.block} live={l} small />
                     </span>
                   ) : (
-                    <PaneButton id={d.id} block={a.block} small label={onThisMac() ? `Answer in ${rt}` : "View pane"} />
+                    <PaneButton id={d.id} block={a.block} live={l} small label={onThisMac() ? `Answer in ${rt}` : "View pane"} />
                   )}
                 </div>
               ) : (
                 <div key={a.block} className="callout callout-error">
                   <LiveIcon state="error" />
                   <div>
-                    <strong>{who} failed</strong>
+                    <div className="callout-head-row">
+                      <strong>{who} failed</strong>
+                      {agentsOn(d).length > 1 && <StaleChip live={l} />}
+                    </div>
                     {l.msg && <div className="callout-msg">{l.msg}</div>}
                   </div>
                 </div>
@@ -558,13 +570,14 @@ function AgentsProp({ d }: { d: Docket }) {
   const row = (a: DocketAgent) => {
     const state = a.live?.state;
     const rt = runtimeTitle(runtimeOf(a.block));
+    const reason = staleReason(hub.state, a.live);
     return (
       <button
         key={a.block}
         className="prop-btn da-row"
-        disabled={!a.live}
-        onClick={() => pane.act(d.id, a.block)}
-        title={a.live ? `${onThisMac() ? `Show ${a.rex_session} / ${a.pane} in ${rt}` : "View the pane"}${a.addr ? `\nMessage it: wh send --to ${a.addr}` : ""}` : `Not running${a.left ? `: ${a.left}` : ""}`}
+        disabled={!a.live || !!reason}
+        onClick={() => !reason && pane.act(d.id, a.block)}
+        title={reason ?? (a.live ? `${onThisMac() ? `Open ${a.rex_session} / ${a.pane} in ${rt}` : "View the pane"}${a.addr ? `\nMessage it: wh send --to ${a.addr}` : ""}` : `Not running${a.left ? `: ${a.left}` : ""}`)}
       >
         <AppAvatar app={a.app} size={16} />
         <span className="prop-text">
@@ -575,6 +588,7 @@ function AgentsProp({ d }: { d: Docket }) {
           </span>
           <span className={`da-state live-${state || "gone"}`}>
             <LiveIcon state={state ?? "idle"} size={11} /> {state ? `${liveWord(state)}${a.live?.since ? ` · ${ago(a.live.since)}` : ""}` : a.left ? `Left · ${a.left}` : "Not running"}
+            <StaleChip live={a.live} />
           </span>
         </span>
       </button>
@@ -1097,7 +1111,8 @@ const Composer = forwardRef<HTMLTextAreaElement, { d: Docket; onDone: () => void
   const [pick, setPick] = useState(0);
   const kind = composeKind(text);
   const sugg = suggestions(text, d);
-  const warn = composeWarning(text, d);
+  const staleWhy = staleReason(hub.state, d.live);
+  const warn = composeWarning(text, d, (a) => staleReason(hub.state, a.live));
   useEffect(() => {
     const done = (e: Event) => (e as CustomEvent<string>).detail === d.id && setText((t) => (composeKind(t) === "task" ? "" : t));
     window.addEventListener("wh-task-started", done);
@@ -1172,6 +1187,7 @@ const Composer = forwardRef<HTMLTextAreaElement, { d: Docket; onDone: () => void
         }}
       />
       <ImageTray tray={tray} set={setTray} disabled={busy} />
+      {staleWhy && !warn && <div className="stale-note composer-stale">{staleWhy}</div>}
       <div className="composer-bar">
         <button className="icon-btn" title="Add images: or paste or drop them here" aria-label="Add images" disabled={busy} onClick={() => picker.current?.click()}>
           <IconPaperclip size={15} />
@@ -1189,7 +1205,7 @@ const Composer = forwardRef<HTMLTextAreaElement, { d: Docket; onDone: () => void
         />
         <span className={warn || !trayOk.ok ? "small compose-warn" : "muted small"}>{warn?.text ?? trayOk.why ?? (tray.length ? imagesHint(kind, tray.length) : composeHint(kind, d.id))}</span>
         <span className="spacer" />
-        <button className="btn btn-primary btn-small" disabled={(!text.trim() && !tray.length) || busy || !!warn?.blocked || !trayOk.ok} onClick={send}>
+        <button className="btn btn-primary btn-small" disabled={(!text.trim() && !tray.length) || busy || !!warn?.blocked || !trayOk.ok} title={warn?.blocked ? warn.text : undefined} onClick={send}>
           {composeButton(kind)} <Kbd>⌘↩</Kbd>
         </button>
       </div>

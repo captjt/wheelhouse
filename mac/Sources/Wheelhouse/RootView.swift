@@ -192,10 +192,44 @@ struct SidebarFoot: View {
             if let s = store.state, !Flavor.isDev {
                 if !s.hooks { hint("Hooks off", "wh hooks install", "Claude Code's hooks are off, so dockets are named after their panes and turns carry no message.", symbol: "link") }
                 if !s.linear { hint("Linear off", "wh setup-linear", "Connect Linear to start dockets from issues and link issues to dockets.", symbol: "circle.hexagongrid") }
+                ForEach(s.lostRuntimes, id: \.name) { r in
+                    Button { openRuntimeSettings() } label: {
+                        HStack(alignment: .top, spacing: 6) {
+                            Circle().fill(K.blocked).frame(width: 7, height: 7).padding(.top, 4)
+                            Text(r.text)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(K.blocked)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(K.warningTint, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(K.blocked.opacity(0.25)))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("\(r.text) (open Settings › Runtime)")
+                }
             }
             HStack(spacing: 6) {
-                Circle().fill(dotColor).frame(width: 7, height: 7)
-                Text(connection).font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(1)
+                if !hideBaseLine {
+                    Button {
+                        guard !Flavor.isDev else { return }
+                        openRuntimeSettings()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Circle().fill(dotColor).frame(width: 7, height: 7)
+                            Text(baseConnection)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(baseIsWarn ? K.blocked : Color.secondary)
+                                .lineLimit(1)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(Flavor.isDev ? baseConnection : "\(baseConnection) (open Settings › Runtime)")
+                }
                 Spacer()
                 Picker("Theme", selection: $theme) {
                     Image(systemName: "circle.lefthalf.filled").tag("system").help("System: follow macOS")
@@ -212,16 +246,45 @@ struct SidebarFoot: View {
         .padding(.vertical, 10)
     }
 
+    private func openRuntimeSettings() {
+        UserDefaults.standard.set("agents", forKey: "settingsTab")
+        NSApp.activate()
+        Windows.openSettings?()
+    }
+
+    private var hasLostBanner: Bool {
+        !Flavor.isDev && store.state?.lostRuntimes.isEmpty == false
+    }
+
+    private var connectedTitles: [String] {
+        guard let s = store.state else { return [] }
+        return orderRuntimes(s.runtimes).filter(\.connected).map(\.title)
+    }
+
+    private var hideBaseLine: Bool {
+        hasLostBanner && connectedTitles.isEmpty && store.live
+    }
+
+    private var baseIsWarn: Bool {
+        if hasLostBanner && !connectedTitles.isEmpty && store.live { return false }
+        guard !Flavor.isDev, let s = store.state else { return false }
+        return !s.connection.ok || !store.live
+    }
+
     private var dotColor: Color {
         if Flavor.isDev, store.state != nil { return K.brand }
         guard let s = store.state else { return store.error == nil ? K.faint : K.error }
+        if hasLostBanner && !connectedTitles.isEmpty && store.live { return K.working }
         return s.connection.ok && store.live ? K.working : K.blocked
     }
 
-    private var connection: String {
+    private var baseConnection: String {
         if Flavor.isDev, store.state != nil { return "Nothing live" }
         guard let s = store.state else { return store.error == nil ? "Connecting…" : "Hub unreachable" }
         if !store.live { return store.wasLive ? "Reconnecting to the hub…" : "Connecting…" }
+        if hasLostBanner, !connectedTitles.isEmpty {
+            return connectedTitles.count > 1 ? connectedTitles.joined(separator: " · ") : "Following \(connectedTitles[0])"
+        }
         return s.connection.text
     }
 

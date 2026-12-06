@@ -137,24 +137,75 @@ private func boxes(_ text: String) -> [(Int, Bool)] {
 @Test func namesEachPanesRuntime() throws {
     let herdr = Docket(j: try JSON.parse(Data(#"{"id":"D-2","agent":{"block":"herdr:t2h","rex_session":"wheelhouse","pane":"D-2"}}"#.utf8)))
     #expect(herdr.runtime == "Herdr")
+    #expect(Docket.openTitle(for: herdr) == "Open in Herdr")
     let rex = Docket(j: try JSON.parse(Data(#"{"id":"D-3","agent":{"block":"block:01a2"},"live":{"block":"block:01a2","runtime":"rex"}}"#.utf8)))
     #expect(rex.runtime == "Rex")
-    #expect(Docket(j: .null).runtime == "Rex")
+    #expect(Docket.openTitle(for: rex) == "Open in Rex")
+    // Fallback with no pane is Herdr.
+    #expect(Docket(j: .null).runtime == "Herdr")
+    #expect(Docket.openTitle(for: nil) == "Open in Herdr")
+    #expect(Docket.openTitle(for: nil, block: "block:01a2") == "Open in Rex")
+    #expect(Docket.openTitle(for: nil, block: "herdr:t7") == "Open in Herdr")
 }
 
-@Test func followsEveryRuntimeCalmlyAboutOneNotInstalled() throws {
+@Test func followsEveryRuntimeAndFlagsLostOnesWithAgents() throws {
     let s = { (json: String) throws in HubState(try JSON.parse(Data(json.utf8))) }
     let both = try s(#"{"rex":{"connected":true},"runtimes":[{"name":"rex","title":"Rex","connected":true,"installed":true,"spawn":true},{"name":"herdr","title":"Herdr","connected":true,"installed":true}]}"#)
-    #expect(both.connection.ok && both.connection.text == "Rex · Herdr")
+    #expect(both.connection.ok && both.connection.text == "Herdr · Rex")
     #expect(both.spawnRuntime == "Rex")
-    let noHerdr = try s(#"{"runtimes":[{"name":"rex","title":"Rex","connected":true,"installed":true,"spawn":true},{"name":"herdr","title":"Herdr","connected":false,"installed":false}]}"#)
+    #expect(orderRuntimes(both.runtimes).map(\.name) == ["herdr", "rex"])
+    let noHerdr = try s(#"{"runtimes":[{"name":"rex","title":"Rex","connected":true,"installed":true,"spawn":true},{"name":"herdr","title":"Herdr","connected":false,"installed":false,"agents":0}]}"#)
     #expect(noHerdr.connection.ok && noHerdr.connection.text == "Following Rex")
-    let down = try s(#"{"runtimes":[{"name":"rex","title":"Rex","connected":true,"installed":true},{"name":"herdr","title":"Herdr","connected":false,"installed":true,"error":"no core","spawn":true}]}"#)
+    // Herdr lost with 3 agents while Rex is still spawn+connected: flagged in the footer.
+    let herdrLost = try s(#"{"runtimes":[{"name":"rex","title":"Rex","connected":true,"installed":true,"agents":2,"spawn":true},{"name":"herdr","title":"Herdr","connected":false,"installed":true,"agents":3,"error":"Herdr isn't running"}]}"#)
+    #expect(!herdrLost.connection.ok && herdrLost.connection.text == "Herdr isn't running · 3 agents")
+    // Both lost with agents: names both, Herdr first.
+    let bothLost = try s(#"{"runtimes":[{"name":"rex","title":"Rex","connected":false,"installed":true,"agents":2,"error":"Rex isn't running","spawn":true},{"name":"herdr","title":"Herdr","connected":false,"installed":true,"agents":1,"error":"Herdr isn't running"}]}"#)
+    #expect(!bothLost.connection.ok && bothLost.connection.text == "Herdr isn't running · 1 agent; Rex isn't running · 2 agents")
+    // Spawn runtime down with 0 agents: still flagged.
+    let down = try s(#"{"runtimes":[{"name":"rex","title":"Rex","connected":true,"installed":true,"agents":1},{"name":"herdr","title":"Herdr","connected":false,"installed":true,"agents":0,"error":"no core","spawn":true}]}"#)
     #expect(!down.connection.ok && down.connection.text == "Herdr: no core")
     #expect(down.spawnRuntime == "Herdr")
     // An older hub says only Rex's.
     let old = try s(#"{"rex":{"connected":true}}"#)
     #expect(old.connection.text == "Following Rex")
+}
+
+@Test func stalePaneDisablesEveryActionAndShowsReason() throws {
+    let state = HubState(try JSON.parse(Data("""
+    {"runtimes": [
+      {"name": "rex", "title": "Rex", "connected": true, "installed": true, "agents": 2, "spawn": true},
+      {"name": "herdr", "title": "Herdr", "connected": false, "installed": true, "agents": 2, "error": "Herdr isn't running"}
+    ]}
+    """.utf8)))
+    let liveBlocked = Live(j: try JSON.parse(Data(#"{"block":"herdr:t2","runtime":"herdr","app":"claude-code","state":"blocked","answerable":true,"pickable":true,"steer":true,"stale":false}"#.utf8)))
+    let staleBlocked = Live(j: try JSON.parse(Data(#"{"block":"herdr:t2","runtime":"herdr","app":"claude-code","state":"blocked","answerable":true,"pickable":true,"steer":true,"stale":true}"#.utf8)))
+    let staleWorking = Live(j: try JSON.parse(Data(#"{"block":"herdr:t1","runtime":"herdr","app":"codex","state":"working","steer":true,"stale":true}"#.utf8)))
+    let staleRex = Live(j: try JSON.parse(Data(#"{"block":"block:1","runtime":"rex","app":"claude-code","state":"idle","stale":true}"#.utf8)))
+
+    #expect(liveBlocked.staleBadge == nil)
+    #expect(staleBlocked.staleBadge == "Herdr lost")
+    #expect(staleRex.staleBadge == "Rex lost")
+    #expect(state.staleReason(for: liveBlocked) == nil)
+    #expect(state.staleReason(for: staleBlocked) == "Herdr isn't running: actions come back when it does")
+
+    let on = state.paneActions(for: liveBlocked)
+    #expect(on.canApprove && on.canDeny && on.canPick && on.canSend && on.canOpen)
+
+    let off = state.paneActions(for: staleBlocked)
+    #expect(off.stale)
+    #expect(off.badge == "Herdr lost")
+    #expect(off.reason == "Herdr isn't running: actions come back when it does")
+    #expect(!off.canApprove && !off.canDeny && !off.canPick && !off.canSend && !off.canOpen)
+
+    let offWork = state.paneActions(for: staleWorking)
+    #expect(!offWork.canSend && !offWork.canSteer && !offWork.canOpen)
+
+    // Composer @agent warning blocks sending to a stale pane, while notes stay allowed.
+    let warn = Compose.warning("@a11y run tests", agents: [(pane: "a11y", role: nil, app: "claude-code")], stale: [off.reason])
+    #expect(warn?.blocked == true)
+    #expect(warn?.text == "Herdr isn't running: actions come back when it does")
+    #expect(Compose.warning("Local note", agents: [(pane: "a11y", role: nil, app: "claude-code")], stale: [off.reason]) == nil)
 }
 
 // ---- several agents on a docket ----

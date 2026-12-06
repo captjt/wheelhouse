@@ -1,0 +1,160 @@
+/* Runtime status, stale panes, and Settings › Runtime (D-454).
+ * Uses Kumo tokens from styles.css in both Light and Dark. */
+
+/* Quiet amber stale chip: "Herdr lost" / "Rex lost". */
+.stale-chip {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 9px;
+  background: var(--warning-tint);
+  border: 1px solid color-mix(in oklch, var(--blocked) 28%, transparent);
+  color: var(--blocked);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+.stale-note {
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--blocked);
+}
+
+/* Plain-text reason beside composers (docket, chat, pane sheet). */
+.composer-stale {
+  padding: 0 2px 6px;
+}
+
+.chat-stale-bar {
+  flex: none;
+  padding: 7px max(16px, calc((100% - 780px) / 2)) 0;
+  border-top: 1px solid var(--line);
+  background: color-mix(in oklch, var(--main) 90%, transparent);
+  color: var(--blocked);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.chat-stale-bar + .chat-compose {
+  border-top: 0;
+}
+
+.ps-stale-bar {
+  padding: 8px 14px 0;
+  color: var(--blocked);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+/* Footer connection link: opens Settings › Runtime on click. */
+.conn-link {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+  padding: 3px 5px;
+  margin: -3px -5px;
+  border-radius: 5px;
+  color: inherit;
+  text-align: left;
+}
+
+.conn-link:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.conn-link.warn .conn-text {
+  color: var(--blocked);
+}
+
+.conn-dot.warn {
+  background: var(--blocked);
+}
+
+/* Full-width clickable lost-runtime row above the theme switch, never truncated. */
+.conn-warn-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  width: 100%;
+  padding: 5px 8px;
+  margin-bottom: 4px;
+  border-radius: 6px;
+  background: var(--warning-tint);
+  border: 1px solid color-mix(in oklch, var(--blocked) 25%, transparent);
+  color: var(--blocked);
+  font-size: 11.5px;
+  line-height: 1.35;
+  text-align: left;
+}
+
+.conn-warn-row:hover {
+  border-color: color-mix(in oklch, var(--blocked) 45%, transparent);
+}
+
+.conn-warn-row .conn-dot {
+  margin-top: 4px;
+}
+
+.prop-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+}
+
+.agent-row .row-title .stale-chip {
+  margin-left: 6px;
+  vertical-align: middle;
+}
+
+/* Keep disabled actions in place so the layout never shifts on reconnect. */
+.icon-btn:disabled,
+.prop-btn:disabled,
+.menu-item:disabled,
+.sheet-item:disabled,
+.chat-steer:disabled,
+.qp-opt:disabled,
+.qp-other input:disabled,
+.seg button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.icon-btn:disabled:hover,
+.prop-btn:disabled:hover,
+.menu-item:disabled:hover,
+.qp-opt:disabled:hover {
+  background: none;
+  box-shadow: none;
+}
+
+.btn-approve:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+/* Settings › Runtime: uninstalled option tag and lost runtime status. */
+.rt-uninstalled {
+  margin-left: 5px;
+  font-size: 10.5px;
+  font-weight: 400;
+  color: var(--faint);
+}
+
+.rt-state-warn {
+  color: var(--blocked);
+}
+
+.callout-head-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}

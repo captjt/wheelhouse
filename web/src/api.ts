@@ -6,12 +6,61 @@ export type RuntimeName = "rex" | "herdr";
 /** A runtime as the hub follows it: `runtimes` in /api/state. */
 export type RuntimeLink = { name: RuntimeName; title: string; connected: boolean; error?: string | null; installed: boolean; agents: number; spawn: boolean };
 
-/** The runtime a pane id is in: Herdr's start `herdr:`, Rex's are its own. */
-export const runtimeOf = (block?: string | null): RuntimeName => (block?.startsWith("herdr:") ? "herdr" : "rex");
+/** The runtime a pane id is in: Herdr's start `herdr:`, Rex's are its own. Fallback with no pane is Herdr. */
+export const runtimeOf = (block?: string | null): RuntimeName => (!block || block.startsWith("herdr:") ? "herdr" : "rex");
 export const runtimeTitle = (r: RuntimeName): string => (r === "herdr" ? "Herdr" : "Rex");
 
-/** Where a docket's agent runs, for people: "Rex", "Herdr". */
-export const paneRuntime = (d?: { live?: Live | null; agent?: AgentRef | null } | null): string => runtimeTitle(d?.live?.runtime ?? runtimeOf(d?.agent?.block));
+/** Put Herdr first, then Rex, wherever runtimes are listed. */
+export function orderRuntimes<T extends { name: RuntimeName }>(rs: readonly T[]): T[] {
+  const rank = (n: RuntimeName) => (n === "herdr" ? 0 : n === "rex" ? 1 : 2);
+  return [...rs].sort((a, b) => rank(a.name) - rank(b.name));
+}
+
+/** Where a docket's agent runs, for people: "Herdr", "Rex". Fallback with no pane is Herdr. */
+export const paneRuntime = (d?: { live?: Live | null; agent?: AgentRef | null } | null): string => {
+  if (d?.live?.runtime) return runtimeTitle(d.live.runtime);
+  const block = d?.live?.block || d?.agent?.block;
+  return block ? runtimeTitle(runtimeOf(block)) : "Herdr";
+};
+
+/** The Open button's label for a pane, following its runtime; Herdr when there's no pane. */
+export const openLabel = (d?: { live?: Live | null; agent?: AgentRef | null } | null, block?: string | null): string =>
+  `Open in ${block ? runtimeTitle(runtimeOf(block)) : paneRuntime(d)}`;
+
+/** The quiet badge on a stale pane ("Herdr lost" or "Rex lost"), or null when live. */
+export const staleBadge = (live?: Pick<Live, "block" | "runtime" | "stale"> | null): string | null =>
+  live?.stale ? `${runtimeTitle(live.runtime ?? runtimeOf(live.block))} lost` : null;
+
+/** Plain-text reason actions are disabled on a stale pane, from `runtimes[].error`. */
+export function staleReason(
+  s: Pick<HubState, "runtimes"> | null | undefined,
+  live?: Pick<Live, "block" | "runtime" | "stale"> | null,
+): string | null {
+  if (!live?.stale) return null;
+  const name = live.runtime ?? runtimeOf(live.block);
+  const title = runtimeTitle(name);
+  const err = s?.runtimes?.find((r) => r.name === name)?.error?.trim() || `${title} isn't running`;
+  return err.endsWith("isn't running") ? `${err}: actions come back when it does` : `${err}: actions come back when ${title} reconnects`;
+}
+
+/** Which pane actions are enabled right now, and why not when stale. */
+export function paneActions(s: Pick<HubState, "runtimes"> | null | undefined, live?: Live | null) {
+  const stale = !!live?.stale;
+  const badge = staleBadge(live);
+  const reason = staleReason(s, live);
+  const state = live?.state;
+  return {
+    stale,
+    badge,
+    reason,
+    canApprove: !!live?.answerable && !stale,
+    canDeny: !!live?.answerable && !stale,
+    canPick: !!live?.pickable && state === "blocked" && !stale,
+    canSend: !!live && state !== "error" && !stale,
+    canSteer: !!live && (state === "working" || state === "starting") && !!live.steer && !stale,
+    canOpen: !!live && !stale,
+  };
+}
 
 /** The agents on a docket now. An older hub's docket: its one agent, when live. */
 export const agentsOn = (d?: Docket | null): DocketAgent[] => {
@@ -73,14 +122,14 @@ export const entryBlock = (e: { actor?: Record<string, unknown>; data?: Record<s
 /** Whether a prompt can be answered where it's shown cut short: an older hub doesn't say, so answerable. */
 export const quick = (l?: Live | null): boolean => !!l?.answerable && (l.short ?? true);
 
-/** The runtimes the hub follows now, for people: "Rex and Herdr". */
+/** The runtimes the hub follows now, for people: "Herdr and Rex". */
 export const followedRuntimes = (s?: { runtimes?: RuntimeLink[] } | null): string => {
-  const on = s?.runtimes ? s.runtimes.filter((r) => r.connected).map((r) => r.title) : ["Rex"];
-  return on.length ? on.join(" and ") : "Rex or Herdr";
+  const on = s?.runtimes ? orderRuntimes(s.runtimes).filter((r) => r.connected).map((r) => r.title) : ["Herdr"];
+  return on.length ? on.join(" and ") : "Herdr or Rex";
 };
 
 /** Where new agents open, for people. */
-export const spawnRuntime = (s?: { runtimes?: RuntimeLink[] } | null): string => s?.runtimes?.find((r) => r.spawn)?.title ?? "Rex";
+export const spawnRuntime = (s?: { runtimes?: RuntimeLink[] } | null): string => s?.runtimes?.find((r) => r.spawn)?.title ?? "Herdr";
 
 export type Live = {
   block: string;
@@ -97,6 +146,8 @@ export type Live = {
   pickable?: boolean;
   /** It takes a message mid-turn (steering): Claude Code, Codex. */
   steer?: boolean;
+  /** The runtime that owns this pane is disconnected: its state is kept, actions wait for it to come back. */
+  stale?: boolean;
   app: string;
   state: string;
   kind?: string | null;
@@ -283,6 +334,7 @@ export type Ask = {
   kind?: string | null;
   msg?: string | null;
   since?: string | null;
+  stale?: boolean;
   app: string;
 };
 
@@ -666,15 +718,38 @@ export function actorName(actor: { type: string; id: unknown }, docket: string, 
   return whose + "Wheelhouse";
 }
 
-/** The footer's line: the runtimes followed, or the one that's down. A
- * runtime that isn't installed is no trouble; one that is and isn't
- * followed is, and so is having none. Older hubs only say Rex's. */
-export function connLine(s: Pick<HubState, "rex" | "runtimes">): { ok: boolean; text: string; title?: string } {
-  const rs = s.runtimes ?? [{ name: "rex" as const, title: "Rex", connected: s.rex.connected, error: s.rex.error, installed: true, agents: 0, spawn: true }];
+/** Every lost runtime (installed, disconnected) that still has agents, Herdr first. */
+export function lostRuntimes(s?: Pick<HubState, "runtimes"> | null): { name: RuntimeName; title: string; agents: number; text: string }[] {
+  if (!s?.runtimes) return [];
+  return orderRuntimes(s.runtimes)
+    .filter((r) => r.installed && !r.connected && r.agents > 0)
+    .map((r) => ({
+      name: r.name,
+      title: r.title,
+      agents: r.agents,
+      text: `${r.error?.trim() || `${r.title} isn't running`} · ${r.agents} agent${r.agents === 1 ? "" : "s"}`,
+    }));
+}
+
+/** The footer's line: every lost runtime that still has agents, else a down
+ * spawn runtime (or all down), else the runtimes followed. Older hubs only say Rex's. */
+export function connLine(s: Pick<HubState, "rex" | "runtimes">): { ok: boolean; text: string; title?: string; warn?: boolean } {
+  const rs = orderRuntimes(
+    s.runtimes ?? [{ name: "rex" as const, title: "Rex", connected: s.rex.connected, error: s.rex.error, installed: true, agents: 0, spawn: true }],
+  );
+  const lost = lostRuntimes({ runtimes: rs });
+  if (lost.length) {
+    const text = lost.map((r) => r.text).join("; ");
+    return { ok: false, warn: true, text, title: `${text} (open Settings › Runtime)` };
+  }
   const down = rs.find((r) => r.installed && !r.connected && (r.spawn || rs.every((x) => !x.connected)));
-  if (down) return { ok: false, text: `${down.title}: ${down.error || "connecting"}` };
+  if (down) {
+    const err = down.error?.trim();
+    const text = err && err.toLowerCase().includes(down.title.toLowerCase()) ? err : `${down.title}: ${err || "connecting"}`;
+    return { ok: false, warn: true, text, title: `${text} (open Settings › Runtime)` };
+  }
   const on = rs.filter((r) => r.connected).map((r) => r.title);
-  if (!on.length) return { ok: false, text: `${spawnRuntime(s)} isn't installed` };
-  // Two fit the sidebar's footer as "Rex · Herdr"; the title says it whole.
+  if (!on.length) return { ok: false, text: `${spawnRuntime(s)} isn't installed`, title: "Open Settings › Runtime" };
+  // Two fit the sidebar's footer as "Herdr · Rex"; the title says it whole.
   return { ok: true, text: on.length > 1 ? on.join(" · ") : `Following ${on[0]}`, title: `Following ${on.join(" and ")}` };
 }

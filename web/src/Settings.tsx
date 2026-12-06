@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { post } from "./api";
+import { orderRuntimes, post } from "./api";
 import {
   AGENTS,
   PLAN_MODES,
@@ -255,12 +255,33 @@ function Here({ c, paths, part, where, what }: { c: Ctl; paths: Path[]; part: "b
   );
 }
 
-function Seg<T extends string>({ value, options, onPick, disabled, label }: { value: T; options: { key: T; label: string; title?: string }[]; onPick: (v: T) => void; disabled?: boolean; label: string }) {
+function Seg<T extends string>({
+  value,
+  options,
+  onPick,
+  disabled,
+  label,
+}: {
+  value: T;
+  options: { key: T; label: string; title?: string; disabled?: boolean; note?: string }[];
+  onPick: (v: T) => void;
+  disabled?: boolean;
+  label: string;
+}) {
   return (
     <span className="seg seg-text set-seg" role="radiogroup" aria-label={label}>
       {options.map((o) => (
-        <button key={o.key} role="radio" aria-checked={value === o.key} className={value === o.key ? "on" : ""} disabled={disabled} title={o.title} onClick={() => value !== o.key && onPick(o.key)}>
+        <button
+          key={o.key}
+          role="radio"
+          aria-checked={value === o.key}
+          className={value === o.key ? "on" : ""}
+          disabled={disabled || o.disabled}
+          title={o.title}
+          onClick={() => !(disabled || o.disabled) && value !== o.key && onPick(o.key)}
+        >
           {o.label}
+          {o.note && <span className="rt-uninstalled">{o.note}</span>}
         </button>
       ))}
     </span>
@@ -403,14 +424,25 @@ function Gates({ c }: { c: Ctl }) {
 
 // ---- runtimes ----
 
-/** Where new agents open (Rex or Herdr), and whether each is followed. The
+/** Where new agents open (Herdr or Rex), and whether each is followed. The
  * hub follows every runtime that's installed, whatever this says. */
 function Runtimes({ c }: { c: Ctl }) {
   const rt = c.s.runtime;
   if (!rt) return null;
-  const options = rt.runtimes.map((r) => ({ key: r.name, label: r.title, title: r.installed ? undefined : `${r.title} isn't installed on this Mac` }));
-  const state = (r: (typeof rt.runtimes)[number]) =>
-    r.connected ? `Following, ${r.agents} agent${r.agents === 1 ? "" : "s"}` : !r.installed ? "Not installed" : `Not connected: ${r.error || "connecting"}`;
+  const runtimes = orderRuntimes(rt.runtimes);
+  const options = runtimes.map((r) => ({
+    key: r.name,
+    label: r.title,
+    disabled: !r.installed,
+    note: r.installed ? undefined : "Not installed",
+    title: r.installed ? undefined : `${r.title} isn't installed on this Mac`,
+  }));
+  const state = (r: (typeof runtimes)[number]) =>
+    r.connected
+      ? `Following, ${r.agents} agent${r.agents === 1 ? "" : "s"}`
+      : !r.installed
+        ? "Not installed"
+        : `${r.error?.trim() || "Connecting"}${r.agents > 0 ? ` · ${r.agents} agent${r.agents === 1 ? "" : "s"}` : ""}`;
   return (
     <Section id="runtimes" title="Runtimes" lead="The terminals agents run in. Wheelhouse follows each one that's installed, and opens the agents it starts in one.">
       <div className="set-rows">
@@ -425,9 +457,9 @@ function Runtimes({ c }: { c: Ctl }) {
           <span className="set-sentence">wh start, Build and Review open their panes here. Agents already running stay where they are.</span>
           <Err c={c} where="runtime" />
         </Row>
-        {rt.runtimes.map((r) => (
+        {runtimes.map((r) => (
           <Row key={r.name} label={r.title}>
-            <span className="set-sentence">{state(r)}</span>
+            <span className={`set-sentence${r.installed && !r.connected ? " rt-state-warn" : ""}`}>{state(r)}</span>
           </Row>
         ))}
       </div>
