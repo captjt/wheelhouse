@@ -585,6 +585,19 @@ mod tests {
         assert_eq!(pane_id("t2h"), "herdr:t2h");
     }
 
+    #[tokio::test]
+    async fn rejects_unknown_keys_before_calling_hc() {
+        let prev = std::env::var_os("WH_HC");
+        unsafe { std::env::set_var("WH_HC", "/usr/bin/true") };
+        let res = Herdr.keys("herdr:t1", &["meta+m"]).await;
+        match prev {
+            Some(v) => unsafe { std::env::set_var("WH_HC", v) },
+            None => unsafe { std::env::remove_var("WH_HC") },
+        }
+        let err = res.expect_err("PB-9: unknown key must be refused before invoking hc");
+        assert!(err.to_string().contains("meta+m"), "clear error naming the key: {err:#}");
+    }
+
     #[test]
     fn replacing_herdr_leaves_rex_alone() {
         let mut m = Mirror::default();

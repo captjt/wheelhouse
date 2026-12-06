@@ -82,7 +82,7 @@ term() { # address space pane cwd
     status: {state: "idle", app: "claude-code"}, status_ms: $ms, foreground: {name: "claude", cwd: $c}, screen: ("the " + $p + "'"'"'s screen")}'
 }
 jq -n --argjson a "$(term t1 wheelhouse planner "$t/code/web")" --argjson b "$(term t2 web reviewer "$t/code/web")" \
-  '{stream: "events", terminals: [$a, $b], sent: [], keys: [], focused: [], restarts: 0, n: 2}' >"$t/hc.json"
+  '{stream: "events", terminals: [$a, $b], sent: [], keys: [], focused: [], renamed: [], restarts: 0, n: 2}' >"$t/hc.json"
 
 sock=$(mktemp -u /tmp/wh-rt.XXXX).sock
 export HOME="$t/home" USER=you WH_STATE="$t/state" WH_SOCKET="$sock" WH_HTTP="127.0.0.1:$port" \
@@ -502,6 +502,15 @@ until_ "Rex message after restart didn't arrive" rex_got block:builder-2 "Still 
 has '[.agents[] | select(.runtime == "herdr")] | length == 2' >/dev/null || fail "Herdr's agents changed while Rex restarted"
 ok "both Herdr and Rex lost, followed again, and reachable; the other runtime untouched"
 
+step "fake-hc validates key names (PB-9 stand-in)"
+keys_before=$(jq '.keys | length' "$t/hc.json")
+for bad in escape return meta+m bogus; do
+  out=$(WH_HC_WORLD="$t/hc.json" "$here/fake-hc" keys t2 "$bad" --json 2>&1) && fail "fake-hc accepted invalid key: $bad"
+  grep -q "invalid_key" <<<"$out" || fail "fake-hc didn't report invalid_key for $bad: $out"
+done
+[ "$(jq '.keys | length' "$t/hc.json")" = "$keys_before" ] || fail "rejected keys were still recorded"
+ok "fake-hc rejected escape, return, meta+m and bogus without recording them"
+
 # --- Subagent prompts: Rex baseline (passes) ----------------------------------
 
 step_subagent_rex() {
@@ -663,6 +672,11 @@ step_subagent_herdr_picker() {
 run_step "Herdr subagent prompt: answer question picker (PB-8)" step_subagent_herdr_picker
 
 step_fail_get_then_approve() {
+  # Drain any pending 300ms hc get refresh from the previous step so fail_get=1
+  # is deterministically consumed by this blocked status event alone.
+  reset_agents
+  until_ "t2 didn't settle to idle before fail_get" has ".dockets[] | select(.id == \"$D_HERDR\") | .live.state == \"idle\"" || return 1
+  sleep 1
   local ms_old
   ms_old=$(( $(now_ms) - 10000 ))
   edit_hc '.fail_get = 1 | (.terminals[] | select(.address == "t2")) |= (del(.records) | .status = {state: "blocked", kind: "permission", app: "claude-code", msg: "Approve after fail_get?"} | .status_ms = $ms)' --argjson ms "$ms_old"
@@ -757,6 +771,41 @@ step_focus_without_herdr_app() {
   with_extra_hub no-app WH_HERDR_APP="$t/no-such-herdr-app" -- check_no_app
 }
 run_step "Herdr focus without the Herdr app (PB-10)" step_focus_without_herdr_app
+
+step_herdr_rename_app() {
+  edit_hc '.renamed = []'
+  in_herdr t2 name critic2 >/dev/null || { fail "PB-11: wh name failed"; return 1; }
+  sleep 0.5
+  if ! jq -e '[.renamed[]? | select(.kind == "tab" and .id == "web.reviewer" and .name == "critic2")] | length >= 1' "$t/hc.json" >/dev/null 2>&1; then
+    in_herdr t2 name critic >/dev/null 2>&1 || true
+    fail "PB-11: wh name did not rename tab web.reviewer in Herdr app (renamed=$(jq -c '.renamed' "$t/hc.json"))"
+    return 1
+  fi
+  in_herdr t2 name critic >/dev/null || true
+  ok "wh name updated the tab title in the Herdr app (PB-11)"
+}
+run_step "Herdr wh name updates tab title in Herdr app (PB-11)" step_herdr_rename_app
+
+step_herdr_tab_name_prompt() {
+  edit_hc '.renamed = []'
+  api -X POST "$base/api/settings" -d '{"runtime": "herdr"}' >/dev/null || { fail "PB-5: couldn't switch runtime"; return 1; }
+  in_rex block:builder-2 start -C "$t/code/web" "Check prompt tab rename" >/dev/null || { api -X POST "$base/api/settings" -d '{"runtime": null}' >/dev/null; fail "PB-5: wh start failed"; return 1; }
+  api -X POST "$base/api/settings" -d '{"runtime": null}' >/dev/null || true
+  local got=0
+  for _ in $(seq 15); do
+    if jq -e '([.renamed[]? | select(.kind == "space" and .id == "wheelhouse" and .name == "wheelhouse")] | length >= 1) and ([.renamed[]? | select(.kind == "tab")] | length >= 1)' "$t/hc.json" >/dev/null 2>&1; then
+      got=1
+      break
+    fi
+    sleep 0.1
+  done
+  if [ "$got" != 1 ]; then
+    fail "PB-5: space.rename and tab.rename did not arrive within 1.5s (renamed=$(jq -c '.renamed' "$t/hc.json"))"
+    return 1
+  fi
+  ok "space.rename and tab.rename arrived within 1.5s (PB-5)"
+}
+run_step "Herdr new-tab space/tab rename arrives promptly (PB-5)" step_herdr_tab_name_prompt
 
 step_hc_env_wins() {
   local out
