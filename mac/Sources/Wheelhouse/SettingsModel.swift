@@ -152,7 +152,7 @@ enum SettingsLive {
     struct BrokenInfo: Equatable {
         let file: String
         let heading: String
-        let detail: String
+        let detail: String?
         let canHistory: Bool
     }
 
@@ -160,6 +160,7 @@ enum SettingsLive {
         let key: String
         let now: JSON
         let label: String
+        let fullValue: String
     }
 
     enum DocNotice: Equatable {
@@ -173,15 +174,38 @@ enum SettingsLive {
         case let .string(s):
             let one = s.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines)
             if one.isEmpty { return "(empty)" }
-            return one.count > 48 ? "\"\(one.prefix(47))…\"" : "\"\(one)\""
+            return "\"\(one)\""
         case let .bool(b): return b ? "true" : "false"
         case let .number(n): return n == n.rounded() && abs(n) < 1e15 ? String(Int(n)) : String(n)
         default:
             if let data = try? JSONSerialization.data(withJSONObject: v.any), let s = String(data: data, encoding: .utf8) {
-                return s.count > 48 ? "\(s.prefix(47))…" : s
+                return s
             }
             return "…"
         }
+    }
+
+    static func cleanBrokenDetail(file: String, error: String, line: Int, column: Int) -> String? {
+        var d = error.trimmingCharacters(in: .whitespacesAndNewlines)
+        let f = NSRegularExpression.escapedPattern(for: file)
+        for pat in [
+            "^\(f)\\s+(?:doesn't parse|doesn't load|has an error)\\s*:?\\s*",
+            "^\(f)\\s*:\\s*",
+        ] {
+            if let r = d.range(of: pat, options: [.regularExpression, .caseInsensitive]) {
+                d.removeSubrange(r)
+            }
+        }
+        if line > 0 {
+            if column > 0, let r = d.range(of: "\\s*at line \(line),?\\s+column \(column)\\.?$", options: [.regularExpression, .caseInsensitive]) {
+                d.removeSubrange(r)
+            }
+            if let r = d.range(of: "\\s*at line \(line)\\.?$", options: [.regularExpression, .caseInsensitive]) {
+                d.removeSubrange(r)
+            }
+        }
+        d = d.trimmingCharacters(in: .whitespacesAndNewlines)
+        return d.isEmpty ? nil : d
     }
 
     static func brokenInfo(from broken: JSON?) -> BrokenInfo? {
@@ -189,8 +213,22 @@ enum SettingsLive {
         let file = broken["file"].text ?? "settings.json"
         let line = broken["line"].int ?? 0
         let col = broken["column"].int ?? 0
-        let loc = line > 0 ? (col > 0 ? " (line \(line), column \(col))" : " (line \(line))") : ""
-        return BrokenInfo(file: file, heading: "\(file) couldn't load\(loc)", detail: err, canHistory: file == "settings.json")
+        let loc = line > 0 ? (col > 0 ? " at line \(line), column \(col)" : " at line \(line)") : ""
+        let heading = "\(file) has an error\(loc)"
+        let cleaned = cleanBrokenDetail(file: file, error: err, line: line, column: col)
+        let detail = cleaned.flatMap { $0.lowercased() == heading.lowercased() ? nil : $0 }
+        return BrokenInfo(file: file, heading: heading, detail: detail, canHistory: file == "settings.json")
+    }
+
+    private static let dbKeys: Set<String> = ["review.paused", "review.enabled", "review.post_override", "build.paused"]
+
+    static func brokenControlReason(broken: BrokenInfo?, key: String, source: String? = nil) -> String? {
+        guard let broken else { return nil }
+        if source == "db" || dbKeys.contains(key) { return nil }
+        if broken.file == "settings.json" { return "Fix settings.json first" }
+        if broken.file == "review.lua", key.hasPrefix("review.") { return "Fix review.lua first" }
+        if broken.file == "build.lua", key.hasPrefix("build.") { return "Fix build.lua first" }
+        return nil
     }
 
     static func schemaValue(in schema: JSON?, key: String) -> JSON? {
@@ -245,7 +283,8 @@ enum SettingsLive {
     static func conflictFrom409(_ error: HubError) -> FieldConflict? {
         guard error.status == 409, let first = error.body["conflicts"].array.first, let key = first["key"].str else { return nil }
         let now = first["now"]
-        return FieldConflict(key: key, now: now, label: "Changed elsewhere to \(formatValue(now))")
+        let formatted = formatValue(now)
+        return FieldConflict(key: key, now: now, label: "Changed elsewhere to \(formatted)", fullValue: formatted)
     }
 
     /// When a live `settings` event arrives: if the user is not editing
@@ -255,7 +294,8 @@ enum SettingsLive {
         guard let draft else { return nil }
         guard let hit = keys.first(where: { changed.contains($0) }) else { return nil }
         guard draft != serverValue else { return nil }
-        return FieldConflict(key: hit, now: .string(serverValue), label: "Changed elsewhere to \(formatValue(.string(serverValue)))")
+        let formatted = formatValue(.string(serverValue))
+        return FieldConflict(key: hit, now: .string(serverValue), label: "Changed elsewhere to \(formatted)", fullValue: formatted)
     }
 
     static func docChanged(docId: String, in changed: Set<String>) -> Bool {
@@ -309,6 +349,10 @@ final class SettingsModel {
             return SettingsLive.brokenInfo(from: .object(["file": .string("build.lua"), "error": .string(e)]))
         }
         return nil
+    }
+
+    func lockReason(for key: String) -> String? {
+        SettingsLive.brokenControlReason(broken: broken, key: key)
     }
 
     /// build.lua or review.lua, by name.

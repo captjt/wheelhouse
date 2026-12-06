@@ -16,6 +16,7 @@ struct SetHere: View {
 
     var body: some View {
         if model.isSet(part, path) {
+            let lock = model.lockReason(for: "\(part).\(path.joined(separator: "."))")
             HStack(spacing: 6) {
                 Text("Set here").foregroundStyle(K.muted)
                 Text("·").foregroundStyle(K.faint)
@@ -23,17 +24,18 @@ struct SetHere: View {
                     Task { await model.change(key, SettingsPatch.make(part, path, nil)) }
                 }
                 .buttonStyle(.link)
-                .disabled(model.isBusy(key))
-                .help("Take this out of settings.json: \(model.luaExists(part) ? "\(model.lua(part))'s value" : "the default") applies again")
+                .disabled(model.isBusy(key) || lock != nil)
+                .help(lock ?? "Take this out of settings.json: \(model.luaExists(part) ? "\(model.lua(part))'s value" : "the default") applies again")
             }
             .font(.system(size: 11.5))
         }
     }
 }
 
-/// Notice when a setting changed elsewhere while editing or on a 409 save.
+/// Quiet neutral notice when a setting changed elsewhere while editing or on a 409 save.
 struct ConflictBanner: View {
     let label: String
+    let fullValue: String
     let busy: Bool
     let keepMine: () -> Void
     let useTheirs: () -> Void
@@ -42,11 +44,13 @@ struct ConflictBanner: View {
         HStack(alignment: .center, spacing: 8) {
             Image(systemName: "arrow.triangle.2.circlepath")
                 .font(.system(size: 11.5))
-                .foregroundStyle(K.blocked)
-            Text("\(label):")
+                .foregroundStyle(K.muted)
+            Text(label)
                 .font(.system(size: 11.5))
                 .foregroundStyle(K.text)
-                .fixedSize(horizontal: false, vertical: true)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .help(fullValue)
             Spacer(minLength: 4)
             Button("Keep mine", action: keepMine)
                 .controlSize(.small)
@@ -56,8 +60,8 @@ struct ConflictBanner: View {
                 .disabled(busy)
         }
         .padding(.horizontal, 10).padding(.vertical, 6)
-        .background(K.warningTint.opacity(0.8), in: RoundedRectangle(cornerRadius: 7))
-        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(K.blocked.opacity(0.35)))
+        .background(K.recessed, in: RoundedRectangle(cornerRadius: 7))
+        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(K.line2))
     }
 }
 
@@ -69,6 +73,7 @@ struct ErrorLine: View {
         if let c = model.conflicts[key] {
             ConflictBanner(
                 label: c.conflict.label,
+                fullValue: c.conflict.fullValue,
                 busy: model.isBusy(key),
                 keepMine: { Task { await model.keepMine(key) } },
                 useTheirs: { model.useTheirs(key) },
@@ -147,11 +152,13 @@ struct ConfigProblems: View {
                         Text(broken.heading)
                             .font(.system(size: 12.5, weight: .semibold))
                             .foregroundStyle(K.error)
-                        Text(broken.detail)
-                            .font(.system(size: 11.5, design: .monospaced))
-                            .foregroundStyle(K.text2)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .textSelection(.enabled)
+                        if let detail = broken.detail {
+                            Text(detail)
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .foregroundStyle(K.muted)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .textSelection(.enabled)
+                        }
                     }
                     Spacer(minLength: 8)
                     Button("Open history") {
@@ -396,6 +403,7 @@ struct GateRow: View {
     var body: some View {
         let key = g["key"].str ?? ""
         let value = g["value"].str ?? "ask"
+        let lock = model.lockReason(for: "build.gates.\(key)")
         VStack(alignment: .leading, spacing: 4) {
             Picker(selection: Binding(get: { value }, set: { v in
                 guard v != value else { return }
@@ -408,7 +416,8 @@ struct GateRow: View {
             }
             .pickerStyle(.segmented)
             .fixedSize()
-            .disabled(model.isBusy("gates.\(key)"))
+            .disabled(model.isBusy("gates.\(key)") || lock != nil)
+            .help(lock ?? "")
             SetHere(part: "build", path: ["gates", key], key: "gates.\(key)")
             ErrorLine(key: "gates.\(key)")
         }
@@ -426,7 +435,8 @@ struct RuntimeSection: View {
         let rt = model.view?["runtime"] ?? .null
         let all = orderRuntimes(rt["runtimes"].array.map(RuntimeLink.init))
         let current = rt["value"].str ?? "herdr"
-        let locked = rt["env"].text != nil || model.busy.contains("runtime")
+        let lock = model.lockReason(for: "runtime")
+        let locked = rt["env"].text != nil || model.busy.contains("runtime") || lock != nil
         if !all.isEmpty {
             Section {
                 VStack(alignment: .leading, spacing: 6) {
@@ -451,15 +461,16 @@ struct RuntimeSection: View {
                                         }
                                     }
                                     .font(.system(size: 12))
+                                    .foregroundStyle(locked ? K.muted : K.text)
                                     .padding(.horizontal, 10)
                                     .padding(.vertical, 4)
-                                    .background(selected ? K.accentSoft : K.recessed, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                                    .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(selected ? K.accent.opacity(0.55) : K.line2))
+                                    .background(selected ? (locked ? K.sel : K.accentSoft) : K.recessed, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                    .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(selected ? (locked ? K.line2 : K.accent.opacity(0.55)) : K.line2))
                                 }
                                 .buttonStyle(.plain)
                                 .disabled(locked || !r.installed)
                                 .opacity(r.installed ? 1 : 0.5)
-                                .help(r.installed ? "Open new agents in \(r.title)" : "\(r.title) isn't installed on this Mac")
+                                .help(lock ?? (r.installed ? "Open new agents in \(r.title)" : "\(r.title) isn't installed on this Mac"))
                             }
                         }
                     }
@@ -514,15 +525,19 @@ struct AgentsSettings: View {
                     Text("Build")
                 }
                 Section("Pull requests") {
+                    let draftLock = model.lockReason(for: "build.pr.draft")
                     VStack(alignment: .leading, spacing: 4) {
                         Toggle(isOn: Binding(get: { b["pr"]["draft"].bool }, set: { v in
                             Task { await model.change("pr.draft", SettingsPatch.make("build", ["pr", "draft"], v)) }
                         })) {
                             Described(title: "Open PRs as drafts", text: b["pr"]["draft"].bool ? "You mark each ready for review on GitHub." : "Each opens ready for review.")
                         }
+                        .disabled(model.isBusy("pr.draft") || draftLock != nil)
+                        .help(draftLock ?? "")
                         SetHere(part: "build", path: ["pr", "draft"], key: "pr.draft")
                         ErrorLine(key: "pr.draft")
                     }
+                    let updateLock = model.lockReason(for: "build.update")
                     VStack(alignment: .leading, spacing: 4) {
                         Picker(selection: Binding(get: { b["update"].str ?? "merge" }, set: { v in
                             Task { await model.change("update", SettingsPatch.make("build", ["update"], v)) }
@@ -533,6 +548,8 @@ struct AgentsSettings: View {
                             Described(title: "Bring in the base", text: b["update"].str == "rebase" ? "Rebase the branch onto it, and force-push with lease." : "Merge it into the branch: no force-push.")
                         }
                         .pickerStyle(.segmented).fixedSize()
+                        .disabled(model.isBusy("update") || updateLock != nil)
+                        .help(updateLock ?? "")
                         SetHere(part: "build", path: ["update"], key: "update")
                         ErrorLine(key: "update")
                     }
@@ -562,6 +579,7 @@ struct AgentsSettings: View {
     private func agent(_ title: String, _ field: String, _ text: String, part: String = "build") -> some View {
         let cfg = part == "build" ? model.build : model.review
         let key = "\(part).\(field)"
+        let lock = model.lockReason(for: key)
         return VStack(alignment: .leading, spacing: 4) {
             Picker(selection: Binding(get: { cfg[field].str ?? cfg[field]["agent"].str ?? "claude" }, set: { v in
                 // As {agent}: whatever else the Lua gives it (effort, args) stays.
@@ -572,7 +590,8 @@ struct AgentsSettings: View {
                 Described(title: title, text: text)
             }
             .fixedSize()
-            .disabled(model.isBusy(key))
+            .disabled(model.isBusy(key) || lock != nil)
+            .help(lock ?? "")
             SetHere(part: part, path: [field], key: key)
             ErrorLine(key: key)
         }
@@ -581,6 +600,7 @@ struct AgentsSettings: View {
     private func prereview(_ b: JSON) -> some View {
         let now = b["prereview"].strings
         let all = reviewAgents
+        let lock = model.lockReason(for: "build.prereview.reviewers")
         return VStack(alignment: .leading, spacing: 4) {
             LabeledContent {
                 HStack(spacing: 6) {
@@ -591,7 +611,8 @@ struct AgentsSettings: View {
                             Task { await model.change("prereview", SettingsPatch.make("build", ["prereview", "reviewers"], next)) }
                         }))
                         .toggleStyle(.button)
-                        .disabled(model.isBusy("prereview"))
+                        .disabled(model.isBusy("prereview") || lock != nil)
+                        .help(lock ?? "")
                     }
                 }
             } label: {
@@ -604,6 +625,7 @@ struct AgentsSettings: View {
 
     private func stepper(_ title: String, _ key: String, value: Int, range: ClosedRange<Int>, path: [String], text: String, part: String = "build") -> some View {
         let k = "\(part).\(key)"
+        let lock = model.lockReason(for: "\(part).\(path.joined(separator: "."))")
         return VStack(alignment: .leading, spacing: 4) {
             LabeledContent {
                 Stepper(value: Binding(get: { value }, set: { v in
@@ -612,7 +634,8 @@ struct AgentsSettings: View {
                     Text("\(value)").monospacedDigit()
                 }
                 .fixedSize()
-                .disabled(model.isBusy(k))
+                .disabled(model.isBusy(k) || lock != nil)
+                .help(lock ?? "")
             } label: {
                 Described(title: title, text: text)
             }
@@ -709,19 +732,28 @@ struct RepoForm: View {
                 Text("Where Builds make their worktrees and reviewers read the code. It's set in the Lua.").font(.system(size: 11.5)).foregroundStyle(.secondary)
             }
             Section {
+                let notesLock = (inBuild ? model.lockReason(for: "build.repos.\(slug).notes") : nil)
+                    ?? (inReview ? model.lockReason(for: "review.repos.\(slug).notes") : nil)
+                let notesRevert = (inBuild && model.luaExists("build")) ? "Use \(model.lua("build"))'s"
+                    : model.luaExists("review") ? "Use \(model.lua("review"))'s"
+                    : "Use the default"
                 VStack(alignment: .leading, spacing: 8) {
                     Editor(text: $notes, placeholder: "Rules agents follow in this repo. For example: Run `just check` before you commit. Don't touch the generated client.", minHeight: 76, maxHeight: 200, onSubmit: { saveNotes() })
                         .padding(7)
-                        .background(K.main, in: RoundedRectangle(cornerRadius: 7))
+                        .background(notesLock != nil ? K.recessed : K.main, in: RoundedRectangle(cornerRadius: 7))
                         .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(K.line2))
+                        .disabled(notesLock != nil)
+                        .opacity(notesLock != nil ? 0.65 : 1)
+                        .help(notesLock ?? "")
                     HStack(spacing: 8) {
                         if model.isSet("build", ["repos", slug, "notes"]) || model.isSet("review", ["repos", slug, "notes"]) {
                             HStack(spacing: 6) {
                                 Text("Set here").foregroundStyle(K.muted)
                                 Text("·").foregroundStyle(K.faint)
-                                Button(model.luaExists("build") || model.luaExists("review") ? "Use the Lua's" : "Use the default") { revertNotes() }
+                                Button(notesRevert) { revertNotes() }
                                     .buttonStyle(.link)
-                                    .disabled(model.isBusy("notes"))
+                                    .disabled(model.isBusy("notes") || notesLock != nil)
+                                    .help(notesLock ?? "")
                             }
                             .font(.system(size: 11.5))
                         }
@@ -736,11 +768,13 @@ struct RepoForm: View {
                         Button("Save Notes") { saveNotes() }
                             .controlSize(.small)
                             .keyboardShortcut("s", modifiers: .command)
-                            .disabled(notes == savedNotes || model.isBusy("notes"))
+                            .disabled(notes == savedNotes || model.isBusy("notes") || notesLock != nil)
+                            .help(notesLock ?? "")
                     }
                     if let nc = notesConflict {
                         ConflictBanner(
                             label: nc.label,
+                            fullValue: nc.fullValue,
                             busy: model.isBusy("notes"),
                             keepMine: {
                                 notesConflict = nil
@@ -763,6 +797,7 @@ struct RepoForm: View {
             }
             if inBuild {
                 Section("Pull requests") {
+                    let baseLock = model.lockReason(for: "build.repos.\(slug).base")
                     VStack(alignment: .leading, spacing: 4) {
                         LabeledContent {
                             TextField("Base branch", text: $base, prompt: Text("the default branch"))
@@ -770,6 +805,8 @@ struct RepoForm: View {
                                 .textFieldStyle(.roundedBorder)
                                 .font(.system(size: 12.5, design: .monospaced))
                                 .frame(width: 200)
+                                .disabled(baseLock != nil)
+                                .help(baseLock ?? "")
                                 .focused($baseFocused)
                                 .onSubmit { saveBase() }
                                 .onChange(of: baseFocused) { _, f in if !f, baseConflict == nil { saveBase() } }
@@ -780,6 +817,7 @@ struct RepoForm: View {
                         if let bc = baseConflict {
                             ConflictBanner(
                                 label: bc.label,
+                                fullValue: bc.fullValue,
                                 busy: model.isBusy("base"),
                                 keepMine: {
                                     baseConflict = nil
@@ -795,6 +833,7 @@ struct RepoForm: View {
                             ErrorLine(key: "base")
                         }
                     }
+                    let planLock = model.lockReason(for: "build.repos.\(slug).plan")
                     VStack(alignment: .leading, spacing: 4) {
                         let plan = b["plan"].str ?? "full"
                         Picker(selection: Binding(get: { plan }, set: { v in
@@ -811,6 +850,8 @@ struct RepoForm: View {
                             ][plan] ?? "")
                         }
                         .pickerStyle(.segmented).fixedSize()
+                        .disabled(model.isBusy("plan") || planLock != nil)
+                        .help(planLock ?? "")
                         SetHere(part: "build", path: ["repos", slug, "plan"], key: "plan")
                         ErrorLine(key: "plan")
                     }
@@ -923,6 +964,7 @@ struct ChecksTable: View {
     var body: some View {
         let key = "checks"
         let sel = checks.first { $0.name == selected }
+        let lock = model.lockReason(for: "build.repos.\(slug).checks")
         VStack(alignment: .leading, spacing: 8) {
             VStack(spacing: 0) {
                 HStack(spacing: 10) {
@@ -954,11 +996,11 @@ struct ChecksTable: View {
                     .padding(.horizontal, 10).padding(.vertical, 6)
                     .background(selected == c.name ? K.accent.opacity(0.16) : .clear)
                     .contentShape(Rectangle())
-                    .onTapGesture(count: 2) { edit(c) }
+                    .onTapGesture(count: 2) { if lock == nil { edit(c) } }
                     .onTapGesture { selected = c.name }
                     .contextMenu {
-                        Button("Edit…") { edit(c) }
-                        Button(setHere(c.name) ? "Remove from Settings" : "Remove") { remove(c) }
+                        Button("Edit…") { edit(c) }.disabled(lock != nil)
+                        Button(setHere(c.name) ? "Remove from Settings" : "Remove") { remove(c) }.disabled(lock != nil)
                     }
                     if c.name != checks.last?.name { Divider().opacity(0.5) }
                 }
@@ -967,14 +1009,19 @@ struct ChecksTable: View {
             .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(K.line2))
             HStack(spacing: 6) {
                 ControlGroup {
-                    Button { add() } label: { Image(systemName: "plus") }.help("Add a check")
+                    Button { add() } label: { Image(systemName: "plus") }
+                        .disabled(lock != nil)
+                        .help(lock ?? "Add a check")
                     Button { if let sel { remove(sel) } } label: { Image(systemName: "minus") }
-                        .disabled(sel == nil)
-                        .help(sel.map { setHere($0.name) ? "Remove \($0.name) from Settings" : "Turn \($0.name) off: \(model.lua("build")) lists it, and Settings keeps it off" } ?? "Select a check")
+                        .disabled(sel == nil || lock != nil)
+                        .help(lock ?? (sel.map { setHere($0.name) ? "Remove \($0.name) from Settings" : "Turn \($0.name) off: \(model.lua("build")) lists it, and Settings keeps it off" } ?? "Select a check"))
                 }
                 .controlSize(.small)
                 .fixedSize()
-                Button("Edit…") { if let sel { edit(sel) } }.controlSize(.small).disabled(sel == nil)
+                Button("Edit…") { if let sel { edit(sel) } }
+                    .controlSize(.small)
+                    .disabled(sel == nil || lock != nil)
+                    .help(lock ?? "")
                 Spacer()
                 if let sel, !setHere(sel.name) {
                     Text("From \(model.lua("build")): editing it sets it here.").font(.system(size: 11.5)).foregroundStyle(.secondary)
@@ -1093,6 +1140,7 @@ struct PostingPicker: View {
 
     var body: some View {
         let mode = rule.exists ? (rule["mode"].str ?? "ask") : "same"
+        let lock = model.lockReason(for: "review.\(path.joined(separator: "."))")
         let sentence = rule["fn"].text.map { "`\($0)` in review.lua decides, for each checked review. Pick Ask, Auto or When… to set it here instead." }
             ?? (rule.exists ? "A checked review \(rule["text"].str ?? "")." : "As every repo: a checked review \(model.review["post_rule"]["text"].str ?? "waits for you").")
         VStack(alignment: .leading, spacing: 4) {
@@ -1106,9 +1154,14 @@ struct PostingPicker: View {
             }
             .pickerStyle(.segmented)
             .fixedSize()
-            .disabled(model.isBusy(key))
+            .disabled(model.isBusy(key) || lock != nil)
+            .help(lock ?? "")
             if mode == "rule", rule["auto"].exists {
-                Button("Edit the Rule…") { editing = true }.buttonStyle(.link).font(.system(size: 11.5))
+                Button("Edit the Rule…") { editing = true }
+                    .buttonStyle(.link)
+                    .font(.system(size: 11.5))
+                    .disabled(lock != nil)
+                    .help(lock ?? "")
             }
             if slug == nil, let o = model.review["post_override"].text {
                 HStack(spacing: 6) {
@@ -1232,6 +1285,7 @@ struct ReviewGuidePicker: View {
         let current = model.review["repos"][slug]["guides"]["review"].text
         let known = mine.contains { $0.path == current }
         let doc = mine.first { $0.path == current }
+        let guideLock = model.lockReason(for: "review.repos.\(slug).guides.review")
         Section {
             PostingPicker(slug: slug)
             VStack(alignment: .leading, spacing: 4) {
@@ -1247,6 +1301,8 @@ struct ReviewGuidePicker: View {
                         Described(title: "Review guide", text: mine.isEmpty ? "Write a guide of your own in Guides & Briefs, then pick it here." : "What reviewers in this repo look for, beyond what they always do.")
                     }
                     .fixedSize()
+                    .disabled(model.isBusy("guide") || guideLock != nil)
+                    .help(guideLock ?? "")
                     if let doc {
                         Button("Edit…") {
                             guide = doc.id
@@ -1429,8 +1485,8 @@ struct DocEditor: View {
                     HStack(alignment: .center, spacing: 8) {
                         Image(systemName: "arrow.triangle.2.circlepath")
                             .font(.system(size: 11.5))
-                            .foregroundStyle(K.blocked)
-                        Text("This file changed on disk:")
+                            .foregroundStyle(K.muted)
+                        Text("This file changed on disk.")
                             .font(.system(size: 11.5))
                             .foregroundStyle(K.text)
                         Spacer(minLength: 4)
@@ -1446,8 +1502,8 @@ struct DocEditor: View {
                         }
                     }
                     .padding(.horizontal, 10).padding(.vertical, 6)
-                    .background(K.warningTint.opacity(0.8), in: RoundedRectangle(cornerRadius: 7))
-                    .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(K.blocked.opacity(0.35)))
+                    .background(K.recessed, in: RoundedRectangle(cornerRadius: 7))
+                    .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(K.line2))
                 }
                 if let error {
                     Label(error, systemImage: "exclamationmark.triangle.fill").font(.system(size: 11.5)).foregroundStyle(K.error).textSelection(.enabled)

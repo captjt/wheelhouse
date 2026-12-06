@@ -36,6 +36,8 @@ export type FieldConflict = {
   key: string;
   now: unknown;
   label: string;
+  /** Full formatted value, shown in a tooltip on desktop and on tap on phone. */
+  fullValue: string;
   /** Patch to retry with updated `expect` if the user clicks "Keep mine". */
   retryPatch?: Record<string, unknown>;
   /** Toast text for the retried save. */
@@ -57,17 +59,16 @@ export type HistoryEntry = {
   bytes: number;
 };
 
-/** Format a conflicting value concisely for "Changed elsewhere to X". */
+/** Format a conflicting value for "Changed elsewhere to X". CSS truncates long values to one line. */
 export function formatConflictValue(v: unknown): string {
   if (v === null || v === undefined) return "default";
   if (typeof v === "string") {
     const one = v.replace(/\s+/g, " ").trim();
     if (!one) return "(empty)";
-    return one.length > 48 ? `"${one.slice(0, 47)}…"` : `"${one}"`;
+    return `"${one}"`;
   }
   if (typeof v === "number" || typeof v === "boolean") return String(v);
-  const s = JSON.stringify(v);
-  return s.length > 48 ? `${s.slice(0, 47)}…` : s;
+  return JSON.stringify(v);
 }
 
 /** Look up a concrete setting's effective value from `/api/settings/schema`. */
@@ -138,10 +139,12 @@ export function conflictFrom409(
   const body = err.body as { conflicts?: { key: string; now: unknown }[] } | undefined;
   const first = body?.conflicts?.[0];
   if (!first || typeof first.key !== "string") return null;
+  const formatted = formatConflictValue(first.now);
   return {
     key: first.key,
     now: first.now,
-    label: `Changed elsewhere to ${formatConflictValue(first.now)}`,
+    label: `Changed elsewhere to ${formatted}`,
+    fullValue: formatted,
     retryPatch,
     done,
   };
@@ -163,10 +166,12 @@ export function fieldConflictOnLiveUpdate(
   const hit = keys.find((k) => changed.has(k));
   if (!hit) return null;
   if (draft === serverValue) return null;
+  const formatted = formatConflictValue(serverValue);
   return {
     key: hit,
     now: serverValue,
-    label: `Changed elsewhere to ${formatConflictValue(serverValue)}`,
+    label: `Changed elsewhere to ${formatted}`,
+    fullValue: formatted,
   };
 }
 
@@ -183,21 +188,60 @@ export function docConflictFrom409(err: ApiError): DocNotice | null {
   return { kind: "conflict", hash: body.hash, text: body.text };
 }
 
+function escapeRegex(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** Strip file/line/column phrasing already stated in the broken banner heading. */
+export function cleanBrokenDetail(file: string, error: string, line?: number, column?: number): string | null {
+  let d = error.trim();
+  const f = escapeRegex(file);
+  d = d.replace(new RegExp(`^${f}\\s+(?:doesn't parse|doesn't load|has an error)\\s*:?\\s*`, "i"), "");
+  d = d.replace(new RegExp(`^${f}\\s*:\\s*`, "i"), "");
+  if (typeof line === "number" && line > 0) {
+    if (typeof column === "number" && column > 0) {
+      d = d.replace(new RegExp(`\\s*at line ${line},?\\s+column ${column}\\.?$`, "i"), "");
+    }
+    d = d.replace(new RegExp(`\\s*at line ${line}\\.?$`, "i"), "");
+  }
+  d = d.trim();
+  return d ? d : null;
+}
+
 /** Format a `broken` object from `/api/settings/schema` for the Settings banner. */
-export function brokenBanner(broken: BrokenConfig | null | undefined): { file: string; heading: string; detail: string; canHistory: boolean } | null {
+export function brokenBanner(broken: BrokenConfig | null | undefined): { file: string; heading: string; detail: string | null; canHistory: boolean } | null {
   if (!broken || !broken.error) return null;
   const file = broken.file || "settings.json";
   const where = typeof broken.line === "number" && broken.line > 0
     ? typeof broken.column === "number" && broken.column > 0
-      ? ` (line ${broken.line}, column ${broken.column})`
-      : ` (line ${broken.line})`
+      ? ` at line ${broken.line}, column ${broken.column}`
+      : ` at line ${broken.line}`
     : "";
+  const heading = `${file} has an error${where}`;
+  const detail = cleanBrokenDetail(file, broken.error, broken.line, broken.column);
   return {
     file,
-    heading: `${file} couldn't load${where}`,
-    detail: broken.error,
+    heading,
+    detail: detail && detail.toLowerCase() !== heading.toLowerCase() ? detail : null,
     canHistory: file === "settings.json",
   };
+}
+
+const DB_KEYS = new Set(["review.paused", "review.enabled", "review.post_override", "build.paused"]);
+
+/** Reason a setting control is disabled while a config file is broken, or null when editable. */
+export function brokenControlReason(
+  broken: { file?: string } | null | undefined,
+  key: string,
+  source?: SchemaSource,
+): string | null {
+  if (!broken) return null;
+  if (source === "db" || DB_KEYS.has(key)) return null;
+  const file = broken.file || "settings.json";
+  if (file === "settings.json") return "Fix settings.json first";
+  if (file === "review.lua" && key.startsWith("review.")) return "Fix review.lua first";
+  if (file === "build.lua" && key.startsWith("build.")) return "Fix build.lua first";
+  return null;
 }
 
 // ---- History API ----

@@ -427,7 +427,12 @@ private func docket(_ json: String) throws -> Docket { Docket(j: try JSON.parse(
 
     // Editing a different value: keep the draft and show the conflict notice.
     let conflict = SettingsLive.fieldConflictOnLiveUpdate(keys: keys, changed: changed, draft: "My draft", serverValue: "Run cargo test.")
-    #expect(conflict == SettingsLive.FieldConflict(key: "build.repos.acme/api.notes", now: .string("Run cargo test."), label: "Changed elsewhere to \"Run cargo test.\""))
+    #expect(conflict == SettingsLive.FieldConflict(
+        key: "build.repos.acme/api.notes",
+        now: .string("Run cargo test."),
+        label: "Changed elsewhere to \"Run cargo test.\"",
+        fullValue: "\"Run cargo test.\"",
+    ))
 
     // Draft already matches the new server value: no conflict.
     #expect(SettingsLive.fieldConflictOnLiveUpdate(keys: keys, changed: changed, draft: "Run cargo test.", serverValue: "Run cargo test.") == nil)
@@ -439,7 +444,7 @@ private func docket(_ json: String) throws -> Docket { Docket(j: try JSON.parse(
         status: 409,
         body: JSON(any: ["error": "conflict", "conflicts": [["key": "build.max_tasks", "expected": 2, "now": 5]]]),
     )
-    #expect(SettingsLive.conflictFrom409(err) == SettingsLive.FieldConflict(key: "build.max_tasks", now: .number(5), label: "Changed elsewhere to 5"))
+    #expect(SettingsLive.conflictFrom409(err) == SettingsLive.FieldConflict(key: "build.max_tasks", now: .number(5), label: "Changed elsewhere to 5", fullValue: "5"))
     #expect(SettingsLive.conflictFrom409(HubError(message: "bad", status: 400)) == nil)
 
     let schema = JSON(any: [
@@ -469,19 +474,28 @@ private func docket(_ json: String) throws -> Docket { Docket(j: try JSON.parse(
     #expect(SettingsLive.docConflictFrom409(HubError(message: "bad", status: 422)) == nil)
 }
 
-@Test func settingsBrokenBannerNamesFileWithLineAndColumn() {
+@Test func settingsBrokenBannerNamesFileOnceAndDisablesAffectedControls() {
     let jsonBroken = SettingsLive.brokenInfo(from: JSON(any: [
         "file": "settings.json",
         "line": 4,
-        "column": 3,
-        "error": "expected `,` or `}`",
+        "column": 18,
+        "error": "settings.json doesn't parse: expected value at line 4 column 18",
     ]))
     #expect(jsonBroken == SettingsLive.BrokenInfo(
         file: "settings.json",
-        heading: "settings.json couldn't load (line 4, column 3)",
-        detail: "expected `,` or `}`",
+        heading: "settings.json has an error at line 4, column 18",
+        detail: "expected value",
         canHistory: true,
     ))
+
+    let noExtra = SettingsLive.brokenInfo(from: JSON(any: [
+        "file": "settings.json",
+        "line": 4,
+        "column": 18,
+        "error": "settings.json has an error at line 4, column 18",
+    ]))
+    #expect(noExtra?.heading == "settings.json has an error at line 4, column 18")
+    #expect(noExtra?.detail == nil)
 
     let luaBroken = SettingsLive.brokenInfo(from: JSON(any: [
         "file": "review.lua",
@@ -491,7 +505,7 @@ private func docket(_ json: String) throws -> Docket { Docket(j: try JSON.parse(
     ]))
     #expect(luaBroken == SettingsLive.BrokenInfo(
         file: "review.lua",
-        heading: "review.lua couldn't load",
+        heading: "review.lua has an error",
         detail: "syntax error near 'end'",
         canHistory: false,
     ))
@@ -504,10 +518,32 @@ private func docket(_ json: String) throws -> Docket { Docket(j: try JSON.parse(
     ]))
     #expect(buildBroken == SettingsLive.BrokenInfo(
         file: "build.lua",
-        heading: "build.lua couldn't load (line 9)",
+        heading: "build.lua has an error at line 9",
         detail: "unexpected symbol",
         canHistory: false,
     ))
 
     #expect(SettingsLive.brokenInfo(from: .null) == nil)
+
+    // While settings.json is broken, settings controls are disabled; DB toggles stay enabled.
+    #expect(SettingsLive.brokenControlReason(broken: jsonBroken, key: "build.gates.plan") == "Fix settings.json first")
+    #expect(SettingsLive.brokenControlReason(broken: jsonBroken, key: "runtime") == "Fix settings.json first")
+    #expect(SettingsLive.brokenControlReason(broken: jsonBroken, key: "review.post") == "Fix settings.json first")
+    #expect(SettingsLive.brokenControlReason(broken: jsonBroken, key: "review.paused") == nil)
+    #expect(SettingsLive.brokenControlReason(broken: jsonBroken, key: "build.paused") == nil)
+    #expect(SettingsLive.brokenControlReason(broken: jsonBroken, key: "review.enabled", source: "db") == nil)
+
+    // While review.lua is broken, review controls are disabled; build, runtime, and DB toggles stay enabled.
+    #expect(SettingsLive.brokenControlReason(broken: luaBroken, key: "review.post") == "Fix review.lua first")
+    #expect(SettingsLive.brokenControlReason(broken: luaBroken, key: "review.checker") == "Fix review.lua first")
+    #expect(SettingsLive.brokenControlReason(broken: luaBroken, key: "build.gates.plan") == nil)
+    #expect(SettingsLive.brokenControlReason(broken: luaBroken, key: "runtime") == nil)
+    #expect(SettingsLive.brokenControlReason(broken: luaBroken, key: "review.paused") == nil)
+
+    // While build.lua is broken, build controls are disabled; review, runtime, and DB toggles stay enabled.
+    #expect(SettingsLive.brokenControlReason(broken: buildBroken, key: "build.gates.plan") == "Fix build.lua first")
+    #expect(SettingsLive.brokenControlReason(broken: buildBroken, key: "build.repos.acme/api.base") == "Fix build.lua first")
+    #expect(SettingsLive.brokenControlReason(broken: buildBroken, key: "review.post") == nil)
+    #expect(SettingsLive.brokenControlReason(broken: buildBroken, key: "build.paused") == nil)
+    #expect(SettingsLive.brokenControlReason(broken: nil, key: "build.gates.plan") == nil)
 }

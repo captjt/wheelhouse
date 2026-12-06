@@ -7,6 +7,7 @@ import type { ApiError } from "../src/api.ts";
 import { addEvent, emptyChange, merge } from "../src/follow.ts";
 import {
   brokenBanner,
+  brokenControlReason,
   conflictFrom409,
   docChangedInEvent,
   docConflictFrom409,
@@ -69,6 +70,7 @@ test("live update on a field being edited keeps the draft and shows a conflict n
   assert.equal(c.key, "build.repos.acme/api.notes");
   assert.equal(c.now, "Run cargo test before every push.");
   assert.equal(c.label, 'Changed elsewhere to "Run cargo test before every push."');
+  assert.equal(c.fullValue, '"Run cargo test before every push."');
 
   // Matching the server value clears the conflict.
   assert.equal(
@@ -120,19 +122,29 @@ test("doc changed-on-disk detection and 409 doc conflict notice", () => {
   assert.equal(docConflictFrom409(apiError(422, "invalid", { error: "bad" })), null);
 });
 
-test("broken banner names the file with line and column when known", () => {
+test("broken banner names the file once and trims repeated location from detail", () => {
   const jsonBroken = brokenBanner({
     file: "settings.json",
     line: 4,
-    column: 3,
-    error: "expected `,` or `}`",
+    column: 18,
+    error: "settings.json doesn't parse: expected value at line 4 column 18",
   });
   assert.deepEqual(jsonBroken, {
     file: "settings.json",
-    heading: "settings.json couldn't load (line 4, column 3)",
-    detail: "expected `,` or `}`",
+    heading: "settings.json has an error at line 4, column 18",
+    detail: "expected value",
     canHistory: true,
   });
+
+  // No duplicate detail when the message adds nothing beyond the heading.
+  const noExtra = brokenBanner({
+    file: "settings.json",
+    line: 4,
+    column: 18,
+    error: "settings.json has an error at line 4, column 18",
+  });
+  assert.equal(noExtra?.heading, "settings.json has an error at line 4, column 18");
+  assert.equal(noExtra?.detail, null);
 
   const luaBroken = brokenBanner({
     file: "review.lua",
@@ -142,7 +154,7 @@ test("broken banner names the file with line and column when known", () => {
   });
   assert.deepEqual(luaBroken, {
     file: "review.lua",
-    heading: "review.lua couldn't load",
+    heading: "review.lua has an error",
     detail: "syntax error near 'end'",
     canHistory: false,
   });
@@ -155,10 +167,40 @@ test("broken banner names the file with line and column when known", () => {
   });
   assert.deepEqual(buildBroken, {
     file: "build.lua",
-    heading: "build.lua couldn't load (line 12)",
+    heading: "build.lua has an error at line 12",
     detail: "unexpected symbol",
     canHistory: false,
   });
 
   assert.equal(brokenBanner(null), null);
+});
+
+test("broken config disables controls in the broken file while leaving DB toggles enabled", () => {
+  const brokenSettings = { file: "settings.json" };
+  assert.equal(brokenControlReason(brokenSettings, "build.gates.plan"), "Fix settings.json first");
+  assert.equal(brokenControlReason(brokenSettings, "runtime"), "Fix settings.json first");
+  assert.equal(brokenControlReason(brokenSettings, "review.post"), "Fix settings.json first");
+  assert.equal(brokenControlReason(brokenSettings, "build.repos.acme/api.notes"), "Fix settings.json first");
+  assert.equal(brokenControlReason(brokenSettings, "review.paused"), null);
+  assert.equal(brokenControlReason(brokenSettings, "build.paused"), null);
+  assert.equal(brokenControlReason(brokenSettings, "review.enabled", "db"), null);
+  assert.equal(brokenControlReason(brokenSettings, "review.post_override", "db"), null);
+
+  const brokenReview = { file: "review.lua" };
+  assert.equal(brokenControlReason(brokenReview, "review.post"), "Fix review.lua first");
+  assert.equal(brokenControlReason(brokenReview, "review.checker"), "Fix review.lua first");
+  assert.equal(brokenControlReason(brokenReview, "review.repos.acme/api.guides.review"), "Fix review.lua first");
+  assert.equal(brokenControlReason(brokenReview, "build.gates.plan"), null);
+  assert.equal(brokenControlReason(brokenReview, "runtime"), null);
+  assert.equal(brokenControlReason(brokenReview, "review.paused"), null);
+
+  const brokenBuild = { file: "build.lua" };
+  assert.equal(brokenControlReason(brokenBuild, "build.gates.plan"), "Fix build.lua first");
+  assert.equal(brokenControlReason(brokenBuild, "build.max_tasks"), "Fix build.lua first");
+  assert.equal(brokenControlReason(brokenBuild, "build.repos.acme/api.base"), "Fix build.lua first");
+  assert.equal(brokenControlReason(brokenBuild, "review.post"), null);
+  assert.equal(brokenControlReason(brokenBuild, "runtime"), null);
+  assert.equal(brokenControlReason(brokenBuild, "build.paused"), null);
+
+  assert.equal(brokenControlReason(null, "build.gates.plan"), null);
 });
