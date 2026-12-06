@@ -90,6 +90,19 @@ pub fn installed() -> bool {
 #[derive(Clone, Debug, Default)]
 pub struct Herdr;
 
+/// Starting `hc` itself failed (not installed, permission error, etc.):
+/// the process never ran, so nothing could have been typed.
+#[derive(Debug)]
+struct SpawnError(String);
+
+impl std::fmt::Display for SpawnError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SpawnError {}
+
 impl Herdr {
     fn command(&self, bin: PathBuf) -> Command {
         let mut c = Command::new(bin);
@@ -104,7 +117,7 @@ impl Herdr {
         let name = bin.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let mut c = self.command(bin.clone());
         c.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let child = c.spawn().with_context(|| format!("running {}", bin.display()))?;
+        let child = c.spawn().map_err(|e| SpawnError(format!("running {}: {e}", bin.display())))?;
         // As with Rex: a call that hangs is killed after this long.
         let out = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output())
             .await
@@ -137,9 +150,10 @@ impl Herdr {
 
     /// Paste and press Enter: `hc send`, which waits out a person's
     /// unfinished draft and won't type into a program that's blocked.
-    /// Any failure that isn't a known pre-typing refusal may have already
-    /// typed into the terminal, so it's returned as `PastedNoEnter` and
-    /// never retried.
+    /// Failures after reaching herdr-core (timeout, I/O error) are returned
+    /// as `MaybeTyped` so delivery never types the message twice; spawn
+    /// failures and known pre-typing refusals (including `unavailable` when
+    /// core is down) stay retryable.
     pub async fn submit(&self, block: &str, text: &str) -> Result<()> {
         // After `--`, text that starts with `-` is text, never a flag.
         self.send_once(&["send", address(block), "--json", "--", text]).await
@@ -158,8 +172,11 @@ impl Herdr {
         match self.hc(args).await {
             Ok(_) => Ok(()),
             Err(e) => {
+                if e.downcast_ref::<SpawnError>().is_some() {
+                    return Err(e);
+                }
                 let msg = format!("{e:#}");
-                if refused_before_typing(&msg) { Err(e) } else { Err(super::PastedNoEnter(msg).into()) }
+                if refused_before_typing(&msg) { Err(e) } else { Err(super::MaybeTyped(msg).into()) }
             }
         }
     }
@@ -313,6 +330,7 @@ impl Herdr {
         if app_bin().is_file()
             && let Ok(t) = self.get(block).await
             && let Some(tab) = t["labels"]["herdr.tab"].as_str().filter(|s| !s.is_empty())
+            && is_sole_in_tab(tab)
             && let Err(e) = self.app(&["do", "tab.rename", &json!({ "id": tab, "name": name }).to_string()]).await
         {
             say!("Herdr app tab.rename ({tab}): {e:#}");
@@ -348,13 +366,15 @@ impl Herdr {
     }
 }
 
-/// Whether a failed `hc send` definitely refused before typing any bytes.
+/// Whether a failed `hc send` definitely never typed into the terminal:
+/// `unavailable` (core down/unreachable) or a pre-typing refusal kind
+/// (checked in both `error.kind` and JSON-RPC `error.data.kind`).
 fn refused_before_typing(err: &str) -> bool {
     if let Some(start) = err.find('{')
         && let Ok(v) = serde_json::from_str::<Value>(&err[start..])
-        && let Some(kind) = v["error"]["kind"].as_str()
+        && let Some(kind) = v["error"]["kind"].as_str().or_else(|| v["error"]["data"]["kind"].as_str())
     {
-        return matches!(kind, "blocked" | "agent_blocked" | "not_found" | "terminal_not_found" | "machine_unknown" | "invalid_args");
+        return matches!(kind, "unavailable" | "blocked" | "agent_blocked" | "not_found" | "terminal_not_found" | "machine_unknown" | "invalid_args" | "invalid_params");
     }
     false
 }
@@ -421,10 +441,32 @@ fn subagents_for(addr: &str) -> Vec<Record> {
     SUBAGENTS.lock().unwrap_or_else(|e| e.into_inner()).get(addr).cloned().unwrap_or_default()
 }
 
+/// Live terminal count per `herdr.tab` label from `hc events`: `wh name`
+/// renames the Herdr tab only when this terminal is the sole occupant.
+static TAB_COUNTS: std::sync::Mutex<BTreeMap<String, usize>> = std::sync::Mutex::new(BTreeMap::new());
+
+fn tab_counts_of(terms: &BTreeMap<String, Term>) -> BTreeMap<String, usize> {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for t in terms.values() {
+        if t.rec["state"].as_str().is_some_and(|s| s != "live") {
+            continue;
+        }
+        if let Some(tab) = t.rec["labels"]["herdr.tab"].as_str().filter(|s| !s.is_empty()) {
+            *counts.entry(tab.to_string()).or_default() += 1;
+        }
+    }
+    counts
+}
+
+fn is_sole_in_tab(tab: &str) -> bool {
+    TAB_COUNTS.lock().unwrap_or_else(|e| e.into_inner()).get(tab).copied() == Some(1)
+}
+
 fn sync_subagents(terms: &BTreeMap<String, Term>) {
     let next: BTreeMap<String, Vec<Record>> =
         terms.iter().filter(|(_, t)| t.rec["state"].as_str().is_none_or(|s| s == "live") && !t.sub.is_empty()).map(|(a, t)| (a.clone(), t.sub.clone())).collect();
     *SUBAGENTS.lock().unwrap_or_else(|e| e.into_inner()) = next;
+    *TAB_COUNTS.lock().unwrap_or_else(|e| e.into_inner()) = tab_counts_of(terms);
 }
 
 fn merge_records(root: Option<Record>, sub: &[Record]) -> Vec<Record> {
@@ -532,6 +574,7 @@ pub async fn follow(shared: Shared) {
     loop {
         if !installed() {
             SUBAGENTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            TAB_COUNTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
             {
                 let mut core = shared.lock();
                 if core.mirror.link(Kind::Herdr).connected || !said_missing {
@@ -782,10 +825,26 @@ mod tests {
 
     #[test]
     fn send_refusals_vs_may_have_typed() {
+        assert!(refused_before_typing(r#"hc send: {"error":{"kind":"unavailable","message":"herdr-core is not running"}}"#));
+        assert!(refused_before_typing(r#"hc send: {"error":{"code":-32000,"message":"core down","data":{"kind":"unavailable"}}}"#));
         assert!(refused_before_typing(r#"hc send: {"error":{"kind":"blocked","message":"blocked"}}"#));
         assert!(refused_before_typing(r#"hc send: {"error":{"kind":"not_found","message":"no terminal"}}"#));
         assert!(!refused_before_typing(r#"hc send: {"error":{"kind":"io","message":"send failed after typing"}}"#));
         assert!(!refused_before_typing("hc send took over 30s"));
+    }
+
+    #[test]
+    fn tab_counts_distinguish_solo_and_shared_tabs() {
+        let terms: BTreeMap<String, Term> = [
+            term("t1", json!({ "herdr.space": "w", "herdr.tab": "w.solo" }), json!({ "state": "idle" })),
+            term("t2", json!({ "herdr.space": "w", "herdr.tab": "w.shared" }), json!({ "state": "idle" })),
+            term("t3", json!({ "herdr.space": "w", "herdr.tab": "w.shared" }), json!({ "state": "idle" })),
+        ]
+        .into_iter()
+        .collect();
+        let counts = tab_counts_of(&terms);
+        assert_eq!(counts.get("w.solo"), Some(&1));
+        assert_eq!(counts.get("w.shared"), Some(&2));
     }
 
     #[test]

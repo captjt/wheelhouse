@@ -11,7 +11,8 @@
 # "foreground": {name, cwd}, "screen"}], "sent": [{terminal, text}],
 # "keys": [{terminal, keys}], "focused": [address], "restarts": 0, "n": 0,
 # "stream": "snapshot"|"events", "missed": false, "fail_get": 0,
-# "send_fails_after_typing": false, "send_timeout": false}.
+# "send_fails_after_typing": false, "send_timeout": false,
+# "send_unreachable": 0}.
 #
 # Snapshot mode is the default: events emits a whole snapshot on each change.
 # With "stream": "events", events sends one initial snapshot and then
@@ -382,6 +383,15 @@ PY
     done
     [ "${1:-}" = -- ] && shift
     x=${1:-}
+    until mkdir "$world.lock" 2>/dev/null; do sleep 0.05; done
+    unreach=$(jq '.send_unreachable // 0' "$world")
+    if [ "$unreach" -gt 0 ]; then
+      jq '.send_unreachable = ((.send_unreachable // 0) - 1)' "$world" >"$world.tmp" && mv "$world.tmp" "$world"
+      rmdir "$world.lock"
+      echo '{"error":{"kind":"unavailable","message":"herdr-core is not running"}}' >&2
+      exit 1
+    fi
+    rmdir "$world.lock"
     term "$t" '.address' >/dev/null
     root_state=$(term "$t" "($root_term_jq) | .status.state // \"\"" | jq -r .)
     if [ "$force" = 0 ] && [ "$root_state" = blocked ]; then

@@ -138,7 +138,7 @@ reset_agents() {
   iso=$(now_iso)
   ms_old=$(( $(now_ms) - 5000 ))
   edit_rex '(.sessions[].windows[].blocks[] | select(.block_id == "block:builder-2")) |= (.screen = "the builder'\''s screen" | .records = [{state: "idle", app: "claude-code", updated_at: $at}])' --arg at "$iso"
-  edit_hc '.fail_get = 0 | .send_fails_after_typing = false | .send_timeout = false | (.terminals[] | select(.address == "t2")) |= (del(.records) | .screen = "the reviewer'\''s screen" | .status = {state: "idle", app: "claude-code"} | .status_ms = $ms)' --argjson ms "$ms_old"
+  edit_hc '.fail_get = 0 | .send_fails_after_typing = false | .send_timeout = false | .send_unreachable = 0 | (.terminals[] | select(.address == "t2")) |= (del(.records) | .screen = "the reviewer'\''s screen" | .status = {state: "idle", app: "claude-code"} | .status_ms = $ms)' --argjson ms "$ms_old"
 }
 pick_body() { jq -nc --arg q "$1" --argjson n "$2" --arg l "$3" --arg since "$4" '{question: $q, action: "pick", n: $n, label: $l, since: $since}'; }
 
@@ -717,16 +717,52 @@ step_send_fails_after_typing() {
   done
   # Wait past SETTLE to make sure a failed-after-typing message is never retried.
   sleep 3.5
-  status=$(api "$base/api/messages/$mid" | jq -r .status)
+  local msg_json err_text
+  msg_json=$(api "$base/api/messages/$mid")
+  status=$(jq -r .status <<<"$msg_json")
+  err_text=$(sqlite3 "$t/state/wheelhouse.db" "SELECT COALESCE(why, '') FROM messages WHERE id = $mid")
   copies=$(jq '[.sent[] | select(.terminal == "t2" and (.text | contains("Deliver once only")))] | length' "$t/hc.json")
   reset_agents
   if [ "$status" != failed ] || [ "$copies" != 1 ]; then
     fail "PB-6: send_fails_after_typing left $copies copies and status=$status (expected 1 copy and status=failed)"
     return 1
   fi
-  ok "failed-after-typing send left exactly 1 copy and marked message #$mid failed (PB-6)"
+  if ! grep -q "may have been typed" <<<"$err_text"; then
+    fail "PB-6: failed message error should honestly say it may have been typed, got: $err_text"
+    return 1
+  fi
+  ok "failed-after-typing send left exactly 1 copy and marked message #$mid failed with honest error (PB-6)"
 }
 run_step "Herdr send fails after typing: one copy, marked failed (PB-6)" step_send_fails_after_typing
+
+step_send_unreachable_retries() {
+  reset_agents
+  until_ "t2 isn't idle before send_unreachable" has ".dockets[] | select(.id == \"$D_HERDR\") | .live.state == \"idle\"" || return 1
+  sleep 2.5
+  edit_hc '.send_unreachable = 2'
+  local res mid status copies
+  res=$(in_rex block:builder-2 send --to web/critic "Deliver after core returns" 2>&1) || { reset_agents; fail "couldn't queue message: $res"; return 1; }
+  mid=$(sed -n 's/.*#\([0-9][0-9]*\).*/\1/p' <<<"$res" | head -1)
+  [ -n "$mid" ] || { reset_agents; fail "couldn't parse message id from: $res"; return 1; }
+  for _ in $(seq 30); do
+    status=$(api "$base/api/messages/$mid" | jq -r .status)
+    if [ "$status" = delivered ] || [ "$status" = failed ]; then
+      break
+    fi
+    sleep 0.5
+  done
+  status=$(api "$base/api/messages/$mid" | jq -r .status)
+  copies=$(jq '[.sent[] | select(.terminal == "t2" and (.text | contains("Deliver after core returns")))] | length' "$t/hc.json")
+  local rem
+  rem=$(jq '.send_unreachable // 0' "$t/hc.json")
+  reset_agents
+  if [ "$status" != delivered ] || [ "$copies" != 1 ] || [ "$rem" != 0 ]; then
+    fail "PB-6: send_unreachable expected status=delivered, copies=1, rem=0; got status=$status, copies=$copies, rem=$rem"
+    return 1
+  fi
+  ok "unreachable hc send retried twice and delivered message #$mid exactly once when core returned (PB-6)"
+}
+run_step "Herdr send unreachable retries and delivers once (PB-6)" step_send_unreachable_retries
 
 step_rex_not_installed() {
   check_rex_missing() {
@@ -781,8 +817,37 @@ step_herdr_rename_app() {
     fail "PB-11: wh name did not rename tab web.reviewer in Herdr app (renamed=$(jq -c '.renamed' "$t/hc.json"))"
     return 1
   fi
-  in_herdr t2 name critic >/dev/null || true
-  ok "wh name updated the tab title in the Herdr app (PB-11)"
+  # Add a second pane sharing the same herdr.tab (Beside): renaming one pane
+  # must update only its wh.pane label and leave the shared tab's title alone.
+  local ms_now
+  ms_now=$(now_ms)
+  edit_hc '.terminals += [{address: "t_shared", state: "live", cwd: $c, name: null,
+    labels: {"herdr.space": "web", "herdr.tab": "web.reviewer", "wh.session": "web", "wh.pane": "helper"},
+    status: {state: "idle", app: "claude-code"}, status_ms: $ms, foreground: {name: "claude", cwd: $c}, screen: "helper"}]' \
+    --arg c "$t/code/web" --argjson ms "$ms_now"
+  until_ "shared-tab pane wasn't followed" has '.agents[] | select(.block == "herdr:t_shared")' || {
+    edit_hc '.terminals |= [.[] | select(.address != "t_shared")]'
+    in_herdr t2 name critic >/dev/null 2>&1 || true
+    return 1
+  }
+  edit_hc '.renamed = []'
+  in_herdr t2 name critic3 >/dev/null || {
+    edit_hc '.terminals |= [.[] | select(.address != "t_shared")]'
+    fail "PB-11: wh name failed on shared tab"
+    return 1
+  }
+  sleep 0.5
+  local shared_renames label_now
+  shared_renames=$(jq '[.renamed[]? | select(.kind == "tab")] | length' "$t/hc.json")
+  label_now=$(jq -r '.terminals[] | select(.address == "t2") | .labels["wh.pane"]' "$t/hc.json")
+  edit_hc '.terminals |= [.[] | select(.address != "t_shared")]'
+  until_ "shared-tab pane didn't go away" has '[.agents[] | select(.block == "herdr:t_shared")] | length == 0' || true
+  in_herdr t2 name critic >/dev/null 2>&1 || true
+  if [ "$label_now" != "critic3" ] || [ "$shared_renames" != 0 ]; then
+    fail "PB-11: shared tab should not be renamed (label=$label_now, tab_renames=$shared_renames)"
+    return 1
+  fi
+  ok "wh name renamed a solo tab in Herdr app and left a shared tab's title alone (PB-11)"
 }
 run_step "Herdr wh name updates tab title in Herdr app (PB-11)" step_herdr_rename_app
 

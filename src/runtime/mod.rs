@@ -511,9 +511,22 @@ impl std::fmt::Display for PastedNoEnter {
 
 impl std::error::Error for PastedNoEnter {}
 
+/// `hc send` timed out or failed after reaching herdr-core: the text may
+/// already be in the terminal, so it isn't tried again.
+#[derive(Debug)]
+pub struct MaybeTyped(pub String);
+
+impl std::fmt::Display for MaybeTyped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "it may have been typed into the pane before hc failed ({}): check the pane before sending it again", self.0)
+    }
+}
+
+impl std::error::Error for MaybeTyped {}
+
 /// Whether an error from typing means don't type it again.
 pub fn pasted(e: &anyhow::Error) -> bool {
-    e.downcast_ref::<PastedNoEnter>().is_some()
+    e.downcast_ref::<PastedNoEnter>().is_some() || e.downcast_ref::<MaybeTyped>().is_some()
 }
 
 #[cfg(test)]
@@ -611,5 +624,16 @@ mod tests {
         assert_eq!(of("herdr:space:wheelhouse"), Kind::Herdr);
         assert_eq!(Kind::parse(" Herdr"), Some(Kind::Herdr));
         assert_eq!(Kind::parse("tmux"), None);
+    }
+
+    #[test]
+    fn pasted_flags_both_rex_and_herdr_dont_retry_errors() {
+        let rex_err: anyhow::Error = PastedNoEnter("timeout".into()).into();
+        let hc_err: anyhow::Error = MaybeTyped("hc send took over 30s".into()).into();
+        let plain_err = anyhow::anyhow!("not running");
+        assert!(pasted(&rex_err));
+        assert!(pasted(&hc_err));
+        assert!(!pasted(&plain_err));
+        assert!(hc_err.to_string().contains("may have been typed into the pane before hc failed"));
     }
 }
