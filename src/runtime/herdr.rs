@@ -209,7 +209,7 @@ impl Herdr {
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr);
             let err = if err.trim().is_empty() { String::from_utf8_lossy(&out.stdout) } else { err };
-            bail!("{name} {}: {}", args.first().unwrap_or(&""), err.trim());
+            bail!("{name} {}: {}", args.first().unwrap_or(&""), super::redact_secrets(err.trim()));
         }
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
@@ -297,11 +297,17 @@ impl Herdr {
 
     /// The terminal's status records, read now: root from `hc get`, merged
     /// with the latest subagent records from `hc events` (`hc get` keeps
-    /// only the root record).
+    /// only the root record unless a newer herdr-core includes `records`).
     pub async fn records(&self, block: &str) -> Result<Vec<Record>> {
         let addr = address(block);
         let t = self.get(block).await?;
-        let sub = subagents_for(addr);
+        let sub = if let Some(recs) = subagents_from_value(&t) {
+            SUBAGENTS_UNKNOWN.lock().unwrap_or_else(|e| e.into_inner()).remove(addr);
+            SUBAGENTS.lock().unwrap_or_else(|e| e.into_inner()).insert(addr.to_string(), recs.clone());
+            recs
+        } else {
+            subagents_for(addr)
+        };
         Ok(merge_records(root_record(&t), &sub))
     }
 
@@ -328,7 +334,7 @@ impl Herdr {
         let out = b64.decode(v["stdout"].as_str().unwrap_or_default()).context("hc exec: its output")?;
         if v["code"].as_i64() != Some(0) || v["timed_out"].as_bool() == Some(true) {
             let err = b64.decode(v["stderr"].as_str().unwrap_or_default()).unwrap_or_default();
-            let err = String::from_utf8_lossy(&err);
+            let err = super::redact_secrets(&String::from_utf8_lossy(&err));
             let why = if v["timed_out"].as_bool() == Some(true) { "it took too long".to_string() } else { err.trim().chars().take(300).collect() };
             bail!("on {machine}: {}", if why.is_empty() { format!("exit {}", v["code"]) } else { why });
         }
@@ -548,9 +554,23 @@ fn is_valid_hc_key(k: &str) -> bool {
 /// Latest subagent status records per terminal address from `hc events`:
 /// `hc get` returns only the root record, so `Herdr::records` merges these in.
 static SUBAGENTS: std::sync::Mutex<BTreeMap<String, Vec<Record>>> = std::sync::Mutex::new(BTreeMap::new());
+/// Live Herdr terminal addresses whose subagent records are unknown after a
+/// `missed` resync or reconnect (until a `status` event or `records` arrives).
+static SUBAGENTS_UNKNOWN: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
 
 fn subagents_for(addr: &str) -> Vec<Record> {
     SUBAGENTS.lock().unwrap_or_else(|e| e.into_inner()).get(addr).cloned().unwrap_or_default()
+}
+
+/// Whether `block`'s subagent status records are unconfirmed after a Herdr
+/// resync or reconnect, so PB-7 / approval guards should stay conservative.
+pub fn subagents_unknown(block: &str) -> bool {
+    SUBAGENTS_UNKNOWN.lock().unwrap_or_else(|e| e.into_inner()).contains(address(block))
+}
+
+fn subagents_from_value(v: &Value) -> Option<Vec<Record>> {
+    let o = v.get("records")?.as_object()?;
+    Some(o.iter().filter(|(id, _)| !id.is_empty()).filter_map(|(id, r)| record_of(id, r)).collect())
 }
 
 /// Live terminal count per `herdr.tab` label from `hc events`: `wh name`
@@ -577,7 +597,10 @@ fn is_sole_in_tab(tab: &str) -> bool {
 fn sync_subagents(terms: &BTreeMap<String, Term>) {
     let next: BTreeMap<String, Vec<Record>> =
         terms.iter().filter(|(_, t)| t.rec["state"].as_str().is_none_or(|s| s == "live") && !t.sub.is_empty()).map(|(a, t)| (a.clone(), t.sub.clone())).collect();
+    let unknown: std::collections::BTreeSet<String> =
+        terms.iter().filter(|(_, t)| t.rec["state"].as_str().is_none_or(|s| s == "live") && t.sub_unknown).map(|(a, _)| a.clone()).collect();
     *SUBAGENTS.lock().unwrap_or_else(|e| e.into_inner()) = next;
+    *SUBAGENTS_UNKNOWN.lock().unwrap_or_else(|e| e.into_inner()) = unknown;
     *TAB_COUNTS.lock().unwrap_or_else(|e| e.into_inner()) = tab_counts_of(terms);
 }
 
@@ -617,12 +640,14 @@ fn record_of(id: &str, v: &Value) -> Option<Record> {
 // ---------------------------------------------------------------------------
 // Following herdr-core
 
-/// One terminal as the follower knows it: its record, and the subagents'
-/// status records its events carried.
+/// One terminal as the follower knows it: its record, the subagents'
+/// status records its events carried, and whether subagent records are
+/// unconfirmed after a resync/reconnect.
 #[derive(Default)]
 struct Term {
     rec: Value,
     sub: Vec<Record>,
+    sub_unknown: bool,
 }
 
 /// `Storefront / Claude Code` → `("Storefront", "Claude Code")`: where the app
@@ -683,9 +708,11 @@ fn build(terms: &BTreeMap<String, Term>) -> Mirror {
 pub async fn follow(shared: Shared) {
     let mut backoff = Duration::from_secs(1);
     let mut said_missing = false;
+    let mut had_connected = false;
     loop {
         if !installed() {
             SUBAGENTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            SUBAGENTS_UNKNOWN.lock().unwrap_or_else(|e| e.into_inner()).clear();
             TAB_COUNTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
             {
                 let mut core = shared.lock();
@@ -697,12 +724,14 @@ pub async fn follow(shared: Shared) {
                 }
             }
             said_missing = true;
+            had_connected = false;
             sleep(Duration::from_secs(60)).await;
             continue;
         }
         said_missing = false;
         let started = std::time::Instant::now();
-        let err = follow_once(&shared).await.err().map(|e| format!("{e:#}"));
+        let err = follow_once(&shared, had_connected).await.err().map(|e| format!("{e:#}"));
+        had_connected = true;
         invalidate_core_cache();
         let plain = super::plain_link_error(Kind::Herdr, err.as_deref());
         {
@@ -730,10 +759,35 @@ enum EventEffect {
 /// Apply one parsed `hc events --json` line to `terms` and `stale`.
 /// Returns an error on `missed`, which tells the follower to resync from a
 /// fresh snapshot.
-fn apply_event(terms: &mut BTreeMap<String, Term>, stale: &mut BTreeMap<String, (u32, tokio::time::Instant)>, msg: &Value, now: tokio::time::Instant) -> Result<EventEffect> {
+fn apply_event(
+    terms: &mut BTreeMap<String, Term>,
+    stale: &mut BTreeMap<String, (u32, tokio::time::Instant)>,
+    msg: &Value,
+    now: tokio::time::Instant,
+    resync: bool,
+) -> Result<EventEffect> {
     if let Some(all) = msg["terminals"].as_array() {
-        *terms = all.iter().filter_map(|t| Some((t["address"].as_str()?.to_string(), Term { rec: t.clone(), sub: vec![] }))).collect();
+        *terms = all
+            .iter()
+            .filter_map(|t| {
+                let addr = t["address"].as_str()?.to_string();
+                let (sub, sub_unknown) = match subagents_from_value(t) {
+                    Some(recs) => (recs, false),
+                    None => (vec![], resync),
+                };
+                Some((addr, Term { rec: t.clone(), sub, sub_unknown }))
+            })
+            .collect();
         stale.clear();
+        if resync {
+            // Re-read any terminal in a waiting/working state via `hc get` in case
+            // herdr-core returns subagent `records` there.
+            for (addr, t) in terms.iter() {
+                if t.sub_unknown && matches!(t.rec["status"]["state"].as_str(), Some("working" | "blocked" | "starting")) {
+                    stale.insert(addr.clone(), (0, now));
+                }
+            }
+        }
         return Ok(EventEffect::Snapshot);
     }
     match msg["method"].as_str() {
@@ -747,7 +801,7 @@ fn apply_event(terms: &mut BTreeMap<String, Term>, stale: &mut BTreeMap<String, 
     let data = &p["data"];
     match p["type"].as_str().unwrap_or_default() {
         "created" => {
-            terms.insert(addr.clone(), Term { rec: data.clone(), sub: vec![] });
+            terms.insert(addr.clone(), Term { rec: data.clone(), sub: vec![], sub_unknown: false });
             stale.remove(&addr);
         }
         "removed" | "finished" => {
@@ -759,6 +813,7 @@ fn apply_event(terms: &mut BTreeMap<String, Term>, stale: &mut BTreeMap<String, 
             t.rec["status"] = data["status"].clone();
             t.rec["status_ms"] = json!(time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000);
             t.sub = data["records"].as_object().map(|o| o.iter().filter(|(id, _)| !id.is_empty()).filter_map(|(id, r)| record_of(id, r)).collect()).unwrap_or_default();
+            t.sub_unknown = false;
             stale.insert(addr, (0, now));
         }
         "labels" => terms.entry(addr).or_default().rec["labels"] = data["labels"].clone(),
@@ -769,7 +824,7 @@ fn apply_event(terms: &mut BTreeMap<String, Term>, stale: &mut BTreeMap<String, 
     Ok(EventEffect::Changed)
 }
 
-async fn follow_once(shared: &Shared) -> Result<()> {
+async fn follow_once(shared: &Shared, resync: bool) -> Result<()> {
     let h = Herdr;
     let mut child = h.events()?;
     let stdout = child.stdout.take().context("events stdout")?;
@@ -806,6 +861,10 @@ async fn follow_once(shared: &Shared) -> Result<()> {
                                         t.rec[k] = v.clone();
                                     }
                                 }
+                                if let Some(recs) = subagents_from_value(&fresh) {
+                                    t.sub = recs;
+                                    t.sub_unknown = false;
+                                }
                                 updated = true;
                             }
                         }
@@ -833,7 +892,7 @@ async fn follow_once(shared: &Shared) -> Result<()> {
                     Err(e) => break Err(e.into()),
                 };
                 let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
-                match apply_event(&mut terms, &mut stale, &msg, tokio::time::Instant::now()) {
+                match apply_event(&mut terms, &mut stale, &msg, tokio::time::Instant::now(), resync && first) {
                     Ok(EventEffect::Snapshot) => {
                         publish(shared, &terms, first);
                         if first {
@@ -885,7 +944,7 @@ mod tests {
     fn term(addr: &str, labels: Value, status: Value) -> (String, Term) {
         let rec = json!({ "address": addr, "state": "live", "cwd": "/w", "labels": labels, "status": status, "status_ms": 1795481147023i64,
                           "foreground": { "name": "claude", "cwd": "/w/repo" } });
-        (addr.to_string(), Term { rec, sub: vec![] })
+        (addr.to_string(), Term { rec, sub: vec![], sub_unknown: false })
     }
 
     #[test]
@@ -988,11 +1047,12 @@ mod tests {
         let now = tokio::time::Instant::now();
 
         let snap = json!({"terminals": [{"address": "t1", "state": "live", "cwd": "/w", "labels": {"herdr.space": "s", "wh.pane": "a"}, "status": {"state": "idle", "app": "claude-code"}, "status_ms": 1000}]});
-        assert_eq!(apply_event(&mut terms, &mut stale, &snap, now).unwrap(), EventEffect::Snapshot);
+        assert_eq!(apply_event(&mut terms, &mut stale, &snap, now, false).unwrap(), EventEffect::Snapshot);
         assert!(terms.contains_key("t1"));
+        assert!(!terms["t1"].sub_unknown);
 
         let created = json!({"method": "event", "params": {"terminal": "t2", "type": "created", "data": {"address": "t2", "state": "live", "cwd": "/w", "labels": {"herdr.space": "s", "wh.pane": "b"}, "status": {"state": "idle", "app": "claude-code"}, "status_ms": 2000}}});
-        assert_eq!(apply_event(&mut terms, &mut stale, &created, now).unwrap(), EventEffect::Changed);
+        assert_eq!(apply_event(&mut terms, &mut stale, &created, now, false).unwrap(), EventEffect::Changed);
         assert!(terms.contains_key("t2"));
 
         let status = json!({"method": "event", "params": {"terminal": "t2", "type": "status", "data": {
@@ -1002,7 +1062,7 @@ mod tests {
                 "sub1": {"state": "blocked", "kind": "permission", "app": "claude-code", "msg": "Run ls?", "updated_at": "2026-12-06T10:00:00Z"}
             }
         }}});
-        assert_eq!(apply_event(&mut terms, &mut stale, &status, now).unwrap(), EventEffect::Changed);
+        assert_eq!(apply_event(&mut terms, &mut stale, &status, now, false).unwrap(), EventEffect::Changed);
         assert!(stale.contains_key("t2"));
         assert_eq!(terms["t2"].sub.len(), 1);
         assert_eq!(terms["t2"].sub[0].id, "sub1");
@@ -1010,20 +1070,38 @@ mod tests {
         assert_eq!(merged.len(), 2);
 
         let labels = json!({"method": "event", "params": {"terminal": "t2", "type": "labels", "data": {"labels": {"herdr.space": "s", "wh.pane": "critic"}}}});
-        assert_eq!(apply_event(&mut terms, &mut stale, &labels, now).unwrap(), EventEffect::Changed);
+        assert_eq!(apply_event(&mut terms, &mut stale, &labels, now, false).unwrap(), EventEffect::Changed);
         assert_eq!(terms["t2"].rec["labels"]["wh.pane"], "critic");
 
         let fg = json!({"method": "event", "params": {"terminal": "t2", "type": "foreground", "data": {"name": "claude", "cwd": "/w/sub"}}});
-        assert_eq!(apply_event(&mut terms, &mut stale, &fg, now).unwrap(), EventEffect::Changed);
+        assert_eq!(apply_event(&mut terms, &mut stale, &fg, now, false).unwrap(), EventEffect::Changed);
         assert_eq!(terms["t2"].rec["foreground"]["cwd"], "/w/sub");
 
         let finished = json!({"method": "event", "params": {"terminal": "t2", "type": "finished", "data": {}}});
-        assert_eq!(apply_event(&mut terms, &mut stale, &finished, now).unwrap(), EventEffect::Changed);
+        assert_eq!(apply_event(&mut terms, &mut stale, &finished, now, false).unwrap(), EventEffect::Changed);
         assert!(!terms.contains_key("t2"));
         assert!(!stale.contains_key("t2"));
 
         let missed = json!({"method": "missed", "params": {}});
-        assert!(apply_event(&mut terms, &mut stale, &missed, now).is_err());
+        assert!(apply_event(&mut terms, &mut stale, &missed, now, false).is_err());
+
+        // Resync snapshot without `records` marks terminals conservatively as `sub_unknown`
+        // and schedules `hc get` refresh for working/blocked terminals until a status event arrives.
+        let resync_snap = json!({"terminals": [{"address": "t-resync", "state": "live", "cwd": "/w", "labels": {"herdr.space": "s"}, "status": {"state": "working", "app": "claude-code"}, "status_ms": 3000}]});
+        assert_eq!(apply_event(&mut terms, &mut stale, &resync_snap, now, true).unwrap(), EventEffect::Snapshot);
+        assert!(terms["t-resync"].sub_unknown, "resync without records must mark subagents unknown");
+        assert!(stale.contains_key("t-resync"), "working terminal on resync must be scheduled for refresh");
+        sync_subagents(&terms);
+        assert!(subagents_unknown("herdr:t-resync"));
+
+        let status_clear = json!({"method": "event", "params": {"terminal": "t-resync", "type": "status", "data": {
+            "status": {"state": "working", "app": "claude-code"},
+            "records": { "": {"state": "working", "app": "claude-code"} }
+        }}});
+        assert_eq!(apply_event(&mut terms, &mut stale, &status_clear, now, false).unwrap(), EventEffect::Changed);
+        assert!(!terms["t-resync"].sub_unknown);
+        sync_subagents(&terms);
+        assert!(!subagents_unknown("herdr:t-resync"));
     }
 
     static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());

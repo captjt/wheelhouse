@@ -160,9 +160,158 @@ pub fn plain_link_error(k: Kind, raw: Option<&str>) -> String {
     }
 }
 
+/// Redact credentials and high-entropy tokens from runtime stderr/output
+/// before logging or surfacing disconnect diagnostics.
+pub fn redact_secrets(input: &str) -> String {
+    let mut s = redact_url_userinfo(input);
+    s = redact_auth_headers(&s);
+    s = redact_kv_secrets(&s);
+    redact_long_tokens(&s)
+}
+
+fn redact_url_userinfo(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(idx) = rest.find("://") {
+        let after = &rest[idx + 3..];
+        let end = after.find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | '}')).unwrap_or(after.len());
+        let auth_part = &after[..end];
+        let slash = auth_part.find('/').unwrap_or(auth_part.len());
+        if let Some(at) = auth_part[..slash].rfind('@') {
+            out.push_str(&rest[..idx + 3]);
+            out.push_str("[redacted]");
+            out.push_str(&after[at..end]);
+            rest = &after[end..];
+        } else {
+            out.push_str(&rest[..idx + 3]);
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn redact_auth_headers(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let lower = input.to_ascii_lowercase();
+    let mut i = 0;
+    while i < input.len() {
+        let matched = ["bearer ", "basic "].iter().find(|p| lower[i..].starts_with(**p)).copied();
+        if let Some(prefix) = matched {
+            let boundary = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            if boundary {
+                let p_end = i + prefix.len();
+                out.push_str(&input[i..p_end]);
+                let rest = &input[p_end..];
+                let tok_len = rest.find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}')).unwrap_or(rest.len());
+                if tok_len > 0 {
+                    out.push_str("[redacted]");
+                    i = p_end + tok_len;
+                    continue;
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn redact_kv_secrets(input: &str) -> String {
+    const KEYS: &[&str] = &["api_key", "apikey", "access_token", "refresh_token", "auth_token", "token", "secret", "password", "passwd", "key"];
+    let mut out = String::with_capacity(input.len());
+    let lower = input.to_ascii_lowercase();
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < input.len() {
+        let mut hit = None;
+        for k in KEYS {
+            if lower[i..].starts_with(k) {
+                let before_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+                let after = i + k.len();
+                if before_ok && after < bytes.len() && bytes[after] == b'=' {
+                    hit = Some(after + 1);
+                    break;
+                }
+            }
+        }
+        if let Some(val_start) = hit {
+            out.push_str(&input[i..val_start]);
+            let rest = &input[val_start..];
+            let val_len = rest.find(|c: char| c.is_whitespace() || matches!(c, '&' | ';' | ',' | '"' | '\'' | ')' | ']' | '}')).unwrap_or(rest.len());
+            if val_len > 0 {
+                out.push_str("[redacted]");
+                i = val_start + val_len;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn is_secret_token(word: &str) -> bool {
+    let trimmed = word.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | '.' | ':' | '(' | ')' | '[' | ']' | '{' | '}'));
+    if trimmed.len() >= 32 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return true;
+    }
+    if trimmed.len() >= 36 && trimmed.starts_with("eyJ") && trimmed.contains('.') {
+        return true;
+    }
+    if trimmed.len() >= 40
+        && !trimmed.starts_with('/')
+        && !trimmed.starts_with("~/")
+        && !trimmed.contains("://")
+        && trimmed.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'_' | b'-'))
+    {
+        let has_digit = trimmed.bytes().any(|b| b.is_ascii_digit());
+        let has_upper = trimmed.bytes().any(|b| b.is_ascii_uppercase());
+        let has_lower = trimmed.bytes().any(|b| b.is_ascii_lowercase());
+        let has_pad = trimmed.ends_with('=');
+        let slash_count = trimmed.bytes().filter(|&b| b == b'/').count();
+        if (has_pad || (has_digit && has_upper && has_lower)) && slash_count <= 3 {
+            return true;
+        }
+    }
+    false
+}
+
+fn redact_long_tokens(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < input.len() {
+        let ch = input[i..].chars().next().unwrap();
+        if ch.is_whitespace() {
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        let end = input[i..].find(char::is_whitespace).map(|n| i + n).unwrap_or(input.len());
+        let word = &input[i..end];
+        if is_secret_token(word) {
+            out.push_str("[redacted]");
+        } else if let Some(eq) = word.find('=') {
+            if is_secret_token(&word[eq + 1..]) {
+                out.push_str(&word[..=eq]);
+                out.push_str("[redacted]");
+            } else {
+                out.push_str(word);
+            }
+        } else {
+            out.push_str(word);
+        }
+        i = end;
+    }
+    out
+}
+
 /// Drain a runtime follower's stderr in the background so it never blocks
-/// the child, logging non-empty lines (capped) and keeping the last line so
-/// a lost stream says why it ended.
+/// the child, logging non-empty lines (capped and credential-redacted) and
+/// keeping the last line so a lost stream says why it ended.
 pub(crate) fn drain_stderr(name: String, stderr: tokio::process::ChildStderr) -> (tokio::task::JoinHandle<()>, std::sync::Arc<std::sync::Mutex<Option<String>>>) {
     let last = std::sync::Arc::new(std::sync::Mutex::new(None));
     let out = last.clone();
@@ -171,7 +320,7 @@ pub(crate) fn drain_stderr(name: String, stderr: tokio::process::ChildStderr) ->
         let mut lines = BufReader::new(stderr).lines();
         let mut logged = 0usize;
         while let Ok(Some(line)) = lines.next_line().await {
-            let clean: String = plain(&line).trim().chars().take(400).collect();
+            let clean: String = redact_secrets(plain(&line).trim()).chars().take(400).collect();
             if clean.is_empty() {
                 continue;
             }
@@ -313,6 +462,9 @@ impl Runtime {
     pub async fn steer(&self, session: &str, block: &str, text: &str) -> Result<()> {
         let _typing = Typing::wait(block).await?;
         let records = self.records(session, block).await?;
+        if matches!(self, Runtime::Herdr(_)) && herdr::subagents_unknown(block) {
+            anyhow::bail!("Herdr resynced and hasn't confirmed subagent state for this pane yet; wait for the next status update or queue the message");
+        }
         can_steer(&records)?;
         let text = plain(text);
         match self {
@@ -584,14 +736,14 @@ impl std::fmt::Display for PastedNoEnter {
 
 impl std::error::Error for PastedNoEnter {}
 
-/// `hc send` timed out or failed after reaching herdr-core: the text may
+/// A paste/send timed out or failed after reaching the runtime: the text may
 /// already be in the terminal, so it isn't tried again.
 #[derive(Debug)]
 pub struct MaybeTyped(pub String);
 
 impl std::fmt::Display for MaybeTyped {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "it may have been typed into the pane before hc failed ({}): check the pane before sending it again", self.0)
+        write!(f, "it may have been typed into the pane before the runtime failed ({}): check the pane before sending again", self.0)
     }
 }
 
@@ -707,7 +859,8 @@ mod tests {
         assert!(pasted(&rex_err));
         assert!(pasted(&hc_err));
         assert!(!pasted(&plain_err));
-        assert!(hc_err.to_string().contains("may have been typed into the pane before hc failed"));
+        assert!(hc_err.to_string().contains("may have been typed into the pane before the runtime failed"));
+        assert!(hc_err.to_string().contains("check the pane before sending again"));
     }
 
     #[test]
@@ -726,5 +879,20 @@ mod tests {
         assert_eq!(default_spawn_kind_with(true, false), Kind::Herdr);
         assert_eq!(default_spawn_kind_with(false, true), Kind::Rex);
         assert_eq!(default_spawn_kind_with(false, false), Kind::Herdr);
+    }
+
+    #[test]
+    fn redact_secrets_strips_credentials_and_keeps_normal_paths() {
+        let raw = "dial https://alice:s3cr3t@api.example.com/v1?token=abc123&key=xyz789 Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.payload.sig hex=deadbeef0123456789abcdef0123456789abcdef b64=QWxhZGRpbjpvcGVuIHNlc2FtZTEyMzQ1Njc4OTAxMjM0NTY3ODkwPQ== path=/Users/jordan/git/wheelhouse/long-project-name/src/main.rs";
+        let red = redact_secrets(raw);
+        assert!(!red.contains("alice:s3cr3t"), "userinfo leaked: {red}");
+        assert!(!red.contains("abc123"), "token= leaked: {red}");
+        assert!(!red.contains("xyz789"), "key= leaked: {red}");
+        assert!(!red.contains("eyJhbGci"), "Bearer JWT leaked: {red}");
+        assert!(!red.contains("deadbeef0123456789abcdef0123456789abcdef"), "long hex leaked: {red}");
+        assert!(!red.contains("QWxhZGRpbjpvcGVu"), "long base64 leaked: {red}");
+        assert!(red.contains("https://[redacted]@api.example.com/v1?token=[redacted]&key=[redacted]"), "{red}");
+        assert!(red.contains("Bearer [redacted]"), "{red}");
+        assert!(red.contains("/Users/jordan/git/wheelhouse/long-project-name/src/main.rs"), "normal path over-redacted: {red}");
     }
 }

@@ -90,6 +90,19 @@ pub fn remember(id: &str, host: Option<&str>) {
     }
 }
 
+/// Whether a failed `rex api call block.event` definitely did not paste into
+/// the pane (server unreachable or target missing before pasting).
+fn rex_refused_before_paste(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("connection refused")
+        || lower.contains("not running")
+        || lower.contains("no such file")
+        || lower.contains("no such session")
+        || lower.contains("session not found")
+        || lower.contains("block not found")
+        || lower.contains("simulated rex server down")
+}
+
 impl Rex {
     pub fn on(server: Option<&str>) -> Self {
         Rex { server: server.map(str::to_string) }
@@ -139,8 +152,8 @@ impl Rex {
             .await
             .map_err(|_| anyhow::anyhow!("rex {} took over 30s", args.first().unwrap_or(&"")))??;
         if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            bail!("rex {}: {}", args.join(" "), err.trim());
+            let err = super::redact_secrets(String::from_utf8_lossy(&out.stderr).trim());
+            bail!("rex {}: {}", args.join(" "), err);
         }
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
@@ -188,11 +201,43 @@ impl Rex {
     }
 
     /// Paste text into a terminal, the way a person pastes: bracketed, so
-    /// newlines don't submit early.
+    /// newlines don't submit early. Any timeout, decode failure, or unknown
+    /// exit after the request was sent is classified as `MaybeTyped` so
+    /// delivery never pastes the text twice.
     pub async fn paste(&self, session: &str, block: &str, text: &str) -> Result<()> {
         let text = super::plain(text);
         let params = serde_json::json!({ "block_id": block, "event": { "type": "paste", "payload": { "text": text } } });
-        self.api(Some(session), "block.event", &params).await.map(|_| ())
+        let args = ["api", "call", "-s", session, "block.event", "-"];
+        let mut c = self.command(&args);
+        c.args(args).stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::piped());
+        let mut child = c.spawn().with_context(|| format!("running {}", rex_bin().display()))?;
+        {
+            let mut si = child.stdin.take().expect("piped stdin");
+            si.write_all(params.to_string().as_bytes()).await.with_context(|| "sending paste request to rex")?;
+        }
+        // Request has been sent to Rex: from here on, timeouts or bad replies
+        // may mean Rex already pasted the text, so classify as `MaybeTyped`.
+        let out = match tokio::time::timeout(std::time::Duration::from_secs(30), child.wait_with_output()).await {
+            Ok(Ok(out)) => out,
+            Ok(Err(e)) => return Err(super::MaybeTyped(format!("rex paste wait failed: {e}")).into()),
+            Err(_) => return Err(super::MaybeTyped("rex api call took over 30s".into()).into()),
+        };
+        if !out.status.success() {
+            let err = super::redact_secrets(String::from_utf8_lossy(&out.stderr).trim());
+            if rex_refused_before_paste(&err) {
+                bail!("rex api call block.event: {err}");
+            }
+            let detail = if err.is_empty() { format!("exit {}", out.status) } else { err };
+            return Err(super::MaybeTyped(detail).into());
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let trimmed = stdout.trim();
+        if !trimmed.is_empty()
+            && let Err(e) = serde_json::from_str::<Value>(trimmed)
+        {
+            return Err(super::MaybeTyped(format!("rex api call: bad JSON reply ({e})")).into());
+        }
+        Ok(())
     }
 
     /// Start `argv` in a new tab of a session, named `label`, in `cwd`,
@@ -936,5 +981,39 @@ mod tests {
         assert_eq!(l.dirs, vec![("git".to_string(), false)]);
         assert!(l.more && l.abs == "/home/jt");
         assert!(listing_of(&json!({ "status": "ok", "entries": [] })).is_err(), "no folder named: never /");
+    }
+
+    #[tokio::test]
+    async fn paste_classifies_dropped_reply_as_maybe_typed() {
+        let _lock = crate::settings::ENV_LOCK.lock().await;
+        let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-rex-paste-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let world = dir.0.join("world.json");
+        std::fs::write(&world, r#"{"drop_paste_reply":true,"pasted":[],"sessions":[]}"#).unwrap();
+
+        let prev_rex = std::env::var_os("WH_REX");
+        let prev_world = std::env::var_os("WH_WORLD");
+        let fake_rex = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/fake-rex");
+        unsafe {
+            std::env::set_var("WH_REX", &fake_rex);
+            std::env::set_var("WH_WORLD", &world);
+        }
+        let res = Rex::default().paste("session:s1", "block:b1", "Only paste once").await;
+        unsafe {
+            match prev_rex {
+                Some(v) => std::env::set_var("WH_REX", v),
+                None => std::env::remove_var("WH_REX"),
+            }
+            match prev_world {
+                Some(v) => std::env::set_var("WH_WORLD", v),
+                None => std::env::remove_var("WH_WORLD"),
+            }
+        }
+        let err = res.expect_err("dropped reply must fail");
+        assert!(crate::runtime::pasted(&err), "must classify as MaybeTyped, got: {err:#}");
+        assert!(err.to_string().contains("check the pane before sending again"), "{err}");
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&world).unwrap()).unwrap();
+        assert_eq!(saved["pasted"].as_array().map(|a| a.len()), Some(1));
     }
 }

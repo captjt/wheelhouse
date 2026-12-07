@@ -207,6 +207,9 @@ pub async fn answer(shared: &Shared, docket: &str, approve: bool, seen: &Seen) -
     if waiting > 1 {
         bail!("{waiting} prompts are waiting in that pane, so a key could answer the wrong one. Answer it in {where_}.");
     }
+    if runtime::of(&block) == runtime::Kind::Herdr && runtime::herdr::subagents_unknown(&block) {
+        bail!("Herdr resynced and hasn't confirmed whether a subagent is also waiting in that pane. Answer it in {where_}.");
+    }
 
     // Keys that depend on the prompt come from the screen, read now too.
     let (yes, no) = match prompt_keys(&app) {

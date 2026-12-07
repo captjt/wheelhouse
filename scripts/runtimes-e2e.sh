@@ -137,7 +137,7 @@ reset_agents() {
   local iso ms_old
   iso=$(now_iso)
   ms_old=$(( $(now_ms) - 5000 ))
-  edit_rex '(.sessions[].windows[].blocks[] | select(.block_id == "block:builder-2")) |= (.screen = "the builder'\''s screen" | .records = [{state: "idle", app: "claude-code", updated_at: $at}])' --arg at "$iso"
+  edit_rex '.drop_paste_reply = false | (.sessions[].windows[].blocks[] | select(.block_id == "block:builder-2")) |= (.screen = "the builder'\''s screen" | .records = [{state: "idle", app: "claude-code", updated_at: $at}])' --arg at "$iso"
   edit_hc '.fail_get = 0 | .send_fails_after_typing = false | .send_timeout = false | .send_unreachable = 0 | (.terminals[] | select(.address == "t2")) |= (del(.records) | .screen = "the reviewer'\''s screen" | .status = {state: "idle", app: "claude-code"} | .status_ms = $ms)' --argjson ms "$ms_old"
 }
 pick_body() { jq -nc --arg q "$1" --argjson n "$2" --arg l "$3" --arg since "$4" '{question: $q, action: "pick", n: $n, label: $l, since: $since}'; }
@@ -739,6 +739,42 @@ step_send_fails_after_typing() {
   ok "failed-after-typing send left exactly 1 copy and marked message #$mid failed with honest error (PB-6)"
 }
 run_step "Herdr send fails after typing: one copy, marked failed (PB-6)" step_send_fails_after_typing
+
+step_rex_paste_drops_reply() {
+  reset_agents
+  until_ "builder-2 isn't idle" has ".dockets[] | select(.id == \"$D_REX\") | .live.state == \"idle\"" || return 1
+  sleep 2.5
+  edit_rex '.drop_paste_reply = true'
+  local res mid status copies
+  res=$(in_herdr t2 send --to wheelhouse/builder "Rex deliver once only" 2>&1) || { reset_agents; fail "couldn't queue message to Rex: $res"; return 1; }
+  mid=$(sed -n 's/.*#\([0-9][0-9]*\).*/\1/p' <<<"$res" | head -1)
+  [ -n "$mid" ] || { reset_agents; fail "couldn't parse message id from: $res"; return 1; }
+  for _ in $(seq 30); do
+    status=$(api "$base/api/messages/$mid" | jq -r .status)
+    copies=$(jq '[.pasted[] | select(.block == "block:builder-2" and (.text | contains("Rex deliver once only")))] | length' "$t/rex.json")
+    if [ "$status" = failed ] || [ "$copies" -gt 1 ]; then
+      break
+    fi
+    sleep 0.5
+  done
+  sleep 3.5
+  local msg_json err_text
+  msg_json=$(api "$base/api/messages/$mid")
+  status=$(jq -r .status <<<"$msg_json")
+  err_text=$(sqlite3 "$t/state/wheelhouse.db" "SELECT COALESCE(why, '') FROM messages WHERE id = $mid")
+  copies=$(jq '[.pasted[] | select(.block == "block:builder-2" and (.text | contains("Rex deliver once only")))] | length' "$t/rex.json")
+  reset_agents
+  if [ "$status" != failed ] || [ "$copies" != 1 ]; then
+    fail "Rex drop_paste_reply left $copies copies and status=$status (expected 1 copy and status=failed)"
+    return 1
+  fi
+  if ! grep -q "may have been typed" <<<"$err_text"; then
+    fail "Rex dropped paste reply should say it may have been typed, got: $err_text"
+    return 1
+  fi
+  ok "Rex dropped paste reply left exactly 1 copy and marked message #$mid failed with honest error"
+}
+run_step "Rex paste drops reply: one copy, marked failed" step_rex_paste_drops_reply
 
 step_send_unreachable_retries() {
   reset_agents

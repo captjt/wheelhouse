@@ -905,7 +905,7 @@ async fn send_to(shared: &Shared, id: String, req: SendReq) -> ApiResult {
         core.live_changed();
         return Ok(Json(json!({ "ok": true, "steered": true })));
     }
-    crate::runtime::for_id(&block).submit(&session, &block, &text).await.map_err(internal)?;
+    crate::runtime::for_id(&block).submit(&session, &block, &text).await.map_err(submit_err)?;
     // The agent's prompt hook records it when installed; otherwise the hub does.
     if !crate::hooks::installed_for(&app) {
         let mut core = shared.lock();
@@ -924,6 +924,12 @@ struct ComposeReq {
     /// Images staged with `POST /api/images`, sent with what you typed.
     #[serde(default)]
     images: Vec<crate::images::Ref>,
+}
+
+/// Map typing/delivery errors: `MaybeTyped` and `PastedNoEnter` return 409
+/// Conflict (never 500) so no client retries a prompt that may already be in the pane.
+fn submit_err(e: anyhow::Error) -> (StatusCode, Json<Value>) {
+    if crate::runtime::pasted(&e) { fail(StatusCode::CONFLICT, format!("{e:#}")) } else { internal(e) }
 }
 
 /// What you typed in a docket's composer (`crate::compose`): a note, an
@@ -3886,5 +3892,17 @@ mod tests {
         let notes = saved["review"]["repos"]["acme/api"]["notes"].as_str().unwrap();
         assert!(notes.contains("Use retries?"), "first decision missing: {notes}");
         assert!(notes.contains("Log format?"), "second decision missing: {notes}");
+    }
+
+    #[test]
+    fn maybe_typed_returns_409_conflict_not_500() {
+        let err: anyhow::Error = crate::runtime::MaybeTyped("rex api call timed out".into()).into();
+        let (st, Json(body)) = submit_err(err);
+        assert_eq!(st, StatusCode::CONFLICT, "MaybeTyped must be 409, not 500");
+        assert!(body["error"].as_str().unwrap_or("").contains("check the pane before sending again"), "{body}");
+
+        let plain = anyhow::anyhow!("unrelated error");
+        let (st2, _) = submit_err(plain);
+        assert_eq!(st2, StatusCode::INTERNAL_SERVER_ERROR);
     }
 }

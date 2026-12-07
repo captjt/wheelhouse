@@ -24,6 +24,8 @@ wh status                    # each runtime: following, not connected, or not in
 | Typing a prompt | a bracketed paste, then Enter | `hc send`, which waits out a draft |
 | Open in… | `rex focus` and Rex.app | `herdr-app do agent.focus` |
 
+> **Herdr subagent records after resync:** `herdr-core`'s event snapshots (`terminals[]`) and `hc get` currently return only each terminal's root status record, while subagent records arrive on incremental `status` events. After a `missed` event resync or reconnect, Wheelhouse re-reads working/waiting terminals and treats subagent state as unconfirmed until the next `status` event (or `records` field) arrives, keeping Send now and approval guards conservative so keys are never sent into a pane that may have an unseen subagent prompt.
+
 ## Where new agents open
 
 `wh start`, Build and Review open their panes on one runtime: Rex unless

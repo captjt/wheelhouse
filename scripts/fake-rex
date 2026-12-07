@@ -162,8 +162,14 @@ case "${1:-}" in
     [ "${2:-}" = - ] && params=$(cat)
     case $method in
       block.event)
-        # A paste: kept, as the pane would show it.
+        # A paste: kept, as the pane would show it. When `drop_paste_reply` is
+        # set, record the paste then drop/corrupt the reply so the hub must
+        # treat it as MaybeTyped and never paste a second copy.
         edit '.pasted += [{block: $p.block_id, text: $p.event.payload.text}]' --argjson p "$params"
+        if [ "${FAKE_REX_DROP_PASTE_REPLY:-}" = 1 ] || [ "$(q '$w.drop_paste_reply // false')" = true ]; then
+          echo '{truncated'
+          exit 0
+        fi
         echo '{}'
         ;;
       session.list)
