@@ -71,6 +71,9 @@ pub enum SettingsCmd {
     Restore {
         #[arg(add = complete::history_ids())]
         id: String,
+        /// Target file SHA-256 from `wh settings history` (empty string when restoring a deleted file).
+        #[arg(long)]
+        base: String,
     },
     /// Preview or apply the one-time move of review.lua data into settings.json.
     Migrate {
@@ -90,7 +93,7 @@ pub fn run(cmd: SettingsCmd) -> Result<()> {
         SettingsCmd::Set { key, value } => set(&key, &value),
         SettingsCmd::Edit { target } => edit(target.as_deref()),
         SettingsCmd::History { file, json } => history(file.as_deref(), json),
-        SettingsCmd::Restore { id } => restore(&id),
+        SettingsCmd::Restore { id, base } => restore(&id, &base),
         SettingsCmd::Migrate { apply, json } => migrate(apply, json),
     }
 }
@@ -441,20 +444,14 @@ fn history(file: Option<&str>, as_json: bool) -> Result<()> {
         let id = e["id"].as_str().unwrap_or("");
         let at = e["at"].as_str().unwrap_or("");
         let bytes = e["bytes"].as_u64().unwrap_or(0);
-        println!("{id}  {at}  {bytes}B");
+        let base = e["target_hash"].as_str().unwrap_or("");
+        println!("{id}  {at}  {bytes}B  base={base}");
     }
     Ok(())
 }
 
-fn restore(id: &str) -> Result<()> {
-    let mut body = json!({ "id": id });
-    if let Ok((st, list)) = api_call("GET", "/api/settings/history", None)
-        && (200..300).contains(&st)
-        && let Some(entry) = list.as_array().and_then(|a| a.iter().find(|e| e["id"].as_str() == Some(id)))
-        && let Some(hash) = entry["target_hash"].as_str().filter(|h| !h.is_empty())
-    {
-        body["base"] = json!(hash);
-    }
+fn restore(id: &str, base: &str) -> Result<()> {
+    let body = json!({ "id": id, "base": base });
     let (st, v) = api_call("POST", "/api/settings/history/restore", Some(&body))?;
     if !(200..300).contains(&st) {
         return Err(status_err(st, &v));

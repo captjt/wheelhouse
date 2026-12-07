@@ -206,11 +206,13 @@ api "$base/api/settings/schema" | jq -e '.broken[0].line == 5 and .broken[0].col
 # Restore valid JSON via history restore (using the backup made before the race save).
 sleep 0.25
 prev=$(ev_count)
-hist_id=$(api "$base/api/settings/history?file=settings.json" | jq -r '.[0].id')
+hist_json=$(api "$base/api/settings/history?file=settings.json")
+hist_id=$(jq -r '.[0].id' <<<"$hist_json")
+hist_base=$(jq -r '.[0].target_hash' <<<"$hist_json")
 [ -n "$hist_id" ] && [ "$hist_id" != null ] || fail "no settings.json history entry found"
 [ "$(curl -s -o /dev/null -w '%{http_code}' -H 'x-wheelhouse: 1' "$base/api/settings/history/settings.json.does-not-exist")" = 404 ] || fail "missing history id didn't return 404"
-[ "$(curl -s -o /dev/null -w '%{http_code}' -H 'x-wheelhouse: 1' -H 'content-type: application/json' -X POST "$base/api/settings/history/restore" -d '{"id":"../settings.json"}')" = 400 ] || fail "traversal id wasn't refused with 400"
-api -X POST "$base/api/settings/history/restore" -d "$(jq -nc --arg id "$hist_id" '{id: $id}')" >/dev/null
+[ "$(curl -s -o /dev/null -w '%{http_code}' -H 'x-wheelhouse: 1' -H 'content-type: application/json' -X POST "$base/api/settings/history/restore" -d '{"id":"../settings.json","base":""}')" = 400 ] || fail "traversal id wasn't refused with 400"
+api -X POST "$base/api/settings/history/restore" -d "$(jq -nc --arg id "$hist_id" --arg base "$hist_base" '{id: $id, base: $base}')" >/dev/null
 wait_event "$prev" '.broken == null' 1500 >/dev/null || fail "restore didn't emit recovery settings event"
 api "$base/api/settings/schema" | jq -e '.broken == null' >/dev/null || fail "schema still reports broken after restore"
 ok "broken JSON returned 422 with line/column, stayed untouched, emitted broken event, and recovered via history restore"
@@ -308,9 +310,11 @@ grep -q "My unsaved draft" "$kept" || fail "kept temp file lost user text: $(cat
 rm -f "$kept"
 
 # wh settings history + wh settings restore.
-hid=$("$wh" settings history settings.json --json | jq -r '.[0].id')
+hjson=$("$wh" settings history settings.json --json)
+hid=$(jq -r '.[0].id' <<<"$hjson")
+hbase=$(jq -r '.[0].target_hash' <<<"$hjson")
 [ -n "$hid" ] && [ "$hid" != null ] || fail "wh settings history empty"
-"$wh" settings restore "$hid" | grep -q "restored settings.json" || fail "wh settings restore"
+"$wh" settings restore "$hid" --base "$hbase" | grep -q "restored settings.json" || fail "wh settings restore"
 [ "$("$wh" settings get build.fix_loops)" = 2 ] || fail "restore didn't revert build.fix_loops to 2: $("$wh" settings get build.fix_loops)"
 ok "wh settings list/get/set/edit (including 409 kept draft)/history/restore all passed"
 

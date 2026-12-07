@@ -2003,7 +2003,10 @@ struct DocReset {
 }
 
 async fn settings_doc_reset(State(shared): State<Shared>, Json(q): Json<DocReset>) -> ApiResult {
-    let v = tokio::task::spawn_blocking(move || crate::settings::reset_doc_with_hub(&shared, &q.id, q.base.as_deref()))
+    let Some(base) = q.base else {
+        return Err(fail(StatusCode::BAD_REQUEST, "base hash is required"));
+    };
+    let v = tokio::task::spawn_blocking(move || crate::settings::reset_doc_with_hub(&shared, &q.id, &base))
         .await
         .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?
         .map_err(settings_err)?;
@@ -2089,7 +2092,10 @@ struct HistoryRestore {
 }
 
 async fn settings_history_restore(State(shared): State<Shared>, Json(req): Json<HistoryRestore>) -> ApiResult {
-    let v = tokio::task::spawn_blocking(move || crate::settings::restore_history_with_hub(&shared, &req.id, req.base.as_deref()))
+    let Some(base) = req.base else {
+        return Err(fail(StatusCode::BAD_REQUEST, "base hash is required"));
+    };
+    let v = tokio::task::spawn_blocking(move || crate::settings::restore_history_with_hub(&shared, &req.id, &base))
         .await
         .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?
         .map_err(settings_err)?;
@@ -3828,21 +3834,27 @@ mod tests {
             assert_eq!(err["hash"], json!(h1));
             assert_eq!(err["text"], json!("# New style\n"));
 
+            let (st, _) = post_json(&app, "/api/settings/doc/reset", json!({ "id": "guide/pr-style.md" })).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "doc/reset without base must return 400");
+
             // History list, read, restore, and traversal refusal.
             let (st, _) = post_json(&app, "/api/settings", json!({ "review": { "max_rounds": 7 } })).await;
             assert_eq!(st, StatusCode::OK);
             let (st, hist) = get_json(&app, "/api/settings/history?file=settings.json").await;
             assert_eq!(st, StatusCode::OK, "{hist}");
             let hid = hist[0]["id"].as_str().unwrap().to_string();
+            let hbase = hist[0]["target_hash"].as_str().unwrap().to_string();
             let resp =
                 app.clone().oneshot(Request::builder().uri(format!("/api/settings/history/{hid}")).header("host", "127.0.0.1:7500").body(Body::empty()).unwrap()).await.unwrap();
             assert_eq!(resp.status(), StatusCode::OK);
             let body = String::from_utf8(axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap().to_vec()).unwrap();
             assert!(body.contains("\"max_rounds\": 5"), "{body}");
             let (st, _) = post_json(&app, "/api/settings/history/restore", json!({ "id": hid })).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "history/restore without base must return 400");
+            let (st, _) = post_json(&app, "/api/settings/history/restore", json!({ "id": hid, "base": hbase })).await;
             assert_eq!(st, StatusCode::OK);
             assert_eq!(crate::settings::load_checked().unwrap()["review"]["max_rounds"], json!(5));
-            let (st, _) = post_json(&app, "/api/settings/history/restore", json!({ "id": "../settings.json" })).await;
+            let (st, _) = post_json(&app, "/api/settings/history/restore", json!({ "id": "../settings.json", "base": "" })).await;
             assert_eq!(st, StatusCode::BAD_REQUEST);
             let resp = app
                 .clone()

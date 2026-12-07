@@ -768,10 +768,10 @@ pub fn save_doc_with_hub(shared: &Shared, id: &str, text: &str, base: Option<&st
     Ok(d)
 }
 
-/// Reset a guide or brief under `settings_lock` with optional CAS `base`,
+/// Reset a guide or brief under `settings_lock` with required CAS `base`,
 /// update the watcher's known stamp for that file only, and emit one `settings`
 /// event through [`Core::settings_changed`].
-pub fn reset_doc_with_hub(shared: &Shared, id: &str, base: Option<&str>) -> Result<Value, SettingsError> {
+pub fn reset_doc_with_hub(shared: &Shared, id: &str, base: &str) -> Result<Value, SettingsError> {
     let io_lock = shared.lock().settings_lock.clone();
     let mut watch_state = io_lock.lock().unwrap_or_else(|e| e.into_inner());
     let removed_path = reset_doc_checked(id, base)?;
@@ -781,9 +781,10 @@ pub fn reset_doc_with_hub(shared: &Shared, id: &str, base: Option<&str>) -> Resu
     Ok(doc(id).map(|d| d.json(true)).unwrap_or_else(|_| json!({ "id": id, "removed": true })))
 }
 
-/// Restore a history entry under `settings_lock`, update the watcher's known
-/// stamp for that file only, clear config caches if needed, and emit one `settings` event.
-pub fn restore_history_with_hub(shared: &Shared, id: &str, base: Option<&str>) -> Result<Value, SettingsError> {
+/// Restore a history entry under `settings_lock` with required CAS `base`,
+/// update the watcher's known stamp for that file only, clear config caches if
+/// needed, and emit one `settings` event.
+pub fn restore_history_with_hub(shared: &Shared, id: &str, base: &str) -> Result<Value, SettingsError> {
     let io_lock = shared.lock().settings_lock.clone();
     let mut watch_state = io_lock.lock().unwrap_or_else(|e| e.into_inner());
     let restored = history::restore(id, base)?;
@@ -1176,19 +1177,17 @@ pub fn save_doc(id: &str, text: &str) -> Result<Doc> {
 
 /// Back to the built-in text (yours is kept in `.history/`), or, for a
 /// guide of your own, set aside, unless a config still names it. Enforces
-/// containment inside the config dir and optional compare-and-set on `base`.
-pub fn reset_doc_checked(id: &str, base: Option<&str>) -> Result<PathBuf, SettingsError> {
+/// containment inside the config dir and required compare-and-set on `base`.
+pub fn reset_doc_checked(id: &str, base: &str) -> Result<PathBuf, SettingsError> {
     let d = doc(id).map_err(|e| SettingsError::Bad { error: format!("{e:#}"), key: Some(id.to_string()) })?;
     ensure_inside_config_dir(&d.path)?;
     if !d.path.exists() {
         return Err(SettingsError::Bad { error: format!("{} is already the built-in one", d.title), key: Some(id.to_string()) });
     }
-    if let Some(want) = base {
-        let now_text = d.text();
-        let now_hash = sha256_hex(&now_text);
-        if now_hash != want {
-            return Err(SettingsError::DocConflict { error: format!("{} changed on disk since you opened it", d.title), hash: now_hash, text: now_text });
-        }
+    let now_text = d.text();
+    let now_hash = sha256_hex(&now_text);
+    if now_hash != base {
+        return Err(SettingsError::DocConflict { error: format!("{} changed on disk since you opened it", d.title), hash: now_hash, text: now_text });
     }
     if d.builtin.is_none() {
         let used = used_by(&d.path);
@@ -2073,8 +2072,8 @@ mod tests {
         assert!(matches!(conflict, SettingsError::DocConflict { .. }));
 
         // Restoring the review.lua backup succeeds.
-        let backup = history::list(Some("review.lua")).unwrap()[0].id.clone();
-        restore_history_with_hub(&shared, &backup, None).unwrap();
+        let backup = history::list(Some("review.lua")).unwrap()[0].clone();
+        restore_history_with_hub(&shared, &backup.id, &backup.target_hash).unwrap();
         assert_eq!(read_lua("review.lua").unwrap()["hash"], json!(h1));
     }
 
@@ -2228,12 +2227,12 @@ mod tests {
         assert!(old_text.contains("\"fix_loops\": 3"), "{old_text}");
 
         // Restore with wrong base must 409.
-        let err = history::restore(&entries[0].id, Some("0000")).unwrap_err();
+        let err = history::restore(&entries[0].id, "0000").unwrap_err();
         assert!(matches!(err, SettingsError::DocConflict { .. }), "expected 409, got {err:?}");
 
         // Restore with current hash restores fix_loops = 3 and keeps fix_loops = 6 in history.
         let cur_hash = sha256_hex(&std::fs::read_to_string(path()).unwrap());
-        let restored = history::restore(&entries[0].id, Some(&cur_hash)).unwrap();
+        let restored = history::restore(&entries[0].id, &cur_hash).unwrap();
         assert_eq!(restored.file, "settings.json");
         assert_eq!(load_checked().unwrap()["build"]["fix_loops"], json!(3));
         assert_eq!(history::list(Some("settings.json")).unwrap().len(), 2);
@@ -2242,7 +2241,7 @@ mod tests {
         for bad in ["../settings.json", "/etc/passwd", "guides/../../settings.json", "a\\b", ""] {
             let err = history::read(bad).unwrap_err();
             assert!(matches!(err, SettingsError::Bad { .. }), "expected Bad for {bad:?}, got {err:?}");
-            let err = history::restore(bad, None).unwrap_err();
+            let err = history::restore(bad, "").unwrap_err();
             assert!(matches!(err, SettingsError::Bad { .. }), "expected Bad restore for {bad:?}, got {err:?}");
         }
     }
@@ -2437,10 +2436,10 @@ mod tests {
 
         let d1 = save_doc_with_hub(&shared, "guide/pr-style.md", "# Custom PR style\n", None).unwrap();
         let h1 = d1.hash();
-        let err = reset_doc_with_hub(&shared, "guide/pr-style.md", Some("wrong-hash")).unwrap_err();
+        let err = reset_doc_with_hub(&shared, "guide/pr-style.md", "wrong-hash").unwrap_err();
         assert!(matches!(err, SettingsError::DocConflict { ref hash, .. } if hash == &h1), "{err:?}");
         // Correct base resets cleanly.
-        reset_doc_with_hub(&shared, "guide/pr-style.md", Some(&h1)).unwrap();
+        reset_doc_with_hub(&shared, "guide/pr-style.md", &h1).unwrap();
         assert!(!doc("guide/pr-style.md").unwrap().overridden());
 
         // Create two settings saves so .history has a valid settings.json entry, then corrupt settings.json.
@@ -2452,9 +2451,24 @@ mod tests {
         let hist = history::list(Some("settings.json")).unwrap();
         assert!(!hist.is_empty());
         assert_eq!(hist[0].target_hash, sha256_bytes(raw_broken), "target_hash must hash raw bytes of broken settings.json");
-        let err = restore_history_with_hub(&shared, &hist[0].id, Some("stale-hash")).unwrap_err();
+        let err = restore_history_with_hub(&shared, &hist[0].id, "stale-hash").unwrap_err();
         assert!(matches!(err, SettingsError::DocConflict { .. }), "{err:?}");
-        restore_history_with_hub(&shared, &hist[0].id, Some(&hist[0].target_hash)).unwrap();
+
+        // Mid-validation drift during restore must 409 without overwriting the hand edit.
+        let p_mid = path();
+        let err = history::restore_with_hook(
+            &hist[0].id,
+            &hist[0].target_hash,
+            Some(&|| {
+                std::fs::write(&p_mid, "{\n  \"build\": { \"fix_loops\": 8 }\n}\n").unwrap();
+            }),
+        )
+        .unwrap_err();
+        assert!(matches!(err, SettingsError::DocConflict { .. }), "mid-validation drift during restore must 409: {err:?}");
+        assert_eq!(load_checked().unwrap()["build"]["fix_loops"], json!(8), "hand edit must survive restore drift");
+
+        let cur_hash = sha256_bytes(&std::fs::read(path()).unwrap());
+        restore_history_with_hub(&shared, &hist[0].id, &cur_hash).unwrap();
         assert_eq!(load_checked().unwrap()["build"]["fix_loops"], json!(3));
     }
 
