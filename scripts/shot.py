@@ -399,8 +399,8 @@ def world_manifest(base: str, out_dir: Path, only: str | None = None) -> list[di
   if (btn) { btn.click(); await new Promise(r => setTimeout(r, 350)); }
 })()"""
     settings_lua_js = """(async () => {
-  const btn = [...document.querySelectorAll('#set-lua button, button')].find(b => b.textContent.includes('Preview migration'));
-  if (btn) { btn.click(); await new Promise(r => setTimeout(r, 600)); }
+  const btn = [...document.querySelectorAll('#set-lua button, button')].find(b => b.textContent.includes('Preview move') || b.textContent.includes('Preview migration'));
+  if (btn) { btn.click(); await new Promise(r => setTimeout(r, 700)); }
 })()"""
     phone_customize_js = """(async () => {
   const more = [...document.querySelectorAll('.tabbar button')].find(b => b.textContent.includes('More'));

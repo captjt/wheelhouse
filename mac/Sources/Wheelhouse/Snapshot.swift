@@ -221,7 +221,11 @@ enum Snapshot {
     /// Scroll the docket to a section, once it's there.
     static func scroll(_ id: String) {
         Task {
-            try? await Task.sleep(for: .milliseconds(500))
+            try? await Task.sleep(for: .milliseconds(350))
+            if ["calls", "verify", "activity", "intent", "decisions", "artifacts"].contains(id) {
+                NotificationCenter.default.post(name: .snapshotTab, object: "docket")
+                try? await Task.sleep(for: .milliseconds(350))
+            }
             NotificationCenter.default.post(name: .snapshotScroll, object: id)
         }
     }
@@ -328,7 +332,10 @@ enum Snapshot {
                     try? await Task.sleep(for: .seconds(1.2))
                     if shot.target == .docketWindow { Windows.openDocket?("D-6") }
                     if shot.target == .changesWindow { Windows.openChanges?(snapChanges) }
-                    if shot.target == .menuBar { clickStatusItem() }
+                    if shot.target == .menuBar {
+                        settingsWindow?.close()
+                        clickStatusItem()
+                    }
                     if shot.target == .quick { QuickPanel.show(key: false) }
                     if let tab = shot.tab {
                         UserDefaults.standard.set(tab, forKey: "settingsTab")
@@ -378,6 +385,7 @@ enum Snapshot {
                     reset(nav)
                     try? await Task.sleep(for: .seconds(0.6))
                 }
+                settingsWindow?.close()
             }
             NSApp.terminate(nil)
         }
