@@ -81,6 +81,26 @@ enum K {
     }
 }
 
+/// Quiet amber stale badge ("Herdr lost" or "Rex lost") for a pane whose runtime is disconnected.
+struct StaleChip: View {
+    let live: Live?
+    var reason: String? = nil
+
+    var body: some View {
+        if let badge = live?.staleBadge {
+            Text(badge)
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(K.blocked)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 1.5)
+                .background(K.warningTint, in: Capsule())
+                .overlay(Capsule().strokeBorder(K.blocked.opacity(0.28)))
+                .fixedSize()
+                .help(reason ?? "\(badge): actions come back when it reconnects")
+        }
+    }
+}
+
 // ---- marks ----
 
 /// A docket's status, as Linear draws it.

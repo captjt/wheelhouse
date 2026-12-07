@@ -636,11 +636,9 @@ pub async fn deliver_loop(shared: Shared) {
                 None => rt.submit(&session, &block, &text).await,
             };
             let mut core = shared.lock();
-            // Tried this turn, whatever happened: a paste that went in but
-            // whose Enter failed isn't pasted again a second later.
-            last.insert(block.clone(), (root, Instant::now()));
             match ok {
                 Ok(()) => {
+                    last.insert(block.clone(), (root, Instant::now()));
                     tries.remove(&format!("m{}", m.id));
                     let _ = core.store.set_message_status(m.id, "delivered", None);
                     core.live_changed();
@@ -649,7 +647,10 @@ pub async fn deliver_loop(shared: Shared) {
                     let n = tries.entry(format!("m{}", m.id)).or_default();
                     *n += 1;
                     say!("deliver #{} (try {n}): {e:#}", m.id);
-                    // Pasted without its Enter: it's in the agent's box; never twice.
+                    // Pasted without its Enter, or maybe typed: never twice.
+                    if crate::runtime::pasted(&e) {
+                        last.insert(block.clone(), (root, Instant::now()));
+                    }
                     if *n >= MAX_TRIES || crate::runtime::pasted(&e) {
                         let _ = core.store.set_message_status(m.id, "failed", Some(&format!("couldn't type it into the pane: {e:#}")));
                         core.live_changed();
@@ -836,10 +837,10 @@ async fn deliver_prompts(shared: &Shared, last: &mut std::collections::HashMap<S
             None => rt.submit(&session, &block, &body).await,
         };
         let mut core = shared.lock();
-        last.insert(block.clone(), (root, Instant::now()));
         let key = format!("p{}", claimed[0]);
         match ok {
             Ok(()) => {
+                last.insert(block.clone(), (root, Instant::now()));
                 tries.remove(&key);
                 for id in &claimed {
                     let _ = core.store.move_prompt(*id, &docket, "sending", "sent");
@@ -855,7 +856,10 @@ async fn deliver_prompts(shared: &Shared, last: &mut std::collections::HashMap<S
                 let n = tries.entry(key).or_default();
                 *n += 1;
                 say!("{docket}: typing {} queued prompt(s) (try {n}): {e:#}", claimed.len());
-                // Pasted without its Enter: it's in the agent's box; never twice.
+                // Pasted without its Enter, or maybe typed: never twice.
+                if crate::runtime::pasted(&e) {
+                    last.insert(block.clone(), (root, Instant::now()));
+                }
                 let give_up = *n >= MAX_TRIES || crate::runtime::pasted(&e);
                 for id in &claimed {
                     let _ = core.store.move_prompt(*id, &docket, "sending", if give_up { "cancelled" } else { "queued" });

@@ -60,7 +60,7 @@ export function Palette({
     for (const it of asks) {
       const d = it.d;
       const l = it.live ?? d.live;
-      if (it.kind === "blocked" && l && quick(l)) {
+      if (it.kind === "blocked" && l && quick(l) && !l.stale) {
         const who = it.who ? ` (${it.who})` : "";
         out.push({ id: `ap-${it.key}`, group: "Needs you", label: `Approve ${d.id}${who}: ${l.msg ?? "the prompt"}`, keywords: `approve permission yes ${d.title}`, run: () => hub.answer(d, true, l) });
         out.push({ id: `dn-${it.key}`, group: "Needs you", label: `Deny ${d.id}${who}: ${l.msg ?? "the prompt"}`, keywords: `deny permission no ${d.title}`, run: () => hub.answer(d, false, l) });
@@ -72,12 +72,12 @@ export function Palette({
     }
     if (context) {
       const d = context;
-      if (d.live && onThisMac()) out.push({ id: "rex", group: d.id, label: `Show pane in ${paneRuntime(d)}`, icon: <IconTerminal size={15} />, hint: <Kbd>O</Kbd>, run: () => hub.openInRex(d.id) });
-      if (d.live && quick(d.live)) {
+      if (d.live && !d.live.stale && onThisMac()) out.push({ id: "rex", group: d.id, label: `Open in ${paneRuntime(d)}`, icon: <IconTerminal size={15} />, hint: <Kbd>O</Kbd>, run: () => hub.openInRex(d.id) });
+      if (d.live && !d.live.stale && quick(d.live)) {
         out.push({ id: "approve", group: d.id, label: `Approve: ${d.live.msg ?? "the prompt"}`, keywords: "permission yes allow", run: () => hub.answer(d, true) });
         out.push({ id: "deny", group: d.id, label: "Deny the prompt", keywords: "permission no reject", run: () => hub.answer(d, false) });
       }
-      if (d.live) out.push({ id: "peek", group: d.id, label: onThisMac() ? "Peek at pane" : "View pane", icon: <IconEye size={15} />, keywords: "screen terminal message send", run: () => pane.view(d.id) });
+      if (d.live && !d.live.stale) out.push({ id: "peek", group: d.id, label: onThisMac() ? "Peek at pane" : "View pane", icon: <IconEye size={15} />, keywords: "screen terminal message send", run: () => pane.view(d.id) });
       for (const s of STATUSES)
         if (s.key !== d.status)
           out.push({ id: `st-${s.key}`, group: d.id, label: `Move to ${s.label}`, icon: <StatusIcon status={s.key} />, keywords: "status", run: () => hub.setStatus(d.id, s.key) });
@@ -104,6 +104,7 @@ export function Palette({
       { id: "settings", group: "Go to", label: "Settings", icon: <IconSettings size={15} />, hint: <Kbd>⌘,</Kbd>, keywords: "preferences config options", run: () => go("/settings") },
       { id: "set-orders", group: "Settings", label: "Standing orders", icon: <IconSettings size={15} />, keywords: "settings pause resume post auto", run: () => go("/settings/orders") },
       { id: "set-gates", group: "Settings", label: "Gates: where a Build asks you", icon: <IconSettings size={15} />, keywords: "settings ask auto plan open push", run: () => go("/settings/gates") },
+      { id: "set-runtimes", group: "Settings", label: "Runtimes: Herdr, Rex", icon: <IconSettings size={15} />, keywords: "settings runtime herdr rex terminal", run: () => go("/settings/runtimes") },
       { id: "set-agents", group: "Settings", label: "Agents: builder, checker, reviewers", icon: <IconSettings size={15} />, keywords: "settings claude codex agy antigravity fix rounds", run: () => go("/settings/agents") },
       { id: "set-repos", group: "Settings", label: "Repos: notes, checks, review guide", icon: <IconSettings size={15} />, keywords: "settings rules notes checks base branch plan", run: () => go("/settings/repos") },
       { id: "set-guides", group: "Settings", label: "Guides & briefs", icon: <IconSettings size={15} />, keywords: "settings guide brief prompt style", run: () => go("/settings/guides") },

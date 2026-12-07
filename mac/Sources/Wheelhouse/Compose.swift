@@ -76,23 +76,33 @@ enum Compose {
     }
 
     /// Something the hub would refuse, said before you send it; `blocked`
-    /// when sending can't work.
-    static func warning(_ text: String, agents: [(pane: String, role: String?, app: String)]) -> (text: String, blocked: Bool)? {
+    /// when sending can't work. `stale` parallels `agents` with each stale agent's reason.
+    static func warning(_ text: String, agents: [(pane: String, role: String?, app: String)], stale: [String?] = []) -> (text: String, blocked: Bool)? {
         let t = text.drop(while: { $0.isWhitespace })
         guard let (sigil, word) = head(text), t.dropFirst().contains(where: { $0.isWhitespace }) else { return nil }
         let w = word.lowercased()
+        let reasonAt: (Int) -> String? = { i in i < stale.count ? stale[i] : nil }
         if sigil == "/", !w.isEmpty, w.allSatisfy({ $0.isASCII && $0.isLetter }), !commands.contains(where: { $0.word == w }) {
             return ("There's no /\(w): try /ask, /decide, /task, or /note to keep it as a note", true)
         }
-        if sigil == "@", kind(text) == .instruct, !["all", "agents", "everyone"].contains(w) {
+        if sigil == "@", kind(text) == .instruct {
+            if ["all", "agents", "everyone"].contains(w) {
+                if !agents.isEmpty, agents.indices.allSatisfy({ reasonAt($0) != nil }), let why = reasonAt(0) {
+                    return (why, true)
+                }
+                return nil
+            }
             if agents.isEmpty { return ("No agent is on this docket now: /note keeps it as a note", true) }
-            let known = agents.contains { a in
+            let matched = agents.enumerated().filter { _, a in
                 atName(pane: a.pane, role: a.role, app: a.app) == w
                     || (a.role ?? "").lowercased().split(separator: " ").contains { String($0) == w }
                     || atName(pane: "", role: nil, app: a.app) == w
                     || (a.app == "claude-code" && w == "claude-code")
             }
-            if !known { return ("No agent here is @\(w): /note keeps it as a note", false) }
+            if matched.isEmpty { return ("No agent here is @\(w): /note keeps it as a note", false) }
+            if matched.allSatisfy({ reasonAt($0.offset) != nil }), let why = reasonAt(matched[0].offset) {
+                return (why, true)
+            }
         }
         return nil
     }

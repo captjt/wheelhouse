@@ -437,6 +437,7 @@ pub fn import(core: &mut Core) -> Result<usize> {
     let state: Value = std::fs::read_to_string(dir.join("state.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
     if core.store.meta_get("review.paused")?.is_none() {
         core.store.meta_set("review.paused", if state["paused"] == json!(false) { "0" } else { "1" })?;
+        core.settings_changed(&["review.paused".into()]);
     }
     Ok(n)
 }

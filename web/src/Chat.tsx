@@ -1,10 +1,10 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { agentLabel, agentOfEntry, appName, entryBlock, get, liveAgents, paneRuntime, post, runtimeOf, runtimeTitle, type Docket, type DocketAgent, type EntryView, type Live } from "./api";
+import { agentLabel, agentOfEntry, appName, entryBlock, get, liveAgents, paneRuntime, post, runtimeOf, runtimeTitle, staleAnswerReason, staleReason, type Docket, type DocketAgent, type EntryView, type Live } from "./api";
 import { AppAvatar, IconDown, IconFile, IconSend, IconTerminal, LiveIcon, liveWord } from "./icons";
 import { agoLong, stamp, useClock, useHub } from "./live";
 import { MessageCard } from "./Messages";
 import { commentPlace } from "./diffview";
-import { AnswerButtons, usePane } from "./Pane";
+import { AnswerButtons, StaleChip, usePane } from "./Pane";
 import { QuestionPicker } from "./Picker";
 import { Prose, isPhone, useToast } from "./ui";
 
@@ -177,8 +177,11 @@ const elapsed = (since?: string | null) => {
 
 /** What an agent is doing now, at the end of the conversation: one line per live agent. */
 function NowLine({ d, a, several, onTerminal }: { d: Docket; a?: DocketAgent; several?: boolean; onTerminal: () => void }) {
+  const hub = useHub();
   const app = several && a ? `${appName(a.app)} (${agentLabel(a)})` : appName(a?.app ?? d.agent?.app);
   const l = a ? (a.live ?? null) : d.live;
+  const reason = staleReason(hub.state, l);
+  const answerWhy = staleAnswerReason(hub.state, l);
   const q = a ? `?block=${encodeURIComponent(a.block)}` : "";
   const [peek, setPeek] = useState(false);
   const [tail, setTail] = useState<string>("");
@@ -217,15 +220,19 @@ function NowLine({ d, a, several, onTerminal }: { d: Docket; a?: DocketAgent; se
         <div className="chat-now-row">
           <LiveIcon state="blocked" size={16} />
           <div className="chat-now-text">
-            <strong>
-              {app} is asking{l.kind ? ` (${l.kind})` : ""}
-            </strong>
+            <div className="callout-head-row">
+              <strong>
+                {app} is asking{l.kind ? ` (${l.kind})` : ""}
+              </strong>
+              <StaleChip live={l} />
+            </div>
             <QuestionPicker d={d} live={l} fallback={l.msg && <div className="chat-now-msg">{l.msg}</div>} />
+            {answerWhy && <div className="callout-stale-note">{answerWhy}</div>}
           </div>
         </div>
         <div className="chat-now-actions">
           <AnswerButtons d={d} live={l} />
-          <button className="btn" onClick={onTerminal}>
+          <button className="btn" disabled={!!reason} title={reason ?? "See the agent's terminal"} onClick={() => !reason && onTerminal()}>
             <IconTerminal size={14} /> Terminal
           </button>
         </div>
@@ -235,7 +242,8 @@ function NowLine({ d, a, several, onTerminal }: { d: Docket; a?: DocketAgent; se
     return (
       <div className="chat-now error">
         <LiveIcon state="error" size={16} /> {app} stopped with an error{l.msg ? `: ${l.msg}` : "."}
-        <button className="link" onClick={onTerminal}>
+        <StaleChip live={l} />
+        <button className="link" disabled={!!reason} title={reason ?? undefined} onClick={() => !reason && onTerminal()}>
           Look at the terminal
         </button>
       </div>
@@ -253,12 +261,13 @@ function NowLine({ d, a, several, onTerminal }: { d: Docket; a?: DocketAgent; se
             {app} is {l.state === "starting" ? "starting" : "working"}
             {l.since ? ` · ${elapsed(l.since)}` : ""}
           </span>
+          <StaleChip live={l} />
           <span className="spacer" />
-          <button className="link" onClick={() => setPeek((p) => !p)}>
+          <button className="link" disabled={!!reason} title={reason ?? undefined} onClick={() => !reason && setPeek((p) => !p)}>
             {peek ? "Hide" : "Peek"}
           </button>
         </div>
-        {peek && <pre className="chat-peek">{tail || "…"}</pre>}
+        {peek && !reason && <pre className="chat-peek">{tail || "…"}</pre>}
       </div>
     );
   return null;
@@ -297,7 +306,8 @@ export function ChatView({
   const asks = (hub.state?.messages ?? []).filter((m) => m.docket === d.id);
   const tl = target?.live ?? (live.length ? null : d.live);
   const state = tl?.state;
-  const canSend = !!tl && state !== "error";
+  const reason = staleReason(hub.state, tl);
+  const canSend = !!tl && state !== "error" && !reason;
   const willQueue = state === "working" || state === "starting" || state === "blocked";
 
   // What you sent shows at once, until the record has it.
@@ -319,7 +329,8 @@ export function ChatView({
 
   // While it works: Enter queues it for the turn's end; Send now (⌘⇧↩)
   // steers the running turn, for an agent that reads it at its next step.
-  const canSteer = willQueue && state !== "blocked" && !!tl?.steer;
+  const showSteer = willQueue && state !== "blocked" && !!tl?.steer;
+  const canSteer = showSteer && canSend;
   const send = (steer = false) => {
     const t = text.trim();
     if (!t || busy || !canSend || (steer && !canSteer)) return;
@@ -418,6 +429,7 @@ export function ChatView({
           <IconDown size={16} />
         </button>
       )}
+      {reason && <div className="chat-stale-bar">{reason}</div>}
       <div className="chat-compose">
         {several && (
           <select className="chat-to" value={target?.block} onChange={(e) => setTo(e.target.value)} aria-label="Send to" title="Which agent this goes to">
@@ -432,7 +444,7 @@ export function ChatView({
           ref={box}
           value={text}
           rows={1}
-          placeholder={!canSend ? (tl ? `${app} stopped with an error` : `${app} isn't running`) : willQueue ? `Queue a message for ${app}…` : `Message ${app}…`}
+          placeholder={!tl ? `${app} isn't running` : state === "error" ? `${app} stopped with an error` : willQueue ? `Queue a message for ${app}…` : `Message ${app}…`}
           disabled={!canSend}
           onChange={(e) => {
             setText(e.target.value);
@@ -452,12 +464,12 @@ export function ChatView({
             }
           }}
         />
-        {canSteer && (
-          <button className="chat-steer" disabled={!text.trim() || busy} onClick={() => send(true)} title={`Send now: ${app} reads it at its next step, without waiting for the turn to end (⌘⇧↩)`}>
+        {showSteer && (
+          <button className="chat-steer" disabled={!text.trim() || busy || !canSteer} onClick={() => send(true)} title={reason ?? `Send now: ${app} reads it at its next step, without waiting for the turn to end (⌘⇧↩)`}>
             Send now
           </button>
         )}
-        <button className="chat-send" disabled={!text.trim() || busy || !canSend} onClick={() => send()} aria-label={willQueue ? "Queue it" : "Send"} title={willQueue ? `Queue it: it goes in when ${app}'s turn ends (↩)` : `Send to ${app}`}>
+        <button className="chat-send" disabled={!text.trim() || busy || !canSend} onClick={() => send()} aria-label={willQueue ? "Queue it" : "Send"} title={reason ?? (willQueue ? `Queue it: it goes in when ${app}'s turn ends (↩)` : `Send to ${app}`)}>
           <IconSend size={18} />
         </button>
       </div>

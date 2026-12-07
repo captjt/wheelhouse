@@ -142,7 +142,7 @@ export function useKeys(map: Record<string, (e: KeyboardEvent) => void>, active 
 
 // ---- menus ----
 
-export type MenuItem = { key: string; label: ReactNode; icon?: ReactNode; hint?: string; checked?: boolean; onPick: () => void };
+export type MenuItem = { key: string; label: ReactNode; icon?: ReactNode; hint?: string; checked?: boolean; disabled?: boolean; title?: string; onPick: () => void };
 
 /** A menu: a popover under `anchor`, or on a phone, a sheet from the bottom. */
 export function Menu(p: { anchor: DOMRect; items: MenuItem[]; onClose: () => void; title?: string }) {
@@ -157,7 +157,10 @@ function MenuSheet({ items, onClose, title }: { items: MenuItem[]; onClose: () =
           <button
             key={it.key}
             className={`sheet-item${it.checked ? " on" : ""}`}
+            disabled={it.disabled}
+            title={it.title}
             onClick={() => {
+              if (it.disabled) return;
               it.onPick();
               close();
             }}
@@ -192,9 +195,11 @@ function MenuPopover({ anchor, items, onClose, title }: { anchor: DOMRect; items
       else if (e.key === "ArrowDown" || e.key === "j") setSel((s) => (s + 1) % items.length);
       else if (e.key === "ArrowUp" || e.key === "k") setSel((s) => (s - 1 + items.length) % items.length);
       else if (e.key === "Enter") {
+        if (items[sel]?.disabled) return;
         items[sel]?.onPick();
         onClose();
       } else if (/^[1-9]$/.test(e.key) && items[Number(e.key) - 1]) {
+        if (items[Number(e.key) - 1].disabled) return;
         items[Number(e.key) - 1].onPick();
         onClose();
       } else return;
@@ -216,8 +221,11 @@ function MenuPopover({ anchor, items, onClose, title }: { anchor: DOMRect; items
         <button
           key={it.key}
           className={`menu-item${i === sel ? " sel" : ""}`}
+          disabled={it.disabled}
+          title={it.title}
           onMouseEnter={() => setSel(i)}
           onClick={() => {
+            if (it.disabled) return;
             it.onPick();
             onClose();
           }}

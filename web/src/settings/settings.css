@@ -1,0 +1,375 @@
+/* Live settings notices, broken-config banner, disabled-when-broken controls,
+ * phone sticky header fix, and history restore modal (D-454 2.4).
+ * Separate from styles.css until 2.5's split. Uses Kumo tokens in Light and Dark. */
+
+/* Broken config banner at the top of Settings (settings.json, review.lua, build.lua). */
+.set-broken {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 11px 14px;
+  margin-bottom: 16px;
+  border-radius: 8px;
+  background: var(--danger-tint);
+  border: 1px solid color-mix(in oklch, var(--error) 32%, transparent);
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.set-broken-main {
+  min-width: 0;
+  flex: 1;
+}
+
+.set-broken-head {
+  font-weight: 600;
+  color: var(--error);
+}
+
+.set-broken-detail {
+  margin-top: 2px;
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--muted);
+  word-break: break-word;
+}
+
+.set-broken-action {
+  flex: none;
+  align-self: center;
+}
+
+/* Quiet neutral inline conflict notice ("Changed elsewhere to X" + equal secondary buttons). */
+.settings .set-row,
+.settings .set-value {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.set-conflict {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-width: 100%;
+  box-sizing: border-box;
+  margin-top: 6px;
+  padding: 7px 10px;
+  border-radius: 7px;
+  background: var(--recessed);
+  border: 1px solid var(--line-2);
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--text);
+}
+
+.set-conflict-body {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1 1 auto;
+  cursor: pointer;
+}
+
+.set-conflict-icon {
+  flex: none;
+  color: var(--muted);
+}
+
+.set-conflict-text {
+  color: var(--text);
+  font-weight: 450;
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.set-conflict-text.expanded {
+  white-space: normal;
+  word-break: break-word;
+}
+
+.set-conflict-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+/* Guide/brief editor quiet neutral changed-on-disk notice ("This file changed on disk."). */
+.doc-changed {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 16px;
+  background: var(--recessed);
+  border-bottom: 1px solid var(--line-2);
+  font-size: 12.5px;
+  color: var(--text);
+}
+
+.doc-changed-body {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.doc-changed-text {
+  color: var(--text);
+  font-weight: 450;
+  min-width: 0;
+}
+
+.doc-changed-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+/* Disabled controls while a config file is broken (matches Phase 1 neutral grey). */
+.settings .set-seg.is-disabled {
+  background: var(--recessed);
+  border-color: var(--line);
+}
+
+.settings .set-seg button:disabled {
+  opacity: 1;
+  color: var(--faint);
+  background: transparent;
+  cursor: default;
+}
+
+.settings .set-seg button.on:disabled {
+  background: var(--sel);
+  color: var(--muted);
+  box-shadow: 0 0 0 1px var(--line);
+}
+
+.settings .set-chip:disabled {
+  opacity: 1;
+  background: var(--recessed);
+  color: var(--faint);
+  border-color: var(--line);
+  cursor: default;
+}
+
+.settings .set-chip.on:disabled {
+  background: var(--sel);
+  color: var(--muted);
+  border-color: var(--line-2);
+}
+
+.settings .set-stepper.is-disabled {
+  background: var(--recessed);
+  border-color: var(--line);
+  color: var(--faint);
+}
+
+.settings .set-stepper button:disabled {
+  opacity: 1;
+  background: var(--sel);
+  color: var(--faint);
+  cursor: default;
+}
+
+.settings .set-stepper.is-disabled .set-step-n {
+  color: var(--muted);
+}
+
+.settings .set-input:disabled,
+.settings .set-textarea:disabled,
+.settings .set-select:disabled {
+  opacity: 1;
+  background: var(--sel);
+  color: var(--faint);
+  border-color: var(--line);
+  cursor: default;
+}
+
+.settings .btn:disabled {
+  opacity: 1;
+  background: var(--sel);
+  color: var(--faint);
+  box-shadow: 0 0 0 1px var(--line);
+  cursor: default;
+}
+
+.settings .btn-ghost:disabled {
+  background: var(--sel);
+  color: var(--faint);
+  box-shadow: 0 0 0 1px var(--line);
+}
+
+.settings .set-link:disabled {
+  opacity: 1;
+  color: var(--faint);
+  cursor: default;
+}
+
+/* Reason line once under each affected section heading on phone; desktop uses per-control tooltips. */
+.set-lock-note {
+  display: none;
+  margin: -4px 0 12px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+/* Phone sticky "Settings" header: opaque background + hairline border so content never bleeds through. */
+.phone .view.settings > .view-head {
+  background: var(--main);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+.phone .view.settings.m-scrolled > .view-head {
+  background: var(--main);
+  border-bottom: 1px solid var(--line);
+}
+
+/* Backup history modal ("Open history" from the broken banner). */
+.hist-modal {
+  width: min(760px, 94vw);
+  max-height: 82vh;
+  display: flex;
+  flex-direction: column;
+}
+
+.hist-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--line);
+}
+
+.hist-title {
+  font-weight: 600;
+  font-size: 14px;
+}
+
+.hist-body {
+  display: grid;
+  grid-template-columns: 240px minmax(0, 1fr);
+  min-height: 280px;
+  max-height: 60vh;
+  overflow: hidden;
+}
+
+.hist-list {
+  border-right: 1px solid var(--line);
+  overflow-y: auto;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.hist-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 6px;
+  text-align: left;
+  color: var(--text);
+  font-size: 12px;
+}
+
+.hist-item:hover {
+  background: var(--hover);
+}
+
+.hist-item.on {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.hist-item-meta {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.hist-preview {
+  margin: 0;
+  padding: 12px 14px;
+  overflow: auto;
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text);
+  background: var(--recessed);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.hist-empty {
+  padding: 28px 18px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.hist-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 18px;
+  border-top: 1px solid var(--line);
+}
+
+@media (max-width: 780px) {
+  .set-broken {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .set-broken-action {
+    align-self: flex-start;
+  }
+
+  .set-conflict {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .set-conflict-acts {
+    width: 100%;
+    justify-content: flex-start;
+  }
+
+  .doc-changed {
+    flex-direction: column;
+    align-items: stretch;
+    padding: 9px 12px;
+  }
+
+  .doc-changed-acts {
+    width: 100%;
+    justify-content: flex-start;
+  }
+
+  .set-lock-note {
+    display: block;
+  }
+
+  .hist-body {
+    grid-template-columns: 1fr;
+    max-height: 55vh;
+  }
+
+  .hist-list {
+    border-right: none;
+    border-bottom: 1px solid var(--line);
+    max-height: 160px;
+  }
+}

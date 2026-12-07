@@ -43,6 +43,11 @@ pub fn rex_bin() -> PathBuf {
     crate::paths::home().join(APP_REX)
 }
 
+/// Whether the Rex CLI is on this Mac.
+pub fn installed() -> bool {
+    rex_bin().is_file()
+}
+
 /// A Rex server: the local one, or a host from `rex hosts` (`server`, its
 /// label, given to `rex -S`). A call about a session or pane on a host goes
 /// to that host's server, whichever `Rex` makes it: the followers keep
@@ -85,6 +90,19 @@ pub fn remember(id: &str, host: Option<&str>) {
     }
 }
 
+/// Whether a failed `rex api call block.event` definitely did not paste into
+/// the pane (server unreachable or target missing before pasting).
+fn rex_refused_before_paste(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("connection refused")
+        || lower.contains("not running")
+        || lower.contains("no such file")
+        || lower.contains("no such session")
+        || lower.contains("session not found")
+        || lower.contains("block not found")
+        || lower.contains("simulated rex server down")
+}
+
 impl Rex {
     pub fn on(server: Option<&str>) -> Self {
         Rex { server: server.map(str::to_string) }
@@ -100,8 +118,14 @@ impl Rex {
 
     fn command(&self, args: &[&str]) -> Command {
         let mut c = Command::new(rex_bin());
-        // Never let a pane's own location leak into the hub's calls.
-        c.env_remove("REX_SESSION").env_remove("REX_BLOCK").env_remove("REX_CLIENT").env_remove("REX_SERVER");
+        // Never let a pane's own location (from either runtime) leak into the hub's calls.
+        c.env_remove("REX_SESSION")
+            .env_remove("REX_BLOCK")
+            .env_remove("REX_CLIENT")
+            .env_remove("REX_SERVER")
+            .env_remove("HC_TERMINAL_ID")
+            .env_remove("HC_SCOPE")
+            .env_remove("HC_TERMINAL_SOCKET");
         c.arg("--autostart=false");
         if let Some(h) = self.server_for(args) {
             c.args(["-S", &h]);
@@ -128,8 +152,8 @@ impl Rex {
             .await
             .map_err(|_| anyhow::anyhow!("rex {} took over 30s", args.first().unwrap_or(&"")))??;
         if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            bail!("rex {}: {}", args.join(" "), err.trim());
+            let err = super::redact_secrets(String::from_utf8_lossy(&out.stderr).trim());
+            bail!("rex {}: {}", args.join(" "), err);
         }
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
@@ -177,11 +201,47 @@ impl Rex {
     }
 
     /// Paste text into a terminal, the way a person pastes: bracketed, so
-    /// newlines don't submit early.
+    /// newlines don't submit early. Any timeout, decode failure, or unknown
+    /// exit after the request was sent is classified as `MaybeTyped` so
+    /// delivery never pastes the text twice.
     pub async fn paste(&self, session: &str, block: &str, text: &str) -> Result<()> {
+        self.paste_with_timeout(session, block, text, std::time::Duration::from_secs(30)).await
+    }
+
+    async fn paste_with_timeout(&self, session: &str, block: &str, text: &str, wait: std::time::Duration) -> Result<()> {
         let text = super::plain(text);
         let params = serde_json::json!({ "block_id": block, "event": { "type": "paste", "payload": { "text": text } } });
-        self.api(Some(session), "block.event", &params).await.map(|_| ())
+        let args = ["api", "call", "-s", session, "block.event", "-"];
+        let mut c = self.command(&args);
+        c.args(args).stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::piped()).kill_on_drop(true);
+        let mut child = c.spawn().with_context(|| format!("running {}", rex_bin().display()))?;
+        {
+            let mut si = child.stdin.take().expect("piped stdin");
+            si.write_all(params.to_string().as_bytes()).await.with_context(|| "sending paste request to rex")?;
+        }
+        // Request has been sent to Rex: from here on, timeouts or bad replies
+        // may mean Rex already pasted the text, so classify as `MaybeTyped`.
+        let out = match tokio::time::timeout(wait, child.wait_with_output()).await {
+            Ok(Ok(out)) => out,
+            Ok(Err(e)) => return Err(super::MaybeTyped(format!("rex paste wait failed: {e}")).into()),
+            Err(_) => return Err(super::MaybeTyped(format!("rex api call took over {}s", wait.as_secs())).into()),
+        };
+        if !out.status.success() {
+            let err = super::redact_secrets(String::from_utf8_lossy(&out.stderr).trim());
+            if rex_refused_before_paste(&err) {
+                bail!("rex api call block.event: {err}");
+            }
+            let detail = if err.is_empty() { format!("exit {}", out.status) } else { err };
+            return Err(super::MaybeTyped(detail).into());
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let trimmed = stdout.trim();
+        if !trimmed.is_empty()
+            && let Err(e) = serde_json::from_str::<Value>(trimmed)
+        {
+            return Err(super::MaybeTyped(format!("rex api call: bad JSON reply ({e})")).into());
+        }
+        Ok(())
     }
 
     /// Start `argv` in a new tab of a session, named `label`, in `cwd`,
@@ -269,7 +329,7 @@ impl Rex {
     /// Start `rex events --all --json`. Read lines from its stdout.
     pub fn events(&self) -> Result<Child> {
         let mut c = self.command(&[]);
-        c.args(["events", "--all", "--json"]).stdout(Stdio::piped()).stderr(Stdio::null());
+        c.args(["events", "--all", "--json"]).stdout(Stdio::piped()).stderr(Stdio::piped());
         c.spawn().with_context(|| format!("running {}", rex_bin().display()))
     }
 
@@ -397,19 +457,38 @@ pub async fn follow(shared: Shared) {
 }
 
 /// Follow one Rex server, the local one (`None`) or a host's, for as long
-/// as the hub runs (or, for a host, until its follower is stopped).
+/// as the hub runs (or, for a host, until its follower is stopped). When
+/// local Rex isn't installed, clear its part of the mirror and check again
+/// every minute, quietly.
 async fn follow_server(shared: Shared, server: Option<String>) {
     let rex = Rex::on(server.as_deref());
     let name = server.as_deref().map_or("Rex".to_string(), |h| format!("Rex on {h}"));
     let mut backoff = Duration::from_secs(1);
+    let mut said_missing = false;
     loop {
+        if server.is_none() && !installed() {
+            {
+                let mut core = shared.lock();
+                if core.mirror.link(Kind::Rex).connected || !said_missing {
+                    let changed = core.mirror.replace_on(Kind::Rex, None, Mirror::default());
+                    core.mirror.set_link(Kind::Rex, false, None, false);
+                    agents::reconcile(&mut core, changed);
+                    core.live_changed();
+                }
+            }
+            said_missing = true;
+            sleep(Duration::from_secs(60)).await;
+            continue;
+        }
+        said_missing = false;
         let started = std::time::Instant::now();
         let err = follow_once(&shared, &rex).await.err().map(|e| format!("{e:#}"));
+        let plain = super::plain_link_error(Kind::Rex, err.as_deref());
         {
             let mut core = shared.lock();
             match &server {
-                None => core.mirror.set_link(Kind::Rex, false, err.clone(), rex_bin().is_file()),
-                Some(h) => core.mirror.set_host_link(h, false, err.clone()),
+                None => core.mirror.set_link(Kind::Rex, false, Some(plain), installed()),
+                Some(h) => core.mirror.set_host_link(h, false, Some(plain)),
             }
             core.live_changed();
         }
@@ -434,12 +513,28 @@ fn mine(block: &str, server: Option<&str>) -> bool {
 
 async fn follow_once(shared: &Shared, rex: &Rex) -> Result<()> {
     let server = rex.server.as_deref();
+    let label = server.map_or_else(|| "Rex".to_string(), |h| format!("Rex on {h}"));
     // Start the stream before the snapshot, so nothing falls between them.
     let mut child = rex.events()?;
     let stdout = child.stdout.take().context("events stdout")?;
+    let (stderr_task, stderr_last) = match child.stderr.take() {
+        Some(err) => {
+            let (t, l) = super::drain_stderr(label, err);
+            (Some(t), Some(l))
+        }
+        None => (None, None),
+    };
     let mut lines = BufReader::new(stdout).lines();
 
-    let snap = snapshot(rex, None).await?;
+    let snap = match snapshot(rex, None).await {
+        Ok(s) => s,
+        Err(e) => {
+            if let Some(task) = stderr_task {
+                task.abort();
+            }
+            return Err(e);
+        }
+    };
     {
         let mut core = shared.lock();
         let mut m = Mirror::default();
@@ -466,10 +561,14 @@ async fn follow_once(shared: &Shared, rex: &Rex) -> Result<()> {
     let mut pending: BTreeSet<String> = BTreeSet::new();
     let mut pending_all = false;
     let mut deadline: Option<Instant> = None;
-    loop {
+    let res: Result<()> = loop {
         tokio::select! {
             line = lines.next_line() => {
-                let Some(line) = line? else { bail!("event stream ended") };
+                let line = match line {
+                    Ok(Some(l)) => l,
+                    Ok(None) => break Err(anyhow::anyhow!("event stream ended")),
+                    Err(e) => break Err(e.into()),
+                };
                 let Ok(ev) = serde_json::from_str::<Value>(&line) else { continue };
                 let mut core = shared.lock();
                 let changes = apply_event_on(&mut core.mirror, &ev, server);
@@ -491,6 +590,14 @@ async fn follow_once(shared: &Shared, rex: &Rex) -> Result<()> {
                 }
             }
         }
+    };
+    if let Some(task) = stderr_task {
+        let _ = tokio::time::timeout(Duration::from_millis(50), task).await;
+    }
+    let tail = stderr_last.and_then(|l| l.lock().unwrap_or_else(|e| e.into_inner()).clone());
+    match (res, tail) {
+        (Err(e), Some(t)) if e.to_string() == "event stream ended" => bail!("event stream ended: {t}"),
+        (r, _) => r,
     }
 }
 
@@ -878,5 +985,77 @@ mod tests {
         assert_eq!(l.dirs, vec![("git".to_string(), false)]);
         assert!(l.more && l.abs == "/home/jt");
         assert!(listing_of(&json!({ "status": "ok", "entries": [] })).is_err(), "no folder named: never /");
+    }
+
+    #[tokio::test]
+    async fn paste_classifies_dropped_reply_as_maybe_typed() {
+        let _lock = crate::settings::ENV_LOCK.lock().await;
+        let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-rex-paste-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let world = dir.0.join("world.json");
+        std::fs::write(&world, r#"{"drop_paste_reply":true,"pasted":[],"sessions":[]}"#).unwrap();
+
+        let prev_rex = std::env::var_os("WH_REX");
+        let prev_world = std::env::var_os("WH_WORLD");
+        let fake_rex = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/fake-rex");
+        unsafe {
+            std::env::set_var("WH_REX", &fake_rex);
+            std::env::set_var("WH_WORLD", &world);
+        }
+        let res = Rex::default().paste("session:s1", "block:b1", "Only paste once").await;
+        unsafe {
+            match prev_rex {
+                Some(v) => std::env::set_var("WH_REX", v),
+                None => std::env::remove_var("WH_REX"),
+            }
+            match prev_world {
+                Some(v) => std::env::set_var("WH_WORLD", v),
+                None => std::env::remove_var("WH_WORLD"),
+            }
+        }
+        let err = res.expect_err("dropped reply must fail");
+        assert!(crate::runtime::pasted(&err), "must classify bad JSON as MaybeTyped, got: {err:#}");
+        assert!(err.to_string().contains("check the pane before sending again"), "{err}");
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&world).unwrap()).unwrap();
+        assert_eq!(saved["pasted"].as_array().map(|a| a.len()), Some(1));
+
+        // 2. Nonzero exit after paste (unknown server failure) -> MaybeTyped.
+        let fail_bin = dir.0.join("rex-exit1");
+        std::fs::write(&fail_bin, "#!/bin/sh\ncat >/dev/null\necho 'internal server error after paste' >&2\nexit 1\n").unwrap();
+        // 3. Pre-paste refusal (connection refused) -> NOT MaybeTyped (safe to retry).
+        let refused_bin = dir.0.join("rex-refused");
+        std::fs::write(&refused_bin, "#!/bin/sh\ncat >/dev/null\necho 'dial unix: connection refused' >&2\nexit 1\n").unwrap();
+        // 4. Timeout after paste -> MaybeTyped (tested with a short 150 ms timeout).
+        let hang_bin = dir.0.join("rex-hang");
+        std::fs::write(&hang_bin, "#!/bin/sh\ncat >/dev/null\nsleep 5\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for p in [&fail_bin, &refused_bin, &hang_bin] {
+                std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+
+        let prev_rex2 = std::env::var_os("WH_REX");
+        unsafe { std::env::set_var("WH_REX", &fail_bin) };
+        let res_exit = Rex::default().paste("session:s1", "block:b1", "Only paste once").await;
+        unsafe { std::env::set_var("WH_REX", &refused_bin) };
+        let res_refused = Rex::default().paste("session:s1", "block:b1", "Only paste once").await;
+        unsafe { std::env::set_var("WH_REX", &hang_bin) };
+        let res_timeout = Rex::default().paste_with_timeout("session:s1", "block:b1", "Only paste once", std::time::Duration::from_millis(150)).await;
+        unsafe {
+            match prev_rex2 {
+                Some(v) => std::env::set_var("WH_REX", v),
+                None => std::env::remove_var("WH_REX"),
+            }
+        }
+
+        let err_exit = res_exit.expect_err("nonzero exit after paste must fail");
+        assert!(crate::runtime::pasted(&err_exit), "nonzero exit after paste must be MaybeTyped, got: {err_exit:#}");
+        let err_refused = res_refused.expect_err("connection refused must fail");
+        assert!(!crate::runtime::pasted(&err_refused), "pre-paste connection refused must NOT be MaybeTyped, got: {err_refused:#}");
+        let err_timeout = res_timeout.expect_err("timeout after paste must fail");
+        assert!(crate::runtime::pasted(&err_timeout), "timeout after paste must be MaybeTyped, got: {err_timeout:#}");
     }
 }

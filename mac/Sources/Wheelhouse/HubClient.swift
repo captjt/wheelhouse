@@ -5,6 +5,8 @@ struct HubError: LocalizedError {
     let message: String
     /// The HTTP status it came with (409: refused as things stand).
     var status = 0
+    /// Parsed JSON body when the hub returned structured error fields (409 conflicts, hash/text, 422 line/column).
+    var body: JSON = .null
     var errorDescription: String? { message }
 }
 
@@ -70,6 +72,10 @@ final class HubClient: @unchecked Sendable {
         try JSON.parse(try await data(path, slow: slow))
     }
 
+    func text(_ path: String) async throws -> String {
+        String(decoding: try await data(path), as: UTF8.self)
+    }
+
     /// What a read polled as things change found: the same as before (the
     /// hub answered 304 to the last answer's ETag), or an answer.
     enum Fetched: Sendable {
@@ -105,8 +111,9 @@ final class HubClient: @unchecked Sendable {
 
     private func check(_ res: URLResponse, _ data: Data) throws {
         guard let h = res as? HTTPURLResponse, !(200 ..< 300).contains(h.statusCode) else { return }
-        let msg = (try? JSON.parse(data))?["error"].text ?? String(decoding: data, as: UTF8.self)
-        throw HubError(message: msg.isEmpty ? "The hub answered \(h.statusCode)" : msg, status: h.statusCode)
+        let parsed = (try? JSON.parse(data)) ?? .null
+        let msg = parsed["error"].text ?? String(decoding: data, as: UTF8.self)
+        throw HubError(message: msg.isEmpty ? "The hub answered \(h.statusCode)" : msg, status: h.statusCode, body: parsed)
     }
 
     /// What changes, as it happens: the hub's server-sent events, one JSON

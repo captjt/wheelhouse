@@ -61,7 +61,8 @@ export HOME="$t/home" USER=you WH_STATE="$t/state" WH_SOCKET="$sock" WH_HTTP="12
   WH_REX="$here/fake-rex" WH_WORLD="$t/rex.json" \
   WH_HC="$here/fake-hc" WH_HC_WORLD="$t/hc.json" WH_HERDR_APP="$here/fake-herdr-app" \
   WH_REVIEW_CONFIG="$t/none.lua" WH_BUILD_CONFIG="$t/none.lua" WH_BUILD_DATA="$t/build" WH_REVIEW_DATA="$t/review"
-unset CLAUDE_CONFIG_DIR CODEX_HOME REX_SESSION REX_BLOCK REX_CLIENT HC_TERMINAL_ID HC_SCOPE HC_TERMINAL_SOCKET WH_SETTINGS WH_RUNTIME
+unset CLAUDE_CONFIG_DIR CODEX_HOME REX_SESSION REX_BLOCK REX_CLIENT HC_TERMINAL_ID HC_SCOPE HC_TERMINAL_SOCKET WH_SETTINGS
+export WH_RUNTIME=rex
 
 api() { curl -fsS -H 'x-wheelhouse: 1' -H 'content-type: application/json' "$@"; }
 start_hub() {

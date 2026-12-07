@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { agentLabel, appName, liveAgents, quick, type Attention, type Docket, type Live, type Msg, type ReviewPr } from "./api";
+import { agentLabel, appName, liveAgents, quick, staleAnswerReason, type Attention, type Docket, type Live, type Msg, type ReviewPr } from "./api";
 import { AttentionIcon } from "./Verify";
 import { attentionShown } from "./evidence";
 import { ReviewActions, draftLine, waitsWhy } from "./Reviews";
@@ -11,7 +11,7 @@ import { InlineMd, useKeys, useMenu, usePhone } from "./ui";
 import { rowMenu, swipeEnd } from "./views";
 import { LargeTitle, SwipeRow, type SwipeAction } from "./mobile";
 import { IconCheck, IconX } from "./icons";
-import { AnswerButtons, usePane } from "./Pane";
+import { AnswerButtons, StaleChip, usePane } from "./Pane";
 
 /** `live`: the agent an item is about, on a docket that may have several; `who` names it beside the others. */
 type Item = { d: Docket; kind: "blocked" | "error" | "done" | "message" | "review"; line: string; at?: string | null; m?: Msg; p?: ReviewPr; key: string; live?: Live | null; who?: string };
@@ -106,8 +106,9 @@ export function InboxView() {
       return { leading: [], trailing: [{ key: "file", label: "File", icon: <IconCheck size={18} />, tone: "done", run: () => void hub.fileMessage(id) }], full: true };
     }
     if (it.kind === "review") return { leading: [], trailing: [], full: false };
+    const live = it.live ?? it.d.live;
     const leading: SwipeAction[] =
-      it.kind === "blocked" && quick(it.live ?? it.d.live)
+      it.kind === "blocked" && quick(live) && !live?.stale
         ? [
             { key: "approve", label: "Approve", icon: <IconCheck size={18} />, tone: "approve", run: () => void hub.answer(it.d, true, it.live) },
             { key: "deny", label: "Deny", icon: <IconX size={18} />, tone: "deny", run: () => void hub.answer(it.d, false, it.live) },
@@ -135,11 +136,20 @@ export function InboxView() {
     k: () => move(-1),
     ArrowUp: () => move(-1),
     Enter: () => currentId && go(`/d/${currentId}`),
-    o: () => currentId && pane.act(currentId, current?.live?.block),
+    o: () => {
+      const l = current?.live ?? current?.d.live;
+      if (currentId && !l?.stale) pane.act(currentId, current?.live?.block);
+    },
     e: () => currentId && hub.setStatus(currentId, "done"),
     // A prompt: approve or deny it. A message with options: 1 to 6 picks one.
-    a: () => current && current.kind !== "message" && (current.live ?? current.d.live)?.answerable && void hub.answer(current.d, true, current.live),
-    d: () => current && current.kind !== "message" && (current.live ?? current.d.live)?.answerable && void hub.answer(current.d, false, current.live),
+    a: () => {
+      const l = current?.live ?? current?.d.live;
+      if (current && current.kind !== "message" && l?.answerable && !l.stale) void hub.answer(current.d, true, current.live);
+    },
+    d: () => {
+      const l = current?.live ?? current?.d.live;
+      if (current && current.kind !== "message" && l?.answerable && !l.stale) void hub.answer(current.d, false, current.live);
+    },
     ...Object.fromEntries(
       [1, 2, 3, 4, 5, 6].map((n) => [String(n), () => current?.m && current.m.options[n - 1] !== undefined && void hub.replyTo(current.m.id, "", current.m.options[n - 1])]),
     ),
@@ -203,6 +213,7 @@ export function InboxView() {
                     <span className="inbox-title">
                       <TitleText d={it.d} />
                     </span>
+                    <StaleChip live={it.live ?? it.d.live} />
                     <span className="inbox-age">{ago(it.at)}</span>
                   </span>
                   <span className="inbox-line">
@@ -222,9 +233,14 @@ export function InboxView() {
                     </span>
                   )}
                   {it.kind !== "message" && quick(it.live ?? it.d.live) && (
-                    <span className="inbox-actions">
-                      <AnswerButtons d={it.d} live={it.live} small />
-                    </span>
+                    <>
+                      <span className="inbox-actions">
+                        <AnswerButtons d={it.d} live={it.live} small />
+                      </span>
+                      {phone && staleAnswerReason(hub.state, it.live ?? it.d.live) && (
+                        <span className="inbox-stale-note">{staleAnswerReason(hub.state, it.live ?? it.d.live)}</span>
+                      )}
+                    </>
                   )}
                 </span>
               </a>

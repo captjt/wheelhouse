@@ -1,11 +1,11 @@
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { appName, followedRuntimes, groupAgents, liveAgents, quick, paneRuntime, runtimeOf, runtimeTitle, type Docket, type HubAgent } from "./api";
+import { appName, followedRuntimes, groupAgents, liveAgents, quick, paneRuntime, runtimeOf, runtimeTitle, staleReason, type Docket, type HubAgent } from "./api";
 import { AppAvatar, IconBoard, IconChevronDown, IconEye, SessionChip, SessionIcon, TitleText, shortPath, IconCopy, IconDisplay, IconList, IconTerminal, LiveIcon, StatusIcon, liveWord } from "./icons";
 import { ago, go, lastList, store, useClock, useHub } from "./live";
 import { useKeys, useMenu, usePhone, type MenuItem } from "./ui";
 import { LargeTitle, SwipeRow, type SwipeAction } from "./mobile";
 import { IconAgents, IconCheck, IconPause, IconPlay, IconX } from "./icons";
-import { onThisMac, usePane } from "./Pane";
+import { StaleChip, onThisMac, usePane } from "./Pane";
 
 export const STATUSES: { key: Docket["status"]; label: string }[] = [
   { key: "todo", label: "To do" },
@@ -30,11 +30,12 @@ export function rowMenu(d: Docket, hub: ReturnType<typeof useHub>, pane: ReturnT
     { key: "open", label: "Open", hint: "↩", onPick: () => go(`/d/${d.id}`) },
   ];
   if (d.live) {
-    if (onThisMac()) items.push({ key: "rex", label: `Show pane in ${paneRuntime(d)}`, icon: <IconTerminal size={14} />, hint: "O", onPick: () => hub.openInRex(d.id) });
-    items.push({ key: "peek", label: onThisMac() ? "Peek at pane" : "View pane", icon: <IconEye size={14} />, hint: onThisMac() ? undefined : "O", onPick: () => pane.view(d.id) });
+    const reason = staleReason(hub.state, d.live);
+    if (onThisMac()) items.push({ key: "rex", label: `Open in ${paneRuntime(d)}`, icon: <IconTerminal size={14} />, hint: "O", disabled: !!reason, title: reason ?? undefined, onPick: () => hub.openInRex(d.id) });
+    items.push({ key: "peek", label: onThisMac() ? "Peek at pane" : "View pane", icon: <IconEye size={14} />, hint: onThisMac() ? undefined : "O", disabled: !!reason, title: reason ?? undefined, onPick: () => pane.view(d.id) });
     if (quick(d.live)) {
-      items.push({ key: "approve", label: <>Approve <span className="menu-sub">{d.live.msg}</span></>, onPick: () => hub.answer(d, true) });
-      items.push({ key: "deny", label: "Deny", onPick: () => hub.answer(d, false) });
+      items.push({ key: "approve", label: <>Approve <span className="menu-sub">{d.live.msg}</span></>, disabled: !!reason, title: reason ?? undefined, onPick: () => hub.answer(d, true) });
+      items.push({ key: "deny", label: "Deny", disabled: !!reason, title: reason ?? undefined, onPick: () => hub.answer(d, false) });
     }
   }
   items.push(
@@ -159,7 +160,7 @@ export function DocketListView({
     k: () => move(-1),
     ArrowUp: () => move(-1),
     Enter: () => current && go(`/d/${current.id}`),
-    o: () => current?.live && pane.act(current.id),
+    o: () => current?.live && !current.live.stale && pane.act(current.id),
     s: () => {
       if (!current) return;
       const el = document.querySelector<HTMLElement>(`[data-id="${current.id}"] .row-status`);
@@ -344,6 +345,7 @@ function RowLine({
       {d.live?.state === "blocked" && d.live.msg && <span className="row-note">{d.live.msg}</span>}
       <span className="spacer" />
       <span className="row-end">
+        <StaleChip live={d.live} />
         {d.turns > 0 && (
           <span className="chip-mini" title={`${d.prompts} prompts, ${d.turns} turns`}>
             {d.turns} turn{d.turns === 1 ? "" : "s"}
@@ -378,6 +380,7 @@ const Card = memo(function Card({ d, onMenu }: { d: Docket; onMenu: (e: React.Mo
             {liveWord(d.live.state)}
           </span>
         )}
+        <StaleChip live={d.live} />
         <span className="spacer" />
         {d.agent?.rex_session && <SessionChip name={d.agent.rex_session} />}
       </div>
@@ -394,7 +397,7 @@ type AgentLine = HubAgent;
 /** An agent on a phone: what it's on and how it's doing on the first line,
  * where it runs on the second, and what it's asking you, whole, when it
  * needs you. The desktop's columns don't fit a phone's width. */
-function AgentPhoneRow({ a, d, by, runtimes, onPane }: { a: AgentLine; d?: Docket; by: "session" | "docket"; runtimes: number; onPane: () => void }) {
+function AgentPhoneRow({ a, d, by, runtimes, reason, onPane }: { a: AgentLine; d?: Docket; by: "session" | "docket"; runtimes: number; reason: string | null; onPane: () => void }) {
   const runtime = runtimeTitle(a.runtime ?? runtimeOf(a.block));
   const app = appName(a.app);
   const title = by === "docket" ? a.role || app : d ? <TitleText d={d} /> : `${app}, on no docket`;
@@ -422,6 +425,7 @@ function AgentPhoneRow({ a, d, by, runtimes, onPane }: { a: AgentLine; d?: Docke
         {by === "session" ? <span className="row-id">{a.docket || "—"}</span> : null}
         <AppAvatar app={a.app} size={14} />
         {by === "session" ? <span>{app}</span> : null}
+        <StaleChip live={a} />
         {where.map((w, i) => (
           <span key={i} className="ap-where">
             {w}
@@ -431,10 +435,12 @@ function AgentPhoneRow({ a, d, by, runtimes, onPane }: { a: AgentLine; d?: Docke
       {a.docket ? (
         <button
           className="icon-btn ap-pane"
-          aria-label={onThisMac() ? `Show pane in ${runtime}` : "View pane"}
+          disabled={!!reason}
+          title={reason ?? (onThisMac() ? `Open in ${runtime}` : "View pane")}
+          aria-label={onThisMac() ? `Open in ${runtime}` : "View pane"}
           onClick={(e) => {
             e.preventDefault();
-            onPane();
+            if (!reason) onPane();
           }}
         >
           {onThisMac() ? <IconTerminal size={16} /> : <IconEye size={16} />}
@@ -517,7 +523,8 @@ export function AgentsView() {
                 </div>
                 {list.map((a) => {
                   const d = a.docket ? hub.byId.get(a.docket) : undefined;
-                  if (phone) return <AgentPhoneRow key={a.block} a={a} d={d} by={by} runtimes={runtimes} onPane={() => a.docket && pane.act(a.docket, a.block)} />;
+                  const reason = staleReason(hub.state, a);
+                  if (phone) return <AgentPhoneRow key={a.block} a={a} d={d} by={by} runtimes={runtimes} reason={reason} onPane={() => a.docket && pane.act(a.docket, a.block)} />;
                   return (
                     <a
                       key={a.block}
@@ -549,6 +556,7 @@ export function AgentsView() {
                           appName(a.app)
                         )}
                         {by === "session" && a.role ? <span className="muted"> · {a.role}</span> : null}
+                        <StaleChip live={a} />
                       </span>
                       <span className={`agent-state state-${a.state}`} title={a.msg || ""}>
                         {a.state === "blocked" && a.msg ? a.msg : liveWord(a.state)}
@@ -561,10 +569,11 @@ export function AgentsView() {
                       </span>
                       <button
                         className="icon-btn"
-                        title={onThisMac() ? `Show pane in ${runtimeTitle(a.runtime ?? runtimeOf(a.block))}` : "View pane"}
+                        disabled={!!reason}
+                        title={reason ?? (onThisMac() ? `Open in ${runtimeTitle(a.runtime ?? runtimeOf(a.block))}` : "View pane")}
                         onClick={(e) => {
                           e.preventDefault();
-                          if (a.docket) pane.act(a.docket, a.block);
+                          if (!reason && a.docket) pane.act(a.docket, a.block);
                         }}
                       >
                         {onThisMac() ? <IconTerminal size={14} /> : <IconEye size={14} />}

@@ -102,7 +102,7 @@ struct QuestionPicker<Fallback: View>: View {
     }
 
     private func act(_ action: String, _ o: AgentQuestion.Opt? = nil, on p: AgentQuestion) {
-        guard busy == nil else { return }
+        guard busy == nil, !live.stale else { return }
         busy = o.map { "\(action)-\($0.n)" } ?? action
         gen += 1
         var body: [String: Any] = ["question": p.question, "review": p.review, "action": action, "block": block ?? live.block, "since": since ?? NSNull()]
@@ -131,6 +131,8 @@ struct QuestionPicker<Fallback: View>: View {
     }
 
     @ViewBuilder private func content(_ p: AgentQuestion) -> some View {
+        let reason = store.state?.staleReason(for: live)
+        let locked = busy != nil || reason != nil
         VStack(alignment: .leading, spacing: 8) {
             if p.tabs.count > 1 || p.submitTab {
                 HStack(spacing: 4) {
@@ -154,43 +156,56 @@ struct QuestionPicker<Fallback: View>: View {
                     if let s = p.options.first(where: { $0.kind == "submit" }) {
                         Button(busy == "pick-\(s.n)" ? "Submitting…" : s.label) { act("pick", s, on: p) }
                             .buttonStyle(.borderedProminent).tint(K.accent)
+                            .help(reason ?? "")
                     }
-                    Button("Back") { act("back", on: p) }.help("Back to the last question (← in the pane)")
-                    if let c = p.options.first(where: { $0.kind == "cancel" }) { Button(c.label) { act("pick", c, on: p) } }
+                    Button("Back") { act("back", on: p) }.help(reason ?? "Back to the last question (← in the pane)")
+                    if let c = p.options.first(where: { $0.kind == "cancel" }) {
+                        Button(c.label) { act("pick", c, on: p) }.help(reason ?? "")
+                    }
                 }
-                .disabled(busy != nil)
+                .disabled(locked)
             } else {
                 Text(p.question).font(.system(size: 13, weight: .semibold)).foregroundStyle(K.text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                 if p.multi { Text("Pick any that apply, then \(p.next == "Submit" ? "review them" : p.next == "Send" ? "send them" : "go on").").font(.system(size: 12)).foregroundStyle(K.muted) }
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach(p.options.filter { $0.kind == "choice" }) { o in
-                        OptionRow(o: o, multi: p.multi, busy: busy == "pick-\(o.n)") { act("pick", o, on: p) }
+                        OptionRow(o: o, multi: p.multi, busy: busy == "pick-\(o.n)", disabledReason: reason) { act("pick", o, on: p) }
                     }
                 }
-                .disabled(busy != nil)
+                .disabled(locked)
                 let other = p.options.first { $0.kind == "other" }
                 if let other, typed {
                     HStack(spacing: 6) {
                         TextField(p.draft.map { "Or type your own (replaces “\($0)” in the pane)…" } ?? "Or type your own answer…", text: $text)
                             .textFieldStyle(.roundedBorder)
-                            .onSubmit { if !text.trimmingCharacters(in: .whitespaces).isEmpty { act("pick", other, on: p) } }
+                            .disabled(locked)
+                            .help(reason ?? "")
+                            .onSubmit { if !locked, !text.trimmingCharacters(in: .whitespaces).isEmpty { act("pick", other, on: p) } }
                         Button(busy == "pick-\(other.n)" ? "Sending…" : "Answer") { act("pick", other, on: p) }
-                            .disabled(text.trimmingCharacters(in: .whitespaces).isEmpty || busy != nil)
+                            .disabled(text.trimmingCharacters(in: .whitespaces).isEmpty || locked)
+                            .help(reason ?? "")
                     }
                 }
                 HStack(spacing: 6) {
                     if p.multi, let next = p.next {
                         Button(next == "Submit" ? "Review" : next == "Send" ? "Send" : "Next") { act("next", on: p) }
                             .buttonStyle(.borderedProminent).tint(K.accent)
+                            .help(reason ?? "")
                     }
                     if let chat = p.options.first(where: { $0.kind == "chat" }) {
                         Button(chat.label) { act("pick", chat, on: p) }
                             .buttonStyle(.borderless).foregroundStyle(K.link)
-                            .help("No answer: Claude Code waits for you to tell it instead")
+                            .help(reason ?? "No answer: Claude Code waits for you to tell it instead")
                     }
                     if other != nil, !typed { Text("Type your own answer in the pane.").font(.system(size: 12)).foregroundStyle(K.muted) }
                 }
-                .disabled(busy != nil)
+                .disabled(locked)
+            }
+            if let reason {
+                Text(reason)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(K.muted)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -217,6 +232,7 @@ private struct OptionRow: View {
     let o: AgentQuestion.Opt
     let multi: Bool
     let busy: Bool
+    var disabledReason: String? = nil
     let go: () -> Void
     @State private var hover = false
 
@@ -244,8 +260,9 @@ private struct OptionRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .opacity(disabledReason == nil ? 1 : 0.5)
         .onHover { hover = $0 }
         .accessibilityAddTraits(multi && o.checked == true ? .isSelected : [])
-        .help(multi ? (o.checked == true ? "Untick “\(o.label)”" : "Tick “\(o.label)”") : "Answer “\(o.label)”")
+        .help(disabledReason ?? (multi ? (o.checked == true ? "Untick “\(o.label)”" : "Tick “\(o.label)”") : "Answer “\(o.label)”"))
     }
 }

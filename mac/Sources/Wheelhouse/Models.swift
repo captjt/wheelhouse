@@ -38,9 +38,16 @@ enum LiveState: String {
 }
 
 /// The runtime a pane id is in, for people: Herdr's ids start `herdr:`,
-/// Rex's are its own (docs/runtimes.md).
+/// Rex's are its own (docs/runtimes.md). Fallback with no pane is Herdr.
 func runtimeTitle(block: String?) -> String {
-    block?.hasPrefix("herdr:") == true ? "Herdr" : "Rex"
+    guard let block, !block.isEmpty else { return "Herdr" }
+    return block.hasPrefix("herdr:") ? "Herdr" : "Rex"
+}
+
+/// Put Herdr first, then Rex, wherever runtimes are listed.
+func orderRuntimes(_ rs: [RuntimeLink]) -> [RuntimeLink] {
+    let rank: (String) -> Int = { $0 == "herdr" ? 0 : $0 == "rex" ? 1 : 2 }
+    return rs.sorted { rank($0.name) < rank($1.name) }
 }
 
 /// A runtime as the hub follows it: `runtimes` in /api/state.
@@ -94,13 +101,20 @@ struct Live: Hashable {
     /// Answerable where it's shown cut short (a banner, a menu, a row): its
     /// text is short and on one line. An older hub doesn't say: answerable.
     var short: Bool { j["short"].exists ? j["short"].bool : answerable }
+    /// The runtime that owns this pane is disconnected: its state is kept,
+    /// and actions wait for it to come back.
+    var stale: Bool { j["stale"].bool }
     var app: String { j["app"].str ?? "" }
     var state: LiveState { LiveState(rawValue: j["state"].str ?? "") ?? .idle }
     var kind: String? { j["kind"].text }
     var msg: String? { j["msg"].text }
     var since: String? { j["since"].str }
-    /// Where it runs, for people: "Rex", "Herdr".
-    var runtime: String { j["runtime"].str == "herdr" ? "Herdr" : runtimeTitle(block: block) }
+    /// The runtime key ("herdr" or "rex").
+    var runtimeName: String { j["runtime"].str ?? (block.isEmpty || block.hasPrefix("herdr:") ? "herdr" : "rex") }
+    /// Where it runs, for people: "Herdr", "Rex".
+    var runtime: String { runtimeName == "herdr" ? "Herdr" : "Rex" }
+    /// Quiet stale badge ("Herdr lost" or "Rex lost"), or nil when live.
+    var staleBadge: String? { stale ? "\(runtime) lost" : nil }
     var rexSession: String { j["rex_session"].str ?? "" }
     var pane: String { j["pane"].str ?? "" }
     var cwd: String? { j["cwd"].text }
@@ -119,6 +133,7 @@ struct Ask: Hashable {
     var kind: String? { j["kind"].text }
     var msg: String? { j["msg"].text }
     var since: String? { j["since"].text }
+    var stale: Bool { j["stale"].bool }
     var app: String { j["app"].str ?? "" }
 }
 
@@ -216,8 +231,13 @@ struct Docket: Hashable, Identifiable {
     var status: Status { Status(rawValue: j["status"].str ?? "") ?? .todo }
     var proto: String { j["protocol"].str ?? "none" }
     var agent: AgentRef? { j["agent"].object == nil ? nil : AgentRef(j: j["agent"]) }
-    /// Where its agent runs, for people: "Rex", "Herdr".
-    var runtime: String { live?.runtime ?? agent?.runtime ?? "Rex" }
+    /// Where its agent runs, for people: "Herdr", "Rex". Fallback with no pane is Herdr.
+    var runtime: String { live?.runtime ?? agent?.runtime ?? "Herdr" }
+    /// The Open button's label, following the pane's runtime (Herdr fallback).
+    static func openTitle(for docket: Docket?, block: String? = nil) -> String {
+        if let block, !block.isEmpty { return "Open in \(runtimeTitle(block: block))" }
+        return "Open in \(docket?.runtime ?? "Herdr")"
+    }
     var session: String? { j["session"].text }
     var prompts: Int { j["prompts"].int ?? 0 }
     var turns: Int { j["turns"].int ?? 0 }
@@ -604,22 +624,84 @@ struct HubState: Hashable {
         return a.isEmpty ? [RuntimeLink(j: .object(["name": .string("rex"), "title": .string("Rex"), "connected": .bool(rexConnected), "error": j["rex"]["error"], "installed": .bool(true), "spawn": .bool(true)]))] : a
     }
     /// Where new agents open, for people.
-    var spawnRuntime: String { runtimes.first { $0.spawn }?.title ?? "Rex" }
-    /// The runtimes followed now: "Rex and Herdr".
+    var spawnRuntime: String { runtimes.first { $0.spawn }?.title ?? "Herdr" }
+    /// The runtimes followed now: "Herdr and Rex".
     var followed: String {
-        let on = runtimes.filter(\.connected).map(\.title)
-        return on.isEmpty ? "Rex or Herdr" : on.joined(separator: " and ")
+        let on = orderRuntimes(runtimes).filter(\.connected).map(\.title)
+        return on.isEmpty ? "Herdr or Rex" : on.joined(separator: " and ")
     }
-    /// The status line: the runtimes followed, or the one that's down. One
-    /// that isn't installed is no trouble; one that is and isn't followed is
-    /// when new agents open there, or when nothing is followed.
+    /// Plain-text reason actions are disabled on a stale pane, from `runtimes[].error`.
+    func staleReason(for live: Live?) -> String? {
+        guard let live, live.stale else { return nil }
+        let title = live.runtime
+        let err = runtimes.first { $0.name == live.runtimeName }?.error?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let msg = (err?.isEmpty == false ? err! : "\(title) isn't running")
+        return msg.hasSuffix("isn't running") ? "\(msg): actions come back when it does" : "\(msg): actions come back when \(title) reconnects"
+    }
+    /// One-line muted reason inside a stale ask callout.
+    func staleAnswerReason(for live: Live?) -> String? {
+        guard let live, live.stale else { return nil }
+        let title = live.runtime
+        let err = runtimes.first { $0.name == live.runtimeName }?.error?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let msg = (err?.isEmpty == false ? err! : "\(title) isn't running")
+        return "\(msg): you can answer once it's back."
+    }
+    /// Which pane actions are enabled right now, and why not when stale.
+    struct PaneActions: Equatable {
+        let stale: Bool
+        let badge: String?
+        let reason: String?
+        let canApprove: Bool
+        let canDeny: Bool
+        let canPick: Bool
+        let canSend: Bool
+        let canSteer: Bool
+        let canOpen: Bool
+    }
+    func paneActions(for live: Live?) -> PaneActions {
+        let stale = live?.stale == true
+        let state = live?.state
+        return PaneActions(
+            stale: stale,
+            badge: live?.staleBadge,
+            reason: staleReason(for: live),
+            canApprove: live?.answerable == true && !stale,
+            canDeny: live?.answerable == true && !stale,
+            canPick: live?.pickable == true && state == .blocked && !stale,
+            canSend: live != nil && state != .error && !stale,
+            canSteer: (state == .working || state == .starting) && live?.steer == true && !stale,
+            canOpen: live != nil && !stale,
+        )
+    }
+    /// Every lost runtime (installed, disconnected) that still has agents, Herdr first.
+    /// `text` fits one sidebar line ("Herdr lost · 2 agents"); `detail` carries the full reason.
+    var lostRuntimes: [(name: String, title: String, agents: Int, text: String, detail: String)] {
+        orderRuntimes(runtimes)
+            .filter { $0.installed && !$0.connected && $0.agents > 0 }
+            .map { r in
+                let count = "\(r.agents) agent\(r.agents == 1 ? "" : "s")"
+                let msg = r.error?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let base = (msg?.isEmpty == false ? msg! : "\(r.title) isn't running")
+                return (r.name, r.title, r.agents, "\(r.title) lost · \(count)", "\(base) · \(count)")
+            }
+    }
+    /// The status line: every lost runtime that still has agents, else a down
+    /// spawn runtime (or all down), else the runtimes followed.
     var connection: (ok: Bool, text: String) {
-        let rs = runtimes
+        let rs = orderRuntimes(runtimes)
+        let lost = lostRuntimes
+        if !lost.isEmpty {
+            return (false, lost.map(\.text).joined(separator: "; "))
+        }
         if let down = rs.first(where: { $0.installed && !$0.connected && ($0.spawn || rs.allSatisfy { !$0.connected }) }) {
-            return (false, "\(down.title): \(down.error ?? "connecting")")
+            let err = down.error?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let err, !err.isEmpty, err.localizedCaseInsensitiveContains(down.title) {
+                return (false, err)
+            }
+            return (false, "\(down.title): \(err ?? "connecting")")
         }
         let on = rs.filter(\.connected).map(\.title)
-        // Two fit the sidebar's footer as "Rex · Herdr".
+        // Two fit the sidebar's footer as "Herdr · Rex".
         return on.isEmpty ? (false, "\(spawnRuntime) isn't installed") : (true, on.count > 1 ? on.joined(separator: " · ") : "Following \(on[0])")
     }
     var agents: [Live] { j["agents"].array.map(Live.init) }

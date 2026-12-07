@@ -57,10 +57,12 @@ async fn integrate_next(shared: &Shared) {
     let next = {
         let core = shared.lock();
         let tried = &core.review.integrate_tried;
-        super::all(&core)
+        core.store
+            .review_prs_to_integrate()
             .unwrap_or_default()
             .into_iter()
-            .find(|p| p.integrated_at.is_none() && super::docket_of(&core, &p.key()).is_some() && tried.get(&p.key()).is_none_or(|t| t.elapsed() > Duration::from_secs(1800)))
+            .filter(|(k, _)| tried.get(k).is_none_or(|t| t.elapsed() > Duration::from_secs(1800)))
+            .find_map(|(_, body)| serde_json::from_str::<Pr>(&body).ok())
     };
     let Some(p) = next else { return };
     let key = p.key();

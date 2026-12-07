@@ -38,6 +38,13 @@ fn hub(dir: &Path) -> PathBuf {
                 "/api/review" => {
                     (200, r#"{"config": {"repos": ["acme/api"]}, "prs": [{"full_key": "acme/api#12", "repo": "acme/api", "pr": 12, "state": "posted", "title": "Add retries"}]}"#)
                 }
+                "/api/settings/schema" => (
+                    200,
+                    r#"{"version": 1, "settings": [
+                        {"key": "review.max_rounds", "label": "Most review rounds", "access": "edit", "value": 3, "source": "default"},
+                        {"key": "runtime", "label": "New agents open in", "access": "edit", "value": "herdr", "source": "default"}]}"#,
+                ),
+                "/api/settings/history" => (200, r#"[{"id": "settings.json.2026-12-06T12-00-00-000Z", "file": "settings.json", "at": "2026-12-06T12:00:00.000Z", "bytes": 42}]"#),
                 _ => (404, r#"{"error": "not here"}"#),
             };
             let _ = write!(s, "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
@@ -140,6 +147,8 @@ fn zsh_and_bash_complete_from_the_hub() {
             [d("done", "on evidence, or --anyway --reason"), d("dropped", "")].map(|s| s.trim_end_matches(':').to_string()),
             "{sh}"
         );
+        assert_eq!(words(&["wh", "settings", "get", ""]), [d("review.max_rounds", "Most review rounds"), d("runtime", "New agents open in")], "{sh}");
+        assert_eq!(words(&["wh", "settings", "restore", ""]), [d("settings.json.2026-12-06T12-00-00-000Z", "2026-12-06T12:00:00.000Z")], "{sh}");
 
         // No hub: what's fixed still completes, and nothing is printed.
         let (got, err) = tab(sh, &down, &["wh", "show", ""]);

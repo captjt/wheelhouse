@@ -137,24 +137,78 @@ private func boxes(_ text: String) -> [(Int, Bool)] {
 @Test func namesEachPanesRuntime() throws {
     let herdr = Docket(j: try JSON.parse(Data(#"{"id":"D-2","agent":{"block":"herdr:t2h","rex_session":"wheelhouse","pane":"D-2"}}"#.utf8)))
     #expect(herdr.runtime == "Herdr")
+    #expect(Docket.openTitle(for: herdr) == "Open in Herdr")
     let rex = Docket(j: try JSON.parse(Data(#"{"id":"D-3","agent":{"block":"block:01a2"},"live":{"block":"block:01a2","runtime":"rex"}}"#.utf8)))
     #expect(rex.runtime == "Rex")
-    #expect(Docket(j: .null).runtime == "Rex")
+    #expect(Docket.openTitle(for: rex) == "Open in Rex")
+    // Fallback with no pane is Herdr.
+    #expect(Docket(j: .null).runtime == "Herdr")
+    #expect(Docket.openTitle(for: nil) == "Open in Herdr")
+    #expect(Docket.openTitle(for: nil, block: "block:01a2") == "Open in Rex")
+    #expect(Docket.openTitle(for: nil, block: "herdr:t7") == "Open in Herdr")
 }
 
-@Test func followsEveryRuntimeCalmlyAboutOneNotInstalled() throws {
+@Test func followsEveryRuntimeAndFlagsLostOnesWithAgents() throws {
     let s = { (json: String) throws in HubState(try JSON.parse(Data(json.utf8))) }
     let both = try s(#"{"rex":{"connected":true},"runtimes":[{"name":"rex","title":"Rex","connected":true,"installed":true,"spawn":true},{"name":"herdr","title":"Herdr","connected":true,"installed":true}]}"#)
-    #expect(both.connection.ok && both.connection.text == "Rex · Herdr")
+    #expect(both.connection.ok && both.connection.text == "Herdr · Rex")
     #expect(both.spawnRuntime == "Rex")
-    let noHerdr = try s(#"{"runtimes":[{"name":"rex","title":"Rex","connected":true,"installed":true,"spawn":true},{"name":"herdr","title":"Herdr","connected":false,"installed":false}]}"#)
+    #expect(orderRuntimes(both.runtimes).map(\.name) == ["herdr", "rex"])
+    let noHerdr = try s(#"{"runtimes":[{"name":"rex","title":"Rex","connected":true,"installed":true,"spawn":true},{"name":"herdr","title":"Herdr","connected":false,"installed":false,"agents":0}]}"#)
     #expect(noHerdr.connection.ok && noHerdr.connection.text == "Following Rex")
-    let down = try s(#"{"runtimes":[{"name":"rex","title":"Rex","connected":true,"installed":true},{"name":"herdr","title":"Herdr","connected":false,"installed":true,"error":"no core","spawn":true}]}"#)
+    // Herdr lost with 3 agents while Rex is still spawn+connected: single-line footer with full detail for tooltip.
+    let herdrLost = try s(#"{"runtimes":[{"name":"rex","title":"Rex","connected":true,"installed":true,"agents":2,"spawn":true},{"name":"herdr","title":"Herdr","connected":false,"installed":true,"agents":3,"error":"Herdr isn't running"}]}"#)
+    #expect(!herdrLost.connection.ok && herdrLost.connection.text == "Herdr lost · 3 agents")
+    #expect(herdrLost.lostRuntimes.first?.detail == "Herdr isn't running · 3 agents")
+    // Both lost with agents: names both, Herdr first.
+    let bothLost = try s(#"{"runtimes":[{"name":"rex","title":"Rex","connected":false,"installed":true,"agents":2,"error":"Rex isn't running","spawn":true},{"name":"herdr","title":"Herdr","connected":false,"installed":true,"agents":1,"error":"Herdr isn't running"}]}"#)
+    #expect(!bothLost.connection.ok && bothLost.connection.text == "Herdr lost · 1 agent; Rex lost · 2 agents")
+    // Spawn runtime down with 0 agents: still flagged.
+    let down = try s(#"{"runtimes":[{"name":"rex","title":"Rex","connected":true,"installed":true,"agents":1},{"name":"herdr","title":"Herdr","connected":false,"installed":true,"agents":0,"error":"no core","spawn":true}]}"#)
     #expect(!down.connection.ok && down.connection.text == "Herdr: no core")
     #expect(down.spawnRuntime == "Herdr")
     // An older hub says only Rex's.
     let old = try s(#"{"rex":{"connected":true}}"#)
     #expect(old.connection.text == "Following Rex")
+}
+
+@Test func stalePaneDisablesEveryActionAndShowsReason() throws {
+    let state = HubState(try JSON.parse(Data("""
+    {"runtimes": [
+      {"name": "rex", "title": "Rex", "connected": true, "installed": true, "agents": 2, "spawn": true},
+      {"name": "herdr", "title": "Herdr", "connected": false, "installed": true, "agents": 2, "error": "Herdr isn't running"}
+    ]}
+    """.utf8)))
+    let liveBlocked = Live(j: try JSON.parse(Data(#"{"block":"herdr:t2","runtime":"herdr","app":"claude-code","state":"blocked","answerable":true,"pickable":true,"steer":true,"stale":false}"#.utf8)))
+    let staleBlocked = Live(j: try JSON.parse(Data(#"{"block":"herdr:t2","runtime":"herdr","app":"claude-code","state":"blocked","answerable":true,"pickable":true,"steer":true,"stale":true}"#.utf8)))
+    let staleWorking = Live(j: try JSON.parse(Data(#"{"block":"herdr:t1","runtime":"herdr","app":"codex","state":"working","steer":true,"stale":true}"#.utf8)))
+    let staleRex = Live(j: try JSON.parse(Data(#"{"block":"block:1","runtime":"rex","app":"claude-code","state":"idle","stale":true}"#.utf8)))
+
+    #expect(liveBlocked.staleBadge == nil)
+    #expect(staleBlocked.staleBadge == "Herdr lost")
+    #expect(staleRex.staleBadge == "Rex lost")
+    #expect(state.staleReason(for: liveBlocked) == nil)
+    #expect(state.staleReason(for: staleBlocked) == "Herdr isn't running: actions come back when it does")
+    #expect(state.staleAnswerReason(for: liveBlocked) == nil)
+    #expect(state.staleAnswerReason(for: staleBlocked) == "Herdr isn't running: you can answer once it's back.")
+
+    let on = state.paneActions(for: liveBlocked)
+    #expect(on.canApprove && on.canDeny && on.canPick && on.canSend && on.canOpen)
+
+    let off = state.paneActions(for: staleBlocked)
+    #expect(off.stale)
+    #expect(off.badge == "Herdr lost")
+    #expect(off.reason == "Herdr isn't running: actions come back when it does")
+    #expect(!off.canApprove && !off.canDeny && !off.canPick && !off.canSend && !off.canOpen)
+
+    let offWork = state.paneActions(for: staleWorking)
+    #expect(!offWork.canSend && !offWork.canSteer && !offWork.canOpen)
+
+    // Composer @agent warning blocks sending to a stale pane, while notes stay allowed.
+    let warn = Compose.warning("@a11y run tests", agents: [(pane: "a11y", role: nil, app: "claude-code")], stale: [off.reason])
+    #expect(warn?.blocked == true)
+    #expect(warn?.text == "Herdr isn't running: actions come back when it does")
+    #expect(Compose.warning("Local note", agents: [(pane: "a11y", role: nil, app: "claude-code")], stale: [off.reason]) == nil)
 }
 
 // ---- several agents on a docket ----
@@ -356,4 +410,255 @@ private func docket(_ json: String) throws -> Docket { Docket(j: try JSON.parse(
     #expect(commentPlace(JSON(any: ["path": "a", "line": 3, "end_line": 3, "side": "additions"])) == "a:3")
     #expect(fenceFor("let x = 1") == "```")
     #expect(fenceFor("a ```` b") == "`````")
+}
+
+// ---- live settings (SettingsModel.swift, Store.swift) ----
+
+@Test func settingsEventReachesSettingsOnly() {
+    #expect(Store.reach(JSON(any: ["type": "settings", "changed": ["build.max_tasks"]])) == .settings)
+}
+
+@Test func liveSettingsUpdatesUneditedFieldAndFlagsEditedField() {
+    let keys = ["build.repos.acme/api.notes"]
+    let changed: Set<String> = ["build.repos.acme/api.notes"]
+
+    // Not editing (draft == nil): no conflict, so the field updates in place.
+    #expect(SettingsLive.fieldConflictOnLiveUpdate(keys: keys, changed: changed, draft: nil, serverValue: "Run cargo test.") == nil)
+
+    // Editing a different value: keep the draft and show the conflict notice.
+    let conflict = SettingsLive.fieldConflictOnLiveUpdate(keys: keys, changed: changed, draft: "My draft", serverValue: "Run cargo test.")
+    #expect(conflict == SettingsLive.FieldConflict(
+        key: "build.repos.acme/api.notes",
+        now: .string("Run cargo test."),
+        label: "Changed elsewhere to \"Run cargo test.\"",
+        fullValue: "\"Run cargo test.\"",
+    ))
+
+    // Draft already matches the new server value: no conflict.
+    #expect(SettingsLive.fieldConflictOnLiveUpdate(keys: keys, changed: changed, draft: "Run cargo test.", serverValue: "Run cargo test.") == nil)
+}
+
+@Test func settingsConflictFrom409AndExpectExtraction() {
+    let err = HubError(
+        message: "conflict",
+        status: 409,
+        body: JSON(any: ["error": "conflict", "conflicts": [["key": "build.max_tasks", "expected": 2, "now": 5]]]),
+    )
+    #expect(SettingsLive.conflictFrom409(err) == SettingsLive.FieldConflict(key: "build.max_tasks", now: .number(5), label: "Changed elsewhere to 5", fullValue: "5"))
+    #expect(SettingsLive.conflictFrom409(HubError(message: "bad", status: 400)) == nil)
+
+    let schema = JSON(any: [
+        "version": 3,
+        "settings": [
+            ["key": "build.max_tasks", "value": 2],
+            ["key": "build.gates", "value": ["plan": "ask", "merge": "auto"]],
+        ],
+    ])
+    let exp1 = SettingsLive.extractExpect(schema: schema, patch: ["build": ["max_tasks": 4]])
+    #expect((exp1["build.max_tasks"] as? Double) == 2 || (exp1["build.max_tasks"] as? Int) == 2)
+    let exp2 = SettingsLive.extractExpect(schema: schema, patch: ["build": ["gates": ["plan": "auto"]]])
+    #expect(exp2["build.gates.plan"] as? String == "ask")
+}
+
+@Test func settingsDocChangedOnDiskAnd409Conflict() {
+    let changed: Set<String> = ["doc:guide/plan-format.md", "runtime"]
+    #expect(SettingsLive.docChanged(docId: "guide/plan-format.md", in: changed))
+    #expect(!SettingsLive.docChanged(docId: "guide/other.md", in: changed))
+
+    let err = HubError(
+        message: "conflict",
+        status: 409,
+        body: JSON(any: ["error": "conflict", "id": "guide/plan-format.md", "hash": "h123", "text": "# On disk\n"]),
+    )
+    #expect(SettingsLive.docConflictFrom409(err) == .conflict(hash: "h123", text: "# On disk\n"))
+    #expect(SettingsLive.docConflictFrom409(HubError(message: "bad", status: 422)) == nil)
+}
+
+@Test func settingsBrokenBannerNamesFileOnceAndDisablesAffectedControls() {
+    let jsonBroken = SettingsLive.brokenInfo(from: JSON(any: [
+        "file": "settings.json",
+        "line": 4,
+        "column": 18,
+        "error": "settings.json doesn't parse: expected value at line 4 column 18",
+    ]))
+    #expect(jsonBroken == SettingsLive.BrokenInfo(
+        file: "settings.json",
+        heading: "settings.json has an error at line 4, column 18",
+        detail: "expected value",
+        canHistory: true,
+    ))
+
+    let noExtra = SettingsLive.brokenInfo(from: JSON(any: [
+        "file": "settings.json",
+        "line": 4,
+        "column": 18,
+        "error": "settings.json has an error at line 4, column 18",
+    ]))
+    #expect(noExtra?.heading == "settings.json has an error at line 4, column 18")
+    #expect(noExtra?.detail == nil)
+
+    let luaBroken = SettingsLive.brokenInfo(from: JSON(any: [
+        "file": "review.lua",
+        "line": 0,
+        "column": 0,
+        "error": "syntax error near 'end'",
+    ]))
+    #expect(luaBroken == SettingsLive.BrokenInfo(
+        file: "review.lua",
+        heading: "review.lua has an error",
+        detail: "syntax error near 'end'",
+        canHistory: false,
+    ))
+
+    let buildBroken = SettingsLive.brokenInfo(from: JSON(any: [
+        "file": "build.lua",
+        "line": 9,
+        "column": 0,
+        "error": "unexpected symbol",
+    ]))
+    #expect(buildBroken == SettingsLive.BrokenInfo(
+        file: "build.lua",
+        heading: "build.lua has an error at line 9",
+        detail: "unexpected symbol",
+        canHistory: false,
+    ))
+
+    #expect(SettingsLive.brokenInfo(from: .null) == nil)
+
+    // While settings.json is broken, settings controls are disabled; DB toggles stay enabled.
+    #expect(SettingsLive.brokenControlReason(broken: jsonBroken, key: "build.gates.plan") == "Fix settings.json first")
+    #expect(SettingsLive.brokenControlReason(broken: jsonBroken, key: "runtime") == "Fix settings.json first")
+    #expect(SettingsLive.brokenControlReason(broken: jsonBroken, key: "review.post") == "Fix settings.json first")
+    #expect(SettingsLive.brokenControlReason(broken: jsonBroken, key: "review.paused") == nil)
+    #expect(SettingsLive.brokenControlReason(broken: jsonBroken, key: "build.paused") == nil)
+    #expect(SettingsLive.brokenControlReason(broken: jsonBroken, key: "review.enabled", source: "db") == nil)
+
+    // While review.lua is broken, review controls are disabled; build, runtime, and DB toggles stay enabled.
+    #expect(SettingsLive.brokenControlReason(broken: luaBroken, key: "review.post") == "Fix review.lua first")
+    #expect(SettingsLive.brokenControlReason(broken: luaBroken, key: "review.checker") == "Fix review.lua first")
+    #expect(SettingsLive.brokenControlReason(broken: luaBroken, key: "build.gates.plan") == nil)
+    #expect(SettingsLive.brokenControlReason(broken: luaBroken, key: "runtime") == nil)
+    #expect(SettingsLive.brokenControlReason(broken: luaBroken, key: "review.paused") == nil)
+
+    // While build.lua is broken, build controls are disabled; review, runtime, and DB toggles stay enabled.
+    #expect(SettingsLive.brokenControlReason(broken: buildBroken, key: "build.gates.plan") == "Fix build.lua first")
+    #expect(SettingsLive.brokenControlReason(broken: buildBroken, key: "build.repos.acme/api.base") == "Fix build.lua first")
+    #expect(SettingsLive.brokenControlReason(broken: buildBroken, key: "review.post") == nil)
+    #expect(SettingsLive.brokenControlReason(broken: buildBroken, key: "build.paused") == nil)
+    #expect(SettingsLive.brokenControlReason(broken: nil, key: "build.gates.plan") == nil)
+}
+
+@Test func settingsLockedBeforeSchemaLoadsAndPinnedDraftExpectSurvivesRemoteChange() {
+    #expect(SettingsLive.controlLockReason(schema: nil, broken: [], key: "build.max_tasks") == "Loading settings…")
+    #expect(SettingsLive.controlLockReason(schema: nil, broken: [], key: "review.paused") == nil)
+
+    let key = "build.repos.acme/api.notes"
+    let initialSchema = JSON(any: [
+        "version": 1,
+        "settings": [
+            ["key": key, "value": "Run cargo test."],
+        ],
+    ])
+    #expect(SettingsLive.controlLockReason(schema: initialSchema, broken: [], key: key) == nil)
+
+    let captured = SettingsLive.captureExpect(schema: initialSchema, keys: [key], fallback: "Run cargo test.")
+    #expect(captured[key] as? String == "Run cargo test.")
+
+    // Remote change updates schema mid-edit.
+    let refreshedSchema = JSON(any: [
+        "version": 2,
+        "settings": [
+            ["key": key, "value": "Run just check."],
+        ],
+    ])
+    let expectSent = SettingsLive.extractExpect(
+        schema: refreshedSchema,
+        patch: ["build": ["repos": ["acme/api": ["notes": "My draft"]]]],
+        override: captured,
+    )
+    #expect(expectSent[key] as? String == "Run cargo test.")
+
+    let conflict = SettingsLive.fieldConflictOnLiveUpdate(keys: [key], changed: [key], draft: "My draft", serverValue: "Run just check.")
+    #expect(conflict != nil)
+    #expect(!SettingsLive.canSaveDraft(conflict: conflict))
+    #expect(SettingsLive.canSaveDraft(conflict: conflict, hasExplicitKeepOverride: true))
+}
+
+@Test func savingNotesWithWhitespaceDoesNotTriggerFalseConflict() {
+    let keys = ["build.repos.acme/api.notes"]
+    // User typed "  hello  ", saved -> hub returns trimmed "hello".
+    let ownSave = SettingsLive.reconcileTextDraft(keys: keys, draft: "  hello  ", oldServer: "old", newServer: "hello")
+    #expect(ownSave.updateDraftTo == nil)
+    #expect(ownSave.conflict == nil)
+
+    // Unedited field updates in place when remote changes.
+    let unedited = SettingsLive.reconcileTextDraft(keys: keys, draft: "old", oldServer: "old", newServer: "remote")
+    #expect(unedited.updateDraftTo == "remote")
+    #expect(unedited.conflict == nil)
+
+    // Genuine remote edit while user has a different draft raises conflict.
+    let conflict = SettingsLive.reconcileTextDraft(keys: keys, draft: "mine", oldServer: "old", newServer: "remote")
+    #expect(conflict.updateDraftTo == nil)
+    #expect(conflict.conflict?.key == "build.repos.acme/api.notes")
+    #expect(conflict.conflict?.now == .string("remote"))
+}
+
+@Test func macSettingsEventsMergeWithoutDropsAndReconnectChecksDocHash() {
+    let events = [
+        SettingsEvent(seq: 1, version: 1, changed: ["doc:guide/a.md"], broken: nil, isReconnect: false),
+        SettingsEvent(seq: 2, version: 2, changed: ["build.max_tasks"], broken: nil, isReconnect: false),
+        SettingsEvent(seq: 3, version: 0, changed: [], broken: nil, isReconnect: true),
+    ]
+    // Draining after seq 0 sees both changed keys AND the reconnect flag.
+    let all = SettingsLive.drainEvents(events, afterSeq: 0)
+    #expect(all.lastSeq == 3)
+    #expect(all.changed == ["doc:guide/a.md", "build.max_tasks"])
+    #expect(all.reconnected == true)
+
+    // Draining after seq 1 still sees seq 2 and 3.
+    let tail = SettingsLive.drainEvents(events, afterSeq: 1)
+    #expect(tail.lastSeq == 3)
+    #expect(tail.changed == ["build.max_tasks"])
+    #expect(tail.reconnected == true)
+
+    // Reconnect doc hash check.
+    #expect(SettingsLive.reconnectedDocAction(loadedHash: "h1", remoteHash: "h1", dirty: true) == .none)
+    #expect(SettingsLive.reconnectedDocAction(loadedHash: "h1", remoteHash: "h2", dirty: false) == .reload)
+    #expect(SettingsLive.reconnectedDocAction(loadedHash: "h1", remoteHash: "h2", dirty: true) == .notice)
+}
+
+@Test func restoreHistorySendsEmptyBaseForDeletedGuide() {
+    let body = SettingsLive.restoreBody(id: "guides/custom.md.20261206T000000Z", base: "")
+    #expect(body["id"] as? String == "guides/custom.md.20261206T000000Z")
+    #expect(body["base"] as? String == "")
+}
+
+@Test func keepMineNeverSendsFileConflictKeyInExpect() {
+    let schema = JSON(any: [
+        "version": 4,
+        "settings": [
+            ["key": "build.max_tasks", "value": 3],
+        ],
+    ])
+    let fileErr = HubError(
+        message: "conflict",
+        status: 409,
+        body: JSON(any: ["error": "conflict", "conflicts": [["key": "file:settings.json", "now": "raw"]]]),
+    )
+    let fileConflict = SettingsLive.conflictFrom409(fileErr)!
+    #expect(!SettingsLive.isSchemaExpectKey(schema: schema, key: "file:settings.json"))
+    #expect(SettingsLive.keepMineExpect(schema: schema, conflict: fileConflict) == nil)
+
+    let exp = SettingsLive.extractExpect(schema: schema, patch: ["build": ["max_tasks": 5]], override: ["file:settings.json": "ignored"])
+    #expect(exp["file:settings.json"] == nil)
+    #expect((exp["build.max_tasks"] as? Int) == 3 || (exp["build.max_tasks"] as? Double) == 3)
+
+    let keyErr = HubError(
+        message: "conflict",
+        status: 409,
+        body: JSON(any: ["error": "conflict", "conflicts": [["key": "build.max_tasks", "now": 4]]]),
+    )
+    let keyConflict = SettingsLive.conflictFrom409(keyErr)!
+    let keyOv = SettingsLive.keepMineExpect(schema: schema, conflict: keyConflict)
+    #expect((keyOv?["build.max_tasks"] as? Int) == 4 || (keyOv?["build.max_tasks"] as? Double) == 4)
 }

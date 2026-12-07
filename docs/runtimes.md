@@ -24,6 +24,8 @@ wh status                    # each runtime: following, not connected, or not in
 | Typing a prompt | a bracketed paste, then Enter | `hc send`, which waits out a draft |
 | Open in… | `rex focus` and Rex.app | `herdr-app do agent.focus` |
 
+> **Herdr subagents after a restart or resync:** herdr-core's snapshots and `hc get` carry only each terminal's own status record; a subagent's arrives only as a `status` event. So when the hub starts, or resyncs after a `missed` event, it treats each terminal's subagents as unknown and won't send Approve, Deny or an answer into it until an `hc get` refresh a moment later. A subagent prompt already waiting behind the agent's own at that moment isn't seen until its next `status` event: check the pane before approving a prompt that has been waiting since before a restart.
+
 ## Where new agents open
 
 `wh start`, Build and Review open their panes on one runtime: Rex unless

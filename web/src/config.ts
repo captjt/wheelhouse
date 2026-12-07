@@ -54,8 +54,9 @@ export type SettingsDoc = {
   path: string;
   used_by: string[];
 };
-export type DocText = SettingsDoc & { text: string; original: string | null };
+export type DocText = SettingsDoc & { text: string; original: string | null; hash?: string };
 export type Settings = {
+  version?: number;
   file: string;
   set: Record<string, unknown>;
   set_error: string | null;

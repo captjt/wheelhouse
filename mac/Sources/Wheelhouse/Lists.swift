@@ -212,7 +212,7 @@ struct DocketList: View {
             switch press.characters {
             case "j": move(1)
             case "k": move(-1)
-            case "o": if let id = nav.selected(section), store.docket(id)?.live != nil { store.openInRex(id) }
+            case "o": if let id = nav.selected(section), let l = store.docket(id)?.live, !l.stale { store.openInRex(id) }
             case "s": if let id = nav.selected(section) { statusFor = IdBox(id: id) }
             default: return .ignored
             }
@@ -295,23 +295,23 @@ struct DocketMenu: View {
                     let b = d.blockFor(a)
                     let l = x.live
                     Menu("\(a.label) · \(l.state.word)") {
-                        Button("Show Pane in \(a.runtime)") { store.openInRex(d.id, block: b) }
-                        Button("Peek at Pane") { nav.peek(d.id, block: b) }
+                        Button("Open in \(a.runtime)") { store.openInRex(d.id, block: b) }.disabled(l.stale)
+                        Button("Peek at Pane") { nav.peek(d.id, block: b) }.disabled(l.stale)
                         if l.state == .blocked, l.short {
                             Divider()
-                            Button("Approve\(l.msg.map { ": \($0.prefix(40))" } ?? "")") { Task { await store.answer(d.id, record: l.record ?? "", since: l.since, msg: l.msg, approve: true, block: b) } }
-                            Button("Deny") { Task { await store.answer(d.id, record: l.record ?? "", since: l.since, msg: l.msg, approve: false, block: b) } }
+                            Button("Approve\(l.msg.map { ": \($0.prefix(40))" } ?? "")") { Task { await store.answer(d.id, record: l.record ?? "", since: l.since, msg: l.msg, approve: true, block: b) } }.disabled(l.stale)
+                            Button("Deny") { Task { await store.answer(d.id, record: l.record ?? "", since: l.since, msg: l.msg, approve: false, block: b) } }.disabled(l.stale)
                         }
                     }
                 }
             }
-        } else if d.live != nil {
+        } else if let l = d.live {
             Divider()
-            Button("Show Pane in \(d.runtime)") { store.openInRex(d.id) }
-            Button("Peek at Pane") { nav.peek(d.id) }
-            if d.live?.short == true {
-                Button("Approve\(d.live?.msg.map { ": \($0.prefix(40))" } ?? "")") { Task { await store.answer(d, approve: true) } }
-                Button("Deny") { Task { await store.answer(d, approve: false) } }
+            Button("Open in \(d.runtime)") { store.openInRex(d.id) }.disabled(l.stale)
+            Button("Peek at Pane") { nav.peek(d.id) }.disabled(l.stale)
+            if l.short {
+                Button("Approve\(l.msg.map { ": \($0.prefix(40))" } ?? "")") { Task { await store.answer(d, approve: true) } }.disabled(l.stale)
+                Button("Deny") { Task { await store.answer(d, approve: false) } }.disabled(l.stale)
             }
         }
         Divider()
@@ -340,6 +340,7 @@ struct DocketMenu: View {
 /// A docket in a list: what it is, where it runs, and what it's doing.
 struct DocketRow: View {
     let d: Docket
+    @Environment(Store.self) private var store
     var body: some View {
         HStack(alignment: .top, spacing: 9) {
             Group {
@@ -350,6 +351,7 @@ struct DocketRow: View {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text(d.title).font(.system(size: 13, weight: .medium)).lineLimit(1)
                     Spacer(minLength: 4)
+                    StaleChip(live: d.live, reason: store.state?.staleReason(for: d.live))
                     Text(ago(d.updatedAt)).font(.system(size: 11.5)).foregroundStyle(.tertiary).monospacedDigit()
                 }
                 HStack(spacing: 6) {
@@ -437,6 +439,7 @@ struct BoardView: View {
                     if let l = d.live {
                         LiveIcon(state: l.state, size: 12)
                         Text(l.state.word).font(.system(size: 11.5)).foregroundStyle(.secondary)
+                        StaleChip(live: l)
                     }
                     if let why = d.hold {
                         Label("On hold", systemImage: "pause.circle").font(.system(size: 11.5)).foregroundStyle(K.blocked).help(why)
@@ -475,7 +478,7 @@ struct AgentsScreen: View {
             : Dictionary(grouping: agents) { $0.rexSession.isEmpty ? "—" : $0.rexSession }.map { ($0.key, $0.value) }.sorted { $0.key < $1.key }
         Group {
             if store.state != nil && agents.isEmpty {
-                ContentUnavailableView("No agents running", systemImage: "terminal", description: Text("Every Claude Code, Codex, Antigravity and Pi pane in \(store.state?.followed ?? "Rex") shows up here, live."))
+                ContentUnavailableView("No agents running", systemImage: "terminal", description: Text("Every Claude Code, Codex, Antigravity and Pi pane in \(store.state?.followed ?? "Herdr") shows up here, live."))
             } else {
                 SplitPane {
                     List(selection: Binding<String?>(get: { nav.selected(.agents) }, set: { nav.select($0, in: .agents) })) {
@@ -502,7 +505,7 @@ struct AgentsScreen: View {
                 }
             }
         }
-        .navigationSubtitle(agents.isEmpty ? "" : "\(agents.count) in \(store.state?.followed ?? "Rex")")
+        .navigationSubtitle(agents.isEmpty ? "" : "\(agents.count) in \(store.state?.followed ?? "Herdr")")
         .toolbar {
             ToolbarItem {
                 Picker("Group by", selection: $group) {
@@ -547,6 +550,7 @@ struct AgentRow: View {
     let d: Docket?
     /// Under its docket's header: name the agent, not the docket again.
     var inDocket = false
+    @Environment(Store.self) private var store
     var body: some View {
         // Its role or pane among its docket's others, as the docket names it.
         let member = d?.member(block: a.block)
@@ -560,6 +564,7 @@ struct AgentRow: View {
                         Text(label).font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(1)
                     }
                     Spacer(minLength: 4)
+                    StaleChip(live: a, reason: store.state?.staleReason(for: a))
                     AppAvatar(app: a.app, size: 14)
                 }
                 HStack(spacing: 6) {

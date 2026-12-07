@@ -96,19 +96,37 @@ pub fn for_id(id: &str) -> Runtime {
 }
 
 /// The pane this process runs in, as a pane id, from the runtime's own
-/// variables: `REX_BLOCK` in Rex, `HC_TERMINAL_ID` in herdr-core.
+/// variables: `HC_TERMINAL_ID` wins over a leaked `REX_BLOCK` inside a
+/// Herdr terminal.
 pub fn pane_from_env() -> Option<String> {
     let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-    var("REX_BLOCK").or_else(|| var("HC_TERMINAL_ID").map(|t| herdr::pane_id(&t)))
+    var("HC_TERMINAL_ID").map(|t| herdr::pane_id(&t)).or_else(|| var("REX_BLOCK"))
+}
+
+/// The runtime Wheelhouse picks when neither `$WH_RUNTIME` nor `settings.json`
+/// sets one: Herdr if installed, else Rex if installed, else Herdr.
+fn default_spawn_kind_with(herdr_installed: bool, rex_installed: bool) -> Kind {
+    if herdr_installed {
+        Kind::Herdr
+    } else if rex_installed {
+        Kind::Rex
+    } else {
+        Kind::Herdr
+    }
+}
+
+/// The default runtime for new agents on this Mac right now.
+pub fn default_spawn_kind() -> Kind {
+    default_spawn_kind_with(herdr::installed(), rex::installed())
 }
 
 /// Where Wheelhouse opens the agents it starts (`wh start`, Build, Review):
-/// `$WH_RUNTIME`, else `runtime` in settings.json, else Rex.
+/// `$WH_RUNTIME`, else `runtime` in settings.json, else [`default_spawn_kind`].
 pub fn spawn_kind() -> Kind {
     if let Some(k) = std::env::var("WH_RUNTIME").ok().as_deref().and_then(Kind::parse) {
         return k;
     }
-    crate::settings::load().ok().and_then(|v| v["runtime"].as_str().and_then(Kind::parse)).unwrap_or(Kind::Rex)
+    crate::settings::load().ok().and_then(|v| v["runtime"].as_str().and_then(Kind::parse)).unwrap_or_else(default_spawn_kind)
 }
 
 /// One runtime's link, for the apps: `{connected, error, installed}`.
@@ -117,10 +135,279 @@ pub fn link_json(m: &crate::mirror::Mirror, k: Kind) -> serde_json::Value {
     serde_json::json!({ "connected": l.connected, "error": l.error, "installed": l.installed })
 }
 
+/// Turn a follower's raw CLI/stream error into a short, plain sentence for
+/// `/api/state` `runtimes[].error` (never raw CLI invocations or OS paths).
+pub fn plain_link_error(k: Kind, raw: Option<&str>) -> String {
+    let title = k.title();
+    let lower = raw.unwrap_or("").to_ascii_lowercase();
+    if lower.contains("missed events") {
+        format!("{title} dropped events; reconnecting")
+    } else if lower.contains("took over") || lower.contains("timed out") {
+        format!("{title} didn't answer in time")
+    } else if lower.contains("isn't running")
+        || lower.contains("not running")
+        || lower.contains("unavailable")
+        || lower.contains("connection refused")
+        || lower.contains("no such file")
+        || lower.contains("session.list")
+        || lower.contains("server not running")
+    {
+        format!("{title} isn't running")
+    } else if lower.is_empty() || lower.contains("event stream ended") {
+        format!("Lost connection to {title}")
+    } else {
+        format!("Can't reach {title} right now")
+    }
+}
+
+/// Redact credentials and high-entropy tokens from runtime stderr/output
+/// before logging or surfacing disconnect diagnostics.
+pub fn redact_secrets(input: &str) -> String {
+    let mut s = redact_url_userinfo(input);
+    s = redact_auth_headers(&s);
+    s = redact_kv_secrets(&s);
+    redact_long_tokens(&s)
+}
+
+fn redact_url_userinfo(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(idx) = rest.find("://") {
+        let after = &rest[idx + 3..];
+        let end = after.find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | '}')).unwrap_or(after.len());
+        let auth_part = &after[..end];
+        let slash = auth_part.find('/').unwrap_or(auth_part.len());
+        if let Some(at) = auth_part[..slash].rfind('@') {
+            out.push_str(&rest[..idx + 3]);
+            out.push_str("[redacted]");
+            out.push_str(&after[at..end]);
+            rest = &after[end..];
+        } else {
+            out.push_str(&rest[..idx + 3]);
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn redact_auth_headers(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let lower = input.to_ascii_lowercase();
+    let mut i = 0;
+    while i < input.len() {
+        let boundary = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        if boundary && lower[i..].starts_with("authorization:") {
+            let mut pos = i + "authorization:".len();
+            while pos < input.len() && bytes[pos].is_ascii_whitespace() && bytes[pos] != b'\n' && bytes[pos] != b'\r' {
+                pos += 1;
+            }
+            // Keep recognized auth scheme word (Bearer, Basic, Token, ApiKey), redact credential after it.
+            let scheme = ["bearer ", "basic ", "token ", "apikey "].iter().find(|s| lower[pos..].starts_with(**s)).copied();
+            if let Some(sc) = scheme {
+                pos += sc.len();
+                while pos < input.len() && (bytes[pos] == b' ' || bytes[pos] == b'\t') {
+                    pos += 1;
+                }
+            }
+            out.push_str(&input[i..pos]);
+            let rest = &input[pos..];
+            let tok_len = rest.find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}')).unwrap_or(rest.len());
+            if tok_len > 0 {
+                out.push_str("[redacted]");
+                i = pos + tok_len;
+                continue;
+            }
+        }
+        let matched = ["bearer ", "basic "].iter().find(|p| lower[i..].starts_with(**p)).copied();
+        if boundary && let Some(prefix) = matched {
+            let p_end = i + prefix.len();
+            out.push_str(&input[i..p_end]);
+            let rest = &input[p_end..];
+            let tok_len = rest.find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}')).unwrap_or(rest.len());
+            if tok_len > 0 {
+                out.push_str("[redacted]");
+                i = p_end + tok_len;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn redact_kv_secrets(input: &str) -> String {
+    // Specific secret-ish names only (bare `key` would eat harmless `key=enter` / `key=build.max_tasks`).
+    const KEYS: &[&str] = &[
+        "x-api-key", "api_key", "api-key", "apikey", "access_token", "refresh_token", "auth_token", "id_token", "client_secret", "private_key", "secret_key", "signing_key",
+        "password", "passwd", "secret", "token",
+    ];
+    let mut out = String::with_capacity(input.len());
+    let lower = input.to_ascii_lowercase();
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < input.len() {
+        let mut hit = None;
+        for k in KEYS {
+            if !lower[i..].starts_with(k) {
+                continue;
+            }
+            let quoted_key = i > 0 && (bytes[i - 1] == b'"' || bytes[i - 1] == b'\'');
+            let before_ok = quoted_key || i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'_' | b'-'));
+            if !before_ok {
+                continue;
+            }
+            let mut pos = i + k.len();
+            if quoted_key {
+                if pos < bytes.len() && bytes[pos] == bytes[i - 1] {
+                    pos += 1;
+                } else {
+                    continue;
+                }
+            }
+            // Skip optional horizontal whitespace before `=` or `:`.
+            while pos < bytes.len() && (bytes[pos] == b' ' || bytes[pos] == b'\t') {
+                pos += 1;
+            }
+            if pos >= bytes.len() || !(bytes[pos] == b'=' || bytes[pos] == b':') {
+                continue;
+            }
+            let sep = bytes[pos];
+            pos += 1;
+            // Don't treat URL schemes like `token://` as `k: v`.
+            if sep == b':' && pos + 1 < bytes.len() && &bytes[pos..pos + 2] == b"//" {
+                continue;
+            }
+            while pos < bytes.len() && (bytes[pos] == b' ' || bytes[pos] == b'\t') {
+                pos += 1;
+            }
+            let val_quote = if pos < bytes.len() && (bytes[pos] == b'"' || bytes[pos] == b'\'') {
+                let q = bytes[pos];
+                pos += 1;
+                Some(q)
+            } else {
+                None
+            };
+            hit = Some((pos, val_quote));
+            break;
+        }
+        if let Some((val_start, val_quote)) = hit {
+            out.push_str(&input[i..val_start]);
+            let rest = &input[val_start..];
+            let val_len = match val_quote {
+                Some(q) => rest.find(q as char).unwrap_or(rest.len()),
+                None => rest.find(|c: char| c.is_whitespace() || matches!(c, '&' | ';' | ',' | '"' | '\'' | ')' | ']' | '}')).unwrap_or(rest.len()),
+            };
+            if val_len > 0 {
+                out.push_str("[redacted]");
+                i = val_start + val_len;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn is_secret_token(word: &str) -> bool {
+    let trimmed = word.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | '.' | ':' | '(' | ')' | '[' | ']' | '{' | '}'));
+    // Known provider secret prefixes at any realistic length.
+    if trimmed.len() >= 12 && ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "sk-ant-", "sk-proj-", "lin_api_", "xoxb-", "xoxp-"].iter().any(|p| trimmed.starts_with(p)) {
+        return true;
+    }
+    // Require 64+ hex digits so 40-char git SHAs and 32-char hashes stay readable.
+    if trimmed.len() >= 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return true;
+    }
+    if trimmed.len() >= 36 && trimmed.starts_with("eyJ") && trimmed.contains('.') {
+        return true;
+    }
+    if trimmed.len() >= 40
+        && !trimmed.starts_with('/')
+        && !trimmed.starts_with("~/")
+        && !trimmed.contains("://")
+        && trimmed.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'_' | b'-'))
+    {
+        let has_digit = trimmed.bytes().any(|b| b.is_ascii_digit());
+        let has_upper = trimmed.bytes().any(|b| b.is_ascii_uppercase());
+        let has_lower = trimmed.bytes().any(|b| b.is_ascii_lowercase());
+        let has_pad = trimmed.ends_with('=');
+        let slash_count = trimmed.bytes().filter(|&b| b == b'/').count();
+        if (has_pad || (has_digit && has_upper && has_lower)) && slash_count <= 3 {
+            return true;
+        }
+    }
+    false
+}
+
+fn redact_long_tokens(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < input.len() {
+        let ch = input[i..].chars().next().unwrap();
+        if ch.is_whitespace() {
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        let end = input[i..].find(char::is_whitespace).map(|n| i + n).unwrap_or(input.len());
+        let word = &input[i..end];
+        if let Some(eq) = word.find('=')
+            && eq > 0
+            && word[..eq].bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            && is_secret_token(&word[eq + 1..])
+        {
+            out.push_str(&word[..=eq]);
+            out.push_str("[redacted]");
+        } else if is_secret_token(word) {
+            out.push_str("[redacted]");
+        } else {
+            out.push_str(word);
+        }
+        i = end;
+    }
+    out
+}
+
+/// Drain a runtime follower's stderr in the background so it never blocks
+/// the child, logging non-empty lines (capped and credential-redacted) and
+/// keeping the last line so a lost stream says why it ended.
+pub(crate) fn drain_stderr(name: String, stderr: tokio::process::ChildStderr) -> (tokio::task::JoinHandle<()>, std::sync::Arc<std::sync::Mutex<Option<String>>>) {
+    let last = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let out = last.clone();
+    let task = tokio::spawn(async move {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let mut lines = BufReader::new(stderr).lines();
+        let mut logged = 0usize;
+        while let Ok(Some(line)) = lines.next_line().await {
+            let clean: String = redact_secrets(plain(&line).trim()).chars().take(400).collect();
+            if clean.is_empty() {
+                continue;
+            }
+            *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(clean.clone());
+            if logged < 20 {
+                say!("{name} stderr: {clean}");
+                logged += 1;
+            }
+        }
+    });
+    (task, last)
+}
+
 /// Every runtime, for the apps and `wh status`: its name, whether it's
 /// followed, how many agents run in it, and whether new agents open there.
 pub fn status(m: &crate::mirror::Mirror) -> serde_json::Value {
-    let spawn = spawn_kind();
+    status_with_spawn(m, spawn_kind())
+}
+
+/// Pure in-memory runtime status using a pre-resolved `spawn` kind (no disk
+/// I/O, safe to call under the hub lock).
+pub fn status_with_spawn(m: &crate::mirror::Mirror, spawn: Kind) -> serde_json::Value {
     ALL.iter()
         .map(|&k| {
             let mut v = link_json(m, k);
@@ -240,6 +527,9 @@ impl Runtime {
     pub async fn steer(&self, session: &str, block: &str, text: &str) -> Result<()> {
         let _typing = Typing::wait(block).await?;
         let records = self.records(session, block).await?;
+        if matches!(self, Runtime::Herdr(_)) && herdr::subagents_unknown(block) {
+            anyhow::bail!("Herdr resynced and hasn't confirmed subagent state for this pane yet; wait for the next status update or queue the message");
+        }
         can_steer(&records)?;
         let text = plain(text);
         match self {
@@ -511,9 +801,22 @@ impl std::fmt::Display for PastedNoEnter {
 
 impl std::error::Error for PastedNoEnter {}
 
+/// A paste/send timed out or failed after reaching the runtime: the text may
+/// already be in the terminal, so it isn't tried again.
+#[derive(Debug)]
+pub struct MaybeTyped(pub String);
+
+impl std::fmt::Display for MaybeTyped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "it may have been typed into the pane before the runtime failed ({}): check the pane before sending again", self.0)
+    }
+}
+
+impl std::error::Error for MaybeTyped {}
+
 /// Whether an error from typing means don't type it again.
 pub fn pasted(e: &anyhow::Error) -> bool {
-    e.downcast_ref::<PastedNoEnter>().is_some()
+    e.downcast_ref::<PastedNoEnter>().is_some() || e.downcast_ref::<MaybeTyped>().is_some()
 }
 
 #[cfg(test)]
@@ -611,5 +914,71 @@ mod tests {
         assert_eq!(of("herdr:space:wheelhouse"), Kind::Herdr);
         assert_eq!(Kind::parse(" Herdr"), Some(Kind::Herdr));
         assert_eq!(Kind::parse("tmux"), None);
+    }
+
+    #[test]
+    fn pasted_flags_both_rex_and_herdr_dont_retry_errors() {
+        let rex_err: anyhow::Error = PastedNoEnter("timeout".into()).into();
+        let hc_err: anyhow::Error = MaybeTyped("hc send took over 30s".into()).into();
+        let plain_err = anyhow::anyhow!("not running");
+        assert!(pasted(&rex_err));
+        assert!(pasted(&hc_err));
+        assert!(!pasted(&plain_err));
+        assert!(hc_err.to_string().contains("may have been typed into the pane before the runtime failed"));
+        assert!(hc_err.to_string().contains("check the pane before sending again"));
+    }
+
+    #[test]
+    fn plain_link_error_never_leaks_raw_cli() {
+        assert_eq!(plain_link_error(Kind::Rex, Some("rex api call session.list -: ")), "Rex isn't running");
+        assert_eq!(plain_link_error(Kind::Herdr, Some("Herdr isn't running")), "Herdr isn't running");
+        assert_eq!(plain_link_error(Kind::Herdr, Some("hc missed events")), "Herdr dropped events; reconnecting");
+        assert_eq!(plain_link_error(Kind::Rex, Some("event stream ended: broken pipe")), "Lost connection to Rex");
+        assert_eq!(plain_link_error(Kind::Herdr, Some("hc events took over 30s")), "Herdr didn't answer in time");
+        assert_eq!(plain_link_error(Kind::Herdr, Some("unexpected exit 42")), "Can't reach Herdr right now");
+    }
+
+    #[test]
+    fn default_spawn_kind_prefers_herdr_then_installed_rex_then_herdr() {
+        assert_eq!(default_spawn_kind_with(true, true), Kind::Herdr);
+        assert_eq!(default_spawn_kind_with(true, false), Kind::Herdr);
+        assert_eq!(default_spawn_kind_with(false, true), Kind::Rex);
+        assert_eq!(default_spawn_kind_with(false, false), Kind::Herdr);
+    }
+
+    #[test]
+    fn redact_secrets_strips_credentials_and_keeps_normal_paths() {
+        // Must be preserved intact (git SHAs, harmless key= values, normal file paths).
+        let keep_cases = [
+            "commit 4af7f881234567890abcdef1234567890abcdef1 failed to cherry-pick",
+            "hc keys sent key=enter to t2",
+            "setting key=build.max_tasks updated",
+            "path=/Users/jordan/git/wheelhouse/long-project-name/src/main.rs",
+        ];
+        for raw in keep_cases {
+            assert_eq!(redact_secrets(raw), raw, "over-redacted harmless input: {raw}");
+        }
+
+        // Must be redacted across all credential formats (including short secret values).
+        let redact_cases: &[(&str, &str, &str)] = &[
+            (
+                "dial https://alice:s3cr3t@api.example.com/v1?token=abc123&api_key=xyz789",
+                "alice:s3cr3t",
+                "dial https://[redacted]@api.example.com/v1?token=[redacted]&api_key=[redacted]",
+            ),
+            ("Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.payload.sig", "eyJhbGci", "Authorization: Bearer [redacted]"),
+            ("Authorization: token ghp_short123", "ghp_short123", "Authorization: token [redacted]"),
+            ("password: x", ": x", "password: [redacted]"),
+            ("{\"token\":\"x\",\"api_key\": \"short\"}", "short", "{\"token\":\"[redacted]\",\"api_key\": \"[redacted]\"}"),
+            ("X-Api-Key: k9", "k9", "X-Api-Key: [redacted]"),
+            ("hex=deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567", "deadbeef", "hex=[redacted]"),
+            ("b64=QWxhZGRpbjpvcGVuIHNlc2FtZTEyMzQ1Njc4OTAxMjM0NTY3ODkwPQ==", "QWxhZGRp", "b64=[redacted]"),
+            ("failed with ghp_1234567890abcd", "ghp_1234567890abcd", "failed with [redacted]"),
+        ];
+        for &(raw, secret, expected) in redact_cases {
+            let red = redact_secrets(raw);
+            assert!(!red.contains(secret), "secret {secret:?} leaked in {red:?} (from {raw:?})");
+            assert_eq!(red, expected, "unexpected redaction for {raw:?}");
+        }
     }
 }

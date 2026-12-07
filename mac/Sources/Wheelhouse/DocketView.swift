@@ -132,11 +132,17 @@ struct DocketView: View {
             }
         }
         ToolbarItemGroup {
-            if d.live != nil {
+            if let l = d.live {
+                let reason = store.state?.staleReason(for: l)
+                if l.stale {
+                    StaleChip(live: l, reason: reason)
+                }
                 Button { store.openInRex(d.id) } label: { Label("Open in \(d.runtime)", systemImage: "terminal") }
-                    .help("Bring the agent's pane to the front in \(d.runtime) (O)")
+                    .disabled(reason != nil)
+                    .help(reason ?? "Bring the agent's pane to the front in \(d.runtime) (O)")
                 Button { nav.peek(d.id) } label: { Label("Peek", systemImage: "eye") }
-                    .help("Peek at the agent's pane here")
+                    .disabled(reason != nil)
+                    .help(reason ?? "Peek at the agent's pane here")
             }
         }
     }
@@ -276,10 +282,18 @@ struct DocketBody: View {
                 if embedded {
                     HStack(spacing: 8) {
                         IdText(id: d.id)
+                        StaleChip(live: d.live, reason: store.state?.staleReason(for: d.live))
                         Spacer()
-                        if d.live != nil {
-                            Button("Open in \(d.runtime)", systemImage: "terminal") { store.openInRex(d.id) }.controlSize(.small)
-                            Button { nav.peek(d.id) } label: { Image(systemName: "eye") }.controlSize(.small).help("Peek at the pane")
+                        if let l = d.live {
+                            let reason = store.state?.staleReason(for: l)
+                            Button("Open in \(d.runtime)", systemImage: "terminal") { store.openInRex(d.id) }
+                                .controlSize(.small)
+                                .disabled(reason != nil)
+                                .help(reason ?? "Bring the pane to the front in \(d.runtime)")
+                            Button { nav.peek(d.id) } label: { Image(systemName: "eye") }
+                                .controlSize(.small)
+                                .disabled(reason != nil)
+                                .help(reason ?? "Peek at the pane")
                         }
                         Button("Open Docket") { openWindow(id: "docket", value: d.id) }.controlSize(.small)
                     }
@@ -294,21 +308,38 @@ struct DocketBody: View {
                 let block = d.blockFor(x.agent)
                 let runtime = x.agent?.runtime ?? d.runtime
                 let l = x.live
+                let reason = store.state?.staleReason(for: l)
+                let answerWhy = store.state?.staleAnswerReason(for: l)
                 if l.state == .blocked {
                     Callout(tone: .blocked) {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("\(name) is waiting on you\(l.kind.map { " · \($0)" } ?? "")").font(.system(size: 13, weight: .semibold))
+                            HStack(spacing: 6) {
+                                Text("\(name) is waiting on you\(l.kind.map { " · \($0)" } ?? "")").font(.system(size: 13, weight: .semibold))
+                                if d.several { StaleChip(live: l, reason: reason) }
+                            }
                             QuestionPicker(id: d.id, block: block, live: l) {
                                 if let m = l.msg { Text(m).font(.system(size: 12.5, design: .monospaced)).foregroundStyle(K.text2).textSelection(.enabled) }
                             }
+                            if let answerWhy {
+                                Text(answerWhy).font(.system(size: 12)).foregroundStyle(K.muted).fixedSize(horizontal: false, vertical: true)
+                            }
                         }
                         Spacer(minLength: 8)
-                        if l.answerable { AnswerButtons(d: d, block: block, live: l) } else { Button("Answer in \(runtime)") { store.openInRex(d.id, block: block) } }
+                        if l.answerable {
+                            AnswerButtons(d: d, block: block, live: l)
+                        } else {
+                            Button("Answer in \(runtime)") { store.openInRex(d.id, block: block) }
+                                .disabled(reason != nil)
+                                .help(reason ?? "Answer in \(runtime)")
+                        }
                     }
                 } else if l.state == .error {
                     Callout(tone: .error) {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("\(name) failed").font(.system(size: 13, weight: .semibold))
+                            HStack(spacing: 6) {
+                                Text("\(name) failed").font(.system(size: 13, weight: .semibold))
+                                if d.several { StaleChip(live: l, reason: reason) }
+                            }
                             if let m = l.msg { Text(m).font(.system(size: 12.5)).foregroundStyle(K.text2).textSelection(.enabled) }
                         }
                     }
@@ -487,16 +518,18 @@ struct AnswerButtons: View {
     @State private var busy: Bool?
 
     var body: some View {
+        let l = live ?? d.live
+        let reason = store.state?.staleReason(for: l)
         HStack(spacing: 6) {
             Button(busy == true ? "Approving…" : "Approve") { go(true) }
                 .buttonStyle(.borderedProminent)
                 .tint(K.accent)
-                .help("Approve: \((live ?? d.live)?.msg ?? "")")
+                .help(reason ?? "Approve: \(l?.msg ?? "")")
             Button(busy == false ? "Denying…" : "Deny") { go(false) }
-                .help("Deny (Esc in the pane)")
+                .help(reason ?? "Deny (Esc in the pane)")
         }
         .controlSize(small ? .small : .regular)
-        .disabled(busy != nil)
+        .disabled(busy != nil || reason != nil)
     }
 
     private func go(_ approve: Bool) {
@@ -587,6 +620,7 @@ struct Properties: View {
                         HStack(spacing: 6) {
                             LiveIcon(state: a.live?.state ?? .idle, size: 12)
                             Text(a.live.map { "\($0.state.word)\($0.since.map { " · \(ago($0))" } ?? "")" } ?? (a.on ? "Not running" : "Ended\(a.left.map { " · \($0)" } ?? "")"))
+                                .lineLimit(1)
                             if d.canStartAgent {
                                 Button(on > 0 ? "Add one…" : "Start one…") { nav.starting = d.id }.buttonStyle(.link)
                                     .help(on > 0 ? "Add an agent beside the \(plural(on, "one")) on this docket, in a new \(store.spawnRuntime) pane" : "Start an agent on this docket again, in a new \(store.spawnRuntime) pane")
@@ -594,14 +628,22 @@ struct Properties: View {
                         }
                     }
                     prop(a.runtime) {
+                        let reason = store.state?.staleReason(for: a.live)
                         Button {
-                            if a.live != nil { store.openInRex(d.id, block: d.blockFor(a)) }
+                            if let l = a.live, !l.stale { store.openInRex(d.id, block: d.blockFor(a)) }
                         } label: {
-                            HStack(spacing: 6) { SessionIcon(name: a.rexSession, size: 14); Text(a.place) }
+                            HStack(spacing: 6) {
+                                SessionIcon(name: a.rexSession, size: 14)
+                                if a.live?.stale == true {
+                                    Text("\(a.place) · lost").foregroundStyle(K.muted)
+                                } else {
+                                    Text(a.place)
+                                }
+                            }
                         }
                         .buttonStyle(.plain)
-                        .disabled(a.live == nil)
-                        .help(a.live == nil ? "" : "Show the pane in \(a.runtime)")
+                        .disabled(a.live == nil || reason != nil)
+                        .help(reason ?? (a.live == nil ? "" : "Open the pane in \(a.runtime)"))
                     }
                     if let cwd = a.cwd {
                         prop("Folder") {
@@ -829,6 +871,7 @@ struct AgentLine: View {
 
     var body: some View {
         let l = a.live
+        let reason = store.state?.staleReason(for: l)
         let block = d.blockFor(a)
         HStack(alignment: .top, spacing: 10) {
             AppAvatar(app: a.app, size: 20).padding(.top, 1)
@@ -841,6 +884,7 @@ struct AgentLine: View {
                     Text(a.runtime).font(.system(size: 10.5, weight: .medium)).foregroundStyle(.secondary)
                         .padding(.horizontal, 6).padding(.vertical, 1)
                         .overlay(Capsule().strokeBorder(K.line))
+                    StaleChip(live: l, reason: reason)
                 }
                 .font(.system(size: 12))
                 HStack(spacing: 6) {
@@ -875,9 +919,11 @@ struct AgentLine: View {
                 HStack(spacing: 6) {
                     Button("Open in \(a.runtime)", systemImage: "terminal") { store.openInRex(d.id, block: block) }
                         .labelStyle(.iconOnly)
-                        .help("Bring \(a.label)'s pane to the front in \(a.runtime)")
+                        .disabled(reason != nil)
+                        .help(reason ?? "Bring \(a.label)'s pane to the front in \(a.runtime)")
                     Button { nav.peek(d.id, block: block) } label: { Image(systemName: "eye") }
-                        .help("Peek at \(a.label)'s pane here")
+                        .disabled(reason != nil)
+                        .help(reason ?? "Peek at \(a.label)'s pane here")
                 }
                 .controlSize(.small)
             }
@@ -919,9 +965,12 @@ struct Composer: View {
 
     var body: some View {
         let kind = Compose.kind(text)
-        let agents = d.onAgents.filter { $0.live != nil }.map { (pane: $0.pane, role: $0.role, app: $0.app) }
+        let onLive = d.onAgents.filter { $0.live != nil }
+        let agents = onLive.map { (pane: $0.pane, role: $0.role, app: $0.app) }
+        let staleReasons = onLive.map { store.state?.staleReason(for: $0.live) }
         let sugg = Compose.suggestions(text, agents: agents, docket: d.id)
-        let warn = Compose.warning(text, agents: agents)
+        let warn = Compose.warning(text, agents: agents, stale: staleReasons)
+        let staleWhy = store.state?.staleReason(for: d.live)
         let blank = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let trayWarn = tray.contains { $0.failure != nil } ? "Remove the image that couldn't be added" : !Images.ready(tray) ? "Adding the images…" : nil
         VStack(alignment: .leading, spacing: 8) {
@@ -951,6 +1000,12 @@ struct Composer: View {
                 }
             }
             Editor(text: $text, placeholder: tray.isEmpty ? "Leave a note… (Markdown) · @agent, /ask, /decide, /task · paste or drop images" : "Say what they show, or @agent what to do with them", minHeight: 40, maxHeight: 240, onSubmit: send, onImages: { images, _ in add(images) })
+            if let staleWhy, warn == nil {
+                Text(staleWhy)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(K.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             HStack {
                 Button { add(Images.pick()) } label: { Image(systemName: "paperclip") }
                     .buttonStyle(.borderless)
@@ -966,6 +1021,7 @@ struct Composer: View {
                     .tint(K.accent)
                     .controlSize(.small)
                     .disabled((blank && tray.isEmpty) || busy || warn?.blocked == true || trayWarn != nil)
+                    .help(warn?.blocked == true ? warn!.text : "")
             }
         }
         .padding(12)

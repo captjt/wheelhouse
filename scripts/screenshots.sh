@@ -17,7 +17,7 @@
 # The hub follows that world through scripts/fake-rex and scripts/fake-hc, with its own HOME,
 # state, socket and port; GitHub and Linear are stand-ins and nothing
 # notifies. Your own Rex, hub and config are left alone. Needs jq, Node 22
-# or later, and Google Chrome. Run it again after changing a layout; then
+# or later, and uv (for Playwright WebKit). Run it again after changing a layout; then
 # upload docs/images/social-preview.png in the repo's Settings, under
 # Social preview.
 #
@@ -49,7 +49,10 @@ trap cleanup EXIT
 (cd "$root/web" && npm run build --silent >/dev/null)
 cargo build --release --quiet --manifest-path "$root/Cargo.toml"
 wh="$root/target/release/wh"
-chrome="${CHROME:-/Applications/Google Chrome.app/Contents/MacOS/Google Chrome}"
+real_home="$HOME"
+shot_py() {
+  HOME="$real_home" uv run --with playwright --with pillow python -I "$here/shot.py" "$@"
+}
 mkdir -p "$images" "$demo/home/code/acme-api" "$demo/home/code/storefront" "$demo/home/code/acme-web" "$demo/state"
 # Herdr has nothing open until the Rex agents have their dockets, so their
 # numbers stay the same (the Mac app's shots pick dockets by number).
@@ -411,117 +414,51 @@ sleep 2
 # up with a box and numbered pins, sent with an instruction; then its
 # screenshot of what it built, attached against that. Rendered from
 # scripts/screens/hero.html, as a page of the made-up world.
-for v in hero marked built; do
-  # A profile of its own and a mock keychain, as for the social preview below.
-  "$chrome" --headless=new --disable-gpu --hide-scrollbars --use-mock-keychain --password-store=basic --no-first-run \
-    --window-size=1280,800 --user-data-dir="$demo/chrome" --screenshot="$demo/$v.png" "file://$here/screens/hero.html?$v" >/dev/null 2>&1
-done
-stage() { curl -fsS -H 'x-wheelhouse: 1' --data-binary @"$demo/$1.png" "$base/api/images?name=$2" | jq -r .digest; }
-hero=$(stage hero hero.png)
-marked=$(stage marked hero.png)
-api -X POST "$base/api/dockets/$L/compose" -d "$(jq -n --arg m "$marked" --arg o "$hero" '{text: "@landing build the hero like this: the copy and the plans are final.", images: [{digest: $m, name: "hero.png", original: $o,
-  caption: "The new pricing hero: three plans, Team picked",
-  pins: [{n: 1, note: "Yearly and monthly as a toggle, yearly first"}, {n: 2, note: "One filled button, on Team only; the others outlined"}]}]}')" >/dev/null
-ref=$(api "$base/api/dockets/$L/images" | jq -r '[.images[] | select(.image == "reference")][0].seq')
-api -X POST "$base/api/dockets/$L/artifacts" -d "$(jq -n --rawfile b <(base64 <"$demo/built.png") --argjson ref "$ref" \
-  '{name: "hero-built.png", title: "The hero as built", content: ($b | gsub("\\s"; "")), against: $ref, block: "herdr:t1"}')" >/dev/null
+stage_hero_images() {
+  stage() { curl -fsS -H 'x-wheelhouse: 1' --data-binary @"$demo/$1.png" "$base/api/images?name=$2" | jq -r .digest; }
+  hero=$(stage hero hero.png)
+  marked=$(stage marked hero.png)
+  api -X POST "$base/api/dockets/$L/compose" -d "$(jq -n --arg m "$marked" --arg o "$hero" '{text: "@landing build the hero like this: the copy and the plans are final.", images: [{digest: $m, name: "hero.png", original: $o,
+    caption: "The new pricing hero: three plans, Team picked",
+    pins: [{n: 1, note: "Yearly and monthly as a toggle, yearly first"}, {n: 2, note: "One filled button, on Team only; the others outlined"}]}]}')" >/dev/null
+  ref=$(api "$base/api/dockets/$L/images" | jq -r '[.images[] | select(.image == "reference")][0].seq')
+  api -X POST "$base/api/dockets/$L/artifacts" -d "$(jq -n --rawfile b <(base64 <"$demo/built.png") --argjson ref "$ref" \
+    '{name: "hero-built.png", title: "The hero as built", content: ($b | gsub("\\s"; "")), against: $ref, block: "herdr:t1"}')" >/dev/null
+}
+
+render_hero_images() {
+  cat >"$demo/hero-manifest.json" <<EOF
+[
+  {"url": "file://$here/screens/hero.html?hero", "out": "$demo/hero.png", "scheme": "light", "size": "hero"},
+  {"url": "file://$here/screens/hero.html?marked", "out": "$demo/marked.png", "scheme": "light", "size": "hero"},
+  {"url": "file://$here/screens/hero.html?built", "out": "$demo/built.png", "scheme": "light", "size": "hero"}
+]
+EOF
+  shot_py --batch "$demo/hero-manifest.json" >/dev/null
+}
 
 if [ -n "$serve" ]; then
+  if command -v uv >/dev/null 2>&1 && render_hero_images 2>/dev/null; then
+    stage_hero_images
+  else
+    echo "note: skipped demo hero images (Playwright WebKit not available)" >&2
+  fi
   echo "The made-up world's hub: $base (Ctrl-C stops it)"
   wait "$hub"
   exit 0
 fi
 
+render_hero_images
+stage_hero_images
+
 # --- The shots ---------------------------------------------------------------
 
-shot() { node "$here/shot.mjs" "$@" >/dev/null && echo "wrote ${2#"$root"/}"; }
-# Scroll the docket to its intent, past the title, for the hero shot.
-intent_js='document.querySelector(".docket-main")?.scrollTo(0, 0)'
-record_js='document.querySelector(".verify-chip")?.click(); new Promise(r => setTimeout(r, 900))'
-runtimes_js='document.getElementById("set-runtimes")?.scrollIntoView(); new Promise(r => setTimeout(r, 300))'
-# Memory: acme/api's list with webhook-retries open, the map, and what an
-# agent would get for a question.
 short=$(printf %s "${retries#sha256:}" | cut -c1-12)
-mem="#/memory/acme/api/@$short"
-map_js="[...document.querySelectorAll('[aria-label=View] button')].find(b => b.textContent === 'Map')?.click(); new Promise(r => setTimeout(r, 2500))"
-ask_js="(async () => {
-  const i = document.querySelector('.mem-ask input');
-  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(i, 'Why did the migration fail on the replica?');
-  i.dispatchEvent(new Event('input', { bubbles: true }));
-  await new Promise(r => setTimeout(r, 200));
-  [...document.querySelectorAll('.mem-ask button')].find(b => b.textContent === 'Preview')?.click();
-  await new Promise(r => setTimeout(r, 1500));
-})()"
-artifact_js='[...document.querySelectorAll(".art-card")].find(c => c.textContent.includes("Retry design"))?.click(); new Promise(r => setTimeout(r, 900))'
-# Images: a screenshot pasted into the composer and marked up (a box, an
-# arrow, two pins and their notes); the docket with what was sent and the
-# screenshot kept against it; and the two side by side.
-markup_js="(async () => {
-  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-  const file = new File([await (await fetch('/api/blobs/$hero?name=hero.png')).blob()], 'hero.png', { type: 'image/png' });
-  const ta = document.querySelector('.composer textarea');
-  ta.scrollIntoView({ block: 'center' });
-  ta.focus();
-  const dt = new DataTransfer();
-  dt.items.add(file);
-  ta.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
-  await sleep(1500);
-  document.querySelector('.img-thumb').click();
-  await sleep(1200);
-  const c = document.querySelector('.markup-canvas');
-  const r = c.getBoundingClientRect();
-  const at = (x, y) => ({ clientX: r.left + r.width * x, clientY: r.top + r.height * y });
-  const ev = (type, p) => c.dispatchEvent(new PointerEvent(type, { ...p, bubbles: true, pointerId: 1, isPrimary: true, button: 0 }));
-  // A frame between each step, so the editor draws what it's dragged so far.
-  const drag = async (a, b) => {
-    ev('pointerdown', a);
-    await sleep(40);
-    for (let i = 1; i <= 6; i++) { ev('pointermove', { clientX: a.clientX + (b.clientX - a.clientX) * i / 6, clientY: a.clientY + (b.clientY - a.clientY) * i / 6 }); await sleep(40); }
-    ev('pointerup', b);
-    await sleep(80);
-  };
-  const tool = async (k) => { window.dispatchEvent(new KeyboardEvent('keydown', { key: k })); await sleep(60); };
-  const click = async (p) => { ev('pointerdown', p); ev('pointerup', p); await sleep(60); };
-  await tool('b'); await drag(at(0.385, 0.305), at(0.615, 0.375));
-  await tool('n'); await click(at(0.64, 0.34)); await click(at(0.625, 0.735));
-  await tool('a'); await drag(at(0.84, 0.9), at(0.655, 0.765));
-  const set = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
-  const notes = ['Yearly and monthly as a toggle, yearly first', 'One filled button, on Team only; the others outlined'];
-  document.querySelectorAll('.markup-pin textarea').forEach((t, i) => { set.call(t, notes[i]); t.dispatchEvent(new Event('input', { bubbles: true })); });
-})()"
-images_js='document.querySelector(".activity")?.lastElementChild?.scrollIntoView({ block: "end" }); new Promise(r => setTimeout(r, 400))'
-compare_js='[...document.querySelectorAll(".art-card")].find(c => c.textContent.includes("The hero as built"))?.click(); new Promise(r => setTimeout(r, 1500))'
-for look in light dark; do
-  shot "$base/#/d/$L" "$images/images-markup-$look.png" "$look" desktop "$markup_js"
-  shot "$base/#/d/$L" "$images/images-$look.png" "$look" desktop "$images_js"
-  shot "$base/#/d/$L" "$images/images-compare-$look.png" "$look" desktop "$compare_js"
-  shot "$base/#/d/$L" "$images/phone-images-$look.png" "$look" phone \
-    "[...document.querySelectorAll('.docket-seg button')].find(b => b.textContent === 'Docket')?.click(); new Promise(r => setTimeout(r, 600)).then(() => { [...document.querySelectorAll('.act-image')].pop()?.scrollIntoView({ block: 'center' }); return new Promise(r => setTimeout(r, 400)); })"
-done
-
-for look in light dark; do
-  [ "$only" = images ] && break
-  shot "$base/#/d/$W" "$images/docket-$look.png" "$look" desktop "$intent_js"
-  shot "$base/#/inbox" "$images/inbox-$look.png" "$look" desktop
-  shot "$base/#/reviews" "$images/reviews-$look.png" "$look" desktop
-  shot "$base/#/d/$W" "$images/record-$look.png" "$look" desktop "$record_js"
-  shot "$base/#/recap" "$images/recap-$look.png" "$look" desktop
-  shot "$base/$mem" "$images/memory-$look.png" "$look" desktop
-  shot "$base/$mem" "$images/memory-map-$look.png" "$look" desktop "$map_js"
-  shot "$base/#/memory/acme/api" "$images/memory-ask-$look.png" "$look" desktop "$ask_js"
-  shot "$base/#/memory/acme/api" "$images/phone-memory-$look.png" "$look" phone
-  shot "$base/#/d/$W/changes" "$images/changes-$look.png" "$look" desktop
-  shot "$base/#/d/$W" "$images/call-$look.png" "$look" desktop 'document.querySelector(".calls")?.scrollIntoView({block: "start"})'
-  shot "$base/#/settings" "$images/settings-$look.png" "$look" desktop
-  shot "$base/#/settings" "$images/runtimes-$look.png" "$look" desktop "$runtimes_js"
-  shot "$base/#/agents" "$images/agents-$look.png" "$look" desktop
-  shot "$base/#/d/$L" "$images/docket-herdr-$look.png" "$look" desktop "$intent_js"
-  shot "$base/#/d/$W" "$images/phone-chat-$look.png" "$look" phone
-  shot "$base/#/inbox" "$images/phone-inbox-$look.png" "$look" phone
-  shot "$base/#/view/active" "$images/phone-active-$look.png" "$look" phone
-  shot "$base/#/d/$W" "$images/phone-artifact-$look.png" "$look" phone \
-    "[...document.querySelectorAll('.docket-seg button')].find(b => b.textContent === 'Docket')?.click(); new Promise(r => setTimeout(r, 600)).then(() => { $artifact_js })"
-done
+if [ "$only" = images ]; then
+  shot_py --world "$base" "$images" --only images | sed "s|$root/||"
+else
+  shot_py --world "$base" "$images" | sed "s|$root/||"
+fi
 
 # Wheelhouse.app, against the same world: it renders its own windows (kept
 # behind yours; the app never takes the keyboard). Needs Xcode 26, and
@@ -540,9 +477,5 @@ fi
 
 # The social preview card shows docket-dark.png, so render it after.
 [ "$only" = images ] && exit 0
-# A profile of its own: never your Chrome's, which may be open.
-# A mock keychain too: no Keychain prompt for "Chrome Safe Storage".
-"$chrome" --headless=new --disable-gpu --hide-scrollbars --use-mock-keychain --password-store=basic --no-first-run \
-  --window-size=1280,640 --user-data-dir="$demo/chrome" \
-  --screenshot="$images/social-preview.png" "file://$images/social-preview.html" >/dev/null 2>&1
+shot_py "file://$images/social-preview.html" "$images/social-preview.png" dark social >/dev/null
 echo "wrote docs/images/social-preview.png"

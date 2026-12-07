@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { post } from "./api";
+import { get, orderRuntimes, post, type ApiError } from "./api";
 import {
   AGENTS,
   PLAN_MODES,
@@ -30,9 +30,34 @@ import {
 import { diffCounts, foldDiff, lineDiff } from "./diff";
 import { MarkdownEditor, markdownKeys, type EditorHandle } from "./Editor";
 import { IconBuild, IconFile, IconPR, IconPause, IconPlay, IconPlus, IconSettings, IconShield } from "./icons";
-import { useData, useHub } from "./live";
-import type { Change } from "./follow";
+import { useChanges, useData, useHub } from "./live";
 import { LargeTitle } from "./mobile";
+import {
+  brokenBanner,
+  brokenBanners,
+  canSaveDraft,
+  captureExpect,
+  controlLockReason,
+  normalizeBroken,
+  sectionBrokenReason,
+  settingsFollow,
+  settingsViewFollow,
+  conflictFrom409,
+  docChangedInEvent,
+  docConflictFrom409,
+  extractExpect,
+  fetchHistory,
+  fieldConflictOnLiveUpdate,
+  keepMineExpect,
+  readHistory,
+  restoreHistory,
+  schemaValue,
+  type BrokenConfig,
+  type DocNotice,
+  type FieldConflict,
+  type HistoryEntry,
+  type SettingsSchema,
+} from "./settings/api";
 import { InlineMd, Kbd, Modal, useToast } from "./ui";
 
 /**
@@ -53,30 +78,51 @@ const SECTIONS: [string, string][] = [
   ["files", "Where these live"],
 ];
 
-/** What each part of Settings needs: the view, and how to change it. */
+/** What each part of Settings needs: the view, schema, live events, and how to change it. */
 type Ctl = {
   s: Settings;
-  /** Send a patch; `where` names what it's for, so a refusal shows beside it. Resolves to the new view, or null. */
-  change: (where: string, patch: Record<string, unknown>, done?: string | ((s: Settings) => string)) => Promise<Settings | null>;
+  schema: SettingsSchema | null;
+  /** Send a patch with compare-and-set `expect`; `where` names what it's for. Resolves to the new view, or null. */
+  change: (
+    where: string,
+    patch: Record<string, unknown>,
+    done?: string | ((s: Settings) => string),
+    expectOverride?: Record<string, unknown>,
+  ) => Promise<Settings | null>;
   /** POST elsewhere (pauses, Review's post mode), with the same inline errors. */
   act: (where: string, url: string, body: unknown, done: string) => Promise<boolean>;
   errs: Record<string, string>;
+  conflicts: Record<string, FieldConflict>;
+  clearConflict: (where: string) => void;
+  keepMine: (where: string) => void;
+  lastEvent: { seq: number; changed: Set<string> };
   busy: string | null;
+  lockFor: (key: string) => string | null;
+  sectionLock: (id: string) => string | null;
   openDoc: (id: string, fresh?: string) => void;
+  openHistory: (file?: string) => void;
 };
-
-const SETTINGS_FOLLOW = (c: Change) => c.anyDocket || c.types.has("team") || c.types.has("build") || c.types.has("review");
 
 export function SettingsView({ section }: { section?: string }) {
   const hub = useHub();
   const toast = useToast();
-  // Settings change by your hand (each change reloads it), with a team, or as
-  // Build and Review pause; the runtimes' agent counts move on their own.
-  const { data, error, reload } = useData<Settings>("/api/settings", SETTINGS_FOLLOW, { every: 30_000 });
+  // Follow live `settings` events (and debounced runtime `live` mirror updates for Runtimes),
+  // never docket/turn/build/review chatter.
+  const { data, error, reload } = useData<Settings>("/api/settings", settingsViewFollow, { gap: 1000 });
+  const { data: schema, reload: reloadSchema } = useData<SettingsSchema>("/api/settings/schema", settingsFollow, { gap: 200 });
   const [errs, setErrs] = useState<Record<string, string>>({});
+  const [conflicts, setConflicts] = useState<Record<string, FieldConflict>>({});
   const [busy, setBusy] = useState<string | null>(null);
   const [doc, setDoc] = useState<{ id: string; fresh?: string } | null>(null);
+  const [historyFile, setHistoryFile] = useState<string | null>(null);
+  const [lastEvent, setLastEvent] = useState<{ seq: number; changed: Set<string> }>({ seq: 0, changed: new Set() });
   const [here, setHere_] = useState(section || "orders");
+
+  useChanges((c) => {
+    if (c.types.has("settings") && c.settingsChanged.size > 0) {
+      setLastEvent((prev) => ({ seq: prev.seq + 1, changed: new Set(c.settingsChanged) }));
+    }
+  });
 
   // Going to a section (from ⌘K or the list beside), once the page is there.
   useEffect(() => {
@@ -92,30 +138,95 @@ export function SettingsView({ section }: { section?: string }) {
       else delete n[where];
       return n;
     });
+  const setConflict = (where: string, c: FieldConflict | null) =>
+    setConflicts((prev) => {
+      const n = { ...prev };
+      if (c) n[where] = c;
+      else delete n[where];
+      return n;
+    });
+
+  const doChange = (
+    where: string,
+    patch: Record<string, unknown>,
+    done?: string | ((s: Settings) => string),
+    expectOverride?: Record<string, unknown>,
+  ): Promise<Settings | null> => {
+    if (!schema && !expectOverride) return Promise.resolve(null);
+    setBusy(where);
+    const expect = extractExpect(schema, patch, expectOverride);
+    const payload = Object.keys(expect).length > 0 ? { ...patch, expect } : patch;
+    return post<Settings>("/api/settings", payload).then(
+      (s) => {
+        setBusy(null);
+        settle(where, null);
+        setConflict(where, null);
+        const msg = typeof done === "function" ? done(s) : done;
+        if (msg) toast(msg);
+        reload();
+        reloadSchema();
+        hub.reload();
+        return s;
+      },
+      (e: ApiError) => {
+        setBusy(null);
+        const c = conflictFrom409(e, patch, done);
+        if (c) {
+          settle(where, null);
+          setConflict(where, c);
+          reload();
+          reloadSchema();
+        } else {
+          settle(where, e.message);
+        }
+        return null;
+      },
+    );
+  };
+
+  const activeBroken: BrokenConfig[] = (() => {
+    const list = normalizeBroken(schema?.broken);
+    if (list.length > 0) return list;
+    const out: BrokenConfig[] = [];
+    if (data?.set_error) out.push({ file: "settings.json", error: data.set_error });
+    if (data?.review.error) out.push({ file: "review.lua", error: data.review.error });
+    if (data?.build.error) out.push({ file: "build.lua", error: data.build.error });
+    return out;
+  })();
+
   const ctl: Ctl | null = data && {
     s: data,
+    schema,
     errs,
-    busy,
-    openDoc: (id, fresh) => setDoc({ id, fresh }),
-    change: (where, patch, done) => {
-      setBusy(where);
-      return post<Settings>("/api/settings", patch).then(
-        (s) => {
-          setBusy(null);
-          settle(where, null);
-          const msg = typeof done === "function" ? done(s) : done;
-          if (msg) toast(msg);
-          reload();
-          hub.reload();
-          return s;
+    conflicts,
+    clearConflict: (where) => setConflict(where, null),
+    keepMine: (where) => {
+      const c = conflicts[where];
+      if (!c?.retryPatch) {
+        setConflict(where, null);
+        return;
+      }
+      const ov = keepMineExpect(schema, c);
+      if (ov) {
+        doChange(where, c.retryPatch, c.done, ov);
+        return;
+      }
+      // File-level conflict (e.g. `file:settings.json`): re-read schema and re-pin patched keys.
+      get<SettingsSchema>("/api/settings/schema").then(
+        (fresh) => {
+          reloadSchema();
+          doChange(where, c.retryPatch!, c.done, extractExpect(fresh, c.retryPatch!));
         },
-        (e: Error) => {
-          setBusy(null);
-          settle(where, e.message);
-          return null;
-        },
+        () => doChange(where, c.retryPatch!, c.done),
       );
     },
+    lastEvent,
+    busy,
+    lockFor: (key) => controlLockReason(schema, activeBroken, key),
+    sectionLock: (id) => sectionBrokenReason(activeBroken, id),
+    openDoc: (id, fresh) => setDoc({ id, fresh }),
+    openHistory: (file) => setHistoryFile(file ?? "settings.json"),
+    change: doChange,
     act: (where, url, body, done) => {
       setBusy(where);
       return post(url, body).then(
@@ -124,6 +235,7 @@ export function SettingsView({ section }: { section?: string }) {
           settle(where, null);
           toast(done);
           reload();
+          reloadSchema();
           hub.reload();
           return true;
         },
@@ -183,13 +295,7 @@ export function SettingsView({ section }: { section?: string }) {
           </nav>
           <div className="set-scroll" ref={scroller}>
             <div className="set-col">
-              {[data.set_error && `Your settings.json doesn't read, so nothing in it applies: ${data.set_error}`, data.build.error && `build.lua: ${data.build.error}`, data.review.error && `review.lua: ${data.review.error}`]
-                .filter(Boolean)
-                .map((m) => (
-                  <div key={m as string} className="callout callout-error set-callout">
-                    <span>{m}</span>
-                  </div>
-                ))}
+              <BrokenBanner schema={schema} data={data} onOpenHistory={(file) => setHistoryFile(file)} />
               <Orders c={ctl!} />
               <Gates c={ctl!} />
               <Runtimes c={ctl!} />
@@ -207,7 +313,14 @@ export function SettingsView({ section }: { section?: string }) {
           fresh={doc.fresh}
           known={data?.docs.find((d) => d.id === doc.id)}
           onClose={() => setDoc(null)}
-          onSaved={() => (reload(), hub.reload())}
+          onSaved={() => (reload(), reloadSchema(), hub.reload())}
+        />
+      )}
+      {historyFile !== null && (
+        <HistoryModal
+          file={historyFile}
+          onClose={() => setHistoryFile(null)}
+          onRestored={() => (reload(), reloadSchema(), hub.reload())}
         />
       )}
     </div>
@@ -216,7 +329,149 @@ export function SettingsView({ section }: { section?: string }) {
 
 // ---- small parts ----
 
-function Section({ id, title, lead, action, children }: { id: string; title: string; lead?: ReactNode; action?: ReactNode; children: ReactNode }) {
+function IconSync({ size = 13 }: { size?: number }) {
+  return (
+    <svg className="set-conflict-icon" width={size} height={size} viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <path d="M13.5 8a5.5 5.5 0 0 1-9.39 3.89M2.5 8a5.5 5.5 0 0 1 9.39-3.89" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+      <path d="M12.2 2.2v2.4H9.8M3.8 13.8v-2.4h2.4" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+function LockNote({ reason }: { reason?: string | null }) {
+  if (!reason) return null;
+  return <div className="set-lock-note">{reason}</div>;
+}
+
+function BrokenBanner({ schema, data, onOpenHistory }: { schema: SettingsSchema | null; data: Settings; onOpenHistory: (file: string) => void }) {
+  const fromSchema = brokenBanners(schema?.broken);
+  const items =
+    fromSchema.length > 0
+      ? fromSchema
+      : [
+          data.set_error ? brokenBanner({ file: "settings.json", error: data.set_error }) : null,
+          data.review.error ? brokenBanner({ file: "review.lua", error: data.review.error }) : null,
+          data.build.error ? brokenBanner({ file: "build.lua", error: data.build.error }) : null,
+        ].filter((b): b is NonNullable<typeof b> => b !== null);
+  if (items.length === 0) return null;
+  return (
+    <>
+      {items.map((item) => (
+        <div key={item.file} className="set-broken" role="alert">
+          <div className="set-broken-main">
+            <div className="set-broken-head">{item.heading}</div>
+            {item.detail && <div className="set-broken-detail">{item.detail}</div>}
+          </div>
+          <button className="btn btn-small set-broken-action" onClick={() => onOpenHistory(item.canHistory ? item.file : "settings.json")}>
+            Open history
+          </button>
+        </div>
+      ))}
+    </>
+  );
+}
+
+function ConflictNotice({ conflict, busy, onKeep, onUse }: { conflict: FieldConflict; busy?: boolean; onKeep: () => void; onUse: () => void }) {
+  const [expanded, setExpanded] = useState(false);
+  return (
+    <div className="set-conflict" role="status">
+      <span className="set-conflict-body" title={conflict.fullValue} onClick={() => setExpanded((v) => !v)}>
+        <IconSync size={13} />
+        <span className={`set-conflict-text${expanded ? " expanded" : ""}`}>{conflict.label}</span>
+      </span>
+      <span className="set-conflict-acts">
+        <button className="btn btn-small" disabled={busy} onClick={onKeep}>
+          Keep mine
+        </button>
+        <button className="btn btn-small" disabled={busy} onClick={onUse}>
+          Use theirs
+        </button>
+      </span>
+    </div>
+  );
+}
+
+function HistoryModal({ file, onClose, onRestored }: { file: string; onClose: () => void; onRestored: () => void }) {
+  const toast = useToast();
+  const [entries, setEntries] = useState<HistoryEntry[] | null>(null);
+  const [selected, setSelected] = useState<string | null>(null);
+  const [preview, setPreview] = useState<string>("");
+  const [err, setErr] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    fetchHistory(file).then(
+      (list) => {
+        setEntries(list);
+        if (list.length > 0) setSelected(list[0].id);
+      },
+      (e: Error) => setErr(e.message),
+    );
+  }, [file]);
+
+  useEffect(() => {
+    if (!selected) {
+      setPreview("");
+      return;
+    }
+    readHistory(selected).then(
+      (txt) => (setPreview(txt), setErr(null)),
+      (e: Error) => setErr(e.message),
+    );
+  }, [selected]);
+
+  const doRestore = () => {
+    if (!selected || busy) return;
+    setBusy(true);
+    const base = entries?.find((e) => e.id === selected)?.target_hash;
+    restoreHistory(selected, base).then(
+      (r) => {
+        setBusy(false);
+        toast(`Restored ${r.file} from backup`);
+        onRestored();
+        onClose();
+      },
+      (e: Error) => (setBusy(false), setErr(e.message)),
+    );
+  };
+
+  return (
+    <Modal onClose={onClose} className="hist-modal">
+      <div className="hist-head">
+        <span className="hist-title">History · {file}</span>
+        <button className="btn btn-small btn-ghost" onClick={onClose}>
+          Close
+        </button>
+      </div>
+      {entries === null && !err ? (
+        <div className="hist-empty">Loading backups…</div>
+      ) : entries && entries.length === 0 ? (
+        <div className="hist-empty">No backups for {file} yet.</div>
+      ) : (
+        <div className="hist-body">
+          <div className="hist-list">
+            {(entries ?? []).map((e) => (
+              <button key={e.id} className={`hist-item${selected === e.id ? " on" : ""}`} onClick={() => setSelected(e.id)}>
+                <span>{e.at || e.id}</span>
+                <span className="hist-item-meta">{e.bytes} bytes</span>
+              </button>
+            ))}
+          </div>
+          <pre className="hist-preview">{preview}</pre>
+        </div>
+      )}
+      {err && <div className="set-err doc-err">{err}</div>}
+      <div className="hist-foot">
+        <span className="muted small">Restoring keeps the current file in .history first.</span>
+        <button className="btn btn-small btn-primary" disabled={!selected || busy} onClick={doRestore}>
+          {busy ? "Restoring…" : "Restore selected"}
+        </button>
+      </div>
+    </Modal>
+  );
+}
+
+function Section({ id, title, lead, lockReason, action, children }: { id: string; title: string; lead?: ReactNode; lockReason?: string | null; action?: ReactNode; children: ReactNode }) {
   return (
     <section className="set-section" id={`set-${id}`}>
       <div className="set-head">
@@ -225,29 +480,37 @@ function Section({ id, title, lead, action, children }: { id: string; title: str
         {action}
       </div>
       {lead && <p className="set-lead">{lead}</p>}
+      <LockNote reason={lockReason} />
       {children}
     </section>
   );
 }
 
 function Err({ c, where }: { c: Ctl; where: string }) {
+  const conflict = c.conflicts[where];
   const e = c.errs[where];
-  return e ? <div className="set-err">{e}</div> : null;
+  return (
+    <>
+      {conflict && <ConflictNotice conflict={conflict} busy={c.busy === where} onKeep={() => c.keepMine(where)} onUse={() => c.clearConflict(where)} />}
+      {e && <div className="set-err">{e}</div>}
+    </>
+  );
 }
 
 /** "Set here", quietly, and the way back to the Lua's. */
 function Here({ c, paths, part, where, what }: { c: Ctl; paths: Path[]; part: "build" | "review"; where: string; what: string }) {
   if (!paths.some((p) => setHere(c.s.set, p))) return null;
   const lua = c.s[part].lua_exists ? `${part}.lua's` : "the default";
+  const lock = paths.map((p) => c.lockFor(p.join("."))).find(Boolean) ?? null;
   return (
     <span className="set-here">
       Set here
       <span className="act-dot">·</span>
       <button
         className="set-link"
-        disabled={c.busy === where}
+        disabled={c.busy === where || !!lock}
         onClick={() => c.change(where, mergePatches(...paths.filter((p) => setHere(c.s.set, p)).map((p) => patchAt(p, null))), `${what}: back to ${lua}`)}
-        title={`Take this out of settings.json, so ${part}.lua (or the default) decides`}
+        title={lock ?? `Take this out of settings.json, so ${part}.lua (or the default) decides`}
       >
         Use {lua}
       </button>
@@ -255,26 +518,67 @@ function Here({ c, paths, part, where, what }: { c: Ctl; paths: Path[]; part: "b
   );
 }
 
-function Seg<T extends string>({ value, options, onPick, disabled, label }: { value: T; options: { key: T; label: string; title?: string }[]; onPick: (v: T) => void; disabled?: boolean; label: string }) {
+function Seg<T extends string>({
+  value,
+  options,
+  onPick,
+  disabled,
+  lockReason,
+  label,
+}: {
+  value: T;
+  options: { key: T; label: string; title?: string; disabled?: boolean; note?: string }[];
+  onPick: (v: T) => void;
+  disabled?: boolean;
+  lockReason?: string | null;
+  label: string;
+}) {
+  const locked = !!lockReason;
   return (
-    <span className="seg seg-text set-seg" role="radiogroup" aria-label={label}>
+    <span className={`seg seg-text set-seg${locked ? " is-disabled" : ""}`} role="radiogroup" aria-label={label} title={lockReason ?? undefined}>
       {options.map((o) => (
-        <button key={o.key} role="radio" aria-checked={value === o.key} className={value === o.key ? "on" : ""} disabled={disabled} title={o.title} onClick={() => value !== o.key && onPick(o.key)}>
+        <button
+          key={o.key}
+          role="radio"
+          aria-checked={value === o.key}
+          className={value === o.key ? "on" : ""}
+          disabled={disabled || locked || o.disabled}
+          title={lockReason ?? o.title}
+          onClick={() => !(disabled || locked || o.disabled) && value !== o.key && onPick(o.key)}
+        >
           {o.label}
+          {o.note && <span className="rt-uninstalled">{o.note}</span>}
         </button>
       ))}
     </span>
   );
 }
 
-function Stepper({ value, min, max, onSet, disabled, label }: { value: number; min: number; max: number; onSet: (n: number) => void; disabled?: boolean; label: string }) {
+function Stepper({
+  value,
+  min,
+  max,
+  onSet,
+  disabled,
+  lockReason,
+  label,
+}: {
+  value: number;
+  min: number;
+  max: number;
+  onSet: (n: number) => void;
+  disabled?: boolean;
+  lockReason?: string | null;
+  label: string;
+}) {
+  const locked = !!lockReason;
   return (
-    <span className="set-stepper" role="group" aria-label={label}>
-      <button disabled={disabled || value <= min} onClick={() => onSet(value - 1)} aria-label={`Fewer ${label}`}>
+    <span className={`set-stepper${locked ? " is-disabled" : ""}`} role="group" aria-label={label} title={lockReason ?? undefined}>
+      <button disabled={disabled || locked || value <= min} title={lockReason ?? undefined} onClick={() => onSet(value - 1)} aria-label={`Fewer ${label}`}>
         −
       </button>
       <span className="set-step-n">{value}</span>
-      <button disabled={disabled || value >= max} onClick={() => onSet(value + 1)} aria-label={`More ${label}`}>
+      <button disabled={disabled || locked || value >= max} title={lockReason ?? undefined} onClick={() => onSet(value + 1)} aria-label={`More ${label}`}>
         +
       </button>
     </span>
@@ -306,6 +610,7 @@ function Orders({ c }: { c: Ctl }) {
       id="orders"
       title="Standing orders"
       lead="What Wheelhouse does on its own, without asking first. They follow from the settings below; pause one to stop it starting anything new."
+      lockReason={c.sectionLock("orders")}
     >
       {groups.length === 0 && <div className="set-empty">No standing orders: Wheelhouse does nothing on its own until build.lua or review.lua sets some up.</div>}
       {groups.map(({ p, orders }) => {
@@ -370,7 +675,7 @@ function Gates({ c }: { c: Ctl }) {
   const b = c.s.build.config;
   if (!b) return null;
   return (
-    <Section id="gates" title="Gates" lead="Where a Build stops to ask you, and what it does on its own when it doesn't.">
+    <Section id="gates" title="Gates" lead="Where a Build stops to ask you, and what it does on its own when it doesn't." lockReason={c.sectionLock("gates")}>
       <div className="set-rows">
         {b.gates.map((g) => {
           const where = `gates.${g.key}`;
@@ -383,6 +688,7 @@ function Gates({ c }: { c: Ctl }) {
                   label={g.label}
                   value={g.value === "auto" ? "auto" : "ask"}
                   disabled={c.busy === where}
+                  lockReason={c.lockFor(`build.gates.${g.key}`)}
                   options={[
                     { key: "ask", label: "Ask", title: g.ask },
                     { key: "auto", label: "Auto", title: g.auto },
@@ -403,16 +709,27 @@ function Gates({ c }: { c: Ctl }) {
 
 // ---- runtimes ----
 
-/** Where new agents open (Rex or Herdr), and whether each is followed. The
+/** Where new agents open (Herdr or Rex), and whether each is followed. The
  * hub follows every runtime that's installed, whatever this says. */
 function Runtimes({ c }: { c: Ctl }) {
   const rt = c.s.runtime;
   if (!rt) return null;
-  const options = rt.runtimes.map((r) => ({ key: r.name, label: r.title, title: r.installed ? undefined : `${r.title} isn't installed on this Mac` }));
-  const state = (r: (typeof rt.runtimes)[number]) =>
-    r.connected ? `Following, ${r.agents} agent${r.agents === 1 ? "" : "s"}` : !r.installed ? "Not installed" : `Not connected: ${r.error || "connecting"}`;
+  const runtimes = orderRuntimes(rt.runtimes);
+  const options = runtimes.map((r) => ({
+    key: r.name,
+    label: r.title,
+    disabled: !r.installed,
+    note: r.installed ? undefined : "Not installed",
+    title: r.installed ? undefined : `${r.title} isn't installed on this Mac`,
+  }));
+  const state = (r: (typeof runtimes)[number]) =>
+    r.connected
+      ? `Following, ${r.agents} agent${r.agents === 1 ? "" : "s"}`
+      : !r.installed
+        ? "Not installed"
+        : `${r.error?.trim() || "Connecting"}${r.agents > 0 ? ` · ${r.agents} agent${r.agents === 1 ? "" : "s"}` : ""}`;
   return (
-    <Section id="runtimes" title="Runtimes" lead="The terminals agents run in. Wheelhouse follows each one that's installed, and opens the agents it starts in one.">
+    <Section id="runtimes" title="Runtimes" lead="The terminals agents run in. Wheelhouse follows each one that's installed, and opens the agents it starts in one." lockReason={c.sectionLock("runtimes")}>
       <div className="set-rows">
         <Row label="New agents" note={rt.env ? <span className="set-sentence muted">WH_RUNTIME={rt.env} decides this for now.</span> : undefined}>
           <Seg
@@ -420,14 +737,15 @@ function Runtimes({ c }: { c: Ctl }) {
             value={rt.value}
             options={options}
             disabled={c.busy === "runtime" || !!rt.env}
+            lockReason={c.lockFor("runtime")}
             onPick={(v) => c.change("runtime", { runtime: v }, `New agents open in ${options.find((o) => o.key === v)?.label ?? v} from now on`)}
           />
           <span className="set-sentence">wh start, Build and Review open their panes here. Agents already running stay where they are.</span>
           <Err c={c} where="runtime" />
         </Row>
-        {rt.runtimes.map((r) => (
+        {runtimes.map((r) => (
           <Row key={r.name} label={r.title}>
-            <span className="set-sentence">{state(r)}</span>
+            <span className={`set-sentence${r.installed && !r.connected ? " rt-state-warn" : ""}`}>{state(r)}</span>
           </Row>
         ))}
       </div>
@@ -447,7 +765,7 @@ function Agents({ c }: { c: Ctl }) {
     c.change("agents.prereview", patchAt(["build", "prereview", "reviewers"], next), next.length ? `Pre-review: ${next.map(agentLabel).join(" and ")}` : "No pre-review: the PR opens without a blind review first");
   };
   return (
-    <Section id="agents" title="Agents" lead="Who does the work, and who checks it. Each runs in its own pane, in the runtime above.">
+    <Section id="agents" title="Agents" lead="Who does the work, and who checks it. Each runs in its own pane, in the runtime above." lockReason={c.sectionLock("agents")}>
       {b && (
         <div className="set-group">
           <div className="set-sub">
@@ -455,39 +773,44 @@ function Agents({ c }: { c: Ctl }) {
           </div>
           <div className="set-rows">
             <Row label="Builder">
-              <Seg label="Builder" value={b.builder} options={agentOptions} disabled={c.busy === "agents.builder"} onPick={(v) => c.change("agents.builder", rolePatch("build", "builder", v), `${agentLabel(v)} builds from now on`)} />
+              <Seg label="Builder" value={b.builder} options={agentOptions} disabled={c.busy === "agents.builder"} lockReason={c.lockFor("build.builder")} onPick={(v) => c.change("agents.builder", rolePatch("build", "builder", v), `${agentLabel(v)} builds from now on`)} />
               <span className="set-sentence">Plans the work, builds it, and addresses review.</span>
               <Here c={c} paths={[["build", "builder"]]} part="build" where="agents.builder" what="Builder" />
               <Err c={c} where="agents.builder" />
             </Row>
             <Row label="Checker">
-              <Seg label="Checker" value={b.checker} options={agentOptions} disabled={c.busy === "agents.checker"} onPick={(v) => c.change("agents.checker", rolePatch("build", "checker", v), `${agentLabel(v)} checks Builds from now on`)} />
+              <Seg label="Checker" value={b.checker} options={agentOptions} disabled={c.busy === "agents.checker"} lockReason={c.lockFor("build.checker")} onPick={(v) => c.change("agents.checker", rolePatch("build", "checker", v), `${agentLabel(v)} checks Builds from now on`)} />
               <span className="set-sentence">A fresh session that holds the work to the intent and the plan.</span>
               <Here c={c} paths={[["build", "checker"]]} part="build" where="agents.checker" what="Checker" />
               <Err c={c} where="agents.checker" />
             </Row>
             <Row label="Pre-review">
-              <span className="set-chips" role="group" aria-label="Pre-review">
-                {AGENTS.map((a) => (
-                  <button key={a.key} className={`set-chip${pre.includes(a.key) ? " on" : ""}`} aria-pressed={pre.includes(a.key)} disabled={c.busy === "agents.prereview"} onClick={() => togglePre(a.key)}>
-                    {a.label}
-                  </button>
-                ))}
-              </span>
+              {(() => {
+                const preLock = c.lockFor("build.prereview.reviewers");
+                return (
+                  <span className="set-chips" role="group" aria-label="Pre-review" title={preLock ?? undefined}>
+                    {AGENTS.map((a) => (
+                      <button key={a.key} className={`set-chip${pre.includes(a.key) ? " on" : ""}`} aria-pressed={pre.includes(a.key)} disabled={c.busy === "agents.prereview" || !!preLock} title={preLock ?? undefined} onClick={() => togglePre(a.key)}>
+                        {a.label}
+                      </button>
+                    ))}
+                  </span>
+                );
+              })()}
               <span className="set-sentence">{pre.length ? `${pre.map(agentLabel).join(" and ")} review${pre.length === 1 ? "s" : ""} the branch blind before the PR opens. Nothing is posted.` : "None: the PR opens without a blind review first."}</span>
               <Here c={c} paths={[["build", "prereview", "reviewers"]]} part="build" where="agents.prereview" what="Pre-review" />
               <Err c={c} where="agents.prereview" />
             </Row>
             {(pre.length > 0 || setHere(c.s.set, ["build", "prereview", "loops"])) && (
               <Row label="Pre-review rounds">
-                <Stepper label="pre-review rounds" value={b.prereview_loops} min={0} max={5} disabled={c.busy === "agents.prereview_loops"} onSet={(n) => c.change("agents.prereview_loops", patchAt(["build", "prereview", "loops"], n), `Pre-review: up to ${n} round${n === 1 ? "" : "s"}`)} />
+                <Stepper label="pre-review rounds" value={b.prereview_loops} min={0} max={5} disabled={c.busy === "agents.prereview_loops"} lockReason={c.lockFor("build.prereview.loops")} onSet={(n) => c.change("agents.prereview_loops", patchAt(["build", "prereview", "loops"], n), `Pre-review: up to ${n} round${n === 1 ? "" : "s"}`)} />
                 <span className="set-sentence">Rounds of blind review, and fixes, before the PR opens.</span>
                 <Here c={c} paths={[["build", "prereview", "loops"]]} part="build" where="agents.prereview_loops" what="Pre-review rounds" />
                 <Err c={c} where="agents.prereview_loops" />
               </Row>
             )}
             <Row label="Fix rounds">
-              <Stepper label="fix rounds" value={b.fix_loops} min={0} max={10} disabled={c.busy === "agents.fix_loops"} onSet={(n) => c.change("agents.fix_loops", patchAt(["build", "fix_loops"], n), `Up to ${n} fix round${n === 1 ? "" : "s"}`)} />
+              <Stepper label="fix rounds" value={b.fix_loops} min={0} max={10} disabled={c.busy === "agents.fix_loops"} lockReason={c.lockFor("build.fix_loops")} onSet={(n) => c.change("agents.fix_loops", patchAt(["build", "fix_loops"], n), `Up to ${n} fix round${n === 1 ? "" : "s"}`)} />
               <span className="set-sentence">
                 {b.fix_loops ? `Up to ${b.fix_loops} time${b.fix_loops === 1 ? "" : "s"}, the checker's findings go back to the builder before you're asked.` : "The checker's findings come to you, not back to the builder."}
               </span>
@@ -495,7 +818,7 @@ function Agents({ c }: { c: Ctl }) {
               <Err c={c} where="agents.fix_loops" />
             </Row>
             <Row label="At once">
-              <Stepper label="Builds at once" value={b.max_tasks} min={1} max={10} disabled={c.busy === "agents.max_tasks"} onSet={(n) => c.change("agents.max_tasks", patchAt(["build", "max_tasks"], n), `Up to ${n} Build${n === 1 ? "" : "s"} at once`)} />
+              <Stepper label="Builds at once" value={b.max_tasks} min={1} max={10} disabled={c.busy === "agents.max_tasks"} lockReason={c.lockFor("build.max_tasks")} onSet={(n) => c.change("agents.max_tasks", patchAt(["build", "max_tasks"], n), `Up to ${n} Build${n === 1 ? "" : "s"} at once`)} />
               <span className="set-sentence">Builds that run at the same time; the rest wait their turn.</span>
               <Here c={c} paths={[["build", "max_tasks"]]} part="build" where="agents.max_tasks" what="Builds at once" />
               <Err c={c} where="agents.max_tasks" />
@@ -505,6 +828,7 @@ function Agents({ c }: { c: Ctl }) {
                 label="The PR"
                 value={b.pr.draft ? "draft" : "ready"}
                 disabled={c.busy === "agents.draft"}
+                lockReason={c.lockFor("build.pr.draft")}
                 options={[
                   { key: "draft", label: "Draft" },
                   { key: "ready", label: "Ready" },
@@ -535,13 +859,13 @@ function Agents({ c }: { c: Ctl }) {
               <span className="set-sentence">Each reviews blind, in its own worktree. Change them in review.lua, where each can carry its own effort and guides.</span>
             </Row>
             <Row label="Checker">
-              <Seg label="Review's checker" value={r.checker} options={agentOptions} disabled={c.busy === "agents.rchecker"} onPick={(v) => c.change("agents.rchecker", rolePatch("review", "checker", v), `${agentLabel(v)} checks reviews from now on`)} />
+              <Seg label="Review's checker" value={r.checker} options={agentOptions} disabled={c.busy === "agents.rchecker"} lockReason={c.lockFor("review.checker")} onPick={(v) => c.change("agents.rchecker", rolePatch("review", "checker", v), `${agentLabel(v)} checks reviews from now on`)} />
               <span className="set-sentence">Merges the drafts into one review, checks every finding, and rates the merge risk.</span>
               <Here c={c} paths={[["review", "checker"]]} part="review" where="agents.rchecker" what="Review's checker" />
               <Err c={c} where="agents.rchecker" />
             </Row>
             <Row label="At once">
-              <Stepper label="review rounds at once" value={r.max_rounds} min={1} max={10} disabled={c.busy === "agents.max_rounds"} onSet={(n) => c.change("agents.max_rounds", patchAt(["review", "max_rounds"], n), `Up to ${n} review round${n === 1 ? "" : "s"} at once`)} />
+              <Stepper label="review rounds at once" value={r.max_rounds} min={1} max={10} disabled={c.busy === "agents.max_rounds"} lockReason={c.lockFor("review.max_rounds")} onSet={(n) => c.change("agents.max_rounds", patchAt(["review", "max_rounds"], n), `Up to ${n} review round${n === 1 ? "" : "s"} at once`)} />
               <span className="set-sentence">Review rounds that run at the same time.</span>
               <Here c={c} paths={[["review", "max_rounds"]]} part="review" where="agents.max_rounds" what="Review rounds at once" />
               <Err c={c} where="agents.max_rounds" />
@@ -565,26 +889,33 @@ type PostKey = "same" | "ask" | "auto" | "rule";
 function Posting({ c, slug }: { c: Ctl; slug?: string }) {
   const r = c.s.review.config;
   const [draft, setDraft] = useState<WhenDraft | null>(null);
+  const [ruleBase, setRuleBase] = useState<Record<string, unknown> | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   if (!r) return null;
   const own = slug ? (r.repos[slug]?.post ?? null) : r.post_rule;
   const path: Path = slug ? ["review", "repos", slug, "post"] : ["review", "post"];
+  const key = path.join(".");
   const where = slug ? `repo.${slug}.post` : "review.post";
   const value: PostKey = draft ? "rule" : !own ? "same" : own.mode;
   const inRepo = (s: string) => (slug ? `In ${slug}, ${s.charAt(0).toLowerCase()}${s.slice(1)}` : s);
-  const save = (v: unknown, done: string | ((s: Settings) => string)) => c.change(where, patchAt(path, v), done).then((s) => s && (setDraft(null), setProblem(null)));
+  const save = (v: unknown, done: string | ((s: Settings) => string), expectOverride?: Record<string, unknown>) =>
+    c.change(where, patchAt(path, v), done, expectOverride).then((s) => s && (setDraft(null), setRuleBase(null), setProblem(null)));
   const pick = (k: PostKey) => {
     setProblem(null);
-    if (k === "rule") return setDraft(whenDraft(own?.mode === "rule" ? own.auto : null));
+    if (k === "rule") {
+      setRuleBase(captureExpect(c.schema, [key], null));
+      return setDraft(whenDraft(own?.mode === "rule" ? own.auto : null));
+    }
     setDraft(null);
+    setRuleBase(null);
     if (k === "same") return save(null, (s) => (s.review.config?.repos[slug!]?.post ? `review.lua sets ${slug}'s posting: change it there` : `${slug} posts as every repo does`));
     save(k, inRepo(k === "auto" ? "The checker posts each review" : "You post each review"));
   };
   const saveRule = () => {
-    if (!draft) return;
+    if (!draft || !canSaveDraft(c.conflicts[where])) return;
     const v = whenValue(draft);
     if ("error" in v) return setProblem(v.error);
-    save(v.value, inRepo("A checked review posts itself when your rule holds"));
+    save(v.value, inRepo("A checked review posts itself when your rule holds"), ruleBase ?? undefined);
   };
   const options: { key: PostKey; label: string; title: string }[] = [
     ...(slug ? [{ key: "same" as const, label: "Same as all", title: "As Agents → Review → Posting says, for every repo" }] : []),
@@ -597,12 +928,13 @@ function Posting({ c, slug }: { c: Ctl; slug?: string }) {
     : own
       ? `A checked review ${own.text}.`
       : `As every repo: a checked review ${r.post_rule.text}.`;
+  const lock = c.lockFor(path.join("."));
   return (
     <>
-      <Seg label={slug ? `${slug}'s posting` : "Review's posting"} value={value} options={options} disabled={c.busy === where} onPick={pick} />
+      <Seg label={slug ? `${slug}'s posting` : "Review's posting"} value={value} options={options} disabled={c.busy === where} lockReason={lock} onPick={pick} />
       {!draft && <span className="set-sentence">{sentence}</span>}
       {!draft && own?.mode === "rule" && own.auto && (
-        <button className="set-link" onClick={() => pick("rule")}>
+        <button className="set-link" disabled={!!lock} title={lock ?? undefined} onClick={() => pick("rule")}>
           Edit the rule
         </button>
       )}
@@ -664,10 +996,10 @@ function Posting({ c, slug }: { c: Ctl; slug?: string }) {
           <div className="set-actions">
             <span className="set-sentence">It posts itself only when every condition holds. Otherwise it waits for you, and says why.</span>
             <span className="spacer" />
-            <button className="btn btn-small btn-ghost" onClick={() => (setDraft(null), setProblem(null))}>
+            <button className="btn btn-small btn-ghost" onClick={() => (setDraft(null), setRuleBase(null), setProblem(null))}>
               Cancel
             </button>
-            <button className="btn btn-small btn-primary" disabled={c.busy === where} onClick={saveRule}>
+            <button className="btn btn-small btn-primary" disabled={c.busy === where || !!lock || !!c.conflicts[where]} title={lock ?? undefined} onClick={saveRule}>
               Save
             </button>
           </div>
@@ -685,7 +1017,7 @@ function Posting({ c, slug }: { c: Ctl; slug?: string }) {
 function Repos({ c }: { c: Ctl }) {
   const slugs = repoSlugs(c.s);
   return (
-    <Section id="repos" title="Repos" lead="Each repo's rules for agents, its branch, its plan, the checks Wheelhouse runs itself, and its review guide.">
+    <Section id="repos" title="Repos" lead="Each repo's rules for agents, its branch, its plan, the checks Wheelhouse runs itself, and its review guide." lockReason={c.sectionLock("repos")}>
       {slugs.length === 0 && <div className="set-empty">No repos yet. Add one to build.lua or review.lua, with its checkout.</div>}
       {slugs.map((slug) => (
         <RepoCard key={slug} c={c} slug={slug} />
@@ -699,19 +1031,73 @@ function RepoCard({ c, slug }: { c: Ctl; slug: string }) {
   const r = c.s.review.config?.repos[slug];
   const checkout = b?.checkout ?? r?.checkout ?? "";
   const notesNow = b?.notes ?? r?.notes ?? "";
+  const baseNow = b?.base ?? "";
   const [notes, setNotes] = useState<string | null>(null);
+  const [notesBase, setNotesBase] = useState<Record<string, unknown> | null>(null);
   const [base, setBase] = useState<string | null>(null);
+  const [baseBase, setBaseBase] = useState<Record<string, unknown> | null>(null);
+  const [notesConflict, setNotesConflict] = useState<FieldConflict | null>(null);
+  const [baseConflict, setBaseConflict] = useState<FieldConflict | null>(null);
+  const prevNotesNow = useRef(notesNow);
+  const prevBaseNow = useRef(baseNow);
   const notesPaths: Path[] = [...(b ? [["build", "repos", slug, "notes"]] : []), ...(r ? [["review", "repos", slug, "notes"]] : [])];
+  const notesKeys = notesPaths.map((p) => p.join("."));
+  const baseKey = `build.repos.${slug}.base`;
   const w = (k: string) => `repo.${slug}.${k}`;
-  const saveNotes = () => {
+
+  // When a live `settings` event updates a repo field while the user is typing
+  // in it, keep their typed draft and show the conflict notice. When not
+  // editing (`notes === null` / `base === null`), the input updates in place.
+  useEffect(() => {
+    if (notesNow !== prevNotesNow.current) {
+      prevNotesNow.current = notesNow;
+      if (notes !== null && notes !== notesNow) {
+        setNotesConflict(fieldConflictOnLiveUpdate(notesKeys, new Set(notesKeys), notes, notesNow));
+      } else if (notes === null) {
+        setNotesConflict(null);
+      }
+    }
+  }, [notesNow, notes, slug]);
+
+  useEffect(() => {
+    if (baseNow !== prevBaseNow.current) {
+      prevBaseNow.current = baseNow;
+      if (base !== null && base.trim() !== baseNow) {
+        setBaseConflict(fieldConflictOnLiveUpdate([baseKey], new Set([baseKey]), base, baseNow));
+      } else if (base === null) {
+        setBaseConflict(null);
+      }
+    }
+  }, [baseNow, base, slug]);
+
+  const activeNotesConflict = notesConflict ?? c.conflicts[w("notes")] ?? null;
+  const activeBaseConflict = baseConflict ?? c.conflicts[w("base")] ?? null;
+
+  const saveNotes = (keepOverride?: Record<string, unknown>) => {
     if (notes === null) return;
-    c.change(w("notes"), mergePatches(...notesPaths.map((p) => patchAt(p, notes))), `Saved ${slug}'s notes: agents there read them from now on`).then((s) => s && setNotes(null));
+    if (!canSaveDraft(activeNotesConflict, keepOverride !== undefined)) return;
+    c.change(w("notes"), mergePatches(...notesPaths.map((p) => patchAt(p, notes))), `Saved ${slug}'s notes: agents there read them from now on`, keepOverride ?? notesBase ?? undefined).then((s) => {
+      if (s) {
+        setNotes(null);
+        setNotesBase(null);
+        setNotesConflict(null);
+      }
+    });
   };
-  const saveBase = () => {
+  const saveBase = (keepOverride?: Record<string, unknown>) => {
     if (base === null) return;
+    if (!canSaveDraft(activeBaseConflict, keepOverride !== undefined)) return;
     const v = base.trim();
-    c.change(w("base"), patchAt(["build", "repos", slug, "base"], v || null), v ? `${slug}'s Builds branch from ${v}` : `${slug}'s Builds branch from its default branch`).then((s) => s && setBase(null));
+    c.change(w("base"), patchAt(["build", "repos", slug, "base"], v || null), v ? `${slug}'s Builds branch from ${v}` : `${slug}'s Builds branch from its default branch`, keepOverride ?? baseBase ?? undefined).then((s) => {
+      if (s) {
+        setBase(null);
+        setBaseBase(null);
+        setBaseConflict(null);
+      }
+    });
   };
+  const notesLock = notesKeys.map((k) => c.lockFor(k)).find(Boolean) ?? null;
+  const baseLock = c.lockFor(baseKey);
   const plan = b?.plan ?? "full";
   return (
     <div className="set-repo">
@@ -727,11 +1113,16 @@ function RepoCard({ c, slug }: { c: Ctl; slug: string }) {
             className="set-textarea"
             value={notes ?? notesNow}
             rows={Math.min(14, Math.max(3, (notes ?? notesNow).split("\n").length + 1))}
+            disabled={!!notesLock}
+            title={notesLock ?? undefined}
             placeholder={"Rules agents in this repo follow, such as:\n- Run `just check` before you commit.\n- Don't touch the generated client in src/gen."}
-            onChange={(e) => setNotes(e.target.value)}
+            onChange={(e) => {
+              if (notes === null) setNotesBase(captureExpect(c.schema, notesKeys, notesNow));
+              setNotes(e.target.value);
+            }}
             onKeyDown={(e) => {
               if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) return (e.preventDefault(), saveNotes());
-              if (e.key === "Escape") return (e.preventDefault(), setNotes(null));
+              if (e.key === "Escape") return (e.preventDefault(), setNotes(null), setNotesBase(null), setNotesConflict(null), c.clearConflict(w("notes")));
               markdownKeys(e);
             }}
           />
@@ -740,40 +1131,68 @@ function RepoCard({ c, slug }: { c: Ctl; slug: string }) {
             <span className="spacer" />
             {notes !== null && notes !== notesNow && (
               <>
-                <button className="btn btn-small btn-ghost" onClick={() => setNotes(null)}>
+                <button className="btn btn-small btn-ghost" onClick={() => (setNotes(null), setNotesBase(null), setNotesConflict(null), c.clearConflict(w("notes")))}>
                   Cancel
                 </button>
-                <button className="btn btn-small btn-primary" disabled={c.busy === w("notes")} onClick={saveNotes}>
+                <button className="btn btn-small btn-primary" disabled={c.busy === w("notes") || !!notesLock || !!activeNotesConflict} title={notesLock ?? undefined} onClick={() => saveNotes()}>
                   Save <Kbd>⌘↩</Kbd>
                 </button>
               </>
             )}
           </div>
+          {activeNotesConflict && (
+            <ConflictNotice
+              conflict={activeNotesConflict}
+              busy={c.busy === w("notes")}
+              onKeep={() => {
+                const exp: Record<string, unknown> = {};
+                notesKeys.forEach((k) => (exp[k] = activeNotesConflict.key === k ? activeNotesConflict.now : notesNow));
+                saveNotes(exp);
+              }}
+              onUse={() => (setNotes(null), setNotesBase(null), setNotesConflict(null), c.clearConflict(w("notes")))}
+            />
+          )}
           <Here c={c} paths={notesPaths} part={b ? "build" : "review"} where={w("notes")} what={`${slug}'s notes`} />
-          <Err c={c} where={w("notes")} />
+          {c.errs[w("notes")] && <div className="set-err">{c.errs[w("notes")]}</div>}
         </Row>
         {b && (
           <Row label="Base branch">
             <span className="set-inline">
               <input
                 className="set-input mono-s"
-                value={base ?? b.base ?? ""}
+                value={base ?? baseNow}
+                disabled={!!baseLock}
+                title={baseLock ?? undefined}
                 placeholder="The default branch"
-                onChange={(e) => setBase(e.target.value)}
+                onChange={(e) => {
+                  if (base === null) setBaseBase(captureExpect(c.schema, [baseKey], baseNow || null));
+                  setBase(e.target.value);
+                }}
                 onKeyDown={(e) => {
                   if (e.key === "Enter") (e.preventDefault(), saveBase());
-                  if (e.key === "Escape") (e.preventDefault(), setBase(null));
+                  if (e.key === "Escape") (e.preventDefault(), setBase(null), setBaseBase(null), setBaseConflict(null), c.clearConflict(w("base")));
                 }}
               />
-              {base !== null && base.trim() !== (b.base ?? "") && (
-                <button className="btn btn-small btn-primary" disabled={c.busy === w("base")} onClick={saveBase}>
+              {base !== null && base.trim() !== baseNow && (
+                <button className="btn btn-small btn-primary" disabled={c.busy === w("base") || !!baseLock || !!activeBaseConflict} title={baseLock ?? undefined} onClick={() => saveBase()}>
                   Save
                 </button>
               )}
             </span>
+            {activeBaseConflict && (
+              <ConflictNotice
+                conflict={activeBaseConflict}
+                busy={c.busy === w("base")}
+                onKeep={() => {
+                  const val = activeBaseConflict.key === baseKey ? activeBaseConflict.now : (schemaValue(c.schema, baseKey) ?? (baseNow || null));
+                  saveBase({ [baseKey]: val });
+                }}
+                onUse={() => (setBase(null), setBaseBase(null), setBaseConflict(null), c.clearConflict(w("base")))}
+              />
+            )}
             <span className="set-sentence">Builds branch from it, and their PRs go into it.</span>
             <Here c={c} paths={[["build", "repos", slug, "base"]]} part="build" where={w("base")} what={`${slug}'s base branch`} />
-            <Err c={c} where={w("base")} />
+            {c.errs[w("base")] && <div className="set-err">{c.errs[w("base")]}</div>}
           </Row>
         )}
         {b && (
@@ -782,6 +1201,7 @@ function RepoCard({ c, slug }: { c: Ctl; slug: string }) {
               label="Plan on the PR"
               value={plan as "full" | "summary" | "off"}
               disabled={c.busy === w("plan")}
+              lockReason={c.lockFor(`build.repos.${slug}.plan`)}
               options={PLAN_MODES.map((m) => ({ key: m.key, label: m.label, title: m.text }))}
               onPick={(v) => c.change(w("plan"), patchAt(["build", "repos", slug, "plan"], planValue(v)), `${slug}: ${PLAN_MODES.find((m) => m.key === v)!.text}`)}
             />
@@ -806,16 +1226,24 @@ type Draft = { name: string; run: string; required: boolean; timeout: string; ol
 
 function Checks({ c, slug, checks }: { c: Ctl; slug: string; checks: CheckSpec[] }) {
   const [draft, setDraft] = useState<Draft | null>(null);
+  const [checkBase, setCheckBase] = useState<Record<string, unknown> | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   const where = `repo.${slug}.checks`;
+  const checksKey = `build.repos.${slug}.checks`;
+  const lock = c.lockFor(checksKey);
   const path = (name: string): Path => ["build", "repos", slug, "checks", name];
+  const openDraft = (d: Draft) => {
+    setCheckBase(captureExpect(c.schema, [checksKey], {}));
+    setDraft(d);
+    setProblem(null);
+  };
   const save = () => {
-    if (!draft) return;
+    if (!draft || !canSaveDraft(c.conflicts[where])) return;
     const spec = { name: draft.name.trim(), run: draft.run, required: draft.required, timeout: Number(draft.timeout) };
     const p = checkProblem(spec, checks.map((x) => x.name).filter((n) => n !== draft.old));
     setProblem(p);
     if (p) return;
-    c.change(where, patchAt(path(spec.name), checkValue(spec)), draft.old ? `Saved ${spec.name}` : `Added ${spec.name}: Wheelhouse runs it in ${slug} from now on`).then((s) => s && setDraft(null));
+    c.change(where, patchAt(path(spec.name), checkValue(spec)), draft.old ? `Saved ${spec.name}` : `Added ${spec.name}: Wheelhouse runs it in ${slug} from now on`, checkBase ?? undefined).then((s) => s && (setDraft(null), setCheckBase(null)));
   };
   const remove = (name: string) =>
     c.change(where, patchAt(path(name), null), (s) => (s.build.config?.repos[slug]?.checks.some((x) => x.name === name) ? `${name} is back to build.lua's` : `Removed ${name}`));
@@ -856,10 +1284,10 @@ function Checks({ c, slug, checks }: { c: Ctl; slug: string; checks: CheckSpec[]
         />
         <span className="set-sentence">{draft.required ? "A failure holds the PR or the push until it passes or you approve over it." : "It only informs: a failure holds nothing."}</span>
         <span className="spacer" />
-        <button className="btn btn-small btn-ghost" onClick={() => (setDraft(null), setProblem(null))}>
+        <button className="btn btn-small btn-ghost" onClick={() => (setDraft(null), setCheckBase(null), setProblem(null))}>
           Cancel
         </button>
-        <button className="btn btn-small btn-primary" disabled={c.busy === where} onClick={save}>
+        <button className="btn btn-small btn-primary" disabled={c.busy === where || !!lock || !!c.conflicts[where]} title={lock ?? undefined} onClick={save}>
           {draft.old ? "Save" : "Add check"}
         </button>
       </div>
@@ -885,15 +1313,15 @@ function Checks({ c, slug, checks }: { c: Ctl; slug: string; checks: CheckSpec[]
               </span>
               <span className="set-check-src muted">{setHere(c.s.set, path(x.name)) ? "set here" : "build.lua"}</span>
               <span className="set-check-acts">
-                <button className="set-link" onClick={() => (setDraft({ name: x.name, run: x.run, required: x.required, timeout: String(x.timeout), old: x.name }), setProblem(null))}>
+                <button className="set-link" disabled={!!lock} title={lock ?? undefined} onClick={() => openDraft({ name: x.name, run: x.run, required: x.required, timeout: String(x.timeout), old: x.name })}>
                   Edit
                 </button>
                 {setHere(c.s.set, path(x.name)) ? (
-                  <button className="set-link" disabled={c.busy === where} onClick={() => remove(x.name)} title="Take it out of settings.json">
+                  <button className="set-link" disabled={c.busy === where || !!lock} onClick={() => remove(x.name)} title={lock ?? "Take it out of settings.json"}>
                     Remove
                   </button>
                 ) : (
-                  <button className="set-link" disabled={c.busy === where} onClick={() => removeLua(x.name)} title="build.lua lists it; Settings turns it off">
+                  <button className="set-link" disabled={c.busy === where || !!lock} onClick={() => removeLua(x.name)} title={lock ?? "build.lua lists it; Settings turns it off"}>
                     Remove
                   </button>
                 )}
@@ -903,7 +1331,7 @@ function Checks({ c, slug, checks }: { c: Ctl; slug: string; checks: CheckSpec[]
         )}
         {draft && !draft.old && editor}
         {!draft && (
-          <button className="btn btn-small btn-ghost set-add" onClick={() => (setDraft({ name: "", run: "", required: true, timeout: String(CHECK_TIMEOUT) }), setProblem(null))}>
+          <button className="btn btn-small btn-ghost set-add" disabled={!!lock} title={lock ?? undefined} onClick={() => openDraft({ name: "", run: "", required: true, timeout: String(CHECK_TIMEOUT) })}>
             <IconPlus size={12} /> Add a check
           </button>
         )}
@@ -921,6 +1349,7 @@ function ReviewGuide({ c, slug }: { c: Ctl; slug: string }) {
   const cur = (r?.guides ?? {})["review"];
   const where = `repo.${slug}.guide`;
   const path: Path = ["review", "repos", slug, "guides", "review"];
+  const lock = c.lockFor(path.join("."));
   const value = typeof cur === "string" && cur ? cur : "";
   const known = own.some((d) => d.path === value);
   const curDoc = own.find((d) => d.path === value);
@@ -930,7 +1359,8 @@ function ReviewGuide({ c, slug }: { c: Ctl; slug: string }) {
         <select
           className="set-select"
           value={value}
-          disabled={c.busy === where}
+          disabled={c.busy === where || !!lock}
+          title={lock ?? undefined}
           onChange={(e) => {
             const v = e.target.value;
             const d = own.find((x) => x.path === v);
@@ -1060,19 +1490,22 @@ function DocBadge({ d }: { d: SettingsDoc }) {
   return <span className="set-badge">Built in</span>;
 }
 
-/** A guide or brief: edit it, compare it with the built-in, save, or reset. */
+/** A guide or brief: edit it, compare it with the built-in, save with `base` CAS, or reset. */
 function DocEditor({ id, fresh, known, onClose, onSaved }: { id: string; fresh?: string; known?: SettingsDoc; onClose: () => void; onSaved: () => void }) {
   const toast = useToast();
   const isNew = fresh !== undefined && !known;
-  const { data, error } = useData<DocText>(isNew ? null : `/api/settings/doc?id=${encodeURIComponent(id)}`, "none");
+  const { data, error, reload: reloadDoc } = useData<DocText>(isNew ? null : `/api/settings/doc?id=${encodeURIComponent(id)}`, "none");
   const [text, setText] = useState<string | null>(isNew ? fresh! : null);
   const [view, setView] = useState<"edit" | "compare">("edit");
   const [busy, setBusy] = useState<"save" | "reset" | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  const [diskNotice, setDiskNotice] = useState<DocNotice | null>(null);
   const [leaving, setLeaving] = useState(false);
+  const ownSave = useRef(false);
   const area = useRef<EditorHandle>(null);
   const doc = data ?? known;
   const saved = data?.text ?? "";
+  const loadedHash = data?.hash;
   const value = text ?? saved;
   const dirty = isNew ? !!value.trim() : text !== null && text !== saved;
   const original = data?.original ?? null;
@@ -1086,31 +1519,103 @@ function DocEditor({ id, fresh, known, onClose, onSaved }: { id: string; fresh?:
     if (isNew) window.setTimeout(() => area.current?.focus(), 0);
   }, [isNew]);
 
-  const save = () => {
+  useChanges((c) => {
+    if (ownSave.current || isNew) return;
+    if (c.types.has("settings") && docChangedInEvent(id, c.settingsChanged)) {
+      if (!dirty) {
+        reloadDoc();
+        setDiskNotice(null);
+      } else {
+        setDiskNotice({ kind: "event" });
+      }
+      return;
+    }
+    // Reconnect: check whether the doc changed on disk while disconnected.
+    if (c.all && loadedHash) {
+      get<DocText>(`/api/settings/doc?id=${encodeURIComponent(id)}`).then(
+        (latest) => {
+          if (latest.hash && latest.hash !== loadedHash) {
+            if (dirty) setDiskNotice({ kind: "event" });
+            else {
+              reloadDoc();
+              setDiskNotice(null);
+            }
+          }
+        },
+        () => {},
+      );
+    }
+  });
+
+  const save = (overrideBase?: string) => {
     if (busy || !dirty) return;
     setBusy("save");
-    post<DocText>("/api/settings/doc", { id, text: value }).then(
+    ownSave.current = true;
+    const base = overrideBase !== undefined ? overrideBase : isNew ? "" : loadedHash;
+    post<DocText>("/api/settings/doc", base !== undefined ? { id, text: value, base } : { id, text: value }).then(
       (d) => {
         setBusy(null);
+        setDiskNotice(null);
         toast(isNew ? `Wrote ${d.title}: pick it as a repo's review guide under Repos` : `Saved ${d.title}: agents get it from now on`);
         onSaved();
         onClose();
+        window.setTimeout(() => {
+          ownSave.current = false;
+        }, 400);
       },
-      (e: Error) => (setBusy(null), setErr(e.message)),
+      (e: ApiError) => {
+        setBusy(null);
+        ownSave.current = false;
+        const c = docConflictFrom409(e);
+        if (c) {
+          setErr(null);
+          setDiskNotice(c);
+        } else {
+          setErr(e.message);
+        }
+      },
     );
   };
   const reset = () => {
     if (busy || !doc) return;
     setBusy("reset");
-    post("/api/settings/doc/reset", { id }).then(
+    ownSave.current = true;
+    const base = data?.hash;
+    post("/api/settings/doc/reset", base !== undefined ? { id, base } : { id }).then(
       () => {
         setBusy(null);
+        setDiskNotice(null);
         toast(doc.builtin ? `${doc.title} is back to the built-in one; yours is kept in .history` : `Set ${doc.title} aside; it's kept in .history`);
         onSaved();
         onClose();
+        window.setTimeout(() => {
+          ownSave.current = false;
+        }, 400);
       },
-      (e: Error) => (setBusy(null), setErr(e.message)),
+      (e: ApiError) => {
+        setBusy(null);
+        ownSave.current = false;
+        const dc = docConflictFrom409(e);
+        if (dc) {
+          setErr(null);
+          setDiskNotice(dc);
+        } else {
+          setErr(e.message);
+        }
+      },
     );
+  };
+  const reloadFromDisk = () => {
+    if (isNew && diskNotice?.kind === "conflict" && diskNotice.text !== undefined) {
+      setText(diskNotice.text);
+      setDiskNotice(null);
+      setErr(null);
+      return;
+    }
+    setText(null);
+    setDiskNotice(null);
+    setErr(null);
+    reloadDoc();
   };
   const tryClose = () => (dirty ? setLeaving(true) : onClose());
   const kind = !doc ? "Guide" : doc.kind === "guide" ? "Guide" : doc.protocol === "build" ? "Build's brief" : "Review's brief";
@@ -1140,6 +1645,28 @@ function DocEditor({ id, fresh, known, onClose, onSaved }: { id: string; fresh?:
           </span>
         )}
       </div>
+      {diskNotice && (
+        <div className="doc-changed" role="status">
+          <span className="doc-changed-body">
+            <IconSync size={13} />
+            <span className="doc-changed-text">This file changed on disk.</span>
+          </span>
+          <span className="doc-changed-acts">
+            <button className="btn btn-small" disabled={!!busy} onClick={reloadFromDisk}>
+              Reload
+            </button>
+            {diskNotice.kind === "conflict" && diskNotice.hash !== undefined ? (
+              <button className="btn btn-small" disabled={!!busy} onClick={() => save(diskNotice.hash)}>
+                Keep mine
+              </button>
+            ) : (
+              <button className="btn btn-small" disabled={!!busy} onClick={() => setDiskNotice(null)}>
+                Keep editing
+              </button>
+            )}
+          </span>
+        </div>
+      )}
       {(doc?.about || (doc?.used_by.length ?? 0) > 0) && (
         <div className="doc-about">
           {doc?.about && <InlineMd text={doc.about} />}
@@ -1227,7 +1754,7 @@ function DocEditor({ id, fresh, known, onClose, onSaved }: { id: string; fresh?:
             <button className="btn btn-small" onClick={tryClose}>
               {dirty ? "Cancel" : "Close"}
             </button>
-            <button className="btn btn-small btn-primary" disabled={!dirty || !!busy} onClick={save}>
+            <button className="btn btn-small btn-primary" disabled={!dirty || !!busy} onClick={() => save()}>
               {busy === "save" ? "Saving…" : "Save"} <Kbd>⌘↩</Kbd>
             </button>
           </>

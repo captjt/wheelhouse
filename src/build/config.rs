@@ -149,10 +149,10 @@ pub fn from_value(path: Option<PathBuf>, raw: Value, review: Option<&crate::revi
         let checkout = r["checkout"].as_str().map(crate::paths::expand).or(prev.as_ref().map(|p| p.checkout.clone()));
         let Some(checkout) = checkout else { bail!("repos[\"{slug}\"].checkout is required") };
         let plan = match &r["plan"] {
-            Value::String(s) if s == "full" || s == "summary" => Some(s.clone()),
+            Value::String(s) if s == "full" || s == "summary" || s == "off" => Some(s.clone()),
             Value::Bool(false) => Some("off".into()),
             Value::Null => None,
-            other => bail!("repos[\"{slug}\"].plan is full, summary or false, not {other}"),
+            other => bail!("repos[\"{slug}\"].plan is full, summary, off or false, not {other}"),
         };
         repos.insert(
             slug.clone(),

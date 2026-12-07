@@ -163,8 +163,8 @@ struct AppCommands: Commands {
             // The docket in the window you're in (the main one, or its own).
             let here = focused?.nav ?? nav
             let d = store.docket(focused?.id ?? nav.current)
-            Button(d.map { "Open in \($0.runtime)" } ?? "Open in Rex") { if let d { store.openInRex(d.id) } }.keyboardShortcut("o", modifiers: [.command, .shift]).disabled(d?.live == nil)
-            Button("Peek at Pane") { if let d { here.peek(d.id) } }.keyboardShortcut("p", modifiers: [.command, .shift]).disabled(d?.live == nil)
+            Button(Docket.openTitle(for: d)) { if let d { store.openInRex(d.id) } }.keyboardShortcut("o", modifiers: [.command, .shift]).disabled(d?.live == nil || d?.live?.stale == true)
+            Button("Peek at Pane") { if let d { here.peek(d.id) } }.keyboardShortcut("p", modifiers: [.command, .shift]).disabled(d?.live == nil || d?.live?.stale == true)
             Button("Read the Record") { if let d { here.record = d.id } }.keyboardShortcut("r", modifiers: [.command, .shift]).disabled(d == nil)
             Button("View Changes") { if let d { Windows.openChanges?(d.id) } }.keyboardShortcut("d", modifiers: [.command, .shift]).disabled(d == nil || d?.sharedFrom != nil)
             Button("Link a Linear Issue…") { if let d { here.linking = d.id } }.disabled(d == nil)

@@ -1,0 +1,243 @@
+/* Subagents: what the docket's agents spawned (Subagents.tsx). */
+.subagents {
+  margin-top: 22px;
+}
+.sa-group + .sa-group {
+  margin-top: 14px;
+}
+.sa-agent {
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--elev);
+  overflow: hidden;
+}
+.sa-agent + .sa-agent {
+  margin-top: 8px;
+}
+.sa-agent-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 11px;
+  border-bottom: 1px solid var(--line);
+  background: var(--group);
+  min-width: 0;
+}
+.sa-agent-label {
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.sa-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.sa-row + .sa-row {
+  border-top: 1px solid var(--line);
+}
+.sa-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  padding: 7px 11px 7px 5px;
+  text-align: left;
+  font-size: 13px;
+}
+.sa-line:hover {
+  background: var(--hover);
+}
+.sa-name {
+  font-weight: 500;
+  white-space: nowrap;
+}
+.sa-task {
+  color: var(--text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+.sa-meta {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.sa-tok {
+  min-width: 38px;
+  text-align: right;
+}
+.sa-when {
+  min-width: 52px;
+  text-align: right;
+}
+.sa-running .sa-when {
+  color: var(--accent);
+}
+.sa-idle .sa-name,
+.sa-stopped .sa-name {
+  color: var(--muted);
+}
+.sa-words {
+  padding: 4px 14px 10px 26px;
+  font-size: 13px;
+}
+.sa-ids {
+  margin-top: 6px;
+}
+.sa-more {
+  margin-top: 8px;
+}
+@media (max-width: 640px) {
+  .sa-model {
+    display: none;
+  }
+}
+
+/* Which runtime a session's agents are in: Rex, Herdr. */
+.runtime-tag {
+  margin-left: 8px;
+  padding: 1px 7px;
+  border: 1px solid var(--line-2);
+  border-radius: 10px;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 16px;
+}
+
+/* ---- a docket's agents, when it has several ---- */
+.agent-list {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  width: 100%;
+}
+.da-row .prop-text {
+  display: flex;
+  flex-direction: column;
+}
+.da-row:disabled {
+  cursor: default;
+  opacity: 0.75;
+}
+.da-row:disabled:hover {
+  background: none;
+}
+.da-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--muted);
+}
+.nd-beside {
+  padding: 0 16px 6px;
+  line-height: 1.45;
+}
+.act-agents {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-left: 10px;
+  min-width: 0;
+}
+.act-agent-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 11px;
+  border: 1px solid var(--line);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+}
+.act-agent-chip:hover {
+  color: var(--text);
+  background: var(--hover);
+}
+.act-agent-chip.on {
+  color: var(--text);
+  background: var(--sel);
+  border-color: transparent;
+}
+.chat-role {
+  font-size: 12px;
+  color: var(--muted);
+  padding: 0 6px;
+  border-radius: 4px;
+  background: var(--sel);
+}
+.chat-to {
+  flex: none;
+  max-width: 34%;
+  height: 32px;
+  align-self: flex-end;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--main);
+  color: var(--text-2);
+  font: inherit;
+  font-size: 12.5px;
+  padding: 0 6px;
+}
+.inbox-who {
+  color: var(--text-2);
+  font-weight: 500;
+}
+
+/* On a phone, every overlay (the terminal, sheets, dialogs) follows the
+   visible part of the screen, as the app does (viewport.ts): with the
+   keyboard up it sits above it, never pushed up and off the top. */
+@media (max-width: 760px) {
+  .modal-backdrop,
+  .sheet-backdrop {
+    inset: auto;
+    left: 0;
+    right: 0;
+    top: var(--vv-top, 0px);
+    height: var(--vv-h, 100%);
+  }
+  .sheet {
+    max-height: calc(var(--vv-h, 100dvh) - env(safe-area-inset-top) - 24px);
+    padding-bottom: max(0px, calc(var(--safe-bottom, env(safe-area-inset-bottom)) - var(--kb, 0px)));
+  }
+  .sheet.tall {
+    height: calc(var(--vv-h, 100dvh) - env(safe-area-inset-top) - 12px);
+  }
+  .ps-compose,
+  .ps-answer {
+    padding-bottom: max(10px, calc(var(--safe-bottom, env(safe-area-inset-bottom)) - var(--kb, 0px)));
+  }
+}
+
+/* Send now: steer an agent at work, beside Queue. */
+.chat-steer {
+  flex: none;
+  align-self: flex-end;
+  height: 36px;
+  padding: 0 12px;
+  border-radius: 18px;
+  border: 1px solid var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+  font-size: 13px;
+  white-space: nowrap;
+}
+.chat-steer:hover:not(:disabled) {
+  background: var(--accent-soft);
+}
+.chat-steer:disabled {
+  opacity: 0.45;
+}
+

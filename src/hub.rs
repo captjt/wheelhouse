@@ -37,6 +37,18 @@ pub struct Core {
     /// Something live changed since the last `live` event went out: events
     /// go out at most a few times a second (`run_live`), not once per change.
     pub live_dirty: Arc<std::sync::atomic::AtomicBool>,
+    /// Monotonic settings version (starts at 1, bumped on every settings change).
+    pub settings_version: u64,
+    /// Serializes settings file/doc writes and watcher polls off the main `Core`
+    /// mutex so racing compare-and-set saves never interleave or hold the hub
+    /// lock across I/O.
+    ///
+    /// Lock order: always acquire `settings_lock` first, then `Shared::lock()`
+    /// (the hub lock), never the reverse. `watch::run` follows the same order.
+    pub settings_lock: Arc<Mutex<crate::watch::State>>,
+    settings_last_sent: Option<std::time::Instant>,
+    settings_pending: BTreeSet<String>,
+    settings_pending_broken: Option<Value>,
     /// Wheelhouse.app windows following the events: while one is, the app
     /// posts the Mac's notifications (with their actions), not the hub.
     pub mac_apps: Arc<std::sync::atomic::AtomicUsize>,
@@ -102,6 +114,8 @@ impl Shared {
 
 /// A hold of the hub's lock this long, or a wait for it, is logged.
 const SLOW_LOCK: std::time::Duration = std::time::Duration::from_millis(250);
+/// Minimum interval between broadcast `settings` events (debouncing bursts).
+const SETTINGS_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// The hub, held (`Shared::lock`).
 pub struct CoreGuard<'a> {
@@ -161,6 +175,11 @@ impl Core {
             review: Default::default(),
             build: Default::default(),
             live_dirty: Default::default(),
+            settings_version: 1,
+            settings_lock: Arc::new(Mutex::new(crate::watch::State::default())),
+            settings_last_sent: None,
+            settings_pending: BTreeSet::new(),
+            settings_pending_broken: None,
             mac_apps: Default::default(),
             verified: Default::default(),
             team: None,
@@ -296,6 +315,51 @@ impl Core {
     /// `live` event goes out with the next beat of `run_live`.
     pub fn live_changed(&self) {
         self.live_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Record a settings change from any source (API save, meta toggle, doc
+    /// edit/reset, history restore, or file watcher), bumping `settings_version`
+    /// and emitting a `settings` event (debounced to at most one every 200 ms).
+    pub fn settings_changed(&mut self, changed: &[String]) -> u64 {
+        self.settings_changed_with_broken(changed, None)
+    }
+
+    /// Like [`Core::settings_changed`], optionally carrying a `broken` parse
+    /// error payload when `settings.json` stays invalid across two polls.
+    pub fn settings_changed_with_broken(&mut self, changed: &[String], broken: Option<Value>) -> u64 {
+        self.settings_version += 1;
+        for k in changed {
+            self.settings_pending.insert(k.clone());
+        }
+        if broken.is_some() {
+            self.settings_pending_broken = broken;
+        } else if changed.iter().any(|k| k == "file:settings.json" || !k.starts_with("doc:")) {
+            self.settings_pending_broken = None;
+        }
+        self.flush_settings_event();
+        self.settings_version
+    }
+
+    /// Send any queued `settings` event once the 200 ms debounce window has passed.
+    pub fn flush_settings_event(&mut self) {
+        if self.settings_pending.is_empty() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if self.settings_last_sent.is_some_and(|t| now.duration_since(t) < SETTINGS_DEBOUNCE) {
+            return;
+        }
+        let list: Vec<String> = std::mem::take(&mut self.settings_pending).into_iter().collect();
+        let mut ev = json!({
+            "type": "settings",
+            "version": self.settings_version,
+            "changed": list,
+        });
+        if let Some(b) = self.settings_pending_broken.take() {
+            ev["broken"] = b;
+        }
+        let _ = self.events.send(ev);
+        self.settings_last_sent = Some(now);
     }
 
     /// Check a docket's record, and that every file it names is kept. A

@@ -110,8 +110,21 @@ struct MenuBarPanel: View {
             }
             Divider()
             HStack(spacing: 4) {
-                Circle().fill(store.state?.connection.ok == true && store.live ? K.working : K.blocked).frame(width: 6, height: 6)
-                Text(store.state?.connection.text ?? "Hub unreachable").font(.system(size: 11)).foregroundStyle(.secondary)
+                let connOk = store.state?.connection.ok == true && store.live
+                let connText = store.state?.connection.text ?? "Hub unreachable"
+                Button {
+                    UserDefaults.standard.set("agents", forKey: "settingsTab")
+                    NSApp.activate()
+                    openSettings()
+                } label: {
+                    HStack(spacing: 4) {
+                        Circle().fill(connOk ? K.working : K.blocked).frame(width: 6, height: 6)
+                        Text(connText).font(.system(size: 11)).foregroundStyle(connOk ? Color.secondary : K.blocked).lineLimit(1)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("\(connText) (open Settings › Runtime)")
                 Spacer()
                 Button { Windows.showMain() } label: { Text("Open \(Flavor.name)") }.buttonStyle(.borderless).font(.system(size: 12))
                 Menu {
@@ -133,16 +146,19 @@ struct MenuBarPanel: View {
 private struct PanelItem: View {
     let it: InboxItem
     let open: () -> Void
+    @Environment(Store.self) private var store
     @State private var hover = false
 
     var body: some View {
+        let live = it.live ?? it.docket?.live
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .top, spacing: 9) {
                 LiveIcon(state: it.kind == .error ? .error : it.kind == .done ? .done : .blocked, size: 13).padding(.top, 2)
                 VStack(alignment: .leading, spacing: 2) {
-                    HStack {
+                    HStack(spacing: 6) {
                         Text(it.title).font(.system(size: 12.5, weight: .semibold)).lineLimit(1)
                         Spacer(minLength: 4)
+                        StaleChip(live: live, reason: store.state?.staleReason(for: live))
                         Text(ago(it.at)).font(.system(size: 11)).foregroundStyle(.tertiary)
                     }
                     Text("\(it.docketId)  \(it.who.map { "\($0) · " } ?? "")\(it.line)").font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(2)
@@ -173,6 +189,7 @@ private struct PanelItem: View {
 /// Wheelhouse does on its own (Standing Orders, Agents, Repos, Guides &
 /// Briefs), kept by the hub. Each tab sizes the window for itself.
 struct SettingsView: View {
+    @Environment(Store.self) private var store
     @State private var model = SettingsModel()
     @AppStorage("settingsTab") private var tab = "general"
 
@@ -187,10 +204,14 @@ struct SettingsView: View {
             HubSettings().tabItem { Label("Hub", systemImage: "bolt.horizontal.circle") }.tag("hub")
         }
         .environment(model)
+        .onChange(of: store.settingsChanges) { _, _ in
+            Task { await model.consumeEvents(store.settingsEvents) }
+        }
         .onReceive(NotificationCenter.default.publisher(for: .snapshotPatch)) { n in
             // Snapshots: a change the hub refuses, to show where its words go.
             guard let (key, patch) = n.object as? (String, [String: Any]) else {
                 model.errors = [:]
+                model.conflicts = [:]
                 return
             }
             Task { await model.change(key, patch) }

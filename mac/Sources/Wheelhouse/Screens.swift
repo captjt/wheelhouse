@@ -72,11 +72,12 @@ struct InboxScreen: View {
                         switch press.characters {
                         case "j": nav.select(ids[min(ids.count - 1, i + 1)], in: .inbox)
                         case "k": nav.select(ids[max(0, i - 1)], in: .inbox)
-                        case "o": if let d, d.live != nil { store.openInRex(d.id, block: d.blockFor(item?.agent)) }
+                        case "o":
+                            if let d, let l = item?.live ?? d.live, !l.stale { store.openInRex(d.id, block: d.blockFor(item?.agent)) }
                         case "e": if let d, d.isOpen { store.setStatus(d.id, .done, undo: d.status) }
                         // A prompt: approve or deny it.
                         case "a", "d":
-                            guard let it = item, it.kind == .blocked, it.docket != nil, (it.live ?? it.docket?.live)?.short == true else { return .ignored }
+                            guard let it = item, it.kind == .blocked, it.docket != nil, let l = it.live ?? it.docket?.live, l.short, !l.stale else { return .ignored }
                             let yes = press.characters == "a"
                             Task { await store.answer(it, approve: yes) }
                         // A message with options: 1 to 6 picks one.
@@ -130,7 +131,7 @@ struct InboxScreen: View {
 
     @ViewBuilder
     private func leading(_ it: InboxItem) -> some View {
-        if it.kind == .blocked, it.docket != nil, (it.live ?? it.docket?.live)?.short == true {
+        if it.kind == .blocked, it.docket != nil, let l = it.live ?? it.docket?.live, l.short, !l.stale {
             Button { Task { await store.answer(it, approve: true) } } label: { Label("Approve", systemImage: "checkmark") }.tint(K.working)
             Button { Task { await store.answer(it, approve: false) } } label: { Label("Deny", systemImage: "xmark") }.tint(K.error)
         }
@@ -166,9 +167,11 @@ struct InboxRow: View {
             }
             .padding(.top, 1)
             VStack(alignment: .leading, spacing: 4) {
-                HStack(alignment: .firstTextBaseline) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text(it.title).font(.system(size: 13, weight: .semibold)).lineLimit(1)
                     Spacer(minLength: 4)
+                    let live = it.live ?? it.docket?.live
+                    StaleChip(live: live, reason: store.state?.staleReason(for: live))
                     Text(ago(it.at)).font(.system(size: 11.5)).foregroundStyle(.tertiary)
                 }
                 (Text(it.docketId).font(.system(size: 11.5, design: .monospaced)) + Text("  ") + Text(prefix) + Text(it.line))

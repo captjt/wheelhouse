@@ -782,6 +782,9 @@ pub struct Live {
     /// Whether it takes a message mid-turn (steering): Claude Code, Codex,
     /// Antigravity.
     pub steer: bool,
+    /// True when the pane's runtime (or Rex host) is currently disconnected,
+    /// so the mirrored status may be out of date and actions can't reach it.
+    pub stale: bool,
     pub app: String,
     pub state: String,
     pub kind: Option<String>,
@@ -810,6 +813,7 @@ pub fn live(core: &Core, block: &str) -> Option<Live> {
         short,
         pickable,
         steer: p.app().is_some_and(crate::runtime::steers),
+        stale: !core.mirror.connected_for(block),
         app: p.app().unwrap_or("agent").to_string(),
         state: h.map_or("starting".into(), |r| r.state.clone()),
         kind: h.and_then(|r| r.kind.clone()),
@@ -1592,5 +1596,16 @@ mod tests {
         assert_eq!(docket_of(&core, "b2").as_deref(), Some(d.as_str()));
         assert_eq!(core.store.state(&d).unwrap().unwrap().prompts, 2);
         assert_eq!(core.store.state(&fresh).unwrap().unwrap().status, "dropped");
+    }
+
+    #[test]
+    fn live_marks_panes_stale_when_runtime_is_lost() {
+        let mut core = test_core();
+        let rec = vec![Record { state: "idle".into(), app: Some("claude-code".into()), ..Default::default() }];
+        core.mirror.apply_pane_status("herdr:space:w", "herdr:t1", rec, None, None);
+        core.mirror.set_link(crate::runtime::Kind::Herdr, true, None, true);
+        assert!(!live(&core, "herdr:t1").unwrap().stale);
+        core.mirror.set_link(crate::runtime::Kind::Herdr, false, Some("Lost connection to Herdr".into()), true);
+        assert!(live(&core, "herdr:t1").unwrap().stale);
     }
 }

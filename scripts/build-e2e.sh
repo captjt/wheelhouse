@@ -425,9 +425,16 @@ api -X POST "$base/api/settings" -d '{"build": {"gates": {"push": "auto"}, "repo
   fail "the gate or the notes didn't change"
 jq -e '.build.gates.push == "auto"' "$HOME/.config/wheelhouse/settings.json" >/dev/null || fail "settings.json doesn't have it"
 [ "$(code -X POST "$base/api/settings" -d '{"build": {"agents": {"claude": {"program": "/bin/sh"}}}}')" = 400 ] || fail "Settings changed an agent's program"
+[ "$(code -X POST "$base/api/settings" -d '{"build": {"builder": {"program": "/bin/sh"}}}')" = 400 ] || fail "Settings set program on builder role"
+[ "$(code -X POST "$base/api/settings" -d '{"build": {"builder": {"agent": "claude", "extra_args": ["--dangerously-skip-permissions"]}}}')" = 400 ] || fail "Settings accepted wall-bypass extra_args on builder"
+[ "$(code -X POST "$base/api/settings" -d '{"review": {"path": ["/tmp"]}}')" = 400 ] || fail "Settings changed PATH"
+[ "$(code -X POST "$base/api/settings" -d '{"review": {"caches": ["~"]}}')" = 400 ] || fail "Settings changed caches"
+[ "$(code -X POST "$base/api/settings" -d '{"review": {"extra_caches": ["~"]}}')" = 400 ] || fail "Settings changed extra_caches"
+[ "$(code -X POST "$base/api/settings" -d '{"build": {"wall": {"mcp": true}}}')" = 400 ] || fail "Settings changed wall.mcp"
 [ "$(code -X POST "$base/api/settings" -d '{"build": {"gates": {"open": "sometimes"}}}')" = 400 ] || fail "Settings took a gate that isn't ask or auto"
-api -X POST "$base/api/settings/doc" -d '{"id": "guide/pr-style.md", "text": "# PR style\n\nOne line, then why."}' | jq -e '.overridden == true' >/dev/null || fail "the guide wasn't saved"
-api -X POST "$base/api/settings/doc/reset" -d '{"id": "guide/pr-style.md"}' | jq -e '.overridden == false' >/dev/null || fail "the guide wasn't reset"
+doc_hash=$(api -X POST "$base/api/settings/doc" -d '{"id": "guide/pr-style.md", "text": "# PR style\n\nOne line, then why."}' | jq -r 'select(.overridden == true) | .hash')
+[ -n "$doc_hash" ] || fail "the guide wasn't saved"
+api -X POST "$base/api/settings/doc/reset" -d "$(jq -nc --arg b "$doc_hash" '{id: "guide/pr-style.md", base: $b}')" | jq -e '.overridden == false' >/dev/null || fail "the guide wasn't reset"
 ls "$HOME/.config/wheelhouse/.history/guides/" | grep -q "pr-style.md" || fail "the replaced guide wasn't kept"
 ok "push is auto, notes set, an agent's program and a bad gate refused, a guide saved, reset and kept"
 

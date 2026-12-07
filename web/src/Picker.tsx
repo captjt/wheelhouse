@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { get, post, type Docket, type Live } from "./api";
+import { get, post, staleReason, type Docket, type Live } from "./api";
 import { useHub } from "./live";
 import { useToast } from "./ui";
 
@@ -84,6 +84,8 @@ export function QuestionPicker({ d, live, fallback = null }: { d: Docket; live?:
   }, [on, load, l?.since, hold]);
 
   const p = read?.picker ?? null;
+  const reason = staleReason(hub.state, l);
+  const locked = !!busy || !!reason;
   // Your words were for that question: not the next one.
   const asked = p ? `${p.review} ${p.question}` : "";
   useEffect(() => setText(""), [asked]);
@@ -92,7 +94,7 @@ export function QuestionPicker({ d, live, fallback = null }: { d: Docket; live?:
   const act = (action: "pick" | "next" | "back", o?: PickerOpt) => (e?: React.SyntheticEvent) => {
     e?.preventDefault();
     e?.stopPropagation();
-    if (busyRef.current) return;
+    if (busyRef.current || reason) return;
     const key = o ? `${action}-${o.n}` : action;
     busyRef.current = true;
     gen.current++;
@@ -167,19 +169,20 @@ export function QuestionPicker({ d, live, fallback = null }: { d: Docket; live?:
           ))}
           <div className="qp-foot">
             {submit && (
-              <button className="btn btn-primary" disabled={!!busy} onClick={act("pick", submit)}>
+              <button className="btn btn-primary" disabled={locked} title={reason ?? undefined} onClick={act("pick", submit)}>
                 {busy === `pick-${submit.n}` ? "Submitting…" : submit.label}
               </button>
             )}
-            <button className="btn" disabled={!!busy} onClick={act("back")} title="Back to the last question (← in the pane)">
+            <button className="btn" disabled={locked} onClick={act("back")} title={reason ?? "Back to the last question (← in the pane)"}>
               Back
             </button>
             {cancel && (
-              <button className="btn" disabled={!!busy} onClick={act("pick", cancel)}>
+              <button className="btn" disabled={locked} title={reason ?? undefined} onClick={act("pick", cancel)}>
                 {cancel.label}
               </button>
             )}
           </div>
+          {reason && <div className="stale-note">{reason}</div>}
         </>
       ) : (
         <>
@@ -190,7 +193,8 @@ export function QuestionPicker({ d, live, fallback = null }: { d: Docket; live?:
               <button
                 key={o.n}
                 className={`qp-opt${o.checked ? " on" : ""}`}
-                disabled={!!busy}
+                disabled={locked}
+                title={reason ?? undefined}
                 onClick={act("pick", o)}
                 role={p.multi ? "checkbox" : "radio"}
                 aria-checked={p.multi ? !!o.checked : false}
@@ -210,30 +214,32 @@ export function QuestionPicker({ d, live, fallback = null }: { d: Docket; live?:
                 maxLength={2000}
                 placeholder={p.draft ? `Or type your own (replaces “${p.draft}” in the pane)…` : "Or type your own answer…"}
                 aria-label="Your own answer"
-                disabled={!!busy}
+                disabled={locked}
+                title={reason ?? undefined}
                 onFocus={() => setTypingHere(true)}
                 onBlur={() => setTypingHere(false)}
                 onChange={(e) => setText(e.target.value)}
                 onKeyDown={(e) => e.stopPropagation()}
               />
-              <button className="btn" type="submit" disabled={!text.trim() || !!busy}>
+              <button className="btn" type="submit" disabled={!text.trim() || locked} title={reason ?? undefined}>
                 {busy === `pick-${other.n}` ? "Sending…" : "Answer"}
               </button>
             </form>
           )}
           <div className="qp-foot">
             {p.multi && p.next && (
-              <button className="btn btn-primary" disabled={!!busy} onClick={act("next")}>
+              <button className="btn btn-primary" disabled={locked} title={reason ?? undefined} onClick={act("next")}>
                 {busy === "next" ? "…" : p.next === "Submit" ? "Review" : p.next === "Send" ? "Send" : "Next"}
               </button>
             )}
             {chat && (
-              <button className="btn btn-ghost" disabled={!!busy} onClick={act("pick", chat)} title="No answer: Claude Code waits for you to tell it instead">
+              <button className="btn btn-ghost" disabled={locked} onClick={act("pick", chat)} title={reason ?? "No answer: Claude Code waits for you to tell it instead"}>
                 {chat.label}
               </button>
             )}
             {other && !read?.typed && <span className="qp-hint">Type your own answer in the pane.</span>}
           </div>
+          {reason && <div className="stale-note">{reason}</div>}
         </>
       )}
     </div>

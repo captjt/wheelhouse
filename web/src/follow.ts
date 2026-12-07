@@ -23,6 +23,8 @@ export type Change = {
   dockets: Set<string>;
   /** The event types seen. */
   types: Set<string>;
+  /** Keys and doc/file tags named in `settings` events (e.g. `review.max_rounds`, `doc:guide/pr-style.md`). */
+  settingsChanged: Set<string>;
   /** When the burst's last event arrived (performance.now()): a read begun after it has it all already. */
   at: number;
 };
@@ -36,10 +38,10 @@ export type Change = {
  * - a function: decides for itself. */
 export type Deps = "any" | "none" | { docket: string; live?: boolean } | ((c: Change) => boolean);
 
-export const emptyChange = (at = 0): Change => ({ all: false, refresh: false, anyDocket: false, live: false, dockets: new Set(), types: new Set(), at });
+export const emptyChange = (at = 0): Change => ({ all: false, refresh: false, anyDocket: false, live: false, dockets: new Set(), types: new Set(), settingsChanged: new Set(), at });
 
 /** Whether anything is in it. */
-export const isEmpty = (c: Change) => !c.all && !c.refresh && !c.anyDocket && !c.live && c.dockets.size === 0 && c.types.size === 0;
+export const isEmpty = (c: Change) => !c.all && !c.refresh && !c.anyDocket && !c.live && c.dockets.size === 0 && c.types.size === 0 && c.settingsChanged.size === 0;
 
 /** One change from two: `a` then `b` (`a` is changed and returned). */
 export function merge(a: Change, b: Change): Change {
@@ -51,6 +53,7 @@ export function merge(a: Change, b: Change): Change {
   a.live ||= b.live;
   b.dockets.forEach((d) => a.dockets.add(d));
   b.types.forEach((t) => a.types.add(t));
+  b.settingsChanged.forEach((k) => a.settingsChanged.add(k));
   return a;
 }
 
@@ -99,6 +102,9 @@ export function addEvent(c: Change, data: string, now: number): Change {
       break;
     case "team":
       c.anyDocket = true;
+      break;
+    case "settings":
+      if (Array.isArray(ev.changed)) ev.changed.forEach((k) => typeof k === "string" && k && c.settingsChanged.add(k));
       break;
     default:
       c.all = true;

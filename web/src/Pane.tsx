@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { agentLabel, agentsOn, appName, get, paneRuntime, post, runtimeOf, runtimeTitle, type Live } from "./api";
+import { agentLabel, agentsOn, appName, get, openLabel, paneRuntime, post, runtimeOf, runtimeTitle, staleBadge, staleReason, type Live } from "./api";
 import { AppAvatar, IconEye, IconTerminal, IconX, LiveIcon, TitleText, liveWord } from "./icons";
 import { useHub } from "./live";
 import { QuestionPicker } from "./Picker";
@@ -30,24 +30,39 @@ export function PaneProvider({ children }: { children: ReactNode }) {
 
 export const usePane = () => useContext(Ctx);
 
-/** The pane button: Open in Rex or Herdr (and a peek) on the Mac, View pane anywhere else. */
-export function PaneButton({ id, block, small, label }: { id: string; block?: string; small?: boolean; label?: string }) {
+/** Quiet stale badge on a pane whose runtime is lost: "Herdr lost" or "Rex lost". */
+export function StaleChip({ live }: { live?: Live | null }) {
+  const hub = useHub();
+  const badge = staleBadge(live);
+  if (!badge) return null;
+  return (
+    <span className="stale-chip" title={staleReason(hub.state, live) ?? undefined}>
+      {badge}
+    </span>
+  );
+}
+
+/** The pane button: Open in Herdr or Rex (and a peek) on the Mac, View pane anywhere else. */
+export function PaneButton({ id, block, small, label, live }: { id: string; block?: string; small?: boolean; label?: string; live?: Live | null }) {
   const hub = useHub();
   const pane = usePane();
   const cls = small ? "btn btn-small" : "btn";
-  const rt = block ? runtimeTitle(runtimeOf(block)) : paneRuntime(hub.byId.get(id));
+  const d = hub.byId.get(id);
+  const l = live ?? (block ? agentsOn(d).find((a) => a.block === block)?.live : d?.live) ?? null;
+  const reason = staleReason(hub.state, l);
+  const rt = block ? runtimeTitle(runtimeOf(block)) : paneRuntime(d);
   if (!onThisMac())
     return (
-      <button className={cls} onClick={() => pane.view(id, block)} title="See the agent's terminal, and message it">
+      <button className={cls} disabled={!!reason} onClick={() => !reason && pane.view(id, block)} title={reason ?? "See the agent's terminal, and message it"}>
         <IconEye size={small ? 13 : 14} /> {label ? label.replace(/in (Rex|Herdr)$/, "").trim() || "View pane" : "View pane"}
       </button>
     );
   return (
     <span className="btn-pair">
-      <button className={cls} onClick={() => hub.openInRex(id, block)} title={`Bring the pane to the front in ${rt} (O)`}>
-        <IconTerminal size={small ? 13 : 14} /> {label || `Open in ${rt}`}
+      <button className={cls} disabled={!!reason} onClick={() => !reason && hub.openInRex(id, block)} title={reason ?? `Bring the pane to the front in ${rt} (O)`}>
+        <IconTerminal size={small ? 13 : 14} /> {label || openLabel(d, block)}
       </button>
-      <button className={`${cls} btn-icon`} onClick={() => pane.view(id, block)} title="Peek at the pane here">
+      <button className={`${cls} btn-icon`} disabled={!!reason} onClick={() => !reason && pane.view(id, block)} title={reason ?? "Peek at the pane here"}>
         <IconEye size={small ? 13 : 14} />
       </button>
     </span>
@@ -61,20 +76,21 @@ export function AnswerButtons({ d, live, small }: { d: import("./api").Docket; l
   const [busy, setBusy] = useState<"approve" | "deny" | null>(null);
   const l = live ?? d.live;
   if (!l?.answerable) return null;
+  const reason = staleReason(hub.state, l);
   const go = (approve: boolean) => (e: React.MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
-    if (busy) return;
+    if (busy || reason) return;
     setBusy(approve ? "approve" : "deny");
     hub.answer(d, approve, l).finally(() => setBusy(null));
   };
   const cls = small ? "btn btn-small" : "btn";
   return (
     <span className="btn-pair answer">
-      <button className={`${cls} btn-approve`} disabled={!!busy} onClick={go(true)} title={`Approve: ${l.msg ?? ""}`}>
+      <button className={`${cls} btn-approve`} disabled={!!busy || !!reason} onClick={go(true)} title={reason ?? `Approve: ${l.msg ?? ""}`}>
         {busy === "approve" ? "Approving…" : "Approve"}
       </button>
-      <button className={cls} disabled={!!busy} onClick={go(false)} title="Deny (Esc in the pane)">
+      <button className={cls} disabled={!!busy || !!reason} onClick={go(false)} title={reason ?? "Deny (Esc in the pane)"}>
         {busy === "deny" ? "Denying…" : "Deny"}
       </button>
     </span>
@@ -130,13 +146,15 @@ function PaneSheet({ id, block, onClose }: { id: string; block?: string; onClose
     if (el && stick.current) el.scrollTop = el.scrollHeight;
   }, [screen?.text]);
 
-  const state = screen?.live?.state ?? dLive?.state;
+  const activeLive = screen?.live ?? dLive;
+  const state = activeLive?.state;
+  const staleWhy = staleReason(hub.state, activeLive);
   const app = on.length > 1 ? `${appName(agent?.app)} (${agentLabel(agent)})` : appName(agent?.app);
   const rt = agent?.block ? runtimeTitle(runtimeOf(agent.block)) : paneRuntime(d);
-  const why = gone ? `${app} isn't on ${id} any more.` : state === "error" ? `${app} stopped with an error.` : !state ? `The pane isn't open in ${rt}.` : null;
+  const why = staleWhy ?? (gone ? `${app} isn't on ${id} any more.` : state === "error" ? `${app} stopped with an error.` : !state ? `The pane isn't open in ${rt}.` : null);
   const queues = state === "working" || state === "starting" || state === "blocked";
   // While it works: Queue for the turn's end, or Send now to steer it.
-  const canSteer = (state === "working" || state === "starting") && !!(screen?.live ?? dLive)?.steer;
+  const canSteer = (state === "working" || state === "starting") && !!activeLive?.steer;
   const send = (steer = false) => {
     const t = text.trim();
     if (!t || busy || why || (steer && !canSteer)) return;
@@ -169,6 +187,7 @@ function PaneSheet({ id, block, onClose }: { id: string; block?: string; onClose
                 <LiveIcon state={state} size={11} /> {liveWord(state)}
               </span>
             )}
+            <StaleChip live={activeLive} />
             {agent && (
               <span className="muted">
                 {screen?.live?.rex_session || agent.rex_session} / {screen?.live?.pane || agent.pane || "pane"}
@@ -177,7 +196,7 @@ function PaneSheet({ id, block, onClose }: { id: string; block?: string; onClose
           </div>
         </div>
         <span className="spacer" />
-        <button className="btn btn-small" onClick={() => hub.openInRex(id, agent?.block)} title={onThisMac() ? `Bring the pane to the front in ${rt}` : `Bring the pane to the front in ${rt}, on the Mac`}>
+        <button className="btn btn-small" disabled={!!staleWhy} onClick={() => !staleWhy && hub.openInRex(id, agent?.block)} title={staleWhy ?? (onThisMac() ? `Bring the pane to the front in ${rt}` : `Bring the pane to the front in ${rt}, on the Mac`)}>
           <IconTerminal size={13} /> {onThisMac() ? `Open in ${rt}` : "Show on Mac"}
         </button>
         <button className="icon-btn" onClick={onClose} aria-label="Close">
@@ -211,6 +230,8 @@ function PaneSheet({ id, block, onClose }: { id: string; block?: string; onClose
           <AnswerButtons d={d} live={dLive} />
         </div>
       ) : (
+      <>
+      {staleWhy && <div className="ps-stale-bar">{staleWhy}</div>}
       <div className="ps-compose">
         <textarea
           placeholder={why || (queues ? `Queue a message for ${app}…` : `Message ${app}…`)}
@@ -224,14 +245,15 @@ function PaneSheet({ id, block, onClose }: { id: string; block?: string; onClose
           }}
         />
         {canSteer && (
-          <button className="btn" disabled={!text.trim() || busy || !!why} onClick={() => send(true)} title={`${app} reads it at its next step, without waiting for the turn to end (⌘⇧↩)`}>
+          <button className="btn" disabled={!text.trim() || busy || !!why} onClick={() => send(true)} title={staleWhy ?? `${app} reads it at its next step, without waiting for the turn to end (⌘⇧↩)`}>
             Send now
           </button>
         )}
-        <button className="btn btn-primary" disabled={!text.trim() || busy || !!why} onClick={() => send()}>
+        <button className="btn btn-primary" disabled={!text.trim() || busy || !!why} onClick={() => send()} title={staleWhy ?? undefined}>
           {queues ? "Queue" : "Send"} <Kbd>⌘↩</Kbd>
         </button>
       </div>
+      </>
       )}
     </Modal>
   );

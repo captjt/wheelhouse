@@ -1,7 +1,7 @@
 import "@fontsource-variable/inter";
 import { StrictMode, Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { connLine, type Docket, type Flavor } from "./api";
+import { connLine, lostRuntimes, orderRuntimes, type Docket, type Flavor } from "./api";
 import { DocketScreen } from "./Docket";
 import { InboxView, inboxItems } from "./Inbox";
 import { keepOnScreen } from "./viewport";
@@ -23,7 +23,7 @@ import { AgentsView, DocketListView } from "./views";
 import { SettingsView } from "./Settings";
 import { HoldDialog, RefusedDialog } from "./Verify";
 import { ShareView } from "./Share";
-import "./styles.css";
+import "./styles/index.css";
 
 // A docket's code changes: its own chunk, with the highlighter, loaded on first open.
 const ChangesScreen = lazy(() => import("./Changes"));
@@ -270,23 +270,45 @@ function App() {
   const main = onDocket ?? <RouteView route={route} />;
   // A flavored hub (Wheelhouse Dev) has the runtimes, Linear, hooks and push
   // off on purpose: no hints to turn them on, and a calm line instead of an error.
+  const conn = hub.state ? connLine(hub.state) : null;
+  const lost = hub.state && !flavor ? lostRuntimes(hub.state) : [];
+  const connectedTitles = hub.state?.runtimes ? orderRuntimes(hub.state.runtimes).filter((r) => r.connected).map((r) => r.title) : [];
+  const baseConn =
+    lost.length > 0 && connectedTitles.length > 0
+      ? { ok: true, warn: false, text: connectedTitles.length > 1 ? connectedTitles.join(" · ") : `Following ${connectedTitles[0]}`, title: `Following ${connectedTitles.join(" and ")}` }
+      : conn;
   const foot = (
     <>
       {hub.state && !hub.state.hooks && !flavor && <HooksHint />}
       {hub.state && !hub.state.linear && !flavor && <LinearHint />}
       {!flavor && <PushHint />}
+      {lost.map((r) => (
+        <button key={r.name} className="conn-warn-row" title={`${r.detail} (open Settings › Runtime)`} onClick={() => go("/settings/runtimes")}>
+          <span className="conn-dot warn" />
+          <span className="conn-text">{r.text}</span>
+        </button>
+      ))}
       <div className="conn">
-        <span className={`conn-dot ${flavor ? "flavor" : hub.state ? (connLine(hub.state).ok ? "on" : "off") : ""}`} />
         {flavor ? (
-          <span className="conn-text" title={`${name}: a copy of your dockets, built from ${flavor.branch} at ${flavor.commit.slice(0, 7)}. Rex, GitHub, Linear and notifications are off.`}>
-            Nothing live
-          </span>
+          <>
+            <span className="conn-dot flavor" />
+            <span className="conn-text" title={`${name}: a copy of your dockets, built from ${flavor.branch} at ${flavor.commit.slice(0, 7)}. Rex, GitHub, Linear and notifications are off.`}>
+              Nothing live
+            </span>
+            <span className="spacer" />
+          </>
+        ) : lost.length > 0 && connectedTitles.length === 0 ? (
+          <span className="spacer" />
         ) : (
-          <span className="conn-text" title={hub.state ? connLine(hub.state).title : undefined}>
-            {hub.state ? connLine(hub.state).text : hub.error ? "Hub unreachable" : "Connecting…"}
-          </span>
+          <button
+            className={`conn-link${baseConn?.warn ? " warn" : ""}`}
+            title={baseConn?.title ?? "Open Settings › Runtime"}
+            onClick={() => go("/settings/runtimes")}
+          >
+            <span className={`conn-dot ${baseConn ? (baseConn.ok ? "on" : baseConn.warn ? "warn" : "off") : ""}`} />
+            <span className="conn-text">{baseConn ? baseConn.text : hub.error ? "Hub unreachable" : "Connecting…"}</span>
+          </button>
         )}
-        <span className="spacer" />
         <ThemeSwitch />
       </div>
     </>

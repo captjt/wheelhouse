@@ -104,8 +104,12 @@ pub fn router(shared: Shared) -> Router {
         .route("/api/import/rex-reviewer", post(import_rex_reviewer))
         .route("/api/review/settings", post(review_settings))
         .route("/api/settings", get(settings_view).post(settings_change))
+        .route("/api/settings/schema", get(settings_schema))
         .route("/api/settings/doc", get(settings_doc).post(settings_doc_save))
         .route("/api/settings/doc/reset", post(settings_doc_reset))
+        .route("/api/settings/history", get(settings_history_list))
+        .route("/api/settings/history/restore", post(settings_history_restore))
+        .route("/api/settings/history/{*id}", get(settings_history_read))
         .route("/api/review/pickup", post(review_pickup))
         .route("/api/review/preview", post(review_native_preview))
         .route("/api/review/post", post(review_native_post))
@@ -360,6 +364,7 @@ async fn state(State(shared): State<Shared>) -> ApiResult {
             "msg": l.msg,
             "since": l.since,
             "app": l.app,
+            "stale": l.stale,
         }));
     }
     asks.sort_by_key(|a| a["what"] != "blocked");
@@ -632,7 +637,7 @@ struct Standing {
 /// Make a docket's decision standing for its repo: it joins the repo's
 /// notes, which every later brief there includes, reviewers' too.
 async fn standing(State(shared): State<Shared>, Path(id): Path<String>, Json(req): Json<Standing>) -> ApiResult {
-    make_standing(&shared, &id, &req.key)
+    tokio::task::spawn_blocking(move || make_standing(&shared, &id, &req.key)).await.map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?
 }
 
 /// The message a question on the record was asked by, as this hub knows
@@ -653,6 +658,10 @@ fn question_message(core: &crate::hub::Core, docket: &str, q: &crate::decisions:
 /// repo's notes (replacing one for the same question), so every later
 /// brief there carries it.
 fn make_standing(shared: &Shared, id: &str, key: &str) -> ApiResult {
+    make_standing_with_hook(shared, id, key, None)
+}
+
+fn make_standing_with_hook(shared: &Shared, id: &str, key: &str, before_apply: Option<&dyn Fn(usize)>) -> ApiResult {
     let (id, req) = (id.to_string(), Standing { key: key.to_string() });
     let (d, repo) = {
         let core = shared.lock();
@@ -677,21 +686,32 @@ fn make_standing(shared: &Shared, id: &str, key: &str) -> ApiResult {
         return Err(fail(StatusCode::CONFLICT, "it has no answer yet"));
     }
     let rule = crate::decisions::rule(&d, &id);
-    let view = settings_now(shared);
-    let mut patch = json!({});
-    for part in ["build", "review"] {
-        let Some(r) = view[part]["config"]["repos"].get(&repo) else { continue };
-        if let Some(notes) = crate::decisions::with_rule(r["notes"].as_str().unwrap_or(""), &rule) {
-            patch[part] = json!({ "repos": { &repo: { "notes": notes } } });
+    for attempt in 0..2 {
+        let view = settings_now(shared);
+        let mut patch = json!({});
+        let mut expect = serde_json::Map::new();
+        for part in ["build", "review"] {
+            let Some(r) = view[part]["config"]["repos"].get(&repo) else { continue };
+            let orig_notes = r["notes"].as_str().unwrap_or("");
+            if let Some(notes) = crate::decisions::with_rule(orig_notes, &rule) {
+                patch[part] = json!({ "repos": { &repo: { "notes": notes } } });
+                expect.insert(format!("{part}.repos.{repo}.notes"), json!(orig_notes));
+            }
+        }
+        if patch.as_object().is_some_and(|o| o.is_empty()) {
+            return Err(fail(StatusCode::CONFLICT, format!("{repo} has no notes in Build's or Review's config, or the decision's there already")));
+        }
+        patch["expect"] = Value::Object(expect);
+        if let Some(hook) = before_apply {
+            hook(attempt);
+        }
+        match crate::settings::apply_change(shared, &patch) {
+            Ok(_) => break,
+            Err(crate::settings::SettingsError::Conflict { .. }) if attempt == 0 => continue,
+            Err(e) => return Err(settings_err(e)),
         }
     }
-    if patch.as_object().is_some_and(|o| o.is_empty()) {
-        return Err(fail(StatusCode::CONFLICT, format!("{repo} has no notes in Build's or Review's config, or the decision's there already")));
-    }
-    crate::settings::change(&patch).map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
     let mut core = shared.lock();
-    core.build.config = None;
-    core.review.config = None;
     let s = core.append(&id, "standing", &Who::Owner, Some(rule.clone()), json!({ "repo": repo, "key": d.key, "question": d.question, "answer": d.answer })).map_err(internal)?;
     Ok(Json(json!({ "seq": s.seq, "repo": repo, "rule": rule })))
 }
@@ -715,10 +735,13 @@ async fn open_in_rex(State(shared): State<Shared>, Path(id): Path<String>, axum:
     let (session, block, window) = {
         let core = shared.lock();
         let (_, b) = pane_of(&core, &id, q.block.as_deref())?;
+        if !core.mirror.connected_for(&b) {
+            return Err(fail(StatusCode::CONFLICT, format!("Wheelhouse can't see {} right now, so it can't open the pane", crate::runtime::of(&b).title())));
+        }
         let p = core.mirror.panes.get(&b).ok_or_else(|| fail(StatusCode::CONFLICT, "the pane closed"))?;
         (p.session_id.clone(), p.block_id.clone(), p.window_id.clone())
     };
-    crate::runtime::for_id(&block).focus(&session, &block, window.as_deref()).await.map_err(internal)?;
+    crate::runtime::for_id(&block).focus(&session, &block, window.as_deref()).await.map_err(|e| fail(StatusCode::CONFLICT, format!("{e:#}")))?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -736,10 +759,13 @@ async fn screen(State(shared): State<Shared>, Path(id): Path<String>, axum::extr
     let (session, block, live) = {
         let core = shared.lock();
         let (s, b) = pane_of(&core, &id, q.block.as_deref())?;
+        if !core.mirror.connected_for(&b) {
+            return Err(fail(StatusCode::CONFLICT, format!("Wheelhouse can't see {} right now, so it can't read the pane's screen", crate::runtime::of(&b).title())));
+        }
         let live = agents::live(&core, &b);
         (s, b, live)
     };
-    let text = crate::runtime::for_id(&block).capture(&session, &block, 400).await.map_err(internal)?;
+    let text = crate::runtime::for_id(&block).capture(&session, &block, 400).await.map_err(|e| fail(StatusCode::CONFLICT, format!("{e:#}")))?;
     Ok(Json(json!({ "text": text, "live": live, "at": crate::time::now_ms() })))
 }
 
@@ -886,7 +912,7 @@ async fn send_to(shared: &Shared, id: String, req: SendReq) -> ApiResult {
         core.live_changed();
         return Ok(Json(json!({ "ok": true, "steered": true })));
     }
-    crate::runtime::for_id(&block).submit(&session, &block, &text).await.map_err(internal)?;
+    crate::runtime::for_id(&block).submit(&session, &block, &text).await.map_err(submit_err)?;
     // The agent's prompt hook records it when installed; otherwise the hub does.
     if !crate::hooks::installed_for(&app) {
         let mut core = shared.lock();
@@ -905,6 +931,12 @@ struct ComposeReq {
     /// Images staged with `POST /api/images`, sent with what you typed.
     #[serde(default)]
     images: Vec<crate::images::Ref>,
+}
+
+/// Map typing/delivery errors: `MaybeTyped` and `PastedNoEnter` return 409
+/// Conflict (never 500) so no client retries a prompt that may already be in the pane.
+fn submit_err(e: anyhow::Error) -> (StatusCode, Json<Value>) {
+    if crate::runtime::pasted(&e) { fail(StatusCode::CONFLICT, format!("{e:#}")) } else { internal(e) }
 }
 
 /// What you typed in a docket's composer (`crate::compose`): a note, an
@@ -1077,9 +1109,12 @@ async fn run_command_with(shared: &Shared, id: String, cmd: crate::compose::Comm
             };
             let mut out = out;
             if let Some(k) = restand {
-                match make_standing(shared, &id, &k) {
-                    Ok(v) => out["standing"] = v["repo"].clone(),
-                    Err((_, Json(e))) => out["standing_error"] = e["error"].clone(),
+                let s_c = shared.clone();
+                let id_c = id.clone();
+                match tokio::task::spawn_blocking(move || make_standing(&s_c, &id_c, &k)).await {
+                    Ok(Ok(v)) => out["standing"] = v["repo"].clone(),
+                    Ok(Err((_, Json(e)))) => out["standing_error"] = e["error"].clone(),
+                    Err(e) => out["standing_error"] = json!(format!("{e}")),
                 }
             }
             Ok(Json(out))
@@ -1756,9 +1791,12 @@ struct BuildSettings {
 }
 
 async fn build_settings(State(shared): State<Shared>, Json(req): Json<BuildSettings>) -> ApiResult {
-    if let Some(p) = req.paused {
-        shared.lock().store.meta_set("build.paused", if p { "1" } else { "0" }).map_err(internal)?;
-    }
+    let shared_c = shared.clone();
+    let change = crate::settings::MetaChange { build_paused: req.paused, ..Default::default() };
+    tokio::task::spawn_blocking(move || crate::settings::apply_meta(&shared_c, &change))
+        .await
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?
+        .map_err(settings_err)?;
     shared.lock().build.check_now.notify_one();
     Ok(Json(crate::build::watch::status(&shared)))
 }
@@ -1877,68 +1915,60 @@ struct ReviewSettings {
 }
 
 async fn review_settings(State(shared): State<Shared>, Json(req): Json<ReviewSettings>) -> ApiResult {
-    if req.enabled == Some(true) {
-        if crate::review::rex_reviewer_running() && !req.force {
-            return Err(fail(
-                StatusCode::CONFLICT,
-                "rex-reviewer's watcher is still running (paused or not): stop it first with rex-reviewer down, so two tools don't review the same PRs",
-            ));
-        }
-        crate::review::config(&shared).map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
-    }
-    let mut core = shared.lock();
-    if let Some(on) = req.enabled {
-        if on && core.store.meta_get("review.paused").map_err(internal)?.is_none() {
-            core.store.meta_set("review.paused", "1").map_err(internal)?;
-        }
-        core.store.meta_set("review.enabled", if on { "1" } else { "0" }).map_err(internal)?;
-    }
-    if let Some(p) = req.paused {
-        core.store.meta_set("review.paused", if p { "1" } else { "0" }).map_err(internal)?;
-    }
-    match req.post.as_deref() {
-        Some("ask" | "auto") => core.store.meta_set("review.post", req.post.as_deref().unwrap_or_default()).map_err(internal)?,
-        Some("config") => core.store.meta_set("review.post", "").map_err(internal)?,
-        Some(other) => return Err(fail(StatusCode::BAD_REQUEST, format!("post is ask, auto or config, not {other}"))),
-        None => {}
-    }
-    core.review.check_now.notify_one();
-    core.live_changed();
-    drop(core);
+    let shared_c = shared.clone();
+    let change = crate::settings::MetaChange { review_enabled: req.enabled, review_paused: req.paused, review_post: req.post, force: req.force, ..Default::default() };
+    tokio::task::spawn_blocking(move || crate::settings::apply_meta(&shared_c, &change))
+        .await
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?
+        .map_err(settings_err)?;
     Ok(Json(crate::review::watch::status(&shared)))
 }
 
 // ---- Settings ----
 
+fn settings_err(e: crate::settings::SettingsError) -> (StatusCode, Json<Value>) {
+    use crate::settings::SettingsError;
+    match e {
+        SettingsError::Bad { error, key: Some(k) } => (StatusCode::BAD_REQUEST, Json(json!({ "error": error, "key": k }))),
+        SettingsError::Bad { error, key: None } => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))),
+        SettingsError::Conflict { error, conflicts, version } => (StatusCode::CONFLICT, Json(json!({ "error": error, "conflicts": conflicts, "version": version }))),
+        SettingsError::DocConflict { error, hash, text } => (StatusCode::CONFLICT, Json(json!({ "error": error, "hash": hash, "text": text }))),
+        SettingsError::RuntimeConflict(error) => (StatusCode::CONFLICT, Json(json!({ "error": error }))),
+        SettingsError::Broken { error, line, column } => (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({ "error": error, "line": line, "column": column }))),
+        SettingsError::NotFound(error) => (StatusCode::NOT_FOUND, Json(json!({ "error": error }))),
+        SettingsError::Internal(e) => internal(e),
+    }
+}
+
 fn settings_now(shared: &Shared) -> Value {
     let b = crate::build::config(shared).map_err(|e| format!("{e:#}"));
     let r = crate::review::config(shared).map_err(|e| format!("{e:#}"));
-    let core = shared.lock();
-    crate::settings::view(&core, b, r)
+    let spawn = crate::runtime::spawn_kind();
+    let snap = crate::settings::ViewSnap::read(&shared.lock(), spawn);
+    crate::settings::view_from_snap(&snap, b, r)
 }
 
 async fn settings_view(State(shared): State<Shared>) -> ApiResult {
-    Ok(Json(settings_now(&shared)))
+    let v = tokio::task::spawn_blocking(move || settings_now(&shared)).await.map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
+    Ok(Json(v))
 }
 
-/// Change settings: `{ "build": {…}, "review": {…} }`, laid over what's
-/// set, as build.lua and review.lua are shaped. `null` removes a value.
+async fn settings_schema(State(shared): State<Shared>) -> ApiResult {
+    let v = tokio::task::spawn_blocking(move || crate::settings::schema(&shared)).await.map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
+    Ok(Json(v))
+}
+
+/// Change settings: `{ "build": {…}, "review": {…}, "expect": {…} }`, laid over
+/// what's set. `null` removes a value; `expect` enables per-key compare-and-set.
 async fn settings_change(State(shared): State<Shared>, Json(patch): Json<Value>) -> ApiResult {
-    crate::settings::change(&patch).map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
-    {
-        let mut core = shared.lock();
-        // Posting set in Settings is what you want now: it ends any
-        // `wh review post-mode ask|auto` that would override it.
-        if patch["review"].get("post").is_some() {
-            core.store.meta_set("review.post", "").map_err(internal)?;
-        }
-        core.build.config = None;
-        core.review.config = None;
-        core.build.check_now.notify_one();
-        core.review.check_now.notify_one();
-        core.live_changed();
-    }
-    Ok(Json(settings_now(&shared)))
+    let v = tokio::task::spawn_blocking(move || {
+        crate::settings::apply_change(&shared, &patch)?;
+        Ok(settings_now(&shared))
+    })
+    .await
+    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?
+    .map_err(settings_err)?;
+    Ok(Json(v))
 }
 
 #[derive(Deserialize)]
@@ -1947,24 +1977,85 @@ struct DocQ {
 }
 
 async fn settings_doc(axum::extract::Query(q): axum::extract::Query<DocQ>) -> ApiResult {
-    let d = crate::settings::doc(&q.id).map_err(|e| fail(StatusCode::NOT_FOUND, format!("{e:#}")))?;
-    Ok(Json(d.json(true)))
+    let v = tokio::task::spawn_blocking(move || crate::settings::doc_checked(&q.id).map(|d| d.json(true)))
+        .await
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?
+        .map_err(settings_err)?;
+    Ok(Json(v))
 }
 
 #[derive(Deserialize)]
 struct DocSave {
     id: String,
     text: String,
+    #[serde(default)]
+    base: Option<String>,
 }
 
-async fn settings_doc_save(Json(req): Json<DocSave>) -> ApiResult {
-    let d = crate::settings::save_doc(&req.id, &req.text).map_err(bad)?;
+async fn settings_doc_save(State(shared): State<Shared>, Json(req): Json<DocSave>) -> ApiResult {
+    let d = tokio::task::spawn_blocking(move || crate::settings::save_doc_with_hub(&shared, &req.id, &req.text, req.base.as_deref()))
+        .await
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?
+        .map_err(settings_err)?;
     Ok(Json(d.json(true)))
 }
 
-async fn settings_doc_reset(Json(q): Json<DocQ>) -> ApiResult {
-    crate::settings::reset_doc(&q.id).map_err(bad)?;
-    Ok(Json(crate::settings::doc(&q.id).map(|d| d.json(true)).unwrap_or_else(|_| json!({ "id": q.id, "removed": true }))))
+#[derive(Deserialize)]
+struct DocReset {
+    id: String,
+    #[serde(default)]
+    base: Option<String>,
+}
+
+async fn settings_doc_reset(State(shared): State<Shared>, Json(q): Json<DocReset>) -> ApiResult {
+    let Some(base) = q.base else {
+        return Err(fail(StatusCode::BAD_REQUEST, "base hash is required"));
+    };
+    let v = tokio::task::spawn_blocking(move || crate::settings::reset_doc_with_hub(&shared, &q.id, &base))
+        .await
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?
+        .map_err(settings_err)?;
+    Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+struct HistoryQ {
+    #[serde(default)]
+    file: Option<String>,
+}
+
+async fn settings_history_list(axum::extract::Query(q): axum::extract::Query<HistoryQ>) -> ApiResult {
+    let entries = tokio::task::spawn_blocking(move || crate::settings::history::list(q.file.as_deref()))
+        .await
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?
+        .map_err(settings_err)?;
+    Ok(Json(Value::Array(entries.into_iter().map(|e| e.json()).collect())))
+}
+
+async fn settings_history_read(Path(id): Path<String>) -> std::result::Result<([(header::HeaderName, &'static str); 1], String), (StatusCode, Json<Value>)> {
+    let text = tokio::task::spawn_blocking(move || crate::settings::history::read(&id))
+        .await
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?
+        .map_err(settings_err)?;
+    Ok(([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text))
+}
+
+#[derive(Deserialize)]
+struct HistoryRestore {
+    id: String,
+    #[serde(default)]
+    base: Option<String>,
+}
+
+async fn settings_history_restore(State(shared): State<Shared>, Json(req): Json<HistoryRestore>) -> ApiResult {
+    let Some(base) = req.base else {
+        return Err(fail(StatusCode::BAD_REQUEST, "base hash is required"));
+    };
+    let v = tokio::task::spawn_blocking(move || crate::settings::restore_history_with_hub(&shared, &req.id, &base))
+        .await
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?
+        .map_err(settings_err)?;
+    Ok(Json(v))
 }
 
 #[derive(Deserialize)]
@@ -3611,5 +3702,226 @@ mod tests {
         assert_eq!(get(tailnet.clone(), "mac.tail1.ts.net:7500", None).await, StatusCode::FORBIDDEN);
         let (_, unknown) = app(None);
         assert_eq!(get(unknown, "mac.tail1.ts.net:7500", Some("you@example.com")).await, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn settings_api_enforces_schema_ranges_cas_parse_guard_and_history() {
+        let _lock = crate::settings::ENV_LOCK.blocking_lock();
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-srv-set-{}", std::process::id())));
+            let _ = std::fs::remove_dir_all(&dir.0);
+            let cfg = dir.0.join("cfg");
+            let repo = dir.0.join("repo");
+            std::fs::create_dir_all(&cfg).unwrap();
+            std::fs::create_dir_all(repo.join(".git")).unwrap();
+            let review_lua = cfg.join("review.lua");
+            let build_lua = cfg.join("build.lua");
+            let settings_file = cfg.join("settings.json");
+            std::fs::write(&review_lua, format!("return {{ repos = {{ [\"acme/api\"] = {{ checkout = {:?} }} }}, max_rounds = 3 }}\n", repo.display().to_string())).unwrap();
+
+            struct Reset(Vec<(&'static str, Option<std::ffi::OsString>)>);
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    for (k, v) in self.0.drain(..).rev() {
+                        unsafe {
+                            match v {
+                                Some(val) => std::env::set_var(k, val),
+                                None => std::env::remove_var(k),
+                            }
+                        }
+                    }
+                }
+            }
+            let vars: [(&'static str, &std::path::Path); 4] =
+                [("WH_CONFIG", &cfg), ("WH_SETTINGS", &settings_file), ("WH_REVIEW_CONFIG", &review_lua), ("WH_BUILD_CONFIG", &build_lua)];
+            let mut prev = Vec::new();
+            for (k, p) in vars {
+                prev.push((k, std::env::var_os(k)));
+                unsafe { std::env::set_var(k, p) };
+            }
+            let _reset = Reset(prev);
+
+            let shared = Shared::new(crate::hub::test_core());
+            let app = router(shared.clone());
+
+            // GET /api/settings includes version; GET /api/settings/schema returns registry + values.
+            let (st, v) = get_json(&app, "/api/settings").await;
+            assert_eq!(st, StatusCode::OK);
+            assert_eq!(v["version"], json!(1));
+            let (st, sch) = get_json(&app, "/api/settings/schema").await;
+            assert_eq!(st, StatusCode::OK);
+            assert_eq!(sch["version"], json!(1));
+            assert!(sch.get("broken").is_none());
+
+            // Out-of-range int -> 400 with `{ error, key }`.
+            let (st, err) = post_json(&app, "/api/settings", json!({ "review": { "max_rounds": 40 } })).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{err}");
+            assert_eq!(err["key"], json!("review.max_rounds"));
+            assert_eq!(err["error"], json!("review.max_rounds is 1 to 10, not 40"));
+
+            // CAS save succeeds, then stale expect returns 409 with conflicts + version.
+            let (st, v) = post_json(&app, "/api/settings", json!({ "review": { "max_rounds": 5 }, "expect": { "review.max_rounds": 3 } })).await;
+            assert_eq!(st, StatusCode::OK, "{v}");
+            assert_eq!(v["version"], json!(2));
+            let (st, err) = post_json(&app, "/api/settings", json!({ "review": { "max_rounds": 6 }, "expect": { "review.max_rounds": 3 } })).await;
+            assert_eq!(st, StatusCode::CONFLICT, "{err}");
+            assert_eq!(err["conflicts"][0]["key"], json!("review.max_rounds"));
+            assert_eq!(err["conflicts"][0]["now"], json!(5));
+            assert_eq!(err["version"], json!(2));
+
+            // Meta toggle parity: POST /api/settings and POST /api/build/settings write the same value.
+            let (st, v) = post_json(&app, "/api/settings", json!({ "build": { "paused": true }, "expect": { "build.paused": false } })).await;
+            assert_eq!(st, StatusCode::OK, "{v}");
+            assert_eq!(shared.lock().store.meta_get("build.paused").unwrap().as_deref(), Some("1"));
+            let (st, _) = post_json(&app, "/api/build/settings", json!({ "paused": false })).await;
+            assert_eq!(st, StatusCode::OK);
+            assert_eq!(shared.lock().store.meta_get("build.paused").unwrap().as_deref(), Some("0"));
+
+            // Doc hash + base CAS 409.
+            let (st, d0) = get_json(&app, "/api/settings/doc?id=guide/pr-style.md").await;
+            assert_eq!(st, StatusCode::OK);
+            let h0 = d0["hash"].as_str().unwrap().to_string();
+            let (st, d1) = post_json(&app, "/api/settings/doc", json!({ "id": "guide/pr-style.md", "text": "# New style\n", "base": h0 })).await;
+            assert_eq!(st, StatusCode::OK, "{d1}");
+            let h1 = d1["hash"].as_str().unwrap().to_string();
+            assert_ne!(h0, h1);
+            let (st, err) = post_json(&app, "/api/settings/doc", json!({ "id": "guide/pr-style.md", "text": "# Stale\n", "base": h0 })).await;
+            assert_eq!(st, StatusCode::CONFLICT, "{err}");
+            assert_eq!(err["hash"], json!(h1));
+            assert_eq!(err["text"], json!("# New style\n"));
+
+            let (st, _) = post_json(&app, "/api/settings/doc/reset", json!({ "id": "guide/pr-style.md" })).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "doc/reset without base must return 400");
+
+            // History list, read, restore, and traversal refusal.
+            let (st, _) = post_json(&app, "/api/settings", json!({ "review": { "max_rounds": 7 } })).await;
+            assert_eq!(st, StatusCode::OK);
+            let (st, hist) = get_json(&app, "/api/settings/history?file=settings.json").await;
+            assert_eq!(st, StatusCode::OK, "{hist}");
+            let hid = hist[0]["id"].as_str().unwrap().to_string();
+            let hbase = hist[0]["target_hash"].as_str().unwrap().to_string();
+            let resp =
+                app.clone().oneshot(Request::builder().uri(format!("/api/settings/history/{hid}")).header("host", "127.0.0.1:7500").body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = String::from_utf8(axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap().to_vec()).unwrap();
+            assert!(body.contains("\"max_rounds\": 5"), "{body}");
+            let (st, _) = post_json(&app, "/api/settings/history/restore", json!({ "id": hid })).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "history/restore without base must return 400");
+            let (st, _) = post_json(&app, "/api/settings/history/restore", json!({ "id": hid, "base": hbase })).await;
+            assert_eq!(st, StatusCode::OK);
+            assert_eq!(crate::settings::load_checked().unwrap()["review"]["max_rounds"], json!(5));
+            let (st, _) = post_json(&app, "/api/settings/history/restore", json!({ "id": "../settings.json", "base": "" })).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST);
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri("/api/settings/history/settings.json.missing").header("host", "127.0.0.1:7500").body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "missing history id must return 404");
+
+            // Broken review.lua with CAS expect -> 422, never a false 409 conflict.
+            let good_lua = std::fs::read_to_string(&review_lua).unwrap();
+            std::fs::write(&review_lua, "return { broken = [[\n").unwrap();
+            let (st, err) = post_json(&app, "/api/settings", json!({ "review": { "max_rounds": 4 }, "expect": { "review.max_rounds": 5 } })).await;
+            assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "broken Lua must 422, not false 409: {err}");
+            std::fs::write(&review_lua, good_lua).unwrap();
+
+            // Broken settings.json -> 422 with line/column, file untouched, schema carries `broken`.
+            let bad_json = "{\n  \"review\": { \"max_rounds\": 5 }\n  \"build\": {}\n}\n";
+            std::fs::write(&settings_file, bad_json).unwrap();
+            let (st, err) = post_json(&app, "/api/settings", json!({ "build": { "fix_loops": 4 } })).await;
+            assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+            assert_eq!(err["line"], json!(3));
+            assert!(err["column"].as_u64().unwrap() >= 1);
+            assert_eq!(std::fs::read_to_string(&settings_file).unwrap(), bad_json);
+            let (st, sch) = get_json(&app, "/api/settings/schema").await;
+            assert_eq!(st, StatusCode::OK);
+            assert_eq!(sch["broken"][0]["line"], json!(3));
+        });
+    }
+
+    #[test]
+    fn two_racing_standing_decisions_both_survive() {
+        let _lock = crate::settings::ENV_LOCK.blocking_lock();
+        let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-standing-race-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        let cfg = dir.0.join("cfg");
+        let repo = dir.0.join("repo");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let settings_file = cfg.join("settings.json");
+        let review_lua = cfg.join("review.lua");
+        let build_lua = cfg.join("build.lua");
+        std::fs::write(&review_lua, format!("return {{ repos = {{ [\"acme/api\"] = {{ checkout = {:?}, notes = \"Initial note.\" }} }} }}\n", repo.display().to_string())).unwrap();
+
+        let prev: Vec<(&str, Option<std::ffi::OsString>)> =
+            ["WH_CONFIG", "WH_SETTINGS", "WH_REVIEW_CONFIG", "WH_BUILD_CONFIG"].into_iter().map(|k| (k, std::env::var_os(k))).collect();
+        unsafe {
+            std::env::set_var("WH_CONFIG", &cfg);
+            std::env::set_var("WH_SETTINGS", &settings_file);
+            std::env::set_var("WH_REVIEW_CONFIG", &review_lua);
+            std::env::set_var("WH_BUILD_CONFIG", &build_lua);
+        }
+        struct Restore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for (k, v) in self.0.drain(..).rev() {
+                    unsafe {
+                        match v {
+                            Some(val) => std::env::set_var(k, val),
+                            None => std::env::remove_var(k),
+                        }
+                    }
+                }
+            }
+        }
+        let _restore = Restore(prev);
+
+        let store = crate::store::Store::open(&dir.0.join("wh.db")).unwrap();
+        let keys = crate::record::Keyring::open(&dir.0.join("keys")).unwrap();
+        let mut core = crate::hub::Core::new(store, keys, "you").unwrap();
+        // Two dockets on the same repo, each with a distinct answered decision.
+        let d1 = core.open(&Who::Owner, "One", json!({ "agent": { "app": "claude-code", "host": "local", "block": "b1", "cwd": repo.display().to_string() } })).unwrap();
+        let d2 = core.open(&Who::Owner, "Two", json!({ "agent": { "app": "claude-code", "host": "local", "block": "b2", "cwd": repo.display().to_string() } })).unwrap();
+        core.append(&d1, "decision", &Who::Owner, Some("3 times".into()), json!({ "via": "composer", "subject": "Use retries?", "choice": "3 times" })).unwrap();
+        core.append(&d2, "decision", &Who::Owner, Some("JSON".into()), json!({ "via": "composer", "subject": "Log format?", "choice": "JSON" })).unwrap();
+        let k1 = crate::decisions::own_key("Use retries?");
+        let k2 = crate::decisions::own_key("Log format?");
+        let shared = Shared::new(core);
+        // Prime Build's config cache so `repo_of` resolves `repo` -> `acme/api`.
+        let _ = crate::build::config(&shared).unwrap();
+
+        // Force a deterministic 409 conflict: right after d1 reads notes and builds
+        // its `expect` on attempt 0, commit d2's standing decision so d1 MUST hit 409
+        // and re-read + retry on attempt 1.
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let s2 = shared.clone();
+        let d2_c = d2.clone();
+        let k2_c = k2.clone();
+        let hook = |attempt: usize| {
+            attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if attempt == 0 {
+                let _ = make_standing(&s2, &d2_c, &k2_c).unwrap();
+            }
+        };
+        let _ = make_standing_with_hook(&shared, &d1, &k1, Some(&hook)).unwrap();
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2, "must have hit 409 on attempt 0 and retried on attempt 1");
+
+        let saved = crate::settings::load_checked().unwrap();
+        let notes = saved["review"]["repos"]["acme/api"]["notes"].as_str().unwrap();
+        assert!(notes.contains("Use retries?"), "first decision missing: {notes}");
+        assert!(notes.contains("Log format?"), "second decision missing: {notes}");
+    }
+
+    #[test]
+    fn maybe_typed_returns_409_conflict_not_500() {
+        let err: anyhow::Error = crate::runtime::MaybeTyped("rex api call timed out".into()).into();
+        let (st, Json(body)) = submit_err(err);
+        assert_eq!(st, StatusCode::CONFLICT, "MaybeTyped must be 409, not 500");
+        assert!(body["error"].as_str().unwrap_or("").contains("check the pane before sending again"), "{body}");
+
+        let plain = anyhow::anyhow!("unrelated error");
+        let (st2, _) = submit_err(plain);
+        assert_eq!(st2, StatusCode::INTERNAL_SERVER_ERROR);
     }
 }
