@@ -18,9 +18,10 @@ On top of the record, Wheelhouse runs the work you'd otherwise babysit:
   permission prompts, Claude Code's questions, Build gates, and checked
   reviews in place, with 5-second Undo on Deny, Post, Done, and Discard.
 - **Chat.** Agent dockets open on Chat, on your Mac or your phone. What you
-  send while an agent works waits and goes in when its turn ends; its reply
-  comes back as a push. Switch to **Docket** for tabbed Activity, Intent,
-  Calls, Decisions, Verify, and Artifacts.
+  send while an agent works is queued and goes in together when its turn
+  ends, or press **Send now** (⌘⇧↩) to steer Claude Code, Codex, or
+  Antigravity mid-turn; its reply comes back as a push. Switch to **Docket**
+  for tabbed Activity, Intent, Calls, Decisions, Verify, and Artifacts.
 - **Make it yours.** Tune list or board layout, grouping, ordering, density,
   font size, row fields, saved views, sidebar order, and docket tabs (synced
   between Wheelhouse.app and the web app), plus customizable phone tabs and

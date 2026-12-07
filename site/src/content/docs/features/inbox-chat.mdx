@@ -120,12 +120,13 @@ and what you chose, the files it kept, and what it's doing now. Switch to
 ### Sending while it works
 
 - **Idle:** what you send goes straight into its pane.
-- **Working:** what you send is **queued**. Everything queued goes in together
-  when its turn ends. Until then, each queued message shows under the
+- **Working (queued):** normal Send (`↩`) queues your message while the agent
+  works. Everything queued goes in together as one prompt when the turn ends
+  and the pane settles. Until then, each queued message shows under the
   conversation with **Take back**.
-- **Send now** (⌘⇧↩) steers the running turn instead: the agent reads it at its
-  next step, without waiting for the turn to end. Claude Code, Codex, and
-  Antigravity take it.
+- **Working (Send now):** **Send now** (⌘⇧↩) steers the running turn without
+  waiting for it to end, so Claude Code, Codex, or Antigravity reads it at its
+  next step (Pi always waits for the turn to end).
 
 `↩` sends (or queues), and `⇧↩` is a new line. On a phone, the buttons send.
 
