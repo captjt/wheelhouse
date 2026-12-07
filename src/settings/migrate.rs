@@ -110,6 +110,12 @@ fn collect_data(
         // Container node (`repos`, `repos.<slug>`, `effort`, `guides`, `agents`,
         // `repos.<slug>.effort`, `repos.<slug>.guides`).
         if v.is_object() {
+            // Skip any container whose settings.json entry is present but not an
+            // object (e.g. `review.repos["o/a"]: false` hiding a Lua repo).
+            if cur_set.is_some_and(|sv| !sv.is_object()) {
+                path.pop();
+                continue;
+            }
             let mut child_out = Map::new();
             collect_data(v, cur_set, path, &mut child_out, keys, functions, kept_in_lua);
             if !child_out.is_empty() {
@@ -532,5 +538,49 @@ mod tests {
             }
         }
         assert!(saw_settings_event, "must emit settings event for keys written to settings.json even when review.lua write fails");
+    }
+
+    #[test]
+    fn migration_skips_repo_hidden_with_false_in_settings_json() {
+        let _lock = ENV_LOCK.blocking_lock();
+        let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-migrate-m2-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        let cfg = dir.0.join("cfg");
+        let repo_hidden = dir.0.join("repo-hidden");
+        let repo_kept = dir.0.join("repo-kept");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::create_dir_all(repo_hidden.join(".git")).unwrap();
+        std::fs::create_dir_all(repo_kept.join(".git")).unwrap();
+        let sp = cfg.join("settings.json");
+        let rp = cfg.join("review.lua");
+        let bp = cfg.join("build.lua");
+        let _env = EnvGuard::set(&[("WH_CONFIG", Some(&cfg)), ("WH_SETTINGS", Some(&sp)), ("WH_REVIEW_CONFIG", Some(&rp)), ("WH_BUILD_CONFIG", Some(&bp))]);
+
+        std::fs::write(
+            &rp,
+            format!(
+                "return {{\n  repos = {{\n    [\"o/a\"] = {{ checkout = {:?}, notes = \"hidden repo\" }},\n    [\"o/b\"] = {{ checkout = {:?}, notes = \"active repo\" }},\n  }},\n}}\n",
+                repo_hidden.display().to_string(),
+                repo_kept.display().to_string(),
+            ),
+        )
+        .unwrap();
+        std::fs::write(&sp, "{\n  \"review\": { \"repos\": { \"o/a\": false } }\n}\n").unwrap();
+
+        let store = crate::store::Store::open(&dir.0.join("wh.db")).unwrap();
+        let keys = crate::record::Keyring::open(&dir.0.join("keys")).unwrap();
+        let core = crate::hub::Core::new(store, keys, "you").unwrap();
+        let shared = Shared::new(core);
+
+        let dry = preview().unwrap();
+        let dry_keys: Vec<String> = dry["keys"].as_array().unwrap().iter().filter_map(|v| v.as_str().map(str::to_string)).collect();
+        assert!(!dry_keys.iter().any(|k| k.starts_with("review.repos.o/a")), "hidden repo o/a must not be migrated: {dry_keys:?}");
+        assert!(dry_keys.iter().any(|k| k == "review.repos.o/b.checkout"), "active repo o/b should migrate: {dry_keys:?}");
+
+        let res = apply(&shared, dry["settings_base"].as_str(), dry["lua_base"].as_str()).unwrap();
+        assert_eq!(res["applied"], json!(true));
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&sp).unwrap()).unwrap();
+        assert_eq!(saved["review"]["repos"]["o/a"], json!(false), "hidden repo o/a must remain false after migration");
+        assert_eq!(saved["review"]["repos"]["o/b"]["notes"], json!("active repo"));
     }
 }
