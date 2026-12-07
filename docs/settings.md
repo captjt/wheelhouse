@@ -88,6 +88,42 @@ before you save.
 Whatever a save replaces, settings.json or a guide or brief, is kept in
 `~/.config/wheelhouse/.history/`, stamped with the time.
 
+## Changed anywhere, shown everywhere
+
+Settings is live. Change something in the web app, in Wheelhouse.app, with
+`wh settings`, or by editing settings.json, review.lua, build.lua or a guide
+by hand, and every open Settings page shows it within a second. The hub
+watches `~/.config/wheelhouse/` and sends a `settings` event when a file
+there changes.
+
+Two edits can't silently overwrite each other:
+
+- Each change says what it expected each setting to be. If it changed
+  meanwhile, nothing is saved, and Settings says *Changed elsewhere to X*,
+  with **Keep mine** and **Use theirs**.
+- A guide, a brief or a whole file is saved against the version you opened.
+  If the file changed on disk since, Settings says *This file changed on
+  disk.* and saves nothing until you choose.
+- A file edited by hand that doesn't parse is never overwritten. Settings
+  shows what's wrong, with its line and column, and the controls that would
+  write to that file stay off until it's fixed.
+
+### From the terminal
+
+```sh
+wh settings list [--section Review]     # each setting, its value, and where it comes from
+wh settings get review.max_rounds
+wh settings set review.max_rounds 4     # refused if it changed since it was read
+wh settings edit                        # settings.json in $EDITOR, saved through the same checks
+wh settings edit guide/pr-style.md
+wh settings history [settings.json]     # backups in .history/, each with its base=HASH
+wh settings restore ID --base HASH
+```
+
+`set` and `edit` exit 1 when a setting changed meanwhile, and 2 when the
+value is refused. A refused `edit` keeps your edits in a file and says
+where.
+
 ## Prices
 
 Recap costs each model's tokens at its API price, per million tokens:
@@ -141,8 +177,17 @@ Gemini's cache storage.
 - `POST /api/settings` with a patch: `{"build": {"gates": {"open":
   "auto"}}}`, or `{"prices": {"anthropic": {"Opus 5.5": {"cache_write_1h":
   8}}}}`.
+- `expect` in the same patch, `{"expect": {"review.max_rounds": 3}}`,
+  saves only if each named setting still has that value; otherwise it's a
+  409 with what each is now. `GET /api/settings/schema` lists every
+  setting with its value, where it comes from, and the `version`, plus
+  `broken`, the files that don't parse.
 - `GET /api/settings/doc?id=guide/pr-style.md`, `POST /api/settings/doc
-  {id, text}`, `POST /api/settings/doc/reset {id}`.
+  {id, text, base}`, `POST /api/settings/doc/reset {id, base}`. `base` is
+  the SHA-256 of the text you opened (empty when there was none); a file
+  that changed since is a 409. Reset requires it.
+- `GET /api/settings/history`, and `POST /api/settings/history/restore
+  {id, base}`, with the `target_hash` the listing gave.
 
 Settings changes go through the same API as everything else, so they share
 its trust boundary (docs/security.md).
