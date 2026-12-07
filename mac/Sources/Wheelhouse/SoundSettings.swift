@@ -259,3 +259,94 @@ private struct PackTag: View {
 extension Notification.Name {
     static let snapshotSounds = Notification.Name("wheelhouse.snapshotSounds")
 }
+
+/// Hub notification toggle (`notify.enabled`, plus any extra Notifications
+/// schema entries) and subscribed phone web-push devices with Unsubscribe actions.
+struct PushSubscriptionsSection: View {
+    @Environment(SettingsModel.self) private var model
+    @State private var busyEndpoint: String?
+    @State private var error: String?
+
+    var body: some View {
+        let notifyEntries = model.schemaEntries(section: "Notifications")
+        let push = model.setup?["push"] ?? .null
+        let subs = push["subscriptions"].array
+
+        if !notifyEntries.isEmpty {
+            Section("Hub notifications") {
+                ForEach(notifyEntries, id: \.["key"].str) { entry in
+                    RegistryEntryRow(entry: entry)
+                }
+            }
+        }
+        Section {
+            if subs.isEmpty {
+                Text("No phones or browsers are subscribed for web push yet. Open Wheelhouse over your tailnet on your phone to subscribe.")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else {
+                ForEach(Array(subs.enumerated()), id: \.offset) { _, sub in
+                    let endpoint = sub["endpoint"].str ?? ""
+                    let agent = sub["agent"].text ?? "Browser / Phone"
+                    let failures = sub["failures"].int ?? 0
+                    let lastOk = sub["last_ok"].text
+                    HStack(alignment: .center, spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(agent).font(.system(size: 12.5, weight: .medium)).lineLimit(1)
+                            Text(subDetail(endpoint: endpoint, lastOk: lastOk, failures: failures))
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(failures > 0 ? K.blocked : .secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        Spacer(minLength: 8)
+                        Button(busyEndpoint == endpoint ? "Removing…" : "Unsubscribe") {
+                            unsubscribe(endpoint: endpoint, all: false)
+                        }
+                        .controlSize(.small)
+                        .disabled(busyEndpoint != nil)
+                    }
+                }
+                HStack {
+                    Text("\(subs.count) subscribed device\(subs.count == 1 ? "" : "s")")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    Button(busyEndpoint == "__all__" ? "Removing…" : "Unsubscribe All", role: .destructive) {
+                        unsubscribe(endpoint: nil, all: true)
+                    }
+                    .controlSize(.small)
+                    .disabled(busyEndpoint != nil)
+                }
+            }
+            if let error {
+                Label(error, systemImage: "exclamationmark.triangle.fill")
+                    .font(.system(size: 11.5)).foregroundStyle(K.error)
+            }
+        } header: {
+            Text("Phone push subscriptions")
+        }
+    }
+
+    private func subDetail(endpoint: String, lastOk: String?, failures: Int) -> String {
+        let host = URL(string: endpoint)?.host ?? endpoint
+        var parts = [host]
+        if let lastOk { parts.append("last ok \(ago(lastOk))") }
+        if failures > 0 { parts.append("\(failures) failure\(failures == 1 ? "" : "s")") }
+        return parts.joined(separator: " · ")
+    }
+
+    private func unsubscribe(endpoint: String?, all: Bool) {
+        busyEndpoint = all ? "__all__" : endpoint
+        error = nil
+        var body: [String: Any] = ["all": all]
+        if let endpoint, !all { body["endpoint"] = endpoint }
+        Task {
+            do {
+                _ = try await model.setupAction("/api/setup/push/unsubscribe", body: body)
+                Store.shared.toast(all ? "Unsubscribed all push devices" : "Unsubscribed push device")
+            } catch {
+                self.error = Store.words(error)
+            }
+            busyEndpoint = nil
+        }
+    }
+}

@@ -75,6 +75,21 @@ pub enum SettingsCmd {
         #[arg(long)]
         base: String,
     },
+    /// Preview or apply the one-time move of review.lua data into settings.json.
+    Migrate {
+        /// Write the changes (without --apply, prints a dry-run preview).
+        #[arg(long)]
+        apply: bool,
+        /// Output JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Generate docs/settings.md from the settings registry.
+    Doc {
+        /// Write docs/settings.md in place (default prints to stdout).
+        #[arg(long)]
+        write: bool,
+    },
 }
 
 pub fn run(cmd: SettingsCmd) -> Result<()> {
@@ -85,6 +100,8 @@ pub fn run(cmd: SettingsCmd) -> Result<()> {
         SettingsCmd::Edit { target } => edit(target.as_deref()),
         SettingsCmd::History { file, json } => history(file.as_deref(), json),
         SettingsCmd::Restore { id, base } => restore(&id, &base),
+        SettingsCmd::Migrate { apply, json } => migrate(apply, json),
+        SettingsCmd::Doc { write } => doc_cmd(write),
     }
 }
 
@@ -248,6 +265,9 @@ fn edit(target: Option<&str>) -> Result<()> {
     if target == "settings.json" {
         return edit_settings_json();
     }
+    if target == "review.lua" || target == "build.lua" {
+        return edit_lua(target);
+    }
     edit_doc(target)
 }
 
@@ -330,6 +350,80 @@ fn edit_doc(id: &str) -> Result<()> {
     }
     let _ = std::fs::remove_file(&tmp);
     println!("saved {id}");
+    Ok(())
+}
+
+fn edit_lua(file: &str) -> Result<()> {
+    let path = match file {
+        "review.lua" => crate::review::config::path(),
+        "build.lua" => crate::build::config::path(),
+        _ => crate::settings::dir().join(file),
+    };
+    Err(CliExit(2, format!("{file} reaches outside the wall and can't be written through the API; edit {} directly", crate::paths::tilde(&path.display().to_string()))).into())
+}
+
+fn migrate(apply: bool, as_json: bool) -> Result<()> {
+    let (st, v) = if apply {
+        let (pst, pv) = api_call("POST", "/api/settings/migrate", Some(&json!({ "apply": false })))?;
+        if !(200..300).contains(&pst) {
+            return Err(status_err(pst, &pv));
+        }
+        let body = json!({
+            "apply": true,
+            "settings_base": pv["settings_base"].as_str().unwrap_or(""),
+            "lua_base": pv["lua_base"].as_str().unwrap_or(""),
+        });
+        api_call("POST", "/api/settings/migrate", Some(&body))?
+    } else {
+        api_call("POST", "/api/settings/migrate", Some(&json!({ "apply": false })))?
+    };
+    if !(200..300).contains(&st) {
+        return Err(status_err(st, &v));
+    }
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&v)?);
+        return Ok(());
+    }
+    let keys: Vec<&str> = v["keys"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let fns: Vec<&str> = v["functions"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let kept: Vec<&str> = v["kept_in_lua"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    if v["nothing_to_move"].as_bool() == Some(true) {
+        println!("Nothing to move from review.lua.");
+    } else if apply {
+        println!("Moved {} setting(s) into settings.json (backups saved in .history/).", keys.len());
+        if v["lua_annotated"].as_bool() == Some(true) {
+            println!("Marked review.lua with a moved-to-settings.json header (original values kept for rollback).");
+        }
+    } else {
+        println!("Would move {} setting(s) into settings.json:", keys.len());
+        for k in &keys {
+            println!("  {k}");
+        }
+        println!("Run `wh settings migrate --apply` to write.");
+    }
+    if !fns.is_empty() {
+        println!("Lua functions kept in review.lua: {}", fns.join(", "));
+    }
+    if !kept.is_empty() {
+        println!("Outward settings kept in review.lua: {}", kept.join(", "));
+    }
+    Ok(())
+}
+
+fn doc_cmd(write_file: bool) -> Result<()> {
+    let path = std::path::Path::new("docs/settings.md");
+    let text = if path.exists() {
+        let existing = std::fs::read_to_string(path)?;
+        crate::settings::docgen::splice(&existing)?
+    } else {
+        crate::settings::docgen::render_registry()
+    };
+    if write_file {
+        std::fs::write(path, &text)?;
+        println!("wrote docs/settings.md");
+    } else {
+        print!("{text}");
+    }
     Ok(())
 }
 

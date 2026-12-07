@@ -16,6 +16,7 @@ struct ChatView: View {
     @State private var only: String?
     /// Who the box sends to (a block); nil, the docket's lead.
     @State private var to: String?
+    @State private var focusSeq = 0
     /// The conversation, worked out once a page (not again for each key
     /// you type in the box).
     @State private var said = Said()
@@ -189,6 +190,13 @@ struct ChatView: View {
                         .font(.system(size: 11.5))
                         .foregroundStyle(K.muted)
                         .fixedSize(horizontal: false, vertical: true)
+                } else if state == .done && canSend {
+                    HStack(spacing: 6) {
+                        LiveIcon(state: .done, size: 11)
+                        Text("\(app) finished its turn · reply below to continue")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(K.muted)
+                    }
                 }
                 HStack(alignment: .bottom, spacing: 10) {
                     if on.count > 1 {
@@ -208,10 +216,19 @@ struct ChatView: View {
                         .padding(.bottom, 8)
                         .help("Who it goes to: one of the \(on.count) agents on \(d.id)")
                     }
-                    Editor(text: $text, placeholder: tlive == nil ? "\(app) isn't running" : state == .error ? "\(app) stopped with an error" : willQueue ? "Queue a message for \(app)…" : "Message \(app)…", returnSends: true, minHeight: 20, maxHeight: 180, onSubmit: { send() })
+                    Editor(
+                        text: $text,
+                        placeholder: tlive == nil ? "\(app) isn't running" : state == .error ? "\(app) stopped with an error" : willQueue ? "Queue a message for \(app)…" : state == .done ? "Reply to \(app)…" : "Message \(app)…",
+                        returnSends: true,
+                        minHeight: 20,
+                        maxHeight: 180,
+                        focus: focusSeq > 0,
+                        onSubmit: { send() }
+                    )
+                        .id("chat-editor-\(d.id)-\(focusSeq)")
                         .padding(.horizontal, 10).padding(.vertical, 8)
                         .background(K.elev, in: RoundedRectangle(cornerRadius: 10))
-                        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(K.line))
+                        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(state == .done && canSend ? K.accent.opacity(0.45) : K.line))
                         .disabled(!canSend)
                     if showSteer {
                         Button("Send now") { send(steer: true) }
@@ -239,6 +256,11 @@ struct ChatView: View {
             .frame(maxWidth: 860)
             .frame(maxWidth: .infinity)
             .background(.bar)
+            .onReceive(NotificationCenter.default.publisher(for: .focusReplyComposer)) { n in
+                if n.object == nil || (n.object as? String) == d.id {
+                    focusSeq += 1
+                }
+            }
         }
     }
 
@@ -459,6 +481,13 @@ struct NowLine: View {
                             .task(id: peek) { await follow() }
                     }
                 }
+            case .done:
+                HStack(spacing: 6) {
+                    LiveIcon(state: .done, size: 12)
+                    Text(d.several ? "\(app) · finished its turn" : "\(app) finished its turn")
+                    if let s = l.since { Text("· \(ago(s))").foregroundStyle(K.faint) }
+                }
+                .font(.system(size: 12)).foregroundStyle(K.muted)
             default:
                 if d.several {
                     HStack(spacing: 6) {

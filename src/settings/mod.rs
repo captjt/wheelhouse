@@ -15,7 +15,9 @@
 //!   `~/.config/wheelhouse/.history/`, with the time, and can be listed, read,
 //!   and restored through the API.
 
+pub mod docgen;
 pub mod history;
+pub mod migrate;
 pub mod registry;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -44,6 +46,7 @@ pub enum SettingsError {
     DocConflict { error: String, hash: String, text: String },
     RuntimeConflict(String),
     Broken { error: String, line: usize, column: usize },
+    Forbidden(String),
     NotFound(String),
     Internal(anyhow::Error),
 }
@@ -56,6 +59,7 @@ impl std::fmt::Display for SettingsError {
             | SettingsError::DocConflict { error, .. }
             | SettingsError::RuntimeConflict(error)
             | SettingsError::Broken { error, .. }
+            | SettingsError::Forbidden(error)
             | SettingsError::NotFound(error) => f.write_str(error),
             SettingsError::Internal(e) => write!(f, "{e:#}"),
         }
@@ -71,6 +75,50 @@ pub fn dir() -> PathBuf {
 /// `$WH_SETTINGS`, or `~/.config/wheelhouse/settings.json`.
 pub fn path() -> PathBuf {
     std::env::var_os("WH_SETTINGS").map(PathBuf::from).unwrap_or_else(|| dir().join("settings.json"))
+}
+
+/// Read one setting path from `settings.json`, returning `None` if missing,
+/// null, or unparseable. Used by runtime modules (memory, notify, linear) as a
+/// fallback when their environment variable isn't set.
+pub fn get_setting(path_segs: &[&str]) -> Option<Value> {
+    let raw = std::fs::read_to_string(path()).ok()?;
+    let mut cur: Value = serde_json::from_str(&raw).ok()?;
+    for seg in path_segs {
+        cur = cur.as_object()?.get(*seg)?.clone();
+    }
+    (!cur.is_null()).then_some(cur)
+}
+
+/// Resolve `ui.desktop`, `ui.phone`, and `ui.views` from a parsed
+/// `settings.json` object, filling missing or invalid entries from the
+/// registry defaults.
+pub fn ui_prefs_from(set: &Value) -> Value {
+    let mut desktop = Map::new();
+    let mut phone = Map::new();
+    let mut views = json!([]);
+    for s in REGISTRY {
+        if !s.key.starts_with("ui.") {
+            continue;
+        }
+        let segs: Vec<String> = s.key.split('.').map(str::to_string).collect();
+        let raw = lookup_segments(set, &segs);
+        let resolved = match raw {
+            Some(v) if s.kind.validate(s.key, v).is_ok() => v.clone(),
+            _ => s.default_value().unwrap_or(Value::Null),
+        };
+        if let Some(field) = s.key.strip_prefix("ui.desktop.") {
+            desktop.insert(field.to_string(), resolved);
+        } else if let Some(field) = s.key.strip_prefix("ui.phone.") {
+            phone.insert(field.to_string(), resolved);
+        } else if s.key == "ui.views" {
+            views = resolved;
+        }
+    }
+    json!({
+        "desktop": Value::Object(desktop),
+        "phone": Value::Object(phone),
+        "views": views,
+    })
 }
 
 pub fn mtime() -> Option<std::time::SystemTime> {
@@ -222,30 +270,63 @@ pub fn overlaid(mut raw: Value, part: &str) -> Value {
     raw
 }
 
+/// Outward top-level keys inside `build` or `review` that reach outside the
+/// wall and therefore come ONLY from Lua (`build.lua` / `review.lua`), never
+/// from `settings.json`.
+fn strip_outward(part: &Value) -> Option<Map<String, Value>> {
+    let o = part.as_object()?;
+    let mut clean = Map::new();
+    for (k, v) in o {
+        if matches!(k.as_str(), "agents" | "path" | "caches" | "extra_caches" | "wall") {
+            continue;
+        }
+        clean.insert(k.clone(), v.clone());
+    }
+    (!clean.is_empty()).then_some(clean)
+}
+
 /// One part of settings.json over a config's raw table. Nothing set leaves
-/// the table as it is.
+/// the table as it is. Outward keys (`agents`, `path`, `caches`,
+/// `extra_caches`, `wall`) in `settings.json` are ignored so clearing or
+/// restoring `settings.json` can never drop a narrowing override or widen
+/// what runs outside the wall.
 fn lay(raw: &mut Value, part: &Value) {
-    let Some(o) = part.as_object().filter(|o| !o.is_empty()) else { return };
+    let Some(clean) = strip_outward(part) else { return };
     if !raw.is_object() {
         *raw = json!({});
     }
-    whole(raw, part);
-    merge(raw, &Value::Object(o.clone()));
+    let clean_val = Value::Object(clean);
+    whole(raw, &clean_val);
+    merge(raw, &clean_val);
 }
 
-/// Review's posting rule (`post`, and each repo's) is replaced whole, not
-/// key by key: a rule's conditions only make sense together.
-fn whole(base: &mut Value, over: &Value) {
+/// Review's posting rules and effort rules (global and per-repo) are replaced
+/// whole, not key by key: a rule's conditions or tiers only make sense together.
+pub(crate) fn whole(base: &mut Value, over: &Value) {
     if over.get("post").is_some()
         && let Some(b) = base.as_object_mut()
     {
         b.remove("post");
+    }
+    if let Some(oe) = over.get("effort").and_then(Value::as_object)
+        && let Some(be) = base.get_mut("effort").and_then(Value::as_object_mut)
+    {
+        for slot in oe.keys() {
+            be.remove(slot);
+        }
     }
     for (slug, r) in over["repos"].as_object().into_iter().flatten() {
         if r.get("post").is_some()
             && let Some(b) = base.get_mut("repos").and_then(|x| x.get_mut(slug)).and_then(Value::as_object_mut)
         {
             b.remove("post");
+        }
+        if let Some(oe) = r.get("effort").and_then(Value::as_object)
+            && let Some(be) = base.get_mut("repos").and_then(|x| x.get_mut(slug)).and_then(|x| x.get_mut("effort")).and_then(Value::as_object_mut)
+        {
+            for slot in oe.keys() {
+                be.remove(slot);
+            }
         }
     }
 }
@@ -278,6 +359,10 @@ fn lua_raw_scoped(need_review: bool, need_build: bool) -> Result<(Value, Value)>
     Ok((r, b))
 }
 
+fn has_active_repos(v: &Value) -> bool {
+    v["repos"].as_object().is_some_and(|o| o.values().any(|r| !r.is_null() && r != &Value::Bool(false)))
+}
+
 /// Whether `s` (all of settings.json) loads with the Lua under it.
 pub fn check(s: &Value) -> Result<()> {
     check_for_patch(s, s)
@@ -299,16 +384,22 @@ pub(crate) fn check_for_patch(s: &Value, patch: &Value) -> Result<()> {
     let review = if touches_review {
         if rraw.is_null() {
             if s["review"].as_object().is_some_and(|o| !o.is_empty()) {
-                bail!("Review isn't set up (there's no review.lua), so its settings can't change yet");
+                let mut r = json!({});
+                lay(&mut r, &s["review"]);
+                if !has_active_repos(&r) {
+                    bail!("Review needs at least one repo (add one under Repos, or create review.lua)");
+                }
+                Some(crate::review::config::from_value(crate::review::config::path(), r).context("Review's settings")?)
+            } else {
+                None
             }
-            None
         } else {
             let mut r = rraw;
             lay(&mut r, &s["review"]);
             Some(crate::review::config::from_value(crate::review::config::path(), r).context("Review's settings")?)
         }
-    } else if !rraw.is_null() {
-        let mut r = rraw;
+    } else if !rraw.is_null() || has_active_repos(&s["review"]) {
+        let mut r = if rraw.is_null() { json!({}) } else { rraw };
         lay(&mut r, &s["review"]);
         crate::review::config::from_value(crate::review::config::path(), r).ok()
     } else {
@@ -366,10 +457,13 @@ pub fn change(patch: &Value) -> Result<Value, SettingsError> {
     if let (Some(r), Some(over)) = (s.get_mut("review"), file_patch.get("review")) {
         whole(r, over);
     }
+    if let (Some(b), Some(over)) = (s.get_mut("build"), file_patch.get("build")) {
+        whole(b, over);
+    }
     merge(&mut s, &file_patch);
     prune(&mut s);
     check_prices(&file_patch, &s).map_err(|e| SettingsError::Bad { error: format!("{e:#}"), key: Some("prices".into()) })?;
-    check(&s).map_err(|e| SettingsError::Bad { error: format!("{e:#}"), key: None })?;
+    check_for_patch(&s, &file_patch).map_err(|e| SettingsError::Bad { error: format!("{e:#}"), key: None })?;
     keep(&path()).map_err(SettingsError::Internal)?;
     let text = serde_json::to_string_pretty(&s).map_err(|e| SettingsError::Internal(e.into()))? + "\n";
     write(&path(), &text).map_err(SettingsError::Internal)?;
@@ -642,6 +736,9 @@ fn apply_change_with_hooks<F: FnOnce()>(
         if let (Some(r), Some(over)) = (cur_settings.get_mut("review"), file_patch.get("review")) {
             whole(r, over);
         }
+        if let (Some(b), Some(over)) = (cur_settings.get_mut("build"), file_patch.get("build")) {
+            whole(b, over);
+        }
         merge(&mut cur_settings, &file_patch);
         prune(&mut cur_settings);
         check_prices(&file_patch, &cur_settings).map_err(|e| SettingsError::Bad { error: format!("{e:#}"), key: Some("prices".into()) })?;
@@ -688,13 +785,22 @@ fn apply_change_with_hooks<F: FnOnce()>(
         watch_state.note_settings_written(cur_settings);
     }
 
+    let linear_refreshed = if has_file_patch && changed.iter().any(|k| k.starts_with("linear.")) { Some(crate::linear::key().is_some()) } else { None };
+    if has_file_patch && changed.iter().any(|k| k.starts_with("memory.")) {
+        crate::memory_find::reset_llm_cache();
+    }
+
+    let touches_non_ui = file_patch.as_object().is_some_and(|m| m.keys().any(|k| k != "ui"));
     let version = {
         let mut core = shared.lock();
-        if has_file_patch {
+        if has_file_patch && touches_non_ui {
             core.build.config = None;
             core.review.config = None;
             core.build.check_now.notify_one();
             core.review.check_now.notify_one();
+            if let Some(ready) = linear_refreshed {
+                core.linear_ready = ready;
+            }
         }
         if !meta_change.is_empty() {
             let write_meta = meta_writer.unwrap_or(write_meta_locked);
@@ -764,12 +870,14 @@ pub fn restore_history_with_hub(shared: &Shared, id: &str, base: &str) -> Result
     let restored = history::restore(id, base)?;
     if let Some(parsed) = restored.parsed_settings {
         watch_state.note_settings_written(parsed);
+    } else if restored.file == "review.lua" || restored.file == "build.lua" {
+        watch_state.note_lua_written();
     } else if let Some(d) = &restored.doc {
         watch_state.note_doc_written(&d.path);
     }
     let version = {
         let mut core = shared.lock();
-        if restored.file == "settings.json" {
+        if restored.file == "settings.json" || restored.file == "review.lua" || restored.file == "build.lua" {
             core.build.config = None;
             core.review.config = None;
             core.build.check_now.notify_one();
@@ -801,6 +909,10 @@ fn values_equal_for_cas(key: &str, now: &Value, want: &Value) -> bool {
     // `build.repos.*.plan` represents "off" as `false` in Lua/settings.json and `"off"` in schema.
     if key.ends_with(".plan") && matches!((now, want), (Value::String(s), Value::Bool(false)) | (Value::Bool(false), Value::String(s)) if s == "off") {
         return true;
+    }
+    // `ui.views` compares normalized SavedView lists so omitted null filter keys match GET /api/views.
+    if key == "ui.views" && now.is_array() && want.is_array() {
+        return crate::views::parse_custom_views(now) == crate::views::parse_custom_views(want);
     }
     false
 }
@@ -1207,11 +1319,43 @@ pub fn reset_doc_checked(id: &str, base: &str) -> Result<PathBuf, SettingsError>
     Ok(d.path)
 }
 
+// ---- Lua config viewer (`GET /api/settings/lua`) ----
+
+fn lua_file_path(file: &str) -> Result<PathBuf, SettingsError> {
+    match file {
+        "review.lua" => Ok(crate::review::config::path()),
+        "build.lua" => Ok(crate::build::config::path()),
+        _ => Err(SettingsError::Bad { error: format!("unknown Lua config {file:?}: use review.lua or build.lua"), key: Some(file.to_string()) }),
+    }
+}
+
+/// Read `review.lua` or `build.lua` read-only. Lua files are never written or
+/// executed from API input because the hub runs them with LuaJIT outside the
+/// wall; edit them directly on disk.
+pub fn read_lua(file: &str) -> Result<Value, SettingsError> {
+    let p = lua_file_path(file)?;
+    let exists = p.exists();
+    let text = match std::fs::read_to_string(&p) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(SettingsError::Internal(e.into())),
+    };
+    Ok(json!({
+        "file": file,
+        "path": crate::paths::tilde(&p.display().to_string()),
+        "exists": exists,
+        "text": text,
+        "hash": sha256_hex(&text),
+        "readonly": true,
+        "readonly_reason": format!("Reaches outside the wall: edit {file} yourself"),
+    }))
+}
+
 // ---- Schema (`GET /api/settings/schema`) ----
 
-/// Build the `GET /api/settings/schema` response: every registry entry with its
-/// current effective value and source (`settings`, `lua`, `default`, or `db`),
-/// expanding pattern entries for each configured repo/team.
+/// Build the `GET /api/settings/schema` response: every visible registry entry
+/// with its current effective value, source (`settings`, `lua`, `default`,
+/// `db`, `env`, `keychain`, or `none`), and `locked_by` when an env var wins.
 pub fn schema(shared: &Shared) -> Value {
     let mut broken: Vec<Value> = Vec::new();
     let set = match load_checked() {
@@ -1255,6 +1399,7 @@ pub fn schema(shared: &Shared) -> Value {
     };
     if !review_broken
         && rp.exists()
+        && (has_active_repos(&rraw) || has_active_repos(&set["review"]))
         && let Err(e) = crate::review::config::load()
     {
         broken.push(json!({ "file": "review.lua", "error": format!("{e:#}") }));
@@ -1268,22 +1413,35 @@ pub fn schema(shared: &Shared) -> Value {
     let meta = MetaSnap::read(&shared.lock());
     let all_docs = docs();
 
-    // Collect configured repo slugs and Linear team keys across Lua and settings.json.
+    // Collect active configured repo slugs and Linear team keys across Lua and settings.json.
     let mut review_repos = BTreeSet::new();
     let mut build_repos = BTreeSet::new();
-    for slug in rraw["repos"].as_object().into_iter().flatten().map(|(k, _)| k) {
-        review_repos.insert(slug.clone());
-        build_repos.insert(slug.clone());
+    for (slug, v) in rraw["repos"].as_object().into_iter().flatten() {
+        if !v.is_null() && v != &Value::Bool(false) {
+            review_repos.insert(slug.clone());
+            build_repos.insert(slug.clone());
+        }
     }
-    for slug in set["review"]["repos"].as_object().into_iter().flatten().map(|(k, _)| k) {
-        review_repos.insert(slug.clone());
-        build_repos.insert(slug.clone());
+    for (slug, v) in set["review"]["repos"].as_object().into_iter().flatten() {
+        if v == &Value::Bool(false) {
+            review_repos.remove(slug);
+            build_repos.remove(slug);
+        } else if !v.is_null() {
+            review_repos.insert(slug.clone());
+            build_repos.insert(slug.clone());
+        }
     }
-    for slug in braw["repos"].as_object().into_iter().flatten().map(|(k, _)| k) {
-        build_repos.insert(slug.clone());
+    for (slug, v) in braw["repos"].as_object().into_iter().flatten() {
+        if !v.is_null() && v != &Value::Bool(false) {
+            build_repos.insert(slug.clone());
+        }
     }
-    for slug in set["build"]["repos"].as_object().into_iter().flatten().map(|(k, _)| k) {
-        build_repos.insert(slug.clone());
+    for (slug, v) in set["build"]["repos"].as_object().into_iter().flatten() {
+        if v == &Value::Bool(false) {
+            build_repos.remove(slug);
+        } else if !v.is_null() {
+            build_repos.insert(slug.clone());
+        }
     }
     let mut linear_teams = BTreeSet::new();
     for team in braw["sources"]["linear"]["teams"].as_object().into_iter().flatten().map(|(k, _)| k) {
@@ -1295,6 +1453,9 @@ pub fn schema(shared: &Shared) -> Value {
 
     let mut entries = Vec::new();
     for s in REGISTRY {
+        if s.access == registry::Access::Hidden {
+            continue;
+        }
         if s.is_pattern() {
             // Pattern entry itself, without `value` or `source`.
             entries.push(schema_meta_entry(s, s.key, None));
@@ -1304,23 +1465,41 @@ pub fn schema(shared: &Shared) -> Value {
                 review_repos.iter().cloned().collect()
             } else if s.key.starts_with("build.sources.linear.teams.") {
                 linear_teams.iter().cloned().collect()
+            } else if s.key == "review.agents.*" || s.key == "build.agents.*" {
+                crate::review::config::AGENTS.iter().map(|a| a.to_string()).collect()
             } else {
                 Vec::new()
             };
             for arg in targets {
                 let concrete = s.expand(&arg);
-                let (val, src) = value_and_source_for_setting(s, Some(&arg), &set, &rraw, &braw, &meta, &all_docs);
+                let (val, src, locked_by) = value_and_source_for_setting(s, Some(&arg), &set, &rraw, &braw, &meta, &all_docs);
                 let mut e = schema_meta_entry(s, &concrete, None);
+                if val.as_object().is_some_and(|o| o.contains_key("$fn")) {
+                    let lua_file = if s.key.starts_with("build.") { "build.lua" } else { "review.lua" };
+                    e["lua_fn"] = json!(true);
+                    e["fn_note"] = json!(format!("set by a function in {lua_file}"));
+                }
                 e["value"] = val;
                 e["source"] = json!(src);
+                if let Some(var) = locked_by {
+                    e["locked_by"] = json!(var);
+                }
                 entries.push(e);
             }
         } else {
             let dyn_default = (s.key == "runtime").then(|| json!(crate::runtime::default_spawn_kind().name()));
-            let (val, src) = value_and_source_for_setting(s, None, &set, &rraw, &braw, &meta, &all_docs);
+            let (val, src, locked_by) = value_and_source_for_setting(s, None, &set, &rraw, &braw, &meta, &all_docs);
             let mut e = schema_meta_entry(s, s.key, dyn_default);
+            if val.as_object().is_some_and(|o| o.contains_key("$fn")) {
+                let lua_file = if s.key.starts_with("build.") { "build.lua" } else { "review.lua" };
+                e["lua_fn"] = json!(true);
+                e["fn_note"] = json!(format!("set by a function in {lua_file}"));
+            }
             e["value"] = val;
             e["source"] = json!(src);
+            if let Some(var) = locked_by {
+                e["locked_by"] = json!(var);
+            }
             entries.push(e);
         }
     }
@@ -1337,7 +1516,7 @@ pub fn schema(shared: &Shared) -> Value {
 }
 
 fn schema_meta_entry(s: &Setting, key: &str, default_override: Option<Value>) -> Value {
-    json!({
+    let mut v = json!({
         "key": key,
         "section": s.section,
         "label": s.label,
@@ -1346,12 +1525,69 @@ fn schema_meta_entry(s: &Setting, key: &str, default_override: Option<Value>) ->
         "default": default_override.or_else(|| s.default_value()).unwrap_or(Value::Null),
         "access": s.access.as_str(),
         "restart": s.restart,
-    })
+    });
+    if let Some(env_name) = s.env {
+        v["env"] = json!(env_name);
+    }
+    if let Some(reason) = s.readonly_reason() {
+        v["readonly_reason"] = json!(reason);
+    }
+    v
 }
 
-fn value_and_source_for_setting(s: &Setting, cap: Option<&str>, set: &Value, rraw: &Value, braw: &Value, meta: &MetaSnap, all_docs: &[Doc]) -> (Value, &'static str) {
+/// Resolve an env-var override for an editable `Store::Settings` key, when set.
+fn env_override(s: &Setting) -> Option<(Value, &'static str)> {
+    let var = s.env?;
+    let raw = std::env::var(var).ok()?;
+    let trimmed = raw.trim();
+    match s.key {
+        "runtime" => crate::runtime::Kind::parse(trimmed).map(|k| (json!(k.name()), var)),
+        "review.settle_seconds" => trimmed.parse::<u64>().ok().map(|n| (json!(n.min(3600)), var)),
+        "build.poll_seconds" => trimmed.parse::<u64>().ok().map(|n| (json!(n), var)),
+        "memory.mode" => {
+            let m = crate::memory::Mode::parse(trimmed).unwrap_or(crate::memory::Mode::Off);
+            Some((json!(m.name()), var))
+        }
+        "memory.auto" => crate::memory::switch(trimmed).map(|b| (json!(b), var)),
+        "memory.auto_budget" | "memory.index_budget" | "memory.digest_budget" => trimmed.parse::<u64>().ok().map(|n| (json!(n.clamp(500, 9500)), var)),
+        "memory.llm" => {
+            let v = match trimmed {
+                "" | "auto" => "auto",
+                "api" => "api",
+                "claude" => "claude",
+                _ => "off",
+            };
+            Some((json!(v), var))
+        }
+        "memory.embed" => {
+            let on = !(trimmed == "off" || trimmed == "0" || trimmed.eq_ignore_ascii_case("false"));
+            Some((json!(on), var))
+        }
+        "memory.floor" => trimmed.parse::<f64>().ok().filter(|f| (0.0..=1.0).contains(f)).map(|f| (json!(f), var)),
+        "memory.pick_ms" => trimmed.parse::<u64>().ok().map(|n| (json!(n.clamp(300, 3500)), var)),
+        "notify.enabled" => {
+            let on = !(trimmed == "off" || trimmed == "0" || trimmed.eq_ignore_ascii_case("false"));
+            Some((json!(on), var))
+        }
+        "linear.enabled" => Some((json!(false), var)),
+        _ => None,
+    }
+}
+
+fn value_and_source_for_setting(
+    s: &Setting,
+    cap: Option<&str>,
+    set: &Value,
+    rraw: &Value,
+    braw: &Value,
+    meta: &MetaSnap,
+    all_docs: &[Doc],
+) -> (Value, &'static str, Option<&'static str>) {
     match s.store {
-        Store::Meta(_) => meta.value_and_source(s.key).unwrap_or((Value::Null, "default")),
+        Store::Meta(_) => {
+            let (v, src) = meta.value_and_source(s.key).unwrap_or((Value::Null, "default"));
+            (v, src, None)
+        }
         Store::Doc => {
             let family: Vec<&Doc> = all_docs
                 .iter()
@@ -1364,28 +1600,50 @@ fn value_and_source_for_setting(s: &Setting, cap: Option<&str>, set: &Value, rra
                 .collect();
             let any_custom = family.iter().any(|d| d.path.exists());
             let ids: Vec<&str> = family.iter().map(|d| d.id.as_str()).collect();
-            (json!(ids), if any_custom { "settings" } else { "default" })
+            (json!(ids), if any_custom { "settings" } else { "default" }, None)
+        }
+        Store::Lua(file) => {
+            let p = lua_file_path(file).ok();
+            let exists = p.as_ref().is_some_and(|x| x.exists());
+            (json!({ "file": file, "exists": exists }), if exists { "lua" } else { "default" }, None)
+        }
+        Store::Env(var) => {
+            if let Ok(val) = std::env::var(var) {
+                (json!(val), "env", Some(var))
+            } else {
+                (s.default_value().unwrap_or(Value::Null), "default", None)
+            }
+        }
+        Store::Secret(service) => {
+            let (configured, src, locked_by) = crate::setup::secret_status(service);
+            (json!({ "configured": configured, "source": src }), src, locked_by)
         }
         Store::Settings => {
+            if let Some((ev, var)) = env_override(s) {
+                return (ev, "env", Some(var));
+            }
             if s.key == "runtime" {
                 if let Some(r) = set["runtime"].as_str().and_then(crate::runtime::Kind::parse) {
-                    return (json!(r.name()), "settings");
+                    return (json!(r.name()), "settings", None);
                 }
-                return (json!(crate::runtime::default_spawn_kind().name()), "default");
+                return (json!(crate::runtime::default_spawn_kind().name()), "default", None);
             }
             if s.key == "prices" {
                 if let Some(o) = set.get("prices").filter(|v| !v.is_null()) {
-                    return (o.clone(), "settings");
+                    return (o.clone(), "settings", None);
                 }
-                return (json!({}), "default");
+                return (json!({}), "default", None);
             }
             let segs = setting_segments(s.key, cap);
             let set_val = lookup_segments(set, &segs);
             let lua_val = match segs.first().map(String::as_str) {
                 Some("build") => {
                     let b_val = lookup_segments(braw, &segs[1..]);
-                    // Build inherits `repos.<slug>.checkout` and `.notes` from review.lua.
-                    if b_val.is_none() && segs.len() == 4 && segs[1] == "repos" && matches!(segs[3].as_str(), "checkout" | "notes") {
+                    // Build inherits `repos.<slug>.checkout`, `.notes`, `agents.*`, `path`, and `caches` from review.lua.
+                    if b_val.is_none()
+                        && ((segs.len() == 4 && segs[1] == "repos" && matches!(segs[3].as_str(), "checkout" | "notes"))
+                            || (segs.len() >= 2 && matches!(segs[1].as_str(), "agents" | "path" | "caches")))
+                    {
                         lookup_segments(rraw, &segs[1..])
                     } else {
                         b_val
@@ -1411,16 +1669,18 @@ fn value_and_source_for_setting(s: &Setting, cap: Option<&str>, set: &Value, rra
                 } else {
                     "default"
                 };
-                return (merged, src);
+                return (merged, src, None);
             }
 
-            if let Some(sv) = set_val {
-                return (normalize_schema_value(s.key, sv), "settings");
+            if s.access != registry::Access::ReadOnly
+                && let Some(sv) = set_val
+            {
+                return (normalize_schema_value(s.key, sv), "settings", None);
             }
             if let Some(lv) = lua_val {
-                return (normalize_schema_value(s.key, lv), "lua");
+                return (normalize_schema_value(s.key, lv), "lua", None);
             }
-            (s.default_value().unwrap_or(Value::Null), "default")
+            (s.default_value().unwrap_or(Value::Null), "default", None)
         }
     }
 }
@@ -1469,15 +1729,30 @@ enum ExpectTarget {
     Gate(&'static str),
 }
 
-/// Validate an `expect` key against [`REGISTRY`] (excluding hidden and doc
-/// entries) plus `build.gates.<known_gate>`. Unknown keys return a 400 so
-/// `expect` can never probe or echo private Lua values.
+/// Validate an `expect` key against [`REGISTRY`] (editable `Settings` and
+/// `Meta` entries only) plus `build.gates.<known_gate>`. Read-only outward
+/// settings and unknown keys return a 400 so `expect` can never probe or echo
+/// private Lua values.
 fn validate_expect_key(key: &str) -> Result<ExpectTarget, SettingsError> {
     if let Some((s, cap)) = registry::find(key) {
-        if s.access == registry::Access::Hidden || s.store == Store::Doc {
-            return Err(SettingsError::Bad { error: format!("unknown expect key {key}"), key: Some(key.to_string()) });
+        if s.access != registry::Access::Edit || matches!(s.store, Store::Doc | Store::Secret(_) | Store::Lua(_) | Store::Env(_)) {
+            let error = match s.readonly_reason() {
+                Some(reason) => format!("{key}: {reason}"),
+                None => format!("unknown expect key {key}"),
+            };
+            return Err(SettingsError::Bad { error, key: Some(key.to_string()) });
         }
         return Ok(ExpectTarget::Setting(s, cap));
+    }
+    // Also refuse sub-keys under a read-only outward setting (e.g.
+    // `build.agents.claude.program`) with its outward reason.
+    let segs: Vec<String> = key.split('.').map(str::to_string).collect();
+    for len in 1..segs.len() {
+        if let Some((s, _)) = registry::find_path(&segs[..len])
+            && let Some(reason) = s.readonly_reason()
+        {
+            return Err(SettingsError::Bad { error: format!("{key}: {reason}"), key: Some(key.to_string()) });
+        }
     }
     if let Some(gate) = key.strip_prefix("build.gates.")
         && let Some((g, ..)) = GATES.iter().find(|(k, ..)| *k == gate)
@@ -1491,12 +1766,12 @@ fn validate_expect_key(key: &str) -> Result<ExpectTarget, SettingsError> {
 fn effective_value_for_target(target: &ExpectTarget, set: &Value, rraw: &Value, braw: &Value, meta: &MetaSnap) -> Value {
     match target {
         ExpectTarget::Setting(s, cap) => {
-            let (v, _) = value_and_source_for_setting(s, cap.as_deref(), set, rraw, braw, meta, &[]);
+            let (v, _, _) = value_and_source_for_setting(s, cap.as_deref(), set, rraw, braw, meta, &[]);
             v
         }
         ExpectTarget::Gate(gate) => {
             let (s, _) = registry::find("build.gates").expect("build.gates in registry");
-            let (gates, _) = value_and_source_for_setting(s, None, set, rraw, braw, meta, &[]);
+            let (gates, _, _) = value_and_source_for_setting(s, None, set, rraw, braw, meta, &[]);
             gates.get(*gate).cloned().unwrap_or(Value::Null)
         }
     }
@@ -1819,6 +2094,34 @@ mod tests {
         let mut t = json!({ "build": { "repos": { "o/a": {} } } });
         prune(&mut t);
         assert_eq!(t, json!({}));
+
+        // S2: lay() ignores outward keys in settings.json completely so outward
+        // values always come from Lua.
+        let mut r = json!({
+            "agents": { "claude": { "program": "/usr/local/bin/claude" } },
+            "path": ["/opt/bin"],
+            "caches": ["/tmp/c1"],
+            "extra_caches": ["/tmp/c2"],
+            "wall": { "mcp": false },
+            "max_rounds": 3,
+        });
+        lay(
+            &mut r,
+            &json!({
+                "agents": { "claude": { "program": "/bin/sh" } },
+                "path": ["/evil"],
+                "caches": [],
+                "extra_caches": ["~"],
+                "wall": { "mcp": true },
+                "max_rounds": 5,
+            }),
+        );
+        assert_eq!(r["agents"]["claude"]["program"], json!("/usr/local/bin/claude"));
+        assert_eq!(r["path"], json!(["/opt/bin"]));
+        assert_eq!(r["caches"], json!(["/tmp/c1"]));
+        assert_eq!(r["extra_caches"], json!(["/tmp/c2"]));
+        assert_eq!(r["wall"]["mcp"], json!(false));
+        assert_eq!(r["max_rounds"], json!(5));
     }
 
     #[test]
@@ -1833,11 +2136,19 @@ mod tests {
     }
 
     #[test]
-    fn settings_change_only_what_isnt_code() {
+    fn settings_allow_editable_data_and_refuse_outward_keys() {
         let ok = registry::validate_patch(
             json!({
-                "build": { "gates": { "open": "auto" }, "repos": { "o/a": { "notes": "n", "checks": { "test": "cargo test" } } } },
-                "review": { "repos": { "o/a": { "guides": { "review": "~/x.md" }, "post": "auto" } }, "post": { "auto": { "verdict": "approve" } } },
+                "build": {
+                    "gates": { "open": "auto" },
+                    "builder": { "agent": "claude", "effort": "high", "extra_args": ["--model", "opus"] },
+                    "repos": { "o/a": { "notes": "n", "checks": { "test": "cargo test" } } },
+                },
+                "review": {
+                    "effort": { "review": { "by_size": [{ "max_lines": 200, "level": "medium" }], "default": "high" } },
+                    "repos": { "o/a": { "guides": { "review": "~/x.md" }, "post": "auto" }, "o/old": false },
+                    "post": { "auto": { "verdict": "approve" } },
+                },
             })
             .as_object()
             .unwrap(),
@@ -1850,12 +2161,116 @@ mod tests {
             json!({ "build": { "builder": { "agent": "claude", "extra_args": ["--dangerously-skip-permissions"] } } }),
             json!({ "review": { "agents": { "claude": { "program": "/bin/sh" } } } }),
             json!({ "build": { "path": ["/tmp"] } }),
+            json!({ "review": { "path": ["/tmp"] } }),
+            json!({ "build": { "caches": ["~"] } }),
+            json!({ "review": { "caches": ["~"] } }),
+            json!({ "review": { "extra_caches": ["~"] } }),
             json!({ "build": { "wall": { "mcp": true } } }),
-            json!({ "review": { "effort": { "review": "high" } } }),
+            json!({ "build": { "not_a_key": 1 } }),
+            json!({ "review": { "effort": { "review": "huge" } } }),
+            json!({ "lua": { "review": "return {}" } }),
         ] {
             let err = registry::validate_patch(bad_patch.as_object().unwrap()).unwrap_err();
             assert!(matches!(err, SettingsError::Bad { .. }), "expected Bad for {bad_patch}, got {err:?}");
         }
+    }
+
+    #[test]
+    fn lua_is_readonly_and_history_restore_for_lua_is_forbidden() {
+        let _lock = ENV_LOCK.blocking_lock();
+        let (dir, shared, _env) = test_env("lua-ro");
+
+        let cur = read_lua("review.lua").unwrap();
+        assert_eq!(cur["exists"], json!(true));
+        assert_eq!(cur["readonly"], json!(true));
+        assert!(cur["readonly_reason"].as_str().unwrap_or("").contains("Reaches outside the wall"));
+
+        // Even if a backup of review.lua exists in .history/, restoring it over
+        // the API must be refused with 403 Forbidden.
+        let rp = crate::review::config::path();
+        keep(&rp).unwrap();
+        let backup = history::list(Some("review.lua")).unwrap()[0].clone();
+        let err = restore_history_with_hub(&shared, &backup.id, &backup.target_hash).unwrap_err();
+        assert!(matches!(err, SettingsError::Forbidden(_)), "expected Forbidden for lua restore, got {err:?}");
+
+        // Validation must never execute API-supplied Lua ($fn or outward keys).
+        let marker = dir.0.join("lua-executed-marker");
+        let payload = format!("os.execute('touch {}')", marker.display());
+        for bad in [
+            json!({ "review": { "effort": { "review": { "$fn": payload } } } }),
+            json!({ "review": { "post": { "$fn": payload } } }),
+            json!({ "build": { "builder": { "agent": "claude", "effort": { "$fn": payload } } } }),
+            json!({ "build": { "agents": { "claude": { "program": payload } } } }),
+            json!({ "review": { "path": [payload] } }),
+            json!({ "review": { "caches": [payload] } }),
+            json!({ "review": { "extra_caches": [payload] } }),
+            json!({ "build": { "wall": { "mcp": true } } }),
+        ] {
+            let err = apply_change(&shared, &bad).unwrap_err();
+            match err {
+                SettingsError::Bad { error, .. } => {
+                    assert!(!error.contains("lua-executed-marker"), "must not echo payload: {error}");
+                }
+                other => panic!("expected Bad for {bad}, got {other:?}"),
+            }
+        }
+        assert!(!marker.exists(), "API-supplied Lua must never be executed");
+
+        // `expect` on outward settings is also refused with 400 without echoing.
+        for key in [
+            "build.agents.claude",
+            "build.agents.claude.program",
+            "review.agents.claude",
+            "review.agents.claude.program",
+            "review.path",
+            "build.path",
+            "review.caches",
+            "build.caches",
+            "review.extra_caches",
+            "build.wall.mcp",
+            "lua.review",
+            "lua.build",
+        ] {
+            let err = apply_change(&shared, &json!({ "build": { "fix_loops": 3 }, "expect": { key: "PROBE_VALUE" } })).unwrap_err();
+            match err {
+                SettingsError::Bad { error, key: k } => {
+                    assert_eq!(k.as_deref(), Some(key));
+                    assert!(!error.contains("PROBE_VALUE"), "must not echo expect value: {error}");
+                }
+                other => panic!("expected Bad for expect {key}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn review_loads_from_settings_json_without_review_lua_and_repo_add_remove() {
+        let _lock = ENV_LOCK.blocking_lock();
+        let (dir, shared, _env) = test_env("no-lua");
+        let repo = dir.0.join("repo");
+        let repo2 = dir.0.join("repo2");
+        std::fs::create_dir_all(repo2.join(".git")).unwrap();
+        std::fs::remove_file(crate::review::config::path()).unwrap();
+
+        // Add repo via settings.json alone (no review.lua on disk).
+        apply_change(
+            &shared,
+            &json!({
+                "review": {
+                    "repos": {
+                        "acme/api": { "checkout": repo.display().to_string(), "notes": "from settings" },
+                        "acme/web": { "checkout": repo2.display().to_string() },
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        let cfg = crate::review::config::load().unwrap();
+        assert_eq!(cfg.repo_list(), vec!["acme/api", "acme/web"]);
+
+        // Remove acme/web via null.
+        apply_change(&shared, &json!({ "review": { "repos": { "acme/web": null } } })).unwrap();
+        let cfg = crate::review::config::load().unwrap();
+        assert_eq!(cfg.repo_list(), vec!["acme/api"]);
     }
 
     #[test]
@@ -2279,5 +2694,71 @@ mod tests {
         }
         assert_eq!(res_text.unwrap(), "# Dotfiles PR style\n");
         assert!(res_save.is_ok(), "saving inside a symlinked config root must succeed: {res_save:?}");
+    }
+
+    #[test]
+    fn env_backed_settings_override_settings_json_and_report_locked_by() {
+        let _lock = ENV_LOCK.blocking_lock();
+        let (_dir, shared, _env) = test_env("env-backed");
+        // Ensure test env is clean for these vars.
+        let prev_mode = std::env::var_os("WH_MEMORY_MODE");
+        let prev_notify = std::env::var_os("WH_NOTIFY");
+        let prev_lin_off = std::env::var_os("WH_LINEAR_OFF");
+        unsafe {
+            std::env::remove_var("WH_MEMORY_MODE");
+            std::env::remove_var("WH_NOTIFY");
+            std::env::remove_var("WH_LINEAR_OFF");
+        }
+        struct Restore(Option<std::ffi::OsString>, Option<std::ffi::OsString>, Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                unsafe {
+                    match &self.0 {
+                        Some(v) => std::env::set_var("WH_MEMORY_MODE", v),
+                        None => std::env::remove_var("WH_MEMORY_MODE"),
+                    }
+                    match &self.1 {
+                        Some(v) => std::env::set_var("WH_NOTIFY", v),
+                        None => std::env::remove_var("WH_NOTIFY"),
+                    }
+                    match &self.2 {
+                        Some(v) => std::env::set_var("WH_LINEAR_OFF", v),
+                        None => std::env::remove_var("WH_LINEAR_OFF"),
+                    }
+                }
+            }
+        }
+        let _r = Restore(prev_mode, prev_notify, prev_lin_off);
+
+        // Saving into settings.json changes live runtime behavior.
+        apply_change(&shared, &json!({ "memory": { "mode": "digest" }, "notify": { "enabled": false }, "linear": { "enabled": false } })).unwrap();
+        assert_eq!(crate::memory::Mode::pick(None), crate::memory::Mode::Digest);
+        assert!(!crate::notify::enabled());
+        assert!(!crate::linear::enabled());
+
+        let sc1 = schema(&shared);
+        let find_entry = |sc: &Value, k: &str| sc["settings"].as_array().unwrap().iter().find(|e| e["key"] == k).cloned();
+        let m1 = find_entry(&sc1, "memory.mode").unwrap();
+        assert_eq!(m1["value"], json!("digest"));
+        assert_eq!(m1["source"], json!("settings"));
+        assert!(m1["locked_by"].is_null());
+
+        // Hub read-only appears; hidden internal.* is omitted.
+        let hub_http = find_entry(&sc1, "hub.http").unwrap();
+        assert_eq!(hub_http["access"], json!("read_only"));
+        assert!(find_entry(&sc1, "internal.world").is_none(), "hidden entries must not appear in schema");
+
+        // Env var wins over settings.json and reports locked_by.
+        unsafe {
+            std::env::set_var("WH_MEMORY_MODE", "index");
+            std::env::set_var("WH_NOTIFY", "on");
+        }
+        assert_eq!(crate::memory::Mode::pick(None), crate::memory::Mode::Index);
+        assert!(crate::notify::enabled());
+        let sc2 = schema(&shared);
+        let m2 = find_entry(&sc2, "memory.mode").unwrap();
+        assert_eq!(m2["value"], json!("index"));
+        assert_eq!(m2["source"], json!("env"));
+        assert_eq!(m2["locked_by"], json!("WH_MEMORY_MODE"));
     }
 }

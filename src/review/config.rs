@@ -129,7 +129,7 @@ pub fn import_rex_reviewer() -> Result<Vec<PathBuf>> {
     Ok(written)
 }
 
-const DEFAULT_CACHES: [&str; 12] = [
+pub const DEFAULT_CACHES: [&str; 12] = [
     "~/Library/Caches/go-build",
     "~/.cache/go-build",
     "~/go/pkg/mod",
@@ -154,16 +154,21 @@ fn is_fn(v: &Value) -> Option<&str> {
 
 pub fn load() -> Result<Config> {
     let path = path();
-    if !path.exists() {
+    let base = if path.exists() { lua::dump(&path)? } else { Value::Object(Default::default()) };
+    let raw = crate::settings::overlaid(base, "review");
+    let has_repos = raw["repos"].as_object().is_some_and(|o| o.values().any(|v| !v.is_null() && v != &Value::Bool(false)));
+    if !path.exists() && !has_repos {
         bail!("no review config at {} (docs/review.md; wh import rex-reviewer brings rex-reviewer's over)", crate::paths::tilde(&path.to_string_lossy()));
     }
-    let raw = crate::settings::overlaid(lua::dump(&path)?, "review");
     from_value(path, raw)
 }
 
 pub fn from_value(path: PathBuf, raw: Value) -> Result<Config> {
     let mut repos = BTreeMap::new();
     for (slug, r) in raw["repos"].as_object().into_iter().flatten() {
+        if r.is_null() || r == &Value::Bool(false) {
+            continue;
+        }
         if slug.split('/').count() != 2 {
             bail!("repos: {slug} isn't owner/name");
         }
@@ -227,10 +232,11 @@ pub fn from_value(path: PathBuf, raw: Value) -> Result<Config> {
             AgentCfg { program: a["program"].as_str().map(str::to_string), args: a["args"].is_array().then(|| strings(&a["args"])), extra_args: strings(&a["extra_args"]) },
         );
     }
-    let pushes = std::iter::once(("on_push".to_string(), &raw["on_push"]))
-        .chain(raw["repos"].as_object().into_iter().flatten().map(|(k, r)| (format!("repos[\"{k}\"].on_push"), &r["on_push"])));
+    let pushes = std::iter::once(("on_push".to_string(), &raw["on_push"])).chain(
+        raw["repos"].as_object().into_iter().flatten().filter(|(_, r)| !r.is_null() && *r != &Value::Bool(false)).map(|(k, r)| (format!("repos[\"{k}\"].on_push"), &r["on_push"])),
+    );
     for (at, v) in pushes {
-        let ok = v.is_null() || is_fn(v).is_some() || matches!(v.as_str(), Some("checker" | "reviewers"));
+        let ok = v.is_null() || is_fn(v).is_some() || matches!(v.as_str(), Some("by_size" | "checker" | "reviewers"));
         if !ok {
             bail!("{at} must be \"checker\", \"reviewers\", or a function that returns one, not {v}");
         }
@@ -293,6 +299,13 @@ impl Config {
             Some(self.raw["effort"][slot].clone()),
         ];
         let Some(v) = candidates.into_iter().flatten().find(|v| !v.is_null()) else { return Ok(None) };
+        if v.is_object() && v.get("by_size").is_some() {
+            let rule = posting::parse_effort(&v, &format!("effort.{slot}"))?;
+            return match rule {
+                Some(r) => r.resolve(view, self.path.exists().then_some(self.path.as_path()), &format!("effort.{slot}")),
+                None => Ok(None),
+            };
+        }
         let out = self.value(&v, view)?;
         match out {
             Value::Null | Value::Bool(false) => Ok(None),
@@ -346,7 +359,7 @@ impl Config {
     /// the reviewers, the careful choice, and says so.
     pub fn on_push(&self, repo: &str, view: &Value) -> (OnPush, String) {
         let lines = view["push_lines"].as_i64().unwrap_or(i64::MAX);
-        let v = [&self.raw["repos"][repo]["on_push"], &self.raw["on_push"]].into_iter().find(|v| !v.is_null());
+        let v = [&self.raw["repos"][repo]["on_push"], &self.raw["on_push"]].into_iter().find(|v| !v.is_null() && v.as_str() != Some("by_size"));
         let Some(v) = v else {
             return if lines < CHECKER_PUSH_LINES {
                 (OnPush::Checker, format!("it changes {lines} line{} of the PR's own diff", if lines == 1 { "" } else { "s" }))

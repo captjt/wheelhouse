@@ -1,4 +1,5 @@
 import AppKit
+import Observation
 import SwiftUI
 
 // Cloudflare's Kumo tokens, as the web app uses them (web/src/styles.css),
@@ -414,8 +415,9 @@ struct Logo: View {
 /// A docket id, in the list's quiet monospace.
 struct IdText: View {
     let id: String
+    var size: CGFloat = 11.5
     var body: some View {
-        Text(id).font(.system(size: 11.5, design: .monospaced)).foregroundStyle(.secondary)
+        Text(id).font(.system(size: size, design: .monospaced)).foregroundStyle(.secondary)
     }
 }
 
@@ -469,5 +471,657 @@ extension View {
     /// A section's small caps label, as the web app's are.
     func sectionLabel() -> some View {
         font(.system(size: 11, weight: .semibold)).foregroundStyle(K.muted).textCase(.uppercase).kerning(0.4)
+    }
+}
+
+// ---- hub-synced display preferences & saved views (GET /api/views) ----
+
+/// Row height and vertical spacing metrics for a density preset.
+struct DensityMetrics: Equatable, Sendable {
+    let rowHeight: CGFloat
+    let rowVerticalPadding: CGFloat
+    let groupHeight: CGFloat
+    let sidebarRowHeight: CGFloat
+}
+
+enum UiDensity: String, CaseIterable, Codable, Sendable {
+    case compact
+    case `default`
+    case comfortable
+
+    var label: String {
+        switch self {
+        case .compact: "Compact"
+        case .default: "Default"
+        case .comfortable: "Comfortable"
+        }
+    }
+
+    var metrics: DensityMetrics {
+        switch self {
+        case .compact:
+            DensityMetrics(rowHeight: 30, rowVerticalPadding: 4, groupHeight: 24, sidebarRowHeight: 24)
+        case .default:
+            DensityMetrics(rowHeight: 36, rowVerticalPadding: 7, groupHeight: 28, sidebarRowHeight: 28)
+        case .comfortable:
+            DensityMetrics(rowHeight: 46, rowVerticalPadding: 11, groupHeight: 34, sidebarRowHeight: 32)
+        }
+    }
+}
+
+enum UiFontSize: String, CaseIterable, Codable, Sendable {
+    case small
+    case `default`
+    case large
+
+    var label: String {
+        switch self {
+        case .small: "Small"
+        case .default: "Default"
+        case .large: "Large"
+        }
+    }
+
+    var delta: CGFloat {
+        switch self {
+        case .small: -1
+        case .default: 0
+        case .large: 1.5
+        }
+    }
+
+    func scaled(_ base: CGFloat) -> CGFloat {
+        max(9, base + delta)
+    }
+}
+
+enum UiListLayout: String, CaseIterable, Codable, Sendable {
+    case list
+    case board
+
+    var label: String {
+        switch self {
+        case .list: "List"
+        case .board: "Board"
+        }
+    }
+}
+
+enum UiOrderBy: String, CaseIterable, Codable, Sendable {
+    case updated
+    case created
+    case priority
+    case title
+
+    var label: String {
+        switch self {
+        case .updated: "Updated"
+        case .created: "Created"
+        case .priority: "Priority"
+        case .title: "Title"
+        }
+    }
+}
+
+enum UiRowField: String, CaseIterable, Codable, Sendable, Identifiable {
+    case id, status, session, agent, turns, age, repo, path, note
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .id: "ID"
+        case .status: "Status"
+        case .session: "Session"
+        case .agent: "Agent"
+        case .turns: "Turns"
+        case .age: "Age"
+        case .repo: "Repo"
+        case .path: "Path"
+        case .note: "Note"
+        }
+    }
+}
+
+enum UiLanding: String, CaseIterable, Codable, Sendable, Identifiable {
+    case inbox, active, reviews, builds, agents
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .inbox: "Inbox"
+        case .active: "Active"
+        case .reviews: "Reviews"
+        case .builds: "Builds"
+        case .agents: "Agents"
+        }
+    }
+}
+
+struct SavedViewFilters: Equatable, Hashable, Sendable {
+    var repo: String? = nil
+    var session: String? = nil
+    var runtime: String? = nil
+    var protocolName: String? = nil
+    var status: [String]? = nil
+    var needsMe: Bool = false
+    var stalled: Bool = false
+
+    func toJSONDict() -> [String: Any] {
+        [
+            "repo": repo.flatMap { $0.isEmpty ? nil : $0 } ?? NSNull(),
+            "session": session.flatMap { $0.isEmpty ? nil : $0 } ?? NSNull(),
+            "runtime": runtime.flatMap { $0.isEmpty ? nil : $0 } ?? NSNull(),
+            "protocol": protocolName.flatMap { $0.isEmpty ? nil : $0 } ?? NSNull(),
+            "status": status.flatMap { $0.isEmpty ? nil : $0 } ?? NSNull(),
+            "needs_me": needsMe,
+            "stalled": stalled,
+        ]
+    }
+}
+
+struct SavedView: Identifiable, Equatable, Hashable, Sendable {
+    let id: String
+    var name: String
+    var builtin: Bool
+    var filters: SavedViewFilters
+    var groupBy: GroupBy
+    var orderBy: UiOrderBy
+    var layout: UiListLayout
+
+    func toJSONDict() -> [String: Any] {
+        [
+            "id": id,
+            "name": name.trimmingCharacters(in: .whitespacesAndNewlines),
+            "builtin": false,
+            "filters": filters.toJSONDict(),
+            "group_by": groupBy.rawValue,
+            "order_by": orderBy.rawValue,
+            "layout": layout.rawValue,
+        ]
+    }
+}
+
+/// All 15 `ui.desktop.*` settings matching the hub's Display schema.
+struct DesktopUiPrefs: Equatable, Sendable {
+    static let defaultRowFields: [UiRowField] = [.id, .status, .session, .agent, .turns, .age, .note]
+    static let defaultSidebarOrder: [String] = ["inbox", "reviews", "builds", "active", "all", "done", "agents", "team", "memory", "recap"]
+    static let defaultPinnedViews: [String] = ["waiting-on-me", "building", "reviewing", "stalled", "by-repo"]
+    static let defaultDocketTabs: [String] = ["activity", "intent", "calls", "decisions", "verify", "artifacts"]
+
+    var density: UiDensity = .default
+    var fontSize: UiFontSize = .default
+    var landing: UiLanding = .inbox
+    var listLayout: UiListLayout = .list
+    var groupBy: GroupBy = .attention
+    var orderBy: UiOrderBy = .updated
+    var rowFields: [UiRowField] = DesktopUiPrefs.defaultRowFields
+    var sidebarOrder: [String] = DesktopUiPrefs.defaultSidebarOrder
+    var sidebarHidden: [String] = []
+    var pinnedViews: [String] = DesktopUiPrefs.defaultPinnedViews
+    var pinnedSessions: [String] = []
+    var hiddenSessions: [String] = []
+    var docketTabs: [String] = DesktopUiPrefs.defaultDocketTabs
+    var docketHiddenTabs: [String] = []
+    var inspectorOpen: Bool = true
+}
+
+/// Hub-synced display preferences and saved views (`GET /api/views`, written via `POST /api/settings`).
+@Observable @MainActor
+final class UiPrefs {
+    static let shared = UiPrefs()
+
+    nonisolated static let builtinViewIds: [String] = ["waiting-on-me", "building", "reviewing", "stalled", "by-repo"]
+
+    nonisolated static let builtinViews: [SavedView] = [
+        SavedView(
+            id: "waiting-on-me",
+            name: "Waiting on me",
+            builtin: true,
+            filters: SavedViewFilters(needsMe: true),
+            groupBy: .attention,
+            orderBy: .updated,
+            layout: .list
+        ),
+        SavedView(
+            id: "building",
+            name: "Building",
+            builtin: true,
+            filters: SavedViewFilters(protocolName: "build", status: ["todo", "in_progress"]),
+            groupBy: .status,
+            orderBy: .updated,
+            layout: .list
+        ),
+        SavedView(
+            id: "reviewing",
+            name: "Reviewing",
+            builtin: true,
+            filters: SavedViewFilters(protocolName: "review", status: ["todo", "in_progress"]),
+            groupBy: .attention,
+            orderBy: .updated,
+            layout: .list
+        ),
+        SavedView(
+            id: "stalled",
+            name: "Stalled",
+            builtin: true,
+            filters: SavedViewFilters(status: ["todo", "in_progress"], stalled: true),
+            groupBy: .attention,
+            orderBy: .updated,
+            layout: .list
+        ),
+        SavedView(
+            id: "by-repo",
+            name: "By repo",
+            builtin: true,
+            filters: SavedViewFilters(status: ["todo", "in_progress"]),
+            groupBy: .repo,
+            orderBy: .updated,
+            layout: .list
+        ),
+    ]
+
+    var version: Int = 0
+    var desktop: DesktopUiPrefs = DesktopUiPrefs()
+    var views: [SavedView] = UiPrefs.builtinViews
+    var loaded: Bool = false
+
+    var metrics: DensityMetrics { desktop.density.metrics }
+    var fontDelta: CGFloat { desktop.fontSize.delta }
+
+    /// Parse a `GET /api/views` JSON response with safe fallback defaults.
+    nonisolated static func parse(json: JSON) -> (version: Int, desktop: DesktopUiPrefs, views: [SavedView]) {
+        let version = json["version"].int ?? 0
+        let d = json["desktop"]
+        var desktop = DesktopUiPrefs()
+        if let v = d["density"].str.flatMap(UiDensity.init(rawValue:)) { desktop.density = v }
+        if let v = d["font_size"].str.flatMap(UiFontSize.init(rawValue:)) { desktop.fontSize = v }
+        if let v = d["landing"].str.flatMap(UiLanding.init(rawValue:)) { desktop.landing = v }
+        if let v = d["list_layout"].str.flatMap(UiListLayout.init(rawValue:)) { desktop.listLayout = v }
+        if let v = d["group_by"].str.flatMap(GroupBy.init(rawValue:)) { desktop.groupBy = v }
+        if let v = d["order_by"].str.flatMap(UiOrderBy.init(rawValue:)) { desktop.orderBy = v }
+        if case .array = d["row_fields"] {
+            desktop.rowFields = d["row_fields"].strings.compactMap(UiRowField.init(rawValue:))
+        }
+        if case .array = d["sidebar_order"] { desktop.sidebarOrder = d["sidebar_order"].strings }
+        if case .array = d["sidebar_hidden"] { desktop.sidebarHidden = d["sidebar_hidden"].strings }
+        if case .array = d["pinned_views"] { desktop.pinnedViews = d["pinned_views"].strings }
+        if case .array = d["pinned_sessions"] { desktop.pinnedSessions = d["pinned_sessions"].strings }
+        if case .array = d["hidden_sessions"] { desktop.hiddenSessions = d["hidden_sessions"].strings }
+        if case .array = d["docket_tabs"] { desktop.docketTabs = d["docket_tabs"].strings }
+        if case .array = d["docket_hidden_tabs"] { desktop.docketHiddenTabs = d["docket_hidden_tabs"].strings }
+        if d["inspector_open"].exists { desktop.inspectorOpen = d["inspector_open"].bool }
+
+        let views: [SavedView]
+        if case let .array(arr) = json["views"] {
+            views = arr.compactMap { item -> SavedView? in
+                guard let id = item["id"].text, let name = item["name"].text else { return nil }
+                let f = item["filters"]
+                let rawStatuses: [String]? = {
+                    guard case .array = f["status"] else { return nil }
+                    let s = f["status"].strings
+                    return s.isEmpty ? nil : s
+                }()
+                let filters = SavedViewFilters(
+                    repo: f["repo"].text,
+                    session: f["session"].text,
+                    runtime: f["runtime"].text,
+                    protocolName: f["protocol"].text,
+                    status: rawStatuses,
+                    needsMe: f["needs_me"].bool,
+                    stalled: f["stalled"].bool
+                )
+                return SavedView(
+                    id: id,
+                    name: name,
+                    builtin: item["builtin"].bool,
+                    filters: filters,
+                    groupBy: item["group_by"].str.flatMap(GroupBy.init(rawValue:)) ?? .attention,
+                    orderBy: item["order_by"].str.flatMap(UiOrderBy.init(rawValue:)) ?? .updated,
+                    layout: item["layout"].str.flatMap(UiListLayout.init(rawValue:)) ?? .list
+                )
+            }
+        } else {
+            views = builtinViews
+        }
+        return (version, desktop, views)
+    }
+
+    /// True when a `settings` SSE event touches UI preferences or `settings.json` on disk.
+    nonisolated static func shouldReload(changed: [String]) -> Bool {
+        changed.contains { $0 == "ui" || $0.hasPrefix("ui.") || $0 == "file:settings.json" }
+    }
+
+    /// Derive a docket's repository slug from build tasks, review PRs, or its working folder.
+    nonisolated static func docketRepo(_ d: Docket, state: HubState?) -> String? {
+        if let repo = state?.task(for: d.id)?.repo, !repo.isEmpty { return repo }
+        if let repo = state?.pr(for: d.id)?.repo, !repo.isEmpty { return repo }
+        if let key = d.review?.key, let hash = key.firstIndex(of: "#") {
+            let r = String(key[..<hash])
+            if !r.isEmpty { return r }
+        }
+        guard let dir = d.j["dir"].text ?? d.agent?.j["dir"].text ?? d.agent?.cwd ?? d.live?.cwd else { return nil }
+        let parts = dir.split(separator: "/").map(String.init).filter { !$0.isEmpty }
+        if parts.count >= 2 { return parts.suffix(2).joined(separator: "/") }
+        return parts.last
+    }
+
+    /// Whether a docket matches a saved view's filter predicate.
+    nonisolated static func matches(_ d: Docket, view: SavedView, state: HubState?) -> Bool {
+        let f = view.filters
+        if let statuses = f.status, !statuses.isEmpty, !statuses.contains(d.status.rawValue) {
+            return false
+        }
+        if let proto = f.protocolName, !proto.isEmpty, d.proto != proto {
+            return false
+        }
+        if let sess = f.session, !sess.isEmpty, (d.agent?.rexSession ?? "") != sess {
+            return false
+        }
+        if let rt = f.runtime, !rt.isEmpty {
+            let docketRt: String?
+            if let l = d.live {
+                docketRt = l.runtimeName
+            } else if let a = d.agent {
+                docketRt = a.j["runtime"].str ?? (a.block.isEmpty || a.block.hasPrefix("herdr:") ? "herdr" : "rex")
+            } else {
+                docketRt = nil
+            }
+            if docketRt?.lowercased() != rt.lowercased() { return false }
+        }
+        if let repo = f.repo, !repo.isEmpty {
+            guard let r = docketRepo(d, state: state), r == repo else { return false }
+        }
+        if f.needsMe, !docketNeedsYou(d, state: state) { return false }
+        if f.stalled {
+            let hasStallConcern = state?.attention.contains(where: {
+                $0.docket == d.id && ($0.kind == "quiet" || $0.kind == "long" || $0.kind == "held")
+            }) ?? false
+            let isStalled = d.hold != nil || hasStallConcern || d.live?.state == .error || d.live?.stale == true
+            if !isStalled { return false }
+        }
+        return true
+    }
+
+    /// Canonical "needs you" predicate for a docket, matching Inbox and `waiting-on-me`:
+    /// any blocked live agent, an open inbox message on this docket, or a review PR gate needing attention.
+    nonisolated static func docketNeedsYou(_ d: Docket, state: HubState?) -> Bool {
+        d.lives.contains(where: { $0.live.state == .blocked }) ||
+            d.live?.state == .blocked ||
+            (state?.messages.contains(where: { $0.docket == d.id }) ?? false) ||
+            (state?.prs.contains(where: { $0.docket == d.id && $0.attention != nil }) ?? false)
+    }
+
+    /// Sort dockets by the chosen ordering without mutating the input.
+    nonisolated static func sort(_ dockets: [Docket], by order: UiOrderBy) -> [Docket] {
+        switch order {
+        case .created:
+            return dockets.sorted { $0.createdAt > $1.createdAt }
+        case .title:
+            return dockets.sorted { a, b in
+                let ta = a.title.isEmpty ? a.id : a.title
+                let tb = b.title.isEmpty ? b.id : b.title
+                let cmp = ta.localizedCaseInsensitiveCompare(tb)
+                return cmp == .orderedSame ? a.id < b.id : cmp == .orderedAscending
+            }
+        case .priority:
+            return dockets.sorted { a, b in
+                let ra = priorityRank(a)
+                let rb = priorityRank(b)
+                if ra != rb { return ra < rb }
+                return a.updatedAt > b.updatedAt
+            }
+        case .updated:
+            return dockets.sorted { $0.updatedAt > $1.updatedAt }
+        }
+    }
+
+    nonisolated private static func priorityRank(_ d: Docket) -> Int {
+        switch d.live?.state {
+        case .blocked: 0
+        case .error: 1
+        case .working, .starting: 2
+        case .done: 3
+        default: d.status == .in_progress ? 4 : 5
+        }
+    }
+
+    /// Generate a valid unique custom view ID (`[a-z0-9-]`, 1 to 48 chars, avoiding built-ins).
+    nonisolated static func slugifyViewId(_ name: String, existing: Set<String>) -> String {
+        var slug = ""
+        var prevDash = false
+        for scalar in name.lowercased().unicodeScalars {
+            if ("a" ... "z").contains(scalar) || ("0" ... "9").contains(scalar) {
+                slug.unicodeScalars.append(scalar)
+                prevDash = false
+            } else if !slug.isEmpty, !prevDash {
+                slug.append("-")
+                prevDash = true
+            }
+        }
+        while slug.hasSuffix("-") { slug.removeLast() }
+        let base = slug.isEmpty ? "view" : String(slug.prefix(40)).trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+        let safeBase = base.isEmpty ? "view" : base
+        let taken = existing.union(builtinViewIds)
+        if !taken.contains(safeBase) { return safeBase }
+        for i in 2 ..< 100 {
+            let candidate = "\(String(safeBase.prefix(44)))-\(i)"
+            if !taken.contains(candidate) { return candidate }
+        }
+        return "\(String(safeBase.prefix(40)))-\(Int(Date().timeIntervalSince1970) % 10000)"
+    }
+
+    /// Most recent save error message (nil after a successful load or save).
+    var lastError: String?
+
+    struct Transport {
+        var get: @MainActor (String) async throws -> JSON
+        var post: @MainActor (String, [String: Any]) async throws -> JSON
+        var reportError: @MainActor (String) -> Void
+    }
+
+    private func defaultTransport(hub: HubClient?) -> Transport {
+        let client = hub ?? Store.shared.hub
+        return Transport(
+            get: { path in try await client.get(path) },
+            post: { path, body in try await client.post(path, body) },
+            reportError: { msg in Store.shared.toast(msg, error: true) }
+        )
+    }
+
+    /// Fetch resolved display preferences and saved views from `GET /api/views`.
+    func load(hub: HubClient? = nil, transport: Transport? = nil) async {
+        let io = transport ?? defaultTransport(hub: hub)
+        do {
+            let json = try await io.get("/api/views")
+            let parsed = Self.parse(json: json)
+            version = parsed.version
+            desktop = parsed.desktop
+            views = parsed.views
+            loaded = true
+        } catch {
+            if !loaded { loaded = true }
+        }
+    }
+
+    private static func isConflict(_ error: Error) -> Bool {
+        (error as? HubError)?.status == 409
+    }
+
+    private static func mergeListDelta(oldBase: [String], intended: [String], freshBase: [String]) -> [String] {
+        let added = intended.filter { !oldBase.contains($0) }
+        let removed = Set(oldBase.filter { !intended.contains($0) })
+        var merged = freshBase.filter { !removed.contains($0) }
+        for item in added where !merged.contains(item) {
+            merged.append(item)
+        }
+        return merged
+    }
+
+    /// Optimistically apply a desktop preference patch, persist via `POST /api/settings`, and reload.
+    /// Uses compare-and-set `expect` for `pinned_views`, retrying once on 409 after reload.
+    /// Reverts and surfaces an error toast if the server refuses the write.
+    func saveDesktop(_ patch: [String: Any], hub: HubClient? = nil, transport: Transport? = nil) async {
+        await saveDesktopAttempt(patch, hub: hub, transport: transport, allowRetry: true)
+    }
+
+    private func saveDesktopAttempt(_ patch: [String: Any], hub: HubClient?, transport: Transport?, allowRetry: Bool) async {
+        let io = transport ?? defaultTransport(hub: hub)
+        let prevDesktop = desktop
+        applyDesktopPatch(patch)
+        var body: [String: Any] = ["ui": ["desktop": patch]]
+        if patch["pinned_views"] != nil {
+            body["expect"] = ["ui.desktop.pinned_views": prevDesktop.pinnedViews]
+        }
+        do {
+            _ = try await io.post("/api/settings", body)
+            lastError = nil
+            await load(hub: hub, transport: io)
+        } catch {
+            if allowRetry, Self.isConflict(error), let intendedPinned = patch["pinned_views"] as? [String] {
+                await load(hub: hub, transport: io)
+                var mergedPatch = patch
+                mergedPatch["pinned_views"] = Self.mergeListDelta(
+                    oldBase: prevDesktop.pinnedViews,
+                    intended: intendedPinned,
+                    freshBase: desktop.pinnedViews
+                )
+                await saveDesktopAttempt(mergedPatch, hub: hub, transport: io, allowRetry: false)
+                return
+            }
+            desktop = prevDesktop
+            let msg = "Couldn't save display preference: \(error.localizedDescription)"
+            lastError = msg
+            io.reportError(msg)
+        }
+    }
+
+    /// Reset all `ui.desktop.*` preferences back to hub defaults.
+    func resetDesktop(hub: HubClient? = nil, transport: Transport? = nil) async {
+        let io = transport ?? defaultTransport(hub: hub)
+        let prevDesktop = desktop
+        desktop = DesktopUiPrefs()
+        do {
+            _ = try await io.post("/api/settings", ["ui": ["desktop": NSNull()]])
+            lastError = nil
+            await load(hub: hub, transport: io)
+        } catch {
+            desktop = prevDesktop
+            let msg = "Couldn't reset display preferences: \(error.localizedDescription)"
+            lastError = msg
+            io.reportError(msg)
+        }
+    }
+
+    /// Save or update a custom saved view (and optionally pin it in the sidebar) using
+    /// compare-and-set `expect`. On 409, reloads fresh views, re-applies the change, and retries once.
+    func saveCustomView(_ view: SavedView, pin: Bool = true, hub: HubClient? = nil, transport: Transport? = nil) async {
+        await saveCustomViewAttempt(view, pin: pin, hub: hub, transport: transport, allowRetry: true)
+    }
+
+    private func saveCustomViewAttempt(_ view: SavedView, pin: Bool, hub: HubClient?, transport: Transport?, allowRetry: Bool) async {
+        let io = transport ?? defaultTransport(hub: hub)
+        let prevDesktop = desktop
+        let prevViews = views
+        let baseCustom = prevViews.filter { !$0.builtin }
+        let clean = SavedView(
+            id: view.id,
+            name: view.name.trimmingCharacters(in: .whitespacesAndNewlines),
+            builtin: false,
+            filters: view.filters,
+            groupBy: view.groupBy,
+            orderBy: view.orderBy,
+            layout: view.layout
+        )
+        var custom = baseCustom.filter { $0.id != clean.id }
+        custom.append(clean)
+        views = prevViews.filter(\.builtin) + custom
+
+        var uiBody: [String: Any] = ["views": custom.map { $0.toJSONDict() }]
+        var expect: [String: Any] = ["ui.views": baseCustom.map { $0.toJSONDict() }]
+        if pin {
+            var pinned = prevDesktop.pinnedViews
+            if !pinned.contains(clean.id) { pinned.append(clean.id) }
+            desktop.pinnedViews = pinned
+            uiBody["desktop"] = ["pinned_views": pinned]
+            expect["ui.desktop.pinned_views"] = prevDesktop.pinnedViews
+        }
+        do {
+            _ = try await io.post("/api/settings", ["ui": uiBody, "expect": expect])
+            lastError = nil
+            await load(hub: hub, transport: io)
+        } catch {
+            if allowRetry, Self.isConflict(error) {
+                await load(hub: hub, transport: io)
+                await saveCustomViewAttempt(view, pin: pin, hub: hub, transport: io, allowRetry: false)
+                return
+            }
+            desktop = prevDesktop
+            views = prevViews
+            let msg = "Couldn't save view: \(error.localizedDescription)"
+            lastError = msg
+            io.reportError(msg)
+        }
+    }
+
+    /// Delete a custom saved view and remove it from pinned views using compare-and-set `expect`.
+    /// On 409, reloads fresh views, re-applies the deletion, and retries once.
+    func deleteCustomView(id: String, hub: HubClient? = nil, transport: Transport? = nil) async {
+        await deleteCustomViewAttempt(id: id, hub: hub, transport: transport, allowRetry: true)
+    }
+
+    private func deleteCustomViewAttempt(id: String, hub: HubClient?, transport: Transport?, allowRetry: Bool) async {
+        let io = transport ?? defaultTransport(hub: hub)
+        let prevDesktop = desktop
+        let prevViews = views
+        let baseCustom = prevViews.filter { !$0.builtin }
+        let custom = baseCustom.filter { $0.id != id }
+        views = prevViews.filter(\.builtin) + custom
+        let pinned = prevDesktop.pinnedViews.filter { $0 != id }
+        desktop.pinnedViews = pinned
+        do {
+            _ = try await io.post("/api/settings", [
+                "ui": [
+                    "views": custom.map { $0.toJSONDict() },
+                    "desktop": ["pinned_views": pinned],
+                ],
+                "expect": [
+                    "ui.views": baseCustom.map { $0.toJSONDict() },
+                    "ui.desktop.pinned_views": prevDesktop.pinnedViews,
+                ],
+            ])
+            lastError = nil
+            await load(hub: hub, transport: io)
+        } catch {
+            if allowRetry, Self.isConflict(error) {
+                await load(hub: hub, transport: io)
+                await deleteCustomViewAttempt(id: id, hub: hub, transport: io, allowRetry: false)
+                return
+            }
+            desktop = prevDesktop
+            views = prevViews
+            let msg = "Couldn't delete view: \(error.localizedDescription)"
+            lastError = msg
+            io.reportError(msg)
+        }
+    }
+
+    private func applyDesktopPatch(_ patch: [String: Any]) {
+        if let v = patch["density"] as? String, let e = UiDensity(rawValue: v) { desktop.density = e }
+        if let v = patch["font_size"] as? String, let e = UiFontSize(rawValue: v) { desktop.fontSize = e }
+        if let v = patch["landing"] as? String, let e = UiLanding(rawValue: v) { desktop.landing = e }
+        if let v = patch["list_layout"] as? String, let e = UiListLayout(rawValue: v) { desktop.listLayout = e }
+        if let v = patch["group_by"] as? String, let e = GroupBy(rawValue: v) { desktop.groupBy = e }
+        if let v = patch["order_by"] as? String, let e = UiOrderBy(rawValue: v) { desktop.orderBy = e }
+        if let v = patch["row_fields"] as? [String] { desktop.rowFields = v.compactMap(UiRowField.init(rawValue:)) }
+        if let v = patch["sidebar_order"] as? [String] { desktop.sidebarOrder = v }
+        if let v = patch["sidebar_hidden"] as? [String] { desktop.sidebarHidden = v }
+        if let v = patch["pinned_views"] as? [String] { desktop.pinnedViews = v }
+        if let v = patch["pinned_sessions"] as? [String] { desktop.pinnedSessions = v }
+        if let v = patch["hidden_sessions"] as? [String] { desktop.hiddenSessions = v }
+        if let v = patch["docket_tabs"] as? [String] { desktop.docketTabs = v }
+        if let v = patch["docket_hidden_tabs"] as? [String] { desktop.docketHiddenTabs = v }
+        if let v = patch["inspector_open"] as? Bool { desktop.inspectorOpen = v }
     }
 }

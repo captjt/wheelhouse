@@ -19,20 +19,20 @@ Review is off until you set it up. With the hub running:
 
 <Steps>
 
-1. Install LuaJIT (`brew install luajit`). The config is a Lua file.
+1. Sign in to GitHub with `gh auth login`. Reviews post from your account.
 
-2. Sign in to GitHub with `gh auth login`. Reviews post from your account.
-
-3. From your clone of Wheelhouse, copy the example config to
-   `~/.config/wheelhouse/review.lua`, and list your repos with the path to
-   your clone of each:
+2. Add your repos and checkouts in **Settings → Repos** (in either app, or with
+   `wh settings`). You can also start from a Lua config if you want dynamic
+   `effort` or `post` functions or outward settings (`agents.*`, `path`,
+   `caches`), which need LuaJIT (`brew install luajit`):
 
    ```sh
    mkdir -p ~/.config/wheelhouse
    cp examples/review.lua ~/.config/wheelhouse/review.lua
    ```
 
-4. Turn Review on. It starts paused, so nothing runs until you resume it:
+3. Turn Review on in **Settings → Standing orders** or from a terminal. It
+   starts paused, so nothing runs until you resume it:
 
    ```sh
    wh review on       # checks the config; starts paused
@@ -68,11 +68,15 @@ Migrations live in db/migrations/ and must be reversible.
 }
 ```
 
-The full example, with every key commented, is
+The full Lua example, with every key commented, is
 [examples/review.lua](https://github.com/captjt/wheelhouse/blob/main/examples/review.lua).
-The hub reads the file again whenever it changes, and `wh review` says what's
-wrong with it, if anything. **Settings** in the apps changes the parts that
-aren't code (posting, agents, notes) without editing the file; see
+Every everyday Review setting (repos, notes, reviewers, checker, model pins,
+posting rules, effort levels, limits, and guides) lives in **Settings** in both
+apps, `settings.json`, and `wh settings`. If you already have plain data in
+`review.lua`, **Settings → Lua & files** (or `wh settings migrate --apply`)
+moves it into `settings.json` while keeping Lua functions and outward settings
+in `review.lua`. The hub reloads automatically whenever a file changes, and
+`wh review` says what's wrong, if anything. See
 [Settings](/reference/settings/).
 
 <Aside type="note">

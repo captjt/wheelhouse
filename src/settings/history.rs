@@ -259,6 +259,10 @@ pub(crate) fn restore_with_hook(id: &str, base: &str, before_write: Option<&dyn 
         return Ok(Restored { file, doc: Some(doc), changed: vec![format!("doc:{doc_id}")], parsed_settings: None });
     }
 
+    if file == "review.lua" || file == "build.lua" {
+        return Err(SettingsError::Forbidden(format!("restoring {file} over the API is refused: reaches outside the wall; copy it from ~/.config/wheelhouse/.history/ yourself")));
+    }
+
     Err(SettingsError::Bad { error: format!("restoring {file} isn't supported"), key: None })
 }
 

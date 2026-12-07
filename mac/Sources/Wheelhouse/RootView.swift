@@ -6,9 +6,11 @@ struct RootView: View {
     @Environment(Nav.self) private var nav
     @Environment(\.openWindow) private var openWindow
     @State private var pendingG = false
+    @State private var appliedLanding = false
 
     var body: some View {
         @Bindable var nav = nav
+        let prefs = UiPrefs.shared
         NavigationSplitView {
             Sidebar()
                 .navigationSplitViewColumnWidth(min: 200, ideal: 228, max: 320)
@@ -25,12 +27,21 @@ struct RootView: View {
                     case .recap: RecapScreen()
                     case .memory: MemoryScreen()
                     case .team: TeamScreen()
+                    case let .saved(id): SavedViewScreen(id: id)
                     default: DocketsScreen(section: nav.section)
                     }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(K.main)
+        }
+        .onChange(of: prefs.loaded, initial: true) { _, isLoaded in
+            guard isLoaded, !appliedLanding, Snapshot.requested == nil else { return }
+            appliedLanding = true
+            if !nav.userNavigated {
+                let target = Place.place(forLanding: prefs.desktop.landing)
+                if nav.section != target { nav.section = target }
+            }
         }
         .overlay(alignment: .top) {
             if nav.palette {
@@ -53,7 +64,11 @@ struct RootView: View {
             guard press.modifiers.isEmpty, !nav.palette, nav.creating == nil, !typing() else { return .ignored }
             if pendingG {
                 pendingG = false
-                if let s = Place.order.first(where: { $0.1 == press.characters })?.0 {
+                if press.characters == "s" {
+                    Windows.openSettings?()
+                    return .handled
+                }
+                if let s = Place.forGoKey(press.characters, hasTeam: store.state?.team?.inOne == true) {
                     nav.go(s)
                     return .handled
                 }
@@ -96,6 +111,10 @@ struct RootView: View {
             // `wheelhouse://memory/<id>`: a [[link]] in a memory's text.
             nav.select(id, in: .memory)
             nav.go(.memory)
+        } else if parts.first == "team", store.state?.team?.inOne == true {
+            nav.go(.team)
+        } else if parts.first == "saved", let id = parts.dropFirst().first {
+            nav.go(.saved(id))
         } else if let s = Place.order.first(where: { "\($0.0)" == parts.first })?.0 {
             nav.go(s)
         }
@@ -111,49 +130,135 @@ struct IdBox: Identifiable {
 struct Sidebar: View {
     @Environment(Store.self) private var store
     @Environment(Nav.self) private var nav
+    @State private var snoozeTick = 0
+    @State private var customizing = false
 
-    private var sessions: [(String, Int)] {
-        var m: [String: Int] = [:]
-        for d in store.dockets where d.isOpen { if let s = d.agent?.rexSession, !s.isEmpty { m[s, default: 0] += 1 } }
-        return m.sorted { $0.key < $1.key }.map { ($0.key, $0.value) }
+    private var orderedNavPlaces: [Place] {
+        let prefs = UiPrefs.shared.desktop
+        let hidden = Set(prefs.sidebarHidden)
+        var seen = Set<String>()
+        var ids: [String] = []
+        for id in prefs.sidebarOrder + DesktopUiPrefs.defaultSidebarOrder {
+            if seen.insert(id).inserted, !hidden.contains(id) {
+                ids.append(id)
+            }
+        }
+        return ids.compactMap(Place.place(forSidebarId:))
+    }
+
+    private var pinnedViews: [SavedView] {
+        let prefs = UiPrefs.shared
+        return prefs.desktop.pinnedViews.compactMap { id in
+            prefs.views.first(where: { $0.id == id })
+        }
+    }
+
+    private var sessions: [(name: String, count: Int, pinned: Bool)] {
+        let prefs = UiPrefs.shared.desktop
+        let hidden = Set(prefs.hiddenSessions)
+        let pinnedOrder = prefs.pinnedSessions
+        let pinnedSet = Set(pinnedOrder)
+        var counts: [String: Int] = [:]
+        for d in store.dockets where d.isOpen {
+            if let s = d.agent?.rexSession, !s.isEmpty, !hidden.contains(s) {
+                counts[s, default: 0] += 1
+            }
+        }
+        let pinnedFirst = pinnedOrder.compactMap { name -> (String, Int, Bool)? in
+            guard !hidden.contains(name), let n = counts[name] else { return nil }
+            return (name, n, true)
+        }
+        let rest = counts
+            .filter { !pinnedSet.contains($0.key) }
+            .sorted { $0.key < $1.key }
+            .map { ($0.key, $0.value, false) }
+        return pinnedFirst + rest
     }
 
     var body: some View {
         @Bindable var nav = nav
+        let _ = snoozeTick
+        let prefs = UiPrefs.shared
+        let rowHeight = prefs.metrics.sidebarRowHeight
         let s = store.state
+        let inboxCount = Notifier.needsYouCount(items: store.inbox)
+        let inboxAlert = Notifier.hasUrgent(items: store.inbox)
         let reviewAlerts = s?.prs.filter { $0.attention != nil }.count ?? 0
         let reviewCount = s?.prs.filter { $0.state == "queued" || $0.state == "reviewing" }.count ?? 0
         let buildAlerts = s?.tasks.filter { $0.attention != nil }.count ?? 0
         let buildCount = s?.tasks.filter { $0.state == "queued" || $0.state == "active" }.count ?? 0
-        List(selection: Binding<Place?>(get: { nav.section }, set: { if let v = $0 { nav.section = v } })) {
+        let views = pinnedViews
+        let sessionList = sessions
+
+        List(selection: Binding<Place?>(get: { nav.section }, set: { if let v = $0 { nav.go(v) } })) {
             Section {
-                row(.inbox, count: store.inbox.count, alert: store.urgent > 0)
-                row(.reviews, count: reviewAlerts > 0 ? reviewAlerts : reviewCount, alert: reviewAlerts > 0)
-                row(.builds, count: buildAlerts > 0 ? buildAlerts : buildCount, alert: buildAlerts > 0)
-                row(.active, count: store.dockets.filter(\.isOpen).count)
-                row(.all)
-                row(.done)
-                row(.agents, count: s?.agents.count ?? 0)
-                if let t = s?.team, t.inOne {
-                    Label(t.name, systemImage: Place.team.symbol)
-                        .badge(t.dockets.isEmpty ? nil : Text("\(t.dockets.count)").foregroundStyle(t.alert ? K.blocked : .secondary).fontWeight(t.alert ? .semibold : .regular))
-                        .tag(Place.team)
+                ForEach(orderedNavPlaces, id: \.self) { place in
+                    switch place {
+                    case .inbox:
+                        row(.inbox, count: inboxCount, alert: inboxAlert, height: rowHeight)
+                    case .reviews:
+                        row(.reviews, count: reviewAlerts > 0 ? reviewAlerts : reviewCount, alert: reviewAlerts > 0, height: rowHeight)
+                    case .builds:
+                        row(.builds, count: buildAlerts > 0 ? buildAlerts : buildCount, alert: buildAlerts > 0, height: rowHeight)
+                    case .active:
+                        row(.active, count: store.dockets.filter(\.isOpen).count, height: rowHeight)
+                    case .agents:
+                        row(.agents, count: s?.agents.count ?? 0, height: rowHeight)
+                    case .team:
+                        if let t = s?.team, t.inOne {
+                            Label(t.name, systemImage: Place.team.symbol)
+                                .badge(t.dockets.isEmpty ? nil : Text("\(t.dockets.count)").foregroundStyle(t.alert ? K.blocked : .secondary).fontWeight(t.alert ? .semibold : .regular))
+                                .frame(minHeight: rowHeight)
+                                .tag(Place.team)
+                        }
+                    default:
+                        row(place, height: rowHeight)
+                    }
                 }
-                row(.recap)
-                row(.memory)
             }
-            if !sessions.isEmpty {
+            if !views.isEmpty {
+                Section("Views") {
+                    ForEach(views) { view in
+                        let count = store.dockets.filter { UiPrefs.matches($0, view: view, state: s) }.count
+                        Label(view.name, systemImage: Place.saved(view.id).symbol)
+                            .badge(count > 0 ? Text("\(count)").foregroundStyle(.secondary) : nil)
+                            .frame(minHeight: rowHeight)
+                            .tag(Place.saved(view.id))
+                    }
+                }
+            }
+            if !sessionList.isEmpty {
                 Section("Sessions") {
-                    ForEach(sessions, id: \.0) { name, n in
-                        Label { Text(name) } icon: { SessionIcon(name: name, size: 16) }
-                            .badge(n)
-                            .tag(Place.session(name))
+                    ForEach(sessionList, id: \.name) { item in
+                        Label {
+                            HStack(spacing: 4) {
+                                Text(item.name).lineLimit(1)
+                                if item.pinned {
+                                    Image(systemName: "pin.fill")
+                                        .font(.system(size: 9))
+                                        .foregroundStyle(.tertiary)
+                                }
+                            }
+                        } icon: {
+                            SessionIcon(name: item.name, size: 16)
+                        }
+                        .badge(item.count)
+                        .frame(minHeight: rowHeight)
+                        .tag(Place.session(item.name))
                     }
                 }
             }
         }
         .listStyle(.sidebar)
-        .safeAreaInset(edge: .bottom, spacing: 0) { SidebarFoot() }
+        .onReceive(NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)) { _ in
+            snoozeTick += 1
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            SidebarFoot(onCustomize: { customizing = true })
+        }
+        .sheet(isPresented: $customizing) {
+            CustomizeSidebarSheet()
+        }
         .toolbar {
             ToolbarItem {
                 Button { nav.palette = true } label: { Label("Search", systemImage: "magnifyingglass") }
@@ -167,20 +272,304 @@ struct Sidebar: View {
     }
 
     @ViewBuilder
-    private func row(_ s: Place, count: Int = 0, alert: Bool = false) -> some View {
+    private func row(_ s: Place, count: Int = 0, alert: Bool = false, height: CGFloat) -> some View {
         Label(s.title, systemImage: s.symbol)
             .badge(count > 0 ? Text("\(count)").foregroundStyle(alert ? K.blocked : .secondary).fontWeight(alert ? .semibold : .regular) : nil)
+            .frame(minHeight: height)
             .tag(s)
+    }
+}
+
+/// Customize sidebar navigation order, visibility, pinned views, sessions, and launch view.
+struct CustomizeSidebarSheet: View {
+    @Environment(Store.self) private var store
+    @Environment(\.dismiss) private var dismiss
+
+    private var allSidebarIds: [String] {
+        let prefs = UiPrefs.shared.desktop
+        var seen = Set<String>()
+        var out: [String] = []
+        for id in prefs.sidebarOrder + DesktopUiPrefs.defaultSidebarOrder {
+            if seen.insert(id).inserted, Place.place(forSidebarId: id) != nil {
+                out.append(id)
+            }
+        }
+        return out
+    }
+
+    private var allSessions: [String] {
+        let prefs = UiPrefs.shared.desktop
+        var set = Set(prefs.pinnedSessions)
+        set.formUnion(prefs.hiddenSessions)
+        for d in store.dockets where d.isOpen {
+            if let s = d.agent?.rexSession, !s.isEmpty { set.insert(s) }
+        }
+        return set.sorted()
+    }
+
+    var body: some View {
+        let prefs = UiPrefs.shared
+        let desktop = prefs.desktop
+        let hiddenNav = Set(desktop.sidebarHidden)
+        let pinnedViews = Set(desktop.pinnedViews)
+        let pinnedSessions = Set(desktop.pinnedSessions)
+        let hiddenSessions = Set(desktop.hiddenSessions)
+        let sidebarIds = allSidebarIds
+        let sessionNames = allSessions
+
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("Customize Sidebar").font(.system(size: 15, weight: .semibold))
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+            .padding(16)
+            Divider()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    // Launch view
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Launch view").sectionLabel()
+                        HStack {
+                            Text("Open on startup").font(.system(size: 12.5)).foregroundStyle(K.text2)
+                            Spacer()
+                            Picker("Launch view", selection: Binding(
+                                get: { desktop.landing },
+                                set: { v in Task { await prefs.saveDesktop(["landing": v.rawValue]) } }
+                            )) {
+                                ForEach(UiLanding.allCases) { landing in
+                                    Text(landing.label).tag(landing)
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(width: 150)
+                        }
+                    }
+
+                    Divider()
+
+                    // Primary navigation order and visibility
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Navigation").sectionLabel()
+                        VStack(spacing: 4) {
+                            ForEach(Array(sidebarIds.enumerated()), id: \.element) { idx, id in
+                                if let place = Place.place(forSidebarId: id) {
+                                    let visible = !hiddenNav.contains(id)
+                                    HStack(spacing: 8) {
+                                        Image(systemName: place.symbol)
+                                            .foregroundStyle(visible ? K.text : K.faint)
+                                            .frame(width: 16)
+                                        Text(place.title)
+                                            .font(.system(size: 12.5))
+                                            .foregroundStyle(visible ? K.text : K.muted)
+                                        Spacer()
+                                        Button {
+                                            moveSidebarItem(ids: sidebarIds, from: idx, by: -1)
+                                        } label: {
+                                            Image(systemName: "chevron.up").font(.system(size: 11))
+                                        }
+                                        .buttonStyle(.borderless)
+                                        .disabled(idx == 0)
+                                        .help("Move up")
+
+                                        Button {
+                                            moveSidebarItem(ids: sidebarIds, from: idx, by: 1)
+                                        } label: {
+                                            Image(systemName: "chevron.down").font(.system(size: 11))
+                                        }
+                                        .buttonStyle(.borderless)
+                                        .disabled(idx == sidebarIds.count - 1)
+                                        .help("Move down")
+
+                                        Toggle("", isOn: Binding(
+                                            get: { visible },
+                                            set: { show in toggleSidebarVisibility(id: id, show: show) }
+                                        ))
+                                        .labelsHidden()
+                                        .toggleStyle(.switch)
+                                        .controlSize(.mini)
+                                    }
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 5)
+                                    .background(K.recessed, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                }
+                            }
+                        }
+                    }
+
+                    Divider()
+
+                    // Pinned saved views
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Pinned views").sectionLabel()
+                        VStack(spacing: 4) {
+                            ForEach(prefs.views) { view in
+                                let pinned = pinnedViews.contains(view.id)
+                                HStack(spacing: 8) {
+                                    Image(systemName: Place.saved(view.id).symbol)
+                                        .foregroundStyle(pinned ? K.text : K.faint)
+                                        .frame(width: 16)
+                                    Text(view.name)
+                                        .font(.system(size: 12.5))
+                                        .foregroundStyle(pinned ? K.text : K.muted)
+                                    if view.builtin {
+                                        Text("Built-in")
+                                            .font(.system(size: 10.5))
+                                            .foregroundStyle(.tertiary)
+                                    }
+                                    Spacer()
+                                    Toggle("", isOn: Binding(
+                                        get: { pinned },
+                                        set: { on in togglePinnedView(id: view.id, pin: on) }
+                                    ))
+                                    .labelsHidden()
+                                    .toggleStyle(.switch)
+                                    .controlSize(.mini)
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .background(K.recessed, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            }
+                        }
+                    }
+
+                    Divider()
+
+                    // Sessions
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Sessions").sectionLabel()
+                        if sessionNames.isEmpty {
+                            Text("No active sessions yet.")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                        } else {
+                            VStack(spacing: 4) {
+                                ForEach(sessionNames, id: \.self) { name in
+                                    let pinned = pinnedSessions.contains(name)
+                                    let hidden = hiddenSessions.contains(name)
+                                    HStack(spacing: 8) {
+                                        SessionIcon(name: name, size: 15)
+                                        Text(name)
+                                            .font(.system(size: 12.5))
+                                            .foregroundStyle(hidden ? K.muted : K.text)
+                                        Spacer()
+                                        Button {
+                                            togglePinnedSession(name)
+                                        } label: {
+                                            Label(pinned ? "Pinned" : "Pin", systemImage: pinned ? "pin.fill" : "pin")
+                                                .font(.system(size: 11.5))
+                                                .foregroundStyle(pinned ? K.accent : K.muted)
+                                        }
+                                        .buttonStyle(.borderless)
+
+                                        Button {
+                                            toggleHiddenSession(name)
+                                        } label: {
+                                            Label(hidden ? "Hidden" : "Hide", systemImage: hidden ? "eye.slash" : "eye")
+                                                .font(.system(size: 11.5))
+                                                .foregroundStyle(hidden ? K.blocked : K.muted)
+                                        }
+                                        .buttonStyle(.borderless)
+                                    }
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 5)
+                                    .background(K.recessed, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(18)
+            }
+
+            Divider()
+            HStack {
+                Button("Reset to defaults") {
+                    Task { await prefs.resetDesktop() }
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(K.muted)
+                Spacer()
+                Button("Done") { dismiss() }
+                    .buttonStyle(.borderedProminent)
+            }
+            .padding(14)
+        }
+        .frame(width: 440, height: 560)
+    }
+
+    private func moveSidebarItem(ids: [String], from idx: Int, by delta: Int) {
+        let nextIdx = idx + delta
+        guard ids.indices.contains(idx), ids.indices.contains(nextIdx) else { return }
+        var copy = ids
+        let item = copy.remove(at: idx)
+        copy.insert(item, at: nextIdx)
+        Task { await UiPrefs.shared.saveDesktop(["sidebar_order": copy]) }
+    }
+
+    private func toggleSidebarVisibility(id: String, show: Bool) {
+        var hidden = UiPrefs.shared.desktop.sidebarHidden
+        if show {
+            hidden.removeAll { $0 == id }
+        } else if !hidden.contains(id) {
+            hidden.append(id)
+        }
+        Task { await UiPrefs.shared.saveDesktop(["sidebar_hidden": hidden]) }
+    }
+
+    private func togglePinnedView(id: String, pin: Bool) {
+        var pinned = UiPrefs.shared.desktop.pinnedViews
+        if pin {
+            if !pinned.contains(id) { pinned.append(id) }
+        } else {
+            pinned.removeAll { $0 == id }
+        }
+        Task { await UiPrefs.shared.saveDesktop(["pinned_views": pinned]) }
+    }
+
+    private func togglePinnedSession(_ name: String) {
+        var pinned = UiPrefs.shared.desktop.pinnedSessions
+        if let idx = pinned.firstIndex(of: name) {
+            pinned.remove(at: idx)
+        } else {
+            pinned.append(name)
+        }
+        Task { await UiPrefs.shared.saveDesktop(["pinned_sessions": pinned]) }
+    }
+
+    private func toggleHiddenSession(_ name: String) {
+        var hidden = UiPrefs.shared.desktop.hiddenSessions
+        if let idx = hidden.firstIndex(of: name) {
+            hidden.remove(at: idx)
+        } else {
+            hidden.append(name)
+        }
+        Task { await UiPrefs.shared.saveDesktop(["hidden_sessions": hidden]) }
     }
 }
 
 /// Under the sidebar: hints for what's off, and the hub's connection.
 struct SidebarFoot: View {
+    var onCustomize: (() -> Void)? = nil
     @Environment(Store.self) private var store
     @AppStorage("theme") private var theme = "system"
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
+            if let onCustomize {
+                Button(action: onCustomize) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "slider.horizontal.3").font(.system(size: 11)).frame(width: 14)
+                        Text("Customize Sidebar…").font(.system(size: 11.5))
+                        Spacer()
+                    }
+                    .foregroundStyle(.secondary)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Reorder sidebar items, pin views or sessions, and set the launch view")
+            }
             // Which Wheelhouse, and the build: Dev's is a nightly's foot.
             if Flavor.isDev {
                 HStack(spacing: 6) {
@@ -366,14 +755,31 @@ struct ToastStack: View {
 struct ShortcutsSheet: View {
     @Environment(\.dismiss) private var dismiss
 
-    private let groups: [(String, [(String, String)])] = [
-        ("Anywhere", [(Flavor.chord, "\(Flavor.name) over any app: approve, answer, find a docket, start one")]),
-        ("Go", [("⌘K  or  /", "Search dockets and commands"), ("⌘1 … ⌘9", "Inbox, Reviews, Builds, Active, All, Done, Agents, Recap, Memory"), ("G, then I R B A D X N P M", "The same, as in the web app"), ("⌘R", "Refresh"), ("⌘,", "Settings: standing orders, agents, repos, guides")]),
-        ("Create", [("⌘N  or  C", "New docket"), ("⇧⌘N", "Start an agent on a new docket")]),
-        ("A list", [("J K  or  ↑ ↓", "Move"), ("↩  or  double-click", "Open the docket in its own window"), ("O", "Show the agent's pane in Rex or Herdr"), ("S, then 1–4", "Change status"), ("E", "In the Inbox: done"), ("Swipe", "Done, Drop, Status; Approve, Deny, File in the Inbox")]),
-        ("A docket", [("⇧⌘O", "Open the pane in Rex or Herdr"), ("⇧⌘P", "Peek at the pane"), ("⇧⌘R", "Read the record"), ("⌥⌘1 … ⌥⌘4", "To do, In progress, Done, Dropped"), ("⇧⌘U", "Run its checks"), ("⇧⌘H", "Hold, or resume"), ("⇧⌘A", "Start an agent on it"), ("Double-click the title", "Rename"), ("Drop a file", "Keep it with the docket, pinned by its hash")]),
-        ("Writing", [("⌘↩", "Send, save, or note"), ("↩  /  ⇧↩", "In Chat: send / a new line"), ("Esc", "Cancel"), ("⌘B  ⌘I", "Bold, italic (Markdown)")]),
-    ]
+    private var groups: [(String, [(String, String)])] {
+        [
+            ("Anywhere", [(Flavor.chord, "\(Flavor.name) over any app: approve, answer, find a docket, start one")]),
+            ("Go", [
+                ("⌘K  or  /", "Search dockets and commands"),
+                ("⌘1 … ⌘9", "Inbox, Reviews, Builds, Active, All, Done, Agents, Memory, Recap"),
+                ("G, then I R B A D X N T M P S", "Go to any view (Team when in workspace, Settings)"),
+                ("⌘R", "Refresh"),
+                ("⌘,", "Settings: standing orders, agents, repos, guides"),
+            ]),
+            ("Create", [("⌘N  or  C", "New docket"), ("⇧⌘N", "Start an agent on a new docket")]),
+            ("Inbox", Keymap.entries(in: .inbox).map { ($0.key, $0.description) }),
+            ("A docket", Keymap.entries(in: .docket).map { ($0.key, $0.description) } + [
+                ("⇧⌘O", "Open the pane in Rex or Herdr"),
+                ("⇧⌘P", "Peek at the pane"),
+                ("⇧⌘R", "Read the record"),
+                ("⌥⌘1 … ⌥⌘4", "To do, In progress, Done, Dropped"),
+                ("⇧⌘U", "Run its checks"),
+                ("⇧⌘H", "Hold, or resume"),
+                ("⇧⌘A", "Start an agent on it"),
+                ("Drop a file", "Keep it with the docket, pinned by its hash"),
+            ]),
+            ("Writing", [("⌘↩", "Send, save, or note"), ("↩  /  ⇧↩", "In Chat: send / a new line"), ("Esc", "Cancel"), ("⌘B  ⌘I", "Bold, italic (Markdown)")]),
+        ]
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {

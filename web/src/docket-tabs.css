@@ -1,0 +1,398 @@
+/* Phase 4 Docket workspace: tabs, collapsible inspector, reply-by-default composer,
+   one-line folded empty states, and chat composer polish (Light & Dark via CSS variables). */
+
+/* ---- Embedded Inbox detail header (above both Chat and Docket) ---- */
+.view.docket.embedded > .embedded-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 16px;
+  margin-bottom: 0;
+  border-bottom: 1px solid var(--line);
+  background: var(--main);
+}
+.view.docket.embedded > .embedded-head .docket-seg {
+  margin-left: 4px;
+}
+
+/* ---- Inspector toggle button ---- */
+.inspector-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--muted);
+}
+.inspector-toggle.on {
+  background: var(--sel);
+  color: var(--text);
+}
+
+/* ---- Compact live status strip below Title on desktop ---- */
+.docket-status-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+  margin-bottom: 4px;
+}
+.docket-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--recessed);
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 500;
+}
+.docket-status-pill:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.docket-status-pill.live-working {
+  color: var(--working);
+}
+.docket-status-pill.live-blocked,
+.docket-status-pill.held {
+  color: var(--blocked);
+}
+.docket-status-pill.live-error {
+  color: var(--error);
+}
+
+/* ---- Docket tabbed workspace ---- */
+.docket-tabs-bar {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 16px;
+  border-bottom: 1px solid var(--line);
+}
+.docket-tabs-bar .docket-tabs {
+  flex: 1;
+  min-width: 0;
+  margin-top: 0;
+  border-bottom: 0;
+}
+.docket-tabs-custom {
+  position: relative;
+  flex: none;
+  padding-bottom: 2px;
+}
+.docket-tabs-custom-btn {
+  padding: 0 7px;
+  color: var(--muted);
+}
+.docket-tabs-custom-btn.on {
+  background: var(--sel);
+  color: var(--text);
+}
+.docket-tabs-pop {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  z-index: 40;
+  width: 224px;
+  padding: 10px;
+  border-radius: 10px;
+  border: 1px solid var(--line-2);
+  background: var(--popover);
+  box-shadow: var(--shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.docket-tabs-pop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-2);
+}
+.docket-tabs-pop-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.docket-tabs-pop-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 2px 4px;
+  border-radius: 6px;
+}
+.docket-tabs-pop-row:hover {
+  background: var(--hover);
+}
+.docket-tabs-pop-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  color: var(--text);
+  cursor: pointer;
+}
+.docket-tabs-pop-move {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+.docket-tabs {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  margin-top: 16px;
+  border-bottom: 1px solid var(--line);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.docket-tabs::-webkit-scrollbar {
+  display: none;
+}
+.docket-tab {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 11px;
+  margin-bottom: -1px;
+  border-bottom: 2px solid transparent;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--muted);
+  white-space: nowrap;
+  transition: color 0.12s, border-color 0.12s;
+}
+.docket-tab:hover {
+  color: var(--text);
+}
+.docket-tab.on {
+  color: var(--text);
+  border-bottom-color: var(--accent);
+}
+.docket-tab-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--sel);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+.docket-tab.on .docket-tab-badge {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.docket-tab-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex: none;
+}
+.docket-tab-dot.st-pass,
+.docket-tab-dot.st-running {
+  background: var(--working);
+}
+.docket-tab-dot.st-fail {
+  background: var(--error);
+}
+.docket-tab-dot.st-pending {
+  background: var(--blocked);
+}
+
+.docket-tab-panel {
+  padding-top: 12px;
+}
+.docket-tab-panel > .activity-head,
+.docket-tab-panel > .intent,
+.docket-tab-panel > .calls,
+.docket-tab-panel > .decisions,
+.docket-tab-panel > .verify,
+.docket-tab-panel > .artifacts {
+  margin-top: 0;
+}
+
+/* ---- Reply-to-agent vs Note-on-record composer mode toggle ---- */
+.composer-mode {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 7px;
+  padding-bottom: 7px;
+  border-bottom: 1px solid var(--line);
+}
+.composer-mode-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--recessed);
+  border: 1px solid var(--line);
+}
+.composer-mode-seg button {
+  padding: 3px 9px;
+  border-radius: 5px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+  white-space: nowrap;
+  transition: background 0.12s, color 0.12s;
+}
+.composer-mode-seg button:hover:not(:disabled) {
+  color: var(--text);
+}
+.composer-mode-seg button.on {
+  background: var(--control);
+  color: var(--text);
+  box-shadow: 0 1px 2px var(--shadow-drop);
+}
+.composer-mode-seg button.mode-agent.on {
+  color: var(--accent);
+}
+.composer-mode-seg button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+/* ---- Folded one-line empty states (Intent, Verify, Calls, Decisions, Artifacts) ---- */
+.empty-inline {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 36px;
+  padding: 4px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--recessed);
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.empty-inline-text {
+  color: var(--muted);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.vf-block .empty-inline,
+.verify .empty-inline + .empty-inline {
+  margin-top: 6px;
+}
+
+/* ---- Compact inspector "Link…" disclosure on ad-hoc agent dockets ---- */
+.props-link-fold {
+  margin: 2px 0;
+}
+.props-link-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 30px;
+  padding: 5px 8px;
+  margin-left: -8px;
+  border-radius: 6px;
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  list-style: none;
+}
+.props-link-summary::-webkit-details-marker {
+  display: none;
+}
+.props-link-summary:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.props-link-fold[open] > .props-link-summary {
+  color: var(--text-2);
+}
+.props-link-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-top: 2px;
+}
+
+/* ---- Chat composer polish: keep input wide, never clip placeholder ---- */
+.chat-compose.has-bar {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+}
+.chat-compose-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.chat-compose-bar .chat-to {
+  min-width: 0;
+  max-width: 100%;
+  flex: 0 1 auto;
+}
+.chat-compose-bar .chat-steer {
+  align-self: center;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 14px;
+  font-size: 12px;
+}
+.chat-compose-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+}
+.chat-compose-row textarea {
+  flex: 1;
+  min-width: 0;
+}
+.chat-compose textarea::placeholder {
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.chat-now.done {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 12px;
+  font-size: 12px;
+  color: var(--muted);
+  background: transparent;
+}
+
+@media (max-width: 760px) {
+  .docket-tab {
+    min-height: 44px;
+    padding: 8px 12px;
+  }
+  .docket-status-bar {
+    display: none;
+  }
+  .composer-mode-seg button {
+    min-height: 36px;
+    padding: 4px 10px;
+  }
+  .chat-compose-bar .chat-steer {
+    min-height: 34px;
+    padding: 0 12px;
+  }
+}

@@ -196,23 +196,25 @@ pub struct Attention {
 impl Hub {
     /// A repo's witnessed checks, as Build's config (last read) has them.
     pub fn specs(&self, repo: &str) -> Option<Vec<config::CheckSpec>> {
-        self.config.as_ref().and_then(|(c, _, _)| c.repos.get(repo).map(|r| r.checks.clone()))
+        self.config.as_ref().and_then(|(c, _, _, _)| c.repos.get(repo).map(|r| r.checks.clone()))
     }
 
     /// A repo's notes for agents (its rules, standing decisions included).
     pub fn notes(&self, repo: &str) -> Option<String> {
-        self.config.as_ref().and_then(|(c, _, _)| c.repos.get(repo).map(|r| r.notes.trim().to_string())).filter(|n| !n.is_empty())
+        self.config.as_ref().and_then(|(c, _, _, _)| c.repos.get(repo).map(|r| r.notes.trim().to_string())).filter(|n| !n.is_empty())
     }
 
     /// The repo whose checkout holds `dir`, and its checks.
     pub fn repo_of(&self, dir: &std::path::Path) -> Option<(String, Vec<config::CheckSpec>)> {
-        self.config.as_ref().and_then(|(c, _, _)| c.repos.iter().find(|(_, r)| dir.starts_with(&r.checkout)).map(|(k, r)| (k.clone(), r.checks.clone())))
+        self.config.as_ref().and_then(|(c, _, _, _)| c.repos.iter().find(|(_, r)| dir.starts_with(&r.checkout)).map(|(k, r)| (k.clone(), r.checks.clone())))
     }
 }
 
+type CachedConfig = (Arc<config::Config>, Option<std::time::SystemTime>, Option<std::time::SystemTime>, Option<std::time::SystemTime>);
+
 #[derive(Default)]
 pub struct Hub {
-    pub(crate) config: Option<(Arc<config::Config>, Option<std::time::SystemTime>, Option<std::time::SystemTime>)>,
+    pub(crate) config: Option<CachedConfig>,
     pub config_error: Option<String>,
     pub attention: BTreeMap<String, Attention>,
     pub check_now: Arc<tokio::sync::Notify>,
@@ -226,14 +228,14 @@ pub fn paused(core: &Core) -> bool {
     core.store.meta_get("build.paused").ok().flatten().as_deref() == Some("1")
 }
 
-/// The config, read again when build.lua or review.lua changes.
+/// The config, read again when build.lua, review.lua or settings.json changes.
 pub fn config(shared: &Shared) -> Result<Arc<config::Config>> {
     let m = |p: PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();
-    // Settings lie over both files: a change to any of them reloads.
-    let (bm, rm) = (m(config::path()).max(crate::settings::mtime()), m(crate::review::config::path()));
-    if let Some((c, b, r)) = &shared.lock().build.config
+    let (bm, rm, sm) = (m(config::path()), m(crate::review::config::path()), crate::settings::mtime());
+    if let Some((c, b, r, s)) = &shared.lock().build.config
         && *b == bm
         && *r == rm
+        && *s == sm
     {
         return Ok(c.clone());
     }
@@ -241,7 +243,7 @@ pub fn config(shared: &Shared) -> Result<Arc<config::Config>> {
         Ok(c) => {
             let c = Arc::new(c);
             let mut core = shared.lock();
-            core.build.config = Some((c.clone(), bm, rm));
+            core.build.config = Some((c.clone(), bm, rm, sm));
             core.build.config_error = None;
             Ok(c)
         }

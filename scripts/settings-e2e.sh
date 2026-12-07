@@ -318,7 +318,127 @@ hbase=$(jq -r '.[0].target_hash' <<<"$hjson")
 [ "$("$wh" settings get build.fix_loops)" = 2 ] || fail "restore didn't revert build.fix_loops to 2: $("$wh" settings get build.fix_loops)"
 ok "wh settings list/get/set/edit (including 409 kept draft)/history/restore all passed"
 
-# --- 9. Hub lock-hold budget --------------------------------------------------
+# --- 9. Phase 3: EffortRule, repo add/remove, Lua editor, migrate, env & setup guard
+step "Phase 3: EffortRule, repo add/remove, Lua editor, migrate, env & test-hub setup guard"
+# 9a. EffortRule structured tiers + 400 refusal on $fn in settings.json.
+sleep 0.25
+prev=$(ev_count)
+api -X POST "$base/api/settings" -d '{"review":{"effort":{"review":{"by_size":[{"max_lines":120,"level":"low"}],"default":"high"}}}}' >/dev/null
+wait_event "$prev" '.changed | index("review.effort.review")' 1500 >/dev/null || fail "effort rule save didn't send settings event"
+api "$base/api/settings/schema" | jq -e '.settings[] | select(.key == "review.effort.review") | (.value.by_size[0].max_lines == 120 and .value.default == "high" and .source == "settings")' >/dev/null || fail "schema didn't reflect EffortRule"
+c_fn=$(curl -sS -o "$t/fn400.json" -w '%{http_code}' -H 'x-wheelhouse: 1' -H 'content-type: application/json' \
+  -X POST "$base/api/settings" -d '{"review":{"post":{"$fn":"return \"ask\""}}}')
+[ "$c_fn" = 400 ] || fail "\$fn in settings.json wasn't refused with 400: $c_fn $(cat "$t/fn400.json")"
+
+# 9b. Repo add + remove (false hiding a Lua-defined repo), then restore.
+mkdir -p "$t/repo2/.git"
+sleep 0.25
+prev=$(ev_count)
+api -X POST "$base/api/settings" -d "$(jq -nc --arg r "$t/repo2" '{review:{repos:{"acme/web":{checkout:$r,notes:"web notes"}}}}')" >/dev/null
+wait_event "$prev" '.changed | index("review.repos.acme/web.checkout")' 1500 >/dev/null || fail "repo add didn't send settings event"
+api "$base/api/settings/schema" | jq -e 'any(.settings[]; .key == "review.repos.acme/web.notes" and .value == "web notes")' >/dev/null || fail "added repo missing from schema"
+api -X POST "$base/api/settings" -d '{"review":{"repos":{"acme/api":false}}}' >/dev/null
+api "$base/api/settings" | jq -e '.review.config.repos | has("acme/api") | not' >/dev/null || fail "removing Lua repo via false didn't hide it"
+api -X POST "$base/api/settings" -d '{"review":{"repos":{"acme/api":null,"acme/web":null}}}' >/dev/null
+api "$base/api/settings" | jq -e '.review.config.repos | has("acme/api")' >/dev/null || fail "resetting acme/api didn't restore Lua repo"
+
+# 9c. Lua viewer is read-only (GET 200 readonly:true, POST 405, Lua restore 403) and outward settings return 400 without echoing values.
+lua0=$(api "$base/api/settings/lua?file=review.lua")
+jq -e '.readonly == true and (.hash | length > 0)' <<<"$lua0" >/dev/null || fail "GET /api/settings/lua missing readonly/hash: $lua0"
+c_post_lua=$(curl -sS -o "$t/lua405.json" -w '%{http_code}' -H 'x-wheelhouse: 1' -H 'content-type: application/json' \
+  -X POST "$base/api/settings/lua" -d "{\"file\":\"review.lua\",\"text\":\"os.execute('touch $t/rce')\nreturn {}\"}")
+[ "$c_post_lua" = 405 ] || fail "POST /api/settings/lua didn't return 405: $c_post_lua $(cat "$t/lua405.json")"
+[ ! -e "$t/rce" ] || fail "POST /api/settings/lua executed Lua!"
+for bad_outward in \
+  '{"build":{"agents":{"claude":{"program":"/bin/sh"}}}}' \
+  '{"review":{"path":["/tmp/evil"]}}' \
+  '{"review":{"caches":["~"]}}' \
+  '{"review":{"extra_caches":["~"]}}' \
+  '{"build":{"wall":{"mcp":true}}}' \
+  '{"build":{"fix_loops":3},"expect":{"build.agents.claude.program":"/bin/sh"}}'; do
+  c_out=$(curl -sS -o "$t/out400.json" -w '%{http_code}' -H 'x-wheelhouse: 1' -H 'content-type: application/json' \
+    -X POST "$base/api/settings" -d "$bad_outward")
+  [ "$c_out" = 400 ] || fail "outward setting wasn't refused with 400 ($c_out): $bad_outward -> $(cat "$t/out400.json")"
+done
+mkdir -p "$t/cfg/.history"
+cp "$t/cfg/review.lua" "$t/cfg/.history/review.lua.2026-01-01T00-00-00Z"
+c_rest_lua=$(curl -sS -o "$t/luarest403.json" -w '%{http_code}' -H 'x-wheelhouse: 1' -H 'content-type: application/json' \
+  -X POST "$base/api/settings/history/restore" -d '{"id":"review.lua.2026-01-01T00-00-00Z","base":""}')
+[ "$c_rest_lua" = 403 ] || fail "restoring review.lua over API didn't return 403: $c_rest_lua $(cat "$t/luarest403.json")"
+
+# 9d. One-time migration on temp review.lua: preview -> stale base 409 -> apply -> header comment + values in settings.json.
+mig_prev=$(api -X POST "$base/api/settings/migrate" -d '{"apply":false}')
+sb=$(jq -r '.settings_base' <<<"$mig_prev")
+lb=$(jq -r '.lua_base' <<<"$mig_prev")
+jq -e '(.keys | length) >= 1 and .nothing_to_move == false' <<<"$mig_prev" >/dev/null || fail "migrate preview empty: $mig_prev"
+c_mig_stale=$(curl -sS -o "$t/mig409.json" -w '%{http_code}' -H 'x-wheelhouse: 1' -H 'content-type: application/json' \
+  -X POST "$base/api/settings/migrate" -d "$(jq -nc --arg lb "$lb" '{apply:true,settings_base:"stale",lua_base:$lb}')")
+[ "$c_mig_stale" = 409 ] || fail "migrate with stale settings_base didn't 409: $c_mig_stale $(cat "$t/mig409.json")"
+mig_res=$(api -X POST "$base/api/settings/migrate" -d "$(jq -nc --arg sb "$sb" --arg lb "$lb" '{apply:true,settings_base:$sb,lua_base:$lb}')")
+jq -e '.applied == true and .lua_annotated == true' <<<"$mig_res" >/dev/null || fail "migrate apply failed: $mig_res"
+head -n 1 "$t/cfg/review.lua" | grep -q "^-- moved to settings.json on " || fail "review.lua missing moved header comment"
+jq -e '.review.post == "ask" and .review.repos["acme/api"].notes == "from lua"' "$t/cfg/settings.json" >/dev/null || fail "migrated values missing from settings.json"
+
+# 9e. Env-backed settings: memory.mode editable in settings.json; notify.enabled locked by WH_NOTIFY=off.
+api "$base/api/settings/schema" | jq -e '.settings[] | select(.key == "notify.enabled") | (.source == "env" and .locked_by == "WH_NOTIFY" and .value == false)' >/dev/null || fail "notify.enabled didn't report env lock"
+api -X POST "$base/api/settings" -d '{"memory":{"mode":"digest"}}' >/dev/null
+api "$base/api/settings/schema" | jq -e '.settings[] | select(.key == "memory.mode") | (.value == "digest" and .source == "settings")' >/dev/null || fail "memory.mode didn't persist in settings.json"
+
+# 9f. Test-hub setup safety guard: GET /api/setup exposes disabled_reason, POST /api/setup/secret returns 409 without WH_TEST_KEYCHAIN_DIR.
+setup_json=$(api "$base/api/setup")
+jq -e '.test_hub == true and (.secrets.linear.disabled_reason | type == "string") and (.secrets.anthropic.disabled_reason | type == "string")' <<<"$setup_json" >/dev/null || fail "GET /api/setup missing test_hub disabled_reason: $setup_json"
+c_sec=$(curl -sS -o "$t/sec409.json" -w '%{http_code}' -H 'x-wheelhouse: 1' -H 'content-type: application/json' \
+  -X POST "$base/api/setup/secret" -d '{"name":"linear","value":"lin_api_test_123"}')
+[ "$c_sec" = 409 ] || fail "test hub secret write wasn't refused with 409: $c_sec $(cat "$t/sec409.json")"
+ok "Phase 3 round trips passed (EffortRule, repo add/remove, Lua editor CAS, migrate, env locks, test-hub setup 409)"
+
+# --- 10. Phase 5: UI preferences & saved views live sync ----------------------
+step "Phase 5: ui.* preferences, saved views, live SSE sync, and profile reset"
+views0=$(api "$base/api/views")
+jq -e '.desktop.density == "default" and (.phone.tabs == ["inbox","active","reviews","builds"]) and ((.views | map(.id)) == ["waiting-on-me","building","reviewing","stalled","by-repo"])' <<<"$views0" >/dev/null || fail "GET /api/views defaults mismatch: $views0"
+
+sleep 0.25
+prev=$(ev_count)
+api -X POST "$base/api/settings" -d '{
+  "ui": {
+    "desktop": { "density": "compact", "inspector_open": false, "docket_tabs": ["intent", "activity", "calls", "decisions", "verify", "artifacts"] },
+    "phone": { "tabs": ["inbox", "agents", "reviews"], "density": "comfortable" },
+    "views": [
+      {
+        "id": "my-api",
+        "name": "API work",
+        "builtin": false,
+        "filters": { "repo": "acme/api", "status": ["todo", "in_progress"], "needs_me": false, "stalled": false },
+        "group_by": "repo",
+        "order_by": "priority",
+        "layout": "list"
+      }
+    ]
+  }
+}' >/dev/null
+wait_event "$prev" '(.changed | index("ui.desktop.density")) and (.changed | index("ui.phone.tabs")) and (.changed | index("ui.views"))' 1500 >/dev/null || fail "ui.* save didn't send settings SSE event within 1.5s"
+
+views1=$(api "$base/api/views")
+jq -e '.desktop.density == "compact" and .desktop.inspector_open == false and .desktop.docket_tabs[0] == "intent" and (.phone.tabs == ["inbox","agents","reviews"]) and .phone.density == "comfortable" and ((.views | length) == 6) and (.views[5].id == "my-api" and .views[5].builtin == false and .views[5].filters.repo == "acme/api")' <<<"$views1" >/dev/null || fail "GET /api/views didn't reflect Phase 5 save: $views1"
+
+# Guard rails: <2 phone tabs refused (400), whole-section {"ui":null} refused (400).
+c_tabs=$(curl -sS -o "$t/tabs400.json" -w '%{http_code}' -H 'x-wheelhouse: 1' -H 'content-type: application/json' \
+  -X POST "$base/api/settings" -d '{"ui":{"phone":{"tabs":["inbox"]}}}')
+[ "$c_tabs" = 400 ] || fail "1-tab ui.phone.tabs wasn't refused with 400: $c_tabs $(cat "$t/tabs400.json")"
+c_uinull=$(curl -sS -o "$t/uinull400.json" -w '%{http_code}' -H 'x-wheelhouse: 1' -H 'content-type: application/json' \
+  -X POST "$base/api/settings" -d '{"ui":null}')
+[ "$c_uinull" = 400 ] || fail "whole-section ui:null wasn't refused with 400: $c_uinull $(cat "$t/uinull400.json")"
+
+# Resetting desktop and phone profiles restores defaults and emits SSE.
+sleep 0.25
+prev=$(ev_count)
+api -X POST "$base/api/settings" -d '{"ui":{"desktop":null,"phone":null}}' >/dev/null
+wait_event "$prev" '(.changed | index("ui.desktop")) and (.changed | index("ui.phone"))' 1500 >/dev/null || fail "ui profile reset didn't send settings SSE event within 1.5s"
+views2=$(api "$base/api/views")
+jq -e '.desktop.density == "default" and .desktop.inspector_open == true and (.phone.tabs == ["inbox","active","reviews","builds"]) and ((.views | length) == 6)' <<<"$views2" >/dev/null || fail "GET /api/views didn't restore profile defaults: $views2"
+ok "Phase 5 ui.* preferences, saved views, SSE live sync (<1.5s), and profile reset passed"
+
+# --- 11. Hub lock-hold budget -------------------------------------------------
 step "hub lock-hold budget"
 if grep -q "held the hub's lock" "$t/hub.log"; then
   fail "hub lock hold >= 250 ms detected: $(grep "held the hub's lock" "$t/hub.log")"

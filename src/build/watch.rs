@@ -169,7 +169,7 @@ pub fn status(shared: &Shared) -> Value {
             v
         })
         .collect();
-    let cfg = core.build.config.as_ref().map(|(c, _, _)| c.clone());
+    let cfg = core.build.config.as_ref().map(|(c, _, _, _)| c.clone());
     json!({
         "paused": super::paused(&core),
         "doing": core.build.doing,

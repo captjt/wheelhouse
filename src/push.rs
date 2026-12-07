@@ -53,12 +53,9 @@ pub fn subscribe(shared: &Shared, sub: &Value, agent: Option<&str>) -> Result<()
     shared.lock().store.push_subscribe(endpoint, p256dh, auth, agent)
 }
 
-/// Push what needs you to every subscribed device (none with
-/// `WH_NOTIFY=off`, as for Mac notifications).
+/// Push what needs you to every subscribed device (paused live when
+/// `WH_NOTIFY=off` or `notify.enabled` is false).
 pub async fn run(shared: Shared) {
-    if std::env::var("WH_NOTIFY").is_ok_and(|v| v == "off" || v == "0") {
-        return;
-    }
     let mut rx = shared.lock().events.subscribe();
     loop {
         let ev = match rx.recv().await {
@@ -66,6 +63,9 @@ pub async fn run(shared: Shared) {
             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
             Err(_) => return,
         };
+        if !crate::notify::enabled() {
+            continue;
+        }
         let kind = ev["type"].as_str().unwrap_or_default();
         if kind != "needs" && kind != "review" && kind != "build" && kind != "turn" && !(kind == "message" && ev["to"] == "me") {
             continue;

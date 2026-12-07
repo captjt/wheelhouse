@@ -86,7 +86,12 @@ use `wh recall` and `wh remember` from their panes.
 
 ### How much a session gets
 
-`WH_MEMORY_MODE` picks what a session gets when it starts:
+Change how Memory works in **Settings → Memory** (in either app) or with
+`wh settings`: session mode, auto hand-outs, budgets, meaning floor, picker
+timeout, embedding model, and Anthropic API key. Environment variables
+(`WH_MEMORY_MODE`, `WH_MEMORY_AUTO`, and the rest under
+[Configuration](/reference/configuration/#memory)) override `settings.json` and
+lock the matching control with a **Set by WH_…** badge.
 
 | Mode | At session start |
 | --- | --- |
@@ -95,10 +100,9 @@ use `wh recall` and `wh remember` from their panes.
 | `digest` | The memories that fit the docket's title and intent best, whole, within 6,000 characters. |
 | `off` | Nothing, ever: no hand-outs and no work in the hub. |
 
-`WH_MEMORY_AUTO=0` stops the memories handed with each prompt. Set either in
-the hub's environment, for every session, or in an agent's own, for its
-sessions. The hub's `off` wins over a session's. The budgets and the other
-settings are under [Configuration](/reference/configuration/#memory).
+You can also set `WH_MEMORY_MODE` or `WH_MEMORY_AUTO=0` in an agent's own
+environment before starting it for a single session. The hub's `off` wins over
+any session's.
 
 ## How a memory is found
 
@@ -120,7 +124,7 @@ seconds. The same model call writes each memory's other words, so keywords find
 a memory from words it doesn't use.
 
 Neither model is set up for you, and nothing is downloaded or spent until you
-set it up:
+set it up in **Settings → Memory** or from a terminal:
 
 ```sh
 wh memory model     # fetch the embedding model (about 135 MB), each file checked against its pinned hash

@@ -17,11 +17,13 @@ pub struct Setting {
     pub default: Option<&'static str>,
     pub label: &'static str,
     pub help: &'static str,
-    /// `"Review"`, `"Build"`, `"Agents"`, `"Costs"`, or `"Guides"`.
+    /// `"Review"`, `"Build"`, `"Agents"`, `"Memory"`, `"Notifications"`, `"Costs"`, `"Guides"`, `"Lua"`, `"Setup"`, `"Hub"`, or `"Display"`.
     pub section: &'static str,
     pub access: Access,
     /// Takes effect only after the hub restarts.
     pub restart: bool,
+    /// Environment variable that overrides (and locks) this setting, when set.
+    pub env: Option<&'static str>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,6 +34,14 @@ pub enum Store {
     Meta(&'static str),
     /// A Markdown guide or brief family under the config folder.
     Doc,
+    /// A read-only or hidden environment variable.
+    #[allow(dead_code)]
+    Env(&'static str),
+    /// A write-only secret kept in Keychain or an environment variable.
+    #[allow(dead_code)]
+    Secret(&'static str),
+    /// A Lua config file (`review.lua` or `build.lua`).
+    Lua(&'static str),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,36 +70,51 @@ pub enum Kind {
         min: i64,
         max: i64,
     },
+    /// Floating-point number bounded in thousandths (e.g. 0..=1000 for 0.0..=1.0).
+    #[allow(dead_code)]
+    Float {
+        min_milli: i64,
+        max_milli: i64,
+    },
     Choice(&'static [&'static str]),
     Text {
         multiline: bool,
     },
     List(&'static Kind),
     Agent,
+    /// Per-agent command configuration (`program`, `args`, `extra_args`).
+    AgentCfg,
     Path {
         dir: bool,
     },
-    #[allow(dead_code)]
     Duration {
         min_s: u64,
         max_s: u64,
     },
     PostRule,
+    EffortRule,
     Gates,
     Checks,
     Prices,
     Doc,
+    Secret,
+    LuaFile,
+    SavedViews,
 }
 
 static KIND_AGENT: Kind = Kind::Agent;
 static KIND_TEXT_LINE: Kind = Kind::Text { multiline: false };
+static KIND_DIR: Kind = Kind::Path { dir: true };
 
 const RUNTIMES: &[&str] = &["herdr", "rex"];
 const UPDATE_MODES: &[&str] = &["merge", "rebase"];
 const PLAN_MODES: &[&str] = &["full", "summary", "off"];
 const POST_OVERRIDES: &[&str] = &["config", "ask", "auto"];
+const ON_PUSH_MODES: &[&str] = &["by_size", "checker", "reviewers"];
+const MEMORY_MODES: &[&str] = &["recall", "index", "digest", "off"];
+const MEMORY_LLMS: &[&str] = &["auto", "api", "claude", "off"];
 
-/// Every setting Wheelhouse knows about in phase 2.
+/// Every setting Wheelhouse knows about.
 pub const REGISTRY: &[Setting] = &[
     // ---- Top-level ----
     Setting {
@@ -102,6 +127,7 @@ pub const REGISTRY: &[Setting] = &[
         section: "Agents",
         access: Access::Edit,
         restart: false,
+        env: Some("WH_RUNTIME"),
     },
     Setting {
         key: "prices",
@@ -109,10 +135,11 @@ pub const REGISTRY: &[Setting] = &[
         kind: Kind::Prices,
         default: None,
         label: "Model prices",
-        help: "Overrides or adds token prices in dollars per million tokens for Recap.",
+        help: "Custom token prices in dollars per million tokens for Recap.",
         section: "Costs",
         access: Access::Edit,
         restart: false,
+        env: None,
     },
     // ---- Build ----
     Setting {
@@ -125,6 +152,7 @@ pub const REGISTRY: &[Setting] = &[
         section: "Build",
         access: Access::Edit,
         restart: false,
+        env: None,
     },
     Setting {
         key: "build.gates",
@@ -136,6 +164,7 @@ pub const REGISTRY: &[Setting] = &[
         section: "Build",
         access: Access::Edit,
         restart: false,
+        env: None,
     },
     Setting {
         key: "build.builder",
@@ -147,6 +176,7 @@ pub const REGISTRY: &[Setting] = &[
         section: "Agents",
         access: Access::Edit,
         restart: false,
+        env: None,
     },
     Setting {
         key: "build.checker",
@@ -158,6 +188,7 @@ pub const REGISTRY: &[Setting] = &[
         section: "Agents",
         access: Access::Edit,
         restart: false,
+        env: None,
     },
     Setting {
         key: "build.prereview.reviewers",
@@ -169,6 +200,7 @@ pub const REGISTRY: &[Setting] = &[
         section: "Agents",
         access: Access::Edit,
         restart: false,
+        env: None,
     },
     Setting {
         key: "build.prereview.loops",
@@ -180,6 +212,7 @@ pub const REGISTRY: &[Setting] = &[
         section: "Build",
         access: Access::Edit,
         restart: false,
+        env: None,
     },
     Setting {
         key: "build.fix_loops",
@@ -191,6 +224,19 @@ pub const REGISTRY: &[Setting] = &[
         section: "Build",
         access: Access::Edit,
         restart: false,
+        env: None,
+    },
+    Setting {
+        key: "build.max_decisions",
+        store: Store::Settings,
+        kind: Kind::Int { min: 1, max: 20 },
+        default: Some("3"),
+        label: "Open plan decisions",
+        help: "Maximum open decisions a Build plan may ask you at once.",
+        section: "Build",
+        access: Access::Edit,
+        restart: false,
+        env: None,
     },
     Setting {
         key: "build.max_tasks",
@@ -202,6 +248,19 @@ pub const REGISTRY: &[Setting] = &[
         section: "Build",
         access: Access::Edit,
         restart: false,
+        env: None,
+    },
+    Setting {
+        key: "build.poll_seconds",
+        store: Store::Settings,
+        kind: Kind::Duration { min_s: 30, max_s: 3600 },
+        default: Some("180"),
+        label: "Build poll interval",
+        help: "How often Build polls GitHub and Linear for labeled or cycle issues, in seconds.",
+        section: "Build",
+        access: Access::Edit,
+        restart: false,
+        env: Some("WH_BUILD_POLL_SECONDS"),
     },
     Setting {
         key: "build.update",
@@ -213,6 +272,31 @@ pub const REGISTRY: &[Setting] = &[
         section: "Build",
         access: Access::Edit,
         restart: false,
+        env: None,
+    },
+    Setting {
+        key: "build.branch_prefix",
+        store: Store::Settings,
+        kind: Kind::Text { multiline: false },
+        default: Some("\"wh/\""),
+        label: "Branch prefix",
+        help: "Prefix added to branches Build creates.",
+        section: "Build",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "build.wall.mcp",
+        store: Store::Settings,
+        kind: Kind::Bool,
+        default: Some("false"),
+        label: "Allow MCP servers in Build",
+        help: "Lets configured MCP servers run inside Build builder and checker panes.",
+        section: "Build",
+        access: Access::ReadOnly,
+        restart: false,
+        env: None,
     },
     Setting {
         key: "build.pr.draft",
@@ -224,6 +308,7 @@ pub const REGISTRY: &[Setting] = &[
         section: "Build",
         access: Access::Edit,
         restart: false,
+        env: None,
     },
     Setting {
         key: "build.pr.reviewers",
@@ -235,6 +320,103 @@ pub const REGISTRY: &[Setting] = &[
         section: "Build",
         access: Access::Edit,
         restart: false,
+        env: None,
+    },
+    Setting {
+        key: "build.effort.build",
+        store: Store::Settings,
+        kind: Kind::EffortRule,
+        default: None,
+        label: "Builder effort",
+        help: "Effort level or PR-size rule used by the builder.",
+        section: "Agents",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "build.effort.check",
+        store: Store::Settings,
+        kind: Kind::EffortRule,
+        default: None,
+        label: "Build checker effort",
+        help: "Effort level or PR-size rule used by the Build checker.",
+        section: "Agents",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "build.agents.*",
+        store: Store::Settings,
+        kind: Kind::AgentCfg,
+        default: None,
+        label: "Build agent command",
+        help: "Custom program, args, or extra args for a Build agent.",
+        section: "Agents",
+        access: Access::ReadOnly,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "build.path",
+        store: Store::Settings,
+        kind: Kind::List(&KIND_DIR),
+        default: None,
+        label: "Build PATH folders",
+        help: "Folders placed first on Build agents' PATH (defaults to Review's PATH).",
+        section: "Build",
+        access: Access::ReadOnly,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "build.caches",
+        store: Store::Settings,
+        kind: Kind::List(&KIND_DIR),
+        default: None,
+        label: "Build cache folders",
+        help: "Writable cache folders for Build agents (defaults to Review's caches).",
+        section: "Build",
+        access: Access::ReadOnly,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "build.guides.plan",
+        store: Store::Settings,
+        kind: Kind::Path { dir: false },
+        default: None,
+        label: "Build plan guide",
+        help: "Path or inline text appended to the Build plan brief.",
+        section: "Guides",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "build.guides.build",
+        store: Store::Settings,
+        kind: Kind::Path { dir: false },
+        default: None,
+        label: "Build implementation guide",
+        help: "Path or inline text appended to the Build implementation brief.",
+        section: "Guides",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "build.guides.check",
+        store: Store::Settings,
+        kind: Kind::Path { dir: false },
+        default: None,
+        label: "Build check guide",
+        help: "Path or inline text appended to the Build checker brief.",
+        section: "Guides",
+        access: Access::Edit,
+        restart: false,
+        env: None,
     },
     Setting {
         key: "build.guides.plan_format",
@@ -246,6 +428,7 @@ pub const REGISTRY: &[Setting] = &[
         section: "Guides",
         access: Access::Edit,
         restart: false,
+        env: None,
     },
     Setting {
         key: "build.guides.pr_style",
@@ -257,6 +440,7 @@ pub const REGISTRY: &[Setting] = &[
         section: "Guides",
         access: Access::Edit,
         restart: false,
+        env: None,
     },
     Setting {
         key: "build.sources.github.label",
@@ -268,6 +452,7 @@ pub const REGISTRY: &[Setting] = &[
         section: "Build",
         access: Access::Edit,
         restart: false,
+        env: None,
     },
     Setting {
         key: "build.sources.linear.teams.*",
@@ -279,6 +464,7 @@ pub const REGISTRY: &[Setting] = &[
         section: "Build",
         access: Access::Edit,
         restart: false,
+        env: None,
     },
     Setting {
         key: "build.sources.linear.label",
@@ -290,6 +476,7 @@ pub const REGISTRY: &[Setting] = &[
         section: "Build",
         access: Access::Edit,
         restart: false,
+        env: None,
     },
     Setting {
         key: "build.sources.linear.cycle",
@@ -301,6 +488,7 @@ pub const REGISTRY: &[Setting] = &[
         section: "Build",
         access: Access::Edit,
         restart: false,
+        env: None,
     },
     Setting {
         key: "build.sources.linear.skip_label",
@@ -312,6 +500,7 @@ pub const REGISTRY: &[Setting] = &[
         section: "Build",
         access: Access::Edit,
         restart: false,
+        env: None,
     },
     Setting {
         key: "build.repos.*.checkout",
@@ -323,6 +512,7 @@ pub const REGISTRY: &[Setting] = &[
         section: "Build",
         access: Access::Edit,
         restart: false,
+        env: None,
     },
     Setting {
         key: "build.repos.*.notes",
@@ -334,6 +524,7 @@ pub const REGISTRY: &[Setting] = &[
         section: "Build",
         access: Access::Edit,
         restart: false,
+        env: None,
     },
     Setting {
         key: "build.repos.*.base",
@@ -345,6 +536,7 @@ pub const REGISTRY: &[Setting] = &[
         section: "Build",
         access: Access::Edit,
         restart: false,
+        env: None,
     },
     Setting {
         key: "build.repos.*.plan",
@@ -356,6 +548,7 @@ pub const REGISTRY: &[Setting] = &[
         section: "Build",
         access: Access::Edit,
         restart: false,
+        env: None,
     },
     Setting {
         key: "build.repos.*.checks",
@@ -367,6 +560,7 @@ pub const REGISTRY: &[Setting] = &[
         section: "Build",
         access: Access::Edit,
         restart: false,
+        env: None,
     },
     // ---- Review ----
     Setting {
@@ -379,6 +573,7 @@ pub const REGISTRY: &[Setting] = &[
         section: "Review",
         access: Access::Edit,
         restart: false,
+        env: None,
     },
     Setting {
         key: "review.paused",
@@ -390,6 +585,7 @@ pub const REGISTRY: &[Setting] = &[
         section: "Review",
         access: Access::Edit,
         restart: false,
+        env: None,
     },
     Setting {
         key: "review.post_override",
@@ -401,6 +597,7 @@ pub const REGISTRY: &[Setting] = &[
         section: "Review",
         access: Access::Edit,
         restart: false,
+        env: None,
     },
     Setting {
         key: "review.reviewers",
@@ -412,6 +609,7 @@ pub const REGISTRY: &[Setting] = &[
         section: "Agents",
         access: Access::Edit,
         restart: false,
+        env: None,
     },
     Setting {
         key: "review.checker",
@@ -423,6 +621,7 @@ pub const REGISTRY: &[Setting] = &[
         section: "Agents",
         access: Access::Edit,
         restart: false,
+        env: None,
     },
     Setting {
         key: "review.max_rounds",
@@ -434,6 +633,31 @@ pub const REGISTRY: &[Setting] = &[
         section: "Review",
         access: Access::Edit,
         restart: false,
+        env: None,
+    },
+    Setting {
+        key: "review.poll_seconds",
+        store: Store::Settings,
+        kind: Kind::Duration { min_s: 30, max_s: 3600 },
+        default: Some("180"),
+        label: "Review poll interval",
+        help: "How often Review checks GitHub for pull requests requesting you, in seconds.",
+        section: "Review",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "review.settle_seconds",
+        store: Store::Settings,
+        kind: Kind::Duration { min_s: 0, max_s: 3600 },
+        default: Some("120"),
+        label: "Mid-round push settle time",
+        help: "How long a mid-round push waits for the branch head to hold still, in seconds.",
+        section: "Review",
+        access: Access::Edit,
+        restart: false,
+        env: Some("WH_REVIEW_SETTLE"),
     },
     Setting {
         key: "review.post",
@@ -445,6 +669,91 @@ pub const REGISTRY: &[Setting] = &[
         section: "Review",
         access: Access::Edit,
         restart: false,
+        env: None,
+    },
+    Setting {
+        key: "review.on_push",
+        store: Store::Settings,
+        kind: Kind::Choice(ON_PUSH_MODES),
+        default: Some("\"by_size\""),
+        label: "Mid-round push policy",
+        help: "Who follows a push mid-round: by size (<40 lines to checker), checker, or reviewers.",
+        section: "Review",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "review.effort.review",
+        store: Store::Settings,
+        kind: Kind::EffortRule,
+        default: None,
+        label: "Reviewer effort",
+        help: "Effort level or PR-size rule used by blind reviewers.",
+        section: "Agents",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "review.effort.check",
+        store: Store::Settings,
+        kind: Kind::EffortRule,
+        default: None,
+        label: "Review checker effort",
+        help: "Effort level or PR-size rule used by the Review checker.",
+        section: "Agents",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "review.agents.*",
+        store: Store::Settings,
+        kind: Kind::AgentCfg,
+        default: None,
+        label: "Review agent command",
+        help: "Custom program, args, or extra args for a Review agent.",
+        section: "Agents",
+        access: Access::ReadOnly,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "review.path",
+        store: Store::Settings,
+        kind: Kind::List(&KIND_DIR),
+        default: Some("[]"),
+        label: "Agent PATH folders",
+        help: "Folders placed first on Review (and default Build) agents' PATH.",
+        section: "Review",
+        access: Access::ReadOnly,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "review.caches",
+        store: Store::Settings,
+        kind: Kind::List(&KIND_DIR),
+        default: None,
+        label: "Agent cache folders",
+        help: "Replaces the 12 built-in writable package cache folders for Review agents.",
+        section: "Review",
+        access: Access::ReadOnly,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "review.extra_caches",
+        store: Store::Settings,
+        kind: Kind::List(&KIND_DIR),
+        default: Some("[]"),
+        label: "Extra cache folders",
+        help: "Additional writable cache folders appended to the built-in package caches.",
+        section: "Review",
+        access: Access::ReadOnly,
+        restart: false,
+        env: None,
     },
     Setting {
         key: "review.guides.review",
@@ -456,6 +765,7 @@ pub const REGISTRY: &[Setting] = &[
         section: "Guides",
         access: Access::Edit,
         restart: false,
+        env: None,
     },
     Setting {
         key: "review.guides.style",
@@ -467,6 +777,7 @@ pub const REGISTRY: &[Setting] = &[
         section: "Guides",
         access: Access::Edit,
         restart: false,
+        env: None,
     },
     Setting {
         key: "review.guides.merge_risk",
@@ -478,6 +789,7 @@ pub const REGISTRY: &[Setting] = &[
         section: "Guides",
         access: Access::Edit,
         restart: false,
+        env: None,
     },
     Setting {
         key: "review.guides.check",
@@ -489,6 +801,7 @@ pub const REGISTRY: &[Setting] = &[
         section: "Guides",
         access: Access::Edit,
         restart: false,
+        env: None,
     },
     Setting {
         key: "review.repos.*.checkout",
@@ -500,6 +813,7 @@ pub const REGISTRY: &[Setting] = &[
         section: "Review",
         access: Access::Edit,
         restart: false,
+        env: None,
     },
     Setting {
         key: "review.repos.*.notes",
@@ -511,6 +825,7 @@ pub const REGISTRY: &[Setting] = &[
         section: "Review",
         access: Access::Edit,
         restart: false,
+        env: None,
     },
     Setting {
         key: "review.repos.*.post",
@@ -522,6 +837,43 @@ pub const REGISTRY: &[Setting] = &[
         section: "Review",
         access: Access::Edit,
         restart: false,
+        env: None,
+    },
+    Setting {
+        key: "review.repos.*.on_push",
+        store: Store::Settings,
+        kind: Kind::Choice(ON_PUSH_MODES),
+        default: None,
+        label: "Repo mid-round push policy",
+        help: "Per-repo policy for who follows a mid-round push.",
+        section: "Review",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "review.repos.*.effort.review",
+        store: Store::Settings,
+        kind: Kind::EffortRule,
+        default: None,
+        label: "Repo reviewer effort",
+        help: "Per-repo effort level or PR-size rule for blind reviewers.",
+        section: "Review",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "review.repos.*.effort.check",
+        store: Store::Settings,
+        kind: Kind::EffortRule,
+        default: None,
+        label: "Repo checker effort",
+        help: "Per-repo effort level or PR-size rule for the Review checker.",
+        section: "Review",
+        access: Access::Edit,
+        restart: false,
+        env: None,
     },
     Setting {
         key: "review.repos.*.guides.review",
@@ -533,6 +885,7 @@ pub const REGISTRY: &[Setting] = &[
         section: "Guides",
         access: Access::Edit,
         restart: false,
+        env: None,
     },
     Setting {
         key: "review.repos.*.guides.style",
@@ -544,6 +897,7 @@ pub const REGISTRY: &[Setting] = &[
         section: "Guides",
         access: Access::Edit,
         restart: false,
+        env: None,
     },
     Setting {
         key: "review.repos.*.guides.merge_risk",
@@ -555,6 +909,7 @@ pub const REGISTRY: &[Setting] = &[
         section: "Guides",
         access: Access::Edit,
         restart: false,
+        env: None,
     },
     Setting {
         key: "review.repos.*.guides.check",
@@ -566,6 +921,7 @@ pub const REGISTRY: &[Setting] = &[
         section: "Guides",
         access: Access::Edit,
         restart: false,
+        env: None,
     },
     // ---- Doc families ----
     Setting {
@@ -578,6 +934,7 @@ pub const REGISTRY: &[Setting] = &[
         section: "Guides",
         access: Access::Edit,
         restart: false,
+        env: None,
     },
     Setting {
         key: "docs.briefs.build",
@@ -589,6 +946,7 @@ pub const REGISTRY: &[Setting] = &[
         section: "Guides",
         access: Access::Edit,
         restart: false,
+        env: None,
     },
     Setting {
         key: "docs.briefs.review",
@@ -600,6 +958,1009 @@ pub const REGISTRY: &[Setting] = &[
         section: "Guides",
         access: Access::Edit,
         restart: false,
+        env: None,
+    },
+    // ---- Lua files ----
+    Setting {
+        key: "lua.review",
+        store: Store::Lua("review.lua"),
+        kind: Kind::LuaFile,
+        default: None,
+        label: "review.lua",
+        help: "Custom Lua config for Review functions and outward settings (read-only over the API).",
+        section: "Lua",
+        access: Access::ReadOnly,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "lua.build",
+        store: Store::Lua("build.lua"),
+        kind: Kind::LuaFile,
+        default: None,
+        label: "build.lua",
+        help: "Custom Lua config for Build functions and outward settings (read-only over the API).",
+        section: "Lua",
+        access: Access::ReadOnly,
+        restart: false,
+        env: None,
+    },
+    // ---- Memory (decision 5) ----
+    Setting {
+        key: "memory.mode",
+        store: Store::Settings,
+        kind: Kind::Choice(MEMORY_MODES),
+        default: Some("\"recall\""),
+        label: "Memory hand-out mode",
+        help: "How memories reach new sessions: recall (pointer), index, digest, or off.",
+        section: "Memory",
+        access: Access::Edit,
+        restart: false,
+        env: Some("WH_MEMORY_MODE"),
+    },
+    Setting {
+        key: "memory.auto",
+        store: Store::Settings,
+        kind: Kind::Bool,
+        default: Some("true"),
+        label: "Auto-hand memories on prompts",
+        help: "Hands matching memories automatically when you submit a prompt.",
+        section: "Memory",
+        access: Access::Edit,
+        restart: false,
+        env: Some("WH_MEMORY_AUTO"),
+    },
+    Setting {
+        key: "memory.auto_budget",
+        store: Store::Settings,
+        kind: Kind::Int { min: 500, max: 9500 },
+        default: Some("2000"),
+        label: "Prompt memory budget",
+        help: "Maximum characters handed to a single prompt automatically.",
+        section: "Memory",
+        access: Access::Edit,
+        restart: false,
+        env: Some("WH_MEMORY_AUTO_BUDGET"),
+    },
+    Setting {
+        key: "memory.index_budget",
+        store: Store::Settings,
+        kind: Kind::Int { min: 500, max: 9500 },
+        default: Some("6000"),
+        label: "Session index budget",
+        help: "Maximum characters handed at session start in index mode.",
+        section: "Memory",
+        access: Access::Edit,
+        restart: false,
+        env: Some("WH_MEMORY_INDEX_BUDGET"),
+    },
+    Setting {
+        key: "memory.digest_budget",
+        store: Store::Settings,
+        kind: Kind::Int { min: 500, max: 9500 },
+        default: Some("6000"),
+        label: "Session digest budget",
+        help: "Maximum characters handed at session start in digest mode.",
+        section: "Memory",
+        access: Access::Edit,
+        restart: false,
+        env: Some("WH_MEMORY_DIGEST_BUDGET"),
+    },
+    Setting {
+        key: "memory.llm",
+        store: Store::Settings,
+        kind: Kind::Choice(MEMORY_LLMS),
+        default: Some("\"auto\""),
+        label: "Memory picker model",
+        help: "Model used to pick memories and write alternate terms: auto, api, claude, or off.",
+        section: "Memory",
+        access: Access::Edit,
+        restart: false,
+        env: Some("WH_MEMORY_LLM"),
+    },
+    Setting {
+        key: "memory.embed",
+        store: Store::Settings,
+        kind: Kind::Bool,
+        default: Some("true"),
+        label: "Local embeddings",
+        help: "Use the local bge-small-en-v1.5 model to rank memories by meaning.",
+        section: "Memory",
+        access: Access::Edit,
+        restart: false,
+        env: Some("WH_MEMORY_EMBED"),
+    },
+    Setting {
+        key: "memory.floor",
+        store: Store::Settings,
+        kind: Kind::Float { min_milli: 0, max_milli: 1000 },
+        default: Some("0.635"),
+        label: "Embedding similarity floor",
+        help: "Minimum cosine similarity (0 to 1) before a memory matches a prompt.",
+        section: "Memory",
+        access: Access::Edit,
+        restart: false,
+        env: Some("WH_MEMORY_FLOOR"),
+    },
+    Setting {
+        key: "memory.pick_ms",
+        store: Store::Settings,
+        kind: Kind::Int { min: 300, max: 3500 },
+        default: Some("2500"),
+        label: "Picker timeout (ms)",
+        help: "Maximum time the memory picker model gets before falling back to the shortlist.",
+        section: "Memory",
+        access: Access::Edit,
+        restart: false,
+        env: Some("WH_MEMORY_PICK_MS"),
+    },
+    Setting {
+        key: "memory.anthropic_key",
+        store: Store::Secret("wheelhouse-anthropic"),
+        kind: Kind::Secret,
+        default: None,
+        label: "Anthropic API key",
+        help: "Kept in your login Keychain for memory picking; never shown again.",
+        section: "Memory",
+        access: Access::Edit,
+        restart: false,
+        env: Some("WH_ANTHROPIC_KEY"),
+    },
+    // ---- Notifications & Integrations (decision 5) ----
+    Setting {
+        key: "notify.enabled",
+        store: Store::Settings,
+        kind: Kind::Bool,
+        default: Some("true"),
+        label: "Notifications and phone push",
+        help: "Mac notifications and phone web push.",
+        section: "Notifications",
+        access: Access::Edit,
+        restart: false,
+        env: Some("WH_NOTIFY"),
+    },
+    Setting {
+        key: "linear.enabled",
+        store: Store::Settings,
+        kind: Kind::Bool,
+        default: Some("true"),
+        label: "Linear integration",
+        help: "Follow linked Linear issues and pick up labeled or cycle issues for Build.",
+        section: "Setup",
+        access: Access::Edit,
+        restart: false,
+        env: Some("WH_LINEAR_OFF"),
+    },
+    Setting {
+        key: "linear.api_key",
+        store: Store::Secret("wheelhouse-linear"),
+        kind: Kind::Secret,
+        default: None,
+        label: "Linear personal API key",
+        help: "Kept in your login Keychain; never shown again.",
+        section: "Setup",
+        access: Access::Edit,
+        restart: false,
+        env: Some("WH_LINEAR_KEY"),
+    },
+    // ---- Display & Saved Views (D-454 Phase 5) ----
+    Setting {
+        key: "ui.desktop.density",
+        store: Store::Settings,
+        kind: Kind::Choice(crate::views::DENSITIES),
+        default: Some("\"default\""),
+        label: "Desktop density",
+        help: "Row height and spacing for Web desktop and Mac.",
+        section: "Display",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "ui.desktop.font_size",
+        store: Store::Settings,
+        kind: Kind::Choice(crate::views::FONT_SIZES),
+        default: Some("\"default\""),
+        label: "Desktop font size",
+        help: "Base text scale for Web desktop and Mac.",
+        section: "Display",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "ui.desktop.landing",
+        store: Store::Settings,
+        kind: Kind::Choice(crate::views::LANDINGS),
+        default: Some("\"inbox\""),
+        label: "Desktop landing view",
+        help: "Default view on launch for Web desktop and Mac.",
+        section: "Display",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "ui.desktop.list_layout",
+        store: Store::Settings,
+        kind: Kind::Choice(crate::views::LIST_LAYOUTS),
+        default: Some("\"list\""),
+        label: "Desktop list layout",
+        help: "Default layout for docket lists (list or board).",
+        section: "Display",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "ui.desktop.group_by",
+        store: Store::Settings,
+        kind: Kind::Choice(crate::views::GROUP_BYS),
+        default: Some("\"attention\""),
+        label: "Desktop grouping",
+        help: "Default grouping for docket lists on Web desktop and Mac.",
+        section: "Display",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "ui.desktop.order_by",
+        store: Store::Settings,
+        kind: Kind::Choice(crate::views::ORDER_BYS),
+        default: Some("\"updated\""),
+        label: "Desktop ordering",
+        help: "Default ordering within docket groups on Web desktop and Mac.",
+        section: "Display",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "ui.desktop.row_fields",
+        store: Store::Settings,
+        kind: Kind::List(&KIND_TEXT_LINE),
+        default: Some("[\"id\",\"status\",\"session\",\"agent\",\"turns\",\"age\",\"note\"]"),
+        label: "Desktop row fields",
+        help: "Visible fields in desktop docket rows (id, status, session, agent, turns, age, repo, path, note).",
+        section: "Display",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "ui.desktop.sidebar_order",
+        store: Store::Settings,
+        kind: Kind::List(&KIND_TEXT_LINE),
+        default: Some("[\"inbox\",\"reviews\",\"builds\",\"active\",\"all\",\"done\",\"agents\",\"team\",\"memory\",\"recap\"]"),
+        label: "Sidebar order",
+        help: "Order of primary navigation items in the desktop sidebar.",
+        section: "Display",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "ui.desktop.sidebar_hidden",
+        store: Store::Settings,
+        kind: Kind::List(&KIND_TEXT_LINE),
+        default: Some("[]"),
+        label: "Hidden sidebar items",
+        help: "Primary navigation item IDs hidden from the desktop sidebar.",
+        section: "Display",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "ui.desktop.pinned_views",
+        store: Store::Settings,
+        kind: Kind::List(&KIND_TEXT_LINE),
+        default: Some("[\"waiting-on-me\",\"building\",\"reviewing\",\"stalled\",\"by-repo\"]"),
+        label: "Pinned views",
+        help: "Saved view IDs pinned in the desktop sidebar.",
+        section: "Display",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "ui.desktop.pinned_sessions",
+        store: Store::Settings,
+        kind: Kind::List(&KIND_TEXT_LINE),
+        default: Some("[]"),
+        label: "Pinned sessions",
+        help: "Session names pinned to the top of Sessions in the sidebar.",
+        section: "Display",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "ui.desktop.hidden_sessions",
+        store: Store::Settings,
+        kind: Kind::List(&KIND_TEXT_LINE),
+        default: Some("[]"),
+        label: "Hidden sessions",
+        help: "Session names hidden from Sessions in the sidebar.",
+        section: "Display",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "ui.desktop.docket_tabs",
+        store: Store::Settings,
+        kind: Kind::List(&KIND_TEXT_LINE),
+        default: Some("[\"activity\",\"intent\",\"calls\",\"decisions\",\"verify\",\"artifacts\"]"),
+        label: "Docket tab order",
+        help: "Order of tabs on the Docket view.",
+        section: "Display",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "ui.desktop.docket_hidden_tabs",
+        store: Store::Settings,
+        kind: Kind::List(&KIND_TEXT_LINE),
+        default: Some("[]"),
+        label: "Hidden docket tabs",
+        help: "Docket tab IDs hidden from the Docket tab bar.",
+        section: "Display",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "ui.desktop.inspector_open",
+        store: Store::Settings,
+        kind: Kind::Bool,
+        default: Some("true"),
+        label: "Docket inspector open",
+        help: "Whether the desktop and Mac docket inspector panel is open.",
+        section: "Display",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "ui.phone.density",
+        store: Store::Settings,
+        kind: Kind::Choice(crate::views::DENSITIES),
+        default: Some("\"default\""),
+        label: "Phone density",
+        help: "Row spacing on phone while keeping interactive touch targets at least 44pt.",
+        section: "Display",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "ui.phone.font_size",
+        store: Store::Settings,
+        kind: Kind::Choice(crate::views::FONT_SIZES),
+        default: Some("\"default\""),
+        label: "Phone font size",
+        help: "Base text scale on phone.",
+        section: "Display",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "ui.phone.landing",
+        store: Store::Settings,
+        kind: Kind::Choice(crate::views::LANDINGS),
+        default: Some("\"inbox\""),
+        label: "Phone landing view",
+        help: "Default view on launch on phone.",
+        section: "Display",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "ui.phone.group_by",
+        store: Store::Settings,
+        kind: Kind::Choice(crate::views::GROUP_BYS),
+        default: Some("\"attention\""),
+        label: "Phone grouping",
+        help: "Default grouping for docket lists on phone.",
+        section: "Display",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "ui.phone.order_by",
+        store: Store::Settings,
+        kind: Kind::Choice(crate::views::ORDER_BYS),
+        default: Some("\"updated\""),
+        label: "Phone ordering",
+        help: "Default ordering within docket groups on phone.",
+        section: "Display",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "ui.phone.row_fields",
+        store: Store::Settings,
+        kind: Kind::List(&KIND_TEXT_LINE),
+        default: Some("[\"id\",\"status\",\"session\",\"agent\",\"age\",\"note\"]"),
+        label: "Phone row fields",
+        help: "Visible fields in phone docket rows.",
+        section: "Display",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "ui.phone.tabs",
+        store: Store::Settings,
+        kind: Kind::List(&KIND_TEXT_LINE),
+        default: Some("[\"inbox\",\"active\",\"reviews\",\"builds\"]"),
+        label: "Phone primary tabs",
+        help: "2 to 4 primary phone tabs (inbox, active, reviews, builds, agents, memory, recap); More is always last.",
+        section: "Display",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "ui.views",
+        store: Store::Settings,
+        kind: Kind::SavedViews,
+        default: Some("[]"),
+        label: "Saved views",
+        help: "Custom filtered docket views synced across desktop, Mac, and phone.",
+        section: "Display",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    // ---- Hub read-only environment settings (decision 5) ----
+    Setting {
+        key: "hub.http",
+        store: Store::Env("WH_HTTP"),
+        kind: Kind::Text { multiline: false },
+        default: Some("\"127.0.0.1:7500\""),
+        label: "Local HTTP address",
+        help: "Loopback listen address for the web app and API.",
+        section: "Hub",
+        access: Access::ReadOnly,
+        restart: true,
+        env: Some("WH_HTTP"),
+    },
+    Setting {
+        key: "hub.tailnet",
+        store: Store::Env("WH_TAILNET"),
+        kind: Kind::Text { multiline: false },
+        default: Some("\"127.0.0.1:7501\""),
+        label: "Tailnet backend address",
+        help: "Loopback listener behind tailscale serve (or \"off\").",
+        section: "Hub",
+        access: Access::ReadOnly,
+        restart: true,
+        env: Some("WH_TAILNET"),
+    },
+    Setting {
+        key: "hub.socket",
+        store: Store::Env("WH_SOCKET"),
+        kind: Kind::Path { dir: false },
+        default: Some("\"~/.local/state/wheelhouse/hub.sock\""),
+        label: "Unix socket",
+        help: "Local socket used by the wh CLI.",
+        section: "Hub",
+        access: Access::ReadOnly,
+        restart: true,
+        env: Some("WH_SOCKET"),
+    },
+    Setting {
+        key: "hub.state",
+        store: Store::Env("WH_STATE"),
+        kind: Kind::Path { dir: true },
+        default: Some("\"~/.local/state/wheelhouse\""),
+        label: "State folder",
+        help: "Database, logs, transcripts, and local embedding models.",
+        section: "Hub",
+        access: Access::ReadOnly,
+        restart: true,
+        env: Some("WH_STATE"),
+    },
+    Setting {
+        key: "hub.config",
+        store: Store::Env("WH_CONFIG"),
+        kind: Kind::Path { dir: true },
+        default: Some("\"~/.config/wheelhouse\""),
+        label: "Config folder",
+        help: "settings.json, Lua files, guides, briefs, and .history.",
+        section: "Hub",
+        access: Access::ReadOnly,
+        restart: true,
+        env: Some("WH_CONFIG"),
+    },
+    Setting {
+        key: "hub.settings",
+        store: Store::Env("WH_SETTINGS"),
+        kind: Kind::Path { dir: false },
+        default: Some("\"~/.config/wheelhouse/settings.json\""),
+        label: "Settings file",
+        help: "Path to settings.json.",
+        section: "Hub",
+        access: Access::ReadOnly,
+        restart: true,
+        env: Some("WH_SETTINGS"),
+    },
+    Setting {
+        key: "hub.review_config",
+        store: Store::Env("WH_REVIEW_CONFIG"),
+        kind: Kind::Path { dir: false },
+        default: Some("\"~/.config/wheelhouse/review.lua\""),
+        label: "Review Lua file",
+        help: "Path to review.lua.",
+        section: "Hub",
+        access: Access::ReadOnly,
+        restart: true,
+        env: Some("WH_REVIEW_CONFIG"),
+    },
+    Setting {
+        key: "hub.build_config",
+        store: Store::Env("WH_BUILD_CONFIG"),
+        kind: Kind::Path { dir: false },
+        default: Some("\"~/.config/wheelhouse/build.lua\""),
+        label: "Build Lua file",
+        help: "Path to build.lua.",
+        section: "Hub",
+        access: Access::ReadOnly,
+        restart: true,
+        env: Some("WH_BUILD_CONFIG"),
+    },
+    Setting {
+        key: "hub.review_data",
+        store: Store::Env("WH_REVIEW_DATA"),
+        kind: Kind::Path { dir: true },
+        default: None,
+        label: "Review data folder",
+        help: "Override folder for Review worktrees and round drafts.",
+        section: "Hub",
+        access: Access::ReadOnly,
+        restart: true,
+        env: Some("WH_REVIEW_DATA"),
+    },
+    Setting {
+        key: "hub.build_data",
+        store: Store::Env("WH_BUILD_DATA"),
+        kind: Kind::Path { dir: true },
+        default: None,
+        label: "Build data folder",
+        help: "Override folder for Build worktrees and check logs.",
+        section: "Hub",
+        access: Access::ReadOnly,
+        restart: true,
+        env: Some("WH_BUILD_DATA"),
+    },
+    Setting {
+        key: "hub.review_session",
+        store: Store::Env("WH_REVIEW_SESSION"),
+        kind: Kind::Text { multiline: false },
+        default: Some("\"review\""),
+        label: "Review session name",
+        help: "Session/space name where Review opens panes.",
+        section: "Hub",
+        access: Access::ReadOnly,
+        restart: true,
+        env: Some("WH_REVIEW_SESSION"),
+    },
+    Setting {
+        key: "hub.build_session",
+        store: Store::Env("WH_BUILD_SESSION"),
+        kind: Kind::Text { multiline: false },
+        default: Some("\"build\""),
+        label: "Build session name",
+        help: "Session/space name where Build opens panes.",
+        section: "Hub",
+        access: Access::ReadOnly,
+        restart: true,
+        env: Some("WH_BUILD_SESSION"),
+    },
+    Setting {
+        key: "hub.owner",
+        store: Store::Env("WH_OWNER"),
+        kind: Kind::Text { multiline: false },
+        default: None,
+        label: "Tailnet owner login",
+        help: "Overrides the Tailscale login allowed over the tailnet.",
+        section: "Hub",
+        access: Access::ReadOnly,
+        restart: true,
+        env: Some("WH_OWNER"),
+    },
+    Setting {
+        key: "hub.workspace_http",
+        store: Store::Env("WH_WORKSPACE_HTTP"),
+        kind: Kind::Text { multiline: false },
+        default: None,
+        label: "Team workspace address",
+        help: "Listen address when running a shared team workspace hub.",
+        section: "Hub",
+        access: Access::ReadOnly,
+        restart: true,
+        env: Some("WH_WORKSPACE_HTTP"),
+    },
+    Setting {
+        key: "hub.rex",
+        store: Store::Env("WH_REX"),
+        kind: Kind::Path { dir: false },
+        default: Some("\"rex\""),
+        label: "Rex binary",
+        help: "Program path used for the Rex runtime.",
+        section: "Hub",
+        access: Access::ReadOnly,
+        restart: true,
+        env: Some("WH_REX"),
+    },
+    Setting {
+        key: "hub.hc",
+        store: Store::Env("WH_HC"),
+        kind: Kind::Path { dir: false },
+        default: Some("\"hc\""),
+        label: "Herdr CLI binary",
+        help: "Program path used for herdr-core (hc).",
+        section: "Hub",
+        access: Access::ReadOnly,
+        restart: true,
+        env: Some("WH_HC"),
+    },
+    Setting {
+        key: "hub.herdr_app",
+        store: Store::Env("WH_HERDR_APP"),
+        kind: Kind::Path { dir: false },
+        default: Some("\"herdr\""),
+        label: "Herdr app binary",
+        help: "Program path used to focus and name Herdr app tabs.",
+        section: "Hub",
+        access: Access::ReadOnly,
+        restart: true,
+        env: Some("WH_HERDR_APP"),
+    },
+    Setting {
+        key: "hub.gh",
+        store: Store::Env("WH_GH"),
+        kind: Kind::Path { dir: false },
+        default: Some("\"gh\""),
+        label: "GitHub CLI binary",
+        help: "Program path used for GitHub API calls.",
+        section: "Hub",
+        access: Access::ReadOnly,
+        restart: true,
+        env: Some("WH_GH"),
+    },
+    Setting {
+        key: "hub.claude",
+        store: Store::Env("WH_CLAUDE"),
+        kind: Kind::Path { dir: false },
+        default: Some("\"claude\""),
+        label: "Claude Code binary",
+        help: "Program path used for local Claude Code calls.",
+        section: "Hub",
+        access: Access::ReadOnly,
+        restart: true,
+        env: Some("WH_CLAUDE"),
+    },
+    Setting {
+        key: "hub.luajit",
+        store: Store::Env("WH_LUAJIT"),
+        kind: Kind::Path { dir: false },
+        default: Some("\"luajit\""),
+        label: "LuaJIT binary",
+        help: "Program path used to evaluate review.lua and build.lua.",
+        section: "Hub",
+        access: Access::ReadOnly,
+        restart: true,
+        env: Some("WH_LUAJIT"),
+    },
+    Setting {
+        key: "hub.tailscale",
+        store: Store::Env("WH_TAILSCALE"),
+        kind: Kind::Path { dir: false },
+        default: Some("\"tailscale\""),
+        label: "Tailscale binary",
+        help: "Program path used for tailscale status and serve.",
+        section: "Hub",
+        access: Access::ReadOnly,
+        restart: true,
+        env: Some("WH_TAILSCALE"),
+    },
+    Setting {
+        key: "hub.web_dir",
+        store: Store::Env("WH_WEB_DIR"),
+        kind: Kind::Path { dir: true },
+        default: None,
+        label: "Web bundle folder",
+        help: "Directory served for the web UI instead of the embedded bundle.",
+        section: "Hub",
+        access: Access::ReadOnly,
+        restart: true,
+        env: Some("WH_WEB_DIR"),
+    },
+    // ---- Hidden test / internal environment knobs (omitted from schema & docs) ----
+    Setting {
+        key: "internal.agent_path",
+        store: Store::Env("WH_AGENT_PATH"),
+        kind: Kind::Text { multiline: false },
+        default: None,
+        label: "Agent PATH",
+        help: "Internal agent PATH.",
+        section: "Hub",
+        access: Access::Hidden,
+        restart: true,
+        env: Some("WH_AGENT_PATH"),
+    },
+    Setting {
+        key: "internal.agy_cwd",
+        store: Store::Env("WH_AGY_CWD"),
+        kind: Kind::Text { multiline: false },
+        default: None,
+        label: "Agy CWD",
+        help: "Internal Antigravity cwd override.",
+        section: "Hub",
+        access: Access::Hidden,
+        restart: true,
+        env: Some("WH_AGY_CWD"),
+    },
+    Setting {
+        key: "internal.anthropic_endpoint",
+        store: Store::Env("WH_ANTHROPIC_ENDPOINT"),
+        kind: Kind::Text { multiline: false },
+        default: None,
+        label: "Anthropic endpoint",
+        help: "Test endpoint override.",
+        section: "Hub",
+        access: Access::Hidden,
+        restart: true,
+        env: Some("WH_ANTHROPIC_ENDPOINT"),
+    },
+    Setting {
+        key: "internal.branch",
+        store: Store::Env("WH_BRANCH"),
+        kind: Kind::Text { multiline: false },
+        default: None,
+        label: "Branch",
+        help: "Hook context.",
+        section: "Hub",
+        access: Access::Hidden,
+        restart: false,
+        env: Some("WH_BRANCH"),
+    },
+    Setting {
+        key: "internal.check",
+        store: Store::Env("WH_CHECK"),
+        kind: Kind::Text { multiline: false },
+        default: None,
+        label: "Check",
+        help: "Internal check env.",
+        section: "Hub",
+        access: Access::Hidden,
+        restart: false,
+        env: Some("WH_CHECK"),
+    },
+    Setting {
+        key: "internal.commit",
+        store: Store::Env("WH_COMMIT"),
+        kind: Kind::Text { multiline: false },
+        default: None,
+        label: "Commit",
+        help: "Internal commit env.",
+        section: "Hub",
+        access: Access::Hidden,
+        restart: false,
+        env: Some("WH_COMMIT"),
+    },
+    Setting {
+        key: "internal.complete",
+        store: Store::Env("WH_COMPLETE"),
+        kind: Kind::Text { multiline: false },
+        default: None,
+        label: "Complete",
+        help: "Shell completion hook.",
+        section: "Hub",
+        access: Access::Hidden,
+        restart: false,
+        env: Some("WH_COMPLETE"),
+    },
+    Setting {
+        key: "internal.flavor",
+        store: Store::Env("WH_FLAVOR"),
+        kind: Kind::Text { multiline: false },
+        default: None,
+        label: "Flavor",
+        help: "Build flavor marker.",
+        section: "Hub",
+        access: Access::Hidden,
+        restart: true,
+        env: Some("WH_FLAVOR"),
+    },
+    Setting {
+        key: "internal.git_base",
+        store: Store::Env("WH_GIT_BASE"),
+        kind: Kind::Text { multiline: false },
+        default: None,
+        label: "Git base",
+        help: "Internal git base.",
+        section: "Hub",
+        access: Access::Hidden,
+        restart: false,
+        env: Some("WH_GIT_BASE"),
+    },
+    Setting {
+        key: "internal.label",
+        store: Store::Env("WH_LABEL"),
+        kind: Kind::Text { multiline: false },
+        default: None,
+        label: "Label",
+        help: "Internal pane label.",
+        section: "Hub",
+        access: Access::Hidden,
+        restart: false,
+        env: Some("WH_LABEL"),
+    },
+    Setting {
+        key: "internal.linear_endpoint",
+        store: Store::Env("WH_LINEAR_ENDPOINT"),
+        kind: Kind::Text { multiline: false },
+        default: None,
+        label: "Linear endpoint",
+        help: "Test endpoint override.",
+        section: "Hub",
+        access: Access::Hidden,
+        restart: true,
+        env: Some("WH_LINEAR_ENDPOINT"),
+    },
+    Setting {
+        key: "internal.linear_fast",
+        store: Store::Env("WH_LINEAR_FAST"),
+        kind: Kind::Text { multiline: false },
+        default: None,
+        label: "Linear fast poll",
+        help: "Test fast poll interval.",
+        section: "Hub",
+        access: Access::Hidden,
+        restart: true,
+        env: Some("WH_LINEAR_FAST"),
+    },
+    Setting {
+        key: "internal.listener",
+        store: Store::Env("WH_LISTENER"),
+        kind: Kind::Text { multiline: false },
+        default: None,
+        label: "Listener",
+        help: "Test call listener override.",
+        section: "Hub",
+        access: Access::Hidden,
+        restart: true,
+        env: Some("WH_LISTENER"),
+    },
+    Setting {
+        key: "internal.memory_model_url",
+        store: Store::Env("WH_MEMORY_MODEL_URL"),
+        kind: Kind::Text { multiline: false },
+        default: None,
+        label: "Memory model URL",
+        help: "Test override for embedding model download URL.",
+        section: "Hub",
+        access: Access::Hidden,
+        restart: false,
+        env: Some("WH_MEMORY_MODEL_URL"),
+    },
+    Setting {
+        key: "internal.path",
+        store: Store::Env("WH_PATH"),
+        kind: Kind::Text { multiline: false },
+        default: None,
+        label: "Internal PATH",
+        help: "Internal PATH.",
+        section: "Hub",
+        access: Access::Hidden,
+        restart: false,
+        env: Some("WH_PATH"),
+    },
+    Setting {
+        key: "internal.pi_deny",
+        store: Store::Env("WH_PI_DENY"),
+        kind: Kind::Text { multiline: false },
+        default: None,
+        label: "Pi deny",
+        help: "Internal Pi extension wall.",
+        section: "Hub",
+        access: Access::Hidden,
+        restart: false,
+        env: Some("WH_PI_DENY"),
+    },
+    Setting {
+        key: "internal.review_cache",
+        store: Store::Env("WH_REVIEW_CACHE"),
+        kind: Kind::Text { multiline: false },
+        default: None,
+        label: "Review cache",
+        help: "Test review cache override.",
+        section: "Hub",
+        access: Access::Hidden,
+        restart: true,
+        env: Some("WH_REVIEW_CACHE"),
+    },
+    Setting {
+        key: "internal.review_cooldown",
+        store: Store::Env("WH_REVIEW_COOLDOWN"),
+        kind: Kind::Text { multiline: false },
+        default: None,
+        label: "Review cooldown",
+        help: "Test review cooldown override.",
+        section: "Hub",
+        access: Access::Hidden,
+        restart: true,
+        env: Some("WH_REVIEW_COOLDOWN"),
+    },
+    Setting {
+        key: "internal.socket_fake_claude",
+        store: Store::Env("WH_SOCKET_FAKE_CLAUDE"),
+        kind: Kind::Text { multiline: false },
+        default: None,
+        label: "Fake claude socket",
+        help: "Test fake claude override.",
+        section: "Hub",
+        access: Access::Hidden,
+        restart: true,
+        env: Some("WH_SOCKET_FAKE_CLAUDE"),
+    },
+    Setting {
+        key: "internal.tab",
+        store: Store::Env("WH_TAB"),
+        kind: Kind::Text { multiline: false },
+        default: None,
+        label: "Tab",
+        help: "Internal tab env.",
+        section: "Hub",
+        access: Access::Hidden,
+        restart: false,
+        env: Some("WH_TAB"),
+    },
+    Setting {
+        key: "internal.test_cloud_key",
+        store: Store::Env("WH_TEST_CLOUD_KEY"),
+        kind: Kind::Text { multiline: false },
+        default: None,
+        label: "Test cloud key",
+        help: "Test-only key override.",
+        section: "Hub",
+        access: Access::Hidden,
+        restart: true,
+        env: Some("WH_TEST_CLOUD_KEY"),
+    },
+    Setting {
+        key: "internal.test_keychain_dir",
+        store: Store::Env("WH_TEST_KEYCHAIN_DIR"),
+        kind: Kind::Text { multiline: false },
+        default: None,
+        label: "Test keychain dir",
+        help: "Test-only secret dir (requires non-default WH_STATE).",
+        section: "Hub",
+        access: Access::Hidden,
+        restart: true,
+        env: Some("WH_TEST_KEYCHAIN_DIR"),
+    },
+    Setting {
+        key: "internal.world",
+        store: Store::Env("WH_WORLD"),
+        kind: Kind::Text { multiline: false },
+        default: None,
+        label: "Test world",
+        help: "Made-up world fixture marker.",
+        section: "Hub",
+        access: Access::Hidden,
+        restart: true,
+        env: Some("WH_WORLD"),
     },
 ];
 
@@ -660,6 +2021,18 @@ impl Setting {
     pub fn expand(&self, arg: &str) -> String {
         self.key.replacen('*', arg, 1)
     }
+
+    /// Reason a read-only outward setting can't be written over the API, if any.
+    pub fn readonly_reason(&self) -> Option<&'static str> {
+        if self.access != Access::ReadOnly {
+            return None;
+        }
+        match self.key {
+            "build.wall.mcp" | "build.agents.*" | "build.path" | "build.caches" | "lua.build" => Some("Reaches outside the wall: edit build.lua yourself"),
+            "review.agents.*" | "review.path" | "review.caches" | "review.extra_caches" | "lua.review" => Some("Reaches outside the wall: edit review.lua yourself"),
+            _ => None,
+        }
+    }
 }
 
 impl Kind {
@@ -667,17 +2040,23 @@ impl Kind {
         match self {
             Kind::Bool => json!({ "kind": "bool" }),
             Kind::Int { min, max } => json!({ "kind": "int", "min": min, "max": max }),
+            Kind::Float { min_milli, max_milli } => json!({ "kind": "float", "min": *min_milli as f64 / 1000.0, "max": *max_milli as f64 / 1000.0 }),
             Kind::Choice(opts) => json!({ "kind": "choice", "options": opts }),
             Kind::Text { multiline } => json!({ "kind": "text", "multiline": multiline }),
             Kind::List(inner) => json!({ "kind": "list", "item": inner.type_json() }),
             Kind::Agent => json!({ "kind": "agent", "options": crate::review::config::AGENTS }),
+            Kind::AgentCfg => json!({ "kind": "agent_cfg", "options": crate::review::config::AGENTS }),
             Kind::Path { dir } => json!({ "kind": "path", "dir": dir }),
             Kind::Duration { min_s, max_s } => json!({ "kind": "duration", "min_s": min_s, "max_s": max_s }),
             Kind::PostRule => json!({ "kind": "post_rule" }),
+            Kind::EffortRule => json!({ "kind": "effort_rule", "levels": crate::review::config::LEVELS }),
             Kind::Gates => json!({ "kind": "gates", "keys": GATES.iter().map(|(k, ..)| *k).collect::<Vec<_>>() }),
             Kind::Checks => json!({ "kind": "checks" }),
             Kind::Prices => json!({ "kind": "prices" }),
             Kind::Doc => json!({ "kind": "doc" }),
+            Kind::Secret => json!({ "kind": "secret" }),
+            Kind::LuaFile => json!({ "kind": "lua_file" }),
+            Kind::SavedViews => json!({ "kind": "saved_views" }),
         }
     }
 
@@ -698,6 +2077,16 @@ impl Kind {
                     return Err(err(format!("{key} is {min} to {max}, not {n}")));
                 }
             }
+            Kind::Float { min_milli, max_milli } => {
+                let min = *min_milli as f64 / 1000.0;
+                let max = *max_milli as f64 / 1000.0;
+                let Some(n) = v.as_f64() else {
+                    return Err(err(format!("{key} is a number ({min} to {max}), not {v}")));
+                };
+                if !n.is_finite() || n < min || n > max {
+                    return Err(err(format!("{key} is {min} to {max}, not {n}")));
+                }
+            }
             Kind::Choice(opts) => {
                 // `build.repos.*.plan` accepts `false` as `"off"` (existing Lua/UI shape).
                 if v == &Value::Bool(false) && opts.contains(&"off") && key.ends_with(".plan") {
@@ -715,6 +2104,9 @@ impl Kind {
                 if !multiline && s.contains(['\n', '\r']) {
                     return Err(err(format!("{key} must be a single line")));
                 }
+                if key == "build.branch_prefix" && !is_safe_branch_prefix(s) {
+                    return Err(err(format!("{key} must be a valid git branch prefix (no leading '-', spaces, '..', or ref metacharacters)")));
+                }
             }
             Kind::List(inner) => {
                 let Some(arr) = v.as_array() else {
@@ -726,9 +2118,13 @@ impl Kind {
                 for item in arr {
                     inner.validate(key, item)?;
                 }
+                validate_ui_list(key, arr)?;
             }
             Kind::Agent => {
                 validate_agent(key, v)?;
+            }
+            Kind::AgentCfg => {
+                validate_agent_cfg(key, v)?;
             }
             Kind::Path { dir: _ } => {
                 // Review guide slots accept `false` to disable a bundled or global guide.
@@ -751,7 +2147,16 @@ impl Kind {
                 }
             }
             Kind::PostRule => {
+                if v.as_object().is_some_and(|o| o.contains_key("$fn")) {
+                    return Err(err(format!("{key} can't store a Lua function in settings.json; pick a rule or edit review.lua")));
+                }
                 crate::review::posting::parse(v, key).map_err(|e| err(format!("{e:#}")))?;
+            }
+            Kind::EffortRule => {
+                if v.as_object().is_some_and(|o| o.contains_key("$fn")) {
+                    return Err(err(format!("{key} can't store a Lua function in settings.json; pick a level or rule, or edit review.lua")));
+                }
+                crate::review::posting::parse_effort(v, key).map_err(|e| err(format!("{e:#}")))?;
             }
             Kind::Gates => {
                 let Some(o) = v.as_object() else {
@@ -827,6 +2232,15 @@ impl Kind {
             Kind::Doc => {
                 return Err(err(format!("{key} is edited through /api/settings/doc")));
             }
+            Kind::Secret => {
+                return Err(err(format!("{key} is set through /api/setup/secret")));
+            }
+            Kind::LuaFile => {
+                return Err(err(format!("{key}: Reaches outside the wall: edit review.lua or build.lua yourself")));
+            }
+            Kind::SavedViews => {
+                crate::views::validate_saved_views(key, v)?;
+            }
         }
         Ok(())
     }
@@ -834,6 +2248,90 @@ impl Kind {
 
 fn is_review_guide_slot(key: &str) -> bool {
     key.starts_with("review.guides.") || (key.starts_with("review.repos.") && key.contains(".guides."))
+}
+
+fn validate_ui_list(key: &str, arr: &[Value]) -> Result<(), SettingsError> {
+    let err = |msg: String| SettingsError::Bad { error: msg, key: Some(key.to_string()) };
+    let check_allowed = |allowed: &[&str]| -> Result<(), SettingsError> {
+        for item in arr {
+            let ok = item.as_str().is_some_and(|s| allowed.contains(&s));
+            if !ok {
+                return Err(err(format!("{key} entries must be one of {}, not {item}", allowed.join(", "))));
+            }
+        }
+        Ok(())
+    };
+    match key {
+        "ui.desktop.row_fields" | "ui.phone.row_fields" => check_allowed(crate::views::ROW_FIELDS)?,
+        "ui.desktop.sidebar_order" | "ui.desktop.sidebar_hidden" => check_allowed(crate::views::SIDEBAR_VIEWS)?,
+        "ui.desktop.docket_tabs" | "ui.desktop.docket_hidden_tabs" => check_allowed(crate::views::DOCKET_TABS)?,
+        "ui.phone.tabs" => {
+            if !(2..=4).contains(&arr.len()) {
+                return Err(err(format!("{key} must have 2 to 4 tabs, not {}", arr.len())));
+            }
+            check_allowed(crate::views::PHONE_TABS)?;
+            let mut seen = std::collections::BTreeSet::new();
+            for item in arr {
+                let s = item.as_str().unwrap_or_default();
+                if !seen.insert(s) {
+                    return Err(err(format!("{key} must not contain duplicate tab {s:?}")));
+                }
+            }
+        }
+        "ui.desktop.pinned_views" | "ui.desktop.pinned_sessions" | "ui.desktop.hidden_sessions" => {
+            const MAX_ITEMS: usize = 100;
+            const MAX_LEN: usize = 120;
+            if arr.len() > MAX_ITEMS {
+                return Err(err(format!("{key} can have at most {MAX_ITEMS} entries, not {}", arr.len())));
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            for item in arr {
+                let Some(s) = item.as_str() else {
+                    return Err(err(format!("{key} entries must be non-empty single-line strings")));
+                };
+                if s.trim().is_empty() || s.contains(['\n', '\r', '\0']) || s.chars().count() > MAX_LEN {
+                    return Err(err(format!("{key} entries must be non-empty single-line strings of at most {MAX_LEN} characters")));
+                }
+                if !seen.insert(s) {
+                    return Err(err(format!("{key} must not contain duplicate entry {s:?}")));
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn validate_agent_cfg(key: &str, v: &Value) -> Result<(), SettingsError> {
+    let err = |msg: String| SettingsError::Bad { error: msg, key: Some(key.to_string()) };
+    if let Some(agent_name) = key.rsplit('.').next()
+        && !crate::review::config::AGENTS.contains(&agent_name)
+    {
+        return Err(err(format!("{key}: agent must be one of {}", crate::review::config::AGENTS.join(", "))));
+    }
+    let Some(o) = v.as_object() else {
+        return Err(err(format!("{key} must be an object with optional program, args, and extra_args, not {v}")));
+    };
+    for (fk, fv) in o {
+        match fk.as_str() {
+            "program" if !fv.is_null() => {
+                if !fv.as_str().is_some_and(|s| !s.trim().is_empty() && !s.contains('\0')) {
+                    return Err(err(format!("{key}.program must be a non-empty command path, not {fv}")));
+                }
+            }
+            "args" | "extra_args" if !fv.is_null() => {
+                let Some(a) = fv.as_array() else {
+                    return Err(err(format!("{key}.{fk} must be a list of strings, not {fv}")));
+                };
+                if !a.iter().all(Value::is_string) {
+                    return Err(err(format!("{key}.{fk} entries must be strings")));
+                }
+            }
+            "program" | "args" | "extra_args" => {}
+            _ => return Err(err(format!("{key}.{fk}: agent settings allow program, args, and extra_args"))),
+        }
+    }
+    Ok(())
 }
 
 fn validate_agent(key: &str, v: &Value) -> Result<(), SettingsError> {
@@ -849,7 +2347,7 @@ fn validate_agent(key: &str, v: &Value) -> Result<(), SettingsError> {
             let allowed_fields: &[&str] = if key == "review.reviewers" { &["agent", "name", "extra_args", "effort", "guides"] } else { &["agent", "extra_args", "effort"] };
             for (fk, fv) in o {
                 if !allowed_fields.contains(&fk.as_str()) {
-                    return Err(err(format!("{key}.{fk} isn't allowed in Settings (stays in Lua)")));
+                    return Err(err(format!("{key}.{fk} isn't allowed over the API: Reaches outside the wall: edit review.lua yourself")));
                 }
                 match fk.as_str() {
                     "agent" if !fv.is_null() => {
@@ -875,12 +2373,33 @@ fn validate_agent(key: &str, v: &Value) -> Result<(), SettingsError> {
                         }
                     }
                     "effort" if !fv.is_null() => {
-                        if !fv.as_str().is_some_and(|s| !s.trim().is_empty()) {
-                            return Err(err(format!("{key}.effort must be a non-empty string, not {fv}")));
+                        if fv.as_object().is_some_and(|o| o.contains_key("$fn")) {
+                            return Err(err(format!("{key}.effort can't store a Lua function in settings.json; pick a level or rule, or edit review.lua")));
                         }
+                        crate::review::posting::parse_effort(fv, &format!("{key}.effort")).map_err(|e| err(format!("{e:#}")))?;
                     }
-                    "guides" if !fv.is_null() && !fv.is_object() => {
-                        return Err(err(format!("{key}.guides must be an object, not {fv}")));
+                    "guides" if !fv.is_null() => {
+                        let Some(go) = fv.as_object() else {
+                            return Err(err(format!("{key}.guides must be an object")));
+                        };
+                        const SLOTS: &[&str] = &["review", "style", "merge_risk", "check"];
+                        for (gk, gv) in go {
+                            if !SLOTS.contains(&gk.as_str()) {
+                                return Err(err(format!("{key}.guides.{gk} isn't a guide slot (use review, style, merge_risk, or check)")));
+                            }
+                            if gv.is_null() || gv == &Value::Bool(false) {
+                                continue;
+                            }
+                            if gv.as_object().is_some_and(|o| o.contains_key("$fn")) {
+                                return Err(err(format!("{key}.guides.{gk} can't store a Lua function in settings.json; edit review.lua yourself")));
+                            }
+                            match gv.as_str() {
+                                Some(s) if !s.trim().is_empty() && !s.contains('\0') => {}
+                                _ => {
+                                    return Err(err(format!("{key}.guides.{gk} must be a non-empty path, guide text, or false")));
+                                }
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -891,6 +2410,34 @@ fn validate_agent(key: &str, v: &Value) -> Result<(), SettingsError> {
         }
     }
     Ok(())
+}
+
+/// Whether `s` is safe as a git branch prefix (passes `git check-ref-format`
+/// when a safe slug is appended, and never starts with `-` so it can never be
+/// parsed as a git option in `git ls-remote`).
+fn is_safe_branch_prefix(s: &str) -> bool {
+    if s.is_empty() || s.len() > 64 {
+        return false;
+    }
+    if s.starts_with('-') || s.starts_with('/') || s.starts_with('.') {
+        return false;
+    }
+    if s.contains("..") || s.contains("//") || s.contains("@{") {
+        return false;
+    }
+    if s.bytes().any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\')) {
+        return false;
+    }
+    for seg in s.split('/') {
+        if seg.is_empty() {
+            // Trailing `/` (e.g. `"wh/"`) is allowed; leading or `//` already rejected above.
+            continue;
+        }
+        if seg.starts_with('.') || seg.ends_with('.') || seg.ends_with(".lock") {
+            return false;
+        }
+    }
+    true
 }
 
 /// Over the API, a role's `extra_args` may only pin a model:
@@ -935,7 +2482,19 @@ pub fn find_path(segs: &[String]) -> Option<(&'static Setting, Option<String>)> 
 /// is allowed).
 pub fn has_editable_prefix(segs: &[String]) -> bool {
     REGISTRY.iter().any(|s| {
-        if s.access != Access::Edit || s.store == Store::Doc {
+        if s.access != Access::Edit || !matches!(s.store, Store::Settings | Store::Meta(_)) {
+            return false;
+        }
+        let pat: Vec<&str> = s.key.split('.').collect();
+        pat.len() > segs.len() && pat.iter().zip(segs.iter()).all(|(p, a)| *p == "*" || *p == a.as_str())
+    })
+}
+
+/// Whether `segs` is a strict prefix of a read-only registry setting (such as
+/// `build.agents`, `review.agents`, `build.wall`, or `lua`).
+pub fn find_readonly_prefix(segs: &[String]) -> Option<&'static Setting> {
+    REGISTRY.iter().find(|s| {
+        if s.access != Access::ReadOnly {
             return false;
         }
         let pat: Vec<&str> = s.key.split('.').collect();
@@ -963,16 +2522,36 @@ pub fn validate_patch(patch: &serde_json::Map<String, Value>) -> Result<Validate
     Ok(out)
 }
 
+fn is_repo_node(at: &[String]) -> bool {
+    at.len() == 3 && matches!(at[0].as_str(), "build" | "review") && at[1] == "repos"
+}
+
 fn walk_patch(obj: &serde_json::Map<String, Value>, at: &mut Vec<String>, out: &mut ValidatedPatch) -> Result<(), SettingsError> {
     for (k, v) in obj {
         at.push(k.clone());
         let dotted = at.join(".");
         if let Some((setting, _cap)) = find_path(at) {
             if setting.access != Access::Edit {
-                return Err(SettingsError::Bad { error: format!("{dotted} can't be changed in Settings"), key: Some(dotted) });
+                let error = match setting.readonly_reason() {
+                    Some(reason) => format!("{dotted}: {reason}"),
+                    None => format!("{dotted} can't be changed in Settings"),
+                };
+                return Err(SettingsError::Bad { error, key: Some(dotted) });
             }
-            if setting.store == Store::Doc {
-                return Err(SettingsError::Bad { error: format!("{dotted} is edited through /api/settings/doc"), key: Some(dotted) });
+            match setting.store {
+                Store::Doc => {
+                    return Err(SettingsError::Bad { error: format!("{dotted} is edited through /api/settings/doc"), key: Some(dotted) });
+                }
+                Store::Secret(_) => {
+                    return Err(SettingsError::Bad { error: format!("{dotted} is set through /api/setup/secret"), key: Some(dotted) });
+                }
+                Store::Lua(_) => {
+                    return Err(SettingsError::Bad { error: format!("{dotted}: Reaches outside the wall: edit review.lua or build.lua yourself"), key: Some(dotted) });
+                }
+                Store::Env(_) => {
+                    return Err(SettingsError::Bad { error: format!("{dotted} is set by an environment variable"), key: Some(dotted) });
+                }
+                Store::Settings | Store::Meta(_) => {}
             }
             if !v.is_null() {
                 setting.kind.validate(&dotted, v)?;
@@ -986,7 +2565,7 @@ fn walk_patch(obj: &serde_json::Map<String, Value>, at: &mut Vec<String>, out: &
                     out.meta_updates.push((setting, v.clone()));
                     out.touched_keys.push(dotted);
                 }
-                Store::Doc => unreachable!(),
+                Store::Doc | Store::Secret(_) | Store::Lua(_) | Store::Env(_) => unreachable!(),
             }
         } else if has_editable_prefix(at) {
             match v {
@@ -994,9 +2573,20 @@ fn walk_patch(obj: &serde_json::Map<String, Value>, at: &mut Vec<String>, out: &
                     walk_patch(child, at, out)?;
                 }
                 Value::Null => {
-                    // Clearing an entire editable subtree (e.g. `build.prereview: null`,
+                    // Never allow clearing an entire top-level section (`build`,
+                    // `review`, `memory`, …) or a whole `repos` table in one shot.
+                    let is_repos_table = at.len() == 2 && matches!(at[0].as_str(), "build" | "review") && at[1] == "repos";
+                    if at.len() == 1 || is_repos_table {
+                        return Err(SettingsError::Bad { error: format!("{dotted} can't be cleared whole; change individual settings instead"), key: Some(dotted) });
+                    }
+                    // Clearing an individual editable subtree (e.g. `build.prereview: null`,
                     // `review.guides: null`, `build.repos["o/a"]: null`).
                     insert_path(&mut out.settings_patch, at, Value::Null);
+                    out.touched_keys.push(dotted);
+                }
+                Value::Bool(false) if is_repo_node(at) => {
+                    // Removing/hiding a repo defined in Lua (`review.repos["o/a"]: false`).
+                    insert_path(&mut out.settings_patch, at, Value::Bool(false));
                     out.touched_keys.push(dotted);
                 }
                 Value::Object(_) => {
@@ -1006,8 +2596,20 @@ fn walk_patch(obj: &serde_json::Map<String, Value>, at: &mut Vec<String>, out: &
                     return Err(SettingsError::Bad { error: format!("{dotted} must be an object, not {other}"), key: Some(dotted) });
                 }
             }
+        } else if let Some(ro) = find_readonly_prefix(at) {
+            if let Value::Object(child) = v
+                && !child.is_empty()
+            {
+                walk_patch(child, at, out)?;
+            } else {
+                let error = match ro.readonly_reason() {
+                    Some(reason) => format!("{dotted}: {reason}"),
+                    None => format!("{dotted} can't be changed in Settings"),
+                };
+                return Err(SettingsError::Bad { error, key: Some(dotted) });
+            }
         } else {
-            return Err(SettingsError::Bad { error: format!("Settings doesn't change {dotted}: that stays in the Lua config"), key: Some(dotted) });
+            return Err(SettingsError::Bad { error: format!("unknown setting {dotted}"), key: Some(dotted) });
         }
         at.pop();
     }
@@ -1208,7 +2810,26 @@ mod tests {
         assert!(Kind::Agent.validate("build.builder", &json!("claude")).is_ok());
         assert!(Kind::Agent.validate("build.builder", &json!({ "agent": "codex", "effort": "high" })).is_ok());
         expect_bad(Kind::Agent, "build.builder", json!("gpt"), "one of");
-        expect_bad(Kind::Agent, "build.builder", json!({ "program": "/bin/sh" }), "stays in Lua");
+        expect_bad(Kind::Agent, "build.builder", json!({ "program": "/bin/sh" }), "Reaches outside the wall");
+
+        // AgentCfg
+        assert!(Kind::AgentCfg.validate("review.agents.codex", &json!({ "program": "/usr/local/bin/codex", "extra_args": ["-m", "gpt-5.6"] })).is_ok());
+        expect_bad(Kind::AgentCfg, "review.agents.bogus", json!({}), "one of");
+        expect_bad(Kind::AgentCfg, "review.agents.codex", json!({ "unknown": 1 }), "program, args, and extra_args");
+
+        // Float
+        let fl = Kind::Float { min_milli: 0, max_milli: 1000 };
+        assert!(fl.validate("memory.floor", &json!(0.635)).is_ok());
+        expect_bad(fl, "memory.floor", json!(1.5), "0 to 1");
+
+        // EffortRule
+        assert!(Kind::EffortRule.validate("review.effort.review", &json!("high")).is_ok());
+        assert!(Kind::EffortRule.validate("review.effort.review", &json!({ "by_size": [{ "max_lines": 200, "level": "medium" }], "default": "high" })).is_ok());
+        expect_bad(Kind::EffortRule, "review.effort.review", json!("huge"), "one of");
+
+        // Secret & LuaFile
+        expect_bad(Kind::Secret, "linear.api_key", json!("sk-123"), "/api/setup/secret");
+        expect_bad(Kind::LuaFile, "lua.review", json!("return {}"), "Reaches outside the wall");
 
         // Path
         assert!(Kind::Path { dir: true }.validate("build.repos.acme/api.checkout", &json!("~/code/api")).is_ok());
@@ -1248,6 +2869,34 @@ mod tests {
 
         // Doc
         expect_bad(Kind::Doc, "docs.guides", json!("hi"), "/api/settings/doc");
+    }
+
+    #[test]
+    fn outward_settings_are_readonly_and_refused_without_echoing_value() {
+        let sentinel = "/evil/SENTINEL_VALUE_NO_ECHO";
+        let cases = [
+            (json!({ "build": { "agents": { "claude": { "program": sentinel } } } }), "build.agents.claude"),
+            (json!({ "review": { "agents": { "codex": { "args": [sentinel] } } } }), "review.agents.codex"),
+            (json!({ "build": { "path": [sentinel] } }), "build.path"),
+            (json!({ "review": { "path": [sentinel] } }), "review.path"),
+            (json!({ "build": { "caches": [sentinel] } }), "build.caches"),
+            (json!({ "review": { "caches": [sentinel] } }), "review.caches"),
+            (json!({ "review": { "extra_caches": [sentinel] } }), "review.extra_caches"),
+            (json!({ "build": { "wall": { "mcp": true } } }), "build.wall.mcp"),
+            (json!({ "lua": { "review": sentinel } }), "lua.review"),
+            (json!({ "lua": { "build": sentinel } }), "lua.build"),
+        ];
+        for (patch, want_key) in cases {
+            let err = validate_patch(patch.as_object().unwrap()).expect_err(&format!("must refuse {want_key}"));
+            match err {
+                SettingsError::Bad { error, key } => {
+                    assert_eq!(key.as_deref(), Some(want_key), "wrong key for {patch}: {error}");
+                    assert!(error.contains("Reaches outside the wall"), "missing reason for {want_key}: {error}");
+                    assert!(!error.contains(sentinel), "must never echo refused value: {error}");
+                }
+                other => panic!("expected Bad for {want_key}, got {other:?}"),
+            }
+        }
     }
 
     #[test]
@@ -1298,6 +2947,90 @@ mod tests {
                 }
                 other => panic!("expected Bad for {patch}, got {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn refuses_null_on_whole_sections_and_repos_reviewer_guide_fn_and_unsafe_branch_prefix() {
+        // S2: whole-section and repos-table null clears are refused.
+        for (patch, want_key) in [
+            (json!({ "build": null }), "build"),
+            (json!({ "review": null }), "review"),
+            (json!({ "memory": null }), "memory"),
+            (json!({ "ui": null }), "ui"),
+            (json!({ "build": { "repos": null } }), "build.repos"),
+            (json!({ "review": { "repos": null } }), "review.repos"),
+        ] {
+            let err = validate_patch(patch.as_object().unwrap()).expect_err(&format!("must refuse {want_key}: null"));
+            assert!(matches!(err, SettingsError::Bad { ref key, .. } if key.as_deref() == Some(want_key)), "{err:?}");
+        }
+        // Individual repo null/false and sub-object clears remain allowed.
+        assert!(validate_patch(json!({ "review": { "repos": { "acme/api": null } } }).as_object().unwrap()).is_ok());
+        assert!(validate_patch(json!({ "review": { "repos": { "acme/api": false } } }).as_object().unwrap()).is_ok());
+
+        // S3: review.reviewers[].guides validates slots and rejects $fn without echoing.
+        assert!(validate_patch(json!({ "review": { "reviewers": [{ "agent": "claude", "guides": { "review": "~/g.md", "style": false } }] } }).as_object().unwrap()).is_ok());
+        let fn_patch = json!({ "review": { "reviewers": [{ "agent": "claude", "guides": { "review": { "$fn": "os.execute('touch /tmp/pwn')" } } }] } });
+        let err = validate_patch(fn_patch.as_object().unwrap()).unwrap_err();
+        match err {
+            SettingsError::Bad { error, key } => {
+                assert_eq!(key.as_deref(), Some("review.reviewers"));
+                assert!(!error.contains("/tmp/pwn"), "must never echo $fn payload: {error}");
+            }
+            other => panic!("expected Bad, got {other:?}"),
+        }
+        let bad_slot = json!({ "review": { "reviewers": [{ "agent": "claude", "guides": { "bogus": "~/g.md" } }] } });
+        assert!(matches!(validate_patch(bad_slot.as_object().unwrap()), Err(SettingsError::Bad { .. })));
+
+        // S4: build.branch_prefix enforces safe git ref prefix rules.
+        for good in ["wh/", "feat/bot-", "build/", "team/wh-1"] {
+            assert!(validate_patch(json!({ "build": { "branch_prefix": good } }).as_object().unwrap()).is_ok(), "should accept {good:?}");
+        }
+        for bad in ["--upload-pack=sh", "-foo/", "a..b/", "foo bar/", "a//b/", "/abs/", ".hidden/", "a@{b}/", "a:b/", "foo.lock/", ""] {
+            let err = validate_patch(json!({ "build": { "branch_prefix": bad } }).as_object().unwrap()).expect_err(&format!("must refuse branch_prefix {bad:?}"));
+            match err {
+                SettingsError::Bad { error, key } => {
+                    assert_eq!(key.as_deref(), Some("build.branch_prefix"));
+                    if !bad.is_empty() {
+                        assert!(!error.contains(bad), "must not echo unsafe branch_prefix: {error}");
+                    }
+                }
+                other => panic!("expected Bad for {bad:?}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn s5_ui_pinned_and_session_lists_enforce_cap_length_and_uniqueness() {
+        for field in ["pinned_views", "pinned_sessions", "hidden_sessions"] {
+            // 100 unique items up to 120 chars: accepted.
+            let ok_list: Vec<String> = (0..100).map(|i| format!("item-{i}")).collect();
+            assert!(validate_patch(json!({ "ui": { "desktop": { field: ok_list } } }).as_object().unwrap()).is_ok(), "{field} 100 unique items should pass");
+
+            // 101 items: refused.
+            let too_many: Vec<String> = (0..101).map(|i| format!("item-{i}")).collect();
+            assert!(
+                matches!(validate_patch(json!({ "ui": { "desktop": { field: too_many } } }).as_object().unwrap()), Err(SettingsError::Bad { .. })),
+                "{field} >100 items must fail"
+            );
+
+            // >120 chars: refused.
+            let too_long = vec!["a".repeat(121)];
+            assert!(
+                matches!(validate_patch(json!({ "ui": { "desktop": { field: too_long } } }).as_object().unwrap()), Err(SettingsError::Bad { .. })),
+                "{field} >120 char item must fail"
+            );
+
+            // Duplicates: refused.
+            let dup = vec!["acme-api", "acme-api"];
+            assert!(matches!(validate_patch(json!({ "ui": { "desktop": { field: dup } } }).as_object().unwrap()), Err(SettingsError::Bad { .. })), "{field} duplicates must fail");
+
+            // Multiline: refused.
+            let multiline = vec!["acme\napi"];
+            assert!(
+                matches!(validate_patch(json!({ "ui": { "desktop": { field: multiline } } }).as_object().unwrap()), Err(SettingsError::Bad { .. })),
+                "{field} multiline item must fail"
+            );
         }
     }
 }

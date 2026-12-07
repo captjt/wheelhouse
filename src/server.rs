@@ -105,11 +105,15 @@ pub fn router(shared: Shared) -> Router {
         .route("/api/review/settings", post(review_settings))
         .route("/api/settings", get(settings_view).post(settings_change))
         .route("/api/settings/schema", get(settings_schema))
+        .route("/api/views", get(ui_views_get))
         .route("/api/settings/doc", get(settings_doc).post(settings_doc_save))
         .route("/api/settings/doc/reset", post(settings_doc_reset))
+        .route("/api/settings/lua", get(settings_lua_get))
+        .route("/api/settings/migrate", post(settings_migrate))
         .route("/api/settings/history", get(settings_history_list))
         .route("/api/settings/history/restore", post(settings_history_restore))
         .route("/api/settings/history/{*id}", get(settings_history_read))
+        .merge(crate::setup::routes())
         .route("/api/review/pickup", post(review_pickup))
         .route("/api/review/preview", post(review_native_preview))
         .route("/api/review/post", post(review_native_post))
@@ -238,7 +242,7 @@ async fn guard(req: Request, next: Next) -> Response {
 
 /// Set on requests that came through the tailnet listener, after the owner check.
 #[derive(Clone, Copy)]
-struct ViaTailnet;
+pub(crate) struct ViaTailnet;
 
 /// Loopback names always; a tailnet name only through the tailnet listener,
 /// which has already checked the caller is the owner (`owner_only`).
@@ -1935,6 +1939,7 @@ fn settings_err(e: crate::settings::SettingsError) -> (StatusCode, Json<Value>) 
         SettingsError::DocConflict { error, hash, text } => (StatusCode::CONFLICT, Json(json!({ "error": error, "hash": hash, "text": text }))),
         SettingsError::RuntimeConflict(error) => (StatusCode::CONFLICT, Json(json!({ "error": error }))),
         SettingsError::Broken { error, line, column } => (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({ "error": error, "line": line, "column": column }))),
+        SettingsError::Forbidden(error) => (StatusCode::FORBIDDEN, Json(json!({ "error": error }))),
         SettingsError::NotFound(error) => (StatusCode::NOT_FOUND, Json(json!({ "error": error }))),
         SettingsError::Internal(e) => internal(e),
     }
@@ -1958,11 +1963,25 @@ async fn settings_schema(State(shared): State<Shared>) -> ApiResult {
     Ok(Json(v))
 }
 
+async fn ui_views_get(State(shared): State<Shared>) -> ApiResult {
+    let v = tokio::task::spawn_blocking(move || crate::views::api_response(&shared)).await.map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
+    Ok(Json(v))
+}
+
 /// Change settings: `{ "build": {…}, "review": {…}, "expect": {…} }`, laid over
 /// what's set. `null` removes a value; `expect` enables per-key compare-and-set.
 async fn settings_change(State(shared): State<Shared>, Json(patch): Json<Value>) -> ApiResult {
     let v = tokio::task::spawn_blocking(move || {
-        crate::settings::apply_change(&shared, &patch)?;
+        let ui_only = patch.as_object().is_some_and(|o| o.contains_key("ui") && o.keys().all(|k| k == "ui" || k == "expect"));
+        let outcome = crate::settings::apply_change(&shared, &patch)?;
+        if ui_only {
+            return Ok(json!({
+                "ok": true,
+                "version": outcome.version,
+                "changed": outcome.changed,
+                "ui": crate::views::api_response(&shared),
+            }));
+        }
         Ok(settings_now(&shared))
     })
     .await
@@ -2015,6 +2034,39 @@ async fn settings_doc_reset(State(shared): State<Shared>, Json(q): Json<DocReset
         .await
         .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?
         .map_err(settings_err)?;
+    Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+struct LuaQ {
+    file: String,
+}
+
+async fn settings_lua_get(axum::extract::Query(q): axum::extract::Query<LuaQ>) -> ApiResult {
+    let v = tokio::task::spawn_blocking(move || crate::settings::read_lua(&q.file))
+        .await
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?
+        .map_err(settings_err)?;
+    Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+struct MigrateReq {
+    #[serde(default)]
+    apply: bool,
+    #[serde(default)]
+    settings_base: Option<String>,
+    #[serde(default)]
+    lua_base: Option<String>,
+}
+
+async fn settings_migrate(State(shared): State<Shared>, Json(req): Json<MigrateReq>) -> ApiResult {
+    let v = tokio::task::spawn_blocking(move || {
+        if req.apply { crate::settings::migrate::apply(&shared, req.settings_base.as_deref(), req.lua_base.as_deref()) } else { crate::settings::migrate::preview() }
+    })
+    .await
+    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?
+    .map_err(settings_err)?;
     Ok(Json(v))
 }
 
@@ -3923,5 +3975,119 @@ mod tests {
         let plain = anyhow::anyhow!("unrelated error");
         let (st2, _) = submit_err(plain);
         assert_eq!(st2, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test]
+    async fn lua_write_is_405_lua_restore_is_403_and_api_lua_never_runs() {
+        let _lock = crate::settings::ENV_LOCK.lock().await;
+        let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-srv-lua-ro-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        let cfg = dir.0.join("cfg");
+        let repo = dir.0.join("repo");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let sp = cfg.join("settings.json");
+        let rp = cfg.join("review.lua");
+        let bp = cfg.join("build.lua");
+        let marker = dir.0.join("rce-marker");
+        std::fs::write(&rp, format!("return {{ repos = {{ [\"acme/api\"] = {{ checkout = {:?} }} }} }}\n", repo.display().to_string())).unwrap();
+
+        let vars = [("WH_CONFIG", &cfg), ("WH_SETTINGS", &sp), ("WH_REVIEW_CONFIG", &rp), ("WH_BUILD_CONFIG", &bp)];
+        let prev: Vec<(&str, Option<std::ffi::OsString>)> = vars.iter().map(|(k, _)| (*k, std::env::var_os(k))).collect();
+        unsafe {
+            for (k, v) in vars {
+                std::env::set_var(k, v);
+            }
+        }
+        struct Restore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                unsafe {
+                    for (k, v) in self.0.drain(..).rev() {
+                        match v {
+                            Some(val) => std::env::set_var(k, val),
+                            None => std::env::remove_var(k),
+                        }
+                    }
+                }
+            }
+        }
+        let _restore = Restore(prev);
+
+        // Seed a review.lua backup in .history/ so restore hits the Lua refusal (403).
+        crate::settings::keep(&rp).unwrap();
+        let backup = crate::settings::history::list(Some("review.lua")).unwrap()[0].clone();
+
+        let store = crate::store::Store::open(&dir.0.join("wh.db")).unwrap();
+        let keys = crate::record::Keyring::open(&dir.0.join("keys")).unwrap();
+        let core = crate::hub::Core::new(store, keys, "you").unwrap();
+        let app = router(Shared::new(core));
+
+        // GET /api/settings/lua stays read-only (200 with readonly: true).
+        let get_res = app.clone().oneshot(Request::builder().uri("/api/settings/lua?file=review.lua").header("host", "127.0.0.1:7500").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(get_res.status(), StatusCode::OK);
+
+        // POST /api/settings/lua is 405 Method Not Allowed and never executes Lua.
+        let evil_lua = format!("os.execute('touch {}')\nreturn {{}}\n", marker.display());
+        let post_lua = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/settings/lua")
+                    .header("host", "127.0.0.1:7500")
+                    .header("x-wheelhouse", "1")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "file": "review.lua", "text": evil_lua }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(post_lua.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert!(!marker.exists(), "POST /api/settings/lua must never execute Lua");
+
+        // POST /api/settings/history/restore on a review.lua backup is 403 Forbidden.
+        let restore_lua = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/settings/history/restore")
+                    .header("host", "127.0.0.1:7500")
+                    .header("x-wheelhouse", "1")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "id": backup.id, "base": backup.target_hash }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(restore_lua.status(), StatusCode::FORBIDDEN);
+
+        // Outward keys return 400 without echoing the payload or running Lua.
+        for body in [
+            json!({ "build": { "agents": { "claude": { "program": "/bin/sh" } } } }),
+            json!({ "review": { "path": ["/tmp/evil"] } }),
+            json!({ "review": { "caches": ["~"] } }),
+            json!({ "review": { "extra_caches": ["~"] } }),
+            json!({ "build": { "wall": { "mcp": true } } }),
+            json!({ "review": { "effort": { "review": { "$fn": evil_lua } } } }),
+        ] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/settings")
+                        .header("host", "127.0.0.1:7500")
+                        .header("x-wheelhouse", "1")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST, "expected 400 for {body}");
+        }
+        assert!(!marker.exists(), "validation must never execute API-supplied Lua");
     }
 }

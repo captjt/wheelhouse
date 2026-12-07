@@ -50,7 +50,10 @@ struct PaletteOverlay: View {
         var out: [Command] = []
         // What needs you, answerable right here.
         for it in store.inbox {
-            if it.kind == .blocked, let d = it.docket, let l = it.live ?? d.live, l.short, !l.stale {
+            if it.kind == .blocked, let d = it.docket, let l = it.live ?? d.live, l.pickable, !l.stale {
+                let whose = it.who.map { "\(d.id) · \($0)" } ?? d.id
+                out.append(Command(id: "pk-\(it.id)", group: "Needs you", label: "Answer \(whose): \(l.msg ?? "question")", symbol: "list.bullet.circle", keywords: "answer question picker choice \(d.title) \(it.who ?? "")") { reveal(); nav.show(d.id, store: store) })
+            } else if it.kind == .blocked, let d = it.docket, let l = it.live ?? d.live, l.short, !l.stale {
                 // Each asking agent: by name, on a docket with several.
                 let whose = it.who.map { "\(d.id) · \($0)" } ?? d.id
                 out.append(Command(id: "ap-\(it.id)", group: "Needs you", label: "Approve \(whose): \(l.msg ?? "the prompt")", symbol: "checkmark.circle", keywords: "approve permission yes \(d.title) \(it.who ?? "")") { Task { await store.answer(it, approve: true) } })
@@ -114,8 +117,20 @@ struct PaletteOverlay: View {
             Command(id: "new-linear", group: "Create", label: "New docket from a Linear issue", symbol: "circle.hexagongrid", keywords: "linear issue import") { reveal(); nav.creating = .linear },
         ]
         for (i, (p, key)) in Place.order.enumerated() {
-            out.append(Command(id: "go-\(key)", group: "Go to", label: p.title, symbol: p.symbol, hint: "⌘\(i + 1)") { reveal(); nav.go(p) })
+            let keywords: String = switch p {
+            case .reviews: "pr pull request github review"
+            case .builds: "build task plan pr"
+            case .active: "active dockets open"
+            case .memory: "remember recall notes knowledge map"
+            case .recap: "recap summary activity cost stats"
+            default: ""
+            }
+            out.append(Command(id: "go-\(key)", group: "Go to", label: p.title, symbol: p.symbol, hint: "⌘\(i + 1)", keywords: keywords) { reveal(); nav.go(p) })
+            if p == .agents, let t = store.state?.team, t.inOne {
+                out.append(Command(id: "go-t", group: "Go to", label: t.name, symbol: Place.team.symbol, hint: "G T", keywords: "team workspace shared") { reveal(); nav.go(.team) })
+            }
         }
+        out.append(Command(id: "go-s", group: "Go to", label: "Settings", symbol: "gearshape", hint: "⌘,", keywords: "settings preferences config options") { openSettingsTab("orders") })
         out += [
             Command(id: "verify", group: "Record", label: "Verify every docket's record", symbol: "checkmark.shield", keywords: "check chain signatures") { store.verifyAll() },
             Command(id: "settings", group: "Settings", label: "Standing orders and gates", symbol: "list.bullet.clipboard", hint: "⌘,", keywords: "settings preferences gates ask auto pause post") { openSettingsTab("orders") },

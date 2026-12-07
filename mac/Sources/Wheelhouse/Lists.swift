@@ -35,10 +35,11 @@ struct DocketGroup: Identifiable {
     let live: LiveState?
     let status: Status?
     let session: String?
+    var repo: String? = nil
     let items: [Docket]
 }
 
-func groupDockets(_ list: [Docket], by: GroupBy) -> [DocketGroup] {
+func groupDockets(_ list: [Docket], by: GroupBy, state: HubState? = nil) -> [DocketGroup] {
     switch by {
     case .status:
         return [Status.in_progress, .todo, .done, .dropped].map { s in
@@ -47,9 +48,22 @@ func groupDockets(_ list: [Docket], by: GroupBy) -> [DocketGroup] {
     case .session:
         let m = Dictionary(grouping: list) { $0.agent?.rexSession.isEmpty == false ? $0.agent!.rexSession : "By hand" }
         return m.keys.sorted().map { k in DocketGroup(id: k, label: k, live: nil, status: nil, session: k, items: m[k]!) }
+    case .repo:
+        let noRepo = "No repo"
+        let m = Dictionary(grouping: list) { UiPrefs.docketRepo($0, state: state) ?? noRepo }
+        let keys = m.keys.sorted { a, b in
+            if a == noRepo { return false }
+            if b == noRepo { return true }
+            return a.localizedCaseInsensitiveCompare(b) == .orderedAscending
+        }
+        return keys.map { k in
+            DocketGroup(id: "repo:\(k)", label: k, live: nil, status: nil, session: nil, repo: k == noRepo ? nil : k, items: m[k]!)
+        }
+    case .none:
+        return list.isEmpty ? [] : [DocketGroup(id: "all", label: "All", live: nil, status: nil, session: nil, items: list)]
     case .attention:
         let tests: [(String, String, LiveState?, Status?, (Docket) -> Bool)] = [
-            ("blocked", "Needs you", .blocked, nil, { $0.live?.state == .blocked }),
+            ("blocked", "Needs you", .blocked, nil, { UiPrefs.docketNeedsYou($0, state: state) }),
             ("error", "Failed", .error, nil, { $0.live?.state == .error }),
             ("working", "Working", .working, nil, { $0.live?.state == .working || $0.live?.state == .starting }),
             ("done", "Finished, your move", .done, nil, { $0.live?.state == .done }),
@@ -75,12 +89,14 @@ struct FoldHeader<L: View>: View {
     let toggle: () -> Void
     @ViewBuilder var label: L
     var body: some View {
+        let prefs = UiPrefs.shared
         Button(action: toggle) {
             HStack(spacing: 6) {
                 Image(systemName: "chevron.right").font(.system(size: 9, weight: .bold)).foregroundStyle(K.faint).rotationEffect(.degrees(folded ? 0 : 90))
                 label
                 Spacer()
             }
+            .frame(minHeight: prefs.metrics.groupHeight)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -90,11 +106,204 @@ struct FoldHeader<L: View>: View {
 struct GroupHeader: View {
     let g: DocketGroup
     var body: some View {
+        let fs = UiPrefs.shared.desktop.fontSize
         HStack(spacing: 7) {
-            if let l = g.live { LiveIcon(state: l, size: 13) } else if let s = g.status { StatusIcon(status: s, size: 13) } else if let s = g.session { SessionIcon(name: s, size: 14) }
-            Text(g.label).font(.system(size: 12, weight: .semibold)).foregroundStyle(K.text)
-            Text("\(g.items.count)").font(.system(size: 11.5)).foregroundStyle(.tertiary)
+            if let l = g.live {
+                LiveIcon(state: l, size: 13)
+            } else if let s = g.status {
+                StatusIcon(status: s, size: 13)
+            } else if let s = g.session {
+                SessionIcon(name: s, size: 14)
+            } else if g.repo != nil {
+                Image(systemName: "folder").font(.system(size: 11.5)).foregroundStyle(K.muted)
+            }
+            Text(g.label).font(.system(size: fs.scaled(12), weight: .semibold)).foregroundStyle(K.text)
+            Text("\(g.items.count)").font(.system(size: fs.scaled(11.5))).foregroundStyle(.tertiary)
         }
+    }
+}
+
+// ---- Display popover ----
+
+/// Linear-style Display popover syncing layout, grouping, ordering, density,
+/// font size, and row fields through `UiPrefs.shared`.
+struct DisplayPopover: View {
+    var showLayout: Bool = true
+    var layoutBinding: Binding<UiListLayout>? = nil
+    var groupByBinding: Binding<GroupBy>? = nil
+    var orderByBinding: Binding<UiOrderBy>? = nil
+    var onReset: (() -> Void)? = nil
+
+    @State private var open = false
+
+    private var layout: Binding<UiListLayout> {
+        layoutBinding ?? Binding(
+            get: { UiPrefs.shared.desktop.listLayout },
+            set: { v in Task { await UiPrefs.shared.saveDesktop(["list_layout": v.rawValue]) } }
+        )
+    }
+
+    private var groupBy: Binding<GroupBy> {
+        groupByBinding ?? Binding(
+            get: { UiPrefs.shared.desktop.groupBy },
+            set: { v in Task { await UiPrefs.shared.saveDesktop(["group_by": v.rawValue]) } }
+        )
+    }
+
+    private var orderBy: Binding<UiOrderBy> {
+        orderByBinding ?? Binding(
+            get: { UiPrefs.shared.desktop.orderBy },
+            set: { v in Task { await UiPrefs.shared.saveDesktop(["order_by": v.rawValue]) } }
+        )
+    }
+
+    private var density: Binding<UiDensity> {
+        Binding(
+            get: { UiPrefs.shared.desktop.density },
+            set: { v in Task { await UiPrefs.shared.saveDesktop(["density": v.rawValue]) } }
+        )
+    }
+
+    private var fontSize: Binding<UiFontSize> {
+        Binding(
+            get: { UiPrefs.shared.desktop.fontSize },
+            set: { v in Task { await UiPrefs.shared.saveDesktop(["font_size": v.rawValue]) } }
+        )
+    }
+
+    var body: some View {
+        Button { open.toggle() } label: {
+            Label("Display", systemImage: "slider.horizontal.3")
+        }
+        .help("Display options: layout, grouping, ordering, density, font size, and row fields")
+        .popover(isPresented: $open, arrowEdge: .bottom) {
+            popoverBody
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .snapshotDisplay)) { n in
+            open = (n.object as? Bool) ?? false
+        }
+    }
+
+    private var popoverBody: some View {
+        let activeFields = Set(UiPrefs.shared.desktop.rowFields)
+        return VStack(alignment: .leading, spacing: 12) {
+            if showLayout {
+                HStack {
+                    Text("Layout").font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
+                    Spacer()
+                    Picker("Layout", selection: layout) {
+                        Label("List", systemImage: "list.bullet").tag(UiListLayout.list)
+                        Label("Board", systemImage: "rectangle.split.3x1").tag(UiListLayout.board)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 150)
+                }
+            }
+
+            HStack {
+                Text("Grouping").font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
+                Spacer()
+                Picker("Grouping", selection: groupBy) {
+                    ForEach(GroupBy.allCases, id: \.rawValue) { g in
+                        Text(g.label).tag(g)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 150)
+            }
+
+            HStack {
+                Text("Ordering").font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
+                Spacer()
+                Picker("Ordering", selection: orderBy) {
+                    ForEach(UiOrderBy.allCases, id: \.rawValue) { o in
+                        Text(o.label).tag(o)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 150)
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Density").font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
+                Picker("Density", selection: density) {
+                    ForEach(UiDensity.allCases, id: \.rawValue) { d in
+                        Text(d.label).tag(d)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Font size").font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
+                Picker("Font size", selection: fontSize) {
+                    ForEach(UiFontSize.allCases, id: \.rawValue) { f in
+                        Text(f.label).tag(f)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Row fields").font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 3), spacing: 6) {
+                    ForEach(UiRowField.allCases) { field in
+                        let on = activeFields.contains(field)
+                        Button {
+                            toggleField(field)
+                        } label: {
+                            Text(field.label)
+                                .font(.system(size: 11.5, weight: on ? .medium : .regular))
+                                .foregroundStyle(on ? K.text : K.muted)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 4)
+                                .background(on ? K.accentSoft : K.recessed, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .strokeBorder(on ? K.accent.opacity(0.45) : K.line)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            Divider()
+
+            HStack {
+                Button("Reset to defaults") {
+                    onReset?()
+                    Task { await UiPrefs.shared.resetDesktop() }
+                }
+                .buttonStyle(.borderless)
+                .font(.system(size: 12))
+                .foregroundStyle(K.muted)
+                Spacer()
+                Button("Done") { open = false }
+                    .buttonStyle(.borderless)
+                    .font(.system(size: 12, weight: .medium))
+            }
+        }
+        .padding(14)
+        .frame(width: 300)
+    }
+
+    private func toggleField(_ field: UiRowField) {
+        var set = Set(UiPrefs.shared.desktop.rowFields)
+        if set.contains(field) {
+            set.remove(field)
+        } else {
+            set.insert(field)
+        }
+        let ordered = UiRowField.allCases.filter { set.contains($0) }.map(\.rawValue)
+        Task { await UiPrefs.shared.saveDesktop(["row_fields": ordered]) }
     }
 }
 
@@ -105,52 +314,29 @@ struct DocketsScreen: View {
     @Environment(Store.self) private var store
     @Environment(Nav.self) private var nav
     @Environment(\.openWindow) private var openWindow
-    @AppStorage private var group: String
-    @AppStorage private var layout: String
-
-    init(section: Place) {
-        self.section = section
-        let key = "\(section)"
-        let def: GroupBy = section == .all || section == .done ? .status : .attention
-        _group = AppStorage(wrappedValue: def.rawValue, "group:\(key)")
-        _layout = AppStorage(wrappedValue: "list", "layout:\(key)")
-    }
 
     var body: some View {
-        let list = store.dockets.filter(section.shows)
-        let groups = groupDockets(list, by: GroupBy(rawValue: group) ?? .attention)
+        let prefs = UiPrefs.shared
+        let filtered = store.dockets.filter(section.shows)
+        let sorted = UiPrefs.sort(filtered, by: prefs.desktop.orderBy)
+        let groups = groupDockets(sorted, by: prefs.desktop.groupBy, state: store.state)
         Group {
-            if store.state != nil && list.isEmpty {
+            if store.state != nil && filtered.isEmpty {
                 ContentUnavailableView(emptyTitle, systemImage: section.symbol, description: Text(emptyText))
-            } else if layout == "board" {
+            } else if prefs.desktop.listLayout == .board {
                 BoardView(groups: groups)
             } else {
                 SplitPane {
-                    DocketList(section: section, groups: groups)
+                    DocketList(section: section, groups: groups, showGroupHeaders: prefs.desktop.groupBy != .none)
                 } detail: {
                     DocketDetail(id: nav.selected(section))
                 }
             }
         }
-        .navigationSubtitle(list.isEmpty ? "" : "\(list.count)")
+        .navigationSubtitle(filtered.isEmpty ? "" : "\(filtered.count)")
         .toolbar {
-            ToolbarItemGroup {
-                Picker("Layout", selection: $layout) {
-                    Image(systemName: "list.bullet").help("List").tag("list")
-                    Image(systemName: "rectangle.split.3x1").help("Board").tag("board")
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .help("List or board")
-                Menu {
-                    Picker("Group by", selection: $group) {
-                        ForEach(GroupBy.allCases, id: \.rawValue) { g in Text(g.label).tag(g.rawValue) }
-                    }
-                    .pickerStyle(.inline)
-                } label: {
-                    Label("Display", systemImage: "line.3.horizontal.decrease.circle")
-                }
-                .help("Group by attention, status, or session")
+            ToolbarItem {
+                DisplayPopover()
             }
         }
     }
@@ -169,33 +355,441 @@ struct DocketsScreen: View {
     }
 }
 
+// ---- saved views ----
+
+struct SavedViewScreen: View {
+    let id: String
+    @Environment(Store.self) private var store
+    @Environment(Nav.self) private var nav
+
+    @State private var filters = SavedViewFilters()
+    @State private var groupBy: GroupBy = .attention
+    @State private var orderBy: UiOrderBy = .updated
+    @State private var layout: UiListLayout = .list
+    @State private var savePopover = false
+    @State private var draftName = ""
+    @State private var saveAsNew = false
+
+    private var savedView: SavedView? {
+        UiPrefs.shared.views.first(where: { $0.id == id })
+    }
+
+    private var activeView: SavedView {
+        SavedView(
+            id: id,
+            name: savedView?.name ?? id,
+            builtin: savedView?.builtin ?? false,
+            filters: filters,
+            groupBy: groupBy,
+            orderBy: orderBy,
+            layout: layout
+        )
+    }
+
+    private var distinctRepos: [String] {
+        Array(Set(store.dockets.compactMap { UiPrefs.docketRepo($0, state: store.state) })).sorted()
+    }
+
+    private var distinctSessions: [String] {
+        Array(Set(store.dockets.compactMap { d -> String? in
+            guard let s = d.agent?.rexSession, !s.isEmpty else { return nil }
+            return s
+        })).sorted()
+    }
+
+    private var isPinned: Bool {
+        UiPrefs.shared.desktop.pinnedViews.contains(id)
+    }
+
+    private var hasFilters: Bool {
+        filters.repo != nil ||
+            filters.session != nil ||
+            filters.runtime != nil ||
+            filters.protocolName != nil ||
+            !(filters.status?.isEmpty ?? true) ||
+            filters.needsMe ||
+            filters.stalled
+    }
+
+    var body: some View {
+        let prefs = UiPrefs.shared
+        let view = savedView
+        let matched = view != nil
+            ? store.dockets.filter { UiPrefs.matches($0, view: activeView, state: store.state) }
+            : []
+        let sorted = UiPrefs.sort(matched, by: orderBy)
+        let groups = groupDockets(sorted, by: groupBy, state: store.state)
+
+        Group {
+            if let view {
+                VStack(spacing: 0) {
+                    filterBar(view: view)
+                    Divider()
+                    if store.state != nil && matched.isEmpty {
+                        ContentUnavailableView(
+                            "No matching dockets",
+                            systemImage: "line.3.horizontal.decrease.circle",
+                            description: Text("No dockets match this view's filters right now.")
+                        )
+                    } else if layout == .board {
+                        BoardView(groups: groups)
+                    } else {
+                        SplitPane {
+                            DocketList(section: .saved(id), groups: groups, showGroupHeaders: groupBy != .none)
+                        } detail: {
+                            DocketDetail(id: nav.selected(.saved(id)))
+                        }
+                    }
+                }
+            } else {
+                ContentUnavailableView(
+                    "View not found",
+                    systemImage: "line.3.horizontal.decrease.circle",
+                    description: Text("This saved view was deleted or does not exist.")
+                )
+            }
+        }
+        .navigationSubtitle(matched.isEmpty ? "" : "\(matched.count)")
+        .task(id: view) {
+            guard let view else { return }
+            filters = view.filters
+            groupBy = view.groupBy
+            orderBy = view.orderBy
+            layout = view.layout
+            draftName = view.builtin ? "" : view.name
+        }
+        .toolbar {
+            ToolbarItemGroup {
+                if let view {
+                    Button {
+                        togglePin(view.id)
+                    } label: {
+                        Label(isPinned ? "Unpin" : "Pin", systemImage: isPinned ? "pin.slash" : "pin")
+                    }
+                    .help(isPinned ? "Remove view from sidebar" : "Pin view to sidebar")
+
+                    Button {
+                        draftName = view.builtin ? "" : view.name
+                        saveAsNew = view.builtin
+                        savePopover = true
+                    } label: {
+                        Label("Save view…", systemImage: "square.and.arrow.down")
+                    }
+                    .help("Save current filters as a view")
+                    .popover(isPresented: $savePopover, arrowEdge: .bottom) {
+                        saveViewPopover(base: view)
+                    }
+
+                    if !view.builtin {
+                        Button(role: .destructive) {
+                            Task {
+                                await prefs.deleteCustomView(id: view.id)
+                                nav.go(.active)
+                            }
+                        } label: {
+                            Label("Delete", systemImage: "trash")
+                        }
+                        .help("Delete this saved view")
+                    }
+                }
+
+                DisplayPopover(
+                    layoutBinding: $layout,
+                    groupByBinding: $groupBy,
+                    orderByBinding: $orderBy,
+                    onReset: {
+                        if let view {
+                            groupBy = view.groupBy
+                            orderBy = view.orderBy
+                            layout = view.layout
+                        }
+                    }
+                )
+            }
+        }
+    }
+
+    private func filterBar(view: SavedView) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                // Repo
+                Menu {
+                    Button("Any repo") { filters.repo = nil }
+                    if !distinctRepos.isEmpty { Divider() }
+                    ForEach(distinctRepos, id: \.self) { r in
+                        Button {
+                            filters.repo = r
+                        } label: {
+                            HStack {
+                                Text(r)
+                                if filters.repo == r { Image(systemName: "checkmark") }
+                            }
+                        }
+                    }
+                } label: {
+                    filterChip(title: filters.repo ?? "Repo", active: filters.repo != nil, icon: "folder")
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+
+                // Session
+                Menu {
+                    Button("Any session") { filters.session = nil }
+                    if !distinctSessions.isEmpty { Divider() }
+                    ForEach(distinctSessions, id: \.self) { s in
+                        Button {
+                            filters.session = s
+                        } label: {
+                            HStack {
+                                Text(s)
+                                if filters.session == s { Image(systemName: "checkmark") }
+                            }
+                        }
+                    }
+                } label: {
+                    filterChip(title: filters.session ?? "Session", active: filters.session != nil, icon: "rectangle.split.3x1")
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+
+                // Runtime
+                Menu {
+                    Button("Any runtime") { filters.runtime = nil }
+                    Divider()
+                    ForEach([("herdr", "Herdr"), ("rex", "Rex")], id: \.0) { raw, label in
+                        Button {
+                            filters.runtime = raw
+                        } label: {
+                            HStack {
+                                Text(label)
+                                if filters.runtime == raw { Image(systemName: "checkmark") }
+                            }
+                        }
+                    }
+                } label: {
+                    let rtLabel = filters.runtime == "herdr" ? "Herdr" : filters.runtime == "rex" ? "Rex" : "Runtime"
+                    filterChip(title: rtLabel, active: filters.runtime != nil, icon: "terminal")
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+
+                // Protocol
+                Menu {
+                    Button("Any protocol") { filters.protocolName = nil }
+                    Divider()
+                    ForEach([("agent", "Agent"), ("build", "Build"), ("review", "Review"), ("call", "Call"), ("none", "Manual")], id: \.0) { raw, label in
+                        Button {
+                            filters.protocolName = raw
+                        } label: {
+                            HStack {
+                                Text(label)
+                                if filters.protocolName == raw { Image(systemName: "checkmark") }
+                            }
+                        }
+                    }
+                } label: {
+                    let protoLabel = filters.protocolName.map { protocolTitle($0) } ?? "Protocol"
+                    filterChip(title: protoLabel, active: filters.protocolName != nil, icon: "gearshape")
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+
+                // Status
+                Menu {
+                    Button("Any status") { filters.status = nil }
+                    Divider()
+                    ForEach(Status.allCases) { st in
+                        let on = filters.status?.contains(st.rawValue) == true
+                        Button {
+                            toggleStatus(st.rawValue)
+                        } label: {
+                            HStack {
+                                Text(st.label)
+                                if on { Image(systemName: "checkmark") }
+                            }
+                        }
+                    }
+                } label: {
+                    let statusTitle: String = {
+                        guard let st = filters.status, !st.isEmpty else { return "Status" }
+                        if st.count == 1, let s = Status(rawValue: st[0]) { return s.label }
+                        return "Status (\(st.count))"
+                    }()
+                    filterChip(title: statusTitle, active: !(filters.status?.isEmpty ?? true), icon: "circle.lefthalf.filled")
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+
+                // Needs me
+                Button {
+                    filters.needsMe.toggle()
+                } label: {
+                    filterChip(title: "Needs me", active: filters.needsMe, icon: "exclamationmark.circle")
+                }
+                .buttonStyle(.plain)
+
+                // Stalled
+                Button {
+                    filters.stalled.toggle()
+                } label: {
+                    filterChip(title: "Stalled", active: filters.stalled, icon: "pause.circle")
+                }
+                .buttonStyle(.plain)
+
+                if hasFilters {
+                    Button("Clear") {
+                        filters = SavedViewFilters()
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(K.muted)
+                }
+
+                if filters != view.filters || groupBy != view.groupBy || orderBy != view.orderBy || layout != view.layout {
+                    Button("Reset") {
+                        filters = view.filters
+                        groupBy = view.groupBy
+                        orderBy = view.orderBy
+                        layout = view.layout
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(K.accent)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+        }
+        .background(K.recessed)
+    }
+
+    private func filterChip(title: String, active: Bool, icon: String) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: icon).font(.system(size: 10.5))
+            Text(title).font(.system(size: 11.5, weight: active ? .medium : .regular)).lineLimit(1)
+        }
+        .foregroundStyle(active ? K.text : K.muted)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(active ? K.accentSoft : K.elev, in: Capsule())
+        .overlay(Capsule().strokeBorder(active ? K.accent.opacity(0.45) : K.line))
+    }
+
+    private func saveViewPopover(base: SavedView) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(base.builtin || saveAsNew ? "Save as new view" : "Save view")
+                .font(.system(size: 13, weight: .semibold))
+            TextField("View name", text: $draftName)
+                .textFieldStyle(.roundedBorder)
+                .frame(width: 240)
+            if !base.builtin {
+                Toggle("Save as new copy", isOn: $saveAsNew)
+                    .font(.system(size: 12))
+            }
+            HStack {
+                Spacer()
+                Button("Cancel") { savePopover = false }
+                    .keyboardShortcut(.cancelAction)
+                Button("Save") {
+                    commitSave(base: base)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(draftName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(14)
+    }
+
+    private func commitSave(base: SavedView) {
+        let trimmed = draftName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let existing = Set(UiPrefs.shared.views.map(\.id))
+        let targetId = (!base.builtin && !saveAsNew) ? base.id : UiPrefs.slugifyViewId(trimmed, existing: existing)
+        let saved = SavedView(
+            id: targetId,
+            name: String(trimmed.prefix(60)),
+            builtin: false,
+            filters: filters,
+            groupBy: groupBy,
+            orderBy: orderBy,
+            layout: layout
+        )
+        savePopover = false
+        Task {
+            await UiPrefs.shared.saveCustomView(saved, pin: true)
+            nav.go(.saved(saved.id))
+        }
+    }
+
+    private func togglePin(_ viewId: String) {
+        var pinned = UiPrefs.shared.desktop.pinnedViews
+        if let idx = pinned.firstIndex(of: viewId) {
+            pinned.remove(at: idx)
+        } else {
+            pinned.append(viewId)
+        }
+        Task { await UiPrefs.shared.saveDesktop(["pinned_views": pinned]) }
+    }
+
+    private func toggleStatus(_ raw: String) {
+        var set = Set(filters.status ?? [])
+        if set.contains(raw) {
+            set.remove(raw)
+        } else {
+            set.insert(raw)
+        }
+        let ordered = Status.allCases.map(\.rawValue).filter { set.contains($0) }
+        filters.status = ordered.isEmpty ? nil : ordered
+    }
+
+    private func protocolTitle(_ raw: String) -> String {
+        switch raw {
+        case "agent": "Agent"
+        case "build": "Build"
+        case "review": "Review"
+        case "call": "Call"
+        case "none": "Manual"
+        default: raw.capitalized
+        }
+    }
+}
+
 /// The list of dockets: grouped, with sections you fold, and every action a
 /// row has in the web app, in its context menu.
 struct DocketList: View {
     let section: Place
     let groups: [DocketGroup]
+    var showGroupHeaders: Bool = true
     @Environment(Store.self) private var store
     @Environment(Nav.self) private var nav
     @Environment(\.openWindow) private var openWindow
     @State private var folded: Set<String> = []
     @State private var statusFor: IdBox?
 
-    private var ids: [String] { groups.filter { !folded.contains($0.id) }.flatMap { $0.items.map(\.id) } }
+    private var ids: [String] {
+        showGroupHeaders
+            ? groups.filter { !folded.contains($0.id) }.flatMap { $0.items.map(\.id) }
+            : groups.flatMap { $0.items.map(\.id) }
+    }
 
     var body: some View {
         List(selection: Binding<String?>(get: { nav.selected(section) }, set: { nav.select($0, in: section) })) {
-            ForEach(groups) { g in
-                Section {
-                    if !folded.contains(g.id) { ForEach(g.items) { d in
-                        DocketRow(d: d)
-                            .tag(d.id)
-                            .swipeActions(edge: .trailing, allowsFullSwipe: true) { swipeEnd(d) }
-                            .swipeActions(edge: .leading) {
-                                Button { statusFor = IdBox(id: d.id) } label: { Label("Status", systemImage: "circle.lefthalf.filled") }.tint(K.progress)
+            if showGroupHeaders {
+                ForEach(groups) { g in
+                    Section {
+                        if !folded.contains(g.id) {
+                            ForEach(g.items) { d in
+                                rowItem(d)
                             }
-                    } }
-                } header: {
-                    FoldHeader(folded: folded.contains(g.id)) { fold(g.id) } label: { GroupHeader(g: g) }
+                        }
+                    } header: {
+                        FoldHeader(folded: folded.contains(g.id)) { fold(g.id) } label: { GroupHeader(g: g) }
+                    }
+                }
+            } else {
+                ForEach(groups.flatMap(\.items)) { d in
+                    rowItem(d)
                 }
             }
         }
@@ -222,6 +816,16 @@ struct DocketList: View {
             StatusPicker(id: b.id) { statusFor = nil }
         }
         .onAppear { if nav.selected(section) == nil { nav.select(ids.first, in: section) } }
+    }
+
+    @ViewBuilder
+    private func rowItem(_ d: Docket) -> some View {
+        DocketRow(d: d)
+            .tag(d.id)
+            .swipeActions(edge: .trailing, allowsFullSwipe: true) { swipeEnd(d) }
+            .swipeActions(edge: .leading) {
+                Button { statusFor = IdBox(id: d.id) } label: { Label("Status", systemImage: "circle.lefthalf.filled") }.tint(K.progress)
+            }
     }
 
     private func fold(_ id: String) {
@@ -342,41 +946,80 @@ struct DocketRow: View {
     let d: Docket
     @Environment(Store.self) private var store
     var body: some View {
+        let prefs = UiPrefs.shared
+        let metrics = prefs.metrics
+        let fs = prefs.desktop.fontSize
+        let fields = Set(prefs.desktop.rowFields)
+        let repo = fields.contains(.repo) ? UiPrefs.docketRepo(d, state: store.state) : nil
+        let cwd = fields.contains(.path) ? (d.agent?.cwd ?? d.live?.cwd ?? d.j["dir"].text) : nil
+        let showMeta = fields.contains(.id)
+            || (fields.contains(.status) && d.live != nil)
+            || (fields.contains(.session) && d.agent?.rexSession.isEmpty == false)
+            || (fields.contains(.turns) && d.turns > 0)
+            || (fields.contains(.agent) && d.agent != nil)
+            || repo != nil
+            || (cwd?.isEmpty == false)
+            || d.linear != nil
+            || d.review != nil
+
         HStack(alignment: .top, spacing: 9) {
             Group {
-                if let l = d.live { LiveIcon(state: l.state, size: 14) } else { StatusIcon(status: d.status, size: 14) }
+                if let l = d.live {
+                    LiveIcon(state: l.state, size: 14)
+                } else if fields.contains(.status) {
+                    StatusIcon(status: d.status, size: 14)
+                } else {
+                    Circle().fill(K.faint.opacity(0.45)).frame(width: 6, height: 6).frame(width: 14, height: 14)
+                }
             }
             .padding(.top, 1.5)
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: metrics.rowHeight <= 32 ? 1.5 : 3) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(d.title).font(.system(size: 13, weight: .medium)).lineLimit(1)
+                    Text(d.title).font(.system(size: fs.scaled(13), weight: .medium)).lineLimit(1)
                     Spacer(minLength: 4)
                     StaleChip(live: d.live, reason: store.state?.staleReason(for: d.live))
-                    Text(ago(d.updatedAt)).font(.system(size: 11.5)).foregroundStyle(.tertiary).monospacedDigit()
-                }
-                HStack(spacing: 6) {
-                    IdText(id: d.id)
-                    if d.live != nil { StatusIcon(status: d.status, size: 11) }
-                    if let s = d.agent?.rexSession, !s.isEmpty {
-                        HStack(spacing: 4) { SessionIcon(name: s, size: 12); Text(s).lineLimit(1) }
+                    if fields.contains(.age) {
+                        Text(ago(d.updatedAt)).font(.system(size: fs.scaled(11.5))).foregroundStyle(.tertiary).monospacedDigit()
                     }
-                    if d.turns > 0 { Text(plural(d.turns, "turn")) }
-                    if let l = d.linear { Text(l.key).font(.system(size: 11, design: .monospaced)) }
-                    if let r = d.review { Text(r.key).lineLimit(1) }
-                    Spacer(minLength: 0)
-                    if let a = d.agent { AppAvatar(app: a.app, size: 14) }
                 }
-                .font(.system(size: 11.5))
-                .foregroundStyle(.secondary)
-                if d.live?.state == .blocked, let m = d.live?.msg {
-                    Text(m).font(.system(size: 11.5)).foregroundStyle(K.blocked).lineLimit(1)
+                if showMeta {
+                    HStack(spacing: 6) {
+                        if fields.contains(.id) { IdText(id: d.id, size: fs.scaled(11.5)) }
+                        if fields.contains(.status), d.live != nil { StatusIcon(status: d.status, size: 11) }
+                        if fields.contains(.session), let s = d.agent?.rexSession, !s.isEmpty {
+                            HStack(spacing: 4) { SessionIcon(name: s, size: 12); Text(s).lineLimit(1) }
+                        }
+                        if let repo {
+                            HStack(spacing: 3) {
+                                Image(systemName: "folder").font(.system(size: 10))
+                                Text(repo).lineLimit(1)
+                            }
+                        }
+                        if fields.contains(.turns), d.turns > 0 { Text(plural(d.turns, "turn")) }
+                        if let l = d.linear { Text(l.key).font(.system(size: fs.scaled(11), design: .monospaced)) }
+                        if let r = d.review { Text(r.key).lineLimit(1) }
+                        if let cwd, !cwd.isEmpty {
+                            Text(shortPath(cwd)).lineLimit(1).truncationMode(.head)
+                        }
+                        Spacer(minLength: 0)
+                        if fields.contains(.agent), let a = d.agent { AppAvatar(app: a.app, size: 14) }
+                    }
+                    .font(.system(size: fs.scaled(11.5)))
+                    .foregroundStyle(.secondary)
                 }
-                if let why = d.hold {
-                    Label("On hold: \(why)", systemImage: "pause.circle").font(.system(size: 11.5)).foregroundStyle(K.blocked).lineLimit(1)
+                if fields.contains(.note) {
+                    if d.live?.state == .blocked, let m = d.live?.msg {
+                        Text(m).font(.system(size: fs.scaled(11.5))).foregroundStyle(K.blocked).lineLimit(1)
+                    } else if let why = d.hold {
+                        Label("On hold: \(why)", systemImage: "pause.circle").font(.system(size: fs.scaled(11.5))).foregroundStyle(K.blocked).lineLimit(1)
+                    } else if prefs.desktop.density == .comfortable, let summary = firstLine(d.lastTurn) {
+                        Text(summary).font(.system(size: fs.scaled(11.5))).foregroundStyle(K.muted).lineLimit(1)
+                    }
                 }
             }
         }
-        .padding(.vertical, 4)
+        .padding(.vertical, metrics.rowVerticalPadding)
+        .frame(minHeight: metrics.rowHeight, alignment: .center)
     }
 }
 
@@ -425,27 +1068,42 @@ struct BoardView: View {
 
     struct Card: View {
         let d: Docket
+        @Environment(Store.self) private var store
         @State private var hover = false
         var body: some View {
+            let prefs = UiPrefs.shared
+            let fs = prefs.desktop.fontSize
+            let fields = Set(prefs.desktop.rowFields)
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    IdText(id: d.id)
+                    if fields.contains(.id) { IdText(id: d.id, size: fs.scaled(11.5)) }
+                    if fields.contains(.age) {
+                        Text(ago(d.updatedAt)).font(.system(size: fs.scaled(11))).foregroundStyle(.tertiary).monospacedDigit()
+                    }
                     Spacer()
-                    if let a = d.agent { AppAvatar(app: a.app, size: 16) }
+                    if fields.contains(.agent), let a = d.agent { AppAvatar(app: a.app, size: 16) }
                 }
-                Text(d.title).font(.system(size: 13, weight: .medium)).foregroundStyle(K.text).lineLimit(3).frame(maxWidth: .infinity, alignment: .leading)
+                Text(d.title).font(.system(size: fs.scaled(13), weight: .medium)).foregroundStyle(K.text).lineLimit(3).frame(maxWidth: .infinity, alignment: .leading)
+                if fields.contains(.repo), let repo = UiPrefs.docketRepo(d, state: store.state) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "folder").font(.system(size: 10))
+                        Text(repo).lineLimit(1)
+                    }
+                    .font(.system(size: fs.scaled(11)))
+                    .foregroundStyle(.secondary)
+                }
                 HStack(spacing: 6) {
-                    StatusIcon(status: d.status, size: 13)
+                    if fields.contains(.status) { StatusIcon(status: d.status, size: 13) }
                     if let l = d.live {
                         LiveIcon(state: l.state, size: 12)
-                        Text(l.state.word).font(.system(size: 11.5)).foregroundStyle(.secondary)
+                        Text(l.state.word).font(.system(size: fs.scaled(11.5))).foregroundStyle(.secondary)
                         StaleChip(live: l)
                     }
-                    if let why = d.hold {
-                        Label("On hold", systemImage: "pause.circle").font(.system(size: 11.5)).foregroundStyle(K.blocked).help(why)
+                    if fields.contains(.note), let why = d.hold {
+                        Label("On hold", systemImage: "pause.circle").font(.system(size: fs.scaled(11.5))).foregroundStyle(K.blocked).help(why)
                     }
                     Spacer()
-                    if let s = d.agent?.rexSession, !s.isEmpty { SessionIcon(name: s, size: 14) }
+                    if fields.contains(.session), let s = d.agent?.rexSession, !s.isEmpty { SessionIcon(name: s, size: 14) }
                 }
             }
             .padding(11)

@@ -1929,8 +1929,9 @@ mod tests {
             json!({ "repos": { "acme/api": { "checkout": wt, "post": { "auto": { "verdict": "approve", "max_lines": 100, "labels": "safe" } } } } }),
         )
         .unwrap();
-        let mtime = std::fs::metadata(super::super::config::path()).and_then(|m| m.modified()).ok().max(crate::settings::mtime());
-        shared.lock().review.config = Some((std::sync::Arc::new(cfg), mtime));
+        let rm = std::fs::metadata(super::super::config::path()).and_then(|m| m.modified()).ok();
+        let sm = crate::settings::mtime();
+        shared.lock().review.config = Some((std::sync::Arc::new(cfg), rm, sm));
         let key = "acme/api#42";
         let mut e = Pr {
             repo: "acme/api".into(),
@@ -2016,8 +2017,9 @@ esac
         unsafe { std::env::set_var("WH_GH", &gh) };
         let shared = Shared::new(crate::hub::test_core());
         let cfg = super::super::config::from_value(super::super::config::path(), json!({ "repos": { "acme/web": { "checkout": wt, "post": "ask" } } })).unwrap();
-        let mtime = std::fs::metadata(super::super::config::path()).and_then(|m| m.modified()).ok().max(crate::settings::mtime());
-        shared.lock().review.config = Some((std::sync::Arc::new(cfg), mtime));
+        let rm = std::fs::metadata(super::super::config::path()).and_then(|m| m.modified()).ok();
+        let sm = crate::settings::mtime();
+        shared.lock().review.config = Some((std::sync::Arc::new(cfg), rm, sm));
         let key = "acme/web#790";
         let mut e = Pr {
             repo: "acme/web".into(),

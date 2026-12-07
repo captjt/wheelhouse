@@ -1,4 +1,4 @@
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { forwardRef, memo, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { agentLabel, agentOfEntry, appName, entryBlock, get, liveAgents, paneRuntime, post, runtimeOf, runtimeTitle, staleAnswerReason, staleReason, type Docket, type DocketAgent, type EntryView, type Live } from "./api";
 import { AppAvatar, IconDown, IconFile, IconSend, IconTerminal, LiveIcon, liveWord } from "./icons";
 import { agoLong, stamp, useClock, useHub } from "./live";
@@ -270,22 +270,26 @@ function NowLine({ d, a, several, onTerminal }: { d: Docket; a?: DocketAgent; se
         {peek && !reason && <pre className="chat-peek">{tail || "…"}</pre>}
       </div>
     );
+  if (l.state === "done")
+    return (
+      <div className="chat-now done">
+        <LiveIcon state="done" size={14} />
+        <span>{app} finished its turn</span>
+      </div>
+    );
   return null;
 }
 
-export function ChatView({
-  d,
-  entries,
-  queued,
-  reload,
-  onArtifact,
-}: {
-  d: Docket;
-  entries: EntryView[];
-  queued: { id: number; body: string; at: string }[];
-  reload: () => void;
-  onArtifact: (e: EntryView) => void;
-}) {
+export const ChatView = forwardRef<
+  { focus: () => void },
+  {
+    d: Docket;
+    entries: EntryView[];
+    queued: { id: number; body: string; at: string }[];
+    reload: () => void;
+    onArtifact: (e: EntryView) => void;
+  }
+>(function ChatView({ d, entries, queued, reload, onArtifact }, ref) {
   const hub = useHub();
   const pane = usePane();
   const toast = useToast();
@@ -303,6 +307,7 @@ export function ChatView({
   const stick = useRef(true);
   const [below, setBelow] = useState(false);
   const box = useRef<HTMLTextAreaElement>(null);
+  useImperativeHandle(ref, () => ({ focus: () => box.current?.focus() }), []);
   const asks = (hub.state?.messages ?? []).filter((m) => m.docket === d.id);
   const tl = target?.live ?? (live.length ? null : d.live);
   const state = tl?.state;
@@ -430,50 +435,70 @@ export function ChatView({
         </button>
       )}
       {reason && <div className="chat-stale-bar">{reason}</div>}
-      <div className="chat-compose">
-        {several && (
-          <select className="chat-to" value={target?.block} onChange={(e) => setTo(e.target.value)} aria-label="Send to" title="Which agent this goes to">
-            {live.map((a) => (
-              <option key={a.block} value={a.block}>
-                {agentLabel(a)} · {appName(a.app)} · {runtimeTitle(runtimeOf(a.block))}
-              </option>
-            ))}
-          </select>
+      <div className={`chat-compose${several || showSteer ? " has-bar" : ""}`}>
+        {(several || showSteer) && (
+          <div className="chat-compose-bar">
+            {several && (
+              <select className="chat-to" value={target?.block} onChange={(e) => setTo(e.target.value)} aria-label="Send to" title="Which agent this goes to">
+                {live.map((a) => (
+                  <option key={a.block} value={a.block}>
+                    {agentLabel(a)} · {appName(a.app)} · {runtimeTitle(runtimeOf(a.block))}
+                  </option>
+                ))}
+              </select>
+            )}
+            {showSteer && (
+              <>
+                <span className="muted small">Enter queues</span>
+                <span className="spacer" />
+                <button className="chat-steer" disabled={!text.trim() || busy || !canSteer} onClick={() => send(true)} title={reason ?? `Send now: ${app} reads it at its next step, without waiting for the turn to end (⌘⇧↩)`}>
+                  Send now
+                </button>
+              </>
+            )}
+          </div>
         )}
-        <textarea
-          ref={box}
-          value={text}
-          rows={1}
-          placeholder={!tl ? `${app} isn't running` : state === "error" ? `${app} stopped with an error` : willQueue ? `Queue a message for ${app}…` : `Message ${app}…`}
-          disabled={!canSend}
-          onChange={(e) => {
-            setText(e.target.value);
-            const el = e.target;
-            el.style.height = "auto";
-            el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
-          }}
-          onKeyDown={(e) => {
-            // A keyboard: Enter sends (queues, while it works), Shift+Enter is a
-            // new line, ⌘⇧↩ sends now (steers). A phone: the buttons send.
-            if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && e.shiftKey) {
-              e.preventDefault();
-              send(true);
-            } else if (e.key === "Enter" && ((e.metaKey || e.ctrlKey) || (!e.shiftKey && !isPhone() && !e.nativeEvent.isComposing))) {
-              e.preventDefault();
-              send();
+        <div className="chat-compose-row">
+          <textarea
+            ref={box}
+            value={text}
+            rows={1}
+            placeholder={
+              !tl
+                ? `${app} isn't running`
+                : state === "error"
+                  ? `${app} stopped with an error`
+                  : willQueue
+                    ? `Queue for ${app}…`
+                    : state === "done"
+                      ? `Reply to ${app}…`
+                      : `Message ${app}…`
             }
-          }}
-        />
-        {showSteer && (
-          <button className="chat-steer" disabled={!text.trim() || busy || !canSteer} onClick={() => send(true)} title={reason ?? `Send now: ${app} reads it at its next step, without waiting for the turn to end (⌘⇧↩)`}>
-            Send now
+            disabled={!canSend}
+            onChange={(e) => {
+              setText(e.target.value);
+              const el = e.target;
+              el.style.height = "auto";
+              el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
+            }}
+            onKeyDown={(e) => {
+              // A keyboard: Enter sends (queues, while it works), Shift+Enter is a
+              // new line, ⌘⇧↩ sends now (steers). A phone: the buttons send.
+              if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && e.shiftKey) {
+                e.preventDefault();
+                send(true);
+              } else if (e.key === "Enter" && ((e.metaKey || e.ctrlKey) || (!e.shiftKey && !isPhone() && !e.nativeEvent.isComposing))) {
+                e.preventDefault();
+                send();
+              }
+            }}
+          />
+          <button className="chat-send" disabled={!text.trim() || busy || !canSend} onClick={() => send()} aria-label={willQueue ? "Queue it" : "Send"} title={reason ?? (willQueue ? `Queue it: it goes in when ${app}'s turn ends (↩)` : `Send to ${app}`)}>
+            <IconSend size={18} />
           </button>
-        )}
-        <button className="chat-send" disabled={!text.trim() || busy || !canSend} onClick={() => send()} aria-label={willQueue ? "Queue it" : "Send"} title={reason ?? (willQueue ? `Queue it: it goes in when ${app}'s turn ends (↩)` : `Send to ${app}`)}>
-          <IconSend size={18} />
-        </button>
+        </div>
       </div>
       {state && <span className="chat-state-sr">{liveWord(state)}</span>}
     </div>
   );
-}
+});

@@ -152,6 +152,21 @@ retire memories the way you can. The record shows who signed each one.
 `~/.local/state/wheelhouse` is readable only by you (0700). The keys, the
 database and the socket are 0600.
 
+### Test hubs never touch your real setup
+
+Any hub running with a non-default `WH_STATE` (such as a test hub or a second
+hub) refuses outward Setup actions unless pointed at stand-ins:
+
+- **Tailscale:** never runs the real `tailscale` binary to publish, unpublish,
+  or read your real tailnet identity unless `WH_TAILSCALE` is set.
+- **Hooks and skill:** never writes to your real `~/.claude` (or real
+  `CLAUDE_CONFIG_DIR`) unless `HOME` or `CLAUDE_CONFIG_DIR` points elsewhere.
+- **Keychain:** never reads or writes your real macOS Keychain unless
+  `WH_TEST_KEYCHAIN_DIR` is set.
+
+On a test hub without stand-ins, Setup endpoints return `409`, and the apps
+show those buttons disabled with the reason.
+
 ### Agents joining dockets
 
 Any agent on this Mac can join an open docket that isn't on hold with
@@ -177,8 +192,15 @@ reviews. Running as you, an agent can:
   caller that doesn't say which pane it's in counts as you, so it can approve
   prompts, post reviews or start agents. It can change Settings too: a gate to
   Auto, a repo's checks, a guide or brief. Settings refuses what reaches
-  outside (agents' programs, PATH, the wall) and keeps what each save
-  replaces, but it can't tell such a call from yours.
+  outside the wall: agents' programs and args, any extra argument to an agent
+  other than a model (`--model X` or `-m X`), `PATH`, `caches`, `extra_caches`,
+  `wall.mcp`, Lua functions, and writing or restoring `review.lua` or
+  `build.lua` over the API. Nothing sent to the API is run by LuaJIT. The one
+  exception is the migration you confirm (`POST /api/settings/migrate`): it
+  puts one fixed line, `-- moved to settings.json on <date>`, at the top of
+  `review.lua`, with nothing from the caller in it. Settings also keeps what
+  each save replaces in `~/.config/wheelhouse/.history/`, but it can't tell
+  such a call from yours.
 
 Two narrow gaps remain in what the hub itself does:
 

@@ -108,7 +108,7 @@ struct WhereItLives: View {
         Section {
             VStack(alignment: .leading, spacing: 6) {
                 Text("Saved in \(model.view?["file"].str ?? "settings.json"), laid over \(model.lua("build")) and \(model.lua("review")). A value set here wins over theirs, and \(model.revertLabel("build")) takes it back out. Whatever a save replaces is kept in \(model.view?["history"].str ?? "the history").")
-                Text("Agents' programs and arguments, PATH, caches, the wall and effort functions stay in the Lua: edit those there.")
+                Text("Custom Lua functions stay in review.lua or build.lua: edit them in Hub › Lua & Migration.")
                 VStack(alignment: .leading, spacing: 2) {
                     ForEach(["build", "review"], id: \.self) { p in
                         if let path = model.view?[p]["lua"].text {
@@ -247,12 +247,19 @@ struct SettingsHistorySheet: View {
                     .padding(.horizontal, 18).padding(.vertical, 8)
             }
             Divider()
+            let luaBackup = file == "review.lua" || file == "build.lua"
             HStack {
+                if luaBackup {
+                    Text("Reaches outside the wall: copy backups from ~/.config/wheelhouse/.history/ yourself.")
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                }
                 Spacer()
-                Button("Cancel") { dismiss() }
-                Button(restoring ? "Restoring…" : "Restore This Version") { restore() }
-                    .buttonStyle(.borderedProminent).tint(K.accent)
-                    .disabled(selected == nil || restoring)
+                Button(luaBackup ? "Close" : "Cancel") { dismiss() }
+                if !luaBackup {
+                    Button(restoring ? "Restoring…" : "Restore This Version") { restore() }
+                        .buttonStyle(.borderedProminent).tint(K.accent)
+                        .disabled(selected == nil || restoring)
+                }
             }
             .padding(16)
         }
@@ -373,12 +380,40 @@ struct OrdersSettings: View {
                         .font(.system(size: 11.5)).foregroundStyle(.secondary)
                 }
             }
+            let reviewExtra = model.unhandledEntries(section: "Review", handledKeys: Self.handledReviewKeys)
+                .filter { !($0["key"].str ?? "").hasPrefix("review.repos.") }
+            if !reviewExtra.isEmpty {
+                Section("Review settings") {
+                    ForEach(reviewExtra, id: \.["key"].str) { entry in
+                        RegistryEntryRow(entry: entry)
+                    }
+                }
+            }
+            let buildExtra = model.unhandledEntries(section: "Build", handledKeys: Self.handledBuildKeys)
+                .filter { !($0["key"].str ?? "").hasPrefix("build.repos.") }
+            if !buildExtra.isEmpty {
+                Section("Build settings") {
+                    ForEach(buildExtra, id: \.["key"].str) { entry in
+                        RegistryEntryRow(entry: entry)
+                    }
+                }
+            }
             WhereItLives()
         }
         .formStyle(.grouped)
-        .frame(width: 640, height: 680)
+        .frame(width: 660, height: 680)
         .task { await model.load() }
     }
+
+    private static let handledReviewKeys: Set<String> = [
+        "review.enabled", "review.paused", "review.post_override", "review.post", "review.max_rounds",
+    ]
+
+    private static let handledBuildKeys: Set<String> = [
+        "build.paused", "build.gates",
+        "build.prereview.loops", "build.fix_loops", "build.max_tasks",
+        "build.pr.draft", "build.update",
+    ]
 }
 
 struct OrderRow: View {
@@ -561,11 +596,15 @@ struct AgentsSettings: View {
             }
             if r.exists {
                 Section {
-                    LabeledContent {
-                        Text(r["reviewers"].array.map { "\($0["name"].str ?? "") (\(appName($0["agent"].str)))" }.joined(separator: ", "))
-                            .multilineTextAlignment(.trailing)
-                    } label: {
-                        Described(title: "Reviewers", text: "Each reviews blind, in its own pane. Their names, agents and effort are in \(model.lua("review")).")
+                    if let reviewersEntry = model.schemaEntry("review.reviewers") {
+                        RegistryEntryRow(entry: reviewersEntry)
+                    } else {
+                        LabeledContent {
+                            Text(r["reviewers"].array.map { "\($0["name"].str ?? "") (\(appName($0["agent"].str)))" }.joined(separator: ", "))
+                                .multilineTextAlignment(.trailing)
+                        } label: {
+                            Described(title: "Reviewers", text: "Each reviews blind, in its own pane.")
+                        }
                     }
                     agent("Checker", "checker", "Merges the reviewers' drafts into one review, and rates the merge risk.", part: "review")
                     stepper("Reviews at once", "max_rounds", value: r["max_rounds"].int ?? 3, range: 1 ... 8, path: ["max_rounds"], text: "More wait in the queue.", part: "review")
@@ -573,12 +612,53 @@ struct AgentsSettings: View {
                     Text("Review")
                 }
             }
+            let agentEntries = model.unhandledEntries(section: "Agents", handledKeys: Self.handledAgentKeys)
+            let effortEntries = agentEntries.filter { $0["type"]["kind"].str == "effort_rule" }
+            let cmdEntries = agentEntries.filter { $0["type"]["kind"].str == "agent_cfg" }
+            let otherAgentEntries = agentEntries.filter {
+                let k = $0["type"]["kind"].str ?? ""
+                return k != "effort_rule" && k != "agent_cfg"
+            }
+            if !effortEntries.isEmpty {
+                Section("Effort") {
+                    ForEach(effortEntries, id: \.["key"].str) { entry in
+                        RegistryEntryRow(entry: entry)
+                    }
+                }
+            }
+            if !cmdEntries.isEmpty {
+                Section("Agent commands") {
+                    ForEach(cmdEntries, id: \.["key"].str) { entry in
+                        RegistryEntryRow(entry: entry)
+                    }
+                }
+            }
+            if !otherAgentEntries.isEmpty {
+                Section("More agent settings") {
+                    ForEach(otherAgentEntries, id: \.["key"].str) { entry in
+                        RegistryEntryRow(entry: entry)
+                    }
+                }
+            }
+            let costEntries = model.unhandledEntries(section: "Costs", handledKeys: [])
+            if !costEntries.isEmpty {
+                Section("Costs") {
+                    ForEach(costEntries, id: \.["key"].str) { entry in
+                        RegistryEntryRow(entry: entry)
+                    }
+                }
+            }
             WhereItLives()
         }
         .formStyle(.grouped)
-        .frame(width: 600, height: 680)
+        .frame(width: 660, height: 680)
         .task { await model.load() }
     }
+
+    private static let handledAgentKeys: Set<String> = [
+        "runtime", "build.builder", "build.checker", "build.prereview.reviewers",
+        "review.reviewers", "review.checker",
+    ]
 
     private func agent(_ title: String, _ field: String, _ text: String, part: String = "build") -> some View {
         let cfg = part == "build" ? model.build : model.review
@@ -654,34 +734,56 @@ struct AgentsSettings: View {
 struct ReposSettings: View {
     @Environment(SettingsModel.self) private var model
     @AppStorage("settingsRepo") private var selected = ""
+    @State private var addingRepo = false
 
     var body: some View {
         let slugs = Array(Set(Array((model.build["repos"].object ?? [:]).keys) + Array((model.review["repos"].object ?? [:]).keys))).sorted()
         let current = slugs.contains(selected) ? selected : slugs.first
         HStack(spacing: 0) {
-            List(selection: Binding<String?>(get: { current }, set: { if let v = $0 { selected = v } })) {
-                Section("Repos") {
-                    ForEach(slugs, id: \.self) { s in
-                        Label(s, systemImage: "folder").tag(s)
+            VStack(spacing: 0) {
+                List(selection: Binding<String?>(get: { current }, set: { if let v = $0 { selected = v } })) {
+                    Section("Repos") {
+                        ForEach(slugs, id: \.self) { s in
+                            Label(s, systemImage: "folder").tag(s)
+                        }
                     }
                 }
+                .listStyle(.sidebar)
+                Divider()
+                HStack(spacing: 6) {
+                    Button { addingRepo = true } label: { Label("Add Repo…", systemImage: "plus") }
+                        .buttonStyle(.borderless)
+                        .help("Add a GitHub repo and its local checkout")
+                    Spacer()
+                }
+                .font(.system(size: 12))
+                .padding(.horizontal, 12).padding(.vertical, 8)
             }
-            .listStyle(.sidebar)
-            .frame(width: 210)
+            .frame(width: 220)
             Divider()
             Group {
                 if let current {
-                    RepoForm(slug: current).id(current)
+                    RepoForm(slug: current, onRemoved: {
+                        selected = slugs.first { $0 != current } ?? ""
+                    }).id(current)
                 } else if model.view != nil {
-                    ContentUnavailableView("No repos yet", systemImage: "folder", description: Text("Add each repo to build.lua or review.lua with its checkout. Then its notes, checks and review guide are set here."))
+                    ContentUnavailableView {
+                        Label("No repos yet", systemImage: "folder")
+                    } description: {
+                        Text("Add a repo with its local git checkout to set its notes, checks, effort, and review guide.")
+                    } actions: {
+                        Button("Add Repo…") { addingRepo = true }
+                            .buttonStyle(.borderedProminent).tint(K.accent)
+                    }
                 } else {
                     ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(width: 860, height: 680)
+        .frame(width: 880, height: 680)
         .task { await model.load() }
+        .sheet(isPresented: $addingRepo) { AddRepoSheet { slug in selected = slug } }
     }
 }
 
@@ -695,6 +797,7 @@ struct CheckSpec: Hashable, Identifiable {
 
 struct RepoForm: View {
     let slug: String
+    var onRemoved: (() -> Void)? = nil
     @Environment(SettingsModel.self) private var model
     @State private var notes = ""
     @State private var base = ""
@@ -706,6 +809,7 @@ struct RepoForm: View {
     @State private var editing: CheckSpec?
     @State private var adding = false
     @State private var selectedCheck: String?
+    @State private var confirmRemove = false
     @FocusState private var baseFocused: Bool
 
     private var b: JSON { model.build["repos"][slug] }
@@ -736,13 +840,33 @@ struct RepoForm: View {
         Form {
             ConfigProblems()
             Section {
-                LabeledContent("Checkout") {
-                    Text(b["checkout"].str ?? r["checkout"].str ?? "").font(.system(size: 12, design: .monospaced)).textSelection(.enabled)
+                if let entry = model.schemaEntry("build.repos.\(slug).checkout") ?? model.schemaEntry("review.repos.\(slug).checkout") {
+                    RegistryEntryRow(entry: entry, titleOverride: "Checkout")
+                } else {
+                    LabeledContent("Checkout") {
+                        Text(b["checkout"].str ?? r["checkout"].str ?? "").font(.system(size: 12, design: .monospaced)).textSelection(.enabled)
+                    }
                 }
+                let removeLock = (inBuild ? model.lockReason(for: "build.repos.\(slug).checkout") : nil)
+                    ?? (inReview ? model.lockReason(for: "review.repos.\(slug).checkout") : nil)
+                HStack {
+                    Text(protocolsSummary).font(.system(size: 11.5)).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Remove Repo…", role: .destructive) { confirmRemove = true }
+                        .controlSize(.small)
+                        .disabled(model.isBusy("repo.remove.\(slug)") || removeLock != nil)
+                        .help(removeLock ?? "Remove \(slug) from Settings (or hide it if defined in Lua)")
+                }
+                ErrorLine(key: "repo.remove.\(slug)")
             } header: {
                 Text(slug)
             } footer: {
-                Text("Where Builds make their worktrees and reviewers read the code. It's set in the Lua.").font(.system(size: 11.5)).foregroundStyle(.secondary)
+                Text("Where Builds make their worktrees and reviewers read the code.").font(.system(size: 11.5)).foregroundStyle(.secondary)
+            }
+            .confirmationDialog("Remove \(slug)?", isPresented: $confirmRemove) {
+                Button("Remove Repo", role: .destructive) { removeRepo() }
+            } message: {
+                Text("Removes \(slug) from settings.json (or hides it with false if it's still listed in review.lua or build.lua).")
             }
             Section {
                 let notesLock = (inBuild ? model.lockReason(for: "build.repos.\(slug).notes") : nil)
@@ -888,6 +1012,14 @@ struct RepoForm: View {
             if inReview {
                 ReviewGuidePicker(slug: slug).id("posting")
             }
+            let repoExtra = extraRepoEntries
+            if !repoExtra.isEmpty {
+                Section("More repo settings") {
+                    ForEach(repoExtra, id: \.["key"].str) { entry in
+                        RegistryEntryRow(entry: entry)
+                    }
+                }
+            }
             WhereItLives()
         }
         .formStyle(.grouped)
@@ -1010,6 +1142,69 @@ struct RepoForm: View {
                 base = t
                 baseBase = nil
                 baseConflict = nil
+            }
+        }
+    }
+
+    private var protocolsSummary: String {
+        switch (inBuild, inReview) {
+        case (true, true): "Enabled for Build and Review"
+        case (true, false): "Enabled for Build"
+        case (false, true): "Enabled for Review"
+        case (false, false): ""
+        }
+    }
+
+    private var extraRepoEntries: [JSON] {
+        let handled: Set<String> = [
+            "build.repos.\(slug).checkout",
+            "build.repos.\(slug).notes",
+            "build.repos.\(slug).base",
+            "build.repos.\(slug).plan",
+            "build.repos.\(slug).checks",
+            "review.repos.\(slug).checkout",
+            "review.repos.\(slug).notes",
+            "review.repos.\(slug).post",
+            "review.repos.\(slug).guides.review",
+        ]
+        guard let items = model.schema?["settings"].array else { return [] }
+        let bPrefix = "build.repos.\(slug)."
+        let rPrefix = "review.repos.\(slug)."
+        return items.filter { entry in
+            guard entry["access"].str != "hidden", let k = entry["key"].str, !k.contains("*") else { return false }
+            guard k.hasPrefix(bPrefix) || k.hasPrefix(rPrefix) else { return false }
+            return !handled.contains(k)
+        }
+    }
+
+    private func removeRepo() {
+        let key = "repo.remove.\(slug)"
+        Task {
+            var firstPatch: [String: Any] = [:]
+            if inBuild {
+                let inSettings = model.isSet("build", ["repos", slug])
+                firstPatch = SettingsPatch.merge(firstPatch, SettingsPatch.make("build", ["repos", slug], inSettings ? nil : false))
+            }
+            if inReview {
+                let inSettings = model.isSet("review", ["repos", slug])
+                firstPatch = SettingsPatch.merge(firstPatch, SettingsPatch.make("review", ["repos", slug], inSettings ? nil : false))
+            }
+            guard !firstPatch.isEmpty else { return }
+            let ok = await model.change(key, firstPatch)
+            guard ok else { return }
+            // If the repo still comes from review.lua or build.lua, hide it with `false`.
+            var hidePatch: [String: Any] = [:]
+            if model.build["repos"][slug].exists {
+                hidePatch = SettingsPatch.merge(hidePatch, SettingsPatch.make("build", ["repos", slug], false))
+            }
+            if model.review["repos"][slug].exists {
+                hidePatch = SettingsPatch.merge(hidePatch, SettingsPatch.make("review", ["repos", slug], false))
+            }
+            if !hidePatch.isEmpty {
+                let hidden = await model.change(key, hidePatch)
+                if hidden { onRemoved?() }
+            } else {
+                onRemoved?()
             }
         }
     }
@@ -1267,6 +1462,7 @@ struct PostingPicker: View {
 struct RuleEditor: View {
     let slug: String?
     let rule: JSON
+    var keyOverride: String? = nil
     @Environment(SettingsModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @State private var approve = true
@@ -1279,7 +1475,7 @@ struct RuleEditor: View {
     @State private var expectBase: [String: Any]?
 
     private var key: String { "rule.edit" }
-    private var schemaKey: String { slug.map { "review.repos.\($0).post" } ?? "review.post" }
+    private var schemaKey: String { keyOverride ?? slug.map { "review.repos.\($0).post" } ?? "review.post" }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -1341,9 +1537,10 @@ struct RuleEditor: View {
             return
         }
         problem = nil
-        let path = slug.map { ["repos", $0, "post"] } ?? ["post"]
+        let patch = keyOverride.map { SettingsLive.patchForDottedKey($0, value: v) }
+            ?? SettingsPatch.make("review", slug.map { ["repos", $0, "post"] } ?? ["post"], v)
         Task {
-            if await model.change(key, SettingsPatch.make("review", path, v), expectOverride: expectBase) { dismiss() }
+            if await model.change(key, patch, expectOverride: expectBase) { dismiss() }
         }
     }
 }
@@ -1405,6 +1602,8 @@ struct GuidesSettings: View {
     @State private var drafts: [String: String] = [:]
     @State private var creating = false
 
+    private static let slotsTag = "__guide_slots__"
+
     var body: some View {
         let docs = model.docs
         let groups: [(String, [SettingsDoc])] = [
@@ -1413,10 +1612,19 @@ struct GuidesSettings: View {
             ("Build's briefs", docs.filter { $0.kind == "brief" && $0.proto == "build" }),
             ("Review's briefs", docs.filter { $0.kind == "brief" && $0.proto == "review" }),
         ].filter { !$0.1.isEmpty }
-        let current = docs.first { $0.id == selected } ?? docs.first
+        let slotEntries = model.unhandledEntries(section: "Guides", handledKeys: ["docs.guides", "docs.briefs.build", "docs.briefs.review"])
+            .filter { !($0["key"].str ?? "").hasPrefix("review.repos.") }
+        let showingSlots = selected == Self.slotsTag && !slotEntries.isEmpty
+        let current = showingSlots ? nil : (docs.first { $0.id == selected } ?? docs.first)
+        let activeTag: String? = showingSlots ? Self.slotsTag : current?.id
         HStack(spacing: 0) {
             VStack(spacing: 0) {
-                List(selection: Binding<String?>(get: { current?.id }, set: { if let v = $0 { selected = v } })) {
+                List(selection: Binding<String?>(get: { activeTag }, set: { if let v = $0 { selected = v } })) {
+                    if !slotEntries.isEmpty {
+                        Section("Assignments") {
+                            Label("Guide slots", systemImage: "slider.horizontal.3").tag(Self.slotsTag)
+                        }
+                    }
                     ForEach(groups, id: \.0) { title, items in
                         Section(title) {
                             ForEach(items) { d in DocRow(d: d, unsaved: drafts[d.id] != nil).tag(d.id) }
@@ -1437,7 +1645,21 @@ struct GuidesSettings: View {
             .frame(width: 300)
             Divider()
             Group {
-                if let current {
+                if showingSlots {
+                    Form {
+                        ConfigProblems()
+                        Section {
+                            ForEach(slotEntries, id: \.["key"].str) { entry in
+                                RegistryEntryRow(entry: entry)
+                            }
+                        } header: {
+                            Text("Guide slots")
+                        } footer: {
+                            Text("Paths or inline text assigned to Build and Review guide slots. Leave blank for defaults; use false on Review slots to disable.").font(.system(size: 11.5)).foregroundStyle(.secondary)
+                        }
+                    }
+                    .formStyle(.grouped)
+                } else if let current {
                     DocEditor(doc: current, draft: Binding(get: { drafts[current.id] }, set: { drafts[current.id] = $0 }))
                         .id(current.id)
                 } else if model.view != nil {
@@ -1836,4 +2058,2286 @@ extension Notification.Name {
     static let snapshotGuideDraft = Notification.Name("wheelhouse.snapshotGuideDraft")
     static let snapshotRepoDraft = Notification.Name("wheelhouse.snapshotRepoDraft")
     static let snapshotCheck = Notification.Name("wheelhouse.snapshotCheck")
+}
+
+// ---- generic registry-driven settings renderer ----
+
+/// Lock badge shown when an environment variable overrides a setting.
+private struct EnvLockBadge: View {
+    let reason: String
+
+    var body: some View {
+        let envName = reason.hasPrefix("Set by ") ? String(reason.dropFirst("Set by ".count)) : nil
+        HStack(spacing: 4) {
+            Image(systemName: "lock.fill")
+                .font(.system(size: 9.5, weight: .medium))
+            if let envName {
+                Text("Set by")
+                    .font(.system(size: 10.5, weight: .medium))
+                Text(envName)
+                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(K.text)
+            } else {
+                Text(reason)
+                    .font(.system(size: 10.5, weight: .medium))
+            }
+        }
+        .foregroundStyle(K.muted)
+        .padding(.horizontal, 7).padding(.vertical, 2)
+        .background(K.recessed, in: Capsule())
+        .overlay(Capsule().strokeBorder(K.line2))
+    }
+}
+
+/// Revert link for a dotted registry key set in settings.json.
+private struct RegistryRevertLine: View {
+    let key: String
+    let source: String
+    let lock: String?
+    let restart: Bool
+    let envLock: String?
+    @Environment(SettingsModel.self) private var model
+
+    var body: some View {
+        let canRevert = source == "settings" && !SettingsLive.isDbKey(key)
+        if envLock != nil || canRevert || restart {
+            HStack(spacing: 8) {
+                if let envLock {
+                    EnvLockBadge(reason: envLock)
+                }
+                if canRevert {
+                    HStack(spacing: 6) {
+                        Text("Set here").foregroundStyle(K.muted)
+                        Text("·").foregroundStyle(K.faint)
+                        Button("Revert") {
+                            Task { await model.change(key, SettingsLive.patchForDottedKey(key, value: nil)) }
+                        }
+                        .buttonStyle(.link)
+                        .disabled(model.isBusy(key) || lock != nil)
+                        .help(lock ?? "Remove from settings.json so the Lua or default applies again")
+                    }
+                    .font(.system(size: 11.5))
+                }
+                if restart {
+                    Text("Takes effect on restart")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+}
+
+/// Renders ANY schema entry from `GET /api/settings/schema` by its `type.kind`.
+/// Supports all 18 `Kind`s in `SettingsLive.supportedSchemaKinds`, read-only
+/// values, env locks, and restart notices so any new Rust registry setting
+/// appears automatically with zero app code.
+struct RegistryEntryRow: View {
+    let entry: JSON
+    var titleOverride: String? = nil
+    @Environment(SettingsModel.self) private var model
+
+    var body: some View {
+        let key = entry["key"].str ?? ""
+        let label = titleOverride ?? defaultTitle(for: entry, key: key)
+        let help = entry["help"].str ?? ""
+        let kind = entry["type"]["kind"].str ?? ""
+        let access = entry["access"].str ?? "edit"
+        let source = entry["source"].str ?? "default"
+        let restart = entry["restart"].bool
+        let envLock = SettingsLive.envLockReason(for: entry)
+        let fileLock: String? = (kind == "secret" || kind == "lua_file" || kind == "doc") ? nil : model.lockReason(for: key)
+        let lock = envLock ?? fileLock
+
+        if kind == "lua_file" {
+            LuaFileSettingRow(entry: entry, label: label, help: help)
+        } else if access == "read_only" {
+            ReadOnlySettingRow(entry: entry, label: label, help: help, restart: restart)
+        } else {
+            VStack(alignment: .leading, spacing: 5) {
+                switch kind {
+                case "bool":
+                    BoolSettingRow(entry: entry, label: label, help: help, lock: lock)
+                case "int", "float", "duration":
+                    NumericSettingRow(entry: entry, label: label, help: help, lock: lock)
+                case "choice":
+                    ChoiceSettingRow(entry: entry, label: label, help: help, lock: lock)
+                case "text":
+                    TextSettingRow(entry: entry, label: label, help: help, lock: lock, monospaced: false)
+                case "path":
+                    PathSettingRow(entry: entry, label: label, help: help, lock: lock)
+                case "list":
+                    ListSettingRow(entry: entry, label: label, help: help, lock: lock)
+                case "agent":
+                    AgentSettingRow(entry: entry, label: label, help: help, lock: lock)
+                case "agent_cfg":
+                    AgentCfgSettingRow(entry: entry, label: label, help: help, lock: lock)
+                case "post_rule":
+                    GenericPostRuleRow(entry: entry, label: label, help: help, lock: lock)
+                case "effort_rule":
+                    EffortRuleRow(entry: entry, label: label, help: help, lock: lock)
+                case "gates":
+                    GenericGatesRow(entry: entry, label: label, help: help, lock: lock)
+                case "checks":
+                    GenericChecksRow(entry: entry, label: label, help: help, lock: lock)
+                case "prices":
+                    PricesSettingRow(entry: entry, label: label, help: help, lock: lock)
+                case "doc":
+                    DocSettingRow(entry: entry, label: label, help: help)
+                case "secret":
+                    SecretSettingRow(entry: entry, label: label, help: help)
+                case "lua_file":
+                    LuaFileSettingRow(entry: entry, label: label, help: help)
+                case "saved_views":
+                    SavedViewsSettingRow(entry: entry, label: label, help: help, lock: lock)
+                default:
+                    ReadOnlySettingRow(entry: entry, label: label, help: help, restart: restart)
+                }
+                if !["secret", "lua_file", "doc"].contains(kind) {
+                    RegistryRevertLine(key: key, source: source, lock: lock, restart: restart, envLock: envLock)
+                } else if restart {
+                    Text("Takes effect on restart").font(.system(size: 11)).foregroundStyle(.secondary)
+                }
+                ErrorLine(key: key)
+            }
+        }
+    }
+
+    private func defaultTitle(for entry: JSON, key: String) -> String {
+        let base = entry["label"].str ?? key
+        if key.hasPrefix("build.agents.") {
+            let name = String(key.dropFirst("build.agents.".count))
+            return "\(appName(name)) (Build)"
+        }
+        if key.hasPrefix("review.agents.") {
+            let name = String(key.dropFirst("review.agents.".count))
+            return "\(appName(name)) (Review)"
+        }
+        if key.hasPrefix("build.sources.linear.teams.") {
+            let team = String(key.dropFirst("build.sources.linear.teams.".count))
+            return "Linear team \(team)"
+        }
+        return base
+    }
+}
+
+private struct ReadOnlySettingRow: View {
+    let entry: JSON
+    let label: String
+    let help: String
+    let restart: Bool
+
+    var body: some View {
+        let val = entry["value"]
+        let envVar = entry["env"].text
+        let fromEnv = entry["source"].str == "env"
+        let source = entry["source"].str ?? "default"
+        let readonlyReason = entry["readonly_reason"].text
+        let formatted: (text: String, empty: Bool, mono: Bool) = {
+            switch val {
+            case .null:
+                return ("None", true, false)
+            case let .bool(b):
+                return (b ? "On" : "Off", false, false)
+            case let .string(s):
+                return s.isEmpty ? ("None", true, false) : (s, false, true)
+            case let .array(arr):
+                if arr.isEmpty { return ("None", true, false) }
+                let joined = arr.map { $0.str ?? SettingsLive.formatValue($0) }.joined(separator: ", ")
+                return (joined, false, true)
+            case let .object(obj):
+                let nonNull = obj.filter { !$0.value.isNull }
+                if nonNull.isEmpty { return ("None", true, false) }
+                var parts: [String] = []
+                if let p = obj["program"]?.text { parts.append(p) }
+                if case let .array(a) = obj["args"], !a.isEmpty { parts.append("args: " + a.compactMap(\.str).joined(separator: " ")) }
+                if case let .array(ea) = obj["extra_args"], !ea.isEmpty { parts.append("extra: " + ea.compactMap(\.str).joined(separator: " ")) }
+                if !parts.isEmpty { return (parts.joined(separator: " · "), false, true) }
+                return (SettingsLive.formatValue(val), false, true)
+            default:
+                return (SettingsLive.formatValue(val), false, true)
+            }
+        }()
+        VStack(alignment: .leading, spacing: 3) {
+            LabeledContent {
+                Text(formatted.text)
+                    .font(formatted.mono ? .system(size: 12, design: .monospaced) : .system(size: 12))
+                    .foregroundStyle(formatted.empty ? .secondary : .primary)
+                    .multilineTextAlignment(.trailing)
+                    .textSelection(.enabled)
+            } label: {
+                Described(title: label, text: help)
+            }
+            HStack(spacing: 8) {
+                if let envVar, fromEnv {
+                    EnvLockBadge(reason: "Set by \(envVar)")
+                } else if let envVar {
+                    Text(envVar)
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(K.muted)
+                } else if readonlyReason != nil {
+                    Text(source)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(K.muted)
+                        .padding(.horizontal, 6).padding(.vertical, 1)
+                        .background(K.recessed, in: Capsule())
+                        .overlay(Capsule().strokeBorder(K.line2))
+                }
+                if let readonlyReason {
+                    Text(readonlyReason).font(.system(size: 11)).foregroundStyle(.secondary)
+                }
+                if restart {
+                    Text("Takes effect on restart").font(.system(size: 10.5)).foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+}
+
+private struct BoolSettingRow: View {
+    let entry: JSON
+    let label: String
+    let help: String
+    let lock: String?
+    @Environment(SettingsModel.self) private var model
+
+    var body: some View {
+        let key = entry["key"].str ?? ""
+        let val = entry["value"].bool
+        Toggle(isOn: Binding(get: { val }, set: { next in
+            guard next != val else { return }
+            Task { await model.change(key, SettingsLive.patchForDottedKey(key, value: next)) }
+        })) {
+            Described(title: label, text: help)
+        }
+        .disabled(model.isBusy(key) || lock != nil)
+        .help(lock ?? "")
+    }
+}
+
+private struct NumericSettingRow: View {
+    let entry: JSON
+    let label: String
+    let help: String
+    let lock: String?
+    @Environment(SettingsModel.self) private var model
+    @State private var draft = ""
+    @State private var loaded = false
+    @State private var localError: String?
+
+    private var key: String { entry["key"].str ?? "" }
+    private var kind: String { entry["type"]["kind"].str ?? "int" }
+
+    private var serverText: String {
+        let v = entry["value"]
+        if v.isNull { return "" }
+        if kind == "float", let d = v.double {
+            return String(format: "%g", d)
+        }
+        return v.int.map(String.init) ?? v.str ?? ""
+    }
+
+    var body: some View {
+        let minI = kind == "duration" ? (entry["type"]["min_s"].int ?? 0) : (entry["type"]["min"].int ?? 0)
+        let maxI = kind == "duration" ? (entry["type"]["max_s"].int ?? 3600) : (entry["type"]["max"].int ?? 100)
+        let minF = entry["type"]["min"].double ?? 0
+        let maxF = entry["type"]["max"].double ?? 1
+        let useStepper = kind == "int" && (maxI - minI) <= 25
+
+        VStack(alignment: .leading, spacing: 4) {
+            if useStepper {
+                let current = entry["value"].int ?? minI
+                LabeledContent {
+                    Stepper(value: Binding(get: { current }, set: { v in
+                        Task { await model.change(key, SettingsLive.patchForDottedKey(key, value: v)) }
+                    }), in: minI ... maxI) {
+                        Text("\(current)").monospacedDigit()
+                    }
+                    .fixedSize()
+                    .disabled(model.isBusy(key) || lock != nil)
+                    .help(lock ?? "")
+                } label: {
+                    Described(title: label, text: help)
+                }
+            } else {
+                LabeledContent {
+                    HStack(spacing: 6) {
+                        TextField(label, text: $draft)
+                            .labelsHidden()
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 12.5, design: .monospaced))
+                            .frame(width: 96)
+                            .disabled(model.isBusy(key) || lock != nil)
+                            .help(lock ?? "")
+                            .onSubmit { apply(minI: minI, maxI: maxI, minF: minF, maxF: maxF) }
+                        if kind == "duration" {
+                            Text("s").font(.system(size: 12)).foregroundStyle(.secondary)
+                        }
+                        if draft.trimmingCharacters(in: .whitespaces) != serverText {
+                            Button("Save") { apply(minI: minI, maxI: maxI, minF: minF, maxF: maxF) }
+                                .controlSize(.small)
+                                .disabled(model.isBusy(key) || lock != nil)
+                        }
+                    }
+                } label: {
+                    Described(title: label, text: rangeNote(minI: minI, maxI: maxI, minF: minF, maxF: maxF))
+                }
+            }
+            if let localError {
+                Text(localError).font(.system(size: 11.5)).foregroundStyle(K.error)
+            }
+        }
+        .onAppear {
+            if !loaded {
+                draft = serverText
+                loaded = true
+            }
+        }
+        .onChange(of: serverText) { _, next in
+            draft = next
+            localError = nil
+        }
+    }
+
+    private func rangeNote(minI: Int, maxI: Int, minF: Double, maxF: Double) -> String {
+        if kind == "float" {
+            return "\(help) (\(String(format: "%g", minF))–\(String(format: "%g", maxF)))"
+        }
+        if kind == "duration" {
+            return "\(help) (\(minI)–\(maxI) s)"
+        }
+        return "\(help) (\(minI)–\(maxI))"
+    }
+
+    private func apply(minI: Int, maxI: Int, minF: Double, maxF: Double) {
+        let t = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.isEmpty, entry["default"].isNull {
+            localError = nil
+            Task { await model.change(key, SettingsLive.patchForDottedKey(key, value: nil)) }
+            return
+        }
+        if kind == "float" {
+            guard let d = Double(t), d.isFinite, d >= minF, d <= maxF else {
+                localError = "Enter a number from \(String(format: "%g", minF)) to \(String(format: "%g", maxF))."
+                return
+            }
+            localError = nil
+            Task { await model.change(key, SettingsLive.patchForDottedKey(key, value: d)) }
+        } else {
+            guard let n = Int(t), n >= minI, n <= maxI else {
+                localError = "Enter a whole number from \(minI) to \(maxI)."
+                return
+            }
+            localError = nil
+            Task { await model.change(key, SettingsLive.patchForDottedKey(key, value: n)) }
+        }
+    }
+}
+
+private struct ChoiceSettingRow: View {
+    let entry: JSON
+    let label: String
+    let help: String
+    let lock: String?
+    @Environment(SettingsModel.self) private var model
+
+    var body: some View {
+        let key = entry["key"].str ?? ""
+        let options = entry["type"]["options"].strings
+        let allowNull = entry["default"].isNull
+        let current = entry["value"].str ?? ""
+        Picker(selection: Binding(get: { current }, set: { next in
+            guard next != current else { return }
+            let val: Any? = next.isEmpty ? nil : next
+            Task { await model.change(key, SettingsLive.patchForDottedKey(key, value: val)) }
+        })) {
+            if allowNull {
+                Text("Default").tag("")
+            }
+            ForEach(options, id: \.self) { opt in
+                Text(choiceTitle(opt)).tag(opt)
+            }
+        } label: {
+            Described(title: label, text: help)
+        }
+        .fixedSize()
+        .disabled(model.isBusy(key) || lock != nil)
+        .help(lock ?? "")
+    }
+
+    private func choiceTitle(_ opt: String) -> String {
+        switch opt {
+        case "by_size": "By size"
+        case "herdr": "Herdr"
+        case "rex": "Rex"
+        case "claude": "Claude Code"
+        case "api": "Anthropic API"
+        default: opt.replacingOccurrences(of: "_", with: " ").capitalized
+        }
+    }
+}
+
+private struct TextSettingRow: View {
+    let entry: JSON
+    let label: String
+    let help: String
+    let lock: String?
+    let monospaced: Bool
+    @Environment(SettingsModel.self) private var model
+    @State private var draft = ""
+    @State private var loaded = false
+
+    private var key: String { entry["key"].str ?? "" }
+    private var multiline: Bool { entry["type"]["multiline"].bool }
+    private var serverText: String { entry["value"].str ?? "" }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if multiline {
+                Described(title: label, text: help)
+                Editor(text: $draft, placeholder: help, minHeight: 64, maxHeight: 160, onSubmit: { save() })
+                    .padding(6)
+                    .background(lock != nil ? K.recessed : K.main, in: RoundedRectangle(cornerRadius: 7))
+                    .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(K.line2))
+                    .disabled(lock != nil)
+                    .opacity(lock != nil ? 0.65 : 1)
+                    .help(lock ?? "")
+                HStack {
+                    Spacer()
+                    if draft != serverText {
+                        Button("Revert") { draft = serverText }.controlSize(.small)
+                        Button("Save") { save() }
+                            .controlSize(.small)
+                            .disabled(model.isBusy(key) || lock != nil)
+                    }
+                }
+            } else {
+                LabeledContent {
+                    HStack(spacing: 6) {
+                        TextField(label, text: $draft, prompt: Text(entry["default"].str ?? "default"))
+                            .labelsHidden()
+                            .textFieldStyle(.roundedBorder)
+                            .font(monospaced ? .system(size: 12, design: .monospaced) : .system(size: 12.5))
+                            .frame(width: 220)
+                            .disabled(model.isBusy(key) || lock != nil)
+                            .help(lock ?? "")
+                            .onSubmit { save() }
+                        if draft.trimmingCharacters(in: .whitespacesAndNewlines) != serverText.trimmingCharacters(in: .whitespacesAndNewlines) {
+                            Button("Save") { save() }
+                                .controlSize(.small)
+                                .disabled(model.isBusy(key) || lock != nil)
+                        }
+                    }
+                } label: {
+                    Described(title: label, text: help)
+                }
+            }
+        }
+        .onAppear {
+            if !loaded {
+                draft = serverText
+                loaded = true
+            }
+        }
+        .onChange(of: serverText) { _, next in
+            draft = next
+        }
+    }
+
+    private func save() {
+        let t = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let val: Any? = (t.isEmpty && entry["default"].isNull) ? nil : t
+        Task { await model.change(key, SettingsLive.patchForDottedKey(key, value: val)) }
+    }
+}
+
+private struct PathSettingRow: View {
+    let entry: JSON
+    let label: String
+    let help: String
+    let lock: String?
+    @Environment(SettingsModel.self) private var model
+    @State private var draft = ""
+    @State private var loaded = false
+
+    private var key: String { entry["key"].str ?? "" }
+    private var isReviewGuideSlot: Bool {
+        key.hasPrefix("review.guides.") || (key.hasPrefix("review.repos.") && key.contains(".guides."))
+    }
+    private var isDisabled: Bool { entry["value"] == .bool(false) }
+    private var serverText: String { entry["value"].str ?? "" }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            LabeledContent {
+                HStack(spacing: 6) {
+                    TextField(label, text: $draft, prompt: Text(isDisabled ? "Disabled" : "~/path/to/file"))
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12, design: .monospaced))
+                        .frame(width: 230)
+                        .disabled(model.isBusy(key) || lock != nil)
+                        .help(lock ?? "")
+                        .onSubmit { save() }
+                    if draft.trimmingCharacters(in: .whitespacesAndNewlines) != serverText.trimmingCharacters(in: .whitespacesAndNewlines) {
+                        Button("Save") { save() }
+                            .controlSize(.small)
+                            .disabled(model.isBusy(key) || lock != nil)
+                    }
+                    if isReviewGuideSlot {
+                        Button(isDisabled ? "Enable" : "Disable") {
+                            Task { await model.change(key, SettingsLive.patchForDottedKey(key, value: isDisabled ? nil : false)) }
+                        }
+                        .controlSize(.small)
+                        .disabled(model.isBusy(key) || lock != nil)
+                    }
+                }
+            } label: {
+                Described(title: label, text: isDisabled ? "\(help) Currently disabled (false)." : help)
+            }
+        }
+        .onAppear {
+            if !loaded {
+                draft = serverText
+                loaded = true
+            }
+        }
+        .onChange(of: entry["value"]) { _, _ in
+            draft = serverText
+        }
+    }
+
+    private func save() {
+        let t = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let val: Any? = t.isEmpty ? nil : t
+        Task { await model.change(key, SettingsLive.patchForDottedKey(key, value: val)) }
+    }
+}
+
+private struct ListSettingRow: View {
+    let entry: JSON
+    let label: String
+    let help: String
+    let lock: String?
+    @Environment(SettingsModel.self) private var model
+    @State private var newItem = ""
+
+    private var key: String { entry["key"].str ?? "" }
+    private var itemKind: String { entry["type"]["item"]["kind"].str ?? "text" }
+    private var items: [JSON] { entry["value"].array }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Described(title: label, text: help)
+            if itemKind == "agent" {
+                agentListBody
+            } else {
+                stringListBody
+            }
+        }
+    }
+
+    private var agentListBody: some View {
+        let minItems = key == "review.reviewers" ? 1 : 0
+        let maxItems = key == "review.reviewers" ? 4 : 8
+        return VStack(alignment: .leading, spacing: 6) {
+            ForEach(Array(items.enumerated()), id: \.offset) { idx, item in
+                let agentId = item.str ?? item["agent"].str ?? "claude"
+                let customName = item["name"].text
+                HStack(spacing: 8) {
+                    Picker("", selection: Binding(get: { agentId }, set: { next in
+                        updateAgent(at: idx, to: next)
+                    })) {
+                        ForEach(reviewAgents, id: \.self) { a in Text(appName(a)).tag(a) }
+                    }
+                    .labelsHidden()
+                    .frame(width: 150)
+                    .disabled(model.isBusy(key) || lock != nil)
+                    if let customName {
+                        Text(customName)
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button {
+                        removeItem(at: idx)
+                    } label: {
+                        Image(systemName: "minus.circle")
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(items.count <= minItems || model.isBusy(key) || lock != nil)
+                    .help(items.count <= minItems ? "At least \(minItems) reviewer is required" : "Remove")
+                }
+            }
+            if items.count < maxItems {
+                Menu {
+                    ForEach(reviewAgents, id: \.self) { a in
+                        Button(appName(a)) { appendAgent(a) }
+                    }
+                } label: {
+                    Label("Add Agent", systemImage: "plus")
+                }
+                .controlSize(.small)
+                .fixedSize()
+                .disabled(model.isBusy(key) || lock != nil)
+                .help(lock ?? "")
+            }
+        }
+    }
+
+    private var stringListBody: some View {
+        let strings = items.compactMap(\.str)
+        let isPath = itemKind == "path"
+        return VStack(alignment: .leading, spacing: 6) {
+            if !strings.isEmpty {
+                VStack(spacing: 0) {
+                    ForEach(Array(strings.enumerated()), id: \.offset) { idx, s in
+                        HStack(spacing: 8) {
+                            Text(s)
+                                .font(isPath ? .system(size: 12, design: .monospaced) : .system(size: 12.5))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .textSelection(.enabled)
+                            Spacer()
+                            Button {
+                                var next = strings
+                                next.remove(at: idx)
+                                Task { await model.change(key, SettingsLive.patchForDottedKey(key, value: next)) }
+                            } label: {
+                                Image(systemName: "minus.circle")
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(model.isBusy(key) || lock != nil)
+                        }
+                        .padding(.horizontal, 8).padding(.vertical, 5)
+                        if idx < strings.count - 1 { Divider().opacity(0.5) }
+                    }
+                }
+                .background(K.main, in: RoundedRectangle(cornerRadius: 6))
+                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(K.line2))
+            }
+            HStack(spacing: 6) {
+                TextField("Add", text: $newItem, prompt: Text(isPath ? "/path/to/folder" : "Add entry…"))
+                    .labelsHidden()
+                    .textFieldStyle(.roundedBorder)
+                    .font(isPath ? .system(size: 12, design: .monospaced) : .system(size: 12.5))
+                    .disabled(model.isBusy(key) || lock != nil)
+                    .onSubmit { addString(strings) }
+                Button("Add") { addString(strings) }
+                    .controlSize(.small)
+                    .disabled(newItem.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.isBusy(key) || lock != nil)
+            }
+        }
+    }
+
+    private func addString(_ current: [String]) {
+        let t = newItem.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return }
+        newItem = ""
+        let next = current + [t]
+        Task { await model.change(key, SettingsLive.patchForDottedKey(key, value: next)) }
+    }
+
+    private func updateAgent(at index: Int, to agent: String) {
+        var next: [Any] = items.map(\.any)
+        guard next.indices.contains(index) else { return }
+        if var dict = next[index] as? [String: Any] {
+            dict["agent"] = agent
+            next[index] = dict
+        } else {
+            next[index] = agent
+        }
+        Task { await model.change(key, SettingsLive.patchForDottedKey(key, value: next)) }
+    }
+
+    private func appendAgent(_ agent: String) {
+        var next: [Any] = items.map(\.any)
+        next.append(agent)
+        Task { await model.change(key, SettingsLive.patchForDottedKey(key, value: next)) }
+    }
+
+    private func removeItem(at index: Int) {
+        var next: [Any] = items.map(\.any)
+        guard next.indices.contains(index) else { return }
+        next.remove(at: index)
+        Task { await model.change(key, SettingsLive.patchForDottedKey(key, value: next)) }
+    }
+}
+
+private struct AgentSettingRow: View {
+    let entry: JSON
+    let label: String
+    let help: String
+    let lock: String?
+    @Environment(SettingsModel.self) private var model
+
+    var body: some View {
+        let key = entry["key"].str ?? ""
+        let options = entry["type"]["options"].strings.isEmpty ? reviewAgents : entry["type"]["options"].strings
+        let current = entry["value"].str ?? entry["value"]["agent"].str ?? "claude"
+        Picker(selection: Binding(get: { current }, set: { next in
+            guard next != current else { return }
+            Task { await model.change(key, SettingsLive.patchForDottedKey(key, value: ["agent": next])) }
+        })) {
+            ForEach(options, id: \.self) { a in Text(appName(a)).tag(a) }
+        } label: {
+            Described(title: label, text: help)
+        }
+        .fixedSize()
+        .disabled(model.isBusy(key) || lock != nil)
+        .help(lock ?? "")
+    }
+}
+
+private struct AgentCfgSettingRow: View {
+    let entry: JSON
+    let label: String
+    let help: String
+    let lock: String?
+    @Environment(SettingsModel.self) private var model
+    @State private var expanded = false
+    @State private var program = ""
+    @State private var args: [String] = []
+    @State private var extraArgs: [String] = []
+    @State private var newArg = ""
+    @State private var newExtraArg = ""
+    @State private var loaded = false
+
+    private var key: String { entry["key"].str ?? "" }
+
+    private var summary: String {
+        let v = entry["value"]
+        var parts: [String] = []
+        if let p = v["program"].text { parts.append(p) }
+        let a = v["args"].strings
+        if !a.isEmpty { parts.append("args: \(a.joined(separator: " "))") }
+        let ea = v["extra_args"].strings
+        if !ea.isEmpty { parts.append("extra: \(ea.joined(separator: " "))") }
+        return parts.isEmpty ? "Default" : parts.joined(separator: " · ")
+    }
+
+    var body: some View {
+        DisclosureGroup(isExpanded: $expanded) {
+            VStack(alignment: .leading, spacing: 10) {
+                LabeledContent("Program") {
+                    TextField("Program", text: $program, prompt: Text("default command"))
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12, design: .monospaced))
+                        .frame(width: 240)
+                        .disabled(lock != nil)
+                }
+                tokenList("Args (replaces defaults)", items: $args, input: $newArg, placeholder: "--flag")
+                tokenList("Extra args (appended)", items: $extraArgs, input: $newExtraArg, placeholder: "-m / gpt-5.6")
+                HStack {
+                    Spacer()
+                    Button("Save") { save() }
+                        .controlSize(.small)
+                        .buttonStyle(.borderedProminent).tint(K.accent)
+                        .disabled(model.isBusy(key) || lock != nil)
+                }
+            }
+            .padding(.top, 6)
+        } label: {
+            HStack {
+                Described(title: label, text: help)
+                Spacer(minLength: 8)
+                Text(summary)
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+        }
+        .onAppear { syncFromEntry() }
+        .onChange(of: entry["value"]) { _, _ in syncFromEntry() }
+    }
+
+    private func tokenList(_ title: String, items: Binding<[String]>, input: Binding<String>, placeholder: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.system(size: 11.5, weight: .medium)).foregroundStyle(.secondary)
+            if !items.wrappedValue.isEmpty {
+                HStack(spacing: 6) {
+                    ForEach(Array(items.wrappedValue.enumerated()), id: \.offset) { idx, tok in
+                        HStack(spacing: 4) {
+                            Text(tok).font(.system(size: 11.5, design: .monospaced))
+                            Button {
+                                items.wrappedValue.remove(at: idx)
+                            } label: {
+                                Image(systemName: "xmark.circle.fill").font(.system(size: 11))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(lock != nil)
+                        }
+                        .padding(.horizontal, 6).padding(.vertical, 2)
+                        .background(K.recessed, in: RoundedRectangle(cornerRadius: 5))
+                        .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(K.line2))
+                    }
+                }
+            }
+            HStack(spacing: 6) {
+                TextField(title, text: input, prompt: Text(placeholder))
+                    .labelsHidden()
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 12, design: .monospaced))
+                    .disabled(lock != nil)
+                    .onSubmit { appendToken(to: items, from: input) }
+                Button("Add") { appendToken(to: items, from: input) }
+                    .controlSize(.small)
+                    .disabled(input.wrappedValue.trimmingCharacters(in: .whitespaces).isEmpty || lock != nil)
+            }
+        }
+    }
+
+    private func appendToken(to items: Binding<[String]>, from input: Binding<String>) {
+        let t = input.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return }
+        items.wrappedValue.append(t)
+        input.wrappedValue = ""
+    }
+
+    private func syncFromEntry() {
+        let v = entry["value"]
+        program = v["program"].str ?? ""
+        args = v["args"].strings
+        extraArgs = v["extra_args"].strings
+        loaded = true
+    }
+
+    private func save() {
+        let p = program.trimmingCharacters(in: .whitespacesAndNewlines)
+        var obj: [String: Any] = [:]
+        if !p.isEmpty { obj["program"] = p } else if entry["value"]["program"].exists { obj["program"] = NSNull() }
+        if !args.isEmpty { obj["args"] = args } else if entry["value"]["args"].exists { obj["args"] = NSNull() }
+        if !extraArgs.isEmpty { obj["extra_args"] = extraArgs } else if entry["value"]["extra_args"].exists { obj["extra_args"] = NSNull() }
+        let val: Any? = obj.isEmpty ? nil : obj
+        Task { await model.change(key, SettingsLive.patchForDottedKey(key, value: val)) }
+    }
+}
+
+private struct GenericPostRuleRow: View {
+    let entry: JSON
+    let label: String
+    let help: String
+    let lock: String?
+    @Environment(SettingsModel.self) private var model
+    @State private var editing = false
+
+    private var key: String { entry["key"].str ?? "" }
+
+    var body: some View {
+        let v = entry["value"]
+        let isFn = entry["lua_fn"].bool || v["$fn"].exists
+        let allowNull = entry["default"].isNull
+        let mode: String = {
+            if isFn { return "fn" }
+            if v.isNull { return allowNull ? "default" : "ask" }
+            if let s = v.str { return s }
+            if v["auto"].exists { return "rule" }
+            return "ask"
+        }()
+        let subtitle: String = {
+            if let note = entry["fn_note"].text {
+                return "\(note.prefix(1).uppercased())\(note.dropFirst()). Pick Ask, Auto, or When… to replace it here."
+            }
+            return help
+        }()
+        VStack(alignment: .leading, spacing: 4) {
+            Picker(selection: Binding(get: { mode }, set: { next in
+                switch next {
+                case "rule": editing = true
+                case "default": Task { await model.change(key, SettingsLive.patchForDottedKey(key, value: nil)) }
+                case "ask", "auto": Task { await model.change(key, SettingsLive.patchForDottedKey(key, value: next)) }
+                default: break
+                }
+            })) {
+                if allowNull { Text("Inherit").tag("default") }
+                Text("Ask").tag("ask")
+                Text("Auto").tag("auto")
+                Text("When…").tag("rule")
+            } label: {
+                Described(title: label, text: subtitle)
+            }
+            .pickerStyle(.segmented)
+            .fixedSize()
+            .disabled(model.isBusy(key) || lock != nil)
+            .help(lock ?? "")
+            if mode == "rule" {
+                Button("Edit the Rule…") { editing = true }
+                    .buttonStyle(.link)
+                    .font(.system(size: 11.5))
+                    .disabled(lock != nil)
+            }
+        }
+        .sheet(isPresented: $editing) {
+            RuleEditor(slug: nil, rule: v["auto"], keyOverride: key)
+        }
+    }
+}
+
+private struct EffortRuleRow: View {
+    let entry: JSON
+    let label: String
+    let help: String
+    let lock: String?
+    @Environment(SettingsModel.self) private var model
+    @State private var editingTiers = false
+
+    private var key: String { entry["key"].str ?? "" }
+    private var levels: [String] {
+        let fromSchema = entry["type"]["levels"].strings
+        return fromSchema.isEmpty ? SettingsLive.effortLevels : fromSchema
+    }
+
+    var body: some View {
+        let v = entry["value"]
+        let isFn = entry["lua_fn"].bool || v["$fn"].exists
+        let mode: String = {
+            if isFn { return "fn" }
+            if v.isNull || v == .bool(false) { return "default" }
+            if v.str != nil { return "fixed" }
+            if v["by_size"].exists { return "by_size" }
+            return "default"
+        }()
+        let subtitle: String = {
+            if let note = entry["fn_note"].text {
+                return "\(note.prefix(1).uppercased())\(note.dropFirst()). Pick Default, Fixed, or By PR Size to set it here instead."
+            }
+            if mode == "by_size" {
+                return "\(help) (\(bySizeSummary(v)))"
+            }
+            return help
+        }()
+        VStack(alignment: .leading, spacing: 5) {
+            Picker(selection: Binding(get: { mode }, set: { next in
+                switch next {
+                case "default":
+                    Task { await model.change(key, SettingsLive.patchForDottedKey(key, value: nil)) }
+                case "fixed":
+                    let lvl = v.str ?? "high"
+                    Task { await model.change(key, SettingsLive.patchForDottedKey(key, value: lvl)) }
+                case "by_size":
+                    editingTiers = true
+                default: break
+                }
+            })) {
+                Text("Default").tag("default")
+                Text("Fixed").tag("fixed")
+                Text("By PR Size…").tag("by_size")
+            } label: {
+                Described(title: label, text: subtitle)
+            }
+            .pickerStyle(.segmented)
+            .fixedSize()
+            .disabled(model.isBusy(key) || lock != nil)
+            .help(lock ?? "")
+
+            if mode == "fixed" {
+                let currentLevel = v.str ?? "high"
+                HStack(spacing: 8) {
+                    Text("Level").font(.system(size: 11.5)).foregroundStyle(.secondary)
+                    Picker("Level", selection: Binding(get: { currentLevel }, set: { next in
+                        guard next != currentLevel else { return }
+                        Task { await model.change(key, SettingsLive.patchForDottedKey(key, value: next)) }
+                    })) {
+                        ForEach(levels, id: \.self) { l in Text(l).tag(l) }
+                    }
+                    .labelsHidden()
+                    .frame(width: 110)
+                    .disabled(model.isBusy(key) || lock != nil)
+                }
+            } else if mode == "by_size" {
+                Button("Edit Size Tiers…") { editingTiers = true }
+                    .buttonStyle(.link)
+                    .font(.system(size: 11.5))
+                    .disabled(lock != nil)
+            }
+        }
+        .sheet(isPresented: $editingTiers) {
+            EffortRuleSheet(key: key, title: label, value: v, levels: levels)
+        }
+    }
+
+    private func bySizeSummary(_ v: JSON) -> String {
+        let tiers = v["by_size"].array.compactMap { t -> String? in
+            guard let n = t["max_lines"].int, let l = t["level"].str else { return nil }
+            return "≤\(n): \(l)"
+        }
+        let fb = v["default"].str ?? "high"
+        return (tiers + ["else \(fb)"]).joined(separator: ", ")
+    }
+}
+
+struct EffortRuleSheet: View {
+    let key: String
+    let title: String
+    let value: JSON
+    let levels: [String]
+    @Environment(SettingsModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    @State private var tiers: [(id: UUID, maxLines: String, level: String)] = []
+    @State private var fallback = "xhigh"
+    @State private var problem: String?
+    @State private var expectBase: [String: Any]?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text("\(title) by PR size").font(.system(size: 14, weight: .semibold)).padding([.horizontal, .top], 20)
+            Form {
+                Section("Size tiers (changed lines)") {
+                    ForEach($tiers, id: \.id) { $tier in
+                        HStack(spacing: 8) {
+                            Text("Up to").font(.system(size: 12)).foregroundStyle(.secondary)
+                            TextField("Lines", text: $tier.maxLines, prompt: Text("200"))
+                                .labelsHidden()
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 12.5, design: .monospaced))
+                                .frame(width: 80)
+                            Text("lines →").font(.system(size: 12)).foregroundStyle(.secondary)
+                            Picker("Level", selection: $tier.level) {
+                                ForEach(levels, id: \.self) { l in Text(l).tag(l) }
+                            }
+                            .labelsHidden()
+                            .frame(width: 110)
+                            Spacer()
+                            Button {
+                                tiers.removeAll { $0.id == tier.id }
+                            } label: {
+                                Image(systemName: "minus.circle")
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(tiers.count <= 1)
+                        }
+                    }
+                    Button {
+                        tiers.append((UUID(), "800", "high"))
+                    } label: {
+                        Label("Add Tier", systemImage: "plus")
+                    }
+                    .controlSize(.small)
+                }
+                Section("Larger PRs") {
+                    Picker("Default level", selection: $fallback) {
+                        ForEach(levels, id: \.self) { l in Text(l).tag(l) }
+                    }
+                }
+                if let problem {
+                    Text(problem).font(.system(size: 11.5)).foregroundStyle(K.error)
+                }
+                ErrorLine(key: key)
+            }
+            .formStyle(.grouped)
+            .scrollDisabled(true)
+            Text("Tiers are sorted from smallest to largest; the first tier with lines ≤ max_lines applies, else the default level.")
+                .font(.system(size: 11.5)).foregroundStyle(.secondary).padding(.horizontal, 20)
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Save") { save() }
+                    .buttonStyle(.borderedProminent).tint(K.accent)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(model.isBusy(key))
+            }
+            .padding(20)
+        }
+        .frame(width: 480)
+        .onAppear {
+            model.errors[key] = nil
+            model.conflicts[key] = nil
+            expectBase = SettingsLive.captureExpect(schema: model.schema, keys: [key], fallback: NSNull())
+            let existing = value["by_size"].array.compactMap { t -> (UUID, String, String)? in
+                guard let n = t["max_lines"].int, let l = t["level"].str else { return nil }
+                return (UUID(), String(n), l)
+            }
+            tiers = existing.isEmpty ? [(UUID(), "200", "medium"), (UUID(), "800", "high")] : existing
+            fallback = value["default"].str ?? "xhigh"
+        }
+    }
+
+    private func save() {
+        let built = SettingsLive.effortRuleValue(
+            mode: "by_size",
+            fixed: "",
+            tiers: tiers.map { ($0.maxLines, $0.level) },
+            fallback: fallback,
+        )
+        guard let v = built.value else {
+            problem = built.error
+            return
+        }
+        problem = nil
+        Task {
+            if await model.change(key, SettingsLive.patchForDottedKey(key, value: v), expectOverride: expectBase) {
+                dismiss()
+            }
+        }
+    }
+}
+
+private struct GenericGatesRow: View {
+    let entry: JSON
+    let label: String
+    let help: String
+    let lock: String?
+    @Environment(SettingsModel.self) private var model
+
+    var body: some View {
+        let key = entry["key"].str ?? "build.gates"
+        let gateKeys = entry["type"]["keys"].strings
+        let values = entry["value"].object ?? [:]
+        VStack(alignment: .leading, spacing: 6) {
+            Described(title: label, text: help)
+            ForEach(gateKeys, id: \.self) { gk in
+                let cur = values[gk]?.str ?? "ask"
+                Picker(selection: Binding(get: { cur }, set: { next in
+                    guard next != cur else { return }
+                    Task { await model.change("\(key).\(gk)", SettingsLive.patchForDottedKey("\(key).\(gk)", value: next)) }
+                })) {
+                    Text("Ask").tag("ask")
+                    Text("Auto").tag("auto")
+                } label: {
+                    Text(gk.replacingOccurrences(of: "_", with: " ").capitalized)
+                }
+                .pickerStyle(.segmented)
+                .fixedSize()
+                .disabled(model.isBusy("\(key).\(gk)") || lock != nil)
+            }
+        }
+    }
+}
+
+private struct GenericChecksRow: View {
+    let entry: JSON
+    let label: String
+    let help: String
+    let lock: String?
+    @Environment(SettingsModel.self) private var model
+    @State private var adding = false
+    @State private var newName = ""
+    @State private var newRun = ""
+
+    private var key: String { entry["key"].str ?? "" }
+
+    var body: some View {
+        let dict = entry["value"].object ?? [:]
+        let names = dict.keys.sorted()
+        VStack(alignment: .leading, spacing: 6) {
+            Described(title: label, text: help)
+            ForEach(names, id: \.self) { name in
+                let c = dict[name] ?? .null
+                let cmd = c.str ?? c["run"].str ?? ""
+                HStack(spacing: 8) {
+                    Text(name).font(.system(size: 12, weight: .medium, design: .monospaced))
+                    Text(cmd).font(.system(size: 12, design: .monospaced)).foregroundStyle(.secondary).lineLimit(1)
+                    Spacer()
+                    Button {
+                        Task { await model.change(key, SettingsLive.patchForDottedKey("\(key).\(name)", value: nil)) }
+                    } label: {
+                        Image(systemName: "minus.circle")
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(model.isBusy(key) || lock != nil)
+                }
+            }
+            if adding {
+                HStack(spacing: 6) {
+                    TextField("Name", text: $newName, prompt: Text("test"))
+                        .labelsHidden().textFieldStyle(.roundedBorder).frame(width: 90)
+                        .font(.system(size: 12, design: .monospaced))
+                    TextField("Command", text: $newRun, prompt: Text("cargo test"))
+                        .labelsHidden().textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12, design: .monospaced))
+                    Button("Add") {
+                        let n = newName.trimmingCharacters(in: .whitespaces)
+                        let r = newRun.trimmingCharacters(in: .whitespaces)
+                        guard SettingsPatch.validCheckName(n), !r.isEmpty else { return }
+                        newName = ""
+                        newRun = ""
+                        adding = false
+                        Task {
+                            await model.change(key, SettingsLive.patchForDottedKey("\(key).\(n)", value: SettingsPatch.check(run: r, required: true, timeout: 1200)))
+                        }
+                    }
+                    .controlSize(.small)
+                    .disabled(lock != nil)
+                }
+            } else {
+                Button { adding = true } label: { Label("Add Check", systemImage: "plus") }
+                    .controlSize(.small)
+                    .disabled(lock != nil)
+            }
+        }
+    }
+}
+
+private struct PriceEntryItem: Identifiable {
+    var id: String { "\(provider)/\(modelName)" }
+    let provider: String
+    let modelName: String
+    let input: Double?
+    let cacheRead: Double?
+    let cacheWrite: Double?
+    let output: Double?
+    let cacheWrite1h: Double?
+}
+
+private struct PricesSettingRow: View {
+    let entry: JSON
+    let label: String
+    let help: String
+    let lock: String?
+    @Environment(SettingsModel.self) private var model
+    @State private var editing: PriceEntryItem?
+    @State private var adding = false
+
+    private var key: String { entry["key"].str ?? "prices" }
+
+    private var rows: [PriceEntryItem] {
+        var out: [PriceEntryItem] = []
+        let providers = entry["value"].object ?? [:]
+        for prov in providers.keys.sorted() {
+            let models = providers[prov]?.object ?? [:]
+            for m in models.keys.sorted() {
+                let p = models[m] ?? .null
+                out.append(PriceEntryItem(
+                    provider: prov,
+                    modelName: m,
+                    input: p["input"].double,
+                    cacheRead: p["cache_read"].double,
+                    cacheWrite: p["cache_write"].double,
+                    output: p["output"].double,
+                    cacheWrite1h: p["cache_write_1h"].double,
+                ))
+            }
+        }
+        return out
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Described(title: label, text: help)
+            if rows.isEmpty {
+                Text("No overrides yet. Built-in provider prices are used.")
+                    .font(.system(size: 11.5)).foregroundStyle(.secondary)
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(Array(rows.enumerated()), id: \.element.id) { idx, item in
+                        HStack(spacing: 8) {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("\(item.provider) / \(item.modelName)")
+                                    .font(.system(size: 12, weight: .medium, design: .monospaced))
+                                Text(priceSummary(item))
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("Edit") { editing = item }
+                                .controlSize(.small)
+                                .disabled(lock != nil)
+                            Button {
+                                Task { await model.change(key, ["prices": [item.provider: [item.modelName: NSNull()]]]) }
+                            } label: {
+                                Image(systemName: "minus.circle")
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(model.isBusy(key) || lock != nil)
+                        }
+                        .padding(.horizontal, 8).padding(.vertical, 6)
+                        if idx < rows.count - 1 { Divider().opacity(0.5) }
+                    }
+                }
+                .background(K.main, in: RoundedRectangle(cornerRadius: 6))
+                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(K.line2))
+            }
+            Button { adding = true } label: { Label("Add Model Price…", systemImage: "plus") }
+                .controlSize(.small)
+                .disabled(lock != nil)
+                .help(lock ?? "")
+        }
+        .sheet(isPresented: $adding) { PriceEditorSheet(existing: nil) }
+        .sheet(item: $editing) { item in PriceEditorSheet(existing: item) }
+    }
+
+    private func priceSummary(_ item: PriceEntryItem) -> String {
+        let fmt: (String, Double?) -> String? = { k, v in v.map { "\(k) $\(String(format: "%g", $0))" } }
+        return [
+            fmt("in", item.input),
+            fmt("read", item.cacheRead),
+            fmt("write", item.cacheWrite),
+            fmt("out", item.output),
+            fmt("1h", item.cacheWrite1h),
+        ].compactMap { $0 }.joined(separator: " · ") + " / MTok"
+    }
+}
+
+private struct PriceEditorSheet: View {
+    let existing: PriceEntryItem?
+    @Environment(SettingsModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    @State private var provider = "anthropic"
+    @State private var modelName = ""
+    @State private var input = ""
+    @State private var cacheRead = ""
+    @State private var cacheWrite = ""
+    @State private var output = ""
+    @State private var cacheWrite1h = ""
+    @State private var problem: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text(existing == nil ? "Add model price ($ / million tokens)" : "Edit \(existing?.modelName ?? "") price")
+                .font(.system(size: 14, weight: .semibold))
+                .padding([.horizontal, .top], 20)
+            Form {
+                TextField("Provider", text: $provider, prompt: Text("anthropic"))
+                    .disabled(existing != nil)
+                    .font(.system(size: 12.5, design: .monospaced))
+                TextField("Model", text: $modelName, prompt: Text("Opus 5.5"))
+                    .disabled(existing != nil)
+                    .font(.system(size: 12.5, design: .monospaced))
+                TextField("Input ($/MTok)", text: $input, prompt: Text("4.0"))
+                TextField("Cache read ($/MTok)", text: $cacheRead, prompt: Text("0.20"))
+                TextField("Cache write ($/MTok)", text: $cacheWrite, prompt: Text("5.0"))
+                TextField("Output ($/MTok)", text: $output, prompt: Text("20.0"))
+                TextField("1h cache write (optional)", text: $cacheWrite1h, prompt: Text("optional"))
+                if let problem {
+                    Text(problem).font(.system(size: 11.5)).foregroundStyle(K.error)
+                }
+                ErrorLine(key: "prices")
+            }
+            .formStyle(.grouped)
+            .scrollDisabled(true)
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Save") { save() }
+                    .buttonStyle(.borderedProminent).tint(K.accent)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(model.isBusy("prices"))
+            }
+            .padding(20)
+        }
+        .frame(width: 460)
+        .onAppear {
+            model.errors["prices"] = nil
+            if let e = existing {
+                provider = e.provider
+                modelName = e.modelName
+                input = e.input.map { String(format: "%g", $0) } ?? ""
+                cacheRead = e.cacheRead.map { String(format: "%g", $0) } ?? ""
+                cacheWrite = e.cacheWrite.map { String(format: "%g", $0) } ?? ""
+                output = e.output.map { String(format: "%g", $0) } ?? ""
+                cacheWrite1h = e.cacheWrite1h.map { String(format: "%g", $0) } ?? ""
+            }
+        }
+    }
+
+    private func save() {
+        let p = provider.trimmingCharacters(in: .whitespacesAndNewlines)
+        let m = modelName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !p.isEmpty, !m.isEmpty else {
+            problem = "Provider and model name are required."
+            return
+        }
+        var obj: [String: Any] = [:]
+        for (k, raw) in [("input", input), ("cache_read", cacheRead), ("cache_write", cacheWrite), ("output", output), ("cache_write_1h", cacheWrite1h)] {
+            let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if t.isEmpty { continue }
+            guard let n = Double(t), n.isFinite, n >= 0, n <= 10_000 else {
+                problem = "\(k) must be a number from 0 to 10000."
+                return
+            }
+            obj[k] = n
+        }
+        guard !obj.isEmpty else {
+            problem = "Enter at least one price field."
+            return
+        }
+        problem = nil
+        Task {
+            if await model.change("prices", ["prices": [p: [m: obj]]]) { dismiss() }
+        }
+    }
+}
+
+private struct DocSettingRow: View {
+    let entry: JSON
+    let label: String
+    let help: String
+    @AppStorage("settingsTab") private var tab = "general"
+
+    var body: some View {
+        let count = entry["value"].array.count
+        LabeledContent {
+            HStack(spacing: 8) {
+                Text("\(count) file\(count == 1 ? "" : "s")")
+                    .font(.system(size: 12)).foregroundStyle(.secondary)
+                Button("Open in Guides & Briefs") { tab = "guides" }
+                    .controlSize(.small)
+            }
+        } label: {
+            Described(title: label, text: help)
+        }
+    }
+}
+
+private struct SecretSettingRow: View {
+    let entry: JSON
+    let label: String
+    let help: String
+    @Environment(SettingsModel.self) private var model
+    @State private var draft = ""
+    @State private var busy = false
+    @State private var error: String?
+
+    private var key: String { entry["key"].str ?? "" }
+    private var secretName: String {
+        switch key {
+        case "linear.api_key": "linear"
+        case "memory.anthropic_key": "anthropic"
+        default: key.split(separator: ".").last.map(String.init) ?? key
+        }
+    }
+
+    var body: some View {
+        let configured = entry["value"]["configured"].bool
+        let source = entry["value"]["source"].str ?? "none"
+        let envVar = entry["locked_by"].text ?? model.setup?["secrets"][secretName]["locked_by"].text ?? entry["env"].text
+        let disabledReason = SettingsLive.secretDisabledReason(entry: entry, setup: model.setup, secretName: secretName)
+        let footerReason = SettingsLive.secretFooterReason(entry: entry, setup: model.setup, secretName: secretName)
+        let locked = disabledReason != nil
+        let noteText = source == "env"
+            ? "Takes precedence over the Keychain."
+            : "Kept in your login Keychain; never shown again."
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .top, spacing: 8) {
+                Described(title: label, text: noteText)
+                Spacer(minLength: 8)
+                if source == "env", let envVar {
+                    EnvLockBadge(reason: "Set by \(envVar)")
+                } else {
+                    Chip(
+                        text: configured ? "Saved in Keychain" : "Not set",
+                        color: configured ? K.working : K.faint,
+                    )
+                }
+            }
+            if let footerReason {
+                Label(footerReason, systemImage: "lock.fill")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+            } else if !locked {
+                HStack(spacing: 6) {
+                    SecureField(configured ? "Enter new key to replace…" : "Paste API key…", text: $draft)
+                        .textFieldStyle(.roundedBorder)
+                        .disabled(locked || busy)
+                        .onSubmit { save() }
+                    Button(busy ? "Saving…" : "Save") { save() }
+                        .controlSize(.small)
+                        .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || locked || busy)
+                    if configured, source == "keychain" {
+                        Button("Clear", role: .destructive) { clear() }
+                            .controlSize(.small)
+                            .disabled(locked || busy)
+                    }
+                }
+            }
+            if let error {
+                Label(error, systemImage: "exclamationmark.triangle.fill")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(K.error)
+                    .textSelection(.enabled)
+            }
+        }
+    }
+
+    private func save() {
+        let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !busy else { return }
+        busy = true
+        error = nil
+        Task {
+            do {
+                _ = try await model.setSecret(name: secretName, value: trimmed, clear: false)
+                draft = ""
+                Store.shared.toast("Saved \(label) to Keychain")
+            } catch {
+                self.error = Store.words(error)
+            }
+            busy = false
+        }
+    }
+
+    private func clear() {
+        guard !busy else { return }
+        busy = true
+        error = nil
+        Task {
+            do {
+                _ = try await model.setSecret(name: secretName, value: nil, clear: true)
+                draft = ""
+                Store.shared.toast("Cleared \(label)")
+            } catch {
+                self.error = Store.words(error)
+            }
+            busy = false
+        }
+    }
+}
+
+private struct LuaFileSettingRow: View {
+    let entry: JSON
+    let label: String
+    let help: String
+    @State private var viewing = false
+    @State private var showingHistory = false
+
+    private var fileName: String {
+        entry["value"]["file"].str ?? (entry["key"].str == "lua.build" ? "build.lua" : "review.lua")
+    }
+
+    var body: some View {
+        let exists = entry["value"]["exists"].bool
+        let reason = entry["readonly_reason"].text
+        VStack(alignment: .leading, spacing: 4) {
+            LabeledContent {
+                HStack(spacing: 8) {
+                    Text(exists ? "On disk" : "Not created")
+                        .font(.system(size: 11.5)).foregroundStyle(.secondary)
+                    Button("History…") { showingHistory = true }
+                        .controlSize(.small)
+                    Button("View \(fileName)…") { viewing = true }
+                        .controlSize(.small)
+                }
+            } label: {
+                Described(title: label, text: help)
+            }
+            if let reason {
+                Text(reason).font(.system(size: 11)).foregroundStyle(.secondary)
+            }
+        }
+        .sheet(isPresented: $viewing) { LuaEditorSheet(file: fileName) }
+        .sheet(isPresented: $showingHistory) { SettingsHistorySheet(file: fileName) }
+    }
+}
+
+private struct SavedViewsSettingRow: View {
+    let entry: JSON
+    let label: String
+    let help: String
+    let lock: String?
+    @Environment(SettingsModel.self) private var model
+
+    private var key: String { entry["key"].str ?? "ui.views" }
+    private var views: [JSON] { entry["value"].array }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Described(title: label, text: help)
+            if views.isEmpty {
+                Text("No custom saved views yet. Built-in starter views are always available.")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+            } else {
+                VStack(alignment: .leading, spacing: 5) {
+                    ForEach(Array(views.enumerated()), id: \.offset) { idx, view in
+                        let id = view["id"].str ?? "\(idx)"
+                        let name = view["name"].text ?? id
+                        HStack(spacing: 8) {
+                            Text(name)
+                                .font(.system(size: 12, weight: .medium))
+                            Text(id)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                            Text(summary(view))
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            Spacer(minLength: 4)
+                            Button("Remove") {
+                                remove(id: id)
+                            }
+                            .buttonStyle(.link)
+                            .font(.system(size: 11.5))
+                            .disabled(model.isBusy(key) || lock != nil)
+                            .help(lock ?? "Remove saved view \(name)")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func summary(_ view: JSON) -> String {
+        var parts: [String] = []
+        let f = view["filters"]
+        if let repo = f["repo"].text { parts.append("repo:\(repo)") }
+        if let session = f["session"].text { parts.append("session:\(session)") }
+        if let runtime = f["runtime"].text { parts.append("runtime:\(runtime)") }
+        if let proto = f["protocol"].text { parts.append("protocol:\(proto)") }
+        let statuses = f["status"].strings
+        if !statuses.isEmpty { parts.append("status:\(statuses.joined(separator: ","))") }
+        if f["needs_me"].bool { parts.append("needs me") }
+        if f["stalled"].bool { parts.append("stalled") }
+        if let gb = view["group_by"].text { parts.append("group:\(gb)") }
+        return parts.isEmpty ? "All dockets" : parts.joined(separator: " · ")
+    }
+
+    private func remove(id: String) {
+        let remaining = views.filter { $0["id"].str != id }.map(\.any)
+        Task { await model.change(key, SettingsLive.patchForDottedKey(key, value: remaining)) }
+    }
+}
+
+// ---- add repo sheet ----
+
+struct AddRepoSheet: View {
+    let added: (String) -> Void
+    @Environment(SettingsModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    @State private var slug = ""
+    @State private var checkout = ""
+    @State private var forBuild = true
+    @State private var forReview = true
+    @State private var localError: String?
+
+    var body: some View {
+        let trimmedSlug = slug.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedPath = checkout.trimmingCharacters(in: .whitespacesAndNewlines)
+        let slugValid = trimmedSlug.split(separator: "/").count == 2 && !trimmedSlug.contains(where: \.isWhitespace)
+        VStack(alignment: .leading, spacing: 0) {
+            Text("Add a repo").font(.system(size: 14, weight: .semibold)).padding([.horizontal, .top], 20)
+            Form {
+                TextField("GitHub repo", text: $slug, prompt: Text("owner/name"))
+                    .font(.system(size: 12.5, design: .monospaced))
+                HStack(spacing: 6) {
+                    TextField("Local checkout", text: $checkout, prompt: Text("~/code/repo"))
+                        .font(.system(size: 12.5, design: .monospaced))
+                    Button("Choose…") { pickFolder() }.controlSize(.small)
+                }
+                Toggle("Enable for Build", isOn: $forBuild)
+                Toggle("Enable for Review", isOn: $forReview)
+                if let localError {
+                    Text(localError).font(.system(size: 11.5)).foregroundStyle(K.error)
+                }
+                ErrorLine(key: "repo.add")
+            }
+            .formStyle(.grouped)
+            .scrollDisabled(true)
+            Text("The checkout must be an existing git repository on this Mac.")
+                .font(.system(size: 11.5)).foregroundStyle(.secondary).padding(.horizontal, 20)
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button(model.isBusy("repo.add") ? "Adding…" : "Add Repo") { save() }
+                    .buttonStyle(.borderedProminent).tint(K.accent)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!slugValid || trimmedPath.isEmpty || (!forBuild && !forReview) || model.isBusy("repo.add"))
+            }
+            .padding(20)
+        }
+        .frame(width: 480)
+        .onAppear {
+            model.errors["repo.add"] = nil
+            model.conflicts["repo.add"] = nil
+        }
+    }
+
+    private func pickFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Select Checkout"
+        if panel.runModal() == .OK, let url = panel.url {
+            checkout = shortPath(url.path)
+        }
+    }
+
+    private func save() {
+        let s = slug.trimmingCharacters(in: .whitespacesAndNewlines)
+        let c = checkout.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard s.split(separator: "/").count == 2 else {
+            localError = "Use owner/name, like acme/api."
+            return
+        }
+        guard forBuild || forReview else {
+            localError = "Enable Build, Review, or both."
+            return
+        }
+        localError = nil
+        var patch: [String: Any] = [:]
+        if forBuild {
+            patch = SettingsPatch.merge(patch, SettingsPatch.make("build", ["repos", s, "checkout"], c))
+        }
+        if forReview {
+            patch = SettingsPatch.merge(patch, SettingsPatch.make("review", ["repos", s, "checkout"], c))
+        }
+        Task {
+            if await model.change("repo.add", patch) {
+                added(s)
+                dismiss()
+            }
+        }
+    }
+}
+
+// ---- lua editor sheet ----
+
+struct LuaEditorSheet: View {
+    let file: String
+    @Environment(SettingsModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    @State private var loaded: JSON?
+    @State private var error: String?
+    @State private var handledEventSeq = 0
+    @State private var showingHistory = false
+
+    private var saved: String { loaded?["text"].str ?? "" }
+    private var rawPath: String { loaded?["path"].str ?? "~/.config/wheelhouse/\(file)" }
+    private var reason: String { loaded?["readonly_reason"].text ?? "Reaches outside the wall: edit \(file) yourself." }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(file).font(.system(size: 14, weight: .semibold))
+                    Text(rawPath)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+                Spacer()
+                Button("Open in your editor") { openLocally() }
+                    .controlSize(.small)
+                    .disabled(loaded?["exists"].bool == false)
+                Button("History…") { showingHistory = true }.controlSize(.small)
+                Button("Close") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+            .padding(16)
+            Divider()
+            Group {
+                if loaded == nil, error == nil {
+                    ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if loaded?["exists"].bool == false {
+                    ContentUnavailableView("\(file) not created yet", systemImage: "doc.text", description: Text(rawPath))
+                } else {
+                    ScrollView {
+                        Text(saved)
+                            .font(.system(size: 12.5, design: .monospaced))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .textSelection(.enabled)
+                            .padding(16)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            Divider()
+            VStack(alignment: .leading, spacing: 6) {
+                if let error {
+                    Label(error, systemImage: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11.5)).foregroundStyle(K.error)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
+                HStack(spacing: 8) {
+                    Text("\(reason) Changes made on disk update here automatically.")
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Reload") { Task { await load() } }
+                }
+            }
+            .controlSize(.small)
+            .padding(.horizontal, 16).padding(.vertical, 12)
+        }
+        .frame(width: 720, height: 520)
+        .task {
+            handledEventSeq = model.lastEventSeq
+            await load()
+        }
+        .onChange(of: model.lastEventSeq) { _, _ in
+            let batch = model.eventsSince(handledEventSeq)
+            handledEventSeq = batch.lastSeq
+            if SettingsLive.luaChanged(file: file, in: batch.changed) || batch.reconnected {
+                Task { await load() }
+            }
+        }
+        .sheet(isPresented: $showingHistory) { SettingsHistorySheet(file: file) }
+    }
+
+    private func load() async {
+        do {
+            loaded = try await model.readLua(file)
+            error = nil
+        } catch {
+            self.error = Store.words(error)
+        }
+    }
+
+    private func openLocally() {
+        let expanded = (rawPath as NSString).expandingTildeInPath
+        NSWorkspace.shared.open(URL(fileURLWithPath: expanded))
+    }
+}
+
+// ---- review.lua migration sheet ----
+
+struct MigrateSheet: View {
+    @Environment(SettingsModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    @State private var preview: JSON?
+    @State private var loading = true
+    @State private var applying = false
+    @State private var error: String?
+    @State private var needsRefresh = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Move review.lua data to settings.json").font(.system(size: 14, weight: .semibold))
+                    Text("Copies pure data from review.lua into settings.json, backs up both files to .history/, and keeps Lua functions intact.")
+                        .font(.system(size: 11.5)).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Close") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+            .padding(18)
+            Divider()
+            Group {
+                if loading {
+                    ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if let p = preview {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 12) {
+                            if !p["lua_exists"].bool {
+                                Text("No review.lua file was found. Nothing to move.")
+                                    .font(.system(size: 12.5)).foregroundStyle(.secondary)
+                            } else if p["nothing_to_move"].bool {
+                                Text("Nothing left to move: all review.lua data is already in settings.json.")
+                                    .font(.system(size: 12.5)).foregroundStyle(.secondary)
+                            } else {
+                                let keys = p["keys"].strings
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("Keys moving to settings.json (\(keys.count))")
+                                        .font(.system(size: 12, weight: .semibold))
+                                    Text(keys.joined(separator: ", "))
+                                        .font(.system(size: 11.5, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                        .textSelection(.enabled)
+                                }
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("Settings patch preview").font(.system(size: 12, weight: .semibold))
+                                    Text(p["settings_patch"].pretty)
+                                        .font(.system(size: 11.5, design: .monospaced))
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .padding(10)
+                                        .background(K.recessed, in: RoundedRectangle(cornerRadius: 7))
+                                        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(K.line2))
+                                        .textSelection(.enabled)
+                                }
+                                Text("Review pauses briefly while writing, both files are backed up to .history/, and review.lua keeps its entries behind a comment so an older hub still works.")
+                                    .font(.system(size: 11.5)).foregroundStyle(.secondary)
+                            }
+                            let fns = p["functions"].strings
+                            if !fns.isEmpty {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("Lua functions staying in review.lua").font(.system(size: 12, weight: .semibold))
+                                    Text(fns.joined(separator: ", "))
+                                        .font(.system(size: 11.5, design: .monospaced))
+                                        .foregroundStyle(K.blocked)
+                                }
+                            }
+                        }
+                        .padding(18)
+                    }
+                } else {
+                    Text(error ?? "Unable to preview migration.")
+                        .foregroundStyle(K.error)
+                        .padding(18)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if let error {
+                Divider()
+                HStack(spacing: 8) {
+                    Label(error, systemImage: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11.5)).foregroundStyle(K.error)
+                        .textSelection(.enabled)
+                    Spacer()
+                    if needsRefresh {
+                        Button("Refresh Preview") { Task { await loadPreview() } }.controlSize(.small)
+                    }
+                }
+                .padding(.horizontal, 18).padding(.vertical, 8)
+            }
+            Divider()
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                let canApply = preview?["lua_exists"].bool == true && preview?["nothing_to_move"].bool == false
+                Button(applying ? "Moving…" : "Move to settings.json") { apply() }
+                    .buttonStyle(.borderedProminent).tint(K.accent)
+                    .disabled(!canApply || applying || loading)
+            }
+            .padding(16)
+        }
+        .frame(width: 620, height: 460)
+        .task { await loadPreview() }
+    }
+
+    private func loadPreview() async {
+        loading = true
+        error = nil
+        needsRefresh = false
+        do {
+            preview = try await model.migratePreview()
+        } catch {
+            self.error = Store.words(error)
+        }
+        loading = false
+    }
+
+    private func apply() {
+        guard let p = preview, !applying else { return }
+        let sBase = p["settings_base"].str ?? ""
+        let lBase = p["lua_base"].str ?? ""
+        applying = true
+        error = nil
+        Task {
+            do {
+                let res = try await model.migrateApply(settingsBase: sBase, luaBase: lBase)
+                let count = res["keys"].array.count
+                Store.shared.toast("Moved \(count) review.lua setting\(count == 1 ? "" : "s") to settings.json")
+                dismiss()
+            } catch let e as HubError {
+                self.error = Store.words(e)
+                if e.status == 409 { needsRefresh = true }
+            } catch {
+                self.error = Store.words(error)
+            }
+            applying = false
+        }
+    }
+}
+
+// ---- memory settings tab ----
+
+struct MemorySettings: View {
+    @Environment(SettingsModel.self) private var model
+    @State private var downloading = false
+    @State private var modelError: String?
+
+    var body: some View {
+        let memEntries = model.schemaEntries(section: "Memory")
+        let memSetup = model.setup?["memory"] ?? .null
+        let modelInstalled = memSetup["model_installed"].bool
+        let modelDownloading = memSetup["model_downloading"].bool || downloading
+        let modelName = memSetup["model"].text ?? "bge-small-en-v1.5"
+        let modelDir = memSetup["model_dir"].text
+        let remoteError = memSetup["model_error"].text
+
+        Form {
+            ConfigProblems()
+            Section {
+                LabeledContent {
+                    HStack(spacing: 8) {
+                        if modelDownloading {
+                            ProgressView().controlSize(.small)
+                            Text("Downloading…").font(.system(size: 12)).foregroundStyle(.secondary)
+                        } else if modelInstalled {
+                            Chip(text: "Installed", color: K.working)
+                        } else {
+                            Button("Download Model") { downloadModel() }
+                                .controlSize(.small)
+                        }
+                    }
+                } label: {
+                    Described(
+                        title: "Embedding model (\(modelName))",
+                        text: modelDir.map { "Stored in \($0) for local semantic memory matching." } ?? "Local embedding model used to rank memories by meaning.",
+                    )
+                }
+                if let err = modelError ?? remoteError {
+                    Label(err, systemImage: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11.5)).foregroundStyle(K.error)
+                        .textSelection(.enabled)
+                }
+            } header: {
+                Text("Local embedding model")
+            }
+            if !memEntries.isEmpty {
+                Section("Memory settings") {
+                    ForEach(memEntries, id: \.["key"].str) { entry in
+                        RegistryEntryRow(entry: entry)
+                    }
+                }
+            }
+            WhereItLives()
+        }
+        .formStyle(.grouped)
+        .frame(width: 660, height: 680)
+        .task { await model.load() }
+    }
+
+    private func downloadModel() {
+        guard !downloading else { return }
+        downloading = true
+        modelError = nil
+        Task {
+            do {
+                _ = try await model.setupAction("/api/setup/memory/model", body: ["action": "install"])
+                Store.shared.toast("Started downloading embedding model")
+            } catch {
+                modelError = Store.words(error)
+            }
+            downloading = false
+        }
+    }
+}
+
+// ---- setup, lua/migration, and read-only hub sections ----
+
+struct SetupHubSections: View {
+    @Environment(SettingsModel.self) private var model
+    @State private var busyAction: String?
+    @State private var actionErrors: [String: String] = [:]
+    @State private var migrating = false
+
+    private static let knownSections: Set<String> = [
+        "Review", "Build", "Agents", "Memory", "Notifications",
+        "Costs", "Guides", "Lua", "Setup", "Hub",
+    ]
+
+    var body: some View {
+        let setup = model.setup ?? .null
+        let setupEntries = model.schemaEntries(section: "Setup")
+        let luaEntries = model.schemaEntries(section: "Lua")
+        let hubEntries = model.schemaEntries(section: "Hub")
+        let extraSecs = model.extraSections(excluding: Self.knownSections)
+
+        Section("Setup") {
+            ForEach(setupEntries, id: \.["key"].str) { entry in
+                RegistryEntryRow(entry: entry)
+            }
+            hooksRow(setup["hooks"])
+            skillRow(setup["skill"])
+            tailnetRow(setup["tailnet"])
+            teamRow(setup["team"])
+            panesRow(setup["panes"].array)
+        }
+
+        Section("Lua & Migration") {
+            ForEach(luaEntries, id: \.["key"].str) { entry in
+                RegistryEntryRow(entry: entry)
+            }
+            LabeledContent {
+                Button("Move review.lua data to settings.json…") { migrating = true }
+                    .controlSize(.small)
+                    .disabled(!model.luaExists("review"))
+                    .help(model.luaExists("review") ? "Preview and move review.lua data into settings.json" : "No review.lua file on disk")
+            } label: {
+                Described(
+                    title: "One-time migration",
+                    text: "Moves pure data from review.lua into settings.json while keeping Lua functions and backups intact.",
+                )
+            }
+        }
+        .sheet(isPresented: $migrating) { MigrateSheet() }
+
+        if !hubEntries.isEmpty {
+            Section {
+                ForEach(hubEntries, id: \.["key"].str) { entry in
+                    RegistryEntryRow(entry: entry)
+                }
+            } header: {
+                Text("Hub environment")
+            } footer: {
+                Text("Read-only startup environment variables. Changes take effect after restarting the hub.")
+                    .font(.system(size: 11.5)).foregroundStyle(.secondary)
+            }
+        }
+
+        ForEach(extraSecs, id: \.self) { sec in
+            let items = model.schemaEntries(section: sec)
+            if !items.isEmpty {
+                Section(sec) {
+                    ForEach(items, id: \.["key"].str) { entry in
+                        RegistryEntryRow(entry: entry)
+                    }
+                }
+            }
+        }
+    }
+
+    private func hooksRow(_ h: JSON) -> some View {
+        let installed = h["installed"].bool
+        let complete = h["claude"].bool && h["agy"].bool && (!h["pi_present"].bool || h["pi"].bool)
+        let disabledReason = SettingsLive.setupDisabledReason(in: model.setup, path: ["hooks"])
+        let details = [
+            h["claude"].bool ? "Claude Code" : nil,
+            h["agy"].bool ? "Antigravity" : nil,
+            h["pi"].bool ? "Pi" : nil,
+        ].compactMap { $0 }
+        let desc = details.isEmpty ? "Not installed in agent configs yet." : "Installed for \(details.joined(separator: ", "))."
+        return VStack(alignment: .leading, spacing: 4) {
+            LabeledContent {
+                HStack(spacing: 6) {
+                    if !installed || !complete {
+                        Button(busyAction == "hooks.install" ? "Installing…" : installed ? "Reinstall" : "Install") {
+                            runSetup("hooks.install", path: "/api/setup/hooks", body: ["action": "install"], toast: "Installed agent hooks")
+                        }
+                        .controlSize(.small)
+                        .disabled(busyAction != nil || disabledReason != nil)
+                        .help(disabledReason ?? "Install Wheelhouse hooks into Claude Code, Antigravity, and Pi")
+                    }
+                    if installed {
+                        Button(busyAction == "hooks.remove" ? "Removing…" : "Remove") {
+                            runSetup("hooks.remove", path: "/api/setup/hooks", body: ["action": "remove"], toast: "Removed agent hooks")
+                        }
+                        .controlSize(.small)
+                        .disabled(busyAction != nil || disabledReason != nil)
+                        .help(disabledReason ?? "Remove Wheelhouse hooks from agent configs")
+                    }
+                }
+            } label: {
+                Described(title: "Agent hooks", text: desc)
+            }
+            if let disabledReason {
+                Label(disabledReason, systemImage: "lock.fill").font(.system(size: 11.5)).foregroundStyle(.secondary)
+            }
+            if let err = actionErrors["hooks"] {
+                Label(err, systemImage: "exclamationmark.triangle.fill").font(.system(size: 11.5)).foregroundStyle(K.error)
+            }
+        }
+    }
+
+    private func skillRow(_ s: JSON) -> some View {
+        let installed = s["installed"].bool
+        let disabledReason = SettingsLive.setupDisabledReason(in: model.setup, path: ["skill"])
+        let pathDesc = s["path"].text.map { installed ? "Installed at \($0)." : "Not installed (\($0))." } ?? (installed ? "Installed." : "Not installed.")
+        return VStack(alignment: .leading, spacing: 4) {
+            LabeledContent {
+                HStack(spacing: 6) {
+                    if !installed {
+                        Button(busyAction == "skill.install" ? "Installing…" : "Install") {
+                            runSetup("skill.install", path: "/api/setup/skill", body: ["action": "install"], toast: "Installed Wheelhouse skill")
+                        }
+                        .controlSize(.small)
+                        .disabled(busyAction != nil || disabledReason != nil)
+                        .help(disabledReason ?? "Install the Wheelhouse SKILL.md for coding agents")
+                    }
+                    if installed {
+                        Button(busyAction == "skill.remove" ? "Removing…" : "Remove") {
+                            runSetup("skill.remove", path: "/api/setup/skill", body: ["action": "remove"], toast: "Removed Wheelhouse skill")
+                        }
+                        .controlSize(.small)
+                        .disabled(busyAction != nil || disabledReason != nil)
+                        .help(disabledReason ?? "Remove the Wheelhouse skill")
+                    }
+                }
+            } label: {
+                Described(title: "Wheelhouse skill", text: pathDesc)
+            }
+            if let disabledReason {
+                Label(disabledReason, systemImage: "lock.fill").font(.system(size: 11.5)).foregroundStyle(.secondary)
+            }
+            if let err = actionErrors["skill"] {
+                Label(err, systemImage: "exclamationmark.triangle.fill").font(.system(size: 11.5)).foregroundStyle(K.error)
+            }
+        }
+    }
+
+    private func tailnetRow(_ t: JSON) -> some View {
+        let installed = t["installed"].bool
+        let running = t["running"].bool
+        let published = t["published"].bool
+        let disabledReason = SettingsLive.setupDisabledReason(in: model.setup, path: ["tailnet"])
+        let desc: String = {
+            if !installed { return "Tailscale isn't installed." }
+            if !running { return "Tailscale isn't running or signed in." }
+            if published, let url = t["url"].text { return "Published at \(url)." }
+            return "Ready to publish over Tailscale HTTPS."
+        }()
+        return VStack(alignment: .leading, spacing: 4) {
+            LabeledContent {
+                HStack(spacing: 6) {
+                    if published {
+                        Button(busyAction == "tailnet.unpublish" ? "Unpublishing…" : "Unpublish") {
+                            runSetup("tailnet.unpublish", path: "/api/setup/tailnet", body: ["action": "unpublish"], toast: "Unpublished from tailnet")
+                        }
+                        .controlSize(.small)
+                        .disabled(busyAction != nil || disabledReason != nil)
+                        .help(disabledReason ?? "Stop serving Wheelhouse on your tailnet")
+                    } else {
+                        Button(busyAction == "tailnet.publish" ? "Publishing…" : "Publish") {
+                            runSetup("tailnet.publish", path: "/api/setup/tailnet", body: ["action": "publish"], toast: "Published to tailnet")
+                        }
+                        .controlSize(.small)
+                        .disabled(!installed || !running || busyAction != nil || disabledReason != nil)
+                        .help(disabledReason ?? "Serve Wheelhouse to your phone over Tailscale HTTPS")
+                    }
+                }
+            } label: {
+                Described(title: "Tailnet access", text: desc)
+            }
+            if let disabledReason {
+                Label(disabledReason, systemImage: "lock.fill").font(.system(size: 11.5)).foregroundStyle(.secondary)
+            }
+            if let err = actionErrors["tailnet"] {
+                Label(err, systemImage: "exclamationmark.triangle.fill").font(.system(size: 11.5)).foregroundStyle(K.error)
+            }
+        }
+    }
+
+    private func teamRow(_ team: JSON) -> some View {
+        let joined = team["joined"].bool
+        let text: String = {
+            guard joined else { return "Not joined to a team workspace." }
+            let name = team["name"].text ?? "Team"
+            let me = team["me"].text.map { " as @\($0)" } ?? ""
+            let url = team["url"].text.map { " (\($0))" } ?? ""
+            return "\(name)\(me)\(url)"
+        }()
+        return LabeledContent("Team") {
+            Text(text)
+                .font(.system(size: 12))
+                .foregroundStyle(joined ? .primary : .secondary)
+                .textSelection(.enabled)
+        }
+    }
+
+    private func panesRow(_ panes: [JSON]) -> some View {
+        let names = panes.compactMap { p -> String? in
+            let n = p["name"].text ?? p["block"].text ?? ""
+            guard !n.isEmpty else { return nil }
+            if let sess = p["session"].text { return "\(sess)/\(n)" }
+            return n
+        }
+        return LabeledContent("Agent panes") {
+            Text(names.isEmpty ? "None running" : names.joined(separator: ", "))
+                .font(.system(size: 11.5, design: names.isEmpty ? .default : .monospaced))
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.trailing)
+                .lineLimit(3)
+                .textSelection(.enabled)
+        }
+    }
+
+    private func runSetup(_ id: String, path: String, body: [String: Any], toast: String) {
+        let group = id.split(separator: ".").first.map(String.init) ?? id
+        busyAction = id
+        actionErrors[group] = nil
+        Task {
+            do {
+                _ = try await model.setupAction(path, body: body)
+                Store.shared.toast(toast)
+            } catch {
+                actionErrors[group] = Store.words(error)
+            }
+            busyAction = nil
+        }
+    }
 }

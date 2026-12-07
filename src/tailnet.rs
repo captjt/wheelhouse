@@ -80,6 +80,73 @@ fn served(serve: Option<&Value>, backend: &str) -> Option<bool> {
     }))
 }
 
+/// Programmatic Tailscale publish status for `GET /api/setup`.
+pub fn status_info() -> Value {
+    let installed = tailscale_bin().is_some();
+    if !installed {
+        return serde_json::json!({
+            "installed": false,
+            "running": false,
+            "published": false,
+            "owner": null,
+            "host": null,
+            "url": null,
+            "https_enabled": false,
+        });
+    }
+    let status = run_json(&["status", "--json"]);
+    let (owner, host) = owner_and_host(status.as_ref());
+    let running = host.is_some();
+    let https_enabled = status.as_ref().is_some_and(|s| s["CertDomains"].as_array().is_some_and(|d| !d.is_empty()));
+    let backend = listen_addr().map(|a| format!(":{}", a.port())).unwrap_or_else(|| ":7501".into());
+    let published = running && served(run_json(&["serve", "status", "--json"]).as_ref(), &backend) == Some(true);
+    let url = host.as_ref().map(|h| format!("https://{h}:{TAILNET_PORT}"));
+    serde_json::json!({
+        "installed": true,
+        "running": running,
+        "published": published,
+        "owner": owner,
+        "host": host,
+        "url": url,
+        "https_enabled": https_enabled,
+    })
+}
+
+/// Publish Wheelhouse over `tailscale serve --bg --https=7500`.
+pub fn publish() -> Result<Value> {
+    let Some(bin) = tailscale_bin() else {
+        bail!("Tailscale isn't installed. Install Tailscale, sign in, then try again.");
+    };
+    let status = run_json(&["status", "--json"]);
+    let (_owner, host) = owner_and_host(status.as_ref());
+    if host.is_none() {
+        bail!("Tailscale isn't running or signed in");
+    }
+    let https = status.as_ref().map(|s| s["CertDomains"].as_array().is_some_and(|d| !d.is_empty()));
+    if https == Some(false) {
+        bail!("Turn on HTTPS certificates in the Tailscale admin console (DNS page), then try again.");
+    }
+    let backend = listen_addr().map(|a| format!(":{}", a.port())).unwrap_or_else(|| ":7501".into());
+    let target = format!("http://127.0.0.1{backend}");
+    let out = std::process::Command::new(&bin).args(["serve", "--bg", &format!("--https={TAILNET_PORT}"), &target]).output()?;
+    if !out.status.success() {
+        bail!("tailscale serve: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(status_info())
+}
+
+/// Stop serving Wheelhouse on the tailnet HTTPS port.
+pub fn unpublish() -> Result<Value> {
+    let Some(bin) = tailscale_bin() else {
+        bail!("Tailscale isn't installed");
+    };
+    let out = std::process::Command::new(&bin).args(["serve", &format!("--https={TAILNET_PORT}"), "off"]).output()?;
+    if !out.status.success() {
+        bail!("tailscale serve off: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(status_info())
+}
+
 /// `wh web`: publish the app on the tailnet if it isn't, and print its address.
 pub fn cli(publish: bool) -> Result<()> {
     let Some(_) = tailscale_bin() else { bail!("Tailscale isn't installed. brew install --cask tailscale-app, sign in, then run wh web") };

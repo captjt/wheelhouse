@@ -7,7 +7,7 @@ import UserNotifications
 struct MenuBarLabel: View {
     @Environment(Store.self) private var store
     var body: some View {
-        let n = store.urgent
+        let n = Notifier.needsYouCount(items: store.inbox)
         HStack(spacing: 3) {
             Image(nsImage: Self.wheel(alert: n > 0))
             // Beside the daily one, Dev says which it is: a blue wheel and a DEV pill.
@@ -68,13 +68,14 @@ struct MenuBarPanel: View {
 
     var body: some View {
         let items = store.inbox
+        let waiting = Notifier.needsYouCount(items: items)
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
                 HubAvatar(size: 20)
                 Text(Flavor.name).font(.system(size: 13, weight: .semibold))
                 DevBadge()
                 Spacer()
-                Text(items.isEmpty ? "All caught up" : "\(items.count) for you").font(.system(size: 12)).foregroundStyle(.secondary)
+                Text(waiting > 0 ? "\(waiting) waiting on you" : (items.isEmpty ? "All caught up" : "\(items.count) recent")).font(.system(size: 12)).foregroundStyle(.secondary)
             }
             .padding(.horizontal, 14).padding(.vertical, 11)
             Divider()
@@ -200,8 +201,9 @@ struct SettingsView: View {
             AgentsSettings().tabItem { Label("Agents", systemImage: "person.2") }.tag("agents")
             ReposSettings().tabItem { Label("Repos", systemImage: "folder") }.tag("repos")
             GuidesSettings().tabItem { Label("Guides & Briefs", systemImage: "text.book.closed") }.tag("guides")
+            MemorySettings().tabItem { Label("Memory", systemImage: "brain") }.tag("memory")
             NotificationSettings().tabItem { Label("Notifications", systemImage: "bell.badge") }.tag("notifications")
-            HubSettings().tabItem { Label("Hub", systemImage: "bolt.horizontal.circle") }.tag("hub")
+            HubSettings().tabItem { Label("Setup & Hub", systemImage: "bolt.horizontal.circle") }.tag("hub")
         }
         .environment(model)
         .onChange(of: store.settingsChanges) { _, _ in
@@ -249,11 +251,12 @@ private struct GeneralSettings: View {
             if let loginError { Text(loginError).font(.caption).foregroundStyle(K.error) }
         }
         .formStyle(.grouped)
-        .frame(width: 560, height: 250)
+        .frame(width: 640, height: 260)
     }
 }
 
 private struct NotificationSettings: View {
+    @Environment(SettingsModel.self) private var model
     @AppStorage("notify") private var notify = true
     @State private var status: UNAuthorizationStatus = .notDetermined
 
@@ -261,6 +264,7 @@ private struct NotificationSettings: View {
 
     var body: some View {
         Form {
+            ConfigProblems()
             Section {
                 Toggle("Notify me about what needs me", isOn: $notify)
                     .onChange(of: notify) { Store.shared.reconnect() }
@@ -279,42 +283,55 @@ private struct NotificationSettings: View {
                         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=dev.wheelhouse.app")!)
                     }
                 }
+            } header: {
+                Text("This Mac")
             }
             SoundSection()
+            PushSubscriptionsSection()
         }
         .formStyle(.grouped)
-        .frame(width: 560, height: SoundPacks.shared.installed.contains { $0.name == pack } ? 590 : 420)
-        .task { status = await Notifier.shared.status() }
+        .frame(width: 640, height: SoundPacks.shared.installed.contains { $0.name == pack } ? 680 : 580)
+        .task {
+            status = await Notifier.shared.status()
+            await model.load()
+        }
     }
 }
 
 private struct HubSettings: View {
     @Environment(Store.self) private var store
+    @Environment(SettingsModel.self) private var model
     @AppStorage("hubAddress") private var address = HubClient.defaultAddress
 
     var body: some View {
         Form {
-            TextField("Address", text: $address, prompt: Text(HubClient.defaultAddress))
-                .onSubmit {
-                    store.reconnect()
-                    store.reload()
+            ConfigProblems()
+            Section("Hub") {
+                TextField("Address", text: $address, prompt: Text(HubClient.defaultAddress))
+                    .onSubmit {
+                        store.reconnect()
+                        store.reload()
+                        Task { await model.load() }
+                    }
+                Text("The hub on this Mac answers at \(HubClient.defaultAddress). Another address is for a second hub you run by hand (WH_HTTP).")
+                    .font(.caption).foregroundStyle(.secondary)
+                LabeledContent("Status") {
+                    if let s = store.state {
+                        Text("Running · \(s.connection.text.hasPrefix("Following") ? "f" + s.connection.text.dropFirst() : s.connection.text)").foregroundStyle(s.connection.ok ? K.working : K.blocked)
+                    } else {
+                        Text(store.error ?? "Connecting…").foregroundStyle(K.error)
+                    }
                 }
-            Text("The hub on this Mac answers at \(HubClient.defaultAddress). Another address is for a second hub you run by hand (WH_HTTP).")
-                .font(.caption).foregroundStyle(.secondary)
-            LabeledContent("Status") {
-                if let s = store.state {
-                    Text("Running · \(s.connection.text.hasPrefix("Following") ? "f" + s.connection.text.dropFirst() : s.connection.text)").foregroundStyle(s.connection.ok ? K.working : K.blocked)
-                } else {
-                    Text(store.error ?? "Connecting…").foregroundStyle(K.error)
+                HStack {
+                    Button(store.startingHub ? "Starting…" : "Start the Hub") { store.startHub() }.disabled(store.startingHub || store.state != nil)
+                    Button("Show the Log") { NSWorkspace.shared.open(URL(fileURLWithPath: NSHomeDirectory() + "/Library/Logs/wheelhouse.log")) }
+                    Button("Verify Every Record") { store.verifyAll() }
                 }
             }
-            HStack {
-                Button(store.startingHub ? "Starting…" : "Start the Hub") { store.startHub() }.disabled(store.startingHub || store.state != nil)
-                Button("Show the Log") { NSWorkspace.shared.open(URL(fileURLWithPath: NSHomeDirectory() + "/Library/Logs/wheelhouse.log")) }
-                Button("Verify Every Record") { store.verifyAll() }
-            }
+            SetupHubSections()
         }
         .formStyle(.grouped)
-        .frame(width: 560, height: 260)
+        .frame(width: 680, height: 680)
+        .task { await model.load() }
     }
 }

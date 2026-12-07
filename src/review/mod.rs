@@ -116,7 +116,7 @@ pub struct Attention {
 
 #[derive(Default)]
 pub struct Hub {
-    pub(crate) config: Option<(Arc<Config>, Option<std::time::SystemTime>)>,
+    pub(crate) config: Option<(Arc<Config>, Option<std::time::SystemTime>, Option<std::time::SystemTime>)>,
     pub config_error: Option<String>,
     pub attention: BTreeMap<String, Attention>,
     pub check_now: Arc<tokio::sync::Notify>,
@@ -163,12 +163,14 @@ pub fn post_mode(core: &Core, cfg: &Config, repo: Option<&str>) -> &'static str 
     post_for(core, cfg, repo).kind()
 }
 
-/// The config, read again when its file changes.
+/// The config, read again when its file or settings.json changes.
 pub fn config(shared: &Shared) -> Result<Arc<Config>> {
     let path = config::path();
-    let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok().max(crate::settings::mtime());
-    if let Some((c, m)) = &shared.lock().review.config
-        && *m == mtime
+    let rm = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+    let sm = crate::settings::mtime();
+    if let Some((c, r_m, s_m)) = &shared.lock().review.config
+        && *r_m == rm
+        && *s_m == sm
         && c.path == path
     {
         return Ok(c.clone());
@@ -177,7 +179,7 @@ pub fn config(shared: &Shared) -> Result<Arc<Config>> {
         Ok(c) => {
             let c = Arc::new(c);
             let mut core = shared.lock();
-            core.review.config = Some((c.clone(), mtime));
+            core.review.config = Some((c.clone(), rm, sm));
             core.review.config_error = None;
             Ok(c)
         }

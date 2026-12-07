@@ -27,6 +27,8 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import shutil
+import subprocess
 import sys
 import urllib.request
 from pathlib import Path
@@ -181,6 +183,39 @@ def anchor_now_ms(base: str) -> int:
     return ((latest + 120_000) // 60_000) * 60_000
 
 
+_REAL_TAILNET_NEEDLES: list[str] | None = None
+
+
+def real_tailnet_needles() -> list[str]:
+    """Read the host's real tailscale DNSName and LoginName once (in memory only)
+    so screenshot captures fail if a made-up world ever leaks real tailnet info."""
+    global _REAL_TAILNET_NEEDLES
+    if _REAL_TAILNET_NEEDLES is not None:
+        return _REAL_TAILNET_NEEDLES
+    needles: list[str] = []
+    ts = shutil.which("tailscale")
+    if not ts:
+        mac_ts = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+        if os.path.exists(mac_ts):
+            ts = mac_ts
+    if ts:
+        try:
+            out = subprocess.check_output([ts, "status", "--json"], timeout=3, stderr=subprocess.DEVNULL)
+            st = json.loads(out.decode("utf-8", "replace"))
+            dns = ((st.get("Self") or {}).get("DNSName") or "").strip().rstrip(".")
+            if dns and not dns.endswith(".example.ts.net"):
+                needles.append(dns.lower())
+            uid = (st.get("Self") or {}).get("UserID")
+            user = (st.get("User") or {}).get(str(uid)) if uid is not None else None
+            login = ((user or {}).get("LoginName") or "").strip()
+            if login and not login.endswith("@example.com"):
+                needles.append(login.lower())
+        except Exception:
+            pass
+    _REAL_TAILNET_NEEDLES = needles
+    return needles
+
+
 def take_one(browser, item: dict, now_ms: int | None) -> None:
     url = item["url"]
     out = Path(item["out"])
@@ -207,25 +242,46 @@ def take_one(browser, item: dict, now_ms: int | None) -> None:
             page.add_init_script(freeze_clock_js(now_ms))
         page.add_init_script(inject_css_js())
         page.goto(url, wait_until="load", timeout=30_000)
-        page.add_style_tag(content=DETERMINISTIC_CSS)
+        try:
+            page.add_style_tag(content=DETERMINISTIC_CSS)
+        except Exception as exc:
+            msg = str(exc)
+            if not item.get("require_css") and ("Content Security Policy" in msg or "style-src" in msg):
+                print(f"note: skipped deterministic CSS on {url} (blocked by page CSP)", file=sys.stderr)
+            else:
+                raise
         if init_wait > 0:
             page.wait_for_timeout(init_wait)
         if script:
             page.evaluate("(code) => Promise.resolve((0, eval)(code))", script)
         if shot_wait > 0:
             page.wait_for_timeout(shot_wait)
-        # Wait for fonts, images, and two steady paint frames.
+        # Wait for fonts, eager images, and two steady paint frames.
         page.evaluate(
             """async () => {
               if (document.fonts && document.fonts.ready) await document.fonts.ready;
-              const imgs = [...document.images];
-              await Promise.all(imgs.map((img) => {
-                if (img.complete) return img.decode ? img.decode().catch(() => {}) : Promise.resolve();
-                return new Promise((res) => { img.onload = img.onerror = res; });
-              }));
+              const imgs = [...document.images].filter((img) => img.loading !== 'lazy' || img.complete);
+              await Promise.race([
+                Promise.all(imgs.map((img) => {
+                  if (img.complete) return img.decode ? img.decode().catch(() => {}) : Promise.resolve();
+                  return new Promise((res) => { img.onload = img.onerror = res; });
+                })),
+                new Promise((res) => setTimeout(res, 4000)),
+              ]);
               await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
             }"""
         )
+        # Privacy check: never write a screenshot that leaks the host's real
+        # tailscale identity or machine/user paths.
+        if not is_file:
+            raw_body = page.evaluate("() => document.body ? document.body.innerText : ''") or ""
+            body_lower = raw_body.lower()
+            for needle in real_tailnet_needles():
+                if needle in body_lower:
+                    raise RuntimeError(f"privacy leak: {url} rendered real tailscale identity; refusing to write {out}")
+            for bad_path in ("/private/var/", "/var/folders/", "/Users/"):
+                if bad_path in raw_body:
+                    raise RuntimeError(f"privacy leak: {url} rendered host path {bad_path!r}; refusing to write {out}")
         page.screenshot(path=str(out), animations="disabled")
         print(f"wrote {out}")
     finally:
@@ -260,9 +316,22 @@ def world_manifest(base: str, out_dir: Path, only: str | None = None) -> list[di
     imgs = api_get(base, f"/api/dockets/{l_id}/images").get("images", [])
     hero = next((i.get("original") or i.get("digest") for i in imgs if i.get("image") == "reference"), "")
 
-    intent_js = 'document.querySelector(".docket-main")?.scrollTo(0, 0)'
-    record_js = 'document.querySelector(".verify-chip")?.click(); new Promise(r => setTimeout(r, 900))'
-    runtimes_js = 'document.getElementById("set-runtimes")?.scrollIntoView(); new Promise(r => setTimeout(r, 300))'
+    switch_docket = """const seg = [...document.querySelectorAll('.docket-seg button')].find(b => b.textContent.trim() === 'Docket');
+  if (seg && !seg.classList.contains('on')) { seg.click(); await new Promise(r => setTimeout(r, 450)); }"""
+    switch_tab = lambda label: f"""const tabBtn = [...document.querySelectorAll('.docket-tabs [role="tab"]')].find(b => b.textContent.trim().startsWith({label!r}));
+  if (tabBtn) {{ tabBtn.click(); await new Promise(r => setTimeout(r, 400)); }}"""
+
+    intent_js = f"""(async () => {{
+  {switch_docket}
+  document.querySelector(".docket-main")?.scrollTo(0, 0);
+  await new Promise(r => setTimeout(r, 250));
+}})()"""
+    record_js = f"""(async () => {{
+  {switch_docket}
+  document.querySelector(".verify-chip")?.click();
+  await new Promise(r => setTimeout(r, 900));
+}})()"""
+    runtimes_js = 'document.getElementById("set-runtimes")?.scrollIntoView(); new Promise(r => setTimeout(r, 400))'
     map_js = "[...document.querySelectorAll('[aria-label=View] button')].find(b => b.textContent === 'Map')?.click(); new Promise(r => setTimeout(r, 2500))"
     ask_js = """(async () => {
   const i = document.querySelector('.mem-ask input');
@@ -272,9 +341,12 @@ def world_manifest(base: str, out_dir: Path, only: str | None = None) -> list[di
   [...document.querySelectorAll('.mem-ask button')].find(b => b.textContent === 'Preview')?.click();
   await new Promise(r => setTimeout(r, 1500));
 })()"""
-    artifact_js = '[...document.querySelectorAll(".art-card")].find(c => c.textContent.includes("Retry design"))?.click(); new Promise(r => setTimeout(r, 900))'
+    artifact_js = f"""{switch_tab('Artifacts')}
+  [...document.querySelectorAll(".art-card")].find(c => c.textContent.includes("Retry design"))?.click();
+  await new Promise(r => setTimeout(r, 900));"""
     markup_js = f"""(async () => {{
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  {switch_docket}
   const file = new File([await (await fetch('/api/blobs/{hero}?name=hero.png')).blob()], 'hero.png', {{ type: 'image/png' }});
   const ta = document.querySelector('.composer textarea');
   ta.scrollIntoView({{ block: 'center' }});
@@ -305,11 +377,54 @@ def world_manifest(base: str, out_dir: Path, only: str | None = None) -> list[di
   const notes = ['Yearly and monthly as a toggle, yearly first', 'One filled button, on Team only; the others outlined'];
   document.querySelectorAll('.markup-pin textarea').forEach((t, i) => {{ set.call(t, notes[i]); t.dispatchEvent(new Event('input', {{ bubbles: true }})); }});
 }})()"""
-    images_js = 'document.querySelector(".activity")?.lastElementChild?.scrollIntoView({ block: "end" }); new Promise(r => setTimeout(r, 400))'
-    compare_js = '[...document.querySelectorAll(".art-card")].find(c => c.textContent.includes("The hero as built"))?.click(); new Promise(r => setTimeout(r, 1500))'
-    phone_images_js = "[...document.querySelectorAll('.docket-seg button')].find(b => b.textContent === 'Docket')?.click(); new Promise(r => setTimeout(r, 600)).then(() => { [...document.querySelectorAll('.act-image')].pop()?.scrollIntoView({ block: 'center' }); return new Promise(r => setTimeout(r, 400)); })"
-    phone_artifact_js = f"[...document.querySelectorAll('.docket-seg button')].find(b => b.textContent === 'Docket')?.click(); new Promise(r => setTimeout(r, 600)).then(() => {{ {artifact_js} }})"
-    call_js = 'document.querySelector(".calls")?.scrollIntoView({block: "start"})'
+    images_js = f"""(async () => {{
+  {switch_docket}
+  document.querySelector(".activity")?.lastElementChild?.scrollIntoView({{ block: "end" }});
+  await new Promise(r => setTimeout(r, 400));
+}})()"""
+    compare_js = f"""(async () => {{
+  {switch_docket}
+  {switch_tab('Artifacts')}
+  [...document.querySelectorAll(".art-card")].find(c => c.textContent.includes("The hero as built"))?.click();
+  await new Promise(r => setTimeout(r, 1500));
+}})()"""
+    phone_images_js = f"""(async () => {{
+  {switch_docket}
+  [...document.querySelectorAll('.act-image')].pop()?.scrollIntoView({{ block: 'center' }});
+  await new Promise(r => setTimeout(r, 400));
+}})()"""
+    phone_artifact_js = f"""(async () => {{
+  {switch_docket}
+  {artifact_js}
+}})()"""
+    call_js = f"""(async () => {{
+  {switch_docket}
+  {switch_tab('Calls')}
+  document.querySelector(".calls")?.scrollIntoView({{ block: "start" }});
+  await new Promise(r => setTimeout(r, 300));
+}})()"""
+    inbox_undo_js = """(async () => {
+  const deny = [...document.querySelectorAll('.inbox-item button')].find(b => b.textContent.trim() === 'Deny');
+  if (deny) { deny.click(); await new Promise(r => setTimeout(r, 350)); }
+})()"""
+    display_menu_js = """(async () => {
+  const btn = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Display');
+  if (btn) { btn.click(); await new Promise(r => setTimeout(r, 350)); }
+})()"""
+    settings_lua_js = """(async () => {
+  const btn = [...document.querySelectorAll('#set-lua button, button')].find(b => b.textContent.includes('Preview move') || b.textContent.includes('Preview migration'));
+  if (btn) { btn.click(); await new Promise(r => setTimeout(r, 700)); }
+})()"""
+    phone_customize_js = """(async () => {
+  const more = [...document.querySelectorAll('.tabbar button')].find(b => b.textContent.includes('More'));
+  if (more) { more.click(); await new Promise(r => setTimeout(r, 350)); }
+  const custom = [...document.querySelectorAll('button')].find(b => b.textContent.includes('Customize phone'));
+  if (custom) { custom.click(); await new Promise(r => setTimeout(r, 350)); }
+})()"""
+    phone_filter_js = """(async () => {
+  const btn = [...document.querySelectorAll('.inbox-toolbar-phone button')].find(b => b.textContent.includes('Filter'));
+  if (btn) { btn.click(); await new Promise(r => setTimeout(r, 350)); }
+})()"""
     mem = f"#/memory/acme/api/@{short}" if short else "#/memory/acme/api"
 
     items: list[dict] = []
@@ -321,12 +436,17 @@ def world_manifest(base: str, out_dir: Path, only: str | None = None) -> list[di
             items.append({"url": f"{base}/#/d/{l_id}", "out": str(out_dir / f"phone-images-{look}.png"), "scheme": look, "size": "phone", "script": phone_images_js})
 
     if only == "images":
+        for it in items:
+            it["require_css"] = True
         return items
 
     for look in ("light", "dark"):
         items.extend([
             {"url": f"{base}/#/d/{w_id}", "out": str(out_dir / f"docket-{look}.png"), "scheme": look, "size": "desktop", "script": intent_js},
             {"url": f"{base}/#/inbox", "out": str(out_dir / f"inbox-{look}.png"), "scheme": look, "size": "desktop"},
+            {"url": f"{base}/#/inbox", "out": str(out_dir / f"inbox-undo-{look}.png"), "scheme": look, "size": "desktop", "script": inbox_undo_js},
+            {"url": f"{base}/#/view/active", "out": str(out_dir / f"display-menu-{look}.png"), "scheme": look, "size": "desktop", "script": display_menu_js},
+            {"url": f"{base}/#/saved/by-repo", "out": str(out_dir / f"saved-views-{look}.png"), "scheme": look, "size": "desktop"},
             {"url": f"{base}/#/reviews", "out": str(out_dir / f"reviews-{look}.png"), "scheme": look, "size": "desktop"},
             {"url": f"{base}/#/d/{w_id}", "out": str(out_dir / f"record-{look}.png"), "scheme": look, "size": "desktop", "script": record_js},
             {"url": f"{base}/#/recap", "out": str(out_dir / f"recap-{look}.png"), "scheme": look, "size": "desktop"},
@@ -337,15 +457,23 @@ def world_manifest(base: str, out_dir: Path, only: str | None = None) -> list[di
             {"url": f"{base}/#/d/{w_id}/changes", "out": str(out_dir / f"changes-{look}.png"), "scheme": look, "size": "desktop"},
             {"url": f"{base}/#/d/{w_id}", "out": str(out_dir / f"call-{look}.png"), "scheme": look, "size": "desktop", "script": call_js},
             {"url": f"{base}/#/settings", "out": str(out_dir / f"settings-{look}.png"), "scheme": look, "size": "desktop"},
+            {"url": f"{base}/#/settings/setup", "out": str(out_dir / f"settings-setup-{look}.png"), "scheme": look, "size": "desktop"},
+            {"url": f"{base}/#/settings/repos", "out": str(out_dir / f"settings-repos-{look}.png"), "scheme": look, "size": "desktop"},
+            {"url": f"{base}/#/settings/lua", "out": str(out_dir / f"settings-lua-{look}.png"), "scheme": look, "size": "desktop", "script": settings_lua_js},
+            {"url": f"{base}/#/settings/notifications", "out": str(out_dir / f"settings-locked-{look}.png"), "scheme": look, "size": "desktop"},
             {"url": f"{base}/#/settings", "out": str(out_dir / f"phone-settings-{look}.png"), "scheme": look, "size": "phone"},
-            {"url": f"{base}/#/settings", "out": str(out_dir / f"runtimes-{look}.png"), "scheme": look, "size": "desktop", "script": runtimes_js},
+            {"url": f"{base}/#/settings/runtimes", "out": str(out_dir / f"runtimes-{look}.png"), "scheme": look, "size": "desktop", "script": runtimes_js},
             {"url": f"{base}/#/agents", "out": str(out_dir / f"agents-{look}.png"), "scheme": look, "size": "desktop"},
             {"url": f"{base}/#/d/{l_id}", "out": str(out_dir / f"docket-herdr-{look}.png"), "scheme": look, "size": "desktop", "script": intent_js},
             {"url": f"{base}/#/d/{w_id}", "out": str(out_dir / f"phone-chat-{look}.png"), "scheme": look, "size": "phone"},
             {"url": f"{base}/#/inbox", "out": str(out_dir / f"phone-inbox-{look}.png"), "scheme": look, "size": "phone"},
+            {"url": f"{base}/#/inbox", "out": str(out_dir / f"phone-inbox-filter-{look}.png"), "scheme": look, "size": "phone", "script": phone_filter_js},
+            {"url": f"{base}/#/inbox", "out": str(out_dir / f"phone-customize-{look}.png"), "scheme": look, "size": "phone", "script": phone_customize_js},
             {"url": f"{base}/#/view/active", "out": str(out_dir / f"phone-active-{look}.png"), "scheme": look, "size": "phone"},
             {"url": f"{base}/#/d/{w_id}", "out": str(out_dir / f"phone-artifact-{look}.png"), "scheme": look, "size": "phone", "script": phone_artifact_js},
         ])
+    for it in items:
+        it["require_css"] = True
     return items
 
 
@@ -420,9 +548,77 @@ def parse_now(args: list[str]) -> tuple[int | None, list[str]]:
     return now_ms, rest
 
 
+SETTINGS_SECTIONS = [
+    ("orders", "Standing orders"),
+    ("gates", "Gates"),
+    ("runtimes", "Runtimes"),
+    ("agents", "Agents"),
+    ("repos", "Repos"),
+    ("build", "Build"),
+    ("review", "Review"),
+    ("guides", "Guides & briefs"),
+    ("memory", "Memory"),
+    ("notifications", "Notifications"),
+    ("costs", "Costs"),
+    ("setup", "Setup"),
+    ("lua", "Lua & files"),
+    ("hub", "Hub"),
+]
+
+
+def run_check_settings_links(base: str) -> int:
+    from playwright.sync_api import sync_playwright
+
+    base = base.rstrip("/")
+    failures = 0
+    with sync_playwright() as p:
+        browser = p.webkit.launch()
+        for size in ("desktop", "phone"):
+            w, h, scale, is_mobile = parse_size(size)
+            ctx = browser.new_context(
+                viewport={"width": w, "height": h},
+                device_scale_factor=scale,
+                color_scheme="light",
+                is_mobile=is_mobile,
+                has_touch=is_mobile,
+            )
+            page = ctx.new_page()
+            for sec_id, label in SETTINGS_SECTIONS:
+                page.goto(f"{base}/#/settings/{sec_id}", wait_until="networkidle")
+                page.wait_for_selector(f"#set-{sec_id} h2", timeout=10000)
+                page.wait_for_timeout(450)
+                info = page.evaluate(
+                    """(secId) => {
+                      const h2 = document.querySelector(`#set-${secId} h2`);
+                      const r = h2 ? h2.getBoundingClientRect() : null;
+                      const on = document.querySelector('.set-toc-item.on');
+                      return {
+                        top: r ? Math.round(r.top) : null,
+                        active: on ? on.textContent.trim() : null,
+                      };
+                    }""",
+                    sec_id,
+                )
+                top = info["top"]
+                active = info["active"]
+                ok_top = top is not None and 0 <= top <= 200
+                ok_nav = True if size == "phone" else (active == label)
+                status = "ok" if (ok_top and ok_nav) else "FAIL"
+                print(f"{status:4s} {size:7s} /#/settings/{sec_id:<14s} h2.top={top}px nav={active!r}")
+                if not (ok_top and ok_nav):
+                    failures += 1
+            ctx.close()
+        browser.close()
+    print(f"settings deep-link check: {len(SETTINGS_SECTIONS) * 2 - failures}/{len(SETTINGS_SECTIONS) * 2} passed ({failures} failures)")
+    return 0 if failures == 0 else 1
+
+
 def main(argv: list[str]) -> int:
     if len(argv) >= 3 and argv[0] == "--diff":
         return run_diff(Path(argv[1]), Path(argv[2]))
+
+    if len(argv) >= 2 and argv[0] == "--check-settings-links":
+        return run_check_settings_links(argv[1])
 
     now_ms, args = parse_now(argv)
 

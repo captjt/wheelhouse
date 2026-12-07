@@ -1,21 +1,136 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { appName, appOfName, type Msg } from "./api";
 import { AppAvatar, HubAvatar, IconExternal } from "./icons";
 import { onThisMac } from "./Pane";
 import { agoLong, useHub } from "./live";
-import { Kbd, Prose } from "./ui";
+import { Kbd, Prose, useToast } from "./ui";
+import { UNDO_MS, bodyPreview, cancelDelayedAction, isDiscardOption, isReviseOption, scheduleDelayedAction, usePendingActions } from "./undo";
+
+export const discardActionKey = (id: number) => `discard:m:${id}`;
+
+/** Schedules a 5-second delayed Discard reply on a message, with Undo in both toast and button. */
+export function scheduleDiscardMessage(
+  hub: Pick<ReturnType<typeof useHub>, "replyTo">,
+  toast: ReturnType<typeof useToast>,
+  m: Pick<Msg, "id">,
+  text: string,
+  choice: string,
+  hooks?: { onStart?: () => void; onDone?: () => void; onCancel?: () => void },
+) {
+  const key = discardActionKey(m.id);
+  const handle = scheduleDelayedAction({
+    key,
+    delayMs: UNDO_MS,
+    onCommit: () => {
+      hooks?.onStart?.();
+      void hub.replyTo(m.id, text, choice).finally(() => hooks?.onDone?.());
+    },
+    onCancel: hooks?.onCancel,
+  });
+  toast("Discarding in 5s…", undefined, {
+    label: "Undo",
+    run: () => {
+      if (handle.cancel()) toast("Cancelled discard");
+    },
+  });
+  return handle;
+}
 
 /** A message waiting for you: its words, its options as buttons, and a reply. */
-export function MessageCard({ m, compact }: { m: Msg; compact?: boolean }) {
+export function MessageCard({
+  m,
+  compact,
+  reviseChoice,
+  reviseSeq,
+  replySeq,
+  onReviseClose,
+}: {
+  m: Msg;
+  compact?: boolean;
+  reviseChoice?: string | null;
+  reviseSeq?: number;
+  replySeq?: number;
+  onReviseClose?: () => void;
+}) {
   const hub = useHub();
+  const toast = useToast();
+  const pending = usePendingActions();
   const [text, setText] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
+  const [revising, setRevising] = useState<string | null>(null);
+  const [compactReply, setCompactReply] = useState(false);
+  const reviseRef = useRef<HTMLTextAreaElement>(null);
+  const replyRef = useRef<HTMLTextAreaElement>(null);
+
+  const discardKey = discardActionKey(m.id);
+  const discardPending = pending.has(discardKey);
+
+  useEffect(() => {
+    if (reviseChoice) {
+      setRevising(reviseChoice);
+      setCompactReply(false);
+      window.setTimeout(() => reviseRef.current?.focus(), 0);
+    }
+  }, [reviseChoice, reviseSeq]);
+
+  useEffect(() => {
+    if (replySeq) {
+      setRevising(null);
+      if (compact) setCompactReply(true);
+      window.setTimeout(() => replyRef.current?.focus(), 0);
+    }
+  }, [replySeq, compact]);
+
+  const closeRevise = () => {
+    setRevising(null);
+    onReviseClose?.();
+  };
+
+  const sendNow = (body: string, choice?: string) => {
+    setBusy(choice ?? "reply");
+    hub.replyTo(m.id, body, choice).finally(() => {
+      setBusy(null);
+      setText("");
+      setRevising(null);
+      setCompactReply(false);
+      onReviseClose?.();
+    });
+  };
+
   const answer = (choice?: string) => {
     if (busy) return;
+    if (choice && isReviseOption(choice) && !text.trim()) {
+      setRevising(choice);
+      setCompactReply(false);
+      window.setTimeout(() => reviseRef.current?.focus(), 0);
+      return;
+    }
+    if (choice && isDiscardOption(choice)) {
+      if (discardPending) {
+        if (cancelDelayedAction(discardKey)) toast("Cancelled discard");
+        return;
+      }
+      scheduleDiscardMessage(hub, toast, m, text, choice, {
+        onStart: () => setBusy(choice),
+        onDone: () => {
+          setBusy(null);
+          setText("");
+          setRevising(null);
+        },
+      });
+      return;
+    }
     if (!choice && !text.trim()) return;
-    setBusy(choice ?? "reply");
-    hub.replyTo(m.id, text, choice).finally(() => (setBusy(null), setText("")));
+    sendNow(text, choice);
   };
+
+  const sendRevision = () => {
+    if (busy || !revising || !text.trim()) return;
+    sendNow(text.trim(), revising);
+  };
+
+  const preview = compact ? bodyPreview(m.body, 3) : "";
+
   return (
     <div className="msg-card">
       <div className="msg-head">
@@ -27,7 +142,9 @@ export function MessageCard({ m, compact }: { m: Msg; compact?: boolean }) {
         <span className="act-time">{agoLong(m.created_at)}</span>
         <span className="row-id">#{m.id}</span>
       </div>
-      {!compact && (
+      {compact ? (
+        preview && <div className="msg-body-preview">{preview}</div>
+      ) : (
         <div className="msg-body">
           <Prose text={m.body} />
         </div>
@@ -46,16 +163,143 @@ export function MessageCard({ m, compact }: { m: Msg; compact?: boolean }) {
       )}
       {m.options.length > 0 && (
         <div className="msg-options">
-          {m.options.map((o, i) => (
-            <button key={o} className={`btn btn-small${i === 0 ? " btn-approve" : ""}`} disabled={!!busy} onClick={(e) => (e.preventDefault(), e.stopPropagation(), answer(o))}>
-              {busy === o ? "Sending…" : o}
-            </button>
-          ))}
+          {m.options.map((o, i) => {
+            const isDiscard = isDiscardOption(o);
+            const isPendingDiscard = isDiscard && discardPending;
+            const isRevisingThis = revising === o;
+            const cls = [
+              "btn btn-small",
+              i === 0 && !isDiscard ? "btn-approve" : "",
+              isPendingDiscard ? "btn-undo-pending" : "",
+              isRevisingThis ? "btn-revising" : "",
+            ]
+              .filter(Boolean)
+              .join(" ");
+            return (
+              <button
+                key={o}
+                className={cls}
+                disabled={!!busy || (discardPending && !isPendingDiscard)}
+                onClick={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  answer(o);
+                }}
+              >
+                {isPendingDiscard ? "Discarding… Undo" : busy === o ? "Sending…" : o}
+              </button>
+            );
+          })}
         </div>
       )}
-      {!compact && (
+      {revising && (
+        <div
+          className="msg-revise"
+          onClick={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+          }}
+        >
+          <textarea
+            ref={reviseRef}
+            placeholder="What should change?"
+            value={text}
+            rows={2}
+            onChange={(e) => setText(e.target.value)}
+            onKeyDown={(e) => {
+              e.stopPropagation();
+              if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+                e.preventDefault();
+                sendRevision();
+              } else if (e.key === "Escape") {
+                e.preventDefault();
+                closeRevise();
+              }
+            }}
+          />
+          <div className="msg-revise-bar">
+            <button
+              type="button"
+              className="btn btn-small btn-primary"
+              disabled={!text.trim() || !!busy}
+              onClick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                sendRevision();
+              }}
+            >
+              {busy === revising ? "Sending…" : "Send revision"} <Kbd>⌘↩</Kbd>
+            </button>
+            <button
+              type="button"
+              className="btn btn-small btn-ghost"
+              onClick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                closeRevise();
+              }}
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+      {compact && !revising && compactReply && (
+        <div
+          className="msg-revise"
+          onClick={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+          }}
+        >
+          <textarea
+            ref={replyRef}
+            placeholder={`Reply to ${msgFrom(m)}…`}
+            value={text}
+            rows={2}
+            onChange={(e) => setText(e.target.value)}
+            onKeyDown={(e) => {
+              e.stopPropagation();
+              if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+                e.preventDefault();
+                answer();
+              } else if (e.key === "Escape") {
+                e.preventDefault();
+                setCompactReply(false);
+              }
+            }}
+          />
+          <div className="msg-revise-bar">
+            <button
+              type="button"
+              className="btn btn-small btn-primary"
+              disabled={!text.trim() || !!busy}
+              onClick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                answer();
+              }}
+            >
+              {busy === "reply" ? "Sending…" : "Reply"} <Kbd>⌘↩</Kbd>
+            </button>
+            <button
+              type="button"
+              className="btn btn-small btn-ghost"
+              onClick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                setCompactReply(false);
+              }}
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+      {!compact && !revising && (
         <div className="msg-reply">
           <textarea
+            ref={replyRef}
             placeholder={m.options.length ? "Add words to your choice, or answer in your own…" : `Reply to ${msgFrom(m)}…`}
             value={text}
             rows={1}

@@ -416,9 +416,162 @@ enum SettingsLive {
         changed.contains("doc:\(docId)")
     }
 
+    static func luaChanged(file: String, in changed: Set<String>) -> Bool {
+        changed.contains("file:\(file)")
+    }
+
     static func docConflictFrom409(_ error: HubError) -> DocNotice? {
         guard error.status == 409, let hash = error.body["hash"].str, let text = error.body["text"].str else { return nil }
         return .conflict(hash: hash, text: text)
+    }
+
+    // ---- registry-driven renderer helpers ----
+
+    /// All 19 schema `Kind`s rendered by `RegistryEntryRow`.
+    static let supportedSchemaKinds: Set<String> = [
+        "bool", "int", "float", "choice", "text", "list",
+        "agent", "agent_cfg", "path", "duration",
+        "post_rule", "effort_rule", "gates", "checks", "prices",
+        "doc", "secret", "lua_file", "saved_views",
+    ]
+
+    static let effortLevels: [String] = ["low", "medium", "high", "xhigh", "max"]
+
+    static func canRenderSchemaEntry(_ entry: JSON) -> Bool {
+        guard let kind = entry["type"]["kind"].str, supportedSchemaKinds.contains(kind) else { return false }
+        if kind == "list", let itemKind = entry["type"]["item"]["kind"].str {
+            return supportedSchemaKinds.contains(itemKind)
+        }
+        return true
+    }
+
+    static func envLockReason(for entry: JSON) -> String? {
+        guard let envVar = entry["locked_by"].text else { return nil }
+        return "Set by \(envVar)"
+    }
+
+    /// Build a structured effort rule value (`nil`, fixed level, or `{ by_size, default }`),
+    /// rejecting invalid tiers and never writing `$fn`.
+    static func effortRuleValue(
+        mode: String,
+        fixed: String,
+        tiers: [(maxLines: String, level: String)],
+        fallback: String,
+    ) -> (value: Any?, error: String?) {
+        switch mode {
+        case "default", "none", "":
+            return (nil, nil)
+        case "fixed":
+            guard effortLevels.contains(fixed) else {
+                return (nil, "Effort must be one of \(effortLevels.joined(separator: ", ")).")
+            }
+            return (fixed, nil)
+        case "by_size":
+            guard !tiers.isEmpty else {
+                return (nil, "Add at least one PR size tier.")
+            }
+            var parsed: [(Int, String)] = []
+            for (idx, tier) in tiers.enumerated() {
+                let raw = tier.maxLines.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !raw.isEmpty, raw.allSatisfy(\.isNumber), let n = Int(raw), n >= 1 else {
+                    return (nil, "Tier \(idx + 1) max lines must be a whole number, 1 or more.")
+                }
+                guard effortLevels.contains(tier.level) else {
+                    return (nil, "Tier \(idx + 1) level must be one of \(effortLevels.joined(separator: ", ")).")
+                }
+                parsed.append((n, tier.level))
+            }
+            guard effortLevels.contains(fallback) else {
+                return (nil, "Default level must be one of \(effortLevels.joined(separator: ", ")).")
+            }
+            parsed.sort { $0.0 < $1.0 }
+            let encoded: [[String: Any]] = parsed.map { ["max_lines": $0.0, "level": $0.1] }
+            return (["by_size": encoded, "default": fallback], nil)
+        default:
+            return (nil, "Unknown effort mode.")
+        }
+    }
+
+    /// Split a concrete dotted registry key into nested JSON object segments,
+    /// keeping repo slugs with dots (e.g. `build.repos.acme/foo.bar.notes`) intact.
+    static func segments(forDottedKey key: String) -> [String] {
+        for prefix in ["build.repos.", "review.repos."] where key.hasPrefix(prefix) {
+            let part = prefix.hasPrefix("build.") ? "build" : "review"
+            let after = String(key.dropFirst(prefix.count))
+            for sub in [".effort.", ".guides."] {
+                if let r = after.range(of: sub, options: .backwards) {
+                    let slug = String(after[..<r.lowerBound])
+                    let mid = String(sub.dropFirst().dropLast())
+                    let tail = String(after[r.upperBound...])
+                    if !slug.isEmpty, !tail.isEmpty, !tail.contains(".") {
+                        return [part, "repos", slug, mid, tail]
+                    }
+                }
+            }
+            if let dot = after.lastIndex(of: ".") {
+                let slug = String(after[..<dot])
+                let field = String(after[after.index(after: dot)...])
+                if !slug.isEmpty, !field.isEmpty {
+                    return [part, "repos", slug, field]
+                }
+            }
+            return [part, "repos", after]
+        }
+        return key.split(separator: ".").map(String.init)
+    }
+
+    /// Build a nested `POST /api/settings` patch for a concrete dotted key,
+    /// preserving dotted repo slugs (e.g. `build.repos.acme/foo.bar.notes`).
+    static func patchForDottedKey(_ key: String, value: Any?) -> [String: Any] {
+        let segs = segments(forDottedKey: key)
+        guard let first = segs.first else { return [:] }
+        if segs.count == 1 {
+            return [first: value ?? NSNull()]
+        }
+        return SettingsPatch.make(first, Array(segs.dropFirst()), value)
+    }
+
+    /// Concrete schema entries in `section` that aren't already rendered by a
+    /// bespoke control in `handledKeys`. Ensures any new registry setting renders
+    /// automatically with no app code.
+    static func unhandledSchemaEntries(in schema: JSON?, section: String, handledKeys: Set<String>) -> [JSON] {
+        guard let items = schema?["settings"].array else { return [] }
+        return items.filter { entry in
+            guard entry["section"].str == section else { return false }
+            guard entry["access"].str != "hidden" else { return false }
+            guard let key = entry["key"].str, !key.isEmpty, !key.contains("*") else { return false }
+            return !handledKeys.contains(key)
+        }
+    }
+
+    static func setupDisabledReason(in setup: JSON?, path: [String]) -> String? {
+        guard var node = setup, node.exists else { return nil }
+        for seg in path { node = node[seg] }
+        return node["disabled_reason"].text
+    }
+
+    static func secretDisabledReason(entry: JSON, setup: JSON?, secretName: String) -> String? {
+        if setup?["via_tailnet"].bool == true {
+            return "Secrets can only be changed on this Mac, never over the tailnet."
+        }
+        if let env = envLockReason(for: entry) {
+            return env
+        }
+        return setupDisabledReason(in: setup, path: ["secrets", secretName])
+    }
+
+    /// Footer lock reason shown under a secret row. Omits `Set by <ENV>` when
+    /// the row header already renders the `EnvLockBadge` for that env var.
+    static func secretFooterReason(entry: JSON, setup: JSON?, secretName: String) -> String? {
+        guard let reason = secretDisabledReason(entry: entry, setup: setup, secretName: secretName) else {
+            return nil
+        }
+        let source = entry["value"]["source"].str ?? "none"
+        let envVar = entry["locked_by"].text ?? setup?["secrets"][secretName]["locked_by"].text ?? entry["env"].text
+        if source == "env", let envVar, reason == "Set by \(envVar)" {
+            return nil
+        }
+        return reason
     }
 }
 
@@ -427,6 +580,7 @@ enum SettingsLive {
 final class SettingsModel {
     private(set) var view: JSON?
     private(set) var schema: JSON?
+    private(set) var setup: JSON?
     private(set) var loadError: String?
     /// A change's error, by what caused it: shown beside that control.
     var errors: [String: String] = [:]
@@ -490,12 +644,45 @@ final class SettingsModel {
 
     func isSet(_ part: String, _ path: [String]) -> Bool { SettingsPatch.isSet(set, part, path) }
 
+    func isSetDotted(_ key: String) -> Bool {
+        let segs = SettingsLive.segments(forDottedKey: key)
+        guard let first = segs.first else { return false }
+        return SettingsPatch.isSet(set, first, Array(segs.dropFirst()))
+    }
+
+    func schemaEntry(_ key: String) -> JSON? {
+        schema?["settings"].array.first { $0["key"].str == key }
+    }
+
+    func schemaEntries(section: String) -> [JSON] {
+        SettingsLive.unhandledSchemaEntries(in: schema, section: section, handledKeys: [])
+    }
+
+    func unhandledEntries(section: String, handledKeys: Set<String>) -> [JSON] {
+        SettingsLive.unhandledSchemaEntries(in: schema, section: section, handledKeys: handledKeys)
+    }
+
+    func extraSections(excluding known: Set<String>) -> [String] {
+        guard let items = schema?["settings"].array else { return [] }
+        var seen: Set<String> = []
+        var out: [String] = []
+        for entry in items {
+            guard entry["access"].str != "hidden" else { continue }
+            guard let key = entry["key"].str, !key.isEmpty, !key.contains("*") else { continue }
+            guard let sec = entry["section"].str, !sec.isEmpty, !known.contains(sec) else { continue }
+            if seen.insert(sec).inserted { out.append(sec) }
+        }
+        return out
+    }
+
     func load() async {
         do {
             async let v = hub.get("/api/settings")
             async let s = try? hub.get("/api/settings/schema")
+            async let u = try? hub.get("/api/setup")
             view = try await v
             schema = await s
+            setup = await u
             loadError = nil
         } catch {
             loadError = Store.words(error)
@@ -550,7 +737,10 @@ final class SettingsModel {
         do {
             let r = try await hub.post("/api/settings", body)
             if r["orders"].exists { view = r }
-            schema = try? await hub.get("/api/settings/schema")
+            async let nextSchema = try? hub.get("/api/settings/schema")
+            async let nextSetup = try? hub.get("/api/setup")
+            schema = await nextSchema
+            setup = await nextSetup
             errors[key] = nil
             conflicts[key] = nil
             Store.shared.reload()
@@ -641,6 +831,46 @@ final class SettingsModel {
     func restoreHistory(id: String, base: String? = nil) async throws -> JSON {
         let body = SettingsLive.restoreBody(id: id, base: base)
         let r = try await hub.post("/api/settings/history/restore", body)
+        await load()
+        Store.shared.reload()
+        return r
+    }
+
+    // ---- lua viewer & migration ----
+
+    func readLua(_ file: String) async throws -> JSON {
+        let q = file.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? file
+        return try await hub.get("/api/settings/lua?file=\(q)")
+    }
+
+    func migratePreview() async throws -> JSON {
+        try await hub.post("/api/settings/migrate", ["apply": false])
+    }
+
+    func migrateApply(settingsBase: String, luaBase: String) async throws -> JSON {
+        let r = try await hub.post("/api/settings/migrate", [
+            "apply": true,
+            "settings_base": settingsBase,
+            "lua_base": luaBase,
+        ])
+        await load()
+        Store.shared.reload()
+        return r
+    }
+
+    // ---- setup & write-only secrets ----
+
+    func setSecret(name: String, value: String?, clear: Bool) async throws -> JSON {
+        var body: [String: Any] = ["name": name, "clear": clear]
+        if let value, !clear { body["value"] = value }
+        let r = try await hub.post("/api/setup/secret", body)
+        await load()
+        Store.shared.reload()
+        return r
+    }
+
+    func setupAction(_ path: String, body: [String: Any]) async throws -> JSON {
+        let r = try await hub.post(path, body)
         await load()
         Store.shared.reload()
         return r

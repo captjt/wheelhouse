@@ -1,0 +1,480 @@
+/* Phase 4 Inbox: triage bar, docket grouping, inline previews, revise/reply inputs, undo pending tone, snooze, and docketless sheet. */
+
+/* ---- triage toolbar ---- */
+
+.inbox-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--line);
+  background: var(--group);
+}
+
+.inbox-group-seg {
+  flex: none;
+}
+
+.inbox-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.inbox-filter-pill {
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line-2);
+  background: var(--control);
+  color: var(--muted);
+  font-size: 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  transition: background 0.12s, color 0.12s, border-color 0.12s;
+}
+
+.inbox-filter-pill:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.inbox-filter-pill.on {
+  background: var(--accent-soft);
+  color: var(--link);
+  border-color: color-mix(in oklch, var(--accent) 40%, var(--line-2));
+  font-weight: 500;
+}
+
+.inbox-filter-select {
+  height: 26px;
+  padding: 0 22px 0 9px;
+  border-radius: 999px;
+  border: 1px solid var(--line-2);
+  background: var(--control);
+  color: var(--muted);
+  font: 12px/1 var(--sans);
+  cursor: pointer;
+  outline: none;
+  max-width: 160px;
+}
+
+.inbox-filter-select:hover,
+.inbox-filter-select:focus-visible {
+  border-color: color-mix(in oklch, var(--focus) 50%, var(--line-2));
+  color: var(--text);
+}
+
+.inbox-filter-select.on {
+  background: var(--accent-soft);
+  color: var(--link);
+  border-color: color-mix(in oklch, var(--accent) 40%, var(--line-2));
+  font-weight: 500;
+}
+
+.inbox-snoozed-pill {
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line-2);
+  background: var(--recessed);
+  color: var(--muted);
+  font-size: 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+}
+
+.inbox-snoozed-pill:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.inbox-snoozed-pill.on {
+  background: var(--warning-tint);
+  color: var(--blocked);
+  border-color: color-mix(in oklch, var(--blocked) 40%, var(--line-2));
+}
+
+/* ---- docket group headers ---- */
+
+.inbox-docket-group {
+  border-bottom: 1px solid var(--line);
+}
+
+.inbox-docket-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 16px;
+  background: var(--group);
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+}
+
+.inbox-docket-head .row-id {
+  width: auto;
+  flex: none;
+}
+
+.inbox-docket-head .group-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+  color: var(--text-2);
+}
+
+/* ---- row snooze action ---- */
+
+.inbox-snooze-btn {
+  flex: none;
+  font-size: 11.5px;
+  color: var(--muted);
+  padding: 1px 6px;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  opacity: 0;
+  transition: opacity 0.12s, background 0.12s, color 0.12s, border-color 0.12s;
+}
+
+.inbox-item:hover .inbox-snooze-btn,
+.inbox-item.sel .inbox-snooze-btn,
+.inbox-snooze-btn:focus-visible {
+  opacity: 1;
+}
+
+.inbox-snooze-btn:hover {
+  background: var(--control);
+  border-color: var(--line-2);
+  color: var(--text);
+}
+
+.inbox-snoozed-section {
+  border-top: 1px solid var(--line);
+  background: var(--recessed);
+}
+
+.inbox-item-snoozed {
+  opacity: 0.82;
+  cursor: default;
+}
+
+/* ---- 2-3 line message preview inside compact MessageCard ---- */
+
+.inbox-msg-wrap {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  width: 100%;
+}
+
+.msg-body-preview {
+  color: var(--text-2);
+  font-size: 12.5px;
+  line-height: 1.42;
+  margin-top: 3px;
+  white-space: pre-line;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+
+.inbox-msg-inline-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+/* ---- inline Revise input & quick reply ---- */
+
+.msg-revise,
+.inbox-quick-reply {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+  padding: 8px;
+  border-radius: 8px;
+  border: 1px solid var(--line-2);
+  background: var(--elev);
+  width: 100%;
+}
+
+.msg-revise textarea,
+.inbox-quick-reply textarea {
+  width: 100%;
+  resize: vertical;
+  min-height: 44px;
+  font: 12.5px/1.45 var(--sans);
+  color: var(--text);
+  background: var(--control);
+  border: 1px solid var(--line-2);
+  border-radius: 6px;
+  padding: 6px 8px;
+  outline: none;
+}
+
+.msg-revise textarea:focus,
+.inbox-quick-reply textarea:focus {
+  border-color: color-mix(in oklch, var(--focus) 60%, var(--line-2));
+}
+
+.msg-revise-bar,
+.inbox-quick-reply-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.btn-revising {
+  border-color: color-mix(in oklch, var(--accent) 55%, var(--line-2));
+  background: var(--accent-soft);
+  color: var(--link);
+}
+
+/* ---- 5-second pending undo button tone ---- */
+
+.btn-undo-pending {
+  background: var(--warning-tint);
+  color: var(--blocked);
+  border-color: color-mix(in oklch, var(--blocked) 48%, var(--line-2));
+  box-shadow: none;
+  font-weight: 500;
+}
+
+.btn-undo-pending:hover:not(:disabled) {
+  background: color-mix(in oklch, var(--blocked) 18%, var(--warning-tint));
+  color: var(--blocked);
+  border-color: color-mix(in oklch, var(--blocked) 65%, var(--line-2));
+}
+
+/* ---- long prompt preview & toggle ---- */
+
+.inbox-long-prompt {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  margin-top: 4px;
+  width: 100%;
+}
+
+.inbox-prompt-preview {
+  width: 100%;
+  font: 12px/1.45 var(--mono);
+  color: var(--text-2);
+  background: var(--recessed);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 6px 8px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.inbox-prompt-preview.expanded {
+  display: block;
+  -webkit-line-clamp: unset;
+  overflow: visible;
+}
+
+.inbox-prompt-toggle {
+  font-size: 11.5px;
+  color: var(--link);
+  padding: 2px 0;
+}
+
+.inbox-prompt-toggle:hover {
+  text-decoration: underline;
+}
+
+/* ---- compact QuestionPicker inside Inbox rows ---- */
+
+.inbox-picker-wrap {
+  width: 100%;
+}
+
+.qp.qp-compact {
+  margin-top: 4px;
+  gap: 6px;
+  width: 100%;
+}
+
+.qp.qp-compact .qp-q {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text);
+  line-height: 1.38;
+}
+
+.qp-compact-opts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.qp-compact-opt {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  text-align: left;
+}
+
+.qp-compact-opt.on {
+  background: var(--accent-soft);
+  color: var(--link);
+  border-color: color-mix(in oklch, var(--accent) 45%, var(--line-2));
+}
+
+.qp-compact-n {
+  font: 11px/1 var(--mono);
+  color: var(--muted);
+  min-width: 12px;
+  text-align: center;
+}
+
+.qp-compact-opt.on .qp-compact-n {
+  color: var(--link);
+}
+
+/* ---- docketless detail sheet (phone) & split-detail ---- */
+
+.inbox-sheet-msg .msg-card {
+  margin-top: 0;
+}
+
+.inbox-sheet-review {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 4px 0 8px;
+}
+
+.inbox-sheet-review-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+}
+
+.inbox-sheet-review-title {
+  font-size: 15px;
+  font-weight: 550;
+  color: var(--text);
+  line-height: 1.35;
+}
+
+.inbox-sheet-review-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.inbox-sheet-review-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in oklch, var(--blocked) 35%, var(--line));
+  background: var(--warning-tint);
+  font-size: 12.5px;
+}
+
+.inbox-sheet-review-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.inbox-sheet-snooze {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+
+.inbox-filter-sheet-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 4px 0 8px;
+}
+
+.inbox-filter-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.inbox-filter-field .inbox-filter-select {
+  max-width: none;
+  width: 100%;
+  border-radius: 10px;
+  padding: 0 12px;
+}
+
+.inbox-filter-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.inbox-filter-sheet-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+/* ---- phone adjustments ---- */
+
+@media (max-width: 760px) {
+  .inbox-toolbar {
+    padding: 6px 14px;
+    gap: 8px;
+    flex-wrap: nowrap;
+    justify-content: space-between;
+    overflow-x: visible;
+  }
+
+  .inbox-filter-trigger {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .inbox-filter-trigger.on {
+    background: var(--accent-soft);
+    color: var(--link);
+    border-color: color-mix(in oklch, var(--accent) 40%, var(--line-2));
+  }
+
+  .inbox-actions .btn-pair,
+  .msg-options,
+  .qp-compact-opts,
+  .msg-revise-bar,
+  .inbox-quick-reply-bar {
+    gap: 8px;
+  }
+}

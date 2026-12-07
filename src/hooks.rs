@@ -291,6 +291,79 @@ fn remove_pi(dir: &Path) -> Result<bool> {
     }
 }
 
+/// Programmatic hooks status for `GET /api/setup`.
+pub fn status() -> Value {
+    let claude = claude_installed();
+    let agy = agy_installed();
+    let pi = pi_installed();
+    let pi_present = pi_agent_dir().is_dir();
+    json!({
+        "installed": claude || agy || pi,
+        "claude": claude,
+        "agy": agy,
+        "pi": pi,
+        "pi_present": pi_present,
+        "claude_path": crate::paths::tilde(&claude_settings().to_string_lossy()),
+        "agy_path": crate::paths::tilde(&agy_hooks_file().to_string_lossy()),
+        "pi_path": crate::paths::tilde(&pi_extension_path().to_string_lossy()),
+    })
+}
+
+/// Programmatically install only Claude Code hooks (used when a test hub
+/// isolates `CLAUDE_CONFIG_DIR` without isolating `HOME`).
+pub fn install_claude_only() -> Result<Value> {
+    let file = claude_settings();
+    let mut config = read(&file)?;
+    install_into(&mut config)?;
+    write(&file, &config)?;
+    Ok(status())
+}
+
+/// Programmatically remove only Claude Code hooks.
+pub fn remove_claude_only() -> Result<Value> {
+    let file = claude_settings();
+    if file.exists() {
+        let mut config = read(&file)?;
+        remove_from(&mut config);
+        write(&file, &config)?;
+    }
+    Ok(status())
+}
+
+/// Programmatically install Wheelhouse hooks into Claude Code, Antigravity, and Pi (if present).
+pub fn install_all() -> Result<Value> {
+    let file = claude_settings();
+    let mut config = read(&file)?;
+    install_into(&mut config)?;
+    write(&file, &config)?;
+
+    let agy_file = agy_hooks_file();
+    let mut agy_config = read(&agy_file)?;
+    install_agy_into(&mut agy_config)?;
+    write(&agy_file, &agy_config)?;
+
+    let _ = install_pi(&pi_agent_dir(), &wh_exe()?)?;
+    Ok(status())
+}
+
+/// Programmatically remove Wheelhouse hooks from Claude Code, Antigravity, and Pi.
+pub fn remove_all() -> Result<Value> {
+    let file = claude_settings();
+    if file.exists() {
+        let mut config = read(&file)?;
+        remove_from(&mut config);
+        write(&file, &config)?;
+    }
+    let agy_file = agy_hooks_file();
+    if agy_file.exists() {
+        let mut agy_config = read(&agy_file)?;
+        remove_agy_from(&mut agy_config);
+        write(&agy_file, &agy_config)?;
+    }
+    let _ = remove_pi(&pi_agent_dir())?;
+    Ok(status())
+}
+
 /// `wh hooks [status | install | remove]`.
 pub fn cli(action: Option<&str>) -> Result<()> {
     let file = claude_settings();

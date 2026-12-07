@@ -22,3 +22,7 @@
 @import "./memory.css";
 @import "../runtime.css";
 @import "../settings/settings.css";
+@import "../inbox.css";
+@import "../docket-tabs.css";
+@import "../display.css";
+@import "../phone-targets.css";

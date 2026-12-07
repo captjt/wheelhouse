@@ -57,8 +57,9 @@ Optional:
    open a new docket on `/clear` (or Pi's `/new`). It installs the `wheelhouse`
    skill for agents, and puts Wheelhouse.app in `~/Applications`.
 
-2. Open Wheelhouse.app and allow its notifications. Every agent pane in Rex and
-   every agent terminal in Herdr is already a docket. Without the Mac app, open
+2. Open Wheelhouse.app and allow its notifications. Both apps open on the
+   **Inbox** by default, and every agent pane in Rex and every agent terminal
+   in Herdr is already a docket. Without the Mac app, open
    `http://127.0.0.1:7500` in a browser.
 
 3. Tell your agents about Wheelhouse. Paste the block from
@@ -71,15 +72,16 @@ Optional:
    - `~/.pi/agent/AGENTS.md`, for Pi
 
 4. Memory. Claude Code sessions get it from the start, found by keywords. To
-   find memories by meaning too, fetch the embedding model (about 135 MB):
+   find memories by meaning too, fetch the embedding model (about 135 MB) from
+   **Settings → Memory** or with:
 
    ```sh
    wh memory model
    ```
 
-   For a model to pick the best few for each prompt, keep an Anthropic API key
-   with `wh memory key`. Without one, a prompt gets the closest few, which
-   finds nearly as many. To bring in what
+   For a model to pick the best few for each prompt, save an Anthropic API key
+   in **Settings → Memory** (or run `wh memory key`). Without one, a prompt
+   gets the closest few, which finds nearly as many. To bring in what
    Claude Code already remembers about a repo, import its memory folder:
 
    ```sh
@@ -99,13 +101,19 @@ Optional:
    titles, your messages and their options, agents' addresses for
    `wh send --to`, and the PRs Review follows.
 
-6. Optional, your phone. `wh web --publish` serves the app on your tailnet at
-   `https://<your-mac>.ts.net:7500`, to your Tailscale user only. Open it in
-   Safari and add it to your Home Screen for the app and its notifications. See
-   [Web and phone](/apps/web-phone/).
+6. Optional, your phone and Linear (or manage hooks and the skill). Open
+   **Settings → Setup** in the web app (or **Settings → Setup & Hub** in
+   Wheelhouse.app) to:
 
-7. Optional, Linear. `wh setup-linear` stores a read-only API key in the
-   Keychain, so dockets can link issues and Build can start from them.
+   - publish or unpublish the app on your tailnet (`wh web --publish`), at
+     `https://<your-mac>.ts.net:7500` for your Tailscale user only, then open
+     it in Safari on your phone and add it to your Home Screen for Web Push;
+   - store a read-only Linear API key in the Keychain (`wh setup-linear`), so
+     dockets can link issues and Build can start from them;
+   - check, install, or remove agent hooks (`wh hooks`) and the Wheelhouse
+     skill (`wh skill`).
+
+   See [Web and phone](/apps/web-phone/) and [Settings](/reference/settings/#setup).
 
 </Steps>
 
@@ -136,19 +144,18 @@ just setup
 
 ## Review and Build
 
-Both read a small Lua file in `~/.config/wheelhouse/` for your repos. Review is
-off until you turn it on; Build is on as soon as either file lists a repo:
+Add your repos and checkouts in **Settings → Repos** (in either app, or with
+`wh settings`). Review is off until you turn it on; Build is on as soon as a
+repo is configured:
 
-- **Review:** copy
-  [examples/review.lua](https://github.com/captjt/wheelhouse/blob/main/examples/review.lua)
-  to `~/.config/wheelhouse/review.lua` and list your repos and their checkouts.
-  `wh review on` checks it and turns Review on, paused; `wh review resume`
-  starts it.
-- **Build:** uses `review.lua`'s repos as they are. To change something for
-  Build, or to build in a repo you don't review, copy
-  [examples/build.lua](https://github.com/captjt/wheelhouse/blob/main/examples/build.lua)
-  to `~/.config/wheelhouse/build.lua`. Then press **Build it** on a docket with
-  an intent, or run `wh build start D-12`.
+- **Review:** add your repos in **Settings → Repos**, then turn Review on in
+  **Settings → Standing orders** (or run `wh review on` and `wh review resume`).
+  Optional Lua configs (`~/.config/wheelhouse/review.lua`) stay supported for
+  dynamic functions and outward settings.
+- **Build:** uses Review's repos as they are, and lets you configure gates,
+  checks, notes, and sources in Settings (or optionally in
+  `~/.config/wheelhouse/build.lua`). Press **Build it** on a docket with an
+  intent, or run `wh build start D-12`.
 
 Only the hub writes to GitHub, with your `gh` login, and only what you
 approved. Agents' panes have no GitHub token, and their pushes fail.

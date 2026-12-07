@@ -1,11 +1,49 @@
-import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { appName, followedRuntimes, groupAgents, liveAgents, quick, paneRuntime, runtimeOf, runtimeTitle, staleReason, type Docket, type HubAgent } from "./api";
-import { AppAvatar, IconBoard, IconChevronDown, IconEye, SessionChip, SessionIcon, TitleText, shortPath, IconCopy, IconDisplay, IconList, IconTerminal, LiveIcon, StatusIcon, liveWord } from "./icons";
-import { ago, go, lastList, store, useClock, useHub } from "./live";
-import { useKeys, useMenu, usePhone, type MenuItem } from "./ui";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { appName, followedRuntimes, groupAgents, liveAgents, quick, paneRuntime, runtimeOf, runtimeTitle, staleReason, type Docket, type HubAgent, type HubState } from "./api";
+import {
+  AppAvatar,
+  IconAgents,
+  IconBranch,
+  IconCheck,
+  IconChevronDown,
+  IconCopy,
+  IconEye,
+  IconLayers,
+  IconPause,
+  IconPin,
+  IconPlay,
+  IconTerminal,
+  IconX,
+  LiveIcon,
+  SessionChip,
+  SessionIcon,
+  StatusIcon,
+  TitleText,
+  liveWord,
+  shortPath,
+} from "./icons";
+import { ago, go, lastList, useClock, useHub } from "./live";
+import { useKeys, useMenu, usePhone, useToast, type MenuItem } from "./ui";
 import { LargeTitle, SwipeRow, type SwipeAction } from "./mobile";
-import { IconAgents, IconCheck, IconPause, IconPlay, IconX } from "./icons";
 import { StaleChip, onThisMac, usePane } from "./Pane";
+import { DisplayMenu, type DisplayViewOverride } from "./Display";
+import {
+  DEFAULT_DESKTOP_PREFS,
+  attentionGroupKey,
+  docketRepo,
+  matchesSavedView,
+  slugifyViewId,
+  sortDocketsByOrder,
+  useUiPrefs,
+  type GroupBy,
+  type ListLayout,
+  type OrderBy,
+  type RowField,
+  type SavedView,
+  type SavedViewFilters,
+} from "./uiPrefs";
+
+export type { GroupBy };
 
 export const STATUSES: { key: Docket["status"]; label: string }[] = [
   { key: "todo", label: "To do" },
@@ -57,31 +95,33 @@ export const startLabel = (d: Docket) => (liveAgents(d).length ? "Add an agent�
 
 // ---- grouping ----
 
-export type GroupBy = "attention" | "status" | "session";
-
 type Group = { key: string; label: string; icon: ReactNode; items: Docket[] };
 
-const ATTENTION: { key: string; label: string; icon: ReactNode; test: (d: Docket) => boolean }[] = [
-  { key: "blocked", label: "Needs you", icon: <LiveIcon state="blocked" />, test: (d) => d.live?.state === "blocked" },
-  { key: "error", label: "Failed", icon: <LiveIcon state="error" />, test: (d) => d.live?.state === "error" },
-  { key: "working", label: "Working", icon: <LiveIcon state="working" />, test: (d) => d.live?.state === "working" || d.live?.state === "starting" },
-  { key: "done", label: "Finished, your move", icon: <LiveIcon state="done" />, test: (d) => d.live?.state === "done" },
-  { key: "idle", label: "Idle", icon: <LiveIcon state="idle" />, test: (d) => !!d.live },
-  { key: "todo", label: "To do", icon: <StatusIcon status="todo" />, test: (d) => d.status === "todo" || d.status === "in_progress" },
-  { key: "closed", label: "Done", icon: <StatusIcon status="done" />, test: (d) => d.status === "done" },
-  { key: "dropped", label: "Dropped", icon: <StatusIcon status="dropped" />, test: () => true },
+const ATTENTION: { key: ReturnType<typeof attentionGroupKey>; label: string; icon: ReactNode }[] = [
+  { key: "blocked", label: "Needs you", icon: <LiveIcon state="blocked" /> },
+  { key: "error", label: "Failed", icon: <LiveIcon state="error" /> },
+  { key: "working", label: "Working", icon: <LiveIcon state="working" /> },
+  { key: "done", label: "Finished, your move", icon: <LiveIcon state="done" /> },
+  { key: "idle", label: "Idle", icon: <LiveIcon state="idle" /> },
+  { key: "todo", label: "To do", icon: <StatusIcon status="todo" /> },
+  { key: "closed", label: "Done", icon: <StatusIcon status="done" /> },
+  { key: "dropped", label: "Dropped", icon: <StatusIcon status="dropped" /> },
 ];
 
-export function groupDockets(list: Docket[], by: GroupBy): Group[] {
-  if (by === "status")
-    return [
-      ...["in_progress", "todo", "done", "dropped"].map((s) => ({
+export function groupDockets(list: Docket[], by: GroupBy, state?: HubState | null): Group[] {
+  if (by === "none") {
+    return list.length > 0 ? [{ key: "all", label: "All dockets", icon: <IconLayers size={14} />, items: list }] : [];
+  }
+  if (by === "status") {
+    return ["in_progress", "todo", "done", "dropped"]
+      .map((s) => ({
         key: s,
         label: STATUSES.find((x) => x.key === s)!.label,
         icon: <StatusIcon status={s} />,
         items: list.filter((d) => d.status === s),
-      })),
-    ].filter((g) => g.items.length > 0);
+      }))
+      .filter((g) => g.items.length > 0);
+  }
   if (by === "session") {
     const m = new Map<string, Docket[]>();
     for (const d of list) {
@@ -92,53 +132,74 @@ export function groupDockets(list: Docket[], by: GroupBy): Group[] {
       .sort((a, b) => a[0].localeCompare(b[0]))
       .map(([k, items]) => ({ key: k, label: k, icon: <SessionIcon name={k} size={14} />, items }));
   }
+  if (by === "repo") {
+    const m = new Map<string, Docket[]>();
+    for (const d of list) {
+      const k = docketRepo(d, state) || "No repo";
+      m.set(k, [...(m.get(k) ?? []), d]);
+    }
+    return [...m.entries()]
+      .sort((a, b) => {
+        if (a[0] === "No repo") return 1;
+        if (b[0] === "No repo") return -1;
+        return a[0].localeCompare(b[0]);
+      })
+      .map(([k, items]) => ({ key: k, label: k, icon: <IconBranch size={14} />, items }));
+  }
   const groups: Group[] = ATTENTION.map((a) => ({ key: a.key, label: a.label, icon: a.icon, items: [] as Docket[] }));
+  const byKey = new Map(groups.map((g) => [g.key, g]));
   for (const d of list) {
-    const i = ATTENTION.findIndex((a) => a.test(d));
-    groups[i].items.push(d);
+    byKey.get(attentionGroupKey(d, state))?.items.push(d);
   }
   return groups.filter((g) => g.items.length > 0);
 }
 
-// ---- a list view ----
+// ---- shared docket collection body (list + board + keyboard nav) ----
 
-export function DocketListView({
+function DocketCollection({
   path,
   title,
   icon,
-  filter,
-  defaultGroup,
+  dockets,
+  layout,
+  groupBy,
+  orderBy,
+  rowFields,
+  viewOverride,
+  subbar,
   empty,
 }: {
   path: string;
   title: string;
   icon: ReactNode;
-  filter: (d: Docket) => boolean;
-  defaultGroup: GroupBy;
+  dockets: Docket[];
+  layout: ListLayout;
+  groupBy: GroupBy;
+  orderBy: OrderBy;
+  rowFields: readonly RowField[];
+  viewOverride?: DisplayViewOverride;
+  subbar?: ReactNode;
   empty: ReactNode;
 }) {
   const hub = useHub();
   const pane = usePane();
-  const [savedGroup, saveGroup] = store<GroupBy>(`group:${path}`, defaultGroup);
-  const [savedLayout, saveLayout] = store<"list" | "board">(`layout:${path}`, "list");
-  const [group, setGroup] = useState<GroupBy>(savedGroup);
-  const [layout, setLayout] = useState(savedLayout);
-  const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
-  const [sel, setSel] = useState<string | null>(null);
   const menu = useMenu();
   const phone = usePhone();
+  const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
+  const [sel, setSel] = useState<string | null>(null);
   // A phone shows the list; the board needs the width.
-  const shown = phone ? "list" : layout;
+  const shown: ListLayout = phone ? "list" : layout;
 
   // What rows' menus act through, read when they're used: a row that
   // didn't change doesn't render again, so its handlers mustn't hold on to
   // what was current when it last did.
   const latest = useRef({ hub, pane, menu });
   latest.current = { hub, pane, menu };
-  const list = useMemo(() => (hub.state?.dockets ?? []).filter(filter), [hub.state, filter]);
-  const groups = useMemo(() => groupDockets(list, group), [list, group]);
-  const visible = useMemo(() => groups.flatMap((g) => (collapsed.has(g.key) ? [] : g.items)), [groups, collapsed]);
-  const idch = Math.max(3, ...list.map((d) => d.id.length));
+
+  const sorted = useMemo(() => sortDocketsByOrder(dockets, orderBy), [dockets, orderBy]);
+  const groups = useMemo(() => groupDockets(sorted, groupBy, hub.state), [sorted, groupBy, hub.state]);
+  const visible = useMemo(() => groups.flatMap((g) => (groupBy !== "none" && collapsed.has(g.key) ? [] : g.items)), [groups, collapsed, groupBy]);
+  const idch = Math.max(3, ...sorted.map((d) => d.id.length));
 
   useEffect(() => {
     lastList.path = path;
@@ -168,43 +229,23 @@ export function DocketListView({
     },
   });
 
-  const displayMenu = (el: HTMLElement) =>
-    menu.open(
-      el,
-      [
-        { key: "attention", label: "Group by attention", checked: group === "attention", onPick: () => (setGroup("attention"), saveGroup("attention")) },
-        { key: "status", label: "Group by status", checked: group === "status", onPick: () => (setGroup("status"), saveGroup("status")) },
-        { key: "session", label: "Group by session", checked: group === "session", onPick: () => (setGroup("session"), saveGroup("session")) },
-      ],
-      "Display",
-    );
-
   return (
     <div className="view">
       <header className="view-head">
         <span className="view-title">
           {icon}
           {title}
-          <span className="view-count">{list.length}</span>
+          <span className="view-count">{sorted.length}</span>
         </span>
         <span className="spacer" />
-        <div className="seg">
-          <button className={layout === "list" ? "on" : ""} title="List" onClick={() => (setLayout("list"), saveLayout("list"))}>
-            <IconList size={14} />
-          </button>
-          <button className={layout === "board" ? "on" : ""} title="Board" onClick={() => (setLayout("board"), saveLayout("board"))}>
-            <IconBoard size={14} />
-          </button>
-        </div>
-        <button className="btn btn-ghost" onClick={(e) => displayMenu(e.currentTarget)} aria-label="Display">
-          <IconDisplay size={14} /> <span className="m-hide">Display</span>
-        </button>
+        <DisplayMenu showLayout showGrouping showOrdering showFields viewOverride={viewOverride} />
       </header>
-      <LargeTitle title={title} count={list.length} />
+      <LargeTitle title={title} count={sorted.length} />
+      {subbar}
 
       {!hub.state ? (
         <div className="view-empty">{hub.error ? `Can't reach the hub: ${hub.error}` : ""}</div>
-      ) : list.length === 0 ? (
+      ) : sorted.length === 0 ? (
         <div className="view-empty">{empty}</div>
       ) : shown === "board" ? (
         <div className="board">
@@ -217,7 +258,13 @@ export function DocketListView({
               </div>
               <div className="board-cards">
                 {g.items.map((d) => (
-                  <Card key={d.id} d={d} onMenu={(e) => (e.preventDefault(), latest.current.menu.open({ x: e.clientX, y: e.clientY }, rowMenu(d, latest.current.hub, latest.current.pane)))} />
+                  <Card
+                    key={d.id}
+                    d={d}
+                    repo={docketRepo(d, hub.state)}
+                    fields={rowFields}
+                    onMenu={(e) => (e.preventDefault(), latest.current.menu.open({ x: e.clientX, y: e.clientY }, rowMenu(d, latest.current.hub, latest.current.pane)))}
+                  />
                 ))}
               </div>
             </div>
@@ -227,31 +274,35 @@ export function DocketListView({
         <div className="list" style={{ ["--idch" as string]: idch }}>
           {groups.map((g) => (
             <div key={g.key}>
-              <button
-                className="group-head"
-                onClick={() =>
-                  setCollapsed((c) => {
-                    const n = new Set(c);
-                    if (n.has(g.key)) n.delete(g.key);
-                    else n.add(g.key);
-                    return n;
-                  })
-                }
-              >
-                <span className={`caret${collapsed.has(g.key) ? " closed" : ""}`}>
-                  <IconChevronDown size={12} />
-                </span>
-                {g.icon}
-                <span className="group-label">{g.label}</span>
-                <span className="view-count">{g.items.length}</span>
-              </button>
-              {!collapsed.has(g.key) &&
+              {groupBy !== "none" && (
+                <button
+                  className="group-head"
+                  onClick={() =>
+                    setCollapsed((c) => {
+                      const n = new Set(c);
+                      if (n.has(g.key)) n.delete(g.key);
+                      else n.add(g.key);
+                      return n;
+                    })
+                  }
+                >
+                  <span className={`caret${collapsed.has(g.key) ? " closed" : ""}`}>
+                    <IconChevronDown size={12} />
+                  </span>
+                  {g.icon}
+                  <span className="group-label">{g.label}</span>
+                  <span className="view-count">{g.items.length}</span>
+                </button>
+              )}
+              {(groupBy === "none" || !collapsed.has(g.key)) &&
                 g.items.map((d) => {
                   const row = (
                     <Row
                       key={d.id}
                       d={d}
                       selected={!phone && sel === d.id}
+                      fields={rowFields}
+                      repo={docketRepo(d, hub.state)}
                       onHover={() => setSel(d.id)}
                       onStatus={(el) => latest.current.menu.open(el, statusItems(d, (s) => latest.current.hub.setStatus(d.id, s, d.status)), "Change status")}
                       onMenu={(e) => {
@@ -284,6 +335,408 @@ export function DocketListView({
   );
 }
 
+// ---- a list view ----
+
+export function DocketListView({
+  path,
+  title,
+  icon,
+  filter,
+  empty,
+}: {
+  path: string;
+  title: string;
+  icon: ReactNode;
+  filter: (d: Docket) => boolean;
+  defaultGroup?: GroupBy;
+  empty: ReactNode;
+}) {
+  const hub = useHub();
+  const phone = usePhone();
+  const { prefs } = useUiPrefs();
+  const prof = phone ? prefs.phone : prefs.desktop;
+  const list = useMemo(() => (hub.state?.dockets ?? []).filter(filter), [hub.state, filter]);
+
+  return (
+    <DocketCollection
+      path={path}
+      title={title}
+      icon={icon}
+      dockets={list}
+      layout={phone ? "list" : prefs.desktop.list_layout}
+      groupBy={prof.group_by}
+      orderBy={prof.order_by}
+      rowFields={prof.row_fields}
+      empty={empty}
+    />
+  );
+}
+
+// ---- saved views (#/saved/:id) ----
+
+const PROTOCOL_OPTIONS: readonly { id: string; label: string }[] = [
+  { id: "", label: "All protocols" },
+  { id: "agent", label: "Agent" },
+  { id: "build", label: "Build" },
+  { id: "review", label: "Review" },
+  { id: "call", label: "Call" },
+  { id: "none", label: "None" },
+];
+
+const RUNTIME_OPTIONS: readonly { id: string; label: string }[] = [
+  { id: "", label: "All runtimes" },
+  { id: "herdr", label: "Herdr" },
+  { id: "rex", label: "Rex" },
+];
+
+function filtersEqual(a: SavedViewFilters, b: SavedViewFilters): boolean {
+  const sa = [...(a.status ?? [])].sort().join(",");
+  const sb = [...(b.status ?? [])].sort().join(",");
+  return (
+    (a.repo ?? "") === (b.repo ?? "") &&
+    (a.session ?? "") === (b.session ?? "") &&
+    (a.runtime ?? "") === (b.runtime ?? "") &&
+    (a.protocol ?? "") === (b.protocol ?? "") &&
+    sa === sb &&
+    !!a.needs_me === !!b.needs_me &&
+    !!a.stalled === !!b.stalled
+  );
+}
+
+export function SavedViewScreen({ id }: { id: string }) {
+  const hub = useHub();
+  const phone = usePhone();
+  const toast = useToast();
+  const { prefs, saveDesktop, saveView, deleteView } = useUiPrefs();
+  const saved = useMemo(() => prefs.views.find((v) => v.id === id) ?? null, [prefs.views, id]);
+
+  const [filters, setFilters] = useState<SavedViewFilters>(() =>
+    saved ? { ...saved.filters, status: saved.filters.status ? [...saved.filters.status] : null } : { needs_me: false, stalled: false },
+  );
+  const [groupBy, setGroupBy] = useState<GroupBy>(() => saved?.group_by ?? "attention");
+  const [orderBy, setOrderBy] = useState<OrderBy>(() => saved?.order_by ?? "updated");
+  const [layout, setLayout] = useState<ListLayout>(() => saved?.layout ?? "list");
+  const [savingNew, setSavingNew] = useState(false);
+  const [newName, setNewName] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const savedSig = useMemo(() => (saved ? JSON.stringify(saved) : ""), [saved]);
+  useEffect(() => {
+    if (!saved) return;
+    setFilters({
+      repo: saved.filters.repo ?? null,
+      session: saved.filters.session ?? null,
+      runtime: saved.filters.runtime ?? null,
+      protocol: saved.filters.protocol ?? null,
+      status: saved.filters.status ? [...saved.filters.status] : null,
+      needs_me: !!saved.filters.needs_me,
+      stalled: !!saved.filters.stalled,
+    });
+    setGroupBy(saved.group_by);
+    setOrderBy(saved.order_by);
+    setLayout(saved.layout);
+    setSavingNew(false);
+    setNewName("");
+  }, [savedSig]);
+
+  const facets = useMemo(() => {
+    const repoSet = new Set<string>();
+    const sessionSet = new Set<string>();
+    for (const d of hub.state?.dockets ?? []) {
+      const r = docketRepo(d, hub.state);
+      if (r) repoSet.add(r);
+      if (d.agent?.rex_session) sessionSet.add(d.agent.rex_session);
+    }
+    if (filters.repo) repoSet.add(filters.repo);
+    if (filters.session) sessionSet.add(filters.session);
+    return {
+      repos: [...repoSet].sort((a, b) => a.localeCompare(b)),
+      sessions: [...sessionSet].sort((a, b) => a.localeCompare(b)),
+    };
+  }, [hub.state, filters.repo, filters.session]);
+
+  const effectiveView: SavedView = useMemo(
+    () => ({
+      id: saved?.id ?? id,
+      name: saved?.name ?? id,
+      builtin: saved?.builtin ?? false,
+      filters,
+      group_by: groupBy,
+      order_by: orderBy,
+      layout,
+    }),
+    [saved, id, filters, groupBy, orderBy, layout],
+  );
+
+  const matching = useMemo(
+    () => (hub.state?.dockets ?? []).filter((d) => matchesSavedView(d, effectiveView, hub.state)),
+    [hub.state, effectiveView],
+  );
+
+  const handleOverride = useCallback((patch: Partial<{ layout: ListLayout; group_by: GroupBy; order_by: OrderBy }>) => {
+    if (patch.layout) setLayout(patch.layout);
+    if (patch.group_by) setGroupBy(patch.group_by);
+    if (patch.order_by) setOrderBy(patch.order_by);
+  }, []);
+
+  if (!saved) {
+    return (
+      <div className="view">
+        <header className="view-head">
+          <span className="view-title">
+            <IconLayers size={15} />
+            Saved view
+          </span>
+          <span className="spacer" />
+          <DisplayMenu />
+        </header>
+        <div className="view-empty">
+          <div>
+            <p>Saved view “{id}” was not found.</p>
+            <a className="btn btn-small" href="#/inbox">
+              Back to Inbox
+            </a>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const isPinned = prefs.desktop.pinned_views.includes(saved.id);
+  const dirty =
+    !filtersEqual(filters, saved.filters) ||
+    groupBy !== saved.group_by ||
+    orderBy !== saved.order_by ||
+    layout !== saved.layout;
+
+  const toggleStatus = (status: Docket["status"]) => {
+    setFilters((prev) => {
+      const current = prev.status ? [...prev.status] : [];
+      const next = current.includes(status) ? current.filter((s) => s !== status) : [...current, status];
+      return { ...prev, status: next.length > 0 ? next : null };
+    });
+  };
+
+  const handleTogglePin = () => {
+    const nextPinned = isPinned
+      ? prefs.desktop.pinned_views.filter((v) => v !== saved.id)
+      : [...prefs.desktop.pinned_views, saved.id];
+    void saveDesktop({ pinned_views: nextPinned })
+      .then(() => toast(isPinned ? `Unpinned “${saved.name}”` : `Pinned “${saved.name}” to sidebar`))
+      .catch((e: Error) => toast(e.message || "Couldn't update pinned views", "error"));
+  };
+
+  const handleUpdateCustom = () => {
+    if (busy || saved.builtin) return;
+    setBusy(true);
+    void saveView(effectiveView, isPinned)
+      .then(() => toast(`Updated view “${saved.name}”`))
+      .catch((e: Error) => toast(e.message || "Couldn't update view", "error"))
+      .finally(() => setBusy(false));
+  };
+
+  const handleSaveNew = (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = newName.trim();
+    if (!trimmed || busy) return;
+    const existing = new Set(prefs.views.map((v) => v.id));
+    const newId = slugifyViewId(trimmed, existing);
+    setBusy(true);
+    void saveView(
+      {
+        id: newId,
+        name: trimmed,
+        builtin: false,
+        filters,
+        group_by: groupBy,
+        order_by: orderBy,
+        layout,
+      },
+      true,
+    )
+      .then(() => {
+        toast(`Saved view “${trimmed}”`);
+        setSavingNew(false);
+        setNewName("");
+        go(`/saved/${encodeURIComponent(newId)}`);
+      })
+      .catch((err: Error) => toast(err.message || "Couldn't save view", "error"))
+      .finally(() => setBusy(false));
+  };
+
+  const handleDelete = () => {
+    if (busy || saved.builtin) return;
+    setBusy(true);
+    void deleteView(saved.id)
+      .then(() => {
+        toast(`Deleted view “${saved.name}”`);
+        go("/inbox");
+      })
+      .catch((err: Error) => toast(err.message || "Couldn't delete view", "error"))
+      .finally(() => setBusy(false));
+  };
+
+  const rowFields = phone ? prefs.phone.row_fields : prefs.desktop.row_fields;
+
+  const subbar = (
+    <div className="saved-bar" role="toolbar" aria-label="Saved view filters">
+      <select
+        className={`saved-select${filters.repo ? " on" : ""}`}
+        aria-label="Filter by repo"
+        value={filters.repo ?? ""}
+        onChange={(e) => setFilters((f) => ({ ...f, repo: e.target.value || null }))}
+      >
+        <option value="">All repos</option>
+        {facets.repos.map((r) => (
+          <option key={r} value={r}>
+            {r}
+          </option>
+        ))}
+      </select>
+
+      <select
+        className={`saved-select${filters.session ? " on" : ""}`}
+        aria-label="Filter by session"
+        value={filters.session ?? ""}
+        onChange={(e) => setFilters((f) => ({ ...f, session: e.target.value || null }))}
+      >
+        <option value="">All sessions</option>
+        {facets.sessions.map((s) => (
+          <option key={s} value={s}>
+            {s}
+          </option>
+        ))}
+      </select>
+
+      <select
+        className={`saved-select${filters.runtime ? " on" : ""}`}
+        aria-label="Filter by runtime"
+        value={filters.runtime ?? ""}
+        onChange={(e) => setFilters((f) => ({ ...f, runtime: e.target.value || null }))}
+      >
+        {RUNTIME_OPTIONS.map((o) => (
+          <option key={o.id || "all"} value={o.id}>
+            {o.label}
+          </option>
+        ))}
+      </select>
+
+      <select
+        className={`saved-select${filters.protocol ? " on" : ""}`}
+        aria-label="Filter by protocol"
+        value={filters.protocol ?? ""}
+        onChange={(e) => setFilters((f) => ({ ...f, protocol: e.target.value || null }))}
+      >
+        {PROTOCOL_OPTIONS.map((o) => (
+          <option key={o.id || "all"} value={o.id}>
+            {o.label}
+          </option>
+        ))}
+      </select>
+
+      <span className="saved-divider" aria-hidden="true" />
+
+      {STATUSES.map((s) => {
+        const on = !!filters.status?.includes(s.key);
+        return (
+          <button
+            key={s.key}
+            type="button"
+            className={`saved-chip${on ? " on" : ""}`}
+            aria-pressed={on}
+            onClick={() => toggleStatus(s.key)}
+          >
+            <StatusIcon status={s.key} size={12} />
+            <span>{s.label}</span>
+          </button>
+        );
+      })}
+
+      <span className="saved-divider" aria-hidden="true" />
+
+      <button
+        type="button"
+        className={`saved-chip${filters.needs_me ? " on" : ""}`}
+        aria-pressed={filters.needs_me}
+        onClick={() => setFilters((f) => ({ ...f, needs_me: !f.needs_me }))}
+      >
+        Needs me
+      </button>
+      <button
+        type="button"
+        className={`saved-chip${filters.stalled ? " on" : ""}`}
+        aria-pressed={filters.stalled}
+        onClick={() => setFilters((f) => ({ ...f, stalled: !f.stalled }))}
+      >
+        Stalled
+      </button>
+
+      <div className="saved-actions">
+        {!saved.builtin && dirty && (
+          <button type="button" className="btn btn-primary btn-small" disabled={busy} onClick={handleUpdateCustom}>
+            Update view
+          </button>
+        )}
+        {savingNew ? (
+          <form className="saved-save-form" onSubmit={handleSaveNew}>
+            <input
+              type="text"
+              className="saved-name-input"
+              placeholder="View name…"
+              aria-label="New saved view name"
+              value={newName}
+              maxLength={60}
+              autoFocus
+              onChange={(e) => setNewName(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  setSavingNew(false);
+                }
+              }}
+            />
+            <button type="submit" className="btn btn-primary btn-small" disabled={busy || !newName.trim()}>
+              Save
+            </button>
+            <button type="button" className="btn btn-ghost btn-small" onClick={() => setSavingNew(false)}>
+              Cancel
+            </button>
+          </form>
+        ) : (
+          <button type="button" className="btn btn-small" onClick={() => setSavingNew(true)}>
+            Save view…
+          </button>
+        )}
+        <button type="button" className={`btn btn-small${isPinned ? "" : " btn-ghost"}`} onClick={handleTogglePin}>
+          <IconPin size={12} />
+          <span>{isPinned ? "Unpin" : "Pin"}</span>
+        </button>
+        {!saved.builtin && (
+          <button type="button" className="btn btn-ghost btn-small btn-danger-ghost" disabled={busy} onClick={handleDelete}>
+            Delete
+          </button>
+        )}
+      </div>
+    </div>
+  );
+
+  return (
+    <DocketCollection
+      path={`/saved/${encodeURIComponent(saved.id)}`}
+      title={saved.name}
+      icon={<IconLayers size={15} />}
+      dockets={matching}
+      layout={layout}
+      groupBy={groupBy}
+      orderBy={orderBy}
+      rowFields={rowFields}
+      viewOverride={{ layout, groupBy, orderBy, onChange: handleOverride }}
+      subbar={subbar}
+      empty="No dockets match these filters."
+    />
+  );
+}
+
 /** A row's swipe to the left: Done (or Reopen), then Drop. */
 export function swipeEnd(d: Docket, hub: ReturnType<typeof useHub>): SwipeAction[] {
   const open = d.status === "todo" || d.status === "in_progress";
@@ -308,72 +761,107 @@ export const Row = memo(RowLine, sameData);
 function RowLine({
   d,
   selected,
+  fields,
+  repo,
   onHover,
   onStatus,
   onMenu,
 }: {
   d: Docket;
   selected?: boolean;
+  fields?: readonly RowField[];
+  repo?: string | null;
   onHover?: () => void;
   onStatus?: (el: HTMLElement) => void;
   onMenu?: (e: React.MouseEvent) => void;
 }) {
   useClock();
+  const activeFields = fields ?? DEFAULT_DESKTOP_PREFS.row_fields;
+  const show = (f: RowField) => activeFields.includes(f);
   const where = d.agent?.rex_session;
+  const rawPath = d.live?.cwd || d.agent?.cwd || "";
+  const pathShort = rawPath ? shortPath(rawPath) : "";
   const statusRef = useRef<HTMLButtonElement>(null);
   return (
     <a className={`row${selected ? " sel" : ""}`} href={`#/d/${d.id}`} data-id={d.id} onMouseMove={onHover} onContextMenu={onMenu}>
       <span className="row-live" title={liveWord(d.live?.state)}>
         <LiveIcon state={d.live?.state} />
       </span>
-      <span className="row-id">{d.id}</span>
-      <button
-        ref={statusRef}
-        className="row-status"
-        title="Change status (S)"
-        onClick={(e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          if (statusRef.current) onStatus?.(statusRef.current);
-        }}
-      >
-        <StatusIcon status={d.status} />
-      </button>
+      {show("id") && <span className="row-id">{d.id}</span>}
+      {show("status") && (
+        <button
+          ref={statusRef}
+          className="row-status"
+          title="Change status (S)"
+          onClick={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            if (statusRef.current) onStatus?.(statusRef.current);
+          }}
+        >
+          <StatusIcon status={d.status} />
+        </button>
+      )}
       <span className="row-title">
         <TitleText d={d} />
       </span>
-      {d.live?.state === "blocked" && d.live.msg && <span className="row-note">{d.live.msg}</span>}
+      {show("note") && d.live?.state === "blocked" && d.live.msg && <span className="row-note">{d.live.msg}</span>}
       <span className="spacer" />
       <span className="row-end">
         <StaleChip live={d.live} />
-        {d.turns > 0 && (
+        {show("repo") && repo && (
+          <span className="chip row-repo" title={`Repo ${repo}`}>
+            <IconBranch size={11} />
+            {repo}
+          </span>
+        )}
+        {show("path") && pathShort && (
+          <span className="row-path-chip" title={rawPath}>
+            {pathShort}
+          </span>
+        )}
+        {show("turns") && d.turns > 0 && (
           <span className="chip-mini" title={`${d.prompts} prompts, ${d.turns} turns`}>
             {d.turns} turn{d.turns === 1 ? "" : "s"}
           </span>
         )}
-        {where && <SessionChip name={where} />}
-        {d.agent ? <AppAvatar app={d.agent.app} /> : <span className="avatar avatar-none" />}
-        <span className="row-age" title={d.updated_at}>
-          {ago(d.updated_at)}
-        </span>
+        {show("session") && where && <SessionChip name={where} />}
+        {show("agent") && (d.agent ? <AppAvatar app={d.agent.app} /> : <span className="avatar avatar-none" />)}
+        {show("age") && (
+          <span className="row-age" title={d.updated_at}>
+            {ago(d.updated_at)}
+          </span>
+        )}
       </span>
     </a>
   );
 }
 
-const Card = memo(function Card({ d, onMenu }: { d: Docket; onMenu: (e: React.MouseEvent) => void }) {
+const Card = memo(function Card({
+  d,
+  repo,
+  fields,
+  onMenu,
+}: {
+  d: Docket;
+  repo?: string | null;
+  fields?: readonly RowField[];
+  onMenu: (e: React.MouseEvent) => void;
+}) {
+  const activeFields = fields ?? DEFAULT_DESKTOP_PREFS.row_fields;
+  const show = (f: RowField) => activeFields.includes(f);
   return (
     <a className="card" href={`#/d/${d.id}`} onContextMenu={onMenu}>
       <div className="card-top">
-        <span className="row-id">{d.id}</span>
+        {show("id") && <span className="row-id">{d.id}</span>}
         <span className="spacer" />
-        {d.agent && <AppAvatar app={d.agent.app} size={16} />}
+        {show("agent") && d.agent && <AppAvatar app={d.agent.app} size={16} />}
       </div>
       <div className="card-title">
         <TitleText d={d} />
       </div>
       <div className="card-foot">
-        <StatusIcon status={d.status} size={13} />
+        {show("status") && <StatusIcon status={d.status} size={13} />}
         {d.live && (
           <span className="card-live">
             <LiveIcon state={d.live.state} size={12} />
@@ -382,7 +870,13 @@ const Card = memo(function Card({ d, onMenu }: { d: Docket; onMenu: (e: React.Mo
         )}
         <StaleChip live={d.live} />
         <span className="spacer" />
-        {d.agent?.rex_session && <SessionChip name={d.agent.rex_session} />}
+        {show("repo") && repo && (
+          <span className="chip row-repo" title={`Repo ${repo}`}>
+            <IconBranch size={11} />
+            {repo}
+          </span>
+        )}
+        {show("session") && d.agent?.rex_session && <SessionChip name={d.agent.rex_session} />}
       </div>
     </a>
   );
@@ -491,6 +985,7 @@ export function AgentsView() {
             Docket
           </button>
         </span>
+        <DisplayMenu />
       </header>
       <LargeTitle title="Agents" count={total} />
       {total === 0 ? (
@@ -590,4 +1085,3 @@ export function AgentsView() {
     </div>
   );
 }
-

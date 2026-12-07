@@ -199,7 +199,7 @@ pub async fn folders(shared: &Shared, docket: Option<&str>) -> Result<Value> {
         let mut states = core.store.states()?;
         states.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
         let mut seen: Vec<String> = states.iter().filter_map(|s| s.agent.as_ref()?.cwd.clone()).collect();
-        if let Some((c, _, _)) = &core.build.config {
+        if let Some((c, _, _, _)) = &core.build.config {
             seen.extend(c.repos.values().map(|r| crate::paths::tilde(&r.checkout.to_string_lossy())));
         }
         let (mut text, mut last, mut worktree) = (String::new(), None, None);

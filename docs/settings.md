@@ -118,11 +118,12 @@ wh settings edit                        # settings.json in $EDITOR, saved throug
 wh settings edit guide/pr-style.md
 wh settings history [settings.json]     # backups in .history/, each with its base=HASH
 wh settings restore ID --base HASH
+wh settings migrate [--apply]           # preview or apply the one-time review.lua move
 ```
 
-`set` and `edit` exit 1 when a setting changed meanwhile, and 2 when the
-value is refused. A refused `edit` keeps your edits in a file and says
-where.
+`set`, `edit`, and `restore` exit 1 when a setting or file changed meanwhile,
+and 2 when the value is refused or the file doesn't parse. A refused `edit`
+keeps your edits in a file and says where.
 
 ## Prices
 
@@ -191,3 +192,195 @@ Gemini's cache storage.
 
 Settings changes go through the same API as everything else, so they share
 its trust boundary (docs/security.md).
+
+## Every setting
+
+<!-- BEGIN GENERATED REGISTRY -->
+<!-- Generated from src/settings/registry.rs by `wh settings doc --write`. Do not edit between markers. -->
+
+### Agents
+
+| Key | Type | Default | Env | Notes |
+| --- | --- | --- | --- | --- |
+| `runtime` | `herdr` \| `rex` | `"herdr"` | `WH_RUNTIME` | Where wh start, Build and Review open new panes. Agents already running stay where they are. |
+| `build.builder` | agent (`claude`, `codex`, `agy`, `pi`) | `"claude"` | none | Plans the work, builds it, and addresses review comments. |
+| `build.checker` | agent (`claude`, `codex`, `agy`, `pi`) | `"claude"` | none | Judges the branch against the intent and the plan in a fresh session. |
+| `build.prereview.reviewers` | list of agent (`claude`, `codex`, `agy`, `pi`) | `[]` | none | Blind reviewers that read the branch before the PR opens. |
+| `build.effort.build` | effort rule (level or `{by_size, default}`) | none | none | Effort level or PR-size rule used by the builder. |
+| `build.effort.check` | effort rule (level or `{by_size, default}`) | none | none | Effort level or PR-size rule used by the Build checker. |
+| `build.agents.*` | agent config (`program`, `args`, `extra_args`) | none | none | Custom program, args, or extra args for a Build agent. (read-only: Reaches outside the wall: edit build.lua yourself) |
+| `review.reviewers` | list of agent (`claude`, `codex`, `agy`, `pi`) | `["claude"]` | none | Blind reviewers that inspect each pull request in their own worktrees. |
+| `review.checker` | agent (`claude`, `codex`, `agy`, `pi`) | `"claude"` | none | Merges reviewer drafts into one review, checks each finding, and rates merge risk. |
+| `review.effort.review` | effort rule (level or `{by_size, default}`) | none | none | Effort level or PR-size rule used by blind reviewers. |
+| `review.effort.check` | effort rule (level or `{by_size, default}`) | none | none | Effort level or PR-size rule used by the Review checker. |
+| `review.agents.*` | agent config (`program`, `args`, `extra_args`) | none | none | Custom program, args, or extra args for a Review agent. (read-only: Reaches outside the wall: edit review.lua yourself) |
+
+### Costs
+
+| Key | Type | Default | Env | Notes |
+| --- | --- | --- | --- | --- |
+| `prices` | model price map (USD / 1M tokens) | none | none | Custom token prices in dollars per million tokens for Recap. |
+
+### Build
+
+| Key | Type | Default | Env | Notes |
+| --- | --- | --- | --- | --- |
+| `build.paused` | boolean | `false` | none | Stops Build from picking up new issues while active Builds keep running. |
+| `build.gates` | gate map (`ask` or `auto`) | `{"start":"auto","start_cycle":"ask","plan":"ask","preview":"ask","open":"ask","address":"ask","push":"ask"}` | none | Whether Build asks you or goes ahead on its own at each checkpoint. |
+| `build.prereview.loops` | integer (0..5) | `1` | none | How many times pre-reviewers may send the branch back before the PR opens. |
+| `build.fix_loops` | integer (0..10) | `2` | none | How often the checker or a failing check sends work back before asking you. |
+| `build.max_decisions` | integer (1..20) | `3` | none | Maximum open decisions a Build plan may ask you at once. |
+| `build.max_tasks` | integer (1..10) | `2` | none | How many Builds run at the same time before others wait their turn. |
+| `build.poll_seconds` | seconds (30..3600) | `180` | `WH_BUILD_POLL_SECONDS` | How often Build polls GitHub and Linear for labeled or cycle issues, in seconds. |
+| `build.update` | `merge` \| `rebase` | `"merge"` | none | How a round catches up with its base branch: merge or rebase. |
+| `build.branch_prefix` | text | `"wh/"` | none | Prefix added to branches Build creates. |
+| `build.wall.mcp` | boolean | `false` | none | Lets configured MCP servers run inside Build builder and checker panes. (read-only: Reaches outside the wall: edit build.lua yourself) |
+| `build.pr.draft` | boolean | `true` | none | Opens new Build pull requests as drafts for you to mark ready. |
+| `build.pr.reviewers` | list of text | `[]` | none | GitHub logins requested as reviewers when a Build PR opens. |
+| `build.path` | list of folder path | none | none | Folders placed first on Build agents' PATH (defaults to Review's PATH). (read-only: Reaches outside the wall: edit build.lua yourself) |
+| `build.caches` | list of folder path | none | none | Writable cache folders for Build agents (defaults to Review's caches). (read-only: Reaches outside the wall: edit build.lua yourself) |
+| `build.sources.github.label` | text | none | none | GitHub issue label that starts a Build on an issue assigned to you. |
+| `build.sources.linear.teams.*` | text | none | none | Maps a Linear team key to the repo its issues build into. |
+| `build.sources.linear.label` | text | none | none | Linear issue label that starts a Build on an issue assigned to you. |
+| `build.sources.linear.cycle` | boolean | `false` | none | Offers or starts a Build when a Linear issue assigned to you enters your active cycle. |
+| `build.sources.linear.skip_label` | text | none | none | Linear label that keeps an issue out of active cycle Build intake. |
+| `build.repos.*.checkout` | folder path | none | none | Local git checkout Build creates worktrees from for this repo. |
+| `build.repos.*.notes` | multiline text | `""` | none | Repo rules included in every Build agent brief. |
+| `build.repos.*.base` | text | none | none | Branch Builds fork from and target, instead of the repo default. |
+| `build.repos.*.plan` | `full` \| `summary` \| `off` | none | none | How much of the plan goes into the pull request description. |
+| `build.repos.*.checks` | witnessed check map | `{}` | none | Commands the hub runs itself at each commit before opening a PR or pushing a round. |
+
+### Guides
+
+| Key | Type | Default | Env | Notes |
+| --- | --- | --- | --- | --- |
+| `build.guides.plan` | file path | none | none | Path or inline text appended to the Build plan brief. |
+| `build.guides.build` | file path | none | none | Path or inline text appended to the Build implementation brief. |
+| `build.guides.check` | file path | none | none | Path or inline text appended to the Build checker brief. |
+| `build.guides.plan_format` | file path | none | none | Path or text replacing the built-in plan format guide. |
+| `build.guides.pr_style` | file path | none | none | Path or text replacing the built-in PR style guide. |
+| `review.guides.review` | file path | none | none | Global review guide slot: path, inline text, or false to disable. |
+| `review.guides.style` | file path | none | none | Global review style slot: path, inline text, bundled, or false to disable. |
+| `review.guides.merge_risk` | file path | none | none | Global merge-risk slot: path, inline text, bundled, or false to disable. |
+| `review.guides.check` | file path | none | none | Global checker guide slot: path, inline text, or false to disable. |
+| `review.repos.*.guides.review` | file path | none | none | Per-repo review guide slot: path, inline text, or false to disable. |
+| `review.repos.*.guides.style` | file path | none | none | Per-repo review style slot: path, inline text, bundled, or false to disable. |
+| `review.repos.*.guides.merge_risk` | file path | none | none | Per-repo merge-risk slot: path, inline text, bundled, or false to disable. |
+| `review.repos.*.guides.check` | file path | none | none | Per-repo checker guide slot: path, inline text, or false to disable. |
+| `docs.guides` | Markdown document | built-in | none | Built-in and custom Markdown guides under guides/. |
+| `docs.briefs.build` | Markdown document | built-in | none | Prompt briefs given to Build agents under briefs/build/. |
+| `docs.briefs.review` | Markdown document | built-in | none | Prompt briefs given to Review agents under briefs/review/. |
+
+### Review
+
+| Key | Type | Default | Env | Notes |
+| --- | --- | --- | --- | --- |
+| `review.enabled` | boolean | `false` | none | Turns the Review protocol on or off for configured repos. |
+| `review.paused` | boolean | `true` | none | Stops Review from starting new rounds while active rounds finish. |
+| `review.post_override` | `config` \| `ask` \| `auto` | `"config"` | none | Overrides the posting rule until you change it here or set the rule again. |
+| `review.max_rounds` | integer (1..10) | `3` | none | How many review rounds run at the same time before others wait. |
+| `review.poll_seconds` | seconds (30..3600) | `180` | none | How often Review checks GitHub for pull requests requesting you, in seconds. |
+| `review.settle_seconds` | seconds (0..3600) | `120` | `WH_REVIEW_SETTLE` | How long a mid-round push waits for the branch head to hold still, in seconds. |
+| `review.post` | posting rule (`ask`, `auto`, or `{auto: {...}}`) | `"ask"` | none | Whether a checked review asks you before posting, posts on its own, or checks conditions. |
+| `review.on_push` | `by_size` \| `checker` \| `reviewers` | `"by_size"` | none | Who follows a push mid-round: by size (<40 lines to checker), checker, or reviewers. |
+| `review.path` | list of folder path | `[]` | none | Folders placed first on Review (and default Build) agents' PATH. (read-only: Reaches outside the wall: edit review.lua yourself) |
+| `review.caches` | list of folder path | none | none | Replaces the 12 built-in writable package cache folders for Review agents. (read-only: Reaches outside the wall: edit review.lua yourself) |
+| `review.extra_caches` | list of folder path | `[]` | none | Additional writable cache folders appended to the built-in package caches. (read-only: Reaches outside the wall: edit review.lua yourself) |
+| `review.repos.*.checkout` | folder path | none | none | Local git checkout Review creates worktrees from for this repo. |
+| `review.repos.*.notes` | multiline text | `""` | none | Repo notes included in every reviewer brief. |
+| `review.repos.*.post` | posting rule (`ask`, `auto`, or `{auto: {...}}`) | none | none | Per-repo posting rule that overrides the global review posting rule. |
+| `review.repos.*.on_push` | `by_size` \| `checker` \| `reviewers` | none | none | Per-repo policy for who follows a mid-round push. |
+| `review.repos.*.effort.review` | effort rule (level or `{by_size, default}`) | none | none | Per-repo effort level or PR-size rule for blind reviewers. |
+| `review.repos.*.effort.check` | effort rule (level or `{by_size, default}`) | none | none | Per-repo effort level or PR-size rule for the Review checker. |
+
+### Lua
+
+| Key | Type | Default | Env | Notes |
+| --- | --- | --- | --- | --- |
+| `lua.review` | Lua file | optional | none | Custom Lua config for Review functions and outward settings (read-only over the API). (read-only: Reaches outside the wall: edit review.lua yourself) |
+| `lua.build` | Lua file | optional | none | Custom Lua config for Build functions and outward settings (read-only over the API). (read-only: Reaches outside the wall: edit build.lua yourself) |
+
+### Memory
+
+| Key | Type | Default | Env | Notes |
+| --- | --- | --- | --- | --- |
+| `memory.mode` | `recall` \| `index` \| `digest` \| `off` | `"recall"` | `WH_MEMORY_MODE` | How memories reach new sessions: recall (pointer), index, digest, or off. |
+| `memory.auto` | boolean | `true` | `WH_MEMORY_AUTO` | Hands matching memories automatically when you submit a prompt. |
+| `memory.auto_budget` | integer (500..9500) | `2000` | `WH_MEMORY_AUTO_BUDGET` | Maximum characters handed to a single prompt automatically. |
+| `memory.index_budget` | integer (500..9500) | `6000` | `WH_MEMORY_INDEX_BUDGET` | Maximum characters handed at session start in index mode. |
+| `memory.digest_budget` | integer (500..9500) | `6000` | `WH_MEMORY_DIGEST_BUDGET` | Maximum characters handed at session start in digest mode. |
+| `memory.llm` | `auto` \| `api` \| `claude` \| `off` | `"auto"` | `WH_MEMORY_LLM` | Model used to pick memories and write alternate terms: auto, api, claude, or off. |
+| `memory.embed` | boolean | `true` | `WH_MEMORY_EMBED` | Use the local bge-small-en-v1.5 model to rank memories by meaning. |
+| `memory.floor` | number (0.000..1.000) | `0.635` | `WH_MEMORY_FLOOR` | Minimum cosine similarity (0 to 1) before a memory matches a prompt. |
+| `memory.pick_ms` | integer (300..3500) | `2500` | `WH_MEMORY_PICK_MS` | Maximum time the memory picker model gets before falling back to the shortlist. |
+| `memory.anthropic_key` | write-only secret (Keychain) | not set | `WH_ANTHROPIC_KEY` | Kept in your login Keychain for memory picking; never shown again. |
+
+### Notifications
+
+| Key | Type | Default | Env | Notes |
+| --- | --- | --- | --- | --- |
+| `notify.enabled` | boolean | `true` | `WH_NOTIFY` | Mac notifications and phone web push. |
+
+### Setup
+
+| Key | Type | Default | Env | Notes |
+| --- | --- | --- | --- | --- |
+| `linear.enabled` | boolean | `true` | `WH_LINEAR_OFF` | Follow linked Linear issues and pick up labeled or cycle issues for Build. |
+| `linear.api_key` | write-only secret (Keychain) | not set | `WH_LINEAR_KEY` | Kept in your login Keychain; never shown again. |
+
+### Display
+
+| Key | Type | Default | Env | Notes |
+| --- | --- | --- | --- | --- |
+| `ui.desktop.density` | `compact` \| `default` \| `comfortable` | `"default"` | none | Row height and spacing for Web desktop and Mac. |
+| `ui.desktop.font_size` | `small` \| `default` \| `large` | `"default"` | none | Base text scale for Web desktop and Mac. |
+| `ui.desktop.landing` | `inbox` \| `active` \| `reviews` \| `builds` \| `agents` | `"inbox"` | none | Default view on launch for Web desktop and Mac. |
+| `ui.desktop.list_layout` | `list` \| `board` | `"list"` | none | Default layout for docket lists (list or board). |
+| `ui.desktop.group_by` | `attention` \| `status` \| `session` \| `repo` \| `none` | `"attention"` | none | Default grouping for docket lists on Web desktop and Mac. |
+| `ui.desktop.order_by` | `updated` \| `created` \| `priority` \| `title` | `"updated"` | none | Default ordering within docket groups on Web desktop and Mac. |
+| `ui.desktop.row_fields` | list of text | `["id","status","session","agent","turns","age","note"]` | none | Visible fields in desktop docket rows (id, status, session, agent, turns, age, repo, path, note). |
+| `ui.desktop.sidebar_order` | list of text | `["inbox","reviews","builds","active","all","done","agents","team","memory","recap"]` | none | Order of primary navigation items in the desktop sidebar. |
+| `ui.desktop.sidebar_hidden` | list of text | `[]` | none | Primary navigation item IDs hidden from the desktop sidebar. |
+| `ui.desktop.pinned_views` | list of text | `["waiting-on-me","building","reviewing","stalled","by-repo"]` | none | Saved view IDs pinned in the desktop sidebar. |
+| `ui.desktop.pinned_sessions` | list of text | `[]` | none | Session names pinned to the top of Sessions in the sidebar. |
+| `ui.desktop.hidden_sessions` | list of text | `[]` | none | Session names hidden from Sessions in the sidebar. |
+| `ui.desktop.docket_tabs` | list of text | `["activity","intent","calls","decisions","verify","artifacts"]` | none | Order of tabs on the Docket view. |
+| `ui.desktop.docket_hidden_tabs` | list of text | `[]` | none | Docket tab IDs hidden from the Docket tab bar. |
+| `ui.desktop.inspector_open` | boolean | `true` | none | Whether the desktop and Mac docket inspector panel is open. |
+| `ui.phone.density` | `compact` \| `default` \| `comfortable` | `"default"` | none | Row spacing on phone while keeping interactive touch targets at least 44pt. |
+| `ui.phone.font_size` | `small` \| `default` \| `large` | `"default"` | none | Base text scale on phone. |
+| `ui.phone.landing` | `inbox` \| `active` \| `reviews` \| `builds` \| `agents` | `"inbox"` | none | Default view on launch on phone. |
+| `ui.phone.group_by` | `attention` \| `status` \| `session` \| `repo` \| `none` | `"attention"` | none | Default grouping for docket lists on phone. |
+| `ui.phone.order_by` | `updated` \| `created` \| `priority` \| `title` | `"updated"` | none | Default ordering within docket groups on phone. |
+| `ui.phone.row_fields` | list of text | `["id","status","session","agent","age","note"]` | none | Visible fields in phone docket rows. |
+| `ui.phone.tabs` | list of text | `["inbox","active","reviews","builds"]` | none | 2 to 4 primary phone tabs (inbox, active, reviews, builds, agents, memory, recap); More is always last. |
+| `ui.views` | list of saved views | `[]` | none | Custom filtered docket views synced across desktop, Mac, and phone. |
+
+### Hub
+
+| Key | Type | Default | Env | Notes |
+| --- | --- | --- | --- | --- |
+| `hub.http` | text | `"127.0.0.1:7500"` | `WH_HTTP` | Loopback listen address for the web app and API. (read-only) (restart required) |
+| `hub.tailnet` | text | `"127.0.0.1:7501"` | `WH_TAILNET` | Loopback listener behind tailscale serve (or "off"). (read-only) (restart required) |
+| `hub.socket` | file path | `"~/.local/state/wheelhouse/hub.sock"` | `WH_SOCKET` | Local socket used by the wh CLI. (read-only) (restart required) |
+| `hub.state` | folder path | `"~/.local/state/wheelhouse"` | `WH_STATE` | Database, logs, transcripts, and local embedding models. (read-only) (restart required) |
+| `hub.config` | folder path | `"~/.config/wheelhouse"` | `WH_CONFIG` | settings.json, Lua files, guides, briefs, and .history. (read-only) (restart required) |
+| `hub.settings` | file path | `"~/.config/wheelhouse/settings.json"` | `WH_SETTINGS` | Path to settings.json. (read-only) (restart required) |
+| `hub.review_config` | file path | `"~/.config/wheelhouse/review.lua"` | `WH_REVIEW_CONFIG` | Path to review.lua. (read-only) (restart required) |
+| `hub.build_config` | file path | `"~/.config/wheelhouse/build.lua"` | `WH_BUILD_CONFIG` | Path to build.lua. (read-only) (restart required) |
+| `hub.review_data` | folder path | none | `WH_REVIEW_DATA` | Override folder for Review worktrees and round drafts. (read-only) (restart required) |
+| `hub.build_data` | folder path | none | `WH_BUILD_DATA` | Override folder for Build worktrees and check logs. (read-only) (restart required) |
+| `hub.review_session` | text | `"review"` | `WH_REVIEW_SESSION` | Session/space name where Review opens panes. (read-only) (restart required) |
+| `hub.build_session` | text | `"build"` | `WH_BUILD_SESSION` | Session/space name where Build opens panes. (read-only) (restart required) |
+| `hub.owner` | text | none | `WH_OWNER` | Overrides the Tailscale login allowed over the tailnet. (read-only) (restart required) |
+| `hub.workspace_http` | text | none | `WH_WORKSPACE_HTTP` | Listen address when running a shared team workspace hub. (read-only) (restart required) |
+| `hub.rex` | file path | `"rex"` | `WH_REX` | Program path used for the Rex runtime. (read-only) (restart required) |
+| `hub.hc` | file path | `"hc"` | `WH_HC` | Program path used for herdr-core (hc). (read-only) (restart required) |
+| `hub.herdr_app` | file path | `"herdr"` | `WH_HERDR_APP` | Program path used to focus and name Herdr app tabs. (read-only) (restart required) |
+| `hub.gh` | file path | `"gh"` | `WH_GH` | Program path used for GitHub API calls. (read-only) (restart required) |
+| `hub.claude` | file path | `"claude"` | `WH_CLAUDE` | Program path used for local Claude Code calls. (read-only) (restart required) |
+| `hub.luajit` | file path | `"luajit"` | `WH_LUAJIT` | Program path used to evaluate review.lua and build.lua. (read-only) (restart required) |
+| `hub.tailscale` | file path | `"tailscale"` | `WH_TAILSCALE` | Program path used for tailscale status and serve. (read-only) (restart required) |
+| `hub.web_dir` | folder path | none | `WH_WEB_DIR` | Directory served for the web UI instead of the embedded bundle. (read-only) (restart required) |
+
+<!-- END GENERATED REGISTRY -->

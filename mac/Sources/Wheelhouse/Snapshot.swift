@@ -20,7 +20,7 @@ enum Snapshot {
         return Set(a[i + 1].split(separator: ",").map(String.init))
     }
 
-    enum Target { case main, sheet, docketWindow, changesWindow, menuBar, quick, settings, settingsSheet, fixture, markup, compare }
+    enum Target { case main, popover, sheet, docketWindow, changesWindow, menuBar, quick, settings, settingsSheet, fixture, markup, compare }
 
     struct Shot {
         let name: String
@@ -47,16 +47,23 @@ enum Snapshot {
     static let snapCall = ProcessInfo.processInfo.environment["WH_SNAP_CALL"] ?? "D-6"
 
     static let shots: [Shot] = [
-        Shot(name: "docket", place: .active, select: "D-6"),
+        Shot(name: "docket", place: .active, select: "D-6") { _ in docketTab("docket") },
         Shot(name: "inbox", place: .inbox),
         // A workspace's shared dockets (docs/teams.md): only against a hub in one.
         Shot(name: "team", place: .team, select: "ACME-1"),
         // Rex and Herdr side by side: every agent, and a docket whose agent is in Herdr.
         Shot(name: "agents", place: .agents, select: snapHerdr),
-        Shot(name: "docket-herdr", place: .active, select: snapHerdr),
-        Shot(name: "chat", place: .active, select: "D-6") { _ in NotificationCenter.default.post(name: .snapshotTab, object: "chat") },
+        Shot(name: "docket-herdr", place: .active, select: snapHerdr) { _ in docketTab("docket") },
+        Shot(name: "chat", place: .active, select: "D-6") { _ in docketTab("chat") },
         Shot(name: "reviews", place: .reviews, select: snapReview),
         Shot(name: "board", place: .all),
+        Shot(name: "display", place: .active, select: "D-6", target: .popover) { _ in
+            Task {
+                try? await Task.sleep(for: .milliseconds(500))
+                NotificationCenter.default.post(name: .snapshotDisplay, object: true)
+            }
+        },
+        Shot(name: "saved-views", place: .saved("by-repo")),
         Shot(name: "recap", place: .recap),
         // Memory: a repo's list with one open, and the map (`WH_SNAP_MEMORY`: a memory's id).
         Shot(name: "memory", place: .memory) { nav in
@@ -64,7 +71,7 @@ enum Snapshot {
             nav.select(ProcessInfo.processInfo.environment["WH_SNAP_MEMORY"], in: .memory)
         },
         // A docket's Memory section: what its agents were given (`WH_SNAP_GIVEN`: a docket that had some).
-        Shot(name: "docket-memory", place: .all, select: ProcessInfo.processInfo.environment["WH_SNAP_GIVEN"] ?? "D-6"),
+        Shot(name: "docket-memory", place: .all, select: ProcessInfo.processInfo.environment["WH_SNAP_GIVEN"] ?? "D-6") { _ in docketTab("docket") },
         Shot(name: "memory-ask", place: .memory) { nav in
             UserDefaults.standard.set("map", forKey: "memory:mode")
             nav.select(nil, in: .memory)
@@ -87,7 +94,7 @@ enum Snapshot {
             }
         },
         Shot(name: "agent", place: .inbox, target: .sheet) { nav in nav.creating = .agent },
-        Shot(name: "window", place: .inbox, target: .docketWindow),
+        Shot(name: "window", place: .inbox, target: .docketWindow) { _ in docketTab("docket") },
         // A docket's code changes: the hub's page, in the app's web view.
         Shot(name: "docket-changes", place: .all, select: snapChanges),
         Shot(name: "changes", place: .all, select: snapChanges, target: .changesWindow),
@@ -149,6 +156,7 @@ enum Snapshot {
             }
         },
         Shot(name: "settings-general", place: .inbox, target: .settings, tab: "general"),
+        Shot(name: "settings-setup", place: .inbox, target: .settings, tab: "hub"),
         // Sound: the macOS sound, a pack picked, and the packs to pick from
         // (WH_SOUND_PACKS and WH_SOUND_REGISTRY point them at made-up ones).
         Shot(name: "settings-notifications", place: .inbox, target: .settings, tab: "notifications") { _ in UserDefaults.standard.set("", forKey: "soundPack") },
@@ -213,8 +221,20 @@ enum Snapshot {
     /// Scroll the docket to a section, once it's there.
     static func scroll(_ id: String) {
         Task {
-            try? await Task.sleep(for: .milliseconds(500))
+            try? await Task.sleep(for: .milliseconds(350))
+            if ["calls", "verify", "activity", "intent", "decisions", "artifacts"].contains(id) {
+                NotificationCenter.default.post(name: .snapshotTab, object: "docket")
+                try? await Task.sleep(for: .milliseconds(350))
+            }
             NotificationCenter.default.post(name: .snapshotScroll, object: id)
+        }
+    }
+
+    /// Switch the open docket between Chat and Docket, once it has mounted.
+    static func docketTab(_ tab: String) {
+        Task {
+            try? await Task.sleep(for: .milliseconds(500))
+            NotificationCenter.default.post(name: .snapshotTab, object: tab)
         }
     }
 
@@ -306,12 +326,16 @@ enum Snapshot {
                     let nav = Nav.main
                     reset(nav)
                     UserDefaults.standard.set(shot.name == "board" ? "board" : "list", forKey: "layout:\(shot.place)")
+                    UiPrefs.shared.desktop.listLayout = shot.name == "board" ? .board : .list
                     nav.section = shot.place
                     if let s = shot.select { nav.select(s, in: shot.place) }
                     try? await Task.sleep(for: .seconds(1.2))
                     if shot.target == .docketWindow { Windows.openDocket?("D-6") }
                     if shot.target == .changesWindow { Windows.openChanges?(snapChanges) }
-                    if shot.target == .menuBar { clickStatusItem() }
+                    if shot.target == .menuBar {
+                        settingsWindow?.close()
+                        clickStatusItem()
+                    }
                     if shot.target == .quick { QuickPanel.show(key: false) }
                     if let tab = shot.tab {
                         UserDefaults.standard.set(tab, forKey: "settingsTab")
@@ -333,6 +357,7 @@ enum Snapshot {
                     let w: NSWindow?
                     switch shot.target {
                     case .main: w = main
+                    case .popover: w = main.childWindows?.first(where: { $0.isVisible }) ?? main
                     case .sheet: w = main.attachedSheet
                     case .docketWindow: w = NSApp.windows.first { $0.isVisible && $0 != main && $0.title.hasPrefix("D-6") }
                     case .changesWindow:
@@ -360,6 +385,7 @@ enum Snapshot {
                     reset(nav)
                     try? await Task.sleep(for: .seconds(0.6))
                 }
+                settingsWindow?.close()
             }
             NSApp.terminate(nil)
         }
@@ -382,6 +408,7 @@ enum Snapshot {
         nav.addingCall = nil
         nav.callOn = nil
         NotificationCenter.default.post(name: .snapshotTab, object: "docket")
+        NotificationCenter.default.post(name: .snapshotDisplay, object: false)
         NotificationCenter.default.post(name: .snapshotOutput, object: nil)
         NotificationCenter.default.post(name: .snapshotCheck, object: nil)
         NotificationCenter.default.post(name: .snapshotGuide, object: "")
@@ -415,6 +442,7 @@ enum Snapshot {
 
 extension Notification.Name {
     static let snapshotTab = Notification.Name("wheelhouse.snapshotTab")
+    static let snapshotDisplay = Notification.Name("wheelhouse.snapshotDisplay")
     static let snapshotEnvelope = Notification.Name("wheelhouse.snapshotEnvelope")
     static let snapshotEnvelopeRow = Notification.Name("wheelhouse.snapshotEnvelopeRow")
     static let snapshotPatch = Notification.Name("wheelhouse.snapshotPatch")

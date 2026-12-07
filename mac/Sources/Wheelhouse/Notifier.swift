@@ -37,6 +37,85 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         center.setNotificationCategories(categories)
     }
 
+    /// Single canonical "needs you" count: visible (non-snoozed) items waiting on
+    /// your answer now (`blocked`, `message`, `review`). Failures (`error`) are
+    /// counted separately; finished turns (`done`) do not inflate the badge.
+    static func needsYouCount(items: [InboxItem], snoozed: InboxSnoozeStore? = nil, now: Date = .now) -> Int {
+        let store = snoozed ?? .shared
+        return items.filter { Keymap.isAnswerable($0.kind) && !store.isSnoozed($0.id, now: now) }.count
+    }
+
+    /// Single "needs you" count derived directly from hub state.
+    static func badgeCount(for state: HubState?, snoozed: InboxSnoozeStore? = nil, now: Date = .now) -> Int {
+        needsYouCount(items: Store.inbox(state), snoozed: snoozed, now: now)
+    }
+
+    /// True when at least one non-snoozed Inbox item is urgent (`blocked`, `review`, `message`, `error`).
+    static func hasUrgent(items: [InboxItem], snoozed: InboxSnoozeStore? = nil, now: Date = .now) -> Bool {
+        let store = snoozed ?? .shared
+        return items.contains { (Keymap.isAnswerable($0.kind) || $0.kind == .error) && !store.isSnoozed($0.id, now: now) }
+    }
+
+    /// Maps a notification payload to its corresponding Inbox item ID (when known),
+    /// matching `Store.inbox(_:)` so snoozed items suppress/withdraw notifications.
+    static func inboxItemId(kind: String?, docket: String?, block: String?, message: Int?, key: String?, state: HubState?) -> String? {
+        switch kind {
+        case "message":
+            return message.map { "m\($0)" }
+        case "review":
+            if let key {
+                if let pr = state?.prs.first(where: { $0.fullKey == key || $0.key == key }) {
+                    return "rv:\(pr.fullKey)"
+                }
+                return "rv:\(key)"
+            }
+            return nil
+        case "needs", "turn":
+            guard let docket else { return nil }
+            if let d = state?.byId[docket], let block, !block.isEmpty {
+                if let idx = d.lives.firstIndex(where: { $0.agent?.block == block }), idx > 0 {
+                    return "\(d.id)@\(block)"
+                }
+            }
+            return docket
+        default:
+            return docket
+        }
+    }
+
+    /// Whether a delivered notification still represents something that needs you.
+    static func isNotificationDue(_ u: [AnyHashable: Any], state: HubState, snoozed: InboxSnoozeStore? = nil, now: Date = .now) -> Bool {
+        let store = snoozed ?? .shared
+        let kind = u["kind"] as? String
+        let docket = u["docket"] as? String
+        let block = u["block"] as? String
+        let message = (u["message"] as? NSNumber)?.intValue
+        let key = u["key"] as? String
+        if let itemId = inboxItemId(kind: kind, docket: docket, block: block, message: message, key: key, state: state),
+           store.isSnoozed(itemId, now: now) {
+            return false
+        }
+        let d = docket.flatMap { state.byId[$0] }
+        switch kind {
+        // The agent it's about, by block; else any on the docket.
+        case "needs":
+            let ls = d.map { d in block.map { b in d.member(block: b)?.live.map { [$0] } ?? [] } ?? d.lives.map { $0.live } } ?? []
+            return ls.contains { $0.state == .blocked || ($0.state == .error && d?.isOpen == true) }
+        case "turn":
+            guard let d, d.isOpen else { return false }
+            let l = d.member(block: block)?.live ?? d.live
+            return l?.state == .done
+        case "message":
+            return state.messages.contains { $0.id == message }
+        case "review":
+            return state.prs.contains { ($0.fullKey == key || $0.key == key) && $0.attention != nil }
+        case "build":
+            return state.task(for: docket ?? "")?.attention != nil
+        default:
+            return true
+        }
+    }
+
     /// A `notify` event from the hub: post it, with the actions it allows now.
     func post(_ ev: JSON) {
         // Only while the hub knows the app posts them; otherwise it does.
@@ -44,17 +123,23 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         let state = Store.shared.state
         let kind = ev["kind"].str ?? ""
         let docket = ev["docket"].text
+        let block = ev["block"].text ?? ev["seen"]["block"].text
+        if let itemId = Self.inboxItemId(kind: kind, docket: docket, block: block, message: ev["message"].int, key: ev["key"].str, state: state),
+           InboxSnoozeStore.shared.isSnoozed(itemId) {
+            return
+        }
         let c = UNMutableNotificationContent()
         c.title = ev["title"].str ?? "Wheelhouse"
         c.subtitle = ev["subtitle"].str ?? ""
         c.body = ev["body"].str ?? ""
+        c.badge = NSNumber(value: Self.badgeCount(for: state))
         c.threadIdentifier = docket ?? ev["group"].str ?? "wheelhouse"
         var info: [String: Any] = ["kind": kind, "group": ev["group"].str ?? ""]
         if let docket { info["docket"] = docket }
         if let m = ev["message"].int { info["message"] = m }
         if let k = ev["key"].str { info["key"] = k }
         // Which of the docket's agents it's about, when the hub says.
-        if let b = ev["block"].text ?? ev["seen"]["block"].text { info["block"] = b }
+        if let b = block { info["block"] = b }
         // What the banner shows, so an answer from it is to exactly that.
         for (k, v) in ev["seen"].object ?? [:] { if let s = v.str { info["seen_\(k)"] = s } }
         c.userInfo = info
@@ -100,31 +185,23 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         center.add(UNNotificationRequest(identifier: id, content: c, trigger: nil))
     }
 
-    /// Withdraw what no longer needs you.
+    /// Withdraw what no longer needs you and keep app/notification badges aligned
+    /// with the single "needs you" count.
     func reconcile(_ state: HubState) {
+        let count = Self.badgeCount(for: state)
+        // Align Dock badge with visible non-snoozed Inbox count on next main turn
+        // (after Store.refresh()'s synchronous Badge.update call).
+        Task { @MainActor in Badge.update(count) }
         guard let center else { return }
+        center.setBadgeCount(count)
         center.getDeliveredNotifications { notes in
-            let stale = notes.compactMap { n -> String? in
-                let u = n.request.content.userInfo
-                let docket = u["docket"] as? String
-                let d = docket.flatMap { state.byId[$0] }
-                let due: Bool
-                switch u["kind"] as? String {
-                // The agent it's about, by block; else any on the docket.
-                case "needs":
-                    let ls = d.map { d in (u["block"] as? String).map { b in d.member(block: b)?.live.map { [$0] } ?? [] } ?? d.lives.map { $0.live } } ?? []
-                    due = ls.contains { $0.state == .blocked || $0.state == .error }
-                case "turn":
-                    let l = d.flatMap { d in d.member(block: u["block"] as? String)?.live ?? d.live }
-                    due = ![LiveState.working, .starting, .blocked].contains(l?.state ?? .idle)
-                case "message": due = state.messages.contains { $0.id == (u["message"] as? NSNumber)?.intValue }
-                case "review": due = state.prs.contains { ($0.fullKey == u["key"] as? String || $0.key == u["key"] as? String) && $0.attention != nil }
-                case "build": due = state.task(for: docket ?? "")?.attention != nil
-                default: due = true
+            Task { @MainActor in
+                let now = Date.now
+                let stale = notes.compactMap { n -> String? in
+                    Self.isNotificationDue(n.request.content.userInfo, state: state, snoozed: .shared, now: now) ? nil : n.request.identifier
                 }
-                return due ? nil : n.request.identifier
+                if !stale.isEmpty { center.removeDeliveredNotifications(withIdentifiers: stale) }
             }
-            if !stale.isEmpty { center.removeDeliveredNotifications(withIdentifiers: stale) }
         }
     }
 

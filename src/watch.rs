@@ -163,6 +163,19 @@ impl State {
             let _ = update_in(d.join("briefs/review"), &mut self.briefs_review);
         }
     }
+
+    /// Record a `review.lua` or `build.lua` write made through the API so the
+    /// next poll sees the known stamp and stays quiet.
+    pub fn note_lua_written(&mut self) {
+        if !self.initialized {
+            self.snapshot_all();
+            return;
+        }
+        self.review_lua = stamp(&crate::review::config::path());
+        self.build_lua = stamp(&crate::build::config::path());
+        self.broken_review_lua = None;
+        self.broken_build_lua = None;
+    }
 }
 
 /// Initialize the watcher's baseline snapshot without emitting an event.

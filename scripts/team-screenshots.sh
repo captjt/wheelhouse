@@ -225,11 +225,12 @@ fi
 # --- The shots ---------------------------------------------------------------------
 base="http://127.0.0.1:$(port_of alex)"
 shot() { HOME="${REAL_HOME:-$HOME}" uv run --with playwright --with pillow python -I "$here/shot.py" "$@" >/dev/null && echo "wrote ${2#"$root"/}"; }
-# Scroll a docket to its Activity: who wrote what, teammates by name.
-activity_js='(() => { const h = [...document.querySelectorAll("*")].find(x => x.children.length === 0 && x.textContent.trim() === "Activity"); h?.scrollIntoView({block: "start"}); return new Promise(r => setTimeout(r, 400)); })()'
+# Switch to Docket if needed, then scroll to Activity: who wrote what, teammates by name.
+docket_js='(async () => { const seg = [...document.querySelectorAll(".docket-seg button")].find(b => b.textContent.trim() === "Docket"); if (seg && !seg.classList.contains("on")) { seg.click(); await new Promise(r => setTimeout(r, 450)); } })()'
+activity_js='(async () => { const seg = [...document.querySelectorAll(".docket-seg button")].find(b => b.textContent.trim() === "Docket"); if (seg && !seg.classList.contains("on")) { seg.click(); await new Promise(r => setTimeout(r, 450)); } const h = [...document.querySelectorAll(".activity-head, *")].find(x => x.children.length === 0 && x.textContent.trim() === "Activity"); h?.scrollIntoView({block: "start"}); await new Promise(r => setTimeout(r, 400)); })()'
 for look in light dark; do
   shot "$base/#/team" "$images/team-$look.png" "$look" desktop
-  shot "$base/#/d/$S" "$images/team-docket-$look.png" "$look" desktop
+  shot "$base/#/d/$S" "$images/team-docket-$look.png" "$look" desktop "$docket_js"
   shot "$base/#/d/$S" "$images/team-activity-$look.png" "$look" desktop "$activity_js"
   shot "$base/#/inbox" "$images/team-inbox-$look.png" "$look" desktop
   shot "$base/#/team" "$images/phone-team-$look.png" "$look" phone

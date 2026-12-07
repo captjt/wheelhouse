@@ -142,6 +142,13 @@ reordered. [record.md](record.md) has the format.
 **Your state is yours.** `~/.local/state/wheelhouse` is readable only by
 you (0700). The keys and the database are 0600, and the socket is too.
 
+**Test hubs never touch your real setup.** Any hub running with a non-default
+`WH_STATE` refuses outward Setup reads and writes unless pointed at stand-ins:
+Tailscale needs `WH_TAILSCALE`, hooks and skill need `HOME` or
+`CLAUDE_CONFIG_DIR` not pointing at your real home, and secrets need
+`WH_TEST_KEYCHAIN_DIR`. Without stand-ins, Setup endpoints return `409` and the
+apps show those actions disabled with the reason.
+
 ## What it doesn't protect
 
 **Agents run as you, so a determined agent can do what you can.** The wall
@@ -156,11 +163,16 @@ reviews. Running as you, an agent can:
   do. A caller that doesn't say which pane it's in counts as you, so it
   can approve prompts, post reviews or start agents. It can change
   Settings too (docs/settings.md): a gate to `auto`, a repo's checks, a
-  guide or brief. Settings refuses what reaches outside (agents' programs,
-  PATH, the wall, and any extra argument to an agent but a model, as
-  `--model X` or `-m X`), and keeps what each save replaces in
-  `~/.config/wheelhouse/.history`, but it can't tell such a call from
-  yours.
+  guide or brief. Settings refuses what reaches outside the wall: agents'
+  programs and args, any extra argument to an agent but a model (`--model
+  X` or `-m X`), `PATH`, `caches`, `extra_caches`, `wall.mcp`, Lua
+  functions, and writing or restoring `review.lua` or `build.lua` over the
+  API. Nothing the API is sent is run by LuaJIT. The one exception is the
+  migration you confirm (`POST /api/settings/migrate`): it puts one fixed
+  line, `-- moved to settings.json on <date>`, at the top of `review.lua`,
+  with nothing from the caller in it. Settings also keeps what each save
+  replaces in `~/.config/wheelhouse/.history`, but it can't tell such a
+  call from yours.
 
 Two narrow gaps remain in what the hub itself does. A runtime can't check
 a prompt and send a key in one step, so between the hub's last read and

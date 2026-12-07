@@ -28,7 +28,19 @@ type Done = Read & { did: string; cleared: boolean; recorded: boolean; now?: str
  * presses the same keys you would in the pane, once it has checked the pane
  * still shows this question. `fallback` when the agent isn't asking one, or
  * the hub can't read it (then the pane's button is the way). */
-export function QuestionPicker({ d, live, fallback = null }: { d: Docket; live?: Live | null; fallback?: ReactNode }) {
+export function QuestionPicker({
+  d,
+  live,
+  fallback = null,
+  compact,
+  itemKey,
+}: {
+  d: Docket;
+  live?: Live | null;
+  fallback?: ReactNode;
+  compact?: boolean;
+  itemKey?: string;
+}) {
   const hub = useHub();
   const toast = useToast();
   const l = live ?? d.live;
@@ -89,12 +101,11 @@ export function QuestionPicker({ d, live, fallback = null }: { d: Docket; live?:
   // Your words were for that question: not the next one.
   const asked = p ? `${p.review} ${p.question}` : "";
   useEffect(() => setText(""), [asked]);
-  if (!on || !p) return <>{fallback}</>;
 
   const act = (action: "pick" | "next" | "back", o?: PickerOpt) => (e?: React.SyntheticEvent) => {
     e?.preventDefault();
     e?.stopPropagation();
-    if (busyRef.current || reason) return;
+    if (!p || busyRef.current || reason) return;
     const key = o ? `${action}-${o.n}` : action;
     busyRef.current = true;
     gen.current++;
@@ -131,12 +142,91 @@ export function QuestionPicker({ d, live, fallback = null }: { d: Docket; live?:
       });
   };
 
+  const pickRef = useRef<(n: number) => void>(() => {});
+  pickRef.current = (n: number) => {
+    if (!p || p.review) return;
+    const choice = p.options.filter((o) => o.kind === "choice")[n - 1];
+    if (choice) act("pick", choice)();
+  };
+
+  useEffect(() => {
+    if (!itemKey || !on) return;
+    const onPick = (e: Event) => {
+      const detail = (e as CustomEvent<{ key?: string; n?: number }>).detail;
+      if (detail?.key === itemKey && typeof detail.n === "number") pickRef.current(detail.n);
+    };
+    window.addEventListener("wh:inbox-pick", onPick);
+    return () => window.removeEventListener("wh:inbox-pick", onPick);
+  }, [itemKey, on]);
+
+  if (!on || !p) return <>{fallback}</>;
+
   const choices = p.options.filter((o) => o.kind === "choice");
   const other = p.options.find((o) => o.kind === "other");
   const chat = p.options.find((o) => o.kind === "chat");
   const submit = p.options.find((o) => o.kind === "submit");
   const cancel = p.options.find((o) => o.kind === "cancel");
   const tabbed = p.tabs.length > 1 || p.submit_tab;
+
+  if (compact) {
+    return (
+      <div
+        className="qp qp-compact"
+        onClick={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+        }}
+      >
+        {p.review ? (
+          <>
+            <div className="qp-q">Review your answers</div>
+            <div className="qp-compact-opts">
+              {submit && (
+                <button type="button" className="btn btn-small btn-approve" disabled={locked} title={reason ?? undefined} onClick={act("pick", submit)}>
+                  {busy === `pick-${submit.n}` ? "Submitting…" : submit.label}
+                </button>
+              )}
+              <button type="button" className="btn btn-small" disabled={locked} title={reason ?? undefined} onClick={act("back")}>
+                Back
+              </button>
+              {cancel && (
+                <button type="button" className="btn btn-small" disabled={locked} title={reason ?? undefined} onClick={act("pick", cancel)}>
+                  {cancel.label}
+                </button>
+              )}
+            </div>
+          </>
+        ) : (
+          <>
+            <div className="qp-q">{p.question}</div>
+            <div className="qp-compact-opts" role={p.multi ? "group" : "radiogroup"} aria-label={p.question}>
+              {choices.map((o) => (
+                <button
+                  type="button"
+                  key={o.n}
+                  className={`btn btn-small qp-compact-opt${o.checked ? " on" : ""}`}
+                  disabled={locked}
+                  title={reason ?? o.description ?? undefined}
+                  onClick={act("pick", o)}
+                  role={p.multi ? "checkbox" : "radio"}
+                  aria-checked={p.multi ? !!o.checked : false}
+                >
+                  <span className="qp-compact-n">{p.multi ? (o.checked ? "✓" : "") : o.n}</span>
+                  <span>{busy === `pick-${o.n}` ? `${o.label}…` : o.label}</span>
+                </button>
+              ))}
+              {p.multi && p.next && (
+                <button type="button" className="btn btn-small btn-primary" disabled={locked} title={reason ?? undefined} onClick={act("next")}>
+                  {busy === "next" ? "…" : p.next === "Submit" ? "Review" : p.next === "Send" ? "Send" : "Next"}
+                </button>
+              )}
+            </div>
+          </>
+        )}
+        {reason && <div className="stale-note">{reason}</div>}
+      </div>
+    );
+  }
 
   return (
     <div className="qp" onClick={(e) => e.stopPropagation()}>

@@ -202,10 +202,22 @@ pub fn build_args() -> ArgValueCompleter {
 /// Settings sections: `wh settings list --section <Tab>`.
 pub fn setting_sections() -> ArgValueCandidates {
     ArgValueCandidates::new(|| {
-        [("Review", "Review protocol"), ("Build", "Build protocol"), ("Agents", "Runtimes and agents"), ("Costs", "Model prices"), ("Guides", "Guides and briefs")]
-            .into_iter()
-            .map(|(k, h)| cand(k, h))
-            .collect()
+        [
+            ("Review", "Review protocol"),
+            ("Build", "Build protocol"),
+            ("Agents", "Runtimes and agents"),
+            ("Memory", "Memory and recall"),
+            ("Notifications", "Mac notifications and web push"),
+            ("Costs", "Model prices"),
+            ("Guides", "Guides and briefs"),
+            ("Lua", "Lua config files"),
+            ("Setup", "Integrations and setup"),
+            ("Hub", "Hub addresses and paths"),
+            ("Display", "Appearance, layout, and saved views"),
+        ]
+        .into_iter()
+        .map(|(k, h)| cand(k, h))
+        .collect()
     })
 }
 
@@ -228,10 +240,10 @@ pub fn setting_keys() -> ArgValueCandidates {
     })
 }
 
-/// Editable targets for `wh settings edit|history <Tab>`: `settings.json` plus doc ids.
+/// Editable targets for `wh settings edit|history <Tab>`: `settings.json`, Lua files, plus doc ids.
 pub fn setting_targets() -> ArgValueCandidates {
     ArgValueCandidates::new(|| {
-        let mut out = vec![cand("settings.json", "Settings overrides")];
+        let mut out = vec![cand("settings.json", "Settings overrides"), cand("review.lua", "Review Lua config"), cand("build.lua", "Build Lua config")];
         if let Some(v) = get("/api/settings") {
             for d in v["docs"].as_array().into_iter().flatten() {
                 if let Some(id) = d["id"].as_str() {
@@ -439,8 +451,11 @@ mod tests {
         for c in ["show", "send", "review", "build", "settings", "completions", "doctor"] {
             assert!(top.contains(&c.to_string()), "{c} in {top:?}");
         }
-        assert_eq!(tab(&["wh", "settings", ""]), ["list", "get", "set", "edit", "history", "restore", "help"]);
-        assert_eq!(tab(&["wh", "settings", "list", "--section", ""]), ["Review", "Build", "Agents", "Costs", "Guides"]);
+        assert_eq!(tab(&["wh", "settings", ""]), ["list", "get", "set", "edit", "history", "restore", "migrate", "doc", "help"]);
+        assert_eq!(
+            tab(&["wh", "settings", "list", "--section", ""]),
+            ["Review", "Build", "Agents", "Memory", "Notifications", "Costs", "Guides", "Lua", "Setup", "Hub", "Display"]
+        );
         assert!(!top.contains(&"hook".to_string()), "the hooks' own command stays hidden");
         assert_eq!(tab(&["wh", "rev"]), ["review"]);
         assert_eq!(tab(&["wh", "review", "p"]), ["pause", "post-mode", "pickup", "preview", "post"]);

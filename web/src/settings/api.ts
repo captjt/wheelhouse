@@ -5,20 +5,112 @@
 import { get, getText, post, type ApiError } from "../api.ts";
 import type { Change } from "../follow.ts";
 
-export type SchemaSource = "settings" | "lua" | "default" | "db";
+export type SchemaSource = "settings" | "lua" | "default" | "db" | "env" | "keychain" | "none";
+
+export type SchemaType = {
+  kind: string;
+  min?: number;
+  max?: number;
+  min_s?: number;
+  max_s?: number;
+  options?: string[];
+  multiline?: boolean;
+  dir?: boolean;
+  item?: SchemaType;
+  levels?: string[];
+  keys?: string[];
+  [k: string]: unknown;
+};
 
 export type SchemaEntry = {
   key: string;
   section: string;
   label: string;
   help: string;
-  type: { kind: string; [k: string]: unknown };
+  type: SchemaType;
   default: unknown;
   access: "edit" | "read_only" | "hidden";
   restart: boolean;
+  env?: string;
   value?: unknown;
   source?: SchemaSource;
+  locked_by?: string | null;
+  readonly_reason?: string | null;
+  lua_fn?: boolean;
+  fn_note?: string;
 };
+
+/** Every `Kind::type_json().kind` emitted by `src/settings/registry.rs`. */
+export const SUPPORTED_SCHEMA_KINDS: ReadonlySet<string> = new Set([
+  "bool",
+  "int",
+  "float",
+  "choice",
+  "text",
+  "list",
+  "agent",
+  "agent_cfg",
+  "path",
+  "duration",
+  "post_rule",
+  "effort_rule",
+  "gates",
+  "checks",
+  "prices",
+  "doc",
+  "secret",
+  "lua_file",
+  "saved_views",
+]);
+
+/** Whether the generic registry renderer can display and/or edit `entry`. */
+export function canRenderSchemaEntry(entry: SchemaEntry | null | undefined): boolean {
+  if (!entry || entry.access === "hidden") return false;
+  const kind = entry.type?.kind;
+  if (!kind || !SUPPORTED_SCHEMA_KINDS.has(kind)) return false;
+  if (kind === "list" && entry.type.item) {
+    const inner = entry.type.item.kind;
+    if (!inner || !SUPPORTED_SCHEMA_KINDS.has(inner)) return false;
+  }
+  return true;
+}
+
+/** Concrete, visible schema entries (excluding pattern templates and hidden entries). */
+export function concreteSchemaEntries(schema: SettingsSchema | null | undefined): SchemaEntry[] {
+  if (!schema) return [];
+  return schema.settings.filter((e) => e.access !== "hidden" && !e.key.includes("*") && "value" in e);
+}
+
+/** Unique section names present in `schema` that have at least one renderable entry. */
+export function renderableSections(schema: SettingsSchema | null | undefined): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const e of concreteSchemaEntries(schema)) {
+    if (!canRenderSchemaEntry(e)) continue;
+    if (!seen.has(e.section)) {
+      seen.add(e.section);
+      out.push(e.section);
+    }
+  }
+  return out;
+}
+
+/**
+ * Concrete visible schema entries not handled by a bespoke section control,
+ * optionally filtered to one section. Guarantees any new entry added to
+ * `REGISTRY` renders automatically with no extra app code.
+ */
+export function unhandledSchemaEntries(
+  schema: SettingsSchema | null | undefined,
+  handledKeys: ReadonlySet<string>,
+  section?: string,
+): SchemaEntry[] {
+  return concreteSchemaEntries(schema).filter((e) => {
+    if (!canRenderSchemaEntry(e)) return false;
+    if (section !== undefined && e.section !== section) return false;
+    return !handledKeys.has(e.key);
+  });
+}
 
 export type BrokenConfig = {
   file?: string;
@@ -219,12 +311,22 @@ export function docChangedInEvent(docId: string, changed: Set<string>): boolean 
   return changed.has(`doc:${docId}`);
 }
 
+/** Whether a `settings` event's `changed` set names the open Lua file (`review.lua` or `build.lua`). */
+export function luaChangedInEvent(file: string, changed: Set<string>): boolean {
+  return changed.has(`file:${file}`);
+}
+
 /** Parse a 409 response from `POST /api/settings/doc` into a `DocNotice`. */
 export function docConflictFrom409(err: ApiError): DocNotice | null {
   if (err.status !== 409) return null;
   const body = err.body as { hash?: string; text?: string } | undefined;
   if (!body || typeof body.hash !== "string" || typeof body.text !== "string") return null;
   return { kind: "conflict", hash: body.hash, text: body.text };
+}
+
+/** Parse a 409 response from `POST /api/settings/lua` into a `DocNotice`. */
+export function luaConflictFrom409(err: ApiError): DocNotice | null {
+  return docConflictFrom409(err);
 }
 
 function escapeRegex(s: string): string {
@@ -317,7 +419,13 @@ export function canSaveDraft(
   return !conflict;
 }
 
-/** Reason a setting control is disabled: schema not loaded yet, or a broken config file. */
+/** Look up a concrete schema entry by key. */
+export function schemaEntry(schema: SettingsSchema | null | undefined, key: string): SchemaEntry | null {
+  if (!schema) return null;
+  return schema.settings.find((e) => e.key === key && "value" in e) ?? null;
+}
+
+/** Reason a setting control is disabled: env lock, read-only, schema not loaded yet, or broken config file. */
 export function controlLockReason(
   schema: SettingsSchema | null | undefined,
   broken: { file?: string } | { file?: string }[] | null | undefined,
@@ -326,7 +434,27 @@ export function controlLockReason(
 ): string | null {
   if (source === "db" || DB_KEYS.has(key)) return null;
   if (!schema) return "Loading settings...";
-  return brokenControlReason(broken, key, source);
+  const entry = schemaEntry(schema, key);
+  if (entry?.locked_by) return `Set by ${entry.locked_by}`;
+  if (entry?.access === "read_only") return entry.readonly_reason || "Read-only hub setting";
+  return brokenControlReason(broken, key, source ?? entry?.source);
+}
+
+/** Reason a write-only secret control is disabled (tailnet, test hub, or env override). */
+export function secretLockReason(
+  entry: Pick<SchemaEntry, "locked_by"> | null | undefined,
+  viaTailnet: boolean,
+  disabledReason?: string | null,
+): string | null {
+  if (viaTailnet) return "Secrets can only be changed on this Mac, never over the tailnet.";
+  if (disabledReason) return disabledReason;
+  if (entry?.locked_by) return `Set by ${entry.locked_by}`;
+  return null;
+}
+
+/** Reason a Setup action button (Tailnet, Hooks, Skill) is disabled, or null when enabled. */
+export function setupActionLockReason(disabledReason?: string | null): string | null {
+  return disabledReason && disabledReason.trim() ? disabledReason : null;
 }
 
 /** Reason a setting control is disabled while any config file is broken, or null when editable. */
@@ -359,12 +487,16 @@ export function sectionBrokenReason(
   const list = Array.isArray(broken) ? broken : [broken];
   const files = new Set(list.map((b) => b.file || "settings.json"));
   if (files.has("settings.json")) {
-    return ["orders", "gates", "runtimes", "agents", "repos"].includes(sectionId) ? "Fix settings.json first" : null;
+    return ["orders", "gates", "runtimes", "agents", "repos", "build", "review", "memory", "notifications", "costs", "setup", "lua"].includes(sectionId)
+      ? "Fix settings.json first"
+      : null;
   }
   switch (sectionId) {
     case "orders":
+    case "review":
       return files.has("review.lua") ? "Fix review.lua first" : null;
     case "gates":
+    case "build":
       return files.has("build.lua") ? "Fix build.lua first" : null;
     case "runtimes":
       return null;
@@ -392,4 +524,175 @@ export function readHistory(id: string): Promise<string> {
 
 export function restoreHistory(id: string, base?: string): Promise<{ file: string; version: number; changed: string[] }> {
   return post("/api/settings/history/restore", base !== undefined ? { id, base } : { id });
+}
+
+// ---- Lua viewer API (read-only) ----
+
+export type LuaFileName = "review.lua" | "build.lua";
+
+export type LuaFileData = {
+  file: LuaFileName;
+  path: string;
+  exists: boolean;
+  text: string;
+  hash: string;
+  readonly?: boolean;
+  readonly_reason?: string;
+};
+
+export function fetchLua(file: LuaFileName): Promise<LuaFileData> {
+  return get<LuaFileData>(`/api/settings/lua?file=${encodeURIComponent(file)}`);
+}
+
+// ---- Migration API ----
+
+export type MigratePreview = {
+  lua_exists: boolean;
+  settings_base: string;
+  lua_base: string;
+  keys: string[];
+  functions: string[];
+  kept_in_lua?: string[];
+  has_functions: boolean;
+  lua_annotated: boolean;
+  nothing_to_move: boolean;
+  settings_patch: Record<string, unknown>;
+};
+
+export type MigrateResult = {
+  applied: boolean;
+  nothing_to_move: boolean;
+  keys: string[];
+  functions: string[];
+  kept_in_lua?: string[];
+  has_functions: boolean;
+  lua_annotated: boolean;
+  version: number;
+};
+
+export function previewMigrate(): Promise<MigratePreview> {
+  return post<MigratePreview>("/api/settings/migrate", { apply: false });
+}
+
+export function applyMigrate(settings_base: string, lua_base: string): Promise<MigrateResult> {
+  return post<MigrateResult>("/api/settings/migrate", { apply: true, settings_base, lua_base });
+}
+
+// ---- Setup & write-only secrets API ----
+
+export type SecretStatus = {
+  configured: boolean;
+  source: "env" | "keychain" | "none" | string;
+  locked_by?: string | null;
+  disabled_reason?: string | null;
+};
+
+export type PushSubInfo = {
+  endpoint: string;
+  agent: string | null;
+  created_at: string;
+  last_ok: string | null;
+  failures: number;
+};
+
+export type SetupInfo = {
+  via_tailnet: boolean;
+  test_hub?: boolean;
+  secrets: {
+    linear: SecretStatus;
+    anthropic: SecretStatus;
+  };
+  linear: {
+    enabled: boolean;
+    configured: boolean;
+    source: string;
+    locked_by?: string | null;
+  };
+  memory: {
+    model: string;
+    model_installed: boolean;
+    model_downloading: boolean;
+    model_error?: string | null;
+    model_dir: string;
+    anthropic_configured: boolean;
+    anthropic_source: string;
+  };
+  hooks: {
+    installed: boolean;
+    claude: boolean;
+    agy: boolean;
+    pi: boolean;
+    pi_present: boolean;
+    claude_path: string;
+    agy_path: string;
+    pi_path: string;
+    disabled_reason?: string | null;
+  };
+  skill: {
+    installed: boolean;
+    path: string;
+    linked: string[];
+    pi_linked: boolean;
+    disabled_reason?: string | null;
+  };
+  tailnet: {
+    installed: boolean;
+    running: boolean;
+    published: boolean;
+    owner: string | null;
+    host: string | null;
+    url: string | null;
+    https_enabled: boolean;
+    disabled_reason?: string | null;
+  };
+  push: {
+    enabled: boolean;
+    count: number;
+    subscriptions: PushSubInfo[];
+  };
+  team: {
+    joined: boolean;
+    name?: string;
+    me?: string;
+    url?: string;
+  };
+  panes: {
+    block: string;
+    runtime: string;
+    session: string;
+    name: string;
+    app: string;
+  }[];
+};
+
+export function fetchSetup(): Promise<SetupInfo> {
+  return get<SetupInfo>("/api/setup");
+}
+
+export function saveSecret(name: "linear" | "anthropic", value: string): Promise<{ ok: boolean; name: string; configured: boolean; source: string; locked_by?: string | null; version: number }> {
+  return post("/api/setup/secret", { name, value });
+}
+
+export function clearSecret(name: "linear" | "anthropic"): Promise<{ ok: boolean; name: string; configured: boolean; source: string; locked_by?: string | null; version: number }> {
+  return post("/api/setup/secret", { name, clear: true });
+}
+
+export function runSetupHooks(action: "install" | "remove"): Promise<{ ok: boolean; hooks: SetupInfo["hooks"] }> {
+  return post("/api/setup/hooks", { action });
+}
+
+export function runSetupSkill(action: "install" | "remove"): Promise<{ ok: boolean; skill: SetupInfo["skill"] }> {
+  return post("/api/setup/skill", { action });
+}
+
+export function installMemoryModel(): Promise<{ ok: boolean; installed: boolean; downloading: boolean }> {
+  return post("/api/setup/memory/model", { action: "install" });
+}
+
+export function runSetupTailnet(action: "publish" | "unpublish"): Promise<{ ok: boolean; tailnet: SetupInfo["tailnet"] }> {
+  return post("/api/setup/tailnet", { action });
+}
+
+export function unsubscribePush(opts: { endpoint?: string; all?: boolean }): Promise<{ ok: boolean; removed: number; count: number; subscriptions: PushSubInfo[] }> {
+  return post("/api/setup/push/unsubscribe", opts);
 }

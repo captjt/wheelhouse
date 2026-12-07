@@ -263,3 +263,182 @@ export function whenValue(d: WhenDraft): { value: { auto: AutoWhen } } | { error
   if (!Object.keys(auto).length) return { error: "Pick at least one condition. For a review that always posts itself, choose Auto." };
   return { value: { auto } };
 }
+
+/** Valid effort levels (src/review/config.rs LEVELS). */
+export const EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"] as const;
+export type EffortLevel = (typeof EFFORT_LEVELS)[number];
+
+export type EffortTier = { max_lines: number; level: EffortLevel };
+export type EffortBySize = { by_size: EffortTier[]; default: EffortLevel };
+export type EffortRuleValue = null | false | EffortLevel | EffortBySize | { $fn: string };
+
+export type EffortTierDraft = { maxLines: string; level: EffortLevel };
+export type EffortDraft = {
+  mode: "default" | "fixed" | "by_size";
+  fixed: EffortLevel;
+  tiers: EffortTierDraft[];
+  fallback: EffortLevel;
+};
+
+/** True when a schema value represents a Lua function (`{ "$fn": "..." }`). */
+export function isLuaFn(v: unknown): v is { $fn: string } {
+  return Boolean(v && typeof v === "object" && !Array.isArray(v) && "$fn" in (v as Record<string, unknown>));
+}
+
+export function isEffortLevel(v: unknown): v is EffortLevel {
+  return typeof v === "string" && (EFFORT_LEVELS as readonly string[]).includes(v);
+}
+
+/** Build an editor draft from an EffortRule schema value. Never emits `$fn`. */
+export function effortDraft(v: unknown): EffortDraft {
+  if (isEffortLevel(v)) {
+    return {
+      mode: "fixed",
+      fixed: v,
+      tiers: [{ maxLines: "200", level: "medium" }, { maxLines: "800", level: "high" }],
+      fallback: "xhigh",
+    };
+  }
+  if (v && typeof v === "object" && !Array.isArray(v) && !isLuaFn(v)) {
+    const obj = v as { by_size?: unknown; default?: unknown };
+    if (Array.isArray(obj.by_size) && obj.by_size.length > 0) {
+      const tiers: EffortTierDraft[] = obj.by_size.map((t) => {
+        const to = (t && typeof t === "object" ? t : {}) as { max_lines?: unknown; level?: unknown };
+        return {
+          maxLines: typeof to.max_lines === "number" ? String(to.max_lines) : "",
+          level: isEffortLevel(to.level) ? to.level : "medium",
+        };
+      });
+      return {
+        mode: "by_size",
+        fixed: "high",
+        tiers,
+        fallback: isEffortLevel(obj.default) ? obj.default : "high",
+      };
+    }
+  }
+  return {
+    mode: "default",
+    fixed: "high",
+    tiers: [{ maxLines: "200", level: "medium" }, { maxLines: "800", level: "high" }],
+    fallback: "xhigh",
+  };
+}
+
+/** Validate and convert an EffortDraft into the JSON value for settings.json (never `$fn`). */
+export function effortValue(d: EffortDraft): { value: null | EffortLevel | EffortBySize } | { error: string } {
+  if (d.mode === "default") return { value: null };
+  if (d.mode === "fixed") {
+    if (!isEffortLevel(d.fixed)) return { error: `Effort level must be one of ${EFFORT_LEVELS.join(", ")}.` };
+    return { value: d.fixed };
+  }
+  if (!d.tiers.length) return { error: "Add at least one PR size tier, or pick Fixed." };
+  const tiers: EffortTier[] = [];
+  const seen = new Set<number>();
+  for (let i = 0; i < d.tiers.length; i++) {
+    const t = d.tiers[i];
+    const raw = t.maxLines.trim();
+    if (!/^\d+$/.test(raw) || Number(raw) < 1) {
+      return { error: `Tier ${i + 1}: max lines must be a whole number, 1 or more.` };
+    }
+    const maxLines = Number(raw);
+    if (seen.has(maxLines)) {
+      return { error: `Tier ${i + 1}: ${maxLines} lines is listed twice.` };
+    }
+    seen.add(maxLines);
+    if (!isEffortLevel(t.level)) {
+      return { error: `Tier ${i + 1}: level must be one of ${EFFORT_LEVELS.join(", ")}.` };
+    }
+    tiers.push({ max_lines: maxLines, level: t.level });
+  }
+  if (!isEffortLevel(d.fallback)) {
+    return { error: `Default level must be one of ${EFFORT_LEVELS.join(", ")}.` };
+  }
+  tiers.sort((a, b) => a.max_lines - b.max_lines);
+  return { value: { by_size: tiers, default: d.fallback } };
+}
+
+/** Human-readable summary of an EffortRule value. */
+export function effortSummary(v: unknown, fnNote?: string): string {
+  if (isLuaFn(v)) return fnNote || "Set by a function in review.lua";
+  if (v === null || v === undefined || v === false) return "Agent default";
+  if (isEffortLevel(v)) return `Fixed: ${v}`;
+  if (v && typeof v === "object" && !Array.isArray(v)) {
+    const obj = v as { by_size?: EffortTier[]; default?: string };
+    if (Array.isArray(obj.by_size) && obj.by_size.length > 0) {
+      const parts = obj.by_size.map((t) => `<=${t.max_lines} lines: ${t.level}`);
+      if (obj.default) parts.push(`else ${obj.default}`);
+      return parts.join(", ");
+    }
+  }
+  return "Agent default";
+}
+
+/** Validate a new repo form (`owner/name` + checkout path). */
+export function repoSlugProblem(slug: string, checkout: string, existing: string[] = []): string | null {
+  const s = slug.trim();
+  if (!s) return "Enter a repository as owner/name, like acme/api.";
+  if (!/^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(s)) {
+    return "Repository must look like owner/name (letters, digits, dots, dashes, underscores).";
+  }
+  if (existing.includes(s)) return `${s} is already configured below.`;
+  const c = checkout.trim();
+  if (!c) return "Enter the local git checkout folder, like ~/code/api.";
+  return null;
+}
+
+/** Token price fields in dollars per million tokens (src/pricing.rs FIELDS). */
+export const PRICE_FIELDS = ["input", "cache_read", "cache_write", "output", "cache_write_1h"] as const;
+export type PriceField = (typeof PRICE_FIELDS)[number];
+export type PriceFields = Partial<Record<PriceField, number>>;
+export type PricesMap = Record<string, Record<string, PriceFields>>;
+
+export const PRICE_FIELD_LABELS: Record<PriceField, string> = {
+  input: "Input",
+  cache_read: "Cache read",
+  cache_write: "Cache write",
+  output: "Output",
+  cache_write_1h: "Cache write 1h",
+};
+
+export function priceDraftValidate(
+  provider: string,
+  model: string,
+  fields: Record<PriceField, string>,
+): { provider: string; model: string; value: PriceFields } | { error: string } {
+  const p = provider.trim().toLowerCase();
+  const m = model.trim();
+  if (!p) return { error: "Enter a provider name, like anthropic or openai." };
+  if (p.length > 200) return { error: "Provider name must be 200 characters or fewer." };
+  if (!m) return { error: "Enter a model name, like Opus 5." };
+  if (m.length > 200) return { error: "Model name must be 200 characters or fewer." };
+  const out: PriceFields = {};
+  for (const f of PRICE_FIELDS) {
+    const raw = fields[f].trim();
+    if (!raw) continue;
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n < 0 || n > 10000) {
+      return { error: `${PRICE_FIELD_LABELS[f]} must be a number from 0 to 10000 ($/MTok).` };
+    }
+    out[f] = n;
+  }
+  if (Object.keys(out).length === 0) {
+    return { error: "Enter at least one price in dollars per million tokens." };
+  }
+  return { provider: p, model: m, value: out };
+}
+
+/** Known repo key pattern preserving dotted repo slugs like `acme/my.service`. */
+const REPO_KEY_RE = /^(build|review)\.repos\.(.+?)\.(checkout|notes|base|plan|checks|post|on_push|effort\.(?:review|check)|guides\.(?:review|style|merge_risk|check))$/;
+
+/**
+ * Convert a concrete schema key into a `Path` array for `patchAt`.
+ * Preserves dotted repo slugs (e.g. `build.repos.acme/my.service.notes`).
+ */
+export function pathFromKey(key: string): Path {
+  const m = REPO_KEY_RE.exec(key);
+  if (m) {
+    return [m[1], "repos", m[2], ...m[3].split(".")];
+  }
+  return key.split(".");
+}
