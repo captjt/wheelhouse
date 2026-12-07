@@ -2229,33 +2229,60 @@ private struct ReadOnlySettingRow: View {
         let val = entry["value"]
         let envVar = entry["env"].text
         let fromEnv = entry["source"].str == "env"
+        let source = entry["source"].str ?? "default"
         let readonlyReason = entry["readonly_reason"].text
-        let display: String = {
-            if val.isNull { return "Not set" }
-            if let s = val.str { return s.isEmpty ? "(empty)" : s }
-            return SettingsLive.formatValue(val)
+        let formatted: (text: String, empty: Bool, mono: Bool) = {
+            switch val {
+            case .null:
+                return ("None", true, false)
+            case let .bool(b):
+                return (b ? "On" : "Off", false, false)
+            case let .string(s):
+                return s.isEmpty ? ("None", true, false) : (s, false, true)
+            case let .array(arr):
+                if arr.isEmpty { return ("None", true, false) }
+                let joined = arr.map { $0.str ?? SettingsLive.formatValue($0) }.joined(separator: ", ")
+                return (joined, false, true)
+            case let .object(obj):
+                let nonNull = obj.filter { !$0.value.isNull }
+                if nonNull.isEmpty { return ("None", true, false) }
+                var parts: [String] = []
+                if let p = obj["program"]?.text { parts.append(p) }
+                if case let .array(a) = obj["args"], !a.isEmpty { parts.append("args: " + a.compactMap(\.str).joined(separator: " ")) }
+                if case let .array(ea) = obj["extra_args"], !ea.isEmpty { parts.append("extra: " + ea.compactMap(\.str).joined(separator: " ")) }
+                if !parts.isEmpty { return (parts.joined(separator: " · "), false, true) }
+                return (SettingsLive.formatValue(val), false, true)
+            default:
+                return (SettingsLive.formatValue(val), false, true)
+            }
         }()
         VStack(alignment: .leading, spacing: 3) {
             LabeledContent {
-                Text(display)
-                    .font(.system(size: 12, design: .monospaced))
-                    .foregroundStyle(val.isNull ? .tertiary : .primary)
+                Text(formatted.text)
+                    .font(formatted.mono ? .system(size: 12, design: .monospaced) : .system(size: 12))
+                    .foregroundStyle(formatted.empty ? .secondary : .primary)
                     .multilineTextAlignment(.trailing)
                     .textSelection(.enabled)
             } label: {
                 Described(title: label, text: help)
             }
-            if let readonlyReason {
-                Text(readonlyReason).font(.system(size: 11)).foregroundStyle(.secondary)
-            }
             HStack(spacing: 8) {
-                if let envVar {
+                if let envVar, fromEnv {
+                    EnvLockBadge(reason: "Set by \(envVar)")
+                } else if let envVar {
                     Text(envVar)
                         .font(.system(size: 10.5, design: .monospaced))
-                        .foregroundStyle(fromEnv ? K.accent : K.muted)
+                        .foregroundStyle(K.muted)
+                } else if readonlyReason != nil {
+                    Text(source)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(K.muted)
+                        .padding(.horizontal, 6).padding(.vertical, 1)
+                        .background(K.recessed, in: Capsule())
+                        .overlay(Capsule().strokeBorder(K.line2))
                 }
-                if fromEnv {
-                    Text("from environment").font(.system(size: 10.5)).foregroundStyle(K.muted)
+                if let readonlyReason {
+                    Text(readonlyReason).font(.system(size: 11)).foregroundStyle(.secondary)
                 }
                 if restart {
                     Text("Takes effect on restart").font(.system(size: 10.5)).foregroundStyle(.secondary)
@@ -3477,7 +3504,7 @@ private struct SecretSettingRow: View {
         let disabledReason = SettingsLive.secretDisabledReason(entry: entry, setup: model.setup, secretName: secretName)
         let locked = disabledReason != nil
         let noteText = source == "env"
-            ? "Set by \(envVar ?? "environment"), which takes precedence over the Keychain."
+            ? "Takes precedence over the Keychain."
             : "Kept in your login Keychain; never shown again."
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .top, spacing: 8) {

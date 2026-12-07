@@ -27,6 +27,8 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import shutil
+import subprocess
 import sys
 import urllib.request
 from pathlib import Path
@@ -181,6 +183,39 @@ def anchor_now_ms(base: str) -> int:
     return ((latest + 120_000) // 60_000) * 60_000
 
 
+_REAL_TAILNET_NEEDLES: list[str] | None = None
+
+
+def real_tailnet_needles() -> list[str]:
+    """Read the host's real tailscale DNSName and LoginName once (in memory only)
+    so screenshot captures fail if a made-up world ever leaks real tailnet info."""
+    global _REAL_TAILNET_NEEDLES
+    if _REAL_TAILNET_NEEDLES is not None:
+        return _REAL_TAILNET_NEEDLES
+    needles: list[str] = []
+    ts = shutil.which("tailscale")
+    if not ts:
+        mac_ts = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+        if os.path.exists(mac_ts):
+            ts = mac_ts
+    if ts:
+        try:
+            out = subprocess.check_output([ts, "status", "--json"], timeout=3, stderr=subprocess.DEVNULL)
+            st = json.loads(out.decode("utf-8", "replace"))
+            dns = ((st.get("Self") or {}).get("DNSName") or "").strip().rstrip(".")
+            if dns and not dns.endswith(".example.ts.net"):
+                needles.append(dns.lower())
+            uid = (st.get("Self") or {}).get("UserID")
+            user = (st.get("User") or {}).get(str(uid)) if uid is not None else None
+            login = ((user or {}).get("LoginName") or "").strip()
+            if login and not login.endswith("@example.com"):
+                needles.append(login.lower())
+        except Exception:
+            pass
+    _REAL_TAILNET_NEEDLES = needles
+    return needles
+
+
 def take_one(browser, item: dict, now_ms: int | None) -> None:
     url = item["url"]
     out = Path(item["out"])
@@ -226,6 +261,14 @@ def take_one(browser, item: dict, now_ms: int | None) -> None:
               await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
             }"""
         )
+        # Privacy check: never write a screenshot that leaks the host's real
+        # tailscale DNS name or login email.
+        needles = [] if is_file else real_tailnet_needles()
+        if needles:
+            body_text = (page.evaluate("() => document.body ? document.body.innerText : ''") or "").lower()
+            for needle in needles:
+                if needle in body_text:
+                    raise RuntimeError(f"privacy leak: {url} rendered real tailscale identity; refusing to write {out}")
         page.screenshot(path=str(out), animations="disabled")
         print(f"wrote {out}")
     finally:

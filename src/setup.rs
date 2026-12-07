@@ -377,8 +377,12 @@ async fn setup_get(State(shared): State<Shared>, tailnet: Option<Extension<ViaTa
         hooks["disabled_reason"] = json!(hooks_disabled_reason());
         let mut skill = skill_status();
         skill["disabled_reason"] = json!(skill_disabled_reason());
-        let mut tailnet_st = crate::tailnet::status_info();
-        tailnet_st["disabled_reason"] = json!(tailnet_disabled_reason());
+        let tailnet_dis = tailnet_disabled_reason();
+        // On a test hub without a WH_TAILSCALE stand-in, never invoke the real
+        // tailscale binary (which would leak the host's tailnet name and login).
+        let mut tailnet_st =
+            if tailnet_dis.is_some() { json!({ "installed": false, "running": false, "published": false, "url": null, "owner": null }) } else { crate::tailnet::status_info() };
+        tailnet_st["disabled_reason"] = json!(tailnet_dis);
         let model_installed = crate::memory_find::model_installed();
         let model_downloading = MODEL_DOWNLOADING.load(Ordering::SeqCst);
         let model_error = MODEL_ERROR.lock().ok().and_then(|g| g.clone());

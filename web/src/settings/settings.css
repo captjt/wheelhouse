@@ -852,6 +852,23 @@
   cursor: not-allowed;
 }
 
+.set-ro-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.set-ro-text {
+  font-size: 13px;
+  color: var(--text);
+  word-break: break-word;
+}
+
+.set-ro-text.muted {
+  color: var(--muted);
+}
+
 .set-ro-val {
   font-family: var(--mono);
   font-size: 12px;

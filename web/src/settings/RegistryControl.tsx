@@ -92,10 +92,27 @@ function labelForOption(opt: string): string {
   return known[opt] ?? opt;
 }
 
-function formatReadOnlyValue(v: unknown): string {
-  if (v === null || v === undefined || v === "") return "(not set)";
-  if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") return String(v);
-  return JSON.stringify(v);
+function formatReadOnlyValue(v: unknown): { text: string; empty: boolean; mono: boolean } {
+  if (v === null || v === undefined || v === "") return { text: "None", empty: true, mono: false };
+  if (typeof v === "boolean") return { text: v ? "On" : "Off", empty: false, mono: false };
+  if (typeof v === "number") return { text: String(v), empty: false, mono: true };
+  if (typeof v === "string") return { text: v, empty: false, mono: true };
+  if (Array.isArray(v)) {
+    if (v.length === 0) return { text: "None", empty: true, mono: false };
+    return { text: v.map((x) => (typeof x === "string" ? x : JSON.stringify(x))).join(", "), empty: false, mono: true };
+  }
+  if (typeof v === "object") {
+    const obj = v as Record<string, unknown>;
+    const keys = Object.keys(obj).filter((k) => obj[k] !== null && obj[k] !== undefined);
+    if (keys.length === 0) return { text: "None", empty: true, mono: false };
+    const parts: string[] = [];
+    if (typeof obj.program === "string" && obj.program) parts.push(obj.program);
+    if (Array.isArray(obj.args) && obj.args.length) parts.push(`args: ${obj.args.join(" ")}`);
+    if (Array.isArray(obj.extra_args) && obj.extra_args.length) parts.push(`extra: ${obj.extra_args.join(" ")}`);
+    if (parts.length > 0) return { text: parts.join(" · "), empty: false, mono: true };
+    return { text: JSON.stringify(v), empty: false, mono: true };
+  }
+  return { text: String(v), empty: false, mono: false };
 }
 
 /** Accessible toggle switch for `bool` settings. */
@@ -511,7 +528,7 @@ export function SecretControl({
         : "Not set";
   const noteText =
     source === "env"
-      ? `Set by ${envName}, which takes precedence over the Keychain.`
+      ? "Takes precedence over the Keychain."
       : "Kept in your login Keychain; never shown again.";
   const inputBlocked = Boolean(disabledReason || viaTailnet);
 
@@ -1589,16 +1606,29 @@ export function RegistryControl({
 
   // Read-only Hub / env / outward settings
   if (entry.access === "read_only") {
+    const fmt = formatReadOnlyValue(entry.value);
     return (
       <div className="set-row" data-setting-key={entry.key}>
         <span className="set-label">{displayLabel}</span>
         <div className="set-value">
-          <code className="set-ro-val">{formatReadOnlyValue(entry.value)}</code>
-          <span className={`set-meta-badge ${entry.source === "env" ? "env" : ""}`}>
-            {entry.source === "env" ? entry.locked_by ?? entry.env ?? "env" : entry.source === "lua" ? "lua" : entry.source === "settings" ? "settings" : "default"}
-          </span>
-          {entry.restart && <span className="set-meta-badge restart">Takes effect on restart</span>}
-          {entry.readonly_reason && <span className="set-sentence set-help-line">{entry.readonly_reason}</span>}
+          <div className="set-ro-line">
+            <span className={`set-ro-text${fmt.mono ? " mono-s" : ""}${fmt.empty ? " muted" : ""}`}>{fmt.text}</span>
+            <span className={`set-meta-badge ${entry.source === "env" ? "env" : ""}`}>
+              {entry.source === "env" ? (
+                <>
+                  Set by <code>{entry.locked_by ?? entry.env ?? "env"}</code>
+                </>
+              ) : entry.source === "lua" ? (
+                "lua"
+              ) : entry.source === "settings" ? (
+                "settings"
+              ) : (
+                "default"
+              )}
+            </span>
+            {entry.restart && <span className="set-meta-badge restart">Takes effect on restart</span>}
+            {entry.readonly_reason && <span className="set-sentence">{entry.readonly_reason}</span>}
+          </div>
           {entry.help && <span className="set-sentence set-help-line">{entry.help}</span>}
         </div>
       </div>
@@ -1832,7 +1862,8 @@ export function RegistryControl({
       break;
     }
     default: {
-      control = <code className="set-ro-val">{formatReadOnlyValue(entry.value)}</code>;
+      const fmt = formatReadOnlyValue(entry.value);
+      control = <span className={`set-ro-text${fmt.mono ? " mono-s" : ""}${fmt.empty ? " muted" : ""}`}>{fmt.text}</span>;
     }
   }
 

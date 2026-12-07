@@ -159,8 +159,25 @@ if [ -d "$model/bge-small-en-v1.5" ]; then
   ln -s "$model/bge-small-en-v1.5" "$demo/state/models/bge-small-en-v1.5"
 fi
 
+# Stand-in tailscale so the made-up world never queries your real tailnet or
+# shows your Mac's DNS name or email in Setup.
+cat >"$demo/fake-tailscale" <<'EOF'
+#!/bin/sh
+case "$1" in
+  status)
+    echo '{"BackendState":"Running","Self":{"DNSName":"mac.example.ts.net.","UserID":1},"User":{"1":{"LoginName":"you@example.com"}}}'
+    ;;
+  serve)
+    if [ "$2" = status ]; then
+      echo '{"Web":{"mac.example.ts.net:7500":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:7501"}}}}}'
+    fi
+    ;;
+esac
+EOF
+chmod +x "$demo/fake-tailscale"
+
 export HOME="$demo/home" WH_STATE="$demo/state" WH_SOCKET="$demo/wh.sock" WH_HTTP="127.0.0.1:$port" \
-  WH_TAILNET=off WH_NOTIFY=off WH_LINEAR_KEY=demo WH_LINEAR_ENDPOINT=http://127.0.0.1:9 \
+  WH_TAILNET=off WH_TAILSCALE="$demo/fake-tailscale" WH_NOTIFY=off WH_LINEAR_KEY=demo WH_LINEAR_ENDPOINT=http://127.0.0.1:9 \
   WH_REX="$here/fake-rex" WH_WORLD="$demo/world.json" \
   WH_HC="$here/fake-hc" WH_HC_WORLD="$demo/hc.json" WH_HERDR_APP=/usr/bin/true \
   WH_GH="$demo/gh" WH_REVIEW_CONFIG="$demo/review.lua" WH_BUILD_CONFIG="$demo/build.lua" \
