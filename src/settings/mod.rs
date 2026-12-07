@@ -15,6 +15,7 @@
 //!   `~/.config/wheelhouse/.history/`, with the time, and can be listed, read,
 //!   and restored through the API.
 
+pub mod docgen;
 pub mod history;
 pub mod migrate;
 pub mod registry;

@@ -318,7 +318,73 @@ hbase=$(jq -r '.[0].target_hash' <<<"$hjson")
 [ "$("$wh" settings get build.fix_loops)" = 2 ] || fail "restore didn't revert build.fix_loops to 2: $("$wh" settings get build.fix_loops)"
 ok "wh settings list/get/set/edit (including 409 kept draft)/history/restore all passed"
 
-# --- 9. Hub lock-hold budget --------------------------------------------------
+# --- 9. Phase 3: EffortRule, repo add/remove, Lua editor, migrate, env & setup guard
+step "Phase 3: EffortRule, repo add/remove, Lua editor, migrate, env & test-hub setup guard"
+# 9a. EffortRule structured tiers + 400 refusal on $fn in settings.json.
+sleep 0.25
+prev=$(ev_count)
+api -X POST "$base/api/settings" -d '{"review":{"effort":{"claude":{"by_size":[{"under":120,"effort":"low"},{"effort":"high"}]}}}}' >/dev/null
+wait_event "$prev" '.changed | index("review.effort.claude")' 1500 >/dev/null || fail "effort rule save didn't send settings event"
+api "$base/api/settings/schema" | jq -e '.settings[] | select(.key == "review.effort.claude") | (.value.by_size[0].under == 120 and .source == "settings")' >/dev/null || fail "schema didn't reflect EffortRule"
+c_fn=$(curl -sS -o "$t/fn400.json" -w '%{http_code}' -H 'x-wheelhouse: 1' -H 'content-type: application/json' \
+  -X POST "$base/api/settings" -d '{"review":{"post":{"$fn":"return \"ask\""}}}')
+[ "$c_fn" = 400 ] || fail "\$fn in settings.json wasn't refused with 400: $c_fn $(cat "$t/fn400.json")"
+
+# 9b. Repo add + remove (false hiding a Lua-defined repo), then restore.
+mkdir -p "$t/repo2/.git"
+sleep 0.25
+prev=$(ev_count)
+api -X POST "$base/api/settings" -d "$(jq -nc --arg r "$t/repo2" '{review:{repos:{"acme/web":{checkout:$r,max_rounds:2}}}}')" >/dev/null
+wait_event "$prev" '.changed | index("review.repos.acme/web.checkout")' 1500 >/dev/null || fail "repo add didn't send settings event"
+api "$base/api/settings/schema" | jq -e 'any(.settings[]; .key == "review.repos.acme/web.max_rounds" and .value == 2)' >/dev/null || fail "added repo missing from schema"
+api -X POST "$base/api/settings" -d '{"review":{"repos":{"acme/api":false}}}' >/dev/null
+api "$base/api/settings" | jq -e '.review.config.repos | has("acme/api") | not' >/dev/null || fail "removing Lua repo via false didn't hide it"
+api -X POST "$base/api/settings" -d '{"review":{"repos":{"acme/api":null,"acme/web":null}}}' >/dev/null
+api "$base/api/settings" | jq -e '.review.config.repos | has("acme/api")' >/dev/null || fail "resetting acme/api didn't restore Lua repo"
+
+# 9c. Lua editor: GET hash, reject invalid Lua (400), save valid Lua with CAS, 409 on stale base.
+lua0=$(api "$base/api/settings/lua?file=review.lua")
+lh0=$(jq -r '.hash' <<<"$lua0")
+ltxt0=$(jq -r '.text' <<<"$lua0")
+[ -n "$lh0" ] && [ "$lh0" != null ] || fail "GET /api/settings/lua missing hash"
+c_bad_lua=$(curl -sS -o "$t/lua400.json" -w '%{http_code}' -H 'x-wheelhouse: 1' -H 'content-type: application/json' \
+  -X POST "$base/api/settings/lua" -d "$(jq -nc --arg h "$lh0" '{file:"review.lua",text:"return { broken = [[",base:$h}')")
+[ "$c_bad_lua" = 400 ] || fail "invalid Lua save didn't return 400: $c_bad_lua $(cat "$t/lua400.json")"
+sleep 0.25
+prev=$(ev_count)
+lua1=$(api -X POST "$base/api/settings/lua" -d "$(jq -nc --arg h "$lh0" --arg txt "$ltxt0"$'\n-- edited via api\n' '{file:"review.lua",text:$txt,base:$h}')")
+wait_event "$prev" '.changed | index("file:review.lua")' 1500 >/dev/null || fail "POST /api/settings/lua didn't send settings event"
+c_stale_lua=$(curl -sS -o "$t/lua409.json" -w '%{http_code}' -H 'x-wheelhouse: 1' -H 'content-type: application/json' \
+  -X POST "$base/api/settings/lua" -d "$(jq -nc --arg h "$lh0" --arg txt "$ltxt0" '{file:"review.lua",text:$txt,base:$h}')")
+[ "$c_stale_lua" = 409 ] || fail "stale Lua save didn't 409: $c_stale_lua $(cat "$t/lua409.json")"
+
+# 9d. One-time migration on temp review.lua: preview -> stale base 409 -> apply -> header comment + values in settings.json.
+mig_prev=$(api -X POST "$base/api/settings/migrate" -d '{"apply":false}')
+sb=$(jq -r '.settings_base' <<<"$mig_prev")
+lb=$(jq -r '.lua_base' <<<"$mig_prev")
+jq -e '(.keys | length) >= 1 and .can_apply == true' <<<"$mig_prev" >/dev/null || fail "migrate preview empty: $mig_prev"
+c_mig_stale=$(curl -sS -o "$t/mig409.json" -w '%{http_code}' -H 'x-wheelhouse: 1' -H 'content-type: application/json' \
+  -X POST "$base/api/settings/migrate" -d "$(jq -nc --arg lb "$lb" '{apply:true,settings_base:"stale",lua_base:$lb}')")
+[ "$c_mig_stale" = 409 ] || fail "migrate with stale settings_base didn't 409: $c_mig_stale $(cat "$t/mig409.json")"
+mig_res=$(api -X POST "$base/api/settings/migrate" -d "$(jq -nc --arg sb "$sb" --arg lb "$lb" '{apply:true,settings_base:$sb,lua_base:$lb}')")
+jq -e '.applied == true and .lua_annotated == true' <<<"$mig_res" >/dev/null || fail "migrate apply failed: $mig_res"
+head -n 1 "$t/cfg/review.lua" | grep -q "^-- moved to settings.json on " || fail "review.lua missing moved header comment"
+jq -e '.review.post == "ask" and .review.repos["acme/api"].notes == "from lua"' "$t/cfg/settings.json" >/dev/null || fail "migrated values missing from settings.json"
+
+# 9e. Env-backed settings: memory.mode editable in settings.json; notify.enabled locked by WH_NOTIFY=off.
+api "$base/api/settings/schema" | jq -e '.settings[] | select(.key == "notify.enabled") | (.source == "env" and .locked_by == "WH_NOTIFY" and .value == false)' >/dev/null || fail "notify.enabled didn't report env lock"
+api -X POST "$base/api/settings" -d '{"memory":{"mode":"hybrid"}}' >/dev/null
+api "$base/api/settings/schema" | jq -e '.settings[] | select(.key == "memory.mode") | (.value == "hybrid" and .source == "settings")' >/dev/null || fail "memory.mode didn't persist in settings.json"
+
+# 9f. Test-hub setup safety guard: GET /api/setup exposes disabled_reason, POST /api/setup/secret returns 409 without WH_TEST_KEYCHAIN_DIR.
+setup_json=$(api "$base/api/setup")
+jq -e '.test_hub == true and (.secrets.linear.disabled_reason | type == "string") and (.secrets.anthropic.disabled_reason | type == "string")' <<<"$setup_json" >/dev/null || fail "GET /api/setup missing test_hub disabled_reason: $setup_json"
+c_sec=$(curl -sS -o "$t/sec409.json" -w '%{http_code}' -H 'x-wheelhouse: 1' -H 'content-type: application/json' \
+  -X POST "$base/api/setup/secret" -d '{"key":"linear.api_key","value":"lin_api_test_123"}')
+[ "$c_sec" = 409 ] || fail "test hub secret write wasn't refused with 409: $c_sec $(cat "$t/sec409.json")"
+ok "Phase 3 round trips passed (EffortRule, repo add/remove, Lua editor CAS, migrate, env locks, test-hub setup 409)"
+
+# --- 10. Hub lock-hold budget -------------------------------------------------
 step "hub lock-hold budget"
 if grep -q "held the hub's lock" "$t/hub.log"; then
   fail "hub lock hold >= 250 ms detected: $(grep "held the hub's lock" "$t/hub.log")"

@@ -450,7 +450,7 @@ mod tests {
         for c in ["show", "send", "review", "build", "settings", "completions", "doctor"] {
             assert!(top.contains(&c.to_string()), "{c} in {top:?}");
         }
-        assert_eq!(tab(&["wh", "settings", ""]), ["list", "get", "set", "edit", "history", "restore", "migrate", "help"]);
+        assert_eq!(tab(&["wh", "settings", ""]), ["list", "get", "set", "edit", "history", "restore", "migrate", "doc", "help"]);
         assert_eq!(tab(&["wh", "settings", "list", "--section", ""]), ["Review", "Build", "Agents", "Memory", "Notifications", "Costs", "Guides", "Lua", "Setup", "Hub"]);
         assert!(!top.contains(&"hook".to_string()), "the hooks' own command stays hidden");
         assert_eq!(tab(&["wh", "rev"]), ["review"]);

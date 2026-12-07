@@ -84,6 +84,12 @@ pub enum SettingsCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Generate docs/settings.md from the settings registry.
+    Doc {
+        /// Write docs/settings.md in place (default prints to stdout).
+        #[arg(long)]
+        write: bool,
+    },
 }
 
 pub fn run(cmd: SettingsCmd) -> Result<()> {
@@ -95,6 +101,7 @@ pub fn run(cmd: SettingsCmd) -> Result<()> {
         SettingsCmd::History { file, json } => history(file.as_deref(), json),
         SettingsCmd::Restore { id, base } => restore(&id, &base),
         SettingsCmd::Migrate { apply, json } => migrate(apply, json),
+        SettingsCmd::Doc { write } => doc_cmd(write),
     }
 }
 
@@ -418,6 +425,23 @@ fn migrate(apply: bool, as_json: bool) -> Result<()> {
     }
     if !fns.is_empty() {
         println!("Lua functions kept in review.lua: {}", fns.join(", "));
+    }
+    Ok(())
+}
+
+fn doc_cmd(write_file: bool) -> Result<()> {
+    let path = std::path::Path::new("docs/settings.md");
+    let text = if path.exists() {
+        let existing = std::fs::read_to_string(path)?;
+        crate::settings::docgen::splice(&existing)?
+    } else {
+        crate::settings::docgen::render_registry()
+    };
+    if write_file {
+        std::fs::write(path, &text)?;
+        println!("wrote docs/settings.md");
+    } else {
+        print!("{text}");
     }
     Ok(())
 }
