@@ -7,7 +7,7 @@ import UserNotifications
 struct MenuBarLabel: View {
     @Environment(Store.self) private var store
     var body: some View {
-        let n = store.urgent
+        let n = Notifier.needsYouCount(items: store.inbox)
         HStack(spacing: 3) {
             Image(nsImage: Self.wheel(alert: n > 0))
             // Beside the daily one, Dev says which it is: a blue wheel and a DEV pill.
@@ -68,13 +68,14 @@ struct MenuBarPanel: View {
 
     var body: some View {
         let items = store.inbox
+        let waiting = Notifier.needsYouCount(items: items)
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
                 HubAvatar(size: 20)
                 Text(Flavor.name).font(.system(size: 13, weight: .semibold))
                 DevBadge()
                 Spacer()
-                Text(items.isEmpty ? "All caught up" : "\(items.count) for you").font(.system(size: 12)).foregroundStyle(.secondary)
+                Text(waiting > 0 ? "\(waiting) waiting on you" : (items.isEmpty ? "All caught up" : "\(items.count) recent")).font(.system(size: 12)).foregroundStyle(.secondary)
             }
             .padding(.horizontal, 14).padding(.vertical, 11)
             Divider()

@@ -403,24 +403,71 @@
   gap: 8px;
 }
 
+.inbox-sheet-snooze {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+
+.inbox-filter-sheet-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 4px 0 8px;
+}
+
+.inbox-filter-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.inbox-filter-field .inbox-filter-select {
+  max-width: none;
+  width: 100%;
+  border-radius: 10px;
+  padding: 0 12px;
+}
+
+.inbox-filter-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.inbox-filter-sheet-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 4px;
+}
+
 /* ---- phone adjustments ---- */
 
 @media (max-width: 760px) {
   .inbox-toolbar {
-    padding: 8px 12px;
+    padding: 6px 14px;
     gap: 8px;
     flex-wrap: nowrap;
-    overflow-x: auto;
-    -webkit-overflow-scrolling: touch;
+    justify-content: space-between;
+    overflow-x: visible;
   }
 
-  .inbox-filters {
-    flex-wrap: nowrap;
+  .inbox-filter-trigger {
     flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
   }
 
-  .inbox-snooze-btn {
-    opacity: 1;
+  .inbox-filter-trigger.on {
+    background: var(--accent-soft);
+    color: var(--link);
+    border-color: color-mix(in oklch, var(--accent) 40%, var(--line-2));
   }
 
   .inbox-actions .btn-pair,

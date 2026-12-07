@@ -392,7 +392,9 @@ final class Store {
                 // The same as before: the hub answers again, whatever failed before.
                 guard order.land(mine) else { return [] }
                 error = nil
-                Badge.update(urgent)
+                let n = Notifier.needsYouCount(items: inbox)
+                if n != urgent { urgent = n }
+                Badge.update(n)
                 if let state { Notifier.shared.reconcile(state) }
                 return []
             }
@@ -415,7 +417,7 @@ final class Store {
             if items != inbox { inbox = items }
             let worries = Self.concerns(next, inbox: items)
             if worries != concerns { concerns = worries }
-            let n = Self.urgent(next)
+            let n = Notifier.needsYouCount(items: items)
             if n != urgent { urgent = n }
             Notifier.shared.reconcile(next)
             Badge.update(n)
@@ -551,9 +553,10 @@ final class Store {
     }
 
     /// What needs you now: the Dock badge and the menu bar's count.
+    /// Canonical count of answerable items waiting on you (`blocked`, `message`, `review`),
+    /// matching `Keymap.needsYouCount` and `Notifier.needsYouCount`. Failures are counted separately.
     nonisolated static func urgent(_ state: HubState?) -> Int {
-        guard let s = state else { return 0 }
-        return s.dockets.reduce(0) { n, d in n + d.lives.filter { $0.live.state == .blocked || $0.live.state == .error }.count } + s.messages.count + s.prs.filter { $0.attention != nil }.count + s.tasks.filter { $0.attention != nil }.count
+        Self.inbox(state).filter { Keymap.isAnswerable($0.kind) }.count
     }
 
     // ---- toasts ----

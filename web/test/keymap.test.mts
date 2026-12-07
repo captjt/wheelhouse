@@ -12,7 +12,9 @@ import {
   SIDEBAR_VIEWS,
   SNOOZE_STORAGE_KEY,
   UNDO_MS,
+  failedCount,
   hasUrgent,
+  isAnswerableKind,
   isNavActive,
   needsYouCount,
   readSnoozed,
@@ -156,7 +158,7 @@ test("Inbox keymap maps r/p/s/x/e correctly and NEVER binds d to deny", () => {
   assert.match(docketByBinding.get("i")?.action ?? "", /inspector/i);
 });
 
-test("needsYouCount and hasUrgent return one consistent count and respect active snoozes", () => {
+test("needsYouCount counts every answerable ask, keeps failures separate, and respects snoozes", () => {
   const now = 1_700_000_000_000;
   const state: NeedsYouState = {
     dockets: [
@@ -181,8 +183,16 @@ test("needsYouCount and hasUrgent return one consistent count and respect active
     },
   };
 
-  // Visible items without snooze: D-1 (blocked), D-2 (error), D-3 (done), D-5 (blocked), m7 (message), rv:acme/api#42 (review) => 6.
-  assert.equal(needsYouCount(state, now, {}), 6);
+  // Answerable asks without snooze: D-1 (blocked), D-5 (blocked), m7 (message), rv:acme/api#42 (review) => 4.
+  // D-2 (error) is counted separately as failedCount = 1; D-3 (done) stays in visibleNeedsYou without inflating the badge.
+  assert.equal(needsYouCount(state, now, {}), 4);
+  assert.equal(failedCount(state, now, {}), 1);
+  assert.equal(visibleNeedsYou(state, now, {}).length, 6);
+  assert.equal(
+    visibleNeedsYou(state, now, {}).filter((i) => isAnswerableKind(i.kind)).length,
+    needsYouCount(state, now, {}),
+    "Inbox header waiting count matches sidebar/tab badge count",
+  );
   assert.equal(hasUrgent(state, now, {}), true);
 
   // Active snooze hides items; expired snooze does not.
@@ -191,7 +201,8 @@ test("needsYouCount and hasUrgent return one consistent count and respect active
     m7: now + 60_000,
     "rv:acme/api#42": now - 1, // expired!
   };
-  assert.equal(needsYouCount(state, now, snoozed), 4);
+  assert.equal(needsYouCount(state, now, snoozed), 2);
+  assert.equal(failedCount(state, now, snoozed), 1);
   assert.deepEqual(
     visibleNeedsYou(state, now, snoozed)
       .map((i) => i.key)
@@ -200,7 +211,7 @@ test("needsYouCount and hasUrgent return one consistent count and respect active
   );
   assert.equal(hasUrgent(state, now, snoozed), true);
 
-  // Snoozing all urgent items leaves only the finished-turn item (D-3): count is 1, urgent alert is false.
+  // Snoozing all urgent items leaves only the finished-turn item (D-3): count is 0, urgent alert is false.
   const snoozeAllUrgent = {
     "D-1": now + 60_000,
     "D-2": now + 60_000,
@@ -208,28 +219,35 @@ test("needsYouCount and hasUrgent return one consistent count and respect active
     m7: now + 60_000,
     "rv:acme/api#42": now + 60_000,
   };
-  assert.equal(needsYouCount(state, now, snoozeAllUrgent), 1);
+  assert.equal(needsYouCount(state, now, snoozeAllUrgent), 0);
+  assert.equal(failedCount(state, now, snoozeAllUrgent), 0);
   assert.equal(hasUrgent(state, now, snoozeAllUrgent), false);
 
   // Null/empty state returns 0 / false.
   assert.equal(needsYouCount(null, now, {}), 0);
+  assert.equal(failedCount(null, now, {}), 0);
   assert.equal(hasUrgent(null, now, {}), false);
 });
 
 test("needsYouCount reads localStorage wh:snooze safely when present or absent", () => {
   const now = 1_700_000_000_000;
   const state: NeedsYouState = {
-    dockets: [docket("D-1", { live: live("b1", "blocked") }), docket("D-2", { live: live("b2", "done") })],
-    messages: [],
+    dockets: [
+      docket("D-1", { live: live("b1", "blocked") }),
+      docket("D-2", { live: live("b2", "done") }),
+      docket("D-3", { live: live("b3", "error") }),
+    ],
+    messages: [message(9)],
   };
 
-  // Without localStorage (Node default): safe fallback to {}.
+  // Without localStorage (Node default): D-1 (blocked) + m9 (message) = 2; D-3 (error) separate; D-2 (done) excluded.
   assert.deepEqual(readSnoozed(now), {});
   assert.equal(needsYouCount(state, now), 2);
+  assert.equal(failedCount(state, now), 1);
 
-  // With a mock localStorage containing an active snooze and an expired snooze.
+  // With a mock localStorage containing an active snooze on D-1 and an expired snooze on m9.
   const store = new Map<string, string>();
-  store.set(SNOOZE_STORAGE_KEY, JSON.stringify({ "D-1": now + 10_000, "D-2": now - 10_000 }));
+  store.set(SNOOZE_STORAGE_KEY, JSON.stringify({ "D-1": now + 10_000, m9: now - 10_000 }));
   const prev = globalThis.localStorage;
   Object.defineProperty(globalThis, "localStorage", {
     configurable: true,
@@ -242,7 +260,7 @@ test("needsYouCount reads localStorage wh:snooze safely when present or absent",
   try {
     assert.deepEqual(readSnoozed(now), { "D-1": now + 10_000 });
     assert.equal(needsYouCount(state, now), 1);
-    assert.equal(hasUrgent(state, now), false, "D-1 is snoozed, only D-2 (done) remains");
+    assert.equal(hasUrgent(state, now), true);
 
     // Corrupt JSON in localStorage is handled safely.
     store.set(SNOOZE_STORAGE_KEY, "{not-json");

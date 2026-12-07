@@ -21,7 +21,8 @@ import { attentionShown } from "./evidence";
 import { ReviewActions, RiskChip, VerdictChip, draftLine, schedulePostReview, waitsWhy } from "./Reviews";
 import { MessageCard, msgFrom, msgTitle, scheduleDiscardMessage } from "./Messages";
 import { DocketScreen } from "./Docket";
-import { AppAvatar, IconCheck, IconExternal, IconInbox, IconPR, IconX, LiveIcon, TitleText } from "./icons";
+import { AppAvatar, IconActive, IconCheck, IconDisplay, IconExternal, IconInbox, IconPR, IconX, LiveIcon, TitleText } from "./icons";
+import { isAnswerableKind } from "./keymap";
 import { ago, go, lastList, store, useHub } from "./live";
 import { InlineMd, Kbd, Sheet, useKeys, useMenu, usePhone, useToast, type MenuItem } from "./ui";
 import { rowMenu, swipeEnd } from "./views";
@@ -407,6 +408,7 @@ export function InboxView() {
   const [reviseTrigger, setReviseTrigger] = useState<{ id: number; choice: string; seq: number } | null>(null);
   const [msgReplyTrigger, setMsgReplyTrigger] = useState<{ id: number; seq: number } | null>(null);
   const [sheetKey, setSheetKey] = useState<string | null>(null);
+  const [filterSheetOpen, setFilterSheetOpen] = useState(false);
 
   const changeGroupBy = (g: "priority" | "docket") => {
     setGroupBy(g);
@@ -414,7 +416,8 @@ export function InboxView() {
   };
 
   const facets = useMemo(() => inboxFacets(activeItems), [activeItems]);
-  const hasFilter = !!(filter.repo || filter.session || filter.runtime);
+  const activeFilterCount = (filter.repo ? 1 : 0) + (filter.session ? 1 : 0) + (filter.runtime ? 1 : 0);
+  const hasFilter = activeFilterCount > 0;
 
   // Clear any stale filter value if no active items match it anymore.
   useEffect(() => {
@@ -526,17 +529,28 @@ export function InboxView() {
   };
 
   // On a phone each kind swipes to what it's waiting for: a message files,
-  // a prompt approves or denies (5s undo on deny), and a docket's turn or failure closes.
+  // a prompt approves or denies (5s undo on deny), a docket's turn or failure closes,
+  // and every row can swipe left to snooze (or long-press for more snooze choices).
   const swipes = (it: Item): { leading: SwipeAction[]; trailing: SwipeAction[]; full: boolean } => {
+    const snoozeAct: SwipeAction = {
+      key: "snooze",
+      label: "Snooze",
+      icon: <IconActive size={18} />,
+      tone: "status",
+      run: () => doSnooze(it.key, 30),
+    };
     if (it.kind === "message" && it.m) {
       const m = it.m;
       return {
         leading: [],
-        trailing: [{ key: "file", label: "File", icon: <IconCheck size={18} />, tone: "done", run: () => scheduleFileMessage(m) }],
-        full: true,
+        trailing: [
+          { key: "file", label: "File", icon: <IconCheck size={18} />, tone: "done", run: () => scheduleFileMessage(m) },
+          snoozeAct,
+        ],
+        full: false,
       };
     }
-    if (it.kind === "review") return { leading: [], trailing: [], full: false };
+    if (it.kind === "review") return { leading: [], trailing: [snoozeAct], full: false };
     const live = it.live ?? it.d.live;
     const leading: SwipeAction[] =
       it.kind === "blocked" && live?.answerable && !live.stale
@@ -545,7 +559,8 @@ export function InboxView() {
             { key: "deny", label: "Deny", icon: <IconX size={18} />, tone: "deny", run: () => scheduleDenyItem(it) },
           ]
         : [];
-    return { leading, trailing: it.d.entries ? swipeEnd(it.d, hub).slice(0, 1) : [], full: it.kind !== "blocked" };
+    const end = it.d.entries ? swipeEnd(it.d, hub).slice(0, 1) : [];
+    return { leading, trailing: [...end, snoozeAct], full: false };
   };
 
   useEffect(() => {
@@ -637,8 +652,10 @@ export function InboxView() {
     ),
   });
 
+  // Single canonical count: answerable asks (permissions, questions, messages,
+  // review gates) match the Inbox badge everywhere; failures are shown separately.
   const counts = {
-    blocked: activeItems.filter((i) => i.kind === "blocked").length,
+    waiting: activeItems.filter((i) => isAnswerableKind(i.kind)).length,
     error: activeItems.filter((i) => i.kind === "error").length,
   };
 
@@ -702,18 +719,20 @@ export function InboxView() {
             </span>
             <StaleChip live={l} />
             <span className="inbox-age">{ago(it.at)}</span>
-            <button
-              type="button"
-              className="inbox-snooze-btn"
-              title="Snooze 30m (s)"
-              onClick={(e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                doSnooze(it.key, 30);
-              }}
-            >
-              Snooze
-            </button>
+            {!phone && (
+              <button
+                type="button"
+                className="inbox-snooze-btn"
+                title="Snooze 30m (s)"
+                onClick={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  doSnooze(it.key, 30);
+                }}
+              >
+                Snooze
+              </button>
+            )}
           </span>
           <span className="inbox-line">
             <span className="row-id">{it.d.id}</span>
@@ -851,80 +870,105 @@ export function InboxView() {
     <div className="view inbox">
       <header className="view-head">
         <span className="view-title">
-          <IconInbox size={15} /> Inbox <span className="view-count">{activeItems.length}</span>
+          <IconInbox size={15} /> Inbox <span className="view-count">{counts.waiting}</span>
         </span>
         <span className="spacer" />
-        {counts.blocked > 0 && <span className="inbox-sum blocked">{counts.blocked} waiting on you</span>}
+        {counts.waiting > 0 && <span className="inbox-sum blocked">{counts.waiting} waiting on you</span>}
         {counts.error > 0 && <span className="inbox-sum error">{counts.error} failed</span>}
       </header>
-      <LargeTitle title="Inbox" count={activeItems.length} />
+      <LargeTitle title="Inbox" count={counts.waiting} />
       {showToolbar && (
-        <div className="inbox-toolbar" role="toolbar" aria-label="Inbox triage">
-          <div className="seg seg-text inbox-group-seg" role="group" aria-label="Group by">
-            <button type="button" className={groupBy === "priority" ? "on" : ""} onClick={() => changeGroupBy("priority")}>
-              Priority
-            </button>
-            <button type="button" className={groupBy === "docket" ? "on" : ""} onClick={() => changeGroupBy("docket")}>
-              Docket
-            </button>
-          </div>
-          <div className="inbox-filters">
-            <button type="button" className={`inbox-filter-pill${!hasFilter ? " on" : ""}`} onClick={() => setFilter({})}>
-              All
-            </button>
-            {facets.repos.length > 0 && (
-              <select
-                className={`inbox-filter-select${filter.repo ? " on" : ""}`}
-                aria-label="Filter by repo"
-                value={filter.repo ?? ""}
-                onChange={(e) => setFilter((f) => ({ ...f, repo: e.target.value || null }))}
-              >
-                <option value="">Repo</option>
-                {facets.repos.map((r) => (
-                  <option key={r} value={r}>
-                    {r}
-                  </option>
-                ))}
-              </select>
-            )}
-            {facets.sessions.length > 0 && (
-              <select
-                className={`inbox-filter-select${filter.session ? " on" : ""}`}
-                aria-label="Filter by session"
-                value={filter.session ?? ""}
-                onChange={(e) => setFilter((f) => ({ ...f, session: e.target.value || null }))}
-              >
-                <option value="">Session</option>
-                {facets.sessions.map((s) => (
-                  <option key={s} value={s}>
-                    {s}
-                  </option>
-                ))}
-              </select>
-            )}
-            {facets.runtimes.length > 0 &&
-              facets.runtimes.map((rt: RuntimeName) => (
-                <button
-                  type="button"
-                  key={rt}
-                  className={`inbox-filter-pill${filter.runtime === rt ? " on" : ""}`}
-                  onClick={() => setFilter((f) => ({ ...f, runtime: f.runtime === rt ? null : rt }))}
-                >
-                  {runtimeTitle(rt)}
-                </button>
-              ))}
-          </div>
-          <span className="spacer" />
-          {snoozedItems.length > 0 && (
+        phone ? (
+          <div className="inbox-toolbar inbox-toolbar-phone" role="toolbar" aria-label="Inbox triage">
+            <div className="seg seg-text inbox-group-seg" role="group" aria-label="Group by">
+              <button type="button" className={groupBy === "priority" ? "on" : ""} onClick={() => changeGroupBy("priority")}>
+                Priority
+              </button>
+              <button type="button" className={groupBy === "docket" ? "on" : ""} onClick={() => changeGroupBy("docket")}>
+                Docket
+              </button>
+            </div>
             <button
               type="button"
-              className={`inbox-snoozed-pill${showSnoozed ? " on" : ""}`}
-              onClick={() => setShowSnoozed((s) => !s)}
+              className={`btn btn-small inbox-filter-trigger${hasFilter || showSnoozed ? " on" : ""}`}
+              aria-haspopup="dialog"
+              aria-expanded={filterSheetOpen}
+              onClick={() => setFilterSheetOpen(true)}
             >
-              {snoozedItems.length} snoozed
+              <IconDisplay size={14} />
+              <span>
+                Filter{activeFilterCount > 0 ? ` (${activeFilterCount})` : ""}
+              </span>
             </button>
-          )}
-        </div>
+          </div>
+        ) : (
+          <div className="inbox-toolbar" role="toolbar" aria-label="Inbox triage">
+            <div className="seg seg-text inbox-group-seg" role="group" aria-label="Group by">
+              <button type="button" className={groupBy === "priority" ? "on" : ""} onClick={() => changeGroupBy("priority")}>
+                Priority
+              </button>
+              <button type="button" className={groupBy === "docket" ? "on" : ""} onClick={() => changeGroupBy("docket")}>
+                Docket
+              </button>
+            </div>
+            <div className="inbox-filters">
+              <button type="button" className={`inbox-filter-pill${!hasFilter ? " on" : ""}`} onClick={() => setFilter({})}>
+                All
+              </button>
+              {facets.repos.length > 0 && (
+                <select
+                  className={`inbox-filter-select${filter.repo ? " on" : ""}`}
+                  aria-label="Filter by repo"
+                  value={filter.repo ?? ""}
+                  onChange={(e) => setFilter((f) => ({ ...f, repo: e.target.value || null }))}
+                >
+                  <option value="">Repo</option>
+                  {facets.repos.map((r) => (
+                    <option key={r} value={r}>
+                      {r}
+                    </option>
+                  ))}
+                </select>
+              )}
+              {facets.sessions.length > 0 && (
+                <select
+                  className={`inbox-filter-select${filter.session ? " on" : ""}`}
+                  aria-label="Filter by session"
+                  value={filter.session ?? ""}
+                  onChange={(e) => setFilter((f) => ({ ...f, session: e.target.value || null }))}
+                >
+                  <option value="">Session</option>
+                  {facets.sessions.map((s) => (
+                    <option key={s} value={s}>
+                      {s}
+                    </option>
+                  ))}
+                </select>
+              )}
+              {facets.runtimes.length > 0 &&
+                facets.runtimes.map((rt: RuntimeName) => (
+                  <button
+                    type="button"
+                    key={rt}
+                    className={`inbox-filter-pill${filter.runtime === rt ? " on" : ""}`}
+                    onClick={() => setFilter((f) => ({ ...f, runtime: f.runtime === rt ? null : rt }))}
+                  >
+                    {runtimeTitle(rt)}
+                  </button>
+                ))}
+            </div>
+            <span className="spacer" />
+            {snoozedItems.length > 0 && (
+              <button
+                type="button"
+                className={`inbox-snoozed-pill${showSnoozed ? " on" : ""}`}
+                onClick={() => setShowSnoozed((s) => !s)}
+              >
+                {snoozedItems.length} snoozed
+              </button>
+            )}
+          </div>
+        )
       )}
       {completelyEmpty ? (
         <div className="view-empty inbox-zero">
@@ -1087,6 +1131,118 @@ export function InboxView() {
           ) : sheetItem.p ? (
             <DocketlessReviewDetail p={sheetItem.p} />
           ) : null}
+          <div className="inbox-sheet-snooze">
+            <button
+              type="button"
+              className="btn btn-small"
+              onClick={() => {
+                doSnooze(sheetItem.key, 30);
+                setSheetKey(null);
+              }}
+            >
+              Snooze 30m
+            </button>
+            <button
+              type="button"
+              className="btn btn-small"
+              onClick={() => {
+                doSnooze(sheetItem.key, 120, "for 2h");
+                setSheetKey(null);
+              }}
+            >
+              Snooze 2h
+            </button>
+            <button
+              type="button"
+              className="btn btn-small"
+              onClick={() => {
+                doSnooze(sheetItem.key, -1, "until tomorrow morning");
+                setSheetKey(null);
+              }}
+            >
+              Tomorrow
+            </button>
+          </div>
+        </Sheet>
+      )}
+      {filterSheetOpen && (
+        <Sheet onClose={() => setFilterSheetOpen(false)} title="Filter inbox" className="inbox-filter-sheet">
+          <div className="inbox-filter-sheet-body">
+            {facets.repos.length > 0 && (
+              <label className="inbox-filter-field">
+                <span className="muted small">Repo</span>
+                <select
+                  className={`inbox-filter-select${filter.repo ? " on" : ""}`}
+                  aria-label="Filter by repo"
+                  value={filter.repo ?? ""}
+                  onChange={(e) => setFilter((f) => ({ ...f, repo: e.target.value || null }))}
+                >
+                  <option value="">All repos</option>
+                  {facets.repos.map((r) => (
+                    <option key={r} value={r}>
+                      {r}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+            {facets.sessions.length > 0 && (
+              <label className="inbox-filter-field">
+                <span className="muted small">Session</span>
+                <select
+                  className={`inbox-filter-select${filter.session ? " on" : ""}`}
+                  aria-label="Filter by session"
+                  value={filter.session ?? ""}
+                  onChange={(e) => setFilter((f) => ({ ...f, session: e.target.value || null }))}
+                >
+                  <option value="">All sessions</option>
+                  {facets.sessions.map((s) => (
+                    <option key={s} value={s}>
+                      {s}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+            {facets.runtimes.length > 0 && (
+              <div className="inbox-filter-field">
+                <span className="muted small">Runtime</span>
+                <div className="inbox-filter-chips">
+                  {facets.runtimes.map((rt: RuntimeName) => (
+                    <button
+                      type="button"
+                      key={rt}
+                      className={`inbox-filter-pill${filter.runtime === rt ? " on" : ""}`}
+                      onClick={() => setFilter((f) => ({ ...f, runtime: f.runtime === rt ? null : rt }))}
+                    >
+                      {runtimeTitle(rt)}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+            {snoozedItems.length > 0 && (
+              <div className="inbox-filter-field">
+                <button
+                  type="button"
+                  className={`inbox-snoozed-pill${showSnoozed ? " on" : ""}`}
+                  onClick={() => setShowSnoozed((s) => !s)}
+                >
+                  {showSnoozed ? "Hide" : "Show"} {snoozedItems.length} snoozed
+                </button>
+              </div>
+            )}
+            <div className="inbox-filter-sheet-foot">
+              {hasFilter && (
+                <button type="button" className="btn btn-small" onClick={() => setFilter({})}>
+                  Clear filters
+                </button>
+              )}
+              <button type="button" className="btn btn-small btn-primary" onClick={() => setFilterSheetOpen(false)}>
+                Done
+              </button>
+            </div>
+          </div>
         </Sheet>
       )}
       {menu.node}

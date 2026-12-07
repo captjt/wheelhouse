@@ -149,6 +149,16 @@ export type NeedsYouEntry = {
   kind: NeedsYouKind;
 };
 
+/**
+ * True for Inbox items that are actively waiting on your answer right now:
+ * permission prompts / agent questions (`blocked`), inbox messages (`message`),
+ * and review gates (`review`). Failures (`error`) are counted separately, and
+ * finished turns (`done`) stay in the list without inflating the badge.
+ */
+export function isAnswerableKind(kind: NeedsYouKind): boolean {
+  return kind === "blocked" || kind === "message" || kind === "review";
+}
+
 /** Read active snooze entries (`key -> expiry epoch ms`) safely from `localStorage`. */
 export function readSnoozed(now = Date.now()): Record<string, number> {
   try {
@@ -222,15 +232,28 @@ export function visibleNeedsYou(
 
 /**
  * Single canonical "needs you" count used everywhere on Web:
- * sidebar Inbox badge, browser tab title `(N) Wheelhouse`, PWA `navigator.setAppBadge(N)`,
+ * sidebar Inbox badge, Inbox header title & "waiting on you" pill,
+ * browser tab title `(N) Wheelhouse`, PWA `navigator.setAppBadge(N)`,
  * and Phone Inbox tab badge.
+ *
+ * Counts every visible (non-snoozed) item waiting on your answer now
+ * (`blocked`, `message`, `review`); failures are counted separately via `failedCount`.
  */
 export function needsYouCount(
   state: NeedsYouState,
   now = Date.now(),
   snoozed?: Record<string, number>,
 ): number {
-  return visibleNeedsYou(state, now, snoozed).length;
+  return visibleNeedsYou(state, now, snoozed).filter((it) => isAnswerableKind(it.kind)).length;
+}
+
+/** Visible (non-snoozed) failure count shown beside the waiting-on-you count. */
+export function failedCount(
+  state: NeedsYouState,
+  now = Date.now(),
+  snoozed?: Record<string, number>,
+): number {
+  return visibleNeedsYou(state, now, snoozed).filter((it) => it.kind === "error").length;
 }
 
 /**
@@ -242,5 +265,5 @@ export function hasUrgent(
   now = Date.now(),
   snoozed?: Record<string, number>,
 ): boolean {
-  return visibleNeedsYou(state, now, snoozed).some((it) => it.kind !== "done");
+  return visibleNeedsYou(state, now, snoozed).some((it) => isAnswerableKind(it.kind) || it.kind === "error");
 }

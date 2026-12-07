@@ -37,11 +37,12 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         center.setNotificationCategories(categories)
     }
 
-    /// Single "needs you" count: visible (non-snoozed) Inbox items (`blocked`,
-    /// `review` with attention, `message`, `error`, and open `done` turns).
+    /// Single canonical "needs you" count: visible (non-snoozed) items waiting on
+    /// your answer now (`blocked`, `message`, `review`). Failures (`error`) are
+    /// counted separately; finished turns (`done`) do not inflate the badge.
     static func needsYouCount(items: [InboxItem], snoozed: InboxSnoozeStore? = nil, now: Date = .now) -> Int {
         let store = snoozed ?? .shared
-        return items.filter { !store.isSnoozed($0.id, now: now) }.count
+        return items.filter { Keymap.isAnswerable($0.kind) && !store.isSnoozed($0.id, now: now) }.count
     }
 
     /// Single "needs you" count derived directly from hub state.
@@ -52,7 +53,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     /// True when at least one non-snoozed Inbox item is urgent (`blocked`, `review`, `message`, `error`).
     static func hasUrgent(items: [InboxItem], snoozed: InboxSnoozeStore? = nil, now: Date = .now) -> Bool {
         let store = snoozed ?? .shared
-        return items.contains { $0.kind != .done && !store.isSnoozed($0.id, now: now) }
+        return items.contains { (Keymap.isAnswerable($0.kind) || $0.kind == .error) && !store.isSnoozed($0.id, now: now) }
     }
 
     /// Maps a notification payload to its corresponding Inbox item ID (when known),

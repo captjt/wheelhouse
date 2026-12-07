@@ -129,9 +129,8 @@ struct Sidebar: View {
         @Bindable var nav = nav
         let _ = snoozeTick
         let s = store.state
-        let snoozed = Keymap.activeSnoozedKeys()
-        let inboxCount = Keymap.needsYouCount(store.inbox, snoozed: snoozed)
-        let inboxAlert = Keymap.hasUrgent(store.inbox, snoozed: snoozed)
+        let inboxCount = Notifier.needsYouCount(items: store.inbox)
+        let inboxAlert = Notifier.hasUrgent(items: store.inbox)
         let reviewAlerts = s?.prs.filter { $0.attention != nil }.count ?? 0
         let reviewCount = s?.prs.filter { $0.state == "queued" || $0.state == "reviewing" }.count ?? 0
         let buildAlerts = s?.tasks.filter { $0.attention != nil }.count ?? 0

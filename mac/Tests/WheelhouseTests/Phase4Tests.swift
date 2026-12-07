@@ -269,28 +269,41 @@ import Testing
     let defaults = try #require(UserDefaults(suiteName: suite))
     defer { defaults.removePersistentDomain(forName: suite) }
 
+    // Realistic demo-like state: 2 permissions (blocked) + 1 message with options + 1 failed + 1 finished turn + 1 closed.
     let state = HubState(try JSON.parse(Data("""
     {
       "dockets": [
-        {"id": "D-1", "title": "Blocked", "status": "in_progress", "live": {"state": "blocked", "msg": "Bash: ls"}},
+        {"id": "D-1", "title": "Blocked 1", "status": "in_progress", "live": {"state": "blocked", "msg": "Bash: ls"}},
+        {"id": "D-11", "title": "Blocked 2", "status": "in_progress", "live": {"state": "blocked", "msg": "Bash: test"}},
+        {"id": "D-3", "title": "Failed", "status": "in_progress", "live": {"state": "error", "msg": "Migration failed"}},
         {"id": "D-2", "title": "Finished", "status": "in_progress", "live": {"state": "done"}},
-        {"id": "D-3", "title": "Closed done", "status": "done", "live": {"state": "done"}}
+        {"id": "D-4", "title": "Closed done", "status": "done", "live": {"state": "done"}}
       ],
       "messages": [
-        {"id": 5, "docket": "D-2", "from": "wheelhouse", "body": "Confirm?", "options": ["OK"]}
+        {"id": 5, "docket": "D-2", "from": "codex", "body": "Reindex now or tonight?", "options": ["Tonight at 2am", "Now"]}
       ]
     }
     """.utf8)))
 
     let now = Date(timeIntervalSince1970: 1_800_000_000)
     let snoozed = InboxSnoozeStore(defaults: defaults, key: "wh.snooze")
-    // D-1 (blocked), m5 (message), D-2 (done open) = 3 visible Inbox items; D-3 is closed so excluded.
-    #expect(Notifier.badgeCount(for: state, snoozed: snoozed, now: now) == 3)
-    #expect(Notifier.isNotificationDue(["kind": "turn", "docket": "D-2"], state: state, snoozed: snoozed, now: now))
-    #expect(!Notifier.isNotificationDue(["kind": "turn", "docket": "D-3"], state: state, snoozed: snoozed, now: now))
+    let items = Store.inbox(state)
 
-    // Snoozing D-1 decrements the single "needs you" badge count and withdraws its notification.
+    // Every canonical surface agrees on 3 answerable asks (D-1, D-11, m5); failures (D-3) are separate (1); done (D-2) excluded from badge.
+    let expected = 3
+    #expect(Notifier.badgeCount(for: state, snoozed: snoozed, now: now) == expected)
+    #expect(Notifier.needsYouCount(items: items, snoozed: snoozed, now: now) == expected)
+    #expect(Keymap.needsYouCount(items, snoozed: []) == expected)
+    #expect(Store.urgent(state) == expected)
+    #expect(Keymap.failedCount(items, snoozed: []) == 1)
+
+    #expect(Notifier.isNotificationDue(["kind": "turn", "docket": "D-2"], state: state, snoozed: snoozed, now: now))
+    #expect(!Notifier.isNotificationDue(["kind": "turn", "docket": "D-4"], state: state, snoozed: snoozed, now: now))
+
+    // Snoozing D-1 decrements every count surface in lockstep to 2 and withdraws its notification.
     snoozed.snooze("D-1", for: 1800, now: now)
     #expect(Notifier.badgeCount(for: state, snoozed: snoozed, now: now) == 2)
+    #expect(Notifier.needsYouCount(items: items, snoozed: snoozed, now: now) == 2)
+    #expect(Keymap.needsYouCount(items, snoozed: ["D-1"]) == 2)
     #expect(!Notifier.isNotificationDue(["kind": "needs", "docket": "D-1"], state: state, snoozed: snoozed, now: now))
 }

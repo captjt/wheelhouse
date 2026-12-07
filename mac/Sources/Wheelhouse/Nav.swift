@@ -343,17 +343,32 @@ enum Keymap {
         return active
     }
 
-    /// Visible (non-snoozed) Inbox items for the single canonical "needs you" count.
+    /// True for Inbox items waiting on your answer right now: permissions/questions
+    /// (`blocked`), inbox messages (`message`), and review gates (`review`).
+    /// Failures (`error`) are counted separately; finished turns (`done`) stay in
+    /// the list without inflating the badge.
+    nonisolated static func isAnswerable(_ kind: InboxItem.Kind) -> Bool {
+        kind == .blocked || kind == .message || kind == .review
+    }
+
+    /// Visible (non-snoozed) Inbox items.
     static func visibleInbox(_ inbox: [InboxItem], snoozed: Set<String> = activeSnoozedKeys()) -> [InboxItem] {
         guard !snoozed.isEmpty else { return inbox }
         return inbox.filter { !snoozed.contains($0.id) }
     }
 
+    /// Single canonical "needs you" count used everywhere on Mac:
+    /// sidebar Inbox badge, Inbox header subtitle, menu bar, Dock badge, and notification badge.
     static func needsYouCount(_ inbox: [InboxItem], snoozed: Set<String> = activeSnoozedKeys()) -> Int {
-        visibleInbox(inbox, snoozed: snoozed).count
+        visibleInbox(inbox, snoozed: snoozed).filter { isAnswerable($0.kind) }.count
+    }
+
+    /// Visible (non-snoozed) failure count shown beside the waiting-on-you count.
+    static func failedCount(_ inbox: [InboxItem], snoozed: Set<String> = activeSnoozedKeys()) -> Int {
+        visibleInbox(inbox, snoozed: snoozed).filter { $0.kind == .error }.count
     }
 
     static func hasUrgent(_ inbox: [InboxItem], snoozed: Set<String> = activeSnoozedKeys()) -> Bool {
-        visibleInbox(inbox, snoozed: snoozed).contains { $0.kind != .done }
+        visibleInbox(inbox, snoozed: snoozed).contains { isAnswerable($0.kind) || $0.kind == .error }
     }
 }

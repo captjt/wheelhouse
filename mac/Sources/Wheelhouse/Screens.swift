@@ -61,12 +61,11 @@ struct InboxScreen: View {
 
     private func inboxSubtitle(visible: [InboxItem], snoozedCount: Int, concernsCount: Int) -> String {
         if visible.isEmpty && concernsCount == 0 && snoozedCount == 0 { return "" }
-        let blocked = visible.filter { $0.kind == .blocked }.count
+        let waiting = visible.filter { Keymap.isAnswerable($0.kind) }.count
         let failed = visible.filter { $0.kind == .error }.count
         var parts: [String] = []
-        if blocked > 0 { parts.append("\(blocked) waiting on you") }
+        if waiting > 0 { parts.append("\(waiting) waiting on you") }
         if failed > 0 { parts.append("\(failed) failed") }
-        if !visible.isEmpty { parts.append("\(visible.count) in all") }
         if snoozedCount > 0 { parts.append("\(snoozedCount) snoozed") }
         if concernsCount > 0 { parts.append("\(concernsCount) worth a look") }
         return parts.joined(separator: " · ")
