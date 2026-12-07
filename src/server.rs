@@ -658,6 +658,10 @@ fn question_message(core: &crate::hub::Core, docket: &str, q: &crate::decisions:
 /// repo's notes (replacing one for the same question), so every later
 /// brief there carries it.
 fn make_standing(shared: &Shared, id: &str, key: &str) -> ApiResult {
+    make_standing_with_hook(shared, id, key, None)
+}
+
+fn make_standing_with_hook(shared: &Shared, id: &str, key: &str, before_apply: Option<&dyn Fn(usize)>) -> ApiResult {
     let (id, req) = (id.to_string(), Standing { key: key.to_string() });
     let (d, repo) = {
         let core = shared.lock();
@@ -698,6 +702,9 @@ fn make_standing(shared: &Shared, id: &str, key: &str) -> ApiResult {
             return Err(fail(StatusCode::CONFLICT, format!("{repo} has no notes in Build's or Review's config, or the decision's there already")));
         }
         patch["expect"] = Value::Object(expect);
+        if let Some(hook) = before_apply {
+            hook(attempt);
+        }
         match crate::settings::apply_change(shared, &patch) {
             Ok(_) => break,
             Err(crate::settings::SettingsError::Conflict { .. }) if attempt == 0 => continue,
@@ -3884,21 +3891,21 @@ mod tests {
         // Prime Build's config cache so `repo_of` resolves `repo` -> `acme/api`.
         let _ = crate::build::config(&shared).unwrap();
 
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
-        let s1 = shared.clone();
-        let b1 = barrier.clone();
-        let t1 = std::thread::spawn(move || {
-            b1.wait();
-            let _ = make_standing(&s1, &d1, &k1).unwrap();
-        });
+        // Force a deterministic 409 conflict: right after d1 reads notes and builds
+        // its `expect` on attempt 0, commit d2's standing decision so d1 MUST hit 409
+        // and re-read + retry on attempt 1.
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
         let s2 = shared.clone();
-        let b2 = barrier.clone();
-        let t2 = std::thread::spawn(move || {
-            b2.wait();
-            let _ = make_standing(&s2, &d2, &k2).unwrap();
-        });
-        t1.join().unwrap();
-        t2.join().unwrap();
+        let d2_c = d2.clone();
+        let k2_c = k2.clone();
+        let hook = |attempt: usize| {
+            attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if attempt == 0 {
+                let _ = make_standing(&s2, &d2_c, &k2_c).unwrap();
+            }
+        };
+        let _ = make_standing_with_hook(&shared, &d1, &k1, Some(&hook)).unwrap();
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2, "must have hit 409 on attempt 0 and retried on attempt 1");
 
         let saved = crate::settings::load_checked().unwrap();
         let notes = saved["review"]["repos"]["acme/api"]["notes"].as_str().unwrap();
