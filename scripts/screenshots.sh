@@ -176,8 +176,16 @@ esac
 EOF
 chmod +x "$demo/fake-tailscale"
 
+# Stand-in Keychain holding a fake Linear key so Setup shows it as saved in
+# Keychain instead of a test-hub warning or an env-var lock.
+mkdir -p "$demo/keychain"
+printf '%s\n' 'demo' >"$demo/keychain/wheelhouse-linear"
+chmod 600 "$demo/keychain/wheelhouse-linear"
+unset WH_LINEAR_KEY LINEAR_API_KEY
+
 export HOME="$demo/home" WH_STATE="$demo/state" WH_SOCKET="$demo/wh.sock" WH_HTTP="127.0.0.1:$port" \
-  WH_TAILNET=off WH_TAILSCALE="$demo/fake-tailscale" WH_NOTIFY=off WH_LINEAR_KEY=demo WH_LINEAR_ENDPOINT=http://127.0.0.1:9 \
+  WH_TAILNET=off WH_TAILSCALE="$demo/fake-tailscale" WH_NOTIFY=off \
+  WH_TEST_KEYCHAIN_DIR="$demo/keychain" WH_LINEAR_ENDPOINT=http://127.0.0.1:9 \
   WH_REX="$here/fake-rex" WH_WORLD="$demo/world.json" \
   WH_HC="$here/fake-hc" WH_HC_WORLD="$demo/hc.json" WH_HERDR_APP=/usr/bin/true \
   WH_GH="$demo/gh" WH_REVIEW_CONFIG="$demo/review.lua" WH_BUILD_CONFIG="$demo/build.lua" \
