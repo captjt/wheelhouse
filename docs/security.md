@@ -156,15 +156,16 @@ reviews. Running as you, an agent can:
   do. A caller that doesn't say which pane it's in counts as you, so it
   can approve prompts, post reviews or start agents. It can change
   Settings too (docs/settings.md): a gate to `auto`, a repo's checks, a
-  guide or brief. Settings refuses what reaches outside the wall (agents'
-  programs and args, `PATH`, `caches`, `extra_caches`, `wall.mcp`, Lua
-  functions, and writing or restoring `review.lua`/`build.lua` over the
-  API; API input is never executed by LuaJIT). The one exception is
-  user-confirmed migration (`POST /api/settings/migrate`), which prepends a
-  single fixed `-- moved to settings.json on <date>` comment line to
-  `review.lua` with no caller-supplied content. Settings also keeps what
-  each save replaces in `~/.config/wheelhouse/.history`, but it can't tell
-  such a call from yours.
+  guide or brief. Settings refuses what reaches outside the wall: agents'
+  programs and args, any extra argument to an agent but a model (`--model
+  X` or `-m X`), `PATH`, `caches`, `extra_caches`, `wall.mcp`, Lua
+  functions, and writing or restoring `review.lua` or `build.lua` over the
+  API. Nothing the API is sent is run by LuaJIT. The one exception is the
+  migration you confirm (`POST /api/settings/migrate`): it puts one fixed
+  line, `-- moved to settings.json on <date>`, at the top of `review.lua`,
+  with nothing from the caller in it. Settings also keeps what each save
+  replaces in `~/.config/wheelhouse/.history`, but it can't tell such a
+  call from yours.
 
 Two narrow gaps remain in what the hub itself does. A runtime can't check
 a prompt and send a key in one step, so between the hub's last read and
