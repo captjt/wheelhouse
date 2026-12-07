@@ -386,6 +386,12 @@ enum SettingsLive {
         return FieldConflict(key: hit, now: .string(serverValue), label: "Changed elsewhere to \(formatted)", fullValue: formatted)
     }
 
+    static func restoreBody(id: String, base: String?) -> [String: Any] {
+        var body: [String: Any] = ["id": id]
+        if let base { body["base"] = base }
+        return body
+    }
+
     static func docChanged(docId: String, in changed: Set<String>) -> Bool {
         changed.contains("doc:\(docId)")
     }
@@ -607,8 +613,7 @@ final class SettingsModel {
     }
 
     func restoreHistory(id: String, base: String? = nil) async throws -> JSON {
-        var body: [String: Any] = ["id": id]
-        if let base, !base.isEmpty { body["base"] = base }
+        let body = SettingsLive.restoreBody(id: id, base: base)
         let r = try await hub.post("/api/settings/history/restore", body)
         await load()
         Store.shared.reload()

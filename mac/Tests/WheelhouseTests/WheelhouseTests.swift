@@ -626,3 +626,9 @@ private func docket(_ json: String) throws -> Docket { Docket(j: try JSON.parse(
     #expect(SettingsLive.reconnectedDocAction(loadedHash: "h1", remoteHash: "h2", dirty: false) == .reload)
     #expect(SettingsLive.reconnectedDocAction(loadedHash: "h1", remoteHash: "h2", dirty: true) == .notice)
 }
+
+@Test func restoreHistorySendsEmptyBaseForDeletedGuide() {
+    let body = SettingsLive.restoreBody(id: "guides/custom.md.20261206T000000Z", base: "")
+    #expect(body["id"] as? String == "guides/custom.md.20261206T000000Z")
+    #expect(body["base"] as? String == "")
+}

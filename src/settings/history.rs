@@ -39,6 +39,12 @@ pub fn target_hash_for_file(file: &str) -> String {
     {
         return sha256_hex(&d.text());
     }
+    if file == "review.lua" {
+        return std::fs::read(crate::review::config::path()).map(|b| sha256_bytes(&b)).unwrap_or_default();
+    }
+    if file == "build.lua" {
+        return std::fs::read(crate::build::config::path()).map(|b| sha256_bytes(&b)).unwrap_or_default();
+    }
     String::new()
 }
 
@@ -191,25 +197,32 @@ pub struct Restored {
 }
 
 /// Restore a history entry through the same validation checks as a save,
-/// keeping the current file in `.history/` first.
-pub fn restore(id: &str, base: Option<&str>) -> Result<Restored, SettingsError> {
+/// enforcing `base` CAS (and re-reading `settings.json` right before writing
+/// to catch mid-validation hand edits), keeping the current file in `.history/`
+/// first.
+pub fn restore(id: &str, base: &str) -> Result<Restored, SettingsError> {
+    restore_with_hook(id, base, None)
+}
+
+pub(crate) fn restore_with_hook(id: &str, base: &str, before_write: Option<&dyn Fn()>) -> Result<Restored, SettingsError> {
     let p = resolve(id)?;
     let (file, _) = parse_entry_id(id).ok_or_else(|| SettingsError::Bad { error: format!("can't tell which file {id} belongs to"), key: None })?;
     let text = std::fs::read_to_string(&p).map_err(|e| SettingsError::Internal(e.into()))?;
 
     if file == "settings.json" {
         let target = settings_path();
-        let cur_bytes = match std::fs::read(&target) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => return Err(SettingsError::Internal(e.into())),
-        };
-        let cur_text = String::from_utf8_lossy(&cur_bytes).into_owned();
-        if let Some(want) = base {
-            let now_hash = sha256_bytes(&cur_bytes);
-            if now_hash != want {
-                return Err(SettingsError::DocConflict { error: "settings.json changed on disk since you opened it".into(), hash: now_hash, text: cur_text });
+        let read_raw = |path: &Path| -> Result<Vec<u8>, SettingsError> {
+            match std::fs::read(path) {
+                Ok(b) => Ok(b),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+                Err(e) => Err(SettingsError::Internal(e.into())),
             }
+        };
+        let cur_bytes = read_raw(&target)?;
+        let cur_text = String::from_utf8_lossy(&cur_bytes).into_owned();
+        let now_hash = sha256_bytes(&cur_bytes);
+        if now_hash != base {
+            return Err(SettingsError::DocConflict { error: "settings.json changed on disk since you opened it".into(), hash: now_hash, text: cur_text });
         }
         let parsed = super::parse_settings_json(&text)?;
         let Some(obj) = parsed.as_object() else {
@@ -222,6 +235,17 @@ pub fn restore(id: &str, base: Option<&str>) -> Result<Restored, SettingsError> 
         super::check_checkouts(&parsed)?;
         super::check_prices(&parsed, &parsed).map_err(|e| SettingsError::Bad { error: format!("{e:#}"), key: Some("prices".into()) })?;
         super::check(&parsed).map_err(|e| SettingsError::Bad { error: format!("{e:#}"), key: None })?;
+        if let Some(hook) = before_write {
+            hook();
+        }
+        // Re-read raw bytes right before backup/write so a hand edit made while
+        // Lua validation ran is never overwritten.
+        let latest_bytes = read_raw(&target)?;
+        if latest_bytes != cur_bytes {
+            let latest_hash = sha256_bytes(&latest_bytes);
+            let latest_text = String::from_utf8_lossy(&latest_bytes).into_owned();
+            return Err(SettingsError::DocConflict { error: "settings.json changed on disk while validating".into(), hash: latest_hash, text: latest_text });
+        }
         let old_val = serde_json::from_str::<Value>(&cur_text).unwrap_or_else(|_| json!({}));
         let changed = super::diff_settings_keys(&old_val, &parsed);
         keep(&target).map_err(SettingsError::Internal)?;
@@ -231,7 +255,7 @@ pub fn restore(id: &str, base: Option<&str>) -> Result<Restored, SettingsError> 
     }
 
     if let Some(doc_id) = doc_id_for_rel(&file) {
-        let doc = super::save_doc_checked(&doc_id, &text, base)?;
+        let doc = super::save_doc_checked(&doc_id, &text, Some(base))?;
         return Ok(Restored { file, doc: Some(doc), changed: vec![format!("doc:{doc_id}")], parsed_settings: None });
     }
 
