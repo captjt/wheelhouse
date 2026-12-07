@@ -41,6 +41,7 @@ import {
   normalizeBroken,
   sectionBrokenReason,
   settingsFollow,
+  settingsViewFollow,
   conflictFrom409,
   docChangedInEvent,
   docConflictFrom409,
@@ -105,8 +106,9 @@ type Ctl = {
 export function SettingsView({ section }: { section?: string }) {
   const hub = useHub();
   const toast = useToast();
-  // Follow live `settings` events only (not docket/turn/build/review chatter).
-  const { data, error, reload } = useData<Settings>("/api/settings", settingsFollow, { gap: 200 });
+  // Follow live `settings` events (and debounced runtime `live` mirror updates for Runtimes),
+  // never docket/turn/build/review chatter.
+  const { data, error, reload } = useData<Settings>("/api/settings", settingsViewFollow, { gap: 1000 });
   const { data: schema, reload: reloadSchema } = useData<SettingsSchema>("/api/settings/schema", settingsFollow, { gap: 200 });
   const [errs, setErrs] = useState<Record<string, string>>({});
   const [conflicts, setConflicts] = useState<Record<string, FieldConflict>>({});

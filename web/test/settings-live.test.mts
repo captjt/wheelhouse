@@ -13,6 +13,7 @@ import {
   controlLockReason,
   sectionBrokenReason,
   settingsFollow,
+  settingsViewFollow,
   conflictFrom409,
   docChangedInEvent,
   docConflictFrom409,
@@ -271,13 +272,23 @@ test("settingsFollow refetches on settings events and reconnect, never on docket
   addEvent(burst, JSON.stringify({ type: "review" }), 14);
   addEvent(burst, JSON.stringify({ type: "team" }), 15);
   assert.equal(affects(settingsFollow, burst), false);
+  assert.equal(affects(settingsViewFollow, burst), false);
+
+  // Runtime link / agent count changes emit an unattributed `live` event:
+  // `/api/settings` (Runtimes section) refetches, while `/api/settings/schema` stays quiet.
+  const mirrorLive = emptyChange();
+  addEvent(mirrorLive, JSON.stringify({ type: "live" }), 18);
+  assert.equal(affects(settingsFollow, mirrorLive), false);
+  assert.equal(affects(settingsViewFollow, mirrorLive), true);
 
   const settingsEv = emptyChange();
   addEvent(settingsEv, JSON.stringify({ type: "settings", changed: ["runtime"], version: 9 }), 20);
   assert.equal(affects(settingsFollow, settingsEv), true);
+  assert.equal(affects(settingsViewFollow, settingsEv), true);
 
   const reconnect = { ...emptyChange(), all: true };
   assert.equal(affects(settingsFollow, reconnect), true);
+  assert.equal(affects(settingsViewFollow, reconnect), true);
 });
 
 test("Keep mine never sends file:settings.json in expect and re-pins from fresh schema", () => {
