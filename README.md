@@ -13,12 +13,22 @@ nothing in a docket's record was changed, removed or reordered.
 
 On top of the record, Wheelhouse runs the work you'd otherwise babysit:
 
-- **Inbox.** What needs you, from every agent: a permission prompt to
-  approve, a question with your answers as buttons, a failure, a finished
-  turn, a review ready to post.
-- **Chat.** Talk to any agent from your phone. What you send while it
-  works waits and goes in when its turn ends; its reply comes back as a
-  push.
+- **Inbox first.** Both apps open on your Inbox, with one canonical
+  needs-you count everywhere (sidebar, menu bar, Dock, phone). Answer
+  permission prompts, Claude Code's questions, Build gates, and checked
+  reviews in place, with 5-second Undo on Deny, Post, Done, and Discard.
+- **Chat.** Agent dockets open on Chat, on your Mac or your phone. What you
+  send while an agent works waits and goes in when its turn ends; its reply
+  comes back as a push. Switch to **Docket** for tabbed Activity, Intent,
+  Calls, Decisions, Verify, and Artifacts.
+- **Make it yours.** Tune list or board layout, grouping, ordering, density,
+  font size, row fields, saved views, sidebar order, and docket tabs (synced
+  between Wheelhouse.app and the web app), plus customizable phone tabs and
+  opening view.
+- **Settings everywhere.** One registry drives Settings in both apps and
+  `wh settings`: live updates within a second, conflict protection,
+  `.history/` restore, environment locks, Setup (keys, hooks, skill,
+  tailnet), and one-time migration from `review.lua`.
 - **Review.** A PR that asks you for a review gets blind reviewers, a
   checker that merges their drafts and rates the merge risk, and a post
   you approve. The round's reports stay with the docket.
@@ -54,9 +64,10 @@ On top of the record, Wheelhouse runs the work you'd otherwise babysit:
 </table>
 
 <p align="center">
-  <img src="docs/images/phone-chat-light.png" width="250" alt="Chat on the phone: your prompt, the agent's plan with a table, the files it kept, and the agent working, with a box to queue the next message">
-  <img src="docs/images/phone-inbox-dark.png" width="250" alt="The Inbox on the phone, in dark mode, with a tab bar">
-  <img src="docs/images/phone-artifact-light.png" width="250" alt="A kept file open on the phone, pinned by its entry's hash">
+  <img src="docs/images/phone-inbox-dark.png" width="210" alt="The Inbox on the phone, in dark mode, with three waiting on you, Filter button, and the solid bottom tab bar">
+  <img src="docs/images/phone-chat-light.png" width="210" alt="Chat on the phone: your prompt, the agent's plan with a table, the files it kept, and the agent working, with a box to queue the next message">
+  <img src="docs/images/phone-customize-light.png" width="210" alt="Customize phone sheet: pick and reorder 2 to 4 primary tabs, landing view, density, font size, and row fields">
+  <img src="docs/images/phone-artifact-light.png" width="210" alt="A kept file open on the phone, pinned by its entry's hash">
 </p>
 
 > Rex is in private beta. Wheelhouse needs a Rex build, or
@@ -117,16 +128,18 @@ it doesn't matter which one an agent runs in:
 On the Mac, Wheelhouse is a native app (SwiftUI), with the web app's look
 and words in the system's own controls:
 
-- **The window.** A sidebar, each list beside its docket (as Mail does),
-  and the docket's properties in an inspector. Chat with an agent, read
-  the record, tick the intent's boxes, and ⌘K for everything. Double-click
-  a docket for a window of its own.
+- **The window.** Opens on the Inbox, with a unified sidebar (saved views
+  and sessions below), each list beside its docket (as Mail does), and a
+  collapsible inspector (`I`). Agent dockets open on Chat; **Docket**
+  organizes sections into customizable tabs. Double-click a docket for a
+  window of its own, or switch any list with the native **Display** popover.
 - **⌥⌘K from any app.** Wheelhouse's palette floats over whatever you're
   in: approve a prompt, pick an agent's answer, post a review, find a
   docket, or start an agent, without switching apps.
-- **The menu bar.** The wheel turns orange with a count when something needs
-  you, and its panel answers it in place: Approve, Deny, an agent's
-  options, Post.
+- **The menu bar and Dock.** Both show the same canonical needs-you count as
+  the Inbox (failures shown separately). The menu bar wheel turns orange
+  when something needs you, and its panel answers in place: Approve, Deny,
+  an agent's options, Post.
 - **Notifications you answer from the banner.** Approve a prompt, reply to
   an agent, pick one of its options, post a review. Each is withdrawn once
   it's answered, here or on your phone. They sound like the Mac, or like a
@@ -134,8 +147,8 @@ and words in the system's own controls:
   peon's "Work complete!" when an agent finishes.
 - **The Mac's own ways.** Kept files open in Quick Look once their bytes
   match the record's hash; drop a file on a docket to keep it there; swipe
-  a row to Done; the Dock badge counts what needs you, and its menu lists
-  it; ⌘1–⌘8 go anywhere.
+  a row on the trackpad; full live **Settings** (⌘,) including Setup & Hub;
+  ⌘1–⌘9 go anywhere (⌘8 Memory, ⌘9 Recap).
 
 <p align="center">
   <img src="docs/images/mac-menubar-light.png" width="340" alt="The menu bar panel: a prompt to approve, a question with its two answers as buttons, a failed migration, and a finished turn">
@@ -163,8 +176,20 @@ and words in the system's own controls:
     <td><img src="docs/images/mac-settings-guides-dark.png" alt="Settings, Guides and Briefs in dark mode: built-in guides and each protocol's briefs beside the Markdown editor, with Compare with Built-in"></td>
   </tr>
   <tr>
+    <td><img src="docs/images/mac-display-light.png" alt="Wheelhouse.app's native Display popover: List or Board, Grouping, Ordering, Density, Font size, and Row fields"></td>
+    <td><img src="docs/images/mac-saved-views-dark.png" alt="Wheelhouse.app's By repo saved view in dark mode, with starter views in the sidebar and dockets grouped by repo"></td>
+  </tr>
+  <tr>
     <td><img src="docs/images/mac-settings-orders-light.png" alt="Settings, Standing Orders: what Wheelhouse does on its own, as sentences, with Review's and Build's switches and each gate as Ask or Auto"></td>
-    <td><img src="docs/images/settings-dark.png" alt="The web app's Settings in dark mode: the standing orders as sentences, then each gate"></td>
+    <td><img src="docs/images/mac-settings-setup-dark.png" alt="Wheelhouse.app Settings, Setup and Hub in dark mode: hub status, Linear key lock, agent hooks, Wheelhouse skill, and Tailnet access"></td>
+  </tr>
+  <tr>
+    <td><img src="docs/images/display-menu-light.png" alt="The web app's Display menu on Active: layout, grouping, ordering, density, font size, and row fields"></td>
+    <td><img src="docs/images/inbox-undo-dark.png" alt="The web app's Inbox in dark mode after Deny: Denying... Undo inline and a 5-second Undo countdown toast"></td>
+  </tr>
+  <tr>
+    <td><img src="docs/images/settings-setup-light.png" alt="The web app's Settings, Setup: Linear key, agent hooks, Wheelhouse skill, Tailnet access, and live agent panes"></td>
+    <td><img src="docs/images/settings-lua-dark.png" alt="The web app's Settings, Lua and files in dark mode: read-only review.lua and build.lua viewers and the migration preview"></td>
   </tr>
 </table>
 
@@ -269,59 +294,66 @@ after pulling to update (`just app` rebuilds only the Mac app).
 
 Then:
 
-1. Open Wheelhouse.app, and allow its notifications. Every agent pane in
-   Rex and every agent terminal in Herdr is already a docket. (Or open http://127.0.0.1:7500.)
+1. Open Wheelhouse.app, and allow its notifications. Both apps open on the
+   Inbox, and every agent pane in Rex and every agent terminal in Herdr is
+   already a docket. (Or open http://127.0.0.1:7500.)
 2. Tell your agents about Wheelhouse: paste the block in
    [docs/agent-instructions.md](docs/agent-instructions.md) into
    `~/.claude/CLAUDE.md` (and `~/.codex/AGENTS.md`,
-   `~/.gemini/config/GEMINI.md`).
+   `~/.gemini/config/GEMINI.md`, `~/.pi/agent/AGENTS.md`).
 3. Tab completion: add `eval "$(wh completions zsh)"` to `~/.zshrc`
    (bash: `eval "$(wh completions bash)"` in `~/.bashrc`). Tab fills in
    commands and flags, and from the hub: the dockets in flight with their
    titles (closed ones too, once you type a number), your messages and
    their options, agents' addresses for `wh send --to`, and the PRs Review
    follows. `wh doctor` says whether your shell has it.
-4. Optional, memory by meaning: `wh memory model` fetches the embedding
-   model (about 135 MB, checked against pinned hashes); without it,
-   memories are found by keywords. `wh memory key` keeps an Anthropic key
-   for picking among them. Bring in what
-   Claude Code already knows with `wh memory import
+4. Optional, memory by meaning: fetch the embedding model (~135 MB, checked
+   against pinned hashes) in **Settings → Memory** or with `wh memory model`;
+   without it, memories are found by keywords. Keep an Anthropic key in
+   **Settings → Memory** or `wh memory key` for picking among them. Bring in
+   what Claude Code already knows with `wh memory import
    ~/.claude/projects/<project>/memory --repo owner/name`.
-5. Optional, the phone: `wh web --publish` serves the app on your tailnet
-   at `https://<your-mac>.ts.net:7500`, to your Tailscale user only. Open it
-   in Safari and add it to your Home Screen for the app and its
-   notifications.
-6. Optional, Linear: `wh setup-linear` stores a read-only API key in the
-   Keychain.
+5. Optional, the phone and Linear: open **Settings → Setup** (or **Setup &
+   Hub** in Wheelhouse.app) to publish over Tailscale (`wh web --publish`,
+   serving `https://<your-mac>.ts.net:7500` to your Tailscale user only; add
+   to your Home Screen in Safari for Web Push), save a read-only Linear API
+   key in the Keychain (`wh setup-linear`), or manage hooks and the skill.
 
 ## Review and Build
 
-Both are off until you set them up.
+Add your repos and checkouts in **Settings → Repos** (or with `wh settings`).
+Review is off until you turn it on; Build is on as soon as a repo is listed.
+Optional Lua configs (`review.lua`, `build.lua`) stay supported for dynamic
+functions (`effort`, `post`) and outward settings (`agents.*`, `path`,
+`caches`, `wall.mcp`).
 
-- **Review:** copy [examples/review.lua](examples/review.lua) to
-  `~/.config/wheelhouse/review.lua` and list your repos and their
-  checkouts. `wh review on` checks it and turns Review on, paused;
-  `wh review resume` starts it. Each PR that requests you becomes a Review
-  docket. See [docs/review.md](docs/review.md).
-- **Build:** copy [examples/build.lua](examples/build.lua) to
-  `~/.config/wheelhouse/build.lua`. Press **Build it** on a docket with an
-  intent, or `wh build start D-12`. Pre-review (`prereview`), Linear intake
-  (`sources.linear`) and how rounds update the base (`update`) are set
-  there too. See [docs/build.md](docs/build.md).
+- **Review:** add repos in **Settings → Repos** (or copy
+  [examples/review.lua](examples/review.lua) to
+  `~/.config/wheelhouse/review.lua`), then turn Review on in **Settings →
+  Standing orders** (or `wh review on` and `wh review resume`). Already have
+  plain data in `review.lua`? Move it into `settings.json` from **Settings →
+  Lua & files** or `wh settings migrate --apply`. See
+  [docs/review.md](docs/review.md).
+- **Build:** shares Review's repos, with gates, checks, notes, pre-review,
+  Linear intake, and update mode configurable in Settings (or
+  [examples/build.lua](examples/build.lua)). Press **Build it** on a docket
+  with an intent, or `wh build start D-12`. See
+  [docs/build.md](docs/build.md).
 
 Only the hub writes to GitHub, with your `gh` login, and only what you
 approved: agents' panes have no GitHub token, and their pushes fail.
 
-- **Verify:** list a repo's `checks` (in build.lua or Settings) and the
+- **Verify:** list a repo's `checks` (in Settings or `build.lua`) and the
   hub runs them itself, at each commit the checker passes, and records
   them as witnessed. A failing one goes back to the builder and holds the
   PR. A docket with acceptance items closes on evidence, or on your word
   with a reason. `wh hold` pauses a docket's protocol. See
   [docs/verify.md](docs/verify.md).
-- **Settings,** in both apps: the standing orders as sentences, gates,
-  agents, each repo's notes and checks, and every guide and brief the
-  agents are given, editable, with the built-in one a click away. See
-  [docs/settings.md](docs/settings.md).
+- **Settings,** in both apps and `wh settings`: one registry for standing
+  orders, gates, agents, repos, checks, guides and briefs, memory,
+  notifications, costs, Setup, and display profiles. Changes update every
+  open screen within a second, with conflict protection and `.history/`
+  restore. See [docs/settings.md](docs/settings.md).
 
 ## Commands
 
@@ -351,6 +383,7 @@ approved: agents' panes have no GitHub token, and their pushes fail.
 | `wh recap [today\|week\|30d]` | What happened, as Markdown |
 | `wh remember "…" [--type T] [--cite C] [--replaces ID]`, `wh recall WORDS`, `wh forget ID` | Keep a memory for this repo, find what fits, retire one ([docs/memory.md](docs/memory.md)) |
 | `wh memory list\|accept\|import\|stats\|model\|key` | A repo's memories; accept an agent's; import a Claude Code memory folder; what agents were handed; fetch the embedding model; a key for the pick |
+| `wh settings list\|get\|set\|edit\|history\|restore\|migrate` | Inspect, change, edit in `$EDITOR`, restore from `.history/`, or migrate `review.lua` data into `settings.json` ([docs/settings.md](docs/settings.md)) |
 | `wh up`, `down`, `logs`, `status` | The hub at login; its log; what it sees, Rex and Herdr each |
 | `wh web [--publish]` | The app's address on your tailnet |
 | `wh hooks [install\|remove]`, `wh skill [install\|remove]` | Claude Code's and Antigravity's hooks, and Pi's extension; the agents' skill |
@@ -365,23 +398,25 @@ skill (`wh skill`) teaches them how.
 
 ## The app
 
-The same keys in Wheelhouse.app and the web app; on the Mac, the menus
-have them too (⌘N new docket, ⌘K search, ⌘1–⌘8 go, ⌥⌘1–4 status), ⌥⌘K
+The same keymap in Wheelhouse.app and the web app; on the Mac, the menus
+have them too (⌘N new docket, ⌘K search, ⌘1–⌘9 go, ⌥⌘1–4 status), ⌥⌘K
 works from any app, and ⌘/ lists them all.
 
 | Keys | |
 | --- | --- |
 | `⌘K`, `/` | Search dockets and commands |
 | `C` | New docket |
-| `G` then `I`, `A`, `D`, `X`, `N`, `R`, `B`, `P` | Inbox, Active, All, Done, Agents, Reviews, Builds, Recap |
+| `G` then `I`, `R`, `B`, `A`, `D`, `X`, `N`, `T`, `M`, `P`, `S` | Inbox, Reviews, Builds, Active, All, Done, Agents, Team, Memory, Recap, Settings |
 | `J`, `K`, `↩`, `Esc` | Move, open, back |
-| `S`, `R`, `M`, `O` | Status, rename, note, the agent's pane |
-| `A`, `D`, `1`–`6`, `E` | In the Inbox: approve or deny a prompt, pick a message's option, mark done |
+| `O`, `R`, `⇧R`, `S`, `D`, `E`, `I` | On a docket: open pane, reply/composer, rename, status, Changes, mark Done (5s Undo), toggle inspector |
+| `A`, `X`, `R`, `P`, `S`, `E`, `1`–`6` | In the Inbox: approve, deny (5s Undo; `D` never denies), reply, post review (5s Undo), snooze 30m, done/file (5s Undo), pick option |
 | `⌘,`, `G` then `S` | Settings |
 
-On a phone it's laid out natively: a tab bar, a docket that slides onto
-its list (swipe right to go back), rows that swipe to Done or Status, and
-sheets from the bottom. The theme follows your system, or pin Light or
+On a phone it's laid out natively: 44 pt touch targets, a solid bottom tab
+bar with 2 to 4 customizable tabs (`More → Customize phone`), Search in
+every header, a single-line Inbox toolbar with filters in one sheet, swipe
+or long-press to act or snooze, and a docket that slides onto its list
+(swipe right to go back). The theme follows your system, or pin Light or
 Dark at the bottom of the sidebar.
 
 **The record, readable.** Click **Verified** on any docket to read its
@@ -399,8 +434,8 @@ odd setups.
 | `WH_HTTP` | `127.0.0.1:7500` | The app (`off` for none) |
 | `WH_TAILNET` | `127.0.0.1:7501` | The listener `wh web --publish` serves (`off` for none) |
 | `WH_SOCKET` | `$WH_STATE/wh.sock` | The CLI's and hooks' socket |
-| `WH_REVIEW_CONFIG`, `WH_BUILD_CONFIG` | `~/.config/wheelhouse/review.lua`, `build.lua` | The protocols' configs |
-| `WH_SETTINGS` | `~/.config/wheelhouse/settings.json` | What Settings changed, laid over them |
+| `WH_REVIEW_CONFIG`, `WH_BUILD_CONFIG` | `~/.config/wheelhouse/review.lua`, `build.lua` | Optional Lua functions and outward settings |
+| `WH_SETTINGS` | `~/.config/wheelhouse/settings.json` | Everyday settings, display profiles (`ui.desktop`, `ui.phone`), saved views, and prices |
 | `WH_NOTIFY` | on | `off`: no Mac notifications or Web Push |
 | `WH_REX`, `WH_GH`, `WH_LUAJIT`, `WH_TAILSCALE` | found on PATH | The tools the hub runs |
 | `WH_LINEAR_KEY` | the Keychain | A Linear API key |
