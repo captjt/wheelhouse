@@ -214,12 +214,12 @@ function InboxAnswerButtons({
       <button
         type="button"
         className={`btn btn-small${denyPending ? " btn-undo-pending" : ""}`}
-        disabled={!!busy || !!reason}
-        title={reason ?? (denyPending ? "Cancel deny" : "Deny prompt (5s undo)")}
+        disabled={!denyPending && (!!busy || !!reason)}
+        title={denyPending ? "Cancel deny" : (reason ?? "Deny prompt (5s undo)")}
         onClick={(e) => {
           e.preventDefault();
           e.stopPropagation();
-          if (busy || reason) return;
+          if (!denyPending && (busy || reason)) return;
           onDeny();
         }}
       >

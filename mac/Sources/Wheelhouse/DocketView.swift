@@ -945,11 +945,20 @@ struct AnswerButtons: View {
         return "deny-\(d.id)-\(block ?? "")-\(l?.record ?? "")"
     }
 
+    /// Disabled state for each button in `AnswerButtons`: Approve and Deny disable
+    /// while busy or stale, whereas `Denying… Undo` stays active so the user can
+    /// always cancel a pending deny during the 5-second window.
+    nonisolated static func buttonDisabled(busy: Bool?, reason: String?, denyPending: Bool) -> (approve: Bool, deny: Bool, undo: Bool) {
+        let locked = busy != nil || reason != nil
+        return (approve: locked || denyPending, deny: locked, undo: false)
+    }
+
     var body: some View {
         let l = live ?? d.live
         let reason = store.state?.staleReason(for: l)
         let undo = DelayedUndo.shared
         let denyPending = undo.isPending(denyKey)
+        let disabled = Self.buttonDisabled(busy: busy, reason: reason, denyPending: denyPending)
         HStack(spacing: 6) {
             Button(busy == true ? "Approving…" : "Approve") {
                 undo.cancel(denyKey)
@@ -958,17 +967,19 @@ struct AnswerButtons: View {
             .buttonStyle(.borderedProminent)
             .tint(K.accent)
             .help(reason ?? "Approve: \(l?.msg ?? "")")
+            .disabled(disabled.approve)
             if denyPending {
                 Button("Denying… Undo") { undo.cancel(denyKey, store: store) }
                     .tint(K.blocked)
                     .help("Cancel denying this prompt")
+                    .disabled(disabled.undo)
             } else {
                 Button(busy == false ? "Denying…" : "Deny") { scheduleDeny() }
                     .help(reason ?? "Deny (5s undo; Esc in the pane)")
+                    .disabled(disabled.deny)
             }
         }
         .controlSize(small ? .small : .regular)
-        .disabled(busy != nil || reason != nil)
     }
 
     private func scheduleDeny() {

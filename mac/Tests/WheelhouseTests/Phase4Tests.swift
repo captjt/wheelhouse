@@ -307,3 +307,15 @@ import Testing
     #expect(Keymap.needsYouCount(items, snoozed: ["D-1"]) == 2)
     #expect(!Notifier.isNotificationDue(["kind": "needs", "docket": "D-1"], state: state, snoozed: snoozed, now: now))
 }
+
+@Test func s6DenyingUndoRemainsEnabledWhenPromptGoesStale() {
+    let stale = AnswerButtons.buttonDisabled(busy: nil, reason: "Rex isn't running", denyPending: true)
+    #expect(stale.approve, "Approve must stay disabled when prompt is stale")
+    #expect(stale.deny, "Deny must stay disabled when prompt is stale")
+    #expect(!stale.undo, "Denying… Undo must stay enabled even if prompt goes stale during the 5s window")
+
+    let normal = AnswerButtons.buttonDisabled(busy: nil, reason: nil, denyPending: false)
+    #expect(!normal.approve)
+    #expect(!normal.deny)
+    #expect(!normal.undo)
+}
