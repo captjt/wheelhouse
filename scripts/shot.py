@@ -242,22 +242,28 @@ def take_one(browser, item: dict, now_ms: int | None) -> None:
             page.add_init_script(freeze_clock_js(now_ms))
         page.add_init_script(inject_css_js())
         page.goto(url, wait_until="load", timeout=30_000)
-        page.add_style_tag(content=DETERMINISTIC_CSS)
+        try:
+            page.add_style_tag(content=DETERMINISTIC_CSS)
+        except Exception:
+            pass
         if init_wait > 0:
             page.wait_for_timeout(init_wait)
         if script:
             page.evaluate("(code) => Promise.resolve((0, eval)(code))", script)
         if shot_wait > 0:
             page.wait_for_timeout(shot_wait)
-        # Wait for fonts, images, and two steady paint frames.
+        # Wait for fonts, eager images, and two steady paint frames.
         page.evaluate(
             """async () => {
               if (document.fonts && document.fonts.ready) await document.fonts.ready;
-              const imgs = [...document.images];
-              await Promise.all(imgs.map((img) => {
-                if (img.complete) return img.decode ? img.decode().catch(() => {}) : Promise.resolve();
-                return new Promise((res) => { img.onload = img.onerror = res; });
-              }));
+              const imgs = [...document.images].filter((img) => img.loading !== 'lazy' || img.complete);
+              await Promise.race([
+                Promise.all(imgs.map((img) => {
+                  if (img.complete) return img.decode ? img.decode().catch(() => {}) : Promise.resolve();
+                  return new Promise((res) => { img.onload = img.onerror = res; });
+                })),
+                new Promise((res) => setTimeout(res, 4000)),
+              ]);
               await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
             }"""
         )
