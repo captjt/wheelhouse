@@ -281,9 +281,17 @@ export function brokenBanners(broken: BrokenConfig[] | BrokenConfig | null | und
 
 const DB_KEYS = new Set(["review.paused", "review.enabled", "review.post_override", "build.paused"]);
 
-/** Only refetch Settings endpoints on `settings` events (reconnect/refresh handled by `affects`). */
+/** Only refetch `/api/settings/schema` on `settings` events (reconnect/refresh handled by `affects`). */
 export function settingsFollow(c: Change): boolean {
   return c.types.has("settings");
+}
+
+/**
+ * Refetch `/api/settings` on `settings` events and unattributed `live` mirror
+ * updates (runtime link / agent count changes), never on docket/turn bursts.
+ */
+export function settingsViewFollow(c: Change): boolean {
+  return c.types.has("settings") || c.live;
 }
 
 /** Capture the starting `expect` map when a user begins editing a field or form. */
