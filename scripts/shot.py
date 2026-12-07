@@ -268,13 +268,16 @@ def take_one(browser, item: dict, now_ms: int | None) -> None:
             }"""
         )
         # Privacy check: never write a screenshot that leaks the host's real
-        # tailscale DNS name or login email.
-        needles = [] if is_file else real_tailnet_needles()
-        if needles:
-            body_text = (page.evaluate("() => document.body ? document.body.innerText : ''") or "").lower()
-            for needle in needles:
-                if needle in body_text:
+        # tailscale identity or machine/user paths.
+        if not is_file:
+            raw_body = page.evaluate("() => document.body ? document.body.innerText : ''") or ""
+            body_lower = raw_body.lower()
+            for needle in real_tailnet_needles():
+                if needle in body_lower:
                     raise RuntimeError(f"privacy leak: {url} rendered real tailscale identity; refusing to write {out}")
+            for bad_path in ("/private/var/", "/var/folders/", "/Users/"):
+                if bad_path in raw_body:
+                    raise RuntimeError(f"privacy leak: {url} rendered host path {bad_path!r}; refusing to write {out}")
         page.screenshot(path=str(out), animations="disabled")
         print(f"wrote {out}")
     finally:

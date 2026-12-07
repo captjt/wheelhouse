@@ -35,8 +35,9 @@ only="${SHOTS:-}"
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/.." && pwd)
 images="$root/docs/images"
-# Its real path (macOS puts temp folders under a /var that links to /private/var): paths under HOME read as ~.
-demo=$(cd "$(mktemp -d)" && pwd -P)
+# Use /tmp (not $TMPDIR under /private/var/folders) so no per-user temp path
+# can appear in Hub settings or agent prompts.
+demo=$(cd "$(mktemp -d /tmp/wh-demo.XXXXXX)" && pwd -P)
 port=${PORT:-7438}
 base="http://127.0.0.1:$port"
 hub=""
@@ -114,16 +115,20 @@ esac
 EOF
 chmod +x "$demo/gh"
 
-# Review: a config for a repo the demo never reviews, and rex-reviewer's
-# ledger for acme/storefront: a PR merged, one waiting on its author.
-cat >"$demo/review.lua" <<EOF
+# Review & Build configs live under the made-up HOME's ~/.config/wheelhouse/
+# so Settings › Lua & files shows ~/.config/wheelhouse/{review,build}.lua.
+mkdir -p "$demo/home/.config/wheelhouse" "$demo/bin"
+cat >"$demo/home/.config/wheelhouse/review.lua" <<EOF
 return { repos = { ["acme/api"] = { checkout = "$demo/home/code/acme-api" } }, reviewers = { "claude", { name = "codex", agent = "codex" } }, checker = "claude", post = "ask" }
 EOF
 # Build: acme/api's checks, which the hub runs itself.
-cat >"$demo/build.lua" <<EOF
+cat >"$demo/home/.config/wheelhouse/build.lua" <<EOF
 return { repos = { ["acme/api"] = { checkout = "$demo/home/code/acme-api",
   checks = { test = "./run-tests", lint = { run = "./lint", required = false } } } } }
 EOF
+ln -sf "$here/fake-rex" "$demo/bin/fake-rex"
+ln -sf "$here/fake-hc" "$demo/bin/fake-hc"
+ln -sf "$here/fake-listener" "$demo/bin/fake-listener"
 mkdir -p "$demo/reviewer/repos/acme/storefront"
 echo '{"schema": 1}' >"$demo/reviewer/state.json"
 ago() { date -u -v-"$1"M +%Y-%m-%dT%H:%M:%SZ; }
@@ -181,15 +186,15 @@ chmod +x "$demo/fake-tailscale"
 mkdir -p "$demo/keychain"
 printf '%s\n' 'demo' >"$demo/keychain/wheelhouse-linear"
 chmod 600 "$demo/keychain/wheelhouse-linear"
-unset WH_LINEAR_KEY LINEAR_API_KEY
+unset WH_LINEAR_KEY LINEAR_API_KEY WH_CONFIG WH_REVIEW_CONFIG WH_BUILD_CONFIG WH_SETTINGS
 
 export HOME="$demo/home" WH_STATE="$demo/state" WH_SOCKET="$demo/wh.sock" WH_HTTP="127.0.0.1:$port" \
   WH_TAILNET=off WH_TAILSCALE="$demo/fake-tailscale" WH_NOTIFY=off \
   WH_TEST_KEYCHAIN_DIR="$demo/keychain" WH_LINEAR_ENDPOINT=http://127.0.0.1:9 \
-  WH_REX="$here/fake-rex" WH_WORLD="$demo/world.json" \
-  WH_HC="$here/fake-hc" WH_HC_WORLD="$demo/hc.json" WH_HERDR_APP=/usr/bin/true \
-  WH_GH="$demo/gh" WH_REVIEW_CONFIG="$demo/review.lua" WH_BUILD_CONFIG="$demo/build.lua" \
-  REX_REVIEWER_STATE_DIR="$demo/reviewer" WH_LISTENER="$here/fake-listener" USER=you \
+  WH_REX="$demo/bin/fake-rex" WH_WORLD="$demo/world.json" \
+  WH_HC="$demo/bin/fake-hc" WH_HC_WORLD="$demo/hc.json" WH_HERDR_APP=/usr/bin/true \
+  WH_GH="$demo/gh" \
+  REX_REVIEWER_STATE_DIR="$demo/reviewer" WH_LISTENER="$demo/bin/fake-listener" USER=you \
   WH_MEMORY_LLM=off
 # Claude Code's hooks, in the made-up HOME, so the app shows them on. Never
 # your own config, even when this runs inside Claude Code.
