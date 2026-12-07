@@ -424,12 +424,13 @@ api -X POST "$base/api/settings" -d '{"build": {"gates": {"push": "auto"}, "repo
   jq -e '(.build.config.gates[] | select(.key == "push") | .value == "auto") and .build.config.repos["acme/api"].notes == "Run the tests first."' >/dev/null ||
   fail "the gate or the notes didn't change"
 jq -e '.build.gates.push == "auto"' "$HOME/.config/wheelhouse/settings.json" >/dev/null || fail "settings.json doesn't have it"
-[ "$(code -X POST "$base/api/settings" -d '{"build": {"agents": {"claude": {"program": "/bin/sh"}}}}')" = 400 ] || fail "Settings changed an agent's program"
+[ "$(code -X POST "$base/api/settings" -d '{"build": {"builder": {"program": "/bin/sh"}}}')" = 400 ] || fail "Settings allowed program on a role"
+[ "$(code -X POST "$base/api/settings" -d '{"build": {"agents": {"bogus": {"program": "/bin/sh"}}}}')" = 400 ] || fail "Settings allowed an unknown agent"
 [ "$(code -X POST "$base/api/settings" -d '{"build": {"gates": {"open": "sometimes"}}}')" = 400 ] || fail "Settings took a gate that isn't ask or auto"
 doc_hash=$(api -X POST "$base/api/settings/doc" -d '{"id": "guide/pr-style.md", "text": "# PR style\n\nOne line, then why."}' | jq -r 'select(.overridden == true) | .hash')
 [ -n "$doc_hash" ] || fail "the guide wasn't saved"
 api -X POST "$base/api/settings/doc/reset" -d "$(jq -nc --arg b "$doc_hash" '{id: "guide/pr-style.md", base: $b}')" | jq -e '.overridden == false' >/dev/null || fail "the guide wasn't reset"
 ls "$HOME/.config/wheelhouse/.history/guides/" | grep -q "pr-style.md" || fail "the replaced guide wasn't kept"
-ok "push is auto, notes set, an agent's program and a bad gate refused, a guide saved, reset and kept"
+ok "push is auto, notes set, bad agent/role program and bad gate refused, a guide saved, reset and kept"
 
 printf '\nBuild end to end, on %s: every step passed.\n' "$runtime"
