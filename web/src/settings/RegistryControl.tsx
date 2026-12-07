@@ -134,7 +134,7 @@ function MetaBadges({ entry }: { entry: SchemaEntry }) {
     <>
       {entry.locked_by && (
         <span className="set-meta-badge env" title={`Overridden by environment variable ${entry.locked_by}`}>
-          Set by {entry.locked_by}
+          Set by <code>{entry.locked_by}</code>
         </span>
       )}
       {entry.restart && <span className="set-meta-badge restart">Takes effect on restart</span>}
@@ -502,12 +502,18 @@ export function SecretControl({
   const disabledReason = setupSec?.disabled_reason ?? null;
   const lock = secretLockReason({ locked_by: setupSec?.locked_by ?? entry.locked_by }, viaTailnet, disabledReason);
 
+  const envName = setupSec?.locked_by ?? entry.locked_by ?? entry.env ?? "env";
   const statusText =
     source === "env"
-      ? `Configured via ${setupSec?.locked_by ?? entry.locked_by ?? entry.env ?? "env"}`
+      ? `Set by ${envName}`
       : source === "keychain" || configured
-        ? "Configured via Keychain"
+        ? "Saved in Keychain"
         : "Not set";
+  const noteText =
+    source === "env"
+      ? `Set by ${envName}, which takes precedence over the Keychain.`
+      : "Kept in your login Keychain; never shown again.";
+  const inputBlocked = Boolean(disabledReason || viaTailnet);
 
   const onSave = () => {
     const trimmed = input.trim();
@@ -549,34 +555,44 @@ export function SecretControl({
   return (
     <div className="set-secret">
       <div className="set-secret-top">
-        <span className={`set-status-pill ${configured ? "ok" : "off"}`}>{statusText}</span>
-        <span className="set-sentence">Write-only. Never shown again after saving.</span>
-      </div>
-      <div className="set-inline-wrap">
-        <input
-          type="password"
-          autoComplete="off"
-          className="set-input mono-s set-secret-input"
-          value={input}
-          disabled={!!lock || !!busy}
-          title={lock ?? undefined}
-          placeholder={configured ? "Enter new key to replace" : "Paste API key"}
-          onChange={(e) => {
-            setInput(e.target.value);
-            setErr(null);
-          }}
-          onKeyDown={(e) => e.key === "Enter" && onSave()}
-        />
-        <button type="button" className="btn btn-small btn-primary" disabled={!!lock || !!busy || !input.trim()} title={lock ?? undefined} onClick={onSave}>
-          {busy === "save" ? "Saving..." : "Save"}
-        </button>
-        {source === "keychain" && (
-          <button type="button" className="btn btn-small btn-ghost" disabled={!!lock || !!busy} title={lock ?? undefined} onClick={onClear}>
-            {busy === "clear" ? "Clearing..." : "Clear"}
-          </button>
+        {source === "env" ? (
+          <span className="set-meta-badge env">
+            Set by <code>{envName}</code>
+          </span>
+        ) : (
+          <span className={`set-status-pill ${configured ? "ok" : "off"}`}>{statusText}</span>
         )}
+        <span className="set-sentence">{noteText}</span>
       </div>
-      {lock && <div className="set-disabled-reason">{lock}</div>}
+      {inputBlocked ? (
+        <div className="set-disabled-reason">{lock}</div>
+      ) : (
+        <div className="set-inline-wrap">
+          <input
+            type="password"
+            autoComplete="off"
+            className="set-input mono-s set-secret-input"
+            value={input}
+            disabled={!!lock || !!busy}
+            title={lock ?? undefined}
+            placeholder={configured ? "Enter new key to replace" : "Paste API key"}
+            onChange={(e) => {
+              setInput(e.target.value);
+              setErr(null);
+            }}
+            onKeyDown={(e) => e.key === "Enter" && onSave()}
+          />
+          <button type="button" className="btn btn-small btn-primary" disabled={!!lock || !!busy || !input.trim()} title={lock ?? undefined} onClick={onSave}>
+            {busy === "save" ? "Saving..." : "Save"}
+          </button>
+          {source === "keychain" && (
+            <button type="button" className="btn btn-small btn-ghost" disabled={!!lock || !!busy} title={lock ?? undefined} onClick={onClear}>
+              {busy === "clear" ? "Clearing..." : "Clear"}
+            </button>
+          )}
+        </div>
+      )}
+      {!inputBlocked && lock && <div className="set-disabled-reason">{lock}</div>}
       {err && <div className="set-err">{err}</div>}
     </div>
   );
@@ -642,7 +658,7 @@ export function PricesEditor({ c, entry }: { c: RegistryCtx; entry: SchemaEntry 
   return (
     <div className="set-prices">
       {rows.length === 0 && !editing && (
-        <div className="set-empty-line">No custom model prices yet. Recap uses built-in provider price lists unless overridden here.</div>
+        <div className="set-empty-line">No overrides yet. Built-in provider prices are used.</div>
       )}
       {rows.length > 0 && (
         <div className="set-price-list">
@@ -1773,12 +1789,7 @@ export function RegistryControl({
       break;
     }
     case "prices": {
-      control = (
-        <>
-          <PricesEditor c={c} entry={entry} />
-          {entry.help && <span className="set-sentence set-help-line">{entry.help}</span>}
-        </>
-      );
+      control = <PricesEditor c={c} entry={entry} />;
       break;
     }
     case "doc": {
@@ -1798,12 +1809,7 @@ export function RegistryControl({
       break;
     }
     case "secret": {
-      control = (
-        <>
-          <SecretControl c={c} entry={entry} />
-          {entry.help && <span className="set-sentence set-help-line">{entry.help}</span>}
-        </>
-      );
+      control = <SecretControl c={c} entry={entry} />;
       break;
     }
     case "lua_file": {

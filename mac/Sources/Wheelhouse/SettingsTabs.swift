@@ -2067,12 +2067,25 @@ private struct EnvLockBadge: View {
     let reason: String
 
     var body: some View {
-        Label(reason, systemImage: "lock.fill")
-            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-            .foregroundStyle(K.muted)
-            .padding(.horizontal, 6).padding(.vertical, 2)
-            .background(K.recessed, in: Capsule())
-            .overlay(Capsule().strokeBorder(K.line2))
+        let envName = reason.hasPrefix("Set by ") ? String(reason.dropFirst("Set by ".count)) : nil
+        HStack(spacing: 4) {
+            Image(systemName: "lock.fill")
+                .font(.system(size: 9.5, weight: .medium))
+            if let envName {
+                Text("Set by")
+                    .font(.system(size: 10.5, weight: .medium))
+                Text(envName)
+                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(K.text)
+            } else {
+                Text(reason)
+                    .font(.system(size: 10.5, weight: .medium))
+            }
+        }
+        .foregroundStyle(K.muted)
+        .padding(.horizontal, 7).padding(.vertical, 2)
+        .background(K.recessed, in: Capsule())
+        .overlay(Capsule().strokeBorder(K.line2))
     }
 }
 
@@ -3275,7 +3288,7 @@ private struct PricesSettingRow: View {
         VStack(alignment: .leading, spacing: 6) {
             Described(title: label, text: help)
             if rows.isEmpty {
-                Text("No custom model price overrides. Built-in provider price lists apply.")
+                Text("No overrides yet. Built-in provider prices are used.")
                     .font(.system(size: 11.5)).foregroundStyle(.secondary)
             } else {
                 VStack(spacing: 0) {
@@ -3460,38 +3473,44 @@ private struct SecretSettingRow: View {
     var body: some View {
         let configured = entry["value"]["configured"].bool
         let source = entry["value"]["source"].str ?? "none"
+        let envVar = entry["locked_by"].text ?? model.setup?["secrets"][secretName]["locked_by"].text ?? entry["env"].text
         let disabledReason = SettingsLive.secretDisabledReason(entry: entry, setup: model.setup, secretName: secretName)
         let locked = disabledReason != nil
+        let noteText = source == "env"
+            ? "Set by \(envVar ?? "environment"), which takes precedence over the Keychain."
+            : "Kept in your login Keychain; never shown again."
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .top, spacing: 8) {
-                Described(title: label, text: help)
+                Described(title: label, text: noteText)
                 Spacer(minLength: 8)
-                Chip(
-                    text: source == "env" ? "From env" : configured ? "Saved in Keychain" : "Not set",
-                    color: source == "env" ? K.muted : configured ? K.working : K.faint,
-                )
-            }
-            HStack(spacing: 6) {
-                SecureField("Paste key (write-only)…", text: $draft)
-                    .textFieldStyle(.roundedBorder)
-                    .disabled(locked || busy)
-                    .help(disabledReason ?? "Stored in your macOS login Keychain; never shown again")
-                    .onSubmit { save() }
-                Button(busy ? "Saving…" : "Save") { save() }
-                    .controlSize(.small)
-                    .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || locked || busy)
-                    .help(disabledReason ?? "")
-                if configured, source == "keychain" {
-                    Button("Clear", role: .destructive) { clear() }
-                        .controlSize(.small)
-                        .disabled(locked || busy)
-                        .help(disabledReason ?? "")
+                if source == "env", let envVar {
+                    EnvLockBadge(reason: "Set by \(envVar)")
+                } else {
+                    Chip(
+                        text: configured ? "Saved in Keychain" : "Not set",
+                        color: configured ? K.working : K.faint,
+                    )
                 }
             }
             if let disabledReason {
                 Label(disabledReason, systemImage: "lock.fill")
                     .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
+            } else {
+                HStack(spacing: 6) {
+                    SecureField(configured ? "Enter new key to replace…" : "Paste API key…", text: $draft)
+                        .textFieldStyle(.roundedBorder)
+                        .disabled(locked || busy)
+                        .onSubmit { save() }
+                    Button(busy ? "Saving…" : "Save") { save() }
+                        .controlSize(.small)
+                        .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || locked || busy)
+                    if configured, source == "keychain" {
+                        Button("Clear", role: .destructive) { clear() }
+                            .controlSize(.small)
+                            .disabled(locked || busy)
+                    }
+                }
             }
             if let error {
                 Label(error, systemImage: "exclamationmark.triangle.fill")
@@ -4056,6 +4075,7 @@ struct SetupHubSections: View {
 
     private func hooksRow(_ h: JSON) -> some View {
         let installed = h["installed"].bool
+        let complete = h["claude"].bool && h["agy"].bool && (!h["pi_present"].bool || h["pi"].bool)
         let disabledReason = SettingsLive.setupDisabledReason(in: model.setup, path: ["hooks"])
         let details = [
             h["claude"].bool ? "Claude Code" : nil,
@@ -4066,18 +4086,22 @@ struct SetupHubSections: View {
         return VStack(alignment: .leading, spacing: 4) {
             LabeledContent {
                 HStack(spacing: 6) {
-                    Button(busyAction == "hooks.install" ? "Installing…" : "Install") {
-                        runSetup("hooks.install", path: "/api/setup/hooks", body: ["action": "install"], toast: "Installed agent hooks")
+                    if !installed || !complete {
+                        Button(busyAction == "hooks.install" ? "Installing…" : installed ? "Reinstall" : "Install") {
+                            runSetup("hooks.install", path: "/api/setup/hooks", body: ["action": "install"], toast: "Installed agent hooks")
+                        }
+                        .controlSize(.small)
+                        .disabled(busyAction != nil || disabledReason != nil)
+                        .help(disabledReason ?? "Install Wheelhouse hooks into Claude Code, Antigravity, and Pi")
                     }
-                    .controlSize(.small)
-                    .disabled(busyAction != nil || disabledReason != nil)
-                    .help(disabledReason ?? "Install Wheelhouse hooks into Claude Code, Antigravity, and Pi")
-                    Button(busyAction == "hooks.remove" ? "Removing…" : "Remove") {
-                        runSetup("hooks.remove", path: "/api/setup/hooks", body: ["action": "remove"], toast: "Removed agent hooks")
+                    if installed {
+                        Button(busyAction == "hooks.remove" ? "Removing…" : "Remove") {
+                            runSetup("hooks.remove", path: "/api/setup/hooks", body: ["action": "remove"], toast: "Removed agent hooks")
+                        }
+                        .controlSize(.small)
+                        .disabled(busyAction != nil || disabledReason != nil)
+                        .help(disabledReason ?? "Remove Wheelhouse hooks from agent configs")
                     }
-                    .controlSize(.small)
-                    .disabled(!installed || busyAction != nil || disabledReason != nil)
-                    .help(disabledReason ?? "Remove Wheelhouse hooks from agent configs")
                 }
             } label: {
                 Described(title: "Agent hooks", text: desc)
@@ -4098,18 +4122,22 @@ struct SetupHubSections: View {
         return VStack(alignment: .leading, spacing: 4) {
             LabeledContent {
                 HStack(spacing: 6) {
-                    Button(busyAction == "skill.install" ? "Installing…" : "Install") {
-                        runSetup("skill.install", path: "/api/setup/skill", body: ["action": "install"], toast: "Installed Wheelhouse skill")
+                    if !installed {
+                        Button(busyAction == "skill.install" ? "Installing…" : "Install") {
+                            runSetup("skill.install", path: "/api/setup/skill", body: ["action": "install"], toast: "Installed Wheelhouse skill")
+                        }
+                        .controlSize(.small)
+                        .disabled(busyAction != nil || disabledReason != nil)
+                        .help(disabledReason ?? "Install the Wheelhouse SKILL.md for coding agents")
                     }
-                    .controlSize(.small)
-                    .disabled(busyAction != nil || disabledReason != nil)
-                    .help(disabledReason ?? "Install the Wheelhouse SKILL.md for coding agents")
-                    Button(busyAction == "skill.remove" ? "Removing…" : "Remove") {
-                        runSetup("skill.remove", path: "/api/setup/skill", body: ["action": "remove"], toast: "Removed Wheelhouse skill")
+                    if installed {
+                        Button(busyAction == "skill.remove" ? "Removing…" : "Remove") {
+                            runSetup("skill.remove", path: "/api/setup/skill", body: ["action": "remove"], toast: "Removed Wheelhouse skill")
+                        }
+                        .controlSize(.small)
+                        .disabled(busyAction != nil || disabledReason != nil)
+                        .help(disabledReason ?? "Remove the Wheelhouse skill")
                     }
-                    .controlSize(.small)
-                    .disabled(!installed || busyAction != nil || disabledReason != nil)
-                    .help(disabledReason ?? "Remove the Wheelhouse skill")
                 }
             } label: {
                 Described(title: "Wheelhouse skill", text: pathDesc)

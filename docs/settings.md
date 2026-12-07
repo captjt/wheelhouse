@@ -218,7 +218,7 @@ its trust boundary (docs/security.md).
 
 | Key | Type | Default | Env | Notes |
 | --- | --- | --- | --- | --- |
-| `prices` | model price map (USD / 1M tokens) | none | none | Overrides or adds token prices in dollars per million tokens for Recap. |
+| `prices` | model price map (USD / 1M tokens) | none | none | Custom token prices in dollars per million tokens for Recap. |
 
 ### Build
 
@@ -312,20 +312,20 @@ its trust boundary (docs/security.md).
 | `memory.embed` | boolean | `true` | `WH_MEMORY_EMBED` | Use the local bge-small-en-v1.5 model to rank memories by meaning. |
 | `memory.floor` | number (0.000..1.000) | `0.635` | `WH_MEMORY_FLOOR` | Minimum cosine similarity (0 to 1) before a memory matches a prompt. |
 | `memory.pick_ms` | integer (300..3500) | `2500` | `WH_MEMORY_PICK_MS` | Maximum time the memory picker model gets before falling back to the shortlist. |
-| `memory.anthropic_key` | write-only secret (Keychain) | not set | `WH_ANTHROPIC_KEY` | Stored in your login Keychain for memory picking. Write-only, local Mac only. |
+| `memory.anthropic_key` | write-only secret (Keychain) | not set | `WH_ANTHROPIC_KEY` | Kept in your login Keychain for memory picking; never shown again. |
 
 ### Notifications
 
 | Key | Type | Default | Env | Notes |
 | --- | --- | --- | --- | --- |
-| `notify.enabled` | boolean | `true` | `WH_NOTIFY` | Send Mac notifications and phone web push alerts when work waits on you. |
+| `notify.enabled` | boolean | `true` | `WH_NOTIFY` | Mac notifications and phone web push. |
 
 ### Setup
 
 | Key | Type | Default | Env | Notes |
 | --- | --- | --- | --- | --- |
 | `linear.enabled` | boolean | `true` | `WH_LINEAR_OFF` | Follow linked Linear issues and pick up labeled or cycle issues for Build. |
-| `linear.api_key` | write-only secret (Keychain) | not set | `WH_LINEAR_KEY` | Read-only key stored in your login Keychain. Write-only, local Mac only. |
+| `linear.api_key` | write-only secret (Keychain) | not set | `WH_LINEAR_KEY` | Kept in your login Keychain; never shown again. |
 
 ### Hub
 

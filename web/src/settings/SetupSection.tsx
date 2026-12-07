@@ -160,7 +160,7 @@ export function NotificationsSection({ c, entries, lockReason }: { c: RegistryCt
     <SectionShell
       id="notifications"
       title="Notifications"
-      lead="Mac notifications and phone web push alerts when work waits on you."
+      lead="Alerts when work waits on you."
       lockReason={lockReason}
     >
       <RegistryRows c={c} entries={entries} />
@@ -223,7 +223,7 @@ export function CostsSection({ c, entries, lockReason }: { c: RegistryCtx; entri
     <SectionShell
       id="costs"
       title="Costs"
-      lead="Custom token prices in dollars per million tokens for Recap. Built-in provider price lists are used for anything not overridden here."
+      lead="Custom token prices for Recap, in dollars per million tokens."
       lockReason={lockReason}
     >
       <RegistryRows c={c} entries={entries} />
@@ -298,12 +298,13 @@ export function SetupSection({ c, entries, lockReason }: { c: RegistryCtx; entri
   const hooksLock = setupActionLockReason(setup?.hooks?.disabled_reason);
   const skillLock = setupActionLockReason(setup?.skill?.disabled_reason);
   const tailnetLock = setupActionLockReason(setup?.tailnet?.disabled_reason);
+  const hooksComplete = Boolean(setup?.hooks?.claude && setup?.hooks?.agy && (!setup?.hooks?.pi_present || setup?.hooks?.pi));
 
   return (
     <SectionShell
       id="setup"
       title="Setup"
-      lead="Integrations, hooks, agent skill, tailnet access, team workspace, and active agent panes."
+      lead="Connect external services and local tools."
       lockReason={lockReason}
     >
       <RegistryRows c={c} entries={entries} />
@@ -321,15 +322,17 @@ export function SetupSection({ c, entries, lockReason }: { c: RegistryCtx; entri
                 </span>
               </div>
               <div className="set-inline-wrap">
-                <button
-                  type="button"
-                  className="btn btn-small"
-                  disabled={!!busy || !!hooksLock}
-                  title={hooksLock ?? undefined}
-                  onClick={() => runHooks("install")}
-                >
-                  {busy === "hooks.install" ? "Installing..." : "Install"}
-                </button>
+                {(!setup.hooks.installed || !hooksComplete) && (
+                  <button
+                    type="button"
+                    className="btn btn-small"
+                    disabled={!!busy || !!hooksLock}
+                    title={hooksLock ?? undefined}
+                    onClick={() => runHooks("install")}
+                  >
+                    {busy === "hooks.install" ? "Installing..." : setup.hooks.installed ? "Reinstall" : "Install"}
+                  </button>
+                )}
                 {setup.hooks.installed && (
                   <button
                     type="button"
@@ -369,15 +372,17 @@ export function SetupSection({ c, entries, lockReason }: { c: RegistryCtx; entri
                 </span>
               </div>
               <div className="set-inline-wrap">
-                <button
-                  type="button"
-                  className="btn btn-small"
-                  disabled={!!busy || !!skillLock}
-                  title={skillLock ?? undefined}
-                  onClick={() => runSkill("install")}
-                >
-                  {busy === "skill.install" ? "Installing..." : "Install"}
-                </button>
+                {!setup.skill.installed && (
+                  <button
+                    type="button"
+                    className="btn btn-small"
+                    disabled={!!busy || !!skillLock}
+                    title={skillLock ?? undefined}
+                    onClick={() => runSkill("install")}
+                  >
+                    {busy === "skill.install" ? "Installing..." : "Install"}
+                  </button>
+                )}
                 {setup.skill.installed && (
                   <button
                     type="button"

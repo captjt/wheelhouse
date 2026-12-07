@@ -164,12 +164,93 @@ export function SettingsView({ section }: { section?: string }) {
     [extraSections],
   );
 
-  // Going to a section (from Cmd+K or the list beside), once the page is there.
+  const scroller = useRef<HTMLDivElement>(null);
+  const colRef = useRef<HTMLDivElement>(null);
+  const userScrolled = useRef(false);
+
+  const findScrollParent = (el: HTMLElement): HTMLElement | null => {
+    let p = el.parentElement;
+    while (p) {
+      const oy = window.getComputedStyle(p).overflowY;
+      if ((oy === "auto" || oy === "scroll") && p.scrollHeight > p.clientHeight + 2) return p;
+      p = p.parentElement;
+    }
+    return scroller.current;
+  };
+
+  const alignToSection = (id: string, behavior: ScrollBehavior = "auto"): boolean => {
+    const el = document.getElementById(`set-${id}`);
+    if (!el) return false;
+    const parent = findScrollParent(el);
+    if (!parent) {
+      el.scrollIntoView({ block: "start", behavior });
+      return true;
+    }
+    const pRect = parent.getBoundingClientRect();
+    const eRect = el.getBoundingClientRect();
+    const targetTop = Math.max(0, parent.scrollTop + (eRect.top - pRect.top) - 16);
+    parent.scrollTo({ top: targetTop, behavior });
+    return true;
+  };
+
+  const syncScrollSpy = () => {
+    const root = scroller.current;
+    if (!root) return;
+    const parent = findScrollParent(colRef.current ?? root) ?? root;
+    const top = parent.getBoundingClientRect().top + 80;
+    let at = navSections[0]?.[0] ?? "orders";
+    for (const [id] of navSections) {
+      const el = document.getElementById(`set-${id}`);
+      if (el && el.getBoundingClientRect().top <= top) at = id;
+    }
+    setHere_(at);
+  };
+
+  // Deep links: scroll once data, schema, and setup have rendered the target
+  // section, and re-align if layout shifts before the user manually scrolls.
+  useEffect(() => {
+    userScrolled.current = false;
+  }, [normalizedSection]);
+
   useEffect(() => {
     if (!normalizedSection || !data) return;
-    document.getElementById(`set-${normalizedSection}`)?.scrollIntoView({ block: "start" });
-    setHere_(normalizedSection);
-  }, [normalizedSection, !!data]);
+    const markUser = () => {
+      userScrolled.current = true;
+    };
+    const root = scroller.current;
+    const host = root?.closest(".view") as HTMLElement | null;
+    const targets = [root, host].filter(Boolean) as HTMLElement[];
+    for (const t of targets) {
+      t.addEventListener("wheel", markUser, { passive: true });
+      t.addEventListener("touchstart", markUser, { passive: true });
+      t.addEventListener("pointerdown", markUser, { passive: true });
+    }
+
+    const doAlign = () => {
+      if (userScrolled.current) return;
+      if (alignToSection(normalizedSection, "auto")) {
+        setHere_(normalizedSection);
+      }
+    };
+
+    doAlign();
+    const raf = window.requestAnimationFrame(doAlign);
+    const col = colRef.current;
+    const ro = col && typeof ResizeObserver !== "undefined" ? new ResizeObserver(doAlign) : null;
+    if (col && ro) ro.observe(col);
+    const stopTimer = window.setTimeout(() => ro?.disconnect(), 1800);
+
+    return () => {
+      window.cancelAnimationFrame(raf);
+      window.clearTimeout(stopTimer);
+      ro?.disconnect();
+      for (const t of targets) {
+        t.removeEventListener("wheel", markUser);
+        t.removeEventListener("touchstart", markUser);
+        t.removeEventListener("pointerdown", markUser);
+      }
+    };
+  }, [normalizedSection, !!data, !!schema, !!setup]);
 
   const settle = (where: string, err: string | null) =>
     setErrs((e) => {
@@ -347,27 +428,23 @@ export function SettingsView({ section }: { section?: string }) {
   };
 
   // The list beside follows the page as it scrolls.
-  const scroller = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const root = scroller.current;
     if (!root || !data) return;
-    const on = () => {
-      const top = root.getBoundingClientRect().top + 60;
-      let at = navSections[0][0];
-      for (const [id] of navSections) {
-        const el = document.getElementById(`set-${id}`);
-        if (el && el.getBoundingClientRect().top <= top) at = id;
-      }
-      if (root.scrollTop + root.clientHeight >= root.scrollHeight - 4) at = navSections[navSections.length - 1][0];
-      setHere_(at);
-    };
+    const host = root.closest(".view") as HTMLElement | null;
+    const on = () => syncScrollSpy();
     root.addEventListener("scroll", on, { passive: true });
-    return () => root.removeEventListener("scroll", on);
+    host?.addEventListener("scroll", on, { passive: true });
+    return () => {
+      root.removeEventListener("scroll", on);
+      host?.removeEventListener("scroll", on);
+    };
   }, [!!data, navSections]);
 
   const jump = (id: string) => {
+    userScrolled.current = true;
     setHere_(id);
-    document.getElementById(`set-${id}`)?.scrollIntoView({ block: "start", behavior: "smooth" });
+    alignToSection(id, "smooth");
   };
 
   const buildEntries = useMemo(() => unhandledSchemaEntries(schema, handledKeys, "Build"), [schema, handledKeys]);
@@ -403,7 +480,7 @@ export function SettingsView({ section }: { section?: string }) {
             ))}
           </nav>
           <div className="set-scroll" ref={scroller}>
-            <div className="set-col">
+            <div className="set-col" ref={colRef}>
               <BrokenBanner
                 schema={schema}
                 data={data}

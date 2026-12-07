@@ -463,10 +463,16 @@
 }
 
 .set-meta-badge.env {
+  color: var(--muted);
+  background: var(--recessed);
+  border-color: var(--line);
+}
+
+.set-meta-badge.env code {
   font-family: var(--mono);
+  font-size: 10.5px;
   color: var(--text-2);
-  background: var(--warning-tint);
-  border-color: color-mix(in oklch, var(--blocked) 32%, transparent);
+  margin-left: 3px;
 }
 
 .set-meta-badge.restart {
@@ -837,6 +843,15 @@
 }
 
 /* Hub read-only table */
+.set-col {
+  padding-bottom: 65vh;
+}
+
+.set-input:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
 .set-ro-val {
   font-family: var(--mono);
   font-size: 12px;

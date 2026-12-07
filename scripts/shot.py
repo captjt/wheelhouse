@@ -420,9 +420,77 @@ def parse_now(args: list[str]) -> tuple[int | None, list[str]]:
     return now_ms, rest
 
 
+SETTINGS_SECTIONS = [
+    ("orders", "Standing orders"),
+    ("gates", "Gates"),
+    ("runtimes", "Runtimes"),
+    ("agents", "Agents"),
+    ("repos", "Repos"),
+    ("build", "Build"),
+    ("review", "Review"),
+    ("guides", "Guides & briefs"),
+    ("memory", "Memory"),
+    ("notifications", "Notifications"),
+    ("costs", "Costs"),
+    ("setup", "Setup"),
+    ("lua", "Lua & files"),
+    ("hub", "Hub"),
+]
+
+
+def run_check_settings_links(base: str) -> int:
+    from playwright.sync_api import sync_playwright
+
+    base = base.rstrip("/")
+    failures = 0
+    with sync_playwright() as p:
+        browser = p.webkit.launch()
+        for size in ("desktop", "phone"):
+            w, h, scale, is_mobile = parse_size(size)
+            ctx = browser.new_context(
+                viewport={"width": w, "height": h},
+                device_scale_factor=scale,
+                color_scheme="light",
+                is_mobile=is_mobile,
+                has_touch=is_mobile,
+            )
+            page = ctx.new_page()
+            for sec_id, label in SETTINGS_SECTIONS:
+                page.goto(f"{base}/#/settings/{sec_id}", wait_until="networkidle")
+                page.wait_for_selector(f"#set-{sec_id} h2", timeout=10000)
+                page.wait_for_timeout(450)
+                info = page.evaluate(
+                    """(secId) => {
+                      const h2 = document.querySelector(`#set-${secId} h2`);
+                      const r = h2 ? h2.getBoundingClientRect() : null;
+                      const on = document.querySelector('.set-toc-item.on');
+                      return {
+                        top: r ? Math.round(r.top) : null,
+                        active: on ? on.textContent.trim() : null,
+                      };
+                    }""",
+                    sec_id,
+                )
+                top = info["top"]
+                active = info["active"]
+                ok_top = top is not None and 0 <= top <= 200
+                ok_nav = True if size == "phone" else (active == label)
+                status = "ok" if (ok_top and ok_nav) else "FAIL"
+                print(f"{status:4s} {size:7s} /#/settings/{sec_id:<14s} h2.top={top}px nav={active!r}")
+                if not (ok_top and ok_nav):
+                    failures += 1
+            ctx.close()
+        browser.close()
+    print(f"settings deep-link check: {len(SETTINGS_SECTIONS) * 2 - failures}/{len(SETTINGS_SECTIONS) * 2} passed ({failures} failures)")
+    return 0 if failures == 0 else 1
+
+
 def main(argv: list[str]) -> int:
     if len(argv) >= 3 and argv[0] == "--diff":
         return run_diff(Path(argv[1]), Path(argv[2]))
+
+    if len(argv) >= 2 and argv[0] == "--check-settings-links":
+        return run_check_settings_links(argv[1])
 
     now_ms, args = parse_now(argv)
 
