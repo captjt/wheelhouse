@@ -7,39 +7,71 @@ import Testing
 // reply-to-agent composer default, and Notifier badge/reconciliation alignment.
 
 @MainActor
+private func waitUntil(
+    timeout: Duration = .seconds(2),
+    poll: Duration = .milliseconds(10),
+    _ condition: () -> Bool
+) async throws -> Bool {
+    let deadline = ContinuousClock.now + timeout
+    while !condition() {
+        if ContinuousClock.now >= deadline { return false }
+        try await Task.sleep(for: poll)
+    }
+    return true
+}
+
+@MainActor
 @Test func delayedUndoCancelsBeforeDeadlineWithZeroCommits() async throws {
-    let undo = DelayedUndo(delay: .milliseconds(80))
+    let undo = DelayedUndo(delay: .milliseconds(250))
     var committed = 0
 
     undo.schedule(key: "post:acme/api#12") {
         committed += 1
     }
     #expect(undo.isPending("post:acme/api#12"))
+    #expect(committed == 0)
 
-    try await Task.sleep(for: .milliseconds(25))
     let cancelled = undo.cancel("post:acme/api#12")
     #expect(cancelled)
     #expect(!undo.isPending("post:acme/api#12"))
+    #expect(committed == 0)
 
-    // Wait well past the original deadline to verify nothing runs.
-    try await Task.sleep(for: .milliseconds(100))
+    // Schedule a canary with a longer delay than the cancelled item; once the
+    // canary commits we know the original deadline has elapsed and MainActor
+    // timers have drained, so the cancelled action must still have 0 commits.
+    let canary = DelayedUndo(delay: .milliseconds(280))
+    var canaryCommitted = 0
+    canary.schedule(key: "canary") {
+        canaryCommitted += 1
+    }
+    let drained = try await waitUntil(timeout: .seconds(2)) { canaryCommitted == 1 }
+    #expect(drained)
     #expect(committed == 0)
 }
 
 @MainActor
 @Test func delayedUndoCommitsAfterDeadline() async throws {
-    let undo = DelayedUndo(delay: .milliseconds(40))
+    let delay: Duration = .milliseconds(50)
+    let undo = DelayedUndo(delay: delay)
     var committed = 0
+    var committedAt: ContinuousClock.Instant?
 
+    let started = ContinuousClock.now
     undo.schedule(key: "deny:D-1") {
         committed += 1
+        committedAt = ContinuousClock.now
     }
     #expect(undo.isPending("deny:D-1"))
     #expect(committed == 0)
 
-    try await Task.sleep(for: .milliseconds(100))
+    let finished = try await waitUntil(timeout: .seconds(2)) {
+        committed == 1 && !undo.isPending("deny:D-1")
+    }
+    #expect(finished)
     #expect(committed == 1)
     #expect(!undo.isPending("deny:D-1"))
+    let elapsed = try #require(committedAt) - started
+    #expect(elapsed >= .milliseconds(30))
 }
 
 @Test func inboxBodyPreviewStripsMarkdownAndCapsAtThreeLines() {
