@@ -487,7 +487,7 @@ if swift --version 2>/dev/null | grep -qE "Swift version (6\.[2-9]|[7-9])"; then
   [ -n "$review" ] || { echo "no Review docket for storefront#212 in the made-up world" >&2; exit 1; }
   WH_APP_HUB="$base" WH_SNAP_HERDR="$L" WH_SNAP_MEMORY="$short" WH_SNAP_GIVEN="$W" \
     WH_SNAP_REVIEW="$review" "$root/mac/.build/release/Wheelhouse" --snapshot "$images" \
-    --only "${MAC_SHOTS:-docket,inbox,chat,reviews,board,record,quick,shortcuts,window,menubar,verify,settings-orders,settings-agents,settings-guides,agents,docket-herdr,images,memory,memory-map,docket-memory}" | sed "s|$root/||"
+    --only "${MAC_SHOTS:-docket,inbox,chat,reviews,board,display,saved-views,record,quick,shortcuts,window,menubar,verify,settings-orders,settings-agents,settings-guides,settings-setup,agents,docket-herdr,images,memory,memory-map,docket-memory}" | sed "s|$root/||"
 else
   echo "skipped Wheelhouse.app's shots: they need Xcode 26 (Swift 6.2)"
 fi

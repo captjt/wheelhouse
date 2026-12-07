@@ -179,6 +179,9 @@ struct DisplayPopover: View {
         .popover(isPresented: $open, arrowEdge: .bottom) {
             popoverBody
         }
+        .onReceive(NotificationCenter.default.publisher(for: .snapshotDisplay)) { n in
+            open = (n.object as? Bool) ?? false
+        }
     }
 
     private var popoverBody: some View {
