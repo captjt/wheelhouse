@@ -29,6 +29,7 @@ import { StaleChip, onThisMac, usePane } from "./Pane";
 import { DisplayMenu, type DisplayViewOverride } from "./Display";
 import {
   DEFAULT_DESKTOP_PREFS,
+  attentionGroupKey,
   docketRepo,
   matchesSavedView,
   slugifyViewId,
@@ -96,15 +97,15 @@ export const startLabel = (d: Docket) => (liveAgents(d).length ? "Add an agentâ€
 
 type Group = { key: string; label: string; icon: ReactNode; items: Docket[] };
 
-const ATTENTION: { key: string; label: string; icon: ReactNode; test: (d: Docket) => boolean }[] = [
-  { key: "blocked", label: "Needs you", icon: <LiveIcon state="blocked" />, test: (d) => d.live?.state === "blocked" },
-  { key: "error", label: "Failed", icon: <LiveIcon state="error" />, test: (d) => d.live?.state === "error" },
-  { key: "working", label: "Working", icon: <LiveIcon state="working" />, test: (d) => d.live?.state === "working" || d.live?.state === "starting" },
-  { key: "done", label: "Finished, your move", icon: <LiveIcon state="done" />, test: (d) => d.live?.state === "done" },
-  { key: "idle", label: "Idle", icon: <LiveIcon state="idle" />, test: (d) => !!d.live },
-  { key: "todo", label: "To do", icon: <StatusIcon status="todo" />, test: (d) => d.status === "todo" || d.status === "in_progress" },
-  { key: "closed", label: "Done", icon: <StatusIcon status="done" />, test: (d) => d.status === "done" },
-  { key: "dropped", label: "Dropped", icon: <StatusIcon status="dropped" />, test: () => true },
+const ATTENTION: { key: ReturnType<typeof attentionGroupKey>; label: string; icon: ReactNode }[] = [
+  { key: "blocked", label: "Needs you", icon: <LiveIcon state="blocked" /> },
+  { key: "error", label: "Failed", icon: <LiveIcon state="error" /> },
+  { key: "working", label: "Working", icon: <LiveIcon state="working" /> },
+  { key: "done", label: "Finished, your move", icon: <LiveIcon state="done" /> },
+  { key: "idle", label: "Idle", icon: <LiveIcon state="idle" /> },
+  { key: "todo", label: "To do", icon: <StatusIcon status="todo" /> },
+  { key: "closed", label: "Done", icon: <StatusIcon status="done" /> },
+  { key: "dropped", label: "Dropped", icon: <StatusIcon status="dropped" /> },
 ];
 
 export function groupDockets(list: Docket[], by: GroupBy, state?: HubState | null): Group[] {
@@ -146,9 +147,9 @@ export function groupDockets(list: Docket[], by: GroupBy, state?: HubState | nul
       .map(([k, items]) => ({ key: k, label: k, icon: <IconBranch size={14} />, items }));
   }
   const groups: Group[] = ATTENTION.map((a) => ({ key: a.key, label: a.label, icon: a.icon, items: [] as Docket[] }));
+  const byKey = new Map(groups.map((g) => [g.key, g]));
   for (const d of list) {
-    const i = ATTENTION.findIndex((a) => a.test(d));
-    groups[i].items.push(d);
+    byKey.get(attentionGroupKey(d, state))?.items.push(d);
   }
   return groups.filter((g) => g.items.length > 0);
 }

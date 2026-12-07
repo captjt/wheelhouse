@@ -833,14 +833,7 @@ final class UiPrefs {
         if let repo = f.repo, !repo.isEmpty {
             guard let r = docketRepo(d, state: state), r == repo else { return false }
         }
-        if f.needsMe {
-            let hasBlocked =
-                d.lives.contains(where: { $0.live.state == .blocked }) ||
-                d.live?.state == .blocked ||
-                (state?.messages.contains(where: { $0.docket == d.id }) ?? false) ||
-                (state?.prs.contains(where: { $0.docket == d.id && $0.attention != nil }) ?? false)
-            if !hasBlocked { return false }
-        }
+        if f.needsMe, !docketNeedsYou(d, state: state) { return false }
         if f.stalled {
             let hasStallConcern = state?.attention.contains(where: {
                 $0.docket == d.id && ($0.kind == "quiet" || $0.kind == "long" || $0.kind == "held")
@@ -849,6 +842,15 @@ final class UiPrefs {
             if !isStalled { return false }
         }
         return true
+    }
+
+    /// Canonical "needs you" predicate for a docket, matching Inbox and `waiting-on-me`:
+    /// any blocked live agent, an open inbox message on this docket, or a review PR gate needing attention.
+    nonisolated static func docketNeedsYou(_ d: Docket, state: HubState?) -> Bool {
+        d.lives.contains(where: { $0.live.state == .blocked }) ||
+            d.live?.state == .blocked ||
+            (state?.messages.contains(where: { $0.docket == d.id }) ?? false) ||
+            (state?.prs.contains(where: { $0.docket == d.id && $0.attention != nil }) ?? false)
     }
 
     /// Sort dockets by the chosen ordering without mutating the input.

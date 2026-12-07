@@ -462,3 +462,33 @@ import Testing
     #expect(serverPinned.contains("view-a") && serverPinned.contains("view-b"))
     #expect(prefs.views.filter { !$0.builtin }.map(\.id).sorted() == ["view-a", "view-b"])
 }
+
+@Test func m4ActiveNeedsYouGroupingMatchesCanonicalDefinition() throws {
+    // D-11 blocked, D-1 blocked, D-5 finished turn WITH open Codex question, D-9 open review gate, D-3 failed.
+    let state = HubState(try JSON.parse(Data("""
+    {
+      "dockets": [
+        {"id": "D-11", "title": "A11y findings", "status": "in_progress", "live": {"state": "blocked", "msg": "Bash: a11y"}},
+        {"id": "D-1", "title": "Checkout tests", "status": "in_progress", "live": {"state": "blocked", "msg": "Bash: test"}},
+        {"id": "D-5", "title": "Reindex products", "status": "in_progress", "live": {"state": "done"}},
+        {"id": "D-9", "title": "Review PR", "status": "todo", "protocol": "review"},
+        {"id": "D-3", "title": "Migration failed", "status": "in_progress", "live": {"state": "error"}}
+      ],
+      "messages": [
+        {"id": 4, "docket": "D-5", "from": "codex", "body": "Reindex now or tonight?", "options": ["Tonight at 2am", "Now"]}
+      ],
+      "review": {
+        "prs": [
+          {"docket": "D-9", "key": "acme/web#214", "full_key": "acme/web#214", "repo": "acme/web", "state": "reviewing", "attention": {"kind": "ready", "text": "Ready to post", "round": 1}}
+        ]
+      }
+    }
+    """.utf8)))
+
+    let groups = groupDockets(state.dockets, by: .attention, state: state)
+    let needsYou = try #require(groups.first(where: { $0.label == "Needs you" }))
+    #expect(needsYou.items.map(\.id).sorted() == ["D-1", "D-11", "D-5", "D-9"])
+    #expect(groups.first(where: { $0.label == "Finished, your move" }) == nil)
+    // Parity with Inbox canonical needs-you count and Waiting on me view.
+    #expect(needsYou.items.count == Keymap.needsYouCount(Store.inbox(state), snoozed: []))
+}

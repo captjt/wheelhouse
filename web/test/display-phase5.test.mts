@@ -10,7 +10,9 @@ import {
   DEFAULT_DESKTOP_PREFS,
   DEFAULT_PHONE_PREFS,
   DEFAULT_UI_PREFS,
+  attentionGroupKey,
   deleteCustomView,
+  docketNeedsYou,
   docketRepo,
   getUiPrefsSnapshot,
   landingToPath,
@@ -641,4 +643,48 @@ test("M1: concurrent saved-view writes send expect, retry on 409, and preserve b
   } finally {
     globalThis.fetch = prevFetch;
   }
+});
+
+// ---- M4: Canonical "Needs you" grouping parity (Active/phone/Mac/Inbox) ----
+
+test("M4: attentionGroupKey places dockets with open questions or review gates in Needs you", () => {
+  const d11 = mkDocket("D-11", { live: mkLive({ state: "blocked", msg: "Bash: a11y" }) });
+  const d1 = mkDocket("D-1", { live: mkLive({ state: "blocked", msg: "Bash: test" }) });
+  const d5 = mkDocket("D-5", { live: mkLive({ state: "done" }) });
+  const d9 = mkDocket("D-9", { status: "todo", protocol: "review" });
+  const d3 = mkDocket("D-3", { live: mkLive({ state: "error" }) });
+  const msg: Msg = {
+    id: 4,
+    docket: "D-5",
+    from: "codex",
+    to: "me",
+    body: "Reindex now or tonight?",
+    options: ["Tonight at 2am", "Now"],
+    status: "open",
+    created_at: "2026-12-07T02:00:00Z",
+  };
+  const pr: ReviewPr = {
+    key: "acme/web#214",
+    full_key: "acme/web#214",
+    repo: "acme/web",
+    pr: 214,
+    state: "reviewing",
+    round: 1,
+    reviewers: [],
+    history: [],
+    docket: "D-9",
+    attention: { kind: "ready", text: "Ready to post", round: 1 },
+  };
+  const state = mkState({
+    dockets: [d11, d1, d5, d9, d3],
+    messages: [msg],
+    review: { enabled: true, paused: false, rex_reviewer_running: false, prs: [pr] },
+  });
+
+  const needsYou = [d11, d1, d5, d9, d3].filter((d) => attentionGroupKey(d, state) === "blocked").map((d) => d.id);
+  assert.deepEqual(needsYou, ["D-11", "D-1", "D-5", "D-9"]);
+  assert.equal(attentionGroupKey(d5, state), "blocked", "D-5 with open Codex question belongs in Needs you, not Finished");
+  assert.equal(attentionGroupKey(d3, state), "error");
+  assert.equal(docketNeedsYou(d5, state), true);
+  assert.equal(docketNeedsYou(d3, state), false);
 });

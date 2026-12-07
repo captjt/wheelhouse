@@ -63,7 +63,7 @@ func groupDockets(_ list: [Docket], by: GroupBy, state: HubState? = nil) -> [Doc
         return list.isEmpty ? [] : [DocketGroup(id: "all", label: "All", live: nil, status: nil, session: nil, items: list)]
     case .attention:
         let tests: [(String, String, LiveState?, Status?, (Docket) -> Bool)] = [
-            ("blocked", "Needs you", .blocked, nil, { $0.live?.state == .blocked }),
+            ("blocked", "Needs you", .blocked, nil, { UiPrefs.docketNeedsYou($0, state: state) }),
             ("error", "Failed", .error, nil, { $0.live?.state == .error }),
             ("working", "Working", .working, nil, { $0.live?.state == .working || $0.live?.state == .starting }),
             ("done", "Finished, your move", .done, nil, { $0.live?.state == .done }),

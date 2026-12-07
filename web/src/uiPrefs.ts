@@ -266,6 +266,33 @@ export function docketRepo(d: Docket, state?: HubState | null): string | null {
   return parts[parts.length - 1] ?? null;
 }
 
+/**
+ * Canonical "needs you" predicate for a docket, matching Inbox and the
+ * `waiting-on-me` saved view: any live agent blocked on a prompt/question,
+ * an open inbox message on this docket, or a review PR gate needing you.
+ */
+export function docketNeedsYou(d: Docket, state?: HubState | null): boolean {
+  const lives = liveAgents(d);
+  return (
+    lives.some((a) => a.live?.state === "blocked") ||
+    d.live?.state === "blocked" ||
+    (state?.messages?.some((m) => m.docket === d.id) ?? false) ||
+    (state?.review?.prs?.some((p) => p.docket === d.id && !!p.attention) ?? false)
+  );
+}
+
+/** Attention group key used by desktop and phone Active/All/Saved lists. */
+export function attentionGroupKey(d: Docket, state?: HubState | null): "blocked" | "error" | "working" | "done" | "idle" | "todo" | "closed" | "dropped" {
+  if (docketNeedsYou(d, state)) return "blocked";
+  if (d.live?.state === "error") return "error";
+  if (d.live?.state === "working" || d.live?.state === "starting") return "working";
+  if (d.live?.state === "done") return "done";
+  if (d.live) return "idle";
+  if (d.status === "todo" || d.status === "in_progress") return "todo";
+  if (d.status === "done") return "closed";
+  return "dropped";
+}
+
 /** Whether a docket matches a saved view's filter predicate. */
 export function matchesSavedView(d: Docket, view: SavedView, state?: HubState | null): boolean {
   const f = view.filters;
@@ -280,15 +307,7 @@ export function matchesSavedView(d: Docket, view: SavedView, state?: HubState | 
     const repo = docketRepo(d, state);
     if (!repo || repo !== f.repo) return false;
   }
-  if (f.needs_me) {
-    const lives = liveAgents(d);
-    const hasBlocked =
-      lives.some((a) => a.live?.state === "blocked") ||
-      d.live?.state === "blocked" ||
-      (state?.messages?.some((m) => m.docket === d.id) ?? false) ||
-      (state?.review?.prs?.some((p) => p.docket === d.id && !!p.attention) ?? false);
-    if (!hasBlocked) return false;
-  }
+  if (f.needs_me && !docketNeedsYou(d, state)) return false;
   if (f.stalled) {
     const hasStallAtt =
       state?.attention?.some((a) => a.docket === d.id && (a.kind === "quiet" || a.kind === "long" || a.kind === "held")) ?? false;
