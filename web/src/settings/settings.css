@@ -373,3 +373,553 @@
     max-height: 160px;
   }
 }
+
+/* ================================================================
+   Phase 3.3 registry controls, Setup, Memory, Costs, Lua, Hub
+   ================================================================ */
+
+.set-inline-wrap {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.set-field-col {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+}
+
+.set-help-line {
+  flex-basis: 100%;
+}
+
+.set-input-wide {
+  width: min(380px, 100%);
+}
+
+/* Toggle switch (bool) */
+.set-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 36px;
+  height: 20px;
+  padding: 2px;
+  border-radius: 10px;
+  background: var(--line-2);
+  border: 1px solid var(--line-2);
+  transition: background 0.14s ease, border-color 0.14s ease;
+  flex: none;
+}
+
+.set-switch.on {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.set-switch-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--on-accent);
+  box-shadow: 0 1px 2px oklch(0% 0 0 / 0.25);
+  transform: translateX(0);
+  transition: transform 0.14s ease;
+}
+
+.set-switch.on .set-switch-thumb {
+  transform: translateX(16px);
+}
+
+.set-switch:disabled,
+.set-switch.is-disabled {
+  background: var(--recessed);
+  border-color: var(--line);
+  cursor: default;
+}
+
+.set-switch:disabled .set-switch-thumb {
+  background: var(--faint);
+}
+
+/* Badges: locked_by (env), restart, status pills */
+.set-meta-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--muted);
+  background: var(--recessed);
+  border: 1px solid var(--line);
+  white-space: nowrap;
+}
+
+.set-meta-badge.env {
+  font-family: var(--mono);
+  color: var(--text-2);
+  background: var(--warning-tint);
+  border-color: color-mix(in oklch, var(--blocked) 32%, transparent);
+}
+
+.set-meta-badge.restart {
+  color: var(--muted);
+}
+
+.set-status-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.set-status-pill.ok {
+  color: var(--working);
+  background: var(--success-tint);
+}
+
+.set-status-pill.warn {
+  color: var(--blocked);
+  background: var(--warning-tint);
+}
+
+.set-status-pill.off {
+  color: var(--muted);
+  background: var(--hover);
+}
+
+.set-disabled-reason {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.45;
+  flex-basis: 100%;
+}
+
+/* Effort rule editor */
+.set-effort-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+}
+
+.set-tiers {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.set-tier-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+}
+
+.set-tier-default {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-top: 4px;
+  border-top: 1px solid var(--line);
+}
+
+/* List chip editor */
+.set-list-ed {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+}
+
+.set-list-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.set-list-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 6px 2px 9px;
+  min-height: 24px;
+  border-radius: 6px;
+  background: var(--recessed);
+  border: 1px solid var(--line-2);
+  font-size: 12px;
+  color: var(--text);
+  max-width: 100%;
+  word-break: break-all;
+}
+
+.set-list-rm {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  color: var(--muted);
+}
+
+.set-list-rm:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.set-list-rm:disabled {
+  color: var(--faint);
+  cursor: default;
+}
+
+/* Secret input */
+.set-secret {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+}
+
+.set-secret-top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.set-secret-input {
+  width: min(280px, 100%);
+}
+
+/* Prices editor */
+.set-prices {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+}
+
+.set-price-list {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--elev);
+  overflow: hidden;
+}
+
+.set-price-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  padding: 8px 10px;
+  border-top: 1px solid var(--line);
+}
+
+.set-price-row:first-child {
+  border-top: 0;
+}
+
+.set-price-name {
+  font-weight: 500;
+  color: var(--text);
+}
+
+.set-price-vals {
+  flex: 1 1 200px;
+  font-size: 11.5px;
+}
+
+.set-price-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(128px, 1fr));
+  gap: 8px;
+}
+
+.set-doc-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.set-gate-k {
+  min-width: 96px;
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+/* Setup / Migration cards */
+.set-card {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--elev);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.set-setup-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.set-setup-grid .set-card {
+  margin-top: 0;
+}
+
+.set-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.set-card-title-row {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  min-height: 24px;
+}
+
+.set-card-title {
+  font-weight: 600;
+  font-size: 13px;
+  color: var(--text);
+}
+
+.set-setup-kv {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 4px 12px;
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.set-setup-kv .mono-s {
+  overflow-wrap: anywhere;
+}
+
+/* Push subscriptions & live panes */
+.set-sub-list,
+.set-pane-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.set-sub-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: var(--recessed);
+  border: 1px solid var(--line);
+}
+
+.set-sub-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.set-sub-agent {
+  font-weight: 500;
+  font-size: 12.5px;
+  color: var(--text);
+}
+
+.set-sub-ep {
+  font-size: 11.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.set-pane-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: var(--recessed);
+  border: 1px solid var(--line);
+}
+
+.set-pane-name {
+  font-weight: 500;
+  color: var(--text);
+}
+
+/* Migration preview */
+.set-migrate-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+
+.set-migrate-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.set-migrate-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-2);
+}
+
+.set-migrate-keys {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.set-code-chip {
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: 5px;
+  background: var(--recessed);
+  border: 1px solid var(--line);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--text);
+}
+
+.set-files-box {
+  margin-top: 14px;
+}
+
+.set-repo-add {
+  margin-bottom: 12px;
+}
+
+/* Lua editor modal */
+.lua-modal .lua-body {
+  padding: 12px 16px;
+  display: flex;
+  flex-direction: column;
+}
+
+.lua-textarea {
+  min-height: 360px;
+  height: 52vh;
+  resize: vertical;
+  tab-size: 2;
+}
+
+/* Hub read-only table */
+.set-ro-val {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--text);
+  background: var(--recessed);
+  padding: 2px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--line);
+  word-break: break-all;
+}
+
+.set-hub-table-wrap {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--elev);
+  overflow-x: auto;
+}
+
+.set-hub-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+
+.set-hub-table th {
+  text-align: left;
+  padding: 8px 12px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--muted);
+  background: var(--recessed);
+  border-bottom: 1px solid var(--line);
+}
+
+.set-hub-table td {
+  padding: 8px 12px;
+  border-top: 1px solid var(--line);
+  vertical-align: top;
+}
+
+.set-hub-table tbody tr:first-child td {
+  border-top: 0;
+}
+
+.set-hub-label {
+  font-weight: 500;
+  color: var(--text);
+}
+
+.set-hub-help {
+  font-size: 11.5px;
+  color: var(--muted);
+  margin-top: 1px;
+}
+
+.set-hub-val {
+  word-break: break-all;
+  color: var(--text);
+}
+
+@media (max-width: 720px) {
+  .set-input-wide,
+  .set-secret-input {
+    width: 100%;
+  }
+
+  .set-setup-kv {
+    grid-template-columns: 1fr;
+    gap: 2px;
+  }
+
+  .set-sub-row {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  .set-hub-table th:nth-child(2),
+  .set-hub-table td:nth-child(2) {
+    display: none;
+  }
+
+  .lua-textarea {
+    min-height: 240px;
+    height: 44vh;
+  }
+}

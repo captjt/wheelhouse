@@ -2,16 +2,17 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { get, orderRuntimes, post, type ApiError } from "./api";
 import {
   AGENTS,
+  CHECK_TIMEOUT,
   PLAN_MODES,
   agentLabel,
   checkProblem,
   checkValue,
-  CHECK_TIMEOUT,
   docGroups,
   guideId,
   mergePatches,
   patchAt,
   planValue,
+  repoSlugProblem,
   repoSlugs,
   rolePatch,
   setHere,
@@ -29,7 +30,7 @@ import {
 } from "./config";
 import { diffCounts, foldDiff, lineDiff } from "./diff";
 import { MarkdownEditor, markdownKeys, type EditorHandle } from "./Editor";
-import { IconBuild, IconFile, IconPR, IconPause, IconPlay, IconPlus, IconSettings, IconShield } from "./icons";
+import { IconBuild, IconCode, IconFile, IconPR, IconPause, IconPlay, IconPlus, IconSettings, IconShield } from "./icons";
 import { useChanges, useData, useHub } from "./live";
 import { LargeTitle } from "./mobile";
 import {
@@ -37,86 +38,104 @@ import {
   brokenBanners,
   canSaveDraft,
   captureExpect,
-  controlLockReason,
-  normalizeBroken,
-  sectionBrokenReason,
-  settingsFollow,
-  settingsViewFollow,
+  concreteSchemaEntries,
   conflictFrom409,
+  controlLockReason,
   docChangedInEvent,
   docConflictFrom409,
   extractExpect,
   fetchHistory,
   fieldConflictOnLiveUpdate,
   keepMineExpect,
+  normalizeBroken,
   readHistory,
+  renderableSections,
   restoreHistory,
+  schemaEntry,
   schemaValue,
+  sectionBrokenReason,
+  settingsFollow,
+  settingsViewFollow,
+  unhandledSchemaEntries,
   type BrokenConfig,
   type DocNotice,
   type FieldConflict,
   type HistoryEntry,
+  type LuaFileName,
+  type SchemaEntry,
   type SettingsSchema,
+  type SetupInfo,
 } from "./settings/api";
+import { LuaEditor } from "./settings/LuaEditor";
+import { EffortRuleControl, RegistryControl, RegistryRows, type RegistryCtx } from "./settings/RegistryControl";
+import {
+  CostsSection,
+  HubSection,
+  LuaAndFilesSection,
+  MemorySection,
+  NotificationsSection,
+  SetupSection,
+} from "./settings/SetupSection";
+import "./settings/settings.css";
 import { InlineMd, Kbd, Modal, useToast } from "./ui";
 
 /**
- * Settings: what Wheelhouse does on its own (the standing orders), where a
- * Build stops to ask you, who builds and checks, each repo's rules and
- * checks, and the guides and briefs agents read. Values set here go in
- * settings.json, laid over build.lua and review.lua; each can go back to
- * the Lua's.
+ * Settings: standing orders, gates, runtimes, agents, repos, Build and Review
+ * configuration, guides and briefs, memory, notifications, costs, setup, Lua
+ * editor and migration, and read-only hub settings.
  */
 
-const SECTIONS: [string, string][] = [
+const STATIC_SECTIONS: [string, string][] = [
   ["orders", "Standing orders"],
   ["gates", "Gates"],
   ["runtimes", "Runtimes"],
   ["agents", "Agents"],
   ["repos", "Repos"],
+  ["build", "Build"],
+  ["review", "Review"],
   ["guides", "Guides & briefs"],
-  ["files", "Where these live"],
+  ["memory", "Memory"],
+  ["notifications", "Notifications"],
+  ["costs", "Costs"],
+  ["setup", "Setup"],
+  ["lua", "Lua & files"],
+  ["hub", "Hub"],
 ];
 
-/** What each part of Settings needs: the view, schema, live events, and how to change it. */
-type Ctl = {
-  s: Settings;
-  schema: SettingsSchema | null;
-  /** Send a patch with compare-and-set `expect`; `where` names what it's for. Resolves to the new view, or null. */
-  change: (
-    where: string,
-    patch: Record<string, unknown>,
-    done?: string | ((s: Settings) => string),
-    expectOverride?: Record<string, unknown>,
-  ) => Promise<Settings | null>;
-  /** POST elsewhere (pauses, Review's post mode), with the same inline errors. */
-  act: (where: string, url: string, body: unknown, done: string) => Promise<boolean>;
-  errs: Record<string, string>;
-  conflicts: Record<string, FieldConflict>;
-  clearConflict: (where: string) => void;
-  keepMine: (where: string) => void;
+const KNOWN_REGISTRY_SECTIONS = new Set([
+  "Build",
+  "Review",
+  "Agents",
+  "Guides",
+  "Memory",
+  "Notifications",
+  "Costs",
+  "Setup",
+  "Lua",
+  "Hub",
+]);
+
+/** What each part of Settings needs: the view, schema, setup info, live events, and how to change it. */
+type Ctl = RegistryCtx & {
   lastEvent: { seq: number; changed: Set<string> };
-  busy: string | null;
-  lockFor: (key: string) => string | null;
   sectionLock: (id: string) => string | null;
-  openDoc: (id: string, fresh?: string) => void;
-  openHistory: (file?: string) => void;
 };
 
 export function SettingsView({ section }: { section?: string }) {
   const hub = useHub();
   const toast = useToast();
-  // Follow live `settings` events (and debounced runtime `live` mirror updates for Runtimes),
-  // never docket/turn/build/review chatter.
   const { data, error, reload } = useData<Settings>("/api/settings", settingsViewFollow, { gap: 1000 });
   const { data: schema, reload: reloadSchema } = useData<SettingsSchema>("/api/settings/schema", settingsFollow, { gap: 200 });
+  const { data: setup, reload: reloadSetup } = useData<SetupInfo>("/api/setup", settingsViewFollow, { gap: 1000 });
   const [errs, setErrs] = useState<Record<string, string>>({});
   const [conflicts, setConflicts] = useState<Record<string, FieldConflict>>({});
   const [busy, setBusy] = useState<string | null>(null);
   const [doc, setDoc] = useState<{ id: string; fresh?: string } | null>(null);
+  const [luaFile, setLuaFile] = useState<LuaFileName | null>(null);
   const [historyFile, setHistoryFile] = useState<string | null>(null);
   const [lastEvent, setLastEvent] = useState<{ seq: number; changed: Set<string> }>({ seq: 0, changed: new Set() });
-  const [here, setHere_] = useState(section || "orders");
+  const normalizedSection = section === "files" ? "lua" : section;
+  const [here, setHere_] = useState(normalizedSection || "orders");
 
   useChanges((c) => {
     if (c.types.has("settings") && c.settingsChanged.size > 0) {
@@ -124,12 +143,33 @@ export function SettingsView({ section }: { section?: string }) {
     }
   });
 
-  // Going to a section (from ⌘K or the list beside), once the page is there.
+  const reloadAll = () => {
+    reload();
+    reloadSchema();
+    reloadSetup();
+    hub.reload();
+  };
+
+  // Extra registry sections added in Rust that are not in the static list render automatically.
+  const extraSections = useMemo(
+    () => renderableSections(schema).filter((sec) => !KNOWN_REGISTRY_SECTIONS.has(sec)),
+    [schema],
+  );
+
+  const navSections = useMemo<[string, string][]>(
+    () => [
+      ...STATIC_SECTIONS,
+      ...extraSections.map((sec): [string, string] => [`extra-${sec.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`, sec]),
+    ],
+    [extraSections],
+  );
+
+  // Going to a section (from Cmd+K or the list beside), once the page is there.
   useEffect(() => {
-    if (!section || !data) return;
-    document.getElementById(`set-${section}`)?.scrollIntoView({ block: "start" });
-    setHere_(section);
-  }, [section, !!data]);
+    if (!normalizedSection || !data) return;
+    document.getElementById(`set-${normalizedSection}`)?.scrollIntoView({ block: "start" });
+    setHere_(normalizedSection);
+  }, [normalizedSection, !!data]);
 
   const settle = (where: string, err: string | null) =>
     setErrs((e) => {
@@ -163,9 +203,7 @@ export function SettingsView({ section }: { section?: string }) {
         setConflict(where, null);
         const msg = typeof done === "function" ? done(s) : done;
         if (msg) toast(msg);
-        reload();
-        reloadSchema();
-        hub.reload();
+        reloadAll();
         return s;
       },
       (e: ApiError) => {
@@ -194,9 +232,70 @@ export function SettingsView({ section }: { section?: string }) {
     return out;
   })();
 
+  // Concrete keys rendered by bespoke UI across Orders, Gates, Runtimes, Agents, Repos, and Guides.
+  const handledKeys = useMemo(() => {
+    const set = new Set<string>([
+      "runtime",
+      "build.paused",
+      "build.gates",
+      "review.enabled",
+      "review.paused",
+      "review.post_override",
+      "review.post",
+      "docs.guides",
+      "docs.briefs.build",
+      "docs.briefs.review",
+    ]);
+    if (data?.build.config) {
+      set.add("build.builder");
+      set.add("build.checker");
+      set.add("build.prereview.reviewers");
+      set.add("build.prereview.loops");
+      set.add("build.fix_loops");
+      set.add("build.max_tasks");
+      set.add("build.pr.draft");
+    }
+    if (data?.review.config) {
+      set.add("review.reviewers");
+      set.add("review.checker");
+      set.add("review.max_rounds");
+    }
+    if (data) {
+      for (const slug of repoSlugs(data)) {
+        for (const k of [
+          `build.repos.${slug}.checkout`,
+          `build.repos.${slug}.notes`,
+          `build.repos.${slug}.base`,
+          `build.repos.${slug}.plan`,
+          `build.repos.${slug}.checks`,
+          `review.repos.${slug}.checkout`,
+          `review.repos.${slug}.notes`,
+          `review.repos.${slug}.post`,
+          `review.repos.${slug}.on_push`,
+          `review.repos.${slug}.effort.review`,
+          `review.repos.${slug}.effort.check`,
+          `review.repos.${slug}.guides.review`,
+          `review.repos.${slug}.guides.style`,
+          `review.repos.${slug}.guides.merge_risk`,
+          `review.repos.${slug}.guides.check`,
+        ]) {
+          set.add(k);
+        }
+      }
+    }
+    // Also mark any repo-scoped schema keys handled by RepoCard
+    for (const e of concreteSchemaEntries(schema)) {
+      if (e.key.startsWith("build.repos.") || e.key.startsWith("review.repos.")) {
+        set.add(e.key);
+      }
+    }
+    return set;
+  }, [data, schema]);
+
   const ctl: Ctl | null = data && {
     s: data,
     schema,
+    setup,
     errs,
     conflicts,
     clearConflict: (where) => setConflict(where, null),
@@ -211,7 +310,6 @@ export function SettingsView({ section }: { section?: string }) {
         doChange(where, c.retryPatch, c.done, ov);
         return;
       }
-      // File-level conflict (e.g. `file:settings.json`): re-read schema and re-pin patched keys.
       get<SettingsSchema>("/api/settings/schema").then(
         (fresh) => {
           reloadSchema();
@@ -225,7 +323,9 @@ export function SettingsView({ section }: { section?: string }) {
     lockFor: (key) => controlLockReason(schema, activeBroken, key),
     sectionLock: (id) => sectionBrokenReason(activeBroken, id),
     openDoc: (id, fresh) => setDoc({ id, fresh }),
+    openLua: (file) => setLuaFile(file),
     openHistory: (file) => setHistoryFile(file ?? "settings.json"),
+    reloadAll,
     change: doChange,
     act: (where, url, body, done) => {
       setBusy(where);
@@ -234,9 +334,7 @@ export function SettingsView({ section }: { section?: string }) {
           setBusy(null);
           settle(where, null);
           toast(done);
-          reload();
-          reloadSchema();
-          hub.reload();
+          reloadAll();
           return true;
         },
         (e: Error) => {
@@ -255,22 +353,33 @@ export function SettingsView({ section }: { section?: string }) {
     if (!root || !data) return;
     const on = () => {
       const top = root.getBoundingClientRect().top + 60;
-      let at = SECTIONS[0][0];
-      for (const [id] of SECTIONS) {
+      let at = navSections[0][0];
+      for (const [id] of navSections) {
         const el = document.getElementById(`set-${id}`);
         if (el && el.getBoundingClientRect().top <= top) at = id;
       }
-      if (root.scrollTop + root.clientHeight >= root.scrollHeight - 4) at = SECTIONS[SECTIONS.length - 1][0];
+      if (root.scrollTop + root.clientHeight >= root.scrollHeight - 4) at = navSections[navSections.length - 1][0];
       setHere_(at);
     };
     root.addEventListener("scroll", on, { passive: true });
     return () => root.removeEventListener("scroll", on);
-  }, [!!data]);
+  }, [!!data, navSections]);
 
   const jump = (id: string) => {
     setHere_(id);
     document.getElementById(`set-${id}`)?.scrollIntoView({ block: "start", behavior: "smooth" });
   };
+
+  const buildEntries = useMemo(() => unhandledSchemaEntries(schema, handledKeys, "Build"), [schema, handledKeys]);
+  const reviewEntries = useMemo(() => unhandledSchemaEntries(schema, handledKeys, "Review"), [schema, handledKeys]);
+  const agentExtraEntries = useMemo(() => unhandledSchemaEntries(schema, handledKeys, "Agents"), [schema, handledKeys]);
+  const guideExtraEntries = useMemo(() => unhandledSchemaEntries(schema, handledKeys, "Guides"), [schema, handledKeys]);
+  const memoryEntries = useMemo(() => unhandledSchemaEntries(schema, handledKeys, "Memory"), [schema, handledKeys]);
+  const notifyEntries = useMemo(() => unhandledSchemaEntries(schema, handledKeys, "Notifications"), [schema, handledKeys]);
+  const costEntries = useMemo(() => unhandledSchemaEntries(schema, handledKeys, "Costs"), [schema, handledKeys]);
+  const setupEntries = useMemo(() => unhandledSchemaEntries(schema, handledKeys, "Setup"), [schema, handledKeys]);
+  const luaEntries = useMemo(() => unhandledSchemaEntries(schema, handledKeys, "Lua"), [schema, handledKeys]);
+  const hubEntries = useMemo(() => unhandledSchemaEntries(schema, handledKeys, "Hub"), [schema, handledKeys]);
 
   return (
     <div className="view settings">
@@ -287,7 +396,7 @@ export function SettingsView({ section }: { section?: string }) {
       ) : (
         <div className="set-body">
           <nav className="set-toc" aria-label="Sections">
-            {SECTIONS.map(([id, label]) => (
+            {navSections.map(([id, label]) => (
               <button key={id} className={`set-toc-item${here === id ? " on" : ""}`} onClick={() => jump(id)}>
                 {label}
               </button>
@@ -295,14 +404,45 @@ export function SettingsView({ section }: { section?: string }) {
           </nav>
           <div className="set-scroll" ref={scroller}>
             <div className="set-col">
-              <BrokenBanner schema={schema} data={data} onOpenHistory={(file) => setHistoryFile(file)} />
+              <BrokenBanner
+                schema={schema}
+                data={data}
+                onOpenHistory={(file) => setHistoryFile(file)}
+                onOpenLua={(file) => setLuaFile(file)}
+              />
               <Orders c={ctl!} />
               <Gates c={ctl!} />
               <Runtimes c={ctl!} />
-              <Agents c={ctl!} />
+              <Agents c={ctl!} extraEntries={agentExtraEntries} />
               <Repos c={ctl!} />
-              <Guides c={ctl!} />
-              <Files s={data} />
+              <RegistrySection
+                id="build"
+                title="Build"
+                lead="How Build polls issues, names branches, updates worktrees, and runs in its wall."
+                c={ctl!}
+                entries={buildEntries}
+                lockReason={ctl!.sectionLock("build")}
+              />
+              <RegistrySection
+                id="review"
+                title="Review"
+                lead="Polling, mid-round push handling, PATH, and writable cache folders for Review agents."
+                c={ctl!}
+                entries={reviewEntries}
+                lockReason={ctl!.sectionLock("review")}
+              />
+              <Guides c={ctl!} extraEntries={guideExtraEntries} />
+              <MemorySection c={ctl!} entries={memoryEntries} lockReason={ctl!.sectionLock("memory")} />
+              <NotificationsSection c={ctl!} entries={notifyEntries} lockReason={ctl!.sectionLock("notifications")} />
+              <CostsSection c={ctl!} entries={costEntries} lockReason={ctl!.sectionLock("costs")} />
+              <SetupSection c={ctl!} entries={setupEntries} lockReason={ctl!.sectionLock("setup")} />
+              <LuaAndFilesSection c={ctl!} entries={luaEntries} lockReason={ctl!.sectionLock("lua")} />
+              <HubSection entries={hubEntries} />
+              {extraSections.map((sec) => {
+                const id = `extra-${sec.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
+                const entries = unhandledSchemaEntries(schema, handledKeys, sec);
+                return <RegistrySection key={sec} id={id} title={sec} c={ctl!} entries={entries} />;
+              })}
             </div>
           </div>
         </div>
@@ -313,14 +453,22 @@ export function SettingsView({ section }: { section?: string }) {
           fresh={doc.fresh}
           known={data?.docs.find((d) => d.id === doc.id)}
           onClose={() => setDoc(null)}
-          onSaved={() => (reload(), reloadSchema(), hub.reload())}
+          onSaved={reloadAll}
+        />
+      )}
+      {luaFile && (
+        <LuaEditor
+          file={luaFile}
+          onClose={() => setLuaFile(null)}
+          onSaved={reloadAll}
+          onOpenHistory={(f) => setHistoryFile(f)}
         />
       )}
       {historyFile !== null && (
         <HistoryModal
           file={historyFile}
           onClose={() => setHistoryFile(null)}
-          onRestored={() => (reload(), reloadSchema(), hub.reload())}
+          onRestored={reloadAll}
         />
       )}
     </div>
@@ -343,7 +491,17 @@ function LockNote({ reason }: { reason?: string | null }) {
   return <div className="set-lock-note">{reason}</div>;
 }
 
-function BrokenBanner({ schema, data, onOpenHistory }: { schema: SettingsSchema | null; data: Settings; onOpenHistory: (file: string) => void }) {
+function BrokenBanner({
+  schema,
+  data,
+  onOpenHistory,
+  onOpenLua,
+}: {
+  schema: SettingsSchema | null;
+  data: Settings;
+  onOpenHistory: (file: string) => void;
+  onOpenLua: (file: LuaFileName) => void;
+}) {
   const fromSchema = brokenBanners(schema?.broken);
   const items =
     fromSchema.length > 0
@@ -362,9 +520,16 @@ function BrokenBanner({ schema, data, onOpenHistory }: { schema: SettingsSchema 
             <div className="set-broken-head">{item.heading}</div>
             {item.detail && <div className="set-broken-detail">{item.detail}</div>}
           </div>
-          <button className="btn btn-small set-broken-action" onClick={() => onOpenHistory(item.canHistory ? item.file : "settings.json")}>
-            Open history
-          </button>
+          <span className="set-inline-wrap set-broken-action">
+            {(item.file === "review.lua" || item.file === "build.lua") && (
+              <button className="btn btn-small" onClick={() => onOpenLua(item.file as LuaFileName)}>
+                <IconCode size={12} /> Edit {item.file}
+              </button>
+            )}
+            <button className="btn btn-small" onClick={() => onOpenHistory(item.file === "review.lua" || item.file === "build.lua" ? item.file : "settings.json")}>
+              Open history
+            </button>
+          </span>
         </div>
       ))}
     </>
@@ -444,7 +609,7 @@ function HistoryModal({ file, onClose, onRestored }: { file: string; onClose: ()
         </button>
       </div>
       {entries === null && !err ? (
-        <div className="hist-empty">Loading backups…</div>
+        <div className="hist-empty">Loading backups...</div>
       ) : entries && entries.length === 0 ? (
         <div className="hist-empty">No backups for {file} yet.</div>
       ) : (
@@ -464,14 +629,28 @@ function HistoryModal({ file, onClose, onRestored }: { file: string; onClose: ()
       <div className="hist-foot">
         <span className="muted small">Restoring keeps the current file in .history first.</span>
         <button className="btn btn-small btn-primary" disabled={!selected || busy} onClick={doRestore}>
-          {busy ? "Restoring…" : "Restore selected"}
+          {busy ? "Restoring..." : "Restore selected"}
         </button>
       </div>
     </Modal>
   );
 }
 
-function Section({ id, title, lead, lockReason, action, children }: { id: string; title: string; lead?: ReactNode; lockReason?: string | null; action?: ReactNode; children: ReactNode }) {
+function Section({
+  id,
+  title,
+  lead,
+  lockReason,
+  action,
+  children,
+}: {
+  id: string;
+  title: string;
+  lead?: ReactNode;
+  lockReason?: string | null;
+  action?: ReactNode;
+  children: ReactNode;
+}) {
   return (
     <section className="set-section" id={`set-${id}`}>
       <div className="set-head">
@@ -483,6 +662,39 @@ function Section({ id, title, lead, lockReason, action, children }: { id: string
       <LockNote reason={lockReason} />
       {children}
     </section>
+  );
+}
+
+function RegistrySection({
+  id,
+  title,
+  lead,
+  c,
+  entries,
+  lockReason,
+}: {
+  id: string;
+  title: string;
+  lead?: ReactNode;
+  c: Ctl;
+  entries: SchemaEntry[];
+  lockReason?: string | null;
+}) {
+  if (entries.length === 0) return null;
+  return (
+    <Section id={id} title={title} lead={lead} lockReason={lockReason}>
+      <RegistryRows
+        c={c}
+        entries={entries}
+        labelFor={(e) => {
+          if (e.key.startsWith("build.sources.linear.teams.")) {
+            const team = e.key.slice("build.sources.linear.teams.".length);
+            return `Linear team ${team}`;
+          }
+          return e.label;
+        }}
+      />
+    </Section>
   );
 }
 
@@ -612,7 +824,7 @@ function Orders({ c }: { c: Ctl }) {
       lead="What Wheelhouse does on its own, without asking first. They follow from the settings below; pause one to stop it starting anything new."
       lockReason={c.sectionLock("orders")}
     >
-      {groups.length === 0 && <div className="set-empty">No standing orders: Wheelhouse does nothing on its own until build.lua or review.lua sets some up.</div>}
+      {groups.length === 0 && <div className="set-empty">No standing orders yet. Add a repo under Repos to start using Build or Review.</div>}
       {groups.map(({ p, orders }) => {
         const on = orders.some((o) => o.on);
         const paused = orders.some((o) => o.paused);
@@ -709,8 +921,6 @@ function Gates({ c }: { c: Ctl }) {
 
 // ---- runtimes ----
 
-/** Where new agents open (Herdr or Rex), and whether each is followed. The
- * hub follows every runtime that's installed, whatever this says. */
 function Runtimes({ c }: { c: Ctl }) {
   const rt = c.s.runtime;
   if (!rt) return null;
@@ -755,17 +965,35 @@ function Runtimes({ c }: { c: Ctl }) {
 
 // ---- agents ----
 
-function Agents({ c }: { c: Ctl }) {
+function Agents({ c, extraEntries }: { c: Ctl; extraEntries: SchemaEntry[] }) {
   const b = c.s.build.config;
   const r = c.s.review.config;
-  if (!b && !r) return null;
+  const [revErr, setRevErr] = useState<string | null>(null);
+  if (!b && !r && extraEntries.length === 0) return null;
   const pre = b?.prereview ?? [];
   const togglePre = (a: string) => {
     const next = AGENTS.map((x) => x.key).filter((k) => (k === a ? !pre.includes(k) : pre.includes(k)));
     c.change("agents.prereview", patchAt(["build", "prereview", "reviewers"], next), next.length ? `Pre-review: ${next.map(agentLabel).join(" and ")}` : "No pre-review: the PR opens without a blind review first");
   };
+
+  const reviewAgents = r?.reviewers.map((x) => x.agent) ?? [];
+  const toggleReviewer = (a: string) => {
+    const has = reviewAgents.includes(a);
+    const next = has ? reviewAgents.filter((k) => k !== a) : [...reviewAgents, a];
+    if (next.length === 0) {
+      setRevErr("Keep at least one reviewer.");
+      return;
+    }
+    setRevErr(null);
+    c.change("agents.reviewers", patchAt(["review", "reviewers"], next), `Reviewers: ${next.map(agentLabel).join(" and ")}`);
+  };
+
+  const effortEntries = extraEntries.filter((e) => e.type.kind === "effort_rule");
+  const agentCfgEntries = extraEntries.filter((e) => e.type.kind === "agent_cfg");
+  const otherAgentEntries = extraEntries.filter((e) => e.type.kind !== "effort_rule" && e.type.kind !== "agent_cfg");
+
   return (
-    <Section id="agents" title="Agents" lead="Who does the work, and who checks it. Each runs in its own pane, in the runtime above." lockReason={c.sectionLock("agents")}>
+    <Section id="agents" title="Agents" lead="Who does the work, who checks it, their effort rules, and per-agent command overrides." lockReason={c.sectionLock("agents")}>
       {b && (
         <div className="set-group">
           <div className="set-sub">
@@ -849,14 +1077,29 @@ function Agents({ c }: { c: Ctl }) {
           </div>
           <div className="set-rows">
             <Row label="Reviewers">
-              <span className="set-chips">
-                {r.reviewers.map((x) => (
-                  <span key={x.name} className="rv-agent" title={`${x.name}: ${agentLabel(x.agent)}`}>
-                    {x.name === x.agent ? agentLabel(x.agent) : <>{x.name}<span className="muted"> · {agentLabel(x.agent)}</span></>}
+              {(() => {
+                const revLock = c.lockFor("review.reviewers");
+                return (
+                  <span className="set-chips" role="group" aria-label="Reviewers" title={revLock ?? undefined}>
+                    {AGENTS.map((a) => (
+                      <button
+                        key={a.key}
+                        className={`set-chip${reviewAgents.includes(a.key) ? " on" : ""}`}
+                        aria-pressed={reviewAgents.includes(a.key)}
+                        disabled={c.busy === "agents.reviewers" || !!revLock}
+                        title={revLock ?? undefined}
+                        onClick={() => toggleReviewer(a.key)}
+                      >
+                        {a.label}
+                      </button>
+                    ))}
                   </span>
-                ))}
-              </span>
-              <span className="set-sentence">Each reviews blind, in its own worktree. Change them in review.lua, where each can carry its own effort and guides.</span>
+                );
+              })()}
+              <span className="set-sentence">Each reviews blind, in its own worktree. Pick 1 to 4 agents.</span>
+              {revErr && <div className="set-err">{revErr}</div>}
+              <Here c={c} paths={[["review", "reviewers"]]} part="review" where="agents.reviewers" what="Reviewers" />
+              <Err c={c} where="agents.reviewers" />
             </Row>
             <Row label="Checker">
               <Seg label="Review's checker" value={r.checker} options={agentOptions} disabled={c.busy === "agents.rchecker"} lockReason={c.lockFor("review.checker")} onPick={(v) => c.change("agents.rchecker", rolePatch("review", "checker", v), `${agentLabel(v)} checks reviews from now on`)} />
@@ -873,6 +1116,33 @@ function Agents({ c }: { c: Ctl }) {
           </div>
         </div>
       )}
+      {effortEntries.length > 0 && (
+        <div className="set-group">
+          <div className="set-sub">Effort rules</div>
+          <RegistryRows c={c} entries={effortEntries} />
+        </div>
+      )}
+      {agentCfgEntries.length > 0 && (
+        <div className="set-group">
+          <div className="set-sub">Agent commands</div>
+          <RegistryRows
+            c={c}
+            entries={agentCfgEntries}
+            labelFor={(e) => {
+              const parts = e.key.split(".");
+              const scope = parts[0] === "build" ? "Build" : "Review";
+              const ag = agentLabel(parts[2] ?? "");
+              return `${scope}: ${ag}`;
+            }}
+          />
+        </div>
+      )}
+      {otherAgentEntries.length > 0 && (
+        <div className="set-group">
+          <div className="set-sub">More agent settings</div>
+          <RegistryRows c={c} entries={otherAgentEntries} />
+        </div>
+      )}
     </Section>
   );
 }
@@ -881,11 +1151,6 @@ function Agents({ c }: { c: Ctl }) {
 
 type PostKey = "same" | "ask" | "auto" | "rule";
 
-/**
- * Who posts a checked review, for every repo or (with `slug`) one: Ask,
- * Auto, or When… (a rule: it posts itself when every condition holds, and
- * otherwise waits for you, saying why). docs/review.md#who-posts.
- */
 function Posting({ c, slug }: { c: Ctl; slug?: string }) {
   const r = c.s.review.config;
   const [draft, setDraft] = useState<WhenDraft | null>(null);
@@ -918,13 +1183,13 @@ function Posting({ c, slug }: { c: Ctl; slug?: string }) {
     save(v.value, inRepo("A checked review posts itself when your rule holds"), ruleBase ?? undefined);
   };
   const options: { key: PostKey; label: string; title: string }[] = [
-    ...(slug ? [{ key: "same" as const, label: "Same as all", title: "As Agents → Review → Posting says, for every repo" }] : []),
+    ...(slug ? [{ key: "same" as const, label: "Same as all", title: "As Standing orders -> Posting says, for every repo" }] : []),
     { key: "ask", label: "Ask", title: "You post each checked review, or dismiss it" },
     { key: "auto", label: "Auto", title: "The checker posts each review" },
-    { key: "rule", label: "When…", title: "It posts itself when every condition holds; otherwise it waits for you" },
+    { key: "rule", label: "When...", title: "It posts itself when every condition holds; otherwise it waits for you" },
   ];
   const sentence = own?.fn
-    ? `\`${own.fn}\` in review.lua decides, for each checked review. Pick Ask, Auto or When… to set it here instead.`
+    ? `\`${own.fn}\` in review.lua decides, for each checked review. Pick Ask, Auto or When... to set it here instead.`
     : own
       ? `A checked review ${own.text}.`
       : `As every repo: a checked review ${r.post_rule.text}.`;
@@ -1016,11 +1281,99 @@ function Posting({ c, slug }: { c: Ctl; slug?: string }) {
 
 function Repos({ c }: { c: Ctl }) {
   const slugs = repoSlugs(c.s);
+  const [adding, setAdding] = useState(false);
+  const [slug, setSlug] = useState("");
+  const [checkout, setCheckout] = useState("");
+  const [scope, setScope] = useState<"both" | "review" | "build">("both");
+  const [problem, setProblem] = useState<string | null>(null);
+  const lock = c.sectionLock("repos");
+  const where = "repos.add";
+
+  const addRepo = () => {
+    const p = repoSlugProblem(slug, checkout, slugs);
+    if (p) return setProblem(p);
+    const s = slug.trim();
+    const ch = checkout.trim();
+    const patches: Record<string, unknown>[] = [];
+    if (scope === "both" || scope === "review") patches.push(patchAt(["review", "repos", s, "checkout"], ch));
+    if (scope === "both" || scope === "build") patches.push(patchAt(["build", "repos", s, "checkout"], ch));
+    c.change(where, mergePatches(...patches), `Added ${s}`).then((ok) => {
+      if (ok) {
+        setAdding(false);
+        setSlug("");
+        setCheckout("");
+        setProblem(null);
+      }
+    });
+  };
+
   return (
-    <Section id="repos" title="Repos" lead="Each repo's rules for agents, its branch, its plan, the checks Wheelhouse runs itself, and its review guide." lockReason={c.sectionLock("repos")}>
-      {slugs.length === 0 && <div className="set-empty">No repos yet. Add one to build.lua or review.lua, with its checkout.</div>}
-      {slugs.map((slug) => (
-        <RepoCard key={slug} c={c} slug={slug} />
+    <Section
+      id="repos"
+      title="Repos"
+      lead="Each repo's rules for agents, its branch, its plan, checks, posting, effort, and guides."
+      lockReason={lock}
+      action={
+        !adding && (
+          <button className="btn btn-small" disabled={!!lock} title={lock ?? undefined} onClick={() => (setAdding(true), setProblem(null))}>
+            <IconPlus size={12} /> Add a repo
+          </button>
+        )
+      }
+    >
+      {adding && (
+        <div className="set-check-edit set-repo-add">
+          <div className="set-check-fields">
+            <label className="set-field">
+              <span>Repository (owner/name)</span>
+              <input
+                className="set-input mono-s"
+                autoFocus
+                value={slug}
+                placeholder="acme/api"
+                onChange={(e) => (setSlug(e.target.value), setProblem(null))}
+                onKeyDown={(e) => e.key === "Enter" && addRepo()}
+              />
+            </label>
+            <label className="set-field set-field-grow">
+              <span>Local git checkout</span>
+              <input
+                className="set-input mono-s"
+                value={checkout}
+                placeholder="~/code/api"
+                onChange={(e) => (setCheckout(e.target.value), setProblem(null))}
+                onKeyDown={(e) => e.key === "Enter" && addRepo()}
+              />
+            </label>
+          </div>
+          <div className="set-actions">
+            <Seg
+              label="Enable repo for"
+              value={scope}
+              options={[
+                { key: "both", label: "Review & Build" },
+                { key: "review", label: "Review only" },
+                { key: "build", label: "Build only" },
+              ]}
+              onPick={setScope}
+            />
+            <span className="spacer" />
+            <button className="btn btn-small btn-ghost" onClick={() => (setAdding(false), setProblem(null))}>
+              Cancel
+            </button>
+            <button className="btn btn-small btn-primary" disabled={c.busy === where || !!lock} onClick={addRepo}>
+              {c.busy === where ? "Adding..." : "Add repo"}
+            </button>
+          </div>
+          {problem && <div className="set-err">{problem}</div>}
+          <Err c={c} where={where} />
+        </div>
+      )}
+      {slugs.length === 0 && !adding && (
+        <div className="set-empty">No repos yet. Click Add a repo above to configure a local git checkout.</div>
+      )}
+      {slugs.map((s) => (
+        <RepoCard key={s} c={c} slug={s} />
       ))}
     </Section>
   );
@@ -1038,6 +1391,7 @@ function RepoCard({ c, slug }: { c: Ctl; slug: string }) {
   const [baseBase, setBaseBase] = useState<Record<string, unknown> | null>(null);
   const [notesConflict, setNotesConflict] = useState<FieldConflict | null>(null);
   const [baseConflict, setBaseConflict] = useState<FieldConflict | null>(null);
+  const [confirmRemove, setConfirmRemove] = useState(false);
   const prevNotesNow = useRef(notesNow);
   const prevBaseNow = useRef(baseNow);
   const notesPaths: Path[] = [...(b ? [["build", "repos", slug, "notes"]] : []), ...(r ? [["review", "repos", slug, "notes"]] : [])];
@@ -1045,9 +1399,6 @@ function RepoCard({ c, slug }: { c: Ctl; slug: string }) {
   const baseKey = `build.repos.${slug}.base`;
   const w = (k: string) => `repo.${slug}.${k}`;
 
-  // When a live `settings` event updates a repo field while the user is typing
-  // in it, keep their typed draft and show the conflict notice. When not
-  // editing (`notes === null` / `base === null`), the input updates in place.
   useEffect(() => {
     if (notesNow !== prevNotesNow.current) {
       prevNotesNow.current = notesNow;
@@ -1096,9 +1447,60 @@ function RepoCard({ c, slug }: { c: Ctl; slug: string }) {
       }
     });
   };
+
+  const removeRepo = () => {
+    const patches: Record<string, unknown>[] = [];
+    if (r) {
+      // `false` hides a repo defined in review.lua; `null` deletes one that only lives in settings.json.
+      const val = c.s.review.lua_exists ? false : null;
+      patches.push(patchAt(["review", "repos", slug], val));
+    }
+    if (b) {
+      const val = c.s.build.lua_exists || c.s.review.lua_exists ? false : null;
+      patches.push(patchAt(["build", "repos", slug], val));
+    }
+    if (patches.length === 0) return;
+    c.change(w("remove"), mergePatches(...patches), `Removed ${slug}`).then((ok) => {
+      if (ok) setConfirmRemove(false);
+    });
+  };
+
   const notesLock = notesKeys.map((k) => c.lockFor(k)).find(Boolean) ?? null;
   const baseLock = c.lockFor(baseKey);
+  const removeLock = c.sectionLock("repos");
   const plan = b?.plan ?? "full";
+
+  const onPushEntry = schemaEntry(c.schema, `review.repos.${slug}.on_push`);
+  const effortReviewEntry = schemaEntry(c.schema, `review.repos.${slug}.effort.review`);
+  const effortCheckEntry = schemaEntry(c.schema, `review.repos.${slug}.effort.check`);
+  const extraGuideEntries = [
+    schemaEntry(c.schema, `review.repos.${slug}.guides.style`),
+    schemaEntry(c.schema, `review.repos.${slug}.guides.merge_risk`),
+    schemaEntry(c.schema, `review.repos.${slug}.guides.check`),
+  ].filter((e): e is SchemaEntry => e !== null);
+
+  // Any future per-repo key added to REGISTRY renders automatically inside this RepoCard.
+  const knownRepoKeys = new Set([
+    `build.repos.${slug}.checkout`,
+    `build.repos.${slug}.notes`,
+    `build.repos.${slug}.base`,
+    `build.repos.${slug}.plan`,
+    `build.repos.${slug}.checks`,
+    `review.repos.${slug}.checkout`,
+    `review.repos.${slug}.notes`,
+    `review.repos.${slug}.post`,
+    `review.repos.${slug}.on_push`,
+    `review.repos.${slug}.effort.review`,
+    `review.repos.${slug}.effort.check`,
+    `review.repos.${slug}.guides.review`,
+    `review.repos.${slug}.guides.style`,
+    `review.repos.${slug}.guides.merge_risk`,
+    `review.repos.${slug}.guides.check`,
+  ]);
+  const extraRepoEntries = concreteSchemaEntries(c.schema).filter(
+    (e) => (e.key.startsWith(`build.repos.${slug}.`) || e.key.startsWith(`review.repos.${slug}.`)) && !knownRepoKeys.has(e.key),
+  );
+
   return (
     <div className="set-repo">
       <div className="set-repo-head">
@@ -1106,7 +1508,24 @@ function RepoCard({ c, slug }: { c: Ctl; slug: string }) {
         <span className="mono-s muted set-repo-path" title="Its checkout, where worktrees come from">
           {checkout}
         </span>
+        <span className="spacer" />
+        {confirmRemove ? (
+          <span className="set-inline-wrap">
+            <span className="muted small">Remove {slug}?</span>
+            <button className="btn btn-small btn-ghost" onClick={() => setConfirmRemove(false)}>
+              Cancel
+            </button>
+            <button className="btn btn-small" disabled={c.busy === w("remove") || !!removeLock} onClick={removeRepo}>
+              {c.busy === w("remove") ? "Removing..." : "Remove"}
+            </button>
+          </span>
+        ) : (
+          <button className="set-link" disabled={!!removeLock} title={removeLock ?? `Remove ${slug}`} onClick={() => setConfirmRemove(true)}>
+            Remove
+          </button>
+        )}
       </div>
+      <Err c={c} where={w("remove")} />
       <div className="set-rows">
         <Row label="Notes for agents">
           <textarea
@@ -1216,7 +1635,46 @@ function RepoCard({ c, slug }: { c: Ctl; slug: string }) {
             <Posting c={c} slug={slug} />
           </Row>
         )}
+        {r && onPushEntry && <RegistryControl c={c} entry={onPushEntry} labelOverride="On push" />}
+        {r && effortReviewEntry && (
+          <Row label="Reviewer effort">
+            <EffortRuleControl
+              c={c}
+              entryKey={effortReviewEntry.key}
+              label={`${slug} reviewer effort`}
+              value={effortReviewEntry.value}
+              luaFn={effortReviewEntry.lua_fn}
+              fnNote={effortReviewEntry.fn_note}
+              source={effortReviewEntry.source}
+            />
+          </Row>
+        )}
+        {r && effortCheckEntry && (
+          <Row label="Checker effort">
+            <EffortRuleControl
+              c={c}
+              entryKey={effortCheckEntry.key}
+              label={`${slug} checker effort`}
+              value={effortCheckEntry.value}
+              luaFn={effortCheckEntry.lua_fn}
+              fnNote={effortCheckEntry.fn_note}
+              source={effortCheckEntry.source}
+            />
+          </Row>
+        )}
         {r && <ReviewGuide c={c} slug={slug} />}
+        {r &&
+          extraGuideEntries.map((ge) => (
+            <RegistryControl
+              key={ge.key}
+              c={c}
+              entry={ge}
+              labelOverride={ge.key.endsWith(".style") ? "Style guide" : ge.key.endsWith(".merge_risk") ? "Merge-risk guide" : "Check guide"}
+            />
+          ))}
+        {extraRepoEntries.map((ee) => (
+          <RegistryControl key={ee.key} c={c} entry={ee} />
+        ))}
       </div>
     </div>
   );
@@ -1247,7 +1705,6 @@ function Checks({ c, slug, checks }: { c: Ctl; slug: string; checks: CheckSpec[]
   };
   const remove = (name: string) =>
     c.change(where, patchAt(path(name), null), (s) => (s.build.config?.repos[slug]?.checks.some((x) => x.name === name) ? `${name} is back to build.lua's` : `Removed ${name}`));
-  // A check build.lua lists: `false` here takes it away (settings.json wins).
   const removeLua = (name: string) => c.change(where, patchAt(path(name), false), `Removed ${name}. build.lua still lists it; Settings keeps it off`);
   const editor = draft && (
     <div className="set-check-edit">
@@ -1390,7 +1847,7 @@ function ReviewGuide({ c, slug }: { c: Ctl; slug: string }) {
 
 // ---- guides and briefs ----
 
-function Guides({ c }: { c: Ctl }) {
+function Guides({ c, extraEntries }: { c: Ctl; extraEntries: SchemaEntry[] }) {
   const groups = useMemo(() => docGroups(c.s.docs), [c.s.docs]);
   const [naming, setNaming] = useState<string | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
@@ -1458,6 +1915,12 @@ function Guides({ c }: { c: Ctl }) {
           ))}
         </div>
       ))}
+      {extraEntries.length > 0 && (
+        <div className="set-group">
+          <div className="set-sub">Global guide slots</div>
+          <RegistryRows c={c} entries={extraEntries} />
+        </div>
+      )}
     </Section>
   );
 }
@@ -1530,7 +1993,6 @@ function DocEditor({ id, fresh, known, onClose, onSaved }: { id: string; fresh?:
       }
       return;
     }
-    // Reconnect: check whether the doc changed on disk while disconnected.
     if (c.all && loadedHash) {
       get<DocText>(`/api/settings/doc?id=${encodeURIComponent(id)}`).then(
         (latest) => {
@@ -1700,7 +2162,7 @@ function DocEditor({ id, fresh, known, onClose, onSaved }: { id: string; fresh?:
         {error && !data ? (
           <div className="art-error">{error}</div>
         ) : !isNew && !data ? (
-          <div className="art-loading muted">Loading…</div>
+          <div className="art-loading muted">Loading...</div>
         ) : view === "compare" && original !== null ? (
           <div className="doc-diff">
             <div className="doc-diff-sum muted small">{counts.added || counts.removed ? `Against the built-in one: ${counts.added} line${counts.added === 1 ? "" : "s"} added, ${counts.removed} taken out.` : "The same as the built-in one."}</div>
@@ -1708,7 +2170,7 @@ function DocEditor({ id, fresh, known, onClose, onSaved }: { id: string; fresh?:
               {foldDiff(diff).map((l, n) =>
                 l.op === "skip" ? (
                   <div key={n} className="dl dl-skip">
-                    <span className="dl-op">⋯</span>
+                    <span className="dl-op">...</span>
                     {l.count} unchanged line{l.count === 1 ? "" : "s"}
                   </div>
                 ) : (
@@ -1755,42 +2217,11 @@ function DocEditor({ id, fresh, known, onClose, onSaved }: { id: string; fresh?:
               {dirty ? "Cancel" : "Close"}
             </button>
             <button className="btn btn-small btn-primary" disabled={!dirty || !!busy} onClick={() => save()}>
-              {busy === "save" ? "Saving…" : "Save"} <Kbd>⌘↩</Kbd>
+              {busy === "save" ? "Saving..." : "Save"} <Kbd>⌘↩</Kbd>
             </button>
           </>
         )}
       </div>
     </Modal>
-  );
-}
-
-// ---- where these live ----
-
-function Files({ s }: { s: Settings }) {
-  return (
-    <section className="set-section set-files" id="set-files">
-      <div className="set-head">
-        <h2>Where these live</h2>
-      </div>
-      <dl className="set-dl">
-        <dt>Your settings</dt>
-        <dd className="mono-s">{s.file}</dd>
-        <dt>build.lua</dt>
-        <dd className="mono-s">
-          {s.build.lua}
-          {!s.build.lua_exists && <span className="muted"> · not there: Build uses its defaults</span>}
-        </dd>
-        <dt>review.lua</dt>
-        <dd className="mono-s">
-          {s.review.lua}
-          {!s.review.lua_exists && <span className="muted"> · not there: Review isn't set up</span>}
-        </dd>
-        <dt>What you replaced</dt>
-        <dd className="mono-s">{s.history}</dd>
-      </dl>
-      <p className="set-lead">
-        What you set here goes in settings.json, over build.lua and review.lua: it wins, and “Use build.lua's” takes it out again. Some things stay in the Lua, because they're code or they guard the wall: agents' programs and their arguments, PATH, caches, the wall itself, and effort functions.
-      </p>
-    </section>
   );
 }
