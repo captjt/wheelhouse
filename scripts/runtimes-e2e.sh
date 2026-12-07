@@ -746,7 +746,7 @@ step_rex_paste_drops_reply() {
   sleep 2.5
   edit_rex '.drop_paste_reply = true'
   local res mid status copies
-  res=$(in_herdr t2 send --to wheelhouse/builder "Rex deliver once only" 2>&1) || { reset_agents; fail "couldn't queue message to Rex: $res"; return 1; }
+  res=$(in_herdr t2 send --to api/smith "Rex deliver once only" 2>&1) || { reset_agents; fail "couldn't queue message to Rex: $res"; return 1; }
   mid=$(sed -n 's/.*#\([0-9][0-9]*\).*/\1/p' <<<"$res" | head -1)
   [ -n "$mid" ] || { reset_agents; fail "couldn't parse message id from: $res"; return 1; }
   for _ in $(seq 30); do
