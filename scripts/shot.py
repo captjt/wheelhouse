@@ -326,10 +326,13 @@ def world_manifest(base: str, out_dir: Path, only: str | None = None) -> list[di
   document.querySelector(".docket-main")?.scrollTo(0, 0);
   await new Promise(r => setTimeout(r, 250));
 }})()"""
+    # Wait for the record's rows, not a fixed time: a busy run once caught its spinner.
     record_js = f"""(async () => {{
   {switch_docket}
   document.querySelector(".verify-chip")?.click();
-  await new Promise(r => setTimeout(r, 900));
+  for (let i = 0; i < 150 && !document.querySelector(".rec-row"); i++) await new Promise(r => setTimeout(r, 100));
+  if (!document.querySelector(".rec-row")) throw new Error("the record didn't load in 15 s");
+  await new Promise(r => setTimeout(r, 400));
 }})()"""
     runtimes_js = 'document.getElementById("set-runtimes")?.scrollIntoView(); new Promise(r => setTimeout(r, 400))'
     map_js = "[...document.querySelectorAll('[aria-label=View] button')].find(b => b.textContent === 'Map')?.click(); new Promise(r => setTimeout(r, 2500))"
@@ -464,6 +467,8 @@ def world_manifest(base: str, out_dir: Path, only: str | None = None) -> list[di
             {"url": f"{base}/#/settings", "out": str(out_dir / f"phone-settings-{look}.png"), "scheme": look, "size": "phone"},
             {"url": f"{base}/#/settings/runtimes", "out": str(out_dir / f"runtimes-{look}.png"), "scheme": look, "size": "desktop", "script": runtimes_js},
             {"url": f"{base}/#/agents", "out": str(out_dir / f"agents-{look}.png"), "scheme": look, "size": "desktop"},
+            {"url": f"{base}/#/traffic", "out": str(out_dir / f"traffic-{look}.png"), "scheme": look, "size": "desktop", "shot_wait": 5000},
+            {"url": f"{base}/#/traffic", "out": str(out_dir / f"phone-traffic-{look}.png"), "scheme": look, "size": "phone", "shot_wait": 5000},
             {"url": f"{base}/#/d/{l_id}", "out": str(out_dir / f"docket-herdr-{look}.png"), "scheme": look, "size": "desktop", "script": intent_js},
             {"url": f"{base}/#/d/{w_id}", "out": str(out_dir / f"phone-chat-{look}.png"), "scheme": look, "size": "phone"},
             {"url": f"{base}/#/inbox", "out": str(out_dir / f"phone-inbox-{look}.png"), "scheme": look, "size": "phone"},

@@ -440,6 +440,21 @@ L=$(api "$base/api/state" | jq -r '.agents[] | select(.block == "herdr:t1") | .d
 api -X POST "$base/api/messages" -d "$(jq -n '{to: "acme-api/webhooks", block: "herdr:t1", body: "Does the pricing API retry on a 5xx now? The hero reads it on every deploy."}')" >/dev/null
 sleep 2
 
+# Traffic: agents coordinating, for the Traffic view. Pricing and search
+# are between turns, so what's sent them goes in; webhooks and the a11y
+# agent are working, and checkout waits on a permission, so theirs wait.
+say() { api -X POST "$base/api/messages" -d "$(jq -n --arg to "$1" --arg b "$2" --arg body "$3" '{to: $to, block: $b, body: $body}')" | jq -r .id; }
+answer() { api -X POST "$base/api/messages/$1/reply" -d "$(jq -n --arg b "$2" --arg body "$3" '{block: $b, body: $body}')" >/dev/null; }
+s1=$(say storefront/pricing block:webhooks "The price webhook's payload is integer cents now. Does the storefront parse it with Cents.parse, or still parseFloat?")
+sleep 3
+answer "$s1" block:pricing "Cents.parse everywhere since this morning; parseFloat is gone from the storefront."
+s2=$(say storefront/pricing block:search "Reindex finished: 18,204 products. Prices in the index are cents; the facets round to dollars for display only.")
+sleep 3
+answer "$s2" block:pricing "Thanks. The landing hero reads the same index, so I'll tell the landing agent."
+say acme-api/checkout herdr:t2 "The checkout's focus order skips the coupon field on Safari. Is that markup yours, or the payment iframe's?" >/dev/null
+say acme-api/webhooks block:pricing "Prices are cents in the index too now; the landing hero can read them without converting." >/dev/null
+sleep 2
+
 # Images for the landing agent (Herdr's): the hero as it should look, marked
 # up with a box and numbered pins, sent with an instruction; then its
 # screenshot of what it built, attached against that. Rendered from
@@ -500,7 +515,7 @@ if swift --version 2>/dev/null | grep -qE "Swift version (6\.[2-9]|[7-9])"; then
   [ -n "$review" ] || { echo "no Review docket for storefront#212 in the made-up world" >&2; exit 1; }
   WH_APP_HUB="$base" WH_SNAP_HERDR="$L" WH_SNAP_MEMORY="$short" WH_SNAP_GIVEN="$W" \
     WH_SNAP_REVIEW="$review" "$root/mac/.build/release/Wheelhouse" --snapshot "$images" \
-    --only "${MAC_SHOTS:-docket,inbox,chat,reviews,board,display,saved-views,record,quick,shortcuts,window,menubar,verify,settings-orders,settings-agents,settings-guides,settings-setup,agents,docket-herdr,images,memory,memory-map,docket-memory}" | sed "s|$root/||"
+    --only "${MAC_SHOTS:-docket,inbox,chat,reviews,board,display,saved-views,record,quick,shortcuts,window,menubar,verify,settings-orders,settings-agents,settings-guides,settings-setup,agents,docket-herdr,images,memory,memory-map,docket-memory,traffic}" | sed "s|$root/||"
 else
   echo "skipped Wheelhouse.app's shots: they need Xcode 26 (Swift 6.2)"
 fi
