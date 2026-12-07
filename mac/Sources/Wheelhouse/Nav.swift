@@ -4,7 +4,7 @@ import SwiftUI
 
 /// The sidebar's places.
 enum Place: Hashable {
-    case inbox, reviews, builds, active, all, done, agents, recap, memory, team
+    case inbox, reviews, builds, active, all, done, agents, team, memory, recap
     case session(String)
 
     var title: String {
@@ -16,9 +16,9 @@ enum Place: Hashable {
         case .all: "All dockets"
         case .done: "Done"
         case .agents: "Agents"
-        case .recap: "Recap"
-        case .memory: "Memory"
         case .team: "Team"
+        case .memory: "Memory"
+        case .recap: "Recap"
         case let .session(s): s
         }
     }
@@ -32,15 +32,22 @@ enum Place: Hashable {
         case .all: "square.stack"
         case .done: "checkmark.circle"
         case .agents: "terminal"
-        case .recap: "chart.bar.xaxis"
-        case .memory: "book.closed"
         case .team: "person.2"
+        case .memory: "book.closed"
+        case .recap: "chart.bar.xaxis"
         case .session: "rectangle.split.3x1"
         }
     }
 
     /// Its key in the Go menu (⌘1…⌘9) and after G (as in the web app).
-    static let order: [(Place, String)] = [(.inbox, "i"), (.reviews, "r"), (.builds, "b"), (.active, "a"), (.all, "d"), (.done, "x"), (.agents, "n"), (.recap, "p"), (.memory, "m")]
+    /// Unified sidebar order: Memory before Recap (Team sits between Agents and Memory when in a workspace).
+    static let order: [(Place, String)] = [(.inbox, "i"), (.reviews, "r"), (.builds, "b"), (.active, "a"), (.all, "d"), (.done, "x"), (.agents, "n"), (.memory, "m"), (.recap, "p")]
+
+    /// Resolve a `G` then `<key>` shortcut to a place (including `.team` when in a workspace).
+    static func forGoKey(_ key: String, hasTeam: Bool = false) -> Place? {
+        if key == "t" { return hasTeam ? .team : nil }
+        return order.first(where: { $0.1 == key })?.0
+    }
 
     /// Which dockets a list shows.
     func shows(_ d: Docket) -> Bool {
@@ -226,9 +233,127 @@ struct WindowReader: NSViewRepresentable {
 
 /// When G was last pressed: the key after it goes somewhere (G then D is All
 /// dockets). A focused list sees keys before the window does, so its own
-/// keys check this, or G D in the Inbox would deny the prompt under the cursor.
+/// keys check this before acting on a single-letter shortcut.
 @MainActor
 enum Chord {
     static var gAt = Date.distantPast
     static var afterG: Bool { Date.now.timeIntervalSince(gAt) < 0.9 }
+}
+
+/// Single shared keymap table matching `web/src/keymap.ts` (F1.2, F3.4).
+/// No key means opposite things in two places: in Inbox, `x` denies with 5s undo
+/// and `d` NEVER denies. In Docket, `r` replies and `⇧R` renames.
+enum Keymap {
+    enum Scope: String, CaseIterable {
+        case global = "Global"
+        case inbox = "Inbox"
+        case docket = "Docket"
+    }
+
+    struct Entry: Equatable {
+        let scope: Scope
+        let key: String
+        let binding: String?
+        let action: String
+        let guardNote: String?
+        let undoSeconds: Int?
+
+        var description: String {
+            if let guardNote { return "\(action) (\(guardNote))" }
+            return action
+        }
+    }
+
+    /// High-consequence actions wait this long with Undo before firing.
+    static let undoSeconds = 5
+
+    /// UserDefaults key for client-side Inbox snoozes (`wh.snooze`).
+    static let snoozeDefaultsKey = "wh.snooze"
+
+    /// Canonical go-to keys (`g` then key), matching `GO_MAP` in `web/src/keymap.ts`.
+    static let goMap: [String: Place] = [
+        "i": .inbox,
+        "r": .reviews,
+        "b": .builds,
+        "a": .active,
+        "d": .all,
+        "x": .done,
+        "n": .agents,
+        "t": .team,
+        "m": .memory,
+        "p": .recap,
+    ]
+
+    static let entries: [Entry] = [
+        // Global
+        Entry(scope: .global, key: "⌘K / /", binding: "/", action: "Command palette / search", guardNote: nil, undoSeconds: nil),
+        Entry(scope: .global, key: "⌘,", binding: ",", action: "Settings", guardNote: nil, undoSeconds: nil),
+        Entry(scope: .global, key: "c", binding: "c", action: "New docket", guardNote: nil, undoSeconds: nil),
+        Entry(scope: .global, key: "g then i r b a d x n t m p s", binding: "g", action: "Go to view (Inbox, Reviews, Builds, Active, All, Done, Agents, Team, Memory, Recap, Settings)", guardNote: nil, undoSeconds: nil),
+        // Inbox
+        Entry(scope: .inbox, key: "J / ↓", binding: "j", action: "Next row", guardNote: nil, undoSeconds: nil),
+        Entry(scope: .inbox, key: "K / ↑", binding: "k", action: "Previous row", guardNote: nil, undoSeconds: nil),
+        Entry(scope: .inbox, key: "↩", binding: "Enter", action: "Open selected docket", guardNote: nil, undoSeconds: nil),
+        Entry(scope: .inbox, key: "O", binding: "o", action: "Open in Herdr / Rex", guardNote: "disabled if stale", undoSeconds: nil),
+        Entry(scope: .inbox, key: "A", binding: "a", action: "Approve selected prompt", guardNote: "disabled if stale", undoSeconds: nil),
+        Entry(scope: .inbox, key: "X", binding: "x", action: "Deny selected prompt", guardNote: "5-second undo", undoSeconds: undoSeconds),
+        Entry(scope: .inbox, key: "R", binding: "r", action: "Reply to selected item", guardNote: nil, undoSeconds: nil),
+        Entry(scope: .inbox, key: "P", binding: "p", action: "Post checked review", guardNote: "5-second undo", undoSeconds: undoSeconds),
+        Entry(scope: .inbox, key: "S", binding: "s", action: "Snooze selected item (30m)", guardNote: "Undo toast", undoSeconds: nil),
+        Entry(scope: .inbox, key: "E", binding: "e", action: "Mark selected docket Done (or File message)", guardNote: "5-second undo", undoSeconds: undoSeconds),
+        Entry(scope: .inbox, key: "1–6", binding: "1-6", action: "Pick message option or prompt picker choice", guardNote: "Revise opens reply; Discard uses 5s undo", undoSeconds: nil),
+        // Docket
+        Entry(scope: .docket, key: "J / K", binding: "j/k", action: "Next / previous docket in list", guardNote: nil, undoSeconds: nil),
+        Entry(scope: .docket, key: "Esc", binding: "Escape", action: "Back to list", guardNote: nil, undoSeconds: nil),
+        Entry(scope: .docket, key: "O", binding: "o", action: "Open in Herdr / Rex", guardNote: "disabled if stale", undoSeconds: nil),
+        Entry(scope: .docket, key: "R", binding: "r", action: "Focus reply / composer", guardNote: nil, undoSeconds: nil),
+        Entry(scope: .docket, key: "⇧R", binding: "R", action: "Rename docket", guardNote: nil, undoSeconds: nil),
+        Entry(scope: .docket, key: "S", binding: "s", action: "Change status menu", guardNote: nil, undoSeconds: nil),
+        Entry(scope: .docket, key: "D", binding: "d", action: "Open Changes (diff)", guardNote: nil, undoSeconds: nil),
+        Entry(scope: .docket, key: "E", binding: "e", action: "Mark docket Done", guardNote: "5-second undo", undoSeconds: undoSeconds),
+        Entry(scope: .docket, key: "I", binding: "i", action: "Toggle inspector visibility", guardNote: nil, undoSeconds: nil),
+    ]
+
+    static func entries(in scope: Scope) -> [Entry] {
+        entries.filter { $0.scope == scope }
+    }
+
+    /// Read active (non-expired) snoozed Inbox item keys from `UserDefaults` (`wh.snooze`).
+    /// Accepts `[String: Double]` (epoch seconds or ms), JSON `Data`, or JSON `String`.
+    static func activeSnoozedKeys(defaults: UserDefaults = .standard, now: Date = .now) -> Set<String> {
+        guard let raw = defaults.object(forKey: snoozeDefaultsKey) else { return [] }
+        let nowSec = now.timeIntervalSince1970
+        let dict: [String: Double]
+        if let d = raw as? [String: Double] {
+            dict = d
+        } else if let d = raw as? [String: NSNumber] {
+            dict = d.mapValues(\.doubleValue)
+        } else if let data = raw as? Data, let d = try? JSONDecoder().decode([String: Double].self, from: data) {
+            dict = d
+        } else if let str = raw as? String, let data = str.data(using: .utf8), let d = try? JSONDecoder().decode([String: Double].self, from: data) {
+            dict = d
+        } else {
+            return []
+        }
+        var active = Set<String>()
+        for (k, v) in dict where v.isFinite {
+            let expirySec = v > 1_000_000_000_000 ? v / 1000.0 : v
+            if expirySec > nowSec { active.insert(k) }
+        }
+        return active
+    }
+
+    /// Visible (non-snoozed) Inbox items for the single canonical "needs you" count.
+    static func visibleInbox(_ inbox: [InboxItem], snoozed: Set<String> = activeSnoozedKeys()) -> [InboxItem] {
+        guard !snoozed.isEmpty else { return inbox }
+        return inbox.filter { !snoozed.contains($0.id) }
+    }
+
+    static func needsYouCount(_ inbox: [InboxItem], snoozed: Set<String> = activeSnoozedKeys()) -> Int {
+        visibleInbox(inbox, snoozed: snoozed).count
+    }
+
+    static func hasUrgent(_ inbox: [InboxItem], snoozed: Set<String> = activeSnoozedKeys()) -> Bool {
+        visibleInbox(inbox, snoozed: snoozed).contains { $0.kind != .done }
+    }
 }

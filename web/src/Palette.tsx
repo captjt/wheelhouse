@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { agentLabel, appName, get, liveAgents, quick, paneRuntime, post, spawnRuntime, startAppFor, startApps, type Docket, type StartApp } from "./api";
 import { LinearPicker } from "./Linear";
-import { IconActive, IconAgents, IconCall, IconDone, IconEye, IconIssue, IconInbox, IconLayers, IconMemory, IconMonitor, IconMoon, IconPause, IconPlay, IconPlus, IconSettings, IconShield, IconSun, IconTerminal, StatusIcon } from "./icons";
+import { IconActive, IconAgents, IconBuild, IconCall, IconChart, IconDone, IconEye, IconIssue, IconInbox, IconLayers, IconMemory, IconMonitor, IconMoon, IconPause, IconPlay, IconPlus, IconPR, IconSettings, IconShield, IconSun, IconTeam, IconTerminal, StatusIcon } from "./icons";
 import { AttentionIcon } from "./Verify";
 import { attentionShown } from "./evidence";
 import { go, setTheme, useHub } from "./live";
@@ -60,7 +60,16 @@ export function Palette({
     for (const it of asks) {
       const d = it.d;
       const l = it.live ?? d.live;
-      if (it.kind === "blocked" && l && quick(l) && !l.stale) {
+      if (it.kind === "blocked" && l?.pickable && !l.stale) {
+        const who = it.who ? ` (${it.who})` : "";
+        out.push({
+          id: `pk-${it.key}`,
+          group: "Needs you",
+          label: `Answer ${d.id}${who}: ${l.msg ?? "question"}`,
+          keywords: `answer question picker choice ${d.title} ${it.who ?? ""}`,
+          run: () => go(`/d/${d.id}`),
+        });
+      } else if (it.kind === "blocked" && l && quick(l) && !l.stale) {
         const who = it.who ? ` (${it.who})` : "";
         out.push({ id: `ap-${it.key}`, group: "Needs you", label: `Approve ${d.id}${who}: ${l.msg ?? "the prompt"}`, keywords: `approve permission yes ${d.title}`, run: () => hub.answer(d, true, l) });
         out.push({ id: `dn-${it.key}`, group: "Needs you", label: `Deny ${d.id}${who}: ${l.msg ?? "the prompt"}`, keywords: `deny permission no ${d.title}`, run: () => hub.answer(d, false, l) });
@@ -96,12 +105,18 @@ export function Palette({
       { id: "new-call", group: "Create", label: "Add a call's transcript", icon: <IconCall size={15} />, keywords: "call meeting transcript listen listener zoom meet granola", run: () => onNewCall() },
       { id: "new-linear", group: "Create", label: "New docket from a Linear issue", icon: <IconIssue size={15} />, keywords: "linear issue import", run: () => onNewLinear() },
       { id: "inbox", group: "Go to", label: "Inbox", icon: <IconInbox size={15} />, hint: <><Kbd>G</Kbd><Kbd>I</Kbd></>, run: () => go("/inbox") },
-      { id: "active", group: "Go to", label: "Active dockets", icon: <IconActive size={15} />, hint: <><Kbd>G</Kbd><Kbd>A</Kbd></>, run: () => go("/view/active") },
+      { id: "reviews", group: "Go to", label: "Reviews", icon: <IconPR size={15} />, hint: <><Kbd>G</Kbd><Kbd>R</Kbd></>, keywords: "pr pull request github review", run: () => go("/reviews") },
+      { id: "builds", group: "Go to", label: "Builds", icon: <IconBuild size={15} />, hint: <><Kbd>G</Kbd><Kbd>B</Kbd></>, keywords: "build task plan pr", run: () => go("/builds") },
+      { id: "active", group: "Go to", label: "Active", icon: <IconActive size={15} />, hint: <><Kbd>G</Kbd><Kbd>A</Kbd></>, keywords: "active dockets open", run: () => go("/view/active") },
       { id: "all", group: "Go to", label: "All dockets", icon: <IconLayers size={15} />, hint: <><Kbd>G</Kbd><Kbd>D</Kbd></>, run: () => go("/view/all") },
-      { id: "done", group: "Go to", label: "Done", icon: <IconDone size={15} />, run: () => go("/view/done") },
+      { id: "done", group: "Go to", label: "Done", icon: <IconDone size={15} />, hint: <><Kbd>G</Kbd><Kbd>X</Kbd></>, run: () => go("/view/done") },
       { id: "agents", group: "Go to", label: "Agents", icon: <IconAgents size={15} />, hint: <><Kbd>G</Kbd><Kbd>N</Kbd></>, run: () => go("/agents") },
+      ...(hub.state?.team?.workspace
+        ? [{ id: "team", group: "Go to", label: hub.state.team.workspace.name, icon: <IconTeam size={15} />, hint: <><Kbd>G</Kbd><Kbd>T</Kbd></>, keywords: "team workspace shared", run: () => go("/team") }]
+        : []),
       { id: "memory", group: "Go to", label: "Memory", icon: <IconMemory size={15} />, hint: <><Kbd>G</Kbd><Kbd>M</Kbd></>, keywords: "remember recall notes knowledge map", run: () => go("/memory") },
-      { id: "settings", group: "Go to", label: "Settings", icon: <IconSettings size={15} />, hint: <Kbd>⌘,</Kbd>, keywords: "preferences config options", run: () => go("/settings") },
+      { id: "recap", group: "Go to", label: "Recap", icon: <IconChart size={15} />, hint: <><Kbd>G</Kbd><Kbd>P</Kbd></>, keywords: "recap summary activity cost stats", run: () => go("/recap") },
+      { id: "settings", group: "Go to", label: "Settings", icon: <IconSettings size={15} />, hint: <><Kbd>G</Kbd><Kbd>S</Kbd></>, keywords: "preferences config options", run: () => go("/settings") },
       { id: "set-orders", group: "Settings", label: "Standing orders", icon: <IconSettings size={15} />, keywords: "settings pause resume post auto", run: () => go("/settings/orders") },
       { id: "set-gates", group: "Settings", label: "Gates: where a Build asks you", icon: <IconSettings size={15} />, keywords: "settings ask auto plan open push", run: () => go("/settings/gates") },
       { id: "set-runtimes", group: "Settings", label: "Runtimes: Herdr, Rex", icon: <IconSettings size={15} />, keywords: "settings runtime herdr rex terminal", run: () => go("/settings/runtimes") },

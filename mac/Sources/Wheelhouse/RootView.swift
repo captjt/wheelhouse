@@ -53,7 +53,11 @@ struct RootView: View {
             guard press.modifiers.isEmpty, !nav.palette, nav.creating == nil, !typing() else { return .ignored }
             if pendingG {
                 pendingG = false
-                if let s = Place.order.first(where: { $0.1 == press.characters })?.0 {
+                if press.characters == "s" {
+                    Windows.openSettings?()
+                    return .handled
+                }
+                if let s = Place.forGoKey(press.characters, hasTeam: store.state?.team?.inOne == true) {
                     nav.go(s)
                     return .handled
                 }
@@ -96,6 +100,8 @@ struct RootView: View {
             // `wheelhouse://memory/<id>`: a [[link]] in a memory's text.
             nav.select(id, in: .memory)
             nav.go(.memory)
+        } else if parts.first == "team", store.state?.team?.inOne == true {
+            nav.go(.team)
         } else if let s = Place.order.first(where: { "\($0.0)" == parts.first })?.0 {
             nav.go(s)
         }
@@ -111,6 +117,7 @@ struct IdBox: Identifiable {
 struct Sidebar: View {
     @Environment(Store.self) private var store
     @Environment(Nav.self) private var nav
+    @State private var snoozeTick = 0
 
     private var sessions: [(String, Int)] {
         var m: [String: Int] = [:]
@@ -120,14 +127,18 @@ struct Sidebar: View {
 
     var body: some View {
         @Bindable var nav = nav
+        let _ = snoozeTick
         let s = store.state
+        let snoozed = Keymap.activeSnoozedKeys()
+        let inboxCount = Keymap.needsYouCount(store.inbox, snoozed: snoozed)
+        let inboxAlert = Keymap.hasUrgent(store.inbox, snoozed: snoozed)
         let reviewAlerts = s?.prs.filter { $0.attention != nil }.count ?? 0
         let reviewCount = s?.prs.filter { $0.state == "queued" || $0.state == "reviewing" }.count ?? 0
         let buildAlerts = s?.tasks.filter { $0.attention != nil }.count ?? 0
         let buildCount = s?.tasks.filter { $0.state == "queued" || $0.state == "active" }.count ?? 0
         List(selection: Binding<Place?>(get: { nav.section }, set: { if let v = $0 { nav.section = v } })) {
             Section {
-                row(.inbox, count: store.inbox.count, alert: store.urgent > 0)
+                row(.inbox, count: inboxCount, alert: inboxAlert)
                 row(.reviews, count: reviewAlerts > 0 ? reviewAlerts : reviewCount, alert: reviewAlerts > 0)
                 row(.builds, count: buildAlerts > 0 ? buildAlerts : buildCount, alert: buildAlerts > 0)
                 row(.active, count: store.dockets.filter(\.isOpen).count)
@@ -139,8 +150,8 @@ struct Sidebar: View {
                         .badge(t.dockets.isEmpty ? nil : Text("\(t.dockets.count)").foregroundStyle(t.alert ? K.blocked : .secondary).fontWeight(t.alert ? .semibold : .regular))
                         .tag(Place.team)
                 }
-                row(.recap)
                 row(.memory)
+                row(.recap)
             }
             if !sessions.isEmpty {
                 Section("Sessions") {
@@ -153,6 +164,9 @@ struct Sidebar: View {
             }
         }
         .listStyle(.sidebar)
+        .onReceive(NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)) { _ in
+            snoozeTick += 1
+        }
         .safeAreaInset(edge: .bottom, spacing: 0) { SidebarFoot() }
         .toolbar {
             ToolbarItem {
@@ -366,14 +380,31 @@ struct ToastStack: View {
 struct ShortcutsSheet: View {
     @Environment(\.dismiss) private var dismiss
 
-    private let groups: [(String, [(String, String)])] = [
-        ("Anywhere", [(Flavor.chord, "\(Flavor.name) over any app: approve, answer, find a docket, start one")]),
-        ("Go", [("⌘K  or  /", "Search dockets and commands"), ("⌘1 … ⌘9", "Inbox, Reviews, Builds, Active, All, Done, Agents, Recap, Memory"), ("G, then I R B A D X N P M", "The same, as in the web app"), ("⌘R", "Refresh"), ("⌘,", "Settings: standing orders, agents, repos, guides")]),
-        ("Create", [("⌘N  or  C", "New docket"), ("⇧⌘N", "Start an agent on a new docket")]),
-        ("A list", [("J K  or  ↑ ↓", "Move"), ("↩  or  double-click", "Open the docket in its own window"), ("O", "Show the agent's pane in Rex or Herdr"), ("S, then 1–4", "Change status"), ("E", "In the Inbox: done"), ("Swipe", "Done, Drop, Status; Approve, Deny, File in the Inbox")]),
-        ("A docket", [("⇧⌘O", "Open the pane in Rex or Herdr"), ("⇧⌘P", "Peek at the pane"), ("⇧⌘R", "Read the record"), ("⌥⌘1 … ⌥⌘4", "To do, In progress, Done, Dropped"), ("⇧⌘U", "Run its checks"), ("⇧⌘H", "Hold, or resume"), ("⇧⌘A", "Start an agent on it"), ("Double-click the title", "Rename"), ("Drop a file", "Keep it with the docket, pinned by its hash")]),
-        ("Writing", [("⌘↩", "Send, save, or note"), ("↩  /  ⇧↩", "In Chat: send / a new line"), ("Esc", "Cancel"), ("⌘B  ⌘I", "Bold, italic (Markdown)")]),
-    ]
+    private var groups: [(String, [(String, String)])] {
+        [
+            ("Anywhere", [(Flavor.chord, "\(Flavor.name) over any app: approve, answer, find a docket, start one")]),
+            ("Go", [
+                ("⌘K  or  /", "Search dockets and commands"),
+                ("⌘1 … ⌘9", "Inbox, Reviews, Builds, Active, All, Done, Agents, Memory, Recap"),
+                ("G, then I R B A D X N T M P S", "Go to any view (Team when in workspace, Settings)"),
+                ("⌘R", "Refresh"),
+                ("⌘,", "Settings: standing orders, agents, repos, guides"),
+            ]),
+            ("Create", [("⌘N  or  C", "New docket"), ("⇧⌘N", "Start an agent on a new docket")]),
+            ("Inbox", Keymap.entries(in: .inbox).map { ($0.key, $0.description) }),
+            ("A docket", Keymap.entries(in: .docket).map { ($0.key, $0.description) } + [
+                ("⇧⌘O", "Open the pane in Rex or Herdr"),
+                ("⇧⌘P", "Peek at the pane"),
+                ("⇧⌘R", "Read the record"),
+                ("⌥⌘1 … ⌥⌘4", "To do, In progress, Done, Dropped"),
+                ("⇧⌘U", "Run its checks"),
+                ("⇧⌘H", "Hold, or resume"),
+                ("⇧⌘A", "Start an agent on it"),
+                ("Drop a file", "Keep it with the docket, pinned by its hash"),
+            ]),
+            ("Writing", [("⌘↩", "Send, save, or note"), ("↩  /  ⇧↩", "In Chat: send / a new line"), ("Esc", "Cancel"), ("⌘B  ⌘I", "Bold, italic (Markdown)")]),
+        ]
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {

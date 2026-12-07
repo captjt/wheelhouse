@@ -3,7 +3,8 @@ import { StrictMode, Suspense, lazy, useCallback, useEffect, useMemo, useRef, us
 import { createRoot } from "react-dom/client";
 import { connLine, lostRuntimes, orderRuntimes, type Docket, type Flavor } from "./api";
 import { DocketScreen } from "./Docket";
-import { InboxView, inboxItems } from "./Inbox";
+import { InboxView } from "./Inbox";
+import { DEFAULT_ROUTE, GO_MAP, SNOOZE_STORAGE_KEY, hasUrgent, isNavActive, needsYouCount } from "./keymap";
 import { keepOnScreen } from "./viewport";
 import { IconActive, IconAgents, IconBuild, IconDone, IconHook, IconInbox, IconIssue, IconLayers, IconMemory, IconMenu, IconMonitor, IconMoon, IconChart, IconPlus, IconPR, IconSearch, IconSettings, IconSun, IconTeam, Logo, SessionIcon } from "./icons";
 import { TeamView } from "./Team";
@@ -102,7 +103,7 @@ function ThemeSwitch() {
 
 /** The list (or other) view a route shows; a docket's is in `DocketScreen`. */
 function RouteView({ route }: { route: string[] }) {
-  const page = route[0] || "view";
+  const page = route[0] || "inbox";
   if (page === "inbox") return <InboxView />;
   if (page === "agents") return <AgentsView />;
   if (page === "reviews") return <ReviewsView />;
@@ -156,26 +157,26 @@ function FlavorBadge({ flavor }: { flavor: Flavor }) {
 function App() {
   const hub = useHub();
   // Ages ("4m") move on: the app renders again on the clock (what skips renders reads it itself).
-  useClock();
+  const clock = useClock();
   const route = useRoute();
   const [palette, setPalette] = useState(false);
   const [creating, setCreating] = useState<false | "blank" | "linear" | "agent" | "call">(false);
   const [drawer, setDrawer] = useState(false);
   const [more, setMore] = useState(false);
+  const [snoozeTick, setSnoozeTick] = useState(0);
   const phone = usePhone();
-  const page = route[0] || "view";
+  const page = route[0] || "inbox";
 
-  const inboxCount = useMemo(() => inboxItems(hub.state?.dockets ?? [], hub.state?.messages ?? [], hub.state?.review?.prs ?? []).length, [hub.state]);
+  const needsCount = useMemo(() => needsYouCount(hub.state), [hub.state, snoozeTick, clock]);
+  const urgentAlert = useMemo(() => hasUrgent(hub.state), [hub.state, snoozeTick, clock]);
   const reviewAlerts = (hub.state?.review?.prs ?? []).filter((p) => p.attention).length;
   const buildAlerts = (hub.state?.build?.tasks ?? []).filter((t) => t.attention).length;
   const buildCount = (hub.state?.build?.tasks ?? []).filter((t) => t.state === "queued" || t.state === "active").length;
-  const urgent = useMemo(
-    () => (hub.state?.dockets ?? []).filter((d) => d.live?.state === "blocked" || d.live?.state === "error").length + (hub.state?.messages.length ?? 0) + reviewAlerts + buildAlerts,
-    [hub.state, reviewAlerts, buildAlerts],
-  );
   const reviewCount = (hub.state?.review?.prs ?? []).filter((p) => p.state === "queued" || p.state === "reviewing").length;
   const flavor = hub.state?.flavor ?? null;
   const name = flavor ? `Wheelhouse ${flavor.name === "dev" ? "Dev" : flavor.name}` : "Wheelhouse";
+  const hasTeamRef = useRef(false);
+  hasTeamRef.current = !!hub.state?.team?.workspace;
   // A second hub's web app wears its flavor: the brand in blue, a DEV badge, its name.
   useEffect(() => {
     const root = document.documentElement;
@@ -185,23 +186,38 @@ function App() {
     if (icon) icon.href = favicon(flavor ? "%232f7dff" : "%23f6821f");
   }, [flavor?.name]);
   useEffect(() => {
-    document.title = urgent > 0 ? `(${urgent}) ${name}` : name;
-    // The installed app's Dock or Home Screen badge: what needs you.
+    document.title = needsCount > 0 ? `(${needsCount}) ${name}` : name;
+    // The installed app's Dock or Home Screen badge: exact same "needs you" count.
     const nav = navigator as Navigator & { setAppBadge?: (n?: number) => Promise<void>; clearAppBadge?: () => Promise<void> };
-    if (urgent > 0) nav.setAppBadge?.(urgent).catch(() => {});
+    if (needsCount > 0) nav.setAppBadge?.(needsCount).catch(() => {});
     else nav.clearAppBadge?.().catch(() => {});
-  }, [urgent]);
+  }, [needsCount, name]);
+  useEffect(() => {
+    const onOpen = () => setPalette(true);
+    const onSnooze = () => setSnoozeTick((n) => n + 1);
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === SNOOZE_STORAGE_KEY || e.key === null) onSnooze();
+    };
+    window.addEventListener("wh:open-palette", onOpen);
+    window.addEventListener("wh:snooze-changed", onSnooze);
+    window.addEventListener("storage", onStorage);
+    return () => {
+      window.removeEventListener("wh:open-palette", onOpen);
+      window.removeEventListener("wh:snooze-changed", onSnooze);
+      window.removeEventListener("storage", onStorage);
+    };
+  }, []);
   useEffect(() => (setDrawer(false), setMore(false)), [route.join("/")]);
   // Where a docket goes back to: the view it was opened from, whichever.
   useEffect(() => {
     if (page === "d") return;
-    const path = `/${route.map(encodeURIComponent).join("/")}` || "/view/active";
+    const path = route.length ? `/${route.map(encodeURIComponent).join("/")}` : DEFAULT_ROUTE;
     const titles: Record<string, string> = { share: "Share", inbox: "Inbox", reviews: "Reviews", builds: "Builds", recap: "Recap", memory: "Memory", agents: "Agents", team: "Team", settings: "Settings" };
     const views: Record<string, string> = { active: "Active", all: "All dockets", done: "Done" };
     const title = page === "session" ? route[1] : page === "view" ? views[route[1] || "active"] : titles[page];
     if (!title) return;
     if (lastList.path !== path) lastList.ids = [];
-    lastList.path = path === "/" ? "/view/active" : path;
+    lastList.path = path === "/" ? DEFAULT_ROUTE : path;
     lastList.title = title;
   }, [route.join("/")]);
 
@@ -224,8 +240,8 @@ function App() {
       if (pending.current) {
         window.clearTimeout(pending.current);
         pending.current = null;
-        const dest = { i: "/inbox", a: "/view/active", d: "/view/all", n: "/agents", x: "/view/done", r: "/reviews", p: "/recap", m: "/memory", b: "/builds", s: "/settings" }[e.key];
-        if (dest) {
+        const dest = GO_MAP[e.key];
+        if (dest && (dest !== "/team" || hasTeamRef.current)) {
           e.preventDefault();
           go(dest);
         }
@@ -258,7 +274,7 @@ function App() {
 
   const here = route.join("/");
   const item = (path: string, label: string, icon: React.ReactNode, count?: number, alert?: boolean) => (
-    <a className={`nav-item${here === path.slice(1) || (path === "/view/active" && here === "") || (path === "/settings" && here.startsWith("settings/")) || (path === "/memory" && here.startsWith("memory/")) ? " on" : ""}`} href={`#${path}`}>
+    <a className={`nav-item${isNavActive(path, here) ? " on" : ""}`} href={`#${path}`}>
       {icon}
       <span>{label}</span>
       {!!count && <span className={`nav-count${alert ? " alert" : ""}`}>{count}</span>}
@@ -330,7 +346,7 @@ function App() {
         route={route}
         docket={docket}
         here={here}
-        tabItems={tabs({ inbox: inboxCount, urgent: urgent > 0, reviews: reviewAlerts || reviewCount, reviewAlerts: reviewAlerts > 0, builds: buildAlerts || buildCount, buildAlerts: buildAlerts > 0, active: counts.active })}
+        tabItems={tabs({ inbox: needsCount, urgent: urgentAlert, reviews: reviewAlerts || reviewCount, reviewAlerts: reviewAlerts > 0, builds: buildAlerts || buildCount, buildAlerts: buildAlerts > 0, active: counts.active })}
         more={more}
         setMore={setMore}
         sessions={sessions}
@@ -346,7 +362,7 @@ function App() {
     <div className={`app${drawer ? " nav-open" : ""}`}>
       <aside className="sidebar">
         <div className="side-top">
-          <a className="workspace" href="#/view/active">
+          <a className="workspace" href={`#${DEFAULT_ROUTE}`}>
             <span className="ws-logo">
               <Logo size={14} />
             </span>
@@ -362,7 +378,7 @@ function App() {
           </button>
         </div>
         <nav className="nav">
-          {item("/inbox", "Inbox", <IconInbox size={15} />, inboxCount, urgent > 0)}
+          {item("/inbox", "Inbox", <IconInbox size={15} />, needsCount, urgentAlert)}
           {item("/reviews", "Reviews", <IconPR size={15} />, reviewAlerts || reviewCount, reviewAlerts > 0)}
           {item("/builds", "Builds", <IconBuild size={15} />, buildAlerts || buildCount, buildAlerts > 0)}
           {item("/view/active", "Active", <IconActive size={15} />, counts.active)}
@@ -450,7 +466,7 @@ function PhoneApp({
   useScrolledViews(true);
   // The app stays on what's visible of the screen (viewport.ts).
   useEffect(() => keepOnScreen(), []);
-  const page = route[0] || "view";
+  const page = route[0] || "inbox";
   const workspace = useHub().state?.team?.workspace;
   usePullToRefresh(base, ptr, !docket, () => {
     window.dispatchEvent(new Event("wh:refresh"));
