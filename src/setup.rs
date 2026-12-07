@@ -85,17 +85,14 @@ fn home_is_isolated() -> bool {
     }
 }
 
-fn claude_dir_is_isolated() -> bool {
-    let Some(raw) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()) else {
-        return false;
-    };
-    let p = PathBuf::from(raw);
+fn effective_claude_dir_is_isolated() -> bool {
+    let effective = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| crate::paths::home().join(".claude"));
     match real_user_home() {
         Some(real) => {
             let real_claude = real.join(".claude");
-            !same_path(&p, &real_claude) && !p.starts_with(&real_claude)
+            !same_path(&effective, &real_claude) && !effective.starts_with(&real_claude)
         }
-        None => true,
+        None => false,
     }
 }
 
@@ -104,7 +101,7 @@ pub fn tailnet_disabled_reason() -> Option<&'static str> {
 }
 
 pub fn hooks_disabled_reason() -> Option<&'static str> {
-    if is_test_hub() && !home_is_isolated() && !claude_dir_is_isolated() { Some("This is a test hub; it doesn't change your Claude Code hooks") } else { None }
+    if is_test_hub() && !effective_claude_dir_is_isolated() { Some("This is a test hub; it doesn't change your Claude Code hooks") } else { None }
 }
 
 pub fn skill_disabled_reason() -> Option<&'static str> {
@@ -166,6 +163,9 @@ pub fn read_secret(service: &str) -> Option<String> {
         let s = std::fs::read_to_string(path).ok()?;
         let t = s.trim().to_string();
         return (!t.is_empty()).then_some(t);
+    }
+    if is_test_hub() {
+        return None;
     }
     let out = std::process::Command::new("security").args(["find-generic-password", "-s", service, "-w"]).output().ok()?;
     let k = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -503,7 +503,7 @@ async fn setup_hooks(State(shared): State<Shared>, Json(req): Json<ActionReq>) -
     if let Some(reason) = hooks_disabled_reason() {
         return Err(fail(StatusCode::CONFLICT, reason));
     }
-    let claude_only = is_test_hub() && !home_is_isolated() && claude_dir_is_isolated();
+    let claude_only = is_test_hub() && !home_is_isolated() && effective_claude_dir_is_isolated();
     let action = req.action;
     let status = tokio::task::spawn_blocking(move || match action.as_str() {
         "install" => {
@@ -910,5 +910,73 @@ mod tests {
             .unwrap();
         assert_eq!(r.status(), StatusCode::OK);
         assert!(shared.lock().store.push_subs().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_hub_never_reads_real_keychain_and_checks_effective_claude_config_dir() {
+        let _lock = ENV_LOCK.blocking_lock();
+        let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-setup-m3-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        let st = dir.0.join("state");
+        let scratch_home = dir.0.join("home");
+        let fake_bin = dir.0.join("bin");
+        let marker = dir.0.join("security-invoked");
+        std::fs::create_dir_all(&st).unwrap();
+        std::fs::create_dir_all(&scratch_home).unwrap();
+        std::fs::create_dir_all(&fake_bin).unwrap();
+
+        // Put a stub `security` binary first on PATH that records invocation and returns a fake secret.
+        let sec = fake_bin.join("security");
+        std::fs::write(&sec, format!("#!/bin/sh\necho invoked >> {:?}\necho leaked-keychain-secret\n", marker.display().to_string())).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&sec, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let orig_path = std::env::var("PATH").unwrap_or_default();
+        let test_path = format!("{}:{orig_path}", fake_bin.display());
+
+        let real_home = real_user_home().expect("real user home");
+        let real_claude = real_home.join(".claude").display().to_string();
+        let st_s = st.display().to_string();
+        let scratch_home_s = scratch_home.display().to_string();
+        let scratch_claude_s = scratch_home.join(".claude-alt").display().to_string();
+
+        // 1. Test hub without WH_TEST_KEYCHAIN_DIR must NEVER invoke `security` to read the real Keychain.
+        {
+            let _g = EnvGuard::set(&[
+                ("PATH", Some(&test_path)),
+                ("HOME", Some(&scratch_home_s)),
+                ("WH_STATE", Some(&st_s)),
+                ("WH_TEST_KEYCHAIN_DIR", None),
+                ("WH_LINEAR_KEY", None),
+                ("LINEAR_API_KEY", None),
+                ("CLAUDE_CONFIG_DIR", Some(&real_claude)),
+            ]);
+            assert!(is_test_hub());
+            assert_eq!(read_secret(LINEAR_SERVICE), None, "test hub must not read real Keychain");
+            assert_eq!(secret_status(LINEAR_SERVICE), (false, "none", None));
+            assert!(!marker.exists(), "security binary must never be spawned on a test hub without WH_TEST_KEYCHAIN_DIR");
+
+            // 2. Scratch HOME + inherited CLAUDE_CONFIG_DIR pointing at real ~/.claude must still be refused!
+            assert_eq!(
+                hooks_disabled_reason(),
+                Some("This is a test hub; it doesn't change your Claude Code hooks"),
+                "inherited CLAUDE_CONFIG_DIR at real ~/.claude must refuse hooks even with scratch HOME"
+            );
+        }
+
+        // 3. Real HOME + scratch CLAUDE_CONFIG_DIR IS isolated.
+        {
+            let real_home_s = real_home.display().to_string();
+            let _g = EnvGuard::set(&[("HOME", Some(&real_home_s)), ("WH_STATE", Some(&st_s)), ("CLAUDE_CONFIG_DIR", Some(&scratch_claude_s))]);
+            assert_eq!(hooks_disabled_reason(), None, "isolated CLAUDE_CONFIG_DIR should allow hooks on test hub");
+        }
+
+        // 4. Scratch HOME + unset CLAUDE_CONFIG_DIR IS isolated.
+        {
+            let _g = EnvGuard::set(&[("HOME", Some(&scratch_home_s)), ("WH_STATE", Some(&st_s)), ("CLAUDE_CONFIG_DIR", None)]);
+            assert_eq!(hooks_disabled_reason(), None, "scratch HOME with unset CLAUDE_CONFIG_DIR should allow hooks on test hub");
+        }
     }
 }
