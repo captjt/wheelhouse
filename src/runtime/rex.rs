@@ -205,11 +205,15 @@ impl Rex {
     /// exit after the request was sent is classified as `MaybeTyped` so
     /// delivery never pastes the text twice.
     pub async fn paste(&self, session: &str, block: &str, text: &str) -> Result<()> {
+        self.paste_with_timeout(session, block, text, std::time::Duration::from_secs(30)).await
+    }
+
+    async fn paste_with_timeout(&self, session: &str, block: &str, text: &str, wait: std::time::Duration) -> Result<()> {
         let text = super::plain(text);
         let params = serde_json::json!({ "block_id": block, "event": { "type": "paste", "payload": { "text": text } } });
         let args = ["api", "call", "-s", session, "block.event", "-"];
         let mut c = self.command(&args);
-        c.args(args).stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::piped());
+        c.args(args).stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::piped()).kill_on_drop(true);
         let mut child = c.spawn().with_context(|| format!("running {}", rex_bin().display()))?;
         {
             let mut si = child.stdin.take().expect("piped stdin");
@@ -217,10 +221,10 @@ impl Rex {
         }
         // Request has been sent to Rex: from here on, timeouts or bad replies
         // may mean Rex already pasted the text, so classify as `MaybeTyped`.
-        let out = match tokio::time::timeout(std::time::Duration::from_secs(30), child.wait_with_output()).await {
+        let out = match tokio::time::timeout(wait, child.wait_with_output()).await {
             Ok(Ok(out)) => out,
             Ok(Err(e)) => return Err(super::MaybeTyped(format!("rex paste wait failed: {e}")).into()),
-            Err(_) => return Err(super::MaybeTyped("rex api call took over 30s".into()).into()),
+            Err(_) => return Err(super::MaybeTyped(format!("rex api call took over {}s", wait.as_secs())).into()),
         };
         if !out.status.success() {
             let err = super::redact_secrets(String::from_utf8_lossy(&out.stderr).trim());
@@ -1011,9 +1015,47 @@ mod tests {
             }
         }
         let err = res.expect_err("dropped reply must fail");
-        assert!(crate::runtime::pasted(&err), "must classify as MaybeTyped, got: {err:#}");
+        assert!(crate::runtime::pasted(&err), "must classify bad JSON as MaybeTyped, got: {err:#}");
         assert!(err.to_string().contains("check the pane before sending again"), "{err}");
         let saved: Value = serde_json::from_str(&std::fs::read_to_string(&world).unwrap()).unwrap();
         assert_eq!(saved["pasted"].as_array().map(|a| a.len()), Some(1));
+
+        // 2. Nonzero exit after paste (unknown server failure) -> MaybeTyped.
+        let fail_bin = dir.0.join("rex-exit1");
+        std::fs::write(&fail_bin, "#!/bin/sh\ncat >/dev/null\necho 'internal server error after paste' >&2\nexit 1\n").unwrap();
+        // 3. Pre-paste refusal (connection refused) -> NOT MaybeTyped (safe to retry).
+        let refused_bin = dir.0.join("rex-refused");
+        std::fs::write(&refused_bin, "#!/bin/sh\ncat >/dev/null\necho 'dial unix: connection refused' >&2\nexit 1\n").unwrap();
+        // 4. Timeout after paste -> MaybeTyped (tested with a short 150 ms timeout).
+        let hang_bin = dir.0.join("rex-hang");
+        std::fs::write(&hang_bin, "#!/bin/sh\ncat >/dev/null\nsleep 5\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for p in [&fail_bin, &refused_bin, &hang_bin] {
+                std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+
+        let prev_rex2 = std::env::var_os("WH_REX");
+        unsafe { std::env::set_var("WH_REX", &fail_bin) };
+        let res_exit = Rex::default().paste("session:s1", "block:b1", "Only paste once").await;
+        unsafe { std::env::set_var("WH_REX", &refused_bin) };
+        let res_refused = Rex::default().paste("session:s1", "block:b1", "Only paste once").await;
+        unsafe { std::env::set_var("WH_REX", &hang_bin) };
+        let res_timeout = Rex::default().paste_with_timeout("session:s1", "block:b1", "Only paste once", std::time::Duration::from_millis(150)).await;
+        unsafe {
+            match prev_rex2 {
+                Some(v) => std::env::set_var("WH_REX", v),
+                None => std::env::remove_var("WH_REX"),
+            }
+        }
+
+        let err_exit = res_exit.expect_err("nonzero exit after paste must fail");
+        assert!(crate::runtime::pasted(&err_exit), "nonzero exit after paste must be MaybeTyped, got: {err_exit:#}");
+        let err_refused = res_refused.expect_err("connection refused must fail");
+        assert!(!crate::runtime::pasted(&err_refused), "pre-paste connection refused must NOT be MaybeTyped, got: {err_refused:#}");
+        let err_timeout = res_timeout.expect_err("timeout after paste must fail");
+        assert!(crate::runtime::pasted(&err_timeout), "timeout after paste must be MaybeTyped, got: {err_timeout:#}");
     }
 }
