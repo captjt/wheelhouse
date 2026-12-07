@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useSyncExternalStore } from "react";
-import { get, liveAgents, post, runtimeOf, type Docket, type HubState } from "./api.ts";
+import { get, liveAgents, runtimeOf, type Docket, type HubState } from "./api.ts";
 
 export type Density = "compact" | "default" | "comfortable";
 export type FontSize = "small" | "default" | "large";
@@ -387,25 +387,116 @@ export async function loadUiPrefs(): Promise<UiViewsResponse> {
   }
 }
 
+class UiSaveError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
+
+async function postSettings(body: Record<string, unknown>): Promise<unknown> {
+  const res = await fetch("/api/settings", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Wheelhouse": "web" },
+    body: JSON.stringify(body),
+  });
+  const text = await res.text();
+  if (!res.ok) {
+    let msg = text;
+    try {
+      const parsed = JSON.parse(text) as { error?: string };
+      if (parsed.error) msg = parsed.error;
+    } catch {
+      /* plain text */
+    }
+    throw new UiSaveError(msg || `${res.status}`, res.status);
+  }
+  return text ? JSON.parse(text) : {};
+}
+
+function serializeCustomView(v: SavedView) {
+  return {
+    id: v.id,
+    name: v.name.trim(),
+    builtin: false,
+    filters: {
+      repo: v.filters.repo ?? null,
+      session: v.filters.session ?? null,
+      runtime: v.filters.runtime ?? null,
+      protocol: v.filters.protocol ?? null,
+      status: v.filters.status ?? null,
+      needs_me: !!v.filters.needs_me,
+      stalled: !!v.filters.stalled,
+    },
+    group_by: v.group_by,
+    order_by: v.order_by,
+    layout: v.layout,
+  };
+}
+
+/** Merge a single add/remove list change (e.g. pinned_views or phone.tabs) onto a freshly reloaded base list. */
+function mergeListDelta<T extends string>(oldBase: readonly T[], intended: readonly T[], freshBase: readonly T[]): T[] {
+  const added = intended.filter((x) => !oldBase.includes(x));
+  const removed = new Set(oldBase.filter((x) => !intended.includes(x)));
+  const merged = freshBase.filter((x) => !removed.has(x));
+  for (const item of added) {
+    if (!merged.includes(item)) merged.push(item);
+  }
+  return merged;
+}
+
 export async function saveUiPref(
   profile: "desktop" | "phone",
   patch: Partial<DesktopPrefs> | Partial<PhonePrefs>,
 ): Promise<UiViewsResponse> {
-  const prev = snapshot.prefs;
-  // Optimistic update for snappy UI response; reverted immediately if the server rejects.
-  const optimistic: UiViewsResponse = {
-    ...prev,
-    desktop: profile === "desktop" ? { ...prev.desktop, ...(patch as Partial<DesktopPrefs>) } : prev.desktop,
-    phone: profile === "phone" ? { ...prev.phone, ...(patch as Partial<PhonePrefs>) } : prev.phone,
+  const attempt = async (currentPatch: Partial<DesktopPrefs> | Partial<PhonePrefs>, allowRetry: boolean): Promise<UiViewsResponse> => {
+    const prev = snapshot.prefs;
+    // Optimistic update for snappy UI response; reverted immediately if the server rejects.
+    const optimistic: UiViewsResponse = {
+      ...prev,
+      desktop: profile === "desktop" ? { ...prev.desktop, ...(currentPatch as Partial<DesktopPrefs>) } : prev.desktop,
+      phone: profile === "phone" ? { ...prev.phone, ...(currentPatch as Partial<PhonePrefs>) } : prev.phone,
+    };
+    emit({ prefs: optimistic, loaded: true });
+
+    const expect: Record<string, unknown> = {};
+    if (profile === "desktop" && "pinned_views" in currentPatch) {
+      expect["ui.desktop.pinned_views"] = prev.desktop.pinned_views;
+    }
+    if (profile === "phone" && "tabs" in currentPatch) {
+      expect["ui.phone.tabs"] = prev.phone.tabs;
+    }
+    const body: Record<string, unknown> = {
+      ui: { [profile]: currentPatch },
+      ...(Object.keys(expect).length > 0 ? { expect } : {}),
+    };
+
+    try {
+      await postSettings(body);
+    } catch (err) {
+      if (allowRetry && err instanceof UiSaveError && err.status === 409) {
+        const fresh = await loadUiPrefs();
+        const nextPatch: Record<string, unknown> = { ...(currentPatch as Record<string, unknown>) };
+        if (profile === "desktop" && Array.isArray((currentPatch as Partial<DesktopPrefs>).pinned_views)) {
+          nextPatch.pinned_views = mergeListDelta(
+            prev.desktop.pinned_views,
+            (currentPatch as Partial<DesktopPrefs>).pinned_views!,
+            fresh.desktop.pinned_views,
+          );
+        }
+        if (profile === "phone" && Array.isArray((currentPatch as Partial<PhonePrefs>).tabs)) {
+          const merged = mergeListDelta(prev.phone.tabs, (currentPatch as Partial<PhonePrefs>).tabs!, fresh.phone.tabs);
+          nextPatch.tabs = merged.slice(0, 4);
+        }
+        return attempt(nextPatch as Partial<DesktopPrefs> | Partial<PhonePrefs>, false);
+      }
+      emit({ prefs: prev, loaded: true });
+      throw err;
+    }
+    return loadUiPrefs();
   };
-  emit({ prefs: optimistic, loaded: true });
-  try {
-    await post("/api/settings", { ui: { [profile]: patch } });
-  } catch (err) {
-    emit({ prefs: prev, loaded: true });
-    throw err;
-  }
-  return loadUiPrefs();
+  return attempt(patch, true);
 }
 
 export async function resetUiProfile(profile: "desktop" | "phone"): Promise<UiViewsResponse> {
@@ -417,7 +508,7 @@ export async function resetUiProfile(profile: "desktop" | "phone"): Promise<UiVi
   };
   emit({ prefs: optimistic, loaded: true });
   try {
-    await post("/api/settings", { ui: { [profile]: null } });
+    await postSettings({ ui: { [profile]: null } });
   } catch (err) {
     emit({ prefs: prev, loaded: true });
     throw err;
@@ -426,71 +517,67 @@ export async function resetUiProfile(profile: "desktop" | "phone"): Promise<UiVi
 }
 
 export async function saveCustomView(view: SavedView, pin = true): Promise<UiViewsResponse> {
-  const prev = snapshot.prefs;
-  const custom = prev.views
-    .filter((v) => !v.builtin && v.id !== view.id)
-    .map((v) => ({
-      id: v.id,
-      name: v.name,
-      builtin: false,
-      filters: v.filters,
-      group_by: v.group_by,
-      order_by: v.order_by,
-      layout: v.layout,
-    }));
-  const cleanView = {
-    id: view.id,
-    name: view.name.trim(),
-    builtin: false,
-    filters: view.filters,
-    group_by: view.group_by,
-    order_by: view.order_by,
-    layout: view.layout,
+  const attempt = async (allowRetry: boolean): Promise<UiViewsResponse> => {
+    const prev = snapshot.prefs;
+    const baseCustom = prev.views.filter((v) => !v.builtin).map(serializeCustomView);
+    const cleanView = serializeCustomView(view);
+    const nextCustom = [...baseCustom.filter((v) => v.id !== cleanView.id), cleanView];
+    const basePinned = prev.desktop.pinned_views;
+    const nextPinned = pin && !basePinned.includes(cleanView.id) ? [...basePinned, cleanView.id] : basePinned;
+    const expect: Record<string, unknown> = {
+      "ui.views": baseCustom,
+      ...(pin ? { "ui.desktop.pinned_views": basePinned } : {}),
+    };
+    try {
+      await postSettings({
+        ui: {
+          views: nextCustom,
+          ...(pin ? { desktop: { pinned_views: nextPinned } } : {}),
+        },
+        expect,
+      });
+    } catch (err) {
+      if (allowRetry && err instanceof UiSaveError && err.status === 409) {
+        await loadUiPrefs();
+        return attempt(false);
+      }
+      emit({ prefs: prev, loaded: true });
+      throw err;
+    }
+    return loadUiPrefs();
   };
-  custom.push(cleanView);
-  const pinned = pin && !prev.desktop.pinned_views.includes(view.id)
-    ? [...prev.desktop.pinned_views, view.id]
-    : prev.desktop.pinned_views;
-  try {
-    await post("/api/settings", {
-      ui: {
-        views: custom,
-        ...(pin ? { desktop: { pinned_views: pinned } } : {}),
-      },
-    });
-  } catch (err) {
-    emit({ prefs: prev, loaded: true });
-    throw err;
-  }
-  return loadUiPrefs();
+  return attempt(true);
 }
 
 export async function deleteCustomView(id: string): Promise<UiViewsResponse> {
-  const prev = snapshot.prefs;
-  const custom = prev.views
-    .filter((v) => !v.builtin && v.id !== id)
-    .map((v) => ({
-      id: v.id,
-      name: v.name,
-      builtin: false,
-      filters: v.filters,
-      group_by: v.group_by,
-      order_by: v.order_by,
-      layout: v.layout,
-    }));
-  const pinned = prev.desktop.pinned_views.filter((v) => v !== id);
-  try {
-    await post("/api/settings", {
-      ui: {
-        views: custom,
-        desktop: { pinned_views: pinned },
-      },
-    });
-  } catch (err) {
-    emit({ prefs: prev, loaded: true });
-    throw err;
-  }
-  return loadUiPrefs();
+  const attempt = async (allowRetry: boolean): Promise<UiViewsResponse> => {
+    const prev = snapshot.prefs;
+    const baseCustom = prev.views.filter((v) => !v.builtin).map(serializeCustomView);
+    const nextCustom = baseCustom.filter((v) => v.id !== id);
+    const basePinned = prev.desktop.pinned_views;
+    const nextPinned = basePinned.filter((v) => v !== id);
+    try {
+      await postSettings({
+        ui: {
+          views: nextCustom,
+          desktop: { pinned_views: nextPinned },
+        },
+        expect: {
+          "ui.views": baseCustom,
+          "ui.desktop.pinned_views": basePinned,
+        },
+      });
+    } catch (err) {
+      if (allowRetry && err instanceof UiSaveError && err.status === 409) {
+        await loadUiPrefs();
+        return attempt(false);
+      }
+      emit({ prefs: prev, loaded: true });
+      throw err;
+    }
+    return loadUiPrefs();
+  };
+  return attempt(true);
 }
 
 /** Hook returning live hub-synced UI preferences and save helpers. */

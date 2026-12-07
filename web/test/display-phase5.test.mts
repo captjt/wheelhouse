@@ -531,3 +531,114 @@ test("B1: saveUiPref, resetUiProfile, saveCustomView, deleteCustomView post top-
     globalThis.fetch = prevFetch;
   }
 });
+
+// ---- M1: CAS expect + 409 reload, re-apply, retry once ----
+
+test("M1: concurrent saved-view writes send expect, retry on 409, and preserve both views", async () => {
+  type CustomViewJson = {
+    id: string;
+    name: string;
+    builtin: boolean;
+    filters: Record<string, unknown>;
+    group_by: string;
+    order_by: string;
+    layout: string;
+  };
+  let serverViews: CustomViewJson[] = [];
+  let serverPinned = [...DEFAULT_DESKTOP_PREFS.pinned_views];
+  let version = 1;
+  const posts: Array<{ body: Record<string, unknown>; status: number }> = [];
+
+  // Simulate another device saving view-b right before Device A's first POST lands.
+  let injectedRemoteView = false;
+  const remoteView: CustomViewJson = {
+    id: "view-b",
+    name: "View B",
+    builtin: false,
+    filters: { repo: "acme/web", session: null, runtime: null, protocol: null, status: null, needs_me: false, stalled: false },
+    group_by: "attention",
+    order_by: "updated",
+    layout: "list",
+  };
+
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const method = init?.method ?? "GET";
+    if (method === "GET" && url === "/api/views") {
+      return new Response(
+        JSON.stringify({
+          version,
+          desktop: { ...DEFAULT_DESKTOP_PREFS, pinned_views: serverPinned },
+          phone: { ...DEFAULT_PHONE_PREFS },
+          views: [...BUILTIN_VIEWS, ...serverViews],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (method === "POST" && url === "/api/settings") {
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        ui?: { views?: CustomViewJson[]; desktop?: { pinned_views?: string[] } };
+        expect?: Record<string, unknown>;
+      };
+      if (!injectedRemoteView) {
+        injectedRemoteView = true;
+        serverViews = [remoteView];
+        serverPinned = [...serverPinned, "view-b"];
+        version++;
+      }
+      const exp = body.expect ?? {};
+      const viewsMismatch = "ui.views" in exp && JSON.stringify(exp["ui.views"]) !== JSON.stringify(serverViews);
+      const pinnedMismatch =
+        "ui.desktop.pinned_views" in exp && JSON.stringify(exp["ui.desktop.pinned_views"]) !== JSON.stringify(serverPinned);
+      if (viewsMismatch || pinnedMismatch) {
+        posts.push({ body: body as Record<string, unknown>, status: 409 });
+        return new Response(JSON.stringify({ error: "ui.views changed since you opened it", conflicts: [] }), {
+          status: 409,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (body.ui?.views) serverViews = body.ui.views;
+      if (body.ui?.desktop?.pinned_views) serverPinned = body.ui.desktop.pinned_views;
+      version++;
+      posts.push({ body: body as Record<string, unknown>, status: 200 });
+      return new Response(JSON.stringify({ ok: true, version, changed: ["ui.views", "ui.desktop.pinned_views"] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    return new Response("not found", { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    await loadUiPrefs();
+    const viewA: SavedView = {
+      id: "view-a",
+      name: "View A",
+      builtin: false,
+      filters: { repo: "acme/api", needs_me: false, stalled: false },
+      group_by: "repo",
+      order_by: "updated",
+      layout: "list",
+    };
+    const res = await saveCustomView(viewA, true);
+
+    assert.equal(posts.length, 2, "must hit 409 on first POST with stale expect, then reload and retry once");
+    assert.equal(posts[0].status, 409);
+    assert.ok("expect" in posts[0].body, "first POST must send expect map");
+    assert.deepEqual((posts[0].body.expect as Record<string, unknown>)["ui.views"], []);
+    assert.equal(posts[1].status, 200);
+    assert.deepEqual(
+      serverViews.map((v) => v.id).sort(),
+      ["view-a", "view-b"],
+      "both concurrent views must survive after 409 merge retry",
+    );
+    assert.ok(serverPinned.includes("view-a") && serverPinned.includes("view-b"), "both views stay pinned");
+    assert.deepEqual(
+      res.views.filter((v) => !v.builtin).map((v) => v.id).sort(),
+      ["view-a", "view-b"],
+    );
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+});

@@ -910,6 +910,10 @@ fn values_equal_for_cas(key: &str, now: &Value, want: &Value) -> bool {
     if key.ends_with(".plan") && matches!((now, want), (Value::String(s), Value::Bool(false)) | (Value::Bool(false), Value::String(s)) if s == "off") {
         return true;
     }
+    // `ui.views` compares normalized SavedView lists so omitted null filter keys match GET /api/views.
+    if key == "ui.views" && now.is_array() && want.is_array() {
+        return crate::views::parse_custom_views(now) == crate::views::parse_custom_views(want);
+    }
     false
 }
 

@@ -609,16 +609,15 @@ struct SavedViewFilters: Equatable, Hashable, Sendable {
     var stalled: Bool = false
 
     func toJSONDict() -> [String: Any] {
-        var out: [String: Any] = [
+        [
+            "repo": repo.flatMap { $0.isEmpty ? nil : $0 } ?? NSNull(),
+            "session": session.flatMap { $0.isEmpty ? nil : $0 } ?? NSNull(),
+            "runtime": runtime.flatMap { $0.isEmpty ? nil : $0 } ?? NSNull(),
+            "protocol": protocolName.flatMap { $0.isEmpty ? nil : $0 } ?? NSNull(),
+            "status": status.flatMap { $0.isEmpty ? nil : $0 } ?? NSNull(),
             "needs_me": needsMe,
             "stalled": stalled,
         ]
-        if let repo, !repo.isEmpty { out["repo"] = repo }
-        if let session, !session.isEmpty { out["session"] = session }
-        if let runtime, !runtime.isEmpty { out["runtime"] = runtime }
-        if let protocolName, !protocolName.isEmpty { out["protocol"] = protocolName }
-        if let status, !status.isEmpty { out["status"] = status }
-        return out
     }
 }
 
@@ -944,17 +943,51 @@ final class UiPrefs {
         }
     }
 
+    private static func isConflict(_ error: Error) -> Bool {
+        (error as? HubError)?.status == 409
+    }
+
+    private static func mergeListDelta(oldBase: [String], intended: [String], freshBase: [String]) -> [String] {
+        let added = intended.filter { !oldBase.contains($0) }
+        let removed = Set(oldBase.filter { !intended.contains($0) })
+        var merged = freshBase.filter { !removed.contains($0) }
+        for item in added where !merged.contains(item) {
+            merged.append(item)
+        }
+        return merged
+    }
+
     /// Optimistically apply a desktop preference patch, persist via `POST /api/settings`, and reload.
+    /// Uses compare-and-set `expect` for `pinned_views`, retrying once on 409 after reload.
     /// Reverts and surfaces an error toast if the server refuses the write.
     func saveDesktop(_ patch: [String: Any], hub: HubClient? = nil, transport: Transport? = nil) async {
+        await saveDesktopAttempt(patch, hub: hub, transport: transport, allowRetry: true)
+    }
+
+    private func saveDesktopAttempt(_ patch: [String: Any], hub: HubClient?, transport: Transport?, allowRetry: Bool) async {
         let io = transport ?? defaultTransport(hub: hub)
         let prevDesktop = desktop
         applyDesktopPatch(patch)
+        var body: [String: Any] = ["ui": ["desktop": patch]]
+        if patch["pinned_views"] != nil {
+            body["expect"] = ["ui.desktop.pinned_views": prevDesktop.pinnedViews]
+        }
         do {
-            _ = try await io.post("/api/settings", ["ui": ["desktop": patch]])
+            _ = try await io.post("/api/settings", body)
             lastError = nil
             await load(hub: hub, transport: io)
         } catch {
+            if allowRetry, Self.isConflict(error), let intendedPinned = patch["pinned_views"] as? [String] {
+                await load(hub: hub, transport: io)
+                var mergedPatch = patch
+                mergedPatch["pinned_views"] = Self.mergeListDelta(
+                    oldBase: prevDesktop.pinnedViews,
+                    intended: intendedPinned,
+                    freshBase: desktop.pinnedViews
+                )
+                await saveDesktopAttempt(mergedPatch, hub: hub, transport: io, allowRetry: false)
+                return
+            }
             desktop = prevDesktop
             let msg = "Couldn't save display preference: \(error.localizedDescription)"
             lastError = msg
@@ -979,11 +1012,17 @@ final class UiPrefs {
         }
     }
 
-    /// Save or update a custom saved view (and optionally pin it in the sidebar).
+    /// Save or update a custom saved view (and optionally pin it in the sidebar) using
+    /// compare-and-set `expect`. On 409, reloads fresh views, re-applies the change, and retries once.
     func saveCustomView(_ view: SavedView, pin: Bool = true, hub: HubClient? = nil, transport: Transport? = nil) async {
+        await saveCustomViewAttempt(view, pin: pin, hub: hub, transport: transport, allowRetry: true)
+    }
+
+    private func saveCustomViewAttempt(_ view: SavedView, pin: Bool, hub: HubClient?, transport: Transport?, allowRetry: Bool) async {
         let io = transport ?? defaultTransport(hub: hub)
         let prevDesktop = desktop
         let prevViews = views
+        let baseCustom = prevViews.filter { !$0.builtin }
         let clean = SavedView(
             id: view.id,
             name: view.name.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -993,22 +1032,29 @@ final class UiPrefs {
             orderBy: view.orderBy,
             layout: view.layout
         )
-        var custom = views.filter { !$0.builtin && $0.id != clean.id }
+        var custom = baseCustom.filter { $0.id != clean.id }
         custom.append(clean)
-        views = views.filter(\.builtin) + custom
+        views = prevViews.filter(\.builtin) + custom
 
         var uiBody: [String: Any] = ["views": custom.map { $0.toJSONDict() }]
+        var expect: [String: Any] = ["ui.views": baseCustom.map { $0.toJSONDict() }]
         if pin {
-            var pinned = desktop.pinnedViews
+            var pinned = prevDesktop.pinnedViews
             if !pinned.contains(clean.id) { pinned.append(clean.id) }
             desktop.pinnedViews = pinned
             uiBody["desktop"] = ["pinned_views": pinned]
+            expect["ui.desktop.pinned_views"] = prevDesktop.pinnedViews
         }
         do {
-            _ = try await io.post("/api/settings", ["ui": uiBody])
+            _ = try await io.post("/api/settings", ["ui": uiBody, "expect": expect])
             lastError = nil
             await load(hub: hub, transport: io)
         } catch {
+            if allowRetry, Self.isConflict(error) {
+                await load(hub: hub, transport: io)
+                await saveCustomViewAttempt(view, pin: pin, hub: hub, transport: io, allowRetry: false)
+                return
+            }
             desktop = prevDesktop
             views = prevViews
             let msg = "Couldn't save view: \(error.localizedDescription)"
@@ -1017,14 +1063,20 @@ final class UiPrefs {
         }
     }
 
-    /// Delete a custom saved view and remove it from pinned views.
+    /// Delete a custom saved view and remove it from pinned views using compare-and-set `expect`.
+    /// On 409, reloads fresh views, re-applies the deletion, and retries once.
     func deleteCustomView(id: String, hub: HubClient? = nil, transport: Transport? = nil) async {
+        await deleteCustomViewAttempt(id: id, hub: hub, transport: transport, allowRetry: true)
+    }
+
+    private func deleteCustomViewAttempt(id: String, hub: HubClient?, transport: Transport?, allowRetry: Bool) async {
         let io = transport ?? defaultTransport(hub: hub)
         let prevDesktop = desktop
         let prevViews = views
-        let custom = views.filter { !$0.builtin && $0.id != id }
-        views = views.filter(\.builtin) + custom
-        let pinned = desktop.pinnedViews.filter { $0 != id }
+        let baseCustom = prevViews.filter { !$0.builtin }
+        let custom = baseCustom.filter { $0.id != id }
+        views = prevViews.filter(\.builtin) + custom
+        let pinned = prevDesktop.pinnedViews.filter { $0 != id }
         desktop.pinnedViews = pinned
         do {
             _ = try await io.post("/api/settings", [
@@ -1032,10 +1084,19 @@ final class UiPrefs {
                     "views": custom.map { $0.toJSONDict() },
                     "desktop": ["pinned_views": pinned],
                 ],
+                "expect": [
+                    "ui.views": baseCustom.map { $0.toJSONDict() },
+                    "ui.desktop.pinned_views": prevDesktop.pinnedViews,
+                ],
             ])
             lastError = nil
             await load(hub: hub, transport: io)
         } catch {
+            if allowRetry, Self.isConflict(error) {
+                await load(hub: hub, transport: io)
+                await deleteCustomViewAttempt(id: id, hub: hub, transport: io, allowRetry: false)
+                return
+            }
             desktop = prevDesktop
             views = prevViews
             let msg = "Couldn't delete view: \(error.localizedDescription)"

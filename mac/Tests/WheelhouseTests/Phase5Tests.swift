@@ -374,3 +374,91 @@ import Testing
     #expect(prefs.lastError != nil)
     #expect(errors.count == 1)
 }
+
+@MainActor
+@Test func m1ConcurrentSavedViewsUseExpectAndRetryOn409PreservingBoth() async throws {
+    let prefs = UiPrefs()
+    var serverCustomViews: [[String: Any]] = []
+    var serverPinned: [String] = DesktopUiPrefs.defaultPinnedViews
+    var injectedRemote = false
+    var postStatuses: [Int] = []
+    var postBodies: [[String: Any]] = []
+
+    let remoteViewDict: [String: Any] = [
+        "id": "view-b",
+        "name": "View B",
+        "builtin": false,
+        "filters": [
+            "repo": "acme/web",
+            "session": NSNull(),
+            "runtime": NSNull(),
+            "protocol": NSNull(),
+            "status": NSNull(),
+            "needs_me": false,
+            "stalled": false,
+        ],
+        "group_by": "attention",
+        "order_by": "updated",
+        "layout": "list",
+    ]
+
+    let transport = UiPrefs.Transport(
+        get: { _ in
+            let payload: [String: Any] = [
+                "version": 2,
+                "desktop": ["pinned_views": serverPinned],
+                "views": UiPrefs.builtinViews.map { v -> [String: Any] in
+                    var d = v.toJSONDict()
+                    d["builtin"] = true
+                    return d
+                } + serverCustomViews,
+            ]
+            let data = try JSONSerialization.data(withJSONObject: payload)
+            return try JSON.parse(data)
+        },
+        post: { _, body in
+            postBodies.append(body)
+            if !injectedRemote {
+                injectedRemote = true
+                serverCustomViews = [remoteViewDict]
+                serverPinned.append("view-b")
+            }
+            let expect = body["expect"] as? [String: Any] ?? [:]
+            let expViews = expect["ui.views"] as? [[String: Any]] ?? []
+            let expIds = expViews.compactMap { $0["id"] as? String }
+            let srvIds = serverCustomViews.compactMap { $0["id"] as? String }
+            if expIds != srvIds {
+                postStatuses.append(409)
+                throw HubError(message: "ui.views changed", status: 409)
+            }
+            if let ui = body["ui"] as? [String: Any] {
+                if let vs = ui["views"] as? [[String: Any]] { serverCustomViews = vs }
+                if let desk = ui["desktop"] as? [String: Any], let pins = desk["pinned_views"] as? [String] {
+                    serverPinned = pins
+                }
+            }
+            postStatuses.append(200)
+            return try JSON.parse(Data(#"{"ok":true,"version":3}"#.utf8))
+        },
+        reportError: { _ in }
+    )
+
+    await prefs.load(transport: transport)
+    let viewA = SavedView(
+        id: "view-a",
+        name: "View A",
+        builtin: false,
+        filters: SavedViewFilters(repo: "acme/api"),
+        groupBy: .repo,
+        orderBy: .updated,
+        layout: .list
+    )
+    await prefs.saveCustomView(viewA, pin: true, transport: transport)
+
+    #expect(postStatuses == [409, 200])
+    #expect(postBodies[0]["expect"] != nil)
+    let finalIds = serverCustomViews.compactMap { $0["id"] as? String }.sorted()
+    #expect(finalIds == ["view-a", "view-b"])
+    #expect(serverPinned.contains("view-a") && serverPinned.contains("view-b"))
+    #expect(prefs.views.filter { !$0.builtin }.map(\.id).sorted() == ["view-a", "view-b"])
+}
