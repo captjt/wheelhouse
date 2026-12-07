@@ -47,8 +47,10 @@ import {
   extractExpect,
   fetchHistory,
   fieldConflictOnLiveUpdate,
+  keepMineExpect,
   readHistory,
   restoreHistory,
+  schemaValue,
   type BrokenConfig,
   type DocNotice,
   type FieldConflict,
@@ -202,7 +204,19 @@ export function SettingsView({ section }: { section?: string }) {
         setConflict(where, null);
         return;
       }
-      doChange(where, c.retryPatch, c.done, { [c.key]: c.now });
+      const ov = keepMineExpect(schema, c);
+      if (ov) {
+        doChange(where, c.retryPatch, c.done, ov);
+        return;
+      }
+      // File-level conflict (e.g. `file:settings.json`): re-read schema and re-pin patched keys.
+      get<SettingsSchema>("/api/settings/schema").then(
+        (fresh) => {
+          reloadSchema();
+          doChange(where, c.retryPatch!, c.done, extractExpect(fresh, c.retryPatch!));
+        },
+        () => doChange(where, c.retryPatch!, c.done),
+      );
     },
     lastEvent,
     busy,
@@ -1167,7 +1181,10 @@ function RepoCard({ c, slug }: { c: Ctl; slug: string }) {
               <ConflictNotice
                 conflict={activeBaseConflict}
                 busy={c.busy === w("base")}
-                onKeep={() => saveBase({ [baseKey]: activeBaseConflict.now ?? (baseNow || null) })}
+                onKeep={() => {
+                  const val = activeBaseConflict.key === baseKey ? activeBaseConflict.now : (schemaValue(c.schema, baseKey) ?? (baseNow || null));
+                  saveBase({ [baseKey]: val });
+                }}
                 onUse={() => (setBase(null), setBaseBase(null), setBaseConflict(null), c.clearConflict(w("base")))}
               />
             )}

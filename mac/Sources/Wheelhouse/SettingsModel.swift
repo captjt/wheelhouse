@@ -333,6 +333,24 @@ enum SettingsLive {
         return nil
     }
 
+    static func isSchemaExpectKey(schema: JSON?, key: String) -> Bool {
+        if key.isEmpty || key.hasPrefix("file:") || key.hasPrefix("doc:") { return false }
+        guard let items = schema?["settings"].array else { return false }
+        if items.contains(where: { $0["key"].str == key && $0.object?["value"] != nil }) {
+            return true
+        }
+        if key.hasPrefix("build.gates.") {
+            let gate = String(key.dropFirst("build.gates.".count))
+            return items.first(where: { $0["key"].str == "build.gates" })?["value"].object?[gate] != nil
+        }
+        return false
+    }
+
+    static func keepMineExpect(schema: JSON?, conflict: FieldConflict) -> [String: Any]? {
+        guard isSchemaExpectKey(schema: schema, key: conflict.key) else { return nil }
+        return [conflict.key: conflict.now.any]
+    }
+
     static func extractExpect(schema: JSON?, patch: [String: Any], override: [String: Any]? = nil) -> [String: Any] {
         var out: [String: Any] = [:]
         if let schema {
@@ -363,7 +381,9 @@ enum SettingsLive {
             walk(patch, [])
         }
         if let override {
-            for (k, v) in override { out[k] = v }
+            for (k, v) in override where !k.isEmpty && !k.hasPrefix("file:") && !k.hasPrefix("doc:") {
+                out[k] = v
+            }
         }
         return out
     }
@@ -555,7 +575,13 @@ final class SettingsModel {
             conflicts[key] = nil
             return
         }
-        await change(key, patch, expectOverride: [item.conflict.key: item.conflict.now.any])
+        if let ov = SettingsLive.keepMineExpect(schema: schema, conflict: item.conflict) {
+            await change(key, patch, expectOverride: ov)
+            return
+        }
+        // File-level conflict (e.g. `file:settings.json`): re-read schema and re-pin patched keys.
+        await load()
+        await change(key, patch)
     }
 
     func useTheirs(_ key: String) {

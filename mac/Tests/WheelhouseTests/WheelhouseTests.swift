@@ -632,3 +632,33 @@ private func docket(_ json: String) throws -> Docket { Docket(j: try JSON.parse(
     #expect(body["id"] as? String == "guides/custom.md.20261206T000000Z")
     #expect(body["base"] as? String == "")
 }
+
+@Test func keepMineNeverSendsFileConflictKeyInExpect() {
+    let schema = JSON(any: [
+        "version": 4,
+        "settings": [
+            ["key": "build.max_tasks", "value": 3],
+        ],
+    ])
+    let fileErr = HubError(
+        message: "conflict",
+        status: 409,
+        body: JSON(any: ["error": "conflict", "conflicts": [["key": "file:settings.json", "now": "raw"]]]),
+    )
+    let fileConflict = SettingsLive.conflictFrom409(fileErr)!
+    #expect(!SettingsLive.isSchemaExpectKey(schema: schema, key: "file:settings.json"))
+    #expect(SettingsLive.keepMineExpect(schema: schema, conflict: fileConflict) == nil)
+
+    let exp = SettingsLive.extractExpect(schema: schema, patch: ["build": ["max_tasks": 5]], override: ["file:settings.json": "ignored"])
+    #expect(exp["file:settings.json"] == nil)
+    #expect((exp["build.max_tasks"] as? Int) == 3 || (exp["build.max_tasks"] as? Double) == 3)
+
+    let keyErr = HubError(
+        message: "conflict",
+        status: 409,
+        body: JSON(any: ["error": "conflict", "conflicts": [["key": "build.max_tasks", "now": 4]]]),
+    )
+    let keyConflict = SettingsLive.conflictFrom409(keyErr)!
+    let keyOv = SettingsLive.keepMineExpect(schema: schema, conflict: keyConflict)
+    #expect((keyOv?["build.max_tasks"] as? Int) == 4 || (keyOv?["build.max_tasks"] as? Double) == 4)
+}
