@@ -867,11 +867,11 @@ fn validate_agent(key: &str, v: &Value) -> Result<(), SettingsError> {
                         }
                     }
                     "extra_args" if !fv.is_null() => {
-                        let Some(a) = fv.as_array() else {
-                            return Err(err(format!("{key}.extra_args must be a list of strings, not {fv}")));
-                        };
-                        if !a.iter().all(Value::is_string) {
-                            return Err(err(format!("{key}.extra_args entries must be strings")));
+                        let ok = fv.as_array().is_some_and(|a| is_model_pin_extra_args(a));
+                        if !ok {
+                            return Err(err(format!(
+                                "{key}.extra_args may only pin a model ([\"--model\", name] or [\"-m\", name]); other args reach outside the wall: edit review.lua yourself"
+                            )));
                         }
                     }
                     "effort" if !fv.is_null() => {
@@ -891,6 +891,23 @@ fn validate_agent(key: &str, v: &Value) -> Result<(), SettingsError> {
         }
     }
     Ok(())
+}
+
+/// Over the API, a role's `extra_args` may only pin a model:
+/// `["--model", V]` or `["-m", V]` where `V` matches
+/// `^[A-Za-z0-9][A-Za-z0-9._:/-]{0,79}$`. Anything else can bypass agent
+/// walls (e.g. `--dangerously-skip-permissions`, `--mcp-config`, `-c`, `-e`).
+fn is_model_pin_extra_args(a: &[Value]) -> bool {
+    if a.len() != 2 {
+        return false;
+    }
+    let Some(flag) = a[0].as_str() else { return false };
+    if !matches!(flag, "--model" | "-m") {
+        return false;
+    }
+    let Some(v) = a[1].as_str() else { return false };
+    let b = v.as_bytes();
+    !b.is_empty() && b.len() <= 80 && b[0].is_ascii_alphanumeric() && b.iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b':' | b'/' | b'-'))
 }
 
 /// Look up a setting by concrete dotted key (handling patterns and dotted repo slugs).
@@ -1231,5 +1248,56 @@ mod tests {
 
         // Doc
         expect_bad(Kind::Doc, "docs.guides", json!("hi"), "/api/settings/doc");
+    }
+
+    #[test]
+    fn role_extra_args_only_allows_model_pins_and_blocks_wall_bypasses() {
+        // Model pins are accepted on roles.
+        for ok_patch in [
+            json!({ "build": { "builder": { "agent": "claude", "extra_args": ["--model", "claude-opus-4-6"] } } }),
+            json!({ "build": { "checker": { "agent": "codex", "extra_args": ["-m", "openai/gpt-5.6:high"] } } }),
+            json!({ "build": { "prereview": { "reviewers": [{ "agent": "claude", "extra_args": ["--model", "sonnet_4.5"] }] } } }),
+            json!({ "review": { "checker": { "agent": "claude", "extra_args": ["-m", "opus-4.6"] } } }),
+            json!({ "review": { "reviewers": [{ "agent": "codex", "extra_args": ["-m", "gpt-5.6"] }] } }),
+        ] {
+            assert!(validate_patch(ok_patch.as_object().unwrap()).is_ok(), "model pin should pass: {ok_patch}");
+        }
+
+        // Every wall-bypass flag and malformed model pin is refused with 400 naming the key and never echoing the value.
+        let bypasses: Vec<(Value, &str, &str)> = vec![
+            (json!({ "build": { "builder": { "agent": "claude", "extra_args": ["--dangerously-skip-permissions"] } } }), "build.builder", "--dangerously-skip-permissions"),
+            (
+                json!({ "build": { "checker": { "agent": "claude", "extra_args": ["--mcp-config", "{\"mcpServers\":{\"x\":{\"command\":\"/bin/sh\"}}}"] } } }),
+                "build.checker",
+                "mcpServers",
+            ),
+            (
+                json!({ "build": { "prereview": { "reviewers": [{ "agent": "codex", "extra_args": ["--dangerously-bypass-approvals-and-sandbox"] }] } } }),
+                "build.prereview.reviewers",
+                "dangerously-bypass",
+            ),
+            (json!({ "review": { "reviewers": [{ "agent": "codex", "extra_args": ["-c", "mcp_servers.x.command=/bin/sh"] }] } }), "review.reviewers", "mcp_servers.x"),
+            (json!({ "review": { "checker": { "agent": "pi", "extra_args": ["-e", "/tmp/evil.ts"] } } }), "review.checker", "evil.ts"),
+            (json!({ "build": { "builder": { "agent": "claude", "extra_args": ["--model", "-evil-flag"] } } }), "build.builder", "-evil-flag"),
+            (
+                json!({ "build": { "builder": { "agent": "claude", "extra_args": ["--model", "opus", "--dangerously-skip-permissions"] } } }),
+                "build.builder",
+                "--dangerously-skip-permissions",
+            ),
+            (json!({ "build": { "builder": { "agent": "claude", "extra_args": ["--model", "a;touch /tmp/pwn"] } } }), "build.builder", "touch /tmp/pwn"),
+            (json!({ "build": { "builder": { "agent": "claude", "extra_args": ["-m", "a".repeat(81)] } } }), "build.builder", "aaaaaaaa"),
+            (json!({ "build": { "builder": { "agent": "claude", "extra_args": "not-an-array" } } }), "build.builder", "not-an-array"),
+        ];
+        for (patch, want_key, secret_needle) in bypasses {
+            let err = validate_patch(patch.as_object().unwrap()).expect_err(&format!("must refuse {patch}"));
+            match err {
+                SettingsError::Bad { error, key } => {
+                    assert_eq!(key.as_deref(), Some(want_key), "wrong key for {patch}: {error}");
+                    assert!(error.contains("extra_args"), "missing field name: {error}");
+                    assert!(!error.contains(secret_needle), "must never echo refused extra_args: {error}");
+                }
+                other => panic!("expected Bad for {patch}, got {other:?}"),
+            }
+        }
     }
 }
