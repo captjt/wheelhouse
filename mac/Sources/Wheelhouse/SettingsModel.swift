@@ -559,6 +559,20 @@ enum SettingsLive {
         }
         return setupDisabledReason(in: setup, path: ["secrets", secretName])
     }
+
+    /// Footer lock reason shown under a secret row. Omits `Set by <ENV>` when
+    /// the row header already renders the `EnvLockBadge` for that env var.
+    static func secretFooterReason(entry: JSON, setup: JSON?, secretName: String) -> String? {
+        guard let reason = secretDisabledReason(entry: entry, setup: setup, secretName: secretName) else {
+            return nil
+        }
+        let source = entry["value"]["source"].str ?? "none"
+        let envVar = entry["locked_by"].text ?? setup?["secrets"][secretName]["locked_by"].text ?? entry["env"].text
+        if source == "env", let envVar, reason == "Set by \(envVar)" {
+            return nil
+        }
+        return reason
+    }
 }
 
 /// Settings' state: the hub's view of it, and what each change said.

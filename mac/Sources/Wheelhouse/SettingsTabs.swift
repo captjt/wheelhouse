@@ -3504,6 +3504,7 @@ private struct SecretSettingRow: View {
         let source = entry["value"]["source"].str ?? "none"
         let envVar = entry["locked_by"].text ?? model.setup?["secrets"][secretName]["locked_by"].text ?? entry["env"].text
         let disabledReason = SettingsLive.secretDisabledReason(entry: entry, setup: model.setup, secretName: secretName)
+        let footerReason = SettingsLive.secretFooterReason(entry: entry, setup: model.setup, secretName: secretName)
         let locked = disabledReason != nil
         let noteText = source == "env"
             ? "Takes precedence over the Keychain."
@@ -3521,11 +3522,11 @@ private struct SecretSettingRow: View {
                     )
                 }
             }
-            if let disabledReason {
-                Label(disabledReason, systemImage: "lock.fill")
+            if let footerReason {
+                Label(footerReason, systemImage: "lock.fill")
                     .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
-            } else {
+            } else if !locked {
                 HStack(spacing: 6) {
                     SecureField(configured ? "Enter new key to replace…" : "Paste API key…", text: $draft)
                         .textFieldStyle(.roundedBorder)

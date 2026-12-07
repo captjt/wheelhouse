@@ -809,6 +809,17 @@ private func docket(_ json: String) throws -> Docket { Docket(j: try JSON.parse(
 
     let localSetup = JSON(any: ["via_tailnet": false, "secrets": ["linear": ["disabled_reason": NSNull()]]])
     #expect(SettingsLive.secretDisabledReason(entry: linEntry, setup: localSetup, secretName: "linear") == nil)
-    let envLinEntry = JSON(any: ["key": "linear.api_key", "locked_by": "WH_LINEAR_KEY", "type": ["kind": "secret"]])
+    #expect(SettingsLive.secretFooterReason(entry: linEntry, setup: localSetup, secretName: "linear") == nil)
+    let envLinEntry = JSON(any: [
+        "key": "linear.api_key",
+        "locked_by": "WH_LINEAR_KEY",
+        "type": ["kind": "secret"],
+        "value": ["configured": true, "source": "env"],
+    ])
     #expect(SettingsLive.secretDisabledReason(entry: envLinEntry, setup: localSetup, secretName: "linear") == "Set by WH_LINEAR_KEY")
+    // Header already renders the EnvLockBadge for source == "env", so the footer omits the duplicate lock line.
+    #expect(SettingsLive.secretFooterReason(entry: envLinEntry, setup: localSetup, secretName: "linear") == nil)
+    // Tailnet and test-hub disable reasons still appear in the footer.
+    #expect(SettingsLive.secretFooterReason(entry: envLinEntry, setup: tailnetSetup, secretName: "linear") == "Secrets can only be changed on this Mac, never over the tailnet.")
+    #expect(SettingsLive.secretFooterReason(entry: linEntry, setup: setup, secretName: "linear") == "This is a test hub; it doesn't change the Keychain")
 }
