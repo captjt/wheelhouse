@@ -1,6 +1,6 @@
 import { forwardRef, memo, useEffect, useImperativeHandle, useRef, useState, type ReactNode } from "react";
 import { Person, PersonDot } from "./Team";
-import { agentLabel, agentOfEntry, agentsOn, appName, entryBlock, liveAgents, mateOf, paneRuntime, runtimeOf, runtimeTitle, spawnRuntime, staleAnswerReason, staleReason, type CheckRun, type Docket, type DocketAgent, type DocketPage, type EntryView } from "./api";
+import { agentLabel, agentOfEntry, agentsOn, appName, entryBlock, liveAgents, mateOf, paneRuntime, runtimeOf, runtimeTitle, spawnRuntime, staleAnswerReason, staleReason, type ApiError, type CheckRun, type Docket, type DocketAgent, type DocketPage, type EntryView } from "./api";
 import { AppAvatar, HubAvatar, IconChevron, IconDown, IconDownload, IconShield, IconUp, LiveIcon, PersonAvatar, SessionIcon, StatusIcon, TitleText, liveWord, shortPath } from "./icons";
 import { ago, agoLong, go, lastList, stamp, useClock, useData, useHub } from "./live";
 import { liveKey } from "./follow";
@@ -28,17 +28,115 @@ import { IconIssue, IconPR } from "./icons";
 import { useToast } from "./ui";
 import { STATUSES, canStartAgent, startLabel, statusItems } from "./views";
 import { CheckOutput, VerifySection } from "./Verify";
-import { checkState, checkWord, independence, shortSha, verifyShown } from "./evidence";
+import { checkState, checkWord, independence, shortSha } from "./evidence";
 import { IconAgents, IconPause, IconPlay } from "./icons";
 import { SubagentsSection } from "./Subagents";
 import { IconCode } from "./icons";
 import { commentPlace, diffPath, fenceFor, type DiffView } from "./diffview";
-import { composeButton, composeHint, composeKind, composeToast, composeWarning, imagesHint, suggestions, type ComposeResult, type Suggestion } from "./compose";
+import { atName, composeButton, composeHint, composeKind, composeToast, composeWarning, imagesHint, suggestions, type ComposeResult, type Suggestion } from "./compose";
 import { addFiles, imageFiles, refsOf, release, takeHanded, trayState, type TrayItem } from "./images";
 import { ImageTray } from "./ImageTray";
 import { Thumbs } from "./Compare";
 import { carriedBy, entryImages, imagesOf, splitImageBlock } from "./images";
 import { IconPaperclip } from "./icons";
+import "./docket-tabs.css";
+
+// ---- Phase 4 pure helpers (exported for unit tests) ----
+
+/** Default view for a docket: agent dockets open on Chat on desktop, phone, and Inbox detail. */
+export function defaultDocketView(d: { protocol?: string; agent?: unknown } | null | undefined): "chat" | "docket" {
+  return d?.protocol === "agent" && !!d.agent ? "chat" : "docket";
+}
+
+export type DocketTabKey = "activity" | "intent" | "calls" | "decisions" | "verify" | "artifacts";
+
+export type DocketTabCounts = {
+  activity: number;
+  intent: boolean;
+  calls: number;
+  decisions: number;
+  verify: number;
+  verifyStatus: "pass" | "fail" | "running" | "pending" | "none";
+  artifacts: number;
+};
+
+/** Badge counts and Verify status for the Docket tabbed workspace. */
+export function docketTabCounts(
+  page: Partial<Pick<DocketPage, "docket" | "entries" | "calls" | "decisions" | "evidence">> | null | undefined,
+): DocketTabCounts {
+  const entries = page?.entries ?? [];
+  const calls = page?.calls ?? [];
+  const decisions = page?.decisions ?? [];
+  const ev = page?.evidence;
+  const intent = !!page?.docket?.intent?.body?.trim();
+  const artifacts = entries.filter((e) => e.kind === "artifact").length;
+  const checks = ev?.checks ?? [];
+  const verdicts = ev?.verdicts ?? [];
+  const evidence = ev?.evidence ?? [];
+  const verify = checks.length + verdicts.length || evidence.length;
+  let verifyStatus: DocketTabCounts["verifyStatus"] = "none";
+  if (ev?.running) verifyStatus = "running";
+  else if (checks.some((c) => c.required && !c.ok) || verdicts.some((v) => v.verdict === "fail")) verifyStatus = "fail";
+  else if (
+    (checks.length > 0 && checks.every((c) => !c.required || c.ok)) ||
+    evidence.length > 0 ||
+    (!!ev?.closed_on && page?.docket?.status === "done")
+  )
+    verifyStatus = "pass";
+  else if (ev?.needs || ev?.hold) verifyStatus = "pending";
+  return {
+    activity: entries.length,
+    intent,
+    calls: calls.length,
+    decisions: decisions.length,
+    verify,
+    verifyStatus,
+    artifacts,
+  };
+}
+
+export type ComposeMode = "agent" | "note";
+
+/** Shape the text sent to `/api/dockets/{id}/compose`: in `"agent"` mode plain text targets `@<leadHandle>`,
+ * in `"note"` mode plain text stays a note, and explicit `@` or `/` commands are always preserved. */
+export function prepareComposePayload(text: string, mode: ComposeMode, leadHandle?: string | null): string {
+  const trimmed = text.trim();
+  if (!trimmed) return "";
+  if (trimmed.startsWith("@") || trimmed.startsWith("/")) return trimmed;
+  const handle = leadHandle?.trim().replace(/^@+/, "");
+  if (mode === "agent" && handle) return `@${handle} ${trimmed}`;
+  return trimmed;
+}
+
+const INSPECTOR_KEY = "wh:inspector";
+
+function readInspectorPref(): boolean {
+  if (typeof window === "undefined") return true;
+  try {
+    const raw = localStorage.getItem(INSPECTOR_KEY);
+    if (raw !== null) return JSON.parse(raw) !== false;
+  } catch {
+    /* ignore storage errors */
+  }
+  return window.innerWidth >= 1200;
+}
+
+function writeInspectorPref(open: boolean) {
+  try {
+    localStorage.setItem(INSPECTOR_KEY, JSON.stringify(open));
+  } catch {
+    /* ignore storage errors */
+  }
+}
+
+function IconInspector({ size = 14 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 16 16" aria-hidden className="glyph">
+      <rect x="2" y="3" width="12" height="10" rx="1.6" fill="none" stroke="currentColor" strokeWidth="1.4" />
+      <path d="M10 3v10" stroke="currentColor" strokeWidth="1.4" />
+    </svg>
+  );
+}
 
 export function DocketScreen({ id, embedded }: { id: string; embedded?: boolean }) {
   const hub = useHub();
@@ -58,18 +156,33 @@ export function DocketScreen({ id, embedded }: { id: string; embedded?: boolean 
   const statusRef = useRef<HTMLButtonElement>(null);
   const titleRef = useRef<{ edit: () => void }>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
+  const chatRef = useRef<{ focus: () => void }>(null);
   const phone = usePhone();
   const [details, setDetails] = useState(false);
+  const [inspector, setInspector] = useState<boolean>(readInspectorPref);
   const [viewing, setViewing] = useState<EntryView | null>(null);
   const [record, setRecord] = useState(false);
   const [checkOut, setCheckOut] = useState<CheckRun | null>(null);
   const [addingCall, setAddingCall] = useState(false);
-  // An agent's docket opens to its conversation on a phone; the record is a tap away.
+  // Agent dockets open on Chat by default on desktop, phone, and Inbox detail; Docket is one click away.
   const [tab, setTab] = useState<"chat" | "docket" | null>(null);
+  const [sectionTab, setSectionTab] = useState<DocketTabKey>("activity");
   // A long record shows its latest entries first; the rest are a tap away.
   const [earlier, setEarlier] = useState(false);
   // On a docket with several agents: only one agent's entries, by its pane.
   const [only, setOnly] = useState<string | null>(null);
+
+  useEffect(() => {
+    setTab(null);
+    setSectionTab("activity");
+  }, [id]);
+
+  const toggleInspector = () =>
+    setInspector((prev) => {
+      const next = !prev;
+      writeInspectorPref(next);
+      return next;
+    });
 
   const ids = lastList.ids;
   const pos = ids.indexOf(id);
@@ -79,7 +192,41 @@ export function DocketScreen({ id, embedded }: { id: string; embedded?: boolean 
   };
   const d = data?.docket;
   const building = !!d && !!hub.state?.build?.tasks.some((t) => t.docket === d.id);
-  const openStatus = () => d && statusRef.current && menu.open(statusRef.current, statusItems(d, (s) => hub.setStatus(d.id, s).then(reload)), "Change status");
+  const openStatus = () => {
+    if (!d) return;
+    const anchor = statusRef.current ?? new DOMRect(typeof window !== "undefined" ? Math.max(16, window.innerWidth / 2 - 90) : 120, 56, 0, 0);
+    menu.open(anchor, statusItems(d, (s) => hub.setStatus(d.id, s).then(reload)), "Change status");
+  };
+  const markDone = () => {
+    if (!d || d.status === "done") return;
+    const prev = d.status;
+    post(`/api/dockets/${d.id}/set`, { status: "done" }).then(
+      () => {
+        toast(`${d.id} marked done`, undefined, {
+          label: "Undo",
+          run: () =>
+            void post(`/api/dockets/${d.id}/set`, { status: prev }).then(
+              () => {
+                toast(`${d.id} restored`);
+                reload();
+                hub.reload();
+              },
+              (e: Error) => toast(e.message, "error"),
+            ),
+        });
+        reload();
+        hub.reload();
+      },
+      (e: ApiError) => {
+        if (e.status === 409) return hub.setDialog({ kind: "refused", id: d.id, message: e.message });
+        toast(e.message, "error");
+      },
+    );
+  };
+
+  const talksNow = !!d && d.protocol === "agent" && !!d.agent;
+  const viewNow = tab ?? defaultDocketView(d);
+  const chattingNow = talksNow && viewNow === "chat";
 
   useKeys(
     {
@@ -88,8 +235,22 @@ export function DocketScreen({ id, embedded }: { id: string; embedded?: boolean 
       Escape: () => go(lastList.path),
       s: openStatus,
       o: () => d?.live && !d.live.stale && pane.act(d.id),
-      r: () => titleRef.current?.edit(),
-      m: () => composerRef.current?.focus(),
+      r: () => {
+        if (chattingNow) {
+          chatRef.current?.focus();
+        } else {
+          setSectionTab("activity");
+          window.setTimeout(() => composerRef.current?.focus(), 0);
+        }
+      },
+      R: () => {
+        if (chattingNow) setTab("docket");
+        window.setTimeout(() => titleRef.current?.edit(), 0);
+      },
+      i: () => {
+        if (!phone) toggleInspector();
+      },
+      e: markDone,
       d: () => go(`/d/${id}/changes`),
     },
     !embedded,
@@ -99,11 +260,11 @@ export function DocketScreen({ id, embedded }: { id: string; embedded?: boolean 
   if (!data || !d) return <div className="view" />;
   const { entries, verify } = data;
   const ev = data.evidence;
-  const verifying = verifyShown(ev);
   const open = d.status === "todo" || d.status === "in_progress";
-  const talks = !embedded && d.protocol === "agent" && !!d.agent;
-  const view = tab ?? (talks && phone ? "chat" : "docket");
+  const talks = d.protocol === "agent" && !!d.agent;
+  const view = tab ?? defaultDocketView(d);
   const chatting = talks && view === "chat";
+  const counts = docketTabCounts(data);
   const seg = talks && (
     <span className="seg seg-text docket-seg" role="tablist">
       <button className={chatting ? "on" : ""} onClick={() => setTab("chat")} role="tab" aria-selected={chatting}>
@@ -113,6 +274,59 @@ export function DocketScreen({ id, embedded }: { id: string; embedded?: boolean 
         Docket
       </button>
     </span>
+  );
+  const inspectorBtn = !chatting && !phone && (
+    <button
+      className={`btn btn-small btn-ghost inspector-toggle${inspector ? " on" : ""}`}
+      onClick={toggleInspector}
+      aria-pressed={inspector}
+      title={inspector ? "Hide inspector (I)" : "Show inspector (I)"}
+    >
+      <IconInspector size={14} />
+      <span>{inspector ? "Hide inspector" : "Inspector"}</span>
+    </button>
+  );
+  const hasBuildTask = !!hub.state?.build?.tasks.some((t) => t.docket === d.id);
+  const foldLinks = d.protocol === "agent" && !hasBuildTask && !d.linear && !(data.calls?.length);
+  const buildProp = d.protocol !== "review" && d.protocol !== "call" && (
+    <Prop label="Build">
+      {hasBuildTask ? (
+        <span className="prop-val">{(() => { const t = hub.state!.build!.tasks.find((x) => x.docket === d.id)!; return `${t.repo} · ${t.state === "active" ? t.phase?.replace("_", " ") : t.state}`; })()}</span>
+      ) : d.intent?.body?.trim() ? (
+        <BuildIt d={d} />
+      ) : (
+        <span className="prop-val muted" title="Write the intent first: what this is for, and how you'll know it's done">Needs an intent</span>
+      )}
+    </Prop>
+  );
+  const linearProp = (
+    <Prop label="Linear">
+      {d.linear ? (
+        <span className="prop-issues">
+          <LinearChip l={d.linear} />
+          {(d.linear_also ?? []).map((l) => (
+            <a key={l.key} className="prop-btn" href={l.url || "#"} target="_blank" rel="noreferrer" title={`${l.key}${l.title ? `: ${l.title}` : ""} (open in Linear)`}>
+              <IconIssue size={14} />
+              <span className="prop-text">
+                {l.key}
+                <IconExternal size={11} />
+              </span>
+            </a>
+          ))}
+        </span>
+      ) : (
+        <button className="prop-btn muted" onClick={() => setLinking("")} title="Link a Linear issue to this docket">
+          <IconIssue size={14} /> Link issue
+        </button>
+      )}
+    </Prop>
+  );
+  const callsProp = callable(d) && !data.calls?.length && (
+    <Prop label="Calls">
+      <button className="prop-btn muted" onClick={() => setAddingCall(true)} title="Paste or drop a call's transcript: the Listener reads it against this docket and proposes what it settled">
+        <IconCall size={14} /> Add a call…
+      </button>
+    </Prop>
   );
   const aside = (
         <aside className="props">
@@ -151,44 +365,22 @@ export function DocketScreen({ id, embedded }: { id: string; embedded?: boolean 
               </a>
             </Prop>
           )}
-          {d.protocol !== "review" && d.protocol !== "call" && (
-            <Prop label="Build">
-              {hub.state?.build?.tasks.some((t) => t.docket === d.id) ? (
-                <span className="prop-val">{(() => { const t = hub.state!.build!.tasks.find((x) => x.docket === d.id)!; return `${t.repo} · ${t.state === "active" ? t.phase?.replace("_", " ") : t.state}`; })()}</span>
-              ) : d.intent?.body?.trim() ? (
-                <BuildIt d={d} />
-              ) : (
-                <span className="prop-val muted" title="Write the intent first: what this is for, and how you'll know it's done">Needs an intent</span>
-              )}
-            </Prop>
-          )}
           <ChangesProp d={d} />
-          <Prop label="Linear">
-            {d.linear ? (
-              <span className="prop-issues">
-                <LinearChip l={d.linear} />
-                {(d.linear_also ?? []).map((l) => (
-                  <a key={l.key} className="prop-btn" href={l.url || "#"} target="_blank" rel="noreferrer" title={`${l.key}${l.title ? `: ${l.title}` : ""} (open in Linear)`}>
-                    <IconIssue size={14} />
-                    <span className="prop-text">
-                      {l.key}
-                      <IconExternal size={11} />
-                    </span>
-                  </a>
-                ))}
-              </span>
-            ) : (
-              <button className="prop-btn muted" onClick={() => setLinking("")} title="Link a Linear issue to this docket">
-                <IconIssue size={14} /> Link issue
-              </button>
-            )}
-          </Prop>
-          {callable(d) && !data.calls?.length && (
-            <Prop label="Calls">
-              <button className="prop-btn muted" onClick={() => setAddingCall(true)} title="Paste or drop a call's transcript: the Listener reads it against this docket and proposes what it settled">
-                <IconCall size={14} /> Add a call…
-              </button>
-            </Prop>
+          {foldLinks ? (
+            <details className="props-link-fold">
+              <summary className="props-link-summary">Link…</summary>
+              <div className="props-link-body">
+                {buildProp}
+                {linearProp}
+                {callsProp}
+              </div>
+            </details>
+          ) : (
+            <>
+              {buildProp}
+              {linearProp}
+              {callsProp}
+            </>
           )}
           {!d.agent && !building && canStartAgent(d) && (
             <Prop label="Agent">
@@ -285,7 +477,7 @@ export function DocketScreen({ id, embedded }: { id: string; embedded?: boolean 
           <MemoryGiven docket={d.id} />
 
           <div className="props-section">Record</div>
-          {ev && !verifying && ev.configured.length > 0 && open && (
+          {ev && ev.configured.length > 0 && ev.checks.length === 0 && !ev.running && open && (
             <Prop label="Checks">
               <button className="prop-btn" onClick={() => void hub.runChecks(d.id).catch(() => {})} title={`Run ${ev.repo}'s checks now: Wheelhouse runs them itself and writes down what it saw`}>
                 <IconPlay size={14} />
@@ -363,30 +555,58 @@ export function DocketScreen({ id, embedded }: { id: string; embedded?: boolean 
           {seg}
           <span className="spacer" />
           <StaleChip live={d.live} />
+          {inspectorBtn}
           {d.live && <PaneButton id={d.id} live={d.live} />}
         </header>
       )}
+      {embedded && (
+        <div className="embedded-head">
+          <a className="row-id" href={`#/d/${d.id}`}>
+            {d.id}
+          </a>
+          {seg}
+          <StaleChip live={d.live} />
+          <span className="spacer" />
+          {inspectorBtn}
+          {d.live && <PaneButton id={d.id} live={d.live} small />}
+          <a className="btn btn-small" href={`#/d/${d.id}`}>
+            Open docket
+          </a>
+        </div>
+      )}
 
       {chatting ? (
-        <ChatView d={d} entries={entries} queued={data.queued ?? []} reload={reload} onArtifact={setViewing} />
+        <ChatView ref={chatRef} d={d} entries={entries} queued={data.queued ?? []} reload={reload} onArtifact={setViewing} />
       ) : (
       <div className="docket-body">
         <div className="docket-main">
           <div className="docket-col">
-          {embedded && (
-            <div className="embedded-head">
-              <a className="row-id" href={`#/d/${d.id}`}>
-                {d.id}
-              </a>
-              <StaleChip live={d.live} />
-              <span className="spacer" />
-              {d.live && <PaneButton id={d.id} live={d.live} small />}
-              <a className="btn btn-small" href={`#/d/${d.id}`}>
-                Open docket
-              </a>
+          <Title ref={titleRef} d={d} onSave={(t) => hub.rename(d.id, t).then(reload)} />
+          {!phone && (
+            <div className="docket-status-bar">
+              <button className="docket-status-pill" onClick={openStatus} title="Change status (S)">
+                <StatusIcon status={d.status} size={12} />
+                {STATUSES.find((s) => s.key === d.status)?.label}
+              </button>
+              {d.live && (
+                <span className={`docket-status-pill live-${d.live.state}`}>
+                  <LiveIcon state={d.live.state} size={12} />
+                  {liveWord(d.live.state)}
+                  {d.live.since ? ` · ${ago(d.live.since)}` : ""}
+                </span>
+              )}
+              {d.hold && (
+                <button className="docket-status-pill held" onClick={() => setSectionTab("verify")}>
+                  <IconPause size={12} /> On hold
+                </button>
+              )}
+              {building && (
+                <span className="docket-status-pill">
+                  <IconBuild size={12} /> Building
+                </span>
+              )}
             </div>
           )}
-          <Title ref={titleRef} d={d} onSave={(t) => hub.rename(d.id, t).then(reload)} />
           {phone && (
             <div className="m-chips">
               <button className="m-chip" onClick={() => menu.open(new DOMRect(), statusItems(d, (s) => hub.setStatus(d.id, s).then(reload)), "Change status")}>
@@ -472,53 +692,97 @@ export function DocketScreen({ id, embedded }: { id: string; embedded?: boolean 
               );
             })}
 
-          <ReviewPanel d={d} />
-          <BuildPanel d={d} />
-          <SubagentsSection d={d} />
           {(hub.state?.messages ?? [])
             .filter((m) => m.docket === d.id)
             .map((m) => (
               <MessageCard key={m.id} m={m} />
             ))}
+          <ReviewPanel d={d} />
+          <BuildPanel d={d} />
+          <SubagentsSection d={d} />
 
-          {d.protocol !== "call" && <IntentSection d={d} entries={entries} onSaved={reload} />}
-          {data.calls && <CallsSection d={d} calls={data.calls} entries={entries} reload={reload} onAdd={callable(d) ? () => setAddingCall(true) : undefined} />}
-          <DecisionsSection decisions={data.decisions ?? []} docket={d.id} repo={ev?.repo ?? null} />
-          {ev && verifying && <VerifySection d={d} ev={ev} onCheck={setCheckOut} />}
-          <ArtifactsSection entries={entries} onOpen={setViewing} />
-
-          <div className="activity-head">
-            <span>Activity</span>
-            {(d.agents?.length ?? 0) > 1 && (
-              <span className="act-agents" role="group" aria-label="Show one agent's activity">
-                <button className={`act-agent-chip${only ? "" : " on"}`} onClick={() => setOnly(null)}>
-                  All
-                </button>
-                {d.agents!.map((a) => (
-                  <button key={a.block} className={`act-agent-chip${only === a.block ? " on" : ""}`} onClick={() => setOnly(only === a.block ? null : a.block)} title={`${appName(a.app)} in ${runtimeTitle(runtimeOf(a.block))}${a.on ? "" : `, left${a.left ? `: ${a.left}` : ""}`}`}>
-                    <AppAvatar app={a.app} size={13} /> {agentLabel(a)}
-                  </button>
-                ))}
-              </span>
-            )}
-            <span className="spacer" />
-            <button className={`verify-chip ${verify.ok ? "ok" : "bad"}`} onClick={() => setRecord(true)} title={verify.ok ? `Every entry's id, chain link and signature checks. Head ${verify.head}. Open the record.` : verify.problems.join("\n")}>
-              <IconShield size={13} /> {verify.ok ? `Verified · ${verify.entries} signed` : "Record doesn't check"}
+          <div className="docket-tabs" role="tablist" aria-label="Docket sections">
+            <button role="tab" aria-selected={sectionTab === "activity"} className={`docket-tab${sectionTab === "activity" ? " on" : ""}`} onClick={() => setSectionTab("activity")}>
+              <span>Activity</span>
+              {counts.activity > 0 && <span className="docket-tab-badge">{counts.activity}</span>}
             </button>
-          </div>
-          <div className="activity">
-            {!earlier && entries.length > 200 && (
-              <button className="btn btn-small btn-ghost act-earlier" onClick={() => setEarlier(true)}>
-                Show {entries.length - 150} earlier entries
+            {d.protocol !== "call" && (
+              <button role="tab" aria-selected={sectionTab === "intent"} className={`docket-tab${sectionTab === "intent" ? " on" : ""}`} onClick={() => setSectionTab("intent")}>
+                <span>Intent</span>
+                {counts.intent && <span className="docket-tab-dot" aria-label="Has intent" />}
               </button>
             )}
-            {(earlier || entries.length <= 200 ? entries : entries.slice(-150))
-              .filter((e) => !only || entryBlock(e) === only)
-              .map((e) => (
-              <Activity key={e.seq} e={e} d={d} entries={entries} owner={hub.state?.owner || "you"} me={hub.state?.team?.workspace?.you} onOpen={setViewing} onCheck={setCheckOut} />
-            ))}
+            <button role="tab" aria-selected={sectionTab === "calls"} className={`docket-tab${sectionTab === "calls" ? " on" : ""}`} onClick={() => setSectionTab("calls")}>
+              <span>Calls</span>
+              {counts.calls > 0 && <span className="docket-tab-badge">{counts.calls}</span>}
+            </button>
+            <button role="tab" aria-selected={sectionTab === "decisions"} className={`docket-tab${sectionTab === "decisions" ? " on" : ""}`} onClick={() => setSectionTab("decisions")}>
+              <span>Decisions</span>
+              {counts.decisions > 0 && <span className="docket-tab-badge">{counts.decisions}</span>}
+            </button>
+            <button role="tab" aria-selected={sectionTab === "verify"} className={`docket-tab${sectionTab === "verify" ? " on" : ""}`} onClick={() => setSectionTab("verify")}>
+              <span>Verify</span>
+              {counts.verifyStatus !== "none" && <span className={`docket-tab-dot st-${counts.verifyStatus}`} aria-label={counts.verifyStatus} />}
+              {counts.verify > 0 && <span className="docket-tab-badge">{counts.verify}</span>}
+            </button>
+            <button role="tab" aria-selected={sectionTab === "artifacts"} className={`docket-tab${sectionTab === "artifacts" ? " on" : ""}`} onClick={() => setSectionTab("artifacts")}>
+              <span>Artifacts</span>
+              {counts.artifacts > 0 && <span className="docket-tab-badge">{counts.artifacts}</span>}
+            </button>
           </div>
-          <Composer ref={composerRef} d={d} onDone={reload} />
+
+          <div className="docket-tab-panel" role="tabpanel">
+            {sectionTab === "activity" && (
+              <>
+                <div className="activity-head">
+                  <span>Activity</span>
+                  {(d.agents?.length ?? 0) > 1 && (
+                    <span className="act-agents" role="group" aria-label="Show one agent's activity">
+                      <button className={`act-agent-chip${only ? "" : " on"}`} onClick={() => setOnly(null)}>
+                        All
+                      </button>
+                      {d.agents!.map((a) => (
+                        <button key={a.block} className={`act-agent-chip${only === a.block ? " on" : ""}`} onClick={() => setOnly(only === a.block ? null : a.block)} title={`${appName(a.app)} in ${runtimeTitle(runtimeOf(a.block))}${a.on ? "" : `, left${a.left ? `: ${a.left}` : ""}`}`}>
+                          <AppAvatar app={a.app} size={13} /> {agentLabel(a)}
+                        </button>
+                      ))}
+                    </span>
+                  )}
+                  <span className="spacer" />
+                  <button className={`verify-chip ${verify.ok ? "ok" : "bad"}`} onClick={() => setRecord(true)} title={verify.ok ? `Every entry's id, chain link and signature checks. Head ${verify.head}. Open the record.` : verify.problems.join("\n")}>
+                    <IconShield size={13} /> {verify.ok ? `Verified · ${verify.entries} signed` : "Record doesn't check"}
+                  </button>
+                </div>
+                <div className="activity">
+                  {!earlier && entries.length > 200 && (
+                    <button className="btn btn-small btn-ghost act-earlier" onClick={() => setEarlier(true)}>
+                      Show {entries.length - 150} earlier entries
+                    </button>
+                  )}
+                  {(earlier || entries.length <= 200 ? entries : entries.slice(-150))
+                    .filter((e) => !only || entryBlock(e) === only)
+                    .map((e) => (
+                      <Activity key={e.seq} e={e} d={d} entries={entries} owner={hub.state?.owner || "you"} me={hub.state?.team?.workspace?.you} onOpen={setViewing} onCheck={setCheckOut} />
+                    ))}
+                </div>
+                <Composer ref={composerRef} d={d} onDone={reload} />
+              </>
+            )}
+            {sectionTab === "intent" && d.protocol !== "call" && <IntentSection d={d} entries={entries} onSaved={reload} />}
+            {sectionTab === "calls" && <CallsSection d={d} calls={data.calls ?? []} entries={entries} reload={reload} onAdd={callable(d) ? () => setAddingCall(true) : undefined} />}
+            {sectionTab === "decisions" && <DecisionsSection decisions={data.decisions ?? []} docket={d.id} repo={ev?.repo ?? null} showEmpty />}
+            {sectionTab === "verify" && <VerifySection d={d} ev={ev} onCheck={setCheckOut} />}
+            {sectionTab === "artifacts" &&
+              (counts.artifacts > 0 ? (
+                <ArtifactsSection entries={entries} onOpen={setViewing} />
+              ) : (
+                <section className="artifacts">
+                  <div className="empty-inline">
+                    <span className="empty-inline-text">No artifacts yet</span>
+                  </div>
+                </section>
+              ))}
+          </div>
           </div>
         </div>
 
@@ -529,7 +793,7 @@ export function DocketScreen({ id, embedded }: { id: string; embedded?: boolean 
             </Sheet>
           )
         ) : (
-          aside
+          inspector && aside
         )}
       </div>
       )}
@@ -1075,22 +1339,36 @@ const Title = forwardRef<{ edit: () => void }, { d: Docket; onSave: (t: string) 
       />
     );
   return (
-    <h1 className="title" onClick={() => (setValue(d.title), setEditing(true))} title="Rename (R)">
+    <h1 className="title" onClick={() => (setValue(d.title), setEditing(true))} title="Rename (⇧R)">
       <TitleText d={d} />
     </h1>
   );
 });
 
-/** The note box, and more (src/compose.rs): `@agent` instructs one, `/ask` asks them, `/decide` records a decision, `/task` adds an agent. */
+/** The note box, and more (src/compose.rs): defaults to messaging the attached agent when one is present, or leaving an explicit note on the record. */
 const Composer = forwardRef<HTMLTextAreaElement, { d: Docket; onDone: () => void }>(function Composer({ d, onDone }, ref) {
   const hub = useHub();
   const toast = useToast();
+  const active = liveAgents(d);
+  const attached = agentsOn(d);
+  const hasAgent = active.length > 0 || !!d.agent || (d.agents?.length ?? 0) > 0;
+  const leadAgent = active[0] ?? attached[0] ?? d.agents?.[0] ?? null;
+  const leadHandle = leadAgent
+    ? atName(leadAgent)
+    : d.agent
+      ? (d.agent.pane?.trim() || (d.agent.app === "claude-code" ? "claude" : d.agent.app)).split(/\s+/).join("-").toLowerCase()
+      : null;
+  const targetName = active.length > 1 && leadAgent ? agentLabel(leadAgent) : appName(leadAgent?.app ?? d.agent?.app);
+  const [mode, setMode] = useState<ComposeMode>(() => (hasAgent ? "agent" : "note"));
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const [tray, setTray] = useState<TrayItem[]>([]);
   const [dragging, setDragging] = useState(false);
   const picker = useRef<HTMLInputElement>(null);
   const trayOk = trayState(tray);
+  useEffect(() => {
+    setMode(hasAgent ? "agent" : "note");
+  }, [d.id, hasAgent]);
   // The tray as it is now, for handlers made on an earlier render.
   const trayNow = useRef(tray);
   trayNow.current = tray;
@@ -1112,10 +1390,12 @@ const Composer = forwardRef<HTMLTextAreaElement, { d: Docket; onDone: () => void
     return () => window.removeEventListener("wh-share-images", take);
   }, [d.id]);
   const [pick, setPick] = useState(0);
-  const kind = composeKind(text);
+  const effectiveMode: ComposeMode = hasAgent ? mode : "note";
+  const payload = prepareComposePayload(text, effectiveMode, leadHandle);
+  const kind = text.trim() ? composeKind(payload) : effectiveMode === "agent" ? "instruct" : "note";
   const sugg = suggestions(text, d);
   const staleWhy = staleReason(hub.state, d.live);
-  const warn = composeWarning(text, d, (a) => staleReason(hub.state, a.live));
+  const warn = text.trim() ? composeWarning(payload, d, (a) => staleReason(hub.state, a.live)) : null;
   useEffect(() => {
     const done = (e: Event) => (e as CustomEvent<string>).detail === d.id && setText((t) => (composeKind(t) === "task" ? "" : t));
     window.addEventListener("wh-task-started", done);
@@ -1123,7 +1403,7 @@ const Composer = forwardRef<HTMLTextAreaElement, { d: Docket; onDone: () => void
   }, [d.id]);
   const complete = (s: Suggestion) => (setText(s.insert), setPick(0));
   const send = () => {
-    const t = text.trim();
+    const t = prepareComposePayload(text, effectiveMode, leadHandle);
     if ((!t && !tray.length) || busy || !trayOk.ok) return;
     setBusy(true);
     const sending = tray;
@@ -1159,6 +1439,30 @@ const Composer = forwardRef<HTMLTextAreaElement, { d: Docket; onDone: () => void
         add(files);
       }}
     >
+      {hasAgent && (
+        <div className="composer-mode">
+          <span className="composer-mode-seg" role="tablist" aria-label="Composer target">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={effectiveMode === "agent"}
+              className={`mode-agent${effectiveMode === "agent" ? " on" : ""}`}
+              onClick={() => setMode("agent")}
+            >
+              Message {targetName}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={effectiveMode === "note"}
+              className={effectiveMode === "note" ? " on" : ""}
+              onClick={() => setMode("note")}
+            >
+              Note on record
+            </button>
+          </span>
+        </div>
+      )}
       {sugg.length > 0 && (
         <div className="compose-sugg" role="listbox" aria-label="Commands and agents">
           {sugg.map((s, i) => (
@@ -1171,7 +1475,11 @@ const Composer = forwardRef<HTMLTextAreaElement, { d: Docket; onDone: () => void
       )}
       <textarea
         ref={ref}
-        placeholder="Leave a note… (Markdown) · @agent, /ask, /decide, /task"
+        placeholder={
+          effectiveMode === "agent"
+            ? `Message ${targetName}… · /ask, /decide, /task`
+            : "Note on record… (Markdown) · @agent, /ask, /decide, /task"
+        }
         value={text}
         rows={text.split("\n").length > 2 ? 5 : 2}
         onChange={(e) => (setText(e.target.value), setPick(0))}
@@ -1206,7 +1514,15 @@ const Composer = forwardRef<HTMLTextAreaElement, { d: Docket; onDone: () => void
             e.target.value = "";
           }}
         />
-        <span className={warn || !trayOk.ok ? "small compose-warn" : "muted small"}>{warn?.text ?? trayOk.why ?? (tray.length ? imagesHint(kind, tray.length) : composeHint(kind, d.id))}</span>
+        <span className={warn || !trayOk.ok ? "small compose-warn" : "muted small"}>
+          {warn?.text ??
+            trayOk.why ??
+            (tray.length
+              ? imagesHint(kind, tray.length)
+              : effectiveMode === "agent" && kind === "instruct"
+                ? `Sends to ${targetName}, queued while it works`
+                : composeHint(kind, d.id))}
+        </span>
         <span className="spacer" />
         <button className="btn btn-primary btn-small" disabled={(!text.trim() && !tray.length) || busy || !!warn?.blocked || !trayOk.ok} title={warn?.blocked ? warn.text : undefined} onClick={send}>
           {composeButton(kind)} <Kbd>⌘↩</Kbd>

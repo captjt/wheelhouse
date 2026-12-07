@@ -79,6 +79,26 @@ export function IntentSection({ d, entries, onSaved }: { d: Docket; entries: Ent
       (e: Error) => toast(e.message, "error"),
     );
 
+  if (!intent?.body.trim() && !editing) {
+    return (
+      <section className="intent intent-folded">
+        <div className="empty-inline">
+          <span className="empty-inline-text">No intent yet</span>
+          <span className="spacer" />
+          {versions.length > 0 && (
+            <button className="btn btn-ghost btn-small" onClick={() => setHistory(true)}>
+              <IconHistory size={13} /> History
+            </button>
+          )}
+          <button className="btn btn-ghost btn-small" onClick={edit} title="Write what this docket is for, how you'll know it's done, and what's out of scope">
+            Add intent
+          </button>
+        </div>
+        {history && <IntentHistory d={d} me={me} versions={versions} onClose={() => setHistory(false)} />}
+      </section>
+    );
+  }
+
   return (
     <section className={`intent${editing ? " editing" : ""}`}>
       <div className="intent-head">
@@ -213,13 +233,26 @@ function IntentHistory({ d, me, versions, onClose }: { d: Docket; me?: string | 
 /** Decisions in force: what an agent asked you, and the answer that stands.
  * An answered one can stand for its repo: it goes in the repo's notes, so
  * later briefs there carry it. */
-export function DecisionsSection({ decisions, docket, repo }: { decisions: Decision[]; docket?: string; repo?: string | null }) {
+export function DecisionsSection({ decisions, docket, repo, showEmpty }: { decisions: Decision[]; docket?: string; repo?: string | null; showEmpty?: boolean }) {
   const toast = useToast();
   // What you made standing here, and what the hub refused, by decision.
   const [made, setMade] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState<string | null>(null);
   const [err, setErr] = useState<Record<string, string>>({});
-  if (!decisions.length) return null;
+  if (!decisions.length) {
+    if (!showEmpty) return null;
+    return (
+      <section className="decisions decisions-folded">
+        <div className="empty-inline">
+          <span className="empty-inline-text">No decisions yet</span>
+          <span className="spacer" />
+          <span className="muted small">
+            Use <code>/decide</code> in Activity
+          </span>
+        </div>
+      </section>
+    );
+  }
   const open = decisions.filter((d) => !d.answer).length;
   const stand = (key: string) => {
     if (!docket || busy) return;

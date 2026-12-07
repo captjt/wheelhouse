@@ -10,19 +10,49 @@ import { cantRun, checkState, checkWord, duration, independence, notRun, shortSh
  * itself, the checker's verdicts, and whether it's held or was closed on
  * your word. Hidden when there's nothing to say (see `verifyShown`).
  */
-export function VerifySection({ d, ev, onCheck }: { d: Docket; ev: Evidence; onCheck: (c: CheckRun) => void }) {
+export function VerifySection({ d, ev, onCheck }: { d: Docket; ev?: Evidence | null; onCheck: (c: CheckRun) => void }) {
   const hub = useHub();
   const [busy, setBusy] = useState(false);
-  const why = cantRun(ev);
+  const why = ev ? cantRun(ev) : "No witnessed checks configured";
   const run = () => {
     if (busy || why) return;
     setBusy(true);
     hub.runChecks(d.id).catch(() => {}).finally(() => setBusy(false));
   };
+  // Closed with nothing witnessed behind it: your word is what it rests on.
+  const word = !!ev?.closed_on && d.status === "done";
+  const hasAnything = !!ev && (ev.checks.length > 0 || ev.evidence.length > 0 || ev.verdicts.length > 0 || !!ev.hold || ev.running || word);
+  if (!hasAnything) {
+    const configured = ev?.configured ?? [];
+    if (configured.length > 0) {
+      return (
+        <section className="verify verify-folded" id="verify">
+          <div className="empty-inline">
+            <span className="empty-inline-text">
+              No checks run yet · {configured.map((c) => c.name).join(", ")}
+            </span>
+            <span className="spacer" />
+            <button className="btn btn-ghost btn-small" onClick={run} disabled={!!why || busy} title={why ?? `Run ${configured.map((c) => c.name).join(", ")} now`}>
+              <IconPlay size={12} /> Run checks
+            </button>
+          </div>
+        </section>
+      );
+    }
+    return (
+      <section className="verify verify-folded" id="verify">
+        <div className="empty-inline">
+          <span className="empty-inline-text">No witnessed checks configured</span>
+          <span className="spacer" />
+          <a className="btn btn-ghost btn-small" href="#/settings/repos" title={why ?? "Configure witnessed checks in Settings"}>
+            Open Settings
+          </a>
+        </div>
+      </section>
+    );
+  }
   const pending = ev.needs || ev.checks.length > 0 || ev.running ? notRun(ev) : [];
   const showChecks = ev.checks.length > 0 || pending.length > 0 || ev.running;
-  // Closed with nothing witnessed behind it: your word is what it rests on.
-  const word = !!ev.closed_on && d.status === "done";
   const required = ev.checks.filter((c) => c.required);
   const meta = [
     ev.repo,
@@ -97,8 +127,8 @@ export function VerifySection({ d, ev, onCheck }: { d: Docket; ev: Evidence; onC
               ))}
             </ul>
           ) : (
-            <div className="vf-none">
-              Nothing yet but what was said. Its intent has acceptance items, so it closes on a passing check or a merged PR, or on your word.
+            <div className="empty-inline">
+              <span className="empty-inline-text">No witnessed evidence yet — closes on a passing check, merged PR, or your word</span>
             </div>
           )}
         </div>
@@ -128,9 +158,10 @@ export function VerifySection({ d, ev, onCheck }: { d: Docket; ev: Evidence; onC
         </div>
       )}
       {ev.configured.length === 0 && ev.needs && (
-        <div className="vf-none">
-          {why}.{" "}
-          <a className="act-link" href="#/settings/repos">
+        <div className="empty-inline">
+          <span className="empty-inline-text">No witnessed checks configured</span>
+          <span className="spacer" />
+          <a className="btn btn-ghost btn-small" href="#/settings/repos" title={why ?? undefined}>
             Open Settings
           </a>
         </div>

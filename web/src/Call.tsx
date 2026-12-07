@@ -19,6 +19,21 @@ export function CallsSection({ d, calls, entries, reload, onAdd }: { d: Docket; 
     return () => window.clearInterval(t);
   }, [reading, reload]);
   const own = d.protocol === "call";
+  if (calls.length === 0) {
+    return (
+      <section className="calls calls-folded">
+        <div className="empty-inline">
+          <span className="empty-inline-text">{own ? "No proposals yet" : "No calls yet"}</span>
+          <span className="spacer" />
+          {onAdd && (
+            <button className="btn btn-ghost btn-small" onClick={onAdd} title="Paste or drop a call's transcript: the Listener reads it against this docket">
+              Add a call
+            </button>
+          )}
+        </div>
+      </section>
+    );
+  }
   return (
     <section className="calls">
       <div className="intent-head">
