@@ -18,7 +18,7 @@ import Testing
     #expect(fallback.desktop.groupBy == .attention)
     #expect(fallback.desktop.orderBy == .updated)
     #expect(fallback.desktop.rowFields == [.id, .status, .session, .agent, .turns, .age, .note])
-    #expect(fallback.desktop.sidebarOrder == ["inbox", "reviews", "builds", "active", "all", "done", "agents", "team", "memory", "recap"])
+    #expect(fallback.desktop.sidebarOrder == ["inbox", "reviews", "builds", "active", "all", "done", "agents", "traffic", "team", "memory", "recap"])
     #expect(fallback.desktop.sidebarHidden.isEmpty)
     #expect(fallback.desktop.pinnedViews == ["waiting-on-me", "building", "reviewing", "stalled", "by-repo"])
     #expect(fallback.desktop.pinnedSessions.isEmpty)

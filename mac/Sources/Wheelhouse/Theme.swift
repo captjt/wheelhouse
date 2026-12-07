@@ -646,7 +646,7 @@ struct SavedView: Identifiable, Equatable, Hashable, Sendable {
 /// All 15 `ui.desktop.*` settings matching the hub's Display schema.
 struct DesktopUiPrefs: Equatable, Sendable {
     static let defaultRowFields: [UiRowField] = [.id, .status, .session, .agent, .turns, .age, .note]
-    static let defaultSidebarOrder: [String] = ["inbox", "reviews", "builds", "active", "all", "done", "agents", "team", "memory", "recap"]
+    static let defaultSidebarOrder: [String] = ["inbox", "reviews", "builds", "active", "all", "done", "agents", "traffic", "team", "memory", "recap"]
     static let defaultPinnedViews: [String] = ["waiting-on-me", "building", "reviewing", "stalled", "by-repo"]
     static let defaultDocketTabs: [String] = ["activity", "intent", "calls", "decisions", "verify", "artifacts"]
 

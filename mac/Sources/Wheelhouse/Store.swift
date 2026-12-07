@@ -121,6 +121,12 @@ final class Store {
     private(set) var memoryChanges = 0
     /// Bumps when settings changed on disk, in the CLI, or in another app.
     private(set) var settingsChanges = 0
+    /// Bumps on an event that may move Traffic: a message sent, an agent's
+    /// state (a message's status changes with it), a docket's change.
+    private(set) var trafficChanges = 0
+    /// Bumps when anything may have changed unseen (following the hub
+    /// again): Traffic reads its window whole, not only past its cursor.
+    private(set) var trafficResets = 0
     private(set) var lastSettingsEvent: SettingsEvent?
     /// Monotonic log of recent `settings` and reconnect events so fast bursts
     /// never overwrite an unread event's `changed` keys before Settings drains them.
@@ -266,6 +272,12 @@ final class Store {
         }
     }
 
+    /// Whether an event may move Traffic (web/src/Traffic.tsx reads again on
+    /// the same): a message, an agent's state, a docket's or a turn's change.
+    nonisolated static func movesTraffic(_ ev: JSON) -> Bool {
+        ["message", "live", "docket", "turn", "needs", "notify"].contains(ev["type"].str ?? "")
+    }
+
     /// Whether any of `ids` is a repo's memory docket (src/memory.rs opens
     /// "Memory: <repo>", protocol none), as the web app tells (Memory.tsx).
     nonisolated static func touchesMemory(_ ids: Set<String>, _ state: HubState?) -> Bool {
@@ -277,6 +289,7 @@ final class Store {
 
     func heard(_ ev: JSON) {
         if ["needs", "notify"].contains(ev["type"].str) { hurry = true }
+        if Self.movesTraffic(ev) { trafficChanges += 1 }
         switch Self.reach(ev) {
         case let .dockets(ids):
             named.formUnion(ids)
@@ -301,6 +314,7 @@ final class Store {
         case .everything:
             everyone = true
             epoch += 1
+            trafficResets += 1
             memoryChanges += 1
             settingsChanges += 1
             let sEv = SettingsEvent(seq: settingsChanges, version: 0, changed: [], broken: nil, isReconnect: true)

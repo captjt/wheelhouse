@@ -126,6 +126,12 @@ struct PaletteOverlay: View {
             default: ""
             }
             out.append(Command(id: "go-\(key)", group: "Go to", label: p.title, symbol: p.symbol, hint: "⌘\(i + 1)", keywords: keywords) { reveal(); nav.go(p) })
+            if p == .agents {
+                // No ⌘ number (Place.goOnly): G then its key.
+                for (q, k) in Place.goOnly {
+                    out.append(Command(id: "go-\(k)", group: "Go to", label: q.title, symbol: q.symbol, hint: "G \(k.uppercased())", keywords: q == .traffic ? "traffic messages agents talking live flow graph" : "") { reveal(); nav.go(q) })
+                }
+            }
             if p == .agents, let t = store.state?.team, t.inOne {
                 out.append(Command(id: "go-t", group: "Go to", label: t.name, symbol: Place.team.symbol, hint: "G T", keywords: "team workspace shared") { reveal(); nav.go(.team) })
             }

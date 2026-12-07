@@ -121,6 +121,10 @@ struct RecordSheet: View {
         }
         .frame(minWidth: 820, idealWidth: 920, minHeight: 600, idealHeight: 760)
         .task {
+            // A snapshot waits for the record, not its spinner.
+            let key = "record:\(id)"
+            Snapshot.pending.insert(key)
+            defer { Snapshot.pending.remove(key) }
             do {
                 let r = try await store.hub.get("/api/dockets/\(id)/record")
                 let es = r["entries"].array.map(Entry.init)

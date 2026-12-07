@@ -7,6 +7,19 @@ import SwiftUI
 /// never takes the keyboard.
 @MainActor
 enum Snapshot {
+    /// Loads still on their way (a record, Traffic's first read): a shot waits
+    /// for none before it's taken, so it never catches a spinner. A view adds
+    /// its key while it loads and removes it when done, failed or not.
+    static var pending = Set<String>()
+
+    /// Wait until nothing's loading (at most `limit` seconds), then a frame for it to paint.
+    private static func settled(limit: Double = 15) async {
+        let until = Date().addingTimeInterval(limit)
+        while !pending.isEmpty, Date() < until { try? await Task.sleep(for: .milliseconds(100)) }
+        if !pending.isEmpty { print("still loading after \(Int(limit))s: \(pending.sorted().joined(separator: ", "))") }
+        try? await Task.sleep(for: .milliseconds(300))
+    }
+
     static var requested: URL? {
         let a = CommandLine.arguments
         guard let i = a.firstIndex(of: "--snapshot"), i + 1 < a.count else { return nil }
@@ -65,6 +78,8 @@ enum Snapshot {
         },
         Shot(name: "saved-views", place: .saved("by-repo")),
         Shot(name: "recap", place: .recap),
+        // Traffic: who's talking to whom, and every message beside it.
+        Shot(name: "traffic", place: .traffic),
         // Memory: a repo's list with one open, and the map (`WH_SNAP_MEMORY`: a memory's id).
         Shot(name: "memory", place: .memory) { nav in
             UserDefaults.standard.set("list", forKey: "memory:mode")
@@ -346,6 +361,7 @@ enum Snapshot {
                     if shot.target == .markup || shot.target == .compare { fixtureWindow = await imagesFixture(shot.target) }
                     shot.setup(nav)
                     try? await Task.sleep(for: .seconds(shot.optIn ? 2.4 : 1.8))
+                    await settled()
                     guard let main = mainWindow else {
                         print("no main window among \(NSApp.windows.map { "\($0.identifier?.rawValue ?? "-") \($0.title)" })")
                         continue
