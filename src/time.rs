@@ -13,9 +13,11 @@ pub fn ms_ago(secs: i64) -> String {
     at_ms(OffsetDateTime::now_utc() - time::Duration::seconds(secs))
 }
 
-/// A Unix time in milliseconds, as `now_ms` writes one.
+/// A Unix time in milliseconds, as `now_ms` writes one; `None` for a time
+/// RFC 3339 can't write (a year before 0 or after 9999), which only untrusted
+/// input asks for.
 pub fn from_unix_ms(ms: i64) -> Option<String> {
-    OffsetDateTime::from_unix_timestamp_nanos(ms as i128 * 1_000_000).ok().map(at_ms)
+    OffsetDateTime::from_unix_timestamp_nanos(ms as i128 * 1_000_000).ok().filter(|t| (0..=9999).contains(&t.year())).map(at_ms)
 }
 
 fn at_ms(t: OffsetDateTime) -> String {

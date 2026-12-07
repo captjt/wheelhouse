@@ -805,6 +805,39 @@ step_send_unreachable_retries() {
 }
 run_step "Herdr send unreachable retries and delivers once (PB-6)" step_send_unreachable_retries
 
+# Traffic (GET /api/traffic) shows the messages just delivered across
+# runtimes, Rex to Herdr, and reading it, or one message whole, changes nothing.
+step_traffic_reads_only() {
+  local tr mid row before after one cur again
+  tr=$(api "$base/api/traffic?window=3600") || { fail "GET /api/traffic failed"; return 1; }
+  mid=$(jq -r '[.messages[] | select(.from_block == "block:builder-2" and .to_block == "herdr:t2" and .status == "delivered")][0].id // empty' <<<"$tr")
+  [ -n "$mid" ] || { fail "Traffic doesn't show a delivered message from block:builder-2 to herdr:t2: $(jq -c '[.messages[] | {id, from_block, to_block, status}]' <<<"$tr")"; return 1; }
+  row=$(jq -c --argjson m "$mid" '.messages[] | select(.id == $m) | {from_app, to_app, size, has_body: has("body")}' <<<"$tr")
+  if ! jq -e '.size > 0 and (.has_body | not) and .to_app != null' <<<"$row" >/dev/null; then
+    fail "Traffic's row for #$mid should carry an excerpt and size, an app, and no body; got $row"
+    return 1
+  fi
+  before=$(sqlite3 "$t/state/wheelhouse.db" "SELECT status || '|' || updated_at FROM messages WHERE id = $mid")
+  one=$(api "$base/api/traffic/messages/$mid") || { fail "GET /api/traffic/messages/$mid failed"; return 1; }
+  jq -e '.body | length > 0' <<<"$one" >/dev/null || { fail "one message from Traffic has no body: $one"; return 1; }
+  # Asked as the receiver's own pane (?block=), which is what marks a message read in /api/messages/N.
+  api "$base/api/traffic/messages/$mid?block=herdr:t2" >/dev/null || { fail "GET /api/traffic/messages/$mid?block=herdr:t2 failed"; return 1; }
+  after=$(sqlite3 "$t/state/wheelhouse.db" "SELECT status || '|' || updated_at FROM messages WHERE id = $mid")
+  [ "$before" = "$after" ] || { fail "reading #$mid in Traffic changed it: $before -> $after"; return 1; }
+  # From its cursor on (inclusive: rows at the cursor's own millisecond come
+  # back, so none is missed), nothing has changed since the first read.
+  cur=$(jq -r .cursor <<<"$tr")
+  again=$(api "$base/api/traffic?window=3600&after=$(jq -rn --arg c "$cur" '$c | @uri')") || { fail "GET /api/traffic?after= failed"; return 1; }
+  local moved
+  moved=$(jq -c --argjson was "$tr" '[.messages[] | . as $m | select(($was.messages[] | select(.id == $m.id) | [.status, .updated_at]) != [$m.status, $m.updated_at])] | map(.id)' <<<"$again")
+  [ "$moved" = "[]" ] || { fail "messages changed while only Traffic read them: $moved"; return 1; }
+  [ "$(jq '[.messages[] | select(.updated_at < $c)] | length' --arg c "$cur" <<<"$again")" = 0 ] || { fail "an after-read returned rows from before its cursor"; return 1; }
+  [ "$(code "$base/api/traffic?after=1%27%20OR%201=1")" = 400 ] || { fail "a bad Traffic cursor wasn't refused with 400"; return 1; }
+  [ "$(code "$base/api/traffic/bodies/$mid")" = 404 ] || { fail "an unknown Traffic kind wasn't 404"; return 1; }
+  ok "Traffic shows #$mid, Rex to Herdr, delivered; reading it whole left it as it was"
+}
+run_step "Traffic shows delivered messages and changes nothing" step_traffic_reads_only
+
 step_rex_not_installed() {
   check_rex_missing() {
     local ebase=$1 elog=$2

@@ -36,6 +36,18 @@ pub struct Message {
     pub entry: Option<String>,
 }
 
+/// A prompt you queued for an agent, as the Traffic view shows it.
+#[derive(Clone, Debug)]
+pub struct TrafficPrompt {
+    pub id: i64,
+    pub docket: String,
+    pub block: String,
+    pub body: String,
+    pub status: String,
+    pub created_at: String,
+    pub sent_at: Option<String>,
+}
+
 pub struct Store {
     conn: Connection,
     /// Every docket's state, parsed, once `states` has read them: every
@@ -139,6 +151,9 @@ CREATE TABLE IF NOT EXISTS prompt_queue (  -- what you sent an agent while it wo
   sent_at TEXT
 );
 CREATE INDEX IF NOT EXISTS messages_status ON messages(status);
+-- Traffic's reads (src/traffic.rs): what changed since a cursor, what was sent in a window.
+CREATE INDEX IF NOT EXISTS messages_updated ON messages(updated_at);
+CREATE INDEX IF NOT EXISTS messages_created ON messages(created_at);
 CREATE INDEX IF NOT EXISTS prompt_queue_status ON prompt_queue(status);
 CREATE TABLE IF NOT EXISTS team_outbox (  -- entries signed for a workspace, sent in order (docs/teams.md)
   n INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -662,9 +677,60 @@ impl Store {
     }
 
     pub fn messages_where(&self, cond: &str, args: impl rusqlite::Params) -> Result<Vec<Message>> {
+        self.messages_query(&format!("WHERE {cond} ORDER BY id"), args)
+    }
+
+    /// Messages the Traffic view shows (`crate::traffic`): with `after`,
+    /// every one changed at or since it (oldest change first); without, the
+    /// newest created at or since `since`, and every one still in flight.
+    /// At most `limit`.
+    pub fn messages_traffic(&self, since: &str, after: Option<&str>, limit: usize) -> Result<Vec<Message>> {
+        let limit = limit as i64;
+        match after {
+            Some(a) => self.messages_query("WHERE updated_at >= ?1 ORDER BY updated_at, id LIMIT ?2", params![a, limit]),
+            None => self.messages_query("WHERE created_at >= ?1 OR status IN ('queued', 'open', 'waiting') ORDER BY id DESC LIMIT ?2", params![since, limit]),
+        }
+    }
+
+    /// The latest time any message changed, if there's one.
+    pub fn messages_changed_last(&self) -> Result<Option<String>> {
+        Ok(self.conn.query_row("SELECT MAX(updated_at) FROM messages", [], |r| r.get(0))?)
+    }
+
+    /// Prompts you queued for agents (`prompt_queue`) created at or since
+    /// `since`, and every one not typed in yet: newest first, at most `limit`.
+    pub fn prompts_traffic(&self, since: &str, after: Option<&str>, limit: usize) -> Result<Vec<TrafficPrompt>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, docket, block, body, status, created_at, sent_at FROM prompt_queue
+             WHERE created_at >= ?1 OR status IN ('queued', 'sending') OR (?3 IS NOT NULL AND sent_at >= ?3)
+             ORDER BY id DESC LIMIT ?2",
+        )?;
+        let rows = st.query_map(params![since, limit as i64, after], |r| {
+            Ok(TrafficPrompt { id: r.get(0)?, docket: r.get(1)?, block: r.get(2)?, body: r.get(3)?, status: r.get(4)?, created_at: r.get(5)?, sent_at: r.get(6)? })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// A prompt queued long ago, for tests of what a window holds.
+    #[cfg(test)]
+    pub fn backdate_prompt(&self, id: i64, created_at: &str) -> Result<()> {
+        self.conn.execute("UPDATE prompt_queue SET created_at = ?2 WHERE id = ?1", params![id, created_at])?;
+        Ok(())
+    }
+
+    /// One prompt you queued, whatever became of it.
+    pub fn prompt(&self, id: i64) -> Result<Option<TrafficPrompt>> {
+        let mut st = self.conn.prepare("SELECT id, docket, block, body, status, created_at, sent_at FROM prompt_queue WHERE id = ?1")?;
+        let mut rows = st.query_map(params![id], |r| {
+            Ok(TrafficPrompt { id: r.get(0)?, docket: r.get(1)?, block: r.get(2)?, body: r.get(3)?, status: r.get(4)?, created_at: r.get(5)?, sent_at: r.get(6)? })
+        })?;
+        Ok(rows.next().transpose()?)
+    }
+
+    fn messages_query(&self, tail: &str, args: impl rusqlite::Params) -> Result<Vec<Message>> {
         let sql = format!(
             "SELECT id, docket, seq, from_addr, from_block, to_addr, to_block, subject, body, options, reply_to, choice, status, why, created_at, updated_at, preview, entry
-             FROM messages WHERE {cond} ORDER BY id"
+             FROM messages {tail}"
         );
         let mut st = self.conn.prepare(&sql)?;
         let rows = st.query_map(args, |r| {
