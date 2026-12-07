@@ -158,12 +158,20 @@ impl Mode {
         }
     }
 
+    /// Effective hub-level mode: `WH_MEMORY_MODE` wins over `memory.mode` in `settings.json`.
+    pub fn hub_setting() -> Option<Mode> {
+        if let Ok(s) = std::env::var("WH_MEMORY_MODE") {
+            return Some(Mode::parse(&s).unwrap_or(Mode::Off));
+        }
+        crate::settings::get_setting(&["memory", "mode"]).and_then(|v| v.as_str().map(|s| Mode::parse(s).unwrap_or(Mode::Off)))
+    }
+
     /// Off when the hub says off; else the session's mode when its agent named
     /// one, else the hub's, else `recall`.
     pub fn pick(asked: Option<&str>) -> Mode {
         // Set but not a mode (a typo): off, rather than guess. The hub's off
         // is off for every session, whatever a pane asks.
-        let hub = std::env::var("WH_MEMORY_MODE").ok().map(|s| Mode::parse(&s).unwrap_or(Mode::Off));
+        let hub = Mode::hub_setting();
         if hub == Some(Mode::Off) {
             return Mode::Off;
         }
@@ -184,21 +192,23 @@ pub fn switch(s: &str) -> Option<bool> {
 }
 
 /// Whether each prompt gets its closest memories: what the session asked
-/// (`WH_MEMORY_AUTO` where it runs), else the hub's, else yes.
+/// (`WH_MEMORY_AUTO` where it runs), else the hub's env or `memory.auto`, else yes.
 pub fn auto_pick(asked: Option<bool>) -> bool {
-    let hub = std::env::var("WH_MEMORY_AUTO").ok().and_then(|s| switch(&s));
+    let hub = std::env::var("WH_MEMORY_AUTO").ok().and_then(|s| switch(&s)).or_else(|| crate::settings::get_setting(&["memory", "auto"]).and_then(|v| v.as_bool()));
     // The hub's no is no for every session.
     hub != Some(false) && asked.or(hub).unwrap_or(true)
 }
 
-/// The hub's own `WH_MEMORY_MODE` is off: no hand-outs, and no background work.
+/// The hub's own `WH_MEMORY_MODE` or `memory.mode` is off: no hand-outs, and no background work.
 pub fn hub_off() -> bool {
-    std::env::var("WH_MEMORY_MODE").ok().is_some_and(|s| Mode::parse(&s).unwrap_or(Mode::Off) == Mode::Off)
+    Mode::hub_setting() == Some(Mode::Off)
 }
 
-/// A budget in characters from the environment, kept under what a hook can add.
-fn budget(var: &str, default: usize) -> usize {
-    std::env::var(var).ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(default).clamp(500, HOOK_CAP)
+/// A budget in characters from the environment or `settings.json`, kept under what a hook can add.
+fn budget(var: &str, setting_key: &str, default: usize) -> usize {
+    let from_env = std::env::var(var).ok().and_then(|v| v.trim().parse::<usize>().ok());
+    let from_set = crate::settings::get_setting(&["memory", setting_key]).and_then(|v| v.as_u64()).map(|n| n as usize);
+    from_env.or(from_set).unwrap_or(default).clamp(500, HOOK_CAP)
 }
 
 // ---- repos ----
@@ -1066,13 +1076,13 @@ pub fn on_hook(core: &mut Core, ask: &HookAsk) -> Result<Option<String>> {
     }
     let (text, ids) = match ask.event {
         "SessionStart" => match ask.mode {
-            Mode::Index => render_index(repo, &accepted, budget("WH_MEMORY_INDEX_BUDGET", 6_000)),
+            Mode::Index => render_index(repo, &accepted, budget("WH_MEMORY_INDEX_BUDGET", "index_budget", 6_000)),
             Mode::Digest => {
                 let hint = match &docket {
                     Some(d) => core.store.state(d)?.map(|st| format!("{} {}", st.title, st.intent.map(|i| i.body).unwrap_or_default())).unwrap_or_default(),
                     None => String::new(),
                 };
-                render_digest(repo, &rank(conn, repo, &accepted, &hint)?, accepted.len(), budget("WH_MEMORY_DIGEST_BUDGET", 6_000))
+                render_digest(repo, &rank(conn, repo, &accepted, &hint)?, accepted.len(), budget("WH_MEMORY_DIGEST_BUDGET", "digest_budget", 6_000))
             }
             Mode::Recall => (render_pointer(repo, accepted.len()), Vec::new()),
             Mode::Off => return Ok(None),
@@ -1100,7 +1110,7 @@ pub fn on_hook(core: &mut Core, ask: &HookAsk) -> Result<Option<String>> {
 /// in order. None when none fit. The app's preview counts with this too,
 /// so it says what an agent really gets.
 pub fn fitted(repo: &str, q: &str, hits: &[(Mem, String)]) -> Option<(String, Vec<String>)> {
-    let (text, ids) = render_hits(repo, q, hits, budget("WH_MEMORY_AUTO_BUDGET", 2_000));
+    let (text, ids) = render_hits(repo, q, hits, budget("WH_MEMORY_AUTO_BUDGET", "auto_budget", 2_000));
     (!ids.is_empty() && text.len() <= HOOK_CAP).then_some((text, ids))
 }
 

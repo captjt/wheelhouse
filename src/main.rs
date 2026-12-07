@@ -50,6 +50,7 @@ mod server;
 mod service;
 mod settings;
 mod settings_cli;
+mod setup;
 mod start;
 mod store;
 mod subagents;
@@ -1040,6 +1041,7 @@ fn alone() -> Result<()> {
 
 fn serve() -> Result<()> {
     alone()?;
+    setup::warn_if_test_keychain_dir();
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async {
         let dir = paths::state_dir();
@@ -1084,7 +1086,7 @@ fn serve() -> Result<()> {
     })
 }
 
-const SKILL: &str = include_str!("../skills/wheelhouse/SKILL.md");
+pub(crate) const SKILL: &str = include_str!("../skills/wheelhouse/SKILL.md");
 
 /// `wh call`: a transcript in, and the Listener reading it; or a call read again.
 fn call(file: Option<String>, docket: Option<String>, title: Option<String>, again: Option<String>) -> Result<()> {

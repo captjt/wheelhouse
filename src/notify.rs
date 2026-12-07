@@ -20,10 +20,16 @@ const GRACE: Duration = Duration::from_secs(2);
 const BURST: usize = 5;
 const WINDOW: Duration = Duration::from_secs(30);
 
-pub async fn run(shared: Shared) {
-    if std::env::var("WH_NOTIFY").is_ok_and(|v| v == "off" || v == "0") {
-        return;
+/// Whether notifications and push are enabled: `WH_NOTIFY` wins over
+/// `notify.enabled` in `settings.json`, defaulting to `true`.
+pub fn enabled() -> bool {
+    if let Ok(v) = std::env::var("WH_NOTIFY") {
+        return !(v == "off" || v == "0" || v.eq_ignore_ascii_case("false"));
     }
+    crate::settings::get_setting(&["notify", "enabled"]).and_then(|v| v.as_bool()).unwrap_or(true)
+}
+
+pub async fn run(shared: Shared) {
     let mut rx = shared.lock().events.subscribe();
     let mut recent: VecDeque<Instant> = VecDeque::new();
     loop {
@@ -32,6 +38,9 @@ pub async fn run(shared: Shared) {
             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
             Err(_) => return,
         };
+        if !enabled() {
+            continue;
+        }
         let kind = ev["type"].as_str().unwrap_or_default();
         if kind != "needs" && kind != "review" && kind != "build" && kind != "turn" && !(kind == "message" && ev["to"] == "me") {
             continue;

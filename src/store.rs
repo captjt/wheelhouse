@@ -734,10 +734,32 @@ impl Store {
         Ok(())
     }
 
+    pub fn push_unsubscribe_all(&mut self) -> Result<usize> {
+        let n = self.conn.execute("DELETE FROM push_subs", [])?;
+        Ok(n)
+    }
+
     /// `(endpoint, p256dh, auth)` for every subscribed device.
     pub fn push_subs(&self) -> Result<Vec<(String, String, String)>> {
         let mut st = self.conn.prepare("SELECT endpoint, p256dh, auth FROM push_subs")?;
         Ok(st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Safe metadata for subscribed push devices (never returns p256dh or auth keys).
+    pub fn push_subs_info(&self) -> Result<Vec<serde_json::Value>> {
+        let mut st = self.conn.prepare("SELECT endpoint, agent, created_at, last_ok, failures FROM push_subs ORDER BY created_at DESC")?;
+        let rows = st
+            .query_map([], |r| {
+                Ok(serde_json::json!({
+                    "endpoint": r.get::<_, String>(0)?,
+                    "agent": r.get::<_, Option<String>>(1)?,
+                    "created_at": r.get::<_, String>(2)?,
+                    "last_ok": r.get::<_, Option<String>>(3)?,
+                    "failures": r.get::<_, i64>(4)?,
+                }))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     pub fn push_result(&mut self, endpoint: &str, ok: bool) -> Result<()> {

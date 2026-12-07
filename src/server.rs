@@ -112,6 +112,7 @@ pub fn router(shared: Shared) -> Router {
         .route("/api/settings/history", get(settings_history_list))
         .route("/api/settings/history/restore", post(settings_history_restore))
         .route("/api/settings/history/{*id}", get(settings_history_read))
+        .merge(crate::setup::routes())
         .route("/api/review/pickup", post(review_pickup))
         .route("/api/review/preview", post(review_native_preview))
         .route("/api/review/post", post(review_native_post))
@@ -240,7 +241,7 @@ async fn guard(req: Request, next: Next) -> Response {
 
 /// Set on requests that came through the tailnet listener, after the owner check.
 #[derive(Clone, Copy)]
-struct ViaTailnet;
+pub(crate) struct ViaTailnet;
 
 /// Loopback names always; a tailnet name only through the tailnet listener,
 /// which has already checked the caller is the owner (`owner_only`).

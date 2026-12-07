@@ -18,10 +18,19 @@ fn endpoint() -> String {
     std::env::var("WH_LINEAR_ENDPOINT").unwrap_or_else(|_| "https://api.linear.app/graphql".into())
 }
 
-/// The API key: `WH_LINEAR_KEY` or `LINEAR_API_KEY`, else the Keychain
-/// (none with `WH_LINEAR_OFF`).
-pub fn key() -> Option<String> {
+/// Whether Linear integration is enabled: `WH_LINEAR_OFF` disables it, else
+/// `linear.enabled` in `settings.json` (default `true`).
+pub fn enabled() -> bool {
     if std::env::var_os("WH_LINEAR_OFF").is_some() {
+        return false;
+    }
+    crate::settings::get_setting(&["linear", "enabled"]).and_then(|v| v.as_bool()).unwrap_or(true)
+}
+
+/// The API key: `WH_LINEAR_KEY` or `LINEAR_API_KEY`, else the Keychain
+/// (none when disabled via `WH_LINEAR_OFF` or `linear.enabled: false`).
+pub fn key() -> Option<String> {
+    if !enabled() {
         return None;
     }
     for var in ["WH_LINEAR_KEY", "LINEAR_API_KEY"] {
@@ -31,9 +40,7 @@ pub fn key() -> Option<String> {
             return Some(k.trim().to_string());
         }
     }
-    let out = std::process::Command::new("security").args(["find-generic-password", "-s", KEYCHAIN, "-w"]).output().ok()?;
-    let k = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (out.status.success() && !k.is_empty()).then_some(k)
+    crate::setup::read_secret(KEYCHAIN)
 }
 
 /// `wh setup-linear`: store a key in the Keychain. `security` asks for it,

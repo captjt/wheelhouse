@@ -57,12 +57,22 @@ fn sha256_hex(b: &[u8]) -> String {
     format!("{:x}", Sha256::digest(b))
 }
 
+fn model_base_url() -> String {
+    std::env::var("WH_MEMORY_MODEL_URL").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| MODEL_URL.to_string())
+}
+
+/// Whether all pinned embedding model files are present on disk.
+pub fn model_installed() -> bool {
+    FILES.iter().all(|(p, _)| model_dir().join(local_name(p)).is_file())
+}
+
 /// `wh memory model`: fetch the embedding model's files (about 135 MB),
 /// each checked against its pinned hash before it's kept. The hub never
 /// fetches anything itself.
 pub fn fetch() -> Result<()> {
     let dir = model_dir();
     std::fs::create_dir_all(&dir)?;
+    let base_url = model_base_url();
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     rt.block_on(async {
         let client = reqwest::Client::builder().timeout(Duration::from_secs(900)).build()?;
@@ -73,7 +83,7 @@ pub fn fetch() -> Result<()> {
                 continue;
             }
             println!("  {}…", local_name(path));
-            let bytes = client.get(format!("{MODEL_URL}/{path}")).send().await?.error_for_status()?.bytes().await?;
+            let bytes = client.get(format!("{base_url}/{path}")).send().await?.error_for_status()?.bytes().await?;
             ensure!(sha256_hex(&bytes) == sha, "{path} isn't the file pinned (its sha256 differs), so it isn't kept");
             let part = dest.with_extension("part");
             std::fs::write(&part, &bytes)?;
@@ -86,10 +96,14 @@ pub fn fetch() -> Result<()> {
 }
 
 /// Whether memory is found by meaning: the model's files are here, and
-/// `WH_MEMORY_EMBED` isn't `off`.
+/// neither `WH_MEMORY_EMBED=off` nor `memory.embed: false` disables it.
 pub fn embedding_on() -> bool {
+    let enabled = match std::env::var("WH_MEMORY_EMBED") {
+        Ok(v) => v != "off" && v != "0" && !v.eq_ignore_ascii_case("false"),
+        Err(_) => crate::settings::get_setting(&["memory", "embed"]).and_then(|v| v.as_bool()).unwrap_or(true),
+    };
     // Tests never load the real model: they pass a stand-in.
-    !cfg!(test) && std::env::var("WH_MEMORY_EMBED").map(|v| v != "off").unwrap_or(true) && FILES.iter().all(|(p, _)| model_dir().join(local_name(p)).is_file())
+    !cfg!(test) && enabled && model_installed()
 }
 
 enum Loaded {
@@ -270,7 +284,18 @@ pub fn shortlist(g: &Gathered, cos: &HashMap<String, f32>, n: usize) -> Vec<(Mem
 /// probes and 10 off-topic prompts: at 0.635, 39 of 40 targets pass and 1
 /// off-topic prompt gets anything. Few prompts: `WH_MEMORY_FLOOR` changes it.
 pub fn floor() -> f32 {
-    std::env::var("WH_MEMORY_FLOOR").ok().and_then(|v| v.parse().ok()).filter(|f: &f32| (0.0..=1.0).contains(f)).unwrap_or(0.635)
+    if let Ok(v) = std::env::var("WH_MEMORY_FLOOR")
+        && let Ok(f) = v.parse::<f32>()
+        && (0.0..=1.0).contains(&f)
+    {
+        return f;
+    }
+    if let Some(f) = crate::settings::get_setting(&["memory", "floor"]).and_then(|v| v.as_f64()).map(|f| f as f32)
+        && (0.0..=1.0).contains(&f)
+    {
+        return f;
+    }
+    0.635
 }
 
 /// Without a pick: the shortlist's top `n`, kept only when close enough by
@@ -328,9 +353,7 @@ fn api_key(general: bool) -> Option<String> {
             return Some(k.trim().to_string());
         }
     }
-    let out = std::process::Command::new("security").args(["find-generic-password", "-s", KEYCHAIN, "-w"]).output().ok()?;
-    let k = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (out.status.success() && !k.is_empty()).then_some(k)
+    crate::setup::read_secret(KEYCHAIN)
 }
 
 /// `wh memory key`: keep an Anthropic API key in the Keychain for the hub's
@@ -356,11 +379,19 @@ fn claude_bin() -> Option<PathBuf> {
 
 static LLM: Mutex<Option<Llm>> = Mutex::new(None);
 
-/// `WH_MEMORY_LLM`: `api` (a key: `WH_ANTHROPIC_KEY`, `wh memory key`, or
-/// `ANTHROPIC_API_KEY`), `claude` (the person's own Claude Code, which their
-/// plan pays for), or `off`. Unset: `api` only with a key kept for
-/// Wheelhouse, else off; nothing is spent without being set up for it.
-/// Settled once: a hub restart picks up a change.
+/// Clear the cached LLM selection so a change to `memory.llm` or the Anthropic
+/// Keychain secret takes effect immediately without restarting the hub.
+pub fn reset_llm_cache() {
+    if let Ok(mut g) = LLM.lock() {
+        *g = None;
+    }
+    if let Ok(mut e) = EMBEDDER.lock() {
+        *e = None;
+    }
+}
+
+/// `WH_MEMORY_LLM` (or `memory.llm` in `settings.json`): `api`, `claude`, `off`,
+/// or `auto` (`""` — `api` only with a key kept for Wheelhouse, else off).
 pub fn llm() -> Llm {
     // Tests call no model unless they pass one.
     if cfg!(test) {
@@ -371,11 +402,15 @@ pub fn llm() -> Llm {
     {
         return l.clone();
     }
-    let chosen = match std::env::var("WH_MEMORY_LLM").unwrap_or_default().trim() {
+    let raw_mode = match std::env::var("WH_MEMORY_LLM") {
+        Ok(v) => v,
+        Err(_) => crate::settings::get_setting(&["memory", "llm"]).and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default(),
+    };
+    let chosen = match raw_mode.trim() {
         "off" => Llm::Off,
         "claude" => claude_bin().map(|bin| Llm::Claude { bin }).unwrap_or(Llm::Off),
         "api" => api_key(true).map(|key| Llm::Api { key, endpoint: endpoint() }).unwrap_or(Llm::Off),
-        "" => api_key(false).map(|key| Llm::Api { key, endpoint: endpoint() }).unwrap_or(Llm::Off),
+        "" | "auto" => api_key(false).map(|key| Llm::Api { key, endpoint: endpoint() }).unwrap_or(Llm::Off),
         other => {
             say!("memory: WH_MEMORY_LLM={other} isn't api, claude or off, so no model is called");
             Llm::Off
@@ -544,7 +579,13 @@ pub async fn write_alts(llm: &Llm, mems: &[Mem], deadline: Duration) -> Result<V
 
 /// The longest the pick may take; a request's deadline may leave it less.
 fn pick_deadline() -> Duration {
-    Duration::from_millis(std::env::var("WH_MEMORY_PICK_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(2_500).clamp(300, 3_500))
+    let ms = std::env::var("WH_MEMORY_PICK_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .or_else(|| crate::settings::get_setting(&["memory", "pick_ms"]).and_then(|v| v.as_u64()))
+        .unwrap_or(2_500)
+        .clamp(300, 3_500);
+    Duration::from_millis(ms)
 }
 
 /// What was found, and how: `pick:api`, `pick:claude`, `shortlist`, `keywords`.

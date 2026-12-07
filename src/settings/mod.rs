@@ -74,6 +74,18 @@ pub fn path() -> PathBuf {
     std::env::var_os("WH_SETTINGS").map(PathBuf::from).unwrap_or_else(|| dir().join("settings.json"))
 }
 
+/// Read one setting path from `settings.json`, returning `None` if missing,
+/// null, or unparseable. Used by runtime modules (memory, notify, linear) as a
+/// fallback when their environment variable isn't set.
+pub fn get_setting(path_segs: &[&str]) -> Option<Value> {
+    let raw = std::fs::read_to_string(path()).ok()?;
+    let mut cur: Value = serde_json::from_str(&raw).ok()?;
+    for seg in path_segs {
+        cur = cur.as_object()?.get(*seg)?.clone();
+    }
+    (!cur.is_null()).then_some(cur)
+}
+
 pub fn mtime() -> Option<std::time::SystemTime> {
     std::fs::metadata(path()).and_then(|m| m.modified()).ok()
 }
@@ -719,6 +731,11 @@ fn apply_change_with_hooks<F: FnOnce()>(
         watch_state.note_settings_written(cur_settings);
     }
 
+    let linear_refreshed = if has_file_patch && changed.iter().any(|k| k.starts_with("linear.")) { Some(crate::linear::key().is_some()) } else { None };
+    if has_file_patch && changed.iter().any(|k| k.starts_with("memory.")) {
+        crate::memory_find::reset_llm_cache();
+    }
+
     let version = {
         let mut core = shared.lock();
         if has_file_patch {
@@ -726,6 +743,9 @@ fn apply_change_with_hooks<F: FnOnce()>(
             core.review.config = None;
             core.build.check_now.notify_one();
             core.review.check_now.notify_one();
+            if let Some(ready) = linear_refreshed {
+                core.linear_ready = ready;
+            }
         }
         if !meta_change.is_empty() {
             let write_meta = meta_writer.unwrap_or(write_meta_locked);
@@ -1536,6 +1556,32 @@ fn env_override(s: &Setting) -> Option<(Value, &'static str)> {
         "runtime" => crate::runtime::Kind::parse(trimmed).map(|k| (json!(k.name()), var)),
         "review.settle_seconds" => trimmed.parse::<u64>().ok().map(|n| (json!(n.min(3600)), var)),
         "build.poll_seconds" => trimmed.parse::<u64>().ok().map(|n| (json!(n), var)),
+        "memory.mode" => {
+            let m = crate::memory::Mode::parse(trimmed).unwrap_or(crate::memory::Mode::Off);
+            Some((json!(m.name()), var))
+        }
+        "memory.auto" => crate::memory::switch(trimmed).map(|b| (json!(b), var)),
+        "memory.auto_budget" | "memory.index_budget" | "memory.digest_budget" => trimmed.parse::<u64>().ok().map(|n| (json!(n.clamp(500, 9500)), var)),
+        "memory.llm" => {
+            let v = match trimmed {
+                "" | "auto" => "auto",
+                "api" => "api",
+                "claude" => "claude",
+                _ => "off",
+            };
+            Some((json!(v), var))
+        }
+        "memory.embed" => {
+            let on = !(trimmed == "off" || trimmed == "0" || trimmed.eq_ignore_ascii_case("false"));
+            Some((json!(on), var))
+        }
+        "memory.floor" => trimmed.parse::<f64>().ok().filter(|f| (0.0..=1.0).contains(f)).map(|f| (json!(f), var)),
+        "memory.pick_ms" => trimmed.parse::<u64>().ok().map(|n| (json!(n.clamp(300, 3500)), var)),
+        "notify.enabled" => {
+            let on = !(trimmed == "off" || trimmed == "0" || trimmed.eq_ignore_ascii_case("false"));
+            Some((json!(on), var))
+        }
+        "linear.enabled" => Some((json!(false), var)),
         _ => None,
     }
 }
@@ -1580,7 +1626,10 @@ fn value_and_source_for_setting(
                 (s.default_value().unwrap_or(Value::Null), "default", None)
             }
         }
-        Store::Secret(_) => (json!({ "configured": false, "source": "none" }), "none", None),
+        Store::Secret(service) => {
+            let (configured, src, locked_by) = crate::setup::secret_status(service);
+            (json!({ "configured": configured, "source": src }), src, locked_by)
+        }
         Store::Settings => {
             if let Some((ev, var)) = env_override(s) {
                 return (ev, "env", Some(var));
@@ -2569,5 +2618,71 @@ mod tests {
         }
         assert_eq!(res_text.unwrap(), "# Dotfiles PR style\n");
         assert!(res_save.is_ok(), "saving inside a symlinked config root must succeed: {res_save:?}");
+    }
+
+    #[test]
+    fn env_backed_settings_override_settings_json_and_report_locked_by() {
+        let _lock = ENV_LOCK.blocking_lock();
+        let (_dir, shared, _env) = test_env("env-backed");
+        // Ensure test env is clean for these vars.
+        let prev_mode = std::env::var_os("WH_MEMORY_MODE");
+        let prev_notify = std::env::var_os("WH_NOTIFY");
+        let prev_lin_off = std::env::var_os("WH_LINEAR_OFF");
+        unsafe {
+            std::env::remove_var("WH_MEMORY_MODE");
+            std::env::remove_var("WH_NOTIFY");
+            std::env::remove_var("WH_LINEAR_OFF");
+        }
+        struct Restore(Option<std::ffi::OsString>, Option<std::ffi::OsString>, Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                unsafe {
+                    match &self.0 {
+                        Some(v) => std::env::set_var("WH_MEMORY_MODE", v),
+                        None => std::env::remove_var("WH_MEMORY_MODE"),
+                    }
+                    match &self.1 {
+                        Some(v) => std::env::set_var("WH_NOTIFY", v),
+                        None => std::env::remove_var("WH_NOTIFY"),
+                    }
+                    match &self.2 {
+                        Some(v) => std::env::set_var("WH_LINEAR_OFF", v),
+                        None => std::env::remove_var("WH_LINEAR_OFF"),
+                    }
+                }
+            }
+        }
+        let _r = Restore(prev_mode, prev_notify, prev_lin_off);
+
+        // Saving into settings.json changes live runtime behavior.
+        apply_change(&shared, &json!({ "memory": { "mode": "digest" }, "notify": { "enabled": false }, "linear": { "enabled": false } })).unwrap();
+        assert_eq!(crate::memory::Mode::pick(None), crate::memory::Mode::Digest);
+        assert!(!crate::notify::enabled());
+        assert!(!crate::linear::enabled());
+
+        let sc1 = schema(&shared);
+        let find_entry = |sc: &Value, k: &str| sc["settings"].as_array().unwrap().iter().find(|e| e["key"] == k).cloned();
+        let m1 = find_entry(&sc1, "memory.mode").unwrap();
+        assert_eq!(m1["value"], json!("digest"));
+        assert_eq!(m1["source"], json!("settings"));
+        assert!(m1["locked_by"].is_null());
+
+        // Hub read-only appears; hidden internal.* is omitted.
+        let hub_http = find_entry(&sc1, "hub.http").unwrap();
+        assert_eq!(hub_http["access"], json!("read_only"));
+        assert!(find_entry(&sc1, "internal.world").is_none(), "hidden entries must not appear in schema");
+
+        // Env var wins over settings.json and reports locked_by.
+        unsafe {
+            std::env::set_var("WH_MEMORY_MODE", "index");
+            std::env::set_var("WH_NOTIFY", "on");
+        }
+        assert_eq!(crate::memory::Mode::pick(None), crate::memory::Mode::Index);
+        assert!(crate::notify::enabled());
+        let sc2 = schema(&shared);
+        let m2 = find_entry(&sc2, "memory.mode").unwrap();
+        assert_eq!(m2["value"], json!("index"));
+        assert_eq!(m2["source"], json!("env"));
+        assert_eq!(m2["locked_by"], json!("WH_MEMORY_MODE"));
     }
 }
