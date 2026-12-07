@@ -1,7 +1,43 @@
-import { useEffect, useRef, type ReactNode, type RefObject } from "react";
-import { IconActive, IconBuild, IconInbox, IconMore, IconPR, IconSearch } from "./icons";
-import { go, lastList } from "./live";
-import { Sheet } from "./ui";
+import { useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
+import {
+  IconActive,
+  IconAgents,
+  IconBuild,
+  IconChart,
+  IconCheck,
+  IconDisplay,
+  IconDone,
+  IconDown,
+  IconInbox,
+  IconLayers,
+  IconMemory,
+  IconMore,
+  IconPR,
+  IconSearch,
+  IconSettings,
+  IconTeam,
+  IconUp,
+} from "./icons";
+import { SIDEBAR_VIEWS, hasUrgent, needsYouCount } from "./keymap";
+import { go, lastList, useHub } from "./live";
+import { Sheet, useToast } from "./ui";
+import {
+  ALL_PHONE_TABS,
+  ALL_ROW_FIELDS,
+  BUILTIN_VIEWS,
+  DEFAULT_PHONE_PREFS,
+  LANDING_OPTIONS,
+  landingToPath,
+  loadUiPrefs,
+  useUiPrefs,
+  useUiPrefsDom,
+  type Density,
+  type FontSize,
+  type LandingView,
+  type PhoneTabId,
+  type RowField,
+  type SavedView,
+} from "./uiPrefs";
 
 /**
  * The phone, native: a tab bar, large titles, a stack the docket slides
@@ -20,26 +56,123 @@ export const nav: { back: () => void } = { back: () => go(lastList.path) };
 
 export type Tab = { path: string; label: string; icon: ReactNode; count?: number; alert?: boolean };
 
-export function tabs(c: { inbox: number; urgent: boolean; reviews: number; reviewAlerts: boolean; builds: number; buildAlerts: boolean; active: number }): Tab[] {
+const VALID_PHONE_TABS = new Set<string>(ALL_PHONE_TABS.map((t) => t.id));
+
+/** Normalize configured phone tabs to 2 to 4 unique allowed IDs. */
+export function resolvePhoneTabs(raw?: readonly string[]): PhoneTabId[] {
+  const seen = new Set<PhoneTabId>();
+  const out: PhoneTabId[] = [];
+  for (const id of raw ?? []) {
+    if (VALID_PHONE_TABS.has(id) && !seen.has(id as PhoneTabId)) {
+      seen.add(id as PhoneTabId);
+      out.push(id as PhoneTabId);
+      if (out.length === 4) break;
+    }
+  }
+  return out.length >= 2 ? out : [...DEFAULT_PHONE_PREFS.tabs];
+}
+
+function phoneTabIcon(id: PhoneTabId, size: number): ReactNode {
+  switch (id) {
+    case "inbox":
+      return <IconInbox size={size} />;
+    case "active":
+      return <IconActive size={size} />;
+    case "reviews":
+      return <IconPR size={size} />;
+    case "builds":
+      return <IconBuild size={size} />;
+    case "agents":
+      return <IconAgents size={size} />;
+    case "memory":
+      return <IconMemory size={size} />;
+    case "recap":
+      return <IconChart size={size} />;
+  }
+}
+
+export function tabs(c: {
+  inbox: number;
+  urgent: boolean;
+  reviews: number;
+  reviewAlerts: boolean;
+  builds: number;
+  buildAlerts: boolean;
+  active: number;
+}): Tab[] {
   return [
     { path: "/inbox", label: "Inbox", icon: <IconInbox size={22} />, count: c.inbox, alert: c.urgent },
-    // Open dockets aren't a worry: no badge for them.
-    { path: "/view/active", label: "Active", icon: <IconActive size={22} /> },
+    { path: "/view/active", label: "Active", icon: <IconActive size={22} />, count: c.active },
     { path: "/reviews", label: "Reviews", icon: <IconPR size={22} />, count: c.reviews, alert: c.reviewAlerts },
     { path: "/builds", label: "Builds", icon: <IconBuild size={22} />, count: c.builds, alert: c.buildAlerts },
   ];
 }
 
 /** The views a tab is for: More holds the rest. */
-const onTab = (here: string, path: string) =>
-  here === path.slice(1) || (path === "/inbox" && here === "") || (path === "/view/active" && here === "view");
+const onTab = (here: string, path: string, landingPath = "/inbox") =>
+  here === path.slice(1) ||
+  (here === "" && path === landingPath) ||
+  (path === "/view/active" && here === "view") ||
+  (path === "/memory" && here.startsWith("memory/"));
 
 export function TabBar({ here, items, onMore }: { here: string; items: Tab[]; onMore: () => void }) {
-  const more = !items.some((t) => onTab(here, t.path));
+  const prefs = useUiPrefsDom(true);
+  const hub = useHub();
+
+  const primaryTabs = useMemo(() => {
+    const byPath = new Map(items.map((t) => [t.path, t]));
+    const dockets = hub.state?.dockets ?? [];
+    const openCount = dockets.filter((d) => d.status === "todo" || d.status === "in_progress").length;
+    const prs = hub.state?.review?.prs ?? [];
+    const reviewAlerts = prs.filter((p) => p.attention).length;
+    const reviewCount = prs.filter((p) => p.state === "queued" || p.state === "reviewing").length;
+    const tasks = hub.state?.build?.tasks ?? [];
+    const buildAlerts = tasks.filter((t) => t.attention).length;
+    const buildCount = tasks.filter((t) => t.state === "queued" || t.state === "active").length;
+
+    const inboxItem = byPath.get("/inbox");
+    const activeItem = byPath.get("/view/active");
+    const reviewsItem = byPath.get("/reviews");
+    const buildsItem = byPath.get("/builds");
+    const agentsItem = byPath.get("/agents");
+
+    const inboxCount = inboxItem?.count ?? needsYouCount(hub.state);
+    const inboxAlert = inboxItem?.alert ?? hasUrgent(hub.state);
+    const activeCount = activeItem?.count ?? openCount;
+    const reviewsCount = reviewsItem?.count ?? (reviewAlerts || reviewCount);
+    const reviewsAlert = reviewsItem?.alert ?? reviewAlerts > 0;
+    const buildsCount = buildsItem?.count ?? (buildAlerts || buildCount);
+    const buildsAlert = buildsItem?.alert ?? buildAlerts > 0;
+    const agentsCount = agentsItem?.count ?? (hub.state?.agents.length ?? 0);
+
+    const tabFor = (id: PhoneTabId): Tab => {
+      switch (id) {
+        case "inbox":
+          return { path: "/inbox", label: "Inbox", icon: <IconInbox size={22} />, count: inboxCount, alert: inboxAlert };
+        case "active":
+          return { path: "/view/active", label: "Active", icon: <IconActive size={22} />, count: activeCount };
+        case "reviews":
+          return { path: "/reviews", label: "Reviews", icon: <IconPR size={22} />, count: reviewsCount, alert: reviewsAlert };
+        case "builds":
+          return { path: "/builds", label: "Builds", icon: <IconBuild size={22} />, count: buildsCount, alert: buildsAlert };
+        case "agents":
+          return { path: "/agents", label: "Agents", icon: <IconAgents size={22} />, count: agentsCount };
+        case "memory":
+          return { path: "/memory", label: "Memory", icon: <IconMemory size={22} /> };
+        case "recap":
+          return { path: "/recap", label: "Recap", icon: <IconChart size={22} /> };
+      }
+    };
+
+    return resolvePhoneTabs(prefs.phone.tabs).map(tabFor);
+  }, [items, hub.state, prefs.phone.tabs]);
+
+  const landingPath = landingToPath(prefs.phone.landing);
+  const more = !primaryTabs.some((t) => onTab(here, t.path, landingPath));
   return (
-    <nav className="tabbar" aria-label="Views">
-      {items.map((t) => {
-        const on = onTab(here, t.path);
+    <nav className="tabbar" aria-label="Views" style={{ gridTemplateColumns: `repeat(${primaryTabs.length + 1}, 1fr)` }}>
+      {primaryTabs.map((t) => {
+        const on = onTab(here, t.path, landingPath);
         return (
           <a
             key={t.path}
@@ -61,7 +194,7 @@ export function TabBar({ here, items, onMore }: { here: string; items: Tab[]; on
           </a>
         );
       })}
-      <button className={`tab${more ? " on" : ""}`} onClick={onMore}>
+      <button type="button" className={`tab${more ? " on" : ""}`} onClick={onMore}>
         <span className="tab-icon">
           <IconMore size={22} />
         </span>
@@ -73,7 +206,261 @@ export function TabBar({ here, items, onMore }: { here: string; items: Tab[]; on
 
 export type MoreLink = { path: string; label: string; icon: ReactNode; count?: number };
 
-/** More: the other views, the sessions, search, a new docket, and the hub's state. */
+const DENSITY_OPTIONS: readonly { id: Density; label: string }[] = [
+  { id: "compact", label: "Compact" },
+  { id: "default", label: "Default" },
+  { id: "comfortable", label: "Comfortable" },
+];
+
+const FONT_SIZE_OPTIONS: readonly { id: FontSize; label: string }[] = [
+  { id: "small", label: "Small" },
+  { id: "default", label: "Default" },
+  { id: "large", label: "Large" },
+];
+
+/** Dedicated sheet for customizing phone tabs, landing view, density, font size, and row fields. */
+export function CustomizePhoneSheet({ onClose }: { onClose: () => void }) {
+  const { prefs, loaded, savePhone, resetProfile } = useUiPrefs();
+  const toast = useToast();
+
+  useEffect(() => {
+    if (!loaded) void loadUiPrefs();
+  }, [loaded]);
+
+  const selectedTabs = resolvePhoneTabs(prefs.phone.tabs);
+  const selectedSet = new Set<PhoneTabId>(selectedTabs);
+  const unselectedTabs = ALL_PHONE_TABS.filter((t) => !selectedSet.has(t.id));
+  const labelById = new Map(ALL_PHONE_TABS.map((t) => [t.id, t.label]));
+
+  const persist = (work: Promise<unknown>, okMsg?: string) => {
+    void work.then(
+      () => {
+        if (okMsg) toast(okMsg);
+      },
+      (err) => toast(err instanceof Error ? err.message : String(err), "error"),
+    );
+  };
+
+  const removeTab = (id: PhoneTabId) => {
+    if (selectedTabs.length <= 2) return;
+    persist(savePhone({ tabs: selectedTabs.filter((t) => t !== id) }));
+  };
+
+  const addTab = (id: PhoneTabId) => {
+    if (selectedTabs.length >= 4 || selectedSet.has(id)) return;
+    persist(savePhone({ tabs: [...selectedTabs, id] }));
+  };
+
+  const moveTab = (idx: number, delta: -1 | 1) => {
+    const nextIdx = idx + delta;
+    if (nextIdx < 0 || nextIdx >= selectedTabs.length) return;
+    const next = [...selectedTabs];
+    const [picked] = next.splice(idx, 1);
+    next.splice(nextIdx, 0, picked);
+    persist(savePhone({ tabs: next }));
+  };
+
+  const setLanding = (landing: LandingView) => {
+    if (prefs.phone.landing === landing) return;
+    persist(savePhone({ landing }));
+  };
+
+  const setDensity = (density: Density) => {
+    if (prefs.phone.density === density) return;
+    persist(savePhone({ density }));
+  };
+
+  const setFontSize = (font_size: FontSize) => {
+    if (prefs.phone.font_size === font_size) return;
+    persist(savePhone({ font_size }));
+  };
+
+  const toggleRowField = (field: RowField) => {
+    const current = new Set<RowField>(prefs.phone.row_fields);
+    if (current.has(field)) current.delete(field);
+    else current.add(field);
+    const next = ALL_ROW_FIELDS.map((f) => f.id).filter((id) => current.has(id));
+    persist(savePhone({ row_fields: next }));
+  };
+
+  const handleReset = () => {
+    persist(resetProfile("phone"), "Phone defaults restored.");
+  };
+
+  return (
+    <Sheet onClose={onClose} title="Customize phone" className="phone-custom-sheet" tall>
+      <div className="phone-custom-body">
+        <section className="phone-custom-sec">
+          <div className="phone-custom-head">
+            <span className="phone-custom-title">Primary tabs</span>
+            <span className="phone-custom-count">{selectedTabs.length}/4</span>
+          </div>
+          <p className="phone-custom-hint">Pick 2 to 4 tabs; More stays last.</p>
+          <div className="phone-custom-tabs">
+            {selectedTabs.map((id, idx) => {
+              const label = labelById.get(id) ?? id;
+              const cannotRemove = selectedTabs.length <= 2;
+              return (
+                <div key={id} className="phone-custom-row on">
+                  <button
+                    type="button"
+                    className="phone-custom-tab-toggle on"
+                    aria-pressed="true"
+                    disabled={cannotRemove}
+                    onClick={() => removeTab(id)}
+                  >
+                    <span className="phone-custom-tab-icon">{phoneTabIcon(id, 18)}</span>
+                    <span className="phone-custom-tab-label">{label}</span>
+                    <span className="phone-custom-tab-check" aria-hidden="true">
+                      <IconCheck size={15} />
+                    </span>
+                  </button>
+                  <div className="phone-custom-moves">
+                    <button
+                      type="button"
+                      className="phone-custom-move"
+                      aria-label={`Move ${label} up`}
+                      disabled={idx === 0}
+                      onClick={() => moveTab(idx, -1)}
+                    >
+                      <IconUp size={16} />
+                    </button>
+                    <button
+                      type="button"
+                      className="phone-custom-move"
+                      aria-label={`Move ${label} down`}
+                      disabled={idx === selectedTabs.length - 1}
+                      onClick={() => moveTab(idx, 1)}
+                    >
+                      <IconDown size={16} />
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+            {unselectedTabs.map((tab) => {
+              const cannotAdd = selectedTabs.length >= 4;
+              return (
+                <div key={tab.id} className="phone-custom-row">
+                  <button
+                    type="button"
+                    className="phone-custom-tab-toggle"
+                    aria-pressed="false"
+                    disabled={cannotAdd}
+                    onClick={() => addTab(tab.id)}
+                  >
+                    <span className="phone-custom-tab-icon">{phoneTabIcon(tab.id, 18)}</span>
+                    <span className="phone-custom-tab-label">{tab.label}</span>
+                    <span className="phone-custom-tab-add">{cannotAdd ? "Max 4" : "Add"}</span>
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+
+        <section className="phone-custom-sec">
+          <div className="phone-custom-head">
+            <span className="phone-custom-title">Landing view</span>
+          </div>
+          <div className="phone-custom-fields" role="radiogroup" aria-label="Landing view">
+            {LANDING_OPTIONS.map((opt) => {
+              const on = prefs.phone.landing === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={on}
+                  className={`phone-custom-pill${on ? " on" : ""}`}
+                  onClick={() => setLanding(opt.id)}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+        </section>
+
+        <section className="phone-custom-sec">
+          <div className="phone-custom-head">
+            <span className="phone-custom-title">Density</span>
+          </div>
+          <div className="phone-custom-seg" role="radiogroup" aria-label="Phone density">
+            {DENSITY_OPTIONS.map((opt) => {
+              const on = prefs.phone.density === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={on}
+                  className={on ? "on" : ""}
+                  onClick={() => setDensity(opt.id)}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+        </section>
+
+        <section className="phone-custom-sec">
+          <div className="phone-custom-head">
+            <span className="phone-custom-title">Font size</span>
+          </div>
+          <div className="phone-custom-seg" role="radiogroup" aria-label="Phone font size">
+            {FONT_SIZE_OPTIONS.map((opt) => {
+              const on = prefs.phone.font_size === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={on}
+                  className={on ? "on" : ""}
+                  onClick={() => setFontSize(opt.id)}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+        </section>
+
+        <section className="phone-custom-sec">
+          <div className="phone-custom-head">
+            <span className="phone-custom-title">Row fields</span>
+          </div>
+          <div className="phone-custom-fields">
+            {ALL_ROW_FIELDS.map((field) => {
+              const on = prefs.phone.row_fields.includes(field.id);
+              return (
+                <button
+                  key={field.id}
+                  type="button"
+                  aria-pressed={on}
+                  className={`phone-custom-pill${on ? " on" : ""}`}
+                  onClick={() => toggleRowField(field.id)}
+                >
+                  {field.label}
+                </button>
+              );
+            })}
+          </div>
+        </section>
+
+        <div className="phone-custom-foot">
+          <button type="button" className="btn phone-custom-reset" onClick={handleReset}>
+            Reset phone defaults
+          </button>
+        </div>
+      </div>
+    </Sheet>
+  );
+}
+
+/** More: the other views, saved views, sessions, search, a new docket, phone customization, and the hub's state. */
 export function MoreSheet({
   here,
   links,
@@ -89,27 +476,149 @@ export function MoreSheet({
   footer: ReactNode;
   onClose: () => void;
 }) {
+  const [customizing, setCustomizing] = useState(false);
+  const { prefs, loaded } = useUiPrefs();
+  const hub = useHub();
+
+  useEffect(() => {
+    if (!loaded) void loadUiPrefs();
+  }, [loaded]);
+
+  const remainingLinks = useMemo(() => {
+    const primaryIds = new Set<string>(resolvePhoneTabs(prefs.phone.tabs));
+    const passedByPath = new Map(links.map((l) => [l.path, l]));
+    const dockets = hub.state?.dockets ?? [];
+    const openCount = dockets.filter((d) => d.status === "todo" || d.status === "in_progress").length;
+    const prs = hub.state?.review?.prs ?? [];
+    const reviewAlerts = prs.filter((p) => p.attention).length;
+    const reviewCount = prs.filter((p) => p.state === "queued" || p.state === "reviewing").length;
+    const tasks = hub.state?.build?.tasks ?? [];
+    const buildAlerts = tasks.filter((t) => t.attention).length;
+    const buildCount = tasks.filter((t) => t.state === "queued" || t.state === "active").length;
+    const workspace = hub.state?.team?.workspace;
+
+    const out: MoreLink[] = [];
+    for (const v of SIDEBAR_VIEWS) {
+      if (primaryIds.has(v.id)) continue;
+      if (v.id === "team" && !workspace) continue;
+      switch (v.id) {
+        case "inbox":
+          out.push({ path: v.path, label: v.label, icon: <IconInbox size={18} />, count: needsYouCount(hub.state) });
+          break;
+        case "reviews":
+          out.push({ path: v.path, label: v.label, icon: <IconPR size={18} />, count: reviewAlerts || reviewCount });
+          break;
+        case "builds":
+          out.push({ path: v.path, label: v.label, icon: <IconBuild size={18} />, count: buildAlerts || buildCount });
+          break;
+        case "active":
+          out.push({ path: v.path, label: v.label, icon: <IconActive size={18} />, count: openCount });
+          break;
+        case "all":
+          out.push({ path: v.path, label: v.label, icon: <IconLayers size={18} /> });
+          break;
+        case "done":
+          out.push({ path: v.path, label: v.label, icon: <IconDone size={18} /> });
+          break;
+        case "agents":
+          out.push({
+            path: v.path,
+            label: v.label,
+            icon: <IconAgents size={18} />,
+            count: hub.state?.agents.length ?? passedByPath.get("/agents")?.count,
+          });
+          break;
+        case "team":
+          out.push({
+            path: v.path,
+            label: workspace!.name,
+            icon: <IconTeam size={18} />,
+            count: hub.state?.team?.dockets?.length,
+          });
+          break;
+        case "memory":
+          out.push({ path: v.path, label: v.label, icon: <IconMemory size={18} /> });
+          break;
+        case "recap":
+          out.push({ path: v.path, label: v.label, icon: <IconChart size={18} /> });
+          break;
+        case "settings":
+          out.push({ path: v.path, label: v.label, icon: <IconSettings size={18} /> });
+          break;
+      }
+    }
+    return out;
+  }, [links, hub.state, prefs.phone.tabs]);
+
+  const savedViews = useMemo(() => {
+    const allViews = prefs.views.length > 0 ? prefs.views : [...BUILTIN_VIEWS];
+    const byId = new Map<string, SavedView>(allViews.map((v) => [v.id, v]));
+    const pinned = prefs.desktop.pinned_views
+      .map((id) => byId.get(id))
+      .filter((v): v is SavedView => Boolean(v));
+    if (pinned.length > 0) return pinned;
+    const builtins = allViews.filter((v) => v.builtin);
+    return builtins.length > 0 ? builtins : [...BUILTIN_VIEWS];
+  }, [prefs.views, prefs.desktop.pinned_views]);
+
+  if (customizing) {
+    return <CustomizePhoneSheet onClose={onClose} />;
+  }
+
   return (
     <Sheet onClose={onClose} className="more-sheet">
       {(close) => (
         <>
           <div className="more-actions">
             {actions.map((a) => (
-              <button key={a.key} className="more-action" onClick={() => (close(), window.setTimeout(a.run, 230))}>
+              <button key={a.key} type="button" className="more-action" onClick={() => (close(), window.setTimeout(a.run, 230))}>
                 {a.icon}
                 <span>{a.label}</span>
               </button>
             ))}
           </div>
-          <div className="sheet-group">
-            {links.map((l) => (
-              <a key={l.path} className={`sheet-item${here === l.path.slice(1) ? " on" : ""}`} href={`#${l.path}`} onClick={close}>
-                <span className="sheet-item-icon">{l.icon}</span>
-                <span className="sheet-item-label">{l.label}</span>
-                {!!l.count && <span className="sheet-item-count">{l.count}</span>}
-              </a>
-            ))}
+          <div className="more-custom-wrap">
+            <button type="button" className="sheet-item more-customize-btn" onClick={() => setCustomizing(true)}>
+              <span className="sheet-item-icon">
+                <IconDisplay size={18} />
+              </span>
+              <span className="sheet-item-label">Customize phone</span>
+            </button>
           </div>
+          <div className="sheet-group">
+            {remainingLinks.map((l) => {
+              const active =
+                here === l.path.slice(1) ||
+                (l.path === "/settings" && here.startsWith("settings/")) ||
+                (l.path === "/memory" && here.startsWith("memory/"));
+              return (
+                <a key={l.path} className={`sheet-item${active ? " on" : ""}`} href={`#${l.path}`} onClick={close}>
+                  <span className="sheet-item-icon">{l.icon}</span>
+                  <span className="sheet-item-label">{l.label}</span>
+                  {!!l.count && <span className="sheet-item-count">{l.count}</span>}
+                </a>
+              );
+            })}
+          </div>
+          {savedViews.length > 0 && (
+            <>
+              <div className="sheet-section">Saved Views</div>
+              <div className="sheet-group">
+                {savedViews.map((v) => {
+                  const path = `/saved/${encodeURIComponent(v.id)}`;
+                  const active = here === `saved/${v.id}`;
+                  return (
+                    <a key={v.id} className={`sheet-item${active ? " on" : ""}`} href={`#${path}`} onClick={close}>
+                      <span className="sheet-item-icon">
+                        <IconLayers size={18} />
+                      </span>
+                      <span className="sheet-item-label">{v.name}</span>
+                    </a>
+                  );
+                })}
+              </div>
+            </>
+          )}
           {sessions.length > 0 && (
             <>
               <div className="sheet-section">Sessions</div>

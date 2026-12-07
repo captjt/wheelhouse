@@ -540,4 +540,416 @@
     border-radius: 22px;
     padding: 0 16px;
   }
+
+  /* ---- Dynamic tab bar overflow guard across 2 to 4 primary tabs + More ---- */
+  .tabbar .tab {
+    max-width: 100%;
+    overflow: hidden;
+  }
+
+  .tabbar .tab-label {
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    padding: 0 2px;
+  }
+
+  /* ---- Phone density tokens: adjust row breathing room, keep >= 44pt targets ---- */
+  html[data-density="compact"] button,
+  html[data-density="compact"] a.btn,
+  html[data-density="compact"] [role="tab"],
+  html[data-density="compact"] [role="button"],
+  html[data-density="compact"] select,
+  html[data-density="compact"] input[type="checkbox"]:not(:disabled),
+  html[data-density="compact"] input[type="radio"]:not(:disabled) {
+    min-height: 44px;
+    min-width: 44px;
+  }
+
+  html[data-density="compact"] .phone .row {
+    min-height: 52px;
+    padding: 6px 14px 6px 12px;
+    row-gap: 2px;
+  }
+
+  html[data-density="compact"] .phone .inbox-item {
+    padding: 9px 14px;
+    gap: 10px;
+  }
+
+  html[data-density="compact"] .phone .agent-prow {
+    padding: 7px 8px 7px 12px;
+    row-gap: 2px;
+  }
+
+  html[data-density="compact"] .phone .group-head,
+  html[data-density="compact"] .phone button.group-head {
+    min-height: 44px;
+    height: auto;
+    padding: 2px 14px;
+  }
+
+  html[data-density="default"] .phone .row {
+    min-height: 62px;
+    padding: 10px 16px 10px 14px;
+    row-gap: 4px;
+  }
+
+  html[data-density="default"] .phone .inbox-item {
+    padding: 13px 16px;
+    gap: 12px;
+  }
+
+  html[data-density="default"] .phone .agent-prow {
+    padding: 11px 8px 11px 14px;
+    row-gap: 4px;
+  }
+
+  html[data-density="default"] .phone .group-head,
+  html[data-density="default"] .phone button.group-head {
+    min-height: 44px;
+    height: auto;
+    padding: 4px 16px;
+  }
+
+  html[data-density="comfortable"] .phone .row {
+    min-height: 76px;
+    padding: 15px 16px 15px 14px;
+    row-gap: 6px;
+  }
+
+  html[data-density="comfortable"] .phone .inbox-item {
+    padding: 17px 16px;
+    gap: 14px;
+  }
+
+  html[data-density="comfortable"] .phone .agent-prow {
+    padding: 15px 8px 15px 14px;
+    row-gap: 6px;
+  }
+
+  html[data-density="comfortable"] .phone .group-head,
+  html[data-density="comfortable"] .phone button.group-head {
+    min-height: 48px;
+    height: auto;
+    padding: 6px 16px;
+  }
+
+  /* ---- Phone font size scale: keep inputs >= 16px and prevent horizontal overflow ---- */
+  html[data-font="small"] .phone .row > .row-title,
+  html[data-font="small"] .phone .inbox-title,
+  html[data-font="small"] .phone .ap-title {
+    font-size: 14px;
+  }
+
+  html[data-font="small"] .phone .row .row-note,
+  html[data-font="small"] .phone .inbox-line {
+    font-size: 12px;
+  }
+
+  html[data-font="small"] .phone .m-large h1 {
+    font-size: 28px;
+  }
+
+  html[data-font="large"] .phone .row > .row-title,
+  html[data-font="large"] .phone .inbox-title,
+  html[data-font="large"] .phone .ap-title {
+    font-size: 16.5px;
+  }
+
+  html[data-font="large"] .phone .row .row-note,
+  html[data-font="large"] .phone .inbox-line {
+    font-size: 14.5px;
+  }
+
+  html[data-font="large"] .phone .m-large h1 {
+    font-size: 33px;
+  }
+
+  html[data-font="large"] .phone .inbox-toolbar-phone {
+    max-width: 100%;
+    overflow: hidden;
+  }
+
+  html[data-font="large"] .phone .inbox-toolbar-phone .inbox-group-seg button {
+    padding: 0 10px;
+    font-size: 12.5px;
+  }
+
+  html[data-font="large"] .phone .inbox-toolbar-phone .inbox-filter-trigger {
+    padding: 0 12px;
+    font-size: 12.5px;
+  }
+
+  html[data-font="large"] .phone .view-head,
+  html[data-font="large"] .phone .row,
+  html[data-font="large"] .phone .inbox-item,
+  html[data-font="large"] .phone .agent-prow,
+  html[data-font="large"] .sheet,
+  html[data-font="large"] .sheet-body {
+    max-width: 100%;
+    overflow-x: hidden;
+  }
+
+  html[data-font="small"] .phone input,
+  html[data-font="small"] .phone textarea,
+  html[data-font="small"] .phone select,
+  html[data-font="large"] .phone input,
+  html[data-font="large"] .phone textarea,
+  html[data-font="large"] .phone select {
+    font-size: 16px;
+  }
+}
+
+/* ================================================================
+   More sheet "Customize phone" button and Customize phone sheet
+   ================================================================ */
+
+.more-custom-wrap {
+  padding: 0 6px 8px;
+}
+
+.more-customize-btn {
+  min-height: 48px;
+  min-width: 44px;
+  width: 100%;
+  border-radius: 12px;
+  background: var(--accent-soft);
+  color: var(--link);
+  font-weight: 550;
+}
+
+.more-customize-btn .sheet-item-icon {
+  color: var(--link);
+}
+
+.more-customize-btn:active {
+  background: color-mix(in oklch, var(--accent-soft) 75%, var(--sel));
+}
+
+.phone-custom-body {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  padding: 4px 8px 14px;
+  max-width: 100%;
+}
+
+.phone-custom-sec {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.phone-custom-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 2px;
+}
+
+.phone-custom-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.phone-custom-count {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.phone-custom-hint {
+  margin: -2px 2px 2px;
+  font-size: 13px;
+  line-height: 1.35;
+  color: var(--muted);
+}
+
+.phone-custom-tabs {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-width: 100%;
+}
+
+.phone-custom-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.phone-custom-tab-toggle {
+  flex: 1 1 0;
+  min-width: 44px;
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--control);
+  color: var(--text);
+  font-size: 14.5px;
+  font-weight: 500;
+  text-align: left;
+  overflow: hidden;
+}
+
+.phone-custom-tab-toggle.on {
+  border-color: color-mix(in oklch, var(--accent) 45%, var(--line-2));
+  background: var(--accent-soft);
+  color: var(--link);
+}
+
+.phone-custom-tab-toggle:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.phone-custom-tab-icon {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  color: var(--muted);
+}
+
+.phone-custom-tab-toggle.on .phone-custom-tab-icon {
+  color: var(--link);
+}
+
+.phone-custom-tab-label {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.phone-custom-tab-check,
+.phone-custom-tab-add {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.phone-custom-tab-toggle.on .phone-custom-tab-check {
+  color: var(--link);
+}
+
+.phone-custom-moves {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.phone-custom-move {
+  flex: none;
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
+  display: inline-grid;
+  place-items: center;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--control);
+  color: var(--text-2);
+}
+
+.phone-custom-move:active:not(:disabled) {
+  background: var(--hover);
+}
+
+.phone-custom-move:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.phone-custom-seg {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+  padding: 3px;
+  border-radius: 12px;
+  background: var(--recessed);
+  border: 1px solid var(--line);
+  max-width: 100%;
+}
+
+.phone-custom-seg button {
+  min-height: 44px;
+  min-width: 44px;
+  width: 100%;
+  padding: 0 8px;
+  border-radius: 9px;
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.phone-custom-seg button.on {
+  background: var(--control);
+  color: var(--text);
+  box-shadow: 0 1px 2px var(--shadow-drop);
+}
+
+.phone-custom-fields {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  max-width: 100%;
+}
+
+.phone-custom-pill {
+  min-height: 44px;
+  min-width: 44px;
+  padding: 0 14px;
+  border-radius: 22px;
+  border: 1px solid var(--line-2);
+  background: var(--control);
+  color: var(--text-2);
+  font-size: 13.5px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  max-width: 100%;
+}
+
+.phone-custom-pill.on {
+  border-color: color-mix(in oklch, var(--accent) 50%, var(--line-2));
+  background: var(--accent-soft);
+  color: var(--link);
+}
+
+.phone-custom-foot {
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+
+.phone-custom-reset {
+  width: 100%;
+  min-height: 44px;
+  min-width: 44px;
+  border-radius: 10px;
+  justify-content: center;
 }
