@@ -708,7 +708,6 @@ fn build(terms: &BTreeMap<String, Term>) -> Mirror {
 pub async fn follow(shared: Shared) {
     let mut backoff = Duration::from_secs(1);
     let mut said_missing = false;
-    let mut had_connected = false;
     loop {
         if !installed() {
             SUBAGENTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -724,14 +723,12 @@ pub async fn follow(shared: Shared) {
                 }
             }
             said_missing = true;
-            had_connected = false;
             sleep(Duration::from_secs(60)).await;
             continue;
         }
         said_missing = false;
         let started = std::time::Instant::now();
-        let err = follow_once(&shared, had_connected).await.err().map(|e| format!("{e:#}"));
-        had_connected = true;
+        let err = follow_once(&shared).await.err().map(|e| format!("{e:#}"));
         invalidate_core_cache();
         let plain = super::plain_link_error(Kind::Herdr, err.as_deref());
         {
@@ -759,33 +756,27 @@ enum EventEffect {
 /// Apply one parsed `hc events --json` line to `terms` and `stale`.
 /// Returns an error on `missed`, which tells the follower to resync from a
 /// fresh snapshot.
-fn apply_event(
-    terms: &mut BTreeMap<String, Term>,
-    stale: &mut BTreeMap<String, (u32, tokio::time::Instant)>,
-    msg: &Value,
-    now: tokio::time::Instant,
-    resync: bool,
-) -> Result<EventEffect> {
+fn apply_event(terms: &mut BTreeMap<String, Term>, stale: &mut BTreeMap<String, (u32, tokio::time::Instant)>, msg: &Value, now: tokio::time::Instant) -> Result<EventEffect> {
     if let Some(all) = msg["terminals"].as_array() {
         *terms = all
             .iter()
             .filter_map(|t| {
                 let addr = t["address"].as_str()?.to_string();
+                let is_live = t["state"].as_str().is_none_or(|s| s == "live");
                 let (sub, sub_unknown) = match subagents_from_value(t) {
                     Some(recs) => (recs, false),
-                    None => (vec![], resync),
+                    // Any snapshot without `records` (first connect after hub
+                    // restart OR a resync after reconnect) leaves subagent
+                    // prompts unconfirmed until `hc get` or a `status` event.
+                    None => (vec![], is_live),
                 };
                 Some((addr, Term { rec: t.clone(), sub, sub_unknown }))
             })
             .collect();
         stale.clear();
-        if resync {
-            // Re-read any terminal in a waiting/working state via `hc get` in case
-            // herdr-core returns subagent `records` there.
-            for (addr, t) in terms.iter() {
-                if t.sub_unknown && matches!(t.rec["status"]["state"].as_str(), Some("working" | "blocked" | "starting")) {
-                    stale.insert(addr.clone(), (0, now));
-                }
+        for (addr, t) in terms.iter() {
+            if t.sub_unknown {
+                stale.insert(addr.clone(), (0, now));
             }
         }
         return Ok(EventEffect::Snapshot);
@@ -824,7 +815,22 @@ fn apply_event(
     Ok(EventEffect::Changed)
 }
 
-async fn follow_once(shared: &Shared, resync: bool) -> Result<()> {
+/// Apply a completed `hc get` refresh to a tracked terminal, adopting any
+/// subagent `records` returned and clearing `sub_unknown` so a blocked pane
+/// cannot stay stuck refusing approval after a restart or resync.
+fn apply_get_refresh(t: &mut Term, fresh: &Value) {
+    for k in ["status", "status_ms", "foreground", "labels", "title", "state"] {
+        if let Some(v) = fresh.get(k) {
+            t.rec[k] = v.clone();
+        }
+    }
+    if let Some(recs) = subagents_from_value(fresh) {
+        t.sub = recs;
+    }
+    t.sub_unknown = false;
+}
+
+async fn follow_once(shared: &Shared) -> Result<()> {
     let h = Herdr;
     let mut child = h.events()?;
     let stdout = child.stdout.take().context("events stdout")?;
@@ -856,15 +862,7 @@ async fn follow_once(shared: &Shared, resync: bool) -> Result<()> {
                         Ok(fresh) => {
                             stale.remove(&addr);
                             if let Some(t) = terms.get_mut(&addr) {
-                                for k in ["status", "status_ms", "foreground", "labels", "title", "state"] {
-                                    if let Some(v) = fresh.get(k) {
-                                        t.rec[k] = v.clone();
-                                    }
-                                }
-                                if let Some(recs) = subagents_from_value(&fresh) {
-                                    t.sub = recs;
-                                    t.sub_unknown = false;
-                                }
+                                apply_get_refresh(t, &fresh);
                                 updated = true;
                             }
                         }
@@ -892,7 +890,7 @@ async fn follow_once(shared: &Shared, resync: bool) -> Result<()> {
                     Err(e) => break Err(e.into()),
                 };
                 let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
-                match apply_event(&mut terms, &mut stale, &msg, tokio::time::Instant::now(), resync && first) {
+                match apply_event(&mut terms, &mut stale, &msg, tokio::time::Instant::now()) {
                     Ok(EventEffect::Snapshot) => {
                         publish(shared, &terms, first);
                         if first {
@@ -1047,12 +1045,13 @@ mod tests {
         let now = tokio::time::Instant::now();
 
         let snap = json!({"terminals": [{"address": "t1", "state": "live", "cwd": "/w", "labels": {"herdr.space": "s", "wh.pane": "a"}, "status": {"state": "idle", "app": "claude-code"}, "status_ms": 1000}]});
-        assert_eq!(apply_event(&mut terms, &mut stale, &snap, now, false).unwrap(), EventEffect::Snapshot);
+        assert_eq!(apply_event(&mut terms, &mut stale, &snap, now).unwrap(), EventEffect::Snapshot);
         assert!(terms.contains_key("t1"));
-        assert!(!terms["t1"].sub_unknown);
+        assert!(terms["t1"].sub_unknown, "snapshot without records starts sub_unknown");
+        assert!(stale.contains_key("t1"), "snapshot without records schedules hc get refresh");
 
         let created = json!({"method": "event", "params": {"terminal": "t2", "type": "created", "data": {"address": "t2", "state": "live", "cwd": "/w", "labels": {"herdr.space": "s", "wh.pane": "b"}, "status": {"state": "idle", "app": "claude-code"}, "status_ms": 2000}}});
-        assert_eq!(apply_event(&mut terms, &mut stale, &created, now, false).unwrap(), EventEffect::Changed);
+        assert_eq!(apply_event(&mut terms, &mut stale, &created, now).unwrap(), EventEffect::Changed);
         assert!(terms.contains_key("t2"));
 
         let status = json!({"method": "event", "params": {"terminal": "t2", "type": "status", "data": {
@@ -1062,7 +1061,7 @@ mod tests {
                 "sub1": {"state": "blocked", "kind": "permission", "app": "claude-code", "msg": "Run ls?", "updated_at": "2026-12-06T10:00:00Z"}
             }
         }}});
-        assert_eq!(apply_event(&mut terms, &mut stale, &status, now, false).unwrap(), EventEffect::Changed);
+        assert_eq!(apply_event(&mut terms, &mut stale, &status, now).unwrap(), EventEffect::Changed);
         assert!(stale.contains_key("t2"));
         assert_eq!(terms["t2"].sub.len(), 1);
         assert_eq!(terms["t2"].sub[0].id, "sub1");
@@ -1070,38 +1069,64 @@ mod tests {
         assert_eq!(merged.len(), 2);
 
         let labels = json!({"method": "event", "params": {"terminal": "t2", "type": "labels", "data": {"labels": {"herdr.space": "s", "wh.pane": "critic"}}}});
-        assert_eq!(apply_event(&mut terms, &mut stale, &labels, now, false).unwrap(), EventEffect::Changed);
+        assert_eq!(apply_event(&mut terms, &mut stale, &labels, now).unwrap(), EventEffect::Changed);
         assert_eq!(terms["t2"].rec["labels"]["wh.pane"], "critic");
 
         let fg = json!({"method": "event", "params": {"terminal": "t2", "type": "foreground", "data": {"name": "claude", "cwd": "/w/sub"}}});
-        assert_eq!(apply_event(&mut terms, &mut stale, &fg, now, false).unwrap(), EventEffect::Changed);
+        assert_eq!(apply_event(&mut terms, &mut stale, &fg, now).unwrap(), EventEffect::Changed);
         assert_eq!(terms["t2"].rec["foreground"]["cwd"], "/w/sub");
 
         let finished = json!({"method": "event", "params": {"terminal": "t2", "type": "finished", "data": {}}});
-        assert_eq!(apply_event(&mut terms, &mut stale, &finished, now, false).unwrap(), EventEffect::Changed);
+        assert_eq!(apply_event(&mut terms, &mut stale, &finished, now).unwrap(), EventEffect::Changed);
         assert!(!terms.contains_key("t2"));
         assert!(!stale.contains_key("t2"));
 
         let missed = json!({"method": "missed", "params": {}});
-        assert!(apply_event(&mut terms, &mut stale, &missed, now, false).is_err());
+        assert!(apply_event(&mut terms, &mut stale, &missed, now).is_err());
 
-        // Resync snapshot without `records` marks terminals conservatively as `sub_unknown`
-        // and schedules `hc get` refresh for working/blocked terminals until a status event arrives.
-        let resync_snap = json!({"terminals": [{"address": "t-resync", "state": "live", "cwd": "/w", "labels": {"herdr.space": "s"}, "status": {"state": "working", "app": "claude-code"}, "status_ms": 3000}]});
-        assert_eq!(apply_event(&mut terms, &mut stale, &resync_snap, now, true).unwrap(), EventEffect::Snapshot);
-        assert!(terms["t-resync"].sub_unknown, "resync without records must mark subagents unknown");
-        assert!(stale.contains_key("t-resync"), "working terminal on resync must be scheduled for refresh");
+        // First snapshot after a hub restart (without `records`) marks blocked/working
+        // terminals `sub_unknown` and schedules an `hc get` refresh; the refresh clears
+        // `sub_unknown` even when `hc get` omits `records` (today's herdr-core), AND
+        // populates subagents when `records` is present.
+        let restart_snap = json!({"terminals": [
+            {"address": "t-blocked", "state": "live", "cwd": "/w", "labels": {"herdr.space": "s"}, "status": {"state": "blocked", "kind": "permission", "app": "claude-code", "msg": "Allow?"}, "status_ms": 3000},
+            {"address": "t-sub", "state": "live", "cwd": "/w", "labels": {"herdr.space": "s"}, "status": {"state": "working", "app": "claude-code"}, "status_ms": 3000}
+        ]});
+        assert_eq!(apply_event(&mut terms, &mut stale, &restart_snap, now).unwrap(), EventEffect::Snapshot);
+        assert!(terms["t-blocked"].sub_unknown, "restart snapshot without records must mark subagents unknown");
+        assert!(terms["t-sub"].sub_unknown);
+        assert!(stale.contains_key("t-blocked"));
+        assert!(stale.contains_key("t-sub"));
         sync_subagents(&terms);
-        assert!(subagents_unknown("herdr:t-resync"));
+        assert!(subagents_unknown("herdr:t-blocked"));
+        assert!(subagents_unknown("herdr:t-sub"));
 
-        let status_clear = json!({"method": "event", "params": {"terminal": "t-resync", "type": "status", "data": {
-            "status": {"state": "working", "app": "claude-code"},
-            "records": { "": {"state": "working", "app": "claude-code"} }
-        }}});
-        assert_eq!(apply_event(&mut terms, &mut stale, &status_clear, now, false).unwrap(), EventEffect::Changed);
-        assert!(!terms["t-resync"].sub_unknown);
+        // `hc get` without `records` (today's herdr-core) clears `sub_unknown` so a blocked pane never sticks.
+        apply_get_refresh(
+            terms.get_mut("t-blocked").unwrap(),
+            &json!({"status": {"state": "blocked", "kind": "permission", "app": "claude-code", "msg": "Allow?"}, "status_ms": 3001}),
+        );
+        assert!(!terms["t-blocked"].sub_unknown, "hc get refresh must clear sub_unknown even without records");
+
+        // `hc get` with `records` adopts the pending subagent prompt AND clears `sub_unknown`.
+        apply_get_refresh(
+            terms.get_mut("t-sub").unwrap(),
+            &json!({
+                "status": {"state": "working", "app": "claude-code"},
+                "status_ms": 3002,
+                "records": {
+                    "": {"state": "working", "app": "claude-code"},
+                    "sub-pending": {"state": "blocked", "kind": "permission", "app": "claude-code", "msg": "Run rm?", "updated_at": "2026-12-06T10:00:00Z"}
+                }
+            }),
+        );
+        assert!(!terms["t-sub"].sub_unknown);
+        assert_eq!(terms["t-sub"].sub.len(), 1);
+        assert_eq!(terms["t-sub"].sub[0].id, "sub-pending");
         sync_subagents(&terms);
-        assert!(!subagents_unknown("herdr:t-resync"));
+        assert!(!subagents_unknown("herdr:t-blocked"));
+        assert!(!subagents_unknown("herdr:t-sub"));
+        assert_eq!(subagents_for("t-sub").len(), 1);
     }
 
     static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
