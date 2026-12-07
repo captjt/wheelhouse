@@ -433,7 +433,7 @@ c_uinull=$(curl -sS -o "$t/uinull400.json" -w '%{http_code}' -H 'x-wheelhouse: 1
 sleep 0.25
 prev=$(ev_count)
 api -X POST "$base/api/settings" -d '{"ui":{"desktop":null,"phone":null}}' >/dev/null
-wait_event "$prev" '(.changed | index("ui.desktop.density")) and (.changed | index("ui.phone.tabs"))' 1500 >/dev/null || fail "ui profile reset didn't send settings SSE event within 1.5s"
+wait_event "$prev" '(.changed | index("ui.desktop")) and (.changed | index("ui.phone"))' 1500 >/dev/null || fail "ui profile reset didn't send settings SSE event within 1.5s"
 views2=$(api "$base/api/views")
 jq -e '.desktop.density == "default" and .desktop.inspector_open == true and (.phone.tabs == ["inbox","active","reviews","builds"]) and ((.views | length) == 6)' <<<"$views2" >/dev/null || fail "GET /api/views didn't restore profile defaults: $views2"
 ok "Phase 5 ui.* preferences, saved views, SSE live sync (<1.5s), and profile reset passed"
