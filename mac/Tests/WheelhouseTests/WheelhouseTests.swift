@@ -662,3 +662,153 @@ private func docket(_ json: String) throws -> Docket { Docket(j: try JSON.parse(
     let keyOv = SettingsLive.keepMineExpect(schema: schema, conflict: keyConflict)
     #expect((keyOv?["build.max_tasks"] as? Int) == 4 || (keyOv?["build.max_tasks"] as? Double) == 4)
 }
+
+@Test func supportedSchemaKindsCoverAllEighteenKinds() {
+    let expected: Set<String> = [
+        "bool", "int", "float", "choice", "text", "list",
+        "agent", "agent_cfg", "path", "duration",
+        "post_rule", "effort_rule", "gates", "checks", "prices",
+        "doc", "secret", "lua_file",
+    ]
+    #expect(SettingsLive.supportedSchemaKinds == expected)
+    #expect(SettingsLive.supportedSchemaKinds.count == 18)
+
+    for kind in expected {
+        let entry = JSON(any: ["key": "test.\(kind)", "type": ["kind": kind]])
+        #expect(SettingsLive.canRenderSchemaEntry(entry), "must render \(kind)")
+    }
+    let listOfPath = JSON(any: ["key": "review.path", "type": ["kind": "list", "item": ["kind": "path"]]])
+    #expect(SettingsLive.canRenderSchemaEntry(listOfPath))
+
+    let unknown = JSON(any: ["key": "test.weird", "type": ["kind": "mystery"]])
+    #expect(!SettingsLive.canRenderSchemaEntry(unknown))
+
+    let badList = JSON(any: ["key": "test.list", "type": ["kind": "list", "item": ["kind": "mystery"]]])
+    #expect(!SettingsLive.canRenderSchemaEntry(badList))
+}
+
+@Test func effortRuleValueBuildsDefaultFixedAndBySizeAndRejectsBadTiers() throws {
+    let def = SettingsLive.effortRuleValue(mode: "default", fixed: "high", tiers: [], fallback: "high")
+    #expect(def.error == nil)
+    #expect(def.value == nil)
+
+    let fixed = SettingsLive.effortRuleValue(mode: "fixed", fixed: "xhigh", tiers: [], fallback: "high")
+    #expect(fixed.error == nil)
+    #expect(fixed.value as? String == "xhigh")
+
+    let badFixed = SettingsLive.effortRuleValue(mode: "fixed", fixed: "extreme", tiers: [], fallback: "high")
+    #expect(badFixed.value == nil)
+    #expect(badFixed.error != nil)
+
+    // Unsorted tiers are sorted ascending by max_lines and never contain `$fn`.
+    let bySize = SettingsLive.effortRuleValue(
+        mode: "by_size",
+        fixed: "",
+        tiers: [(maxLines: "800", level: "high"), (maxLines: "200", level: "medium")],
+        fallback: "xhigh",
+    )
+    #expect(bySize.error == nil)
+    let dict = try #require(bySize.value as? [String: Any])
+    #expect(dict["$fn"] == nil)
+    #expect(dict["default"] as? String == "xhigh")
+    let tiers = try #require(dict["by_size"] as? [[String: Any]])
+    #expect(tiers.count == 2)
+    #expect(tiers[0]["max_lines"] as? Int == 200)
+    #expect(tiers[0]["level"] as? String == "medium")
+    #expect(tiers[1]["max_lines"] as? Int == 800)
+    #expect(tiers[1]["level"] as? String == "high")
+
+    // Invalid tiers rejected.
+    #expect(SettingsLive.effortRuleValue(mode: "by_size", fixed: "", tiers: [], fallback: "high").error != nil)
+    #expect(SettingsLive.effortRuleValue(mode: "by_size", fixed: "", tiers: [(maxLines: "0", level: "low")], fallback: "high").error != nil)
+    #expect(SettingsLive.effortRuleValue(mode: "by_size", fixed: "", tiers: [(maxLines: "abc", level: "low")], fallback: "high").error != nil)
+    #expect(SettingsLive.effortRuleValue(mode: "by_size", fixed: "", tiers: [(maxLines: "100", level: "huge")], fallback: "high").error != nil)
+    #expect(SettingsLive.effortRuleValue(mode: "by_size", fixed: "", tiers: [(maxLines: "100", level: "low")], fallback: "huge").error != nil)
+}
+
+@Test func envLockReasonAndPatchForDottedKeyPreserveDottedRepoSlugs() throws {
+    let locked = JSON(any: ["key": "memory.mode", "locked_by": "WH_MEMORY_MODE"])
+    #expect(SettingsLive.envLockReason(for: locked) == "Set by WH_MEMORY_MODE")
+    let unlocked = JSON(any: ["key": "memory.mode", "locked_by": NSNull()])
+    #expect(SettingsLive.envLockReason(for: unlocked) == nil)
+
+    // Dotted repo slug in build.repos.acme/foo.bar.notes
+    let p1 = SettingsLive.patchForDottedKey("build.repos.acme/foo.bar.notes", value: "Run tests.")
+    let b1 = try #require(p1["build"] as? [String: Any])
+    let r1 = try #require(b1["repos"] as? [String: Any])
+    let repo1 = try #require(r1["acme/foo.bar"] as? [String: Any])
+    #expect(repo1["notes"] as? String == "Run tests.")
+
+    // Dotted repo slug with two-segment suffix (.guides.merge_risk and .effort.review)
+    let p2 = SettingsLive.patchForDottedKey("review.repos.acme/foo.bar.guides.merge_risk", value: false)
+    let rev2 = try #require(p2["review"] as? [String: Any])
+    let repos2 = try #require(rev2["repos"] as? [String: Any])
+    let repo2 = try #require(repos2["acme/foo.bar"] as? [String: Any])
+    let guides2 = try #require(repo2["guides"] as? [String: Any])
+    #expect(guides2["merge_risk"] as? Bool == false)
+
+    let p3 = SettingsLive.patchForDottedKey("review.repos.acme/foo.bar.effort.review", value: "high")
+    let rev3 = try #require(p3["review"] as? [String: Any])
+    let repos3 = try #require(rev3["repos"] as? [String: Any])
+    let repo3 = try #require(repos3["acme/foo.bar"] as? [String: Any])
+    let effort3 = try #require(repo3["effort"] as? [String: Any])
+    #expect(effort3["review"] as? String == "high")
+
+    // Top-level & normal nested keys
+    let pTop = SettingsLive.patchForDottedKey("runtime", value: "rex")
+    #expect(pTop["runtime"] as? String == "rex")
+
+    let pNull = SettingsLive.patchForDottedKey("memory.mode", value: nil)
+    let mem = try #require(pNull["memory"] as? [String: Any])
+    #expect(mem["mode"] is NSNull)
+}
+
+@Test func unhandledSchemaEntriesPicksUpSyntheticNewRegistryEntry() {
+    let schema = JSON(any: [
+        "version": 1,
+        "settings": [
+            ["key": "memory.mode", "section": "Memory", "access": "edit", "type": ["kind": "choice", "options": ["recall", "off"]], "value": "recall"],
+            ["key": "memory.future_flag", "section": "Memory", "access": "edit", "type": ["kind": "bool"], "value": true],
+            ["key": "memory.hidden_knob", "section": "Memory", "access": "hidden", "type": ["kind": "bool"], "value": false],
+            ["key": "review.repos.*.notes", "section": "Review", "access": "edit", "type": ["kind": "text"]],
+            ["key": "review.future_limit", "section": "Review", "access": "edit", "type": ["kind": "int", "min": 1, "max": 9], "value": 3],
+        ],
+    ])
+    let memExtra = SettingsLive.unhandledSchemaEntries(in: schema, section: "Memory", handledKeys: ["memory.mode"])
+    #expect(memExtra.map { $0["key"].str } == ["memory.future_flag"])
+    #expect(SettingsLive.canRenderSchemaEntry(memExtra[0]))
+
+    let revExtra = SettingsLive.unhandledSchemaEntries(in: schema, section: "Review", handledKeys: [])
+    #expect(revExtra.map { $0["key"].str } == ["review.future_limit"])
+}
+
+@Test func setupDisabledReasonsDisableTestHubSetupActionsAndSecrets() {
+    let setup = JSON(any: [
+        "test_hub": true,
+        "via_tailnet": false,
+        "tailnet": ["installed": true, "running": true, "published": false, "disabled_reason": "This is a test hub; it doesn't change the tailnet"],
+        "hooks": ["installed": false, "disabled_reason": "This is a test hub; it doesn't change your Claude Code hooks"],
+        "skill": ["installed": false, "disabled_reason": "This is a test hub; it doesn't change your agent skill"],
+        "secrets": [
+            "linear": ["configured": false, "source": "none", "disabled_reason": "This is a test hub; it doesn't change the Keychain"],
+            "anthropic": ["configured": false, "source": "none", "disabled_reason": "This is a test hub; it doesn't change the Keychain"],
+        ],
+    ])
+    #expect(SettingsLive.setupDisabledReason(in: setup, path: ["tailnet"]) == "This is a test hub; it doesn't change the tailnet")
+    #expect(SettingsLive.setupDisabledReason(in: setup, path: ["hooks"]) == "This is a test hub; it doesn't change your Claude Code hooks")
+    #expect(SettingsLive.setupDisabledReason(in: setup, path: ["skill"]) == "This is a test hub; it doesn't change your agent skill")
+
+    let linEntry = JSON(any: ["key": "linear.api_key", "type": ["kind": "secret"], "value": ["configured": false, "source": "none"]])
+    let antEntry = JSON(any: ["key": "memory.anthropic_key", "type": ["kind": "secret"], "value": ["configured": false, "source": "none"]])
+    #expect(SettingsLive.secretDisabledReason(entry: linEntry, setup: setup, secretName: "linear") == "This is a test hub; it doesn't change the Keychain")
+    #expect(SettingsLive.secretDisabledReason(entry: antEntry, setup: setup, secretName: "anthropic") == "This is a test hub; it doesn't change the Keychain")
+
+    // Tailnet takes priority over test_hub / env locks, and env lock takes priority when local.
+    let tailnetSetup = JSON(any: ["via_tailnet": true, "secrets": ["linear": ["disabled_reason": NSNull()]]])
+    #expect(SettingsLive.secretDisabledReason(entry: linEntry, setup: tailnetSetup, secretName: "linear") == "Secrets can only be changed on this Mac, never over the tailnet.")
+
+    let localSetup = JSON(any: ["via_tailnet": false, "secrets": ["linear": ["disabled_reason": NSNull()]]])
+    #expect(SettingsLive.secretDisabledReason(entry: linEntry, setup: localSetup, secretName: "linear") == nil)
+    let envLinEntry = JSON(any: ["key": "linear.api_key", "locked_by": "WH_LINEAR_KEY", "type": ["kind": "secret"]])
+    #expect(SettingsLive.secretDisabledReason(entry: envLinEntry, setup: localSetup, secretName: "linear") == "Set by WH_LINEAR_KEY")
+}
