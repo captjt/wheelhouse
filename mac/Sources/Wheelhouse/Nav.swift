@@ -6,7 +6,9 @@ import SwiftUI
 enum Place: Hashable {
     case inbox, reviews, builds, active, all, done, agents, team, memory, recap
     case session(String)
+    case saved(String)
 
+    @MainActor
     var title: String {
         switch self {
         case .inbox: "Inbox"
@@ -20,6 +22,7 @@ enum Place: Hashable {
         case .memory: "Memory"
         case .recap: "Recap"
         case let .session(s): s
+        case let .saved(id): UiPrefs.shared.views.first(where: { $0.id == id })?.name ?? id
         }
     }
 
@@ -36,6 +39,49 @@ enum Place: Hashable {
         case .memory: "book.closed"
         case .recap: "chart.bar.xaxis"
         case .session: "rectangle.split.3x1"
+        case .saved: "line.3.horizontal.decrease.circle"
+        }
+    }
+
+    static func place(forLanding landing: UiLanding) -> Place {
+        switch landing {
+        case .inbox: .inbox
+        case .active: .active
+        case .reviews: .reviews
+        case .builds: .builds
+        case .agents: .agents
+        }
+    }
+
+    static func sidebarId(for place: Place) -> String? {
+        switch place {
+        case .inbox: "inbox"
+        case .reviews: "reviews"
+        case .builds: "builds"
+        case .active: "active"
+        case .all: "all"
+        case .done: "done"
+        case .agents: "agents"
+        case .team: "team"
+        case .memory: "memory"
+        case .recap: "recap"
+        case .session, .saved: nil
+        }
+    }
+
+    static func place(forSidebarId id: String) -> Place? {
+        switch id {
+        case "inbox": .inbox
+        case "reviews": .reviews
+        case "builds": .builds
+        case "active": .active
+        case "all": .all
+        case "done": .done
+        case "agents": .agents
+        case "team": .team
+        case "memory": .memory
+        case "recap": .recap
+        default: nil
         }
     }
 
@@ -62,13 +108,15 @@ enum Place: Hashable {
 }
 
 /// How a list groups its dockets.
-enum GroupBy: String, CaseIterable {
-    case attention, status, session
+enum GroupBy: String, CaseIterable, Codable, Sendable {
+    case attention, status, session, repo, none
     var label: String {
         switch self {
         case .attention: "Attention"
         case .status: "Status"
         case .session: "Session"
+        case .repo: "Repo"
+        case .none: "None"
         }
     }
 }
@@ -86,6 +134,7 @@ final class Nav {
     static let main = Nav()
 
     var section: Place = .inbox
+    var userNavigated = false
     var selection: [Place: String] = [:]
     var palette = false
     var creating: NewMode?
@@ -126,8 +175,17 @@ final class Nav {
     /// Show a docket in the main window: where it is in the list you're on,
     /// or in the Inbox if it needs you, or in All dockets.
     func show(_ id: String, store: Store) {
+        userNavigated = true
         if section == .inbox, let item = store.inbox.first(where: { $0.docketId == id }) {
             select(item.id, in: .inbox)
+            return
+        }
+        if case let .saved(viewId) = section,
+           let d = store.docket(id),
+           let view = UiPrefs.shared.views.first(where: { $0.id == viewId }),
+           UiPrefs.matches(d, view: view, state: store.state)
+        {
+            select(id, in: section)
             return
         }
         if let d = store.docket(id), section.shows(d) {
@@ -144,6 +202,7 @@ final class Nav {
     }
 
     func go(_ s: Place) {
+        userNavigated = true
         section = s
     }
 }

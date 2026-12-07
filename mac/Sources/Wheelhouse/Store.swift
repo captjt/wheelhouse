@@ -169,6 +169,7 @@ final class Store {
         guard !started else { return }
         started = true
         Task { await runRefresh(now: true) }
+        Task { await UiPrefs.shared.load(hub: hub) }
         Task { await follow() }
         // Times and anything missed: every 30 seconds, as the web app does.
         Task {
@@ -282,16 +283,21 @@ final class Store {
         case .memory: memoryChanges += 1
         case .settings:
             settingsChanges += 1
+            let changedKeys = ev["changed"].strings
             let sEv = SettingsEvent(
                 seq: settingsChanges,
                 version: ev["version"].int ?? 0,
-                changed: Set(ev["changed"].strings),
+                changed: Set(changedKeys),
                 broken: ev["broken"].exists ? ev["broken"] : nil,
                 isReconnect: false
             )
             lastSettingsEvent = sEv
             settingsEvents.append(sEv)
             if settingsEvents.count > 64 { settingsEvents.removeFirst(settingsEvents.count - 64) }
+            if UiPrefs.shouldReload(changed: changedKeys) {
+                let hub = self.hub
+                Task { await UiPrefs.shared.load(hub: hub) }
+            }
         case .everything:
             everyone = true
             epoch += 1
@@ -301,6 +307,8 @@ final class Store {
             lastSettingsEvent = sEv
             settingsEvents.append(sEv)
             if settingsEvents.count > 64 { settingsEvents.removeFirst(settingsEvents.count - 64) }
+            let hub = self.hub
+            Task { await UiPrefs.shared.load(hub: hub) }
         }
     }
 
@@ -458,6 +466,8 @@ final class Store {
         refreshes += 1
         memoryChanges += 1
         Task { await runRefresh(now: true) }
+        let hub = self.hub
+        Task { await UiPrefs.shared.load(hub: hub) }
     }
 
     static func words(_ e: Error) -> String {
