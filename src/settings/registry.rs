@@ -2279,9 +2279,21 @@ fn validate_ui_list(key: &str, arr: &[Value]) -> Result<(), SettingsError> {
             }
         }
         "ui.desktop.pinned_views" | "ui.desktop.pinned_sessions" | "ui.desktop.hidden_sessions" => {
+            const MAX_ITEMS: usize = 100;
+            const MAX_LEN: usize = 120;
+            if arr.len() > MAX_ITEMS {
+                return Err(err(format!("{key} can have at most {MAX_ITEMS} entries, not {}", arr.len())));
+            }
+            let mut seen = std::collections::BTreeSet::new();
             for item in arr {
-                if item.as_str().is_none_or(|s| s.trim().is_empty()) {
+                let Some(s) = item.as_str() else {
                     return Err(err(format!("{key} entries must be non-empty single-line strings")));
+                };
+                if s.trim().is_empty() || s.contains(['\n', '\r', '\0']) || s.chars().count() > MAX_LEN {
+                    return Err(err(format!("{key} entries must be non-empty single-line strings of at most {MAX_LEN} characters")));
+                }
+                if !seen.insert(s) {
+                    return Err(err(format!("{key} must not contain duplicate entry {s:?}")));
                 }
             }
         }
@@ -2985,6 +2997,40 @@ mod tests {
                 }
                 other => panic!("expected Bad for {bad:?}, got {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn s5_ui_pinned_and_session_lists_enforce_cap_length_and_uniqueness() {
+        for field in ["pinned_views", "pinned_sessions", "hidden_sessions"] {
+            // 100 unique items up to 120 chars: accepted.
+            let ok_list: Vec<String> = (0..100).map(|i| format!("item-{i}")).collect();
+            assert!(validate_patch(json!({ "ui": { "desktop": { field: ok_list } } }).as_object().unwrap()).is_ok(), "{field} 100 unique items should pass");
+
+            // 101 items: refused.
+            let too_many: Vec<String> = (0..101).map(|i| format!("item-{i}")).collect();
+            assert!(
+                matches!(validate_patch(json!({ "ui": { "desktop": { field: too_many } } }).as_object().unwrap()), Err(SettingsError::Bad { .. })),
+                "{field} >100 items must fail"
+            );
+
+            // >120 chars: refused.
+            let too_long = vec!["a".repeat(121)];
+            assert!(
+                matches!(validate_patch(json!({ "ui": { "desktop": { field: too_long } } }).as_object().unwrap()), Err(SettingsError::Bad { .. })),
+                "{field} >120 char item must fail"
+            );
+
+            // Duplicates: refused.
+            let dup = vec!["acme-api", "acme-api"];
+            assert!(matches!(validate_patch(json!({ "ui": { "desktop": { field: dup } } }).as_object().unwrap()), Err(SettingsError::Bad { .. })), "{field} duplicates must fail");
+
+            // Multiline: refused.
+            let multiline = vec!["acme\napi"];
+            assert!(
+                matches!(validate_patch(json!({ "ui": { "desktop": { field: multiline } } }).as_object().unwrap()), Err(SettingsError::Bad { .. })),
+                "{field} multiline item must fail"
+            );
         }
     }
 }
