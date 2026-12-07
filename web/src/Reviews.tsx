@@ -4,6 +4,48 @@ import { IconChevronDown, IconExternal, IconIssue, IconPause, IconPlay, IconPR, 
 import { ago, agoLong, stamp, useHub } from "./live";
 import { InlineMd, Modal, Prose, useToast } from "./ui";
 import { LargeTitle } from "./mobile";
+import { UNDO_MS, cancelDelayedAction, scheduleDelayedAction, usePendingActions } from "./undo";
+
+export const reviewPostActionKey = (fullKey: string) => `review-post:${fullKey}`;
+
+/** Schedules a 5-second delayed review post (preserving the digest guard) with Undo. */
+export function schedulePostReview(
+  p: Pick<ReviewPr, "full_key" | "key" | "draft">,
+  digest: string | undefined,
+  hub: Pick<ReturnType<typeof useHub>, "reload">,
+  toast: ReturnType<typeof useToast>,
+  hooks?: { onStart?: () => void; onDone?: () => void; onCancel?: () => void },
+) {
+  const key = reviewPostActionKey(p.full_key);
+  const effectiveDigest = digest ?? p.draft?.digest;
+  const handle = scheduleDelayedAction({
+    key,
+    delayMs: UNDO_MS,
+    onCommit: () => {
+      hooks?.onStart?.();
+      post<{ url?: string }>("/api/review/post", { key: p.full_key, digest: effectiveDigest }).then(
+        () => {
+          toast(`Posted the review of ${p.key}`);
+          hooks?.onDone?.();
+          hub.reload();
+        },
+        (err: Error) => {
+          hooks?.onDone?.();
+          toast(err.message, "error");
+          hub.reload();
+        },
+      );
+    },
+    onCancel: hooks?.onCancel,
+  });
+  toast(`Posting review of ${p.key} in 5s…`, undefined, {
+    label: "Undo",
+    run: () => {
+      if (handle.cancel()) toast(`Cancelled posting review of ${p.key}`);
+    },
+  });
+  return handle;
+}
 
 
 export const verdictWord = (v?: string | null) =>
@@ -75,20 +117,36 @@ export function VerdictChip({ v }: { v?: string | null }) {
 export function ReviewActions({ p, small }: { p: ReviewPr; small?: boolean }) {
   const hub = useHub();
   const toast = useToast();
+  const pending = usePendingActions();
   const [busy, setBusy] = useState<string | null>(null);
   const [preview, setPreview] = useState<string | null>(null);
   // The draft you saw (in its summary, or its preview): the hub posts only that.
   const [seen, setSeen] = useState<string | undefined>(undefined);
   const cls = small ? "btn btn-small" : "btn";
   const ready = p.state === "reviewing" && p.phase === "awaiting";
+  const postKey = reviewPostActionKey(p.full_key);
+  const postPending = pending.has(postKey);
   const stop = (e?: React.MouseEvent) => (e?.preventDefault(), e?.stopPropagation());
-  const act = (what: "post" | "dismiss") => (e?: React.MouseEvent) => {
+  const postWithUndo = (e?: React.MouseEvent) => {
     stop(e);
     if (busy) return;
-    setBusy(what);
-    post<{ url?: string }>(`/api/review/${what}`, { key: p.full_key, digest: what === "post" ? (seen ?? p.draft?.digest) : undefined }).then(
+    if (postPending) {
+      if (cancelDelayedAction(postKey)) toast(`Cancelled posting review of ${p.key}`);
+      return;
+    }
+    setPreview(null);
+    schedulePostReview(p, seen ?? p.draft?.digest, hub, toast, {
+      onStart: () => setBusy("post"),
+      onDone: () => setBusy(null),
+    });
+  };
+  const dismiss = (e?: React.MouseEvent) => {
+    stop(e);
+    if (busy || postPending) return;
+    setBusy("dismiss");
+    post<{ url?: string }>("/api/review/dismiss", { key: p.full_key }).then(
       () => {
-        toast(what === "post" ? `Posted the review of ${p.key}` : `Dismissed round ${p.round} of ${p.key}; nothing was posted`);
+        toast(`Dismissed round ${p.round} of ${p.key}; nothing was posted`);
         setBusy(null);
         setPreview(null);
         hub.reload();
@@ -108,8 +166,13 @@ export function ReviewActions({ p, small }: { p: ReviewPr; small?: boolean }) {
   return (
     <span className="btn-pair answer">
       {ready && (
-        <button className={`${cls} btn-approve`} disabled={!!busy} onClick={act("post")} title="Post the checked review to GitHub as you">
-          {busy === "post" ? "Posting…" : "Post"}
+        <button
+          className={`${cls} ${postPending ? "btn-undo-pending" : "btn-approve"}`}
+          disabled={!!busy}
+          onClick={postWithUndo}
+          title={postPending ? "Cancel scheduled post" : "Post the checked review to GitHub as you (5s undo)"}
+        >
+          {postPending ? "Posting… Undo" : busy === "post" ? "Posting…" : "Post"}
         </button>
       )}
       {(p.phase === "awaiting" || p.phase === "checking") && (
@@ -117,7 +180,7 @@ export function ReviewActions({ p, small }: { p: ReviewPr; small?: boolean }) {
           {busy === "preview" ? "Loading…" : "Preview"}
         </button>
       )}
-      <button className={cls} disabled={!!busy} onClick={act("dismiss")} title="End this round without posting anything">
+      <button className={cls} disabled={!!busy || postPending} onClick={dismiss} title="End this round without posting anything">
         {busy === "dismiss" ? "Dismissing…" : "Dismiss"}
       </button>
       {preview !== null && (
@@ -139,12 +202,12 @@ export function ReviewActions({ p, small }: { p: ReviewPr; small?: boolean }) {
           <div className="nd-foot">
             <span className="muted small">{ready ? "Posts from your GitHub account, with the footer above." : "The checker hasn't finished; this is its draft so far."}</span>
             <span className="spacer" />
-            <button className="btn btn-small" onClick={act("dismiss")} disabled={!!busy}>
+            <button className="btn btn-small" onClick={dismiss} disabled={!!busy || postPending}>
               Dismiss
             </button>
             {ready && (
-              <button className="btn btn-primary btn-small" onClick={act("post")} disabled={!!busy}>
-                Post review
+              <button className={`btn btn-small ${postPending ? "btn-undo-pending" : "btn-primary"}`} onClick={postWithUndo} disabled={!!busy}>
+                {postPending ? "Cancel post" : "Post review"}
               </button>
             )}
           </div>
