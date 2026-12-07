@@ -121,14 +121,6 @@ pub fn ui_prefs_from(set: &Value) -> Value {
     })
 }
 
-/// Resolve `ui.desktop`, `ui.phone`, and `ui.views` from `settings.json` on
-/// disk, falling back cleanly to defaults if the file is missing or broken.
-#[allow(dead_code)]
-pub fn ui_prefs() -> Value {
-    let set = load().unwrap_or_else(|_| json!({}));
-    ui_prefs_from(&set)
-}
-
 pub fn mtime() -> Option<std::time::SystemTime> {
     std::fs::metadata(path()).and_then(|m| m.modified()).ok()
 }
