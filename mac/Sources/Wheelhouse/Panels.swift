@@ -1,4 +1,314 @@
+import Foundation
+import Observation
 import SwiftUI
+
+extension Notification.Name {
+    /// Focus the reply/chat composer for a docket (`object`: docket id `String`, or `nil` for active).
+    static let focusReplyComposer = Notification.Name("WheelhouseFocusReplyComposer")
+    /// Focus the reply box on a specific `MessageCard` (`object`: message id `Int`).
+    static let focusMessageReply = Notification.Name("WheelhouseFocusMessageReply")
+}
+
+// ---- Phase 4: 5-second delayed undo & Inbox helpers ----
+
+/// Schedules high-consequence actions (Post review, Discard, Deny prompt) with
+/// a 5-second undo window. Nothing is sent until the timer expires; tapping Undo
+/// (or clicking the pending button again) cancels cleanly with zero side effects.
+@Observable @MainActor
+final class DelayedUndo {
+    static let shared = DelayedUndo()
+    nonisolated static let defaultDelay: Duration = .seconds(5)
+
+    let defaultDelay: Duration
+    private(set) var pending: Set<String> = []
+    @ObservationIgnored private var tasks: [String: Task<Void, Never>] = [:]
+
+    init(delay: Duration = DelayedUndo.defaultDelay) {
+        self.defaultDelay = delay
+    }
+
+    func isPending(_ key: String) -> Bool {
+        pending.contains(key)
+    }
+
+    func schedule(
+        key: String,
+        toastMessage: String? = nil,
+        store: Store? = nil,
+        delay: Duration? = nil,
+        action: @escaping @MainActor () async -> Void
+    ) {
+        tasks[key]?.cancel()
+        pending.insert(key)
+        let wait = delay ?? defaultDelay
+        tasks[key] = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: wait)
+            guard !Task.isCancelled, let self, self.pending.contains(key) else { return }
+            self.pending.remove(key)
+            self.tasks.removeValue(forKey: key)
+            await action()
+        }
+        if let store, let toastMessage {
+            store.toast(toastMessage, action: ("Undo", { [weak self] in
+                self?.cancel(key, store: store)
+            }))
+        }
+    }
+
+    @discardableResult
+    func cancel(_ key: String, store: Store? = nil) -> Bool {
+        tasks.removeValue(forKey: key)?.cancel()
+        let existed = pending.remove(key) != nil
+        if existed, let store {
+            store.toast("Cancelled")
+        }
+        return existed
+    }
+
+    func cancelAll() {
+        for task in tasks.values { task.cancel() }
+        tasks.removeAll()
+        pending.removeAll()
+    }
+}
+
+/// Strips Markdown syntax (headings, bullets, checklists, blockquotes, links,
+/// emphasis, inline code, fenced delimiters) and returns at most `maxLines`
+/// non-empty lines for compact Inbox/card previews.
+func inboxBodyPreview(_ text: String, maxLines: Int = 3) -> String {
+    guard maxLines > 0 else { return "" }
+    var out: [String] = []
+    let rawLines = text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+    for raw in rawLines {
+        var line = raw.trimmingCharacters(in: .whitespaces)
+        if line.isEmpty { continue }
+        // Skip code fence delimiters and horizontal rules.
+        if line.hasPrefix("```") || line.hasPrefix("~~~") { continue }
+        if line.range(of: #"^([-*_])(\s*\1){2,}$"#, options: .regularExpression) != nil { continue }
+        // Strip leading blockquote markers.
+        while line.hasPrefix(">") {
+            line = String(line.dropFirst()).trimmingCharacters(in: .whitespaces)
+        }
+        // Strip leading Markdown heading hashes.
+        line = line.replacingOccurrences(of: #"^#{1,6}\s+"#, with: "", options: .regularExpression)
+        // Strip leading checklist / bullet / ordered list markers.
+        line = line.replacingOccurrences(of: #"^(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?"#, with: "", options: .regularExpression)
+        // Strip Markdown images ![alt](url) -> alt and links [label](url) -> label.
+        line = line.replacingOccurrences(of: #"!\[([^\]]*)\]\([^)]+\)"#, with: "$1", options: .regularExpression)
+        line = line.replacingOccurrences(of: #"\[([^\]]+)\]\([^)]+\)"#, with: "$1", options: .regularExpression)
+        // Strip inline emphasis, strikethrough, and code backticks.
+        line = line.replacingOccurrences(of: #"`([^`]+)`"#, with: "$1", options: .regularExpression)
+        line = line.replacingOccurrences(of: #"\*\*([^*]+)\*\*"#, with: "$1", options: .regularExpression)
+        line = line.replacingOccurrences(of: #"__([^_]+)__"#, with: "$1", options: .regularExpression)
+        line = line.replacingOccurrences(of: #"~~([^~]+)~~"#, with: "$1", options: .regularExpression)
+        line = line.replacingOccurrences(of: #"(?<!\w)\*([^*]+)\*(?!\w)"#, with: "$1", options: .regularExpression)
+        line = line.replacingOccurrences(of: #"(?<!\w)_([^_]+)_(?!\w)"#, with: "$1", options: .regularExpression)
+        line = line.trimmingCharacters(in: .whitespaces)
+        if !line.isEmpty {
+            out.append(line)
+            if out.count >= maxLines { break }
+        }
+    }
+    return out.joined(separator: "\n")
+}
+
+/// True for message options that ask for a revision (matching `/^revise\b/i`)
+/// so the UI asks for words instead of blindly sending an empty string.
+func isReviseOption(_ label: String) -> Bool {
+    let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+    return trimmed.range(of: #"^revise\b"#, options: [.regularExpression, .caseInsensitive]) != nil
+}
+
+/// True for destructive message options matching `/^discard$/i` that require
+/// the 5-second delayed undo window.
+func isDiscardOption(_ label: String) -> Bool {
+    label.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare("discard") == .orderedSame
+}
+
+/// Persists snoozed Inbox item IDs and expiry timestamps (epoch seconds) in
+/// `UserDefaults` under `"wh.snooze"`.
+@Observable @MainActor
+final class InboxSnoozeStore {
+    static let shared = InboxSnoozeStore()
+    nonisolated static let defaultKey = "wh.snooze"
+
+    @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored private let key: String
+    private(set) var entries: [String: Double]
+
+    init(defaults: UserDefaults = .standard, key: String = InboxSnoozeStore.defaultKey) {
+        self.defaults = defaults
+        self.key = key
+        self.entries = Self.load(defaults: defaults, key: key)
+    }
+
+    private static func load(defaults: UserDefaults, key: String) -> [String: Double] {
+        guard let raw = defaults.dictionary(forKey: key) else { return [:] }
+        var out: [String: Double] = [:]
+        for (k, v) in raw {
+            if let d = v as? Double { out[k] = d }
+            else if let n = v as? NSNumber { out[k] = n.doubleValue }
+        }
+        return out
+    }
+
+    private func save() {
+        defaults.set(entries, forKey: key)
+    }
+
+    func isSnoozed(_ id: String, now: Date = .now) -> Bool {
+        guard let exp = entries[id] else { return false }
+        return exp > now.timeIntervalSince1970
+    }
+
+    func until(_ id: String, now: Date = .now) -> Date? {
+        guard let exp = entries[id], exp > now.timeIntervalSince1970 else { return nil }
+        return Date(timeIntervalSince1970: exp)
+    }
+
+    func snooze(_ id: String, for duration: TimeInterval = 30 * 60, now: Date = .now) {
+        snoozeUntil(id, until: now.addingTimeInterval(duration))
+    }
+
+    func snoozeUntil(_ id: String, until: Date) {
+        entries[id] = until.timeIntervalSince1970
+        save()
+    }
+
+    func unsnooze(_ id: String) {
+        guard entries.removeValue(forKey: id) != nil else { return }
+        save()
+    }
+
+    func unsnoozeAll() {
+        guard !entries.isEmpty else { return }
+        entries.removeAll()
+        save()
+    }
+
+    func prune(now: Date = .now) {
+        let cutoff = now.timeIntervalSince1970
+        let next = entries.filter { $0.value > cutoff }
+        if next.count != entries.count {
+            entries = next
+            save()
+        }
+    }
+
+    static func tomorrowMorning(from now: Date = .now, calendar: Calendar = .current) -> Date {
+        let start = calendar.startOfDay(for: now)
+        let tomorrow = calendar.date(byAdding: .day, value: 1, to: start) ?? now.addingTimeInterval(24 * 3600)
+        return calendar.date(bySettingHour: 9, minute: 0, second: 0, of: tomorrow) ?? tomorrow.addingTimeInterval(9 * 3600)
+    }
+}
+
+/// How the Inbox arranges visible items.
+enum InboxGrouping: String, CaseIterable, Identifiable {
+    case priority, docket
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .priority: "Priority"
+        case .docket: "Docket"
+        }
+    }
+}
+
+struct InboxGroup: Identifiable, Equatable {
+    let id: String
+    let label: String
+    let docketId: String?
+    let items: [InboxItem]
+}
+
+/// Group Inbox items by priority (flat order) or by docket (preserving the
+/// priority order of each docket's highest-priority item).
+func groupInboxItems(_ items: [InboxItem], by grouping: InboxGrouping) -> [InboxGroup] {
+    guard !items.isEmpty else { return [] }
+    switch grouping {
+    case .priority:
+        return [InboxGroup(id: "priority", label: "Needs you", docketId: nil, items: items)]
+    case .docket:
+        var order: [String] = []
+        var buckets: [String: [InboxItem]] = [:]
+        for item in items {
+            let key = item.docketId
+            if buckets[key] == nil { order.append(key) }
+            buckets[key, default: []].append(item)
+        }
+        return order.compactMap { key in
+            guard let list = buckets[key], let first = list.first else { return nil }
+            return InboxGroup(
+                id: "docket:\(key)",
+                label: first.docket?.title ?? first.title,
+                docketId: key,
+                items: list
+            )
+        }
+    }
+}
+
+/// Filters Inbox items by repository, session, and/or runtime.
+struct InboxFilter: Equatable {
+    var repo: String? = nil
+    var session: String? = nil
+    var runtime: String? = nil
+
+    var isActive: Bool { repo != nil || session != nil || runtime != nil }
+
+    mutating func clear() {
+        repo = nil
+        session = nil
+        runtime = nil
+    }
+
+    static func repo(of item: InboxItem, tasks: [BuildTask] = []) -> String? {
+        if let r = item.pr?.repo, !r.isEmpty { return r }
+        if let key = item.docket?.review?.key, let hash = key.firstIndex(of: "#") {
+            let r = String(key[..<hash])
+            if !r.isEmpty { return r }
+        }
+        if let dId = item.docket?.id, let t = tasks.first(where: { $0.docket == dId }), !t.repo.isEmpty {
+            return t.repo
+        }
+        if let cwd = item.agent?.cwd ?? item.live?.cwd ?? item.docket?.agent?.cwd, !cwd.isEmpty {
+            let name = (cwd as NSString).lastPathComponent
+            if !name.isEmpty { return name }
+        }
+        return nil
+    }
+
+    static func session(of item: InboxItem) -> String? {
+        let s = item.agent?.rexSession ?? item.live?.rexSession ?? item.docket?.agent?.rexSession ?? ""
+        return s.isEmpty ? nil : s
+    }
+
+    static func runtime(of item: InboxItem) -> String? {
+        if let a = item.agent { return a.runtime }
+        if let l = item.live { return l.runtime }
+        if let d = item.docket, d.live != nil || d.agent != nil { return d.runtime }
+        return nil
+    }
+
+    func matches(_ item: InboxItem, tasks: [BuildTask] = []) -> Bool {
+        if let repo, Self.repo(of: item, tasks: tasks) != repo { return false }
+        if let session, Self.session(of: item) != session { return false }
+        if let runtime, Self.runtime(of: item) != runtime { return false }
+        return true
+    }
+
+    func apply(_ items: [InboxItem], tasks: [BuildTask] = []) -> [InboxItem] {
+        guard isActive else { return items }
+        return items.filter { matches($0, tasks: tasks) }
+    }
+
+    static func facets(from items: [InboxItem], tasks: [BuildTask] = []) -> (repos: [String], sessions: [String], runtimes: [String]) {
+        let repos = Array(Set(items.compactMap { repo(of: $0, tasks: tasks) })).sorted()
+        let sessions = Array(Set(items.compactMap { session(of: $0) })).sorted()
+        let runtimes = Array(Set(items.compactMap { runtime(of: $0) })).sorted()
+        return (repos, sessions, runtimes)
+    }
+}
 
 func verdictWord(_ v: String?) -> String {
     switch v {
@@ -86,33 +396,59 @@ struct ReviewActions: View {
     @State private var preview: (text: String, digest: String?)?
     @State private var showing = false
 
+    private var postUndoKey: String { "post-review-\(p.fullKey)" }
+
     var body: some View {
+        let undo = DelayedUndo.shared
+        let postPending = undo.isPending(postUndoKey)
         if p.state == "reviewing" {
             HStack(spacing: 6) {
                 if p.ready {
-                    Button(busy == "post" ? "Posting…" : "Post") { act("post") }
-                        .buttonStyle(.borderedProminent).tint(K.accent)
-                        .help("Post the checked review to GitHub as you")
+                    if postPending {
+                        Button("Posting… Undo") { undo.cancel(postUndoKey, store: store) }
+                            .buttonStyle(.borderedProminent).tint(K.blocked)
+                            .help("Cancel posting the review of \(p.key)")
+                    } else {
+                        Button(busy == "post" ? "Posting…" : "Post") { schedulePost(digest: preview?.digest) }
+                            .buttonStyle(.borderedProminent).tint(K.accent)
+                            .help("Post the checked review to GitHub as you (5s undo)")
+                    }
                 }
                 if p.phase == "awaiting" || p.phase == "checking" {
                     Button(busy == "preview" ? "Loading…" : "Preview") { show() }
                 }
-                Button(busy == "dismiss" ? "Dismissing…" : "Dismiss") { act("dismiss") }
+                Button(busy == "dismiss" ? "Dismissing…" : "Dismiss") { dismissNow() }
                     .help("End this round without posting anything")
             }
             .controlSize(small ? .small : .regular)
             .disabled(busy != nil)
             .sheet(isPresented: $showing) {
-                ReviewPreview(p: p, text: preview?.text ?? "", ready: p.ready, post: { act("post") }, dismiss: { act("dismiss") })
+                ReviewPreview(p: p, text: preview?.text ?? "", ready: p.ready, post: { schedulePost(digest: preview?.digest) }, dismiss: { dismissNow() })
             }
         }
     }
 
-    private func act(_ what: String) {
-        busy = what
+    private func schedulePost(digest: String?) {
+        showing = false
+        let pr = p
+        let undoKey = postUndoKey
+        DelayedUndo.shared.schedule(
+            key: undoKey,
+            toastMessage: "Posting review of \(pr.key) in 5s…",
+            store: store
+        ) {
+            busy = "post"
+            _ = await store.post(pr, digest: digest)
+            busy = nil
+        }
+    }
+
+    private func dismissNow() {
+        DelayedUndo.shared.cancel(postUndoKey)
+        busy = "dismiss"
         showing = false
         Task {
-            if what == "post" { _ = await store.post(p, digest: preview?.digest) } else { _ = await store.dismissReview(p) }
+            _ = await store.dismissReview(p)
             busy = nil
         }
     }
@@ -303,8 +639,19 @@ struct BuildPanel: View {
                     Spacer()
                     if let u = t.prURL { Link("PR #\(t.prNumber ?? 0)", destination: u) }
                     if t.state == "active" || t.state == "queued" {
-                        Button("Discard") { store.discardBuild(d.id) }.controlSize(.small)
-                            .help("Stop the Build: its panes close and its worktree goes; the branch stays")
+                        let undoKey = "discard-build-\(d.id)"
+                        let pending = DelayedUndo.shared.isPending(undoKey)
+                        Button(pending ? "Discarding… Undo" : "Discard") {
+                            if pending {
+                                DelayedUndo.shared.cancel(undoKey, store: store)
+                            } else {
+                                DelayedUndo.shared.schedule(key: undoKey, toastMessage: "Discarding \(d.id)'s Build in 5s…", store: store) {
+                                    store.discardBuild(d.id)
+                                }
+                            }
+                        }
+                        .controlSize(.small)
+                        .help(pending ? "Cancel discarding this Build" : "Stop the Build: its panes close and its worktree goes; the branch stays (5s undo)")
                     }
                 }
                 .font(.system(size: 12.5))
@@ -369,8 +716,13 @@ struct MessageCard: View {
     @Environment(Store.self) private var store
     @State private var text = ""
     @State private var busy: String?
+    @State private var revisingChoice: String?
+    @State private var focusSeq = 0
+
+    private func discardKey(_ option: String) -> String { "msg-discard-\(m.id)-\(option)" }
 
     var body: some View {
+        let undo = DelayedUndo.shared
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 7) {
                 if m.from == "wheelhouse" { HubAvatar(size: 18) } else { AppAvatar(app: appOfName(m.fromApp), size: 18) }
@@ -382,7 +734,18 @@ struct MessageCard: View {
                 Text("#\(m.id)").font(.system(size: 11.5, design: .monospaced)).foregroundStyle(K.faint)
             }
             .font(.system(size: 12.5))
-            if !compact { MarkdownView(text: m.body) }
+            if compact {
+                let preview = inboxBodyPreview(m.body, maxLines: 3)
+                if !preview.isEmpty {
+                    Text(preview)
+                        .font(.system(size: 12))
+                        .foregroundStyle(K.text2)
+                        .lineLimit(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            } else {
+                MarkdownView(text: m.body)
+            }
             if m.preview.exists {
                 HStack(spacing: 8) {
                     if let down = m.preview["down"].text {
@@ -396,23 +759,45 @@ struct MessageCard: View {
             if !m.options.isEmpty {
                 HStack(spacing: 6) {
                     ForEach(Array(m.options.enumerated()), id: \.offset) { i, o in
-                        if i == 0 {
-                            Button(busy == o ? "Sending…" : o) { answer(o) }.buttonStyle(.borderedProminent).tint(K.accent)
+                        let pendingDiscard = isDiscardOption(o) && undo.isPending(discardKey(o))
+                        if pendingDiscard {
+                            Button("Discarding… Undo") { undo.cancel(discardKey(o), store: store) }
+                                .buttonStyle(.borderedProminent).tint(K.blocked)
+                        } else if i == 0 {
+                            Button(busy == o ? "Sending…" : o) { handleOption(o) }.buttonStyle(.borderedProminent).tint(K.accent)
                         } else {
-                            Button(busy == o ? "Sending…" : o) { answer(o) }
+                            Button(busy == o ? "Sending…" : o) { handleOption(o) }
                         }
                     }
                 }
                 .controlSize(.small)
                 .disabled(busy != nil)
             }
-            if !compact {
+            if let choice = revisingChoice {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Revision for “\(choice)”").font(.system(size: 11.5, weight: .medium)).foregroundStyle(K.text2)
+                    HStack(alignment: .bottom, spacing: 8) {
+                        Editor(text: $text, placeholder: "What should change?", minHeight: 20, maxHeight: 140, focus: true, onSubmit: { sendRevision(choice) }, onCancel: { revisingChoice = nil })
+                            .id("revise-\(m.id)-\(focusSeq)")
+                            .padding(7)
+                            .background(K.main, in: RoundedRectangle(cornerRadius: 7))
+                            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(K.accent.opacity(0.6)))
+                        Button("Send revision") { sendRevision(choice) }
+                            .buttonStyle(.borderedProminent).tint(K.accent)
+                            .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || busy != nil)
+                            .help("Send revision (⌘↩)")
+                        Button("Cancel") { revisingChoice = nil }
+                    }
+                    .controlSize(.small)
+                }
+            } else if !compact {
                 HStack(alignment: .bottom, spacing: 8) {
-                    Editor(text: $text, placeholder: m.options.isEmpty ? "Reply to \(m.who)…" : "Add words to your choice, or answer in your own…", minHeight: 20, maxHeight: 140, onSubmit: { answer(nil) })
+                    Editor(text: $text, placeholder: m.options.isEmpty ? "Reply to \(m.who)…" : "Add words to your choice, or answer in your own…", minHeight: 20, maxHeight: 140, focus: focusSeq > 0, onSubmit: { answer(nil) })
+                        .id("reply-\(m.id)-\(focusSeq)")
                         .padding(7)
                         .background(K.main, in: RoundedRectangle(cornerRadius: 7))
                         .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(K.line))
-                    Button("Reply") { answer(nil) }.disabled(text.trimmingCharacters(in: .whitespaces).isEmpty || busy != nil).help("Reply (⌘↩)")
+                    Button("Reply") { answer(nil) }.disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || busy != nil).help("Reply (⌘↩)")
                     Button("Done") { store.file(m) }.help("File it without answering")
                 }
                 .controlSize(.small)
@@ -421,13 +806,55 @@ struct MessageCard: View {
         .padding(14)
         .background(K.warningTint.opacity(0.55), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(K.blocked.opacity(0.3)))
+        .onReceive(NotificationCenter.default.publisher(for: .focusMessageReply)) { n in
+            if let id = n.object as? Int, id == m.id {
+                focusSeq += 1
+            }
+        }
+    }
+
+    private func handleOption(_ choice: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if isReviseOption(choice), trimmed.isEmpty {
+            revisingChoice = choice
+            focusSeq += 1
+            return
+        }
+        if isDiscardOption(choice) {
+            let key = discardKey(choice)
+            let msg = m
+            let words = text
+            DelayedUndo.shared.schedule(key: key, toastMessage: "Discarding in 5s…", store: store) {
+                busy = choice
+                if await store.reply(msg, words, choice: choice) { text = "" }
+                busy = nil
+            }
+            return
+        }
+        answer(choice)
+    }
+
+    private func sendRevision(_ choice: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, busy == nil else { return }
+        busy = choice
+        Task {
+            if await store.reply(m, trimmed, choice: choice) {
+                text = ""
+                revisingChoice = nil
+            }
+            busy = nil
+        }
     }
 
     private func answer(_ choice: String?) {
         guard busy == nil, choice != nil || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         busy = choice ?? "reply"
         Task {
-            if await store.reply(m, text, choice: choice) { text = "" }
+            if await store.reply(m, text, choice: choice) {
+                text = ""
+                revisingChoice = nil
+            }
             busy = nil
         }
     }

@@ -1,6 +1,119 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+// ---- Phase 4: Docket view, tab, and composer helpers ----
+
+/// Default top-level view for a docket: Chat for agent dockets, Docket otherwise.
+func defaultDocketViewTab(for d: Docket) -> String {
+    d.talks ? "chat" : "docket"
+}
+
+/// Secondary content tabs inside the Docket view, below live state and active asks.
+enum DocketSectionTab: String, CaseIterable, Identifiable {
+    case activity, intent, calls, decisions, verify, artifacts
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .activity: "Activity"
+        case .intent: "Intent"
+        case .calls: "Calls"
+        case .decisions: "Decisions"
+        case .verify: "Verify"
+        case .artifacts: "Artifacts"
+        }
+    }
+}
+
+struct DocketTabInfo: Equatable, Identifiable {
+    let tab: DocketSectionTab
+    let label: String
+    let count: Int
+    let dot: Bool
+    let badge: String?
+    var id: DocketSectionTab { tab }
+}
+
+/// Builds the ordered tab strip metadata for a docket page (Activity first).
+func docketTabs(for page: DocketPage) -> [DocketTabInfo] {
+    let d = page.docket
+    let callsCount = page.calls?.count ?? 0
+    let decisionsCount = page.decisions.count
+    let artifactsCount = page.entries.filter { $0.kind == "artifact" }.count
+    let ev = page.evidence
+    let verifyBadge: String? = {
+        if ev.checks.contains(where: { !$0.ok && $0.required }) { return "Fail" }
+        if !ev.checks.isEmpty { return "\(ev.checks.count)" }
+        if ev.needs && ev.lines.isEmpty { return "Needs" }
+        return nil
+    }()
+
+    var out: [DocketTabInfo] = [
+        DocketTabInfo(tab: .activity, label: DocketSectionTab.activity.label, count: page.entries.count, dot: false, badge: nil),
+    ]
+    if !d.isCall {
+        out.append(DocketTabInfo(tab: .intent, label: DocketSectionTab.intent.label, count: d.intentVersions, dot: d.hasIntent, badge: nil))
+    }
+    out.append(DocketTabInfo(tab: .calls, label: DocketSectionTab.calls.label, count: callsCount, dot: false, badge: callsCount > 0 ? "\(callsCount)" : nil))
+    out.append(DocketTabInfo(tab: .decisions, label: DocketSectionTab.decisions.label, count: decisionsCount, dot: false, badge: decisionsCount > 0 ? "\(decisionsCount)" : nil))
+    out.append(DocketTabInfo(tab: .verify, label: DocketSectionTab.verify.label, count: ev.checks.count, dot: !ev.isEmpty && verifyBadge == nil, badge: verifyBadge))
+    out.append(DocketTabInfo(tab: .artifacts, label: DocketSectionTab.artifacts.label, count: artifactsCount, dot: false, badge: artifactsCount > 0 ? "\(artifactsCount)" : nil))
+    return out
+}
+
+/// Who the Docket composer sends plain text to.
+enum ComposerTarget: String, CaseIterable, Identifiable {
+    case agent, note
+    var id: String { rawValue }
+}
+
+/// Default composer target: message the agent when an agent is on the docket,
+/// otherwise leave a note on the record.
+func defaultComposerTarget(for d: Docket) -> ComposerTarget {
+    let hasAgent = d.talks && (!d.onAgents.isEmpty || d.live != nil)
+    return hasAgent ? .agent : .note
+}
+
+/// Resolved delivery path for a composer submission.
+enum ComposerSubmission: Equatable {
+    case sendToAgent(text: String, block: String?)
+    case compose(text: String)
+}
+
+/// Resolves whether a composer submission goes directly to the agent (`store.send`)
+/// or through `/compose` (explicit `/commands`, `@mentions`, notes, or image-bearing payloads).
+func resolveComposerSubmission(
+    text: String,
+    target: ComposerTarget,
+    docket: Docket,
+    hasImages: Bool = false
+) -> ComposerSubmission {
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    let kind = Compose.kind(trimmed)
+    // Explicit /commands or @mentions always pass straight to /compose.
+    if kind != .note {
+        return .compose(text: trimmed)
+    }
+    if target == .agent {
+        if let agent = docket.onAgents.first(where: { $0.live != nil }) ?? docket.onAgents.first {
+            if hasImages {
+                let handle = Compose.atName(pane: agent.pane, role: agent.role, app: agent.app)
+                let body = trimmed.isEmpty ? "@\(handle)" : "@\(handle) \(trimmed)"
+                return .compose(text: body)
+            }
+            return .sendToAgent(text: trimmed, block: docket.blockFor(agent))
+        }
+        if docket.talks, docket.live != nil {
+            if hasImages {
+                let handle = Compose.atName(pane: docket.agent?.pane ?? "", role: nil, app: docket.agent?.app ?? "claude-code")
+                let body = trimmed.isEmpty ? "@\(handle)" : "@\(handle) \(trimmed)"
+                return .compose(text: body)
+            }
+            return .sendToAgent(text: trimmed, block: nil)
+        }
+    }
+    return .compose(text: trimmed)
+}
+
 /// The docket a list has selected, or a quiet empty state.
 struct DocketDetail: View {
     let id: String?
@@ -40,11 +153,12 @@ struct DocketWindow: View {
 struct DocketView: View {
     let id: String
     var standalone = false
-    /// Inside the Inbox: no Chat/Docket switch, no inspector of its own.
+    /// Inside the Inbox: compact top bar with Chat/Docket switcher, no inspector of its own.
     var embedded = false
 
     @Environment(Store.self) private var store
     @Environment(Nav.self) private var nav
+    @Environment(\.openWindow) private var openWindow
     @State private var loader = PageLoader()
     @State private var tab: String?
     @State private var dropping = false
@@ -57,8 +171,13 @@ struct DocketView: View {
         Group {
             if let page {
                 let d = page.docket
-                let chatting = d.talks && !embedded && (tab ?? "docket") == "chat"
-                Group {
+                let activeTab = tab ?? defaultDocketViewTab(for: d)
+                let chatting = d.talks && activeTab == "chat"
+                VStack(spacing: 0) {
+                    if embedded {
+                        embeddedBar(d, activeTab: activeTab)
+                        Divider()
+                    }
                     if chatting {
                         ChatView(d: d, page: page)
                     } else {
@@ -103,6 +222,11 @@ struct DocketView: View {
         .onDisappear { loader.stop() }
         .focusedSceneValue(\.docket, embedded ? nil : DocketFocus(id: id, nav: nav))
         .onReceive(NotificationCenter.default.publisher(for: .snapshotTab)) { tab = $0.object as? String }
+        .onReceive(NotificationCenter.default.publisher(for: .snapshotScroll)) { n in
+            if let to = n.object as? String, ["calls", "verify", "activity", "intent", "decisions", "artifacts"].contains(to) {
+                tab = "docket"
+            }
+        }
         .overlay {
             if dropping {
                 RoundedRectangle(cornerRadius: 14).strokeBorder(K.accent, style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
@@ -118,11 +242,47 @@ struct DocketView: View {
         } isTargeted: { dropping = $0 }
     }
 
+    @ViewBuilder
+    private func embeddedBar(_ d: Docket, activeTab: String) -> some View {
+        HStack(spacing: 8) {
+            IdText(id: d.id)
+            Text(d.title).font(.system(size: 12.5, weight: .semibold)).lineLimit(1)
+            StaleChip(live: d.live, reason: store.state?.staleReason(for: d.live))
+            Spacer(minLength: 8)
+            if d.talks {
+                Picker("View", selection: Binding(get: { activeTab }, set: { tab = $0 })) {
+                    Text("Chat").tag("chat")
+                    Text("Docket").tag("docket")
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .controlSize(.small)
+                .frame(width: 132)
+                .help("Switch between Chat and Docket")
+            }
+            if let l = d.live {
+                let reason = store.state?.staleReason(for: l)
+                Button("Open in \(d.runtime)", systemImage: "terminal") { store.openInRex(d.id) }
+                    .controlSize(.small)
+                    .disabled(reason != nil)
+                    .help(reason ?? "Bring the pane to the front in \(d.runtime)")
+                Button { nav.peek(d.id) } label: { Image(systemName: "eye") }
+                    .controlSize(.small)
+                    .disabled(reason != nil)
+                    .help(reason ?? "Peek at the pane")
+            }
+            Button("Open Docket") { openWindow(id: "docket", value: d.id) }.controlSize(.small)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background(.bar)
+    }
+
     @ToolbarContentBuilder
     private func toolbar(_ d: Docket) -> some ToolbarContent {
         if d.talks {
             ToolbarItem(placement: .principal) {
-                Picker("View", selection: Binding(get: { tab ?? "docket" }, set: { tab = $0 })) {
+                Picker("View", selection: Binding(get: { tab ?? defaultDocketViewTab(for: d) }, set: { tab = $0 })) {
                     Text("Chat").tag("chat")
                     Text("Docket").tag("docket")
                 }
@@ -144,6 +304,8 @@ struct DocketView: View {
                     .disabled(reason != nil)
                     .help(reason ?? "Peek at the agent's pane here")
             }
+            Button { nav.inspector.toggle() } label: { Label("Inspector", systemImage: "sidebar.trailing") }
+                .help(nav.inspector ? "Hide inspector (I)" : "Show inspector (I)")
         }
     }
 }
@@ -264,7 +426,8 @@ final class PageLoader {
     }
 }
 
-/// Everything on a docket's page, top to bottom.
+/// Everything on a docket's page, top to bottom: live state & active asks first,
+/// followed by a tabbed workspace (Activity default, Intent, Calls, Decisions, Verify, Artifacts).
 struct DocketBody: View {
     let page: DocketPage
     var embedded = false
@@ -274,35 +437,22 @@ struct DocketBody: View {
     @State private var earlier = false
     /// Only this agent's activity (its block), or everyone's.
     @State private var only: String?
+    @State private var sectionTab: DocketSectionTab = .activity
+    @State private var addingIntent = false
+    @State private var draftIntent = ""
+    @State private var savingIntent = false
 
     var body: some View {
         let d = page.docket
-        VStack(alignment: .leading, spacing: 22) {
+        let tabs = docketTabs(for: page)
+        let activeMessages = store.messages.filter { $0.docket == d.id }
+        VStack(alignment: .leading, spacing: 20) {
             VStack(alignment: .leading, spacing: 8) {
-                if embedded {
-                    HStack(spacing: 8) {
-                        IdText(id: d.id)
-                        StaleChip(live: d.live, reason: store.state?.staleReason(for: d.live))
-                        Spacer()
-                        if let l = d.live {
-                            let reason = store.state?.staleReason(for: l)
-                            Button("Open in \(d.runtime)", systemImage: "terminal") { store.openInRex(d.id) }
-                                .controlSize(.small)
-                                .disabled(reason != nil)
-                                .help(reason ?? "Bring the pane to the front in \(d.runtime)")
-                            Button { nav.peek(d.id) } label: { Image(systemName: "eye") }
-                                .controlSize(.small)
-                                .disabled(reason != nil)
-                                .help(reason ?? "Peek at the pane")
-                        }
-                        Button("Open Docket") { openWindow(id: "docket", value: d.id) }.controlSize(.small)
-                    }
-                }
                 TitleView(d: d)
                 Chips(d: d)
             }
             HoldBanner(d: d)
-            // Each agent waiting on you, or failed: by name when there are several.
+            // Live state & active asks above the fold: prompts, messages, review/build banners, subagents.
             ForEach(Array(d.lives.enumerated()), id: \.offset) { _, x in
                 let name = x.agent.map { d.several ? $0.label : appName($0.app) } ?? appName(d.agent?.app)
                 let block = d.blockFor(x.agent)
@@ -345,41 +495,188 @@ struct DocketBody: View {
                     }
                 }
             }
-            if !d.isCall { AgentsSection(d: d) }
+            ForEach(activeMessages) { m in MessageCard(m: m) }
             ReviewPanel(d: d)
             BuildPanel(d: d)
             SubagentsSection(d: d)
-            ForEach(store.messages.filter { $0.docket == d.id }) { m in MessageCard(m: m) }
-            if !d.isCall { IntentSection(d: d, entries: page.entries) }
-            if let calls = page.calls {
-                CallsSection(d: d, calls: calls, entries: page.entries, onAdd: d.callable ? { nav.addingCall = d.id } : nil).id("calls")
-            }
-            DecisionsSection(decisions: page.decisions, docket: d.id, repo: page.evidence.repo)
-            VerifySection(page: page)
-            ArtifactsSection(d: d, entries: page.entries)
+            if !d.isCall { AgentsSection(d: d) }
 
-            VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    Text("Activity").font(.system(size: 13, weight: .semibold)).foregroundStyle(K.text)
-                    Spacer()
-                    VerifiedChip(page: page)
+            // Segmented tab strip for secondary sections, defaulting to Activity.
+            DocketTabStrip(tabs: tabs, selected: $sectionTab)
+
+            switch sectionTab {
+            case .activity:
+                VStack(alignment: .leading, spacing: 14) {
+                    Composer(d: d)
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack {
+                            Text("Activity").font(.system(size: 13, weight: .semibold)).foregroundStyle(K.text)
+                            Spacer()
+                            VerifiedChip(page: page)
+                        }
+                        if d.crew.count > 1 { AgentChips(d: d, only: $only) }
+                        let all = only.map { b in page.entries.filter { e in d.blockOf(e).map { $0 == b } ?? true } } ?? page.entries
+                        let shown = earlier || all.count <= 200 ? all : Array(all.suffix(150))
+                        if shown.count < all.count {
+                            Button("Show \(all.count - shown.count) earlier entries") { earlier = true }.buttonStyle(.link)
+                        }
+                        LazyVStack(alignment: .leading, spacing: 10) {
+                            ForEach(shown) { e in ActivityRow(e: e, d: d, owner: store.owner) }
+                        }
+                    }
+                    .id("activity")
                 }
-                if d.crew.count > 1 { AgentChips(d: d, only: $only) }
-                // One agent's: what it did and was asked, and what's no agent's.
-                let all = only.map { b in page.entries.filter { e in d.blockOf(e).map { $0 == b } ?? true } } ?? page.entries
-                let shown = earlier || all.count <= 200 ? all : Array(all.suffix(150))
-                if shown.count < all.count {
-                    Button("Show \(all.count - shown.count) earlier entries") { earlier = true }.buttonStyle(.link)
+            case .intent:
+                if d.hasIntent {
+                    IntentSection(d: d, entries: page.entries).id("intent")
+                } else if addingIntent {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Intent").font(.system(size: 13, weight: .semibold)).foregroundStyle(K.text)
+                        Editor(text: $draftIntent, placeholder: "What must be true when this is done?\n\n## Acceptance\n- [ ] …", minHeight: 120, maxHeight: 360, font: .monospacedSystemFont(ofSize: 12.5, weight: .regular), focus: true, onSubmit: { saveDraftIntent(d) }, onCancel: { addingIntent = false })
+                            .padding(10)
+                            .background(K.elev, in: RoundedRectangle(cornerRadius: 8))
+                            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(K.accent.opacity(0.5)))
+                        HStack {
+                            Spacer()
+                            Button("Cancel") { addingIntent = false }.controlSize(.small)
+                            Button("Save  ⌘↩") { saveDraftIntent(d) }
+                                .buttonStyle(.borderedProminent).tint(K.accent).controlSize(.small)
+                                .disabled(savingIntent || draftIntent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+                    }
+                    .id("intent")
+                } else {
+                    CompactEmptyRow(message: "No intent yet", actionLabel: "Add intent") {
+                        draftIntent = ""
+                        addingIntent = true
+                    }
+                    .id("intent")
                 }
-                LazyVStack(alignment: .leading, spacing: 10) {
-                    ForEach(shown) { e in ActivityRow(e: e, d: d, owner: store.owner) }
+            case .calls:
+                if let calls = page.calls, !calls.isEmpty {
+                    CallsSection(d: d, calls: calls, entries: page.entries, onAdd: d.callable ? { nav.addingCall = d.id } : nil).id("calls")
+                } else {
+                    CompactEmptyRow(
+                        message: "No calls yet",
+                        actionLabel: d.callable ? "Add a call…" : nil,
+                        action: d.callable ? { nav.addingCall = d.id } : nil
+                    )
+                    .id("calls")
+                }
+            case .decisions:
+                if !page.decisions.isEmpty {
+                    DecisionsSection(decisions: page.decisions, docket: d.id, repo: page.evidence.repo).id("decisions")
+                } else {
+                    CompactEmptyRow(message: "No decisions yet — use /decide or /ask in Activity")
+                        .id("decisions")
+                }
+            case .verify:
+                if !page.evidence.isEmpty {
+                    VerifySection(page: page).id("verify")
+                } else {
+                    CompactEmptyRow(message: "No checks configured yet")
+                        .id("verify")
+                }
+            case .artifacts:
+                if page.entries.contains(where: { $0.kind == "artifact" }) {
+                    ArtifactsSection(d: d, entries: page.entries).id("artifacts")
+                } else {
+                    CompactEmptyRow(message: "No artifacts yet — drop files or links onto this docket")
+                        .id("artifacts")
                 }
             }
-            .id("activity")
-            Composer(d: d)
         }
         .environment(\.docketImages, page.images)
         .environment(\.carriedImages, page.carried)
+        .onReceive(NotificationCenter.default.publisher(for: .snapshotScroll)) { n in
+            if let to = n.object as? String, let target = DocketSectionTab(rawValue: to) {
+                sectionTab = target
+            }
+        }
+    }
+
+    private func saveDraftIntent(_ d: Docket) {
+        let trimmed = draftIntent.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !savingIntent else { return }
+        savingIntent = true
+        Task {
+            if await store.setIntent(d.id, trimmed, versions: d.intentVersions) {
+                addingIntent = false
+                draftIntent = ""
+            }
+            savingIntent = false
+        }
+    }
+}
+
+private struct DocketTabStrip: View {
+    let tabs: [DocketTabInfo]
+    @Binding var selected: DocketSectionTab
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 4) {
+                ForEach(tabs) { info in
+                    let active = selected == info.tab
+                    Button {
+                        selected = info.tab
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text(info.label)
+                                .font(.system(size: 12, weight: active ? .semibold : .medium))
+                            if let badge = info.badge {
+                                Text(badge)
+                                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(badge == "Fail" ? K.error : badge == "Needs" ? K.blocked : active ? K.accent : K.muted)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background((active ? K.accentSoft : K.recessed), in: Capsule())
+                            } else if info.dot {
+                                Circle()
+                                    .fill(active ? K.accent : K.working)
+                                    .frame(width: 5, height: 5)
+                            }
+                        }
+                        .foregroundStyle(active ? K.text : K.muted)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(active ? K.elev : .clear, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(active ? K.line2 : .clear))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(3)
+            .background(K.recessed, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(K.line))
+        }
+    }
+}
+
+/// Compact single-line empty state replacing tall dashed boxes in Docket tabs.
+private struct CompactEmptyRow: View {
+    let message: String
+    var actionLabel: String? = nil
+    var action: (() -> Void)? = nil
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(message)
+                .font(.system(size: 12.5))
+                .foregroundStyle(K.muted)
+            if let actionLabel, let action {
+                Text("—").font(.system(size: 12.5)).foregroundStyle(K.faint)
+                Button(actionLabel, action: action)
+                    .buttonStyle(.link)
+                    .font(.system(size: 12.5, weight: .medium))
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(K.recessed.opacity(0.6), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(K.line))
     }
 }
 
@@ -507,7 +804,7 @@ struct ChipButton: ButtonStyle {
 }
 
 /// Approve and Deny for a prompt the hub can answer: the agent's at
-/// `block`, or the docket's lead's.
+/// `block`, or the docket's lead's. Deny uses a 5-second delayed undo window.
 struct AnswerButtons: View {
     let d: Docket
     var block: String? = nil
@@ -517,32 +814,57 @@ struct AnswerButtons: View {
     @Environment(Store.self) private var store
     @State private var busy: Bool?
 
+    private var denyKey: String {
+        let l = live ?? d.live
+        return "deny-\(d.id)-\(block ?? "")-\(l?.record ?? "")"
+    }
+
     var body: some View {
         let l = live ?? d.live
         let reason = store.state?.staleReason(for: l)
+        let undo = DelayedUndo.shared
+        let denyPending = undo.isPending(denyKey)
         HStack(spacing: 6) {
-            Button(busy == true ? "Approving…" : "Approve") { go(true) }
-                .buttonStyle(.borderedProminent)
-                .tint(K.accent)
-                .help(reason ?? "Approve: \(l?.msg ?? "")")
-            Button(busy == false ? "Denying…" : "Deny") { go(false) }
-                .help(reason ?? "Deny (Esc in the pane)")
+            Button(busy == true ? "Approving…" : "Approve") {
+                undo.cancel(denyKey)
+                go(true)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(K.accent)
+            .help(reason ?? "Approve: \(l?.msg ?? "")")
+            if denyPending {
+                Button("Denying… Undo") { undo.cancel(denyKey, store: store) }
+                    .tint(K.blocked)
+                    .help("Cancel denying this prompt")
+            } else {
+                Button(busy == false ? "Denying…" : "Deny") { scheduleDeny() }
+                    .help(reason ?? "Deny (5s undo; Esc in the pane)")
+            }
         }
         .controlSize(small ? .small : .regular)
         .disabled(busy != nil || reason != nil)
     }
 
-    private func go(_ approve: Bool) {
-        busy = approve
-        Task {
-            if let l = live {
-                // Exactly the prompt shown: the hub refuses if it changed.
-                await store.answer(d.id, record: l.record ?? "", since: l.since, msg: l.msg, approve: approve, block: block)
-            } else {
-                await store.answer(d, block: block, approve: approve)
-            }
-            busy = nil
+    private func scheduleDeny() {
+        let key = denyKey
+        DelayedUndo.shared.schedule(key: key, toastMessage: "Denying prompt in 5s…", store: store) {
+            await perform(false)
         }
+    }
+
+    private func go(_ approve: Bool) {
+        Task { await perform(approve) }
+    }
+
+    private func perform(_ approve: Bool) async {
+        busy = approve
+        if let l = live {
+            // Exactly the prompt shown: the hub refuses if it changed.
+            await store.answer(d.id, record: l.record ?? "", since: l.since, msg: l.msg, approve: approve, block: block)
+        } else {
+            await store.answer(d, block: block, approve: approve)
+        }
+        busy = nil
     }
 }
 
@@ -571,33 +893,58 @@ struct Properties: View {
                         }
                     }
                 }
-                if d.proto != "review", !d.isCall {
-                    prop("Build") {
-                        if let t = task {
-                            Text("\(t.repo) · \(t.state == "active" ? (t.phase ?? "").replacingOccurrences(of: "_", with: " ") : t.state)")
-                        } else if d.hasIntent {
-                            BuildItButton(d: d)
-                        } else {
-                            Text("Needs an intent").foregroundStyle(.tertiary).help("Write the intent first: what this is for, and how you'll know it's done")
-                        }
-                    }
-                }
-                prop("Linear") {
-                    if let l = d.linear {
-                        VStack(alignment: .leading, spacing: 3) {
-                            ForEach([l] + d.linearAlso) { x in
-                                Link(destination: x.url ?? URL(string: "https://linear.app")!) { Text(x.key) }.help(x.title ?? "")
+                let hasBuild = task != nil
+                let hasLinear = d.linear != nil
+                let hasCalls = !(page.calls?.isEmpty ?? true)
+                let compactLinks = d.talks && !hasBuild && !hasLinear && !hasCalls
+                if compactLinks {
+                    prop("Link") {
+                        Menu("Link…") {
+                            Button("Link Linear issue…") { nav.linking = d.id }
+                            if d.callable {
+                                Button("Add a call…") { nav.addingCall = d.id }
+                            }
+                            if d.hasIntent, !store.buildRepos.isEmpty {
+                                Menu("Build into") {
+                                    ForEach(store.buildRepos, id: \.self) { r in
+                                        Button(r) { store.build(d, into: r) }
+                                    }
+                                }
                             }
                         }
-                    } else {
-                        Button("Link issue…") { nav.linking = d.id }.buttonStyle(.link)
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+                        .help("Link a Linear issue, add a call transcript, or start a Build")
                     }
-                }
-                // A docket that has had no call yet: add one here (one that has, in its Calls section).
-                if d.callable, page.calls?.isEmpty ?? true {
-                    prop("Calls") {
-                        Button("Add a call…") { nav.addingCall = d.id }.buttonStyle(.link)
-                            .help("Paste or drop a call's transcript: the Listener reads it against this docket and proposes what it settled")
+                } else {
+                    if d.proto != "review", !d.isCall {
+                        prop("Build") {
+                            if let t = task {
+                                Text("\(t.repo) · \(t.state == "active" ? (t.phase ?? "").replacingOccurrences(of: "_", with: " ") : t.state)")
+                            } else if d.hasIntent {
+                                BuildItButton(d: d)
+                            } else {
+                                Text("Needs an intent").foregroundStyle(.tertiary).help("Write the intent first: what this is for, and how you'll know it's done")
+                            }
+                        }
+                    }
+                    prop("Linear") {
+                        if let l = d.linear {
+                            VStack(alignment: .leading, spacing: 3) {
+                                ForEach([l] + d.linearAlso) { x in
+                                    Link(destination: x.url ?? URL(string: "https://linear.app")!) { Text(x.key) }.help(x.title ?? "")
+                                }
+                            }
+                        } else {
+                            Button("Link issue…") { nav.linking = d.id }.buttonStyle(.link)
+                        }
+                    }
+                    // A docket that has had no call yet: add one here (one that has, in its Calls section).
+                    if d.callable, !hasCalls {
+                        prop("Calls") {
+                            Button("Add a call…") { nav.addingCall = d.id }.buttonStyle(.link)
+                                .help("Paste or drop a call's transcript: the Listener reads it against this docket and proposes what it settled")
+                        }
                     }
                 }
                 if d.crew.isEmpty, task == nil, d.canStartAgent {
@@ -962,6 +1309,8 @@ struct Composer: View {
     /// The images a `/task` sent: taken out of the tray once its agent starts.
     @State private var taskSent: Set<UUID> = []
     @State private var dropping = false
+    @State private var targetOverride: ComposerTarget?
+    @State private var focusSeq = 0
 
     var body: some View {
         let kind = Compose.kind(text)
@@ -970,10 +1319,53 @@ struct Composer: View {
         let staleReasons = onLive.map { store.state?.staleReason(for: $0.live) }
         let sugg = Compose.suggestions(text, agents: agents, docket: d.id)
         let warn = Compose.warning(text, agents: agents, stale: staleReasons)
-        let staleWhy = store.state?.staleReason(for: d.live)
+        let hasAgent = d.talks && (!d.onAgents.isEmpty || d.live != nil)
+        let leadAgent = d.onAgents.first(where: { $0.live != nil }) ?? d.onAgents.first
+        let agentName = leadAgent.map { d.several ? $0.label : appName($0.app) } ?? appName(d.agent?.app)
+        let target = hasAgent ? (targetOverride ?? defaultComposerTarget(for: d)) : .note
+        let targetLive = leadAgent?.live ?? d.live
+        let staleWhy = store.state?.staleReason(for: targetLive)
+        let sendBlocked = target == .agent && kind == .note && (targetLive == nil || targetLive?.state == .error || staleWhy != nil)
         let blank = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let trayWarn = tray.contains { $0.failure != nil } ? "Remove the image that couldn't be added" : !Images.ready(tray) ? "Adding the images…" : nil
+        let placeholder: String = {
+            if !tray.isEmpty {
+                return target == .agent ? "Say what to do with these images (sends to \(agentName))…" : "Say what they show, or @agent what to do with them"
+            }
+            if target == .agent {
+                return "Message \(agentName)… · /ask, /decide, /task · paste or drop images"
+            }
+            return "Leave a note on the record… (Markdown) · @agent, /ask, /decide, /task"
+        }()
+        let buttonTitle = kind == .note ? (target == .agent ? "Send" : "Note") : Compose.button(kind)
+        let hintText: String = {
+            if let trayWarn { return trayWarn }
+            if let warn { return warn.text }
+            if sendBlocked, let staleWhy { return staleWhy }
+            if blank && !tray.isEmpty {
+                return target == .agent
+                    ? "Sends \(tray.count == 1 ? "this image" : "these images") to \(agentName)"
+                    : "A note of \(tray.count == 1 ? "this image" : "these images"); the agents find them in their brief"
+            }
+            if kind == .note && target == .agent {
+                return "Messages \(agentName) directly (queued while it works) · switch to Note on record for a passive note"
+            }
+            return Compose.hint(kind, d.id)
+        }()
         VStack(alignment: .leading, spacing: 8) {
+            if hasAgent {
+                HStack(spacing: 8) {
+                    Picker("Target", selection: Binding(get: { target }, set: { targetOverride = $0 })) {
+                        Text("Message \(agentName)").tag(ComposerTarget.agent)
+                        Text("Note on record").tag(ComposerTarget.note)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .fixedSize()
+                    Spacer()
+                }
+            }
             if !sugg.isEmpty {
                 VStack(alignment: .leading, spacing: 1) {
                     ForEach(sugg, id: \.label) { s in
@@ -999,8 +1391,9 @@ struct Composer: View {
                     .padding(.vertical, 2)
                 }
             }
-            Editor(text: $text, placeholder: tray.isEmpty ? "Leave a note… (Markdown) · @agent, /ask, /decide, /task · paste or drop images" : "Say what they show, or @agent what to do with them", minHeight: 40, maxHeight: 240, onSubmit: send, onImages: { images, _ in add(images) })
-            if let staleWhy, warn == nil {
+            Editor(text: $text, placeholder: placeholder, minHeight: 40, maxHeight: 240, focus: focusSeq > 0, onSubmit: { send(target: target) }, onImages: { images, _ in add(images) })
+                .id("composer-\(d.id)-\(focusSeq)")
+            if let staleWhy, warn == nil, !sendBlocked {
                 Text(staleWhy)
                     .font(.system(size: 11.5))
                     .foregroundStyle(K.muted)
@@ -1011,17 +1404,17 @@ struct Composer: View {
                     .buttonStyle(.borderless)
                     .help("Add images: what it should look like, an inspiration, a screenshot to mark up. Or paste (⌘V) or drop them here.")
                     .disabled(tray.count >= Images.maxPer)
-                Text(trayWarn ?? warn?.text ?? (blank && !tray.isEmpty ? "A note of \(tray.count == 1 ? "this image" : "these images"); the agents find them in their brief" : Compose.hint(kind, d.id)))
+                Text(hintText)
                     .font(.system(size: 11.5))
-                    .foregroundStyle(warn == nil && trayWarn == nil ? K.faint : K.blocked)
+                    .foregroundStyle(warn == nil && trayWarn == nil && !sendBlocked ? K.faint : K.blocked)
                     .lineLimit(1)
                 Spacer()
-                Button(action: send) { Text("\(Compose.button(kind))  ⌘↩") }
+                Button(action: { send(target: target) }) { Text("\(buttonTitle)  ⌘↩") }
                     .buttonStyle(.borderedProminent)
                     .tint(K.accent)
                     .controlSize(.small)
-                    .disabled((blank && tray.isEmpty) || busy || warn?.blocked == true || trayWarn != nil)
-                    .help(warn?.blocked == true ? warn!.text : "")
+                    .disabled((blank && tray.isEmpty) || busy || warn?.blocked == true || trayWarn != nil || sendBlocked)
+                    .help(warn?.blocked == true ? warn!.text : (sendBlocked ? (staleWhy ?? "\(agentName) isn't running") : ""))
             }
         }
         .padding(12)
@@ -1036,6 +1429,11 @@ struct Composer: View {
                 text = ""
                 tray = Images.afterSend(tray, sent: taskSent)
                 taskSent = []
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .focusReplyComposer)) { n in
+            if n.object == nil || (n.object as? String) == d.id {
+                focusSeq += 1
             }
         }
         .sheet(item: Binding(get: { marking.flatMap { id in tray.first { $0.id == id } } }, set: { if $0 == nil { marking = nil } })) { t in
@@ -1161,23 +1559,31 @@ struct Composer: View {
         }
     }
 
-    private func send() {
+    private func send(target: ComposerTarget) {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty || !tray.isEmpty, !busy, Images.ready(tray) else { return }
+        let submission = resolveComposerSubmission(text: t, target: target, docket: d, hasImages: !tray.isEmpty)
         busy = true
         let images = tray
         let sent = Set(images.map(\.id))
         Task {
-            if let r = await store.compose(d.id, t, images: images) {
-                // A task's text stays until its sheet starts the agent: cancelling it loses nothing.
-                if r["did"].str == "task" {
-                    taskSent = sent
-                    nav.startingPrompt = r["prompt"].str
-                    nav.starting = d.id
-                } else {
-                    // Only what went: words or images added meanwhile stay.
+            switch submission {
+            case let .sendToAgent(body, block):
+                if await store.send(d.id, body, block: block) {
                     if text.trimmingCharacters(in: .whitespacesAndNewlines) == t { text = "" }
-                    tray = Images.afterSend(tray, sent: sent)
+                }
+            case let .compose(body):
+                if let r = await store.compose(d.id, body, images: images) {
+                    // A task's text stays until its sheet starts the agent: cancelling it loses nothing.
+                    if r["did"].str == "task" {
+                        taskSent = sent
+                        nav.startingPrompt = r["prompt"].str
+                        nav.starting = d.id
+                    } else {
+                        // Only what went: words or images added meanwhile stay.
+                        if text.trimmingCharacters(in: .whitespacesAndNewlines) == t { text = "" }
+                        tray = Images.afterSend(tray, sent: sent)
+                    }
                 }
             }
             busy = false
