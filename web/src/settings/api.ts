@@ -60,6 +60,7 @@ export const SUPPORTED_SCHEMA_KINDS: ReadonlySet<string> = new Set([
   "doc",
   "secret",
   "lua_file",
+  "saved_views",
 ]);
 
 /** Whether the generic registry renderer can display and/or edit `entry`. */

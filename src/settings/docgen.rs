@@ -32,6 +32,7 @@ fn kind_words(kind: &Kind) -> String {
         Kind::Doc => "Markdown document".into(),
         Kind::Secret => "write-only secret (Keychain)".into(),
         Kind::LuaFile => "Lua file".into(),
+        Kind::SavedViews => "list of saved views".into(),
     }
 }
 

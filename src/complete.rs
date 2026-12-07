@@ -213,6 +213,7 @@ pub fn setting_sections() -> ArgValueCandidates {
             ("Lua", "Lua config files"),
             ("Setup", "Integrations and setup"),
             ("Hub", "Hub addresses and paths"),
+            ("Display", "Appearance, layout, and saved views"),
         ]
         .into_iter()
         .map(|(k, h)| cand(k, h))
@@ -451,7 +452,10 @@ mod tests {
             assert!(top.contains(&c.to_string()), "{c} in {top:?}");
         }
         assert_eq!(tab(&["wh", "settings", ""]), ["list", "get", "set", "edit", "history", "restore", "migrate", "doc", "help"]);
-        assert_eq!(tab(&["wh", "settings", "list", "--section", ""]), ["Review", "Build", "Agents", "Memory", "Notifications", "Costs", "Guides", "Lua", "Setup", "Hub"]);
+        assert_eq!(
+            tab(&["wh", "settings", "list", "--section", ""]),
+            ["Review", "Build", "Agents", "Memory", "Notifications", "Costs", "Guides", "Lua", "Setup", "Hub", "Display"]
+        );
         assert!(!top.contains(&"hook".to_string()), "the hooks' own command stays hidden");
         assert_eq!(tab(&["wh", "rev"]), ["review"]);
         assert_eq!(tab(&["wh", "review", "p"]), ["pause", "post-mode", "pickup", "preview", "post"]);

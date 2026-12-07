@@ -105,6 +105,7 @@ pub fn router(shared: Shared) -> Router {
         .route("/api/review/settings", post(review_settings))
         .route("/api/settings", get(settings_view).post(settings_change))
         .route("/api/settings/schema", get(settings_schema))
+        .route("/api/views", get(ui_views_get))
         .route("/api/settings/doc", get(settings_doc).post(settings_doc_save))
         .route("/api/settings/doc/reset", post(settings_doc_reset))
         .route("/api/settings/lua", get(settings_lua_get))
@@ -1962,11 +1963,25 @@ async fn settings_schema(State(shared): State<Shared>) -> ApiResult {
     Ok(Json(v))
 }
 
+async fn ui_views_get(State(shared): State<Shared>) -> ApiResult {
+    let v = tokio::task::spawn_blocking(move || crate::views::api_response(&shared)).await.map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
+    Ok(Json(v))
+}
+
 /// Change settings: `{ "build": {…}, "review": {…}, "expect": {…} }`, laid over
 /// what's set. `null` removes a value; `expect` enables per-key compare-and-set.
 async fn settings_change(State(shared): State<Shared>, Json(patch): Json<Value>) -> ApiResult {
     let v = tokio::task::spawn_blocking(move || {
-        crate::settings::apply_change(&shared, &patch)?;
+        let ui_only = patch.as_object().is_some_and(|o| o.contains_key("ui") && o.keys().all(|k| k == "ui" || k == "expect"));
+        let outcome = crate::settings::apply_change(&shared, &patch)?;
+        if ui_only {
+            return Ok(json!({
+                "ok": true,
+                "version": outcome.version,
+                "changed": outcome.changed,
+                "ui": crate::views::api_response(&shared),
+            }));
+        }
         Ok(settings_now(&shared))
     })
     .await

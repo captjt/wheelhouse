@@ -17,7 +17,7 @@ pub struct Setting {
     pub default: Option<&'static str>,
     pub label: &'static str,
     pub help: &'static str,
-    /// `"Review"`, `"Build"`, `"Agents"`, `"Memory"`, `"Notifications"`, `"Costs"`, `"Guides"`, `"Lua"`, `"Setup"`, or `"Hub"`.
+    /// `"Review"`, `"Build"`, `"Agents"`, `"Memory"`, `"Notifications"`, `"Costs"`, `"Guides"`, `"Lua"`, `"Setup"`, `"Hub"`, or `"Display"`.
     pub section: &'static str,
     pub access: Access,
     /// Takes effect only after the hub restarts.
@@ -99,6 +99,7 @@ pub enum Kind {
     Doc,
     Secret,
     LuaFile,
+    SavedViews,
 }
 
 static KIND_AGENT: Kind = Kind::Agent;
@@ -1142,6 +1143,283 @@ pub const REGISTRY: &[Setting] = &[
         restart: false,
         env: Some("WH_LINEAR_KEY"),
     },
+    // ---- Display & Saved Views (D-454 Phase 5) ----
+    Setting {
+        key: "ui.desktop.density",
+        store: Store::Settings,
+        kind: Kind::Choice(crate::views::DENSITIES),
+        default: Some("\"default\""),
+        label: "Desktop density",
+        help: "Row height and spacing for Web desktop and Mac.",
+        section: "Display",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "ui.desktop.font_size",
+        store: Store::Settings,
+        kind: Kind::Choice(crate::views::FONT_SIZES),
+        default: Some("\"default\""),
+        label: "Desktop font size",
+        help: "Base text scale for Web desktop and Mac.",
+        section: "Display",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "ui.desktop.landing",
+        store: Store::Settings,
+        kind: Kind::Choice(crate::views::LANDINGS),
+        default: Some("\"inbox\""),
+        label: "Desktop landing view",
+        help: "Default view on launch for Web desktop and Mac.",
+        section: "Display",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "ui.desktop.list_layout",
+        store: Store::Settings,
+        kind: Kind::Choice(crate::views::LIST_LAYOUTS),
+        default: Some("\"list\""),
+        label: "Desktop list layout",
+        help: "Default layout for docket lists (list or board).",
+        section: "Display",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "ui.desktop.group_by",
+        store: Store::Settings,
+        kind: Kind::Choice(crate::views::GROUP_BYS),
+        default: Some("\"attention\""),
+        label: "Desktop grouping",
+        help: "Default grouping for docket lists on Web desktop and Mac.",
+        section: "Display",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "ui.desktop.order_by",
+        store: Store::Settings,
+        kind: Kind::Choice(crate::views::ORDER_BYS),
+        default: Some("\"updated\""),
+        label: "Desktop ordering",
+        help: "Default ordering within docket groups on Web desktop and Mac.",
+        section: "Display",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "ui.desktop.row_fields",
+        store: Store::Settings,
+        kind: Kind::List(&KIND_TEXT_LINE),
+        default: Some("[\"id\",\"status\",\"session\",\"agent\",\"turns\",\"age\",\"note\"]"),
+        label: "Desktop row fields",
+        help: "Visible fields in desktop docket rows (id, status, session, agent, turns, age, repo, path, note).",
+        section: "Display",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "ui.desktop.sidebar_order",
+        store: Store::Settings,
+        kind: Kind::List(&KIND_TEXT_LINE),
+        default: Some("[\"inbox\",\"reviews\",\"builds\",\"active\",\"all\",\"done\",\"agents\",\"team\",\"memory\",\"recap\"]"),
+        label: "Sidebar order",
+        help: "Order of primary navigation items in the desktop sidebar.",
+        section: "Display",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "ui.desktop.sidebar_hidden",
+        store: Store::Settings,
+        kind: Kind::List(&KIND_TEXT_LINE),
+        default: Some("[]"),
+        label: "Hidden sidebar items",
+        help: "Primary navigation item IDs hidden from the desktop sidebar.",
+        section: "Display",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "ui.desktop.pinned_views",
+        store: Store::Settings,
+        kind: Kind::List(&KIND_TEXT_LINE),
+        default: Some("[\"waiting-on-me\",\"building\",\"reviewing\",\"stalled\",\"by-repo\"]"),
+        label: "Pinned views",
+        help: "Saved view IDs pinned in the desktop sidebar.",
+        section: "Display",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "ui.desktop.pinned_sessions",
+        store: Store::Settings,
+        kind: Kind::List(&KIND_TEXT_LINE),
+        default: Some("[]"),
+        label: "Pinned sessions",
+        help: "Session names pinned to the top of Sessions in the sidebar.",
+        section: "Display",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "ui.desktop.hidden_sessions",
+        store: Store::Settings,
+        kind: Kind::List(&KIND_TEXT_LINE),
+        default: Some("[]"),
+        label: "Hidden sessions",
+        help: "Session names hidden from Sessions in the sidebar.",
+        section: "Display",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "ui.desktop.docket_tabs",
+        store: Store::Settings,
+        kind: Kind::List(&KIND_TEXT_LINE),
+        default: Some("[\"activity\",\"intent\",\"calls\",\"decisions\",\"verify\",\"artifacts\"]"),
+        label: "Docket tab order",
+        help: "Order of tabs on the Docket view.",
+        section: "Display",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "ui.desktop.docket_hidden_tabs",
+        store: Store::Settings,
+        kind: Kind::List(&KIND_TEXT_LINE),
+        default: Some("[]"),
+        label: "Hidden docket tabs",
+        help: "Docket tab IDs hidden from the Docket tab bar.",
+        section: "Display",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "ui.desktop.inspector_open",
+        store: Store::Settings,
+        kind: Kind::Bool,
+        default: Some("true"),
+        label: "Docket inspector open",
+        help: "Whether the desktop and Mac docket inspector panel is open.",
+        section: "Display",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "ui.phone.density",
+        store: Store::Settings,
+        kind: Kind::Choice(crate::views::DENSITIES),
+        default: Some("\"default\""),
+        label: "Phone density",
+        help: "Row spacing on phone while keeping interactive touch targets at least 44pt.",
+        section: "Display",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "ui.phone.font_size",
+        store: Store::Settings,
+        kind: Kind::Choice(crate::views::FONT_SIZES),
+        default: Some("\"default\""),
+        label: "Phone font size",
+        help: "Base text scale on phone.",
+        section: "Display",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "ui.phone.landing",
+        store: Store::Settings,
+        kind: Kind::Choice(crate::views::LANDINGS),
+        default: Some("\"inbox\""),
+        label: "Phone landing view",
+        help: "Default view on launch on phone.",
+        section: "Display",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "ui.phone.group_by",
+        store: Store::Settings,
+        kind: Kind::Choice(crate::views::GROUP_BYS),
+        default: Some("\"attention\""),
+        label: "Phone grouping",
+        help: "Default grouping for docket lists on phone.",
+        section: "Display",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "ui.phone.order_by",
+        store: Store::Settings,
+        kind: Kind::Choice(crate::views::ORDER_BYS),
+        default: Some("\"updated\""),
+        label: "Phone ordering",
+        help: "Default ordering within docket groups on phone.",
+        section: "Display",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "ui.phone.row_fields",
+        store: Store::Settings,
+        kind: Kind::List(&KIND_TEXT_LINE),
+        default: Some("[\"id\",\"status\",\"session\",\"agent\",\"age\",\"note\"]"),
+        label: "Phone row fields",
+        help: "Visible fields in phone docket rows.",
+        section: "Display",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "ui.phone.tabs",
+        store: Store::Settings,
+        kind: Kind::List(&KIND_TEXT_LINE),
+        default: Some("[\"inbox\",\"active\",\"reviews\",\"builds\"]"),
+        label: "Phone primary tabs",
+        help: "2 to 4 primary phone tabs (inbox, active, reviews, builds, agents, memory, recap); More is always last.",
+        section: "Display",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "ui.views",
+        store: Store::Settings,
+        kind: Kind::SavedViews,
+        default: Some("[]"),
+        label: "Saved views",
+        help: "Custom filtered docket views synced across desktop, Mac, and phone.",
+        section: "Display",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
     // ---- Hub read-only environment settings (decision 5) ----
     Setting {
         key: "hub.http",
@@ -1778,6 +2056,7 @@ impl Kind {
             Kind::Doc => json!({ "kind": "doc" }),
             Kind::Secret => json!({ "kind": "secret" }),
             Kind::LuaFile => json!({ "kind": "lua_file" }),
+            Kind::SavedViews => json!({ "kind": "saved_views" }),
         }
     }
 
@@ -1839,6 +2118,7 @@ impl Kind {
                 for item in arr {
                     inner.validate(key, item)?;
                 }
+                validate_ui_list(key, arr)?;
             }
             Kind::Agent => {
                 validate_agent(key, v)?;
@@ -1958,6 +2238,9 @@ impl Kind {
             Kind::LuaFile => {
                 return Err(err(format!("{key}: Reaches outside the wall: edit review.lua or build.lua yourself")));
             }
+            Kind::SavedViews => {
+                crate::views::validate_saved_views(key, v)?;
+            }
         }
         Ok(())
     }
@@ -1965,6 +2248,46 @@ impl Kind {
 
 fn is_review_guide_slot(key: &str) -> bool {
     key.starts_with("review.guides.") || (key.starts_with("review.repos.") && key.contains(".guides."))
+}
+
+fn validate_ui_list(key: &str, arr: &[Value]) -> Result<(), SettingsError> {
+    let err = |msg: String| SettingsError::Bad { error: msg, key: Some(key.to_string()) };
+    let check_allowed = |allowed: &[&str]| -> Result<(), SettingsError> {
+        for item in arr {
+            let ok = item.as_str().is_some_and(|s| allowed.contains(&s));
+            if !ok {
+                return Err(err(format!("{key} entries must be one of {}, not {item}", allowed.join(", "))));
+            }
+        }
+        Ok(())
+    };
+    match key {
+        "ui.desktop.row_fields" | "ui.phone.row_fields" => check_allowed(crate::views::ROW_FIELDS)?,
+        "ui.desktop.sidebar_order" | "ui.desktop.sidebar_hidden" => check_allowed(crate::views::SIDEBAR_VIEWS)?,
+        "ui.desktop.docket_tabs" | "ui.desktop.docket_hidden_tabs" => check_allowed(crate::views::DOCKET_TABS)?,
+        "ui.phone.tabs" => {
+            if !(2..=4).contains(&arr.len()) {
+                return Err(err(format!("{key} must have 2 to 4 tabs, not {}", arr.len())));
+            }
+            check_allowed(crate::views::PHONE_TABS)?;
+            let mut seen = std::collections::BTreeSet::new();
+            for item in arr {
+                let s = item.as_str().unwrap_or_default();
+                if !seen.insert(s) {
+                    return Err(err(format!("{key} must not contain duplicate tab {s:?}")));
+                }
+            }
+        }
+        "ui.desktop.pinned_views" | "ui.desktop.pinned_sessions" | "ui.desktop.hidden_sessions" => {
+            for item in arr {
+                if item.as_str().is_none_or(|s| s.trim().is_empty()) {
+                    return Err(err(format!("{key} entries must be non-empty single-line strings")));
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 fn validate_agent_cfg(key: &str, v: &Value) -> Result<(), SettingsError> {
@@ -2622,6 +2945,7 @@ mod tests {
             (json!({ "build": null }), "build"),
             (json!({ "review": null }), "review"),
             (json!({ "memory": null }), "memory"),
+            (json!({ "ui": null }), "ui"),
             (json!({ "build": { "repos": null } }), "build.repos"),
             (json!({ "review": { "repos": null } }), "review.repos"),
         ] {

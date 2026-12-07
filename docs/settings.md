@@ -327,6 +327,34 @@ its trust boundary (docs/security.md).
 | `linear.enabled` | boolean | `true` | `WH_LINEAR_OFF` | Follow linked Linear issues and pick up labeled or cycle issues for Build. |
 | `linear.api_key` | write-only secret (Keychain) | not set | `WH_LINEAR_KEY` | Kept in your login Keychain; never shown again. |
 
+### Display
+
+| Key | Type | Default | Env | Notes |
+| --- | --- | --- | --- | --- |
+| `ui.desktop.density` | `compact` \| `default` \| `comfortable` | `"default"` | none | Row height and spacing for Web desktop and Mac. |
+| `ui.desktop.font_size` | `small` \| `default` \| `large` | `"default"` | none | Base text scale for Web desktop and Mac. |
+| `ui.desktop.landing` | `inbox` \| `active` \| `reviews` \| `builds` \| `agents` | `"inbox"` | none | Default view on launch for Web desktop and Mac. |
+| `ui.desktop.list_layout` | `list` \| `board` | `"list"` | none | Default layout for docket lists (list or board). |
+| `ui.desktop.group_by` | `attention` \| `status` \| `session` \| `repo` \| `none` | `"attention"` | none | Default grouping for docket lists on Web desktop and Mac. |
+| `ui.desktop.order_by` | `updated` \| `created` \| `priority` \| `title` | `"updated"` | none | Default ordering within docket groups on Web desktop and Mac. |
+| `ui.desktop.row_fields` | list of text | `["id","status","session","agent","turns","age","note"]` | none | Visible fields in desktop docket rows (id, status, session, agent, turns, age, repo, path, note). |
+| `ui.desktop.sidebar_order` | list of text | `["inbox","reviews","builds","active","all","done","agents","team","memory","recap"]` | none | Order of primary navigation items in the desktop sidebar. |
+| `ui.desktop.sidebar_hidden` | list of text | `[]` | none | Primary navigation item IDs hidden from the desktop sidebar. |
+| `ui.desktop.pinned_views` | list of text | `["waiting-on-me","building","reviewing","stalled","by-repo"]` | none | Saved view IDs pinned in the desktop sidebar. |
+| `ui.desktop.pinned_sessions` | list of text | `[]` | none | Session names pinned to the top of Sessions in the sidebar. |
+| `ui.desktop.hidden_sessions` | list of text | `[]` | none | Session names hidden from Sessions in the sidebar. |
+| `ui.desktop.docket_tabs` | list of text | `["activity","intent","calls","decisions","verify","artifacts"]` | none | Order of tabs on the Docket view. |
+| `ui.desktop.docket_hidden_tabs` | list of text | `[]` | none | Docket tab IDs hidden from the Docket tab bar. |
+| `ui.desktop.inspector_open` | boolean | `true` | none | Whether the desktop and Mac docket inspector panel is open. |
+| `ui.phone.density` | `compact` \| `default` \| `comfortable` | `"default"` | none | Row spacing on phone while keeping interactive touch targets at least 44pt. |
+| `ui.phone.font_size` | `small` \| `default` \| `large` | `"default"` | none | Base text scale on phone. |
+| `ui.phone.landing` | `inbox` \| `active` \| `reviews` \| `builds` \| `agents` | `"inbox"` | none | Default view on launch on phone. |
+| `ui.phone.group_by` | `attention` \| `status` \| `session` \| `repo` \| `none` | `"attention"` | none | Default grouping for docket lists on phone. |
+| `ui.phone.order_by` | `updated` \| `created` \| `priority` \| `title` | `"updated"` | none | Default ordering within docket groups on phone. |
+| `ui.phone.row_fields` | list of text | `["id","status","session","agent","age","note"]` | none | Visible fields in phone docket rows. |
+| `ui.phone.tabs` | list of text | `["inbox","active","reviews","builds"]` | none | 2 to 4 primary phone tabs (inbox, active, reviews, builds, agents, memory, recap); More is always last. |
+| `ui.views` | list of saved views | `[]` | none | Custom filtered docket views synced across desktop, Mac, and phone. |
+
 ### Hub
 
 | Key | Type | Default | Env | Notes |

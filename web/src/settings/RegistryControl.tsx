@@ -88,6 +88,27 @@ function labelForOption(opt: string): string {
     digest: "Digest",
     api: "API",
     claude: "Claude",
+    compact: "Compact",
+    default: "Default",
+    comfortable: "Comfortable",
+    small: "Small",
+    large: "Large",
+    inbox: "Inbox",
+    active: "Active",
+    reviews: "Reviews",
+    builds: "Builds",
+    agents: "Agents",
+    list: "List",
+    board: "Board",
+    attention: "Attention",
+    status: "Status",
+    session: "Session",
+    repo: "Repo",
+    none: "None",
+    updated: "Updated",
+    created: "Created",
+    priority: "Priority",
+    title: "Title",
   };
   return known[opt] ?? opt;
 }
@@ -1559,11 +1580,74 @@ function GenericChecksControl({ c, entry }: { c: RegistryCtx; entry: SchemaEntry
   );
 }
 
+function SavedViewsControl({ c, entry }: { c: RegistryCtx; entry: SchemaEntry }) {
+  const where = `reg.${entry.key}`;
+  const lock = c.lockFor(entry.key);
+  const path = pathFromKey(entry.key);
+  const list = Array.isArray(entry.value)
+    ? entry.value.filter((x): x is Record<string, unknown> => Boolean(x && typeof x === "object" && !Array.isArray(x)))
+    : [];
+
+  const summarize = (v: Record<string, unknown>): string => {
+    const parts: string[] = [];
+    const f = v.filters && typeof v.filters === "object" && !Array.isArray(v.filters) ? (v.filters as Record<string, unknown>) : {};
+    if (typeof f.repo === "string" && f.repo) parts.push(`repo:${f.repo}`);
+    if (typeof f.session === "string" && f.session) parts.push(`session:${f.session}`);
+    if (typeof f.runtime === "string" && f.runtime) parts.push(`runtime:${f.runtime}`);
+    if (typeof f.protocol === "string" && f.protocol) parts.push(`protocol:${f.protocol}`);
+    if (Array.isArray(f.status) && f.status.length) parts.push(`status:${f.status.join(",")}`);
+    if (f.needs_me === true) parts.push("needs me");
+    if (f.stalled === true) parts.push("stalled");
+    if (typeof v.group_by === "string" && v.group_by) parts.push(`group:${v.group_by}`);
+    return parts.length ? parts.join(" · ") : "All dockets";
+  };
+
+  const removeView = (id: string, name: string) => {
+    const next = list.filter((item) => item.id !== id);
+    c.change(where, patchAt(path, next), `Removed saved view ${name || id}`);
+  };
+
+  return (
+    <div className="set-field-col">
+      {list.length === 0 ? (
+        <div className="set-empty-line">No custom saved views yet. Built-in starter views are always available.</div>
+      ) : (
+        <div className="set-price-list">
+          {list.map((v, idx) => {
+            const id = typeof v.id === "string" ? v.id : String(idx);
+            const name = typeof v.name === "string" && v.name.trim() ? v.name : id;
+            return (
+              <div key={id} className="set-price-row">
+                <span className="set-price-name">
+                  {name} <code className="set-code-chip">{id}</code>
+                </span>
+                <span className="set-price-vals mono-s muted">{summarize(v)}</span>
+                <span className="set-check-acts">
+                  <button
+                    type="button"
+                    className="set-link"
+                    disabled={c.busy === where || !!lock}
+                    title={lock ?? `Remove saved view ${name}`}
+                    onClick={() => removeView(id, name)}
+                  >
+                    Remove
+                  </button>
+                </span>
+              </div>
+            );
+          })}
+        </div>
+      )}
+      <InlineErr c={c} where={where} />
+    </div>
+  );
+}
+
 // ---- Main RegistryControl dispatcher ----
 
 /**
  * Renders any visible schema entry automatically according to its `Kind`.
- * Supports all 18 kinds emitted by `src/settings/registry.rs`.
+ * Supports all 19 kinds emitted by `src/settings/registry.rs`.
  */
 export function RegistryControl({
   c,
@@ -1857,6 +1941,17 @@ export function RegistryControl({
             <span className={`set-status-pill ${val.exists ? "ok" : "off"}`}>{val.exists ? "Present" : "Not created"}</span>
           </div>
           {entry.help && <span className="set-sentence set-help-line">{entry.help}</span>}
+        </>
+      );
+      break;
+    }
+    case "saved_views": {
+      control = (
+        <>
+          <SavedViewsControl c={c} entry={entry} />
+          <MetaBadges entry={entry} />
+          {entry.help && <span className="set-sentence set-help-line">{entry.help}</span>}
+          <ResetLink c={c} entry={entry} where={where} />
         </>
       );
       break;

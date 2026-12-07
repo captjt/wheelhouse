@@ -89,6 +89,46 @@ pub fn get_setting(path_segs: &[&str]) -> Option<Value> {
     (!cur.is_null()).then_some(cur)
 }
 
+/// Resolve `ui.desktop`, `ui.phone`, and `ui.views` from a parsed
+/// `settings.json` object, filling missing or invalid entries from the
+/// registry defaults.
+pub fn ui_prefs_from(set: &Value) -> Value {
+    let mut desktop = Map::new();
+    let mut phone = Map::new();
+    let mut views = json!([]);
+    for s in REGISTRY {
+        if !s.key.starts_with("ui.") {
+            continue;
+        }
+        let segs: Vec<String> = s.key.split('.').map(str::to_string).collect();
+        let raw = lookup_segments(set, &segs);
+        let resolved = match raw {
+            Some(v) if s.kind.validate(s.key, v).is_ok() => v.clone(),
+            _ => s.default_value().unwrap_or(Value::Null),
+        };
+        if let Some(field) = s.key.strip_prefix("ui.desktop.") {
+            desktop.insert(field.to_string(), resolved);
+        } else if let Some(field) = s.key.strip_prefix("ui.phone.") {
+            phone.insert(field.to_string(), resolved);
+        } else if s.key == "ui.views" {
+            views = resolved;
+        }
+    }
+    json!({
+        "desktop": Value::Object(desktop),
+        "phone": Value::Object(phone),
+        "views": views,
+    })
+}
+
+/// Resolve `ui.desktop`, `ui.phone`, and `ui.views` from `settings.json` on
+/// disk, falling back cleanly to defaults if the file is missing or broken.
+#[allow(dead_code)]
+pub fn ui_prefs() -> Value {
+    let set = load().unwrap_or_else(|_| json!({}));
+    ui_prefs_from(&set)
+}
+
 pub fn mtime() -> Option<std::time::SystemTime> {
     std::fs::metadata(path()).and_then(|m| m.modified()).ok()
 }
@@ -431,7 +471,7 @@ pub fn change(patch: &Value) -> Result<Value, SettingsError> {
     merge(&mut s, &file_patch);
     prune(&mut s);
     check_prices(&file_patch, &s).map_err(|e| SettingsError::Bad { error: format!("{e:#}"), key: Some("prices".into()) })?;
-    check(&s).map_err(|e| SettingsError::Bad { error: format!("{e:#}"), key: None })?;
+    check_for_patch(&s, &file_patch).map_err(|e| SettingsError::Bad { error: format!("{e:#}"), key: None })?;
     keep(&path()).map_err(SettingsError::Internal)?;
     let text = serde_json::to_string_pretty(&s).map_err(|e| SettingsError::Internal(e.into()))? + "\n";
     write(&path(), &text).map_err(SettingsError::Internal)?;
@@ -758,9 +798,10 @@ fn apply_change_with_hooks<F: FnOnce()>(
         crate::memory_find::reset_llm_cache();
     }
 
+    let touches_non_ui = file_patch.as_object().is_some_and(|m| m.keys().any(|k| k != "ui"));
     let version = {
         let mut core = shared.lock();
-        if has_file_patch {
+        if has_file_patch && touches_non_ui {
             core.build.config = None;
             core.review.config = None;
             core.build.check_now.notify_one();

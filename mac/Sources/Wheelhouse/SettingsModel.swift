@@ -427,12 +427,12 @@ enum SettingsLive {
 
     // ---- registry-driven renderer helpers ----
 
-    /// All 18 schema `Kind`s rendered by `RegistryEntryRow`.
+    /// All 19 schema `Kind`s rendered by `RegistryEntryRow`.
     static let supportedSchemaKinds: Set<String> = [
         "bool", "int", "float", "choice", "text", "list",
         "agent", "agent_cfg", "path", "duration",
         "post_rule", "effort_rule", "gates", "checks", "prices",
-        "doc", "secret", "lua_file",
+        "doc", "secret", "lua_file", "saved_views",
     ]
 
     static let effortLevels: [String] = ["low", "medium", "high", "xhigh", "max"]

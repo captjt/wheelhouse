@@ -2188,6 +2188,8 @@ struct RegistryEntryRow: View {
                     SecretSettingRow(entry: entry, label: label, help: help)
                 case "lua_file":
                     LuaFileSettingRow(entry: entry, label: label, help: help)
+                case "saved_views":
+                    SavedViewsSettingRow(entry: entry, label: label, help: help, lock: lock)
                 default:
                     ReadOnlySettingRow(entry: entry, label: label, help: help, restart: restart)
                 }
@@ -3615,6 +3617,75 @@ private struct LuaFileSettingRow: View {
         }
         .sheet(isPresented: $viewing) { LuaEditorSheet(file: fileName) }
         .sheet(isPresented: $showingHistory) { SettingsHistorySheet(file: fileName) }
+    }
+}
+
+private struct SavedViewsSettingRow: View {
+    let entry: JSON
+    let label: String
+    let help: String
+    let lock: String?
+    @Environment(SettingsModel.self) private var model
+
+    private var key: String { entry["key"].str ?? "ui.views" }
+    private var views: [JSON] { entry["value"].array }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Described(title: label, text: help)
+            if views.isEmpty {
+                Text("No custom saved views yet. Built-in starter views are always available.")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+            } else {
+                VStack(alignment: .leading, spacing: 5) {
+                    ForEach(Array(views.enumerated()), id: \.offset) { idx, view in
+                        let id = view["id"].str ?? "\(idx)"
+                        let name = view["name"].text ?? id
+                        HStack(spacing: 8) {
+                            Text(name)
+                                .font(.system(size: 12, weight: .medium))
+                            Text(id)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                            Text(summary(view))
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            Spacer(minLength: 4)
+                            Button("Remove") {
+                                remove(id: id)
+                            }
+                            .buttonStyle(.link)
+                            .font(.system(size: 11.5))
+                            .disabled(model.isBusy(key) || lock != nil)
+                            .help(lock ?? "Remove saved view \(name)")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func summary(_ view: JSON) -> String {
+        var parts: [String] = []
+        let f = view["filters"]
+        if let repo = f["repo"].text { parts.append("repo:\(repo)") }
+        if let session = f["session"].text { parts.append("session:\(session)") }
+        if let runtime = f["runtime"].text { parts.append("runtime:\(runtime)") }
+        if let proto = f["protocol"].text { parts.append("protocol:\(proto)") }
+        let statuses = f["status"].strings
+        if !statuses.isEmpty { parts.append("status:\(statuses.joined(separator: ","))") }
+        if f["needs_me"].bool { parts.append("needs me") }
+        if f["stalled"].bool { parts.append("stalled") }
+        if let gb = view["group_by"].text { parts.append("group:\(gb)") }
+        return parts.isEmpty ? "All dockets" : parts.joined(separator: " · ")
+    }
+
+    private func remove(id: String) {
+        let remaining = views.filter { $0["id"].str != id }.map(\.any)
+        Task { await model.change(key, SettingsLive.patchForDottedKey(key, value: remaining)) }
     }
 }
 

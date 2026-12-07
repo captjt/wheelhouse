@@ -58,6 +58,7 @@ mod tailnet;
 mod team;
 mod time;
 mod usage;
+mod views;
 mod watch;
 
 use anyhow::{Context, Result, bail};
