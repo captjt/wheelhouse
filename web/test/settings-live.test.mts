@@ -19,6 +19,8 @@ import {
   extractExpect,
   fieldConflictOnLiveUpdate,
   formatConflictValue,
+  isSchemaExpectKey,
+  keepMineExpect,
   type SettingsSchema,
 } from "../src/settings/api.ts";
 
@@ -276,4 +278,36 @@ test("settingsFollow refetches on settings events and reconnect, never on docket
 
   const reconnect = { ...emptyChange(), all: true };
   assert.equal(affects(settingsFollow, reconnect), true);
+});
+
+test("Keep mine never sends file:settings.json in expect and re-pins from fresh schema", () => {
+  const fileConflict = conflictFrom409(
+    apiError(409, "conflict", {
+      error: "settings.json changed on disk while validating",
+      conflicts: [{ key: "file:settings.json", now: "raw" }],
+    }),
+    { build: { max_tasks: 5 } },
+  );
+  assert.ok(fileConflict);
+  assert.equal(isSchemaExpectKey(sampleSchema, "file:settings.json"), false);
+  assert.equal(keepMineExpect(sampleSchema, fileConflict), undefined);
+
+  // Re-pinning from fresh schema produces only the patched schema key, never file:settings.json.
+  const freshSchema: SettingsSchema = {
+    ...sampleSchema,
+    version: 9,
+    settings: sampleSchema.settings.map((e) => (e.key === "build.max_tasks" ? { ...e, value: 3 } : e)),
+  };
+  assert.deepEqual(
+    extractExpect(freshSchema, { build: { max_tasks: 5 } }, { "file:settings.json": "ignored" }),
+    { "build.max_tasks": 3 },
+  );
+
+  // Normal schema-key conflict keeps its explicit override.
+  const keyConflict = conflictFrom409(
+    apiError(409, "conflict", { conflicts: [{ key: "build.max_tasks", now: 4 }] }),
+    { build: { max_tasks: 5 } },
+  );
+  assert.ok(keyConflict);
+  assert.deepEqual(keepMineExpect(sampleSchema, keyConflict), { "build.max_tasks": 4 });
 });

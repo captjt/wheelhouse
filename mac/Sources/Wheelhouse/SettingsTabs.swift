@@ -838,7 +838,9 @@ struct RepoForm: View {
                                 fullValue: bc.fullValue,
                                 busy: model.isBusy("base"),
                                 keepMine: {
-                                    saveBase(keepOverride: [bc.key: bc.now.any])
+                                    let fallback: Any = b["base"].str ?? NSNull()
+                                    let val: Any = bc.key == baseKey ? bc.now.any : (SettingsLive.schemaValue(in: model.schema, key: baseKey)?.any ?? fallback)
+                                    saveBase(keepOverride: [baseKey: val])
                                 },
                                 useTheirs: {
                                     base = b["base"].str ?? ""

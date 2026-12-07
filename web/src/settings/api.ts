@@ -87,6 +87,33 @@ export function schemaValue(schema: SettingsSchema | null | undefined, key: stri
   return undefined;
 }
 
+/** Whether `key` is a concrete schema setting key (never a file/doc tag like `file:settings.json`). */
+export function isSchemaExpectKey(schema: SettingsSchema | null | undefined, key: string): boolean {
+  if (!key || key.startsWith("file:") || key.startsWith("doc:")) return false;
+  if (!schema) return false;
+  if (schema.settings.some((e) => e.key === key && "value" in e)) return true;
+  if (key.startsWith("build.gates.")) {
+    const gates = schema.settings.find((e) => e.key === "build.gates")?.value;
+    return Boolean(gates && typeof gates === "object" && !Array.isArray(gates) && key.slice("build.gates.".length) in (gates as Record<string, unknown>));
+  }
+  return false;
+}
+
+/**
+ * Build the `expectOverride` for "Keep mine" on a 409 conflict:
+ * - For a concrete schema key conflict, send `{ [conflict.key]: conflict.now }`.
+ * - For a file-level conflict (`file:settings.json`), return `undefined` so
+ *   Keep mine re-reads the schema and re-pins the patched schema keys instead
+ *   of sending a non-schema key (which would 400).
+ */
+export function keepMineExpect(
+  schema: SettingsSchema | null | undefined,
+  conflict: FieldConflict,
+): Record<string, unknown> | undefined {
+  if (!isSchemaExpectKey(schema, conflict.key)) return undefined;
+  return { [conflict.key]: conflict.now };
+}
+
 /**
  * Walk a patch object (`{ build: { repos: { "acme/api": { notes: "..." } } } }`)
  * and build the `expect` map `{ [key]: currentValue }` from `schema`.
@@ -98,7 +125,17 @@ export function extractExpect(
   overrideExpect?: Record<string, unknown>,
 ): Record<string, unknown> {
   const out: Record<string, unknown> = {};
-  if (!schema) return overrideExpect ? { ...overrideExpect } : out;
+  const filterOverride = (src?: Record<string, unknown>) => {
+    if (!src) return;
+    for (const [k, v] of Object.entries(src)) {
+      if (!k || k.startsWith("file:") || k.startsWith("doc:")) continue;
+      out[k] = v;
+    }
+  };
+  if (!schema) {
+    filterOverride(overrideExpect);
+    return out;
+  }
   const known = new Set(schema.settings.filter((e) => "value" in e).map((e) => e.key));
   const walk = (obj: Record<string, unknown>, at: string[]) => {
     for (const [k, v] of Object.entries(obj)) {
@@ -127,7 +164,7 @@ export function extractExpect(
     }
   };
   walk(patch, []);
-  if (overrideExpect) Object.assign(out, overrideExpect);
+  filterOverride(overrideExpect);
   return out;
 }
 
