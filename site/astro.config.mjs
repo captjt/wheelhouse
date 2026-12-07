@@ -76,6 +76,7 @@ export default defineConfig({
             { label: "Build", slug: "features/build" },
             { label: "Verify", slug: "features/verify" },
             { label: "Recap", slug: "features/recap" },
+            { label: "Traffic", slug: "features/traffic" },
             { label: "Calls", slug: "features/calls" },
             { label: "Images", slug: "features/images" },
             { label: "Memory", slug: "features/memory" },
