@@ -230,6 +230,82 @@ enum SettingsLive {
 
     private static let dbKeys: Set<String> = ["review.paused", "review.enabled", "review.post_override", "build.paused"]
 
+    static func isDbKey(_ key: String) -> Bool {
+        dbKeys.contains(key)
+    }
+
+    static func controlLockReason(schema: JSON?, broken: [BrokenInfo], key: String, source: String? = nil) -> String? {
+        if source == "db" || dbKeys.contains(key) { return nil }
+        if schema == nil { return "Loading settings…" }
+        return brokenControlReason(broken: broken, key: key, source: source)
+    }
+
+    static func captureExpect(schema: JSON?, keys: [String], fallback: Any) -> [String: Any] {
+        var out: [String: Any] = [:]
+        for k in keys {
+            out[k] = schemaValue(in: schema, key: k)?.any ?? fallback
+        }
+        return out
+    }
+
+    static func canSaveDraft(conflict: FieldConflict?, hasExplicitKeepOverride: Bool = false) -> Bool {
+        if hasExplicitKeepOverride { return true }
+        return conflict == nil
+    }
+
+    struct DraftServerUpdate: Equatable {
+        let updateDraftTo: String?
+        let conflict: FieldConflict?
+    }
+
+    /// Reconcile a server value update against a text field's draft using
+    /// trimmed comparisons so saving leading/trailing whitespace never flags
+    /// a false "Changed elsewhere" conflict.
+    static func reconcileTextDraft(keys: [String], draft: String, oldServer: String, newServer: String, focused: Bool = false) -> DraftServerUpdate {
+        let trimmedDraft = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedOld = oldServer.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedNew = newServer.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !focused, trimmedDraft == trimmedOld {
+            return DraftServerUpdate(updateDraftTo: newServer, conflict: nil)
+        }
+        if trimmedDraft == trimmedNew {
+            return DraftServerUpdate(updateDraftTo: nil, conflict: nil)
+        }
+        return DraftServerUpdate(
+            updateDraftTo: nil,
+            conflict: fieldConflictOnLiveUpdate(keys: keys, changed: Set(keys), draft: trimmedDraft, serverValue: newServer),
+        )
+    }
+
+    struct DrainedEvents: Equatable {
+        let lastSeq: Int
+        let changed: Set<String>
+        let reconnected: Bool
+    }
+
+    static func drainEvents(_ events: [SettingsEvent], afterSeq: Int) -> DrainedEvents {
+        var maxSeq = afterSeq
+        var changed: Set<String> = []
+        var reconnected = false
+        for ev in events where ev.seq > afterSeq {
+            if ev.seq > maxSeq { maxSeq = ev.seq }
+            changed.formUnion(ev.changed)
+            if ev.isReconnect { reconnected = true }
+        }
+        return DrainedEvents(lastSeq: maxSeq, changed: changed, reconnected: reconnected)
+    }
+
+    enum ReconnectDocAction: Equatable {
+        case none
+        case reload
+        case notice
+    }
+
+    static func reconnectedDocAction(loadedHash: String?, remoteHash: String?, dirty: Bool) -> ReconnectDocAction {
+        guard let loadedHash, let remoteHash, loadedHash != remoteHash else { return .none }
+        return dirty ? .notice : .reload
+    }
+
     static func brokenControlReason(broken: [BrokenInfo], key: String, source: String? = nil) -> String? {
         if broken.isEmpty { return nil }
         if source == "db" || dbKeys.contains(key) { return nil }
@@ -332,9 +408,14 @@ final class SettingsModel {
     var conflicts: [String: (conflict: SettingsLive.FieldConflict, retryPatch: [String: Any]?)] = [:]
     /// What a change did that's worth a word, by key.
     var notes: [String: String] = [:]
-    /// Keys from the most recent live `settings` event, with a monotonic sequence counter.
+    /// Keys from the most recent live `settings` event, with a monotonic sequence counter
+    /// and a bounded log so consumers never miss keys across overlapping reloads.
     private(set) var lastChanged: Set<String> = []
     private(set) var lastEventSeq = 0
+    private(set) var deliveredEvents: [SettingsEvent] = []
+    private var seenStoreSeq = 0
+    private var drainingEvents = false
+    private var pendingStoreEvents: [SettingsEvent] = []
     private(set) var busy: Set<String> = []
     private let hub: HubClient
 
@@ -368,7 +449,7 @@ final class SettingsModel {
     var broken: SettingsLive.BrokenInfo? { brokenList.first }
 
     func lockReason(for key: String) -> String? {
-        SettingsLive.brokenControlReason(broken: brokenList, key: key)
+        SettingsLive.controlLockReason(schema: schema, broken: brokenList, key: key)
     }
 
     /// build.lua or review.lua, by name.
@@ -395,18 +476,46 @@ final class SettingsModel {
         }
     }
 
-    /// React to a live `settings` event from the hub: refetch schema and view,
-    /// then publish the changed keys so open editors can notify or update in place.
-    func handleEvent(_ ev: SettingsEvent?) async {
-        await load()
-        lastChanged = ev?.changed ?? []
-        lastEventSeq += 1
+    /// Drain queued `settings` and reconnect events from the store serially,
+    /// merging any events that arrive while `load()` is in flight so no
+    /// changed key or reconnect flag is ever dropped.
+    func consumeEvents(_ events: [SettingsEvent]) async {
+        pendingStoreEvents = events
+        guard !drainingEvents else { return }
+        drainingEvents = true
+        defer { drainingEvents = false }
+        while true {
+            let batch = SettingsLive.drainEvents(pendingStoreEvents, afterSeq: seenStoreSeq)
+            guard batch.lastSeq > seenStoreSeq else { break }
+            seenStoreSeq = batch.lastSeq
+            await load()
+            lastEventSeq += 1
+            lastChanged = batch.changed
+            deliveredEvents.append(SettingsEvent(
+                seq: lastEventSeq,
+                version: 0,
+                changed: batch.changed,
+                broken: nil,
+                isReconnect: batch.reconnected,
+            ))
+            if deliveredEvents.count > 64 {
+                deliveredEvents.removeFirst(deliveredEvents.count - 64)
+            }
+        }
+    }
+
+    func eventsSince(_ seq: Int) -> SettingsLive.DrainedEvents {
+        SettingsLive.drainEvents(deliveredEvents, afterSeq: seq)
     }
 
     /// Change settings with compare-and-set `expect`; on 409 conflict, record a
     /// `ConflictNotice` instead of a generic error.
     @discardableResult
     func change(_ key: String, _ patch: [String: Any], expectOverride: [String: Any]? = nil) async -> Bool {
+        if schema == nil, expectOverride == nil {
+            errors[key] = "Loading settings…"
+            return false
+        }
         busy.insert(key)
         defer { busy.remove(key) }
         var body = patch

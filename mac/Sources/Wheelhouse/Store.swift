@@ -70,6 +70,7 @@ struct SettingsEvent: Equatable {
     let version: Int
     let changed: Set<String>
     let broken: JSON?
+    var isReconnect: Bool = false
 }
 
 /// The app's one view of the hub: its state, kept live, and what you do to it.
@@ -121,6 +122,9 @@ final class Store {
     /// Bumps when settings changed on disk, in the CLI, or in another app.
     private(set) var settingsChanges = 0
     private(set) var lastSettingsEvent: SettingsEvent?
+    /// Monotonic log of recent `settings` and reconnect events so fast bursts
+    /// never overwrite an unread event's `changed` keys before Settings drains them.
+    private(set) var settingsEvents: [SettingsEvent] = []
     private(set) var toasts: [Toast] = []
     /// Starting the hub (`wh up`) from the app.
     private(set) var startingHub = false
@@ -278,18 +282,25 @@ final class Store {
         case .memory: memoryChanges += 1
         case .settings:
             settingsChanges += 1
-            lastSettingsEvent = SettingsEvent(
+            let sEv = SettingsEvent(
                 seq: settingsChanges,
                 version: ev["version"].int ?? 0,
                 changed: Set(ev["changed"].strings),
-                broken: ev["broken"].exists ? ev["broken"] : nil
+                broken: ev["broken"].exists ? ev["broken"] : nil,
+                isReconnect: false
             )
+            lastSettingsEvent = sEv
+            settingsEvents.append(sEv)
+            if settingsEvents.count > 64 { settingsEvents.removeFirst(settingsEvents.count - 64) }
         case .everything:
             everyone = true
             epoch += 1
             memoryChanges += 1
             settingsChanges += 1
-            lastSettingsEvent = SettingsEvent(seq: settingsChanges, version: 0, changed: [], broken: nil)
+            let sEv = SettingsEvent(seq: settingsChanges, version: 0, changed: [], broken: nil, isReconnect: true)
+            lastSettingsEvent = sEv
+            settingsEvents.append(sEv)
+            if settingsEvents.count > 64 { settingsEvents.removeFirst(settingsEvents.count - 64) }
         }
     }
 

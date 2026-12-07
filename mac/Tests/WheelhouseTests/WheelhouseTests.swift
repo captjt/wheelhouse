@@ -547,3 +547,82 @@ private func docket(_ json: String) throws -> Docket { Docket(j: try JSON.parse(
     #expect(SettingsLive.brokenControlReason(broken: buildBroken, key: "build.paused") == nil)
     #expect(SettingsLive.brokenControlReason(broken: nil, key: "build.gates.plan") == nil)
 }
+
+@Test func settingsLockedBeforeSchemaLoadsAndPinnedDraftExpectSurvivesRemoteChange() {
+    #expect(SettingsLive.controlLockReason(schema: nil, broken: [], key: "build.max_tasks") == "Loading settings…")
+    #expect(SettingsLive.controlLockReason(schema: nil, broken: [], key: "review.paused") == nil)
+
+    let key = "build.repos.acme/api.notes"
+    let initialSchema = JSON(any: [
+        "version": 1,
+        "settings": [
+            ["key": key, "value": "Run cargo test."],
+        ],
+    ])
+    #expect(SettingsLive.controlLockReason(schema: initialSchema, broken: [], key: key) == nil)
+
+    let captured = SettingsLive.captureExpect(schema: initialSchema, keys: [key], fallback: "Run cargo test.")
+    #expect(captured[key] as? String == "Run cargo test.")
+
+    // Remote change updates schema mid-edit.
+    let refreshedSchema = JSON(any: [
+        "version": 2,
+        "settings": [
+            ["key": key, "value": "Run just check."],
+        ],
+    ])
+    let expectSent = SettingsLive.extractExpect(
+        schema: refreshedSchema,
+        patch: ["build": ["repos": ["acme/api": ["notes": "My draft"]]]],
+        override: captured,
+    )
+    #expect(expectSent[key] as? String == "Run cargo test.")
+
+    let conflict = SettingsLive.fieldConflictOnLiveUpdate(keys: [key], changed: [key], draft: "My draft", serverValue: "Run just check.")
+    #expect(conflict != nil)
+    #expect(!SettingsLive.canSaveDraft(conflict: conflict))
+    #expect(SettingsLive.canSaveDraft(conflict: conflict, hasExplicitKeepOverride: true))
+}
+
+@Test func savingNotesWithWhitespaceDoesNotTriggerFalseConflict() {
+    let keys = ["build.repos.acme/api.notes"]
+    // User typed "  hello  ", saved -> hub returns trimmed "hello".
+    let ownSave = SettingsLive.reconcileTextDraft(keys: keys, draft: "  hello  ", oldServer: "old", newServer: "hello")
+    #expect(ownSave.updateDraftTo == nil)
+    #expect(ownSave.conflict == nil)
+
+    // Unedited field updates in place when remote changes.
+    let unedited = SettingsLive.reconcileTextDraft(keys: keys, draft: "old", oldServer: "old", newServer: "remote")
+    #expect(unedited.updateDraftTo == "remote")
+    #expect(unedited.conflict == nil)
+
+    // Genuine remote edit while user has a different draft raises conflict.
+    let conflict = SettingsLive.reconcileTextDraft(keys: keys, draft: "mine", oldServer: "old", newServer: "remote")
+    #expect(conflict.updateDraftTo == nil)
+    #expect(conflict.conflict?.key == "build.repos.acme/api.notes")
+    #expect(conflict.conflict?.now == .string("remote"))
+}
+
+@Test func macSettingsEventsMergeWithoutDropsAndReconnectChecksDocHash() {
+    let events = [
+        SettingsEvent(seq: 1, version: 1, changed: ["doc:guide/a.md"], broken: nil, isReconnect: false),
+        SettingsEvent(seq: 2, version: 2, changed: ["build.max_tasks"], broken: nil, isReconnect: false),
+        SettingsEvent(seq: 3, version: 0, changed: [], broken: nil, isReconnect: true),
+    ]
+    // Draining after seq 0 sees both changed keys AND the reconnect flag.
+    let all = SettingsLive.drainEvents(events, afterSeq: 0)
+    #expect(all.lastSeq == 3)
+    #expect(all.changed == ["doc:guide/a.md", "build.max_tasks"])
+    #expect(all.reconnected == true)
+
+    // Draining after seq 1 still sees seq 2 and 3.
+    let tail = SettingsLive.drainEvents(events, afterSeq: 1)
+    #expect(tail.lastSeq == 3)
+    #expect(tail.changed == ["build.max_tasks"])
+    #expect(tail.reconnected == true)
+
+    // Reconnect doc hash check.
+    #expect(SettingsLive.reconnectedDocAction(loadedHash: "h1", remoteHash: "h1", dirty: true) == .none)
+    #expect(SettingsLive.reconnectedDocAction(loadedHash: "h1", remoteHash: "h2", dirty: false) == .reload)
+    #expect(SettingsLive.reconnectedDocAction(loadedHash: "h1", remoteHash: "h2", dirty: true) == .notice)
+}

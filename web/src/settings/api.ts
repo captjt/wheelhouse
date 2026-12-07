@@ -3,6 +3,7 @@
 // exported so `npm test` covers it without a browser.
 
 import { get, getText, post, type ApiError } from "../api.ts";
+import type { Change } from "../follow.ts";
 
 export type SchemaSource = "settings" | "lua" | "default" | "db";
 
@@ -242,6 +243,46 @@ export function brokenBanners(broken: BrokenConfig[] | BrokenConfig | null | und
 }
 
 const DB_KEYS = new Set(["review.paused", "review.enabled", "review.post_override", "build.paused"]);
+
+/** Only refetch Settings endpoints on `settings` events (reconnect/refresh handled by `affects`). */
+export function settingsFollow(c: Change): boolean {
+  return c.types.has("settings");
+}
+
+/** Capture the starting `expect` map when a user begins editing a field or form. */
+export function captureExpect(
+  schema: SettingsSchema | null | undefined,
+  keys: string[],
+  fallback: unknown,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const k of keys) {
+    const v = schemaValue(schema, k);
+    out[k] = v !== undefined ? v : fallback;
+  }
+  return out;
+}
+
+/** Plain Save is blocked while a "Changed elsewhere" notice is open; only Keep mine (with fresh expect) may proceed. */
+export function canSaveDraft(
+  conflict: FieldConflict | null | undefined,
+  hasExplicitKeepOverride = false,
+): boolean {
+  if (hasExplicitKeepOverride) return true;
+  return !conflict;
+}
+
+/** Reason a setting control is disabled: schema not loaded yet, or a broken config file. */
+export function controlLockReason(
+  schema: SettingsSchema | null | undefined,
+  broken: { file?: string } | { file?: string }[] | null | undefined,
+  key: string,
+  source?: SchemaSource,
+): string | null {
+  if (source === "db" || DB_KEYS.has(key)) return null;
+  if (!schema) return "Loading settings...";
+  return brokenControlReason(broken, key, source);
+}
 
 /** Reason a setting control is disabled while any config file is broken, or null when editable. */
 export function brokenControlReason(

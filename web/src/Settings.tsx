@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { orderRuntimes, post, type ApiError } from "./api";
+import { get, orderRuntimes, post, type ApiError } from "./api";
 import {
   AGENTS,
   PLAN_MODES,
@@ -31,14 +31,16 @@ import { diffCounts, foldDiff, lineDiff } from "./diff";
 import { MarkdownEditor, markdownKeys, type EditorHandle } from "./Editor";
 import { IconBuild, IconFile, IconPR, IconPause, IconPlay, IconPlus, IconSettings, IconShield } from "./icons";
 import { useChanges, useData, useHub } from "./live";
-import type { Change } from "./follow";
 import { LargeTitle } from "./mobile";
 import {
   brokenBanner,
   brokenBanners,
-  brokenControlReason,
+  canSaveDraft,
+  captureExpect,
+  controlLockReason,
   normalizeBroken,
   sectionBrokenReason,
+  settingsFollow,
   conflictFrom409,
   docChangedInEvent,
   docConflictFrom409,
@@ -98,14 +100,12 @@ type Ctl = {
   openHistory: (file?: string) => void;
 };
 
-const SETTINGS_FOLLOW = (c: Change) => c.types.has("settings") || c.anyDocket || c.types.has("team") || c.types.has("build") || c.types.has("review");
-
 export function SettingsView({ section }: { section?: string }) {
   const hub = useHub();
   const toast = useToast();
-  // Follow live `settings` events directly (no 30 s polling).
-  const { data, error, reload } = useData<Settings>("/api/settings", SETTINGS_FOLLOW, { gap: 200 });
-  const { data: schema, reload: reloadSchema } = useData<SettingsSchema>("/api/settings/schema", SETTINGS_FOLLOW, { gap: 200 });
+  // Follow live `settings` events only (not docket/turn/build/review chatter).
+  const { data, error, reload } = useData<Settings>("/api/settings", settingsFollow, { gap: 200 });
+  const { data: schema, reload: reloadSchema } = useData<SettingsSchema>("/api/settings/schema", settingsFollow, { gap: 200 });
   const [errs, setErrs] = useState<Record<string, string>>({});
   const [conflicts, setConflicts] = useState<Record<string, FieldConflict>>({});
   const [busy, setBusy] = useState<string | null>(null);
@@ -148,6 +148,7 @@ export function SettingsView({ section }: { section?: string }) {
     done?: string | ((s: Settings) => string),
     expectOverride?: Record<string, unknown>,
   ): Promise<Settings | null> => {
+    if (!schema && !expectOverride) return Promise.resolve(null);
     setBusy(where);
     const expect = extractExpect(schema, patch, expectOverride);
     const payload = Object.keys(expect).length > 0 ? { ...patch, expect } : patch;
@@ -205,7 +206,7 @@ export function SettingsView({ section }: { section?: string }) {
     },
     lastEvent,
     busy,
-    lockFor: (key) => brokenControlReason(activeBroken, key),
+    lockFor: (key) => controlLockReason(schema, activeBroken, key),
     sectionLock: (id) => sectionBrokenReason(activeBroken, id),
     openDoc: (id, fresh) => setDoc({ id, fresh }),
     openHistory: (file) => setHistoryFile(file ?? "settings.json"),
@@ -872,26 +873,33 @@ type PostKey = "same" | "ask" | "auto" | "rule";
 function Posting({ c, slug }: { c: Ctl; slug?: string }) {
   const r = c.s.review.config;
   const [draft, setDraft] = useState<WhenDraft | null>(null);
+  const [ruleBase, setRuleBase] = useState<Record<string, unknown> | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   if (!r) return null;
   const own = slug ? (r.repos[slug]?.post ?? null) : r.post_rule;
   const path: Path = slug ? ["review", "repos", slug, "post"] : ["review", "post"];
+  const key = path.join(".");
   const where = slug ? `repo.${slug}.post` : "review.post";
   const value: PostKey = draft ? "rule" : !own ? "same" : own.mode;
   const inRepo = (s: string) => (slug ? `In ${slug}, ${s.charAt(0).toLowerCase()}${s.slice(1)}` : s);
-  const save = (v: unknown, done: string | ((s: Settings) => string)) => c.change(where, patchAt(path, v), done).then((s) => s && (setDraft(null), setProblem(null)));
+  const save = (v: unknown, done: string | ((s: Settings) => string), expectOverride?: Record<string, unknown>) =>
+    c.change(where, patchAt(path, v), done, expectOverride).then((s) => s && (setDraft(null), setRuleBase(null), setProblem(null)));
   const pick = (k: PostKey) => {
     setProblem(null);
-    if (k === "rule") return setDraft(whenDraft(own?.mode === "rule" ? own.auto : null));
+    if (k === "rule") {
+      setRuleBase(captureExpect(c.schema, [key], null));
+      return setDraft(whenDraft(own?.mode === "rule" ? own.auto : null));
+    }
     setDraft(null);
+    setRuleBase(null);
     if (k === "same") return save(null, (s) => (s.review.config?.repos[slug!]?.post ? `review.lua sets ${slug}'s posting: change it there` : `${slug} posts as every repo does`));
     save(k, inRepo(k === "auto" ? "The checker posts each review" : "You post each review"));
   };
   const saveRule = () => {
-    if (!draft) return;
+    if (!draft || !canSaveDraft(c.conflicts[where])) return;
     const v = whenValue(draft);
     if ("error" in v) return setProblem(v.error);
-    save(v.value, inRepo("A checked review posts itself when your rule holds"));
+    save(v.value, inRepo("A checked review posts itself when your rule holds"), ruleBase ?? undefined);
   };
   const options: { key: PostKey; label: string; title: string }[] = [
     ...(slug ? [{ key: "same" as const, label: "Same as all", title: "As Agents → Review → Posting says, for every repo" }] : []),
@@ -972,10 +980,10 @@ function Posting({ c, slug }: { c: Ctl; slug?: string }) {
           <div className="set-actions">
             <span className="set-sentence">It posts itself only when every condition holds. Otherwise it waits for you, and says why.</span>
             <span className="spacer" />
-            <button className="btn btn-small btn-ghost" onClick={() => (setDraft(null), setProblem(null))}>
+            <button className="btn btn-small btn-ghost" onClick={() => (setDraft(null), setRuleBase(null), setProblem(null))}>
               Cancel
             </button>
-            <button className="btn btn-small btn-primary" disabled={c.busy === where} onClick={saveRule}>
+            <button className="btn btn-small btn-primary" disabled={c.busy === where || !!lock || !!c.conflicts[where]} title={lock ?? undefined} onClick={saveRule}>
               Save
             </button>
           </div>
@@ -1009,7 +1017,9 @@ function RepoCard({ c, slug }: { c: Ctl; slug: string }) {
   const notesNow = b?.notes ?? r?.notes ?? "";
   const baseNow = b?.base ?? "";
   const [notes, setNotes] = useState<string | null>(null);
+  const [notesBase, setNotesBase] = useState<Record<string, unknown> | null>(null);
   const [base, setBase] = useState<string | null>(null);
+  const [baseBase, setBaseBase] = useState<Record<string, unknown> | null>(null);
   const [notesConflict, setNotesConflict] = useState<FieldConflict | null>(null);
   const [baseConflict, setBaseConflict] = useState<FieldConflict | null>(null);
   const prevNotesNow = useRef(notesNow);
@@ -1044,27 +1054,32 @@ function RepoCard({ c, slug }: { c: Ctl; slug: string }) {
     }
   }, [baseNow, base, slug]);
 
-  const saveNotes = (expectOverride?: Record<string, unknown>) => {
+  const activeNotesConflict = notesConflict ?? c.conflicts[w("notes")] ?? null;
+  const activeBaseConflict = baseConflict ?? c.conflicts[w("base")] ?? null;
+
+  const saveNotes = (keepOverride?: Record<string, unknown>) => {
     if (notes === null) return;
-    c.change(w("notes"), mergePatches(...notesPaths.map((p) => patchAt(p, notes))), `Saved ${slug}'s notes: agents there read them from now on`, expectOverride).then((s) => {
+    if (!canSaveDraft(activeNotesConflict, keepOverride !== undefined)) return;
+    c.change(w("notes"), mergePatches(...notesPaths.map((p) => patchAt(p, notes))), `Saved ${slug}'s notes: agents there read them from now on`, keepOverride ?? notesBase ?? undefined).then((s) => {
       if (s) {
         setNotes(null);
+        setNotesBase(null);
         setNotesConflict(null);
       }
     });
   };
-  const saveBase = (expectOverride?: Record<string, unknown>) => {
+  const saveBase = (keepOverride?: Record<string, unknown>) => {
     if (base === null) return;
+    if (!canSaveDraft(activeBaseConflict, keepOverride !== undefined)) return;
     const v = base.trim();
-    c.change(w("base"), patchAt(["build", "repos", slug, "base"], v || null), v ? `${slug}'s Builds branch from ${v}` : `${slug}'s Builds branch from its default branch`, expectOverride).then((s) => {
+    c.change(w("base"), patchAt(["build", "repos", slug, "base"], v || null), v ? `${slug}'s Builds branch from ${v}` : `${slug}'s Builds branch from its default branch`, keepOverride ?? baseBase ?? undefined).then((s) => {
       if (s) {
         setBase(null);
+        setBaseBase(null);
         setBaseConflict(null);
       }
     });
   };
-  const activeNotesConflict = notesConflict ?? c.conflicts[w("notes")] ?? null;
-  const activeBaseConflict = baseConflict ?? c.conflicts[w("base")] ?? null;
   const notesLock = notesKeys.map((k) => c.lockFor(k)).find(Boolean) ?? null;
   const baseLock = c.lockFor(baseKey);
   const plan = b?.plan ?? "full";
@@ -1085,10 +1100,13 @@ function RepoCard({ c, slug }: { c: Ctl; slug: string }) {
             disabled={!!notesLock}
             title={notesLock ?? undefined}
             placeholder={"Rules agents in this repo follow, such as:\n- Run `just check` before you commit.\n- Don't touch the generated client in src/gen."}
-            onChange={(e) => setNotes(e.target.value)}
+            onChange={(e) => {
+              if (notes === null) setNotesBase(captureExpect(c.schema, notesKeys, notesNow));
+              setNotes(e.target.value);
+            }}
             onKeyDown={(e) => {
               if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) return (e.preventDefault(), saveNotes());
-              if (e.key === "Escape") return (e.preventDefault(), setNotes(null), setNotesConflict(null), c.clearConflict(w("notes")));
+              if (e.key === "Escape") return (e.preventDefault(), setNotes(null), setNotesBase(null), setNotesConflict(null), c.clearConflict(w("notes")));
               markdownKeys(e);
             }}
           />
@@ -1097,10 +1115,10 @@ function RepoCard({ c, slug }: { c: Ctl; slug: string }) {
             <span className="spacer" />
             {notes !== null && notes !== notesNow && (
               <>
-                <button className="btn btn-small btn-ghost" onClick={() => (setNotes(null), setNotesConflict(null), c.clearConflict(w("notes")))}>
+                <button className="btn btn-small btn-ghost" onClick={() => (setNotes(null), setNotesBase(null), setNotesConflict(null), c.clearConflict(w("notes")))}>
                   Cancel
                 </button>
-                <button className="btn btn-small btn-primary" disabled={c.busy === w("notes") || !!notesLock} title={notesLock ?? undefined} onClick={() => saveNotes()}>
+                <button className="btn btn-small btn-primary" disabled={c.busy === w("notes") || !!notesLock || !!activeNotesConflict} title={notesLock ?? undefined} onClick={() => saveNotes()}>
                   Save <Kbd>⌘↩</Kbd>
                 </button>
               </>
@@ -1112,10 +1130,10 @@ function RepoCard({ c, slug }: { c: Ctl; slug: string }) {
               busy={c.busy === w("notes")}
               onKeep={() => {
                 const exp: Record<string, unknown> = {};
-                notesKeys.forEach((k) => (exp[k] = notesNow));
+                notesKeys.forEach((k) => (exp[k] = activeNotesConflict.key === k ? activeNotesConflict.now : notesNow));
                 saveNotes(exp);
               }}
-              onUse={() => (setNotes(null), setNotesConflict(null), c.clearConflict(w("notes")))}
+              onUse={() => (setNotes(null), setNotesBase(null), setNotesConflict(null), c.clearConflict(w("notes")))}
             />
           )}
           <Here c={c} paths={notesPaths} part={b ? "build" : "review"} where={w("notes")} what={`${slug}'s notes`} />
@@ -1130,14 +1148,17 @@ function RepoCard({ c, slug }: { c: Ctl; slug: string }) {
                 disabled={!!baseLock}
                 title={baseLock ?? undefined}
                 placeholder="The default branch"
-                onChange={(e) => setBase(e.target.value)}
+                onChange={(e) => {
+                  if (base === null) setBaseBase(captureExpect(c.schema, [baseKey], baseNow || null));
+                  setBase(e.target.value);
+                }}
                 onKeyDown={(e) => {
                   if (e.key === "Enter") (e.preventDefault(), saveBase());
-                  if (e.key === "Escape") (e.preventDefault(), setBase(null), setBaseConflict(null), c.clearConflict(w("base")));
+                  if (e.key === "Escape") (e.preventDefault(), setBase(null), setBaseBase(null), setBaseConflict(null), c.clearConflict(w("base")));
                 }}
               />
               {base !== null && base.trim() !== baseNow && (
-                <button className="btn btn-small btn-primary" disabled={c.busy === w("base") || !!baseLock} title={baseLock ?? undefined} onClick={() => saveBase()}>
+                <button className="btn btn-small btn-primary" disabled={c.busy === w("base") || !!baseLock || !!activeBaseConflict} title={baseLock ?? undefined} onClick={() => saveBase()}>
                   Save
                 </button>
               )}
@@ -1146,8 +1167,8 @@ function RepoCard({ c, slug }: { c: Ctl; slug: string }) {
               <ConflictNotice
                 conflict={activeBaseConflict}
                 busy={c.busy === w("base")}
-                onKeep={() => saveBase({ [baseKey]: baseNow || null })}
-                onUse={() => (setBase(null), setBaseConflict(null), c.clearConflict(w("base")))}
+                onKeep={() => saveBase({ [baseKey]: activeBaseConflict.now ?? (baseNow || null) })}
+                onUse={() => (setBase(null), setBaseBase(null), setBaseConflict(null), c.clearConflict(w("base")))}
               />
             )}
             <span className="set-sentence">Builds branch from it, and their PRs go into it.</span>
@@ -1186,17 +1207,24 @@ type Draft = { name: string; run: string; required: boolean; timeout: string; ol
 
 function Checks({ c, slug, checks }: { c: Ctl; slug: string; checks: CheckSpec[] }) {
   const [draft, setDraft] = useState<Draft | null>(null);
+  const [checkBase, setCheckBase] = useState<Record<string, unknown> | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   const where = `repo.${slug}.checks`;
-  const lock = c.lockFor(`build.repos.${slug}.checks`);
+  const checksKey = `build.repos.${slug}.checks`;
+  const lock = c.lockFor(checksKey);
   const path = (name: string): Path => ["build", "repos", slug, "checks", name];
+  const openDraft = (d: Draft) => {
+    setCheckBase(captureExpect(c.schema, [checksKey], {}));
+    setDraft(d);
+    setProblem(null);
+  };
   const save = () => {
-    if (!draft) return;
+    if (!draft || !canSaveDraft(c.conflicts[where])) return;
     const spec = { name: draft.name.trim(), run: draft.run, required: draft.required, timeout: Number(draft.timeout) };
     const p = checkProblem(spec, checks.map((x) => x.name).filter((n) => n !== draft.old));
     setProblem(p);
     if (p) return;
-    c.change(where, patchAt(path(spec.name), checkValue(spec)), draft.old ? `Saved ${spec.name}` : `Added ${spec.name}: Wheelhouse runs it in ${slug} from now on`).then((s) => s && setDraft(null));
+    c.change(where, patchAt(path(spec.name), checkValue(spec)), draft.old ? `Saved ${spec.name}` : `Added ${spec.name}: Wheelhouse runs it in ${slug} from now on`, checkBase ?? undefined).then((s) => s && (setDraft(null), setCheckBase(null)));
   };
   const remove = (name: string) =>
     c.change(where, patchAt(path(name), null), (s) => (s.build.config?.repos[slug]?.checks.some((x) => x.name === name) ? `${name} is back to build.lua's` : `Removed ${name}`));
@@ -1237,10 +1265,10 @@ function Checks({ c, slug, checks }: { c: Ctl; slug: string; checks: CheckSpec[]
         />
         <span className="set-sentence">{draft.required ? "A failure holds the PR or the push until it passes or you approve over it." : "It only informs: a failure holds nothing."}</span>
         <span className="spacer" />
-        <button className="btn btn-small btn-ghost" onClick={() => (setDraft(null), setProblem(null))}>
+        <button className="btn btn-small btn-ghost" onClick={() => (setDraft(null), setCheckBase(null), setProblem(null))}>
           Cancel
         </button>
-        <button className="btn btn-small btn-primary" disabled={c.busy === where} onClick={save}>
+        <button className="btn btn-small btn-primary" disabled={c.busy === where || !!lock || !!c.conflicts[where]} title={lock ?? undefined} onClick={save}>
           {draft.old ? "Save" : "Add check"}
         </button>
       </div>
@@ -1266,7 +1294,7 @@ function Checks({ c, slug, checks }: { c: Ctl; slug: string; checks: CheckSpec[]
               </span>
               <span className="set-check-src muted">{setHere(c.s.set, path(x.name)) ? "set here" : "build.lua"}</span>
               <span className="set-check-acts">
-                <button className="set-link" disabled={!!lock} title={lock ?? undefined} onClick={() => (setDraft({ name: x.name, run: x.run, required: x.required, timeout: String(x.timeout), old: x.name }), setProblem(null))}>
+                <button className="set-link" disabled={!!lock} title={lock ?? undefined} onClick={() => openDraft({ name: x.name, run: x.run, required: x.required, timeout: String(x.timeout), old: x.name })}>
                   Edit
                 </button>
                 {setHere(c.s.set, path(x.name)) ? (
@@ -1284,7 +1312,7 @@ function Checks({ c, slug, checks }: { c: Ctl; slug: string; checks: CheckSpec[]
         )}
         {draft && !draft.old && editor}
         {!draft && (
-          <button className="btn btn-small btn-ghost set-add" disabled={!!lock} title={lock ?? undefined} onClick={() => (setDraft({ name: "", run: "", required: true, timeout: String(CHECK_TIMEOUT) }), setProblem(null))}>
+          <button className="btn btn-small btn-ghost set-add" disabled={!!lock} title={lock ?? undefined} onClick={() => openDraft({ name: "", run: "", required: true, timeout: String(CHECK_TIMEOUT) })}>
             <IconPlus size={12} /> Add a check
           </button>
         )}
@@ -1474,12 +1502,29 @@ function DocEditor({ id, fresh, known, onClose, onSaved }: { id: string; fresh?:
 
   useChanges((c) => {
     if (ownSave.current || isNew) return;
-    if (!c.types.has("settings") || !docChangedInEvent(id, c.settingsChanged)) return;
-    if (!dirty) {
-      reloadDoc();
-      setDiskNotice(null);
-    } else {
-      setDiskNotice({ kind: "event" });
+    if (c.types.has("settings") && docChangedInEvent(id, c.settingsChanged)) {
+      if (!dirty) {
+        reloadDoc();
+        setDiskNotice(null);
+      } else {
+        setDiskNotice({ kind: "event" });
+      }
+      return;
+    }
+    // Reconnect: check whether the doc changed on disk while disconnected.
+    if (c.all && loadedHash) {
+      get<DocText>(`/api/settings/doc?id=${encodeURIComponent(id)}`).then(
+        (latest) => {
+          if (latest.hash && latest.hash !== loadedHash) {
+            if (dirty) setDiskNotice({ kind: "event" });
+            else {
+              reloadDoc();
+              setDiskNotice(null);
+            }
+          }
+        },
+        () => {},
+      );
     }
   });
 

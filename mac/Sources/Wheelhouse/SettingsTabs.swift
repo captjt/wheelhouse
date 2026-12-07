@@ -698,6 +698,8 @@ struct RepoForm: View {
     @Environment(SettingsModel.self) private var model
     @State private var notes = ""
     @State private var base = ""
+    @State private var notesBase: [String: Any]?
+    @State private var baseBase: [String: Any]?
     @State private var notesConflict: SettingsLive.FieldConflict?
     @State private var baseConflict: SettingsLive.FieldConflict?
     @State private var loaded = false
@@ -711,6 +713,13 @@ struct RepoForm: View {
     private var inBuild: Bool { b.exists }
     private var inReview: Bool { r.exists }
     private var savedNotes: String { b["notes"].str ?? r["notes"].str ?? "" }
+    private var notesKeys: [String] {
+        [
+            (inBuild || model.luaExists("build")) ? "build.repos.\(slug).notes" : nil,
+            (inReview && model.luaExists("review")) ? "review.repos.\(slug).notes" : nil,
+        ].compactMap { $0 }
+    }
+    private var baseKey: String { "build.repos.\(slug).base" }
     private var checks: [CheckSpec] {
         b["checks"].array.map { CheckSpec(name: $0["name"].str ?? "", run: $0["run"].str ?? "", required: $0["required"].exists ? $0["required"].bool : true, timeout: $0["timeout"].int ?? 1200) }
     }
@@ -762,9 +771,12 @@ struct RepoForm: View {
                             .font(.system(size: 11.5))
                         }
                         Spacer()
+                        let notesDirty = notes.trimmingCharacters(in: .whitespacesAndNewlines) != savedNotes.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let activeNotesConflict = notesConflict ?? model.conflicts["notes"]?.conflict
                         if notes != savedNotes {
                             Button("Revert") {
                                 notes = savedNotes
+                                notesBase = nil
                                 notesConflict = nil
                                 model.useTheirs("notes")
                             }.controlSize(.small)
@@ -772,7 +784,7 @@ struct RepoForm: View {
                         Button("Save Notes") { saveNotes() }
                             .controlSize(.small)
                             .keyboardShortcut("s", modifiers: .command)
-                            .disabled(notes == savedNotes || model.isBusy("notes") || notesLock != nil)
+                            .disabled(!notesDirty || model.isBusy("notes") || notesLock != nil || activeNotesConflict != nil)
                             .help(notesLock ?? "")
                     }
                     if let nc = notesConflict {
@@ -781,11 +793,13 @@ struct RepoForm: View {
                             fullValue: nc.fullValue,
                             busy: model.isBusy("notes"),
                             keepMine: {
-                                notesConflict = nil
-                                saveNotes(expectOverride: [nc.key: nc.now.any])
+                                var exp: [String: Any] = [:]
+                                for k in notesKeys { exp[k] = k == nc.key ? nc.now.any : savedNotes }
+                                saveNotes(keepOverride: exp)
                             },
                             useTheirs: {
                                 notes = savedNotes
+                                notesBase = nil
                                 notesConflict = nil
                                 model.useTheirs("notes")
                             },
@@ -813,7 +827,7 @@ struct RepoForm: View {
                                 .help(baseLock ?? "")
                                 .focused($baseFocused)
                                 .onSubmit { saveBase() }
-                                .onChange(of: baseFocused) { _, f in if !f, baseConflict == nil { saveBase() } }
+                                .onChange(of: baseFocused) { _, f in if !f, baseConflict == nil, model.conflicts["base"] == nil { saveBase() } }
                         } label: {
                             Described(title: "Base branch", text: "Builds branch from it, and their PRs go into it.")
                         }
@@ -824,11 +838,11 @@ struct RepoForm: View {
                                 fullValue: bc.fullValue,
                                 busy: model.isBusy("base"),
                                 keepMine: {
-                                    baseConflict = nil
-                                    saveBase(expectOverride: [bc.key: bc.now.any])
+                                    saveBase(keepOverride: [bc.key: bc.now.any])
                                 },
                                 useTheirs: {
                                     base = b["base"].str ?? ""
+                                    baseBase = nil
                                     baseConflict = nil
                                     model.useTheirs("base")
                                 },
@@ -879,34 +893,53 @@ struct RepoForm: View {
             guard !loaded else { return }
             notes = savedNotes
             base = b["base"].str ?? ""
+            notesBase = nil
+            baseBase = nil
             loaded = true
         }
+        .onChange(of: notes) { old, new in
+            if loaded, notesBase == nil,
+               old.trimmingCharacters(in: .whitespacesAndNewlines) == savedNotes.trimmingCharacters(in: .whitespacesAndNewlines),
+               new.trimmingCharacters(in: .whitespacesAndNewlines) != savedNotes.trimmingCharacters(in: .whitespacesAndNewlines)
+            {
+                notesBase = SettingsLive.captureExpect(schema: model.schema, keys: notesKeys, fallback: savedNotes)
+            }
+        }
+        .onChange(of: base) { old, new in
+            let savedBase = b["base"].str ?? ""
+            if loaded, baseBase == nil,
+               old.trimmingCharacters(in: .whitespacesAndNewlines) == savedBase.trimmingCharacters(in: .whitespacesAndNewlines),
+               new.trimmingCharacters(in: .whitespacesAndNewlines) != savedBase.trimmingCharacters(in: .whitespacesAndNewlines)
+            {
+                baseBase = SettingsLive.captureExpect(schema: model.schema, keys: [baseKey], fallback: savedBase.isEmpty ? NSNull() : savedBase)
+            }
+        }
         .onChange(of: savedNotes) { old, new in
-            if notes == old {
-                notes = new
+            let update = SettingsLive.reconcileTextDraft(keys: notesKeys, draft: notes, oldServer: old, newServer: new)
+            if let next = update.updateDraftTo {
+                notes = next
+                notesBase = nil
                 notesConflict = nil
-            } else if notes != new {
-                let keys = [inBuild ? "build.repos.\(slug).notes" : nil, inReview ? "review.repos.\(slug).notes" : nil].compactMap { $0 }
-                notesConflict = SettingsLive.fieldConflictOnLiveUpdate(keys: keys, changed: Set(keys), draft: notes, serverValue: new)
             } else {
-                notesConflict = nil
+                notesConflict = update.conflict
+                if update.conflict == nil { notesBase = nil }
             }
         }
         .onChange(of: b["base"].str) { old, new in
-            let oldVal = old ?? ""
-            let newVal = new ?? ""
-            if !baseFocused, base == oldVal {
-                base = newVal
+            let update = SettingsLive.reconcileTextDraft(
+                keys: [baseKey],
+                draft: base,
+                oldServer: old ?? "",
+                newServer: new ?? "",
+                focused: baseFocused,
+            )
+            if let next = update.updateDraftTo {
+                base = next
+                baseBase = nil
                 baseConflict = nil
-            } else if base != newVal {
-                baseConflict = SettingsLive.fieldConflictOnLiveUpdate(
-                    keys: ["build.repos.\(slug).base"],
-                    changed: ["build.repos.\(slug).base"],
-                    draft: base,
-                    serverValue: newVal,
-                )
             } else {
-                baseConflict = nil
+                baseConflict = update.conflict
+                if update.conflict == nil { baseBase = nil }
             }
         }
         .sheet(item: $editing) { c in CheckEditor(slug: slug, existing: c, taken: checks.map(\.name)) }
@@ -916,25 +949,41 @@ struct RepoForm: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .snapshotRepoDraft)) { n in
             if let s = n.object as? String {
+                if notesBase == nil {
+                    notesBase = SettingsLive.captureExpect(schema: model.schema, keys: notesKeys, fallback: savedNotes)
+                }
                 notes = s
             } else {
                 notes = savedNotes
+                notesBase = nil
                 notesConflict = nil
                 base = b["base"].str ?? ""
+                baseBase = nil
                 baseConflict = nil
             }
         }
     }
 
-    private func saveNotes(expectOverride: [String: Any]? = nil) {
+    private func saveNotes(keepOverride: [String: Any]? = nil) {
+        let activeConflict = notesConflict ?? model.conflicts["notes"]?.conflict
+        guard SettingsLive.canSaveDraft(conflict: activeConflict, hasExplicitKeepOverride: keepOverride != nil) else { return }
         let t = notes.trimmingCharacters(in: .whitespacesAndNewlines)
         guard t != savedNotes.trimmingCharacters(in: .whitespacesAndNewlines) else { return }
         var patch: [String: Any] = [:]
         // Both protocols' agents read the repo's notes.
         if inBuild || model.luaExists("build") { patch = SettingsPatch.make("build", ["repos", slug, "notes"], t) }
         if inReview, model.luaExists("review") { patch = SettingsPatch.merge(patch, SettingsPatch.make("review", ["repos", slug, "notes"], t)) }
-        notesConflict = nil
-        Task { if await model.change("notes", patch, expectOverride: expectOverride) { notes = t } }
+        let expect = keepOverride ?? notesBase
+        // Normalize local draft before awaiting so `savedNotes` updating mid-call
+        // never triggers a false "Changed elsewhere" notice on trimmed whitespace.
+        notes = t
+        Task {
+            if await model.change("notes", patch, expectOverride: expect) {
+                notes = t
+                notesBase = nil
+                notesConflict = nil
+            }
+        }
     }
 
     private func revertNotes() {
@@ -942,15 +991,25 @@ struct RepoForm: View {
         for part in ["build", "review"] where model.isSet(part, ["repos", slug, "notes"]) {
             patch = SettingsPatch.merge(patch, SettingsPatch.make(part, ["repos", slug, "notes"], nil))
         }
+        notesBase = nil
         notesConflict = nil
         Task { await model.change("notes", patch) }
     }
 
-    private func saveBase(expectOverride: [String: Any]? = nil) {
+    private func saveBase(keepOverride: [String: Any]? = nil) {
+        let activeConflict = baseConflict ?? model.conflicts["base"]?.conflict
+        guard SettingsLive.canSaveDraft(conflict: activeConflict, hasExplicitKeepOverride: keepOverride != nil) else { return }
         let t = base.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard t != (b["base"].str ?? "") else { return }
-        baseConflict = nil
-        Task { await model.change("base", SettingsPatch.make("build", ["repos", slug, "base"], t.isEmpty ? nil : t), expectOverride: expectOverride) }
+        guard t != (b["base"].str ?? "").trimmingCharacters(in: .whitespacesAndNewlines) else { return }
+        let expect = keepOverride ?? baseBase
+        base = t
+        Task {
+            if await model.change("base", SettingsPatch.make("build", ["repos", slug, "base"], t.isEmpty ? nil : t), expectOverride: expect) {
+                base = t
+                baseBase = nil
+                baseConflict = nil
+            }
+        }
     }
 }
 
@@ -1070,6 +1129,9 @@ struct CheckEditor: View {
     @State private var run = ""
     @State private var required = true
     @State private var minutes = 20
+    @State private var expectBase: [String: Any]?
+
+    private var checksKey: String { "build.repos.\(slug).checks" }
 
     var body: some View {
         let n = name.trimmingCharacters(in: .whitespaces)
@@ -1101,13 +1163,15 @@ struct CheckEditor: View {
                 Button(existing == nil ? "Add Check" : "Save") { save() }
                     .buttonStyle(.borderedProminent).tint(K.accent)
                     .keyboardShortcut(.defaultAction)
-                    .disabled(n.isEmpty || nameProblem != nil || run.trimmingCharacters(in: .whitespaces).isEmpty || model.isBusy("check.edit"))
+                    .disabled(n.isEmpty || nameProblem != nil || run.trimmingCharacters(in: .whitespaces).isEmpty || model.isBusy("check.edit") || model.lockReason(for: checksKey) != nil || model.conflicts["check.edit"] != nil)
             }
             .padding(20)
         }
         .frame(width: 480)
         .onAppear {
             model.errors["check.edit"] = nil
+            model.conflicts["check.edit"] = nil
+            expectBase = SettingsLive.captureExpect(schema: model.schema, keys: [checksKey], fallback: [:] as [String: Any])
             if let e = existing {
                 name = e.name
                 run = e.run
@@ -1118,9 +1182,10 @@ struct CheckEditor: View {
     }
 
     private func save() {
+        guard SettingsLive.canSaveDraft(conflict: model.conflicts["check.edit"]?.conflict) else { return }
         let n = name.trimmingCharacters(in: .whitespaces)
         Task {
-            if await model.change("check.edit", SettingsPatch.make("build", ["repos", slug, "checks", n], SettingsPatch.check(run: run, required: required, timeout: minutes * 60))) {
+            if await model.change("check.edit", SettingsPatch.make("build", ["repos", slug, "checks", n], SettingsPatch.check(run: run, required: required, timeout: minutes * 60)), expectOverride: expectBase) {
                 model.notes["checks"] = nil
                 dismiss()
             }
@@ -1209,8 +1274,10 @@ struct RuleEditor: View {
     @State private var labels = ""
     @State private var notTouching = ""
     @State private var problem: String?
+    @State private var expectBase: [String: Any]?
 
     private var key: String { "rule.edit" }
+    private var schemaKey: String { slug.map { "review.repos.\($0).post" } ?? "review.post" }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -1245,13 +1312,15 @@ struct RuleEditor: View {
                 Button("Save") { save() }
                     .buttonStyle(.borderedProminent).tint(K.accent)
                     .keyboardShortcut(.defaultAction)
-                    .disabled(model.isBusy(key))
+                    .disabled(model.isBusy(key) || model.lockReason(for: schemaKey) != nil || model.conflicts[key] != nil)
             }
             .padding(20)
         }
         .frame(width: 480)
         .onAppear {
             model.errors[key] = nil
+            model.conflicts[key] = nil
+            expectBase = SettingsLive.captureExpect(schema: model.schema, keys: [schemaKey], fallback: NSNull())
             guard rule.exists else { return }
             approve = rule["verdict"].str == "approve"
             risk = rule["merge_risk"].str ?? ""
@@ -1263,6 +1332,7 @@ struct RuleEditor: View {
     }
 
     private func save() {
+        guard SettingsLive.canSaveDraft(conflict: model.conflicts[key]?.conflict) else { return }
         let r = SettingsPatch.rule(approve: approve, risk: risk, maxLines: maxLines, authors: authors, labels: labels, notTouching: notTouching)
         guard let v = r.value else {
             problem = r.error
@@ -1271,7 +1341,7 @@ struct RuleEditor: View {
         problem = nil
         let path = slug.map { ["repos", $0, "post"] } ?? ["post"]
         Task {
-            if await model.change(key, SettingsPatch.make("review", path, v)) { dismiss() }
+            if await model.change(key, SettingsPatch.make("review", path, v), expectOverride: expectBase) { dismiss() }
         }
     }
 }
@@ -1419,6 +1489,7 @@ struct DocEditor: View {
     @State private var busy = false
     @State private var compare = false
     @State private var confirmReset = false
+    @State private var handledEventSeq = 0
 
     private var saved: String { loaded?["text"].str ?? "" }
     private var loadedHash: String? { loaded?["hash"].str }
@@ -1532,17 +1603,25 @@ struct DocEditor: View {
             .controlSize(.small)
             .padding(.horizontal, 18).padding(.vertical, 12)
         }
-        .task { await load() }
+        .task {
+            handledEventSeq = model.lastEventSeq
+            await load()
+        }
         .onChange(of: model.lastEventSeq) { _, _ in
-            guard SettingsLive.docChanged(docId: doc.id, in: model.lastChanged) else { return }
-            if ownSave {
-                ownSave = false
-                return
-            }
-            if dirty {
-                diskNotice = .event
-            } else {
-                Task { await load() }
+            let batch = model.eventsSince(handledEventSeq)
+            handledEventSeq = batch.lastSeq
+            if SettingsLive.docChanged(docId: doc.id, in: batch.changed) {
+                if ownSave {
+                    ownSave = false
+                    return
+                }
+                if dirty {
+                    diskNotice = .event
+                } else {
+                    Task { await load() }
+                }
+            } else if batch.reconnected {
+                Task { await checkReconnectDrift() }
             }
         }
         .confirmationDialog(doc.yours ? "Set aside “\(doc.title)”?" : "Reset “\(doc.title)” to the built-in?", isPresented: $confirmReset) {
@@ -1579,6 +1658,20 @@ struct DocEditor: View {
             loaded = try await model.text(of: doc.id)
             error = nil
         } catch { self.error = Store.words(error) }
+    }
+
+    private func checkReconnectDrift() async {
+        guard let currentHash = loadedHash, let latest = try? await model.text(of: doc.id) else { return }
+        switch SettingsLive.reconnectedDocAction(loadedHash: currentHash, remoteHash: latest["hash"].str, dirty: dirty) {
+        case .none:
+            break
+        case .reload:
+            loaded = latest
+            diskNotice = nil
+            error = nil
+        case .notice:
+            diskNotice = .event
+        }
     }
 
     private func reloadFromDisk() {

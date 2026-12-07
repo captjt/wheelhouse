@@ -4,11 +4,15 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { ApiError } from "../src/api.ts";
-import { addEvent, emptyChange, merge } from "../src/follow.ts";
+import { addEvent, affects, emptyChange, merge } from "../src/follow.ts";
 import {
   brokenBanner,
   brokenControlReason,
+  canSaveDraft,
+  captureExpect,
+  controlLockReason,
   sectionBrokenReason,
+  settingsFollow,
   conflictFrom409,
   docChangedInEvent,
   docConflictFrom409,
@@ -218,4 +222,58 @@ test("broken config disables controls in the broken file while leaving DB toggle
   assert.equal(sectionBrokenReason(brokenBuild, "gates"), "Fix build.lua first");
   assert.equal(sectionBrokenReason(brokenBuild, "orders"), null);
   assert.equal(sectionBrokenReason(null, "gates"), null);
+});
+
+test("settings controls are locked before schema loads, while DB toggles stay open", () => {
+  assert.equal(controlLockReason(null, null, "build.max_tasks"), "Loading settings...");
+  assert.equal(controlLockReason(null, null, "runtime"), "Loading settings...");
+  assert.equal(controlLockReason(null, null, "review.paused"), null);
+  assert.equal(controlLockReason(null, null, "build.paused"), null);
+  assert.equal(controlLockReason(sampleSchema, null, "build.max_tasks"), null);
+  assert.equal(controlLockReason(sampleSchema, [{ file: "settings.json" }], "build.max_tasks"), "Fix settings.json first");
+});
+
+test("draft pins expect from when editing started and blocks plain Save while conflict is open", () => {
+  const key = "build.repos.acme/api.notes";
+  // User starts editing when server value is "Run cargo test."
+  const captured = captureExpect(sampleSchema, [key], "Run cargo test.");
+  assert.deepEqual(captured, { [key]: "Run cargo test." });
+
+  // Remote edit arrives mid-edit and refreshes schema to "Run just check."
+  const refreshedSchema: SettingsSchema = {
+    ...sampleSchema,
+    version: 8,
+    settings: sampleSchema.settings.map((e) => (e.key === key ? { ...e, value: "Run just check." } : e)),
+  };
+
+  // Extracting expect with the captured base still sends the original value,
+  // never the refreshed remote value.
+  const expectSent = extractExpect(refreshedSchema, { build: { repos: { "acme/api": { notes: "My local edit" } } } }, captured);
+  assert.deepEqual(expectSent, { [key]: "Run cargo test." });
+
+  // While the conflict notice is open, plain Save is blocked; Keep mine passes
+  // an explicit override with the fresh remote value.
+  const conflict = fieldConflictOnLiveUpdate([key], new Set([key]), "My local edit", "Run just check.");
+  assert.ok(conflict);
+  assert.equal(canSaveDraft(conflict), false);
+  assert.equal(canSaveDraft(conflict, true), true);
+  assert.equal(canSaveDraft(null), true);
+});
+
+test("settingsFollow refetches on settings events and reconnect, never on docket bursts", () => {
+  const burst = emptyChange();
+  addEvent(burst, JSON.stringify({ type: "docket", docket: "D-1" }), 10);
+  addEvent(burst, JSON.stringify({ type: "turn", docket: "D-1", block: "b1" }), 11);
+  addEvent(burst, JSON.stringify({ type: "live", dockets: ["D-1"] }), 12);
+  addEvent(burst, JSON.stringify({ type: "build", docket: "D-1" }), 13);
+  addEvent(burst, JSON.stringify({ type: "review" }), 14);
+  addEvent(burst, JSON.stringify({ type: "team" }), 15);
+  assert.equal(affects(settingsFollow, burst), false);
+
+  const settingsEv = emptyChange();
+  addEvent(settingsEv, JSON.stringify({ type: "settings", changed: ["runtime"], version: 9 }), 20);
+  assert.equal(affects(settingsFollow, settingsEv), true);
+
+  const reconnect = { ...emptyChange(), all: true };
+  assert.equal(affects(settingsFollow, reconnect), true);
 });

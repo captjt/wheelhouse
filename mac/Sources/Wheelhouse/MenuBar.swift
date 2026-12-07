@@ -205,7 +205,7 @@ struct SettingsView: View {
         }
         .environment(model)
         .onChange(of: store.settingsChanges) { _, _ in
-            Task { await model.handleEvent(store.lastSettingsEvent) }
+            Task { await model.consumeEvents(store.settingsEvents) }
         }
         .onReceive(NotificationCenter.default.publisher(for: .snapshotPatch)) { n in
             // Snapshots: a change the hub refuses, to show where its words go.
