@@ -31,7 +31,8 @@ import { CheckOutput, VerifySection } from "./Verify";
 import { checkState, checkWord, independence, shortSha } from "./evidence";
 import { IconAgents, IconPause, IconPlay } from "./icons";
 import { SubagentsSection } from "./Subagents";
-import { IconCode } from "./icons";
+import { IconCode, IconDisplay } from "./icons";
+import { ALL_DOCKET_TABS, DEFAULT_DESKTOP_PREFS, useUiPrefs, type DocketTabId } from "./uiPrefs";
 import { commentPlace, diffPath, fenceFor, type DiffView } from "./diffview";
 import { atName, composeButton, composeHint, composeKind, composeToast, composeWarning, imagesHint, suggestions, type ComposeResult, type Suggestion } from "./compose";
 import { addFiles, imageFiles, refsOf, release, takeHanded, trayState, type TrayItem } from "./images";
@@ -108,27 +109,6 @@ export function prepareComposePayload(text: string, mode: ComposeMode, leadHandl
   return trimmed;
 }
 
-const INSPECTOR_KEY = "wh:inspector";
-
-function readInspectorPref(): boolean {
-  if (typeof window === "undefined") return true;
-  try {
-    const raw = localStorage.getItem(INSPECTOR_KEY);
-    if (raw !== null) return JSON.parse(raw) !== false;
-  } catch {
-    /* ignore storage errors */
-  }
-  return window.innerWidth >= 1200;
-}
-
-function writeInspectorPref(open: boolean) {
-  try {
-    localStorage.setItem(INSPECTOR_KEY, JSON.stringify(open));
-  } catch {
-    /* ignore storage errors */
-  }
-}
-
 function IconInspector({ size = 14 }: { size?: number }) {
   return (
     <svg width={size} height={size} viewBox="0 0 16 16" aria-hidden className="glyph">
@@ -158,8 +138,11 @@ export function DocketScreen({ id, embedded }: { id: string; embedded?: boolean 
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const chatRef = useRef<{ focus: () => void }>(null);
   const phone = usePhone();
+  const { prefs, saveDesktop } = useUiPrefs();
   const [details, setDetails] = useState(false);
-  const [inspector, setInspector] = useState<boolean>(readInspectorPref);
+  const [tabsMenuOpen, setTabsMenuOpen] = useState(false);
+  const tabsMenuRef = useRef<HTMLDivElement>(null);
+  const inspector = prefs.desktop.inspector_open;
   const [viewing, setViewing] = useState<EntryView | null>(null);
   const [record, setRecord] = useState(false);
   const [checkOut, setCheckOut] = useState<CheckRun | null>(null);
@@ -177,12 +160,38 @@ export function DocketScreen({ id, embedded }: { id: string; embedded?: boolean 
     setSectionTab("activity");
   }, [id]);
 
-  const toggleInspector = () =>
-    setInspector((prev) => {
-      const next = !prev;
-      writeInspectorPref(next);
-      return next;
-    });
+  // Keep active section tab visible when docket tab visibility changes via preferences.
+  useEffect(() => {
+    const hidden = new Set(prefs.desktop.docket_hidden_tabs);
+    if (!hidden.has(sectionTab)) return;
+    const known = ALL_DOCKET_TABS.map((t) => t.id);
+    const ordered: DocketTabId[] = [
+      ...prefs.desktop.docket_tabs.filter((t): t is DocketTabId => known.includes(t)),
+      ...known.filter((t) => !prefs.desktop.docket_tabs.includes(t)),
+    ];
+    const fallback = ordered.find((t) => !hidden.has(t)) ?? "activity";
+    setSectionTab(fallback);
+  }, [prefs.desktop.docket_tabs, prefs.desktop.docket_hidden_tabs, sectionTab]);
+
+  useEffect(() => {
+    if (!tabsMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (tabsMenuRef.current && !tabsMenuRef.current.contains(e.target as Node)) setTabsMenuOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setTabsMenuOpen(false);
+    };
+    window.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [tabsMenuOpen]);
+
+  const toggleInspector = () => {
+    void saveDesktop({ inspector_open: !inspector });
+  };
 
   const ids = lastList.ids;
   const pos = ids.indexOf(id);
@@ -701,35 +710,136 @@ export function DocketScreen({ id, embedded }: { id: string; embedded?: boolean 
           <BuildPanel d={d} />
           <SubagentsSection d={d} />
 
-          <div className="docket-tabs" role="tablist" aria-label="Docket sections">
-            <button role="tab" aria-selected={sectionTab === "activity"} className={`docket-tab${sectionTab === "activity" ? " on" : ""}`} onClick={() => setSectionTab("activity")}>
-              <span>Activity</span>
-              {counts.activity > 0 && <span className="docket-tab-badge">{counts.activity}</span>}
-            </button>
-            {d.protocol !== "call" && (
-              <button role="tab" aria-selected={sectionTab === "intent"} className={`docket-tab${sectionTab === "intent" ? " on" : ""}`} onClick={() => setSectionTab("intent")}>
-                <span>Intent</span>
-                {counts.intent && <span className="docket-tab-dot" aria-label="Has intent" />}
-              </button>
-            )}
-            <button role="tab" aria-selected={sectionTab === "calls"} className={`docket-tab${sectionTab === "calls" ? " on" : ""}`} onClick={() => setSectionTab("calls")}>
-              <span>Calls</span>
-              {counts.calls > 0 && <span className="docket-tab-badge">{counts.calls}</span>}
-            </button>
-            <button role="tab" aria-selected={sectionTab === "decisions"} className={`docket-tab${sectionTab === "decisions" ? " on" : ""}`} onClick={() => setSectionTab("decisions")}>
-              <span>Decisions</span>
-              {counts.decisions > 0 && <span className="docket-tab-badge">{counts.decisions}</span>}
-            </button>
-            <button role="tab" aria-selected={sectionTab === "verify"} className={`docket-tab${sectionTab === "verify" ? " on" : ""}`} onClick={() => setSectionTab("verify")}>
-              <span>Verify</span>
-              {counts.verifyStatus !== "none" && <span className={`docket-tab-dot st-${counts.verifyStatus}`} aria-label={counts.verifyStatus} />}
-              {counts.verify > 0 && <span className="docket-tab-badge">{counts.verify}</span>}
-            </button>
-            <button role="tab" aria-selected={sectionTab === "artifacts"} className={`docket-tab${sectionTab === "artifacts" ? " on" : ""}`} onClick={() => setSectionTab("artifacts")}>
-              <span>Artifacts</span>
-              {counts.artifacts > 0 && <span className="docket-tab-badge">{counts.artifacts}</span>}
-            </button>
-          </div>
+          {(() => {
+            const knownIds = ALL_DOCKET_TABS.map((t) => t.id);
+            const orderedIds: DocketTabId[] = [
+              ...prefs.desktop.docket_tabs.filter((t): t is DocketTabId => knownIds.includes(t)),
+              ...knownIds.filter((t) => !prefs.desktop.docket_tabs.includes(t)),
+            ];
+            const hiddenSet = new Set(prefs.desktop.docket_hidden_tabs);
+            const eligible = orderedIds.filter((t) => (d.protocol === "call" ? t !== "intent" : true));
+            const visibleIds = eligible.filter((t) => !hiddenSet.has(t));
+            const shownIds: DocketTabId[] = visibleIds.length > 0 ? visibleIds : ["activity"];
+            const activeTab: DocketTabKey = shownIds.includes(sectionTab) ? sectionTab : shownIds[0];
+
+            const moveTab = (tabId: DocketTabId, delta: -1 | 1) => {
+              const idx = orderedIds.indexOf(tabId);
+              const nextIdx = idx + delta;
+              if (idx < 0 || nextIdx < 0 || nextIdx >= orderedIds.length) return;
+              const next = [...orderedIds];
+              [next[idx], next[nextIdx]] = [next[nextIdx], next[idx]];
+              void saveDesktop({ docket_tabs: next });
+            };
+
+            const toggleHidden = (tabId: DocketTabId) => {
+              const nextHidden = new Set(hiddenSet);
+              if (nextHidden.has(tabId)) {
+                nextHidden.delete(tabId);
+              } else {
+                const remaining = orderedIds.filter((t) => !nextHidden.has(t) && t !== tabId);
+                if (remaining.length === 0) return;
+                nextHidden.add(tabId);
+              }
+              void saveDesktop({ docket_hidden_tabs: [...nextHidden] });
+            };
+
+            const renderTabButton = (tabId: DocketTabId) => {
+              const label = ALL_DOCKET_TABS.find((t) => t.id === tabId)?.label ?? tabId;
+              return (
+                <button
+                  key={tabId}
+                  role="tab"
+                  aria-selected={activeTab === tabId}
+                  className={`docket-tab${activeTab === tabId ? " on" : ""}`}
+                  onClick={() => setSectionTab(tabId)}
+                >
+                  <span>{label}</span>
+                  {tabId === "activity" && counts.activity > 0 && <span className="docket-tab-badge">{counts.activity}</span>}
+                  {tabId === "intent" && counts.intent && <span className="docket-tab-dot" aria-label="Has intent" />}
+                  {tabId === "calls" && counts.calls > 0 && <span className="docket-tab-badge">{counts.calls}</span>}
+                  {tabId === "decisions" && counts.decisions > 0 && <span className="docket-tab-badge">{counts.decisions}</span>}
+                  {tabId === "verify" && counts.verifyStatus !== "none" && <span className={`docket-tab-dot st-${counts.verifyStatus}`} aria-label={counts.verifyStatus} />}
+                  {tabId === "verify" && counts.verify > 0 && <span className="docket-tab-badge">{counts.verify}</span>}
+                  {tabId === "artifacts" && counts.artifacts > 0 && <span className="docket-tab-badge">{counts.artifacts}</span>}
+                </button>
+              );
+            };
+
+            return (
+              <div className="docket-tabs-bar" ref={tabsMenuRef}>
+                <div className="docket-tabs" role="tablist" aria-label="Docket sections">
+                  {shownIds.map(renderTabButton)}
+                </div>
+                {!phone && (
+                  <div className="docket-tabs-custom">
+                    <button
+                      type="button"
+                      className={`btn btn-small btn-ghost docket-tabs-custom-btn${tabsMenuOpen ? " on" : ""}`}
+                      aria-haspopup="dialog"
+                      aria-expanded={tabsMenuOpen}
+                      title="Customize docket tabs"
+                      onClick={() => setTabsMenuOpen((o) => !o)}
+                    >
+                      <IconDisplay size={13} />
+                    </button>
+                    {tabsMenuOpen && (
+                      <div className="docket-tabs-pop" role="dialog" aria-label="Customize docket tabs">
+                        <div className="docket-tabs-pop-head">
+                          <span>Docket tabs</span>
+                          <button
+                            type="button"
+                            className="link-btn"
+                            onClick={() =>
+                              void saveDesktop({
+                                docket_tabs: [...DEFAULT_DESKTOP_PREFS.docket_tabs],
+                                docket_hidden_tabs: [],
+                              })
+                            }
+                          >
+                            Reset
+                          </button>
+                        </div>
+                        <div className="docket-tabs-pop-list">
+                          {orderedIds.map((tabId, idx) => {
+                            const label = ALL_DOCKET_TABS.find((t) => t.id === tabId)?.label ?? tabId;
+                            const isVisible = !hiddenSet.has(tabId);
+                            const isLastVisible = isVisible && orderedIds.filter((t) => !hiddenSet.has(t)).length <= 1;
+                            return (
+                              <div key={tabId} className="docket-tabs-pop-row">
+                                <label className="docket-tabs-pop-check">
+                                  <input
+                                    type="checkbox"
+                                    checked={isVisible}
+                                    disabled={isLastVisible}
+                                    onChange={() => toggleHidden(tabId)}
+                                  />
+                                  <span>{label}</span>
+                                </label>
+                                <span className="docket-tabs-pop-move">
+                                  <button type="button" className="icon-btn" aria-label={`Move ${label} up`} disabled={idx === 0} onClick={() => moveTab(tabId, -1)}>
+                                    <IconUp size={12} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="icon-btn"
+                                    aria-label={`Move ${label} down`}
+                                    disabled={idx === orderedIds.length - 1}
+                                    onClick={() => moveTab(tabId, 1)}
+                                  >
+                                    <IconDown size={12} />
+                                  </button>
+                                </span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
 
           <div className="docket-tab-panel" role="tabpanel">
             {sectionTab === "activity" && (

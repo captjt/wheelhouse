@@ -33,8 +33,9 @@ struct DocketTabInfo: Equatable, Identifiable {
     var id: DocketSectionTab { tab }
 }
 
-/// Builds the ordered tab strip metadata for a docket page (Activity first).
-func docketTabs(for page: DocketPage) -> [DocketTabInfo] {
+/// Builds the ordered tab strip metadata for a docket page (Activity first by default),
+/// optionally ordered and filtered by `ui.desktop.docket_tabs` and `ui.desktop.docket_hidden_tabs`.
+func docketTabs(for page: DocketPage, order: [String] = DesktopUiPrefs.defaultDocketTabs, hidden: [String] = []) -> [DocketTabInfo] {
     let d = page.docket
     let callsCount = page.calls?.count ?? 0
     let decisionsCount = page.decisions.count
@@ -47,17 +48,33 @@ func docketTabs(for page: DocketPage) -> [DocketTabInfo] {
         return nil
     }()
 
-    var out: [DocketTabInfo] = [
-        DocketTabInfo(tab: .activity, label: DocketSectionTab.activity.label, count: page.entries.count, dot: false, badge: nil),
+    var byTab: [DocketSectionTab: DocketTabInfo] = [
+        .activity: DocketTabInfo(tab: .activity, label: DocketSectionTab.activity.label, count: page.entries.count, dot: false, badge: nil),
+        .calls: DocketTabInfo(tab: .calls, label: DocketSectionTab.calls.label, count: callsCount, dot: false, badge: callsCount > 0 ? "\(callsCount)" : nil),
+        .decisions: DocketTabInfo(tab: .decisions, label: DocketSectionTab.decisions.label, count: decisionsCount, dot: false, badge: decisionsCount > 0 ? "\(decisionsCount)" : nil),
+        .verify: DocketTabInfo(tab: .verify, label: DocketSectionTab.verify.label, count: ev.checks.count, dot: !ev.isEmpty && verifyBadge == nil, badge: verifyBadge),
+        .artifacts: DocketTabInfo(tab: .artifacts, label: DocketSectionTab.artifacts.label, count: artifactsCount, dot: false, badge: artifactsCount > 0 ? "\(artifactsCount)" : nil),
     ]
     if !d.isCall {
-        out.append(DocketTabInfo(tab: .intent, label: DocketSectionTab.intent.label, count: d.intentVersions, dot: d.hasIntent, badge: nil))
+        byTab[.intent] = DocketTabInfo(tab: .intent, label: DocketSectionTab.intent.label, count: d.intentVersions, dot: d.hasIntent, badge: nil)
     }
-    out.append(DocketTabInfo(tab: .calls, label: DocketSectionTab.calls.label, count: callsCount, dot: false, badge: callsCount > 0 ? "\(callsCount)" : nil))
-    out.append(DocketTabInfo(tab: .decisions, label: DocketSectionTab.decisions.label, count: decisionsCount, dot: false, badge: decisionsCount > 0 ? "\(decisionsCount)" : nil))
-    out.append(DocketTabInfo(tab: .verify, label: DocketSectionTab.verify.label, count: ev.checks.count, dot: !ev.isEmpty && verifyBadge == nil, badge: verifyBadge))
-    out.append(DocketTabInfo(tab: .artifacts, label: DocketSectionTab.artifacts.label, count: artifactsCount, dot: false, badge: artifactsCount > 0 ? "\(artifactsCount)" : nil))
-    return out
+
+    let hiddenSet = Set(hidden)
+    var orderedTabs: [DocketSectionTab] = []
+    for raw in order {
+        if let t = DocketSectionTab(rawValue: raw), !orderedTabs.contains(t) {
+            orderedTabs.append(t)
+        }
+    }
+    for t in DocketSectionTab.allCases where !orderedTabs.contains(t) {
+        orderedTabs.append(t)
+    }
+    let visible = orderedTabs.compactMap { t -> DocketTabInfo? in
+        guard !hiddenSet.contains(t.rawValue) else { return nil }
+        return byTab[t]
+    }
+    if !visible.isEmpty { return visible }
+    return byTab[.activity].map { [$0] } ?? []
 }
 
 /// Who the Docket composer sends plain text to.
@@ -196,7 +213,13 @@ struct DocketView: View {
                     }
                 }
                 .toolbar { if !embedded { toolbar(d) } }
-                .inspector(isPresented: embedded ? .constant(false) : $nav.inspector) {
+                .inspector(isPresented: embedded ? .constant(false) : Binding<Bool>(
+                    get: { UiPrefs.shared.desktop.inspectorOpen },
+                    set: { next in
+                        nav.inspector = next
+                        Task { await UiPrefs.shared.saveDesktop(["inspector_open": next]) }
+                    }
+                )) {
                     Properties(page: page)
                         .inspectorColumnWidth(min: 240, ideal: 270, max: 360)
                 }
@@ -304,8 +327,13 @@ struct DocketView: View {
                     .disabled(reason != nil)
                     .help(reason ?? "Peek at the agent's pane here")
             }
-            Button { nav.inspector.toggle() } label: { Label("Inspector", systemImage: "sidebar.trailing") }
-                .help(nav.inspector ? "Hide inspector (I)" : "Show inspector (I)")
+            let inspectorOpen = UiPrefs.shared.desktop.inspectorOpen
+            Button {
+                let next = !inspectorOpen
+                nav.inspector = next
+                Task { await UiPrefs.shared.saveDesktop(["inspector_open": next]) }
+            } label: { Label("Inspector", systemImage: "sidebar.trailing") }
+                .help(inspectorOpen ? "Hide inspector (I)" : "Show inspector (I)")
         }
     }
 }
@@ -444,7 +472,9 @@ struct DocketBody: View {
 
     var body: some View {
         let d = page.docket
-        let tabs = docketTabs(for: page)
+        let prefs = UiPrefs.shared
+        let tabs = docketTabs(for: page, order: prefs.desktop.docketTabs, hidden: prefs.desktop.docketHiddenTabs)
+        let activeTab = tabs.contains(where: { $0.tab == sectionTab }) ? sectionTab : (tabs.first?.tab ?? .activity)
         let activeMessages = store.messages.filter { $0.docket == d.id }
         VStack(alignment: .leading, spacing: 20) {
             VStack(alignment: .leading, spacing: 8) {
@@ -501,10 +531,13 @@ struct DocketBody: View {
             SubagentsSection(d: d)
             if !d.isCall { AgentsSection(d: d) }
 
-            // Segmented tab strip for secondary sections, defaulting to Activity.
-            DocketTabStrip(tabs: tabs, selected: $sectionTab)
+            // Segmented tab strip for secondary sections, synced to ui.desktop.docket_tabs.
+            DocketTabStrip(tabs: tabs, selected: Binding<DocketSectionTab>(
+                get: { activeTab },
+                set: { sectionTab = $0 }
+            ))
 
-            switch sectionTab {
+            switch activeTab {
             case .activity:
                 VStack(alignment: .leading, spacing: 14) {
                     Composer(d: d)
@@ -612,45 +645,138 @@ struct DocketBody: View {
 private struct DocketTabStrip: View {
     let tabs: [DocketTabInfo]
     @Binding var selected: DocketSectionTab
+    @State private var customizing = false
 
     var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 4) {
-                ForEach(tabs) { info in
-                    let active = selected == info.tab
-                    Button {
-                        selected = info.tab
-                    } label: {
-                        HStack(spacing: 5) {
-                            Text(info.label)
-                                .font(.system(size: 12, weight: active ? .semibold : .medium))
-                            if let badge = info.badge {
-                                Text(badge)
-                                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                                    .foregroundStyle(badge == "Fail" ? K.error : badge == "Needs" ? K.blocked : active ? K.accent : K.muted)
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 1)
-                                    .background((active ? K.accentSoft : K.recessed), in: Capsule())
-                            } else if info.dot {
-                                Circle()
-                                    .fill(active ? K.accent : K.working)
-                                    .frame(width: 5, height: 5)
+        HStack(spacing: 8) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 4) {
+                    ForEach(tabs) { info in
+                        let active = selected == info.tab
+                        Button {
+                            selected = info.tab
+                        } label: {
+                            HStack(spacing: 5) {
+                                Text(info.label)
+                                    .font(.system(size: 12, weight: active ? .semibold : .medium))
+                                if let badge = info.badge {
+                                    Text(badge)
+                                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                        .foregroundStyle(badge == "Fail" ? K.error : badge == "Needs" ? K.blocked : active ? K.accent : K.muted)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background((active ? K.accentSoft : K.recessed), in: Capsule())
+                                } else if info.dot {
+                                    Circle()
+                                        .fill(active ? K.accent : K.working)
+                                        .frame(width: 5, height: 5)
+                                }
                             }
+                            .foregroundStyle(active ? K.text : K.muted)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(active ? K.elev : .clear, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(active ? K.line2 : .clear))
+                            .contentShape(Rectangle())
                         }
-                        .foregroundStyle(active ? K.text : K.muted)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(active ? K.elev : .clear, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(active ? K.line2 : .clear))
-                        .contentShape(Rectangle())
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
+                }
+                .padding(3)
+                .background(K.recessed, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(K.line))
+            }
+            Button {
+                customizing.toggle()
+            } label: {
+                Image(systemName: "slider.horizontal.3")
+                    .font(.system(size: 12))
+                    .foregroundStyle(customizing ? K.text : K.muted)
+                    .frame(width: 26, height: 26)
+                    .background(customizing ? K.sel : .clear, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .help("Customize docket tabs")
+            .popover(isPresented: $customizing, arrowEdge: .bottom) {
+                CustomizeDocketTabsPopover()
+            }
+        }
+    }
+}
+
+private struct CustomizeDocketTabsPopover: View {
+    var body: some View {
+        let prefs = UiPrefs.shared
+        let allRaw = DocketSectionTab.allCases.map(\.rawValue)
+        let ordered: [DocketSectionTab] = {
+            var out = prefs.desktop.docketTabs.compactMap(DocketSectionTab.init(rawValue:))
+            for t in DocketSectionTab.allCases where !out.contains(t) { out.append(t) }
+            return out
+        }()
+        let hidden = Set(prefs.desktop.docketHiddenTabs)
+        let visibleCount = ordered.filter { !hidden.contains($0.rawValue) }.count
+
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Docket tabs").font(.system(size: 12.5, weight: .semibold)).foregroundStyle(K.text)
+                Spacer()
+                Button("Reset") {
+                    Task {
+                        await prefs.saveDesktop([
+                            "docket_tabs": allRaw,
+                            "docket_hidden_tabs": [String](),
+                        ])
+                    }
+                }
+                .buttonStyle(.link)
+                .font(.system(size: 11.5))
+            }
+            Divider()
+            ForEach(Array(ordered.enumerated()), id: \.element.id) { idx, tab in
+                let isVisible = !hidden.contains(tab.rawValue)
+                HStack(spacing: 8) {
+                    Toggle(isOn: Binding<Bool>(
+                        get: { isVisible },
+                        set: { show in
+                            var nextHidden = hidden
+                            if show {
+                                nextHidden.remove(tab.rawValue)
+                            } else if visibleCount > 1 {
+                                nextHidden.insert(tab.rawValue)
+                            }
+                            Task { await prefs.saveDesktop(["docket_hidden_tabs": Array(nextHidden).sorted()]) }
+                        }
+                    )) {
+                        Text(tab.label).font(.system(size: 12.5))
+                    }
+                    .toggleStyle(.checkbox)
+                    .disabled(isVisible && visibleCount <= 1)
+                    Spacer()
+                    Button {
+                        guard idx > 0 else { return }
+                        var next = ordered.map(\.rawValue)
+                        next.swapAt(idx, idx - 1)
+                        Task { await prefs.saveDesktop(["docket_tabs": next]) }
+                    } label: {
+                        Image(systemName: "chevron.up").font(.system(size: 10.5))
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(idx == 0)
+                    Button {
+                        guard idx < ordered.count - 1 else { return }
+                        var next = ordered.map(\.rawValue)
+                        next.swapAt(idx, idx + 1)
+                        Task { await prefs.saveDesktop(["docket_tabs": next]) }
+                    } label: {
+                        Image(systemName: "chevron.down").font(.system(size: 10.5))
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(idx == ordered.count - 1)
                 }
             }
-            .padding(3)
-            .background(K.recessed, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(K.line))
         }
+        .padding(12)
+        .frame(width: 230)
     }
 }
 

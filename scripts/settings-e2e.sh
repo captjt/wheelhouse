@@ -392,7 +392,53 @@ c_sec=$(curl -sS -o "$t/sec409.json" -w '%{http_code}' -H 'x-wheelhouse: 1' -H '
 [ "$c_sec" = 409 ] || fail "test hub secret write wasn't refused with 409: $c_sec $(cat "$t/sec409.json")"
 ok "Phase 3 round trips passed (EffortRule, repo add/remove, Lua editor CAS, migrate, env locks, test-hub setup 409)"
 
-# --- 10. Hub lock-hold budget -------------------------------------------------
+# --- 10. Phase 5: UI preferences & saved views live sync ----------------------
+step "Phase 5: ui.* preferences, saved views, live SSE sync, and profile reset"
+views0=$(api "$base/api/views")
+jq -e '.desktop.density == "default" and (.phone.tabs == ["inbox","active","reviews","builds"]) and ((.views | map(.id)) == ["waiting-on-me","building","reviewing","stalled","by-repo"])' <<<"$views0" >/dev/null || fail "GET /api/views defaults mismatch: $views0"
+
+sleep 0.25
+prev=$(ev_count)
+api -X POST "$base/api/settings" -d '{
+  "ui": {
+    "desktop": { "density": "compact", "inspector_open": false, "docket_tabs": ["intent", "activity", "calls", "decisions", "verify", "artifacts"] },
+    "phone": { "tabs": ["inbox", "agents", "reviews"], "density": "comfortable" },
+    "views": [
+      {
+        "id": "my-api",
+        "name": "API work",
+        "builtin": false,
+        "filters": { "repo": "acme/api", "status": ["todo", "in_progress"], "needs_me": false, "stalled": false },
+        "group_by": "repo",
+        "order_by": "priority",
+        "layout": "list"
+      }
+    ]
+  }
+}' >/dev/null
+wait_event "$prev" '(.changed | index("ui.desktop.density")) and (.changed | index("ui.phone.tabs")) and (.changed | index("ui.views"))' 1500 >/dev/null || fail "ui.* save didn't send settings SSE event within 1.5s"
+
+views1=$(api "$base/api/views")
+jq -e '.desktop.density == "compact" and .desktop.inspector_open == false and .desktop.docket_tabs[0] == "intent" and (.phone.tabs == ["inbox","agents","reviews"]) and .phone.density == "comfortable" and ((.views | length) == 6) and (.views[5].id == "my-api" and .views[5].builtin == false and .views[5].filters.repo == "acme/api")' <<<"$views1" >/dev/null || fail "GET /api/views didn't reflect Phase 5 save: $views1"
+
+# Guard rails: <2 phone tabs refused (400), whole-section {"ui":null} refused (400).
+c_tabs=$(curl -sS -o "$t/tabs400.json" -w '%{http_code}' -H 'x-wheelhouse: 1' -H 'content-type: application/json' \
+  -X POST "$base/api/settings" -d '{"ui":{"phone":{"tabs":["inbox"]}}}')
+[ "$c_tabs" = 400 ] || fail "1-tab ui.phone.tabs wasn't refused with 400: $c_tabs $(cat "$t/tabs400.json")"
+c_uinull=$(curl -sS -o "$t/uinull400.json" -w '%{http_code}' -H 'x-wheelhouse: 1' -H 'content-type: application/json' \
+  -X POST "$base/api/settings" -d '{"ui":null}')
+[ "$c_uinull" = 400 ] || fail "whole-section ui:null wasn't refused with 400: $c_uinull $(cat "$t/uinull400.json")"
+
+# Resetting desktop and phone profiles restores defaults and emits SSE.
+sleep 0.25
+prev=$(ev_count)
+api -X POST "$base/api/settings" -d '{"ui":{"desktop":null,"phone":null}}' >/dev/null
+wait_event "$prev" '(.changed | index("ui.desktop.density")) and (.changed | index("ui.phone.tabs"))' 1500 >/dev/null || fail "ui profile reset didn't send settings SSE event within 1.5s"
+views2=$(api "$base/api/views")
+jq -e '.desktop.density == "default" and .desktop.inspector_open == true and (.phone.tabs == ["inbox","active","reviews","builds"]) and ((.views | length) == 6)' <<<"$views2" >/dev/null || fail "GET /api/views didn't restore profile defaults: $views2"
+ok "Phase 5 ui.* preferences, saved views, SSE live sync (<1.5s), and profile reset passed"
+
+# --- 11. Hub lock-hold budget -------------------------------------------------
 step "hub lock-hold budget"
 if grep -q "held the hub's lock" "$t/hub.log"; then
   fail "hub lock hold >= 250 ms detected: $(grep "held the hub's lock" "$t/hub.log")"
