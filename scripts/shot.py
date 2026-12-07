@@ -244,8 +244,12 @@ def take_one(browser, item: dict, now_ms: int | None) -> None:
         page.goto(url, wait_until="load", timeout=30_000)
         try:
             page.add_style_tag(content=DETERMINISTIC_CSS)
-        except Exception:
-            pass
+        except Exception as exc:
+            msg = str(exc)
+            if not item.get("require_css") and ("Content Security Policy" in msg or "style-src" in msg):
+                print(f"note: skipped deterministic CSS on {url} (blocked by page CSP)", file=sys.stderr)
+            else:
+                raise
         if init_wait > 0:
             page.wait_for_timeout(init_wait)
         if script:
@@ -432,6 +436,8 @@ def world_manifest(base: str, out_dir: Path, only: str | None = None) -> list[di
             items.append({"url": f"{base}/#/d/{l_id}", "out": str(out_dir / f"phone-images-{look}.png"), "scheme": look, "size": "phone", "script": phone_images_js})
 
     if only == "images":
+        for it in items:
+            it["require_css"] = True
         return items
 
     for look in ("light", "dark"):
@@ -466,6 +472,8 @@ def world_manifest(base: str, out_dir: Path, only: str | None = None) -> list[di
             {"url": f"{base}/#/view/active", "out": str(out_dir / f"phone-active-{look}.png"), "scheme": look, "size": "phone"},
             {"url": f"{base}/#/d/{w_id}", "out": str(out_dir / f"phone-artifact-{look}.png"), "scheme": look, "size": "phone", "script": phone_artifact_js},
         ])
+    for it in items:
+        it["require_css"] = True
     return items
 
 
