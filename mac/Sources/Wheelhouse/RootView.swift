@@ -24,6 +24,7 @@ struct RootView: View {
                     case .reviews: ReviewsScreen()
                     case .builds: BuildsScreen()
                     case .agents: AgentsScreen()
+                    case .traffic: TrafficScreen()
                     case .recap: RecapScreen()
                     case .memory: MemoryScreen()
                     case .team: TeamScreen()
@@ -115,7 +116,7 @@ struct RootView: View {
             nav.go(.team)
         } else if parts.first == "saved", let id = parts.dropFirst().first {
             nav.go(.saved(id))
-        } else if let s = Place.order.first(where: { "\($0.0)" == parts.first })?.0 {
+        } else if let s = (Place.order + Place.goOnly).first(where: { "\($0.0)" == parts.first })?.0 {
             nav.go(s)
         }
     }

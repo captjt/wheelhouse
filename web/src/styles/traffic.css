@@ -1,0 +1,457 @@
+/* ---- Traffic (Traffic.tsx, traffic-graph.ts) ---- */
+.tr-windows {
+  margin-left: 8px;
+}
+.tr-toggle {
+  color: var(--muted);
+}
+.tr-toggle.on {
+  color: var(--text);
+  background: var(--sel);
+}
+.tr-stats {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 22px;
+  padding: 10px 20px;
+  border-bottom: 1px solid var(--line);
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.tr-stats b {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+  margin-right: 4px;
+}
+.tr-stats .tr-warn b {
+  color: var(--blocked);
+}
+.tr-error {
+  color: var(--error);
+}
+.tr-body {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 380px;
+}
+.tr-graph {
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) auto;
+  min-height: 0;
+  border-right: 1px solid var(--line);
+  background: var(--main);
+}
+.tr-canvas {
+  position: relative;
+  min-height: 0;
+  overflow: hidden;
+}
+.tr-banner {
+  position: absolute;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 1;
+  padding: 4px 12px;
+  border-radius: 99px;
+  background: var(--text);
+  color: var(--main);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.tr-key {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  padding: 8px 14px 10px;
+  border-top: 1px solid var(--line);
+  font-size: 12px;
+  color: var(--muted);
+}
+.tr-key span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.tr-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  display: inline-block;
+}
+.tr-dot.agent {
+  background: var(--brand);
+}
+.tr-dot.you {
+  background: var(--you);
+}
+.tr-dot.hub {
+  background: var(--faint);
+}
+
+/* The graph */
+.tg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  /* A swipe over the graph scrolls the page (on a phone the messages are below it); on a node it drags. */
+  touch-action: pan-y;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.tg-node {
+  cursor: grab;
+  touch-action: none;
+  outline: none;
+  transition: opacity 0.2s;
+}
+.tg-node:focus-visible .tg-body {
+  stroke: var(--focus);
+  stroke-width: 2;
+}
+.tg-node.dim {
+  opacity: 0.3;
+}
+.tg-body {
+  fill: var(--faint);
+}
+.tg-body.claude-code {
+  fill: #d97757;
+}
+.tg-body.codex {
+  fill: #3b3d44;
+}
+.tg-body.agy,
+.tg-body.antigravity {
+  fill: #4f6ef7;
+}
+.tg-body.pi {
+  fill: #0f8f84;
+}
+.tg-body.you {
+  fill: var(--you);
+}
+.tg-body.hub {
+  fill: var(--brand);
+}
+.tg-body.gone {
+  opacity: 0.5;
+}
+.tg-letter {
+  fill: #fff;
+  font-size: 13px;
+  font-weight: 700;
+  pointer-events: none;
+}
+.tg-name,
+.tg-sub {
+  paint-order: stroke;
+  stroke: var(--main);
+  stroke-width: 4px;
+  stroke-linejoin: round;
+  pointer-events: none;
+}
+.tg-name {
+  fill: var(--text);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.tg-sub {
+  fill: var(--muted);
+  font-size: 12px;
+}
+.tg-state {
+  fill: none;
+  stroke: none;
+  stroke-width: 2.5;
+}
+.tg-state.working {
+  stroke: var(--working);
+  stroke-dasharray: 20 5;
+}
+.tg-state.blocked {
+  stroke: var(--blocked);
+}
+.tg-state.error {
+  stroke: var(--error);
+}
+.tg-state.idle,
+.tg-state.done,
+.tg-state.starting {
+  stroke: var(--line-2);
+}
+.tg-state.gone {
+  stroke: var(--line-2);
+  stroke-dasharray: 3 5;
+}
+.tg-state.spin {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: tg-spin 3s linear infinite;
+}
+@keyframes tg-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.tg-badge rect {
+  fill: var(--brand);
+}
+.tg-badge text {
+  fill: #fff;
+  font-size: 11px;
+  font-weight: 700;
+}
+.tg-edge {
+  stroke: var(--line-2);
+  stroke-linecap: round;
+  opacity: 0.6;
+}
+.tg-edge.fresh {
+  stroke: var(--faint);
+  opacity: 0.9;
+}
+.tg-edge.hot {
+  stroke: var(--accent);
+  opacity: 1;
+}
+.tg-edge.dim {
+  opacity: 0.2;
+}
+.tg-dot {
+  stroke: var(--main);
+  stroke-width: 2;
+}
+.tg-dot.agent {
+  fill: var(--brand);
+}
+.tg-dot.you {
+  fill: var(--you);
+}
+.tg-dot.hub {
+  fill: var(--faint);
+}
+.tg-dot.fail {
+  fill: var(--error);
+}
+.tg-dot.dim {
+  opacity: 0.2;
+}
+.tg-ring-out {
+  fill: none;
+  stroke: var(--working);
+  stroke-width: 3;
+}
+.tg-ring-out.fail {
+  stroke: var(--error);
+}
+
+/* On a phone, the header's controls sit under the large title. */
+.tr-phone-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+}
+.tr-phone-controls .tr-windows {
+  margin-left: 0;
+}
+.tr-phone-controls .spacer {
+  display: none;
+}
+
+/* The feed */
+.tr-feed {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  min-height: 0;
+  background: var(--frame);
+}
+.tr-feed-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 40px;
+  padding: 0 10px 0 16px;
+  border-bottom: 1px solid var(--line);
+  font-weight: 600;
+  font-size: 13px;
+}
+.tr-rows {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+}
+.tr-empty {
+  padding: 24px 16px;
+  color: var(--muted);
+}
+.tr-row {
+  border-bottom: 1px solid var(--line);
+  animation: tr-in 0.6s ease-out;
+}
+.tr-row.open {
+  background: var(--main);
+}
+@keyframes tr-in {
+  from {
+    background: color-mix(in oklch, var(--brand) 16%, transparent);
+  }
+}
+.tr-row-main {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  width: 100%;
+  padding: 9px 16px 4px;
+  text-align: left;
+  color: inherit;
+  cursor: pointer;
+}
+.tr-row-main:hover {
+  background: var(--hover);
+}
+.tr-row-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.tr-time,
+.tr-num,
+.tr-timing {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.tr-timing {
+  margin-left: auto;
+}
+.tr-pill {
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 18px;
+  padding: 0 7px;
+  border-radius: 5px;
+  white-space: nowrap;
+  background: var(--accent-soft);
+  color: var(--text);
+}
+.tr-pill.ok {
+  background: var(--success-tint);
+}
+.tr-pill.warn {
+  background: var(--warning-tint);
+}
+.tr-pill.err {
+  background: var(--danger-tint);
+}
+.tr-pill.dim {
+  background: var(--sel);
+  color: var(--muted);
+}
+.tr-who {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+.tr-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.tr-arrow {
+  color: var(--muted);
+  font-weight: 400;
+}
+.tr-said {
+  color: var(--text-2);
+  font-size: 13px;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.tr-why {
+  color: var(--error);
+  font-size: 12.5px;
+}
+.tr-docket {
+  display: block;
+  padding: 0 16px 8px;
+  font-size: 12px;
+  color: var(--muted);
+  text-decoration: none;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tr-docket:hover {
+  color: var(--link);
+}
+.tr-body-text {
+  margin: 0 16px 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--elev);
+  max-height: 440px;
+  overflow: auto;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.tr-loading {
+  color: var(--muted);
+}
+
+@media (max-width: 760px) {
+  .tr-view {
+    height: auto;
+  }
+  .tr-view .view-head {
+    display: none;
+  }
+  .tr-stats {
+    padding: 8px 16px;
+    gap: 2px 16px;
+  }
+  .tr-body {
+    display: block;
+  }
+  .tr-graph {
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+  }
+  .tr-key span:nth-child(n + 4) {
+    display: none;
+  }
+  .tr-rows {
+    overflow: visible;
+  }
+}
+@media (min-width: 761px) and (max-width: 1000px) {
+  .tr-body {
+    grid-template-columns: minmax(0, 1fr) 320px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .tg-state.spin,
+  .tr-row {
+    animation: none;
+  }
+}

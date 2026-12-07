@@ -81,6 +81,8 @@ pub fn router(shared: Shared) -> Router {
         .route("/api/messages/{n}", get(messages_read))
         .route("/api/messages/{n}/reply", post(messages_reply))
         .route("/api/messages/{n}/done", post(messages_done))
+        .route("/api/traffic", get(traffic))
+        .route("/api/traffic/{kind}/{n}", get(traffic_one))
         .route("/api/panes/name", post(pane_name))
         .route("/api/whoami", get(whoami))
         .route("/api/join", post(join_docket))
@@ -1560,6 +1562,34 @@ async fn messages_read(State(shared): State<Shared>, Path(n): Path<i64>, axum::e
         v["images"] = json!(b);
     }
     Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+struct TrafficQ {
+    #[serde(default)]
+    window: Option<u64>,
+    #[serde(default)]
+    after: Option<String>,
+}
+
+/// The Traffic view's read: messages and queued prompts in a window, or
+/// what changed since a cursor. Read-only (src/traffic.rs).
+async fn traffic(State(shared): State<Shared>, axum::extract::Query(q): axum::extract::Query<TrafficQ>) -> ApiResult {
+    let after = q.after.as_deref().map(crate::traffic::cursor).transpose().map_err(bad)?;
+    let core = shared.lock();
+    crate::traffic::traffic(&core, crate::traffic::window(q.window), after.as_deref()).map(Json).map_err(internal)
+}
+
+/// One message's or queued prompt's whole text, marking nothing read.
+async fn traffic_one(State(shared): State<Shared>, Path((kind, n)): Path<(String, i64)>) -> ApiResult {
+    if kind != "messages" && kind != "prompts" {
+        return Err(fail(StatusCode::NOT_FOUND, format!("there's no {kind} in traffic")));
+    }
+    let core = shared.lock();
+    match crate::traffic::one(&core, &kind, n).map_err(internal)? {
+        Some(v) => Ok(Json(v)),
+        None => Err(fail(StatusCode::NOT_FOUND, format!("no {} #{n}", if kind == "messages" { "message" } else { "queued prompt" }))),
+    }
 }
 
 async fn messages_done(State(shared): State<Shared>, Path(n): Path<i64>) -> ApiResult {

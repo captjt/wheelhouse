@@ -19,9 +19,9 @@ pub const LIST_LAYOUTS: &[&str] = &["list", "board"];
 pub const GROUP_BYS: &[&str] = &["attention", "status", "session", "repo", "none"];
 pub const ORDER_BYS: &[&str] = &["updated", "created", "priority", "title"];
 pub const ROW_FIELDS: &[&str] = &["id", "status", "session", "agent", "turns", "age", "repo", "path", "note"];
-pub const SIDEBAR_VIEWS: &[&str] = &["inbox", "reviews", "builds", "active", "all", "done", "agents", "team", "memory", "recap"];
+pub const SIDEBAR_VIEWS: &[&str] = &["inbox", "reviews", "builds", "active", "all", "done", "agents", "traffic", "team", "memory", "recap"];
 pub const DOCKET_TABS: &[&str] = &["activity", "intent", "calls", "decisions", "verify", "artifacts"];
-pub const PHONE_TABS: &[&str] = &["inbox", "active", "reviews", "builds", "agents", "memory", "recap"];
+pub const PHONE_TABS: &[&str] = &["inbox", "active", "reviews", "builds", "agents", "traffic", "memory", "recap"];
 
 pub const FILTER_RUNTIMES: &[&str] = &["herdr", "rex"];
 pub const FILTER_PROTOCOLS: &[&str] = &["agent", "build", "review", "call", "none"];

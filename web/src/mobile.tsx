@@ -4,6 +4,7 @@ import {
   IconAgents,
   IconBuild,
   IconChart,
+  IconTraffic,
   IconCheck,
   IconDisplay,
   IconDone,
@@ -84,6 +85,8 @@ function phoneTabIcon(id: PhoneTabId, size: number): ReactNode {
       return <IconBuild size={size} />;
     case "agents":
       return <IconAgents size={size} />;
+    case "traffic":
+      return <IconTraffic size={size} />;
     case "memory":
       return <IconMemory size={size} />;
     case "recap":
@@ -157,6 +160,8 @@ export function TabBar({ here, items, onMore }: { here: string; items: Tab[]; on
           return { path: "/builds", label: "Builds", icon: <IconBuild size={22} />, count: buildsCount, alert: buildsAlert };
         case "agents":
           return { path: "/agents", label: "Agents", icon: <IconAgents size={22} />, count: agentsCount };
+        case "traffic":
+          return { path: "/traffic", label: "Traffic", icon: <IconTraffic size={22} /> };
         case "memory":
           return { path: "/memory", label: "Memory", icon: <IconMemory size={22} /> };
         case "recap":
@@ -535,6 +540,9 @@ export function MoreSheet({
             icon: <IconTeam size={18} />,
             count: hub.state?.team?.dockets?.length,
           });
+          break;
+        case "traffic":
+          out.push({ path: v.path, label: v.label, icon: <IconTraffic size={18} /> });
           break;
         case "memory":
           out.push({ path: v.path, label: v.label, icon: <IconMemory size={18} /> });

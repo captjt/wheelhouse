@@ -4,7 +4,7 @@ import SwiftUI
 
 /// The sidebar's places.
 enum Place: Hashable {
-    case inbox, reviews, builds, active, all, done, agents, team, memory, recap
+    case inbox, reviews, builds, active, all, done, agents, traffic, team, memory, recap
     case session(String)
     case saved(String)
 
@@ -18,6 +18,7 @@ enum Place: Hashable {
         case .all: "All dockets"
         case .done: "Done"
         case .agents: "Agents"
+        case .traffic: "Traffic"
         case .team: "Team"
         case .memory: "Memory"
         case .recap: "Recap"
@@ -35,6 +36,7 @@ enum Place: Hashable {
         case .all: "square.stack"
         case .done: "checkmark.circle"
         case .agents: "terminal"
+        case .traffic: "arrow.left.arrow.right"
         case .team: "person.2"
         case .memory: "book.closed"
         case .recap: "chart.bar.xaxis"
@@ -62,6 +64,7 @@ enum Place: Hashable {
         case .all: "all"
         case .done: "done"
         case .agents: "agents"
+        case .traffic: "traffic"
         case .team: "team"
         case .memory: "memory"
         case .recap: "recap"
@@ -78,6 +81,7 @@ enum Place: Hashable {
         case "all": .all
         case "done": .done
         case "agents": .agents
+        case "traffic": .traffic
         case "team": .team
         case "memory": .memory
         case "recap": .recap
@@ -89,10 +93,15 @@ enum Place: Hashable {
     /// Unified sidebar order: Memory before Recap (Team sits between Agents and Memory when in a workspace).
     static let order: [(Place, String)] = [(.inbox, "i"), (.reviews, "r"), (.builds, "b"), (.active, "a"), (.all, "d"), (.done, "x"), (.agents, "n"), (.memory, "m"), (.recap, "p")]
 
+    /// Places reached by G then a key, with no ⌘ number: `order` numbers ⌘1–⌘9 by
+    /// position, and a tenth would ask for "⌘10". In the sidebar they sit where
+    /// `DesktopUiPrefs.defaultSidebarOrder` puts them (Traffic after Agents).
+    static let goOnly: [(Place, String)] = [(.traffic, "f")]
+
     /// Resolve a `G` then `<key>` shortcut to a place (including `.team` when in a workspace).
     static func forGoKey(_ key: String, hasTeam: Bool = false) -> Place? {
         if key == "t" { return hasTeam ? .team : nil }
-        return order.first(where: { $0.1 == key })?.0
+        return (order + goOnly).first(where: { $0.1 == key })?.0
     }
 
     /// Which dockets a list shows.
@@ -338,6 +347,7 @@ enum Keymap {
         "d": .all,
         "x": .done,
         "n": .agents,
+        "f": .traffic,
         "t": .team,
         "m": .memory,
         "p": .recap,
@@ -348,7 +358,7 @@ enum Keymap {
         Entry(scope: .global, key: "⌘K / /", binding: "/", action: "Command palette / search", guardNote: nil, undoSeconds: nil),
         Entry(scope: .global, key: "⌘,", binding: ",", action: "Settings", guardNote: nil, undoSeconds: nil),
         Entry(scope: .global, key: "c", binding: "c", action: "New docket", guardNote: nil, undoSeconds: nil),
-        Entry(scope: .global, key: "g then i r b a d x n t m p s", binding: "g", action: "Go to view (Inbox, Reviews, Builds, Active, All, Done, Agents, Team, Memory, Recap, Settings)", guardNote: nil, undoSeconds: nil),
+        Entry(scope: .global, key: "g then i r b a d x n f t m p s", binding: "g", action: "Go to view (Inbox, Reviews, Builds, Active, All, Done, Agents, Traffic, Team, Memory, Recap, Settings)", guardNote: nil, undoSeconds: nil),
         // Inbox
         Entry(scope: .inbox, key: "J / ↓", binding: "j", action: "Next row", guardNote: nil, undoSeconds: nil),
         Entry(scope: .inbox, key: "K / ↑", binding: "k", action: "Previous row", guardNote: nil, undoSeconds: nil),

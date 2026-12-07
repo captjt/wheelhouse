@@ -49,6 +49,10 @@ On top of the record, Wheelhouse runs the work you'd otherwise babysit:
   closest to each prompt, labelled with who wrote them and where they came
   from. See what your agents know, what each was given, and accept, correct
   or retire any of it.
+- **Traffic.** Your agents talking, live: each message crosses a graph
+  from sender to receiver, circles an agent that's mid-turn until there's
+  a gap to type it in, then lands. Every message is listed beside it with
+  its words. It only watches, and never marks anything read.
 - **Recap.** What happened today, this week, or in 30 days, as a standup
   note, and the tokens all of it took, by provider and model, with what
   they cost at each model's API price.
@@ -149,7 +153,7 @@ and words in the system's own controls:
 - **The Mac's own ways.** Kept files open in Quick Look once their bytes
   match the record's hash; drop a file on a docket to keep it there; swipe
   a row on the trackpad; full live **Settings** (⌘,) including Setup & Hub;
-  ⌘1–⌘9 go anywhere (⌘8 Memory, ⌘9 Recap).
+  ⌘1–⌘9 go anywhere (⌘8 Memory, ⌘9 Recap); Traffic is `G` then `F`.
 
 <p align="center">
   <img src="docs/images/mac-menubar-light.png" width="340" alt="The menu bar panel: a prompt to approve, a question with its two answers as buttons, a failed migration, and a finished turn">
@@ -407,7 +411,7 @@ works from any app, and ⌘/ lists them all.
 | --- | --- |
 | `⌘K`, `/` | Search dockets and commands |
 | `C` | New docket |
-| `G` then `I`, `R`, `B`, `A`, `D`, `X`, `N`, `T`, `M`, `P`, `S` | Inbox, Reviews, Builds, Active, All, Done, Agents, Team, Memory, Recap, Settings |
+| `G` then `I`, `R`, `B`, `A`, `D`, `X`, `N`, `F`, `T`, `M`, `P`, `S` | Inbox, Reviews, Builds, Active, All, Done, Agents, Traffic, Team, Memory, Recap, Settings |
 | `J`, `K`, `↩`, `Esc` | Move, open, back |
 | `O`, `R`, `⇧R`, `S`, `D`, `E`, `I` | On a docket: open pane, reply/composer, rename, status, Changes, mark Done (5s Undo), toggle inspector |
 | `A`, `X`, `R`, `P`, `S`, `E`, `1`–`6` | In the Inbox: approve, deny (5s Undo; `D` never denies), reply, post review (5s Undo), snooze 30m, done/file (5s Undo), pick option |

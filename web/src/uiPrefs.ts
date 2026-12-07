@@ -8,7 +8,7 @@ export type ListLayout = "list" | "board";
 export type GroupBy = "attention" | "status" | "session" | "repo" | "none";
 export type OrderBy = "updated" | "created" | "priority" | "title";
 export type RowField = "id" | "status" | "session" | "agent" | "turns" | "age" | "repo" | "path" | "note";
-export type PhoneTabId = "inbox" | "active" | "reviews" | "builds" | "agents" | "memory" | "recap";
+export type PhoneTabId = "inbox" | "active" | "reviews" | "builds" | "agents" | "traffic" | "memory" | "recap";
 export type DocketTabId = "activity" | "intent" | "calls" | "decisions" | "verify" | "artifacts";
 
 export const ALL_ROW_FIELDS: readonly { id: RowField; label: string }[] = [
@@ -29,6 +29,7 @@ export const ALL_PHONE_TABS: readonly { id: PhoneTabId; label: string }[] = [
   { id: "reviews", label: "Reviews" },
   { id: "builds", label: "Builds" },
   { id: "agents", label: "Agents" },
+  { id: "traffic", label: "Traffic" },
   { id: "memory", label: "Memory" },
   { id: "recap", label: "Recap" },
 ];
@@ -121,7 +122,7 @@ export const DEFAULT_DESKTOP_PREFS: DesktopPrefs = {
   group_by: "attention",
   order_by: "updated",
   row_fields: ["id", "status", "session", "agent", "turns", "age", "note"],
-  sidebar_order: ["inbox", "reviews", "builds", "active", "all", "done", "agents", "team", "memory", "recap"],
+  sidebar_order: ["inbox", "reviews", "builds", "active", "all", "done", "agents", "traffic", "team", "memory", "recap"],
   sidebar_hidden: [],
   pinned_views: ["waiting-on-me", "building", "reviewing", "stalled", "by-repo"],
   pinned_sessions: [],

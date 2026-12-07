@@ -57,6 +57,7 @@ mod subagents;
 mod tailnet;
 mod team;
 mod time;
+mod traffic;
 mod usage;
 mod views;
 mod watch;

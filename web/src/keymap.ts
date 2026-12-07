@@ -38,6 +38,7 @@ export type SidebarViewId =
   | "all"
   | "done"
   | "agents"
+  | "traffic"
   | "team"
   | "memory"
   | "recap"
@@ -70,6 +71,7 @@ export const SIDEBAR_VIEWS: readonly SidebarView[] = [
   { id: "all", label: "All dockets", path: "/view/all", goKey: "d", cmdKey: "⌘5", inMainNav: true },
   { id: "done", label: "Done", path: "/view/done", goKey: "x", cmdKey: "⌘6", inMainNav: true },
   { id: "agents", label: "Agents", path: "/agents", goKey: "n", cmdKey: "⌘7", inMainNav: true },
+  { id: "traffic", label: "Traffic", path: "/traffic", goKey: "f", inMainNav: true },
   { id: "team", label: "Team", path: "/team", goKey: "t", inMainNav: true, teamOnly: true },
   { id: "memory", label: "Memory", path: "/memory", goKey: "m", cmdKey: "⌘8", inMainNav: true },
   { id: "recap", label: "Recap", path: "/recap", goKey: "p", cmdKey: "⌘9", inMainNav: true },
@@ -106,9 +108,9 @@ export const KEYMAP_ENTRIES: readonly KeymapEntry[] = [
   { scope: "Global", key: "c", binding: "c", action: "New docket" },
   {
     scope: "Global",
-    key: "g then i r b a d x n t m p s",
+    key: "g then i r b a d x n f t m p s",
     binding: "g",
-    action: "Go to view (Inbox, Reviews, Builds, Active, All, Done, Agents, Team, Memory, Recap, Settings)",
+    action: "Go to view (Inbox, Reviews, Builds, Active, All, Done, Agents, Traffic, Team, Memory, Recap, Settings)",
   },
 
   // Inbox

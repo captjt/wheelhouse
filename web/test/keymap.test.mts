@@ -96,7 +96,7 @@ test("default launch route resolves to /inbox", () => {
 test("SIDEBAR_VIEWS order has Memory before Recap and matches Mac Nav.swift Place.order", () => {
   assert.deepEqual(
     SIDEBAR_VIEWS.map((v) => v.id),
-    ["inbox", "reviews", "builds", "active", "all", "done", "agents", "team", "memory", "recap", "settings"],
+    ["inbox", "reviews", "builds", "active", "all", "done", "agents", "traffic", "team", "memory", "recap", "settings"],
   );
   const memIdx = SIDEBAR_VIEWS.findIndex((v) => v.id === "memory");
   const recIdx = SIDEBAR_VIEWS.findIndex((v) => v.id === "recap");
@@ -107,8 +107,16 @@ test("SIDEBAR_VIEWS order has Memory before Recap and matches Mac Nav.swift Plac
   const match = navSwift.match(/static let order:\s*\[\(Place,\s*String\)\]\s*=\s*\[([^\]]+)\]/);
   assert.ok(match, "Place.order not found in mac/Sources/Wheelhouse/Nav.swift");
   const macOrder = [...match[1].matchAll(/\(\.(\w+),\s*"(\w)"\)/g)].map((m) => ({ id: m[1], goKey: m[2] }));
-  const webCmdViews = SIDEBAR_VIEWS.filter((v) => v.inMainNav && !v.teamOnly).map((v) => ({ id: v.id, goKey: v.goKey }));
-  assert.deepEqual(macOrder, webCmdViews, "Mac Place.order must match Web main sidebar views in exact order");
+  // ⌘1–⌘9 are Place.order by position: only the views with a ⌘ number are in it (a tenth would ask for "⌘10").
+  const webCmdViews = SIDEBAR_VIEWS.filter((v) => v.inMainNav && !v.teamOnly && v.cmdKey).map((v) => ({ id: v.id, goKey: v.goKey }));
+  assert.deepEqual(macOrder, webCmdViews, "Mac Place.order must match Web main sidebar views with a ⌘ number, in exact order");
+  assert.ok(macOrder.length <= 9, "the Go menu numbers ⌘1 to ⌘9 only");
+  // The rest are reached by G then a key: Mac's Place.goOnly.
+  const goOnly = navSwift.match(/static let goOnly:\s*\[\(Place,\s*String\)\]\s*=\s*\[([^\]]+)\]/);
+  assert.ok(goOnly, "Place.goOnly not found in mac/Sources/Wheelhouse/Nav.swift");
+  const macGoOnly = [...goOnly[1].matchAll(/\(\.(\w+),\s*"(\w)"\)/g)].map((m) => ({ id: m[1], goKey: m[2] }));
+  const webGoOnly = SIDEBAR_VIEWS.filter((v) => v.inMainNav && !v.teamOnly && !v.cmdKey).map((v) => ({ id: v.id, goKey: v.goKey }));
+  assert.deepEqual(macGoOnly, webGoOnly, "Mac Place.goOnly must match Web main sidebar views without a ⌘ number");
 });
 
 test("GO_MAP includes all views including r, b, p, t, m, s", () => {
@@ -120,6 +128,7 @@ test("GO_MAP includes all views including r, b, p, t, m, s", () => {
     d: "/view/all",
     x: "/view/done",
     n: "/agents",
+    f: "/traffic",
     t: "/team",
     m: "/memory",
     p: "/recap",

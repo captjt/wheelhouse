@@ -1,0 +1,55 @@
+---
+title: Traffic
+description: Who's talking to whom, live. Every message between your agents, and between them and you, crossing a graph as it's sent, with its words beside it.
+---
+
+import Shot from "../../../components/Shot.astro";
+
+**Traffic** shows your agents talking. Each agent is a node, pulled toward
+whoever it messages. When an agent sends a message, a dot crosses the graph
+from sender to receiver. If the receiver is mid-turn, the dot circles it,
+since a message is only typed in during a gap between turns. Once it's
+delivered, the dot drops in with a green ring, or a red one if it failed.
+Next to the graph is every message in the window, words included.
+
+<Shot name="traffic" alt="Traffic: a graph of six agents across Rex and Herdr, with you at the top, lines between those that talked, dots circling the busy webhooks agent and the checkout agent waiting on a permission; beside it, the messages newest first, each with its sender and receiver, status, how long it waited, and its docket" />
+
+Open it from the sidebar, with `G` then `F`, or from ⌘K. On a phone, it can
+be one of your tabs (**More → Customize phone**), or find it under **More**.
+
+## Reading it
+
+- **Nodes** are agents: Claude Code, Codex, Antigravity and Pi, each in its
+  own color. **You** sit at the top, and Wheelhouse appears when it messages
+  an agent itself (a Build's or a gate's note, say). A ring shows each
+  agent's state: green and turning while it works, orange when it's blocked,
+  red on an error, dashed once its pane is closed.
+- **A count on a node** is how many messages are waiting for it. Waiting is
+  normal while an agent is mid-turn. A count that keeps growing points at
+  an agent that's stuck, or a pane that's gone.
+- **Lines** join agents that talked in the window. A thicker line means more
+  messages, and a line stays brighter for a while after its last one.
+- **The feed** lists every message: when it was sent, its status, who sent
+  it and to whom, its docket, and how long it took (*in after 4s*, *answered
+  after 2m*, *waiting 40s*). Click one to read all of it. Click an agent to
+  see only what it sent and received, and click it again to see everything.
+
+**Your prompts** adds what you typed or queued to each agent (from a docket's
+composer, your phone, or `wh send`). **Quiet agents** shows live agents that
+sent nothing in the window. **Replay** plays the window again, squeezed into
+a minute or two, so you can see an hour of coordination at a glance.
+
+The numbers along the top cover the window: messages, how many are still in
+flight, the median time from sending to delivery, and how many agents are
+working right now.
+
+## It only watches
+
+Traffic never sends, answers or marks anything read. Opening a message here
+leaves it as it was, so an agent still sees it as new. To answer a message
+meant for you, use the [Inbox](/features/inbox-chat/). Traffic reads
+`GET /api/traffic`, which takes a `window` in seconds (one minute to seven
+days; one hour if you leave it out) and an `after` cursor that returns only
+what changed since the last read.
+
+<Shot name="phone-traffic" alt="Traffic on a phone: the graph above, its key, then the messages one under another" />

@@ -137,7 +137,7 @@ enum Appearance {
     }
 }
 
-/// The menus: New, Go (⌘1–⌘8, as the sidebar's order), and Docket.
+/// The menus: New, Go (⌘1–⌘9, as the sidebar's order; Traffic by G F), and Docket.
 struct AppCommands: Commands {
     let store: Store
     let nav: Nav
@@ -155,6 +155,10 @@ struct AppCommands: Commands {
             Divider()
             ForEach(Array(Place.order.enumerated()), id: \.offset) { i, p in
                 Button(p.0.title) { Windows.showMain(); nav.go(p.0) }.keyboardShortcut(KeyEquivalent(Character("\(i + 1)")))
+            }
+            // Past ⌘9: G then a key (Place.goOnly), from the window.
+            ForEach(Array(Place.goOnly.enumerated()), id: \.offset) { _, p in
+                Button(p.0.title) { Windows.showMain(); nav.go(p.0) }
             }
             Divider()
             Button("Refresh") { store.reload() }.keyboardShortcut("r")
