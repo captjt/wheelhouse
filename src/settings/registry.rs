@@ -1825,6 +1825,9 @@ impl Kind {
                 if !multiline && s.contains(['\n', '\r']) {
                     return Err(err(format!("{key} must be a single line")));
                 }
+                if key == "build.branch_prefix" && !is_safe_branch_prefix(s) {
+                    return Err(err(format!("{key} must be a valid git branch prefix (no leading '-', spaces, '..', or ref metacharacters)")));
+                }
             }
             Kind::List(inner) => {
                 let Some(arr) = v.as_array() else {
@@ -2040,8 +2043,28 @@ fn validate_agent(key: &str, v: &Value) -> Result<(), SettingsError> {
                         }
                         crate::review::posting::parse_effort(fv, &format!("{key}.effort")).map_err(|e| err(format!("{e:#}")))?;
                     }
-                    "guides" if !fv.is_null() && !fv.is_object() => {
-                        return Err(err(format!("{key}.guides must be an object, not {fv}")));
+                    "guides" if !fv.is_null() => {
+                        let Some(go) = fv.as_object() else {
+                            return Err(err(format!("{key}.guides must be an object")));
+                        };
+                        const SLOTS: &[&str] = &["review", "style", "merge_risk", "check"];
+                        for (gk, gv) in go {
+                            if !SLOTS.contains(&gk.as_str()) {
+                                return Err(err(format!("{key}.guides.{gk} isn't a guide slot (use review, style, merge_risk, or check)")));
+                            }
+                            if gv.is_null() || gv == &Value::Bool(false) {
+                                continue;
+                            }
+                            if gv.as_object().is_some_and(|o| o.contains_key("$fn")) {
+                                return Err(err(format!("{key}.guides.{gk} can't store a Lua function in settings.json; edit review.lua yourself")));
+                            }
+                            match gv.as_str() {
+                                Some(s) if !s.trim().is_empty() && !s.contains('\0') => {}
+                                _ => {
+                                    return Err(err(format!("{key}.guides.{gk} must be a non-empty path, guide text, or false")));
+                                }
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -2052,6 +2075,34 @@ fn validate_agent(key: &str, v: &Value) -> Result<(), SettingsError> {
         }
     }
     Ok(())
+}
+
+/// Whether `s` is safe as a git branch prefix (passes `git check-ref-format`
+/// when a safe slug is appended, and never starts with `-` so it can never be
+/// parsed as a git option in `git ls-remote`).
+fn is_safe_branch_prefix(s: &str) -> bool {
+    if s.is_empty() || s.len() > 64 {
+        return false;
+    }
+    if s.starts_with('-') || s.starts_with('/') || s.starts_with('.') {
+        return false;
+    }
+    if s.contains("..") || s.contains("//") || s.contains("@{") {
+        return false;
+    }
+    if s.bytes().any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\')) {
+        return false;
+    }
+    for seg in s.split('/') {
+        if seg.is_empty() {
+            // Trailing `/` (e.g. `"wh/"`) is allowed; leading or `//` already rejected above.
+            continue;
+        }
+        if seg.starts_with('.') || seg.ends_with('.') || seg.ends_with(".lock") {
+            return false;
+        }
+    }
+    true
 }
 
 /// Over the API, a role's `extra_args` may only pin a model:
@@ -2187,7 +2238,13 @@ fn walk_patch(obj: &serde_json::Map<String, Value>, at: &mut Vec<String>, out: &
                     walk_patch(child, at, out)?;
                 }
                 Value::Null => {
-                    // Clearing an entire editable subtree (e.g. `build.prereview: null`,
+                    // Never allow clearing an entire top-level section (`build`,
+                    // `review`, `memory`, …) or a whole `repos` table in one shot.
+                    let is_repos_table = at.len() == 2 && matches!(at[0].as_str(), "build" | "review") && at[1] == "repos";
+                    if at.len() == 1 || is_repos_table {
+                        return Err(SettingsError::Bad { error: format!("{dotted} can't be cleared whole; change individual settings instead"), key: Some(dotted) });
+                    }
+                    // Clearing an individual editable subtree (e.g. `build.prereview: null`,
                     // `review.guides: null`, `build.repos["o/a"]: null`).
                     insert_path(&mut out.settings_patch, at, Value::Null);
                     out.touched_keys.push(dotted);
@@ -2554,6 +2611,55 @@ mod tests {
                     assert!(!error.contains(secret_needle), "must never echo refused extra_args: {error}");
                 }
                 other => panic!("expected Bad for {patch}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn refuses_null_on_whole_sections_and_repos_reviewer_guide_fn_and_unsafe_branch_prefix() {
+        // S2: whole-section and repos-table null clears are refused.
+        for (patch, want_key) in [
+            (json!({ "build": null }), "build"),
+            (json!({ "review": null }), "review"),
+            (json!({ "memory": null }), "memory"),
+            (json!({ "build": { "repos": null } }), "build.repos"),
+            (json!({ "review": { "repos": null } }), "review.repos"),
+        ] {
+            let err = validate_patch(patch.as_object().unwrap()).expect_err(&format!("must refuse {want_key}: null"));
+            assert!(matches!(err, SettingsError::Bad { ref key, .. } if key.as_deref() == Some(want_key)), "{err:?}");
+        }
+        // Individual repo null/false and sub-object clears remain allowed.
+        assert!(validate_patch(json!({ "review": { "repos": { "acme/api": null } } }).as_object().unwrap()).is_ok());
+        assert!(validate_patch(json!({ "review": { "repos": { "acme/api": false } } }).as_object().unwrap()).is_ok());
+
+        // S3: review.reviewers[].guides validates slots and rejects $fn without echoing.
+        assert!(validate_patch(json!({ "review": { "reviewers": [{ "agent": "claude", "guides": { "review": "~/g.md", "style": false } }] } }).as_object().unwrap()).is_ok());
+        let fn_patch = json!({ "review": { "reviewers": [{ "agent": "claude", "guides": { "review": { "$fn": "os.execute('touch /tmp/pwn')" } } }] } });
+        let err = validate_patch(fn_patch.as_object().unwrap()).unwrap_err();
+        match err {
+            SettingsError::Bad { error, key } => {
+                assert_eq!(key.as_deref(), Some("review.reviewers"));
+                assert!(!error.contains("/tmp/pwn"), "must never echo $fn payload: {error}");
+            }
+            other => panic!("expected Bad, got {other:?}"),
+        }
+        let bad_slot = json!({ "review": { "reviewers": [{ "agent": "claude", "guides": { "bogus": "~/g.md" } }] } });
+        assert!(matches!(validate_patch(bad_slot.as_object().unwrap()), Err(SettingsError::Bad { .. })));
+
+        // S4: build.branch_prefix enforces safe git ref prefix rules.
+        for good in ["wh/", "feat/bot-", "build/", "team/wh-1"] {
+            assert!(validate_patch(json!({ "build": { "branch_prefix": good } }).as_object().unwrap()).is_ok(), "should accept {good:?}");
+        }
+        for bad in ["--upload-pack=sh", "-foo/", "a..b/", "foo bar/", "a//b/", "/abs/", ".hidden/", "a@{b}/", "a:b/", "foo.lock/", ""] {
+            let err = validate_patch(json!({ "build": { "branch_prefix": bad } }).as_object().unwrap()).expect_err(&format!("must refuse branch_prefix {bad:?}"));
+            match err {
+                SettingsError::Bad { error, key } => {
+                    assert_eq!(key.as_deref(), Some("build.branch_prefix"));
+                    if !bad.is_empty() {
+                        assert!(!error.contains(bad), "must not echo unsafe branch_prefix: {error}");
+                    }
+                }
+                other => panic!("expected Bad for {bad:?}, got {other:?}"),
             }
         }
     }

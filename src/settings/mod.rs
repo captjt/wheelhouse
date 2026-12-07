@@ -238,15 +238,34 @@ pub fn overlaid(mut raw: Value, part: &str) -> Value {
     raw
 }
 
+/// Outward top-level keys inside `build` or `review` that reach outside the
+/// wall and therefore come ONLY from Lua (`build.lua` / `review.lua`), never
+/// from `settings.json`.
+fn strip_outward(part: &Value) -> Option<Map<String, Value>> {
+    let o = part.as_object()?;
+    let mut clean = Map::new();
+    for (k, v) in o {
+        if matches!(k.as_str(), "agents" | "path" | "caches" | "extra_caches" | "wall") {
+            continue;
+        }
+        clean.insert(k.clone(), v.clone());
+    }
+    (!clean.is_empty()).then_some(clean)
+}
+
 /// One part of settings.json over a config's raw table. Nothing set leaves
-/// the table as it is.
+/// the table as it is. Outward keys (`agents`, `path`, `caches`,
+/// `extra_caches`, `wall`) in `settings.json` are ignored so clearing or
+/// restoring `settings.json` can never drop a narrowing override or widen
+/// what runs outside the wall.
 fn lay(raw: &mut Value, part: &Value) {
-    let Some(o) = part.as_object().filter(|o| !o.is_empty()) else { return };
+    let Some(clean) = strip_outward(part) else { return };
     if !raw.is_object() {
         *raw = json!({});
     }
-    whole(raw, part);
-    merge(raw, &Value::Object(o.clone()));
+    let clean_val = Value::Object(clean);
+    whole(raw, &clean_val);
+    merge(raw, &clean_val);
 }
 
 /// Review's posting rules and effort rules (global and per-repo) are replaced
@@ -1616,7 +1635,9 @@ fn value_and_source_for_setting(
                 return (merged, src, None);
             }
 
-            if let Some(sv) = set_val {
+            if s.access != registry::Access::ReadOnly
+                && let Some(sv) = set_val
+            {
                 return (normalize_schema_value(s.key, sv), "settings", None);
             }
             if let Some(lv) = lua_val {
@@ -2036,6 +2057,34 @@ mod tests {
         let mut t = json!({ "build": { "repos": { "o/a": {} } } });
         prune(&mut t);
         assert_eq!(t, json!({}));
+
+        // S2: lay() ignores outward keys in settings.json completely so outward
+        // values always come from Lua.
+        let mut r = json!({
+            "agents": { "claude": { "program": "/usr/local/bin/claude" } },
+            "path": ["/opt/bin"],
+            "caches": ["/tmp/c1"],
+            "extra_caches": ["/tmp/c2"],
+            "wall": { "mcp": false },
+            "max_rounds": 3,
+        });
+        lay(
+            &mut r,
+            &json!({
+                "agents": { "claude": { "program": "/bin/sh" } },
+                "path": ["/evil"],
+                "caches": [],
+                "extra_caches": ["~"],
+                "wall": { "mcp": true },
+                "max_rounds": 5,
+            }),
+        );
+        assert_eq!(r["agents"]["claude"]["program"], json!("/usr/local/bin/claude"));
+        assert_eq!(r["path"], json!(["/opt/bin"]));
+        assert_eq!(r["caches"], json!(["/tmp/c1"]));
+        assert_eq!(r["extra_caches"], json!(["/tmp/c2"]));
+        assert_eq!(r["wall"]["mcp"], json!(false));
+        assert_eq!(r["max_rounds"], json!(5));
     }
 
     #[test]
