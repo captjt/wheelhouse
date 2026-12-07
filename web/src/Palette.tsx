@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { agentLabel, appName, get, liveAgents, quick, paneRuntime, post, spawnRuntime, startAppFor, startApps, type Docket, type StartApp } from "./api";
 import { LinearPicker } from "./Linear";
-import { IconActive, IconAgents, IconBuild, IconCall, IconChart, IconDone, IconEye, IconIssue, IconInbox, IconLayers, IconMemory, IconMonitor, IconMoon, IconPause, IconPlay, IconPlus, IconPR, IconSettings, IconShield, IconSun, IconTeam, IconTerminal, StatusIcon } from "./icons";
+import { IconActive, IconAgents, IconBuild, IconCall, IconChart, IconDone, IconEye, IconIssue, IconInbox, IconLayers, IconMemory, IconMonitor, IconMoon, IconPause, IconPlay, IconPlus, IconPR, IconSettings, IconShield, IconSun, IconTeam, IconTerminal, IconTraffic, StatusIcon } from "./icons";
 import { AttentionIcon } from "./Verify";
 import { attentionShown } from "./evidence";
 import { go, setTheme, useHub } from "./live";
@@ -114,6 +114,7 @@ export function Palette({
       ...(hub.state?.team?.workspace
         ? [{ id: "team", group: "Go to", label: hub.state.team.workspace.name, icon: <IconTeam size={15} />, hint: <><Kbd>G</Kbd><Kbd>T</Kbd></>, keywords: "team workspace shared", run: () => go("/team") }]
         : []),
+      { id: "traffic", group: "Go to", label: "Traffic", icon: <IconTraffic size={15} />, hint: <><Kbd>G</Kbd><Kbd>F</Kbd></>, keywords: "traffic messages agents talking live flow graph", run: () => go("/traffic") },
       { id: "memory", group: "Go to", label: "Memory", icon: <IconMemory size={15} />, hint: <><Kbd>G</Kbd><Kbd>M</Kbd></>, keywords: "remember recall notes knowledge map", run: () => go("/memory") },
       { id: "recap", group: "Go to", label: "Recap", icon: <IconChart size={15} />, hint: <><Kbd>G</Kbd><Kbd>P</Kbd></>, keywords: "recap summary activity cost stats", run: () => go("/recap") },
       { id: "settings", group: "Go to", label: "Settings", icon: <IconSettings size={15} />, hint: <><Kbd>G</Kbd><Kbd>S</Kbd></>, keywords: "preferences config options", run: () => go("/settings") },

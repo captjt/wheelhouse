@@ -6,11 +6,12 @@ import { DocketScreen } from "./Docket";
 import { InboxView } from "./Inbox";
 import { DEFAULT_ROUTE, GO_MAP, SNOOZE_STORAGE_KEY, hasUrgent, isNavActive, needsYouCount } from "./keymap";
 import { keepOnScreen } from "./viewport";
-import { IconActive, IconAgents, IconBuild, IconDisplay, IconDone, IconHook, IconInbox, IconIssue, IconLayers, IconMemory, IconMenu, IconMonitor, IconMoon, IconChart, IconPlus, IconPR, IconSearch, IconSettings, IconSun, IconTeam, Logo, SessionIcon } from "./icons";
+import { IconActive, IconAgents, IconBuild, IconDisplay, IconDone, IconHook, IconInbox, IconIssue, IconLayers, IconMemory, IconMenu, IconMonitor, IconMoon, IconChart, IconTraffic, IconPlus, IconPR, IconSearch, IconSettings, IconSun, IconTeam, Logo, SessionIcon } from "./icons";
 import { TeamView } from "./Team";
 import { ReviewsView } from "./Reviews";
 import { RecapView } from "./Recap";
 import { MemoryView } from "./Memory";
+import { TrafficView } from "./Traffic";
 import { BuildsView } from "./Builds";
 import { HubProvider, LiveProvider, go, useChanges, useClock, useHub, useRoute, useTheme, type Theme } from "./live";
 import { NewDocket, Palette, StartAgent } from "./Palette";
@@ -111,6 +112,7 @@ function RouteView({ route }: { route: string[] }) {
   if (page === "reviews") return <ReviewsView />;
   if (page === "recap") return <RecapView />;
   if (page === "memory") return <MemoryView route={route} />;
+  if (page === "traffic") return <TrafficView />;
   if (page === "builds") return <BuildsView />;
   if (page === "team") return <TeamView />;
   if (page === "settings") return <SettingsView section={route[1]} />;
@@ -224,7 +226,7 @@ function App() {
   useEffect(() => {
     if (page === "d") return;
     const path = effectiveRoute.length ? `/${effectiveRoute.map(encodeURIComponent).join("/")}` : landingPath;
-    const titles: Record<string, string> = { share: "Share", inbox: "Inbox", reviews: "Reviews", builds: "Builds", recap: "Recap", memory: "Memory", agents: "Agents", team: "Team", settings: "Settings" };
+    const titles: Record<string, string> = { share: "Share", inbox: "Inbox", reviews: "Reviews", builds: "Builds", recap: "Recap", memory: "Memory", agents: "Agents", traffic: "Traffic", team: "Team", settings: "Settings" };
     const views: Record<string, string> = { active: "Active", all: "All dockets", done: "Done" };
     const title =
       page === "session"
@@ -414,6 +416,8 @@ function App() {
         return item("/view/done", "Done", <IconDone size={15} />);
       case "agents":
         return item("/agents", "Agents", <IconAgents size={15} />, counts.agents);
+      case "traffic":
+        return item("/traffic", "Traffic", <IconTraffic size={15} />);
       case "team":
         return hub.state?.team?.workspace
           ? item("/team", hub.state.team.workspace.name, <IconTeam size={15} />, hub.state.team.dockets?.length, !hub.state.team.online || (hub.state.team.outbox ?? []).some((o) => o.status !== "queued"))
@@ -590,6 +594,7 @@ function PhoneApp({
             { path: "/view/all", label: "All dockets", icon: <IconLayers size={18} /> },
             { path: "/view/done", label: "Done", icon: <IconDone size={18} /> },
             { path: "/agents", label: "Agents", icon: <IconAgents size={18} />, count: agents },
+            { path: "/traffic", label: "Traffic", icon: <IconTraffic size={18} /> },
             ...(workspace ? [{ path: "/team", label: workspace.name, icon: <IconTeam size={18} /> }] : []),
             { path: "/memory", label: "Memory", icon: <IconMemory size={18} /> },
             { path: "/recap", label: "Recap", icon: <IconChart size={18} /> },
