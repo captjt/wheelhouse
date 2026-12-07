@@ -24,7 +24,7 @@ wh status                    # each runtime: following, not connected, or not in
 | Typing a prompt | a bracketed paste, then Enter | `hc send`, which waits out a draft |
 | Open in… | `rex focus` and Rex.app | `herdr-app do agent.focus` |
 
-> **Herdr subagent records after resync:** `herdr-core`'s event snapshots (`terminals[]`) and `hc get` currently return only each terminal's root status record, while subagent records arrive on incremental `status` events. After a `missed` event resync or reconnect, Wheelhouse re-reads working/waiting terminals and treats subagent state as unconfirmed until the next `status` event (or `records` field) arrives, keeping Send now and approval guards conservative so keys are never sent into a pane that may have an unseen subagent prompt.
+> **Herdr subagents after a restart or resync:** herdr-core's snapshots and `hc get` carry only each terminal's own status record; a subagent's arrives only as a `status` event. So when the hub starts, or resyncs after a `missed` event, it treats each terminal's subagents as unknown and won't send Approve, Deny or an answer into it until an `hc get` refresh a moment later. A subagent prompt already waiting behind the agent's own at that moment isn't seen until its next `status` event: check the pane before approving a prompt that has been waiting since before a restart.
 
 ## Where new agents open
 
