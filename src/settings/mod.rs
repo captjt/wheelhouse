@@ -92,8 +92,11 @@ pub fn sha256_hex(text: &str) -> String {
     sha256_bytes(text.as_bytes())
 }
 
-/// Reject any path that escapes Wheelhouse's config directory or traverses a
-/// symlink inside it (parents included).
+/// Ensure `p` stays inside Wheelhouse's canonical config directory.
+/// Symlinks (including a symlinked `~/.config/wheelhouse` from stow or a
+/// dotfile manager, or in-root symlinks) are allowed as long as their
+/// canonical target stays inside the canonical config root. Escaping or broken
+/// symlinks are rejected.
 pub(crate) fn ensure_inside_config_dir(p: &Path) -> Result<(), SettingsError> {
     let root = dir();
     let rel = p.strip_prefix(&root).map_err(|_| SettingsError::Bad { error: "path escapes the config folder".into(), key: None })?;
@@ -102,26 +105,28 @@ pub(crate) fn ensure_inside_config_dir(p: &Path) -> Result<(), SettingsError> {
             return Err(SettingsError::Bad { error: "path escapes the config folder".into(), key: None });
         }
     }
+    let root_canon = match std::fs::canonicalize(&root) {
+        Ok(rc) => Some(rc),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(SettingsError::Bad { error: format!("can't resolve config folder {}: {e}", root.display()), key: None }),
+    };
     let mut cur = root.clone();
-    if let Ok(meta) = std::fs::symlink_metadata(&cur)
-        && meta.file_type().is_symlink()
-    {
-        return Err(SettingsError::Bad { error: "config folder must not be a symlink".into(), key: None });
-    }
-    let root_canon = std::fs::canonicalize(&root).ok();
     for comp in rel.components() {
         cur.push(comp);
         match std::fs::symlink_metadata(&cur) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(SettingsError::Bad { error: format!("{} is a symlink, which isn't allowed inside the config folder", p.display()), key: None });
+            Ok(meta) => match std::fs::canonicalize(&cur) {
+                Ok(cc) => {
+                    if let Some(rc) = &root_canon
+                        && !cc.starts_with(rc)
+                    {
+                        return Err(SettingsError::Bad { error: format!("{} escapes the config folder", p.display()), key: None });
+                    }
                 }
-                if let (Some(rc), Ok(cc)) = (&root_canon, std::fs::canonicalize(&cur))
-                    && !cc.starts_with(rc)
-                {
-                    return Err(SettingsError::Bad { error: format!("{} escapes the config folder", p.display()), key: None });
+                Err(e) if meta.file_type().is_symlink() => {
+                    return Err(SettingsError::Bad { error: format!("{} is a broken symlink: {e}", p.display()), key: None });
                 }
-            }
+                Err(e) => return Err(SettingsError::Internal(e.into())),
+            },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
             Err(e) => return Err(SettingsError::Internal(e.into())),
         }
@@ -1020,24 +1025,44 @@ pub fn docs() -> Vec<Doc> {
     out
 }
 
-pub fn doc(id: &str) -> Result<Doc> {
-    let d = docs().into_iter().find(|d| d.id == id).ok_or_else(|| anyhow!("there's no guide or brief {id}"))?;
+pub fn doc_checked(id: &str) -> Result<Doc, SettingsError> {
+    let d = docs().into_iter().find(|d| d.id == id).ok_or_else(|| SettingsError::NotFound(format!("there's no guide or brief {id}")))?;
     if std::fs::symlink_metadata(&d.path).is_ok() {
-        ensure_inside_config_dir(&d.path).map_err(|e| anyhow!("{e}"))?;
+        ensure_inside_config_dir(&d.path)?;
     }
     Ok(d)
 }
 
-/// A built-in guide's text, or yours when you've replaced it.
-pub fn guide_text(name: &str) -> String {
+pub fn doc(id: &str) -> Result<Doc> {
+    doc_checked(id).map_err(|e| anyhow!("{e}"))
+}
+
+/// A built-in guide's text, or yours when you've replaced it. Refuses an
+/// escaping or broken symlink instead of silently falling back to built-in text.
+pub fn guide_text_checked(name: &str) -> Result<String, SettingsError> {
     let (_, _, _, builtin) = BUILT_IN_GUIDES.iter().find(|(n, ..)| *n == name).copied().unwrap_or(("", "", "", ""));
     let p = dir().join("guides").join(name);
-    if ensure_inside_config_dir(&p).is_ok()
-        && let Ok(s) = std::fs::read_to_string(&p)
-    {
-        return s;
+    match std::fs::symlink_metadata(&p) {
+        Ok(_) => {
+            ensure_inside_config_dir(&p)?;
+            std::fs::read_to_string(&p).map_err(|e| SettingsError::Internal(e.into()))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(builtin.to_string()),
+        Err(e) => Err(SettingsError::Internal(e.into())),
     }
-    builtin.to_string()
+}
+
+/// A built-in guide's text, or yours when you've replaced it. Logs and returns
+/// an error notice if the file is an escaping/broken symlink (never silently
+/// returning built-in text).
+pub fn guide_text(name: &str) -> String {
+    match guide_text_checked(name) {
+        Ok(s) => s,
+        Err(e) => {
+            say!("settings: can't read guide {name}: {e}");
+            format!("# Error reading {name}: {e}\n")
+        }
+    }
 }
 
 /// Where a guide is used: the config keys that name its file.
@@ -1083,13 +1108,25 @@ impl Doc {
         self.builtin.is_some() && ensure_inside_config_dir(&self.path).is_ok() && self.path.exists()
     }
 
-    pub fn text(&self) -> String {
-        if ensure_inside_config_dir(&self.path).is_ok()
-            && let Ok(s) = std::fs::read_to_string(&self.path)
-        {
-            return s;
+    pub fn text_checked(&self) -> Result<String, SettingsError> {
+        match std::fs::symlink_metadata(&self.path) {
+            Ok(_) => {
+                ensure_inside_config_dir(&self.path)?;
+                std::fs::read_to_string(&self.path).map_err(|e| SettingsError::Internal(e.into()))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(self.builtin.map(str::to_string).unwrap_or_default()),
+            Err(e) => Err(SettingsError::Internal(e.into())),
         }
-        self.builtin.map(str::to_string).unwrap_or_default()
+    }
+
+    pub fn text(&self) -> String {
+        match self.text_checked() {
+            Ok(s) => s,
+            Err(e) => {
+                say!("settings: can't read {}: {e}", self.id);
+                format!("# Error reading {}: {e}\n", self.title)
+            }
+        }
     }
 
     #[allow(dead_code)]
@@ -1113,6 +1150,9 @@ impl Doc {
             "builtin": self.builtin.is_some(), "overridden": self.overridden(), "path": crate::paths::tilde(&self.path.display().to_string()),
             "used_by": used,
         });
+        if let Err(e) = self.text_checked() {
+            v["error"] = json!(e.to_string());
+        }
         if with_text {
             let text = self.text();
             v["hash"] = json!(sha256_hex(&text));
@@ -2480,23 +2520,54 @@ mod tests {
         let outside = dir.0.join("outside.md");
         std::fs::write(&outside, "# Secret outside file\n").unwrap();
         let guides_dir = super::dir().join("guides");
+        let shared_dir = super::dir().join("shared");
         std::fs::create_dir_all(&guides_dir).unwrap();
+        std::fs::create_dir_all(&shared_dir).unwrap();
+
+        // 1. In-root symlink (target stays inside canonical config root) is allowed.
+        let in_root = shared_dir.join("team-style.md");
+        std::fs::write(&in_root, "# In-root custom style\n").unwrap();
+        let in_root_link = guides_dir.join("team-style.md");
+        std::os::unix::fs::symlink(&in_root, &in_root_link).unwrap();
+        assert!(docs().iter().any(|d| d.id == "guide/team-style.md"), "in-root symlink guide must be allowed");
+        assert_eq!(doc_checked("guide/team-style.md").unwrap().text_checked().unwrap(), "# In-root custom style\n");
+        assert!(keep(&in_root_link).is_ok(), "keep() must succeed on an in-root symlink");
+
+        // 2. Escaping custom symlink is skipped in discovery and refused on save/keep.
         let link = guides_dir.join("escape.md");
         std::os::unix::fs::symlink(&outside, &link).unwrap();
-
-        // Discovery skips symlinked .md entries.
-        assert!(!docs().iter().any(|d| d.id == "guide/escape.md"), "symlink guide must be skipped");
-        // Save refuses to write through symlink.
+        assert!(!docs().iter().any(|d| d.id == "guide/escape.md"), "escaping symlink guide must be skipped");
         let err = save_doc_checked("guide/escape.md", "# Overwrite attempt\n", None).unwrap_err();
         assert!(matches!(err, SettingsError::Bad { .. }), "{err:?}");
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), "# Secret outside file\n");
-        // Backup refuses symlinks inside config dir.
         assert!(keep(&link).is_err());
 
-        // Also test symlink replacing a built-in guide override path: text() falls back to built-in and save refuses.
+        // 3. Escaping symlink replacing a built-in guide surfaces an error (never silently falls back to built-in).
         let builtin_link = guides_dir.join("pr-style.md");
         std::os::unix::fs::symlink(&outside, &builtin_link).unwrap();
-        assert!(!guide_text("pr-style.md").contains("Secret outside file"));
+        assert!(matches!(guide_text_checked("pr-style.md"), Err(SettingsError::Bad { .. })));
+        assert!(matches!(doc_checked("guide/pr-style.md"), Err(SettingsError::Bad { .. })));
+        let fallback_text = guide_text("pr-style.md");
+        assert!(fallback_text.contains("Error reading pr-style.md"), "must report error instead of silent built-in: {fallback_text}");
+        assert!(!fallback_text.contains("Secret outside file"));
         assert!(save_doc_checked("guide/pr-style.md", "# Nope\n", None).is_err());
+        std::fs::remove_file(&builtin_link).unwrap();
+
+        // 4. Symlinked config root (dotfile manager / stow) works cleanly for read, save, and keep.
+        let dotfiles = dir.0.join("dotfiles-wh");
+        std::fs::create_dir_all(dotfiles.join("guides")).unwrap();
+        std::fs::write(dotfiles.join("guides/pr-style.md"), "# Dotfiles PR style\n").unwrap();
+        let linked_cfg = dir.0.join("linked-cfg");
+        std::os::unix::fs::symlink(&dotfiles, &linked_cfg).unwrap();
+        let prev_cfg = std::env::var_os("WH_CONFIG");
+        unsafe { std::env::set_var("WH_CONFIG", &linked_cfg) };
+        let res_text = guide_text_checked("pr-style.md");
+        let res_save = save_doc_checked("guide/pr-style.md", "# Updated dotfiles PR style\n", None);
+        match prev_cfg {
+            Some(v) => unsafe { std::env::set_var("WH_CONFIG", v) },
+            None => unsafe { std::env::remove_var("WH_CONFIG") },
+        }
+        assert_eq!(res_text.unwrap(), "# Dotfiles PR style\n");
+        assert!(res_save.is_ok(), "saving inside a symlinked config root must succeed: {res_save:?}");
     }
 }

@@ -1972,10 +1972,10 @@ struct DocQ {
 }
 
 async fn settings_doc(axum::extract::Query(q): axum::extract::Query<DocQ>) -> ApiResult {
-    let v = tokio::task::spawn_blocking(move || crate::settings::doc(&q.id).map(|d| d.json(true)))
+    let v = tokio::task::spawn_blocking(move || crate::settings::doc_checked(&q.id).map(|d| d.json(true)))
         .await
         .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?
-        .map_err(|e| fail(StatusCode::NOT_FOUND, format!("{e:#}")))?;
+        .map_err(settings_err)?;
     Ok(Json(v))
 }
 
