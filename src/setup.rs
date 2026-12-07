@@ -16,9 +16,9 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::path::PathBuf;
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use crate::hub::Shared;
 use crate::server::ViaTailnet;
@@ -38,7 +38,81 @@ fn fail(code: StatusCode, msg: impl Into<String>) -> (StatusCode, Json<Value>) {
 /// Default state directory (`~/.local/state/wheelhouse`), used to verify that
 /// `WH_TEST_KEYCHAIN_DIR` is never active against a real live hub.
 fn default_state_dir() -> PathBuf {
-    crate::paths::home().join(".local/state/wheelhouse")
+    real_user_home().unwrap_or_else(crate::paths::home).join(".local/state/wheelhouse")
+}
+
+/// Real login home directory from the OS account database, ignoring `$HOME`
+/// overrides so a test hub with a scratch `HOME` can be distinguished from one
+/// running with the user's real `HOME` (like Wheelhouse Dev).
+fn real_user_home() -> Option<PathBuf> {
+    static REAL: OnceLock<Option<PathBuf>> = OnceLock::new();
+    REAL.get_or_init(|| {
+        let out = std::process::Command::new("sh").args(["-c", r#"eval echo ~"$(id -un)""#]).output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if s.is_empty() || s.starts_with('~') { None } else { Some(PathBuf::from(s)) }
+    })
+    .clone()
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+/// Whether this hub is a test hub (`WH_STATE` is set and not the default live
+/// state directory). Outward setup writes are refused on a test hub unless
+/// explicitly pointed at stand-ins.
+pub fn is_test_hub() -> bool {
+    let Some(state) = std::env::var_os("WH_STATE").filter(|v| !v.is_empty()) else {
+        return false;
+    };
+    let state_path = PathBuf::from(&state);
+    !same_path(&state_path, &default_state_dir()) && !same_path(&state_path, &crate::paths::home().join(".local/state/wheelhouse"))
+}
+
+fn home_is_isolated() -> bool {
+    match real_user_home() {
+        Some(real) => !same_path(&crate::paths::home(), &real),
+        None => false,
+    }
+}
+
+fn claude_dir_is_isolated() -> bool {
+    let Some(raw) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()) else {
+        return false;
+    };
+    let p = PathBuf::from(raw);
+    match real_user_home() {
+        Some(real) => {
+            let real_claude = real.join(".claude");
+            !same_path(&p, &real_claude) && !p.starts_with(&real_claude)
+        }
+        None => true,
+    }
+}
+
+pub fn tailnet_disabled_reason() -> Option<&'static str> {
+    if is_test_hub() && std::env::var_os("WH_TAILSCALE").filter(|v| !v.is_empty()).is_none() { Some("This is a test hub; it doesn't change the tailnet") } else { None }
+}
+
+pub fn hooks_disabled_reason() -> Option<&'static str> {
+    if is_test_hub() && !home_is_isolated() && !claude_dir_is_isolated() { Some("This is a test hub; it doesn't change your Claude Code hooks") } else { None }
+}
+
+pub fn skill_disabled_reason() -> Option<&'static str> {
+    if is_test_hub() && !home_is_isolated() { Some("This is a test hub; it doesn't change your agent skill") } else { None }
+}
+
+pub fn secrets_disabled_reason() -> Option<&'static str> {
+    if is_test_hub() && std::env::var_os("WH_TEST_KEYCHAIN_DIR").filter(|v| !v.is_empty()).is_none() { Some("This is a test hub; it doesn't change the Keychain") } else { None }
 }
 
 /// Validate `WH_TEST_KEYCHAIN_DIR` if set. Returns:
@@ -298,22 +372,28 @@ async fn setup_get(State(shared): State<Shared>, tailnet: Option<Extension<ViaTa
     let io = tokio::task::spawn_blocking(move || {
         let (lin_cfg, lin_src, lin_lock) = secret_status(LINEAR_SERVICE);
         let (ant_cfg, ant_src, ant_lock) = secret_status(ANTHROPIC_SERVICE);
-        let hooks = crate::hooks::status();
-        let skill = skill_status();
-        let tailnet_st = crate::tailnet::status_info();
+        let sec_dis = secrets_disabled_reason();
+        let mut hooks = crate::hooks::status();
+        hooks["disabled_reason"] = json!(hooks_disabled_reason());
+        let mut skill = skill_status();
+        skill["disabled_reason"] = json!(skill_disabled_reason());
+        let mut tailnet_st = crate::tailnet::status_info();
+        tailnet_st["disabled_reason"] = json!(tailnet_disabled_reason());
         let model_installed = crate::memory_find::model_installed();
         let model_downloading = MODEL_DOWNLOADING.load(Ordering::SeqCst);
         let model_error = MODEL_ERROR.lock().ok().and_then(|g| g.clone());
         json!({
+            "test_hub": is_test_hub(),
             "secrets": {
-                "linear": { "configured": lin_cfg, "source": lin_src, "locked_by": lin_lock },
-                "anthropic": { "configured": ant_cfg, "source": ant_src, "locked_by": ant_lock },
+                "linear": { "configured": lin_cfg, "source": lin_src, "locked_by": lin_lock, "disabled_reason": sec_dis },
+                "anthropic": { "configured": ant_cfg, "source": ant_src, "locked_by": ant_lock, "disabled_reason": sec_dis },
             },
             "linear": {
                 "enabled": crate::linear::enabled(),
                 "configured": lin_cfg,
                 "source": lin_src,
                 "locked_by": lin_lock,
+                "disabled_reason": sec_dis,
             },
             "memory": {
                 "model": crate::memory_find::MODEL,
@@ -323,6 +403,7 @@ async fn setup_get(State(shared): State<Shared>, tailnet: Option<Extension<ViaTa
                 "model_dir": crate::paths::tilde(&crate::memory_find::model_dir().to_string_lossy()),
                 "anthropic_configured": ant_cfg,
                 "anthropic_source": ant_src,
+                "anthropic_disabled_reason": sec_dis,
             },
             "hooks": hooks,
             "skill": skill,
@@ -357,6 +438,9 @@ async fn setup_secret(State(shared): State<Shared>, tailnet: Option<Extension<Vi
     // Decision 3: secrets are NEVER set or cleared over the tailnet.
     if tailnet.is_some() {
         return Err(fail(StatusCode::FORBIDDEN, "Secrets can only be changed on this Mac, never over the tailnet."));
+    }
+    if let Some(reason) = secrets_disabled_reason() {
+        return Err(fail(StatusCode::CONFLICT, reason));
     }
     let (service, account, setting_key) = match req.name.as_str() {
         "linear" => (LINEAR_SERVICE, "linear", "linear.api_key"),
@@ -412,10 +496,26 @@ struct ActionReq {
 }
 
 async fn setup_hooks(State(shared): State<Shared>, Json(req): Json<ActionReq>) -> ApiResult {
+    if let Some(reason) = hooks_disabled_reason() {
+        return Err(fail(StatusCode::CONFLICT, reason));
+    }
+    let claude_only = is_test_hub() && !home_is_isolated() && claude_dir_is_isolated();
     let action = req.action;
     let status = tokio::task::spawn_blocking(move || match action.as_str() {
-        "install" => crate::hooks::install_all(),
-        "remove" => crate::hooks::remove_all(),
+        "install" => {
+            if claude_only {
+                crate::hooks::install_claude_only()
+            } else {
+                crate::hooks::install_all()
+            }
+        }
+        "remove" => {
+            if claude_only {
+                crate::hooks::remove_claude_only()
+            } else {
+                crate::hooks::remove_all()
+            }
+        }
         other => Err(anyhow!("action must be install or remove, not {other:?}")),
     })
     .await
@@ -427,6 +527,9 @@ async fn setup_hooks(State(shared): State<Shared>, Json(req): Json<ActionReq>) -
 }
 
 async fn setup_skill(State(shared): State<Shared>, Json(req): Json<ActionReq>) -> ApiResult {
+    if let Some(reason) = skill_disabled_reason() {
+        return Err(fail(StatusCode::CONFLICT, reason));
+    }
     let action = req.action;
     let status = tokio::task::spawn_blocking(move || match action.as_str() {
         "install" => skill_install(),
@@ -472,6 +575,9 @@ async fn setup_memory_model(State(shared): State<Shared>, Json(req): Json<Action
 }
 
 async fn setup_tailnet(State(shared): State<Shared>, Json(req): Json<ActionReq>) -> ApiResult {
+    if let Some(reason) = tailnet_disabled_reason() {
+        return Err(fail(StatusCode::CONFLICT, reason));
+    }
     let action = req.action;
     let status = tokio::task::spawn_blocking(move || match action.as_str() {
         "publish" => crate::tailnet::publish(),
@@ -735,6 +841,64 @@ mod tests {
         assert!(log.contains("serve --https=7500 off"), "{log}");
 
         // Push unsubscribe clears test store.
+        let r = app
+            .clone()
+            .oneshot(Request::builder().method("POST").uri("/api/setup/push/unsubscribe").header("content-type", "application/json").body(Body::from(r#"{"all":true}"#)).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert!(shared.lock().store.push_subs().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_hub_refuses_outward_setup_writes_without_standins_and_reports_reasons() {
+        let _lock = ENV_LOCK.lock().await;
+        let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-setup-guard-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        let st = dir.0.join("state");
+        std::fs::create_dir_all(&st).unwrap();
+        let real_home = real_user_home().expect("real user home");
+        let real_home_s = real_home.display().to_string();
+        let st_s = st.display().to_string();
+        // Test hub (non-default WH_STATE) with real HOME and NO stand-in env vars.
+        let _g = EnvGuard::set(&[("HOME", Some(&real_home_s)), ("CLAUDE_CONFIG_DIR", None), ("WH_STATE", Some(&st_s)), ("WH_TAILSCALE", None), ("WH_TEST_KEYCHAIN_DIR", None)]);
+        assert!(is_test_hub());
+
+        let mut store = crate::store::Store::open(&st.join("wh.db")).unwrap();
+        store.push_subscribe("https://push.example/sub-test-hub", "p", "a", Some("Safari")).unwrap();
+        let keys = crate::record::Keyring::open(&st.join("keys")).unwrap();
+        let core = crate::hub::Core::new(store, keys, "you").unwrap();
+        let shared = Shared::new(core);
+        let app = routes().with_state(shared.clone());
+
+        // GET /api/setup reports disabled_reason for tailnet, hooks, skill, and secrets.
+        let resp = app.clone().oneshot(Request::builder().uri("/api/setup").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["test_hub"], json!(true));
+        assert_eq!(v["tailnet"]["disabled_reason"], json!("This is a test hub; it doesn't change the tailnet"));
+        assert_eq!(v["hooks"]["disabled_reason"], json!("This is a test hub; it doesn't change your Claude Code hooks"));
+        assert_eq!(v["skill"]["disabled_reason"], json!("This is a test hub; it doesn't change your agent skill"));
+        assert_eq!(v["secrets"]["linear"]["disabled_reason"], json!("This is a test hub; it doesn't change the Keychain"));
+        assert_eq!(v["secrets"]["anthropic"]["disabled_reason"], json!("This is a test hub; it doesn't change the Keychain"));
+
+        // Each outward setup POST returns 409 Conflict with the exact reason.
+        for (uri, payload, expected) in [
+            ("/api/setup/tailnet", r#"{"action":"publish"}"#, "doesn't change the tailnet"),
+            ("/api/setup/tailnet", r#"{"action":"unpublish"}"#, "doesn't change the tailnet"),
+            ("/api/setup/hooks", r#"{"action":"install"}"#, "doesn't change your Claude Code hooks"),
+            ("/api/setup/skill", r#"{"action":"install"}"#, "doesn't change your agent skill"),
+            ("/api/setup/secret", r#"{"name":"linear","value":"lin_test"}"#, "doesn't change the Keychain"),
+        ] {
+            let r = app.clone().oneshot(Request::builder().method("POST").uri(uri).header("content-type", "application/json").body(Body::from(payload)).unwrap()).await.unwrap();
+            assert_eq!(r.status(), StatusCode::CONFLICT, "{uri} must return 409 on test hub without stand-in");
+            let b = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+            let err: Value = serde_json::from_slice(&b).unwrap();
+            assert!(err["error"].as_str().is_some_and(|s| s.contains(expected)), "{uri}: {err}");
+        }
+
+        // Push unsubscribe operates only on the test hub's own DB and still succeeds.
         let r = app
             .clone()
             .oneshot(Request::builder().method("POST").uri("/api/setup/push/unsubscribe").header("content-type", "application/json").body(Body::from(r#"{"all":true}"#)).unwrap())

@@ -309,6 +309,27 @@ pub fn status() -> Value {
     })
 }
 
+/// Programmatically install only Claude Code hooks (used when a test hub
+/// isolates `CLAUDE_CONFIG_DIR` without isolating `HOME`).
+pub fn install_claude_only() -> Result<Value> {
+    let file = claude_settings();
+    let mut config = read(&file)?;
+    install_into(&mut config)?;
+    write(&file, &config)?;
+    Ok(status())
+}
+
+/// Programmatically remove only Claude Code hooks.
+pub fn remove_claude_only() -> Result<Value> {
+    let file = claude_settings();
+    if file.exists() {
+        let mut config = read(&file)?;
+        remove_from(&mut config);
+        write(&file, &config)?;
+    }
+    Ok(status())
+}
+
 /// Programmatically install Wheelhouse hooks into Claude Code, Antigravity, and Pi (if present).
 pub fn install_all() -> Result<Value> {
     let file = claude_settings();
