@@ -425,6 +425,8 @@ api -X POST "$base/api/settings" -d '{"build": {"gates": {"push": "auto"}, "repo
   fail "the gate or the notes didn't change"
 jq -e '.build.gates.push == "auto"' "$HOME/.config/wheelhouse/settings.json" >/dev/null || fail "settings.json doesn't have it"
 [ "$(code -X POST "$base/api/settings" -d '{"build": {"agents": {"claude": {"program": "/bin/sh"}}}}')" = 400 ] || fail "Settings changed an agent's program"
+[ "$(code -X POST "$base/api/settings" -d '{"build": {"builder": {"program": "/bin/sh"}}}')" = 400 ] || fail "Settings set program on builder role"
+[ "$(code -X POST "$base/api/settings" -d '{"build": {"builder": {"agent": "claude", "extra_args": ["--dangerously-skip-permissions"]}}}')" = 400 ] || fail "Settings accepted wall-bypass extra_args on builder"
 [ "$(code -X POST "$base/api/settings" -d '{"review": {"path": ["/tmp"]}}')" = 400 ] || fail "Settings changed PATH"
 [ "$(code -X POST "$base/api/settings" -d '{"review": {"caches": ["~"]}}')" = 400 ] || fail "Settings changed caches"
 [ "$(code -X POST "$base/api/settings" -d '{"review": {"extra_caches": ["~"]}}')" = 400 ] || fail "Settings changed extra_caches"

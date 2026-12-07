@@ -2071,6 +2071,8 @@ mod tests {
 
         for bad_patch in [
             json!({ "build": { "agents": { "claude": { "program": "/bin/sh" } } } }),
+            json!({ "build": { "builder": { "program": "/bin/sh" } } }),
+            json!({ "build": { "builder": { "agent": "claude", "extra_args": ["--dangerously-skip-permissions"] } } }),
             json!({ "review": { "agents": { "claude": { "program": "/bin/sh" } } } }),
             json!({ "build": { "path": ["/tmp"] } }),
             json!({ "review": { "path": ["/tmp"] } }),
