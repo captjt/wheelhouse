@@ -156,12 +156,58 @@ pub fn preview() -> Result<Value, SettingsError> {
     }))
 }
 
+/// RAII guard that pauses Review while migration runs and restores the prior
+/// `review.paused` state on every exit path (including `?` errors).
+struct PauseGuard<'a> {
+    shared: &'a Shared,
+    prior: Option<String>,
+    active: bool,
+}
+
+impl<'a> PauseGuard<'a> {
+    fn acquire(shared: &'a Shared) -> Result<Self, SettingsError> {
+        let mut core = shared.lock();
+        let prior = core.store.meta_get("review.paused").map_err(SettingsError::Internal)?;
+        let active = prior.as_deref() != Some("1");
+        if active {
+            core.store.meta_set("review.paused", "1").map_err(SettingsError::Internal)?;
+        }
+        Ok(Self { shared, prior, active })
+    }
+
+    fn restore_locked(&mut self, core: &mut crate::hub::Core) {
+        if self.active {
+            let val = self.prior.as_deref().unwrap_or("0");
+            let _ = core.store.meta_set("review.paused", val);
+            self.active = false;
+        }
+    }
+}
+
+impl Drop for PauseGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let mut core = self.shared.lock();
+            self.restore_locked(&mut core);
+        }
+    }
+}
+
 /// Move data from `review.lua` into `settings.json`, verifying `settings_base`
 /// and `lua_base` from the preview, pausing Review during the write, backing
 /// up both files to `.history/`, and validating before writing. Moved values
 /// stay in `review.lua` behind a header comment so rollback to an older hub
 /// still works.
 pub fn apply(shared: &Shared, settings_base: Option<&str>, lua_base: Option<&str>) -> Result<Value, SettingsError> {
+    apply_with_writer(shared, settings_base, lua_base, write)
+}
+
+fn apply_with_writer(
+    shared: &Shared,
+    settings_base: Option<&str>,
+    lua_base: Option<&str>,
+    write_fn: impl Fn(&std::path::Path, &str) -> anyhow::Result<()>,
+) -> Result<Value, SettingsError> {
     let (Some(want_settings), Some(want_lua)) = (settings_base, lua_base) else {
         return Err(SettingsError::Bad { error: "migration apply requires settings_base and lua_base from preview".into(), key: None });
     };
@@ -195,33 +241,12 @@ pub fn apply(shared: &Shared, settings_base: Option<&str>, lua_base: Option<&str
         }));
     }
 
-    // Pause Review while migrating; record prior state so we restore it after.
-    let prior_paused: Option<String> = {
-        let mut core = shared.lock();
-        let prev = core.store.meta_get("review.paused").map_err(SettingsError::Internal)?;
-        if prev.as_deref() != Some("1") {
-            core.store.meta_set("review.paused", "1").map_err(SettingsError::Internal)?;
-        }
-        prev
-    };
-
-    let restore_pause = |shared: &Shared, prior: &Option<String>| {
-        if prior.as_deref() != Some("1") {
-            let mut core = shared.lock();
-            if let Some(val) = prior {
-                let _ = core.store.meta_set("review.paused", val);
-            } else {
-                let _ = core.store.meta_set("review.paused", "0");
-            }
-        }
-    };
+    // Pause Review while migrating; PauseGuard restores prior state on every exit path.
+    let mut pause_guard = PauseGuard::acquire(shared)?;
 
     let mut next_settings = plan.cur_settings.clone();
     let file_patch = json!({ "review": Value::Object(plan.review_patch.clone()) });
-    if let Err(e) = check_checkouts(&file_patch) {
-        restore_pause(shared, &prior_paused);
-        return Err(e);
-    }
+    check_checkouts(&file_patch)?;
     if let (Some(r), Some(over)) = (next_settings.get_mut("review"), file_patch.get("review")) {
         whole(r, over);
     }
@@ -230,14 +255,12 @@ pub fn apply(shared: &Shared, settings_base: Option<&str>, lua_base: Option<&str
 
     // Validate the resulting settings.json before touching any file on disk.
     if let Err(e) = check(&next_settings) {
-        restore_pause(shared, &prior_paused);
         return Err(SettingsError::Bad { error: format!("migration check failed: {e:#}"), key: None });
     }
     if !has_functions {
         // Also ensure Review loads cleanly from settings.json alone.
         let rp = crate::review::config::path();
         if let Err(e) = crate::review::config::from_value(rp, next_settings["review"].clone()) {
-            restore_pause(shared, &prior_paused);
             return Err(SettingsError::Bad { error: format!("standalone Review check failed: {e:#}"), key: None });
         }
     }
@@ -249,32 +272,38 @@ pub fn apply(shared: &Shared, settings_base: Option<&str>, lua_base: Option<&str
     keep(&rp).map_err(SettingsError::Internal)?;
 
     let settings_text = serde_json::to_string_pretty(&next_settings).map_err(|e| SettingsError::Internal(e.into()))? + "\n";
-    write(&sp, &settings_text).map_err(SettingsError::Internal)?;
+    write_fn(&sp, &settings_text).map_err(SettingsError::Internal)?;
     watch_state.note_settings_written(next_settings);
 
     // Never empty review.lua: keep existing values in place behind a comment so
-    // rolling back to an older hub still works.
+    // rolling back to an older hub still works. If this write fails after
+    // settings.json has already been written, still clear caches and emit the
+    // `settings` event for the written keys before returning the error (#18).
+    let mut changed = plan.keys.clone();
     if plan.lua_annotated
         && let Some(existing) = plan.lua_text
     {
         let date = crate::time::now();
         let day = date.get(..10).unwrap_or(&date);
         let annotated = format!("{MOVED_HEADER_PREFIX}{day} (kept here so an older hub still works)\n{existing}");
-        write(&rp, &annotated).map_err(SettingsError::Internal)?;
+        if let Err(e) = write_fn(&rp, &annotated) {
+            let mut core = shared.lock();
+            pause_guard.restore_locked(&mut core);
+            core.build.config = None;
+            core.review.config = None;
+            core.build.check_now.notify_one();
+            core.review.check_now.notify_one();
+            core.settings_changed(&changed);
+            core.live_changed();
+            return Err(SettingsError::Internal(e));
+        }
         watch_state.note_lua_written();
-    }
-
-    let mut changed = plan.keys.clone();
-    if plan.lua_annotated {
         changed.push("file:review.lua".into());
     }
 
     let version = {
         let mut core = shared.lock();
-        if prior_paused.as_deref() != Some("1") {
-            let val = prior_paused.as_deref().unwrap_or("0");
-            let _ = core.store.meta_set("review.paused", val);
-        }
+        pause_guard.restore_locked(&mut core);
         core.build.config = None;
         core.review.config = None;
         core.build.check_now.notify_one();
@@ -427,5 +456,61 @@ mod tests {
         // Writing $fn directly via registry validation is rejected.
         let fn_patch = json!({ "review": { "effort": { "review": { "$fn": "by_size" } } } });
         assert!(crate::settings::registry::validate_patch(fn_patch.as_object().unwrap()).is_err());
+    }
+
+    #[test]
+    fn failed_writes_restore_pause_and_emit_event_for_written_settings_json() {
+        let _lock = ENV_LOCK.blocking_lock();
+        let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-migrate-fail-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        let cfg = dir.0.join("cfg");
+        let repo = dir.0.join("repo");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let sp = cfg.join("settings.json");
+        let rp = cfg.join("review.lua");
+        let bp = cfg.join("build.lua");
+        let _env = EnvGuard::set(&[("WH_CONFIG", Some(&cfg)), ("WH_SETTINGS", Some(&sp)), ("WH_REVIEW_CONFIG", Some(&rp)), ("WH_BUILD_CONFIG", Some(&bp))]);
+
+        std::fs::write(&rp, format!("return {{\n  repos = {{ [\"acme/api\"] = {{ checkout = {:?} }} }},\n  poll_seconds = 75,\n}}\n", repo.display().to_string())).unwrap();
+
+        let store = crate::store::Store::open(&dir.0.join("wh.db")).unwrap();
+        let keys = crate::record::Keyring::open(&dir.0.join("keys")).unwrap();
+        let mut core = crate::hub::Core::new(store, keys, "you").unwrap();
+        core.store.meta_set("review.paused", "0").unwrap();
+        let shared = Shared::new(core);
+
+        // 1. If writing settings.json fails, Review must not remain paused.
+        let dry1 = preview().unwrap();
+        let err1 = apply_with_writer(&shared, dry1["settings_base"].as_str(), dry1["lua_base"].as_str(), |_, _| anyhow::bail!("disk full")).unwrap_err();
+        assert!(matches!(err1, SettingsError::Internal(_)));
+        assert_eq!(shared.lock().store.meta_get("review.paused").unwrap().as_deref(), Some("0"), "pause must be restored after settings.json write failure");
+
+        // 2. If settings.json succeeds and review.lua write fails, Review pause
+        //    is restored AND a `settings` event is emitted for what was written.
+        let mut rx = shared.lock().events.subscribe();
+        let ver_before = shared.lock().settings_version;
+        let dry2 = preview().unwrap();
+        let sp_ref = sp.clone();
+        let err2 =
+            apply_with_writer(
+                &shared,
+                dry2["settings_base"].as_str(),
+                dry2["lua_base"].as_str(),
+                |p, text| {
+                    if p == sp_ref { write(p, text) } else { anyhow::bail!("review.lua read-only") }
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err2, SettingsError::Internal(_)));
+        assert_eq!(shared.lock().store.meta_get("review.paused").unwrap().as_deref(), Some("0"), "pause must be restored after review.lua write failure");
+        assert!(shared.lock().settings_version > ver_before, "settings_version must bump for written settings.json");
+        let mut saw_settings_event = false;
+        while let Ok(ev) = rx.try_recv() {
+            if ev["type"] == "settings" && ev["changed"].as_array().is_some_and(|a| a.iter().any(|k| k == "review.poll_seconds")) {
+                saw_settings_event = true;
+            }
+        }
+        assert!(saw_settings_event, "must emit settings event for keys written to settings.json even when review.lua write fails");
     }
 }
