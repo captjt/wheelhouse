@@ -26,6 +26,7 @@ import { isAnswerableKind } from "./keymap";
 import { ago, go, lastList, store, useHub } from "./live";
 import { InlineMd, Kbd, Sheet, useKeys, useMenu, usePhone, useToast, type MenuItem } from "./ui";
 import { rowMenu, swipeEnd } from "./views";
+import { DisplayMenu } from "./Display";
 import { LargeTitle, SwipeRow, type SwipeAction } from "./mobile";
 import { StaleChip, usePane } from "./Pane";
 import { QuestionPicker } from "./Picker";
@@ -875,6 +876,7 @@ export function InboxView() {
         <span className="spacer" />
         {counts.waiting > 0 && <span className="inbox-sum blocked">{counts.waiting} waiting on you</span>}
         {counts.error > 0 && <span className="inbox-sum error">{counts.error} failed</span>}
+        {!phone && <DisplayMenu />}
       </header>
       <LargeTitle title="Inbox" count={counts.waiting} />
       {showToolbar && (

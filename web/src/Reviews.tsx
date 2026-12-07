@@ -4,6 +4,7 @@ import { IconChevronDown, IconExternal, IconIssue, IconPause, IconPlay, IconPR, 
 import { ago, agoLong, stamp, useHub } from "./live";
 import { InlineMd, Modal, Prose, useToast } from "./ui";
 import { LargeTitle } from "./mobile";
+import { DisplayMenu } from "./Display";
 import { UNDO_MS, cancelDelayedAction, scheduleDelayedAction, usePendingActions } from "./undo";
 
 export const reviewPostActionKey = (fullKey: string) => `review-post:${fullKey}`;
@@ -416,6 +417,7 @@ export function ReviewsView() {
             </button>
           </>
         )}
+        <DisplayMenu />
       </header>
       <LargeTitle title="Reviews" count={live} />
       {rv?.enabled && (

@@ -6,13 +6,13 @@ import { DocketScreen } from "./Docket";
 import { InboxView } from "./Inbox";
 import { DEFAULT_ROUTE, GO_MAP, SNOOZE_STORAGE_KEY, hasUrgent, isNavActive, needsYouCount } from "./keymap";
 import { keepOnScreen } from "./viewport";
-import { IconActive, IconAgents, IconBuild, IconDone, IconHook, IconInbox, IconIssue, IconLayers, IconMemory, IconMenu, IconMonitor, IconMoon, IconChart, IconPlus, IconPR, IconSearch, IconSettings, IconSun, IconTeam, Logo, SessionIcon } from "./icons";
+import { IconActive, IconAgents, IconBuild, IconDisplay, IconDone, IconHook, IconInbox, IconIssue, IconLayers, IconMemory, IconMenu, IconMonitor, IconMoon, IconChart, IconPlus, IconPR, IconSearch, IconSettings, IconSun, IconTeam, Logo, SessionIcon } from "./icons";
 import { TeamView } from "./Team";
 import { ReviewsView } from "./Reviews";
 import { RecapView } from "./Recap";
 import { MemoryView } from "./Memory";
 import { BuildsView } from "./Builds";
-import { HubProvider, LiveProvider, go, useClock, useHub, useRoute, useTheme, type Theme } from "./live";
+import { HubProvider, LiveProvider, go, useChanges, useClock, useHub, useRoute, useTheme, type Theme } from "./live";
 import { NewDocket, Palette, StartAgent } from "./Palette";
 import { PaneProvider } from "./Pane";
 import { PushHint, registerWorker } from "./Push";
@@ -20,7 +20,9 @@ import { Catch, ToastProvider, typing, usePhone, useToast } from "./ui";
 import { MoreSheet, TabBar, nav, popBack, tabs, usePullToRefresh, useScrolledViews, useSwipeBack } from "./mobile";
 import { lastList } from "./live";
 import { post } from "./api";
-import { AgentsView, DocketListView } from "./views";
+import { AgentsView, DocketListView, SavedViewScreen } from "./views";
+import { SidebarCustomizeModal, resolveSidebarOrder } from "./Display";
+import { landingToPath, loadUiPrefs, matchesSavedView, uiChangedInEvent, useUiPrefsDom } from "./uiPrefs";
 import { SettingsView } from "./Settings";
 import { HoldDialog, RefusedDialog } from "./Verify";
 import { ShareView } from "./Share";
@@ -113,6 +115,7 @@ function RouteView({ route }: { route: string[] }) {
   if (page === "team") return <TeamView />;
   if (page === "settings") return <SettingsView section={route[1]} />;
   if (page === "share") return <ShareView staged={route[1]} />;
+  if (page === "saved" && route[1]) return <SavedViewScreen id={route[1]} />;
   if (page === "session" && route[1]) {
     const s = route[1];
     return (
@@ -163,9 +166,18 @@ function App() {
   const [creating, setCreating] = useState<false | "blank" | "linear" | "agent" | "call">(false);
   const [drawer, setDrawer] = useState(false);
   const [more, setMore] = useState(false);
+  const [customizeOpen, setCustomizeOpen] = useState(false);
   const [snoozeTick, setSnoozeTick] = useState(0);
   const phone = usePhone();
-  const page = route[0] || "inbox";
+  const prefs = useUiPrefsDom(phone);
+  useChanges((c) => {
+    if (c.all || c.refresh || (c.types.has("settings") && uiChangedInEvent(c.settingsChanged))) {
+      void loadUiPrefs();
+    }
+  });
+  const landingPath = landingToPath(phone ? prefs.phone.landing : prefs.desktop.landing);
+  const effectiveRoute = route.length > 0 ? route : routeOf(landingPath);
+  const page = effectiveRoute[0] || "inbox";
 
   const needsCount = useMemo(() => needsYouCount(hub.state), [hub.state, snoozeTick, clock]);
   const urgentAlert = useMemo(() => hasUrgent(hub.state), [hub.state, snoozeTick, clock]);
@@ -211,15 +223,22 @@ function App() {
   // Where a docket goes back to: the view it was opened from, whichever.
   useEffect(() => {
     if (page === "d") return;
-    const path = route.length ? `/${route.map(encodeURIComponent).join("/")}` : DEFAULT_ROUTE;
+    const path = effectiveRoute.length ? `/${effectiveRoute.map(encodeURIComponent).join("/")}` : landingPath;
     const titles: Record<string, string> = { share: "Share", inbox: "Inbox", reviews: "Reviews", builds: "Builds", recap: "Recap", memory: "Memory", agents: "Agents", team: "Team", settings: "Settings" };
     const views: Record<string, string> = { active: "Active", all: "All dockets", done: "Done" };
-    const title = page === "session" ? route[1] : page === "view" ? views[route[1] || "active"] : titles[page];
+    const title =
+      page === "session"
+        ? effectiveRoute[1]
+        : page === "saved"
+          ? (prefs.views.find((v) => v.id === effectiveRoute[1])?.name ?? effectiveRoute[1])
+          : page === "view"
+            ? views[effectiveRoute[1] || "active"]
+            : titles[page];
     if (!title) return;
     if (lastList.path !== path) lastList.ids = [];
-    lastList.path = path === "/" ? DEFAULT_ROUTE : path;
+    lastList.path = path === "/" ? landingPath : path;
     lastList.title = title;
-  }, [route.join("/")]);
+  }, [effectiveRoute.join("/"), landingPath, prefs.views]);
 
   // Global keys: ⌘K or / for the palette, ⌘, for Settings, C to create, G then a letter to go.
   const pending = useRef<number | null>(null);
@@ -255,7 +274,7 @@ function App() {
     return () => window.removeEventListener("keydown", on);
   }, []);
 
-  const context = page === "d" && route[1] ? hub.byId.get(route[1]) : undefined;
+  const context = page === "d" && effectiveRoute[1] ? hub.byId.get(effectiveRoute[1]) : undefined;
   const closePalette = useCallback(() => setPalette(false), []);
   const openNew = useCallback(() => setCreating("blank"), []);
   const openNewLinear = useCallback(() => setCreating("linear"), []);
@@ -267,23 +286,43 @@ function App() {
     for (const d of hub.state?.dockets ?? []) if (isOpen(d) && d.agent?.rex_session) m.set(d.agent.rex_session, (m.get(d.agent.rex_session) ?? 0) + 1);
     return [...m.entries()].sort((a, b) => a[0].localeCompare(b[0]));
   }, [hub.state]);
+  const desktopSessions = useMemo(() => {
+    const hidden = new Set(prefs.desktop.hidden_sessions);
+    const pinIdx = new Map(prefs.desktop.pinned_sessions.map((s, i) => [s, i]));
+    return sessions
+      .filter(([s]) => !hidden.has(s))
+      .sort((a, b) => {
+        const pa = pinIdx.has(a[0]) ? pinIdx.get(a[0])! : Number.POSITIVE_INFINITY;
+        const pb = pinIdx.has(b[0]) ? pinIdx.get(b[0])! : Number.POSITIVE_INFINITY;
+        if (pa !== pb) return pa - pb;
+        return a[0].localeCompare(b[0]);
+      });
+  }, [sessions, prefs.desktop.pinned_sessions, prefs.desktop.hidden_sessions]);
+  const pinnedViews = useMemo(() => {
+    const byId = new Map(prefs.views.map((v) => [v.id, v]));
+    return prefs.desktop.pinned_views
+      .map((id) => byId.get(id))
+      .filter((v): v is NonNullable<typeof v> => !!v);
+  }, [prefs.views, prefs.desktop.pinned_views]);
+  const orderedNavIds = useMemo(() => resolveSidebarOrder(prefs.desktop.sidebar_order), [prefs.desktop.sidebar_order]);
+  const hiddenNavSet = useMemo(() => new Set(prefs.desktop.sidebar_hidden), [prefs.desktop.sidebar_hidden]);
   const counts = useMemo(() => {
     const ds = hub.state?.dockets ?? [];
     return { active: ds.filter(isOpen).length, agents: hub.state?.agents.length ?? 0 };
   }, [hub.state]);
 
-  const here = route.join("/");
+  const here = effectiveRoute.join("/");
   const item = (path: string, label: string, icon: React.ReactNode, count?: number, alert?: boolean) => (
-    <a className={`nav-item${isNavActive(path, here) ? " on" : ""}`} href={`#${path}`}>
+    <a key={path} className={`nav-item${isNavActive(path, here) ? " on" : ""}`} href={`#${path}`}>
       {icon}
-      <span>{label}</span>
+      <span className="nav-label">{label}</span>
       {!!count && <span className={`nav-count${alert ? " alert" : ""}`}>{count}</span>}
     </a>
   );
 
-  const docket = page === "d" && route[1] ? route[1] : null;
-  const onDocket = docket ? (route[2] === "changes" ? changes(docket) : <DocketScreen key={docket} id={docket} />) : null;
-  const main = onDocket ?? <RouteView route={route} />;
+  const docket = page === "d" && effectiveRoute[1] ? effectiveRoute[1] : null;
+  const onDocket = docket ? (effectiveRoute[2] === "changes" ? changes(docket) : <DocketScreen key={docket} id={docket} />) : null;
+  const main = onDocket ?? <RouteView route={effectiveRoute} />;
   // A flavored hub (Wheelhouse Dev) has the runtimes, Linear, hooks and push
   // off on purpose: no hints to turn them on, and a calm line instead of an error.
   const conn = hub.state ? connLine(hub.state) : null;
@@ -337,13 +376,14 @@ function App() {
       {hub.dialog?.kind === "refused" && <RefusedDialog key={hub.dialog.id} id={hub.dialog.id} onClose={closeDialog} />}
       {hub.dialog?.kind === "hold" && <HoldDialog key={hub.dialog.id} id={hub.dialog.id} onClose={closeDialog} />}
       {hub.dialog?.kind === "agent" && <StartAgent key={`${hub.dialog.id}:${hub.dialog.prompt ?? ""}`} id={hub.dialog.id} prompt={hub.dialog.prompt} onClose={closeDialog} />}
+      {customizeOpen && <SidebarCustomizeModal onClose={() => setCustomizeOpen(false)} />}
     </>
   );
 
   if (phone)
     return (
       <PhoneApp
-        route={route}
+        route={effectiveRoute}
         docket={docket}
         here={here}
         tabItems={tabs({ inbox: needsCount, urgent: urgentAlert, reviews: reviewAlerts || reviewCount, reviewAlerts: reviewAlerts > 0, builds: buildAlerts || buildCount, buildAlerts: buildAlerts > 0, active: counts.active })}
@@ -358,11 +398,41 @@ function App() {
       />
     );
 
+  const renderPrimaryNav = (id: string) => {
+    switch (id) {
+      case "inbox":
+        return item("/inbox", "Inbox", <IconInbox size={15} />, needsCount, urgentAlert);
+      case "reviews":
+        return item("/reviews", "Reviews", <IconPR size={15} />, reviewAlerts || reviewCount, reviewAlerts > 0);
+      case "builds":
+        return item("/builds", "Builds", <IconBuild size={15} />, buildAlerts || buildCount, buildAlerts > 0);
+      case "active":
+        return item("/view/active", "Active", <IconActive size={15} />, counts.active);
+      case "all":
+        return item("/view/all", "All dockets", <IconLayers size={15} />);
+      case "done":
+        return item("/view/done", "Done", <IconDone size={15} />);
+      case "agents":
+        return item("/agents", "Agents", <IconAgents size={15} />, counts.agents);
+      case "team":
+        return hub.state?.team?.workspace
+          ? item("/team", hub.state.team.workspace.name, <IconTeam size={15} />, hub.state.team.dockets?.length, !hub.state.team.online || (hub.state.team.outbox ?? []).some((o) => o.status !== "queued"))
+          : null;
+      case "memory":
+        return item("/memory", "Memory", <IconMemory size={15} />);
+      case "recap":
+        return item("/recap", "Recap", <IconChart size={15} />);
+      default:
+        return null;
+    }
+  };
+  const pinnedSessionSet = new Set(prefs.desktop.pinned_sessions);
+
   return (
     <div className={`app${drawer ? " nav-open" : ""}`}>
       <aside className="sidebar">
         <div className="side-top">
-          <a className="workspace" href={`#${DEFAULT_ROUTE}`}>
+          <a className="workspace" href={`#${landingPath || DEFAULT_ROUTE}`}>
             <span className="ws-logo">
               <Logo size={14} />
             </span>
@@ -378,25 +448,34 @@ function App() {
           </button>
         </div>
         <nav className="nav">
-          {item("/inbox", "Inbox", <IconInbox size={15} />, needsCount, urgentAlert)}
-          {item("/reviews", "Reviews", <IconPR size={15} />, reviewAlerts || reviewCount, reviewAlerts > 0)}
-          {item("/builds", "Builds", <IconBuild size={15} />, buildAlerts || buildCount, buildAlerts > 0)}
-          {item("/view/active", "Active", <IconActive size={15} />, counts.active)}
-          {item("/view/all", "All dockets", <IconLayers size={15} />)}
-          {item("/view/done", "Done", <IconDone size={15} />)}
-          {item("/agents", "Agents", <IconAgents size={15} />, counts.agents)}
-          {hub.state?.team?.workspace && item("/team", hub.state.team.workspace.name, <IconTeam size={15} />, hub.state.team.dockets?.length, !hub.state.team.online || (hub.state.team.outbox ?? []).some((o) => o.status !== "queued"))}
-          {item("/memory", "Memory", <IconMemory size={15} />)}
-          {item("/recap", "Recap", <IconChart size={15} />)}
+          {orderedNavIds.filter((id) => !hiddenNavSet.has(id)).map((id) => renderPrimaryNav(id))}
         </nav>
-        {sessions.length > 0 && (
+        {pinnedViews.length > 0 && (
+          <>
+            <div className="nav-section">Views</div>
+            <nav className="nav">
+              {pinnedViews.map((v) => {
+                const count = (hub.state?.dockets ?? []).filter((d) => matchesSavedView(d, v, hub.state)).length;
+                return (
+                  <a key={v.id} className={`nav-item${here === `saved/${v.id}` ? " on" : ""}`} href={`#/saved/${encodeURIComponent(v.id)}`}>
+                    <IconLayers size={14} />
+                    <span className="nav-label">{v.name}</span>
+                    {count > 0 && <span className="nav-count">{count}</span>}
+                  </a>
+                );
+              })}
+            </nav>
+          </>
+        )}
+        {desktopSessions.length > 0 && (
           <>
             <div className="nav-section">Sessions</div>
             <nav className="nav">
-              {sessions.map(([s, n]) => (
+              {desktopSessions.map(([s, n]) => (
                 <a key={s} className={`nav-item${here === `session/${s}` ? " on" : ""}`} href={`#/session/${encodeURIComponent(s)}`}>
                   <SessionIcon name={s} />
-                  <span>{s}</span>
+                  <span className="nav-label">{s}</span>
+                  {pinnedSessionSet.has(s) && <span className="nav-pin-dot" title="Pinned session" />}
                   <span className="nav-count">{n}</span>
                 </a>
               ))}
@@ -404,7 +483,13 @@ function App() {
           </>
         )}
         <span className="spacer-v" />
-        <nav className="nav nav-foot">{item("/settings", "Settings", <IconSettings size={15} />)}</nav>
+        <nav className="nav nav-foot">
+          <button type="button" className="nav-item" onClick={() => setCustomizeOpen(true)}>
+            <IconDisplay size={15} />
+            <span className="nav-label">Customize</span>
+          </button>
+          {item("/settings", "Settings", <IconSettings size={15} />)}
+        </nav>
         <div className="side-foot">{foot}</div>
       </aside>
       <div className="scrim" onClick={() => setDrawer(false)} />

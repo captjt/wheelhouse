@@ -4,6 +4,7 @@ import { IconBuild, IconChevronDown, IconExternal, IconPause, IconPlay, LiveIcon
 import { ago, useHub } from "./live";
 import { InlineMd, useMenu, useToast } from "./ui";
 import { LargeTitle } from "./mobile";
+import { DisplayMenu } from "./Display";
 
 /** What a Build is doing, in a few words. */
 export function buildPhase(t: BuildTask): string {
@@ -242,6 +243,7 @@ export function BuildsView() {
             {bs.paused ? <IconPlay size={13} /> : <IconPause size={13} />} <span className="rv-btn-label">{bs.paused ? "Resume" : "Pause"}</span>
           </button>
         )}
+        <DisplayMenu />
       </header>
       <LargeTitle title="Builds" count={live} />
       {bs && (
