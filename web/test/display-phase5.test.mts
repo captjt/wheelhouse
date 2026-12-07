@@ -10,10 +10,16 @@ import {
   DEFAULT_DESKTOP_PREFS,
   DEFAULT_PHONE_PREFS,
   DEFAULT_UI_PREFS,
+  deleteCustomView,
   docketRepo,
+  getUiPrefsSnapshot,
   landingToPath,
+  loadUiPrefs,
   matchesSavedView,
   normalizeUiResponse,
+  resetUiProfile,
+  saveCustomView,
+  saveUiPref,
   slugifyViewId,
   sortDocketsByOrder,
   uiChangedInEvent,
@@ -436,4 +442,92 @@ test("slugifyViewId produces valid lowercase slugs, avoids built-ins and duplica
   const longSlug = slugifyViewId("a".repeat(80), new Set());
   assert.ok(longSlug.length >= 1 && longSlug.length <= 48);
   assert.match(longSlug, /^[a-z0-9-]+$/);
+});
+
+// ---- B1: POST /api/settings payload shape + failure revert ----
+
+test("B1: saveUiPref, resetUiProfile, saveCustomView, deleteCustomView post top-level {ui} and revert on failure", async () => {
+  const calls: Array<{ url: string; method: string; body: Record<string, unknown> | null }> = [];
+  let failNextPost = false;
+  let serverState = {
+    version: 1,
+    desktop: { ...DEFAULT_DESKTOP_PREFS },
+    phone: { ...DEFAULT_PHONE_PREFS },
+    views: [...BUILTIN_VIEWS],
+  };
+
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const method = init?.method ?? "GET";
+    const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : null;
+    calls.push({ url, method, body });
+    if (method === "GET" && url === "/api/views") {
+      return new Response(JSON.stringify(serverState), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    if (method === "POST" && url === "/api/settings") {
+      if (failNextPost) {
+        failNextPost = false;
+        return new Response(JSON.stringify({ error: "unknown setting settings" }), { status: 400, headers: { "content-type": "application/json" } });
+      }
+      return new Response(JSON.stringify({ ok: true, version: ++serverState.version, changed: ["ui"] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    return new Response("not found", { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    await loadUiPrefs();
+    calls.length = 0;
+
+    // 1. saveUiPref posts top-level { ui: { desktop: ... } } with NO settings wrapper.
+    await saveUiPref("desktop", { density: "compact" });
+    const post1 = calls.find((c) => c.method === "POST");
+    assert.ok(post1, "expected POST /api/settings");
+    assert.equal("settings" in (post1.body ?? {}), false, "must NOT wrap payload in { settings: ... }");
+    assert.deepEqual((post1.body as { ui?: unknown }).ui, { desktop: { density: "compact" } });
+
+    // 2. resetUiProfile posts top-level { ui: { desktop: null } }.
+    calls.length = 0;
+    await resetUiProfile("desktop");
+    const post2 = calls.find((c) => c.method === "POST");
+    assert.ok(post2);
+    assert.equal("settings" in (post2.body ?? {}), false);
+    assert.deepEqual((post2.body as { ui?: unknown }).ui, { desktop: null });
+
+    // 3. saveCustomView posts top-level { ui: { views: [...], desktop: { pinned_views: [...] } } }.
+    calls.length = 0;
+    const customView: SavedView = {
+      id: "my-api",
+      name: "My API",
+      builtin: false,
+      filters: { repo: "acme/api", needs_me: false, stalled: false },
+      group_by: "repo",
+      order_by: "updated",
+      layout: "list",
+    };
+    await saveCustomView(customView, true);
+    const post3 = calls.find((c) => c.method === "POST");
+    assert.ok(post3);
+    assert.equal("settings" in (post3.body ?? {}), false);
+    assert.ok(Array.isArray((post3.body as { ui?: { views?: unknown[] } }).ui?.views));
+    assert.equal((post3.body as { ui?: { views?: Array<{ id: string }> } }).ui?.views?.[0]?.id, "my-api");
+
+    // 4. deleteCustomView posts top-level { ui: { views: [], desktop: { pinned_views: [...] } } }.
+    calls.length = 0;
+    await deleteCustomView("my-api");
+    const post4 = calls.find((c) => c.method === "POST");
+    assert.ok(post4);
+    assert.equal("settings" in (post4.body ?? {}), false);
+    assert.deepEqual((post4.body as { ui?: { views?: unknown[] } }).ui?.views, []);
+
+    // 5. Failed save reverts optimistic state immediately and throws (never hides silently).
+    failNextPost = true;
+    await assert.rejects(() => saveUiPref("desktop", { density: "comfortable" }), /unknown setting/);
+    assert.equal(getUiPrefsSnapshot().prefs.desktop.density, "default", "failed save must revert optimistic density immediately");
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
 });

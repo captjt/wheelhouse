@@ -302,3 +302,75 @@ import Testing
     #expect(Place.sidebarId(for: .saved("waiting-on-me")) == nil)
     #expect(Place.sidebarId(for: .session("wheelhouse")) == nil)
 }
+
+@MainActor
+@Test func b1UiPrefsPostsTopLevelUiWithoutSettingsWrapperAndRevertsOnFailure() async throws {
+    let prefs = UiPrefs()
+    var posted: [(path: String, body: [String: Any])] = []
+    var errors: [String] = []
+    var failNext = false
+
+    let defaultPayload = try JSON.parse(Data(#"{"version":1,"desktop":{},"views":[]}"#.utf8))
+    let transport = UiPrefs.Transport(
+        get: { _ in defaultPayload },
+        post: { path, body in
+            posted.append((path, body))
+            if failNext {
+                failNext = false
+                throw HubError(message: "unknown setting settings", status: 400)
+            }
+            return try JSON.parse(Data(#"{"ok":true,"version":2,"changed":["ui"]}"#.utf8))
+        },
+        reportError: { msg in errors.append(msg) }
+    )
+
+    // 1. saveDesktop posts top-level { "ui": { "desktop": ... } } (NO "settings" wrapper).
+    await prefs.saveDesktop(["density": "compact"], transport: transport)
+    #expect(posted.count == 1)
+    #expect(posted[0].path == "/api/settings")
+    #expect(posted[0].body["settings"] == nil)
+    let ui1 = try #require(posted[0].body["ui"] as? [String: Any])
+    let desk1 = try #require(ui1["desktop"] as? [String: Any])
+    #expect(desk1["density"] as? String == "compact")
+
+    // 2. resetDesktop posts top-level { "ui": { "desktop": NSNull() } }.
+    await prefs.resetDesktop(transport: transport)
+    #expect(posted.count == 2)
+    #expect(posted[1].body["settings"] == nil)
+    let ui2 = try #require(posted[1].body["ui"] as? [String: Any])
+    #expect(ui2["desktop"] is NSNull)
+
+    // 3. saveCustomView posts top-level { "ui": { "views": [...], "desktop": { "pinned_views": [...] } } }.
+    let custom = SavedView(
+        id: "my-api",
+        name: "API work",
+        builtin: false,
+        filters: SavedViewFilters(repo: "acme/api"),
+        groupBy: .repo,
+        orderBy: .updated,
+        layout: .list
+    )
+    await prefs.saveCustomView(custom, pin: true, transport: transport)
+    #expect(posted.count == 3)
+    #expect(posted[2].body["settings"] == nil)
+    let ui3 = try #require(posted[2].body["ui"] as? [String: Any])
+    let views3 = try #require(ui3["views"] as? [[String: Any]])
+    #expect(views3.count == 1)
+    #expect(views3[0]["id"] as? String == "my-api")
+
+    // 4. deleteCustomView posts top-level { "ui": { "views": [], "desktop": { "pinned_views": [...] } } }.
+    await prefs.deleteCustomView(id: "my-api", transport: transport)
+    #expect(posted.count == 4)
+    #expect(posted[3].body["settings"] == nil)
+    let ui4 = try #require(posted[3].body["ui"] as? [String: Any])
+    let views4 = try #require(ui4["views"] as? [[String: Any]])
+    #expect(views4.isEmpty)
+
+    // 5. Failed save reverts desktop state immediately and reports an error (never silently).
+    failNext = true
+    #expect(prefs.desktop.density == .default)
+    await prefs.saveDesktop(["density": "comfortable"], transport: transport)
+    #expect(prefs.desktop.density == .default)
+    #expect(prefs.lastError != nil)
+    #expect(errors.count == 1)
+}

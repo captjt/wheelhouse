@@ -371,7 +371,7 @@ function subscribe(fn: () => void): () => void {
   };
 }
 
-function getSnapshot(): StoreState {
+export function getUiPrefsSnapshot(): StoreState {
   return snapshot;
 }
 
@@ -391,30 +391,43 @@ export async function saveUiPref(
   profile: "desktop" | "phone",
   patch: Partial<DesktopPrefs> | Partial<PhonePrefs>,
 ): Promise<UiViewsResponse> {
-  // Optimistic update for snappy UI response.
+  const prev = snapshot.prefs;
+  // Optimistic update for snappy UI response; reverted immediately if the server rejects.
   const optimistic: UiViewsResponse = {
-    ...snapshot.prefs,
-    desktop: profile === "desktop" ? { ...snapshot.prefs.desktop, ...(patch as Partial<DesktopPrefs>) } : snapshot.prefs.desktop,
-    phone: profile === "phone" ? { ...snapshot.prefs.phone, ...(patch as Partial<PhonePrefs>) } : snapshot.prefs.phone,
+    ...prev,
+    desktop: profile === "desktop" ? { ...prev.desktop, ...(patch as Partial<DesktopPrefs>) } : prev.desktop,
+    phone: profile === "phone" ? { ...prev.phone, ...(patch as Partial<PhonePrefs>) } : prev.phone,
   };
   emit({ prefs: optimistic, loaded: true });
-  await post("/api/settings", { settings: { ui: { [profile]: patch } } });
+  try {
+    await post("/api/settings", { ui: { [profile]: patch } });
+  } catch (err) {
+    emit({ prefs: prev, loaded: true });
+    throw err;
+  }
   return loadUiPrefs();
 }
 
 export async function resetUiProfile(profile: "desktop" | "phone"): Promise<UiViewsResponse> {
+  const prev = snapshot.prefs;
   const optimistic: UiViewsResponse = {
-    ...snapshot.prefs,
-    desktop: profile === "desktop" ? { ...DEFAULT_DESKTOP_PREFS } : snapshot.prefs.desktop,
-    phone: profile === "phone" ? { ...DEFAULT_PHONE_PREFS } : snapshot.prefs.phone,
+    ...prev,
+    desktop: profile === "desktop" ? { ...DEFAULT_DESKTOP_PREFS } : prev.desktop,
+    phone: profile === "phone" ? { ...DEFAULT_PHONE_PREFS } : prev.phone,
   };
   emit({ prefs: optimistic, loaded: true });
-  await post("/api/settings", { settings: { ui: { [profile]: null } } });
+  try {
+    await post("/api/settings", { ui: { [profile]: null } });
+  } catch (err) {
+    emit({ prefs: prev, loaded: true });
+    throw err;
+  }
   return loadUiPrefs();
 }
 
 export async function saveCustomView(view: SavedView, pin = true): Promise<UiViewsResponse> {
-  const custom = snapshot.prefs.views
+  const prev = snapshot.prefs;
+  const custom = prev.views
     .filter((v) => !v.builtin && v.id !== view.id)
     .map((v) => ({
       id: v.id,
@@ -435,22 +448,26 @@ export async function saveCustomView(view: SavedView, pin = true): Promise<UiVie
     layout: view.layout,
   };
   custom.push(cleanView);
-  const pinned = pin && !snapshot.prefs.desktop.pinned_views.includes(view.id)
-    ? [...snapshot.prefs.desktop.pinned_views, view.id]
-    : snapshot.prefs.desktop.pinned_views;
-  await post("/api/settings", {
-    settings: {
+  const pinned = pin && !prev.desktop.pinned_views.includes(view.id)
+    ? [...prev.desktop.pinned_views, view.id]
+    : prev.desktop.pinned_views;
+  try {
+    await post("/api/settings", {
       ui: {
         views: custom,
         ...(pin ? { desktop: { pinned_views: pinned } } : {}),
       },
-    },
-  });
+    });
+  } catch (err) {
+    emit({ prefs: prev, loaded: true });
+    throw err;
+  }
   return loadUiPrefs();
 }
 
 export async function deleteCustomView(id: string): Promise<UiViewsResponse> {
-  const custom = snapshot.prefs.views
+  const prev = snapshot.prefs;
+  const custom = prev.views
     .filter((v) => !v.builtin && v.id !== id)
     .map((v) => ({
       id: v.id,
@@ -461,21 +478,24 @@ export async function deleteCustomView(id: string): Promise<UiViewsResponse> {
       order_by: v.order_by,
       layout: v.layout,
     }));
-  const pinned = snapshot.prefs.desktop.pinned_views.filter((v) => v !== id);
-  await post("/api/settings", {
-    settings: {
+  const pinned = prev.desktop.pinned_views.filter((v) => v !== id);
+  try {
+    await post("/api/settings", {
       ui: {
         views: custom,
         desktop: { pinned_views: pinned },
       },
-    },
-  });
+    });
+  } catch (err) {
+    emit({ prefs: prev, loaded: true });
+    throw err;
+  }
   return loadUiPrefs();
 }
 
 /** Hook returning live hub-synced UI preferences and save helpers. */
 export function useUiPrefs() {
-  const state = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+  const state = useSyncExternalStore(subscribe, getUiPrefsSnapshot, getUiPrefsSnapshot);
   const reload = useCallback(async () => {
     await loadUiPrefs();
   }, []);

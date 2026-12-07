@@ -911,11 +911,29 @@ final class UiPrefs {
         return "\(String(safeBase.prefix(40)))-\(Int(Date().timeIntervalSince1970) % 10000)"
     }
 
-    /// Fetch resolved display preferences and saved views from `GET /api/views`.
-    func load(hub: HubClient? = nil) async {
+    /// Most recent save error message (nil after a successful load or save).
+    var lastError: String?
+
+    struct Transport {
+        var get: @MainActor (String) async throws -> JSON
+        var post: @MainActor (String, [String: Any]) async throws -> JSON
+        var reportError: @MainActor (String) -> Void
+    }
+
+    private func defaultTransport(hub: HubClient?) -> Transport {
         let client = hub ?? Store.shared.hub
+        return Transport(
+            get: { path in try await client.get(path) },
+            post: { path, body in try await client.post(path, body) },
+            reportError: { msg in Store.shared.toast(msg, error: true) }
+        )
+    }
+
+    /// Fetch resolved display preferences and saved views from `GET /api/views`.
+    func load(hub: HubClient? = nil, transport: Transport? = nil) async {
+        let io = transport ?? defaultTransport(hub: hub)
         do {
-            let json = try await client.get("/api/views")
+            let json = try await io.get("/api/views")
             let parsed = Self.parse(json: json)
             version = parsed.version
             desktop = parsed.desktop
@@ -927,24 +945,45 @@ final class UiPrefs {
     }
 
     /// Optimistically apply a desktop preference patch, persist via `POST /api/settings`, and reload.
-    func saveDesktop(_ patch: [String: Any], hub: HubClient? = nil) async {
-        let client = hub ?? Store.shared.hub
+    /// Reverts and surfaces an error toast if the server refuses the write.
+    func saveDesktop(_ patch: [String: Any], hub: HubClient? = nil, transport: Transport? = nil) async {
+        let io = transport ?? defaultTransport(hub: hub)
+        let prevDesktop = desktop
         applyDesktopPatch(patch)
-        _ = try? await client.post("/api/settings", ["settings": ["ui": ["desktop": patch]]])
-        await load(hub: client)
+        do {
+            _ = try await io.post("/api/settings", ["ui": ["desktop": patch]])
+            lastError = nil
+            await load(hub: hub, transport: io)
+        } catch {
+            desktop = prevDesktop
+            let msg = "Couldn't save display preference: \(error.localizedDescription)"
+            lastError = msg
+            io.reportError(msg)
+        }
     }
 
     /// Reset all `ui.desktop.*` preferences back to hub defaults.
-    func resetDesktop(hub: HubClient? = nil) async {
-        let client = hub ?? Store.shared.hub
+    func resetDesktop(hub: HubClient? = nil, transport: Transport? = nil) async {
+        let io = transport ?? defaultTransport(hub: hub)
+        let prevDesktop = desktop
         desktop = DesktopUiPrefs()
-        _ = try? await client.post("/api/settings", ["settings": ["ui": ["desktop": NSNull()]]])
-        await load(hub: client)
+        do {
+            _ = try await io.post("/api/settings", ["ui": ["desktop": NSNull()]])
+            lastError = nil
+            await load(hub: hub, transport: io)
+        } catch {
+            desktop = prevDesktop
+            let msg = "Couldn't reset display preferences: \(error.localizedDescription)"
+            lastError = msg
+            io.reportError(msg)
+        }
     }
 
     /// Save or update a custom saved view (and optionally pin it in the sidebar).
-    func saveCustomView(_ view: SavedView, pin: Bool = true, hub: HubClient? = nil) async {
-        let client = hub ?? Store.shared.hub
+    func saveCustomView(_ view: SavedView, pin: Bool = true, hub: HubClient? = nil, transport: Transport? = nil) async {
+        let io = transport ?? defaultTransport(hub: hub)
+        let prevDesktop = desktop
+        let prevViews = views
         let clean = SavedView(
             id: view.id,
             name: view.name.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -965,26 +1004,44 @@ final class UiPrefs {
             desktop.pinnedViews = pinned
             uiBody["desktop"] = ["pinned_views": pinned]
         }
-        _ = try? await client.post("/api/settings", ["settings": ["ui": uiBody]])
-        await load(hub: client)
+        do {
+            _ = try await io.post("/api/settings", ["ui": uiBody])
+            lastError = nil
+            await load(hub: hub, transport: io)
+        } catch {
+            desktop = prevDesktop
+            views = prevViews
+            let msg = "Couldn't save view: \(error.localizedDescription)"
+            lastError = msg
+            io.reportError(msg)
+        }
     }
 
     /// Delete a custom saved view and remove it from pinned views.
-    func deleteCustomView(id: String, hub: HubClient? = nil) async {
-        let client = hub ?? Store.shared.hub
+    func deleteCustomView(id: String, hub: HubClient? = nil, transport: Transport? = nil) async {
+        let io = transport ?? defaultTransport(hub: hub)
+        let prevDesktop = desktop
+        let prevViews = views
         let custom = views.filter { !$0.builtin && $0.id != id }
         views = views.filter(\.builtin) + custom
         let pinned = desktop.pinnedViews.filter { $0 != id }
         desktop.pinnedViews = pinned
-        _ = try? await client.post("/api/settings", [
-            "settings": [
+        do {
+            _ = try await io.post("/api/settings", [
                 "ui": [
                     "views": custom.map { $0.toJSONDict() },
                     "desktop": ["pinned_views": pinned],
                 ],
-            ],
-        ])
-        await load(hub: client)
+            ])
+            lastError = nil
+            await load(hub: hub, transport: io)
+        } catch {
+            desktop = prevDesktop
+            views = prevViews
+            let msg = "Couldn't delete view: \(error.localizedDescription)"
+            lastError = msg
+            io.reportError(msg)
+        }
     }
 
     private func applyDesktopPatch(_ patch: [String: Any]) {

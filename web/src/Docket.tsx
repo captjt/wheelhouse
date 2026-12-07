@@ -189,8 +189,12 @@ export function DocketScreen({ id, embedded }: { id: string; embedded?: boolean 
     };
   }, [tabsMenuOpen]);
 
+  const saveUi = (patch: Parameters<typeof saveDesktop>[0]) => {
+    void saveDesktop(patch).catch((e: Error) => toast(e.message || "Couldn't save docket display preference", "error"));
+  };
+
   const toggleInspector = () => {
-    void saveDesktop({ inspector_open: !inspector });
+    saveUi({ inspector_open: !inspector });
   };
 
   const ids = lastList.ids;
@@ -728,7 +732,7 @@ export function DocketScreen({ id, embedded }: { id: string; embedded?: boolean 
               if (idx < 0 || nextIdx < 0 || nextIdx >= orderedIds.length) return;
               const next = [...orderedIds];
               [next[idx], next[nextIdx]] = [next[nextIdx], next[idx]];
-              void saveDesktop({ docket_tabs: next });
+              saveUi({ docket_tabs: next });
             };
 
             const toggleHidden = (tabId: DocketTabId) => {
@@ -740,7 +744,7 @@ export function DocketScreen({ id, embedded }: { id: string; embedded?: boolean 
                 if (remaining.length === 0) return;
                 nextHidden.add(tabId);
               }
-              void saveDesktop({ docket_hidden_tabs: [...nextHidden] });
+              saveUi({ docket_hidden_tabs: [...nextHidden] });
             };
 
             const renderTabButton = (tabId: DocketTabId) => {
@@ -790,7 +794,7 @@ export function DocketScreen({ id, embedded }: { id: string; embedded?: boolean 
                             type="button"
                             className="link-btn"
                             onClick={() =>
-                              void saveDesktop({
+                              saveUi({
                                 docket_tabs: [...DEFAULT_DESKTOP_PREFS.docket_tabs],
                                 docket_hidden_tabs: [],
                               })
