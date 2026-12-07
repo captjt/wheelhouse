@@ -207,12 +207,12 @@ its trust boundary (docs/security.md).
 | `build.prereview.reviewers` | list of agent (`claude`, `codex`, `agy`, `pi`) | `[]` | none | Blind reviewers that read the branch before the PR opens. |
 | `build.effort.build` | effort rule (level or `{by_size, default}`) | none | none | Effort level or PR-size rule used by the builder. |
 | `build.effort.check` | effort rule (level or `{by_size, default}`) | none | none | Effort level or PR-size rule used by the Build checker. |
-| `build.agents.*` | agent config (`program`, `args`, `extra_args`) | none | none | Custom program, args, or extra args (such as model pins) for a Build agent. |
+| `build.agents.*` | agent config (`program`, `args`, `extra_args`) | none | none | Custom program, args, or extra args for a Build agent. (read-only: Reaches outside the wall: edit build.lua yourself) |
 | `review.reviewers` | list of agent (`claude`, `codex`, `agy`, `pi`) | `["claude"]` | none | Blind reviewers that inspect each pull request in their own worktrees. |
 | `review.checker` | agent (`claude`, `codex`, `agy`, `pi`) | `"claude"` | none | Merges reviewer drafts into one review, checks each finding, and rates merge risk. |
 | `review.effort.review` | effort rule (level or `{by_size, default}`) | none | none | Effort level or PR-size rule used by blind reviewers. |
 | `review.effort.check` | effort rule (level or `{by_size, default}`) | none | none | Effort level or PR-size rule used by the Review checker. |
-| `review.agents.*` | agent config (`program`, `args`, `extra_args`) | none | none | Custom program, args, or extra args (such as model pins) for a Review agent. |
+| `review.agents.*` | agent config (`program`, `args`, `extra_args`) | none | none | Custom program, args, or extra args for a Review agent. (read-only: Reaches outside the wall: edit review.lua yourself) |
 
 ### Costs
 
@@ -233,11 +233,11 @@ its trust boundary (docs/security.md).
 | `build.poll_seconds` | seconds (30..3600) | `180` | `WH_BUILD_POLL_SECONDS` | How often Build polls GitHub and Linear for labeled or cycle issues, in seconds. |
 | `build.update` | `merge` \| `rebase` | `"merge"` | none | How a round catches up with its base branch: merge or rebase. |
 | `build.branch_prefix` | text | `"wh/"` | none | Prefix added to branches Build creates. |
-| `build.wall.mcp` | boolean | `false` | none | Lets configured MCP servers run inside Build builder and checker panes. |
+| `build.wall.mcp` | boolean | `false` | none | Lets configured MCP servers run inside Build builder and checker panes. (read-only: Reaches outside the wall: edit build.lua yourself) |
 | `build.pr.draft` | boolean | `true` | none | Opens new Build pull requests as drafts for you to mark ready. |
 | `build.pr.reviewers` | list of text | `[]` | none | GitHub logins requested as reviewers when a Build PR opens. |
-| `build.path` | list of folder path | none | none | Folders placed first on Build agents' PATH (defaults to Review's PATH). |
-| `build.caches` | list of folder path | none | none | Writable cache folders for Build agents (defaults to Review's caches). |
+| `build.path` | list of folder path | none | none | Folders placed first on Build agents' PATH (defaults to Review's PATH). (read-only: Reaches outside the wall: edit build.lua yourself) |
+| `build.caches` | list of folder path | none | none | Writable cache folders for Build agents (defaults to Review's caches). (read-only: Reaches outside the wall: edit build.lua yourself) |
 | `build.sources.github.label` | text | none | none | GitHub issue label that starts a Build on an issue assigned to you. |
 | `build.sources.linear.teams.*` | text | none | none | Maps a Linear team key to the repo its issues build into. |
 | `build.sources.linear.label` | text | none | none | Linear issue label that starts a Build on an issue assigned to you. |
@@ -282,9 +282,9 @@ its trust boundary (docs/security.md).
 | `review.settle_seconds` | seconds (0..3600) | `120` | `WH_REVIEW_SETTLE` | How long a mid-round push waits for the branch head to hold still, in seconds. |
 | `review.post` | posting rule (`ask`, `auto`, or `{auto: {...}}`) | `"ask"` | none | Whether a checked review asks you before posting, posts on its own, or checks conditions. |
 | `review.on_push` | `by_size` \| `checker` \| `reviewers` | `"by_size"` | none | Who follows a push mid-round: by size (<40 lines to checker), checker, or reviewers. |
-| `review.path` | list of folder path | `[]` | none | Folders placed first on Review (and default Build) agents' PATH. |
-| `review.caches` | list of folder path | none | none | Replaces the 12 built-in writable package cache folders for Review agents. |
-| `review.extra_caches` | list of folder path | `[]` | none | Additional writable cache folders appended to the built-in package caches. |
+| `review.path` | list of folder path | `[]` | none | Folders placed first on Review (and default Build) agents' PATH. (read-only: Reaches outside the wall: edit review.lua yourself) |
+| `review.caches` | list of folder path | none | none | Replaces the 12 built-in writable package cache folders for Review agents. (read-only: Reaches outside the wall: edit review.lua yourself) |
+| `review.extra_caches` | list of folder path | `[]` | none | Additional writable cache folders appended to the built-in package caches. (read-only: Reaches outside the wall: edit review.lua yourself) |
 | `review.repos.*.checkout` | folder path | none | none | Local git checkout Review creates worktrees from for this repo. |
 | `review.repos.*.notes` | multiline text | `""` | none | Repo notes included in every reviewer brief. |
 | `review.repos.*.post` | posting rule (`ask`, `auto`, or `{auto: {...}}`) | none | none | Per-repo posting rule that overrides the global review posting rule. |
@@ -296,8 +296,8 @@ its trust boundary (docs/security.md).
 
 | Key | Type | Default | Env | Notes |
 | --- | --- | --- | --- | --- |
-| `lua.review` | Lua file | optional | none | Custom Lua config for Review functions (checked with LuaJIT before saving). |
-| `lua.build` | Lua file | optional | none | Custom Lua config for Build functions (checked with LuaJIT before saving). |
+| `lua.review` | Lua file | optional | none | Custom Lua config for Review functions and outward settings (read-only over the API). (read-only: Reaches outside the wall: edit review.lua yourself) |
+| `lua.build` | Lua file | optional | none | Custom Lua config for Build functions and outward settings (read-only over the API). (read-only: Reaches outside the wall: edit build.lua yourself) |
 
 ### Memory
 

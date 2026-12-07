@@ -113,6 +113,20 @@ export function MigratePanel({ onMigrated, disabledReason }: { onMigrated: () =>
                   </div>
                 </div>
               )}
+              {(preview.kept_in_lua?.length ?? 0) > 0 && (
+                <div className="set-migrate-group">
+                  <div className="set-migrate-label">
+                    Outward settings kept in review.lua ({preview.kept_in_lua!.length})
+                  </div>
+                  <div className="set-migrate-keys">
+                    {preview.kept_in_lua!.map((k) => (
+                      <code key={k} className="set-code-chip muted">
+                        {k}
+                      </code>
+                    ))}
+                  </div>
+                </div>
+              )}
               <div className="set-actions">
                 <span className="set-sentence">
                   Review pauses briefly during the write. Existing values in review.lua stay behind a header comment so rollback still works.

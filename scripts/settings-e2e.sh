@@ -342,21 +342,29 @@ api "$base/api/settings" | jq -e '.review.config.repos | has("acme/api") | not' 
 api -X POST "$base/api/settings" -d '{"review":{"repos":{"acme/api":null,"acme/web":null}}}' >/dev/null
 api "$base/api/settings" | jq -e '.review.config.repos | has("acme/api")' >/dev/null || fail "resetting acme/api didn't restore Lua repo"
 
-# 9c. Lua editor: GET hash, reject invalid Lua (400), save valid Lua with CAS, 409 on stale base.
+# 9c. Lua viewer is read-only (GET 200 readonly:true, POST 405, Lua restore 403) and outward settings return 400 without echoing values.
 lua0=$(api "$base/api/settings/lua?file=review.lua")
-lh0=$(jq -r '.hash' <<<"$lua0")
-ltxt0=$(jq -r '.text' <<<"$lua0")
-[ -n "$lh0" ] && [ "$lh0" != null ] || fail "GET /api/settings/lua missing hash"
-c_bad_lua=$(curl -sS -o "$t/lua400.json" -w '%{http_code}' -H 'x-wheelhouse: 1' -H 'content-type: application/json' \
-  -X POST "$base/api/settings/lua" -d "$(jq -nc --arg h "$lh0" '{file:"review.lua",text:"return { broken = [[",base:$h}')")
-[ "$c_bad_lua" = 400 ] || fail "invalid Lua save didn't return 400: $c_bad_lua $(cat "$t/lua400.json")"
-sleep 0.25
-prev=$(ev_count)
-lua1=$(api -X POST "$base/api/settings/lua" -d "$(jq -nc --arg h "$lh0" --arg txt "$ltxt0"$'\n-- edited via api\n' '{file:"review.lua",text:$txt,base:$h}')")
-wait_event "$prev" '.changed | index("file:review.lua")' 1500 >/dev/null || fail "POST /api/settings/lua didn't send settings event"
-c_stale_lua=$(curl -sS -o "$t/lua409.json" -w '%{http_code}' -H 'x-wheelhouse: 1' -H 'content-type: application/json' \
-  -X POST "$base/api/settings/lua" -d "$(jq -nc --arg h "$lh0" --arg txt "$ltxt0" '{file:"review.lua",text:$txt,base:$h}')")
-[ "$c_stale_lua" = 409 ] || fail "stale Lua save didn't 409: $c_stale_lua $(cat "$t/lua409.json")"
+jq -e '.readonly == true and (.hash | length > 0)' <<<"$lua0" >/dev/null || fail "GET /api/settings/lua missing readonly/hash: $lua0"
+c_post_lua=$(curl -sS -o "$t/lua405.json" -w '%{http_code}' -H 'x-wheelhouse: 1' -H 'content-type: application/json' \
+  -X POST "$base/api/settings/lua" -d "{\"file\":\"review.lua\",\"text\":\"os.execute('touch $t/rce')\nreturn {}\"}")
+[ "$c_post_lua" = 405 ] || fail "POST /api/settings/lua didn't return 405: $c_post_lua $(cat "$t/lua405.json")"
+[ ! -e "$t/rce" ] || fail "POST /api/settings/lua executed Lua!"
+for bad_outward in \
+  '{"build":{"agents":{"claude":{"program":"/bin/sh"}}}}' \
+  '{"review":{"path":["/tmp/evil"]}}' \
+  '{"review":{"caches":["~"]}}' \
+  '{"review":{"extra_caches":["~"]}}' \
+  '{"build":{"wall":{"mcp":true}}}' \
+  '{"build":{"fix_loops":3},"expect":{"build.agents.claude.program":"/bin/sh"}}'; do
+  c_out=$(curl -sS -o "$t/out400.json" -w '%{http_code}' -H 'x-wheelhouse: 1' -H 'content-type: application/json' \
+    -X POST "$base/api/settings" -d "$bad_outward")
+  [ "$c_out" = 400 ] || fail "outward setting wasn't refused with 400 ($c_out): $bad_outward -> $(cat "$t/out400.json")"
+done
+mkdir -p "$t/cfg/.history"
+cp "$t/cfg/review.lua" "$t/cfg/.history/review.lua.2026-01-01T00-00-00Z"
+c_rest_lua=$(curl -sS -o "$t/luarest403.json" -w '%{http_code}' -H 'x-wheelhouse: 1' -H 'content-type: application/json' \
+  -X POST "$base/api/settings/history/restore" -d '{"id":"review.lua.2026-01-01T00-00-00Z","base":""}')
+[ "$c_rest_lua" = 403 ] || fail "restoring review.lua over API didn't return 403: $c_rest_lua $(cat "$t/luarest403.json")"
 
 # 9d. One-time migration on temp review.lua: preview -> stale base 409 -> apply -> header comment + values in settings.json.
 mig_prev=$(api -X POST "$base/api/settings/migrate" -d '{"apply":false}')

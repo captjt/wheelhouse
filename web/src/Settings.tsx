@@ -627,10 +627,16 @@ function HistoryModal({ file, onClose, onRestored }: { file: string; onClose: ()
       )}
       {err && <div className="set-err doc-err">{err}</div>}
       <div className="hist-foot">
-        <span className="muted small">Restoring keeps the current file in .history first.</span>
-        <button className="btn btn-small btn-primary" disabled={!selected || busy} onClick={doRestore}>
-          {busy ? "Restoring..." : "Restore selected"}
-        </button>
+        {file === "review.lua" || file === "build.lua" ? (
+          <span className="muted small">Reaches outside the wall: copy backups from ~/.config/wheelhouse/.history/ yourself.</span>
+        ) : (
+          <>
+            <span className="muted small">Restoring keeps the current file in .history first.</span>
+            <button className="btn btn-small btn-primary" disabled={!selected || busy} onClick={doRestore}>
+              {busy ? "Restoring..." : "Restore selected"}
+            </button>
+          </>
+        )}
       </div>
     </Modal>
   );

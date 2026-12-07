@@ -1547,17 +1547,42 @@ export function RegistryControl({
   const path = pathFromKey(entry.key);
   const displayLabel = labelOverride ?? entry.label;
 
-  // Read-only Hub / env settings
+  // Lua config files: read-only viewer (never written over the API).
+  if (kind === "lua_file") {
+    const val = (entry.value && typeof entry.value === "object" ? entry.value : {}) as { file?: string; exists?: boolean };
+    const file: LuaFileName = val.file === "build.lua" || entry.key === "lua.build" ? "build.lua" : "review.lua";
+    return (
+      <div className="set-row" data-setting-key={entry.key}>
+        <span className="set-label">{displayLabel}</span>
+        <div className="set-value">
+          <div className="set-inline-wrap">
+            <button type="button" className="btn btn-small" onClick={() => c.openLua(file)}>
+              <IconCode size={13} /> View {file}
+            </button>
+            <button type="button" className="btn btn-small btn-ghost" onClick={() => c.openHistory(file)}>
+              <IconHistory size={13} /> History
+            </button>
+            <span className={`set-status-pill ${val.exists ? "ok" : "off"}`}>{val.exists ? "Present" : "Not created"}</span>
+          </div>
+          {entry.readonly_reason && <span className="set-sentence set-help-line">{entry.readonly_reason}</span>}
+          {entry.help && <span className="set-sentence set-help-line">{entry.help}</span>}
+        </div>
+      </div>
+    );
+  }
+
+  // Read-only Hub / env / outward settings
   if (entry.access === "read_only") {
     return (
-      <div className="set-row">
+      <div className="set-row" data-setting-key={entry.key}>
         <span className="set-label">{displayLabel}</span>
         <div className="set-value">
           <code className="set-ro-val">{formatReadOnlyValue(entry.value)}</code>
           <span className={`set-meta-badge ${entry.source === "env" ? "env" : ""}`}>
-            {entry.source === "env" ? entry.locked_by ?? entry.env ?? "env" : "default"}
+            {entry.source === "env" ? entry.locked_by ?? entry.env ?? "env" : entry.source === "lua" ? "lua" : entry.source === "settings" ? "settings" : "default"}
           </span>
           {entry.restart && <span className="set-meta-badge restart">Takes effect on restart</span>}
+          {entry.readonly_reason && <span className="set-sentence set-help-line">{entry.readonly_reason}</span>}
           {entry.help && <span className="set-sentence set-help-line">{entry.help}</span>}
         </div>
       </div>

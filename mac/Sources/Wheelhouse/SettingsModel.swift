@@ -822,20 +822,11 @@ final class SettingsModel {
         return r
     }
 
-    // ---- lua & migration ----
+    // ---- lua viewer & migration ----
 
     func readLua(_ file: String) async throws -> JSON {
         let q = file.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? file
         return try await hub.get("/api/settings/lua?file=\(q)")
-    }
-
-    func saveLua(_ file: String, text: String, base: String? = nil) async throws -> JSON {
-        var body: [String: Any] = ["file": file, "text": text]
-        if let base { body["base"] = base }
-        let r = try await hub.post("/api/settings/lua", body)
-        await load()
-        Store.shared.reload()
-        return r
     }
 
     func migratePreview() async throws -> JSON {

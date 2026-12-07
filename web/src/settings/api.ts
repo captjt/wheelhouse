@@ -35,6 +35,7 @@ export type SchemaEntry = {
   value?: unknown;
   source?: SchemaSource;
   locked_by?: string | null;
+  readonly_reason?: string | null;
   lua_fn?: boolean;
   fn_note?: string;
 };
@@ -434,7 +435,7 @@ export function controlLockReason(
   if (!schema) return "Loading settings...";
   const entry = schemaEntry(schema, key);
   if (entry?.locked_by) return `Set by ${entry.locked_by}`;
-  if (entry?.access === "read_only") return "Read-only hub setting";
+  if (entry?.access === "read_only") return entry.readonly_reason || "Read-only hub setting";
   return brokenControlReason(broken, key, source ?? entry?.source);
 }
 
@@ -524,7 +525,7 @@ export function restoreHistory(id: string, base?: string): Promise<{ file: strin
   return post("/api/settings/history/restore", base !== undefined ? { id, base } : { id });
 }
 
-// ---- Lua editor API ----
+// ---- Lua viewer API (read-only) ----
 
 export type LuaFileName = "review.lua" | "build.lua";
 
@@ -534,14 +535,12 @@ export type LuaFileData = {
   exists: boolean;
   text: string;
   hash: string;
+  readonly?: boolean;
+  readonly_reason?: string;
 };
 
 export function fetchLua(file: LuaFileName): Promise<LuaFileData> {
   return get<LuaFileData>(`/api/settings/lua?file=${encodeURIComponent(file)}`);
-}
-
-export function saveLua(file: LuaFileName, text: string, base?: string): Promise<LuaFileData> {
-  return post<LuaFileData>("/api/settings/lua", base !== undefined ? { file, text, base } : { file, text });
 }
 
 // ---- Migration API ----
@@ -552,6 +551,7 @@ export type MigratePreview = {
   lua_base: string;
   keys: string[];
   functions: string[];
+  kept_in_lua?: string[];
   has_functions: boolean;
   lua_annotated: boolean;
   nothing_to_move: boolean;
@@ -563,6 +563,7 @@ export type MigrateResult = {
   nothing_to_move: boolean;
   keys: string[];
   functions: string[];
+  kept_in_lua?: string[];
   has_functions: boolean;
   lua_annotated: boolean;
   version: number;

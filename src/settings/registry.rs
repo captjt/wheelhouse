@@ -293,7 +293,7 @@ pub const REGISTRY: &[Setting] = &[
         label: "Allow MCP servers in Build",
         help: "Lets configured MCP servers run inside Build builder and checker panes.",
         section: "Build",
-        access: Access::Edit,
+        access: Access::ReadOnly,
         restart: false,
         env: None,
     },
@@ -351,9 +351,9 @@ pub const REGISTRY: &[Setting] = &[
         kind: Kind::AgentCfg,
         default: None,
         label: "Build agent command",
-        help: "Custom program, args, or extra args (such as model pins) for a Build agent.",
+        help: "Custom program, args, or extra args for a Build agent.",
         section: "Agents",
-        access: Access::Edit,
+        access: Access::ReadOnly,
         restart: false,
         env: None,
     },
@@ -365,7 +365,7 @@ pub const REGISTRY: &[Setting] = &[
         label: "Build PATH folders",
         help: "Folders placed first on Build agents' PATH (defaults to Review's PATH).",
         section: "Build",
-        access: Access::Edit,
+        access: Access::ReadOnly,
         restart: false,
         env: None,
     },
@@ -377,7 +377,7 @@ pub const REGISTRY: &[Setting] = &[
         label: "Build cache folders",
         help: "Writable cache folders for Build agents (defaults to Review's caches).",
         section: "Build",
-        access: Access::Edit,
+        access: Access::ReadOnly,
         restart: false,
         env: None,
     },
@@ -712,9 +712,9 @@ pub const REGISTRY: &[Setting] = &[
         kind: Kind::AgentCfg,
         default: None,
         label: "Review agent command",
-        help: "Custom program, args, or extra args (such as model pins) for a Review agent.",
+        help: "Custom program, args, or extra args for a Review agent.",
         section: "Agents",
-        access: Access::Edit,
+        access: Access::ReadOnly,
         restart: false,
         env: None,
     },
@@ -726,7 +726,7 @@ pub const REGISTRY: &[Setting] = &[
         label: "Agent PATH folders",
         help: "Folders placed first on Review (and default Build) agents' PATH.",
         section: "Review",
-        access: Access::Edit,
+        access: Access::ReadOnly,
         restart: false,
         env: None,
     },
@@ -738,7 +738,7 @@ pub const REGISTRY: &[Setting] = &[
         label: "Agent cache folders",
         help: "Replaces the 12 built-in writable package cache folders for Review agents.",
         section: "Review",
-        access: Access::Edit,
+        access: Access::ReadOnly,
         restart: false,
         env: None,
     },
@@ -750,7 +750,7 @@ pub const REGISTRY: &[Setting] = &[
         label: "Extra cache folders",
         help: "Additional writable cache folders appended to the built-in package caches.",
         section: "Review",
-        access: Access::Edit,
+        access: Access::ReadOnly,
         restart: false,
         env: None,
     },
@@ -966,9 +966,9 @@ pub const REGISTRY: &[Setting] = &[
         kind: Kind::LuaFile,
         default: None,
         label: "review.lua",
-        help: "Custom Lua config for Review functions (checked with LuaJIT before saving).",
+        help: "Custom Lua config for Review functions and outward settings (read-only over the API).",
         section: "Lua",
-        access: Access::Edit,
+        access: Access::ReadOnly,
         restart: false,
         env: None,
     },
@@ -978,9 +978,9 @@ pub const REGISTRY: &[Setting] = &[
         kind: Kind::LuaFile,
         default: None,
         label: "build.lua",
-        help: "Custom Lua config for Build functions (checked with LuaJIT before saving).",
+        help: "Custom Lua config for Build functions and outward settings (read-only over the API).",
         section: "Lua",
-        access: Access::Edit,
+        access: Access::ReadOnly,
         restart: false,
         env: None,
     },
@@ -1743,6 +1743,18 @@ impl Setting {
     pub fn expand(&self, arg: &str) -> String {
         self.key.replacen('*', arg, 1)
     }
+
+    /// Reason a read-only outward setting can't be written over the API, if any.
+    pub fn readonly_reason(&self) -> Option<&'static str> {
+        if self.access != Access::ReadOnly {
+            return None;
+        }
+        match self.key {
+            "build.wall.mcp" | "build.agents.*" | "build.path" | "build.caches" | "lua.build" => Some("Reaches outside the wall: edit build.lua yourself"),
+            "review.agents.*" | "review.path" | "review.caches" | "review.extra_caches" | "lua.review" => Some("Reaches outside the wall: edit review.lua yourself"),
+            _ => None,
+        }
+    }
 }
 
 impl Kind {
@@ -1941,7 +1953,7 @@ impl Kind {
                 return Err(err(format!("{key} is set through /api/setup/secret")));
             }
             Kind::LuaFile => {
-                return Err(err(format!("{key} is edited through /api/settings/lua")));
+                return Err(err(format!("{key}: Reaches outside the wall: edit review.lua or build.lua yourself")));
             }
         }
         Ok(())
@@ -1997,7 +2009,7 @@ fn validate_agent(key: &str, v: &Value) -> Result<(), SettingsError> {
             let allowed_fields: &[&str] = if key == "review.reviewers" { &["agent", "name", "extra_args", "effort", "guides"] } else { &["agent", "extra_args", "effort"] };
             for (fk, fv) in o {
                 if !allowed_fields.contains(&fk.as_str()) {
-                    return Err(err(format!("{key}.{fk} isn't allowed on a role (set program/args under agents.<name>)")));
+                    return Err(err(format!("{key}.{fk} isn't allowed over the API: Reaches outside the wall: edit review.lua yourself")));
                 }
                 match fk.as_str() {
                     "agent" if !fv.is_null() => {
@@ -2023,6 +2035,9 @@ fn validate_agent(key: &str, v: &Value) -> Result<(), SettingsError> {
                         }
                     }
                     "effort" if !fv.is_null() => {
+                        if fv.as_object().is_some_and(|o| o.contains_key("$fn")) {
+                            return Err(err(format!("{key}.effort can't store a Lua function in settings.json; pick a level or rule, or edit review.lua")));
+                        }
                         crate::review::posting::parse_effort(fv, &format!("{key}.effort")).map_err(|e| err(format!("{e:#}")))?;
                     }
                     "guides" if !fv.is_null() && !fv.is_object() => {
@@ -2072,6 +2087,18 @@ pub fn has_editable_prefix(segs: &[String]) -> bool {
     })
 }
 
+/// Whether `segs` is a strict prefix of a read-only registry setting (such as
+/// `build.agents`, `review.agents`, `build.wall`, or `lua`).
+pub fn find_readonly_prefix(segs: &[String]) -> Option<&'static Setting> {
+    REGISTRY.iter().find(|s| {
+        if s.access != Access::ReadOnly {
+            return false;
+        }
+        let pat: Vec<&str> = s.key.split('.').collect();
+        pat.len() > segs.len() && pat.iter().zip(segs.iter()).all(|(p, a)| *p == "*" || *p == a.as_str())
+    })
+}
+
 /// What a validated `POST /api/settings` patch contains: a JSON patch for
 /// `settings.json` (only `Store::Settings` keys), plus any `Store::Meta`
 /// toggle updates extracted from the same request, plus the concrete keys touched.
@@ -2102,7 +2129,11 @@ fn walk_patch(obj: &serde_json::Map<String, Value>, at: &mut Vec<String>, out: &
         let dotted = at.join(".");
         if let Some((setting, _cap)) = find_path(at) {
             if setting.access != Access::Edit {
-                return Err(SettingsError::Bad { error: format!("{dotted} can't be changed in Settings"), key: Some(dotted) });
+                let error = match setting.readonly_reason() {
+                    Some(reason) => format!("{dotted}: {reason}"),
+                    None => format!("{dotted} can't be changed in Settings"),
+                };
+                return Err(SettingsError::Bad { error, key: Some(dotted) });
             }
             match setting.store {
                 Store::Doc => {
@@ -2112,7 +2143,7 @@ fn walk_patch(obj: &serde_json::Map<String, Value>, at: &mut Vec<String>, out: &
                     return Err(SettingsError::Bad { error: format!("{dotted} is set through /api/setup/secret"), key: Some(dotted) });
                 }
                 Store::Lua(_) => {
-                    return Err(SettingsError::Bad { error: format!("{dotted} is edited through /api/settings/lua"), key: Some(dotted) });
+                    return Err(SettingsError::Bad { error: format!("{dotted}: Reaches outside the wall: edit review.lua or build.lua yourself"), key: Some(dotted) });
                 }
                 Store::Env(_) => {
                     return Err(SettingsError::Bad { error: format!("{dotted} is set by an environment variable"), key: Some(dotted) });
@@ -2155,6 +2186,18 @@ fn walk_patch(obj: &serde_json::Map<String, Value>, at: &mut Vec<String>, out: &
                 other => {
                     return Err(SettingsError::Bad { error: format!("{dotted} must be an object, not {other}"), key: Some(dotted) });
                 }
+            }
+        } else if let Some(ro) = find_readonly_prefix(at) {
+            if let Value::Object(child) = v
+                && !child.is_empty()
+            {
+                walk_patch(child, at, out)?;
+            } else {
+                let error = match ro.readonly_reason() {
+                    Some(reason) => format!("{dotted}: {reason}"),
+                    None => format!("{dotted} can't be changed in Settings"),
+                };
+                return Err(SettingsError::Bad { error, key: Some(dotted) });
             }
         } else {
             return Err(SettingsError::Bad { error: format!("unknown setting {dotted}"), key: Some(dotted) });
@@ -2358,7 +2401,7 @@ mod tests {
         assert!(Kind::Agent.validate("build.builder", &json!("claude")).is_ok());
         assert!(Kind::Agent.validate("build.builder", &json!({ "agent": "codex", "effort": "high" })).is_ok());
         expect_bad(Kind::Agent, "build.builder", json!("gpt"), "one of");
-        expect_bad(Kind::Agent, "build.builder", json!({ "program": "/bin/sh" }), "agents.<name>");
+        expect_bad(Kind::Agent, "build.builder", json!({ "program": "/bin/sh" }), "Reaches outside the wall");
 
         // AgentCfg
         assert!(Kind::AgentCfg.validate("review.agents.codex", &json!({ "program": "/usr/local/bin/codex", "extra_args": ["-m", "gpt-5.6"] })).is_ok());
@@ -2377,7 +2420,7 @@ mod tests {
 
         // Secret & LuaFile
         expect_bad(Kind::Secret, "linear.api_key", json!("sk-123"), "/api/setup/secret");
-        expect_bad(Kind::LuaFile, "lua.review", json!("return {}"), "/api/settings/lua");
+        expect_bad(Kind::LuaFile, "lua.review", json!("return {}"), "Reaches outside the wall");
 
         // Path
         assert!(Kind::Path { dir: true }.validate("build.repos.acme/api.checkout", &json!("~/code/api")).is_ok());
@@ -2417,5 +2460,33 @@ mod tests {
 
         // Doc
         expect_bad(Kind::Doc, "docs.guides", json!("hi"), "/api/settings/doc");
+    }
+
+    #[test]
+    fn outward_settings_are_readonly_and_refused_without_echoing_value() {
+        let sentinel = "/evil/SENTINEL_VALUE_NO_ECHO";
+        let cases = [
+            (json!({ "build": { "agents": { "claude": { "program": sentinel } } } }), "build.agents.claude"),
+            (json!({ "review": { "agents": { "codex": { "args": [sentinel] } } } }), "review.agents.codex"),
+            (json!({ "build": { "path": [sentinel] } }), "build.path"),
+            (json!({ "review": { "path": [sentinel] } }), "review.path"),
+            (json!({ "build": { "caches": [sentinel] } }), "build.caches"),
+            (json!({ "review": { "caches": [sentinel] } }), "review.caches"),
+            (json!({ "review": { "extra_caches": [sentinel] } }), "review.extra_caches"),
+            (json!({ "build": { "wall": { "mcp": true } } }), "build.wall.mcp"),
+            (json!({ "lua": { "review": sentinel } }), "lua.review"),
+            (json!({ "lua": { "build": sentinel } }), "lua.build"),
+        ];
+        for (patch, want_key) in cases {
+            let err = validate_patch(patch.as_object().unwrap()).expect_err(&format!("must refuse {want_key}"));
+            match err {
+                SettingsError::Bad { error, key } => {
+                    assert_eq!(key.as_deref(), Some(want_key), "wrong key for {patch}: {error}");
+                    assert!(error.contains("Reaches outside the wall"), "missing reason for {want_key}: {error}");
+                    assert!(!error.contains(sentinel), "must never echo refused value: {error}");
+                }
+                other => panic!("expected Bad for {want_key}, got {other:?}"),
+            }
+        }
     }
 }

@@ -247,12 +247,19 @@ struct SettingsHistorySheet: View {
                     .padding(.horizontal, 18).padding(.vertical, 8)
             }
             Divider()
+            let luaBackup = file == "review.lua" || file == "build.lua"
             HStack {
+                if luaBackup {
+                    Text("Reaches outside the wall: copy backups from ~/.config/wheelhouse/.history/ yourself.")
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                }
                 Spacer()
-                Button("Cancel") { dismiss() }
-                Button(restoring ? "Restoring…" : "Restore This Version") { restore() }
-                    .buttonStyle(.borderedProminent).tint(K.accent)
-                    .disabled(selected == nil || restoring)
+                Button(luaBackup ? "Close" : "Cancel") { dismiss() }
+                if !luaBackup {
+                    Button(restoring ? "Restoring…" : "Restore This Version") { restore() }
+                        .buttonStyle(.borderedProminent).tint(K.accent)
+                        .disabled(selected == nil || restoring)
+                }
             }
             .padding(16)
         }
@@ -2129,7 +2136,9 @@ struct RegistryEntryRow: View {
         let fileLock: String? = (kind == "secret" || kind == "lua_file" || kind == "doc") ? nil : model.lockReason(for: key)
         let lock = envLock ?? fileLock
 
-        if access == "read_only" {
+        if kind == "lua_file" {
+            LuaFileSettingRow(entry: entry, label: label, help: help)
+        } else if access == "read_only" {
             ReadOnlySettingRow(entry: entry, label: label, help: help, restart: restart)
         } else {
             VStack(alignment: .leading, spacing: 5) {
@@ -2207,6 +2216,7 @@ private struct ReadOnlySettingRow: View {
         let val = entry["value"]
         let envVar = entry["env"].text
         let fromEnv = entry["source"].str == "env"
+        let readonlyReason = entry["readonly_reason"].text
         let display: String = {
             if val.isNull { return "Not set" }
             if let s = val.str { return s.isEmpty ? "(empty)" : s }
@@ -2221,6 +2231,9 @@ private struct ReadOnlySettingRow: View {
                     .textSelection(.enabled)
             } label: {
                 Described(title: label, text: help)
+            }
+            if let readonlyReason {
+                Text(readonlyReason).font(.system(size: 11)).foregroundStyle(.secondary)
             }
             HStack(spacing: 8) {
                 if let envVar {
@@ -3527,7 +3540,7 @@ private struct LuaFileSettingRow: View {
     let entry: JSON
     let label: String
     let help: String
-    @State private var editing = false
+    @State private var viewing = false
     @State private var showingHistory = false
 
     private var fileName: String {
@@ -3536,19 +3549,25 @@ private struct LuaFileSettingRow: View {
 
     var body: some View {
         let exists = entry["value"]["exists"].bool
-        LabeledContent {
-            HStack(spacing: 8) {
-                Text(exists ? "On disk" : "Not created")
-                    .font(.system(size: 11.5)).foregroundStyle(.secondary)
-                Button("History…") { showingHistory = true }
-                    .controlSize(.small)
-                Button("Edit \(fileName)…") { editing = true }
-                    .controlSize(.small)
+        let reason = entry["readonly_reason"].text
+        VStack(alignment: .leading, spacing: 4) {
+            LabeledContent {
+                HStack(spacing: 8) {
+                    Text(exists ? "On disk" : "Not created")
+                        .font(.system(size: 11.5)).foregroundStyle(.secondary)
+                    Button("History…") { showingHistory = true }
+                        .controlSize(.small)
+                    Button("View \(fileName)…") { viewing = true }
+                        .controlSize(.small)
+                }
+            } label: {
+                Described(title: label, text: help)
             }
-        } label: {
-            Described(title: label, text: help)
+            if let reason {
+                Text(reason).font(.system(size: 11)).foregroundStyle(.secondary)
+            }
         }
-        .sheet(isPresented: $editing) { LuaEditorSheet(file: fileName) }
+        .sheet(isPresented: $viewing) { LuaEditorSheet(file: fileName) }
         .sheet(isPresented: $showingHistory) { SettingsHistorySheet(file: fileName) }
     }
 }
@@ -3653,30 +3672,28 @@ struct LuaEditorSheet: View {
     @Environment(SettingsModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @State private var loaded: JSON?
-    @State private var draft: String?
-    @State private var busy = false
     @State private var error: String?
-    @State private var diskNotice: SettingsLive.DocNotice?
-    @State private var ownSave = false
     @State private var handledEventSeq = 0
     @State private var showingHistory = false
 
     private var saved: String { loaded?["text"].str ?? "" }
-    private var loadedHash: String? { loaded?["hash"].str }
-    private var text: String { draft ?? (saved.isEmpty && loaded?["exists"].bool == false ? "return {}\n" : saved) }
-    private var dirty: Bool { draft != nil && draft != saved }
+    private var rawPath: String { loaded?["path"].str ?? "~/.config/wheelhouse/\(file)" }
+    private var reason: String { loaded?["readonly_reason"].text ?? "Reaches outside the wall: edit \(file) yourself." }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(file).font(.system(size: 14, weight: .semibold))
-                    Text(loaded?["path"].str ?? file)
+                    Text(rawPath)
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(.secondary)
                         .textSelection(.enabled)
                 }
                 Spacer()
+                Button("Open in your editor") { openLocally() }
+                    .controlSize(.small)
+                    .disabled(loaded?["exists"].bool == false)
                 Button("History…") { showingHistory = true }.controlSize(.small)
                 Button("Close") { dismiss() }.keyboardShortcut(.cancelAction)
             }
@@ -3685,41 +3702,21 @@ struct LuaEditorSheet: View {
             Group {
                 if loaded == nil, error == nil {
                     ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if loaded?["exists"].bool == false {
+                    ContentUnavailableView("\(file) not created yet", systemImage: "doc.text", description: Text(rawPath))
                 } else {
-                    GeometryReader { g in
-                        Editor(
-                            text: Binding(get: { text }, set: { draft = $0 == saved ? nil : $0 }),
-                            minHeight: g.size.height - 20,
-                            maxHeight: g.size.height - 20,
-                            font: .monospacedSystemFont(ofSize: 12.5, weight: .regular),
-                            onSubmit: { save() },
-                        )
-                        .padding(.horizontal, 14).padding(.vertical, 10)
+                    ScrollView {
+                        Text(saved)
+                            .font(.system(size: 12.5, design: .monospaced))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .textSelection(.enabled)
+                            .padding(16)
                     }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             Divider()
             VStack(alignment: .leading, spacing: 6) {
-                if let notice = diskNotice {
-                    HStack(alignment: .center, spacing: 8) {
-                        Image(systemName: "arrow.triangle.2.circlepath")
-                            .font(.system(size: 11.5)).foregroundStyle(K.muted)
-                        Text("\(file) changed on disk.")
-                            .font(.system(size: 11.5)).foregroundStyle(K.text)
-                        Spacer(minLength: 4)
-                        Button("Reload") { reloadFromDisk() }.disabled(busy)
-                        switch notice {
-                        case .event:
-                            Button("Keep editing") { diskNotice = nil }.disabled(busy)
-                        case let .conflict(hash, _):
-                            Button("Keep mine") { save(overrideBase: hash) }.disabled(busy)
-                        }
-                    }
-                    .padding(.horizontal, 10).padding(.vertical, 6)
-                    .background(K.recessed, in: RoundedRectangle(cornerRadius: 7))
-                    .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(K.line2))
-                }
                 if let error {
                     Label(error, systemImage: "exclamationmark.triangle.fill")
                         .font(.system(size: 11.5)).foregroundStyle(K.error)
@@ -3727,14 +3724,10 @@ struct LuaEditorSheet: View {
                         .textSelection(.enabled)
                 }
                 HStack(spacing: 8) {
-                    Text("Checked through LuaJIT and the config loader before saving; prior copies stay in .history/.")
+                    Text("\(reason) Changes made on disk update here automatically.")
                         .font(.system(size: 11)).foregroundStyle(.secondary)
                     Spacer()
-                    if dirty { Button("Revert") { draft = nil } }
-                    Button(busy ? "Saving…" : "Save") { save() }
-                        .buttonStyle(.borderedProminent).tint(K.accent)
-                        .keyboardShortcut("s", modifiers: .command)
-                        .disabled(!dirty || busy)
+                    Button("Reload") { Task { await load() } }
                 }
             }
             .controlSize(.small)
@@ -3748,18 +3741,8 @@ struct LuaEditorSheet: View {
         .onChange(of: model.lastEventSeq) { _, _ in
             let batch = model.eventsSince(handledEventSeq)
             handledEventSeq = batch.lastSeq
-            if SettingsLive.luaChanged(file: file, in: batch.changed) {
-                if ownSave {
-                    ownSave = false
-                    return
-                }
-                if dirty {
-                    diskNotice = .event
-                } else {
-                    Task { await load() }
-                }
-            } else if batch.reconnected {
-                Task { await checkReconnectDrift() }
+            if SettingsLive.luaChanged(file: file, in: batch.changed) || batch.reconnected {
+                Task { await load() }
             }
         }
         .sheet(isPresented: $showingHistory) { SettingsHistorySheet(file: file) }
@@ -3774,53 +3757,9 @@ struct LuaEditorSheet: View {
         }
     }
 
-    private func checkReconnectDrift() async {
-        guard let currentHash = loadedHash, let latest = try? await model.readLua(file) else { return }
-        switch SettingsLive.reconnectedDocAction(loadedHash: currentHash, remoteHash: latest["hash"].str, dirty: dirty) {
-        case .none: break
-        case .reload:
-            loaded = latest
-            diskNotice = nil
-            error = nil
-        case .notice:
-            diskNotice = .event
-        }
-    }
-
-    private func reloadFromDisk() {
-        Task {
-            await load()
-            draft = nil
-            diskNotice = nil
-        }
-    }
-
-    private func save(overrideBase: String? = nil) {
-        guard !busy else { return }
-        busy = true
-        ownSave = true
-        let base = overrideBase ?? loadedHash
-        Task {
-            do {
-                loaded = try await model.saveLua(file, text: text, base: base)
-                draft = nil
-                error = nil
-                diskNotice = nil
-                Store.shared.toast("Saved \(file)")
-            } catch let e as HubError {
-                ownSave = false
-                if let notice = SettingsLive.docConflictFrom409(e) {
-                    error = nil
-                    diskNotice = notice
-                } else {
-                    self.error = Store.words(e)
-                }
-            } catch {
-                ownSave = false
-                self.error = Store.words(error)
-            }
-            busy = false
-        }
+    private func openLocally() {
+        let expanded = (rawPath as NSString).expandingTildeInPath
+        NSWorkspace.shared.open(URL(fileURLWithPath: expanded))
     }
 }
 

@@ -522,7 +522,7 @@ export function LuaAndFilesSection({
     <SectionShell
       id="lua"
       title="Lua & files"
-      lead="Edit review.lua and build.lua directly with LuaJIT validation, or move plain review.lua data into settings.json."
+      lead="View review.lua and build.lua (edit them directly on disk), or move editable review.lua data into settings.json."
       lockReason={lockReason}
     >
       <RegistryRows c={c} entries={entries} />

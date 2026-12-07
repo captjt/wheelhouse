@@ -354,35 +354,12 @@ fn edit_doc(id: &str) -> Result<()> {
 }
 
 fn edit_lua(file: &str) -> Result<()> {
-    let (st, doc) = api_call("GET", &format!("/api/settings/lua?file={}", enc(file)), None)?;
-    if !(200..300).contains(&st) {
-        return Err(status_err(st, &doc));
-    }
-    let orig_text = doc["text"].as_str().unwrap_or("").to_string();
-    let base = doc["hash"].as_str().map(str::to_string);
-    let safe_name = file.trim_end_matches(".lua");
-    let tmp = create_private_temp(safe_name, "lua", &orig_text)?;
-
-    run_editor(&tmp)?;
-    let edited = std::fs::read_to_string(&tmp).with_context(|| format!("reading {}", tmp.display()))?;
-    if edited == orig_text {
-        let _ = std::fs::remove_file(&tmp);
-        println!("no changes");
-        return Ok(());
-    }
-    let mut body = json!({ "file": file, "text": edited });
-    if let Some(h) = base {
-        body["base"] = json!(h);
-    }
-    let (st, resp) = api_call("POST", "/api/settings/lua", Some(&body))?;
-    if !(200..300).contains(&st) {
-        let msg = resp["error"].as_str().map(str::to_string).unwrap_or_else(|| resp.to_string());
-        let code = if st == 400 || st == 422 { 2 } else { 1 };
-        return Err(CliExit(code, format!("{msg}\nyour edits are kept at {}", tmp.display())).into());
-    }
-    let _ = std::fs::remove_file(&tmp);
-    println!("saved {file}");
-    Ok(())
+    let path = match file {
+        "review.lua" => crate::review::config::path(),
+        "build.lua" => crate::build::config::path(),
+        _ => crate::settings::dir().join(file),
+    };
+    Err(CliExit(2, format!("{file} reaches outside the wall and can't be written through the API; edit {} directly", crate::paths::tilde(&path.display().to_string()))).into())
 }
 
 fn migrate(apply: bool, as_json: bool) -> Result<()> {
@@ -409,6 +386,7 @@ fn migrate(apply: bool, as_json: bool) -> Result<()> {
     }
     let keys: Vec<&str> = v["keys"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     let fns: Vec<&str> = v["functions"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let kept: Vec<&str> = v["kept_in_lua"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     if v["nothing_to_move"].as_bool() == Some(true) {
         println!("Nothing to move from review.lua.");
     } else if apply {
@@ -425,6 +403,9 @@ fn migrate(apply: bool, as_json: bool) -> Result<()> {
     }
     if !fns.is_empty() {
         println!("Lua functions kept in review.lua: {}", fns.join(", "));
+    }
+    if !kept.is_empty() {
+        println!("Outward settings kept in review.lua: {}", kept.join(", "));
     }
     Ok(())
 }

@@ -46,6 +46,7 @@ pub enum SettingsError {
     DocConflict { error: String, hash: String, text: String },
     RuntimeConflict(String),
     Broken { error: String, line: usize, column: usize },
+    Forbidden(String),
     NotFound(String),
     Internal(anyhow::Error),
 }
@@ -58,6 +59,7 @@ impl std::fmt::Display for SettingsError {
             | SettingsError::DocConflict { error, .. }
             | SettingsError::RuntimeConflict(error)
             | SettingsError::Broken { error, .. }
+            | SettingsError::Forbidden(error)
             | SettingsError::NotFound(error) => f.write_str(error),
             SettingsError::Internal(e) => write!(f, "{e:#}"),
         }
@@ -1261,7 +1263,7 @@ pub fn reset_doc_checked(id: &str, base: &str) -> Result<PathBuf, SettingsError>
     Ok(d.path)
 }
 
-// ---- Lua config editor (`GET/POST /api/settings/lua`) ----
+// ---- Lua config viewer (`GET /api/settings/lua`) ----
 
 fn lua_file_path(file: &str) -> Result<PathBuf, SettingsError> {
     match file {
@@ -1271,7 +1273,9 @@ fn lua_file_path(file: &str) -> Result<PathBuf, SettingsError> {
     }
 }
 
-/// Read `review.lua` or `build.lua` with its SHA-256 hash for CAS edits.
+/// Read `review.lua` or `build.lua` read-only. Lua files are never written or
+/// executed from API input because the hub runs them with LuaJIT outside the
+/// wall; edit them directly on disk.
 pub fn read_lua(file: &str) -> Result<Value, SettingsError> {
     let p = lua_file_path(file)?;
     let exists = p.exists();
@@ -1286,85 +1290,9 @@ pub fn read_lua(file: &str) -> Result<Value, SettingsError> {
         "exists": exists,
         "text": text,
         "hash": sha256_hex(&text),
+        "readonly": true,
+        "readonly_reason": format!("Reaches outside the wall: edit {file} yourself"),
     }))
-}
-
-/// Validate and save `review.lua` or `build.lua` with optional CAS `base`,
-/// checking it through LuaJIT and the real config loader before writing.
-pub(crate) fn save_lua_checked(file: &str, text: &str, base: Option<&str>) -> Result<Value, SettingsError> {
-    let p = lua_file_path(file)?;
-    if text.len() > 256 * 1024 {
-        return Err(SettingsError::Bad { error: "that's over 256 KB".into(), key: Some(file.to_string()) });
-    }
-    if text.trim().is_empty() {
-        return Err(SettingsError::Bad { error: format!("{file} is empty: return a Lua table, like `return {{}}`"), key: Some(file.to_string()) });
-    }
-    let cur_text = match std::fs::read_to_string(&p) {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(SettingsError::Internal(e.into())),
-    };
-    if let Some(want) = base {
-        let now_hash = sha256_hex(&cur_text);
-        if now_hash != want {
-            return Err(SettingsError::DocConflict { error: format!("{file} changed on disk since you opened it"), hash: now_hash, text: cur_text });
-        }
-    }
-
-    // Validate through LuaJIT using a temp file, then run the real config loader
-    // with settings.json laid over it.
-    let tmp = std::env::temp_dir().join(format!("wh-lua-check-{}-{}.lua", std::process::id(), sha256_hex(text).get(..12).unwrap_or("x")));
-    std::fs::write(&tmp, text).map_err(|e| SettingsError::Internal(e.into()))?;
-    let dumped = crate::review::lua::dump(&tmp);
-    let _ = std::fs::remove_file(&tmp);
-    let cand_raw = dumped.map_err(|e| SettingsError::Bad { error: format!("{file} won't load: {e:#}"), key: Some(file.to_string()) })?;
-
-    let set = load().unwrap_or_else(|_| json!({}));
-    if file == "review.lua" {
-        let mut r = cand_raw;
-        lay(&mut r, &set["review"]);
-        // Allow `return {}` when settings.json has no repos either only if review.lua is empty stub?
-        // If `r` has repos (from Lua or settings.json), validate full Review + Build configs.
-        let rcfg = if has_active_repos(&r) {
-            Some(crate::review::config::from_value(p.clone(), r).map_err(|e| SettingsError::Bad { error: format!("review.lua: {e:#}"), key: Some(file.to_string()) })?)
-        } else {
-            None
-        };
-        let bp = crate::build::config::path();
-        let mut b = if bp.exists() { crate::review::lua::dump(&bp).unwrap_or_else(|_| json!({})) } else { json!({}) };
-        lay(&mut b, &set["build"]);
-        crate::build::config::from_value(bp.exists().then_some(bp), b, rcfg.as_ref())
-            .map_err(|e| SettingsError::Bad { error: format!("build config after review.lua change: {e:#}"), key: Some(file.to_string()) })?;
-    } else {
-        let rcfg = crate::review::config::load().ok();
-        let mut b = cand_raw;
-        lay(&mut b, &set["build"]);
-        crate::build::config::from_value(Some(p.clone()), b, rcfg.as_ref()).map_err(|e| SettingsError::Bad { error: format!("build.lua: {e:#}"), key: Some(file.to_string()) })?;
-    }
-
-    keep(&p).map_err(SettingsError::Internal)?;
-    write(&p, text).map_err(SettingsError::Internal)?;
-    read_lua(file)
-}
-
-/// Save `review.lua` or `build.lua` under `settings_lock`, update watcher
-/// stamps, clear cached configs, and emit one `settings` event.
-pub fn save_lua_with_hub(shared: &Shared, file: &str, text: &str, base: Option<&str>) -> Result<Value, SettingsError> {
-    let io_lock = shared.lock().settings_lock.clone();
-    let mut watch_state = io_lock.lock().unwrap_or_else(|e| e.into_inner());
-    let out = save_lua_checked(file, text, base)?;
-    watch_state.note_lua_written();
-    let changed = vec![format!("file:{file}")];
-    {
-        let mut core = shared.lock();
-        core.build.config = None;
-        core.review.config = None;
-        core.build.check_now.notify_one();
-        core.review.check_now.notify_one();
-        core.settings_changed(&changed);
-        core.live_changed();
-    }
-    Ok(out)
 }
 
 // ---- Schema (`GET /api/settings/schema`) ----
@@ -1544,6 +1472,9 @@ fn schema_meta_entry(s: &Setting, key: &str, default_override: Option<Value>) ->
     });
     if let Some(env_name) = s.env {
         v["env"] = json!(env_name);
+    }
+    if let Some(reason) = s.readonly_reason() {
+        v["readonly_reason"] = json!(reason);
     }
     v
 }
@@ -1740,15 +1671,30 @@ enum ExpectTarget {
     Gate(&'static str),
 }
 
-/// Validate an `expect` key against [`REGISTRY`] (excluding hidden and doc
-/// entries) plus `build.gates.<known_gate>`. Unknown keys return a 400 so
-/// `expect` can never probe or echo private Lua values.
+/// Validate an `expect` key against [`REGISTRY`] (editable `Settings` and
+/// `Meta` entries only) plus `build.gates.<known_gate>`. Read-only outward
+/// settings and unknown keys return a 400 so `expect` can never probe or echo
+/// private Lua values.
 fn validate_expect_key(key: &str) -> Result<ExpectTarget, SettingsError> {
     if let Some((s, cap)) = registry::find(key) {
-        if s.access == registry::Access::Hidden || matches!(s.store, Store::Doc | Store::Secret(_) | Store::Lua(_)) {
-            return Err(SettingsError::Bad { error: format!("unknown expect key {key}"), key: Some(key.to_string()) });
+        if s.access != registry::Access::Edit || matches!(s.store, Store::Doc | Store::Secret(_) | Store::Lua(_) | Store::Env(_)) {
+            let error = match s.readonly_reason() {
+                Some(reason) => format!("{key}: {reason}"),
+                None => format!("unknown expect key {key}"),
+            };
+            return Err(SettingsError::Bad { error, key: Some(key.to_string()) });
         }
         return Ok(ExpectTarget::Setting(s, cap));
+    }
+    // Also refuse sub-keys under a read-only outward setting (e.g.
+    // `build.agents.claude.program`) with its outward reason.
+    let segs: Vec<String> = key.split('.').map(str::to_string).collect();
+    for len in 1..segs.len() {
+        if let Some((s, _)) = registry::find_path(&segs[..len])
+            && let Some(reason) = s.readonly_reason()
+        {
+            return Err(SettingsError::Bad { error: format!("{key}: {reason}"), key: Some(key.to_string()) });
+        }
     }
     if let Some(gate) = key.strip_prefix("build.gates.")
         && let Some((g, ..)) = GATES.iter().find(|(k, ..)| *k == gate)
@@ -2104,14 +2050,12 @@ mod tests {
     }
 
     #[test]
-    fn settings_allow_lua_data_and_reject_unknown_keys() {
+    fn settings_allow_editable_data_and_refuse_outward_keys() {
         let ok = registry::validate_patch(
             json!({
                 "build": {
                     "gates": { "open": "auto" },
-                    "agents": { "claude": { "extra_args": ["--model", "opus"] } },
-                    "path": ["/tmp"],
-                    "wall": { "mcp": true },
+                    "builder": { "agent": "claude", "effort": "high", "extra_args": ["--model", "opus"] },
                     "repos": { "o/a": { "notes": "n", "checks": { "test": "cargo test" } } },
                 },
                 "review": {
@@ -2126,7 +2070,14 @@ mod tests {
         assert!(ok.is_ok(), "{ok:?}");
 
         for bad_patch in [
-            json!({ "build": { "agents": { "bogus": { "program": "/bin/sh" } } } }),
+            json!({ "build": { "agents": { "claude": { "program": "/bin/sh" } } } }),
+            json!({ "review": { "agents": { "claude": { "program": "/bin/sh" } } } }),
+            json!({ "build": { "path": ["/tmp"] } }),
+            json!({ "review": { "path": ["/tmp"] } }),
+            json!({ "build": { "caches": ["~"] } }),
+            json!({ "review": { "caches": ["~"] } }),
+            json!({ "review": { "extra_caches": ["~"] } }),
+            json!({ "build": { "wall": { "mcp": true } } }),
             json!({ "build": { "not_a_key": 1 } }),
             json!({ "review": { "effort": { "review": "huge" } } }),
             json!({ "lua": { "review": "return {}" } }),
@@ -2137,34 +2088,70 @@ mod tests {
     }
 
     #[test]
-    fn lua_editor_validates_cas_and_backs_up() {
+    fn lua_is_readonly_and_history_restore_for_lua_is_forbidden() {
         let _lock = ENV_LOCK.blocking_lock();
-        let (dir, shared, _env) = test_env("lua-edit");
-        let repo = dir.0.join("repo");
+        let (dir, shared, _env) = test_env("lua-ro");
 
         let cur = read_lua("review.lua").unwrap();
         assert_eq!(cur["exists"], json!(true));
-        let h1 = cur["hash"].as_str().unwrap().to_string();
+        assert_eq!(cur["readonly"], json!(true));
+        assert!(cur["readonly_reason"].as_str().unwrap_or("").contains("Reaches outside the wall"));
 
-        // Broken Lua syntax is rejected without touching the file.
-        let bad = save_lua_with_hub(&shared, "review.lua", "return { repos = ", Some(&h1)).unwrap_err();
-        assert!(matches!(bad, SettingsError::Bad { .. }));
-        assert_eq!(read_lua("review.lua").unwrap()["hash"], json!(h1));
-
-        // Valid Lua save succeeds and backs up the prior version.
-        let next_lua = format!("return {{ repos = {{ [\"acme/api\"] = {{ checkout = {:?}, notes = \"edited\" }} }}, max_rounds = 4 }}\n", repo.display().to_string());
-        let saved = save_lua_with_hub(&shared, "review.lua", &next_lua, Some(&h1)).unwrap();
-        assert_ne!(saved["hash"], json!(h1));
-        assert!(!history::list(Some("review.lua")).unwrap().is_empty());
-
-        // Stale base returns 409 DocConflict.
-        let conflict = save_lua_with_hub(&shared, "review.lua", &next_lua, Some(&h1)).unwrap_err();
-        assert!(matches!(conflict, SettingsError::DocConflict { .. }));
-
-        // Restoring the review.lua backup succeeds.
+        // Even if a backup of review.lua exists in .history/, restoring it over
+        // the API must be refused with 403 Forbidden.
+        let rp = crate::review::config::path();
+        keep(&rp).unwrap();
         let backup = history::list(Some("review.lua")).unwrap()[0].clone();
-        restore_history_with_hub(&shared, &backup.id, &backup.target_hash).unwrap();
-        assert_eq!(read_lua("review.lua").unwrap()["hash"], json!(h1));
+        let err = restore_history_with_hub(&shared, &backup.id, &backup.target_hash).unwrap_err();
+        assert!(matches!(err, SettingsError::Forbidden(_)), "expected Forbidden for lua restore, got {err:?}");
+
+        // Validation must never execute API-supplied Lua ($fn or outward keys).
+        let marker = dir.0.join("lua-executed-marker");
+        let payload = format!("os.execute('touch {}')", marker.display());
+        for bad in [
+            json!({ "review": { "effort": { "review": { "$fn": payload } } } }),
+            json!({ "review": { "post": { "$fn": payload } } }),
+            json!({ "build": { "builder": { "agent": "claude", "effort": { "$fn": payload } } } }),
+            json!({ "build": { "agents": { "claude": { "program": payload } } } }),
+            json!({ "review": { "path": [payload] } }),
+            json!({ "review": { "caches": [payload] } }),
+            json!({ "review": { "extra_caches": [payload] } }),
+            json!({ "build": { "wall": { "mcp": true } } }),
+        ] {
+            let err = apply_change(&shared, &bad).unwrap_err();
+            match err {
+                SettingsError::Bad { error, .. } => {
+                    assert!(!error.contains("lua-executed-marker"), "must not echo payload: {error}");
+                }
+                other => panic!("expected Bad for {bad}, got {other:?}"),
+            }
+        }
+        assert!(!marker.exists(), "API-supplied Lua must never be executed");
+
+        // `expect` on outward settings is also refused with 400 without echoing.
+        for key in [
+            "build.agents.claude",
+            "build.agents.claude.program",
+            "review.agents.claude",
+            "review.agents.claude.program",
+            "review.path",
+            "build.path",
+            "review.caches",
+            "build.caches",
+            "review.extra_caches",
+            "build.wall.mcp",
+            "lua.review",
+            "lua.build",
+        ] {
+            let err = apply_change(&shared, &json!({ "build": { "fix_loops": 3 }, "expect": { key: "PROBE_VALUE" } })).unwrap_err();
+            match err {
+                SettingsError::Bad { error, key: k } => {
+                    assert_eq!(k.as_deref(), Some(key));
+                    assert!(!error.contains("PROBE_VALUE"), "must not echo expect value: {error}");
+                }
+                other => panic!("expected Bad for expect {key}, got {other:?}"),
+            }
+        }
     }
 
     #[test]

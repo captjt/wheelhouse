@@ -77,7 +77,9 @@ pub fn render_registry() -> String {
         for s in REGISTRY.iter().filter(|s| s.access != Access::Hidden && s.section == sec) {
             let env = s.env.map(|v| format!("`{v}`")).unwrap_or_else(|| "none".into());
             let mut notes = esc_cell(s.help);
-            if s.access == Access::ReadOnly {
+            if let Some(reason) = s.readonly_reason() {
+                notes.push_str(&format!(" (read-only: {reason})"));
+            } else if s.access == Access::ReadOnly {
                 notes.push_str(" (read-only)");
             }
             if s.restart {

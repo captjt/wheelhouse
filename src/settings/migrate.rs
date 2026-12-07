@@ -21,6 +21,7 @@ const MOVED_HEADER_PREFIX: &str = "-- moved to settings.json on ";
 struct Plan {
     keys: Vec<String>,
     functions: Vec<String>,
+    kept_in_lua: Vec<String>,
     review_patch: Map<String, Value>,
     cur_settings: Value,
     settings_base: String,
@@ -50,7 +51,15 @@ fn contains_fn(v: &Value) -> bool {
     }
 }
 
-fn collect_data(lua_val: &Value, set_val: Option<&Value>, path: &mut Vec<String>, out: &mut Map<String, Value>, keys: &mut Vec<String>, functions: &mut Vec<String>) {
+fn collect_data(
+    lua_val: &Value,
+    set_val: Option<&Value>,
+    path: &mut Vec<String>,
+    out: &mut Map<String, Value>,
+    keys: &mut Vec<String>,
+    functions: &mut Vec<String>,
+    kept_in_lua: &mut Vec<String>,
+) {
     let Some(obj) = lua_val.as_object() else { return };
     for (k, v) in obj {
         if v.is_null() {
@@ -82,10 +91,13 @@ fn collect_data(lua_val: &Value, set_val: Option<&Value>, path: &mut Vec<String>
         }
 
         // Leaf registry settings (including structured objects like post rules,
-        // effort rules, agent configs, and reviewers list).
+        // effort rules, and reviewers list). Outward settings (agents.*, path,
+        // caches, extra_caches) are read-only over the API and stay in review.lua.
         let full_segs: Vec<String> = std::iter::once("review".to_string()).chain(path.iter().cloned()).collect();
-        if super::registry::find_path(&full_segs).is_some() {
-            if contains_fn(v) {
+        if let Some((setting, _)) = super::registry::find_path(&full_segs) {
+            if setting.access != super::registry::Access::Edit {
+                kept_in_lua.push(dotted);
+            } else if contains_fn(v) {
                 functions.push(dotted);
             } else if cur_set.is_none() {
                 out.insert(k.clone(), v.clone());
@@ -99,7 +111,7 @@ fn collect_data(lua_val: &Value, set_val: Option<&Value>, path: &mut Vec<String>
         // `repos.<slug>.effort`, `repos.<slug>.guides`).
         if v.is_object() {
             let mut child_out = Map::new();
-            collect_data(v, cur_set, path, &mut child_out, keys, functions);
+            collect_data(v, cur_set, path, &mut child_out, keys, functions, kept_in_lua);
             if !child_out.is_empty() {
                 out.insert(k.clone(), Value::Object(child_out));
             }
@@ -118,6 +130,7 @@ fn build_plan() -> Result<Plan, SettingsError> {
         return Ok(Plan {
             keys: Vec::new(),
             functions: Vec::new(),
+            kept_in_lua: Vec::new(),
             review_patch: Map::new(),
             cur_settings,
             settings_base,
@@ -131,11 +144,12 @@ fn build_plan() -> Result<Plan, SettingsError> {
     let mut review_patch = Map::new();
     let mut keys = Vec::new();
     let mut functions = Vec::new();
+    let mut kept_in_lua = Vec::new();
     let mut path = Vec::new();
-    collect_data(&raw, cur_settings.get("review"), &mut path, &mut review_patch, &mut keys, &mut functions);
+    collect_data(&raw, cur_settings.get("review"), &mut path, &mut review_patch, &mut keys, &mut functions, &mut kept_in_lua);
     let already_annotated = lua_text.as_deref().is_some_and(|t| t.starts_with(MOVED_HEADER_PREFIX));
     let lua_annotated = !keys.is_empty() && !already_annotated;
-    Ok(Plan { keys, functions, review_patch, cur_settings, settings_base, lua_base, lua_text, lua_exists: true, lua_annotated })
+    Ok(Plan { keys, functions, kept_in_lua, review_patch, cur_settings, settings_base, lua_base, lua_text, lua_exists: true, lua_annotated })
 }
 
 /// Dry-run preview of moving `review.lua` data into `settings.json`.
@@ -149,6 +163,7 @@ pub fn preview() -> Result<Value, SettingsError> {
         "lua_base": plan.lua_base,
         "keys": plan.keys,
         "functions": plan.functions,
+        "kept_in_lua": plan.kept_in_lua,
         "has_functions": has_functions,
         "lua_annotated": plan.lua_annotated,
         "nothing_to_move": nothing_to_move,
@@ -235,6 +250,7 @@ fn apply_with_writer(
             "nothing_to_move": true,
             "keys": [],
             "functions": plan.functions,
+            "kept_in_lua": plan.kept_in_lua,
             "has_functions": has_functions,
             "lua_annotated": false,
             "version": shared.lock().settings_version,
@@ -318,6 +334,7 @@ fn apply_with_writer(
         "nothing_to_move": false,
         "keys": plan.keys,
         "functions": plan.functions,
+        "kept_in_lua": plan.kept_in_lua,
         "has_functions": has_functions,
         "lua_annotated": plan.lua_annotated,
         "version": version,
@@ -421,7 +438,10 @@ mod tests {
         let saved: Value = serde_json::from_str(&std::fs::read_to_string(&sp).unwrap()).unwrap();
         assert_eq!(saved["review"]["max_rounds"], json!(2), "kept existing override");
         assert_eq!(saved["review"]["poll_seconds"], json!(90));
-        assert_eq!(saved["review"]["agents"]["codex"]["extra_args"], json!(["-m", "gpt-5.6"]));
+        // Outward settings (agents.*, path, caches, extra_caches) stay in review.lua.
+        assert!(saved["review"]["agents"].is_null(), "outward agents.* must stay in review.lua: {saved}");
+        assert!(dry["kept_in_lua"].as_array().unwrap().iter().any(|k| k == "review.agents.codex"));
+        assert!(res["kept_in_lua"].as_array().unwrap().iter().any(|k| k == "review.agents.codex"));
 
         let lua_after = std::fs::read_to_string(&rp).unwrap();
         assert!(lua_after.starts_with(MOVED_HEADER_PREFIX), "expected moved header comment: {lua_after}");
