@@ -197,19 +197,39 @@ fn redact_auth_headers(input: &str) -> String {
     let lower = input.to_ascii_lowercase();
     let mut i = 0;
     while i < input.len() {
-        let matched = ["bearer ", "basic "].iter().find(|p| lower[i..].starts_with(**p)).copied();
-        if let Some(prefix) = matched {
-            let boundary = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
-            if boundary {
-                let p_end = i + prefix.len();
-                out.push_str(&input[i..p_end]);
-                let rest = &input[p_end..];
-                let tok_len = rest.find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}')).unwrap_or(rest.len());
-                if tok_len > 0 {
-                    out.push_str("[redacted]");
-                    i = p_end + tok_len;
-                    continue;
+        let boundary = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        if boundary && lower[i..].starts_with("authorization:") {
+            let mut pos = i + "authorization:".len();
+            while pos < input.len() && bytes[pos].is_ascii_whitespace() && bytes[pos] != b'\n' && bytes[pos] != b'\r' {
+                pos += 1;
+            }
+            // Keep recognized auth scheme word (Bearer, Basic, Token, ApiKey), redact credential after it.
+            let scheme = ["bearer ", "basic ", "token ", "apikey "].iter().find(|s| lower[pos..].starts_with(**s)).copied();
+            if let Some(sc) = scheme {
+                pos += sc.len();
+                while pos < input.len() && (bytes[pos] == b' ' || bytes[pos] == b'\t') {
+                    pos += 1;
                 }
+            }
+            out.push_str(&input[i..pos]);
+            let rest = &input[pos..];
+            let tok_len = rest.find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}')).unwrap_or(rest.len());
+            if tok_len > 0 {
+                out.push_str("[redacted]");
+                i = pos + tok_len;
+                continue;
+            }
+        }
+        let matched = ["bearer ", "basic "].iter().find(|p| lower[i..].starts_with(**p)).copied();
+        if boundary && let Some(prefix) = matched {
+            let p_end = i + prefix.len();
+            out.push_str(&input[i..p_end]);
+            let rest = &input[p_end..];
+            let tok_len = rest.find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}')).unwrap_or(rest.len());
+            if tok_len > 0 {
+                out.push_str("[redacted]");
+                i = p_end + tok_len;
+                continue;
             }
         }
         let ch = input[i..].chars().next().unwrap();
@@ -220,7 +240,11 @@ fn redact_auth_headers(input: &str) -> String {
 }
 
 fn redact_kv_secrets(input: &str) -> String {
-    const KEYS: &[&str] = &["api_key", "apikey", "access_token", "refresh_token", "auth_token", "token", "secret", "password", "passwd", "key"];
+    // Specific secret-ish names only (bare `key` would eat harmless `key=enter` / `key=build.max_tasks`).
+    const KEYS: &[&str] = &[
+        "x-api-key", "api_key", "api-key", "apikey", "access_token", "refresh_token", "auth_token", "id_token", "client_secret", "private_key", "secret_key", "signing_key",
+        "password", "passwd", "secret", "token",
+    ];
     let mut out = String::with_capacity(input.len());
     let lower = input.to_ascii_lowercase();
     let bytes = input.as_bytes();
@@ -228,19 +252,55 @@ fn redact_kv_secrets(input: &str) -> String {
     while i < input.len() {
         let mut hit = None;
         for k in KEYS {
-            if lower[i..].starts_with(k) {
-                let before_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
-                let after = i + k.len();
-                if before_ok && after < bytes.len() && bytes[after] == b'=' {
-                    hit = Some(after + 1);
-                    break;
+            if !lower[i..].starts_with(k) {
+                continue;
+            }
+            let quoted_key = i > 0 && (bytes[i - 1] == b'"' || bytes[i - 1] == b'\'');
+            let before_ok = quoted_key || i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'_' | b'-'));
+            if !before_ok {
+                continue;
+            }
+            let mut pos = i + k.len();
+            if quoted_key {
+                if pos < bytes.len() && bytes[pos] == bytes[i - 1] {
+                    pos += 1;
+                } else {
+                    continue;
                 }
             }
+            // Skip optional horizontal whitespace before `=` or `:`.
+            while pos < bytes.len() && (bytes[pos] == b' ' || bytes[pos] == b'\t') {
+                pos += 1;
+            }
+            if pos >= bytes.len() || !(bytes[pos] == b'=' || bytes[pos] == b':') {
+                continue;
+            }
+            let sep = bytes[pos];
+            pos += 1;
+            // Don't treat URL schemes like `token://` as `k: v`.
+            if sep == b':' && pos + 1 < bytes.len() && &bytes[pos..pos + 2] == b"//" {
+                continue;
+            }
+            while pos < bytes.len() && (bytes[pos] == b' ' || bytes[pos] == b'\t') {
+                pos += 1;
+            }
+            let val_quote = if pos < bytes.len() && (bytes[pos] == b'"' || bytes[pos] == b'\'') {
+                let q = bytes[pos];
+                pos += 1;
+                Some(q)
+            } else {
+                None
+            };
+            hit = Some((pos, val_quote));
+            break;
         }
-        if let Some(val_start) = hit {
+        if let Some((val_start, val_quote)) = hit {
             out.push_str(&input[i..val_start]);
             let rest = &input[val_start..];
-            let val_len = rest.find(|c: char| c.is_whitespace() || matches!(c, '&' | ';' | ',' | '"' | '\'' | ')' | ']' | '}')).unwrap_or(rest.len());
+            let val_len = match val_quote {
+                Some(q) => rest.find(q as char).unwrap_or(rest.len()),
+                None => rest.find(|c: char| c.is_whitespace() || matches!(c, '&' | ';' | ',' | '"' | '\'' | ')' | ']' | '}')).unwrap_or(rest.len()),
+            };
             if val_len > 0 {
                 out.push_str("[redacted]");
                 i = val_start + val_len;
@@ -256,7 +316,12 @@ fn redact_kv_secrets(input: &str) -> String {
 
 fn is_secret_token(word: &str) -> bool {
     let trimmed = word.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | '.' | ':' | '(' | ')' | '[' | ']' | '{' | '}'));
-    if trimmed.len() >= 32 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+    // Known provider secret prefixes at any realistic length.
+    if trimmed.len() >= 12 && ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "sk-ant-", "sk-proj-", "lin_api_", "xoxb-", "xoxp-"].iter().any(|p| trimmed.starts_with(p)) {
+        return true;
+    }
+    // Require 64+ hex digits so 40-char git SHAs and 32-char hashes stay readable.
+    if trimmed.len() >= 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
         return true;
     }
     if trimmed.len() >= 36 && trimmed.starts_with("eyJ") && trimmed.contains('.') {
@@ -292,15 +357,15 @@ fn redact_long_tokens(input: &str) -> String {
         }
         let end = input[i..].find(char::is_whitespace).map(|n| i + n).unwrap_or(input.len());
         let word = &input[i..end];
-        if is_secret_token(word) {
+        if let Some(eq) = word.find('=')
+            && eq > 0
+            && word[..eq].bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            && is_secret_token(&word[eq + 1..])
+        {
+            out.push_str(&word[..=eq]);
             out.push_str("[redacted]");
-        } else if let Some(eq) = word.find('=') {
-            if is_secret_token(&word[eq + 1..]) {
-                out.push_str(&word[..=eq]);
-                out.push_str("[redacted]");
-            } else {
-                out.push_str(word);
-            }
+        } else if is_secret_token(word) {
+            out.push_str("[redacted]");
         } else {
             out.push_str(word);
         }
@@ -883,16 +948,37 @@ mod tests {
 
     #[test]
     fn redact_secrets_strips_credentials_and_keeps_normal_paths() {
-        let raw = "dial https://alice:s3cr3t@api.example.com/v1?token=abc123&key=xyz789 Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.payload.sig hex=deadbeef0123456789abcdef0123456789abcdef b64=QWxhZGRpbjpvcGVuIHNlc2FtZTEyMzQ1Njc4OTAxMjM0NTY3ODkwPQ== path=/Users/jordan/git/wheelhouse/long-project-name/src/main.rs";
-        let red = redact_secrets(raw);
-        assert!(!red.contains("alice:s3cr3t"), "userinfo leaked: {red}");
-        assert!(!red.contains("abc123"), "token= leaked: {red}");
-        assert!(!red.contains("xyz789"), "key= leaked: {red}");
-        assert!(!red.contains("eyJhbGci"), "Bearer JWT leaked: {red}");
-        assert!(!red.contains("deadbeef0123456789abcdef0123456789abcdef"), "long hex leaked: {red}");
-        assert!(!red.contains("QWxhZGRpbjpvcGVu"), "long base64 leaked: {red}");
-        assert!(red.contains("https://[redacted]@api.example.com/v1?token=[redacted]&key=[redacted]"), "{red}");
-        assert!(red.contains("Bearer [redacted]"), "{red}");
-        assert!(red.contains("/Users/jordan/git/wheelhouse/long-project-name/src/main.rs"), "normal path over-redacted: {red}");
+        // Must be preserved intact (git SHAs, harmless key= values, normal file paths).
+        let keep_cases = [
+            "commit 4af7f881234567890abcdef1234567890abcdef1 failed to cherry-pick",
+            "hc keys sent key=enter to t2",
+            "setting key=build.max_tasks updated",
+            "path=/Users/jordan/git/wheelhouse/long-project-name/src/main.rs",
+        ];
+        for raw in keep_cases {
+            assert_eq!(redact_secrets(raw), raw, "over-redacted harmless input: {raw}");
+        }
+
+        // Must be redacted across all credential formats (including short secret values).
+        let redact_cases: &[(&str, &str, &str)] = &[
+            (
+                "dial https://alice:s3cr3t@api.example.com/v1?token=abc123&api_key=xyz789",
+                "alice:s3cr3t",
+                "dial https://[redacted]@api.example.com/v1?token=[redacted]&api_key=[redacted]",
+            ),
+            ("Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.payload.sig", "eyJhbGci", "Authorization: Bearer [redacted]"),
+            ("Authorization: token ghp_short123", "ghp_short123", "Authorization: token [redacted]"),
+            ("password: x", ": x", "password: [redacted]"),
+            ("{\"token\":\"x\",\"api_key\": \"short\"}", "short", "{\"token\":\"[redacted]\",\"api_key\": \"[redacted]\"}"),
+            ("X-Api-Key: k9", "k9", "X-Api-Key: [redacted]"),
+            ("hex=deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567", "deadbeef", "hex=[redacted]"),
+            ("b64=QWxhZGRpbjpvcGVuIHNlc2FtZTEyMzQ1Njc4OTAxMjM0NTY3ODkwPQ==", "QWxhZGRp", "b64=[redacted]"),
+            ("failed with ghp_1234567890abcd", "ghp_1234567890abcd", "failed with [redacted]"),
+        ];
+        for &(raw, secret, expected) in redact_cases {
+            let red = redact_secrets(raw);
+            assert!(!red.contains(secret), "secret {secret:?} leaked in {red:?} (from {raw:?})");
+            assert_eq!(red, expected, "unexpected redaction for {raw:?}");
+        }
     }
 }
