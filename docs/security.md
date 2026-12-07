@@ -157,7 +157,8 @@ reviews. Running as you, an agent can:
   can approve prompts, post reviews or start agents. It can change
   Settings too (docs/settings.md): a gate to `auto`, a repo's checks, a
   guide or brief. Settings refuses what reaches outside (agents' programs,
-  PATH, the wall), and keeps what each save replaces in
+  PATH, the wall, and any extra argument to an agent but a model, as
+  `--model X` or `-m X`), and keeps what each save replaces in
   `~/.config/wheelhouse/.history`, but it can't tell such a call from
   yours.
 
