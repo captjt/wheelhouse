@@ -411,7 +411,7 @@ pub(crate) fn draft_summary(p: &Pr) -> Value {
 pub fn status(shared: &Shared) -> Value {
     let core = shared.lock();
     let prs = super::all(&core).unwrap_or_default();
-    let cfg = core.review.config.as_ref().map(|(c, _)| c.clone());
+    let cfg = core.review.config.as_ref().map(|(c, _, _)| c.clone());
     let mode = cfg.as_ref().map(|c| super::post_mode(&core, c, None));
     let rule = cfg.as_ref().map(|c| super::post_for(&core, c, None).json());
     let list: Vec<Value> = prs

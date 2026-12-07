@@ -296,6 +296,142 @@ impl Post {
     }
 }
 
+/// One PR-size tier in a structured effort rule: up to `max_lines` changed
+/// lines uses `level`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EffortTier {
+    pub max_lines: i64,
+    pub level: String,
+}
+
+/// How much effort an agent uses for a PR or Build task:
+/// - a fixed level (`"low" | "medium" | "high" | "xhigh" | "max"`)
+/// - a structured size rule (`{ by_size: [{ max_lines, level }, …], default }`)
+/// - a Lua function (`{ "$fn": "…" }`)
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EffortRule {
+    Fixed(String),
+    BySize { tiers: Vec<EffortTier>, default: String },
+    Lua(String),
+}
+
+fn check_level(v: &Value, at: &str) -> Result<String> {
+    let levels = super::config::LEVELS;
+    match v.as_str() {
+        Some(s) if levels.contains(&s) => Ok(s.to_string()),
+        _ => bail!("{at} must be one of {}, not {v}", levels.join(", ")),
+    }
+}
+
+/// Parse an effort value from config/settings. `Null` or `false` means the
+/// agent's own default (`None`).
+pub fn parse_effort(v: &Value, at: &str) -> Result<Option<EffortRule>> {
+    match v {
+        Value::Null | Value::Bool(false) => Ok(None),
+        Value::String(_) => Ok(Some(EffortRule::Fixed(check_level(v, at)?))),
+        Value::Object(o) if o.contains_key("$fn") => Ok(Some(EffortRule::Lua(v["$fn"].as_str().unwrap_or_default().to_string()))),
+        Value::Object(o) => {
+            for k in o.keys() {
+                if k != "by_size" && k != "default" {
+                    bail!("{at}.{k}: an effort rule has `by_size` and `default`");
+                }
+            }
+            let Some(arr) = o.get("by_size").and_then(Value::as_array) else {
+                bail!("{at}.by_size must be a list of {{ max_lines, level }} tiers");
+            };
+            if arr.is_empty() {
+                bail!("{at}.by_size needs at least one tier; for a fixed level, write the level name");
+            }
+            let mut tiers = Vec::with_capacity(arr.len());
+            for (i, item) in arr.iter().enumerate() {
+                let here = format!("{at}.by_size[{}]", i + 1);
+                let Some(to) = item.as_object() else {
+                    bail!("{here} must be an object with `max_lines` and `level`");
+                };
+                for k in to.keys() {
+                    if k != "max_lines" && k != "level" {
+                        bail!("{here}.{k}: each tier has `max_lines` and `level`");
+                    }
+                }
+                let Some(max_lines) = to.get("max_lines").and_then(Value::as_i64) else {
+                    bail!("{here}.max_lines must be a whole number of lines, 1 or more");
+                };
+                if max_lines < 1 {
+                    bail!("{here}.max_lines must be a whole number of lines, 1 or more, not {max_lines}");
+                }
+                let level = check_level(to.get("level").unwrap_or(&Value::Null), &format!("{here}.level"))?;
+                tiers.push(EffortTier { max_lines, level });
+            }
+            tiers.sort_by_key(|t| t.max_lines);
+            for w in tiers.windows(2) {
+                if w[0].max_lines == w[1].max_lines {
+                    bail!("{at}.by_size lists {} lines twice", w[0].max_lines);
+                }
+            }
+            let default = check_level(o.get("default").unwrap_or(&Value::Null), &format!("{at}.default"))?;
+            Ok(Some(EffortRule::BySize { tiers, default }))
+        }
+        other => bail!("{at} must be one of {}, {{ by_size, default }}, false, or a function, not {other}", super::config::LEVELS.join(", ")),
+    }
+}
+
+impl EffortRule {
+    /// Resolve this rule against a PR/task view (reading `lines`, or
+    /// `additions + deletions`), calling Lua if it is a Lua function.
+    pub fn resolve(&self, view: &Value, lua: Option<&Path>, at: &str) -> Result<Option<String>> {
+        match self {
+            EffortRule::Fixed(s) => Ok(Some(s.clone())),
+            EffortRule::BySize { tiers, default } => {
+                let lines = view["lines"].as_i64().or_else(|| Some(view["additions"].as_i64()? + view["deletions"].as_i64()?));
+                if let Some(n) = lines {
+                    for t in tiers {
+                        if n <= t.max_lines {
+                            return Ok(Some(t.level.clone()));
+                        }
+                    }
+                }
+                Ok(Some(default.clone()))
+            }
+            EffortRule::Lua(f) => {
+                let Some(p) = lua else {
+                    bail!("{at} points at Lua function `{f}`, but the Lua config file doesn't exist");
+                };
+                let out = super::lua::call(p, f, view)?;
+                match out {
+                    Value::Null | Value::Bool(false) => Ok(None),
+                    Value::String(s) if super::config::LEVELS.contains(&s.as_str()) => Ok(Some(s)),
+                    other => bail!("{at} returned {other}; return low, medium, high, xhigh, or max, or nil for the agent's own setting"),
+                }
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn json(&self) -> Value {
+        match self {
+            EffortRule::Fixed(s) => json!(s),
+            EffortRule::BySize { tiers, default } => json!({
+                "by_size": tiers.iter().map(|t| json!({ "max_lines": t.max_lines, "level": t.level })).collect::<Vec<_>>(),
+                "default": default,
+            }),
+            EffortRule::Lua(f) => json!({ "$fn": f }),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn describe(&self) -> String {
+        match self {
+            EffortRule::Fixed(s) => s.clone(),
+            EffortRule::BySize { tiers, default } => {
+                let mut parts: Vec<String> = tiers.iter().map(|t| format!("{} up to {} lines", t.level, t.max_lines)).collect();
+                parts.push(format!("else {default}"));
+                parts.join(", ")
+            }
+            EffortRule::Lua(f) => format!("`{f}` in Lua"),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -388,5 +524,43 @@ mod tests {
         assert_eq!(Post::Lua("post".into()).order(), "post it or ask you, as `post` in review.lua decides");
         assert_eq!(w.json()["mode"], "rule");
         assert_eq!(w.json()["auto"]["max_lines"], 400);
+    }
+
+    #[test]
+    fn effort_rule_parses_and_resolves_by_pr_size() {
+        assert_eq!(parse_effort(&Value::Null, "effort.review").unwrap(), None);
+        assert_eq!(parse_effort(&json!(false), "effort.review").unwrap(), None);
+        assert_eq!(parse_effort(&json!("high"), "effort.review").unwrap(), Some(EffortRule::Fixed("high".into())));
+        assert_eq!(parse_effort(&json!({ "$fn": "effort.review" }), "effort.review").unwrap(), Some(EffortRule::Lua("effort.review".into())));
+
+        let rule = parse_effort(
+            &json!({
+                "by_size": [
+                    { "max_lines": 800, "level": "high" },
+                    { "max_lines": 200, "level": "medium" },
+                ],
+                "default": "xhigh",
+            }),
+            "effort.review",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(rule.describe(), "medium up to 200 lines, high up to 800 lines, else xhigh");
+        assert_eq!(rule.resolve(&json!({ "lines": 50 }), None, "effort.review").unwrap().as_deref(), Some("medium"));
+        assert_eq!(rule.resolve(&json!({ "lines": 200 }), None, "effort.review").unwrap().as_deref(), Some("medium"));
+        assert_eq!(rule.resolve(&json!({ "additions": 300, "deletions": 250 }), None, "effort.review").unwrap().as_deref(), Some("high"));
+        assert_eq!(rule.resolve(&json!({ "lines": 1200 }), None, "effort.review").unwrap().as_deref(), Some("xhigh"));
+        assert_eq!(rule.resolve(&json!({}), None, "effort.review").unwrap().as_deref(), Some("xhigh"));
+        assert_eq!(parse_effort(&rule.json(), "effort.review").unwrap(), Some(rule));
+    }
+
+    #[test]
+    fn bad_effort_rules_say_whats_wrong() {
+        let err = |v: Value| parse_effort(&v, "effort.review").unwrap_err().to_string();
+        assert!(err(json!("huge")).contains("one of low, medium, high, xhigh, max"));
+        assert!(err(json!({ "by_size": [], "default": "high" })).contains("at least one tier"));
+        assert!(err(json!({ "by_size": [{ "max_lines": 0, "level": "low" }], "default": "high" })).contains("1 or more"));
+        assert!(err(json!({ "by_size": [{ "max_lines": 100, "level": "low" }, { "max_lines": 100, "level": "high" }], "default": "max" })).contains("twice"));
+        assert!(err(json!({ "by_size": [{ "max_lines": 100, "level": "low" }] })).contains("effort.review.default"));
     }
 }

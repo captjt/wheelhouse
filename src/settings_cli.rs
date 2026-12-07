@@ -72,6 +72,15 @@ pub enum SettingsCmd {
         #[arg(add = complete::history_ids())]
         id: String,
     },
+    /// Preview or apply the one-time move of review.lua data into settings.json.
+    Migrate {
+        /// Write the changes (without --apply, prints a dry-run preview).
+        #[arg(long)]
+        apply: bool,
+        /// Output JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 pub fn run(cmd: SettingsCmd) -> Result<()> {
@@ -82,6 +91,7 @@ pub fn run(cmd: SettingsCmd) -> Result<()> {
         SettingsCmd::Edit { target } => edit(target.as_deref()),
         SettingsCmd::History { file, json } => history(file.as_deref(), json),
         SettingsCmd::Restore { id } => restore(&id),
+        SettingsCmd::Migrate { apply, json } => migrate(apply, json),
     }
 }
 
@@ -245,6 +255,9 @@ fn edit(target: Option<&str>) -> Result<()> {
     if target == "settings.json" {
         return edit_settings_json();
     }
+    if target == "review.lua" || target == "build.lua" {
+        return edit_lua(target);
+    }
     edit_doc(target)
 }
 
@@ -327,6 +340,82 @@ fn edit_doc(id: &str) -> Result<()> {
     }
     let _ = std::fs::remove_file(&tmp);
     println!("saved {id}");
+    Ok(())
+}
+
+fn edit_lua(file: &str) -> Result<()> {
+    let (st, doc) = api_call("GET", &format!("/api/settings/lua?file={}", enc(file)), None)?;
+    if !(200..300).contains(&st) {
+        return Err(status_err(st, &doc));
+    }
+    let orig_text = doc["text"].as_str().unwrap_or("").to_string();
+    let base = doc["hash"].as_str().map(str::to_string);
+    let safe_name = file.trim_end_matches(".lua");
+    let tmp = create_private_temp(safe_name, "lua", &orig_text)?;
+
+    run_editor(&tmp)?;
+    let edited = std::fs::read_to_string(&tmp).with_context(|| format!("reading {}", tmp.display()))?;
+    if edited == orig_text {
+        let _ = std::fs::remove_file(&tmp);
+        println!("no changes");
+        return Ok(());
+    }
+    let mut body = json!({ "file": file, "text": edited });
+    if let Some(h) = base {
+        body["base"] = json!(h);
+    }
+    let (st, resp) = api_call("POST", "/api/settings/lua", Some(&body))?;
+    if !(200..300).contains(&st) {
+        let msg = resp["error"].as_str().map(str::to_string).unwrap_or_else(|| resp.to_string());
+        let code = if st == 400 || st == 422 { 2 } else { 1 };
+        return Err(CliExit(code, format!("{msg}\nyour edits are kept at {}", tmp.display())).into());
+    }
+    let _ = std::fs::remove_file(&tmp);
+    println!("saved {file}");
+    Ok(())
+}
+
+fn migrate(apply: bool, as_json: bool) -> Result<()> {
+    let (st, v) = if apply {
+        let (pst, pv) = api_call("POST", "/api/settings/migrate", Some(&json!({ "apply": false })))?;
+        if !(200..300).contains(&pst) {
+            return Err(status_err(pst, &pv));
+        }
+        let body = json!({
+            "apply": true,
+            "settings_base": pv["settings_base"].as_str().unwrap_or(""),
+            "lua_base": pv["lua_base"].as_str().unwrap_or(""),
+        });
+        api_call("POST", "/api/settings/migrate", Some(&body))?
+    } else {
+        api_call("POST", "/api/settings/migrate", Some(&json!({ "apply": false })))?
+    };
+    if !(200..300).contains(&st) {
+        return Err(status_err(st, &v));
+    }
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&v)?);
+        return Ok(());
+    }
+    let keys: Vec<&str> = v["keys"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let fns: Vec<&str> = v["functions"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    if v["nothing_to_move"].as_bool() == Some(true) {
+        println!("Nothing to move from review.lua.");
+    } else if apply {
+        println!("Moved {} setting(s) into settings.json (backups saved in .history/).", keys.len());
+        if v["lua_annotated"].as_bool() == Some(true) {
+            println!("Marked review.lua with a moved-to-settings.json header (original values kept for rollback).");
+        }
+    } else {
+        println!("Would move {} setting(s) into settings.json:", keys.len());
+        for k in &keys {
+            println!("  {k}");
+        }
+        println!("Run `wh settings migrate --apply` to write.");
+    }
+    if !fns.is_empty() {
+        println!("Lua functions kept in review.lua: {}", fns.join(", "));
+    }
     Ok(())
 }
 

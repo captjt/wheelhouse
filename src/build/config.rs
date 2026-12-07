@@ -142,6 +142,13 @@ pub fn from_value(path: Option<PathBuf>, raw: Value, review: Option<&crate::revi
         }
     }
     for (slug, r) in raw["repos"].as_object().into_iter().flatten() {
+        if r.is_null() {
+            continue;
+        }
+        if r == &Value::Bool(false) {
+            repos.remove(slug);
+            continue;
+        }
         if slug.split('/').count() != 2 {
             bail!("repos: {slug} isn't owner/name");
         }
@@ -279,10 +286,17 @@ impl Config {
         self.agents.get(name).cloned().unwrap_or_default()
     }
 
-    /// A role's effort for this task: a level, or the config's function of it.
+    /// A role's effort for this task: a level, structured rule, or the config's function of it.
     pub fn effort(&self, role: &str, view: &Value) -> Result<Option<String>> {
         let r = if role == "build" { &self.builder } else { &self.checker };
         let v = if r.effort.is_null() { self.raw["effort"][role].clone() } else { r.effort.clone() };
+        if v.is_object() && v.get("by_size").is_some() {
+            let rule = crate::review::posting::parse_effort(&v, &format!("effort.{role}"))?;
+            return match rule {
+                Some(rule) => rule.resolve(view, self.path.as_deref(), &format!("effort.{role}")),
+                None => Ok(None),
+            };
+        }
         let out = match (v["$fn"].as_str(), &self.path) {
             (Some(f), Some(p)) => lua::call(p, f, view)?,
             _ => v,

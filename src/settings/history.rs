@@ -235,6 +235,11 @@ pub fn restore(id: &str, base: Option<&str>) -> Result<Restored, SettingsError> 
         return Ok(Restored { file, doc: Some(doc), changed: vec![format!("doc:{doc_id}")], parsed_settings: None });
     }
 
+    if file == "review.lua" || file == "build.lua" {
+        super::save_lua_checked(&file, &text, base)?;
+        return Ok(Restored { file: file.clone(), doc: None, changed: vec![format!("file:{file}")], parsed_settings: None });
+    }
+
     Err(SettingsError::Bad { error: format!("restoring {file} isn't supported"), key: None })
 }
 

@@ -107,6 +107,8 @@ pub fn router(shared: Shared) -> Router {
         .route("/api/settings/schema", get(settings_schema))
         .route("/api/settings/doc", get(settings_doc).post(settings_doc_save))
         .route("/api/settings/doc/reset", post(settings_doc_reset))
+        .route("/api/settings/lua", get(settings_lua_get).post(settings_lua_save))
+        .route("/api/settings/migrate", post(settings_migrate))
         .route("/api/settings/history", get(settings_history_list))
         .route("/api/settings/history/restore", post(settings_history_restore))
         .route("/api/settings/history/{*id}", get(settings_history_read))
@@ -2005,6 +2007,55 @@ async fn settings_doc_reset(State(shared): State<Shared>, Json(q): Json<DocReset
         .await
         .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?
         .map_err(settings_err)?;
+    Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+struct LuaQ {
+    file: String,
+}
+
+#[derive(Deserialize)]
+struct LuaSave {
+    file: String,
+    text: String,
+    #[serde(default)]
+    base: Option<String>,
+}
+
+async fn settings_lua_get(axum::extract::Query(q): axum::extract::Query<LuaQ>) -> ApiResult {
+    let v = tokio::task::spawn_blocking(move || crate::settings::read_lua(&q.file))
+        .await
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?
+        .map_err(settings_err)?;
+    Ok(Json(v))
+}
+
+async fn settings_lua_save(State(shared): State<Shared>, Json(req): Json<LuaSave>) -> ApiResult {
+    let v = tokio::task::spawn_blocking(move || crate::settings::save_lua_with_hub(&shared, &req.file, &req.text, req.base.as_deref()))
+        .await
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?
+        .map_err(settings_err)?;
+    Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+struct MigrateReq {
+    #[serde(default)]
+    apply: bool,
+    #[serde(default)]
+    settings_base: Option<String>,
+    #[serde(default)]
+    lua_base: Option<String>,
+}
+
+async fn settings_migrate(State(shared): State<Shared>, Json(req): Json<MigrateReq>) -> ApiResult {
+    let v = tokio::task::spawn_blocking(move || {
+        if req.apply { crate::settings::migrate::apply(&shared, req.settings_base.as_deref(), req.lua_base.as_deref()) } else { crate::settings::migrate::preview() }
+    })
+    .await
+    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?
+    .map_err(settings_err)?;
     Ok(Json(v))
 }
 
