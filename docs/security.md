@@ -142,6 +142,13 @@ reordered. [record.md](record.md) has the format.
 **Your state is yours.** `~/.local/state/wheelhouse` is readable only by
 you (0700). The keys and the database are 0600, and the socket is too.
 
+**Test hubs never touch your real setup.** Any hub running with a non-default
+`WH_STATE` refuses outward Setup reads and writes unless pointed at stand-ins:
+Tailscale needs `WH_TAILSCALE`, hooks and skill need `HOME` or
+`CLAUDE_CONFIG_DIR` not pointing at your real home, and secrets need
+`WH_TEST_KEYCHAIN_DIR`. Without stand-ins, Setup endpoints return `409` and the
+apps show those actions disabled with the reason.
+
 ## What it doesn't protect
 
 **Agents run as you, so a determined agent can do what you can.** The wall

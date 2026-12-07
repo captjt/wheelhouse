@@ -31,17 +31,21 @@ happens to a docket is an entry on its [record](/concepts/record/).
 
 ## What a docket holds
 
+An agent's docket opens on **Chat** by default. Switch to **Docket** to browse
+its sections as tabs (**Activity**, **Intent**, **Calls**, **Decisions**,
+**Verify**, **Artifacts**), which you can reorder or hide from the tab
+customize button.
+
 | | |
 | --- | --- |
-| **Title and status** | Status is To do, In progress, Done or Dropped. An agent's docket starts In progress. |
+| **Title and status** | Status is To do, In progress, Done, or Dropped. An agent's docket starts In progress. |
 | **Intent** | The docket's living spec: what must be true when it's done, acceptance boxes, and what's out of scope. Agents read it in their brief and keep it current. |
-| **Activity** | Every entry, in order: your prompts, each turn's last message, notes, questions and answers, approvals, checks, and files. Each says how it's known. The [composer](#the-composer) is at its foot. |
+| **Activity** | Every entry, in order: your prompts, each turn's last message, notes, questions and answers, approvals, checks, and files. Each says how it's known. The [composer](#the-composer) sits with it. |
+| **Calls** | Transcripts added to the docket and the Listener's proposals. |
 | **Decisions** | What's been decided on it, yours and the agents' answered questions. The newest for a subject stands, and every agent's brief carries it. |
-| **Agents** | Every agent on it, in Rex or Herdr, each by its pane, with **Open**, its screen, and a way to message it. |
-| **Files** | What the work made and you'll want later: a plan, a report, a screenshot, a link to a Claude artifact. Each is pinned by its hash. |
-| **Links** | The Linear issue or GitHub PR it came from, read again from the source. |
-| **Changes** | For a docket with code on this Mac: the files its agent touched and their diff, from the base or any point on its record, with your [comments on its lines](#changes). |
 | **Verify** | Its checks, their results at each commit, and whether its record is intact. |
+| **Artifacts** | What the work made and you'll want later: a plan, a report, a screenshot, a link to a Claude artifact. Each is pinned by its hash. |
+| **Inspector** | Properties beside the docket (`I` toggles it): status, repo, Links (Linear issue or GitHub PR), Changes, Agents in Rex or Herdr, Memory handed to agents, and the Record check. |
 
 ## The intent
 
@@ -59,12 +63,16 @@ become a [Build](/features/build/): **Build it** turns it into a plan, then a PR
 
 ## The composer
 
-At the foot of a docket's Activity, in Wheelhouse.app and the web app, is one
-box. What you type there is a note, unless it starts with a command:
+On the Docket view, in Wheelhouse.app and the web app, one box handles both
+messaging and notes. When the docket has a live agent, it defaults to
+**Message &lt;agent&gt;** (sending straight to the lead agent; queued while it
+works). Switch to **Note on record** to leave a passive note without messaging
+the agent. Slash and `@` commands work in either mode:
 
 | Type | What happens |
 | --- | --- |
-| `Retries look right to me` | A note on the record, signed as you. Markdown works. |
+| Plain text (in **Message &lt;agent&gt;**) | Sends straight to the docket's lead agent (queued while it works). |
+| Plain text (in **Note on record**) | A note on the record, signed as you. Markdown works. |
 | `@tests fix the flaky retry test` | Instructs that agent on the docket, by its pane's name, its role or its app, as a prompt. `@all` instructs every agent on it. While an agent works, it waits and goes in when the turn ends. |
 | `/ask Which store? \| Postgres \| SQLite` | Asks the docket's agents, with the options after each `\|` as buttons. The answer stands under **Decisions**. |
 | `/decide Retries: 5xx and timeouts only` | Records a decision of yours, as `Subject: answer`, and tells the agents on the docket. It stands under **Decisions** in every `wh brief`. A later one for the same subject replaces it. |
@@ -86,7 +94,7 @@ the repo's notes, so every later brief there carries it.
 ## Changes
 
 A docket with code on this Mac shows what it changed: **+N −M** on its page,
-and the whole diff in **Changes** (`D` on the docket in the web app, ⇧⌘D in
+and the whole diff in **Changes** (`D` on the docket in either app, or ⇧⌘D in
 Wheelhouse.app). Compare from the base, or any point on its record such as a
 round's head or a checked commit, to HEAD, a later point, or what isn't
 committed yet. It's split or unified, highlighted, with the files listed beside
@@ -155,11 +163,13 @@ record and on the docket.
 
 The app's lists are views of the same dockets:
 
-- **Inbox:** what needs you, from every agent.
-- **Active:** what's in flight, grouped by what needs you (or by status, or by
-  session). As a list, or as a board you drag cards across.
+- **Inbox:** what needs you, from every agent. Both apps open here by default.
+- **Active:** what's in flight, grouped by attention (or by status, session,
+  repo, or none). As a list, or as a board you drag cards across.
+- **Views:** five starter saved views (**Waiting on me**, **Building**,
+  **Reviewing**, **Stalled**, **By repo**), plus any filtered view you save.
 - **All** and **Done:** everything, and what's closed.
-- **Agents:** every pane, in Rex and Herdr, under its docket.
+- **Agents:** every pane, in Rex and Herdr, under its session or docket.
 
 From a terminal, `wh` shows what needs you and what's in flight,
 `wh ls --all` lists every docket, and `wh show D-12` prints one docket's record.

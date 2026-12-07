@@ -1,22 +1,47 @@
 ---
 title: Settings
-description: What Wheelhouse does on its own, as sentences, and how to change it. Standing orders, runtimes, gates, agents, repos, guides and briefs.
+description: Every setting in both apps, from one registry, live everywhere. Standing orders, runtimes, agents, repos, guides, memory, setup, Lua migration, display profiles, and wh settings.
 ---
 
 import { Aside } from "@astrojs/starlight/components";
 import Shot from "../../../components/Shot.astro";
 import Shots from "../../../components/Shots.astro";
 
-Settings is in both apps: ⌘, in Wheelhouse.app, or `G` then `S` in the web
-app. It shows what Wheelhouse does on its own, as sentences, and lets you
-change it.
+Settings is in both apps: ⌘, in Wheelhouse.app or the web app (or `G` then `S`),
+and `wh settings` in a terminal. Every control in both apps comes from one
+registry, so both apps show the same settings, the same rules, and the same
+values.
 
 <Shot name="settings" alt="The web app's Settings: the standing orders as sentences, then each gate" />
 
+## Live everywhere, without clobbering
+
+Settings is live. Change a setting in the web app, in Wheelhouse.app, with
+`wh settings`, or by editing `settings.json`, `review.lua`, `build.lua`, or a
+guide on disk, and every open Settings view updates within a second.
+
+Two edits never silently overwrite each other:
+
+- **Per-setting conflicts.** Every save checks the value you started from. If
+  another screen or process changed that setting meanwhile, nothing is saved
+  and Settings shows **Changed elsewhere to X**, with **Keep mine** and **Use
+  theirs**.
+- **Whole-file conflicts.** Guides, briefs, and whole-file edits check the
+  file's version. If the file changed on disk since you opened it, Settings
+  says **This file changed on disk.** and waits until you choose.
+- **Broken files stay untouched.** If you edit `settings.json`, `review.lua`,
+  or `build.lua` by hand and leave a syntax error, Wheelhouse shows the line
+  and column and disables writes to that file until you fix it. It never
+  overwrites a broken file.
+- **History and restore.** Every save backs up what it replaced into
+  `~/.config/wheelhouse/.history/`, stamped with the time. View backups and
+  restore an earlier version from Settings (under **Lua & files**) or with
+  `wh settings history` and `wh settings restore`.
+
 ## Standing orders
 
-The first thing Settings shows is each rule that starts work without you, and
-how that work runs. For example:
+The first thing Settings shows is each rule that starts work without you, as a
+sentence worked out from your config:
 
 - *When a PR in acme/api requests you, Review it with Claude Code and Codex,
   check with Claude Code, and post it if it approves and its merge risk is
@@ -26,8 +51,6 @@ how that work runs. For example:
   Code, check with Codex, and ask you at plan and open.*
 - *Before a PR in acme/api opens or a round pushes, run `test` and `lint` at
   that commit myself, and hold it until `test` passes.*
-
-They're worked out from the config, so they always say what will happen.
 
 <Shots>
   <Shot name="mac-settings-orders" alt="Settings, Standing Orders: what Wheelhouse does on its own, as sentences, with Review's and Build's switches and each gate as Ask or Auto" />
@@ -39,15 +62,23 @@ They're worked out from the config, so they always say what will happen.
 | Section | What's in it |
 | --- | --- |
 | **Standing orders** | What Wheelhouse does on its own, as sentences: Review's and Build's switches, and who posts a checked review for every repo (Ask, Auto, or When… a rule holds) |
-| **Runtimes** | Where new agents open, Rex or Herdr, and whether each runtime is followed. Agents already running stay where they are. In Wheelhouse.app, it's under **Agents** |
 | **Gates** | Each of Build's gates: ask you, or go ahead |
-| **Agents** | Build's builder, checker and pre-reviewers, fix rounds, whether PRs open as drafts, and how a round brings in the base (merge, or rebase); Review's reviewers and checker |
-| **Repos** | Notes for agents (the repo's rules), the base branch, how much of the plan goes on the PR, witnessed checks, the repo's review guide, and who posts its reviews when it differs from every repo's |
-| **Guides & briefs** | The Markdown each agent is given: edit it, compare it with the built-in, reset it, or write a guide of your own |
+| **Runtimes** | Where new agents open (Rex or Herdr) and whether each runtime is followed. Agents already running stay where they are. In Wheelhouse.app, this sits under **Agents** |
+| **Agents** | Build's builder, checker, pre-reviewers, fix rounds, draft PRs, and merge or rebase; Review's reviewers, checker, effort, and model pins |
+| **Repos** | Notes for agents, base branch, how much of the plan goes on the PR, witnessed checks, posting rules, effort, and review or style guides |
+| **Build & Review** | Limits, polling intervals, branch prefix, Linear and GitHub sources, and protocol options |
+| **Guides & briefs** | The Markdown each agent is given: edit it, compare with the built-in copy, reset it, or write a guide of your own |
+| **Memory** | Session mode (`recall`, `index`, `digest`, `off`), auto hand-outs, budgets, meaning floor, picker timeout, and the embedding model and Anthropic key |
+| **Notifications** | Turn Mac notifications and Web Push on or off, inspect subscribed phones, and (on the Mac) pick a sound pack |
+| **Costs** | Custom token prices for Recap, in US dollars per million tokens |
+| **Setup** | Linear and Anthropic keys in the Keychain, Claude Code and Antigravity hooks, the agent skill, Tailscale publishing, and live agent panes. In Wheelhouse.app, this is **Setup & Hub** |
+| **Lua & files** | Read-only viewer for `review.lua` and `build.lua`, backup history and restore, and the one-time move from `review.lua` to `settings.json` |
+| **Hub** | Read-only environment settings for the hub process (`WH_HTTP`, `WH_TAILNET`, `WH_SOCKET`, paths, and tool paths) |
+| **Display** | Per-device defaults for layout, grouping, ordering, density, font size, visible row fields, landing view, and phone tabs |
 
 ### Build's gates
 
-Each gate is **Ask** (it waits for you) or **Auto** (it goes ahead).
+Each gate is **Ask** (waits for you) or **Auto** (goes ahead).
 
 | Gate | When it asks |
 | --- | --- |
@@ -64,12 +95,14 @@ Every gate but `start` asks by default. See [Build](/features/build/).
 ### Repos
 
 A repo's **notes** go into every brief in that repo: the builder's, the
-checker's and the reviewers'. Use them for the repo's rules: "Run `just check`
+checker's, and the reviewers'. Use them for the repo's rules: "Run `just check`
 before you commit."
 
 Its **checks** are the commands the hub runs itself, at the commit, and records
-as witnessed. Each is required (a failure holds the PR or the round) or only
-informs. See [Verify](/features/verify/).
+as witnessed. Each is required (a failure holds the PR or round) or optional.
+See [Verify](/features/verify/).
+
+<Shot name="settings-repos" alt="Settings, Repos: acme/api with notes for agents, base branch, plan on the PR, witnessed checks, posting, effort, and review and style guides" />
 
 ### Standing decisions
 
@@ -89,14 +122,69 @@ it, and the docket keeps an entry saying you made it so.
 <Shot name="mac-settings-guides" alt="Settings, Guides and Briefs: built-in guides and each protocol's briefs beside the Markdown editor, with Compare with Built-in" />
 
 Guides and briefs are what each agent is told. A brief uses `{{VARIABLES}}`
-the hub fills in. A broken one changes what every agent is told, so
-**Compare with Built-in** before you save. **Reset** sets yours aside and
-brings back the built-in one.
+the hub fills in. **Compare with Built-in** shows your diff before you save.
+**Reset** backs up yours to `.history/` and brings back the built-in copy.
+
+### Setup
+
+Everything that connects Wheelhouse to your tools lives under **Setup** in the
+web app and **Setup & Hub** in Wheelhouse.app:
+
+- **Linear and Anthropic keys**, saved to the macOS Keychain (never shown
+  again once saved; an environment variable takes precedence).
+- **Agent hooks** (Claude Code, Antigravity, Pi) and the **Wheelhouse skill**:
+  install or remove in one click.
+- **Tailnet access**: publish or unpublish the app over `tailscale serve`, with
+  its phone URL.
+- **Phone Web Push** subscriptions (under Notifications) and the **Memory**
+  embedding model (under Memory).
+
+<Shots>
+  <Shot name="settings-setup" alt="Settings, Setup in the web app: Linear integration, API key status, agent hooks, Wheelhouse skill, Tailnet access with phone URL, team workspace, and live agent panes" />
+  <Shot name="mac-settings-setup" alt="Settings, Setup and Hub in Wheelhouse.app: hub address and status, Linear key, agent hooks, Wheelhouse skill, Tailnet access, and live agent panes" />
+</Shots>
+
+## Environment locks
+
+When an environment variable sets a value (such as `WH_NOTIFY`, `WH_RUNTIME`,
+`WH_LINEAR_KEY`, or a `WH_MEMORY_*` variable), that variable wins over
+`settings.json` and the Keychain. Settings shows a **Set by WH_…** badge beside
+the control and disables editing until the variable is unset and the hub
+restarts.
+
+<Shot name="settings-locked" alt="Settings, Notifications and Setup: Notifications locked with a Set by WH_NOTIFY badge, and Linear personal API key showing Set by WH_LINEAR_KEY" />
+
+## What stays read-only and the Lua migration
+
+Settings never changes values that reach outside the wall around Review's and
+Build's agents, and never executes Lua from an API call:
+
+- **Read-only in Settings:** `review.lua` and `build.lua` themselves, Lua
+  functions (such as dynamic `effort` or `post` functions), agents' programs
+  and arguments (`agents.*`), any `extra_args` other than a model pin
+  (`--model X` or `-m X`), `PATH`, `caches`, `extra_caches`, and `wall.mcp`.
+  Edit `review.lua` or `build.lua` directly on disk to change those (on the
+  Mac, **Open in your editor** opens the file).
+- **Hub process settings** (listen addresses, paths, tool binaries) are read
+  from environment variables when the hub starts. Set them in your shell or
+  LaunchAgent and restart the hub.
+
+If you started with a `review.lua` file full of plain settings (repos,
+reviewers, checker, posting rules, limits), **Settings → Lua & files** offers a
+one-time move into `settings.json`. Click **Preview move** to see which keys
+will move, then **Apply move** (or run `wh settings migrate --apply`).
+
+<Shot name="settings-lua" alt="Settings, Lua and files: read-only review.lua and build.lua viewers, history buttons, and the Preview move panel listing the four settings moving to settings.json" />
+
+Both files are backed up to `.history/` first. Plain data is copied into
+`settings.json` without overwriting values already set there, Lua functions and
+outward settings stay in `review.lua`, and one comment line
+(`-- moved to settings.json on <date>`) is added at the top of `review.lua`.
 
 ## Where it's kept
 
 What you change in Settings is saved to `~/.config/wheelhouse/settings.json`,
-shaped like the Lua configs and laid over them as they're read:
+laid over `build.lua` and `review.lua`:
 
 ```json
 {
@@ -111,37 +199,63 @@ shaped like the Lua configs and laid over them as they're read:
 ```
 
 - A value here wins over `build.lua` or `review.lua`. **Use build.lua's**
-  takes it back out, and the file's value returns.
+  removes it from `settings.json`, and the file's value returns.
 - Review's posting rule is replaced whole, not key by key. Setting it ends a
   `wh review post-mode` override.
 - A check `build.lua` lists can be turned off here; Settings writes it as
   `false`.
-- Every change is checked by the same code that reads the Lua. One that
-  wouldn't load is refused with the reason, and nothing is written.
+- Every change is checked by the same validation the hub uses on load. A
+  refused change writes nothing and says why.
 
-Guides and briefs are files. Yours replace a built-in one of the same name
-under `~/.config/wheelhouse/`: `guides/`, `briefs/build/` and
-`briefs/review/`. A guide of your own can't be removed while a config still
-names it.
+Guides and briefs are files under `~/.config/wheelhouse/`: `guides/`,
+`briefs/build/`, and `briefs/review/`. A guide of your own can't be removed
+while a config still names it.
 
-Whatever a save replaces, `settings.json` or a guide or brief, is kept in
-`~/.config/wheelhouse/.history/`, stamped with the time.
+### Per-device display settings (`ui.desktop` and `ui.phone`)
 
-<Aside>
-Lua keeps what's code or reaches outside: effort functions, agents' programs
-and arguments, PATH, caches and the wall around Review's and Build's agents.
-Settings won't change those. Edit `review.lua` or `build.lua`. See
-[Configuration](/reference/configuration/).
-</Aside>
+Display choices live under `ui` in `settings.json`, split by device class so
+your phone and desktop don't step on each other:
+
+- **`ui.desktop`** is shared by the web app on desktop and Wheelhouse.app on
+  the Mac: list or board layout, grouping, ordering, density, font size,
+  visible row fields, opening view, sidebar order and hidden items, docket tab
+  order and hidden tabs, and whether the inspector is open.
+- **`ui.phone`** belongs to the phone web app: your 2 to 4 primary tabs,
+  opening view, density, font size, and row fields.
+- **`ui.views`** stores your saved views (the five starter views plus any you
+  save or pin to the sidebar), shared across devices.
+
+See [Web and phone](/apps/web-phone/#make-it-yours) and
+[Wheelhouse.app](/apps/mac/#display-and-saved-views).
+
+## From the terminal (`wh settings`)
+
+Every setting you can read or change in the apps is also available from `wh`:
+
+```sh
+wh settings list [--section Review]     # values and where each came from
+wh settings get review.max_rounds
+wh settings set review.max_rounds 4     # compare-and-set; refuses on conflict
+wh settings edit                        # settings.json in $EDITOR, checked on save
+wh settings edit guide/pr-style.md
+wh settings history [settings.json]     # backups in .history/, with base hashes
+wh settings restore ID --base HASH
+wh settings migrate [--apply]           # preview or apply the review.lua move
+```
+
+`set`, `edit`, and `restore` exit `1` if the setting or file changed meanwhile,
+and `2` if the value is refused or the file is broken. A refused `edit` keeps
+your draft in a temporary file and prints its path. See
+[The wh CLI](/reference/cli/#settings).
 
 ## Prices
 
 Recap costs tokens at each model's API price (see
-[Recap](/features/recap/#cost)). Prices for Anthropic's, OpenAI's and Google's
-models are built in. `prices` in `settings.json` sets a price the hub doesn't
-have, or changes one it does, in US dollars per million tokens. Each model is
-keyed by its provider (`anthropic`, `openai`, `google`, `openrouter`,
-`ollama`…, in any case) and its name as Recap shows it:
+[Recap](/features/recap/#cost)). Prices for Anthropic's, OpenAI's, and Google's
+models are built in. `prices` in `settings.json` (or **Settings → Costs**) sets
+a price the hub doesn't have, or changes one it does, in US dollars per million
+tokens. Each model is keyed by its provider (`anthropic`, `openai`, `google`,
+`openrouter`, `ollama`…, in any case) and its name as Recap shows it:
 
 ```json
 {
@@ -161,15 +275,15 @@ keyed by its provider (`anthropic`, `openai`, `google`, `openrouter`,
 | `output` | Output, reasoning included |
 
 - Over a built-in price, a field changes only that field.
-- A model with no built-in price needs `input`, `cache_read`, `cache_write`
+- A model with no built-in price needs `input`, `cache_read`, `cache_write`,
   and `output`.
-- Each is a number from 0 to 10,000. A change to `prices` that isn't is
-  refused with the reason.
-- A price written by hand that's wrong never stops Recap or a change to
-  anything else: it isn't used, and Recap says why.
+- Each is a number from 0 to 10,000. A change outside that range is refused
+  with the reason.
+- A hand-edited price that's wrong never stops Recap or a change to anything
+  else: it isn't used, and Recap says why.
 
 ## The Mac app's own preferences
 
-Wheelhouse.app adds General (appearance, the menu bar icon, ⌥⌘K, open at
-login), Notifications (and the sound pack) and Hub. See
+Wheelhouse.app adds **General** (appearance, the menu bar icon, ⌥⌘K, open at
+login), **Notifications** (and the sound pack), and **Setup & Hub**. See
 [Wheelhouse.app](/apps/mac/#settings).

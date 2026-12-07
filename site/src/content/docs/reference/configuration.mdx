@@ -14,9 +14,9 @@ running a second hub, tests, and odd setups.
 <FileTree>
 
 - ~/.config/wheelhouse/ your config
-  - review.lua Review's repos, reviewers, checker and posting
-  - build.lua Build's repos, sources, agents, gates and checks
-  - settings.json what Settings changed, laid over the Lua
+  - settings.json all everyday settings, display profiles, saved views, and prices
+  - review.lua optional Lua functions and outward Review settings (agents, PATH, caches)
+  - build.lua optional Lua functions and outward Build settings (agents, PATH, caches, wall.mcp)
   - guides/ your guides, replacing built-in ones of the same name
   - briefs/
     - build/ your briefs for Build's agents
@@ -33,12 +33,27 @@ running a second hub, tests, and odd setups.
 
 </FileTree>
 
-`review.lua` and `build.lua` are Lua files that return a table. Wheelhouse
-reads them with LuaJIT (`brew install luajit`), so effort and guides can be
-functions. The hub reads a file again whenever it changes. `wh review` and
-`wh build` say what they read, or what's wrong with it.
+`settings.json` holds every setting you can change from the apps or
+`wh settings`: repos, notes, checks, agents, model pins, gates, posting rules,
+limits, sources, guides, memory, notifications, prices, display profiles
+(`ui.desktop`, `ui.phone`), and saved views (`ui.views`). Values in
+`settings.json` override `review.lua` and `build.lua`.
 
-Copy the examples to start:
+`review.lua` and `build.lua` are optional Lua files that return a table, read
+with LuaJIT (`brew install luajit`). Keep them for what Settings won't edit:
+
+- **Lua functions:** dynamic `effort` or `post` functions that inspect each PR
+  or Build.
+- **Outward settings:** custom `agents.*` programs and arguments (anything
+  other than a model pin), `path`, `caches`, `extra_caches`, and `wall.mcp`.
+
+If you already have a `review.lua` with plain data, **Settings → Lua & files**
+(or `wh settings migrate --apply`) copies that data into `settings.json` while
+leaving functions and outward settings in Lua. The hub watches
+`~/.config/wheelhouse/` and reloads automatically when any file changes.
+`wh review` and `wh build` say what they read, or what's wrong with it.
+
+Copy the examples to start from Lua:
 
 ```sh
 mkdir -p ~/.config/wheelhouse
@@ -46,7 +61,8 @@ cp examples/review.lua ~/.config/wheelhouse/review.lua
 cp examples/build.lua ~/.config/wheelhouse/build.lua
 ```
 
-[Review](/features/review/) and [Build](/features/build/) describe their keys.
+[Settings](/reference/settings/), [Review](/features/review/), and
+[Build](/features/build/) describe each key.
 
 <Aside>
 Your state folder is readable only by you (0700). The keys, the database and
@@ -103,8 +119,9 @@ a Linear key from the Keychain.)
 | Variable | Default | What it is |
 | --- | --- | --- |
 | `WH_NOTIFY` | on | `off`: no Mac notifications or Web Push |
-| `WH_LINEAR_KEY` | the Keychain | A Linear API key, for `wh serve` only. `wh setup-linear` stores one in the Keychain, which every hub reads |
+| `WH_LINEAR_KEY` | the Keychain | A Linear API key, for `wh serve` only. Takes precedence over the Keychain (`wh setup-linear` or Settings → Setup) |
 | `WH_LINEAR_OFF` | unset | Set it to never call Linear |
+| `WH_TEST_KEYCHAIN_DIR` | unset | Stand-in folder for Keychain reads and writes on a test hub |
 | `WH_LABEL` | `dev.wheelhouse.hub` | The LaunchAgent's label. Another one makes a second hub (below) |
 | `WH_WEB_DIR` | built in | Serve the web app from a folder on disk instead of the copy built into `wh`. `wh serve` only |
 
@@ -157,10 +174,13 @@ wh serve
 With `WH_LABEL` set, `wh up` runs it at login as its own LaunchAgent, and
 refuses unless `WH_STATE` and `WH_HTTP` are set too, so it never starts on the
 everyday hub's record or port. Its log is `~/Library/Logs/<label>.log`. Point
-Wheelhouse.app at it in Settings → Hub.
+Wheelhouse.app at it in Settings → Setup & Hub.
 
 <Aside type="caution">
-A second hub still follows the same Rex and Herdr, so it sees your real
-agents. To keep it away from them, point `WH_REX` and `WH_HC` at something
-that isn't your runtime.
+A second hub (any hub with a non-default `WH_STATE`) refuses outward Setup
+actions against your real machine: it will not change your Tailscale serve
+config, your real `~/.claude` hooks or skill, or your real Keychain unless
+pointed at stand-ins (`WH_TAILSCALE`, a non-real `HOME` or `CLAUDE_CONFIG_DIR`,
+`WH_TEST_KEYCHAIN_DIR`). It still follows the same Rex and Herdr unless you
+point `WH_REX` and `WH_HC` at stand-ins too.
 </Aside>

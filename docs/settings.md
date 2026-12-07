@@ -118,11 +118,12 @@ wh settings edit                        # settings.json in $EDITOR, saved throug
 wh settings edit guide/pr-style.md
 wh settings history [settings.json]     # backups in .history/, each with its base=HASH
 wh settings restore ID --base HASH
+wh settings migrate [--apply]           # preview or apply the one-time review.lua move
 ```
 
-`set` and `edit` exit 1 when a setting changed meanwhile, and 2 when the
-value is refused. A refused `edit` keeps your edits in a file and says
-where.
+`set`, `edit`, and `restore` exit 1 when a setting or file changed meanwhile,
+and 2 when the value is refused or the file doesn't parse. A refused `edit`
+keeps your edits in a file and says where.
 
 ## Prices
 

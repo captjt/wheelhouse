@@ -218,6 +218,27 @@ See [How teams work](/teams/overview/).
 | `wh serve` | Run the hub in the foreground. `wh up` runs this for you |
 | `wh serve --workspace`, `wh up --workspace`, `wh down --workspace` | Run a workspace hub for a team, in the foreground or at login |
 
+## Settings
+
+Inspect, change, edit, restore, and migrate settings through the running hub.
+Every write runs the same checks and conflict protection as the apps, and
+updates every open Settings screen within a second.
+
+| Command | What it does |
+| --- | --- |
+| `wh settings list [--section S] [--json]` | List settings with their values and where each came from (`settings.json`, Lua, env, or default). Filter by section (`Review`, `Build`, `Agents`, `Costs`, `Guides`, etc.) |
+| `wh settings get KEY [--json]` | Print one setting's value, or the text of a guide or brief (`guide/…`, `brief/…`) |
+| `wh settings set KEY VALUE` | Change one setting with compare-and-set. Refused if it changed since it was read |
+| `wh settings edit [TARGET]` | Open `$EDITOR` on a copy of `settings.json` (or a guide or brief id) and save through the hub's checks. A refused edit keeps your draft in a temp file and prints its path |
+| `wh settings history [FILE] [--json]` | List saved backups in `.history/`, each with its id and target file SHA-256 (`base`) |
+| `wh settings restore ID --base HASH` | Restore a backup from `.history/` through the hub's checks. Pass `--base ""` when restoring a deleted file |
+| `wh settings migrate [--apply] [--json]` | Dry-run preview (or, with `--apply`, write) of the one-time move of plain data from `review.lua` into `settings.json` |
+
+**Exit codes:** `0` on success; `1` on a conflict (`409`, the setting or file
+changed elsewhere) or general error; `2` when the hub refuses the value
+(`400`/`422`) or a config file on disk doesn't parse. See
+[Settings](/reference/settings/).
+
 ## Setup
 
 | Command | What it does |
@@ -230,6 +251,8 @@ See [How teams work](/teams/overview/).
 | `wh --version` | The version |
 
 <Aside>
-`just setup` runs the hooks, the skill and `wh up` for you. See
+`just setup` runs the hooks, the skill, and `wh up` for you. You can also
+manage hooks, the skill, Linear and Anthropic keys, and Tailscale publishing
+from **Settings → Setup** (or **Setup & Hub** in Wheelhouse.app). See
 [Install](/start/install/).
 </Aside>

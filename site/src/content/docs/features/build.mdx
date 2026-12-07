@@ -20,11 +20,11 @@ before it posts.
 
 <Steps>
 
-1. Have a review config or a build config that lists your repos. Both are Lua,
-   read with LuaJIT (`brew install luajit`). Build uses the repos in
-   `~/.config/wheelhouse/review.lua` already. To change something for Build, or
-   to build in a repo you don't review, copy the example from your clone of
-   Wheelhouse:
+1. Add your repos and checkouts in **Settings → Repos** (in either app, or with
+   `wh settings`). Build shares the repos you set up for Review. If you want
+   Lua functions (`effort`) or outward settings (`agents.*`, `path`, `caches`,
+   `wall.mcp`), install LuaJIT (`brew install luajit`) and copy the example
+   config:
 
    ```sh
    cp examples/build.lua ~/.config/wheelhouse/build.lua
@@ -32,8 +32,9 @@ before it posts.
 
 2. Sign in to GitHub with `gh auth login`. The hub opens PRs with your login.
 
-3. For Linear issues, run `wh setup-linear` once. It stores a Linear API key in
-   the Keychain.
+3. For Linear issues, save a read-only Linear API key in **Settings → Setup**
+   (or **Setup & Hub** in Wheelhouse.app), or run `wh setup-linear`. Both store
+   the key in the macOS Keychain.
 
 </Steps>
 
@@ -70,10 +71,13 @@ return {
 }
 ```
 
-The full example, with every key commented, is
+The full Lua example, with every key commented, is
 [examples/build.lua](https://github.com/captjt/wheelhouse/blob/main/examples/build.lua).
-**Settings** in the apps changes gates, agents, notes and checks without
-editing the file; see [Settings](/reference/settings/).
+All everyday Build settings (gates, agents, model pins, repos, notes, checks,
+sources, limits, and guides) live in **Settings** in both apps, `settings.json`,
+and `wh settings`. Only Lua functions and outward settings (`agents.*`, `path`,
+`caches`, `wall.mcp`) stay in `build.lua`. See
+[Settings](/reference/settings/).
 
 ## Start a Build
 

@@ -1,47 +1,68 @@
 ---
 title: Wheelhouse.app
-description: The native Mac app. The window, the menu bar, notifications you answer from the banner, and ⌥⌘K from any app.
+description: The native Mac app. Opens on the Inbox, with native Display controls, saved views, full Settings, menu bar and Dock counts, and ⌥⌘K from any app.
 ---
 
-import { Aside, Steps } from "@astrojs/starlight/components";
+import { Aside } from "@astrojs/starlight/components";
 import Shot from "../../../components/Shot.astro";
 import Shots from "../../../components/Shots.astro";
 
-On the Mac, Wheelhouse is a native app, written in SwiftUI. It has the web
-app's look and words in the system's own controls. It follows the hub on this
-Mac, so everything you do in it is on the same record as the web app, the
-phone and `wh`.
+On the Mac, Wheelhouse is a native app, written in SwiftUI. It opens on your
+**Inbox** by default and follows the hub on this Mac, so everything you do in
+it shares the same record, settings, and display preferences as the web app,
+your phone, and `wh`.
 
 `just setup` puts it in `~/Applications`. See [Install](/start/install/).
 
-<Shot name="mac-docket" alt="Wheelhouse.app: the sidebar, the Active list grouped by what needs you, and a docket beside it with its intent's acceptance boxes, the two files it kept, its signed activity, and its properties in the inspector" />
+<Shot name="mac-docket" alt="Wheelhouse.app: the sidebar with built-in places and saved views, the Active list grouped by what needs you, and a docket beside it with tabbed sections and properties in the inspector" />
 
 ## The window
 
-- **A sidebar** with your places: Inbox, Reviews, Builds, Active, All, Done,
-  Agents, Recap and Memory, then your Rex and Herdr sessions. ⌘1 to ⌘9 go to
-  each.
+- **A sidebar** with your places in one unified order: **Inbox**, **Reviews**,
+  **Builds**, **Active**, **All dockets**, **Done**, **Agents**, **Team** (when
+  in a workspace), **Memory**, and **Recap**. ⌘1 to ⌘9 jump to each (⌘8 is
+  Memory, ⌘9 is Recap). Below those sit your **Views** (saved views) and your
+  Rex and Herdr sessions, with **Customize Sidebar…** at the bottom.
 - **Each list beside its docket,** as Mail does. Pick a row and its docket
-  opens to the right. The docket's properties (status, repo, links, its
-  agents and their panes) are in an inspector.
-- **A docket** shows its intent with its acceptance boxes, the files it kept,
-  its Chat with the agent, and its signed activity. Tick a box, chat, or read
-  the record without leaving the window.
+  opens to the right, with properties in a collapsible inspector (`I` toggles
+  it).
+- **Chat first, Docket in tabs.** Agent dockets open on **Chat**. Switch to
+  **Docket** for tabbed sections (**Activity**, **Intent**, **Calls**,
+  **Decisions**, **Verify**, **Artifacts**), which you can reorder or hide.
 - **⌘K** searches dockets and commands.
 - **A window of its own.** Double-click a docket, or press ↩ on its row, to
   open it in a separate window.
-- **All dockets as a board,** grouped by status. Drag a card to change its
-  status.
+- **List or board.** Switch any docket list to a board from the Display menu,
+  and drag cards across columns to change their status.
 
 <Shots>
   <Shot name="mac-chat" alt="Chat with an agent: your prompt, its plan with a table, the files it kept, and a box to queue the next message while it works" />
-  <Shot name="mac-board" alt="All dockets as a board, grouped by status; drag a card to change its status" />
+  <Shot name="mac-board" alt="All dockets as a board, grouped by attention; drag a card to change its status" />
+</Shots>
+
+## Display and saved views
+
+Click the sliders button in any list toolbar to open the native **Display**
+popover: switch between **List** and **Board**, pick **Grouping** (Attention,
+Status, Session, Repo, None) and **Ordering** (Updated, Created, Title,
+Status), set **Density** (Compact, Default, Comfortable) and **Font size**
+(Small, Default, Large), toggle which **Row fields** appear, or **Reset to
+defaults**.
+
+Every choice writes to `ui.desktop` in `settings.json`, so Wheelhouse.app and
+the desktop web app stay in sync automatically. Saved views (the five starter
+views plus any custom filter you save or pin) live under **Views** in the
+sidebar and sync through `ui.views`.
+
+<Shots>
+  <Shot name="mac-display" alt="Wheelhouse.app's native Display popover open over Active: Layout, Grouping, Ordering, Density, Font size, Row fields, and Reset to defaults" />
+  <Shot name="mac-saved-views" alt="The By repo saved view in Wheelhouse.app: starter views in the sidebar, filter pills, dockets grouped by repository, and a permission prompt open in the detail pane" />
 </Shots>
 
 ## Memory
 
-**Memory** (⌘9) is what your agents know about each repo. Pick the repo at the
-top, then **All**, **Yours**, **Agents'**, **Waiting** or **New this week**.
+**Memory** (⌘8) is what your agents know about each repo. Pick the repo at the
+top, then **All**, **Yours**, **Agents'**, **Waiting**, or **New this week**.
 See [Memory](/features/memory/) for how it works.
 
 - **As a list or as a map.** The list sits beside the memory you pick, as Mail
@@ -76,12 +97,18 @@ apps.
 
 Turn it off in Settings → General if the chord is taken.
 
-## The menu bar
+## The menu bar and Dock counts
 
-The wheel sits in the menu bar. It turns orange with a count when something
-needs you. Its panel answers in place: Approve, Deny, an agent's options, Post.
+The wheel in the menu bar, the Dock icon badge, and the sidebar's Inbox badge
+all show the same canonical **needs-you** count: every visible item actively
+waiting on your answer right now (prompts, questions, messages, and review or
+Build gates). Failures appear separately in the Inbox and menu bar panel
+without inflating the badge.
 
-<Shot name="mac-menubar" alt="The menu bar panel: a prompt to approve, a question with its two answers as buttons, a failed migration, and a finished turn" />
+When something needs you, the menu bar wheel turns orange with the count, and
+its panel answers in place: Approve, Deny, an agent's options, Post.
+
+<Shot name="mac-menubar" alt="The menu bar panel: three waiting on you, prompts with Approve and Deny, a question with two answers as buttons, a failed migration, and a finished turn" />
 
 ## Notifications
 
@@ -112,9 +139,10 @@ none of its own.
 - **Paste or drop an image in the composer** (or the intent) to send it to the
   docket's agents, marked up in a sheet first if you like. See
   [Images](/features/images/).
-- **Swipe a row** on the trackpad: Done, Drop or Status in a list; Approve,
-  Deny or File in the Inbox.
-- **The Dock.** Its badge counts what needs you, and its menu lists it.
+- **Swipe a row** on the trackpad: Done, Drop, or Status in a list; Approve,
+  Deny, or File in the Inbox.
+- **The Dock.** Its badge shows your needs-you count, and its menu lists what
+  is waiting on you.
 - **The menus** have every command, with its keys. See
   [Keyboard shortcuts](/apps/shortcuts/).
 
@@ -124,11 +152,14 @@ These act on the docket in front of you, in the main window or its own.
 
 | Command | Keys | What it does |
 | --- | --- | --- |
-| Open in Rex, or Open in Herdr | ⇧⌘O | Takes you to the agent's pane |
+| Open in Rex, or Open in Herdr | `O` or ⇧⌘O | Takes you to the agent's pane |
 | Peek at Pane | ⇧⌘P | Shows the pane's screen without leaving Wheelhouse |
 | Read the Record | ⇧⌘R | Every entry, who signed it, and how it's known |
-| View Changes | ⇧⌘D | The docket's code diff against its base, or between rounds |
-| Status | ⌥⌘1 to ⌥⌘4 | To do, In progress, Done, Dropped |
+| View Changes | `D` or ⇧⌘D | The docket's code diff against its base, or between rounds |
+| Status | `S`, or ⌥⌘1 to ⌥⌘4 | To do, In progress, Done, Dropped |
+| Mark Done | `E` | Marks the docket Done (with 5-second Undo) |
+| Reply / Composer | `R` | Focuses the reply or composer box (`⇧R` renames the docket) |
+| Toggle Inspector | `I` | Shows or hides the right-hand inspector |
 | Run Checks | ⇧⌘U | Its repo's witnessed checks, now |
 | Hold, or Resume | ⇧⌘H | Pause its protocol, with a reason on the record |
 | Start an Agent, or Add an Agent | ⇧⌘A | An agent on this docket, beside any already there |
@@ -137,21 +168,30 @@ These act on the docket in front of you, in the main window or its own.
 
 <Shots>
   <Shot name="mac-record" alt="A docket's record: verified intact, who signed, and every entry, filtered by how it's known" />
-  <Shot name="mac-verify" alt="A docket's Verify section: done rests on test passing at its commit, witnessed; lint failed but is optional; each check's output a click away" />
+  <Shot name="mac-verify" alt="A docket's Verify tab: done rests on test passing at its commit, witnessed; lint failed but is optional; each check's output a click away" />
 </Shots>
 
 ## Settings
 
-⌘, opens Settings. The Mac app's own preferences are in **General**,
-**Notifications** and **Hub**. The rest (standing orders, runtimes, agents,
-repos, guides and briefs) are the same as the web app's: see
-[Settings](/reference/settings/).
+⌘, opens Settings. Wheelhouse.app exposes the full hub settings registry
+alongside its Mac preferences, live-updating within a second when changed from
+the web app, `wh settings`, or disk:
 
-| Pane | What's in it |
+| Tab | What's in it |
 | --- | --- |
-| General | Appearance (System, Light or Dark), the menu bar icon, ⌥⌘K, open at login |
-| Notifications | Notify me about what needs me, macOS's permission, a test, the sound pack |
-| Hub | The hub's address (`http://127.0.0.1:7500`, unless you run a second one), its status, **Start the Hub**, **Show the Log**, **Verify Every Record** |
+| **General** | Appearance (System, Light, or Dark), menu bar icon, ⌥⌘K, open at login, and custom model prices |
+| **Standing Orders** | Review's and Build's switches, Review posting rules, and Build gates |
+| **Agents** | Runtimes (Rex or Herdr), Build and Review agents, model pins, limits, and protocol options |
+| **Repos** | Per-repo notes, base branch, plan on PR, witnessed checks, posting rules, effort, and guides |
+| **Guides & Briefs** | Edit guides and briefs with **Compare with Built-in**, history, and **Reset** |
+| **Memory** | Session mode, auto hand-outs, budgets, embedding model, and Anthropic API key |
+| **Notifications** | Hub notifications switch, macOS notification permission, **Send a Test**, and sound packs |
+| **Setup & Hub** | Hub address and status (**Start the Hub**, **Show the Log**, **Verify Every Record**), Linear key, agent hooks, Wheelhouse skill, Tailnet publish/unpublish, Lua viewer (**Open in your editor**), and Lua migration |
+
+<Shot name="mac-settings-setup" alt="Wheelhouse.app Settings, Setup and Hub: hub address and status, Linear integration and API key lock, agent hooks, Wheelhouse skill, Tailnet access, and live agent panes" />
+
+See [Settings](/reference/settings/) for live sync, conflict resolution
+(**Changed elsewhere to X**), environment locks, and `.history/` restore.
 
 <Aside>
 If the app says it can't reach the hub, run `wh status` in a terminal, or
