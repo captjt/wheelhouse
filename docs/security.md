@@ -159,9 +159,12 @@ reviews. Running as you, an agent can:
   guide or brief. Settings refuses what reaches outside the wall (agents'
   programs and args, `PATH`, `caches`, `extra_caches`, `wall.mcp`, Lua
   functions, and writing or restoring `review.lua`/`build.lua` over the
-  API; API input is never executed by LuaJIT), and keeps what each save
-  replaces in `~/.config/wheelhouse/.history`, but it can't tell such a
-  call from yours.
+  API; API input is never executed by LuaJIT). The one exception is
+  user-confirmed migration (`POST /api/settings/migrate`), which prepends a
+  single fixed `-- moved to settings.json on <date>` comment line to
+  `review.lua` with no caller-supplied content. Settings also keeps what
+  each save replaces in `~/.config/wheelhouse/.history`, but it can't tell
+  such a call from yours.
 
 Two narrow gaps remain in what the hub itself does. A runtime can't check
 a prompt and send a key in one step, so between the hub's last read and
