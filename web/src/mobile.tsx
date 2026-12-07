@@ -1,5 +1,5 @@
 import { useEffect, useRef, type ReactNode, type RefObject } from "react";
-import { IconActive, IconBuild, IconInbox, IconMore, IconPR } from "./icons";
+import { IconActive, IconBuild, IconInbox, IconMore, IconPR, IconSearch } from "./icons";
 import { go, lastList } from "./live";
 import { Sheet } from "./ui";
 
@@ -31,7 +31,8 @@ export function tabs(c: { inbox: number; urgent: boolean; reviews: number; revie
 }
 
 /** The views a tab is for: More holds the rest. */
-const onTab = (here: string, path: string) => here === path.slice(1) || (path === "/view/active" && (here === "" || here === "view"));
+const onTab = (here: string, path: string) =>
+  here === path.slice(1) || (path === "/inbox" && here === "") || (path === "/view/active" && here === "view");
 
 export function TabBar({ here, items, onMore }: { here: string; items: Tab[]; onMore: () => void }) {
   const more = !items.some((t) => onTab(here, t.path));
@@ -136,10 +137,21 @@ export function MoreSheet({
 export function LargeTitle({ title, count, children }: { title: ReactNode; count?: number; children?: ReactNode }) {
   return (
     <div className="m-large">
-      <h1>
-        {title}
-        {count !== undefined && count > 0 && <span className="m-large-count">{count}</span>}
-      </h1>
+      <div className="m-large-row">
+        <h1>
+          {title}
+          {count !== undefined && count > 0 && <span className="m-large-count">{count}</span>}
+        </h1>
+        <button
+          type="button"
+          className="icon-btn m-search-btn"
+          aria-label="Search"
+          title="Search"
+          onClick={() => window.dispatchEvent(new CustomEvent("wh:open-palette"))}
+        >
+          <IconSearch size={20} />
+        </button>
+      </div>
       {children}
     </div>
   );

@@ -55,14 +55,18 @@ export function keepOnScreen(): () => void {
   };
   const sync = () => {
     if (window.scrollX || window.scrollY) window.scrollTo(0, 0);
-    if (!vv) return;
+    if (!vv) {
+      put("--kb", "0px");
+      return;
+    }
     // Zoomed in with two fingers: the page is bigger than the screen on purpose.
     if (Math.abs(vv.scale - 1) > 0.01) {
+      put("--kb", "0px");
       put("--vv-top", null);
       put("--vv-h", null);
       return;
     }
-    const kb = Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop));
+    const kb = Math.max(0, Math.round(window.innerHeight - vv.height));
     put("--kb", kb > 80 ? `${kb}px` : "0px");
     put("--vv-top", `${Math.max(0, Math.round(vv.offsetTop))}px`);
     // What the page is given, and no more: drawing past it is cut off.
@@ -76,7 +80,10 @@ export function keepOnScreen(): () => void {
   const later = (ms: number) => () => window.setTimeout(sync, ms);
   const focus = (e: FocusEvent) => {
     const t = e.target as HTMLElement | null;
-    if (t && (t.tagName === "TEXTAREA" || t.tagName === "INPUT" || t.isContentEditable)) window.setTimeout(sync, 400);
+    if (t && (t.tagName === "TEXTAREA" || t.tagName === "INPUT" || t.isContentEditable)) {
+      window.setTimeout(sync, 150);
+      window.setTimeout(sync, 400);
+    }
   };
   const blur = () => (sync(), window.setTimeout(sync, 300));
   const shown = () => document.visibilityState === "visible" && (sync(), window.setTimeout(sync, 500));

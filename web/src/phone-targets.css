@@ -1,0 +1,532 @@
+/* ================================================================
+   Phone touch targets (>= 44pt), row clarity, Search button, and
+   composers (D-454 Phase 4: F1.4, F4.1, F4.2, F4.3, F4.5, F4.6).
+   Scoped to phone widths so desktop layout stays untouched.
+   ================================================================ */
+
+@media (max-width: 760px) {
+  /* ---- Universal 44pt floor for interactive phone controls ---- */
+  button,
+  a.btn,
+  [role="tab"],
+  [role="button"],
+  select {
+    min-height: 44px;
+    min-width: 44px;
+  }
+
+  button.link,
+  button.link-btn,
+  .chat-more,
+  .rv-more,
+  .art-more,
+  .sa-more,
+  .inbox-prompt-toggle {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 44px;
+    min-width: 44px;
+    padding: 0 8px;
+  }
+
+  /* Interactive checkboxes and radios get a 44x44 hit box; disabled
+     markdown task-list glyphs in .prose stay decorative. */
+  input[type="checkbox"]:not(:disabled),
+  input[type="radio"]:not(:disabled) {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .prose input[type="checkbox"]:not(:disabled) {
+    width: 44px;
+    height: 44px;
+    border: 0;
+    border-radius: 8px;
+    margin: -13px -4px -13px -14px;
+    vertical-align: middle;
+    background-color: transparent;
+    background-position: center;
+    background-repeat: no-repeat;
+    background-size: 16px 16px;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect x='1.5' y='1.5' width='13' height='13' rx='3.5' fill='none' stroke='%23888' stroke-width='1.5'/%3E%3C/svg%3E");
+  }
+
+  .prose input[type="checkbox"]:not(:disabled):checked {
+    background-color: transparent;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect x='1' y='1' width='14' height='14' rx='4' fill='%232f7dff'/%3E%3Cpath d='M4.2 8.2l2.6 2.6 5-5.4' fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  }
+
+  /* ---- Large title + 1-tap Search button from every phone tab (F1.4) ---- */
+  .phone .m-large-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .phone .m-large-row h1 {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .phone .m-search-btn {
+    flex: none;
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+    margin-right: -4px;
+    border-radius: 50%;
+    display: inline-grid;
+    place-items: center;
+    color: var(--accent);
+  }
+
+  .phone .m-search-btn:active {
+    background: var(--hover);
+  }
+
+  /* ---- Tab bar: opaque enough that scrolling text doesn't bleed through ---- */
+  .tabbar {
+    background: color-mix(in oklch, var(--main) 96%, transparent);
+  }
+
+  .tabbar .tab {
+    min-height: 49px;
+    min-width: 44px;
+  }
+
+  /* ---- Top bars, back/icon buttons, segmented controls, group headers ---- */
+  .phone .view-head {
+    min-height: calc(50px + env(safe-area-inset-top));
+    padding: env(safe-area-inset-top) 8px 2px 14px;
+    gap: 6px;
+    background: color-mix(in oklch, var(--main) 94%, transparent);
+  }
+
+  .phone .view-head .btn,
+  .phone .view-head .icon-btn,
+  .phone .m-icon,
+  .phone .m-back {
+    min-height: 44px;
+    min-width: 44px;
+    height: 44px;
+  }
+
+  .phone .view-head .btn {
+    padding: 0 10px;
+    justify-content: center;
+  }
+
+  .phone .m-icon {
+    width: 44px;
+    height: 44px;
+  }
+
+  .phone .view.docket > .view-head.m-nav {
+    min-height: calc(50px + env(safe-area-inset-top));
+    padding: env(safe-area-inset-top) 4px 2px 2px;
+  }
+
+  .phone .seg,
+  .seg {
+    max-width: 100%;
+  }
+
+  .phone .seg button,
+  .phone .seg.seg-text button,
+  .phone .docket-seg button,
+  .phone .m-nav .docket-seg button,
+  .seg button {
+    min-height: 44px;
+    min-width: 44px;
+    height: 44px;
+    padding: 0 12px;
+    font-size: 13.5px;
+  }
+
+  .phone .docket-tabs {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    overflow-x: auto;
+    max-width: 100%;
+    scrollbar-width: none;
+  }
+
+  .phone .docket-tabs::-webkit-scrollbar {
+    display: none;
+  }
+
+  .phone .docket-tabs button,
+  .phone .docket-tab {
+    flex: none;
+    min-height: 44px;
+    min-width: 44px;
+    height: auto;
+    padding: 8px 12px;
+  }
+
+  .phone .group-head,
+  .phone button.group-head {
+    top: calc(50px + env(safe-area-inset-top));
+    min-height: 44px;
+    height: auto;
+    padding: 4px 16px;
+  }
+
+  /* ---- Buttons, action pairs, Inbox triage, pickers, chips (F4.1, F4.2) ---- */
+  .btn,
+  .btn-small,
+  a.btn {
+    min-height: 44px;
+    min-width: 44px;
+    height: auto;
+    padding: 0 14px;
+    justify-content: center;
+    font-size: 13.5px;
+  }
+
+  .btn-pair,
+  .btn-pair.answer,
+  .inbox-actions,
+  .msg-options,
+  .callout-actions,
+  .chat-now-actions,
+  .qp-foot,
+  .qp-compact-opts,
+  .msg-reply,
+  .msg-revise-bar,
+  .inbox-quick-reply-bar,
+  .inbox-msg-inline-bar,
+  .inbox-triage {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    max-width: 100%;
+  }
+
+  .btn-pair .btn,
+  .answer .btn,
+  .inbox-actions .btn,
+  .msg-options .btn,
+  .inbox-triage button,
+  .inbox-triage select,
+  .inbox-filter-pill,
+  .inbox-filter-select,
+  .inbox-snoozed-pill,
+  .inbox-snooze-btn,
+  .filter-chip,
+  .docket-status-pill,
+  .inspector-toggle {
+    min-height: 44px;
+    min-width: 44px;
+    height: auto;
+    max-width: 100%;
+  }
+
+  .inbox-filter-pill,
+  .inbox-snoozed-pill {
+    padding: 0 14px;
+    font-size: 13px;
+  }
+
+  .inbox-snooze-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0 10px;
+    font-size: 12.5px;
+    opacity: 1;
+  }
+
+  .inbox-triage select,
+  .inbox-filter-select,
+  .set-select {
+    min-height: 44px;
+    height: 44px;
+    font-size: 16px;
+    padding: 0 24px 0 12px;
+  }
+
+  .qp-opts {
+    gap: 8px;
+  }
+
+  .qp-opt,
+  .qp-compact-opt,
+  .picker-opt {
+    min-height: 44px;
+    min-width: 44px;
+    height: auto;
+    padding: 10px 12px;
+    align-items: center;
+  }
+
+  .phone .m-chip {
+    min-height: 44px;
+    min-width: 44px;
+    height: auto;
+    padding: 0 14px;
+    border-radius: 22px;
+    font-size: 13.5px;
+  }
+
+  .phone .act-agent-chip {
+    min-height: 44px;
+    min-width: 44px;
+    height: auto;
+    padding: 0 12px;
+    border-radius: 22px;
+  }
+
+  .phone .prop-btn,
+  .phone .props-link-summary {
+    min-height: 44px;
+    min-width: 44px;
+    align-items: center;
+  }
+
+  .phone .chat-jump {
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .phone .chat-file,
+  .phone .sa-line {
+    min-height: 44px;
+  }
+
+  /* ---- Phone list rows: show what's being asked + 44pt status button (F4.3) ---- */
+  .phone .row {
+    align-items: center;
+    row-gap: 4px;
+  }
+
+  .phone .row > .row-status {
+    min-width: 44px;
+    min-height: 44px;
+    width: 44px;
+    height: 44px;
+    padding: 0;
+    margin: -4px 0 -4px -4px;
+    display: inline-grid;
+    place-items: center;
+    flex: none;
+  }
+
+  .phone .row .row-note,
+  .phone .rv-row .row-note {
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    order: 8;
+    flex: 0 0 calc(100% - 30px);
+    max-width: calc(100% - 30px);
+    margin: 4px 0 0 30px;
+    font-size: 13px;
+    line-height: 1.4;
+    color: var(--muted);
+  }
+
+  .phone .agent-prow {
+    grid-template-columns: 20px minmax(0, 1fr) auto 44px;
+  }
+
+  .phone .ap-pane {
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  /* ---- Sheets, modals, menus, and More sheet footer ---- */
+  .sheet-item,
+  .menu-item,
+  .modal button,
+  .modal a.btn,
+  .modal-sheet button,
+  .modal-sheet a.btn,
+  .modal-sheet select,
+  .modal-sheet .where-host,
+  .modal-sheet .where-chip,
+  .modal-sheet .where-use .btn,
+  .modal-sheet .where-crumb button,
+  .modal-sheet .nd-row .seg button,
+  .modal-sheet.new-docket .nd-head .nd-modes button,
+  .modal-sheet .nd-on .set-select,
+  .more-foot .hint,
+  .more-foot .conn-link,
+  .more-foot .conn-warn-row {
+    min-height: 44px;
+    min-width: 44px;
+    height: auto;
+  }
+
+  .theme-seg button {
+    min-width: 44px;
+    min-height: 44px;
+    width: 44px;
+    height: 44px;
+  }
+
+  /* ---- Chat composer: single-line ellipsis placeholder, roomy input, 44pt buttons (F4.5) ---- */
+  .phone .chat-compose {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: 8px;
+    padding: 8px 12px max(10px, calc(var(--safe-bottom, env(safe-area-inset-bottom)) - var(--kb, 0px)));
+    max-width: 100%;
+  }
+
+  .phone .chat-compose.has-bar {
+    flex-direction: column;
+    flex-wrap: nowrap;
+    align-items: stretch;
+  }
+
+  .phone .chat-compose-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .phone .chat-compose-row {
+    display: flex;
+    align-items: flex-end;
+    gap: 8px;
+    width: 100%;
+    min-width: 0;
+  }
+
+  .phone .chat-compose .chat-to,
+  .phone .chat-compose-bar .chat-to {
+    order: 0;
+    flex: 1 1 160px;
+    max-width: 100%;
+    min-width: 44px;
+    min-height: 44px;
+    height: 44px;
+    padding: 0 12px;
+    font-size: 16px;
+  }
+
+  .phone .chat-compose textarea,
+  .phone .chat-compose-row textarea {
+    flex: 1 1 0;
+    min-width: 0;
+    min-height: 44px;
+    padding: 10px 14px;
+    border-radius: 22px;
+    font-size: 16px;
+    line-height: 22px;
+  }
+
+  .phone .chat-compose > textarea {
+    order: 1;
+    flex: 1 1 220px;
+  }
+
+  .phone .chat-compose textarea:placeholder-shown {
+    height: 44px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .phone .chat-compose textarea::placeholder {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .phone .chat-send,
+  .phone .chat-compose-row .chat-send {
+    order: 2;
+    flex: none;
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .phone .chat-steer,
+  .phone .chat-compose-bar .chat-steer {
+    order: 3;
+    flex: 0 0 auto;
+    min-height: 44px;
+    min-width: 44px;
+    height: 44px;
+    padding: 0 16px;
+    border-radius: 22px;
+    font-size: 14px;
+  }
+
+  /* ---- Docket composer: flush above software keyboard with zero dead gap (F4.6) ---- */
+  .phone .composer {
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 8px 12px max(10px, calc(var(--safe-bottom, env(safe-area-inset-bottom)) - var(--kb, 0px)));
+    max-width: calc(100% + 32px);
+  }
+
+  .phone .composer-mode {
+    flex: 1 1 100%;
+    max-width: 100%;
+    margin-bottom: 2px;
+    padding-bottom: 6px;
+  }
+
+  .phone .composer-mode-seg {
+    max-width: 100%;
+    flex-wrap: wrap;
+  }
+
+  .phone .composer-mode-seg button {
+    min-height: 44px;
+    min-width: 44px;
+    height: auto;
+    padding: 0 12px;
+    font-size: 13px;
+  }
+
+  .phone .composer textarea {
+    flex: 1 1 180px;
+    min-width: 0;
+    min-height: 44px;
+    padding: 10px 14px;
+    border-radius: 22px;
+    font-size: 16px;
+    line-height: 22px;
+  }
+
+  .phone .composer-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    padding-bottom: 0;
+  }
+
+  .phone .composer-bar .btn,
+  .phone .composer > button {
+    min-height: 44px;
+    min-width: 44px;
+    height: 44px;
+    border-radius: 22px;
+    padding: 0 16px;
+  }
+}
