@@ -544,6 +544,19 @@ enum SettingsLive {
         }
     }
 
+    /// Setup's Keep awake row: the word for what the hub holds now
+    /// (`power.state` from `/api/setup`), and whether it's a warning. Nil
+    /// for a hub too old to say.
+    static func powerPill(_ power: JSON) -> (text: String, warn: Bool)? {
+        switch power["state"].text {
+        case "awake": return ("Awake", false)
+        case "battery": return ("On battery", true)
+        case "failed": return ("Not held", true)
+        case "off": return ("Sleeps as usual", false)
+        default: return nil
+        }
+    }
+
     static func setupDisabledReason(in setup: JSON?, path: [String]) -> String? {
         guard var node = setup, node.exists else { return nil }
         for seg in path { node = node[seg] }

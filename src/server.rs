@@ -427,6 +427,7 @@ pub fn flavor() -> Value {
 }
 
 async fn status(State(shared): State<Shared>) -> ApiResult {
+    let power = crate::power::report();
     let core = shared.lock();
     let dockets = core.store.states().map_err(internal)?;
     Ok(Json(json!({
@@ -442,6 +443,7 @@ async fn status(State(shared): State<Shared>) -> ApiResult {
         "hooks": crate::hooks::any_installed(),
         "tailnet": { "owner": core.tailnet_owner, "url": core.tailnet_host.as_ref().map(|h| format!("https://{h}:{}", crate::tailnet::TAILNET_PORT)) },
         "state_dir": crate::paths::tilde(&crate::paths::state_dir().to_string_lossy()),
+        "power": power,
     })))
 }
 

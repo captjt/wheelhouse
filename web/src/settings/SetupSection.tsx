@@ -1,9 +1,10 @@
 import { useState, type ReactNode } from "react";
 import type { ApiError } from "../api";
-import { IconBell, IconDownload, IconGlobe, IconHook, IconMemory, IconTeam, IconTerminal } from "../icons";
+import { IconBell, IconDownload, IconGlobe, IconHook, IconMemory, IconMoon, IconTeam, IconTerminal } from "../icons";
 import { useToast } from "../ui";
 import {
   installMemoryModel,
+  powerPill,
   runSetupHooks,
   runSetupSkill,
   runSetupTailnet,
@@ -403,6 +404,23 @@ export function SetupSection({ c, entries, lockReason }: { c: RegistryCtx; entri
             {skillLock && <div className="set-disabled-reason">{skillLock}</div>}
             {errs.skill && <div className="set-err">{errs.skill}</div>}
           </div>
+
+          {/* Keep awake: the toggles are power.* in the rows above; this says what the hub holds now. */}
+          {setup.power && (
+            <div className="set-card set-setup-card" data-setting-key="power.status">
+              <div className="set-card-head">
+                <div className="set-card-title-row">
+                  <IconMoon size={14} />
+                  <span className="set-card-title">Keep awake</span>
+                  <span className={`set-status-pill ${powerPill(setup.power).tone}`}>{powerPill(setup.power).text}</span>
+                </div>
+              </div>
+              <div className="set-sentence">{setup.power.note}</div>
+              {setup.power.locked_by && (
+                <div className="set-disabled-reason">Set by {setup.power.locked_by}: change it there and restart the hub.</div>
+              )}
+            </div>
+          )}
 
           {/* Tailnet */}
           <div className="set-card set-setup-card">
