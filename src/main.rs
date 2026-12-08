@@ -1643,6 +1643,7 @@ fn power_line(p: &Value) -> String {
         Some("awake") => "keeping this Mac awake while the hub runs".into(),
         Some("battery") => "on battery, so the Mac sleeps as usual (power.on_battery is off)".into(),
         Some("failed") => p["note"].as_str().unwrap_or("macOS wouldn't keep this Mac awake").into(),
+        Some(_) if p["locked_by"].is_string() => format!("off: the Mac sleeps when idle or locked · set by {}", p["locked_by"].as_str().unwrap_or_default()),
         Some(_) => "off: the Mac sleeps when idle or locked · wh settings set power.keep_awake true".into(),
         None => "unknown (a hub older than this wh)".into(),
     }

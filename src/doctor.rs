@@ -132,7 +132,13 @@ pub fn run() -> Result<()> {
         Some("failed") => {
             r.warn("awake", status["power"]["note"].as_str().unwrap_or("macOS wouldn't keep this Mac awake"), "wh doctor again; pmset -g assertions shows who holds what")
         }
-        Some(_) => r.note("awake", "the Mac sleeps when it's idle or locked, and agents stop until it wakes", "wh settings set power.keep_awake true"),
+        Some(_) => {
+            let fix = match status["power"]["locked_by"].as_str() {
+                Some(var) => format!("{var}=on where the hub starts (it overrides the setting), then restart the hub"),
+                None => "wh settings set power.keep_awake true".into(),
+            };
+            r.note("awake", "the Mac sleeps when it's idle or locked, and agents stop until it wakes", &fix);
+        }
         None => {}
     }
 

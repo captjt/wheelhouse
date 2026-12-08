@@ -138,9 +138,11 @@ fn state() -> std::sync::MutexGuard<'static, State> {
 /// Read the setting and the power source, and take or let go of the
 /// assertion to match. Cheap: a file read and two IOKit calls.
 pub fn sync() {
-    let source = sys::source();
-    let read = read();
-    settle(&mut state(), read, source);
+    // Read under the lock: the loop and `GET /api/setup` both sync, and a
+    // read taken before the other's step must not undo it.
+    let mut st = state();
+    let (source, read) = (sys::source(), read());
+    settle(&mut st, read, source);
 }
 
 /// [`step`] from what was read, or from what was read last when it couldn't be.
@@ -194,7 +196,8 @@ pub fn status() -> Value {
 /// one sentence saying so, as the hub's loop last left them (at most [`TICK`]
 /// old). For `GET /api/status`, which mustn't wait on a file or IOKit.
 pub fn report() -> Value {
-    let locked_by = std::env::var_os(ENV).map(|_| ENV);
+    // As `read` and the settings schema see it: set, and readable.
+    let locked_by = std::env::var(ENV).ok().map(|_| ENV);
     let st = state();
     let holding = st.held.is_some();
     let (state, note) = match (st.want, holding, &st.error) {
@@ -217,8 +220,15 @@ pub fn report() -> Value {
     })
 }
 
-/// The hub's loop: look again on every change to a `power.*` setting, and
-/// every [`TICK`] for the charger.
+/// Whether a `settings` event's changed key can move `power.*`: the key
+/// itself, or `settings.json` changed whole (a hand edit, a reset, a
+/// restore from history).
+fn touches_power(key: &str) -> bool {
+    key.starts_with("power.") || key == "file:settings.json"
+}
+
+/// The hub's loop: look again on every change that can move a `power.*`
+/// setting, and every [`TICK`] for the charger.
 pub async fn run(shared: Shared) {
     let mut rx = shared.lock().events.subscribe();
     loop {
@@ -227,7 +237,7 @@ pub async fn run(shared: Shared) {
         let wait = async {
             loop {
                 match rx.recv().await {
-                    Ok(ev) if ev["type"] == "settings" && ev["changed"].as_array().is_some_and(|c| c.iter().any(|k| k.as_str().is_some_and(|k| k.starts_with("power.")))) => {
+                    Ok(ev) if ev["type"] == "settings" && ev["changed"].as_array().is_some_and(|c| c.iter().any(|k| k.as_str().is_some_and(touches_power))) => {
                         return true;
                     }
                     Ok(_) => continue,
@@ -285,7 +295,7 @@ mod sys {
             // SAFETY: the bytes are valid UTF-8 for their length; a null
             // allocator means the default one.
             let r = unsafe { CFStringCreateWithBytes(std::ptr::null(), s.as_ptr(), s.len() as isize, UTF8, 0) };
-            (!r.is_null()).then_some(CfString(r))
+            (!r.is_null()).then(|| CfString(r))
         }
     }
 
@@ -366,6 +376,13 @@ mod tests {
         assert_eq!(decide(true, false, Source::Unknown), Want::Awake, "a Mac that can't say runs on mains");
         assert_eq!(decide(true, false, Source::Battery), Want::Battery, "lets go on battery unless asked");
         assert_eq!(decide(true, true, Source::Battery), Want::Awake);
+    }
+
+    #[test]
+    fn wakes_for_power_keys_and_whole_file_changes_only() {
+        assert!(touches_power("power.keep_awake") && touches_power("power.on_battery"));
+        assert!(touches_power("file:settings.json"), "a hand edit, reset or restore");
+        assert!(!touches_power("notify.enabled") && !touches_power("file:review.lua"));
     }
 
     #[test]
