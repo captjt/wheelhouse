@@ -325,6 +325,8 @@ its trust boundary (docs/security.md).
 
 | Key | Type | Default | Env | Notes |
 | --- | --- | --- | --- | --- |
+| `power.keep_awake` | boolean | `false` | `WH_KEEP_AWAKE` | While the hub runs, the Mac doesn't sleep when it's idle or locked, so agents keep working and your phone can reach the hub. The display still turns off. Closing the lid still sleeps a Mac with no external display. |
+| `power.on_battery` | boolean | `false` | none | Keep the Mac awake on battery too. Off, it sleeps as usual on battery and stays awake again once it's on power. |
 | `linear.enabled` | boolean | `true` | `WH_LINEAR_OFF` | Follow linked Linear issues and pick up labeled or cycle issues for Build. |
 | `linear.api_key` | write-only secret (Keychain) | not set | `WH_LINEAR_KEY` | Kept in your login Keychain; never shown again. |
 

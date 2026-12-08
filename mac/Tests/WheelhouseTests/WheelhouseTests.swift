@@ -782,6 +782,14 @@ private func docket(_ json: String) throws -> Docket { Docket(j: try JSON.parse(
     #expect(revExtra.map { $0["key"].str } == ["review.future_limit"])
 }
 
+@Test func keepAwakePillNamesWhatTheHubHolds() {
+    #expect(SettingsLive.powerPill(JSON(any: ["state": "awake", "holding": true]))! == ("Awake", false))
+    #expect(SettingsLive.powerPill(JSON(any: ["state": "battery"]))! == ("On battery", true))
+    #expect(SettingsLive.powerPill(JSON(any: ["state": "failed"]))! == ("Not held", true))
+    #expect(SettingsLive.powerPill(JSON(any: ["state": "off"]))! == ("Sleeps as usual", false))
+    #expect(SettingsLive.powerPill(JSON(any: [:])) == nil, "an older hub says nothing, and the row hides")
+}
+
 @Test func setupDisabledReasonsDisableTestHubSetupActionsAndSecrets() {
     let setup = JSON(any: [
         "test_hub": true,

@@ -91,6 +91,27 @@ Tailscale login.
 **Settings → Setup** shows your phone URL and live status.
 </Aside>
 
+### While the Mac is locked
+
+Locking the Mac stops nothing: the hub, your agents' panes, and Tailscale keep
+running. Sleep stops them. A locked Mac turns its display off, then sleeps
+when it's been idle long enough. After that your phone can't reach the hub,
+and agents waiting on a reply stay stuck until you wake it.
+
+Turn on **Keep this Mac awake** under **Settings → Setup** (or
+`wh settings set power.keep_awake true`). While the hub runs, it holds macOS's
+"no idle sleep" assertion, the one `caffeinate -i` takes, so the Mac stays up
+while it's locked. The display still turns off. On battery it lets the Mac
+sleep as usual, unless you also turn on **Also on battery**. The **Keep awake**
+card, `wh status`, and `wh doctor` say whether it's holding the Mac awake now,
+and `pmset -g assertions` lists it by name.
+
+<Aside type="caution">
+Closing the lid still sleeps a laptop with no external display: no app can stop
+that. Leave the lid open, or use an external display and power. After a restart,
+nothing runs until you log in: with FileVault on, macOS can't log you in by itself.
+</Aside>
+
 ## Laid out for a phone
 
 On a phone the app is built for touch, not as a shrunken desktop:

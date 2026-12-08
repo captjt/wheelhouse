@@ -1570,6 +1570,7 @@ fn env_override(s: &Setting) -> Option<(Value, &'static str)> {
             Some((json!(on), var))
         }
         "linear.enabled" => Some((json!(false), var)),
+        "power.keep_awake" => Some((json!(crate::power::parse_switch(trimmed)), var)),
         _ => None,
     }
 }
@@ -2760,5 +2761,50 @@ mod tests {
         assert_eq!(m2["value"], json!("index"));
         assert_eq!(m2["source"], json!("env"));
         assert_eq!(m2["locked_by"], json!("WH_MEMORY_MODE"));
+    }
+
+    #[test]
+    fn keep_awake_reads_settings_and_its_env_var_locks_it() {
+        let _lock = ENV_LOCK.blocking_lock();
+        let (_dir, shared, _env) = test_env("keep-awake");
+        let prev = std::env::var_os(crate::power::ENV);
+        struct Restore(Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                unsafe {
+                    match &self.0 {
+                        Some(v) => std::env::set_var(crate::power::ENV, v),
+                        None => std::env::remove_var(crate::power::ENV),
+                    }
+                }
+            }
+        }
+        let _r = Restore(prev);
+        unsafe { std::env::remove_var(crate::power::ENV) };
+        let entry = |k: &str| schema(&shared)["settings"].as_array().unwrap().iter().find(|e| e["key"] == k).cloned().unwrap();
+
+        // Off by default, on and off from settings.json.
+        assert!(!crate::power::keep_awake() && !crate::power::on_battery());
+        assert_eq!(entry("power.keep_awake")["value"], json!(false));
+        apply_change(&shared, &json!({ "power": { "keep_awake": true, "on_battery": true } })).unwrap();
+        assert!(crate::power::keep_awake() && crate::power::on_battery());
+        assert_eq!(entry("power.keep_awake")["source"], json!("settings"));
+        assert!(apply_change(&shared, &json!({ "power": { "keep_awake": "yes" } })).is_err(), "a boolean, nothing else");
+
+        // WH_KEEP_AWAKE wins and locks it, either way.
+        unsafe { std::env::set_var(crate::power::ENV, "off") };
+        assert!(!crate::power::keep_awake());
+        let e = entry("power.keep_awake");
+        assert_eq!((e["value"].clone(), e["source"].clone(), e["locked_by"].clone()), (json!(false), json!("env"), json!("WH_KEEP_AWAKE")));
+        apply_change(&shared, &json!({ "power": { "keep_awake": false } })).unwrap();
+        unsafe { std::env::set_var(crate::power::ENV, "on") };
+        assert!(crate::power::keep_awake());
+        assert_eq!(entry("power.keep_awake")["value"], json!(true));
+
+        // A settings.json that doesn't parse (a hand edit half done) reads as
+        // nothing: the hub keeps what it had instead of letting go.
+        unsafe { std::env::remove_var(crate::power::ENV) };
+        std::fs::write(path(), "{ \"power\": { \"keep_awake\": tr").unwrap();
+        assert!(!crate::power::keep_awake(), "the plain readers say off");
     }
 }

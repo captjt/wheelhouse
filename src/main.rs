@@ -39,6 +39,7 @@ mod mirror;
 mod notify;
 mod paths;
 mod picker;
+mod power;
 mod preview;
 mod pricing;
 mod push;
@@ -1077,6 +1078,7 @@ fn serve() -> Result<()> {
         supervise("Linear", shared.clone(), linear::follow);
         supervise("message delivery", shared.clone(), messages::deliver_loop);
         supervise("notifications", shared.clone(), notify::run);
+        supervise("keep awake", shared.clone(), power::run);
         supervise("push", shared.clone(), push::run);
         supervise("previews", shared.clone(), preview::sweep);
         supervise("Review", shared.clone(), review::watch::run);
@@ -1630,8 +1632,20 @@ fn status() -> Result<()> {
         Some(u) => println!("  tailnet  {u} (answers {}) · publish with wh web --publish", v["tailnet"]["owner"].as_str().unwrap_or("?")),
         None => println!("  tailnet  Tailscale not seen"),
     }
+    println!("  awake    {}", power_line(&v["power"]));
     println!("  state    {}", v["state_dir"].as_str().unwrap_or("?"));
     Ok(())
+}
+
+/// `wh status`'s line for `power.keep_awake`.
+fn power_line(p: &Value) -> String {
+    match p["state"].as_str() {
+        Some("awake") => "keeping this Mac awake while the hub runs".into(),
+        Some("battery") => "on battery, so the Mac sleeps as usual (power.on_battery is off)".into(),
+        Some("failed") => p["note"].as_str().unwrap_or("macOS wouldn't keep this Mac awake").into(),
+        Some(_) => "off: the Mac sleeps when idle or locked · wh settings set power.keep_awake true".into(),
+        None => "unknown (a hub older than this wh)".into(),
+    }
 }
 
 fn ls(all: bool) -> Result<()> {

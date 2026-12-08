@@ -412,6 +412,7 @@ async fn setup_get(State(shared): State<Shared>, tailnet: Option<Extension<ViaTa
             "hooks": hooks,
             "skill": skill,
             "tailnet": tailnet_st,
+            "power": crate::power::status(),
         })
     })
     .await

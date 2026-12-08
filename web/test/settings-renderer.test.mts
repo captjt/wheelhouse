@@ -278,3 +278,12 @@ test("pathFromKey preserves dotted repo slugs and Lua/repo/price helpers validat
   );
   assert.ok("error" in priceDraftValidate("anthropic", "Opus 5", { input: "-1", cache_read: "", cache_write: "", output: "", cache_write_1h: "" }));
 });
+
+test("Keep awake's pill names what the hub holds", async () => {
+  const { powerPill } = await import("../src/settings/api.ts");
+  const base = { enabled: true, on_battery: false, source: "ac" as const, holding: false, note: "" };
+  assert.deepEqual(powerPill({ ...base, holding: true, state: "awake" }), { text: "Awake", tone: "ok" });
+  assert.deepEqual(powerPill({ ...base, source: "battery", state: "battery" }), { text: "On battery", tone: "warn" });
+  assert.deepEqual(powerPill({ ...base, state: "failed" }), { text: "Not held", tone: "warn" });
+  assert.deepEqual(powerPill({ ...base, enabled: false, state: "off" }), { text: "Sleeps as usual", tone: "off" });
+});

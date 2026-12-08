@@ -126,6 +126,15 @@ pub fn run() -> Result<()> {
         Some(u) => r.ok("tailnet", &format!("{u} (answers only {})", status["tailnet"]["owner"].as_str().unwrap_or("you"))),
         None => r.note("tailnet", "Tailscale not seen: the app is on this Mac only", "install Tailscale for your phone, then wh web --publish"),
     }
+    match status["power"]["state"].as_str() {
+        Some("awake") => r.ok("awake", "the hub keeps this Mac awake: agents work while it's locked"),
+        Some("battery") => r.note("awake", "on battery, so the Mac sleeps as usual", "wh settings set power.on_battery true, to stay awake on battery too"),
+        Some("failed") => {
+            r.warn("awake", status["power"]["note"].as_str().unwrap_or("macOS wouldn't keep this Mac awake"), "wh doctor again; pmset -g assertions shows who holds what")
+        }
+        Some(_) => r.note("awake", "the Mac sleeps when it's idle or locked, and agents stop until it wakes", "wh settings set power.keep_awake true"),
+        None => {}
+    }
 
     println!("\nProtocols");
     let state = get("/api/state").unwrap_or_default();

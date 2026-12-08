@@ -595,6 +595,30 @@ export type PushSubInfo = {
   failures: number;
 };
 
+export type PowerInfo = {
+  enabled: boolean;
+  on_battery: boolean;
+  source: "ac" | "battery" | "unknown";
+  holding: boolean;
+  state: "awake" | "battery" | "failed" | "off";
+  note: string;
+  locked_by?: string | null;
+};
+
+/** The pill on Setup's Keep awake card: its words and tone. */
+export function powerPill(p: PowerInfo): { text: string; tone: "ok" | "warn" | "off" } {
+  switch (p.state) {
+    case "awake":
+      return { text: "Awake", tone: "ok" };
+    case "battery":
+      return { text: "On battery", tone: "warn" };
+    case "failed":
+      return { text: "Not held", tone: "warn" };
+    default:
+      return { text: "Sleeps as usual", tone: "off" };
+  }
+}
+
 export type SetupInfo = {
   via_tailnet: boolean;
   test_hub?: boolean;
@@ -645,6 +669,8 @@ export type SetupInfo = {
     https_enabled: boolean;
     disabled_reason?: string | null;
   };
+  /** `power.keep_awake`: whether the hub holds the Mac awake (absent on an older hub). */
+  power?: PowerInfo;
   push: {
     enabled: boolean;
     count: number;

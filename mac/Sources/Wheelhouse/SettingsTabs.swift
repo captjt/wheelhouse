@@ -4124,6 +4124,7 @@ struct SetupHubSections: View {
             }
             hooksRow(setup["hooks"])
             skillRow(setup["skill"])
+            powerRow(setup["power"])
             tailnetRow(setup["tailnet"])
             teamRow(setup["team"])
             panesRow(setup["panes"].array)
@@ -4246,6 +4247,27 @@ struct SetupHubSections: View {
             }
             if let err = actionErrors["skill"] {
                 Label(err, systemImage: "exclamationmark.triangle.fill").font(.system(size: 11.5)).foregroundStyle(K.error)
+            }
+        }
+    }
+
+    /// What the hub holds for `power.keep_awake`; the toggles are the
+    /// registry rows above.
+    @ViewBuilder
+    private func powerRow(_ p: JSON) -> some View {
+        if let pill = SettingsLive.powerPill(p) {
+            VStack(alignment: .leading, spacing: 4) {
+                LabeledContent {
+                    Text(pill.text)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(pill.warn ? K.blocked : p["holding"].bool ? K.working : K.muted)
+                } label: {
+                    Described(title: "Keep awake", text: p["note"].text ?? "")
+                }
+                if let env = p["locked_by"].text {
+                    Label("Set by \(env): change it there and restart the hub.", systemImage: "lock.fill")
+                        .font(.system(size: 11.5)).foregroundStyle(.secondary)
+                }
             }
         }
     }
