@@ -26,9 +26,10 @@ check-site:
 site:
     cd ./site && npm ci --no-audit --no-fund && npm run dev
 
-# Build the web app into web/dist.
+# Build the web app into web/dist, rewriting only what changed, so an
+# unchanged app doesn't make cargo relink the hub (scripts/web-build.sh).
 web: deps
-    cd ./web && npm run build
+    scripts/web-build.sh
 
 # Build the web app, then the binary (the app is built into it).
 build: web
@@ -48,23 +49,17 @@ check: deps
 check-app:
     cd ./mac && swift test && swift build -c release
 
-# A Build end to end on a scratch hub, with stand-ins for Rex, Herdr, gh
-# and GitHub: the plan, the PR, two address rounds, and the merge. Once
-# with the agents' panes in Rex, once in Herdr. Then Rex and Herdr
-# together: agents in each messaging, approved and started across both.
-# Then several agents, in both, on one docket. Then teams: a workspace hub
-# and two members' hubs sharing a docket (docs/teams.md). Then Review, when
-# the author pushes mid-round.
-e2e:
-    scripts/build-e2e.sh rex
-    PORT=7624 scripts/build-e2e.sh herdr
-    scripts/runtimes-e2e.sh
-    scripts/settings-e2e.sh
-    scripts/hosts-e2e.sh
-    scripts/shared-e2e.sh
-    scripts/team-e2e.sh
-    scripts/review-e2e.sh
-    PORT=7636 WH_RUNTIME=herdr scripts/review-e2e.sh
+# Every end-to-end suite, side by side, each on a scratch hub of its own
+# with stand-ins for Rex, Herdr, gh and GitHub (scripts/e2e.sh): a Build
+# end to end, the plan, the PR, two address rounds, and the merge, with the
+# agents' panes in Rex and in Herdr; Rex and Herdr together; Settings;
+# several agents on one docket across hosts; shared dockets; teams, a
+# workspace hub and two members' hubs (docs/teams.md); and Review, when the
+# author pushes mid-round, in Rex and in Herdr. `just e2e review` runs only
+# the suites named so, and `just e2e -j 1` one at a time.
+# Every end-to-end suite, side by side (scripts/e2e.sh).
+e2e *args:
+    scripts/e2e.sh {{args}}
 
 # The GCP Terraform for a workspace hub: formatting, validation, and its
 # tests against a mocked provider (no project needed). Needs Terraform 1.7+.
@@ -118,6 +113,20 @@ dev:
 # The README's screenshots (the web app, on a Mac and a phone, and
 # Wheelhouse.app) and the social preview card, from a made-up world; then
 # the Teams ones, from a made-up workspace (docs/teams-guide.md).
+# Every screenshot, from made-up worlds.
 screenshots:
     scripts/screenshots.sh
     scripts/team-screenshots.sh
+
+# Make the screenshots' made-up world and keep it running, for `just shots`.
+shots-serve:
+    scripts/screenshots.sh --serve
+
+# Only the screenshots you name, by their names in docs/images: globs
+# welcome, web, Mac (mac-*) and Teams alike, as `just shots 'traffic-*'
+# mac-traffic-dark`. From the world `just shots-serve` keeps when there is
+# one, in seconds; `just shots -l` lists the names (scripts/shots.sh).
+# Only the screenshots you name; `just shots -l` lists them.
+[positional-arguments]
+shots *names:
+    scripts/shots.sh "$@"
