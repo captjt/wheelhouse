@@ -91,8 +91,9 @@ fi
 # can appear in Hub settings or agent prompts.
 port=${PORT:-7438}
 base="http://127.0.0.1:$port"
-# Where --serve says which world it keeps, for --again.
-served="/tmp/wh-demo-$port.env"
+# Where --serve says which world it keeps, for --again: in this checkout's
+# .tmp (git ignores it), never a guessable name in /tmp, and read as data.
+served="$root/.tmp/screenshots-world-$port"
 api() { curl -fsS -H 'x-wheelhouse: 1' -H 'content-type: application/json' "$@"; }
 
 # --- The shots ---------------------------------------------------------------
@@ -157,8 +158,10 @@ take_shots() {
 
 if [ -n "$again" ]; then
   [ -f "$served" ] || { echo "no world to shoot again: start one with scripts/screenshots.sh --serve${PORT:+ (PORT=$PORT)}" >&2; exit 1; }
-  # shellcheck disable=SC1090
-  . "$served"
+  [ -O "$served" ] && [ ! -L "$served" ] || { echo "$served isn't yours: not reading it" >&2; exit 1; }
+  demo=$(sed -n 's/^demo=//p' "$served" | head -1)
+  [ -n "$demo" ] && [ -d "$demo" ] && [ -O "$demo" ] || { echo "the world in $served is gone: run scripts/screenshots.sh --serve again" >&2; exit 1; }
+  demo_home="$demo/home"
   api "$base/api/state" >/dev/null 2>&1 || { echo "the world --serve kept at $base doesn't answer: start it again" >&2; exit 1; }
   mkdir -p "$images"
   # A change to the hub needs a world made by the changed hub: starting the
@@ -172,7 +175,6 @@ if [ -n "$again" ]; then
   # change shows.
   "$here/web-build.sh" >/dev/null
   # As the world was made: paths under its HOME show as ~ in the Mac app.
-  # shellcheck disable=SC2154 # demo_home is set by "$served"
   export HOME="$demo_home"
   take_shots
   exit 0
@@ -633,7 +635,9 @@ if [ -n "$serve" ]; then
   else
     echo "note: skipped demo hero images (Playwright WebKit not available)" >&2
   fi
-  printf 'base=%q\ndemo=%q\ndemo_home=%q\n' "$base" "$demo" "$demo/home" >"$served"
+  mkdir -p "$(dirname "$served")"
+  rm -f "$served"
+  printf 'demo=%s\n' "$demo" >"$served"
   echo "The made-up world's hub: $base (Ctrl-C stops it)"
   echo "Shoot from it again: SHOTS='glob,...' or MAC_SHOTS=name,... scripts/screenshots.sh --again"
   wait "$hub"

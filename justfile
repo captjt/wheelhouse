@@ -49,7 +49,7 @@ check: deps
 check-app:
     cd ./mac && swift test && swift build -c release
 
-# Every end-to-end suite, side by side, each on a scratch hub of its own
+# Every end-to-end suite, side by side (scripts/e2e.sh), each on a scratch hub of its own
 # with stand-ins for Rex, Herdr, gh and GitHub (scripts/e2e.sh): a Build
 # end to end, the plan, the PR, two address rounds, and the merge, with the
 # agents' panes in Rex and in Herdr; Rex and Herdr together; Settings;
@@ -57,7 +57,7 @@ check-app:
 # workspace hub and two members' hubs (docs/teams.md); and Review, when the
 # author pushes mid-round, in Rex and in Herdr. `just e2e review` runs only
 # the suites named so, and `just e2e -j 1` one at a time.
-# Every end-to-end suite, side by side (scripts/e2e.sh).
+[doc("Every end-to-end suite, side by side (scripts/e2e.sh).")]
 e2e *args:
     scripts/e2e.sh {{args}}
 
@@ -113,7 +113,7 @@ dev:
 # The README's screenshots (the web app, on a Mac and a phone, and
 # Wheelhouse.app) and the social preview card, from a made-up world; then
 # the Teams ones, from a made-up workspace (docs/teams-guide.md).
-# Every screenshot, from made-up worlds.
+[doc("Every screenshot, from made-up worlds.")]
 screenshots:
     scripts/screenshots.sh
     scripts/team-screenshots.sh
@@ -126,7 +126,7 @@ shots-serve:
 # welcome, web, Mac (mac-*) and Teams alike, as `just shots 'traffic-*'
 # mac-traffic-dark`. From the world `just shots-serve` keeps when there is
 # one, in seconds; `just shots -l` lists the names (scripts/shots.sh).
-# Only the screenshots you name; `just shots -l` lists them.
+[doc("Only the screenshots you name; `just shots -l` lists them.")]
 [positional-arguments]
 shots *names:
     scripts/shots.sh "$@"

@@ -73,7 +73,7 @@ if [ -n "$dry" ]; then
 fi
 
 if [ -n "$main_web$main_mac" ]; then
-  served="/tmp/wh-demo-$port.env"
+  served="$here/../.tmp/screenshots-world-$port"
   mode=""
   if [ -f "$served" ] && curl -fsS -o /dev/null -H 'x-wheelhouse: 1' "http://127.0.0.1:$port/api/state" 2>/dev/null; then
     mode=--again

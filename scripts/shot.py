@@ -307,7 +307,7 @@ async def take_one(browser, item: dict, now_ms: int | None) -> None:
     init_wait = int(item.get("init_wait", 250 if is_file else int(os.environ.get("SHOT_INIT_WAIT", "1800"))))
     shot_wait = int(item.get("shot_wait", 200 if is_file else int(os.environ.get("SHOT_WAIT", "1200"))))
     # SHOT_FIXED=1 waits the whole of each wait, as before settle() existed.
-    fixed = bool(os.environ.get("SHOT_FIXED")) or is_file or item.get("fixed_wait")
+    fixed = os.environ.get("SHOT_FIXED", "") not in ("", "0") or is_file or item.get("fixed_wait")
 
     out.parent.mkdir(parents=True, exist_ok=True)
     ctx = await browser.new_context(

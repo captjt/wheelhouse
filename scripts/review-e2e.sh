@@ -137,7 +137,7 @@ export HOME="$t/home" USER=you WH_STATE="$t/state" WH_SOCKET="$t/wh.sock" WH_HTT
   WH_GH="$t/gh/gh" GH_DIR="$t/gh" ORIGIN="$origin" WH_GIT_BASE="$t/origin" \
   WH_REVIEW_CONFIG="$t/review.lua" WH_REVIEW_DATA="$t/review" WH_REVIEW_SETTLE=3 \
   WH_BUILD_CONFIG="$t/none.lua" WH_BUILD_DATA="$t/build" \
-  WH_LOOP_STEP_MS="${WH_LOOP_STEP_MS:-250}" # Review steps every 250 ms, not every 5 s
+  WH_LOOP_STEP_MS=250 # Review steps every 250 ms, not every 5 s; the waits here assume it
 unset CLAUDE_CONFIG_DIR CODEX_HOME REX_SESSION REX_BLOCK HC_TERMINAL_ID HC_SCOPE HC_TERMINAL_SOCKET WH_SETTINGS LINEAR_API_KEY
 "$wh" serve >"$t/hub.log" 2>&1 &
 hub=$!

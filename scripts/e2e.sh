@@ -120,20 +120,26 @@ running() { # how many suites haven't finished
   for i in "${!pids[@]}"; do [ -n "${pids[$i]}" ] && n=$((n + 1)); done
   echo "$n"
 }
-stop_all() {
-  trap - INT TERM
+# The suites still running, ended: each runs as its own process group, so
+# its hub and stand-ins go too.
+end_running() {
   local i
-  [ ${#pids[@]} -gt 0 ] || exit 130
+  [ ${#pids[@]} -gt 0 ] || return 0
   for i in "${!pids[@]}"; do
     [ -n "${pids[$i]}" ] || continue
-    # Each suite runs as its own process group, so its hub and stand-ins go too.
     kill -TERM -- "-${pids[$i]}" 2>/dev/null || kill -TERM "${pids[$i]}" 2>/dev/null || true
   done
   for i in "${!pids[@]}"; do [ -n "${pids[$i]}" ] && wait "${pids[$i]}" 2>/dev/null || true; done
+}
+stop_all() {
+  trap - INT TERM HUP
+  end_running
   echo "stopped; the logs are in $logs" >&2
   exit 130
 }
-trap stop_all INT TERM
+trap stop_all INT TERM HUP
+# However this ends (an error, a closed terminal), no suite outlives it.
+trap end_running EXIT
 
 start() { # suite
   local s=$1 name port

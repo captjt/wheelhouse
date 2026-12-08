@@ -450,8 +450,6 @@ ok "Antigravity command (1), trust (enter), picker (2) and Send now (alt+m) pass
 
 fi # shard 1
 if [ "$shard" != 1 ]; then # shard 2
-# Without shard 1's steps, each agent's docket as it is now.
-[ "$shard" = 2 ] && D_REX=$(docket_of block:builder-2) D_HERDR=$(docket_of herdr:t2)
 
 # --- Showing and reading a pane, in both runtimes -----------------------------
 
