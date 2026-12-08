@@ -60,7 +60,7 @@ until_() { # what command...
   fail "$what"
 }
 
-cargo build --release --quiet --manifest-path "$root/Cargo.toml"
+[ -n "${WH_E2E_BUILT:-}" ] || cargo build --release --quiet --manifest-path "$root/Cargo.toml" # scripts/e2e.sh builds once
 wh="$root/target/release/wh"
 command -v sqlite3 >/dev/null || fail "sqlite3 is needed to play a misbehaving workspace hub"
 

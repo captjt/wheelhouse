@@ -53,7 +53,7 @@ fail() {
   exit 1
 }
 
-cargo build --release --quiet --manifest-path "$root/Cargo.toml"
+[ -n "${WH_E2E_BUILT:-}" ] || cargo build --release --quiet --manifest-path "$root/Cargo.toml" # scripts/e2e.sh builds once
 wh="$root/target/release/wh"
 command -v luajit >/dev/null || [ -x /opt/homebrew/bin/luajit ] || { echo "review-e2e: needs LuaJIT (brew install luajit)" >&2; exit 1; }
 
@@ -136,7 +136,8 @@ export HOME="$t/home" USER=you WH_STATE="$t/state" WH_SOCKET="$t/wh.sock" WH_HTT
   WH_HC="$here/fake-hc" WH_HC_WORLD="$t/hc.json" WH_HERDR_APP=/usr/bin/true \
   WH_GH="$t/gh/gh" GH_DIR="$t/gh" ORIGIN="$origin" WH_GIT_BASE="$t/origin" \
   WH_REVIEW_CONFIG="$t/review.lua" WH_REVIEW_DATA="$t/review" WH_REVIEW_SETTLE=3 \
-  WH_BUILD_CONFIG="$t/none.lua" WH_BUILD_DATA="$t/build"
+  WH_BUILD_CONFIG="$t/none.lua" WH_BUILD_DATA="$t/build" \
+  WH_LOOP_STEP_MS="${WH_LOOP_STEP_MS:-250}" # Review steps every 250 ms, not every 5 s
 unset CLAUDE_CONFIG_DIR CODEX_HOME REX_SESSION REX_BLOCK HC_TERMINAL_ID HC_SCOPE HC_TERMINAL_SOCKET WH_SETTINGS LINEAR_API_KEY
 "$wh" serve >"$t/hub.log" 2>&1 &
 hub=$!
@@ -260,7 +261,7 @@ step "a READY_TO_POST written before the message doesn't count"
 echo READY_TO_POST >"$wt1/.tmp/status.txt"
 echo READY_TO_POST >"$wt2/.tmp/status.txt"
 set_pane api-45 idle
-sleep 8
+sleep 3 # a dozen of Review's steps
 pr | jq -e '.phase == "reviewer"' >/dev/null || fail "the checker started on drafts of the old head"
 ok "still with the reviewers"
 
