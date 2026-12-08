@@ -8,7 +8,6 @@ use std::time::{Duration, Instant};
 use super::{Attention, Task, steps};
 use crate::hub::{Shared, Who};
 
-const STEP: Duration = Duration::from_secs(5);
 const START_BACKOFF: i64 = 300;
 
 pub async fn run(shared: Shared) {
@@ -16,7 +15,9 @@ pub async fn run(shared: Shared) {
     if let Err(e) = loaded {
         say!("build: {e:#}");
     }
-    tokio::time::sleep(Duration::from_secs(4)).await;
+    // A moment for the hub to settle first: 4 s at the usual 5 s step.
+    let step = crate::time::loop_step();
+    tokio::time::sleep(step * 4 / 5).await;
     let mut last_poll: Option<Instant> = None;
     loop {
         if let Ok(cfg) = super::config(&shared) {
@@ -39,7 +40,7 @@ pub async fn run(shared: Shared) {
         }
         let nudge = shared.lock().build.check_now.clone();
         tokio::select! {
-            _ = tokio::time::sleep(STEP) => {}
+            _ = tokio::time::sleep(step) => {}
             _ = nudge.notified() => {}
         }
     }

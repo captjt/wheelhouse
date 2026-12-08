@@ -2907,8 +2907,10 @@ async fn asset(uri: Uri) -> Response {
         return (StatusCode::NOT_FOUND, "not found").into_response();
     }
     // WH_WEB_DIR serves a built app from disk (web/dist), so a change to the
-    // app shows on reload without rebuilding the hub.
-    if let Some(dir) = std::env::var_os("WH_WEB_DIR") {
+    // app shows on reload without rebuilding the hub. WH_SHOT_WEB_DIR does the
+    // same for the screenshots' made-up world, where Settings must look as it
+    // does on any hub (scripts/screenshots.sh --serve).
+    if let Some(dir) = std::env::var_os("WH_WEB_DIR").or_else(|| std::env::var_os("WH_SHOT_WEB_DIR")).filter(|d| !d.is_empty()) {
         let dir = std::path::PathBuf::from(dir);
         let safe = !path.split('/').any(|p| p == ".." || p.starts_with('.'));
         let file = if safe && !path.is_empty() && dir.join(path).is_file() { dir.join(path) } else { dir.join("index.html") };

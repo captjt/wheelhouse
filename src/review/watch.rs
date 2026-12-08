@@ -12,7 +12,6 @@ use super::pr::Pr;
 use super::{Attention, github, rounds, rules};
 use crate::hub::{Shared, Who};
 
-const STEP: Duration = Duration::from_secs(5);
 const START_BACKOFF: i64 = 120;
 /// No round starts this soon after the PR's last post or dismiss: a real
 /// round takes longer, so this only brakes a loop nobody foresaw.
@@ -23,7 +22,9 @@ pub async fn run(shared: Shared) {
     if let Err(e) = loaded {
         say!("review: {e:#}");
     }
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    // A moment for the hub to settle first: 3 s at the usual 5 s step.
+    let step = crate::time::loop_step();
+    tokio::time::sleep(step * 3 / 5).await;
     let mut last_scan: Option<Instant> = None;
     loop {
         let on = super::enabled(&shared.lock());
@@ -43,7 +44,7 @@ pub async fn run(shared: Shared) {
         }
         let nudge = shared.lock().review.check_now.clone();
         tokio::select! {
-            _ = tokio::time::sleep(STEP) => {}
+            _ = tokio::time::sleep(step) => {}
             _ = nudge.notified() => { last_scan = None; }
         }
     }
