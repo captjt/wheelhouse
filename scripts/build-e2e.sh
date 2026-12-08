@@ -51,7 +51,7 @@ fail() {
   exit 1
 }
 
-cargo build --release --quiet --manifest-path "$root/Cargo.toml"
+[ -n "${WH_E2E_BUILT:-}" ] || cargo build --release --quiet --manifest-path "$root/Cargo.toml" # scripts/e2e.sh builds once
 wh="$root/target/release/wh"
 
 # --- The origin, the checkout, the world -------------------------------------
@@ -93,7 +93,8 @@ export HOME="$t/home" USER=you WH_STATE="$t/state" WH_SOCKET="$t/wh.sock" WH_HTT
   WH_REX="$here/fake-rex" WH_WORLD="$t/world.json" \
   WH_HC="$here/fake-hc" WH_HC_WORLD="$t/hc.json" WH_HERDR_APP=/usr/bin/true WH_RUNTIME="$runtime" \
   WH_GH="$here/fake-gh" WH_FAKE_GH="$t/gh" WH_GIT_BASE="$t/origin" WH_BUILD_CONFIG="$t/build.lua" \
-  WH_REVIEW_CONFIG="$t/none.lua" WH_BUILD_DATA="$t/build" WH_BUILD_POLL_SECONDS=2
+  WH_REVIEW_CONFIG="$t/none.lua" WH_BUILD_DATA="$t/build" WH_BUILD_POLL_SECONDS=2 \
+  WH_LOOP_STEP_MS=250 # Build steps every 250 ms, not every 5 s; the waits here assume it
 unset CLAUDE_CONFIG_DIR CODEX_HOME REX_SESSION REX_BLOCK HC_TERMINAL_ID HC_SCOPE HC_TERMINAL_SOCKET WH_SETTINGS WH_LINEAR_OFF LINEAR_API_KEY
 "$wh" serve >"$t/hub.log" 2>&1 &
 hub=$!

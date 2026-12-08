@@ -43,8 +43,36 @@ pub fn secs_since(since: &str) -> Option<i64> {
     Some((OffsetDateTime::now_utc() - parse(since)?).whole_seconds())
 }
 
+/// How long the Build and Review loops rest between steps: 5 seconds, or
+/// `WH_LOOP_STEP_MS` (50 ms to 5 s), which the end-to-end suites set so they
+/// don't spend most of their time waiting out steps. Read once.
+pub fn loop_step() -> std::time::Duration {
+    static STEP: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *STEP.get_or_init(|| step_from(std::env::var("WH_LOOP_STEP_MS").ok().as_deref()))
+}
+
+fn step_from(v: Option<&str>) -> std::time::Duration {
+    v.and_then(|s| s.trim().parse::<u64>().ok()).map_or(std::time::Duration::from_secs(5), |ms| std::time::Duration::from_millis(ms.clamp(50, 5000)))
+}
+
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    #[test]
+    fn loop_step_is_5s_unless_asked_and_kept_in_bounds() {
+        assert_eq!(super::step_from(None), Duration::from_secs(5));
+        assert_eq!(super::step_from(Some("250")), Duration::from_millis(250));
+        assert_eq!(super::step_from(Some(" 400 ")), Duration::from_millis(400));
+        // Too small would spin; too big would stall a hub that set it by mistake.
+        assert_eq!(super::step_from(Some("0")), Duration::from_millis(50));
+        assert_eq!(super::step_from(Some("600000")), Duration::from_secs(5));
+        // Not a number: the default, never a panic.
+        for bad in ["", "fast", "-1", "1.5", "99999999999999999999999"] {
+            assert_eq!(super::step_from(Some(bad)), Duration::from_secs(5), "{bad:?}");
+        }
+    }
+
     #[test]
     fn ms_times_parse() {
         let t = super::now_ms();

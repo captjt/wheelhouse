@@ -12,6 +12,8 @@
 #   scripts/runtimes-e2e.sh               # exits non-zero on the first failure
 #   KEEP_GOING=1 scripts/runtimes-e2e.sh  # run every step and report all failures
 #   KEEP=1 scripts/runtimes-e2e.sh        # keep the scratch directory to look at
+#   RUNTIMES_SHARD=1 scripts/runtimes-e2e.sh  # half the steps (or 2: the other
+#                                         # half), as scripts/e2e.sh runs them
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -31,6 +33,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
+shard=${RUNTIMES_SHARD:-}
+case $shard in "" | 1 | 2) ;; *) echo "RUNTIMES_SHARD is 1 or 2, not \"$shard\"" >&2; exit 2 ;; esac
 failures=0
 failed_steps=()
 current_step=""
@@ -58,7 +62,7 @@ run_step() {
   fi
 }
 
-cargo build --release --quiet --manifest-path "$root/Cargo.toml"
+[ -n "${WH_E2E_BUILT:-}" ] || cargo build --release --quiet --manifest-path "$root/Cargo.toml" # scripts/e2e.sh builds once
 wh="$root/target/release/wh"
 
 # --- Two worlds ---------------------------------------------------------------
@@ -141,6 +145,11 @@ reset_agents() {
   edit_hc '.fail_get = 0 | .send_fails_after_typing = false | .send_timeout = false | .send_unreachable = 0 | (.terminals[] | select(.address == "t2")) |= (del(.records) | .screen = "the reviewer'\''s screen" | .status = {state: "idle", app: "claude-code"} | .status_ms = $ms)' --argjson ms "$ms_old"
 }
 pick_body() { jq -nc --arg q "$1" --argjson n "$2" --arg l "$3" --arg since "$4" '{question: $q, action: "pick", n: $n, label: $l, since: $since}'; }
+
+# The pickers' screens, as Claude Code draws them.
+boxed=$(cat "$here/../tests/fixtures/picker/rex-boxed.txt")
+one=$(cat "$here/../tests/fixtures/picker/tabs.txt")
+multi=$(cat "$here/../tests/fixtures/picker/multi.txt")
 
 # --- Both runtimes ------------------------------------------------------------
 
@@ -261,12 +270,15 @@ jq -e '[.keys[] | select(.block == "block:builder-2" and .keys == ["escape"])] |
 reset_agents
 ok "denied with esc in Herdr and escape in Rex, both cleared and recorded"
 
+# RUNTIMES_SHARD=1 runs the steps to here, then the pickers, steering and
+# Antigravity; RUNTIMES_SHARD=2 the steps to here, then the rest. Each on a
+# hub of its own, so scripts/e2e.sh runs the halves side by side; the steps
+# to here rename panes the later steps address. Unset: every step, in order.
+if [ "$shard" != 2 ]; then # shard 1
+
 # --- Question pickers: digit AND typed words, in both runtimes ----------------
 
 step "a question picker by digit and by typed words, in each runtime"
-boxed=$(cat "$here/../tests/fixtures/picker/rex-boxed.txt")
-one=$(cat "$here/../tests/fixtures/picker/tabs.txt")
-multi=$(cat "$here/../tests/fixtures/picker/multi.txt")
 
 # Digit pick in Rex (plus wrong-question/moved-option/stale refusals).
 edit_rex '(.sessions[].windows[].blocks[] | select(.block_id == "block:builder-2")) |= (.screen = $s
@@ -435,6 +447,9 @@ until_ "Herdr didn't return to claude-code" has '.agents[] | select(.block == "h
 D_REX=$(docket_of block:builder-2)
 D_HERDR=$(docket_of herdr:t2)
 ok "Antigravity command (1), trust (enter), picker (2) and Send now (alt+m) passed in both runtimes"
+
+fi # shard 1
+if [ "$shard" != 1 ]; then # shard 2
 
 # --- Showing and reading a pane, in both runtimes -----------------------------
 
@@ -1045,6 +1060,7 @@ step_lost_runtime_stale_and_409() {
   ok "lost Herdr and Rex: stale:true on agents/dockets, plain error in runtimes[], stderr logged, /open & /screen 409, stale cleared on reconnect"
 }
 run_step "lost runtime: stale flag, plain error, stderr logged, 409 on open/screen" step_lost_runtime_stale_and_409
+fi # shard 2
 
 if [ "$failures" -gt 0 ]; then
   printf '\n%d step(s) failed:\n' "$failures" >&2
@@ -1052,4 +1068,4 @@ if [ "$failures" -gt 0 ]; then
   exit 1
 fi
 
-printf '\nRex and Herdr matrix: every step passed.\n'
+printf '\nRex and Herdr matrix: every step%s passed.\n' "${shard:+ of shard $shard}"

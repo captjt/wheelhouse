@@ -478,11 +478,12 @@ doesn't.
 
 ```sh
 just check          # what a pull request needs to pass (there's no CI: run it)
-just e2e            # a Build end to end in Rex and in Herdr, both runtimes together, and several agents on one docket, with stand-ins for both, gh, GitHub and Linear
+just e2e            # a Build end to end in Rex and in Herdr, both runtimes together, and several agents on one docket, with stand-ins for both, gh, GitHub and Linear, side by side
 just app            # build Wheelhouse.app into ~/Applications
 just dev-install    # Wheelhouse Dev: this checkout beside your everyday one, never meeting it
 just dev            # the web app with hot reload on :5180, against a running hub
 just screenshots    # the README's images, from a made-up world
+just shots NAME...  # only the shots named, as docs/images names them: `just shots 'traffic-*'`
 ```
 
 [CONTRIBUTING.md](CONTRIBUTING.md) covers Wheelhouse Dev and a second hub to try changes on,

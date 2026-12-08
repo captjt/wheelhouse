@@ -33,7 +33,7 @@ fail() {
   exit 1
 }
 
-cargo build --release --quiet --manifest-path "$root/Cargo.toml"
+[ -n "${WH_E2E_BUILT:-}" ] || cargo build --release --quiet --manifest-path "$root/Cargo.toml" # scripts/e2e.sh builds once
 wh="$root/target/release/wh"
 
 mkdir -p "$t/home" "$t/cfg" "$t/state" "$t/repo/.git"

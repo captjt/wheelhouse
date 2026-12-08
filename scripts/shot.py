@@ -16,7 +16,16 @@ Modes:
     shot.py --batch MANIFEST.json [--now MS]
 
   Made-up world (every view screenshots.sh takes, plus Settings, Light & Dark):
-    shot.py --world BASE_URL OUT_DIR [--now MS] [--only images]
+    shot.py --world BASE_URL OUT_DIR [--now MS] [--only images] [--pick GLOB,...]
+    (--pick takes only the shots whose names match, e.g. "traffic-*,phone-*")
+
+Shots render SHOT_JOBS at a time (default 6), and each waits until its page
+settles (no fetch in flight, nothing changed for SHOT_QUIET ms, default 400)
+rather than the whole of its wait, which becomes the cap. SHOT_FIXED=1 waits
+the whole of every wait, as before.
+
+  The world's shots' names, without a world (scripts/shots.sh picks by them):
+    shot.py --names
 
   Pixel diff (exits non-zero on any changed, missing, or extra image):
     shot.py --diff DIR_A DIR_B
@@ -216,7 +225,78 @@ def real_tailnet_needles() -> list[str]:
     return needles
 
 
-def take_one(browser, item: dict, now_ms: int | None) -> None:
+SETTLE_JS = """
+(() => {
+  // What the page is still doing, for settle(): fetches in flight, and when
+  // the DOM, a fetch or the event stream last changed anything.
+  if (window.__shot) return;
+  const st = (window.__shot = { inflight: 0, last: performance.now(), streams: 0, open: 0, asked: 0, told: 0 });
+  const bump = () => { st.last = performance.now(); };
+  const realFetch = window.fetch;
+  window.fetch = function (...args) {
+    st.inflight++;
+    bump();
+    return realFetch.apply(this, args).finally(() => { st.inflight--; bump(); });
+  };
+  const RealES = window.EventSource;
+  if (RealES) {
+    window.EventSource = class extends RealES {
+      constructor(...args) {
+        super(...args);
+        st.streams++;
+        this.addEventListener("open", () => { st.open++; bump(); });
+        this.addEventListener("message", bump);
+      }
+    };
+  }
+  // A worker (the Changes view's highlighter) works out of sight: a message
+  // to one is work in flight until a message comes back. A worker that
+  // answers less often than it's asked keeps the page busy to the cap,
+  // which is the fixed wait, as before.
+  const RealWorker = window.Worker;
+  if (RealWorker) {
+    window.Worker = class extends RealWorker {
+      constructor(...args) {
+        super(...args);
+        this.addEventListener("message", () => { st.told++; bump(); });
+      }
+      postMessage(...args) {
+        st.asked++;
+        bump();
+        return super.postMessage(...args);
+      }
+    };
+  }
+  new MutationObserver(bump).observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
+  // A script chunk, stylesheet or image the page loads isn't a fetch: count
+  // its arrival as a change too.
+  try { new PerformanceObserver(bump).observe({ type: "resource" }); } catch {}
+})();
+"""
+
+# A page is settled when no fetch is in flight, every event stream it opened
+# is open, every worker has answered, and nothing (DOM, fetch, event, a
+# resource loaded) has changed for this long.
+SETTLE_QUIET_MS = int(os.environ.get("SHOT_QUIET", "400"))
+SETTLED_FN = """(quiet) => {
+  const st = window.__shot;
+  return !!st && st.inflight === 0 && st.open >= st.streams && st.told >= st.asked && performance.now() - st.last >= quiet;
+}"""
+
+
+async def settle(page, cap_ms: int, quiet_ms: int = SETTLE_QUIET_MS) -> None:
+    """Wait until the page is settled, but never longer than cap_ms (the
+    fixed wait this replaces): a page that keeps moving is shot as before."""
+    if cap_ms <= 0:
+        return
+    try:
+        await page.wait_for_function(SETTLED_FN, arg=quiet_ms, timeout=cap_ms, polling=50)
+    except Exception as exc:  # a timeout: the page kept moving for cap_ms
+        if "Timeout" not in type(exc).__name__ and "Timeout" not in str(exc):
+            raise
+
+
+async def take_one(browser, item: dict, now_ms: int | None) -> None:
     url = item["url"]
     out = Path(item["out"])
     scheme = item.get("scheme", "light")
@@ -226,9 +306,11 @@ def take_one(browser, item: dict, now_ms: int | None) -> None:
     w, h, scale, mobile = parse_size(size)
     init_wait = int(item.get("init_wait", 250 if is_file else int(os.environ.get("SHOT_INIT_WAIT", "1800"))))
     shot_wait = int(item.get("shot_wait", 200 if is_file else int(os.environ.get("SHOT_WAIT", "1200"))))
+    # SHOT_FIXED=1 waits the whole of each wait, as before settle() existed.
+    fixed = os.environ.get("SHOT_FIXED", "") not in ("", "0") or is_file or item.get("fixed_wait")
 
     out.parent.mkdir(parents=True, exist_ok=True)
-    ctx = browser.new_context(
+    ctx = await browser.new_context(
         viewport={"width": w, "height": h},
         device_scale_factor=scale,
         color_scheme=scheme,
@@ -237,27 +319,35 @@ def take_one(browser, item: dict, now_ms: int | None) -> None:
         reduced_motion="reduce",
     )
     try:
-        page = ctx.new_page()
+        page = await ctx.new_page()
         if now_ms is not None:
-            page.add_init_script(freeze_clock_js(now_ms))
-        page.add_init_script(inject_css_js())
-        page.goto(url, wait_until="load", timeout=30_000)
+            await page.add_init_script(freeze_clock_js(now_ms))
+        await page.add_init_script(inject_css_js())
+        if not fixed:
+            await page.add_init_script(SETTLE_JS)
+        await page.goto(url, wait_until="load", timeout=30_000)
         try:
-            page.add_style_tag(content=DETERMINISTIC_CSS)
+            await page.add_style_tag(content=DETERMINISTIC_CSS)
         except Exception as exc:
             msg = str(exc)
             if not item.get("require_css") and ("Content Security Policy" in msg or "style-src" in msg):
                 print(f"note: skipped deterministic CSS on {url} (blocked by page CSP)", file=sys.stderr)
             else:
                 raise
-        if init_wait > 0:
-            page.wait_for_timeout(init_wait)
+        if fixed:
+            if init_wait > 0:
+                await page.wait_for_timeout(init_wait)
+        else:
+            await settle(page, init_wait)
         if script:
-            page.evaluate("(code) => Promise.resolve((0, eval)(code))", script)
-        if shot_wait > 0:
-            page.wait_for_timeout(shot_wait)
+            await page.evaluate("(code) => Promise.resolve((0, eval)(code))", script)
+        if fixed:
+            if shot_wait > 0:
+                await page.wait_for_timeout(shot_wait)
+        else:
+            await settle(page, shot_wait)
         # Wait for fonts, eager images, and two steady paint frames.
-        page.evaluate(
+        await page.evaluate(
             """async () => {
               if (document.fonts && document.fonts.ready) await document.fonts.ready;
               const imgs = [...document.images].filter((img) => img.loading !== 'lazy' || img.complete);
@@ -274,7 +364,7 @@ def take_one(browser, item: dict, now_ms: int | None) -> None:
         # Privacy check: never write a screenshot that leaks the host's real
         # tailscale identity or machine/user paths.
         if not is_file:
-            raw_body = page.evaluate("() => document.body ? document.body.innerText : ''") or ""
+            raw_body = await page.evaluate("() => document.body ? document.body.innerText : ''") or ""
             body_lower = raw_body.lower()
             for needle in real_tailnet_needles():
                 if needle in body_lower:
@@ -282,14 +372,15 @@ def take_one(browser, item: dict, now_ms: int | None) -> None:
             for bad_path in ("/private/var/", "/var/folders/", "/Users/"):
                 if bad_path in raw_body:
                     raise RuntimeError(f"privacy leak: {url} rendered host path {bad_path!r}; refusing to write {out}")
-        page.screenshot(path=str(out), animations="disabled")
-        print(f"wrote {out}")
+        await page.screenshot(path=str(out), animations="disabled")
+        print(f"wrote {out}", flush=True)
     finally:
-        ctx.close()
+        await ctx.close()
 
 
-def world_manifest(base: str, out_dir: Path, only: str | None = None) -> list[dict]:
-    """Build the full list of views screenshots.sh takes, plus Settings on phone."""
+def world_ids(base: str) -> dict:
+    """The dockets, memory and image the world's shots open, found by what
+    they are (their numbers move as dockets open)."""
     base = base.rstrip("/")
     state = api_get(base, "/api/state")
     dockets = state.get("dockets", [])
@@ -315,6 +406,18 @@ def world_manifest(base: str, out_dir: Path, only: str | None = None) -> list[di
 
     imgs = api_get(base, f"/api/dockets/{l_id}/images").get("images", [])
     hero = next((i.get("original") or i.get("digest") for i in imgs if i.get("image") == "reference"), "")
+    return {"w": w_id, "l": l_id, "short": short, "hero": hero}
+
+
+# Stand-ins for world_ids, to list the shots' names without a world.
+NAMES_ONLY = {"w": "D-6", "l": "D-8", "short": "0", "hero": "0"}
+
+
+def world_manifest(base: str, out_dir: Path, only: str | None = None, ids: dict | None = None) -> list[dict]:
+    """Build the full list of views screenshots.sh takes, plus Settings on phone."""
+    base = base.rstrip("/")
+    ids = ids or world_ids(base)
+    w_id, l_id, short, hero = ids["w"], ids["l"], ids["short"], ids["hero"]
 
     switch_docket = """const seg = [...document.querySelectorAll('.docket-seg button')].find(b => b.textContent.trim() === 'Docket');
   if (seg && !seg.classList.contains('on')) { seg.click(); await new Promise(r => setTimeout(r, 450)); }"""
@@ -482,16 +585,65 @@ def world_manifest(base: str, out_dir: Path, only: str | None = None) -> list[di
     return items
 
 
-def run_batch(items: list[dict], now_ms: int | None) -> None:
-    from playwright.sync_api import sync_playwright
+def shot_jobs() -> int:
+    """How many shots render at once: SHOT_JOBS, else 6 (WebKit gives each
+    page its own process; past that the hub and the disk are what wait)."""
+    raw = os.environ.get("SHOT_JOBS", "6")
+    try:
+        n = int(raw)
+    except ValueError:
+        raise SystemExit(f"SHOT_JOBS wants a whole number, not {raw!r}")
+    if n < 1:
+        raise SystemExit(f"SHOT_JOBS wants a number above 0, not {n}")
+    return n
 
-    with sync_playwright() as p:
-        browser = p.webkit.launch()
-        try:
-            for item in items:
-                take_one(browser, item, now_ms)
-        finally:
-            browser.close()
+
+def pick(items: list[dict], patterns: str | None) -> list[dict]:
+    """The items whose file name (without .png) matches one of the
+    comma-separated globs, such as "traffic-*,phone-traffic-dark"."""
+    if not patterns:
+        return items
+    import fnmatch
+
+    globs = [g.strip() for g in patterns.split(",") if g.strip()]
+    picked = [it for it in items if any(fnmatch.fnmatchcase(Path(it["out"]).stem, g) for g in globs)]
+    if not picked:
+        names = ", ".join(sorted(Path(it["out"]).stem for it in items))
+        raise SystemExit(f"no shot matches {patterns!r}; the shots are: {names}")
+    return picked
+
+
+def run_batch(items: list[dict], now_ms: int | None) -> None:
+    import asyncio
+
+    from playwright.async_api import async_playwright
+
+    async def main() -> None:
+        jobs = min(shot_jobs(), max(1, len(items)))
+        async with async_playwright() as p:
+            browser = await p.webkit.launch()
+            try:
+                gate = asyncio.Semaphore(jobs)
+                failures: list[str] = []
+
+                async def one(item: dict) -> None:
+                    async with gate:
+                        try:
+                            await take_one(browser, item, now_ms)
+                        except Exception as exc:
+                            failures.append(f"{Path(item['out']).name}: {exc}")
+                            print(f"FAILED {item['out']}: {exc}", file=sys.stderr, flush=True)
+
+                # Started in order, so a shot that changes the world (a Deny
+                # undone, an image pasted) starts before the ones after it, as
+                # it did one at a time.
+                await asyncio.gather(*(one(it) for it in items))
+                if failures:
+                    raise SystemExit(f"{len(failures)} shot(s) failed:\n  " + "\n  ".join(failures))
+            finally:
+                await browser.close()
+
+    asyncio.run(main())
 
 
 def run_diff(dir_a: Path, dir_b: Path) -> int:
@@ -627,6 +779,12 @@ def main(argv: list[str]) -> int:
 
     now_ms, args = parse_now(argv)
 
+    if args[:1] == ["--names"]:
+        # The world's shots by name (docs/images, without .png), one a line.
+        for it in world_manifest("http://names.invalid", Path("."), ids=NAMES_ONLY):
+            print(Path(it["out"]).stem)
+        return 0
+
     if len(args) >= 2 and args[0] == "--batch":
         manifest = json.loads(Path(args[1]).read_text(encoding="utf-8"))
         run_batch(manifest, now_ms)
@@ -636,11 +794,19 @@ def main(argv: list[str]) -> int:
         base = args[1]
         out_dir = Path(args[2])
         only = None
-        if len(args) >= 5 and args[3] == "--only":
-            only = args[4]
+        patterns = None
+        rest = args[3:]
+        while rest:
+            if rest[0] == "--only" and len(rest) >= 2:
+                only, rest = rest[1], rest[2:]
+            elif rest[0] == "--pick" and len(rest) >= 2:
+                patterns, rest = rest[1], rest[2:]
+            else:
+                print(f"unknown --world argument: {rest[0]}", file=sys.stderr)
+                return 2
         if now_ms is None:
             now_ms = anchor_now_ms(base)
-        items = world_manifest(base, out_dir, only=only)
+        items = pick(world_manifest(base, out_dir, only=only), patterns)
         run_batch(items, now_ms)
         return 0
 
@@ -649,7 +815,7 @@ def main(argv: list[str]) -> int:
             "usage:\n"
             "  shot.py URL OUT.png [light|dark] [desktop|phone|hero|social] [SCRIPT] [--now MS]\n"
             "  shot.py --batch MANIFEST.json [--now MS]\n"
-            "  shot.py --world BASE_URL OUT_DIR [--now MS] [--only images]\n"
+            "  shot.py --world BASE_URL OUT_DIR [--now MS] [--only images] [--pick GLOB,...]\n"
             "  shot.py --diff DIR_A DIR_B",
             file=sys.stderr,
         )

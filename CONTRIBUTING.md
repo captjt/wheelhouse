@@ -24,6 +24,13 @@ just check           # what a pull request needs to pass: run it before you push
 just e2e             # a Build end to end, Rex and Herdr together, several agents on one docket: with stand-ins
 ```
 
+`just e2e` (`scripts/e2e.sh`) runs every suite side by side, each on a
+scratch hub and ports of its own, in about a minute and a half. A failed
+suite's log is shown and kept. `just e2e review` runs only the suites whose
+names start so (`scripts/e2e.sh -l` lists them), and `just e2e -j 1` one at
+a time. The suites set `WH_LOOP_STEP_MS=250`, so Build and Review step every
+250 ms rather than every 5 s.
+
 To run your build as your everyday Wheelhouse, `just setup` installs it,
 runs the hub at login, and installs the agents' hooks and skill.
 
@@ -91,7 +98,20 @@ plays their prompts and replies through the same hooks Claude Code calls,
 adds review history and kept files, and renders the README's images and
 the social preview card. Nothing of yours shows up in them.
 `scripts/screenshots.sh --serve` keeps that world's hub running at
-http://127.0.0.1:7438 to work on the app against.
+http://127.0.0.1:7438 to work on the app against. Web shots render several at
+a time (`SHOT_JOBS`, 6), each when its page settles rather than after a
+fixed wait, and Wheelhouse.app's beside them.
+
+To take only some shots, name them as `docs/images` does (globs welcome):
+`just shots 'traffic-*' mac-traffic-dark 'team-inbox-*'`. It works out
+which world and which kind (web or Wheelhouse.app) each needs, makes only
+those worlds, and writes only those files; `just shots -l` lists every
+name, and `just shots -n NAME` says what it would take. To work on one
+view, keep the world with `just shots-serve`: `just shots` then shoots from
+it in seconds, after building the web app, which the kept world serves from
+`web/dist`. A change to the hub needs the world made again, and `just shots`
+says so. Check shots against the committed ones with
+`uv run --with playwright --with pillow python -I scripts/shot.py --diff docs/images DIR`.
 
 **Wheelhouse.app.** `cd mac && swift run` runs it against your hub;
 `WH_APP_HUB=http://127.0.0.1:7438 swift run` against the made-up world

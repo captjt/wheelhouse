@@ -20,9 +20,31 @@
 #   scripts/team-screenshots.sh           # render the screenshots
 #   scripts/team-screenshots.sh --serve   # keep the world running, with
 #                                         # Alex's app at http://127.0.0.1:7451
+#   scripts/team-screenshots.sh --names   # every shot this takes, by name
+#
+# SHOTS takes only the web shots whose names (docs/images, without .png)
+# match its comma-separated globs; MAC_SHOTS only Wheelhouse.app's, by name
+# (team, inbox). With only one of them set, only that kind is shot.
 set -euo pipefail
 serve=""
-[ "${1:-}" = --serve ] && serve=1
+case "${1:-}" in
+  --serve) serve=1 ;;
+  --names)
+    for look in light dark; do
+      printf '%s\n' "team-$look" "team-docket-$look" "team-activity-$look" "team-inbox-$look" "phone-team-$look" "phone-team-docket-$look"
+    done
+    printf '%s\n' mac-team-light mac-team-dark mac-team-inbox-light mac-team-inbox-dark
+    exit 0
+    ;;
+  "") ;;
+  *) echo "usage: $0 [--serve | --names]" >&2; exit 2 ;;
+esac
+only="${SHOTS:-}"
+mac_only="${MAC_SHOTS:-}"
+if [ -n "$only" ] && [ -z "$mac_only" ]; then mac_only=none; fi
+if [ -n "$mac_only" ] && [ -z "$only" ]; then only=none; fi
+[ "$only" = all ] && only=""
+[ "$mac_only" = all ] && mac_only=""
 
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/.." && pwd)
@@ -56,7 +78,7 @@ until_() { # what command...
   fail "$what"
 }
 
-(cd "$root/web" && npm run build --silent >/dev/null)
+"$here/web-build.sh" >/dev/null
 cargo build --release --quiet --manifest-path "$root/Cargo.toml"
 wh="$root/target/release/wh"
 mkdir -p "$images"
@@ -224,7 +246,25 @@ fi
 
 # --- The shots ---------------------------------------------------------------------
 base="http://127.0.0.1:$(port_of alex)"
-shot() { HOME="${REAL_HOME:-$HOME}" uv run --with playwright --with pillow python -I "$here/shot.py" "$@" >/dev/null && echo "wrote ${2#"$root"/}"; }
+# One batch: every shot from one WebKit, SHOT_JOBS at a time (scripts/shot.py).
+manifest="$t/shots.json"
+echo '[]' >"$manifest"
+shot() { # url out look size [script]
+  local name g picked=""
+  name=$(basename "$2" .png)
+  if [ -z "$only" ]; then picked=1; else
+    set -f # the globs are SHOTS's, not files here
+    for g in ${only//,/ }; do
+      # shellcheck disable=SC2254
+      case $name in $g) picked=1 ;; esac
+    done
+    set +f
+  fi
+  [ -n "$picked" ] || return 0
+  jq --arg u "$1" --arg o "$2" --arg l "$3" --arg s "$4" --arg js "${5:-}" \
+    '. + [{url: $u, out: $o, scheme: $l, size: $s, require_css: true} + (if $js == "" then {} else {script: $js} end)]' \
+    "$manifest" >"$manifest.new" && mv "$manifest.new" "$manifest"
+}
 # Switch to Docket if needed, then scroll to Activity: who wrote what, teammates by name.
 docket_js='(async () => { const seg = [...document.querySelectorAll(".docket-seg button")].find(b => b.textContent.trim() === "Docket"); if (seg && !seg.classList.contains("on")) { seg.click(); await new Promise(r => setTimeout(r, 450)); } })()'
 activity_js='(async () => { const seg = [...document.querySelectorAll(".docket-seg button")].find(b => b.textContent.trim() === "Docket"); if (seg && !seg.classList.contains("on")) { seg.click(); await new Promise(r => setTimeout(r, 450)); } const h = [...document.querySelectorAll(".activity-head, *")].find(x => x.children.length === 0 && x.textContent.trim() === "Activity"); h?.scrollIntoView({block: "start"}); await new Promise(r => setTimeout(r, 400)); })()'
@@ -236,16 +276,25 @@ for look in light dark; do
   shot "$base/#/team" "$images/phone-team-$look.png" "$look" phone
   shot "$base/#/d/$W" "$images/phone-team-docket-$look.png" "$look" phone "$activity_js"
 done
+if [ "$(jq length "$manifest")" -gt 0 ]; then
+  HOME="${REAL_HOME:-$HOME}" uv run -q --with playwright --with pillow python -I "$here/shot.py" --batch "$manifest" | sed "s|$root/||"
+fi
 
 # Wheelhouse.app against Alex's hub: the Team place with ACME-1 beside it,
 # and the Inbox with Sam's agent's message held.
-if swift --version 2>/dev/null | grep -qE "Swift version (6\.[2-9]|[7-9])"; then
+if [ "$mac_only" = none ]; then
+  :
+elif swift --version 2>/dev/null | grep -qE "Swift version (6\.[2-9]|[7-9])"; then
   (cd "$root/mac" && swift build -c release --product Wheelhouse >/dev/null)
   mkdir -p "$t/mac"
-  WH_APP_HUB="$base" "$root/mac/.build/release/Wheelhouse" --snapshot "$t/mac" --only team,inbox >/dev/null
+  WH_APP_HUB="$base" "$root/mac/.build/release/Wheelhouse" --snapshot "$t/mac" --only "${mac_only:-team,inbox}" >/dev/null
   for look in light dark; do
-    cp "$t/mac/mac-team-$look.png" "$images/mac-team-$look.png" && echo "wrote docs/images/mac-team-$look.png"
-    cp "$t/mac/mac-inbox-$look.png" "$images/mac-team-inbox-$look.png" && echo "wrote docs/images/mac-team-inbox-$look.png"
+    case ",${mac_only:-team,inbox}," in *,team,*)
+      cp "$t/mac/mac-team-$look.png" "$images/mac-team-$look.png" && echo "wrote docs/images/mac-team-$look.png" ;;
+    esac
+    case ",${mac_only:-team,inbox}," in *,inbox,*)
+      cp "$t/mac/mac-inbox-$look.png" "$images/mac-team-inbox-$look.png" && echo "wrote docs/images/mac-team-inbox-$look.png" ;;
+    esac
   done
 else
   echo "skipped Wheelhouse.app's shots: they need Xcode 26 (Swift 6.2)"
