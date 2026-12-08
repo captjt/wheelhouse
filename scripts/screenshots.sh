@@ -24,36 +24,178 @@
 #   scripts/screenshots.sh           # render the screenshots
 #   scripts/screenshots.sh --serve   # keep the made-up world's hub running
 #                                    # at http://127.0.0.1:7438 (Ctrl-C stops it)
+#   scripts/screenshots.sh --again   # shoot again from the world --serve keeps,
+#                                    # without making it again: seconds, not minutes
+#
+# To work on one view: run --serve once, then, after each change,
+#
+#   SHOTS='traffic-*' scripts/screenshots.sh --again       # its web shots
+#   MAC_SHOTS=traffic scripts/screenshots.sh --again       # its Mac shots
+#
+# The world serves the web app from web/dist, and --again builds it first,
+# so a change to the app shows without making the world again; a change to
+# the hub needs a new --serve, and --again says so.
+#
+# SHOTS takes the web shots whose names (docs/images, without .png) match
+# its comma-separated globs, such as 'traffic-*,phone-traffic-*';
+# SHOTS=images takes the shots of images shared with agents. MAC_SHOTS
+# takes Wheelhouse.app's shots by name (docket,inbox,…). With only one of
+# them set, only that kind is shot; set the other to "all" for all of it.
+# The rest of docs/images stays as it is. Web shots render SHOT_JOBS at a
+# time (scripts/shot.py), and Wheelhouse.app's alongside them.
 set -euo pipefail
 serve=""
-[ "${1:-}" = --serve ] && serve=1
-# SHOTS=images makes only the shots of images shared with agents (and,
-# with MAC_SHOTS=images, the Mac app's): the rest stay as
-# they are.
+again=""
+names=""
+case "${1:-}" in
+  --serve) serve=1 ;;
+  --again) again=1 ;;
+  --names) names=1 ;;
+  "") ;;
+  *) echo "usage: $0 [--serve | --again | --names]" >&2; exit 2 ;;
+esac
+# Wheelhouse.app's shots, each in both looks: docs/images/mac-NAME-LOOK.png.
+mac_all="docket,inbox,chat,reviews,board,display,saved-views,record,quick,shortcuts,window,menubar,verify,settings-orders,settings-agents,settings-guides,settings-setup,agents,docket-herdr,images,memory,memory-map,docket-memory,traffic"
 only="${SHOTS:-}"
+mac_only="${MAC_SHOTS:-}"
+if [ -n "$only" ] && [ -z "$mac_only" ]; then mac_only=none; fi
+if [ -n "$mac_only" ] && [ -z "$only" ]; then only=none; fi
+[ "$only" = all ] && only=""
+[ "$mac_only" = all ] && mac_only=""
+# The social preview card isn't one of shot.py's: SHOTS names it apart.
+social=""
+[ -z "$only" ] && social=1
+case ",$only," in
+  *,social-preview,*)
+    social=1
+    only=$(printf %s ",$only," | sed 's/,social-preview,/,/g; s/^,//; s/,$//')
+    [ -n "$only" ] || only=none
+    ;;
+esac
 
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/.." && pwd)
 images="$root/docs/images"
+real_home="$HOME"
+shot_py() {
+  HOME="$real_home" uv run -q --with playwright --with pillow python -I "$here/shot.py" "$@"
+}
+if [ -n "$names" ]; then
+  # Every shot this takes, by its name in docs/images (without .png).
+  shot_py --names
+  for n in ${mac_all//,/ }; do printf 'mac-%s-light\nmac-%s-dark\n' "$n" "$n"; done
+  echo social-preview
+  exit 0
+fi
 # Use /tmp (not $TMPDIR under /private/var/folders) so no per-user temp path
 # can appear in Hub settings or agent prompts.
-demo=$(cd "$(mktemp -d /tmp/wh-demo.XXXXXX)" && pwd -P)
 port=${PORT:-7438}
 base="http://127.0.0.1:$port"
+# Where --serve says which world it keeps, for --again.
+served="/tmp/wh-demo-$port.env"
+api() { curl -fsS -H 'x-wheelhouse: 1' -H 'content-type: application/json' "$@"; }
+
+# --- The shots ---------------------------------------------------------------
+
+# The web app's shots and Wheelhouse.app's, side by side, from the world at
+# $base. Every docket and memory they need is found by what it is, so this
+# works the same on a world just made and on one --serve keeps.
+take_shots() {
+  local W L short review web_pid="" mac_pid="" rc=0
+  W=$(api "$base/api/state" | jq -r '.dockets[] | select(.agent.pane == "webhooks") | .id')
+  L=$(api "$base/api/state" | jq -r '.agents[] | select(.block == "herdr:t1") | .docket')
+  short=$(api "$base/api/memory?repo=acme/api" | jq -r '(if type == "object" then .memories else . end)[] | select(.subject == "webhook-retries") | .id' | head -1)
+  short=$(printf %s "${short#sha256:}" | cut -c1-12)
+  # The Review docket, by its PR: its number moves as other dockets open first.
+  review=$(api "$base/api/state" | jq -r '[.dockets[] | select(.title | test("storefront#212"))][0].id // empty')
+  [ -n "$W" ] && [ -n "$L" ] || { echo "the made-up world at $base has no webhooks or landing docket" >&2; return 1; }
+
+  # Each kind in a subshell of its own, so its exit status is its shots',
+  # not sed's (pipefail).
+  if [ "$only" != none ]; then
+    (
+      case $only in
+        "") shot_py --world "$base" "$images" ;;
+        images) shot_py --world "$base" "$images" --only images ;;
+        *) shot_py --world "$base" "$images" --pick "$only" ;;
+      esac 2>&1 | sed "s|$root/||"
+    ) &
+    web_pid=$!
+  fi
+
+  # Wheelhouse.app, against the same world: it renders its own windows (kept
+  # behind yours; the app never takes the keyboard). Needs Xcode 26, and
+  # screen recording for your terminal, as screencapture does.
+  if [ "$mac_only" = none ]; then
+    :
+  elif swift --version 2>/dev/null | grep -qE "Swift version (6\.[2-9]|[7-9])"; then
+    [ -n "$review" ] || { echo "no Review docket for storefront#212 in the made-up world" >&2; rc=1; }
+    if [ "$rc" = 0 ]; then
+      (
+        (
+          cd "$root/mac" && swift build -c release --product Wheelhouse >/dev/null
+          WH_APP_HUB="$base" WH_SNAP_HERDR="$L" WH_SNAP_MEMORY="$short" WH_SNAP_GIVEN="$W" \
+            WH_SNAP_REVIEW="$review" "$root/mac/.build/release/Wheelhouse" --snapshot "$images" \
+            --only "${mac_only:-$mac_all}"
+        ) 2>&1 | sed "s|$root/||"
+      ) &
+      mac_pid=$!
+    fi
+  else
+    echo "skipped Wheelhouse.app's shots: they need Xcode 26 (Swift 6.2)"
+  fi
+  if [ -n "$web_pid" ]; then wait "$web_pid" || { echo "the web shots failed" >&2; rc=1; }; fi
+  if [ -n "$mac_pid" ]; then wait "$mac_pid" || { echo "Wheelhouse.app's shots failed" >&2; rc=1; }; fi
+  [ "$rc" = 0 ] || return "$rc"
+
+  # The social preview card shows docket-dark.png, so render it after.
+  if [ -n "$social" ]; then
+    shot_py "file://$images/social-preview.html" "$images/social-preview.png" dark social >/dev/null
+    echo "wrote docs/images/social-preview.png"
+  fi
+}
+
+if [ -n "$again" ]; then
+  [ -f "$served" ] || { echo "no world to shoot again: start one with scripts/screenshots.sh --serve${PORT:+ (PORT=$PORT)}" >&2; exit 1; }
+  # shellcheck disable=SC1090
+  . "$served"
+  api "$base/api/state" >/dev/null 2>&1 || { echo "the world --serve kept at $base doesn't answer: start it again" >&2; exit 1; }
+  mkdir -p "$images"
+  # A change to the hub needs a world made by the changed hub: starting the
+  # same world's hub again would follow its panes again and change it.
+  changed=$(cd "$root" && find src build.rs Cargo.toml Cargo.lock -newer "$demo/started" -print 2>/dev/null | head -3)
+  if [ -n "$changed" ]; then
+    echo "the hub changed since --serve made this world ($(echo $changed)...): stop it and run scripts/screenshots.sh --serve again" >&2
+    exit 1
+  fi
+  # The world serves the app from web/dist (WH_SHOT_WEB_DIR): build it, so a
+  # change shows.
+  "$here/web-build.sh" >/dev/null
+  # As the world was made: paths under its HOME show as ~ in the Mac app.
+  # shellcheck disable=SC2154 # demo_home is set by "$served"
+  export HOME="$demo_home"
+  take_shots
+  exit 0
+fi
+
+demo=$(cd "$(mktemp -d /tmp/wh-demo.XXXXXX)" && pwd -P)
 hub=""
 cleanup() {
-  [ -n "$hub" ] && kill "$hub" 2>/dev/null || true
+  if [ -n "$hub" ]; then
+    kill "$hub" 2>/dev/null || true
+    wait "$hub" 2>/dev/null || true
+  fi
+  [ -n "$serve" ] && rm -f "$served"
   rm -rf "$demo"
 }
 trap cleanup EXIT
 
-(cd "$root/web" && npm run build --silent >/dev/null)
+# When the hub was built, for --again: a source newer than this means a
+# world made by an older hub.
+touch "$demo/started"
+"$here/web-build.sh" >/dev/null
 cargo build --release --quiet --manifest-path "$root/Cargo.toml"
 wh="$root/target/release/wh"
-real_home="$HOME"
-shot_py() {
-  HOME="$real_home" uv run --with playwright --with pillow python -I "$here/shot.py" "$@"
-}
 mkdir -p "$images" "$demo/home/code/acme-api" "$demo/home/code/storefront" "$demo/home/code/acme-web" "$demo/state"
 # Herdr has nothing open until the Rex agents have their dockets, so their
 # numbers stay the same (the Mac app's shots pick dockets by number).
@@ -196,6 +338,10 @@ export HOME="$demo/home" WH_STATE="$demo/state" WH_SOCKET="$demo/wh.sock" WH_HTT
   WH_GH="$demo/gh" \
   REX_REVIEWER_STATE_DIR="$demo/reviewer" WH_LISTENER="$demo/bin/fake-listener" USER=you \
   WH_MEMORY_LLM=off
+# A world kept for --again serves the app from web/dist, so a rebuilt app
+# shows. WH_SHOT_WEB_DIR, not WH_WEB_DIR: Settings doesn't list it, so the
+# shots look as they do on any hub.
+[ -n "$serve" ] && export WH_SHOT_WEB_DIR="$root/web/dist"
 # Claude Code's hooks, in the made-up HOME, so the app shows them on. Never
 # your own config, even when this runs inside Claude Code.
 unset CLAUDE_CONFIG_DIR CODEX_HOME HC_TERMINAL_ID HC_SCOPE HC_TERMINAL_SOCKET
@@ -203,7 +349,6 @@ mkdir -p "$demo/home/.claude"
 "$wh" hooks install >/dev/null
 "$wh" serve >"$demo/hub.log" 2>&1 &
 hub=$!
-api() { curl -fsS -H 'x-wheelhouse: 1' -H 'content-type: application/json' "$@"; }
 for _ in $(seq 60); do
   n=$(api "$base/api/state" 2>/dev/null | jq '[.dockets[] | select(.agent)] | length' 2>/dev/null || echo 0)
   [ "$n" -ge 6 ] && break
@@ -231,9 +376,9 @@ done
 # (no pane), then agents' (from their panes), one change waiting on yours,
 # and one held for the untrusted input it came from.
 remember() { api -X POST "$base/api/memory" -d "$(jq -n --arg r acme/api "$@" '$ARGS.named + {repo: $r} | if .cites then .cites |= split(",") else . end | if .taint then .taint |= [.] else . end')" | jq -r .id; }
-retries=$(remember --arg type decision --arg subject webhook-retries --arg summary "Retry a 5xx or a timeout 3 times with backoff and jitter; a 4xx is final" \
+remember --arg type decision --arg subject webhook-retries --arg summary "Retry a 5xx or a timeout 3 times with backoff and jitter; a 4xx is final" \
   --arg cites "docs/webhooks.md,D-41" --arg aka "webhooks lost when the endpoint is down; how many times do we resend" \
-  --arg body "Webhook deliveries that fail with a 5xx or time out are retried 3 times, waiting 1s, 2s and 4s, each with up to 250 ms of jitter so one outage doesn't make every retry land at once. A 4xx is final: the endpoint said no, and resending won't change its mind. Each retry reuses the delivery id as its idempotency key ([[idempotency-keys]]), and is logged ([[retry-logging]]). Tested with the fake clock ([[fake-clock]]).")
+  --arg body "Webhook deliveries that fail with a 5xx or time out are retried 3 times, waiting 1s, 2s and 4s, each with up to 250 ms of jitter so one outage doesn't make every retry land at once. A 4xx is final: the endpoint said no, and resending won't change its mind. Each retry reuses the delivery id as its idempotency key ([[idempotency-keys]]), and is logged ([[retry-logging]]). Tested with the fake clock ([[fake-clock]])." >/dev/null
 remember --arg type decision --arg subject idempotency-keys --arg summary "POSTs that create things take an Idempotency-Key, kept 24 hours" \
   --arg body "POST endpoints that create things take an \`Idempotency-Key\` header; the response is kept in Redis for 24 hours and replayed for the same key. Webhook retries send the delivery id as the key, so a receiver sees each event once." >/dev/null
 pnpm=$(remember --arg type convention --arg subject pnpm-filter --arg summary "Run one package's tests with pnpm test --filter; the whole suite takes 9 minutes" \
@@ -488,39 +633,13 @@ if [ -n "$serve" ]; then
   else
     echo "note: skipped demo hero images (Playwright WebKit not available)" >&2
   fi
+  printf 'base=%q\ndemo=%q\ndemo_home=%q\n' "$base" "$demo" "$demo/home" >"$served"
   echo "The made-up world's hub: $base (Ctrl-C stops it)"
+  echo "Shoot from it again: SHOTS='glob,...' or MAC_SHOTS=name,... scripts/screenshots.sh --again"
   wait "$hub"
   exit 0
 fi
 
 render_hero_images
 stage_hero_images
-
-# --- The shots ---------------------------------------------------------------
-
-short=$(printf %s "${retries#sha256:}" | cut -c1-12)
-if [ "$only" = images ]; then
-  shot_py --world "$base" "$images" --only images | sed "s|$root/||"
-else
-  shot_py --world "$base" "$images" | sed "s|$root/||"
-fi
-
-# Wheelhouse.app, against the same world: it renders its own windows (kept
-# behind yours; the app never takes the keyboard). Needs Xcode 26, and
-# screen recording for your terminal, as screencapture does.
-if swift --version 2>/dev/null | grep -qE "Swift version (6\.[2-9]|[7-9])"; then
-  (cd "$root/mac" && swift build -c release --product Wheelhouse >/dev/null)
-  # The Review docket, by its PR: its number moves as other dockets open first.
-  review=$(api "$base/api/state" | jq -r '[.dockets[] | select(.title | test("storefront#212"))][0].id // empty')
-  [ -n "$review" ] || { echo "no Review docket for storefront#212 in the made-up world" >&2; exit 1; }
-  WH_APP_HUB="$base" WH_SNAP_HERDR="$L" WH_SNAP_MEMORY="$short" WH_SNAP_GIVEN="$W" \
-    WH_SNAP_REVIEW="$review" "$root/mac/.build/release/Wheelhouse" --snapshot "$images" \
-    --only "${MAC_SHOTS:-docket,inbox,chat,reviews,board,display,saved-views,record,quick,shortcuts,window,menubar,verify,settings-orders,settings-agents,settings-guides,settings-setup,agents,docket-herdr,images,memory,memory-map,docket-memory,traffic}" | sed "s|$root/||"
-else
-  echo "skipped Wheelhouse.app's shots: they need Xcode 26 (Swift 6.2)"
-fi
-
-# The social preview card shows docket-dark.png, so render it after.
-[ "$only" = images ] && exit 0
-shot_py "file://$images/social-preview.html" "$images/social-preview.png" dark social >/dev/null
-echo "wrote docs/images/social-preview.png"
+take_shots
