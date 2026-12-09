@@ -73,7 +73,9 @@ pub async fn start_from(shared: &Shared, spec: &str, repo: Option<&str>) -> Resu
         (p.len() >= 4 && p[2] == "issues").then(|| (format!("{}/{}", p[0], p[1]), p[3].parse::<i64>().ok()))
     });
     let gh_issue = gh_issue.or_else(|| crate::review::pr::parse_key(spec).map(|(r, n)| (r, Some(n))));
-    let mut t = if let Some(d) = spec.strip_prefix("D-").map(|_| spec.to_string()) {
+    // One of this hub's dockets (`D-12`, `S-12`) before a Linear key of the same shape.
+    let own = shared.lock().fleet.owns(spec);
+    let mut t = if let Some(d) = own.then(|| spec.to_string()) {
         let core = shared.lock();
         let st = core.store.state(&d)?.ok_or_else(|| anyhow!("no docket {d}"))?;
         // A docket linked to a Linear issue builds as that issue: its key,

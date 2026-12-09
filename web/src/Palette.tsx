@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { agentLabel, appName, get, liveAgents, quick, paneRuntime, post, spawnRuntime, startAppFor, startApps, type Docket, type StartApp } from "./api";
 import { LinearPicker } from "./Linear";
+import { isOwnDocket } from "./fleet";
 import { IconActive, IconAgents, IconBuild, IconCall, IconChart, IconDone, IconEye, IconIssue, IconInbox, IconLayers, IconMemory, IconMonitor, IconMoon, IconPause, IconPlay, IconPlus, IconPR, IconSettings, IconShield, IconSun, IconTeam, IconTerminal, IconTraffic, StatusIcon } from "./icons";
 import { AttentionIcon } from "./Verify";
 import { attentionShown } from "./evidence";
@@ -485,7 +486,7 @@ export function NewDocket({ onClose, linear, agent, call, docket }: { onClose: (
 /** A call's transcript, pasted or from a file: a call docket that keeps it, and the Listener reading it (src/calls.rs). */
 /** A docket a call's transcript can be kept on: one of your own, open, not itself a call. */
 export const callable = (d: { id: string; status: string; protocol?: string | null; shared_as?: string | null }) =>
-  d.id.startsWith("D-") && !d.shared_as && (d.status === "todo" || d.status === "in_progress") && d.protocol !== "call";
+  isOwnDocket(d.id) && !d.shared_as && (d.status === "todo" || d.status === "in_progress") && d.protocol !== "call";
 
 /** Add a call's transcript from a docket's page: on that docket. */
 export function NewCallModal({ docket, onClose, onAdded }: { docket: string; onClose: () => void; onAdded?: () => void }) {

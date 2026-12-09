@@ -78,6 +78,9 @@ fn docket_n(id: &str) -> i64 {
     id.rsplit_once('-').and_then(|(_, n)| n.parse().ok()).unwrap_or(0)
 }
 
+/// The meta key a store keeps its node id under (`fleet::Recorded`).
+const FLEET_NODE: &str = "fleet_node";
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS entries (
@@ -437,13 +440,47 @@ impl Store {
         Ok(())
     }
 
-    /// The next docket number, as `D-n`.
-    pub fn next_docket(&mut self) -> Result<(String, i64)> {
+    /// The next docket number, under this hub's prefix (`D-n`, `S-n`).
+    /// One count per store: a store's prefix is for life
+    /// (`fleet::resolve`). A number already used, by a count that fell
+    /// behind (a store copied back, a hand edit), is skipped, never reused.
+    pub fn next_docket(&mut self, fleet: &crate::fleet::Identity) -> Result<(String, i64)> {
         let tx = self.conn.transaction()?;
-        let n: i64 = tx.query_row("SELECT v FROM meta WHERE k = 'docket_n'", [], |r| r.get::<_, String>(0)).optional()?.map_or(0, |v| v.parse().unwrap_or(0)) + 1;
+        let count: String = tx.query_row("SELECT v FROM meta WHERE k = 'docket_n'", [], |r| r.get(0)).optional()?.unwrap_or_else(|| "0".into());
+        let mut n: i64 = count.parse().map_err(|_| anyhow::anyhow!("the store's docket count ({count:?}) isn't a number"))?;
+        let id = loop {
+            n += 1;
+            anyhow::ensure!(n > 0 && n <= 999_999_999, "this hub has numbered every docket it can");
+            let id = fleet.docket(n as u64);
+            let used: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM entries WHERE docket = ?1) OR EXISTS (SELECT 1 FROM dockets WHERE id = ?1)", params![id], |r| r.get(0))?;
+            if !used {
+                break id;
+            }
+        };
         tx.execute("INSERT INTO meta (k, v) VALUES ('docket_n', ?1) ON CONFLICT (k) DO UPDATE SET v = ?1", params![n.to_string()])?;
         tx.commit()?;
-        Ok((format!("D-{n}"), n))
+        Ok((id, n))
+    }
+
+    /// The node id this store was first run under, if any.
+    pub fn fleet_node(&self) -> Result<Option<String>> {
+        self.meta_get(FLEET_NODE)
+    }
+
+    /// What this store already says about whose it is: the node id it was
+    /// run under, and the fleet prefixes its dockets are numbered under.
+    pub fn fleet_recorded(&self) -> Result<crate::fleet::Recorded> {
+        Ok(crate::fleet::Recorded::of(self.meta_get(FLEET_NODE)?, self.docket_ids()?))
+    }
+
+    /// Keep the node id this store is run under, the first time: it's
+    /// checked at every start after (`fleet::resolve`).
+    pub fn record_fleet_node(&mut self, node: &str) -> Result<()> {
+        match self.meta_get(FLEET_NODE)? {
+            Some(was) if was == node => Ok(()),
+            Some(was) => anyhow::bail!("this store was written as node {was}, not {node}"),
+            None => self.meta_set(FLEET_NODE, node),
+        }
     }
 
     /// Append an envelope to a docket: give it the next seq and chain it.

@@ -241,12 +241,15 @@ fn set(key: &str, raw: &str) -> Result<()> {
     if !(200..300).contains(&st) {
         return Err(status_err(st, &schema));
     }
-    let current = find_schema_entry(&schema, key).map(|e| e["value"].clone()).unwrap_or(Value::Null);
+    let entry = find_schema_entry(&schema, key);
     let parsed = parse_cli_value(raw);
     let segs = key_to_segments(key);
     let mut body = Map::new();
     insert_path(&mut body, &segs, parsed.clone());
-    body.insert("expect".into(), json!({ key: current }));
+    // A group set at once (`fleet '{"node":…,"prefix":…}'`) has no one value to expect.
+    if let Some(e) = entry {
+        body.insert("expect".into(), json!({ key: e["value"].clone() }));
+    }
 
     let (st, resp) = api_call("POST", "/api/settings", Some(&Value::Object(body)))?;
     if !(200..300).contains(&st) {

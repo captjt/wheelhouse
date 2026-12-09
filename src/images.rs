@@ -812,7 +812,7 @@ fn references(core: &Core, base: Option<&Path>, docket: &str, intent_pins: &[Str
         if let Some(c) = a["caption"].as_str() {
             l.push_str(&format!(": {}", line(c, MAX_CAPTION)));
         }
-        l.push_str(&format!(" ({}, #{}{})", kept_by(core, &a["actor"]), a["seq"], if in_intent(a) { ", in the intent" } else { "" }));
+        l.push_str(&format!(" ({}, #{}{})", kept_by(core, docket, &a["actor"]), a["seq"], if in_intent(a) { ", in the intent" } else { "" }));
         let pins: Vec<Pin> = a["pins"]
             .as_array()
             .into_iter()
@@ -843,12 +843,14 @@ fn references(core: &Core, base: Option<&Path>, docket: &str, intent_pins: &[Str
 }
 
 /// Who kept an image, from its entry's signer (never its data, which a
-/// teammate's hub writes): "you" only for this hub's own person.
-pub fn kept_by(core: &Core, actor: &Value) -> String {
+/// teammate's hub writes): "you" only for this hub's own person. On a fleet
+/// docket (`D-12`, `S-3`) what follows `@` is a Mac, never a teammate.
+pub fn kept_by(core: &Core, docket: &str, actor: &Value) -> String {
     let id = actor["id"].as_str().unwrap_or("");
     let me = core.team.as_ref().map(|t| t.config.handle.clone());
-    let member = id.rsplit_once('@').map(|(_, m)| m.to_string());
-    let mine = |m: &str| m == core.owner || me.as_deref() == Some(m) || m == "local";
+    let fleet = crate::fleet::is_fleet(docket);
+    let member = id.rsplit_once('@').map(|(_, m)| m.to_string()).filter(|_| !fleet);
+    let mine = |m: &str| m == core.owner || me.as_deref() == Some(m) || m == crate::fleet::LOCAL;
     match actor["type"].as_str() {
         Some("person") if mine(id) => "you".into(),
         Some("person") => format!("{}, a teammate", line(id, 40)),
@@ -1148,11 +1150,17 @@ mod tests {
     fn an_image_is_credited_to_who_signed_it() {
         let core = test_core();
         let me = core.owner.clone();
-        assert_eq!(kept_by(&core, &json!({ "type": "person", "id": me })), "you");
-        assert_eq!(kept_by(&core, &json!({ "type": "person", "id": "sam" })), "sam, a teammate");
-        assert_eq!(kept_by(&core, &json!({ "type": "agent", "id": "claude-code@sam" })), "sam's agent, a teammate's");
-        assert_eq!(kept_by(&core, &json!({ "type": "agent", "id": "claude-code" })), "an agent");
-        assert_eq!(kept_by(&core, &json!({ "type": "hub", "id": "hub" })), "Wheelhouse");
+        assert_eq!(kept_by(&core, "ACME-1", &json!({ "type": "person", "id": me })), "you");
+        assert_eq!(kept_by(&core, "ACME-1", &json!({ "type": "person", "id": "sam" })), "sam, a teammate");
+        assert_eq!(kept_by(&core, "ACME-1", &json!({ "type": "agent", "id": "claude-code@sam" })), "sam's agent, a teammate's");
+        assert_eq!(kept_by(&core, "ACME-1", &json!({ "type": "agent", "id": "claude-code" })), "an agent");
+        assert_eq!(kept_by(&core, "ACME-1", &json!({ "type": "hub", "id": "hub" })), "Wheelhouse");
+        // On a fleet docket, a node is never a teammate, even one named like one.
+        for d in ["D-1", "S-3"] {
+            for id in ["claude-code@local", "claude-code@studio", "claude-code@sam"] {
+                assert_eq!(kept_by(&core, d, &json!({ "type": "agent", "id": id })), "an agent", "{d} {id}");
+            }
+        }
     }
 
     #[test]

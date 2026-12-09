@@ -1,5 +1,7 @@
 // The hub's API, as the app sees it. See src/server.rs.
 
+import { docketNumber, isFleetDocket, type Fleet } from "./fleet.ts";
+
 /** A terminal multiplexer Wheelhouse's agents run in. See docs/runtimes.md. */
 export type RuntimeName = "rex" | "herdr";
 
@@ -102,7 +104,7 @@ export function groupAgents(agents: HubAgent[], by: "session" | "docket"): [stri
     const k = keyOf(a);
     m.set(k, [...(m.get(k) ?? []), a]);
   }
-  const n = (k: string) => Number(k.replace(/^D-/, "")) || 0;
+  const n = docketNumber;
   // A group's first agent is its most pressing; working and the rest weigh the same.
   const urgent = (l: HubAgent[]) => Math.min(agentStateRank(l[0]?.state), 2);
   return [...m.entries()].sort((a, b) =>
@@ -529,6 +531,8 @@ export type HubState = {
   runtimes?: RuntimeLink[];
   /** The workspace this hub is a member of (docs/teams.md); `workspace` is null when it's in none. */
   team?: TeamStatus;
+  /** Who this hub is in the fleet: its node id and docket prefix (docs/fleet.md). Older hubs leave it out. */
+  fleet?: Fleet;
   dockets: Docket[];
   asks: Ask[];
   agents: HubAgent[];
@@ -716,7 +720,8 @@ export const appOfName = (name?: string | null): string => startApps.find((a) =>
  * belongs to (`sam`, `hub@sam`, `codex@sam`); null when it's yours, or the
  * docket isn't shared. `me` is your handle in the workspace. */
 export function mateOf(actor: { type: string; id: unknown }, docket: string, me?: string | null): string | null {
-  if (docket.startsWith("D-")) return null;
+  // On a fleet docket (`D-12`, `S-3`) what follows `@` is a Mac, never a teammate.
+  if (isFleetDocket(docket)) return null;
   const id = String(actor.id);
   const member = id.includes("@") ? id.split("@").pop() : actor.type === "person" ? id : undefined;
   return member && member !== "local" && member !== me ? member : null;

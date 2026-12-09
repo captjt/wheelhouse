@@ -130,7 +130,8 @@ fn fold<'a>(entries: impl Iterator<Item = (Option<&'a str>, &'a Entry)>) -> Vec<
     let mut key_of_entry: BTreeMap<String, String> = BTreeMap::new();
     for (id, e) in entries {
         let d = &e.data;
-        let shared = !e.docket.starts_with("D-");
+        // A Teams shared docket's (any fleet docket's, `D-12` or `S-3`, isn't).
+        let shared = !crate::fleet::is_fleet(&e.docket);
         match e.kind.as_str() {
             "question" => {
                 if gate(d) {

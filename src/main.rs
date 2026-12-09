@@ -21,6 +21,7 @@ mod decisions;
 mod diffs;
 mod doctor;
 mod evidence;
+mod fleet;
 
 mod calls;
 mod comments;
@@ -996,12 +997,48 @@ fn open(docket: Option<String>) -> Result<()> {
     Ok(())
 }
 
-/// A docket as you typed it (`12`, `d-12`, `D-12`), as the hub names it.
-/// It goes into a URL's path, so anything else is encoded: a name with `/`
-/// or `..` in it is one segment the hub doesn't know, never another route.
+/// A docket as you typed it (`12`, `d-12`, `D-12`, `s-3`, `acme-4`), as the
+/// hub names it. A bare number is the hub's own (`D-12`, or `S-12` on a hub
+/// with prefix S: asked of the hub, once). It goes into a URL's path, so
+/// anything else is encoded: a name with `/` or `..` in it is one segment
+/// the hub doesn't know, never another route.
 fn normalize(d: &str) -> String {
-    let n = d.trim().trim_start_matches(['D', 'd']).trim_start_matches('-');
-    if n.chars().all(|c| c.is_ascii_digit()) && !n.is_empty() { format!("D-{n}") } else { enc(d.trim()) }
+    normalize_as(d, own_prefix)
+}
+
+fn normalize_as(d: &str, prefix: impl FnOnce() -> String) -> String {
+    let t = d.trim();
+    let number = |n: &str| (!n.is_empty() && n.len() <= 9 && n.bytes().all(|b| b.is_ascii_digit())).then(|| n.parse::<u64>().ok()).flatten().filter(|n| *n >= 1);
+    if let Some(n) = number(t) {
+        return format!("{}-{n}", prefix());
+    }
+    // A prefix and a number, in any case: `d-12`, `D12`, `acme-4`.
+    let (p, n) = match t.split_once('-') {
+        Some((p, n)) => (p, n),
+        None => t.split_at(t.find(|c: char| c.is_ascii_digit()).unwrap_or(t.len())),
+    };
+    if let Some(n) = number(n) {
+        let id = format!("{}-{n}", p.to_ascii_uppercase());
+        if fleet::DocketId::parse(&id).is_some() && (t.contains('-') || p.bytes().all(|b| b.is_ascii_alphabetic())) {
+            return id;
+        }
+    }
+    enc(t)
+}
+
+/// The prefix the hub numbers its own dockets under (`D`, `S`). A hub too
+/// old to say has none but `D`.
+fn own_prefix() -> String {
+    static PREFIX: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PREFIX
+        .get_or_init(|| {
+            client::json("GET", "/api/fleet", None)
+                .ok()
+                .and_then(|v| v["prefix"].as_str().map(str::to_string))
+                .filter(|p| fleet::prefix_ok(p))
+                .unwrap_or_else(|| fleet::DEFAULT_PREFIX.to_string())
+        })
+        .clone()
 }
 
 /// Percent-encode a value for a URL's path segment or query: everything
@@ -1075,9 +1112,32 @@ fn serve() -> Result<()> {
                 let _ = std::fs::set_permissions(dir.join(f), std::fs::Permissions::from_mode(0o600));
             }
         }
+        // Who this hub is (docs/fleet.md): refused here, before anything is
+        // written, when the settings and the store disagree.
+        let identity = {
+            let recorded = store.fleet_recorded()?;
+            let s = match settings::load_checked() {
+                Ok(set) => fleet::Settings::from_json(&set)?,
+                // A hand edit half done: a hub that never had a node id
+                // starts as it always has; one that has can't tell which.
+                Err(e) if recorded.node.is_none() => {
+                    say!("settings.json doesn't read ({e}): starting with no node id, as before the fleet");
+                    fleet::Settings::default()
+                }
+                Err(e) => anyhow::bail!("settings.json doesn't read ({e}), and this hub runs as node {}: fix it and start again", recorded.node.as_deref().unwrap_or_default()),
+            };
+            fleet::resolve(&s, &recorded).context("this hub can't start under its fleet settings")?
+        };
         let keys = record::Keyring::open(&paths::keys())?;
         let owner = std::env::var("USER").unwrap_or_else(|_| "you".into());
-        let mut core = hub::Core::new(store, keys, &owner)?;
+        let mut core = hub::Core::new_as(store, keys, &owner, identity)?;
+        say!(
+            "fleet: {}",
+            match core.fleet.node() {
+                Some(n) => format!("node {n}, dockets {}-", core.fleet.prefix()),
+                None => format!("no node id (@local, dockets {}-)", core.fleet.prefix()),
+            }
+        );
         agents::load(&mut core)?;
         let tracked = core.agents.by_block.len();
         let shared = hub::Shared::new(core);
@@ -1852,9 +1912,25 @@ mod cli_tests {
 
     #[test]
     fn a_docket_or_a_pane_never_leaves_its_place_in_a_url() {
-        assert_eq!(normalize("12"), "D-12");
-        assert_eq!(normalize(" d-7 "), "D-7");
-        assert_eq!(normalize("D-41"), "D-41");
+        let d = || "D".to_string();
+        assert_eq!(normalize_as("12", d), "D-12");
+        assert_eq!(normalize_as(" d-7 ", d), "D-7");
+        assert_eq!(normalize_as("D-41", d), "D-41");
+        assert_eq!(normalize_as("d41", d), "D-41");
+        // On the Studio's hub, a bare number is its own.
+        let s = || "S".to_string();
+        assert_eq!(normalize_as("12", s), "S-12");
+        assert_eq!(normalize_as("D-12", s), "D-12");
+        assert_eq!(normalize_as("s-3", s), "S-3");
+        // A Teams docket, as typed in any case.
+        assert_eq!(normalize_as("acme-4", d), "ACME-4");
+        assert_eq!(normalize_as("ACME-0", d), "ACME-0");
+        // Never a number that isn't one: kept as typed, encoded.
+        for (typed, kept) in
+            [("0", "0"), ("012", "D-12"), ("D-0", "D-0"), ("dd7", "DD-7"), ("D-1-2", "D-1-2"), ("D-1234567890", "D-1234567890"), ("a2b3", "a2b3"), ("-12", "-12"), ("", "")]
+        {
+            assert_eq!(normalize_as(typed, d), kept, "{typed:?}");
+        }
         // Not a docket id: one encoded segment, never another route.
         assert_eq!(normalize("../hub/stop"), "..%2Fhub%2Fstop");
         assert_eq!(normalize("D-1?x=1#y"), "D-1%3Fx%3D1%23y");

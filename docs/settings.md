@@ -362,6 +362,8 @@ its trust boundary (docs/security.md).
 
 | Key | Type | Default | Env | Notes |
 | --- | --- | --- | --- | --- |
+| `fleet.node` | text | none | none | This Mac's name in the fleet, in every entry it signs (hub@studio, claude-code@studio): 2 to 12 lowercase letters and digits, as mbp or studio, never the hostname. On a new Mac's hub, set it with Docket prefix, both at once: wh settings set fleet '{"node":"studio","prefix":"S"}'. It's for life: once the hub has run under it, it can't change. Unset, the hub writes @local, as before the fleet (docs/fleet.md). (restart required) |
+| `fleet.prefix` | text | none | none | The capital letter this Mac numbers its dockets under: D on the MacBook Pro (D-12), S on the Studio (S-3). Unset means D; a new Mac's hub names it, with Node id. It's for life: a hub whose dockets are numbered under one letter won't start under another (docs/fleet.md). (restart required) |
 | `hub.http` | text | `"127.0.0.1:7500"` | `WH_HTTP` | Loopback listen address for the web app and API. (read-only) (restart required) |
 | `hub.tailnet` | text | `"127.0.0.1:7501"` | `WH_TAILNET` | Loopback listener behind tailscale serve (or "off"). (read-only) (restart required) |
 | `hub.socket` | file path | `"~/.local/state/wheelhouse/hub.sock"` | `WH_SOCKET` | Local socket used by the wh CLI. (read-only) (restart required) |

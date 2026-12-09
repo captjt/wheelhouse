@@ -215,12 +215,14 @@ private struct Converter {
         return out
     }
 
-    /// Text with each `D-12` as a link to its docket.
+    /// Text with each of this hub's own dockets (`D-12`, the Studio's
+    /// `S-3`) as a link to it.
     func refs(_ s: String, _ st: Style, _ sz: CGFloat) -> AttributedString {
-        guard s.contains("D-") else { return plain(s, st, sz) }
+        let p = Fleet.prefix
+        guard Fleet.isPrefix(p), s.contains("\(p)-") else { return plain(s, st, sz) }
         var out = AttributedString()
         var rest = Substring(s)
-        while let r = rest.range(of: #"(?<![\w/-])D-\d+\b"#, options: .regularExpression) {
+        while let r = rest.range(of: #"(?<![\w/-])"# + p + #"-[1-9]\d{0,8}\b"#, options: .regularExpression) {
             out += plain(String(rest[..<r.lowerBound]), st, sz)
             var linked = st
             linked.link = URL(string: "\(Flavor.scheme)://docket/\(rest[r])")

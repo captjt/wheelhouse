@@ -1,6 +1,7 @@
 import DOMPurify from "dompurify";
 import { Marked, type Token, type TokenizerAndRendererExtension } from "marked";
 import markedFootnote from "marked-footnote";
+import { isOwnDocket, ownPrefix } from "./fleet.ts";
 
 /**
  * Markdown as GitHub renders a PR or issue: GFM (tables, task lists,
@@ -11,16 +12,26 @@ import markedFootnote from "marked-footnote";
  * (`+++ Title` … `+++`) open and close.
  */
 
+/** This hub's own docket ids, as text: `D-12`, or `S-3` on the Studio's hub. */
+export function docketRefStart(src: string, prefix: string = ownPrefix()): number | undefined {
+  const m = new RegExp(`(^|[^\\w/-])${prefix}-[1-9]\\d{0,8}\\b`).exec(src);
+  return m ? m.index + m[1].length : undefined;
+}
+
+export function docketRefAt(src: string, prefix: string = ownPrefix()): string | null {
+  const m = new RegExp(`^${prefix}-[1-9]\\d{0,8}\\b`).exec(src);
+  return m && isOwnDocket(m[0], prefix) ? m[0] : null;
+}
+
 const docketRef: TokenizerAndRendererExtension = {
   name: "docket",
   level: "inline",
   start(src) {
-    const m = /(^|[^\w/-])D-\d+\b/.exec(src);
-    return m ? m.index + m[1].length : undefined;
+    return docketRefStart(src);
   },
   tokenizer(src) {
-    const m = /^D-(\d+)\b/.exec(src);
-    if (m) return { type: "docket", raw: m[0], id: m[0] };
+    const id = docketRefAt(src);
+    if (id) return { type: "docket", raw: id, id };
     return undefined;
   },
   renderer(t) {
@@ -150,7 +161,8 @@ function finish(root: DocumentFragment): DocumentFragment {
     wrap.appendChild(t);
   });
   root.querySelectorAll<HTMLAnchorElement>("a[href]").forEach((a) => {
-    if (/^#\/d\/D-\d+$/.test(a.getAttribute("href") || "")) a.classList.add("docket-ref");
+    const href = a.getAttribute("href") || "";
+    if (href.startsWith("#/d/") && isOwnDocket(href.slice(4))) a.classList.add("docket-ref");
   });
   root.querySelectorAll("blockquote").forEach((q) => {
     const p = q.firstElementChild;

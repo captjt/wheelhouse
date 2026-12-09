@@ -1,6 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { getText, paneRuntime, post, runtimeOf, runtimeTitle, type ApiError, type Docket, type HubState, type Live } from "./api";
 import { addEvent, affects, emptyChange, foldPage, isEmpty, lastSeq, merge, share, type Change, type Deps, type Paged } from "./follow";
+import { setFleet } from "./fleet";
 import { useToast } from "./ui";
 
 // One stream of the hub's events for the whole app. Each burst of events
@@ -272,6 +273,8 @@ const HubCtx = createContext<Hub | null>(null);
 
 export function HubProvider({ children }: { children: ReactNode }) {
   const { data, error, reload } = useData<HubState>("/api/state");
+  // Before anything renders a docket id from this state: which are this hub's own.
+  setFleet(data?.fleet);
   const toast = useToast();
   const [dialog, setDialog] = useState<HubDialog>(null);
   const byId = useMemo(() => new Map((data?.dockets ?? []).map((d) => [d.id, d])), [data]);

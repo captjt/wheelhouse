@@ -266,7 +266,7 @@ struct Docket: Hashable, Identifiable {
     var isCall: Bool { proto == "call" }
     /// A call's transcript can be kept on it: one of your own, not shared
     /// with the team, open, not itself a call (web/src/Palette.tsx `callable`).
-    var callable: Bool { id.hasPrefix("D-") && sharedAs == nil && isOpen && !isCall }
+    var callable: Bool { Fleet.isOwn(id) && sharedAs == nil && isOpen && !isCall }
     /// On hold: Build and Review take no steps on it. The reason, or nil.
     var hold: String? { j["hold"].text }
     /// A local docket that was shared: the shared docket it went on as.
@@ -735,7 +735,8 @@ struct Entry: Hashable, Identifiable {
     /// On a shared docket (docs/teams.md), the teammate who wrote it (`sam`,
     /// `hub@sam`, `codex@sam`); nil when it's yours, or the docket isn't shared.
     func mate(on docket: String) -> String? {
-        if docket.hasPrefix("D-") { return nil }
+        // On a fleet docket (`D-12`, `S-3`) what follows `@` is a Mac, never a teammate.
+        if Fleet.isFleet(docket) { return nil }
         let member: String? = actorId.contains("@") ? actorId.split(separator: "@").last.map(String.init) : actorType == "person" ? actorId : nil
         guard let member, member != "local", member != Docket.me else { return nil }
         return member

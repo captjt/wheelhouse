@@ -33,6 +33,7 @@ suites=(
   "settings|7638|0|scripts/settings-e2e.sh"
   "shared|7654|0|scripts/shared-e2e.sh"
   "hosts|7644|0|scripts/hosts-e2e.sh"
+  "fleet|7740|0 1 2|scripts/fleet-e2e.sh"
 )
 
 usage() { sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; }

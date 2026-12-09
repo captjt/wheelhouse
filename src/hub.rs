@@ -22,6 +22,9 @@ pub struct Core {
     pub agents: Tracker,
     pub events: broadcast::Sender<Value>,
     pub owner: String,
+    /// Who this hub is in the fleet: its node id and docket prefix
+    /// (`fleet::resolve`, at start). Fixed while it runs.
+    pub fleet: crate::fleet::Identity,
     /// The Mac's Tailscale user: the only one the tailnet listener answers.
     pub tailnet_owner: Option<String>,
     pub tailnet_host: Option<String>,
@@ -158,7 +161,15 @@ pub enum Who {
 }
 
 impl Core {
+    #[cfg(test)]
     pub fn new(store: Store, keys: Keyring, owner: &str) -> Result<Self> {
+        Self::new_as(store, keys, owner, crate::fleet::Identity::default())
+    }
+
+    /// A hub under a fleet identity `fleet::resolve` gave it from its
+    /// settings and this store. A node id is kept in the store the first
+    /// time, so a later start under another one is refused.
+    pub fn new_as(store: Store, keys: Keyring, owner: &str, fleet: crate::fleet::Identity) -> Result<Self> {
         let (events, _) = broadcast::channel(256);
         let mut core = Core {
             store,
@@ -167,6 +178,7 @@ impl Core {
             agents: Tracker::default(),
             events,
             owner: owner.to_string(),
+            fleet,
             tailnet_owner: None,
             tailnet_host: None,
             started: std::time::Instant::now(),
@@ -198,7 +210,24 @@ impl Core {
         core.refold()?;
         crate::memory::rebuild_if_stale(&mut core.store);
         crate::team::member::load(&mut core)?;
+        // Its workspace's handles are known once it's loaded: a node id that's
+        // one is refused before the store keeps it.
+        if let Some(node) = core.fleet.node().map(str::to_string) {
+            let recorded = core.fleet_recorded()?;
+            anyhow::ensure!(
+                !recorded.handles.contains(&node),
+                "fleet.node is {node}, a member's handle in this hub's Teams workspace: a node id can't be one, or its agents would read as that teammate's"
+            );
+            core.store.record_fleet_node(&node)?;
+        }
         Ok(core)
+    }
+
+    /// What this hub's store says about whose it is, with its Teams
+    /// roster's handles (`fleet::resolve`).
+    pub fn fleet_recorded(&self) -> Result<crate::fleet::Recorded> {
+        let handles = self.team.iter().flat_map(|t| t.roster.members.keys().cloned()).collect::<Vec<_>>();
+        Ok(self.store.fleet_recorded()?.with_handles(handles))
     }
 
     /// Fold every docket again when the fold has changed since its states
@@ -241,10 +270,14 @@ impl Core {
 
     fn actor(&self, who: &Who) -> (Actor, String) {
         match who {
-            Who::Hub => (Actor::new("hub", "hub@local"), "hub".into()),
+            Who::Hub => (Actor::new("hub", &self.fleet.hub_actor()), "hub".into()),
             Who::Owner => (Actor::new("person", &self.owner), "owner".into()),
+            // The key keeps its file's name (`agent-claude-code@local`) on
+            // every node: a key's name is this Mac's label for it, never
+            // checked against the actor, so no key is renamed or replaced
+            // when the hub takes a node id (docs/fleet.md).
             Who::Agent { app, block, session } => {
-                (Actor::new("agent", &format!("{app}@local")).with("block", block.as_str()).with("session", session.clone()), format!("agent-{app}@local"))
+                (Actor::new("agent", &self.fleet.agent_actor(app)).with("block", block.as_str()).with("session", session.clone()), format!("agent-{app}@local"))
             }
         }
     }
@@ -267,8 +300,8 @@ impl Core {
     #[allow(clippy::too_many_arguments)]
     fn append_entry(&mut self, docket: &str, kind: &str, who: &Who, body: Option<String>, data: Value, blobs: Vec<String>, replaces: Option<String>) -> Result<Stored> {
         // A shared docket's entries are ordered by its workspace: signed
-        // here, sent from the outbox. Nothing else but this hub's own `D-`
-        // dockets is ever written here.
+        // here, sent from the outbox. Nothing else but this hub's own
+        // dockets (its prefix's: `D-`, `S-`) is ever written here.
         // A local docket that was shared: what's written on it now goes on
         // the shared one.
         let docket = match self.team.as_ref().and_then(|t| t.aliases.get(docket)) {
@@ -279,7 +312,7 @@ impl Core {
             anyhow::ensure!(replaces.is_none(), "a shared docket's entries don't replace others yet");
             return crate::team::member::append(self, docket, kind, who, body, data, blobs);
         }
-        anyhow::ensure!(docket.starts_with("D-"), "{docket} isn't one of this hub's dockets");
+        anyhow::ensure!(self.fleet.owns(docket), "{docket} isn't one of this hub's dockets");
         let (actor, key_name) = self.actor(who);
         let at = crate::time::now_ms();
         let mut e = Entry::new(docket, kind, &at, actor);
@@ -306,7 +339,7 @@ impl Core {
 
     /// Open a new docket with its first entry.
     pub fn open(&mut self, who: &Who, title: &str, data: Value) -> Result<String> {
-        let (id, _) = self.store.next_docket()?;
+        let (id, _) = self.store.next_docket(&self.fleet)?;
         self.append(&id, "open", who, Some(title.to_string()), data)?;
         Ok(id)
     }
@@ -533,6 +566,204 @@ mod tests {
         let named: Vec<String> = core.store.keys().unwrap().into_iter().map(|(_, n)| n).collect();
         assert!(named.contains(&"agent-claude-code@local".to_string()), "{named:?}");
         assert!(core.verify(&id).unwrap().ok);
+    }
+}
+
+#[cfg(test)]
+mod fleet_tests {
+    use super::*;
+    use crate::fleet::Identity;
+
+    fn scratch() -> TestDir {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("wh-test-fleet-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        TestDir(dir)
+    }
+
+    /// A hub on files in `dir`, as `wh serve` opens one: the identity
+    /// `fleet::resolve` gives these settings and this store, or why not.
+    fn hub(dir: &std::path::Path, node: Option<&str>, prefix: Option<&str>) -> Result<Core> {
+        let store = Store::open(&dir.join("wheelhouse.db"))?;
+        let s = crate::fleet::Settings { node: node.map(Into::into), prefix: prefix.map(Into::into), peers: false };
+        let id = crate::fleet::resolve(&s, &store.fleet_recorded()?)?;
+        let mut core = Core::new_as(store, Keyring::open(&dir.join("keys"))?, "you", id)?;
+        core.images_dir = dir.join("images");
+        Ok(core)
+    }
+
+    fn actors(core: &Core, id: &str) -> Vec<String> {
+        core.store.entries(id).unwrap().iter().map(|s| s.entry().unwrap().actor.id).collect()
+    }
+
+    fn agent(block: &str) -> Who {
+        Who::Agent { app: "claude-code".into(), block: block.into(), session: Some("s1".into()) }
+    }
+
+    #[test]
+    fn a_studio_hub_numbers_under_s_and_names_its_node() {
+        let dir = scratch();
+        let mut core = hub(&dir, Some("studio"), Some("S")).unwrap();
+        let a = core.open(&Who::Hub, "One", json!({ "protocol": "agent", "agent": { "app": "claude-code", "host": "local", "block": "b1" } })).unwrap();
+        let b = core.open(&Who::Owner, "Two", json!({})).unwrap();
+        assert_eq!((a.as_str(), b.as_str()), ("S-1", "S-2"));
+        core.append(&a, "note", &agent("b1"), Some("on it".into()), Value::Null).unwrap();
+        assert_eq!(actors(&core, &a), ["hub@studio", "claude-code@studio"]);
+        // The agent's key keeps the one name every node gives it.
+        let named: Vec<String> = core.store.keys().unwrap().into_iter().map(|(_, n)| n).collect();
+        assert!(named.contains(&"agent-claude-code@local".to_string()), "{named:?}");
+        assert!(dir.join("keys/agent-claude-code@local.seed").exists());
+        // Its own agent, not a teammate's: the node isn't a member.
+        let st = core.store.state(&a).unwrap().unwrap();
+        assert_eq!(st.own_agents_on(None).count(), 1, "{:?}", st.agents);
+        assert!(st.agents.iter().all(|x| x.member.is_none()));
+        assert!(core.verify(&a).unwrap().ok);
+        // Nothing but its own is written here: not the MacBook Pro's, not a
+        // team's, not an id in another spelling.
+        for other in ["D-1", "D-3", "ACME-1", "ACME-0", "s-1", "S-01", "S-0", "S1", "F-0"] {
+            let e = core.append(other, "note", &Who::Owner, Some("x".into()), Value::Null).unwrap_err().to_string();
+            assert!(e.contains("isn't one of this hub's dockets"), "{other}: {e}");
+        }
+        assert_eq!(core.store.docket_ids().unwrap().len(), 2);
+        // Started again, the same.
+        drop(core);
+        let mut core = hub(&dir, Some("studio"), Some("S")).unwrap();
+        assert_eq!(core.open(&Who::Owner, "Three", json!({})).unwrap(), "S-3");
+    }
+
+    #[test]
+    fn the_mbp_takes_its_node_id_with_the_same_keys_and_record() {
+        let dir = scratch();
+        // Before the fleet: @local, D-.
+        let mut core = hub(&dir, None, None).unwrap();
+        let a = core.open(&Who::Hub, "Before", json!({ "protocol": "agent", "agent": { "app": "claude-code", "host": "local", "block": "b1" } })).unwrap();
+        core.append(&a, "note", &agent("b1"), Some("before".into()), Value::Null).unwrap();
+        let b = core.open(&Who::Owner, "Also before", json!({})).unwrap();
+        assert_eq!((a.as_str(), b.as_str()), ("D-1", "D-2"));
+        let before: Vec<(String, String)> = core.store.entries(&a).unwrap().iter().map(|s| (s.id.clone(), s.envelope.clone())).collect();
+        let keys_before = core.store.keys().unwrap();
+        let head_before = core.store.state(&a).unwrap().unwrap().head;
+        drop(core);
+
+        // fleet.node mbp, fleet.prefix D: numbering goes on, @mbp from now.
+        let mut core = hub(&dir, Some("mbp"), Some("D")).unwrap();
+        let after: Vec<(String, String)> = core.store.entries(&a).unwrap().iter().map(|s| (s.id.clone(), s.envelope.clone())).collect();
+        assert_eq!(after, before, "not a byte changed");
+        assert_eq!(core.store.state(&a).unwrap().unwrap().head, head_before);
+        core.append(&a, "note", &agent("b1"), Some("after".into()), Value::Null).unwrap();
+        assert_eq!(actors(&core, &a), ["hub@local", "claude-code@local", "claude-code@mbp"]);
+        assert_eq!(core.open(&Who::Owner, "After", json!({})).unwrap(), "D-3");
+        // The same keys sign: none made, none renamed.
+        let keys_after = core.store.keys().unwrap();
+        assert_eq!(keys_after, keys_before);
+        let seeds: std::collections::BTreeSet<String> = std::fs::read_dir(dir.join("keys")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(seeds, ["agent-claude-code@local.seed", "hub.seed", "owner.seed"].map(String::from).into());
+        // One agent all along, this hub's own, before and after.
+        let st = core.store.state(&a).unwrap().unwrap();
+        assert_eq!((st.agents.len(), st.own_agents_on(None).count()), (1, 1), "{:?}", st.agents);
+        for d in [&a, &b] {
+            let r = core.verify(d).unwrap();
+            assert!(r.ok, "{d}: {:?}", r.problems);
+        }
+        drop(core);
+
+        // A node id is for life: not back to @local, not another name.
+        let e = hub(&dir, None, None).err().unwrap().to_string();
+        assert!(e.contains("this store was written as node mbp"), "{e}");
+        assert!(hub(&dir, Some("studio"), Some("D")).is_err());
+        // Nor another prefix.
+        let e = hub(&dir, Some("mbp"), Some("M")).err().unwrap().to_string();
+        assert!(e.contains("fleet.prefix is M, but this store's dockets are numbered under D- (3 dockets)"), "{e}");
+    }
+
+    /// A docket that spans the switch: opened and claimed under `@local`,
+    /// then `fleet.node` set, then more from the same pane under `@mbp`.
+    #[test]
+    fn a_docket_that_spans_the_switch_is_one_agent_and_its_memories_keep_their_tier() {
+        let dir = scratch();
+        let mut core = hub(&dir, None, None).unwrap();
+        let d = core.open(&Who::Hub, "Spans the switch", json!({ "protocol": "agent", "agent": { "app": "claude-code", "host": "local", "block": "b1" } })).unwrap();
+        core.append(&d, "claim", &Who::Hub, None, json!({ "agent": { "app": "claude-code", "host": "local", "block": "b1" }, "session": "s1" })).unwrap();
+        core.append(&d, "turn", &Who::Hub, Some("first turn".into()), json!({ "block": "b1", "state": "done" })).unwrap();
+        core.append(&d, "note", &agent("b1"), Some("before".into()), Value::Null).unwrap();
+        let write = |body: &str| serde_json::from_value::<crate::memory::Write>(json!({ "repo": "o/api", "body": body, "type": "convention" })).unwrap();
+        crate::memory::remember(&mut core, &agent("b1"), write("Releases are tagged on main.")).unwrap();
+        crate::memory::remember(&mut core, &Who::Owner, write("Run just check before a push.")).unwrap();
+        // A PR footer written now: `Docket: D-1 @ <8 hex>`.
+        let footer = core.store.state(&d).unwrap().unwrap().short_head().to_string();
+        let footer_seq = core.store.state(&d).unwrap().unwrap().entries;
+        let tiers = |core: &Core| -> Vec<(String, String, String)> {
+            let conn = core.store.conn();
+            let mut st = conn.prepare("SELECT body, actor, tier FROM memory ORDER BY n").unwrap();
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+        };
+        let tiers_before = tiers(&core);
+        assert_eq!(tiers_before.iter().map(|t| t.2.as_str()).collect::<Vec<_>>(), ["agent", "accepted"]);
+        drop(core);
+
+        let mut core = hub(&dir, Some("mbp"), Some("D")).unwrap();
+        core.append(&d, "turn", &Who::Hub, Some("second turn".into()), json!({ "block": "b1", "state": "done" })).unwrap();
+        core.append(&d, "note", &agent("b1"), Some("after".into()), Value::Null).unwrap();
+        crate::memory::remember(&mut core, &agent("b1"), write("Docs go in docs/.")).unwrap();
+        assert_eq!(actors(&core, &d), ["hub@local", "hub@local", "hub@local", "claude-code@local", "hub@mbp", "claude-code@mbp"]);
+        // One agent, this hub's own, active since the switch.
+        let st = core.store.state(&d).unwrap().unwrap();
+        assert_eq!((st.agents.len(), st.own_agents_on(None).count(), st.turns), (1, 1, 2), "{:?}", st.agents);
+        assert_eq!(st.agents[0].agent.block, "b1");
+        // The same folded again from the entries alone.
+        let again = crate::record::fold::fold(
+            &d,
+            core.store.entries(&d).unwrap().iter().map(|s| (s.seq, s.chain.clone(), s.entry().unwrap())).collect::<Vec<_>>().iter().map(|(n, c, e)| (*n, c.as_str(), e)),
+        );
+        assert_eq!(again.agents, st.agents);
+        // Memories keep their tier and their writer, rebuilt from the record too.
+        let mut want = tiers_before.clone();
+        want.push(("Docs go in docs/.".into(), "claude-code@mbp".into(), "agent".into()));
+        assert_eq!(tiers(&core), want);
+        crate::memory::rebuild(&mut core.store).unwrap();
+        assert_eq!(tiers(&core), want);
+        // The old footer still names the entry it named, and the record verifies.
+        let at = core.store.entries(&d).unwrap().into_iter().find(|s| s.chain.starts_with(&footer)).expect("the footer's entry");
+        assert_eq!(at.seq, footer_seq);
+        let r = core.verify(&d).unwrap();
+        assert!(r.ok, "{:?}", r.problems);
+        for m in crate::memory::docket_for(&mut core, "o/api").into_iter() {
+            assert!(core.verify(&m).unwrap().ok, "{m}");
+        }
+    }
+
+    #[test]
+    fn the_studios_stray_store_wont_start_as_s() {
+        let dir = scratch();
+        let mut core = hub(&dir, None, None).unwrap();
+        core.open(&Who::Owner, "A stray D-1", json!({})).unwrap();
+        drop(core);
+        let e = hub(&dir, Some("studio"), Some("S")).err().unwrap().to_string();
+        assert!(e.contains("fleet.prefix is S, but this store's dockets are numbered under D- (1 docket)"), "{e}");
+        // And nothing was kept of the attempt.
+        assert_eq!(Store::open(&dir.join("wheelhouse.db")).unwrap().fleet_recorded().unwrap().node, None);
+    }
+
+    #[test]
+    fn a_number_already_used_is_never_used_again() {
+        let mut core = test_core();
+        assert_eq!(core.open(&Who::Owner, "One", json!({})).unwrap(), "D-1");
+        // The count falls behind (a store copied back, a hand edit).
+        core.store.meta_set("docket_n", "0").unwrap();
+        assert_eq!(core.open(&Who::Owner, "Two", json!({})).unwrap(), "D-2");
+        assert_eq!(core.store.entries("D-1").unwrap().len(), 1, "D-1 untouched");
+        core.store.meta_set("docket_n", "not a number").unwrap();
+        assert!(core.open(&Who::Owner, "Three", json!({})).is_err());
+        core.store.meta_set("docket_n", "999999999").unwrap();
+        assert!(core.open(&Who::Owner, "Too many", json!({})).unwrap_err().to_string().contains("every docket"));
+    }
+
+    #[test]
+    fn identity_a_test_core_has_is_as_before() {
+        let core = test_core();
+        assert_eq!(core.fleet, Identity::default());
     }
 }
 
