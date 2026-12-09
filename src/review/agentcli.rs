@@ -282,6 +282,24 @@ pub fn env_wrapper(wt: &Path, path: &[String]) -> Vec<String> {
     v
 }
 
+/// Antigravity's `--settings` for a session Wheelhouse starts in
+/// `worktree`: its `permissions`, and the worktree trusted. agy asks
+/// whether to trust each folder it hasn't been told to (an exact path, not
+/// a parent's), and that question would hold a fresh worktree's pane; a
+/// session's settings are never saved, so your own trusted list stays as
+/// it is. The path as given and as the system resolves it, since agy
+/// compares the folder it runs in.
+pub fn agy_settings(worktree: &Path, permissions: Value) -> String {
+    let mut trusted = vec![worktree.display().to_string()];
+    if let Ok(real) = std::fs::canonicalize(worktree) {
+        let real = real.display().to_string();
+        if !trusted.contains(&real) {
+            trusted.push(real);
+        }
+    }
+    json!({ "trustedWorkspaces": trusted, "permissions": permissions }).to_string()
+}
+
 /// What starts an agent, and the session it will have (Claude Code's is
 /// chosen up front; Codex's is found after it starts).
 pub struct Launch {
@@ -338,7 +356,7 @@ pub fn reviewer(cfg: &Config, l: &ReviewerLaunch) -> Launch {
         for d in l.dirs.iter().chain(l.caches) {
             argv.extend(["--add-dir".to_string(), d.display().to_string()]);
         }
-        argv.extend(["--settings".to_string(), json!({ "permissions": { "deny": ["mcp(*)"] } }).to_string()]);
+        argv.extend(["--settings".to_string(), agy_settings(l.worktree, json!({ "deny": ["mcp(*)"] }))]);
         Launch { argv, session: l.resume.map(str::to_string) }
     } else {
         if let Some(t) = l.resume {
@@ -405,7 +423,7 @@ pub fn checker(cfg: &Config, worktree: &Path, others: &[PathBuf], effort: Option
         } else {
             deny.push("command(wh review post)");
         }
-        argv.extend(["--settings".to_string(), json!({ "permissions": { "allow": allow, "deny": deny } }).to_string()]);
+        argv.extend(["--settings".to_string(), agy_settings(worktree, json!({ "allow": allow, "deny": deny }))]);
         Launch { argv, session: None }
     } else {
         argv.extend(args);
@@ -1356,7 +1374,14 @@ mod tests {
         );
         let a = l.argv.join(" ");
         assert!(a.contains("/bin/agy --conversation conv-123 --mode auto --model gemini-4-neon --effort high --add-dir /r/.git/worktrees --add-dir /c/npm"), "{a}");
+        // Its worktree is trusted for the session, or agy's trust question
+        // would hold the pane; MCP is still denied.
+        let s = settings_of(&l.argv);
+        assert_eq!(s["trustedWorkspaces"], json!(["/w/pr-7"]), "{s}");
+        assert_eq!(s["permissions"]["deny"], json!(["mcp(*)"]), "{s}");
         let c = checker(&cfg, &wt, &[], Some("high"), false, "t");
+        let s = settings_of(&c.argv);
+        assert_eq!(s["trustedWorkspaces"], json!(["/w/pr-7"]), "{s}");
         let a = c.argv.join(" ");
         assert!(a.contains("--mode auto --model gemini-4-neon --effort high --settings"), "{a}");
         assert!(a.contains("command(wh review preview)") && a.contains("command(wh review dismiss)") && a.contains("command(wh review post)"), "{a}");
@@ -1364,6 +1389,31 @@ mod tests {
         assert!(!a.split("command(").skip(1).any(|c| c.split(')').next().unwrap_or("").contains('*')), "{a}");
         assert!(a.contains("\"mcp(*)\""), "{a}");
     }
+    /// The JSON after `--settings`, parsed.
+    fn settings_of(argv: &[String]) -> Value {
+        let i = argv.iter().position(|a| a == "--settings").expect("--settings");
+        serde_json::from_str(&argv[i + 1]).expect("settings JSON")
+    }
+
+    #[test]
+    fn agy_trusts_the_worktree_as_given_and_as_resolved() {
+        let root = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-agy-trust-{}", std::process::id())));
+        let real = root.0.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = root.0.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let resolved = std::fs::canonicalize(&real).unwrap().display().to_string();
+        let s: Value = serde_json::from_str(&agy_settings(&link, json!({ "deny": ["mcp(*)"] }))).unwrap();
+        assert_eq!(s["trustedWorkspaces"], json!([link.display().to_string(), resolved]));
+        assert_eq!(s["permissions"], json!({ "deny": ["mcp(*)"] }));
+        // Once only when the path is already the resolved one.
+        let s: Value = serde_json::from_str(&agy_settings(Path::new(&resolved), json!({}))).unwrap();
+        assert_eq!(s["trustedWorkspaces"], json!([resolved]));
+        // A folder not made yet is trusted as given.
+        let s: Value = serde_json::from_str(&agy_settings(&root.0.join("gone"), json!({}))).unwrap();
+        assert_eq!(s["trustedWorkspaces"], json!([root.0.join("gone").display().to_string()]));
+    }
+
     #[test]
     fn codex_gets_each_mcp_server_switched_off_by_name() {
         let a = off_args(&["linear".into(), "k8s-prod".into(), "odd\"name".into(), "a.b".into()]);

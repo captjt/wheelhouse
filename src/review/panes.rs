@@ -82,15 +82,46 @@ pub async fn open_in(shared: &Shared, name: &str, label: &str, cwd: &str, argv: 
     Ok(c)
 }
 
-/// Wait until the agent in `block` settles (idle, done, blocked or error).
+/// How long `blocked` must hold before a starting agent counts as waiting
+/// on a prompt. Antigravity reads as blocked ("Sign in required") for a
+/// moment at every start, before its prompt draws; a real question (trust
+/// this folder?) stays.
+pub const BLOCKED_HOLD: Duration = Duration::from_secs(5);
+
+/// Whether a starting agent has settled, from the states read so far.
+/// `blocked` counts only once it has held for `BLOCKED_HOLD`.
+#[derive(Default)]
+struct Settle {
+    blocked_since: Option<Instant>,
+}
+
+impl Settle {
+    fn observe(&mut self, s: &str, now: Instant) -> Option<String> {
+        match s {
+            "idle" | "done" | "error" => Some(s.to_string()),
+            "blocked" => {
+                let since = *self.blocked_since.get_or_insert(now);
+                (now.duration_since(since) >= BLOCKED_HOLD).then(|| s.to_string())
+            }
+            _ => {
+                self.blocked_since = None;
+                None
+            }
+        }
+    }
+}
+
+/// Wait until the agent in `block` settles (idle, done, error, or blocked
+/// for `BLOCKED_HOLD`).
 pub async fn settled(shared: &Shared, block: &str, timeout: Duration) -> Result<String> {
     let t = Instant::now();
     let mut seen = false;
+    let mut settle = Settle::default();
     loop {
         match state(shared, block) {
             Some((s, _)) => {
                 seen = true;
-                if matches!(s.as_str(), "idle" | "done" | "blocked" | "error") {
+                if let Some(s) = settle.observe(&s, Instant::now()) {
                     return Ok(s);
                 }
             }
@@ -98,6 +129,10 @@ pub async fn settled(shared: &Shared, block: &str, timeout: Duration) -> Result<
             None => {}
         }
         if t.elapsed() > timeout {
+            // Still blocked at the end: a prompt, however briefly it held.
+            if settle.blocked_since.is_some() {
+                return Ok("blocked".into());
+            }
             bail!("it didn't settle within {}s", timeout.as_secs());
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -118,7 +153,15 @@ pub async fn deliver(shared: &Shared, session: &str, block: &str, prompt: &str) 
                 Some(_) => break,
             }
         }
-        match state(shared, block).map(|s| s.0) {
+        // A moment's blocked (Antigravity's start) is waited out; one that
+        // holds is a prompt of its own.
+        let mut settle = Settle::default();
+        let mut now = state(shared, block).map(|s| s.0);
+        while now.as_deref() == Some("blocked") && settle.observe("blocked", Instant::now()).is_none() {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            now = state(shared, block).map(|s| s.0);
+        }
+        match now {
             None => bail!("the pane closed"),
             Some(s) if s == "blocked" => bail!("it's waiting on a prompt of its own"),
             Some(s) if s == "working" => {
@@ -167,6 +210,36 @@ pub async fn tail(session: &str, block: &str) -> String {
 mod tests {
     use super::*;
     use crate::mirror::{Pane, Session};
+
+    #[test]
+    fn a_moments_blocked_is_not_a_prompt() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        // Antigravity at start: blocked ("Sign in required"), then idle.
+        let mut s = Settle::default();
+        assert_eq!(s.observe("blocked", at(0)), None);
+        assert_eq!(s.observe("blocked", at(500)), None);
+        assert_eq!(s.observe("idle", at(1000)).as_deref(), Some("idle"));
+
+        // A trust question stays: blocked once it has held.
+        let mut s = Settle::default();
+        assert_eq!(s.observe("blocked", at(0)), None);
+        assert_eq!(s.observe("blocked", at(4999)), None);
+        assert_eq!(s.observe("blocked", at(5000)).as_deref(), Some("blocked"));
+
+        // Working in between starts the hold over.
+        let mut s = Settle::default();
+        assert_eq!(s.observe("blocked", at(0)), None);
+        assert_eq!(s.observe("working", at(4000)), None);
+        assert_eq!(s.observe("blocked", at(6000)), None);
+        assert_eq!(s.observe("blocked", at(10_999)), None);
+        assert_eq!(s.observe("blocked", at(11_000)).as_deref(), Some("blocked"));
+
+        // Done and error settle at once, as before.
+        assert_eq!(Settle::default().observe("done", at(0)).as_deref(), Some("done"));
+        assert_eq!(Settle::default().observe("error", at(0)).as_deref(), Some("error"));
+        assert_eq!(Settle::default().observe("starting", at(0)), None);
+    }
 
     #[test]
     fn find_in_finds_panes_across_runtimes() {

@@ -189,7 +189,10 @@ harmless; it can't make a hostile agent harmless.
 - **Review PRs from people you trust.** Review picks up the PRs that
   request you, in the repos you list. For repos open to outside
   contributors, keep `post = "ask"`, and read what the checker drafted
-  before you press Post.
+  before you press Post. A reviewer works in the PR's own files, so the
+  agent config a PR carries is in effect there: Antigravity is told to
+  trust each worktree Wheelhouse starts it in (or it would stop to ask),
+  so a PR's `.agents/hooks.json` runs in an agy reviewer, as its tests do.
 - **Keep agents' permissions tight.** Don't run review or build agents
   with `--dangerously-skip-permissions`, or with blanket allow rules for
   `curl`, `security` or `git push`.
