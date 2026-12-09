@@ -1788,6 +1788,19 @@ fn who_wrote(e: &Value) -> &str {
     e["actor"]["id"].as_str().filter(|s| !s.is_empty()).unwrap_or("?")
 }
 
+/// One entry's line in `wh show`: its number, time, kind, mark, who wrote
+/// it (in a column `width` wide) and what it says.
+fn show_line(e: &Value, hm: &str, detail: &str, width: usize) -> String {
+    format!(
+        "  #{:<3} {hm}  {:<8} {:<10} {:<width$} {}",
+        e["seq"],
+        e["kind"].as_str().unwrap_or_default(),
+        e["mark"].as_str().unwrap_or_default(),
+        who_wrote(e),
+        truncate(detail, 70)
+    )
+}
+
 fn truncate(s: &str, n: usize) -> String {
     if s.chars().count() <= n { s.to_string() } else { format!("{}…", s.chars().take(n - 1).collect::<String>()) }
 }
@@ -1813,7 +1826,9 @@ fn show(d: &str) -> Result<()> {
         );
     }
     println!();
-    for e in v["entries"].as_array().into_iter().flatten() {
+    let entries = v["entries"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let width = entries.iter().map(|e| who_wrote(e).chars().count()).max().unwrap_or(0).min(24);
+    for e in entries {
         let at = e["at"].as_str().unwrap_or_default();
         let hm = at.get(11..16).unwrap_or(at);
         let body = e["body"].as_str().or_else(|| e["data"]["summary"].as_str()).unwrap_or_default();
@@ -1838,14 +1853,7 @@ fn show(d: &str) -> Result<()> {
             Some("approval") => format!("{} {}", e["data"]["decision"].as_str().unwrap_or("?"), body),
             _ => body.lines().next().unwrap_or_default().to_string(),
         };
-        println!(
-            "  #{:<3} {hm}  {:<8} {:<10} {:<6} {}",
-            e["seq"],
-            e["kind"].as_str().unwrap_or_default(),
-            e["mark"].as_str().unwrap_or_default(),
-            who_wrote(e),
-            truncate(&detail, 70)
-        );
+        println!("{}", show_line(e, hm, &detail, width));
     }
     let r = &v["verify"];
     println!();
@@ -1932,6 +1940,13 @@ mod cli_tests {
         assert_eq!([who_wrote(&after), who_wrote(&before), who_wrote(&hub), who_wrote(&you)], ["claude-code@mbp", "claude-code@local", "hub@studio", "you"]);
         assert_eq!(who_wrote(&serde_json::json!({ "key": "owner" })), "?");
         assert_eq!(who_wrote(&serde_json::json!({ "actor": { "id": "" } })), "?");
+        // The line wh show prints says the actor, in a column as wide as the
+        // longest, and never the key's name.
+        let e =
+            |seq: u32, actor: &str| serde_json::json!({ "seq": seq, "kind": "note", "mark": "said", "actor": { "type": "agent", "id": actor }, "key": "agent-claude-code@local" });
+        let lines = [show_line(&e(1, "claude-code@local"), "09:00", "before", 17), show_line(&e(2, "claude-code@mbp"), "09:05", "after", 17)];
+        assert_eq!(lines[0], "  #1 09:00  note     said       claude-code@local before");
+        assert_eq!(lines[1], "  #2 09:05  note     said       claude-code@mbp   after");
     }
 
     #[test]
