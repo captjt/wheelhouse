@@ -12,6 +12,7 @@ macro_rules! say {
 mod agents;
 mod approve;
 mod artifacts;
+mod bench;
 mod brief;
 mod build;
 mod checks;
@@ -31,6 +32,7 @@ mod hosts;
 mod hub;
 mod images;
 mod linear;
+mod listing;
 mod memory;
 mod memory_cli;
 mod memory_find;

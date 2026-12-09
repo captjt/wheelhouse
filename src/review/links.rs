@@ -578,7 +578,7 @@ pub fn linear_md(found: &[Found]) -> String {
 fn known_teams(core: &Core) -> Vec<String> {
     let mut t: Vec<String> = core.store.meta_get("linear.teams").ok().flatten().unwrap_or_default().split(',').filter(|x| !x.is_empty()).map(str::to_string).collect();
     for s in core.store.states().unwrap_or_default() {
-        if let Some(l) = s.linear {
+        if let Some(l) = &s.linear {
             let k = team(&l.key).to_string();
             if !k.is_empty() && !t.contains(&k) {
                 t.push(k);

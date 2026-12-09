@@ -53,6 +53,10 @@ pub struct Core {
     /// Lock order: always acquire `settings_lock` first, then `Shared::lock()`
     /// (the hub lock), never the reverse. `watch::run` follows the same order.
     pub settings_lock: Arc<Mutex<crate::watch::State>>,
+    /// What `/api/state` last sent, part by part (`crate::listing`).
+    ///
+    /// Lock order: `listing` first, then the hub lock, never the reverse.
+    pub listing: Arc<Mutex<crate::listing::Listing>>,
     settings_last_sent: Option<std::time::Instant>,
     settings_pending: BTreeSet<String>,
     settings_pending_broken: Option<Value>,
@@ -105,22 +109,29 @@ impl Shared {
 
     /// The hub, to itself. Everything waits while it's held (an agent's
     /// hook, an approval, every app's refresh), so a hold or a wait longer
-    /// than `SLOW_LOCK` is logged with where it was taken.
+    /// than `slow_lock()` is logged with where it was taken.
     #[track_caller]
     pub fn lock(&self) -> CoreGuard<'_> {
         let at = std::panic::Location::caller();
         let asked = std::time::Instant::now();
         let guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let waited = asked.elapsed();
-        if waited >= SLOW_LOCK {
+        if waited >= slow_lock() {
             say!("waited {} ms for the hub's lock at {at}", waited.as_millis());
         }
         CoreGuard { guard, at, since: std::time::Instant::now() }
     }
 }
 
-/// A hold of the hub's lock this long, or a wait for it, is logged.
-const SLOW_LOCK: std::time::Duration = std::time::Duration::from_millis(250);
+/// A hold of the hub's lock this long, or a wait for it, is logged: 250 ms,
+/// or `WH_SLOW_LOCK_MS` (read once) to measure shorter holds on a test hub.
+fn slow_lock() -> std::time::Duration {
+    static AT: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *AT.get_or_init(|| {
+        let ms = std::env::var("WH_SLOW_LOCK_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(250);
+        std::time::Duration::from_millis(ms.max(1))
+    })
+}
 /// Minimum interval between broadcast `settings` events (debouncing bursts).
 const SETTINGS_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(200);
 
@@ -147,8 +158,8 @@ impl std::ops::DerefMut for CoreGuard<'_> {
 impl Drop for CoreGuard<'_> {
     fn drop(&mut self) {
         let held = self.since.elapsed();
-        if held >= SLOW_LOCK {
-            say!("held the hub's lock {} ms, taken at {}", held.as_millis(), self.at);
+        if held >= slow_lock() {
+            say!("held the hub's lock {:.1} ms, taken at {}", held.as_secs_f64() * 1e3, self.at);
         }
     }
 }
@@ -194,6 +205,7 @@ impl Core {
             live_dirty: Default::default(),
             settings_version: 1,
             settings_lock: Arc::new(Mutex::new(crate::watch::State::default())),
+            listing: Default::default(),
             settings_last_sent: None,
             settings_pending: BTreeSet::new(),
             settings_pending_broken: None,
@@ -250,7 +262,7 @@ impl Core {
     fn refold(&mut self) -> Result<()> {
         use crate::record::fold::{VERSION, fold};
         // Stale states, and dockets with entries but no state at all.
-        let fresh: std::collections::HashSet<String> = self.store.states()?.into_iter().filter(|s| s.fold == VERSION).map(|s| s.id).collect();
+        let fresh: std::collections::HashSet<String> = self.store.states()?.into_iter().filter(|s| s.fold == VERSION).map(|s| s.id.clone()).collect();
         let stale: Vec<String> = self.store.docket_ids()?.into_iter().filter(|id| !fresh.contains(id)).collect();
         let (mut done, mut bad) = (0, Vec::new());
         for id in &stale {

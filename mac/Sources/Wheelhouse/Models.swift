@@ -577,6 +577,17 @@ struct HubState: Hashable {
     /// the last answer's `memo`, it isn't even parsed again. With the
     /// dockets that changed, came or went, and the memo for the next read.
     /// Off the main thread.
+    /// An answer to /api/state, asked `since` a cursor (or not), over the
+    /// state held: a delta folded over it, the whole state read as ever.
+    /// After a delta the memo of the last whole read is let go: the rows
+    /// held aren't the ones it read, so a later whole read must compare
+    /// every row afresh (a row back to what that read had has changed since
+    /// what's held). Throws `Unplaceable` for a delta it can't place.
+    nonisolated static func answer(_ bytes: Data, since: String?, over before: HubState?, memo: JSONMemo) throws -> (state: HubState, changed: Set<String>, memo: JSONMemo) {
+        if since != nil, let before, let (s, changed) = try fold(bytes, over: before) { return (s, changed, [:]) }
+        return try read(bytes, over: before, memo: memo)
+    }
+
     nonisolated static func read(_ bytes: Data, over before: HubState?, memo: JSONMemo = [:]) throws -> (state: HubState, changed: Set<String>, memo: JSONMemo) {
         if let (j, next, fresh) = try JSON.parse(bytes, memo: memo, lists: ["dockets"]) {
             var changed = Set(fresh.compactMap { $0["id"].str })
@@ -614,6 +625,56 @@ struct HubState: Hashable {
             o["dockets"] = old["dockets"].flatMap { $0 == now ? $0 : nil } ?? now
         }
         return (HubState(.object(o)), changed)
+    }
+
+    /// What to ask with next, for only what changed since (`?since=`,
+    /// src/listing.rs). An older hub sends none.
+    var cursor: String? { j["cursor"].text }
+
+    /// A delta names a docket the state before doesn't hold: read it whole.
+    struct Unplaceable: Error {}
+
+    /// An answer to `?since=` laid over `before` (src/listing.rs): the parts
+    /// it sends replace those before, the rest stay; `dockets` are the rows
+    /// that changed; `ids`, when there, is every docket in order (one came
+    /// or went), else the order before stands. What's equal to before keeps
+    /// its value from before (equal at once). Nil when the answer is the
+    /// whole state (`read` it then). Off the main thread.
+    nonisolated static func fold(_ bytes: Data, over before: HubState) throws -> (state: HubState, changed: Set<String>)? {
+        guard case let .object(got) = try JSON.parse(bytes), got["delta"]?.bool == true else { return nil }
+        guard case var .object(out) = before.j else { throw Unplaceable() }
+        var was: [String: JSON] = [:]
+        for d in before.dockets { was[d.id] = d.j }
+        var fresh: [String: JSON] = [:]
+        for d in (got["dockets"] ?? .null).array {
+            if let id = d["id"].str { fresh[id] = d }
+        }
+        let order = got["ids"].map(\.strings) ?? before.dockets.map(\.id)
+        var changed = Set<String>()
+        var list: [JSON] = []
+        list.reserveCapacity(order.count)
+        for id in order {
+            if let d = fresh[id] {
+                if let w = was[id], w == d {
+                    list.append(w)
+                } else {
+                    list.append(d)
+                    changed.insert(id)
+                }
+            } else if let w = was[id] {
+                list.append(w)
+            } else {
+                throw Unplaceable()
+            }
+        }
+        let now = Set(order)
+        for id in was.keys where !now.contains(id) { changed.insert(id) }
+        for (k, v) in got where !["dockets", "delta", "ids"].contains(k) {
+            if out[k] != v { out[k] = v }
+        }
+        let rows = JSON.array(list)
+        if out["dockets"] != rows { out["dockets"] = rows }
+        return (HubState(.object(out)), changed)
     }
 
     var owner: String { j["owner"].str ?? "you" }

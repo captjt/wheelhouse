@@ -113,6 +113,17 @@ until_() { # what command...
   fail "$what"
 }
 state() { api "$base/api/state"; }
+# POST an answer: answered DOCKET approve|deny|pick BODY JQ. True when the hub
+# answers 200 with what JQ wants; else `said` tells what it did answer.
+answered() {
+  local out
+  out=$(curl -sS -w '\n%{http_code}' -H 'x-wheelhouse: 1' -H 'content-type: application/json' -X POST "$base/api/dockets/$1/$2" -d "$3" 2>&1) || true
+  answered_status=${out##*$'\n'}
+  answered_body=${out%$'\n'*}
+  answered_sent=$3
+  [ "$answered_status" = 200 ] && jq -e "$4" >/dev/null <<<"$answered_body"
+}
+said() { printf 'HTTP %s: %s (sent %s)' "$answered_status" "$answered_body" "$answered_sent"; }
 has() { state | jq -e "$1"; }
 docket_of() { state | jq -r --arg b "$1" '.agents[] | select(.block == $b) | .docket'; }
 in_rex() { env REX_BLOCK="$1" "$wh" "${@:2}"; }
@@ -241,7 +252,7 @@ until_ "Rex's prompt isn't answerable" has ".dockets[] | select(.id == \"$D_REX\
 sleep 1
 for d in "$D_HERDR" "$D_REX"; do
   seen=$(state | jq -c --arg d "$d" '.dockets[] | select(.id == $d) | .live | {record, updated_at: .since, msg}')
-  api -X POST "$base/api/dockets/$d/approve" -d "$seen" | jq -e '.answer == "approve" and .cleared' >/dev/null || fail "$d's approval didn't clear"
+  answered "$d" approve "$seen" '.answer == "approve" and .cleared' || fail "$d's approval didn't clear: $(said)"
 done
 jq -e '[.keys[] | select(.terminal == "t2" and .keys == ["1"])] | length == 1' "$t/hc.json" >/dev/null || fail "no 1 in Herdr"
 jq -e '[.keys[] | select(.block == "block:builder-2" and .keys == ["1"])] | length == 1' "$t/rex.json" >/dev/null || fail "no 1 in Rex"
@@ -263,7 +274,7 @@ until_ "Rex's deny prompt isn't answerable" has ".dockets[] | select(.id == \"$D
 sleep 1
 for d in "$D_HERDR" "$D_REX"; do
   seen=$(state | jq -c --arg d "$d" '.dockets[] | select(.id == $d) | .live | {record, updated_at: .since, msg}')
-  api -X POST "$base/api/dockets/$d/deny" -d "$seen" | jq -e '.answer == "deny" and .cleared' >/dev/null || fail "$d's deny didn't clear"
+  answered "$d" deny "$seen" '.answer == "deny" and .cleared' || fail "$d's deny didn't clear: $(said)"
   api "$base/api/dockets/$d" | jq -e '[.entries[] | select(.kind == "approval" and .data.decision == "deny")] | length == 1' >/dev/null || fail "$d's deny isn't on the record"
 done
 jq -e '[.keys[] | select(.terminal == "t2" and .keys == ["esc"])] | length == 1' "$t/hc.json" >/dev/null || fail "no esc in Herdr: $(jq -c .keys "$t/hc.json")"
@@ -297,7 +308,7 @@ question=$(jq -r .picker.question <<<"$seen") since=$(jq -r .since <<<"$seen")
 [ "$(code -X POST "$base/api/dockets/$D_REX/pick" -d "$(pick_body "$question" 1 "Built-in markup (Recommended)" "2020-01-01T00:00:00Z")")" = 409 ] || fail "a stale question was answered"
 [ "$(jq '.keys | length' "$t/rex.json")" = "$keys_before" ] || fail "a refused answer pressed a key"
 q=$(pick_body "$question" 1 "$(jq -r '.picker.options[0].label' <<<"$seen")" "$since")
-api -X POST "$base/api/dockets/$D_REX/pick" -d "$q" | jq -e '.cleared' >/dev/null || fail "Rex's digit pick didn't clear"
+answered "$D_REX" pick "$q" '.cleared' || fail "Rex's digit pick didn't clear: $(said)"
 api "$base/api/dockets/$D_REX" | jq -e '[.entries[] | select(.kind == "approval" and .data.decision == "answer" and (.body | endswith("→ Built-in markup (Recommended)")))] | length == 1' >/dev/null || fail "Rex's digit answer isn't on the record"
 
 # Digit pick in Herdr.
@@ -310,7 +321,7 @@ seen=$(api "$base/api/dockets/$D_HERDR/picker")
 question=$(jq -r .picker.question <<<"$seen") since=$(jq -r .since <<<"$seen")
 [ "$since" != null ] || fail "Herdr's picker came without since: $seen"
 q=$(pick_body "$question" 1 "$(jq -r '.picker.options[0].label' <<<"$seen")" "$since")
-api -X POST "$base/api/dockets/$D_HERDR/pick" -d "$q" | jq -e '.cleared' >/dev/null || fail "Herdr's digit pick didn't clear"
+answered "$D_HERDR" pick "$q" '.cleared' || fail "Herdr's digit pick didn't clear: $(said)"
 jq -e '[.keys[] | select(.terminal == "t2")] | .[-1].keys == ["1"]' "$t/hc.json" >/dev/null || fail "no 1 for the digit pick in Herdr"
 api "$base/api/dockets/$D_HERDR" | jq -e '[.entries[] | select(.kind == "approval" and .data.decision == "answer" and (.body | endswith("→ Built-in markup (Recommended)")))] | length == 1' >/dev/null || fail "Herdr's digit answer isn't on the record"
 
@@ -322,7 +333,7 @@ until_ "Herdr's typed question isn't pickable" has ".dockets[] | select(.id == \
 sleep 1
 since=$(api "$base/api/dockets/$D_HERDR/picker" | jq -r .since)
 [ "$(code -X POST "$base/api/dockets/$D_HERDR/pick" -d "$(jq -nc --arg s "$since" '{question: "Which OS?", action: "pick", n: 3, text: "a\nb", since: $s}')")" = 409 ] || fail "two lines went into Herdr"
-api -X POST "$base/api/dockets/$D_HERDR/pick" -d "$(jq -nc --arg s "$since" '{question: "Which OS?", action: "pick", n: 3, text: "FreeBSD, please", since: $s}')" >/dev/null || fail "Herdr's typed answer"
+answered "$D_HERDR" pick "$(jq -nc --arg s "$since" '{question: "Which OS?", action: "pick", n: 3, text: "FreeBSD, please", since: $s}')" '.' || fail "Herdr's typed answer: $(said)"
 jq -e '[.keys[] | select(.terminal == "t2")] | .[-2:] | map(.keys) == [["3"], ["ctrl+e"]]' "$t/hc.json" >/dev/null || fail "not 3 then ctrl+e in Herdr"
 herdr_got t2 "FreeBSD, please" >/dev/null || fail "the words didn't go into Herdr (hc send --force)"
 
@@ -333,8 +344,8 @@ edit_hc '(.terminals[] | select(.address == "t2")) |= (.screen = $s
 until_ "Herdr's multi question isn't pickable" has ".dockets[] | select(.id == \"$D_HERDR\") | .live.pickable and .live.msg == \"answer: Which tools?\""
 sleep 1
 since=$(api "$base/api/dockets/$D_HERDR/picker" | jq -r .since)
-api -X POST "$base/api/dockets/$D_HERDR/pick" -d "$(jq -nc --arg s "$since" '{question: "Which tools?", action: "next", since: $s}')" >/dev/null || fail "Herdr picker next"
-api -X POST "$base/api/dockets/$D_HERDR/pick" -d "$(jq -nc --arg s "$since" '{question: "Which tools?", action: "back", since: $s}')" >/dev/null || fail "Herdr picker back"
+answered "$D_HERDR" pick "$(jq -nc --arg s "$since" '{question: "Which tools?", action: "next", since: $s}')" '.' || fail "Herdr picker next: $(said)"
+answered "$D_HERDR" pick "$(jq -nc --arg s "$since" '{question: "Which tools?", action: "back", since: $s}')" '.' || fail "Herdr picker back: $(said)"
 jq -e '[.keys[] | select(.terminal == "t2")] | .[-2:] | map(.keys) == [["right"], ["left"]]' "$t/hc.json" >/dev/null || fail "not right then left in Herdr"
 
 # Typed words in Rex.
@@ -344,7 +355,7 @@ edit_rex '(.sessions[].windows[].blocks[] | select(.block_id == "block:builder-2
 until_ "Rex's typed question isn't pickable" has ".dockets[] | select(.id == \"$D_REX\") | .live.pickable"
 since=$(api "$base/api/dockets/$D_REX/picker" | jq -r .since)
 [ "$(code -X POST "$base/api/dockets/$D_REX/pick" -d "$(jq -nc --arg s "$since" '{question: "Which OS?", action: "pick", n: 3, text: "a\nb", since: $s}')")" = 409 ] || fail "two lines went into Rex"
-api -X POST "$base/api/dockets/$D_REX/pick" -d "$(jq -nc --arg s "$since" '{question: "Which OS?", action: "pick", n: 3, text: "OpenBSD, please", since: $s}')" >/dev/null || fail "Rex's typed answer"
+answered "$D_REX" pick "$(jq -nc --arg s "$since" '{question: "Which OS?", action: "pick", n: 3, text: "OpenBSD, please", since: $s}')" '.' || fail "Rex's typed answer: $(said)"
 jq -e '[.keys[] | select(.block == "block:builder-2")] | .[-3:] | map(.keys) == [["3"], ["ctrl+e"], ["enter"]]' "$t/rex.json" >/dev/null || fail "not 3, ctrl+e, enter in Rex: $(jq -c '[.keys[] | select(.block == "block:builder-2")] | .[-3:]' "$t/rex.json")"
 rex_got block:builder-2 "OpenBSD, please" >/dev/null || fail "the typed words didn't paste into Rex"
 reset_agents
@@ -397,11 +408,11 @@ agy_rex "$(rec_agy blocked permission 'Approve Bash: echo three > f.txt')" "$fx/
 until_ "Rex Antigravity's prompt isn't answerable" has ".dockets[] | select(.live.block == \"block:builder-2\") | .live.answerable and .live.app == \"agy\""
 D_AGY=$(docket_of block:builder-2)
 live_of() { state | jq -c --arg d "$1" '.dockets[] | select(.id == $d) | .live | {record, updated_at: .since, msg}'; }
-api -X POST "$base/api/dockets/$D_AGY/approve" -d "$(live_of "$D_AGY")" | jq -e '.answer == "approve" and .cleared' >/dev/null || fail "Rex Antigravity's command wasn't approved"
+answered "$D_AGY" approve "$(live_of "$D_AGY")" '.answer == "approve" and .cleared' || fail "Rex Antigravity's command wasn't approved: $(said)"
 rex_keys | jq -e '.[-1] == ["1"]' >/dev/null || fail "not 1 for Rex Antigravity command"
 agy_rex "$(rec_agy blocked permission 'Trust this folder?')" "$fx/trust.txt"
 until_ "Rex Antigravity's trust prompt isn't seen" has ".dockets[] | select(.id == \"$D_AGY\") | .live.msg == \"Trust this folder?\""
-api -X POST "$base/api/dockets/$D_AGY/approve" -d "$(live_of "$D_AGY")" | jq -e '.answer == "approve"' >/dev/null || fail "Rex folder wasn't trusted"
+answered "$D_AGY" approve "$(live_of "$D_AGY")" '.answer == "approve"' || fail "Rex folder wasn't trusted: $(said)"
 rex_keys | jq -e '.[-1] == ["enter"]' >/dev/null || fail "not Enter for Rex folder"
 n=$(rex_keys | jq length)
 agy_rex "$(rec_agy blocked permission 'Approve Bash: ls')" "$fx/multi.txt"
@@ -412,7 +423,7 @@ agy_rex "$(rec_agy blocked question 'Which pets do you like?')" "$fx/last.txt"
 until_ "Rex Antigravity's question isn't pickable" has ".dockets[] | select(.id == \"$D_AGY\") | .live.pickable"
 seen=$(api "$base/api/dockets/$D_AGY/picker")
 jq -e '.picker.question == "Which size?" and ([.picker.options[] | .kind] == ["choice", "choice", "other"]) and .typed' <<<"$seen" >/dev/null || fail "Rex Antigravity picker"
-api -X POST "$base/api/dockets/$D_AGY/pick" -d "$(pick_body "Which size?" 2 Large "$(jq -r .since <<<"$seen")")" | jq -e '.did == "Which size? → Large"' >/dev/null || fail "Rex Antigravity pick"
+answered "$D_AGY" pick "$(pick_body "Which size?" 2 Large "$(jq -r .since <<<"$seen")")" '.did == "Which size? → Large"' || fail "Rex Antigravity pick: $(said)"
 rex_keys | jq -e '.[-1] == ["2"]' >/dev/null || fail "not 2 for Large in Rex"
 agy_rex "$(rec_agy working '' '')" "$fx/queued.txt"
 until_ "Rex Antigravity isn't working" has ".dockets[] | select(.id == \"$D_AGY\") | .live.state == \"working\" and .live.steer"
@@ -430,12 +441,12 @@ agy_hc blocked permission "Approve Bash: echo three > f.txt" "$fx/command.txt"
 until_ "Herdr Antigravity's prompt isn't answerable" has ".dockets[] | select(.live.block == \"herdr:t2\") | .live.answerable and .live.app == \"agy\""
 D_AGY_HC=$(docket_of herdr:t2)
 sleep 1
-api -X POST "$base/api/dockets/$D_AGY_HC/approve" -d "$(live_of "$D_AGY_HC")" | jq -e '.answer == "approve" and .cleared' >/dev/null || fail "Herdr Antigravity's command wasn't approved"
+answered "$D_AGY_HC" approve "$(live_of "$D_AGY_HC")" '.answer == "approve" and .cleared' || fail "Herdr Antigravity's command wasn't approved: $(said)"
 hc_keys | jq -e '.[-1] == ["1"]' >/dev/null || fail "not 1 for Herdr Antigravity command"
 agy_hc blocked permission "Trust this folder?" "$fx/trust.txt"
 until_ "Herdr Antigravity's trust prompt isn't seen" has ".dockets[] | select(.id == \"$D_AGY_HC\") | .live.msg == \"Trust this folder?\""
 sleep 1
-api -X POST "$base/api/dockets/$D_AGY_HC/approve" -d "$(live_of "$D_AGY_HC")" | jq -e '.answer == "approve"' >/dev/null || fail "Herdr folder wasn't trusted"
+answered "$D_AGY_HC" approve "$(live_of "$D_AGY_HC")" '.answer == "approve"' || fail "Herdr folder wasn't trusted: $(said)"
 hc_keys | jq -e '.[-1] == ["enter"]' >/dev/null || fail "not Enter for Herdr folder"
 agy_hc working "" "" "$fx/queued.txt"
 until_ "Herdr Antigravity isn't working" has ".dockets[] | select(.id == \"$D_AGY_HC\") | .live.state == \"working\" and .live.steer and .live.app == \"agy\""
@@ -545,7 +556,7 @@ step_subagent_rex() {
   [ "$(jq '.pasted | length' "$t/rex.json")" = "$pasted_before" ] || { reset_agents; fail "Send now pasted while Rex subagent waited"; return 1; }
   local seen
   seen=$(state | jq -c --arg d "$D_REX" '.dockets[] | select(.id == $d) | .live | {record, updated_at: .since, msg}')
-  api -X POST "$base/api/dockets/$D_REX/approve" -d "$seen" | jq -e '.answer == "approve" and .cleared' >/dev/null || { reset_agents; fail "Rex subagent permission prompt wasn't approved"; return 1; }
+  answered "$D_REX" approve "$seen" '.answer == "approve" and .cleared' || { local why; why=$(said); reset_agents; fail "Rex subagent permission prompt wasn't approved: $why"; return 1; }
 
   iso=$(now_iso)
   edit_rex '(.sessions[].windows[].blocks[] | select(.block_id == "block:builder-2")) |= (.screen = $s | .records = [
@@ -557,7 +568,7 @@ step_subagent_rex() {
   jq -e '.picker != null and .since != null' <<<"$seen" >/dev/null || { reset_agents; fail "Rex subagent picker wasn't read: $seen"; return 1; }
   local q
   q=$(pick_body "$(jq -r .picker.question <<<"$seen")" 1 "$(jq -r '.picker.options[0].label' <<<"$seen")" "$(jq -r .since <<<"$seen")")
-  api -X POST "$base/api/dockets/$D_REX/pick" -d "$q" | jq -e '.cleared' >/dev/null || { reset_agents; fail "Rex subagent picker wasn't answered"; return 1; }
+  answered "$D_REX" pick "$q" '.cleared' || { local why; why=$(said); reset_agents; fail "Rex subagent picker wasn't answered: $why"; return 1; }
   reset_agents
   ok "Rex subagent prompt: Send now refused, permission approved, and question picked"
 }

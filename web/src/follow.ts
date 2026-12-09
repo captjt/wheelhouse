@@ -236,3 +236,39 @@ export function foldPage<P extends Paged>(held: P | null, got: P, asked: number 
   const entries = fresh.length ? [...held.entries, ...fresh] : held.entries;
   return share(held, { ...whole, entries });
 }
+
+// ---- the hub's state, by what changed ----
+
+/** `/api/state` as the hub sends it: whole, or (`delta`) only what changed after the cursor asked with. */
+export type Cursored = { cursor?: string; delta?: boolean; ids?: string[]; dockets: { id: string }[] };
+
+/** The cursor to ask with next: the one the state held came with. */
+export function cursorOf(held: { cursor?: string } | null | undefined): string | null {
+  return typeof held?.cursor === "string" && held.cursor ? held.cursor : null;
+}
+
+/**
+ * The state held (`held`) with what came back (`got`) for `?since=`: a
+ * delta laid over it (src/listing.rs), or `got` whole when the hub sent the
+ * whole state (another run's cursor, or a hub that doesn't answer by
+ * cursor). In a delta, a part it leaves out is as it was; `dockets` are the
+ * rows that changed; `ids`, when there, is every docket in order (one came
+ * or went), else the order held stands. Null when the delta names a docket
+ * held nowhere: read it whole then. With `share`, what didn't change stays
+ * the same object.
+ */
+export function foldState<S extends Cursored>(held: S | null, got: S): S | null {
+  const { delta, ids, ...rest } = got;
+  if (!delta) return share(held, rest as unknown as S);
+  if (!held) return null;
+  const fresh = new Map(got.dockets.map((d) => [d.id, d]));
+  const had = new Map(held.dockets.map((d) => [d.id, d]));
+  const order = ids ?? held.dockets.map((d) => d.id);
+  const dockets: S["dockets"] = [];
+  for (const id of order) {
+    const d = fresh.get(id) ?? had.get(id);
+    if (!d) return null;
+    dockets.push(d);
+  }
+  return share(held, { ...held, ...rest, dockets } as S);
+}

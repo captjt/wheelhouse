@@ -206,3 +206,60 @@ private func pageBytes(_ r: ClosedRange<Int>?, head: Int, after: Int? = nil, tit
     #expect(!Store.touchesMemory(["D-1"], nil))
     #expect(!Store.touchesMemory([], s))
 }
+
+// ---- the state by what changed (src/listing.rs) ----
+
+private func cursored(_ dockets: [String], cursor: String, extra: String = #""owner": "jo""#) -> Data {
+    bytes(#"{"dockets": ["# + dockets.joined(separator: ", ") + #"], "#+extra+#", "messages": [], "cursor": "\#(cursor)"}"#)
+}
+
+@Test func aDeltaLaidOverTheStateIsTheWholeState() throws {
+    let (s1, _, _) = try HubState.read(cursored([docket("D-3", "three"), docket("D-2", "two"), docket("D-1", "one")], cursor: "e.1"), over: nil)
+    #expect(s1.cursor == "e.1")
+
+    // Nothing changed.
+    let (same, none) = try #require(try HubState.fold(bytes(#"{"dockets": [], "delta": true, "cursor": "e.1"}"#), over: s1))
+    #expect(none.isEmpty)
+    #expect(same == s1)
+
+    // D-2 changed and the owner: those only; the rest kept as they were.
+    let d = bytes(#"{"dockets": [\#(docket("D-2", "two", entries: 4))], "owner": "sam", "delta": true, "cursor": "e.2"}"#)
+    let (s2, changed) = try #require(try HubState.fold(d, over: s1))
+    #expect(changed == ["D-2"])
+    let whole = cursored([docket("D-3", "three"), docket("D-2", "two", entries: 4), docket("D-1", "one")], cursor: "e.2", extra: #""owner": "sam""#)
+    #expect(s2 == HubState(try JSON.parse(whole)), "the same as the whole state")
+    #expect(s2.byId["D-2"]?.entries == 4)
+    #expect(s2.j["messages"] == s1.j["messages"])
+
+    // D-4 came, D-1 went: the hub's order.
+    let moved = bytes(#"{"dockets": [\#(docket("D-4", "four"))], "ids": ["D-4", "D-3", "D-2"], "delta": true, "cursor": "e.3"}"#)
+    let (s3, changed3) = try #require(try HubState.fold(moved, over: s2))
+    #expect(changed3 == ["D-4", "D-1"])
+    #expect(s3.dockets.map(\.id) == ["D-4", "D-3", "D-2"])
+    #expect(s3.cursor == "e.3")
+}
+
+@Test func aWholeAnswerIsntFoldedAndAnUnplaceableOneIsRefused() throws {
+    let (s1, _, _) = try HubState.read(cursored([docket("D-1", "one")], cursor: "e.1"), over: nil)
+    // The whole state (the hub restarted): read, not folded.
+    #expect(try HubState.fold(cursored([docket("D-1", "one")], cursor: "f.1"), over: s1) == nil)
+    // A delta naming a docket the state doesn't hold.
+    #expect(throws: HubState.Unplaceable.self) {
+        try HubState.fold(bytes(#"{"dockets": [], "ids": ["D-9", "D-1"], "delta": true, "cursor": "e.2"}"#), over: s1)
+    }
+}
+
+@Test func aWholeReadAfterDeltasNamesEveryRowThatMoved() throws {
+    // A whole read (its memo), a delta that changes D-1, then a whole read
+    // (the hub restarted) where D-1 is back to what the first read had:
+    // D-1 changed from what's held, so it's named.
+    let first = cursored([docket("D-1", "one"), docket("D-2", "two")], cursor: "e.1")
+    let (s1, _, m1) = try HubState.answer(first, since: nil, over: nil, memo: [:])
+    let d = bytes(#"{"dockets": [\#(docket("D-1", "uno"))], "delta": true, "cursor": "e.2"}"#)
+    let (s2, c2, m2) = try HubState.answer(d, since: "e.1", over: s1, memo: m1)
+    #expect(c2 == ["D-1"])
+    #expect(s2.dockets.first { $0.id == "D-1" }?.title == "uno")
+    let (s3, c3, _) = try HubState.answer(cursored([docket("D-1", "one"), docket("D-2", "two")], cursor: "f.1"), since: "e.2", over: s2, memo: m2)
+    #expect(c3.contains("D-1"))
+    #expect(s3.dockets.first { $0.id == "D-1" }?.title == "one")
+}

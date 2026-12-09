@@ -102,7 +102,7 @@ fn set_doing(shared: &Shared, what: Option<String>) {
 pub async fn scan(shared: &Shared, cfg: &Config) {
     let tracked: Vec<(String, i64)> = {
         let core = shared.lock();
-        super::all(&core).unwrap_or_default().into_iter().filter(|p| !p.finished() && cfg.repos.contains_key(&p.repo)).map(|p| (p.repo, p.pr)).collect()
+        super::all_shared(&core).unwrap_or_default().into_iter().filter(|p| !p.finished() && cfg.repos.contains_key(&p.repo)).map(|p| (p.repo.clone(), p.pr)).collect()
     };
     set_doing(shared, Some("Checking GitHub".into()));
     let res = github::scan(&cfg.repo_list(), &tracked).await;
@@ -410,18 +410,35 @@ pub(crate) fn draft_summary(p: &Pr) -> Value {
 
 /// The protocol at a glance, for the app and `wh review`.
 pub fn status(shared: &Shared) -> Value {
-    let core = shared.lock();
-    let prs = super::all(&core).unwrap_or_default();
-    let cfg = core.review.config.as_ref().map(|(c, _, _)| c.clone());
-    let mode = cfg.as_ref().map(|c| super::post_mode(&core, c, None));
-    let rule = cfg.as_ref().map(|c| super::post_for(&core, c, None).json());
+    // Under the lock, only what's kept: every PR (parsed once each, when
+    // written: `Store::review_parsed`) with its docket, the config, and the
+    // protocol's own state. The list is made after, with the files it reads.
+    let (prs, cfg, over, attention, top) = {
+        let core = shared.lock();
+        let rows = core.store.review_parsed().unwrap_or_default();
+        // As before: one that doesn't read leaves the list empty.
+        let prs: Vec<(std::sync::Arc<super::Pr>, Option<String>)> = rows.into_iter().map(|r| r.pr.map(|p| (p, r.docket))).collect::<Result<_, _>>().unwrap_or_default();
+        let cfg = core.review.config.as_ref().map(|(c, _, _)| c.clone());
+        let top = json!({
+            "enabled": super::enabled(&core),
+            "paused": super::paused(&core),
+            "config_error": core.review.config_error,
+            "last_scan_at": core.review.last_scan_at,
+            "scan_error": core.review.scan_error,
+            "doing": core.review.doing,
+        });
+        (prs, cfg, super::post_override(&core), core.review.attention.clone(), top)
+    };
+    let mode = cfg.as_ref().map(|c| super::post_with(over.clone(), c, None).kind());
+    let rule = cfg.as_ref().map(|c| super::post_with(over.clone(), c, None).json());
     let list: Vec<Value> = prs
         .iter()
-        .filter(|p| !p.finished() || p.cleaned_at.as_deref().and_then(crate::time::secs_since).is_some_and(|s| s < 7 * 86400))
-        .filter(|p| p.state != "cleaned" || p.history.last().is_some())
-        .map(|p| {
+        .filter(|(p, _)| !p.finished() || p.cleaned_at.as_deref().and_then(crate::time::secs_since).is_some_and(|s| s < 7 * 86400))
+        .filter(|(p, _)| p.state != "cleaned" || p.history.last().is_some())
+        .map(|(p, docket)| {
+            let p = &**p;
             let mut v = super::summary(p);
-            let docket = super::docket_of(&core, &p.key());
+            let docket = docket.clone();
             v["full_key"] = json!(p.key());
             v["head"] = json!(p.head);
             v["round_head"] = json!(p.round_head);
@@ -430,14 +447,14 @@ pub fn status(shared: &Shared) -> Value {
             v["reviewers"] = json!(p.round_reviewer_list().iter().map(|r| json!({ "name": r.name, "agent": r.agent, "effort": r.effort })).collect::<Vec<_>>());
             v["checker_effort"] = json!(p.checker_effort);
             v["start_error"] = json!(p.start_error);
-            v["attention"] = json!(core.review.attention.get(&p.key()));
+            v["attention"] = json!(attention.get(&p.key()));
             v["posted_at"] = json!(p.posted_at);
             v["updated_at"] = json!(p.updated_at);
             // History is for a docket's panel; Recap has its own.
             v["history"] = if docket.is_some() { json!(p.history.iter().rev().collect::<Vec<_>>()) } else { json!([]) };
             v["draft"] = draft_summary(p);
             v["post_decision"] = json!(p.post_decision.as_ref().filter(|d| d["round"] == json!(p.round)));
-            v["post"] = json!(cfg.as_ref().map(|c| super::post_mode(&core, c, Some(&p.repo))));
+            v["post"] = json!(cfg.as_ref().map(|c| super::post_with(over.clone(), c, Some(&p.repo)).kind()));
             v["docket"] = json!(docket);
             if p.finished() && docket.is_none() {
                 v["implementation"] = Value::Null;
@@ -446,11 +463,11 @@ pub fn status(shared: &Shared) -> Value {
         })
         .collect();
     json!({
-        "enabled": super::enabled(&core),
-        "paused": super::paused(&core),
+        "enabled": top["enabled"],
+        "paused": top["paused"],
         "post": mode,
         "post_rule": rule,
-        "post_override": super::post_override(&core).map(|p| p.kind()),
+        "post_override": over.as_ref().map(|p| p.kind()),
         "config": cfg.as_ref().map(|c| json!({
             "path": crate::paths::tilde(&c.path.to_string_lossy()),
             "repos": c.repo_list(),
@@ -458,10 +475,10 @@ pub fn status(shared: &Shared) -> Value {
             "checker": c.checker, "post": c.post.kind(), "max_rounds": c.max_rounds, "poll_seconds": c.poll_seconds,
             "repo_posts": c.repos.iter().filter_map(|(slug, r)| r.post.as_ref().map(|p| (slug.clone(), p.json()))).collect::<serde_json::Map<String, Value>>(),
         })),
-        "config_error": core.review.config_error,
-        "last_scan_at": core.review.last_scan_at,
-        "scan_error": core.review.scan_error,
-        "doing": core.review.doing,
+        "config_error": top["config_error"],
+        "last_scan_at": top["last_scan_at"],
+        "scan_error": top["scan_error"],
+        "doing": top["doing"],
         "rex_reviewer_running": super::rex_reviewer_running(),
         "prs": list,
     })

@@ -183,7 +183,7 @@ pub fn doc_text(mm: &Mem) -> String {
 
 // ---- step 1: the shortlist ----
 
-/// What ranking needs from the store, read under the hub's lock.
+/// What ranking needs from the store.
 pub struct Gathered {
     pub pool: Vec<Mem>,
     /// Keyword hits, best first, with their snippets.
@@ -193,8 +193,9 @@ pub struct Gathered {
     pub missing: usize,
 }
 
-/// Under the lock: a repo's live memories in `tiers`, their keyword ranking
-/// for `q`, and the vectors already made.
+/// A repo's live memories in `tiers`, their keyword ranking for `q`, and
+/// the vectors already made: on a reader of its own (`Store::readers`), off
+/// the hub's lock.
 pub fn gather(conn: &Connection, repo: &str, q: &str, tiers: &[&str]) -> Result<Gathered> {
     let pool: Vec<Mem> = m::live(conn, repo, tiers, 5_000)?;
     let keywords = m::search(conn, repo, q, tiers, 50)?.into_iter().map(|(mm, snip)| (mm.id, snip)).collect();
@@ -612,9 +613,23 @@ pub struct Trace {
 /// unpicked answer. The hub's lock is held only to read, never across the
 /// model or the embedding.
 pub async fn find(shared: &Shared, repo: &str, q: &str, tiers: &[&str], pick_it: bool, limit: usize, by: tokio::time::Instant) -> Result<Found> {
-    let g = {
-        let core = shared.lock();
-        gather(core.store.conn(), repo, q, tiers)?
+    // Read on a connection of its own, off the hub's lock: a prompt's
+    // recall never holds up the hub (or waits on it). A store in memory
+    // (tests) has none: read under the lock.
+    let readers = shared.lock().store.readers();
+    let (r, q2, t2) = (repo.to_string(), q.to_string(), tiers.iter().map(|t| t.to_string()).collect::<Vec<_>>());
+    let off = tokio::task::spawn_blocking(move || {
+        let tiers: Vec<&str> = t2.iter().map(String::as_str).collect();
+        readers.read(|c| gather(c, &r, &q2, &tiers))
+    })
+    .await
+    .map_err(|e| anyhow!("the recall read stopped: {e}"))??;
+    let g = match off {
+        Some(g) => g,
+        None => {
+            let core = shared.lock();
+            gather(core.store.conn(), repo, q, tiers)?
+        }
     };
     // Nothing kept for this repo: no model work for it (memory is on by default).
     if g.pool.is_empty() {
@@ -843,6 +858,125 @@ mod tests {
                 })
                 .collect(),
         )
+    }
+
+    /// A hub on a database file, so its store has readers of its own.
+    fn on_disk(name: &str) -> (crate::hub::Core, crate::hub::TestDir) {
+        let dir = std::env::temp_dir().join(format!("wh-recall-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let core = crate::hub::Core::new(crate::store::Store::open(&dir.join("wheelhouse.db")).unwrap(), crate::record::Keyring::in_memory(), "you").unwrap();
+        (core, crate::hub::TestDir(dir))
+    }
+
+    fn same(a: &Gathered, b: &Gathered) {
+        let ids = |g: &Gathered| g.pool.iter().map(|m| (m.id.clone(), m.subject.clone(), m.body.clone(), m.alt.clone())).collect::<Vec<_>>();
+        assert_eq!(ids(a), ids(b));
+        assert_eq!(a.keywords, b.keywords);
+        let mut va: Vec<_> = a.vectors.iter().collect();
+        let mut vb: Vec<_> = b.vectors.iter().collect();
+        va.sort_by(|x, y| x.0.cmp(y.0));
+        vb.sort_by(|x, y| x.0.cmp(y.0));
+        assert_eq!(va, vb);
+        assert_eq!(a.missing, b.missing);
+    }
+
+    /// Recall reads on a connection of its own, off the hub's lock: what it
+    /// finds is what it found under the lock, it sees every write committed
+    /// before it began, and it reads while the lock is held elsewhere.
+    #[tokio::test]
+    async fn recall_reads_off_the_hubs_lock_and_finds_the_same() {
+        let (mut core, _dir) = on_disk("off-lock");
+        for i in 0..40 {
+            remember(&mut core, &Who::Owner, w(&format!("Rule {i}: tokens refresh every {i} hours through the auth cron; deploys need a canary {i}."))).unwrap();
+        }
+        let todo = missing_vectors(core.store.conn(), 20).unwrap();
+        store_vectors(core.store.conn(), &embed_texts(&todo, &fake)).unwrap();
+        let readers = core.store.readers();
+        for q in ["how often do tokens refresh", "canary deploys", "nothing like it at all", ""] {
+            let under = gather(core.store.conn(), "o/api", q, crate::memory::HANDED).unwrap();
+            let off = readers.read(|c| gather(c, "o/api", q, crate::memory::HANDED)).unwrap().expect("a store on disk has readers");
+            same(&under, &off);
+        }
+        // A write the hub just committed: the next read sees it.
+        remember(&mut core, &Who::Owner, w("Webhooks retry three times, then park in the dead-letter queue.")).unwrap();
+        let off = readers.read(|c| gather(c, "o/api", "dead-letter webhooks", crate::memory::HANDED)).unwrap().unwrap();
+        assert!(off.keywords.first().is_some_and(|(id, _)| off.pool.iter().any(|m| &m.id == id && m.body.contains("dead-letter"))));
+
+        // The hub's lock held the whole time (an approval, a slow write):
+        // recall reads all the same.
+        let shared = crate::hub::Shared::new(core);
+        let readers = shared.lock().store.readers();
+        let held = shared.lock();
+        let got = std::thread::spawn(move || readers.read(|c| gather(c, "o/api", "canary", crate::memory::HANDED)).unwrap().unwrap()).join().unwrap();
+        drop(held);
+        assert_eq!(got.pool.len(), 41);
+        // And `find` answers as before.
+        let f = find(&shared, "o/api", "dead-letter webhooks", crate::memory::HANDED, false, 3, tokio::time::Instant::now() + Duration::from_secs(5)).await.unwrap();
+        assert!(f.hits.first().is_some_and(|(m, _)| m.body.contains("dead-letter")), "{:?}", f.hits.iter().map(|h| &h.0.body).collect::<Vec<_>>());
+    }
+
+    /// A recall reads one snapshot: a memory written while it reads isn't
+    /// half seen (a keyword hit missing from the pool); the next read has it.
+    #[test]
+    fn a_recall_reads_one_snapshot() {
+        let (mut core, _dir) = on_disk("snapshot");
+        remember(&mut core, &Who::Owner, w("Canary deploys go first.")).unwrap();
+        let readers = core.store.readers();
+        let n = readers
+            .read(|c| {
+                let before = gather(c, "o/api", "canary", crate::memory::HANDED)?;
+                remember(&mut core, &Who::Owner, w("Canary deploys need a rollback plan.")).unwrap();
+                let after = gather(c, "o/api", "canary", crate::memory::HANDED)?;
+                assert_eq!((before.pool.len(), after.pool.len()), (1, 1));
+                assert_eq!(after.keywords.len(), 1);
+                Ok(after.pool.len())
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(n, 1);
+        let next = readers.read(|c| gather(c, "o/api", "canary", crate::memory::HANDED)).unwrap().unwrap();
+        assert_eq!((next.pool.len(), next.keywords.len()), (2, 2));
+    }
+
+    /// Two recalls at once read at once, each on its own reader: neither
+    /// waits for the other (or for the hub's lock, held throughout).
+    #[test]
+    fn two_recalls_read_at_the_same_time() {
+        let (mut core, _dir) = on_disk("together");
+        for i in 0..10 {
+            remember(&mut core, &Who::Owner, w(&format!("Rule {i}: canary deploys first."))).unwrap();
+        }
+        let shared = crate::hub::Shared::new(core);
+        let readers = shared.lock().store.readers();
+        let _held = shared.lock();
+        let (a_in, b_sees) = std::sync::mpsc::channel::<()>();
+        let (b_in, a_sees) = std::sync::mpsc::channel::<()>();
+        let run = |readers: std::sync::Arc<crate::store::Readers>, tell: std::sync::mpsc::Sender<()>, wait: std::sync::mpsc::Receiver<()>| {
+            std::thread::spawn(move || {
+                readers
+                    .read(|c| {
+                        let g = gather(c, "o/api", "canary", crate::memory::HANDED)?;
+                        // Mid-read: the other must be reading too.
+                        tell.send(()).unwrap();
+                        wait.recv_timeout(Duration::from_secs(5)).map_err(|_| anyhow!("the other recall never read while this one did"))?;
+                        Ok(g.pool.len())
+                    })
+                    .unwrap()
+                    .unwrap()
+            })
+        };
+        let a = run(readers.clone(), a_in, a_sees);
+        let b = run(readers, b_in, b_sees);
+        assert_eq!((a.join().unwrap(), b.join().unwrap()), (10, 10));
+    }
+
+    /// A store in memory has no file for a reader: recall reads under the
+    /// lock, as before.
+    #[test]
+    fn a_store_in_memory_has_no_readers() {
+        let core = test_core();
+        assert!(core.store.readers().read(|_| Ok(())).unwrap().is_none());
     }
 
     #[test]

@@ -1483,6 +1483,18 @@ pub const REGISTRY: &[Setting] = &[
         env: Some("WH_HTTP"),
     },
     Setting {
+        key: "hub.slow_lock_ms",
+        store: Store::Env("WH_SLOW_LOCK_MS"),
+        kind: Kind::Text { multiline: false },
+        default: Some("\"250\""),
+        label: "Slow lock log threshold",
+        help: "Holds of (and waits for) the hub's lock this many milliseconds or longer are logged with where they were taken. Lower it to measure a test hub.",
+        section: "Hub",
+        access: Access::ReadOnly,
+        restart: true,
+        env: Some("WH_SLOW_LOCK_MS"),
+    },
+    Setting {
         key: "hub.tailnet",
         store: Store::Env("WH_TAILNET"),
         kind: Kind::Text { multiline: false },
