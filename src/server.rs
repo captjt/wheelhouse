@@ -3215,7 +3215,7 @@ mod tests {
         let (st, full) = get_json(&app, "/api/state").await;
         assert_eq!(st, StatusCode::OK);
         // The whole answer: what it always had, and a cursor.
-        for k in ["review", "build", "messages", "owner", "flavor", "hooks", "linear", "rex", "runtimes", "dockets", "asks", "agents", "attention", "team", "cursor"] {
+        for k in ["review", "build", "messages", "owner", "flavor", "hooks", "linear", "rex", "runtimes", "dockets", "asks", "agents", "attention", "team", "fleet", "cursor"] {
             assert!(full.get(k).is_some(), "{k} is missing");
         }
         assert!(full.get("delta").is_none() && full.get("ids").is_none());
@@ -3243,13 +3243,16 @@ mod tests {
             let (st, got) = get_json(&app, &format!("/api/state?since={cursor}")).await;
             assert_eq!(st, StatusCode::OK, "{what}");
             assert_eq!(got["delta"], true, "{what}");
+            // Who this hub is, in every answer (fleet phase 2).
+            assert_eq!(got["fleet"], held["fleet"], "{what}: fleet in every delta");
+            assert!(got["fleet"]["prefix"].is_string(), "{what}: {got}");
             let rows = got["dockets"].as_array().unwrap().len();
             held = crate::listing::fold(Some(&held), &got).unwrap_or_else(|| panic!("{what}: the delta names a docket the app doesn't have"));
             let (_, whole) = get_json(&app, "/api/state").await;
             assert_eq!(strip(held.clone()), strip(whole), "{what}");
             if *what == "nothing" {
                 assert_eq!(rows, 0, "nothing changed, nothing sent");
-                assert_eq!(got.as_object().unwrap().len(), 3, "only dockets, delta and the cursor: {got}");
+                assert_eq!(got.as_object().unwrap().len(), 4, "only fleet, dockets, delta and the cursor: {got}");
             } else {
                 assert!(rows <= 2, "{what}: only what changed ({rows} rows)");
             }

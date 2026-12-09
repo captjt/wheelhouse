@@ -266,6 +266,25 @@ mod tests {
         v
     }
 
+    /// A part sent always is in every answer, a delta that changed nothing
+    /// too; a part that isn't, only when it changed.
+    #[test]
+    fn a_part_sent_always_is_in_every_answer() {
+        let mut l = Listing::default();
+        l.part("owner", &json!("jo"));
+        l.always("fleet", &json!({ "prefix": "D" }));
+        let whole: Value = serde_json::from_str(&l.answer(None)).unwrap();
+        let c = whole["cursor"].as_str().unwrap().to_string();
+        l.part("owner", &json!("jo"));
+        l.always("fleet", &json!({ "prefix": "D" }));
+        let d: Value = serde_json::from_str(&l.answer(Some(&c))).unwrap();
+        assert_eq!(d["fleet"], json!({ "prefix": "D" }));
+        assert!(d.get("owner").is_none());
+        let mut want = whole.clone();
+        want["cursor"] = d["cursor"].clone();
+        assert_eq!(fold(Some(&whole), &d).unwrap(), want);
+    }
+
     #[test]
     fn a_refresh_after_a_cursor_carries_only_what_changed() {
         let mut l = Listing::default();

@@ -177,11 +177,15 @@ fn bench_replay_in_batches() {
 fn bench_live_append() {
     let dir = scratch("append");
     let Some(src) = copy_of(&dir.0) else { return };
+    let mut core = crate::hub::Core::new(Store::open(&src).unwrap(), crate::record::Keyring::in_memory(), "you").unwrap();
+    // The busiest of this hub's own dockets (fleet::Identity::owns), not a
+    // shared or another Mac's one.
     let busiest: String = {
         let c = rusqlite::Connection::open_with_flags(&src, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-        c.query_row("SELECT docket FROM entries WHERE docket LIKE 'D-%' GROUP BY docket ORDER BY COUNT(*) DESC LIMIT 1", [], |r| r.get(0)).unwrap()
+        let mut st = c.prepare("SELECT docket FROM entries GROUP BY docket ORDER BY COUNT(*) DESC").unwrap();
+        let ids: Vec<String> = st.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+        ids.into_iter().find(|d| core.fleet.owns(d)).expect("a docket of this hub's own")
     };
-    let mut core = crate::hub::Core::new(Store::open(&src).unwrap(), crate::record::Keyring::in_memory(), "you").unwrap();
     let _ = core.store.states().unwrap();
     let runs: Vec<Duration> = (0..300)
         .map(|i| {

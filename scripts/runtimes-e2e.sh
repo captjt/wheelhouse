@@ -113,6 +113,17 @@ until_() { # what command...
   fail "$what"
 }
 state() { api "$base/api/state"; }
+# POST an answer: answered DOCKET approve|deny SEEN JQ. True when the hub
+# answers 200 with what JQ wants; else `said` tells what it did answer.
+answered() {
+  local out
+  out=$(curl -sS -w '\n%{http_code}' -H 'x-wheelhouse: 1' -H 'content-type: application/json' -X POST "$base/api/dockets/$1/$2" -d "$3" 2>&1) || true
+  answered_status=${out##*$'\n'}
+  answered_body=${out%$'\n'*}
+  answered_sent=$3
+  [ "$answered_status" = 200 ] && jq -e "$4" >/dev/null <<<"$answered_body"
+}
+said() { printf 'HTTP %s: %s (sent %s)' "$answered_status" "$answered_body" "$answered_sent"; }
 has() { state | jq -e "$1"; }
 docket_of() { state | jq -r --arg b "$1" '.agents[] | select(.block == $b) | .docket'; }
 in_rex() { env REX_BLOCK="$1" "$wh" "${@:2}"; }
@@ -241,7 +252,7 @@ until_ "Rex's prompt isn't answerable" has ".dockets[] | select(.id == \"$D_REX\
 sleep 1
 for d in "$D_HERDR" "$D_REX"; do
   seen=$(state | jq -c --arg d "$d" '.dockets[] | select(.id == $d) | .live | {record, updated_at: .since, msg}')
-  api -X POST "$base/api/dockets/$d/approve" -d "$seen" | jq -e '.answer == "approve" and .cleared' >/dev/null || fail "$d's approval didn't clear"
+  answered "$d" approve "$seen" '.answer == "approve" and .cleared' || fail "$d's approval didn't clear: $(said)"
 done
 jq -e '[.keys[] | select(.terminal == "t2" and .keys == ["1"])] | length == 1' "$t/hc.json" >/dev/null || fail "no 1 in Herdr"
 jq -e '[.keys[] | select(.block == "block:builder-2" and .keys == ["1"])] | length == 1' "$t/rex.json" >/dev/null || fail "no 1 in Rex"
@@ -263,7 +274,7 @@ until_ "Rex's deny prompt isn't answerable" has ".dockets[] | select(.id == \"$D
 sleep 1
 for d in "$D_HERDR" "$D_REX"; do
   seen=$(state | jq -c --arg d "$d" '.dockets[] | select(.id == $d) | .live | {record, updated_at: .since, msg}')
-  api -X POST "$base/api/dockets/$d/deny" -d "$seen" | jq -e '.answer == "deny" and .cleared' >/dev/null || fail "$d's deny didn't clear"
+  answered "$d" deny "$seen" '.answer == "deny" and .cleared' || fail "$d's deny didn't clear: $(said)"
   api "$base/api/dockets/$d" | jq -e '[.entries[] | select(.kind == "approval" and .data.decision == "deny")] | length == 1' >/dev/null || fail "$d's deny isn't on the record"
 done
 jq -e '[.keys[] | select(.terminal == "t2" and .keys == ["esc"])] | length == 1' "$t/hc.json" >/dev/null || fail "no esc in Herdr: $(jq -c .keys "$t/hc.json")"
@@ -397,11 +408,11 @@ agy_rex "$(rec_agy blocked permission 'Approve Bash: echo three > f.txt')" "$fx/
 until_ "Rex Antigravity's prompt isn't answerable" has ".dockets[] | select(.live.block == \"block:builder-2\") | .live.answerable and .live.app == \"agy\""
 D_AGY=$(docket_of block:builder-2)
 live_of() { state | jq -c --arg d "$1" '.dockets[] | select(.id == $d) | .live | {record, updated_at: .since, msg}'; }
-api -X POST "$base/api/dockets/$D_AGY/approve" -d "$(live_of "$D_AGY")" | jq -e '.answer == "approve" and .cleared' >/dev/null || fail "Rex Antigravity's command wasn't approved"
+answered "$D_AGY" approve "$(live_of "$D_AGY")" '.answer == "approve" and .cleared' || fail "Rex Antigravity's command wasn't approved: $(said)"
 rex_keys | jq -e '.[-1] == ["1"]' >/dev/null || fail "not 1 for Rex Antigravity command"
 agy_rex "$(rec_agy blocked permission 'Trust this folder?')" "$fx/trust.txt"
 until_ "Rex Antigravity's trust prompt isn't seen" has ".dockets[] | select(.id == \"$D_AGY\") | .live.msg == \"Trust this folder?\""
-api -X POST "$base/api/dockets/$D_AGY/approve" -d "$(live_of "$D_AGY")" | jq -e '.answer == "approve"' >/dev/null || fail "Rex folder wasn't trusted"
+answered "$D_AGY" approve "$(live_of "$D_AGY")" '.answer == "approve"' || fail "Rex folder wasn't trusted: $(said)"
 rex_keys | jq -e '.[-1] == ["enter"]' >/dev/null || fail "not Enter for Rex folder"
 n=$(rex_keys | jq length)
 agy_rex "$(rec_agy blocked permission 'Approve Bash: ls')" "$fx/multi.txt"
@@ -430,12 +441,12 @@ agy_hc blocked permission "Approve Bash: echo three > f.txt" "$fx/command.txt"
 until_ "Herdr Antigravity's prompt isn't answerable" has ".dockets[] | select(.live.block == \"herdr:t2\") | .live.answerable and .live.app == \"agy\""
 D_AGY_HC=$(docket_of herdr:t2)
 sleep 1
-api -X POST "$base/api/dockets/$D_AGY_HC/approve" -d "$(live_of "$D_AGY_HC")" | jq -e '.answer == "approve" and .cleared' >/dev/null || fail "Herdr Antigravity's command wasn't approved"
+answered "$D_AGY_HC" approve "$(live_of "$D_AGY_HC")" '.answer == "approve" and .cleared' || fail "Herdr Antigravity's command wasn't approved: $(said)"
 hc_keys | jq -e '.[-1] == ["1"]' >/dev/null || fail "not 1 for Herdr Antigravity command"
 agy_hc blocked permission "Trust this folder?" "$fx/trust.txt"
 until_ "Herdr Antigravity's trust prompt isn't seen" has ".dockets[] | select(.id == \"$D_AGY_HC\") | .live.msg == \"Trust this folder?\""
 sleep 1
-api -X POST "$base/api/dockets/$D_AGY_HC/approve" -d "$(live_of "$D_AGY_HC")" | jq -e '.answer == "approve"' >/dev/null || fail "Herdr folder wasn't trusted"
+answered "$D_AGY_HC" approve "$(live_of "$D_AGY_HC")" '.answer == "approve"' || fail "Herdr folder wasn't trusted: $(said)"
 hc_keys | jq -e '.[-1] == ["enter"]' >/dev/null || fail "not Enter for Herdr folder"
 agy_hc working "" "" "$fx/queued.txt"
 until_ "Herdr Antigravity isn't working" has ".dockets[] | select(.id == \"$D_AGY_HC\") | .live.state == \"working\" and .live.steer and .live.app == \"agy\""
@@ -545,7 +556,7 @@ step_subagent_rex() {
   [ "$(jq '.pasted | length' "$t/rex.json")" = "$pasted_before" ] || { reset_agents; fail "Send now pasted while Rex subagent waited"; return 1; }
   local seen
   seen=$(state | jq -c --arg d "$D_REX" '.dockets[] | select(.id == $d) | .live | {record, updated_at: .since, msg}')
-  api -X POST "$base/api/dockets/$D_REX/approve" -d "$seen" | jq -e '.answer == "approve" and .cleared' >/dev/null || { reset_agents; fail "Rex subagent permission prompt wasn't approved"; return 1; }
+  answered "$D_REX" approve "$seen" '.answer == "approve" and .cleared' || { local why; why=$(said); reset_agents; fail "Rex subagent permission prompt wasn't approved: $why"; return 1; }
 
   iso=$(now_iso)
   edit_rex '(.sessions[].windows[].blocks[] | select(.block_id == "block:builder-2")) |= (.screen = $s | .records = [
