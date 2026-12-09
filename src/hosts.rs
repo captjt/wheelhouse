@@ -158,6 +158,18 @@ pub async fn resolve(host: &Host, path: &str) -> Result<String> {
     Ok(v["abs"].as_str().context("no folder")?.to_string())
 }
 
+/// The machine an agent's pane is on, when it isn't this Mac: a Rex host's
+/// label or a Herdr machine's name. Such an agent has no `wh` there.
+pub fn elsewhere(core: &crate::hub::Core, block: &str) -> Option<String> {
+    if let Some(p) = core.mirror.panes.get(block) {
+        return p.host.clone();
+    }
+    match crate::runtime::of(block) {
+        crate::runtime::Kind::Rex => crate::runtime::rex::host_of(block),
+        crate::runtime::Kind::Herdr => crate::runtime::herdr::machine_of(block).map(str::to_string),
+    }
+}
+
 pub fn host_name(host: &Host) -> String {
     match host {
         Host::Local => "this Mac".into(),

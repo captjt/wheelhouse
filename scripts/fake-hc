@@ -335,6 +335,8 @@ PY
       shift
     done
     [ "${1:-}" = -- ] && shift
+    # What it runs, word for word, for a test to read.
+    argv=$(printf '%s\0' "$@" | jq -Rsc 'split("\u0000")[:-1]')
     # Detect agent app from argv (skipping `env`, `-u VAR`, and KEY=VAL prefixes).
     app="claude-code" fg="claude"
     while [ $# -gt 0 ]; do
@@ -362,8 +364,8 @@ PY
       fi
       addr="$on/t$n"
     fi
-    jq --arg a "$addr" --arg c "$cwd" --arg app "$app" --arg fg "$fg" --argjson l "$labels" --argjson n "$n" --argjson ms "$(now_ms)" \
-      '.n = $n | .terminals += [{address: $a, state: "live", cwd: $c, labels: $l, name: null,
+    jq --arg a "$addr" --arg c "$cwd" --arg app "$app" --arg fg "$fg" --argjson l "$labels" --argjson n "$n" --argjson ms "$(now_ms)" --argjson argv "$argv" \
+      '.n = $n | .terminals += [{address: $a, state: "live", cwd: $c, labels: $l, name: null, argv: $argv,
          status: {state: "idle", app: $app}, status_ms: $ms, foreground: {name: $fg, cwd: $c}}]' \
       "$world" >"$world.tmp" && mv "$world.tmp" "$world"
     rmdir "$world.lock"

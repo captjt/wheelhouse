@@ -77,7 +77,24 @@ An agent on another machine runs through that machine's own login shell
 (`$SHELL -i -l`), so it gets that machine's PATH, not this Mac's. Its
 hooks and `wh` are that machine's affair: without them there, the docket
 still follows its status and you still approve, message and read it from
-Wheelhouse, but the agent can't run `wh brief` itself.
+Wheelhouse, but the agent can't run `wh` itself. So the hub, wherever
+the start comes from (the apps, the phone, `wh start --host`), writes for
+it:
+
+- **Its first prompt** is the task, then the docket's brief: the intent,
+  the other agents, decisions in force, checks, the repo's notes and what
+  was said lately, held to 16 KB, saying where it's cut. The apps' "Read
+  wh brief D-12, then …" becomes the task alone; images are named and
+  described, never given as paths on this Mac. The record keeps your
+  prompt as you wrote it.
+- **Messages** end by asking it to answer in its pane, which Wheelhouse
+  follows, instead of `wh reply`; options are answered by number or
+  words, and a long message is cut, saying so, instead of pointing at
+  `wh read`.
+
+Agents on this Mac get exactly what they always have. A start on a Rex
+host the hub doesn't reach now is refused at once; one that fails as the
+pane opens drops the docket it made, with the reason on its record.
 
 ```sh
 curl -s http://127.0.0.1:7500/api/hosts                       # every host, and whether it's ready

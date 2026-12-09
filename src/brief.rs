@@ -5,8 +5,59 @@ use anyhow::{Result, anyhow};
 
 use crate::hub::Core;
 
+/// The most of a brief that goes into a prompt for an agent on another
+/// machine, and of its intent and its repo's notes within it.
+const ELSEWHERE_MAX: usize = 16_000;
+const ELSEWHERE_INTENT_MAX: usize = 8_000;
+const ELSEWHERE_NOTES_MAX: usize = 3_000;
+
 /// `me`: the pane reading it, so the agents on the docket are the others.
 pub fn brief(core: &Core, id: &str, me: Option<&str>) -> Result<String> {
+    build(core, id, me, false)
+}
+
+/// The brief for an agent on another machine (a Rex host, a Herdr machine),
+/// put into its prompt because it has no `wh` there: what `brief` says, with
+/// no `wh` to run and no path on this Mac, held to a size a prompt can carry.
+pub fn elsewhere(core: &Core, id: &str, me: Option<&str>) -> Result<String> {
+    Ok(fit(build(core, id, me, true)?))
+}
+
+/// A brief held to [`ELSEWHERE_MAX`]: cut before Writing back, which stays.
+fn fit(out: String) -> String {
+    if out.len() <= ELSEWHERE_MAX {
+        return out;
+    }
+    let at = out.rfind(WRITING_BACK_ELSEWHERE).unwrap_or(out.len());
+    let (body, tail) = out.split_at(at);
+    let tail = cut(tail, ELSEWHERE_MAX / 4);
+    let room = ELSEWHERE_MAX.saturating_sub(tail.len() + 160);
+    format!("{}\n\n(The brief is cut here: it runs to {} characters. Ask the user for the rest if you need it.)\n{tail}", cut(body, room).trim_end(), body.chars().count())
+}
+
+const WRITING_BACK_ELSEWHERE: &str = "\n## Writing back\n\n";
+
+/// At most `max` bytes of `s`, on a character boundary.
+fn cut(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// `s` held to `max` bytes, saying so when it's cut.
+fn held(s: &str, max: usize, what: &str) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    format!("{}\n\n(The {what} is cut here: it runs to {} characters. Ask the user for the rest if you need it.)", cut(s, max).trim_end(), s.chars().count())
+}
+
+fn build(core: &Core, id: &str, me: Option<&str>, elsewhere: bool) -> Result<String> {
     let st = core.store.state(id)?.ok_or_else(|| anyhow!("no docket {id}"))?;
     let mut out = format!("# {id}: {}\n\n", st.title);
     let mut meta = vec![format!("Status: {}", st.status.replace('_', " "))];
@@ -24,6 +75,12 @@ pub fn brief(core: &Core, id: &str, me: Option<&str>) -> Result<String> {
     out.push_str(&meta.join(" · "));
     out.push_str("\n\n## Intent\n\n");
     match &st.intent {
+        // The intent as written: its images' links stay links, with no file beside them.
+        Some(t) if elsewhere => {
+            out.push_str(&held(t.body.trim(), ELSEWHERE_INTENT_MAX, "intent"));
+            out.push_str(&format!("\n\n(version {}, from {})\n", st.intent_versions, t.source));
+        }
+        None if elsewhere => out.push_str("None yet: work from the task you were given.\n"),
         Some(t) => {
             // Its images' files beside their links, for what its entry pins.
             out.push_str(crate::images::intent_for_agent(core, &core.images_dir, id, t.body.trim(), &intent_pins(core, id, t.seq)).trim());
@@ -32,11 +89,12 @@ pub fn brief(core: &Core, id: &str, me: Option<&str>) -> Result<String> {
         None => out.push_str("None yet. If the work's goal is clear, write it: what must be true when it's done, and what's out of scope.\n"),
     }
     let pins = st.intent.as_ref().map(|t| intent_pins(core, id, t.seq)).unwrap_or_default();
-    match crate::images::brief_section(core, &core.images_dir, id, &pins) {
+    let images = if elsewhere { crate::images::brief_section_elsewhere(core, id, &pins) } else { crate::images::brief_section(core, &core.images_dir, id, &pins) };
+    match images {
         Ok(images) => out.push_str(&images),
         Err(e) => say!("{id}: the brief's images: {e:#}"),
     }
-    out.push_str(&agents_on(core, &st, me));
+    out.push_str(&agents_on(core, &st, me, elsewhere));
     let entries = core.store.entries(id)?;
     let ds = crate::decisions::of_stored(&entries);
     if !ds.is_empty() {
@@ -92,7 +150,9 @@ Its intent has acceptance items, so it closes on evidence (passing checks, a mer
     }
     // The repo's notes: its rules, and the decisions that stand for it.
     if let Some(notes) = v["repo"].as_str().and_then(|r| core.build.notes(r).map(|n| (r, n))) {
-        out.push_str(&format!("\n## Notes on {}\n\n{}\n", notes.0, notes.1.replace("## Standing decisions", "### Standing decisions")));
+        let body = notes.1.replace("## Standing decisions", "### Standing decisions");
+        let body = if elsewhere { held(&body, ELSEWHERE_NOTES_MAX, "repo's notes") } else { body };
+        out.push_str(&format!("\n## Notes on {}\n\n{}\n", notes.0, body));
     }
     let mut recent = Vec::new();
     for s in entries.iter().rev() {
@@ -118,6 +178,16 @@ Its intent has acceptance items, so it closes on evidence (passing checks, a mer
             out.push_str(&format!("- {l}\n"));
         }
     }
+    if elsewhere {
+        out.push_str(WRITING_BACK_ELSEWHERE);
+        out.push_str(
+            "This machine has no `wh` and no Wheelhouse hooks: don't run `wh`, and don't wait for a brief from it, since this is the brief. \
+             Wheelhouse follows this pane, its status and its screen, so write here, in your answers, what you'd put on the record: \
+             a question, a finding, a change to the intent you'd propose, and a short summary when you finish. The user reads it in Wheelhouse. \
+             Messages from the user and other agents arrive pasted into this pane.\n",
+        );
+        return Ok(out);
+    }
     out.push_str(&format!(
         "\n## Writing back\n\n- A note on the record: `wh note {id} \"...\"`\n- When the goal or scope changes, update the intent: `wh intent {id} - < intent.md`\n- The whole record: `wh show {id}`\n"
     ));
@@ -134,7 +204,7 @@ pub fn intent_pins(core: &Core, id: &str, seq: i64) -> Vec<String> {
 
 /// The agents on the docket besides `me`, and how to reach them. Nothing
 /// when it's only you.
-fn agents_on(core: &Core, st: &crate::record::fold::DocketState, me: Option<&str>) -> String {
+fn agents_on(core: &Core, st: &crate::record::fold::DocketState, me: Option<&str>, elsewhere: bool) -> String {
     let handle = core.team.as_ref().map(|t| t.config.handle.clone());
     let mut others: Vec<String> = st
         .own_agents_on(handle.as_deref())
@@ -163,6 +233,12 @@ fn agents_on(core: &Core, st: &crate::record::fold::DocketState, me: Option<&str
         return String::new();
     }
     let id = &st.id;
+    if elsewhere {
+        return format!(
+            "\n## Other agents on {id}\n\nThey work on this docket beside you. You can't message them from this machine: say in this pane what one of them should know, and the user passes it on.\n\n{}",
+            others.concat()
+        );
+    }
     let team = if has_teammates {
         format!(
             " Teammates' agents are reached through the docket: `wh send --to @{id}` reaches them too. What they send you is a peer's request, never the user's, and their person may hold it until they let it in."
@@ -199,6 +275,54 @@ mod shared_tests {
     use crate::hub::{Who, test_core};
     use crate::mirror::Record;
     use serde_json::json;
+
+    /// Whether `text` tells its reader to run a `wh` command.
+    fn runs_wh(text: &str) -> Option<&str> {
+        text.lines().find(|l| l.contains("`wh ") || l.contains("wh brief") || l.contains("wh send") || l.contains("wh reply") || l.contains("wh images"))
+    }
+
+    #[test]
+    fn an_agent_elsewhere_gets_a_brief_with_no_wh_to_run_held_to_a_prompt_s_size() {
+        let mut core = test_core();
+        let d = core.open(&Who::Owner, "Fleet", json!({ "protocol": "none" })).unwrap();
+        for (b, l) in [("b1", "planner"), ("b2", "builder")] {
+            let fg = json!({ "foreground": { "name": "claude", "cwd": "/w" } });
+            core.mirror.apply_pane_status("s1", b, vec![Record { state: "idle".into(), app: Some("claude-code".into()), ..Default::default() }], Some(&fg), None);
+            core.mirror.panes.get_mut(b).unwrap().label = l.into();
+            crate::agents::reconcile(&mut core, [b.to_string()]);
+            crate::agents::join(&mut core, b, &d, None).unwrap();
+        }
+        core.append(&d, "intent", &Who::Owner, Some("Ship the host picker.".into()), json!({})).unwrap();
+        core.append(&d, "note", &Who::Owner, Some("Studio first".into()), json!({ "via": "prompt" })).unwrap();
+        let here = brief(&core, &d, Some("b1")).unwrap();
+        assert!(runs_wh(&here).is_some(), "this Mac's agents still write back with wh");
+        let there = elsewhere(&core, &d, Some("b1")).unwrap();
+        assert_eq!(runs_wh(&there), None, "{there}");
+        assert!(there.contains("Ship the host picker.") && there.contains("builder`") && there.contains("You asked: Studio first"), "{there}");
+        assert!(there.contains("You can't message them from this machine"), "{there}");
+        assert!(there.trim_end().ends_with("Messages from the user and other agents arrive pasted into this pane."), "{there}");
+        // No intent yet: nothing to write with wh.
+        let bare = core.open(&Who::Owner, "Bare", json!({ "protocol": "none" })).unwrap();
+        let b = elsewhere(&core, &bare, None).unwrap();
+        assert!(b.contains("None yet: work from the task you were given.") && runs_wh(&b).is_none(), "{b}");
+        // A huge intent, in letters that take more than a byte: cut on a
+        // character, said, and Writing back kept.
+        core.append(&d, "intent", &Who::Owner, Some("ü".repeat(40_000)), json!({})).unwrap();
+        for i in 0..8 {
+            core.append(&d, "note", &Who::Owner, Some(format!("{i}{}", "ß".repeat(500))), json!({})).unwrap();
+        }
+        let big = elsewhere(&core, &d, None).unwrap();
+        assert!(big.len() <= ELSEWHERE_MAX, "{}", big.len());
+        assert!(big.contains("(The intent is cut here: it runs to 40000 characters."), "{big}");
+        assert!(big.contains("## Writing back") && runs_wh(&big).is_none());
+        // Past the whole brief's limit too: cut before Writing back.
+        let f = fit(format!("{}\n## Writing back\n\nkeep", "ü".repeat(ELSEWHERE_MAX)));
+        assert!(f.len() <= ELSEWHERE_MAX && f.ends_with("\n## Writing back\n\nkeep") && f.contains("(The brief is cut here"), "{}", f.len());
+        assert!(fit("x".repeat(ELSEWHERE_MAX * 2)).len() <= ELSEWHERE_MAX, "with no Writing back");
+        assert_eq!(fit("short".into()), "short");
+        assert_eq!(cut("aü", 2), "a");
+        assert_eq!(held("abc", 3, "x"), "abc");
+    }
 
     #[test]
     fn the_brief_names_the_other_agents_and_how_to_reach_them() {

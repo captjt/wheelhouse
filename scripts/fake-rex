@@ -14,7 +14,9 @@
 # "label", "blocks": [{"block_id", "label", "cwd", "process", "records": [...]}]}]}],
 # "previews": {"<item id>": "markdown"}, "home": "/Users/you", "restarts": 0,
 # "hosts": {"<label>": {"home", "sessions": [...]}}}. Adding to "restarts"
-# ends the event stream, as a server restart does. Records are program
+# ends the event stream, as a server restart does; "fail_open": true makes
+# opening a session or a pane fail, as a server that goes away mid-start.
+# A pane keeps the words it runs in "argv". Records are program
 # status records. Each of "hosts" is another Rex server, reached with -S:
 # what's read and written then is that host's part. A pane's list_dir lists
 # real folders: "~" is its server's "home", a folder on this Mac.
@@ -45,9 +47,12 @@ edit() { # filter [jq args...]
 
 # A new pane runs an agent that's ready for its prompt: idle, as Claude Code
 # reports itself once it's up.
-pane_json() { # block label cwd
-  jq -nc --arg b "$1" --arg l "$2" --arg c "$3" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-    '{block_id: $b, label: $l, cwd: $c, process: "claude", records: [{state: "idle", app: "claude-code", updated_at: $at}]}'
+pane_json() { # block label cwd [argv...]: what it runs, word for word, for a test to read
+  local b=$1 l=$2 c=$3
+  shift 3
+  jq -nc --arg b "$b" --arg l "$l" --arg c "$c" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    --argjson argv "$(printf '%s\0' "$@" | jq -Rsc 'split("\u0000")[:-1]')" \
+    '{block_id: $b, label: $l, cwd: $c, process: "claude", argv: $argv, records: [{state: "idle", app: "claude-code", updated_at: $at}]}'
 }
 
 # jq over this server's part of the world: $w.
@@ -115,9 +120,12 @@ case "${1:-}" in
       case $1 in -c) cwd=$2; shift ;; --window) label=$2; shift ;; esac
       shift
     done
+    [ "${1:-}" = -- ] && shift
+    # A server that goes away as the pane opens ("fail_open": true).
+    if [ "$(q '$w.fail_open // false')" = true ]; then echo "rex: the server went away" >&2; exit 1; fi
     n=$RANDOM
     sid="session:$name" wid="window:$label-$n" bid="block:$label-$n"
-    pane=$(pane_json "$bid" "$label" "$cwd")
+    pane=$(pane_json "$bid" "$label" "$cwd" "$@")
     edit '.sessions += [{session_id: $s, label: $n, windows: [{window_id: $wi, label: $l, blocks: [$p]}]}]' \
       --arg s "$sid" --arg n "$name" --arg wi "$wid" --arg l "$label" --argjson p "$pane"
     jq -nc --arg s "$sid" --arg wi "$wid" --arg b "$bid" '{session_id: $s, initial_windows: [{window_id: $wi, block_ids: [$b]}]}'
@@ -130,9 +138,12 @@ case "${1:-}" in
       case $1 in -s) sid=$2; shift ;; --label) label=$2; shift ;; -c) cwd=$2; shift ;; -b) anchor=$2; shift ;; esac
       shift
     done
+    [ "${1:-}" = -- ] && shift
+    # A server that goes away as the pane opens ("fail_open": true).
+    if [ "$(q '$w.fail_open // false')" = true ]; then echo "rex: the server went away" >&2; exit 1; fi
     n=$RANDOM
     bid="block:$label-$n"
-    pane=$(pane_json "$bid" "$label" "$cwd")
+    pane=$(pane_json "$bid" "$label" "$cwd" "$@")
     if [ -n "$anchor" ]; then
       # Beside the anchor, in its window.
       wid=$(q '[$w.sessions[] | select(.session_id == $s) | .windows[] | select(any(.blocks[]; .block_id == $a)) | .window_id][0]' --arg s "$sid" --arg a "$anchor" | jq -r .)
