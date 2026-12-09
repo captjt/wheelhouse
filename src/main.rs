@@ -1780,6 +1780,14 @@ fn runtime_line(r: &Value) -> String {
     s
 }
 
+/// Who wrote an entry, as `wh show` says it: the actor the entry signs
+/// (`claude-code@mbp`, `hub@local`, `you`), never its key's name, which is
+/// this Mac's label for the key (`agent-claude-code@local` signs
+/// `claude-code@mbp` too, once the hub has a node id).
+fn who_wrote(e: &Value) -> &str {
+    e["actor"]["id"].as_str().filter(|s| !s.is_empty()).unwrap_or("?")
+}
+
 fn truncate(s: &str, n: usize) -> String {
     if s.chars().count() <= n { s.to_string() } else { format!("{}…", s.chars().take(n - 1).collect::<String>()) }
 }
@@ -1835,7 +1843,7 @@ fn show(d: &str) -> Result<()> {
             e["seq"],
             e["kind"].as_str().unwrap_or_default(),
             e["mark"].as_str().unwrap_or_default(),
-            e["key"].as_str().unwrap_or("?").trim_start_matches("agent-"),
+            who_wrote(e),
             truncate(&detail, 70)
         );
     }
@@ -1913,6 +1921,18 @@ fn verify_file(file: &std::path::Path) -> Result<()> {
 #[cfg(test)]
 mod cli_tests {
     use super::*;
+
+    #[test]
+    fn wh_show_names_the_actor_an_entry_signs_not_its_key() {
+        // An entry after the switch: the same key, a new actor.
+        let after = serde_json::json!({ "actor": { "type": "agent", "id": "claude-code@mbp" }, "key": "agent-claude-code@local" });
+        let before = serde_json::json!({ "actor": { "type": "agent", "id": "claude-code@local" }, "key": "agent-claude-code@local" });
+        let hub = serde_json::json!({ "actor": { "type": "hub", "id": "hub@studio" }, "key": "hub" });
+        let you = serde_json::json!({ "actor": { "type": "person", "id": "you" }, "key": "owner" });
+        assert_eq!([who_wrote(&after), who_wrote(&before), who_wrote(&hub), who_wrote(&you)], ["claude-code@mbp", "claude-code@local", "hub@studio", "you"]);
+        assert_eq!(who_wrote(&serde_json::json!({ "key": "owner" })), "?");
+        assert_eq!(who_wrote(&serde_json::json!({ "actor": { "id": "" } })), "?");
+    }
 
     #[test]
     fn a_docket_or_a_pane_never_leaves_its_place_in_a_url() {

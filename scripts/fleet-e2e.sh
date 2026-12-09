@@ -144,6 +144,12 @@ until_ "the agent isn't back on $A after the restart" sh -c "[ \"\$(curl -fsS $(
 as mbp env REX_BLOCK=block:agent-1 "$wh" note "$A" "after" >/dev/null || fail "the agent's note after"
 actors mbp "$A" | jq -e '.[-1] == "claude-code@mbp" and (map(select(. == "hub@local")) | length) >= 1' >/dev/null || fail "actors on $A: $(actors mbp "$A")"
 actors mbp "$D3" | jq -e '. == ["you"]' >/dev/null || fail "actors on $D3: $(actors mbp "$D3")"
+# wh show says who wrote each entry by its actor, never its key's name:
+# the same key signs claude-code@local before and claude-code@mbp after.
+as mbp "$wh" show "$A" >"$t/show" || fail "wh show $A"
+grep "note .* claude-code@local .*before" "$t/show" >/dev/null || fail "wh show: the note before isn't claude-code@local: $(cat "$t/show")"
+grep "note .* claude-code@mbp .*after" "$t/show" >/dev/null || fail "wh show: the note after isn't claude-code@mbp: $(cat "$t/show")"
+grep "hub@local" "$t/show" >/dev/null || fail "wh show: no hub@local: $(cat "$t/show")"
 # A new agent's pane: the hub opens its docket, as hub@mbp.
 jq --arg c "$t/mbp/code" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '.sessions[0].windows[0].blocks += [{block_id: "block:agent-2", label: "second", cwd: $c, process: "claude",
   records: [{state: "idle", app: "claude-code", updated_at: $at}]}]' "$t/mbp/rex.json" >"$t/mbp/rex.tmp" && mv "$t/mbp/rex.tmp" "$t/mbp/rex.json"
