@@ -292,7 +292,7 @@ export function StartAgent({ id, prompt, onClose }: { id: string; prompt?: strin
       </div>
       <div className="nd-foot">
         <span className="muted small nd-hint">
-          {where(hub.state, host)}, named {id}. The agent works on this docket and reads its intent.
+          {where(hub.state, host)}, named {id}. The agent works on this docket and reads its intent.{noWh(host)}
         </span>
         <span className="spacer" />
         <button className="btn btn-primary nd-go" disabled={!cwd.trim() || busy} onClick={startIt}>
@@ -309,6 +309,12 @@ function where(s: Parameters<typeof spawnRuntime>[0], host: string): string {
   if (kind === "herdr") return `A new terminal on ${name}, in Herdr's wheelhouse space`;
   if (kind === "rex") return `A new tab in ${name}'s wheelhouse session, in Rex`;
   return `A new tab in ${spawnRuntime(s)}'s wheelhouse session`;
+}
+
+/** What an agent on another machine gets instead of `wh`: the hub puts its brief in its prompt. */
+function noWh(host: string): string {
+  const name = host.includes(":") ? host.split(/:(.*)/s)[1] : "";
+  return name ? ` ${name} has no wh: Wheelhouse puts the docket's brief in its first prompt, and it answers messages in its pane.` : "";
 }
 
 /** Which agent to start: one button each. */
@@ -418,7 +424,7 @@ export function NewDocket({ onClose, linear, agent, call, docket }: { onClose: (
           <AppPicker app={app} onPick={setApp} />
         </div>
         <div className="nd-foot">
-          <span className="muted small nd-hint">{where(hub.state, host)}, named after the docket.</span>
+          <span className="muted small nd-hint">{where(hub.state, host)}, named after the docket.{noWh(host)}</span>
           <span className="spacer" />
           <button className="btn btn-primary nd-go" disabled={!cwd.trim() || busy} onClick={startIt}>
             {busy ? "Starting…" : "Start agent"} <Kbd>⌘↩</Kbd>

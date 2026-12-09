@@ -189,6 +189,9 @@ struct AgentRef: Hashable {
     var rexSession: String { j["rex_session"].str ?? "" }
     var pane: String { j["pane"].str ?? "" }
     var cwd: String? { j["cwd"].text }
+    /// Where it runs: `local`, `rex:<host>` or `herdr:<machine>` (none from an older hub: this Mac).
+    var host: String? { j["host"].text }
+    var isLocal: Bool { host == nil || host == "local" }
 }
 
 struct LinearRef: Hashable, Identifiable {

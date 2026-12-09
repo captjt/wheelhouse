@@ -424,11 +424,13 @@ static HOST_TERMINALS: std::sync::Mutex<std::collections::BTreeMap<String, (Stri
 
 /// What `list_dir` answered, as a host's listing: folders only, not hidden.
 fn listing_of(v: &Value) -> Result<crate::hosts::Listing> {
-    let abs = v["path"].as_str().filter(|p| p.starts_with('/')).context("it didn't say which folder")?;
-    let mut l = crate::hosts::Listing { abs: abs.to_string(), home: v["home"].as_str().unwrap_or_default().to_string(), ..Default::default() };
+    // What a host says is untrusted: nothing that hides or reorders what's shown (crate::hosts::hides).
+    let abs = v["path"].as_str().filter(|p| p.starts_with('/') && !p.chars().any(crate::hosts::hides)).context("it didn't say which folder")?;
+    let home = v["home"].as_str().filter(|h| !h.chars().any(crate::hosts::hides)).unwrap_or_default();
+    let mut l = crate::hosts::Listing { abs: abs.to_string(), home: home.to_string(), ..Default::default() };
     for e in v["entries"].as_array().into_iter().flatten() {
         let Some(n) = e["name"].as_str() else { continue };
-        if e["file"].as_bool() == Some(true) || n.starts_with('.') || n.contains('/') || n.chars().any(char::is_control) {
+        if e["file"].as_bool() == Some(true) || n.starts_with('.') || !crate::hosts::ok_name(n) {
             continue;
         }
         if l.dirs.len() >= 400 {
@@ -979,12 +981,13 @@ mod tests {
         assert_eq!(host_label(&json!({ "host": {} })), None);
         let l = listing_of(&json!({
             "path": "/home/jt", "home": "/home/jt", "status": "ok", "truncated": true,
-            "entries": [{ "name": "git" }, { "name": ".cache" }, { "name": "notes.txt", "file": true }, { "name": "a/b" }]
+            "entries": [{ "name": "git" }, { "name": ".cache" }, { "name": "notes.txt", "file": true }, { "name": "a/b" }, { "name": "cod\u{202E}gnp.exe" }, { "name": ".." }]
         }))
         .unwrap();
         assert_eq!(l.dirs, vec![("git".to_string(), false)]);
         assert!(l.more && l.abs == "/home/jt");
         assert!(listing_of(&json!({ "status": "ok", "entries": [] })).is_err(), "no folder named: never /");
+        assert!(listing_of(&json!({ "path": "/home/\u{202E}x", "entries": [] })).is_err(), "a folder that would show as another");
     }
 
     #[tokio::test]

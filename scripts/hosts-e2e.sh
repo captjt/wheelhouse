@@ -125,6 +125,10 @@ jq -e --arg c "$t/dgx/git/app" '.terminals[] | select(.address == "dgx/t1") | .c
 until_ "the agent on dgx isn't followed" has --arg d "$D_DGX" '.agents[] | select(.block == "herdr:dgx/t1" and .docket == $d and .host == "dgx")'
 api "$base/api/dockets/$D_DGX" | jq -e '.docket.agent.host == "herdr:dgx"' >/dev/null || fail "$D_DGX's record doesn't say dgx: $(api "$base/api/dockets/$D_DGX" | jq -c '.docket.agent')"
 ok "$D_DGX: herdr:dgx/t1 in dgx's ~/git/app, followed, its record on herdr:dgx"
+p=$(jq -r '.terminals[] | select(.address == "dgx/t1") | .argv[-1]' "$t/hc.json")
+grep -q '^Fix the flaky test' <<<"$p" && grep -q "docket $D_DGX, on dgx" <<<"$p" && grep -q '^## Writing back' <<<"$p" || fail "dgx's agent wasn't given its brief: $p"
+grep -Eq 'wh (brief|reply|send|read|note|intent|images)' <<<"$p" && fail "dgx's agent was told to run wh: $p"
+ok "its first prompt: the task, then $D_DGX's brief, with no wh to run"
 
 step "an agent on the Rex host"
 r=$(curl -sS -H "x-wheelhouse: 1" -H "content-type: application/json" -X POST "$base/api/agents/start" -d '{"app": "claude-code", "host": "rex:studio", "cwd": "~/git/app", "prompt": "Ship it"}'); jq -e .docket <<<"$r" >/dev/null || fail "starting on studio: $r"
@@ -144,6 +148,46 @@ set_studio "$B_STUDIO" '[{state: "blocked", kind: "permission", app: "claude-cod
 until_ "its prompt didn't reach its docket" has --arg b "$B_STUDIO" '.agents[] | select(.block == $b and .state == "blocked")'
 until_ "its prompt isn't in asks" has --arg d "$D_STUDIO" '.asks[] | select(.docket == $d)'
 ok "a message typed in on studio, and its prompt on $D_STUDIO's asks"
+pasted=$(jq -r --arg b "$B_STUDIO" '[.hosts.studio.pasted[] | select(.block == $b and (.text | contains("bump the version")))][0].text' "$t/rex.json")
+grep -q 'Answer here, in this pane' <<<"$pasted" && ! grep -q 'wh reply' <<<"$pasted" || fail "studio's message tells it to run wh: $pasted"
+"$wh" send --to block:planner-1 "Also check the docs" >/dev/null || fail "sending to this Mac's planner"
+until_ "the message didn't reach the planner" jq -e '[.pasted[] | select(.text | contains("check the docs") and contains("wh reply"))] | length == 1' "$t/rex.json"
+ok "studio's agent answers in its pane; this Mac's planner still replies with wh reply"
+
+step "an agent on studio for a docket you have, as the apps start one"
+D_HAVE=$(api -X POST "$base/api/dockets" -d '{"title": "Port the parser"}' | jq -r .docket)
+printf 'Port the parser to the new grammar.\n' | "$wh" intent "$D_HAVE" - >/dev/null || fail "the intent for $D_HAVE"
+r=$(api -X POST "$base/api/agents/start" -d "{\"app\": \"claude-code\", \"host\": \"rex:studio\", \"cwd\": \"~/git/notes\", \"docket\": \"$D_HAVE\", \"prompt\": \"Read wh brief $D_HAVE, then work on its intent.\"}") || fail "starting on $D_HAVE"
+B_HAVE=$(jq -r .block <<<"$r")
+p=$(jq -r --arg b "$B_HAVE" '.hosts.studio.sessions[].windows[].blocks[] | select(.block_id == $b) | .argv[-1]' "$t/rex.json")
+grep -q "^Work on the docket's intent" <<<"$p" && grep -q 'Port the parser to the new grammar.' <<<"$p" && grep -q 'This machine has no `wh`' <<<"$p" || fail "its prompt: $p"
+grep -Eq 'wh (brief|reply|send|read|note|intent|images)' <<<"$p" && fail "it was told to run wh: $p"
+argv=$(jq -c --arg b "$B_HAVE" '.hosts.studio.sessions[].windows[].blocks[] | select(.block_id == $b) | .argv[:-1]' "$t/rex.json")
+[ "$argv" = '["/bin/sh","-c","exec \"${SHELL:-/bin/sh}\" -i -l -c '"'"'exec \"$@\"'"'"' sh \"$@\"","sh","claude","--"]' ] || fail "its command: $argv"
+api "$base/api/dockets/$D_HAVE" | jq -e '[.entries[] | select(.kind == "note" and .data.via == "prompt")][-1].body | startswith("Read wh brief")' >/dev/null ||
+  fail "the record doesn't keep what you asked as you asked it"
+ok "$D_HAVE: its intent in the prompt, the app's 'Read wh brief' turned into the task, through studio's login shell"
+r=$(api -X POST "$base/api/agents/start" -d "{\"app\": \"claude-code\", \"host\": \"herdr:dgx\", \"cwd\": \"~/git/notes\", \"docket\": \"$D_HAVE\"}") || fail "starting idle on dgx"
+p=$(jq -r '.terminals[-1].argv[-1]' "$t/hc.json")
+grep -q "^There's no task yet" <<<"$p" && grep -q 'Port the parser to the new grammar.' <<<"$p" && grep -q "You asked: Work on the docket's intent" <<<"$p" || fail "the idle agent's prompt: $p"
+grep -Eq 'wh (brief|reply|send|read|note|intent|images)' <<<"$p" && fail "the idle agent was told to run wh: $p"
+ok "one more on $D_HAVE, on dgx with no task: the brief and to wait, and what was asked before without its wh"
+
+step "a host that's away, and one that goes away as the agent starts"
+n0=$(state | jq '.dockets | length')
+set_studio_world() { until mkdir "$t/rex.json.lock" 2>/dev/null; do sleep 0.05; done; jq "$1" "$t/rex.json" >"$t/rex.tmp" && mv "$t/rex.tmp" "$t/rex.json"; rmdir "$t/rex.json.lock"; }
+set_studio_world '.hosts.studio.fail_open = true'
+r=$(curl -sS -H 'x-wheelhouse: 1' -H 'content-type: application/json' -w '\n%{http_code}' -X POST "$base/api/agents/start" -d '{"app": "claude-code", "host": "rex:studio", "cwd": "~/git/app", "prompt": "Never starts"}')
+[ "$(tail -1 <<<"$r")" = 400 ] && grep -q 'went away' <<<"$r" || fail "a failed start wasn't refused: $r"
+D_GONE=$(state | jq -r '[.dockets[] | select(.title == "Never starts")][0].id')
+[ -n "$D_GONE" ] && [ "$D_GONE" != null ] || fail "no docket for the failed start"
+api "$base/api/dockets/$D_GONE" | jq -e '.docket.status == "dropped" and ([.entries[] | select(.kind == "note") | .body] | any(startswith("Its agent didn'"'"'t start")))' >/dev/null ||
+  fail "$D_GONE isn't dropped with the reason: $(api "$base/api/dockets/$D_GONE" | jq -c '{s: .docket.status, n: [.entries[] | select(.kind == "note") | .body]}')"
+set_studio_world '.hosts.studio.fail_open = false'
+code_unknown=$(code -X POST "$base/api/agents/start" -d '{"app": "claude-code", "host": "rex:nowhere", "cwd": "/tmp", "prompt": "x"}')
+[ "$code_unknown" = 400 ] || fail "a host Wheelhouse doesn't follow wasn't refused: $code_unknown"
+[ "$(state | jq '.dockets | length')" = $((n0 + 1)) ] || fail "a refused start left a docket"
+ok "the start that failed on studio dropped its docket ($D_GONE), saying why; an unknown host refused before any docket"
 
 # --- A restart ------------------------------------------------------------------
 
@@ -160,6 +204,13 @@ sleep 9 # past the grace an agent gets before its docket lets it go
 api "$base/api/dockets/$D_STUDIO" | jq -e '.docket.status == "in_progress" and (.docket.agents | map(select(.left == null)) | length) == 1' >/dev/null || fail "$D_STUDIO was let go: $(api "$base/api/dockets/$D_STUDIO" | jq -c '.docket | {status, agents}')"
 grep -q "release.*$B_STUDIO\|$B_STUDIO.*pane closed" "$t/hub.log" && fail "the hub released $B_STUDIO"
 ok "$D_STUDIO keeps its agent while studio is away"
+n0=$(state | jq '.dockets | length')
+s0=$(date +%s)
+r=$(curl -sS -H 'x-wheelhouse: 1' -H 'content-type: application/json' -w '\n%{http_code}' -X POST "$base/api/agents/start" -d '{"app": "claude-code", "host": "rex:studio", "cwd": "~/git/app", "prompt": "While away"}')
+[ "$(tail -1 <<<"$r")" = 400 ] && grep -q 'studio' <<<"$r" || fail "a start on studio while it's away wasn't refused: $r"
+[ $(($(date +%s) - s0)) -lt 5 ] || fail "the refusal waited on the host"
+[ "$(state | jq '.dockets | length')" = "$n0" ] || fail "a start refused while studio is away left a docket"
+ok "a start on studio while it's away: refused at once, no docket left"
 
 echo
 echo "Hosts: every step passed."

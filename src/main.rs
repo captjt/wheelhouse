@@ -258,6 +258,10 @@ enum Cmd {
         dir: String,
         #[arg(long)]
         title: Option<String>,
+        /// Where: `local` (this Mac), `rex:<host>` or `herdr:<machine>`, as
+        /// GET /api/hosts lists them. On another host, -C is a folder there.
+        #[arg(long)]
+        host: Option<String>,
         prompt: Option<String>,
     },
     /// Show the user an app this pane serves on PORT, on the tailnet, with a
@@ -640,8 +644,15 @@ fn main() {
         Some(Cmd::Intent { docket, text }) => intent(&normalize(&docket), text),
         Some(Cmd::Brief { docket }) => brief(docket.as_deref().map(normalize)),
         Some(Cmd::SetupLinear) => linear::setup(),
-        Some(Cmd::Start { codex, agy, pi, docket, dir, title, prompt }) => {
-            let cwd = std::fs::canonicalize(&dir).map(|p| p.to_string_lossy().into_owned()).unwrap_or(dir);
+        Some(Cmd::Start { codex, agy, pi, docket, dir, title, host, prompt }) => {
+            // A folder on another host is that host's: never resolved here.
+            let here = host.as_deref().is_none_or(|h| h.trim().is_empty() || h.trim() == "local");
+            // No -C for another host: its home, not this shell's folder.
+            let cwd = match (here, dir.as_str()) {
+                (true, _) => std::fs::canonicalize(&dir).map(|p| p.to_string_lossy().into_owned()).unwrap_or(dir),
+                (false, ".") => "~".to_string(),
+                (false, _) => dir,
+            };
             let prompt = match prompt.as_deref() {
                 Some("-") => text_or_stdin(prompt.clone()).ok(),
                 _ => prompt,
@@ -655,16 +666,19 @@ fn main() {
             } else {
                 ("claude-code", "Claude Code")
             };
-            client::json("POST", "/api/agents/start", Some(&json!({ "app": app, "cwd": cwd, "prompt": prompt, "title": title, "docket": docket.as_deref().map(normalize) }))).map(
-                |v| {
-                    let beside = match v["others"].as_u64().unwrap_or(0) {
-                        0 => String::new(),
-                        1 => ", beside 1 other agent".into(),
-                        n => format!(", beside {n} other agents"),
-                    };
-                    println!("{label} started in {}: {}{beside}", v["docket"].as_str().unwrap_or("?"), v["pane"].as_str().unwrap_or("?"))
-                },
+            client::json(
+                "POST",
+                "/api/agents/start",
+                Some(&json!({ "app": app, "cwd": cwd, "prompt": prompt, "title": title, "docket": docket.as_deref().map(normalize), "host": host })),
             )
+            .map(|v| {
+                let beside = match v["others"].as_u64().unwrap_or(0) {
+                    0 => String::new(),
+                    1 => ", beside 1 other agent".into(),
+                    n => format!(", beside {n} other agents"),
+                };
+                println!("{label} started in {}: {}{beside}", v["docket"].as_str().unwrap_or("?"), v["pane"].as_str().unwrap_or("?"))
+            })
         }
         Some(Cmd::Skill { action }) => skill(action.as_deref()),
         Some(Cmd::Import { from, force }) => match from.as_str() {

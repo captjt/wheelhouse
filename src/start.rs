@@ -40,6 +40,16 @@ fn expand(cwd: &str) -> String {
 pub async fn start(shared: &Shared, app: &str, cwd: &str, prompt: Option<&str>, title: Option<&str>, docket: Option<&str>, host: Option<&str>) -> Result<Value> {
     let (bin, app) = program(app)?;
     let host = crate::hosts::Host::parse(host.unwrap_or(""))?;
+    // A Rex host its follower doesn't reach now: said at once, not after
+    // `rex -S` gives up.
+    if let Host::Rex(h) = &host {
+        let link = shared.lock().mirror.host_links.get(h).cloned();
+        match link {
+            Some(l) if l.connected => {}
+            Some(l) => bail!("{h} isn't reached now{}: start it on another host, or once it's back", l.error.map(|e| format!(" ({e})")).unwrap_or_default()),
+            None => bail!("{h} isn't followed yet: if it's in `rex hosts`, Wheelhouse is still connecting to it, so try again in a moment"),
+        }
+    }
     let (cwd, shown) = match &host {
         Host::Local => {
             let cwd = expand(cwd);
@@ -57,13 +67,14 @@ pub async fn start(shared: &Shared, app: &str, cwd: &str, prompt: Option<&str>, 
         }
     };
     let prompt = prompt.map(str::trim).filter(|p| !p.is_empty());
-    let (docket, session, others, name) = {
+    let (docket, made, session, others, name, sent) = {
         let mut core = shared.lock();
         let (t, src) = match (title.map(str::trim).filter(|t| !t.is_empty()), prompt.and_then(agents::title_from)) {
             (Some(t), _) => (t.to_string(), "person"),
             (None, Some(t)) => (t, "prompt"),
             (None, None) => (format!("{} in {}", crate::mirror::app_name(app), shown), "pane"),
         };
+        let made = docket.is_none();
         let id = match docket {
             Some(d) => {
                 let st = core.store.state(d)?.ok_or_else(|| anyhow::anyhow!("no docket {d}"))?;
@@ -79,42 +90,69 @@ pub async fn start(shared: &Shared, app: &str, cwd: &str, prompt: Option<&str>, 
         };
         let kind = runtime_for(&host);
         let session = core.mirror.sessions.values().find(|s| s.runtime == kind && s.label == SESSION && s.host.as_deref() == host_of_session(&host)).map(|s| s.session_id.clone());
-        let others = core.store.state(&id)?.map_or(0, |st| st.agents_on().filter(|a| agents::live(&core, &a.agent.block).is_some()).count());
+        // Nothing below fails once a docket is made for this start, but the pane's opening.
+        let others = core.store.state(&id).ok().flatten().map_or(0, |st| st.agents_on().filter(|a| agents::live(&core, &a.agent.block).is_some()).count());
         let name = pane_name(&core, &id);
-        (id, session, others, name)
+        // An agent on another machine has no `wh` there: its brief comes with its prompt.
+        // Started with no task, it still gets the brief, and waits.
+        let sent = match (&host, prompt) {
+            (Host::Local, p) => p.map(str::to_string),
+            (remote, p) => {
+                let brief = crate::brief::elsewhere(&core, &id, None).unwrap_or_else(|e| {
+                    say!("{id}: the brief for an agent on {}: {e:#}", crate::hosts::host_name(remote));
+                    format!("# {id}\n\n(Wheelhouse couldn't put its brief together: ask the user for it.)\n")
+                });
+                Some(prompt_elsewhere(p, &id, &crate::hosts::host_name(remote), &brief))
+            }
+        };
+        (id, made, session, others, name, sent)
     };
     // A runtime starts the agent from its own server, with its short login
     // PATH (`rex run` from Rex Server, `hc run` from herdr-core): no nvm,
     // pyenv or the rest `.zshrc` adds, so hooks that run `node` fail. It gets your shell's PATH, as Build's and Review's do.
     let rt = runtime_for(&host).get();
-    let mut argv = match host {
-        Host::Local => {
-            let path = tokio::task::spawn_blocking(|| crate::review::agentcli::agent_path(&[])).await.context("reading your shell's PATH")?;
-            let mut v = vec!["env".to_string()];
-            // Strip the other runtime's pane variables so a leaked environment
-            // from one multiplexer never confuses hooks inside the other.
-            let unset: &[&str] = match rt.kind() {
-                crate::runtime::Kind::Herdr => &["REX_BLOCK", "REX_SESSION", "REX_CLIENT", "REX_SERVER"],
-                crate::runtime::Kind::Rex => &["HC_TERMINAL_ID", "HC_SCOPE", "HC_TERMINAL_SOCKET"],
-            };
-            for k in unset {
-                v.push("-u".into());
-                v.push((*k).into());
+    let opened = async {
+        let mut argv = match host {
+            Host::Local => {
+                let path = tokio::task::spawn_blocking(|| crate::review::agentcli::agent_path(&[])).await.context("reading your shell's PATH")?;
+                let mut v = vec!["env".to_string()];
+                // Strip the other runtime's pane variables so a leaked environment
+                // from one multiplexer never confuses hooks inside the other.
+                let unset: &[&str] = match rt.kind() {
+                    crate::runtime::Kind::Herdr => &["REX_BLOCK", "REX_SESSION", "REX_CLIENT", "REX_SERVER"],
+                    crate::runtime::Kind::Rex => &["HC_TERMINAL_ID", "HC_SCOPE", "HC_TERMINAL_SOCKET"],
+                };
+                for k in unset {
+                    v.push("-u".into());
+                    v.push((*k).into());
+                }
+                v.push(format!("PATH={path}"));
+                v.push(bin.to_string());
+                v
             }
-            v.push(format!("PATH={path}"));
-            v.push(bin.to_string());
-            v
+            // Another machine: its own login shell's PATH, not this Mac's.
+            _ => remote_argv(bin),
+        };
+        if let Some(p) = &sent {
+            argv.extend(prompt_args(app, p));
         }
-        // Another machine: its own login shell's PATH, not this Mac's.
-        _ => remote_argv(bin),
+        rt.open(session.as_deref(), SESSION, &name, &cwd, &argv, crate::runtime::Place::Tab, host.on()).await
     };
-    if let Some(p) = prompt {
-        argv.extend(prompt_args(app, p));
-    }
-    let created = rt
-        .open(session.as_deref(), SESSION, &name, &cwd, &argv, crate::runtime::Place::Tab, host.on())
-        .await
-        .with_context(|| format!("starting {bin} in {} on {}", rt.kind().title(), crate::hosts::host_name(&host)))?;
+    let created = match opened.await {
+        Ok(c) => c,
+        Err(e) => {
+            let e = e.context(format!("starting {bin} in {} on {}", rt.kind().title(), crate::hosts::host_name(&host)));
+            // A docket made for this start, with nothing on it: it goes, the reason first.
+            if made {
+                let mut core = shared.lock();
+                let note = core.append(&docket, "note", &Who::Hub, Some(format!("Its agent didn't start: {e:#}")), json!({}));
+                if let Err(x) = note.and_then(|_| core.append(&docket, "set", &Who::Hub, None, json!({ "status": "dropped" }))) {
+                    say!("{docket}: couldn't drop it after its start failed: {x:#}");
+                }
+            }
+            return Err(e);
+        }
+    };
     let mut core = shared.lock();
     let agent = AgentRef { app: app.into(), host: host.id(), block: created.block_id.clone(), rex_session: SESSION.into(), pane: name.clone(), cwd: Some(shown) };
     // The runtime may have shown the new pane to the mirror first, and it got a
@@ -132,6 +170,52 @@ pub async fn start(shared: &Shared, app: &str, cwd: &str, prompt: Option<&str>, 
         core.append(&docket, "note", &Who::Owner, Some(p.to_string()), json!({ "via": "prompt", "from": "wheelhouse", "block": created.block_id }))?;
     }
     Ok(json!({ "docket": docket, "block": created.block_id, "pane": format!("{SESSION}/{name}"), "others": others }))
+}
+
+/// The first prompt for an agent on another machine, which has no `wh`:
+/// the task, without the apps' "Read wh brief D-12, then", and the
+/// docket's brief after it. Images the prompt names by their paths on this
+/// Mac are named only.
+fn prompt_elsewhere(prompt: Option<&str>, docket: &str, host: &str, brief: &str) -> String {
+    let task = match prompt {
+        Some(p) => strip_image_paths(&crate::brief::task_of(p, docket)),
+        None => "There's no task yet: read the brief below, say in a line that you have it, and wait for the user's instructions in this pane.".into(),
+    };
+    format!(
+        "{task}\n\n---\n\nYou're working on Wheelhouse docket {docket}, on {host}. This machine has no `wh`, so the docket's brief comes with this prompt instead:\n\n{}",
+        brief.trim_end()
+    )
+}
+
+/// A prompt's images, as `crate::images::block` lists them with their paths
+/// on this Mac: named by their files' names instead, with their captions
+/// and pins kept, since an agent elsewhere can't open them.
+fn strip_image_paths(task: &str) -> String {
+    let mut out = Vec::new();
+    let mut in_block = false;
+    for line in task.split('\n') {
+        if line.starts_with("An image comes with this (") || line.starts_with("Images come with this (") {
+            in_block = true;
+            out.push("Images come with this, on the user's Mac, not on this machine: ask the user if you need to know more than this says.".to_string());
+            continue;
+        }
+        let numbered = line.split_once(". ").filter(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        match numbered {
+            Some((n, rest)) if in_block && (rest.starts_with('/') || rest.starts_with('(')) => {
+                // `/…/name.png (640×480): caption`, or `(not on this Mac yet: …)`.
+                let end = rest.find([' ', ':']).unwrap_or(rest.len());
+                let (path, after) = rest.split_at(end);
+                let name = if path.starts_with('/') { path.rsplit('/').next().unwrap_or(path).to_string() } else { "an image".to_string() };
+                let after = if path.starts_with('(') { "" } else { after };
+                out.push(format!("{n}. {name}{after}"));
+            }
+            _ => {
+                in_block &= line.starts_with("   ") || line.is_empty();
+                out.push(line.to_string());
+            }
+        }
+    }
+    out.join("\n")
 }
 
 /// The runtime an agent on `host` opens in: a Herdr machine's is Herdr, a
@@ -293,6 +377,28 @@ mod tests {
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         assert_eq!(String::from_utf8_lossy(&out.stdout), "[--]\n[it's $(touch pwned) \"quoted\"]\n");
         assert!(!tmp.join("pwned").exists(), "the prompt is never run");
+    }
+
+    #[test]
+    fn an_agent_elsewhere_gets_its_task_and_its_brief_and_no_wh() {
+        let brief = "# D-7: Fix it\n\n## Intent\n\nMake it fast.\n";
+        let p = prompt_elsewhere(Some("Read wh brief D-7, then work on its intent."), "D-7", "studio", brief);
+        assert!(p.starts_with("Work on the docket's intent (in its brief, below)."), "{p}");
+        assert!(p.contains("docket D-7, on studio") && p.ends_with("Make it fast."), "{p}");
+        assert!(!p.contains("Read wh brief"), "{p}");
+        let p = prompt_elsewhere(Some("Read wh brief D-7, then: Bump the version"), "D-7", "dgx", brief);
+        assert!(p.starts_with("Bump the version\n\n---"), "{p}");
+        // Edited, or the user's own words: kept whole.
+        // No task: the brief, and it waits.
+        let p = prompt_elsewhere(None, "D-7", "studio", brief);
+        assert!(p.starts_with("There's no task yet") && p.ends_with("Make it fast."), "{p}");
+        // An image's path on this Mac is named only; its caption, its pins and the words after stay.
+        let t = "Make it match\n\nAn image comes with this (open it to see it: Read in Claude Code, view_image in Codex):\n1. /Users/me/.local/state/wheelhouse/images/D-7/ab12-x.png (640×480): the header\n   Numbered pins on it: 1. too tall\n2. (not on this Mac yet: `wh images D-7` fetches it)\n\nThen ship it.";
+        let p = prompt_elsewhere(Some(&format!("Read wh brief D-7, then: {t}")), "D-7", "studio", brief);
+        assert!(!p.contains("/Users/me") && !p.contains("wh images") && p.contains("on the user's Mac"), "{p}");
+        assert!(p.contains("1. ab12-x.png (640×480): the header\n   Numbered pins on it: 1. too tall\n2. an image\n\nThen ship it."), "{p}");
+        // A numbered list of the user's own stays theirs.
+        assert_eq!(strip_image_paths("Steps:\n1. /etc/hosts first"), "Steps:\n1. /etc/hosts first");
     }
 
     #[test]

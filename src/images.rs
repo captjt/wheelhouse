@@ -500,6 +500,31 @@ pub fn block(core: &Core, docket: &str, images: &[Shared]) -> String {
     block_in(core, &core.images_dir, docket, images)
 }
 
+/// The images that come with something for an agent on another machine:
+/// named and described, never as a path, since their files are on this Mac.
+pub fn block_elsewhere(images: &[Shared]) -> String {
+    if images.is_empty() {
+        return String::new();
+    }
+    let n = images.len();
+    let mut out = format!(
+        "{} with this, on the user's Mac, not on this machine: ask the user if you need to know more than this says.\n",
+        if n == 1 { "An image comes" } else { "Images come" }
+    );
+    for (i, im) in images.iter().enumerate() {
+        let size = if im.width > 0 { format!(" ({}×{})", im.width, im.height) } else { String::new() };
+        out.push_str(&format!("{}. {}{size}", i + 1, safe_name(&im.name)));
+        if !im.caption.is_empty() {
+            out.push_str(&format!(": {}", line(&im.caption, MAX_CAPTION)));
+        }
+        out.push('\n');
+        if !im.pins.is_empty() {
+            out.push_str(&format!("   Numbered pins on it: {}\n", pins_line(&im.pins)));
+        }
+    }
+    out
+}
+
 /// The images an entry carries, as far as it pins them: whoever wrote the
 /// entry (a teammate's hub, on a shared docket), an image it doesn't pin
 /// isn't written out, and its words and name are cleaned again.
@@ -757,6 +782,17 @@ pub fn keep_intent(core: &mut Core, docket: &str, who: &Who, found: IntentImages
 /// The References on a docket, for its brief: what you shared and the
 /// intent's, newest first, each written out where an agent can open it.
 pub fn brief_section(core: &Core, base: &Path, docket: &str, intent_pins: &[String]) -> Result<String> {
+    references(core, Some(base), docket, intent_pins)
+}
+
+/// The References for an agent on another machine: named and described,
+/// never written out, since a path on this Mac means nothing there.
+pub fn brief_section_elsewhere(core: &Core, docket: &str, intent_pins: &[String]) -> Result<String> {
+    references(core, None, docket, intent_pins)
+}
+
+/// `base`: where to write them out for an agent here; none for one elsewhere.
+fn references(core: &Core, base: Option<&Path>, docket: &str, intent_pins: &[String]) -> Result<String> {
     let mut lines = Vec::new();
     let all = list(core, docket)?;
     // "In the intent" only for what the intent pins now, whoever kept it.
@@ -764,9 +800,10 @@ pub fn brief_section(core: &Core, base: &Path, docket: &str, intent_pins: &[Stri
     let refs: Vec<&Value> = all.iter().filter(|a| a["image"] == "reference" || (a["image"] == "intent" && in_intent(a))).collect();
     for a in refs.iter().take(12) {
         let (Some(d), Some(n)) = (a["digest"].as_str(), a["name"].as_str()) else { continue };
-        let at = match materialize_in(core, base, docket, d, n) {
-            Ok(p) => p.display().to_string(),
-            Err(e) => {
+        let at = match base.map(|b| materialize_in(core, b, docket, d, n)) {
+            None => safe_name(n),
+            Some(Ok(p)) => p.display().to_string(),
+            Some(Err(e)) => {
                 say!("{docket}: couldn't write out image #{}: {e:#}", a["seq"]);
                 format!("(not on this Mac: `wh images {docket}`)")
             }
@@ -790,6 +827,13 @@ pub fn brief_section(core: &Core, base: &Path, docket: &str, intent_pins: &[Stri
     }
     if lines.is_empty() {
         return Ok(String::new());
+    }
+    if base.is_none() {
+        let more = if refs.len() > lines.len() { format!("\n\n{} more on the docket.", refs.len() - lines.len()) } else { String::new() };
+        return Ok(format!(
+            "\n## Images\n\nWhat the work should look like, and what inspired it (newest first). They're on the user's Mac, not on this machine: ask the user if you need to know more than this says.\n\n{}{more}\n",
+            lines.join("\n")
+        ));
     }
     let more = if refs.len() > lines.len() { format!("\n\n{} more: `wh images {docket}`.", refs.len() - lines.len()) } else { String::new() };
     Ok(format!(

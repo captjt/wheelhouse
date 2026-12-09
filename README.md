@@ -374,7 +374,7 @@ approved: agents' panes have no GitHub token, and their pushes fail.
 | `wh attach FILE\|URL [--title T] [--docket D-4]` | Keep a file (pinned by its hash) or a link with a docket |
 | `wh images [D-4]`, `wh attach SHOT.png --against N` | A docket's images as files an agent opens; keep a screenshot to compare with image #N ([docs/images.md](docs/images.md)) |
 | `wh call FILE --docket D-4` | A call's transcript, kept on its docket: the Listener proposes what it settled (the intent revised, decisions, work and questions for its agents), to apply or ignore |
-| `wh start [--codex\|--agy\|--pi] [-C DIR] [--docket D-4] "prompt"` | Start an agent on a new docket, or on one you have (beside any agents already on it), in Rex (or Herdr, with `runtime` set) |
+| `wh start [--codex\|--agy\|--pi] [-C DIR] [--docket D-4] [--host rex:studio] "prompt"` | Start an agent on a new docket, or on one you have (beside any agents already on it), in Rex (or Herdr, with `runtime` set); `--host` starts it on a Rex host or Herdr machine, with `-C` a folder there |
 | `wh join D-4 [--role R]`, `wh leave` | From an agent's pane: put it on a docket beside the agents there, or take it off its docket |
 | `wh send --to ADDR "text"`, `wh reply N "text"`, `wh whoami`, `wh name NAME` | From an agent's pane, in either runtime: message another agent (`api/builder`, `reviewer`, `herdr:wheelhouse/D-12`, `herdr:t2h`), every agent on a docket (`@D-12`), or you (`--to me`); answer; where you are; name your pane |
 | `wh team`, `wh team create\|invite\|join\|members\|share\|people\|trust\|role\|remove\|leave\|send\|drop\|sync\|follow` | Your workspace, and everything a team does with it ([docs/teams-guide.md](docs/teams-guide.md#commands)) |

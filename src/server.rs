@@ -1031,10 +1031,13 @@ async fn run_command_with(shared: &Shared, id: String, cmd: crate::compose::Comm
                 crate::compose::targets(&to, &here).map_err(conflict)?.into_iter().map(|(b, _, shown)| (b.clone(), shown.clone())).collect()
             };
             // Over the limit with its images' paths: refused below, before anything is kept.
-            let text = with_images(shared, &id, &text, &images);
+            let here = with_images(shared, &id, &text, &images);
             let mut sent = Vec::new();
             for (block, shown) in targets {
-                let r = send_to(shared, id.clone(), SendReq { text: text.clone(), queue: true, block: Some(block), steer: false }).await;
+                // An agent on another machine can't open a path on this Mac: its images are named.
+                let elsewhere = !images.is_empty() && crate::hosts::elsewhere(&shared.lock(), &block).is_some();
+                let text = if elsewhere { crate::images::with_block(&text, &crate::images::block_elsewhere(&images)) } else { here.clone() };
+                let r = send_to(shared, id.clone(), SendReq { text, queue: true, block: Some(block), steer: false }).await;
                 sent.push(match r {
                     Ok(Json(v)) => json!({ "to": shown, "ok": true, "queued": v["queued"].is_number() }),
                     Err((_, Json(e))) => json!({ "to": shown, "ok": false, "error": e["error"] }),
@@ -1107,7 +1110,7 @@ async fn run_command_with(shared: &Shared, id: String, cmd: crate::compose::Comm
                     Some(sub) => format!("Decided on {id}: {sub}: {choice}"),
                     None => format!("Decided on {id}: {choice}"),
                 };
-                let body = format!("{line}\n\nIt stands under Decisions in force in `wh brief`: work from it.");
+                let body = format!("{line}\n\n{}", crate::messages::DECIDED_TAIL);
                 // It's on the record already: telling the agents never undoes it.
                 let told = crate::messages::tell(&mut core, &id, &format!("Decided: {}", subject.as_deref().unwrap_or(&choice)), &body, s.seq, &s.id, None).unwrap_or_else(|e| {
                     say!("couldn't tell {id}'s agents of the decision: {e:#}");
@@ -3685,6 +3688,9 @@ mod tests {
         // Its mockup still pinned, so the brief still gives agents the file.
         assert_eq!(crate::brief::intent_pins(&shared.lock(), &d, seq), vec![mock.clone()]);
         assert!(crate::brief::brief(&shared.lock(), &d, None).unwrap().contains("flow.png) (file: "));
+        // An agent on another machine gets the link, never a path on this Mac.
+        let there = crate::brief::elsewhere(&shared.lock(), &d, None).unwrap();
+        assert!(there.contains("flow.png)") && !there.contains("(file: ") && !there.contains("/images/"), "{there}");
         // Work for its agents, as @all sends it.
         let (st, r) = act(3, json!({ "action": "apply" })).await;
         assert_eq!((st, r["result"]["did"].as_str()), (StatusCode::OK, Some("instructed")), "{r}");
