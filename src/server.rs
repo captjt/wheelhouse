@@ -3226,7 +3226,8 @@ mod tests {
             v
         };
         let mut held = full;
-        let steps: Vec<(&str, Box<dyn Fn(&Shared)>)> = vec![
+        type Step<'a> = (&'a str, Box<dyn Fn(&Shared) + 'a>);
+        let steps: Vec<Step> = vec![
             ("nothing", Box::new(|_| {})),
             ("a note", Box::new(|s| drop(s.lock().append(&quiet, "note", &Who::Owner, Some("hi".into()), json!({})).unwrap()))),
             ("blocked", Box::new(|s| pane(s, "b1", "blocked"))),

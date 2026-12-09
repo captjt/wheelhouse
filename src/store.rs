@@ -1,7 +1,7 @@
 //! SQLite. `entries` is the truth. `dockets` holds each docket's folded
 //! state for speed and can be rebuilt from `entries` at any time.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
 
@@ -55,9 +55,9 @@ pub struct Store {
     /// what that costs. The writes here keep it in step, each with the
     /// state as read back from what it wrote.
     parsed: std::sync::Mutex<Parsed>,
-    /// Where the database is, for a reader of its own (`reader`); none in
-    /// memory.
-    path: Option<std::path::PathBuf>,
+    /// Connections of their own that only read, for work that needn't hold
+    /// the hub's lock (`readers`).
+    readers: std::sync::Arc<Readers>,
     /// The Review protocol's PRs, parsed, once `review_parsed` has read
     /// them: the apps' every refresh shows Review's list, and parsing every
     /// PR (hundreds, most finished long ago) was most of what that cost.
@@ -121,6 +121,67 @@ impl Parsed {
 pub struct Rev {
     pub rev: u64,
     pub st: std::sync::Arc<DocketState>,
+}
+
+/// Read-only connections of their own to a store's database (WAL lets them
+/// read while the hub writes: each read sees what was committed when it
+/// began). Kept for the next read once used; a few at most.
+pub struct Readers {
+    path: Option<std::path::PathBuf>,
+    idle: std::sync::Mutex<Vec<Connection>>,
+}
+
+impl Readers {
+    /// The most kept idle.
+    const KEEP: usize = 4;
+
+    /// Run `f` on a reader. None for a store in memory (tests), which has
+    /// no file for another connection to open: read it under the lock.
+    pub fn read<R>(&self, f: impl FnOnce(&Connection) -> Result<R>) -> Result<Option<R>> {
+        let Some(path) = &self.path else { return Ok(None) };
+        let had = self.idle.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        let c = match had {
+            Some(c) => c,
+            None => {
+                let c = Connection::open_with_flags(
+                    path,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+                )
+                .with_context(|| format!("opening {} to read", path.display()))?;
+                c.busy_timeout(std::time::Duration::from_secs(2))?;
+                c
+            }
+        };
+        let out = f(&c);
+        // A reader that failed is let go: the next read opens another.
+        if out.is_ok() {
+            let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+            if idle.len() < Self::KEEP {
+                idle.push(c);
+            }
+        }
+        out.map(Some)
+    }
+}
+
+/// The most entries `insert_ordered_batch` takes at once: a workspace's
+/// page.
+pub const BATCH_MAX: usize = 500;
+
+/// An entry as a batch's `check` opened it: what the store keeps beside it
+/// (its kind, its time, its signer), and `with`, what the caller wants of it.
+pub struct Opened<T> {
+    pub kind: String,
+    pub at: String,
+    pub keyid: String,
+    pub with: T,
+}
+
+/// What a batch kept: what `check` opened of each entry it took, in order;
+/// and why it stopped before the rest, if it did.
+pub struct Batch<T> {
+    pub taken: Vec<T>,
+    pub stopped: Option<anyhow::Error>,
 }
 
 /// One entry waiting in the outbox for the workspace hub.
@@ -304,7 +365,12 @@ impl Store {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.execute_batch(SCHEMA)?;
         migrate(&conn)?;
-        Ok(Store { conn, parsed: Default::default(), path: Some(path.to_path_buf()), review: Default::default() })
+        Ok(Store {
+            conn,
+            parsed: Default::default(),
+            readers: std::sync::Arc::new(Readers { path: Some(path.to_path_buf()), idle: Default::default() }),
+            review: Default::default(),
+        })
     }
 
     #[cfg(test)]
@@ -312,18 +378,13 @@ impl Store {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA)?;
         migrate(&conn)?;
-        Ok(Store { conn, parsed: Default::default(), path: None, review: Default::default() })
+        Ok(Store { conn, parsed: Default::default(), readers: std::sync::Arc::new(Readers { path: None, idle: Default::default() }), review: Default::default() })
     }
 
-    /// A read-only connection of its own to the same database, for a read
-    /// that needn't hold the hub's lock (WAL lets it read while the hub
-    /// writes: it sees what was committed when each read began). None for
-    /// a store in memory.
-    pub fn reader(&self) -> Result<Option<Connection>> {
-        let Some(path) = &self.path else { return Ok(None) };
-        let c = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX | rusqlite::OpenFlags::SQLITE_OPEN_URI)
-            .with_context(|| format!("opening {} to read", path.display()))?;
-        Ok(Some(c))
+    /// Read-only connections to the same database, to read without the
+    /// hub's lock: take the `Arc` under it, read after letting it go.
+    pub fn readers(&self) -> std::sync::Arc<Readers> {
+        self.readers.clone()
     }
 
     fn parsed(&self) -> std::sync::MutexGuard<'_, Parsed> {
@@ -683,6 +744,114 @@ impl Store {
             self.parsed_put(&json);
         }
         Ok(())
+    }
+
+    /// Store a run of entries another hub ordered, each at the place it
+    /// gave it, in one transaction, folding each docket's state once at the
+    /// end: what `insert_ordered` does for each in turn, at a fraction of
+    /// the cost (one commit, one state written per docket, not one each).
+    /// For taking in a workspace's page, or another hub's whole record.
+    ///
+    /// Each entry gets the checks `insert_ordered` makes (it's the next on
+    /// its docket, its bytes match its id, it follows the chain this store
+    /// has), then `check`'s (its signature, the rules), which opens it: its
+    /// kind, time, signer, and what `fold` and the caller need of it. `fold`
+    /// applies it to its docket's state (none yet: a docket with no state),
+    /// and says whether it changed it.
+    ///
+    /// It stops at the first entry that fails a check: the ones before it
+    /// are kept, as one at a time would have kept them, and the error says
+    /// why. A failure of the database, or a panic, keeps none of them. At
+    /// most `BATCH_MAX` entries: the caller holds the hub's lock for one
+    /// batch at a time.
+    pub fn insert_ordered_batch<T>(
+        &mut self,
+        batch: &[Stored],
+        mut check: impl FnMut(&Stored) -> Result<Opened<T>>,
+        mut fold: impl FnMut(&Stored, &T, &mut Option<DocketState>) -> bool,
+    ) -> Result<Batch<T>> {
+        ensure!(batch.len() <= BATCH_MAX, "a batch of {} entries: at most {BATCH_MAX}", batch.len());
+        let tx = self.conn.transaction()?;
+        // Each docket's place (the next seq, the chain so far) and state,
+        // read once, kept as the batch goes.
+        let mut heads: std::collections::HashMap<&str, (i64, [u8; 32])> = Default::default();
+        let mut states: Vec<(&str, Option<DocketState>, bool)> = Vec::new();
+        let mut taken = Vec::with_capacity(batch.len());
+        let mut stopped = None;
+        {
+            let mut last = tx.prepare_cached("SELECT seq, chain FROM entries WHERE docket = ?1 ORDER BY seq DESC LIMIT 1")?;
+            let mut was = tx.prepare_cached("SELECT state FROM dockets WHERE id = ?1")?;
+            let mut put = tx.prepare_cached("INSERT INTO entries (docket, seq, id, chain, kind, at, keyid, envelope) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)")?;
+            for s in batch {
+                let head = match heads.get(s.docket.as_str()) {
+                    Some(h) => *h,
+                    None => {
+                        let l: Option<(i64, String)> = last.query_row(params![s.docket], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+                        let h = match l {
+                            None => (1, chain::GENESIS),
+                            Some((n, c)) => (n + 1, chain::parse_chain(&c).context("a stored chain value isn't hex")?),
+                        };
+                        heads.insert(&s.docket, h);
+                        h
+                    }
+                };
+                let (want, prev) = head;
+                let id = chain::entry_id(s.envelope.as_bytes());
+                let next = chain::next(&prev, &id);
+                let fails = if s.seq != want {
+                    Some(anyhow!("{} #{} doesn't follow #{}", s.docket, s.seq, want - 1))
+                } else if chain::id_string(&id) != s.id {
+                    Some(anyhow!("{} #{}: its bytes don't match its id", s.docket, s.seq))
+                } else if hex::encode(&next) != s.chain {
+                    Some(anyhow!("{} #{}: it doesn't follow the chain this hub has: the history changed", s.docket, s.seq))
+                } else {
+                    None
+                };
+                if let Some(e) = fails {
+                    stopped = Some(e);
+                    break;
+                }
+                let o = match check(s) {
+                    Ok(o) => o,
+                    Err(e) => {
+                        stopped = Some(e);
+                        break;
+                    }
+                };
+                put.execute(params![s.docket, s.seq, s.id, s.chain, o.kind, o.at, o.keyid, s.envelope])?;
+                heads.insert(&s.docket, (want + 1, next));
+                let i = match states.iter().position(|(d, _, _)| *d == s.docket) {
+                    Some(i) => i,
+                    None => {
+                        let st: Option<String> = was.query_row(params![s.docket], |r| r.get(0)).optional()?;
+                        let st = match st {
+                            Some(j) => Some(serde_json::from_str(&j)?),
+                            None => None,
+                        };
+                        states.push((&s.docket, st, false));
+                        states.len() - 1
+                    }
+                };
+                let (_, st, changed) = &mut states[i];
+                if fold(s, &o.with, st) {
+                    *changed = true;
+                }
+                taken.push(o.with);
+            }
+        }
+        let mut wrote = Vec::new();
+        for (_, st, changed) in &states {
+            if let (Some(st), true) = (st, changed) {
+                let json = serde_json::to_string(st)?;
+                tx.execute("INSERT INTO dockets (id, n, state) VALUES (?1, ?2, ?3) ON CONFLICT (id) DO UPDATE SET state = ?3", params![st.id, docket_n(&st.id), json])?;
+                wrote.push(json);
+            }
+        }
+        tx.commit()?;
+        for json in &wrote {
+            self.parsed_put(json);
+        }
+        Ok(Batch { taken, stopped })
     }
 
     /// Put an entry in the outbox; its number.
@@ -1070,6 +1239,279 @@ mod tests {
         st.query_map([], |r| r.get::<_, String>(0)).unwrap().map(|j| std::sync::Arc::new(serde_json::from_str(&j.unwrap()).unwrap())).collect()
     }
 
+    // ---- batches ----
+
+    /// A small random number source, so a failure names its seed.
+    struct Rnd(u64);
+    impl Rnd {
+        fn n(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % n as u64) as usize
+        }
+    }
+
+    /// Records for `dockets` dockets, signed and chained: each docket's
+    /// entries in order, of every kind the fold reads.
+    fn records(rnd: &mut Rnd, dockets: usize, most: usize) -> Vec<Vec<(Stored, crate::record::Entry)>> {
+        use crate::record::entry::Actor;
+        use crate::record::{Entry, Envelope, Key};
+        use serde_json::json;
+        let key = Key::generate("owner");
+        (1..=dockets)
+            .map(|d| {
+                let id = format!("D-{d}");
+                let mut prev = chain::GENESIS;
+                let n = 1 + rnd.n(most);
+                (1..=n)
+                    .map(|seq| {
+                        let at = format!("2026-12-09T10:{:02}:{:02}.000Z", seq / 60 % 60, seq % 60);
+                        let block = format!("b{}", rnd.n(3));
+                        let agent = json!({ "app": "claude-code", "host": "local", "block": block, "cwd": "/x" });
+                        let status = ["todo", "in_progress", "done"][rnd.n(3)];
+                        let e = match (seq, rnd.n(8)) {
+                            (1, _) => Entry::new(&id, "open", &at, Actor::new("person", "you")).body(format!("Docket {d}")).data(json!({ "protocol": "agent", "agent": agent })),
+                            (_, 0) => Entry::new(&id, "note", &at, Actor::new("person", "you")).body(format!("note {seq}")),
+                            (_, 1) => Entry::new(&id, "set", &at, Actor::new("person", "you")).data(json!({ "status": status })),
+                            (_, 2) => Entry::new(&id, "intent", &at, Actor::new("person", "you")).body(format!("intent {seq}")),
+                            (_, 3) => Entry::new(&id, "claim", &at, Actor::new("hub", "hub@local")).data(json!({ "source": "join", "agent": agent })),
+                            (_, 4) => Entry::new(&id, "release", &at, Actor::new("hub", "hub@local")).data(json!({ "block": block })),
+                            (_, 5) => Entry::new(&id, "turn", &at, Actor::new("agent", "claude-code@local").with("block", block.as_str())).body(format!("turn {seq}")),
+                            (_, 6) => Entry::new(&id, "set", &at, Actor::new("person", "you")).data(json!({ "title": format!("Title {seq}") })),
+                            _ => Entry::new(&id, "check", &at, Actor::new("hub", "hub@local")).data(json!({ "name": "test", "ok": rnd.n(2) == 0, "head": "abc" })),
+                        };
+                        let env = Envelope::sign(&e.to_bytes(), &key).to_string_compact();
+                        let eid = chain::entry_id(env.as_bytes());
+                        prev = chain::next(&prev, &eid);
+                        (Stored { docket: id.clone(), seq: seq as i64, id: chain::id_string(&eid), chain: hex::encode(&prev), envelope: env }, e)
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn opened(s: &Stored) -> Result<Opened<crate::record::Entry>> {
+        let e = s.entry()?;
+        Ok(Opened { kind: e.kind.clone(), at: e.at.clone(), keyid: s.keyid().unwrap_or_default(), with: e })
+    }
+
+    fn fold_in(s: &Stored, e: &crate::record::Entry, st: &mut Option<DocketState>) -> bool {
+        st.get_or_insert_with(|| DocketState::new(&s.docket)).apply(s.seq, &s.chain, e);
+        true
+    }
+
+    /// What one at a time makes of `entries`, in order, up to the first
+    /// that doesn't go in.
+    fn one_at_a_time(entries: &[Stored]) -> (Store, usize) {
+        let mut s = Store::in_memory().unwrap();
+        let mut n = 0;
+        for x in entries {
+            let Ok(o) = opened(x) else { break };
+            if s.insert_ordered(x, &o.kind, &o.at, &o.keyid, |x, was| {
+                let mut st = was;
+                fold_in(x, &o.with, &mut st);
+                st
+            })
+            .is_err()
+            {
+                break;
+            }
+            n += 1;
+        }
+        (s, n)
+    }
+
+    fn table(s: &Store, sql: &str) -> Vec<String> {
+        let mut st = s.conn.prepare(sql).unwrap();
+        st.query_map([], |r| r.get::<_, String>(0)).unwrap().map(Result::unwrap).collect()
+    }
+
+    /// Everything a store holds that a batch writes: entries, and states.
+    fn contents(s: &Store) -> (Vec<String>, Vec<String>) {
+        (
+            table(s, "SELECT docket || '#' || seq || ' ' || id || ' ' || chain || ' ' || kind || ' ' || at || ' ' || keyid || ' ' || envelope FROM entries ORDER BY docket, seq"),
+            table(s, "SELECT id || ' ' || n || ' ' || state FROM dockets ORDER BY id"),
+        )
+    }
+
+    /// The same entries give the same store, through a batch or one at a
+    /// time: over many random interleavings of the dockets (each docket's
+    /// own order is its record's), and batches of every size.
+    #[test]
+    fn a_batch_folds_to_what_one_at_a_time_does_in_any_order() {
+        for seed in 1..=60u64 {
+            let mut rnd = Rnd(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+            let dockets = 1 + rnd.n(6);
+            let recs = records(&mut rnd, dockets, 40);
+            let in_order: Vec<Stored> = recs.iter().flatten().map(|(s, _)| s.clone()).collect();
+            let (single, n) = one_at_a_time(&in_order);
+            assert_eq!(n, in_order.len());
+            // A random interleaving: the next entry of a random docket.
+            let mut at = vec![0; recs.len()];
+            let mut mixed = Vec::new();
+            while mixed.len() < in_order.len() {
+                let d = rnd.n(recs.len());
+                if at[d] < recs[d].len() {
+                    mixed.push(recs[d][at[d]].0.clone());
+                    at[d] += 1;
+                }
+            }
+            let mut batched = Store::in_memory().unwrap();
+            let _ = batched.states().unwrap(); // its parsed states kept in step too
+            let mut i = 0;
+            while i < mixed.len() {
+                let size = 1 + rnd.n(BATCH_MAX.min(70));
+                let page = &mixed[i..(i + size).min(mixed.len())];
+                let b = batched.insert_ordered_batch(page, opened, fold_in).unwrap();
+                assert!(b.stopped.is_none(), "seed {seed}: {:?}", b.stopped);
+                assert_eq!(b.taken.len(), page.len());
+                i += size;
+            }
+            assert_eq!(contents(&batched), contents(&single), "seed {seed}");
+            let kept: Vec<DocketState> = batched.states().unwrap().iter().map(|s| (**s).clone()).collect();
+            let disk: Vec<DocketState> = on_disk(&batched).iter().map(|s| (**s).clone()).collect();
+            assert_eq!(kept, disk, "seed {seed}: the parsed states are what's written");
+        }
+    }
+
+    /// A bad entry in the middle of a batch: the ones before it are in,
+    /// it and those after aren't, as one at a time; the batch says why, and
+    /// the record goes on from there once the right entry comes.
+    #[test]
+    fn a_batch_stops_at_a_bad_entry_keeping_the_ones_before_it() {
+        let mut rnd = Rnd(7);
+        let recs = records(&mut rnd, 3, 30);
+        let all: Vec<Stored> = recs.iter().flatten().map(|(s, _)| s.clone()).collect();
+        let k = all.len() / 2;
+        type Spoil = Box<dyn Fn(&mut Stored)>;
+        let breaks: Vec<(&str, Spoil, &str)> = vec![
+            ("a gap", Box::new(|s| s.seq += 1), "doesn't follow"),
+            ("an entry again", Box::new(|s| s.seq -= 1), "doesn't follow"),
+            ("changed bytes", Box::new(|s| s.envelope = s.envelope.replacen('{', "{ ", 1)), "don't match its id"),
+            ("another chain", Box::new(|s| s.chain = "00".repeat(32)), "the history changed"),
+            ("a chain that isn't hex", Box::new(|s| s.chain = "zz".into()), "the history changed"),
+        ];
+        for (what, spoil, says) in &breaks {
+            let mut bad = all.clone();
+            // Not the first of its docket (a gap there reads otherwise).
+            let k = (k..all.len()).find(|&i| all[i].seq > 2).unwrap();
+            spoil(&mut bad[k]);
+            let (single, n) = one_at_a_time(&bad);
+            assert_eq!(n, k, "{what}: one at a time stops there too");
+            let mut s = Store::in_memory().unwrap();
+            let b = s.insert_ordered_batch(&bad[..k + 5], opened, fold_in).unwrap();
+            assert_eq!(b.taken.len(), k, "{what}");
+            let why = format!("{:#}", b.stopped.expect("it says why"));
+            assert!(why.contains(says), "{what}: {why}");
+            assert_eq!(contents(&s), contents(&single), "{what}: what's in is what one at a time took");
+            // The right entries now: it goes on.
+            let b = s.insert_ordered_batch(&all[k..], opened, fold_in).unwrap();
+            assert!(b.stopped.is_none());
+            assert_eq!(contents(&s), contents(&one_at_a_time(&all).0), "{what}: and ends where the record does");
+        }
+        // The caller's check refuses one (a signature, a rule): the same.
+        let mut s = Store::in_memory().unwrap();
+        let b = s.insert_ordered_batch(&all, |x| if x.id == all[k].id { Err(anyhow!("not signed by a key it knows")) } else { opened(x) }, fold_in).unwrap();
+        assert_eq!(b.taken.len(), k);
+        assert_eq!(contents(&s), contents(&one_at_a_time(&all[..k]).0));
+        // More than a batch holds is refused whole.
+        let many: Vec<Stored> = std::iter::repeat_n(all[0].clone(), BATCH_MAX + 1).collect();
+        assert!(Store::in_memory().unwrap().insert_ordered_batch(&many, opened, fold_in).is_err());
+    }
+
+    /// A batch that fails partway (the database refuses a write, or the
+    /// hub panics mid-batch) leaves nothing of itself: not the entries
+    /// before the failure, nor any state, kept or parsed.
+    #[test]
+    fn a_batch_that_crashes_partway_leaves_nothing() {
+        let mut rnd = Rnd(11);
+        let recs = records(&mut rnd, 2, 30);
+        let all: Vec<Stored> = recs.iter().flatten().map(|(s, _)| s.clone()).collect();
+        let half = all.len() / 2;
+        let mut s = Store::in_memory().unwrap();
+        s.insert_ordered_batch(&all[..3], opened, fold_in).unwrap();
+        let _ = s.states().unwrap();
+        let before = contents(&s);
+        let parsed: Vec<DocketState> = s.states().unwrap().iter().map(|x| (**x).clone()).collect();
+
+        // A panic in the middle (in the fold): nothing kept.
+        let mut n = 0;
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            s.insert_ordered_batch(&all[3..], opened, |x, e, st| {
+                n += 1;
+                assert!(n < half, "the hub went away");
+                fold_in(x, e, st)
+            })
+        }));
+        assert!(r.is_err());
+        assert_eq!(contents(&s), before);
+        assert_eq!(s.states().unwrap().iter().map(|x| (**x).clone()).collect::<Vec<_>>(), parsed);
+
+        // The database refuses one write in the middle: an error, nothing kept.
+        let id = &all[half].id;
+        s.conn.execute_batch(&format!("CREATE TRIGGER refuse BEFORE INSERT ON entries WHEN NEW.id = '{id}' BEGIN SELECT RAISE(ABORT, 'disk full'); END")).unwrap();
+        let err = s.insert_ordered_batch(&all[3..], opened, fold_in).err().expect("a failed write fails the batch");
+        assert!(format!("{err:#}").contains("disk full"), "{err:#}");
+        assert_eq!(contents(&s), before);
+        assert_eq!(s.states().unwrap().iter().map(|x| (**x).clone()).collect::<Vec<_>>(), parsed);
+        s.conn.execute_batch("DROP TRIGGER refuse").unwrap();
+        assert!(s.insert_ordered_batch(&all[3..], opened, fold_in).unwrap().stopped.is_none());
+        assert_eq!(contents(&s), contents(&one_at_a_time(&all).0));
+    }
+
+    /// Another writer appending while a batch runs (another connection to
+    /// the same database; in the hub, the lock keeps them apart): it waits
+    /// for the batch, or the batch finds it and stops: never a record with
+    /// two entries in one place, or a chain that breaks.
+    #[test]
+    fn an_append_during_a_batch_never_breaks_the_record() {
+        let dir = std::env::temp_dir().join(format!("wh-store-batch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("wheelhouse.db");
+        let mut rnd = Rnd(13);
+        let recs = records(&mut rnd, 2, 40);
+        let all: Vec<Stored> = recs.iter().flatten().map(|(s, _)| s.clone()).collect();
+        let d1: Vec<Stored> = all.iter().filter(|s| s.docket == "D-1").cloned().collect();
+        let mut a = Store::open(&path).unwrap();
+        let mut b = Store::open(&path).unwrap();
+        b.conn.busy_timeout(std::time::Duration::from_millis(50)).unwrap();
+        a.insert_ordered_batch(&d1[..2], opened, fold_in).unwrap();
+
+        // Mid-batch, the other writer tries D-1's next entry: it can't get in.
+        let next = d1[2].clone();
+        let mut tried = None;
+        let got = a
+            .insert_ordered_batch(&d1[2..], opened, |x, e, st| {
+                if tried.is_none() {
+                    tried = Some(b.append_folded("D-1", &next.envelope, "note", "now", "k", |_, _| None).map(|_| ()));
+                }
+                fold_in(x, e, st)
+            })
+            .unwrap();
+        assert!(tried.unwrap().is_err(), "the other writer waits on the batch, and gives up");
+        assert!(got.stopped.is_none());
+        // After the batch, its append lands after the batch's entries.
+        let late = b.append_folded("D-1", "{\"late\":1}", "note", "now", "k", |_, _| None).unwrap();
+        assert_eq!(late.seq, d1.len() as i64 + 1);
+
+        // A writer that got in first: the batch finds the place taken, and stops there.
+        let d2: Vec<Stored> = all.iter().filter(|s| s.docket == "D-2").cloned().collect();
+        a.insert_ordered_batch(&d2[..1], opened, fold_in).unwrap();
+        b.append_folded("D-2", "{\"first\":1}", "note", "now", "k", |_, _| None).unwrap();
+        let got = a.insert_ordered_batch(&d2[1..], opened, fold_in).unwrap();
+        assert!(got.taken.is_empty());
+        let why = format!("{:#}", got.stopped.unwrap());
+        assert!(why.contains("D-2 #2 doesn't follow #2"), "{why}");
+        for d in ["D-1", "D-2"] {
+            let r = crate::record::verify::verify(d, &a.entries(d).unwrap(), |_| true);
+            assert!(r.problems.iter().all(|p| !p.contains("chain") && !p.contains("order")), "{d}: {:?}", r.problems);
+        }
+        drop((a, b));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// What `review_parsed` keeps is what parsing the table again gives,
     /// after every kind of write there is.
     #[test]
@@ -1086,7 +1528,7 @@ mod tests {
             serde_json::to_string(&Pr { repo: repo.into(), pr: n, state: state.into(), title: Some(format!("PR {n}")), ..Default::default() }).unwrap()
         };
         assert!(kept(&s).is_empty(), "none yet, and now they're kept");
-        let mut check = |s: &mut Store, what: &str, write: &dyn Fn(&mut Store)| {
+        let check = |s: &mut Store, what: &str, write: &dyn Fn(&mut Store)| {
             write(s);
             assert_eq!(kept(s), fresh(s), "after {what}");
         };
@@ -1110,7 +1552,9 @@ mod tests {
         );
         check(&mut s, "read again", &|s| s.put_review_pr("a/web#9", "a/web", 9, None, &pr("a/web", 9, "cleaned")).unwrap());
         check(&mut s, "the same key under another number (its place stays)", &|s| s.put_review_pr("a/web#9", "a/web", 1, None, &pr("a/web", 9, "open")).unwrap());
-        check(&mut s, "deleted around the store", &|s| drop(s.conn_for_tests().execute("DELETE FROM review_prs WHERE key = 'o/api#2'", []).unwrap()));
+        check(&mut s, "deleted around the store", &|s| {
+            s.conn_for_tests().execute("DELETE FROM review_prs WHERE key = 'o/api#2'", []).unwrap();
+        });
         assert_eq!(kept(&s).len(), 2);
         // A failed write changes nothing kept.
         let before = kept(&s);

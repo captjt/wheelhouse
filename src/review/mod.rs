@@ -155,7 +155,12 @@ pub fn post_override(core: &Core) -> Option<posting::Post> {
 /// Who posts a checked review in `repo` (or, without one, by default): the
 /// override, the repo's own `post`, or the config's.
 pub fn post_for(core: &Core, cfg: &Config, repo: Option<&str>) -> posting::Post {
-    post_override(core).unwrap_or_else(|| repo.map_or(&cfg.post, |r| cfg.post_for(r)).clone())
+    post_with(post_override(core), cfg, repo)
+}
+
+/// `post_for`, given the override already read (off the hub's lock).
+pub fn post_with(over: Option<posting::Post>, cfg: &Config, repo: Option<&str>) -> posting::Post {
+    over.unwrap_or_else(|| repo.map_or(&cfg.post, |r| cfg.post_for(r)).clone())
 }
 
 /// `ask`, `auto` or `rule`, for `repo` (or by default).

@@ -2,7 +2,7 @@
 //! Every one is ignored: run them on a copy (never the live database) with
 //!
 //! ```sh
-//! WH_BENCH_DB=/path/to/copy.db cargo test --release bench_ -- --ignored --nocapture --test-threads 1
+//! WHEELHOUSE_BENCH_DB=/path/to/copy.db cargo test --release bench_ -- --ignored --nocapture --test-threads 1
 //! ```
 //!
 //! Each opens its own copy of the copy, so none changes what it's given.
@@ -33,8 +33,8 @@ fn scratch(name: &str) -> Scratch {
 /// The database to measure, copied into `dir` (with SQLite's backup, so a
 /// WAL file is taken in too).
 fn copy_of(dir: &std::path::Path) -> Option<PathBuf> {
-    let Ok(src) = std::env::var("WH_BENCH_DB") else {
-        eprintln!("WH_BENCH_DB isn't set: nothing measured");
+    let Ok(src) = std::env::var("WHEELHOUSE_BENCH_DB") else {
+        eprintln!("WHEELHOUSE_BENCH_DB isn't set: nothing measured");
         return None;
     };
     let to = dir.join("wheelhouse.db");
@@ -87,11 +87,89 @@ fn bench_replay_one_at_a_time() {
     let mut store = Store::open(&dir.0.join("new.db")).unwrap();
     let t = Instant::now();
     for (s, kind, at, keyid) in &all {
-        store.insert_ordered(s, kind, at, keyid, |s, was| fold_one(s, was)).unwrap();
+        store.insert_ordered(s, kind, at, keyid, fold_one).unwrap();
     }
     let took = t.elapsed();
     println!("replay, one entry per transaction: {} entries in {:.0} ms: {:.0} entries/s", all.len(), ms(took), all.len() as f64 / took.as_secs_f64());
     assert_states_match(&src, &dir.0.join("new.db"));
+}
+
+/// The same, a batch at a time (`insert_ordered_batch`), each entry's
+/// signature checked against the keys the source knows: what a new hub
+/// pulling another's whole record (fleet phase 3) would do.
+#[test]
+#[ignore]
+fn bench_replay_in_batches() {
+    use crate::record::{Entry, Envelope};
+    let dir = scratch("replay-batch");
+    let Some(src) = copy_of(&dir.0) else { return };
+    let all = all_entries(&src);
+    let known: std::collections::HashSet<String> = {
+        let c = rusqlite::Connection::open_with_flags(&src, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let mut st = c.prepare("SELECT keyid FROM keys").unwrap();
+        st.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+    };
+    let stored: Vec<Stored> = all.iter().map(|(s, ..)| s.clone()).collect();
+    let mut store = Store::open(&dir.0.join("new.db")).unwrap();
+    let t = Instant::now();
+    let mut batches = Vec::new();
+    for page in stored.chunks(crate::store::BATCH_MAX) {
+        let b = Instant::now();
+        let got = store
+            .insert_ordered_batch(
+                page,
+                |s| {
+                    let env: Envelope = serde_json::from_str(&s.envelope)?;
+                    let keyid = env.verify(|k| known.contains(k))?;
+                    let e: Entry = serde_json::from_slice(&env.payload_bytes()?)?;
+                    anyhow::ensure!(e.docket == s.docket, "an entry for {}", e.docket);
+                    Ok(crate::store::Opened { kind: e.kind.clone(), at: e.at.clone(), keyid, with: e })
+                },
+                |s, e, st| {
+                    st.get_or_insert_with(|| DocketState::new(&s.docket)).apply(s.seq, &s.chain, e);
+                    true
+                },
+            )
+            .unwrap();
+        assert!(got.stopped.is_none(), "{:?}", got.stopped);
+        batches.push(b.elapsed());
+    }
+    let took = t.elapsed();
+    let n = batches.len();
+    let (lo, mid, hi) = median(batches);
+    println!(
+        "replay, {} per batch, signatures checked: {} entries in {:.0} ms: {:.0} entries/s",
+        crate::store::BATCH_MAX,
+        all.len(),
+        ms(took),
+        all.len() as f64 / took.as_secs_f64()
+    );
+    println!("  {n} batches (each one hold of the hub's lock): min {lo:.1} / median {mid:.1} / max {hi:.1} ms");
+    assert_states_match(&src, &dir.0.join("new.db"));
+}
+
+/// A live append (`Core::append`) on the busiest docket: what an agent's
+/// hook waits for.
+#[test]
+#[ignore]
+fn bench_live_append() {
+    let dir = scratch("append");
+    let Some(src) = copy_of(&dir.0) else { return };
+    let busiest: String = {
+        let c = rusqlite::Connection::open_with_flags(&src, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        c.query_row("SELECT docket FROM entries WHERE docket LIKE 'D-%' GROUP BY docket ORDER BY COUNT(*) DESC LIMIT 1", [], |r| r.get(0)).unwrap()
+    };
+    let mut core = crate::hub::Core::new(Store::open(&src).unwrap(), crate::record::Keyring::in_memory(), "you").unwrap();
+    let _ = core.store.states().unwrap();
+    let runs: Vec<Duration> = (0..300)
+        .map(|i| {
+            let t = Instant::now();
+            core.append(&busiest, "note", &crate::hub::Who::Owner, Some(format!("bench {i}")), serde_json::Value::Null).unwrap();
+            t.elapsed()
+        })
+        .collect();
+    let (lo, mid, hi) = median(runs);
+    println!("live append on {busiest}: min {lo:.2} / median {mid:.2} / max {hi:.2} ms");
 }
 
 /// The states a replay folded are the ones the source has, byte for byte.
@@ -131,7 +209,7 @@ fn bench_recall_gather() {
     let dir = scratch("recall");
     let Some(src) = copy_of(&dir.0) else { return };
     let store = Store::open(&src).unwrap();
-    let repo = std::env::var("WH_BENCH_REPO").unwrap_or_else(|_| "eqtylab/guardian".into());
+    let repo = std::env::var("WHEELHOUSE_BENCH_REPO").unwrap_or_else(|_| "eqtylab/guardian".into());
     let q = "how do I run the governance service locally and why does the integrity check fail on a fresh clone";
     let g = crate::memory_find::gather(store.conn(), &repo, q, crate::memory::HANDED).unwrap();
     let runs: Vec<Duration> = (0..50)

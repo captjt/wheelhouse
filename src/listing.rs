@@ -332,7 +332,7 @@ mod tests {
         revs.put(st("D-1", "Quiet"));
         revs.put(st("D-2", "Busy"));
         let made = std::cell::Cell::new(0);
-        let mut go = |l: &mut Listing, cursor: Option<&str>, busy: &str| -> Value {
+        let go = |l: &mut Listing, cursor: Option<&str>, busy: &str| -> Value {
             l.dockets(
                 &revs.all,
                 |s| s.id == "D-2",
