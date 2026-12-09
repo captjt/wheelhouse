@@ -1118,13 +1118,17 @@ fn serve() -> Result<()> {
             let recorded = store.fleet_recorded()?;
             let s = match settings::load_checked() {
                 Ok(set) => fleet::Settings::from_json(&set)?,
-                // A hand edit half done: a hub that never had a node id
-                // starts as it always has; one that has can't tell which.
-                Err(e) if recorded.node.is_none() => {
+                // A hand edit half done: a hub from before the fleet starts as
+                // it always has. One with a node id, or a new one (whose first
+                // docket would fix its prefix for life), can't tell which.
+                Err(e) if recorded.node.is_none() && !recorded.prefixes.is_empty() => {
                     say!("settings.json doesn't read ({e}): starting with no node id, as before the fleet");
                     fleet::Settings::default()
                 }
-                Err(e) => anyhow::bail!("settings.json doesn't read ({e}), and this hub runs as node {}: fix it and start again", recorded.node.as_deref().unwrap_or_default()),
+                Err(e) => match &recorded.node {
+                    Some(n) => anyhow::bail!("settings.json doesn't read ({e}), and this hub runs as node {n}: fix it and start again"),
+                    None => anyhow::bail!("settings.json doesn't read ({e}), and this hub has no dockets yet, so it can't tell its prefix: fix it and start again"),
+                },
             };
             fleet::resolve(&s, &recorded).context("this hub can't start under its fleet settings")?
         };

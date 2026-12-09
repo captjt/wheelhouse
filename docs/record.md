@@ -44,8 +44,9 @@ On a workspace's shared docket ([teams.md](teams.md)), actors are qualified
 by member instead of by host: a person is their handle (`sam`), Sam's hub
 is `hub@sam`, and Sam's agents are `codex@sam`. A hub's own dockets keep
 its node: `@local` on a hub with no node id, `@studio` once `fleet.node` is
-set ([fleet.md](fleet.md)). On entries written before the fleet, `@local`
-reads as the MacBook Pro (`mbp`).
+set ([fleet.md](fleet.md)). Entries written before a hub took its node id
+keep `@local`; until pairing nothing tells nodes apart, so the MacBook
+Pro's `@local` and `@mbp` agents are one.
 
 Docket ids are `PREFIX-n`. One capital letter is a fleet node's prefix:
 `D-12` is the MacBook Pro's, `S-3` the Studio's. Two to ten capitals and

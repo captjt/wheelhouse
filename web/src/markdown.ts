@@ -209,12 +209,14 @@ function pre(text: string): DocumentFragment {
 }
 
 /**
- * Markdown as sanitized nodes, cached by the text. Callers insert a clone
+ * Markdown as sanitized nodes, cached by the text and this hub's prefix
+ * (its own dockets are links, and it's known once the state arrives).
+ * Callers insert a clone
  * (`.cloneNode(true)`), never the cached fragment itself.
  */
 export function renderMarkdown(text: string, opts: { images?: boolean } = {}): DocumentFragment {
   const images = opts.images !== false;
-  const key = images ? text : `\u0000noimg\u0000${text}`;
+  const key = `${ownPrefix()}\u0000${images ? "" : "noimg"}\u0000${text}`;
   const was = hit(cache, key);
   if (was) return was;
   let frag: DocumentFragment;
@@ -243,7 +245,7 @@ const inlineCache = new Map<string, DocumentFragment>();
  * keep their text but aren't links.
  */
 export function renderInline(text: string, links = true): DocumentFragment {
-  const k = `${links ? 1 : 0}${text}`;
+  const k = `${ownPrefix()}\u0000${links ? 1 : 0}${text}`;
   const was = hit(inlineCache, k);
   if (was) return was;
   const line = text.slice(0, 4000).replace(/\s*\n\s*/g, " ").replace(/^\s*(#{1,6}\s+|[-*+]\s+|>\s*)/, "");

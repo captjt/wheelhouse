@@ -122,7 +122,7 @@ struct TeamScreen: View {
                         }
                         Section("Shared dockets") {
                             if t.dockets.isEmpty {
-                                Text("Nothing shared yet. Share one of yours with wh team share D-12, or open one shared with wh new --team.")
+                                Text("Nothing shared yet. Share one of yours with wh team share \(Fleet.prefix)-12, or open one shared with wh new --team.")
                                     .font(.system(size: 12)).foregroundStyle(.secondary)
                             }
                             ForEach(t.dockets) { d in

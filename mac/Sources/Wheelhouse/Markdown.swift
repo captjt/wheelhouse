@@ -34,7 +34,9 @@ enum MD {
     /// `images`: a lone image shows as itself, fetched; without, as its
     /// words, so text from outside (the Listener's) never loads one.
     static func blocks(_ text: String, size: CGFloat, images: Bool = true) -> [MDBlock] {
-        let key = "\(size)\u{0}\(images)\u{0}\(text)" as NSString
+        // This hub's own dockets are links: its prefix is in the key, as it's
+        // known only once the state arrives.
+        let key = "\(Fleet.prefix)\u{0}\(size)\u{0}\(images)\u{0}\(text)" as NSString
         if let hit = cache.object(forKey: key) { return hit.blocks }
         var conv = Converter(size: size, breaks: !hardWrapped(text), images: images)
         let out = conv.blocks(Document(parsing: text, options: [.disableSmartOpts]).children)

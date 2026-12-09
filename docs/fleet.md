@@ -20,15 +20,22 @@ Two settings, in `settings.json` (Settings → Hub):
 | `fleet.prefix` | `S` | The capital letter this Mac numbers its dockets under: `D` on the MacBook Pro, `S` on the Studio. Unset means `D` |
 
 A new Mac's hub (a store with no dockets yet) names both, so it can't start
-as `D-` by leaving its prefix out:
+as `D-` by leaving its prefix out. Write them before its first start, as
+its first docket fixes its prefix for life:
 
 ```sh
-wh settings set fleet '{"node":"studio","prefix":"S"}'
+mkdir -p ~/.config/wheelhouse
+printf '{"fleet": {"node": "studio", "prefix": "S"}}\n' > ~/.config/wheelhouse/settings.json
+wh up
 ```
 
-They take effect when the hub starts again (`wh down && wh up`, or the
-LaunchAgent's restart). Once the hub has run under a node id, Settings
-shows both read-only.
+On a hub that's running, `wh settings set fleet.node mbp` (or Settings)
+saves them; they take effect when it starts again (`wh down && wh up`, or
+the LaunchAgent's restart). Saved settings that name another prefix than
+the one it runs under hold it from opening any docket until then. Once
+the hub has run under a node id, it keeps the node id and prefix in its
+store (meta `fleet_node`, `fleet_prefix`) and Settings shows both
+read-only.
 
 **Neither set** is a hub as every hub was before the fleet: it numbers
 `D-` dockets and signs as `hub@local` and `claude-code@local`. Nothing
@@ -51,7 +58,9 @@ wh down && wh up
 ```
 
 Its record is unchanged: every entry already signed stays byte for byte,
-keeps verifying, and keeps its `@local` actors; `@local` reads as `mbp`.
+keeps verifying, and keeps its `@local` actors. Until pairing nothing tells
+one node from another, so an agent claimed as `claude-code@local` and
+working on as `claude-code@mbp` is one agent.
 Numbering goes on from the last `D-` docket. PR footers
 (`Docket: D-12 @ 9f2c41ab`) and `D-12#4` references keep their meaning.
 New entries are `hub@mbp` and `claude-code@mbp`.
@@ -72,11 +81,15 @@ won't save a change, when they disagree with what its store already holds:
 - `fleet.prefix` without `fleet.node`; or `fleet.node` without
   `fleet.prefix` on a store with no dockets yet (a new Mac's must name it).
 - A node id or prefix that isn't one, or a node id that's a handle on this
-  hub's Teams workspace roster (its agents would read as that teammate's).
+  hub's Teams workspace roster when it takes it (its agents would read as
+  that teammate's). A teammate who joins later with that handle doesn't
+  stop the hub (see below).
 - Another node id than the one the store was first run under (it's kept
   in the store's `meta` as `fleet_node`), or none at all once it had one:
   a hub that signed as `hub@mbp` never goes back to `@local`.
-- A prefix other than the one its dockets are numbered under: a store with
+- A prefix other than the one it was first run under (`fleet_prefix` in
+  `meta`, kept before its first docket), or than its dockets are numbered
+  under: a store with
   `D-` dockets won't start as `S`. On a Mac that once ran a hub by mistake,
   set its state folder aside first
   (`mv ~/.local/state/wheelhouse ~/.local/state/wheelhouse.pre-fleet`).
@@ -85,8 +98,9 @@ won't save a change, when they disagree with what its store already holds:
 The hub says why in its log (`wh logs`) and exits, naming the setting and
 what the store holds: `fleet.prefix is S, but this store's dockets are
 numbered under D- (614 dockets)`. A `settings.json` that
-doesn't parse is read as no fleet settings on a hub that never had a node
-id (as before the fleet), and stops one that had.
+doesn't parse is read as no fleet settings on a hub from before the fleet
+(no node id, `D-` dockets), and stops any other: one with a node id, or a
+new one that can't tell its prefix.
 
 ## Docket ids
 

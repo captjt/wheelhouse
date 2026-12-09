@@ -183,6 +183,11 @@ fn collect(root: &Path, cur: &Path, out: &mut Vec<HistoryEntry>) -> anyhow::Resu
 }
 
 /// Read the raw text of a history entry.
+/// Whether a history entry is a version of settings.json.
+pub fn is_settings(id: &str) -> bool {
+    parse_entry_id(id).is_some_and(|(file, _)| file == "settings.json")
+}
+
 pub fn read(id: &str) -> Result<String, SettingsError> {
     let p = resolve(id)?;
     std::fs::read_to_string(&p).map_err(|e| SettingsError::Internal(e.into()))

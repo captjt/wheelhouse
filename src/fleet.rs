@@ -4,8 +4,9 @@
 //! Studio's `S-3`) and, once `fleet.node` is set, names itself in actor
 //! ids by its node (`hub@studio`, `claude-code@studio`). With neither set
 //! it is a single, unpaired hub that writes `@local` and `D-`, as before
-//! the fleet. On entries written before the fleet, `@local` reads as the
-//! MacBook Pro (`mbp`).
+//! the fleet. A hub's entries from before its node id are `@local` and
+//! stay so: until pairing (phase 3) nothing tells one node from another,
+//! so the MacBook Pro's `@local` and `@mbp` agents fold as one.
 //!
 //! A docket id's shape says whose it is, with no settings needed:
 //! - `X-n`, one capital letter: a fleet docket, numbered by the node whose
@@ -160,24 +161,28 @@ impl Identity {
 pub struct Recorded {
     /// The node id it was first run under (meta `fleet_node`).
     pub node: Option<String>,
+    /// The prefix it was first run under with that node id (meta
+    /// `fleet_prefix`): kept from the first start, before any docket.
+    pub prefix: Option<String>,
     /// The fleet prefixes its dockets are numbered under, with how many
     /// (`D` for a store from before the fleet; none for a new one).
     pub prefixes: std::collections::BTreeMap<String, usize>,
     /// The handles on its Teams workspace's roster, when it's in one: a node
-    /// id can't be one of them.
+    /// id taken now can't be one of them (one taken before a teammate joined
+    /// stays: what's whose goes by docket shape, never by handle).
     pub handles: BTreeSet<String>,
 }
 
 impl Recorded {
-    /// From a store's docket ids and its recorded node.
-    pub fn of(node: Option<String>, docket_ids: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
+    /// From a store's docket ids and its recorded node and prefix.
+    pub fn of(node: Option<String>, prefix: Option<String>, docket_ids: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
         let mut prefixes = std::collections::BTreeMap::new();
         for id in docket_ids {
             if let Some(d) = DocketId::parse(id.as_ref()).filter(|d| d.shape() == Shape::Fleet && d.n >= 1) {
                 *prefixes.entry(d.prefix.to_string()).or_insert(0) += 1;
             }
         }
-        Recorded { node, prefixes, handles: BTreeSet::new() }
+        Recorded { node, prefix, prefixes, handles: BTreeSet::new() }
     }
 
     pub fn with_handles(mut self, handles: impl IntoIterator<Item = String>) -> Self {
@@ -248,7 +253,7 @@ pub fn resolve(s: &Settings, rec: &Recorded) -> Result<Identity> {
         (None, Some(p)) => bail!("fleet.prefix is {p}, but fleet.node is unset: a prefix goes with a node id (set both, or neither)"),
         (Some(n), p) => {
             ensure!(node_ok(n), "fleet.node {n:?} isn't a node id: 2 to 12 lowercase letters and digits, starting with a letter (not local, hub, me…)");
-            if rec.handles.contains(n) {
+            if rec.node.is_none() && rec.handles.contains(n) {
                 bail!("fleet.node is {n}, a member's handle in this hub's Teams workspace: a node id can't be one, or its agents would read as that teammate's");
             }
             let p = match p {
@@ -256,7 +261,7 @@ pub fn resolve(s: &Settings, rec: &Recorded) -> Result<Identity> {
                 None => {
                     ensure!(!s.peers, "fleet.peers is set, but fleet.prefix isn't: a hub with peers names its prefix");
                     ensure!(
-                        !rec.prefixes.is_empty(),
+                        !rec.prefixes.is_empty() || rec.prefix.is_some(),
                         "fleet.node is {n}, but fleet.prefix is unset and this store has no dockets yet: a new hub names its prefix (the Studio's is S)"
                     );
                     DEFAULT_PREFIX
@@ -271,6 +276,12 @@ pub fn resolve(s: &Settings, rec: &Recorded) -> Result<Identity> {
     {
         bail!("fleet.node is {now}, but this store was written as node {was} (meta fleet_node): a node id is for life");
     }
+    if let Some(was) = &rec.prefix
+        && was != id.prefix()
+    {
+        let set = if s.prefix.is_some() { format!("fleet.prefix is {}", id.prefix()) } else { format!("fleet.prefix is unset ({})", id.prefix()) };
+        bail!("{set}, but this store was written with prefix {was} (meta fleet_prefix): a hub's prefix is for life");
+    }
     // Before pairing, every fleet docket a store holds is its own.
     let others: Vec<String> = rec.prefixes.iter().filter(|(p, _)| p.as_str() != id.prefix()).map(|(p, n)| format!("{p}- ({n} docket{})", if *n == 1 { "" } else { "s" })).collect();
     if !others.is_empty() && !s.peers {
@@ -281,6 +292,14 @@ pub fn resolve(s: &Settings, rec: &Recorded) -> Result<Identity> {
         );
     }
     Ok(id)
+}
+
+/// The prefix settings saved while a hub runs would number under, when it
+/// isn't the one the hub runs under: until it starts again it numbers no
+/// docket, or the first would fix the wrong prefix for life.
+pub fn held(running: &Identity, saved: &Settings) -> Option<String> {
+    let p = saved.prefix.as_deref().unwrap_or(DEFAULT_PREFIX);
+    (p != running.prefix()).then(|| p.to_string())
 }
 
 /// A change to `fleet.node` or `fleet.prefix` through Settings, checked
@@ -299,7 +318,7 @@ mod tests {
     }
 
     fn rec(node: Option<&str>, ids: &[&str]) -> Recorded {
-        Recorded::of(node.map(Into::into), ids)
+        Recorded::of(node.map(Into::into), None, ids)
     }
 
     #[test]
@@ -502,6 +521,41 @@ mod tests {
         assert!(e.contains("a member's handle in this hub's Teams workspace"), "{e}");
         assert!(resolve(&set(Some("jordan"), Some("D")), &team).is_err(), "nor yours");
         assert!(resolve(&set(Some("mbp"), Some("D")), &team).is_ok());
+        // A teammate who joins as sam after this hub took sam keeps it starting:
+        // what's whose goes by docket shape, never by handle.
+        let taken = rec(Some("sam"), &["D-1"]).with_handles(["sam".to_string()]);
+        assert_eq!(resolve(&set(Some("sam"), Some("D")), &taken).unwrap().hub_actor(), "hub@sam");
+    }
+
+    #[test]
+    fn the_prefix_is_kept_before_the_first_docket() {
+        // A Studio that ran as S with no dockets yet can't come back as T, nor D.
+        let s = Recorded::of(Some("studio".into()), Some("S".into()), Vec::<String>::new());
+        assert_eq!(resolve(&set(Some("studio"), Some("S")), &s).unwrap().prefix(), "S");
+        assert_eq!(
+            resolve(&set(Some("studio"), Some("T")), &s).unwrap_err().to_string(),
+            "fleet.prefix is T, but this store was written with prefix S (meta fleet_prefix): a hub's prefix is for life"
+        );
+        assert_eq!(
+            resolve(&set(Some("studio"), None), &s).unwrap_err().to_string(),
+            "fleet.prefix is unset (D), but this store was written with prefix S (meta fleet_prefix): a hub's prefix is for life"
+        );
+        // The MacBook Pro, its node id taken with its prefix unset: kept as D.
+        let m = Recorded::of(Some("mbp".into()), Some("D".into()), ["D-1"]);
+        assert!(resolve(&set(Some("mbp"), None), &m).is_ok());
+        assert!(resolve(&set(Some("mbp"), Some("D")), &m).is_ok());
+    }
+
+    #[test]
+    fn settings_saved_for_another_prefix_hold_the_running_hub() {
+        let d = Identity::default();
+        assert_eq!(held(&d, &set(None, None)), None);
+        assert_eq!(held(&d, &set(Some("mbp"), None)), None);
+        assert_eq!(held(&d, &set(Some("mbp"), Some("D"))), None);
+        assert_eq!(held(&d, &set(Some("studio"), Some("S"))), Some("S".into()));
+        let s = Identity::new("studio", "S").unwrap();
+        assert_eq!(held(&s, &set(Some("studio"), Some("S"))), None);
+        assert_eq!(held(&s, &set(None, None)), Some("D".into()));
     }
 
     #[test]

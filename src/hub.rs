@@ -25,6 +25,10 @@ pub struct Core {
     /// Who this hub is in the fleet: its node id and docket prefix
     /// (`fleet::resolve`, at start). Fixed while it runs.
     pub fleet: crate::fleet::Identity,
+    /// The prefix settings saved since it started name, when it isn't the
+    /// one it runs under (`fleet::held`): until it starts again under it,
+    /// this hub opens no docket.
+    pub fleet_held: Option<String>,
     /// The Mac's Tailscale user: the only one the tailnet listener answers.
     pub tailnet_owner: Option<String>,
     pub tailnet_host: Option<String>,
@@ -179,6 +183,7 @@ impl Core {
             events,
             owner: owner.to_string(),
             fleet,
+            fleet_held: None,
             tailnet_owner: None,
             tailnet_host: None,
             started: std::time::Instant::now(),
@@ -211,15 +216,20 @@ impl Core {
         crate::memory::rebuild_if_stale(&mut core.store);
         crate::team::member::load(&mut core)?;
         // Its workspace's handles are known once it's loaded: a node id that's
-        // one is refused before the store keeps it.
-        if let Some(node) = core.fleet.node().map(str::to_string) {
+        // one is refused before the store keeps it. Once kept, a teammate who
+        // joins later with that handle doesn't stop it: what's whose goes by
+        // docket shape, never by handle.
+        if let Some(node) = core.fleet.node().map(str::to_string)
+            && core.store.fleet_node()?.is_none()
+        {
             let recorded = core.fleet_recorded()?;
             anyhow::ensure!(
                 !recorded.handles.contains(&node),
                 "fleet.node is {node}, a member's handle in this hub's Teams workspace: a node id can't be one, or its agents would read as that teammate's"
             );
-            core.store.record_fleet_node(&node)?;
         }
+        let fleet = core.fleet.clone();
+        core.store.record_fleet(&fleet)?;
         Ok(core)
     }
 
@@ -339,6 +349,9 @@ impl Core {
 
     /// Open a new docket with its first entry.
     pub fn open(&mut self, who: &Who, title: &str, data: Value) -> Result<String> {
+        if let Some(p) = &self.fleet_held {
+            anyhow::bail!("this hub numbers dockets under {}-, but its settings now say {p}-: it opens no docket until it starts again (wh down && wh up)", self.fleet.prefix());
+        }
         let (id, _) = self.store.next_docket(&self.fleet)?;
         self.append(&id, "open", who, Some(title.to_string()), data)?;
         Ok(id)
@@ -361,6 +374,9 @@ impl Core {
     /// error payload when `settings.json` stays invalid across two polls.
     pub fn settings_changed_with_broken(&mut self, changed: &[String], broken: Option<Value>) -> u64 {
         self.settings_version += 1;
+        if changed.iter().any(|k| !k.starts_with("doc:")) {
+            self.recheck_fleet_settings();
+        }
         for k in changed {
             self.settings_pending.insert(k.clone());
         }
@@ -371,6 +387,22 @@ impl Core {
         }
         self.flush_settings_event();
         self.settings_version
+    }
+
+    /// Settings saved (by Settings, a restore, or by hand) that would have
+    /// this hub number under another prefix hold it from opening a docket
+    /// until it starts again; ones it can't read leave it as it was.
+    fn recheck_fleet_settings(&mut self) {
+        let Ok(v) = crate::settings::load_checked() else { return };
+        let Ok(saved) = crate::fleet::Settings::from_json(&v) else { return };
+        let held = crate::fleet::held(&self.fleet, &saved);
+        if held != self.fleet_held {
+            match &held {
+                Some(p) => say!("fleet: settings now say dockets {p}-; this hub opens none until it starts again"),
+                None => say!("fleet: settings say dockets {}- again", self.fleet.prefix()),
+            }
+            self.fleet_held = held;
+        }
     }
 
     /// Send any queued `settings` event once the 200 ms debounce window has passed.
@@ -675,7 +707,7 @@ mod fleet_tests {
         assert!(hub(&dir, Some("studio"), Some("D")).is_err());
         // Nor another prefix.
         let e = hub(&dir, Some("mbp"), Some("M")).err().unwrap().to_string();
-        assert!(e.contains("fleet.prefix is M, but this store's dockets are numbered under D- (3 dockets)"), "{e}");
+        assert!(e.contains("fleet.prefix is M, but this store was written with prefix D (meta fleet_prefix)"), "{e}");
     }
 
     /// A docket that spans the switch: opened and claimed under `@local`,

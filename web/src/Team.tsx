@@ -4,6 +4,7 @@ import { IconChevronDown, IconRefresh, IconTeam, IconTerminal, LiveIcon, StatusI
 import { ago, useHub } from "./live";
 import { LargeTitle } from "./mobile";
 import { useToast } from "./ui";
+import { ownPrefix } from "./fleet";
 
 /** A steady hue for a handle: the same person is the same color everywhere. */
 function hue(handle: string): number {
@@ -158,7 +159,7 @@ export function TeamView() {
               {!shut.has("dockets") &&
                 (dockets.length === 0 ? (
                   <div className="tm-empty muted small">
-                    Nothing shared yet. Share one of yours with <code>wh team share D-12</code>, or open one shared with <code>wh new --team "Title"</code>.
+                    Nothing shared yet. Share one of yours with <code>wh team share {ownPrefix()}-12</code>, or open one shared with <code>wh new --team "Title"</code>.
                   </div>
                 ) : (
                   dockets.map((sd) => {

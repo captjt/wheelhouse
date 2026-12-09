@@ -1090,7 +1090,7 @@ struct BuildsScreen: View {
                     Label("Nothing's building", systemImage: "hammer")
                 } description: {
                     Text("Open a docket, write what it's for in its intent, and press Build it: a builder plans it, you approve the plan, a checker checks the work, and you approve the PR before it opens.")
-                    Text("Or from a terminal: `wh build start D-12`, or a GitHub issue (`owner/name#45`).")
+                    Text("Or from a terminal: `wh build start \(Fleet.prefix)-12`, or a GitHub issue (`owner/name#45`).")
                 }
             } else {
                 VStack(spacing: 0) {

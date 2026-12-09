@@ -80,6 +80,7 @@ fn docket_n(id: &str) -> i64 {
 
 /// The meta key a store keeps its node id under (`fleet::Recorded`).
 const FLEET_NODE: &str = "fleet_node";
+const FLEET_PREFIX: &str = "fleet_prefix";
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
@@ -470,17 +471,22 @@ impl Store {
     /// What this store already says about whose it is: the node id it was
     /// run under, and the fleet prefixes its dockets are numbered under.
     pub fn fleet_recorded(&self) -> Result<crate::fleet::Recorded> {
-        Ok(crate::fleet::Recorded::of(self.meta_get(FLEET_NODE)?, self.docket_ids()?))
+        Ok(crate::fleet::Recorded::of(self.meta_get(FLEET_NODE)?, self.meta_get(FLEET_PREFIX)?, self.docket_ids()?))
     }
 
-    /// Keep the node id this store is run under, the first time: it's
-    /// checked at every start after (`fleet::resolve`).
-    pub fn record_fleet_node(&mut self, node: &str) -> Result<()> {
-        match self.meta_get(FLEET_NODE)? {
-            Some(was) if was == node => Ok(()),
-            Some(was) => anyhow::bail!("this store was written as node {was}, not {node}"),
-            None => self.meta_set(FLEET_NODE, node),
+    /// Keep the node id and prefix this store is run under, the first time:
+    /// they're checked at every start after (`fleet::resolve`). A hub with
+    /// no node id keeps nothing, as before the fleet.
+    pub fn record_fleet(&mut self, fleet: &crate::fleet::Identity) -> Result<()> {
+        let Some(node) = fleet.node() else { return Ok(()) };
+        for (k, v) in [(FLEET_NODE, node), (FLEET_PREFIX, fleet.prefix())] {
+            match self.meta_get(k)? {
+                Some(was) if was == v => {}
+                Some(was) => anyhow::bail!("this store was written with {k} {was}, not {v}"),
+                None => self.meta_set(k, v)?,
+            }
         }
+        Ok(())
     }
 
     /// Append an envelope to a docket: give it the next seq and chain it.

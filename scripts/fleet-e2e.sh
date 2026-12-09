@@ -166,6 +166,10 @@ step "the Studio's hub starts fresh as studio, prefix S, beside it"
 printf '{"fleet": {"node": "studio"}}\n' >"$t/studio/settings.json"
 if start studio; then fail "a new hub started with no prefix"; fi
 grep -q "fleet.prefix is unset and this store has no dockets yet" "$t/studio/hub.log" || fail "the studio's refusal: $(tail -3 "$t/studio/hub.log")"
+# Nor from a settings.json half edited: its first docket would fix D for life.
+printf '{"fleet": {"node": "studio", "prefix": "S"}\n' >"$t/studio/settings.json"
+if start studio; then fail "a new hub started from a broken settings.json"; fi
+grep -q "this hub has no dockets yet, so it can't tell its prefix" "$t/studio/hub.log" || fail "the studio's refusal: $(tail -3 "$t/studio/hub.log")"
 printf '{"fleet": {"node": "studio", "prefix": "S"}}\n' >"$t/studio/settings.json"
 start studio || fail "the studio hub didn't start"
 api "$(base studio)/api/fleet" | jq -e '. == {node: "studio", prefix: "S", suffix: "studio"}' >/dev/null || fail "fleet: $(api "$(base studio)/api/fleet")"
