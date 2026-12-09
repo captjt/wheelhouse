@@ -73,7 +73,7 @@ struct ActivityRow: View {
                     .font(.system(size: 12.5))
                     .foregroundStyle(toneColor(tone) ?? K.text2)
                     .fixedSize(horizontal: false, vertical: true)
-                    .help("\(stamp(e.at))\n#\(e.seq) · \(e.mark), signed by \(e.key ?? "?")")
+                    .help("\(stamp(e.at))\n#\(e.seq) · \(e.mark), by \(e.actorId.isEmpty ? "?" : e.actorId)")
                 Spacer(minLength: 6)
                 Mark(mark: e.mark)
             }

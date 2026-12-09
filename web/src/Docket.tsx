@@ -1103,7 +1103,7 @@ function ActivityLine({ e, d, entries, owner, me, onOpen, onCheck }: ActivityPro
   const several = (d.agents?.length ?? 0) > 1;
   const agent = (mate ? `${mate}'s ` : "") + (several && who ? `${appName(who.app)} (${agentLabel(who)})` : appName(who?.app));
   const time = (
-    <span className="act-time" title={`${stamp(e.at)}\n#${e.seq} · ${e.mark}, signed by ${e.key || "?"}\n${e.id}`}>
+    <span className="act-time" title={`${stamp(e.at)}\n#${e.seq} · ${e.mark}, by ${e.actor?.id || "?"}\n${e.id}`}>
       {agoLong(e.at)}
     </span>
   );
