@@ -291,15 +291,19 @@ pub fn parse_listing(out: &[u8]) -> Result<Listing> {
 
 /// A folder's name from another machine: one name, nothing that moves out
 /// of its folder, and nothing that hides or reorders what's shown.
-fn ok_name(n: &str) -> bool {
+pub(crate) fn ok_name(n: &str) -> bool {
     !n.is_empty() && n != "." && n != ".." && !n.contains('/') && !n.chars().any(hides)
 }
 
 /// A character that's never shown as itself: a control character, or one
 /// that reorders or hides text (direction marks and overrides, zero-width
 /// spaces), so a name with one could pass for another.
-fn hides(c: char) -> bool {
-    c.is_control() || matches!(c, '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200C}' | '\u{200E}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')
+pub(crate) fn hides(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00AD}' | '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200C}' | '\u{200E}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}' | '\u{E0000}'..='\u{E007F}'
+        )
 }
 
 #[cfg(test)]
@@ -348,6 +352,9 @@ mod tests {
         let l = parse_listing("/h\0/h\0dgood\0dcod\u{202E}gnp.exe\0dzero\u{200B}width\0d\u{1F468}\u{200D}\u{1F4BB}\0".as_bytes()).unwrap();
         assert_eq!(l.dirs, vec![("good".to_string(), false), ("\u{1F468}\u{200D}\u{1F4BB}".to_string(), false)]);
         assert!(parse_listing("/h\nx\0/h\0".as_bytes()).is_err(), "a folder with a line break isn't one");
+        for c in ['\u{00AD}', '\u{2028}', '\u{FFF9}', '\u{E0041}', '\u{2066}'] {
+            assert!(!ok_name(&format!("a{c}b")), "{c:?}");
+        }
         let root = parse_listing(b"/\0/home/jt\0dsrv\0").unwrap().json("herdr:dgx");
         assert_eq!((root["path"].as_str(), root["dirs"][0]["path"].as_str(), root["parent"].is_null()), (Some("/"), Some("/srv"), true));
     }

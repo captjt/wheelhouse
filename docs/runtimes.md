@@ -92,6 +92,10 @@ it:
   words, and a long message is cut, saying so, instead of pointing at
   `wh read`.
 
+Started with no task, it gets the brief and is told to wait for yours.
+It can't answer a question on its thread (`wh reply`), so a question
+asked of it (`/ask`, or `wh send --wait` from another agent) stays
+waiting in Decisions, and its answer is in its pane.
 Agents on this Mac get exactly what they always have. A start on a Rex
 host the hub doesn't reach now is refused at once; one that fails as the
 pane opens drops the docket it made, with the reason on its record.

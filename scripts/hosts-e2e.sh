@@ -167,6 +167,11 @@ argv=$(jq -c --arg b "$B_HAVE" '.hosts.studio.sessions[].windows[].blocks[] | se
 api "$base/api/dockets/$D_HAVE" | jq -e '[.entries[] | select(.kind == "note" and .data.via == "prompt")][-1].body | startswith("Read wh brief")' >/dev/null ||
   fail "the record doesn't keep what you asked as you asked it"
 ok "$D_HAVE: its intent in the prompt, the app's 'Read wh brief' turned into the task, through studio's login shell"
+r=$(api -X POST "$base/api/agents/start" -d "{\"app\": \"claude-code\", \"host\": \"herdr:dgx\", \"cwd\": \"~/git/notes\", \"docket\": \"$D_HAVE\"}") || fail "starting idle on dgx"
+p=$(jq -r '.terminals[-1].argv[-1]' "$t/hc.json")
+grep -q "^There's no task yet" <<<"$p" && grep -q 'Port the parser to the new grammar.' <<<"$p" && grep -q "You asked: Work on the docket's intent" <<<"$p" || fail "the idle agent's prompt: $p"
+grep -Eq 'wh (brief|reply|send|read|note|intent|images)' <<<"$p" && fail "the idle agent was told to run wh: $p"
+ok "one more on $D_HAVE, on dgx with no task: the brief and to wait, and what was asked before without its wh"
 
 step "a host that's away, and one that goes away as the agent starts"
 n0=$(state | jq '.dockets | length')

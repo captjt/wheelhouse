@@ -35,6 +35,19 @@ fn fit(out: String) -> String {
     format!("{}\n\n(The brief is cut here: it runs to {} characters. Ask the user for the rest if you need it.)\n{tail}", cut(body, room).trim_end(), body.chars().count())
 }
 
+/// The task in a prompt the apps wrote as "Read wh brief D-12, then: …"
+/// or "Read wh brief D-12, then work on its intent.", for `docket`: the
+/// rest, as it was. Anything else, or one naming another docket, is kept whole.
+pub fn task_of(prompt: &str, docket: &str) -> String {
+    let p = prompt.trim();
+    let Some(rest) = p.strip_prefix("Read wh brief ").and_then(|r| r.strip_prefix(docket)).and_then(|r| r.strip_prefix(", then")) else { return p.to_string() };
+    let rest = rest.strip_prefix(':').unwrap_or(rest).trim_start();
+    if rest.is_empty() || rest == "work on its intent." {
+        return "Work on the docket's intent (in its brief, below).".into();
+    }
+    rest.to_string()
+}
+
 const WRITING_BACK_ELSEWHERE: &str = "\n## Writing back\n\n";
 
 /// At most `max` bytes of `s`, on a character boundary.
@@ -158,6 +171,8 @@ Its intent has acceptance items, so it closes on evidence (passing checks, a mer
     for s in entries.iter().rev() {
         let Ok(e) = s.entry() else { continue };
         let line = match (e.kind.as_str(), e.data["via"].as_str(), e.data["what"].as_str()) {
+            // For an agent elsewhere, an app's "Read wh brief D-12, then …" is its task alone.
+            ("note", Some("prompt"), _) if elsewhere => format!("You asked: {}", one_line(Some(&task_of(e.body.as_deref().unwrap_or(""), id)))),
             ("note", Some("prompt"), _) => format!("You asked: {}", one_line(e.body.as_deref())),
             ("note", _, _) => format!("Note ({}): {}", e.actor.id, one_line(e.body.as_deref())),
             ("turn", _, _) if e.body.is_some() => format!("{}: {}", who(&st, &e), e.data["summary"].as_str().map(str::to_string).unwrap_or_else(|| one_line(e.body.as_deref()))),
@@ -294,12 +309,21 @@ mod shared_tests {
         }
         core.append(&d, "intent", &Who::Owner, Some("Ship the host picker.".into()), json!({})).unwrap();
         core.append(&d, "note", &Who::Owner, Some("Studio first".into()), json!({ "via": "prompt" })).unwrap();
+        // An agent started here before, as the apps start one.
+        core.append(&d, "note", &Who::Owner, Some(format!("Read wh brief {d}, then work on its intent.")), json!({ "via": "prompt" })).unwrap();
         let here = brief(&core, &d, Some("b1")).unwrap();
         assert!(runs_wh(&here).is_some(), "this Mac's agents still write back with wh");
         let there = elsewhere(&core, &d, Some("b1")).unwrap();
         assert_eq!(runs_wh(&there), None, "{there}");
         assert!(there.contains("Ship the host picker.") && there.contains("builder`") && there.contains("You asked: Studio first"), "{there}");
         assert!(there.contains("You can't message them from this machine"), "{there}");
+        assert!(there.contains("You asked: Work on the docket's intent"), "{there}");
+        assert!(here.contains(&format!("You asked: Read wh brief {d}")), "this Mac's brief shows it as asked");
+        assert_eq!(task_of("Ship it", "D-7"), "Ship it");
+        assert_eq!(task_of("Read wh brief D-9, then: go", "D-7"), "Read wh brief D-9, then: go", "another docket's: kept whole");
+        assert_eq!(task_of("Read wh brief D-7, then:", "D-7"), "Work on the docket's intent (in its brief, below).");
+        assert_eq!(task_of("  Read wh brief D-7, then:  Fix ü  ", "D-7"), "Fix ü");
+        assert_eq!(task_of("Read wh brief D-70, then: go", "D-7"), "Read wh brief D-70, then: go");
         assert!(there.trim_end().ends_with("Messages from the user and other agents arrive pasted into this pane."), "{there}");
         // No intent yet: nothing to write with wh.
         let bare = core.open(&Who::Owner, "Bare", json!({ "protocol": "none" })).unwrap();

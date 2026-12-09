@@ -647,7 +647,12 @@ fn main() {
         Some(Cmd::Start { codex, agy, pi, docket, dir, title, host, prompt }) => {
             // A folder on another host is that host's: never resolved here.
             let here = host.as_deref().is_none_or(|h| h.trim().is_empty() || h.trim() == "local");
-            let cwd = if here { std::fs::canonicalize(&dir).map(|p| p.to_string_lossy().into_owned()).unwrap_or(dir) } else { dir };
+            // No -C for another host: its home, not this shell's folder.
+            let cwd = match (here, dir.as_str()) {
+                (true, _) => std::fs::canonicalize(&dir).map(|p| p.to_string_lossy().into_owned()).unwrap_or(dir),
+                (false, ".") => "~".to_string(),
+                (false, _) => dir,
+            };
             let prompt = match prompt.as_deref() {
                 Some("-") => text_or_stdin(prompt.clone()).ok(),
                 _ => prompt,

@@ -423,6 +423,8 @@ struct StartAgentSheet: View {
     @State private var host = "local"
     @State private var app = "claude-code"
     @State private var folders: [String] = []
+    /// Where the hub says this docket's agent should start, on this Mac.
+    @State private var suggested: String?
     @State private var busy = false
     /// Host and folder are set once, before the picker reads the hosts.
     @State private var placed = false
@@ -473,7 +475,12 @@ struct StartAgentSheet: View {
             placed = true
             let f = await store.folders(for: id)
             folders = f.all
-            if cwd.isEmpty, host == "local", let s = f.suggested { cwd = shortPath(s) }
+            suggested = f.suggested.map(shortPath)
+            if cwd.isEmpty, host == "local", let s = suggested { cwd = s }
+        }
+        // The host it had went to This Mac (not ready), after the hub's suggestion came.
+        .onChange(of: host) { _, h in
+            if h == "local", cwd.isEmpty, let s = suggested { cwd = s }
         }
     }
 
