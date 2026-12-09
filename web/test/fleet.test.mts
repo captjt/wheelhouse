@@ -23,7 +23,7 @@ test("a hub's own are its prefix's alone; a team's never are", () => {
   assert.equal(ownPrefix(), "S");
   assert.ok(isOwnDocket("S-3") && !isOwnDocket("D-3") && !isOwnDocket("SAM-3") && !isOwnDocket("s-3"));
   // A prefix the hub can't have is ignored.
-  for (const odd of ["ACME", "s", "", "D-", 3]) {
+  for (const odd of ["ACME", "s", "", "D-", "F", 3]) {
     setFleet({ prefix: odd as string });
     assert.equal(ownPrefix(), "S", String(odd));
   }

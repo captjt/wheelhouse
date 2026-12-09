@@ -1463,7 +1463,7 @@ pub const REGISTRY: &[Setting] = &[
         kind: Kind::Text { multiline: false },
         default: None,
         label: "Docket prefix",
-        help: "The capital letter this Mac numbers its dockets under: D on the MacBook Pro (D-12), S on the Studio (S-3). Unset means D; a new Mac's hub names it, with Node id, before its first start. Saved while the hub runs under another, it opens no docket until it starts again. It's for life: a hub won't start under another letter than its first (docs/fleet.md).",
+        help: "The capital letter this Mac numbers its dockets under: D on the MacBook Pro (D-12), S on the Studio (S-3); never F, the fleet log's. Unset means D; a new Mac's hub names it, with Node id, before its first start. Saved while the hub runs under another, it opens no docket until it starts again. It's for life: a hub won't start under another letter than its first (docs/fleet.md).",
         section: "Hub",
         access: Access::Edit,
         restart: true,
@@ -2609,7 +2609,7 @@ fn check_value(key: &str, v: &Value) -> Result<(), SettingsError> {
         ("fleet.node", Some(n)) if !crate::fleet::node_ok(n) => {
             bad(format!("{n:?} isn't a node id: 2 to 12 lowercase letters and digits, starting with a letter, as mbp or studio (not local, hub, me…)"))
         }
-        ("fleet.prefix", Some(p)) if !crate::fleet::prefix_ok(p) => bad(format!("{p:?} isn't a docket prefix: one capital letter, as D or S")),
+        ("fleet.prefix", Some(p)) if !crate::fleet::prefix_ok(p) => bad(format!("{p:?} isn't a docket prefix: one capital letter, as D or S (not F, the fleet log's)")),
         _ => Ok(()),
     }
 }

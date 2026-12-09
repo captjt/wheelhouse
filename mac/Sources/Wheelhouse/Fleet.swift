@@ -23,7 +23,8 @@ enum Fleet {
     }
 
     static func isPrefix(_ p: String) -> Bool {
-        p.unicodeScalars.count == 1 && p.unicodeScalars.allSatisfy { ("A"..."Z").contains($0) }
+        // F is the fleet log's (`F-0`), never a hub's own.
+        p.unicodeScalars.count == 1 && p.unicodeScalars.allSatisfy { ("A"..."Z").contains($0) } && p != "F"
     }
 
     /// A docket id in its one spelling: `PREFIX-n`, the prefix a capital

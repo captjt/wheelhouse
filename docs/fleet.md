@@ -17,7 +17,7 @@ Two settings, in `settings.json` (Settings → Hub):
 | Key | Example | Meaning |
 | --- | --- | --- |
 | `fleet.node` | `studio` | This Mac's node id. 2 to 12 lowercase letters and digits, starting with a letter: `mbp`, `studio`. Never the hostname, and not `local`, `hub`, `me` or another word Wheelhouse uses |
-| `fleet.prefix` | `S` | The capital letter this Mac numbers its dockets under: `D` on the MacBook Pro, `S` on the Studio. Unset means `D` |
+| `fleet.prefix` | `S` | The capital letter this Mac numbers its dockets under: `D` on the MacBook Pro, `S` on the Studio. Unset means `D`. Never `F`: that's the fleet log's (`F-0`, phase 3), and a node numbering `F-1` would make `F-` mean two things |
 
 A new Mac's hub (a store with no dockets yet) names both, so it can't start
 as `D-` by leaving its prefix out. Write them before its first start, as

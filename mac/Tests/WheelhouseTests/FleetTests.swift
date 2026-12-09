@@ -38,3 +38,7 @@ import Testing
     #expect(e("hub", "hub@mbp").mate(on: "D-12") == nil)
     #expect(e("agent", "codex@sam").mate(on: "ACME-3") == "sam")
 }
+
+@Test func theFleetLogsPrefixIsNoHubs() {
+    #expect(Fleet.isPrefix("D") && Fleet.isPrefix("S") && !Fleet.isPrefix("F") && !Fleet.isPrefix("ACME"))
+}

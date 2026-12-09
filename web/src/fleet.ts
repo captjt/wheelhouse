@@ -12,9 +12,9 @@ export type Fleet = { node: string | null; prefix: string; suffix: string };
 
 let own = "D";
 
-/** Keep the hub's prefix once `/api/state` says it. Anything but one capital letter is ignored. */
+/** Keep the hub's prefix once `/api/state` says it. Anything but one capital letter (not F, the fleet log's) is ignored. */
 export function setFleet(f?: Partial<Fleet> | null): void {
-  if (typeof f?.prefix === "string" && /^[A-Z]$/.test(f.prefix)) own = f.prefix;
+  if (typeof f?.prefix === "string" && /^[A-EG-Z]$/.test(f.prefix)) own = f.prefix;
 }
 
 /** The prefix this hub numbers its own dockets under: `D`, the Studio's `S`. */

@@ -39,10 +39,14 @@ pub fn node_ok(n: &str) -> bool {
     matches!(c.next(), Some('a'..='z')) && (2..=12).contains(&n.len()) && c.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()) && !RESERVED.contains(&n)
 }
 
-/// A fleet docket prefix: exactly one capital letter. Teams' prefixes are 2
-/// to 10 characters, so the two can never be the same.
+/// The fleet log's prefix (phase 3: `F-0`), never a node's: a node numbering
+/// `F-1` would make `F-` mean two things.
+pub const FLEET_LOG_PREFIX: &str = "F";
+
+/// A fleet docket prefix: exactly one capital letter, not `F`. Teams'
+/// prefixes are 2 to 10 characters, so the two can never be the same.
 pub fn prefix_ok(p: &str) -> bool {
-    p.len() == 1 && p.bytes().all(|b| b.is_ascii_uppercase())
+    p.len() == 1 && p.bytes().all(|b| b.is_ascii_uppercase()) && p != FLEET_LOG_PREFIX
 }
 
 /// What a docket id is, by its shape.
@@ -267,7 +271,7 @@ pub fn resolve(s: &Settings, rec: &Recorded) -> Result<Identity> {
                     DEFAULT_PREFIX
                 }
             };
-            ensure!(prefix_ok(p), "fleet.prefix {p:?} isn't a docket prefix: one capital letter, as D or S");
+            ensure!(prefix_ok(p), "fleet.prefix {p:?} isn't a docket prefix: one capital letter, as D or S (not F, the fleet log's)");
             Identity::new(n, p)?
         }
     };
@@ -339,11 +343,14 @@ mod tests {
         for ok in ["D", "S", "A", "Z"] {
             assert!(prefix_ok(ok), "{ok}");
         }
-        for bad in ["", "d", "DS", "D-", "1", "Ä", " D", "D ", "ACME"] {
+        for bad in ["", "d", "DS", "D-", "1", "Ä", " D", "D ", "ACME", "F", "f"] {
             assert!(!prefix_ok(bad), "{bad:?}");
         }
+        assert!(Identity::new("node", "F").is_err());
+        let e = resolve(&Settings { node: Some("studio".into()), prefix: Some("F".into()), peers: false }, &Recorded::default()).unwrap_err().to_string();
+        assert!(e.contains("not F, the fleet log's"), "{e}");
         // No fleet prefix is a Teams prefix, and no Teams prefix a fleet one.
-        for p in ('A'..='Z').map(String::from) {
+        for p in ('A'..='Z').filter(|c| *c != 'F').map(String::from) {
             assert!(prefix_ok(&p) && !crate::team::roster::prefix_ok(&p), "{p}");
         }
         for t in ["AC", "ACME", "D2", "SS", "ABCDEFGHIJ"] {
@@ -395,18 +402,24 @@ mod tests {
     fn every_id_a_hub_makes_is_its_own_and_only_its_own() {
         let mut ids = Vec::new();
         let ns = [1u64, 2, 9, 10, 11, 99, 100, 595, 612, 1000, 99_999, 123_456_789, 999_999_999];
-        for p in 'A'..='Z' {
+        let letters = || ('A'..='Z').filter(|c| *c != 'F');
+        for p in letters() {
             let me = Identity::new("node", &p.to_string()).unwrap();
             for &n in &ns {
                 let id = me.docket(n);
                 let d = DocketId::parse(&id).unwrap_or_else(|| panic!("{id} doesn't parse"));
                 assert_eq!((d.prefix, d.n, d.shape()), (me.prefix(), n, Shape::Fleet), "{id}");
                 assert!(me.owns(&id) && is_fleet(&id) && number(&id) == n, "{id}");
-                for q in ('A'..='Z').filter(|q| *q != p) {
+                for q in letters().filter(|q| *q != p) {
                     assert!(!Identity::new("other", &q.to_string()).unwrap().owns(&id), "{q} owns {id}");
                 }
                 ids.push(id);
             }
+        }
+        // The fleet log and anything numbered under F are never a hub's own.
+        for &n in &[0u64, 1, 2, 612] {
+            let id = format!("F-{n}");
+            assert!(letters().all(|q| !Identity::new("node", &q.to_string()).unwrap().owns(&id)) && !Identity::default().owns(&id), "{id}");
         }
         // Teams ids, made the way a workspace hub makes them.
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
@@ -427,7 +440,7 @@ mod tests {
             let id = format!("{p}-{}", 1 + rand() % 999_999_999);
             assert!(crate::team::shared::docket_ok(&p, &id), "{id}");
             assert_eq!(DocketId::parse(&id).map(|d| d.shape()), Some(Shape::Team), "{id}");
-            for q in 'A'..='Z' {
+            for q in letters() {
                 assert!(!Identity::new("node", &q.to_string()).unwrap().owns(&id), "{id} taken for {q}'s");
             }
             assert!(!Identity::default().owns(&id) && !is_fleet(&id), "{id}");
@@ -442,7 +455,7 @@ mod tests {
                 assert_eq!(format!("{}-{}", d.prefix, d.n), s, "{s:?} parsed loosely");
             }
         }
-        assert_eq!(ids.len(), 26 * ns.len());
+        assert_eq!(ids.len(), 25 * ns.len());
     }
 
     #[test]
