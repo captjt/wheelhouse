@@ -105,22 +105,29 @@ impl Shared {
 
     /// The hub, to itself. Everything waits while it's held (an agent's
     /// hook, an approval, every app's refresh), so a hold or a wait longer
-    /// than `SLOW_LOCK` is logged with where it was taken.
+    /// than `slow_lock()` is logged with where it was taken.
     #[track_caller]
     pub fn lock(&self) -> CoreGuard<'_> {
         let at = std::panic::Location::caller();
         let asked = std::time::Instant::now();
         let guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let waited = asked.elapsed();
-        if waited >= SLOW_LOCK {
+        if waited >= slow_lock() {
             say!("waited {} ms for the hub's lock at {at}", waited.as_millis());
         }
         CoreGuard { guard, at, since: std::time::Instant::now() }
     }
 }
 
-/// A hold of the hub's lock this long, or a wait for it, is logged.
-const SLOW_LOCK: std::time::Duration = std::time::Duration::from_millis(250);
+/// A hold of the hub's lock this long, or a wait for it, is logged: 250 ms,
+/// or `WH_SLOW_LOCK_MS` (read once) to measure shorter holds on a test hub.
+fn slow_lock() -> std::time::Duration {
+    static AT: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *AT.get_or_init(|| {
+        let ms = std::env::var("WH_SLOW_LOCK_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(250);
+        std::time::Duration::from_millis(ms.max(1))
+    })
+}
 /// Minimum interval between broadcast `settings` events (debouncing bursts).
 const SETTINGS_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(200);
 
@@ -147,8 +154,8 @@ impl std::ops::DerefMut for CoreGuard<'_> {
 impl Drop for CoreGuard<'_> {
     fn drop(&mut self) {
         let held = self.since.elapsed();
-        if held >= SLOW_LOCK {
-            say!("held the hub's lock {} ms, taken at {}", held.as_millis(), self.at);
+        if held >= slow_lock() {
+            say!("held the hub's lock {:.1} ms, taken at {}", held.as_secs_f64() * 1e3, self.at);
         }
     }
 }
