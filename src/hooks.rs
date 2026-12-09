@@ -33,8 +33,21 @@ pub fn run(agent: &str, event: &str) -> Result<()> {
     let mut input = String::new();
     let _ = std::io::stdin().take(4 << 20).read_to_string(&mut input);
     // Outside a runtime's pane (Rex, Herdr) there's nothing to put it on.
+    // Nor from an agent that isn't the pane's own: one its agent runs (an
+    // `agy -p` or `claude -p` from a tool's shell) inherits the pane's
+    // variables, and its session start would take the pane off its docket.
     let mut context = None;
-    if let Some(block) = crate::runtime::pane_from_env() {
+    // Herdr's panes only, where it's been measured; a Rex pane's hooks go
+    // as before.
+    let herdr = std::env::var("HC_TERMINAL_ID").is_ok_and(|v| !v.trim().is_empty());
+    let pane = crate::runtime::pane_from_env().filter(|_| {
+        let own = !herdr || std::env::var_os("WH_HOOK_ANY_AGENT").is_some() || runs_the_pane();
+        if !own {
+            log(&format!("{event}: from an agent the pane's agent runs ({agent}); not the pane's"));
+        }
+        own
+    });
+    if let Some(block) = pane {
         let payload: Value = serde_json::from_str(&input).unwrap_or(Value::Null);
         let mode = std::env::var("WH_MEMORY_MODE").ok();
         let auto = std::env::var("WH_MEMORY_AUTO").ok().and_then(|s| crate::memory::switch(&s));
@@ -57,6 +70,96 @@ pub fn run(agent: &str, event: &str) -> Result<()> {
         println!("{out}");
     }
     Ok(())
+}
+
+/// Whether the agent that ran this hook is its pane's own: in the
+/// foreground of its terminal. The agent is the hook's nearest ancestor
+/// that isn't a shell (one may wrap the hook's command). Claude Code runs
+/// a hook in a session of its own, with no terminal, so the hook's own
+/// terminal can't tell; its agent's can. One the pane's agent started from
+/// a tool (Claude Code's run with no terminal) isn't in the foreground.
+/// Not caught: one started in a terminal of its own (a tool that makes a
+/// PTY), which is that terminal's foreground. When the processes can't be
+/// read within a second, it's taken as the pane's, as before.
+/// `WH_HOOK_ANY_AGENT` (for tests that play an agent from a script) skips
+/// the check.
+fn runs_the_pane() -> bool {
+    use std::process::{Command, Stdio};
+    let me = std::process::id() as i64;
+    let Ok(mut child) = Command::new("ps").args(["-A", "-o", "pid=,ppid=,pgid=,tpgid=,tty=,comm="]).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() else {
+        return true;
+    };
+    // Read as it comes (a full pipe would hold ps), for a second at most.
+    let mut out = child.stdout.take().expect("piped");
+    let reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = out.read_to_string(&mut s);
+        s
+    });
+    let t = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) if st.success() => break,
+            Ok(None) if t.elapsed() < Duration::from_secs(1) => std::thread::sleep(Duration::from_millis(10)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return true;
+            }
+        }
+    }
+    let table = reader.join().unwrap_or_default();
+    in_foreground(&table, me).unwrap_or(true)
+}
+
+/// One process, from `ps -o pid=,ppid=,pgid=,tpgid=,tty=,comm=`.
+struct Proc {
+    ppid: i64,
+    pgid: i64,
+    tpgid: i64,
+    comm: String,
+}
+
+/// `ps`'s table, by pid. A line that doesn't read is skipped.
+fn processes(table: &str) -> std::collections::HashMap<i64, Proc> {
+    table
+        .lines()
+        .filter_map(|l| {
+            let mut w = l.split_whitespace();
+            let pid = w.next()?.parse().ok()?;
+            let ppid = w.next()?.parse().ok()?;
+            let pgid = w.next()?.parse().ok()?;
+            let tpgid = w.next()?.parse().ok()?;
+            let _tty = w.next()?;
+            let comm = w.collect::<Vec<_>>().join(" ");
+            Some((pid, Proc { ppid, pgid, tpgid, comm }))
+        })
+        .collect()
+}
+
+/// Whether the agent over `me` (its nearest ancestor that isn't a shell)
+/// is in its terminal's foreground. None: the table doesn't say.
+fn in_foreground(table: &str, me: i64) -> Option<bool> {
+    let ps = processes(table);
+    // Shells and wrappers that may sit between an agent and its hook.
+    let shell = |comm: &str| {
+        let name = comm.rsplit('/').next().unwrap_or(comm).trim_start_matches('-');
+        matches!(name, "sh" | "bash" | "zsh" | "dash" | "fish" | "ksh" | "mksh" | "tcsh" | "csh" | "ash" | "nu" | "busybox" | "env" | "timeout" | "stdbuf")
+    };
+    let mut pid = ps.get(&me)?.ppid;
+    for _ in 0..8 {
+        // Its parent gone (taken in by launchd or init): it can't tell.
+        if pid <= 1 {
+            return None;
+        }
+        let p = ps.get(&pid)?;
+        if !shell(&p.comm) {
+            // No terminal: tpgid is 0 (macOS) or -1 (Linux).
+            return Some(p.tpgid > 0 && p.pgid == p.tpgid);
+        }
+        pid = p.ppid;
+    }
+    None
 }
 
 /// The memory the hub handed this hook, if any (`crate::memory`).
@@ -434,6 +537,42 @@ pub fn cli(action: Option<&str>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_panes_own_agent_reaches_its_pane() {
+        // Rows as `ps` printed them for real agents, 2026-12-08.
+        // Claude Code in a pane: its hook runs in a session of its own.
+        let claude = "  76320 79119 76320 76320 ttys011  /opt/homebrew/bin/claude\n  76360 76320 76360     0 ??       /Users/you/.cargo/bin/wh\n";
+        assert_eq!(in_foreground(claude, 76360), Some(true));
+        // Through a wrapper that starts it: the agent shares the wrapper's
+        // group, the foreground one.
+        let wrapper = "  80034 79097 80034 80034 ttys010  /Users/you/bin/agent-wrapper\n  80242 80034 80034 80034 ttys010  /Users/you/.local/bin/agy\n  83086 80242 83086 80034 ttys010  /Users/you/.cargo/bin/wh\n";
+        assert_eq!(in_foreground(wrapper, 83086), Some(true));
+        // `agy -p` from Claude Code's shell tool: no terminal. This took a
+        // pane off its docket (D-534).
+        let nested = "  51415 79119 51415 51415 ttys006  /opt/homebrew/bin/claude\n  72971 51415 72971     0 ??       /bin/zsh\n  84767 72971 84766     0 ??       /Users/you/.local/bin/agy\n  84800 84767 84800     0 ??       /Users/you/.cargo/bin/wh\n";
+        assert_eq!(in_foreground(nested, 84800), Some(false));
+        // A shell wrapping the hook's command is passed over, both ways.
+        let wrapped = "  76320 1 76320 76320 ttys011  claude\n  76350 76320 76350 0 ??  /bin/sh\n  76360 76350 76360 0 ??  wh\n";
+        assert_eq!(in_foreground(wrapped, 76360), Some(true));
+        let nested_wrapped =
+            "  51415 1 51415 51415 ttys006  claude\n  72971 51415 72971 0 ??  -zsh\n  84767 72971 84766 0 ??  agy\n  84790 84767 84790 0 ??  sh\n  84800 84790 84800 0 ??  wh\n";
+        assert_eq!(in_foreground(nested_wrapped, 84800), Some(false));
+        // In the background of its terminal (a job behind another).
+        assert_eq!(in_foreground("  10 1 10 20 ttys001  agy\n  11 10 11 20 ttys001  wh\n", 11), Some(false));
+        // Linux's -1 for no terminal.
+        assert_eq!(in_foreground("  10 1 10 -1 ?  agy\n  11 10 11 -1 ?  wh\n", 11), Some(false));
+        // Unreadable: the caller keeps today's behavior.
+        assert_eq!(in_foreground("", 11), None);
+        assert_eq!(in_foreground("  11 10 11 -1 ?  wh\n", 11), None, "its parent isn't listed");
+        assert_eq!(in_foreground("garbage\n  11 x 11 -1 ?  wh\n", 11), None);
+        // Its agent exited before it ran: taken in by launchd.
+        assert_eq!(in_foreground("  1 0 1 0 ??  /sbin/launchd\n  11 1 11 0 ??  wh\n", 11), None);
+        // Wrappers that don't exec are passed over too.
+        assert_eq!(in_foreground("  10 1 10 10 ttys1  agy\n  12 10 12 0 ??  timeout\n  13 12 13 0 ??  /bin/ksh\n  14 13 14 0 ??  wh\n", 14), Some(true));
+        let shells: String = (2..=11).map(|i| format!("  {i} {} {i} 0 ??  sh\n", i - 1)).collect();
+        assert_eq!(in_foreground(&format!("{shells}  99 11 99 0 ??  wh\n"), 99), None, "too many shells to tell");
+    }
 
     #[test]
     fn a_hook_prints_memory_only_where_its_agent_reads_it() {

@@ -1662,6 +1662,18 @@ pub const REGISTRY: &[Setting] = &[
         env: Some("WH_GH"),
     },
     Setting {
+        key: "hub.hook_any_agent",
+        store: Store::Env("WH_HOOK_ANY_AGENT"),
+        kind: Kind::Bool,
+        default: Some("false"),
+        label: "Hooks from any agent",
+        help: "Set in a pane, its hooks reach the hub even from an agent that isn't the pane's own (one its agent runs as a tool). For tests that play an agent from a script.",
+        section: "Hub",
+        access: Access::ReadOnly,
+        restart: false,
+        env: Some("WH_HOOK_ANY_AGENT"),
+    },
+    Setting {
         key: "hub.claude",
         store: Store::Env("WH_CLAUDE"),
         kind: Kind::Path { dir: false },
