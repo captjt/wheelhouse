@@ -767,7 +767,7 @@ pub async fn share(shared: &Shared, local: &str) -> Result<Value> {
         let core = shared.lock();
         let t = core.team.as_ref().ok_or_else(|| anyhow!("this hub isn't in a workspace: wh team join"))?;
         ensure!(!t.owns_id(local), "{local} is shared already");
-        ensure!(!local.contains('-') || local.starts_with("D-"), "{local} isn't one of this hub's dockets");
+        ensure!(core.fleet.owns(local), "{local} isn't one of this hub's dockets");
         let st = core.store.state(local)?.ok_or_else(|| anyhow!("no docket {local}"))?;
         if let Some(to) = &st.shared_as {
             bail!("{local} was shared as {to}");

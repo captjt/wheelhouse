@@ -320,20 +320,25 @@ fn docket_candidates(state: &Value, typed: &str) -> Vec<CompletionCandidate> {
     if !digits.chars().all(|c| c.is_ascii_digit()) {
         return vec![];
     }
+    // The hub's own prefix (`D`, the Studio's `S`): a hub too old to say has `D`.
+    let own = state["fleet"]["prefix"].as_str().filter(|p| crate::fleet::prefix_ok(p)).unwrap_or(crate::fleet::DEFAULT_PREFIX);
+    let (upper, lower) = (format!("{own}-"), format!("{}-", own.to_ascii_lowercase()));
     let prefix = match lead {
         "" if !digits.is_empty() => "",
-        "" | "D" | "D-" => "D-",
-        "d" | "d-" => "d-",
+        "" => upper.as_str(),
+        l if l == own || l == upper => upper.as_str(),
+        l if l == own.to_ascii_lowercase() || l == lower => lower.as_str(),
         _ => return vec![],
     };
     let closed = |d: &Value| matches!(d["status"].as_str(), Some("done" | "dropped"));
-    let matching = state["dockets"].as_array().into_iter().flatten().filter(|d| d["id"].as_str().and_then(|i| i.strip_prefix("D-")).is_some_and(|n| n.starts_with(digits)));
+    let matching =
+        state["dockets"].as_array().into_iter().flatten().filter(|d| d["id"].as_str().and_then(|i| i.strip_prefix(upper.as_str())).is_some_and(|n| n.starts_with(digits)));
     let (open, shut): (Vec<&Value>, Vec<&Value>) = matching.partition(|d| !closed(d));
     let shown = if digits.is_empty() && !open.is_empty() { open } else { open.into_iter().chain(shut).collect() };
     shown
         .into_iter()
         .map(|d| {
-            let n = d["id"].as_str().unwrap_or_default().trim_start_matches("D-");
+            let n = d["id"].as_str().unwrap_or_default().trim_start_matches(upper.as_str());
             let title = line(d["title"].as_str().unwrap_or_default(), 70);
             let help = if closed(d) { format!("{} · {title}", d["status"].as_str().unwrap_or_default()) } else { title };
             cand(format!("{prefix}{n}"), help)
@@ -501,6 +506,27 @@ mod tests {
         assert!(docket_candidates(&w, "x").is_empty() && docket_candidates(&w, "D-1x").is_empty() && docket_candidates(&w, "--").is_empty());
         let none_open = json!({ "dockets": [{ "id": "D-3", "status": "done", "title": "Old" }] });
         assert_eq!(values(&docket_candidates(&none_open, "")), ["D-3"], "nothing in flight: the closed ones");
+    }
+
+    #[test]
+    fn a_hub_with_its_own_prefix_offers_its_own() {
+        let w = json!({
+            "fleet": { "node": "studio", "prefix": "S", "suffix": "studio" },
+            "dockets": [
+                { "id": "S-2", "status": "in_progress", "title": "Two" },
+                { "id": "S-1", "status": "done", "title": "One" },
+                { "id": "ACME-4", "status": "in_progress", "title": "Shared" },
+            ],
+        });
+        assert_eq!(values(&docket_candidates(&w, "")), ["S-2"]);
+        assert_eq!(values(&docket_candidates(&w, "S-")), ["S-2"]);
+        assert_eq!(values(&docket_candidates(&w, "s-")), ["s-2"]);
+        assert_eq!(values(&docket_candidates(&w, "S-1")), ["S-1"]);
+        assert_eq!(values(&docket_candidates(&w, "1")), ["1"]);
+        assert!(docket_candidates(&w, "D-").is_empty(), "D is another node's");
+        // A prefix the hub can't have is read as D.
+        let odd = json!({ "fleet": { "prefix": "ACME" }, "dockets": [{ "id": "D-1", "status": "todo", "title": "x" }] });
+        assert_eq!(values(&docket_candidates(&odd, "")), ["D-1"]);
     }
 
     #[test]

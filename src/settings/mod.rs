@@ -414,6 +414,17 @@ pub(crate) fn check_for_patch(s: &Value, patch: &Value) -> Result<()> {
     Ok(())
 }
 
+/// A change to `fleet.node` or `fleet.prefix`, as settings.json would be
+/// after it: refused when the hub couldn't start under it (one set without
+/// the other, or a node id or prefix this store wasn't written under).
+/// It takes effect when the hub starts again.
+fn check_fleet(shared: &Shared, after: &Value) -> Result<(), SettingsError> {
+    let bad = |e: anyhow::Error| SettingsError::Bad { error: format!("{e:#}"), key: Some("fleet".into()) };
+    let s = crate::fleet::Settings::from_json(after).map_err(bad)?;
+    let recorded = shared.lock().fleet_recorded().map_err(SettingsError::Internal)?;
+    crate::fleet::check_change(&s, &recorded).map_err(bad)
+}
+
 /// Check that any repo checkout path set in `patch` is an existing git checkout.
 pub(crate) fn check_checkouts(patch: &Value) -> Result<(), SettingsError> {
     for part in ["build", "review"] {
@@ -743,6 +754,9 @@ fn apply_change_with_hooks<F: FnOnce()>(
         prune(&mut cur_settings);
         check_prices(&file_patch, &cur_settings).map_err(|e| SettingsError::Bad { error: format!("{e:#}"), key: Some("prices".into()) })?;
         check_for_patch(&cur_settings, &file_patch).map_err(|e| SettingsError::Bad { error: format!("{e:#}"), key: None })?;
+        if file_patch.get("fleet").is_some() {
+            check_fleet(shared, &cur_settings)?;
+        }
 
         // Test hook to simulate an external hand edit during validation.
         before_write();
@@ -867,6 +881,15 @@ pub fn reset_doc_with_hub(shared: &Shared, id: &str, base: &str) -> Result<Value
 pub fn restore_history_with_hub(shared: &Shared, id: &str, base: &str) -> Result<Value, SettingsError> {
     let io_lock = shared.lock().settings_lock.clone();
     let mut watch_state = io_lock.lock().unwrap_or_else(|e| e.into_inner());
+    // A restored settings.json is checked as any change is: one that would
+    // stop the hub at its next start (a node id taken since) is refused.
+    if history::is_settings(id)
+        && let Ok(text) = history::read(id)
+        && let Ok(old) = parse_settings_json(&text)
+        && old.get("fleet") != load_checked().ok().as_ref().and_then(|v| v.get("fleet"))
+    {
+        check_fleet(shared, &old)?;
+    }
     let restored = history::restore(id, base)?;
     if let Some(parsed) = restored.parsed_settings {
         watch_state.note_settings_written(parsed);
@@ -1358,6 +1381,12 @@ pub fn read_lua(file: &str) -> Result<Value, SettingsError> {
 /// `db`, `env`, `keychain`, or `none`), and `locked_by` when an env var wins.
 pub fn schema(shared: &Shared) -> Value {
     let mut broken: Vec<Value> = Vec::new();
+    // Once the store keeps a node id, the fleet's settings are for life:
+    // shown, not offered for editing (`fleet::resolve` refuses a change).
+    let fleet_written = {
+        let core = shared.lock();
+        core.store.fleet_node().ok().flatten().map(|n| format!("This hub has signed as node {n} (prefix {}): a node id and prefix are for life", core.fleet.prefix()))
+    };
     let set = match load_checked() {
         Ok(s) => s,
         Err(SettingsError::Broken { error, line, column }) => {
@@ -1499,6 +1528,10 @@ pub fn schema(shared: &Shared) -> Value {
             e["source"] = json!(src);
             if let Some(var) = locked_by {
                 e["locked_by"] = json!(var);
+            }
+            if let Some(why) = fleet_written.as_deref().filter(|_| s.key.starts_with("fleet.")) {
+                e["access"] = json!(registry::Access::ReadOnly.as_str());
+                e["readonly_reason"] = json!(why);
             }
             entries.push(e);
         }
@@ -2636,6 +2669,39 @@ mod tests {
         let cur_hash = sha256_bytes(&std::fs::read(path()).unwrap());
         restore_history_with_hub(&shared, &hist[0].id, &cur_hash).unwrap();
         assert_eq!(load_checked().unwrap()["build"]["fix_loops"], json!(3));
+    }
+
+    #[test]
+    fn a_restore_from_before_the_node_id_is_refused() {
+        let _lock = ENV_LOCK.blocking_lock();
+        let (_dir, shared, _env) = test_env("fleet-restore");
+        apply_change(&shared, &json!({ "build": { "fix_loops": 3 } })).unwrap();
+        apply_change(&shared, &json!({ "build": { "fix_loops": 5 } })).unwrap();
+        apply_change(&shared, &json!({ "fleet": { "node": "mbp", "prefix": "D" } })).unwrap();
+        // The hub started again under it, and kept it.
+        shared.lock().store.record_fleet(&crate::fleet::Identity::new("mbp", "D").unwrap()).unwrap();
+        let hist = history::list(Some("settings.json")).unwrap();
+        let before = hist.iter().find(|h| history::read(&h.id).unwrap().contains("fix_loops")).expect("a version with no node id");
+        let cur_hash = sha256_bytes(&std::fs::read(path()).unwrap());
+        let err = restore_history_with_hub(&shared, &before.id, &cur_hash).unwrap_err();
+        assert!(matches!(&err, SettingsError::Bad { error, .. } if error.contains("fleet.node is unset, but this store was written as node mbp")), "{err:?}");
+        assert_eq!(load_checked().unwrap()["fleet"]["node"], json!("mbp"), "nothing written");
+    }
+
+    #[test]
+    fn a_new_prefix_saved_holds_numbering_until_the_hub_starts_again() {
+        let _lock = ENV_LOCK.blocking_lock();
+        let (_dir, shared, _env) = test_env("fleet-held");
+        apply_change(&shared, &json!({ "fleet": { "node": "studio", "prefix": "S" } })).unwrap();
+        let mut core = shared.lock();
+        assert_eq!(core.fleet_held.as_deref(), Some("S"));
+        let e = core.open(&crate::hub::Who::Hub, "An agent's pane", json!({ "protocol": "none" })).unwrap_err().to_string();
+        assert!(e.contains("opens no docket until it starts again"), "{e}");
+        assert!(core.store.docket_ids().unwrap().is_empty(), "no D-1 to fix the prefix");
+        drop(core);
+        // Changed back, it numbers again.
+        apply_change(&shared, &json!({ "fleet": { "node": null, "prefix": null } })).unwrap();
+        assert_eq!(shared.lock().fleet_held, None);
     }
 
     #[cfg(unix)]

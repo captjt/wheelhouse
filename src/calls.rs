@@ -423,7 +423,7 @@ pub fn add(core: &mut Core, docket: Option<&str>, title: Option<&str>, transcrip
     let id = match docket {
         Some(d) => {
             let st = core.store.state(d)?.ok_or_else(|| anyhow!("no docket {d}"))?;
-            if !d.starts_with("D-") || st.shared_as.is_some() {
+            if !core.fleet.owns(d) || st.shared_as.is_some() {
                 bail!("{d} is shared with your workspace: a call's transcript stays on your own dockets for now");
             }
             if !st.is_open() {

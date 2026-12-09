@@ -1,0 +1,55 @@
+import Foundation
+
+/// Docket ids and this hub's fleet identity (src/fleet.rs, docs/fleet.md).
+///
+/// An id's shape says whose it is: `X-n`, one capital letter, is a fleet
+/// node's docket (`D-12` the MacBook Pro's, `S-3` the Studio's); `ACME-n`,
+/// 2 to 10 capitals and digits, is a Teams workspace's shared docket. A hub
+/// numbers its own under its prefix, which `/api/state` says (`fleet`).
+enum Fleet {
+    /// The prefix this hub numbers its own dockets under, set as state
+    /// arrives. An older hub says nothing: `D`.
+    nonisolated(unsafe) static var prefix = "D"
+
+    /// Keep the hub's prefix from `/api/state`'s `fleet`. Anything but one
+    /// capital letter is ignored.
+    static func set(_ j: JSON) {
+        if let p = prefix(of: j) { prefix = p }
+    }
+
+    /// The prefix `fleet` says, when it's one a hub can have.
+    static func prefix(of j: JSON) -> String? {
+        j["prefix"].str.flatMap { isPrefix($0) ? $0 : nil }
+    }
+
+    static func isPrefix(_ p: String) -> Bool {
+        // F is the fleet log's (`F-0`), never a hub's own.
+        p.unicodeScalars.count == 1 && p.unicodeScalars.allSatisfy { ("A"..."Z").contains($0) } && p != "F"
+    }
+
+    /// A docket id in its one spelling: `PREFIX-n`, the prefix a capital
+    /// then up to nine capitals and digits, `n` with no leading zero and at
+    /// most nine digits (0 only for a log, `ACME-0`).
+    static func parse(_ id: String) -> (prefix: String, n: Int)? {
+        let parts = id.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+        guard parts.count == 2 else { return nil }
+        let (p, n) = (parts[0].unicodeScalars, parts[1].unicodeScalars)
+        let upper: (Unicode.Scalar) -> Bool = { ("A"..."Z").contains($0) }
+        let digit: (Unicode.Scalar) -> Bool = { ("0"..."9").contains($0) }
+        guard let first = p.first, upper(first), p.count <= 10, p.allSatisfy({ upper($0) || digit($0) }) else { return nil }
+        guard !n.isEmpty, n.count <= 9, n.allSatisfy(digit), n.count == 1 || n.first != "0", let num = Int(String(n)) else { return nil }
+        return (String(p), num)
+    }
+
+    /// Any fleet node's docket (`D-12`, `S-3`): never a Teams shared docket or a log.
+    static func isFleet(_ id: String) -> Bool {
+        guard let d = parse(id) else { return false }
+        return d.prefix.count == 1 && d.n >= 1
+    }
+
+    /// One of this hub's own dockets: a fleet docket under its prefix.
+    static func isOwn(_ id: String, prefix: String = Fleet.prefix) -> Bool {
+        guard let d = parse(id) else { return false }
+        return d.prefix.count == 1 && d.prefix == prefix && d.n >= 1
+    }
+}

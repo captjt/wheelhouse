@@ -425,7 +425,7 @@ enum Snapshot {
     /// The main window: SwiftUI names it after its scene ("main").
     static var mainWindow: NSWindow? {
         NSApp.windows.first { $0.isVisible && ($0.identifier?.rawValue ?? "").hasPrefix("main") }
-            ?? NSApp.windows.filter { $0.isVisible && !$0.title.hasPrefix("D-") }.max { $0.frame.width < $1.frame.width }
+            ?? NSApp.windows.filter { $0.isVisible && Fleet.parse(String($0.title.prefix { $0 != " " })) == nil }.max { $0.frame.width < $1.frame.width }
     }
 
     private static func reset(_ nav: Nav) {

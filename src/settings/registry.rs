@@ -1444,6 +1444,31 @@ pub const REGISTRY: &[Setting] = &[
         restart: false,
         env: None,
     },
+    // ---- The fleet: who this hub is (docs/fleet.md) ----
+    Setting {
+        key: "fleet.node",
+        store: Store::Settings,
+        kind: Kind::Text { multiline: false },
+        default: None,
+        label: "Node id",
+        help: "This Mac's name in the fleet, in every entry it signs (hub@studio, claude-code@studio): 2 to 12 lowercase letters and digits, as mbp or studio, never the hostname. On a new Mac, write it with Docket prefix in settings.json before the hub's first start (docs/fleet.md). It's for life: once the hub has run under it, it can't change. Unset, the hub writes @local, as before the fleet (docs/fleet.md).",
+        section: "Hub",
+        access: Access::Edit,
+        restart: true,
+        env: None,
+    },
+    Setting {
+        key: "fleet.prefix",
+        store: Store::Settings,
+        kind: Kind::Text { multiline: false },
+        default: None,
+        label: "Docket prefix",
+        help: "The capital letter this Mac numbers its dockets under: D on the MacBook Pro (D-12), S on the Studio (S-3); never F, the fleet log's. Unset means D; a new Mac's hub names it, with Node id, before its first start. Saved while the hub runs under another, it opens no docket until it starts again. It's for life: a hub won't start under another letter than its first (docs/fleet.md).",
+        section: "Hub",
+        access: Access::Edit,
+        restart: true,
+        env: None,
+    },
     // ---- Hub read-only environment settings (decision 5) ----
     Setting {
         key: "hub.http",
@@ -2575,6 +2600,20 @@ pub struct ValidatedPatch {
 /// Validate a patch object against [`REGISTRY`]. Splits `Store::Settings` and
 /// `Store::Meta` changes, rejects unknown/read-only/hidden keys, and enforces
 /// every entry's [`Kind`].
+/// What a setting's kind can't say about a value: a node id's and a
+/// docket prefix's shape (`fleet::node_ok`, `fleet::prefix_ok`). Whether
+/// they agree with each other and the store is `settings::check_fleet`'s.
+fn check_value(key: &str, v: &Value) -> Result<(), SettingsError> {
+    let bad = |error: String| Err(SettingsError::Bad { error, key: Some(key.to_string()) });
+    match (key, v.as_str()) {
+        ("fleet.node", Some(n)) if !crate::fleet::node_ok(n) => {
+            bad(format!("{n:?} isn't a node id: 2 to 12 lowercase letters and digits, starting with a letter, as mbp or studio (not local, hub, me…)"))
+        }
+        ("fleet.prefix", Some(p)) if !crate::fleet::prefix_ok(p) => bad(format!("{p:?} isn't a docket prefix: one capital letter, as D or S (not F, the fleet log's)")),
+        _ => Ok(()),
+    }
+}
+
 pub fn validate_patch(patch: &serde_json::Map<String, Value>) -> Result<ValidatedPatch, SettingsError> {
     let mut out = ValidatedPatch::default();
     let mut at = Vec::new();
@@ -2615,6 +2654,7 @@ fn walk_patch(obj: &serde_json::Map<String, Value>, at: &mut Vec<String>, out: &
             }
             if !v.is_null() {
                 setting.kind.validate(&dotted, v)?;
+                check_value(&dotted, v)?;
             }
             match setting.store {
                 Store::Settings => {

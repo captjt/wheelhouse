@@ -39,6 +39,7 @@ pub fn router(shared: Shared) -> Router {
     Router::new()
         .route("/api/state", get(state))
         .route("/api/status", get(status))
+        .route("/api/fleet", get(fleet))
         .route("/api/dockets", post(new_docket))
         .route("/api/dockets/{id}", get(docket))
         .route("/api/dockets/{id}/subagents", get(docket_subagents))
@@ -413,7 +414,14 @@ async fn state(State(shared): State<Shared>) -> ApiResult {
         "agents": agents_now,
         "attention": attention,
         "team": crate::team::member::status(&core),
+        "fleet": core.fleet.json(),
     })))
+}
+
+/// Who this hub is in the fleet: `{node, prefix, suffix}` (docs/fleet.md).
+/// `wh` reads the prefix to turn a bare `12` into this hub's `S-12`.
+async fn fleet(State(shared): State<Shared>) -> ApiResult {
+    Ok(Json(shared.lock().fleet.json()))
 }
 
 /// Which hub this is: null for the daily one; for a second one (`WH_FLAVOR`,
@@ -436,6 +444,7 @@ async fn status(State(shared): State<Shared>) -> ApiResult {
         "flavor": flavor(),
         "pid": std::process::id(),
         "uptime_secs": core.started.elapsed().as_secs(),
+        "fleet": core.fleet.json(),
         "rex": crate::runtime::link_json(&core.mirror, crate::runtime::Kind::Rex),
         "runtimes": crate::runtime::status(&core.mirror),
         "agents": core.mirror.panes.values().filter(|p| p.is_agent()).count(),
@@ -495,7 +504,7 @@ async fn docket(State(shared): State<Shared>, Path(id): Path<String>, axum::extr
         page["after"] = json!(a);
     }
     // Calls are kept on your own dockets only (never one shared with a team).
-    if id.starts_with("D-") && st.shared_as.is_none() {
+    if core.fleet.owns(&id) && st.shared_as.is_none() {
         let calls = crate::calls::view(&numbered, |c| crate::calls::is_listening(&id, c));
         if calls.as_array().is_some_and(|a| !a.is_empty()) || st.protocol == crate::calls::PROTOCOL {
             page["calls"] = calls;
@@ -654,7 +663,7 @@ async fn standing(State(shared): State<Shared>, Path(id): Path<String>, Json(req
 /// its number.
 fn question_message(core: &crate::hub::Core, docket: &str, q: &crate::decisions::Decision) -> anyhow::Result<Option<crate::store::Message>> {
     let mine = |m: &crate::store::Message| m.to_addr == crate::messages::ME || m.from_addr == crate::messages::ME;
-    if !docket.starts_with("D-") {
+    if !core.fleet.owns(docket) {
         let Some(e) = &q.entry else { return Ok(None) };
         return Ok(core.store.messages_where("entry = ?1 AND docket = ?2", rusqlite::params![e, docket])?.into_iter().find(mine));
     }
@@ -1166,7 +1175,7 @@ async fn call_listen(State(shared): State<Shared>, Path((id, call)): Path<(Strin
     {
         let core = shared.lock();
         let st = core.store.state(&id).map_err(internal)?.ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("no docket {id}")))?;
-        own_calls(&id, &st)?;
+        own_calls(&core, &id, &st)?;
         crate::calls::transcript(&core, &id, call).map_err(|e| fail(StatusCode::NOT_FOUND, format!("{e:#}")))?;
     }
     if crate::calls::is_listening(&id, call) {
@@ -1188,8 +1197,8 @@ struct ProposalAct {
 
 /// Calls are kept on your own dockets, never one shared with a team: its
 /// record goes to the workspace.
-fn own_calls(id: &str, st: &crate::record::fold::DocketState) -> Result<(), (StatusCode, Json<Value>)> {
-    if !id.starts_with("D-") || st.shared_as.is_some() {
+fn own_calls(core: &crate::hub::Core, id: &str, st: &crate::record::fold::DocketState) -> Result<(), (StatusCode, Json<Value>)> {
+    if !core.fleet.owns(id) || st.shared_as.is_some() {
         return Err(fail(StatusCode::BAD_REQUEST, format!("{id} is shared with your team: calls stay on your own dockets")));
     }
     Ok(())
@@ -1210,7 +1219,7 @@ async fn call_proposal(State(shared): State<Shared>, Path((id, n)): Path<(String
     let (p, scope, transcript, versions) = {
         let core = shared.lock();
         let st = core.store.state(&id).map_err(internal)?.ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("no docket {id}")))?;
-        own_calls(&id, &st)?;
+        own_calls(&core, &id, &st)?;
         let numbered: Vec<(i64, record::Entry)> = core.store.entries(&id).map_err(internal)?.iter().filter_map(|s| Some((s.seq, s.entry().ok()?))).collect();
         let (p, done) = crate::calls::proposal(&numbered, n).ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("{id} has no proposal {n}")))?;
         if let Some(d) = done {
@@ -2305,7 +2314,7 @@ async fn verify_all(State(shared): State<Shared>) -> ApiResult {
     .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?
     .map_err(internal)?;
     let mut reports: Vec<_> = reports;
-    reports.sort_by_key(|r| r.docket.trim_start_matches("D-").parse::<i64>().unwrap_or(0));
+    reports.sort_by_key(|r| (crate::fleet::DocketId::parse(&r.docket).map(|d| d.prefix.to_string()), crate::fleet::number(&r.docket)));
     Ok(Json(json!({ "ok": reports.iter().all(|r| r.ok), "dockets": reports })))
 }
 

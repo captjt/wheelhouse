@@ -34,8 +34,8 @@ entries still read.
 | `type` | `id` | More |
 | --- | --- | --- |
 | `person` | The person's handle | |
-| `agent` | `<app>@<host>`, such as `claude-code@local` | `block` (its pane: a Rex block, or `herdr:<terminal>` in Herdr; see [runtimes.md](runtimes.md)), `session` (the agent's own session id) |
-| `hub` | `hub@<host>` | |
+| `agent` | `<app>@<node>`, such as `claude-code@studio`, or `claude-code@local` on a hub with no node id | `block` (its pane: a Rex block, or `herdr:<terminal>` in Herdr; see [runtimes.md](runtimes.md)), `session` (the agent's own session id) |
+| `hub` | `hub@<node>`, or `hub@local` | |
 
 The hub fills `actor` in from where a request came from. A caller never
 names itself.
@@ -43,7 +43,15 @@ names itself.
 On a workspace's shared docket ([teams.md](teams.md)), actors are qualified
 by member instead of by host: a person is their handle (`sam`), Sam's hub
 is `hub@sam`, and Sam's agents are `codex@sam`. A hub's own dockets keep
-`@local`.
+its node: `@local` on a hub with no node id, `@studio` once `fleet.node` is
+set ([fleet.md](fleet.md)). Entries written before a hub took its node id
+keep `@local`; until pairing nothing tells nodes apart, so the MacBook
+Pro's `@local` and `@mbp` agents are one.
+
+Docket ids are `PREFIX-n`. One capital letter is a fleet node's prefix:
+`D-12` is the MacBook Pro's, `S-3` the Studio's. Two to ten capitals and
+digits are a workspace's (`ACME-12`). The shape alone says which, so a
+shared docket is never taken for one of a hub's own.
 
 ## The envelope
 

@@ -459,7 +459,7 @@ pub fn leave(core: &mut Core, block: &str, reason: Option<&str>) -> Result<Value
 /// the last of those. Never a dropped docket, and not one where another live
 /// pane is in that same session (resumed twice at once): that pane keeps it.
 fn resumed_docket(core: &Core, block: &str, session: &str) -> Result<Option<crate::record::fold::DocketState>> {
-    let n = |id: &str| id.strip_prefix("D-").and_then(|n| n.parse::<u64>().ok()).unwrap_or(0);
+    let n = |id: &str| if core.fleet.owns(id) { crate::fleet::number(id) } else { 0 };
     // States come newest first.
     let states: Vec<_> = core.store.states()?.into_iter().filter(|st| st.status != "dropped").collect();
     let ours = |st: &crate::record::fold::DocketState| st.agents.iter().filter(|a| a.session.as_deref() == Some(session)).cloned().collect::<Vec<_>>();

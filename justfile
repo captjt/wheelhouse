@@ -54,8 +54,9 @@ check-app:
 # end to end, the plan, the PR, two address rounds, and the merge, with the
 # agents' panes in Rex and in Herdr; Rex and Herdr together; Settings;
 # several agents on one docket across hosts; shared dockets; teams, a
-# workspace hub and two members' hubs (docs/teams.md); and Review, when the
-# author pushes mid-round, in Rex and in Herdr. `just e2e review` runs only
+# workspace hub and two members' hubs (docs/teams.md); Review, when the
+# author pushes mid-round, in Rex and in Herdr; and two Macs' hubs side by
+# side, D- and S- (docs/fleet.md). `just e2e review` runs only
 # the suites named so, and `just e2e -j 1` one at a time.
 [doc("Every end-to-end suite, side by side (scripts/e2e.sh).")]
 e2e *args:

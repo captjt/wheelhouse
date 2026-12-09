@@ -34,7 +34,9 @@ enum MD {
     /// `images`: a lone image shows as itself, fetched; without, as its
     /// words, so text from outside (the Listener's) never loads one.
     static func blocks(_ text: String, size: CGFloat, images: Bool = true) -> [MDBlock] {
-        let key = "\(size)\u{0}\(images)\u{0}\(text)" as NSString
+        // This hub's own dockets are links: its prefix is in the key, as it's
+        // known only once the state arrives.
+        let key = "\(Fleet.prefix)\u{0}\(size)\u{0}\(images)\u{0}\(text)" as NSString
         if let hit = cache.object(forKey: key) { return hit.blocks }
         var conv = Converter(size: size, breaks: !hardWrapped(text), images: images)
         let out = conv.blocks(Document(parsing: text, options: [.disableSmartOpts]).children)
@@ -215,12 +217,14 @@ private struct Converter {
         return out
     }
 
-    /// Text with each `D-12` as a link to its docket.
+    /// Text with each of this hub's own dockets (`D-12`, the Studio's
+    /// `S-3`) as a link to it.
     func refs(_ s: String, _ st: Style, _ sz: CGFloat) -> AttributedString {
-        guard s.contains("D-") else { return plain(s, st, sz) }
+        let p = Fleet.prefix
+        guard Fleet.isPrefix(p), s.contains("\(p)-") else { return plain(s, st, sz) }
         var out = AttributedString()
         var rest = Substring(s)
-        while let r = rest.range(of: #"(?<![\w/-])D-\d+\b"#, options: .regularExpression) {
+        while let r = rest.range(of: #"(?<![\w/-])"# + p + #"-[1-9]\d{0,8}\b"#, options: .regularExpression) {
             out += plain(String(rest[..<r.lowerBound]), st, sz)
             var linked = st
             linked.link = URL(string: "\(Flavor.scheme)://docket/\(rest[r])")

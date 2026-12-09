@@ -216,10 +216,11 @@ pub fn tell(core: &mut Core, docket: &str, subject: &str, body: &str, seq: i64, 
     Ok(to.into_iter().map(|(a, _)| a).collect())
 }
 
-/// The docket an `@D-12` address names, if it's one.
-fn docket_addr(to: &str) -> Option<String> {
+/// The docket an `@D-12` address names, if it's one: `@12` is this hub's
+/// own number 12 (`D-12`, or `S-12` on a hub with prefix S).
+fn docket_addr(to: &str, fleet: &crate::fleet::Identity) -> Option<String> {
     let d = to.trim().strip_prefix('@')?.trim().to_ascii_uppercase();
-    Some(if d.chars().all(|c| c.is_ascii_digit()) { format!("D-{d}") } else { d })
+    Some(if !d.is_empty() && d.chars().all(|c| c.is_ascii_digit()) { format!("{}-{d}", fleet.prefix()) } else { d })
 }
 
 /// A message to every agent on a docket (`@D-12`) but the sender: one to
@@ -335,7 +336,7 @@ pub fn send_with(core: &mut Core, from: &Caller, to: &str, subject: Option<Strin
         bail!("a message offers at most {MAX_OPTIONS} options");
     }
     let subject = subject.map(|s| one_line(&s, MAX_SUBJECT, "a subject")).transpose()?;
-    if let Some(d) = docket_addr(to) {
+    if let Some(d) = docket_addr(to, &core.fleet) {
         return send_docket(core, from, &d, subject, body, options, extra);
     }
     let (to_addr, to_block) = if to.trim() == ME {
@@ -970,6 +971,19 @@ pub fn view(core: &Core, m: &Message) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use crate::fleet::Identity;
+
+    #[test]
+    fn a_docket_address_is_the_hubs_own_number() {
+        let (d, st) = (Identity::default(), Identity::new("studio", "S").unwrap());
+        assert_eq!(docket_addr("@12", &d).as_deref(), Some("D-12"));
+        assert_eq!(docket_addr(" @12 ", &st).as_deref(), Some("S-12"));
+        assert_eq!(docket_addr("@d-12", &st).as_deref(), Some("D-12"));
+        assert_eq!(docket_addr("@acme-4", &st).as_deref(), Some("ACME-4"));
+        assert_eq!(docket_addr("@", &d).as_deref(), Some(""));
+        assert_eq!(docket_addr("planner", &d), None);
+    }
+
     use super::*;
 
     #[test]

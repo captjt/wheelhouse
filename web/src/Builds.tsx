@@ -5,6 +5,7 @@ import { ago, useHub } from "./live";
 import { InlineMd, useMenu, useToast } from "./ui";
 import { LargeTitle } from "./mobile";
 import { DisplayMenu } from "./Display";
+import { ownPrefix } from "./fleet";
 
 /** What a Build is doing, in a few words. */
 export function buildPhase(t: BuildTask): string {
@@ -277,7 +278,7 @@ export function BuildsView() {
             <strong>Nothing's building.</strong> Open a docket, write what it's for in its intent, and press <b>Build it</b>: a builder plans it, you approve the plan, a checker checks the work, and you approve the PR before it opens.
           </p>
           <p className="muted small">
-            Or from a terminal: <code>wh build start D-12</code>, or a GitHub issue (<code>owner/name#45</code>).
+            Or from a terminal: <code>wh build start {ownPrefix()}-12</code>, or a GitHub issue (<code>owner/name#45</code>).
           </p>
         </div>
       ) : (

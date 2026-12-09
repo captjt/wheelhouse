@@ -229,12 +229,17 @@ impl DocketAgent {
 }
 
 /// The member an entry's hub or agent belongs to, on a shared docket:
-/// `hub@sam` and `codex@sam` are Sam's. None for your own hub's (`@local`).
+/// `hub@sam` and `codex@sam` are Sam's. None on a fleet docket (`D-12`,
+/// `S-3`), where what follows `@` is a node (`hub@local`, `hub@studio`),
+/// never a member: the fold reads the id's shape, not this hub's settings.
 pub fn member_of(e: &Entry) -> Option<String> {
+    if crate::fleet::is_fleet(&e.docket) {
+        return None;
+    }
     // On a shared docket, anything a person wrote is theirs too: never
     // read as this hub's own (the rules refuse a person's claim anyway).
     if e.actor.typ == "person" {
-        return (!e.docket.starts_with("D-")).then(|| e.actor.id.clone());
+        return Some(e.actor.id.clone());
     }
     if !matches!(e.actor.typ.as_str(), "hub" | "agent") {
         return None;
@@ -458,6 +463,11 @@ impl DocketState {
     /// it had.
     #[allow(clippy::too_many_arguments)]
     fn join(&mut self, a: AgentRef, member: Option<String>, session: Option<String>, role: Option<String>, round: Option<i64>, via: Option<String>, at: &str) {
+        // TODO(fleet phase 3): key agents by node too (node, block, member),
+        // so two Macs' panes with the same block id never merge once a hub
+        // holds another node's entries. Until then every entry here is this
+        // hub's, and `@local` and `@mbp` are one node: keying by node now
+        // would split an agent at the switch (docs/fleet.md).
         match self.agents.iter_mut().rev().find(|x| x.agent.block == a.block && x.member == member) {
             Some(x) => {
                 x.agent = a;
@@ -545,6 +555,24 @@ mod tests {
         let mut e = Entry::new("D-1", kind, at, Actor::new("hub", "hub@local"));
         e.data = data;
         e
+    }
+
+    /// On a fleet docket what follows `@` is a node, never a member; on a
+    /// Teams shared docket, it's the member, whatever this hub's node is.
+    #[test]
+    fn a_node_is_never_a_member() {
+        let on = |docket: &str, typ: &str, id: &str| member_of(&Entry::new(docket, "note", "2026-12-09T00:00:00Z", Actor::new(typ, id)));
+        for d in ["D-1", "S-3", "Z-999999999"] {
+            for (t, id) in [("hub", "hub@local"), ("hub", "hub@studio"), ("agent", "claude-code@mbp"), ("agent", "codex@sam"), ("person", "jordan"), ("person", "sam")] {
+                assert_eq!(on(d, t, id), None, "{d} {id}");
+            }
+        }
+        assert_eq!(on("ACME-3", "agent", "codex@sam").as_deref(), Some("sam"));
+        assert_eq!(on("ACME-3", "hub", "hub@sam").as_deref(), Some("sam"));
+        assert_eq!(on("ACME-3", "person", "sam").as_deref(), Some("sam"));
+        assert_eq!(on("ACME-3", "agent", "codex@local"), None);
+        // A docket id in no spelling is never read as a fleet docket.
+        assert_eq!(on("d-1", "person", "sam").as_deref(), Some("sam"));
     }
 
     fn agent(block: &str) -> Value {

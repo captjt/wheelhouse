@@ -429,6 +429,7 @@ final class Store {
             stateBytes = bytes
             stateTag = tag
             Docket.me = next.team?.you
+            Fleet.set(next.j["fleet"])
             current = next
             state = next
             hasState = true
