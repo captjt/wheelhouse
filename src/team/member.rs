@@ -577,26 +577,46 @@ async fn follow_one(shared: &Shared, docket: &str, remote: i64) -> Result<()> {
                 }
             }
         }
-        {
-            let mut core = shared.lock();
-            // Ones this hub has already: the same entry, or a fork.
-            let have = core.store.entries_len(docket)?;
-            let mut fresh = Vec::with_capacity(ready);
-            for s in &entries[..ready] {
-                if s.seq <= have {
-                    let mine = core.store.entries_after(docket, s.seq - 1, 1)?;
-                    ensure!(mine.first().is_some_and(|m| m.id == s.id), "#{}: the workspace now shows another entry where this hub has one: the history forked", s.seq);
-                    continue;
-                }
-                fresh.push(s.clone());
-            }
-            // The page, in one transaction (a workspace's page is a batch).
-            admit_all(&mut core, &fresh)?;
+        // Each opened (its signature checked) off the lock: it needs nothing
+        // of the hub's. Then a batch at a time, each in one hold of the lock.
+        let page = entries[..ready].to_vec();
+        let mut opened = tokio::task::spawn_blocking(move || open_all(&page)).await.map_err(|e| anyhow!("opening the page stopped: {e}"))?.into_iter();
+        for chunk in entries[..ready].chunks(crate::store::BATCH_MAX) {
+            take_in(&mut shared.lock(), docket, chunk, opened.by_ref().take(chunk.len()).collect())?;
         }
         if let Some(e) = failed {
             return Err(e);
         }
     }
+}
+
+/// A page of `docket` from the workspace, each `opened` by `open_all`, in
+/// one batch: the ones this hub has already (or that came earlier in the
+/// page) are skipped when they're the same entry and refused as a fork
+/// when they're not, deciding which are new in the same hold of the lock
+/// as taking them in (a send may take one in between pages). As `admit`
+/// one at a time: the entries before one that fails are taken in.
+fn take_in(core: &mut Core, docket: &str, page: &[Stored], opened: Vec<Result<(Entry, String)>>) -> Result<()> {
+    let have = core.store.entries_len(docket)?;
+    let (mut fresh, mut open, mut forked): (Vec<&Stored>, _, _) = (Vec::new(), Vec::new(), None);
+    for (s, o) in page.iter().zip(opened) {
+        let same =
+            if s.seq <= have { core.store.entries_after(docket, s.seq - 1, 1)?.first().map(|m| m.id == s.id) } else { fresh.iter().find(|f| f.seq == s.seq).map(|f| f.id == s.id) };
+        match same {
+            Some(true) => {}
+            Some(false) => {
+                forked = Some(anyhow!("#{}: the workspace now shows another entry where this hub has one: the history forked", s.seq));
+                break;
+            }
+            None => {
+                fresh.push(s);
+                open.push(o);
+            }
+        }
+    }
+    let fresh: Vec<Stored> = fresh.into_iter().cloned().collect();
+    admit_batch(core, &fresh, open)?;
+    forked.map_or(Ok(()), Err)
 }
 
 /// Check one entry the workspace ordered and take it in: it follows the
@@ -649,11 +669,25 @@ pub fn admit(core: &mut Core, s: &Stored) -> Result<()> {
 /// per docket, not one each. The same checks, in the same order, with the
 /// same outcome: it stops at the first entry that fails one, with the ones
 /// before it taken in.
+#[cfg(test)]
 pub fn admit_all(core: &mut Core, page: &[Stored]) -> Result<()> {
+    let mut opened = open_all(page).into_iter();
     for chunk in page.chunks(crate::store::BATCH_MAX) {
-        admit_batch(core, chunk)?;
+        admit_batch(core, chunk, opened.by_ref().take(chunk.len()).collect())?;
     }
     Ok(())
+}
+
+/// `admit`'s first checks of each entry: its bytes are what its id says,
+/// and it opens (a signature that verifies, an entry inside). They need
+/// nothing of the hub's, so they're made off its lock.
+fn open_all(page: &[Stored]) -> Vec<Result<(Entry, String)>> {
+    page.iter()
+        .map(|s| {
+            ensure!(id_of(&s.envelope) == s.id, "#{}: its bytes don't match its id: it was changed after it was ordered", s.seq);
+            open_envelope(&s.envelope).map_err(|e| anyhow!("#{}: {e:#}", s.seq))
+        })
+        .collect()
 }
 
 /// What a batch keeps of each entry it took, for after it's in.
@@ -662,9 +696,13 @@ struct Admitted {
     keyid: String,
     /// The docket's people as they stood just after it (none on the member log).
     people: Option<People>,
+    /// The roster just after it (an entry of the member log).
+    roster: Option<Roster>,
 }
 
-fn admit_batch(core: &mut Core, page: &[Stored]) -> Result<()> {
+/// `page`, each `opened` by `open_all`, in one batch.
+fn admit_batch(core: &mut Core, page: &[Stored], opened: Vec<Result<(Entry, String)>>) -> Result<()> {
+    ensure!(opened.len() == page.len(), "{} entries, {} opened", page.len(), opened.len());
     let t = core.team.as_ref().ok_or_else(|| anyhow!("not in a workspace"))?;
     let log = t.log_id();
     // An entry is on a docket once: one this hub has, or one before it in
@@ -674,39 +712,44 @@ fn admit_batch(core: &mut Core, page: &[Stored]) -> Result<()> {
     for s in page {
         again.push(!seen.insert((s.docket.as_str(), s.id.as_str())) || core.store.has_entry(&s.docket, &s.id)?);
     }
-    // What the checks change, kept aside until the batch is in.
-    let mut roster = t.roster.clone();
-    let mut people = t.people.clone();
+    // What the entries change, as each goes in (`fold`: a check changes
+    // nothing, since the store may still refuse the entry after it), kept
+    // aside until the batch is in.
+    let roster = std::cell::RefCell::new(t.roster.clone());
+    let people = std::cell::RefCell::new(t.people.clone());
+    let mut opened = opened.into_iter();
     let mut i = 0;
     let batch = core.store.insert_ordered_batch(
         page,
         |s| {
             let k = i;
             i += 1;
-            ensure!(id_of(&s.envelope) == s.id, "#{}: its bytes don't match its id: it was changed after it was ordered", s.seq);
-            let (e, keyid) = open_envelope(&s.envelope).map_err(|e| anyhow!("#{}: {e:#}", s.seq))?;
+            let (e, keyid) = opened.next().expect("one each")?;
             let (kind, at) = (e.kind.clone(), e.at.clone());
             if s.docket == log {
-                roster.admit(s)?;
-                return Ok(crate::store::Opened { kind, at, keyid: keyid.clone(), with: Admitted { e, keyid, people: None } });
+                let mut r = roster.borrow().clone();
+                r.admit(s)?;
+                return Ok(crate::store::Opened { kind, at, keyid: keyid.clone(), with: Admitted { e, keyid, people: None, roster: Some(r) } });
             }
             ensure!(t.shares(&s.docket), "{} isn't one of this workspace's dockets", s.docket);
             ensure!(!again[k], "#{}: that entry is on {} already: it was sent again", s.seq, s.docket);
-            let now = people.entry(s.docket.clone()).or_default();
+            let mut now = people.borrow().get(&s.docket).cloned().unwrap_or_default();
             // Signed by a key the log names, valid when it was written.
-            shared::check(&roster.as_of(&e.at), now, &s.docket, s.seq, &e, &keyid, None)?;
+            shared::check(&roster.borrow().as_of(&e.at), &now, &s.docket, s.seq, &e, &keyid, None)?;
             now.apply(&e);
-            let people = Some(now.clone());
-            Ok(crate::store::Opened { kind, at, keyid: keyid.clone(), with: Admitted { e, keyid, people } })
+            Ok(crate::store::Opened { kind, at, keyid: keyid.clone(), with: Admitted { e, keyid, people: Some(now), roster: None } })
         },
         |s, a, st| {
-            if a.people.is_none() {
-                return false;
+            if let Some(r) = &a.roster {
+                *roster.borrow_mut() = r.clone();
             }
+            let Some(p) = &a.people else { return false };
+            people.borrow_mut().insert(s.docket.clone(), p.clone());
             st.get_or_insert_with(|| crate::record::DocketState::new(&s.docket)).apply(s.seq, &s.chain, &a.e);
             true
         },
     )?;
+    let (roster, people) = (roster.into_inner(), people.into_inner());
     let t = core.team.as_mut().expect("checked");
     t.roster = roster;
     t.people = people;
@@ -1389,31 +1432,57 @@ mod tests {
         admit_all(&mut mixed, &log.entries.iter().chain(&page).cloned().collect::<Vec<_>>()).unwrap();
         assert_eq!(summary(&holds(&mixed)), summary(&a));
 
-        // An entry signed by a key no member holds, mid-page.
-        let k = 12;
-        let mut bad = page.clone();
-        let mut e = page[k].entry().unwrap();
-        e.at = T0.into();
-        let env = Envelope::sign(&e.to_bytes(), &eve).to_string_compact();
-        let id = chain::entry_id(env.as_bytes());
-        let prev = chain::parse_chain(&page[k - 1].chain).unwrap();
-        bad[k] = Stored { envelope: env, id: chain::id_string(&id), chain: hex::encode(&chain::next(&prev, &id)), ..page[k].clone() };
-        let mut one = member(&log);
-        admit_all(&mut one, &log.entries).unwrap();
-        let mut said = None;
-        for s in &bad {
-            if let Err(e) = admit(&mut one, s) {
-                said = Some(format!("{e:#}"));
-                break;
+        // A bad entry, first in the page or mid-page: both stop at it, say
+        // the same, and hold the same (no trace of a docket refused at its
+        // first entry, either).
+        let signed_by = |k: usize, key: &Key| {
+            let mut bad = page.clone();
+            let mut e = page[k].entry().unwrap();
+            e.at = T0.into();
+            let env = Envelope::sign(&e.to_bytes(), key).to_string_compact();
+            let id = chain::entry_id(env.as_bytes());
+            let prev = if k == 0 { chain::GENESIS } else { chain::parse_chain(&page[k - 1].chain).unwrap() };
+            bad[k] = Stored { envelope: env, id: chain::id_string(&id), chain: hex::encode(&chain::next(&prev, &id)), ..page[k].clone() };
+            bad
+        };
+        let tampered = |k: usize| {
+            let mut bad = page.clone();
+            bad[k].envelope = bad[k].envelope.replacen('{', "{ ", 1);
+            bad
+        };
+        let gap = |k: usize| {
+            let mut bad = page.clone();
+            bad[k].seq += 1;
+            bad
+        };
+        let cases: Vec<(&str, usize, Vec<Stored>, &str)> = vec![
+            ("a key no member holds, mid-page", 12, signed_by(12, &eve), "isn't an active member's"),
+            ("a key no member holds, first", 0, signed_by(0, &eve), "isn't an active member's"),
+            ("changed bytes", 12, tampered(12), "it was changed after it was ordered"),
+            ("changed bytes, first", 0, tampered(0), "it was changed after it was ordered"),
+            ("a gap", 12, gap(12), "doesn't follow"),
+        ];
+        for (what, k, bad, says) in cases {
+            let mut one = member(&log);
+            admit_all(&mut one, &log.entries).unwrap();
+            let mut said = None;
+            for s in &bad {
+                if let Err(e) = admit(&mut one, s) {
+                    said = Some(format!("{e:#}"));
+                    break;
+                }
+            }
+            let mut batch = member(&log);
+            admit_all(&mut batch, &log.entries).unwrap();
+            let err = format!("{:#}", admit_all(&mut batch, &bad).unwrap_err());
+            assert_eq!(Some(err.clone()), said, "{what}: the same refusal");
+            assert!(err.contains(says), "{what}: {err}");
+            assert_eq!(summary(&holds(&batch)), summary(&holds(&one)), "{what}");
+            assert_eq!(batch.store.entries_len("ACME-1").unwrap(), k as i64, "{what}");
+            if k == 0 {
+                assert!(!batch.team.as_ref().unwrap().people.contains_key("ACME-1"), "{what}: nobody's on a docket it never took in");
             }
         }
-        let mut batch = member(&log);
-        admit_all(&mut batch, &log.entries).unwrap();
-        let err = format!("{:#}", admit_all(&mut batch, &bad).unwrap_err());
-        assert_eq!(Some(err.clone()), said, "the same refusal");
-        assert!(err.contains("isn't an active member's"), "{err}");
-        assert_eq!(summary(&holds(&batch)), summary(&holds(&one)));
-        assert_eq!(batch.store.entries_len("ACME-1").unwrap(), k as i64);
 
         // The same entry sent again later in the page is refused, as one at a time.
         let mut again = page[..5].to_vec();
@@ -1422,5 +1491,53 @@ mod tests {
         admit_all(&mut batch, &log.entries).unwrap();
         assert!(admit_all(&mut batch, &again).is_err());
         assert_eq!(batch.store.entries_len("ACME-1").unwrap(), 5);
+    }
+
+    /// Following a docket, a page that repeats an entry this hub has (or
+    /// one earlier in the page) skips it, as one at a time did; one that
+    /// shows another entry in its place is a fork, refused after the
+    /// entries before it are in.
+    #[test]
+    fn a_followed_page_skips_what_this_hub_has_and_refuses_a_fork() {
+        let (jordan, sam) = (Key::generate("jordan"), Key::generate("sam"));
+        let mut log = create(&jordan);
+        invite_and_join(&mut log, ("jordan", &jordan), "sam", "member", &sam).unwrap();
+        let sams_hub = Key::generate("sam-hub");
+        let ke = key_entry(&log, "sam", &sams_hub, "hub", "Sam's Mac");
+        log.push(ke, &sam).unwrap();
+        let page = docket(&jordan, &sam, &sams_hub);
+        let mut whole = member(&log);
+        admit_all(&mut whole, &log.entries).unwrap();
+        admit_all(&mut whole, &page).unwrap();
+
+        let mut core = member(&log);
+        admit_all(&mut core, &log.entries).unwrap();
+        admit_all(&mut core, &page[..10]).unwrap();
+        // From #6: #6-#10 it has, #14 twice, then the rest.
+        let mut repeats: Vec<Stored> = page[5..14].to_vec();
+        repeats.push(page[13].clone());
+        repeats.extend_from_slice(&page[14..]);
+        take_in(&mut core, "ACME-1", &repeats, open_all(&repeats)).unwrap();
+        assert_eq!(summary(&holds(&core)), summary(&holds(&whole)));
+
+        // Another entry where this hub has #8, after #6-#7 (which it has)
+        // and before new ones: refused as a fork, nothing after it taken.
+        let mut core = member(&log);
+        admit_all(&mut core, &log.entries).unwrap();
+        admit_all(&mut core, &page[..10]).unwrap();
+        let mut forked = page[5..].to_vec();
+        forked[2] = Stored { id: page[20].id.clone(), ..forked[2].clone() };
+        let err = format!("{:#}", take_in(&mut core, "ACME-1", &forked, open_all(&forked)).unwrap_err());
+        assert!(err.contains("#8") && err.contains("forked"), "{err}");
+        assert_eq!(core.store.entries_len("ACME-1").unwrap(), 10);
+        // In the page itself: #12 twice, the second another entry.
+        let mut core = member(&log);
+        admit_all(&mut core, &log.entries).unwrap();
+        let mut forked = page[..12].to_vec();
+        forked.push(Stored { id: page[20].id.clone(), ..page[11].clone() });
+        forked.extend_from_slice(&page[12..]);
+        let err = format!("{:#}", take_in(&mut core, "ACME-1", &forked, open_all(&forked)).unwrap_err());
+        assert!(err.contains("#12") && err.contains("forked"), "{err}");
+        assert_eq!(core.store.entries_len("ACME-1").unwrap(), 12, "the ones before it are in");
     }
 }

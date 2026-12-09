@@ -3263,6 +3263,78 @@ mod tests {
         assert_eq!(strip(got), strip(held));
     }
 
+    /// Writes land while apps poll by cursor (a busy hub): a change that
+    /// lands between an answer's read and its cursor is never lost. Each
+    /// app, folding what it got, ends equal to a whole read, whether it
+    /// polled often, rarely, or comes back with the first cursor it had.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn apps_polling_while_writes_land_end_with_the_whole_state() {
+        use crate::mirror::Record;
+        let shared = Shared::new(crate::hub::test_core());
+        let app = router(shared.clone());
+        let pane = |core: &mut crate::hub::Core, block: &str, state: &str| {
+            let fg = json!({ "foreground": { "name": "claude", "cwd": "/Users/you/git/api" } });
+            core.mirror.apply_pane_status("s1", block, vec![Record { state: state.into(), app: Some("claude-code".into()), ..Default::default() }], Some(&fg), None);
+            crate::agents::reconcile(core, [block.to_string()]);
+        };
+        let first: Vec<String> = (0..4).map(|i| shared.lock().open(&Who::Owner, &format!("D {i}"), json!({})).unwrap()).collect();
+        let (_, start) = get_json(&app, "/api/state").await;
+        let strip = |mut v: Value| {
+            v.as_object_mut().unwrap().remove("cursor");
+            v
+        };
+
+        let writer = {
+            let shared = shared.clone();
+            let first = first.clone();
+            std::thread::spawn(move || {
+                let mut ids = first;
+                for i in 0..300usize {
+                    let mut core = shared.lock();
+                    let d = ids[i * 7 % ids.len()].clone();
+                    match i % 10 {
+                        0 => ids.push(core.open(&Who::Owner, &format!("New {i}"), json!({})).unwrap()),
+                        1 => drop(core.append(&d, "set", &Who::Owner, None, json!({ "status": "done" })).unwrap()),
+                        2 => drop(core.append(&d, "set", &Who::Owner, None, json!({ "status": "active" })).unwrap()),
+                        3 => pane(&mut core, &format!("b{}", i % 3), ["working", "blocked", "idle"][i % 3]),
+                        4 => drop(core.append(&d, "set", &Who::Owner, None, json!({ "title": format!("Renamed {i}") })).unwrap()),
+                        _ => drop(core.append(&d, "note", &Who::Owner, Some(format!("n{i}")), json!({})).unwrap()),
+                    }
+                    drop(core);
+                    std::thread::yield_now();
+                }
+            })
+        };
+        let poll = |held: Value| {
+            let app = app.clone();
+            async move {
+                let (st, got) = get_json(&app, &format!("/api/state?since={}", held["cursor"].as_str().unwrap())).await;
+                assert_eq!(st, StatusCode::OK);
+                crate::listing::fold(Some(&held), &got).expect("every docket a delta names is placed")
+            }
+        };
+        let (mut often, mut rarely) = (start.clone(), start.clone());
+        let mut polls = 0;
+        while !writer.is_finished() {
+            often = poll(often).await;
+            polls += 1;
+            if polls % 15 == 0 {
+                rarely = poll(rarely).await;
+            }
+        }
+        writer.join().unwrap();
+        assert!(polls > 5, "the app polled while writes landed ({polls})");
+        let often = poll(often).await;
+        let rarely = poll(rarely).await;
+        let late = poll(start.clone()).await;
+        let (_, whole) = get_json(&app, "/api/state").await;
+        // 30 opened, and one each for the agents that came (their own).
+        assert_eq!(whole["dockets"].as_array().unwrap().len(), start["dockets"].as_array().unwrap().len() + 30 + 3);
+        for (who, held) in [("often", often), ("rarely", rarely), ("from the first cursor", late)] {
+            assert_eq!(strip(held), strip(whole.clone()), "the app that polled {who}");
+        }
+    }
+
     #[tokio::test]
     async fn a_page_the_app_has_comes_with_only_the_entries_after_it() {
         let shared = Shared::new(crate::hub::test_core());

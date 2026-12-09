@@ -916,6 +916,61 @@ mod tests {
         assert!(f.hits.first().is_some_and(|(m, _)| m.body.contains("dead-letter")), "{:?}", f.hits.iter().map(|h| &h.0.body).collect::<Vec<_>>());
     }
 
+    /// A recall reads one snapshot: a memory written while it reads isn't
+    /// half seen (a keyword hit missing from the pool); the next read has it.
+    #[test]
+    fn a_recall_reads_one_snapshot() {
+        let (mut core, _dir) = on_disk("snapshot");
+        remember(&mut core, &Who::Owner, w("Canary deploys go first.")).unwrap();
+        let readers = core.store.readers();
+        let n = readers
+            .read(|c| {
+                let before = gather(c, "o/api", "canary", crate::memory::HANDED)?;
+                remember(&mut core, &Who::Owner, w("Canary deploys need a rollback plan.")).unwrap();
+                let after = gather(c, "o/api", "canary", crate::memory::HANDED)?;
+                assert_eq!((before.pool.len(), after.pool.len()), (1, 1));
+                assert_eq!(after.keywords.len(), 1);
+                Ok(after.pool.len())
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(n, 1);
+        let next = readers.read(|c| gather(c, "o/api", "canary", crate::memory::HANDED)).unwrap().unwrap();
+        assert_eq!((next.pool.len(), next.keywords.len()), (2, 2));
+    }
+
+    /// Two recalls at once read at once, each on its own reader: neither
+    /// waits for the other (or for the hub's lock, held throughout).
+    #[test]
+    fn two_recalls_read_at_the_same_time() {
+        let (mut core, _dir) = on_disk("together");
+        for i in 0..10 {
+            remember(&mut core, &Who::Owner, w(&format!("Rule {i}: canary deploys first."))).unwrap();
+        }
+        let shared = crate::hub::Shared::new(core);
+        let readers = shared.lock().store.readers();
+        let _held = shared.lock();
+        let (a_in, b_sees) = std::sync::mpsc::channel::<()>();
+        let (b_in, a_sees) = std::sync::mpsc::channel::<()>();
+        let run = |readers: std::sync::Arc<crate::store::Readers>, tell: std::sync::mpsc::Sender<()>, wait: std::sync::mpsc::Receiver<()>| {
+            std::thread::spawn(move || {
+                readers
+                    .read(|c| {
+                        let g = gather(c, "o/api", "canary", crate::memory::HANDED)?;
+                        // Mid-read: the other must be reading too.
+                        tell.send(()).unwrap();
+                        wait.recv_timeout(Duration::from_secs(5)).map_err(|_| anyhow!("the other recall never read while this one did"))?;
+                        Ok(g.pool.len())
+                    })
+                    .unwrap()
+                    .unwrap()
+            })
+        };
+        let a = run(readers.clone(), a_in, a_sees);
+        let b = run(readers, b_in, b_sees);
+        assert_eq!((a.join().unwrap(), b.join().unwrap()), (10, 10));
+    }
+
     /// A store in memory has no file for a reader: recall reads under the
     /// lock, as before.
     #[test]

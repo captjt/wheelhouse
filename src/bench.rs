@@ -112,20 +112,35 @@ fn bench_replay_in_batches() {
     let stored: Vec<Stored> = all.iter().map(|(s, ..)| s.clone()).collect();
     let mut store = Store::open(&dir.0.join("new.db")).unwrap();
     let t = Instant::now();
-    let mut batches = Vec::new();
+    let (mut batches, mut opening) = (Vec::new(), Duration::ZERO);
+    let folding = std::cell::Cell::new(Duration::ZERO);
     for page in stored.chunks(crate::store::BATCH_MAX) {
+        // Each opened (its signature checked) before the batch, off the
+        // hub's lock, as Teams follow does (team::member::open_all).
+        let o = Instant::now();
+        let mut opened = page
+            .iter()
+            .map(|s| -> anyhow::Result<(Entry, String)> {
+                let env: Envelope = serde_json::from_str(&s.envelope)?;
+                let keyid = env.verify(|k| known.contains(k))?;
+                let e: Entry = serde_json::from_slice(&env.payload_bytes()?)?;
+                anyhow::ensure!(e.docket == s.docket, "an entry for {}", e.docket);
+                Ok((e, keyid))
+            })
+            .collect::<Vec<_>>()
+            .into_iter();
+        opening += o.elapsed();
+        // The batch: what holds the hub's lock.
         let b = Instant::now();
         let got = store
             .insert_ordered_batch(
                 page,
-                |s| {
-                    let env: Envelope = serde_json::from_str(&s.envelope)?;
-                    let keyid = env.verify(|k| known.contains(k))?;
-                    let e: Entry = serde_json::from_slice(&env.payload_bytes()?)?;
-                    anyhow::ensure!(e.docket == s.docket, "an entry for {}", e.docket);
+                |_| {
+                    let (e, keyid) = opened.next().unwrap()?;
                     Ok(crate::store::Opened { kind: e.kind.clone(), at: e.at.clone(), keyid, with: e })
                 },
                 |s, e, st| {
+                    let _t = Lap(&folding, Instant::now());
                     st.get_or_insert_with(|| DocketState::new(&s.docket)).apply(s.seq, &s.chain, e);
                     true
                 },
@@ -136,6 +151,7 @@ fn bench_replay_in_batches() {
     }
     let took = t.elapsed();
     let n = batches.len();
+    let held: Duration = batches.iter().sum();
     let (lo, mid, hi) = median(batches);
     println!(
         "replay, {} per batch, signatures checked: {} entries in {:.0} ms: {:.0} entries/s",
@@ -144,7 +160,13 @@ fn bench_replay_in_batches() {
         ms(took),
         all.len() as f64 / took.as_secs_f64()
     );
-    println!("  {n} batches (each one hold of the hub's lock): min {lo:.1} / median {mid:.1} / max {hi:.1} ms");
+    println!("  signatures and parsing, off the lock: {:.0} ms", ms(opening));
+    println!("  {n} batches, each one hold of the hub's lock: {:.0} ms in all; min {lo:.1} / median {mid:.1} / max {hi:.1} ms", ms(held));
+    println!(
+        "  of the holds: folding in memory {:.0} ms; the rest (reads, inserts, one state write per docket per batch, commit) {:.0} ms",
+        ms(folding.get()),
+        ms(held) - ms(folding.get())
+    );
     assert_states_match(&src, &dir.0.join("new.db"));
 }
 
@@ -221,4 +243,13 @@ fn bench_recall_gather() {
         .collect();
     let (lo, mid, hi) = median(runs);
     println!("recall gather for {repo}: {} live memories, {} missing vectors: min {lo:.2} / median {mid:.2} / max {hi:.2} ms", g.pool.len(), g.missing);
+}
+
+/// Adds the time from its start to when it's dropped to a total.
+struct Lap<'a>(&'a std::cell::Cell<Duration>, Instant);
+
+impl Drop for Lap<'_> {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() + self.1.elapsed());
+    }
 }

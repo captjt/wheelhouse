@@ -433,9 +433,7 @@ final class Store {
             let read: (HubState, Set<String>, JSONMemo)?
             do {
                 read = try await Task.detached(priority: .userInitiated) { () throws -> (HubState, Set<String>, JSONMemo) in
-                    // A delta over the state held; the whole state (another run's cursor) read as ever.
-                    if since != nil, let before, let (s, changed) = try HubState.fold(bytes, over: before) { return (s, changed, memo) }
-                    return try HubState.read(bytes, over: before, memo: memo)
+                    try HubState.answer(bytes, since: since, over: before, memo: memo)
                 }.value
             } catch is HubState.Unplaceable {
                 read = nil

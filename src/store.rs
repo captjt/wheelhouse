@@ -135,7 +135,8 @@ impl Readers {
     /// The most kept idle.
     const KEEP: usize = 4;
 
-    /// Run `f` on a reader. None for a store in memory (tests), which has
+    /// Run `f` on a reader, in one read transaction (one snapshot). None
+    /// for a store in memory (tests), which has
     /// no file for another connection to open: read it under the lock.
     pub fn read<R>(&self, f: impl FnOnce(&Connection) -> Result<R>) -> Result<Option<R>> {
         let Some(path) = &self.path else { return Ok(None) };
@@ -152,7 +153,13 @@ impl Readers {
                 c
             }
         };
-        let out = f(&c);
+        // One snapshot for the whole read: what's written meanwhile (a
+        // memory added or expired) isn't half seen.
+        let out = c.unchecked_transaction().map_err(anyhow::Error::from).and_then(|tx| {
+            let out = f(&tx);
+            drop(tx);
+            out
+        });
         // A reader that failed is let go: the next read opens another.
         if out.is_ok() {
             let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
@@ -178,10 +185,21 @@ pub struct Opened<T> {
 }
 
 /// What a batch kept: what `check` opened of each entry it took, in order;
-/// and why it stopped before the rest, if it did.
+/// and why it stopped before the rest, if it did. The error is the one the
+/// single path gives for that entry (`insert_ordered`, or the caller's
+/// `check`), word for word; `stopped_at` says which entry it was.
 pub struct Batch<T> {
     pub taken: Vec<T>,
     pub stopped: Option<anyhow::Error>,
+}
+
+#[cfg(test)]
+impl<T> Batch<T> {
+    /// The index in the batch of the entry that stopped it: every one
+    /// before it is in, it and every one after aren't (`taken.len()`).
+    pub fn stopped_at(&self) -> Option<usize> {
+        self.stopped.as_ref().map(|_| self.taken.len())
+    }
 }
 
 /// One entry waiting in the outbox for the workspace hub.
@@ -752,12 +770,16 @@ impl Store {
     /// the cost (one commit, one state written per docket, not one each).
     /// For taking in a workspace's page, or another hub's whole record.
     ///
-    /// Each entry gets the checks `insert_ordered` makes (it's the next on
-    /// its docket, its bytes match its id, it follows the chain this store
-    /// has), then `check`'s (its signature, the rules), which opens it: its
-    /// kind, time, signer, and what `fold` and the caller need of it. `fold`
-    /// applies it to its docket's state (none yet: a docket with no state),
-    /// and says whether it changed it.
+    /// Each entry gets `check`'s checks (its signature, the rules), which
+    /// open it: its kind, time, signer, and what `fold` and the caller need
+    /// of it. Then the checks `insert_ordered` makes (it's the next on its
+    /// docket, its bytes match its id, it follows the chain this store has):
+    /// the order of a caller that checks, then calls `insert_ordered`, so
+    /// the first that fails says what it would have. `check` may refuse an
+    /// entry that `insert_ordered` would then have refused too, so it must
+    /// change nothing: what an entry changes goes in `fold`, which is called
+    /// once it's in. `fold` applies it to its docket's state (none yet: a
+    /// docket with no state), and says whether it changed it.
     ///
     /// It stops at the first entry that fails a check: the ones before it
     /// are kept, as one at a time would have kept them, and the error says
@@ -783,6 +805,13 @@ impl Store {
             let mut was = tx.prepare_cached("SELECT state FROM dockets WHERE id = ?1")?;
             let mut put = tx.prepare_cached("INSERT INTO entries (docket, seq, id, chain, kind, at, keyid, envelope) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)")?;
             for s in batch {
+                let o = match check(s) {
+                    Ok(o) => o,
+                    Err(e) => {
+                        stopped = Some(e);
+                        break;
+                    }
+                };
                 let head = match heads.get(s.docket.as_str()) {
                     Some(h) => *h,
                     None => {
@@ -811,13 +840,6 @@ impl Store {
                     stopped = Some(e);
                     break;
                 }
-                let o = match check(s) {
-                    Ok(o) => o,
-                    Err(e) => {
-                        stopped = Some(e);
-                        break;
-                    }
-                };
                 put.execute(params![s.docket, s.seq, s.id, s.chain, o.kind, o.at, o.keyid, s.envelope])?;
                 heads.insert(&s.docket, (want + 1, next));
                 let i = match states.iter().position(|(d, _, _)| *d == s.docket) {
@@ -1399,21 +1421,31 @@ mod tests {
             spoil(&mut bad[k]);
             let (single, n) = one_at_a_time(&bad);
             assert_eq!(n, k, "{what}: one at a time stops there too");
-            let mut s = Store::in_memory().unwrap();
-            let b = s.insert_ordered_batch(&bad[..k + 5], opened, fold_in).unwrap();
-            assert_eq!(b.taken.len(), k, "{what}");
-            let why = format!("{:#}", b.stopped.expect("it says why"));
-            assert!(why.contains(says), "{what}: {why}");
-            assert_eq!(contents(&s), contents(&single), "{what}: what's in is what one at a time took");
-            // The right entries now: it goes on.
-            let b = s.insert_ordered_batch(&all[k..], opened, fold_in).unwrap();
-            assert!(b.stopped.is_none());
-            assert_eq!(contents(&s), contents(&one_at_a_time(&all).0), "{what}: and ends where the record does");
+            // The bad entry first in its batch, in the middle, and last.
+            for (place, from, to) in [("first", k, k + 5), ("in the middle", k - 9, k + 5), ("last", k - 9, k + 1)] {
+                let mut s = Store::in_memory().unwrap();
+                if from > 0 {
+                    let b = s.insert_ordered_batch(&bad[..from], opened, fold_in).unwrap();
+                    assert!(b.stopped.is_none());
+                }
+                let b = s.insert_ordered_batch(&bad[from..to], opened, fold_in).unwrap();
+                assert_eq!(b.stopped_at(), Some(k - from), "{what}, {place}: it names the entry");
+                assert_eq!(b.taken.len(), k - from, "{what}, {place}");
+                let why = format!("{:#}", b.stopped.expect("it says why"));
+                assert!(why.contains(says), "{what}, {place}: {why}");
+                assert!(why.starts_with(&format!("{} #{}", bad[k].docket, bad[k].seq)), "{what}, {place}: {why}");
+                assert_eq!(contents(&s), contents(&single), "{what}, {place}: what's in is what one at a time took");
+                // The right entries now: it goes on.
+                let b = s.insert_ordered_batch(&all[k..], opened, fold_in).unwrap();
+                assert!(b.stopped.is_none());
+                assert_eq!(contents(&s), contents(&one_at_a_time(&all).0), "{what}, {place}: and ends where the record does");
+            }
         }
         // The caller's check refuses one (a signature, a rule): the same.
         let mut s = Store::in_memory().unwrap();
         let b = s.insert_ordered_batch(&all, |x| if x.id == all[k].id { Err(anyhow!("not signed by a key it knows")) } else { opened(x) }, fold_in).unwrap();
-        assert_eq!(b.taken.len(), k);
+        assert_eq!(b.stopped_at(), Some(k));
+        assert_eq!(format!("{:#}", b.stopped.unwrap()), "not signed by a key it knows");
         assert_eq!(contents(&s), contents(&one_at_a_time(&all[..k]).0));
         // More than a batch holds is refused whole.
         let many: Vec<Stored> = std::iter::repeat_n(all[0].clone(), BATCH_MAX + 1).collect();

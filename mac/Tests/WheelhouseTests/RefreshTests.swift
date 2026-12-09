@@ -248,3 +248,18 @@ private func cursored(_ dockets: [String], cursor: String, extra: String = #""ow
         try HubState.fold(bytes(#"{"dockets": [], "ids": ["D-9", "D-1"], "delta": true, "cursor": "e.2"}"#), over: s1)
     }
 }
+
+@Test func aWholeReadAfterDeltasNamesEveryRowThatMoved() throws {
+    // A whole read (its memo), a delta that changes D-1, then a whole read
+    // (the hub restarted) where D-1 is back to what the first read had:
+    // D-1 changed from what's held, so it's named.
+    let first = cursored([docket("D-1", "one"), docket("D-2", "two")], cursor: "e.1")
+    let (s1, _, m1) = try HubState.answer(first, since: nil, over: nil, memo: [:])
+    let d = bytes(#"{"dockets": [\#(docket("D-1", "uno"))], "delta": true, "cursor": "e.2"}"#)
+    let (s2, c2, m2) = try HubState.answer(d, since: "e.1", over: s1, memo: m1)
+    #expect(c2 == ["D-1"])
+    #expect(s2.dockets.first { $0.id == "D-1" }?.title == "uno")
+    let (s3, c3, _) = try HubState.answer(cursored([docket("D-1", "one"), docket("D-2", "two")], cursor: "f.1"), since: "e.2", over: s2, memo: m2)
+    #expect(c3.contains("D-1"))
+    #expect(s3.dockets.first { $0.id == "D-1" }?.title == "one")
+}

@@ -577,6 +577,17 @@ struct HubState: Hashable {
     /// the last answer's `memo`, it isn't even parsed again. With the
     /// dockets that changed, came or went, and the memo for the next read.
     /// Off the main thread.
+    /// An answer to /api/state, asked `since` a cursor (or not), over the
+    /// state held: a delta folded over it, the whole state read as ever.
+    /// After a delta the memo of the last whole read is let go: the rows
+    /// held aren't the ones it read, so a later whole read must compare
+    /// every row afresh (a row back to what that read had has changed since
+    /// what's held). Throws `Unplaceable` for a delta it can't place.
+    nonisolated static func answer(_ bytes: Data, since: String?, over before: HubState?, memo: JSONMemo) throws -> (state: HubState, changed: Set<String>, memo: JSONMemo) {
+        if since != nil, let before, let (s, changed) = try fold(bytes, over: before) { return (s, changed, [:]) }
+        return try read(bytes, over: before, memo: memo)
+    }
+
     nonisolated static func read(_ bytes: Data, over before: HubState?, memo: JSONMemo = [:]) throws -> (state: HubState, changed: Set<String>, memo: JSONMemo) {
         if let (j, next, fresh) = try JSON.parse(bytes, memo: memo, lists: ["dockets"]) {
             var changed = Set(fresh.compactMap { $0["id"].str })
