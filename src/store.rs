@@ -54,11 +54,74 @@ pub struct Store {
     /// app reads them all on every refresh, and parsing them is most of
     /// what that costs. The writes here keep it in step, each with the
     /// state as read back from what it wrote.
-    parsed: std::sync::Mutex<Option<Parsed>>,
+    parsed: std::sync::Mutex<Parsed>,
+    /// Where the database is, for a reader of its own (`reader`); none in
+    /// memory.
+    path: Option<std::path::PathBuf>,
+    /// The Review protocol's PRs, parsed, once `review_parsed` has read
+    /// them: the apps' every refresh shows Review's list, and parsing every
+    /// PR (hundreds, most finished long ago) was most of what that cost.
+    /// `put_review_pr` writes through.
+    review: std::sync::Mutex<Option<ReviewRows>>,
 }
 
-/// Dockets' states by (number, newest first; id).
-type Parsed = std::collections::BTreeMap<(std::cmp::Reverse<i64>, String), DocketState>;
+/// Review's PRs by (repo, number, key): the order the table is read in.
+type ReviewRows = std::collections::BTreeMap<(String, i64, String), ReviewRow>;
+
+#[derive(Clone)]
+struct ReviewRow {
+    docket: Option<String>,
+    /// Parsed, or why it isn't.
+    pr: std::result::Result<std::sync::Arc<crate::review::pr::Pr>, String>,
+}
+
+impl ReviewRow {
+    fn read(docket: Option<String>, body: &str) -> Self {
+        ReviewRow { docket, pr: serde_json::from_str(body).map(std::sync::Arc::new).map_err(|e| e.to_string()) }
+    }
+}
+
+/// One of Review's PRs, as `review_parsed` gives it.
+pub struct ReviewPr {
+    pub key: String,
+    pub docket: Option<String>,
+    /// Its body, parsed; or why it doesn't parse.
+    pub pr: std::result::Result<std::sync::Arc<crate::review::pr::Pr>, String>,
+}
+
+/// Dockets' states by (number, newest first; id), each shared (a reader
+/// holds it without copying it) and with the revision it was kept at.
+#[derive(Default)]
+struct Parsed {
+    /// None until `revs` reads them, and again when they can't be trusted.
+    all: Option<std::collections::BTreeMap<(std::cmp::Reverse<i64>, String), Kept>>,
+    /// The last revision given. It never goes back, even when `all` is read
+    /// again: a reader keeps what it made from a revision until it moves.
+    last: u64,
+}
+
+struct Kept {
+    rev: u64,
+    st: std::sync::Arc<DocketState>,
+}
+
+impl Parsed {
+    fn put(&mut self, st: DocketState) {
+        let Some(all) = self.all.as_mut() else { return };
+        self.last += 1;
+        all.insert((std::cmp::Reverse(docket_n(&st.id)), st.id.clone()), Kept { rev: self.last, st: std::sync::Arc::new(st) });
+    }
+}
+
+/// A docket's state as the store keeps it, and its revision: a number that
+/// grows each time the state is written, so a reader that kept what it
+/// made from revision 7 knows it's still good while the docket's at 7. The
+/// numbers start again when the hub does.
+#[derive(Clone)]
+pub struct Rev {
+    pub rev: u64,
+    pub st: std::sync::Arc<DocketState>,
+}
 
 /// One entry waiting in the outbox for the workspace hub.
 #[derive(Clone, Debug, serde::Serialize)]
@@ -241,7 +304,7 @@ impl Store {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.execute_batch(SCHEMA)?;
         migrate(&conn)?;
-        Ok(Store { conn, parsed: Default::default() })
+        Ok(Store { conn, parsed: Default::default(), path: Some(path.to_path_buf()), review: Default::default() })
     }
 
     #[cfg(test)]
@@ -249,10 +312,21 @@ impl Store {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA)?;
         migrate(&conn)?;
-        Ok(Store { conn, parsed: Default::default() })
+        Ok(Store { conn, parsed: Default::default(), path: None, review: Default::default() })
     }
 
-    fn parsed(&self) -> std::sync::MutexGuard<'_, Option<Parsed>> {
+    /// A read-only connection of its own to the same database, for a read
+    /// that needn't hold the hub's lock (WAL lets it read while the hub
+    /// writes: it sees what was committed when each read began). None for
+    /// a store in memory.
+    pub fn reader(&self) -> Result<Option<Connection>> {
+        let Some(path) = &self.path else { return Ok(None) };
+        let c = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX | rusqlite::OpenFlags::SQLITE_OPEN_URI)
+            .with_context(|| format!("opening {} to read", path.display()))?;
+        Ok(Some(c))
+    }
+
+    fn parsed(&self) -> std::sync::MutexGuard<'_, Parsed> {
         self.parsed.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -260,14 +334,14 @@ impl Store {
     /// states, if they're kept, have it too.
     fn parsed_put(&self, json: &str) {
         let mut p = self.parsed();
-        let Some(all) = p.as_mut() else { return };
+        if p.all.is_none() {
+            return;
+        }
         match serde_json::from_str::<DocketState>(json) {
-            Ok(st) => {
-                all.insert((std::cmp::Reverse(docket_n(&st.id)), st.id.clone()), st);
-            }
+            Ok(st) => p.put(st),
             // Can't happen (it was just written from one), but if it did,
             // the store is read again rather than trusted.
-            Err(_) => *p = None,
+            Err(_) => p.all = None,
         }
     }
 
@@ -284,7 +358,8 @@ impl Store {
     #[cfg(test)]
     pub fn conn_for_tests(&self) -> &Connection {
         // A test may write around the store: read it again after.
-        *self.parsed() = None;
+        self.parsed().all = None;
+        *self.review.lock().unwrap_or_else(|e| e.into_inner()) = None;
         &self.conn
     }
 
@@ -390,7 +465,10 @@ impl Store {
         Ok(())
     }
 
-    /// Every PR the Review protocol knows: (key, docket, body), by repo then number.
+    /// Every PR the Review protocol knows: (key, docket, body), by repo
+    /// then number, read from the table (`review_parsed` is what the hub
+    /// reads).
+    #[cfg(test)]
     pub fn review_prs(&self) -> Result<Vec<(String, Option<String>, String)>> {
         let mut st = self.conn.prepare("SELECT key, docket, body FROM review_prs ORDER BY repo, pr")?;
         let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
@@ -415,12 +493,39 @@ impl Store {
     }
 
     pub fn put_review_pr(&mut self, key: &str, repo: &str, pr: i64, docket: Option<&str>, body: &str) -> Result<()> {
-        self.conn.execute(
+        // The row as written, read back: what the parsed PRs keep.
+        let (repo, pr, docket): (String, i64, Option<String>) = self.conn.query_row(
             "INSERT INTO review_prs (key, repo, pr, docket, body, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT (key) DO UPDATE SET docket = COALESCE(?4, docket), body = ?5, updated_at = ?6",
+             ON CONFLICT (key) DO UPDATE SET docket = COALESCE(?4, docket), body = ?5, updated_at = ?6
+             RETURNING repo, pr, docket",
             params![key, repo, pr, docket, body, crate::time::now()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
+        let mut cache = self.review.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(rows) = cache.as_mut() {
+            // Its place is the row's: a key first written under another
+            // repo or number keeps that one (the update doesn't change it).
+            rows.retain(|(_, _, k), _| k != key);
+            rows.insert((repo, pr, key.to_string()), ReviewRow::read(docket, body));
+        }
         Ok(())
+    }
+
+    /// Every PR the Review protocol knows, parsed, by repo then number:
+    /// shared, not copied, and not parsed again until it's written.
+    pub fn review_parsed(&self) -> Result<Vec<ReviewPr>> {
+        let mut cache = self.review.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.is_none() {
+            let mut st = self.conn.prepare("SELECT key, repo, pr, docket, body FROM review_prs")?;
+            let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, Option<String>>(3)?, r.get::<_, String>(4)?)))?;
+            let mut all = ReviewRows::new();
+            for row in rows {
+                let (key, repo, pr, docket, body) = row?;
+                all.insert((repo, pr, key), ReviewRow::read(docket, &body));
+            }
+            *cache = Some(all);
+        }
+        Ok(cache.as_ref().map(|all| all.iter().map(|((_, _, key), r)| ReviewPr { key: key.clone(), docket: r.docket.clone(), pr: r.pr.clone() }).collect()).unwrap_or_default())
     }
 
     pub fn build_tasks(&self) -> Result<Vec<String>> {
@@ -659,8 +764,8 @@ impl Store {
     }
 
     pub fn state(&self, id: &str) -> Result<Option<DocketState>> {
-        if let Some(all) = self.parsed().as_ref() {
-            return Ok(all.get(&(std::cmp::Reverse(docket_n(id)), id.to_string())).cloned());
+        if let Some(all) = self.parsed().all.as_ref() {
+            return Ok(all.get(&(std::cmp::Reverse(docket_n(id)), id.to_string())).map(|k| (*k.st).clone()));
         }
         let s: Option<String> = self.conn.query_row("SELECT state FROM dockets WHERE id = ?1", params![id], |r| r.get(0)).optional()?;
         Ok(match s {
@@ -669,20 +774,28 @@ impl Store {
         })
     }
 
-    /// Every docket, newest first.
-    pub fn states(&self) -> Result<Vec<DocketState>> {
+    /// Every docket, newest first, shared: nothing is copied.
+    pub fn states(&self) -> Result<Vec<std::sync::Arc<DocketState>>> {
+        Ok(self.revs()?.into_iter().map(|r| r.st).collect())
+    }
+
+    /// Every docket, newest first, with its revision.
+    pub fn revs(&self) -> Result<Vec<Rev>> {
         let mut p = self.parsed();
-        if p.is_none() {
-            let mut st = self.conn.prepare("SELECT id, state FROM dockets")?;
-            let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-            let mut all = Parsed::new();
+        if p.all.is_none() {
+            let mut st = self.conn.prepare("SELECT state FROM dockets")?;
+            let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+            let mut read = Vec::new();
             for row in rows {
-                let (id, s) = row?;
-                all.insert((std::cmp::Reverse(docket_n(&id)), id), serde_json::from_str(&s)?);
+                read.push(serde_json::from_str::<DocketState>(&row?)?);
             }
-            *p = Some(all);
+            // Every one gets a revision past any given before.
+            p.all = Some(Default::default());
+            for st in read {
+                p.put(st);
+            }
         }
-        Ok(p.as_ref().map(|all| all.values().cloned().collect()).unwrap_or_default())
+        Ok(p.all.as_ref().map(|all| all.values().map(|k| Rev { rev: k.rev, st: k.st.clone() }).collect()).unwrap_or_default())
     }
 
     pub fn docket_ids(&self) -> Result<Vec<String>> {
@@ -952,9 +1065,81 @@ mod tests {
     use super::*;
 
     /// What the database holds, read past the parsed states.
-    fn on_disk(s: &Store) -> Vec<DocketState> {
+    fn on_disk(s: &Store) -> Vec<std::sync::Arc<DocketState>> {
         let mut st = s.conn.prepare("SELECT state FROM dockets ORDER BY n DESC, id").unwrap();
-        st.query_map([], |r| r.get::<_, String>(0)).unwrap().map(|j| serde_json::from_str(&j.unwrap()).unwrap()).collect()
+        st.query_map([], |r| r.get::<_, String>(0)).unwrap().map(|j| std::sync::Arc::new(serde_json::from_str(&j.unwrap()).unwrap())).collect()
+    }
+
+    /// What `review_parsed` keeps is what parsing the table again gives,
+    /// after every kind of write there is.
+    #[test]
+    fn the_parsed_review_prs_stay_what_the_table_holds() {
+        use crate::review::pr::Pr;
+        let mut s = Store::in_memory().unwrap();
+        let fresh = |s: &Store| -> Vec<(String, Option<String>, Option<Pr>)> {
+            s.review_prs().unwrap().into_iter().map(|(k, d, body)| (k, d, serde_json::from_str::<Pr>(&body).ok())).collect()
+        };
+        let kept = |s: &Store| -> Vec<(String, Option<String>, Option<Pr>)> {
+            s.review_parsed().unwrap().into_iter().map(|r| (r.key, r.docket, r.pr.ok().map(|p| (*p).clone()))).collect()
+        };
+        let pr = |repo: &str, n: i64, state: &str| -> String {
+            serde_json::to_string(&Pr { repo: repo.into(), pr: n, state: state.into(), title: Some(format!("PR {n}")), ..Default::default() }).unwrap()
+        };
+        assert!(kept(&s).is_empty(), "none yet, and now they're kept");
+        let mut check = |s: &mut Store, what: &str, write: &dyn Fn(&mut Store)| {
+            write(s);
+            assert_eq!(kept(s), fresh(s), "after {what}");
+        };
+        check(&mut s, "a new PR", &|s| s.put_review_pr("o/api#7", "o/api", 7, None, &pr("o/api", 7, "open")).unwrap());
+        check(&mut s, "one before it", &|s| s.put_review_pr("o/api#2", "o/api", 2, Some("D-2"), &pr("o/api", 2, "open")).unwrap());
+        check(&mut s, "another repo's", &|s| s.put_review_pr("a/web#9", "a/web", 9, None, &pr("a/web", 9, "open")).unwrap());
+        check(&mut s, "an update", &|s| s.put_review_pr("o/api#7", "o/api", 7, None, &pr("o/api", 7, "reviewing")).unwrap());
+        check(&mut s, "its docket", &|s| s.put_review_pr("o/api#7", "o/api", 7, Some("D-7"), &pr("o/api", 7, "reviewing")).unwrap());
+        check(&mut s, "no docket given (it keeps its own)", &|s| s.put_review_pr("o/api#7", "o/api", 7, None, &pr("o/api", 7, "merged")).unwrap());
+        assert_eq!(kept(&s)[2].1.as_deref(), Some("D-7"));
+        check(&mut s, "dismissed", &|s| s.put_review_pr("o/api#2", "o/api", 2, None, &pr("o/api", 2, "closed")).unwrap());
+        check(&mut s, "a body that doesn't read", &|s| s.put_review_pr("a/web#9", "a/web", 9, None, "{not json").unwrap());
+        assert!(
+            crate::review::all(&{
+                let mut c = crate::hub::test_core();
+                c.store.put_review_pr("a/web#9", "a/web", 9, None, "{not json").unwrap();
+                c
+            })
+            .is_err(),
+            "one that doesn't read fails the read, as before"
+        );
+        check(&mut s, "read again", &|s| s.put_review_pr("a/web#9", "a/web", 9, None, &pr("a/web", 9, "cleaned")).unwrap());
+        check(&mut s, "the same key under another number (its place stays)", &|s| s.put_review_pr("a/web#9", "a/web", 1, None, &pr("a/web", 9, "open")).unwrap());
+        check(&mut s, "deleted around the store", &|s| drop(s.conn_for_tests().execute("DELETE FROM review_prs WHERE key = 'o/api#2'", []).unwrap()));
+        assert_eq!(kept(&s).len(), 2);
+        // A failed write changes nothing kept.
+        let before = kept(&s);
+        s.conn_for_tests().execute_batch("CREATE TRIGGER no BEFORE UPDATE ON review_prs BEGIN SELECT RAISE(ABORT, 'refused'); END").unwrap();
+        let _ = s.review_parsed().unwrap();
+        assert!(s.put_review_pr("o/api#7", "o/api", 7, None, &pr("o/api", 7, "open")).is_err());
+        assert_eq!(kept(&s), before);
+        assert_eq!(kept(&s), fresh(&s));
+    }
+
+    #[test]
+    fn a_revision_moves_with_every_write_and_never_goes_back() {
+        let mut core = crate::hub::test_core();
+        let who = crate::hub::Who::Owner;
+        let a = core.open(&who, "One", serde_json::json!({})).unwrap();
+        let b = core.open(&who, "Two", serde_json::json!({})).unwrap();
+        let rev = |s: &Store, id: &str| s.revs().unwrap().into_iter().find(|r| r.st.id == id).map(|r| r.rev).unwrap();
+        let (a1, b1) = (rev(&core.store, &a), rev(&core.store, &b));
+        core.append(&a, "note", &who, Some("hi".into()), serde_json::json!({})).unwrap();
+        let a2 = rev(&core.store, &a);
+        assert!(a2 > a1.max(b1), "a write moves it past every other");
+        assert_eq!(rev(&core.store, &b), b1, "another docket's stays");
+        // Read again from the database (written around): every revision is
+        // past every one given before, so nothing kept from one is trusted.
+        let _ = core.store.conn_for_tests();
+        assert!(rev(&core.store, &a) > a2 && rev(&core.store, &b) > a2);
+        // Shared, not copied: the same state twice is the same allocation.
+        let (x, y) = (core.store.states().unwrap(), core.store.states().unwrap());
+        assert!(std::sync::Arc::ptr_eq(&x[0], &y[0]));
     }
 
     #[test]

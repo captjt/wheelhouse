@@ -53,6 +53,10 @@ pub struct Core {
     /// Lock order: always acquire `settings_lock` first, then `Shared::lock()`
     /// (the hub lock), never the reverse. `watch::run` follows the same order.
     pub settings_lock: Arc<Mutex<crate::watch::State>>,
+    /// What `/api/state` last sent, part by part (`crate::listing`).
+    ///
+    /// Lock order: `listing` first, then the hub lock, never the reverse.
+    pub listing: Arc<Mutex<crate::listing::Listing>>,
     settings_last_sent: Option<std::time::Instant>,
     settings_pending: BTreeSet<String>,
     settings_pending_broken: Option<Value>,
@@ -201,6 +205,7 @@ impl Core {
             live_dirty: Default::default(),
             settings_version: 1,
             settings_lock: Arc::new(Mutex::new(crate::watch::State::default())),
+            listing: Default::default(),
             settings_last_sent: None,
             settings_pending: BTreeSet::new(),
             settings_pending_broken: None,
@@ -257,7 +262,7 @@ impl Core {
     fn refold(&mut self) -> Result<()> {
         use crate::record::fold::{VERSION, fold};
         // Stale states, and dockets with entries but no state at all.
-        let fresh: std::collections::HashSet<String> = self.store.states()?.into_iter().filter(|s| s.fold == VERSION).map(|s| s.id).collect();
+        let fresh: std::collections::HashSet<String> = self.store.states()?.into_iter().filter(|s| s.fold == VERSION).map(|s| s.id.clone()).collect();
         let stale: Vec<String> = self.store.docket_ids()?.into_iter().filter(|id| !fresh.contains(id)).collect();
         let (mut done, mut bad) = (0, Vec::new());
         for id in &stale {

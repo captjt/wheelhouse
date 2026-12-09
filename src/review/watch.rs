@@ -102,7 +102,7 @@ fn set_doing(shared: &Shared, what: Option<String>) {
 pub async fn scan(shared: &Shared, cfg: &Config) {
     let tracked: Vec<(String, i64)> = {
         let core = shared.lock();
-        super::all(&core).unwrap_or_default().into_iter().filter(|p| !p.finished() && cfg.repos.contains_key(&p.repo)).map(|p| (p.repo, p.pr)).collect()
+        super::all_shared(&core).unwrap_or_default().into_iter().filter(|p| !p.finished() && cfg.repos.contains_key(&p.repo)).map(|p| (p.repo.clone(), p.pr)).collect()
     };
     set_doing(shared, Some("Checking GitHub".into()));
     let res = github::scan(&cfg.repo_list(), &tracked).await;
@@ -411,17 +411,24 @@ pub(crate) fn draft_summary(p: &Pr) -> Value {
 /// The protocol at a glance, for the app and `wh review`.
 pub fn status(shared: &Shared) -> Value {
     let core = shared.lock();
-    let prs = super::all(&core).unwrap_or_default();
+    // Parsed once each, when written (`Store::review_parsed`), with its docket.
+    let rows = core.store.review_parsed().unwrap_or_default();
+    let prs: Vec<(std::sync::Arc<super::Pr>, Option<String>)> = match rows.into_iter().map(|r| r.pr.map(|p| (p, r.docket))).collect() {
+        Ok(prs) => prs,
+        // As before: one that doesn't read leaves the list empty.
+        Err(_) => Vec::new(),
+    };
     let cfg = core.review.config.as_ref().map(|(c, _, _)| c.clone());
     let mode = cfg.as_ref().map(|c| super::post_mode(&core, c, None));
     let rule = cfg.as_ref().map(|c| super::post_for(&core, c, None).json());
     let list: Vec<Value> = prs
         .iter()
-        .filter(|p| !p.finished() || p.cleaned_at.as_deref().and_then(crate::time::secs_since).is_some_and(|s| s < 7 * 86400))
-        .filter(|p| p.state != "cleaned" || p.history.last().is_some())
-        .map(|p| {
+        .filter(|(p, _)| !p.finished() || p.cleaned_at.as_deref().and_then(crate::time::secs_since).is_some_and(|s| s < 7 * 86400))
+        .filter(|(p, _)| p.state != "cleaned" || p.history.last().is_some())
+        .map(|(p, docket)| {
+            let p = &**p;
             let mut v = super::summary(p);
-            let docket = super::docket_of(&core, &p.key());
+            let docket = docket.clone();
             v["full_key"] = json!(p.key());
             v["head"] = json!(p.head);
             v["round_head"] = json!(p.round_head);

@@ -325,31 +325,44 @@ fn view(core: &crate::hub::Core, st: &DocketState) -> Value {
     v
 }
 
-async fn state(State(shared): State<Shared>) -> ApiResult {
+/// A docket as the lists show it: `view`, with an intent's start, not its
+/// body, no Linear description, and only the agents on it now (a docket's
+/// own page has them whole).
+fn list_view(core: &crate::hub::Core, st: &DocketState) -> Value {
+    let mut v = view(core, st);
+    if let Some(b) = v["intent"]["body"].as_str()
+        && b.chars().count() > 280
+    {
+        v["intent"]["body"] = json!(format!("{}…", b.chars().take(280).collect::<String>()));
+    }
+    if v["linear"].is_object() {
+        v["linear"]["description"] = Value::Null;
+    }
+    if let Some(a) = v["agents"].as_array_mut() {
+        a.retain(|x| x["on"] == true);
+    }
+    v
+}
+
+#[derive(Deserialize)]
+struct StateQ {
+    /// The `cursor` of the last answer this app has: only what changed
+    /// since (`crate::listing`). Without it, everything.
+    #[serde(default)]
+    since: Option<String>,
+}
+
+async fn state(State(shared): State<Shared>, axum::extract::Query(q): axum::extract::Query<StateQ>) -> std::result::Result<Response, (StatusCode, Json<Value>)> {
+    // One refresh at a time: each one's changes are stamped and taken
+    // together (`listing` before the hub's lock, never after).
+    let listing = shared.lock().listing.clone();
+    let mut listing = listing.lock().unwrap_or_else(|e| e.into_inner());
     let core = shared.lock();
-    let states = core.store.states().map_err(internal)?;
-    // Every client fetches this on every change: lists need an intent's
-    // start, not its body, and no Linear description (a docket's own page
-    // has them whole).
-    let dockets: Vec<Value> = states
-        .iter()
-        .map(|st| {
-            let mut v = view(&core, st);
-            if let Some(b) = v["intent"]["body"].as_str()
-                && b.chars().count() > 280
-            {
-                v["intent"]["body"] = json!(format!("{}…", b.chars().take(280).collect::<String>()));
-            }
-            if v["linear"].is_object() {
-                v["linear"]["description"] = Value::Null;
-            }
-            // Lists show the agents on a docket now; its page, every one.
-            if let Some(a) = v["agents"].as_array_mut() {
-                a.retain(|x| x["on"] == true);
-            }
-            v
-        })
-        .collect();
+    let revs = core.store.revs().map_err(internal)?;
+    // Every client fetches this on every change: a docket's row is made
+    // again only when its state moved or it has agents on it.
+    listing.dockets(&revs, |st| st.agents_on().next().is_some(), |st| list_view(&core, st));
+    let by_id: std::collections::HashMap<&str, &DocketState> = revs.iter().map(|r| (r.st.id.as_str(), &*r.st)).collect();
 
     // What needs you: a blocked or failed agent. One that finished its turn
     // shows as finished on its docket's row, not here.
@@ -361,7 +374,7 @@ async fn state(State(shared): State<Shared>) -> ApiResult {
             "error" => "failed",
             _ => continue,
         };
-        let st = states.iter().find(|s| s.id == t.docket);
+        let st = by_id.get(t.docket.as_str());
         asks.push(json!({
             "docket": t.docket,
             "block": block,
@@ -384,13 +397,14 @@ async fn state(State(shared): State<Shared>) -> ApiResult {
         .filter_map(|p| {
             let mut v = serde_json::to_value(agents::live(&core, &p.block_id)?).ok()?;
             let docket = agents::docket_of(&core, &p.block_id);
-            let role = docket.as_deref().and_then(|d| states.iter().find(|s| s.id == d)).and_then(|s| s.agents_on().find(|a| a.agent.block == p.block_id)?.role.clone());
+            let role = docket.as_deref().and_then(|d| by_id.get(d)).and_then(|s| s.agents_on().find(|a| a.agent.block == p.block_id)?.role.clone());
             v["docket"] = json!(docket);
             v["role"] = json!(role);
             Some(v)
         })
         .collect();
 
+    drop(by_id);
     drop(core);
     let review = crate::review::watch::status(&shared);
     let build = crate::build::watch::status(&shared);
@@ -399,23 +413,32 @@ async fn state(State(shared): State<Shared>) -> ApiResult {
     let messages: Vec<Value> = core.store.messages_where("to_addr = 'me' AND status = 'open'", []).map_err(internal)?.iter().map(|m| crate::messages::view(&core, m)).collect();
     let mut attention = crate::team::member::attention(&core);
     attention.extend(crate::evidence::attention(&core, &core.store.states().map_err(internal)?));
-    Ok(Json(json!({
-        "review": review,
-        "build": build,
-        "messages": messages,
-        "owner": core.owner,
-        "flavor": flavor(),
-        "hooks": crate::hooks::any_installed(),
-        "linear": core.linear_ready,
-        "rex": crate::runtime::link_json(&core.mirror, crate::runtime::Kind::Rex),
-        "runtimes": crate::runtime::status(&core.mirror),
-        "dockets": dockets,
-        "asks": asks,
-        "agents": agents_now,
-        "attention": attention,
-        "team": crate::team::member::status(&core),
-        "fleet": core.fleet.json(),
-    })))
+    let parts = [
+        ("review", review),
+        ("build", build),
+        ("messages", json!(messages)),
+        ("owner", json!(core.owner)),
+        ("flavor", flavor()),
+        ("hooks", json!(crate::hooks::any_installed())),
+        ("linear", json!(core.linear_ready)),
+        ("rex", crate::runtime::link_json(&core.mirror, crate::runtime::Kind::Rex)),
+        ("runtimes", crate::runtime::status(&core.mirror)),
+        ("asks", json!(asks)),
+        ("agents", json!(agents_now)),
+        ("attention", json!(attention)),
+        ("team", crate::team::member::status(&core)),
+    ];
+    let fleet = core.fleet.json();
+    drop(core);
+    // Off the hub's lock: what changed, and the answer's text.
+    for (k, v) in &parts {
+        listing.part(k, v);
+    }
+    // In every answer, a delta too: who this hub is (fleet phase 2).
+    listing.always("fleet", &fleet);
+    let body = listing.answer(q.since.as_deref());
+    drop(listing);
+    Ok(([(header::CONTENT_TYPE, "application/json")], body).into_response())
 }
 
 /// Who this hub is in the fleet: `{node, prefix, suffix}` (docs/fleet.md).
@@ -1225,7 +1248,7 @@ async fn call_proposal(State(shared): State<Shared>, Path((id, n)): Path<(String
         if let Some(d) = done {
             return Err(fail(StatusCode::CONFLICT, format!("#{n} was {d} already")));
         }
-        let open: Vec<String> = core.store.states().map_err(internal)?.into_iter().filter(|s| s.is_open() && s.protocol != crate::calls::PROTOCOL).map(|s| s.id).collect();
+        let open: Vec<String> = core.store.states().map_err(internal)?.into_iter().filter(|s| s.is_open() && s.protocol != crate::calls::PROTOCOL).map(|s| s.id.clone()).collect();
         let focus = (st.protocol != crate::calls::PROTOCOL).then(|| id.clone());
         let call = p["call"].as_i64().unwrap_or_default();
         let transcript = crate::calls::transcript(&core, &id, call).map_err(internal)?;
@@ -3168,6 +3191,75 @@ mod tests {
         let res = app.clone().oneshot(req.body(Body::from(json!({ "body": "hi" }).to_string())).unwrap()).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         assert!(!res.headers().contains_key(header::ETAG));
+    }
+
+    /// Every app that asks by cursor holds, after folding each answer,
+    /// exactly what an app reading the whole state would: through writes,
+    /// new dockets, an agent's live state moving, and a hub that restarted.
+    #[tokio::test]
+    async fn the_state_after_a_cursor_folds_to_the_whole_state() {
+        use crate::mirror::Record;
+        let shared = Shared::new(crate::hub::test_core());
+        let app = router(shared.clone());
+        let pane = |shared: &Shared, block: &str, state: &str| {
+            let mut core = shared.lock();
+            let fg = json!({ "foreground": { "name": "claude", "cwd": "/Users/you/git/api" } });
+            core.mirror.apply_pane_status("s1", block, vec![Record { state: state.into(), app: Some("claude-code".into()), ..Default::default() }], Some(&fg), None);
+            crate::agents::reconcile(&mut core, [block.to_string()]);
+        };
+        let quiet = shared.lock().open(&Who::Owner, "Quiet", json!({})).unwrap();
+        for i in 0..3 {
+            shared.lock().open(&Who::Owner, &format!("Old {i}"), json!({})).unwrap();
+        }
+        pane(&shared, "b1", "working");
+        let (st, full) = get_json(&app, "/api/state").await;
+        assert_eq!(st, StatusCode::OK);
+        // The whole answer: what it always had, and a cursor.
+        for k in ["review", "build", "messages", "owner", "flavor", "hooks", "linear", "rex", "runtimes", "dockets", "asks", "agents", "attention", "team", "cursor"] {
+            assert!(full.get(k).is_some(), "{k} is missing");
+        }
+        assert!(full.get("delta").is_none() && full.get("ids").is_none());
+        assert!(full["dockets"].as_array().unwrap().len() >= 5);
+
+        let strip = |mut v: Value| {
+            v.as_object_mut().unwrap().remove("cursor");
+            v
+        };
+        let mut held = full;
+        let steps: Vec<(&str, Box<dyn Fn(&Shared)>)> = vec![
+            ("nothing", Box::new(|_| {})),
+            ("a note", Box::new(|s| drop(s.lock().append(&quiet, "note", &Who::Owner, Some("hi".into()), json!({})).unwrap()))),
+            ("blocked", Box::new(|s| pane(s, "b1", "blocked"))),
+            ("a new docket", Box::new(|s| drop(s.lock().open(&Who::Owner, "New", json!({})).unwrap()))),
+            ("done", Box::new(|s| drop(s.lock().append(&quiet, "set", &Who::Owner, None, json!({ "status": "done" })).unwrap()))),
+            ("working again", Box::new(|s| pane(s, "b1", "working"))),
+            ("a second agent", Box::new(|s| pane(s, "b2", "idle"))),
+            ("nothing", Box::new(|_| {})),
+        ];
+        for (what, step) in &steps {
+            step(&shared);
+            let cursor = held["cursor"].as_str().unwrap().to_string();
+            let (st, got) = get_json(&app, &format!("/api/state?since={cursor}")).await;
+            assert_eq!(st, StatusCode::OK, "{what}");
+            assert_eq!(got["delta"], true, "{what}");
+            let rows = got["dockets"].as_array().unwrap().len();
+            held = crate::listing::fold(Some(&held), &got).unwrap_or_else(|| panic!("{what}: the delta names a docket the app doesn't have"));
+            let (_, whole) = get_json(&app, "/api/state").await;
+            assert_eq!(strip(held.clone()), strip(whole), "{what}");
+            if *what == "nothing" {
+                assert_eq!(rows, 0, "nothing changed, nothing sent");
+                assert_eq!(got.as_object().unwrap().len(), 3, "only dockets, delta and the cursor: {got}");
+            } else {
+                assert!(rows <= 2, "{what}: only what changed ({rows} rows)");
+            }
+        }
+
+        // Another run's cursor (the hub restarted): the whole state.
+        let other = Shared::new(crate::hub::test_core());
+        let (_, theirs) = get_json(&router(other), "/api/state").await;
+        let (_, got) = get_json(&app, &format!("/api/state?since={}", theirs["cursor"].as_str().unwrap())).await;
+        assert!(got.get("delta").is_none());
+        assert_eq!(strip(got), strip(held));
     }
 
     #[tokio::test]

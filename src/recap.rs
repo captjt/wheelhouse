@@ -103,7 +103,7 @@ fn work_from(id: &str, entries: &[crate::record::Entry]) -> Option<Work> {
 /// for the same one in both. The hub's lock is taken for one docket at a
 /// time.
 fn all_work(shared: &crate::hub::Shared) -> Result<Vec<Work>> {
-    let ids: Vec<String> = shared.lock().store.states()?.into_iter().map(|s| s.id).collect();
+    let ids: Vec<String> = shared.lock().store.states()?.into_iter().map(|s| s.id.clone()).collect();
     let mut work = Vec::new();
     for id in ids {
         let core = shared.lock();

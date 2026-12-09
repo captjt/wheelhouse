@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { getText, paneRuntime, post, runtimeOf, runtimeTitle, type ApiError, type Docket, type HubState, type Live } from "./api";
-import { addEvent, affects, emptyChange, foldPage, isEmpty, lastSeq, merge, share, type Change, type Deps, type Paged } from "./follow";
+import { addEvent, affects, cursorOf, emptyChange, foldPage, foldState, isEmpty, lastSeq, merge, share, type Change, type Cursored, type Deps, type Paged } from "./follow";
 import { setFleet } from "./fleet";
 import { useToast } from "./ui";
 
@@ -125,9 +125,14 @@ export function useChanges(on: (c: Change) => void) {
  * between two fetches for events (a second when not given). `paged`: a
  * docket's page, which after its first read asks only for the entries past
  * the last it holds (`?after=`, see `foldPage`); a reconnect or a pull to
- * refresh reads it whole again.
+ * refresh reads it whole again. `delta`: the hub's state, which after its
+ * first read asks only for what changed since (`?since=`, see `foldState`).
  */
-export function useData<T>(path: string | null, on: Deps = "any", opts: { every?: number; gap?: number; paged?: boolean } = {}): { data: T | null; error: string | null; reload: () => void } {
+export function useData<T>(
+  path: string | null,
+  on: Deps = "any",
+  opts: { every?: number; gap?: number; paged?: boolean; delta?: boolean } = {},
+): { data: T | null; error: string | null; reload: () => void } {
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [nonce, setNonce] = useState(0);
@@ -149,6 +154,7 @@ export function useData<T>(path: string | null, on: Deps = "any", opts: { every?
   const deps = useRef(on);
   deps.current = on;
   const paged = !!opts.paged;
+  const delta = !!opts.delta;
   useEffect(() => {
     const f = flight.current;
     f.mounted = true;
@@ -169,10 +175,13 @@ export function useData<T>(path: string | null, on: Deps = "any", opts: { every?
       f.busy = true;
       f.again = false;
       f.started = performance.now();
-      // A page held asks only for what's past it, unless it's to be read whole.
+      // A page held asks only for what's past it, the state only for what
+      // changed since, unless it's to be read whole.
       const asked = paged && !f.whole && f.data ? lastSeq(f.data as unknown as Paged) : null;
+      const since = delta && !f.whole ? cursorOf(f.data as unknown as { cursor?: string } | null) : null;
       f.whole = false;
-      const url = asked === null ? path : `${path}${path.includes("?") ? "&" : "?"}after=${asked}`;
+      const join = path.includes("?") ? "&" : "?";
+      const url = asked !== null ? `${path}${join}after=${asked}` : since !== null ? `${path}${join}since=${encodeURIComponent(since)}` : path;
       getText(url)
         .then((text) => {
           // The same answer to the same ask: nothing to do.
@@ -180,8 +189,20 @@ export function useData<T>(path: string | null, on: Deps = "any", opts: { every?
           if (f.mounted && f.path === path && said !== f.text) {
             f.text = said;
             const got = JSON.parse(text) as T;
-            f.data = paged ? (foldPage(f.data as unknown as Paged | null, got as unknown as Paged, asked) as unknown as T) : share(f.data, got);
-            setData(f.data);
+            const folded = paged
+              ? (foldPage(f.data as unknown as Paged | null, got as unknown as Paged, asked) as unknown as T)
+              : delta
+                ? (foldState(f.data as unknown as Cursored | null, got as unknown as Cursored) as unknown as T | null)
+                : share(f.data, got);
+            if (folded === null) {
+              // A change it can't place over what it holds: read it whole, now.
+              f.text = null;
+              f.whole = true;
+              f.again = true;
+            } else {
+              f.data = folded;
+              setData(f.data);
+            }
           }
           if (f.mounted && f.path === path) setError(null);
         })
@@ -272,7 +293,7 @@ export type HubDialog = { kind: "refused"; id: string; message: string } | { kin
 const HubCtx = createContext<Hub | null>(null);
 
 export function HubProvider({ children }: { children: ReactNode }) {
-  const { data, error, reload } = useData<HubState>("/api/state");
+  const { data, error, reload } = useData<HubState>("/api/state", "any", { delta: true });
   // Before anything renders a docket id from this state: which are this hub's own.
   setFleet(data?.fleet);
   const toast = useToast();

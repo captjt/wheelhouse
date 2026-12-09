@@ -105,7 +105,7 @@ pub fn view(core: &Core, st: &DocketState, entries: &[(i64, Entry)]) -> Value {
 }
 
 /// What needs your attention beyond your asks, worst first.
-pub fn attention(core: &Core, states: &[DocketState]) -> Vec<Value> {
+pub fn attention(core: &Core, states: &[std::sync::Arc<DocketState>]) -> Vec<Value> {
     let now = time::OffsetDateTime::now_utc();
     let age = |at: &str| crate::time::parse(at).map(|t| (now - t).whole_seconds()).unwrap_or(0);
     let mut out: Vec<(u8, Value)> = Vec::new();

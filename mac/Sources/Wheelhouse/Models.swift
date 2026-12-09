@@ -616,6 +616,56 @@ struct HubState: Hashable {
         return (HubState(.object(o)), changed)
     }
 
+    /// What to ask with next, for only what changed since (`?since=`,
+    /// src/listing.rs). An older hub sends none.
+    var cursor: String? { j["cursor"].text }
+
+    /// A delta names a docket the state before doesn't hold: read it whole.
+    struct Unplaceable: Error {}
+
+    /// An answer to `?since=` laid over `before` (src/listing.rs): the parts
+    /// it sends replace those before, the rest stay; `dockets` are the rows
+    /// that changed; `ids`, when there, is every docket in order (one came
+    /// or went), else the order before stands. What's equal to before keeps
+    /// its value from before (equal at once). Nil when the answer is the
+    /// whole state (`read` it then). Off the main thread.
+    nonisolated static func fold(_ bytes: Data, over before: HubState) throws -> (state: HubState, changed: Set<String>)? {
+        guard case let .object(got) = try JSON.parse(bytes), got["delta"]?.bool == true else { return nil }
+        guard case var .object(out) = before.j else { throw Unplaceable() }
+        var was: [String: JSON] = [:]
+        for d in before.dockets { was[d.id] = d.j }
+        var fresh: [String: JSON] = [:]
+        for d in (got["dockets"] ?? .null).array {
+            if let id = d["id"].str { fresh[id] = d }
+        }
+        let order = got["ids"].map(\.strings) ?? before.dockets.map(\.id)
+        var changed = Set<String>()
+        var list: [JSON] = []
+        list.reserveCapacity(order.count)
+        for id in order {
+            if let d = fresh[id] {
+                if let w = was[id], w == d {
+                    list.append(w)
+                } else {
+                    list.append(d)
+                    changed.insert(id)
+                }
+            } else if let w = was[id] {
+                list.append(w)
+            } else {
+                throw Unplaceable()
+            }
+        }
+        let now = Set(order)
+        for id in was.keys where !now.contains(id) { changed.insert(id) }
+        for (k, v) in got where !["dockets", "delta", "ids"].contains(k) {
+            if out[k] != v { out[k] = v }
+        }
+        let rows = JSON.array(list)
+        if out["dockets"] != rows { out["dockets"] = rows }
+        return (HubState(.object(out)), changed)
+    }
+
     var owner: String { j["owner"].str ?? "you" }
     var hooks: Bool { j["hooks"].bool }
     var linear: Bool { j["linear"].bool }

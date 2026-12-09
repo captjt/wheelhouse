@@ -467,8 +467,8 @@ fn resumed_docket(core: &Core, block: &str, session: &str) -> Result<Option<crat
         .iter()
         .filter_map(|st| ours(st).into_iter().filter(|a| matches!(a.via.as_deref(), Some("join" | "leave"))).map(|a| a.joined_at).max().map(|t| (t, n(&st.id), st)))
         .max_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)))
-        .map(|(_, _, st)| st.clone());
-    let d = moved.or_else(|| states.iter().rfind(|st| !ours(st).is_empty()).cloned());
+        .map(|(_, _, st)| (**st).clone());
+    let d = moved.or_else(|| states.iter().rfind(|st| !ours(st).is_empty()).map(|st| (**st).clone()));
     Ok(d.filter(|d| !core.agents.by_block.iter().any(|(b, t)| b != block && t.docket == d.id && t.session.as_deref() == Some(session))))
 }
 

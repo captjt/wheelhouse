@@ -4,7 +4,7 @@
 // keeps what didn't change the same object.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { addEvent, affects, emptyChange, foldPage, isEmpty, lastSeq, liveKey, memoryDeps, merge, share, type Change, type Deps } from "../src/follow.ts";
+import { addEvent, affects, cursorOf, emptyChange, foldPage, foldState, isEmpty, lastSeq, liveKey, memoryDeps, merge, share, type Change, type Cursored, type Deps } from "../src/follow.ts";
 
 /** The change a burst of events makes. */
 const burst = (...events: unknown[]): Change => {
@@ -202,4 +202,39 @@ test("Memory follows its repos' memory dockets and a docket it doesn't know yet,
   assert.equal(affects(follows, burst({ type: "team" })), true);
   assert.equal(affects(follows, burst({ type: "resync" })), true, "fell behind: everything");
   assert.equal(affects(follows, burst({ type: "live" })), false);
+});
+
+// ---- the hub's state, by what changed (src/listing.rs) ----
+
+type St = Cursored & { review?: unknown; owner?: string; dockets: { id: string; title: string }[] };
+const row = (id: string, title = id) => ({ id, title });
+
+test("a delta lays only what changed over the state held, and keeps the rest the same objects", () => {
+  const held = foldState<St>(null, { cursor: "e.1", owner: "you", review: { prs: [] }, dockets: [row("D-3"), row("D-2"), row("D-1")] })!;
+  assert.equal(cursorOf(held), "e.1");
+  // Nothing changed: the same object.
+  assert.equal(foldState<St>(held, { cursor: "e.1", delta: true, dockets: [] }), held);
+  // One row and Review moved.
+  const next = foldState<St>(held, { cursor: "e.2", delta: true, review: { prs: [1] }, dockets: [row("D-2", "Renamed")] })!;
+  assert.deepEqual(next, { cursor: "e.2", owner: "you", review: { prs: [1] }, dockets: [row("D-3"), row("D-2", "Renamed"), row("D-1")] });
+  assert.equal(next.dockets[0], held.dockets[0], "an unchanged row is the same object");
+  assert.equal(next.dockets[2], held.dockets[2]);
+  assert.ok(!("delta" in next) && !("ids" in next));
+  // One came, one went: the order is the hub's.
+  const moved = foldState<St>(next, { cursor: "e.3", delta: true, ids: ["D-4", "D-3", "D-1"], dockets: [row("D-4")] })!;
+  assert.deepEqual(moved.dockets.map((d) => d.id), ["D-4", "D-3", "D-1"]);
+  assert.equal(moved.review, next.review);
+});
+
+test("the whole state, or a delta over nothing it can place, isn't folded", () => {
+  const held = foldState<St>(null, { cursor: "e.5", owner: "you", dockets: [row("D-1")] })!;
+  // The whole state again (the hub restarted): taken as it is.
+  const whole = foldState<St>(held, { cursor: "f.1", owner: "you", dockets: [row("D-2"), row("D-1")] })!;
+  assert.deepEqual(whole.dockets.map((d) => d.id), ["D-2", "D-1"]);
+  assert.equal(whole.dockets[1], held.dockets[0]);
+  // A delta with nothing held, or naming a docket held nowhere: read it whole.
+  assert.equal(foldState<St>(null, { cursor: "e.6", delta: true, dockets: [] }), null);
+  assert.equal(foldState<St>(held, { cursor: "e.6", delta: true, ids: ["D-9", "D-1"], dockets: [] }), null);
+  assert.equal(cursorOf(null), null);
+  assert.equal(cursorOf({ cursor: "" }), null);
 });

@@ -205,7 +205,12 @@ pub fn get(core: &Core, key: &str) -> Result<Option<Pr>> {
 }
 
 pub fn all(core: &Core) -> Result<Vec<Pr>> {
-    core.store.review_prs()?.into_iter().map(|(k, _, body)| serde_json::from_str(&body).with_context(|| format!("reading {k}"))).collect()
+    Ok(all_shared(core)?.into_iter().map(|p| (*p).clone()).collect())
+}
+
+/// `all`, shared rather than copied: for a reader that only looks.
+pub fn all_shared(core: &Core) -> Result<Vec<std::sync::Arc<Pr>>> {
+    core.store.review_parsed()?.into_iter().map(|r| r.pr.map_err(|e| anyhow::anyhow!(e)).with_context(|| format!("reading {}", r.key))).collect()
 }
 
 pub fn docket_of(core: &Core, key: &str) -> Option<String> {
@@ -244,7 +249,7 @@ fn docket_for(core: &mut Core, p: &Pr) -> Result<String> {
         .filter(|s| s.protocol == "review" && s.review.as_ref().is_some_and(|r| r.key == short))
         .max_by_key(|s| (s.is_open(), s.created_at.clone()));
     let id = match existing {
-        Some(s) => s.id,
+        Some(s) => s.id.clone(),
         None => {
             let title = format!("Review {short}{}", p.title.as_deref().map(|t| format!(": {t}")).unwrap_or_default());
             let id = core.open(&Who::Hub, &title, json!({ "protocol": "review", "title_source": "review", "review": summary(p), "source": "wheelhouse" }))?;
@@ -298,12 +303,11 @@ fn index_panes(core: &mut Core, p: &Pr, docket: &str) {
 
 /// Rebuild the pane map from every PR (at start).
 pub fn load(core: &mut Core) -> Result<()> {
-    for (key, docket, body) in core.store.review_prs()? {
-        let Some(docket) = docket else { continue };
-        if let Ok(p) = serde_json::from_str::<Pr>(&body) {
-            index_panes(core, &p, &docket);
-        } else {
-            say!("review: can't read {key}");
+    for r in core.store.review_parsed()? {
+        let Some(docket) = r.docket else { continue };
+        match r.pr {
+            Ok(p) => index_panes(core, &p, &docket),
+            Err(_) => say!("review: can't read {}", r.key),
         }
     }
     Ok(())

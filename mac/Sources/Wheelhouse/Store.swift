@@ -144,6 +144,10 @@ final class Store {
     @ObservationIgnored private var stateBytes: Data?
     @ObservationIgnored private var stateTag: String?
     @ObservationIgnored private var stateMemo: JSONMemo = [:]
+    /// The next read is whole, not only what changed since the state held
+    /// (`?since=`): at first, after following the hub again, after ⌘R, and
+    /// after an answer that couldn't be laid over the state held.
+    @ObservationIgnored private var wholeNext = true
     @ObservationIgnored private var order = Overtaking()
     /// The dockets events named since the last refresh, and whether one
     /// came that names none we can place (each open page reloads then).
@@ -313,6 +317,7 @@ final class Store {
             }
         case .everything:
             everyone = true
+            wholeNext = true
             epoch += 1
             trafficResets += 1
             memoryChanges += 1
@@ -408,8 +413,12 @@ final class Store {
         // clock's): one that started before the last applied doesn't land
         // after it, so the state never goes back.
         let mine = order.begin()
+        // Only what changed since the state held, unless it's to be read whole.
+        let since = wholeNext ? nil : current?.cursor
+        wholeNext = false
+        let path = since.flatMap { $0.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: ".-_"))) }.map { "/api/state?since=\($0)" } ?? "/api/state"
         do {
-            let got = try await hub.fetch("/api/state", etag: stateTag)
+            let got = try await hub.fetch(path, etag: stateTag)
             guard case let .new(bytes, tag) = got, bytes != stateBytes else {
                 // The same as before: the hub answers again, whatever failed before.
                 guard order.land(mine) else { return [] }
@@ -421,9 +430,23 @@ final class Store {
                 return []
             }
             let before = state, memo = stateMemo
-            let (next, changed, nextMemo) = try await Task.detached(priority: .userInitiated) {
-                try HubState.read(bytes, over: before, memo: memo)
-            }.value
+            let read: (HubState, Set<String>, JSONMemo)?
+            do {
+                read = try await Task.detached(priority: .userInitiated) { () throws -> (HubState, Set<String>, JSONMemo) in
+                    // A delta over the state held; the whole state (another run's cursor) read as ever.
+                    if since != nil, let before, let (s, changed) = try HubState.fold(bytes, over: before) { return (s, changed, memo) }
+                    return try HubState.read(bytes, over: before, memo: memo)
+                }.value
+            } catch is HubState.Unplaceable {
+                read = nil
+            }
+            guard let (next, changed, nextMemo) = read else {
+                // A change it can't place over what it holds: read it whole, now.
+                wholeNext = true
+                stateBytes = nil
+                guard order.land(mine) else { return [] }
+                return await refresh()
+            }
             guard order.land(mine) else { return [] }
             stateMemo = nextMemo
             stateBytes = bytes
@@ -477,6 +500,7 @@ final class Store {
     /// Refresh now, and tell open dockets (and Recap, and Memory) to reload.
     func reload() {
         everyone = true
+        wholeNext = true
         epoch += 1
         refreshes += 1
         memoryChanges += 1

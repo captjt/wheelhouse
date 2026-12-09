@@ -537,6 +537,8 @@ export type HubState = {
   asks: Ask[];
   agents: HubAgent[];
   attention?: Attention[];
+  /** What to ask with next, for only what changed since (`?since=`, src/listing.rs). Older hubs leave it out. */
+  cursor?: string;
 };
 
 /** This hub's workspace, as `/api/team` and `/api/state` serve it (src/team/member.rs `status`). */
