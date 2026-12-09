@@ -116,7 +116,8 @@ state() { api "$base/api/state"; }
 has() { state | jq -e "$1"; }
 docket_of() { state | jq -r --arg b "$1" '.agents[] | select(.block == $b) | .docket'; }
 in_rex() { env REX_BLOCK="$1" "$wh" "${@:2}"; }
-in_herdr() { env HC_TERMINAL_ID="$1" "$wh" "${@:2}"; }
+# A script plays the agent here, so its hooks skip the pane's-own-agent check.
+in_herdr() { env HC_TERMINAL_ID="$1" WH_HOOK_ANY_AGENT=1 "$wh" "${@:2}"; }
 rex_got() { jq -e --arg b "$1" --arg x "$2" '[.pasted[] | select(.block == $b and (.text | contains($x)))] | length >= 1' "$t/rex.json"; }
 herdr_got() { jq -e --arg t "$1" --arg x "$2" '[.sent[] | select(.terminal == $t and (.text | contains($x)))] | length >= 1' "$t/hc.json"; }
 edit_rex() { # jq-filter [args...]

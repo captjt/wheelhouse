@@ -380,6 +380,7 @@ its trust boundary (docs/security.md).
 | `hub.hc` | file path | `"hc"` | `WH_HC` | Program path used for herdr-core (hc). (read-only) (restart required) |
 | `hub.herdr_app` | file path | `"herdr"` | `WH_HERDR_APP` | Program path used to focus and name Herdr app tabs. (read-only) (restart required) |
 | `hub.gh` | file path | `"gh"` | `WH_GH` | Program path used for GitHub API calls. (read-only) (restart required) |
+| `hub.hook_any_agent` | boolean | `false` | `WH_HOOK_ANY_AGENT` | Set in a pane, its hooks reach the hub even from an agent that isn't the pane's own (one its agent runs as a tool). For tests that play an agent from a script. (read-only) |
 | `hub.claude` | file path | `"claude"` | `WH_CLAUDE` | Program path used for local Claude Code calls. (read-only) (restart required) |
 | `hub.luajit` | file path | `"luajit"` | `WH_LUAJIT` | Program path used to evaluate review.lua and build.lua. (read-only) (restart required) |
 | `hub.tailscale` | file path | `"tailscale"` | `WH_TAILSCALE` | Program path used for tailscale status and serve. (read-only) (restart required) |
