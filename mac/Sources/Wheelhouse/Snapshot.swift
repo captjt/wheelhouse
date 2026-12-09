@@ -108,7 +108,16 @@ enum Snapshot {
                 NotificationCenter.default.post(name: .snapshotEnvelope, object: "checkable")
             }
         },
-        Shot(name: "agent", place: .inbox, target: .sheet) { nav in nav.creating = .agent },
+        Shot(name: "agent", place: .inbox, target: .sheet) { nav in
+            UserDefaults.standard.set("local", forKey: Where.hostKey)
+            nav.creating = .agent
+        },
+        // On the Rex host, with its folders open: no folder picked there yet.
+        Shot(name: "agent-host", place: .inbox, target: .sheet) { nav in
+            UserDefaults.standard.set("rex:studio", forKey: Where.hostKey)
+            UserDefaults.standard.removeObject(forKey: Where.foldersKey)
+            nav.creating = .agent
+        },
         Shot(name: "window", place: .inbox, target: .docketWindow) { _ in docketTab("docket") },
         // A docket's code changes: the hub's page, in the app's web view.
         Shot(name: "docket-changes", place: .all, select: snapChanges),
@@ -128,6 +137,12 @@ enum Snapshot {
         },
         Shot(name: "hold", place: .active, select: "D-6", target: .sheet) { nav in nav.holding = "D-6" },
         Shot(name: "start-agent", place: .active, select: "D-6", target: .sheet) { nav in nav.starting = "D-6" },
+        // A docket with no agent (the made-up world's storefront review): the last host used, studio.
+        Shot(name: "start-agent-host", place: .all, select: "D-9", target: .sheet) { nav in
+            UserDefaults.standard.set("rex:studio", forKey: Where.hostKey)
+            UserDefaults.standard.removeObject(forKey: Where.foldersKey)
+            nav.starting = "D-9"
+        },
         // The real refusal: D-1 has acceptance items and nothing behind them.
         Shot(name: "closing", place: .active, select: "D-1", target: .sheet) { nav in
             Task {

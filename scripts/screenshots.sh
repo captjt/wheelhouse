@@ -201,7 +201,10 @@ wh="$root/target/release/wh"
 mkdir -p "$images" "$demo/home/code/acme-api" "$demo/home/code/storefront" "$demo/home/code/acme-web" "$demo/state"
 # Herdr has nothing open until the Rex agents have their dockets, so their
 # numbers stay the same (the Mac app's shots pick dockets by number).
-echo '{"terminals": [], "sent": [], "keys": [], "focused": [], "restarts": 0, "n": 0}' >"$demo/hc.json"
+# Another machine each, for the start pickers' Host row: Herdr's dgx, and
+# the Rex host studio (a shell open there, for its folders to be read).
+mkdir -p "$demo/dgx/git/acme-ml/.git" "$demo/dgx/git/datasets" "$demo/studio/git/acme-api/.git" "$demo/studio/git/acme-web/.git" "$demo/studio/git/notes" "$demo/studio/Downloads"
+jq -n --arg dgx "$demo/dgx" '{terminals: [], sent: [], keys: [], focused: [], restarts: 0, n: 0, machines: [{name: "dgx", home: $dgx}]}' >"$demo/hc.json"
 # acme/api is a real checkout, with checks the hub can run (Verify).
 (
   cd "$demo/home/code/acme-api"
@@ -241,11 +244,13 @@ def root($state; $app; $m): {state: $state, app: $app, updated_at: ago($m)};
       ]}
     ]}
   ],
-  home: $home
+  home: $home,
+  hosts: {studio: {home: $studio, pasted: [], keys: [], focused: [], sessions: [{session_id: "session:studio-dev", label: "dev", windows: [
+    {window_id: "window:studio-shell", label: "shell", blocks: [pane("shell"; $studio; "zsh"; []) + {block_id: "block:studio-shell"}]}]}]}}
 }
 EOF
 jq -n --rawfile webhooks "$here/screens/webhooks.txt" --rawfile checkout "$here/screens/checkout.txt" \
-  --arg home "$demo/home" --arg api "$demo/home/code/acme-api" --arg store "$demo/home/code/storefront" \
+  --arg home "$demo/home" --arg api "$demo/home/code/acme-api" --arg store "$demo/home/code/storefront" --arg studio "$demo/studio" \
   -f "$demo/world.jq" >"$demo/world.json"
 
 # GitHub, as a stand-in: you're "you", and no PR asks for you right now.
@@ -570,7 +575,7 @@ herdr_term() { # address pane app status-json minutes-ago
 }
 jq -n --argjson a "$(herdr_term t1 landing codex '{"state": "working", "msg": "Rebuilding the hero with the new pricing"}' 1)" \
   --argjson b "$(herdr_term t2 a11y claude-code '{"state": "blocked", "kind": "permission", "msg": "Bash: npx playwright test a11y"}' 0)" \
-  '{terminals: [$a, $b], sent: [], keys: [], focused: [], restarts: 0, n: 2}' >"$demo/hc.json.new" && mv "$demo/hc.json.new" "$demo/hc.json"
+  --arg dgx "$demo/dgx" '{terminals: [$a, $b], sent: [], keys: [], focused: [], restarts: 0, n: 2, machines: [{name: "dgx", home: $dgx}]}' >"$demo/hc.json.new" && mv "$demo/hc.json.new" "$demo/hc.json"
 for _ in $(seq 60); do
   n=$(api "$base/api/state" | jq '[.agents[] | select(.runtime == "herdr" and .docket)] | length')
   [ "$n" -ge 2 ] && break

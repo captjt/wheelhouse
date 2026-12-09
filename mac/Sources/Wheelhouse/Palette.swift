@@ -288,11 +288,16 @@ struct NewDocketSheet: View {
     @State private var title = ""
     @State private var note = ""
     @State private var cwd = ""
+    @State private var host = Where.lastHost()
     @State private var app = "claude-code"
     @State private var busy = false
 
+    /// Where agents have worked on this Mac, newest first.
     private var folders: [String] {
-        Array(Set(store.dockets.compactMap { $0.agent?.cwd }.filter { !$0.contains("/.local/share/") })).sorted()
+        var seen = Set<String>()
+        return store.dockets.sorted { $0.updatedAt > $1.updatedAt }
+            .compactMap { d in d.agent.flatMap { $0.isLocal ? $0.cwd : nil } }
+            .filter { !$0.contains("/.local/share/") && seen.insert($0).inserted }
     }
 
     var body: some View {
@@ -350,33 +355,22 @@ struct NewDocketSheet: View {
     private var agent: some View {
         VStack(alignment: .leading, spacing: 12) {
             Editor(text: $note, placeholder: "What should the agent do? (its first prompt; the docket is named from it)", minHeight: 110, maxHeight: 280, focus: true, onSubmit: start)
+            WherePicker(host: $host, cwd: $cwd, suggested: folders)
             Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 10) {
                 GridRow {
-                    Text("Folder").foregroundStyle(.secondary)
-                    HStack {
-                        TextField("~/git/project", text: $cwd).textFieldStyle(.roundedBorder)
-                        Menu {
-                            ForEach(folders, id: \.self) { f in Button(shortPath(f)) { cwd = shortPath(f) } }
-                            if !folders.isEmpty { Divider() }
-                            Button("Choose…") { choose() }
-                        } label: { Image(systemName: "folder") }
-                            .menuStyle(.borderlessButton).fixedSize()
-                    }
-                }
-                GridRow {
-                    Text("Agent").foregroundStyle(.secondary)
+                    Text("Agent").foregroundStyle(.secondary).frame(width: 52, alignment: .leading)
                     Picker("", selection: $app) {
                         ForEach(startApps, id: \.self) { Text(appName($0)).tag($0) }
                     }
                     .pickerStyle(.segmented).labelsHidden().fixedSize()
                 }
                 GridRow {
-                    Text("Title").foregroundStyle(.secondary)
+                    Text("Title").foregroundStyle(.secondary).frame(width: 52, alignment: .leading)
                     TextField("Optional: named from the prompt otherwise", text: $title).textFieldStyle(.roundedBorder)
                 }
             }
             HStack {
-                Text("A new tab in \(store.state?.spawnRuntime ?? "Rex")'s wheelhouse session, named after the docket.").font(.system(size: 11.5)).foregroundStyle(.secondary)
+                StartWords(host: host, tail: "named after the docket.")
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button(busy ? "Starting…" : "Start agent") { start() }
@@ -386,14 +380,6 @@ struct NewDocketSheet: View {
             }
         }
         .padding(16)
-    }
-
-    private func choose() {
-        let p = NSOpenPanel()
-        p.canChooseDirectories = true
-        p.canChooseFiles = false
-        p.prompt = "Choose"
-        if p.runModal() == .OK, let u = p.url { cwd = shortPath(u.path) }
     }
 
     private func create() {
@@ -410,7 +396,7 @@ struct NewDocketSheet: View {
         guard !dir.isEmpty, !busy else { return }
         busy = true
         Task {
-            if let id = await store.startAgent(app: app, cwd: dir, prompt: note, title: title.isEmpty ? nil : title) { done(id) } else { busy = false }
+            if let id = await store.startAgent(app: app, cwd: dir, prompt: note, title: title.isEmpty ? nil : title, host: host) { done(id) } else { busy = false }
         }
     }
 
@@ -434,9 +420,12 @@ struct StartAgentSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var note = ""
     @State private var cwd = ""
+    @State private var host = "local"
     @State private var app = "claude-code"
     @State private var folders: [String] = []
     @State private var busy = false
+    /// Host and folder are set once, before the picker reads the hosts.
+    @State private var placed = false
 
     var body: some View {
         let d = store.docket(id)
@@ -447,21 +436,10 @@ struct StartAgentSheet: View {
                 if let t = d?.title { Text(t).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail) }
             }
             Editor(text: $note, placeholder: "What should the agent do first? Leave it empty to start it idle.", minHeight: 80, maxHeight: 220, focus: true, onSubmit: start)
+            if placed { WherePicker(host: $host, cwd: $cwd, suggested: folders) }
             Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 10) {
                 GridRow {
-                    Text("Folder").foregroundStyle(.secondary)
-                    HStack {
-                        TextField("~/git/project", text: $cwd).textFieldStyle(.roundedBorder)
-                        Menu {
-                            ForEach(folders, id: \.self) { f in Button(shortPath(f)) { cwd = shortPath(f) } }
-                            if !folders.isEmpty { Divider() }
-                            Button("Choose…") { choose() }
-                        } label: { Image(systemName: "folder") }
-                            .menuStyle(.borderlessButton).fixedSize()
-                    }
-                }
-                GridRow {
-                    Text("Agent").foregroundStyle(.secondary)
+                    Text("Agent").foregroundStyle(.secondary).frame(width: 52, alignment: .leading)
                     Picker("", selection: $app) {
                         ForEach(startApps, id: \.self) { Text(appName($0)).tag($0) }
                     }
@@ -469,10 +447,9 @@ struct StartAgentSheet: View {
                 }
             }
             HStack {
-                Text(others > 0
-                    ? "A new tab in \(store.state?.spawnRuntime ?? "Rex")'s wheelhouse session. It joins \(id) beside the \(others == 1 ? "one" : "\(others)") already there\(others == 1 ? "" : ", each in its own pane"), and reads its intent."
-                    : "A new tab in \(store.state?.spawnRuntime ?? "Rex")'s wheelhouse session, named \(id). The agent works on this docket and reads its intent.")
-                    .font(.system(size: 11.5)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                StartWords(host: host, tail: others > 0
+                    ? "It joins \(id) beside the \(others == 1 ? "one" : "\(others)") already there\(others == 1 ? "" : ", each in its own pane"), and reads its intent."
+                    : "named \(id). The agent works on this docket and reads its intent.")
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button(busy ? "Starting…" : others > 0 ? "Add Agent" : "Start Agent") { start() }
@@ -485,22 +462,19 @@ struct StartAgentSheet: View {
         .frame(width: 560)
         .task {
             if note.isEmpty { note = prompt.map { "Read wh brief \(id), then: \($0)" } ?? "Read wh brief \(id), then work on its intent." }
+            // Where its agent before it was (this Mac included); the last host used only for a docket that had none.
             if let a = d?.agent {
                 app = startApp(for: a.app)
-                if cwd.isEmpty, let c = a.cwd { cwd = shortPath(c) }
+                host = Where.hostOk(a.host ?? "local") ? a.host ?? "local" : "local"
+                if cwd.isEmpty { cwd = Where.folder(ofAgent: a.cwd, host: a.host) }
+            } else {
+                host = Where.lastHost()
             }
+            placed = true
             let f = await store.folders(for: id)
             folders = f.all
-            if cwd.isEmpty, let s = f.suggested { cwd = shortPath(s) }
+            if cwd.isEmpty, host == "local", let s = f.suggested { cwd = shortPath(s) }
         }
-    }
-
-    private func choose() {
-        let p = NSOpenPanel()
-        p.canChooseDirectories = true
-        p.canChooseFiles = false
-        p.prompt = "Choose"
-        if p.runModal() == .OK, let u = p.url { cwd = shortPath(u.path) }
     }
 
     private func start() {
@@ -508,7 +482,7 @@ struct StartAgentSheet: View {
         guard !dir.isEmpty, !busy else { return }
         busy = true
         Task {
-            if await store.startAgent(app: app, cwd: dir, prompt: note.trimmingCharacters(in: .whitespacesAndNewlines), title: nil, docket: id) != nil {
+            if await store.startAgent(app: app, cwd: dir, prompt: note.trimmingCharacters(in: .whitespacesAndNewlines), title: nil, docket: id, host: host) != nil {
                 store.reload()
                 // The composer's /task that asked for it is done with.
                 if prompt != nil { NotificationCenter.default.post(name: .taskStarted, object: id) }

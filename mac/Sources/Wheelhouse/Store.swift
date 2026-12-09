@@ -857,20 +857,27 @@ final class Store {
         await act("/api/dockets/\(id)/artifacts", ["url": link.absoluteString], done: "Linked it to \(id)")
     }
 
-    /// `docket`: work on that docket instead of opening a new one.
-    func startAgent(app: String, cwd: String, prompt: String, title: String?, docket: String? = nil) async -> String? {
-        var body: [String: Any] = ["app": app, "cwd": cwd, "prompt": prompt]
+    /// `docket`: work on that docket instead of opening a new one. `host`:
+    /// where (`local`, `rex:<host>`, `herdr:<machine>`), as GET /api/hosts
+    /// lists them; the folder is that host's. A start that goes through is
+    /// remembered, so the next one offers the same host and folder first.
+    func startAgent(app: String, cwd: String, prompt: String, title: String?, docket: String? = nil, host: String = "local") async -> String? {
+        let host = Where.hostOk(host) ? host : "local"
+        var body: [String: Any] = ["app": app, "cwd": cwd, "prompt": prompt, "host": host]
         if let title, !title.isEmpty { body["title"] = title }
         if let docket { body["docket"] = docket }
-        guard let r = await act("/api/agents/start", body), let id = r["docket"].str else { return nil }
+        // Another machine may be slow to answer: its folder is read there first.
+        guard let r = await act("/api/agents/start", body, slow: host != "local"), let id = r["docket"].str else { return nil }
+        Where.remember(host: host, folder: cwd)
         let pane = r["pane"].text ?? id
         let others = r["others"].int ?? 0
+        let on = host == "local" ? "" : " on \(Where.split(host).1)"
         if docket == nil {
-            toast("\(id): \(appName(app)) started in \(state?.spawnRuntime ?? "Herdr")'s wheelhouse session")
+            toast(host == "local" ? "\(id): \(appName(app)) started in \(state?.spawnRuntime ?? "Herdr")'s wheelhouse session" : "\(id): \(appName(app)) started\(on)")
         } else if others > 0 {
-            toast("\(appName(app)) joined \(id) beside \(plural(others, "other agent")), in wheelhouse/\(pane)")
+            toast("\(appName(app)) joined \(id) beside \(plural(others, "other agent")), in wheelhouse/\(pane)\(on)")
         } else {
-            toast("\(appName(app)) is on \(id), in wheelhouse/\(pane)")
+            toast("\(appName(app)) is on \(id), in wheelhouse/\(pane)\(on)")
         }
         return id
     }

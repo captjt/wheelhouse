@@ -205,10 +205,7 @@ fn task_of(prompt: &str) -> String {
 fn strip_image_paths(task: &str) -> String {
     for head in ["\n\nAn image comes with this (", "\n\nImages come with this ("] {
         if let Some(at) = task.find(head) {
-            return format!(
-                "{}\n\n(Images came with this, on the user's Mac, not on this machine: ask the user if you need to know what they show.)",
-                task[..at].trim_end()
-            );
+            return format!("{}\n\n(Images came with this, on the user's Mac, not on this machine: ask the user if you need to know what they show.)", task[..at].trim_end());
         }
     }
     task.to_string()
