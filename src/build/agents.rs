@@ -88,7 +88,7 @@ pub fn argv(cfg: &Config, s: &Spec) -> Launch {
         if !cfg.mcp {
             deny.push("mcp(*)");
         }
-        argv.extend(["--settings".to_string(), serde_json::json!({ "permissions": { "deny": deny } }).to_string()]);
+        argv.extend(["--settings".to_string(), agentcli::agy_settings(s.worktree, serde_json::json!({ "deny": deny }))]);
         Launch { argv, session: s.resume.map(str::to_string) }
     } else {
         if let Some(t) = s.resume {
@@ -149,6 +149,9 @@ mod tests {
         let a = agy.argv.join(" ");
         assert!(a.contains("agy --conversation conv-42 --mode auto --effort high --add-dir /src/api/.git"), "{a}");
         assert!(a.contains("command(git push)") && a.contains("command(gh)") && !a.contains("command(gh *)") && a.contains("mcp(*)"), "{a}");
+        let i = agy.argv.iter().position(|x| x == "--settings").unwrap();
+        let s: serde_json::Value = serde_json::from_str(&agy.argv[i + 1]).unwrap();
+        assert_eq!(s["trustedWorkspaces"], serde_json::json!(["/w/D-1"]), "{s}");
     }
 
     #[test]

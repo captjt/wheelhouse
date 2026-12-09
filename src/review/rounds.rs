@@ -20,6 +20,11 @@ use crate::record::fold::AgentRef;
 pub const STALE_WORKING: i64 = 300;
 /// An agent idle this long with its work unfinished has stalled.
 pub const STALLED: i64 = 600;
+/// How long a reviewer sent new commits mid-turn may sit between turns
+/// without taking them up before they're sent again as its next task.
+/// Claude Code and Antigravity start a queued message as soon as the turn
+/// ends; Codex can drop one typed in as its turn ends.
+const STEER_LOST: i64 = 60;
 /// A reviewer whose pane couldn't be opened again for its new commits waits
 /// this long before the next try.
 const REOPEN_BACKOFF: i64 = 120;
@@ -693,6 +698,7 @@ pub async fn start(shared: &Shared, key: &str) -> Result<()> {
     for r in rs.iter_mut() {
         r.head = Some(head.clone());
         r.awaits = None;
+        r.steered_from = None;
         e.reviewers.insert(r.name.clone(), r.clone());
     }
     rules::mark_started(&mut e, &head, &now());
@@ -1181,7 +1187,9 @@ pub async fn follow_head(shared: &Shared, key: &str) -> Result<&'static str> {
     };
     let rs = e.round_reviewer_list();
     let ctxs: Vec<PathBuf> = rs.iter().filter_map(|r| r.worktree.as_deref()).map(|w| Path::new(w).join(format!(".tmp/context/round-{}", e.round))).collect();
-    let mut froms: Vec<String> = rs.iter().filter_map(|r| r.head.clone()).filter(|h| *h != head).collect();
+    // From the head each one last took up: one steered and not yet seen to
+    // take that up is sent everything since the head it was on.
+    let mut froms: Vec<String> = rs.iter().filter_map(|r| r.steered_from.clone().or_else(|| r.head.clone())).filter(|h| *h != head).collect();
     froms.sort();
     froms.dedup();
     let mut push = json!({});
@@ -1250,7 +1258,13 @@ pub fn caught_up(e: &Pr) -> bool {
 pub async fn send_deltas(shared: &Shared, key: &str) -> Result<()> {
     let cfg = super::config(shared)?;
     let mut e = super::get(&shared.lock(), key)?.ok_or_else(|| anyhow!("{key} isn't tracked"))?;
-    if e.state != "reviewing" || e.phase() != "reviewer" || caught_up(&e) {
+    if e.state != "reviewing" || e.phase() != "reviewer" {
+        return Ok(());
+    }
+    // Caught up (or the checker follows the push): only a steer that went
+    // missing is sent again.
+    let caught = caught_up(&e);
+    if caught && !e.round_reviewer_list().iter().any(|r| r.steered_from.is_some()) {
         return Ok(());
     }
     let head = e.round_head.clone().unwrap_or_default();
@@ -1267,9 +1281,52 @@ pub async fn send_deltas(shared: &Shared, key: &str) -> Result<()> {
     let mut sent = Vec::new();
     let mut failed: Option<anyhow::Error> = None;
     for mut r in rs.clone() {
-        let Some(from) = r.head.clone().filter(|h| *h != head) else { continue };
         let block = pane_block(shared, &e, r.block.as_deref(), r.pane.as_deref());
-        let state = block.as_deref().and_then(|b| panes::state(shared, b)).map(|s| s.0);
+        let pane = block.as_deref().and_then(|b| panes::state(shared, b));
+        let state = pane.as_ref().map(|s| s.0.clone());
+        let from = match due(&r, &head, caught) {
+            Due::Nothing => continue,
+            Due::New(from) => from,
+            // Steered to this head: sent again, once, if it ended its turn
+            // without taking it up.
+            Due::Steered(from) => {
+                let wt = PathBuf::from(r.worktree.as_deref().unwrap_or_default());
+                let idle = pane.as_ref().and_then(|(_, at)| secs_since_rex(at.as_deref()));
+                if r.reopen_failed_at.is_some_and(|t| epoch() - t < REOPEN_BACKOFF) {
+                    continue;
+                }
+                match steer_check(&status(&wt), &r, state.as_deref(), idle) {
+                    SteerCheck::Wait => continue,
+                    SteerCheck::Taken => {
+                        r.steered_from = None;
+                        e.reviewers.insert(r.name.clone(), r);
+                        super::save(&mut shared.lock(), &mut e)?;
+                        continue;
+                    }
+                    SteerCheck::Lost => {
+                        say!("review: {key}: {} ended its turn without taking up {h7}; sending it again", r.name);
+                        let Some(b) = block.clone() else { continue };
+                        let one = Delta { cfg: &cfg, e: &e, docket: &docket, login: &login, mode, rs: &rs, from: &from, head: &head, prompt: &prompt };
+                        match send_one(shared, &one, &mut r, Send::Deliver(b), &mut anchor).await {
+                            Ok(_) => {
+                                r.steered_from = None;
+                                r.awaits = Some(h7.clone());
+                                r.reopen_failed_at = None;
+                                sent.push(format!("{} (again, as its next task)", r.name));
+                            }
+                            // Tried again once the backoff is over.
+                            Err(err) => {
+                                r.reopen_failed_at = Some(epoch());
+                                failed.get_or_insert(err.context(format!("sending {} the new commits again", r.name)));
+                            }
+                        }
+                        e.reviewers.insert(r.name.clone(), r);
+                        super::save(&mut shared.lock(), &mut e)?;
+                        continue;
+                    }
+                }
+            }
+        };
         // Who can take it now; the rest are skipped before anything is
         // written or rendered, every step they stay busy.
         let to = match (block, state.as_deref()) {
@@ -1279,10 +1336,14 @@ pub async fn send_deltas(shared: &Shared, key: &str) -> Result<()> {
             _ => continue,
         };
         let opening = matches!(to, Send::Open);
+        let steered = matches!(to, Send::Steer(_));
         let one = Delta { cfg: &cfg, e: &e, docket: &docket, login: &login, mode, rs: &rs, from: &from, head: &head, prompt: &prompt };
         match send_one(shared, &one, &mut r, to, &mut anchor).await {
             Ok(None) => continue,
             Ok(Some(how)) => {
+                // The earliest head it was steered from stays, until it's
+                // seen to take what's new up.
+                r.steered_from = steered.then(|| from.clone());
                 r.head = Some(head.clone());
                 r.awaits = Some(h7.clone());
                 r.reopen_failed_at = None;
@@ -1305,6 +1366,51 @@ pub async fn send_deltas(shared: &Shared, key: &str) -> Result<()> {
         super::event(&mut core, &e, "sent", json!({ "round": round, "head": head, "to": sent }), &Who::Hub)?;
     }
     failed.map_or(Ok(()), Err)
+}
+
+/// What a reviewer is due when the head has moved.
+#[derive(Debug, PartialEq)]
+enum Due {
+    Nothing,
+    /// What's new since this head.
+    New(String),
+    /// It was steered to the head from this one: to check it took it up.
+    Steered(String),
+}
+
+/// Behind the round's head: what's new, from the head it last took up (one
+/// it was steered to and hasn't taken up doesn't count), unless the round
+/// is `caught` up (the checker follows the push). At the head by a steer:
+/// to check. Otherwise nothing.
+fn due(r: &Reviewer, head: &str, caught: bool) -> Due {
+    match (r.head.as_deref(), &r.steered_from) {
+        (Some(h), _) if h == head => r.steered_from.clone().map_or(Due::Nothing, Due::Steered),
+        (Some(_), _) if caught => Due::Nothing,
+        (Some(h), from) => Due::New(from.clone().unwrap_or_else(|| h.to_string())),
+        (None, _) => Due::Nothing,
+    }
+}
+
+/// A steered reviewer, read now: still at it, seen to take the new commits
+/// up, or done with its turn without them.
+#[derive(Debug, PartialEq)]
+enum SteerCheck {
+    Wait,
+    Taken,
+    Lost,
+}
+
+/// Its status says it's on (or done with) the new commits: taken. Between
+/// turns for `STEER_LOST` with a status that doesn't: lost. Anything else
+/// (working, asking you something, just ended its turn): wait.
+fn steer_check(st: &str, r: &Reviewer, pane: Option<&str>, idle_secs: Option<i64>) -> SteerCheck {
+    if ready_for(st, r) || st.starts_with("BLOCKED") {
+        return SteerCheck::Taken;
+    }
+    match (pane, idle_secs) {
+        (Some("idle" | "done"), Some(s)) if s >= STEER_LOST => SteerCheck::Lost,
+        _ => SteerCheck::Wait,
+    }
 }
 
 /// How a reviewer gets what's new: typed in at its next step, as its next
@@ -2217,6 +2323,41 @@ esac
         assert!(ready_for("READY_TO_POST fa3f931", &r));
         assert!(ready_for("READY_TO_POST fa3f9311c0ffee", &r), "the full head");
         assert!(!ready_for("READY_TO_POST fa3", &r), "too short to tell");
+    }
+
+    #[test]
+    fn a_steer_dropped_at_the_turns_end_is_sent_again() {
+        let r = Reviewer { name: "codex-2".into(), awaits: Some("75845a9".into()), steered_from: Some("e75a4f5".into()), ..Default::default() };
+        // explorer#113 round 3: it wrote a bare READY_TO_POST as the steer
+        // went in, and ended its turn without it.
+        assert_eq!(steer_check("READY_TO_POST", &r, Some("done"), Some(STEER_LOST)), SteerCheck::Lost);
+        assert_eq!(steer_check("READY_TO_POST e75a4f5", &r, Some("idle"), Some(600)), SteerCheck::Lost, "the old head");
+        // Just ended its turn: a queued message may be about to start one.
+        assert_eq!(steer_check("READY_TO_POST", &r, Some("done"), Some(STEER_LOST - 1)), SteerCheck::Wait);
+        assert_eq!(steer_check("READY_TO_POST", &r, Some("idle"), None), SteerCheck::Wait, "no time read");
+        // At work, asking you something, or its pane gone: not for this.
+        assert_eq!(steer_check("WORKING", &r, Some("working"), Some(900)), SteerCheck::Wait);
+        assert_eq!(steer_check("READY_TO_POST", &r, Some("blocked"), Some(900)), SteerCheck::Wait);
+        assert_eq!(steer_check("READY_TO_POST", &r, None, Some(900)), SteerCheck::Wait);
+        // Done for the new head, or stopped to say why: it took it.
+        assert_eq!(steer_check("READY_TO_POST 75845a9", &r, Some("done"), Some(900)), SteerCheck::Taken);
+        assert_eq!(steer_check("BLOCKED: no network", &r, Some("idle"), Some(900)), SteerCheck::Taken);
+    }
+
+    #[test]
+    fn what_a_reviewer_is_due_when_the_head_moves() {
+        let r = |head: &str, steered: Option<&str>| Reviewer { name: "agy".into(), head: Some(head.into()), steered_from: steered.map(str::to_string), ..Default::default() };
+        assert_eq!(due(&r("h2", None), "h2", false), Due::Nothing, "at the head");
+        assert_eq!(due(&r("h1", None), "h2", false), Due::New("h1".into()));
+        assert_eq!(due(&r("h2", Some("h1")), "h2", false), Due::Steered("h1".into()));
+        assert_eq!(due(&r("h2", Some("h1")), "h2", true), Due::Steered("h1".into()), "a dropped steer is sent again even when the checker follows a later push");
+        // Steered h0→h1, not taken up, then h2: everything since h0.
+        assert_eq!(due(&r("h1", Some("h0")), "h2", false), Due::New("h0".into()));
+        // The checker follows the push: the reviewers aren't sent it.
+        assert_eq!(due(&r("h1", None), "h2", true), Due::Nothing);
+        assert_eq!(due(&r("h1", Some("h0")), "h2", true), Due::Nothing);
+        // A round from before reviewers knew their heads.
+        assert_eq!(due(&Reviewer::default(), "h2", false), Due::Nothing);
     }
 
     #[test]

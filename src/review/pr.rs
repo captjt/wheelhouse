@@ -177,8 +177,15 @@ pub struct Reviewer {
     /// wrote before the message arrived doesn't count.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub awaits: Option<String>,
-    /// When opening its pane again, to hand it new commits, last failed
-    /// (epoch seconds): the next try waits a while.
+    /// Sent new commits mid-turn (a steer), from the head it was on then,
+    /// until it's seen to take them up: an agent can end its turn without
+    /// reading what was typed in (Codex did, on explorer#113), and then
+    /// it's sent them again as its next task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steered_from: Option<String>,
+    /// When opening its pane again, or sending it again a steer it dropped,
+    /// to hand it new commits, last failed (epoch seconds): the next try
+    /// waits a while.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reopen_failed_at: Option<i64>,
     #[serde(flatten)]
