@@ -255,7 +255,7 @@ pub fn append(core: &mut Core, docket: &str, kind: &str, who: &Who, body: Option
         t.wake.notify_one();
     }
     let _ = core.events.send(json!({ "type": "team" }));
-    Ok(Stored { docket: docket.to_string(), seq: 0, id, chain: String::new(), envelope })
+    Ok(Stored { docket: docket.to_string(), node: String::new(), seq: 0, id, chain: String::new(), envelope })
 }
 
 /// Whether this hub may write `kind` on a shared docket now (an owner's
@@ -647,7 +647,7 @@ pub fn admit(core: &mut Core, s: &Stored) -> Result<()> {
     let d = s.docket.clone();
     core.store.insert_ordered(s, &e.kind, &e.at, &keyid, |st, was| {
         let mut x = was.unwrap_or_else(|| crate::record::DocketState::new(&d));
-        x.apply(st.seq, &st.chain, &e);
+        x.apply(&st.node, st.seq, &st.chain, &e);
         Some(x)
     })?;
     let t = core.team.as_mut().expect("checked");
@@ -720,6 +720,7 @@ fn admit_batch(core: &mut Core, page: &[Stored], opened: Vec<Result<(Entry, Stri
     let mut opened = opened.into_iter();
     let mut i = 0;
     let batch = core.store.insert_ordered_batch(
+        None,
         page,
         |s| {
             let k = i;
@@ -745,7 +746,7 @@ fn admit_batch(core: &mut Core, page: &[Stored], opened: Vec<Result<(Entry, Stri
             }
             let Some(p) = &a.people else { return false };
             people.borrow_mut().insert(s.docket.clone(), p.clone());
-            st.get_or_insert_with(|| crate::record::DocketState::new(&s.docket)).apply(s.seq, &s.chain, &a.e);
+            st.get_or_insert_with(|| crate::record::DocketState::new(&s.docket)).apply(&s.node, s.seq, &s.chain, &a.e);
             true
         },
     )?;
@@ -1357,7 +1358,14 @@ mod tests {
             let env = Envelope::sign(&e.to_bytes(), key).to_string_compact();
             let id = chain::entry_id(env.as_bytes());
             let prev = out.last().map(|s| chain::parse_chain(&s.chain).unwrap()).unwrap_or(chain::GENESIS);
-            out.push(Stored { docket: "ACME-1".into(), seq: out.len() as i64 + 1, id: chain::id_string(&id), chain: hex::encode(&chain::next(&prev, &id)), envelope: env });
+            out.push(Stored {
+                docket: "ACME-1".into(),
+                node: String::new(),
+                seq: out.len() as i64 + 1,
+                id: chain::id_string(&id),
+                chain: hex::encode(&chain::next(&prev, &id)),
+                envelope: env,
+            });
         };
         let d = |kind: &str, who: &str, data: Value| entry("ACME-1", kind, who, data);
         push(d("share", "jordan", json!({ "title": "Retry webhooks", "owners": ["jordan"], "protocol": "none", "status": "todo" })), jordan);

@@ -17,6 +17,9 @@
 //! The two never overlap, so a shared docket can't be taken for one of
 //! this hub's own, nor the other way round.
 
+pub mod store;
+pub mod tables;
+
 use anyhow::{Result, bail, ensure};
 use std::collections::BTreeSet;
 

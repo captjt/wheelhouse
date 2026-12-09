@@ -727,8 +727,9 @@ pub fn live_everywhere(conn: &Connection) -> Result<Vec<Mem>> {
 pub fn rebuild(store: &mut crate::store::Store) -> Result<usize> {
     let rows: Vec<Stored> = {
         let conn = store.conn();
-        let mut st = conn.prepare("SELECT docket, seq, id, chain, envelope FROM entries WHERE kind = 'memory' ORDER BY docket, seq")?;
-        st.query_map([], |r| Ok(Stored { docket: r.get(0)?, seq: r.get(1)?, id: r.get(2)?, chain: r.get(3)?, envelope: r.get(4)? }))?.collect::<rusqlite::Result<_>>()?
+        let mut st = conn.prepare("SELECT docket, node, seq, id, chain, envelope FROM entries WHERE kind = 'memory' ORDER BY docket, node, seq")?;
+        st.query_map([], |r| Ok(Stored { docket: r.get(0)?, node: r.get(1)?, seq: r.get(2)?, id: r.get(3)?, chain: r.get(4)?, envelope: r.get(5)? }))?
+            .collect::<rusqlite::Result<_>>()?
     };
     let tx = store.conn_mut().transaction()?;
     // Made anew: its columns may have changed with VERSION.

@@ -222,7 +222,7 @@ pub fn intent_pins(core: &Core, id: &str, seq: i64) -> Vec<String> {
 fn agents_on(core: &Core, st: &crate::record::fold::DocketState, me: Option<&str>, elsewhere: bool) -> String {
     let handle = core.team.as_ref().map(|t| t.config.handle.clone());
     let mut others: Vec<String> = st
-        .own_agents_on(handle.as_deref())
+        .own_agents_on(handle.as_deref(), core.store.own())
         .filter(|a| Some(a.agent.block.as_str()) != me && crate::agents::docket_of(core, &a.agent.block).as_deref() == Some(st.id.as_str()))
         .map(|a| {
             let addr = core.mirror.panes.get(&a.agent.block).map(|p| crate::messages::addr_of(core, p)).unwrap_or_else(|| a.agent.block.clone());

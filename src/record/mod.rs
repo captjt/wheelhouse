@@ -20,6 +20,11 @@ pub use keys::Keyring;
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Stored {
     pub docket: String,
+    /// The strand it's on: the node whose hub ordered it (`Store::own` for
+    /// this hub's own). Never sent as it is: a peer names it on the fleet's
+    /// wire, a workspace never.
+    #[serde(skip)]
+    pub node: String,
     pub seq: i64,
     /// `sha256:<hex>` of `envelope`.
     pub id: String,

@@ -439,9 +439,9 @@ mod tests {
         p.apply(&e("people", "person", "sam", json!({ "handle": "sam", "role": "member" })));
         assert!(p.owners.contains("sam") && !p.members.contains("sam"));
         let mut st = crate::record::DocketState::new("ACME-1");
-        st.apply(1, "c1", &e("share", "person", "jordan", json!({ "owners": ["jordan"], "title": "T" })));
-        st.apply(2, "c2", &e("people", "person", "jordan", json!({ "handle": "sam", "role": "owner" })));
-        st.apply(3, "c3", &e("people", "person", "sam", json!({ "handle": "sam", "role": "member" })));
+        st.apply("mbp", 1, "c1", &e("share", "person", "jordan", json!({ "owners": ["jordan"], "title": "T" })));
+        st.apply("mbp", 2, "c2", &e("people", "person", "jordan", json!({ "handle": "sam", "role": "owner" })));
+        st.apply("mbp", 3, "c3", &e("people", "person", "sam", json!({ "handle": "sam", "role": "member" })));
         assert_eq!(st.owners, ["jordan", "sam"]);
         assert!(st.members.is_empty());
     }
@@ -455,14 +455,14 @@ mod tests {
             x
         };
         let mut st = crate::record::DocketState::new("ACME-1");
-        st.apply(1, "c1", &claim("hub@jordan"));
-        st.apply(2, "c2", &claim("hub@sam"));
+        st.apply("mbp", 1, "c1", &claim("hub@jordan"));
+        st.apply("mbp", 2, "c2", &claim("hub@sam"));
         assert_eq!(st.agents_on().count(), 2);
-        st.apply(3, "c3", &e("release", "hub", "hub@sam", json!({ "block": "herdr:t1", "reason": "pane closed" })));
+        st.apply("mbp", 3, "c3", &e("release", "hub", "hub@sam", json!({ "block": "herdr:t1", "reason": "pane closed" })));
         let on: Vec<Option<&str>> = st.agents_on().map(|a| a.member.as_deref()).collect();
         assert_eq!(on, [Some("jordan")], "Sam's hub released only Sam's agent");
-        assert_eq!(st.own_agents_on(Some("jordan")).count(), 1);
-        assert_eq!(st.own_agents_on(Some("sam")).count(), 0);
+        assert_eq!(st.own_agents_on(Some("jordan"), "mbp").count(), 1);
+        assert_eq!(st.own_agents_on(Some("sam"), "mbp").count(), 0);
         assert!(st.released.is_none());
     }
 

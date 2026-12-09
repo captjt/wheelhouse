@@ -427,7 +427,14 @@ pub mod tests {
             let env = Envelope::sign(&e.to_bytes(), key).to_string_compact();
             let id = chain::entry_id(env.as_bytes());
             let prev = self.entries.last().map(|s| chain::parse_chain(&s.chain).unwrap()).unwrap_or(chain::GENESIS);
-            Stored { docket: e.docket.clone(), seq: self.entries.len() as i64 + 1, id: chain::id_string(&id), chain: hex::encode(&chain::next(&prev, &id)), envelope: env }
+            Stored {
+                docket: e.docket.clone(),
+                node: String::new(),
+                seq: self.entries.len() as i64 + 1,
+                id: chain::id_string(&id),
+                chain: hex::encode(&chain::next(&prev, &id)),
+                envelope: env,
+            }
         }
 
         pub fn log(&self) -> String {

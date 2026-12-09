@@ -74,7 +74,7 @@ mod tests {
             let env = Envelope::sign(&e.to_bytes(), key).to_string_compact();
             let id = chain::entry_id(env.as_bytes());
             prev = chain::next(&prev, &id);
-            out.push(Stored { docket: "D-1".into(), seq: i as i64 + 1, id: chain::id_string(&id), chain: hex::encode(&prev), envelope: env });
+            out.push(Stored { docket: "D-1".into(), node: "mbp".into(), seq: i as i64 + 1, id: chain::id_string(&id), chain: hex::encode(&prev), envelope: env });
         }
         out
     }
@@ -161,7 +161,7 @@ mod tests {
         let key = Key::generate("owner");
         let d = docket(&key);
         let entries: Vec<Entry> = d.iter().map(|s| s.entry().unwrap()).collect();
-        let st = fold::fold("D-1", d.iter().zip(&entries).map(|(s, e)| (s.seq, s.chain.as_str(), e)));
+        let st = fold::fold("D-1", d.iter().zip(&entries).map(|(s, e)| (s.node.as_str(), s.seq, s.chain.as_str(), e)));
         assert_eq!(st.title, "Retry failed webhooks");
         assert_eq!(st.status, "done");
         assert_eq!(st.notes, 1);

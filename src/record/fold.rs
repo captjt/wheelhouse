@@ -207,6 +207,11 @@ pub struct DocketAgent {
     /// `wh leave` gave it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub via: Option<String>,
+    /// The node whose panes it's in: the strand that claimed it (a node
+    /// id, or `local` on a hub that has none). Only that node's hub ever
+    /// touches its pane (docs/fleet.md, pane ownership).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
     /// Whose it is, on a shared docket: the workspace member whose hub
     /// claimed it (docs/teams.md). None on your own dockets, where every
     /// agent is yours. Panes are told apart by member and block together:
@@ -265,10 +270,13 @@ impl DocketState {
         DocketState { id: id.to_string(), status: "todo".into(), protocol: "none".into(), fold: VERSION, ..Default::default() }
     }
 
-    /// Apply the next entry.
-    pub fn apply(&mut self, seq: i64, chain: &str, e: &Entry) {
+    /// Apply the next entry of `node`'s strand (`Store::own` for this
+    /// hub's own entries): the node whose hub ordered it, so whose panes
+    /// its agents are in.
+    pub fn apply(&mut self, node: &str, seq: i64, chain: &str, e: &Entry) {
         let d = &e.data;
         let member = member_of(e);
+        let node = Some(node.to_string());
         match e.kind.as_str() {
             "open" => {
                 self.title = e.body.clone().unwrap_or_default();
@@ -278,7 +286,7 @@ impl DocketState {
                 self.status = if matches!(self.protocol.as_str(), "agent" | "review") { "in_progress".into() } else { "todo".into() };
                 self.created_at = e.at.clone();
                 if let Ok(a) = serde_json::from_value::<AgentRef>(d["agent"].clone()) {
-                    self.join(a, member.clone(), s(&d["session"]), None, None, s(&d["source"]), &e.at);
+                    self.join(a, node.clone(), member.clone(), s(&d["session"]), None, None, s(&d["source"]), &e.at);
                 }
                 if let Some(sess) = s(&d["session"]) {
                     self.session = Some(sess);
@@ -345,12 +353,12 @@ impl DocketState {
                 self.session = s(&d["session"]);
                 self.released = None;
                 match serde_json::from_value::<AgentRef>(d["agent"].clone()) {
-                    Ok(a) => self.join(a, member.clone(), s(&d["session"]), s(&d["role"]), d["round"].as_i64(), s(&d["source"]), &e.at),
+                    Ok(a) => self.join(a, node.clone(), member.clone(), s(&d["session"]), s(&d["role"]), d["round"].as_i64(), s(&d["source"]), &e.at),
                     // A claim that names no pane is the docket's agent's.
                     Err(_) => {
                         let sess = s(&d["session"]);
                         if let Some(b) = self.agent.as_ref().map(|a| a.block.clone())
-                            && let Some(x) = self.agents.iter_mut().rev().find(|x| x.agent.block == b && x.member == member)
+                            && let Some(x) = self.agents.iter_mut().rev().find(|x| x.agent.block == b && x.member == member && x.node == node)
                         {
                             x.session = sess;
                             x.active_at = e.at.clone();
@@ -365,7 +373,7 @@ impl DocketState {
                 // A release names its pane; an old one that doesn't is everyone's.
                 let block = s(&d["block"]);
                 // Another member's hub releases only its own agents.
-                for x in self.agents.iter_mut().filter(|x| x.on() && x.member == member && block.as_ref().is_none_or(|b| *b == x.agent.block)) {
+                for x in self.agents.iter_mut().filter(|x| x.on() && x.member == member && x.node == node && block.as_ref().is_none_or(|b| *b == x.agent.block)) {
                     x.left_at = Some(e.at.clone());
                     x.left = Some(reason.clone());
                 }
@@ -448,7 +456,7 @@ impl DocketState {
         // What an agent did moves it to the front.
         if !matches!(e.kind.as_str(), "claim" | "release" | "open")
             && let Some(b) = block_of(e)
-            && let Some(x) = self.agents.iter_mut().rev().find(|x| x.agent.block == b && x.member == member && x.on())
+            && let Some(x) = self.agents.iter_mut().rev().find(|x| x.agent.block == b && x.member == member && x.node == node && x.on())
         {
             x.active_at = e.at.clone();
             self.pick_agent();
@@ -462,13 +470,22 @@ impl DocketState {
     /// session, a resume). A claim that doesn't say its role keeps the one
     /// it had.
     #[allow(clippy::too_many_arguments)]
-    fn join(&mut self, a: AgentRef, member: Option<String>, session: Option<String>, role: Option<String>, round: Option<i64>, via: Option<String>, at: &str) {
-        // TODO(fleet phase 3): key agents by node too (node, block, member),
-        // so two Macs' panes with the same block id never merge once a hub
-        // holds another node's entries. Until then every entry here is this
-        // hub's, and `@local` and `@mbp` are one node: keying by node now
-        // would split an agent at the switch (docs/fleet.md).
-        match self.agents.iter_mut().rev().find(|x| x.agent.block == a.block && x.member == member) {
+    fn join(
+        &mut self,
+        a: AgentRef,
+        node: Option<String>,
+        member: Option<String>,
+        session: Option<String>,
+        role: Option<String>,
+        round: Option<i64>,
+        via: Option<String>,
+        at: &str,
+    ) {
+        // Keyed by node, block and member: two Macs' panes with the same
+        // block id never merge. The node is the strand's, not the actor's
+        // suffix, so an agent claimed as `@local` before its hub took a node
+        // id is the same agent after (docs/fleet.md).
+        match self.agents.iter_mut().rev().find(|x| x.agent.block == a.block && x.member == member && x.node == node) {
             Some(x) => {
                 x.agent = a;
                 x.session = session;
@@ -486,7 +503,7 @@ impl DocketState {
                     }
                 }
             }
-            None => self.agents.push(DocketAgent { agent: a, session, role, round, via, member, joined_at: at.into(), active_at: at.into(), left_at: None, left: None }),
+            None => self.agents.push(DocketAgent { agent: a, session, role, round, via, node, member, joined_at: at.into(), active_at: at.into(), left_at: None, left: None }),
         }
         self.pick_agent();
     }
@@ -519,8 +536,12 @@ impl DocketState {
     /// docket, those its own hub claimed (`me` is this hub's member handle),
     /// not a teammate's. Only these are this hub's to track, release,
     /// message or approve.
-    pub fn own_agents_on<'a>(&'a self, me: Option<&'a str>) -> impl Iterator<Item = &'a DocketAgent> {
-        self.agents_on().filter(move |x| x.member.is_none() || x.member.as_deref() == me)
+    ///
+    /// And only its own node's: on a docket another Mac's hub wrote (held
+    /// here as a copy), none is this hub's. `node` is this hub's strand
+    /// (`Store::own`).
+    pub fn own_agents_on<'a>(&'a self, me: Option<&'a str>, node: &'a str) -> impl Iterator<Item = &'a DocketAgent> {
+        self.agents_on().filter(move |x| (x.member.is_none() || x.member.as_deref() == me) && x.node.as_deref().is_none_or(|n| n == node))
     }
 
     pub fn short_head(&self) -> &str {
@@ -534,13 +555,15 @@ impl DocketState {
 
 /// The fold's version. When it changes (a field the state didn't have), the
 /// hub folds every docket again once, at start, so the saved copies match.
-pub const VERSION: u32 = 3;
+///
+/// 4: agents keyed by node (fleet phase 3).
+pub const VERSION: u32 = 4;
 
-/// Fold a whole docket from its entries.
-pub fn fold<'a>(id: &str, entries: impl IntoIterator<Item = (i64, &'a str, &'a Entry)>) -> DocketState {
+/// Fold a whole docket from its entries: (node, seq, chain, entry).
+pub fn fold<'a>(id: &str, entries: impl IntoIterator<Item = (&'a str, i64, &'a str, &'a Entry)>) -> DocketState {
     let mut st = DocketState::new(id);
-    for (seq, chain, e) in entries {
-        st.apply(seq, chain, e);
+    for (node, seq, chain, e) in entries {
+        st.apply(node, seq, chain, e);
     }
     st
 }
@@ -575,13 +598,40 @@ mod tests {
         assert_eq!(on("d-1", "person", "sam").as_deref(), Some("sam"));
     }
 
+    /// Agents are keyed by node, block and member: two Macs' panes with
+    /// the same block id are two agents, and one node's release or turn
+    /// never touches the other's. Whose a pane is comes from the strand,
+    /// not the actor's suffix: `@local` then `@mbp` on one strand is one.
+    #[test]
+    fn two_nodes_panes_of_one_block_stay_apart() {
+        let claim = |hub: &str| Entry::new("D-1", "claim", "2026-12-09T00:00:01Z", Actor::new("hub", hub)).data(json!({ "agent": agent("block:1"), "source": "join" }));
+        let mut st = DocketState::new("D-1");
+        st.apply(
+            "mbp",
+            1,
+            "c1",
+            &Entry::new("D-1", "open", "2026-12-09T00:00:00Z", Actor::new("hub", "hub@local")).data(json!({ "protocol": "agent", "agent": agent("block:1") })),
+        );
+        st.apply("mbp", 2, "c2", &claim("hub@mbp"));
+        assert_eq!(st.agents.len(), 1, "@local then @mbp on mbp's strand: one agent");
+        st.apply("studio", 1, "s1", &claim("hub@studio"));
+        assert_eq!(st.agents_on().count(), 2);
+        let mut rel = Entry::new("D-1", "release", "2026-12-09T00:00:02Z", Actor::new("hub", "hub@studio"));
+        rel.data = json!({ "block": "block:1", "reason": "pane closed" });
+        st.apply("studio", 2, "s2", &rel);
+        let on: Vec<Option<&str>> = st.agents_on().map(|a| a.node.as_deref()).collect();
+        assert_eq!(on, [Some("mbp")], "studio released only its own");
+        assert_eq!((st.own_agents_on(None, "mbp").count(), st.own_agents_on(None, "studio").count()), (1, 0));
+        assert!(st.released.is_none());
+    }
+
     fn agent(block: &str) -> Value {
         json!({ "app": "claude-code", "host": "local", "block": block, "rex_session": "wheelhouse", "pane": block })
     }
 
     fn run(entries: &[Entry]) -> DocketState {
         let chain = "00".repeat(32);
-        fold("D-1", entries.iter().enumerate().map(|(i, e)| (i as i64 + 1, chain.as_str(), e)))
+        fold("D-1", entries.iter().enumerate().map(|(i, e)| ("mbp", i as i64 + 1, chain.as_str(), e)))
     }
 
     fn on(st: &DocketState) -> Vec<&str> {

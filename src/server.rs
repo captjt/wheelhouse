@@ -1051,7 +1051,7 @@ async fn run_command_with(shared: &Shared, id: String, cmd: crate::compose::Comm
                 let st = core.store.state(&id).map_err(internal)?.ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("no docket {id}")))?;
                 let me = core.team.as_ref().map(|t| t.config.handle.clone());
                 let here: Vec<(String, Vec<String>, String)> = st
-                    .own_agents_on(me.as_deref())
+                    .own_agents_on(me.as_deref(), core.store.own())
                     .filter(|a| agents::docket_of(&core, &a.agent.block).as_deref() == Some(id.as_str()))
                     .filter_map(|a| {
                         let p = core.mirror.panes.get(&a.agent.block)?;

@@ -98,7 +98,7 @@ pub fn load(core: &mut Core) -> Result<()> {
         if !st.is_open() || matches!(st.protocol.as_str(), "review" | "build") || core.store.build_task(&st.id)?.is_some() {
             continue;
         }
-        for a in st.own_agents_on(me.as_deref()) {
+        for a in st.own_agents_on(me.as_deref(), core.store.own()) {
             if core.agents.by_block.get(&a.agent.block).is_some_and(|cur| cur.session.is_some() || a.session.is_none()) {
                 continue;
             }

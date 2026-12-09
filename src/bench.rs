@@ -48,10 +48,12 @@ fn copy_of(dir: &std::path::Path) -> Option<PathBuf> {
 pub(crate) fn all_entries(path: &std::path::Path) -> Vec<(Stored, String, String, String)> {
     let c = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     let mut st = c.prepare("SELECT docket, seq, id, chain, envelope, kind, at, keyid FROM entries ORDER BY docket, seq").unwrap();
-    st.query_map([], |r| Ok((Stored { docket: r.get(0)?, seq: r.get(1)?, id: r.get(2)?, chain: r.get(3)?, envelope: r.get(4)? }, r.get(5)?, r.get(6)?, r.get(7)?)))
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap()
+    st.query_map([], |r| {
+        Ok((Stored { docket: r.get(0)?, node: "mbp".into(), seq: r.get(1)?, id: r.get(2)?, chain: r.get(3)?, envelope: r.get(4)? }, r.get(5)?, r.get(6)?, r.get(7)?))
+    })
+    .unwrap()
+    .collect::<rusqlite::Result<_>>()
+    .unwrap()
 }
 
 fn states_of(path: &std::path::Path) -> std::collections::BTreeMap<String, String> {
@@ -72,7 +74,7 @@ fn median(mut v: Vec<Duration>) -> (f64, f64, f64) {
 fn fold_one(s: &Stored, was: Option<DocketState>) -> Option<DocketState> {
     let e = s.entry().expect("an entry that reads");
     let mut st = was.unwrap_or_else(|| DocketState::new(&s.docket));
-    st.apply(s.seq, &s.chain, &e);
+    st.apply(&s.node, s.seq, &s.chain, &e);
     Some(st)
 }
 
@@ -134,6 +136,7 @@ fn bench_replay_in_batches() {
         let b = Instant::now();
         let got = store
             .insert_ordered_batch(
+                None,
                 page,
                 |_| {
                     let (e, keyid) = opened.next().unwrap()?;
@@ -141,7 +144,7 @@ fn bench_replay_in_batches() {
                 },
                 |s, e, st| {
                     let _t = Lap(&folding, Instant::now());
-                    st.get_or_insert_with(|| DocketState::new(&s.docket)).apply(s.seq, &s.chain, e);
+                    st.get_or_insert_with(|| DocketState::new(&s.docket)).apply(&s.node, s.seq, &s.chain, e);
                     true
                 },
             )

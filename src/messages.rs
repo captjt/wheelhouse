@@ -178,7 +178,7 @@ fn own_agents(core: &Core, docket: &str, but: Option<&str>) -> Result<Vec<(Strin
     let st = core.store.state(docket)?.ok_or_else(|| anyhow!("no docket {docket}"))?;
     let me = core.team.as_ref().map(|t| t.config.handle.clone());
     Ok(st
-        .own_agents_on(me.as_deref())
+        .own_agents_on(me.as_deref(), core.store.own())
         .filter(|a| Some(a.agent.block.as_str()) != but && agents::docket_of(core, &a.agent.block).as_deref() == Some(docket))
         .filter_map(|a| core.mirror.panes.get(&a.agent.block).map(|p| (addr_of(core, p), p.block_id.clone())))
         .collect())

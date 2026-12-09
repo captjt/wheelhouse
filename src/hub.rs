@@ -225,6 +225,13 @@ impl Core {
             core.store.put_key(&id, &name, &at)?;
         }
         core.refold()?;
+        // A table nobody classed for the fleet is never served (only the
+        // record is), but it's a decision missed: say so.
+        match crate::fleet::tables::unclassed(core.store.conn()) {
+            Ok(t) if !t.is_empty() => say!("fleet: tables not classed in docs/fleet.md: {}", t.join(", ")),
+            Ok(_) => {}
+            Err(e) => say!("fleet: couldn't list the store's tables: {e:#}"),
+        }
         crate::memory::rebuild_if_stale(&mut core.store);
         crate::team::member::load(&mut core)?;
         // Its workspace's handles are known once it's loaded: a node id that's
@@ -241,7 +248,9 @@ impl Core {
             );
         }
         let fleet = core.fleet.clone();
-        core.store.record_fleet(&fleet)?;
+        if core.store.record_fleet(&fleet)? {
+            core.refold_all()?;
+        }
         Ok(core)
     }
 
@@ -260,16 +269,24 @@ impl Core {
     /// whose entries don't read keeps its saved state and is named in the
     /// log: it doesn't stop the hub (`wh verify` shows what's wrong).
     fn refold(&mut self) -> Result<()> {
-        use crate::record::fold::{VERSION, fold};
+        use crate::record::fold::VERSION;
         // Stale states, and dockets with entries but no state at all.
         let fresh: std::collections::HashSet<String> = self.store.states()?.into_iter().filter(|s| s.fold == VERSION).map(|s| s.id.clone()).collect();
         let stale: Vec<String> = self.store.docket_ids()?.into_iter().filter(|id| !fresh.contains(id)).collect();
+        self.refold_these(&stale)
+    }
+
+    /// Fold every docket again: its entries' strand changed name.
+    fn refold_all(&mut self) -> Result<()> {
+        let all = self.store.docket_ids()?;
+        self.refold_these(&all)
+    }
+
+    fn refold_these(&mut self, stale: &[String]) -> Result<()> {
+        use crate::record::fold::VERSION;
         let (mut done, mut bad) = (0, Vec::new());
-        for id in &stale {
-            let folded = self.store.entries(id).and_then(|entries| {
-                let parsed: Vec<Entry> = entries.iter().map(|s| s.entry()).collect::<Result<_>>()?;
-                Ok(fold(id, entries.iter().zip(&parsed).map(|(s, e)| (s.seq, s.chain.as_str(), e))))
-            });
+        for id in stale {
+            let folded = self.store.fold(id);
             match folded {
                 Ok(st) => {
                     self.store.put_state(&st)?;
@@ -351,7 +368,7 @@ impl Core {
         }
         let stored = self.store.append_folded(docket, &envelope, kind, &at, &keyid, |s, was| {
             let mut st = was.unwrap_or_else(|| DocketState::new(docket));
-            st.apply(s.seq, &s.chain, &e);
+            st.apply(&s.node, s.seq, &s.chain, &e);
             Some(st)
         })?;
         crate::memory::after_append(&mut self.store, &stored, &e);
@@ -501,7 +518,7 @@ impl Core {
         for id in self.store.docket_ids()? {
             let entries = self.store.entries(&id)?;
             let parsed: Vec<Entry> = entries.iter().map(|s| s.entry()).collect::<Result<_>>()?;
-            let st = crate::record::fold::fold(&id, entries.iter().zip(&parsed).map(|(s, e)| (s.seq, s.chain.as_str(), e)));
+            let st = crate::record::fold::fold(&id, entries.iter().zip(&parsed).map(|(s, e)| (s.node.as_str(), s.seq, s.chain.as_str(), e)));
             if Some(st) != self.store.state(&id)? {
                 differ.push(id);
             }
@@ -661,7 +678,7 @@ mod fleet_tests {
         assert!(dir.join("keys/agent-claude-code@local.seed").exists());
         // Its own agent, not a teammate's: the node isn't a member.
         let st = core.store.state(&a).unwrap().unwrap();
-        assert_eq!(st.own_agents_on(None).count(), 1, "{:?}", st.agents);
+        assert_eq!(st.own_agents_on(None, core.store.own()).count(), 1, "{:?}", st.agents);
         assert!(st.agents.iter().all(|x| x.member.is_none()));
         assert!(core.verify(&a).unwrap().ok);
         // Nothing but its own is written here: not the MacBook Pro's, not a
@@ -706,7 +723,7 @@ mod fleet_tests {
         assert_eq!(seeds, ["agent-claude-code@local.seed", "hub.seed", "owner.seed"].map(String::from).into());
         // One agent all along, this hub's own, before and after.
         let st = core.store.state(&a).unwrap().unwrap();
-        assert_eq!((st.agents.len(), st.own_agents_on(None).count()), (1, 1), "{:?}", st.agents);
+        assert_eq!((st.agents.len(), st.own_agents_on(None, core.store.own()).count()), (1, 1), "{:?}", st.agents);
         for d in [&a, &b] {
             let r = core.verify(d).unwrap();
             assert!(r.ok, "{d}: {:?}", r.problems);
@@ -754,12 +771,19 @@ mod fleet_tests {
         assert_eq!(actors(&core, &d), ["hub@local", "hub@local", "hub@local", "claude-code@local", "hub@mbp", "claude-code@mbp"]);
         // One agent, this hub's own, active since the switch.
         let st = core.store.state(&d).unwrap().unwrap();
-        assert_eq!((st.agents.len(), st.own_agents_on(None).count(), st.turns), (1, 1, 2), "{:?}", st.agents);
+        assert_eq!((st.agents.len(), st.own_agents_on(None, core.store.own()).count(), st.turns), (1, 1, 2), "{:?}", st.agents);
         assert_eq!(st.agents[0].agent.block, "b1");
         // The same folded again from the entries alone.
         let again = crate::record::fold::fold(
             &d,
-            core.store.entries(&d).unwrap().iter().map(|s| (s.seq, s.chain.clone(), s.entry().unwrap())).collect::<Vec<_>>().iter().map(|(n, c, e)| (*n, c.as_str(), e)),
+            core.store
+                .entries(&d)
+                .unwrap()
+                .iter()
+                .map(|s| (s.node.clone(), s.seq, s.chain.clone(), s.entry().unwrap()))
+                .collect::<Vec<_>>()
+                .iter()
+                .map(|(o, n, c, e)| (o.as_str(), *n, c.as_str(), e)),
         );
         assert_eq!(again.agents, st.agents);
         // Memories keep their tier and their writer, rebuilt from the record too.

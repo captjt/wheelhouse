@@ -1910,6 +1910,7 @@ fn verify_file(file: &std::path::Path) -> Result<()> {
         let v: Value = serde_json::from_str(l)?;
         entries.push(record::Stored {
             docket: docket.clone(),
+            node: String::new(),
             seq: v["seq"].as_i64().unwrap_or(0),
             id: v["id"].as_str().unwrap_or_default().into(),
             chain: v["chain"].as_str().unwrap_or_default().into(),
