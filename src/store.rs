@@ -2301,6 +2301,220 @@ mod tests {
         assert!(u.state("D-2").unwrap().is_none_or(|st| st.pen.is_none()));
     }
 
+    /// The pen keeps each docket one chain, written by one node at a
+    /// time, whatever order the two Macs hear each other in (fleet phase
+    /// 6): over 1,000 seeds, two stores write up to three dockets, passing
+    /// pens at random, each pulling the other's journal in pages of random
+    /// size at random moments. Along the way the node without the pen
+    /// tries to write, here and as a peer, and is refused every time, with
+    /// nothing kept. At the end both hold the same chains, fold the same
+    /// pens, and `verify::pen` finds nothing; then each kind of forgery
+    /// put into a chain is found.
+    #[test]
+    fn the_pen_keeps_one_chain_whatever_order_the_macs_hear_it_in() {
+        use crate::record::entry::Actor;
+        use crate::record::{Entry, Envelope, Key};
+        let nodes = ["mbp", "studio"];
+        let keys = [Key::generate("hub"), Key::generate("hub")];
+        let other = |n: usize| 1 - n;
+        let sign = |node: usize, e: &Entry| Envelope::sign(&e.to_bytes(), &keys[node]).to_string_compact();
+        let fold = |s: &Stored, was: Option<DocketState>| {
+            let mut st = was.unwrap_or_else(|| DocketState::new(&s.docket));
+            st.apply(&s.node, s.seq, &s.chain, &s.entry().unwrap());
+            Some(st)
+        };
+        let key_of = |k: &str, node: &str| nodes.iter().position(|n| *n == node).is_some_and(|i| keys[i].keyid() == k);
+        let (mut refused_here, mut refused_peer, mut found) = (0, 0, 0);
+        for seed in 1..=1000u64 {
+            let mut rnd = Rnd(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+            let mut stores = [Store::in_memory().unwrap(), Store::in_memory().unwrap()];
+            stores[0].record_fleet(&crate::fleet::Identity::new("mbp", "D").unwrap()).unwrap();
+            stores[1].record_fleet(&crate::fleet::Identity::new("studio", "S").unwrap()).unwrap();
+            // Each docket: its id, home, the true chain, who holds its pen, how long it gets.
+            let count = 1 + rnd.n(3);
+            let mut dockets: Vec<(String, usize, Vec<Stored>, usize, usize)> = (0..count)
+                .map(|i| {
+                    let home = rnd.n(2);
+                    (format!("{}-{}", if home == 0 { "D" } else { "S" }, i + 1), home, Vec::new(), home, 3 + rnd.n(25))
+                })
+                .collect();
+            // Each node's journal (what it wrote, in order), and how far the other has read it.
+            let mut journal: [Vec<Stored>; 2] = [Vec::new(), Vec::new()];
+            let mut cursor = [0usize; 2];
+            let held = |s: &Store, d: &str| s.entries(d).unwrap().len();
+            let mut clock = 0u32;
+            let mut steps = 0;
+            loop {
+                steps += 1;
+                assert!(steps < 100_000, "seed {seed}: no way on");
+                let writable: Vec<usize> = (0..dockets.len())
+                    .filter(|&i| {
+                        let (id, _, c, h, n) = &dockets[i];
+                        c.len() < *n && held(&stores[*h], id) == c.len()
+                    })
+                    .collect();
+                let unread = (0..2).any(|n| cursor[n] < journal[other(n)].len());
+                if writable.is_empty() && !unread {
+                    break;
+                }
+                if !writable.is_empty() && (!unread || rnd.n(2) == 0) {
+                    // The holder, caught up, writes: a note, or (now and then) the pen to the other.
+                    let i = writable[rnd.n(writable.len())];
+                    let (id, _, chain, h, _) = &mut dockets[i];
+                    let h0 = *h;
+                    clock += 1;
+                    let at = format!("2026-12-10T{:02}:{:02}:{:02}.000Z", clock / 3600 % 24, clock / 60 % 60, clock % 60);
+                    let kind = if chain.is_empty() {
+                        "open"
+                    } else if rnd.n(4) == 0 {
+                        "pen"
+                    } else {
+                        "note"
+                    };
+                    let mut e = Entry::new(id, kind, &at, Actor::new("hub", &format!("hub@{}", nodes[h0])));
+                    if kind == "pen" {
+                        e.data = serde_json::json!({ "to": nodes[other(h0)], "request": { "by": "you", "on": nodes[h0], "how": "give" } });
+                    }
+                    let env = sign(h0, &e);
+                    let s = stores[h0].append_folded(id, &env, kind, &at, &keys[h0].keyid(), fold).unwrap_or_else(|e| panic!("seed {seed}: the holder's own write: {e:#}"));
+                    let s = Stored { node: nodes[h0].into(), ..s };
+                    chain.push(s.clone());
+                    journal[h0].push(s);
+                    if kind == "pen" {
+                        *h = other(h0);
+                    }
+                    // The other node, caught up too, writes there: refused, nothing kept.
+                    let o = other(*h);
+                    if rnd.n(3) == 0 && held(&stores[o], id) == chain.len() {
+                        let note = Entry::new(id, "note", &at, Actor::new("hub", &format!("hub@{}", nodes[o])));
+                        let err = stores[o].append_folded(id, &sign(o, &note), "note", &at, &keys[o].keyid(), fold).unwrap_err().to_string();
+                        assert!(err.contains(&format!("{id}'s pen is {}'s", nodes[*h])), "seed {seed}: {err}");
+                        assert_eq!(held(&stores[o], id), chain.len(), "seed {seed}");
+                        refused_here += 1;
+                    }
+                } else {
+                    // A node reads a page of the other's journal.
+                    let n = if cursor[0] < journal[1].len() && (cursor[1] >= journal[0].len() || rnd.n(2) == 0) { 0 } else { 1 };
+                    let p = other(n);
+                    let k = 1 + rnd.n(8);
+                    let page: Vec<Stored> = journal[p][cursor[n]..(cursor[n] + k).min(journal[p].len())].to_vec();
+                    let b = stores[n].insert_ordered_batch(Some(nodes[p]), &page, opened, fold_in).unwrap();
+                    assert!(b.stopped.is_none() && b.taken.len() == page.len(), "seed {seed}: {:?}", b.stopped);
+                    cursor[n] += page.len();
+                    // The peer, without the pen where this node is, sends an entry
+                    // of its own at the next place: refused, nothing kept.
+                    if rnd.n(4) == 0 {
+                        for (id, _, chain, h, _) in &dockets {
+                            let have = held(&stores[n], id);
+                            let Some(last) = chain.get(have.wrapping_sub(1)).filter(|_| have > 0) else { continue };
+                            // Who writes after what this node holds.
+                            let writer = chain[..have].iter().fold(dockets.iter().find(|x| &x.0 == id).unwrap().1, |w, s| {
+                                let e = s.entry().unwrap();
+                                if e.kind == "pen" { nodes.iter().position(|x| Some(*x) == e.data["to"].as_str()).unwrap() } else { w }
+                            });
+                            if writer == p {
+                                continue;
+                            }
+                            let _ = h;
+                            let e = Entry::new(id, "note", "2026-12-10T23:59:59.000Z", Actor::new("hub", &format!("hub@{}", nodes[p])));
+                            let env = sign(p, &e);
+                            let eid = chain::entry_id(env.as_bytes());
+                            let prev: [u8; 32] = hex::decode(&last.chain).unwrap().try_into().unwrap();
+                            let forged = Stored {
+                                docket: id.clone(),
+                                node: nodes[p].into(),
+                                seq: have as i64 + 1,
+                                id: chain::id_string(&eid),
+                                chain: hex::encode(&chain::next(&prev, &eid)),
+                                envelope: env,
+                            };
+                            let b = stores[n].insert_ordered_batch(Some(nodes[p]), &[forged], opened, fold_in).unwrap();
+                            let why = b.stopped.map(|e| e.to_string()).unwrap_or_default();
+                            assert!(b.taken.is_empty() && why.contains("'s pen is"), "seed {seed}: {why}");
+                            assert_eq!(held(&stores[n], id), have, "seed {seed}");
+                            refused_peer += 1;
+                            break;
+                        }
+                    }
+                }
+            }
+            for (id, home, chain, holder, _) in &dockets {
+                for (n, s) in stores.iter().enumerate() {
+                    let got = s.entries(id).unwrap();
+                    let want: Vec<(i64, String, String, String)> =
+                        chain.iter().map(|x| (x.seq, x.id.clone(), x.chain.clone(), if x.node == nodes[n] { String::new() } else { x.node.clone() })).collect();
+                    let have: Vec<(i64, String, String, String)> =
+                        got.iter().map(|x| (x.seq, x.id.clone(), x.chain.clone(), if x.node == nodes[n] { String::new() } else { x.node.clone() })).collect();
+                    assert_eq!(have, want, "seed {seed}: {id} on {}", nodes[n]);
+                    let st = s.state(id).unwrap().unwrap();
+                    let to = st.pen.as_ref().map(|p| p.to.clone()).unwrap_or_else(|| nodes[*home].to_string());
+                    assert_eq!(to, nodes[*holder], "seed {seed}: {id}'s pen on {}", nodes[n]);
+                }
+                let problems = crate::record::verify::pen(chain, nodes[*home], key_of, |n| nodes.contains(&n), |_| None);
+                assert!(problems.is_empty(), "seed {seed}: {problems:?}");
+                // Each forgery put into the chain is found.
+                if chain.len() < 2 {
+                    continue;
+                }
+                let i = 1 + rnd.n(chain.len() - 1);
+                let e = chain[i].entry().unwrap();
+                let w = nodes.iter().position(|n| *n == chain[i].node).unwrap();
+                let resigned = |node: usize, e: &Entry| Stored { node: nodes[node].into(), envelope: sign(node, e), ..chain[i].clone() };
+                let mut forged: Vec<(&str, Vec<Stored>, &str)> = vec![
+                    (
+                        "written by the other",
+                        {
+                            let mut c = chain.clone();
+                            c[i] = resigned(other(w), &e);
+                            c
+                        },
+                        "while the pen was",
+                    ),
+                    (
+                        "signed by the other's key",
+                        {
+                            let mut c = chain.clone();
+                            c[i] = Stored { envelope: sign(other(w), &e), ..chain[i].clone() };
+                            c
+                        },
+                        "signed by a key that isn't",
+                    ),
+                ];
+                if e.kind == "pen" {
+                    let mut to_self = e.clone();
+                    to_self.data["to"] = serde_json::json!(nodes[w]);
+                    let mut nowhere = e.clone();
+                    nowhere.data["to"] = serde_json::json!("laptop");
+                    forged.push((
+                        "to who holds it",
+                        {
+                            let mut c = chain.clone();
+                            c[i] = resigned(w, &to_self);
+                            c
+                        },
+                        "who holds it",
+                    ));
+                    forged.push((
+                        "to no node",
+                        {
+                            let mut c = chain.clone();
+                            c[i] = resigned(w, &nowhere);
+                            c
+                        },
+                        "no node of the fleet's",
+                    ));
+                }
+                for (what, c, says) in forged {
+                    let problems = crate::record::verify::pen(&c, nodes[*home], key_of, |n| nodes.contains(&n), |_| None);
+                    assert!(problems.iter().any(|p| p.starts_with(&format!("#{}: ", i + 1)) && p.contains(says)), "seed {seed}, {what} at #{}: {problems:?}", i + 1);
+                    found += 1;
+                }
+            }
+        }
+        // Every kind of refusal came up, many times over.
+        assert!(refused_here > 500 && refused_peer > 500 && found > 2000, "{refused_here} {refused_peer} {found}");
+    }
+
     /// A node the fleet log revoked holds no pen: the docket's home takes
     /// it back with one `pen` to itself, and nothing else goes in before
     /// it; no other node can, nor on another home's docket, nor while the
