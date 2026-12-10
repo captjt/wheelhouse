@@ -72,6 +72,13 @@ pub enum FleetCmd {
     Follow { docket: String, node: String },
     /// Ask every peer for what's new now.
     Sync,
+    /// This Mac's open dockets by repo, your own (OWNER) apart from the
+    /// rest, and which are served now: to choose fleet.serve.
+    Repos {
+        /// Your GitHub login (OWNER), to list your own repos apart from the rest.
+        #[arg(long)]
+        mine: Option<String>,
+    },
 }
 
 fn call(path: &str, body: Value) -> Result<Value> {
@@ -165,8 +172,41 @@ pub fn run(cmd: Option<FleetCmd>) -> Result<()> {
             call("/api/fleet/sync", json!({}))?;
             println!("Asked each peer for what's new.");
         }
+        Some(FleetCmd::Repos { mine }) => {
+            let v = client::json_within("GET", "/api/fleet/repos", None, Duration::from_secs(90))?;
+            print_repos(&v, mine.as_deref());
+        }
     }
     Ok(())
+}
+
+fn print_repos(v: &Value, mine: Option<&str>) {
+    let repos: Vec<&Value> = v["repos"].as_array().into_iter().flatten().collect();
+    let serve = v["serve"].as_array().map(|a| a.iter().filter_map(|p| p.as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default();
+    println!("Serving now: {}", if serve.is_empty() { "the fleet log only".to_string() } else { serve });
+    let line = |r: &Value| {
+        let (n, s) = (r["open"].as_u64().unwrap_or(0), r["served"].as_u64().unwrap_or(0));
+        let shown = if s == 0 {
+            "not served".to_string()
+        } else if s == n {
+            "served".to_string()
+        } else {
+            format!("{s} served")
+        };
+        println!("  {:<40} {n:>3} open  {shown}", r["repo"].as_str().unwrap_or(""));
+    };
+    let is_mine = |r: &&&Value| mine.is_some_and(|m| r["owner"].as_str().is_some_and(|o| o.eq_ignore_ascii_case(m)));
+    if let Some(m) = mine {
+        println!("Yours ({m}/…):");
+        repos.iter().filter(is_mine).for_each(|r| line(r));
+        println!("Others (work and other owners; serve one only where its policy allows):");
+    }
+    repos.iter().filter(|r| !is_mine(r)).for_each(|r| line(r));
+    let unknown = v["unknown"].as_u64().unwrap_or(0);
+    if unknown > 0 {
+        println!("  {unknown} open dockets with no repo known (not a git repo with a remote, or on another machine): served only by \"*\"");
+    }
+    println!("To serve your own: wh settings set fleet.serve '[\"OWNER/*\",\"memory:*\"]'. Never \"*\" on a Mac with work repos.");
 }
 
 fn print_status(v: &Value) {

@@ -257,6 +257,7 @@ impl Core {
         crate::fleet::link::load(&mut core)?;
         let saved = crate::settings::load_checked().ok().and_then(|v| crate::fleet::Settings::from_json(&v).ok());
         core.link.serve = saved.as_ref().map(|s| s.serve.clone()).unwrap_or_default();
+        core.link.repos = crate::fleet::link::load_repos(&core.store);
         core.link.answer = saved.map(|s| s.answer).unwrap_or_default();
         Ok(core)
     }
@@ -725,6 +726,98 @@ mod fleet_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         TestDir(dir)
+    }
+
+    /// An agent's docket is served by a repo pattern by its home folder's
+    /// repo on this Mac: only once known, only a repo with an owner, and
+    /// the mark moves with the folder. Until then nothing of it goes.
+    #[tokio::test]
+    async fn an_agents_docket_is_served_by_its_folders_repo_once_known() {
+        let ds = scratch();
+        let git = |dir: &std::path::Path, args: &[&str]| {
+            let ok = std::process::Command::new("git").args(args).current_dir(dir).output().unwrap().status.success();
+            assert!(ok, "git {args:?}");
+        };
+        let folder = |name: &str, remote: Option<&str>| {
+            let d = ds.0.join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            if let Some(r) = remote {
+                git(&d, &["init", "-q"]);
+                if !r.is_empty() {
+                    git(&d, &["remote", "add", "origin", r]);
+                }
+            }
+            d.display().to_string()
+        };
+        let (mine, work, plain, bare) = (
+            folder("tool", Some("git@github.com:captjt/tool.git")),
+            folder("secret", Some("git@github.com:corp/secret.git")),
+            folder("notes", None),
+            folder("scratchrepo", Some("")),
+        );
+        let mut studio = hub(&ds, Some("studio"), Some("S")).unwrap();
+        let agent = |cwd: &str, host: &str, b: &str| serde_json::json!({ "protocol": "agent", "agent": { "app": "claude-code", "host": host, "block": b, "cwd": cwd } });
+        let d_mine = studio.open(&Who::Hub, "Mine", agent(&mine, "local", "b1")).unwrap();
+        let d_work = studio.open(&Who::Hub, "Work", agent(&work, "local", "b2")).unwrap();
+        let d_plain = studio.open(&Who::Hub, "Not a repo", agent(&plain, "local", "b3")).unwrap();
+        let d_bare = studio.open(&Who::Hub, "No remote", agent(&bare, "local", "b4")).unwrap();
+        // On a Rex host: its folder isn't this Mac's to read.
+        let d_host = studio.open(&Who::Hub, "On a host", agent(&mine, "rex:mini", "b5")).unwrap();
+        studio.link.serve = vec!["captjt/*".into(), "memory:*".into()];
+        // Its agent asks you something on it: one of the items presence carries.
+        let caller = crate::messages::Caller { addr: "s1/agent".into(), block: Some("b1".into()), session: None, who: Who::Hub };
+        let m = crate::messages::send(&mut studio, &caller, "me", None, "Merge?", vec!["Yes".into()]).unwrap();
+        studio.store.set_message_place(m.id, &d_mine, 1).unwrap();
+        studio.store.set_message_entry(m.id, &format!("sha256:{}", "aa".repeat(32))).unwrap();
+        let shared = Shared::new(studio);
+        let served = |d: &str| crate::fleet::link::served(&shared.lock()).unwrap().has(d);
+        let items = || crate::fleet::presence::own(&shared.lock(), &Value::Null).unwrap()["items"]["messages"].as_array().unwrap().len();
+        // Not known yet: nothing of it goes, not its entries, nor what it asks.
+        assert!(!served(&d_mine));
+        {
+            let core = shared.lock();
+            assert!(!crate::fleet::answer::AgentsServed::now(&core).unwrap().has(&core, &d_mine));
+        }
+        assert_eq!(items(), 0);
+        let mut events = shared.lock().events.subscribe();
+        crate::fleet::link::learn_repos(&shared).await;
+        assert!(served(&d_mine), "captjt/tool, under captjt/*");
+        assert_eq!(items(), 1);
+        for d in [&d_work, &d_plain, &d_bare, &d_host] {
+            assert!(!served(d), "{d}");
+        }
+        let mut told = false;
+        while let Ok(e) = events.try_recv() {
+            told |= e["type"] == "fleet";
+        }
+        assert!(told, "a peer's long poll hears what's served now");
+        {
+            let core = shared.lock();
+            let r = |d: &str| core.link.repos.get(d).map(|r| r.repo.clone());
+            assert_eq!(
+                (r(&d_mine), r(&d_work), r(&d_plain), r(&d_bare), r(&d_host)),
+                (Some(Some("captjt/tool".into())), Some(Some("corp/secret".into())), Some(None), Some(None), None)
+            );
+            // Kept in the store: a hub that starts again serves the same at once.
+            assert_eq!(crate::fleet::link::load_repos(&core.store), core.link.repos);
+        }
+        // `*` serves them all, known or not.
+        shared.lock().link.serve = vec!["*".into()];
+        assert!([&d_mine, &d_work, &d_plain, &d_bare, &d_host].iter().all(|d| served(d)));
+        shared.lock().link.serve = vec!["captjt/*".into(), "memory:*".into()];
+        // Its agent moves to the work folder: not served from that moment,
+        // and not once its repo's known either.
+        shared
+            .lock()
+            .append(&d_mine, "claim", &Who::Hub, None, serde_json::json!({ "session": "s-2", "agent": { "app": "claude-code", "host": "local", "block": "b1", "cwd": work } }))
+            .unwrap();
+        assert!(!served(&d_mine), "the folder moved: not known for it yet");
+        crate::fleet::link::learn_repos(&shared).await;
+        assert!(!served(&d_mine), "corp/secret isn't captjt/*");
+        // What to choose from: each repo with its open dockets, and what's served.
+        let v = crate::fleet::link::repos(&shared.lock()).unwrap();
+        assert_eq!(v["repos"], serde_json::json!([{ "repo": "corp/secret", "owner": "corp", "open": 2, "served": 0 }]), "{v}");
+        assert_eq!(v["unknown"], 3);
     }
 
     /// A strand stopped for a key the fleet log didn't name follows again

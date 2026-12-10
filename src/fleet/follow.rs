@@ -187,6 +187,7 @@ pub async fn run(shared: Shared) {
     // This Mac's own servers: every 5 minutes, and soon again while its
     // Rex doesn't answer (until then a peer's word could name them).
     let mut look_at = std::time::Instant::now();
+    let mut repos_at = std::time::Instant::now();
     loop {
         // Listening before anything is read: a peer added meanwhile (its
         // wake sent while this looks at its own servers) isn't missed for
@@ -195,6 +196,11 @@ pub async fn run(shared: Shared) {
         let woken = wake.notified();
         tokio::pin!(woken);
         woken.as_mut().enable();
+        // Each docket's repo, for what's served by repo: every 30 s.
+        if shared.lock().link.in_fleet() && std::time::Instant::now() >= repos_at {
+            super::link::learn_repos(&shared).await;
+            repos_at = std::time::Instant::now() + Duration::from_secs(30);
+        }
         if shared.lock().link.in_fleet() && std::time::Instant::now() >= look_at {
             let read = own_servers(&shared).await;
             look_at = std::time::Instant::now() + Duration::from_secs(if read { 300 } else { 15 });

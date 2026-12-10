@@ -46,6 +46,7 @@ pub fn routes() -> Router<Shared> {
         .route("/api/fleet/follow", post(follow_again))
         .route("/api/fleet/sync", post(sync))
         .route("/api/fleet/reply", post(reply_there))
+        .route("/api/fleet/repos", get(repos))
 }
 
 type Answer = std::result::Result<Response, Bad>;
@@ -871,6 +872,12 @@ async fn reply_there(State(shared): State<Shared>, axum::Json(req): axum::Json<R
         super::presence::answered(&mut shared.lock(), &home, &req.entry);
     }
     ok(v)
+}
+
+/// This Mac's open dockets by repo, and what's served: to choose `fleet.serve`.
+async fn repos(State(shared): State<Shared>) -> Answer {
+    link::learn_repos(&shared).await;
+    link::repos(&shared.lock()).map(ok).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?
 }
 
 async fn sync(State(shared): State<Shared>) -> Answer {

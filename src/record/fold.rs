@@ -532,6 +532,15 @@ impl DocketState {
     }
 
     /// The agents on the docket now, every member's.
+    /// [`home_cwd`](Self::home_cwd) with the machine it's on (`local` for
+    /// this Mac, or a Rex or Herdr host's id).
+    pub fn home(&self) -> Option<(&str, &str)> {
+        fn of(a: &AgentRef) -> Option<(&str, &str)> {
+            a.cwd.as_deref().map(|c| (a.host.as_str(), c))
+        }
+        self.agents_on().find_map(|a| of(&a.agent)).or_else(|| self.agents.iter().find_map(|a| of(&a.agent))).or_else(|| of(self.agent.as_ref()?))
+    }
+
     pub fn agents_on(&self) -> impl Iterator<Item = &DocketAgent> {
         self.agents.iter().filter(|x| x.on())
     }
