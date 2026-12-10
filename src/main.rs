@@ -126,6 +126,7 @@ enum Cmd {
     /// once, labelled as an agent's note; a change to one you accepted, or
     /// one written after untrusted input (--taint), waits for you.
     Remember {
+        /// The memory, or - to read it from stdin.
         text: String,
         /// A few words naming it (default: its first line).
         #[arg(long)]

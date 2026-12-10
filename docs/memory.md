@@ -114,6 +114,7 @@ wh remember "Releases are signed in CI from a tag, not on a laptop." --type deci
 wh remember "…" --replaces 350fc8798fab          # a newer version
 wh remember "…" --aka "build fails on a fresh clone; missing protoc"
 wh remember "…" --taint "PR #12 comment"          # held for a person
+wh remember - --replaces 350fc8798fab < note.md   # the text from stdin
 wh recall "release signing"                       # what fits, each with its source
 wh recall --id 350fc8798fab                       # one, whole
 wh forget 350fc8798fab --why "moved to CI"

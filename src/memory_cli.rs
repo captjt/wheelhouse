@@ -45,6 +45,7 @@ pub fn remember(
     aka: Option<String>,
     repo: Option<String>,
 ) -> Result<()> {
+    let text = body_of(text, std::io::stdin().lock())?;
     let (block, cwd) = here();
     let v = client::json(
         "POST",
@@ -55,6 +56,22 @@ pub fn remember(
     )?;
     println!("{}", said(&v));
     Ok(())
+}
+
+/// A memory's text: as given, or with `-` read from `input` (stdin), as
+/// `wh reply -` and `wh intent D-N -` do. Never a literal dash, nothing
+/// but blanks, or more than a memory holds (read no further than that).
+fn body_of(text: String, input: impl std::io::Read) -> Result<String> {
+    if text != "-" {
+        return Ok(text);
+    }
+    let max = crate::memory::MAX_BODY;
+    let mut b = Vec::new();
+    std::io::Read::read_to_end(&mut input.take(max as u64 + 1), &mut b).context("reading the memory from stdin")?;
+    anyhow::ensure!(b.len() <= max, "the memory on stdin is over the {} KiB a memory holds", max / 1024);
+    let s = String::from_utf8(b).map_err(|_| anyhow::anyhow!("the memory on stdin isn't UTF-8 text"))?;
+    anyhow::ensure!(!s.trim().is_empty(), "no memory on stdin: give its text, or pipe it in with -");
+    Ok(s)
 }
 
 pub fn forget(id: String, why: Option<String>) -> Result<()> {
@@ -334,6 +351,21 @@ fn stats(as_json: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dash_reads_the_memory_from_stdin() {
+        let none = std::io::empty();
+        assert_eq!(body_of("Sign in CI.".into(), none).unwrap(), "Sign in CI.");
+        assert_eq!(body_of("-".into(), "Sign in CI, from a tag.\n".as_bytes()).unwrap(), "Sign in CI, from a tag.\n");
+        for blank in ["", "  \n\t\n"] {
+            let e = body_of("-".into(), blank.as_bytes()).unwrap_err().to_string();
+            assert!(e.contains("no memory on stdin"), "{e}");
+        }
+        let big = "x".repeat(crate::memory::MAX_BODY + 1);
+        assert!(body_of("-".into(), big.as_bytes()).unwrap_err().to_string().contains("over the"));
+        assert_eq!(body_of("-".into(), "x".repeat(crate::memory::MAX_BODY).as_bytes()).unwrap().len(), crate::memory::MAX_BODY);
+        assert!(body_of("-".into(), &[0xff, 0xfe][..]).unwrap_err().to_string().contains("UTF-8"));
+    }
 
     #[test]
     fn a_claude_code_memory_file_reads() {

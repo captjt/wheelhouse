@@ -125,7 +125,7 @@ a shell. Without `--repo`, a command works on the repo of the folder you're in
 | `wh recall --id ID` | One memory, whole. An id is its first 12 hex digits, or at least 8 |
 | `wh recall … --all` | Also those waiting for a person: an agent's change to yours, and ones written after untrusted input |
 | `wh recall … --limit N` | How many to show. The default is 5 |
-| `wh remember "text"` | Keep a memory. From an agent's pane, it's handed out at once, labelled as the agent's note |
+| `wh remember "text"` | Keep a memory (`-` reads its text from stdin). From an agent's pane, it's handed out at once, labelled as the agent's note |
 | `wh forget ID [--why "…"]` | Stop handing a memory out. It stays on the record. An agent can't forget one a person wrote or accepted |
 | `wh memory list [--all]` | A repo's memories, newest first. `--all` adds those waiting for a person |
 | `wh memory accept ID` | Accept a memory as yours: one waiting is handed out from then on. Only from a shell, never from an agent's pane |

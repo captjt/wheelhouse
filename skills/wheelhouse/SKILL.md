@@ -78,6 +78,7 @@ turns out wrong, retire it:
 ```sh
 wh remember "Releases are signed in CI from a tag, not on a laptop." --type decision --cite PR#812
 wh remember "…" --replaces 350fc8798fab      # a newer version of one
+wh remember - --replaces 350fc8798fab < note.md   # a long one, from stdin
 wh remember "…" --aka "build fails on a fresh clone; missing protoc"   # how someone would ask
 wh forget 350fc8798fab --why "moved to CI"
 ```
