@@ -551,3 +551,107 @@ fn admission_on_a_real_copy() {
     }
     assert!(refused.is_empty(), "refusals above");
 }
+
+/// Recall at the spec's target size: 10,000 live memories in one repo,
+/// each with a vector. What a prompt's recall reads and ranks (gather,
+/// closeness, shortlist, its rows, conflicts), the query's embedding and a
+/// model's pick aside: p50 / p95 / p99 warm, and the first after a start;
+/// beside it, the read the earlier gather made (every row, every vector).
+/// `cargo test --release bench_recall_at_scale -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn bench_recall_at_scale() {
+    use crate::hub::Who;
+    use crate::memory as m;
+    use crate::memory_find as f;
+    use crate::record::entry::Actor;
+    use crate::record::{Entry, Envelope, Key, chain};
+    use serde_json::json;
+    let n: usize = std::env::var("WHEELHOUSE_BENCH_N").ok().and_then(|n| n.parse().ok()).unwrap_or(10_000);
+    let mut core = crate::hub::test_core();
+    let seed = m::Write { repo: "o/api".into(), body: "Seed memory.".into(), ..Default::default() };
+    let docket = m::remember(&mut core, &Who::Owner, seed).unwrap()["docket"].as_str().unwrap().to_string();
+    let x = std::cell::Cell::new(0x2545_F491_4F6C_DD1Du64);
+    let next = || {
+        let mut v = x.get();
+        v ^= v << 13;
+        v ^= v >> 7;
+        v ^= v << 17;
+        x.set(v);
+        v
+    };
+    let vocab: Vec<String> = (0..2000)
+        .map(|i| {
+            ["ba", "ko", "ri", "te", "mu", "sa", "lo", "pe", "di", "an"].iter().cycle().skip(i % 7).step_by(3).take(2 + i % 3).cloned().collect::<String>() + &format!("{}", i / 7)
+        })
+        .collect();
+    let sentence = |k: usize| (0..k).map(|_| vocab[(next() % vocab.len() as u64) as usize].as_str()).collect::<Vec<_>>().join(" ");
+    let key = Key::generate("owner");
+    let own = core.store.own().to_string();
+    let signers = m::Signers::of(&[], &[(&key.keyid(), "owner")], &own);
+    let mut items = Vec::with_capacity(n);
+    for i in 0..n {
+        let mut e = Entry::new(&docket, "memory", &format!("2026-12-{:02}T10:{:02}:{:02}.000Z", 1 + i / 3600 % 28, i / 60 % 60, i % 60), Actor::new("person", "you"));
+        e.body = Some(sentence(40));
+        e.data = json!({ "repo": "o/api", "subject": sentence(6), "type": "convention", "cites": [] });
+        let env = Envelope::sign(&e.to_bytes(), &key).to_string_compact();
+        let id = chain::id_string(&chain::entry_id(env.as_bytes()));
+        items.push((Stored { docket: docket.clone(), node: own.clone(), seq: i as i64 + 10, id, chain: String::new(), envelope: env }, e));
+    }
+    let refs: Vec<(&Stored, &Entry)> = items.iter().map(|(s, e)| (s, e)).collect();
+    m::project_all(core.store.conn(), &refs, &signers).unwrap();
+    let conn = core.store.conn();
+    let unit = |d: usize| {
+        let v: Vec<f32> = (0..d).map(|_| (next() % 2001) as f32 / 1000.0 - 1.0).collect();
+        let l = v.iter().map(|a| a * a).sum::<f32>().sqrt();
+        v.into_iter().map(|a| a / l).collect::<Vec<f32>>()
+    };
+    let todo = f::missing_vectors(conn, usize::MAX).unwrap();
+    let made: Vec<(String, String, Vec<f32>)> = todo.into_iter().map(|(id, _, sha)| (id, sha, unit(384))).collect();
+    f::store_vectors(conn, &made).unwrap();
+    let recall = |q: &str, qv: &[f32]| {
+        let g = f::gather(conn, "o/api", q, m::HANDED).unwrap();
+        let cos = f::cosines(&g, qv);
+        let list = f::fill(conn, &g, f::shortlist(&g, &cos, 12), m::HANDED).unwrap();
+        (g.pool.len(), g.missing, m::with_rivals(conn, list, m::HANDED).unwrap().len())
+    };
+    let queries: Vec<(String, Vec<f32>)> = (0..300).map(|_| (sentence(14), unit(384))).collect();
+    let t = Instant::now();
+    let (pool, missing, hits) = recall(&queries[0].0, &queries[0].1);
+    let first = ms(t.elapsed());
+    let mut runs: Vec<f64> = queries
+        .iter()
+        .map(|(q, qv)| {
+            let t = Instant::now();
+            std::hint::black_box(recall(q, qv));
+            ms(t.elapsed())
+        })
+        .collect();
+    runs.sort_by(f64::total_cmp);
+    let p = |q: f64| runs[((runs.len() as f64 * q) as usize).min(runs.len() - 1)];
+    // The earlier gather: every live row, and each one's vector read on its own.
+    let mut old: Vec<f64> = (0..30)
+        .map(|_| {
+            let t = Instant::now();
+            let pool = m::live(conn, "o/api", m::HANDED, 20_000).unwrap();
+            let mut st = conn.prepare("SELECT vec FROM memory_vecs WHERE model = ?1 AND sha = ?2").unwrap();
+            let mut n = 0;
+            for mm in &pool {
+                if let Ok(v) = st.query_row(rusqlite::params![f::MODEL, mm.doc_sha], |r| r.get::<_, Vec<u8>>(0)) {
+                    n += f::from_blob(&v).len();
+                }
+            }
+            std::hint::black_box(n);
+            ms(t.elapsed())
+        })
+        .collect();
+    old.sort_by(f64::total_cmp);
+    println!(
+        "recall over {pool} live memories ({missing} without a vector, {hits} handed): first after a start {first:.1} ms; warm p50 {:.1} / p95 {:.1} / p99 {:.1} ms over {} recalls; the earlier gather's read alone: median {:.1} ms",
+        p(0.5),
+        p(0.95),
+        p(0.99),
+        runs.len(),
+        old[old.len() / 2]
+    );
+}
