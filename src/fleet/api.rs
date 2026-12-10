@@ -131,7 +131,10 @@ fn fresh_once(shared: &Shared, from: &str, sent: i64, nonce: &Value, expires: &V
     };
     let core = shared.lock();
     let me = core.fleet.node().unwrap_or("this Mac").to_string();
-    answer::fresh(&me, sent, expires, link::now_ms()).map_err(|e| fail(StatusCode::CONFLICT, e))?;
+    let now = link::now_ms();
+    answer::fresh(&me, sent, expires, now).map_err(|e| fail(StatusCode::CONFLICT, e))?;
+    // Good for 30 s at most by this hub's clock, whatever the sender's says.
+    let expires = answer::good_until(expires, now);
     let spent = !fs::seen_put(core.store.conn(), &format!("nonce:{from}:{nonce}"), link::now_ms(), 2 * wire::WINDOW_MS)
         .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
     if spent {
@@ -315,6 +318,8 @@ async fn answer(State(shared): State<Shared>, method: Method, uri: Uri, h: Heade
         }
         "send" => {
             let text = req["text"].as_str().ok_or_else(|| bad_shape("message"))?.to_string();
+            // Typed into a pane: counted with its messages and replies.
+            typed_by_ok(&mut shared.lock(), &from)?;
             let send = crate::server::SendReq { text, queue: false, block, steer: req["steer"] == true, nonce: None };
             crate::server::send_to(&shared, docket.clone(), send, Some(&via)).await.map(|j| j.0).map_err(|(s, j)| fail(s, j.0["error"].as_str().unwrap_or("refused")))?
         }
@@ -352,7 +357,7 @@ fn reply_to_you(shared: &Shared, from: &str, req: &Value) -> std::result::Result
     let served = answer::AgentsServed::now(&core).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
     let m = core
         .store
-        .messages_where("entry = ?1 AND to_addr = 'me'", [entry])
+        .messages_where("entry = ?1 AND to_addr = 'me' AND from_addr <> ?2", rusqlite::params![entry, crate::messages::HUB])
         .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?
         .into_iter()
         .next()
@@ -565,6 +570,10 @@ async fn message(State(shared): State<Shared>, method: Method, uri: Uri, h: Head
     if text.is_empty() || text.len() > 64 << 10 {
         return Err(fail(StatusCode::BAD_REQUEST, "a note of 1 byte to 64 KB"));
     }
+    // Typed into a pane, or shown: nothing in it that doesn't show.
+    if !crate::approve::plain(Some(text)) || !req["subject"].as_str().is_none_or(|s| crate::approve::plain(Some(s))) {
+        return Err(fail(StatusCode::BAD_REQUEST, "That message has characters in it that don't show. Nothing was sent."));
+    }
     let mut core = shared.lock();
     match req["kind"].as_str().unwrap_or_default() {
         "note" => {
@@ -631,7 +640,15 @@ async fn message(State(shared): State<Shared>, method: Method, uri: Uri, h: Head
             // The pane that sent it, if it's still open; or you.
             let to = match &block {
                 // Still an agent's pane: never typed into a shell it left.
-                Some(b) if core.mirror.panes.get(b).is_some_and(|p| p.is_agent()) => b.clone(),
+                // On a docket served to the peer now, as a message's must be.
+                Some(b) if core.mirror.panes.get(b).is_some_and(|p| p.is_agent()) => {
+                    let served = link::served(&core).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+                    let on = crate::agents::docket_of(&core, b);
+                    if !on.is_some_and(|d| served.has(&d) && core.store.state(&d).ok().flatten().is_some()) {
+                        return Err(fail(StatusCode::NOT_FOUND, "the pane that sent that message isn't open now"));
+                    }
+                    b.clone()
+                }
                 Some(_) => return Err(fail(StatusCode::NOT_FOUND, "the pane that sent that message isn't open now")),
                 None if addr == crate::messages::ME => addr.clone(),
                 None => return Err(nothing()),

@@ -283,7 +283,9 @@ const SENT_MAX: i64 = 10_000;
 /// as `entry`: a reply naming `entry` goes to it, and only to it.
 pub fn sent_put(c: &Connection, node: &str, entry: &str, addr: &str, block: Option<&str>, now_ms: i64) -> Result<()> {
     c.execute("DELETE FROM fleet_sent WHERE at < ?1", params![now_ms - SENT_KEEP_MS])?;
-    c.execute("INSERT OR REPLACE INTO fleet_sent (node, entry, addr, block, at) VALUES (?1, ?2, ?3, ?4, ?5)", params![node, entry, addr, block, now_ms])?;
+    // The first one kept: a peer naming an entry again doesn't move who it
+    // reaches, nor give it its replies back.
+    c.execute("INSERT OR IGNORE INTO fleet_sent (node, entry, addr, block, at) VALUES (?1, ?2, ?3, ?4, ?5)", params![node, entry, addr, block, now_ms])?;
     c.execute("DELETE FROM fleet_sent WHERE rowid NOT IN (SELECT rowid FROM fleet_sent ORDER BY at DESC LIMIT ?1)", params![SENT_MAX])?;
     Ok(())
 }

@@ -94,6 +94,12 @@ pub fn fresh(me: &str, sent: i64, expires: i64, now: i64) -> std::result::Result
     Ok(())
 }
 
+/// When a fresh answer stops being good here: when it says, and never
+/// more than 30 s after this hub took it, whatever the sender's clock.
+pub fn good_until(expires: i64, now: i64) -> i64 {
+    expires.min(now.saturating_add(EXPIRES_MS))
+}
+
 /// How far a sender's clock is from `me`'s: `59 s ahead of studio's`.
 fn clock_words(off: i64, me: &str) -> String {
     let w = super::wire::skew_words(off);
@@ -295,17 +301,20 @@ pub fn live_from(node: &str, answers: bool, v: &Value) -> Option<Live> {
         Value::Null => (None, true),
         _ => return None,
     };
-    // Answered from here only with words to check: the owner reads the
-    // prompt again and matches their hash. One with none (or cut, or with
-    // anything hidden) says which Mac to answer it on, never a dead button.
+    // Answered from here only with something to check: the owner reads the
+    // prompt again and matches the hash of its words, or, with none, of its
+    // record and generation. One with neither (or cut, or with anything
+    // hidden) says which Mac to answer it on, never a dead button.
+    let record = text(&v["record"], 200, false)?;
     let says = v["answerable"] == true;
-    let answerable = answers && says && whole && msg.is_some();
+    let told = !crate::approve::wordless(msg.as_deref()) || record.as_deref().is_some_and(|r| !r.is_empty());
+    let answerable = answers && says && whole && told;
     let answer_on = (answers && says && !answerable).then(|| node.to_string());
     Some(Live {
         block,
         runtime,
         host: Some(node.to_string()),
-        record: text(&v["record"], 200, false)?,
+        record,
         answerable,
         short: answerable && v["short"] == true && crate::approve::short(msg.as_deref()),
         pickable: answers && v["pickable"] == true,
@@ -709,12 +718,25 @@ pub async fn forward(shared: &Shared, docket: &str, action: &str, mut payload: V
     let expires = link::now_ms() + EXPIRES_MS;
     let (path, body) = if matches!(action, "approve" | "deny") {
         let seen = &payload["seen"];
-        // Only the prompt's hash goes: the other Mac reads its words from the pane.
-        let Some(msg) = seen["msg"].as_str() else {
-            return Some(Err((StatusCode::CONFLICT, format!("That prompt has no words to check, so it isn't answered from this Mac: answer it on {home}. Nothing was sent."))));
+        // Only the prompt's hash goes: the other Mac reads its words from the
+        // pane. With none, the hash of its record and generation, and only
+        // with a record id to tell it from the next one.
+        let msg = seen["msg"].as_str();
+        let hash = if crate::approve::wordless(msg) {
+            match (seen["record"].as_str().filter(|r| !r.is_empty()), seen["updated_at"].as_str()) {
+                (Some(r), Some(g)) => crate::approve::wordless_sha256(r, g),
+                _ => {
+                    return Some(Err((
+                        StatusCode::CONFLICT,
+                        format!("That prompt has nothing to check it by, so it isn't answered from this Mac: answer it on {home}. Nothing was sent."),
+                    )));
+                }
+            }
+        } else {
+            crate::approve::prompt_sha256(msg.unwrap_or_default())
         };
         let ask = json!({ "docket": docket, "block": seen["block"], "record": seen["record"], "generation": seen["updated_at"] });
-        let body = json!({ "ask": ask, "prompt_sha256": crate::approve::prompt_sha256(msg), "answer": action, "nonce": nonce, "expires": expires, "by": by });
+        let body = json!({ "ask": ask, "prompt_sha256": hash, "answer": action, "nonce": nonce, "expires": expires, "by": by });
         ("/fleet/v1/approve", body)
     } else {
         payload["docket"] = json!(docket);
@@ -924,6 +946,8 @@ mod tests {
         // Ahead by 31 s: it would be good for 61 s here.
         assert!(fresh("studio", t + 31_000, t + 61_000, t).unwrap_err().starts_with("The sender's clock is 31 s ahead of studio's"));
         assert!(fresh("studio", t + 29_000, t + 59_000, t).is_ok(), "within the slack");
+        assert_eq!(good_until(t + 59_000, t), t + 30_000, "but good for 30 s here at most");
+        assert_eq!(good_until(t + 12_000, t), t + 12_000);
         for (sent, exp, now) in [(i64::MIN, i64::MAX, 0), (i64::MAX, i64::MIN, 0), (0, i64::MAX, i64::MIN)] {
             assert!(fresh("studio", sent, exp, now).is_err(), "{sent} {exp} {now}");
         }

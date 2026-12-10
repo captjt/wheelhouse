@@ -1,37 +1,68 @@
 // The hub's API, as the app sees it. See src/server.rs.
 
-import { asleepBadge, docketNumber, isFleetDocket, waitingOn, type Fleet, type FleetItems, type PeerPresence } from "./fleet.ts";
+import {
+  asleepBadge,
+  docketNumber,
+  isFleetDocket,
+  waitingOn,
+  type Fleet,
+  type FleetItems,
+  type PeerPresence,
+} from "./fleet.ts";
 
 /** A terminal multiplexer Wheelhouse's agents run in. See docs/runtimes.md. */
 export type RuntimeName = "rex" | "herdr";
 
 /** A runtime as the hub follows it: `runtimes` in /api/state. */
-export type RuntimeLink = { name: RuntimeName; title: string; connected: boolean; error?: string | null; installed: boolean; agents: number; spawn: boolean };
+export type RuntimeLink = {
+  name: RuntimeName;
+  title: string;
+  connected: boolean;
+  error?: string | null;
+  installed: boolean;
+  agents: number;
+  spawn: boolean;
+};
 
 /** The runtime a pane id is in: Herdr's start `herdr:`, Rex's are its own. Fallback with no pane is Herdr. */
-export const runtimeOf = (block?: string | null): RuntimeName => (!block || block.startsWith("herdr:") ? "herdr" : "rex");
-export const runtimeTitle = (r: RuntimeName): string => (r === "herdr" ? "Herdr" : "Rex");
+export const runtimeOf = (block?: string | null): RuntimeName =>
+  !block || block.startsWith("herdr:") ? "herdr" : "rex";
+export const runtimeTitle = (r: RuntimeName): string =>
+  r === "herdr" ? "Herdr" : "Rex";
 
 /** Put Herdr first, then Rex, wherever runtimes are listed. */
-export function orderRuntimes<T extends { name: RuntimeName }>(rs: readonly T[]): T[] {
+export function orderRuntimes<T extends { name: RuntimeName }>(
+  rs: readonly T[],
+): T[] {
   const rank = (n: RuntimeName) => (n === "herdr" ? 0 : n === "rex" ? 1 : 2);
   return [...rs].sort((a, b) => rank(a.name) - rank(b.name));
 }
 
 /** Where a docket's agent runs, for people: "Herdr", "Rex". Fallback with no pane is Herdr. */
-export const paneRuntime = (d?: { live?: Live | null; agent?: AgentRef | null } | null): string => {
+export const paneRuntime = (
+  d?: { live?: Live | null; agent?: AgentRef | null } | null,
+): string => {
   if (d?.live?.runtime) return runtimeTitle(d.live.runtime);
   const block = d?.live?.block || d?.agent?.block;
   return block ? runtimeTitle(runtimeOf(block)) : "Herdr";
 };
 
 /** The Open button's label for a pane, following its runtime; Herdr when there's no pane. */
-export const openLabel = (d?: { live?: Live | null; agent?: AgentRef | null } | null, block?: string | null): string =>
+export const openLabel = (
+  d?: { live?: Live | null; agent?: AgentRef | null } | null,
+  block?: string | null,
+): string =>
   `Open in ${block ? runtimeTitle(runtimeOf(block)) : paneRuntime(d)}`;
 
 /** The quiet badge on a stale pane ("Herdr lost" or "Rex lost"), or null when live. */
-export const staleBadge = (live?: Pick<Live, "block" | "runtime" | "stale" | "away" | "host"> | null): string | null =>
-  live?.away ? asleepBadge(live.host) : live?.stale ? `${runtimeTitle(live.runtime ?? runtimeOf(live.block))} lost` : null;
+export const staleBadge = (
+  live?: Pick<Live, "block" | "runtime" | "stale" | "away" | "host"> | null,
+): string | null =>
+  live?.away
+    ? asleepBadge(live.host)
+    : live?.stale
+      ? `${runtimeTitle(live.runtime ?? runtimeOf(live.block))} lost`
+      : null;
 
 /** Plain-text reason actions are disabled on a stale pane, from `runtimes[].error`. */
 export function staleReason(
@@ -42,8 +73,12 @@ export function staleReason(
   if (!live?.stale) return null;
   const name = live.runtime ?? runtimeOf(live.block);
   const title = runtimeTitle(name);
-  const err = s?.runtimes?.find((r) => r.name === name)?.error?.trim() || `${title} isn't running`;
-  return err.endsWith("isn't running") ? `${err}: actions come back when it does` : `${err}: actions come back when ${title} reconnects`;
+  const err =
+    s?.runtimes?.find((r) => r.name === name)?.error?.trim() ||
+    `${title} isn't running`;
+  return err.endsWith("isn't running")
+    ? `${err}: actions come back when it does`
+    : `${err}: actions come back when ${title} reconnects`;
 }
 
 /** One-line muted reason inside a stale ask callout or phone ask row. */
@@ -51,16 +86,22 @@ export function staleAnswerReason(
   s: Pick<HubState, "runtimes"> | null | undefined,
   live?: Pick<Live, "block" | "runtime" | "stale" | "away" | "host"> | null,
 ): string | null {
-  if (live?.away) return `${waitingOn(live.host)}: you can answer once it's back.`;
+  if (live?.away)
+    return `${waitingOn(live.host)}: you can answer once it's back.`;
   if (!live?.stale) return null;
   const name = live.runtime ?? runtimeOf(live.block);
   const title = runtimeTitle(name);
-  const err = s?.runtimes?.find((r) => r.name === name)?.error?.trim() || `${title} isn't running`;
+  const err =
+    s?.runtimes?.find((r) => r.name === name)?.error?.trim() ||
+    `${title} isn't running`;
   return `${err}: you can answer once it's back.`;
 }
 
 /** Which pane actions are enabled right now, and why not when stale. */
-export function paneActions(s: Pick<HubState, "runtimes"> | null | undefined, live?: Live | null) {
+export function paneActions(
+  s: Pick<HubState, "runtimes"> | null | undefined,
+  live?: Live | null,
+) {
   // Another Mac's pane that isn't heard from is held as last known: nothing to press.
   const stale = !!live?.stale || !!live?.away;
   const badge = staleBadge(live);
@@ -74,7 +115,11 @@ export function paneActions(s: Pick<HubState, "runtimes"> | null | undefined, li
     canDeny: !!live?.answerable && !stale,
     canPick: !!live?.pickable && state === "blocked" && !stale,
     canSend: !!live && state !== "error" && !stale,
-    canSteer: !!live && (state === "working" || state === "starting") && !!live.steer && !stale,
+    canSteer:
+      !!live &&
+      (state === "working" || state === "starting") &&
+      !!live.steer &&
+      !stale,
     canOpen: !!live && !stale,
   };
 }
@@ -83,7 +128,18 @@ export function paneActions(s: Pick<HubState, "runtimes"> | null | undefined, li
 export const agentsOn = (d?: Docket | null): DocketAgent[] => {
   if (!d) return [];
   if (d.agents) return d.agents.filter((a) => a.on);
-  return d.agent && d.live ? [{ ...d.agent, session: d.session, joined_at: d.created_at, active_at: d.updated_at, on: true, live: d.live }] : [];
+  return d.agent && d.live
+    ? [
+        {
+          ...d.agent,
+          session: d.session,
+          joined_at: d.created_at,
+          active_at: d.updated_at,
+          on: true,
+          live: d.live,
+        },
+      ]
+    : [];
 };
 
 /** The agents on a docket whose panes are live now, the lead first. */
@@ -91,7 +147,8 @@ export const agentsOn = (d?: Docket | null): DocketAgent[] => {
 export type HubAgent = Live & { docket?: string | null; role?: string | null };
 
 /** Where an agent sorts among others: what needs you, then what failed, then what's working, then the rest. */
-export const agentStateRank = (state?: string | null) => ({ blocked: 0, error: 1, working: 2, starting: 3 })[state ?? ""] ?? 4;
+export const agentStateRank = (state?: string | null) =>
+  ({ blocked: 0, error: 1, working: 2, starting: 3 })[state ?? ""] ?? 4;
 
 /**
  * The Agents view's groups: by the session each pane is in, or the docket
@@ -99,11 +156,17 @@ export const agentStateRank = (state?: string | null) => ({ blocked: 0, error: 1
  * agent that needs you (or failed) go on top, then those with the most
  * agents, then the newest; sessions go by name.
  */
-export function groupAgents(agents: HubAgent[], by: "session" | "docket"): [string, HubAgent[]][] {
-  const keyOf = (a: HubAgent) => (by === "docket" ? a.docket || "—" : a.rex_session || "—");
+export function groupAgents(
+  agents: HubAgent[],
+  by: "session" | "docket",
+): [string, HubAgent[]][] {
+  const keyOf = (a: HubAgent) =>
+    by === "docket" ? a.docket || "—" : a.rex_session || "—";
   const m = new Map<string, HubAgent[]>();
   // A stable sort: agents of one rank keep the hub's order.
-  for (const a of [...agents].sort((x, y) => agentStateRank(x.state) - agentStateRank(y.state))) {
+  for (const a of [...agents].sort(
+    (x, y) => agentStateRank(x.state) - agentStateRank(y.state),
+  )) {
     const k = keyOf(a);
     m.set(k, [...(m.get(k) ?? []), a]);
   }
@@ -111,42 +174,90 @@ export function groupAgents(agents: HubAgent[], by: "session" | "docket"): [stri
   // A group's first agent is its most pressing; working and the rest weigh the same.
   const urgent = (l: HubAgent[]) => Math.min(agentStateRank(l[0]?.state), 2);
   return [...m.entries()].sort((a, b) =>
-    by === "docket" ? urgent(a[1]) - urgent(b[1]) || b[1].length - a[1].length || n(b[0]) - n(a[0]) : a[0].localeCompare(b[0]),
+    by === "docket"
+      ? urgent(a[1]) - urgent(b[1]) ||
+        b[1].length - a[1].length ||
+        n(b[0]) - n(a[0])
+      : a[0].localeCompare(b[0]),
   );
 }
 
 export const liveAgents = (d?: Docket | null): DocketAgent[] => {
   const on = agentsOn(d).filter((a) => a.live);
-  return on.sort((a, b) => Number(b.block === d?.lead) - Number(a.block === d?.lead));
+  return on.sort(
+    (a, b) => Number(b.block === d?.lead) - Number(a.block === d?.lead),
+  );
 };
 
 /** An agent, for people, beside others on its docket: its role, else its pane, else its app. */
-export const agentLabel = (a?: { role?: string | null; pane?: string; app: string } | null): string => (a ? a.role || a.pane || appName(a.app) : "the agent");
+export const agentLabel = (
+  a?: { role?: string | null; pane?: string; app: string } | null,
+): string => (a ? a.role || a.pane || appName(a.app) : "the agent");
 
 /** The agent an entry names (`data.block`, or an agent actor's `block`), on a docket that may have several.
  * An entry from before agents were named (no pane) is the docket's agent's only when it has had one:
  * with several, it's no one's in particular, never the agent that happens to lead now. */
-export const agentOfEntry = (d: Docket, e: { actor?: Record<string, unknown>; data?: Record<string, unknown> }): DocketAgent | AgentRef | undefined => {
+export const agentOfEntry = (
+  d: Docket,
+  e: { actor?: Record<string, unknown>; data?: Record<string, unknown> },
+): DocketAgent | AgentRef | undefined => {
   const block = entryBlock(e);
-  if (block) return d.agents?.slice().reverse().find((a) => a.block === block) ?? ((d.agents?.length ?? 0) > 1 ? undefined : d.agent);
+  if (block)
+    return (
+      d.agents
+        ?.slice()
+        .reverse()
+        .find((a) => a.block === block) ??
+      ((d.agents?.length ?? 0) > 1 ? undefined : d.agent)
+    );
   return (d.agents?.length ?? 0) > 1 ? undefined : d.agent;
 };
 
 /** The pane an entry names as its agent's, if any. */
-export const entryBlock = (e: { actor?: Record<string, unknown>; data?: Record<string, unknown> }): string | undefined =>
-  (e.data?.block as string | undefined) || ((e.data?.agent as { block?: string } | undefined)?.block) || (e.actor?.block as string | undefined) || undefined;
+export const entryBlock = (e: {
+  actor?: Record<string, unknown>;
+  data?: Record<string, unknown>;
+}): string | undefined =>
+  (e.data?.block as string | undefined) ||
+  (e.data?.agent as { block?: string } | undefined)?.block ||
+  (e.actor?.block as string | undefined) ||
+  undefined;
 
 /** Whether a prompt can be answered where it's shown cut short: an older hub doesn't say, so answerable. */
-export const quick = (l?: Live | null): boolean => !!l?.answerable && (l.short ?? true);
+export const quick = (l?: Live | null): boolean =>
+  !!l?.answerable && (l.short ?? true);
+
+/** A permission prompt that says nothing of what it asks, said plainly
+ *  (never a blank card); null when it has words. */
+export function wordlessAsk(
+  l?: Live | null,
+  app?: string | null,
+): string | null {
+  if (
+    !l ||
+    l.state !== "blocked" ||
+    l.kind !== "permission" ||
+    (l.msg ?? "").trim()
+  )
+    return null;
+  return `${l.host ? `${l.host}'s agent` : appName(app ?? l.app)} asks permission; it didn't say for what`;
+}
 
 /** The runtimes the hub follows now, for people: "Herdr and Rex". */
-export const followedRuntimes = (s?: { runtimes?: RuntimeLink[] } | null): string => {
-  const on = s?.runtimes ? orderRuntimes(s.runtimes).filter((r) => r.connected).map((r) => r.title) : ["Herdr"];
+export const followedRuntimes = (
+  s?: { runtimes?: RuntimeLink[] } | null,
+): string => {
+  const on = s?.runtimes
+    ? orderRuntimes(s.runtimes)
+        .filter((r) => r.connected)
+        .map((r) => r.title)
+    : ["Herdr"];
   return on.length ? on.join(" and ") : "Herdr or Rex";
 };
 
 /** Where new agents open, for people. */
-export const spawnRuntime = (s?: { runtimes?: RuntimeLink[] } | null): string => s?.runtimes?.find((r) => r.spawn)?.title ?? "Herdr";
+export const spawnRuntime = (s?: { runtimes?: RuntimeLink[] } | null): string =>
+  s?.runtimes?.find((r) => r.spawn)?.title ?? "Herdr";
 
 export type Live = {
   block: string;
@@ -235,7 +346,13 @@ export type Docket = {
   /** The pane of the agent shown first: the one that needs you most. */
   lead?: string | null;
   quick: boolean;
-  intent?: { body: string; source: string; by: string; at: string; seq: number };
+  intent?: {
+    body: string;
+    source: string;
+    by: string;
+    at: string;
+    seq: number;
+  };
   intent_versions?: number;
   linear?: LinearRef;
   /** Other issues linked beside it: a PR can address more than one. */
@@ -246,7 +363,10 @@ export type Docket = {
   /** Closed with nothing witnessed behind it: your reason. */
   closed_on?: string | null;
   /** Its witnessed checks, the latest of each. */
-  checks?: Record<string, { ok: boolean; head: string; at: string; required: boolean }> | null;
+  checks?: Record<
+    string,
+    { ok: boolean; head: string; at: string; required: boolean }
+  > | null;
   /** A local docket that was shared: the shared docket it went on as (`ACME-31`). */
   shared_as?: string | null;
   /** A shared docket: who shared it, and from which of their dockets (`jordan/D-12`). */
@@ -296,7 +416,12 @@ export type VerdictView = {
 export type Evidence = {
   /** Its intent has acceptance items, so done needs evidence. */
   needs: boolean;
-  evidence: { how: "witnessed" | "checkable"; what: string; seq?: number | null; at?: string | null }[];
+  evidence: {
+    how: "witnessed" | "checkable";
+    what: string;
+    seq?: number | null;
+    at?: string | null;
+  }[];
   checks: CheckRun[];
   repo?: string | null;
   configured: { name: string; run: string; required: boolean }[];
@@ -310,7 +435,15 @@ export type Evidence = {
 export type Attention = {
   docket?: string | null;
   title: string;
-  kind: "build" | "review" | "failing" | "held" | "long" | "quiet" | "word" | string;
+  kind:
+    | "build"
+    | "review"
+    | "failing"
+    | "held"
+    | "long"
+    | "quiet"
+    | "word"
+    | string;
   text: string;
   at?: string | null;
   /** Where it's settled, when that isn't a docket (a memory conflict: its memory). */
@@ -350,7 +483,13 @@ export type LinearIssue = {
 
 /** Linear's state type as a docket status, for the icon. */
 export const linearStatus = (t?: string | null) =>
-  t === "started" ? "in_progress" : t === "completed" ? "done" : t === "canceled" ? "dropped" : "todo";
+  t === "started"
+    ? "in_progress"
+    : t === "completed"
+      ? "done"
+      : t === "canceled"
+        ? "dropped"
+        : "todo";
 
 export type Ask = {
   docket: string;
@@ -380,7 +519,13 @@ export type Msg = {
   choice?: string | null;
   status: string;
   created_at: string;
-  preview?: { url: string; local: string; https_port: number; app_port: number; down?: string } | null;
+  preview?: {
+    url: string;
+    local: string;
+    https_port: number;
+    app_port: number;
+    down?: string;
+  } | null;
 };
 
 /** One round of a PR's review, as its history records it. */
@@ -396,7 +541,16 @@ export type ReviewRound = {
   merge_risk?: string | null;
   checker_effort?: string | null;
   tokens?: { total?: number } | null;
-  reviewers?: Record<string, { drafted?: number; kept?: number; only?: number; effort?: string | null; tokens?: number }> | null;
+  reviewers?: Record<
+    string,
+    {
+      drafted?: number;
+      kept?: number;
+      only?: number;
+      effort?: string | null;
+      tokens?: number;
+    }
+  > | null;
 };
 
 /** A PR in the Review protocol. */
@@ -429,11 +583,22 @@ export type ReviewPr = {
   history: ReviewRound[];
   /** The checked review of the round in progress, once it's written. */
   /** The checked review, in brief; `digest` names its exact text, so a post is of what you saw. */
-  draft?: { event: string; verdict?: string | null; blocking: number; non_blocking: number; merge_risk?: string | null; digest?: string } | null;
+  draft?: {
+    event: string;
+    verdict?: string | null;
+    blocking: number;
+    non_blocking: number;
+    merge_risk?: string | null;
+    digest?: string;
+  } | null;
   /** How a checked review posts in this PR's repo now: `ask`, `auto` or `rule`. */
   post?: "ask" | "auto" | "rule" | null;
   /** Under a rule, what the hub decided for this round's checked review, and why; `refused` if its post was. */
-  post_decision?: { auto: boolean; why: string; refused?: string | null } | null;
+  post_decision?: {
+    auto: boolean;
+    why: string;
+    refused?: string | null;
+  } | null;
 };
 
 /** A docket's Build. */
@@ -451,14 +616,24 @@ export type BuildTask = {
   plan_version: number;
   check_n: number;
   fix_used: number;
-  last_check?: { n: number; verdict: string; summary?: string; findings?: { id: string; severity: string; what: string }[] } | null;
+  last_check?: {
+    n: number;
+    verdict: string;
+    summary?: string;
+    findings?: { id: string; severity: string; what: string }[];
+  } | null;
   checked_head?: string | null;
   pushed_head?: string | null;
   pr_number?: number | null;
   pr_url?: string | null;
   builder: { agent?: string; effort?: string | null };
   checker: { agent?: string; effort?: string | null };
-  decisions: { id: string; question: string; answered: boolean; label?: string | null }[];
+  decisions: {
+    id: string;
+    question: string;
+    answered: boolean;
+    label?: string | null;
+  }[];
   asks: string[];
   why?: string | null;
   start_error?: string | null;
@@ -471,13 +646,25 @@ export type BuildTask = {
   /** Things open on the PR waiting on "address it?". */
   pending?: number | null;
   /** Reviewers who review the branch blind before the PR opens. */
-  prereview?: { n: number; reviewers?: string[] | null; blocking?: number | null; non_blocking?: number | null } | null;
+  prereview?: {
+    n: number;
+    reviewers?: string[] | null;
+    blocking?: number | null;
+    non_blocking?: number | null;
+  } | null;
 };
 
 export type BuildStatus = {
   paused: boolean;
   doing?: string | null;
-  config?: { path?: string | null; repos: string[]; builder: string; checker: string; gates: Record<string, string>; max_tasks: number } | null;
+  config?: {
+    path?: string | null;
+    repos: string[];
+    builder: string;
+    checker: string;
+    gates: Record<string, string>;
+    max_tasks: number;
+  } | null;
   config_error?: string | null;
   tasks: BuildTask[];
 };
@@ -510,7 +697,6 @@ export type ReviewStatus = {
   rex_reviewer_running: boolean;
   prs: ReviewPr[];
 };
-
 
 export type ReviewRef = {
   key: string;
@@ -560,21 +746,48 @@ export type HubState = {
 
 /** This hub's workspace, as `/api/team` and `/api/state` serve it (src/team/member.rs `status`). */
 export type TeamStatus = {
-  workspace: { name: string; prefix: string; url: string; id: string; you: string } | null;
+  workspace: {
+    name: string;
+    prefix: string;
+    url: string;
+    id: string;
+    you: string;
+  } | null;
   online?: boolean;
   error?: string | null;
-  members?: { handle: string; name: string; role: "admin" | "member"; login?: string | null; active: boolean; joined_at: string; you: boolean }[];
+  members?: {
+    handle: string;
+    name: string;
+    role: "admin" | "member";
+    login?: string | null;
+    active: boolean;
+    joined_at: string;
+    you: boolean;
+  }[];
   dockets?: {
     id: string;
     title?: string | null;
     status?: Docket["status"] | null;
     owners: string[];
     members: string[];
-    agents?: { member?: string | null; app: string; pane: string; role?: string | null }[] | null;
+    agents?:
+      | {
+          member?: string | null;
+          app: string;
+          pane: string;
+          role?: string | null;
+        }[]
+      | null;
     halted?: string | null;
   }[];
   aliases?: Record<string, string>;
-  outbox?: { n: number; docket: string; status: "queued" | "held" | "refused"; why?: string | null; at: string }[];
+  outbox?: {
+    n: number;
+    docket: string;
+    status: "queued" | "held" | "refused";
+    why?: string | null;
+    at: string;
+  }[];
   halted?: Record<string, string>;
   log?: { entries: number; head: string };
 };
@@ -596,7 +809,12 @@ export type EntryView = {
 };
 
 /** The record as the record view reads it: each entry with its key, mark and problems. */
-export type RecordEntry = EntryView & { blobs: string[]; replaces?: string | null; keyid?: string | null; problems: string[] };
+export type RecordEntry = EntryView & {
+  blobs: string[];
+  replaces?: string | null;
+  keyid?: string | null;
+  problems: string[];
+};
 export type RecordView = {
   docket: string;
   title: string;
@@ -654,7 +872,12 @@ export type Proposal = {
   quote_found: boolean;
   why?: string | null;
   status: "open" | "applied" | "ignored";
-  outcome?: { seq: number; at: string; applied?: { docket?: string; did?: string } | null; edited?: Record<string, unknown> | null };
+  outcome?: {
+    seq: number;
+    at: string;
+    applied?: { docket?: string; did?: string } | null;
+    edited?: Record<string, unknown> | null;
+  };
 };
 
 /** A call kept on a docket: its proposals and how the Listener's reading went (src/calls.rs `view`). */
@@ -663,11 +886,25 @@ export type CallView = {
   call: number;
   title: string;
   at: string;
-  listening: { state: "started" | "done" | "failed" | "stopped" | null; at?: string; why?: string | null; left_out?: string[] | null; proposals?: number | null };
+  listening: {
+    state: "started" | "done" | "failed" | "stopped" | null;
+    at?: string;
+    why?: string | null;
+    left_out?: string[] | null;
+    proposals?: number | null;
+  };
   proposals: Proposal[];
 };
 
-export type DocketPage = { docket: Docket; entries: EntryView[]; verify: Verify; queued?: { id: number; body: string; at: string }[]; decisions?: Decision[]; evidence?: Evidence; calls?: CallView[] };
+export type DocketPage = {
+  docket: Docket;
+  entries: EntryView[];
+  verify: Verify;
+  queued?: { id: number; body: string; at: string }[];
+  decisions?: Decision[];
+  evidence?: Evidence;
+  calls?: CallView[];
+};
 
 /** A refusal from the hub: its sentence, and its status (409: not now, or not on what was said). */
 export type ApiError = Error & { status?: number; body?: unknown };
@@ -681,7 +918,10 @@ async function handle<T>(res: Response): Promise<T> {
     /* not JSON */
   }
   if (!res.ok) {
-    const msg = typeof body === "object" && body && "error" in body ? String((body as { error: unknown }).error) : text;
+    const msg =
+      typeof body === "object" && body && "error" in body
+        ? String((body as { error: unknown }).error)
+        : text;
     const err: ApiError = new Error(msg || `${res.status}`);
     err.status = res.status;
     err.body = body;
@@ -708,7 +948,9 @@ export async function getText(path: string): Promise<string> {
 }
 
 export async function get<T>(path: string): Promise<T> {
-  return handle<T>(await fetch(path, { headers: { Accept: "application/json" } }));
+  return handle<T>(
+    await fetch(path, { headers: { Accept: "application/json" } }),
+  );
 }
 
 export async function post<T>(path: string, body: unknown = {}): Promise<T> {
@@ -722,7 +964,15 @@ export async function post<T>(path: string, body: unknown = {}): Promise<T> {
 }
 
 export const appName = (app?: string | null) =>
-  app === "claude-code" ? "Claude Code" : app === "codex" ? "Codex" : app === "agy" ? "Antigravity" : app === "pi" ? "Pi" : app || "Agent";
+  app === "claude-code"
+    ? "Claude Code"
+    : app === "codex"
+      ? "Codex"
+      : app === "agy"
+        ? "Antigravity"
+        : app === "pi"
+          ? "Pi"
+          : app || "Agent";
 
 /** The agents Wheelhouse starts (src/start.rs), in the order its pickers show them. */
 export const startApps = ["claude-code", "codex", "agy", "pi"] as const;
@@ -730,34 +980,60 @@ export type StartApp = (typeof startApps)[number];
 
 /** The agent to start on a docket: the kind already on it, else Claude Code. */
 export const startAppFor = (app?: string | null): StartApp =>
-  app === "antigravity" ? "agy" : (startApps as readonly string[]).includes(app ?? "") ? (app as StartApp) : "claude-code";
+  app === "antigravity"
+    ? "agy"
+    : (startApps as readonly string[]).includes(app ?? "")
+      ? (app as StartApp)
+      : "claude-code";
 
 /** An agent's app from the name a message gives it (`from_app`: "Codex"). */
-export const appOfName = (name?: string | null): string => startApps.find((a) => appName(a) === name) ?? "claude-code";
+export const appOfName = (name?: string | null): string =>
+  startApps.find((a) => appName(a) === name) ?? "claude-code";
 
 /** On a shared docket (docs/teams.md), the teammate an entry's writer
  * belongs to (`sam`, `hub@sam`, `codex@sam`); null when it's yours, or the
  * docket isn't shared. `me` is your handle in the workspace. */
-export function mateOf(actor: { type: string; id: unknown }, docket: string, me?: string | null): string | null {
+export function mateOf(
+  actor: { type: string; id: unknown },
+  docket: string,
+  me?: string | null,
+): string | null {
   // On a fleet docket (`D-12`, `S-3`) what follows `@` is a Mac, never a teammate.
   if (isFleetDocket(docket)) return null;
   const id = String(actor.id);
-  const member = id.includes("@") ? id.split("@").pop() : actor.type === "person" ? id : undefined;
+  const member = id.includes("@")
+    ? id.split("@").pop()
+    : actor.type === "person"
+      ? id
+      : undefined;
   return member && member !== "local" && member !== me ? member : null;
 }
 
 /** Who wrote an entry, in words: "You", "sam", "Codex", "sam's Codex", "Wheelhouse". */
-export function actorName(actor: { type: string; id: unknown }, docket: string, me?: string | null): string {
+export function actorName(
+  actor: { type: string; id: unknown },
+  docket: string,
+  me?: string | null,
+): string {
   const mate = mateOf(actor, docket, me);
   if (actor.type === "person") return mate ?? "You";
   const whose = mate ? `${mate}'s ` : "";
-  if (actor.type === "agent") return whose + appName(String(actor.id).split("@")[0]);
+  if (actor.type === "agent")
+    return whose + appName(String(actor.id).split("@")[0]);
   return whose + "Wheelhouse";
 }
 
 /** Every lost runtime (installed, disconnected) that still has agents, Herdr first.
  * `text` fits one sidebar line ("Herdr lost · 2 agents"); `detail` carries the full reason. */
-export function lostRuntimes(s?: Pick<HubState, "runtimes"> | null): { name: RuntimeName; title: string; agents: number; text: string; detail: string }[] {
+export function lostRuntimes(
+  s?: Pick<HubState, "runtimes"> | null,
+): {
+  name: RuntimeName;
+  title: string;
+  agents: number;
+  text: string;
+  detail: string;
+}[] {
   if (!s?.runtimes) return [];
   return orderRuntimes(s.runtimes)
     .filter((r) => r.installed && !r.connected && r.agents > 0)
@@ -775,26 +1051,66 @@ export function lostRuntimes(s?: Pick<HubState, "runtimes"> | null): { name: Run
 
 /** The footer's line: every lost runtime that still has agents, else a down
  * spawn runtime (or all down), else the runtimes followed. Older hubs only say Rex's. */
-export function connLine(s: Pick<HubState, "rex" | "runtimes">): { ok: boolean; text: string; title?: string; warn?: boolean } {
+export function connLine(s: Pick<HubState, "rex" | "runtimes">): {
+  ok: boolean;
+  text: string;
+  title?: string;
+  warn?: boolean;
+} {
   const rs = orderRuntimes(
-    s.runtimes ?? [{ name: "rex" as const, title: "Rex", connected: s.rex.connected, error: s.rex.error, installed: true, agents: 0, spawn: true }],
+    s.runtimes ?? [
+      {
+        name: "rex" as const,
+        title: "Rex",
+        connected: s.rex.connected,
+        error: s.rex.error,
+        installed: true,
+        agents: 0,
+        spawn: true,
+      },
+    ],
   );
   const lost = lostRuntimes({ runtimes: rs });
   if (lost.length) {
     const text = lost.map((r) => r.text).join("; ");
     const detail = lost.map((r) => r.detail).join("; ");
-    return { ok: false, warn: true, text, title: `${detail} (open Settings › Runtime)` };
+    return {
+      ok: false,
+      warn: true,
+      text,
+      title: `${detail} (open Settings › Runtime)`,
+    };
   }
-  const down = rs.find((r) => r.installed && !r.connected && (r.spawn || rs.every((x) => !x.connected)));
+  const down = rs.find(
+    (r) =>
+      r.installed && !r.connected && (r.spawn || rs.every((x) => !x.connected)),
+  );
   if (down) {
     const err = down.error?.trim();
-    const text = err && err.toLowerCase().includes(down.title.toLowerCase()) ? err : `${down.title}: ${err || "connecting"}`;
-    return { ok: false, warn: true, text, title: `${text} (open Settings › Runtime)` };
+    const text =
+      err && err.toLowerCase().includes(down.title.toLowerCase())
+        ? err
+        : `${down.title}: ${err || "connecting"}`;
+    return {
+      ok: false,
+      warn: true,
+      text,
+      title: `${text} (open Settings › Runtime)`,
+    };
   }
   const on = rs.filter((r) => r.connected).map((r) => r.title);
-  if (!on.length) return { ok: false, text: `${spawnRuntime(s)} isn't installed`, title: "Open Settings › Runtime" };
+  if (!on.length)
+    return {
+      ok: false,
+      text: `${spawnRuntime(s)} isn't installed`,
+      title: "Open Settings › Runtime",
+    };
   // Two fit the sidebar's footer as "Herdr · Rex"; the title says it whole.
-  return { ok: true, text: on.length > 1 ? on.join(" · ") : `Following ${on[0]}`, title: `Following ${on.join(" and ")}` };
+  return {
+    ok: true,
+    text: on.length > 1 ? on.join(" · ") : `Following ${on[0]}`,
+    title: `Following ${on.join(" and ")}`,
+  };
 }
 
 /**

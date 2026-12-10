@@ -870,7 +870,7 @@ struct FleetMessageCard: View {
     @State private var busy: String?
 
     var body: some View {
-        let off = m.away || busy != nil
+        let off = !m.answerableHere || busy != nil
         VStack(alignment: .leading, spacing: compact ? 6 : 10) {
             // In an Inbox row, the row says who and what: only the words and the buttons.
             if !compact {
@@ -895,6 +895,12 @@ struct FleetMessageCard: View {
             }
             if m.cut { Text("Cut short here: read it whole on \(m.node).").font(.system(size: 11.5)).foregroundStyle(K.muted) }
             if m.away { Text("\(Fleet.waitingOn(m.node)): you can answer once it's back.").font(.system(size: 11.5)).foregroundStyle(K.muted) }
+            if !m.away, !m.answers {
+                Text("\(m.node) doesn't take this Mac's answers: answer it on \(m.node), or add this Mac to fleet.answer in its settings.")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(K.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if !m.options.isEmpty {
                 HStack(spacing: 6) {
                     ForEach(Array(m.options.enumerated()), id: \.offset) { i, o in
@@ -908,7 +914,7 @@ struct FleetMessageCard: View {
                 .controlSize(.small)
                 .disabled(off)
             }
-            if !compact, !m.away {
+            if !compact, m.answerableHere {
                 HStack(alignment: .bottom, spacing: 8) {
                     Editor(text: $text, placeholder: m.options.isEmpty ? "Reply to \(m.who)…" : "Add words to your choice, or answer in your own…", minHeight: 20, maxHeight: 140, focus: false, onSubmit: { send(nil) })
                         .padding(7)
@@ -925,7 +931,7 @@ struct FleetMessageCard: View {
     }
 
     private func send(_ choice: String?) {
-        guard !m.away, busy == nil, choice != nil || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        guard m.answerableHere, busy == nil, choice != nil || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         busy = choice ?? "reply"
         Task {
             if await store.replyThere(m, text, choice: choice) { text = "" }

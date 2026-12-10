@@ -110,6 +110,12 @@ struct Live: Hashable {
     /// Another Mac's prompt answered only there (no words to check from
     /// here): that Mac.
     var answerOn: String? { j["answer_on"].text }
+    /// A permission prompt that says nothing of what it asks, said plainly
+    /// (never a blank card); nil when it has words.
+    func wordlessAsk(app: String? = nil) -> String? {
+        guard state == .blocked, kind == "permission", (msg ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return "\(host.map { "\($0)'s agent" } ?? appName(app ?? self.app)) asks permission; it didn't say for what"
+    }
     /// The machine it runs on (a Rex host, a Herdr machine, another Mac),
     /// none for this Mac.
     var host: String? { j["host"].text }
@@ -435,6 +441,11 @@ struct FleetMessage: Hashable, Identifiable {
     var createdAt: String? { j["created_at"].text }
     /// That Mac isn't heard from: greyed, nothing to press.
     var away: Bool { j["away"].bool }
+    /// Whether that Mac takes this one's answers (fleet.answer there): if
+    /// not, nothing to press.
+    var answers: Bool { j["answers"].bool || j["answers"].isNull }
+    /// Whether it can be answered from here now.
+    var answerableHere: Bool { !away && answers }
     var who: String { "\(fromApp.map(appName) ?? from) on \(node)" }
     var title: String {
         subject ?? body.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.first { !$0.isEmpty } ?? "A message from \(node)"

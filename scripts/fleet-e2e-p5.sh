@@ -67,6 +67,43 @@ code=$(approve_from_mbp "$seen" "$n2")
 blocked_on_studio_clear
 ok "a changed prompt, one asked again, a reused nonce and an expired call refused, nothing pressed; the fresh one pressed once and recorded"
 
+step "a prompt with no words across Macs: approved once by its record and generation; with no record id, answered on its Mac"
+wordless_on_studio() { # id at [msg]
+  host_world studio --arg id "$1" --arg at "$2" --arg m "${3-}" '(.sessions[].windows[].blocks[] | select(.block_id == "block:agent-1") | .records) =
+    [{state: "blocked", kind: "permission", app: "claude-code", updated_at: $at} + (if $id == "" then {} else {id: $id} end) + (if $m == "" then {} else {msg: $m} end)]'
+}
+later() { date -u -v+"$1"S +%Y-%m-%dT%H:%M:%S.000Z 2>/dev/null || date -u -d "+$1 second" +%Y-%m-%dT%H:%M:%S.000Z; }
+at=$(later 3)
+wordless_on_studio "" "$at"
+until_ "mbp doesn't say to answer the studio's wordless prompt there: $(live_on_mbp)" shows '.state == "blocked" and .msg == null and (.answerable | not) and .answer_on == "studio"'
+wordless_on_studio perm-7 "$at"
+until_ "mbp doesn't offer the studio's wordless prompt: $(live_on_mbp)" shows '.state == "blocked" and .msg == null and .record == "perm-7" and .answerable and .answer_on == null'
+seen=$(live_on_mbp | jq -c '{record, updated_at: .since, msg, block}')
+before=$(pressed)
+# Asked again since: another generation, refused.
+wordless_on_studio perm-7 "$(later 4)"
+code=$(approve_from_mbp "$seen" "$(nonce)")
+[ "$code" = 409 ] && jq -e '.error | startswith("studio: The prompt changed since you saw it")' "$t/body" >/dev/null || fail "a wordless prompt asked again: $code $(cat "$t/body")"
+# Words now, at the same record and generation: not the prompt you saw.
+wordless_on_studio perm-7 "$at" "Bash: rm -rf ~"
+code=$(approve_from_mbp "$seen" "$(nonce)")
+[ "$code" = 409 ] && jq -e '.error | startswith("studio: The prompt changed since you saw it")' "$t/body" >/dev/null || fail "a prompt with words now: $code $(cat "$t/body")"
+[ "$(pressed)" = "$before" ] || fail "a key went in for a refused wordless approve: $(pressed), was $before"
+# The prompt you saw: pressed once, recorded as approved without words.
+wordless_on_studio perm-7 "$at"
+n3=$(nonce)
+code=$(approve_from_mbp "$seen" "$n3")
+[ "$code" = 200 ] && jq -e '.answer == "approve"' "$t/body" >/dev/null || fail "the wordless approve from mbp: $code $(cat "$t/body")"
+[ "$(pressed)" = "$(jq -c '. + [{block: "block:agent-1", keys: ["1"]}]' <<<"$before")" ] || fail "not one 1 on the studio: $(pressed), was $before"
+api "$(base studio)/api/dockets/$SD" | jq -e '[.entries[] | select(.kind == "approval" and .data.record == "perm-7")] | length == 1 and (.[0] | .body == null and .data.wordless == true and .data.node == "mbp")' >/dev/null ||
+  fail "the wordless approval on the studio's record: $(api "$(base studio)/api/dockets/$SD" | jq -c '[.entries[] | select(.kind == "approval")]')"
+wordless_on_studio perm-7 "$at"
+code=$(approve_from_mbp "$seen" "$n3")
+[ "$code" = 409 ] && jq -e '.error | startswith("studio: This answer was sent already")' "$t/body" >/dev/null || fail "a wordless press sent twice: $code $(cat "$t/body")"
+[ "$(pressed)" = "$(jq -c '. + [{block: "block:agent-1", keys: ["1"]}]' <<<"$before")" ] || fail "a second key went in: $(pressed)"
+blocked_on_studio_clear
+ok "no record id: answer it on studio; asked again or with words now: refused, nothing pressed; the one you saw pressed once, recorded without words; twice: refused"
+
 step "presence: a peer unheard for 30 s shows asleep, with when it was last heard; awake again when it answers; display only"
 presence_of() { api "$(base "$1")/api/state" | jq -c --arg n "$2" '.presence[] | select(.node == $n)'; }
 until_ "mbp doesn't show the studio awake: $(presence_of mbp studio)" sh -c "curl -fsS -H 'x-wheelhouse: 1' $(base mbp)/api/state | jq -e '.presence[] | select(.node == \"studio\") | .awake and .last_heard > 0'"

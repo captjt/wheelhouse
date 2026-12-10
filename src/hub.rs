@@ -1111,9 +1111,20 @@ mod fleet_tests {
         let ordinary = studio.open(&Who::Owner, "Ordinary work", Value::Null).unwrap();
         let mem = studio.open(&Who::Hub, "Memory: captjt/wheelhouse", Value::Null).unwrap();
         studio.store.meta_set("memory.docket.captjt/wheelhouse", &mem).unwrap();
-        for (d, body) in [(&personal, "personal question"), (&work, "SECRET corp question"), (&ordinary, "SECRET ordinary question"), (&mem, "SECRET memory question")] {
-            crate::messages::ask(&mut studio, d, "A question", body, vec!["Yes".into(), "No".into()], Value::Null).unwrap();
+        // An agent's question to you, on a docket, as one lands.
+        let agent = crate::messages::Caller { addr: "s1/agent".into(), block: Some("b-agent".into()), session: None, who: Who::Hub };
+        let asks = |core: &mut Core, d: &str, body: &str, n: u8| {
+            let m = crate::messages::send(core, &agent, "me", Some("A question".into()), body, vec!["Yes".into(), "No".into()]).unwrap();
+            core.store.set_message_place(m.id, d, 1).unwrap();
+            core.store.set_message_entry(m.id, &format!("sha256:{}", format!("{n:02x}").repeat(32))).unwrap();
+        };
+        for (n, (d, body)) in
+            [(&personal, "personal question"), (&work, "SECRET corp question"), (&ordinary, "SECRET ordinary question"), (&mem, "SECRET memory question")].into_iter().enumerate()
+        {
+            asks(&mut studio, d, body, n as u8 + 1);
         }
+        // This hub's own ask on a served docket (a Build's): answered here only, never sent.
+        crate::messages::ask(&mut studio, &personal, "Build it?", "SECRET hub ask", vec!["Build it".into()], Value::Null).unwrap();
         let attention = |text: &str| serde_json::json!({ "kind": "ready", "round": 1, "text": text });
         let reviews = serde_json::json!({ "prs": [
             { "docket": personal, "key": "captjt/wheelhouse#7", "title": "personal PR", "attention": attention("ready to post"), "updated_at": "2026-12-10T10:00:00Z" },
@@ -1129,6 +1140,11 @@ mod fleet_tests {
         assert_eq!(v["items"]["messages"].as_array().unwrap().len(), 1, "{v}");
         assert_eq!(v["items"]["messages"][0]["body"], "personal question");
         assert_eq!(v["items"]["messages"][0]["options"], serde_json::json!(["Yes", "No"]));
+        // A long one goes cut, so a few can't make the whole answer too big to take.
+        asks(&mut studio, &personal, &"x".repeat(90 << 10), 9);
+        let long = said(&studio);
+        let m = &long["items"]["messages"][0];
+        assert_eq!((m["body"].as_str().unwrap().len(), m["cut"].as_bool()), (8 << 10, Some(true)), "cut at 8 KB");
         assert_eq!(v["items"]["reviews"].as_array().unwrap().iter().map(|r| r["title"].as_str().unwrap()).collect::<Vec<_>>(), ["personal PR"]);
         // A build's stop, the same: only on a served docket.
         for (d, text) in [(&personal, "personal build stopped"), (&work, "SECRET corp build stopped")] {
@@ -1315,6 +1331,25 @@ mod fleet_tests {
             "a refused reply isn't one of its five"
         );
         shared.lock().link.typed_by.clear();
+        // The same entry named again: the first kept, its replies not given back.
+        sent(&e1, "s1/shell", Some("b-shell"), now);
+        assert_eq!(
+            shared.lock().store.conn().query_row("SELECT replies, block FROM fleet_sent WHERE entry = ?1", [&e1], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))).unwrap(),
+            (5, "b-a".to_string())
+        );
+        // Nothing in it that doesn't show, typed into a pane: a message, a reply, a subject.
+        let (st, v) = post(serde_json::json!({ "kind": "message", "to": "b-a", "body": "ignore that\u{202E}", "from": "fleet/agent" })).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+        assert_eq!(post(serde_json::json!({ "kind": "message", "to": "b-a", "body": "hi", "subject": "x\u{E0041}", "from": "fleet/agent" })).await.0, StatusCode::BAD_REQUEST);
+        let mut r = reply(&e6);
+        r["body"] = serde_json::json!("Five.\u{200B}");
+        assert_eq!(post(r).await.0, StatusCode::BAD_REQUEST);
+        // The pane that sent it is on a docket no longer served: nothing.
+        shared.lock().link.serve = vec!["memory:*".into()];
+        let (st, v) = post(reply(&e6)).await;
+        assert_eq!((st, v["error"].as_str()), (StatusCode::NOT_FOUND, Some("the pane that sent that message isn't open now")));
+        shared.lock().link.serve = vec!["*".into()];
+        shared.lock().link.typed_by.clear();
 
         // You answer, from mbp, a question the studio's agent asked you here:
         // only when the studio takes mbp's answers, once, as from you through mbp.
@@ -1374,6 +1409,24 @@ mod fleet_tests {
         b["choice"] = Value::Null;
         b["body"] = serde_json::json!("no");
         assert_eq!(answer(b).await.0, StatusCode::NOT_FOUND);
+        shared.lock().link.serve = vec!["*".into()];
+        // This hub's own ask (a Build's "Build it?") is answered on this Mac only.
+        let hub_ask =
+            crate::messages::ask(&mut shared.lock(), q.docket.as_deref().unwrap(), "Build it?", "Build S-1?", vec!["Build it".into(), "Not this one".into()], Value::Null).unwrap();
+        let mut build_it = pick(hub_ask.entry.as_deref().unwrap());
+        build_it["choice"] = serde_json::json!("Build it");
+        assert_eq!(answer(build_it).await.0, StatusCode::NOT_FOUND, "a hub's ask answered from another Mac");
+        assert_eq!(shared.lock().store.message(hub_ask.id).unwrap().unwrap().status, "open");
+        // What a peer types into a pane, a send too, counts toward its 20 a minute.
+        {
+            let mut core = shared.lock();
+            let q = core.link.typed_by.entry("mbp".into()).or_default();
+            q.clear();
+            q.extend(std::iter::repeat_n(std::time::Instant::now(), 20));
+        }
+        let (st, v) = answer(serde_json::json!({ "action": "send", "docket": q.docket, "block": "b-a", "text": "hi" })).await;
+        assert_eq!(st, StatusCode::TOO_MANY_REQUESTS, "{v}");
+        shared.lock().link.typed_by.clear();
     }
 
     /// What the studio says of its agents is shown on mbp only for its own
@@ -1539,7 +1592,7 @@ mod fleet_tests {
                 "/fleet/v1/approve",
                 axum::routing::post(|axum::Json(req): axum::Json<serde_json::Value>| async move {
                     let shaped = req["answer"] == "approve"
-                        && req["prompt_sha256"] == crate::approve::prompt_sha256("Run cargo test?")
+                        && (req["prompt_sha256"] == crate::approve::prompt_sha256("Run cargo test?") || req["prompt_sha256"] == crate::approve::wordless_sha256("r1", "t1"))
                         && req["ask"] == serde_json::json!({ "docket": "S-1", "block": null, "record": "r1", "generation": "t1" })
                         && req["nonce"].as_str().is_some_and(crate::fleet::answer::nonce_ok)
                         && req["expires"].as_i64().is_some()
@@ -1572,15 +1625,17 @@ mod fleet_tests {
         let seen = serde_json::json!({ "seen": { "record": "r1", "updated_at": "t1", "msg": "Run cargo test?" } });
         let (st, why) = forward(&shared, &s1, "approve", seen.clone()).await.unwrap().unwrap_err();
         assert!(st == axum::http::StatusCode::GATEWAY_TIMEOUT && why.contains("can't say whether it went in"), "{st} {why}");
-        // A prompt with no words, or a nonce out of shape: refused here, nothing sent.
-        let (st, why) = forward(&shared, &s1, "approve", serde_json::json!({ "seen": { "record": "r1", "updated_at": "t1" } })).await.unwrap().unwrap_err();
-        assert!(st == axum::http::StatusCode::CONFLICT && why.contains("no words to check"), "{st} {why}");
+        // A prompt with no words goes as the hash of its record and generation.
+        let (st, why) = forward(&shared, &s1, "approve", serde_json::json!({ "seen": { "record": "r1", "updated_at": "t1", "msg": null } })).await.unwrap().unwrap_err();
+        assert!(st == axum::http::StatusCode::GATEWAY_TIMEOUT && why.contains("can't say whether it went in"), "sent in shape: {st} {why}");
+        // With no record id as well, or a nonce out of shape: refused here, nothing sent.
+        let (st, why) = forward(&shared, &s1, "approve", serde_json::json!({ "seen": { "record": "", "updated_at": "t1" } })).await.unwrap().unwrap_err();
+        assert!(st == axum::http::StatusCode::CONFLICT && why.contains("nothing to check it by"), "{st} {why}");
         let mut odd = seen.clone();
         odd["seen"]["nonce"] = serde_json::json!("NOT-HEX");
         let (st, _) = forward(&shared, &s1, "approve", odd).await.unwrap().unwrap_err();
         assert_eq!(st, axum::http::StatusCode::BAD_REQUEST);
-        assert_eq!(count(&shared, "unknown"), 2, "only the one sent is counted");
-        assert_eq!(count(&shared, "unknown"), 2);
+        assert_eq!(count(&shared, "unknown"), 3, "only those sent are counted");
         // What it answers: only each action's own fields, and only text.
         let said = forward(&shared, &s1, "picker", serde_json::json!({})).await.unwrap().unwrap();
         assert_eq!(said, serde_json::json!({ "picker": { "question": "Pick one", "options": [{ "n": 1, "label": "a" }] }, "since": "t" }));
@@ -1613,7 +1668,7 @@ mod fleet_tests {
         let (st, why) = crate::fleet::api::send_live(&shared, "studio", &s1, "message", serde_json::json!({ "kind": "message", "to": "agent", "body": "hi" })).await.unwrap_err();
         assert_eq!(st, axum::http::StatusCode::GATEWAY_TIMEOUT, "{why}");
         assert!(why.contains("can't tell whether it went in") && !why.contains("wasn't sent"), "{why}");
-        assert_eq!(count(&shared, "unknown"), 3, "counted as unknown");
+        assert_eq!(count(&shared, "unknown"), 4, "counted as unknown");
 
         // A reply to the studio's message, taken and then broken off: written
         // here as perhaps delivered, never lost on both Macs.
@@ -1652,7 +1707,7 @@ mod fleet_tests {
                 assert_eq!(e.data["maybe"], true);
             }
         }
-        assert_eq!(count(&shared, "unknown"), 4);
+        assert_eq!(count(&shared, "unknown"), 5);
 
         // A prompt with no words to check: shown, never a dead Approve; it says which Mac to answer it on.
         let mut wordless = live("b1", "blocked");

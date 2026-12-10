@@ -81,3 +81,11 @@ import Testing
     let ask = try #require(inbox.first { $0.kind == .blocked })
     #expect(ask.node == "studio" && ask.away)
 }
+
+@Test func aPermissionPromptWithNoWordsSaysSoPlainly() {
+    let ask = { (extra: [String: Any]) in Live(j: JSON(any: ["block": "b", "state": "blocked", "kind": "permission", "app": "claude-code"].merging(extra) { $1 })) }
+    #expect(ask(["host": "studio"]).wordlessAsk() == "studio's agent asks permission; it didn't say for what")
+    #expect(ask(["msg": "  "]).wordlessAsk() == "Claude Code asks permission; it didn't say for what")
+    #expect(ask(["msg": "Bash: ls"]).wordlessAsk() == nil)
+    #expect(ask(["kind": "question"]).wordlessAsk() == nil)
+}

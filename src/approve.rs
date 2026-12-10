@@ -43,6 +43,20 @@ pub fn prompt_sha256(msg: &str) -> String {
     crate::record::hex::encode(&sha2::Sha256::digest(msg.as_bytes()))
 }
 
+/// Whether a prompt says nothing of what it asks: no words, or only blanks
+/// (many of Claude Code's permission reports).
+pub fn wordless(msg: Option<&str>) -> bool {
+    msg.is_none_or(|m| m.trim().is_empty())
+}
+
+/// What another Mac's hub sends for a prompt with no words: the hash of
+/// that prompt's record and generation, marked as wordless. A NUL never
+/// passes in a prompt that's answered ([`plain`]), nor in a record or a
+/// generation, so no prompt's words hash the same.
+pub fn wordless_sha256(record: &str, generation: &str) -> String {
+    prompt_sha256(&format!("wheelhouse: a prompt with no words\0{record}\0{generation}\0"))
+}
+
 /// Keys that answer a permission prompt: `(approve, deny)`.
 type Keys = (&'static [&'static str], &'static [&'static str]);
 
@@ -141,8 +155,13 @@ fn describe(r: Option<&Record>) -> String {
 /// never matches.
 pub fn same_prompt(now: Option<&Record>, seen: &Seen) -> bool {
     // Its words: the text you saw, or (from another Mac) the hash of it,
-    // over a prompt that has words. Both, when both are given.
+    // over a prompt that has words. Both, when both are given. From another
+    // Mac, a prompt with none is told by its record and generation alone:
+    // only one with a record id, still wordless now.
     let words = |r: &Record| match &seen.prompt_sha256 {
+        Some(h) if wordless(r.msg.as_deref()) => {
+            !seen.record.is_empty() && r.id == seen.record && seen.msg.is_none() && seen.updated_at.as_deref().is_some_and(|g| wordless_sha256(&seen.record, g) == *h)
+        }
         Some(h) => r.msg.as_deref().is_some_and(|m| prompt_sha256(m) == *h) && (seen.msg.is_none() || r.msg == seen.msg),
         None => r.msg == seen.msg,
     };
@@ -278,6 +297,10 @@ pub async fn answer(shared: &Shared, docket: &str, approve: bool, seen: &Seen, v
         // Who decided: this Mac's owner, or what the other Mac says sent it.
         let by = via.map_or_else(|| json!(owner), |v| v.by.clone());
         let mut data = json!({ "decision": verb, "by": by, "kind": "permission", "record": seen.record, "keys": keys, "block": block });
+        // Answered with nothing said of what it asked: the record says so.
+        if wordless(live_msg.as_deref()) {
+            data["wordless"] = json!(true);
+        }
         if let Some(v) = via {
             v.mark(&mut data);
         }
@@ -339,6 +362,24 @@ mod tests {
         let both = Seen { msg: Some("Bash: rm".into()), ..hashed(prompt_sha256("Bash: ls")) };
         assert!(!same_prompt(Some(&rec("blocked", Some("permission"), "Bash: ls", "t1")), &both));
         assert_eq!(prompt_sha256("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        // From another Mac, a prompt with no words: told by its record and
+        // generation, only with a record id, and only while it's still wordless.
+        let quiet = |id: &str, at: &str, msg: Option<&str>| Record { id: id.into(), msg: msg.map(str::to_string), ..rec("blocked", Some("permission"), "", at) };
+        let by = |record: &str, h: String| Seen { record: record.into(), ..hashed(h) };
+        let seen = by("perm-7", wordless_sha256("perm-7", "t1"));
+        assert!(same_prompt(Some(&quiet("perm-7", "t1", None)), &seen));
+        assert!(same_prompt(Some(&quiet("perm-7", "t1", Some("  "))), &seen), "only blanks are no words");
+        assert!(!same_prompt(Some(&quiet("perm-7", "t2", None)), &seen), "asked again since");
+        assert!(!same_prompt(Some(&quiet("perm-8", "t1", None)), &seen), "another record");
+        assert!(!same_prompt(Some(&quiet("perm-7", "t1", Some("Bash: rm -rf ~"))), &seen), "it has words now");
+        assert!(!same_prompt(Some(&quiet("perm-7", "t1", None)), &by("perm-7", wordless_sha256("perm-7", "t2"))), "the hash of another generation");
+        assert!(!same_prompt(Some(&quiet("", "t1", None)), &by("", wordless_sha256("", "t1"))), "no record id: nothing to tell it by");
+        assert!(!same_prompt(Some(&quiet("perm-7", "t1", None)), &by("perm-7", prompt_sha256(""))), "the hash of no words isn't one");
+        assert!(!same_prompt(Some(&quiet("perm-7", "t1", None)), &Seen { msg: Some(String::new()), ..seen }), "words said, hash of none");
+        // No prompt's words hash as a wordless one: they'd carry a NUL, never plain.
+        let posing = "wheelhouse: a prompt with no words\0perm-7\0t1\0";
+        assert_eq!(prompt_sha256(posing), wordless_sha256("perm-7", "t1"));
+        assert!(!plain(Some(posing)));
     }
 
     #[test]

@@ -586,7 +586,7 @@ final class Store {
                 let name = a.map { d.several ? $0.label : appName($0.app) } ?? appName(d.agent?.app)
                 switch l.state {
                 case .blocked:
-                    items.append(InboxItem(kind: .blocked, docket: d, docketId: d.id, title: d.title, line: l.msg ?? "\(name) needs you", at: l.since, msg: nil, pr: nil, id: id, agent: a, live: l, node: node))
+                    items.append(InboxItem(kind: .blocked, docket: d, docketId: d.id, title: d.title, line: l.msg.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 } ?? l.wordlessAsk(app: a?.app) ?? "\(name) needs you", at: l.since, msg: nil, pr: nil, id: id, agent: a, live: l, node: node))
                 case .error where d.isOpen:
                     items.append(InboxItem(kind: .error, docket: d, docketId: d.id, title: d.title, line: l.msg ?? "Failed", at: l.since, msg: nil, pr: nil, id: id, agent: a, live: l, node: node))
                 case .done where d.isOpen:

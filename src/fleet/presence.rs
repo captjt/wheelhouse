@@ -28,6 +28,8 @@ const MAX_ITEMS: usize = 50;
 /// The most of a message's words that go to a peer: longer, it's cut, and
 /// read in full on the Mac it's on.
 const MAX_BODY: usize = 8 << 10;
+/// A review's or a build's text, at most.
+const MAX_TEXT: usize = 2000;
 
 /// What this hub knows of a peer's presence.
 #[derive(Clone, Debug, Default)]
@@ -148,12 +150,16 @@ pub fn own(core: &Core, reviews: &Value) -> anyhow::Result<Value> {
     let asks = super::answer::own_agents(core)?.iter().filter(|a| matches!(a["live"]["state"].as_str(), Some("blocked" | "error"))).count();
     let mut messages: Vec<Value> = core
         .store
-        .messages_where("to_addr = 'me' AND status = 'open' AND docket IS NOT NULL AND entry IS NOT NULL", [])?
+        .messages_where("to_addr = 'me' AND status = 'open' AND docket IS NOT NULL AND entry IS NOT NULL AND from_addr <> ?1", [crate::messages::HUB])?
         .into_iter()
         .filter(|m| m.docket.as_deref().is_some_and(|d| served.has(core, d)))
         .map(|m| {
+            // Its agents' asks only: never this hub's own (a Build's "Build
+            // it?"), which are answered on this Mac. Cut here, so a few long
+            // ones can't make the whole answer too big to take.
             let v = crate::messages::view(core, &m);
-            json!({ "entry": m.entry, "docket": m.docket, "from": v["from"], "from_app": v["from_app"], "subject": m.subject, "body": m.body, "options": m.options, "created_at": m.created_at })
+            let (body, cut) = cut_at(&m.body, MAX_BODY);
+            json!({ "entry": m.entry, "docket": m.docket, "from": v["from"], "from_app": v["from_app"], "subject": m.subject, "body": body, "cut": cut, "options": m.options, "created_at": m.created_at })
         })
         .collect();
     messages.reverse();
@@ -163,14 +169,35 @@ pub fn own(core: &Core, reviews: &Value) -> anyhow::Result<Value> {
         .into_iter()
         .flatten()
         .filter(|p| !p["attention"].is_null() && p["docket"].as_str().is_some_and(|d| served.has(core, d)))
-        .map(|p| json!({ "docket": p["docket"], "key": p["key"], "title": p["title"], "attention": { "kind": p["attention"]["kind"], "round": p["attention"]["round"], "text": p["attention"]["text"] }, "updated_at": p["updated_at"] }))
+        .map(|p| {
+            let text = p["attention"]["text"].as_str().map(|t| cut_at(t, MAX_TEXT).0);
+            json!({ "docket": p["docket"], "key": p["key"], "title": p["title"], "attention": { "kind": p["attention"]["kind"], "round": p["attention"]["round"], "text": text }, "updated_at": p["updated_at"] })
+        })
         .collect();
     out_reviews.truncate(MAX_ITEMS);
     // A build's stop lives in this hub's memory, not on the record the peer holds.
-    let builds: Vec<Value> =
-        core.build.attention.iter().filter(|(d, _)| served.has(core, d)).take(MAX_ITEMS).map(|(d, a)| json!({ "docket": d, "kind": a.kind, "text": a.text })).collect();
+    let builds: Vec<Value> = core
+        .build
+        .attention
+        .iter()
+        .filter(|(d, _)| served.has(core, d))
+        .take(MAX_ITEMS)
+        .map(|(d, a)| json!({ "docket": d, "kind": a.kind, "text": cut_at(&a.text, MAX_TEXT).0 }))
+        .collect();
     let items = json!({ "messages": messages, "reviews": out_reviews, "builds": builds });
     Ok(json!({ "node": core.fleet.node(), "time": link::now_ms(), "commit": env!("WH_COMMIT"), "live": super::answer::LIVE, "asks": asks, "items": items }))
+}
+
+/// At most `max` bytes of `t`, cut at a character; and whether it was cut.
+fn cut_at(t: &str, max: usize) -> (String, bool) {
+    if t.len() <= max {
+        return (t.to_string(), false);
+    }
+    let mut end = max;
+    while !t.is_char_boundary(end) {
+        end -= 1;
+    }
+    (t[..end].to_string(), true)
 }
 
 /// Text a peer sent for show: only text, at most `max` bytes (cut at a
@@ -206,7 +233,7 @@ pub fn items_from(core: &Core, node: &str, v: &Value) -> Items {
             let docket = its(&m["docket"])?;
             let entry = m["entry"].as_str().filter(|e| e.len() == 71 && e.starts_with("sha256:") && e[7..].bytes().all(|b| b.is_ascii_hexdigit()))?;
             let body = m["body"].as_str()?;
-            let cut = body.len() > MAX_BODY;
+            let cut = m["cut"] == true || body.len() > MAX_BODY;
             let options: Vec<String> =
                 m["options"].as_array().into_iter().flatten().take(10).filter_map(|o| shown_text(o, 200)).filter(|o| !o.is_empty() && !o.contains('\n')).collect();
             let title = core.store.state(&docket).ok().flatten().map(|s| s.title);
@@ -228,7 +255,7 @@ pub fn items_from(core: &Core, node: &str, v: &Value) -> Items {
             let a = &r["attention"];
             Some(json!({
                 "node": node, "docket": docket, "key": shown_text(&r["key"], 200), "title": shown_text(&r["title"], 300),
-                "attention": { "kind": word(&a["kind"], 40), "round": a["round"].as_u64(), "text": shown_text(&a["text"], 2000) },
+                "attention": { "kind": word(&a["kind"], 40), "round": a["round"].as_u64(), "text": shown_text(&a["text"], MAX_TEXT) },
                 "updated_at": word(&r["updated_at"], 40),
             }))
         })
@@ -238,7 +265,7 @@ pub fn items_from(core: &Core, node: &str, v: &Value) -> Items {
         .into_iter()
         .flatten()
         .take(MAX_ITEMS)
-        .filter_map(|b| Some(json!({ "node": node, "docket": its(&b["docket"])?, "kind": word(&b["kind"], 40), "text": shown_text(&b["text"], 2000)? })))
+        .filter_map(|b| Some(json!({ "node": node, "docket": its(&b["docket"])?, "kind": word(&b["kind"], 40), "text": shown_text(&b["text"], MAX_TEXT)? })))
         .collect();
     Items { messages, reviews, builds }
 }
@@ -265,11 +292,14 @@ pub fn attention(core: &Core) -> Vec<Value> {
 pub fn items(core: &Core) -> Value {
     let now = link::now_ms();
     let (mut messages, mut reviews) = (Vec::new(), Vec::new());
-    for p in core.link.presence.values().filter(|p| !let_go(p, now)) {
+    for (node, p) in core.link.presence.iter().filter(|(_, p)| !let_go(p, now)) {
         let away = !awake_at(p, now);
+        // Whether that Mac takes this one's answers: if not, nothing to press here.
+        let answers = super::answer::takes_answers(core, node);
         for m in &p.items.messages {
             let mut m = m.clone();
             m["away"] = json!(away);
+            m["answers"] = json!(answers);
             messages.push(m);
         }
         for r in &p.items.reviews {
@@ -296,9 +326,14 @@ pub fn answered(core: &mut Core, node: &str, entry: &str) {
 /// Ask a peer its presence every [`POLL`], for as long as it's a peer.
 pub async fn watch(shared: Shared, node: String) {
     loop {
+        let asked = link::now_ms();
         let got = super::follow::call_raw(&shared, &node, "GET", "/fleet/v1/presence", None, MAX_PRESENCE).await.ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
         {
             let mut core = shared.lock();
+            // Heard, but its answer not taken (too big, out of shape): what
+            // it said before isn't kept as if it were still so.
+            let heard_now = core.link.presence.get(&node).and_then(|p| p.last_heard).is_some_and(|t| t >= asked);
+            let got = got.or_else(|| heard_now.then(|| json!({})));
             if let Some(v) = got {
                 let asks = v["asks"].as_u64().map(|n| n.min(MAX_ASKS));
                 let items = items_from(&core, &node, &v["items"]);

@@ -305,7 +305,7 @@ struct InboxScreen: View {
             }
         // A message with options: 1 to 6 picks one, respecting Revise-with-words & Discard 5s undo.
         default:
-            if let n = Int(press.characters), let fm = item?.fleetMsg, !fm.away, n >= 1, n <= fm.options.count {
+            if let n = Int(press.characters), let fm = item?.fleetMsg, fm.answerableHere, n >= 1, n <= fm.options.count {
                 Task { _ = await store.replyThere(fm, "", choice: fm.options[n - 1]) }
                 return .handled
             }
@@ -685,7 +685,9 @@ struct InboxRow: View {
                         AnswerButtons(d: d, block: d.blockFor(it.agent), live: it.live, small: true)
                     } else if l.answerable {
                         VStack(alignment: .leading, spacing: 5) {
-                            if let msg = l.msg, !msg.isEmpty {
+                            if let w = l.wordlessAsk(app: it.agent?.app) {
+                                Text(w).font(.system(size: 11.5)).foregroundStyle(K.text2)
+                            } else if let msg = l.msg, !msg.isEmpty {
                                 Text(msg)
                                     .font(.system(size: 11.5, design: .monospaced))
                                     .foregroundStyle(K.text2)

@@ -498,7 +498,9 @@ struct DocketBody: View {
                                 if d.several { StaleChip(live: l, reason: reason) }
                             }
                             QuestionPicker(id: d.id, block: block, live: l) {
-                                if let m = l.msg { Text(m).font(.system(size: 12.5, design: .monospaced)).foregroundStyle(K.text2).textSelection(.enabled) }
+                                if let w = l.wordlessAsk(app: x.agent?.app) {
+                                    Text(w).font(.system(size: 12.5)).foregroundStyle(K.text2)
+                                } else if let m = l.msg { Text(m).font(.system(size: 12.5, design: .monospaced)).foregroundStyle(K.text2).textSelection(.enabled) }
                             }
                             if let answerWhy {
                                 Text(answerWhy).font(.system(size: 12)).foregroundStyle(K.muted).fixedSize(horizontal: false, vertical: true)

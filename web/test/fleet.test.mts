@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { docketNumber, isFleetDocket, isOwnDocket, ownPrefix, parseDocketId, setFleet } from "../src/fleet.ts";
 import { docketRefAt, docketRefStart } from "../src/markdown.ts";
-import { mateOf } from "../src/api.ts";
+import { mateOf, wordlessAsk, type Live } from "../src/api.ts";
 
 test("ids parse in their one spelling", () => {
   assert.deepEqual(parseDocketId("D-12"), { prefix: "D", n: 12 });
@@ -80,4 +80,13 @@ test("another Mac's items: its node by prefix, asleep said plainly, their own ke
   assert.deepEqual(entries.map((e) => e.kind), ["review", "message"]);
   assert.equal(needsYouCount({ dockets: [], messages: [], fleet_items: { messages: [m], reviews: [r] } }, Date.now(), {}), 2);
   setFleet({ node: "mbp", prefix: "D", suffix: "mbp" });
+});
+
+test("a permission prompt with no words says so plainly, naming whose", () => {
+  const ask = (l: Partial<Live>) => ({ block: "b", state: "blocked", kind: "permission", app: "claude-code", msg: null, ...l }) as Live;
+  assert.equal(wordlessAsk(ask({ host: "studio" })), "studio's agent asks permission; it didn't say for what");
+  assert.equal(wordlessAsk(ask({ msg: "  " })), "Claude Code asks permission; it didn't say for what");
+  assert.equal(wordlessAsk(ask({ msg: "Bash: ls" })), null);
+  assert.equal(wordlessAsk(ask({ kind: "question" })), null);
+  assert.equal(wordlessAsk(ask({ state: "idle" })), null);
 });

@@ -14,7 +14,8 @@ let own = "D";
 
 /** Keep the hub's prefix once `/api/state` says it. Anything but one capital letter (not F, the fleet log's) is ignored. */
 export function setFleet(f?: Partial<Fleet> | null): void {
-  if (typeof f?.prefix === "string" && /^[A-EG-Z]$/.test(f.prefix)) own = f.prefix;
+  if (typeof f?.prefix === "string" && /^[A-EG-Z]$/.test(f.prefix))
+    own = f.prefix;
 }
 
 /** The prefix this hub numbers its own dockets under: `D`, the Studio's `S`. */
@@ -23,7 +24,9 @@ export const ownPrefix = (): string => own;
 const ID = /^([A-Z][A-Z0-9]{0,9})-(0|[1-9][0-9]{0,8})$/;
 
 /** A docket id in its one spelling, or null. */
-export function parseDocketId(id: unknown): { prefix: string; n: number } | null {
+export function parseDocketId(
+  id: unknown,
+): { prefix: string; n: number } | null {
   if (typeof id !== "string") return null;
   const m = ID.exec(id);
   return m ? { prefix: m[1], n: Number(m[2]) } : null;
@@ -45,7 +48,13 @@ export function isOwnDocket(id: unknown, prefix: string = own): boolean {
 export const docketNumber = (id: unknown): number => parseDocketId(id)?.n ?? 0;
 
 /** Another Mac in the fleet as this hub last heard it (`presence` in /api/state): display only. */
-export type PeerPresence = { node: string; prefix?: string | null; awake: boolean; last_heard?: number | null; asks?: number | null };
+export type PeerPresence = {
+  node: string;
+  prefix?: string | null;
+  awake: boolean;
+  last_heard?: number | null;
+  asks?: number | null;
+};
 
 /** An agent's message to you on another Mac, on a docket it serves this one (`fleet_items` in /api/state). */
 export type FleetMessage = {
@@ -63,7 +72,13 @@ export type FleetMessage = {
   created_at?: string | null;
   /** That Mac isn't heard from: shown greyed, nothing to press. */
   away?: boolean;
+  /** Whether that Mac takes this one's answers (`fleet.answer` there): if not, nothing to press. */
+  answers?: boolean;
 };
+
+/** Whether a peer's message can be answered from here now. */
+export const answerableThere = (m: FleetMessage): boolean =>
+  !m.away && m.answers !== false;
 
 /** A review on another Mac that needs you: read only here, answered on that Mac. */
 export type FleetReview = {
@@ -71,7 +86,11 @@ export type FleetReview = {
   docket: string;
   key?: string | null;
   title?: string | null;
-  attention: { kind?: string | null; round?: number | null; text?: string | null };
+  attention: {
+    kind?: string | null;
+    round?: number | null;
+    text?: string | null;
+  };
   updated_at?: string | null;
   away?: boolean;
 };
@@ -79,16 +98,25 @@ export type FleetReview = {
 export type FleetItems = { messages: FleetMessage[]; reviews: FleetReview[] };
 
 /** The Mac a docket is on, when it's another Mac's: by its prefix, from presence. Null for this hub's own and a team's. */
-export function nodeOfDocket(id: unknown, presence?: readonly PeerPresence[] | null): string | null {
+export function nodeOfDocket(
+  id: unknown,
+  presence?: readonly PeerPresence[] | null,
+): string | null {
   const d = parseDocketId(id);
   if (!d || d.prefix.length !== 1 || d.prefix === own) return null;
   return presence?.find((p) => p.prefix === d.prefix)?.node ?? null;
 }
 
 /** "studio asleep" or "waiting on studio (asleep)": how an item on a Mac that isn't heard from is labelled. */
-export const asleepBadge = (node?: string | null): string => `${node || "Other Mac"} asleep`;
-export const waitingOn = (node?: string | null): string => `waiting on ${node || "the other Mac"} (asleep)`;
+export const asleepBadge = (node?: string | null): string =>
+  `${node || "Other Mac"} asleep`;
+export const waitingOn = (node?: string | null): string =>
+  `waiting on ${node || "the other Mac"} (asleep)`;
 
 /** An Inbox key for another Mac's item: never one of this hub's (`m12`, `rv:…`). */
-export const fleetMessageKey = (m: Pick<FleetMessage, "node" | "entry">): string => `fm:${m.node}:${m.entry}`;
-export const fleetReviewKey = (r: Pick<FleetReview, "node" | "docket" | "key">): string => `fr:${r.node}:${r.docket}:${r.key ?? ""}`;
+export const fleetMessageKey = (
+  m: Pick<FleetMessage, "node" | "entry">,
+): string => `fm:${m.node}:${m.entry}`;
+export const fleetReviewKey = (
+  r: Pick<FleetReview, "node" | "docket" | "key">,
+): string => `fr:${r.node}:${r.docket}:${r.key ?? ""}`;

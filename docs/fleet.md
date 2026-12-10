@@ -372,10 +372,13 @@ what both name is the entry the receiving hub wrote of it, which it says
 when it takes the message. The Mac that sent one keeps which of its panes
 sent it, by that entry, for 30 days (`fleet_sent`). A reply from the
 other Mac must name one of those entries, and goes only to that pane,
-while it's still an agent's, or to you. Anything else is refused, the
-same way as an entry that doesn't exist, so a peer can only answer what
-it was sent: at most 5 replies by one message, and at most 20 messages
-and replies a minute from one Mac into this Mac's panes. The reply is
+while it's still an agent's on a docket served to that Mac, or to you.
+Anything else is refused, the same way as an entry that doesn't exist,
+so a peer can only answer what it was sent: at most 5 replies by one
+message, and at most 20 messages, replies and lines typed in a minute
+from one Mac into this Mac's panes. A message or reply with anything in
+it that doesn't show is refused. The first pane kept for an entry stays
+its pane: a peer naming that entry again moves nothing. The reply is
 written on both records: by the hub that delivers it, and by the one it
 was sent from, once the other took it. While the other Mac is asleep, a
 reply fails at once, like any message, and nothing is written on either.
@@ -457,10 +460,14 @@ app, and more:
   nonce and when it expires. The app makes the nonce for each press; the
   hub makes one when an app doesn't. A nonce this hub has taken from that
   Mac before is refused, whatever came of it then, after a restart too.
-  So a double tap, or a retry after "can't say whether it went in", goes
-  in once at most. The answer expires at most 30 seconds after its hub
-  sent it, by the clock of the hub that takes it, and is checked again
-  right before a key goes in. A sender whose clock is more than 30 seconds
+  So the same press, sent again or replayed, goes in once at most. A new
+  press is a new answer: after "can't say whether it went in", look at
+  the pane before pressing again. An approve, a pick or a reply is
+  refused anyway once its prompt, question or message was answered; only
+  a message typed in could go in twice. The answer expires at most 30
+  seconds after its hub sent it, and never more than 30 seconds after the
+  hub that takes it got it, by that hub's clock; it's checked again right
+  before a key goes in. A sender whose clock is more than 30 seconds
   ahead is refused too, since its answer would stay good longer: late
   means late on the clock of the Mac that runs the agent.
 - **An approval names the prompt, not its words.** Approve and deny go to
@@ -473,13 +480,18 @@ app, and more:
   approvals to `/fleet/v1/answer` is refused, naming the Mac to update,
   and `hello` says the live plane's version (`live`), so a mismatch shows
   as a banner in Attention before anyone presses anything.
-- **Only a prompt with words.** A permission prompt whose report carries
-  no words (as many of Claude Code's do) has nothing to hash, so it can't
-  be told from the next one by what you saw. It shows on the other Mac
-  with "Answer it on studio" in place of Approve and Deny, as does one
-  shown cut short or with anything hidden in it. Wheelhouse answers only
-  Claude Code's and Antigravity's prompts at all; Codex's and Pi's are
-  answered in their pane on either Mac.
+- **A prompt with no words is told by its record.** Many of Claude Code's
+  permission reports say nothing of what they ask (the hub's own hooks
+  hear nothing of the prompt either). Such a prompt is answered from the
+  other Mac only when it has a record id: `prompt_sha256` is then the hash
+  of that record id and generation, marked as wordless, and this hub goes
+  on only if the prompt in the pane is still wordless at that record and
+  generation. The apps say so plainly ("studio's agent asks permission;
+  it didn't say for what"), and the approval entry records `wordless`.
+  One with no record id, or shown cut short, or with anything hidden in
+  it, shows "Answer it on studio" in place of Approve and Deny.
+  Wheelhouse answers only Claude Code's and Antigravity's prompts at
+  all; Codex's and Pi's are answered in their pane on either Mac.
 - **On a docket of its own that it serves** that Mac, never a memory
   docket. Any other docket, or one that doesn't exist, gets the same answer. The pane is one that
   docket tracks now: never one an agent left open (a shell where it ran).
@@ -584,7 +596,9 @@ the default `fleet.serve` (memory only), nothing crosses; serving
 `captjt/*` sends the personal repos' items and nothing from any other
 repo. The receiving hub takes each item only on that peer's own dockets,
 as text (anything hidden or a control character dropped), at most 50 of
-each kind, a message cut at 8 KB (and marked, to read whole on its Mac).
+each kind, a message cut at 8 KB (and marked, to read whole on its Mac),
+cut by the Mac that sends it too. An answer heard but too big or out of
+shape clears what was held of that Mac, rather than keep it as if still so.
 
 The apps list them beside this Mac's, each with its Mac's name. Agents on
 a peer's dockets carry the name too.
@@ -596,6 +610,10 @@ a peer's dockets carry the name too.
   this Mac, naming it, and delivers it to the agent as yours. The first
   answer wins, on either Mac; a second is refused as answered already.
   Not on a docket it serves this Mac, it answers as for nothing there.
+  Wheelhouse's own asks (a Build's "Build it?", a plan to approve) never
+  go to the other Mac: they're answered on the Mac that asks. Where that
+  Mac doesn't take this one's answers, its messages show here with
+  nothing to press, saying so.
 - A peer's review is read only here: answer it on its Mac. So is a build
   that stopped there, listed in Attention as "Build on studio: …".
   What Attention says from a peer's record (held, failing, closed on your
