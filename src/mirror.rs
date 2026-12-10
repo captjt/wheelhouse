@@ -488,12 +488,12 @@ mod tests {
         assert!(m.panes["c"].is_agent());
         assert_eq!(app_name("agy"), "Antigravity");
         // Rex's own status for the Antigravity CLI names it `antigravity`,
-        // even when a wrapper (here `viper`) is the foreground process.
+        // even when a wrapper (here `wrap`) is the foreground process.
         m.apply_pane_status(
             "s",
             "d",
             vec![Record { state: "idle".into(), app: Some("antigravity".into()), effective_app: Some("antigravity".into()), ..Default::default() }],
-            Some(&fg("viper")),
+            Some(&fg("wrap")),
             None,
         );
         assert_eq!(m.panes["d"].app(), Some("agy"));
