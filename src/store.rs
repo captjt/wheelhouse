@@ -954,10 +954,12 @@ impl Store {
 
     /// What this store already says about whose it is: the node id it was
     /// run under, and the fleet prefixes its own dockets are numbered under
-    /// (its own strand's: a peer's dockets it holds a copy of aren't its).
+    /// (those it opened: a peer's dockets it holds a copy of aren't its,
+    /// nor one it wrote while the peer passed it the pen). Only a docket's
+    /// home writes its #1.
     pub fn fleet_recorded(&self) -> Result<crate::fleet::Recorded> {
         let own = own_strand(&self.conn)?;
-        let mut st = self.conn.prepare("SELECT DISTINCT docket FROM entries WHERE node IN (?1, ?2)")?;
+        let mut st = self.conn.prepare("SELECT DISTINCT docket FROM entries WHERE seq = 1 AND node IN (?1, ?2)")?;
         let ids: Vec<String> = st.query_map(params![own, LOCAL_STRAND], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
         let peers: bool = self.conn.query_row("SELECT EXISTS (SELECT 1 FROM fleet_peers)", [], |r| r.get(0))?;
         Ok(crate::fleet::Recorded { peers, ..crate::fleet::Recorded::of(self.meta_get(FLEET_NODE)?, self.meta_get(FLEET_PREFIX)?, ids) })

@@ -2803,6 +2803,10 @@ mod fleet_tests {
         let r = mbp.lock().verify(&d).unwrap();
         assert!(r.ok, "{:?}", r.problems);
         assert_eq!(counted(&studio, "sent"), 2);
+        // The studio wrote D- while it held the pen: its dockets are still
+        // S- alone, so it starts again as studio, prefix S.
+        let rec = studio.lock().store.fleet_recorded().unwrap();
+        assert!(rec.prefixes.keys().all(|p| p == "S"), "{:?}", rec.prefixes);
 
         // Never for an agent, as the peer says.
         let (s, _) = pen::from_peer(&mut mbp.lock(), "studio", &serde_json::json!({ "action": "ask", "docket": d, "by": { "type": "agent", "app": "codex" } })).unwrap_err();

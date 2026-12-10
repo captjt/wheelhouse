@@ -1,0 +1,110 @@
+# Fleet phase 6, end to end: sourced by scripts/fleet-e2e-p3.sh once both
+# Macs follow each other. A docket's pen: given to the studio with its
+# worktree (a commit not pushed, a change not committed), written there,
+# given back into the same worktree here, asked for from the studio; never
+# while an agent here works it unless forced, never to a Mac that's asleep;
+# and every record still verifies on both.
+# shellcheck shell=bash
+
+gitq() { git -c user.name=t -c user.email=t@t -c commit.gpgsign=false -c init.defaultBranch=main "$@"; }
+now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+add_agent() { # hub block cwd
+  host_world "$1" --arg b "$2" --arg c "$3" --arg at "$(now)" '.sessions[0].windows[0].blocks += [{block_id: $b, label: "pen", cwd: $c, process: "claude",
+    records: [{state: "idle", app: "claude-code", updated_at: $at}]}]'
+}
+# An agent starting in a folder: its SessionStart hook says where (as Claude
+# Code's does), then its pane is in the stand-in Rex.
+start_agent() { # hub block cwd
+  jq -nc --arg s "s-pen-$1" --arg c "$3" '{session_id: $s, source: "startup", cwd: $c}' |
+    as "$1" env REX_BLOCK="$2" WH_HOOK_ANY_AGENT=1 "$wh" hook --agent claude-code SessionStart >/dev/null || fail "$1's agent's SessionStart hook"
+  add_agent "$1" "$2" "$3"
+}
+drop_agent() { host_world "$1" --arg b "$2" '.sessions[0].windows[0].blocks |= map(select(.block_id != $b))'; }
+docket_of() { api "$(base "$1")/api/state" | jq -r --arg b "$2" '.agents[] | select(.block == $b) | .docket'; }
+took() { db "$1" "SELECT path || ' ' || branch FROM fleet_work WHERE docket = '$2' AND way = 'took' ORDER BY rowid DESC LIMIT 1"; }
+writer() { api "$(base "$1")/api/dockets/$2" | jq -r '.docket.writer + " " + (.docket.written_here | tostring)'; }
+
+step "a docket's pen: refused while an agent works it here, then given to the studio with its work"
+# Where git says a folder is: the scratch folder with its links resolved.
+real_t=$(cd "$t" && pwd -P)
+gitq init -q --bare "$t/origin.git"
+gitq clone -q "$t/origin.git" "$t/mbp/api" 2>/dev/null
+printf '1\n' >"$t/mbp/api/x"
+gitq -C "$t/mbp/api" add x
+gitq -C "$t/mbp/api" commit -q -m one
+gitq -C "$t/mbp/api" push -q origin HEAD:main
+gitq clone -q "$t/origin.git" "$t/studio/api" 2>/dev/null
+# One repo, o/api, cloned on each Mac.
+for h in mbp studio; do gitq -C "$t/$h/api" remote set-url origin https://example.invalid/o/api.git; done
+start_agent mbp block:agent-pen "$t/mbp/api"
+start_agent studio block:agent-pen "$t/studio/api"
+until_ "mbp's agent in o/api has no docket" sh -c "curl -fsS $(base mbp)/api/state | jq -e '.agents[] | select(.block == \"block:agent-pen\") | .docket | startswith(\"D-\")'"
+until_ "the studio's agent in o/api has no docket" sh -c "curl -fsS $(base studio)/api/state | jq -e '.agents[] | select(.block == \"block:agent-pen\") | .docket | startswith(\"S-\")'"
+PD=$(docket_of mbp block:agent-pen)
+api "$(base mbp)/api/dockets/$PD" | jq -e --arg c "$t/mbp/api" '.docket.agents | any(.cwd == $c and .on)' >/dev/null || fail "$PD's agent isn't on it in $t/mbp/api: $(api "$(base mbp)/api/dockets/$PD" | jq -c .docket.agents)"
+# The studio reads its folders' repos at start: o/api is one it has a clone of.
+stop studio
+start studio || fail "the studio didn't start again"
+until_ "the studio doesn't hold $PD" sh -c "curl -fsS $(base studio)/api/dockets/$PD >/dev/null"
+[ "$(writer mbp "$PD")" = "mbp true" ] || fail "$PD isn't written on mbp: $(writer mbp "$PD")"
+[ "$(writer studio "$PD")" = "mbp false" ] || fail "$PD on the studio: $(writer studio "$PD")"
+gitq -C "$t/mbp/api" checkout -q -b feat/pen
+printf 'not pushed\n' >"$t/mbp/api/y"
+gitq -C "$t/mbp/api" add y
+gitq -C "$t/mbp/api" commit -q -m two
+printf '1\nnot committed\n' >"$t/mbp/api/x"
+status_before=$(gitq -C "$t/mbp/api" status --porcelain)
+# The agent at work on it here: the pen stays, naming it.
+if as mbp "$wh" pen give "$PD" >"$t/give" 2>&1; then fail "given while an agent works $PD: $(cat "$t/give")"; fi
+grep -q -- "--force" "$t/give" && grep -q "on $PD here" "$t/give" || fail "the refusal doesn't name the agent: $(cat "$t/give")"
+api "$(base mbp)/api/dockets/$PD" | jq -e '.docket.hand_to == "studio"' >/dev/null || fail "the page doesn't offer the studio: $(api "$(base mbp)/api/dockets/$PD" | jq -c .docket.hand_to)"
+code=$(try -X POST "$(base mbp)/api/dockets/$PD/pen" -d '{"action": "give"}')
+[ "$code" = 409 ] && jq -e '.agents | length == 1' "$t/body" >/dev/null || fail "the apps aren't told who's at work: $code $(cat "$t/body")"
+code=$(try -X POST "$(base mbp)/api/dockets/$PD/pen" -d '{"action": "give", "block": "block:agent-pen"}')
+[ "$code" = 403 ] || fail "an agent gave a pen: $code $(cat "$t/body")"
+drop_agent mbp block:agent-pen
+until_ "mbp's agent is still on $PD" sh -c "! curl -fsS $(base mbp)/api/dockets/$PD | jq -e '.docket.agents | any(.on)'"
+as mbp "$wh" pen give "$PD" >"$t/give" 2>&1 || fail "wh pen give $PD: $(cat "$t/give")"
+grep -q "pen went to studio" "$t/give" && grep -q "kept as it was: $t/mbp/api" "$t/give" || fail "wh pen give said: $(cat "$t/give")"
+until_ "the studio didn't take $PD's work in: $(as studio "$wh" pen work "$PD" 2>&1)" sh -c "[ -n \"\$(sqlite3 $t/studio/state/wheelhouse.db \"SELECT 1 FROM fleet_work WHERE docket = '$PD' AND way = 'took'\")\" ]"
+read -r spath sbranch <<<"$(took studio "$PD")"
+[ "$spath" = "$real_t/studio/api-$PD" ] && [ "$sbranch" = "wh/$PD" ] || fail "taken in at $spath on $sbranch"
+[ "$(cat "$spath/x")" = "$(printf '1\nnot committed')" ] && [ "$(cat "$spath/y")" = "not pushed" ] || fail "the work in $spath: $(gitq -C "$spath" status --porcelain)"
+[ "$(gitq -C "$t/mbp/api" status --porcelain)" = "$status_before" ] || fail "mbp's worktree changed: $(gitq -C "$t/mbp/api" status --porcelain)"
+as studio "$wh" pen work "$PD" | grep -q "Taken in from mbp" || fail "wh pen work on the studio: $(as studio "$wh" pen work "$PD")"
+as mbp "$wh" pen work "$PD" | grep -q "Handed off to studio" || fail "wh pen work on mbp: $(as mbp "$wh" pen work "$PD")"
+ok "$PD refused while its agent worked it (named; 403 for the agent), then given; its work in $spath on $sbranch, mbp's worktree as it was"
+
+step "written on the studio, read on mbp; given back into the worktree it left"
+until_ "the studio doesn't write $PD: $(writer studio "$PD")" sh -c "[ \"\$(curl -fsS $(base studio)/api/dockets/$PD | jq -r '.docket.written_here')\" = true ]"
+api -X POST "$(base studio)/api/dockets/$PD/note" -d '{"body": "written on the studio"}' >/dev/null || fail "a note on the studio"
+until_ "mbp doesn't read the studio's note" sh -c "curl -fsS $(base mbp)/api/dockets/$PD | jq -e '.entries | any(.body == \"written on the studio\")'"
+[ "$(writer mbp "$PD")" = "studio false" ] || fail "$PD on mbp: $(writer mbp "$PD")"
+code=$(try -X POST "$(base mbp)/api/dockets/$PD/set" -d '{"title": "renamed on mbp"}')
+[ "$code" != 200 ] || fail "mbp renamed a docket the studio writes"
+printf '1\nchanged on the studio\n' >"$spath/x"
+as studio "$wh" pen give "$PD" >"$t/give" 2>&1 || fail "wh pen give $PD on the studio: $(cat "$t/give")"
+until_ "mbp didn't take $PD's work back" sh -c "[ \"\$(sqlite3 $t/mbp/state/wheelhouse.db \"SELECT count(*) FROM fleet_work WHERE docket = '$PD' AND way = 'took'\")\" = 1 ]"
+[ "$(took mbp "$PD")" = "$t/mbp/api feat/pen" ] || fail "taken back at $(took mbp "$PD")"
+[ "$(cat "$t/mbp/api/x")" = "$(printf '1\nchanged on the studio')" ] || fail "mbp's worktree: $(cat "$t/mbp/api/x")"
+[ ! -e "$t/mbp/api-$PD" ] || fail "a second worktree on mbp"
+until_ "mbp doesn't say where it is" sh -c "curl -fsS $(base mbp)/api/dockets/$PD | jq -e '.entries | any(.kind == \"note\" and (.body | contains(\"is back in\")))'"
+ok "written on the studio and read on mbp, mbp's rename refused; back in $t/mbp/api on feat/pen, brought up to the studio's"
+
+step "asked for from the studio; never passed to a Mac that's asleep; every record verifies"
+as studio "$wh" pen ask "$PD" >"$t/ask" 2>&1 || fail "wh pen ask $PD: $(cat "$t/ask")"
+until_ "the studio doesn't write $PD after asking" sh -c "[ \"\$(curl -fsS $(base studio)/api/dockets/$PD | jq -r '.docket.written_here')\" = true ]"
+until_ "the studio didn't take $PD's work in again" sh -c "[ \"\$(sqlite3 $t/studio/state/wheelhouse.db \"SELECT count(*) FROM fleet_work WHERE docket = '$PD' AND way = 'took'\")\" = 2 ]"
+[ "$(took studio "$PD")" = "$spath wh/$PD" ] || fail "asked for, taken in at $(took studio "$PD")"
+as studio "$wh" pen give "$PD" >/dev/null 2>&1 || fail "given back from the studio"
+until_ "mbp doesn't write $PD again" sh -c "[ \"\$(curl -fsS $(base mbp)/api/dockets/$PD | jq -r '.docket.written_here')\" = true ]"
+stop studio
+if as mbp "$wh" pen give "$PD" >"$t/give" 2>&1; then fail "given to a Mac that's asleep"; fi
+grep -q "didn't move" "$t/give" || fail "asleep, wh pen give said: $(cat "$t/give")"
+[ "$(writer mbp "$PD")" = "mbp true" ] || fail "the pen moved to a Mac asleep: $(writer mbp "$PD")"
+start studio || fail "the studio didn't start again"
+until_ "heads after the pen moved: $(diff <(heads mbp) <(heads studio) | head -3)" same_heads
+as mbp "$wh" verify >"$t/verify" 2>&1 || fail "verify on mbp: $(cat "$t/verify")"
+as studio "$wh" verify >"$t/verify" 2>&1 || fail "verify on the studio: $(cat "$t/verify")"
+drop_agent studio block:agent-pen
+ok "asked for and taken back into its worktree on the studio; given back; refused while the studio slept; same heads, both verify"

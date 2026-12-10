@@ -12,7 +12,8 @@
 # note for the other's docket goes to it live (and fails while it's down),
 # every write not made is counted; a duplicate, a gap, a lost cursor, a
 # journal started again, a fork and a skewed clock each do what docs/fleet.md
-# says; and after leaving, each store verifies alone. Stand-ins for Rex;
+# says; a docket's pen goes to the studio with its worktree and comes back
+# into it (phase 6); and after leaving, each store verifies alone. Stand-ins for Rex;
 # nothing touches your Rex, Herdr, GitHub, Linear, or ~/.config.
 #
 #   scripts/fleet-e2e.sh           # exits non-zero on the first failure

@@ -131,7 +131,8 @@ pub fn folder(core: &Core, docket: &str) -> Option<PathBuf> {
     let st = core.store.state(docket).ok().flatten()?;
     let own = core.store.own();
     let mine = |a: &crate::record::fold::DocketAgent| a.member.is_none() && a.node.as_deref().is_none_or(|n| n == own) && a.agent.host == "local";
-    st.agents.iter().filter(|a| mine(a)).find_map(|a| a.agent.cwd.as_deref()).map(PathBuf::from).filter(|p| p.is_absolute() && p.is_dir())
+    // Kept as `~/…` (`paths::tilde`): this Mac's home, as it is here.
+    st.agents.iter().filter(|a| mine(a)).find_map(|a| a.agent.cwd.as_deref()).map(crate::paths::expand).filter(|p| p.is_absolute() && p.is_dir())
 }
 
 /// The dockets being bundled now: one at a time each, so two passes of
@@ -228,7 +229,7 @@ pub fn note(core: &Core, docket: &str, way: &str, path: &Path, branch: &str, nod
 async fn clone_of(shared: &Shared, repo: &str) -> Option<PathBuf> {
     let folders: Vec<String> = shared.lock().link.repos.folders.iter().filter(|(_, f)| f.repo.as_deref() == Some(repo)).map(|(cwd, _)| cwd.clone()).collect();
     for cwd in folders {
-        let dir = PathBuf::from(&cwd);
+        let dir = crate::paths::expand(&cwd);
         if !dir.is_absolute() || !dir.is_dir() {
             continue;
         }
