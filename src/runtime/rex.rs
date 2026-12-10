@@ -379,7 +379,7 @@ impl Rex {
             return Ok(Vec::new());
         }
         let status = self.api(None, "server.status", &json!({})).await?;
-        Ok(status["listeners"].as_array().into_iter().flatten().filter_map(|l| l["endpoint"].as_str()).filter_map(endpoint_host).collect())
+        Ok(own_hosts_of(&status))
     }
 
     /// The folders in `path` on the host `server`, through a terminal there
@@ -423,6 +423,21 @@ pub fn endpoint_host(e: &str) -> Option<String> {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
     let plain = host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'));
     (plain && !host.is_empty() && !matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1")).then_some(host)
+}
+
+/// The host names a server is reached at, from its `server.status`: its
+/// listeners' (on a Mac, only its socket, which has none) and its tailnet
+/// node's, the name another Mac's `rex hosts` reaches it by. Each once.
+pub fn own_hosts_of(status: &Value) -> Vec<String> {
+    let listeners = status["listeners"].as_array().into_iter().flatten().filter_map(|l| l["endpoint"].as_str());
+    let tailnet = [&status["tailscale"]["dns_name"], &status["tailscale"]["https"]["url"]].into_iter().filter_map(Value::as_str);
+    let mut out: Vec<String> = Vec::new();
+    for h in listeners.chain(tailnet).filter_map(endpoint_host) {
+        if !out.contains(&h) {
+            out.push(h);
+        }
+    }
+    out
 }
 
 /// The host names a `rex hosts` entry is reached at.
@@ -984,6 +999,38 @@ fn s(v: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Mac's Rex as `rex server status --json` says it (ids, paths and
+    /// names made up): its only listener its socket, its tailnet node in
+    /// `tailscale`. That node is what another Mac's `rex hosts` reaches.
+    #[test]
+    fn a_servers_own_hosts_include_its_tailnet_node() {
+        let status = json!({
+            "endpoint": "unix:///Users/you/Library/Application%20Support/rex/serve",
+            "host_id": "00000000-0000-0000-0000-000000000000",
+            "rex_version": "1.0.2",
+            "tailscale": {
+                "state": "running",
+                "dns_name": "Studio-Rex.tail0.ts.net.",
+                "tailnet_name": "you@example.com",
+                "https": { "state": "available", "url": "https://studio-rex.tail0.ts.net" }
+            },
+            "listeners": [{
+                "endpoint": "unix:///Users/you/Library/Application%20Support/rex/serve",
+                "addresses": ["/Users/you/Library/Application Support/rex/server.sock"],
+                "transport": "unix",
+                "primary": true
+            }]
+        });
+        assert_eq!(own_hosts_of(&status), ["studio-rex.tail0.ts.net"]);
+        // A listener on the network too: its host as well, each once.
+        let mut more = status.clone();
+        more["listeners"].as_array_mut().unwrap().push(json!({ "endpoint": "https://rex.example.net:8443/api" }));
+        assert_eq!(own_hosts_of(&more), ["rex.example.net", "studio-rex.tail0.ts.net"]);
+        // No tailnet (off, or never set up): the listeners' alone.
+        assert!(own_hosts_of(&json!({ "listeners": status["listeners"], "tailscale": { "state": "stopped" } })).is_empty());
+        assert!(own_hosts_of(&json!({})).is_empty());
+    }
 
     #[test]
     fn a_call_goes_to_the_server_its_session_or_pane_is_on() {

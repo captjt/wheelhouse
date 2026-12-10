@@ -185,8 +185,9 @@ case "${1:-}" in
         echo '{}'
         ;;
       server.status)
-        # Where this server is reached ("listeners": [{"endpoint"}]).
-        q '{host_id: ($w.host_id // ""), listeners: ($w.listeners // [])}'
+        # Where this server is reached: its listeners (on a Mac, its socket
+        # only) and its own tailnet node, as a real server says them.
+        q '{host_id: ($w.host_id // ""), listeners: ($w.listeners // [])} + (if $w.tailscale then {tailscale: $w.tailscale} else {} end)'
         ;;
       session.list)
         if [ "$(q '$w.down // false')" = true ]; then

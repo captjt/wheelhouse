@@ -20,7 +20,9 @@ host_world() { # name [jq options] filter
   shift
   jq "$@" "$h/rex.json" >"$h/rex.tmp" && mv "$h/rex.tmp" "$h/rex.json"
 }
-host_world studio '.listeners = [{endpoint: "unix:///tmp/rex.sock"}, {endpoint: "https://studio-rex.tail0.ts.net"}]'
+# As a real Mac's Rex says it: its socket the only listener, its tailnet
+# name only in its tailscale block.
+host_world studio '.listeners = [{endpoint: "unix:///tmp/rex.sock", transport: "unix"}] | .tailscale = {state: "running", dns_name: "studio-rex.tail0.ts.net.", https: {state: "available", url: "https://studio-rex.tail0.ts.net"}}'
 host_world mbp --arg h "$t/studio/home" '.hosts.studio = {home: $h, endpoints: ["https://Studio-Rex.tail0.ts.net/"], pasted: [], keys: [], focused: [], sessions: []}'
 studio_host() { api "$(base mbp)/api/hosts" | jq -e '[.[] | select(.id == "rex:studio")] | length == 1'; }
 stop mbp
