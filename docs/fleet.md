@@ -412,7 +412,15 @@ follows its panes again as a Rex host.
 
 ## Pairing the MacBook Pro and the Studio
 
-The run on the two real Macs, once both have a build with phase 3.
+**Don't pair the real Macs yet.** Wait for forwarded answers, the next
+slice: approve, deny, pick and paste on a Studio docket from the MacBook
+Pro's app, sent live to the Studio's hub (which opts in with
+`fleet.answer`). Until then the Studio stays a Rex host of the MacBook
+Pro's hub, as it is today, so its prompts are answered where you answer
+them now.
+
+The run on the two real Macs, once both have a build with phase 3 and
+forwarded answers.
 
 1. **Both Macs on the same Tailscale user**: `tailscale status` on each
    shows the same login. On each, `wh web --publish` and note its address
