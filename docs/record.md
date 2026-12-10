@@ -128,6 +128,7 @@ Verify adds. The protocols write others (`question`, `decision`,
 | `verdict` | agent | A checker's judgment of a Build: `role`, `n`, `verdict`, `findings`, `head`, `round`, `independent` (its session and pane differ from the builder's), and the builder's `session` and `block` |
 | `standing` | person | A decision made standing for a repo: `repo`, `key`, `question`, `answer`; `body` is the rule as it went into the repo's notes |
 | `memory` | person, agent, hub | Something later work on a repo should know (`crate::memory`). `body` is the memory; `data`: `repo` (`owner/name`), `subject`, `summary`, `type` (`convention`, `gotcha`, `decision`, `preference`, `reference`, or Claude Code's `feedback`, `project`, `user`), `cites` (where it comes from: `file@sha`, a PR, a Linear issue, `D-12#4`), `taint` (untrusted input its writer read first), `source` (`{file, sha256}` when imported from a memory folder). `aka`: its writer's other words for it (how someone who hasn't read it would ask), searched but never handed out. Words a model writes for it, and its embedding, are derived and kept off the record. A newer version sets `replaces` to the one it supersedes; `forget: true` with no `body` retires one, with `why`; `accepts` when a person accepts an agent's. Who wrote it sets how far it goes: a person's is accepted; an agent's own is handed out at once, labelled as an agent's; an agent's that replaces an accepted one names it in `proposes` and waits for a person, as does one with `taint` (quarantined). Kept on the repo's memory docket (`Memory: owner/name`) |
+| `pen` | hub | In a fleet (docs/fleet.md, "The pen"): from this entry on, the docket is written by the node `to` names. `request`: `by` (who asked: `you`, or `fleet log` for a reclaim), `on` (the node they asked on), `how` (`give`, `ask`, or `reclaim`, with `revoked`, the node the fleet log revoked, and `log`, its seq there). `work`, when the docket's work goes with it: `sha256` and `bytes` of its git bundle, `repo` (`owner/name`), `branch`, `head`, `tip`, and `snapshot` (true when it carries changes not committed). Written by the node holding the pen, or by the docket's home for a reclaim |
 | `artifact` | hub, agent, person | Something the work made, kept with the docket. `body` is its title. A file: `name`, `media_type`, `size`, `digest` (`sha256:<hex>`, also in `blobs`). A link: `url`, `provider` (`claude`). Also `source` (`review`, `build`, `agent`, `turn`, `you`), `group` (`Round 3`, `Plan`), and per source `round`, `role`, `reviewer` |
 
 Status is one of `todo`, `in_progress`, `done`, `dropped`.
@@ -191,6 +192,8 @@ Applying entries in order, from nothing:
   most recently active: its last claim, or the last entry that names its
   pane (`data.block`, or an agent actor's `block`). With none on it, the
   last to be active. A record with one agent folds as it always did.
+- `pen` sets who writes the docket now: `to`, who passed it, at which
+  entry, and when.
 - Every entry moves `updated_at` and the head.
 
 The hub keeps each docket's folded state as a copy, for speed. Each copy
@@ -212,6 +215,9 @@ the hub: `wh verify` says what's wrong.
 5. The payload is an entry for this docket.
 6. Every file an entry names is kept, and (in the full check: `wh verify`,
    the app's record view) its bytes hash to the digest.
+7. In a fleet, each entry was signed by a key of the node holding the
+   docket's pen at its place (its home's, until a `pen` entry), and each
+   `pen` passes it to a node the fleet log names.
 
 A changed byte fails 2 (or 4, if the id was recomputed). A removed or
 reordered entry fails 1 or 3. A changed or lost file fails 6.
