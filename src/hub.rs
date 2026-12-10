@@ -2369,6 +2369,26 @@ mod fleet_tests {
     }
 
     #[test]
+    fn a_hub_that_wrote_another_macs_docket_still_starts_as_itself() {
+        let dir = scratch();
+        let mut core = hub(&dir, Some("studio"), Some("S")).unwrap();
+        core.open(&Who::Owner, "Its own", json!({})).unwrap();
+        // mbp's D-6, which the studio wrote #2 of while it held D-6's pen (a
+        // later build), followed here.
+        core.store
+            .conn()
+            .execute_batch(
+                "INSERT INTO entries (docket, node, seq, id, chain, kind, at, keyid, envelope) VALUES
+                 ('D-6', 'mbp', 1, 'sha256:1', '00', 'open', '2026-12-10T00:00:00.000Z', 'k', '{}'),
+                 ('D-6', 'studio', 2, 'sha256:2', '00', 'note', '2026-12-10T00:00:01.000Z', 'k', '{}');",
+            )
+            .unwrap();
+        drop(core);
+        let core = hub(&dir, Some("studio"), Some("S")).expect("starts as studio, prefix S");
+        assert_eq!(core.store.fleet_recorded().unwrap().prefixes.into_keys().collect::<Vec<_>>(), ["S"]);
+    }
+
+    #[test]
     fn a_number_already_used_is_never_used_again() {
         let mut core = test_core();
         assert_eq!(core.open(&Who::Owner, "One", json!({})).unwrap(), "D-1");

@@ -866,11 +866,13 @@ impl Store {
     }
 
     /// What this store already says about whose it is: the node id it was
-    /// run under, and the fleet prefixes its own dockets are numbered under
-    /// (its own strand's: a peer's dockets it holds a copy of aren't its).
+    /// run under, and the fleet prefixes its own dockets are numbered under:
+    /// those it opened, whose #1 is on its own strand. A peer's dockets it
+    /// holds a copy of aren't its, nor one of a peer's it wrote on (a later
+    /// build lets two Macs write one docket, one at a time).
     pub fn fleet_recorded(&self) -> Result<crate::fleet::Recorded> {
         let own = own_strand(&self.conn)?;
-        let mut st = self.conn.prepare("SELECT DISTINCT docket FROM entries WHERE node IN (?1, ?2)")?;
+        let mut st = self.conn.prepare("SELECT DISTINCT docket FROM entries WHERE seq = 1 AND node IN (?1, ?2)")?;
         let ids: Vec<String> = st.query_map(params![own, LOCAL_STRAND], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
         let peers: bool = self.conn.query_row("SELECT EXISTS (SELECT 1 FROM fleet_peers)", [], |r| r.get(0))?;
         Ok(crate::fleet::Recorded { peers, ..crate::fleet::Recorded::of(self.meta_get(FLEET_NODE)?, self.meta_get(FLEET_PREFIX)?, ids) })
@@ -1899,6 +1901,25 @@ mod tests {
     }
 
     // ---- strands ----
+
+    #[test]
+    fn a_stores_own_dockets_are_those_it_opened() {
+        let dir = scratch("own");
+        let s = Store::open(&dir.0.join("wheelhouse.db")).unwrap();
+        // D-1 its own; S-6 the studio's, which this store (local) wrote #2
+        // and #3 of, as a later build lets it while it holds S-6's pen.
+        s.conn
+            .execute_batch(
+                "INSERT INTO entries (docket, node, seq, id, chain, kind, at, keyid, envelope) VALUES
+                 ('D-1', 'local', 1, 'sha256:1', '00', 'open', '2026-12-10T00:00:00.000Z', 'k', '{}'),
+                 ('S-6', 'studio', 1, 'sha256:2', '00', 'open', '2026-12-10T00:00:00.000Z', 'k', '{}'),
+                 ('S-6', 'local', 2, 'sha256:3', '00', 'note', '2026-12-10T00:00:00.000Z', 'k', '{}'),
+                 ('S-6', 'local', 3, 'sha256:4', '00', 'note', '2026-12-10T00:00:00.000Z', 'k', '{}');",
+            )
+            .unwrap();
+        let r = s.fleet_recorded().unwrap();
+        assert_eq!(r.prefixes.into_iter().collect::<Vec<_>>(), [("D".to_string(), 1)]);
+    }
 
     /// A folder of its own for a test's store, gone after.
     fn scratch(name: &str) -> crate::hub::TestDir {
