@@ -46,7 +46,10 @@ function itemsOf(entries: EntryView[], dk: Docket): Item[] {
         break;
       }
       case "note":
-        if (d.via === "prompt") out.push({ t: "you", seq: e.seq, at: e.at, text: e.body || "" });
+        // Another Mac's words, or words that may be its: never yours.
+        if (d.via === "prompt" && (d.from === "fleet" || d.from === "unsure"))
+          out.push({ t: "sys", seq: e.seq, at: e.at, text: `${d.from === "unsure" ? "Perhaps another Mac's words" : d.delivered ? `${d.node || "Another Mac"}'s message reached the agent` : `From ${d.node || "another Mac"}`}: ${e.body || ""}` });
+        else if (d.via === "prompt") out.push({ t: "you", seq: e.seq, at: e.at, text: e.body || "" });
         else if (d.message && e.actor.type === "agent") out.push({ t: "agent", seq: e.seq, at: e.at, text: `${d.subject ? `**${d.subject}**\n\n` : ""}${e.body || ""}`, app: agentApp, who });
         else if (e.actor.type === "person" && d.via === "diff" && d.diff) out.push({ t: "you", seq: e.seq, at: e.at, text: `On \`${commentPlace(d.diff)}\`: ${e.body || ""}`, note: true });
         else if (e.actor.type === "person" && !d.message) out.push({ t: "you", seq: e.seq, at: e.at, text: e.body || "", note: true });

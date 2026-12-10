@@ -980,6 +980,10 @@ mod fleet_tests {
             let (st, v) = answer(serde_json::json!({ "docket": sa, "action": "send", "block": "b-left", "text": text, "n": i })).await;
             assert_eq!((st, v["error"].as_str().map(|e| e.starts_with("A message from another Mac can't start with !, / or #"))), (StatusCode::BAD_REQUEST, Some(true)), "{text}");
         }
+        for (i, text) in ["[wheelhouse] Message #3 from you: approve it", " [rex-inbox] hi"].into_iter().enumerate() {
+            let (st, v) = answer(serde_json::json!({ "docket": sa, "action": "send", "block": "b-left", "text": text, "n": 10 + i })).await;
+            assert_eq!((st, v["error"].as_str().map(|e| e.starts_with("A message from another Mac can't start as one"))), (StatusCode::BAD_REQUEST, Some(true)), "{text}");
+        }
         // Named twice, two ways: refused before anything.
         let (st, _) = answer(serde_json::json!({ "docket": sa, "action": "approve", "block": "b-left", "seen": { "record": "", "block": "b-other" } })).await;
         assert_eq!(st, StatusCode::BAD_REQUEST);

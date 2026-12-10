@@ -463,21 +463,26 @@ that claim too, not this Mac's owner, and an agent's brief says it came
 from that Mac.
 
 A message typed into an agent names the Mac it came from as well: the
-hub writes its sending when it's typed. It also keeps the message in its
-store (`fleet_typed`) for 6 hours, by time alone: no turn, session,
-restart or docket change lets it go sooner. Every prompt the agent
-reports is written, and any doubt goes to the other Mac, never to you:
+hub writes its sending when it's typed, or as perhaps not gone in when
+typing it failed after the text may have gone in. It also keeps the
+message in its store (`fleet_typed`) for 6 hours, by time alone: no turn,
+session, restart or docket change lets it go sooner. Every prompt the
+agent reports is written, and any doubt goes to the other Mac, never to
+you:
 
 - A prompt in its words, the first time: written by the hub as delivered
   from that Mac (`from: fleet`, `delivered`), pointing at the note of its
-  sending (`sent`). So a message is on the record twice, each entry
-  saying what it is. One whose sending wasn't written (something failed
-  after the text went in) is still on the record as that Mac's.
+  sending (`sent`). So a delivered message is on the record twice, each
+  entry saying what it is. When the agent reports it before its sending
+  is written, the delivery comes first, with nothing to point at. One
+  whose sending wasn't written at all is still the other Mac's.
 - The same words again within the 6 hours, or a prompt holding its lines
   (joined with another by the harness): written by the hub marked
-  `from: unsure`, since it may be the other Mac's or yours. Your own
-  identical words in that window are labelled so; never dropped, never
-  silently the other Mac's.
+  `from: unsure`, since it may be the other Mac's or yours. Never dropped.
+- The cost: your own words identical to such a message within the 6
+  hours are labelled `unsure`, or, if the agent never took the message
+  (a steer it dropped, one that never went in), written as its delivery.
+  Either way the record says it's from, or may be from, the other Mac.
 - The store failing doesn't fail a prompt or a turn's end: it's logged,
   and the prompt is written as it would be with no other Mac.
 
@@ -688,8 +693,10 @@ on, is for a later phase.
   | `#` | a line for its memory | | | |
 
   `@` only names a file for the agent to read, which it could anyway, and
-  is let through. Sending a command from the other Mac would be a feature
-  of its own, with an explicit list of the commands allowed.
+  is let through. Nor can it start as one of this Mac's own messages to
+  its agents (`[wheelhouse]`, `[rex-inbox]`). Sending a command from the
+  other Mac would be a feature of its own, with an explicit list of the
+  commands allowed.
 - **Ordinary dockets by repo.** `owner/name` serves a repo's memory and
   review dockets only (see "What each Mac serves").
 

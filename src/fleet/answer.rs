@@ -54,9 +54,13 @@ pub const COMMAND_STARTS: [char; 3] = ['!', '/', '#'];
 
 /// Why a message from another Mac isn't typed in: it starts as a command.
 pub fn a_command(text: &str) -> Option<String> {
-    text.trim_start()
-        .starts_with(COMMAND_STARTS)
-        .then(|| "A message from another Mac can't start with !, / or #: the agent would run it as a command, or keep it as its memory. Nothing was sent.".to_string())
+    let t = text.trim_start();
+    if t.starts_with(COMMAND_STARTS) {
+        return Some("A message from another Mac can't start with !, / or #: the agent would run it as a command, or keep it as its memory. Nothing was sent.".to_string());
+    }
+    // Nor pass for one of this Mac's own messages to its agents.
+    (t.starts_with("[wheelhouse]") || t.starts_with("[rex-inbox]"))
+        .then(|| "A message from another Mac can't start as one of this Mac's own messages to its agents. Nothing was sent.".to_string())
 }
 
 /// The dockets whose agents a peer may see and answer: this Mac's own that

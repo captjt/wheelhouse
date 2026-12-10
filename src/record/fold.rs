@@ -384,7 +384,11 @@ impl DocketState {
                 self.pick_agent();
             }
             "note" => {
-                if d["via"].as_str() == Some("prompt") {
+                // Another Mac's message as its agent took it: a second entry
+                // of a prompt already counted.
+                if d["via"].as_str() == Some("prompt") && d["delivered"] == true {
+                    self.notes += 1;
+                } else if d["via"].as_str() == Some("prompt") {
                     self.prompts += 1;
                     self.last_prompt = e.body.clone();
                 } else {

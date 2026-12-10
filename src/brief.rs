@@ -175,7 +175,12 @@ Its intent has acceptance items, so it closes on evidence (passing checks, a mer
             ("note", Some("prompt"), _) if e.data["from"] == "fleet" && e.data["delivered"] == true => {
                 format!("Delivered from {}: {}", e.data["node"].as_str().unwrap_or("another Mac"), one_line(e.body.as_deref()))
             }
-            ("note", Some("prompt"), _) if e.data["from"] == "fleet" => format!("From {}: {}", e.data["node"].as_str().unwrap_or("another Mac"), one_line(e.body.as_deref())),
+            ("note", Some("prompt"), _) if e.data["from"] == "fleet" => format!(
+                "From {}{}: {}",
+                e.data["node"].as_str().unwrap_or("another Mac"),
+                if e.data["maybe"] == true { " (it may not have gone in)" } else { "" },
+                one_line(e.body.as_deref())
+            ),
             ("note", Some("prompt"), _) if e.data["from"] == "unsure" => format!("Asked, with words from another Mac in it: {}", one_line(e.body.as_deref())),
             // For an agent elsewhere, an app's "Read wh brief D-12, then …" is its task alone.
             ("note", Some("prompt"), _) if elsewhere => format!("You asked: {}", one_line(Some(&task_of(e.body.as_deref().unwrap_or(""), id)))),

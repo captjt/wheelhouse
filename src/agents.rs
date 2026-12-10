@@ -620,6 +620,7 @@ pub fn hook(core: &mut Core, event: &str, app: &str, block: &str, p: &Value) -> 
                 t.pending_prompt = None;
                 return Ok(json!({ "docket": docket }));
             }
+            // A peer can't start one so (`fleet::answer::a_command`).
             if prompt.starts_with("[rex-inbox]") || prompt.starts_with("[wheelhouse]") {
                 core.append(&docket, "note", &Who::Hub, Some(prompt.to_string()), json!({ "via": "message", "block": block }))?;
             } else {
@@ -745,10 +746,26 @@ fn from_another_mac(core: &Core, block: &str, prompt: &str, session: Option<&str
     (Some(data), held.iter().map(|t| t.n).collect())
 }
 
-pub fn note_prompt_via(core: &mut Core, docket: &str, prompt: &str, session: Option<&str>, block: &str, via: &crate::fleet::answer::Via, steer: bool) -> Result<String> {
+#[allow(clippy::too_many_arguments)]
+pub fn note_prompt_via(
+    core: &mut Core,
+    docket: &str,
+    prompt: &str,
+    session: Option<&str>,
+    block: &str,
+    via: &crate::fleet::answer::Via,
+    steer: bool,
+    maybe: bool,
+) -> Result<String> {
     let mut data = json!({ "via": "prompt", "session": session, "block": block, "steer": steer });
+    if maybe {
+        data["maybe"] = json!(true);
+    }
     via.mark(&mut data);
     let id = core.append(docket, "note", &Who::Hub, Some(prompt.to_string()), data)?.id;
+    if maybe {
+        return Ok(id);
+    }
     // The message is on the record: a title that can't be written now
     // isn't a failure of it (the next prompt titles the docket).
     let untitled = core.store.state(docket).ok().flatten().is_some_and(|st| st.title_source == "pane");

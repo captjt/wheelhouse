@@ -1025,22 +1025,34 @@ pub(crate) async fn send_to(shared: &Shared, id: String, mut req: SendReq, via: 
         let typed = if steer { crate::runtime::for_id(&block).steer(&session, &block, &text).await } else { crate::runtime::for_id(&block).submit(&session, &block, &text).await };
         let sent = typed.map_err(|e| if crate::runtime::pasted(&e) { maybe(e) } else { fail(StatusCode::CONFLICT, format!("{e:#}. Nothing was typed.")) });
         let mut core = shared.lock();
-        if let Err(e) = sent {
-            if let Some(n) = waiting
-                && e.0 == StatusCode::CONFLICT
-            {
-                crate::fleet::store::typed_drop(core.store.conn(), n).map_err(internal)?;
-            }
-            return Err(e);
-        }
-        // Its sending, on the record now; the agent's hook, reporting it,
-        // adds that it was delivered, pointing at this.
-        let note = agents::note_prompt_via(&mut core, &id, &text, agent_session.as_deref(), &block, v, steer).map_err(internal)?;
-        if let Some(n) = waiting
-            && let Err(e) = crate::fleet::store::typed_noted(core.store.conn(), n, &note)
+        // Surely not typed: forgotten, and the other Mac told so.
+        if let Err(e) = &sent
+            && e.0 == StatusCode::CONFLICT
         {
-            say!("fleet: a message's note wasn't kept with it: {e:#}");
+            if let Some(n) = waiting
+                && let Err(d) = crate::fleet::store::typed_drop(core.store.conn(), n)
+            {
+                say!("fleet: a message that wasn't typed couldn't be forgotten: {d:#}");
+            }
+            return sent.map(|_| Json(json!({})));
         }
+        // Its sending, on the record now, as perhaps not gone in if typing
+        // it failed that way. The agent's hook, reporting it, adds that it
+        // was delivered, pointing at this (or before it, with nothing to
+        // point at, when the report comes first).
+        let note = agents::note_prompt_via(&mut core, &id, &text, agent_session.as_deref(), &block, v, steer, sent.is_err());
+        match (note, &sent) {
+            (Ok(note), _) => {
+                if let Some(n) = waiting
+                    && let Err(e) = crate::fleet::store::typed_noted(core.store.conn(), n, &note)
+                {
+                    say!("fleet: a message's note wasn't kept with it: {e:#}");
+                }
+            }
+            (Err(e), Ok(_)) => return Err(internal(e)),
+            (Err(e), Err(_)) => say!("{id}: a message from another Mac that may have gone in wasn't written: {e:#}"),
+        }
+        sent?;
         say!("fleet: {} typed into {id}'s agent", v.node);
         core.agents.remote.insert(block.clone());
         core.live_changed();
