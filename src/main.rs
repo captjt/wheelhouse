@@ -88,6 +88,10 @@ enum PenCmd {
         /// The Mac it goes to, when the fleet has more than one other.
         #[arg(long)]
         to: Option<String>,
+        /// Give it while an agent here works the docket: it's told, and
+        /// what it writes on the docket after is counted, not kept.
+        #[arg(long)]
+        force: bool,
     },
     /// Ask the Mac holding a docket's pen for it: it comes here now, or
     /// fails at once when that Mac is asleep.
@@ -1165,14 +1169,15 @@ fn pen(cmd: Option<PenCmd>, docket: Option<String>) -> Result<()> {
             }
             return Ok(());
         }
-        Some(PenCmd::Give { docket, to }) => (normalize(&docket), json!({ "action": "give", "to": to, "block": block })),
+        Some(PenCmd::Give { docket, to, force }) => (normalize(&docket), json!({ "action": "give", "to": to, "force": force, "block": block })),
         Some(PenCmd::Ask { docket }) => (normalize(&docket), json!({ "action": "ask", "block": block })),
     };
     let v = client::json("POST", &format!("/api/dockets/{d}/pen"), Some(&body))?;
     if let Some(to) = v["to"].as_str() {
         println!("{d}'s pen went to {to} (#{}): {to} writes it now", v["seq"]);
-        if let Some(n) = v["agents_here"].as_u64().filter(|n| *n > 0) {
-            println!("{n} agent(s) on {d} here can't write it until the pen comes back");
+        let here: Vec<&str> = v["agents_here"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        if !here.is_empty() {
+            println!("Told {} that {d} isn't written here now: what they write on it is counted, not kept", here.join(", "));
         }
     } else if v["here"] == true {
         println!("{d}'s pen is here now, from {}: this Mac writes it", v["from"].as_str().unwrap_or("the other Mac"));

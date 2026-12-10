@@ -166,11 +166,27 @@ pub fn run(cmd: Option<FleetCmd>) -> Result<()> {
         Some(FleetCmd::BackupRoot { file }) => backup_root(&file)?,
         Some(FleetCmd::RestoreRoot { file, check }) => restore_root(&file, check)?,
         Some(FleetCmd::Revoke { node, reason, yes }) => {
+            let block = crate::runtime::pane_from_env();
+            let plan = call("/api/fleet/revoke", json!({ "node": node, "reason": reason, "dry_run": true, "block": block }))?;
+            println!("Revoking {node} is for good. It writes on the fleet log, signed by the root key:");
+            let keys: Vec<String> = plan["keys"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|k| format!("{} ({})", crate::team::roster::short(k["keyid"].as_str().unwrap_or_default()), k["use"].as_str().unwrap_or("key")))
+                .collect();
+            println!("- Its keys stop signing, here and on every Mac: {}", if keys.is_empty() { "none live".to_string() } else { keys.join(", ") });
+            let dockets: Vec<&str> = plan["dockets"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            if dockets.is_empty() {
+                println!("- It holds no pen of this Mac's dockets.");
+            } else {
+                println!("- These dockets' pens come back here, and anything {node} wrote on them that this Mac doesn't have is lost: {}", dockets.join(", "));
+            }
+            println!("- {node} can't join again under that name, and {}- stays its prefix: set it up again as a new node.", plan["prefix"].as_str().unwrap_or("its"));
             if !yes {
-                let typed = ask(&format!("Revoking {node} can't be undone. Type {node} to go on: "))?;
+                let typed = ask(&format!("Type {node} to revoke it: "))?;
                 anyhow::ensure!(typed.trim() == node, "not revoked: {typed:?} isn't {node}");
             }
-            let block = crate::runtime::pane_from_env();
             let v = call("/api/fleet/revoke", json!({ "node": node, "reason": reason, "block": block }))?;
             println!("{node} is revoked on the fleet log (#{}): nothing it signs from now is taken in.", v["seq"]);
             let back: Vec<&str> = v["pens_back"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();

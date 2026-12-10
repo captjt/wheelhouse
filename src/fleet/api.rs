@@ -902,6 +902,9 @@ struct RevokeReq {
     node: String,
     #[serde(default)]
     reason: String,
+    /// Only say what it would do.
+    #[serde(default)]
+    dry_run: bool,
     #[serde(default)]
     block: Option<String>,
 }
@@ -911,6 +914,9 @@ async fn revoke(State(shared): State<Shared>, axum::Json(req): axum::Json<Revoke
     let mut core = shared.lock();
     if by_of(&core, req.block.as_deref())["type"] == "agent" || req.block.as_deref().is_some_and(|b| core.agents.by_block.contains_key(b)) {
         return Err(fail(StatusCode::FORBIDDEN, "a person revokes a Mac: from a shell that isn't an agent's"));
+    }
+    if req.dry_run {
+        return link::revoke_plan(&core, &req.node).map_err(bad).and_then(ok);
     }
     link::revoke_node(&mut core, &req.node, &req.reason).map_err(bad).and_then(ok)
 }

@@ -37,7 +37,7 @@ pub struct Link {
     /// The roster its copy of `F-0` folds to: none before it's in a fleet.
     pub roster: Option<Roster>,
     /// The root key, on the node that holds it.
-    root: Option<Key>,
+    pub(crate) root: Option<Key>,
     /// Requests from peers accepted lately: each is accepted once.
     pub seen: super::wire::Seen,
     /// Wakes the follow loop: a peer was added, or `wh fleet sync`.
@@ -1147,20 +1147,31 @@ pub fn hub_key(core: &mut Core) -> Result<Key> {
 /// docket whose pen it held comes back to its home (`pen::roster_moved`).
 /// A person's, never an agent's: the caller refuses agents.
 pub fn revoke_node(core: &mut Core, node: &str, reason: &str) -> Result<Value> {
+    let plan = revoke_plan(core, node)?;
+    let reason = reason.trim();
+    ensure!(!reason.is_empty() && reason.len() <= 200, "say why {node} is revoked, in at most 200 characters (--reason)");
+    let s = log_append(core, "revoke", json!({ "node": node, "reason": reason }))?;
+    // Each that was planned and is written here now (`pen::roster_moved`
+    // took it back as the log moved).
+    let back: Vec<&str> = plan["dockets"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|d| core.writable(d)).collect();
+    say!("fleet: {node} revoked on the fleet log (#{}): {reason}", s.seq);
+    Ok(json!({ "node": node, "seq": s.seq, "keys": plan["keys"], "pens_back": back }))
+}
+
+/// What revoking `node` would do, before anything is written: its keys
+/// that stop signing, the dockets of this Mac's whose pen it holds (they
+/// come back here), and its prefix, kept for it for good.
+pub fn revoke_plan(core: &Core, node: &str) -> Result<Value> {
     ensure!(core.link.root.is_some(), "the fleet log is written on the Mac holding the root key: revoke {node} there");
     ensure!(Some(node) != core.fleet.node(), "a Mac can't revoke itself");
-    let reason = reason.trim();
-    ensure!(!reason.is_empty(), "say why {node} is revoked (--reason)");
-    let s = log_append(core, "revoke", json!({ "node": node, "reason": reason }))?;
-    let back: Vec<String> = core
-        .store
-        .states()?
-        .iter()
-        .filter(|st| core.fleet.owns(&st.id) && st.pen.as_ref().is_some_and(|p| Some(p.to.as_str()) == core.fleet.node() && p.from == node))
-        .map(|st| st.id.clone())
-        .collect();
-    say!("fleet: {node} revoked on the fleet log (#{}): {reason}", s.seq);
-    Ok(json!({ "node": node, "seq": s.seq, "pens_back": back }))
+    let r = core.link.roster.as_ref().ok_or_else(|| anyhow!("this Mac isn't in a fleet"))?;
+    let n = r.nodes.get(node).ok_or_else(|| anyhow!("no node {node} in the fleet"))?;
+    ensure!(n.revoked_at.is_none(), "{node} is revoked already");
+    let keys: Vec<Value> = r.keys.iter().filter(|(_, k)| k.node == node && k.revoked_at.is_none()).map(|(id, k)| json!({ "keyid": id, "use": k.use_, "name": k.name })).collect();
+    let me = core.fleet.node().unwrap_or_default();
+    let dockets: Vec<String> =
+        core.store.states()?.iter().filter(|st| core.fleet.owns(&st.id) && st.pen.as_ref().is_some_and(|p| p.to == node && p.to != me)).map(|st| st.id.clone()).collect();
+    Ok(json!({ "node": node, "prefix": n.prefix, "keys": keys, "dockets": dockets }))
 }
 
 /// `wh fleet leave`: stop following every peer. With `drop`, take their

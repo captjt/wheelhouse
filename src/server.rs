@@ -637,6 +637,9 @@ struct Pen {
     action: String,
     #[serde(default)]
     to: Option<String>,
+    /// Give it while an agent here works the docket.
+    #[serde(default)]
+    force: bool,
     #[serde(default)]
     block: Option<String>,
 }
@@ -648,7 +651,7 @@ async fn pen(State(shared): State<Shared>, Path(id): Path<String>, Json(req): Js
         return Err(fail(StatusCode::FORBIDDEN, "a person passes a docket's pen: from the app, or a shell that isn't an agent's"));
     }
     let r = match req.action.as_str() {
-        "give" => crate::fleet::pen::give(&shared, &id, req.to.as_deref()).await,
+        "give" => crate::fleet::pen::give(&shared, &id, req.to.as_deref(), req.force).await,
         "ask" => crate::fleet::pen::ask(&shared, &id).await,
         _ => return Err(fail(StatusCode::BAD_REQUEST, "a pen is given or asked for")),
     };

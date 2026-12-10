@@ -38,6 +38,9 @@ pub struct Core {
     /// Each other Mac's docket whose Linear issue changed since this hub
     /// last counted it skipped, by what it saw: counted once a change.
     pub linear_skipped: std::collections::HashMap<String, String>,
+    /// Dockets whose pen left this Mac that it has said, once, it skips
+    /// writes to: each skip is counted, and logged only the first time.
+    pub pen_skipped: std::collections::HashSet<String>,
     /// Previews up now, by their tailnet port.
     pub previews: std::collections::BTreeMap<u16, crate::preview::Live>,
     /// The Review protocol's live state.
@@ -205,6 +208,7 @@ impl Core {
             started: std::time::Instant::now(),
             linear_ready: false,
             linear_skipped: Default::default(),
+            pen_skipped: Default::default(),
             previews: Default::default(),
             review: Default::default(),
             build: Default::default(),
@@ -441,8 +445,17 @@ impl Core {
         {
             // Written by another Mac now (its own, or one whose pen it was
             // passed): this hub holds a copy, and never writes it. Each time
-            // it would have is counted.
-            let _ = crate::fleet::store::count_write(self.store.conn(), docket, &holder, kind, "hub", "refused");
+            // it would have is counted: one whose pen left here (an agent
+            // here still at work on it, say) as skipped, and said once.
+            let moved = self.store.state_arc(docket).ok().flatten().is_some_and(|st| st.pen.is_some());
+            let via = match who {
+                Who::Agent { .. } => "agent",
+                _ => "hub",
+            };
+            let _ = crate::fleet::store::count_write(self.store.conn(), docket, &holder, kind, via, if moved { "skipped" } else { "refused" });
+            if moved && self.pen_skipped.insert(docket.to_string()) {
+                say!("fleet: {docket}'s pen is {holder}'s: what this Mac would write on it (its agents' turns, notes, claims) is counted and not kept (wh fleet)");
+            }
             anyhow::bail!(
                 "{docket} is written on {holder} now: this Mac holds a copy. A note for it goes to {holder} as a live call (wh note), when it's awake; or ask {holder} for the pen (wh pen ask {docket})"
             );
@@ -2381,9 +2394,113 @@ mod fleet_tests {
         assert!(r.iter().any(|p| p.contains("#4: written by mbp, while the pen was studio's")), "{r:?}");
         let r = crate::record::verify::pen(&entries, "mbp", |_, _| true, |_| true, |_| Some("2099-01-01T00:00:00.000Z".into()));
         assert!(r.iter().any(|p| p.contains("#4")), "{r:?}");
+        // After an upgrade from a build before the pen: its home-only stops
+        // are cleared only where the pen explains them; any other stays.
+        {
+            let mut core = mbp.lock();
+            for x in fs::halted(core.store.conn()).unwrap() {
+                fs::unhalt(core.store.conn(), &x.docket, &x.node).unwrap();
+            }
+            let old = |docket: &str, node: &str, seq: i64, why: &str| fs::Halt {
+                docket: docket.into(),
+                node: node.into(),
+                seq,
+                ours: String::new(),
+                theirs: String::new(),
+                why: why.into(),
+                at: "2026-12-10T10:00:00.000Z".into(),
+            };
+            let home_only = format!("#3: {d1} is mbp's, not studio's: until two Macs write one docket, only its home node does");
+            fs::halt(core.store.conn(), &old(&d1, "studio", 3, &home_only), None).unwrap();
+            fs::halt(core.store.conn(), &old(&d2, "studio", 2, &home_only.replace(&d1, &d2)), None).unwrap();
+            fs::halt(core.store.conn(), &old(&d3, "studio", 2, "forked: its head isn't the one this Mac holds"), None).unwrap();
+            crate::fleet::pen::clear_old_halts(&mut core);
+            let left: Vec<String> = fs::halted(core.store.conn()).unwrap().into_iter().map(|h| h.docket).collect();
+            assert_eq!(left, [d2.clone(), d3.clone()], "only D-1's: its pen went to the studio at #2");
+        }
         // Revoking takes the root key, here: this Mac hasn't it in the test.
         let e = crate::fleet::link::revoke_node(&mut mbp.lock(), "studio", "gone").unwrap_err().to_string();
         assert!(e.contains("holding the root key"), "{e}");
+    }
+
+    /// `wh fleet revoke`, on the Mac holding the root key: it says first
+    /// which keys stop and which dockets come back, then writes the root-
+    /// signed revocation; the pens come home. What the lost Mac wrote that
+    /// its home never got stays out when it surfaces later.
+    #[tokio::test]
+    async fn revoking_a_lost_mac_says_what_it_does_and_keeps_its_unsent_writes_out() {
+        use crate::fleet::follow::take;
+        use crate::fleet::roster::tests::{Log, key_data};
+        use crate::fleet::store::{self as fs, Wire};
+        let (dm, ds) = (scratch(), scratch());
+        let mut mbp = hub(&dm, Some("mbp"), Some("D")).unwrap();
+        let (mh, mo) = (mbp.keys.get_or_create("hub").unwrap().0.clone(), mbp.keys.get_or_create("owner").unwrap().0.clone());
+        let mut studio = hub(&ds, Some("studio"), Some("S")).unwrap();
+        let (sh, so) = (studio.keys.get_or_create("hub").unwrap().0.clone(), studio.keys.get_or_create("owner").unwrap().0.clone());
+        let (mut log, root) = Log::fleet(&[("mbp", "owner", &mo), ("mbp", "hub", &mh)]);
+        log.push("node", serde_json::json!({ "node": "studio", "prefix": "S", "added_by": "root" })).unwrap();
+        let fid = log.roster.id.clone();
+        log.push("key", key_data(&fid, "studio", "hub", &sh)).unwrap();
+        log.push("key", key_data(&fid, "studio", "owner", &so)).unwrap();
+        // mbp holds the fleet log and its root key, as the Mac that made it.
+        for e in &log.entries {
+            let x = e.entry().unwrap();
+            mbp.store.append_folded(crate::fleet::roster::LOG, &e.envelope, &x.kind, &x.at, &e.keyid().unwrap(), |_, _| None).unwrap();
+        }
+        mbp.link.roster = Some(log.roster.clone());
+        mbp.link.root = Some(root);
+        studio.link.roster = Some(log.roster.clone());
+        mbp.link.serve = vec!["*".into()];
+        let (mbp, studio) = (Shared::new(mbp), Shared::new(studio));
+        let wires = |from: &Shared, to: &str| -> Vec<Wire> {
+            let core = from.lock();
+            let served = crate::fleet::link::served(&core).unwrap();
+            // The fleet log apart: the studio has its roster already.
+            fs::changes(core.store.conn(), core.store.own(), 0, 500, |d| d != crate::fleet::roster::LOG && served.has_for(d, to)).unwrap().0
+        };
+        let d = {
+            let mut core = mbp.lock();
+            let d = core.open(&Who::Owner, "Lent out", Value::Null).unwrap();
+            core.append(&d, "pen", &Who::Hub, None, serde_json::json!({ "to": "studio", "request": { "by": "you", "on": "mbp", "how": "give" } })).unwrap();
+            d
+        };
+        take(&studio, "mbp", wires(&mbp, "studio")).await.unwrap();
+        // The studio writes twice; mbp gets the first, never the second.
+        studio.lock().append(&d, "note", &Who::Owner, Some("seen".into()), Value::Null).unwrap();
+        take(&mbp, "studio", wires(&studio, "mbp")).await.unwrap();
+        studio.lock().append(&d, "note", &Who::Owner, Some("never sent".into()), Value::Null).unwrap();
+        assert_eq!(mbp.lock().store.entries(&d).unwrap().len(), 3);
+
+        // First, what it would do: nothing written yet.
+        let before = mbp.lock().store.entries(crate::fleet::roster::LOG).unwrap().len();
+        let plan = crate::fleet::link::revoke_plan(&mbp.lock(), "studio").unwrap();
+        assert_eq!(plan["keys"].as_array().map(Vec::len), Some(2), "{plan}");
+        assert_eq!((plan["dockets"].clone(), plan["prefix"].clone()), (serde_json::json!([d]), serde_json::json!("S")));
+        assert_eq!(mbp.lock().store.entries(crate::fleet::roster::LOG).unwrap().len(), before);
+        for (who, why) in [("mbp", "can't revoke itself"), ("laptop", "no node laptop")] {
+            let e = crate::fleet::link::revoke_plan(&mbp.lock(), who).unwrap_err().to_string();
+            assert!(e.contains(why), "{e}");
+        }
+        assert!(crate::fleet::link::revoke_node(&mut mbp.lock(), "studio", "  ").is_err(), "a reason is said");
+        // Then it: the revocation, root-signed, and D-1 back home.
+        let v = crate::fleet::link::revoke_node(&mut mbp.lock(), "studio", "wiped").unwrap();
+        assert_eq!(v["pens_back"], serde_json::json!([d]), "{v}");
+        {
+            let mut core = mbp.lock();
+            let log_now = core.store.entries(crate::fleet::roster::LOG).unwrap();
+            let rev = log_now.last().unwrap();
+            assert_eq!((rev.entry().unwrap().kind.as_str(), log_now.len()), ("revoke", before + 1));
+            assert!(core.writable(&d));
+            let r = core.verify(&d).unwrap();
+            assert!(r.ok, "{:?}", r.problems);
+            assert!(crate::fleet::link::revoke_plan(&core, "studio").unwrap_err().to_string().contains("revoked already"));
+        }
+        // The note it never sent surfaces: refused, nothing of it held.
+        take(&mbp, "studio", wires(&studio, "mbp")).await.unwrap();
+        let held = mbp.lock().store.entries(&d).unwrap();
+        assert_eq!(held.len(), 4);
+        assert!(held.iter().all(|s| s.entry().unwrap().body.as_deref() != Some("never sent")));
+        assert!(fs::halted(mbp.lock().store.conn()).unwrap().iter().any(|h| h.docket == d && h.node == "studio"));
     }
 
     /// The pen moved by a person, over signed live calls between two real
@@ -2457,11 +2574,11 @@ mod fleet_tests {
         take(&studio, "mbp", wires(&mbp, "studio")).await.unwrap();
         let (s, why) = pen::ask(&studio, &d).await.unwrap_err();
         assert!(s == StatusCode::CONFLICT && why.contains("this Mac's already"), "{why}");
-        let (s, why) = pen::give(&mbp, &d, None).await.unwrap_err();
+        let (s, why) = pen::give(&mbp, &d, None, false).await.unwrap_err();
         assert!(s == StatusCode::CONFLICT && why.contains("pen is studio's"), "{why}");
         studio.lock().append(&d, "note", &Who::Owner, Some("on the studio".into()), Value::Null).unwrap();
         // Given back from the studio: mbp says it takes it first.
-        let v = pen::give(&studio, &d, None).await.unwrap();
+        let v = pen::give(&studio, &d, None, false).await.unwrap();
         assert_eq!((v["to"].as_str(), v["seq"].as_i64()), (Some("mbp"), Some(4)), "{v}");
         take(&mbp, "studio", wires(&studio, "mbp")).await.unwrap();
         assert!(mbp.lock().writable(&d) && !studio.lock().writable(&d));
@@ -2480,7 +2597,7 @@ mod fleet_tests {
             assert!(s == StatusCode::NOT_FOUND && why.starts_with("nothing at"), "{x}: {why}");
         }
         // Given to a Mac it isn't served to: refused here.
-        let (s, why) = pen::give(&mbp, &hidden, None).await.unwrap_err();
+        let (s, why) = pen::give(&mbp, &hidden, None, false).await.unwrap_err();
         assert!(s == StatusCode::CONFLICT && why.contains("isn't served to studio"), "{why}");
         // An offer only from the Mac holding it, on one held there.
         let (s, _) = pen::from_peer(&mut studio.lock(), "mbp", &serde_json::json!({ "action": "offer", "docket": hidden, "by": { "type": "person" } })).unwrap_err();
@@ -2491,17 +2608,52 @@ mod fleet_tests {
         // A memory docket's pen stays.
         let mem = mbp.lock().open(&Who::Hub, "memory", Value::Null).unwrap();
         mbp.lock().store.meta_set("memory.docket.o/api", &mem).unwrap();
-        let (s, why) = pen::give(&mbp, &mem, None).await.unwrap_err();
+        let (s, why) = pen::give(&mbp, &mem, None, false).await.unwrap_err();
         assert!(s == StatusCode::CONFLICT && why.contains("keeps a repo's memory"), "{why}");
+        // An agent at work on a docket here: the pen stays unless forced;
+        // forced, the agent is told first, and what it writes after is
+        // counted as skipped (said once), never kept.
+        let ad = {
+            let mut core = mbp.lock();
+            let fg = serde_json::json!({ "foreground": { "name": "claude", "cwd": "/Users/you/git/api" } });
+            core.mirror.apply_pane_status(
+                "s1",
+                "b1",
+                vec![crate::mirror::Record { state: "working".into(), app: Some("claude-code".into()), ..Default::default() }],
+                Some(&fg),
+                None,
+            );
+            crate::agents::reconcile(&mut core, ["b1".to_string()]);
+            crate::agents::docket_of(&core, "b1").expect("the agent's docket")
+        };
+        take(&studio, "mbp", wires(&mbp, "studio")).await.unwrap();
+        let (s, why) = pen::give(&mbp, &ad, None, false).await.unwrap_err();
+        assert!(s == StatusCode::CONFLICT && why.contains("--force") && why.contains(&format!("on {ad} here")), "{why}");
+        assert_eq!(pens(&mbp, &ad), 0);
+        let v = pen::give(&mbp, &ad, None, true).await.unwrap();
+        assert_eq!(v["agents_here"].as_array().map(Vec::len), Some(1), "{v}");
+        {
+            let mut core = mbp.lock();
+            let told = core.store.messages_where("to_block = ?1", rusqlite::params!["b1"]).unwrap();
+            assert!(told.iter().any(|m| m.from_addr == crate::messages::HUB && m.body.contains("counted, not kept")), "the agent was told");
+            let agent = Who::Agent { app: "claude-code".into(), block: "b1".into(), session: None };
+            for _ in 0..3 {
+                assert!(core.append(&ad, "turn", &agent, Some("done".into()), Value::Null).is_err());
+            }
+            let skipped: i64 =
+                core.store.conn().query_row("SELECT COUNT(*) FROM fleet_writes WHERE docket = ?1 AND outcome = 'skipped' AND via = 'agent'", [&ad], |r| r.get(0)).unwrap();
+            assert_eq!(skipped, 3);
+            assert!(core.pen_skipped.contains(&ad));
+        }
         // A Mac that doesn't say it passes pens is never given one.
         fs::peer_put(mbp.lock().store.conn(), &peer("studio", at["studio"].clone(), false)).unwrap();
-        let (s, why) = pen::give(&mbp, &d, None).await.unwrap_err();
+        let (s, why) = pen::give(&mbp, &d, None, false).await.unwrap_err();
         assert!(s == StatusCode::CONFLICT && why.contains("doesn't pass pens"), "{why}");
         // Asleep: fails at once, counted, and nothing is written on either Mac.
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         fs::peer_put(mbp.lock().store.conn(), &peer("studio", format!("http://{closed}"), true)).unwrap();
         let before = (pens(&mbp, &d), pens(&studio, &d));
-        let (s, why) = pen::give(&mbp, &d, None).await.unwrap_err();
+        let (s, why) = pen::give(&mbp, &d, None, false).await.unwrap_err();
         assert!(s == StatusCode::SERVICE_UNAVAILABLE && why.contains("pen didn't move"), "{why}");
         fs::peer_put(studio.lock().store.conn(), &peer("mbp", format!("http://{closed}"), true)).unwrap();
         let (s, why) = pen::ask(&studio, &d).await.unwrap_err();
@@ -2612,9 +2764,9 @@ mod fleet_tests {
             assert_eq!(core.store.state(&d).unwrap().unwrap().entries, 6);
             assert!(core.store.state("D-99").unwrap().is_none());
         }
-        // Each refusal was counted.
-        let refused: i64 = studio.lock().store.conn().query_row("SELECT COUNT(*) FROM fleet_writes WHERE outcome = 'refused'", [], |r| r.get(0)).unwrap();
-        assert_eq!(refused, 1);
+        // Each was counted: on a docket whose pen left, as skipped.
+        let skipped: i64 = studio.lock().store.conn().query_row("SELECT COUNT(*) FROM fleet_writes WHERE outcome = 'skipped'", [], |r| r.get(0)).unwrap();
+        assert_eq!(skipped, 1);
         // A copy that says the studio wrote while the pen was mbp's fails verify plainly.
         let entries = mbp.lock().store.entries(&d).unwrap();
         let mut forged = entries.clone();

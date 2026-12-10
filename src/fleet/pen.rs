@@ -92,13 +92,37 @@ async fn call(shared: &Shared, node: &str, docket: &str, how: &str, body: Value)
     })
 }
 
+/// The agents on `docket` here now: their addresses, and panes.
+fn agents_on(core: &Core, docket: &str) -> Vec<(String, String)> {
+    core.agents
+        .by_block
+        .iter()
+        .filter(|(_, t)| t.docket == docket)
+        .map(|(b, _)| (core.mirror.panes.get(b).map(|p| crate::messages::addr_of(core, p)).unwrap_or_else(|| b.clone()), b.clone()))
+        .collect()
+}
+
 /// Give `docket`'s pen, held here, to the other Mac (`to`, or the fleet's
 /// only other): it says first that it's awake and holds the docket, then
-/// this hub writes the pen. A person's action: the caller refuses agents.
-pub async fn give(shared: &Shared, docket: &str, to: Option<&str>) -> Result<Value, Refused> {
+/// this hub writes the pen. Not while an agent here works the docket,
+/// unless `force`: then each is told first, and what it would write after
+/// is counted as skipped (`Core::append_entry`). A person's action: the
+/// caller refuses agents.
+pub async fn give(shared: &Shared, docket: &str, to: Option<&str>, force: bool) -> Result<Value, Refused> {
     let to = {
         let core = shared.lock();
         movable(&core, docket)?;
+        let here = agents_on(&core, docket);
+        if !here.is_empty() && !force {
+            let names: Vec<&str> = here.iter().map(|(a, _)| a.as_str()).collect();
+            return Err(refuse(
+                StatusCode::CONFLICT,
+                format!(
+                    "{} on {docket} here: once the pen leaves, nothing it writes on {docket} is kept. Stop it first, or give the pen anyway (--force), and what it writes is counted as skipped",
+                    names.join(", ")
+                ),
+            ));
+        }
         if let Some(h) = core.pen_away(docket) {
             return Err(refuse(StatusCode::CONFLICT, format!("{docket}'s pen is {h}'s: ask for it (wh pen ask {docket})")));
         }
@@ -119,8 +143,27 @@ pub async fn give(shared: &Shared, docket: &str, to: Option<&str>) -> Result<Val
     if let Some(h) = core.pen_away(docket) {
         return Err(refuse(StatusCode::CONFLICT, format!("{docket}'s pen went to {h} meanwhile")));
     }
+    // Each agent here hears it first, on the record while it's still written here.
+    let here = agents_on(&core, docket);
+    let hub = crate::messages::Caller { addr: crate::messages::HUB.into(), block: None, session: None, who: Who::Hub };
+    for (addr, block) in &here {
+        // By its pane id: exact, in any runtime.
+        let told = crate::messages::send(
+            &mut core,
+            &hub,
+            block,
+            Some(format!("{docket} is written on {to} now")),
+            &format!(
+                "You gave {docket}'s pen to {to}: from now this Mac doesn't write {docket}. Your turns, notes and claims on it here are counted, not kept. Stop here, and go on on {to}, or ask for the pen back (wh pen ask {docket}, a person's)."
+            ),
+            Vec::new(),
+        );
+        if let Err(e) = told {
+            say!("fleet: couldn't tell {addr} that {docket}'s pen left: {e:#}");
+        }
+    }
     let s = core.append(docket, crate::record::fold::PEN, &Who::Hub, None, data(&to, &me, "give")).map_err(|e| refuse(StatusCode::CONFLICT, format!("{e:#}")))?;
-    let agents = core.agents.by_block.values().filter(|t| t.docket == docket).count();
+    let agents: Vec<&str> = here.iter().map(|(a, _)| a.as_str()).collect();
     Ok(json!({ "docket": docket, "seq": s.seq, "id": s.id, "to": to, "agents_here": agents }))
 }
 
@@ -208,6 +251,7 @@ pub fn from_peer(core: &mut Core, from: &str, req: &Value) -> Result<Value, Refu
 /// root's alone, so nothing else takes a pen without its holder.
 pub fn roster_moved(core: &mut Core) {
     let Some(r) = core.link.roster.clone() else { return };
+    clear_old_halts(core);
     let nodes: Vec<(String, String, bool)> = r.nodes.values().map(|n| (n.node.clone(), n.prefix.clone(), n.revoked_at.is_some())).collect();
     if let Err(e) = core.store.put_fleet_nodes(&nodes) {
         say!("fleet: couldn't keep the fleet's nodes for the pen: {e:#}");
@@ -228,6 +272,41 @@ pub fn roster_moved(core: &mut Core) {
         match core.append(&docket, crate::record::fold::PEN, &Who::Hub, None, data) {
             Ok(s) => say!("fleet: {docket}'s pen came back here from {holder}, which the fleet log revoked (#{})", s.seq),
             Err(e) => say!("fleet: couldn't take {docket}'s pen back from {holder}: {e:#}"),
+        }
+    }
+}
+
+/// What a build from before the pen said when it stopped a peer's strand
+/// of a docket that wasn't the peer's own.
+const OLD_HOME_ONLY: &str = "until two Macs write one docket, only its home node does";
+
+/// After an upgrade from a build before the pen: a peer's strand it
+/// stopped only because the docket wasn't the peer's own is followed again
+/// where this docket's record says the pen went to the peer before the
+/// stopped entry. Each one cleared is logged; any other stop stays.
+pub fn clear_old_halts(core: &mut Core) {
+    let halts = super::store::halted(core.store.conn()).unwrap_or_default();
+    for h in halts.iter().filter(|h| h.why.contains(OLD_HOME_ONLY)) {
+        let passed = core
+            .store
+            .entries(&h.docket)
+            .unwrap_or_default()
+            .iter()
+            .any(|s| s.seq < h.seq && s.entry().is_ok_and(|e| e.kind == crate::record::fold::PEN && crate::record::fold::pen_to(&e) == Some(h.node.as_str())));
+        if !passed {
+            continue;
+        }
+        match super::store::unhalt(core.store.conn(), &h.docket, &h.node) {
+            Ok(true) => say!(
+                "fleet: following {}'s strand of {} again: an older build stopped it at #{} as not {}'s, and the pen had gone to {} before it",
+                h.node,
+                h.docket,
+                h.seq,
+                h.node,
+                h.node
+            ),
+            Ok(false) => {}
+            Err(e) => say!("fleet: couldn't follow {}'s strand of {} again: {e:#}", h.node, h.docket),
         }
     }
 }

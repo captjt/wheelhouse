@@ -18,7 +18,11 @@ pub enum Class {
 
 /// Each table by name, its class, and the fleet's rule for it.
 pub const TABLES: &[(&str, Class, &str)] = &[
-    ("entries", Class::Record, "Each docket's one chain, written by the node holding its pen. Served to a peer under fleet.serve (and what this hub wrote under another's pen, back to its home); a peer's taken in only after admission, and only while the pen is the peer's"),
+    (
+        "entries",
+        Class::Record,
+        "Each docket's one chain, written by the node holding its pen. Served to a peer under fleet.serve (and what this hub wrote under another's pen, back to its home); a peer's taken in only after admission, and only while the pen is the peer's",
+    ),
     ("blobs", Class::Record, "Files an entry names, served only when a served entry names them. A staged image no entry names yet stays here"),
     ("dockets", Class::Derived, "Each docket's state, folded from its entries on each node"),
     ("memory", Class::Derived, "The memory projection, folded from memory entries on each node"),
