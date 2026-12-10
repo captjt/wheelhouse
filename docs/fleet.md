@@ -434,10 +434,18 @@ app, and more:
   One answer per pane at a time.
 - **A message isn't queued**: an agent at work is said to be busy, as it
   would be on its own Mac. Its text can't hide characters either.
+- **The screen goes as text only**: every escape sequence (colors, cursor
+  moves, titles, links) and control character taken out, and characters
+  that change how text shows, and only its last 64 KB. The Mac that shows
+  it does the same again, so nothing in a pane's bytes reaches its app as
+  anything but text.
 
 It writes each answer on the docket's record itself (a `hub` entry), never
 with its owner key, naming the Mac it came from and who sent it there
-(`from: fleet`, `node`, `sent_by`). An approval says so, and so does a
+(`from: fleet`, `node`, `sent_by`). `sent_by` is that Mac's word, and is
+always `person` today: an answer comes through its hub's API, which the
+apps call and which can't tell an agent from you, just as a local approve
+through the API is recorded. It isn't proof that a person pressed it. An approval says so, and so does a
 message typed into an agent: the agent's own hook doesn't write it again
 as yours. While such a message is still to come in (an agent reads a
 steered one at its next step), nothing that pane's hook reports is written
@@ -496,12 +504,25 @@ Pro's hub, as it is today.
 8. **What to serve**: unset, each Mac serves `memory:*`, every repo's
    memory and nothing else. Add `owner/name` for a repo whose review
    dockets should go, only where that's allowed, or `*` for all of this
-   Mac's dockets. For the Studio's agents to show on the MacBook Pro,
-   their dockets have to be served: on the Studio, `wh settings set
-   fleet.serve '["*"]'`, where that's allowed.
+   Mac's dockets. With the default, none of the Studio's agent dockets are
+   served, so the MacBook Pro sees none of its agents and has nothing to
+   answer. For the Studio's agents to show and be answered from the
+   MacBook Pro, the Studio serves their dockets: today that's `*`
+   (`wh settings set fleet.serve '["*"]'` on the Studio), as an agent's
+   docket names no repo on the record (see "What each Mac serves").
+   **What `*` gives the MacBook Pro**: a copy of every docket the Studio
+   numbers (`S-`): agents' prompts and turns, notes, decisions, intents,
+   attached files, review dockets and what reviewers wrote, all of every
+   repo the Studio works in, kept on the MacBook Pro's disk, and the live
+   state of its agents. Not its workspaces' (`ACME-`) dockets, its
+   settings, or its keys. Set it only where every repo the Studio works on
+   may be kept on the MacBook Pro.
 9. **Answers from the MacBook Pro**: on the Studio, `wh settings set
    fleet.answer '["mbp"]'`. Its log says "fleet: mbp may answer this
-   Mac's prompts".
+   Mac's prompts". From then on, the MacBook Pro's hub may approve, deny
+   and answer the Studio's agents' prompts, read their screens, and type
+   into them, on the dockets the Studio serves it: give it to a Mac you'd
+   let sit at the Studio. `fleet.answer '[]'` takes it back at once.
 10. **Check** on both: `wh fleet` shows the other reached, no skew, no
     strands stopped; the same docket shows the same head on both
     (`wh verify` prints them); a note on an `S-` docket from the MacBook Pro

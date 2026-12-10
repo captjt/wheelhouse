@@ -238,7 +238,14 @@ async fn answer(State(shared): State<Shared>, method: Method, uri: Uri, h: Heade
             let send = crate::server::SendReq { text, queue: false, block, steer: req["steer"] == true };
             crate::server::send_to(&shared, docket.clone(), send, Some(&via)).await.map(|j| j.0).map_err(|(s, j)| fail(s, j.0["error"].as_str().unwrap_or("refused")))?
         }
-        "screen" => crate::server::screen_of(&shared, &docket, block.as_deref()).await.map(|j| j.0).map_err(|(s, j)| fail(s, j.0["error"].as_str().unwrap_or("refused")))?,
+        "screen" => {
+            let mut v = crate::server::screen_of(&shared, &docket, block.as_deref()).await.map(|j| j.0).map_err(|(s, j)| fail(s, j.0["error"].as_str().unwrap_or("refused")))?;
+            // Only text, and only its end, leaves this Mac.
+            if let Some(t) = v["text"].as_str().map(answer::screen_text) {
+                v["text"] = json!(t);
+            }
+            v
+        }
         _ => unreachable!("checked above"),
     };
     ok(v)

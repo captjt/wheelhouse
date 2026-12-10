@@ -366,6 +366,66 @@ pub async fn watch(shared: Shared, node: String) {
     }
 }
 
+/// The most of a pane's screen that goes to another Mac: its end.
+const MAX_SCREEN: usize = MAX_MSG;
+
+/// A pane's screen as text that's only text, for another Mac: whole escape
+/// sequences taken out (CSI, OSC, and the rest), then every control
+/// character but newline and tab, C1 codes, and characters that change how
+/// text shows without being seen; its last 64 KB. Done by the hub that
+/// reads it, and again by the one that shows it.
+pub fn screen_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(MAX_SCREEN * 2));
+    let mut it = raw.chars().peekable();
+    while let Some(c) = it.next() {
+        match c {
+            '\u{1b}' => match it.next() {
+                // CSI: parameters and intermediates up to a final byte.
+                Some('[') => {
+                    for n in it.by_ref() {
+                        if ('\u{40}'..='\u{7e}').contains(&n) {
+                            break;
+                        }
+                    }
+                }
+                // OSC, DCS, SOS, PM, APC: up to BEL or ST (ESC \).
+                Some(']' | 'P' | 'X' | '^' | '_') => {
+                    while let Some(n) = it.next() {
+                        if n == '\u{7}' || (n == '\u{1b}' && it.next_if_eq(&'\\').is_some()) || n == '\u{9c}' {
+                            break;
+                        }
+                    }
+                }
+                // nF (ESC ( B and the like): intermediates, then a final byte.
+                Some(n) if ('\u{20}'..='\u{2f}').contains(&n) => {
+                    while it.next_if(|n| ('\u{20}'..='\u{2f}').contains(n)).is_some() {}
+                    it.next();
+                }
+                // Any other escape: it and the one character it takes.
+                _ => {}
+            },
+            // The C1 CSI and OSC introducers.
+            '\u{9b}' => {
+                for n in it.by_ref() {
+                    if ('\u{40}'..='\u{7e}').contains(&n) {
+                        break;
+                    }
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    let clean: String = crate::runtime::plain(&out).chars().filter(|c| !crate::approve::hidden(*c) || *c == '\n' || *c == '\t').collect();
+    if clean.len() <= MAX_SCREEN {
+        return clean;
+    }
+    let mut start = clean.len() - MAX_SCREEN;
+    while !clean.is_char_boundary(start) {
+        start += 1;
+    }
+    clean[start..].to_string()
+}
+
 /// Text a peer sent back, fit to show: no control characters but newlines,
 /// and not too long.
 fn shown(s: &str) -> String {
@@ -444,6 +504,10 @@ async fn ask(shared: &Shared, home: &str, docket: &str, payload: &Value) -> (std
         return (Err((code, format!("{home}: {}", said()))), "refused");
     }
     let Value::Object(mut o) = v else { return (Err(unknown("answered with something that isn't JSON")), "unknown") };
+    // A screen's text, cleaned here too: nothing in it reaches the apps but text.
+    if let Some(t) = o.get("text").and_then(Value::as_str).map(screen_text) {
+        o.insert("text".into(), json!(t));
+    }
     // Its word on the agent, checked like the rest of what it says of them.
     if let Some(l) = o.get("live").filter(|l| !l.is_null()) {
         let checked = live_from(home, true, l).map(|l| json!(l)).unwrap_or(Value::Null);
@@ -501,6 +565,19 @@ mod tests {
         let mut data = json!({ "decision": "approve", "by": "you" });
         Via { node: "mbp".into(), by: json!({ "type": "person" }) }.mark(&mut data);
         assert_eq!(data, json!({ "decision": "approve", "by": "you", "from": "fleet", "node": "mbp", "sent_by": { "type": "person" } }));
+    }
+
+    /// What a pane shows goes to another Mac as text only: no sequence that
+    /// moves a cursor, sets a title, or hides what follows, and only its end.
+    #[test]
+    fn a_screen_for_another_mac_is_only_text() {
+        let raw = "\u{1b}[1;31mred\u{1b}[0m ok\r\n\u{1b}]0;title\u{7}after\u{1b}]8;;https://x\u{1b}\\link\u{1b}]8;;\u{1b}\\\n\u{9b}2Jgone\u{1b}(Bset\u{202E}gnp.exe\t\u{7f}end";
+        assert_eq!(screen_text(raw), "red ok\nafterlink\ngoneset\u{202E}gnp.exe\tend".replace('\u{202E}', ""));
+        let long = format!("{}{}", "a".repeat(MAX_SCREEN), "é tail");
+        let t = screen_text(&long);
+        assert!(t.len() <= MAX_SCREEN && t.ends_with("é tail"));
+        // An escape cut off at the end takes nothing after it with it.
+        assert_eq!(screen_text("ok\u{1b}["), "ok");
     }
 
     #[test]
