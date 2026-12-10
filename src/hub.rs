@@ -353,13 +353,42 @@ impl Core {
         self.append_entry(docket, kind, who, body, data, blobs, None)
     }
 
-    /// `append`, superseding an earlier entry (its id): a memory's new version.
-    /// Whether this hub may write `docket`: not another Mac's, of which it
-    /// holds a read-only copy (fleet phase 3). What looks for a docket to
-    /// write to (a PR's review, a Linear issue's, a call's proposals) looks
-    /// only at these.
+    /// Whether this hub may write `docket`: not one written on another Mac
+    /// now (its own, or one whose pen it holds), of which this hub holds a
+    /// copy. What looks for a docket to write to (a PR's review, a Linear
+    /// issue's, a call's proposals) looks only at these.
     pub fn writable(&self, docket: &str) -> bool {
-        docket != crate::fleet::roster::LOG && self.link.peer_home(&self.fleet, docket).is_none()
+        docket != crate::fleet::roster::LOG && self.pen_away(docket).is_none()
+    }
+
+    /// A `pen` this hub may write: by the hub, on a fleet docket, passing
+    /// it to another live node of the fleet's, for a person's request. Who
+    /// asked is said in `request`; the hub signs it.
+    fn pen_ok(&self, docket: &str, who: &Who, data: &Value) -> Result<()> {
+        anyhow::ensure!(matches!(who, Who::Hub), "a pen is passed by the hub, for a person");
+        anyhow::ensure!(crate::fleet::is_fleet(docket), "{docket} has no pen: it's no fleet docket");
+        let r = self.link.roster.as_ref().ok_or_else(|| anyhow::anyhow!("this hub isn't in a fleet: {docket} has no pen to pass"))?;
+        let e = crate::record::Entry { data: data.clone(), ..crate::record::Entry::new(docket, crate::record::fold::PEN, "", crate::record::entry::Actor::new("hub", "hub")) };
+        let to = crate::record::fold::pen_to(&e).ok_or_else(|| anyhow::anyhow!("a pen names the node it goes to"))?;
+        anyhow::ensure!(Some(to) != self.fleet.node(), "{docket}'s pen is this Mac's already");
+        anyhow::ensure!(r.nodes.get(to).is_some_and(|n| n.revoked_at.is_none()), "{to} isn't a node of this fleet's");
+        anyhow::ensure!(data["request"]["by"].as_str().is_some_and(|b| !b.is_empty()), "a pen names who asked for it");
+        Ok(())
+    }
+
+    /// The Mac writing `docket` now, when it isn't this one: the one its
+    /// pen was last passed to (fleet phase 6), or else its home, the Mac
+    /// whose prefix it has. None: this hub writes it (its own, or one whose
+    /// pen it holds), or it's no fleet docket another Mac numbers.
+    pub fn pen_away(&self, docket: &str) -> Option<String> {
+        let me = self.fleet.node();
+        let pen = self.store.state_arc(docket).ok().flatten().and_then(|st| st.pen.as_ref().map(|p| p.to.clone()));
+        match pen {
+            // Passed: whoever has it, this hub or not. A hub with no node
+            // id isn't in a fleet: nothing of a pen means anything there.
+            Some(to) if me.is_some() => (Some(to.as_str()) != me).then_some(to),
+            _ => self.link.peer_home(&self.fleet, docket),
+        }
     }
 
     /// Count a write skipped because `docket` is another Mac's: what looks
@@ -368,7 +397,7 @@ impl Core {
     /// write one docket at once (docs/fleet.md, "The count"). Nothing for
     /// this hub's own dockets.
     pub fn count_skipped(&self, docket: &str, kind: &str, via: &str) {
-        if let Some(home) = self.link.peer_home(&self.fleet, docket)
+        if let Some(home) = self.pen_away(docket)
             && let Err(e) = crate::fleet::store::count_write(self.store.conn(), docket, &home, kind, via, "skipped")
         {
             say!("fleet: couldn't count a write skipped on {docket}: {e:#}");
@@ -394,13 +423,23 @@ impl Core {
             anyhow::ensure!(replaces.is_none(), "a shared docket's entries don't replace others yet");
             return crate::team::member::append(self, docket, kind, who, body, data, blobs);
         }
-        if let Some(home) = self.link.peer_home(&self.fleet, docket) {
-            // A peer's docket: this hub holds a copy, and never writes it
-            // (fleet phase 3). Each time it would have is counted.
-            let _ = crate::fleet::store::count_write(self.store.conn(), docket, &home, kind, "hub", "refused");
-            anyhow::bail!("{docket} is {home}'s: this Mac holds a read-only copy. A note for it goes to {home} as a live call (wh note), when it's awake");
+        if let Some(holder) = self.pen_away(docket) {
+            // Written by another Mac now (its own, or one whose pen it was
+            // passed): this hub holds a copy, and never writes it. Each time
+            // it would have is counted.
+            let _ = crate::fleet::store::count_write(self.store.conn(), docket, &holder, kind, "hub", "refused");
+            anyhow::bail!(
+                "{docket} is written on {holder} now: this Mac holds a copy. A note for it goes to {holder} as a live call (wh note), when it's awake; or ask {holder} for the pen (wh pen ask {docket})"
+            );
         }
-        anyhow::ensure!(self.fleet.owns(docket), "{docket} isn't one of this hub's dockets");
+        // This hub's own, or one whose pen it holds (passed to it on the
+        // record, so it's held here: a pen is only ever passed on a docket
+        // the receiver holds).
+        let held = || self.store.state_arc(docket).ok().flatten().is_some_and(|st| st.pen.is_some());
+        anyhow::ensure!(self.fleet.owns(docket) || (crate::fleet::is_fleet(docket) && held()), "{docket} isn't one of this hub's dockets");
+        if kind == crate::record::fold::PEN {
+            self.pen_ok(docket, who, &data)?;
+        }
         let (actor, key_name) = self.actor(who);
         let at = crate::time::now_ms();
         let mut e = Entry::new(docket, kind, &at, actor);
@@ -588,19 +627,24 @@ impl Core {
                 }
                 r
             }
-            // A peer's docket checks with the keys the fleet log names for
-            // its home node, and its files are fetched behind it.
-            _ if self.link.peer_home(&self.fleet, docket).is_some() => {
-                let home = self.link.peer_home(&self.fleet, docket).unwrap_or_default();
-                let r = self.link.roster.as_ref();
-                let mut rep = verify::verify(docket, &entries, |k| r.and_then(|r| r.keys.get(k)).is_some_and(|k| k.node == home));
-                for s in &entries {
-                    if s.node != home {
-                        rep.problems.push(format!("#{}: on {}'s strand, not {home}'s", s.seq, s.node));
-                    }
-                }
+            // A docket of the fleet's checks with the keys the fleet log names
+            // (this hub's own also with every key it has held), each entry
+            // signed by a key of the node holding the pen at its place, from
+            // its home on (fleet phase 6). Another Mac's has its files
+            // fetched behind it: they aren't checked here.
+            _ if crate::fleet::is_fleet(docket) && self.link.roster.as_ref().is_some_and(|r| r.home_of(docket).is_some()) => {
+                let r = self.link.roster.as_ref().expect("checked");
+                let home = r.home_of(docket).map(|n| n.node.clone()).unwrap_or_default();
+                let me = self.fleet.node().map(str::to_string);
+                let local: BTreeSet<String> = self.store.keys()?.into_iter().map(|(id, _)| id).collect();
+                let key_of = |k: &str, node: &str| r.keys.get(k).is_some_and(|x| x.node == node) || (me.as_deref() == Some(node) && local.contains(k));
+                let mut rep = verify::verify(docket, &entries, |k| r.keys.contains_key(k) || local.contains(k));
+                rep.problems.extend(verify::pen(&entries, &home, key_of, |n| r.nodes.contains_key(n)));
                 rep.ok = rep.problems.is_empty();
-                return Ok(rep);
+                if me.as_deref() != Some(home.as_str()) {
+                    return Ok(rep);
+                }
+                rep
             }
             _ => {
                 let known: BTreeSet<String> = self.store.keys()?.into_iter().map(|(id, _)| id).collect();
@@ -2219,6 +2263,118 @@ mod fleet_tests {
         assert!(core.store.state(crate::fleet::roster::LOG).unwrap().is_none(), "the fleet log was folded into a docket");
         assert!(core.store.states().unwrap().iter().all(|s| s.id != crate::fleet::roster::LOG));
         assert!(!core.writable(crate::fleet::roster::LOG) && core.writable("D-1"));
+    }
+
+    /// The pen, between two hubs: mbp passes D-1 to the studio, which then
+    /// writes it (and mbp doesn't), serves what it wrote back to mbp alone,
+    /// and passes it back; each copy is one chain that verifies, and a
+    /// write from the Mac without the pen is refused and counted.
+    #[tokio::test]
+    async fn a_dockets_pen_goes_to_the_other_mac_and_back() {
+        use crate::fleet::follow::take;
+        use crate::fleet::roster::tests::{Log, key_data};
+        use crate::fleet::store::{self as fs, Wire};
+        let (dm, ds) = (scratch(), scratch());
+        let mut mbp = hub(&dm, Some("mbp"), Some("D")).unwrap();
+        let (mh, mo) = (mbp.keys.get_or_create("hub").unwrap().0.clone(), mbp.keys.get_or_create("owner").unwrap().0.clone());
+        let mut studio = hub(&ds, Some("studio"), Some("S")).unwrap();
+        let (sh, so) = (studio.keys.get_or_create("hub").unwrap().0.clone(), studio.keys.get_or_create("owner").unwrap().0.clone());
+        let (mut log, _) = Log::fleet(&[("mbp", "owner", &mo), ("mbp", "hub", &mh)]);
+        log.push("node", serde_json::json!({ "node": "studio", "prefix": "S", "added_by": "root" })).unwrap();
+        let fid = log.roster.id.clone();
+        log.push("key", key_data(&fid, "studio", "hub", &sh)).unwrap();
+        log.push("key", key_data(&fid, "studio", "owner", &so)).unwrap();
+        mbp.link.roster = Some(log.roster.clone());
+        studio.link.roster = Some(log.roster.clone());
+        // mbp serves its dockets; the studio nothing of its own: what it
+        // writes on mbp's goes back to mbp all the same.
+        mbp.link.serve = vec!["*".into()];
+        let (mbp, studio) = (Shared::new(mbp), Shared::new(studio));
+        // What `from` wrote, after its `after`th entry: what it serves.
+        let wires = |from: &Shared, to: &str, after: i64| -> Vec<Wire> {
+            let core = from.lock();
+            let served = crate::fleet::link::served(&core).unwrap();
+            fs::changes(core.store.conn(), core.store.own(), after, 500, |d| served.has_for(d, to)).unwrap().0
+        };
+        let pen = |to: &str| serde_json::json!({ "to": to, "request": { "by": "you" } });
+
+        let d = {
+            let mut core = mbp.lock();
+            let d = core.open(&Who::Owner, "Move me", Value::Null).unwrap();
+            core.append(&d, "note", &Who::Owner, Some("on mbp".into()), Value::Null).unwrap();
+            d
+        };
+        take(&studio, "mbp", wires(&mbp, "studio", 0)).await.unwrap();
+        assert!(studio.lock().store.state(&d).unwrap().is_some() && !studio.lock().writable(&d));
+        // mbp passes the pen: the studio takes it in, and writes D-1 from then.
+        mbp.lock().append(&d, "pen", &Who::Hub, None, pen("studio")).unwrap();
+        let e = mbp.lock().append(&d, "note", &Who::Owner, Some("too late".into()), Value::Null).unwrap_err().to_string();
+        assert!(e.contains("written on studio now"), "{e}");
+        assert_eq!(mbp.lock().pen_away(&d).as_deref(), Some("studio"));
+        take(&studio, "mbp", wires(&mbp, "studio", 0)).await.unwrap();
+        {
+            let mut core = studio.lock();
+            assert!(core.writable(&d) && core.pen_away(&d).is_none());
+            let s = core.append(&d, "note", &Who::Owner, Some("on the studio".into()), Value::Null).unwrap();
+            assert_eq!((s.seq, s.node.as_str()), (4, "studio"));
+            // Served back to mbp, its home, and to no other node.
+            let served = crate::fleet::link::served(&core).unwrap();
+            assert!(served.has_for(&d, "mbp") && !served.has_for(&d, "laptop") && !served.has(&d));
+        }
+        // mbp takes what the studio wrote: one chain, read in order.
+        take(&mbp, "studio", wires(&studio, "mbp", 0)).await.unwrap();
+        {
+            let mut core = mbp.lock();
+            let held: Vec<(i64, String)> = core.store.entries(&d).unwrap().into_iter().map(|s| (s.seq, s.node)).collect();
+            assert_eq!(held, [(1, "mbp".into()), (2, "mbp".into()), (3, "mbp".into()), (4, "studio".into())]);
+            let st = core.store.state(&d).unwrap().unwrap();
+            assert_eq!((st.entries, st.head.clone()), (4, studio.lock().store.state(&d).unwrap().unwrap().head));
+            let r = core.verify(&d).unwrap();
+            assert!(r.ok, "{:?}", r.problems);
+        }
+        // Back to mbp: written there again, and no more on the studio.
+        studio.lock().append(&d, "pen", &Who::Hub, None, pen("mbp")).unwrap();
+        let e = studio.lock().append(&d, "note", &Who::Owner, Some("mine?".into()), Value::Null).unwrap_err().to_string();
+        assert!(e.contains("written on mbp now"), "{e}");
+        take(&mbp, "studio", wires(&studio, "mbp", 0)).await.unwrap();
+        mbp.lock().append(&d, "note", &Who::Owner, Some("home again".into()), Value::Null).unwrap();
+        take(&studio, "mbp", wires(&mbp, "studio", 0)).await.unwrap();
+        for h in [&mbp, &studio] {
+            let mut core = h.lock();
+            assert_eq!(core.store.state(&d).unwrap().unwrap().entries, 6);
+            let r = core.verify(&d).unwrap();
+            assert!(r.ok, "{:?}", r.problems);
+        }
+        // What the studio may not send: an entry of D-1's while the pen is
+        // mbp's, or the opening of a docket of mbp's. Each stops there,
+        // and nothing of it is held.
+        let forge = |docket: &str, seq: i64, prev: &str, kind: &str| -> Wire {
+            let e = crate::record::Entry::new(docket, kind, "2026-12-10T12:00:00.000Z", crate::record::entry::Actor::new("hub", "hub@studio"));
+            let env = crate::record::Envelope::sign(&e.to_bytes(), &sh).to_string_compact();
+            let prev = if prev.is_empty() { crate::record::chain::GENESIS } else { crate::record::chain::parse_chain(prev).unwrap() };
+            let chain = crate::record::hex::encode(&crate::record::chain::next(&prev, &crate::record::chain::entry_id(env.as_bytes())));
+            Wire { journal: 99, docket: docket.into(), node: "studio".into(), seq, chain, envelope: env }
+        };
+        let head = mbp.lock().store.state(&d).unwrap().unwrap().head;
+        take(&mbp, "studio", vec![forge(&d, 7, &head, "note"), forge("D-99", 1, "", "open")]).await.unwrap();
+        {
+            let core = mbp.lock();
+            let halts = fs::halted(core.store.conn()).unwrap();
+            let why = |d: &str| halts.iter().find(|h| h.docket == d).map(|h| h.why.clone()).unwrap_or_default();
+            assert!(why(&d).contains("pen is mbp's"), "{}", why(&d));
+            assert!(why("D-99").contains("opens only on its own Mac"), "{}", why("D-99"));
+            assert_eq!(core.store.state(&d).unwrap().unwrap().entries, 6);
+            assert!(core.store.state("D-99").unwrap().is_none());
+        }
+        // Each refusal was counted.
+        let refused: i64 = studio.lock().store.conn().query_row("SELECT COUNT(*) FROM fleet_writes WHERE outcome = 'refused'", [], |r| r.get(0)).unwrap();
+        assert_eq!(refused, 1);
+        // A copy that says the studio wrote while the pen was mbp's fails verify plainly.
+        let entries = mbp.lock().store.entries(&d).unwrap();
+        let mut forged = entries.clone();
+        forged.swap(1, 3);
+        let r = crate::record::verify::pen(&forged, "mbp", |_, _| true, |_| true);
+        assert!(r.iter().any(|p| p.contains("while the pen was mbp's")), "{r:?}");
     }
 
     /// What looks only at this hub's own dockets (Review, Linear) counts

@@ -376,7 +376,7 @@ pub async fn follow(shared: Shared) {
                 .states()
                 .unwrap_or_default()
                 .into_iter()
-                .filter(|s| s.is_open() && (core.writable(&s.id) || core.link.peer_home(&core.fleet, &s.id).is_some()))
+                .filter(|s| s.is_open() && (core.writable(&s.id) || core.pen_away(&s.id).is_some()))
                 .filter_map(|s| Some((s.id.clone(), s.linear.as_ref()?.key.clone(), core.writable(&s.id))))
                 .collect()
         };

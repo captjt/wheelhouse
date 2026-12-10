@@ -239,6 +239,7 @@ CREATE TABLE IF NOT EXISTS entries (  -- the record: each docket's strands (docs
   keyid TEXT NOT NULL,
   envelope TEXT NOT NULL,    -- the exact bytes
   journal INTEGER,           -- this store's own number for it, in the order it was stored (ENTRIES_PLACE)
+  pen TEXT,                  -- a `pen` entry's: the node it passed the docket to (ENTRIES_PEN)
   PRIMARY KEY (docket, node, seq)
 );
 CREATE TABLE IF NOT EXISTS dockets (  -- derived
@@ -367,6 +368,58 @@ CREATE TRIGGER entries_place AFTER INSERT ON entries WHEN NEW.journal IS NULL BE
 END;
 COMMIT;
 ";
+
+/// A docket is one chain, written by one node at a time: the one holding
+/// its pen (fleet phase 6, docs/fleet.md). Whoever ordered its last entry
+/// holds it, unless that entry is a `pen`, which passes it to the node it
+/// names (`pen`). So each entry goes at one place (`entries_seq`), and only
+/// from the node holding the pen there: kept by the database itself, so a
+/// build from before the pen, run on this store, can't write a docket
+/// whose pen is away either. An empty docket takes its first entry from
+/// any node (whose it is, is the fleet log's to say).
+const ENTRIES_PEN: &str = "
+BEGIN;
+CREATE UNIQUE INDEX IF NOT EXISTS entries_seq ON entries(docket, seq);
+DROP TRIGGER IF EXISTS entries_pen;
+CREATE TRIGGER entries_pen BEFORE INSERT ON entries
+WHEN COALESCE(
+  (SELECT CASE WHEN e.kind = 'pen' AND e.pen IS NOT NULL THEN e.pen ELSE e.node END FROM entries e WHERE e.docket = NEW.docket ORDER BY e.seq DESC LIMIT 1),
+  CASE WHEN NEW.node = '' THEN COALESCE((SELECT v FROM meta WHERE k = 'fleet_node'), 'local') ELSE NEW.node END
+) IS NOT CASE WHEN NEW.node = '' THEN COALESCE((SELECT v FROM meta WHERE k = 'fleet_node'), 'local') ELSE NEW.node END
+BEGIN
+  SELECT RAISE(ABORT, 'this docket''s pen is another Mac''s: only the Mac holding it writes it');
+END;
+COMMIT;
+";
+
+/// The node a `pen` entry passes its docket to, from its bytes: what the
+/// store keeps in `pen`. None for any other entry, or one naming no node.
+pub fn pen_of(kind: &str, envelope: &str) -> Option<String> {
+    if kind != crate::record::fold::PEN {
+        return None;
+    }
+    let env: crate::record::Envelope = serde_json::from_str(envelope).ok()?;
+    let e: crate::record::Entry = serde_json::from_slice(&env.payload_bytes().ok()?).ok()?;
+    crate::record::fold::pen_to(&e).map(str::to_string)
+}
+
+/// A docket's last entry, and who writes the next: (its seq, its chain,
+/// the node holding the pen after it). None: the docket has no entries.
+fn last_of(conn: &Connection, docket: &str) -> Result<Option<(i64, [u8; 32], String)>> {
+    let row: Option<(i64, String, String, String, Option<String>)> = conn
+        .prepare_cached("SELECT seq, chain, node, kind, pen FROM entries WHERE docket = ?1 ORDER BY seq DESC LIMIT 1")?
+        .query_row(params![docket], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+        .optional()?;
+    let Some((seq, c, node, kind, pen)) = row else { return Ok(None) };
+    let prev = chain::parse_chain(&c).context("a stored chain value isn't hex")?;
+    let writer = if kind == crate::record::fold::PEN { pen.unwrap_or(node) } else { node };
+    Ok(Some((seq, prev, writer)))
+}
+
+/// Why `node` may not write `docket` next, held by `writer`.
+fn not_the_pen(docket: &str, writer: &str, node: &str) -> anyhow::Error {
+    anyhow!("{docket}'s pen is {writer}'s: {node} writes it only once {writer} passes the pen")
+}
 
 /// Take the next `n` journal numbers: the first of them. Every insert into
 /// `entries` by this build names its number; an older build's is given one
@@ -521,6 +574,10 @@ fn migrate(conn: &Connection) -> Result<()> {
     }
     migrate_strands(conn)?;
     conn.execute_batch(ENTRIES_PLACE)?;
+    if !has("entries", "pen")? {
+        conn.execute_batch("ALTER TABLE entries ADD COLUMN pen TEXT")?;
+    }
+    conn.execute_batch(ENTRIES_PEN).context("two entries stand at one place on a docket: wh verify names it")?;
     // A store made with strands has its journal's id from the start.
     conn.execute("INSERT OR IGNORE INTO meta (k, v) VALUES ('journal_id', ?1)", [crate::record::hex::encode(&crate::record::keys::random32()[..16])])?;
     conn.execute_batch(crate::fleet::store::SCHEMA)?;
@@ -931,21 +988,18 @@ impl Store {
     ) -> Result<Stored> {
         let tx = self.conn.transaction()?;
         let own = self.own.as_str();
-        one_strand(&tx, docket, own)?;
-        let last: Option<(i64, String)> = tx
-            .query_row("SELECT seq, chain FROM entries WHERE docket = ?1 AND node = ?2 ORDER BY seq DESC LIMIT 1", params![docket, own], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()?;
-        let (seq, prev) = match last {
+        let (seq, prev) = match last_of(&tx, docket)? {
             None => (1, chain::GENESIS),
-            Some((s, c)) => (s + 1, chain::parse_chain(&c).context("a stored chain value isn't hex")?),
+            Some((_, _, w)) if w != own => return Err(not_the_pen(docket, &w, own)),
+            Some((s, c, _)) => (s + 1, c),
         };
         let id = chain::entry_id(envelope.as_bytes());
         let next = hex::encode(&chain::next(&prev, &id));
         let id = chain::id_string(&id);
         let j = journal_take(&tx, 1)?;
         tx.execute(
-            "INSERT INTO entries (docket, node, seq, id, chain, kind, at, keyid, envelope, journal) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            params![docket, own, seq, id, next, kind, at, keyid, envelope, j],
+            "INSERT INTO entries (docket, node, seq, id, chain, kind, at, keyid, envelope, journal, pen) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![docket, own, seq, id, next, kind, at, keyid, envelope, j, pen_of(kind, envelope)],
         )?;
         crate::fleet::store::files_put(&tx, docket, own, envelope)?;
         let stored = Stored { docket: docket.to_string(), node: own.to_string(), seq, id, chain: next, envelope: envelope.to_string() };
@@ -1055,15 +1109,15 @@ impl Store {
         let tx = self.conn.transaction()?;
         // Each docket's place (the next seq, the chain so far) and state,
         // read once, kept as the batch goes.
-        let mut heads: std::collections::HashMap<String, (i64, [u8; 32])> = Default::default();
+        let mut heads: std::collections::HashMap<String, (i64, [u8; 32], Option<String>)> = Default::default();
         let mut states: Vec<(String, Option<DocketState>, bool)> = Vec::new();
         let mut taken = Vec::with_capacity(batch.len());
         let mut stopped = None;
         {
-            let mut last = tx.prepare_cached("SELECT seq, chain FROM entries WHERE docket = ?1 AND node = ?2 ORDER BY seq DESC LIMIT 1")?;
             let mut was = tx.prepare_cached("SELECT state FROM dockets WHERE id = ?1")?;
-            let mut put =
-                tx.prepare_cached("INSERT INTO entries (docket, node, seq, id, chain, kind, at, keyid, envelope, journal) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)")?;
+            let mut put = tx.prepare_cached(
+                "INSERT INTO entries (docket, node, seq, id, chain, kind, at, keyid, envelope, journal, pen) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            )?;
             // The journal numbers this batch takes: the counter is moved once,
             // at its end, by as many as went in.
             let first: i64 = tx.query_row("SELECT n FROM entries_journal", [], |r| r.get(0))?;
@@ -1084,22 +1138,22 @@ impl Store {
                     }
                 };
                 let head = match heads.get(s.docket.as_str()) {
-                    Some(h) => *h,
+                    Some(h) => h.clone(),
                     None => {
-                        if let Err(e) = one_strand(&tx, &s.docket, node) {
-                            stopped = Some(e);
-                            break;
-                        }
-                        let l: Option<(i64, String)> = last.query_row(params![s.docket, node], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
-                        let h = match l {
-                            None => (1, chain::GENESIS),
-                            Some((n, c)) => (n + 1, chain::parse_chain(&c).context("a stored chain value isn't hex")?),
+                        let h = match last_of(&tx, &s.docket)? {
+                            None => (1, chain::GENESIS, None),
+                            Some((n, c, w)) => (n + 1, c, Some(w)),
                         };
-                        heads.insert(s.docket.clone(), h);
+                        heads.insert(s.docket.clone(), h.clone());
                         h
                     }
                 };
-                let (want, prev) = head;
+                let (want, prev, writer) = head;
+                // Only the node holding the docket's pen writes its next entry.
+                if let Some(w) = writer.filter(|w| w != node) {
+                    stopped = Some(not_the_pen(&s.docket, &w, node));
+                    break;
+                }
                 let id = chain::entry_id(s.envelope.as_bytes());
                 let next = chain::next(&prev, &id);
                 let fails = if s.seq != want {
@@ -1115,9 +1169,10 @@ impl Store {
                     stopped = Some(e);
                     break;
                 }
-                put.execute(params![s.docket, node, s.seq, s.id, s.chain, o.kind, o.at, o.keyid, s.envelope, first + 1 + taken.len() as i64])?;
+                let pen = pen_of(&o.kind, &s.envelope);
+                put.execute(params![s.docket, node, s.seq, s.id, s.chain, o.kind, o.at, o.keyid, s.envelope, first + 1 + taken.len() as i64, pen])?;
                 crate::fleet::store::files_put(&tx, &s.docket, node, &s.envelope)?;
-                heads.insert(s.docket.clone(), (want + 1, next));
+                heads.insert(s.docket.clone(), (want + 1, next, Some(pen.unwrap_or_else(|| node.to_string()))));
                 let i = match states.iter().position(|(d, _, _)| *d == s.docket) {
                     Some(i) => i,
                     None => {
@@ -1205,7 +1260,7 @@ impl Store {
     }
 
     pub fn entries(&self, docket: &str) -> Result<Vec<Stored>> {
-        let mut st = self.conn.prepare("SELECT docket, node, seq, id, chain, envelope FROM entries WHERE docket = ?1 ORDER BY node, seq")?;
+        let mut st = self.conn.prepare("SELECT docket, node, seq, id, chain, envelope FROM entries WHERE docket = ?1 ORDER BY seq")?;
         let rows = st.query_map(params![docket], stored_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -1238,7 +1293,7 @@ impl Store {
 
     /// A docket's entries after `after`, at most `limit` of them.
     pub fn entries_after(&self, docket: &str, after: i64, limit: usize) -> Result<Vec<Stored>> {
-        let mut st = self.conn.prepare("SELECT docket, node, seq, id, chain, envelope FROM entries WHERE docket = ?1 AND seq > ?2 ORDER BY node, seq LIMIT ?3")?;
+        let mut st = self.conn.prepare("SELECT docket, node, seq, id, chain, envelope FROM entries WHERE docket = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3")?;
         let rows = st.query_map(params![docket, after, limit as i64], stored_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -1252,6 +1307,15 @@ impl Store {
             Some(s) => Some(serde_json::from_str(&s)?),
             None => None,
         })
+    }
+
+    /// A docket's state, shared when the states are kept parsed: nothing
+    /// is copied (for a look at one field, many times over).
+    pub fn state_arc(&self, id: &str) -> Result<Option<std::sync::Arc<DocketState>>> {
+        if let Some(all) = self.parsed().all.as_ref() {
+            return Ok(all.get(&(std::cmp::Reverse(docket_n(id)), id.to_string())).map(|k| k.st.clone()));
+        }
+        Ok(self.state(id)?.map(std::sync::Arc::new))
     }
 
     /// Every docket, newest first, shared: nothing is copied.
@@ -2106,29 +2170,122 @@ mod tests {
         assert_eq!(table(&s, "SELECT CAST(journal AS TEXT) FROM entries ORDER BY journal"), ["1", "2", "4"]);
     }
 
-    /// Until two Macs write one docket (phase 6), a docket is one strand:
-    /// a peer's entries never go onto a docket held as another node's, nor
-    /// this hub's onto a peer's.
+    /// A docket's entries, signed and chained as one record: each written
+    /// by the node it names (whose hub ordered it), a `pen` passing it on.
+    fn penned(docket: &str, items: &[(&str, &str, Option<&str>)]) -> Vec<Stored> {
+        use crate::record::entry::Actor;
+        use crate::record::{Entry, Envelope, Key};
+        let key = Key::generate("hub");
+        let mut prev = chain::GENESIS;
+        items
+            .iter()
+            .enumerate()
+            .map(|(i, (node, kind, to))| {
+                let mut e = Entry::new(docket, kind, &format!("2026-12-10T10:00:{:02}.000Z", i % 60), Actor::new("hub", &format!("hub@{node}")));
+                if let Some(to) = to {
+                    e.data = serde_json::json!({ "to": to, "request": { "by": "you", "on": node } });
+                }
+                let env = Envelope::sign(&e.to_bytes(), &key).to_string_compact();
+                let id = chain::entry_id(env.as_bytes());
+                prev = chain::next(&prev, &id);
+                Stored { docket: docket.into(), node: (*node).into(), seq: i as i64 + 1, id: chain::id_string(&id), chain: hex::encode(&prev), envelope: env }
+            })
+            .collect()
+    }
+
+    fn mbp() -> Store {
+        let mut s = Store::in_memory().unwrap();
+        s.record_fleet(&crate::fleet::Identity::new("mbp", "D").unwrap()).unwrap();
+        s
+    }
+
+    /// A docket is one chain, written by the node holding its pen (fleet
+    /// phase 6): a peer's entries go on it only while the pen is the
+    /// peer's, this hub's only while it's this hub's, whoever passed it.
     #[test]
-    fn a_docket_takes_one_strand_until_phase_6() {
-        let mut rnd = Rnd(3);
-        let recs = records(&mut rnd, 1, 4);
-        let page: Vec<Stored> = recs[0].iter().map(|(x, _)| x.clone()).collect();
-        let mut s = Store::in_memory().unwrap();
-        s.append_folded("D-1", "mine", "note", "2026-12-10T00:00:00.000Z", "k", |_, _| None).unwrap();
-        let b = s.insert_ordered_batch(Some("studio"), &page, opened, fold_in).unwrap();
-        let why = b.stopped.expect("refused").to_string();
-        assert!(b.taken.is_empty() && why.contains("D-1 is local's strand here"), "{why}");
-        // A peer's docket, held: this hub doesn't append to it.
-        let mut s = Store::in_memory().unwrap();
-        assert!(s.insert_ordered_batch(Some("studio"), &page, opened, fold_in).unwrap().stopped.is_none());
-        assert_eq!(table(&s, "SELECT DISTINCT node FROM entries"), ["studio"]);
-        let e = s.append_folded("D-1", "mine", "note", "2026-12-10T00:00:00.000Z", "k", |_, _| None).unwrap_err().to_string();
-        assert!(e.contains("D-1 is studio's strand here"), "{e}");
-        // What the fold read is where it went: the peer's agents are its.
-        let st = s.state("D-1").unwrap().unwrap();
-        assert!(st.agents.iter().all(|a| a.node.as_deref() == Some("studio")), "{:?}", st.agents);
-        assert_eq!(st.own_agents_on(None, s.own()).count(), 0, "none of a peer's panes is this hub's");
+    fn only_the_node_holding_a_dockets_pen_writes_it() {
+        // mbp opens D-1 and writes, passes the pen to the studio, which
+        // writes and passes it back; mbp writes again.
+        let d = penned(
+            "D-1",
+            &[("mbp", "open", None), ("mbp", "note", None), ("mbp", "pen", Some("studio")), ("studio", "note", None), ("studio", "pen", Some("mbp")), ("mbp", "note", None)],
+        );
+        let mut s = mbp();
+        let mine = |s: &mut Store, x: &Stored| s.append_folded(&x.docket, &x.envelope, &x.entry().unwrap().kind, "2026-12-10T00:00:00.000Z", "k", |_, _| None);
+        for x in &d[..3] {
+            assert_eq!(mine(&mut s, x).unwrap().chain, x.chain);
+        }
+        // The pen is the studio's: nothing more of mbp's, and only the studio's next.
+        let e = mine(&mut s, &d[3]).unwrap_err().to_string();
+        assert!(e.contains("D-1's pen is studio's"), "{e}");
+        let b = s.insert_ordered_batch(Some("studio"), &d[3..5], opened, fold_in).unwrap();
+        assert!(b.stopped.is_none() && b.taken.len() == 2, "{:?}", b.stopped);
+        // Back with mbp: the studio's next is refused, mbp's goes on.
+        let late = penned(
+            "D-1",
+            &[("mbp", "open", None), ("mbp", "note", None), ("mbp", "pen", Some("studio")), ("studio", "note", None), ("studio", "pen", Some("mbp")), ("studio", "note", None)],
+        );
+        let b = s.insert_ordered_batch(Some("studio"), &late[5..], opened, fold_in).unwrap();
+        assert!(b.stopped.unwrap().to_string().contains("D-1's pen is mbp's"));
+        assert_eq!(mine(&mut s, &d[5]).unwrap().chain, d[5].chain);
+        // One chain, read in its order, whoever wrote each.
+        let held = s.entries("D-1").unwrap();
+        assert_eq!(held.iter().map(|x| (x.seq, x.node.as_str())).collect::<Vec<_>>(), [(1, "mbp"), (2, "mbp"), (3, "mbp"), (4, "studio"), (5, "studio"), (6, "mbp")]);
+        assert_eq!(held.iter().map(|x| x.chain.clone()).collect::<Vec<_>>(), d.iter().map(|x| x.chain.clone()).collect::<Vec<_>>());
+        assert_eq!(table(&s, "SELECT COALESCE(pen, '-') FROM entries ORDER BY seq"), ["-", "-", "studio", "-", "mbp", "-"]);
+        // A batch from the peer, the pen passed to it inside the batch.
+        let mut t = mbp();
+        let b =
+            t.insert_ordered_batch(Some("studio"), &penned("S-1", &[("studio", "open", None), ("studio", "pen", Some("mbp")), ("studio", "note", None)]), opened, fold_in).unwrap();
+        assert_eq!(b.taken.len(), 2, "the studio's entry after it passed the pen");
+        assert!(b.stopped.unwrap().to_string().contains("S-1's pen is mbp's"));
+        // The fold says who holds it.
+        let st = t.state("S-1").unwrap().unwrap();
+        let pen = st.pen.as_ref().unwrap();
+        assert_eq!((pen.to.as_str(), pen.from.as_str(), pen.seq, pen.by.as_str()), ("mbp", "studio", 2, "you"));
+        // A `pen` naming no node passes nothing.
+        let mut u = mbp();
+        let bad = penned("D-2", &[("mbp", "open", None), ("mbp", "pen", Some("Studio!")), ("mbp", "note", None)]);
+        for x in &bad {
+            mine(&mut u, x).unwrap();
+        }
+        assert!(u.state("D-2").unwrap().is_none_or(|st| st.pen.is_none()));
+    }
+
+    /// The database keeps the pen too: an insert as a build from before
+    /// the pen makes one (no node, the next place after this node's own
+    /// last) is refused on a docket whose pen is away, and two entries
+    /// never stand at one place.
+    #[test]
+    fn an_older_builds_insert_is_refused_where_the_pen_is_away() {
+        let d = penned("D-1", &[("mbp", "open", None), ("mbp", "pen", Some("studio"))]);
+        let mut s = mbp();
+        for x in &d {
+            s.append_folded(&x.docket, &x.envelope, &x.entry().unwrap().kind, "2026-12-10T00:00:00.000Z", "k", |_, _| None).unwrap();
+        }
+        s.append_folded("D-2", "e", "note", "2026-12-10T00:00:00.000Z", "k", |_, _| None).unwrap();
+        let old = |s: &Store, docket: &str, seq: i64| {
+            s.conn.execute(
+                "INSERT INTO entries (docket, seq, id, chain, kind, at, keyid, envelope) VALUES (?1, ?2, 'sha256:00', '00', 'note', 'now', 'k', 'x')",
+                params![docket, seq],
+            )
+        };
+        let e = old(&s, "D-1", 3).unwrap_err().to_string();
+        assert!(e.contains("pen is another Mac's"), "{e}");
+        // On a docket whose pen is here, it goes in, on this node's strand.
+        old(&s, "D-2", 2).unwrap();
+        assert_eq!(table(&s, "SELECT node FROM entries WHERE docket = 'D-2' AND seq = 2"), ["mbp"]);
+        // Never a second entry at a held place, from anyone.
+        let e = s
+            .conn
+            .execute(
+                "INSERT INTO entries (docket, node, seq, id, chain, kind, at, keyid, envelope, journal) VALUES ('D-2', 'mbp', 2, 'sha256:01', '00', 'note', 'now', 'k', 'y', 999)",
+                [],
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("UNIQUE"), "{e}");
+        assert_eq!(table(&s, "SELECT CAST(COUNT(*) AS TEXT) FROM entries"), ["4"]);
     }
 
     #[test]

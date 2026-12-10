@@ -597,15 +597,17 @@ pub async fn take(shared: &Shared, node: &str, wires: Vec<Wire>) -> Result<Vec<S
                 halted.insert(w.docket.clone());
                 continue;
             }
+            // A docket is one chain, whoever holds its pen: the peer's next
+            // follows the last held, its own or this hub's.
             let want = match next.get(&w.docket) {
                 Some(n) => *n,
-                None => fs::strand_head(conn, &w.docket, node)?.0 + 1,
+                None => fs::docket_head(conn, &w.docket)?.0 + 1,
             };
             let id = w.stored().id;
             if w.seq < want {
                 let held = match page.get(&(w.docket.clone(), w.seq)) {
                     Some(i) => Some(i.clone()),
-                    None => fs::strand_id(conn, &w.docket, node, w.seq)?,
+                    None => fs::docket_id(conn, &w.docket, w.seq)?,
                 };
                 if held.as_deref() != Some(id.as_str()) {
                     let ours = held.unwrap_or_default();
@@ -720,6 +722,12 @@ async fn admit(shared: &Shared, node: &str, wires: Vec<Wire>) -> Result<()> {
                 }
                 ensure!(node != me, "an entry of this Mac's own strand, from a peer");
                 roster.borrow().admits_new(&s.docket, node, &e, &keyid).map_err(|err| anyhow!("#{}: {err}", s.seq))?;
+                // Its first entry only from the Mac whose docket it is; after
+                // that, only while the pen is the peer's (the store's rule).
+                if s.seq == 1 {
+                    let home = roster.borrow().home_of(&s.docket).map(|n| n.node.clone());
+                    ensure!(home.as_deref() == Some(node), "#1: {} opens only on its own Mac, not {node}", s.docket);
+                }
                 Ok(crate::store::Opened { kind, at, keyid, with: Taken { e: Some(e), roster: None } })
             },
             |s, t, st| {
@@ -761,7 +769,7 @@ async fn admit(shared: &Shared, node: &str, wires: Vec<Wire>) -> Result<()> {
                 // The fleet log can't be skipped: everything after may rest on it.
                 return Err(err.context(format!("{node}'s fleet log")));
             }
-            let held = fs::strand_id(core.store.conn(), &bad.docket, node, bad.seq)?.unwrap_or_default();
+            let held = fs::docket_id(core.store.conn(), &bad.docket, bad.seq)?.unwrap_or_default();
             // Signed by a key the fleet log doesn't name yet: it waits for it
             // (`theirs` names the key, in this hub's words, never the peer's).
             let signer = serde_json::from_str::<crate::record::Envelope>(&bad.envelope).ok().and_then(|e| e.signatures.first().map(|s| s.keyid.clone()));

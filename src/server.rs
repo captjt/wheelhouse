@@ -291,7 +291,7 @@ fn internal(e: anyhow::Error) -> (StatusCode, Json<Value>) {
 /// now. `live` is its lead's (`agents::lead`); each of `agents` has its own.
 fn view(core: &crate::hub::Core, st: &DocketState) -> Value {
     // Another Mac's docket: its agents as its hub last said (`fleet::answer`).
-    let peer = core.link.peer_home(&core.fleet, &st.id).is_some();
+    let peer = core.pen_away(&st.id).is_some();
     let live_of = |b: &str| if peer { crate::fleet::answer::live_of(core, &st.id, b) } else { agents::live(core, b) };
     let lead = if peer { crate::fleet::answer::lead(core, &st.id) } else { agents::lead(core, st) };
     let live = lead.as_deref().and_then(live_of);
@@ -605,7 +605,7 @@ async fn note(State(shared): State<Shared>, Path(id): Path<String>, Json(req): J
         if core.store.state(&id).map_err(internal)?.is_none() {
             return Err(fail(StatusCode::NOT_FOUND, format!("no docket {id}")));
         }
-        (core.link.peer_home(&core.fleet, &id), crate::fleet::api::by_of(&core, req.block.as_deref()))
+        (core.pen_away(&id), crate::fleet::api::by_of(&core, req.block.as_deref()))
     };
     // A peer's docket: the note goes to it, now, and its hub writes it, as
     // told by this one.
@@ -1528,7 +1528,7 @@ async fn answer_prompt(shared: &Shared, id: &str, approve: bool, seen: crate::ap
     // What you'd answer isn't what you read: never sent to another Mac.
     let peer = {
         let core = shared.lock();
-        core.link.peer_home(&core.fleet, id)
+        core.pen_away(id)
     };
     if let Some(home) = peer
         && !crate::approve::plain(seen.msg.as_deref())
@@ -1733,7 +1733,7 @@ async fn messages_send(State(shared): State<Shared>, Json(req): Json<SendMsg>) -
             {
                 Some((node.to_string(), rest.to_string(), String::new()))
             }
-            _ => req.to.strip_prefix('@').and_then(|d| core.link.peer_home(&core.fleet, d).map(|h| (h, req.to.clone(), d.to_string()))),
+            _ => req.to.strip_prefix('@').and_then(|d| core.pen_away(d).map(|h| (h, req.to.clone(), d.to_string()))),
         };
         (peer, by, from)
     };

@@ -492,7 +492,7 @@ async fn push(State(shared): State<Shared>, method: Method, uri: Uri, h: HeaderM
             return Err(fail(StatusCode::BAD_REQUEST, "a push's kind is needs, review, build, turn or message"));
         }
         let docket = req.docket;
-        if !(docket.len() <= 40 && core.link.peer_home(&core.fleet, &docket).as_deref() == Some(from.as_str()) && core.store.state(&docket).ok().flatten().is_some()) {
+        if !(docket.len() <= 40 && core.pen_away(&docket).as_deref() == Some(from.as_str()) && core.store.state(&docket).ok().flatten().is_some()) {
             return Err(fail(StatusCode::NOT_FOUND, format!("nothing at {docket} is held here")));
         }
         let q = core.link.pushes_by.entry(from.clone()).or_default();
@@ -538,7 +538,7 @@ fn read<R>(shared: &Shared, f: impl Fn(&rusqlite::Connection) -> anyhow::Result<
 }
 
 async fn changes(State(shared): State<Shared>, method: Method, uri: Uri, h: HeaderMap, Query(q): Query<ChangesQ>) -> Answer {
-    signed(&shared, &method, &uri, &h, b"")?;
+    let from = signed(&shared, &method, &uri, &h, b"")?;
     let limit = q.limit.unwrap_or(500).clamp(1, crate::store::BATCH_MAX);
     let wait = q.wait.unwrap_or(0).min(30);
     let err = |e: anyhow::Error| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"));
@@ -549,7 +549,7 @@ async fn changes(State(shared): State<Shared>, method: Method, uri: Uri, h: Head
             let core = shared.lock();
             (core.store.own().to_string(), link::served(&core).map_err(err)?, core.link.phone_origin.clone(), core.events.subscribe())
         };
-        let (entries, next) = read(&shared, |c| fs::changes(c, &own, q.after.max(0), limit, |d| served.has(d))).map_err(err)?;
+        let (entries, next) = read(&shared, |c| fs::changes(c, &own, q.after.max(0), limit, |d| served.has_for(d, &from))).map_err(err)?;
         // What's served, or where its pushes go, changed while it waited:
         // the peer hears at once (and says hello again).
         let now = (served.mark(), origin.clone());
@@ -575,14 +575,15 @@ async fn changes(State(shared): State<Shared>, method: Method, uri: Uri, h: Head
 }
 
 async fn inventory(State(shared): State<Shared>, method: Method, uri: Uri, h: HeaderMap) -> Answer {
-    signed(&shared, &method, &uri, &h, b"")?;
+    let from = signed(&shared, &method, &uri, &h, b"")?;
     let err = |e: anyhow::Error| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"));
     let (own, served) = {
         let core = shared.lock();
         (core.store.own().to_string(), link::served(&core).map_err(err)?)
     };
     let all = read(&shared, |c| fs::inventory(c, &own)).map_err(err)?;
-    let strands: Vec<Value> = all.into_iter().filter(|(d, _, _)| served.has(d)).map(|(d, len, head)| json!({ "docket": d, "node": own, "len": len, "head": head })).collect();
+    let strands: Vec<Value> =
+        all.into_iter().filter(|(d, _, _)| served.has_for(d, &from)).map(|(d, len, head)| json!({ "docket": d, "node": own, "len": len, "head": head })).collect();
     ok(json!({ "node": own, "strands": strands }))
 }
 
@@ -595,13 +596,13 @@ struct StrandQ {
 }
 
 async fn strand(State(shared): State<Shared>, method: Method, uri: Uri, h: HeaderMap, Path((docket, node)): Path<(String, String)>, Query(q): Query<StrandQ>) -> Answer {
-    signed(&shared, &method, &uri, &h, b"")?;
+    let from = signed(&shared, &method, &uri, &h, b"")?;
     let err = |e: anyhow::Error| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"));
     let (own, served) = {
         let core = shared.lock();
         (core.store.own().to_string(), link::served(&core).map_err(err)?)
     };
-    if node != own || !served.has(&docket) {
+    if node != own || !served.has_for(&docket, &from) {
         return Err(fail(StatusCode::NOT_FOUND, format!("{node}'s strand of {docket} isn't served here")));
     }
     let limit = q.limit.unwrap_or(500).clamp(1, crate::store::BATCH_MAX);
@@ -610,7 +611,7 @@ async fn strand(State(shared): State<Shared>, method: Method, uri: Uri, h: Heade
 }
 
 async fn blob(State(shared): State<Shared>, method: Method, uri: Uri, h: HeaderMap, Path(hex): Path<String>) -> Answer {
-    signed(&shared, &method, &uri, &h, b"")?;
+    let from = signed(&shared, &method, &uri, &h, b"")?;
     let err = |e: anyhow::Error| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"));
     if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
         return Err(fail(StatusCode::BAD_REQUEST, "a file is named by its sha256, in hex"));
@@ -620,7 +621,7 @@ async fn blob(State(shared): State<Shared>, method: Method, uri: Uri, h: HeaderM
         (core.store.own().to_string(), link::served(&core).map_err(err)?)
     };
     let dockets = read(&shared, |c| fs::blob_dockets(c, &own, &hex)).map_err(err)?;
-    if !dockets.iter().any(|d| served.has(d)) {
+    if !dockets.iter().any(|d| served.has_for(d, &from)) {
         return Err(fail(StatusCode::NOT_FOUND, "no served entry names that file"));
     }
     // Read off the hub's lock: a file can be 25 MB.
@@ -648,11 +649,12 @@ async fn message(State(shared): State<Shared>, method: Method, uri: Uri, h: Head
     match req["kind"].as_str().unwrap_or_default() {
         "note" => {
             let docket = req["docket"].as_str().unwrap_or_default();
-            if !core.fleet.owns(docket) {
+            // Only a docket this hub writes now (its own, or one whose pen
+            // it holds), and only what the peer can see: one this hub serves it.
+            if !crate::fleet::is_fleet(docket) || !core.writable(docket) {
                 return Err(fail(StatusCode::NOT_FOUND, format!("nothing at {docket} is served here")));
             }
-            // Only what the peer can see: a docket this hub serves it.
-            if core.store.state(docket).ok().flatten().is_none() || !link::served(&core).is_ok_and(|s| s.has(docket)) {
+            if core.store.state(docket).ok().flatten().is_none() || !link::served(&core).is_ok_and(|s| s.has_for(docket, &from)) {
                 return Err(fail(StatusCode::NOT_FOUND, format!("nothing at {docket} is served here")));
             }
             // Written by this hub, as what it was told: never signed by this
@@ -671,7 +673,7 @@ async fn message(State(shared): State<Shared>, method: Method, uri: Uri, h: Head
             // A pane of this Mac's by name, or the agents on one of its
             // dockets (`@S-3`): never you (`me`), nor another Mac's address.
             let to_ok = match to.strip_prefix('@') {
-                Some(d) => core.fleet.owns(d),
+                Some(d) => crate::fleet::is_fleet(d) && core.writable(d),
                 None => to != "me" && !to.contains(['/', ':', '@']) && !to.chars().any(char::is_control),
             };
             if !to_ok {
@@ -687,7 +689,7 @@ async fn message(State(shared): State<Shared>, method: Method, uri: Uri, h: Head
                 Some(d) => Some(d.to_string()),
                 None => crate::messages::resolve(&core, to, None).ok().and_then(|p| crate::agents::docket_of(&core, &p.block_id.clone())),
             };
-            if !lands.is_some_and(|d| served.has(&d) && core.store.state(&d).ok().flatten().is_some()) {
+            if !lands.is_some_and(|d| served.has_for(&d, &from) && core.writable(&d) && core.store.state(&d).ok().flatten().is_some()) {
                 return Err(fail(StatusCode::NOT_FOUND, format!("nothing at {to} is served here")));
             }
             // Written by this hub, as what it was told: never from you (`me`),
@@ -716,7 +718,7 @@ async fn message(State(shared): State<Shared>, method: Method, uri: Uri, h: Head
                     // And on the docket it sent it from: a pane that's another
                     // docket's agent now never gets the reply.
                     let on = crate::agents::docket_of(&core, b);
-                    if on.is_none() || on != sent_on || !on.is_some_and(|d| served.has(&d) && core.store.state(&d).ok().flatten().is_some()) {
+                    if on.is_none() || on != sent_on || !on.is_some_and(|d| served.has_for(&d, &from) && core.store.state(&d).ok().flatten().is_some()) {
                         return Err(fail(StatusCode::NOT_FOUND, "the pane that sent that message isn't open now"));
                     }
                     b.clone()
@@ -937,7 +939,7 @@ async fn reply_there(State(shared): State<Shared>, axum::Json(req): axum::Json<R
     let v = r.map_err(|(s, m)| fail(s, m))?;
     let home = {
         let core = shared.lock();
-        core.link.peer_home(&core.fleet, &req.docket)
+        core.pen_away(&req.docket)
     };
     if let Some(home) = home {
         super::presence::answered(&mut shared.lock(), &home, &req.entry);

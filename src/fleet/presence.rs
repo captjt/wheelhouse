@@ -259,7 +259,7 @@ fn word(v: &Value, max: usize) -> Option<String> {
 /// What a peer said waits on you in its Inbox, checked: only on its own
 /// dockets (whatever it says), each field in shape, only text.
 pub fn items_from(core: &Core, node: &str, v: &Value) -> Items {
-    let its = |d: &Value| d.as_str().filter(|d| d.len() <= 40 && core.link.peer_home(&core.fleet, d).as_deref() == Some(node)).map(str::to_string);
+    let its = |d: &Value| d.as_str().filter(|d| d.len() <= 40 && core.pen_away(d).as_deref() == Some(node)).map(str::to_string);
     let messages = v["messages"]
         .as_array()
         .into_iter()

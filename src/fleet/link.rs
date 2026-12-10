@@ -663,6 +663,10 @@ pub async fn add_commit(shared: &crate::hub::Shared, code: &str, typed: &str, my
 pub struct Served {
     all: bool,
     dockets: HashSet<String>,
+    /// Another Mac's dockets whose pen has moved (fleet phase 6), by their
+    /// home: what this hub wrote on one while it held the pen goes back to
+    /// that Mac, and only to it, whatever `fleet.serve` says.
+    penned: std::collections::HashMap<String, String>,
     /// This hub's docket prefix: `*` is every docket it numbers, never a
     /// workspace's (`ACME-3`) it keeps a copy of on its own strand.
     prefix: String,
@@ -672,22 +676,41 @@ impl Served {
     /// `*` on a hub that numbers `prefix`-: what a test serves.
     #[cfg(test)]
     pub fn everything(prefix: &str) -> Served {
-        Served { all: true, dockets: HashSet::new(), prefix: prefix.into() }
+        Served { all: true, dockets: HashSet::new(), penned: Default::default(), prefix: prefix.into() }
     }
 
+    /// Served to every peer: this hub's own dockets `fleet.serve` names.
     pub fn has(&self, docket: &str) -> bool {
         docket == LOG || ((self.all || self.dockets.contains(docket)) && crate::fleet::is_fleet(docket) && docket.split_once('-').is_some_and(|(p, _)| p == self.prefix))
+    }
+
+    /// Served to `peer`: as `has`, and the peer's own dockets whose pen was
+    /// passed to this hub.
+    pub fn has_for(&self, docket: &str, peer: &str) -> bool {
+        self.has(docket) || self.penned.get(docket).is_some_and(|home| home == peer)
+    }
+
+    /// Whether `docket` is a peer's whose pen has moved.
+    pub fn penned(&self, docket: &str) -> bool {
+        self.penned.contains_key(docket)
     }
 
     /// A short name for what's served, said in `hello` and each page of
     /// `changes`: when it changes, a peer's cursor may be past entries it
     /// was never sent, so it compares each strand with the inventory.
     pub fn mark(&self) -> String {
+        let mut p: Vec<&str> = self.penned.keys().map(String::as_str).collect();
+        p.sort_unstable();
+        let penned = if p.is_empty() { String::new() } else { format!("+{}", Self::hash(&p)) };
         if self.all {
-            return "*".into();
+            return format!("*{penned}");
         }
         let mut d: Vec<&str> = self.dockets.iter().map(String::as_str).collect();
         d.sort_unstable();
+        format!("{}{penned}", Self::hash(&d))
+    }
+
+    fn hash(d: &[&str]) -> String {
         use sha2::Digest;
         hex::encode(&sha2::Sha256::digest(d.join("\n").as_bytes())[..8])
     }
@@ -943,7 +966,20 @@ pub fn served(core: &Core) -> Result<Served> {
             }
         }
     }
-    Ok(Served { all, dockets, prefix: core.fleet.prefix().to_string() })
+    // Another Mac's dockets whose pen moved: what this hub wrote on one goes
+    // back to its home. Few: a pen moves by hand.
+    let mut penned = std::collections::HashMap::new();
+    if let Some(r) = &core.link.roster {
+        for st in core.store.states()? {
+            if st.pen.is_some()
+                && !core.fleet.owns(&st.id)
+                && let Some(home) = r.home_of(&st.id).filter(|n| Some(n.node.as_str()) != core.fleet.node())
+            {
+                penned.insert(st.id.clone(), home.node.clone());
+            }
+        }
+    }
+    Ok(Served { all, dockets, penned, prefix: core.fleet.prefix().to_string() })
 }
 
 // ---- what you see ----
@@ -1142,17 +1178,17 @@ mod tests {
 
     #[test]
     fn what_is_served_has_a_mark_that_moves_with_it() {
-        let a = Served { all: false, dockets: ["D-1", "D-2"].map(String::from).into(), prefix: "D".into() };
-        let b = Served { all: false, dockets: ["D-2", "D-1"].map(String::from).into(), prefix: "D".into() };
-        let c = Served { all: false, dockets: ["D-1", "D-2", "D-3"].map(String::from).into(), prefix: "D".into() };
-        let none = Served { all: false, dockets: HashSet::new(), prefix: "D".into() };
+        let a = Served { all: false, dockets: ["D-1", "D-2"].map(String::from).into(), penned: Default::default(), prefix: "D".into() };
+        let b = Served { all: false, dockets: ["D-2", "D-1"].map(String::from).into(), penned: Default::default(), prefix: "D".into() };
+        let c = Served { all: false, dockets: ["D-1", "D-2", "D-3"].map(String::from).into(), penned: Default::default(), prefix: "D".into() };
+        let none = Served { all: false, dockets: HashSet::new(), penned: Default::default(), prefix: "D".into() };
         assert_eq!(a.mark(), b.mark());
         assert_ne!(a.mark(), c.mark());
         assert_ne!(none.mark(), a.mark());
-        assert_eq!(Served { all: true, dockets: HashSet::new(), prefix: "D".into() }.mark(), "*");
+        assert_eq!(Served { all: true, dockets: HashSet::new(), penned: Default::default(), prefix: "D".into() }.mark(), "*");
         assert!(none.has(LOG) && !none.has("D-1") && a.has("D-2"));
         // `*` is this hub's own dockets: never a workspace's, nor a peer's.
-        let all = Served { all: true, dockets: HashSet::new(), prefix: "D".into() };
+        let all = Served { all: true, dockets: HashSet::new(), penned: Default::default(), prefix: "D".into() };
         assert!(all.has("D-9") && all.has(LOG));
         for no in ["ACME-3", "ACME-0", "S-1", "DD-1", "D-0", "D-x", "F-1", ""] {
             assert!(!all.has(no), "{no}");

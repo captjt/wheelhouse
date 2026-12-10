@@ -174,6 +174,20 @@ pub fn strand_head(c: &Connection, docket: &str, node: &str) -> Result<(i64, Str
         .unwrap_or((0, String::new())))
 }
 
+/// A docket's last place and chain, whoever wrote it: (0, "") for none.
+/// A docket is one chain (its pen passes between nodes): what a peer's
+/// next entry must follow.
+pub fn docket_head(c: &Connection, docket: &str) -> Result<(i64, String)> {
+    Ok(c.query_row("SELECT seq, chain FROM entries WHERE docket = ?1 ORDER BY seq DESC LIMIT 1", params![docket], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?
+        .unwrap_or((0, String::new())))
+}
+
+/// The id of a docket's entry at `seq`, whoever wrote it.
+pub fn docket_id(c: &Connection, docket: &str, seq: i64) -> Result<Option<String>> {
+    Ok(c.query_row("SELECT id FROM entries WHERE docket = ?1 AND seq = ?2", params![docket, seq], |r| r.get(0)).optional()?)
+}
+
 /// The id of a strand's entry at `seq`.
 pub fn strand_id(c: &Connection, docket: &str, node: &str, seq: i64) -> Result<Option<String>> {
     Ok(c.query_row("SELECT id FROM entries WHERE docket = ?1 AND node = ?2 AND seq = ?3", params![docket, node, seq], |r| r.get(0)).optional()?)

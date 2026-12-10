@@ -967,7 +967,7 @@ pub fn lead(core: &Core, st: &crate::record::fold::DocketState) -> Option<String
 pub fn pane_on(core: &Core, st: &crate::record::fold::DocketState, want: Option<&str>) -> std::result::Result<String, String> {
     // Another Mac's docket: its panes are that Mac's, and only its hub
     // answers their prompts or types into them.
-    if let Some(home) = core.link.peer_home(&core.fleet, &st.id) {
+    if let Some(home) = core.pen_away(&st.id) {
         return Err(peer_refusal(core, &home, &st.id));
     }
     let ours = |b: &str| match docket_of(core, b) {

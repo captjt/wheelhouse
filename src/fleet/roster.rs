@@ -26,7 +26,7 @@ pub const LOG: &str = "F-0";
 pub const USES: &[&str] = &["owner", "hub", "agent"];
 
 /// Kinds only a hub witnesses: never a person's or an agent's to sign.
-pub const HUB_ONLY: &[&str] = &["claim", "turn", "release", "check"];
+pub const HUB_ONLY: &[&str] = &["claim", "turn", "release", "check", crate::record::fold::PEN];
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Roster {
@@ -303,8 +303,9 @@ impl Roster {
     pub fn admits(&self, docket: &str, strand: &str, e: &Entry, keyid: &str) -> Result<()> {
         ensure!(e.docket == docket, "an entry for {}, not {docket}", e.docket);
         ensure!(docket != LOG, "the fleet log is taken in on its own (Roster::admit)");
-        let home = self.home_of(docket).ok_or_else(|| anyhow!("{docket} is no node's: its prefix isn't on the fleet log"))?;
-        ensure!(home.node == strand, "{docket} is {}'s, not {strand}'s: until two Macs write one docket, only its home node does", home.node);
+        // Whose docket it is: a node's. Who may write it is the pen's, which
+        // the store keeps (fleet phase 6).
+        self.home_of(docket).ok_or_else(|| anyhow!("{docket} is no node's: its prefix isn't on the fleet log"))?;
         let (node, key) = self.live_key(keyid, &e.at).ok_or_else(|| {
             if self.keys.contains_key(keyid) {
                 anyhow!("signed by {}, revoked before {}", short(keyid), e.at)
@@ -325,6 +326,14 @@ impl Roster {
         if e.actor.typ != "person" {
             let (_, suffix) = e.actor.id.rsplit_once('@').ok_or_else(|| anyhow!("the actor {} names no node", e.actor.id))?;
             ensure!(self.suffix_is(suffix, strand), "the actor {} isn't {strand}'s", e.actor.id);
+        }
+        // A pen goes only to another node there is, live.
+        if e.kind == crate::record::fold::PEN {
+            let to = crate::record::fold::pen_to(e).ok_or_else(|| anyhow!("a pen entry that names no node"))?;
+            ensure!(to != strand, "{strand} passes the pen to itself");
+            let n = self.nodes.get(to).ok_or_else(|| anyhow!("a pen passed to {to}, no node on the fleet log"))?;
+            ensure!(n.revoked_at.is_none(), "a pen passed to {to}, which was revoked");
+            ensure!(e.data["request"]["by"].as_str().is_some_and(|b| !b.is_empty() && b.len() <= 200), "a pen that names no one who asked for it");
         }
         Ok(())
     }
@@ -511,8 +520,7 @@ pub mod tests {
         assert!(r.admits("D-12", "mbp", &entry("D-12", "memory", "agent", "codex@local"), &agent.keyid()).is_ok());
         assert!(r.admits("S-3", "studio", &entry("S-3", "open", "hub", "hub@studio"), &s_hub.keyid()).is_ok());
         let refused: Vec<(&str, &str, Entry, String, &str)> = vec![
-            // A peer claiming the other's dockets, strand, node or keys.
-            ("D-12", "studio", entry("D-12", "note", "hub", "hub@studio"), s_hub.keyid(), "is mbp's, not studio's"),
+            // A peer claiming the other's strand, node or keys.
             ("S-3", "studio", entry("S-3", "note", "hub", "hub@mbp"), hub.keyid(), "signed by mbp's key, on studio's strand"),
             ("S-3", "studio", entry("S-3", "note", "hub", "hub@mbp"), s_hub.keyid(), "isn't studio's"),
             // `@local` is mbp's only.
@@ -535,6 +543,42 @@ pub mod tests {
         for (d, strand, e, k, why) in refused {
             let err = r.admits(d, strand, &e, &k).unwrap_err().to_string();
             assert!(err.contains(why), "{d} {strand} {} {}: {err}", e.actor.typ, e.actor.id);
+        }
+        // Another Mac's docket, from the studio: whether its pen is the
+        // studio's is the store's to say (fleet phase 6), not the log's.
+        assert!(r.admits("D-12", "studio", &entry("D-12", "note", "hub", "hub@studio"), &s_hub.keyid()).is_ok());
+        // A pen: from a hub, to another node there is.
+        let pen = |to: &str| {
+            let mut e = entry("D-12", "pen", "hub", "hub@mbp");
+            e.data = json!({ "to": to, "request": { "by": "you" } });
+            e
+        };
+        assert!(r.admits("D-12", "mbp", &pen("studio"), &hub.keyid()).is_ok());
+        for (e, k, why) in [
+            (pen("mbp"), hub.keyid(), "passes the pen to itself"),
+            (pen("ghost"), hub.keyid(), "no node on the fleet log"),
+            (pen("Bad Node"), hub.keyid(), "names no node"),
+            (
+                {
+                    let mut e = pen("studio");
+                    e.data["request"] = json!({});
+                    e
+                },
+                hub.keyid(),
+                "no one who asked",
+            ),
+            (
+                {
+                    let mut e = pen("studio");
+                    e.actor = Actor::new("person", "you");
+                    e
+                },
+                owner.keyid(),
+                "witnessed by a hub",
+            ),
+        ] {
+            let err = r.admits("D-12", "mbp", &e, &k).unwrap_err().to_string();
+            assert!(err.contains(why), "{err}");
         }
     }
 

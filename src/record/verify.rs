@@ -55,6 +55,37 @@ pub fn verify(docket: &str, entries: &[Stored], known: impl Fn(&str) -> bool) ->
     Report { docket: docket.to_string(), ok: problems.is_empty(), entries: entries.len(), head: (chained && !entries.is_empty()).then(|| hex::encode(&prev)), problems }
 }
 
+/// The pen (fleet phase 6), along a docket's one chain (in stored order):
+/// each entry written by the node holding the pen at its place (`node`,
+/// whose hub ordered it), and signed with one of that node's keys
+/// (`key_of(keyid, node)`); a `pen` entry passes it on, only to a node
+/// there is (`is_node`). `home` holds it first. What's wrong, by place.
+pub fn pen(entries: &[Stored], home: &str, key_of: impl Fn(&str, &str) -> bool, is_node: impl Fn(&str) -> bool) -> Vec<String> {
+    let mut problems = Vec::new();
+    let mut holder = home.to_string();
+    for s in entries {
+        let at = format!("#{}", s.seq);
+        if s.node != holder {
+            problems.push(format!("{at}: written by {}, while the pen was {holder}'s", s.node));
+        }
+        if let Some(k) = s.keyid()
+            && !key_of(&k, &holder)
+        {
+            problems.push(format!("{at}: signed by a key that isn't {holder}'s, who held the pen"));
+        }
+        let Ok(e) = s.entry() else { continue };
+        if e.kind == super::fold::PEN {
+            match super::fold::pen_to(&e) {
+                Some(to) if to == holder => problems.push(format!("{at}: passes the pen to {to}, who holds it")),
+                Some(to) if !is_node(to) => problems.push(format!("{at}: passes the pen to {to}, no node of the fleet's")),
+                Some(to) => holder = to.to_string(),
+                None => problems.push(format!("{at}: a pen entry that names no node")),
+            }
+        }
+    }
+    problems
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

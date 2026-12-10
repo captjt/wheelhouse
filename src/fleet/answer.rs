@@ -141,8 +141,11 @@ impl AgentsServed {
         Ok(AgentsServed { served: link::served(core)?, memory })
     }
 
+    /// Its own that it serves, or a peer's whose pen it holds (so the
+    /// peer sees and answers the agents now working it): only a docket
+    /// this hub writes now.
     pub fn has(&self, core: &Core, docket: &str) -> bool {
-        core.fleet.owns(docket) && self.served.has(docket) && !self.memory.contains(docket)
+        ((core.fleet.owns(docket) && self.served.has(docket)) || self.served.penned(docket)) && core.writable(docket) && !self.memory.contains(docket)
     }
 }
 
@@ -342,7 +345,7 @@ pub fn feed_from(core: &Core, node: &str, v: &Value) -> Feed {
     let mut agents: Vec<(String, Live)> = Vec::new();
     for a in v["agents"].as_array().into_iter().flatten().take(MAX_AGENTS) {
         let Some(docket) = a["docket"].as_str().filter(|d| d.len() <= 40) else { continue };
-        if core.link.peer_home(&core.fleet, docket).as_deref() != Some(node) || core.store.state(docket).ok().flatten().is_none() {
+        if core.pen_away(docket).as_deref() != Some(node) || core.store.state(docket).ok().flatten().is_none() {
             continue;
         }
         // A Mac that can't take this one's answers yet (an older Wheelhouse)
@@ -365,7 +368,7 @@ fn not_held_yet(core: &Core, node: &str, v: &Value) -> bool {
         .flatten()
         .take(MAX_AGENTS)
         .filter_map(|a| a["docket"].as_str().filter(|d| d.len() <= 40))
-        .any(|d| core.link.peer_home(&core.fleet, d).as_deref() == Some(node) && core.store.state(d).ok().flatten().is_none())
+        .any(|d| core.pen_away(d).as_deref() == Some(node) && core.store.state(d).ok().flatten().is_none())
 }
 
 /// How many times a peer may make this Mac say something waits on you, in
@@ -697,7 +700,7 @@ pub async fn forward(shared: &Shared, docket: &str, action: &str, mut payload: V
     let acts = !matches!(action, "picker" | "screen");
     let home = {
         let core = shared.lock();
-        let home = core.link.peer_home(&core.fleet, docket)?;
+        let home = core.pen_away(docket)?;
         if !takes_answers(&core, &home) {
             return Some(Err((StatusCode::CONFLICT, crate::agents::peer_refusal(&core, &home, docket))));
         }
