@@ -79,6 +79,25 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+enum PenCmd {
+    /// Give a docket's pen, held on this Mac, to the other: it writes the
+    /// docket from then, until it gives the pen back or you ask for it.
+    Give {
+        #[arg(add = complete::dockets())]
+        docket: String,
+        /// The Mac it goes to, when the fleet has more than one other.
+        #[arg(long)]
+        to: Option<String>,
+    },
+    /// Ask the Mac holding a docket's pen for it: it comes here now, or
+    /// fails at once when that Mac is asleep.
+    Ask {
+        #[arg(add = complete::dockets())]
+        docket: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum Cmd {
     /// Run the hub: follow Rex, keep the record, serve the app.
     /// --workspace runs a workspace hub instead (docs/teams.md).
@@ -410,6 +429,14 @@ enum Cmd {
         docket: String,
         #[arg(long)]
         wait: bool,
+    },
+    /// Which Mac writes a docket now (its pen), or move the pen: give it
+    /// to the other Mac, or ask that Mac for it. Yours, never an agent's.
+    Pen {
+        #[command(subcommand)]
+        cmd: Option<PenCmd>,
+        #[arg(add = complete::dockets())]
+        docket: Option<String>,
     },
     /// Hold a docket: its protocol takes no steps until you resume it
     /// (--off). The reason goes on the record.
@@ -776,6 +803,7 @@ fn main() {
                 .map(|v| println!("{}", placed(&d, &v)))
         }
         Some(Cmd::Check { docket, wait }) => check(&normalize(&docket), wait),
+        Some(Cmd::Pen { cmd, docket }) => pen(cmd, docket),
         Some(Cmd::Hold { docket, reason, off }) => {
             let d = normalize(&docket);
             client::json("POST", &format!("/api/dockets/{d}/hold"), Some(&json!({ "reason": reason, "off": off }))).map(|v| {
@@ -1120,6 +1148,37 @@ async fn strands_failed(note: &std::path::Path, e: &anyhow::Error) -> Result<()>
     }
     say!("wh: started by launchd, so this hub waits here instead of starting again every 10 s: wh down stops it");
     std::future::pending::<()>().await;
+    Ok(())
+}
+
+/// `wh pen`: which Mac writes a docket, or move its pen.
+fn pen(cmd: Option<PenCmd>, docket: Option<String>) -> Result<()> {
+    let block = crate::runtime::pane_from_env();
+    let (d, body) = match cmd {
+        None => {
+            let d = normalize(&docket.ok_or_else(|| anyhow::anyhow!("name a docket: wh pen D-12"))?);
+            let v = client::json("GET", &format!("/api/dockets/{d}"), None)?;
+            match (v["docket"]["writer"].as_str(), v["docket"]["written_here"].as_bool()) {
+                (Some(w), Some(true)) => println!("{d} is written here, on {w}: give its pen with wh pen give {d}"),
+                (Some(w), _) => println!("{d} is written on {w}: ask for its pen with wh pen ask {d}"),
+                _ => println!("{d} is written here: outside a fleet it has no pen to pass"),
+            }
+            return Ok(());
+        }
+        Some(PenCmd::Give { docket, to }) => (normalize(&docket), json!({ "action": "give", "to": to, "block": block })),
+        Some(PenCmd::Ask { docket }) => (normalize(&docket), json!({ "action": "ask", "block": block })),
+    };
+    let v = client::json("POST", &format!("/api/dockets/{d}/pen"), Some(&body))?;
+    if let Some(to) = v["to"].as_str() {
+        println!("{d}'s pen went to {to} (#{}): {to} writes it now", v["seq"]);
+        if let Some(n) = v["agents_here"].as_u64().filter(|n| *n > 0) {
+            println!("{n} agent(s) on {d} here can't write it until the pen comes back");
+        }
+    } else if v["here"] == true {
+        println!("{d}'s pen is here now, from {}: this Mac writes it", v["from"].as_str().unwrap_or("the other Mac"));
+    } else {
+        println!("{} passed {d}'s pen (#{}): it's on its way here", v["from"].as_str().unwrap_or("the other Mac"), v["seq"]);
+    }
     Ok(())
 }
 

@@ -51,6 +51,7 @@ pub fn router(shared: Shared) -> Router {
         .route("/api/dockets/{id}/set", post(set))
         .route("/api/dockets/{id}/open", post(open_in_rex))
         .route("/api/dockets/{id}/hold", post(hold))
+        .route("/api/dockets/{id}/pen", post(pen))
         .route("/api/dockets/{id}/standing", post(standing))
         .route("/api/dockets/{id}/check", post(run_checks))
         .route("/api/dockets/{id}/screen", get(screen))
@@ -330,6 +331,12 @@ fn view(core: &crate::hub::Core, st: &DocketState) -> Value {
         .collect();
     v["quick"] = json!(quick);
     v["short_head"] = json!(st.short_head());
+    // Which Mac writes it now (its pen's, fleet phase 6): editing is
+    // there. Only in a fleet, for a fleet docket.
+    if core.link.in_fleet() && crate::fleet::is_fleet(&st.id) {
+        v["writer"] = json!(crate::fleet::pen::holder(core, &st.id));
+        v["written_here"] = json!(!peer);
+    }
     v
 }
 
@@ -622,6 +629,30 @@ async fn note(State(shared): State<Shared>, Path(id): Path<String>, Json(req): J
     };
     let s = core.append(&id, "note", &who, Some(body.to_string()), Value::Null).map_err(internal)?;
     Ok(Json(json!({ "seq": s.seq, "id": s.id })))
+}
+
+#[derive(Deserialize)]
+struct Pen {
+    /// give or ask.
+    action: String,
+    #[serde(default)]
+    to: Option<String>,
+    #[serde(default)]
+    block: Option<String>,
+}
+
+/// Give a docket's pen to the other Mac, or ask it for the pen: a
+/// person's, from the app or a shell that isn't an agent's (`fleet::pen`).
+async fn pen(State(shared): State<Shared>, Path(id): Path<String>, Json(req): Json<Pen>) -> ApiResult {
+    if matches!(who_in(&shared.lock(), req.block.as_deref()), Who::Agent { .. }) {
+        return Err(fail(StatusCode::FORBIDDEN, "a person passes a docket's pen: from the app, or a shell that isn't an agent's"));
+    }
+    let r = match req.action.as_str() {
+        "give" => crate::fleet::pen::give(&shared, &id, req.to.as_deref()).await,
+        "ask" => crate::fleet::pen::ask(&shared, &id).await,
+        _ => return Err(fail(StatusCode::BAD_REQUEST, "a pen is given or asked for")),
+    };
+    r.map(Json).map_err(|(s, m)| fail(s, m))
 }
 
 #[derive(Deserialize)]
@@ -3462,6 +3493,35 @@ mod tests {
         let res = app.clone().oneshot(req.body(Body::from(json!({ "body": "hi" }).to_string())).unwrap()).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         assert!(!res.headers().contains_key(header::ETAG));
+    }
+
+    /// A docket's pen is a person's to pass: an agent's pane is refused
+    /// before anything is asked of the other Mac, and a docket outside a
+    /// fleet has no pen. The view says which Mac writes it only in a fleet.
+    #[tokio::test]
+    async fn an_agent_never_passes_a_pen() {
+        use crate::mirror::Record;
+        let shared = Shared::new(crate::hub::test_core());
+        let app = router(shared.clone());
+        let d = shared.lock().open(&Who::Owner, "Mine", json!({})).unwrap();
+        {
+            let mut core = shared.lock();
+            let fg = json!({ "foreground": { "name": "claude", "cwd": "/Users/you/git/api" } });
+            core.mirror.apply_pane_status("s1", "b1", vec![Record { state: "working".into(), app: Some("claude-code".into()), ..Default::default() }], Some(&fg), None);
+            crate::agents::reconcile(&mut core, ["b1".to_string()]);
+        }
+        for action in ["give", "ask"] {
+            let (st, v) = post_json(&app, &format!("/api/dockets/{d}/pen"), json!({ "action": action, "block": "b1" })).await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "{v}");
+            assert!(v["error"].as_str().unwrap().contains("a person passes"), "{v}");
+        }
+        let (st, v) = post_json(&app, &format!("/api/dockets/{d}/pen"), json!({ "action": "give" })).await;
+        assert!(st == StatusCode::CONFLICT && v["error"].as_str().unwrap().contains("no pen to pass"), "{st} {v}");
+        let (st, _) = post_json(&app, &format!("/api/dockets/{d}/pen"), json!({ "action": "take" })).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        let (_, v) = get_json(&app, &format!("/api/dockets/{d}")).await;
+        assert!(v["docket"].get("writer").is_none() && v["docket"].get("written_here").is_none(), "{v}");
+        assert!(shared.lock().store.entries(&d).unwrap().iter().all(|s| s.entry().unwrap().kind != "pen"));
     }
 
     /// Every app that asks by cursor holds, after folding each answer,

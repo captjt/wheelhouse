@@ -37,6 +37,7 @@ pub fn routes() -> Router<Shared> {
         .route("/fleet/v1/answer", post(answer))
         .route("/fleet/v1/approve", post(approve))
         .route("/fleet/v1/push", post(push))
+        .route("/fleet/v1/pen", post(pen))
         .route("/fleet/v1/pair/keys", post(pair_keys))
         .route("/fleet/v1/pair/log", post(pair_log))
         .route("/api/fleet/init", post(init))
@@ -951,6 +952,14 @@ async fn reply_there(State(shared): State<Shared>, axum::Json(req): axum::Json<R
 async fn repos(State(shared): State<Shared>) -> Answer {
     link::learn_repos(&shared).await;
     link::repos(&shared.lock()).map(ok).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?
+}
+
+/// A peer's call about a pen: `ask` or `offer` (`fleet::pen`).
+async fn pen(State(shared): State<Shared>, method: Method, uri: Uri, h: HeaderMap, body: Bytes) -> Answer {
+    let from = signed(&shared, &method, &uri, &h, &body)?;
+    let req: Value = serde_json::from_slice(&body).map_err(|_| fail(StatusCode::BAD_REQUEST, "not JSON"))?;
+    let v = super::pen::from_peer(&mut shared.lock(), &from, &req).map_err(|(s, m)| fail(s, m))?;
+    ok(v)
 }
 
 async fn sync(State(shared): State<Shared>) -> Answer {

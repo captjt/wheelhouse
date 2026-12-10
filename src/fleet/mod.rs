@@ -23,6 +23,7 @@ pub mod backup;
 pub mod cli;
 pub mod follow;
 pub mod link;
+pub mod pen;
 pub mod presence;
 pub mod roster;
 pub mod store;

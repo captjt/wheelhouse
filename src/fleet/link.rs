@@ -1109,6 +1109,7 @@ pub fn hello(core: &Core) -> Result<Value> {
         "memory": crate::memory::VERSION,
         "protocol": super::wire::PROTOCOL,
         "live": super::answer::LIVE,
+        "pen": super::pen::PEN,
         // Its own name, for the other Mac to show: a label, never what's trusted.
         "name": core.link.computer_name,
         // Where its pushes go: the other Mac stops pushing its dockets only
