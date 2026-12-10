@@ -160,6 +160,7 @@ struct DocketWindow: View {
             .sheet(item: Binding(get: { nav.record.map(IdBox.init) }, set: { nav.record = $0?.id })) { b in RecordSheet(id: b.id) }
             .sheet(item: Binding(get: { nav.linking.map(IdBox.init) }, set: { nav.linking = $0?.id })) { b in LinkIssueSheet(docket: b.id) }
             .sheet(item: Binding(get: { nav.holding.map(IdBox.init) }, set: { nav.holding = $0?.id })) { b in HoldSheet(id: b.id) }
+            .modifier(PenAskAlert(nav: nav))
             .sheet(item: Binding(get: { nav.starting.map(IdBox.init) }, set: { nav.starting = $0?.id; if $0 == nil { nav.startingPrompt = nil } })) { b in StartAgentSheet(id: b.id, prompt: nav.startingPrompt) }
             .sheet(item: Binding(get: { nav.closing }, set: { nav.closing = $0 })) { c in CloseOnWordSheet(closing: c) }
             .background(WindowReader { Windows.register($0, nav) })
@@ -243,7 +244,7 @@ struct DocketView: View {
         }
         .onAppear { nav.current = id }
         .onDisappear { loader.stop() }
-        .focusedSceneValue(\.docket, embedded ? nil : DocketFocus(id: id, nav: nav))
+        .focusedSceneValue(\.docket, embedded ? nil : DocketFocus(id: id, nav: nav, handTo: page?.docket.handTo))
         .onReceive(NotificationCenter.default.publisher(for: .snapshotTab)) { tab = $0.object as? String }
         .onReceive(NotificationCenter.default.publisher(for: .snapshotScroll)) { n in
             if let to = n.object as? String, ["calls", "verify", "activity", "intent", "decisions", "artifacts"].contains(to) {
@@ -1178,6 +1179,14 @@ struct Properties: View {
                         prop("Session") { Button(String(s.prefix(8))) { copy(s) }.buttonStyle(.plain).font(.system(size: 12, design: .monospaced)).help("Copy the agent's session id") }
                     }
                 }
+                if let away = d.penAway {
+                    prop("Pen") { Text("\(macName(away))'s").foregroundStyle(K.muted).help("\(macName(away)) writes \(d.id) now: ask for its pen to change it here") }
+                } else if let to = d.handTo {
+                    prop("Pen") {
+                        Button("Hand to \(macName(to))") { nav.handPen(d.id, to: to, store: store) }.buttonStyle(.link)
+                            .help("Hand \(d.id)'s pen to \(macName(to)): it writes \(d.id) from then, with its work")
+                    }
+                }
                 prop("Protocol") { Text(task != nil ? "Build" : d.proto == "agent" ? "Agent" : d.proto == "review" ? "Review" : d.isCall ? "Call" : "By hand") }
                 prop("Hold") {
                     if let why = d.hold {
@@ -1811,5 +1820,29 @@ struct TrayTile: View {
             let d = t.data
             thumb = await Task.detached(priority: .userInitiated) { Images.thumbnail(d, max: 300).flatMap { Images.pngData($0) } }.value.flatMap(NSImage.init(data:))
         }
+    }
+}
+
+/// Agents at work on a docket here when you hand its pen: hand it anyway?
+struct PenAskAlert: ViewModifier {
+    @Bindable var nav: Nav
+    @Environment(Store.self) private var store
+
+    func body(content: Content) -> some View {
+        content.alert(title, isPresented: shown, presenting: nav.penAsk) { p in
+            Button("Cancel", role: .cancel) {}
+            Button("Hand to \(macName(p.to)) Anyway", role: .destructive) { Task { _ = await store.handPen(p.docket, to: p.to, force: true) } }
+        } message: { p in
+            Text(Self.words(p))
+        }
+    }
+
+    private var title: String { nav.penAsk.map { "Hand \($0.docket) to \(macName($0.to))?" } ?? "" }
+    private var shown: Binding<Bool> { Binding(get: { nav.penAsk != nil }, set: { if !$0 { nav.penAsk = nil } }) }
+
+    static func words(_ p: PenAsk) -> String {
+        let one = p.agents.count == 1
+        let who = p.agents.joined(separator: ", ")
+        return "\(who) \(one ? "is" : "are") at work on \(p.docket) here. Once the pen leaves, nothing \(one ? "it writes" : "they write") on \(p.docket) is kept: \(one ? "it's" : "they're") told first, and what follows is counted as skipped. Stop \(one ? "it" : "them") first to keep \(one ? "its" : "their") work on the record."
     }
 }

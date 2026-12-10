@@ -1,4 +1,5 @@
 import "@fontsource-variable/inter";
+import { PenDialog } from "./Pen";
 import { StrictMode, Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { connLine, lostRuntimes, orderRuntimes, type Docket, type Flavor } from "./api";
@@ -376,6 +377,7 @@ function App() {
       {palette && <Palette onClose={closePalette} onNew={openNew} onNewLinear={openNewLinear} onNewAgent={openNewAgent} onNewCall={openNewCall} context={context} />}
       {creating && <NewDocket linear={creating === "linear"} agent={creating === "agent"} call={creating === "call"} docket={context?.id} onClose={() => setCreating(false)} />}
       {hub.dialog?.kind === "refused" && <RefusedDialog key={hub.dialog.id} id={hub.dialog.id} onClose={closeDialog} />}
+      {hub.dialog?.kind === "pen" && <PenDialog key={hub.dialog.id} id={hub.dialog.id} to={hub.dialog.to} agents={hub.dialog.agents} onClose={closeDialog} />}
       {hub.dialog?.kind === "hold" && <HoldDialog key={hub.dialog.id} id={hub.dialog.id} onClose={closeDialog} />}
       {hub.dialog?.kind === "agent" && <StartAgent key={`${hub.dialog.id}:${hub.dialog.prompt ?? ""}`} id={hub.dialog.id} prompt={hub.dialog.prompt} onClose={closeDialog} />}
       {customizeOpen && <SidebarCustomizeModal onClose={() => setCustomizeOpen(false)} />}

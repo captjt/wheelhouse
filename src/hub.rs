@@ -2807,6 +2807,30 @@ mod fleet_tests {
             crate::agents::docket_of(&core, "b1").expect("the agent's docket")
         };
         take(&studio, "mbp", wires(&mbp, "studio")).await.unwrap();
+        // The apps hand it to the one other Mac, and are told who's at work,
+        // by name, to ask you before giving it anyway.
+        {
+            use tower::ServiceExt;
+            let app = crate::server::router(mbp.clone());
+            let ask = |m: &str, uri: String, body: Option<Value>| {
+                let mut r = axum::http::Request::builder().method(m).uri(uri).header("host", "127.0.0.1:7500").header("x-wheelhouse", "1");
+                if body.is_some() {
+                    r = r.header("content-type", "application/json");
+                }
+                r.body(axum::body::Body::from(body.map(|b| b.to_string()).unwrap_or_default())).unwrap()
+            };
+            let json = |res: axum::response::Response| async move {
+                let st = res.status();
+                (st, serde_json::from_slice::<Value>(&axum::body::to_bytes(res.into_body(), 1 << 22).await.unwrap()).unwrap_or(Value::Null))
+            };
+            let (_, v) = json(app.clone().oneshot(ask("GET", format!("/api/dockets/{ad}"), None)).await.unwrap()).await;
+            assert_eq!(v["docket"]["hand_to"].as_str(), Some("studio"), "{}", v["docket"]);
+            let (_, v) = json(app.clone().oneshot(ask("GET", format!("/api/dockets/{mem}"), None)).await.unwrap()).await;
+            assert!(v["docket"].get("hand_to").is_none(), "a memory docket's pen stays: {}", v["docket"]);
+            let (st, v) = json(app.clone().oneshot(ask("POST", format!("/api/dockets/{ad}/pen"), Some(serde_json::json!({ "action": "give" })))).await.unwrap()).await;
+            assert_eq!(st, StatusCode::CONFLICT);
+            assert_eq!(v["agents"].as_array().map(Vec::len), Some(1), "{v}");
+        }
         let (s, why) = pen::give(&mbp, &ad, None, false).await.unwrap_err();
         assert!(s == StatusCode::CONFLICT && why.contains("--force") && why.contains(&format!("on {ad} here")), "{why}");
         assert_eq!(pens(&mbp, &ad), 0);

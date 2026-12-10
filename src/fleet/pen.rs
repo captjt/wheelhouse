@@ -122,6 +122,22 @@ fn gave(core: &Core, docket: &str, to: &str, work: &Option<(std::path::PathBuf, 
     }
 }
 
+/// The Mac `docket`'s pen can be handed to from here now, for the apps'
+/// Hand to: held here, movable, the fleet's one other live node, and it
+/// passes pens. None otherwise (the CLI names the Mac when there are more).
+pub fn hand_target(core: &Core, docket: &str) -> Option<String> {
+    if core.pen_away(docket).is_some() || movable(core, docket).is_err() {
+        return None;
+    }
+    other_node(core, None).ok().filter(|to| speaks_pen(core, to))
+}
+
+/// The agents at work on `docket` here now, by address: giving its pen
+/// is refused while there are any, unless forced.
+pub fn agents_here(core: &Core, docket: &str) -> Vec<String> {
+    agents_on(core, docket).into_iter().map(|(a, _)| a).collect()
+}
+
 /// The agents on `docket` here now: their addresses, and panes.
 fn agents_on(core: &Core, docket: &str) -> Vec<(String, String)> {
     core.agents

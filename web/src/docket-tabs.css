@@ -418,3 +418,7 @@
   opacity: 0.6;
   cursor: default;
 }
+.pen-agents {
+  margin: 6px 0 10px;
+  padding-left: 18px;
+}

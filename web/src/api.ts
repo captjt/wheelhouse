@@ -344,6 +344,8 @@ export type Docket = {
   writer?: string | null;
   /** Whether this Mac writes it now: false when its pen is on the other Mac. */
   written_here?: boolean;
+  /** On the docket's page: the Mac its pen can be handed to from here now. */
+  hand_to?: string;
   /** Where its pen last went, once it has moved. */
   pen?: { to: string; from: string; seq: number; at: string; by?: string } | null;
   live: Live | null;

@@ -154,6 +154,16 @@ final class Nav {
     var linking: String?
     /// Holding a docket: asking why.
     var holding: String?
+    /// Handing a docket's pen while agents work it here: asking first.
+    var penAsk: PenAsk?
+
+    /// Hand `id`'s pen to `to`: asks you first, naming them, when agents work it here.
+    func handPen(_ id: String, to: String, store: Store) {
+        Task {
+            let agents = await store.handPen(id, to: to)
+            if !agents.isEmpty { penAsk = PenAsk(docket: id, to: to, agents: agents) }
+        }
+    }
     /// Starting an agent on a docket: asking where, and with what.
     var starting: String?
     /// What `/task` in the composer said the new agent should do.
@@ -227,6 +237,8 @@ func typing() -> Bool {
 struct DocketFocus {
     let id: String
     let nav: Nav
+    /// The Mac its pen can be handed to from here now, from its page.
+    var handTo: String? = nil
 }
 
 struct DocketFocusKey: FocusedValueKey {

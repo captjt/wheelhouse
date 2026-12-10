@@ -557,6 +557,10 @@ async fn docket(State(shared): State<Shared>, Path(id): Path<String>, axum::extr
     if let Some(a) = after {
         page["after"] = json!(a);
     }
+    // The Mac its pen can be handed to from here, for the apps' Hand to.
+    if let Some(to) = crate::fleet::pen::hand_target(&core, &id) {
+        page["docket"]["hand_to"] = json!(to);
+    }
     // Calls are kept on your own dockets only (never one shared with a team).
     if core.fleet.owns(&id) && st.shared_as.is_none() {
         let calls = crate::calls::view(&numbered, |c| crate::calls::is_listening(&id, c));
@@ -651,7 +655,15 @@ async fn pen(State(shared): State<Shared>, Path(id): Path<String>, Json(req): Js
         return Err(fail(StatusCode::FORBIDDEN, "a person passes a docket's pen: from the app, or a shell that isn't an agent's"));
     }
     let r = match req.action.as_str() {
-        "give" => crate::fleet::pen::give(&shared, &id, req.to.as_deref(), req.force).await,
+        "give" => {
+            // Agents at work on it here: refused, naming them, so the app
+            // can ask you to give it anyway (`force`).
+            let here = if req.force { Vec::new() } else { crate::fleet::pen::agents_here(&shared.lock(), &id) };
+            match crate::fleet::pen::give(&shared, &id, req.to.as_deref(), req.force).await {
+                Err((s, m)) if s == StatusCode::CONFLICT && !here.is_empty() && m.contains("--force") => return Err((s, Json(json!({ "error": m, "agents": here })))),
+                r => r,
+            }
+        }
         "ask" => crate::fleet::pen::ask(&shared, &id).await,
         _ => return Err(fail(StatusCode::BAD_REQUEST, "a pen is given or asked for")),
     };

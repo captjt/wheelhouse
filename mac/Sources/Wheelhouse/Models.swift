@@ -273,6 +273,8 @@ struct Docket: Hashable, Identifiable {
     var linearAlso: [LinearRef] { j["linear_also"].array.map(LinearRef.init) }
     var review: ReviewRef? { j["review"].object == nil ? nil : ReviewRef(j: j["review"]) }
     var isOpen: Bool { status.isOpen }
+    /// On its page: the Mac its pen can be handed to from here now.
+    var handTo: String? { j["hand_to"].text }
     /// In a fleet: the Mac that writes it now, its pen's (fleet phase 6).
     var writer: String? { j["writer"].text }
     /// The other Mac, when its pen is there: this Mac reads it, and changes
@@ -1263,4 +1265,12 @@ func firstLine(_ s: String?) -> String? {
 func macName(_ node: String) -> String {
     guard let f = node.first else { return "The other Mac" }
     return f.uppercased() + node.dropFirst()
+}
+
+/// Agents at work on a docket here when you hand its pen: whether to hand it anyway.
+struct PenAsk: Identifiable, Hashable {
+    let docket: String
+    let to: String
+    let agents: [String]
+    var id: String { docket }
 }

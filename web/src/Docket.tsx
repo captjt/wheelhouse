@@ -84,6 +84,7 @@ import { IconExternal } from "./icons";
 import { LinearChip, LinearModal } from "./Linear";
 import { get, post } from "./api";
 import { macName, penAway } from "./fleet";
+import { useHandPen } from "./Pen";
 import { IconIssue, IconPR } from "./icons";
 import { useToast } from "./ui";
 import { STATUSES, canStartAgent, startLabel, statusItems } from "./views";
@@ -246,6 +247,7 @@ export function DocketScreen({
   const hub = useHub();
   const pane = usePane();
   const toast = useToast();
+  const handPen = useHandPen();
   const [linking, setLinking] = useState<string | false>(false);
   // Its own events, not every docket's; after the first read, only the entries past those it holds. A `live` event that doesn't say
   // whose is followed through the hub's state instead: when the state's
@@ -533,6 +535,24 @@ export function DocketScreen({
       </button>
     </Prop>
   );
+  const away = penAway(d);
+  const penProp = (away || d.hand_to) && (
+    <Prop label="Pen">
+      {away ? (
+        <span className="prop-text muted" title={`${macName(away)} writes ${d.id} now: ask for its pen to change it here`}>
+          {macName(away)}'s
+        </span>
+      ) : (
+        <button
+          className="prop-btn"
+          onClick={() => d.hand_to && void handPen(d.id, d.hand_to, reload)}
+          title={`Hand ${d.id}'s pen to ${macName(d.hand_to ?? "")}: it writes ${d.id} from then, with its work`}
+        >
+          <span className="prop-text">Hand to {macName(d.hand_to ?? "")}</span>
+        </button>
+      )}
+    </Prop>
+  );
   const aside = (
     <aside className="props">
       <Prop label="Status">
@@ -540,12 +560,14 @@ export function DocketScreen({
           ref={statusRef}
           className="prop-btn"
           onClick={openStatus}
-          title="Change status (S)"
+          disabled={!!away}
+          title={away ? `On ${macName(away)}'s pen: ask for it to change the status` : "Change status (S)"}
         >
           <StatusIcon status={d.status} />
           {STATUSES.find((s) => s.key === d.status)?.label}
         </button>
       </Prop>
+      {penProp}
       {(open || d.hold) && (
         <Prop label="Hold">
           {d.hold ? (
@@ -988,6 +1010,11 @@ export function DocketScreen({
                     </span>
                   )}
                   <StaleChip live={d.live} />
+                  {d.hand_to && (
+                    <button className="m-chip" onClick={() => d.hand_to && void handPen(d.id, d.hand_to, reload)}>
+                      Hand to {macName(d.hand_to)}
+                    </button>
+                  )}
                   {d.review && (
                     <a
                       className="m-chip"
