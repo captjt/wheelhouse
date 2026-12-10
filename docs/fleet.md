@@ -696,6 +696,15 @@ builds this table again and keeps the embeddings it had.
   signed before and a peer hadn't followed yet (an entry's time is its
   signer's word). Rotating a key without losing those is for the revoke
   command to decide.
+- **A revoked key's time is its own word.** What a key signed before its
+  revocation stands, and "before" is the entry's own `at`, which the key
+  signs. A stolen key can write an entry dated before its revocation; a
+  Mac that already holds the revocation refuses it (nothing more of a
+  revoked key is taken in), but a Mac whose fleet log lags behind the
+  strands takes it, and memory then counts it as the key's. The better
+  rule, for when keys are revoked by command: a revocation names each
+  strand's head at the time it's written, and only what's at or before
+  that head stands.
 - **Whose servers.** A peer's word can make this hub keep off a server
   (its Rex, its Herdr machines), never act on one, and never take one this
   hub has as its own. A peer could name a third machine's; that only

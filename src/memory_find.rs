@@ -202,11 +202,13 @@ pub struct Gathered {
 /// the spec's targets are set at.
 const POOL_MAX: usize = 20_000;
 
-/// Vectors read and decoded once, by model and text: a text's vector never
-/// changes, so one kept here is never stale. Bounded: past `VECS_MAX` the
+/// Vectors read and decoded once, by text: a text's vector never changes,
+/// so one kept here is never stale. Each background pass (`warm`, after a
+/// memory is written here or comes from another Mac) drops those no live
+/// memory says any more; past `VECS_MAX` (about 40 MB at 384 floats) the
 /// cache starts again.
 static VECS: Mutex<Option<HashMap<String, Arc<[f32]>>>> = Mutex::new(None);
-const VECS_MAX: usize = 50_000;
+const VECS_MAX: usize = POOL_MAX + POOL_MAX / 4;
 /// Tests embed the same words with stand-ins of their own, in one process:
 /// they keep no vectors between reads, unless a bench says to.
 #[cfg(test)]
@@ -890,6 +892,11 @@ async fn warm_pass(shared: &Shared) -> Result<()> {
         let core = shared.lock();
         let conn = core.store.conn();
         conn.execute("DELETE FROM memory_vecs WHERE sha NOT IN (SELECT doc_sha FROM memory WHERE expired_at IS NULL)", [])?;
+        // Nor kept in memory: only what a live memory says.
+        let kept: HashSet<String> = conn.prepare("SELECT sha FROM memory_vecs WHERE model = ?1")?.query_map([MODEL], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        if let Some(cache) = VECS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            cache.retain(|sha, _| kept.contains(sha));
+        }
         conn.execute("DELETE FROM memory_alt WHERE id NOT IN (SELECT id FROM memory WHERE expired_at IS NULL)", [])?;
     }
     // Other words first: they're part of what's embedded. A hub with no
