@@ -35,6 +35,9 @@ pub struct Core {
     pub started: std::time::Instant,
     /// Whether a Linear key is set up (checked at start and every few minutes).
     pub linear_ready: bool,
+    /// Each other Mac's docket whose Linear issue changed since this hub
+    /// last counted it skipped, by what it saw: counted once a change.
+    pub linear_skipped: std::collections::HashMap<String, String>,
     /// Previews up now, by their tailnet port.
     pub previews: std::collections::BTreeMap<u16, crate::preview::Live>,
     /// The Review protocol's live state.
@@ -201,6 +204,7 @@ impl Core {
             tailnet_host: None,
             started: std::time::Instant::now(),
             linear_ready: false,
+            linear_skipped: Default::default(),
             previews: Default::default(),
             review: Default::default(),
             build: Default::default(),
@@ -255,7 +259,13 @@ impl Core {
             core.refold_all()?;
         }
         crate::fleet::link::load(&mut core)?;
-        let saved = crate::settings::load_checked().ok().and_then(|v| crate::fleet::Settings::from_json(&v).ok());
+        // A test hub reads only the settings a test names (`WH_SETTINGS`),
+        // never the settings of the Mac it runs on.
+        let saved = if cfg!(test) && std::env::var_os("WH_SETTINGS").is_none() {
+            None
+        } else {
+            crate::settings::load_checked().ok().and_then(|v| crate::fleet::Settings::from_json(&v).ok())
+        };
         core.link.serve = saved.as_ref().map(|s| s.serve.clone()).unwrap_or_default();
         core.link.repos = crate::fleet::link::load_repos(&core.store);
         core.link.phone_origin = saved.as_ref().and_then(|s| s.phone_origin.clone());
@@ -350,6 +360,19 @@ impl Core {
     /// only at these.
     pub fn writable(&self, docket: &str) -> bool {
         docket != crate::fleet::roster::LOG && self.link.peer_home(&self.fleet, docket).is_none()
+    }
+
+    /// Count a write skipped because `docket` is another Mac's: what looks
+    /// only at `writable` dockets (Review, Linear) and so never tries one.
+    /// Beside the writes refused, it's what says whether two Macs need to
+    /// write one docket at once (docs/fleet.md, "The count"). Nothing for
+    /// this hub's own dockets.
+    pub fn count_skipped(&self, docket: &str, kind: &str, via: &str) {
+        if let Some(home) = self.link.peer_home(&self.fleet, docket)
+            && let Err(e) = crate::fleet::store::count_write(self.store.conn(), docket, &home, kind, via, "skipped")
+        {
+            say!("fleet: couldn't count a write skipped on {docket}: {e:#}");
+        }
     }
 
     pub fn append_replacing(&mut self, docket: &str, kind: &str, who: &Who, body: Option<String>, data: Value, replaces: Option<String>) -> Result<Stored> {
@@ -2196,6 +2219,92 @@ mod fleet_tests {
         assert!(core.store.state(crate::fleet::roster::LOG).unwrap().is_none(), "the fleet log was folded into a docket");
         assert!(core.store.states().unwrap().iter().all(|s| s.id != crate::fleet::roster::LOG));
         assert!(!core.writable(crate::fleet::roster::LOG) && core.writable("D-1"));
+    }
+
+    /// What looks only at this hub's own dockets (Review, Linear) counts
+    /// what it skipped on another Mac's, once a change, and never on its own.
+    #[tokio::test]
+    async fn what_controllers_skip_on_another_macs_dockets_is_counted() {
+        use crate::fleet::follow::take;
+        use crate::fleet::roster::tests::{Log, key_data};
+        use crate::fleet::store::Wire;
+        use crate::record::Key;
+        let (dm, ds) = (scratch(), scratch());
+        let mut studio = hub(&ds, Some("studio"), Some("S")).unwrap();
+        let skey = studio.keys.get_or_create("hub").unwrap().0.clone();
+        let okey = studio.keys.get_or_create("owner").unwrap().0.clone();
+        let (mut log, _) = Log::fleet(&[("mbp", "owner", &Key::generate("owner")), ("mbp", "hub", &Key::generate("hub"))]);
+        log.push("node", serde_json::json!({ "node": "studio", "prefix": "S", "added_by": "root" })).unwrap();
+        let fid = log.roster.id.clone();
+        log.push("key", key_data(&fid, "studio", "hub", &skey)).unwrap();
+        log.push("key", key_data(&fid, "studio", "owner", &okey)).unwrap();
+        let issue = |updated: &str, comments: &[&str]| crate::linear::Issue {
+            id: "uuid-142".into(),
+            identifier: "ENG-142".into(),
+            title: "Retry failed webhooks".into(),
+            url: "https://linear.app/acme/issue/ENG-142".into(),
+            updated_at: updated.into(),
+            comments: comments
+                .iter()
+                .enumerate()
+                .map(|(n, at)| crate::linear::Comment { id: format!("c{n}"), author: "Sam".into(), body: "ok".into(), created_at: (*at).into() })
+                .collect(),
+            ..Default::default()
+        };
+        // On the studio: the review of o/api#7, and a docket following ENG-142.
+        let pr = crate::review::pr::Pr::new("o/api", 7);
+        let rev = studio.open(&Who::Hub, "Review api#7", serde_json::json!({ "protocol": "review", "title_source": "review", "review": crate::review::summary(&pr) })).unwrap();
+        let lin = studio.open(&Who::Owner, "Retry failed webhooks", serde_json::json!({ "protocol": "none", "title_source": "linear", "linear": "ENG-142" })).unwrap();
+        crate::linear::link(&mut studio, &lin, &issue("2026-12-10T10:00:00.000Z", &[]), &Who::Owner).unwrap();
+        let mut wires = Vec::new();
+        for d in [&rev, &lin] {
+            wires.extend(studio.store.entries(d).unwrap().into_iter().map(|s| Wire {
+                journal: 0,
+                docket: s.docket,
+                node: s.node,
+                seq: s.seq,
+                chain: s.chain,
+                envelope: s.envelope,
+            }));
+        }
+        let mut mbp = hub(&dm, Some("mbp"), Some("D")).unwrap();
+        mbp.link.roster = Some(log.roster.clone());
+        let shared = Shared::new(mbp);
+        take(&shared, "studio", wires).await.unwrap();
+        let counted = |sh: &Shared| -> Vec<(String, String, String, String)> {
+            let core = sh.lock();
+            let mut st = core.store.conn().prepare("SELECT docket, kind, via, outcome FROM fleet_writes ORDER BY n").unwrap();
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap().map(Result::unwrap).collect()
+        };
+        let mut core = shared.lock();
+        assert!(core.store.state(&rev).unwrap().is_some() && !core.writable(&rev));
+        // Review: the PR's docket is the studio's, so mbp opens its own and counts the round it skipped.
+        let mine = crate::review::docket_for(&mut core, &pr).unwrap();
+        assert!(mine.starts_with("D-") && core.writable(&mine), "{mine}");
+        drop(core);
+        assert_eq!(counted(&shared), [(rev.clone(), "review".into(), "review".into(), "skipped".into())]);
+        // Linear: the issue's docket is the studio's, so it isn't the one opened from it.
+        let core = shared.lock();
+        assert_eq!(crate::linear::docket_of_issue(&core, "ENG-142").unwrap(), None);
+        drop(core);
+        assert_eq!(counted(&shared).last().unwrap(), &(lin.clone(), "open".into(), "linear".into(), "skipped".into()));
+        // The poll: an unchanged issue counts nothing; a change counts once, however often it's read; the next change again.
+        let mut core = shared.lock();
+        let n = || counted(&shared).len();
+        crate::linear::skipped(&mut core, &lin, &issue("2026-12-10T10:00:00.000Z", &[]));
+        drop(core);
+        assert_eq!(n(), 2);
+        for _ in 0..3 {
+            crate::linear::skipped(&mut shared.lock(), &lin, &issue("2026-12-10T11:00:00.000Z", &[]));
+        }
+        assert_eq!(n(), 3);
+        crate::linear::skipped(&mut shared.lock(), &lin, &issue("2026-12-10T11:00:00.000Z", &["2026-12-10T11:05:00.000Z"]));
+        assert_eq!(n(), 4);
+        assert_eq!(counted(&shared).last().unwrap(), &(lin.clone(), "observed".into(), "linear".into(), "skipped".into()));
+        // This hub's own dockets are never counted.
+        let own = shared.lock().open(&Who::Owner, "mine", serde_json::json!({ "protocol": "none", "linear": "ENG-9" })).unwrap();
+        shared.lock().count_skipped(&own, "note", "test");
+        assert_eq!(n(), 4);
     }
 
     /// A hub on files in `dir`, as `wh serve` opens one: the identity

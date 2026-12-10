@@ -356,7 +356,14 @@ A hub never writes to a docket another Mac numbers. Every way in that
 would (a set, a status, a claim, a check) is refused with the docket's
 Mac named, and counted (`fleet_writes`): the count phase 6 is decided on.
 What looks for a docket to write to (a PR's review, a Linear issue's, a
-call's proposals) looks only at this Mac's own. Nor does a hub write an
+call's proposals) looks only at this Mac's own. Where that skips a write
+another Mac's docket would have had, it's counted too, as `skipped`: a
+PR's review that's on the other Mac's docket (Review opens one here),
+an issue opened again from Linear whose docket is there, and each change
+to a Linear issue the other Mac's docket follows (read by the poll, once
+a change; nothing is written). A call's proposals and memory dockets
+aren't counted: neither names a write the other Mac's docket missed.
+Nor does a hub write an
 entry over 256 KB anywhere, as its peer wouldn't take it: a long text goes
 as an attached file.
 

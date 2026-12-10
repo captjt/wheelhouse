@@ -1644,10 +1644,8 @@ fn linear_error(e: anyhow::Error) -> (StatusCode, Json<Value>) {
 async fn from_linear(State(shared): State<Shared>, Json(req): Json<LinearKey>) -> ApiResult {
     let issue = crate::linear::issue(req.key.trim()).await.map_err(linear_error)?;
     let mut core = shared.lock();
-    if let Some(d) =
-        core.store.states().map_err(internal)?.into_iter().find(|s| s.linear.as_ref().is_some_and(|l| l.key == issue.identifier) && s.is_open() && core.writable(&s.id))
-    {
-        return Ok(Json(json!({ "docket": d.id, "existing": true })));
+    if let Some(d) = crate::linear::docket_of_issue(&core, &issue.identifier).map_err(internal)? {
+        return Ok(Json(json!({ "docket": d, "existing": true })));
     }
     let id = core.open(&Who::Owner, &issue.title, json!({ "protocol": "none", "title_source": "linear", "linear": issue.identifier })).map_err(internal)?;
     crate::linear::link(&mut core, &id, &issue, &Who::Owner).map_err(internal)?;

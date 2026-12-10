@@ -242,17 +242,21 @@ fn status_for(state: &str) -> &'static str {
 
 /// The PR's docket, opened the first time it's needed. A Review docket the
 /// rex-reviewer bridge opened for the PR is taken over.
-fn docket_for(core: &mut Core, p: &Pr) -> Result<String> {
+pub(crate) fn docket_for(core: &mut Core, p: &Pr) -> Result<String> {
     if let Some(d) = docket_of(core, &p.key()) {
         return Ok(d);
     }
     let short = p.short();
-    let existing = core
-        .store
-        .states()?
-        .into_iter()
-        .filter(|s| s.protocol == "review" && s.review.as_ref().is_some_and(|r| r.key == short) && core.writable(&s.id))
-        .max_by_key(|s| (s.is_open(), s.created_at.clone()));
+    let states = core.store.states()?;
+    let of_pr = |s: &&std::sync::Arc<crate::record::DocketState>| s.protocol == "review" && s.review.as_ref().is_some_and(|r| r.key == short);
+    let existing = states.iter().filter(of_pr).filter(|s| core.writable(&s.id)).max_by_key(|s| (s.is_open(), s.created_at.clone()));
+    // The PR's review is on another Mac's docket: a new one here, and the
+    // round that would have gone on that one counted.
+    if existing.is_none()
+        && let Some(theirs) = states.iter().filter(of_pr).filter(|s| !core.writable(&s.id)).max_by_key(|s| (s.is_open(), s.created_at.clone()))
+    {
+        core.count_skipped(&theirs.id, "review", "review");
+    }
     let id = match existing {
         Some(s) => s.id.clone(),
         None => {
