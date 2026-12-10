@@ -864,8 +864,8 @@ impl Dockets {
 
 /// The text a memory is embedded from (and its `doc_sha` hashed from): what
 /// it says, its other words before the body. The model reads 512 tokens,
-/// and half of Guardian's memories run past that: the words written to find
-/// it go in first.
+/// and many memories run past that: the words written to find it go in
+/// first.
 pub fn doc_text(subject: &str, summary: &str, aka: &str, alt: &str, body: &str) -> String {
     let body: String = body.chars().take(1_200).collect();
     let head = format!("{subject}. {summary}.");

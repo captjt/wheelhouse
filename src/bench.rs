@@ -661,9 +661,12 @@ fn bench_recall_at_scale() {
 /// memory is a peer's (signer from the fleet log, no key of its own to
 /// fall back on). The same memories handed out, none held that one hub
 /// hands out, and each probe's target at the same rank in both.
-/// `WHEELHOUSE_BENCH_DB=… WHEELHOUSE_BENCH_PROBES=dir WHEELHOUSE_BENCH_EMBED=1
-/// WH_STATE=<a folder with models/> cargo test --release
-/// quality_fleet_and_one_hub_alike -- --ignored --nocapture`
+/// `WHEELHOUSE_BENCH_DB=… WHEELHOUSE_BENCH_PROBES=dir
+/// WHEELHOUSE_BENCH_SETS=a.json=owner/name,b.json=owner/other
+/// WHEELHOUSE_BENCH_EMBED=1 WH_STATE=<a folder with models/> cargo test
+/// --release quality_fleet_and_one_hub_alike -- --ignored --nocapture`.
+/// A probe file is a list of `{id, file, question}`: `file` is the target
+/// memory's imported source.
 #[test]
 #[ignore]
 fn quality_fleet_and_one_hub_alike() {
@@ -695,8 +698,9 @@ fn quality_fleet_and_one_hub_alike() {
     let embedding = f::embedding_on();
     println!("by meaning too: {embedding}");
     let mut differ = 0;
-    for (file, slug) in [("guardian_t.json", "eqtylab/guardian"), ("bimbo_t.json", "captjt/bimbo"), ("rexhub_t.json", "captjt/wheelhouse")] {
-        let Ok(text) = std::fs::read_to_string(std::path::Path::new(&probes).join(file)) else { continue };
+    let sets = std::env::var("WHEELHOUSE_BENCH_SETS").unwrap_or_default();
+    for (file, slug) in sets.split(',').filter_map(|s| s.split_once('=')) {
+        let text = std::fs::read_to_string(std::path::Path::new(&probes).join(file)).unwrap_or_else(|e| panic!("{file}: {e}"));
         let list: Vec<serde_json::Value> = serde_json::from_str(&text).unwrap();
         let mut ranks: [Vec<Option<usize>>; 2] = [Vec::new(), Vec::new()];
         for p in &list {
