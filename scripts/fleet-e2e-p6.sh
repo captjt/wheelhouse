@@ -98,6 +98,10 @@ until_ "the studio didn't take $PD's work in again" sh -c "[ \"\$(sqlite3 $t/stu
 [ "$(took studio "$PD")" = "$spath wh/$PD" ] || fail "asked for, taken in at $(took studio "$PD")"
 as studio "$wh" pen give "$PD" >/dev/null 2>&1 || fail "given back from the studio"
 until_ "mbp doesn't write $PD again" sh -c "[ \"\$(curl -fsS $(base mbp)/api/dockets/$PD | jq -r '.docket.written_here')\" = true ]"
+# Its pen goes nowhere from mbp until the work it brought is in.
+until_ "mbp didn't take $PD's work back again" sh -c "[ \"\$(sqlite3 $t/mbp/state/wheelhouse.db \"SELECT count(*) FROM fleet_work WHERE docket = '$PD' AND way = 'took'\")\" = 2 ]"
+as mbp "$wh" pen work "$PD" >"$t/work" 2>&1 || fail "wh pen work $PD: $(cat "$t/work")"
+grep -q "^Taken in from studio .*: $t/mbp/api on feat/pen" "$t/work" && ! grep -q "Still to come" "$t/work" || fail "wh pen work $PD on mbp said: $(cat "$t/work")"
 stop studio
 if as mbp "$wh" pen give "$PD" >"$t/give" 2>&1; then fail "given to a Mac that's asleep"; fi
 grep -q "didn't move" "$t/give" || fail "asleep, wh pen give said: $(cat "$t/give")"
@@ -108,3 +112,50 @@ as mbp "$wh" verify >"$t/verify" 2>&1 || fail "verify on mbp: $(cat "$t/verify")
 as studio "$wh" verify >"$t/verify" 2>&1 || fail "verify on the studio: $(cat "$t/verify")"
 drop_agent studio block:agent-pen
 ok "asked for and taken back into its worktree on the studio; given back; refused while the studio slept; same heads, both verify"
+
+# Rolling back (WH_E2E_OLD: an older build's wh, say main's): what it makes
+# of dockets whose pen moved. Run by hand; `just e2e` has one build.
+if [ -n "${WH_E2E_OLD:-}" ]; then
+  step "rolled back to an older build with a pen away: where the docket is only read, it starts, refuses writes on it, and verify fails naming it; where it was written under the pen, it refuses to start; upgraded again, nothing lost"
+  as mbp "$wh" pen give "$PD" >/dev/null 2>&1 || fail "the pen to the studio again"
+  until_ "the studio doesn't write $PD again" sh -c "[ \"\$(curl -fsS $(base studio)/api/dockets/$PD | jq -r '.docket.written_here')\" = true ]"
+  api -X POST "$(base studio)/api/dockets/$PD/note" -d '{"body": "before the rollback"}' >/dev/null || fail "a note on the studio"
+  until_ "heads before the rollback" same_heads
+  held_before=$(db mbp "SELECT count(*) FROM entries WHERE docket = '$PD'")
+  stop mbp
+  stop studio
+  new=$wh
+  wh=$WH_E2E_OLD
+  start mbp || fail "the older build didn't start on mbp: $(tail -3 "$t/mbp/hub.log")"
+  moved=$(try -X POST "$(base mbp)/api/dockets/$PD/note" -d '{"body": "from the older build"}')
+  [ "$moved" != 200 ] || fail "the older build wrote $PD, whose pen is the studio's"
+  [ "$(db mbp "SELECT count(*) FROM entries WHERE docket = '$PD'")" = "$held_before" ] || fail "the older build changed $PD"
+  own=$(try -X POST "$(base mbp)/api/dockets/D-1/note" -d '{"body": "from the older build"}')
+  [ "$own" = 200 ] || fail "the older build couldn't write its own D-1: $own $(cat "$t/body")"
+  if as mbp "$wh" verify >"$t/verify" 2>&1; then fail "the older build's verify passed with $PD's pen away: $(cat "$t/verify")"; fi
+  grep -q "$PD" "$t/verify" || fail "the older build's verify doesn't name $PD: $(cat "$t/verify")"
+  old_verify=$(grep -c "$PD" "$t/verify")
+  cp "$t/verify" "$t/verify-older"
+  # The studio wrote mbp's docket under its pen: an older build reads those
+  # entries as dockets of its own numbered under D-, and won't start, plainly.
+  studio_before=$(db studio "SELECT count(*) || ' ' || COALESCE(MAX(journal), 0) FROM entries")
+  if start studio; then
+    old_studio=started
+  else
+    grep -q "fleet.prefix is S, but this store's dockets are numbered under D- (1 docket)" "$t/studio/hub.log" || fail "the older build on the studio failed otherwise: $(tail -3 "$t/studio/hub.log")"
+    [ "$(db studio "SELECT count(*) || ' ' || COALESCE(MAX(journal), 0) FROM entries")" = "$studio_before" ] || fail "the older build's refused start wrote on the studio"
+    old_studio="refused to start, saying its dockets are numbered under D-, nothing written"
+  fi
+  stop mbp
+  [ "$old_studio" = started ] && stop studio
+  wh=$new
+  start mbp || fail "mbp didn't start upgraded again"
+  start studio || fail "the studio didn't start upgraded again"
+  until_ "heads after upgrading again: $(diff <(heads mbp) <(heads studio) | head -3)" same_heads
+  [ "$(writer studio "$PD")" = "studio true" ] || fail "$PD after upgrading: $(writer studio "$PD")"
+  as mbp "$wh" verify >"$t/verify" 2>&1 || fail "verify on mbp, upgraded again: $(cat "$t/verify")"
+  as studio "$wh" verify >"$t/verify" 2>&1 || fail "verify on the studio, upgraded again: $(cat "$t/verify")"
+  as studio "$wh" pen give "$PD" >/dev/null 2>&1 || fail "the pen back to mbp"
+  until_ "mbp doesn't write $PD after the rollback" sh -c "[ \"\$(curl -fsS $(base mbp)/api/dockets/$PD | jq -r '.docket.written_here')\" = true ]"
+  ok "older build on mbp: started, refused $PD ($moved; $own on its own D-1), its verify failed naming $PD ($old_verify lines); on the studio: $old_studio; upgraded again, same heads, both verify"
+fi

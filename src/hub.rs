@@ -2665,6 +2665,13 @@ mod fleet_tests {
             let v: Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap()).unwrap();
             assert!(v["pending"]["from"] == "mbp" && v["pending"]["tries"] == 1 && v["pending"]["why"].as_str().unwrap().contains("no clone"), "{v}");
         }
+        // Meanwhile its pen goes nowhere: what's here is older than what mbp
+        // handed over. Not given from here, nor handed to mbp's ask.
+        let (s, why) = pen::give(&studio, &d, None, true, false).await.unwrap_err();
+        assert!(s == axum::http::StatusCode::CONFLICT && why.contains("isn't on this Mac yet") && why.contains("--without-work"), "{s} {why}");
+        let (s, why) = pen::ask(&mbp, &d).await.unwrap_err();
+        assert!(s == axum::http::StatusCode::BAD_GATEWAY && why.contains("studio refused") && why.contains("ask again once it's here"), "{s} {why}");
+        assert!(mbp.lock().pen_away(&d).is_some() && studio.lock().pen_away(&d).is_none(), "the pen moved");
         // A restart (its tries forgotten), the clone known again: taken in
         // at the first pass, without being asked.
         studio.lock().work_tries.clear();
@@ -2706,7 +2713,7 @@ mod fleet_tests {
         // Worked on the studio, then given back: mbp's worktree, as it
         // left, is brought up to it in place, on its own branch.
         std::fs::write(path.join("x"), "1\nchanged on the studio\n").unwrap();
-        let v = pen::give(&studio, &d, None, false).await.unwrap();
+        let v = pen::give(&studio, &d, None, false, false).await.unwrap();
         assert_eq!(v["kept"].as_str(), Some(path.to_string_lossy().as_ref()), "{v}");
         take(&mbp, "studio", wires(&studio, "mbp")).await.unwrap();
         let (back, branch) = until(|| took(&mbp, &d)).await;
@@ -2792,11 +2799,11 @@ mod fleet_tests {
         take(&studio, "mbp", wires(&mbp, "studio")).await.unwrap();
         let (s, why) = pen::ask(&studio, &d).await.unwrap_err();
         assert!(s == StatusCode::CONFLICT && why.contains("this Mac's already"), "{why}");
-        let (s, why) = pen::give(&mbp, &d, None, false).await.unwrap_err();
+        let (s, why) = pen::give(&mbp, &d, None, false, false).await.unwrap_err();
         assert!(s == StatusCode::CONFLICT && why.contains("pen is studio's"), "{why}");
         studio.lock().append(&d, "note", &Who::Owner, Some("on the studio".into()), Value::Null).unwrap();
         // Given back from the studio: mbp says it takes it first.
-        let v = pen::give(&studio, &d, None, false).await.unwrap();
+        let v = pen::give(&studio, &d, None, false, false).await.unwrap();
         assert_eq!((v["to"].as_str(), v["seq"].as_i64()), (Some("mbp"), Some(4)), "{v}");
         take(&mbp, "studio", wires(&studio, "mbp")).await.unwrap();
         assert!(mbp.lock().writable(&d) && !studio.lock().writable(&d));
@@ -2819,7 +2826,7 @@ mod fleet_tests {
             assert!(s == StatusCode::NOT_FOUND && why.starts_with("nothing at"), "{x}: {why}");
         }
         // Given to a Mac it isn't served to: refused here.
-        let (s, why) = pen::give(&mbp, &hidden, None, false).await.unwrap_err();
+        let (s, why) = pen::give(&mbp, &hidden, None, false, false).await.unwrap_err();
         assert!(s == StatusCode::CONFLICT && why.contains("isn't served to studio"), "{why}");
         // An offer only from the Mac holding it, on one held there.
         let (s, _) = pen::from_peer(&mut studio.lock(), "mbp", &serde_json::json!({ "action": "offer", "docket": hidden, "by": { "type": "person" } })).unwrap_err();
@@ -2830,7 +2837,7 @@ mod fleet_tests {
         // A memory docket's pen stays.
         let mem = mbp.lock().open(&Who::Hub, "memory", Value::Null).unwrap();
         mbp.lock().store.meta_set("memory.docket.o/api", &mem).unwrap();
-        let (s, why) = pen::give(&mbp, &mem, None, false).await.unwrap_err();
+        let (s, why) = pen::give(&mbp, &mem, None, false, false).await.unwrap_err();
         assert!(s == StatusCode::CONFLICT && why.contains("keeps a repo's memory"), "{why}");
         // An agent at work on a docket here: the pen stays unless forced;
         // forced, the agent is told first, and what it writes after is
@@ -2873,10 +2880,10 @@ mod fleet_tests {
             assert_eq!(st, StatusCode::CONFLICT);
             assert_eq!(v["agents"].as_array().map(Vec::len), Some(1), "{v}");
         }
-        let (s, why) = pen::give(&mbp, &ad, None, false).await.unwrap_err();
+        let (s, why) = pen::give(&mbp, &ad, None, false, false).await.unwrap_err();
         assert!(s == StatusCode::CONFLICT && why.contains("--force") && why.contains(&format!("on {ad} here")), "{why}");
         assert_eq!(pens(&mbp, &ad), 0);
-        let v = pen::give(&mbp, &ad, None, true).await.unwrap();
+        let v = pen::give(&mbp, &ad, None, true, false).await.unwrap();
         assert_eq!(v["agents_here"].as_array().map(Vec::len), Some(1), "{v}");
         {
             let mut core = mbp.lock();
@@ -2893,13 +2900,13 @@ mod fleet_tests {
         }
         // A Mac that doesn't say it passes pens is never given one.
         fs::peer_put(mbp.lock().store.conn(), &peer("studio", at["studio"].clone(), false)).unwrap();
-        let (s, why) = pen::give(&mbp, &d, None, false).await.unwrap_err();
+        let (s, why) = pen::give(&mbp, &d, None, false, false).await.unwrap_err();
         assert!(s == StatusCode::CONFLICT && why.contains("doesn't pass pens"), "{why}");
         // Asleep: fails at once, counted, and nothing is written on either Mac.
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         fs::peer_put(mbp.lock().store.conn(), &peer("studio", format!("http://{closed}"), true)).unwrap();
         let before = (pens(&mbp, &d), pens(&studio, &d));
-        let (s, why) = pen::give(&mbp, &d, None, false).await.unwrap_err();
+        let (s, why) = pen::give(&mbp, &d, None, false, false).await.unwrap_err();
         assert!(s == StatusCode::SERVICE_UNAVAILABLE && why.contains("pen didn't move"), "{why}");
         fs::peer_put(studio.lock().store.conn(), &peer("mbp", format!("http://{closed}"), true)).unwrap();
         let (s, why) = pen::ask(&studio, &d).await.unwrap_err();

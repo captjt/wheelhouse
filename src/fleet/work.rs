@@ -35,9 +35,15 @@ const FETCH_DEADLINE: Duration = Duration::from_secs(300);
 /// How long one git call may take.
 const GIT_DEADLINE: Duration = Duration::from_secs(120);
 
-/// The ref a docket's work travels under, on both Macs: only this uses it.
+/// The ref a docket's work travels under, in its bundle: only this uses it.
 fn work_ref(docket: &str) -> String {
     format!("refs/wh/pen/{docket}")
+}
+
+/// The ref the taker fetches it into: its own, so taking work in never
+/// meets the bundling of the same docket's work in the same repo.
+fn took_ref(docket: &str) -> String {
+    format!("refs/wh/took/{docket}")
 }
 
 /// The branch a taken docket's work is on: this Mac's name for it.
@@ -330,7 +336,7 @@ pub async fn receive(shared: &Shared, from: &str, docket: &str, m: &Meta) -> Res
 /// branch of this Mac's own. The worktree, its branch, and whether it was
 /// the one kept.
 async fn take_in(clone: &Path, docket: &str, file: &Path, m: &Meta, kept: Option<&Noted>) -> Result<(PathBuf, String, bool)> {
-    let r = work_ref(docket);
+    let r = took_ref(docket);
     let done = async {
         fetch_in(clone, docket, file, m).await?;
         if let Some(g) = kept
@@ -351,6 +357,7 @@ async fn take_in(clone: &Path, docket: &str, file: &Path, m: &Meta, kept: Option
 /// at the tip the pen entry names, the changes on the head it names.
 async fn fetch_in(clone: &Path, docket: &str, file: &Path, m: &Meta) -> Result<()> {
     let r = work_ref(docket);
+    let mine = took_ref(docket);
     let common = PathBuf::from(git(clone, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).await?);
     if m.sha256.is_some() {
         let tmp = pen_dir().join(format!("{docket}.tmp.git"));
@@ -370,7 +377,7 @@ async fn fetch_in(clone: &Path, docket: &str, file: &Path, m: &Meta) -> Result<(
             let heads = git(&tmp, &["bundle", "list-heads", &f, &r]).await?;
             ensure!(heads.lines().count() == 1 && heads.split_whitespace().next() == Some(m.tip.as_str()), "the bundle's {r} isn't the tip its pen entry names");
             git(&tmp, &["fetch", "--no-tags", "-q", &f, &format!("+{r}:{r}")]).await?;
-            git(clone, &["fetch", "--no-tags", "-q", &tmp.to_string_lossy(), &format!("+{r}:{r}")]).await
+            git(clone, &["fetch", "--no-tags", "-q", &tmp.to_string_lossy(), &format!("+{r}:{mine}")]).await
         }
         .await;
         let _ = std::fs::remove_dir_all(&tmp);
@@ -380,9 +387,9 @@ async fn fetch_in(clone: &Path, docket: &str, file: &Path, m: &Meta) -> Result<(
         if git(clone, &["cat-file", "-e", &format!("{}^{{commit}}", m.tip)]).await.is_err() {
             git(clone, &["fetch", "--no-tags", "-q", "origin"]).await.context("its commits are pushed, and this clone couldn't fetch them")?;
         }
-        git(clone, &["update-ref", &r, &m.tip]).await?;
+        git(clone, &["update-ref", &mine, &m.tip]).await?;
     }
-    ensure!(git(clone, &["rev-parse", "--verify", &format!("{r}^{{commit}}")]).await? == m.tip, "the work's tip isn't the one its pen entry names");
+    ensure!(git(clone, &["rev-parse", "--verify", &format!("{mine}^{{commit}}")]).await? == m.tip, "the work's tip isn't the one its pen entry names");
     if m.snapshot {
         let parents = git(clone, &["rev-list", "--parents", "-n", "1", &m.tip]).await?;
         ensure!(parents.split_whitespace().skip(1).collect::<Vec<_>>() == [m.head.as_str()], "the uncommitted changes aren't on the head its pen entry names");
@@ -543,6 +550,21 @@ pub fn pending(core: &Core) -> Vec<Pending> {
             (!took(core, &docket, &work.tip)).then_some(Pending { docket, from, seq, work })
         })
         .collect()
+}
+
+/// When the work `docket`'s pen brought here isn't here yet: in words,
+/// with why. Its pen doesn't go on from here meanwhile, unless you give it
+/// anyway, without work: what's here is older than what the other Mac
+/// handed over, and bundling it would undo that there.
+pub fn waiting(core: &Core, docket: &str) -> Option<String> {
+    let p = pending(core).into_iter().find(|p| p.docket == docket)?;
+    let t = core.work_tries.get(docket);
+    let why = match t {
+        Some(t) if t.running => "being taken in now".to_string(),
+        Some(t) if !t.why.is_empty() => t.why.clone(),
+        _ => "not taken in yet".to_string(),
+    };
+    Some(format!("{docket}'s work from {} isn't on this Mac yet ({why})", p.from))
 }
 
 /// Try each take-in still to come whose wait is over (none twice at once).

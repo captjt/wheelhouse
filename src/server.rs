@@ -645,6 +645,9 @@ struct Pen {
     /// Give it while an agent here works the docket.
     #[serde(default)]
     force: bool,
+    /// Give it without its work, when the work it brought isn't here yet.
+    #[serde(default)]
+    without_work: bool,
     #[serde(default)]
     block: Option<String>,
 }
@@ -660,7 +663,7 @@ async fn pen(State(shared): State<Shared>, Path(id): Path<String>, Json(req): Js
             // Agents at work on it here: refused, naming them, so the app
             // can ask you to give it anyway (`force`).
             let here = if req.force { Vec::new() } else { crate::fleet::pen::agents_here(&shared.lock(), &id) };
-            match crate::fleet::pen::give(&shared, &id, req.to.as_deref(), req.force).await {
+            match crate::fleet::pen::give(&shared, &id, req.to.as_deref(), req.force, req.without_work).await {
                 Err((s, m)) if s == StatusCode::CONFLICT && !here.is_empty() && m.contains("--force") => return Err((s, Json(json!({ "error": m, "agents": here })))),
                 r => r,
             }

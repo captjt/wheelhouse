@@ -92,6 +92,10 @@ enum PenCmd {
         /// what it writes on the docket after is counted, not kept.
         #[arg(long)]
         force: bool,
+        /// Give it without its work: for when the work the pen brought
+        /// can't be taken in here. What's on the other Mac stays there.
+        #[arg(long)]
+        without_work: bool,
     },
     /// Ask the Mac holding a docket's pen for it: it comes here now, or
     /// fails at once when that Mac is asleep.
@@ -1178,7 +1182,9 @@ fn pen(cmd: Option<PenCmd>, docket: Option<String>) -> Result<()> {
             }
             return Ok(());
         }
-        Some(PenCmd::Give { docket, to, force }) => (normalize(&docket), json!({ "action": "give", "to": to, "force": force, "block": block })),
+        Some(PenCmd::Give { docket, to, force, without_work }) => {
+            (normalize(&docket), json!({ "action": "give", "to": to, "force": force, "without_work": without_work, "block": block }))
+        }
         Some(PenCmd::Ask { docket }) => (normalize(&docket), json!({ "action": "ask", "block": block })),
         Some(PenCmd::Work { docket, retry }) => {
             let d = normalize(&docket);
@@ -1226,7 +1232,11 @@ fn print_work(d: &str, v: &Value) {
         println!("Still to come from {from}: {}", work_words(&p["work"]));
         if let Some(why) = p["why"].as_str() {
             let again = p["again_in_s"].as_u64().map(|s| format!("; tried again in {} min", s.div_ceil(60))).unwrap_or_default();
-            println!("  tried {} times: {why}{again}", p["tries"]);
+            let tries = match p["tries"].as_u64().unwrap_or(0) {
+                1 => "once".to_string(),
+                n => format!("{n} times"),
+            };
+            println!("  tried {tries}: {why}{again}");
         } else if p["running"] == true {
             println!("  being taken in now");
         }

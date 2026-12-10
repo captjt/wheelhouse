@@ -152,9 +152,10 @@ fn agents_on(core: &Core, docket: &str) -> Vec<(String, String)> {
 /// only other): it says first that it's awake and holds the docket, then
 /// this hub writes the pen. Not while an agent here works the docket,
 /// unless `force`: then each is told first, and what it would write after
-/// is counted as skipped (`Core::append_entry`). A person's action: the
-/// caller refuses agents.
-pub async fn give(shared: &Shared, docket: &str, to: Option<&str>, force: bool) -> Result<Value, Refused> {
+/// is counted as skipped (`Core::append_entry`). Not while the work the
+/// pen brought here isn't here yet, unless `without_work`: then it goes
+/// without any. A person's action: the caller refuses agents.
+pub async fn give(shared: &Shared, docket: &str, to: Option<&str>, force: bool, without_work: bool) -> Result<Value, Refused> {
     let to = {
         let core = shared.lock();
         movable(&core, docket)?;
@@ -183,7 +184,20 @@ pub async fn give(shared: &Shared, docket: &str, to: Option<&str>, force: bool) 
         to
     };
     // The work goes with it, bundled first: nothing moves when it can't be.
-    let work = pack_work(shared, docket).await?;
+    // Not while the work the pen brought here isn't here: what's here is
+    // older, and bundling it would undo what the other Mac handed over.
+    // Given without work, none goes.
+    let waiting = super::work::waiting(&shared.lock(), docket);
+    let work = match waiting {
+        _ if without_work => None,
+        Some(w) => {
+            return Err(refuse(
+                StatusCode::CONFLICT,
+                format!("{w}: take it in first (wh pen work {docket} --retry), or give the pen without work (--without-work); what's on the other Mac stays there"),
+            ));
+        }
+        None => pack_work(shared, docket).await?,
+    };
     let repo = work.as_ref().map(|(_, m)| m.repo.clone());
     call(shared, &to, docket, "give", json!({ "action": "offer", "docket": docket, "by": { "type": "person" }, "repo": repo })).await?;
     let mut core = shared.lock();
@@ -282,6 +296,9 @@ pub fn from_peer(core: &mut Core, from: &str, req: &Value) -> Result<Step, Refus
                 return Err(nothing());
             }
             movable(core, &docket)?;
+            if let Some(w) = super::work::waiting(core, &docket) {
+                return Err(refuse(StatusCode::CONFLICT, format!("{w}: ask again once it's here")));
+            }
             Ok(Step::Hand(docket))
         }
         "offer" => {
