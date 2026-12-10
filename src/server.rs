@@ -365,9 +365,10 @@ async fn state(State(shared): State<Shared>, axum::extract::Query(q): axum::extr
     let listing = shared.lock().listing.clone();
     let mut listing = listing.lock().unwrap_or_else(|e| e.into_inner());
     let mut core = shared.lock();
-    // Another Mac's dockets whose agents it said something new of.
-    let moved = std::mem::take(&mut core.link.agents_moved);
     let revs = core.store.revs().map_err(internal)?;
+    // Another Mac's dockets whose agents it said something new of: taken
+    // once nothing here can fail before their rows are made again.
+    let moved = std::mem::take(&mut core.link.agents_moved);
     // Every client fetches this on every change: a docket's row is made
     // again only when its state moved, it has agents on it, or another
     // Mac's hub said what its agents do now.
@@ -996,33 +997,31 @@ pub(crate) async fn send_to(shared: &Shared, id: String, mut req: SendReq, via: 
         // From the first key on it's in the pane: the agent's own hook, if
         // it reports it too, is told it's already on the record. Only a pane
         // the docket tracks now takes another Mac's words.
-        let mine = text.trim().to_string();
-        {
-            let mut core = shared.lock();
-            v.still(&core, &id).map_err(|e| fail(StatusCode::FORBIDDEN, e))?;
-            let Some(t) = core.agents.by_block.get_mut(&block).filter(|t| t.docket == id) else {
+        let waiting = {
+            let core = shared.lock();
+            v.still(&core, &id, &block).map_err(|e| fail(StatusCode::FORBIDDEN, e))?;
+            if !core.agents.by_block.get(&block).is_some_and(|t| t.docket == id) {
                 return Err(fail(StatusCode::CONFLICT, format!("{id}'s agent isn't on it now. Nothing was sent.")));
-            };
-            t.peer_prompts.retain(|(_, at)| at.elapsed() < agents::PEER_PROMPT_FOR);
-            if t.peer_prompts.len() >= 16 {
-                return Err(fail(StatusCode::CONFLICT, "Too many messages from another Mac are still to come in for that agent. Nothing was sent."));
             }
-            t.peer_prompts.push((mine.clone(), std::time::Instant::now()));
-        }
+            crate::fleet::store::typed_put(core.store.conn(), &block, text.trim(), crate::fleet::link::now_ms())
+                .map_err(internal)?
+                .ok_or_else(|| fail(StatusCode::CONFLICT, "Too many messages from another Mac are still to come in for that agent. Nothing was sent."))?
+        };
+        // Perhaps typed: a 502, so the other Mac says it can't tell, and the
+        // message is still waited for. Surely not typed: refused, forgotten.
+        let maybe = |e: anyhow::Error| fail(StatusCode::BAD_GATEWAY, format!("{e:#}. It may have gone in: look at the pane before sending it again."));
         let sent = if steer {
-            crate::runtime::for_id(&block).steer(&session, &block, &text).await.map_err(|e| fail(StatusCode::CONFLICT, format!("{e:#}")))
+            crate::runtime::for_id(&block).steer(&session, &block, &text).await.map_err(maybe)
         } else {
-            crate::runtime::for_id(&block).submit(&session, &block, &text).await.map_err(submit_err)
+            crate::runtime::for_id(&block)
+                .submit(&session, &block, &text)
+                .await
+                .map_err(|e| if crate::runtime::pasted(&e) { maybe(e) } else { fail(StatusCode::CONFLICT, format!("{e:#}. Nothing was typed.")) })
         };
         let mut core = shared.lock();
         if let Err(e) = sent {
-            // Typed perhaps (`submit_err`'s 409, or any failed steer): still
-            // waited for, so the hook never writes it as yours. Not typed: dropped.
-            if !steer
-                && e.0 == StatusCode::INTERNAL_SERVER_ERROR
-                && let Some(t) = core.agents.by_block.get_mut(&block)
-            {
-                t.peer_prompts.retain(|(p, _)| p != &mine);
+            if e.0 == StatusCode::CONFLICT {
+                crate::fleet::store::typed_drop(core.store.conn(), waiting).map_err(internal)?;
             }
             return Err(e);
         }

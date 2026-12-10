@@ -215,7 +215,12 @@ async fn answer(State(shared): State<Shared>, method: Method, uri: Uri, h: Heade
         Some(b)
     };
     let via = answer::Via { node: from.clone(), by: said_by(&req["by"]) };
-    let refused = |e: anyhow::Error| fail(StatusCode::CONFLICT, format!("{e:#}"));
+    // Refused before anything went in; or perhaps in (a 502: the other Mac
+    // says it can't tell).
+    let refused = |e: anyhow::Error| {
+        let status = if e.downcast_ref::<answer::MaybeIn>().is_some() { StatusCode::BAD_GATEWAY } else { StatusCode::CONFLICT };
+        fail(status, format!("{e:#}"))
+    };
     let bad_shape = |what: &str| fail(StatusCode::BAD_REQUEST, format!("an answer's {what} isn't one this hub reads"));
     let v = match action.as_str() {
         "approve" | "deny" => {

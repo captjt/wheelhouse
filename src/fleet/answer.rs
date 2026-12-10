@@ -58,13 +58,16 @@ impl Via {
     /// Whether this hub still takes it, right before a key goes in:
     /// `fleet.answer` and `fleet.serve` may have changed while it waited on
     /// the pane's runtime.
-    pub fn still(&self, core: &Core, docket: &str) -> std::result::Result<(), String> {
+    pub fn still(&self, core: &Core, docket: &str, block: &str) -> std::result::Result<(), String> {
         let served = link::served(core).is_ok_and(|s| s.has(docket));
-        if takes_from(core, &self.node) && served && core.fleet.owns(docket) {
-            Ok(())
-        } else {
-            Err(format!("{} doesn't take this answer any more: nothing was sent", core.fleet.node().unwrap_or("this Mac")))
+        if !(takes_from(core, &self.node) && served && core.fleet.owns(docket)) {
+            return Err(format!("{} doesn't take this answer any more: nothing was sent", core.fleet.node().unwrap_or("this Mac")));
         }
+        // The pane: still one the docket tracks, not a shell an agent left.
+        if crate::agents::docket_of(core, block).as_deref() != Some(docket) {
+            return Err(format!("{docket}'s agent isn't on it now: nothing was sent"));
+        }
+        Ok(())
     }
 
     /// Note it in an entry's data: `from: fleet`, the node, who said.
@@ -167,19 +170,22 @@ pub fn live_from(node: &str, answers: bool, v: &Value) -> Option<Live> {
     };
     let app = word("app", 40)?.to_string();
     // A prompt too long to keep is shown cut, and never answered from here.
+    // One with anything hidden in it is shown as its text only, and never
+    // answered from here: what you'd approve isn't what it says.
     let (msg, whole) = match &v["msg"] {
         Value::String(m) if m.len() > MAX_MSG => {
             let mut end = MAX_MSG;
             while !m.is_char_boundary(end) {
                 end -= 1;
             }
-            (Some(format!("{}…", &m[..end])), false)
+            (Some(format!("{}…", only_text(&m[..end]))), false)
         }
+        Value::String(m) if !crate::approve::plain(Some(m)) => (Some(only_text(m)), false),
         Value::String(m) => (Some(m.clone()), true),
         Value::Null => (None, true),
         _ => return None,
     };
-    let answerable = answers && whole && v["answerable"] == true && crate::approve::plain(msg.as_deref());
+    let answerable = answers && whole && v["answerable"] == true;
     Some(Live {
         block,
         runtime,
@@ -369,53 +375,52 @@ pub async fn watch(shared: Shared, node: String) {
 /// The most of a pane's screen that goes to another Mac: its end.
 const MAX_SCREEN: usize = MAX_MSG;
 
-/// A pane's screen as text that's only text, for another Mac: whole escape
-/// sequences taken out (CSI, OSC, and the rest), then every control
-/// character but newline and tab, C1 codes, and characters that change how
-/// text shows without being seen; its last 64 KB. Done by the hub that
-/// reads it, and again by the one that shows it.
-pub fn screen_text(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len().min(MAX_SCREEN * 2));
+/// Text from a peer, or a pane, as only text: whole escape sequences taken
+/// out (CSI, OSC and the other string commands, nF, the rest, 7- and 8-bit
+/// alike), then every control character but newline and tab, and every
+/// character that changes how text shows without being seen. A string
+/// command left open ends at the line's end, so it never hides what follows.
+pub fn only_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(MAX_REPLY));
     let mut it = raw.chars().peekable();
+    // A CSI's parameters and intermediates, then its final byte if there is one.
+    let csi = |it: &mut std::iter::Peekable<std::str::Chars<'_>>| {
+        while it.next_if(|n| ('\u{20}'..='\u{3f}').contains(n)).is_some() {}
+        it.next_if(|n| ('\u{40}'..='\u{7e}').contains(n));
+    };
+    // A string command (OSC, DCS, SOS, PM, APC), up to BEL or ST, or the line's end.
+    let string = |it: &mut std::iter::Peekable<std::str::Chars<'_>>| {
+        while let Some(n) = it.next_if(|n| *n != '\n') {
+            if n == '\u{7}' || n == '\u{9c}' || (n == '\u{1b}' && it.next_if_eq(&'\\').is_some()) {
+                break;
+            }
+        }
+    };
     while let Some(c) = it.next() {
         match c {
-            '\u{1b}' => match it.next() {
-                // CSI: parameters and intermediates up to a final byte.
-                Some('[') => {
-                    for n in it.by_ref() {
-                        if ('\u{40}'..='\u{7e}').contains(&n) {
-                            break;
-                        }
-                    }
-                }
-                // OSC, DCS, SOS, PM, APC: up to BEL or ST (ESC \).
-                Some(']' | 'P' | 'X' | '^' | '_') => {
-                    while let Some(n) = it.next() {
-                        if n == '\u{7}' || (n == '\u{1b}' && it.next_if_eq(&'\\').is_some()) || n == '\u{9c}' {
-                            break;
-                        }
-                    }
-                }
+            '\u{1b}' => match it.next_if(|n| *n != '\n') {
+                Some('[') => csi(&mut it),
+                Some(']' | 'P' | 'X' | '^' | '_') => string(&mut it),
                 // nF (ESC ( B and the like): intermediates, then a final byte.
                 Some(n) if ('\u{20}'..='\u{2f}').contains(&n) => {
                     while it.next_if(|n| ('\u{20}'..='\u{2f}').contains(n)).is_some() {}
-                    it.next();
+                    it.next_if(|n| *n != '\n');
                 }
                 // Any other escape: it and the one character it takes.
                 _ => {}
             },
-            // The C1 CSI and OSC introducers.
-            '\u{9b}' => {
-                for n in it.by_ref() {
-                    if ('\u{40}'..='\u{7e}').contains(&n) {
-                        break;
-                    }
-                }
-            }
+            '\u{9b}' => csi(&mut it),
+            '\u{90}' | '\u{98}' | '\u{9d}' | '\u{9e}' | '\u{9f}' => string(&mut it),
             _ => out.push(c),
         }
     }
-    let clean: String = crate::runtime::plain(&out).chars().filter(|c| !crate::approve::hidden(*c) || *c == '\n' || *c == '\t').collect();
+    crate::runtime::plain(&out).chars().filter(|c| !crate::approve::hidden(*c)).collect()
+}
+
+/// A pane's screen for another Mac: [`only_text`], its last 64 KB. Done by
+/// the hub that reads it, and again by the one that shows it.
+pub fn screen_text(raw: &str) -> String {
+    let clean = only_text(raw);
     if clean.len() <= MAX_SCREEN {
         return clean;
     }
@@ -425,6 +430,34 @@ pub fn screen_text(raw: &str) -> String {
     }
     clean[start..].to_string()
 }
+
+/// Every string in a peer's reply as [`only_text`], however deep: none of
+/// its bytes reaches the apps as anything but text.
+fn only_text_in(v: &mut Value) {
+    match v {
+        Value::String(s) => {
+            if s.chars().any(crate::approve::hidden) {
+                *s = only_text(s);
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(only_text_in),
+        Value::Object(o) => o.values_mut().for_each(only_text_in),
+        _ => {}
+    }
+}
+
+/// An error after a key or text may have gone in: the Mac that asked can't
+/// say nothing was sent (a 502 to it, "can't say whether it went in").
+#[derive(Debug)]
+pub struct MaybeIn(pub String);
+
+impl std::fmt::Display for MaybeIn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for MaybeIn {}
 
 /// Text a peer sent back, fit to show: no control characters but newlines,
 /// and not too long.
@@ -504,9 +537,22 @@ async fn ask(shared: &Shared, home: &str, docket: &str, payload: &Value) -> (std
         return (Err((code, format!("{home}: {}", said()))), "refused");
     }
     let Value::Object(mut o) = v else { return (Err(unknown("answered with something that isn't JSON")), "unknown") };
-    // A screen's text, cleaned here too: nothing in it reaches the apps but text.
-    if let Some(t) = o.get("text").and_then(Value::as_str).map(screen_text) {
-        o.insert("text".into(), json!(t));
+    // A screen's text, cleaned here too, and every other string in it:
+    // nothing in it reaches the apps but text.
+    match o.get("text") {
+        Some(Value::String(t)) => {
+            let t = screen_text(t);
+            o.insert("text".into(), json!(t));
+        }
+        Some(_) => {
+            o.insert("text".into(), Value::Null);
+        }
+        None => {}
+    }
+    for (k, v) in o.iter_mut() {
+        if k != "live" {
+            only_text_in(v);
+        }
     }
     // Its word on the agent, checked like the rest of what it says of them.
     if let Some(l) = o.get("live").filter(|l| !l.is_null()) {
@@ -537,8 +583,10 @@ mod tests {
         assert!(!l.answerable && !l.short && !l.pickable && !l.steer, "a peer that doesn't take answers");
         // A prompt with something hidden in it is shown, never answered from here.
         let mut v = peer_live();
-        v["msg"] = json!("Run cargo test?\u{202E}");
-        assert!(!live_from("studio", true, &v).unwrap().answerable);
+        v["msg"] = json!("Run cargo test?\u{202E}\u{1b}]0;x\u{7}");
+        let l = live_from("studio", true, &v).unwrap();
+        assert!(!l.answerable && !l.short);
+        assert_eq!(l.msg.as_deref(), Some("Run cargo test?"), "shown as its text only");
         // Too long to keep: shown cut, never answered.
         v["msg"] = json!("x".repeat(MAX_MSG + 1));
         let l = live_from("studio", true, &v).unwrap();
@@ -578,6 +626,11 @@ mod tests {
         assert!(t.len() <= MAX_SCREEN && t.ends_with("é tail"));
         // An escape cut off at the end takes nothing after it with it.
         assert_eq!(screen_text("ok\u{1b}["), "ok");
+        // 8-bit string commands too; one left open ends at the line's end,
+        // never hiding the rest of the screen.
+        assert_eq!(screen_text("a\u{9d}0;title\u{9c}b\u{90}q\u{1b}\\c"), "abc");
+        assert_eq!(screen_text("x\u{1b}]0;never ended\nthe rest\n\u{1b}[31"), "x\nthe rest\n");
+        assert_eq!(screen_text("tags\u{E0041}\u{E0042} gone\u{00AD}"), "tags gone");
     }
 
     #[test]

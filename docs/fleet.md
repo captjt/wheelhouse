@@ -405,9 +405,10 @@ doing (`/fleet/v1/agents`): the prompt one waits on, a failure, a turn
 finished. The peer asks as a long poll, which answers as soon as that
 changes. The other Mac shows them with those dockets: in its Inbox, on the
 docket, as a Mac notification and a push to your phone (at most 5 from one
-Mac in 30 seconds). Each is checked as it comes in: only that Mac's own
-dockets that this one holds, nothing hidden in its words, a prompt over
-64 KB cut and not answered from here. While the Mac that runs them is
+Mac in 30 seconds; past that, they're still in the Inbox). Each is checked
+as it comes in: only that Mac's own dockets that this one holds. Its words
+are shown as text only; a prompt with anything hidden in it, or over 64 KB
+(shown cut), isn't answered from here. While the Mac that runs them is
 asleep, they aren't shown.
 
 Approving, denying, picking a question's answer, reading the pane and
@@ -445,20 +446,22 @@ with its owner key, naming the Mac it came from and who sent it there
 (`from: fleet`, `node`, `sent_by`). `sent_by` is that Mac's word, and is
 always `person` today: an answer comes through its hub's API, which the
 apps call and which can't tell an agent from you, just as a local approve
-through the API is recorded. It isn't proof that a person pressed it. An approval says so, and so does a
-message typed into an agent: the agent's own hook doesn't write it again
-as yours. While such a message is still to come in (an agent reads a
-steered one at its next step), nothing that pane's hook reports is written
-as yours: a prompt that may be that message, joined with another or
-reworded, is written by the hub, marked `from: unsure`.
+through the API is recorded. It isn't proof that a person pressed it.
+An approval names the Mac it came from, and so does a message typed into
+an agent. Until the agent's own hook reports that message (an agent reads
+a steered one at its next step), the hub keeps it in its store
+(`fleet_typed`, for a day, across a restart and the pane changing
+docket): the report isn't written again, and a prompt that holds it,
+joined line by line with another by the harness, is written by the hub,
+marked `from: unsure`, never as yours.
 
 The Mac that sends an answer never queues it. When the other hub isn't
 reached, you're told it's asleep and that nothing was sent. When it took
-the request and then didn't answer in time, failed on its side, or broke
-off, you're told it can't be said whether it went in, so look before you
-answer again. What the other hub
-refused comes back in its words ("studio: The prompt changed since you saw
-it…"). Each answer that acts is counted in `fleet_writes` (`via: answer`)
+the request and then didn't answer in time, failed on its side, broke
+off, or says a key may have gone in before something failed, you're told
+it can't be said whether it went in, so look before you answer again.
+What the other hub refused comes back in its words ("studio: The prompt
+changed since you saw it…"). Each answer that acts is counted in `fleet_writes` (`via: answer`)
 with what became of it. A read (a question's options, the screen) isn't.
 
 Only those go across. Starting an agent on the other Mac, focusing its
@@ -587,6 +590,7 @@ moving work, "Working state off the record"):
 | `fleet_servers` | Node-local | Runtime servers and the node each belongs to: a hub touches only its own |
 | `fleet_files` | Node-local | Which docket's entries name each file: made again from the entries, so a file goes only with a served docket |
 | `fleet_seen` | Node-local | Peers' requests that wrote here lately: none is taken twice, even across a restart |
+| `fleet_typed` | Node-local | Messages another Mac typed into a pane, till its agent's hook reports them: never written as yours |
 
 The code holds the same list (`src/fleet/tables.rs`): a test fails on a
 table nobody classed, or one this page classes otherwise, and a hub logs

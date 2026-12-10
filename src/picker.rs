@@ -799,7 +799,7 @@ pub async fn answer(shared: &Shared, docket: &str, act: &Act, via: Option<&crate
     // on the record and to you, and never send the rest blind.
     // A peer's answer: still one this hub takes, right before the first key.
     if let Some(v) = via {
-        v.still(&shared.lock(), docket).map_err(|e| anyhow!(e))?;
+        v.still(&shared.lock(), docket, &block).map_err(|e| anyhow!(e))?;
     }
     let mut done: Vec<String> = Vec::new();
     let mut failed: Option<anyhow::Error> = None;
@@ -854,7 +854,10 @@ pub async fn answer(shared: &Shared, docket: &str, act: &Act, via: Option<&crate
         }
     };
     if let Some(e) = failed {
-        bail!("Only part of that went in ({}), then: {e:#}. Look at the pane before answering again.", done.join(", then "));
+        return Err(anyhow::Error::new(crate::fleet::answer::MaybeIn(format!(
+            "Only part of that went in ({}), then: {e:#}. Look at the pane before answering again.",
+            done.join(", then ")
+        ))));
     }
 
     // The picker as it is now: the next question, the review, or gone. A

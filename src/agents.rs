@@ -45,11 +45,6 @@ pub struct Tracked {
     /// A prompt Wheelhouse already recorded (one it started the agent with,
     /// or sent mid-turn): the agent's own hook reports it again, once.
     pub pending_prompt: Option<String>,
-    /// Messages another Mac's hub typed in (`fleet.answer`), already on the
-    /// record as the hub's: the hook's report of one isn't written again,
-    /// and while one is outstanding, no prompt from this pane is written as
-    /// yours (it could be that message, joined or reworded).
-    pub peer_prompts: Vec<(String, Instant)>,
     /// When the agent's own Stop hook said its turn ended, with no prompt
     /// since: it's at its prompt, whatever its runtime says. Claude Code
     /// reports itself working while a background task runs (a dev server,
@@ -68,7 +63,6 @@ impl Tracked {
             blocked_seen: None,
             missing_since: None,
             pending_prompt: None,
-            peer_prompts: Vec::new(),
             turn_ended: None,
         }
     }
@@ -224,9 +218,22 @@ fn open_for(core: &mut Core, a: AgentRef, session: Option<&str>, source: Option<
     Ok(id)
 }
 
-/// How long a message another Mac typed in is waited for from the agent's
-/// own hook.
-pub const PEER_PROMPT_FOR: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+/// Whether a prompt as the hook reports it is, or holds, `typed`: the same
+/// text, or its lines among the prompt's, in a run (as a harness joins
+/// queued messages). Whole lines only: a short message ("ok") isn't found
+/// inside a word.
+pub fn holds(prompt: &str, typed: &str) -> bool {
+    let (prompt, typed) = (prompt.trim(), typed.trim());
+    if typed.is_empty() {
+        return false;
+    }
+    if prompt == typed {
+        return true;
+    }
+    let a: Vec<&str> = prompt.lines().map(str::trim).collect();
+    let b: Vec<&str> = typed.lines().map(str::trim).collect();
+    b.len() <= a.len() && a.windows(b.len()).any(|w| w == b.as_slice())
+}
 
 /// Track a pane Wheelhouse started on a docket it already opened.
 pub fn adopt(core: &mut Core, docket: &str, a: &AgentRef, prompt: Option<&str>) {
@@ -606,25 +613,29 @@ pub fn hook(core: &mut Core, event: &str, app: &str, block: &str, p: &Value) -> 
                 claim(core, block, s, "startup")?;
             }
             let docket = core.agents.by_block[block].docket.clone();
-            if let Some(t) = core.agents.by_block.get_mut(block) {
-                t.peer_prompts.retain(|(_, at)| at.elapsed() < PEER_PROMPT_FOR);
-                if let Some(i) = t.peer_prompts.iter().position(|(p, _)| p == prompt) {
-                    t.peer_prompts.remove(i);
-                    return Ok(json!({ "docket": docket }));
+            // A message another Mac's hub typed into this pane (`fleet.answer`):
+            // on the record already, as the hub's. Its report isn't written
+            // again; one that holds it (joined with another by the harness)
+            // is written by the hub, never as you. Kept in the store, so
+            // neither a restart nor the pane changing docket makes it yours.
+            let waiting = crate::fleet::store::typed_waiting(core.store.conn(), block, crate::fleet::link::now_ms())?;
+            if let Some((n, _)) = waiting.iter().find(|(_, p)| p.trim() == prompt.trim()) {
+                crate::fleet::store::typed_drop(core.store.conn(), *n)?;
+                return Ok(json!({ "docket": docket }));
+            }
+            let held: Vec<i64> = waiting.iter().filter(|(_, p)| holds(prompt, p)).map(|(n, _)| *n).collect();
+            if !held.is_empty() {
+                for n in held {
+                    crate::fleet::store::typed_drop(core.store.conn(), n)?;
                 }
-                // Another Mac's message is still to come in: this may be it,
-                // joined with another or reworded, so it's never written as yours.
-                if !t.peer_prompts.is_empty() {
-                    t.peer_prompts.retain(|(p, _)| !prompt.contains(p.as_str()));
-                    core.append(
-                        &docket,
-                        "note",
-                        &Who::Hub,
-                        Some(prompt.to_string()),
-                        json!({ "via": "prompt", "session": session, "block": block, "from": "unsure", "why": "a message from another Mac was still to come in" }),
-                    )?;
-                    return Ok(json!({ "docket": docket }));
-                }
+                core.append(
+                    &docket,
+                    "note",
+                    &Who::Hub,
+                    Some(prompt.to_string()),
+                    json!({ "via": "prompt", "session": session, "block": block, "from": "unsure", "why": "it holds a message another Mac typed in" }),
+                )?;
+                return Ok(json!({ "docket": docket }));
             }
             if let Some(t) = core.agents.by_block.get_mut(block)
                 && t.pending_prompt.as_deref() == Some(prompt)
@@ -986,21 +997,45 @@ mod tests {
         let notes = |core: &Core| -> Vec<(String, String)> {
             core.store.entries(&d).unwrap().iter().filter_map(|s| s.entry().ok()).filter(|e| e.kind == "note").map(|e| (e.actor.typ, e.body.unwrap_or_default())).collect()
         };
-        let wait = |core: &mut Core, text: &str| core.agents.by_block.get_mut("b1").unwrap().peer_prompts.push((text.into(), Instant::now()));
+        let wait = |core: &mut Core, text: &str| crate::fleet::store::typed_put(core.store.conn(), "b1", text, crate::fleet::link::now_ms()).unwrap().unwrap();
+        let waiting = |core: &Core| crate::fleet::store::typed_waiting(core.store.conn(), "b1", crate::fleet::link::now_ms()).unwrap().len();
+        let say = |core: &mut Core, prompt: &str| hook(core, "UserPromptSubmit", "claude-code", "b1", &json!({ "session_id": "s-1", "prompt": prompt })).unwrap();
         // Steered in from mbp, then one of yours steered over it: each kept apart.
         wait(&mut core, "Run lint too");
         core.agents.by_block.get_mut("b1").unwrap().pending_prompt = Some("Yours".into());
-        hook(&mut core, "UserPromptSubmit", "claude-code", "b1", &json!({ "session_id": "s-1", "prompt": "Run lint too" })).unwrap();
-        hook(&mut core, "UserPromptSubmit", "claude-code", "b1", &json!({ "session_id": "s-1", "prompt": "Yours" })).unwrap();
+        say(&mut core, "Run lint too");
+        say(&mut core, "Yours");
         assert!(notes(&core).is_empty(), "written again: {:?}", notes(&core));
         // Joined with another by the harness: written, but by the hub, never as you.
         wait(&mut core, "Run lint too");
-        hook(&mut core, "UserPromptSubmit", "claude-code", "b1", &json!({ "session_id": "s-1", "prompt": "Run lint too\nand the tests" })).unwrap();
+        say(&mut core, "Run lint too\nand the tests");
         assert_eq!(notes(&core), [("hub".to_string(), "Run lint too\nand the tests".to_string())]);
-        assert!(core.agents.by_block["b1"].peer_prompts.is_empty(), "the message it held is still waited for");
-        // Nothing outstanding: yours again.
-        hook(&mut core, "UserPromptSubmit", "claude-code", "b1", &json!({ "session_id": "s-1", "prompt": "Now mine" })).unwrap();
+        assert_eq!(waiting(&core), 0, "the message it held is still waited for");
+        // A short one isn't found inside your words, and doesn't make them the hub's.
+        wait(&mut core, "ok");
+        say(&mut core, "look at the book");
         assert_eq!(notes(&core).last().unwrap().0, "person");
+        assert_eq!(waiting(&core), 1);
+        // The pane tracked again (it left the docket and came back, or the hub
+        // restarted): still waited for, so the agent's report of it isn't yours.
+        core.agents.by_block.remove("b1");
+        reconcile(&mut core, ["b1".to_string()]);
+        let before = notes(&core).len();
+        say(&mut core, "ok");
+        assert_eq!(notes(&core).len(), before, "written again after the pane was tracked again");
+        // Nothing outstanding: yours again.
+        say(&mut core, "Now mine");
+        assert_eq!(notes(&core).last().unwrap().0, "person");
+    }
+
+    #[test]
+    fn a_prompt_holds_a_message_by_whole_lines() {
+        assert!(holds("Run lint\nand tests", "Run lint"));
+        assert!(holds("first\n  Run lint  \nlast", "Run lint"), "a harness's indent");
+        assert!(holds("a\nb\nc", "b\nc"));
+        assert!(!holds("Run linters", "Run lint"));
+        assert!(!holds("ok then", "ok"));
+        assert!(!holds("anything", "  "));
     }
 
     #[test]

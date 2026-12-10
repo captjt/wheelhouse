@@ -1083,7 +1083,18 @@ mod fleet_tests {
         let at = failing.local_addr().unwrap();
         let app = axum::Router::new().route(
             "/fleet/v1/answer",
-            axum::routing::post(|| async { (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(serde_json::json!({ "error": "typed, then the record failed\u{202E}" }))) }),
+            axum::routing::post(|axum::Json(req): axum::Json<serde_json::Value>| async move {
+                match req["action"].as_str() {
+                    // A reply full of what isn't text.
+                    Some("picker") => (
+                        axum::http::StatusCode::OK,
+                        axum::Json(serde_json::json!({ "question": "Pick\u{1b}]0;owned\u{7}\u{202E}", "options": [{ "label": "a\u{E0041}\u{1b}[2J" }], "text": 5 })),
+                    ),
+                    // Its key may have gone in.
+                    Some("approve") => (axum::http::StatusCode::BAD_GATEWAY, axum::Json(serde_json::json!({ "error": "the key may have gone in" }))),
+                    _ => (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(serde_json::json!({ "error": "typed, then the record failed\u{202E}" }))),
+                }
+            }),
         );
         tokio::spawn(async move { axum::serve(failing, app).await.unwrap() });
         let peer = |url: String| crate::fleet::store::Peer { node: "studio".into(), url, journal_id: None, cursor: 0, hello: None, skew_ms: None, last_ok: None, last_error: None };
@@ -1093,6 +1104,11 @@ mod fleet_tests {
         assert_eq!(st, axum::http::StatusCode::GATEWAY_TIMEOUT, "{why}");
         assert!(why.contains("can't say whether it went in") && !why.contains('\u{202E}'), "{why}");
         assert_eq!(count(&shared, "unknown"), 1);
+        let (st, why) = forward(&shared, &s1, "approve", serde_json::json!({})).await.unwrap().unwrap_err();
+        assert!(st == axum::http::StatusCode::GATEWAY_TIMEOUT && why.contains("can't say whether it went in"), "{st} {why}");
+        assert_eq!(count(&shared, "unknown"), 2);
+        let said = forward(&shared, &s1, "picker", serde_json::json!({})).await.unwrap().unwrap();
+        assert_eq!(said, serde_json::json!({ "question": "Pick", "options": [{ "label": "a" }], "text": null }));
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         crate::fleet::store::peer_put(shared.lock().store.conn(), &peer(format!("http://{closed}"))).unwrap();
         let (st, why) = forward(&shared, &s1, "approve", serde_json::json!({})).await.unwrap().unwrap_err();

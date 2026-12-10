@@ -60,6 +60,13 @@ CREATE TABLE IF NOT EXISTS fleet_seen (  -- peers' requests that wrote here late
   what TEXT PRIMARY KEY,     -- the key and the hash of what it signed
   at INTEGER NOT NULL        -- when it came, ms: forgotten after twice the window
 );
+CREATE TABLE IF NOT EXISTS fleet_typed (  -- messages another Mac's hub typed into a pane, till the agent's own hook reports them: never written as yours
+  n INTEGER PRIMARY KEY AUTOINCREMENT,
+  block TEXT NOT NULL,
+  text TEXT NOT NULL,
+  at INTEGER NOT NULL        -- when it was typed, ms
+);
+CREATE INDEX IF NOT EXISTS fleet_typed_block ON fleet_typed(block);
 CREATE TABLE IF NOT EXISTS fleet_files (  -- derived: the files each docket's entries name in their blobs, by strand
   digest TEXT NOT NULL,      -- sha256, hex
   docket TEXT NOT NULL,
@@ -266,6 +273,38 @@ pub struct Peer {
     pub skew_ms: Option<i64>,
     pub last_ok: Option<String>,
     pub last_error: Option<String>,
+}
+
+/// How long a message another Mac typed in is waited for from the agent's
+/// own hook: across restarts, and a pane joining or leaving a docket.
+pub const TYPED_FOR_MS: i64 = 24 * 3600 * 1000;
+/// The most such messages one pane waits for at once.
+pub const TYPED_MAX: i64 = 16;
+
+/// Keep a message another Mac's hub is typing into `block`: its id, or
+/// `None` when the pane already waits for [`TYPED_MAX`] of them.
+pub fn typed_put(c: &Connection, block: &str, text: &str, now_ms: i64) -> Result<Option<i64>> {
+    c.execute("DELETE FROM fleet_typed WHERE at < ?1", params![now_ms - TYPED_FOR_MS])?;
+    let n: i64 = c.query_row("SELECT COUNT(*) FROM fleet_typed WHERE block = ?1", params![block], |r| r.get(0))?;
+    if n >= TYPED_MAX {
+        return Ok(None);
+    }
+    c.execute("INSERT INTO fleet_typed (block, text, at) VALUES (?1, ?2, ?3)", params![block, text, now_ms])?;
+    Ok(Some(c.last_insert_rowid()))
+}
+
+/// The messages another Mac typed into `block` that its hook hasn't
+/// reported yet: id and text, oldest first.
+pub fn typed_waiting(c: &Connection, block: &str, now_ms: i64) -> Result<Vec<(i64, String)>> {
+    let mut st = c.prepare_cached("SELECT n, text FROM fleet_typed WHERE block = ?1 AND at >= ?2 ORDER BY n")?;
+    let rows = st.query_map(params![block, now_ms - TYPED_FOR_MS], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// One of them, reported, or never typed.
+pub fn typed_drop(c: &Connection, n: i64) -> Result<()> {
+    c.execute("DELETE FROM fleet_typed WHERE n = ?1", params![n])?;
+    Ok(())
 }
 
 pub fn peers(c: &Connection) -> Result<Vec<Peer>> {
