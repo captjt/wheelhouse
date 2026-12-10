@@ -255,7 +255,13 @@ impl Core {
             core.refold_all()?;
         }
         crate::fleet::link::load(&mut core)?;
-        let saved = crate::settings::load_checked().ok().and_then(|v| crate::fleet::Settings::from_json(&v).ok());
+        // A test hub reads only the settings a test names (`WH_SETTINGS`),
+        // never the settings of the Mac it runs on.
+        let saved = if cfg!(test) && std::env::var_os("WH_SETTINGS").is_none() {
+            None
+        } else {
+            crate::settings::load_checked().ok().and_then(|v| crate::fleet::Settings::from_json(&v).ok())
+        };
         core.link.serve = saved.as_ref().map(|s| s.serve.clone()).unwrap_or_default();
         core.link.repos = crate::fleet::link::load_repos(&core.store);
         core.link.phone_origin = saved.as_ref().and_then(|s| s.phone_origin.clone());
