@@ -13,6 +13,20 @@ same_heads() { [ "$(heads mbp)" = "$(heads studio)" ]; }
 status() { api "$(base "$1")/api/fleet" | jq -c '.fleet'; }
 pass="correct horse battery staple"
 
+# The studio's Rex is still one of mbp's Rex hosts, as it was before it ran
+# its own hub (phase 1): mbp follows it until it hears the studio's is its own.
+host_world() { # name [jq options] filter
+  local h=$t/$1
+  shift
+  jq "$@" "$h/rex.json" >"$h/rex.tmp" && mv "$h/rex.tmp" "$h/rex.json"
+}
+host_world studio '.listeners = [{endpoint: "unix:///tmp/rex.sock"}, {endpoint: "https://studio-rex.tail0.ts.net"}]'
+host_world mbp --arg h "$t/studio/home" '.hosts.studio = {home: $h, endpoints: ["https://Studio-Rex.tail0.ts.net/"], pasted: [], keys: [], focused: [], sessions: []}'
+studio_host() { api "$(base mbp)/api/hosts" | jq -e '[.[] | select(.id == "rex:studio")] | length == 1'; }
+stop mbp
+start mbp || fail "mbp didn't start with the studio as a Rex host"
+until_ "mbp doesn't follow the studio's Rex before the fleet" studio_host
+
 step "mbp makes the fleet; its root key is sealed, and opens again elsewhere"
 as mbp "$wh" fleet init --name "Test Macs" --node mbp --prefix D >"$t/init" || fail "wh fleet init: $(cat "$t/init")"
 status mbp | jq -e '.in_fleet and .holds_root and .log >= 3 and (.root_backed_up | not)' >/dev/null || fail "after init: $(status mbp)"
@@ -56,6 +70,16 @@ status mbp | jq -e '[.keys[] | select(.node == "studio")] | length >= 6' >/dev/n
 code=$(try -X POST "$(base studio)/fleet/v1/pair/keys" -d '{}')
 [ "$code" = 403 ] || fail "a spent pairing code answered: $code"
 ok "the code and the words checked; studio is on the fleet log with its keys"
+
+step "the studio's Rex is the studio's: mbp lets go of it, and stays off it after a restart"
+until_ "mbp still follows the studio's Rex" sh -c "! curl -fsS -H 'x-wheelhouse: 1' $(base mbp)/api/hosts | jq -e '.[] | select(.id == \"rex:studio\")'"
+grep -q "stopped following Rex on studio: it's another Mac's in the fleet" "$t/mbp/hub.log" || fail "no reason said for letting go of the studio's Rex"
+db mbp "SELECT node FROM fleet_servers WHERE runtime = 'rex' AND server = 'studio-rex.tail0.ts.net'" | grep -qx studio || fail "fleet_servers: $(db mbp 'SELECT * FROM fleet_servers')"
+stop mbp
+start mbp || fail "mbp didn't start again"
+sleep 3
+studio_host && fail "mbp followed the studio's Rex again after a restart"
+ok "rex:studio let go of, said why, and kept off across a restart"
 
 step "each follows the other, read only: heads and memories match"
 as mbp env REX_BLOCK=block:agent-1 "$wh" remember --repo o/api "Keep the hub's lock short." >/dev/null || fail "a memory on mbp"

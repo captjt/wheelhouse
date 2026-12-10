@@ -921,8 +921,15 @@ async fn follow_once(shared: &Shared) -> Result<()> {
 /// released.
 fn publish(shared: &Shared, terms: &BTreeMap<String, Term>, first: bool) {
     sync_subagents(terms);
-    let m = build(terms);
+    let mut m = build(terms);
     let mut core = shared.lock();
+    // Another fleet Mac's machine runs its own hub: its terminals aren't
+    // this hub's to follow, hook, approve or paste into.
+    let foreign = core.link.foreign("herdr");
+    if !foreign.is_empty() {
+        m.panes.retain(|b, _| machine_of(b).is_none_or(|x| !foreign.contains(x)));
+        m.sessions.retain(|_, s| s.host.as_deref().is_none_or(|h| !foreign.contains(h)));
+    }
     let mut changed = core.mirror.replace(Kind::Herdr, m);
     if first {
         core.mirror.set_link(Kind::Herdr, true, None, true);

@@ -57,6 +57,11 @@ pub struct Link {
     /// Peers whose strands are to be compared with their inventory at the
     /// next pass (a strand followed again).
     pub repair: std::collections::BTreeSet<String>,
+    /// The runtime servers that are other nodes', by runtime (`rex`: host
+    /// names; `herdr`: machine names): this hub keeps off them.
+    foreign: BTreeMap<String, std::collections::BTreeSet<String>>,
+    /// Woken when that changes: the runtimes let go of a server at once.
+    pub foreign_changed: Arc<tokio::sync::Notify>,
     /// What taking peers' entries in has cost, by peer, since the hub started.
     pub took: BTreeMap<String, Took>,
     /// Files peers' entries name that this hub doesn't have yet, by peer.
@@ -144,6 +149,11 @@ impl Link {
         self.blobs.get_mut(node)?.pop_first()
     }
 
+    /// Another node's servers of `runtime`, as last kept.
+    pub fn foreign(&self, runtime: &str) -> std::collections::BTreeSet<String> {
+        self.foreign.get(runtime).cloned().unwrap_or_default()
+    }
+
     /// Start every peer's loop again, from `hello`.
     pub fn restart(&mut self) {
         self.epoch += 1;
@@ -194,7 +204,24 @@ pub fn load(core: &mut Core) -> Result<()> {
         core.link.root = Some(k);
     }
     core.link.roster = Some(r);
+    refresh_foreign(core);
     Ok(())
+}
+
+/// Read again which servers are other nodes' (`fleet_servers`): kept so a
+/// restarted hub keeps off them before it hears from its peers.
+pub fn refresh_foreign(core: &mut Core) {
+    let own = core.store.own().to_string();
+    let mut f: BTreeMap<String, std::collections::BTreeSet<String>> = BTreeMap::new();
+    for s in fs::servers(core.store.conn()).unwrap_or_default() {
+        if s.node != own {
+            f.entry(s.runtime).or_default().insert(s.server);
+        }
+    }
+    if core.link.foreign != f {
+        core.link.foreign = f;
+        core.link.foreign_changed.notify_waiters();
+    }
 }
 
 /// Append an entry to the fleet log, signed by the root key, after the
@@ -705,7 +732,7 @@ pub fn hello(core: &Core) -> Result<Value> {
         "journal": fs::journal_head(conn)?,
         "log": r.seq,
         "time": now_ms(),
-        "servers": fs::servers(conn)?.into_iter().filter(|s| Some(s.node.as_str()) == core.fleet.node()).collect::<Vec<_>>(),
+        "servers": fs::servers(conn)?.into_iter().filter(|s| Some(s.node.as_str()) == core.fleet.node() && matches!(s.runtime.as_str(), "rex" | "mac")).collect::<Vec<_>>(),
     }))
 }
 
