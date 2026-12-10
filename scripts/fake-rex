@@ -18,7 +18,8 @@
 # opening a session or a pane fail, as a server that goes away mid-start.
 # A pane keeps the words it runs in "argv". Records are program
 # status records. Each of "hosts" is another Rex server, reached with -S:
-# what's read and written then is that host's part. A pane's list_dir lists
+# what's read and written then is that host's part, and its "endpoints" are
+# where it's reached; "listeners" are where this server is. A pane's list_dir lists
 # real folders: "~" is its server's "home", a folder on this Mac.
 set -euo pipefail
 world=${WH_WORLD:?set WH_WORLD to a world file}
@@ -69,7 +70,7 @@ block() { # session block filter
 case "${1:-}" in
   hosts)
     # hosts list --json
-    jq -c '{hosts: [(.hosts // {}) | to_entries[] | {host: ({label: .key} + (.value | {this_machine, host_id} | with_entries(select(.value != null))))}], home: {label: "mac", this_machine: true}}' "$world"
+    jq -c '{hosts: [(.hosts // {}) | to_entries[] | {host: ({label: .key} + (.value | {this_machine, host_id, endpoints} | with_entries(select(.value != null))))}], home: {label: "mac", this_machine: true}}' "$world"
     ;;
   events)
     # Something happens only when the world file changes (a pane opened, an
@@ -182,6 +183,10 @@ case "${1:-}" in
           exit 0
         fi
         echo '{}'
+        ;;
+      server.status)
+        # Where this server is reached ("listeners": [{"endpoint"}]).
+        q '{host_id: ($w.host_id // ""), listeners: ($w.listeners // [])}'
         ;;
       session.list)
         if [ "$(q '$w.down // false')" = true ]; then

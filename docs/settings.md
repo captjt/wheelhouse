@@ -364,6 +364,7 @@ its trust boundary (docs/security.md).
 | --- | --- | --- | --- | --- |
 | `fleet.node` | text | none | none | This Mac's name in the fleet, in every entry it signs (hub@studio, claude-code@studio): 2 to 12 lowercase letters and digits, as mbp or studio, never the hostname. On a new Mac, write it with Docket prefix in settings.json before the hub's first start (docs/fleet.md). It's for life: once the hub has run under it, it can't change. Unset, the hub writes @local, as before the fleet (docs/fleet.md). (restart required) |
 | `fleet.prefix` | text | none | none | The capital letter this Mac numbers its dockets under: D on the MacBook Pro (D-12), S on the Studio (S-3); never F, the fleet log's. Unset means D; a new Mac's hub names it, with Node id, before its first start. Saved while the hub runs under another, it opens no docket until it starts again. It's for life: a hub won't start under another letter than its first (docs/fleet.md). (restart required) |
+| `fleet.serve` | list of text | `["memory:*"]` | none | Which of this Mac's dockets its other Macs copy (read only): memory:* (the default) for every repo's memory, memory:owner/name for one repo's, owner/name or owner/* for a repo's memory and review dockets, * for every docket. Empty, only the fleet log goes. Everything (*) or a repo's review dockets go only once you name them: an employer may say where its code and review text live (docs/fleet.md). |
 | `hub.http` | text | `"127.0.0.1:7500"` | `WH_HTTP` | Loopback listen address for the web app and API. (read-only) (restart required) |
 | `hub.slow_lock_ms` | text | `"250"` | `WH_SLOW_LOCK_MS` | Holds of (and waits for) the hub's lock this many milliseconds or longer are logged with where they were taken. Lower it to measure a test hub. (read-only) (restart required) |
 | `hub.tailnet` | text | `"127.0.0.1:7501"` | `WH_TAILNET` | Loopback listener behind tailscale serve (or "off"). (read-only) (restart required) |
@@ -375,6 +376,7 @@ its trust boundary (docs/security.md).
 | `hub.build_config` | file path | `"~/.config/wheelhouse/build.lua"` | `WH_BUILD_CONFIG` | Path to build.lua. (read-only) (restart required) |
 | `hub.review_data` | folder path | none | `WH_REVIEW_DATA` | Override folder for Review worktrees and round drafts. (read-only) (restart required) |
 | `hub.build_data` | folder path | none | `WH_BUILD_DATA` | Override folder for Build worktrees and check logs. (read-only) (restart required) |
+| `hub.fleet_clock_ms` | integer (-86400000..86400000) | `0` | `WH_FLEET_CLOCK_MS` | Milliseconds added to this hub's clock in its fleet requests, for a test's stand-in hubs to show a skewed clock. Leave unset. (read-only) (restart required) |
 | `hub.review_session` | text | `"review"` | `WH_REVIEW_SESSION` | Session/space name where Review opens panes. (read-only) (restart required) |
 | `hub.build_session` | text | `"build"` | `WH_BUILD_SESSION` | Session/space name where Build opens panes. (read-only) (restart required) |
 | `hub.owner` | text | none | `WH_OWNER` | Overrides the Tailscale login allowed over the tailnet. (read-only) (restart required) |

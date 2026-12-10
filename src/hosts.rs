@@ -82,16 +82,18 @@ fn check_path(path: &str) -> Result<&str> {
 /// adds none; one that doesn't answer says so in `note` on its own row.
 pub async fn list(shared: &crate::hub::Shared) -> Value {
     let mut out = vec![json!({ "id": "local", "kind": "local", "name": "This Mac", "title": "This Mac", "state": "connected", "ready": true })];
-    let (herdr_on, rex_links) = {
+    // Another fleet Mac's servers, with its own hub: not this hub's to start
+    // agents on.
+    let (herdr_on, rex_links, their_rex, their_herdr) = {
         let core = shared.lock();
-        (core.mirror.link(crate::runtime::Kind::Herdr).connected, core.mirror.host_links.clone())
+        (core.mirror.link(crate::runtime::Kind::Herdr).connected, core.mirror.host_links.clone(), core.link.foreign("rex"), core.link.foreign("herdr"))
     };
     let rex = crate::runtime::rex::Rex::default();
     let (herdr, rex) = tokio::join!(crate::runtime::herdr::Herdr.machines(), rex.hosts());
     match herdr {
         Ok(ms) => {
             for m in ms {
-                let Some(name) = m["name"].as_str().filter(|n| valid_name(n)) else { continue };
+                let Some(name) = m["name"].as_str().filter(|n| valid_name(n) && !their_herdr.contains(*n)) else { continue };
                 let state = m["state"].as_str().unwrap_or("connected");
                 let ready = herdr_on && state == "connected";
                 let note = (!herdr_on).then(|| "Herdr isn't followed".to_string()).or_else(|| (state != "connected").then(|| state.replace('_', " ")));
@@ -106,6 +108,9 @@ pub async fn list(shared: &crate::hub::Shared) -> Value {
     match rex {
         Ok(hs) => {
             for h in hs {
+                if crate::runtime::rex::entry_hosts(&h).iter().any(|e| their_rex.contains(e)) {
+                    continue;
+                }
                 let Some(label) = crate::runtime::rex::host_label(&h).filter(|n| valid_name(n)) else { continue };
                 // Ready once its follower has it: then its panes are followed too.
                 let link = rex_links.get(label);

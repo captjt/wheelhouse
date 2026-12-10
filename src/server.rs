@@ -137,6 +137,7 @@ pub fn router(shared: Shared) -> Router {
         .route("/api/memory/map", get(memory_map))
         .route("/api/events", get(events))
         .merge(crate::team::api::routes())
+        .merge(crate::fleet::api::routes())
         .fallback(asset)
         .layer(middleware::from_fn(etag))
         .layer(middleware::from_fn(guard))
@@ -237,7 +238,10 @@ async fn guard(req: Request, next: Next) -> Response {
     if !host_ok(h, via_tailnet) {
         return (StatusCode::MISDIRECTED_REQUEST, "unknown host").into_response();
     }
-    if req.method() != Method::GET && req.method() != Method::HEAD && !same_site(h) {
+    // A peer's call is signed by its hub key, checked on every route
+    // (`fleet::api`): it's never a browser's, so carries no site to check.
+    let peer = req.uri().path().starts_with("/fleet/v1/");
+    if req.method() != Method::GET && req.method() != Method::HEAD && !peer && !same_site(h) {
         return (StatusCode::FORBIDDEN, "cross-site request refused").into_response();
     }
     next.run(req).await
@@ -413,6 +417,7 @@ async fn state(State(shared): State<Shared>, axum::extract::Query(q): axum::extr
     let messages: Vec<Value> = core.store.messages_where("to_addr = 'me' AND status = 'open'", []).map_err(internal)?.iter().map(|m| crate::messages::view(&core, m)).collect();
     let mut attention = crate::team::member::attention(&core);
     attention.extend(crate::evidence::attention(&core, &core.store.states().map_err(internal)?));
+    attention.extend(crate::fleet::link::attention(&core));
     let parts = [
         ("review", review),
         ("build", build),
@@ -444,7 +449,10 @@ async fn state(State(shared): State<Shared>, axum::extract::Query(q): axum::extr
 /// Who this hub is in the fleet: `{node, prefix, suffix}` (docs/fleet.md).
 /// `wh` reads the prefix to turn a bare `12` into this hub's `S-12`.
 async fn fleet(State(shared): State<Shared>) -> ApiResult {
-    Ok(Json(shared.lock().fleet.json()))
+    let core = shared.lock();
+    let mut v = core.fleet.json();
+    v["fleet"] = crate::fleet::link::status(&core);
+    Ok(Json(v))
 }
 
 /// Which hub this is: null for the daily one; for a second one (`WH_FLAVOR`,
@@ -576,10 +584,20 @@ async fn note(State(shared): State<Shared>, Path(id): Path<String>, Json(req): J
     if body.is_empty() {
         return Err(fail(StatusCode::BAD_REQUEST, "an empty note"));
     }
-    let mut core = shared.lock();
-    if core.store.state(&id).map_err(internal)?.is_none() {
-        return Err(fail(StatusCode::NOT_FOUND, format!("no docket {id}")));
+    let (home, by) = {
+        let core = shared.lock();
+        if core.store.state(&id).map_err(internal)?.is_none() {
+            return Err(fail(StatusCode::NOT_FOUND, format!("no docket {id}")));
+        }
+        (core.link.peer_home(&core.fleet, &id), crate::fleet::api::by_of(&core, req.block.as_deref()))
+    };
+    // A peer's docket: the note goes to it, now, and its hub writes it, as
+    // told by this one.
+    if let Some(home) = home {
+        let v = crate::fleet::api::send_live(&shared, &home, &id, "note", json!({ "kind": "note", "docket": id, "body": body, "by": by })).await.map_err(|(s, m)| fail(s, m))?;
+        return Ok(Json(json!({ "seq": v["seq"], "id": v["id"], "node": home })));
     }
+    let mut core = shared.lock();
     let who = match req.block.as_deref().and_then(|b| core.mirror.panes.get(b)).filter(|p| p.is_agent()) {
         Some(p) => {
             Who::Agent { app: p.app().unwrap_or("agent").to_string(), block: p.block_id.clone(), session: core.agents.by_block.get(&p.block_id).and_then(|t| t.session.clone()) }
@@ -1051,7 +1069,7 @@ async fn run_command_with(shared: &Shared, id: String, cmd: crate::compose::Comm
                 let st = core.store.state(&id).map_err(internal)?.ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("no docket {id}")))?;
                 let me = core.team.as_ref().map(|t| t.config.handle.clone());
                 let here: Vec<(String, Vec<String>, String)> = st
-                    .own_agents_on(me.as_deref())
+                    .own_agents_on(me.as_deref(), core.store.own())
                     .filter(|a| agents::docket_of(&core, &a.agent.block).as_deref() == Some(id.as_str()))
                     .filter_map(|a| {
                         let p = core.mirror.panes.get(&a.agent.block)?;
@@ -1248,7 +1266,14 @@ async fn call_proposal(State(shared): State<Shared>, Path((id, n)): Path<(String
         if let Some(d) = done {
             return Err(fail(StatusCode::CONFLICT, format!("#{n} was {d} already")));
         }
-        let open: Vec<String> = core.store.states().map_err(internal)?.into_iter().filter(|s| s.is_open() && s.protocol != crate::calls::PROTOCOL).map(|s| s.id.clone()).collect();
+        let open: Vec<String> = core
+            .store
+            .states()
+            .map_err(internal)?
+            .into_iter()
+            .filter(|s| s.is_open() && s.protocol != crate::calls::PROTOCOL && core.writable(&s.id))
+            .map(|s| s.id.clone())
+            .collect();
         let focus = (st.protocol != crate::calls::PROTOCOL).then(|| id.clone());
         let call = p["call"].as_i64().unwrap_or_default();
         let transcript = crate::calls::transcript(&core, &id, call).map_err(internal)?;
@@ -1480,7 +1505,9 @@ fn linear_error(e: anyhow::Error) -> (StatusCode, Json<Value>) {
 async fn from_linear(State(shared): State<Shared>, Json(req): Json<LinearKey>) -> ApiResult {
     let issue = crate::linear::issue(req.key.trim()).await.map_err(linear_error)?;
     let mut core = shared.lock();
-    if let Some(d) = core.store.states().map_err(internal)?.into_iter().find(|s| s.linear.as_ref().is_some_and(|l| l.key == issue.identifier) && s.is_open()) {
+    if let Some(d) =
+        core.store.states().map_err(internal)?.into_iter().find(|s| s.linear.as_ref().is_some_and(|l| l.key == issue.identifier) && s.is_open() && core.writable(&s.id))
+    {
         return Ok(Json(json!({ "docket": d.id, "existing": true })));
     }
     let id = core.open(&Who::Owner, &issue.title, json!({ "protocol": "none", "title_source": "linear", "linear": issue.identifier })).map_err(internal)?;
@@ -1554,6 +1581,30 @@ fn bad(e: anyhow::Error) -> (StatusCode, Json<Value>) {
 }
 
 async fn messages_send(State(shared): State<Shared>, Json(req): Json<SendMsg>) -> ApiResult {
+    // To a peer's pane (`studio/<pane>`), or the agents on a peer's docket
+    // (`@S-3`): to that peer, now.
+    let (peer, by) = {
+        let core = shared.lock();
+        let by = crate::fleet::api::by_of(&core, req.block.as_deref());
+        let peer = match req.to.split_once('/') {
+            // A local session of that name keeps its own panes' addresses.
+            Some((node, rest))
+                if core.link.roster.as_ref().is_some_and(|r| r.nodes.contains_key(node))
+                    && Some(node) != core.fleet.node()
+                    && crate::messages::resolve(&core, &req.to, None).is_err() =>
+            {
+                Some((node.to_string(), rest.to_string(), String::new()))
+            }
+            _ => req.to.strip_prefix('@').and_then(|d| core.link.peer_home(&core.fleet, d).map(|h| (h, req.to.clone(), d.to_string()))),
+        };
+        (peer, by)
+    };
+    if let Some((home, to, docket)) = peer {
+        let v = crate::fleet::api::send_live(&shared, &home, &docket, "message", json!({ "kind": "message", "to": to, "subject": req.subject, "body": req.body, "by": by }))
+            .await
+            .map_err(|(s, m)| fail(s, m))?;
+        return Ok(Json(json!({ "sent": true, "node": home, "n": v["n"] })));
+    }
     let mut core = shared.lock();
     let from = crate::messages::caller(&core, req.block.as_deref());
     let m = crate::messages::send(&mut core, &from, &req.to, req.subject, &req.body, req.options).map_err(bad)?;

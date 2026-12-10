@@ -1529,7 +1529,7 @@ pub fn schema(shared: &Shared) -> Value {
             if let Some(var) = locked_by {
                 e["locked_by"] = json!(var);
             }
-            if let Some(why) = fleet_written.as_deref().filter(|_| s.key.starts_with("fleet.")) {
+            if let Some(why) = fleet_written.as_deref().filter(|_| matches!(s.key, "fleet.node" | "fleet.prefix")) {
                 e["access"] = json!(registry::Access::ReadOnly.as_str());
                 e["readonly_reason"] = json!(why);
             }

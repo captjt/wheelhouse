@@ -1,0 +1,296 @@
+//! `wh fleet`: make a fleet, pair a Mac, back up the root key, and see how
+//! following goes (docs/fleet.md, "Pairing").
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use clap::Subcommand;
+use serde_json::{Value, json};
+use std::io::{BufRead, IsTerminal, Write};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use super::backup;
+use super::link::{backed_up_path, root_path, write_secret};
+use crate::client;
+use crate::record::{Key, hex};
+
+#[derive(Subcommand)]
+pub enum FleetCmd {
+    /// Make a fleet of this Mac: it holds the root key, writes the fleet
+    /// log, and adds the others. Once, on the MacBook Pro.
+    Init {
+        /// The fleet's name, as you'd say it.
+        #[arg(long, default_value = "My Macs")]
+        name: String,
+        /// This Mac's node id: as fleet.node says (checked, not set).
+        #[arg(long)]
+        node: Option<String>,
+        /// This Mac's docket prefix: as fleet.prefix says (checked, not set).
+        #[arg(long)]
+        prefix: Option<String>,
+    },
+    /// Ready this Mac to join: prints six words and a pairing code to take
+    /// to the Mac that holds the root (wh fleet add there).
+    Join {
+        /// Where the other Mac reaches this one's hub: https://studio.<tailnet>.ts.net
+        #[arg(long)]
+        url: String,
+    },
+    /// Add a Mac that ran wh fleet join, from the Mac that holds the root.
+    Add {
+        node: String,
+        #[arg(long)]
+        prefix: String,
+        /// The pairing code it printed. Asked for when left out.
+        #[arg(long)]
+        code: Option<String>,
+        /// The six words it showed. Asked for when left out: read them off
+        /// the other Mac's screen, not from anything it sent.
+        #[arg(long)]
+        fingerprint: Option<String>,
+        /// Where the other Mac reaches this one's hub: https://mbp.<tailnet>.ts.net
+        #[arg(long)]
+        url: String,
+    },
+    /// Seal the root key under a passphrase into FILE, to keep off both
+    /// Macs. Before adding any Mac.
+    BackupRoot { file: PathBuf },
+    /// Open a sealed root key: with --check, only say whether it opens and
+    /// which key it is (the drill); without, make it this Mac's root key.
+    RestoreRoot {
+        file: PathBuf,
+        #[arg(long)]
+        check: bool,
+    },
+    /// Stop following every peer. With --drop, take their dockets out of
+    /// this Mac's store: it keeps only what it wrote.
+    Leave {
+        #[arg(long)]
+        drop: bool,
+    },
+    /// Follow a strand this Mac stopped following (a fork, a refusal) again,
+    /// from what it holds.
+    Follow { docket: String, node: String },
+    /// Ask every peer for what's new now.
+    Sync,
+}
+
+fn call(path: &str, body: Value) -> Result<Value> {
+    client::json_within("POST", path, Some(&body), Duration::from_secs(90))
+}
+
+/// A line typed at the terminal, or the next line of stdin when it isn't one.
+fn ask(prompt: &str) -> Result<String> {
+    if std::io::stdin().is_terminal() {
+        eprint!("{prompt}");
+        std::io::stderr().flush()?;
+    }
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line)?;
+    Ok(line.trim().to_string())
+}
+
+fn passphrase(prompt: &str) -> Result<String> {
+    if std::io::stdin().is_terminal() { Ok(rpassword::prompt_password(prompt)?) } else { ask("") }
+}
+
+pub fn run(cmd: Option<FleetCmd>) -> Result<()> {
+    match cmd {
+        None => print_status(&client::json("GET", "/api/fleet", None)?["fleet"]),
+        Some(FleetCmd::Init { name, node, prefix }) => {
+            let me = client::json("GET", "/api/fleet", None)?;
+            for (flag, want, have) in [("--node", node, &me["node"]), ("--prefix", prefix, &me["prefix"])] {
+                if let Some(w) = want {
+                    ensure!(have == w.as_str(), "{flag} {w}, but this hub runs as {have}: set fleet.node and fleet.prefix in settings.json and restart it first");
+                }
+            }
+            let v = call("/api/fleet/init", json!({ "name": name }))?;
+            println!(
+                "Made the fleet {:?}, with this Mac as {} ({}-). Its root key is at {}.",
+                v["name"].as_str().unwrap_or(""),
+                v["node"].as_str().unwrap_or("?"),
+                v["prefix"].as_str().unwrap_or("?"),
+                crate::paths::tilde(&root_path().to_string_lossy())
+            );
+            println!("\nNext, before adding any Mac: wh fleet backup-root FILE, keep FILE off both Macs, and restore it once on the other Mac with --check.");
+        }
+        Some(FleetCmd::Join { url }) => {
+            let v = call("/api/fleet/join", json!({ "url": url }))?;
+            println!("This Mac is {} ({}-). On the Mac that holds the root, run:\n", v["node"].as_str().unwrap_or("?"), v["prefix"].as_str().unwrap_or("?"));
+            println!(
+                "  wh fleet add {} --prefix {} --url <that Mac's address> --code {}\n",
+                v["node"].as_str().unwrap_or("?"),
+                v["prefix"].as_str().unwrap_or("?"),
+                v["code"].as_str().unwrap_or("?")
+            );
+            println!("It asks for these six words. Read them from this screen, nowhere else:\n\n    {}\n", v["fingerprint"].as_str().unwrap_or("?"));
+            println!("The code is a secret, good for {} minutes or until it's used, and only while this hub runs.", v["minutes"]);
+        }
+        Some(FleetCmd::Add { node, prefix, code, fingerprint, url }) => {
+            let code = match code {
+                Some(c) => c,
+                None => ask("The pairing code the other Mac printed: ")?,
+            };
+            call("/api/fleet/add/fetch", json!({ "node": node, "prefix": prefix, "code": code }))?;
+            let words = match fingerprint {
+                Some(w) => w,
+                None => {
+                    eprintln!("Fetched {node}'s keys. Type the six words {node} shows (they aren't shown here, so you compare them yourself):");
+                    ask("> ")?
+                }
+            };
+            let v2 = call("/api/fleet/add", json!({ "code": code, "fingerprint": words, "url": url }));
+            match v2 {
+                Ok(_) => println!("Added {node} ({prefix}-): it has the fleet log, and each Mac follows the other."),
+                Err(e) => bail!("{e:#}\n(this Mac read: {})", if words.is_empty() { "nothing typed".into() } else { format!("{} words typed", words.split_whitespace().count()) }),
+            }
+        }
+        Some(FleetCmd::BackupRoot { file }) => backup_root(&file)?,
+        Some(FleetCmd::RestoreRoot { file, check }) => restore_root(&file, check)?,
+        Some(FleetCmd::Leave { drop }) => {
+            let v = call("/api/fleet/leave", json!({ "drop": drop }))?;
+            if drop {
+                println!(
+                    "Left: following no one, and took out {} entries of {} dockets this Mac held for its peers. Its panes are no longer kept off: stop the other Mac's hub before this one follows them again as a Rex host. wh verify checks what's left.",
+                    v["entries_dropped"], v["dockets_dropped"]
+                );
+            } else {
+                println!("Left: following no one. The peers' dockets this Mac holds stay, read only, and their panes stay theirs; wh fleet leave --drop takes both out.");
+            }
+        }
+        Some(FleetCmd::Follow { docket, node }) => {
+            call("/api/fleet/follow", json!({ "docket": docket, "node": node }))?;
+            println!("Following {node}'s strand of {docket} again, from what this Mac holds.");
+        }
+        Some(FleetCmd::Sync) => {
+            call("/api/fleet/sync", json!({}))?;
+            println!("Asked each peer for what's new.");
+        }
+    }
+    Ok(())
+}
+
+fn print_status(v: &Value) {
+    if v["in_fleet"] != true {
+        println!("Not in a fleet. This Mac is {} ({}-).", v["node"].as_str().unwrap_or("unnamed"), v["prefix"].as_str().unwrap_or("D"));
+        if let Some(f) = v["joining"]["fingerprint"].as_str() {
+            println!("Waiting to be added, showing: {f}");
+        }
+        return;
+    }
+    println!(
+        "Fleet {:?} ({}), this Mac {} ({}-){}",
+        v["name"].as_str().unwrap_or(""),
+        v["id"].as_str().unwrap_or(""),
+        v["node"].as_str().unwrap_or("?"),
+        v["prefix"].as_str().unwrap_or("?"),
+        if v["holds_root"] == true { ", holding the root key" } else { "" }
+    );
+    if v["holds_root"] == true && v["root_backed_up"] != true {
+        println!("  The root key isn't backed up: wh fleet backup-root FILE");
+    }
+    println!("  Root key {}; fleet log {} entries", crate::team::roster::short(v["root"].as_str().unwrap_or("")), v["log"]);
+    for n in v["nodes"].as_array().into_iter().flatten() {
+        let keys = v["keys"].as_array().into_iter().flatten().filter(|k| k["node"] == n["node"] && k["revoked_at"].is_null()).count();
+        println!(
+            "  node {:<10} {}-  {keys} keys{}",
+            n["node"].as_str().unwrap_or(""),
+            n["prefix"].as_str().unwrap_or(""),
+            if n["revoked_at"].is_null() { "" } else { "  (removed)" }
+        );
+    }
+    let serve = v["serve"].as_array().map(|a| a.iter().filter_map(|p| p.as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default();
+    println!("  Serving: {}", if serve.is_empty() { "the fleet log only (fleet.serve)".to_string() } else { serve });
+    for p in v["peers"].as_array().into_iter().flatten() {
+        let state = if p["online"] == true { "following".to_string() } else { p["error"].as_str().unwrap_or("not reached yet").to_string() };
+        println!("  peer {:<10} {}  at journal {}  {state}", p["node"].as_str().unwrap_or(""), p["url"].as_str().unwrap_or(""), p["cursor"]);
+        if let Some(b) = p["banner"].as_str() {
+            println!("    {b}");
+        }
+        if let Some(ms) = p["skew_ms"].as_i64().filter(|ms| ms.abs() > 1000) {
+            println!("    its clock is {}", super::wire::skew_words(ms));
+        }
+    }
+    for h in v["halted"].as_array().into_iter().flatten() {
+        println!(
+            "  stopped: {}'s strand of {} at #{}: {}  (wh fleet follow {} {})",
+            h["node"].as_str().unwrap_or(""),
+            h["docket"].as_str().unwrap_or(""),
+            h["seq"],
+            h["why"].as_str().unwrap_or(""),
+            h["docket"].as_str().unwrap_or(""),
+            h["node"].as_str().unwrap_or("")
+        );
+    }
+    let w = &v["writes"];
+    if w["total"].as_i64().unwrap_or(0) > 0 {
+        let by = |k: &str| w[k].as_object().map(|o| o.iter().map(|(k, n)| format!("{k} {n}")).collect::<Vec<_>>().join(", ")).unwrap_or_default();
+        println!("  Writes to a peer's dockets: {} ({}; {})", w["total"], by("by_outcome"), by("by_kind"));
+    } else {
+        println!("  Writes to a peer's dockets: none");
+    }
+}
+
+fn read_seed(path: &Path) -> Result<[u8; 32]> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    hex::decode(text.trim()).and_then(|s| s.try_into().ok()).ok_or_else(|| anyhow!("{} isn't a key's seed", path.display()))
+}
+
+fn backup_root(file: &Path) -> Result<()> {
+    let seed = read_seed(&root_path()).context("this Mac doesn't hold the fleet's root key")?;
+    ensure!(!file.exists(), "{} is there already: pick a new file", file.display());
+    let pass = passphrase(&format!("A passphrase for the root key (at least {} characters): ", backup::MIN_PASSPHRASE))?;
+    let again = passphrase("Again: ")?;
+    ensure!(pass == again, "the two passphrases differ: nothing was written");
+    let sealed = backup::seal(&seed, &pass)?;
+    // Opened again before it's called a backup.
+    ensure!(backup::open(&sealed, &pass)? == seed, "the sealed copy didn't open to the same key: nothing was written");
+    write_secret(file, &serde_json::to_string_pretty(&sealed)?)?;
+    write_secret(&backed_up_path(), &format!("{}\n{}\n", sealed.keyid, crate::time::now_ms()))?;
+    println!("Sealed the root key {} into {}.", crate::team::roster::short(&sealed.keyid), file.display());
+    println!("Keep it off both Macs (a USB key in a drawer, a password manager), with the passphrase kept apart from it.");
+    println!("Then restore it once on the other Mac as a drill: wh fleet restore-root FILE --check");
+    Ok(())
+}
+
+fn restore_root(file: &Path, check: bool) -> Result<()> {
+    let text = std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
+    let sealed: backup::Sealed = serde_json::from_str(&text).with_context(|| format!("{} isn't a root key backup", file.display()))?;
+    let pass = passphrase("The backup's passphrase: ")?;
+    let seed = backup::open(&sealed, &pass)?;
+    let keyid = Key::from_seed("root", &seed)?.keyid();
+    // The fleet this hub is in, if it's running and in one.
+    let fleet = client::json("GET", "/api/fleet", None).ok().map(|v| v["fleet"].clone()).filter(|f| f["in_fleet"] == true);
+    let fleet_root = fleet.as_ref().and_then(|f| f["root"].as_str().map(str::to_string));
+    if check {
+        println!("It opens: the root key {keyid}.");
+        match fleet_root {
+            Some(r) if r == keyid => println!("It's this fleet's root key."),
+            Some(r) => bail!("it isn't this fleet's root key, {}", crate::team::roster::short(&r)),
+            None => println!("Compare it with Root key in wh fleet status on the Mac that holds it."),
+        }
+        return Ok(());
+    }
+    // Restored only where it can be used: the Mac that orders the fleet
+    // log, its hub running. The log's orderer doesn't move (yet), so the
+    // key does nothing on another Mac.
+    let f = fleet.as_ref().ok_or_else(|| {
+        anyhow!("this Mac's hub isn't running, or isn't in a fleet: the root key is restored only on the Mac that orders the fleet log, with its hub running. Nothing was restored")
+    })?;
+    let (me, orderer) = (f["node"].as_str().unwrap_or_default(), f["orderer"].as_str().unwrap_or_default());
+    ensure!(
+        me == orderer,
+        "{orderer} orders this fleet's log, and only its hub writes it: on {me} the root key could add or remove no Mac. Restore it on {orderer}; if {orderer} is lost, see \"Losing the Mac that holds the root\" in docs/fleet.md. Nothing was restored"
+    );
+    if let Some(r) = &fleet_root {
+        ensure!(*r == keyid, "it isn't this fleet's root key, {}: nothing was restored", crate::team::roster::short(r));
+    }
+    let p = root_path();
+    if p.exists() {
+        ensure!(read_seed(&p)? == seed, "{} holds another key: move it aside first", p.display());
+        println!("This Mac holds that root key already.");
+        return Ok(());
+    }
+    write_secret(&p, &backup::seed_text(&seed))?;
+    println!("Restored the root key {keyid} to {}. Restart the hub (wh down && wh up) for it to write the fleet log.", crate::paths::tilde(&p.to_string_lossy()));
+    Ok(())
+}

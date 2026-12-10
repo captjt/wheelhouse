@@ -43,15 +43,32 @@ fn copy_of(dir: &std::path::Path) -> Option<PathBuf> {
     Some(to)
 }
 
+/// An empty store at `path`, on the same node as `src` (its `fleet_node`),
+/// so a replay folds each docket's agents on the node the source has.
+fn fresh_like(src: &std::path::Path, path: &std::path::Path) -> Store {
+    let node: Option<String> = rusqlite::Connection::open_with_flags(src, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .unwrap()
+        .query_row("SELECT v FROM meta WHERE k = 'fleet_node'", [], |r| r.get(0))
+        .ok();
+    if let Some(n) = node {
+        let c = rusqlite::Connection::open(path).unwrap();
+        c.execute_batch("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)").unwrap();
+        c.execute("INSERT OR REPLACE INTO meta (k, v) VALUES ('fleet_node', ?1)", [n]).unwrap();
+    }
+    Store::open(path).unwrap()
+}
+
 /// Every entry of the store at `path`, docket by docket, in order, with
 /// what the store keeps beside it.
 pub(crate) fn all_entries(path: &std::path::Path) -> Vec<(Stored, String, String, String)> {
     let c = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     let mut st = c.prepare("SELECT docket, seq, id, chain, envelope, kind, at, keyid FROM entries ORDER BY docket, seq").unwrap();
-    st.query_map([], |r| Ok((Stored { docket: r.get(0)?, seq: r.get(1)?, id: r.get(2)?, chain: r.get(3)?, envelope: r.get(4)? }, r.get(5)?, r.get(6)?, r.get(7)?)))
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap()
+    st.query_map([], |r| {
+        Ok((Stored { docket: r.get(0)?, node: "mbp".into(), seq: r.get(1)?, id: r.get(2)?, chain: r.get(3)?, envelope: r.get(4)? }, r.get(5)?, r.get(6)?, r.get(7)?))
+    })
+    .unwrap()
+    .collect::<rusqlite::Result<_>>()
+    .unwrap()
 }
 
 fn states_of(path: &std::path::Path) -> std::collections::BTreeMap<String, String> {
@@ -72,7 +89,7 @@ fn median(mut v: Vec<Duration>) -> (f64, f64, f64) {
 fn fold_one(s: &Stored, was: Option<DocketState>) -> Option<DocketState> {
     let e = s.entry().expect("an entry that reads");
     let mut st = was.unwrap_or_else(|| DocketState::new(&s.docket));
-    st.apply(s.seq, &s.chain, &e);
+    st.apply(&s.node, s.seq, &s.chain, &e);
     Some(st)
 }
 
@@ -84,7 +101,7 @@ fn bench_replay_one_at_a_time() {
     let dir = scratch("replay-one");
     let Some(src) = copy_of(&dir.0) else { return };
     let all = all_entries(&src);
-    let mut store = Store::open(&dir.0.join("new.db")).unwrap();
+    let mut store = fresh_like(&src, &dir.0.join("new.db"));
     let t = Instant::now();
     for (s, kind, at, keyid) in &all {
         store.insert_ordered(s, kind, at, keyid, fold_one).unwrap();
@@ -110,7 +127,7 @@ fn bench_replay_in_batches() {
         st.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
     };
     let stored: Vec<Stored> = all.iter().map(|(s, ..)| s.clone()).collect();
-    let mut store = Store::open(&dir.0.join("new.db")).unwrap();
+    let mut store = fresh_like(&src, &dir.0.join("new.db"));
     let t = Instant::now();
     let (mut batches, mut opening) = (Vec::new(), Duration::ZERO);
     let folding = std::cell::Cell::new(Duration::ZERO);
@@ -134,6 +151,7 @@ fn bench_replay_in_batches() {
         let b = Instant::now();
         let got = store
             .insert_ordered_batch(
+                None,
                 page,
                 |_| {
                     let (e, keyid) = opened.next().unwrap()?;
@@ -141,7 +159,7 @@ fn bench_replay_in_batches() {
                 },
                 |s, e, st| {
                     let _t = Lap(&folding, Instant::now());
-                    st.get_or_insert_with(|| DocketState::new(&s.docket)).apply(s.seq, &s.chain, e);
+                    st.get_or_insert_with(|| DocketState::new(&s.docket)).apply(&s.node, s.seq, &s.chain, e);
                     true
                 },
             )
@@ -200,9 +218,26 @@ fn bench_live_append() {
 
 /// The states a replay folded are the ones the source has, byte for byte.
 fn assert_states_match(src: &std::path::Path, new: &std::path::Path) {
+    // The source's states as this build folds them: a source from an older
+    // fold is folded again when a hub opens it (it's a copy).
+    drop(crate::hub::Core::new(Store::open(src).unwrap(), crate::record::Keyring::in_memory(), "you").unwrap());
     let (a, b) = (states_of(src), states_of(new));
     let differ: Vec<&String> = a.keys().filter(|k| a.get(*k) != b.get(*k)).collect();
     println!("  states: {} in the source, {} folded, {} differ", a.len(), b.len(), differ.len());
+    if let Some(k) = differ.first() {
+        let (x, y): (serde_json::Value, serde_json::Value) = (serde_json::from_str(&a[*k]).unwrap(), serde_json::from_str(b.get(*k).map_or("null", |v| v)).unwrap());
+        for (f, v) in x.as_object().into_iter().flatten() {
+            if y.get(f) != Some(v) {
+                let (v, w) = (v.to_string(), y.get(f).map_or("absent".into(), |w| w.to_string()));
+                let at = v.bytes().zip(w.bytes()).take_while(|(a, b)| a == b).count().saturating_sub(40);
+                eprintln!(
+                    "  {k}.{f}: source …{} / folded …{}",
+                    v.get(at..).unwrap_or("").chars().take(120).collect::<String>(),
+                    w.get(at..).unwrap_or("").chars().take(120).collect::<String>()
+                );
+            }
+        }
+    }
     assert!(differ.is_empty(), "these fold differently: {:?}", &differ[..differ.len().min(10)]);
 }
 
@@ -256,4 +291,217 @@ impl Drop for Lap<'_> {
     fn drop(&mut self) {
         self.0.set(self.0.get() + self.1.elapsed());
     }
+}
+
+/// A store shaped as the one measured, every entry signed again by a
+/// stand-in key of the same name: the same dockets, kinds, sizes, files and
+/// order, with chains, ids and `replaces` made again to match. For a cold
+/// seed between two stand-in hubs, which can't take in entries signed by
+/// keys they don't have. Writes `WHEELHOUSE_BENCH_OUT/wheelhouse.db` and its
+/// `keys/`. Never point it at the live hub's folder.
+#[test]
+#[ignore]
+fn bench_resigned_copy() {
+    use crate::record::{Envelope, Key, chain, hex};
+    let Ok(out) = std::env::var("WHEELHOUSE_BENCH_OUT") else {
+        eprintln!("WHEELHOUSE_BENCH_OUT isn't set: nothing made");
+        return;
+    };
+    let out = PathBuf::from(out);
+    std::fs::create_dir_all(out.join("keys")).unwrap();
+    let Some(src) = copy_of(&out) else { return };
+    let t = Instant::now();
+    let mut store = Store::open(&src).unwrap();
+    let names: std::collections::BTreeMap<String, String> = store.keys().unwrap().into_iter().collect();
+    let mut keys: std::collections::BTreeMap<String, Key> = Default::default();
+    for n in names.values() {
+        let seed = crate::record::keys::random32();
+        std::fs::write(out.join("keys").join(format!("{n}.seed")), format!("{}\n", hex::encode(&seed))).unwrap();
+        keys.insert(n.clone(), Key::from_seed(n, &seed).unwrap());
+    }
+    let rows: Vec<(String, String, i64, String, String)> = {
+        let c = store.conn();
+        let mut st = c.prepare("SELECT docket, node, seq, keyid, envelope FROM entries ORDER BY docket, node, seq").unwrap();
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+    };
+    // Ids first (a memory may replace one on another docket), then chains.
+    let mut new_ids: std::collections::HashMap<String, String> = Default::default();
+    let mut signed = Vec::with_capacity(rows.len());
+    for (docket, node, seq, keyid, env) in &rows {
+        let parsed: Envelope = serde_json::from_str(env).unwrap();
+        let e: crate::record::Entry = serde_json::from_slice(&parsed.payload_bytes().unwrap()).unwrap();
+        let name = names.get(keyid).unwrap_or_else(|| panic!("{docket} #{seq}: no key name"));
+        let key = &keys[name];
+        let old = chain::id_string(&chain::entry_id(env.as_bytes()));
+        signed.push((docket.clone(), node.clone(), *seq, old, key, e));
+    }
+    // Replaces point at ids made after: sign in an order where each comes
+    // after what it replaces (ids are of signed bytes, so two passes).
+    let mut done = 0;
+    let mut out_rows: Vec<(String, String, i64, String, String, String)> = vec![Default::default(); signed.len()];
+    let mut left: Vec<usize> = (0..signed.len()).collect();
+    while !left.is_empty() {
+        let before = left.len();
+        left.retain(|&i| {
+            let (docket, node, seq, old, key, e) = &signed[i];
+            let mut e = e.clone();
+            if let Some(r) = &e.replaces {
+                match new_ids.get(r) {
+                    Some(n) => e.replaces = Some(n.clone()),
+                    None if signed.iter().any(|s| &s.3 == r) => return true,
+                    None => {}
+                }
+            }
+            let env = Envelope::sign(&e.to_bytes(), key).to_string_compact();
+            let id = chain::id_string(&chain::entry_id(env.as_bytes()));
+            new_ids.insert(old.clone(), id.clone());
+            out_rows[i] = (docket.clone(), node.clone(), *seq, id, key.keyid(), env);
+            done += 1;
+            false
+        });
+        assert!(left.len() < before, "replaces form a loop");
+    }
+    let tx = store.conn_mut().transaction().unwrap();
+    tx.execute("DELETE FROM keys", []).unwrap();
+    for (n, k) in &keys {
+        tx.execute("INSERT INTO keys (keyid, name, added_at) VALUES (?1, ?2, '2026-01-01T00:00:00Z')", rusqlite::params![k.keyid(), n]).unwrap();
+    }
+    let mut prev: Option<(String, String, [u8; 32])> = None;
+    for (docket, node, seq, id, keyid, env) in &out_rows {
+        let p = match &prev {
+            Some((d, n, c)) if d == docket && n == node => *c,
+            _ => chain::GENESIS,
+        };
+        let next = chain::next(&p, &chain::parse_id(id).unwrap());
+        tx.execute(
+            "UPDATE entries SET id = ?4, chain = ?5, keyid = ?6, envelope = ?7 WHERE docket = ?1 AND node = ?2 AND seq = ?3",
+            rusqlite::params![docket, node, seq, id, hex::encode(&next), keyid, env],
+        )
+        .unwrap();
+        prev = Some((docket.clone(), node.clone(), next));
+    }
+    // Folded again, and memory projected again, when a hub opens it.
+    tx.execute("UPDATE dockets SET state = json_set(state, '$.fold', 0)", []).unwrap();
+    tx.execute("INSERT INTO meta (k, v) VALUES ('memory.version', 'stale') ON CONFLICT (k) DO UPDATE SET v = 'stale'", []).unwrap();
+    tx.commit().unwrap();
+    eprintln!("signed {done} entries again under {} stand-in keys in {:.1} s: {}", keys.len(), t.elapsed().as_secs_f64(), src.display());
+}
+
+/// The one-time catch-up of `fleet_files` on a store from before it: what
+/// the hub does once as it starts, before it serves anything.
+#[test]
+#[ignore]
+fn bench_files_catch_up() {
+    let dir = scratch("files");
+    let Some(src) = copy_of(&dir.0) else { return };
+    let mut store = Store::open(&src).unwrap();
+    store.conn_for_tests().execute_batch("DELETE FROM fleet_files; DELETE FROM meta WHERE k = 'fleet_files_at'").unwrap();
+    let t = Instant::now();
+    let read = crate::fleet::store::files_catch_up(store.conn_mut()).unwrap();
+    let took = t.elapsed();
+    let rows: i64 = store.conn().query_row("SELECT COUNT(*) FROM fleet_files", [], |r| r.get(0)).unwrap();
+    println!("fleet_files from nothing: {read} entries read, {rows} files noted, in {:.0} ms", ms(took));
+    let t = Instant::now();
+    assert_eq!(crate::fleet::store::files_catch_up(store.conn_mut()).unwrap(), 0);
+    println!("  again, caught up: {:.2} ms", ms(t.elapsed()));
+}
+
+/// Admission on the real record: every entry of a copy of a store, its
+/// envelope as it was signed, checked as a peer takes it in from this Mac
+/// under `fleet.serve` `*` (`follow::take`: size, position, id, chain,
+/// signature, then `Roster::admits_new`). The fleet log names the store's
+/// own keys, by the names its `keys` table gives them, as `wh fleet init`
+/// would: a key id is its public key, so no seed is read. Only the `key`
+/// entries' proofs aren't made (they need the seeds): the roster is built
+/// as those entries fold. Says what it refused and why, and which entries
+/// pass only through `@local` (`local_is`). The copy is opened read-only.
+///
+/// `WHEELHOUSE_ADMIT_DB=<copy> cargo test --release admission_on_a_real_copy -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn admission_on_a_real_copy() {
+    use crate::fleet::roster::{KeyInfo, Node, Roster};
+    use crate::record::{chain, hex};
+    use std::collections::BTreeMap;
+    let Ok(src) = std::env::var("WHEELHOUSE_ADMIT_DB") else {
+        eprintln!("WHEELHOUSE_ADMIT_DB isn't set: nothing checked");
+        return;
+    };
+    let c = rusqlite::Connection::open_with_flags(&src, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let names: BTreeMap<String, String> = {
+        let mut st = c.prepare("SELECT keyid, name FROM keys").unwrap();
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+    };
+    let mut r =
+        Roster { id: "0".repeat(32), name: "My Macs".into(), root: format!("ed25519:{}", "0".repeat(64)), local_is: "mbp".into(), orderer: "mbp".into(), ..Default::default() };
+    for (i, (node, prefix)) in [("mbp", "D"), ("studio", "S")].into_iter().enumerate() {
+        r.nodes.insert(node.into(), Node { node: node.into(), prefix: prefix.into(), login: None, added_by: "root".into(), since: i as i64 + 2, revoked_at: None });
+    }
+    for (keyid, name) in &names {
+        let use_ = crate::fleet::link::use_of(name).unwrap_or_else(|| panic!("a key named {name:?}: wh fleet init wouldn't name it"));
+        assert!(crate::record::keys::public_from_keyid(keyid).is_some(), "{name}'s key id isn't an Ed25519 public key");
+        r.keys.insert(keyid.clone(), KeyInfo { node: "mbp".into(), use_: use_.into(), name: name.clone(), since: 4, revoked_at: None });
+    }
+    let served = crate::fleet::link::Served::everything("D");
+    let rows: Vec<(String, i64, String, String, String, String)> = {
+        let mut st = c.prepare("SELECT docket, seq, id, chain, keyid, envelope FROM entries ORDER BY docket, seq").unwrap();
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+    };
+    let (mut taken, mut unserved) = (0usize, BTreeMap::<String, usize>::new());
+    let mut refused: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut pairs: BTreeMap<(String, String, String, &'static str), usize> = BTreeMap::new();
+    let mut prev: Option<(String, i64, [u8; 32])> = None;
+    for (docket, seq, id, ch, keyid, env) in &rows {
+        if !served.has(docket) {
+            *unserved.entry(docket.split_once('-').map_or("?", |(p, _)| p).to_string()).or_default() += 1;
+            continue;
+        }
+        let at = format!("{docket} #{seq}");
+        let before = match &prev {
+            Some((d, s, c)) if d == docket => {
+                assert_eq!(*s + 1, *seq, "{at}: a gap in the store itself");
+                *c
+            }
+            _ => chain::GENESIS,
+        };
+        prev = Some((docket.clone(), *seq, chain::parse_chain(ch).unwrap_or_default()));
+        let checked = (|| -> anyhow::Result<(crate::record::Entry, String)> {
+            anyhow::ensure!(env.len() <= crate::team::roster::MAX_ENVELOPE, "an entry of {} bytes", env.len());
+            anyhow::ensure!(*seq >= 1 && ch.len() == 64 && hex::decode(ch).is_some(), "out of shape");
+            let mine = chain::entry_id(env.as_bytes());
+            anyhow::ensure!(chain::id_string(&mine) == *id, "its id isn't its envelope's");
+            anyhow::ensure!(hex::encode(&chain::next(&before, &mine)) == *ch, "the chain breaks here");
+            let (e, signer) = crate::team::roster::open_envelope(env)?;
+            anyhow::ensure!(signer == *keyid, "signed by another key than the store says");
+            r.admits_new(docket, "mbp", &e, &signer)?;
+            Ok((e, signer))
+        })();
+        match checked {
+            Ok((e, signer)) => {
+                taken += 1;
+                let via = match e.actor.id.rsplit_once('@').map(|(_, s)| s) {
+                    Some("local") => "@local",
+                    Some(_) => "@mbp",
+                    None => "-",
+                };
+                *pairs.entry((e.kind.clone(), e.actor.typ.clone(), names[&signer].clone(), via)).or_default() += 1;
+            }
+            Err(err) => refused.entry(format!("{err:#}").replace(&at, "#n")).or_default().push(at),
+        }
+    }
+    println!(
+        "admission over {} entries: {taken} taken, {} refused; not served under * (not this Mac's dockets): {unserved:?}",
+        rows.len(),
+        refused.values().map(Vec::len).sum::<usize>()
+    );
+    println!("keys: {:?}", names.values().collect::<Vec<_>>());
+    for ((kind, typ, key, via), n) in &pairs {
+        println!("  {n:>6}  {kind:<10} {typ:<7} {key:<26} {via}");
+    }
+    let local: usize = pairs.iter().filter(|(k, _)| k.3 == "@local").map(|(_, n)| n).sum();
+    println!("only through local_is (@local): {local}");
+    for (why, at) in &refused {
+        println!("REFUSED {} ({}): {why}", at.len(), at.iter().take(5).cloned().collect::<Vec<_>>().join(", "));
+    }
+    assert!(refused.is_empty(), "refusals above");
 }

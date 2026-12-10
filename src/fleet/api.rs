@@ -1,0 +1,436 @@
+//! The fleet's routes: `/fleet/v1`, which peers call, signed by their hub
+//! keys (Spec: Replication, "Routes"); and `/api/fleet`, the owner's, for
+//! `wh fleet` and the apps.
+//!
+//! A peer reads only what this hub serves: its own strand, of the dockets
+//! `fleet.serve` names, and the fleet log. It writes nothing: a note for one
+//! of this hub's dockets is written here, by this hub, as a live call
+//! (`messages`), and counted on the sender.
+
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use rusqlite::OptionalExtension;
+
+use super::link;
+use super::store as fs;
+use super::wire::{self, Refusal, Req};
+use crate::hub::{Shared, Who};
+
+pub fn routes() -> Router<Shared> {
+    Router::new()
+        .route("/fleet/v1/hello", get(hello))
+        .route("/fleet/v1/changes", get(changes))
+        .route("/fleet/v1/inventory", get(inventory))
+        .route("/fleet/v1/strands/{docket}/{node}", get(strand))
+        .route("/fleet/v1/blobs/{hex}", get(blob))
+        .route("/fleet/v1/messages", post(message))
+        .route("/fleet/v1/pair/keys", post(pair_keys))
+        .route("/fleet/v1/pair/log", post(pair_log))
+        .route("/api/fleet/init", post(init))
+        .route("/api/fleet/join", post(join))
+        .route("/api/fleet/add/fetch", post(add_fetch))
+        .route("/api/fleet/add", post(add))
+        .route("/api/fleet/leave", post(leave))
+        .route("/api/fleet/follow", post(follow_again))
+        .route("/api/fleet/sync", post(sync))
+}
+
+type Answer = std::result::Result<Response, Bad>;
+
+/// A refusal: its status, why, and (refused for its time) how far the
+/// caller's clock is from this hub's.
+pub struct Bad(StatusCode, String, Option<i64>);
+
+impl IntoResponse for Bad {
+    fn into_response(self) -> Response {
+        let mut v = json!({ "error": self.1 });
+        if let Some(ms) = self.2 {
+            v["skew_ms"] = json!(ms);
+        }
+        (self.0, axum::Json(v)).into_response()
+    }
+}
+
+fn fail(status: StatusCode, msg: impl std::fmt::Display) -> Bad {
+    Bad(status, msg.to_string(), None)
+}
+
+fn ok(v: Value) -> Answer {
+    Ok(axum::Json(v).into_response())
+}
+
+/// The peer a signed request is from, or the answer that refuses it.
+fn signed(shared: &Shared, method: &Method, uri: &Uri, h: &HeaderMap, body: &[u8]) -> std::result::Result<String, Bad> {
+    let (r, me) = {
+        let core = shared.lock();
+        let Some(r) = core.link.roster.clone() else { return Err(fail(StatusCode::NOT_FOUND, "this hub isn't in a fleet")) };
+        (r, core.fleet.node().unwrap_or_default().to_string())
+    };
+    let header = |k: &str| h.get(k).and_then(|v| v.to_str().ok());
+    let path = uri.path_and_query().map(|p| p.as_str()).unwrap_or(uri.path());
+    let req = Req { method: method.as_str(), path, body, key: header("x-wh-key"), time: header("x-wh-time"), sig: header("x-wh-sig") };
+    // The signature checked off the hub's lock.
+    let now = link::now_ms();
+    let c = match wire::verify(&r, &me, &req, now) {
+        Ok(c) => c,
+        // How far the caller's clock is from this one's, for it to show.
+        Err(Refusal::Skew(ms)) => return Err(Bad(StatusCode::UNAUTHORIZED, Refusal::Skew(ms).to_string(), Some(ms))),
+        Err(e) => return Err(fail(StatusCode::UNAUTHORIZED, e)),
+    };
+    let mut core = shared.lock();
+    // The fleet log moved while it waited (a key revoked): checked again.
+    if let Some(now_r) = core.link.roster.as_ref().filter(|n| n.seq != r.seq) {
+        let me = core.fleet.node().unwrap_or_default().to_string();
+        let again = wire::verify(now_r, &me, &req, now).map_err(|e| fail(StatusCode::UNAUTHORIZED, e))?;
+        if again.node != c.node {
+            return Err(fail(StatusCode::UNAUTHORIZED, "the fleet log changed under the request"));
+        }
+    }
+    core.link.seen.remember(&c.what, now).map_err(|e| fail(StatusCode::UNAUTHORIZED, e))?;
+    // A request that writes is remembered in the store too, so a hub that
+    // started again doesn't take it a second time within its window.
+    if method != Method::GET && method != Method::HEAD {
+        let fresh = fs::seen_put(core.store.conn(), &c.what, now, 2 * wire::WINDOW_MS).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+        if !fresh {
+            return Err(fail(StatusCode::UNAUTHORIZED, "a request sent twice"));
+        }
+    }
+    Ok(c.node)
+}
+
+async fn hello(State(shared): State<Shared>, method: Method, uri: Uri, h: HeaderMap) -> Answer {
+    signed(&shared, &method, &uri, &h, b"")?;
+    let core = shared.lock();
+    link::hello(&core).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"))).and_then(ok)
+}
+
+#[derive(Deserialize)]
+struct ChangesQ {
+    #[serde(default)]
+    after: i64,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    wait: Option<u64>,
+}
+
+/// Read the store off the hub's lock when it can (a reader), under it
+/// when it can't (a store in memory, in tests).
+fn read<R>(shared: &Shared, f: impl Fn(&rusqlite::Connection) -> anyhow::Result<R>) -> anyhow::Result<R> {
+    let readers = shared.lock().store.readers();
+    match readers.read(&f)? {
+        Some(r) => Ok(r),
+        None => f(shared.lock().store.conn()),
+    }
+}
+
+async fn changes(State(shared): State<Shared>, method: Method, uri: Uri, h: HeaderMap, Query(q): Query<ChangesQ>) -> Answer {
+    signed(&shared, &method, &uri, &h, b"")?;
+    let limit = q.limit.unwrap_or(500).clamp(1, crate::store::BATCH_MAX);
+    let wait = q.wait.unwrap_or(0).min(30);
+    let err = |e: anyhow::Error| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"));
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(wait);
+    let mut first: Option<String> = None;
+    loop {
+        let (own, served, mut events) = {
+            let core = shared.lock();
+            (core.store.own().to_string(), link::served(&core).map_err(err)?, core.events.subscribe())
+        };
+        let (entries, next) = read(&shared, |c| fs::changes(c, &own, q.after.max(0), limit, |d| served.has(d))).map_err(err)?;
+        // What's served changed while it waited: the peer hears at once.
+        let moved_on = first.get_or_insert_with(|| served.mark()) != &served.mark();
+        if !entries.is_empty() || moved_on || tokio::time::Instant::now() >= deadline {
+            return ok(json!({ "entries": entries, "next": next, "served": served.mark() }));
+        }
+        // Nothing yet: wait for the record to move, or the deadline.
+        let moved = async {
+            loop {
+                match events.recv().await {
+                    Ok(v) if v["type"] == "docket" || v["type"] == "fleet" => return,
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => return,
+                    Err(_) => std::future::pending::<()>().await,
+                }
+            }
+        };
+        if tokio::time::timeout_at(deadline, moved).await.is_err() {
+            return ok(json!({ "entries": [], "next": next, "served": served.mark() }));
+        }
+    }
+}
+
+async fn inventory(State(shared): State<Shared>, method: Method, uri: Uri, h: HeaderMap) -> Answer {
+    signed(&shared, &method, &uri, &h, b"")?;
+    let err = |e: anyhow::Error| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"));
+    let (own, served) = {
+        let core = shared.lock();
+        (core.store.own().to_string(), link::served(&core).map_err(err)?)
+    };
+    let all = read(&shared, |c| fs::inventory(c, &own)).map_err(err)?;
+    let strands: Vec<Value> = all.into_iter().filter(|(d, _, _)| served.has(d)).map(|(d, len, head)| json!({ "docket": d, "node": own, "len": len, "head": head })).collect();
+    ok(json!({ "node": own, "strands": strands }))
+}
+
+#[derive(Deserialize)]
+struct StrandQ {
+    #[serde(default)]
+    after: i64,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+async fn strand(State(shared): State<Shared>, method: Method, uri: Uri, h: HeaderMap, Path((docket, node)): Path<(String, String)>, Query(q): Query<StrandQ>) -> Answer {
+    signed(&shared, &method, &uri, &h, b"")?;
+    let err = |e: anyhow::Error| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"));
+    let (own, served) = {
+        let core = shared.lock();
+        (core.store.own().to_string(), link::served(&core).map_err(err)?)
+    };
+    if node != own || !served.has(&docket) {
+        return Err(fail(StatusCode::NOT_FOUND, format!("{node}'s strand of {docket} isn't served here")));
+    }
+    let limit = q.limit.unwrap_or(500).clamp(1, crate::store::BATCH_MAX);
+    let entries = read(&shared, |c| fs::strand_after(c, &docket, &node, q.after.max(0), limit)).map_err(err)?;
+    ok(json!({ "entries": entries }))
+}
+
+async fn blob(State(shared): State<Shared>, method: Method, uri: Uri, h: HeaderMap, Path(hex): Path<String>) -> Answer {
+    signed(&shared, &method, &uri, &h, b"")?;
+    let err = |e: anyhow::Error| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"));
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
+        return Err(fail(StatusCode::BAD_REQUEST, "a file is named by its sha256, in hex"));
+    }
+    let (own, served) = {
+        let core = shared.lock();
+        (core.store.own().to_string(), link::served(&core).map_err(err)?)
+    };
+    let dockets = read(&shared, |c| fs::blob_dockets(c, &own, &hex)).map_err(err)?;
+    if !dockets.iter().any(|d| served.has(d)) {
+        return Err(fail(StatusCode::NOT_FOUND, "no served entry names that file"));
+    }
+    // Read off the hub's lock: a file can be 25 MB.
+    let bytes = read(&shared, |c| Ok(c.query_row("SELECT bytes FROM blobs WHERE digest = ?1", [&hex], |r| r.get::<_, Vec<u8>>(0)).optional()?)).map_err(err)?;
+    match bytes {
+        Some(b) => Ok(([(header::CONTENT_TYPE, "application/octet-stream")], b).into_response()),
+        None => Err(fail(StatusCode::NOT_FOUND, "this hub doesn't have that file")),
+    }
+}
+
+/// A note on one of this hub's dockets, or a message to one of its panes,
+/// from a peer, written here now: the peer never writes this hub's record.
+async fn message(State(shared): State<Shared>, method: Method, uri: Uri, h: HeaderMap, body: Bytes) -> Answer {
+    let from = signed(&shared, &method, &uri, &h, &body)?;
+    let req: Value = serde_json::from_slice(&body).map_err(|_| fail(StatusCode::BAD_REQUEST, "not JSON"))?;
+    let text = req["body"].as_str().unwrap_or_default().trim();
+    if text.is_empty() || text.len() > 64 << 10 {
+        return Err(fail(StatusCode::BAD_REQUEST, "a note of 1 byte to 64 KB"));
+    }
+    let mut core = shared.lock();
+    match req["kind"].as_str().unwrap_or_default() {
+        "note" => {
+            let docket = req["docket"].as_str().unwrap_or_default();
+            if !core.fleet.owns(docket) {
+                return Err(fail(StatusCode::NOT_FOUND, format!("nothing at {docket} is served here")));
+            }
+            // Only what the peer can see: a docket this hub serves it.
+            if core.store.state(docket).ok().flatten().is_none() || !link::served(&core).is_ok_and(|s| s.has(docket)) {
+                return Err(fail(StatusCode::NOT_FOUND, format!("nothing at {docket} is served here")));
+            }
+            // Written by this hub, as what it was told: never signed by this
+            // Mac's owner key, whoever the peer says wrote it.
+            let by = said_by(&req["by"]);
+            let body = format!("{text}\n\n({})", by_words(&from, &by));
+            let s = core.append(docket, "note", &Who::Hub, Some(body), json!({ "via": from, "by": by })).map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+            ok(json!({ "docket": docket, "seq": s.seq, "id": s.id }))
+        }
+        "message" => {
+            let to = req["to"].as_str().unwrap_or_default();
+            if to.is_empty() || to.len() > 200 {
+                return Err(fail(StatusCode::BAD_REQUEST, "a message names who it's to"));
+            }
+            // A pane of this Mac's by name, or the agents on one of its
+            // dockets (`@S-3`): never you (`me`), nor another Mac's address.
+            let to_ok = match to.strip_prefix('@') {
+                Some(d) => core.fleet.owns(d),
+                None => to != "me" && !to.contains(['/', ':', '@']) && !to.chars().any(char::is_control),
+            };
+            if !to_ok {
+                return Err(fail(StatusCode::FORBIDDEN, format!("a peer's message goes to a pane or a docket of this Mac's, not {to:?}")));
+            }
+            // It's written on a docket (the one named, or the pane's): only
+            // one served to the peer, and the same answer for one that isn't
+            // as for one that doesn't exist.
+            let served = link::served(&core).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+            // A pane that isn't on a docket, or no such pane, answers the
+            // same as an unserved docket: a peer can't learn pane names.
+            let lands = match to.strip_prefix('@') {
+                Some(d) => Some(d.to_string()),
+                None => crate::messages::resolve(&core, to, None).ok().and_then(|p| crate::agents::docket_of(&core, &p.block_id.clone())),
+            };
+            if !lands.is_some_and(|d| served.has(&d) && core.store.state(&d).ok().flatten().is_some()) {
+                return Err(fail(StatusCode::NOT_FOUND, format!("nothing at {to} is served here")));
+            }
+            // From this hub, as what it was told: never from you (`me`), so
+            // nothing a peer sends is signed by this Mac's owner key.
+            let by = said_by(&req["by"]);
+            let me = crate::messages::Caller { addr: crate::messages::HUB.into(), block: None, session: None, who: Who::Hub };
+            let subject = req["subject"].as_str().filter(|s| s.len() <= 200).map(|s| s.to_string());
+            let m = crate::messages::send(&mut core, &me, to, subject, &format!("{text}\n\n({})", by_words(&from, &by)), Vec::new())
+                .map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+            ok(json!({ "n": m.id }))
+        }
+        other => Err(fail(StatusCode::BAD_REQUEST, format!("a message of kind {other:?}: note or message"))),
+    }
+}
+
+/// Who a peer says wrote a note or message it forwards: a person, or an
+/// agent and its app. Its word only: kept in the entry's data and said in
+/// its text, never taken as an actor here.
+fn said_by(v: &Value) -> Value {
+    match v["type"].as_str() {
+        Some("agent") => {
+            let app = v["app"].as_str().filter(|a| !a.is_empty() && a.len() <= 40 && a.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')).unwrap_or("agent");
+            json!({ "type": "agent", "app": app })
+        }
+        _ => json!({ "type": "person" }),
+    }
+}
+
+fn by_words(node: &str, by: &Value) -> String {
+    match by["type"].as_str() {
+        Some("agent") => format!("from an agent ({}) on {node}", by["app"].as_str().unwrap_or("agent")),
+        _ => format!("from you, on {node}"),
+    }
+}
+
+/// Who wrote what this hub forwards to a peer, as it says: an agent's pane,
+/// or you.
+pub fn by_of(core: &crate::hub::Core, block: Option<&str>) -> Value {
+    match block.and_then(|b| core.mirror.panes.get(b)).filter(|p| p.is_agent()) {
+        Some(p) => json!({ "type": "agent", "app": p.app().unwrap_or("agent") }),
+        None => json!({ "type": "person" }),
+    }
+}
+
+fn paired(r: anyhow::Result<(String, String)>) -> Answer {
+    match r {
+        Ok((body, mac)) => Ok(([(header::CONTENT_TYPE, "application/json".to_string()), (header::HeaderName::from_static("x-wh-pair"), mac)], body).into_response()),
+        Err(e) => Err(fail(StatusCode::FORBIDDEN, format!("{e:#}"))),
+    }
+}
+
+async fn pair_keys(State(shared): State<Shared>, uri: Uri, h: HeaderMap, body: Bytes) -> Answer {
+    let mac = h.get("x-wh-pair").and_then(|v| v.to_str().ok());
+    paired(link::pair_keys(&mut shared.lock(), uri.path(), &body, mac))
+}
+
+async fn pair_log(State(shared): State<Shared>, uri: Uri, h: HeaderMap, body: Bytes) -> Answer {
+    let mac = h.get("x-wh-pair").and_then(|v| v.to_str().ok());
+    paired(link::pair_log(&mut shared.lock(), uri.path(), &body, mac))
+}
+
+// ---- the owner's ----
+
+fn bad(e: anyhow::Error) -> Bad {
+    fail(StatusCode::BAD_REQUEST, format!("{e:#}"))
+}
+
+#[derive(Deserialize)]
+struct InitReq {
+    name: String,
+}
+
+async fn init(State(shared): State<Shared>, axum::Json(req): axum::Json<InitReq>) -> Answer {
+    link::init(&mut shared.lock(), &req.name).map_err(bad).and_then(ok)
+}
+
+#[derive(Deserialize)]
+struct JoinReq {
+    url: String,
+}
+
+async fn join(State(shared): State<Shared>, axum::Json(req): axum::Json<JoinReq>) -> Answer {
+    link::join(&mut shared.lock(), &req.url).map_err(bad).and_then(ok)
+}
+
+#[derive(Deserialize)]
+struct FetchReq {
+    node: String,
+    prefix: String,
+    code: String,
+}
+
+async fn add_fetch(State(shared): State<Shared>, axum::Json(req): axum::Json<FetchReq>) -> Answer {
+    link::add_fetch(&shared, &req.node, &req.prefix, &req.code).await.map_err(bad).and_then(ok)
+}
+
+#[derive(Deserialize)]
+struct AddReq {
+    code: String,
+    fingerprint: String,
+    url: String,
+}
+
+async fn add(State(shared): State<Shared>, axum::Json(req): axum::Json<AddReq>) -> Answer {
+    link::add_commit(&shared, &req.code, &req.fingerprint, &req.url).await.map_err(bad).and_then(ok)
+}
+
+#[derive(Deserialize)]
+struct LeaveReq {
+    #[serde(default)]
+    drop: bool,
+}
+
+async fn leave(State(shared): State<Shared>, axum::Json(req): axum::Json<LeaveReq>) -> Answer {
+    link::leave(&mut shared.lock(), req.drop).map_err(bad).and_then(ok)
+}
+
+#[derive(Deserialize)]
+struct FollowReq {
+    docket: String,
+    node: String,
+}
+
+async fn follow_again(State(shared): State<Shared>, axum::Json(req): axum::Json<FollowReq>) -> Answer {
+    let mut core = shared.lock();
+    let was = fs::unhalt(core.store.conn(), &req.docket, &req.node).map_err(bad)?;
+    if !was {
+        return Err(fail(StatusCode::NOT_FOUND, format!("{}'s strand of {} isn't stopped", req.node, req.docket)));
+    }
+    // From its inventory: the strand is compared again from what's held.
+    core.link.repair.insert(req.node.clone());
+    core.link.restart();
+    ok(json!({ "following": true }))
+}
+
+async fn sync(State(shared): State<Shared>) -> Answer {
+    shared.lock().link.restart();
+    ok(json!({ "ok": true }))
+}
+
+/// A note or message for a peer, sent to it now: it writes it, on its own
+/// record, or says no. Never queued: asleep, it fails, plainly. Each is
+/// counted, with what became of it.
+pub async fn send_live(shared: &Shared, home: &str, docket: &str, kind: &str, payload: Value) -> std::result::Result<Value, (StatusCode, String)> {
+    let r = super::follow::call(shared, home, "POST", "/fleet/v1/messages", Some(&payload)).await;
+    let outcome = match &r {
+        Ok(_) => "sent",
+        Err(e) if e.downcast_ref::<super::follow::Asleep>().is_some() => "asleep",
+        Err(_) => "refused",
+    };
+    let _ = fs::count_write(shared.lock().store.conn(), docket, home, kind, "live", outcome);
+    r.map_err(|e| match outcome {
+        "asleep" => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("{home} is asleep, or off the network: the {kind} wasn't written. Try again when it's awake, or leave it on one of this Mac's dockets"),
+        ),
+        _ => (StatusCode::BAD_GATEWAY, format!("{e:#}")),
+    })
+}

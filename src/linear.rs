@@ -337,7 +337,13 @@ pub async fn follow(shared: Shared) {
         }
         let linked: Vec<(String, String)> = {
             let core = shared.lock();
-            core.store.states().unwrap_or_default().into_iter().filter(|s| s.is_open()).filter_map(|s| Some((s.id.clone(), s.linear.as_ref()?.key.clone()))).collect()
+            core.store
+                .states()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|s| s.is_open() && core.writable(&s.id))
+                .filter_map(|s| Some((s.id.clone(), s.linear.as_ref()?.key.clone())))
+                .collect()
         };
         for (docket, key) in linked {
             match issue(&key).await {

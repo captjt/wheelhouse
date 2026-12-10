@@ -251,7 +251,7 @@ fn docket_for(core: &mut Core, p: &Pr) -> Result<String> {
         .store
         .states()?
         .into_iter()
-        .filter(|s| s.protocol == "review" && s.review.as_ref().is_some_and(|r| r.key == short))
+        .filter(|s| s.protocol == "review" && s.review.as_ref().is_some_and(|r| r.key == short) && core.writable(&s.id))
         .max_by_key(|s| (s.is_open(), s.created_at.clone()));
     let id = match existing {
         Some(s) => s.id.clone(),

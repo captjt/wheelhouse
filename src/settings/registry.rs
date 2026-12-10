@@ -1469,6 +1469,18 @@ pub const REGISTRY: &[Setting] = &[
         restart: true,
         env: None,
     },
+    Setting {
+        key: "fleet.serve",
+        store: Store::Settings,
+        kind: Kind::List(&KIND_TEXT_LINE),
+        default: Some("[\"memory:*\"]"),
+        label: "Served to the fleet",
+        help: "Which of this Mac's dockets its other Macs copy (read only): memory:* (the default) for every repo's memory, memory:owner/name for one repo's, owner/name or owner/* for a repo's memory and review dockets, * for every docket. Empty, only the fleet log goes. Everything (*) or a repo's review dockets go only once you name them: an employer may say where its code and review text live (docs/fleet.md).",
+        section: "Hub",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
     // ---- Hub read-only environment settings (decision 5) ----
     Setting {
         key: "hub.http",
@@ -1601,6 +1613,18 @@ pub const REGISTRY: &[Setting] = &[
         access: Access::ReadOnly,
         restart: true,
         env: Some("WH_BUILD_DATA"),
+    },
+    Setting {
+        key: "hub.fleet_clock_ms",
+        store: Store::Env("WH_FLEET_CLOCK_MS"),
+        kind: Kind::Int { min: -86_400_000, max: 86_400_000 },
+        default: Some("0"),
+        label: "Fleet clock offset",
+        help: "Milliseconds added to this hub's clock in its fleet requests, for a test's stand-in hubs to show a skewed clock. Leave unset.",
+        section: "Hub",
+        access: Access::ReadOnly,
+        restart: true,
+        env: Some("WH_FLEET_CLOCK_MS"),
     },
     Setting {
         key: "hub.review_session",
@@ -2622,6 +2646,10 @@ fn check_value(key: &str, v: &Value) -> Result<(), SettingsError> {
             bad(format!("{n:?} isn't a node id: 2 to 12 lowercase letters and digits, starting with a letter, as mbp or studio (not local, hub, me…)"))
         }
         ("fleet.prefix", Some(p)) if !crate::fleet::prefix_ok(p) => bad(format!("{p:?} isn't a docket prefix: one capital letter, as D or S (not F, the fleet log's)")),
+        ("fleet.serve", _) => match v.as_array().into_iter().flatten().find(|p| !p.as_str().is_some_and(crate::fleet::link::serve_pattern_ok)) {
+            Some(p) => bad(format!("{p} isn't a pattern: *, memory:*, memory:owner/name, owner/name or owner/*")),
+            None => Ok(()),
+        },
         _ => Ok(()),
     }
 }

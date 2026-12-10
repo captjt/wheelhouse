@@ -310,7 +310,8 @@ Most calls happen in one docket's life, given between <docket> tags: people meet
 /// The open dockets a call can be about, as the Listener reads them: id,
 /// title, and the start of the intent and the decisions in force.
 pub fn open_dockets(core: &Core) -> Result<Vec<(String, String)>> {
-    let mut states: Vec<std::sync::Arc<crate::record::DocketState>> = core.store.states()?.into_iter().filter(|s| s.is_open() && s.protocol != PROTOCOL).collect();
+    let mut states: Vec<std::sync::Arc<crate::record::DocketState>> =
+        core.store.states()?.into_iter().filter(|s| s.is_open() && s.protocol != PROTOCOL && core.writable(&s.id)).collect();
     states.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
     let mut out = Vec::new();
     for st in states.into_iter().take(MAX_DOCKETS) {

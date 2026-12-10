@@ -170,6 +170,12 @@ enum Cmd {
         #[command(subcommand)]
         cmd: Option<TeamCmd>,
     },
+    /// The fleet: your Macs, each with its own hub, following each other
+    /// read only (docs/fleet.md). Alone, how it is.
+    Fleet {
+        #[command(subcommand)]
+        cmd: Option<fleet::cli::FleetCmd>,
+    },
     /// Link a Linear issue to a docket.
     Link {
         #[arg(add = complete::dockets())]
@@ -634,6 +640,7 @@ fn main() {
             t.and_then(|t| client::json("POST", "/api/team/new", Some(&json!({ "title": t })))).map(|v| println!("{}", v["docket"].as_str().unwrap_or("?")))
         }
         Some(Cmd::Team { cmd }) => team_cmd(cmd),
+        Some(Cmd::Fleet { cmd }) => fleet::cli::run(cmd),
         Some(Cmd::Recall { words, id, repo, limit, all, json }) => memory_cli::recall(words, id, repo, limit, all, json),
         Some(Cmd::Remember { text, subject, summary, typ, cites, taint, replaces, aka, repo }) => {
             memory_cli::remember(text, subject, summary, typ, cites, taint, replaces, aka, repo)
@@ -1095,6 +1102,21 @@ fn alone() -> Result<()> {
     Ok(())
 }
 
+/// The store's strands migration failed a check (and rolled back): said
+/// once, plainly, and kept for `wh doctor`. Under the LaunchAgent the hub
+/// then waits rather than exit, so launchd doesn't start it again every
+/// 10 s to fail the same way; `wh down` stops it.
+async fn strands_failed(note: &std::path::Path, e: &anyhow::Error) -> Result<()> {
+    let _ = std::fs::write(note, format!("{} {e:#}\n", crate::time::now_ms()));
+    say!("wh: {e:#}. A build from before strands runs on this store as it is: install one (docs/fleet.md, \"If the migration fails\")");
+    if std::os::unix::process::parent_id() != 1 {
+        bail!("{e:#}");
+    }
+    say!("wh: started by launchd, so this hub waits here instead of starting again every 10 s: wh down stops it");
+    std::future::pending::<()>().await;
+    Ok(())
+}
+
 fn serve() -> Result<()> {
     alone()?;
     setup::warn_if_test_keychain_dir();
@@ -1107,7 +1129,15 @@ fn serve() -> Result<()> {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
         }
-        let store = store::Store::open(&paths::db())?;
+        let failed = store::strands_failed_path(&paths::db());
+        let store = match store::Store::open(&paths::db()) {
+            Ok(s) => {
+                let _ = std::fs::remove_file(&failed);
+                s
+            }
+            Err(e) if e.downcast_ref::<store::StrandsFailed>().is_some() => return strands_failed(&failed, &e).await,
+            Err(e) => return Err(e),
+        };
         {
             use std::os::unix::fs::PermissionsExt;
             for f in ["wheelhouse.db", "wheelhouse.db-wal", "wheelhouse.db-shm"] {
@@ -1166,6 +1196,7 @@ fn serve() -> Result<()> {
         supervise("logs", shared.clone(), service::trim_logs);
         supervise("token snapshots", shared.clone(), recap::snapshot_loop);
         supervise("the workspace", shared.clone(), team::member::follow);
+        supervise("the fleet", shared.clone(), fleet::follow::run);
         server::serve(shared).await
     })
 }
@@ -1910,6 +1941,7 @@ fn verify_file(file: &std::path::Path) -> Result<()> {
         let v: Value = serde_json::from_str(l)?;
         entries.push(record::Stored {
             docket: docket.clone(),
+            node: String::new(),
             seq: v["seq"].as_i64().unwrap_or(0),
             id: v["id"].as_str().unwrap_or_default().into(),
             chain: v["chain"].as_str().unwrap_or_default().into(),

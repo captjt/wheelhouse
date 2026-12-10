@@ -372,6 +372,16 @@ impl Rex {
         Ok(v["hosts"].as_array().into_iter().flatten().filter(|h| !is_this_server(h, &status)).cloned().collect())
     }
 
+    /// The host names this Mac's Rex server is reached at, other than its
+    /// own socket and loopback: what a peer hub keeps off (fleet).
+    pub async fn own_hosts(&self) -> Result<Vec<String>> {
+        if !rex_bin().is_file() {
+            return Ok(Vec::new());
+        }
+        let status = self.api(None, "server.status", &json!({})).await?;
+        Ok(status["listeners"].as_array().into_iter().flatten().filter_map(|l| l["endpoint"].as_str()).filter_map(endpoint_host).collect())
+    }
+
     /// The folders in `path` on the host `server`, through a terminal there
     /// (Rex lists a folder only from a terminal on its machine): any of the
     /// host's the hub follows. It can't say which are git checkouts.
@@ -394,6 +404,31 @@ impl Rex {
     pub fn has_terminal(server: &str) -> bool {
         HOST_TERMINALS.lock().unwrap_or_else(|e| e.into_inner()).contains_key(server)
     }
+}
+
+/// The host name in an endpoint (`https://studio-rex.ts.net:443/x` →
+/// `studio-rex.ts.net`), lowercased; none for a socket or loopback.
+pub fn endpoint_host(e: &str) -> Option<String> {
+    let rest = match e.split_once("://") {
+        Some(("unix", _)) => return None,
+        Some((_, r)) => r,
+        None => e,
+    };
+    let host = rest.split('/').next().unwrap_or("");
+    let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+    let host = match host.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(""),
+        None => host.rsplit_once(':').filter(|(_, port)| port.bytes().all(|b| b.is_ascii_digit())).map_or(host, |(h, _)| h),
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let plain = host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'));
+    (plain && !host.is_empty() && !matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1")).then_some(host)
+}
+
+/// The host names a `rex hosts` entry is reached at.
+pub fn entry_hosts(h: &Value) -> Vec<String> {
+    let field = |k: &str| if h[k].is_null() { &h["host"][k] } else { &h[k] };
+    field("endpoints").as_array().into_iter().flatten().filter_map(Value::as_str).filter_map(endpoint_host).collect()
 }
 
 /// Whether a `rex hosts` entry is the server `status` (its `server.status`):
@@ -790,7 +825,12 @@ pub async fn follow_hosts(shared: Shared) {
     let mut missing: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
     loop {
         if let Ok(hosts) = Rex::default().hosts().await {
-            let labels: BTreeSet<String> = hosts.iter().filter_map(host_label).filter(|l| crate::hosts::Host::parse(&format!("rex:{l}")).is_ok()).map(str::to_string).collect();
+            // A Mac in the fleet with its own hub runs its own panes: this hub
+            // keeps off its Rex, even when it's still in rex hosts (fleet).
+            let foreign = shared.lock().link.foreign("rex");
+            let theirs: BTreeSet<String> = hosts.iter().filter(|h| entry_hosts(h).iter().any(|e| foreign.contains(e))).filter_map(host_label).map(str::to_string).collect();
+            let labels: BTreeSet<String> =
+                hosts.iter().filter_map(host_label).filter(|l| crate::hosts::Host::parse(&format!("rex:{l}")).is_ok() && !theirs.contains(*l)).map(str::to_string).collect();
             for l in &labels {
                 missing.remove(l);
                 running.entry(l.clone()).or_insert_with(|| tokio::spawn(follow_server(shared.clone(), Some(l.clone()))));
@@ -801,7 +841,7 @@ pub async fn follow_hosts(shared: Shared) {
                 // missing from three in a row, minutes apart, is let go.
                 let n = missing.entry(l.clone()).or_insert(0);
                 *n += 1;
-                if *n < HOST_MISSES {
+                if *n < HOST_MISSES && !theirs.contains(&l) {
                     continue;
                 }
                 missing.remove(&l);
@@ -819,7 +859,11 @@ pub async fn follow_hosts(shared: Shared) {
                     core.live_changed();
                 }
                 forget_host(&l);
-                say!("stopped following Rex on {l}: it's no longer in rex hosts");
+                if theirs.contains(&l) {
+                    say!("stopped following Rex on {l}: it's another Mac's in the fleet, with its own hub");
+                } else {
+                    say!("stopped following Rex on {l}: it's no longer in rex hosts");
+                }
             }
         }
         // Panes that closed on a host, now the agents have seen them go.
@@ -830,7 +874,11 @@ pub async fn follow_hosts(shared: Shared) {
                 remember(b, None);
             }
         }
-        sleep(Duration::from_secs(60)).await;
+        let changed = shared.lock().link.foreign_changed.clone();
+        tokio::select! {
+            _ = sleep(Duration::from_secs(60)) => {}
+            _ = changed.notified() => {}
+        }
     }
 }
 
