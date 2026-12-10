@@ -81,7 +81,7 @@ struct ChatView: View {
                 // Another Mac's words, or words that may be its: never yours.
                 if x["via"].str == "prompt", x["from"].str == "fleet" || x["from"].str == "unsure" {
                     let node = x["node"].str ?? "Another Mac"
-                    let what = x["from"].str == "unsure" ? "Perhaps another Mac's words" : x["delivered"].bool ? "\(node)'s message reached the agent" : "From \(node)"
+                    let what = x["from"].str == "unsure" ? "Perhaps another Mac's words" : x["delivered"].bool ? "\(node)'s message reached the agent" : "From \(node)\(x["maybe"].bool ? " (it may not have gone in)" : "")"
                     put(.sys(e.seq, "\(what): \(e.body ?? "")", nil), by)
                 } else if x["via"].str == "prompt" { put(.you(e.seq, e.at, e.body ?? "", note: false, to: who), by) }
                 else if x["message"].exists, e.actorType == "agent" { put(.agent(e.seq, e.at, "\(x["subject"].str.map { "**\($0)**\n\n" } ?? "")\(e.body ?? "")", app: app, who: who, ask: nil, subject: nil), by) }

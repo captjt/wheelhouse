@@ -561,7 +561,8 @@ impl DocketState {
 /// hub folds every docket again once, at start, so the saved copies match.
 ///
 /// 4: agents keyed by node (fleet phase 3).
-pub const VERSION: u32 = 4;
+/// 5: another Mac's message, as its agent took it, isn't a second prompt.
+pub const VERSION: u32 = 5;
 
 /// Fold a whole docket from its entries: (node, seq, chain, entry).
 pub fn fold<'a>(id: &str, entries: impl IntoIterator<Item = (&'a str, i64, &'a str, &'a Entry)>) -> DocketState {
