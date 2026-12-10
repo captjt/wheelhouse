@@ -898,6 +898,10 @@ impl Store {
             }
         }
         let moved = tx.execute("UPDATE entries SET node = ?1 WHERE node = ?2", params![node, LOCAL_STRAND])?;
+        // Memory says whose strand each entry is on (who may have signed it): the same move.
+        for t in ["memory_entry", "memory"] {
+            tx.execute(&format!("UPDATE {t} SET node = ?1 WHERE node = ?2"), params![node, LOCAL_STRAND])?;
+        }
         tx.commit()?;
         self.own = node.to_string();
         if moved > 0 {

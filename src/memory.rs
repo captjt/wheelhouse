@@ -80,7 +80,9 @@ CREATE TABLE IF NOT EXISTS memory_entry (
   id TEXT PRIMARY KEY,
   repo TEXT NOT NULL,
   at TEXT NOT NULL,
-  signer TEXT NOT NULL,        -- as memory.signer
+  keyid TEXT NOT NULL,         -- the key that signed it
+  node TEXT NOT NULL,          -- the strand it's on
+  signer TEXT NOT NULL,        -- as memory.signer: the key's role, decided again whenever the fleet log moves
   forget INTEGER NOT NULL,     -- 1: it retires what it names and is no version itself
   taint INTEGER NOT NULL,      -- 1: written after untrusted input (or holding what looks like a secret)
   proposes TEXT,
@@ -728,20 +730,25 @@ fn use_of_name(name: &str) -> &'static str {
 /// Who signed what: each key's role and node, from the fleet log this store
 /// holds (Spec: Identity, "Keys"), else, for this hub's own strand only, the
 /// keys it made itself. Never from an entry's actor, which its writer says.
+///
+/// Read when the fold decides, never kept with an entry: a key the log
+/// names later (its entries here first, on this Mac's own strand) or
+/// revokes changes what its memories are, and `project_all` decides every
+/// repo again when the log moves (`head`).
 #[derive(Clone, Default)]
 pub struct Signers {
-    /// key id → (node, use), from the roster.
-    roster: HashMap<String, (String, String)>,
+    roster: std::sync::Arc<crate::fleet::roster::Roster>,
     /// key id → use, this hub's own keys.
     own: HashMap<String, String>,
     /// This store's own strand.
     me: String,
+    /// What the roster is: the fleet log's head, or empty with none.
+    head: String,
 }
 
-/// The roster's keys, by the fleet log's head: folded again only when the
-/// log moves.
-type RosterKeys = HashMap<String, (String, String)>;
-static ROSTER_KEYS: Mutex<Option<(String, std::sync::Arc<RosterKeys>)>> = Mutex::new(None);
+/// The roster, by the fleet log's head: folded again only when the log moves.
+type RosterAt = (String, std::sync::Arc<crate::fleet::roster::Roster>);
+static ROSTER: Mutex<Option<RosterAt>> = Mutex::new(None);
 
 impl Signers {
     /// From the store: its fleet log (folded once per log head) and its
@@ -754,26 +761,22 @@ impl Signers {
                 say!("memory: the fleet log didn't read, so only this Mac's own keys are known: {e:#}");
                 None
             });
-        let roster = match head {
-            None => std::sync::Arc::new(RosterKeys::new()),
+        let roster = match &head {
+            None => std::sync::Arc::default(),
             Some(head) => {
-                let cached = ROSTER_KEYS.lock().ok().and_then(|g| g.as_ref().filter(|(h, _)| *h == head).map(|(_, k)| k.clone()));
+                let cached = ROSTER.lock().ok().and_then(|g| g.as_ref().filter(|(h, _)| h == head).map(|(_, r)| r.clone()));
                 match cached {
-                    Some(k) => k,
+                    Some(r) => r,
                     None => {
-                        let keys = store
-                            .entries(crate::fleet::roster::LOG)
-                            .and_then(|es| crate::fleet::roster::Roster::fold(&es))
-                            .map(|r| r.keys.into_iter().map(|(id, k)| (id, (k.node, k.use_))).collect::<RosterKeys>())
-                            .unwrap_or_else(|e| {
-                                say!("memory: the fleet log doesn't check, so only this Mac's own keys are known: {e:#}");
-                                RosterKeys::new()
-                            });
-                        let keys = std::sync::Arc::new(keys);
-                        if let Ok(mut g) = ROSTER_KEYS.lock() {
-                            *g = Some((head, keys.clone()));
+                        let r = store.entries(crate::fleet::roster::LOG).and_then(|es| crate::fleet::roster::Roster::fold(&es)).unwrap_or_else(|e| {
+                            say!("memory: the fleet log doesn't check, so only this Mac's own keys are known: {e:#}");
+                            Default::default()
+                        });
+                        let r = std::sync::Arc::new(r);
+                        if let Ok(mut g) = ROSTER.lock() {
+                            *g = Some((head.clone(), r.clone()));
                         }
-                        keys
+                        r
                     }
                 }
             }
@@ -785,32 +788,49 @@ impl Signers {
             .into_iter()
             .filter_map(|(id, name)| Some((id, use_of_name(&name).to_string())).filter(|(_, u)| !u.is_empty()))
             .collect();
-        Signers { roster: (*roster).clone(), own, me: store.own().to_string() }
+        Signers { roster, own, me: store.own().to_string(), head: head.unwrap_or_default() }
     }
 
-    /// The role of `keyid`, signing on `strand`'s strand: `unknown` for a
-    /// key of another node, or one nobody names.
-    pub fn role(&self, keyid: &str, strand: &str) -> &'static str {
-        match self.roster.get(keyid) {
-            Some((node, use_)) => {
-                if node == strand {
-                    role_word(use_)
-                } else {
-                    "unknown"
-                }
-            }
-            None if strand == self.me => self.own.get(keyid).map(|u| role_word(u)).unwrap_or("unknown"),
-            None => "unknown",
+    /// The role of `keyid`, signing on `strand`'s strand what says it was
+    /// signed `at`: as the roster has it, while the key and its node were
+    /// live then (what a key signed before its revocation stands, as
+    /// `wh verify` reads it); `unknown` for a key of another node, a key
+    /// revoked by then, or one nobody names.
+    pub fn role(&self, keyid: &str, strand: &str, at: &str) -> &'static str {
+        if self.roster.keys.contains_key(keyid) {
+            return match self.roster.live_key(keyid, at) {
+                Some((node, k)) if node.node == strand => role_word(&k.use_),
+                _ => "unknown",
+            };
         }
+        if strand == self.me {
+            return self.own.get(keyid).map(|u| role_word(u)).unwrap_or("unknown");
+        }
+        "unknown"
     }
 
+    /// A roster of `(key, node, use)`, and this hub's own `(key, use)`.
     #[cfg(test)]
     pub fn of(roster: &[(&str, &str, &str)], own: &[(&str, &str)], me: &str) -> Signers {
-        Signers {
-            roster: roster.iter().map(|(k, n, u)| (k.to_string(), (n.to_string(), u.to_string()))).collect(),
-            own: own.iter().map(|(k, u)| (k.to_string(), u.to_string())).collect(),
-            me: me.to_string(),
+        let mut r = crate::fleet::roster::Roster::default();
+        for (k, n, u) in roster {
+            r.nodes.entry(n.to_string()).or_insert_with(|| crate::fleet::roster::Node { node: n.to_string(), ..Default::default() });
+            r.keys.insert(k.to_string(), crate::fleet::roster::KeyInfo { node: n.to_string(), use_: u.to_string(), ..Default::default() });
         }
+        let head = sha256_hex(format!("{roster:?}").as_bytes());
+        Signers { roster: std::sync::Arc::new(r), own: own.iter().map(|(k, u)| (k.to_string(), u.to_string())).collect(), me: me.to_string(), head }
+    }
+
+    /// As `of`, with `keyid` revoked at `at`.
+    #[cfg(test)]
+    pub fn revoked(mut self, keyid: &str, at: &str) -> Signers {
+        let mut r = (*self.roster).clone();
+        if let Some(k) = r.keys.get_mut(keyid) {
+            k.revoked_at = Some(at.to_string());
+        }
+        self.head = sha256_hex(format!("{}{keyid}{at}", self.head).as_bytes());
+        self.roster = std::sync::Arc::new(r);
+        self
     }
 }
 
@@ -866,7 +886,7 @@ pub fn sha256_hex(b: &[u8]) -> String {
 /// held to what `remember` allows (more is passed over, whole), what it
 /// names must be entry ids, and who wrote it is its key's role
 /// (`Signers`), never its actor.
-pub fn ingest(conn: &Connection, s: &Stored, e: &Entry, signers: &Signers, dockets: &mut Dockets) -> Result<Option<String>> {
+pub fn ingest(conn: &Connection, s: &Stored, e: &Entry, dockets: &mut Dockets) -> Result<Option<String>> {
     if e.kind != "memory" {
         return Ok(None);
     }
@@ -876,7 +896,7 @@ pub fn ingest(conn: &Connection, s: &Stored, e: &Entry, signers: &Signers, docke
         say!("{} #{} ({}): a memory of {repo} not on {repo}'s memory docket, passed over", s.docket, s.seq, s.node);
         return Ok(None);
     }
-    let signer = s.keyid().map(|k| signers.role(&k, &s.node)).unwrap_or("unknown");
+    let keyid = s.keyid().unwrap_or_default();
     let body = e.body.as_deref().map(|b| clean(b.trim())).unwrap_or_default();
     let forget = d["forget"] == true || body.is_empty();
     if body.len() > MAX_BODY {
@@ -898,8 +918,8 @@ pub fn ingest(conn: &Connection, s: &Stored, e: &Entry, signers: &Signers, docke
     } || (!forget && crate::team::shared::secret_in(Some(&body), d).is_some());
     let proposes = d["proposes"].as_str().filter(|p| entry_id_ok(p) && *p != s.id);
     let n = conn.execute(
-        "INSERT OR IGNORE INTO memory_entry (id, repo, at, signer, forget, taint, proposes, targets) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        params![s.id, repo, e.at, signer, forget, taint, proposes, serde_json::to_string(&targets)?],
+        "INSERT OR IGNORE INTO memory_entry (id, repo, at, keyid, node, signer, forget, taint, proposes, targets) VALUES (?1, ?2, ?3, ?4, ?5, '', ?6, ?7, ?8, ?9)",
+        params![s.id, repo, e.at, keyid, s.node, forget, taint, proposes, serde_json::to_string(&targets)?],
     )?;
     if n == 0 || forget {
         return Ok(Some(repo));
@@ -920,8 +940,8 @@ pub fn ingest(conn: &Connection, s: &Stored, e: &Entry, signers: &Signers, docke
     let doc_sha = sha256_hex(doc_text(&subject, &summary, &aka, &alt, &body).as_bytes());
     conn.execute(
         "INSERT INTO memory (id, docket, seq, repo, subject, summary, body, type, cites, source, source_sha, actor, tier, recorded_at, proposes, aka, alt, node, signer, doc_sha)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'agent', ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
-        params![s.id, s.docket, s.seq, repo, subject, summary, body, typ, cites_json, source, source_sha, clean(&e.actor.id), e.at, proposes, aka, alt, s.node, signer, doc_sha],
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'agent', ?13, ?14, ?15, ?16, ?17, '', ?18)",
+        params![s.id, s.docket, s.seq, repo, subject, summary, body, typ, cites_json, source, source_sha, clean(&e.actor.id), e.at, proposes, aka, alt, s.node, doc_sha],
     )?;
     conn.execute(
         "INSERT INTO memory_fts (rowid, subject, summary, body, cites, alt) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -934,7 +954,9 @@ pub fn ingest(conn: &Connection, s: &Stored, e: &Entry, signers: &Signers, docke
 struct Ver {
     id: String,
     at: String,
-    signer: String,
+    keyid: String,
+    node: String,
+    signer: &'static str,
     forget: bool,
     taint: bool,
     proposes: Option<String>,
@@ -1017,7 +1039,7 @@ fn decide(vers: &[Ver]) -> HashMap<String, Decided> {
                 continue;
             }
             let pv = &vers[p];
-            let may = match (v.signer.as_str(), also) {
+            let may = match (v.signer, also) {
                 ("person", _) => true,
                 ("agent", false) => !pv.forget && tier[p] != "accepted",
                 _ => false,
@@ -1034,7 +1056,7 @@ fn decide(vers: &[Ver]) -> HashMap<String, Decided> {
                 unright = Some(pv.id.clone());
             }
         }
-        (tier[i], proposes[i]) = match v.signer.as_str() {
+        (tier[i], proposes[i]) = match v.signer {
             "person" => ("accepted", v.proposes.clone()),
             "agent" if v.taint || from_quarantine => ("quarantined", v.proposes.clone().or(unright).or(from_proposal.flatten())),
             "agent" if v.proposes.is_some() || unright.is_some() || from_proposal.is_some() => ("proposed", v.proposes.clone().or(unright).or(from_proposal.flatten())),
@@ -1108,24 +1130,36 @@ fn decide(vers: &[Ver]) -> HashMap<String, Decided> {
 
 /// Decide a repo's memories again from every memory entry of it held, and
 /// write what changed (all of it or none).
-pub fn recompute(conn: &Connection, repo: &str) -> Result<()> {
+pub fn recompute(conn: &Connection, repo: &str, signers: &Signers) -> Result<()> {
     conn.execute_batch("SAVEPOINT memory_recompute")?;
     let done = (|| -> Result<()> {
-        let vers: Vec<Ver> = conn
-            .prepare("SELECT id, at, signer, forget, taint, proposes, targets FROM memory_entry WHERE repo = ?1")?
+        let mut vers: Vec<Ver> = conn
+            .prepare("SELECT id, at, keyid, node, forget, taint, proposes, targets FROM memory_entry WHERE repo = ?1")?
             .query_map([repo], |r| {
-                let targets: String = r.get(6)?;
+                let targets: String = r.get(7)?;
                 Ok(Ver {
                     id: r.get(0)?,
                     at: r.get(1)?,
-                    signer: r.get(2)?,
-                    forget: r.get(3)?,
-                    taint: r.get(4)?,
-                    proposes: r.get(5)?,
+                    keyid: r.get(2)?,
+                    node: r.get(3)?,
+                    signer: "",
+                    forget: r.get(4)?,
+                    taint: r.get(5)?,
+                    proposes: r.get(6)?,
                     targets: serde_json::from_str(&targets).unwrap_or_default(),
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
+        for v in &mut vers {
+            v.signer = signers.role(&v.keyid, &v.node, &v.at);
+        }
+        let mut signed = conn.prepare("UPDATE memory_entry SET signer = ?2 WHERE id = ?1 AND signer != ?2")?;
+        let mut signed_row = conn.prepare("UPDATE memory SET signer = ?2 WHERE id = ?1 AND signer != ?2")?;
+        for v in &vers {
+            if signed.execute(params![v.id, v.signer])? > 0 {
+                signed_row.execute(params![v.id, v.signer])?;
+            }
+        }
         let decided = decide(&vers);
         let mut st = conn.prepare("SELECT id, tier, proposes, expired_at, replaced_by, conflict FROM memory WHERE repo = ?1")?;
         let was: Vec<(String, Decided)> = st
@@ -1174,12 +1208,20 @@ pub fn project_all(conn: &Connection, items: &[(&Stored, &Entry)], signers: &Sig
         let mut dockets = Dockets::default();
         let mut repos = std::collections::BTreeSet::new();
         for (s, e) in items {
-            if let Some(r) = ingest(conn, s, e, signers, &mut dockets)? {
+            if let Some(r) = ingest(conn, s, e, &mut dockets)? {
                 repos.insert(r);
             }
         }
+        // The fleet log moved since the table was decided: who signed what
+        // may have changed in any repo.
+        let was: Option<String> = conn.query_row("SELECT v FROM meta WHERE k = 'memory.roster'", [], |r| r.get(0)).optional()?;
+        if was.as_deref() != Some(signers.head.as_str()) {
+            let all: Vec<String> = conn.prepare("SELECT DISTINCT repo FROM memory_entry")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            repos.extend(all);
+            conn.execute("INSERT INTO meta (k, v) VALUES ('memory.roster', ?1) ON CONFLICT (k) DO UPDATE SET v = excluded.v", [&signers.head])?;
+        }
         for r in &repos {
-            recompute(conn, r)?;
+            recompute(conn, r, signers)?;
         }
         Ok(repos.len())
     })();
@@ -1307,6 +1349,7 @@ pub fn rebuild_if_stale(store: &mut crate::store::Store) {
         },
         Err(e) => say!("memory: couldn't tell whether it's current: {e:#}"),
     }
+    roster_moved(store);
 }
 
 /// After a `memory` entry is stored, here or by a peer: fold it in, or have
@@ -1319,14 +1362,27 @@ pub fn after_append(store: &mut crate::store::Store, s: &Stored, e: &Entry) {
 /// the memory entries in, deciding each repo they touch once.
 pub fn after_batch(store: &mut crate::store::Store, items: &[(&Stored, &Entry)]) {
     let mine: Vec<(&Stored, &Entry)> = items.iter().filter(|(_, e)| e.kind == "memory").copied().collect();
-    let Some((first, _)) = mine.first() else { return };
+    if mine.is_empty() {
+        return;
+    }
     let signers = Signers::load(store);
     let done = project_all(store.conn(), &mine, &signers).and_then(|_| {
         let n = entries_count(store)?;
         store.meta_set("memory.entries", &n.to_string())
     });
     if let Err(err) = done {
-        say!("{} #{} and {} more: memory not folded in, rebuilt at the next start: {err:#}", first.docket, first.seq, mine.len() - 1);
+        say!("{} #{} and {} more: memory not folded in, rebuilt at the next start: {err:#}", mine[0].0.docket, mine[0].0.seq, mine.len() - 1);
+        let _ = store.meta_set("memory.version", "stale");
+    }
+}
+
+/// The fleet log moved (a key named or revoked, a node added): decide the
+/// memories again if who signed what may have changed. Never fails the
+/// caller: a table not decided again is rebuilt at the next start.
+pub fn roster_moved(store: &mut crate::store::Store) {
+    let signers = Signers::load(store);
+    if let Err(err) = project_all(store.conn(), &[], &signers) {
+        say!("memory: not decided again for the fleet log's change, so it's rebuilt at the next start: {err:#}");
         let _ = store.meta_set("memory.version", "stale");
     }
 }
@@ -2256,6 +2312,10 @@ mod fold {
     struct World {
         keys: Vec<(&'static str, &'static str, &'static str, Key)>,
         signers: Signers,
+        /// The roster before studio's agent key is on it.
+        lag: Signers,
+        /// The roster after studio's agent key is revoked, mid-run.
+        revoked: Signers,
         opens: Vec<Stored>,
     }
 
@@ -2274,6 +2334,9 @@ mod fold {
         let roster: Vec<(String, &str, &str)> = keys.iter().filter(|k| k.1 != "rogue").map(|(n, u, _, k)| (k.keyid(), *n, *u)).collect();
         let roster: Vec<(&str, &str, &str)> = roster.iter().map(|(k, n, u)| (k.as_str(), *n, *u)).collect();
         let signers = Signers::of(&roster, &[], "mbp");
+        let studio_agent = keys[3].3.keyid();
+        let lag = Signers::of(&roster.iter().copied().filter(|(k, _, _)| *k != studio_agent).collect::<Vec<_>>(), &[], "mbp");
+        let revoked = signers.clone().revoked(&studio_agent, "2026-12-10T10:03:00.000Z");
         let hub = |node: &str| keys.iter().find(|k| k.0 == node && k.1 == "owner").map(|k| k.3.clone()).unwrap();
         let opens = DOCKETS
             .iter()
@@ -2286,7 +2349,7 @@ mod fold {
                 sign(&e, &hub(node), d, node, 1)
             })
             .collect();
-        World { keys, signers, opens }
+        World { keys, signers, lag, revoked, opens }
     }
 
     fn sign(e: &Entry, key: &Key, docket: &str, node: &str, seq: i64) -> Stored {
@@ -2428,6 +2491,34 @@ mod fold {
                 }
                 assert!(snapshot(&s) == want, "seed {seed}, round {round}: a different table");
             }
+            // Studio's agent key reaches the roster after some of what it
+            // signed: decided again when it does, the same table.
+            for round in 0..4 {
+                let order = shuffled(&mut r, &all);
+                let cut = r.below(order.len() + 1);
+                let s = store(&w);
+                for (i, it) in order.iter().enumerate() {
+                    if i == cut {
+                        project_all(s.conn(), &[], &w.signers).unwrap();
+                    }
+                    project_all(s.conn(), std::slice::from_ref(it), if i < cut { &w.lag } else { &w.signers }).unwrap();
+                }
+                project_all(s.conn(), &[], &w.signers).unwrap();
+                assert!(snapshot(&s) == want, "seed {seed}, lag round {round}: a different table");
+            }
+            // Revoked mid-run: what it signed after its revocation counts for
+            // nothing, however the log and the entries interleave.
+            let rev = store(&w);
+            project_all(rev.conn(), &all, &w.revoked).unwrap();
+            let want_rev = snapshot(&rev);
+            for round in 0..2 {
+                let order = shuffled(&mut r, &all);
+                let cut = r.below(order.len() + 1);
+                let s = store(&w);
+                project_all(s.conn(), &order[..cut], &w.signers).unwrap();
+                project_all(s.conn(), &order[cut..], &w.revoked).unwrap();
+                assert!(snapshot(&s) == want_rev, "seed {seed}, revoked round {round}: a different table");
+            }
             // Taking the same entries in again changes nothing.
             project_all(base.conn(), &all, &w.signers).unwrap();
             assert!(snapshot(&base) == want, "seed {seed}: again");
@@ -2436,6 +2527,74 @@ mod fold {
     }
 
     /// One entry, signed by `who` (a `World::keys` index) on `docket`.
+    #[allow(clippy::too_many_arguments)]
+    /// The per-repo fold at ten times today's memory (405 entries, about
+    /// one in six a newer version), all in one repo: a cold seed in one
+    /// batch, a follower's batches, and one entry arriving.
+    /// `cargo test bench_fold_at_scale -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_fold_at_scale() {
+        let w = world();
+        let n: usize = std::env::var("WHEELHOUSE_BENCH_N").ok().and_then(|n| n.parse().ok()).unwrap_or(4050);
+        let mut r = Rng(7);
+        let mut all: Vec<(Stored, Entry)> = Vec::new();
+        let mut live: Vec<String> = Vec::new();
+        let mk = |i: usize, r: &mut Rng, live: &mut Vec<String>, seq: i64| -> (Stored, Entry) {
+            let ki = if r.chance(70) { 1 } else { 3 };
+            let (node, _, typ, key) = &w.keys[ki];
+            let docket = if *node == "mbp" { "D-1" } else { "S-1" };
+            let mut e = Entry::new(docket, "memory", &format!("2026-12-10T{:02}:{:02}:{:02}.000Z", i / 3600 % 24, i / 60 % 60, i % 60), Actor::new(typ, "x@mbp"));
+            let words: Vec<&str> = (0..6).map(|_| WORDS[r.below(WORDS.len())]).collect();
+            e.body = Some(format!("{} ({i})", words.join(" ")));
+            e.data = json!({ "repo": "o/api", "subject": format!("note {i}"), "type": "convention", "cites": [] });
+            if !live.is_empty() && r.chance(16) {
+                let j = r.below(live.len());
+                e.replaces = Some(live.swap_remove(j));
+            }
+            let s = sign(&e, key, docket, node, seq);
+            live.push(s.id.clone());
+            (s, e)
+        };
+        for i in 0..n {
+            let it = mk(i, &mut r, &mut live, i as i64 + 2);
+            all.push(it);
+        }
+        let refs: Vec<(&Stored, &Entry)> = all.iter().map(|(s, e)| (s, e)).collect();
+        let t = std::time::Instant::now();
+        let cold = store(&w);
+        project_all(cold.conn(), &refs, &w.signers).unwrap();
+        let seed = t.elapsed();
+        let t = std::time::Instant::now();
+        let batched = store(&w);
+        for chunk in refs.chunks(crate::store::BATCH_MAX) {
+            project_all(batched.conn(), chunk, &w.signers).unwrap();
+        }
+        let follow = t.elapsed();
+        let mut one = Vec::new();
+        for k in 0..30 {
+            let (s, e) = mk(n + k, &mut r, &mut live, (n + k) as i64 + 2);
+            let t = std::time::Instant::now();
+            project_all(cold.conn(), &[(&s, &e)], &w.signers).unwrap();
+            one.push(t.elapsed().as_secs_f64() * 1e3);
+        }
+        one.sort_by(f64::total_cmp);
+        let (versions, alive): (i64, i64) = cold.conn().query_row("SELECT COUNT(*), SUM(expired_at IS NULL) FROM memory", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        // Every key off the roster: every version decided again, and changed.
+        let t = std::time::Instant::now();
+        project_all(cold.conn(), &[], &Signers::of(&[], &[], "mbp")).unwrap();
+        let roster = t.elapsed();
+        println!(
+            "fold of {n} entries in one repo ({versions} versions, {alive} live): cold seed {:.0} ms in one batch, {:.0} ms in batches of {}; one arriving median {:.1} / max {:.1} ms; the roster moving {:.0} ms",
+            seed.as_secs_f64() * 1e3,
+            follow.as_secs_f64() * 1e3,
+            crate::store::BATCH_MAX,
+            one[one.len() / 2],
+            one[one.len() - 1],
+            roster.as_secs_f64() * 1e3
+        );
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn put(w: &World, s: &Store, who: usize, docket: &str, seq: i64, body: Option<&str>, data: Value, replaces: Option<&str>) -> String {
         let (node, _, typ, key) = &w.keys[who];
@@ -2591,12 +2750,17 @@ mod fold {
     fn a_key_signs_for_its_own_node_only() {
         let w = world();
         let mbp_owner = w.keys[MBP_OWNER].3.keyid();
-        assert_eq!(w.signers.role(&mbp_owner, "mbp"), "person");
-        assert_eq!(w.signers.role(&mbp_owner, "studio"), "unknown");
-        assert_eq!(w.signers.role(&w.keys[STUDIO_AGENT].3.keyid(), "studio"), "agent");
+        let at = "2026-12-10T10:00:00.000Z";
+        assert_eq!(w.signers.role(&mbp_owner, "mbp", at), "person");
+        assert_eq!(w.signers.role(&mbp_owner, "studio", at), "unknown");
+        let studio_agent = w.keys[STUDIO_AGENT].3.keyid();
+        assert_eq!(w.signers.role(&studio_agent, "studio", at), "agent");
+        // Revoked: what it signed before stands; what says it came after doesn't.
+        let rev = w.signers.clone().revoked(&studio_agent, "2026-12-10T10:03:00.000Z");
+        assert_eq!((rev.role(&studio_agent, "studio", at), rev.role(&studio_agent, "studio", "2026-12-10T10:04:00.000Z")), ("agent", "unknown"));
         // A hub in no fleet: its own keys by name, on its own strand only.
         let own = Signers::of(&[], &[("k1", "owner"), ("k2", "agent")], "local");
-        assert_eq!((own.role("k1", "local"), own.role("k2", "local"), own.role("k1", "mbp"), own.role("k3", "local")), ("person", "agent", "unknown", "unknown"));
+        assert_eq!((own.role("k1", "local", at), own.role("k2", "local", at), own.role("k1", "mbp", at), own.role("k3", "local", at)), ("person", "agent", "unknown", "unknown"));
     }
 }
 
@@ -2620,11 +2784,22 @@ mod across {
     }
 
     fn two() -> Two {
-        let core = test_core();
+        use crate::fleet::roster::tests::{Log, key_data};
+        let mut core = test_core();
         let (owner, agent) = (Key::generate("owner"), Key::generate("agent-codex@local"));
-        let mut signers = Signers::load(&core.store);
-        signers.roster.insert(owner.keyid(), ("studio".into(), "owner".into()));
-        signers.roster.insert(agent.keyid(), ("studio".into(), "agent".into()));
+        // The fleet log names studio and its keys, as a follower holds it.
+        let (mut log, _) = Log::fleet(&[]);
+        log.push("node", json!({ "node": "studio", "prefix": "S", "added_by": "root" })).unwrap();
+        for (u, k) in [("owner", &owner), ("agent", &agent)] {
+            let d = key_data(&log.roster.id, "studio", u, k);
+            log.push("key", d).unwrap();
+        }
+        for s in &log.entries {
+            let e = s.entry().unwrap();
+            core.store.insert_ordered(s, &e.kind, &e.at, "", |_, _| None).unwrap();
+        }
+        let signers = Signers::load(&core.store);
+        assert_eq!(signers.role(&agent.keyid(), "studio", "2026-12-10T10:00:00.000Z"), "agent");
         let mut t = Two { core, owner, agent, signers, seq: 0 };
         let open =
             Entry::new("S-1", "open", "2026-12-10T09:00:00.000Z", Actor::new("hub", "hub@studio")).body("Memory: o/api").data(json!({ "protocol": "none", "memory": "o/api" }));
@@ -2648,6 +2823,8 @@ mod across {
                     params![s.seq, s.id, e.kind, e.at, key.keyid(), s.envelope],
                 )
                 .unwrap();
+            // As after_batch does: who signed what, as the store says now.
+            self.signers = Signers::load(&self.core.store);
             project_all(self.core.store.conn(), &[(&s, e)], &self.signers).unwrap();
             id
         }
