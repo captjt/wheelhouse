@@ -277,16 +277,22 @@ where a policy says otherwise, name the repos instead
 (`memory:you/side-project`).
 
 An agent's docket names no repo on the record. `owner/name` serves it
-by the repo of its home folder (where its agent works) on this Mac: the
-folder's git remote, read off the hub's lock every 30 seconds, once per
-folder, and kept in the store, so a hub that starts again serves the
-same at once. Until it's known, nothing of the docket goes: not its
-entries, its asks, its Inbox items or its pushes. A folder that isn't a
-git repo, a repo with no `owner/name` remote, or a folder on another
-machine (a Rex host's) is served only by `*`. When the agent moves to
-another folder, what's served moves with it. `wh fleet repos --mine
-OWNER` lists this Mac's open dockets by repo, yours apart from the
-rest, and which are served now, to choose from. A Mac serves only its own strand, never what it
+by the repos of the folders its agents worked in on this Mac: every
+folder, of every agent it had, on it now or not, each folder's repo
+served. Each folder's git remote is read off the hub's lock, and read
+again every 10 minutes, so a remote that moves (`git remote set-url`, a
+clone of another owner's repo in its place, a folder that becomes a
+repo) moves what's served. Each docket's folders and each folder's repo
+are kept in the store, so a hub that starts again serves the same at
+once. Until every folder's repo is known, nothing of the docket goes:
+not its entries, its asks, its Inbox items or its pushes. A folder that
+isn't a git repo, a repo with no `owner/name` remote, or a folder on
+another machine (a Rex host's) is served only by `*`. An agent that
+joins from a work repo's folder, or an agent that moves there, stops
+the docket being served from that moment, and it stays so after the
+agent leaves or moves back: what it did there is on the docket. `wh
+fleet repos --mine OWNER` lists this Mac's open dockets by repo, yours
+apart from the rest, and which are served now, to choose from. A Mac serves only its own strand, never what it
 holds of a peer's, and only the files a served entry names. A change to
 `fleet.serve` takes effect at once; a peer asks for what it hasn't got
 from its inventory.
@@ -377,7 +383,9 @@ what both name is the entry the receiving hub wrote of it, which it says
 when it takes the message. The Mac that sent one keeps which of its panes
 sent it, by that entry, for 30 days (`fleet_sent`). A reply from the
 other Mac must name one of those entries, and goes only to that pane,
-while it's still an agent's on a docket served to that Mac, or to you.
+while it's still an agent's on the docket it sent it from, served to
+that Mac, or to you. A pane that's another docket's agent now never
+gets it.
 Anything else is refused, the same way as an entry that doesn't exist,
 so a peer can only answer what it was sent: at most 5 replies by one
 message, and at most 20 messages, replies and lines typed in a minute
@@ -467,7 +475,8 @@ app, and more:
   (approve, deny, a question's answer, a message typed in) carries a
   nonce and when it expires. The app makes the nonce for each press; the
   hub makes one when an app doesn't. A nonce this hub has taken from that
-  Mac before is refused, whatever came of it then, after a restart too.
+  Mac in the last day is refused, whatever came of it then, after a
+  restart too, whatever expiry it carries the second time.
   So the same press, sent again or replayed, goes in once at most. A new
   press is a new answer: after "can't say whether it went in", look at
   the pane before pressing again. An approve, a pick or a reply is
@@ -635,6 +644,12 @@ Each Mac's hub pushes to the phones subscribed to it. With
 `fleet.phone_origin` set to one Mac (`studio`) on both, the phone needs
 only that Mac's app: the Studio is the phone's origin.
 
+- **Each Mac says where its pushes go**, in its `hello`, and says
+  again at once when that changes. Until a Mac says it pushes through
+  the origin, the origin pushes that Mac's asks itself, as when it's
+  unset, and takes no push from it (that would be twice). So setting
+  one Mac first, or only one, loses nothing: the phone hears each ask
+  as it did before.
 - **A Mac sends it what it serves it.** A push about one of the MacBook
   Pro's dockets that it serves the Studio goes to the Studio's
   `/fleet/v1/push`, signed, as `{docket, kind, title, body}`. The Studio
@@ -645,10 +660,12 @@ only that Mac's app: the Studio is the phone's origin.
   (its computer name, from `hello`, cut to 40 characters; the node id
   when it says none). It pushes only while its notifications are on;
   otherwise it refuses.
-- **Otherwise from the Mac itself.** When the Studio is asleep, or
-  refuses, the MacBook Pro pushes it to its own phones, as before. When
-  the Studio took it and didn't answer, it doesn't, since it may have
-  gone: a push twice is worse than one late. A docket it doesn't serve
+- **Otherwise from the Mac itself.** When the Studio is asleep,
+  refuses, or says no phone of its took it (none subscribed there, or
+  every push service refused it), the MacBook Pro pushes it to its own
+  phones, as before. When the Studio took it and didn't answer, or says
+  a push service may have it (asked, with no answer), it doesn't: a push
+  twice is worse than one late. A docket it doesn't serve
   the Studio (a work repo's) is pushed only from the MacBook Pro: so
   keep its app on the phone too.
 - **Each push from one Mac.** A Mac doesn't push about another Mac's
@@ -657,7 +674,9 @@ only that Mac's app: the Studio is the phone's origin.
   60 seconds (longer than the 30 the apps wait, so a blip doesn't push)
   with asks waiting, the origin pushes once: "MacBook Pro asleep with 2
   asks waiting". Again only after it's heard from and quiet again; never
-  as the hub starts.
+  as the hub starts. The quiet counts only while the origin itself was
+  awake: a Studio waking from its own sleep doesn't take the MacBook Pro
+  for asleep.
 - Each push sent through the origin is counted in `wh fleet`'s writes
   (`push`: sent, asleep, refused, unknown, and `here` when it went from
   this Mac instead). Settings → Notifications says where pushes go.

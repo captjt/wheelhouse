@@ -1774,7 +1774,9 @@ struct ReplyMsg {
 fn sent_to_peer(shared: &Shared, node: &str, v: &Value, from: &crate::messages::Caller) {
     let Some(entry) = v["entry"].as_str().filter(|e| e.len() <= 80 && e.starts_with("sha256:")) else { return };
     let core = shared.lock();
-    if let Err(e) = crate::fleet::store::sent_put(core.store.conn(), node, entry, &from.addr, from.block.as_deref(), crate::fleet::link::now_ms()) {
+    // The docket its pane is on now: a reply reaches the pane only while it still is.
+    let docket = from.block.as_deref().and_then(|b| crate::agents::docket_of(&core, b));
+    if let Err(e) = crate::fleet::store::sent_put(core.store.conn(), node, entry, &from.addr, from.block.as_deref(), docket.as_deref(), crate::fleet::link::now_ms()) {
         say!("fleet: a reply from {node} to that message won't find its way back: {e:#}");
     }
 }

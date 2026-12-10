@@ -809,6 +809,13 @@ mod fleet_tests {
         let (st, v) = push(ask(&d1, 1)).await;
         assert_eq!((st, v["error"].as_str()), (StatusCode::SERVICE_UNAVAILABLE, Some("notifications are off on studio")));
         unsafe { std::env::set_var("WH_PUSH_SINK", &sink) };
+        // mbp hasn't said it pushes through the studio: the studio pushes
+        // mbp's asks itself, as before, so it takes none from it (twice).
+        let (st, v) = push(ask(&d1, 2)).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{v}");
+        assert_eq!(route(&shared.lock(), Some(&d1)), Route::Here, "set on the studio alone: mbp's asks still pushed here");
+        let says = |origin: Option<&str>| crate::fleet::store::Peer { node: "mbp".into(), hello: Some(serde_json::json!({ "phone_origin": origin })), ..Default::default() };
+        crate::fleet::store::peer_put(shared.lock().store.conn(), &says(Some("studio"))).unwrap();
         // Only mbp's own dockets held here: not the studio's, not one it doesn't hold.
         for d in [s1.as_str(), "D-99", "F-0"] {
             let (st, v) = push(ask(d, 2)).await;
@@ -848,15 +855,36 @@ mod fleet_tests {
         assert_eq!(lines().len(), 5);
         // No push service was contacted, for any of them.
         assert!(tokio::time::timeout(std::time::Duration::from_millis(200), service.accept()).await.is_err(), "the push service was contacted");
+        // No phone on the studio: it says none took it, so mbp pushes it itself.
+        shared.lock().link.pushes_by.clear();
+        shared.lock().store.push_unsubscribe_all().unwrap();
+        let (st, v) = push(ask(&d1, 10)).await;
+        assert_eq!((st, &v), (StatusCode::OK, &serde_json::json!({ "sent": 0, "unsure": 0 })));
+        assert_eq!(crate::push::outcome(&Ok(v)), "refused");
+        for (v, o) in [
+            (serde_json::json!({ "sent": 1, "unsure": 0 }), "sent"),
+            (serde_json::json!({ "sent": 0, "unsure": 1 }), "unknown"),
+            (serde_json::json!({}), "unknown"),
+            (serde_json::json!({ "sent": "1" }), "unknown"),
+        ] {
+            assert_eq!(crate::push::outcome(&Ok(v.clone())), o, "{v}");
+        }
+        assert_eq!(crate::push::outcome(&Err(anyhow::anyhow!("409"))), "refused");
 
-        // Where a push goes. The studio, the origin: its own here; mbp's
-        // dockets are mbp's to push (through it), never pushed here twice.
+        // Where a push goes. The studio, the origin: its own here; mbp's,
+        // once mbp says it pushes them through it, mbp's to push, never here twice.
         {
             let core = shared.lock();
             assert_eq!(route(&core, Some(&s1)), Route::Here);
             assert_eq!(route(&core, Some(&d1)), Route::Not);
             assert_eq!(route(&core, None), Route::Here);
         }
+        // mbp unset again: pushed here once its hello says so.
+        crate::fleet::store::peer_put(shared.lock().store.conn(), &says(None)).unwrap();
+        assert_eq!(route(&shared.lock(), Some(&d1)), Route::Here);
+        let (st, _) = push(ask(&d1, 11)).await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        crate::fleet::store::peer_put(shared.lock().store.conn(), &says(Some("studio"))).unwrap();
         {
             // Unset: another Mac's asks are pushed here, as before the origin.
             let mut core = shared.lock();
@@ -924,6 +952,15 @@ mod fleet_tests {
             crate::fleet::presence::heard(&mut core, "mbp");
             let heard = core.link.presence["mbp"].last_heard.unwrap();
             assert!(crate::fleet::presence::asleep_push(&mut core, "mbp", heard + 60_000).is_some());
+            // This hub slept itself (a gap far over its poll): mbp's quiet
+            // counts from its waking, not from before.
+            crate::fleet::presence::heard(&mut core, "mbp");
+            let heard = core.link.presence["mbp"].last_heard.unwrap();
+            crate::fleet::presence::watching(&mut core, "mbp", Some(heard), heard + 5_000);
+            crate::fleet::presence::watching(&mut core, "mbp", Some(heard + 5_000), heard + 3_600_000);
+            assert!(crate::fleet::presence::asleep_push(&mut core, "mbp", heard + 3_600_000).is_none(), "the studio just woke");
+            assert!(crate::fleet::presence::asleep_push(&mut core, "mbp", heard + 3_659_000).is_none());
+            assert!(crate::fleet::presence::asleep_push(&mut core, "mbp", heard + 3_660_000).is_some(), "quiet a minute since it woke");
             // No asks waiting: nothing to say.
             crate::fleet::presence::heard(&mut core, "mbp");
             core.link.presence.get_mut("mbp").unwrap().asks = Some(0);
@@ -1010,11 +1047,8 @@ mod fleet_tests {
         assert!(told, "a peer's long poll hears what's served now");
         {
             let core = shared.lock();
-            let r = |d: &str| core.link.repos.get(d).map(|r| r.repo.clone());
-            assert_eq!(
-                (r(&d_mine), r(&d_work), r(&d_plain), r(&d_bare), r(&d_host)),
-                (Some(Some("captjt/tool".into())), Some(Some("corp/secret".into())), Some(None), Some(None), None)
-            );
+            let r = |c: &str| core.link.repos.folders.get(c).map(|r| r.repo.clone());
+            assert_eq!((r(&mine), r(&work), r(&plain), r(&bare)), (Some(Some("captjt/tool".into())), Some(Some("corp/secret".into())), Some(None), Some(None)));
             // Kept in the store: a hub that starts again serves the same at once.
             assert_eq!(crate::fleet::link::load_repos(&core.store), core.link.repos);
         }
@@ -1031,10 +1065,58 @@ mod fleet_tests {
         assert!(!served(&d_mine), "the folder moved: not known for it yet");
         crate::fleet::link::learn_repos(&shared).await;
         assert!(!served(&d_mine), "corp/secret isn't captjt/*");
+        // Moved back: it was worked in the work repo, so it stays unserved.
+        shared
+            .lock()
+            .append(&d_mine, "claim", &Who::Hub, None, serde_json::json!({ "session": "s-3", "agent": { "app": "claude-code", "host": "local", "block": "b1", "cwd": mine } }))
+            .unwrap();
+        crate::fleet::link::learn_repos(&shared).await;
+        assert!(!served(&d_mine), "once worked in corp/secret, not served by captjt/*");
+        // An agent from the work repo joins a served docket while its first
+        // agent's still on: not served from that moment, nor once it leaves.
+        let d_join = shared.lock().open(&Who::Hub, "Joined", agent(&mine, "local", "b6")).unwrap();
+        crate::fleet::link::learn_repos(&shared).await;
+        assert!(served(&d_join));
+        let join = |cwd: &str| serde_json::json!({ "session": "s-9", "agent": { "app": "codex", "host": "local", "block": "b7", "cwd": cwd } });
+        shared.lock().append(&d_join, "claim", &Who::Hub, None, join(&work)).unwrap();
+        assert!(!served(&d_join), "a work repo's agent on it");
+        shared.lock().append(&d_join, "release", &Who::Hub, None, serde_json::json!({ "block": "b7" })).unwrap();
+        crate::fleet::link::learn_repos(&shared).await;
+        assert!(!served(&d_join), "its work agent gone, what it did stays");
+        // A reloaded hub keeps each docket's folders.
+        {
+            let core = shared.lock();
+            assert_eq!(crate::fleet::link::load_repos(&core.store), core.link.repos);
+        }
+        // A remote that moves moves what's served, once read again (10 min).
+        let d_fresh = shared.lock().open(&Who::Hub, "Fresh", agent(&mine, "local", "b8")).unwrap();
+        crate::fleet::link::learn_repos(&shared).await;
+        assert!(served(&d_fresh));
+        git(std::path::Path::new(&mine), &["remote", "set-url", "origin", "git@github.com:corp/tool.git"]);
+        crate::fleet::link::learn_repos(&shared).await;
+        assert!(served(&d_fresh), "read again only after 10 minutes");
+        let age = |shared: &Shared, c: &str| shared.lock().link.repos.folders.get_mut(c).unwrap().at -= crate::fleet::link::REPO_FRESH_MS;
+        age(&shared, &mine);
+        crate::fleet::link::learn_repos(&shared).await;
+        assert!(!served(&d_fresh), "corp/tool now: not served");
+        // A folder that becomes a repo is served once read again.
+        git(std::path::Path::new(&plain), &["init", "-q"]);
+        git(std::path::Path::new(&plain), &["remote", "add", "origin", "https://github.com/captjt/notes"]);
+        age(&shared, &plain);
+        crate::fleet::link::learn_repos(&shared).await;
+        assert!(served(&d_plain), "captjt/notes now");
         // What to choose from: each repo with its open dockets, and what's served.
         let v = crate::fleet::link::repos(&shared.lock()).unwrap();
-        assert_eq!(v["repos"], serde_json::json!([{ "repo": "corp/secret", "owner": "corp", "open": 2, "served": 0 }]), "{v}");
-        assert_eq!(v["unknown"], 3);
+        assert_eq!(
+            v["repos"],
+            serde_json::json!([
+                { "repo": "captjt/notes", "owner": "captjt", "open": 1, "served": 1 },
+                { "repo": "corp/secret", "owner": "corp", "open": 3, "served": 0 },
+                { "repo": "corp/tool", "owner": "corp", "open": 3, "served": 0 }
+            ]),
+            "{v}"
+        );
+        assert_eq!(v["unknown"], 2);
     }
 
     /// A strand stopped for a key the fleet log didn't name follows again
@@ -1575,7 +1657,13 @@ mod fleet_tests {
         let (st, _) = post(reply("not-an-entry")).await;
         assert_eq!(st, StatusCode::NOT_FOUND);
         let now = crate::fleet::link::now_ms();
-        let sent = |e: &str, addr: &str, block: Option<&str>, at: i64| crate::fleet::store::sent_put(shared.lock().store.conn(), "mbp", e, addr, block, at).unwrap();
+        let sent_from = |e: &str, addr: &str, block: Option<&str>, docket: Option<&str>, at: i64| {
+            crate::fleet::store::sent_put(shared.lock().store.conn(), "mbp", e, addr, block, docket, at).unwrap()
+        };
+        let sent = |e: &str, addr: &str, block: Option<&str>, at: i64| {
+            let docket = block.and_then(|b| crate::agents::docket_of(&shared.lock(), b));
+            sent_from(e, addr, block, docket.as_deref(), at)
+        };
         let e1 = format!("sha256:{}", "01".repeat(32));
         sent(&e1, "s1/agent", Some("b-a"), now);
         let (st, v) = post(reply(&e1)).await;
@@ -1599,6 +1687,12 @@ mod fleet_tests {
         let e4 = format!("sha256:{}", "04".repeat(32));
         sent(&e4, "s1/agent", Some("b-a"), now - crate::fleet::store::SENT_KEEP_MS - 1000);
         assert_eq!(post(reply(&e4)).await.0, StatusCode::NOT_FOUND);
+        // Sent from that pane while it was on another docket: its agent now
+        // never sent it, so it isn't typed there.
+        let e0 = format!("sha256:{}", "0f".repeat(32));
+        sent_from(&e0, "s1/agent", Some("b-a"), Some("S-999"), now);
+        let (st, v) = post(reply(&e0)).await;
+        assert_eq!((st, v["error"].as_str()), (StatusCode::NOT_FOUND, Some("the pane that sent that message isn't open now")));
         // You sent it: it's open in your Inbox.
         let e5 = format!("sha256:{}", "05".repeat(32));
         sent(&e5, crate::messages::ME, None, now);

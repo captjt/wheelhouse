@@ -396,6 +396,11 @@ async fn pass(shared: &Shared, node: &str) -> Result<()> {
             // Hello again, which compares each strand with the inventory.
             return Ok(());
         }
+        // Where its pushes go moved: hello again, so this Mac knows whose
+        // asks it pushes.
+        if h["phone_origin"] != page["phone_origin"] {
+            return Ok(());
+        }
     }
 }
 

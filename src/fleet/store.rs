@@ -65,6 +65,7 @@ CREATE TABLE IF NOT EXISTS fleet_sent (  -- messages this hub sent a peer for on
   entry TEXT NOT NULL,       -- the id of the entry the peer wrote of it, as the peer said: what a reply names
   addr TEXT NOT NULL,        -- who here sent it: a pane's address, or me
   block TEXT,                -- the sending pane, when it was an agent's
+  docket TEXT,               -- the docket that pane was on: a reply reaches it only while it still is
   at INTEGER NOT NULL,       -- when, ms: forgotten after 30 days
   replies INTEGER NOT NULL DEFAULT 0,  -- replies the peer delivered by it: at most REPLIES_PER_MESSAGE
   PRIMARY KEY (node, entry)
@@ -268,8 +269,19 @@ pub fn files_catch_up(c: &mut Connection) -> Result<usize> {
 /// Keep a peer's request that writes, as `what` it signed: false when it's
 /// kept already (a replay). Older ones than `keep_ms` are forgotten.
 pub fn seen_put(c: &Connection, what: &str, now_ms: i64, keep_ms: i64) -> Result<bool> {
-    c.execute("DELETE FROM fleet_seen WHERE at < ?1", params![now_ms - keep_ms])?;
+    c.execute("DELETE FROM fleet_seen WHERE at < ?1 AND what NOT LIKE 'nonce:%'", params![now_ms - keep_ms])?;
     Ok(c.execute("INSERT OR IGNORE INTO fleet_seen (what, at) VALUES (?1, ?2)", params![what, now_ms])? == 1)
+}
+
+/// How long an answer's nonce stays spent: far past any retry of one press,
+/// whatever expiry the Mac that sends it stamps on it again.
+pub const NONCE_KEEP_MS: i64 = 24 * 3600 * 1000;
+
+/// Spend a peer's nonce: false when it was spent already, in the last
+/// [`NONCE_KEEP_MS`]. Kept apart from signatures, which go sooner.
+pub fn nonce_spend(c: &Connection, node: &str, nonce: &str, now_ms: i64) -> Result<bool> {
+    c.execute("DELETE FROM fleet_seen WHERE at < ?1 AND what LIKE 'nonce:%'", params![now_ms - NONCE_KEEP_MS])?;
+    Ok(c.execute("INSERT OR IGNORE INTO fleet_seen (what, at) VALUES (?1, ?2)", params![format!("nonce:{node}:{nonce}"), now_ms])? == 1)
 }
 
 // ---- messages sent to peers ----
@@ -281,11 +293,11 @@ const SENT_MAX: i64 = 10_000;
 
 /// Keep that one of this hub's panes (or you) sent `node` a message it wrote
 /// as `entry`: a reply naming `entry` goes to it, and only to it.
-pub fn sent_put(c: &Connection, node: &str, entry: &str, addr: &str, block: Option<&str>, now_ms: i64) -> Result<()> {
+pub fn sent_put(c: &Connection, node: &str, entry: &str, addr: &str, block: Option<&str>, docket: Option<&str>, now_ms: i64) -> Result<()> {
     c.execute("DELETE FROM fleet_sent WHERE at < ?1", params![now_ms - SENT_KEEP_MS])?;
     // The first one kept: a peer naming an entry again doesn't move who it
     // reaches, nor give it its replies back.
-    c.execute("INSERT OR IGNORE INTO fleet_sent (node, entry, addr, block, at) VALUES (?1, ?2, ?3, ?4, ?5)", params![node, entry, addr, block, now_ms])?;
+    c.execute("INSERT OR IGNORE INTO fleet_sent (node, entry, addr, block, docket, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![node, entry, addr, block, docket, now_ms])?;
     c.execute("DELETE FROM fleet_sent WHERE rowid NOT IN (SELECT rowid FROM fleet_sent ORDER BY at DESC LIMIT ?1)", params![SENT_MAX])?;
     Ok(())
 }
@@ -300,11 +312,17 @@ pub fn sent_reply(c: &Connection, node: &str, entry: &str) -> Result<bool> {
     Ok(c.execute("UPDATE fleet_sent SET replies = replies + 1 WHERE node = ?1 AND entry = ?2 AND replies < ?3", params![node, entry, REPLIES_PER_MESSAGE])? == 1)
 }
 
+/// Who sent a message to a peer: its address, its pane, and the docket
+/// that pane was on.
+pub type SentBy = (String, Option<String>, Option<String>);
+
 /// Who here sent `node` the message it wrote as `entry`, if anyone did
-/// within [`SENT_KEEP_MS`]: `(addr, block)`.
-pub fn sent_get(c: &Connection, node: &str, entry: &str, now_ms: i64) -> Result<Option<(String, Option<String>)>> {
-    Ok(c.query_row("SELECT addr, block FROM fleet_sent WHERE node = ?1 AND entry = ?2 AND at >= ?3", params![node, entry, now_ms - SENT_KEEP_MS], |r| Ok((r.get(0)?, r.get(1)?)))
-        .optional()?)
+/// within [`SENT_KEEP_MS`].
+pub fn sent_get(c: &Connection, node: &str, entry: &str, now_ms: i64) -> Result<Option<SentBy>> {
+    Ok(c.query_row("SELECT addr, block, docket FROM fleet_sent WHERE node = ?1 AND entry = ?2 AND at >= ?3", params![node, entry, now_ms - SENT_KEEP_MS], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+    })
+    .optional()?)
 }
 
 // ---- peers ----
@@ -597,6 +615,12 @@ mod tests {
         assert!(seen_put(&c, "k\nabc", 700_000, 600_000).unwrap());
         let n: i64 = c.query_row("SELECT COUNT(*) FROM fleet_seen", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 1, "old ones kept");
+        // A nonce stays spent a day, through signatures forgotten in minutes.
+        assert!(nonce_spend(&c, "mbp", "n1", 1_000).unwrap());
+        assert!(seen_put(&c, "k\nxyz", 2 * 3600 * 1000, 600_000).unwrap());
+        assert!(!nonce_spend(&c, "mbp", "n1", 2 * 3600 * 1000).unwrap(), "two hours on: still spent");
+        assert!(nonce_spend(&c, "studio", "n1", 2 * 3600 * 1000).unwrap(), "another Mac's own");
+        assert!(nonce_spend(&c, "mbp", "n1", 1_000 + NONCE_KEEP_MS + 1).unwrap(), "a day on: forgotten");
     }
 
     #[test]

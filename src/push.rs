@@ -46,7 +46,11 @@ pub fn route(core: &crate::hub::Core, docket: Option<&str>) -> Route {
     let Some(origin) = core.link.phone_origin.clone() else { return Route::Here };
     let Some(d) = docket else { return Route::Here };
     if crate::fleet::is_fleet(d) && !core.fleet.owns(d) {
-        return Route::Not;
+        // Another Mac's: it pushes it itself, through the same origin, only
+        // once it says so. Until then (unset there, or not heard), pushed
+        // here as before, so setting one Mac first loses nothing.
+        let theirs = core.link.peer_home(&core.fleet, d).and_then(|n| crate::fleet::link::peer_phone_origin(core, &n));
+        return if theirs.as_deref() == Some(origin.as_str()) { Route::Not } else { Route::Here };
     }
     if core.fleet.node() == Some(origin.as_str()) {
         return Route::Here;
@@ -71,16 +75,12 @@ pub fn route_words(core: &crate::hub::Core, subs: usize) -> Option<String> {
 pub async fn through(shared: &Shared, origin: &str, docket: &str, kind: &str, title: &str, body: &str, note: &Value) {
     let ask = json!({ "docket": docket, "kind": kind, "title": title, "body": body });
     let r = crate::fleet::follow::call(shared, origin, "POST", "/fleet/v1/push", Some(&ask)).await;
-    let outcome = match &r {
-        Ok(_) => "sent",
-        Err(e) if e.downcast_ref::<crate::fleet::follow::Asleep>().is_some() => "asleep",
-        Err(e) if e.downcast_ref::<crate::fleet::follow::NoAnswer>().is_some() => "unknown",
-        Err(_) => "refused",
-    };
+    let outcome = outcome(&r);
     let _ = crate::fleet::store::count_write(shared.lock().store.conn(), docket, origin, kind, "push", outcome);
     if matches!(outcome, "asleep" | "refused") {
-        if let Err(e) = &r {
-            say!("push: not through {origin} ({e:#}): from this Mac");
+        match &r {
+            Err(e) => say!("push: not through {origin} ({e:#}): from this Mac"),
+            Ok(_) => say!("push: no phone on {origin} took it: from this Mac"),
         }
         match send_all(shared, note).await {
             Ok(n) if n > 0 => {
@@ -89,6 +89,21 @@ pub async fn through(shared: &Shared, origin: &str, docket: &str, kind: &str, ti
             Ok(_) => {}
             Err(e) => say!("push: {e:#}"),
         }
+    }
+}
+
+/// What became of a push sent through the origin. Taken by no phone there,
+/// for sure (`refused`, `asleep`): this Mac pushes it from its own. One
+/// that may have reached a phone (`unknown`) is never pushed again.
+pub fn outcome(r: &Result<Value>) -> &'static str {
+    let n = |v: &Value, k: &str| v[k].as_u64().unwrap_or(0);
+    match r {
+        Ok(v) if n(v, "sent") > 0 => "sent",
+        Ok(v) if n(v, "unsure") > 0 || !v["sent"].is_u64() => "unknown",
+        Ok(_) => "refused",
+        Err(e) if e.downcast_ref::<crate::fleet::follow::Asleep>().is_some() => "asleep",
+        Err(e) if e.downcast_ref::<crate::fleet::follow::NoAnswer>().is_some() => "unknown",
+        Err(_) => "refused",
     }
 }
 
@@ -172,6 +187,20 @@ pub async fn run(shared: Shared) {
 }
 
 pub async fn send_all(shared: &Shared, note: &Value) -> Result<usize> {
+    Ok(send_counted(shared, note).await?.sent)
+}
+
+/// What became of a push to this hub's phones: how many push services took
+/// it, and how many may have (asked, with no answer). An error means none
+/// was sent.
+#[derive(Debug, Default, PartialEq)]
+pub struct Sent {
+    pub sent: usize,
+    pub unsure: usize,
+}
+
+/// [`send_all`], telling a phone that may have it from one that hasn't.
+pub async fn send_counted(shared: &Shared, note: &Value) -> Result<Sent> {
     let (subs, contact) = {
         let core = shared.lock();
         // RFC 8292 wants a contact; the app's own address serves.
@@ -179,21 +208,22 @@ pub async fn send_all(shared: &Shared, note: &Value) -> Result<usize> {
         (core.store.push_subs()?, contact)
     };
     if subs.is_empty() {
-        return Ok(0);
+        return Ok(Sent::default());
     }
     // For tests: written down, and no push service contacted at all.
     if let Some(path) = sink() {
         use std::io::Write;
         let line = json!({ "note": note, "subs": subs.len(), "at": crate::time::now_ms() });
         std::fs::OpenOptions::new().create(true).append(true).open(&path)?.write_all(format!("{line}\n").as_bytes())?;
-        return Ok(subs.len());
+        return Ok(Sent { sent: subs.len(), unsure: 0 });
     }
     let kp = vapid()?;
     let client = reqwest::Client::builder().timeout(Duration::from_secs(15)).build()?;
     let body = serde_json::to_vec(note)?;
-    let mut sent = 0;
+    let mut out = Sent::default();
     for (endpoint, p256dh, auth) in subs {
-        let outcome = async {
+        // Made here, or not at all; then asked, answered or not.
+        let request = (|| {
             let ua_public = PublicKey::from_sec1_bytes(&B64.decode(&p256dh)?)?;
             let raw = B64.decode(&auth)?;
             anyhow::ensure!(raw.len() == 16, "a subscription's auth key isn't 16 bytes");
@@ -201,29 +231,38 @@ pub async fn send_all(shared: &Shared, note: &Value) -> Result<usize> {
             let request =
                 WebPushBuilder::new(endpoint.parse()?, ua_public, ua_auth).with_valid_duration(Duration::from_secs(3600)).with_vapid(&kp, &contact).build(body.clone())?;
             let request: reqwest::Request = request.try_into()?;
-            anyhow::Ok(client.execute(request).await?.status())
-        }
-        .await;
+            anyhow::Ok(request)
+        })();
+        let outcome = match request {
+            // Not connected: no push service has it. Anything later may have.
+            Ok(r) => client.execute(r).await.map(|r| r.status()).map_err(|e| (!e.is_connect(), anyhow::Error::from(e))),
+            Err(e) => Err((false, e)),
+        };
+        // Once a push may have gone, what's kept of it never fails the rest.
         let mut core = shared.lock();
-        match outcome {
+        let kept = match outcome {
             Ok(s) if s.is_success() => {
-                sent += 1;
-                core.store.push_result(&endpoint, true)?;
+                out.sent += 1;
+                core.store.push_result(&endpoint, true)
             }
             // The device unsubscribed or the subscription expired.
             Ok(s) if s.as_u16() == 404 || s.as_u16() == 410 => {
                 say!("push: dropping a subscription the push service no longer knows ({s})");
-                core.store.push_unsubscribe(&endpoint)?;
+                core.store.push_unsubscribe(&endpoint)
             }
             Ok(s) => {
                 say!("push: {s} from the push service");
-                core.store.push_result(&endpoint, false)?;
+                core.store.push_result(&endpoint, false)
             }
-            Err(e) => {
+            Err((asked, e)) => {
                 say!("push: {e:#}");
-                core.store.push_result(&endpoint, false)?;
+                out.unsure += usize::from(asked);
+                core.store.push_result(&endpoint, false)
             }
+        };
+        if let Err(e) = kept {
+            say!("push: {e:#}");
         }
     }
-    Ok(sent)
+    Ok(out)
 }

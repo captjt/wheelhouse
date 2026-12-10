@@ -338,13 +338,16 @@ pub fn live_from(node: &str, answers: bool, v: &Value) -> Option<Live> {
 /// here, each pane once.
 pub fn feed_from(core: &Core, node: &str, v: &Value) -> Feed {
     let answers = v["answers"] == true;
+    let live = speaks_live(core, node);
     let mut agents: Vec<(String, Live)> = Vec::new();
     for a in v["agents"].as_array().into_iter().flatten().take(MAX_AGENTS) {
         let Some(docket) = a["docket"].as_str().filter(|d| d.len() <= 40) else { continue };
         if core.link.peer_home(&core.fleet, docket).as_deref() != Some(node) || core.store.state(docket).ok().flatten().is_none() {
             continue;
         }
-        let Some(l) = live_from(node, answers, &a["live"]) else { continue };
+        // A Mac that can't take this one's answers yet (an older Wheelhouse)
+        // shows nothing to press: each press would be refused.
+        let Some(l) = live_from(node, answers && live, &a["live"]) else { continue };
         if agents.iter().any(|(_, x)| x.block == l.block) {
             continue;
         }

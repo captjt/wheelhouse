@@ -47,6 +47,10 @@ pub struct Presence {
     /// Whether your phone was told it went quiet with asks waiting, this
     /// time: once per sleep.
     asleep_told: bool,
+    /// Since when this hub has been awake to watch it (Unix ms): a Mac's
+    /// quiet counts only from then, so this hub waking from its own sleep
+    /// doesn't take the other for asleep.
+    watching_since: Option<i64>,
 }
 
 /// How long a Mac is quiet before your phone hears it's asleep with asks
@@ -62,7 +66,8 @@ pub fn asleep_push(core: &mut Core, node: &str, now: i64) -> Option<Value> {
     }
     let p = core.link.presence.get(node)?;
     let asks = p.asks.filter(|n| *n > 0)?;
-    if p.asleep_told || !p.last_heard.is_some_and(|t| now.saturating_sub(t) >= ASLEEP_PUSH_MS) {
+    let quiet_since = p.last_heard.map(|t| t.max(p.watching_since.unwrap_or(t)));
+    if p.asleep_told || !quiet_since.is_some_and(|t| now.saturating_sub(t) >= ASLEEP_PUSH_MS) {
         return None;
     }
     let name = link::peer_name(core, node);
@@ -326,7 +331,7 @@ pub fn items(core: &Core) -> Value {
     for (node, p) in core.link.presence.iter().filter(|(_, p)| !let_go(p, now)) {
         let away = !awake_at(p, now);
         // Whether that Mac takes this one's answers: if not, nothing to press here.
-        let answers = super::answer::takes_answers(core, node);
+        let answers = super::answer::takes_answers(core, node) && super::answer::speaks_live(core, node);
         for m in &p.items.messages {
             let mut m = m.clone();
             m["away"] = json!(away);
@@ -355,9 +360,23 @@ pub fn answered(core: &mut Core, node: &str, entry: &str) {
 }
 
 /// Ask a peer its presence every [`POLL`], for as long as it's a peer.
+/// This hub watching a Mac at `now`, its last look at `last`: a gap far
+/// longer than its poll means this hub slept (a Mac's lid, too), so the
+/// other's quiet is counted from now.
+pub fn watching(core: &mut Core, node: &str, last: Option<i64>, now: i64) {
+    let slept = last.is_none_or(|l| now.saturating_sub(l) > 3 * POLL.as_millis() as i64);
+    // Only for a Mac heard from before: one never heard has no quiet to count.
+    if slept && let Some(p) = core.link.presence.get_mut(node) {
+        p.watching_since = Some(now);
+    }
+}
+
 pub async fn watch(shared: Shared, node: String) {
+    let mut last = None;
     loop {
         let asked = link::now_ms();
+        watching(&mut shared.lock(), &node, last, asked);
+        last = Some(asked);
         let got = super::follow::call_raw(&shared, &node, "GET", "/fleet/v1/presence", None, MAX_PRESENCE).await.ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
         let told = {
             let mut core = shared.lock();

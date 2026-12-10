@@ -137,8 +137,7 @@ fn fresh_once(shared: &Shared, from: &str, sent: i64, nonce: &Value, expires: &V
     answer::fresh(&me, sent, expires, now).map_err(|e| fail(StatusCode::CONFLICT, e))?;
     // Good for 30 s at most by this hub's clock, whatever the sender's says.
     let expires = answer::good_until(expires, now);
-    let spent = !fs::seen_put(core.store.conn(), &format!("nonce:{from}:{nonce}"), link::now_ms(), 2 * wire::WINDOW_MS)
-        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    let spent = !fs::nonce_spend(core.store.conn(), from, nonce, link::now_ms()).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
     if spent {
         return Err(fail(
             StatusCode::CONFLICT,
@@ -484,6 +483,11 @@ async fn push(State(shared): State<Shared>, method: Method, uri: Uri, h: HeaderM
         if !crate::push::on() {
             return Err(fail(StatusCode::SERVICE_UNAVAILABLE, format!("notifications are off on {me}")));
         }
+        // Until its hello says so, this Mac pushes the sender's asks itself
+        // (as when it's unset there): taking this one too would push it twice.
+        if link::peer_phone_origin(&core, &from).as_deref() != Some(me.as_str()) {
+            return Err(fail(StatusCode::CONFLICT, format!("{me} hasn't heard that {from} pushes through it yet: push from your own Mac")));
+        }
         if !matches!(req.kind.as_str(), "needs" | "review" | "build" | "turn" | "message") {
             return Err(fail(StatusCode::BAD_REQUEST, "a push's kind is needs, review, build, turn or message"));
         }
@@ -507,8 +511,10 @@ async fn push(State(shared): State<Shared>, method: Method, uri: Uri, h: HeaderM
         let name = link::peer_name(&core, &from);
         json!({ "title": cut(&format!("{name}: {}", req.title), 120), "body": cut(&req.body, 1000), "tag": format!("{from}:{docket}"), "url": format!("/#/d/{docket}") })
     };
-    let sent = crate::push::send_all(&shared, &note).await.map_err(|e| fail(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
-    ok(json!({ "sent": sent }))
+    // An error is before any phone was asked; otherwise the sender learns
+    // whether one took it, or may have, so it never pushes it twice.
+    let s = crate::push::send_counted(&shared, &note).await.map_err(|e| fail(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
+    ok(json!({ "sent": s.sent, "unsure": s.unsure }))
 }
 
 #[derive(Deserialize)]
@@ -537,17 +543,19 @@ async fn changes(State(shared): State<Shared>, method: Method, uri: Uri, h: Head
     let wait = q.wait.unwrap_or(0).min(30);
     let err = |e: anyhow::Error| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"));
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(wait);
-    let mut first: Option<String> = None;
+    let mut first: Option<(String, Option<String>)> = None;
     loop {
-        let (own, served, mut events) = {
+        let (own, served, origin, mut events) = {
             let core = shared.lock();
-            (core.store.own().to_string(), link::served(&core).map_err(err)?, core.events.subscribe())
+            (core.store.own().to_string(), link::served(&core).map_err(err)?, core.link.phone_origin.clone(), core.events.subscribe())
         };
         let (entries, next) = read(&shared, |c| fs::changes(c, &own, q.after.max(0), limit, |d| served.has(d))).map_err(err)?;
-        // What's served changed while it waited: the peer hears at once.
-        let moved_on = first.get_or_insert_with(|| served.mark()) != &served.mark();
+        // What's served, or where its pushes go, changed while it waited:
+        // the peer hears at once (and says hello again).
+        let now = (served.mark(), origin.clone());
+        let moved_on = first.get_or_insert_with(|| now.clone()) != &now;
         if !entries.is_empty() || moved_on || tokio::time::Instant::now() >= deadline {
-            return ok(json!({ "entries": entries, "next": next, "served": served.mark() }));
+            return ok(json!({ "entries": entries, "next": next, "served": served.mark(), "phone_origin": origin }));
         }
         // Nothing yet: wait for the record to move, or the deadline.
         let moved = async {
@@ -561,7 +569,7 @@ async fn changes(State(shared): State<Shared>, method: Method, uri: Uri, h: Head
             }
         };
         if tokio::time::timeout_at(deadline, moved).await.is_err() {
-            return ok(json!({ "entries": [], "next": next, "served": served.mark() }));
+            return ok(json!({ "entries": [], "next": next, "served": served.mark(), "phone_origin": origin }));
         }
     }
 }
@@ -697,7 +705,7 @@ async fn message(State(shared): State<Shared>, method: Method, uri: Uri, h: Head
         "reply" => {
             let entry = req["in_reply_to"].as_str().filter(|e| e.len() <= 80 && e.starts_with("sha256:") && e[7..].bytes().all(|b| b.is_ascii_hexdigit())).unwrap_or_default();
             let nothing = || fail(StatusCode::NOT_FOUND, "nothing that message answers is here");
-            let (addr, block) =
+            let (addr, block, sent_on) =
                 fs::sent_get(core.store.conn(), &from, entry, link::now_ms()).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?.ok_or_else(nothing)?;
             // The pane that sent it, if it's still open; or you.
             let to = match &block {
@@ -705,8 +713,10 @@ async fn message(State(shared): State<Shared>, method: Method, uri: Uri, h: Head
                 // On a docket served to the peer now, as a message's must be.
                 Some(b) if core.mirror.panes.get(b).is_some_and(|p| p.is_agent()) => {
                     let served = link::served(&core).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+                    // And on the docket it sent it from: a pane that's another
+                    // docket's agent now never gets the reply.
                     let on = crate::agents::docket_of(&core, b);
-                    if !on.is_some_and(|d| served.has(&d) && core.store.state(&d).ok().flatten().is_some()) {
+                    if on.is_none() || on != sent_on || !on.is_some_and(|d| served.has(&d) && core.store.state(&d).ok().flatten().is_some()) {
                         return Err(fail(StatusCode::NOT_FOUND, "the pane that sent that message isn't open now"));
                     }
                     b.clone()

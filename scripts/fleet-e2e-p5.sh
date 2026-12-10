@@ -214,6 +214,12 @@ for h in mbp studio; do
   api -X POST "$(base "$h")/api/settings" -d '{"fleet": {"phone_origin": "studio", "serve": ["*"]}}' >/dev/null || fail "fleet.phone_origin on $h"
   : >"$t/$h/pushes.jsonl"
 done
+# Each hears the other's: until then each pushes the other's asks itself, as before.
+says_origin() { # hub peer origin-json
+  curl -fsS -H 'x-wheelhouse: 1' "$(base "$1")/api/fleet" | jq -e --arg p "$2" --argjson o "$3" '.fleet.peers[] | select(.node == $p) | .phone_origin == $o' >/dev/null
+}
+until_ "the studio didn't hear mbp pushes through it" says_origin studio mbp '"studio"'
+until_ "mbp didn't hear the studio is the origin" says_origin mbp studio '"studio"'
 MD=$(agent_docket mbp)
 [ -n "$MD" ] || fail "mbp's agent has no docket"
 pushed() { # hub tag: how many pushes with that tag
@@ -228,7 +234,7 @@ jq -s -e --arg g "mbp:$MD" --arg u "/#/d/$MD" '[.[] | select(.note.tag == $g)][0
   fail "the push on the studio: $(cat "$t/studio/pushes.jsonl")"
 sleep 3
 [ "$(pushed mbp "wh-$MD")" = 0 ] || fail "mbp pushed its ask itself too: $(cat "$t/mbp/pushes.jsonl")"
-[ "$(pushed studio "mbp:$MD")" = 1 ] || fail "pushed more than once: $(cat "$t/studio/pushes.jsonl")"
+[ "$(pushed studio "mbp:$MD")" = 1 ] && [ "$(pushed studio "wh-$MD")" = 0 ] || fail "pushed more than once: $(cat "$t/studio/pushes.jsonl")"
 # The studio down: mbp's next ask comes from mbp's own phone list.
 idle_on mbp
 stop studio
@@ -240,7 +246,8 @@ start studio || fail "the studio didn't start again"
 # Undone: each Mac pushes its own again.
 idle_on mbp
 for h in mbp studio; do api -X POST "$(base "$h")/api/settings" -d '{"fleet": {"phone_origin": null}}' >/dev/null || fail "fleet.phone_origin unset on $h"; done
-until_ "mbp still says pushes go through the studio" sh -c "curl -fsS -H 'x-wheelhouse: 1' $(base mbp)/api/fleet | jq -e '.phone_origin == null'"
+until_ "mbp still says pushes go through the studio" sh -c "curl -fsS -H 'x-wheelhouse: 1' $(base mbp)/api/fleet | jq -e '.fleet.in_fleet and .fleet.phone_origin == null'"
+until_ "the studio didn't hear mbp pushes its own again" says_origin studio mbp null
 asks_on_mbp "Tag the release?"
 until_ "mbp didn't push its ask itself once unset: $(cat "$t/mbp/pushes.jsonl")" sh -c "[ \"\$(jq -s --arg g 'wh-$MD' '[.[] | select(.note.tag == \$g)] | length' $t/mbp/pushes.jsonl)\" = 2 ]"
 [ "$(pushed studio "mbp:$MD")" = 1 ] || fail "the studio pushed mbp's ask once unset: $(cat "$t/studio/pushes.jsonl")"
