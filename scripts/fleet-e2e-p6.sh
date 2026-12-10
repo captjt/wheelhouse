@@ -113,8 +113,10 @@ as studio "$wh" verify >"$t/verify" 2>&1 || fail "verify on the studio: $(cat "$
 drop_agent studio block:agent-pen
 ok "asked for and taken back into its worktree on the studio; given back; refused while the studio slept; same heads, both verify"
 
-# Rolling back (WH_E2E_OLD: an older build's wh, say main's): what it makes
-# of dockets whose pen moved. Run by hand; `just e2e` has one build.
+# Rolling back (WH_E2E_OLD: an older build's wh): what it makes of dockets
+# whose pen moved. With WH_E2E_OLD_BRIDGE=1 it's the bridge build (the first
+# whose own dockets are those it opened) or later, and must start on both
+# Macs. Run by hand; `just e2e` has one build.
 if [ -n "${WH_E2E_OLD:-}" ]; then
   step "rolled back to an older build with a pen away: where the docket is only read, it starts, refuses writes on it, and verify fails naming it; where it was written under the pen, it refuses to start; upgraded again, nothing lost"
   as mbp "$wh" pen give "$PD" >/dev/null 2>&1 || fail "the pen to the studio again"
@@ -136,18 +138,28 @@ if [ -n "${WH_E2E_OLD:-}" ]; then
   grep -q "$PD" "$t/verify" || fail "the older build's verify doesn't name $PD: $(cat "$t/verify")"
   old_verify=$(grep -c "$PD" "$t/verify")
   cp "$t/verify" "$t/verify-older"
-  # The studio wrote mbp's docket under its pen: an older build reads those
-  # entries as dockets of its own numbered under D-, and won't start, plainly.
+  # The studio wrote mbp's docket under its pen. The bridge starts, holding it
+  # read only; a build before it reads it as a docket of its own numbered
+  # under D-, and won't start, plainly.
   studio_before=$(db studio "SELECT count(*) || ' ' || COALESCE(MAX(journal), 0) FROM entries")
+  studio_pd=$(db studio "SELECT count(*) FROM entries WHERE docket = '$PD'")
+  studio_up=
   if start studio; then
-    old_studio=started
+    studio_up=1
+    smoved=$(try -X POST "$(base studio)/api/dockets/$PD/note" -d '{"body": "from the older build"}')
+    [ "$smoved" != 200 ] || fail "the older build on the studio wrote $PD"
+    [ "$(db studio "SELECT count(*) FROM entries WHERE docket = '$PD'")" = "$studio_pd" ] || fail "the older build changed $PD on the studio"
+    if as studio "$wh" verify >"$t/verify" 2>&1; then fail "the older build's verify on the studio passed with $PD's pen moved: $(cat "$t/verify")"; fi
+    grep -q "$PD" "$t/verify" || fail "the older build's verify on the studio doesn't name $PD: $(cat "$t/verify")"
+    old_studio="started, refused $PD ($smoved), its verify failed naming $PD"
   else
+    [ -z "${WH_E2E_OLD_BRIDGE:-}" ] || fail "the bridge build didn't start on the studio: $(tail -3 "$t/studio/hub.log")"
     grep -q "fleet.prefix is S, but this store's dockets are numbered under D- (1 docket)" "$t/studio/hub.log" || fail "the older build on the studio failed otherwise: $(tail -3 "$t/studio/hub.log")"
     [ "$(db studio "SELECT count(*) || ' ' || COALESCE(MAX(journal), 0) FROM entries")" = "$studio_before" ] || fail "the older build's refused start wrote on the studio"
     old_studio="refused to start, saying its dockets are numbered under D-, nothing written"
   fi
   stop mbp
-  [ "$old_studio" = started ] && stop studio
+  [ -z "$studio_up" ] || stop studio
   wh=$new
   start mbp || fail "mbp didn't start upgraded again"
   start studio || fail "the studio didn't start upgraded again"
