@@ -10,6 +10,7 @@ approve_from_mbp() { # seen nonce
   try -X POST "$(base mbp)/api/dockets/$SD/approve" -d "$(jq -c --arg n "$2" '.nonce = $n' <<<"$1")"
 }
 nonce() { openssl rand -hex 16; }
+blocked_on_studio_clear() { host_world studio '(.sessions[].windows[].blocks[] | select(.block_id == "block:agent-1") | .records) = [{state: "idle", app: "claude-code"}]'; }
 
 step "approving across Macs: a changed prompt, a reused nonce and an expired call are each refused"
 api -X POST "$(base studio)/api/settings" -d '{"fleet": {"answer": ["mbp"]}}' >/dev/null || fail "fleet.answer on the studio"
@@ -59,7 +60,42 @@ blocked_on_studio "Run the migration?" "$at"
 code=$(approve_from_mbp "$seen" "$n2")
 [ "$code" = 409 ] && jq -e '.error | startswith("studio: This answer was sent already")' "$t/body" >/dev/null || fail "a press sent twice: $code $(cat "$t/body")"
 [ "$(pressed)" = "$(jq -c '. + [{block: "block:agent-1", keys: ["1"]}]' <<<"$before")" ] || fail "a second key went in: $(pressed)"
-blocked_on_studio_clear() { host_world studio '(.sessions[].windows[].blocks[] | select(.block_id == "block:agent-1") | .records) = [{state: "idle", app: "claude-code"}]'; }
 blocked_on_studio_clear
-api -X POST "$(base studio)/api/settings" -d '{"fleet": {"answer": []}}' >/dev/null || fail "fleet.answer emptied on the studio"
 ok "a changed prompt, one asked again, a reused nonce and an expired call refused, nothing pressed; the fresh one pressed once and recorded"
+
+step "presence: a peer unheard for 30 s shows asleep, with when it was last heard; awake again when it answers; display only"
+presence_of() { api "$(base "$1")/api/state" | jq -c --arg n "$2" '.presence[] | select(.node == $n)'; }
+until_ "mbp doesn't show the studio awake: $(presence_of mbp studio)" sh -c "curl -fsS -H 'x-wheelhouse: 1' $(base mbp)/api/state | jq -e '.presence[] | select(.node == \"studio\") | .awake and .last_heard > 0'"
+presence_of studio mbp | jq -e '.awake' >/dev/null || fail "the studio doesn't show mbp awake: $(presence_of studio mbp)"
+# Its asks, as a count: one waits.
+blocked_on_studio "Run the linter?" "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)"
+until_ "mbp doesn't hear one ask waits on the studio: $(presence_of mbp studio)" sh -c "curl -fsS -H 'x-wheelhouse: 1' $(base mbp)/api/state | jq -e '.presence[] | select(.node == \"studio\") | .asks == 1'"
+until_ "mbp doesn't show the studio's prompt: $(live_on_mbp)" shows '.state == "blocked" and .msg == "Run the linter?"'
+stop studio
+t0=$(date +%s)
+for _ in $(seq 100); do
+  presence_of mbp studio | jq -e '.awake | not' >/dev/null && break
+  sleep 0.5
+done
+quiet=$(($(date +%s) - t0))
+presence_of mbp studio | jq -e '(.awake | not) and .last_heard > 0' >/dev/null || fail "the studio still shows awake after ${quiet}s: $(presence_of mbp studio)"
+[ "$quiet" -ge 20 ] || fail "the studio showed asleep after only ${quiet}s"
+said=$(as mbp "$wh" fleet)
+grep -qE "peer studio .* studio is asleep, or off the network \(last heard [0-9]+ s ago\)" <<<"$said" || fail "wh fleet on mbp: $said"
+# Display only: its prompt is still shown, greyed, waiting on it; an answer
+# is still tried (and fails at once, saying when it was last heard).
+shows '.away and .msg == "Run the linter?" and (.answerable | not)' || fail "the studio's prompt while it's asleep: $(live_on_mbp)"
+api "$(base mbp)/api/state" | jq -e --arg d "$SD" '.asks | any(.docket == $d and .node == "studio" and .away)' >/dev/null || fail "not in mbp's asks as away: $(api "$(base mbp)/api/state" | jq -c .asks)"
+asleep_before=$(db mbp "SELECT COUNT(*) FROM fleet_writes WHERE outcome = 'asleep'")
+t0=$(date +%s)
+code=$(try -X POST "$(base mbp)/api/dockets/$SD/send" -d '{"text": "are you there?"}')
+[ "$code" = 503 ] && jq -e '.error | test("^studio is asleep, or off the network \\(last heard [0-9]+ s ago\\)")' "$t/body" >/dev/null || fail "a message while the studio is down: $code $(cat "$t/body")"
+[ $(($(date +%s) - t0)) -le 4 ] || fail "the message to a sleeping studio took $(($(date +%s) - t0))s to fail"
+[ "$(db mbp "SELECT COUNT(*) FROM fleet_writes WHERE outcome = 'asleep'")" -gt "$asleep_before" ] || fail "the try wasn't counted as asleep"
+start studio || fail "the studio didn't start again"
+until_ "mbp doesn't show the studio awake again: $(presence_of mbp studio)" sh -c "curl -fsS -H 'x-wheelhouse: 1' $(base mbp)/api/state | jq -e '.presence[] | select(.node == \"studio\") | .awake'"
+until_ "mbp doesn't show the studio's prompt live again: $(live_on_mbp)" shows '(.away | not) and .state == "blocked"'
+blocked_on_studio_clear
+ok "asleep after ${quiet}s unheard, last heard shown; asks kept greyed; a message tried and failed at once; awake again on its first answer"
+
+api -X POST "$(base studio)/api/settings" -d '{"fleet": {"answer": []}}' >/dev/null || fail "fleet.answer emptied on the studio"

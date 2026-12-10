@@ -226,13 +226,14 @@ until_ "mbp doesn't hold the studio's answers: $(diff <(heads mbp) <(heads studi
 # Asked without a signature, the studio answers nothing.
 code=$(try -X POST "$(base studio)/fleet/v1/answer" -d "{\"docket\": \"$SD\", \"action\": \"send\", \"text\": \"unsigned\"}")
 [ "$code" = 401 ] || fail "an unsigned answer: $code $(cat "$t/body")"
-# Asleep: said plainly, nothing queued, and its agents no longer shown.
+# Asleep: said plainly, nothing queued, and its agents shown as last heard, greyed.
 stop studio
 code=$(try -X POST "$(base mbp)/api/dockets/$SD/deny" -d "$seen")
-[ "$code" = 503 ] && jq -e '.error | startswith("studio is asleep, or off the network: nothing was sent")' "$t/body" >/dev/null || fail "a deny while the studio is down: $code $(cat "$t/body")"
-until_ "mbp still shows the studio's agents while it's asleep: $(live_on_mbp)" sh -c "[ \"\$(curl -fsS -H 'x-wheelhouse: 1' $(base mbp)/api/state | jq -c --arg d $SD '.dockets[] | select(.id == \$d) | .live')\" = null ]"
+[ "$code" = 503 ] && jq -e '.error | test("^studio is asleep, or off the network \\(last heard [0-9]+ s ago\\): nothing was sent")' "$t/body" >/dev/null || fail "a deny while the studio is down: $code $(cat "$t/body")"
+# What it last said stays, greyed, waiting on it: nothing to press.
+until_ "mbp doesn't show the studio's agent as away: $(live_on_mbp)" shows '.away and .stale and (.answerable | not) and (.steer | not)'
 start studio || fail "the studio didn't start again"
-until_ "mbp doesn't show the studio's agent again" shows '.state != null'
+until_ "mbp doesn't show the studio's agent again" shows '(.away | not) and .state != null'
 # Taken back: mbp refuses again, saying how.
 api -X POST "$(base studio)/api/settings" -d '{"fleet": {"answer": []}}' >/dev/null || fail "fleet.answer emptied on the studio"
 until_ "mbp still thinks it may answer: $(live_on_mbp)" shows '(.answerable | not) and (.steer | not)'

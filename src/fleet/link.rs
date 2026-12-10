@@ -56,6 +56,8 @@ pub struct Link {
     /// Each peer's agents on the dockets it serves this hub, as its hub
     /// last said: shown with its dockets, answered there (`super::answer`).
     pub agents: BTreeMap<String, super::answer::Feed>,
+    /// Whether each peer is awake, as last heard (`super::presence`).
+    pub presence: BTreeMap<String, super::presence::Presence>,
     /// Their dockets whose agents changed since `/api/state` last looked:
     /// their rows are made again.
     pub agents_moved: std::collections::BTreeSet<String>,
@@ -752,7 +754,9 @@ pub fn status(core: &Core) -> Value {
                     "online": live.online, "skew_ms": live.skew_ms.or(p.skew_ms), "banner": live.banner, "incompatible": live.incompatible,
                     "hello": p.hello, "took": core.link.took.get(&p.node),
                     // Whether its hub takes answers from this Mac, and whether this one takes them from it.
-                    "takes_answers": super::answer::takes_answers(core, &p.node), "answers_here": super::answer::takes_from(core, &p.node) })
+                    "takes_answers": super::answer::takes_answers(core, &p.node), "answers_here": super::answer::takes_from(core, &p.node),
+                    // Display only: never what moves work.
+                    "awake": super::presence::awake(core, &p.node), "asleep": (!super::presence::awake(core, &p.node)).then(|| super::presence::asleep_words(core, &p.node)) })
         })
         .collect();
     let nodes: Vec<Value> = r.nodes.values().map(|n| json!({ "node": n.node, "prefix": n.prefix, "since": n.since, "revoked_at": n.revoked_at })).collect();

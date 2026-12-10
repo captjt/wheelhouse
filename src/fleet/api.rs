@@ -33,6 +33,7 @@ pub fn routes() -> Router<Shared> {
         .route("/fleet/v1/blobs/{hex}", get(blob))
         .route("/fleet/v1/messages", post(message))
         .route("/fleet/v1/agents", get(agents))
+        .route("/fleet/v1/presence", get(presence))
         .route("/fleet/v1/answer", post(answer))
         .route("/fleet/v1/approve", post(approve))
         .route("/fleet/v1/pair/keys", post(pair_keys))
@@ -191,6 +192,14 @@ async fn hello(State(shared): State<Shared>, method: Method, uri: Uri, h: Header
     // Whether this hub takes answers from the one asking.
     v["answers"] = json!(answer::takes_from(&core, &from));
     ok(v)
+}
+
+/// Whether this hub is awake (it answered), and how many of its agents on
+/// the dockets it serves the peer wait on you: polled every 10 s.
+async fn presence(State(shared): State<Shared>, method: Method, uri: Uri, h: HeaderMap) -> Answer {
+    signed(&shared, &method, &uri, &h, b"")?;
+    let core = shared.lock();
+    super::presence::own(&core).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"))).and_then(ok)
 }
 
 #[derive(Deserialize)]
@@ -713,14 +722,17 @@ pub async fn send_live(shared: &Shared, home: &str, docket: &str, kind: &str, pa
     let outcome = match &r {
         Ok(_) => "sent",
         Err(e) if e.downcast_ref::<super::follow::Asleep>().is_some() => "asleep",
+        // Taken, then no answer: it may have been written.
+        Err(e) if e.downcast_ref::<super::follow::NoAnswer>().is_some() => "unknown",
         Err(_) => "refused",
     };
     let _ = fs::count_write(shared.lock().store.conn(), docket, home, kind, "live", outcome);
     r.map_err(|e| match outcome {
-        "asleep" => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            format!("{home} is asleep, or off the network: the {kind} wasn't written. Try again when it's awake, or leave it on one of this Mac's dockets"),
-        ),
+        "asleep" => {
+            let asleep = super::presence::asleep_words(&shared.lock(), home);
+            (StatusCode::SERVICE_UNAVAILABLE, format!("{asleep}: the {kind} wasn't sent. Try again when it's awake, or leave it on one of this Mac's dockets"))
+        }
+        "unknown" => (StatusCode::GATEWAY_TIMEOUT, format!("{e:#}: look at the other Mac's record before sending the {kind} again")),
         _ => (StatusCode::BAD_GATEWAY, format!("{e:#}")),
     })
 }

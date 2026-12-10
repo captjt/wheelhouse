@@ -188,6 +188,9 @@ pub struct Feed {
     /// Whether the peer takes answers from this Mac (its `fleet.answer`).
     pub answers: bool,
     pub agents: Vec<(String, Live)>,
+    /// Its agents as last heard, not now: the peer isn't reached. Shown
+    /// greyed, waiting on it, with nothing to press.
+    pub held: bool,
 }
 
 // ---- this hub's, for its peers ----
@@ -305,6 +308,8 @@ pub fn live_from(node: &str, answers: bool, v: &Value) -> Option<Live> {
         rex_session: text(&v["rex_session"], 200, false)?.unwrap_or_default(),
         pane: text(&v["pane"], 200, false)?.unwrap_or_default(),
         cwd: text(&v["cwd"], 1000, false)?,
+        // This Mac's word, never the peer's.
+        away: false,
     })
 }
 
@@ -324,7 +329,7 @@ pub fn feed_from(core: &Core, node: &str, v: &Value) -> Feed {
         }
         agents.push((docket.to_string(), l));
     }
-    Feed { answers, agents }
+    Feed { answers, agents, held: false }
 }
 
 /// Whether a peer named an agent on a docket of its own that isn't held
@@ -390,16 +395,29 @@ pub fn keep(core: &mut Core, node: &str, feed: Feed) {
     }
 }
 
-/// A peer's agents aren't known now (it's asleep): none shown. Whether it
-/// takes answers from this Mac is kept, so an answer while it sleeps is
+/// A peer's agents aren't known now (it's asleep, or off the network):
+/// what it last said is kept, greyed, as waiting on it, and nothing of it
+/// can be pressed here (Spec: "Failure modes"). Whether it takes answers
+/// from this Mac is kept too, so an answer while it sleeps is tried, and
 /// told it's asleep, not how to opt in.
 pub fn forget(core: &mut Core, node: &str) {
     if let Some(f) = core.link.agents.get_mut(node)
-        && !f.agents.is_empty()
+        && !f.held
     {
-        let gone: Vec<String> = f.agents.drain(..).map(|(d, _)| d).collect();
-        core.link.agents_moved.extend(gone);
-        core.live_changed();
+        f.held = true;
+        for (_, l) in f.agents.iter_mut() {
+            l.answerable = false;
+            l.short = false;
+            l.pickable = false;
+            l.steer = false;
+            l.stale = true;
+            l.away = true;
+        }
+        if !f.agents.is_empty() {
+            let moved: Vec<String> = f.agents.iter().map(|(d, _)| d.clone()).collect();
+            core.link.agents_moved.extend(moved);
+            core.live_changed();
+        }
     }
 }
 
@@ -445,7 +463,7 @@ pub fn asks(core: &Core) -> Vec<Value> {
                 _ => continue,
             };
             let title = core.store.state(d).ok().flatten().map(|s| s.title);
-            out.push(json!({ "docket": d, "block": l.block, "title": title, "what": what, "kind": l.kind, "msg": l.msg, "since": l.since, "app": l.app, "stale": l.stale, "node": l.host }));
+            out.push(json!({ "docket": d, "block": l.block, "title": title, "what": what, "kind": l.kind, "msg": l.msg, "since": l.since, "app": l.app, "stale": l.stale, "node": l.host, "away": l.away }));
         }
     }
     out
@@ -708,15 +726,14 @@ async fn ask(shared: &Shared, home: &str, docket: &str, action: &str, path: &str
         Ok(r) => r,
         // Never connected: nothing went.
         Err(e) if e.is_connect() => {
-            return (
-                Err((StatusCode::SERVICE_UNAVAILABLE, format!("{home} is asleep, or off the network: nothing was sent. Answer it on {home}, or here once it's awake"))),
-                "asleep",
-            );
+            let asleep = super::presence::asleep_words(&shared.lock(), home);
+            return (Err((StatusCode::SERVICE_UNAVAILABLE, format!("{asleep}: nothing was sent. Answer it on {home}, or here once it's awake"))), "asleep");
         }
         // Sent, perhaps taken, no answer: it can't be said either way.
         Err(e) if e.is_timeout() => return (Err(unknown("didn't answer in time")), "unknown"),
         Err(e) => return (Err(unknown(&format!("stopped answering ({e})"))), "unknown"),
     };
+    super::presence::heard(&mut shared.lock(), home);
     let status = resp.status();
     let got = match super::follow::read_capped(resp, MAX_REPLY).await {
         Ok(b) => b,

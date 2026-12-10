@@ -201,7 +201,13 @@ fn print_status(v: &Value) {
     let serve = v["serve"].as_array().map(|a| a.iter().filter_map(|p| p.as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default();
     println!("  Serving: {}", if serve.is_empty() { "the fleet log only (fleet.serve)".to_string() } else { serve });
     for p in v["peers"].as_array().into_iter().flatten() {
-        let state = if p["online"] == true { "following".to_string() } else { p["error"].as_str().unwrap_or("not reached yet").to_string() };
+        // Not following: unheard for 30 s, it's asleep (and when it was last
+        // heard); heard, its own error says why.
+        let state = match (p["online"] == true, p["asleep"].as_str()) {
+            (true, _) => "following".to_string(),
+            (false, Some(a)) => a.to_string(),
+            (false, None) => p["error"].as_str().unwrap_or("not reached yet").to_string(),
+        };
         println!("  peer {:<10} {}  at journal {}  {state}", p["node"].as_str().unwrap_or(""), p["url"].as_str().unwrap_or(""), p["cursor"]);
         if let Some(b) = p["banner"].as_str() {
             println!("    {b}");

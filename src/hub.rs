@@ -1151,14 +1151,25 @@ mod fleet_tests {
         while let Ok(e) = events.try_recv() {
             assert_ne!(e["type"], "needs", "the same prompt was said twice");
         }
-        // Asleep: none shown; it still takes answers, so an answer is told it's asleep (no peer
-        // URL in this test: the request can't even be made, and nothing is sent).
+        // Asleep: what it last said is kept, greyed, waiting on it, with
+        // nothing to press; it still takes answers, so an answer is tried and
+        // told it's asleep (no peer URL in this test: the request can't even
+        // be made, and nothing is sent).
         forget(&mut shared.lock(), "studio");
-        assert!(lead(&shared.lock(), &s1).is_none());
+        {
+            let core = shared.lock();
+            let l = crate::fleet::answer::live_of(&core, &s1, "b1").expect("kept while asleep");
+            assert!(l.away && l.stale && !l.answerable && !l.short && !l.pickable && !l.steer, "{l:?}");
+            assert_eq!(serde_json::to_value(&l).unwrap()["away"], true);
+        }
         assert!(takes_answers(&shared.lock(), "studio"));
+        // Said again while it's asleep: nothing moves (no row made again for nothing).
+        shared.lock().link.agents_moved.clear();
+        forget(&mut shared.lock(), "studio");
+        assert!(shared.lock().link.agents_moved.is_empty());
         // This Mac's own docket isn't forwarded; a peer's that doesn't take answers is refused here, saying how.
         assert!(forward(&shared, &d1, "send", serde_json::json!({ "text": "hi" })).await.is_none());
-        shared.lock().link.agents.insert("studio".into(), Feed { answers: false, agents: Vec::new() });
+        shared.lock().link.agents.insert("studio".into(), Feed { answers: false, ..Default::default() });
         let (st, why) = forward(&shared, &s1, "approve", serde_json::json!({})).await.unwrap().unwrap_err();
         assert_eq!(st, axum::http::StatusCode::CONFLICT);
         assert!(why.ends_with("To answer them here too, add mbp to fleet.answer in studio's settings"), "{why}");
@@ -1174,7 +1185,7 @@ mod fleet_tests {
             assert!(core.link.agents_moved.contains(&s1));
             core.link.agents_moved.clear();
             forget(&mut core, "studio");
-            assert!(core.link.agents_moved.contains(&s1), "gone, and the row not made again");
+            assert!(core.link.agents_moved.contains(&s1), "asleep, and the row not made again");
         }
         // A peer naming new panes every moment says "waits on you" 5 times in 30 s, no more.
         let many =
@@ -1265,7 +1276,7 @@ mod fleet_tests {
             last_error: None,
         };
         crate::fleet::store::peer_put(shared.lock().store.conn(), &peer(format!("http://{at}"))).unwrap();
-        shared.lock().link.agents.insert("studio".into(), Feed { answers: true, agents: Vec::new() });
+        shared.lock().link.agents.insert("studio".into(), Feed { answers: true, ..Default::default() });
         let (st, why) = forward(&shared, &s1, "send", serde_json::json!({ "text": "hi" })).await.unwrap().unwrap_err();
         assert_eq!(st, axum::http::StatusCode::GATEWAY_TIMEOUT, "{why}");
         assert!(why.contains("can't say whether it went in") && !why.contains('\u{202E}'), "{why}");
@@ -1296,8 +1307,25 @@ mod fleet_tests {
         crate::fleet::store::peer_put(shared.lock().store.conn(), &peer(format!("http://{closed}"))).unwrap();
         let (st, why) = forward(&shared, &s1, "approve", seen.clone()).await.unwrap().unwrap_err();
         assert_eq!(st, axum::http::StatusCode::SERVICE_UNAVAILABLE, "{why}");
-        assert!(why.starts_with("studio is asleep, or off the network: nothing was sent"));
+        assert!(why.starts_with("studio is asleep, or off the network (last heard ") && why.contains(" ago): nothing was sent"), "{why}");
         assert_eq!(count(&shared, "asleep"), 1);
+        // A message the studio took and then broke off from: never "asleep,
+        // wasn't written". It can't be told.
+        let broken = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = broken.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = broken.accept().await else { return };
+                let mut buf = [0u8; 4096];
+                let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+                drop(sock);
+            }
+        });
+        crate::fleet::store::peer_put(shared.lock().store.conn(), &peer(format!("http://{at}"))).unwrap();
+        let (st, why) = crate::fleet::api::send_live(&shared, "studio", &s1, "message", serde_json::json!({ "kind": "message", "to": "agent", "body": "hi" })).await.unwrap_err();
+        assert_eq!(st, axum::http::StatusCode::GATEWAY_TIMEOUT, "{why}");
+        assert!(why.contains("can't tell whether it went in") && !why.contains("wasn't sent"), "{why}");
+        assert_eq!(count(&shared, "unknown"), 3, "counted as unknown");
     }
 
     /// The fleet log is a log, not a docket: a hub that starts again

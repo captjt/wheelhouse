@@ -2694,7 +2694,12 @@ mod fold {
     fn a_conflict_within_a_conflict_is_one() {
         let w = world();
         let mut seen = std::collections::HashSet::new();
-        for attempt in 0..8 {
+        // Ids are hashes: at least 8 tries, and on until both orders of the
+        // contested two came up (1 in 2^64 that they don't).
+        for attempt in 0..64 {
+            if attempt >= 8 && seen.len() == 2 {
+                break;
+            }
             let s = store(&w);
             let t = put(&w, &s, MBP_AGENT, "D-1", 2, Some(&format!("base {attempt}")), d("o/api"), None);
             let a = put(&w, &s, MBP_AGENT, "D-1", 3, Some(&format!("a {attempt}")), d("o/api"), Some(&t));

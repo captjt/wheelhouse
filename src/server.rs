@@ -443,6 +443,8 @@ async fn state(State(shared): State<Shared>, axum::extract::Query(q): axum::extr
         ("agents", json!(agents_now)),
         ("attention", json!(attention)),
         ("team", crate::team::member::status(&core)),
+        // Each peer awake or not, and when last heard: display only.
+        ("presence", json!(crate::fleet::presence::status(&core))),
     ];
     let fleet = core.fleet.json();
     drop(core);
@@ -3419,7 +3421,9 @@ mod tests {
         let (st, full) = get_json(&app, "/api/state").await;
         assert_eq!(st, StatusCode::OK);
         // The whole answer: what it always had, and a cursor.
-        for k in ["review", "build", "messages", "owner", "flavor", "hooks", "linear", "rex", "runtimes", "dockets", "asks", "agents", "attention", "team", "fleet", "cursor"] {
+        for k in [
+            "review", "build", "messages", "owner", "flavor", "hooks", "linear", "rex", "runtimes", "dockets", "asks", "agents", "attention", "team", "fleet", "presence", "cursor",
+        ] {
             assert!(full.get(k).is_some(), "{k} is missing");
         }
         assert!(full.get("delta").is_none() && full.get("ids").is_none());

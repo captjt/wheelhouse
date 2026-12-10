@@ -522,6 +522,29 @@ with what became of it. A read (a question's options, the screen) isn't.
 Only those go across. Starting an agent on the other Mac, focusing its
 pane, or taking back a message queued there is done in that Mac's app.
 
+## Presence
+
+Each hub asks each peer `/fleet/v1/presence` every 10 seconds: whether
+it's awake (it answered), its build, and how many of its agents on the
+dockets it serves this Mac wait on you (a count; which they are comes
+with `/fleet/v1/agents`, served alike). Any answer a peer gives, to that
+or to anything else, counts as hearing from it. A peer not heard from for
+30 seconds shows as asleep or away, with when it was last heard, in the
+apps (`presence` in `/api/state`) and in `wh fleet`.
+
+While it's asleep, what it last said of its agents stays on its dockets
+and in the Inbox, greyed, as waiting on it (`away`), with nothing to press.
+When it answers again, they're live again.
+
+Presence is display only. It never moves work, asks or controllers, and
+never refuses a call by itself: an answer, a note or a message to a peer
+is always tried, and a peer that doesn't connect within 3 seconds is
+taken as asleep. Presence only words the failure ("studio is asleep, or
+off the network (last heard 4 min ago): nothing was sent"). A peer that
+took the request and then didn't answer, or broke off, is never said to
+be asleep: it can't be told whether what was sent went in, and you're told
+that, so you look before sending it again.
+
 ## Leaving
 
 `wh fleet leave` stops following every peer. What this Mac holds of
