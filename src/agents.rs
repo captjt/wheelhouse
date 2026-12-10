@@ -1585,7 +1585,7 @@ mod tests {
         let mut core = test_core();
         // Rex's own status names it `antigravity`; a wrapper may be the process.
         let rec = |state: &str| vec![Record { state: state.into(), app: Some("antigravity".into()), ..Default::default() }];
-        let fg = json!({ "foreground": { "name": "viper", "cwd": "/Users/you/git/api" } });
+        let fg = json!({ "foreground": { "name": "wrap", "cwd": "/Users/you/git/api" } });
         core.mirror.apply_pane_status("s1", "a1", rec("idle"), Some(&fg), None);
         reconcile(&mut core, ["a1".to_string()]);
         let d = docket_of(&core, "a1").unwrap();
