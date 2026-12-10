@@ -16,7 +16,7 @@ import { Prose, useKeys, useMenu, useToast } from "./ui";
 
 export type Tier = "accepted" | "agent" | "proposed" | "quarantined";
 
-type Brief = { id: string; repo: string; subject: string; summary: string; type: string; tier: Tier; live: boolean };
+type Brief = { id: string; repo: string; subject: string; summary: string; type: string; tier: Tier; live: boolean; node?: string; signer?: string };
 
 type Mem = {
   id: string;
@@ -37,6 +37,11 @@ type Mem = {
   replaced_by?: string | null;
   proposes?: string | null;
   aka?: string;
+  /** The Mac whose memory it is, and the role of the key that signed it. */
+  node?: string;
+  signer?: string;
+  /** While it's one of two live versions of a memory: the one both replace. */
+  conflict?: string | null;
   handed: number;
   last_handed?: string | null;
   new: boolean;
@@ -56,6 +61,7 @@ type One = {
   backlinks: Brief[];
   near: (Brief & { cos: number })[];
   proposes?: Brief | null;
+  rivals?: Brief[];
 };
 
 type Ranked = Brief & { rank: number | null; keywords: number | null; meaning: number | null; cos: number | null; handed: number | null; cut?: boolean };
@@ -679,10 +685,14 @@ function MemorySide({ id, close, open, reload }: { id: string; close: () => void
   if (!o || short(o.memory.id) !== short(id)) return <aside className="mem-side" />;
   const m = o.memory;
   const live = !m.expired_at;
-  const act = async (what: "accept" | "forget") => {
+  const act = async (what: "accept" | "forget" | "keep") => {
     setBusy(true);
     try {
-      if (what === "accept") {
+      if (what === "keep") {
+        await post("/api/memory/keep", { id: m.id });
+        toast("Kept: the other versions are set aside, on this Mac's memory docket");
+        reload();
+      } else if (what === "accept") {
         const r = await post<{ id: string }>("/api/memory/accept", { id: m.id });
         toast(m.tier === "proposed" ? "Accepted: it replaces the memory it proposed to change" : "Accepted: it's yours now");
         reload();
@@ -757,6 +767,24 @@ function MemorySide({ id, close, open, reload }: { id: string; close: () => void
           </div>
         )}
         {m.tier === "quarantined" && <div className="mem-note">Written after reading untrusted input. It isn't handed out until you accept it.</div>}
+        {live && m.conflict && (
+          <div className="mem-note mem-conflict">
+            Another version of the same memory is live too
+            {(o.rivals ?? []).map((b) => (
+              <span key={b.id}>
+                {": "}
+                <button className="link" onClick={() => open(b.id)}>
+                  {b.subject}
+                </button>
+                {b.node ? ` (${b.node}, ${b.signer})` : ""}
+              </span>
+            ))}
+            . Both are handed out, labelled, until you keep one or write the one that stands.{" "}
+            <button className="btn btn-small" disabled={busy} onClick={() => void act("keep")} title="Keep this version: the others are retired, on this Mac's memory docket">
+              Keep this one
+            </button>
+          </div>
+        )}
         {live && (
           <div className="mem-actions">
             {m.tier !== "accepted" && (
@@ -799,7 +827,10 @@ function MemorySide({ id, close, open, reload }: { id: string; close: () => void
         <h3 className="mem-h">Where it came from</h3>
         <dl className="mem-kv">
           <dt>Kept by</dt>
-          <dd>{m.actor}</dd>
+          <dd>
+            {m.actor}
+            {m.node ? ` · ${m.node}, ${m.signer}` : ""}
+          </dd>
           <dt>Recorded</dt>
           <dd title={m.recorded_at}>{stamp(m.recorded_at)}</dd>
           {m.source && (

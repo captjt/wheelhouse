@@ -143,7 +143,7 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
 
 /// A short form of a memory, for lists of others.
 fn brief(mm: &Mem) -> Value {
-    json!({ "id": mm.id, "repo": mm.repo, "subject": mm.subject, "summary": mm.summary, "type": mm.typ, "tier": mm.tier, "live": mm.expired_at.is_none() })
+    json!({ "id": mm.id, "repo": mm.repo, "subject": mm.subject, "summary": mm.summary, "type": mm.typ, "tier": mm.tier, "live": mm.expired_at.is_none(), "node": mm.node, "signer": mm.signer })
 }
 
 /// One memory's story. `None` when there's no such memory.
@@ -219,8 +219,18 @@ pub fn one(conn: &Connection, id: &str) -> Result<Option<Value>> {
             }
         }
     }
+    // The other live versions, while it's in a conflict.
+    let rivals: Vec<Value> = match &mm.conflict {
+        Some(t) => conn
+            .prepare(&format!("SELECT {} FROM memory m WHERE m.conflict = ?1 AND m.expired_at IS NULL AND m.id != ?2 ORDER BY m.signer != 'person', m.id", m::COLS))?
+            .query_map(params![t, mm.id], m::mem)?
+            .map(|o| o.map(|o| brief(&o)))
+            .collect::<rusqlite::Result<_>>()?,
+        None => Vec::new(),
+    };
     Ok(Some(json!({
         "memory": listed(&mm, used.as_ref(), &week),
+        "rivals": rivals,
         "versions": versions, "newer": newer, "retired": retired,
         "handed": handed, "links": links, "backlinks": backlinks, "near": near,
         "proposes": match &mm.proposes { Some(p) => m::get(conn, p)?.map(|o| brief(&o)), None => None },

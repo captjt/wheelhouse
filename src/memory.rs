@@ -429,14 +429,37 @@ fn validate(w: &Write) -> Result<(String, Value)> {
     Ok((body, data))
 }
 
-/// The docket a repo's memories go on: made the first time, closed (it's
-/// kept, not worked).
+/// This Mac's memory docket for a repo: made the first time, closed (it's
+/// kept, not worked). Every memory this hub writes goes on it, whichever
+/// Mac's memory it replaces, forgets or accepts (Spec: "Memory across
+/// Macs", "Writing"): one per repo per Mac, and never another Mac's.
 pub fn docket_for(core: &mut Core, repo: &str) -> Result<String> {
     let key = format!("memory.docket.{repo}");
+    // This hub's own, writable, and the memory docket of this repo.
+    let mine = |core: &Core, id: &str| -> Result<bool> {
+        Ok(core.fleet.owns(id)
+            && core.writable(id)
+            && core.store.state(id)?.is_some()
+            && Dockets::default().repo(core.store.conn(), id, core.store.own())?.as_deref() == Some(repo))
+    };
     if let Some(id) = core.store.meta_get(&key)?
-        && core.store.state(&id)?.is_some()
+        && mine(core, &id)?
     {
         return Ok(id);
+    }
+    // Its name lost, or naming another Mac's docket (a store copied from
+    // it): the one this Mac already has, if it has one.
+    let had: Vec<String> = core
+        .store
+        .conn()
+        .prepare("SELECT DISTINCT docket FROM memory WHERE repo = ?1 AND node = ?2 ORDER BY docket")?
+        .query_map(params![repo, core.store.own()], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for id in had {
+        if mine(core, &id)? {
+            core.store.meta_set(&key, &id)?;
+            return Ok(id);
+        }
     }
     let id = core.open(&Who::Hub, &format!("Memory: {repo}"), json!({ "protocol": "none", "memory": repo }))?;
     core.append(&id, "set", &Who::Hub, None, json!({ "status": "done" }))?;
@@ -548,15 +571,29 @@ pub fn remember(core: &mut Core, who: &Who, w: Write) -> Result<Value> {
         data["also_replaces"] = json!(p);
     }
     let docket = docket_for(core, &w.repo)?;
+    // A person writing the version that stands settles a conflict it's in.
+    let settles = replaces.as_ref().filter(|m| !agent && m.conflict.is_some()).cloned();
     let replaces = replaces.map(|m| m.id);
     let s = core.append_replacing(&docket, "memory", who, Some(body), data, replaces.clone())?;
+    let mut settled = Vec::new();
+    if let Some(m) = settles
+        && let Some(new) = get(core.store.conn(), &s.id)?
+    {
+        let mut kept = new;
+        kept.conflict = m.conflict.clone();
+        settled = settle(core, &kept, Some(&m.id))?;
+    }
     let tier = get(core.store.conn(), &s.id)?.map(|m| m.tier).unwrap_or_default();
     let did = match (&replaces, &proposes) {
         (Some(_), _) => "superseded",
         (_, Some(_)) => "proposed",
         _ => "remembered",
     };
-    Ok(json!({ "did": did, "id": s.id, "docket": docket, "seq": s.seq, "tier": tier, "replaces": replaces.or(proposes.map(|m| m.id)) }))
+    let mut out = json!({ "did": did, "id": s.id, "docket": docket, "seq": s.seq, "tier": tier, "replaces": replaces.or(proposes.map(|m| m.id)) });
+    if !settled.is_empty() {
+        out["settled"] = json!(settled);
+    }
+    Ok(out)
 }
 
 /// Forget a memory: a version with no body. It stays on the record.
@@ -571,8 +608,9 @@ pub fn forget(core: &mut Core, who: &Who, id: &str, why: Option<&str>) -> Result
         bail!("the reason looks like it holds {what}: it's signed and can't be scrubbed later, so nothing was forgotten");
     }
     let data = json!({ "repo": m.repo, "forget": true, "subject": m.subject, "why": why });
-    let s = core.append_replacing(&m.docket, "memory", who, None, data, Some(m.id.clone()))?;
-    Ok(json!({ "did": "forgot", "id": m.id, "seq": s.seq }))
+    let docket = docket_for(core, &m.repo)?;
+    let s = core.append_replacing(&docket, "memory", who, None, data, Some(m.id.clone()))?;
+    Ok(json!({ "did": "forgot", "id": m.id, "docket": docket, "seq": s.seq }))
 }
 
 /// A person accepts an agent's memory: the same memory again, theirs.
@@ -595,7 +633,8 @@ pub fn accept(core: &mut Core, id: &str) -> Result<Value> {
     {
         data["also_replaces"] = json!(p);
     }
-    let s = core.append_replacing(&m.docket, "memory", &Who::Owner, Some(m.body.clone()), data, Some(m.id.clone()))?;
+    let docket = docket_for(core, &m.repo)?;
+    let s = core.append_replacing(&docket, "memory", &Who::Owner, Some(m.body.clone()), data, Some(m.id.clone()))?;
     // The same text: the words a model wrote for it still fit.
     // The accept is signed by now: a failure here only costs the words,
     // which the background pass writes again.
@@ -604,7 +643,61 @@ pub fn accept(core: &mut Core, id: &str) -> Result<Value> {
     {
         say!("memory: other words not carried to {}: {e:#}", short(&s.id));
     }
-    Ok(json!({ "did": "accepted", "id": s.id, "replaces": m.id, "seq": s.seq }))
+    Ok(json!({ "did": "accepted", "id": s.id, "replaces": m.id, "docket": docket, "seq": s.seq }))
+}
+
+/// The other side of a conflict `m` is on: the live versions marked with
+/// the same memory, and the forgets of that memory still standing.
+fn rivals(conn: &Connection, m: &Mem) -> Result<(Vec<Mem>, Vec<String>)> {
+    let Some(t) = m.conflict.as_deref() else { return Ok((Vec::new(), Vec::new())) };
+    let mut st = conn.prepare(&format!("SELECT {COLS} FROM memory m WHERE m.conflict = ?1 AND m.expired_at IS NULL AND m.id != ?2 ORDER BY m.id"))?;
+    let versions: Vec<Mem> = st.query_map(params![t, m.id], mem)?.collect::<rusqlite::Result<_>>()?;
+    // Forgets naming it, that no person's forget has overruled.
+    let all: Vec<(String, String, bool, String)> = conn
+        .prepare("SELECT id, signer, forget, targets FROM memory_entry WHERE repo = ?1")?
+        .query_map([&m.repo], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let names = |targets: &str, id: &str| serde_json::from_str::<Vec<(String, bool)>>(targets).unwrap_or_default().iter().any(|(x, _)| x == id);
+    let forgets = all
+        .iter()
+        .filter(|(_, _, forget, targets)| *forget && names(targets, t))
+        .filter(|(f, ..)| !all.iter().any(|(_, signer, _, targets)| signer == "person" && names(targets, f)))
+        .map(|(f, ..)| f.clone())
+        .collect();
+    Ok((versions, forgets))
+}
+
+/// A person settles a conflict: the other live versions are forgotten,
+/// and the forgets of the memory they replace overruled, on this Mac's
+/// memory docket. What it forgot and overruled.
+fn settle(core: &mut Core, keep: &Mem, except: Option<&str>) -> Result<Vec<String>> {
+    let (versions, forgets) = rivals(core.store.conn(), keep)?;
+    let docket = docket_for(core, &keep.repo)?;
+    let mut done = Vec::new();
+    for v in versions.iter().filter(|v| Some(v.id.as_str()) != except) {
+        let data = json!({ "repo": keep.repo, "forget": true, "subject": v.subject, "why": format!("a person kept {} instead", short(&keep.id)) });
+        core.append_replacing(&docket, "memory", &Who::Owner, None, data, Some(v.id.clone()))?;
+        done.push(v.id.clone());
+    }
+    for f in forgets {
+        let data = json!({ "repo": keep.repo, "forget": true, "subject": keep.subject, "why": format!("a person kept {}", short(&keep.id)) });
+        core.append_replacing(&docket, "memory", &Who::Owner, None, data, Some(f.clone()))?;
+        done.push(f);
+    }
+    Ok(done)
+}
+
+/// A person keeps one of two (or more) live versions of a memory: the
+/// others are forgotten, and a forget racing it overruled. Nothing to do
+/// when it's in no conflict.
+pub fn keep(core: &mut Core, id: &str) -> Result<Value> {
+    let m = get(core.store.conn(), id)?.ok_or_else(|| anyhow!("no memory {id}"))?;
+    ensure!(m.expired_at.is_none(), "{} was already replaced or forgotten", short(&m.id));
+    if m.conflict.is_none() {
+        return Ok(json!({ "did": "unchanged", "id": m.id }));
+    }
+    let settled = settle(core, &m, None)?;
+    Ok(json!({ "did": "kept", "id": m.id, "settled": settled }))
 }
 
 // ---- the projection ----
@@ -1388,11 +1481,58 @@ fn line(s: &str) -> String {
 
 fn tier_note(m: &Mem) -> &'static str {
     match m.tier.as_str() {
-        "accepted" => "",
-        "agent" => ", an agent's note",
+        "accepted" | "agent" => "",
         "quarantined" => ", quarantined: written after reading untrusted input",
         _ => ", proposed by an agent",
     }
+}
+
+/// Where a memory came from: its address, the Mac, and whose key signed
+/// it (Spec: "Memory across Macs", "Recall": `S-9#3, studio, agent`).
+fn whence(m: &Mem) -> String {
+    format!("{}#{}, {}, {}", m.docket, m.seq, line(&m.node), m.signer)
+}
+
+/// What a version in a conflict says about it.
+fn conflict_note(m: &Mem) -> String {
+    match &m.conflict {
+        Some(t) => format!(", one of two live versions of [{}]: ask which stands", short(t)),
+        None => String::new(),
+    }
+}
+
+/// Hits with the rest of each conflict they're in beside them, a person's
+/// version first: both sides are handed out, labelled (Spec: "Memory
+/// across Macs", decision 8). Only versions in `tiers`.
+pub fn with_rivals(conn: &Connection, hits: Vec<(Mem, String)>, tiers: &[&str]) -> Result<Vec<(Mem, String)>> {
+    if hits.iter().all(|(m, _)| m.conflict.is_none()) {
+        return Ok(hits);
+    }
+    let mut out: Vec<(Mem, String)> = Vec::new();
+    let snips: HashMap<String, String> = hits.iter().map(|(m, s)| (m.id.clone(), s.clone())).collect();
+    for (m, snip) in hits {
+        if out.iter().any(|(o, _)| o.id == m.id) {
+            continue;
+        }
+        let Some(t) = m.conflict.clone() else {
+            out.push((m, snip));
+            continue;
+        };
+        let mut st = conn.prepare(&format!("SELECT {COLS} FROM memory m WHERE m.conflict = ?1 AND m.expired_at IS NULL"))?;
+        let mut group: Vec<Mem> =
+            st.query_map([&t], mem)?.collect::<rusqlite::Result<Vec<_>>>()?.into_iter().filter(|g| tiers.contains(&g.tier.as_str()) && g.repo == m.repo).collect();
+        if !group.iter().any(|g| g.id == m.id) {
+            group.push(m);
+        }
+        group.sort_by(|a, b| (a.signer != "person").cmp(&(b.signer != "person")).then_with(|| b.recorded_at.cmp(&a.recorded_at)).then_with(|| a.id.cmp(&b.id)));
+        for g in group {
+            if !out.iter().any(|(o, _)| o.id == g.id) {
+                let snip = snips.get(&g.id).cloned().unwrap_or_default();
+                out.push((g, snip));
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// One line per memory, newest first, as much as `budget` holds.
@@ -1400,8 +1540,7 @@ pub fn render_index(repo: &str, mems: &[Mem], budget: usize) -> (String, Vec<Str
     let mut out = format!("## Memory for {repo}\n\n{PREAMBLE} One line each; `wh recall --id ID` gives the whole memory, `wh recall \"words\"` finds more.\n\n");
     let mut ids = Vec::new();
     for (i, m) in mems.iter().enumerate() {
-        let whose = if m.tier == "agent" { " (an agent's note)" } else { "" };
-        let l = format!("- {} [{}]{whose}: {}\n", line(&m.subject), short(&m.id), line(&m.summary));
+        let l = format!("- {} [{}] ({}, {}{}): {}\n", line(&m.subject), short(&m.id), line(&m.node), m.signer, conflict_note(m), line(&m.summary));
         if out.len() + l.len() > budget.saturating_sub(80) {
             out.push_str(&format!("- …and {} more: `wh recall \"words\"`\n", mems.len() - i));
             break;
@@ -1419,7 +1558,7 @@ pub fn render_digest(repo: &str, mems: &[Mem], total: usize, budget: usize) -> (
     let mut out = String::new();
     let mut ids = Vec::new();
     for m in mems {
-        let head = format!("\n### {} [{}] ({}{})\n\n{}\n", line(&m.subject), short(&m.id), m.typ, tier_note(m), line(&m.summary));
+        let head = format!("\n### {} [{}] ({}, {}{}{})\n\n{}\n", line(&m.subject), short(&m.id), m.typ, whence(m), tier_note(m), conflict_note(m), line(&m.summary));
         let room = budget.saturating_sub(header_room + out.len() + head.len() + 40);
         if room < 120 {
             break;
@@ -1462,7 +1601,8 @@ pub fn render_hits(repo: &str, q: &str, hits: &[(Mem, String)], budget: usize) -
         let cites = if m.cites.is_empty() { String::new() } else { format!("\n  cites: {}", m.cites.iter().map(|c| line(c)).collect::<Vec<_>>().join(", ")) };
         // What matched, or (found by meaning) the start of it.
         let quote = if snip.trim().is_empty() { cut(&line(&m.body), 500) } else { line(snip) };
-        let entry = format!("\n- **{}** [{}] ({}, {} #{}{}): {}\n  > {quote}{cites}\n", line(&m.subject), short(&m.id), m.typ, m.docket, m.seq, tier_note(m), line(&m.summary));
+        let entry =
+            format!("\n- **{}** [{}] ({}, {}{}{}): {}\n  > {quote}{cites}\n", line(&m.subject), short(&m.id), m.typ, whence(m), tier_note(m), conflict_note(m), line(&m.summary));
         if out.len() + entry.len() > budget {
             break;
         }
@@ -1480,16 +1620,16 @@ pub fn render_one(m: &Mem) -> String {
     };
     let cites = if m.cites.is_empty() { String::new() } else { format!("\nCites: {}\n", m.cites.join(", ")) };
     format!(
-        "## {} [{}]\n\n{} · {} · {} #{} · {} by {}{}{state}{cites}\n{}\n",
+        "## {} [{}]\n\n{} · {} · {} · {} by {}{}{}{state}{cites}\n{}\n",
         line(&m.subject),
         short(&m.id),
         m.repo,
         m.typ,
-        m.docket,
-        m.seq,
+        whence(m),
         m.recorded_at,
-        m.actor,
+        line(&m.actor),
         tier_note(m),
+        conflict_note(m),
         clean(m.body.trim())
     )
 }
@@ -1552,7 +1692,7 @@ pub fn on_hook(core: &mut Core, ask: &HookAsk) -> Result<Option<String>> {
         _ => {
             // Keywords alone; the hub's hook finds by meaning first (crate::memory_find).
             let q = ask.prompt.unwrap_or_default();
-            let hits = search(conn, repo, q, HANDED, 3)?;
+            let hits = with_rivals(conn, search(conn, repo, q, HANDED, 3)?, HANDED)?;
             return hand_hits(core, ask, &hits, "keywords");
         }
     };
@@ -1646,6 +1786,38 @@ pub fn log(
         conn.execute("DELETE FROM memory_log WHERE n <= ?1", params![n - LOG_KEEP])?;
     }
     Ok(())
+}
+
+/// Each conflict between live versions of a memory, for the Inbox: a person
+/// keeps one (`wh memory keep`) or writes the one that stands.
+pub fn attention(conn: &Connection) -> Vec<Value> {
+    let found = (|| -> Result<Vec<Mem>> {
+        let mut st = conn.prepare(&format!("SELECT {COLS} FROM memory m WHERE m.conflict IS NOT NULL AND m.expired_at IS NULL ORDER BY m.conflict, m.signer != 'person', m.id"))?;
+        Ok(st.query_map([], mem)?.collect::<rusqlite::Result<_>>()?)
+    })();
+    let rows = found.unwrap_or_else(|e| {
+        say!("memory: conflicts not read: {e:#}");
+        Vec::new()
+    });
+    let mut out: Vec<Value> = Vec::new();
+    let mut i = 0;
+    while i < rows.len() {
+        let t = rows[i].conflict.clone().unwrap_or_default();
+        let group: Vec<&Mem> = rows[i..].iter().take_while(|m| m.conflict.as_deref() == Some(t.as_str())).collect();
+        i += group.len();
+        let first = group[0];
+        let sides = group.iter().map(|m| format!("[{}] ({})", short(&m.id), whence(m))).collect::<Vec<_>>().join(" and ");
+        let what = if group.len() == 1 { format!("{sides} corrects a memory that was also forgotten") } else { format!("{sides} are live versions of one memory") };
+        out.push(json!({
+            "docket": null,
+            "title": format!("Memory: {} [{}]", first.repo, short(&t)),
+            "kind": "memory-conflict",
+            "text": format!("“{}”: {what}. Keep one (wh memory keep ID), or write the one that stands (wh remember \"…\" --replaces ID).", line(&first.subject)),
+            "at": group.iter().map(|m| m.recorded_at.as_str()).max(),
+            "href": format!("/memory/{}/@{}", first.repo, short(&first.id)),
+        }));
+    }
+    out
 }
 
 /// What the hub handed out, by event and mode, and what each repo holds.
@@ -1762,7 +1934,7 @@ mod tests {
         assert_eq!(live(core.store.conn(), "o/api", HANDED, 10).unwrap().len(), 1);
         let ask = HookAsk { event: "SessionStart", agent: "claude-code", mode: Mode::Digest, auto: false, repo: Some("o/api".into()), block: "b1", prompt: None, session: None };
         let text = on_hook(&mut core, &ask).unwrap().unwrap();
-        assert!(text.contains("Run the migrations") && text.contains("an agent's note") && !text.contains("push straight"), "{text}");
+        assert!(text.contains("Run the migrations") && text.contains(", local, agent)") && !text.contains("push straight"), "{text}");
         // An agent may retire or replace its own kind.
         let id = r["id"].as_str().unwrap();
         let v2 = remember(&mut core, &agent(), Write { replaces: Some(id.into()), ..w("o/api", "Run the migrations, then seed, before the tests.") }).unwrap();
@@ -1773,7 +1945,7 @@ mod tests {
         let a = accept(&mut core, t["id"].as_str().unwrap()).unwrap();
         assert_eq!(a["did"], "accepted");
         let text = on_hook(&mut core, &ask).unwrap().unwrap();
-        assert!(text.contains("push straight") && !text.contains("an agent's note"), "{text}");
+        assert!(text.contains("push straight") && text.contains(", local, person)") && !text.contains(", local, agent)"), "{text}");
     }
 
     #[test]
@@ -1845,7 +2017,7 @@ mod tests {
         let n = remember(&mut core, &agent(), w("o/api", "The e2e suites need Node from nvm.")).unwrap();
         let ask = HookAsk { event: "SessionStart", agent: "claude-code", mode: Mode::Index, auto: false, repo: Some("o/api".into()), block: "b1", prompt: None, session: None };
         let text = on_hook(&mut core, &ask).unwrap().unwrap();
-        let agents: Vec<&str> = text.lines().filter(|l| l.contains("(an agent's note)")).collect();
+        let agents: Vec<&str> = text.lines().filter(|l| l.contains("(local, agent)")).collect();
         assert!(agents.len() == 1 && agents[0].contains(short(n["id"].as_str().unwrap())), "{text}");
         let e = forget(&mut core, &agent(), n["id"].as_str().unwrap(), Some("rotated ghp_0123456789abcdefghijklmnopqrstuvwxyz")).unwrap_err();
         assert!(format!("{e:#}").contains("GitHub token"), "{e:#}");
@@ -2425,5 +2597,180 @@ mod fold {
         // A hub in no fleet: its own keys by name, on its own strand only.
         let own = Signers::of(&[], &[("k1", "owner"), ("k2", "agent")], "local");
         assert_eq!((own.role("k1", "local"), own.role("k2", "local"), own.role("k1", "mbp"), own.role("k3", "local")), ("person", "agent", "unknown", "unknown"));
+    }
+}
+
+/// Writing from either Mac: every write goes on this Mac's memory docket,
+/// whichever Mac's memory it names; conflicts are handed out both sides and
+/// settled by a person.
+#[cfg(test)]
+mod across {
+    use super::*;
+    use crate::hub::test_core;
+    use crate::record::entry::Actor;
+    use crate::record::{Envelope, Key, chain};
+
+    /// A hub, and another Mac (studio) whose memory docket S-1 (o/api) it holds.
+    struct Two {
+        core: Core,
+        owner: Key,
+        agent: Key,
+        signers: Signers,
+        seq: i64,
+    }
+
+    fn two() -> Two {
+        let core = test_core();
+        let (owner, agent) = (Key::generate("owner"), Key::generate("agent-codex@local"));
+        let mut signers = Signers::load(&core.store);
+        signers.roster.insert(owner.keyid(), ("studio".into(), "owner".into()));
+        signers.roster.insert(agent.keyid(), ("studio".into(), "agent".into()));
+        let mut t = Two { core, owner, agent, signers, seq: 0 };
+        let open =
+            Entry::new("S-1", "open", "2026-12-10T09:00:00.000Z", Actor::new("hub", "hub@studio")).body("Memory: o/api").data(json!({ "protocol": "none", "memory": "o/api" }));
+        let key = t.owner.clone();
+        t.store(&open, &key);
+        t
+    }
+
+    impl Two {
+        /// Store one of studio's entries as a follower does, and fold it in.
+        fn store(&mut self, e: &Entry, key: &Key) -> String {
+            self.seq += 1;
+            let envelope = Envelope::sign(&e.to_bytes(), key).to_string_compact();
+            let id = chain::id_string(&chain::entry_id(envelope.as_bytes()));
+            let s = Stored { docket: "S-1".into(), node: "studio".into(), seq: self.seq, id: id.clone(), chain: String::new(), envelope };
+            self.core
+                .store
+                .conn()
+                .execute(
+                    "INSERT INTO entries (docket, node, seq, id, chain, kind, at, keyid, envelope) VALUES ('S-1', 'studio', ?1, ?2, '', ?3, ?4, ?5, ?6)",
+                    params![s.seq, s.id, e.kind, e.at, key.keyid(), s.envelope],
+                )
+                .unwrap();
+            project_all(self.core.store.conn(), &[(&s, e)], &self.signers).unwrap();
+            id
+        }
+
+        fn studio(&mut self, person: bool, body: Option<&str>, data: Value, replaces: Option<&str>) -> String {
+            let (typ, key) = if person { ("person", self.owner.clone()) } else { ("agent", self.agent.clone()) };
+            let mut e = Entry::new("S-1", "memory", &format!("2026-12-10T10:00:{:02}.000Z", self.seq), Actor::new(typ, "codex@studio"));
+            e.body = body.map(str::to_string);
+            e.data = data;
+            e.replaces = replaces.map(str::to_string);
+            self.store(&e, &key)
+        }
+    }
+
+    fn w(body: &str) -> Write {
+        Write { repo: "o/api".into(), body: body.into(), typ: Some("gotcha".into()), ..Default::default() }
+    }
+
+    fn agent() -> Who {
+        Who::Agent { app: "claude-code".into(), block: "b1".into(), session: None }
+    }
+
+    fn data() -> Value {
+        json!({ "repo": "o/api", "subject": "ports", "type": "gotcha", "cites": [] })
+    }
+
+    fn row(t: &Two, id: &str) -> Mem {
+        get(t.core.store.conn(), id).unwrap().unwrap()
+    }
+
+    /// The memory entries each docket holds.
+    fn on(t: &Two, docket: &str) -> i64 {
+        t.core.store.conn().query_row("SELECT COUNT(*) FROM entries WHERE docket = ?1 AND kind = 'memory'", [docket], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn forgetting_or_accepting_another_macs_memory_writes_here() {
+        let mut t = two();
+        let p = t.studio(false, Some("Use port 7500."), data(), None);
+        assert_eq!((row(&t, &p).node.as_str(), row(&t, &p).signer.as_str()), ("studio", "agent"));
+        // Forgot here: on this Mac's docket, never studio's.
+        let f = forget(&mut t.core, &agent(), &p, Some("moved")).unwrap();
+        let mine = f["docket"].as_str().unwrap().to_string();
+        assert!(mine.starts_with("D-") && row(&t, &p).expired_at.is_some(), "{f}");
+        assert_eq!((on(&t, "S-1"), on(&t, &mine)), (1, 1));
+        // A person's on studio: an agent here can't forget it, only propose; a person here accepts.
+        let q = t.studio(true, Some("Never push to main."), data(), None);
+        assert!(forget(&mut t.core, &agent(), &q, None).is_err());
+        let prop = remember(&mut t.core, &agent(), Write { replaces: Some(q.clone()), ..w("Push to main only from CI.") }).unwrap();
+        assert_eq!((prop["did"].as_str(), prop["docket"].as_str()), (Some("proposed"), Some(mine.as_str())));
+        let a = accept(&mut t.core, prop["id"].as_str().unwrap()).unwrap();
+        assert_eq!(a["docket"].as_str(), Some(mine.as_str()));
+        assert!(row(&t, &q).expired_at.is_some(), "the accept retires studio's too");
+        assert_eq!(on(&t, "S-1"), 2, "nothing written to studio's docket");
+        assert_eq!(t.core.store.conn().query_row("SELECT COUNT(*) FROM fleet_writes", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_conflict_is_handed_out_both_sides_and_a_person_settles_it() {
+        let mut t = two();
+        let base = remember(&mut t.core, &agent(), Write { subject: Some("ports".into()), ..w("The hub listens on 7500.") }).unwrap();
+        let base = base["id"].as_str().unwrap().to_string();
+        // This Mac's agent corrects it; studio's person does too, not having seen it.
+        let here = remember(&mut t.core, &agent(), Write { replaces: Some(base.clone()), ..w("The hub listens on 7600.") }).unwrap()["id"].as_str().unwrap().to_string();
+        let there = t.studio(true, Some("The hub listens on 7700, behind Serve."), data(), Some(&base));
+        assert_eq!((row(&t, &here).conflict.as_deref(), row(&t, &there).conflict.as_deref()), (Some(base.as_str()), Some(base.as_str())));
+        // Asked about one side, both come, the person's first, each saying where it's from.
+        let hits = with_rivals(t.core.store.conn(), search(t.core.store.conn(), "o/api", "7600", HANDED, 3).unwrap(), HANDED).unwrap();
+        assert_eq!(hits.iter().map(|(m, _)| m.id.as_str()).collect::<Vec<_>>(), [there.as_str(), here.as_str()]);
+        let (text, _) = render_hits("o/api", "port", &hits, 8_000);
+        assert!(text.contains("S-1#") && text.contains(", studio, person, one of two live versions of [") && text.contains(", local, agent, one of two"), "{text}");
+        let att = attention(t.core.store.conn());
+        assert_eq!(att.len(), 1, "{att:?}");
+        assert_eq!(att[0]["kind"], "memory-conflict");
+        assert!(att[0]["text"].as_str().unwrap().contains("are live versions of one memory"));
+        // A person keeps this Mac's: studio's is forgotten, here.
+        let k = keep(&mut t.core, &here).unwrap();
+        assert_eq!((k["did"].as_str(), k["settled"].as_array().map(Vec::len)), (Some("kept"), Some(1)), "{k}");
+        assert!(row(&t, &here).conflict.is_none() && row(&t, &there).expired_at.is_some());
+        assert!(attention(t.core.store.conn()).is_empty());
+        assert_eq!(on(&t, "S-1"), 1);
+        assert_eq!(keep(&mut t.core, &here).unwrap()["did"], "unchanged");
+    }
+
+    #[test]
+    fn a_persons_new_version_settles_a_conflict_and_a_race_with_a_forget() {
+        let mut t = two();
+        let base = remember(&mut t.core, &agent(), w("Builds run on the Studio.")).unwrap()["id"].as_str().unwrap().to_string();
+        // Studio's agent forgets it while this Mac's agent corrects it.
+        let fix =
+            remember(&mut t.core, &agent(), Write { replaces: Some(base.clone()), ..w("Builds run on the Studio, kept awake.") }).unwrap()["id"].as_str().unwrap().to_string();
+        let gone = t.studio(false, None, json!({ "repo": "o/api", "forget": true }), Some(&base));
+        assert_eq!(row(&t, &fix).conflict.as_deref(), Some(base.as_str()), "the correction stays live, marked");
+        assert!(attention(t.core.store.conn())[0]["text"].as_str().unwrap().contains("also forgotten"));
+        // An agent writing on doesn't settle it.
+        let fix2 = remember(&mut t.core, &agent(), Write { replaces: Some(fix.clone()), ..w("Builds run on the Studio, kept awake, at night.") }).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(row(&t, &fix2).conflict.is_some());
+        // A person's version of it does: the forget is overruled, here.
+        let mine = remember(&mut t.core, &Who::Owner, Write { replaces: Some(fix2.clone()), ..w("Builds run on the Studio.") }).unwrap();
+        assert_eq!(mine["settled"].as_array().map(|a| a.iter().any(|x| x == &json!(gone))), Some(true), "{mine}");
+        assert!(row(&t, mine["id"].as_str().unwrap()).conflict.is_none());
+        assert!(attention(t.core.store.conn()).is_empty());
+        assert_eq!(row(&t, mine["id"].as_str().unwrap()).tier, "accepted");
+    }
+
+    #[test]
+    fn this_macs_memory_docket_is_never_another_macs() {
+        let mut t = two();
+        // A store copied from studio would name its docket: passed over.
+        t.core.store.meta_set("memory.docket.o/api", "S-1").unwrap();
+        let r = remember(&mut t.core, &agent(), w("One here.")).unwrap();
+        let d = r["docket"].as_str().unwrap().to_string();
+        assert!(d.starts_with("D-"), "{r}");
+        assert_eq!(t.core.store.meta_get("memory.docket.o/api").unwrap().as_deref(), Some(d.as_str()));
+        // Its name lost: found again, not made twice.
+        t.core.store.conn().execute("DELETE FROM meta WHERE k = 'memory.docket.o/api'", []).unwrap();
+        assert_eq!(remember(&mut t.core, &agent(), w("Two here.")).unwrap()["docket"].as_str(), Some(d.as_str()));
+        // A docket of this Mac's that isn't o/api's memory docket isn't used for it.
+        let work = t.core.open(&Who::Owner, "Some work", json!({})).unwrap();
+        t.core.store.meta_set("memory.docket.o/api", &work).unwrap();
+        assert_eq!(remember(&mut t.core, &agent(), w("Three here.")).unwrap()["docket"].as_str(), Some(d.as_str()));
     }
 }

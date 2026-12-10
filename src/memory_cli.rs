@@ -93,6 +93,18 @@ pub fn run(cmd: MemoryCmd) -> Result<()> {
             println!("{}", said(&v));
             Ok(())
         }
+        MemoryCmd::Keep { id } => {
+            let (block, _) = here();
+            let v = client::json("POST", "/api/memory/keep", Some(&json!({ "id": id, "block": block })))?;
+            let id = crate::memory::short(v["id"].as_str().unwrap_or_default()).to_string();
+            match v["settled"].as_array().map(Vec::len) {
+                Some(n) if v["did"] == "kept" => {
+                    println!("Kept {id}: {n} other version{} or forget{} set aside, on this Mac's memory docket.", if n == 1 { "" } else { "s" }, if n == 1 { "" } else { "s" })
+                }
+                _ => println!("{id} isn't in a conflict: nothing to settle."),
+            }
+            Ok(())
+        }
         MemoryCmd::Import { dir, repo, dry_run } => import(&dir, repo, dry_run),
         MemoryCmd::Stats { json: as_json } => stats(as_json),
         MemoryCmd::Model => crate::memory_find::fetch(),

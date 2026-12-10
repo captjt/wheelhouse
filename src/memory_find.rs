@@ -610,6 +610,28 @@ pub struct Trace {
 /// unpicked answer. The hub's lock is held only to read, never across the
 /// model or the embedding.
 pub async fn find(shared: &Shared, repo: &str, q: &str, tiers: &[&str], pick_it: bool, limit: usize, by: tokio::time::Instant) -> Result<Found> {
+    let mut found = find_hits(shared, repo, q, tiers, pick_it, limit, by).await?;
+    if found.hits.iter().all(|(mm, _)| mm.conflict.is_none()) {
+        return Ok(found);
+    }
+    // A version in a conflict goes with the rest of it (a person's first),
+    // read as the hits were: off the hub's lock.
+    let readers = shared.lock().store.readers();
+    let (hits, t2) = (found.hits.clone(), tiers.iter().map(|t| t.to_string()).collect::<Vec<_>>());
+    let off = tokio::task::spawn_blocking(move || {
+        let tiers: Vec<&str> = t2.iter().map(String::as_str).collect();
+        readers.read(|c| m::with_rivals(c, hits, &tiers))
+    })
+    .await
+    .map_err(|e| anyhow!("the recall read stopped: {e}"))??;
+    found.hits = match off {
+        Some(h) => h,
+        None => m::with_rivals(shared.lock().store.conn(), std::mem::take(&mut found.hits), tiers)?,
+    };
+    Ok(found)
+}
+
+async fn find_hits(shared: &Shared, repo: &str, q: &str, tiers: &[&str], pick_it: bool, limit: usize, by: tokio::time::Instant) -> Result<Found> {
     // Read on a connection of its own, off the hub's lock: a prompt's
     // recall never holds up the hub (or waits on it). A store in memory
     // (tests) has none: read under the lock.

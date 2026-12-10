@@ -1070,6 +1070,7 @@ struct Concern: Hashable, Identifiable {
         case "long": "clock"
         case "quiet": "moon.zzz"
         case "word": "quote.bubble"
+        case "memory-conflict": "arrow.triangle.branch"
         default: "exclamationmark.circle"
         }
     }

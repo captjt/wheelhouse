@@ -688,6 +688,23 @@ struct MemoryDetail: View {
                     }
                 }
                 if tier == "quarantined" { note { Text("Written after reading untrusted input. It isn't handed out until you accept it.") } }
+                if live, m["conflict"].str != nil {
+                    note {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Another version of the same memory is live too. Both are handed out, labelled, until you keep one or write the one that stands.")
+                            ForEach(o["rivals"].array, id: \.self) { r in
+                                HStack(spacing: 4) {
+                                    Button(r["subject"].str ?? "the other version") { open(r["id"].str ?? "") }.buttonStyle(.link)
+                                    if let node = r["node"].str { Text("(\(node), \(r["signer"].str ?? ""))").foregroundStyle(K.muted) }
+                                }
+                            }
+                            Button("Keep this one") { Task { await keep(m) } }
+                                .disabled(busy)
+                                .controlSize(.small)
+                                .help("Keep this version: the others are retired, on this Mac's memory docket")
+                        }
+                    }
+                }
                 if live { actions(m, tier) }
                 Divider().padding(.vertical, 12)
                 MarkdownView(text: linkNames(m["body"].str ?? "", o["links"].array), images: false)
@@ -697,7 +714,7 @@ struct MemoryDetail: View {
                 }
                 head("Where it came from")
                 Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 4) {
-                    row("Kept by", Text(m["actor"].str ?? ""))
+                    row("Kept by", Text([m["actor"].str, m["node"].str.map { "\($0), \(m["signer"].str ?? "")" }].compactMap { $0 }.joined(separator: " · ")))
                     row("Recorded", Text(stamp(m["recorded_at"].str)))
                     if let f = m["source"].text { row("File", Text(f).font(.system(size: 11.5, design: .monospaced))) }
                     if !m["cites"].strings.isEmpty { row("Cites", Text(m["cites"].strings.joined(separator: ", "))) }
@@ -762,6 +779,14 @@ struct MemoryDetail: View {
         }
         .controlSize(.small)
         .padding(.top, 12)
+    }
+
+    private func keep(_ m: JSON) async {
+        busy = true
+        defer { busy = false }
+        if await store.act("/api/memory/keep", ["id": m["id"].str ?? ""], done: "Kept: the other versions are set aside, on this Mac's memory docket") != nil {
+            changed()
+        }
     }
 
     private func accept(_ m: JSON) async {

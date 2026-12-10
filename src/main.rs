@@ -495,6 +495,11 @@ enum MemoryCmd {
     },
     /// Accept an agent's memory as yours: one waiting (proposed, quarantined) is then handed out.
     Accept { id: String },
+    /// Settle a conflict (two live versions of one memory, from two Macs or
+    /// two agents): keep this version, forget the others, and overrule a
+    /// forget of the memory they replace. Or write the version that stands:
+    /// `wh remember "…" --replaces ID`.
+    Keep { id: String },
     /// Keep a Claude Code memory folder's files (~/.claude/projects/X/memory)
     /// as this repo's memories. Again later: a changed file supersedes what it
     /// gave, an unchanged one is skipped. Index files (mostly links) and
