@@ -102,10 +102,12 @@ struct ChatView: View {
                 else if x["what"].str == "listen" { put(.sys(e.seq, e.body ?? "", x["state"].str == "failed" ? .error : nil), nil) }
                 else if x["what"].str == "error" { put(.sys(e.seq, "\(who.map { "\($0) failed" } ?? "Failed")\(e.body.map { ": \($0)" } ?? "")", .error), by) }
             case "approval":
+                // From another Mac: its name, never "You".
+                let decider = x["from"].str == "fleet" ? (x["node"].str ?? "Another Mac") : "You"
                 if x["decision"].str == "answer" {
-                    put(.sys(e.seq, "You answered\(e.body.map { ": \($0)" } ?? "")", nil), by)
+                    put(.sys(e.seq, "\(decider) answered\(e.body.map { ": \($0)" } ?? "")", nil), by)
                 } else if x["what"].exists || x["kind"].exists, x["kind"].str != "review" {
-                    put(.sys(e.seq, "You \(x["decision"].str == "approve" ? "approved" : "denied") \(who.map { "\($0)'s " } ?? "")\(x["kind"].str ?? "a prompt")\(e.body.map { ": \($0)" } ?? "")", nil), by)
+                    put(.sys(e.seq, "\(decider) \(x["decision"].str == "approve" ? "approved" : "denied") \(who.map { "\($0)'s " } ?? "")\(x["kind"].str ?? "a prompt")\(e.body.map { ": \($0)" } ?? "")", nil), by)
                 }
             case "artifact":
                 put(.file(e), e.actorType == "agent" ? by : nil)

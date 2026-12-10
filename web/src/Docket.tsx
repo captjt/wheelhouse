@@ -1307,13 +1307,15 @@ function ActivityLine({ e, d, entries, owner, me, onOpen, onCheck }: ActivityPro
       if (data.what === "post-review") return sys(you, <><b>{youName}</b> approved posting round {data.round}'s review</>, "approved");
       if (data.kind === "review")
         return sys(you, <><b>{youName}</b> {data.decision === "post" ? "posted" : "dismissed"} the review{e.body ? <>: {e.body}</> : null}{data.url ? <> · <a className="act-link" href={data.url} target="_blank" rel="noreferrer">on GitHub</a></> : null}</>, data.decision === "post" ? "approved" : "denied");
+      // From another Mac: its name, never yours.
+      const fromMac = data.from === "fleet" ? String(data.node || "Another Mac") : null;
       if (data.decision === "answer")
-        return sys(you, <><b>{youName}</b> answered {agent}'s question{e.body ? <>: {e.body}</> : null}</>, "approved");
+        return sys(fromMac ? hubA : you, <><b>{fromMac ?? youName}</b> answered {agent}'s question{e.body ? <>: {e.body}</> : null}</>, "approved");
       const ok = data.decision === "approve";
       return sys(
-        you,
+        fromMac ? hubA : you,
         <>
-          <b>{youName}</b> {ok ? "approved" : "denied"} {agent}'s {data.kind || "prompt"}
+          <b>{fromMac ?? youName}</b> {ok ? "approved" : "denied"} {agent}'s {data.kind || "prompt"}
           {e.body ? <>: <span className="act-path">{e.body}</span></> : null}
         </>,
         ok ? "approved" : "denied",

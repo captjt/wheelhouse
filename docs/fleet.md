@@ -463,18 +463,19 @@ that claim too, not this Mac's owner, and an agent's brief says it came
 from that Mac.
 
 A message typed into an agent names the Mac it came from as well. The hub
-keeps it in its store (`fleet_typed`) with the agent session it was typed
-into, across a restart and the pane changing docket, till the agent's own
-hook reports it or that session's turn ends: the turn it starts, or for
-one steered in mid-turn (which the agent reads at its next step), the
-next. Its report isn't written again. One the hub that typed it hasn't
-written (something failed after the text went in, or the agent was
-quicker) is written when it's reported or settled, as the other Mac's,
-and never twice. A prompt that holds it, joined line by line with another
-by the harness, is written by the hub, marked `from: unsure`, never as
-yours. None outlives its session's next turn end, so a later "yes" of
-yours is never taken for one; an agent session starting in the pane lets
-go of another session's.
+keeps it in its store (`fleet_typed`), across a restart, the pane changing
+docket and an agent session starting in it, till the pane's agent reports
+it or a turn that began after it, without it, ends. Only the pane's own
+agent counts, not a `claude -p` it runs. Its report isn't written again.
+One the hub that typed it hasn't written (something failed after the text
+went in, or the agent was quicker) is written when it's reported or
+settled, as the other Mac's, never twice, and as perhaps not gone in if
+typing it failed that way. A prompt that holds it, joined line by line
+with another by the harness, is written by the hub, marked `from: unsure`,
+never as yours. So is the same words as one steered in mid-turn, once that
+turn has ended: the agent may be reading it as its next prompt, or it may
+be yours. Nothing waits past the end of the turn after it, so a later
+"yes" of yours is never taken for one.
 
 The Mac that sends an answer never queues it. When the other hub isn't
 reached, you're told it's asleep and that nothing was sent. When it took

@@ -63,8 +63,10 @@ CREATE TABLE IF NOT EXISTS fleet_seen (  -- peers' requests that wrote here late
 CREATE TABLE IF NOT EXISTS fleet_typed (  -- messages another Mac's hub typed into a pane, till the agent's own hook reports them or its turn ends: never written as yours
   n INTEGER PRIMARY KEY AUTOINCREMENT,
   block TEXT NOT NULL,
-  session TEXT,              -- the agent session it was typed into: matched and settled only within it
-  stops INTEGER NOT NULL DEFAULT 0,  -- turn ends since it was typed (a steered one waits for the next turn's)
+  session TEXT,              -- the pane's agent session it was typed into (what the record says of it)
+  turns INTEGER NOT NULL DEFAULT 0,  -- the pane's turns begun since, that weren't it: one begun, it's settled at that turn's end
+  stops INTEGER NOT NULL DEFAULT 0,  -- turn ends since a steered one was typed, before any turn began
+  maybe INTEGER NOT NULL DEFAULT 0,  -- 1 when typing it failed in a way that may have left it out
   text TEXT NOT NULL,
   via TEXT NOT NULL,         -- JSON: the Mac it came from and who it says sent it, as the record names them
   recorded INTEGER NOT NULL DEFAULT 0,  -- 1 once the hub wrote it on the record; till then the hook writes it
@@ -279,38 +281,48 @@ pub struct Peer {
     pub last_error: Option<String>,
 }
 
-/// When a row nothing settled (its pane gone, its agent never ending a
-/// turn) is cleared away. Never what a match depends on: that's the
-/// session, and its turn end.
+/// When a row nothing settled (its pane gone, its agent's hooks not
+/// running) is cleared away. Never what a match depends on: that's the
+/// pane's turns.
 pub const TYPED_FOR_MS: i64 = 7 * 24 * 3600 * 1000;
-/// The most such messages one agent session waits for at once.
+/// The most such messages one pane waits for at once, of those typed in
+/// the last [`TYPED_RECENT_MS`].
 pub const TYPED_MAX: i64 = 16;
+pub const TYPED_RECENT_MS: i64 = 30 * 60 * 1000;
 
-/// A message another Mac typed in, not yet settled.
+/// A message another Mac typed into a pane, not yet settled.
 pub struct Typed {
     pub n: i64,
     pub text: String,
     /// What the record says of where it came from (`from`, `node`,
     /// `sent_by`, `steer`).
     pub via: Value,
+    /// The pane's turns begun since it was typed that weren't it.
+    pub turns: i64,
+    /// Turn ends since it was steered in, before any turn began.
+    pub stops: i64,
+    /// Typing it failed in a way that may have left it out.
+    pub maybe: bool,
 }
 
-/// Rows of `block` in agent session `session` (a row typed before the
-/// pane's session was known is in every one); with no session, all of it.
-const OF_SESSION: &str = "block = ?1 AND (?2 IS NULL OR session IS NULL OR session = ?2)";
+impl Typed {
+    pub fn steered(&self) -> bool {
+        self.via["steer"] == true
+    }
+}
 
-/// Keep a message another Mac's hub is typing into `block`, in agent
-/// session `session`: its id, or `None` when that session already waits
-/// for [`TYPED_MAX`] of them.
+/// Keep a message another Mac's hub is typing into `block` (its agent in
+/// `session`): its id, or `None` when the pane already waits for
+/// [`TYPED_MAX`] typed lately.
 pub fn typed_put(c: &Connection, block: &str, session: Option<&str>, text: &str, via: &Value, now_ms: i64) -> Result<Option<i64>> {
     c.execute("DELETE FROM fleet_typed WHERE at < ?1", params![now_ms - TYPED_FOR_MS])?;
-    let n: i64 = c.query_row(&format!("SELECT COUNT(*) FROM fleet_typed WHERE {OF_SESSION}"), params![block, session], |r| r.get(0))?;
+    let n: i64 = c.query_row("SELECT COUNT(*) FROM fleet_typed WHERE block = ?1 AND at >= ?2", params![block, now_ms - TYPED_RECENT_MS], |r| r.get(0))?;
     if n >= TYPED_MAX {
         return Ok(None);
     }
     // Not on the record yet, whatever the table's default (an upgraded one's is 1).
     c.execute(
-        "INSERT INTO fleet_typed (block, session, stops, text, via, recorded, at) VALUES (?1, ?2, 0, ?3, ?4, 0, ?5)",
+        "INSERT INTO fleet_typed (block, session, turns, stops, maybe, text, via, recorded, at) VALUES (?1, ?2, 0, 0, 0, ?3, ?4, 0, ?5)",
         params![block, session, text, via.to_string(), now_ms],
     )?;
     Ok(Some(c.last_insert_rowid()))
@@ -328,63 +340,65 @@ pub fn typed_unrecorded(c: &Connection, n: i64) -> Result<()> {
     Ok(())
 }
 
+/// One whose typing failed in a way that may have left it out: written,
+/// if it's settled unreported, as perhaps not gone in.
+pub fn typed_maybe(c: &Connection, n: i64) -> Result<()> {
+    c.execute("UPDATE fleet_typed SET maybe = 1 WHERE n = ?1", params![n])?;
+    Ok(())
+}
+
 /// `fleet_typed` as an earlier build made it: its rows kept, never dropped
 /// (a dropped one's report would be written as yours), as written by the
-/// hub that typed them, which they were; in no session, settled at the
-/// pane's next turn end.
+/// hub that typed them, which they were.
 pub fn upgrade(c: &Connection) -> Result<()> {
     let has = |col: &str| -> Result<bool> { Ok(c.prepare("SELECT 1 FROM pragma_table_info('fleet_typed') WHERE name = ?1")?.exists([col])?) };
-    if !has("via")? {
-        c.execute_batch(
-            "ALTER TABLE fleet_typed ADD COLUMN via TEXT NOT NULL DEFAULT '{\"from\":\"fleet\"}';
-             ALTER TABLE fleet_typed ADD COLUMN recorded INTEGER NOT NULL DEFAULT 1;",
-        )?;
-    }
-    if !has("session")? {
-        c.execute_batch(
-            "ALTER TABLE fleet_typed ADD COLUMN session TEXT;
-             ALTER TABLE fleet_typed ADD COLUMN stops INTEGER NOT NULL DEFAULT 0;",
-        )?;
+    for (col, def) in [
+        ("via", "TEXT NOT NULL DEFAULT '{\"from\":\"fleet\"}'"),
+        ("recorded", "INTEGER NOT NULL DEFAULT 1"),
+        ("session", "TEXT"),
+        ("turns", "INTEGER NOT NULL DEFAULT 0"),
+        ("stops", "INTEGER NOT NULL DEFAULT 0"),
+        ("maybe", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        if !has(col)? {
+            c.execute_batch(&format!("ALTER TABLE fleet_typed ADD COLUMN {col} {def}"))?;
+        }
     }
     Ok(())
 }
 
-fn typed_rows(c: &Connection, block: &str, session: Option<&str>) -> Result<Vec<(Typed, i64)>> {
-    let mut st = c.prepare_cached(&format!("SELECT n, text, via, stops FROM fleet_typed WHERE {OF_SESSION} ORDER BY n"))?;
-    let rows = st.query_map(params![block, session], |r| {
+/// The messages another Mac typed into `block` not yet settled, oldest first.
+pub fn typed_waiting(c: &Connection, block: &str) -> Result<Vec<Typed>> {
+    let mut st = c.prepare_cached("SELECT n, text, via, turns, stops, maybe FROM fleet_typed WHERE block = ?1 ORDER BY n")?;
+    let rows = st.query_map(params![block], |r| {
         let via: String = r.get(2)?;
-        Ok((Typed { n: r.get(0)?, text: r.get(1)?, via: serde_json::from_str(&via).unwrap_or(Value::Null) }, r.get(3)?))
+        Ok(Typed { n: r.get(0)?, text: r.get(1)?, via: serde_json::from_str(&via).unwrap_or(Value::Null), turns: r.get(3)?, stops: r.get(4)?, maybe: r.get::<_, i64>(5)? == 1 })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// The messages another Mac typed into `block`'s agent session `session`
-/// that aren't settled yet, oldest first.
-pub fn typed_waiting(c: &Connection, block: &str, session: Option<&str>) -> Result<Vec<Typed>> {
-    Ok(typed_rows(c, block, session)?.into_iter().map(|(t, _)| t).collect())
+/// A turn of the pane's agent began, and wasn't any of those still waiting
+/// (one it was is dropped first): each is settled at this turn's end.
+pub fn typed_began(c: &Connection, block: &str) -> Result<()> {
+    c.execute("UPDATE fleet_typed SET turns = turns + 1 WHERE block = ?1", params![block])?;
+    Ok(())
 }
 
-/// The session's turn ended: the messages now settled, to be written if
-/// they aren't on the record, then dropped. One typed in as the turn's
-/// prompt is settled at its end; one steered in mid-turn, at the next
-/// turn's (the agent reads it at its next step). The rest wait.
-pub fn typed_turn_ended(c: &Connection, block: &str, session: &str) -> Result<Vec<Typed>> {
+/// The pane's agent's turn ended: the messages settled now, to be written
+/// if they aren't on the record, then dropped. Those a turn began after
+/// without taking. One steered in mid-turn, before any began, waits: the
+/// agent may take it as its next prompt. A turn end with none begun since
+/// a message (an earlier turn's, said late) settles nothing.
+pub fn typed_turn_ended(c: &Connection, block: &str) -> Result<Vec<Typed>> {
     let mut settled = Vec::new();
-    for (t, stops) in typed_rows(c, block, Some(session))? {
-        if t.via["steer"] != true || stops >= 1 {
+    for t in typed_waiting(c, block)? {
+        if t.turns >= 1 {
             settled.push(t);
-        } else {
+        } else if t.steered() {
             c.execute("UPDATE fleet_typed SET stops = stops + 1 WHERE n = ?1", params![t.n])?;
         }
     }
     Ok(settled)
-}
-
-/// An agent session started in the pane: rows typed into another one never
-/// come now. Its own (an agent resumed) and ones of no session are kept.
-pub fn typed_clear_others(c: &Connection, block: &str, session: &str) -> Result<()> {
-    c.execute("DELETE FROM fleet_typed WHERE block = ?1 AND session IS NOT NULL AND session <> ?2", params![block, session])?;
-    Ok(())
 }
 
 /// One of them, reported, settled, or never typed.
@@ -558,19 +572,23 @@ mod tests {
         c.execute_batch(SCHEMA).unwrap();
         upgrade(&c).unwrap();
         upgrade(&c).unwrap();
-        let w = typed_waiting(&c, "b1", Some("s-1")).unwrap();
+        let w = typed_waiting(&c, "b1").unwrap();
         assert_eq!((w.len(), w[0].text.as_str(), w[0].via["from"].as_str()), (1, "hi", Some("fleet")));
         assert!(!typed_recorded(&c, w[0].n).unwrap(), "on the record already, as its hub wrote it");
         let n = typed_put(&c, "b1", Some("s-1"), "more", &serde_json::json!({ "from": "fleet", "node": "mbp" }), now).unwrap().unwrap();
         assert!(typed_recorded(&c, n).unwrap() && !typed_recorded(&c, n).unwrap(), "marked once");
-        // Settled at the session's turn end, a steered one at the next; another session's cleared when one starts.
+        // A turn end with none begun since: nothing settled, a steered one counted.
         let steered = typed_put(&c, "b1", Some("s-1"), "and this", &serde_json::json!({ "steer": true }), now).unwrap().unwrap();
-        let other = typed_put(&c, "b1", Some("s-0"), "old", &serde_json::json!({}), now).unwrap().unwrap();
-        let ns = |v: Vec<Typed>| v.into_iter().map(|t| t.n).collect::<Vec<_>>();
-        assert_eq!(ns(typed_turn_ended(&c, "b1", "s-1").unwrap()), [w[0].n, n], "the turn's own, and one of no session");
-        assert_eq!(ns(typed_turn_ended(&c, "b1", "s-1").unwrap()), [w[0].n, n, steered], "the steered one a turn later (not dropped here)");
-        typed_clear_others(&c, "b1", "s-1").unwrap();
-        assert!(typed_waiting(&c, "b1", Some("s-0")).unwrap().iter().all(|t| t.n != other));
+        assert!(typed_turn_ended(&c, "b1").unwrap().is_empty());
+        assert_eq!(typed_waiting(&c, "b1").unwrap().iter().map(|t| (t.n, t.stops)).collect::<Vec<_>>(), [(w[0].n, 0), (n, 0), (steered, 1)]);
+        // A turn began that wasn't them: all settled at its end.
+        typed_began(&c, "b1").unwrap();
+        assert_eq!(typed_turn_ended(&c, "b1").unwrap().iter().map(|t| t.n).collect::<Vec<_>>(), [w[0].n, n, steered]);
+        // The cap counts only those typed lately.
+        for i in 0..TYPED_MAX {
+            typed_put(&c, "b2", None, &format!("m{i}"), &serde_json::json!({}), now - TYPED_RECENT_MS - 1).unwrap().unwrap();
+        }
+        assert!(typed_put(&c, "b2", None, "now", &serde_json::json!({}), now).unwrap().is_some());
     }
 
     use super::*;

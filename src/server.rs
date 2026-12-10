@@ -1028,10 +1028,12 @@ pub(crate) async fn send_to(shared: &Shared, id: String, mut req: SendReq, via: 
         let sent = typed.map_err(|e| if crate::runtime::pasted(&e) { maybe(e) } else { fail(StatusCode::CONFLICT, format!("{e:#}. Nothing was typed.")) });
         let mut core = shared.lock();
         if let Err(e) = sent {
-            if e.0 == StatusCode::CONFLICT
-                && let Some(n) = waiting
-            {
-                crate::fleet::store::typed_drop(core.store.conn(), n).map_err(internal)?;
+            if let Some(n) = waiting {
+                if e.0 == StatusCode::CONFLICT {
+                    crate::fleet::store::typed_drop(core.store.conn(), n).map_err(internal)?;
+                } else {
+                    crate::fleet::store::typed_maybe(core.store.conn(), n).map_err(internal)?;
+                }
             }
             return Err(e);
         }
