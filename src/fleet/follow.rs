@@ -767,6 +767,16 @@ async fn admit(shared: &Shared, node: &str, wires: Vec<Wire>) -> Result<()> {
             }
         }
         core.link.want_blobs(node, blobs);
+        // A pen passed here: what this Mac's agents did on it meanwhile that
+        // wasn't kept (leaving it) is said now.
+        let arrived: std::collections::BTreeSet<&str> = entries
+            .iter()
+            .zip(&b.taken)
+            .filter_map(|(s, t)| t.e.as_ref().filter(|e| e.kind == crate::record::fold::PEN && e.data["to"].as_str() == Some(me.as_str())).map(|_| s.docket.as_str()))
+            .collect();
+        for d in arrived {
+            crate::agents::settle(&mut core, d);
+        }
         // A pen passed here with its work: that comes next, off the lock.
         let with_work =
             b.taken.iter().filter_map(|t| t.e.as_ref()).any(|e| e.kind == crate::record::fold::PEN && e.data["to"].as_str() == Some(me.as_str()) && !e.data["work"].is_null());

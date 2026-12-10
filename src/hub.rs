@@ -2912,6 +2912,23 @@ mod fleet_tests {
                 core.store.conn().query_row("SELECT COUNT(*) FROM fleet_writes WHERE docket = ?1 AND outcome = 'skipped' AND via = 'agent'", [&ad], |r| r.get(0)).unwrap();
             assert_eq!(skipped, 3);
             assert!(core.pen_skipped.contains(&ad));
+            // It leaves while the pen is away: not kept, so the docket still
+            // has it on.
+            assert!(crate::agents::leave(&mut core, "b1", None).is_err());
+            assert!(!core.agents.by_block.contains_key("b1"));
+            assert!(core.store.state(&ad).unwrap().unwrap().agents_on().any(|a| a.agent.block == "b1"));
+        }
+        // The pen back: its leaving is said then, and the docket has none on.
+        take(&studio, "mbp", wires(&mbp, "studio")).await.unwrap();
+        pen::give(&studio, &ad, None, false, false).await.unwrap();
+        take(&mbp, "studio", wires(&studio, "mbp")).await.unwrap();
+        {
+            let core = mbp.lock();
+            assert!(core.writable(&ad));
+            let st = core.store.state(&ad).unwrap().unwrap();
+            assert!(st.agents_on().next().is_none(), "{:?}", st.agents);
+            let last = core.store.entries(&ad).unwrap().last().unwrap().entry().unwrap();
+            assert_eq!((last.kind.as_str(), last.data["block"].as_str(), last.data["reason"].as_str()), ("release", Some("b1"), Some("agent exited")));
         }
         // A Mac that doesn't say it passes pens is never given one.
         fs::peer_put(mbp.lock().store.conn(), &peer("studio", at["studio"].clone(), false)).unwrap();

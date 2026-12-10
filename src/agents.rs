@@ -110,6 +110,28 @@ pub fn load(core: &mut Core) -> Result<()> {
     Ok(())
 }
 
+/// `docket`'s pen came back: each of this Mac's agents it still has on
+/// that no pane here is tracked for (it left while the pen was away, and
+/// its leaving wasn't kept) leaves it now. One still at work stays. As at
+/// a start (`load`), a Review's or a Build's panes are their protocol's.
+pub fn settle(core: &mut Core, docket: &str) {
+    if !core.writable(docket) || core.store.build_task(docket).ok().flatten().is_some() {
+        return;
+    }
+    let Ok(Some(st)) = core.store.state(docket) else { return };
+    if matches!(st.protocol.as_str(), "review" | "build") {
+        return;
+    }
+    let me = core.team.as_ref().map(|t| t.config.handle.clone());
+    let gone: Vec<String> = st.own_agents_on(me.as_deref(), core.store.own()).map(|a| a.agent.block.clone()).filter(|b| !core.agents.by_block.contains_key(b)).collect();
+    for b in gone {
+        let reason = if core.mirror.panes.contains_key(&b) { "agent exited" } else { "pane closed" };
+        if let Err(e) = core.append(docket, "release", &Who::Hub, None, json!({ "reason": reason, "block": b })) {
+            say!("agents: {docket}: {b} left while its pen was away, and still can't be said: {e:#}");
+        }
+    }
+}
+
 /// Bring the dockets in line with these panes, as Rex has them now.
 pub fn reconcile(core: &mut Core, blocks: impl IntoIterator<Item = String>) {
     let mut agents = false;
