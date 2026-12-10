@@ -44,6 +44,18 @@ export function isOwnDocket(id: unknown, prefix: string = own): boolean {
   return !!d && d.prefix.length === 1 && d.prefix === prefix && d.n >= 1;
 }
 
+/**
+ * The Mac a docket is written on now, when it isn't this one: its pen is
+ * there (fleet phase 6, docs/fleet.md). Null when this Mac writes it, or
+ * outside a fleet, or from an older hub that doesn't say.
+ */
+export function penAway(d: { writer?: string | null; written_here?: boolean }): string | null {
+  return d.written_here === false && typeof d.writer === "string" && d.writer ? d.writer : null;
+}
+
+/** A node's name to show: `studio` is `Studio`. Display only. */
+export const macName = (node: string): string => (node ? node[0].toUpperCase() + node.slice(1) : "The other Mac");
+
 /** A docket's number, for ordering: 12 for `D-12` and `ACME-12`; 0 for anything else. */
 export const docketNumber = (id: unknown): number => parseDocketId(id)?.n ?? 0;
 

@@ -480,6 +480,7 @@ struct DocketBody: View {
             VStack(alignment: .leading, spacing: 8) {
                 TitleView(d: d)
                 Chips(d: d)
+                PenBar(d: d)
             }
             HoldBanner(d: d)
             // Live state & active asks above the fold: prompts, messages, review/build banners, subagents.
@@ -582,6 +583,8 @@ struct DocketBody: View {
                         }
                     }
                     .id("intent")
+                } else if d.penAway != nil {
+                    CompactEmptyRow(message: "No intent yet").id("intent")
                 } else {
                     CompactEmptyRow(message: "No intent yet", actionLabel: "Add intent") {
                         draftIntent = ""
@@ -826,6 +829,27 @@ struct VerifiedChip: View {
     }
 }
 
+/// On a docket written on the other Mac (its pen is there): which Mac,
+/// and asking for the pen. A person's: the hub refuses an agent's ask.
+/// Nothing when this Mac writes it.
+struct PenBar: View {
+    let d: Docket
+    @Environment(Store.self) private var store
+    var body: some View {
+        if let away = d.penAway {
+            HStack(spacing: 6) {
+                Text("on \(macName(away))'s pen")
+                Text("·")
+                Button("Ask for it") { store.askPen(d.id, from: away) }
+                    .buttonStyle(.link)
+                    .help("Ask \(macName(away)) for \(d.id)'s pen: this Mac writes it from then")
+            }
+            .font(.system(size: 12.5))
+            .foregroundStyle(K.muted)
+        }
+    }
+}
+
 /// The title: click it (or R) to rename.
 struct TitleView: View {
     let d: Docket
@@ -844,6 +868,13 @@ struct TitleView: View {
                 .onExitCommand { editing = false }
                 .onChange(of: focused) { _, f in if !f { save() } }
                 .onAppear { focused = true }
+        } else if let away = d.penAway {
+            Text(d.title)
+                .font(.system(size: 24, weight: .semibold))
+                .foregroundStyle(K.text)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+                .help("On \(macName(away))'s pen: ask for it to rename")
         } else {
             Text(d.title)
                 .font(.system(size: 24, weight: .semibold))
@@ -857,6 +888,7 @@ struct TitleView: View {
     }
 
     private func start() {
+        guard d.penAway == nil else { return }
         value = d.title
         editing = true
     }
@@ -885,6 +917,7 @@ struct Chips: View {
             .menuStyle(.button)
             .buttonStyle(ChipButton())
             .fixedSize()
+            .disabled(d.penAway != nil)
             if let l = d.live {
                 HStack(spacing: 5) { LiveIcon(state: l.state, size: 12); Text(l.state.word) }.modifier(ChipLook(tint: K.live(l.state)))
             }
@@ -1026,6 +1059,7 @@ struct Properties: View {
                         ForEach(Status.allCases) { s in Button(s.label) { if s != d.status { store.setStatus(d.id, s, undo: d.status) } } }
                     } label: { HStack(spacing: 6) { StatusIcon(status: d.status); Text(d.status.label) } }
                         .menuStyle(.borderlessButton).fixedSize()
+                        .disabled(d.penAway != nil)
                 }
                 if let r = d.review {
                     prop("Review") {

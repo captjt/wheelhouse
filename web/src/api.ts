@@ -340,6 +340,12 @@ export type Docket = {
   entries: number;
   head: string;
   short_head: string;
+  /** In a fleet: the Mac that writes it now, its pen's (fleet phase 6). Older hubs leave it out. */
+  writer?: string | null;
+  /** Whether this Mac writes it now: false when its pen is on the other Mac. */
+  written_here?: boolean;
+  /** Where its pen last went, once it has moved. */
+  pen?: { to: string; from: string; seq: number; at: string; by?: string } | null;
   live: Live | null;
   /** Every agent that's been on it (on /api/state, only those on it now). Older hubs leave it out. */
   agents?: DocketAgent[];

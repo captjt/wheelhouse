@@ -745,6 +745,15 @@ final class Store {
         }
     }
 
+    /// Ask the Mac holding a docket's pen for it (fleet phase 6): it comes
+    /// here now, or the hub says why not (that Mac asleep, say).
+    func askPen(_ id: String, from node: String) {
+        Task {
+            guard let r = await act("/api/dockets/\(id)/pen", ["action": "ask"], slow: true) else { return }
+            toast(r["here"].bool ? "\(id) is written here now" : "\(macName(node)) passed \(id)'s pen: on its way here")
+        }
+    }
+
     func rename(_ id: String, _ title: String) {
         Task { await act("/api/dockets/\(id)/set", ["title": title]) }
     }

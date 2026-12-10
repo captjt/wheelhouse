@@ -83,6 +83,7 @@ import { BuildIt, BuildPanel } from "./Builds";
 import { IconExternal } from "./icons";
 import { LinearChip, LinearModal } from "./Linear";
 import { get, post } from "./api";
+import { macName, penAway } from "./fleet";
 import { IconIssue, IconPR } from "./icons";
 import { useToast } from "./ui";
 import { STATUSES, canStartAgent, startLabel, statusItems } from "./views";
@@ -342,7 +343,7 @@ export function DocketScreen({
   const building =
     !!d && !!hub.state?.build?.tasks.some((t) => t.docket === d.id);
   const openStatus = () => {
-    if (!d) return;
+    if (!d || penAway(d)) return;
     const anchor =
       statusRef.current ??
       new DOMRect(
@@ -360,7 +361,7 @@ export function DocketScreen({
     );
   };
   const markDone = () => {
-    if (!d || d.status === "done") return;
+    if (!d || d.status === "done" || penAway(d)) return;
     const prev = d.status;
     post(`/api/dockets/${d.id}/set`, { status: "done" }).then(
       () => {
@@ -513,7 +514,8 @@ export function DocketScreen({
         <button
           className="prop-btn muted"
           onClick={() => setLinking("")}
-          title="Link a Linear issue to this docket"
+          disabled={!!penAway(d)}
+          title={penAway(d) ? `On ${macName(penAway(d) ?? "")}'s pen: ask for it to link an issue` : "Link a Linear issue to this docket"}
         >
           <IconIssue size={14} /> Link issue
         </button>
@@ -924,14 +926,17 @@ export function DocketScreen({
               <Title
                 ref={titleRef}
                 d={d}
+                locked={penAway(d)}
                 onSave={(t) => hub.rename(d.id, t).then(reload)}
               />
+              <PenBar d={d} reload={reload} />
               {!phone && (
                 <div className="docket-status-bar">
                   <button
                     className="docket-status-pill"
                     onClick={openStatus}
-                    title="Change status (S)"
+                    disabled={!!penAway(d)}
+                    title={penAway(d) ? `On ${macName(penAway(d) ?? "")}'s pen: ask for it to change the status` : "Change status (S)"}
                   >
                     <StatusIcon status={d.status} size={12} />
                     {STATUSES.find((s) => s.key === d.status)?.label}
@@ -962,6 +967,7 @@ export function DocketScreen({
                 <div className="m-chips">
                   <button
                     className="m-chip"
+                    disabled={!!penAway(d)}
                     onClick={() =>
                       menu.open(
                         new DOMRect(),
@@ -1405,7 +1411,7 @@ export function DocketScreen({
                   </>
                 )}
                 {sectionTab === "intent" && d.protocol !== "call" && (
-                  <IntentSection d={d} entries={entries} onSaved={reload} />
+                  <IntentSection d={d} entries={entries} onSaved={reload} locked={penAway(d)} />
                 )}
                 {sectionTab === "calls" && (
                   <CallsSection
@@ -2610,16 +2616,51 @@ function Clamp({ children }: { children: ReactNode }) {
 
 // ---- title and composer ----
 
+/**
+ * On a docket written on the other Mac (its pen is there): what this Mac
+ * can't change, said once, and asking for the pen. A person's: the hub
+ * refuses an agent's ask. Nothing when this Mac writes it.
+ */
+function PenBar({ d, reload }: { d: Docket; reload: () => void }) {
+  const hub = useHub();
+  const toast = useToast();
+  const [busy, setBusy] = useState(false);
+  const node = penAway(d);
+  if (!node) return null;
+  const ask = () => {
+    setBusy(true);
+    post<{ here?: boolean }>(`/api/dockets/${encodeURIComponent(d.id)}/pen`, { action: "ask" })
+      .then(
+        (r) => {
+          toast(r.here ? `${d.id} is written here now` : `${macName(node)} passed ${d.id}'s pen: on its way here`);
+          reload();
+          hub.reload();
+        },
+        (e: Error) => toast(e.message, "error"),
+      )
+      .finally(() => setBusy(false));
+  };
+  return (
+    <div className="pen-away" role="status">
+      <span>on {macName(node)}'s pen</span>
+      <span className="muted">·</span>
+      <button className="link-btn" onClick={ask} disabled={busy} title={`Ask ${macName(node)} for ${d.id}'s pen: this Mac writes it from then`}>
+        {busy ? "Asking…" : "Ask for it"}
+      </button>
+    </div>
+  );
+}
+
 const Title = forwardRef<
   { edit: () => void },
-  { d: Docket; onSave: (t: string) => Promise<unknown> }
->(function Title({ d, onSave }, ref) {
+  { d: Docket; locked?: string | null; onSave: (t: string) => Promise<unknown> }
+>(function Title({ d, locked, onSave }, ref) {
   const [editing, setEditing] = useState(false);
   const [value, setValue] = useState(d.title);
   useImperativeHandle(
     ref,
-    () => ({ edit: () => (setValue(d.title), setEditing(true)) }),
-    [d.title],
+    () => ({ edit: () => (locked ? undefined : (setValue(d.title), setEditing(true))) }),
+    [d.title, locked],
   );
   const save = () => {
     const t = value.trim();
@@ -2642,6 +2683,12 @@ const Title = forwardRef<
             (e.preventDefault(), e.stopPropagation(), setEditing(false));
         }}
       />
+    );
+  if (locked)
+    return (
+      <h1 className="title" title={`On ${macName(locked)}'s pen: ask for it to rename`}>
+        <TitleText d={d} />
+      </h1>
     );
   return (
     <h1

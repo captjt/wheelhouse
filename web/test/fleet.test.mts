@@ -1,7 +1,7 @@
 // Docket ids and this hub's own (src/fleet.ts, mirroring src/fleet.rs).
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { docketNumber, isFleetDocket, isOwnDocket, ownPrefix, parseDocketId, setFleet } from "../src/fleet.ts";
+import { docketNumber, isFleetDocket, isOwnDocket, macName, ownPrefix, parseDocketId, penAway, setFleet } from "../src/fleet.ts";
 import { docketRefAt, docketRefStart } from "../src/markdown.ts";
 import { mateOf, wordlessAsk, type Live } from "../src/api.ts";
 
@@ -89,4 +89,16 @@ test("a permission prompt with no words says so plainly, naming whose", () => {
   assert.equal(wordlessAsk(ask({ msg: "Bash: ls" })), null);
   assert.equal(wordlessAsk(ask({ kind: "question" })), null);
   assert.equal(wordlessAsk(ask({ state: "idle" })), null);
+});
+
+test("a docket is written elsewhere only when the hub says its pen is on another Mac", () => {
+  assert.equal(penAway({ writer: "studio", written_here: false }), "studio");
+  // Written here, outside a fleet, or an older hub that doesn't say: never locked.
+  assert.equal(penAway({ writer: "mbp", written_here: true }), null);
+  assert.equal(penAway({}), null);
+  assert.equal(penAway({ written_here: false }), null);
+  assert.equal(penAway({ writer: "", written_here: false }), null);
+  assert.equal(penAway({ writer: null, written_here: false }), null);
+  assert.equal(macName("studio"), "Studio");
+  assert.equal(macName(""), "The other Mac");
 });

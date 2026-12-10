@@ -273,6 +273,15 @@ struct Docket: Hashable, Identifiable {
     var linearAlso: [LinearRef] { j["linear_also"].array.map(LinearRef.init) }
     var review: ReviewRef? { j["review"].object == nil ? nil : ReviewRef(j: j["review"]) }
     var isOpen: Bool { status.isOpen }
+    /// In a fleet: the Mac that writes it now, its pen's (fleet phase 6).
+    var writer: String? { j["writer"].text }
+    /// The other Mac, when its pen is there: this Mac reads it, and changes
+    /// nothing on it until you ask for the pen. Nil when it's written here,
+    /// outside a fleet, or from an older hub that doesn't say.
+    var penAway: String? {
+        guard j["written_here"].exists, !j["written_here"].bool, let w = writer, !w.isEmpty else { return nil }
+        return w
+    }
     /// It can take an agent now: open, not a Review's or a call's, and no agent working on it.
     /// A hub that lists agents adds one beside those on it.
     var canStartAgent: Bool { isOpen && proto != "review" && !isCall && (hasAgents || live == nil) }
@@ -1248,4 +1257,10 @@ func firstLine(_ s: String?) -> String? {
     s?.split(separator: "\n").lazy.map {
         $0.replacingOccurrences(of: "**", with: "").trimmingCharacters(in: CharacterSet(charactersIn: "#>*- \t"))
     }.first { !$0.isEmpty }
+}
+
+/// A node's name to show: `studio` is `Studio`. Display only.
+func macName(_ node: String) -> String {
+    guard let f = node.first else { return "The other Mac" }
+    return f.uppercased() + node.dropFirst()
 }
