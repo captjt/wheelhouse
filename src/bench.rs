@@ -387,6 +387,25 @@ fn bench_resigned_copy() {
     eprintln!("signed {done} entries again under {} stand-in keys in {:.1} s: {}", keys.len(), t.elapsed().as_secs_f64(), src.display());
 }
 
+/// The one-time catch-up of `fleet_files` on a store from before it: what
+/// the hub does once as it starts, before it serves anything.
+#[test]
+#[ignore]
+fn bench_files_catch_up() {
+    let dir = scratch("files");
+    let Some(src) = copy_of(&dir.0) else { return };
+    let mut store = Store::open(&src).unwrap();
+    store.conn_for_tests().execute_batch("DELETE FROM fleet_files; DELETE FROM meta WHERE k = 'fleet_files_at'").unwrap();
+    let t = Instant::now();
+    let read = crate::fleet::store::files_catch_up(store.conn_mut()).unwrap();
+    let took = t.elapsed();
+    let rows: i64 = store.conn().query_row("SELECT COUNT(*) FROM fleet_files", [], |r| r.get(0)).unwrap();
+    println!("fleet_files from nothing: {read} entries read, {rows} files noted, in {:.0} ms", ms(took));
+    let t = Instant::now();
+    assert_eq!(crate::fleet::store::files_catch_up(store.conn_mut()).unwrap(), 0);
+    println!("  again, caught up: {:.2} ms", ms(t.elapsed()));
+}
+
 /// Admission on the real record: every entry of a copy of a store, its
 /// envelope as it was signed, checked as a peer takes it in from this Mac
 /// under `fleet.serve` `*` (`follow::take`: size, position, id, chain,

@@ -937,6 +937,7 @@ impl Store {
             "INSERT INTO entries (docket, node, seq, id, chain, kind, at, keyid, envelope, journal) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![docket, own, seq, id, next, kind, at, keyid, envelope, j],
         )?;
+        crate::fleet::store::files_put(&tx, docket, own, envelope)?;
         let stored = Stored { docket: docket.to_string(), node: own.to_string(), seq, id, chain: next, envelope: envelope.to_string() };
         let was: Option<String> = tx.query_row("SELECT state FROM dockets WHERE id = ?1", params![docket], |r| r.get(0)).optional()?;
         let was = match was {
@@ -988,6 +989,7 @@ impl Store {
             "INSERT INTO entries (docket, node, seq, id, chain, kind, at, keyid, envelope, journal) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![s.docket, own, s.seq, s.id, s.chain, kind, at, keyid, s.envelope, j],
         )?;
+        crate::fleet::store::files_put(&tx, &s.docket, own, &s.envelope)?;
         let was: Option<String> = tx.query_row("SELECT state FROM dockets WHERE id = ?1", params![s.docket], |r| r.get(0)).optional()?;
         let was = match was {
             Some(x) => Some(serde_json::from_str(&x)?),
@@ -1104,6 +1106,7 @@ impl Store {
                     break;
                 }
                 put.execute(params![s.docket, node, s.seq, s.id, s.chain, o.kind, o.at, o.keyid, s.envelope, first + 1 + taken.len() as i64])?;
+                crate::fleet::store::files_put(&tx, &s.docket, node, &s.envelope)?;
                 heads.insert(s.docket.clone(), (want + 1, next));
                 let i = match states.iter().position(|(d, _, _)| *d == s.docket) {
                     Some(i) => i,

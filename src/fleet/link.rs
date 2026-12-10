@@ -81,6 +81,11 @@ pub struct Live {
     /// Its fleet log and this Mac's differ (a fork, or it went back): nothing
     /// more is taken from it until that's put right.
     pub log_broken: Option<String>,
+    /// Pages of its changes taken (each moving or confirming the cursor):
+    /// a pass that took one made progress.
+    pub pages: u64,
+    /// Passes that ended in an error, since the hub started.
+    pub failures: u64,
 }
 
 /// What taking a peer's entries in has cost: for the cold seed's report.
@@ -194,6 +199,13 @@ impl Link {
 /// this hub is the node it names: a hub in a fleet starts only as the node
 /// its log says it is.
 pub fn load(core: &mut Core) -> Result<()> {
+    // Which entries name which files, before a peer can ask for one: on
+    // every hub, so one paired later has its entries from before.
+    let t = std::time::Instant::now();
+    let read = fs::files_catch_up(core.store.conn_mut())?;
+    if read > 1000 {
+        say!("fleet: noted the files {read} entries name, in {} ms", t.elapsed().as_millis());
+    }
     let entries = core.store.entries(LOG)?;
     if entries.is_empty() {
         ensure!(!root_path().exists(), "{} is here but this store has no fleet log: put the store back, or move the root key aside", root_path().display());
@@ -201,8 +213,6 @@ pub fn load(core: &mut Core) -> Result<()> {
         return Ok(());
     }
     let r = Roster::fold(&entries).context("this store's fleet log (F-0) doesn't check")?;
-    // Which entries name which files, before a peer asks for one.
-    fs::files_catch_up(core.store.conn_mut())?;
     let me = core.fleet.node().ok_or_else(|| anyhow!("this store is in fleet {:?}, but fleet.node is unset: set it to the node this Mac is", r.name))?;
     let n = r.nodes.get(me).ok_or_else(|| anyhow!("fleet.node is {me}, but the fleet log has no node {me}"))?;
     ensure!(n.prefix == core.fleet.prefix(), "fleet.prefix is {}, but the fleet log says {me}'s is {}", core.fleet.prefix(), n.prefix);
@@ -721,7 +731,7 @@ pub fn status(core: &Core) -> Value {
         .into_iter()
         .map(|p| {
             let live = core.link.live.get(&p.node).cloned().unwrap_or_default();
-            json!({ "node": p.node, "url": p.url, "cursor": p.cursor, "journal_id": p.journal_id, "last_ok": p.last_ok, "error": live.error.or(p.last_error),
+            json!({ "node": p.node, "url": p.url, "cursor": p.cursor, "journal_id": p.journal_id, "last_ok": p.last_ok, "failures": live.failures, "error": live.error.or(p.last_error),
                     "online": live.online, "skew_ms": live.skew_ms.or(p.skew_ms), "banner": live.banner, "incompatible": live.incompatible,
                     "hello": p.hello, "took": core.link.took.get(&p.node) })
         })

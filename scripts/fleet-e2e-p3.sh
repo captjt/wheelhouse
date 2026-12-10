@@ -103,6 +103,7 @@ as mbp "$wh" attach "$t/report.txt" --docket D-1 >/dev/null || fail "attach on m
 digest=$(shasum -a 256 "$t/report.txt" | cut -d' ' -f1)
 until_ "the studio didn't fetch the file attached to D-1" sh -c "[ \"\$(sqlite3 $t/studio/state/wheelhouse.db \"SELECT count(*) FROM blobs WHERE digest = '$digest'\")\" = 1 ]"
 until_ "the heads don't match after the attach" same_heads
+[ "$(db studio "SELECT COUNT(*) FROM fleet_files WHERE digest = '$digest' AND node = 'mbp' AND docket = 'D-1'")" = 1 ] || fail "the studio didn't note the file as it took the entry in"
 as studio "$wh" verify >"$t/verify" 2>&1 || fail "verify on the studio, holding mbp's: $(cat "$t/verify")"
 as mbp "$wh" verify >"$t/verify" 2>&1 || fail "verify on mbp, holding the studio's: $(cat "$t/verify")"
 ok "$(heads mbp | wc -l | tr -d ' ') strands the same on both; $(handed mbp | wc -l | tr -d ' ') memories handed out on each; a file came with its docket"
@@ -202,6 +203,34 @@ db studio "UPDATE entries SET id = '$real' WHERE docket = 'D-2' AND node = 'mbp'
 as studio "$wh" fleet follow D-2 mbp >/dev/null || fail "wh fleet follow"
 until_ "D-2 after following again" same_heads
 ok "frozen at #$last, shown in Attention, the rest followed; repaired and followed again"
+
+step "a fork in the fleet log: every pass fails, said in Attention, tried less and less often"
+flast=$(db studio "SELECT MAX(seq) FROM entries WHERE docket = 'F-0' AND node = 'mbp'")
+freal=$(db studio "SELECT id FROM entries WHERE docket = 'F-0' AND node = 'mbp' AND seq = $flast")
+# Changed under the running hub (one that starts checks its own log first), then its changes sent again.
+db studio "UPDATE entries SET id = 'sha256:$(printf '1%.0s' $(seq 64))' WHERE docket = 'F-0' AND node = 'mbp' AND seq = $flast"
+broken() { api "$(base studio)/api/state" | jq -e '.attention | any(.kind == "fleet-log")' >/dev/null; }
+for _ in $(seq 10); do
+  broken && break
+  db studio "UPDATE fleet_peers SET cursor = 0 WHERE node = 'mbp'"
+  as studio "$wh" fleet sync >/dev/null 2>&1
+  sleep 1
+done
+until_ "the fork in the fleet log isn't in Attention: $(api "$(base studio)/api/state" | jq -c .attention)" broken
+api "$(base studio)/api/state" | jq -e '.attention | any(.kind == "fleet-log" and (.text | test("mbp.s fleet log isn.t this Mac.s at #")))' >/dev/null || fail "Attention: $(api "$(base studio)/api/state" | jq -c .attention)"
+[ "$(db studio "SELECT COUNT(*) FROM fleet_halted WHERE docket = 'F-0'")" = 0 ] || fail "the fleet log was stopped"
+fails() { status studio | jq '.peers[] | select(.node == "mbp") | .failures'; }
+f0=$(fails)
+sleep 12
+f1=$(fails)
+[ $((f1 - f0)) -le 5 ] || fail "a broken fleet log was tried $((f1 - f0)) times in 12 s: its wait doesn't grow"
+# Put it back: followed again, and Attention clears.
+db studio "UPDATE entries SET id = '$freal' WHERE docket = 'F-0' AND node = 'mbp' AND seq = $flast"
+as studio "$wh" fleet sync >/dev/null 2>&1
+until_ "the fleet log isn't followed again once put back" sh -c "! curl -fsS $(base studio)/api/state | jq -e '.attention | any(.kind == \"fleet-log\")' >/dev/null"
+api -X POST "$(base mbp)/api/dockets/D-3/note" -d '{"body": "after the log is whole"}' >/dev/null
+until_ "D-3 after the fleet log is whole" same_heads
+ok "refused every pass, $((f1 - f0)) tries in 12 s, never stopped; whole again, followed on"
 
 step "an entry too big stops its own strand, not the rest"
 stop studio

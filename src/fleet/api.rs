@@ -208,9 +208,7 @@ async fn blob(State(shared): State<Shared>, method: Method, uri: Uri, h: HeaderM
         return Err(fail(StatusCode::BAD_REQUEST, "a file is named by its sha256, in hex"));
     }
     let (own, served) = {
-        let mut core = shared.lock();
-        // What was stored since the last ask: a few entries, after the first.
-        fs::files_catch_up(core.store.conn_mut()).map_err(err)?;
+        let core = shared.lock();
         (core.store.own().to_string(), link::served(&core).map_err(err)?)
     };
     let dockets = read(&shared, |c| fs::blob_dockets(c, &own, &hex)).map_err(err)?;

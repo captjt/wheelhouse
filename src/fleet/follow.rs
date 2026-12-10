@@ -155,14 +155,20 @@ pub async fn run(shared: Shared) {
     // Rex doesn't answer (until then a peer's word could name them).
     let mut look_at = std::time::Instant::now();
     loop {
+        // Listening before anything is read: a peer added meanwhile (its
+        // wake sent while this looks at its own servers) isn't missed for
+        // the next 5 s.
+        let wake = shared.lock().link.wake.clone();
+        let woken = wake.notified();
+        tokio::pin!(woken);
+        woken.as_mut().enable();
         if shared.lock().link.in_fleet() && std::time::Instant::now() >= look_at {
             let read = own_servers(&shared).await;
             look_at = std::time::Instant::now() + Duration::from_secs(if read { 300 } else { 15 });
         }
-        let (peers, wake) = {
+        let peers: Vec<String> = {
             let core = shared.lock();
-            let peers: Vec<String> = if core.link.in_fleet() { fs::peers(core.store.conn()).unwrap_or_default().into_iter().map(|p| p.node).collect() } else { Vec::new() };
-            (peers, core.link.wake.clone())
+            if core.link.in_fleet() { fs::peers(core.store.conn()).unwrap_or_default().into_iter().map(|p| p.node).collect() } else { Vec::new() }
         };
         running.retain(|node, h| {
             let keep = peers.contains(node) && !h.is_finished();
@@ -175,7 +181,7 @@ pub async fn run(shared: Shared) {
             running.entry(node.clone()).or_insert_with(|| tokio::spawn(follow_peer(shared.clone(), node)));
         }
         tokio::select! {
-            _ = wake.notified() => {}
+            _ = woken => {}
             _ = tokio::time::sleep(Duration::from_secs(5)) => {}
         }
     }
@@ -206,22 +212,27 @@ async fn follow_peer(shared: Shared, node: String) {
     }
     let blobs = AbortOnDrop(tokio::spawn(fetch_blobs(shared.clone(), node.clone())));
     loop {
+        let pages = shared.lock().link.live.get(&node).map_or(0, |l| l.pages);
         let r = pass(&shared, &node).await;
         let Err(e) = r else { continue };
+        // A pass that took a page made progress: its error is tried again
+        // soon. One that didn't (a broken fleet log, another protocol, a
+        // repair that fails) waits longer each time, though its hello
+        // answered.
+        let progressed = shared.lock().link.live.get(&node).map_or(0, |l| l.pages) != pages;
+        if progressed {
+            backoff = 1;
+        }
         let msg = format!("{e:#}");
         let skew = e.downcast_ref::<Refused>().and_then(|r| r.skew_ms);
         let asleep = e.downcast_ref::<Asleep>().is_some();
-        let (was, was_online) = shared.lock().link.live.get(&node).map(|l| (l.error.clone(), l.online)).unwrap_or_default();
-        // It was followed until now: its first error is tried again soon,
-        // not after the last outage's wait.
-        if was_online {
-            backoff = 1;
-        }
+        let was = shared.lock().link.live.get(&node).and_then(|l| l.error.clone());
         if was.as_deref() != Some(&msg) {
             say!("fleet: {node}: {msg}");
         }
         let broken = e.downcast_ref::<LogBroken>().map(|b| b.0.clone());
         set_live(&shared, &node, |l| {
+            l.failures += 1;
             l.online = false;
             if broken.is_some() {
                 l.log_broken = broken.clone();
@@ -249,7 +260,9 @@ async fn follow_peer(shared: Shared, node: String) {
             _ = tokio::time::sleep(Duration::from_secs(backoff)) => {}
             _ = wake.notified() => {}
         }
-        backoff = (backoff * 2).min(if asleep { 30 } else { 120 });
+        if !progressed {
+            backoff = (backoff * 2).min(if asleep { 30 } else { 120 });
+        }
     }
 }
 
@@ -313,6 +326,7 @@ async fn pass(shared: &Shared, node: &str) -> Result<()> {
             l.online = true;
             l.error = None;
             l.log_broken = None;
+            l.pages += 1;
         });
         if let (Some(then), Some(now)) = (h["served"].as_str(), page["served"].as_str())
             && then != now
