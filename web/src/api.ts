@@ -167,6 +167,8 @@ export type Live = {
   stale?: boolean;
   /** Another Mac's pane (`host` names it) that isn't heard from: kept as last known, greyed, nothing to press. */
   away?: boolean;
+  /** Another Mac's prompt answered only there (no words to check from here): that Mac. */
+  answer_on?: string | null;
   app: string;
   state: string;
   kind?: string | null;

@@ -857,6 +857,9 @@ export function InboxView() {
               {staleNote && <span className="inbox-stale-note">{staleNote}</span>}
             </div>
           )}
+          {it.kind === "blocked" && !isPickable && !l?.answerable && l?.answer_on && !l.away && (
+            <span className="inbox-stale-note">Answer it on {l.answer_on}: there's nothing here to check its words against.</span>
+          )}
           {isShortPrompt && (
             <>
               <span className="inbox-actions">

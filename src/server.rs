@@ -1797,15 +1797,24 @@ async fn messages_reply(State(shared): State<Shared>, Path(n): Path<i64>, Json(r
             return Err(fail(StatusCode::BAD_REQUEST, "an empty reply"));
         }
         let docket = shared.lock().store.message(n).ok().flatten().and_then(|m| m.docket).unwrap_or_default();
-        let v = crate::fleet::api::send_live(
+        let sent = crate::fleet::api::send_live(
             &shared,
             &node,
             &docket,
             "reply",
             json!({ "kind": "reply", "in_reply_to": entry, "subject": subject, "body": req.body, "by": by, "from": from.addr }),
         )
-        .await
-        .map_err(|(s, m)| fail(s, m))?;
+        .await;
+        // Taken, then no answer: it may be there. Written here as perhaps
+        // delivered, so it never vanishes from both Macs.
+        if let Err((StatusCode::GATEWAY_TIMEOUT, why)) = &sent {
+            let mut core = shared.lock();
+            let m = crate::messages::reply_with(&mut core, &from, n, &req.body, None, json!({ "maybe": true }))
+                .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{why}; and it wasn't written here: {e:#}")))?;
+            let _ = core.store.set_message_status(m.id, "maybe", Some(&format!("{node} took it and didn't answer: it may not have gone in")));
+            return Err(fail(StatusCode::GATEWAY_TIMEOUT, format!("{why}. It's written here as #{}, perhaps delivered.", m.id)));
+        }
+        let v = sent.map_err(|(s, m)| fail(s, m))?;
         sent_to_peer(&shared, &node, &v, &from);
         let mut core = shared.lock();
         let m = crate::messages::reply(&mut core, &from, n, &req.body, None)

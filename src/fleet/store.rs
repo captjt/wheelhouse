@@ -66,6 +66,7 @@ CREATE TABLE IF NOT EXISTS fleet_sent (  -- messages this hub sent a peer for on
   addr TEXT NOT NULL,        -- who here sent it: a pane's address, or me
   block TEXT,                -- the sending pane, when it was an agent's
   at INTEGER NOT NULL,       -- when, ms: forgotten after 30 days
+  replies INTEGER NOT NULL DEFAULT 0,  -- replies the peer delivered by it: at most REPLIES_PER_MESSAGE
   PRIMARY KEY (node, entry)
 );
 CREATE TABLE IF NOT EXISTS fleet_typed (  -- messages another Mac's hub typed into a pane lately: a prompt the agent reports in their words is written as that Mac's, never yours
@@ -285,6 +286,16 @@ pub fn sent_put(c: &Connection, node: &str, entry: &str, addr: &str, block: Opti
     c.execute("INSERT OR REPLACE INTO fleet_sent (node, entry, addr, block, at) VALUES (?1, ?2, ?3, ?4, ?5)", params![node, entry, addr, block, now_ms])?;
     c.execute("DELETE FROM fleet_sent WHERE rowid NOT IN (SELECT rowid FROM fleet_sent ORDER BY at DESC LIMIT ?1)", params![SENT_MAX])?;
     Ok(())
+}
+
+/// The most replies a peer delivers by one message this hub sent it: a
+/// conversation, not a channel for typing into a pane for 30 days.
+pub const REPLIES_PER_MESSAGE: i64 = 5;
+
+/// Count a reply `node` delivers by `entry`, if it has replies left: false
+/// when it had its [`REPLIES_PER_MESSAGE`] already.
+pub fn sent_reply(c: &Connection, node: &str, entry: &str) -> Result<bool> {
+    Ok(c.execute("UPDATE fleet_sent SET replies = replies + 1 WHERE node = ?1 AND entry = ?2 AND replies < ?3", params![node, entry, REPLIES_PER_MESSAGE])? == 1)
 }
 
 /// Who here sent `node` the message it wrote as `entry`, if anyone did

@@ -1280,6 +1280,41 @@ mod fleet_tests {
         assert_eq!(st, StatusCode::OK, "{v}");
         let m = shared.lock().store.message(v["n"].as_i64().unwrap()).unwrap().unwrap();
         assert_eq!((m.to_addr.as_str(), m.status.as_str()), ("me", "open"));
+        // A handful of replies by one message, never a channel into the pane:
+        // e1 had one; four more go in, and the sixth is refused.
+        let reply_n = |entry: &str, i: usize| {
+            let mut r = reply(entry);
+            r["body"] = serde_json::json!(format!("Five, take {i}."));
+            r
+        };
+        for i in 0..4 {
+            assert_eq!(post(reply_n(&e1, i)).await.0, StatusCode::OK);
+        }
+        let (st, v) = post(reply_n(&e1, 9)).await;
+        assert_eq!(st, StatusCode::TOO_MANY_REQUESTS, "{v}");
+        assert!(v["error"].as_str().unwrap().contains("had its 5 replies already"), "{v}");
+        // And at most 20 messages and replies a minute from one Mac, whatever they answer.
+        shared.lock().link.typed_by.clear();
+        // Taken in by the pane as they come, so its own queue's cap isn't what stops them.
+        let taken = || shared.lock().store.conn().execute("UPDATE messages SET status = 'delivered' WHERE status = 'queued'", []).unwrap();
+        for i in 0..20 {
+            taken();
+            let (st, v) = post(serde_json::json!({ "kind": "message", "to": "b-a", "body": format!("ping {i}"), "from": "fleet/agent" })).await;
+            assert_eq!(st, StatusCode::OK, "{i}: {v}");
+        }
+        taken();
+        let (st, v) = post(serde_json::json!({ "kind": "message", "to": "b-a", "body": "one too many", "from": "fleet/agent" })).await;
+        assert_eq!(st, StatusCode::TOO_MANY_REQUESTS, "{v}");
+        assert!(v["error"].as_str().unwrap().contains("mbp sent 20 messages in a minute already"), "{v}");
+        let e6 = format!("sha256:{}", "06".repeat(32));
+        sent(&e6, "s1/agent", Some("b-a"), now);
+        assert_eq!(post(reply(&e6)).await.0, StatusCode::TOO_MANY_REQUESTS, "a reply counts too");
+        assert_eq!(
+            shared.lock().store.conn().query_row("SELECT replies FROM fleet_sent WHERE entry = ?1", [&e6], |r| r.get::<_, i64>(0)).unwrap(),
+            0,
+            "a refused reply isn't one of its five"
+        );
+        shared.lock().link.typed_by.clear();
 
         // You answer, from mbp, a question the studio's agent asked you here:
         // only when the studio takes mbp's answers, once, as from you through mbp.
@@ -1579,6 +1614,107 @@ mod fleet_tests {
         assert_eq!(st, axum::http::StatusCode::GATEWAY_TIMEOUT, "{why}");
         assert!(why.contains("can't tell whether it went in") && !why.contains("wasn't sent"), "{why}");
         assert_eq!(count(&shared, "unknown"), 3, "counted as unknown");
+
+        // A reply to the studio's message, taken and then broken off: written
+        // here as perhaps delivered, never lost on both Macs.
+        let q = {
+            let mut core = shared.lock();
+            let studio_agent = crate::messages::Caller { addr: "studio/agent".into(), block: Some("fleet:studio".into()), session: None, who: Who::Hub };
+            let m = crate::messages::send(&mut core, &studio_agent, "me", Some("Retries".into()), "How many retries?", Vec::new()).unwrap();
+            // On one of this Mac's dockets, as a reply from the studio lands.
+            core.store.set_message_place(m.id, &d1, 1).unwrap();
+            core.store.set_message_entry(m.id, &format!("sha256:{}", "77".repeat(32))).unwrap();
+            m
+        };
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+        let app = crate::server::router(shared.clone());
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("/api/messages/{}/reply", q.id))
+            .header("host", "127.0.0.1:7500")
+            .header("x-wheelhouse", "1")
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::json!({ "body": "Five." }).to_string()))
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        let st = res.status();
+        let v: Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap()).unwrap();
+        assert_eq!(st, StatusCode::GATEWAY_TIMEOUT, "{v}");
+        assert!(v["error"].as_str().unwrap().contains("perhaps delivered"), "{v}");
+        {
+            let core = shared.lock();
+            let r = core.store.messages_where("reply_to = ?1", [q.id]).unwrap().pop().expect("written here");
+            assert_eq!((r.status.as_str(), r.body.as_str()), ("maybe", "Five."));
+            if let Some(d) = &r.docket {
+                let e = core.store.entries(d).unwrap().into_iter().find(|e| Some(&e.id) == r.entry.as_ref()).unwrap().entry().unwrap();
+                assert_eq!(e.data["maybe"], true);
+            }
+        }
+        assert_eq!(count(&shared, "unknown"), 4);
+
+        // A prompt with no words to check: shown, never a dead Approve; it says which Mac to answer it on.
+        let mut wordless = live("b1", "blocked");
+        wordless["msg"] = Value::Null;
+        {
+            let core = shared.lock();
+            let feed = feed_from(&core, "studio", &serde_json::json!({ "answers": true, "agents": [{ "docket": s1, "live": wordless }] }));
+            let l = &feed.agents[0].1;
+            assert!(!l.answerable && !l.short, "{l:?}");
+            assert_eq!(l.answer_on.as_deref(), Some("studio"));
+            let words = feed_from(&core, "studio", &serde_json::json!({ "answers": true, "agents": [{ "docket": s1, "live": live("b1", "blocked") }] }));
+            assert_eq!((words.agents[0].1.answerable, words.agents[0].1.answer_on.clone()), (true, None));
+        }
+
+        // A held ask the studio answered itself while the link was down: gone
+        // when it's back, and nothing says it waits.
+        let only_b1 = |state: &str| serde_json::json!({ "answers": true, "agents": [{ "docket": s1, "live": live("b1", state) }] });
+        {
+            let mut core = shared.lock();
+            let feed = feed_from(&core, "studio", &only_b1("blocked"));
+            keep(&mut core, "studio", feed);
+            forget(&mut core, "studio");
+        }
+        while events.try_recv().is_ok() {}
+        {
+            let mut core = shared.lock();
+            let feed = feed_from(&core, "studio", &only_b1("idle"));
+            keep(&mut core, "studio", feed);
+            let l = crate::fleet::answer::live_of(&core, &s1, "b1").unwrap();
+            assert!(l.state == "idle" && !l.away, "{l:?}");
+        }
+        while let Ok(e) = events.try_recv() {
+            assert_ne!(e["type"], "needs", "an answered ask was said");
+        }
+        // Back with the same ask still waiting: shown again, not said again.
+        {
+            let mut core = shared.lock();
+            let feed = feed_from(&core, "studio", &only_b1("blocked"));
+            keep(&mut core, "studio", feed);
+            while events.try_recv().is_ok() {}
+            forget(&mut core, "studio");
+            let feed = feed_from(&core, "studio", &only_b1("blocked"));
+            keep(&mut core, "studio", feed);
+            assert!(!crate::fleet::answer::live_of(&core, &s1, "b1").unwrap().away);
+        }
+        while let Ok(e) = events.try_recv() {
+            assert_ne!(e["type"], "needs", "a held ask was said again when its Mac came back");
+        }
+        // Held a night, kept; held past 12 hours, let go, said nowhere.
+        {
+            let mut core = shared.lock();
+            forget(&mut core, "studio");
+            let since = core.link.agents["studio"].held_since.unwrap();
+            crate::fleet::answer::expire_held(&mut core, "studio", since + crate::fleet::answer::HELD_KEEP_MS);
+            assert!(crate::fleet::answer::live_of(&core, &s1, "b1").is_some(), "kept for 12 hours");
+            crate::fleet::answer::expire_held(&mut core, "studio", since + crate::fleet::answer::HELD_KEEP_MS + 1);
+            assert!(crate::fleet::answer::live_of(&core, &s1, "b1").is_none(), "let go after 12 hours");
+            assert!(core.link.agents["studio"].answers, "whether it takes answers is kept");
+        }
+        while let Ok(e) = events.try_recv() {
+            assert_ne!(e["type"], "needs");
+        }
     }
 
     /// The fleet log is a log, not a docket: a hub that starts again

@@ -144,6 +144,8 @@ ok "delivered and recorded on the studio; the reply delivered and recorded on mb
 
 step "one Inbox: the studio's agent's question to you shows on mbp, with its node; answered from mbp, it reaches the agent"
 fleet_msgs() { api "$(base mbp)/api/state" | jq -c '.fleet_items.messages'; }
+# Just started again: its agent's pane is its once it follows Rex again.
+until_ "the studio doesn't follow its agent again" sh -c "curl -fsS -H 'x-wheelhouse: 1' $(base studio)/api/state | jq -e '.agents | any(.block == \"block:agent-1\")'"
 code=$(try -X POST "$(base studio)/api/messages" -d '{"to": "me", "subject": "Release", "body": "Cut the release now?", "options": ["Yes", "Wait"], "block": "block:agent-1"}')
 [ "$code" = 200 ] || fail "the studio's agent asking you: $code $(cat "$t/body")"
 until_ "mbp doesn't show the studio's question: $(fleet_msgs)" sh -c "curl -fsS -H 'x-wheelhouse: 1' $(base mbp)/api/state | jq -e '.fleet_items.messages | any(.node == \"studio\" and .body == \"Cut the release now?\" and .options == [\"Yes\", \"Wait\"] and (.away | not))'"

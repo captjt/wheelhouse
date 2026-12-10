@@ -687,6 +687,8 @@ export function DocketScreen({ id, embedded }: { id: string; embedded?: boolean 
                       <AnswerButtons d={d} live={l} small />
                       <PaneButton id={d.id} block={a.block} live={l} small />
                     </span>
+                  ) : l.answer_on && !l.away ? (
+                    <span className="callout-stale-note">Answer it on {l.answer_on}</span>
                   ) : (
                     <PaneButton id={d.id} block={a.block} live={l} small label={onThisMac() ? `Answer in ${rt}` : "View pane"} />
                   )}

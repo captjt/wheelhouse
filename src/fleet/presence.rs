@@ -84,11 +84,18 @@ fn shown(core: &mut Core) {
 /// Say a peer went quiet, once, when it has: called after each poll.
 fn settle(core: &mut Core, node: &str) {
     let now = link::now_ms();
+    super::answer::expire_held(core, node, now);
     let Some(p) = core.link.presence.get_mut(node) else { return };
     if p.shown_awake && !awake_at(p, now) {
         p.shown_awake = false;
         shown(core);
     }
+}
+
+/// A peer unheard so long that what it last said waits on you is let go,
+/// as its agents are ([`super::answer::HELD_KEEP_MS`]).
+fn let_go(p: &Presence, now: i64) -> bool {
+    p.last_heard.is_none_or(|t| now.saturating_sub(t) > super::answer::HELD_KEEP_MS)
 }
 
 /// How long ago, in words: `12 s`, `4 min`, `3 h`.
@@ -241,7 +248,7 @@ pub fn items_from(core: &Core, node: &str, v: &Value) -> Items {
 pub fn attention(core: &Core) -> Vec<Value> {
     let now = link::now_ms();
     let mut out = Vec::new();
-    for (node, p) in &core.link.presence {
+    for (node, p) in core.link.presence.iter().filter(|(_, p)| !let_go(p, now)) {
         let away = !awake_at(p, now);
         for b in &p.items.builds {
             let docket = b["docket"].as_str().unwrap_or_default();
@@ -258,7 +265,7 @@ pub fn attention(core: &Core) -> Vec<Value> {
 pub fn items(core: &Core) -> Value {
     let now = link::now_ms();
     let (mut messages, mut reviews) = (Vec::new(), Vec::new());
-    for p in core.link.presence.values() {
+    for p in core.link.presence.values().filter(|p| !let_go(p, now)) {
         let away = !awake_at(p, now);
         for m in &p.items.messages {
             let mut m = m.clone();

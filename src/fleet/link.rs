@@ -64,6 +64,9 @@ pub struct Link {
     /// When each peer last made this Mac say something waits on you: a peer
     /// can't flood the notifications and push.
     pub needs_said: BTreeMap<String, std::collections::VecDeque<std::time::Instant>>,
+    /// When each peer last had a message or a reply typed into one of this
+    /// Mac's panes: a peer can't flood them.
+    pub typed_by: BTreeMap<String, std::collections::VecDeque<std::time::Instant>>,
     /// Each peer's agents this Mac said wait on you, by pane: their state
     /// and since. Kept while the peer is asleep, so a blip doesn't say it
     /// again.

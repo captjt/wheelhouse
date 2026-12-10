@@ -107,6 +107,9 @@ struct Live: Hashable {
     /// Another Mac's pane (`host` names it) that isn't heard from: kept as
     /// last known, greyed, nothing to press.
     var away: Bool { j["away"].bool }
+    /// Another Mac's prompt answered only there (no words to check from
+    /// here): that Mac.
+    var answerOn: String? { j["answer_on"].text }
     /// The machine it runs on (a Rex host, a Herdr machine, another Mac),
     /// none for this Mac.
     var host: String? { j["host"].text }

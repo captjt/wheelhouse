@@ -584,6 +584,7 @@ async fn message(State(shared): State<Shared>, method: Method, uri: Uri, h: Head
             ok(json!({ "docket": docket, "seq": s.seq, "id": s.id }))
         }
         "message" => {
+            typed_by_ok(&mut core, &from)?;
             let to = req["to"].as_str().unwrap_or_default();
             if to.is_empty() || to.len() > 200 {
                 return Err(fail(StatusCode::BAD_REQUEST, "a message names who it's to"));
@@ -635,6 +636,10 @@ async fn message(State(shared): State<Shared>, method: Method, uri: Uri, h: Head
                 None if addr == crate::messages::ME => addr.clone(),
                 None => return Err(nothing()),
             };
+            typed_by_ok(&mut core, &from)?;
+            if !fs::sent_reply(core.store.conn(), &from, entry).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))? {
+                return Err(fail(StatusCode::TOO_MANY_REQUESTS, format!("that message had its {} replies already: send a new message to go on", fs::REPLIES_PER_MESSAGE)));
+            }
             let by = said_by(&req["by"]);
             let subject = req["subject"].as_str().filter(|s| s.len() <= 200).map(|s| if s.starts_with("Re: ") { s.to_string() } else { format!("Re: {s}") });
             let m = crate::messages::send(
@@ -651,6 +656,24 @@ async fn message(State(shared): State<Shared>, method: Method, uri: Uri, h: Head
         }
         other => Err(fail(StatusCode::BAD_REQUEST, format!("a message of kind {other:?}: note, message or reply"))),
     }
+}
+
+/// The most messages and replies a peer has typed into this Mac's panes in
+/// a minute.
+const TYPED_PER_MINUTE: usize = 20;
+
+/// Whether `from` may have one more message or reply typed into a pane here
+/// now, counted when it may.
+fn typed_by_ok(core: &mut crate::hub::Core, from: &str) -> std::result::Result<(), Bad> {
+    let q = core.link.typed_by.entry(from.to_string()).or_default();
+    while q.front().is_some_and(|t| t.elapsed() > std::time::Duration::from_secs(60)) {
+        q.pop_front();
+    }
+    if q.len() >= TYPED_PER_MINUTE {
+        return Err(fail(StatusCode::TOO_MANY_REQUESTS, format!("{from} sent {TYPED_PER_MINUTE} messages in a minute already: try again in a minute")));
+    }
+    q.push_back(std::time::Instant::now());
+    Ok(())
 }
 
 /// Who a message from a peer is from, here: the peer's hub (`fleet:<node>`,

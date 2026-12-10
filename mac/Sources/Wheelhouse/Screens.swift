@@ -677,6 +677,10 @@ struct InboxRow: View {
                             }
                         }
                         .padding(.top, 2)
+                    } else if !l.answerable, let on = l.answerOn, !l.away {
+                        Text("Answer it on \(on): there's nothing here to check its words against.")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(K.muted)
                     } else if l.short {
                         AnswerButtons(d: d, block: d.blockFor(it.agent), live: it.live, small: true)
                     } else if l.answerable {

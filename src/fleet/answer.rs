@@ -191,7 +191,13 @@ pub struct Feed {
     /// Its agents as last heard, not now: the peer isn't reached. Shown
     /// greyed, waiting on it, with nothing to press.
     pub held: bool,
+    /// Since when, ms: after [`HELD_KEEP_MS`] they're let go.
+    pub held_since: Option<i64>,
 }
+
+/// How long a sleeping peer's agents are kept, greyed: a night, not a
+/// weekend. Its asks are said again only when it's back and they still wait.
+pub const HELD_KEEP_MS: i64 = 12 * 3600 * 1000;
 
 // ---- this hub's, for its peers ----
 
@@ -289,7 +295,12 @@ pub fn live_from(node: &str, answers: bool, v: &Value) -> Option<Live> {
         Value::Null => (None, true),
         _ => return None,
     };
-    let answerable = answers && whole && v["answerable"] == true;
+    // Answered from here only with words to check: the owner reads the
+    // prompt again and matches their hash. One with none (or cut, or with
+    // anything hidden) says which Mac to answer it on, never a dead button.
+    let says = v["answerable"] == true;
+    let answerable = answers && says && whole && msg.is_some();
+    let answer_on = (answers && says && !answerable).then(|| node.to_string());
     Some(Live {
         block,
         runtime,
@@ -310,6 +321,7 @@ pub fn live_from(node: &str, answers: bool, v: &Value) -> Option<Live> {
         cwd: text(&v["cwd"], 1000, false)?,
         // This Mac's word, never the peer's.
         away: false,
+        answer_on,
     })
 }
 
@@ -329,7 +341,7 @@ pub fn feed_from(core: &Core, node: &str, v: &Value) -> Feed {
         }
         agents.push((docket.to_string(), l));
     }
-    Feed { answers, agents, held: false }
+    Feed { answers, agents, held: false, held_since: None }
 }
 
 /// Whether a peer named an agent on a docket of its own that isn't held
@@ -405,6 +417,7 @@ pub fn forget(core: &mut Core, node: &str) {
         && !f.held
     {
         f.held = true;
+        f.held_since = Some(super::link::now_ms());
         for (_, l) in f.agents.iter_mut() {
             l.answerable = false;
             l.short = false;
@@ -418,6 +431,20 @@ pub fn forget(core: &mut Core, node: &str) {
             core.link.agents_moved.extend(moved);
             core.live_changed();
         }
+    }
+}
+
+/// A peer's agents held longer than [`HELD_KEEP_MS`]: let go, said nowhere.
+/// What it says when it's back is shown again (and told only if it's new).
+pub fn expire_held(core: &mut Core, node: &str, now: i64) {
+    if let Some(f) = core.link.agents.get_mut(node)
+        && f.held
+        && f.held_since.is_some_and(|t| now.saturating_sub(t) > HELD_KEEP_MS)
+        && !f.agents.is_empty()
+    {
+        let moved: Vec<String> = std::mem::take(&mut f.agents).into_iter().map(|(d, _)| d).collect();
+        core.link.agents_moved.extend(moved);
+        core.live_changed();
     }
 }
 

@@ -374,10 +374,14 @@ sent it, by that entry, for 30 days (`fleet_sent`). A reply from the
 other Mac must name one of those entries, and goes only to that pane,
 while it's still an agent's, or to you. Anything else is refused, the
 same way as an entry that doesn't exist, so a peer can only answer what
-it was sent. The reply is written on both records: by the hub that
-delivers it, and by the one it was sent from, once the other took it.
-While the other Mac is asleep, a reply fails at once, like any message,
-and nothing is written on either.
+it was sent: at most 5 replies by one message, and at most 20 messages
+and replies a minute from one Mac into this Mac's panes. The reply is
+written on both records: by the hub that delivers it, and by the one it
+was sent from, once the other took it. While the other Mac is asleep, a
+reply fails at once, like any message, and nothing is written on either.
+One the other Mac took and then didn't answer may be there: it's written
+here as perhaps delivered (status `maybe`), so it never vanishes from
+both, and you look on the other Mac before sending it again.
 
 A file an entry names goes to a peer only with a docket it's served, and
 only when one of that docket's entries names it among its files
@@ -469,6 +473,13 @@ app, and more:
   approvals to `/fleet/v1/answer` is refused, naming the Mac to update,
   and `hello` says the live plane's version (`live`), so a mismatch shows
   as a banner in Attention before anyone presses anything.
+- **Only a prompt with words.** A permission prompt whose report carries
+  no words (as many of Claude Code's do) has nothing to hash, so it can't
+  be told from the next one by what you saw. It shows on the other Mac
+  with "Answer it on studio" in place of Approve and Deny, as does one
+  shown cut short or with anything hidden in it. Wheelhouse answers only
+  Claude Code's and Antigravity's prompts at all; Codex's and Pi's are
+  answered in their pane on either Mac.
 - **On a docket of its own that it serves** that Mac, never a memory
   docket. Any other docket, or one that doesn't exist, gets the same answer. The pane is one that
   docket tracks now: never one an agent left open (a shell where it ran).
@@ -547,7 +558,11 @@ apps (`presence` in `/api/state`) and in `wh fleet`.
 
 While it's asleep, what it last said of its agents stays on its dockets
 and in the Inbox, greyed, as waiting on it (`away`), with nothing to press.
-When it answers again, they're live again.
+That's at most what it said last, never more, and for 12 hours: a Mac
+off for the weekend leaves nothing greyed by Saturday morning. When it
+answers again, what it says replaces what was held: an ask answered on
+that Mac meanwhile is gone, and one still waiting is shown again without
+a notification or a push (each ask is said once, by its prompt's time).
 
 Presence is display only. It never moves work, asks or controllers, and
 never refuses a call by itself: an answer, a note or a message to a peer
