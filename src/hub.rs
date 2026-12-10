@@ -1332,6 +1332,28 @@ mod fleet_tests {
         let halted = fs::halted(mbp.lock().store.conn()).unwrap();
         assert!(halted.iter().any(|h| h.docket == s1 && h.node == "studio" && h.why == TWO_WRITERS), "{halted:?}");
         assert_eq!(fs::strand_head(mbp.lock().store.conn(), &s2, "studio").unwrap().0, 1, "the rest is followed");
+        // A gap in a docket only the studio wrote: it lost entries, which no
+        // update mends; said so, at the first entry missing.
+        let raw_on = |h: &Shared, docket: &str, seq: i64, envelope: &str| {
+            let id = crate::record::chain::id_string(&crate::record::chain::entry_id(envelope.as_bytes()));
+            h.lock()
+                .store
+                .conn_for_tests()
+                .execute(
+                    "INSERT INTO entries (docket, node, seq, id, chain, kind, at, keyid, envelope) VALUES (?1, 'studio', ?2, ?3, ?4, 'note', '2026-12-10T00:00:00.000Z', 'k', ?5)",
+                    rusqlite::params![docket, seq, id, "0".repeat(64), envelope],
+                )
+                .unwrap();
+        };
+        raw_on(&studio, &s2, 3, "{\"lost\":1}");
+        // And one this Mac doesn't hold at all, from its second entry: left out.
+        raw_on(&studio, "S-9", 2, "{\"stray\":1}");
+        let page: Vec<Wire> = wires(&studio).into_iter().filter(|w| (w.docket == s2 && w.seq == 3) || w.docket == "S-9").collect();
+        assert_eq!(page.len(), 2, "{page:?}");
+        take_all(&mbp, "studio", page).await.expect("the pass goes on");
+        let halted = fs::halted(mbp.lock().store.conn()).unwrap();
+        assert!(halted.iter().any(|h| h.docket == s2 && h.seq == 2 && h.why == "studio's strand has a gap it doesn't fill"), "{halted:?}");
+        assert!(halted.iter().all(|h| h.docket != "S-9"), "a docket not held here stopped: {halted:?}");
     }
 
     /// The studio takes an answer only from a peer `fleet.answer` names,

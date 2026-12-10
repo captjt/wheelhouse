@@ -695,7 +695,8 @@ JSON and contacts no push service; with it set, pushes go on under
 theirs stays, read only, and their panes stay theirs. `wh fleet leave
 --drop` also takes the dockets they opened out of this store, whole, and
 their servers; it keeps `F-0` and this Mac's own dockets whole, and builds
-memory again from what's left; `wh verify` then passes on what it keeps. Stop the other Mac's hub before this one
+memory again from what's left; `wh verify` then passes on the dockets
+only this Mac wrote. Stop the other Mac's hub before this one
 follows its panes again as a Rex host.
 
 ## Pairing the MacBook Pro and the Studio

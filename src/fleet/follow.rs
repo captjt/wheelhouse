@@ -649,7 +649,8 @@ pub async fn take(shared: &Shared, node: &str, wires: Vec<Wire>) -> Result<Vec<S
 }
 
 /// Why a strand stops when another Mac wrote between its entries: a later
-/// build that passes a docket's pen between Macs clears it.
+/// build that passes a docket's pen between Macs clears the stops that say
+/// this, by these words exactly, so they never change.
 pub const TWO_WRITERS: &str = "written by two Macs, which a later build allows: this build can't follow it; update to follow it again";
 
 /// A page, its gaps repaired: the fleet log's first, then the page again
@@ -860,17 +861,24 @@ async fn repair_strand(shared: &Shared, node: &str, docket: &str, known: Option<
         let before = len;
         let gaps = take(shared, node, wires).await?;
         if !gaps.is_empty() {
-            // Still a gap with all the peer's strand in hand: another Mac
-            // wrote between its entries (a later build lets two Macs write
-            // one docket, one at a time). This strand stops, said why; the
-            // rest of the peer's are followed on. The fleet log never stops.
+            // Still a gap with all the peer's strand in hand. This strand
+            // stops, said why, and the rest of the peer's are followed on;
+            // the fleet log never stops. Only on a docket held here, so a
+            // peer can't make this hub keep any number of stops.
             ensure!(docket != LOG, "{node} sent its fleet log with a gap in it");
             let core = shared.lock();
-            stop(
-                &core,
-                Halt { docket: docket.into(), node: node.into(), seq: len + 1, ours: String::new(), theirs: String::new(), why: TWO_WRITERS.into(), at: crate::time::now_ms() },
-                None,
-            )?;
+            let conn = core.store.conn();
+            let held: bool = conn.query_row("SELECT EXISTS (SELECT 1 FROM entries WHERE docket = ?1)", rusqlite::params![docket], |r| r.get(0))?;
+            if !held {
+                say!("fleet: {node} sent {docket} with a gap in it, from its first entry: left out");
+                return Ok(());
+            }
+            // Another Mac wrote between its entries (a later build lets two
+            // Macs write one docket, one at a time), or the peer lost some.
+            let two: bool = conn.query_row("SELECT EXISTS (SELECT 1 FROM entries WHERE docket = ?1 AND node <> ?2)", rusqlite::params![docket, node], |r| r.get(0))?;
+            let why = if two { TWO_WRITERS.to_string() } else { format!("{node}'s strand has a gap it doesn't fill") };
+            let seq = fs::strand_head(conn, docket, node)?.0 + 1;
+            stop(&core, Halt { docket: docket.into(), node: node.into(), seq, ours: String::new(), theirs: String::new(), why, at: crate::time::now_ms() }, None)?;
             return Ok(());
         }
         if !more {
