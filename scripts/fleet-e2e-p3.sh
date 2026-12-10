@@ -179,7 +179,8 @@ grep -q "fleet: mbp may answer this Mac's prompts" "$t/studio/hub.log" || fail "
 until_ "mbp doesn't see it may answer: $(live_on_mbp)" shows '.answerable and .short'
 status mbp | jq -e '.peers[] | select(.node == "studio") | .takes_answers and (.answers_here | not)' >/dev/null || fail "mbp's status: $(status mbp | jq -c .peers)"
 status studio | jq -e '.answer == ["mbp"] and (.peers[] | select(.node == "mbp") | .answers_here)' >/dev/null || fail "the studio's status: $(status studio | jq -c '{answer, peers}')"
-as mbp "$wh" fleet | grep -q "takes this Mac's answers to its prompts; studio doesn't answer this Mac's" || fail "wh fleet on mbp: $(as mbp "$wh" fleet)"
+said=$(as mbp "$wh" fleet)
+grep -q "takes this Mac's answers to its prompts; studio doesn't answer this Mac's" <<<"$said" || fail "wh fleet on mbp: $said"
 # Seen before it was asked again: refused there, nothing pressed.
 code=$(try -X POST "$(base mbp)/api/dockets/$SD/approve" -d "$(jq -c '.updated_at = "2020-01-01T00:00:00.000Z"' <<<"$seen")")
 [ "$code" = 409 ] && jq -e '.error | startswith("studio: The prompt changed since you saw it")' "$t/body" >/dev/null || fail "a stale approve: $code $(cat "$t/body")"

@@ -797,6 +797,10 @@ pub async fn answer(shared: &Shared, docket: &str, act: &Act, via: Option<&crate
 
     // From the first key on, something went in: whatever happens, say what,
     // on the record and to you, and never send the rest blind.
+    // A peer's answer: still one this hub takes, right before the first key.
+    if let Some(v) = via {
+        v.still(&shared.lock(), docket).map_err(|e| anyhow!(e))?;
+    }
     let mut done: Vec<String> = Vec::new();
     let mut failed: Option<anyhow::Error> = None;
     for (i, step) in steps.iter().enumerate() {

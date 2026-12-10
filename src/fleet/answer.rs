@@ -35,6 +35,8 @@ const MAX_AGENTS: usize = 256;
 /// The longest prompt kept from a peer: longer, it's shown cut, never
 /// answered from here.
 const MAX_MSG: usize = 64 << 10;
+/// The most a peer's answer about its agents may be.
+const MAX_FEED: usize = 4 << 20;
 /// The most a peer's answer to an action may be (a pane's screen).
 const MAX_REPLY: usize = 4 << 20;
 /// The most an answer this hub takes from a peer may be.
@@ -53,6 +55,18 @@ pub struct Via {
 }
 
 impl Via {
+    /// Whether this hub still takes it, right before a key goes in:
+    /// `fleet.answer` and `fleet.serve` may have changed while it waited on
+    /// the pane's runtime.
+    pub fn still(&self, core: &Core, docket: &str) -> std::result::Result<(), String> {
+        let served = link::served(core).is_ok_and(|s| s.has(docket));
+        if takes_from(core, &self.node) && served && core.fleet.owns(docket) {
+            Ok(())
+        } else {
+            Err(format!("{} doesn't take this answer any more: nothing was sent", core.fleet.node().unwrap_or("this Mac")))
+        }
+    }
+
     /// Note it in an entry's data: `from: fleet`, the node, who said.
     pub fn mark(&self, data: &mut Value) {
         if let Some(o) = data.as_object_mut() {
@@ -125,7 +139,7 @@ pub fn takes_answers(core: &Core, node: &str) -> bool {
 fn text(v: &Value, max: usize, lines: bool) -> Option<Option<String>> {
     match v {
         Value::Null => Some(None),
-        Value::String(s) if s.len() <= max && !s.chars().any(|c| c.is_control() && !(lines && (c == '\n' || c == '\t'))) => Some(Some(s.clone())),
+        Value::String(s) if s.len() <= max && !s.chars().any(|c| (c.is_control() && !(lines && (c == '\n' || c == '\t'))) || crate::approve::hidden(c)) => Some(Some(s.clone())),
         _ => None,
     }
 }
@@ -206,20 +220,42 @@ pub fn feed_from(core: &Core, node: &str, v: &Value) -> Feed {
     Feed { answers, agents }
 }
 
+/// How many times a peer may make this Mac say something waits on you, in
+/// [`NEEDS_WINDOW`]: one that names new panes every moment can't flood your
+/// notifications and phone.
+const NEEDS_BURST: usize = 5;
+const NEEDS_WINDOW: Duration = Duration::from_secs(30);
+
 /// Keep what a peer said of its agents, and say what newly waits on you.
 pub fn keep(core: &mut Core, node: &str, feed: Feed) {
     let before = core.link.agents.insert(node.to_string(), feed.clone()).unwrap_or_default();
-    let mut changed = before.answers != feed.answers || before.agents.len() != feed.agents.len();
+    let mut moved: Vec<String> = Vec::new();
     for (d, l) in &feed.agents {
         let was = before.agents.iter().find(|(bd, bl)| bd == d && bl.block == l.block).map(|(_, bl)| bl);
-        let same =
-            was.is_some_and(|w| w.state == l.state && w.since == l.since && w.msg == l.msg && w.answerable == l.answerable && w.pickable == l.pickable && w.stale == l.stale);
-        changed |= !same;
+        let same = was.is_some_and(|w| serde_json::to_value(w).ok() == serde_json::to_value(l).ok());
+        if !same || before.answers != feed.answers {
+            moved.push(d.clone());
+        }
         // As for this Mac's own (`agents::status`): Mac notifications and push.
         if matches!(l.state.as_str(), "blocked" | "error") && !was.is_some_and(|w| w.state == l.state && w.since == l.since) {
-            let _ = core.events.send(json!({ "type": "needs", "docket": d, "block": l.block, "what": l.state, "updated_at": l.since, "node": node }));
+            let said = core.link.needs_said.entry(node.to_string()).or_default();
+            while said.front().is_some_and(|t| t.elapsed() > NEEDS_WINDOW) {
+                said.pop_front();
+            }
+            if said.len() < NEEDS_BURST {
+                said.push_back(std::time::Instant::now());
+                let _ = core.events.send(json!({ "type": "needs", "docket": d, "block": l.block, "what": l.state, "updated_at": l.since, "node": node }));
+            }
         }
     }
+    // Gone since: its docket's row is made again too.
+    for (d, l) in &before.agents {
+        if !feed.agents.iter().any(|(fd, fl)| fd == d && fl.block == l.block) {
+            moved.push(d.clone());
+        }
+    }
+    let changed = before.answers != feed.answers || !moved.is_empty();
+    core.link.agents_moved.extend(moved);
     if changed {
         core.live_changed();
     }
@@ -232,14 +268,17 @@ pub fn forget(core: &mut Core, node: &str) {
     if let Some(f) = core.link.agents.get_mut(node)
         && !f.agents.is_empty()
     {
-        f.agents.clear();
+        let gone: Vec<String> = f.agents.drain(..).map(|(d, _)| d).collect();
+        core.link.agents_moved.extend(gone);
         core.live_changed();
     }
 }
 
 /// A peer that's gone: nothing of it kept.
 pub fn drop_peer(core: &mut Core, node: &str) {
-    if core.link.agents.remove(node).is_some_and(|f| !f.agents.is_empty()) {
+    core.link.needs_said.remove(node);
+    if let Some(f) = core.link.agents.remove(node).filter(|f| !f.agents.is_empty()) {
+        core.link.agents_moved.extend(f.agents.into_iter().map(|(d, _)| d));
         core.live_changed();
     }
 }
@@ -289,7 +328,8 @@ pub async fn watch(shared: Shared, node: String) {
     let mut backoff = 1u64;
     loop {
         let path = format!("/fleet/v1/agents?since={mark}&wait={WAIT_SECS}");
-        match super::follow::call(&shared, &node, "GET", &path, None).await {
+        let got = super::follow::call_raw(&shared, &node, "GET", &path, None, MAX_FEED).await.and_then(|b| Ok(serde_json::from_slice::<Value>(&b)?));
+        match got {
             Ok(v) => {
                 backoff = 1;
                 // Only a mark this hub could have made goes in a path.
@@ -329,7 +369,7 @@ pub async fn watch(shared: Shared, node: String) {
 /// Text a peer sent back, fit to show: no control characters but newlines,
 /// and not too long.
 fn shown(s: &str) -> String {
-    let t: String = s.chars().filter(|c| !c.is_control() || *c == '\n').take(600).collect();
+    let t: String = s.chars().filter(|c| *c == '\n' || !(c.is_control() || crate::approve::hidden(*c))).take(600).collect();
     t.trim().to_string()
 }
 
@@ -352,14 +392,8 @@ pub async fn forward(shared: &Shared, docket: &str, action: &str, mut payload: V
     // From this Mac's API: the apps, yours (agents never answer prompts).
     payload["by"] = json!({ "type": "person" });
     let acts = !matches!(action, "picker" | "screen");
-    let r = ask(shared, &home, docket, &payload).await;
+    let (r, outcome) = ask(shared, &home, docket, &payload).await;
     if acts {
-        let outcome = match &r {
-            Ok(_) => "sent",
-            Err((StatusCode::SERVICE_UNAVAILABLE, _)) => "asleep",
-            Err((StatusCode::GATEWAY_TIMEOUT, _)) => "unknown",
-            Err(_) => "refused",
-        };
         let _ = super::store::count_write(shared.lock().store.conn(), docket, &home, action, "answer", outcome);
         if outcome == "sent" {
             say!("fleet: sent {home} a {action} on {docket}");
@@ -368,42 +402,54 @@ pub async fn forward(shared: &Shared, docket: &str, action: &str, mut payload: V
     Some(r)
 }
 
-async fn ask(shared: &Shared, home: &str, docket: &str, payload: &Value) -> std::result::Result<Value, (StatusCode, String)> {
-    let req = super::follow::request(shared, home, "POST", "/fleet/v1/answer", Some(payload)).map_err(|e| (StatusCode::CONFLICT, format!("{e:#}")))?;
+/// What became of an answer sent to a peer: `sent`, `asleep` (never
+/// reached: nothing went), `refused` (it said no before anything went in),
+/// or `unknown` (it may have gone in: look before answering again).
+async fn ask(shared: &Shared, home: &str, docket: &str, payload: &Value) -> (std::result::Result<Value, (StatusCode, String)>, &'static str) {
+    let unknown = |why: &str| (StatusCode::GATEWAY_TIMEOUT, format!("{home} {why}, so this Mac can't say whether it went in: look at {docket} again before answering again"));
+    let req = match super::follow::request(shared, home, "POST", "/fleet/v1/answer", Some(payload)) {
+        Ok(r) => r,
+        Err(e) => return (Err((StatusCode::CONFLICT, format!("{e:#}"))), "refused"),
+    };
     let resp = match req.send().await {
         Ok(r) => r,
         // Never connected: nothing went.
         Err(e) if e.is_connect() => {
-            return Err((StatusCode::SERVICE_UNAVAILABLE, format!("{home} is asleep, or off the network: nothing was sent. Answer it on {home}, or here once it's awake")));
+            return (
+                Err((StatusCode::SERVICE_UNAVAILABLE, format!("{home} is asleep, or off the network: nothing was sent. Answer it on {home}, or here once it's awake"))),
+                "asleep",
+            );
         }
-        // Sent, maybe taken, no answer: it can't be said either way.
-        Err(e) if e.is_timeout() => {
-            return Err((
-                StatusCode::GATEWAY_TIMEOUT,
-                format!("{home} didn't answer in time, so this Mac can't say whether it went in: look at {docket} again before answering again"),
-            ));
-        }
-        Err(e) => return Err((StatusCode::BAD_GATEWAY, format!("{home} couldn't be reached: {e}"))),
+        // Sent, perhaps taken, no answer: it can't be said either way.
+        Err(e) if e.is_timeout() => return (Err(unknown("didn't answer in time")), "unknown"),
+        Err(e) => return (Err(unknown(&format!("stopped answering ({e})"))), "unknown"),
     };
     let status = resp.status();
-    let got = super::follow::read_capped(resp, MAX_REPLY).await.map_err(|e| (StatusCode::BAD_GATEWAY, format!("{home}'s answer: {e:#}")))?;
+    let got = match super::follow::read_capped(resp, MAX_REPLY).await {
+        Ok(b) => b,
+        Err(e) => return (Err(unknown(&format!("answered, but not all of it came ({e:#})"))), "unknown"),
+    };
     let v: Value = serde_json::from_slice(&got).unwrap_or(Value::Null);
+    let said = || shown(v["error"].as_str().unwrap_or("no reason given"));
+    // It failed on its side: perhaps after the key went in.
+    if status.is_server_error() {
+        return (Err(unknown(&format!("failed ({})", said()))), "unknown");
+    }
     if !status.is_success() {
-        let said = shown(v["error"].as_str().unwrap_or("no reason given"));
         let code = match status.as_u16() {
             401 => StatusCode::BAD_GATEWAY,
             404 => StatusCode::NOT_FOUND,
             _ => StatusCode::CONFLICT,
         };
-        return Err((code, format!("{home}: {said}")));
+        return (Err((code, format!("{home}: {}", said()))), "refused");
     }
-    let Value::Object(mut o) = v else { return Err((StatusCode::BAD_GATEWAY, format!("{home}'s answer isn't JSON"))) };
+    let Value::Object(mut o) = v else { return (Err(unknown("answered with something that isn't JSON")), "unknown") };
     // Its word on the agent, checked like the rest of what it says of them.
     if let Some(l) = o.get("live").filter(|l| !l.is_null()) {
         let checked = live_from(home, true, l).map(|l| json!(l)).unwrap_or(Value::Null);
         o.insert("live".into(), checked);
     }
-    Ok(Value::Object(o))
+    (Ok(Value::Object(o)), "sent")
 }
 
 #[cfg(test)]

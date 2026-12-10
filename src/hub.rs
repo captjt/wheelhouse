@@ -938,6 +938,23 @@ mod fleet_tests {
         assert!(v["error"].as_str().unwrap().contains("characters in it that don't show"));
         let (st, v) = answer(serde_json::json!({ "docket": s1, "action": "approve", "seen": { "record": "", "updated_at": "t", "msg": "ls" } })).await;
         assert_eq!((st, v["error"].as_str()), (StatusCode::CONFLICT, Some(format!("{s1} has no pane open").as_str())));
+        // A pane that was the docket's agent and was left open (a shell now,
+        // not tracked): its screen isn't the peer's to read.
+        let sa = {
+            let mut core = shared.lock();
+            let fg = serde_json::json!({ "foreground": { "name": "claude", "cwd": "/Users/you/git/api" } });
+            let recs = vec![crate::mirror::Record { state: "idle".into(), app: Some("claude-code".into()), ..Default::default() }];
+            core.mirror.apply_pane_status("s1", "b-left", recs, Some(&fg), None);
+            crate::agents::reconcile(&mut core, ["b-left".to_string()]);
+            let sa = crate::agents::docket_of(&core, "b-left").expect("the agent's docket");
+            core.agents.by_block.remove("b-left");
+            sa
+        };
+        let (st, v) = answer(serde_json::json!({ "docket": sa, "action": "screen", "block": "b-left" })).await;
+        assert_eq!((st, v["error"].as_str()), (StatusCode::CONFLICT, Some(format!("{sa}'s agent isn't on it now. Nothing was sent.").as_str())));
+        // Named twice, two ways: refused before anything.
+        let (st, _) = answer(serde_json::json!({ "docket": sa, "action": "approve", "block": "b-left", "seen": { "record": "", "block": "b-other" } })).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
         // Each once: the same request again is refused, whatever it asked.
         let mut once = hidden.clone();
         once["n"] = serde_json::json!("once");
@@ -1031,7 +1048,57 @@ mod fleet_tests {
         let (st, why) = forward(&shared, &s1, "approve", serde_json::json!({})).await.unwrap().unwrap_err();
         assert_eq!(st, axum::http::StatusCode::CONFLICT);
         assert!(why.ends_with("To answer them here too, add mbp to fleet.answer in studio's settings"), "{why}");
-        assert_eq!(shared.lock().store.conn().query_row("SELECT COUNT(*) FROM fleet_writes", [], |r| r.get::<_, i64>(0)).unwrap(), 0, "a refusal here sent nothing");
+        let count =
+            |sh: &Shared, outcome: &str| sh.lock().store.conn().query_row("SELECT COUNT(*) FROM fleet_writes WHERE outcome = ?1", [outcome], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(count(&shared, "refused") + count(&shared, "sent"), 0, "a refusal here sent nothing");
+        // Rows of its dockets are made again when what it says of them changes, and when it's gone.
+        {
+            let mut core = shared.lock();
+            core.link.agents_moved.clear();
+            let feed = feed_from(&core, "studio", &said);
+            keep(&mut core, "studio", feed);
+            assert!(core.link.agents_moved.contains(&s1));
+            core.link.agents_moved.clear();
+            forget(&mut core, "studio");
+            assert!(core.link.agents_moved.contains(&s1), "gone, and the row not made again");
+        }
+        // A peer naming new panes every moment says "waits on you" 5 times in 30 s, no more.
+        let many =
+            serde_json::json!({ "answers": true, "agents": (0..40).map(|i| serde_json::json!({ "docket": s1, "live": live(&format!("p{i}"), "blocked") })).collect::<Vec<_>>() });
+        {
+            let mut core = shared.lock();
+            core.link.needs_said.clear();
+            while events.try_recv().is_ok() {}
+            let feed = feed_from(&core, "studio", &many);
+            keep(&mut core, "studio", feed);
+        }
+        let mut needs = 0;
+        while let Ok(e) = events.try_recv() {
+            needs += usize::from(e["type"] == "needs");
+        }
+        assert_eq!(needs, 5);
+        // The studio's hub failing after it took the request: it can't be said
+        // whether it went in. Not reached at all: asleep, nothing sent.
+        let failing = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = failing.local_addr().unwrap();
+        let app = axum::Router::new().route(
+            "/fleet/v1/answer",
+            axum::routing::post(|| async { (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(serde_json::json!({ "error": "typed, then the record failed\u{202E}" }))) }),
+        );
+        tokio::spawn(async move { axum::serve(failing, app).await.unwrap() });
+        let peer = |url: String| crate::fleet::store::Peer { node: "studio".into(), url, journal_id: None, cursor: 0, hello: None, skew_ms: None, last_ok: None, last_error: None };
+        crate::fleet::store::peer_put(shared.lock().store.conn(), &peer(format!("http://{at}"))).unwrap();
+        shared.lock().link.agents.insert("studio".into(), Feed { answers: true, agents: Vec::new() });
+        let (st, why) = forward(&shared, &s1, "send", serde_json::json!({ "text": "hi" })).await.unwrap().unwrap_err();
+        assert_eq!(st, axum::http::StatusCode::GATEWAY_TIMEOUT, "{why}");
+        assert!(why.contains("can't say whether it went in") && !why.contains('\u{202E}'), "{why}");
+        assert_eq!(count(&shared, "unknown"), 1);
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        crate::fleet::store::peer_put(shared.lock().store.conn(), &peer(format!("http://{closed}"))).unwrap();
+        let (st, why) = forward(&shared, &s1, "approve", serde_json::json!({})).await.unwrap().unwrap_err();
+        assert_eq!(st, axum::http::StatusCode::SERVICE_UNAVAILABLE, "{why}");
+        assert!(why.starts_with("studio is asleep, or off the network: nothing was sent"));
+        assert_eq!(count(&shared, "asleep"), 1);
     }
 
     /// The fleet log is a log, not a docket: a hub that starts again

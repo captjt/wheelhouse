@@ -134,7 +134,8 @@ pub fn still_due(shared: &Shared, ev: &Value) -> Option<Note> {
             Some(Note {
                 title: format!("{app} on {node} {what}"),
                 subtitle: format!("{docket} · {title}"),
-                body: l.msg.clone().unwrap_or_default(),
+                // Nothing hidden from you in what another Mac said.
+                body: l.msg.as_deref().unwrap_or_default().chars().filter(|c| !crate::approve::hidden(*c)).collect(),
                 path: format!("{base}/#/d/{docket}"),
                 group: format!("wh-{docket}"),
                 kind: "needs",

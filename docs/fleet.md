@@ -404,8 +404,11 @@ Each hub tells its peers what the agents on the dockets it serves them are
 doing (`/fleet/v1/agents`): the prompt one waits on, a failure, a turn
 finished. The peer asks as a long poll, which answers as soon as that
 changes. The other Mac shows them with those dockets: in its Inbox, on the
-docket, as a Mac notification and a push to your phone. While the Mac
-that runs them is asleep, they aren't shown.
+docket, as a Mac notification and a push to your phone (at most 5 from one
+Mac in 30 seconds). Each is checked as it comes in: only that Mac's own
+dockets that this one holds, nothing hidden in its words, a prompt over
+64 KB cut and not answered from here. While the Mac that runs them is
+asleep, they aren't shown.
 
 Approving, denying, picking a question's answer, reading the pane and
 typing into its agent stay with the hub of the Mac that runs it. From the
@@ -422,7 +425,9 @@ app, and more:
 - **From a Mac it names**, signed by that Mac's hub key, and taken once:
   the same request again is refused, after a restart too (`fleet_seen`).
 - **On a docket of its own that it serves** that Mac. Any other docket,
-  or one that doesn't exist, gets the same answer.
+  or one that doesn't exist, gets the same answer. The pane is one that
+  docket tracks now: never one an agent left open (a shell where it ran).
+  Both are checked again right before a key goes in.
 - **The prompt you saw**: the same one, still waiting, the only one in
   the pane, read from its runtime now, with nothing in its text that
   doesn't show. A question's answer, likewise, against the screen now.
@@ -434,12 +439,16 @@ It writes each answer on the docket's record itself (a `hub` entry), never
 with its owner key, naming the Mac it came from and who sent it there
 (`from: fleet`, `node`, `sent_by`). An approval says so, and so does a
 message typed into an agent: the agent's own hook doesn't write it again
-as yours.
+as yours. While such a message is still to come in (an agent reads a
+steered one at its next step), nothing that pane's hook reports is written
+as yours: a prompt that may be that message, joined with another or
+reworded, is written by the hub, marked `from: unsure`.
 
 The Mac that sends an answer never queues it. When the other hub isn't
 reached, you're told it's asleep and that nothing was sent. When it took
-the request but didn't answer in time, you're told it can't be said
-whether it went in, so look before you answer again. What the other hub
+the request and then didn't answer in time, failed on its side, or broke
+off, you're told it can't be said whether it went in, so look before you
+answer again. What the other hub
 refused comes back in its words ("studio: The prompt changed since you saw
 it…"). Each answer that acts is counted in `fleet_writes` (`via: answer`)
 with what became of it. A read (a question's options, the screen) isn't.

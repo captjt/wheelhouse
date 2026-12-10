@@ -129,7 +129,7 @@ pub fn same_prompt(now: Option<&Record>, seen: &Seen) -> bool {
 /// A character that changes how text shows without being seen: controls
 /// (but newline and tab), bidirectional overrides and isolates, zero-width
 /// characters, and the byte-order mark.
-fn hidden(c: char) -> bool {
+pub fn hidden(c: char) -> bool {
     (c.is_control() && c != '\n' && c != '\t') || matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')
 }
 
@@ -222,6 +222,10 @@ pub async fn answer(shared: &Shared, docket: &str, approve: bool, seen: &Seen, v
         }
     };
     let keys = if approve { yes } else { no };
+    // A peer's answer: still one this hub takes, right before the key.
+    if let Some(v) = via {
+        v.still(&shared.lock(), docket).map_err(|e| anyhow!(e))?;
+    }
     runtime::for_id(&block).keys(&session, &block, keys).await?;
     // The key went in: say so even if the record can't be written now.
     let recorded = {

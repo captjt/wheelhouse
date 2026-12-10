@@ -56,6 +56,12 @@ pub struct Link {
     /// Each peer's agents on the dockets it serves this hub, as its hub
     /// last said: shown with its dockets, answered there (`super::answer`).
     pub agents: BTreeMap<String, super::answer::Feed>,
+    /// Their dockets whose agents changed since `/api/state` last looked:
+    /// their rows are made again.
+    pub agents_moved: std::collections::BTreeSet<String>,
+    /// When each peer last made this Mac say something waits on you: a peer
+    /// can't flood the notifications and push.
+    pub needs_said: BTreeMap<String, std::collections::VecDeque<std::time::Instant>>,
     /// Bumped to make each peer's loop start again from `hello` (a strand
     /// followed again, `wh fleet sync`).
     pub epoch: u64,

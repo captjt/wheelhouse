@@ -364,11 +364,14 @@ async fn state(State(shared): State<Shared>, axum::extract::Query(q): axum::extr
     // together (`listing` before the hub's lock, never after).
     let listing = shared.lock().listing.clone();
     let mut listing = listing.lock().unwrap_or_else(|e| e.into_inner());
-    let core = shared.lock();
+    let mut core = shared.lock();
+    // Another Mac's dockets whose agents it said something new of.
+    let moved = std::mem::take(&mut core.link.agents_moved);
     let revs = core.store.revs().map_err(internal)?;
     // Every client fetches this on every change: a docket's row is made
-    // again only when its state moved or it has agents on it.
-    listing.dockets(&revs, |st| st.agents_on().next().is_some(), |st| list_view(&core, st));
+    // again only when its state moved, it has agents on it, or another
+    // Mac's hub said what its agents do now.
+    listing.dockets(&revs, |st| st.agents_on().next().is_some() || moved.contains(&st.id), |st| list_view(&core, st));
     let by_id: std::collections::HashMap<&str, &DocketState> = revs.iter().map(|r| (r.st.id.as_str(), &*r.st)).collect();
 
     // What needs you: a blocked or failed agent. One that finished its turn
@@ -991,9 +994,20 @@ pub(crate) async fn send_to(shared: &Shared, id: String, mut req: SendReq, via: 
     };
     if let Some(v) = via {
         // From the first key on it's in the pane: the agent's own hook, if
-        // it reports it too, is told it's already on the record.
-        if let Some(t) = shared.lock().agents.by_block.get_mut(&block) {
-            t.pending_prompt = Some(text.trim().to_string());
+        // it reports it too, is told it's already on the record. Only a pane
+        // the docket tracks now takes another Mac's words.
+        let mine = text.trim().to_string();
+        {
+            let mut core = shared.lock();
+            v.still(&core, &id).map_err(|e| fail(StatusCode::FORBIDDEN, e))?;
+            let Some(t) = core.agents.by_block.get_mut(&block).filter(|t| t.docket == id) else {
+                return Err(fail(StatusCode::CONFLICT, format!("{id}'s agent isn't on it now. Nothing was sent.")));
+            };
+            t.peer_prompts.retain(|(_, at)| at.elapsed() < agents::PEER_PROMPT_FOR);
+            if t.peer_prompts.len() >= 16 {
+                return Err(fail(StatusCode::CONFLICT, "Too many messages from another Mac are still to come in for that agent. Nothing was sent."));
+            }
+            t.peer_prompts.push((mine.clone(), std::time::Instant::now()));
         }
         let sent = if steer {
             crate::runtime::for_id(&block).steer(&session, &block, &text).await.map_err(|e| fail(StatusCode::CONFLICT, format!("{e:#}")))
@@ -1002,8 +1016,13 @@ pub(crate) async fn send_to(shared: &Shared, id: String, mut req: SendReq, via: 
         };
         let mut core = shared.lock();
         if let Err(e) = sent {
-            if let Some(t) = core.agents.by_block.get_mut(&block) {
-                t.pending_prompt = None;
+            // Typed perhaps (`submit_err`'s 409, or any failed steer): still
+            // waited for, so the hook never writes it as yours. Not typed: dropped.
+            if !steer
+                && e.0 == StatusCode::INTERNAL_SERVER_ERROR
+                && let Some(t) = core.agents.by_block.get_mut(&block)
+            {
+                t.peer_prompts.retain(|(p, _)| p != &mine);
             }
             return Err(e);
         }

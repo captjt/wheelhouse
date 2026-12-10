@@ -189,24 +189,46 @@ async fn answer(State(shared): State<Shared>, method: Method, uri: Uri, h: Heade
     if !answer::ACTIONS.contains(&action.as_str()) {
         return Err(fail(StatusCode::BAD_REQUEST, format!("an answer of kind {action:?}: one of {}", answer::ACTIONS.join(", "))));
     }
-    let block = match &req["block"] {
+    // Typed into an agent: nothing in it that doesn't show, checked before anything else.
+    if action == "send" && req["text"].as_str().is_some_and(|t| !crate::approve::plain(Some(t))) {
+        return Err(fail(StatusCode::BAD_REQUEST, "That message has characters in it that don't show, so it isn't typed into the pane. Nothing was sent."));
+    }
+    // The pane it's for: named once, at the top or in what it answers.
+    let named = [&req["block"], &req["seen"]["block"], &req["act"]["block"]].into_iter().filter(|b| !b.is_null()).collect::<Vec<_>>();
+    if named.windows(2).any(|w| w[0] != w[1]) {
+        return Err(fail(StatusCode::BAD_REQUEST, "an answer names one pane"));
+    }
+    let block = match named.first().copied().unwrap_or(&Value::Null) {
         Value::Null => None,
         Value::String(b) if b.len() <= 200 && !b.chars().any(char::is_control) => Some(b.clone()),
         _ => return Err(fail(StatusCode::BAD_REQUEST, "a pane is named by its block id")),
+    };
+    // The pane, pinned now: one the docket tracks, never one that was on it
+    // once and was left open (a shell where an agent ran).
+    let block = {
+        let core = shared.lock();
+        let st = core.store.state(&docket).ok().flatten().ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("nothing at {docket} is served here")))?;
+        let b = crate::agents::pane_on(&core, &st, block.as_deref()).map_err(|e| fail(StatusCode::CONFLICT, e))?;
+        if crate::agents::docket_of(&core, &b).as_deref() != Some(docket.as_str()) {
+            return Err(fail(StatusCode::CONFLICT, format!("{docket}'s agent isn't on it now. Nothing was sent.")));
+        }
+        Some(b)
     };
     let via = answer::Via { node: from.clone(), by: said_by(&req["by"]) };
     let refused = |e: anyhow::Error| fail(StatusCode::CONFLICT, format!("{e:#}"));
     let bad_shape = |what: &str| fail(StatusCode::BAD_REQUEST, format!("an answer's {what} isn't one this hub reads"));
     let v = match action.as_str() {
         "approve" | "deny" => {
-            let seen: crate::approve::Seen = serde_json::from_value(req["seen"].clone()).map_err(|_| bad_shape("prompt"))?;
+            let mut seen: crate::approve::Seen = serde_json::from_value(req["seen"].clone()).map_err(|_| bad_shape("prompt"))?;
+            seen.block = block.clone();
             let v = crate::approve::answer(&shared, &docket, action == "approve", &seen, Some(&via)).await.map_err(refused)?;
             say!("fleet: {from} answered a prompt on {docket} ({action})");
             v
         }
         "picker" => crate::picker::current(&shared, &docket, block.as_deref()).await.map_err(refused)?,
         "pick" => {
-            let act: crate::picker::Act = serde_json::from_value(req["act"].clone()).map_err(|_| bad_shape("answer"))?;
+            let mut act: crate::picker::Act = serde_json::from_value(req["act"].clone()).map_err(|_| bad_shape("answer"))?;
+            act.block = block.clone();
             let v = crate::picker::answer(&shared, &docket, &act, Some(&via)).await.map_err(refused)?;
             say!("fleet: {from} answered a question on {docket}");
             v
