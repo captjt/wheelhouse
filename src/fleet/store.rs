@@ -60,6 +60,14 @@ CREATE TABLE IF NOT EXISTS fleet_seen (  -- peers' requests that wrote here late
   what TEXT PRIMARY KEY,     -- the key and the hash of what it signed
   at INTEGER NOT NULL        -- when it came, ms: forgotten after twice the window
 );
+CREATE TABLE IF NOT EXISTS fleet_sent (  -- messages this hub sent a peer for one of its panes or you: a reply from that peer reaches only who sent one
+  node TEXT NOT NULL,        -- the peer it went to
+  entry TEXT NOT NULL,       -- the id of the entry the peer wrote of it, as the peer said: what a reply names
+  addr TEXT NOT NULL,        -- who here sent it: a pane's address, or me
+  block TEXT,                -- the sending pane, when it was an agent's
+  at INTEGER NOT NULL,       -- when, ms: forgotten after 30 days
+  PRIMARY KEY (node, entry)
+);
 CREATE TABLE IF NOT EXISTS fleet_typed (  -- messages another Mac's hub typed into a pane lately: a prompt the agent reports in their words is written as that Mac's, never yours
   n INTEGER PRIMARY KEY AUTOINCREMENT,
   block TEXT NOT NULL,
@@ -261,6 +269,29 @@ pub fn files_catch_up(c: &mut Connection) -> Result<usize> {
 pub fn seen_put(c: &Connection, what: &str, now_ms: i64, keep_ms: i64) -> Result<bool> {
     c.execute("DELETE FROM fleet_seen WHERE at < ?1", params![now_ms - keep_ms])?;
     Ok(c.execute("INSERT OR IGNORE INTO fleet_seen (what, at) VALUES (?1, ?2)", params![what, now_ms])? == 1)
+}
+
+// ---- messages sent to peers ----
+
+/// How long a reply to a message sent to a peer can still come back.
+pub const SENT_KEEP_MS: i64 = 30 * 24 * 3600 * 1000;
+/// The most such messages kept: the oldest go first.
+const SENT_MAX: i64 = 10_000;
+
+/// Keep that one of this hub's panes (or you) sent `node` a message it wrote
+/// as `entry`: a reply naming `entry` goes to it, and only to it.
+pub fn sent_put(c: &Connection, node: &str, entry: &str, addr: &str, block: Option<&str>, now_ms: i64) -> Result<()> {
+    c.execute("DELETE FROM fleet_sent WHERE at < ?1", params![now_ms - SENT_KEEP_MS])?;
+    c.execute("INSERT OR REPLACE INTO fleet_sent (node, entry, addr, block, at) VALUES (?1, ?2, ?3, ?4, ?5)", params![node, entry, addr, block, now_ms])?;
+    c.execute("DELETE FROM fleet_sent WHERE rowid NOT IN (SELECT rowid FROM fleet_sent ORDER BY at DESC LIMIT ?1)", params![SENT_MAX])?;
+    Ok(())
+}
+
+/// Who here sent `node` the message it wrote as `entry`, if anyone did
+/// within [`SENT_KEEP_MS`]: `(addr, block)`.
+pub fn sent_get(c: &Connection, node: &str, entry: &str, now_ms: i64) -> Result<Option<(String, Option<String>)>> {
+    Ok(c.query_row("SELECT addr, block FROM fleet_sent WHERE node = ?1 AND entry = ?2 AND at >= ?3", params![node, entry, now_ms - SENT_KEEP_MS], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?)
 }
 
 // ---- peers ----

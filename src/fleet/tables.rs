@@ -44,6 +44,7 @@ pub const TABLES: &[(&str, Class, &str)] = &[
     ("fleet_servers", Class::Local, "Runtime servers and the node each belongs to: this hub touches only its own"),
     ("fleet_files", Class::Local, "Which docket's entries name each file: made again from the entries, so a file goes only with a served docket"),
     ("fleet_seen", Class::Local, "Peers' requests that wrote here lately: none is taken twice, even across a restart"),
+    ("fleet_sent", Class::Local, "Messages this Mac sent another for one of its panes or you, for 30 days: a reply reaches only who sent one"),
     ("fleet_typed", Class::Local, "Messages another Mac typed into a pane in the last 6 hours: a prompt in their words is never written as yours"),
 ];
 

@@ -1719,9 +1719,10 @@ fn bad(e: anyhow::Error) -> (StatusCode, Json<Value>) {
 async fn messages_send(State(shared): State<Shared>, Json(req): Json<SendMsg>) -> ApiResult {
     // To a peer's pane (`studio/<pane>`), or the agents on a peer's docket
     // (`@S-3`): to that peer, now.
-    let (peer, by) = {
+    let (peer, by, from) = {
         let core = shared.lock();
         let by = crate::fleet::api::by_of(&core, req.block.as_deref());
+        let from = crate::messages::caller(&core, req.block.as_deref());
         let peer = match req.to.split_once('/') {
             // A local session of that name keeps its own panes' addresses.
             Some((node, rest))
@@ -1733,12 +1734,20 @@ async fn messages_send(State(shared): State<Shared>, Json(req): Json<SendMsg>) -
             }
             _ => req.to.strip_prefix('@').and_then(|d| core.link.peer_home(&core.fleet, d).map(|h| (h, req.to.clone(), d.to_string()))),
         };
-        (peer, by)
+        (peer, by, from)
     };
     if let Some((home, to, docket)) = peer {
-        let v = crate::fleet::api::send_live(&shared, &home, &docket, "message", json!({ "kind": "message", "to": to, "subject": req.subject, "body": req.body, "by": by }))
-            .await
-            .map_err(|(s, m)| fail(s, m))?;
+        let v = crate::fleet::api::send_live(
+            &shared,
+            &home,
+            &docket,
+            "message",
+            json!({ "kind": "message", "to": to, "subject": req.subject, "body": req.body, "by": by, "from": from.addr }),
+        )
+        .await
+        .map_err(|(s, m)| fail(s, m))?;
+        // A reply naming the entry it wrote comes back to who sent this.
+        sent_to_peer(&shared, &home, &v, &from);
         return Ok(Json(json!({ "sent": true, "node": home, "n": v["n"] })));
     }
     let mut core = shared.lock();
@@ -1757,7 +1766,51 @@ struct ReplyMsg {
     block: Option<String>,
 }
 
+/// Keep that `from` sent `node` a message it wrote as `v["entry"]`: a reply
+/// from it naming that entry goes to `from`, and only there.
+fn sent_to_peer(shared: &Shared, node: &str, v: &Value, from: &crate::messages::Caller) {
+    let Some(entry) = v["entry"].as_str().filter(|e| e.len() <= 80 && e.starts_with("sha256:")) else { return };
+    let core = shared.lock();
+    if let Err(e) = crate::fleet::store::sent_put(core.store.conn(), node, entry, &from.addr, from.block.as_deref(), crate::fleet::link::now_ms()) {
+        say!("fleet: a reply from {node} to that message won't find its way back: {e:#}");
+    }
+}
+
 async fn messages_reply(State(shared): State<Shared>, Path(n): Path<i64>, Json(req): Json<ReplyMsg>) -> ApiResult {
+    // A reply to a message from another Mac goes back to it now, and is
+    // written here only once it took it: asleep, nothing is written.
+    let fleet = {
+        let core = shared.lock();
+        let from = crate::messages::caller(&core, req.block.as_deref());
+        crate::messages::fleet_reply_to(&core, &from, n)
+            .map_err(bad)?
+            .map(|(node, entry, subject)| (node, entry, subject, from, crate::fleet::api::by_of(&core, req.block.as_deref())))
+    };
+    if let Some((node, entry, subject, from, by)) = fleet {
+        if req.choice.is_some() {
+            return Err(fail(StatusCode::BAD_REQUEST, format!("#{n} came from {node} and offers no options: reply in words")));
+        }
+        if req.body.trim().is_empty() {
+            return Err(fail(StatusCode::BAD_REQUEST, "an empty reply"));
+        }
+        let docket = shared.lock().store.message(n).ok().flatten().and_then(|m| m.docket).unwrap_or_default();
+        let v = crate::fleet::api::send_live(
+            &shared,
+            &node,
+            &docket,
+            "reply",
+            json!({ "kind": "reply", "in_reply_to": entry, "subject": subject, "body": req.body, "by": by, "from": from.addr }),
+        )
+        .await
+        .map_err(|(s, m)| fail(s, m))?;
+        sent_to_peer(&shared, &node, &v, &from);
+        let mut core = shared.lock();
+        let m = crate::messages::reply(&mut core, &from, n, &req.body, None)
+            .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{node} has your reply, but it wasn't written here: {e:#}")))?;
+        let mut view = crate::messages::view(&core, &m);
+        view["node"] = json!(node);
+        return Ok(Json(view));
+    }
     let mut core = shared.lock();
     let from = crate::messages::caller(&core, req.block.as_deref());
     let m = crate::messages::reply(&mut core, &from, n, &req.body, req.choice.as_deref()).map_err(bad)?;

@@ -144,7 +144,7 @@ api "$(base mbp)/api/dockets/D-1" | jq -e '[.entries[] | select(.kind == "note" 
   fail "an agent's note came as someone else's: $(api "$(base mbp)/api/dockets/D-1" | jq -c '[.entries[-1]]')"
 # A message to a pane on the studio comes from its hub, saying from whom; a pane that isn't there answers as one not served.
 api -X POST "$(base mbp)/api/messages" -d '{"to": "studio/agent", "body": "from mbp"}' >/dev/null || fail "a message to studio/agent"
-[ "$(db studio "SELECT from_addr FROM messages WHERE body LIKE 'from mbp%'")" = wheelhouse ] || fail "the message on the studio: $(db studio "SELECT from_addr, body FROM messages ORDER BY id DESC LIMIT 1")"
+[ "$(db studio "SELECT from_addr || ' ' || from_block FROM messages WHERE body LIKE 'from mbp%'")" = "mbp/you fleet:mbp" ] || fail "the message on the studio: $(db studio "SELECT from_addr, body FROM messages ORDER BY id DESC LIMIT 1")"
 for ghost in ghost nobody-here; do
   code=$(try -X POST "$(base mbp)/api/messages" -d "{\"to\": \"studio/$ghost\", \"body\": \"hello?\"}")
   [ "$code" -ge 400 ] && jq -e --arg g "$ghost" '.error == "studio refused /fleet/v1/messages: nothing at " + $g + " is served here"' "$t/body" >/dev/null || fail "a message to studio/$ghost: $code $(cat "$t/body")"

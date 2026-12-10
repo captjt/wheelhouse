@@ -1088,6 +1088,110 @@ mod fleet_tests {
         assert_eq!(shared.lock().store.entries(&s1).unwrap().len(), 1);
     }
 
+    /// A message from mbp is from mbp here (`fleet:mbp`), so a reply goes
+    /// back; a reply from mbp reaches only who here sent it a message, by the
+    /// entry mbp wrote of it, and only while that's an agent's pane or you.
+    #[tokio::test]
+    async fn a_reply_across_macs_reaches_only_who_sent_the_message() {
+        use crate::fleet::roster::tests::{Log, key_data};
+        use crate::record::Key;
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+        let ds = scratch();
+        let mut studio = hub(&ds, Some("studio"), Some("S")).unwrap();
+        let skey = studio.keys.get_or_create("hub").unwrap().0.clone();
+        let mhub = Key::generate("hub");
+        let (mut log, _) = Log::fleet(&[("mbp", "owner", &Key::generate("owner")), ("mbp", "hub", &mhub)]);
+        log.push("node", serde_json::json!({ "node": "studio", "prefix": "S", "added_by": "root" })).unwrap();
+        let fid = log.roster.id.clone();
+        log.push("key", key_data(&fid, "studio", "hub", &skey)).unwrap();
+        studio.link.roster = Some(log.roster.clone());
+        studio.link.serve = vec!["*".into()];
+        let fg = serde_json::json!({ "foreground": { "name": "claude", "cwd": "/Users/you/git/api" } });
+        for b in ["b-a", "b-shell"] {
+            let recs = vec![crate::mirror::Record { state: "idle".into(), app: Some("claude-code".into()), ..Default::default() }];
+            studio.mirror.apply_pane_status("s1", b, recs, Some(&fg), None);
+        }
+        crate::agents::reconcile(&mut studio, ["b-a".to_string(), "b-shell".to_string()]);
+        // b-shell's agent left: a shell now.
+        studio.mirror.apply_pane_status("s1", "b-shell", Vec::new(), Some(&serde_json::json!({ "foreground": { "name": "zsh", "cwd": "/Users/you" } })), None);
+        let shared = Shared::new(studio);
+        let app = crate::fleet::api::routes().with_state(shared.clone());
+        let post = |body: Value| {
+            let (app, mhub, fid) = (app.clone(), mhub.clone(), fid.clone());
+            async move {
+                let path = "/fleet/v1/messages";
+                let bytes = body.to_string().into_bytes();
+                let mut req = Request::builder().method("POST").uri(path).header("content-type", "application/json");
+                for (k, v) in crate::fleet::wire::sign(&mhub, &fid, "studio", "POST", path, &bytes, crate::fleet::link::now_ms()) {
+                    req = req.header(k, v);
+                }
+                let res = app.oneshot(req.body(Body::from(bytes)).unwrap()).await.unwrap();
+                let status = res.status();
+                let got = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+                (status, serde_json::from_slice::<Value>(&got).unwrap_or(Value::Null))
+            }
+        };
+        // A message from mbp's agent to the studio's: written by the studio's hub, from mbp.
+        let (st, v) = post(serde_json::json!({ "kind": "message", "to": "b-a", "subject": "Fixtures", "body": "Where do fixtures live?", "by": { "type": "agent", "app": "codex" }, "from": "fleet/agent" })).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        let entry = v["entry"].as_str().expect("the entry the studio wrote").to_string();
+        let n = v["n"].as_i64().unwrap();
+        {
+            let core = shared.lock();
+            let m = core.store.message(n).unwrap().unwrap();
+            assert_eq!((m.from_addr.as_str(), m.from_block.as_deref(), m.entry.as_deref()), ("mbp/fleet/agent", Some("fleet:mbp"), Some(entry.as_str())));
+            let b_a = crate::messages::caller(&core, Some("b-a"));
+            assert_eq!(crate::messages::fleet_reply_to(&core, &b_a, n).unwrap(), Some(("mbp".to_string(), entry.clone(), Some("Fixtures".to_string()))));
+            // Only who it's to replies to it.
+            let me = crate::messages::caller(&core, None);
+            assert_eq!(crate::messages::fleet_reply_to(&core, &me, n).unwrap(), None);
+        }
+        // A label that could pass for an address is shown as someone.
+        let (_, v) = post(serde_json::json!({ "kind": "message", "to": "b-a", "body": "hi", "from": "@S-1" })).await;
+        assert_eq!(shared.lock().store.message(v["n"].as_i64().unwrap()).unwrap().unwrap().from_addr, "mbp/someone");
+        // A reply from mbp: only to who here sent it a message it wrote as that entry.
+        let reply = |entry: &str| serde_json::json!({ "kind": "reply", "in_reply_to": entry, "subject": "Retries", "body": "Five.", "by": { "type": "agent", "app": "codex" }, "from": "fleet/agent" });
+        let unknown = format!("sha256:{}", "ab".repeat(32));
+        let (st, v) = post(reply(&unknown)).await;
+        assert_eq!((st, v["error"].as_str()), (StatusCode::NOT_FOUND, Some("nothing that message answers is here")));
+        let (st, _) = post(reply("not-an-entry")).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        let now = crate::fleet::link::now_ms();
+        let sent = |e: &str, addr: &str, block: Option<&str>, at: i64| crate::fleet::store::sent_put(shared.lock().store.conn(), "mbp", e, addr, block, at).unwrap();
+        let e1 = format!("sha256:{}", "01".repeat(32));
+        sent(&e1, "s1/agent", Some("b-a"), now);
+        let (st, v) = post(reply(&e1)).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        {
+            let core = shared.lock();
+            let m = core.store.message(v["n"].as_i64().unwrap()).unwrap().unwrap();
+            assert_eq!((m.to_block.as_deref(), m.subject.as_deref(), m.from_block.as_deref()), (Some("b-a"), Some("Re: Retries"), Some("fleet:mbp")));
+            assert!(m.body.starts_with("Five.") && m.body.contains("replying to your message"));
+            // Written by the studio's hub: never its owner.
+            let e = core.store.entries(m.docket.as_deref().unwrap()).unwrap().into_iter().find(|e| Some(&e.id) == m.entry.as_ref()).unwrap();
+            assert_eq!(e.entry().unwrap().actor.typ, "hub");
+        }
+        // To a pane that's a shell now, one that closed, or one sent more than 30 days ago: nothing.
+        let e2 = format!("sha256:{}", "02".repeat(32));
+        sent(&e2, "s1/old", Some("b-shell"), now);
+        assert_eq!(post(reply(&e2)).await.0, StatusCode::NOT_FOUND);
+        let e3 = format!("sha256:{}", "03".repeat(32));
+        sent(&e3, "s1/gone", Some("b-gone"), now);
+        assert_eq!(post(reply(&e3)).await.0, StatusCode::NOT_FOUND);
+        let e4 = format!("sha256:{}", "04".repeat(32));
+        sent(&e4, "s1/agent", Some("b-a"), now - crate::fleet::store::SENT_KEEP_MS - 1000);
+        assert_eq!(post(reply(&e4)).await.0, StatusCode::NOT_FOUND);
+        // You sent it: it's open in your Inbox.
+        let e5 = format!("sha256:{}", "05".repeat(32));
+        sent(&e5, crate::messages::ME, None, now);
+        let (st, v) = post(reply(&e5)).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        let m = shared.lock().store.message(v["n"].as_i64().unwrap()).unwrap().unwrap();
+        assert_eq!((m.to_addr.as_str(), m.status.as_str()), ("me", "open"));
+    }
+
     /// What the studio says of its agents is shown on mbp only for its own
     /// dockets mbp holds; a newly waiting prompt is said (notifications);
     /// asleep, none are shown, and an answer is told so, not how to opt in.

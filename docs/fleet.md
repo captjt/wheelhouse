@@ -363,8 +363,21 @@ can't learn this Mac's pane names. The receiving hub writes either as
 itself (a `hub` entry), never with its owner key: who wrote it on the
 other Mac (you, or an agent and its app) is that Mac's word, kept in the
 entry's data (`by`) and said in its text ("from an agent (claude-code) on
-studio"). A reply to a peer's message stays on the docket's record, which
-the other Mac follows.
+studio").
+
+A message from the other Mac is from that Mac here (`studio/<pane>`), so
+a reply to it (`wh reply N`) goes back to it, live: to the pane that sent
+the message, or to you if you did. Each Mac numbers messages its own way;
+what both name is the entry the receiving hub wrote of it, which it says
+when it takes the message. The Mac that sent one keeps which of its panes
+sent it, by that entry, for 30 days (`fleet_sent`). A reply from the
+other Mac must name one of those entries, and goes only to that pane,
+while it's still an agent's, or to you. Anything else is refused, the
+same way as an entry that doesn't exist, so a peer can only answer what
+it was sent. The reply is written on both records: by the hub that
+delivers it, and by the one it was sent from, once the other took it.
+While the other Mac is asleep, a reply fails at once, like any message,
+and nothing is written on either.
 
 A file an entry names goes to a peer only with a docket it's served, and
 only when one of that docket's entries names it among its files
@@ -670,6 +683,7 @@ moving work, "Working state off the record"):
 | `fleet_servers` | Node-local | Runtime servers and the node each belongs to: a hub touches only its own |
 | `fleet_files` | Node-local | Which docket's entries name each file: made again from the entries, so a file goes only with a served docket |
 | `fleet_seen` | Node-local | Peers' requests that wrote here lately: none is taken twice, even across a restart |
+| `fleet_sent` | Node-local | Messages this Mac sent another for one of its panes or you, for 30 days: a reply reaches only who sent one |
 | `fleet_typed` | Node-local | Messages another Mac typed into a pane in the last 6 hours: a prompt in their words is never written as yours |
 
 The code holds the same list (`src/fleet/tables.rs`): a test fails on a

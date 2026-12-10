@@ -148,6 +148,15 @@ pub fn resolve<'a>(core: &'a Core, addr: &str, near: Option<&str>) -> Result<&'a
 
 /// Who's calling, from the pane the CLI ran in. A pane that isn't an agent
 /// (a shell) is you.
+/// How a message from another Mac in the fleet names where it came from
+/// (`fleet:studio`): a reply to it goes back to that Mac's hub, live.
+pub const FLEET_FROM: &str = "fleet:";
+
+/// The Mac a message came from, when it came from another in the fleet.
+pub fn fleet_from(block: Option<&str>) -> Option<&str> {
+    block?.strip_prefix(FLEET_FROM).filter(|n| !n.is_empty())
+}
+
 pub struct Caller {
     pub addr: String,
     pub block: Option<String>,
@@ -420,6 +429,17 @@ pub fn answer_to(core: &Core, id: i64) -> Option<Message> {
     core.store.messages_where("reply_to = ?1", rusqlite::params![id]).ok()?.into_iter().last()
 }
 
+/// The other Mac to send a reply to message `id` to, when `from` may reply
+/// to it and it came from another Mac in the fleet: `(node, the entry this
+/// hub wrote of it, its subject)`.
+pub fn fleet_reply_to(core: &Core, from: &Caller, id: i64) -> Result<Option<(String, String, Option<String>)>> {
+    let Some(orig) = core.store.message(id)? else { return Ok(None) };
+    let mine = orig.to_addr == from.addr || (from.addr == ME && orig.to_addr == ME);
+    let Some(node) = fleet_from(orig.from_block.as_deref()).filter(|_| mine) else { return Ok(None) };
+    let entry = orig.entry.clone().ok_or_else(|| anyhow!("#{id} came from {node} but isn't on a docket here, so it can't be answered there"))?;
+    Ok(Some((node.to_string(), entry, orig.subject.clone())))
+}
+
 /// Answer a message: with words, an option, or both. Your answer to an
 /// agent goes to its pane; an agent's answer to you is open in your inbox.
 /// The digests an entry pins for the images in `extra` (`crate::images`).
@@ -471,6 +491,9 @@ pub fn reply_with(core: &mut Core, from: &Caller, id: i64, body: &str, choice: O
             "open".into()
         } else if to.0 == HUB {
             "done".into()
+        } else if fleet_from(to.1.as_deref()).is_some() {
+            // Delivered by the other Mac's hub before this was written.
+            "delivered".into()
         } else if remote.is_some() {
             "remote".into()
         } else {

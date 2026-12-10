@@ -562,17 +562,59 @@ async fn message(State(shared): State<Shared>, method: Method, uri: Uri, h: Head
             if !lands.is_some_and(|d| served.has(&d) && core.store.state(&d).ok().flatten().is_some()) {
                 return Err(fail(StatusCode::NOT_FOUND, format!("nothing at {to} is served here")));
             }
-            // From this hub, as what it was told: never from you (`me`), so
-            // nothing a peer sends is signed by this Mac's owner key.
+            // Written by this hub, as what it was told: never from you (`me`),
+            // so nothing a peer sends is signed by this Mac's owner key. From
+            // the other Mac (`fleet:<node>`), so a reply goes back there.
             let by = said_by(&req["by"]);
-            let me = crate::messages::Caller { addr: crate::messages::HUB.into(), block: None, session: None, who: Who::Hub };
             let subject = req["subject"].as_str().filter(|s| s.len() <= 200).map(|s| s.to_string());
-            let m = crate::messages::send(&mut core, &me, to, subject, &format!("{text}\n\n({})", by_words(&from, &by)), Vec::new())
+            let m = crate::messages::send(&mut core, &peer_caller(&from, &req["from"]), to, subject, &format!("{text}\n\n({})", by_words(&from, &by)), Vec::new())
                 .map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
-            ok(json!({ "n": m.id }))
+            ok(json!({ "n": m.id, "entry": m.entry }))
         }
-        other => Err(fail(StatusCode::BAD_REQUEST, format!("a message of kind {other:?}: note or message"))),
+        // A reply to a message one of this hub's panes (or you) sent the
+        // peer, naming the entry the peer wrote of it: it goes to who sent
+        // that, and nowhere else. Anything else answers as nothing here.
+        "reply" => {
+            let entry = req["in_reply_to"].as_str().filter(|e| e.len() <= 80 && e.starts_with("sha256:") && e[7..].bytes().all(|b| b.is_ascii_hexdigit())).unwrap_or_default();
+            let nothing = || fail(StatusCode::NOT_FOUND, "nothing that message answers is here");
+            let (addr, block) =
+                fs::sent_get(core.store.conn(), &from, entry, link::now_ms()).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?.ok_or_else(nothing)?;
+            // The pane that sent it, if it's still open; or you.
+            let to = match &block {
+                // Still an agent's pane: never typed into a shell it left.
+                Some(b) if core.mirror.panes.get(b).is_some_and(|p| p.is_agent()) => b.clone(),
+                Some(_) => return Err(fail(StatusCode::NOT_FOUND, "the pane that sent that message isn't open now")),
+                None if addr == crate::messages::ME => addr.clone(),
+                None => return Err(nothing()),
+            };
+            let by = said_by(&req["by"]);
+            let subject = req["subject"].as_str().filter(|s| s.len() <= 200).map(|s| if s.starts_with("Re: ") { s.to_string() } else { format!("Re: {s}") });
+            let m = crate::messages::send(
+                &mut core,
+                &peer_caller(&from, &req["from"]),
+                &to,
+                subject,
+                &format!("{text}\n\n({}, replying to your message)", by_words(&from, &by)),
+                Vec::new(),
+            )
+            .map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+            say!("fleet: {from} replied to a message sent from this Mac");
+            ok(json!({ "n": m.id, "entry": m.entry }))
+        }
+        other => Err(fail(StatusCode::BAD_REQUEST, format!("a message of kind {other:?}: note, message or reply"))),
     }
+}
+
+/// Who a message from a peer is from, here: the peer's hub (`fleet:<node>`,
+/// so a reply goes back to it), with the sender's address as the peer says
+/// it, for show only (`studio/fleet/agent`).
+fn peer_caller(node: &str, label: &Value) -> crate::messages::Caller {
+    let label = label
+        .as_str()
+        .filter(|l| !l.is_empty() && l.len() <= 120 && !l.chars().any(|c| c.is_control() || crate::approve::hidden(c) || c == '@'))
+        .map(|l| if l == crate::messages::ME { "you" } else { l })
+        .unwrap_or("someone");
+    crate::messages::Caller { addr: format!("{node}/{label}"), block: Some(format!("{}{node}", crate::messages::FLEET_FROM)), session: None, who: Who::Hub }
 }
 
 /// Who a peer says wrote a note or message it forwards: a person, or an

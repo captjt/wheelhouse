@@ -10,7 +10,11 @@ approve_from_mbp() { # seen nonce
   try -X POST "$(base mbp)/api/dockets/$SD/approve" -d "$(jq -c --arg n "$2" '.nonce = $n' <<<"$1")"
 }
 nonce() { openssl rand -hex 16; }
-blocked_on_studio_clear() { host_world studio '(.sessions[].windows[].blocks[] | select(.block_id == "block:agent-1") | .records) = [{state: "idle", app: "claude-code"}]'; }
+# Idle since a few seconds ago, a new turn's end each time: ready for a message.
+idle_on() { # hub
+  host_world "$1" --arg at "$(date -u -v-5S +%Y-%m-%dT%H:%M:%S.000Z 2>/dev/null || date -u -d '-5 seconds' +%Y-%m-%dT%H:%M:%S.000Z)" '(.sessions[].windows[].blocks[] | select(.block_id == "block:agent-1") | .records) = [{state: "idle", app: "claude-code", updated_at: $at}]'
+}
+blocked_on_studio_clear() { idle_on studio; }
 
 step "approving across Macs: a changed prompt, a reused nonce and an expired call are each refused"
 api -X POST "$(base studio)/api/settings" -d '{"fleet": {"answer": ["mbp"]}}' >/dev/null || fail "fleet.answer on the studio"
@@ -97,5 +101,45 @@ until_ "mbp doesn't show the studio awake again: $(presence_of mbp studio)" sh -
 until_ "mbp doesn't show the studio's prompt live again: $(live_on_mbp)" shows '(.away | not) and .state == "blocked"'
 blocked_on_studio_clear
 ok "asleep after ${quiet}s unheard, last heard shown; asks kept greyed; a message tried and failed at once; awake again on its first answer"
+
+step "messages across Macs: delivered and recorded by the Mac that owns the pane; a reply finds its way back; refused at once while it's asleep"
+pasted_on() { jq -r '[.pasted[] | select(.block == "block:agent-1") | .text] | join("\n----\n")' "$t/$1/rex.json"; }
+idle_on studio
+idle_on mbp
+code=$(try -X POST "$(base mbp)/api/messages" -d '{"to": "studio/agent", "subject": "Fixtures", "body": "Where do the fixtures live?", "block": "block:agent-1"}')
+[ "$code" = 200 ] && jq -e '.sent and .node == "studio"' "$t/body" >/dev/null || fail "mbp's agent to studio/agent: $code $(cat "$t/body")"
+until_ "not delivered on the studio: $(pasted_on studio | tail -5)" sh -c "jq -e '[.pasted[] | select(.block == \"block:agent-1\" and (.text | contains(\"Where do the fixtures live?\")))] | length == 1' $t/studio/rex.json"
+pasted_on studio | grep -q "from mbp/" || fail "the studio's agent can't tell it's from mbp: $(pasted_on studio | tail -8)"
+api "$(base studio)/api/dockets/$SD" | jq -e '[.entries[] | select((.body // "") | startswith("Where do the fixtures live?"))] | length == 1 and (.[0] | .actor.type == "hub" and (.body | contains("from an agent (claude-code) on mbp")))' >/dev/null ||
+  fail "not on the studio's record: $(api "$(base studio)/api/dockets/$SD" | jq -c '[.entries[-2:][] | {kind, actor: .actor.id, body}]')"
+n=$(db studio "SELECT id FROM messages WHERE body LIKE 'Where do the fixtures live?%'")
+code=$(try -X POST "$(base studio)/api/messages/$n/reply" -d '{"body": "In tests/fixtures, one folder per service.", "block": "block:agent-1"}')
+[ "$code" = 200 ] && jq -e '.node == "mbp" and .status == "delivered"' "$t/body" >/dev/null || fail "the studio's agent replying: $code $(cat "$t/body")"
+until_ "the reply didn't reach mbp's agent: $(pasted_on mbp | tail -5)" sh -c "jq -e '[.pasted[] | select(.block == \"block:agent-1\" and (.text | contains(\"In tests/fixtures\")))] | length == 1' $t/mbp/rex.json"
+MD=$(db mbp "SELECT docket FROM messages WHERE body LIKE 'In tests/fixtures%'")
+case $MD in D-*) ;; *) fail "the reply isn't on one of mbp's dockets: $MD" ;; esac
+api "$(base mbp)/api/dockets/$MD" | jq -e '[.entries[] | select((.body // "") | startswith("In tests/fixtures"))] | length == 1 and (.[0] | .actor.type == "hub" and (.body | contains("on studio, replying to your message")))' >/dev/null ||
+  fail "the reply isn't on mbp's record: $(api "$(base mbp)/api/dockets/$MD" | jq -c '[.entries[-2:][] | {kind, actor: .actor.id, body}]')"
+api "$(base studio)/api/dockets/$SD" | jq -e '[.entries[] | select(.body == "In tests/fixtures, one folder per service." and .data.replies_to)] | length == 1' >/dev/null || fail "the reply isn't on the studio's record too"
+# And back again: mbp's agent answers the reply, at the studio's agent's next turn's end.
+sleep 1
+idle_on studio
+n2=$(db mbp "SELECT id FROM messages WHERE body LIKE 'In tests/fixtures%'")
+code=$(try -X POST "$(base mbp)/api/messages/$n2/reply" -d '{"body": "Thanks: found them.", "block": "block:agent-1"}')
+[ "$code" = 200 ] || fail "mbp's agent replying back: $code $(cat "$t/body")"
+until_ "the second reply didn't reach the studio's agent" sh -c "jq -e '[.pasted[] | select(.block == \"block:agent-1\" and (.text | contains(\"Thanks: found them.\")))] | length == 1' $t/studio/rex.json"
+# Asleep: refused at once, nothing written on either Mac.
+stop studio
+before_mbp=$(db mbp "SELECT COUNT(*) FROM messages")
+t0=$(date +%s)
+code=$(try -X POST "$(base mbp)/api/messages" -d '{"to": "studio/agent", "body": "still there?", "block": "block:agent-1"}')
+[ "$code" = 503 ] && jq -e '.error | test("^studio is asleep, or off the network.*: the message wasn.t sent")' "$t/body" >/dev/null || fail "a message while the studio is down: $code $(cat "$t/body")"
+code=$(try -X POST "$(base mbp)/api/messages/$n2/reply" -d '{"body": "one more thing", "block": "block:agent-1"}')
+[ "$code" = 503 ] && jq -e '.error | test("the reply wasn.t sent")' "$t/body" >/dev/null || fail "a reply while the studio is down: $code $(cat "$t/body")"
+[ $(($(date +%s) - t0)) -le 8 ] || fail "two sends to a sleeping studio took $(($(date +%s) - t0))s"
+[ "$(db mbp "SELECT COUNT(*) FROM messages")" = "$before_mbp" ] || fail "mbp wrote a message the studio never took"
+start studio || fail "the studio didn't start again"
+db studio "SELECT COUNT(*) FROM messages WHERE body LIKE 'still there?%' OR body LIKE 'one more thing%'" | grep -qx 0 || fail "the studio has a message it was asleep for"
+ok "delivered and recorded on the studio; the reply delivered and recorded on mbp, and back again; refused at once while asleep, nothing written"
 
 api -X POST "$(base studio)/api/settings" -d '{"fleet": {"answer": []}}' >/dev/null || fail "fleet.answer emptied on the studio"
