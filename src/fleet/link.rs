@@ -78,6 +78,9 @@ pub struct Live {
     pub banner: Option<String>,
     /// It speaks another protocol: not followed until both are updated.
     pub incompatible: bool,
+    /// Its fleet log and this Mac's differ (a fork, or it went back): nothing
+    /// more is taken from it until that's put right.
+    pub log_broken: Option<String>,
 }
 
 /// What taking a peer's entries in has cost: for the cold seed's report.
@@ -198,6 +201,8 @@ pub fn load(core: &mut Core) -> Result<()> {
         return Ok(());
     }
     let r = Roster::fold(&entries).context("this store's fleet log (F-0) doesn't check")?;
+    // Which entries name which files, before a peer asks for one.
+    fs::files_catch_up(core.store.conn_mut())?;
     let me = core.fleet.node().ok_or_else(|| anyhow!("this store is in fleet {:?}, but fleet.node is unset: set it to the node this Mac is", r.name))?;
     let n = r.nodes.get(me).ok_or_else(|| anyhow!("fleet.node is {me}, but the fleet log has no node {me}"))?;
     ensure!(n.prefix == core.fleet.prefix(), "fleet.prefix is {}, but the fleet log says {me}'s is {}", core.fleet.prefix(), n.prefix);
@@ -210,7 +215,16 @@ pub fn load(core: &mut Core) -> Result<()> {
         let seed = hex::decode(text.trim()).ok_or_else(|| anyhow!("{} isn't hex", p.display()))?;
         let k = Key::from_seed("root", &seed)?;
         ensure!(k.keyid() == r.root, "{} isn't this fleet's root key ({})", p.display(), crate::team::roster::short(&r.root));
-        core.link.root = Some(k);
+        // Only the orderer's hub writes the fleet log: the key does nothing
+        // anywhere else, so it isn't held there.
+        if r.orderer == me {
+            core.link.root = Some(k);
+        } else {
+            say!(
+                "fleet: this Mac has the fleet's root key, but {} orders the fleet log and only its hub writes it: the key isn't used here. Keep it off this Mac (docs/fleet.md, \"Losing the Mac that holds the root\")",
+                r.orderer
+            );
+        }
     }
     core.link.roster = Some(r);
     refresh_foreign(core);
@@ -238,6 +252,9 @@ pub fn refresh_foreign(core: &mut Core) {
 fn log_append(core: &mut Core, kind: &str, data: Value) -> Result<Stored> {
     let root = core.link.root.clone().ok_or_else(|| anyhow!("this Mac doesn't hold the fleet's root key: the fleet log is written on the Mac that does"))?;
     let mut r = core.link.roster.clone().unwrap_or_default();
+    if let Some(me) = core.fleet.node() {
+        ensure!(r.orderer.is_empty() || r.orderer == me, "{} orders the fleet log: only its hub writes it", r.orderer);
+    }
     let at = crate::time::now_ms();
     let mut e = Entry::new(LOG, kind, &at, Actor::new("person", "root"));
     e.data = data;
@@ -560,17 +577,9 @@ pub async fn add_fetch(shared: &crate::hub::Shared, node: &str, prefix: &str, co
     let fingerprint = words::fingerprint(&words::identity_bytes(node, prefix, &ids));
     let mut core = shared.lock();
     core.link.adds.retain(|f| f.made.elapsed().as_secs() < JOIN_FOR_SECS && f.code != code);
-    core.link.adds.push(Fetched {
-        code: code.to_string(),
-        node: node.into(),
-        prefix: prefix.into(),
-        url,
-        secret,
-        keys,
-        fingerprint: fingerprint.clone(),
-        made: std::time::Instant::now(),
-    });
-    Ok(json!({ "node": node, "prefix": prefix, "fingerprint": fingerprint }))
+    core.link.adds.push(Fetched { code: code.to_string(), node: node.into(), prefix: prefix.into(), url, secret, keys, fingerprint, made: std::time::Instant::now() });
+    // Never the words: a person reads them off the joining Mac's screen.
+    Ok(json!({ "node": node, "prefix": prefix }))
 }
 
 /// `wh fleet add`, second step: you read the same six words on the joining
@@ -763,6 +772,9 @@ pub fn attention(core: &Core) -> Vec<Value> {
         }
         if let Some(b) = &l.banner {
             out.push(json!({ "docket": null, "title": node, "kind": "fleet-version", "text": b, "at": null }));
+        }
+        if let Some(b) = &l.log_broken {
+            out.push(json!({ "docket": LOG, "title": node, "kind": "fleet-log", "text": b, "at": null }));
         }
     }
     out

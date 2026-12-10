@@ -230,14 +230,17 @@ the other Mac's identity yourself, on its screen.
    XChaCha20-Poly1305) into FILE. Keep FILE off both Macs. Restore it once
    on the other Mac with `wh fleet restore-root FILE --check`: it says
    whether it opens and which key it is, and writes nothing. Without
-   `--check`, it makes that Mac the root's holder, for when this one is
-   gone.
+   `--check`, it puts the key back only on the Mac that orders `F-0`
+   (one whose `root.seed` was lost), and refuses on any other: see
+   "Losing the Mac that holds the root".
 3. **`wh fleet join --url https://<this Mac>.<tailnet>.ts.net`** on the new
    Mac prints a pairing code and six words: the fingerprint of its node id,
    prefix and keys. **`wh fleet add studio --prefix S --url
    https://<root Mac>.<tailnet>.ts.net`** on the root's Mac asks for the
    code, fetches the new Mac's keys with it, and asks you to type the six
-   words *as the other Mac's screen shows them*. When they match, it writes
+   words *as the other Mac's screen shows them*. The root's Mac never
+   shows them, nor gives them to anything that asks its API: a person reads
+   them off the joining Mac. When they match, it writes
    the new node and its keys to `F-0` and hands the new Mac the log.
 
 The code is `whpair1.<secret>.<url>`. Every pairing call, and its answer,
@@ -317,7 +320,8 @@ What goes wrong, and what the hub does:
 | An entry it holds already, the same bytes | Dropped |
 | A gap: the next entry isn't the next of that strand | That strand is fetched again from what it holds (`/fleet/v1/strands`) |
 | A gap in `F-0` | Nothing of that page goes in until `F-0` is whole |
-| A fork: another entry where one is held | That strand stops, shown in Attention (`fleet_halted`); the rest is followed. `wh fleet follow DOCKET NODE` follows it again, from what it holds |
+| A fork: another entry where one is held | That strand stops, shown in Attention (`fleet_halted`), and nothing more of it goes in, from that page either; the rest is followed. `wh fleet follow DOCKET NODE` follows it again, from what it holds |
+| A fork in `F-0`, or the peer's `F-0` went back | `F-0` is never stopped or skipped: every pass with that peer fails, said in Attention, and nothing more is taken from it until it's put right (see "The fleet log forked") |
 | A lost cursor: past the peer's head, or a new journal (its store made again) | Repaired from the peer's inventory: each strand from its head here |
 | A store with nothing of the peer's | A cold seed, page by page through `changes` |
 | An entry out of shape: over 256 KB, on no docket of the peer's, a chain that isn't hex | That strand stops, said in Attention; the rest of the page goes in |
@@ -352,8 +356,19 @@ Two things reach the other Mac instead, live:
   docket's agents there (`@S-3`) goes to that hub to deliver.
 
 A peer may write only those two: a note on a docket this Mac serves it,
-and a message to one of this Mac's panes by name or to the agents on one
-of its dockets, never to you (`me`) or further. Each such request is
+and a message to the agents on one of those dockets, or to a pane by name
+that's on one, never to you (`me`) or further. A pane that isn't there,
+or isn't on a served docket, answers as an unserved docket does, so a peer
+can't learn this Mac's pane names. The receiving hub writes either as
+itself (a `hub` entry), never with its owner key: who wrote it on the
+other Mac (you, or an agent and its app) is that Mac's word, kept in the
+entry's data (`by`) and said in its text ("from an agent (claude-code) on
+studio"). A reply to a peer's message stays on the docket's record, which
+the other Mac follows.
+
+A file an entry names goes to a peer only with a docket it's served, and
+only when one of that docket's entries names it among its files
+(`blobs`): a digest written in a note's text sends nothing. Each such request is
 remembered in the store for its window (`fleet_seen`), so a replay is
 refused even after a restart.
 
@@ -478,6 +493,7 @@ moving work, "Working state off the record"):
 | `fleet_halted` | Node-local | A peer's strand this hub stopped following (a fork), and why |
 | `fleet_writes` | Node-local | Each time this hub would have written to a peer's docket: the count phase 6 is decided on |
 | `fleet_servers` | Node-local | Runtime servers and the node each belongs to: a hub touches only its own |
+| `fleet_files` | Node-local | Which docket's entries name each file: made again from the entries, so a file goes only with a served docket |
 | `fleet_seen` | Node-local | Peers' requests that wrote here lately: none is taken twice, even across a restart |
 
 The code holds the same list (`src/fleet/tables.rs`): a test fails on a
@@ -485,6 +501,35 @@ table nobody classed, or one this page classes otherwise, and a hub logs
 any it finds at start. Only `entries` and `blobs` are ever served, and what
 a peer sends goes only into `entries` (and the files those entries name);
 the rest is folded here from them.
+
+## The fleet log forked
+
+`F-0` is ordered on one Mac (the first node, the orderer), and every other
+Mac takes it from there. If the orderer's `F-0` and the one a Mac holds
+ever differ (another entry where one is held, or fewer entries than were
+taken: say the orderer's store was put back from an older copy), that Mac
+stops taking anything from the orderer and says so in Attention, on every
+pass, until it's put right. Nothing is skipped quietly: a revocation on
+the log is never missed while other entries keep coming. To put it right,
+put back the orderer's store with its whole `F-0` (the other Mac holds a
+copy: `wh verify` shows its head), or, if the two must part, `wh fleet
+leave --drop` on both and pair again.
+
+## Losing the Mac that holds the root
+
+The root key's backup puts the key back on the Mac that orders `F-0`, the
+MacBook Pro, when only its key file was lost. It can't make another Mac
+the fleet's root: only the orderer's hub writes `F-0`, and the orderer
+can't change yet, so `wh fleet restore-root` without `--check` refuses on
+any other Mac, and a hub that finds the key there doesn't use it.
+
+If the MacBook Pro itself is lost, the Studio goes on alone: it keeps its
+own dockets and its copy of the MacBook Pro's, read only, and `wh verify`
+checks them. Nothing more can be done to the fleet: no Mac added, none
+removed, and the Studio's store, which holds `F-0`, can't start another
+fleet (`wh fleet init` refuses). A new MacBook Pro starts a fleet of its
+own. Moving the orderer to another Mac, so the backup carries the fleet
+on, is for a later phase.
 
 ## Limits of phase 3
 
@@ -501,6 +546,9 @@ the rest is folded here from them.
   (its Rex, its Herdr machines), never act on one, and never take one this
   hub has as its own. A peer could name a third machine's; that only
   hides its panes here.
+- **The root stays on its Mac.** The fleet log is written only by the Mac
+  that made the fleet; the root key's backup can't move that to another
+  (see "Losing the Mac that holds the root").
 - **Prompts stay on their Mac.** Approve, deny, pick and typing into a
   pane are done on the Mac that runs the agent, in its own app (see "Whose
   panes"). Doing them from the other Mac would be a live call to that

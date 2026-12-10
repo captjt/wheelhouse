@@ -60,6 +60,12 @@ CREATE TABLE IF NOT EXISTS fleet_seen (  -- peers' requests that wrote here late
   what TEXT PRIMARY KEY,     -- the key and the hash of what it signed
   at INTEGER NOT NULL        -- when it came, ms: forgotten after twice the window
 );
+CREATE TABLE IF NOT EXISTS fleet_files (  -- derived: the files each docket's entries name in their blobs, by strand
+  digest TEXT NOT NULL,      -- sha256, hex
+  docket TEXT NOT NULL,
+  node TEXT NOT NULL,
+  PRIMARY KEY (digest, docket, node)
+) WITHOUT ROWID;
 ";
 
 /// An entry as `/fleet/v1/changes` and `strands` send it. Its id isn't
@@ -172,14 +178,52 @@ pub fn strand_after(c: &Connection, docket: &str, node: &str, after: i64, limit:
     Ok(out)
 }
 
-/// The dockets whose entries on `node`'s strand name the file `digest`:
-/// a file is served only when one of them is.
+/// The dockets whose entries on `node`'s strand name the file `digest` in
+/// their blobs (never one whose words merely mention it): a file is served
+/// only when one of them is. `files_catch_up` first.
 pub fn blob_dockets(c: &Connection, node: &str, digest: &str) -> Result<Vec<String>> {
-    // A file is named as `sha256:<hex>` in an entry's blobs.
-    let needle = format!("%sha256:{digest}%");
-    let mut st = c.prepare_cached("SELECT DISTINCT docket FROM entries WHERE node = ?1 AND envelope LIKE ?2")?;
-    let rows = st.query_map(params![node, needle], |r| r.get(0))?;
+    let mut st = c.prepare_cached(
+        "SELECT f.docket FROM fleet_files f WHERE f.digest = ?2 AND f.node = ?1 AND EXISTS (SELECT 1 FROM entries e WHERE e.docket = f.docket AND e.node = f.node)",
+    )?;
+    let rows = st.query_map(params![node, digest], |r| r.get(0))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Bring `fleet_files` up to the last entry stored, in journal order: each
+/// entry's own `blobs`, read from what it signed. Returns how many entries
+/// it read. An entry that doesn't open names no file here.
+pub fn files_catch_up(c: &mut Connection) -> Result<usize> {
+    #[derive(serde::Deserialize)]
+    struct Named {
+        #[serde(default)]
+        blobs: Vec<String>,
+    }
+    let from: i64 = c.query_row("SELECT v FROM meta WHERE k = 'fleet_files_at'", [], |r| r.get::<_, String>(0)).optional()?.and_then(|v| v.parse().ok()).unwrap_or(0);
+    let tx = c.transaction()?;
+    let (mut read, mut last) = (0, from);
+    {
+        let mut st = tx.prepare("SELECT journal, docket, node, envelope FROM entries WHERE journal > ?1 ORDER BY journal")?;
+        let mut put = tx.prepare("INSERT OR IGNORE INTO fleet_files (digest, docket, node) VALUES (?1, ?2, ?3)")?;
+        let mut rows = st.query([from])?;
+        while let Some(r) = rows.next()? {
+            let (j, docket, node, env): (i64, String, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
+            read += 1;
+            last = j;
+            let Ok(env) = serde_json::from_str::<crate::record::Envelope>(&env) else { continue };
+            let Some(named) = env.payload_bytes().ok().and_then(|b| serde_json::from_slice::<Named>(&b).ok()) else { continue };
+            for b in named.blobs {
+                let hex = b.strip_prefix("sha256:").unwrap_or(&b).to_ascii_lowercase();
+                if hex.len() == 64 && hex.bytes().all(|x| x.is_ascii_hexdigit()) {
+                    put.execute(params![hex, docket, node])?;
+                }
+            }
+        }
+    }
+    if last != from {
+        tx.execute("INSERT OR REPLACE INTO meta (k, v) VALUES ('fleet_files_at', ?1)", [last.to_string()])?;
+    }
+    tx.commit()?;
+    Ok(read)
 }
 
 /// Keep a peer's request that writes, as `what` it signed: false when it's
@@ -248,7 +292,8 @@ pub struct Halt {
 }
 
 pub fn halted(c: &Connection) -> Result<Vec<Halt>> {
-    let mut st = c.prepare("SELECT docket, node, seq, ours, theirs, why, at FROM fleet_halted ORDER BY at")?;
+    // The fleet log is never stopped (an older build of this branch could).
+    let mut st = c.prepare("SELECT docket, node, seq, ours, theirs, why, at FROM fleet_halted WHERE docket <> 'F-0' ORDER BY at")?;
     let rows = st.query_map([], |r| Ok(Halt { docket: r.get(0)?, node: r.get(1)?, seq: r.get(2)?, ours: r.get(3)?, theirs: r.get(4)?, why: r.get(5)?, at: r.get(6)? }))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
@@ -256,6 +301,7 @@ pub fn halted(c: &Connection) -> Result<Vec<Halt>> {
 /// Stop following a strand. The first reason stands: a strand stopped
 /// stays stopped, for what first stopped it.
 pub fn halt(c: &Connection, h: &Halt, theirs_envelope: Option<&str>) -> Result<()> {
+    anyhow::ensure!(h.docket != crate::fleet::roster::LOG, "the fleet log is never stopped: a pass fails instead");
     c.execute(
         "INSERT OR IGNORE INTO fleet_halted (docket, node, seq, ours, theirs, theirs_envelope, why, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![h.docket, h.node, h.seq, h.ours, h.theirs, theirs_envelope, h.why, h.at],

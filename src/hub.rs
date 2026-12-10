@@ -277,13 +277,16 @@ impl Core {
         use crate::record::fold::VERSION;
         // Stale states, and dockets with entries but no state at all.
         let fresh: std::collections::HashSet<String> = self.store.states()?.into_iter().filter(|s| s.fold == VERSION).map(|s| s.id.clone()).collect();
-        let stale: Vec<String> = self.store.docket_ids()?.into_iter().filter(|id| !fresh.contains(id)).collect();
+        // The fleet log is folded as a roster (`link::load`), never a docket;
+        // a state one made before is dropped.
+        self.store.drop_state(crate::fleet::roster::LOG)?;
+        let stale: Vec<String> = self.store.docket_ids()?.into_iter().filter(|id| !fresh.contains(id) && id != crate::fleet::roster::LOG).collect();
         self.refold_these(&stale)
     }
 
     /// Fold every docket again: its entries' strand changed name.
     fn refold_all(&mut self) -> Result<()> {
-        let all = self.store.docket_ids()?;
+        let all: Vec<String> = self.store.docket_ids()?.into_iter().filter(|id| id != crate::fleet::roster::LOG).collect();
         self.refold_these(&all)
     }
 
@@ -342,7 +345,7 @@ impl Core {
     /// write to (a PR's review, a Linear issue's, a call's proposals) looks
     /// only at these.
     pub fn writable(&self, docket: &str) -> bool {
-        self.link.peer_home(&self.fleet, docket).is_none()
+        docket != crate::fleet::roster::LOG && self.link.peer_home(&self.fleet, docket).is_none()
     }
 
     pub fn append_replacing(&mut self, docket: &str, kind: &str, who: &Who, body: Option<String>, data: Value, replaces: Option<String>) -> Result<Stored> {
@@ -739,6 +742,130 @@ mod fleet_tests {
         let left: Vec<String> = halted(core.store.conn()).unwrap().into_iter().map(|h| h.docket).collect();
         assert_eq!(left, ["S-2", "S-3"], "the fork, and a stop whose words a peer chose, stay stopped");
         assert!(core.link.repair.contains("studio") && core.link.epoch > epoch, "not followed again from what's held");
+    }
+
+    /// A file goes to a peer with a docket whose entries name it in their
+    /// blobs, never with one whose words merely mention its digest.
+    #[test]
+    fn a_file_is_named_by_its_entrys_blobs_not_its_words() {
+        use crate::fleet::store::{blob_dockets, files_catch_up};
+        let d = scratch();
+        let mut core = hub(&d, Some("mbp"), Some("D")).unwrap();
+        let (open, private) = ("a".repeat(64), "b".repeat(64));
+        let at = crate::time::now_ms();
+        core.store.put_blob(&open, b"open", &at).unwrap();
+        core.store.put_blob(&private, b"private", &at).unwrap();
+        let shared = core.open(&Who::Owner, "Served", Value::Null).unwrap();
+        let kept = core.open(&Who::Owner, "Private", Value::Null).unwrap();
+        core.append_with(&shared, "note", &Who::Owner, Some("a file".into()), Value::Null, vec![format!("sha256:{open}")]).unwrap();
+        core.append_with(&kept, "note", &Who::Owner, Some("the private file".into()), Value::Null, vec![format!("sha256:{private}")]).unwrap();
+        // The served docket mentions the private file, in its body and data.
+        core.append(&shared, "note", &Who::Owner, Some(format!("see sha256:{private}")), serde_json::json!({ "cites": [format!("sha256:{private}")] })).unwrap();
+        let own = core.store.own().to_string();
+        let read = files_catch_up(core.store.conn_mut()).unwrap();
+        assert!(read >= 5, "read {read}");
+        assert_eq!(blob_dockets(core.store.conn(), &own, &open).unwrap(), std::slice::from_ref(&shared));
+        assert_eq!(blob_dockets(core.store.conn(), &own, &private).unwrap(), std::slice::from_ref(&kept), "a mention named the file");
+        // What a follower asks for again at start: the files it doesn't have.
+        assert!(crate::fleet::follow::missing_blobs(core.store.conn(), &own).unwrap().is_empty());
+        core.store.conn_for_tests().execute("DELETE FROM blobs WHERE digest = ?1", [&private]).unwrap();
+        assert_eq!(crate::fleet::follow::missing_blobs(core.store.conn(), &own).unwrap(), std::slice::from_ref(&private));
+        assert!(blob_dockets(core.store.conn(), "studio", &open).unwrap().is_empty(), "another strand's");
+        // Caught up already: nothing read again; a new entry is.
+        assert_eq!(files_catch_up(core.store.conn_mut()).unwrap(), 0);
+        core.append_with(&kept, "note", &Who::Owner, None, Value::Null, vec![format!("sha256:{open}")]).unwrap();
+        assert_eq!(files_catch_up(core.store.conn_mut()).unwrap(), 1);
+        let mut both = blob_dockets(core.store.conn(), &own, &open).unwrap();
+        both.sort();
+        let mut want = vec![shared, kept];
+        want.sort();
+        assert_eq!(both, want);
+    }
+
+    /// A fork stops its strand for the rest of the page too, whichever
+    /// order the page has; on the fleet log it fails the pass and is never
+    /// stopped, so a revocation can't be skipped quietly.
+    #[tokio::test]
+    async fn a_fork_stops_its_strand_in_the_page_and_the_fleet_log_never_stops() {
+        use crate::fleet::follow::{LogBroken, take};
+        use crate::fleet::roster::tests::{Log, key_data};
+        use crate::fleet::store::{Wire, halted, strand_head, unhalt};
+        use crate::record::Key;
+        let (dm, ds) = (scratch(), scratch());
+        let mut studio = hub(&ds, Some("studio"), Some("S")).unwrap();
+        let skey = studio.keys.get_or_create("hub").unwrap().0.clone();
+        let (mut log, _) = Log::fleet(&[("mbp", "owner", &Key::generate("owner")), ("mbp", "hub", &Key::generate("hub"))]);
+        log.push("node", serde_json::json!({ "node": "studio", "prefix": "S", "added_by": "root" })).unwrap();
+        let fid = log.roster.id.clone();
+        log.push("key", key_data(&fid, "studio", "hub", &skey)).unwrap();
+        let s1 = studio.open(&Who::Hub, "On the studio", Value::Null).unwrap();
+        for i in 0..3 {
+            studio.append(&s1, "note", &Who::Hub, Some(format!("note {i}")), Value::Null).unwrap();
+        }
+        let wire = |s: Stored| Wire { journal: 0, docket: s.docket, node: s.node, seq: s.seq, chain: s.chain, envelope: s.envelope };
+        let wires: Vec<Wire> = studio.store.entries(&s1).unwrap().into_iter().map(wire).collect();
+        let mut mbp = hub(&dm, Some("mbp"), Some("D")).unwrap();
+        mbp.link.roster = Some(log.roster.clone());
+        let shared = Shared::new(mbp);
+        let head = |sh: &Shared| strand_head(sh.lock().store.conn(), &s1, "studio").unwrap().0;
+        take(&shared, "studio", wires[..2].to_vec()).await.unwrap();
+        assert_eq!(head(&shared), 2);
+        // #1 again, another entry (a fork), then #3, which follows what's held.
+        let forked = Wire { envelope: wires[3].envelope.clone(), ..wires[0].clone() };
+        take(&shared, "studio", vec![forked.clone(), wires[2].clone()]).await.unwrap();
+        assert_eq!(head(&shared), 2, "a forked strand took more from the same page");
+        assert_eq!(halted(shared.lock().store.conn()).unwrap().len(), 1);
+        // #3 first, the fork after: #3 isn't kept either.
+        assert!(unhalt(shared.lock().store.conn(), &s1, "studio").unwrap());
+        take(&shared, "studio", vec![wires[2].clone(), forked]).await.unwrap();
+        assert_eq!(head(&shared), 2, "what came before the fork in the page was kept");
+        assert_eq!(halted(shared.lock().store.conn()).unwrap().len(), 1);
+        // The fleet log, held as the orderer's: another #1 fails the pass.
+        {
+            let mut core = shared.lock();
+            core.link.roster.as_mut().unwrap().orderer = "studio".into();
+            let s = &log.entries[0];
+            core.store
+                .conn_for_tests()
+                .execute(
+                    "INSERT INTO entries (docket, node, seq, id, chain, kind, at, keyid, envelope, journal) VALUES (?1, 'studio', 1, ?2, ?3, 'fleet', 'x', 'k', ?4, 9999)",
+                    rusqlite::params![crate::fleet::roster::LOG, s.id, s.chain, s.envelope],
+                )
+                .unwrap();
+        }
+        let other = Wire {
+            journal: 0,
+            docket: crate::fleet::roster::LOG.into(),
+            node: "studio".into(),
+            seq: 1,
+            chain: log.entries[1].chain.clone(),
+            envelope: log.entries[1].envelope.clone(),
+        };
+        let e = take(&shared, "studio", vec![other]).await.unwrap_err();
+        assert!(e.downcast_ref::<LogBroken>().is_some(), "{e:#}");
+        assert!(halted(shared.lock().store.conn()).unwrap().iter().all(|h| h.docket != crate::fleet::roster::LOG), "the fleet log was stopped");
+    }
+
+    /// The fleet log is a log, not a docket: a hub that starts again
+    /// doesn't fold it into one, and nothing writes it as one.
+    #[test]
+    fn the_fleet_log_is_never_a_docket() {
+        use crate::fleet::roster::tests::Log;
+        use crate::record::Key;
+        let d = scratch();
+        let (log, _) = Log::fleet(&[("mbp", "owner", &Key::generate("owner")), ("mbp", "hub", &Key::generate("hub"))]);
+        {
+            let mut core = hub(&d, Some("mbp"), Some("D")).unwrap();
+            for s in &log.entries {
+                let e = s.entry().unwrap();
+                core.store.insert_ordered(s, &e.kind, &e.at, "", |_, _| None).unwrap();
+            }
+        }
+        let mut core = hub(&d, Some("mbp"), Some("D")).unwrap();
+        core.link.roster = Some(log.roster.clone());
+        assert!(core.store.state(crate::fleet::roster::LOG).unwrap().is_none(), "the fleet log was folded into a docket");
+        assert!(core.store.states().unwrap().iter().all(|s| s.id != crate::fleet::roster::LOG));
+        assert!(!core.writable(crate::fleet::roster::LOG) && core.writable("D-1"));
     }
 
     /// A hub on files in `dir`, as `wh serve` opens one: the identity

@@ -130,7 +130,7 @@ pub fn run(cmd: Option<FleetCmd>) -> Result<()> {
                 Some(c) => c,
                 None => ask("The pairing code the other Mac printed: ")?,
             };
-            let v = call("/api/fleet/add/fetch", json!({ "node": node, "prefix": prefix, "code": code }))?;
+            call("/api/fleet/add/fetch", json!({ "node": node, "prefix": prefix, "code": code }))?;
             let words = match fingerprint {
                 Some(w) => w,
                 None => {
@@ -143,7 +143,6 @@ pub fn run(cmd: Option<FleetCmd>) -> Result<()> {
                 Ok(_) => println!("Added {node} ({prefix}-): it has the fleet log, and each Mac follows the other."),
                 Err(e) => bail!("{e:#}\n(this Mac read: {})", if words.is_empty() { "nothing typed".into() } else { format!("{} words typed", words.split_whitespace().count()) }),
             }
-            let _ = v;
         }
         Some(FleetCmd::BackupRoot { file }) => backup_root(&file)?,
         Some(FleetCmd::RestoreRoot { file, check }) => restore_root(&file, check)?,
@@ -260,7 +259,8 @@ fn restore_root(file: &Path, check: bool) -> Result<()> {
     let seed = backup::open(&sealed, &pass)?;
     let keyid = Key::from_seed("root", &seed)?.keyid();
     // The fleet this hub is in, if it's running and in one.
-    let fleet_root = client::json("GET", "/api/fleet", None).ok().and_then(|v| v["fleet"]["root"].as_str().map(str::to_string));
+    let fleet = client::json("GET", "/api/fleet", None).ok().map(|v| v["fleet"].clone()).filter(|f| f["in_fleet"] == true);
+    let fleet_root = fleet.as_ref().and_then(|f| f["root"].as_str().map(str::to_string));
     if check {
         println!("It opens: the root key {keyid}.");
         match fleet_root {
@@ -270,6 +270,17 @@ fn restore_root(file: &Path, check: bool) -> Result<()> {
         }
         return Ok(());
     }
+    // Restored only where it can be used: the Mac that orders the fleet
+    // log, its hub running. The log's orderer doesn't move (yet), so the
+    // key does nothing on another Mac.
+    let f = fleet.as_ref().ok_or_else(|| {
+        anyhow!("this Mac's hub isn't running, or isn't in a fleet: the root key is restored only on the Mac that orders the fleet log, with its hub running. Nothing was restored")
+    })?;
+    let (me, orderer) = (f["node"].as_str().unwrap_or_default(), f["orderer"].as_str().unwrap_or_default());
+    ensure!(
+        me == orderer,
+        "{orderer} orders this fleet's log, and only its hub writes it: on {me} the root key could add or remove no Mac. Restore it on {orderer}; if {orderer} is lost, see \"Losing the Mac that holds the root\" in docs/fleet.md. Nothing was restored"
+    );
     if let Some(r) = &fleet_root {
         ensure!(*r == keyid, "it isn't this fleet's root key, {}: nothing was restored", crate::team::roster::short(r));
     }

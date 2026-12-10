@@ -244,7 +244,9 @@ impl Settings {
                 other => bail!("fleet.{k} in settings.json is {other}, not text"),
             }
         };
-        ensure!(f["peers"].is_null(), "fleet.peers in settings.json is gone: a Mac's peers are paired with wh fleet join and wh fleet add, and kept in its store. Take it out");
+        // An empty list left from phase 2 names no one: it doesn't stop a hub.
+        let none = f["peers"].is_null() || f["peers"].as_array().is_some_and(Vec::is_empty);
+        ensure!(none, "fleet.peers in settings.json is gone: a Mac's peers are paired with wh fleet join and wh fleet add, and kept in its store. Take it out");
         let serve = match &f["serve"] {
             // Unset: every repo's memory, and nothing else (`[]`: only F-0).
             serde_json::Value::Null => vec!["memory:*".to_string()],
@@ -616,6 +618,8 @@ mod tests {
         // Phase 2's seam is gone: peers are paired, never set.
         let e = read(serde_json::json!({ "fleet": { "peers": [{ "node": "mbp" }] } })).unwrap_err().to_string();
         assert!(e.contains("fleet.peers in settings.json is gone"), "{e}");
+        // An empty one, as phase 2 could leave it, names no one: the hub starts.
+        assert_eq!(read(serde_json::json!({ "fleet": { "node": "mbp", "prefix": "D", "peers": [] } })).unwrap(), set(Some("mbp"), Some("D")));
         for bad in [
             serde_json::json!({ "fleet": "studio" }),
             serde_json::json!({ "fleet": { "node": 3 } }),

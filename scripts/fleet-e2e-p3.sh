@@ -61,11 +61,19 @@ log_len=$(status mbp | jq .log)
 as mbp "$wh" fleet add studio --prefix S --code "$pcode" --fingerprint "acorn adult agent album alert alley" --url "$(base mbp)" >"$t/add" 2>&1 && fail "the wrong words added studio"
 grep -q "aren't the six words" "$t/add" || fail "the wrong words: $(cat "$t/add")"
 [ "$(status mbp | jq .log)" = "$log_len" ] || fail "the wrong words wrote the fleet log"
+# What fetches a Mac's keys never answers with the words: they're read off its screen.
+api -X POST "$(base mbp)/api/fleet/add/fetch" -d "{\"node\": \"studio\", \"prefix\": \"S\", \"code\": \"$pcode\"}" >"$t/fetch" || fail "add/fetch: $(cat "$t/fetch")"
+jq -e 'has("fingerprint") | not' "$t/fetch" >/dev/null || fail "add/fetch gave the words away: $(cat "$t/fetch")"
+grep -qi "$(printf '%s' "$words" | cut -d' ' -f1)" "$t/fetch" && fail "add/fetch named a word: $(cat "$t/fetch")"
 # A node or prefix that's taken.
 as mbp "$wh" fleet add studio --prefix D --code "$pcode" --fingerprint "$words" --url "$(base mbp)" >/dev/null 2>&1 && fail "added studio as D"
 as mbp "$wh" fleet add studio --prefix S --code "$pcode" --fingerprint "$words" --url "$(base mbp)" >"$t/add" || fail "wh fleet add: $(cat "$t/add")"
 status studio | jq -e '.in_fleet and (.holds_root | not) and ([.nodes[].node] == ["mbp", "studio"])' >/dev/null || fail "the studio after add: $(status studio)"
 status mbp | jq -e '[.keys[] | select(.node == "studio")] | length >= 6' >/dev/null || fail "studio's keys on the log: $(status mbp | jq -c .keys)"
+# The root key is restored only where it can write the log: mbp orders it.
+printf '%s\n' "$pass" | as studio "$wh" fleet restore-root "$t/root.backup" >"$t/restore" 2>&1 && fail "the root restored on the studio: $(cat "$t/restore")"
+grep -q "mbp orders this fleet's log" "$t/restore" || fail "restore-root on the studio: $(cat "$t/restore")"
+[ ! -e "$t/studio/state/fleet/root.seed" ] || fail "the studio wrote the root key"
 # The code is spent.
 code=$(try -X POST "$(base studio)/fleet/v1/pair/keys" -d '{}')
 [ "$code" = 403 ] || fail "a spent pairing code answered: $code"
@@ -89,9 +97,15 @@ until_ "the memories handed out don't match" sh -c "[ \"\$(sqlite3 $t/mbp/state/
 [ "$(handed mbp | wc -l | tr -d ' ')" -ge 2 ] || fail "memories: $(handed mbp)"
 heads studio | grep -q '^D-1 mbp ' || fail "the studio doesn't hold D-1"
 heads mbp | grep -q '^S-1 studio ' || fail "mbp doesn't hold S-1"
+# A file attached on mbp comes with its docket.
+printf 'a report, %s\n' "$t" >"$t/report.txt"
+as mbp "$wh" attach "$t/report.txt" --docket D-1 >/dev/null || fail "attach on mbp"
+digest=$(shasum -a 256 "$t/report.txt" | cut -d' ' -f1)
+until_ "the studio didn't fetch the file attached to D-1" sh -c "[ \"\$(sqlite3 $t/studio/state/wheelhouse.db \"SELECT count(*) FROM blobs WHERE digest = '$digest'\")\" = 1 ]"
+until_ "the heads don't match after the attach" same_heads
 as studio "$wh" verify >"$t/verify" 2>&1 || fail "verify on the studio, holding mbp's: $(cat "$t/verify")"
 as mbp "$wh" verify >"$t/verify" 2>&1 || fail "verify on mbp, holding the studio's: $(cat "$t/verify")"
-ok "$(heads mbp | wc -l | tr -d ' ') strands the same on both; $(handed mbp | wc -l | tr -d ' ') memories handed out on each"
+ok "$(heads mbp | wc -l | tr -d ' ') strands the same on both; $(handed mbp | wc -l | tr -d ' ') memories handed out on each; a file came with its docket"
 
 step "serving more later: what was written meanwhile comes, though the cursor is past it"
 api -X POST "$(base studio)/api/settings" -d '{"fleet": {"serve": ["memory:*"]}}' >/dev/null || fail "fleet.serve narrowed on the studio"
@@ -117,8 +131,19 @@ for path in "D-1/set" "D-1/intent" "D-1/hold"; do
 done
 code=$(try -X POST "$(base studio)/api/dockets/D-1/note" -d '{"body": "from the studio"}')
 [ "$code" = 200 ] || fail "a live note to mbp: $code $(cat "$t/body")"
-api "$(base mbp)/api/dockets/D-1" | jq -e '[.entries[] | select(.kind == "note" and .body == "from the studio")] | .[0].actor.id == "you"' >/dev/null ||
-  fail "mbp didn't write the note: $(api "$(base mbp)/api/dockets/D-1" | jq -c '[.entries[-1]]')"
+# Written by mbp's hub, as told: never signed by mbp's owner key, whoever wrote it.
+api "$(base mbp)/api/dockets/D-1" | jq -e '[.entries[] | select(.kind == "note" and (.body | startswith("from the studio")))] | .[0] | .actor.type == "hub" and .data.by.type == "person" and (.body | endswith("(from you, on studio)"))' >/dev/null ||
+  fail "mbp didn't write the note as its hub: $(api "$(base mbp)/api/dockets/D-1" | jq -c '[.entries[-1]]')"
+as studio env REX_BLOCK=block:agent-1 "$wh" note D-1 "an agent's word" >/dev/null || fail "an agent's note to mbp"
+api "$(base mbp)/api/dockets/D-1" | jq -e '[.entries[] | select(.kind == "note" and (.body | startswith("an agent")))] | .[0] | .actor.type == "hub" and .data.by == {type: "agent", app: "claude-code"}' >/dev/null ||
+  fail "an agent's note came as someone else's: $(api "$(base mbp)/api/dockets/D-1" | jq -c '[.entries[-1]]')"
+# A message to a pane on the studio comes from its hub, saying from whom; a pane that isn't there answers as one not served.
+api -X POST "$(base mbp)/api/messages" -d '{"to": "studio/agent", "body": "from mbp"}' >/dev/null || fail "a message to studio/agent"
+[ "$(db studio "SELECT from_addr FROM messages WHERE body LIKE 'from mbp%'")" = wheelhouse ] || fail "the message on the studio: $(db studio "SELECT from_addr, body FROM messages ORDER BY id DESC LIMIT 1")"
+for ghost in ghost nobody-here; do
+  code=$(try -X POST "$(base mbp)/api/messages" -d "{\"to\": \"studio/$ghost\", \"body\": \"hello?\"}")
+  [ "$code" -ge 400 ] && jq -e --arg g "$ghost" '.error == "studio refused /fleet/v1/messages: nothing at " + $g + " is served here"' "$t/body" >/dev/null || fail "a message to studio/$ghost: $code $(cat "$t/body")"
+done
 until_ "the studio doesn't see its note on D-1" same_heads
 # mbp's panes are mbp's: the studio answers no prompt and types into no pane of D-1's.
 for act in "approve:{\"record\": \"r\"}" "deny:{\"record\": \"r\"}" "pick:{\"action\": \"option\", \"n\": 1}" "send:{\"text\": \"hi\"}"; do

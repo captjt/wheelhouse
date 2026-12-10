@@ -1169,6 +1169,14 @@ impl Store {
     }
 
     /// Save a docket's state as folded again from its entries.
+    /// Forget a docket's saved state (one that should never have had one).
+    pub fn drop_state(&mut self, id: &str) -> Result<()> {
+        if self.conn.execute("DELETE FROM dockets WHERE id = ?1", [id])? > 0 {
+            self.parsed().all = None;
+        }
+        Ok(())
+    }
+
     pub fn put_state(&mut self, st: &DocketState) -> Result<()> {
         let json = serde_json::to_string(st)?;
         self.conn.execute("INSERT INTO dockets (id, n, state) VALUES (?1, ?2, ?3) ON CONFLICT (id) DO UPDATE SET state = ?3", params![st.id, docket_n(&st.id), json])?;

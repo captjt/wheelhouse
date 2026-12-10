@@ -130,8 +130,11 @@ pub fn verify(roster: &Roster, me: &str, req: &Req, now_ms: i64) -> std::result:
         _ => return Err(anyhow!("an unsigned request").into()),
     };
     let t: i64 = time.parse().map_err(|_| anyhow!("x-wh-time isn't a number"))?;
-    if (t - now_ms).abs() > WINDOW_MS {
-        return Err(Refusal::Skew(t - now_ms));
+    // Any number a sender puts there, checked before its signature: no sum
+    // of it may overflow.
+    let off = t.checked_sub(now_ms).ok_or_else(|| anyhow!("x-wh-time isn't a time"))?;
+    if off.unsigned_abs() > WINDOW_MS as u64 {
+        return Err(Refusal::Skew(off));
     }
     Ok(signed(roster, me, req, key, t, sig)?)
 }
@@ -207,6 +210,14 @@ mod tests {
             other => panic!("{:?}", other.map_err(|e| e.to_string())),
         }
         assert!(check(&log.roster, &h, "mbp", "/p", b"", now + WINDOW_MS).is_ok(), "the edge of the window");
+        // A time at either end of the numbers: refused, before any signature, without overflow.
+        for far in [i64::MIN, i64::MAX, -1] {
+            let mut odd = h.clone();
+            odd[1].1 = far.to_string();
+            let e = check(&log.roster, &odd, "mbp", "/p", b"", now).unwrap_err();
+            assert!(e.contains("isn't a time") || e.contains("off this hub's"), "{far}: {e}");
+        }
+        assert!(check(&log.roster, &h, "mbp", "/p", b"", i64::MIN).is_err() && check(&log.roster, &h, "mbp", "/p", b"", i64::MAX).is_err());
         // Not a hub key, or no key at all.
         let stranger = Key::generate("hub");
         assert!(check(&log.roster, &sign(&stranger, &fid, "mbp", "GET", "/p", b"", now), "mbp", "/p", b"", now).unwrap_err().contains("isn't a live hub key"));

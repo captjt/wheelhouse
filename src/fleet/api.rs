@@ -208,7 +208,9 @@ async fn blob(State(shared): State<Shared>, method: Method, uri: Uri, h: HeaderM
         return Err(fail(StatusCode::BAD_REQUEST, "a file is named by its sha256, in hex"));
     }
     let (own, served) = {
-        let core = shared.lock();
+        let mut core = shared.lock();
+        // What was stored since the last ask: a few entries, after the first.
+        fs::files_catch_up(core.store.conn_mut()).map_err(err)?;
         (core.store.own().to_string(), link::served(&core).map_err(err)?)
     };
     let dockets = read(&shared, |c| fs::blob_dockets(c, &own, &hex)).map_err(err)?;
@@ -243,7 +245,11 @@ async fn message(State(shared): State<Shared>, method: Method, uri: Uri, h: Head
             if core.store.state(docket).ok().flatten().is_none() || !link::served(&core).is_ok_and(|s| s.has(docket)) {
                 return Err(fail(StatusCode::NOT_FOUND, format!("nothing at {docket} is served here")));
             }
-            let s = core.append(docket, "note", &Who::Owner, Some(text.to_string()), json!({ "via": from })).map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+            // Written by this hub, as what it was told: never signed by this
+            // Mac's owner key, whoever the peer says wrote it.
+            let by = said_by(&req["by"]);
+            let body = format!("{text}\n\n({})", by_words(&from, &by));
+            let s = core.append(docket, "note", &Who::Hub, Some(body), json!({ "via": from, "by": by })).map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
             ok(json!({ "docket": docket, "seq": s.seq, "id": s.id }))
         }
         "message" => {
@@ -264,20 +270,54 @@ async fn message(State(shared): State<Shared>, method: Method, uri: Uri, h: Head
             // one served to the peer, and the same answer for one that isn't
             // as for one that doesn't exist.
             let served = link::served(&core).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+            // A pane that isn't on a docket, or no such pane, answers the
+            // same as an unserved docket: a peer can't learn pane names.
             let lands = match to.strip_prefix('@') {
                 Some(d) => Some(d.to_string()),
                 None => crate::messages::resolve(&core, to, None).ok().and_then(|p| crate::agents::docket_of(&core, &p.block_id.clone())),
             };
-            if lands.is_some_and(|d| !served.has(&d) || core.store.state(&d).ok().flatten().is_none()) {
+            if !lands.is_some_and(|d| served.has(&d) && core.store.state(&d).ok().flatten().is_some()) {
                 return Err(fail(StatusCode::NOT_FOUND, format!("nothing at {to} is served here")));
             }
-            let me = crate::messages::caller(&core, None);
+            // From this hub, as what it was told: never from you (`me`), so
+            // nothing a peer sends is signed by this Mac's owner key.
+            let by = said_by(&req["by"]);
+            let me = crate::messages::Caller { addr: crate::messages::HUB.into(), block: None, session: None, who: Who::Hub };
             let subject = req["subject"].as_str().filter(|s| s.len() <= 200).map(|s| s.to_string());
-            let m =
-                crate::messages::send(&mut core, &me, to, subject, &format!("{text}\n\n(from {from})"), Vec::new()).map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+            let m = crate::messages::send(&mut core, &me, to, subject, &format!("{text}\n\n({})", by_words(&from, &by)), Vec::new())
+                .map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
             ok(json!({ "n": m.id }))
         }
         other => Err(fail(StatusCode::BAD_REQUEST, format!("a message of kind {other:?}: note or message"))),
+    }
+}
+
+/// Who a peer says wrote a note or message it forwards: a person, or an
+/// agent and its app. Its word only: kept in the entry's data and said in
+/// its text, never taken as an actor here.
+fn said_by(v: &Value) -> Value {
+    match v["type"].as_str() {
+        Some("agent") => {
+            let app = v["app"].as_str().filter(|a| !a.is_empty() && a.len() <= 40 && a.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')).unwrap_or("agent");
+            json!({ "type": "agent", "app": app })
+        }
+        _ => json!({ "type": "person" }),
+    }
+}
+
+fn by_words(node: &str, by: &Value) -> String {
+    match by["type"].as_str() {
+        Some("agent") => format!("from an agent ({}) on {node}", by["app"].as_str().unwrap_or("agent")),
+        _ => format!("from you, on {node}"),
+    }
+}
+
+/// Who wrote what this hub forwards to a peer, as it says: an agent's pane,
+/// or you.
+pub fn by_of(core: &crate::hub::Core, block: Option<&str>) -> Value {
+    match block.and_then(|b| core.mirror.panes.get(b)).filter(|p| p.is_agent()) {
+        Some(p) => json!({ "type": "agent", "app": p.app().unwrap_or("agent") }),
+        None => json!({ "type": "person" }),
     }
 }
 

@@ -16,7 +16,7 @@
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::{Value, json};
 use sha2::Digest;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use super::link::{self, Live};
@@ -80,6 +80,35 @@ impl std::fmt::Display for Asleep {
 
 impl std::error::Error for Asleep {}
 
+/// A peer's fleet log isn't the one this Mac holds (a fork, or it went
+/// back). The log is never skipped or stopped like a docket's strand: the
+/// pass fails, every time, until it's put right, so no revocation is missed
+/// quietly.
+#[derive(Debug)]
+pub struct LogBroken(pub String);
+
+impl std::fmt::Display for LogBroken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for LogBroken {}
+
+/// Stop following a strand, for `h.why`; the fleet log fails the pass
+/// instead (`LogBroken`).
+fn stop(core: &crate::hub::Core, h: Halt, envelope: Option<&str>) -> Result<()> {
+    if h.docket == LOG {
+        return Err(LogBroken(format!(
+            "{}'s fleet log isn't this Mac's at #{} ({}): nothing more is taken from {} until it's put right (docs/fleet.md, \"The fleet log forked\")",
+            h.node, h.seq, h.why, h.node
+        ))
+        .into());
+    }
+    halt(core, h, envelope);
+    Ok(())
+}
+
 /// A signed request to a peer, and its answer's bytes.
 pub async fn call_raw(shared: &Shared, node: &str, method: &str, path: &str, body: Option<&Value>, cap: usize) -> Result<Vec<u8>> {
     let bytes = body.map(|b| b.to_string().into_bytes()).unwrap_or_default();
@@ -105,7 +134,7 @@ pub async fn call_raw(shared: &Shared, node: &str, method: &str, path: &str, bod
         let msg = v["error"].as_str().map(str::to_string).unwrap_or_else(|| String::from_utf8_lossy(&got[..got.len().min(300)]).into_owned());
         // It says how far this hub's clock is from its own; its clock less
         // this one's is the other way round.
-        let skew_ms = v["skew_ms"].as_i64().map(|s| -s);
+        let skew_ms = v["skew_ms"].as_i64().and_then(i64::checked_neg);
         return Err(Refused { msg: format!("{node} refused {path}: {msg}"), skew_ms }.into());
     }
     Ok(got)
@@ -182,12 +211,21 @@ async fn follow_peer(shared: Shared, node: String) {
         let msg = format!("{e:#}");
         let skew = e.downcast_ref::<Refused>().and_then(|r| r.skew_ms);
         let asleep = e.downcast_ref::<Asleep>().is_some();
-        let was = shared.lock().link.live.get(&node).and_then(|l| l.error.clone());
+        let (was, was_online) = shared.lock().link.live.get(&node).map(|l| (l.error.clone(), l.online)).unwrap_or_default();
+        // It was followed until now: its first error is tried again soon,
+        // not after the last outage's wait.
+        if was_online {
+            backoff = 1;
+        }
         if was.as_deref() != Some(&msg) {
             say!("fleet: {node}: {msg}");
         }
+        let broken = e.downcast_ref::<LogBroken>().map(|b| b.0.clone());
         set_live(&shared, &node, |l| {
             l.online = false;
+            if broken.is_some() {
+                l.log_broken = broken.clone();
+            }
             l.error = Some(if asleep { format!("{node} is asleep, or off the network") } else { msg.clone() });
             if skew.is_some() {
                 l.skew_ms = skew;
@@ -274,6 +312,7 @@ async fn pass(shared: &Shared, node: &str) -> Result<()> {
         set_live(shared, node, |l| {
             l.online = true;
             l.error = None;
+            l.log_broken = None;
         });
         if let (Some(then), Some(now)) = (h["served"].as_str(), page["served"].as_str())
             && then != now
@@ -315,7 +354,7 @@ fn keep_hello(shared: &Shared, node: &str, h: &Value, sent: i64, back: i64) -> R
     let r = core.link.roster.clone().ok_or_else(|| anyhow!("not in a fleet"))?;
     ensure!(h["fleet"] == r.id.as_str(), "{node} is in another fleet ({})", h["fleet"]);
     ensure!(h["node"] == node, "the hub at {node}'s address says it's {}", h["node"]);
-    let skew = h["time"].as_i64().map(|t| t - (sent + back) / 2);
+    let skew = h["time"].as_i64().and_then(|t| t.checked_sub(sent / 2 + back / 2));
     let me = link::hello(&core)?;
     let (banner, incompatible) = link::compare(&me, h, node);
     // Which runtime servers are the peer's: this hub keeps off them.
@@ -478,7 +517,7 @@ pub async fn take(shared: &Shared, node: &str, wires: Vec<Wire>) -> Result<Vec<S
                 };
                 if held.as_deref() != Some(id.as_str()) {
                     let ours = held.unwrap_or_default();
-                    halt(
+                    stop(
                         &core,
                         Halt {
                             docket: w.docket.clone(),
@@ -490,7 +529,10 @@ pub async fn take(shared: &Shared, node: &str, wires: Vec<Wire>) -> Result<Vec<S
                             at: crate::time::now_ms(),
                         },
                         Some(&w.envelope),
-                    );
+                    )?;
+                    // Nothing more of it, from this page either.
+                    halted.insert(w.docket.clone());
+                    out.retain(|o: &Wire| o.docket != w.docket);
                 }
                 continue;
             }
@@ -667,7 +709,7 @@ async fn repair_strand(shared: &Shared, node: &str, docket: &str, known: Option<
                 if head != their_head {
                     let core = shared.lock();
                     let ours = fs::strand_id(core.store.conn(), docket, node, len)?.unwrap_or_default();
-                    halt(
+                    stop(
                         &core,
                         Halt {
                             docket: docket.into(),
@@ -679,14 +721,14 @@ async fn repair_strand(shared: &Shared, node: &str, docket: &str, known: Option<
                             at: crate::time::now_ms(),
                         },
                         None,
-                    );
+                    )?;
                 }
                 return Ok(());
             }
             if len > their_len {
                 let core = shared.lock();
                 let ours = fs::strand_id(core.store.conn(), docket, node, their_len + 1)?.unwrap_or_default();
-                halt(
+                stop(
                     &core,
                     Halt {
                         docket: docket.into(),
@@ -698,7 +740,7 @@ async fn repair_strand(shared: &Shared, node: &str, docket: &str, known: Option<
                         at: crate::time::now_ms(),
                     },
                     None,
-                );
+                )?;
                 return Ok(());
             }
         }
@@ -768,6 +810,8 @@ async fn fetch_blobs(shared: Shared, node: String) {
                 if e.downcast_ref::<Asleep>().is_some() {
                     shared.lock().link.want_blobs(&node, vec![digest]);
                     tokio::time::sleep(Duration::from_secs(30)).await;
+                } else {
+                    say!("fleet: {node}'s file {digest} didn't come: {e:#}");
                 }
             }
         }
@@ -775,25 +819,9 @@ async fn fetch_blobs(shared: Shared, node: String) {
 }
 
 /// The files entries on `node`'s strands name that this store doesn't
-/// have: asked for at start.
+/// have: asked for at start (`fleet_files`, caught up as the hub loaded).
 pub fn missing_blobs(conn: &rusqlite::Connection, node: &str) -> Result<Vec<String>> {
-    let mut st = conn.prepare("SELECT envelope FROM entries WHERE node = ?1 AND envelope LIKE '%sha256:%'")?;
-    let envs: Vec<String> = st.query_map([node], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-    let mut out = BTreeMap::new();
-    for env in envs {
-        if let Ok((e, _)) = crate::team::roster::open_envelope(&env) {
-            for b in e.blobs {
-                let h = b.strip_prefix("sha256:").unwrap_or(&b).to_string();
-                out.insert(h, ());
-            }
-        }
-    }
-    let mut missing = Vec::new();
-    for h in out.into_keys() {
-        let have: bool = conn.query_row("SELECT 1 FROM blobs WHERE digest = ?1", [&h], |_| Ok(())).is_ok();
-        if !have {
-            missing.push(h);
-        }
-    }
-    Ok(missing)
+    let mut st = conn.prepare("SELECT DISTINCT f.digest FROM fleet_files f WHERE f.node = ?1 AND NOT EXISTS (SELECT 1 FROM blobs b WHERE b.digest = f.digest)")?;
+    let rows = st.query_map([node], |r| r.get(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }

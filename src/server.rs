@@ -584,16 +584,17 @@ async fn note(State(shared): State<Shared>, Path(id): Path<String>, Json(req): J
     if body.is_empty() {
         return Err(fail(StatusCode::BAD_REQUEST, "an empty note"));
     }
-    let home = {
+    let (home, by) = {
         let core = shared.lock();
         if core.store.state(&id).map_err(internal)?.is_none() {
             return Err(fail(StatusCode::NOT_FOUND, format!("no docket {id}")));
         }
-        core.link.peer_home(&core.fleet, &id)
+        (core.link.peer_home(&core.fleet, &id), crate::fleet::api::by_of(&core, req.block.as_deref()))
     };
-    // A peer's docket: the note goes to it, now, and it writes it.
+    // A peer's docket: the note goes to it, now, and its hub writes it, as
+    // told by this one.
     if let Some(home) = home {
-        let v = crate::fleet::api::send_live(&shared, &home, &id, "note", json!({ "kind": "note", "docket": id, "body": body })).await.map_err(|(s, m)| fail(s, m))?;
+        let v = crate::fleet::api::send_live(&shared, &home, &id, "note", json!({ "kind": "note", "docket": id, "body": body, "by": by })).await.map_err(|(s, m)| fail(s, m))?;
         return Ok(Json(json!({ "seq": v["seq"], "id": v["id"], "node": home })));
     }
     let mut core = shared.lock();
@@ -1582,17 +1583,24 @@ fn bad(e: anyhow::Error) -> (StatusCode, Json<Value>) {
 async fn messages_send(State(shared): State<Shared>, Json(req): Json<SendMsg>) -> ApiResult {
     // To a peer's pane (`studio/<pane>`), or the agents on a peer's docket
     // (`@S-3`): to that peer, now.
-    let peer = {
+    let (peer, by) = {
         let core = shared.lock();
-        match req.to.split_once('/') {
-            Some((node, rest)) if core.link.roster.as_ref().is_some_and(|r| r.nodes.contains_key(node)) && Some(node) != core.fleet.node() => {
+        let by = crate::fleet::api::by_of(&core, req.block.as_deref());
+        let peer = match req.to.split_once('/') {
+            // A local session of that name keeps its own panes' addresses.
+            Some((node, rest))
+                if core.link.roster.as_ref().is_some_and(|r| r.nodes.contains_key(node))
+                    && Some(node) != core.fleet.node()
+                    && crate::messages::resolve(&core, &req.to, None).is_err() =>
+            {
                 Some((node.to_string(), rest.to_string(), String::new()))
             }
             _ => req.to.strip_prefix('@').and_then(|d| core.link.peer_home(&core.fleet, d).map(|h| (h, req.to.clone(), d.to_string()))),
-        }
+        };
+        (peer, by)
     };
     if let Some((home, to, docket)) = peer {
-        let v = crate::fleet::api::send_live(&shared, &home, &docket, "message", json!({ "kind": "message", "to": to, "subject": req.subject, "body": req.body }))
+        let v = crate::fleet::api::send_live(&shared, &home, &docket, "message", json!({ "kind": "message", "to": to, "subject": req.subject, "body": req.body, "by": by }))
             .await
             .map_err(|(s, m)| fail(s, m))?;
         return Ok(Json(json!({ "sent": true, "node": home, "n": v["n"] })));
