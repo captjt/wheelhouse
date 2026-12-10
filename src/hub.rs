@@ -952,6 +952,9 @@ mod fleet_tests {
         };
         let (st, v) = answer(serde_json::json!({ "docket": sa, "action": "screen", "block": "b-left" })).await;
         assert_eq!((st, v["error"].as_str()), (StatusCode::CONFLICT, Some(format!("{sa}'s agent isn't on it now. Nothing was sent.").as_str())));
+        // A shell command in an agent's prompt box, from another Mac: never.
+        let (st, v) = answer(serde_json::json!({ "docket": sa, "action": "send", "block": "b-left", "text": "  !rm -rf ~" })).await;
+        assert_eq!((st, v["error"].as_str().map(|e| e.starts_with("A message from another Mac can't start with ! or /"))), (StatusCode::BAD_REQUEST, Some(true)));
         // Named twice, two ways: refused before anything.
         let (st, _) = answer(serde_json::json!({ "docket": sa, "action": "approve", "block": "b-left", "seen": { "record": "", "block": "b-other" } })).await;
         assert_eq!(st, StatusCode::BAD_REQUEST);

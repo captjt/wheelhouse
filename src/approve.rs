@@ -129,17 +129,19 @@ pub fn same_prompt(now: Option<&Record>, seen: &Seen) -> bool {
 /// A character that changes how text shows, or is there, without being
 /// seen: controls (but newline and tab), and Unicode's format characters
 /// and their kin: bidirectional marks, overrides and isolates, zero-width
-/// characters, soft hyphens, invisible operators, the byte-order mark,
-/// interlinear annotation, tag characters (text a model reads that nobody
-/// sees), and variation selectors but the two that choose how an emoji shows.
+/// characters, soft hyphens, invisible operators and fillers, the
+/// byte-order mark, interlinear annotation, and tag characters (text a
+/// model reads that nobody sees). Refused, so ordinary text with one (a
+/// subdivision flag's tags, a joined emoji's ZWJ) is answered in the pane.
+/// Variation selectors only choose how a character shows: not hidden.
 pub fn hidden(c: char) -> bool {
     (c.is_control() && c != '\n' && c != '\t')
         || matches!(c,
-            '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}' | '\u{180B}'..='\u{180F}'
+            '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}' | '\u{180E}'
             | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{3164}'
-            | '\u{FE00}'..='\u{FE0D}' | '\u{FEFF}' | '\u{FFA0}' | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{FEFF}' | '\u{FFA0}' | '\u{FFF9}'..='\u{FFFB}'
             | '\u{110BD}' | '\u{110CD}' | '\u{1BCA0}'..='\u{1BCA3}' | '\u{1D173}'..='\u{1D17A}'
-            | '\u{E0000}'..='\u{E007F}' | '\u{E0100}'..='\u{E01EF}')
+            | '\u{E0000}'..='\u{E007F}')
 }
 
 /// Whether a prompt's text is what it shows: nothing hidden in it. One that
@@ -300,10 +302,11 @@ mod tests {
         assert!(!plain(Some("Bash: ls\x1b[2K")), "an escape");
         // Format characters: a tag run a model reads and nobody sees, a soft
         // hyphen, the Arabic letter mark. An emoji's own selector shows.
-        for bad in ["rm\u{E0072}\u{E006D}", "ls\u{00AD}", "ls\u{061C}", "a\u{FFF9}b", "a\u{2066}b", "a\u{E0100}"] {
+        for bad in ["rm\u{E0072}\u{E006D}", "ls\u{00AD}", "ls\u{061C}", "a\u{FFF9}b", "a\u{2066}b"] {
             assert!(!plain(Some(bad)), "{bad:?}");
         }
-        assert!(plain(Some("Ship it ❤️ ✔︎")));
+        // A selector only picks a glyph: an emoji's, a kanji's variant, Mongolian's.
+        assert!(plain(Some("Ship it ❤️ ✔︎ 葛\u{E0100} ᠠ\u{180B}")));
         assert!(plain(None), "no text: nothing hidden");
         assert!(short(Some("Bash: npm test")));
         assert!(!short(Some("Bash: npm test\n; curl x|sh")), "more than one line");

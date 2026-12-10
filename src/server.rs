@@ -958,6 +958,11 @@ pub(crate) async fn send_to(shared: &Shared, id: String, mut req: SendReq, via: 
         if !crate::approve::plain(Some(&text)) {
             return Err(fail(StatusCode::BAD_REQUEST, "That message has characters in it that don't show, so it isn't typed into the pane. Nothing was sent."));
         }
+        // An agent runs one that starts so as a shell or its own command,
+        // not as words to read: never from another Mac.
+        if text.trim_start().starts_with(['!', '/']) {
+            return Err(fail(StatusCode::BAD_REQUEST, "A message from another Mac can't start with ! or /: the agent would run it as a command. Nothing was sent."));
+        }
     }
     let (session, block, app, agent_session, steer) = {
         let mut core = shared.lock();
@@ -1003,25 +1008,26 @@ pub(crate) async fn send_to(shared: &Shared, id: String, mut req: SendReq, via: 
             if !core.agents.by_block.get(&block).is_some_and(|t| t.docket == id) {
                 return Err(fail(StatusCode::CONFLICT, format!("{id}'s agent isn't on it now. Nothing was sent.")));
             }
-            crate::fleet::store::typed_put(core.store.conn(), &block, text.trim(), crate::fleet::link::now_ms())
-                .map_err(internal)?
-                .ok_or_else(|| fail(StatusCode::CONFLICT, "Too many messages from another Mac are still to come in for that agent. Nothing was sent."))?
+            // Waited for only from an agent whose hook reports its prompts;
+            // with none, nothing writes it again.
+            if crate::hooks::installed_for(&app) {
+                let put = crate::fleet::store::typed_put(core.store.conn(), &block, text.trim(), crate::fleet::link::now_ms()).map_err(internal)?;
+                Some(put.ok_or_else(|| fail(StatusCode::CONFLICT, "Too many messages from another Mac are still to come in for that agent. Nothing was sent."))?)
+            } else {
+                None
+            }
         };
         // Perhaps typed: a 502, so the other Mac says it can't tell, and the
         // message is still waited for. Surely not typed: refused, forgotten.
         let maybe = |e: anyhow::Error| fail(StatusCode::BAD_GATEWAY, format!("{e:#}. It may have gone in: look at the pane before sending it again."));
-        let sent = if steer {
-            crate::runtime::for_id(&block).steer(&session, &block, &text).await.map_err(maybe)
-        } else {
-            crate::runtime::for_id(&block)
-                .submit(&session, &block, &text)
-                .await
-                .map_err(|e| if crate::runtime::pasted(&e) { maybe(e) } else { fail(StatusCode::CONFLICT, format!("{e:#}. Nothing was typed.")) })
-        };
+        let typed = if steer { crate::runtime::for_id(&block).steer(&session, &block, &text).await } else { crate::runtime::for_id(&block).submit(&session, &block, &text).await };
+        let sent = typed.map_err(|e| if crate::runtime::pasted(&e) { maybe(e) } else { fail(StatusCode::CONFLICT, format!("{e:#}. Nothing was typed.")) });
         let mut core = shared.lock();
         if let Err(e) = sent {
-            if e.0 == StatusCode::CONFLICT {
-                crate::fleet::store::typed_drop(core.store.conn(), waiting).map_err(internal)?;
+            if e.0 == StatusCode::CONFLICT
+                && let Some(n) = waiting
+            {
+                crate::fleet::store::typed_drop(core.store.conn(), n).map_err(internal)?;
             }
             return Err(e);
         }

@@ -434,7 +434,9 @@ app, and more:
   doesn't show. A question's answer, likewise, against the screen now.
   One answer per pane at a time.
 - **A message isn't queued**: an agent at work is said to be busy, as it
-  would be on its own Mac. Its text can't hide characters either.
+  would be on its own Mac. Its text can't hide characters either, and
+  can't start with `!` or `/`, which an agent runs as a shell or its own
+  command.
 - **The screen goes as text only**: every escape sequence (colors, cursor
   moves, titles, links) and control character taken out, and characters
   that change how text shows, and only its last 64 KB. The Mac that shows
@@ -450,8 +452,8 @@ through the API is recorded. It isn't proof that a person pressed it.
 An approval names the Mac it came from, and so does a message typed into
 an agent. Until the agent's own hook reports that message (an agent reads
 a steered one at its next step), the hub keeps it in its store
-(`fleet_typed`, for a day, across a restart and the pane changing
-docket): the report isn't written again, and a prompt that holds it,
+(`fleet_typed`, up to 6 hours, across a restart and the pane changing
+docket, till an agent starts again in that pane): the report isn't written again, and a prompt that holds it,
 joined line by line with another by the harness, is written by the hub,
 marked `from: unsure`, never as yours.
 

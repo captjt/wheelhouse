@@ -541,6 +541,11 @@ pub fn hook(core: &mut Core, event: &str, app: &str, block: &str, p: &Value) -> 
         ("SessionStart", "resume", Some(s)) => resumed_docket(core, block, s)?,
         _ => None,
     };
+    // An agent started again in this pane (not one that compacted): no
+    // message another Mac typed into the last one is still to come.
+    if event == "SessionStart" && source != "compact" {
+        crate::fleet::store::typed_clear(core.store.conn(), block)?;
+    }
 
     if !core.agents.by_block.contains_key(block) {
         let a = pane_ref(core, block, app, cwd);
@@ -1026,6 +1031,12 @@ mod tests {
         // Nothing outstanding: yours again.
         say(&mut core, "Now mine");
         assert_eq!(notes(&core).last().unwrap().0, "person");
+        // The agent started again in the pane: what the last one was to read isn't waited for.
+        wait(&mut core, "never read");
+        hook(&mut core, "SessionStart", "claude-code", "b1", &json!({ "session_id": "s-2", "source": "compact" })).unwrap();
+        assert_eq!(waiting(&core), 1, "a compacted session still reads it");
+        hook(&mut core, "SessionStart", "claude-code", "b1", &json!({ "session_id": "s-3", "source": "clear" })).unwrap();
+        assert_eq!(waiting(&core), 0);
     }
 
     #[test]

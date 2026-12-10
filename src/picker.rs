@@ -827,10 +827,15 @@ pub async fn answer(shared: &Shared, docket: &str, act: &Act, via: Option<&crate
             }
         }
     }
+    // The first step failed: nothing went in only when it was text refused
+    // before any of it was typed. A key that failed may still have gone in.
     if done.is_empty()
         && let Some(e) = failed
     {
-        return Err(e.context("Nothing was sent"));
+        if matches!(steps.first(), Some(Step::Text(_))) && !runtime::pasted(&e) {
+            return Err(e.context("Nothing was sent"));
+        }
+        return Err(anyhow::Error::new(crate::fleet::answer::MaybeIn(format!("{e:#}. It may have gone in: look at the pane before answering again."))));
     }
 
     // Something went in: say so even if the record can't be written now.

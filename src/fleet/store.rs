@@ -277,7 +277,7 @@ pub struct Peer {
 
 /// How long a message another Mac typed in is waited for from the agent's
 /// own hook: across restarts, and a pane joining or leaving a docket.
-pub const TYPED_FOR_MS: i64 = 24 * 3600 * 1000;
+pub const TYPED_FOR_MS: i64 = 6 * 3600 * 1000;
 /// The most such messages one pane waits for at once.
 pub const TYPED_MAX: i64 = 16;
 
@@ -299,6 +299,12 @@ pub fn typed_waiting(c: &Connection, block: &str, now_ms: i64) -> Result<Vec<(i6
     let mut st = c.prepare_cached("SELECT n, text FROM fleet_typed WHERE block = ?1 AND at >= ?2 ORDER BY n")?;
     let rows = st.query_map(params![block, now_ms - TYPED_FOR_MS], |r| Ok((r.get(0)?, r.get(1)?)))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// All of a pane's: its agent started again, so none of them is to come.
+pub fn typed_clear(c: &Connection, block: &str) -> Result<()> {
+    c.execute("DELETE FROM fleet_typed WHERE block = ?1", params![block])?;
+    Ok(())
 }
 
 /// One of them, reported, or never typed.
