@@ -781,3 +781,14 @@ export function connLine(s: Pick<HubState, "rex" | "runtimes">): { ok: boolean; 
   // Two fit the sidebar's footer as "Herdr · Rex"; the title says it whole.
   return { ok: true, text: on.length > 1 ? on.join(" · ") : `Following ${on[0]}`, title: `Following ${on.join(" and ")}` };
 }
+
+/**
+ * A fresh mark for one press (32 hex digits): sent with an approve, a deny,
+ * a pick or a message, so the same press sent twice (a double tap, a retry)
+ * goes into another Mac's agent once.
+ */
+export function pressNonce(): string {
+  const b = new Uint8Array(16);
+  crypto.getRandomValues(b);
+  return Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+}

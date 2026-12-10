@@ -574,6 +574,10 @@ pub struct Act {
     /// The agent's pane, on a docket with several: its lead when not given.
     #[serde(default)]
     pub block: Option<String>,
+    /// The app's mark for this one press, for another Mac's agent: sent
+    /// twice, it goes in once. Never sent on to that Mac inside the act.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nonce: Option<String>,
     /// When the question you saw was asked: its record's report time, as
     /// the hub gave it with the picker. Asked again since, it's refused.
     #[serde(default)]
@@ -988,6 +992,7 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
     fn act(action: &str, q: &str, n: Option<u8>, label: Option<&str>, text: Option<&str>) -> Act {
         Act {
             block: None,
+            nonce: None,
             since: None,
             question: q.into(),
             review: false,

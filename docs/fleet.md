@@ -435,6 +435,27 @@ app, and more:
 
 - **From a Mac it names**, signed by that Mac's hub key, and taken once:
   the same request again is refused, after a restart too (`fleet_seen`).
+- **Once per press, and only for 30 seconds.** Every answer that acts
+  (approve, deny, a question's answer, a message typed in) carries a
+  nonce and when it expires. The app makes the nonce for each press; the
+  hub makes one when an app doesn't. A nonce this hub has taken from that
+  Mac before is refused, whatever came of it then, after a restart too.
+  So a double tap, or a retry after "can't say whether it went in", goes
+  in once at most. The answer expires at most 30 seconds after its hub
+  sent it, by the clock of the hub that takes it, and is checked again
+  right before a key goes in. A sender whose clock is more than 30 seconds
+  ahead is refused too, since its answer would stay good longer: late
+  means late on the clock of the Mac that runs the agent.
+- **An approval names the prompt, not its words.** Approve and deny go to
+  `/fleet/v1/approve` as `{ask: {docket, block, record, generation},
+  prompt_sha256, answer, nonce, expires}`: the generation is the
+  prompt's report time, and `prompt_sha256` the hash of the words you
+  were shown. This hub reads the prompt from the pane and goes on only if
+  its words hash to that, at that generation. What goes on the record is
+  the prompt as read there. A Mac on an older build that still sends
+  approvals to `/fleet/v1/answer` is refused, naming the Mac to update,
+  and `hello` says the live plane's version (`live`), so a mismatch shows
+  as a banner in Attention before anyone presses anything.
 - **On a docket of its own that it serves** that Mac, never a memory
   docket. Any other docket, or one that doesn't exist, gets the same answer. The pane is one that
   docket tracks now: never one an agent left open (a shell where it ran).

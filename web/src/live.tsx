@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { getText, paneRuntime, post, runtimeOf, runtimeTitle, type ApiError, type Docket, type HubState, type Live } from "./api";
+import { getText, paneRuntime, post, pressNonce, runtimeOf, runtimeTitle, type ApiError, type Docket, type HubState, type Live } from "./api";
 import { addEvent, affects, cursorOf, emptyChange, foldPage, foldState, isEmpty, lastSeq, merge, share, type Change, type Cursored, type Deps, type Paged } from "./follow";
 import { setFleet } from "./fleet";
 import { useToast } from "./ui";
@@ -365,6 +365,7 @@ export function HubProvider({ children }: { children: ReactNode }) {
         updated_at: l.since ?? null,
         msg: l.msg ?? null,
         block: l.block,
+        nonce: pressNonce(),
       }).then(
         (r) => {
           toast(r.cleared ? `${approve ? "Approved" : "Denied"}${l.msg ? `: ${l.msg}` : ""}` : "Sent, but the prompt is still showing. Look at the pane.", r.cleared ? undefined : "error");

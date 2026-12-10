@@ -913,7 +913,16 @@ mod fleet_tests {
                 (status, serde_json::from_slice::<Value>(&got).unwrap_or(Value::Null))
             }
         };
-        let answer = |body: Value| call("POST", "/fleet/v1/answer".into(), body);
+        // What acts carries a fresh nonce and expires in 30 s, as mbp's hub sends it.
+        let fresh = |mut body: Value| {
+            if body["action"] == "send" || body["action"] == "pick" || body.get("ask").is_some() {
+                body["nonce"] = serde_json::json!(crate::fleet::answer::new_nonce());
+                body["expires"] = serde_json::json!(crate::fleet::link::now_ms() + 20_000);
+            }
+            body
+        };
+        let answer = |body: Value| call("POST", "/fleet/v1/answer".into(), fresh(body));
+        let approve = |body: Value| call("POST", "/fleet/v1/approve".into(), body);
         let (st, v) = answer(serde_json::json!({ "docket": s1, "action": "send", "text": "hi" })).await;
         assert_eq!(st, StatusCode::FORBIDDEN, "{v}");
         assert_eq!(v["error"], crate::fleet::answer::not_taken("studio", "mbp"));
@@ -959,8 +968,78 @@ mod fleet_tests {
         let (st, v) = answer(hidden.clone()).await;
         assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
         assert!(v["error"].as_str().unwrap().contains("characters in it that don't show"));
+        // Approve and deny come only in the spec's shape, to their own route.
         let (st, v) = answer(serde_json::json!({ "docket": s1, "action": "approve", "seen": { "record": "", "updated_at": "t", "msg": "ls" } })).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+        let ask = |docket: &str| {
+            fresh(serde_json::json!({ "ask": { "docket": docket, "record": "r1", "generation": "t1" }, "prompt_sha256": crate::approve::prompt_sha256("ls"), "answer": "approve" }))
+        };
+        let (st, v) = approve(ask(&s1)).await;
         assert_eq!((st, v["error"].as_str()), (StatusCode::CONFLICT, Some(format!("{s1} has no pane open").as_str())));
+        // Out of shape, each way: refused before anything.
+        for (k, bad) in [
+            ("answer", serde_json::json!("yes")),
+            ("prompt_sha256", serde_json::json!("ABC")),
+            ("nonce", serde_json::json!("0123")),
+            ("nonce", Value::Null),
+            ("expires", serde_json::json!("soon")),
+            ("msg", serde_json::json!("ls")),
+        ] {
+            let mut b = ask(&s1);
+            b[k] = bad.clone();
+            let (st, v) = approve(b).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{k} = {bad}: {v}");
+        }
+        let mut b = ask(&s1);
+        b["ask"]["generation"] = serde_json::json!("t\u{1b}[2J");
+        assert_eq!(approve(b).await.0, StatusCode::BAD_REQUEST, "a generation with a control character");
+        // Good for longer than 30 s: refused. Expired by this hub's clock: refused, saying so.
+        let mut b = ask(&s1);
+        b["expires"] = serde_json::json!(crate::fleet::link::now_ms() + 31_000);
+        let (st, v) = approve(b).await;
+        assert!(st == StatusCode::CONFLICT && v["error"].as_str().unwrap().starts_with("an answer must expire within 30 s"), "{st} {v}");
+        let late = |body: Value, ago: i64| {
+            let app = app.clone();
+            let (mhub, fid) = (mhub.clone(), fid.clone());
+            async move {
+                let path = "/fleet/v1/approve";
+                let bytes = body.to_string().into_bytes();
+                let mut req = Request::builder().method("POST").uri(path).header("content-type", "application/json");
+                for (k, v) in crate::fleet::wire::sign(&mhub, &fid, "studio", "POST", path, &bytes, crate::fleet::link::now_ms() - ago) {
+                    req = req.header(k, v);
+                }
+                let res = app.oneshot(req.body(Body::from(bytes)).unwrap()).await.unwrap();
+                let status = res.status();
+                let got = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+                (status, serde_json::from_slice::<Value>(&got).unwrap_or(Value::Null))
+            }
+        };
+        let mut b = ask(&s1);
+        b["expires"] = serde_json::json!(crate::fleet::link::now_ms() - 40_000 + 30_000);
+        let (st, v) = late(b, 40_000).await;
+        assert!(st == StatusCode::CONFLICT && v["error"].as_str().unwrap().starts_with("The answer expired 10 s before studio got it"), "{st} {v}");
+        // A sender's clock far ahead: its answer would stay good too long.
+        let mut b = ask(&s1);
+        b["expires"] = serde_json::json!(crate::fleet::link::now_ms() + 60_000 + 30_000);
+        let (st, v) = late(b, -60_000).await;
+        assert!(
+            st == StatusCode::CONFLICT && v["error"].as_str().unwrap().starts_with("The sender's clock is 59 s ahead of studio's")
+                || v["error"].as_str().unwrap().starts_with("The sender's clock is 60 s ahead of studio's"),
+            "{st} {v}"
+        );
+        // A nonce is taken once: the same press again, signed anew, is refused, after a restart of the window too.
+        let b = ask(&s1);
+        let (st, _) = approve(b.clone()).await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        let mut again = b.clone();
+        again["expires"] = serde_json::json!(crate::fleet::link::now_ms() + 25_000);
+        let (st, v) = approve(again).await;
+        assert!(st == StatusCode::CONFLICT && v["error"].as_str().unwrap().starts_with("This answer was sent already"), "{st} {v}");
+        // Not its own, not served, or a memory docket: the same answer as for none at all.
+        for docket in ["D-1", "S-99", mem.as_str()] {
+            let (st, v) = approve(ask(docket)).await;
+            assert_eq!((st, v["error"].as_str()), (StatusCode::NOT_FOUND, Some(format!("nothing at {docket} is served here").as_str())), "{docket}");
+        }
         // A pane that was the docket's agent and was left open (a shell now,
         // not tracked): its screen isn't the peer's to read.
         let sa = {
@@ -985,8 +1064,11 @@ mod fleet_tests {
             assert_eq!((st, v["error"].as_str().map(|e| e.starts_with("A message from another Mac can't start as one"))), (StatusCode::BAD_REQUEST, Some(true)), "{text}");
         }
         // Named twice, two ways: refused before anything.
-        let (st, _) = answer(serde_json::json!({ "docket": sa, "action": "approve", "block": "b-left", "seen": { "record": "", "block": "b-other" } })).await;
+        let (st, _) = answer(serde_json::json!({ "docket": sa, "action": "pick", "block": "b-left", "act": { "action": "next", "block": "b-other" } })).await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
+        // A message with no nonce, or one that's expired: from a Mac on an older build, or late.
+        let (st, v) = call("POST", "/fleet/v1/answer".into(), serde_json::json!({ "docket": sa, "action": "send", "block": "b-left", "text": "hi" })).await;
+        assert!(st == StatusCode::BAD_REQUEST && v["error"].as_str().unwrap().contains("carries a nonce"), "{st} {v}");
         // Each once: the same request again is refused, whatever it asked.
         let mut once = hidden.clone();
         once["n"] = serde_json::json!("once");
@@ -1129,41 +1211,76 @@ mod fleet_tests {
         // whether it went in. Not reached at all: asleep, nothing sent.
         let failing = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let at = failing.local_addr().unwrap();
-        let app = axum::Router::new().route(
-            "/fleet/v1/answer",
-            axum::routing::post(|axum::Json(req): axum::Json<serde_json::Value>| async move {
-                match req["action"].as_str() {
-                    // A reply full of what isn't text.
-                    // A question with something hidden in it, or a plain one with more besides.
-                    Some("picker") if req["block"] == "evil" => (
-                        axum::http::StatusCode::OK,
-                        axum::Json(serde_json::json!({ "picker": { "question": "Pick\u{1b}]0;owned\u{7}", "options": [{ "n": 1, "label": "\u{202E}on" }] } })),
-                    ),
-                    Some("picker") => (
-                        axum::http::StatusCode::OK,
-                        axum::Json(serde_json::json!({ "picker": { "question": "Pick one", "options": [{ "n": 1, "label": "a" }] }, "since": "t", "extra": "\u{1b}[2J" })),
-                    ),
-                    Some("pick") => (
-                        axum::http::StatusCode::OK,
-                        axum::Json(serde_json::json!({ "did": "1", "cleared": "false", "picker": { "question": "Next\u{E0041}" }, "recorded": true, "since": { "x": 1 } })),
-                    ),
-                    Some("screen") => (axum::http::StatusCode::OK, axum::Json(serde_json::json!({ "text": 5, "at": 1 }))),
-                    // Its key may have gone in.
-                    Some("approve") => (axum::http::StatusCode::BAD_GATEWAY, axum::Json(serde_json::json!({ "error": "the key may have gone in" }))),
-                    _ => (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(serde_json::json!({ "error": "typed, then the record failed\u{202E}" }))),
-                }
-            }),
-        );
+        let app = axum::Router::new()
+            .route(
+                "/fleet/v1/answer",
+                axum::routing::post(|axum::Json(req): axum::Json<serde_json::Value>| async move {
+                    match req["action"].as_str() {
+                        // A reply full of what isn't text.
+                        // A question with something hidden in it, or a plain one with more besides.
+                        Some("picker") if req["block"] == "evil" => (
+                            axum::http::StatusCode::OK,
+                            axum::Json(serde_json::json!({ "picker": { "question": "Pick\u{1b}]0;owned\u{7}", "options": [{ "n": 1, "label": "\u{202E}on" }] } })),
+                        ),
+                        Some("picker") => (
+                            axum::http::StatusCode::OK,
+                            axum::Json(serde_json::json!({ "picker": { "question": "Pick one", "options": [{ "n": 1, "label": "a" }] }, "since": "t", "extra": "\u{1b}[2J" })),
+                        ),
+                        Some("pick") => (
+                            axum::http::StatusCode::OK,
+                            axum::Json(serde_json::json!({ "did": "1", "cleared": "false", "picker": { "question": "Next\u{E0041}" }, "recorded": true, "since": { "x": 1 } })),
+                        ),
+                        Some("screen") => (axum::http::StatusCode::OK, axum::Json(serde_json::json!({ "text": 5, "at": 1 }))),
+                        _ => (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(serde_json::json!({ "error": "typed, then the record failed\u{202E}" }))),
+                    }
+                }),
+            )
+            // An approval in the spec's shape; its key may have gone in.
+            .route(
+                "/fleet/v1/approve",
+                axum::routing::post(|axum::Json(req): axum::Json<serde_json::Value>| async move {
+                    let shaped = req["answer"] == "approve"
+                        && req["prompt_sha256"] == crate::approve::prompt_sha256("Run cargo test?")
+                        && req["ask"] == serde_json::json!({ "docket": "S-1", "block": null, "record": "r1", "generation": "t1" })
+                        && req["nonce"].as_str().is_some_and(crate::fleet::answer::nonce_ok)
+                        && req["expires"].as_i64().is_some()
+                        && req.get("msg").is_none();
+                    if shaped {
+                        (axum::http::StatusCode::BAD_GATEWAY, axum::Json(serde_json::json!({ "error": "the key may have gone in" })))
+                    } else {
+                        (axum::http::StatusCode::BAD_REQUEST, axum::Json(serde_json::json!({ "error": format!("out of shape: {req}") })))
+                    }
+                }),
+            );
         tokio::spawn(async move { axum::serve(failing, app).await.unwrap() });
-        let peer = |url: String| crate::fleet::store::Peer { node: "studio".into(), url, journal_id: None, cursor: 0, hello: None, skew_ms: None, last_ok: None, last_error: None };
+        let speaks = Some(serde_json::json!({ "live": crate::fleet::answer::LIVE }));
+        let peer = |url: String| crate::fleet::store::Peer {
+            node: "studio".into(),
+            url,
+            journal_id: None,
+            cursor: 0,
+            hello: speaks.clone(),
+            skew_ms: None,
+            last_ok: None,
+            last_error: None,
+        };
         crate::fleet::store::peer_put(shared.lock().store.conn(), &peer(format!("http://{at}"))).unwrap();
         shared.lock().link.agents.insert("studio".into(), Feed { answers: true, agents: Vec::new() });
         let (st, why) = forward(&shared, &s1, "send", serde_json::json!({ "text": "hi" })).await.unwrap().unwrap_err();
         assert_eq!(st, axum::http::StatusCode::GATEWAY_TIMEOUT, "{why}");
         assert!(why.contains("can't say whether it went in") && !why.contains('\u{202E}'), "{why}");
         assert_eq!(count(&shared, "unknown"), 1);
-        let (st, why) = forward(&shared, &s1, "approve", serde_json::json!({})).await.unwrap().unwrap_err();
+        let seen = serde_json::json!({ "seen": { "record": "r1", "updated_at": "t1", "msg": "Run cargo test?" } });
+        let (st, why) = forward(&shared, &s1, "approve", seen.clone()).await.unwrap().unwrap_err();
         assert!(st == axum::http::StatusCode::GATEWAY_TIMEOUT && why.contains("can't say whether it went in"), "{st} {why}");
+        // A prompt with no words, or a nonce out of shape: refused here, nothing sent.
+        let (st, why) = forward(&shared, &s1, "approve", serde_json::json!({ "seen": { "record": "r1", "updated_at": "t1" } })).await.unwrap().unwrap_err();
+        assert!(st == axum::http::StatusCode::CONFLICT && why.contains("no words to check"), "{st} {why}");
+        let mut odd = seen.clone();
+        odd["seen"]["nonce"] = serde_json::json!("NOT-HEX");
+        let (st, _) = forward(&shared, &s1, "approve", odd).await.unwrap().unwrap_err();
+        assert_eq!(st, axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(count(&shared, "unknown"), 2, "only the one sent is counted");
         assert_eq!(count(&shared, "unknown"), 2);
         // What it answers: only each action's own fields, and only text.
         let said = forward(&shared, &s1, "picker", serde_json::json!({})).await.unwrap().unwrap();
@@ -1177,7 +1294,7 @@ mod fleet_tests {
         assert_eq!(said, serde_json::json!({ "text": null, "at": 1 }));
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         crate::fleet::store::peer_put(shared.lock().store.conn(), &peer(format!("http://{closed}"))).unwrap();
-        let (st, why) = forward(&shared, &s1, "approve", serde_json::json!({})).await.unwrap().unwrap_err();
+        let (st, why) = forward(&shared, &s1, "approve", seen.clone()).await.unwrap().unwrap_err();
         assert_eq!(st, axum::http::StatusCode::SERVICE_UNAVAILABLE, "{why}");
         assert!(why.starts_with("studio is asleep, or off the network: nothing was sent"));
         assert_eq!(count(&shared, "asleep"), 1);

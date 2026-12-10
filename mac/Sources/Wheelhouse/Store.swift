@@ -788,6 +788,14 @@ final class Store {
 
     /// `?block=B`, for a pane action on one of a docket's agents; nothing
     /// for its lead.
+    /// A fresh mark for one press (32 hex digits), sent with an approve, a
+    /// deny, a pick or a message: the same press sent twice goes into
+    /// another Mac's agent once.
+    nonisolated static func pressNonce() -> String {
+        var rng = SystemRandomNumberGenerator()
+        return (0..<16).map { _ in String(format: "%02x", UInt8.random(in: 0...255, using: &rng)) }.joined()
+    }
+
     nonisolated static func blockQuery(_ block: String?) -> String {
         guard let block, !block.isEmpty else { return "" }
         return "?block=" + (block.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: "-._~"))) ?? block)
@@ -820,7 +828,7 @@ final class Store {
     /// Answer the prompt as it was shown: the hub refuses if what waits in
     /// the pane now is a different prompt.
     func answer(_ id: String, record: String, since: String?, msg: String?, approve: Bool, block: String? = nil) async {
-        var body: [String: Any] = ["record": record, "updated_at": since ?? NSNull(), "msg": msg ?? NSNull()]
+        var body: [String: Any] = ["record": record, "updated_at": since ?? NSNull(), "msg": msg ?? NSNull(), "nonce": Self.pressNonce()]
         if let block, !block.isEmpty { body["block"] = block }
         guard let r = await act("/api/dockets/\(id)/\(approve ? "approve" : "deny")", body) else { return }
         if r["cleared"].bool {
@@ -837,14 +845,16 @@ final class Store {
 
     /// Answer it: the hub checks the pane still shows what you saw.
     func pick(_ id: String, _ body: [String: Any]) async -> JSON? {
-        await act("/api/dockets/\(id)/pick", body)
+        var body = body
+        body["nonce"] = Self.pressNonce()
+        return await act("/api/dockets/\(id)/pick", body)
     }
 
     /// Message an agent on the docket: that block's, or the lead.
     /// `steer`: while it works, send it now, for it to read at its next
     /// step, instead of queuing it for the turn's end.
     func send(_ id: String, _ text: String, block: String? = nil, steer: Bool = false) async -> Bool {
-        var body: [String: Any] = ["text": text, "queue": true, "steer": steer]
+        var body: [String: Any] = ["text": text, "queue": true, "steer": steer, "nonce": Self.pressNonce()]
         if let block, !block.isEmpty { body["block"] = block }
         guard let r = await act("/api/dockets/\(id)/send", body) else { return false }
         if r["steered"].bool { toast("Sent: it reads it at its next step") }

@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { agentLabel, agentsOn, appName, get, openLabel, paneRuntime, post, runtimeOf, runtimeTitle, staleBadge, staleReason, type Live } from "./api";
+import { agentLabel, agentsOn, appName, get, openLabel, paneRuntime, post, pressNonce, runtimeOf, runtimeTitle, staleBadge, staleReason, type Live } from "./api";
 import { AppAvatar, IconEye, IconTerminal, IconX, LiveIcon, TitleText, liveWord } from "./icons";
 import { useHub } from "./live";
 import { QuestionPicker } from "./Picker";
@@ -159,7 +159,7 @@ function PaneSheet({ id, block, onClose }: { id: string; block?: string; onClose
     const t = text.trim();
     if (!t || busy || why || (steer && !canSteer)) return;
     setBusy(true);
-    post<{ queued?: number; steered?: boolean }>(`/api/dockets/${id}/send`, { text: t, queue: true, steer, block: agent?.block }).then(
+    post<{ queued?: number; steered?: boolean }>(`/api/dockets/${id}/send`, { text: t, queue: true, steer, block: agent?.block, nonce: pressNonce() }).then(
       (r) => {
         setText("");
         setBusy(false);

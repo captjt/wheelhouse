@@ -24,6 +24,23 @@ pub struct Seen {
     /// The agent's pane, on a docket with several: its lead when not given.
     #[serde(default)]
     pub block: Option<String>,
+    /// The hex sha256 of the prompt's text ([`prompt_sha256`]), as another
+    /// Mac's hub sends it in place of the text: the prompt read now must
+    /// hash to it.
+    #[serde(default)]
+    pub prompt_sha256: Option<String>,
+    /// The app's mark for this one press (32 hex digits): an answer for
+    /// another Mac's agent with a mark already used there is refused, so a
+    /// press sent twice goes in once. The hub makes one when it's missing.
+    #[serde(default)]
+    pub nonce: Option<String>,
+}
+
+/// The hex sha256 of a prompt's text: what another Mac's hub sends to say
+/// which prompt you saw.
+pub fn prompt_sha256(msg: &str) -> String {
+    use sha2::Digest;
+    crate::record::hex::encode(&sha2::Sha256::digest(msg.as_bytes()))
 }
 
 /// Keys that answer a permission prompt: `(approve, deny)`.
@@ -123,7 +140,13 @@ fn describe(r: Option<&Record>) -> String {
 /// with no time can't be told from a later one with the same words, so it
 /// never matches.
 pub fn same_prompt(now: Option<&Record>, seen: &Seen) -> bool {
-    now.is_some_and(|r| r.state == "blocked" && r.kind.as_deref() == Some("permission") && r.msg == seen.msg && r.updated_at.is_some() && r.updated_at == seen.updated_at)
+    // Its words: the text you saw, or (from another Mac) the hash of it,
+    // over a prompt that has words. Both, when both are given.
+    let words = |r: &Record| match &seen.prompt_sha256 {
+        Some(h) => r.msg.as_deref().is_some_and(|m| prompt_sha256(m) == *h) && (seen.msg.is_none() || r.msg == seen.msg),
+        None => r.msg == seen.msg,
+    };
+    now.is_some_and(|r| r.state == "blocked" && r.kind.as_deref() == Some("permission") && words(r) && r.updated_at.is_some() && r.updated_at == seen.updated_at)
 }
 
 /// A character that changes how text shows, or is there, without being
@@ -215,6 +238,12 @@ pub async fn answer(shared: &Shared, docket: &str, approve: bool, seen: &Seen, v
     if !same_prompt(now, seen) {
         bail!("The prompt changed since you saw it: it's now {}. Nothing was sent.", describe(now));
     }
+    // What goes on the record is the prompt as read now, which is the one
+    // you saw; from another Mac only its hash came, so it's checked here too.
+    let live_msg = now.and_then(|r| r.msg.clone());
+    if !plain(live_msg.as_deref()) {
+        bail!("That prompt has characters in it that don't show, so what you'd approve isn't what you read. Answer it in {where_}.");
+    }
     let waiting = records.iter().filter(|r| r.state == "blocked").count().max(mirrored);
     if waiting > 1 {
         bail!("{waiting} prompts are waiting in that pane, so a key could answer the wrong one. Answer it in {where_}.");
@@ -252,7 +281,7 @@ pub async fn answer(shared: &Shared, docket: &str, approve: bool, seen: &Seen, v
         if let Some(v) = via {
             v.mark(&mut data);
         }
-        match core.append(docket, "approval", &Who::Hub, seen.msg.clone(), data) {
+        match core.append(docket, "approval", &Who::Hub, live_msg, data) {
             Ok(_) => true,
             Err(e) => {
                 say!("{docket}: the {verb} went in, but wasn't recorded: {e:#}");
@@ -283,7 +312,7 @@ mod tests {
 
     #[test]
     fn only_the_prompt_you_saw_is_answered() {
-        let seen = Seen { record: String::new(), updated_at: Some("t1".into()), msg: Some("Bash: ls".into()), block: None };
+        let seen = Seen { record: String::new(), updated_at: Some("t1".into()), msg: Some("Bash: ls".into()), block: None, prompt_sha256: None, nonce: None };
         assert!(same_prompt(Some(&rec("blocked", Some("permission"), "Bash: ls", "t1")), &seen));
         assert!(!same_prompt(Some(&rec("blocked", Some("permission"), "Bash: rm -rf /", "t1")), &seen), "another command");
         assert!(!same_prompt(Some(&rec("blocked", Some("permission"), "Bash: ls", "t2")), &seen), "asked again since");
@@ -293,6 +322,23 @@ mod tests {
         // No time on either: a later prompt with the same words can't be told apart.
         let untimed = Seen { updated_at: None, ..seen };
         assert!(!same_prompt(Some(&Record { updated_at: None, ..rec("blocked", Some("permission"), "Bash: ls", "t1") }), &untimed));
+    }
+
+    /// From another Mac only the prompt's hash comes: the prompt read now
+    /// must hash to it, have words, and be the same generation.
+    #[test]
+    fn a_prompt_seen_on_another_mac_is_matched_by_its_hash() {
+        let hashed = |h: String| Seen { record: String::new(), updated_at: Some("t1".into()), msg: None, block: None, prompt_sha256: Some(h), nonce: None };
+        let seen = hashed(prompt_sha256("Bash: ls"));
+        assert!(same_prompt(Some(&rec("blocked", Some("permission"), "Bash: ls", "t1")), &seen));
+        assert!(!same_prompt(Some(&rec("blocked", Some("permission"), "Bash: ls ", "t1")), &seen), "one byte more");
+        assert!(!same_prompt(Some(&rec("blocked", Some("permission"), "Bash: ls", "t2")), &seen), "asked again since");
+        assert!(!same_prompt(Some(&Record { msg: None, ..rec("blocked", Some("permission"), "", "t1") }), &hashed(prompt_sha256(""))), "a prompt with no words");
+        assert!(!same_prompt(Some(&rec("blocked", Some("permission"), "Bash: ls", "t1")), &hashed("BAD".into())));
+        // Both given: both must match.
+        let both = Seen { msg: Some("Bash: rm".into()), ..hashed(prompt_sha256("Bash: ls")) };
+        assert!(!same_prompt(Some(&rec("blocked", Some("permission"), "Bash: ls", "t1")), &both));
+        assert_eq!(prompt_sha256("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
     }
 
     #[test]

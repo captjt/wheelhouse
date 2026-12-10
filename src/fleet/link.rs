@@ -817,6 +817,20 @@ pub fn compare(me: &Value, peer: &Value, node: &str) -> (Option<String>, bool) {
     if n(peer, "protocol") != n(me, "protocol") {
         return (Some(format!("{node} speaks fleet protocol {}, this Mac {}: not followed until both run the same build", n(peer, "protocol"), n(me, "protocol"))), true);
     }
+    // Answers between them (approve, a pick, a message typed in) are
+    // refused until both speak the same live plane: said, so it's no
+    // surprise. An older hub doesn't say it at all (1).
+    let live = |v: &Value| v["live"].as_u64().unwrap_or(1);
+    if live(peer) != live(me) {
+        return (
+            Some(format!(
+                "{node} answers prompts across Macs in an older or newer way than this Mac (live {} here, {} there): answers between them are refused until both run the same build",
+                live(me),
+                live(peer)
+            )),
+            false,
+        );
+    }
     if n(peer, "fold") != n(me, "fold") {
         return (Some(format!("{node} is on fold {}, this Mac on fold {}", n(peer, "fold"), n(me, "fold"))), false);
     }
@@ -840,6 +854,7 @@ pub fn hello(core: &Core) -> Result<Value> {
         "fold": crate::record::fold::VERSION,
         "memory": crate::memory::VERSION,
         "protocol": super::wire::PROTOCOL,
+        "live": super::answer::LIVE,
         "journal_id": fs::journal_id(conn)?,
         "journal": fs::journal_head(conn)?,
         "log": r.seq,
@@ -929,5 +944,10 @@ mod tests {
         assert_eq!((b.as_deref(), stop), (Some("studio is on fold 3, this Mac on fold 4"), false));
         assert!(compare(&me, &json!({ "protocol": 2, "fold": 4, "memory": "4", "commit": "abc" }), "studio").1);
         assert!(compare(&me, &json!({ "protocol": 1, "fold": 4, "memory": "4", "commit": "def" }), "studio").0.unwrap().contains("build def"));
+        // A peer that answers prompts the older way (it doesn't say `live`): said, still followed.
+        let now = json!({ "protocol": 1, "fold": 4, "memory": "4", "commit": "abc", "live": 2 });
+        let (b, stop) = compare(&now, &me, "studio");
+        assert!(!stop && b.unwrap().contains("live 2 here, 1 there"));
+        assert_eq!(compare(&now, &now, "studio"), (None, false));
     }
 }

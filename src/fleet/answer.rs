@@ -41,9 +41,67 @@ const MAX_FEED: usize = 4 << 20;
 const MAX_REPLY: usize = 4 << 20;
 /// The most an answer this hub takes from a peer may be.
 pub const MAX_ASK: usize = 64 << 10;
-/// The actions a peer may take on this Mac's agents, and the reads that go
-/// with them (a question's options, the pane's screen).
-pub const ACTIONS: &[&str] = &["approve", "deny", "picker", "pick", "send", "screen"];
+/// The actions a peer may take on this Mac's agents through
+/// `/fleet/v1/answer`, and the reads that go with them (a question's
+/// options, the pane's screen). Approve and deny go to `/fleet/v1/approve`.
+pub const ACTIONS: &[&str] = &["picker", "pick", "send", "screen"];
+
+/// The live plane's version, in `hello` (`live`): 2 has `/fleet/v1/approve`
+/// and a nonce and expiry on every answer that acts. A hub sends answers
+/// only to a peer that says it speaks this one.
+pub const LIVE: u64 = 2;
+
+/// The longest an answer from another Mac stays good: from when its hub
+/// sent it, and by the clock of the hub that takes it (Spec: "Approving
+/// across Macs").
+pub const EXPIRES_MS: i64 = 30_000;
+
+/// A fresh mark for one answer: 16 random bytes, in hex.
+pub fn new_nonce() -> String {
+    let seed = ed25519_compact::Seed::generate();
+    crate::record::hex::encode(&seed[..16])
+}
+
+/// Whether a nonce is one this hub reads: 32 lowercase hex digits.
+pub fn nonce_ok(n: &str) -> bool {
+    n.len() == 32 && n.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Whether an answer sent at `sent` (the sending hub's `x-wh-time`) that
+/// expires at `expires` may still go in at `now`, by this hub's clock:
+/// it expires within [`EXPIRES_MS`] of its sending, hasn't, and wasn't
+/// sent by a clock so far ahead of this one that it would stay good longer.
+/// `Err` says why not, for the Mac that sent it.
+pub fn fresh(me: &str, sent: i64, expires: i64, now: i64) -> std::result::Result<(), String> {
+    // Every difference saturates: the numbers are a peer's.
+    let span = expires.saturating_sub(sent);
+    if span <= 0 || span > EXPIRES_MS {
+        return Err(format!("an answer must expire within {} s of its sending: nothing was sent", EXPIRES_MS / 1000));
+    }
+    let off = sent.saturating_sub(now);
+    if now > expires {
+        let late = now.saturating_sub(expires) / 1000;
+        // Well past what a slow network explains: the clocks, most likely.
+        let clock = if off.saturating_abs() > 2 * EXPIRES_MS { format!(" The two Macs' clocks differ: the sender's is {}.", clock_words(off, me)) } else { String::new() };
+        return Err(format!("The answer expired {late} s before {me} got it, so it wasn't taken: nothing was sent. Answer again if the prompt still waits.{clock}"));
+    }
+    if off > EXPIRES_MS {
+        return Err(format!(
+            "The sender's clock is {}, so this answer could stay good too long: nothing was sent. Set the Macs' clocks right, or answer it on {me}.",
+            clock_words(off, me)
+        ));
+    }
+    Ok(())
+}
+
+/// How far a sender's clock is from `me`'s: `59 s ahead of studio's`.
+fn clock_words(off: i64, me: &str) -> String {
+    let w = super::wire::skew_words(off);
+    match w.strip_suffix(" ahead") {
+        Some(n) => format!("{n} ahead of {me}'s"),
+        None => format!("{} behind {me}'s", w.trim_end_matches(" behind")),
+    }
+}
 
 /// What an agent acts on instead of reading, at the start of what's typed
 /// at its prompt: `!` runs a shell command (Claude Code, Codex, Antigravity,
@@ -89,6 +147,9 @@ pub struct Via {
     /// `{type: person}`, or `{type: agent, app}`: the peer's word, kept as
     /// said, never taken as an actor here.
     pub by: Value,
+    /// When it stops being good, by this hub's clock (Unix ms): checked
+    /// again right before a key goes in.
+    pub expires: Option<i64>,
 }
 
 impl Via {
@@ -96,6 +157,9 @@ impl Via {
     /// `fleet.answer` and `fleet.serve` may have changed while it waited on
     /// the pane's runtime.
     pub fn still(&self, core: &Core, docket: &str, block: &str) -> std::result::Result<(), String> {
+        if self.expires.is_some_and(|e| link::now_ms() > e) {
+            return Err("The answer expired while this Mac read the pane: nothing was sent. Answer again if the prompt still waits.".to_string());
+        }
         let served = AgentsServed::now(core).is_ok_and(|s| s.has(core, docket));
         if !(takes_from(core, &self.node) && served) {
             return Err(format!("{} doesn't take this answer any more: nothing was sent", core.fleet.node().unwrap_or("this Mac")));
@@ -552,26 +616,76 @@ fn shown(s: &str) -> String {
     t.trim().to_string()
 }
 
-/// An action on one of a peer's dockets (`action` of [`ACTIONS`]), sent to
-/// its hub now. `None` when the docket isn't a peer's: this Mac's own, the
-/// caller does it here. A peer that doesn't take answers from this Mac is
-/// refused here, saying how it could; one asleep is a plain 503. Every
-/// action that acts (not a read) is counted with what became of it.
+/// Whether a peer's hub takes answers in the shape this one sends: its
+/// `hello` says the live plane's version.
+pub fn speaks_live(core: &Core, node: &str) -> bool {
+    super::store::peers(core.store.conn())
+        .unwrap_or_default()
+        .into_iter()
+        .find(|p| p.node == node)
+        .and_then(|p| p.hello)
+        .and_then(|h| h["live"].as_u64())
+        .is_some_and(|v| v >= LIVE)
+}
+
+/// An action on one of a peer's dockets (`approve`, `deny`, or one of
+/// [`ACTIONS`]), sent to its hub now. `None` when the docket isn't a
+/// peer's: this Mac's own, the caller does it here. A peer that doesn't
+/// take answers from this Mac is refused here, saying how it could; one
+/// asleep is a plain 503. Every action that acts (not a read) carries a
+/// nonce (the app's, or one made here) and expires in [`EXPIRES_MS`], and
+/// is counted with what became of it.
 pub async fn forward(shared: &Shared, docket: &str, action: &str, mut payload: Value) -> Option<std::result::Result<Value, (StatusCode, String)>> {
+    let acts = !matches!(action, "picker" | "screen");
     let home = {
         let core = shared.lock();
         let home = core.link.peer_home(&core.fleet, docket)?;
         if !takes_answers(&core, &home) {
             return Some(Err((StatusCode::CONFLICT, crate::agents::peer_refusal(&core, &home, docket))));
         }
+        if acts && !speaks_live(&core, &home) {
+            return Some(Err((
+                StatusCode::CONFLICT,
+                format!("{home} runs an older Wheelhouse that doesn't take this Mac's answers: update {home}, or answer it there. Nothing was sent."),
+            )));
+        }
         home
     };
-    payload["docket"] = json!(docket);
-    payload["action"] = json!(action);
     // From this Mac's API: the apps, yours (agents never answer prompts).
-    payload["by"] = json!({ "type": "person" });
-    let acts = !matches!(action, "picker" | "screen");
-    let (r, outcome) = ask(shared, &home, docket, &payload).await;
+    let by = json!({ "type": "person" });
+    // The app's mark for the press, or one made now; and the time it stops being good.
+    let nonce = payload["nonce"].as_str().or(payload["seen"]["nonce"].as_str()).or(payload["act"]["nonce"].as_str()).map(str::to_string);
+    let nonce = match nonce {
+        Some(n) if nonce_ok(&n) => n,
+        Some(_) => return Some(Err((StatusCode::BAD_REQUEST, "an answer's nonce is 32 lowercase hex digits".to_string()))),
+        None => new_nonce(),
+    };
+    let expires = link::now_ms() + EXPIRES_MS;
+    let (path, body) = if matches!(action, "approve" | "deny") {
+        let seen = &payload["seen"];
+        // Only the prompt's hash goes: the other Mac reads its words from the pane.
+        let Some(msg) = seen["msg"].as_str() else {
+            return Some(Err((StatusCode::CONFLICT, format!("That prompt has no words to check, so it isn't answered from this Mac: answer it on {home}. Nothing was sent."))));
+        };
+        let ask = json!({ "docket": docket, "block": seen["block"], "record": seen["record"], "generation": seen["updated_at"] });
+        let body = json!({ "ask": ask, "prompt_sha256": crate::approve::prompt_sha256(msg), "answer": action, "nonce": nonce, "expires": expires, "by": by });
+        ("/fleet/v1/approve", body)
+    } else {
+        payload["docket"] = json!(docket);
+        payload["action"] = json!(action);
+        payload["by"] = by;
+        if acts {
+            payload["nonce"] = json!(nonce);
+            payload["expires"] = json!(expires);
+            if let Some(a) = payload.get_mut("act").and_then(Value::as_object_mut) {
+                a.remove("nonce");
+            }
+        } else if let Some(o) = payload.as_object_mut() {
+            o.remove("nonce");
+        }
+        ("/fleet/v1/answer", payload)
+    };
+    let (r, outcome) = ask(shared, &home, docket, action, path, &body).await;
     if acts {
         let _ = super::store::count_write(shared.lock().store.conn(), docket, &home, action, "answer", outcome);
         if outcome == "sent" {
@@ -584,9 +698,9 @@ pub async fn forward(shared: &Shared, docket: &str, action: &str, mut payload: V
 /// What became of an answer sent to a peer: `sent`, `asleep` (never
 /// reached: nothing went), `refused` (it said no before anything went in),
 /// or `unknown` (it may have gone in: look before answering again).
-async fn ask(shared: &Shared, home: &str, docket: &str, payload: &Value) -> (std::result::Result<Value, (StatusCode, String)>, &'static str) {
+async fn ask(shared: &Shared, home: &str, docket: &str, action: &str, path: &str, payload: &Value) -> (std::result::Result<Value, (StatusCode, String)>, &'static str) {
     let unknown = |why: &str| (StatusCode::GATEWAY_TIMEOUT, format!("{home} {why}, so this Mac can't say whether it went in: look at {docket} again before answering again"));
-    let req = match super::follow::request(shared, home, "POST", "/fleet/v1/answer", Some(payload)) {
+    let req = match super::follow::request(shared, home, "POST", path, Some(payload)) {
         Ok(r) => r,
         Err(e) => return (Err((StatusCode::CONFLICT, format!("{e:#}"))), "refused"),
     };
@@ -623,7 +737,6 @@ async fn ask(shared: &Shared, home: &str, docket: &str, payload: &Value) -> (std
         return (Err((code, format!("{home}: {}", said()))), "refused");
     }
     let Value::Object(mut o) = v else { return (Err(unknown("answered with something that isn't JSON")), "unknown") };
-    let action = payload["action"].as_str().unwrap_or_default();
     let keep = reply_keys(action);
     o.retain(|k, _| keep.contains(&k.as_str()));
     // Each of the type the apps read it as: a flag is true or false, never
@@ -725,7 +838,7 @@ mod tests {
     #[test]
     fn who_sent_an_answer_is_kept_beside_the_entry_not_as_its_writer() {
         let mut data = json!({ "decision": "approve", "by": "you" });
-        Via { node: "mbp".into(), by: json!({ "type": "person" }) }.mark(&mut data);
+        Via { node: "mbp".into(), by: json!({ "type": "person" }), expires: None }.mark(&mut data);
         assert_eq!(data, json!({ "decision": "approve", "by": "you", "from": "fleet", "node": "mbp", "sent_by": { "type": "person" } }));
     }
 
@@ -745,6 +858,39 @@ mod tests {
         assert_eq!(screen_text("a\u{9d}0;title\u{9c}b\u{90}q\u{1b}\\c"), "abc");
         assert_eq!(screen_text("x\u{1b}]0;never ended\nthe rest\n\u{1b}[31"), "x\nthe rest\n");
         assert_eq!(screen_text("tags\u{E0041}\u{E0042} gone\u{00AD}"), "tags gone");
+    }
+
+    /// An answer is good for at most 30 s from its sending, by the clock of
+    /// the hub that takes it, and a sender's clock far ahead can't stretch it.
+    #[test]
+    fn an_answer_is_good_for_thirty_seconds_by_the_owners_clock() {
+        let t = 1_000_000;
+        assert!(fresh("studio", t, t + 30_000, t + 30_000).is_ok(), "the edge");
+        assert!(fresh("studio", t, t + 1, t).is_ok());
+        assert!(fresh("studio", t, t + 30_001, t).unwrap_err().starts_with("an answer must expire within 30 s"));
+        assert!(fresh("studio", t, t, t).is_err(), "expires as it's sent");
+        assert!(fresh("studio", t, t - 5, t).is_err(), "expires before it's sent");
+        assert_eq!(
+            fresh("studio", t, t + 30_000, t + 41_000).unwrap_err(),
+            "The answer expired 11 s before studio got it, so it wasn't taken: nothing was sent. Answer again if the prompt still waits."
+        );
+        // The sender's clock 2 min behind: expired, and the clocks named.
+        assert!(fresh("studio", t - 120_000, t - 90_000, t).unwrap_err().ends_with("the sender's is 2 min behind studio's."));
+        // Ahead by 31 s: it would be good for 61 s here.
+        assert!(fresh("studio", t + 31_000, t + 61_000, t).unwrap_err().starts_with("The sender's clock is 31 s ahead of studio's"));
+        assert!(fresh("studio", t + 29_000, t + 59_000, t).is_ok(), "within the slack");
+        for (sent, exp, now) in [(i64::MIN, i64::MAX, 0), (i64::MAX, i64::MIN, 0), (0, i64::MAX, i64::MIN)] {
+            assert!(fresh("studio", sent, exp, now).is_err(), "{sent} {exp} {now}");
+        }
+    }
+
+    #[test]
+    fn a_nonce_is_32_lowercase_hex_digits_and_fresh_each_time() {
+        let (a, b) = (new_nonce(), new_nonce());
+        assert!(nonce_ok(&a) && nonce_ok(&b) && a != b);
+        for bad in ["", "0123", &a.to_uppercase(), &format!("{a}0"), &a.replacen(&a[..1], "g", 1)] {
+            assert!(!nonce_ok(bad), "{bad}");
+        }
     }
 
     #[test]

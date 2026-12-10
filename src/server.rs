@@ -913,6 +913,10 @@ pub(crate) struct SendReq {
     /// (Claude Code, Codex, Antigravity), instead of when the turn ends.
     #[serde(default)]
     pub(crate) steer: bool,
+    /// The app's mark for this one send, for another Mac's agent: sent
+    /// twice, it's typed once.
+    #[serde(default)]
+    pub(crate) nonce: Option<String>,
 }
 
 /// Take back a prompt queued for the agent, before it goes in.
@@ -930,7 +934,7 @@ async fn unqueue(State(shared): State<Shared>, Path((id, q)): Path<(String, i64)
 /// turns (see `agents::can_send`).
 async fn send(State(shared): State<Shared>, Path(id): Path<String>, Json(req): Json<SendReq>) -> ApiResult {
     // Another Mac's agent: typed in by its hub, if it takes that from this one.
-    if let Some(r) = crate::fleet::answer::forward(&shared, &id, "send", json!({ "text": req.text, "steer": req.steer, "block": req.block })).await {
+    if let Some(r) = crate::fleet::answer::forward(&shared, &id, "send", json!({ "text": req.text, "steer": req.steer, "block": req.block, "nonce": req.nonce })).await {
         return relay(r);
     }
     send_to(&shared, id, req, None).await
@@ -1191,7 +1195,7 @@ async fn run_command_with(shared: &Shared, id: String, cmd: crate::compose::Comm
                 // An agent on another machine can't open a path on this Mac: its images are named.
                 let elsewhere = !images.is_empty() && crate::hosts::elsewhere(&shared.lock(), &block).is_some();
                 let text = if elsewhere { crate::images::with_block(&text, &crate::images::block_elsewhere(&images)) } else { here.clone() };
-                let r = send_to(shared, id.clone(), SendReq { text, queue: true, block: Some(block), steer: false }, None).await;
+                let r = send_to(shared, id.clone(), SendReq { text, queue: true, block: Some(block), steer: false, nonce: None }, None).await;
                 sent.push(match r {
                     Ok(Json(v)) => json!({ "to": shown, "ok": true, "queued": v["queued"].is_number() }),
                     Err((_, Json(e))) => json!({ "to": shown, "ok": false, "error": e["error"] }),
