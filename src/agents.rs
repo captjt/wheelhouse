@@ -618,38 +618,46 @@ pub fn hook(core: &mut Core, event: &str, app: &str, block: &str, p: &Value) -> 
                 claim(core, block, s, "startup")?;
             }
             let docket = core.agents.by_block[block].docket.clone();
-            // A message another Mac's hub typed into this pane (`fleet.answer`):
-            // on the record already, as the hub's. Its report isn't written
-            // again; one that holds it (joined with another by the harness)
-            // is written by the hub, never as you. Kept in the store, so
-            // neither a restart nor the pane changing docket makes it yours.
-            let waiting = crate::fleet::store::typed_waiting(core.store.conn(), block, crate::fleet::link::now_ms())?;
-            if let Some((n, _)) = waiting.iter().find(|(_, p)| p.trim() == prompt.trim()) {
-                crate::fleet::store::typed_drop(core.store.conn(), *n)?;
-                return Ok(json!({ "docket": docket }));
-            }
-            let held: Vec<i64> = waiting.iter().filter(|(_, p)| holds(prompt, p)).map(|(n, _)| *n).collect();
-            if !held.is_empty() {
-                for n in held {
-                    crate::fleet::store::typed_drop(core.store.conn(), n)?;
-                }
-                core.append(
-                    &docket,
-                    "note",
-                    &Who::Hub,
-                    Some(prompt.to_string()),
-                    json!({ "via": "prompt", "session": session, "block": block, "from": "unsure", "why": "it holds a message another Mac typed in" }),
-                )?;
-                return Ok(json!({ "docket": docket }));
-            }
+            // Yours, typed from this Mac's app and on the record already.
             if let Some(t) = core.agents.by_block.get_mut(block)
                 && t.pending_prompt.as_deref() == Some(prompt)
             {
                 t.pending_prompt = None;
                 return Ok(json!({ "docket": docket }));
             }
+            // A message another Mac's hub typed into this pane (`fleet.answer`),
+            // kept in the store, so neither a restart nor the pane changing
+            // docket makes it yours. Its report is written by the hub, never
+            // as you: once, by the hub that typed it, or here if that didn't
+            // get to write it (a failure after the text went in).
+            let waiting = crate::fleet::store::typed_waiting(core.store.conn(), block, crate::fleet::link::now_ms())?;
+            let base = json!({ "via": "prompt", "session": session, "block": block });
+            let with = |extra: &Value| {
+                let mut d = base.clone();
+                if let (Some(o), Some(e)) = (d.as_object_mut(), extra.as_object()) {
+                    o.extend(e.iter().map(|(k, v)| (k.clone(), v.clone())));
+                }
+                d
+            };
+            if let Some(t) = waiting.iter().find(|t| t.text.trim() == prompt.trim()) {
+                crate::fleet::store::typed_drop(core.store.conn(), t.n)?;
+                if !t.recorded {
+                    let mut d = with(&t.via);
+                    d["why"] = json!("typed in from another Mac; its hub didn't get to write it");
+                    core.append(&docket, "note", &Who::Hub, Some(prompt.to_string()), d)?;
+                }
+                return Ok(json!({ "docket": docket }));
+            }
+            let held: Vec<&crate::fleet::store::Typed> = waiting.iter().filter(|t| holds(prompt, &t.text)).collect();
+            for t in &held {
+                crate::fleet::store::typed_drop(core.store.conn(), t.n)?;
+            }
             if prompt.starts_with("[rex-inbox]") || prompt.starts_with("[wheelhouse]") {
                 core.append(&docket, "note", &Who::Hub, Some(prompt.to_string()), json!({ "via": "message", "block": block }))?;
+            } else if !held.is_empty() {
+                let nodes: Vec<&Value> = held.iter().map(|t| &t.via["node"]).collect();
+                let d = with(&json!({ "from": "unsure", "nodes": nodes, "why": "it holds a message another Mac typed in" }));
+                core.append(&docket, "note", &Who::Hub, Some(prompt.to_string()), d)?;
             } else {
                 note_prompt(core, &docket, prompt, session, Some(block), None)?;
             }
@@ -989,20 +997,36 @@ mod tests {
     }
 
     /// A message another Mac's hub typed in is on the record as the hub's:
-    /// the agent's hook reporting it isn't written again, and while one is
-    /// still to come in, nothing from that pane is written as yours (it
-    /// could be that message, joined or reworded).
+    /// the agent's hook reporting it isn't written again (or is written, as
+    /// that Mac's, if its hub didn't get to), a prompt that holds it is the
+    /// hub's, and nothing of it is ever written as yours.
     #[test]
     fn another_macs_message_is_never_written_as_yours() {
         let mut core = test_core();
         agent_pane(&mut core, "b1", Some("idle"));
         reconcile(&mut core, ["b1".to_string()]);
-        let d = docket_of(&core, "b1").expect("a docket");
         hook(&mut core, "SessionStart", "claude-code", "b1", &json!({ "session_id": "s-1", "source": "startup" })).unwrap();
+        // On the docket the pane is on now: tracked again, it may be another.
         let notes = |core: &Core| -> Vec<(String, String)> {
-            core.store.entries(&d).unwrap().iter().filter_map(|s| s.entry().ok()).filter(|e| e.kind == "note").map(|e| (e.actor.typ, e.body.unwrap_or_default())).collect()
+            core.store
+                .entries(&docket_of(core, "b1").unwrap())
+                .unwrap()
+                .iter()
+                .filter_map(|s| s.entry().ok())
+                .filter(|e| e.kind == "note")
+                .map(|e| (e.actor.typ, e.body.unwrap_or_default()))
+                .collect()
         };
-        let wait = |core: &mut Core, text: &str| crate::fleet::store::typed_put(core.store.conn(), "b1", text, crate::fleet::link::now_ms()).unwrap().unwrap();
+        let typed = |core: &mut Core, text: &str| {
+            crate::fleet::store::typed_put(core.store.conn(), "b1", text, &json!({ "from": "fleet", "node": "mbp", "sent_by": { "type": "person" } }), crate::fleet::link::now_ms())
+                .unwrap()
+                .unwrap()
+        };
+        // Typed and written on the record by the hub that typed it.
+        let wait = |core: &mut Core, text: &str| {
+            let n = typed(core, text);
+            crate::fleet::store::typed_recorded(core.store.conn(), n).unwrap();
+        };
         let waiting = |core: &Core| crate::fleet::store::typed_waiting(core.store.conn(), "b1", crate::fleet::link::now_ms()).unwrap().len();
         let say = |core: &mut Core, prompt: &str| hook(core, "UserPromptSubmit", "claude-code", "b1", &json!({ "session_id": "s-1", "prompt": prompt })).unwrap();
         // Steered in from mbp, then one of yours steered over it: each kept apart.
@@ -1031,6 +1055,22 @@ mod tests {
         // Nothing outstanding: yours again.
         say(&mut core, "Now mine");
         assert_eq!(notes(&core).last().unwrap().0, "person");
+        // Typed, but the hub that typed it didn't get to write it (it failed
+        // after the text went in): the hook writes it, as the other Mac's.
+        typed(&mut core, "Deploy it");
+        say(&mut core, "Deploy it");
+        let now_on = docket_of(&core, "b1").unwrap();
+        let last = core.store.entries(&now_on).unwrap().iter().filter_map(|s| s.entry().ok()).rfind(|e| e.kind == "note").unwrap();
+        assert_eq!((last.actor.typ.as_str(), last.body.as_deref(), last.data["from"].as_str(), last.data["node"].as_str()), ("hub", Some("Deploy it"), Some("fleet"), Some("mbp")));
+        // Yours from this Mac's app, already on the record, while one waits:
+        // not written twice, and not made the hub's.
+        wait(&mut core, "Run lint too");
+        core.agents.by_block.get_mut("b1").unwrap().pending_prompt = Some("Yours".into());
+        let before = notes(&core).len();
+        say(&mut core, "Yours");
+        assert_eq!(notes(&core).len(), before);
+        assert!(core.agents.by_block["b1"].pending_prompt.is_none());
+        say(&mut core, "Run lint too");
         // The agent started again in the pane: what the last one was to read isn't waited for.
         wait(&mut core, "never read");
         hook(&mut core, "SessionStart", "claude-code", "b1", &json!({ "session_id": "s-2", "source": "compact" })).unwrap();

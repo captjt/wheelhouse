@@ -455,8 +455,21 @@ impl Core {
     /// this hub number under another prefix hold it from opening a docket
     /// until it starts again; ones it can't read leave it as it was.
     fn recheck_fleet_settings(&mut self) {
-        let Ok(v) = crate::settings::load_checked() else { return };
-        let Ok(saved) = crate::fleet::Settings::from_json(&v) else { return };
+        let saved = crate::settings::load_checked().map_err(|e| format!("{e:#}")).and_then(|v| crate::fleet::Settings::from_json(&v).map_err(|e| format!("{e:#}")));
+        let saved = match saved {
+            Ok(s) => s,
+            Err(e) => {
+                // Settings that can't be read take back what lets another
+                // Mac act here, as a hub that starts with them does; the rest
+                // stays as it was.
+                if !self.link.answer.is_empty() {
+                    say!("fleet: settings can't be read ({e}); no other Mac answers this Mac's prompts till they can");
+                    self.link.answer.clear();
+                    let _ = self.events.send(serde_json::json!({ "type": "fleet" }));
+                }
+                return;
+            }
+        };
         if saved.serve != self.link.serve {
             say!("fleet: serving {}", if saved.serve.is_empty() { "only the fleet log".to_string() } else { saved.serve.join(", ") });
             self.link.serve = saved.serve.clone();
@@ -917,6 +930,16 @@ mod fleet_tests {
         let mark = v["mark"].as_str().unwrap().to_string();
         let (_, again) = call("GET", format!("/fleet/v1/agents?since={mark}&wait=1"), Value::Null).await;
         assert_eq!(again["mark"], mark.as_str());
+        // A memory docket, served with the rest: its record goes, never an
+        // agent that joined it. The same answer as for none at all.
+        let mem = {
+            let mut core = shared.lock();
+            let m = core.open(&Who::Hub, "Memory: o/api", Value::Null).unwrap();
+            core.store.meta_set("memory.docket.o/api", &m).unwrap();
+            m
+        };
+        let (st, v) = answer(serde_json::json!({ "docket": mem, "action": "screen" })).await;
+        assert_eq!((st, v["error"].as_str()), (StatusCode::NOT_FOUND, Some(format!("nothing at {mem} is served here").as_str())));
         // Not its own, or not served: the same answer as for none at all.
         for (n, docket) in ["D-1", "S-99", "F-0"].into_iter().enumerate() {
             let (st, v) = answer(serde_json::json!({ "docket": docket, "action": "send", "text": "hi", "n": n })).await;
@@ -1080,6 +1103,22 @@ mod fleet_tests {
             needs += usize::from(e["type"] == "needs");
         }
         assert_eq!(needs, 5);
+        // A blip: what it said is forgotten, then said again the same. Only
+        // those it didn't get to say yet are said now, none twice.
+        {
+            let mut core = shared.lock();
+            core.link.needs_said.clear();
+            forget(&mut core, "studio");
+            let feed = feed_from(&core, "studio", &many);
+            keep(&mut core, "studio", feed);
+        }
+        let mut again = Vec::new();
+        while let Ok(e) = events.try_recv() {
+            if e["type"] == "needs" {
+                again.push(e["block"].as_str().unwrap().to_string());
+            }
+        }
+        assert_eq!(again, ["p5", "p6", "p7", "p8", "p9"], "the next 5 held back, never the first 5 again");
         // The studio's hub failing after it took the request: it can't be said
         // whether it went in. Not reached at all: asleep, nothing sent.
         let failing = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1089,10 +1128,19 @@ mod fleet_tests {
             axum::routing::post(|axum::Json(req): axum::Json<serde_json::Value>| async move {
                 match req["action"].as_str() {
                     // A reply full of what isn't text.
+                    // A question with something hidden in it, or a plain one with more besides.
+                    Some("picker") if req["block"] == "evil" => (
+                        axum::http::StatusCode::OK,
+                        axum::Json(serde_json::json!({ "picker": { "question": "Pick\u{1b}]0;owned\u{7}", "options": [{ "n": 1, "label": "\u{202E}on" }] } })),
+                    ),
                     Some("picker") => (
                         axum::http::StatusCode::OK,
-                        axum::Json(serde_json::json!({ "question": "Pick\u{1b}]0;owned\u{7}\u{202E}", "options": [{ "label": "a\u{E0041}\u{1b}[2J" }], "text": 5 })),
+                        axum::Json(serde_json::json!({ "picker": { "question": "Pick one", "options": [{ "n": 1, "label": "a" }] }, "since": "t", "extra": "\u{1b}[2J" })),
                     ),
+                    Some("pick") => {
+                        (axum::http::StatusCode::OK, axum::Json(serde_json::json!({ "did": "1", "cleared": false, "picker": { "question": "Next\u{E0041}" }, "recorded": true })))
+                    }
+                    Some("screen") => (axum::http::StatusCode::OK, axum::Json(serde_json::json!({ "text": 5, "at": 1 }))),
                     // Its key may have gone in.
                     Some("approve") => (axum::http::StatusCode::BAD_GATEWAY, axum::Json(serde_json::json!({ "error": "the key may have gone in" }))),
                     _ => (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(serde_json::json!({ "error": "typed, then the record failed\u{202E}" }))),
@@ -1110,8 +1158,15 @@ mod fleet_tests {
         let (st, why) = forward(&shared, &s1, "approve", serde_json::json!({})).await.unwrap().unwrap_err();
         assert!(st == axum::http::StatusCode::GATEWAY_TIMEOUT && why.contains("can't say whether it went in"), "{st} {why}");
         assert_eq!(count(&shared, "unknown"), 2);
+        // What it answers: only each action's own fields, and only text.
         let said = forward(&shared, &s1, "picker", serde_json::json!({})).await.unwrap().unwrap();
-        assert_eq!(said, serde_json::json!({ "question": "Pick", "options": [{ "label": "a" }], "text": null }));
+        assert_eq!(said, serde_json::json!({ "picker": { "question": "Pick one", "options": [{ "n": 1, "label": "a" }] }, "since": "t" }));
+        let (st, why) = forward(&shared, &s1, "picker", serde_json::json!({ "block": "evil" })).await.unwrap().unwrap_err();
+        assert!(st == axum::http::StatusCode::CONFLICT && why.starts_with("studio's question has characters in it that don't show"), "{st} {why}");
+        let said = forward(&shared, &s1, "pick", serde_json::json!({ "act": { "n": 1 } })).await.unwrap().unwrap();
+        assert!(said["picker"].is_null() && said["now"].as_str().is_some_and(|n| n.contains("answer it on studio")), "{said}");
+        let said = forward(&shared, &s1, "screen", serde_json::json!({})).await.unwrap().unwrap();
+        assert_eq!(said, serde_json::json!({ "text": null, "at": 1 }));
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         crate::fleet::store::peer_put(shared.lock().store.conn(), &peer(format!("http://{closed}"))).unwrap();
         let (st, why) = forward(&shared, &s1, "approve", serde_json::json!({})).await.unwrap().unwrap_err();

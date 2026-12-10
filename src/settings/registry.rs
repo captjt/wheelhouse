@@ -1487,7 +1487,7 @@ pub const REGISTRY: &[Setting] = &[
         kind: Kind::List(&KIND_TEXT_LINE),
         default: Some("[]"),
         label: "Answered from",
-        help: "The other Macs (by node id, as mbp) that may answer this Mac's agents' prompts (approve, deny, a question's options) and type into their panes, on the dockets it serves them. Empty (the default), its prompts are answered only on this Mac. Each answer is on the docket's record, with the Mac it came from (docs/fleet.md).",
+        help: "The other Macs (by node id, as mbp) that may answer this Mac's agents' prompts (approve, deny, a question's options), type into their panes and read their screens, on the dockets it serves them (never a memory docket). Empty (the default), its prompts are answered only on this Mac. Each answer is on the docket's record, with the Mac it came from (docs/fleet.md).",
         section: "Hub",
         access: Access::Edit,
         restart: false,

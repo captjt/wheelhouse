@@ -64,6 +64,8 @@ CREATE TABLE IF NOT EXISTS fleet_typed (  -- messages another Mac's hub typed in
   n INTEGER PRIMARY KEY AUTOINCREMENT,
   block TEXT NOT NULL,
   text TEXT NOT NULL,
+  via TEXT NOT NULL,         -- JSON: the Mac it came from and who it says sent it, as the record names them
+  recorded INTEGER NOT NULL DEFAULT 0,  -- 1 once the hub wrote it on the record; till then the hook writes it
   at INTEGER NOT NULL        -- when it was typed, ms
 );
 CREATE INDEX IF NOT EXISTS fleet_typed_block ON fleet_typed(block);
@@ -283,21 +285,40 @@ pub const TYPED_MAX: i64 = 16;
 
 /// Keep a message another Mac's hub is typing into `block`: its id, or
 /// `None` when the pane already waits for [`TYPED_MAX`] of them.
-pub fn typed_put(c: &Connection, block: &str, text: &str, now_ms: i64) -> Result<Option<i64>> {
+pub fn typed_put(c: &Connection, block: &str, text: &str, via: &Value, now_ms: i64) -> Result<Option<i64>> {
     c.execute("DELETE FROM fleet_typed WHERE at < ?1", params![now_ms - TYPED_FOR_MS])?;
     let n: i64 = c.query_row("SELECT COUNT(*) FROM fleet_typed WHERE block = ?1", params![block], |r| r.get(0))?;
     if n >= TYPED_MAX {
         return Ok(None);
     }
-    c.execute("INSERT INTO fleet_typed (block, text, at) VALUES (?1, ?2, ?3)", params![block, text, now_ms])?;
+    c.execute("INSERT INTO fleet_typed (block, text, via, at) VALUES (?1, ?2, ?3, ?4)", params![block, text, via.to_string(), now_ms])?;
     Ok(Some(c.last_insert_rowid()))
+}
+
+/// One of them, now on the record.
+pub fn typed_recorded(c: &Connection, n: i64) -> Result<()> {
+    c.execute("UPDATE fleet_typed SET recorded = 1 WHERE n = ?1", params![n])?;
+    Ok(())
+}
+
+/// A message another Mac typed in that its hook hasn't reported yet.
+pub struct Typed {
+    pub n: i64,
+    pub text: String,
+    /// What the record says of where it came from (`from`, `node`, `sent_by`).
+    pub via: Value,
+    /// On the record already; if not, the hook writes it.
+    pub recorded: bool,
 }
 
 /// The messages another Mac typed into `block` that its hook hasn't
 /// reported yet: id and text, oldest first.
-pub fn typed_waiting(c: &Connection, block: &str, now_ms: i64) -> Result<Vec<(i64, String)>> {
-    let mut st = c.prepare_cached("SELECT n, text FROM fleet_typed WHERE block = ?1 AND at >= ?2 ORDER BY n")?;
-    let rows = st.query_map(params![block, now_ms - TYPED_FOR_MS], |r| Ok((r.get(0)?, r.get(1)?)))?;
+pub fn typed_waiting(c: &Connection, block: &str, now_ms: i64) -> Result<Vec<Typed>> {
+    let mut st = c.prepare_cached("SELECT n, text, via, recorded FROM fleet_typed WHERE block = ?1 AND at >= ?2 ORDER BY n")?;
+    let rows = st.query_map(params![block, now_ms - TYPED_FOR_MS], |r| {
+        let via: String = r.get(2)?;
+        Ok(Typed { n: r.get(0)?, text: r.get(1)?, via: serde_json::from_str(&via).unwrap_or(Value::Null), recorded: r.get::<_, i64>(3)? == 1 })
+    })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 

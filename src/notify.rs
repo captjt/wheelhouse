@@ -32,6 +32,7 @@ pub fn enabled() -> bool {
 pub async fn run(shared: Shared) {
     let mut rx = shared.lock().events.subscribe();
     let mut recent: VecDeque<Instant> = VecDeque::new();
+    let mut recent_peers: VecDeque<Instant> = VecDeque::new();
     loop {
         let ev = match rx.recv().await {
             Ok(ev) => ev,
@@ -45,10 +46,14 @@ pub async fn run(shared: Shared) {
         if kind != "needs" && kind != "review" && kind != "build" && kind != "turn" && !(kind == "message" && ev["to"] == "me") {
             continue;
         }
-        if kind == "needs" && rex_inbox_running() {
+        // rex-inbox says this Mac's own prompts; it can't see another Mac's.
+        let peer = kind == "needs" && ev["node"].is_string();
+        if kind == "needs" && !peer && rex_inbox_running() {
             continue;
         }
         let shared = shared.clone();
+        // Another Mac's have their own budget: they never crowd out this Mac's.
+        let recent = if peer { &mut recent_peers } else { &mut recent };
         while recent.front().is_some_and(|t| t.elapsed() > WINDOW) {
             recent.pop_front();
         }

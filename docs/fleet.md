@@ -404,12 +404,19 @@ Each hub tells its peers what the agents on the dockets it serves them are
 doing (`/fleet/v1/agents`): the prompt one waits on, a failure, a turn
 finished. The peer asks as a long poll, which answers as soon as that
 changes. The other Mac shows them with those dockets: in its Inbox, on the
-docket, as a Mac notification and a push to your phone (at most 5 from one
-Mac in 30 seconds; past that, they're still in the Inbox). Each is checked
-as it comes in: only that Mac's own dockets that this one holds. Its words
-are shown as text only; a prompt with anything hidden in it, or over 64 KB
-(shown cut), isn't answered from here. While the Mac that runs them is
-asleep, they aren't shown.
+docket, as a Mac notification and a push to your phone, while rex-inbox
+runs too (it sees only this Mac's). At most 5 from one Mac in 30 seconds,
+with a budget of their own, so they never crowd out this Mac's; one held
+back is said when there's room, while it still waits. Each prompt is said
+once, even across a moment the other Mac couldn't be reached. Each is
+checked as it comes in: only that Mac's own dockets that this one holds.
+Its words are shown as text only; a prompt with anything hidden in it, or
+over 64 KB (shown cut), isn't answered from here. While the Mac that runs
+them is asleep, they aren't shown.
+
+A memory docket is never one of them, even when it's served (the default
+serves every repo's): serving memory serves its record, not an agent that
+joined it.
 
 Approving, denying, picking a question's answer, reading the pane and
 typing into its agent stay with the hub of the Mac that runs it. From the
@@ -425,13 +432,15 @@ app, and more:
 
 - **From a Mac it names**, signed by that Mac's hub key, and taken once:
   the same request again is refused, after a restart too (`fleet_seen`).
-- **On a docket of its own that it serves** that Mac. Any other docket,
-  or one that doesn't exist, gets the same answer. The pane is one that
+- **On a docket of its own that it serves** that Mac, never a memory
+  docket. Any other docket, or one that doesn't exist, gets the same answer. The pane is one that
   docket tracks now: never one an agent left open (a shell where it ran).
   Both are checked again right before a key goes in.
 - **The prompt you saw**: the same one, still waiting, the only one in
   the pane, read from its runtime now, with nothing in its text that
-  doesn't show. A question's answer, likewise, against the screen now.
+  doesn't show. A question's answer, likewise, against the screen now; a
+  question with anything hidden in it isn't answered from the other Mac,
+  and what its hub says back keeps only each action's own fields, as text.
   One answer per pane at a time.
 - **A message isn't queued**: an agent at work is said to be busy, as it
   would be on its own Mac. Its text can't hide characters either, and
@@ -445,17 +454,21 @@ app, and more:
 
 It writes each answer on the docket's record itself (a `hub` entry), never
 with its owner key, naming the Mac it came from and who sent it there
-(`from: fleet`, `node`, `sent_by`). `sent_by` is that Mac's word, and is
-always `person` today: an answer comes through its hub's API, which the
-apps call and which can't tell an agent from you, just as a local approve
-through the API is recorded. It isn't proof that a person pressed it.
+(`from: fleet`, `node`, `sent_by`). `sent_by` is the sending hub's
+unverified claim: `person`, an `agent` with its app, or `unknown` when it
+says neither. Today that hub always says `person`: an answer comes through
+its API, which the apps call and which can't tell an agent from you, just
+as a local approve through the API is recorded. It isn't proof that a
+person pressed anything.
 An approval names the Mac it came from, and so does a message typed into
 an agent. Until the agent's own hook reports that message (an agent reads
 a steered one at its next step), the hub keeps it in its store
 (`fleet_typed`, up to 6 hours, across a restart and the pane changing
-docket, till an agent starts again in that pane): the report isn't written again, and a prompt that holds it,
-joined line by line with another by the harness, is written by the hub,
-marked `from: unsure`, never as yours.
+docket, till an agent starts again in that pane). The report isn't
+written again; if the hub that typed it didn't get to write it (something
+failed after the text went in), the report is written then, as the other
+Mac's. A prompt that holds it, joined line by line with another by the
+harness, is written by the hub, marked `from: unsure`, never as yours.
 
 The Mac that sends an answer never queues it. When the other hub isn't
 reached, you're told it's asleep and that nothing was sent. When it took
@@ -527,7 +540,8 @@ Pro's hub, as it is today.
    Mac's prompts". From then on, the MacBook Pro's hub may approve, deny
    and answer the Studio's agents' prompts, read their screens, and type
    into them, on the dockets the Studio serves it: give it to a Mac you'd
-   let sit at the Studio. `fleet.answer '[]'` takes it back at once.
+   let sit at the Studio. `fleet.answer '[]'` takes it back at once, and
+   so do settings that can't be read, till they can.
 10. **Check** on both: `wh fleet` shows the other reached, no skew, no
     strands stopped; the same docket shows the same head on both
     (`wh verify` prints them); a note on an `S-` docket from the MacBook Pro

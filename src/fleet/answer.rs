@@ -45,6 +45,25 @@ pub const MAX_ASK: usize = 64 << 10;
 /// with them (a question's options, the pane's screen).
 pub const ACTIONS: &[&str] = &["approve", "deny", "picker", "pick", "send", "screen"];
 
+/// The dockets whose agents a peer may see and answer: this Mac's own that
+/// it serves, but never a memory docket. Serving memory (the default)
+/// serves its record, not an agent that joined it.
+pub struct AgentsServed {
+    served: link::Served,
+    memory: std::collections::HashSet<String>,
+}
+
+impl AgentsServed {
+    pub fn now(core: &Core) -> Result<AgentsServed> {
+        let memory = core.store.meta_like("memory.docket.")?.into_iter().map(|(_, d)| d).collect();
+        Ok(AgentsServed { served: link::served(core)?, memory })
+    }
+
+    pub fn has(&self, core: &Core, docket: &str) -> bool {
+        core.fleet.owns(docket) && self.served.has(docket) && !self.memory.contains(docket)
+    }
+}
+
 /// Who an answer came from: a peer's hub, and who on it says they sent it.
 #[derive(Clone, Debug)]
 pub struct Via {
@@ -59,8 +78,8 @@ impl Via {
     /// `fleet.answer` and `fleet.serve` may have changed while it waited on
     /// the pane's runtime.
     pub fn still(&self, core: &Core, docket: &str, block: &str) -> std::result::Result<(), String> {
-        let served = link::served(core).is_ok_and(|s| s.has(docket));
-        if !(takes_from(core, &self.node) && served && core.fleet.owns(docket)) {
+        let served = AgentsServed::now(core).is_ok_and(|s| s.has(core, docket));
+        if !(takes_from(core, &self.node) && served) {
             return Err(format!("{} doesn't take this answer any more: nothing was sent", core.fleet.node().unwrap_or("this Mac")));
         }
         // The pane: still one the docket tracks, not a shell an agent left.
@@ -104,10 +123,10 @@ pub fn not_taken(me: &str, from: &str) -> String {
 /// The agents on this hub's own dockets that it serves its peers, as they
 /// are now, in a stable order.
 pub fn own_agents(core: &Core) -> Result<Vec<Value>> {
-    let served = link::served(core)?;
+    let served = AgentsServed::now(core)?;
     let mut out: Vec<(String, String, Value)> = Vec::new();
     for (block, t) in &core.agents.by_block {
-        if !core.fleet.owns(&t.docket) || !served.has(&t.docket) {
+        if !served.has(core, &t.docket) {
             continue;
         }
         let Some(l) = crate::agents::live(core, block) else { continue };
@@ -236,24 +255,34 @@ const NEEDS_WINDOW: Duration = Duration::from_secs(30);
 pub fn keep(core: &mut Core, node: &str, feed: Feed) {
     let before = core.link.agents.insert(node.to_string(), feed.clone()).unwrap_or_default();
     let mut moved: Vec<String> = Vec::new();
+    let mut told_now: std::collections::BTreeMap<String, (String, Option<String>)> = std::collections::BTreeMap::new();
     for (d, l) in &feed.agents {
         let was = before.agents.iter().find(|(bd, bl)| bd == d && bl.block == l.block).map(|(_, bl)| bl);
         let same = was.is_some_and(|w| serde_json::to_value(w).ok() == serde_json::to_value(l).ok());
         if !same || before.answers != feed.answers {
             moved.push(d.clone());
         }
-        // As for this Mac's own (`agents::status`): Mac notifications and push.
-        if matches!(l.state.as_str(), "blocked" | "error") && !was.is_some_and(|w| w.state == l.state && w.since == l.since) {
+        // As for this Mac's own (`agents::status`): Mac notifications and
+        // push, once for each prompt or failure, even across a blip that
+        // forgot what the peer said. One held back by the limit is said at a
+        // later answer, while it still waits.
+        if matches!(l.state.as_str(), "blocked" | "error") {
+            let key = (l.state.clone(), l.since.clone());
+            let told = core.link.needs_told.get(node).and_then(|m| m.get(&l.block)) == Some(&key);
             let said = core.link.needs_said.entry(node.to_string()).or_default();
             while said.front().is_some_and(|t| t.elapsed() > NEEDS_WINDOW) {
                 said.pop_front();
             }
-            if said.len() < NEEDS_BURST {
+            if told {
+                told_now.insert(l.block.clone(), key);
+            } else if said.len() < NEEDS_BURST {
                 said.push_back(std::time::Instant::now());
                 let _ = core.events.send(json!({ "type": "needs", "docket": d, "block": l.block, "what": l.state, "updated_at": l.since, "node": node }));
+                told_now.insert(l.block.clone(), key);
             }
         }
     }
+    core.link.needs_told.insert(node.to_string(), told_now);
     // Gone since: its docket's row is made again too.
     for (d, l) in &before.agents {
         if !feed.agents.iter().any(|(fd, fl)| fd == d && fl.block == l.block) {
@@ -283,6 +312,7 @@ pub fn forget(core: &mut Core, node: &str) {
 /// A peer that's gone: nothing of it kept.
 pub fn drop_peer(core: &mut Core, node: &str) {
     core.link.needs_said.remove(node);
+    core.link.needs_told.remove(node);
     if let Some(f) = core.link.agents.remove(node).filter(|f| !f.agents.is_empty()) {
         core.link.agents_moved.extend(f.agents.into_iter().map(|(d, _)| d));
         core.live_changed();
@@ -433,16 +463,28 @@ pub fn screen_text(raw: &str) -> String {
 
 /// Every string in a peer's reply as [`only_text`], however deep: none of
 /// its bytes reaches the apps as anything but text.
-fn only_text_in(v: &mut Value) {
+/// Whether any was changed.
+fn only_text_in(v: &mut Value) -> bool {
     match v {
-        Value::String(s) => {
-            if s.chars().any(crate::approve::hidden) {
-                *s = only_text(s);
-            }
+        Value::String(s) if s.chars().any(crate::approve::hidden) => {
+            *s = only_text(s);
+            true
         }
-        Value::Array(a) => a.iter_mut().for_each(only_text_in),
-        Value::Object(o) => o.values_mut().for_each(only_text_in),
-        _ => {}
+        Value::Array(a) => a.iter_mut().fold(false, |c, v| only_text_in(v) | c),
+        Value::Object(o) => o.values_mut().fold(false, |c, v| only_text_in(v) | c),
+        _ => false,
+    }
+}
+
+/// What each action's answer holds: nothing else of a peer's reply is kept.
+fn reply_keys(action: &str) -> &'static [&'static str] {
+    match action {
+        "approve" | "deny" => &["answer", "cleared", "recorded", "now"],
+        "picker" => &["picker", "since", "typed", "live"],
+        "pick" => &["did", "cleared", "picker", "since", "typed", "recorded", "now"],
+        "send" => &["ok", "steered"],
+        "screen" => &["text", "live", "at"],
+        _ => &[],
     }
 }
 
@@ -537,6 +579,9 @@ async fn ask(shared: &Shared, home: &str, docket: &str, payload: &Value) -> (std
         return (Err((code, format!("{home}: {}", said()))), "refused");
     }
     let Value::Object(mut o) = v else { return (Err(unknown("answered with something that isn't JSON")), "unknown") };
+    let action = payload["action"].as_str().unwrap_or_default();
+    let keep = reply_keys(action);
+    o.retain(|k, _| keep.contains(&k.as_str()));
     // A screen's text, cleaned here too, and every other string in it:
     // nothing in it reaches the apps but text.
     match o.get("text") {
@@ -549,10 +594,21 @@ async fn ask(shared: &Shared, home: &str, docket: &str, payload: &Value) -> (std
         }
         None => {}
     }
+    let mut hid = false;
     for (k, v) in o.iter_mut() {
         if k != "live" {
-            only_text_in(v);
+            hid |= only_text_in(v) && k == "picker";
         }
+    }
+    // A question with anything hidden in it isn't answered from here, as on
+    // its own Mac: what you'd pick isn't what it says.
+    if hid {
+        let why = format!("{home}'s question has characters in it that don't show, so it isn't answered from this Mac: answer it on {home}");
+        if action == "picker" {
+            return (Err((StatusCode::CONFLICT, why)), "refused");
+        }
+        o.insert("picker".into(), Value::Null);
+        o.insert("now".into(), json!(why));
     }
     // Its word on the agent, checked like the rest of what it says of them.
     if let Some(l) = o.get("live").filter(|l| !l.is_null()) {

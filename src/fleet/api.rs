@@ -181,8 +181,8 @@ async fn answer(State(shared): State<Shared>, method: Method, uri: Uri, h: Heade
         }
         // Only a docket of this Mac's it serves the peer; the same answer
         // for one that isn't as for one that doesn't exist.
-        let served = link::served(&core).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
-        if !core.fleet.owns(&docket) || !served.has(&docket) || core.store.state(&docket).ok().flatten().is_none() {
+        let served = answer::AgentsServed::now(&core).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+        if !served.has(&core, &docket) || core.store.state(&docket).ok().flatten().is_none() {
             return Err(fail(StatusCode::NOT_FOUND, format!("nothing at {docket} is served here")));
         }
     }
@@ -447,14 +447,28 @@ fn said_by(v: &Value) -> Value {
             let app = v["app"].as_str().filter(|a| !a.is_empty() && a.len() <= 40 && a.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')).unwrap_or("agent");
             json!({ "type": "agent", "app": app })
         }
-        _ => json!({ "type": "person" }),
+        Some("person") => json!({ "type": "person" }),
+        // What it didn't say, or said in a way this hub doesn't know.
+        _ => json!({ "type": "unknown" }),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn who_a_peer_says_sent_it_is_unknown_unless_it_says() {
+    assert_eq!(said_by(&json!({ "type": "person" })), json!({ "type": "person" }));
+    assert_eq!(said_by(&json!({ "type": "agent", "app": "claude-code\u{202E}" })), json!({ "type": "agent", "app": "agent" }));
+    for v in [Value::Null, json!({}), json!({ "type": "root" }), json!("person")] {
+        assert_eq!(said_by(&v), json!({ "type": "unknown" }), "{v}");
+    }
+    assert_eq!(by_words("mbp", &json!({ "type": "unknown" })), "from mbp, which didn't say who");
 }
 
 fn by_words(node: &str, by: &Value) -> String {
     match by["type"].as_str() {
         Some("agent") => format!("from an agent ({}) on {node}", by["app"].as_str().unwrap_or("agent")),
-        _ => format!("from you, on {node}"),
+        Some("person") => format!("from you, on {node}"),
+        _ => format!("from {node}, which didn't say who"),
     }
 }
 

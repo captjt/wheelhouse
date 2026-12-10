@@ -1011,7 +1011,9 @@ pub(crate) async fn send_to(shared: &Shared, id: String, mut req: SendReq, via: 
             // Waited for only from an agent whose hook reports its prompts;
             // with none, nothing writes it again.
             if crate::hooks::installed_for(&app) {
-                let put = crate::fleet::store::typed_put(core.store.conn(), &block, text.trim(), crate::fleet::link::now_ms()).map_err(internal)?;
+                let mut said = json!({ "steer": steer });
+                v.mark(&mut said);
+                let put = crate::fleet::store::typed_put(core.store.conn(), &block, text.trim(), &said, crate::fleet::link::now_ms()).map_err(internal)?;
                 Some(put.ok_or_else(|| fail(StatusCode::CONFLICT, "Too many messages from another Mac are still to come in for that agent. Nothing was sent."))?)
             } else {
                 None
@@ -1032,6 +1034,9 @@ pub(crate) async fn send_to(shared: &Shared, id: String, mut req: SendReq, via: 
             return Err(e);
         }
         agents::note_prompt_via(&mut core, &id, &text, agent_session.as_deref(), &block, v, steer).map_err(internal)?;
+        if let Some(n) = waiting {
+            crate::fleet::store::typed_recorded(core.store.conn(), n).map_err(internal)?;
+        }
         say!("fleet: {} typed into {id}'s agent", v.node);
         core.agents.remote.insert(block.clone());
         core.live_changed();
