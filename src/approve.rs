@@ -246,7 +246,9 @@ pub async fn answer(shared: &Shared, docket: &str, approve: bool, seen: &Seen, v
     let recorded = {
         let mut core = shared.lock();
         let owner = core.owner.clone();
-        let mut data = json!({ "decision": verb, "by": owner, "kind": "permission", "record": seen.record, "keys": keys, "block": block });
+        // Who decided: this Mac's owner, or what the other Mac says sent it.
+        let by = via.map_or_else(|| json!(owner), |v| v.by.clone());
+        let mut data = json!({ "decision": verb, "by": by, "kind": "permission", "record": seen.record, "keys": keys, "block": block });
         if let Some(v) = via {
             v.mark(&mut data);
         }

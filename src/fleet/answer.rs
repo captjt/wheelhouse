@@ -45,6 +45,20 @@ pub const MAX_ASK: usize = 64 << 10;
 /// with them (a question's options, the pane's screen).
 pub const ACTIONS: &[&str] = &["approve", "deny", "picker", "pick", "send", "screen"];
 
+/// What an agent acts on instead of reading, at the start of what's typed
+/// at its prompt: `!` runs a shell command (Claude Code, Codex, Antigravity,
+/// Pi), `/` one of its own commands (all four), `#` writes to its memory
+/// (Claude Code). None of it comes from another Mac. `@` only names a file
+/// for the agent to read, which it could anyway.
+pub const COMMAND_STARTS: [char; 3] = ['!', '/', '#'];
+
+/// Why a message from another Mac isn't typed in: it starts as a command.
+pub fn a_command(text: &str) -> Option<String> {
+    text.trim_start()
+        .starts_with(COMMAND_STARTS)
+        .then(|| "A message from another Mac can't start with !, / or #: the agent would run it as a command, or keep it as its memory. Nothing was sent.".to_string())
+}
+
 /// The dockets whose agents a peer may see and answer: this Mac's own that
 /// it serves, but never a memory docket. Serving memory (the default)
 /// serves its record, not an agent that joined it.
@@ -245,6 +259,18 @@ pub fn feed_from(core: &Core, node: &str, v: &Value) -> Feed {
     Feed { answers, agents }
 }
 
+/// Whether a peer named an agent on a docket of its own that isn't held
+/// here yet.
+fn not_held_yet(core: &Core, node: &str, v: &Value) -> bool {
+    v["agents"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(MAX_AGENTS)
+        .filter_map(|a| a["docket"].as_str().filter(|d| d.len() <= 40))
+        .any(|d| core.link.peer_home(&core.fleet, d).as_deref() == Some(node) && core.store.state(d).ok().flatten().is_none())
+}
+
 /// How many times a peer may make this Mac say something waits on you, in
 /// [`NEEDS_WINDOW`]: one that names new panes every moment can't flood your
 /// notifications and phone.
@@ -370,14 +396,28 @@ pub async fn watch(shared: Shared, node: String) {
                 backoff = 1;
                 // Only a mark this hub could have made goes in a path.
                 mark = v["mark"].as_str().filter(|m| m.len() == 64 && m.bytes().all(|b| b.is_ascii_hexdigit())).unwrap_or_default().to_string();
-                {
+                let early = {
                     let mut core = shared.lock();
                     let feed = feed_from(&core, &node, &v);
                     keep(&mut core, &node, feed);
+                    not_held_yet(&core, &node, &v)
+                };
+                // An agent on a docket of the peer's not here yet (its entries
+                // are on their way): asked again soon, not at the peer's next
+                // change, so its prompt shows once the docket lands.
+                if early {
+                    mark.clear();
                 }
                 // A peer that answers at once, every time, can't make this
                 // hub ask it without pause.
-                tokio::time::sleep(Duration::from_millis(if mark.is_empty() { 5000 } else { 250 })).await;
+                tokio::time::sleep(Duration::from_millis(if early {
+                    2000
+                } else if mark.is_empty() {
+                    5000
+                } else {
+                    250
+                }))
+                .await;
             }
             Err(e) => {
                 {

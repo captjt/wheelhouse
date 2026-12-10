@@ -204,7 +204,7 @@ code=$(try -X POST "$(base mbp)/api/dockets/$SD/approve" -d "$(jq -c '.msg = "Ru
 code=$(try -X POST "$(base mbp)/api/dockets/$SD/approve" -d "$seen")
 [ "$code" = 200 ] && jq -e '.answer == "approve" and .cleared' "$t/body" >/dev/null || fail "the approve from mbp: $code $(cat "$t/body")"
 [ "$(pressed)" = "$(jq -c '. + [{block: "block:agent-1", keys: ["1"]}]' <<<"$before")" ] || fail "not one 1 on the studio: $(pressed), was $before"
-api "$(base studio)/api/dockets/$SD" | jq -e '[.entries[] | select(.kind == "approval")] | length == 1 and (.[0] | .actor.type == "hub" and .data.decision == "approve" and .data.from == "fleet" and .data.node == "mbp" and .data.sent_by == {type: "person"})' >/dev/null ||
+api "$(base studio)/api/dockets/$SD" | jq -e '[.entries[] | select(.kind == "approval")] | length == 1 and (.[0] | .actor.type == "hub" and .data.decision == "approve" and .data.from == "fleet" and .data.node == "mbp" and .data.sent_by == {type: "person"} and .data.by == {type: "person"})' >/dev/null ||
   fail "the approval on the studio's record: $(api "$(base studio)/api/dockets/$SD" | jq -c '[.entries[] | select(.kind == "approval")]')"
 grep -q "fleet: mbp answered a prompt on $SD (approve)" "$t/studio/hub.log" || fail "the studio didn't say who answered"
 until_ "mbp still shows the prompt: $(live_on_mbp)" shows '.state != "blocked"'

@@ -846,7 +846,8 @@ pub async fn answer(shared: &Shared, docket: &str, act: &Act, via: Option<&crate
         let choice = act.n.and_then(|n| before.options.iter().find(|o| o.n == n)).map(|o| if o.kind == Kind::Other { typed.clone().unwrap_or_default() } else { o.label.clone() });
         let keys: Vec<String> = steps.iter().flat_map(|s| if let Step::Keys(ks) = s { ks.clone() } else { Vec::new() }).collect();
         let body = if failed.is_some() { format!("{said} (only partly: {})", done.join(", then ")) } else { said.clone() };
-        let mut data = json!({ "decision": "answer", "by": owner, "kind": "question", "action": act.action, "question": (!before.review).then(|| before.question.clone()), "choice": choice, "keys": keys, "partial": failed.is_some(), "block": block });
+        let by = via.map_or_else(|| json!(owner), |v| v.by.clone());
+        let mut data = json!({ "decision": "answer", "by": by, "kind": "question", "action": act.action, "question": (!before.review).then(|| before.question.clone()), "choice": choice, "keys": keys, "partial": failed.is_some(), "block": block });
         if let Some(v) = via {
             v.mark(&mut data);
         }

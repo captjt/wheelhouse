@@ -960,8 +960,8 @@ pub(crate) async fn send_to(shared: &Shared, id: String, mut req: SendReq, via: 
         }
         // An agent runs one that starts so as a shell or its own command,
         // not as words to read: never from another Mac.
-        if text.trim_start().starts_with(['!', '/']) {
-            return Err(fail(StatusCode::BAD_REQUEST, "A message from another Mac can't start with ! or /: the agent would run it as a command. Nothing was sent."));
+        if let Some(why) = crate::fleet::answer::a_command(&text) {
+            return Err(fail(StatusCode::BAD_REQUEST, why));
         }
     }
     let (session, block, app, agent_session, steer) = {
@@ -1014,7 +1014,8 @@ pub(crate) async fn send_to(shared: &Shared, id: String, mut req: SendReq, via: 
             if crate::hooks::installed_for(&app) && !agents::from_the_harness(text.trim()) {
                 let mut said = json!({ "steer": steer });
                 v.mark(&mut said);
-                let put = crate::fleet::store::typed_put(core.store.conn(), &block, text.trim(), &said, crate::fleet::link::now_ms()).map_err(internal)?;
+                let put =
+                    crate::fleet::store::typed_put(core.store.conn(), &block, agent_session.as_deref(), text.trim(), &said, crate::fleet::link::now_ms()).map_err(internal)?;
                 Some(put.ok_or_else(|| fail(StatusCode::CONFLICT, "Too many messages from another Mac are still to come in for that agent. Nothing was sent."))?)
             } else {
                 None

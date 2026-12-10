@@ -444,8 +444,7 @@ app, and more:
   One answer per pane at a time.
 - **A message isn't queued**: an agent at work is said to be busy, as it
   would be on its own Mac. Its text can't hide characters either, and
-  can't start with `!` or `/`, which an agent runs as a shell or its own
-  command.
+  can't start with `!`, `/` or `#` (see "No commands from the other Mac").
 - **The screen goes as text only**: every escape sequence (colors, cursor
   moves, titles, links) and control character taken out, and characters
   that change how text shows, and only its last 64 KB. The Mac that shows
@@ -459,16 +458,23 @@ unverified claim: `person`, an `agent` with its app, or `unknown` when it
 says neither. Today that hub always says `person`: an answer comes through
 its API, which the apps call and which can't tell an agent from you, just
 as a local approve through the API is recorded. It isn't proof that a
-person pressed anything.
-An approval names the Mac it came from, and so does a message typed into
-an agent. Until the agent's own hook reports that message (an agent reads
-a steered one at its next step), the hub keeps it in its store
-(`fleet_typed`, up to 6 hours, across a restart and the pane changing
-docket, till an agent starts again in that pane). The report isn't
-written again; if the hub that typed it hasn't written it (something
-failed after the text went in, or the agent was quicker), the report is
-written then, as the other Mac's, and never twice. A prompt that holds it, joined line by line with another by the
-harness, is written by the hub, marked `from: unsure`, never as yours.
+person pressed anything. An approval's or a question's answer's `by` is
+that claim too, not this Mac's owner, and an agent's brief says it came
+from that Mac.
+
+A message typed into an agent names the Mac it came from as well. The hub
+keeps it in its store (`fleet_typed`) with the agent session it was typed
+into, across a restart and the pane changing docket, till the agent's own
+hook reports it or that session's turn ends: the turn it starts, or for
+one steered in mid-turn (which the agent reads at its next step), the
+next. Its report isn't written again. One the hub that typed it hasn't
+written (something failed after the text went in, or the agent was
+quicker) is written when it's reported or settled, as the other Mac's,
+and never twice. A prompt that holds it, joined line by line with another
+by the harness, is written by the hub, marked `from: unsure`, never as
+yours. None outlives its session's next turn end, so a later "yes" of
+yours is never taken for one; an agent session starting in the pane lets
+go of another session's.
 
 The Mac that sends an answer never queues it. When the other hub isn't
 reached, you're told it's asleep and that nothing was sent. When it took
@@ -668,10 +674,17 @@ on, is for a later phase.
   wakes. Who sent an answer is the sending Mac's word: its hub signs the
   request, and the apps on it answer as you.
 - **No commands from the other Mac.** A message it sends can't start with
-  `!` or `/`: an agent runs one that does as a shell command or as its own
-  command (`/compact`, `/clear`), not as words to read. Sending a slash
-  command from the other Mac would be a feature of its own, with an
-  explicit list of the commands allowed.
+  what an agent acts on instead of reading:
+
+  | Starts with | Claude Code | Codex | Antigravity | Pi |
+  | --- | --- | --- | --- | --- |
+  | `!` | a shell command | a shell command | a shell command | a shell command |
+  | `/` | its commands (`/clear`, `/compact`) | its commands | its commands | its commands |
+  | `#` | a line for its memory | | | |
+
+  `@` only names a file for the agent to read, which it could anyway, and
+  is let through. Sending a command from the other Mac would be a feature
+  of its own, with an explicit list of the commands allowed.
 - **Ordinary dockets by repo.** `owner/name` serves a repo's memory and
   review dockets only (see "What each Mac serves").
 

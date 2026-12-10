@@ -193,8 +193,10 @@ async fn answer(State(shared): State<Shared>, method: Method, uri: Uri, h: Heade
     if action == "send" && req["text"].as_str().is_some_and(|t| !crate::approve::plain(Some(t))) {
         return Err(fail(StatusCode::BAD_REQUEST, "That message has characters in it that don't show, so it isn't typed into the pane. Nothing was sent."));
     }
-    if action == "send" && req["text"].as_str().is_some_and(|t| t.trim_start().starts_with(['!', '/'])) {
-        return Err(fail(StatusCode::BAD_REQUEST, "A message from another Mac can't start with ! or /: the agent would run it as a command. Nothing was sent."));
+    if action == "send"
+        && let Some(why) = req["text"].as_str().and_then(answer::a_command)
+    {
+        return Err(fail(StatusCode::BAD_REQUEST, why));
     }
     // The pane it's for: named once, at the top or in what it answers.
     let named = [&req["block"], &req["seen"]["block"], &req["act"]["block"]].into_iter().filter(|b| !b.is_null()).collect::<Vec<_>>();
