@@ -686,6 +686,10 @@ async fn admit(shared: &Shared, node: &str, wires: Vec<Wire>) -> Result<()> {
         // Memory decided once per repo the batch touches, not once an entry.
         let taken: Vec<(&Stored, &Entry)> = entries.iter().zip(&b.taken).filter_map(|(s, t)| Some((s, t.e.as_ref()?))).collect();
         crate::memory::after_batch(&mut core.store, &taken);
+        // The fleet log moved: who signed which memory may have changed.
+        if moved {
+            crate::memory::roster_moved(&mut core.store);
+        }
         for (s, t) in entries.iter().zip(&b.taken) {
             if let Some(e) = &t.e {
                 blobs.extend(e.blobs.iter().map(|b| b.strip_prefix("sha256:").unwrap_or(b).to_string()));

@@ -36,7 +36,7 @@
 use anyhow::{Result, anyhow, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -574,17 +574,16 @@ pub fn remember(core: &mut Core, who: &Who, w: Write) -> Result<Value> {
     }
     let docket = docket_for(core, &w.repo)?;
     // A person writing the version that stands settles a conflict it's in.
-    let settles = replaces.as_ref().filter(|m| !agent && m.conflict.is_some()).cloned();
+    let settles = match replaces.as_ref().filter(|m| !agent && m.conflict.is_some()) {
+        Some(m) => Some((m.clone(), rivals(core.store.conn(), m)?)),
+        None => None,
+    };
     let replaces = replaces.map(|m| m.id);
     let s = core.append_replacing(&docket, "memory", who, Some(body), data, replaces.clone())?;
-    let mut settled = Vec::new();
-    if let Some(m) = settles
-        && let Some(new) = get(core.store.conn(), &s.id)?
-    {
-        let mut kept = new;
-        kept.conflict = m.conflict.clone();
-        settled = settle(core, &kept, Some(&m.id))?;
-    }
+    let settled = match settles {
+        Some((m, r)) => settle_these(core, &m, &s.id, r)?,
+        None => Vec::new(),
+    };
     let tier = get(core.store.conn(), &s.id)?.map(|m| m.tier).unwrap_or_default();
     let did = match (&replaces, &proposes) {
         (Some(_), _) => "superseded",
@@ -636,7 +635,13 @@ pub fn accept(core: &mut Core, id: &str) -> Result<Value> {
         data["also_replaces"] = json!(p);
     }
     let docket = docket_for(core, &m.repo)?;
+    // A person's version of one side of a conflict: the others are set aside.
+    let settled = if m.conflict.is_some() { Some(rivals(core.store.conn(), &m)?) } else { None };
     let s = core.append_replacing(&docket, "memory", &Who::Owner, Some(m.body.clone()), data, Some(m.id.clone()))?;
+    let settled = match settled {
+        Some(r) => settle_these(core, &m, &s.id, r)?,
+        None => Vec::new(),
+    };
     // The same text: the words a model wrote for it still fit.
     // The accept is signed by now: a failure here only costs the words,
     // which the background pass writes again.
@@ -645,25 +650,39 @@ pub fn accept(core: &mut Core, id: &str) -> Result<Value> {
     {
         say!("memory: other words not carried to {}: {e:#}", short(&s.id));
     }
-    Ok(json!({ "did": "accepted", "id": s.id, "replaces": m.id, "docket": docket, "seq": s.seq }))
+    Ok(json!({ "did": "accepted", "id": s.id, "replaces": m.id, "docket": docket, "seq": s.seq, "settled": settled }))
 }
 
-/// The other side of a conflict `m` is on: the live versions marked with
-/// the same memory, and the forgets of that memory still standing.
+/// The other side of a conflict `m` is on: the other live versions marked
+/// with the same conflict, and the forgets still standing of any version
+/// they (or `m`) descend from.
 fn rivals(conn: &Connection, m: &Mem) -> Result<(Vec<Mem>, Vec<String>)> {
     let Some(t) = m.conflict.as_deref() else { return Ok((Vec::new(), Vec::new())) };
     let mut st = conn.prepare(&format!("SELECT {COLS} FROM memory m WHERE m.conflict = ?1 AND m.expired_at IS NULL AND m.id != ?2 ORDER BY m.id"))?;
     let versions: Vec<Mem> = st.query_map(params![t, m.id], mem)?.collect::<rusqlite::Result<_>>()?;
-    // Forgets naming it, that no person's forget has overruled.
-    let all: Vec<(String, String, bool, String)> = conn
+    // (id, signer, forget, what it names)
+    type Named = (String, String, bool, Vec<(String, bool)>);
+    let all: Vec<Named> = conn
         .prepare("SELECT id, signer, forget, targets FROM memory_entry WHERE repo = ?1")?
-        .query_map([&m.repo], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .query_map([&m.repo], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or_default())))?
         .collect::<rusqlite::Result<_>>()?;
-    let names = |targets: &str, id: &str| serde_json::from_str::<Vec<(String, bool)>>(targets).unwrap_or_default().iter().any(|(x, _)| x == id);
+    let targets: HashMap<&str, &Vec<(String, bool)>> = all.iter().map(|(id, _, _, t)| (id.as_str(), t)).collect();
+    // What the group's versions descend from.
+    let mut above: HashSet<String> = HashSet::new();
+    let mut todo: Vec<String> = versions.iter().map(|v| v.id.clone()).chain([m.id.clone()]).collect();
+    while let Some(x) = todo.pop() {
+        for (p, _) in targets.get(x.as_str()).map(|t| t.as_slice()).unwrap_or_default() {
+            if above.insert(p.clone()) {
+                todo.push(p.clone());
+            }
+        }
+    }
+    let names = |t: &[(String, bool)], id: &str| t.iter().any(|(x, _)| x == id);
+    // Forgets naming any of them, that no person's forget has overruled.
     let forgets = all
         .iter()
-        .filter(|(_, _, forget, targets)| *forget && names(targets, t))
-        .filter(|(f, ..)| !all.iter().any(|(_, signer, _, targets)| signer == "person" && names(targets, f)))
+        .filter(|(_, _, forget, t)| *forget && t.iter().any(|(x, _)| above.contains(x)))
+        .filter(|(f, ..)| !all.iter().any(|(_, signer, _, t)| signer == "person" && names(t, f)))
         .map(|(f, ..)| f.clone())
         .collect();
     Ok((versions, forgets))
@@ -674,15 +693,24 @@ fn rivals(conn: &Connection, m: &Mem) -> Result<(Vec<Mem>, Vec<String>)> {
 /// memory docket. What it forgot and overruled.
 fn settle(core: &mut Core, keep: &Mem, except: Option<&str>) -> Result<Vec<String>> {
     let (versions, forgets) = rivals(core.store.conn(), keep)?;
+    let versions = versions.into_iter().filter(|v| Some(v.id.as_str()) != except).collect();
+    settle_these(core, keep, &keep.id, (versions, forgets))
+}
+
+/// Forget `versions` and overrule `forgets`, for `kept` (the version that
+/// stands: `keep`'s id, or a person's new version of it). Each is one entry:
+/// one that fails leaves the rest for a second keep, which finds only what's
+/// left.
+fn settle_these(core: &mut Core, keep: &Mem, kept: &str, (versions, forgets): (Vec<Mem>, Vec<String>)) -> Result<Vec<String>> {
     let docket = docket_for(core, &keep.repo)?;
     let mut done = Vec::new();
-    for v in versions.iter().filter(|v| Some(v.id.as_str()) != except) {
-        let data = json!({ "repo": keep.repo, "forget": true, "subject": v.subject, "why": format!("a person kept {} instead", short(&keep.id)) });
+    for v in versions.iter().filter(|v| v.id != kept) {
+        let data = json!({ "repo": keep.repo, "forget": true, "subject": v.subject, "why": format!("a person kept {} instead", short(kept)) });
         core.append_replacing(&docket, "memory", &Who::Owner, None, data, Some(v.id.clone()))?;
         done.push(v.id.clone());
     }
     for f in forgets {
-        let data = json!({ "repo": keep.repo, "forget": true, "subject": keep.subject, "why": format!("a person kept {}", short(&keep.id)) });
+        let data = json!({ "repo": keep.repo, "forget": true, "subject": keep.subject, "why": format!("a person kept {}", short(kept)) });
         core.append_replacing(&docket, "memory", &Who::Owner, None, data, Some(f.clone()))?;
         done.push(f);
     }
@@ -761,6 +789,7 @@ impl Signers {
                 say!("memory: the fleet log didn't read, so only this Mac's own keys are known: {e:#}");
                 None
             });
+        let mut failed = false;
         let roster = match &head {
             None => std::sync::Arc::default(),
             Some(head) => {
@@ -768,15 +797,22 @@ impl Signers {
                 match cached {
                     Some(r) => r,
                     None => {
-                        let r = store.entries(crate::fleet::roster::LOG).and_then(|es| crate::fleet::roster::Roster::fold(&es)).unwrap_or_else(|e| {
-                            say!("memory: the fleet log doesn't check, so only this Mac's own keys are known: {e:#}");
-                            Default::default()
-                        });
-                        let r = std::sync::Arc::new(r);
-                        if let Ok(mut g) = ROSTER.lock() {
-                            *g = Some((head.clone(), r.clone()));
+                        match store.entries(crate::fleet::roster::LOG).and_then(|es| crate::fleet::roster::Roster::fold(&es)) {
+                            Ok(r) => {
+                                let r = std::sync::Arc::new(r);
+                                if let Ok(mut g) = ROSTER.lock() {
+                                    *g = Some((head.clone(), r.clone()));
+                                }
+                                r
+                            }
+                            // Not kept, and not taken for this log: the next read tries again,
+                            // and decides every repo again when it reads.
+                            Err(e) => {
+                                say!("memory: the fleet log doesn't check, so only this Mac's own keys are known: {e:#}");
+                                failed = true;
+                                std::sync::Arc::default()
+                            }
                         }
-                        r
                     }
                 }
             }
@@ -788,7 +824,8 @@ impl Signers {
             .into_iter()
             .filter_map(|(id, name)| Some((id, use_of_name(&name).to_string())).filter(|(_, u)| !u.is_empty()))
             .collect();
-        Signers { roster, own, me: store.own().to_string(), head: head.unwrap_or_default() }
+        let head = if failed { format!("unread:{}", head.unwrap_or_default()) } else { head.unwrap_or_default() };
+        Signers { roster, own, me: store.own().to_string(), head }
     }
 
     /// The role of `keyid`, signing on `strand`'s strand what says it was
@@ -1094,7 +1131,10 @@ fn decide(vers: &[Ver]) -> HashMap<String, Decided> {
             Decided { tier: tier[i], proposes: proposes[i].clone(), expired_at: by.map(|b| vers[b].at.clone()), replaced_by: by.map(|b| vers[b].id.clone()), conflict: None },
         );
     }
-    // Conflicts: where two or more retire one version.
+    // Conflicts: where two or more retire one version. Conflicts that share
+    // a live version are one (a conflict within a conflict), marked with
+    // the smallest of the versions contested, so keeping one settles all.
+    let mut contested: Vec<(usize, Vec<usize>)> = Vec::new();
     for t in 0..n {
         if vers[t].forget {
             continue;
@@ -1117,12 +1157,42 @@ fn decide(vers: &[Ver]) -> HashMap<String, Decided> {
         }
         let forgot = direct.iter().any(|c| vers[*c].forget);
         if heads.len() >= 2 || (heads.len() == 1 && forgot) {
-            for h in heads {
-                let d = out.get_mut(&vers[h].id).expect("a live head is a version");
-                if d.conflict.as_deref().is_none_or(|c| vers[t].id.as_str() < c) {
-                    d.conflict = Some(vers[t].id.clone());
+            contested.push((t, heads.into_iter().collect()));
+        }
+    }
+    // Union-find over the conflicts, joined by the live versions they share.
+    let mut parent: Vec<usize> = (0..contested.len()).collect();
+    fn root(p: &mut [usize], mut x: usize) -> usize {
+        while p[x] != x {
+            p[x] = p[p[x]];
+            x = p[x];
+        }
+        x
+    }
+    let mut first: HashMap<usize, usize> = HashMap::new();
+    for (k, (_, heads)) in contested.iter().enumerate() {
+        for h in heads {
+            match first.get(h) {
+                Some(&j) => {
+                    let (a, b) = (root(&mut parent, j), root(&mut parent, k));
+                    parent[a.max(b)] = a.min(b);
+                }
+                None => {
+                    first.insert(*h, k);
                 }
             }
+        }
+    }
+    let mut label: HashMap<usize, &str> = HashMap::new();
+    for k in 0..contested.len() {
+        let r = root(&mut parent, k);
+        let id = vers[contested[k].0].id.as_str();
+        label.entry(r).and_modify(|l| *l = (*l).min(id)).or_insert(id);
+    }
+    for (k, (_, heads)) in contested.iter().enumerate() {
+        let l = label[&root(&mut parent, k)].to_string();
+        for h in heads {
+            out.get_mut(&vers[*h].id).expect("a live head is a version").conflict = Some(l.clone());
         }
     }
     out
@@ -2595,6 +2665,36 @@ mod fold {
         );
     }
 
+    /// Two versions of a version that itself has a rival: one conflict,
+    /// whichever id is smaller, and keeping any one of the three settles it.
+    #[test]
+    fn a_conflict_within_a_conflict_is_one() {
+        let w = world();
+        let mut seen = HashSet::new();
+        for attempt in 0..8 {
+            let s = store(&w);
+            let t = put(&w, &s, MBP_AGENT, "D-1", 2, Some(&format!("base {attempt}")), d("o/api"), None);
+            let a = put(&w, &s, MBP_AGENT, "D-1", 3, Some(&format!("a {attempt}")), d("o/api"), Some(&t));
+            let b = put(&w, &s, STUDIO_AGENT, "S-1", 2, Some("b"), d("o/api"), Some(&t));
+            let c = put(&w, &s, MBP_AGENT, "D-1", 4, Some("c"), d("o/api"), Some(&a));
+            let dd = put(&w, &s, STUDIO_AGENT, "S-1", 3, Some("d"), d("o/api"), Some(&a));
+            seen.insert(a < t);
+            let label = row(&s, &b).conflict.expect("b is in a conflict");
+            assert_eq!(label, t.clone().min(a.clone()), "attempt {attempt}");
+            assert_eq!((row(&s, &c).conflict, row(&s, &dd).conflict), (Some(label.clone()), Some(label.clone())));
+            for (x, others) in [(&b, [&c, &dd]), (&c, [&b, &dd]), (&dd, [&b, &c])] {
+                let (vs, fs) = rivals(s.conn(), &row(&s, x)).unwrap();
+                let mut got: Vec<&str> = vs.iter().map(|v| v.id.as_str()).collect();
+                let mut want: Vec<&str> = others.iter().map(|o| o.as_str()).collect();
+                got.sort();
+                want.sort();
+                assert_eq!((got, fs.len()), (want, 0));
+            }
+            assert_eq!(attention(s.conn()).len(), 1);
+        }
+        assert_eq!(seen.len(), 2, "both orders of the two contested ids were tried");
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn put(w: &World, s: &Store, who: usize, docket: &str, seq: i64, body: Option<&str>, data: Value, replaces: Option<&str>) -> String {
         let (node, _, typ, key) = &w.keys[who];
@@ -2787,6 +2887,7 @@ mod across {
         agent: Key,
         signers: Signers,
         seq: i64,
+        log: crate::fleet::roster::tests::Log,
     }
 
     fn two() -> Two {
@@ -2806,7 +2907,7 @@ mod across {
         }
         let signers = Signers::load(&core.store);
         assert_eq!(signers.role(&agent.keyid(), "studio", "2026-12-10T10:00:00.000Z"), "agent");
-        let mut t = Two { core, owner, agent, signers, seq: 0 };
+        let mut t = Two { core, owner, agent, signers, seq: 0, log };
         let open =
             Entry::new("S-1", "open", "2026-12-10T09:00:00.000Z", Actor::new("hub", "hub@studio")).body("Memory: o/api").data(json!({ "protocol": "none", "memory": "o/api" }));
         let key = t.owner.clone();
@@ -2847,6 +2948,56 @@ mod across {
 
     fn w(body: &str) -> Write {
         Write { repo: "o/api".into(), body: body.into(), typ: Some("gotcha".into()), ..Default::default() }
+    }
+
+    impl Two {
+        /// The fleet log takes an entry, as a follower stores it; then what
+        /// the follower does when its log moves.
+        fn log_moves(&mut self, kind: &str, data: Value) {
+            let s = self.log.push(kind, data).unwrap();
+            let e = s.entry().unwrap();
+            self.core.store.insert_ordered(&s, &e.kind, &e.at, "", |_, _| None).unwrap();
+            roster_moved(&mut self.core.store);
+        }
+    }
+
+    #[test]
+    fn a_key_named_late_or_revoked_is_decided_again_when_the_log_moves() {
+        let mut t = two();
+        let late = Key::generate("agent-pi@local");
+        let e = Entry::new("S-1", "memory", "2026-12-10T10:00:30.000Z", Actor::new("agent", "pi@studio")).body("The late key's note.").data(data());
+        let id = t.store(&e, &late);
+        let at = |t: &Two| (row(t, &id).signer, row(t, &id).tier);
+        assert_eq!(at(&t), ("unknown".to_string(), "quarantined".to_string()));
+        // Named on the log: decided again, with no other memory written.
+        let d = crate::fleet::roster::tests::key_data(&t.log.roster.id, "studio", "agent", &late);
+        t.log_moves("key", d);
+        assert_eq!(at(&t), ("agent".to_string(), "agent".to_string()));
+        // Revoked before it signed this: it counts for nothing again.
+        t.log_moves("revoke", json!({ "keyid": late.keyid(), "reason": "lost" }));
+        assert_eq!(at(&t), ("unknown".to_string(), "quarantined".to_string()));
+    }
+
+    #[test]
+    fn accepting_one_side_of_a_conflict_settles_it() {
+        let mut t = two();
+        let base = remember(&mut t.core, &agent(), w("Logs rotate daily.")).unwrap()["id"].as_str().unwrap().to_string();
+        let here = remember(&mut t.core, &agent(), Write { replaces: Some(base.clone()), ..w("Logs rotate daily, a week kept.") }).unwrap()["id"].as_str().unwrap().to_string();
+        let there = t.studio(false, Some("Logs rotate hourly."), data(), Some(&base));
+        assert!(row(&t, &here).conflict.is_some());
+        let a = accept(&mut t.core, &here).unwrap();
+        assert_eq!(a["settled"], json!([there.clone()]), "{a}");
+        let new = a["id"].as_str().unwrap();
+        assert!(row(&t, new).conflict.is_none() && row(&t, &there).expired_at.is_some());
+        assert!(attention(t.core.store.conn()).is_empty());
+        // You writing a side's very words again is accepting it: that settles too.
+        let base = remember(&mut t.core, &agent(), w("Ports start at 7500.")).unwrap()["id"].as_str().unwrap().to_string();
+        let here = remember(&mut t.core, &agent(), Write { replaces: Some(base.clone()), ..w("Ports start at 7600.") }).unwrap()["id"].as_str().unwrap().to_string();
+        let there = t.studio(false, Some("Ports start at 7700."), data(), Some(&base));
+        assert!(row(&t, &there).conflict.is_some());
+        remember(&mut t.core, &Who::Owner, w("Ports start at 7700.")).unwrap();
+        assert!(row(&t, &here).expired_at.is_some(), "the other side still live");
+        assert!(attention(t.core.store.conn()).is_empty());
     }
 
     fn agent() -> Who {

@@ -1060,6 +1060,12 @@ struct Concern: Hashable, Identifiable {
     var kind: String { j["kind"].str ?? "" }
     var text: String { j["text"].str ?? "" }
     var at: String? { j["at"].text }
+    /// A memory conflict's memory: the id in its link (`/memory/<repo>/@<id>`).
+    var memory: String? {
+        guard kind == "memory-conflict", let h = j["href"].str, let r = h.range(of: "/@") else { return nil }
+        let id = String(h[r.upperBound...])
+        return id.isEmpty ? nil : id
+    }
 
     var symbol: String {
         switch kind {

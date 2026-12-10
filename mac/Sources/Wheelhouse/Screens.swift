@@ -223,6 +223,8 @@ struct InboxScreen: View {
         if let c = concern ?? (current == nil ? concerns.first : nil) {
             if let id = c.docket, store.docket(id) != nil {
                 DocketView(id: id, embedded: true).id(id)
+            } else if let m = c.memory {
+                ConcernMemory(start: m).id(m)
             } else {
                 ContentUnavailableView(c.title, systemImage: c.symbol, description: Text(inlineMarkdown(c.text)))
             }
@@ -1171,5 +1173,16 @@ struct BuildRow: View {
             }
         }
         .padding(.vertical, 4)
+    }
+}
+
+/// A memory conflict in the Inbox: the memory, with its rivals one click away.
+private struct ConcernMemory: View {
+    let start: String
+    @State private var shown: String?
+
+    var body: some View {
+        let id = shown ?? start
+        MemoryDetail(id: id, open: { shown = $0 }, changed: {}).id(id)
     }
 }

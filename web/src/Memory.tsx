@@ -769,17 +769,23 @@ function MemorySide({ id, close, open, reload }: { id: string; close: () => void
         {m.tier === "quarantined" && <div className="mem-note">Written after reading untrusted input. It isn't handed out until you accept it.</div>}
         {live && m.conflict && (
           <div className="mem-note mem-conflict">
-            Another version of the same memory is live too
-            {(o.rivals ?? []).map((b) => (
-              <span key={b.id}>
-                {": "}
-                <button className="link" onClick={() => open(b.id)}>
-                  {b.subject}
-                </button>
-                {b.node ? ` (${b.node}, ${b.signer})` : ""}
-              </span>
-            ))}
-            . Both are handed out, labelled, until you keep one or write the one that stands.{" "}
+            {(o.rivals ?? []).length === 0 ? (
+              "It corrects a memory that was also forgotten. It's handed out, marked, until you keep it or write the one that stands."
+            ) : (
+              <>
+                {(o.rivals ?? []).length === 1 ? "Another version of the same memory is live too: " : "Other versions of the same memory are live too: "}
+                {(o.rivals ?? []).map((b, i) => (
+                  <span key={b.id}>
+                    {i > 0 ? ", " : ""}
+                    <button className="link" onClick={() => open(b.id)}>
+                      {b.subject}
+                    </button>
+                    {b.node ? ` (${b.node}, ${b.signer})` : ""}
+                  </span>
+                ))}
+                . All are handed out, labelled, until you keep one or write the one that stands.
+              </>
+            )}{" "}
             <button className="btn btn-small" disabled={busy} onClick={() => void act("keep")} title="Keep this version: the others are retired, on this Mac's memory docket">
               Keep this one
             </button>

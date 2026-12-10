@@ -207,6 +207,17 @@ const POOL_MAX: usize = 20_000;
 /// cache starts again.
 static VECS: Mutex<Option<HashMap<String, Arc<[f32]>>>> = Mutex::new(None);
 const VECS_MAX: usize = 50_000;
+/// Tests embed the same words with stand-ins of their own, in one process:
+/// they keep no vectors between reads, unless a bench says to.
+#[cfg(test)]
+pub static VECS_IN_TESTS: AtomicBool = AtomicBool::new(false);
+
+fn caching() -> bool {
+    #[cfg(test)]
+    return VECS_IN_TESTS.load(Ordering::Relaxed);
+    #[cfg(not(test))]
+    true
+}
 
 /// A repo's live memories in `tiers` (id and text), their keyword ranking
 /// for `q`, and the vectors already made: on a reader of its own
@@ -252,7 +263,9 @@ pub fn gather(conn: &Connection, repo: &str, q: &str, tiers: &[&str]) -> Result<
 fn vectors_of(conn: &Connection, shas: HashSet<String>) -> Result<HashMap<String, Arc<[f32]>>> {
     let mut out = HashMap::with_capacity(shas.len());
     let mut todo = Vec::new();
-    {
+    if !caching() {
+        todo.extend(shas);
+    } else {
         let mut g = VECS.lock().unwrap_or_else(|e| e.into_inner());
         let cache = g.get_or_insert_with(HashMap::new);
         for sha in shas {
@@ -286,6 +299,10 @@ fn vectors_of(conn: &Connection, shas: HashSet<String>) -> Result<HashMap<String
                 read.push((sha, Arc::from(v)));
             }
         }
+    }
+    if !caching() {
+        out.extend(read);
+        return Ok(out);
     }
     let mut g = VECS.lock().unwrap_or_else(|e| e.into_inner());
     let cache = g.get_or_insert_with(HashMap::new);
@@ -712,14 +729,17 @@ pub struct Trace {
 /// unpicked answer. The hub's lock is held only to read, never across the
 /// model or the embedding.
 pub async fn find(shared: &Shared, repo: &str, q: &str, tiers: &[&str], pick_it: bool, limit: usize, by: tokio::time::Instant) -> Result<Found> {
-    let mut found = find_hits(shared, repo, q, tiers, pick_it, limit, by).await?;
+    // The readers once: the hub's lock isn't asked for again before the
+    // answer (a store in memory, tests, has none and reads under it).
+    let readers = shared.lock().store.readers();
+    let mut found = find_hits(shared, &readers, repo, q, tiers, pick_it, limit, by).await?;
     if found.hits.iter().all(|(mm, _)| mm.conflict.is_none()) {
         return Ok(found);
     }
     // A version in a conflict goes with the rest of it (a person's first),
     // read as the hits were: off the hub's lock.
     let (hits, t2) = (std::mem::take(&mut found.hits), owned(tiers));
-    found.hits = off_lock(shared, move |c| m::with_rivals(c, hits.clone(), &borrowed(&t2))).await?;
+    found.hits = off_lock(shared, &readers, move |c| m::with_rivals(c, hits.clone(), &borrowed(&t2))).await?;
     Ok(found)
 }
 
@@ -734,8 +754,8 @@ fn borrowed(tiers: &[String]) -> Vec<&str> {
 /// Read on a connection of its own, off the hub's lock: a prompt's recall
 /// never holds up the hub (or waits on it). A store in memory (tests) has
 /// none: read under the lock.
-async fn off_lock<T: Send + 'static>(shared: &Shared, f: impl Fn(&Connection) -> Result<T> + Send + Sync + 'static) -> Result<T> {
-    let readers = shared.lock().store.readers();
+async fn off_lock<T: Send + 'static>(shared: &Shared, readers: &Arc<crate::store::Readers>, f: impl Fn(&Connection) -> Result<T> + Send + Sync + 'static) -> Result<T> {
+    let readers = readers.clone();
     let f = Arc::new(f);
     let g = f.clone();
     let off = tokio::task::spawn_blocking(move || readers.read(|c| g(c))).await.map_err(|e| anyhow!("the recall read stopped: {e}"))??;
@@ -745,9 +765,19 @@ async fn off_lock<T: Send + 'static>(shared: &Shared, f: impl Fn(&Connection) ->
     }
 }
 
-async fn find_hits(shared: &Shared, repo: &str, q: &str, tiers: &[&str], pick_it: bool, limit: usize, by: tokio::time::Instant) -> Result<Found> {
+#[allow(clippy::too_many_arguments)]
+async fn find_hits(
+    shared: &Shared,
+    readers: &Arc<crate::store::Readers>,
+    repo: &str,
+    q: &str,
+    tiers: &[&str],
+    pick_it: bool,
+    limit: usize,
+    by: tokio::time::Instant,
+) -> Result<Found> {
     let (r, q2, t2) = (repo.to_string(), q.to_string(), owned(tiers));
-    let g = Arc::new(off_lock(shared, move |c| gather(c, &r, &q2, &borrowed(&t2))).await?);
+    let g = Arc::new(off_lock(shared, readers, move |c| gather(c, &r, &q2, &borrowed(&t2))).await?);
     // Nothing kept for this repo: no model work for it (memory is on by default).
     if g.pool.is_empty() {
         return Ok(Found { hits: Vec::new(), how: "none kept".into(), trace: Trace::default() });
@@ -767,7 +797,7 @@ async fn find_hits(shared: &Shared, repo: &str, q: &str, tiers: &[&str], pick_it
     let base = if cos.is_empty() { "keywords" } else { "shortlist" };
     let ids = shortlist(&g, &cos, if pick_it { SHORTLIST } else { limit });
     let (g2, t2) = (g.clone(), owned(tiers));
-    let list = off_lock(shared, move |c| fill(c, &g2, ids.clone(), &borrowed(&t2))).await?;
+    let list = off_lock(shared, readers, move |c| fill(c, &g2, ids.clone(), &borrowed(&t2))).await?;
     let trace =
         Trace { keywords: g.keywords.iter().map(|(id, _)| id.clone()).collect(), cos: cos.clone(), shortlist: list.iter().map(|(mm, _)| mm.clone()).collect(), floor: floor() };
     if !pick_it || list.is_empty() {

@@ -691,7 +691,9 @@ struct MemoryDetail: View {
                 if live, m["conflict"].str != nil {
                     note {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("Another version of the same memory is live too. Both are handed out, labelled, until you keep one or write the one that stands.")
+                            Text(o["rivals"].array.isEmpty
+                                ? "It corrects a memory that was also forgotten. It's handed out, marked, until you keep it or write the one that stands."
+                                : "Another version of the same memory is live too. All are handed out, labelled, until you keep one or write the one that stands.")
                             ForEach(o["rivals"].array, id: \.self) { r in
                                 HStack(spacing: 4) {
                                     Button(r["subject"].str ?? "the other version") { open(r["id"].str ?? "") }.buttonStyle(.link)

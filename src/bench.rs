@@ -568,6 +568,8 @@ fn bench_recall_at_scale() {
     use crate::record::{Entry, Envelope, Key, chain};
     use serde_json::json;
     let n: usize = std::env::var("WHEELHOUSE_BENCH_N").ok().and_then(|n| n.parse().ok()).unwrap_or(10_000);
+    // As the hub keeps them: read and decoded once.
+    crate::memory_find::VECS_IN_TESTS.store(true, std::sync::atomic::Ordering::Relaxed);
     let mut core = crate::hub::test_core();
     let seed = m::Write { repo: "o/api".into(), body: "Seed memory.".into(), ..Default::default() };
     let docket = m::remember(&mut core, &Who::Owner, seed).unwrap()["docket"].as_str().unwrap().to_string();
