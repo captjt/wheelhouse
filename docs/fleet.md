@@ -795,7 +795,7 @@ moving work, "Working state off the record"):
 
 | Table | Class | Fleet rule |
 | --- | --- | --- |
-| `entries` | On the record | Each docket's strands. Served to a peer under `fleet.serve`; a peer's taken in only after admission |
+| `entries` | On the record | Each docket's one chain, written by the node holding its pen. Served to a peer under `fleet.serve` (and what this hub wrote under another's pen, back to its home); a peer's taken in only after admission, and only while the pen is the peer's |
 | `blobs` | On the record | Files an entry names, served only when a served entry names them. A staged image no entry names yet stays here |
 | `dockets` | Derived | Each docket's state, folded from its entries on each node |
 | `memory` | Derived | The memory projection, folded from memory entries on each node |
@@ -821,6 +821,7 @@ moving work, "Working state off the record"):
 | `fleet_servers` | Node-local | Runtime servers and the node each belongs to: a hub touches only its own |
 | `fleet_files` | Node-local | Which docket's entries name each file: made again from the entries, so a file goes only with a served docket |
 | `fleet_seen` | Node-local | Peers' requests that wrote here lately: none is taken twice, even across a restart |
+| `fleet_nodes` | Derived | The fleet log's nodes as the pen's rule in the database reads them: each one's prefix, and whether it's revoked. Made again from `F-0` |
 | `fleet_sent` | Node-local | Messages this Mac sent another for one of its panes or you, for 30 days: a reply reaches only who sent one |
 | `fleet_typed` | Node-local | Messages another Mac typed into a pane in the last 6 hours: a prompt in their words is never written as yours |
 
@@ -886,12 +887,13 @@ builds this table again and keeps the embeddings it had.
 - **Two Macs.** Each serves only its own strand, never what it holds of
   another's: there's no relaying. A third Mac would have to pair with each
   of the others and follow each directly, and isn't built for.
-- **Revoking.** There's no command to revoke a key or a node yet; the
-  fleet log takes a `revoke` entry, and its rule is strict: once a key or
-  a node is revoked, nothing more it signed is taken in, even entries it
-  signed before and a peer hadn't followed yet (an entry's time is its
-  signer's word). Rotating a key without losing those is for the revoke
-  command to decide.
+- **Revoking.** A node is revoked with `wh fleet revoke NODE --reason
+  "…"`, on the Mac holding the root key (phase 6, for a lost Mac's pens:
+  see "The pen"). There's no command to revoke one key yet. The rule is
+  strict: once a key or a node is revoked, nothing more it signed is taken
+  in, even entries it signed before and a peer hadn't followed yet (an
+  entry's time is its signer's word). Rotating a key without losing those
+  is for a key revoke command to decide.
 - **A revoked key's time is its own word.** What a key signed before its
   revocation stands, and "before" is the entry's own `at`, which the key
   signs. A stolen key can write an entry dated before its revocation; a

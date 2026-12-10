@@ -743,6 +743,7 @@ async fn admit(shared: &Shared, node: &str, wires: Vec<Wire>) -> Result<()> {
         core.link.roster = Some(roster.into_inner());
         if moved {
             link::resume_waiting(&mut core);
+            super::pen::roster_moved(&mut core);
         }
         let mut blobs = Vec::new();
         // Memory decided once per repo the batch touches, not once an entry.

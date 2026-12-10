@@ -59,21 +59,36 @@ pub fn verify(docket: &str, entries: &[Stored], known: impl Fn(&str) -> bool) ->
 /// each entry written by the node holding the pen at its place (`node`,
 /// whose hub ordered it), and signed with one of that node's keys
 /// (`key_of(keyid, node)`); a `pen` entry passes it on, only to a node
-/// there is (`is_node`). `home` holds it first. What's wrong, by place.
-pub fn pen(entries: &[Stored], home: &str, key_of: impl Fn(&str, &str) -> bool, is_node: impl Fn(&str) -> bool) -> Vec<String> {
+/// there is (`is_node`). `home` holds it first. A node the fleet log
+/// revoked (`revoked_at`: when) holds no pen from then: the home takes it
+/// back with one `pen` to itself, dated at or after. What's wrong, by place.
+pub fn pen(entries: &[Stored], home: &str, key_of: impl Fn(&str, &str) -> bool, is_node: impl Fn(&str) -> bool, revoked_at: impl Fn(&str) -> Option<String>) -> Vec<String> {
     let mut problems = Vec::new();
     let mut holder = home.to_string();
     for s in entries {
         let at = format!("#{}", s.seq);
-        if s.node != holder {
+        let e = s.entry().ok();
+        // Taken back by its home from a revoked node: the one entry it may write.
+        let reclaim = e.as_ref().is_some_and(|e| {
+            e.kind == super::fold::PEN
+                && super::fold::pen_to(e) == Some(home)
+                && e.data["request"]["how"] == "reclaim"
+                && revoked_at(&holder).is_some_and(|r| crate::time::parse(&e.at).zip(crate::time::parse(&r)).is_some_and(|(a, r)| a >= r))
+        });
+        let writer = if reclaim && s.node == home { home.to_string() } else { holder.clone() };
+        if s.node != writer {
             problems.push(format!("{at}: written by {}, while the pen was {holder}'s", s.node));
         }
         if let Some(k) = s.keyid()
-            && !key_of(&k, &holder)
+            && !key_of(&k, &writer)
         {
-            problems.push(format!("{at}: signed by a key that isn't {holder}'s, who held the pen"));
+            problems.push(format!("{at}: signed by a key that isn't {writer}'s, who held the pen"));
         }
-        let Ok(e) = s.entry() else { continue };
+        let Some(e) = e else { continue };
+        if reclaim && s.node == home {
+            holder = home.to_string();
+            continue;
+        }
         if e.kind == super::fold::PEN {
             match super::fold::pen_to(&e) {
                 Some(to) if to == holder => problems.push(format!("{at}: passes the pen to {to}, who holds it")),

@@ -200,3 +200,34 @@ pub fn from_peer(core: &mut Core, from: &str, req: &Value) -> Result<Value, Refu
         _ => Err(refuse(StatusCode::BAD_REQUEST, "a pen call is ask or offer")),
     }
 }
+
+/// The fleet log moved (taken in, or written here): the pen's rule reads
+/// its nodes again, and each docket of this hub's whose pen a node it
+/// revoked holds comes back here, with a `pen` to itself naming the
+/// revocation (a reclaim). Only a revoked node's: the fleet log is the
+/// root's alone, so nothing else takes a pen without its holder.
+pub fn roster_moved(core: &mut Core) {
+    let Some(r) = core.link.roster.clone() else { return };
+    let nodes: Vec<(String, String, bool)> = r.nodes.values().map(|n| (n.node.clone(), n.prefix.clone(), n.revoked_at.is_some())).collect();
+    if let Err(e) = core.store.put_fleet_nodes(&nodes) {
+        say!("fleet: couldn't keep the fleet's nodes for the pen: {e:#}");
+        return;
+    }
+    let me = core.fleet.node().unwrap_or_default().to_string();
+    let held: Vec<(String, String)> = core
+        .store
+        .states()
+        .unwrap_or_default()
+        .iter()
+        .filter(|st| core.fleet.owns(&st.id))
+        .filter_map(|st| st.pen.as_ref().filter(|p| p.to != me).map(|p| (st.id.clone(), p.to.clone())))
+        .collect();
+    for (docket, holder) in held {
+        let Some(n) = r.nodes.get(&holder).filter(|n| n.revoked_at.is_some()) else { continue };
+        let data = json!({ "to": me, "request": { "by": "fleet log", "on": me, "how": "reclaim", "revoked": holder, "log": n.revoked_seq } });
+        match core.append(&docket, crate::record::fold::PEN, &Who::Hub, None, data) {
+            Ok(s) => say!("fleet: {docket}'s pen came back here from {holder}, which the fleet log revoked (#{})", s.seq),
+            Err(e) => say!("fleet: couldn't take {docket}'s pen back from {holder}: {e:#}"),
+        }
+    }
+}

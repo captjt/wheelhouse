@@ -481,7 +481,8 @@ fn admission_on_a_real_copy() {
     let mut r =
         Roster { id: "0".repeat(32), name: "My Macs".into(), root: format!("ed25519:{}", "0".repeat(64)), local_is: "mbp".into(), orderer: "mbp".into(), ..Default::default() };
     for (i, (node, prefix)) in [("mbp", "D"), ("studio", "S")].into_iter().enumerate() {
-        r.nodes.insert(node.into(), Node { node: node.into(), prefix: prefix.into(), login: None, added_by: "root".into(), since: i as i64 + 2, revoked_at: None });
+        r.nodes
+            .insert(node.into(), Node { node: node.into(), prefix: prefix.into(), login: None, added_by: "root".into(), since: i as i64 + 2, revoked_at: None, revoked_seq: None });
     }
     for (keyid, name) in &names {
         let use_ = crate::fleet::link::use_of(name).unwrap_or_else(|| panic!("a key named {name:?}: wh fleet init wouldn't name it"));
@@ -737,4 +738,62 @@ fn quality_fleet_and_one_hub_alike() {
     assert_eq!(q(&one, handed), q(&fleet, handed), "a different set handed out");
     assert!(q(&fleet, held).len() <= q(&one, held).len(), "the fleet holds what one hub hands out");
     assert_eq!(differ, 0, "a probe's target ranks differently");
+}
+
+/// What the pen's rule in the database costs (`entries_pen`, fleet phase
+/// 6): a cold seed of the whole record a batch at a time, and one batch of
+/// 500 onto a store holding everything else, with the trigger and without.
+#[test]
+#[ignore]
+fn bench_pen_trigger() {
+    let dir = scratch("pen-trigger");
+    let Some(src) = copy_of(&dir.0) else { return };
+    let all: Vec<Stored> = all_entries(&src).into_iter().map(|(s, ..)| s).collect();
+    let opened = |s: &Stored| -> anyhow::Result<crate::store::Opened<crate::record::Entry>> {
+        let e = s.entry()?;
+        Ok(crate::store::Opened { kind: e.kind.clone(), at: e.at.clone(), keyid: String::new(), with: e })
+    };
+    let fold = |s: &Stored, e: &crate::record::Entry, st: &mut Option<DocketState>| {
+        st.get_or_insert_with(|| DocketState::new(&s.docket)).apply(&s.node, s.seq, &s.chain, e);
+        true
+    };
+    // The busiest docket's last 500: the batch onto a full store.
+    let busiest = {
+        let mut n: std::collections::HashMap<&str, usize> = Default::default();
+        for s in &all {
+            *n.entry(s.docket.as_str()).or_default() += 1;
+        }
+        n.into_iter().max_by_key(|(_, c)| *c).map(|(d, _)| d.to_string()).unwrap()
+    };
+    let of: Vec<Stored> = all.iter().filter(|s| s.docket == busiest).cloned().collect();
+    let last: Vec<Stored> = of[of.len().saturating_sub(500)..].to_vec();
+    let first = last[0].seq;
+    let rest: Vec<Stored> = all.iter().filter(|s| !(s.docket == busiest && s.seq >= first)).cloned().collect();
+    for trigger in [true, false] {
+        let (mut seeds, mut batches) = (Vec::new(), Vec::new());
+        for run in 0..5 {
+            let path = dir.0.join(format!("new-{trigger}-{run}.db"));
+            let mut store = fresh_like(&src, &path);
+            if !trigger {
+                store.conn().execute_batch("DROP TRIGGER entries_pen").unwrap();
+            }
+            let t = Instant::now();
+            for page in rest.chunks(crate::store::BATCH_MAX) {
+                let b = store.insert_ordered_batch(None, page, opened, fold).unwrap();
+                assert!(b.stopped.is_none(), "{:?}", b.stopped);
+            }
+            seeds.push(t.elapsed());
+            let t = Instant::now();
+            let b = store.insert_ordered_batch(None, &last, opened, fold).unwrap();
+            assert!(b.stopped.is_none() && b.taken.len() == last.len(), "{:?}", b.stopped);
+            batches.push(t.elapsed());
+        }
+        let ((slo, smid, shi), (blo, bmid, bhi)) = (median(seeds), median(batches));
+        println!(
+            "{}: cold seed of {} entries, min {slo:.0} / median {smid:.0} / max {shi:.0} ms; one batch of {} on {busiest}, min {blo:.1} / median {bmid:.1} / max {bhi:.1} ms",
+            if trigger { "with the pen trigger" } else { "without it" },
+            rest.len(),
+            last.len()
+        );
+    }
 }

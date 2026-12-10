@@ -45,6 +45,7 @@ pub fn routes() -> Router<Shared> {
         .route("/api/fleet/add/fetch", post(add_fetch))
         .route("/api/fleet/add", post(add))
         .route("/api/fleet/leave", post(leave))
+        .route("/api/fleet/revoke", post(revoke))
         .route("/api/fleet/follow", post(follow_again))
         .route("/api/fleet/sync", post(sync))
         .route("/api/fleet/reply", post(reply_there))
@@ -894,6 +895,24 @@ struct LeaveReq {
 
 async fn leave(State(shared): State<Shared>, axum::Json(req): axum::Json<LeaveReq>) -> Answer {
     link::leave(&mut shared.lock(), req.drop).map_err(bad).and_then(ok)
+}
+
+#[derive(Deserialize)]
+struct RevokeReq {
+    node: String,
+    #[serde(default)]
+    reason: String,
+    #[serde(default)]
+    block: Option<String>,
+}
+
+/// Revoke a node on the fleet log: yours, never an agent's.
+async fn revoke(State(shared): State<Shared>, axum::Json(req): axum::Json<RevokeReq>) -> Answer {
+    let mut core = shared.lock();
+    if by_of(&core, req.block.as_deref())["type"] == "agent" || req.block.as_deref().is_some_and(|b| core.agents.by_block.contains_key(b)) {
+        return Err(fail(StatusCode::FORBIDDEN, "a person revokes a Mac: from a shell that isn't an agent's"));
+    }
+    link::revoke_node(&mut core, &req.node, &req.reason).map_err(bad).and_then(ok)
 }
 
 #[derive(Deserialize)]

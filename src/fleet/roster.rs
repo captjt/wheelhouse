@@ -63,6 +63,9 @@ pub struct Node {
     pub since: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revoked_at: Option<String>,
+    /// The fleet log entry that revoked it: what a docket's reclaim names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_seq: Option<i64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -244,7 +247,15 @@ impl Roster {
                 }
                 self.nodes.insert(
                     n.clone(),
-                    Node { node: n, prefix: st("prefix"), login: d["login"].as_str().map(str::to_string), added_by: st("added_by"), since: seq, revoked_at: None },
+                    Node {
+                        node: n,
+                        prefix: st("prefix"),
+                        login: d["login"].as_str().map(str::to_string),
+                        added_by: st("added_by"),
+                        since: seq,
+                        revoked_at: None,
+                        revoked_seq: None,
+                    },
                 );
             }
             "key" => {
@@ -257,6 +268,7 @@ impl Roster {
                 if let Some(n) = d["node"].as_str() {
                     if let Some(node) = self.nodes.get_mut(n) {
                         node.revoked_at = Some(e.at.clone());
+                        node.revoked_seq = Some(seq);
                     }
                     for k in self.keys.values_mut().filter(|k| k.node == n && k.revoked_at.is_none()) {
                         k.revoked_at = Some(e.at.clone());
@@ -327,10 +339,19 @@ impl Roster {
             let (_, suffix) = e.actor.id.rsplit_once('@').ok_or_else(|| anyhow!("the actor {} names no node", e.actor.id))?;
             ensure!(self.suffix_is(suffix, strand), "the actor {} isn't {strand}'s", e.actor.id);
         }
-        // A pen goes only to another node there is, live.
+        // A pen goes only to another node there is, live; or back to its
+        // docket's home, from a node the fleet log revoked (a reclaim).
         if e.kind == crate::record::fold::PEN {
             let to = crate::record::fold::pen_to(e).ok_or_else(|| anyhow!("a pen entry that names no node"))?;
-            ensure!(to != strand, "{strand} passes the pen to itself");
+            if to == strand {
+                let r = &e.data["request"];
+                ensure!(r["how"] == "reclaim", "{strand} passes the pen to itself");
+                let home = self.home_of(docket).map(|n| n.node.as_str());
+                ensure!(home == Some(strand), "only {docket}'s home takes its pen back");
+                let gone = r["revoked"].as_str().and_then(|n| self.nodes.get(n)).is_some_and(|n| n.revoked_at.is_some());
+                ensure!(gone, "a pen taken back from a node the fleet log hasn't revoked");
+                return Ok(());
+            }
             let n = self.nodes.get(to).ok_or_else(|| anyhow!("a pen passed to {to}, no node on the fleet log"))?;
             ensure!(n.revoked_at.is_none(), "a pen passed to {to}, which was revoked");
             ensure!(e.data["request"]["by"].as_str().is_some_and(|b| !b.is_empty() && b.len() <= 200), "a pen that names no one who asked for it");
@@ -554,6 +575,19 @@ pub mod tests {
             e
         };
         assert!(r.admits("D-12", "mbp", &pen("studio"), &hub.keyid()).is_ok());
+        // Taken back by its home only from a node the log revoked.
+        let reclaim = |revoked: &str| {
+            let mut e = pen("mbp");
+            e.data["request"] = json!({ "by": "fleet log", "how": "reclaim", "revoked": revoked });
+            e
+        };
+        let err = r.admits("D-12", "mbp", &reclaim("studio"), &hub.keyid()).unwrap_err().to_string();
+        assert!(err.contains("hasn't revoked"), "{err}");
+        let mut by_studio = reclaim("mbp");
+        by_studio.data["to"] = json!("studio");
+        by_studio.actor = Actor::new("hub", "hub@studio");
+        let err = r.admits("D-12", "studio", &by_studio, &s_hub.keyid()).unwrap_err().to_string();
+        assert!(err.contains("only D-12's home"), "{err}");
         for (e, k, why) in [
             (pen("mbp"), hub.keyid(), "passes the pen to itself"),
             (pen("ghost"), hub.keyid(), "no node on the fleet log"),

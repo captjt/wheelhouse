@@ -377,20 +377,50 @@ COMMIT;
 /// build from before the pen, run on this store, can't write a docket
 /// whose pen is away either. An empty docket takes its first entry from
 /// any node (whose it is, is the fleet log's to say).
+///
+/// One exception: a node the fleet log revoked holds no pen. Its docket's
+/// home takes the pen back with one `pen` to itself (a reclaim), and
+/// nothing else, while the revoked node holds it. `fleet_nodes` is the
+/// fleet log's nodes as this store last read them: each one's prefix (whose
+/// dockets it is home to), and whether it's revoked.
 const ENTRIES_PEN: &str = "
 BEGIN;
 CREATE UNIQUE INDEX IF NOT EXISTS entries_seq ON entries(docket, seq);
+CREATE TABLE IF NOT EXISTS fleet_nodes (node TEXT PRIMARY KEY, prefix TEXT NOT NULL, revoked INTEGER NOT NULL DEFAULT 0);
 DROP TRIGGER IF EXISTS entries_pen;
 CREATE TRIGGER entries_pen BEFORE INSERT ON entries
 WHEN COALESCE(
   (SELECT CASE WHEN e.kind = 'pen' AND e.pen IS NOT NULL THEN e.pen ELSE e.node END FROM entries e WHERE e.docket = NEW.docket ORDER BY e.seq DESC LIMIT 1),
   CASE WHEN NEW.node = '' THEN COALESCE((SELECT v FROM meta WHERE k = 'fleet_node'), 'local') ELSE NEW.node END
 ) IS NOT CASE WHEN NEW.node = '' THEN COALESCE((SELECT v FROM meta WHERE k = 'fleet_node'), 'local') ELSE NEW.node END
+AND NOT (
+  NEW.kind = 'pen'
+  AND NEW.pen IS CASE WHEN NEW.node = '' THEN COALESCE((SELECT v FROM meta WHERE k = 'fleet_node'), 'local') ELSE NEW.node END
+  AND (SELECT f.revoked FROM fleet_nodes f WHERE f.node = (SELECT CASE WHEN e.kind = 'pen' AND e.pen IS NOT NULL THEN e.pen ELSE e.node END FROM entries e WHERE e.docket = NEW.docket ORDER BY e.seq DESC LIMIT 1)) = 1
+  AND (SELECT f.prefix FROM fleet_nodes f WHERE f.node = NEW.pen) = substr(NEW.docket, 1, instr(NEW.docket, '-') - 1)
+)
 BEGIN
   SELECT RAISE(ABORT, 'this docket''s pen is another Mac''s: only the Mac holding it writes it');
 END;
 COMMIT;
 ";
+
+/// Whether `node` may write `docket`'s next entry, held by `writer`: the
+/// writer itself, or the docket's home taking the pen back from a revoked
+/// node (`reclaim`: a `pen` to itself). The trigger's rule, said first.
+fn may_write(conn: &Connection, docket: &str, writer: &str, node: &str, reclaim: bool) -> Result<()> {
+    if writer == node {
+        return Ok(());
+    }
+    if reclaim {
+        let revoked: bool = conn.query_row("SELECT revoked FROM fleet_nodes WHERE node = ?1", params![writer], |r| r.get(0)).optional()?.unwrap_or(false);
+        let home: Option<String> = conn.query_row("SELECT prefix FROM fleet_nodes WHERE node = ?1", params![node], |r| r.get(0)).optional()?;
+        if revoked && home.is_some_and(|p| docket.split_once('-').is_some_and(|(d, _)| d == p)) {
+            return Ok(());
+        }
+    }
+    Err(not_the_pen(docket, writer, node))
+}
 
 /// The node a `pen` entry passes its docket to, from its bytes: what the
 /// store keeps in `pen`. None for any other entry, or one naming no node.
@@ -988,10 +1018,13 @@ impl Store {
     ) -> Result<Stored> {
         let tx = self.conn.transaction()?;
         let own = self.own.as_str();
+        let pen = pen_of(kind, envelope);
         let (seq, prev) = match last_of(&tx, docket)? {
             None => (1, chain::GENESIS),
-            Some((_, _, w)) if w != own => return Err(not_the_pen(docket, &w, own)),
-            Some((s, c, _)) => (s + 1, c),
+            Some((s, c, w)) => {
+                may_write(&tx, docket, &w, own, pen.as_deref() == Some(own))?;
+                (s + 1, c)
+            }
         };
         let id = chain::entry_id(envelope.as_bytes());
         let next = hex::encode(&chain::next(&prev, &id));
@@ -999,7 +1032,7 @@ impl Store {
         let j = journal_take(&tx, 1)?;
         tx.execute(
             "INSERT INTO entries (docket, node, seq, id, chain, kind, at, keyid, envelope, journal, pen) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            params![docket, own, seq, id, next, kind, at, keyid, envelope, j, pen_of(kind, envelope)],
+            params![docket, own, seq, id, next, kind, at, keyid, envelope, j, pen],
         )?;
         crate::fleet::store::files_put(&tx, docket, own, envelope)?;
         let stored = Stored { docket: docket.to_string(), node: own.to_string(), seq, id, chain: next, envelope: envelope.to_string() };
@@ -1150,8 +1183,11 @@ impl Store {
                 };
                 let (want, prev, writer) = head;
                 // Only the node holding the docket's pen writes its next entry.
-                if let Some(w) = writer.filter(|w| w != node) {
-                    stopped = Some(not_the_pen(&s.docket, &w, node));
+                let pen = pen_of(&o.kind, &s.envelope);
+                if let Some(w) = writer
+                    && let Err(e) = may_write(&tx, &s.docket, &w, node, pen.as_deref() == Some(node))
+                {
+                    stopped = Some(e);
                     break;
                 }
                 let id = chain::entry_id(s.envelope.as_bytes());
@@ -1169,7 +1205,6 @@ impl Store {
                     stopped = Some(e);
                     break;
                 }
-                let pen = pen_of(&o.kind, &s.envelope);
                 put.execute(params![s.docket, node, s.seq, s.id, s.chain, o.kind, o.at, o.keyid, s.envelope, first + 1 + taken.len() as i64, pen])?;
                 crate::fleet::store::files_put(&tx, &s.docket, node, &s.envelope)?;
                 heads.insert(s.docket.clone(), (want + 1, next, Some(pen.unwrap_or_else(|| node.to_string()))));
@@ -1316,6 +1351,18 @@ impl Store {
             return Ok(all.get(&(std::cmp::Reverse(docket_n(id)), id.to_string())).map(|k| k.st.clone()));
         }
         Ok(self.state(id)?.map(std::sync::Arc::new))
+    }
+
+    /// The fleet log's nodes as the pen's rule reads them (`ENTRIES_PEN`):
+    /// (node, prefix, revoked), all of them, replacing what was kept.
+    pub fn put_fleet_nodes(&mut self, nodes: &[(String, String, bool)]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM fleet_nodes", [])?;
+        for (n, p, r) in nodes {
+            tx.execute("INSERT INTO fleet_nodes (node, prefix, revoked) VALUES (?1, ?2, ?3)", params![n, p, r])?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Every docket, newest first, shared: nothing is copied.
@@ -2183,7 +2230,9 @@ mod tests {
             .map(|(i, (node, kind, to))| {
                 let mut e = Entry::new(docket, kind, &format!("2026-12-10T10:00:{:02}.000Z", i % 60), Actor::new("hub", &format!("hub@{node}")));
                 if let Some(to) = to {
-                    e.data = serde_json::json!({ "to": to, "request": { "by": "you", "on": node } });
+                    // To itself: its home taking it back (a reclaim).
+                    let how = if to == node { "reclaim" } else { "give" };
+                    e.data = serde_json::json!({ "to": to, "request": { "by": "you", "on": node, "how": how, "revoked": "studio" } });
                 }
                 let env = Envelope::sign(&e.to_bytes(), &key).to_string_compact();
                 let id = chain::entry_id(env.as_bytes());
@@ -2250,6 +2299,55 @@ mod tests {
             mine(&mut u, x).unwrap();
         }
         assert!(u.state("D-2").unwrap().is_none_or(|st| st.pen.is_none()));
+    }
+
+    /// A node the fleet log revoked holds no pen: the docket's home takes
+    /// it back with one `pen` to itself, and nothing else goes in before
+    /// it; no other node can, nor on another home's docket, nor while the
+    /// holder isn't revoked.
+    #[test]
+    fn a_revoked_nodes_pen_comes_back_to_the_dockets_home_alone() {
+        let d = penned("D-1", &[("mbp", "open", None), ("mbp", "pen", Some("studio")), ("mbp", "pen", Some("mbp")), ("mbp", "note", None)]);
+        let mut s = mbp();
+        let mine = |s: &mut Store, x: &Stored| s.append_folded(&x.docket, &x.envelope, &x.entry().unwrap().kind, "2026-12-10T00:00:00.000Z", "k", |_, _| None);
+        for x in &d[..2] {
+            mine(&mut s, x).unwrap();
+        }
+        let nodes =
+            |revoked: bool| vec![("mbp".to_string(), "D".to_string(), false), ("studio".to_string(), "S".to_string(), revoked), ("laptop".to_string(), "L".to_string(), false)];
+        // The studio isn't revoked: no reclaim, and nothing else of mbp's.
+        s.put_fleet_nodes(&nodes(false)).unwrap();
+        assert!(mine(&mut s, &d[2]).unwrap_err().to_string().contains("pen is studio's"));
+        s.put_fleet_nodes(&nodes(true)).unwrap();
+        // Revoked: a note first is still refused; the reclaim goes in, then the note.
+        assert!(mine(&mut s, &d[3]).unwrap_err().to_string().contains("pen is studio's"));
+        assert_eq!(mine(&mut s, &d[2]).unwrap().seq, 3);
+        assert_eq!(mine(&mut s, &d[3]).unwrap().seq, 4);
+        // Another node can't take a revoked node's pen: not by a reclaim of
+        // its own (it isn't D-1's home), nor raw, as an older build would.
+        let mut t = mbp();
+        for x in &d[..2] {
+            t.append_folded(&x.docket, &x.envelope, &x.entry().unwrap().kind, "2026-12-10T00:00:00.000Z", "k", |_, _| None).unwrap();
+        }
+        t.put_fleet_nodes(&nodes(true)).unwrap();
+        let theirs = penned("D-1", &[("mbp", "open", None), ("mbp", "pen", Some("studio")), ("laptop", "pen", Some("laptop"))]);
+        let b = t.insert_ordered_batch(Some("laptop"), &theirs[2..], opened, fold_in).unwrap();
+        assert!(b.stopped.unwrap().to_string().contains("pen is studio's"));
+        let raw = t.conn.execute(
+            "INSERT INTO entries (docket, node, seq, id, chain, kind, at, keyid, envelope, journal, pen) VALUES ('D-1', 'laptop', 3, 'sha256:00', '00', 'pen', 'now', 'k', 'x', 99, 'laptop')",
+            [],
+        );
+        assert!(raw.unwrap_err().to_string().contains("pen is another Mac's"));
+        // Nor a reclaim to someone else, raw: only a pen to the writer itself.
+        let raw = t.conn.execute(
+            "INSERT INTO entries (docket, node, seq, id, chain, kind, at, keyid, envelope, journal, pen) VALUES ('D-1', 'mbp', 3, 'sha256:00', '00', 'pen', 'now', 'k', 'x', 99, 'laptop')",
+            [],
+        );
+        assert!(raw.unwrap_err().to_string().contains("pen is another Mac's"));
+        // The home's reclaim, raw, goes in: the trigger's rule is the store's.
+        t.conn
+            .execute("INSERT INTO entries (docket, node, seq, id, chain, kind, at, keyid, envelope, journal, pen) VALUES ('D-1', 'mbp', 3, 'sha256:00', '00', 'pen', 'now', 'k', 'x', 99, 'mbp')", [])
+            .unwrap();
     }
 
     /// The database keeps the pen too: an insert as a build from before

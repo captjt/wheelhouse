@@ -366,6 +366,11 @@ impl Core {
     /// asked is said in `request`; the hub signs it.
     fn pen_ok(&self, docket: &str, who: &Who, data: &Value) -> Result<()> {
         anyhow::ensure!(matches!(who, Who::Hub), "a pen is passed by the hub, for a person");
+        if data["request"]["how"] == "reclaim" {
+            let holder = self.pen_away(docket).unwrap_or_default();
+            anyhow::ensure!(self.reclaims(docket, &holder, data), "{docket}'s pen is taken back only by its home, from a node the fleet log revoked");
+            return Ok(());
+        }
         anyhow::ensure!(crate::fleet::is_fleet(docket), "{docket} has no pen: it's no fleet docket");
         let r = self.link.roster.as_ref().ok_or_else(|| anyhow::anyhow!("this hub isn't in a fleet: {docket} has no pen to pass"))?;
         let e = crate::record::Entry { data: data.clone(), ..crate::record::Entry::new(docket, crate::record::fold::PEN, "", crate::record::entry::Actor::new("hub", "hub")) };
@@ -374,6 +379,14 @@ impl Core {
         anyhow::ensure!(r.nodes.get(to).is_some_and(|n| n.revoked_at.is_none()), "{to} isn't a node of this fleet's");
         anyhow::ensure!(data["request"]["by"].as_str().is_some_and(|b| !b.is_empty()), "a pen names who asked for it");
         Ok(())
+    }
+
+    /// Whether `data` is this hub, `docket`'s home, taking its pen back from
+    /// `holder`, a node the fleet log revoked (`fleet::pen::reclaim`).
+    fn reclaims(&self, docket: &str, holder: &str, data: &Value) -> bool {
+        let me = self.fleet.node();
+        let revoked = self.link.roster.as_ref().and_then(|r| r.nodes.get(holder)).is_some_and(|n| n.revoked_at.is_some());
+        data["request"]["how"] == "reclaim" && data["request"]["revoked"].as_str() == Some(holder) && data["to"].as_str() == me && self.fleet.owns(docket) && revoked
     }
 
     /// The Mac writing `docket` now, when it isn't this one: the one its
@@ -423,7 +436,9 @@ impl Core {
             anyhow::ensure!(replaces.is_none(), "a shared docket's entries don't replace others yet");
             return crate::team::member::append(self, docket, kind, who, body, data, blobs);
         }
-        if let Some(holder) = self.pen_away(docket) {
+        if let Some(holder) = self.pen_away(docket)
+            && !(kind == crate::record::fold::PEN && self.reclaims(docket, &holder, &data))
+        {
             // Written by another Mac now (its own, or one whose pen it was
             // passed): this hub holds a copy, and never writes it. Each time
             // it would have is counted.
@@ -639,7 +654,7 @@ impl Core {
                 let local: BTreeSet<String> = self.store.keys()?.into_iter().map(|(id, _)| id).collect();
                 let key_of = |k: &str, node: &str| r.keys.get(k).is_some_and(|x| x.node == node) || (me.as_deref() == Some(node) && local.contains(k));
                 let mut rep = verify::verify(docket, &entries, |k| r.keys.contains_key(k) || local.contains(k));
-                rep.problems.extend(verify::pen(&entries, &home, key_of, |n| r.nodes.contains_key(n)));
+                rep.problems.extend(verify::pen(&entries, &home, key_of, |n| r.nodes.contains_key(n), |n| r.nodes.get(n).and_then(|x| x.revoked_at.clone())));
                 rep.ok = rep.problems.is_empty();
                 if me.as_deref() != Some(home.as_str()) {
                     return Ok(rep);
@@ -2265,6 +2280,112 @@ mod fleet_tests {
         assert!(!core.writable(crate::fleet::roster::LOG) && core.writable("D-1"));
     }
 
+    /// Only the holder writes a pen: one the requester forges, to itself
+    /// or to the holder, stops there. And when the root revokes a Mac on
+    /// the fleet log, each docket whose pen it held comes back to its home
+    /// at once, with one reclaim naming the revocation; the record verifies,
+    /// and nothing the revoked Mac signs is taken in after.
+    #[tokio::test]
+    async fn a_revoked_macs_pens_come_home_and_no_one_forges_one() {
+        use crate::fleet::follow::take;
+        use crate::fleet::roster::tests::{Log, key_data};
+        use crate::fleet::store::{self as fs, Wire};
+        let (dm, ds) = (scratch(), scratch());
+        let mut mbp = hub(&dm, Some("mbp"), Some("D")).unwrap();
+        let (mh, mo) = (mbp.keys.get_or_create("hub").unwrap().0.clone(), mbp.keys.get_or_create("owner").unwrap().0.clone());
+        let mut studio = hub(&ds, Some("studio"), Some("S")).unwrap();
+        let (sh, so) = (studio.keys.get_or_create("hub").unwrap().0.clone(), studio.keys.get_or_create("owner").unwrap().0.clone());
+        let (mut log, _) = Log::fleet(&[("mbp", "owner", &mo), ("mbp", "hub", &mh)]);
+        log.push("node", serde_json::json!({ "node": "studio", "prefix": "S", "added_by": "root" })).unwrap();
+        let fid = log.roster.id.clone();
+        log.push("key", key_data(&fid, "studio", "hub", &sh)).unwrap();
+        log.push("key", key_data(&fid, "studio", "owner", &so)).unwrap();
+        mbp.link.roster = Some(log.roster.clone());
+        studio.link.roster = Some(log.roster.clone());
+        mbp.link.serve = vec!["*".into()];
+        crate::fleet::pen::roster_moved(&mut mbp);
+        crate::fleet::pen::roster_moved(&mut studio);
+        let (mbp, studio) = (Shared::new(mbp), Shared::new(studio));
+        let wires = |from: &Shared, to: &str| -> Vec<Wire> {
+            let core = from.lock();
+            let served = crate::fleet::link::served(&core).unwrap();
+            fs::changes(core.store.conn(), core.store.own(), 0, 500, |d| served.has_for(d, to)).unwrap().0
+        };
+        let pen = |to: &str| serde_json::json!({ "to": to, "request": { "by": "you", "on": "mbp", "how": "give" } });
+        let (d1, d2, d3) = {
+            let mut core = mbp.lock();
+            let d1 = core.open(&Who::Owner, "Lent out", Value::Null).unwrap();
+            let d2 = core.open(&Who::Owner, "Forged to itself", Value::Null).unwrap();
+            let d3 = core.open(&Who::Owner, "Forged to the holder", Value::Null).unwrap();
+            core.append(&d1, "pen", &Who::Hub, None, pen("studio")).unwrap();
+            (d1, d2, d3)
+        };
+        take(&studio, "mbp", wires(&mbp, "studio")).await.unwrap();
+        studio.lock().append(&d1, "note", &Who::Owner, Some("on the studio".into()), Value::Null).unwrap();
+        take(&mbp, "studio", wires(&studio, "mbp")).await.unwrap();
+        assert_eq!(mbp.lock().pen_away(&d1).as_deref(), Some("studio"));
+
+        // The studio forges pens on mbp's dockets, mbp holding them.
+        let forge = |docket: &str, to: &str| -> Wire {
+            let head = mbp.lock().store.state(docket).unwrap().unwrap();
+            let mut e = crate::record::Entry::new(docket, "pen", "2026-12-10T12:00:00.000Z", crate::record::entry::Actor::new("hub", "hub@studio"));
+            e.data = serde_json::json!({ "to": to, "request": { "by": "you", "on": "studio", "how": "ask" } });
+            let env = crate::record::Envelope::sign(&e.to_bytes(), &sh).to_string_compact();
+            let chain =
+                crate::record::hex::encode(&crate::record::chain::next(&crate::record::chain::parse_chain(&head.head).unwrap(), &crate::record::chain::entry_id(env.as_bytes())));
+            Wire { journal: 99, docket: docket.into(), node: "studio".into(), seq: head.entries + 1, chain, envelope: env }
+        };
+        take(&mbp, "studio", vec![forge(&d2, "studio"), forge(&d3, "mbp")]).await.unwrap();
+        {
+            let core = mbp.lock();
+            let halts = fs::halted(core.store.conn()).unwrap();
+            let why = |d: &str| halts.iter().find(|h| h.docket == d).map(|h| h.why.clone()).unwrap_or_default();
+            assert!(why(&d2).contains("passes the pen to itself"), "{}", why(&d2));
+            assert!(why(&d3).contains("pen is mbp's"), "{}", why(&d3));
+            assert!(core.writable(&d2) && core.writable(&d3));
+        }
+
+        // The studio is lost: the root revokes it, and D-1 comes home.
+        log.push("revoke", serde_json::json!({ "node": "studio", "reason": "wiped" })).unwrap();
+        let revoked_at = log.roster.nodes["studio"].revoked_seq;
+        assert!(revoked_at.is_some());
+        {
+            let mut core = mbp.lock();
+            assert!(!core.writable(&d1));
+            core.link.roster = Some(log.roster.clone());
+            crate::fleet::pen::roster_moved(&mut core);
+            assert!(core.writable(&d1) && core.pen_away(&d1).is_none());
+            let held = core.store.entries(&d1).unwrap();
+            let last = held.last().unwrap();
+            let e = last.entry().unwrap();
+            assert_eq!((last.seq, last.node.as_str(), e.kind.as_str()), (4, "mbp", "pen"));
+            assert_eq!(e.data["request"], serde_json::json!({ "by": "fleet log", "on": "mbp", "how": "reclaim", "revoked": "studio", "log": revoked_at }));
+            core.append(&d1, "note", &Who::Owner, Some("home again".into()), Value::Null).unwrap();
+            let r = core.verify(&d1).unwrap();
+            assert!(r.ok, "{:?}", r.problems);
+            // Once: the roster moving again takes nothing back twice.
+            crate::fleet::pen::roster_moved(&mut core);
+            assert_eq!(core.store.entries(&d1).unwrap().len(), 5);
+        }
+        // What the studio signs now isn't taken in, even on a docket it
+        // held: its keys are revoked, and its place is the reclaim's.
+        studio.lock().append(&d1, "note", &Who::Owner, Some("too late".into()), Value::Null).unwrap();
+        let late: Vec<Wire> = wires(&studio, "mbp").into_iter().filter(|w| w.seq == 4).collect();
+        assert_eq!(late.len(), 1);
+        take(&mbp, "studio", late).await.unwrap();
+        assert_eq!(mbp.lock().store.entries(&d1).unwrap().len(), 5);
+        // A reclaim the record doesn't back fails verify: from a node that
+        // isn't the home, or before the revocation.
+        let entries = mbp.lock().store.entries(&d1).unwrap();
+        let r = crate::record::verify::pen(&entries, "mbp", |_, _| true, |_| true, |_| None);
+        assert!(r.iter().any(|p| p.contains("#4: written by mbp, while the pen was studio's")), "{r:?}");
+        let r = crate::record::verify::pen(&entries, "mbp", |_, _| true, |_| true, |_| Some("2099-01-01T00:00:00.000Z".into()));
+        assert!(r.iter().any(|p| p.contains("#4")), "{r:?}");
+        // Revoking takes the root key, here: this Mac hasn't it in the test.
+        let e = crate::fleet::link::revoke_node(&mut mbp.lock(), "studio", "gone").unwrap_err().to_string();
+        assert!(e.contains("holding the root key"), "{e}");
+    }
+
     /// The pen moved by a person, over signed live calls between two real
     /// hubs: asked for from the studio, given back from it; never for an
     /// agent, never a memory docket, never one not served to the asker,
@@ -2498,7 +2619,7 @@ mod fleet_tests {
         let entries = mbp.lock().store.entries(&d).unwrap();
         let mut forged = entries.clone();
         forged.swap(1, 3);
-        let r = crate::record::verify::pen(&forged, "mbp", |_, _| true, |_| true);
+        let r = crate::record::verify::pen(&forged, "mbp", |_, _| true, |_| true, |_| None);
         assert!(r.iter().any(|p| p.contains("while the pen was mbp's")), "{r:?}");
     }
 

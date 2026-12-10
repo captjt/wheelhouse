@@ -61,6 +61,18 @@ pub enum FleetCmd {
         #[arg(long)]
         check: bool,
     },
+    /// On the Mac holding the root key: write on the fleet log that NODE is
+    /// gone for good (lost, wiped, stolen). Nothing it signs from now is
+    /// taken in; each docket whose pen it held comes back to its home. It
+    /// can't be undone: a Mac revoked joins again as a new node.
+    Revoke {
+        node: String,
+        #[arg(long)]
+        reason: String,
+        /// Don't ask to type NODE again.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Stop following every peer. With --drop, take their dockets out of
     /// this Mac's store: it keeps only what it wrote.
     Leave {
@@ -153,6 +165,19 @@ pub fn run(cmd: Option<FleetCmd>) -> Result<()> {
         }
         Some(FleetCmd::BackupRoot { file }) => backup_root(&file)?,
         Some(FleetCmd::RestoreRoot { file, check }) => restore_root(&file, check)?,
+        Some(FleetCmd::Revoke { node, reason, yes }) => {
+            if !yes {
+                let typed = ask(&format!("Revoking {node} can't be undone. Type {node} to go on: "))?;
+                anyhow::ensure!(typed.trim() == node, "not revoked: {typed:?} isn't {node}");
+            }
+            let block = crate::runtime::pane_from_env();
+            let v = call("/api/fleet/revoke", json!({ "node": node, "reason": reason, "block": block }))?;
+            println!("{node} is revoked on the fleet log (#{}): nothing it signs from now is taken in.", v["seq"]);
+            let back: Vec<&str> = v["pens_back"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            if !back.is_empty() {
+                println!("Their pens came back here: {}", back.join(", "));
+            }
+        }
         Some(FleetCmd::Leave { drop }) => {
             let v = call("/api/fleet/leave", json!({ "drop": drop }))?;
             if drop {
