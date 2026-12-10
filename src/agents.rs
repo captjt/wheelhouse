@@ -852,6 +852,13 @@ pub fn lead(core: &Core, st: &crate::record::fold::DocketState) -> Option<String
 /// it's open: you can still read what a crashed agent last said. One that
 /// moved to another docket doesn't.
 pub fn pane_on(core: &Core, st: &crate::record::fold::DocketState, want: Option<&str>) -> std::result::Result<String, String> {
+    // Another Mac's docket: its panes are that Mac's, and only its hub
+    // answers their prompts or types into them.
+    if let Some(home) = core.link.peer_home(&core.fleet, &st.id) {
+        let url = crate::fleet::store::peers(core.store.conn()).unwrap_or_default().into_iter().find(|p| p.node == home).map(|p| p.url);
+        let at = url.filter(|u| u.starts_with("https://") && !u.chars().any(char::is_control)).map(|u| format!(", {u}")).unwrap_or_default();
+        return Err(format!("{} is {home}'s: its agents run there, so its prompts are answered and its panes typed into from {home}'s Wheelhouse app{at}, not this Mac's", st.id));
+    }
     let ours = |b: &str| match docket_of(core, b) {
         Some(d) => d == st.id,
         None => core.mirror.panes.contains_key(b) && st.agents.iter().any(|a| a.agent.block == b),

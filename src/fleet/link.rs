@@ -620,6 +620,12 @@ pub struct Served {
 }
 
 impl Served {
+    /// `*` on a hub that numbers `prefix`-: what a test serves.
+    #[cfg(test)]
+    pub fn everything(prefix: &str) -> Served {
+        Served { all: true, dockets: HashSet::new(), prefix: prefix.into() }
+    }
+
     pub fn has(&self, docket: &str) -> bool {
         docket == LOG || ((self.all || self.dockets.contains(docket)) && crate::fleet::is_fleet(docket) && docket.split_once('-').is_some_and(|(p, _)| p == self.prefix))
     }

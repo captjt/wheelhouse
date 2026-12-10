@@ -319,7 +319,8 @@ impl Roster {
             "agent" => "agent",
             other => bail!("an actor of type {other:?}"),
         };
-        ensure!(key.use_ == want, "a {} entry signed by a {} key: {} entries are signed by the {want} key", e.actor.typ, key.use_, e.actor.typ);
+        let a = |w: &str| if w.starts_with(['a', 'e', 'i', 'o', 'u']) { "an" } else { "a" };
+        ensure!(key.use_ == want, "{} {} entry signed by {} {} key: {} entries are signed by the {want} key", a(&e.actor.typ), e.actor.typ, a(&key.use_), key.use_, e.actor.typ);
         ensure!(e.actor.typ == "hub" || !HUB_ONLY.contains(&e.kind.as_str()), "a `{}` is witnessed by a hub, never said by {}", e.kind, e.actor.typ);
         if e.actor.typ != "person" {
             let (_, suffix) = e.actor.id.rsplit_once('@').ok_or_else(|| anyhow!("the actor {} names no node", e.actor.id))?;

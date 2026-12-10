@@ -386,3 +386,103 @@ fn bench_resigned_copy() {
     tx.commit().unwrap();
     eprintln!("signed {done} entries again under {} stand-in keys in {:.1} s: {}", keys.len(), t.elapsed().as_secs_f64(), src.display());
 }
+
+/// Admission on the real record: every entry of a copy of a store, its
+/// envelope as it was signed, checked as a peer takes it in from this Mac
+/// under `fleet.serve` `*` (`follow::take`: size, position, id, chain,
+/// signature, then `Roster::admits_new`). The fleet log names the store's
+/// own keys, by the names its `keys` table gives them, as `wh fleet init`
+/// would: a key id is its public key, so no seed is read. Only the `key`
+/// entries' proofs aren't made (they need the seeds): the roster is built
+/// as those entries fold. Says what it refused and why, and which entries
+/// pass only through `@local` (`local_is`). The copy is opened read-only.
+///
+/// `WHEELHOUSE_ADMIT_DB=<copy> cargo test --release admission_on_a_real_copy -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn admission_on_a_real_copy() {
+    use crate::fleet::roster::{KeyInfo, Node, Roster};
+    use crate::record::{chain, hex};
+    use std::collections::BTreeMap;
+    let Ok(src) = std::env::var("WHEELHOUSE_ADMIT_DB") else {
+        eprintln!("WHEELHOUSE_ADMIT_DB isn't set: nothing checked");
+        return;
+    };
+    let c = rusqlite::Connection::open_with_flags(&src, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let names: BTreeMap<String, String> = {
+        let mut st = c.prepare("SELECT keyid, name FROM keys").unwrap();
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+    };
+    let mut r =
+        Roster { id: "0".repeat(32), name: "My Macs".into(), root: format!("ed25519:{}", "0".repeat(64)), local_is: "mbp".into(), orderer: "mbp".into(), ..Default::default() };
+    for (i, (node, prefix)) in [("mbp", "D"), ("studio", "S")].into_iter().enumerate() {
+        r.nodes.insert(node.into(), Node { node: node.into(), prefix: prefix.into(), login: None, added_by: "root".into(), since: i as i64 + 2, revoked_at: None });
+    }
+    for (keyid, name) in &names {
+        let use_ = crate::fleet::link::use_of(name).unwrap_or_else(|| panic!("a key named {name:?}: wh fleet init wouldn't name it"));
+        assert!(crate::record::keys::public_from_keyid(keyid).is_some(), "{name}'s key id isn't an Ed25519 public key");
+        r.keys.insert(keyid.clone(), KeyInfo { node: "mbp".into(), use_: use_.into(), name: name.clone(), since: 4, revoked_at: None });
+    }
+    let served = crate::fleet::link::Served::everything("D");
+    let rows: Vec<(String, i64, String, String, String, String)> = {
+        let mut st = c.prepare("SELECT docket, seq, id, chain, keyid, envelope FROM entries ORDER BY docket, seq").unwrap();
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+    };
+    let (mut taken, mut unserved) = (0usize, BTreeMap::<String, usize>::new());
+    let mut refused: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut pairs: BTreeMap<(String, String, String, &'static str), usize> = BTreeMap::new();
+    let mut prev: Option<(String, i64, [u8; 32])> = None;
+    for (docket, seq, id, ch, keyid, env) in &rows {
+        if !served.has(docket) {
+            *unserved.entry(docket.split_once('-').map_or("?", |(p, _)| p).to_string()).or_default() += 1;
+            continue;
+        }
+        let at = format!("{docket} #{seq}");
+        let before = match &prev {
+            Some((d, s, c)) if d == docket => {
+                assert_eq!(*s + 1, *seq, "{at}: a gap in the store itself");
+                *c
+            }
+            _ => chain::GENESIS,
+        };
+        prev = Some((docket.clone(), *seq, chain::parse_chain(ch).unwrap_or_default()));
+        let checked = (|| -> anyhow::Result<(crate::record::Entry, String)> {
+            anyhow::ensure!(env.len() <= crate::team::roster::MAX_ENVELOPE, "an entry of {} bytes", env.len());
+            anyhow::ensure!(*seq >= 1 && ch.len() == 64 && hex::decode(ch).is_some(), "out of shape");
+            let mine = chain::entry_id(env.as_bytes());
+            anyhow::ensure!(chain::id_string(&mine) == *id, "its id isn't its envelope's");
+            anyhow::ensure!(hex::encode(&chain::next(&before, &mine)) == *ch, "the chain breaks here");
+            let (e, signer) = crate::team::roster::open_envelope(env)?;
+            anyhow::ensure!(signer == *keyid, "signed by another key than the store says");
+            r.admits_new(docket, "mbp", &e, &signer)?;
+            Ok((e, signer))
+        })();
+        match checked {
+            Ok((e, signer)) => {
+                taken += 1;
+                let via = match e.actor.id.rsplit_once('@').map(|(_, s)| s) {
+                    Some("local") => "@local",
+                    Some(_) => "@mbp",
+                    None => "-",
+                };
+                *pairs.entry((e.kind.clone(), e.actor.typ.clone(), names[&signer].clone(), via)).or_default() += 1;
+            }
+            Err(err) => refused.entry(format!("{err:#}").replace(&at, "#n")).or_default().push(at),
+        }
+    }
+    println!(
+        "admission over {} entries: {taken} taken, {} refused; not served under * (not this Mac's dockets): {unserved:?}",
+        rows.len(),
+        refused.values().map(Vec::len).sum::<usize>()
+    );
+    println!("keys: {:?}", names.values().collect::<Vec<_>>());
+    for ((kind, typ, key, via), n) in &pairs {
+        println!("  {n:>6}  {kind:<10} {typ:<7} {key:<26} {via}");
+    }
+    let local: usize = pairs.iter().filter(|(k, _)| k.3 == "@local").map(|(_, n)| n).sum();
+    println!("only through local_is (@local): {local}");
+    for (why, at) in &refused {
+        println!("REFUSED {} ({}): {why}", at.len(), at.iter().take(5).cloned().collect::<Vec<_>>().join(", "));
+    }
+    assert!(refused.is_empty(), "refusals above");
+}

@@ -120,13 +120,18 @@ code=$(try -X POST "$(base studio)/api/dockets/D-1/note" -d '{"body": "from the 
 api "$(base mbp)/api/dockets/D-1" | jq -e '[.entries[] | select(.kind == "note" and .body == "from the studio")] | .[0].actor.id == "you"' >/dev/null ||
   fail "mbp didn't write the note: $(api "$(base mbp)/api/dockets/D-1" | jq -c '[.entries[-1]]')"
 until_ "the studio doesn't see its note on D-1" same_heads
+# mbp's panes are mbp's: the studio answers no prompt and types into no pane of D-1's.
+for act in "approve:{\"record\": \"r\"}" "deny:{\"record\": \"r\"}" "pick:{\"action\": \"option\", \"n\": 1}" "send:{\"text\": \"hi\"}"; do
+  code=$(try -X POST "$(base studio)/api/dockets/D-1/${act%%:*}" -d "${act#*:}")
+  [ "$code" = 409 ] && jq -e '.error | test("D-1 is mbp.s: its agents run there")' "$t/body" >/dev/null || fail "${act%%:*} on D-1 from the studio: $code $(cat "$t/body")"
+done
 stop mbp
 code=$(try -X POST "$(base studio)/api/dockets/D-1/note" -d '{"body": "while asleep"}')
 [ "$code" = 503 ] && jq -e '.error | test("mbp is asleep")' "$t/body" >/dev/null || fail "a note while mbp is down: $code $(cat "$t/body")"
 status studio | jq -e '.writes.by_outcome.sent >= 1 and .writes.by_outcome.asleep >= 1 and .writes.by_outcome.refused >= 1' >/dev/null || fail "the count: $(status studio | jq -c .writes)"
 db studio "SELECT count(*) FROM entries WHERE node = 'studio' AND docket LIKE 'D-%'" | grep -qx 0 || fail "the studio wrote a D- entry"
 start mbp || fail "mbp didn't start again"
-ok "sets refused, the note written by mbp, asleep said plainly; $(status studio | jq .writes.total) writes counted"
+ok "sets refused, prompts and panes left to mbp, the note written by mbp, asleep said plainly; $(status studio | jq .writes.total) writes counted"
 
 step "a duplicate, a lost cursor, a journal started again: dropped, or repaired from the inventory"
 for c in 0 999999999; do

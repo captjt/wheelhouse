@@ -373,6 +373,13 @@ peer then:
 - leaves Herdr machines reached at those names out of what it follows, so
   it never hooks, approves or pastes into their terminals.
 
+So a docket of the other Mac's has no panes here. Approve, deny, a
+question's pick, and typing into its agent are refused on this Mac,
+plainly ("S-4 is studio's: its agents run there, so its prompts are
+answered … from studio's Wheelhouse app"), and its waiting prompts don't
+show here: answer them in that Mac's own app. This Mac shows the docket
+and its record, read only, and a note on it goes to that Mac live.
+
 `fleet_servers` is kept, so a hub that starts again stays off them before
 it hears from its peer. A name a hub has as its own is never taken from it
 by a peer's word. A peer can only make this hub keep off a server, never
@@ -413,9 +420,10 @@ The run on the two real Macs, once both have a build with phase 3.
 7. **Add**: on the MacBook Pro, `wh fleet add studio --prefix S --url
    https://<mbp>.<tailnet>.ts.net`, paste the code, and type the six words
    from the Studio's screen.
-8. **What to serve**: on each Mac, `wh settings set fleet.serve '["memory:*"]'`
-   to start with; add `owner/name` for a repo whose review dockets should
-   go, only where that's allowed.
+8. **What to serve**: unset, each Mac serves `memory:*`, every repo's
+   memory and nothing else. Add `owner/name` for a repo whose review
+   dockets should go, only where that's allowed, or `*` for all of this
+   Mac's dockets.
 9. **Check** on both: `wh fleet` shows the other reached, no skew, no
    strands stopped; the same docket shows the same head on both
    (`wh verify` prints them); a note on an `S-` docket from the MacBook Pro
@@ -423,6 +431,14 @@ The run on the two real Macs, once both have a build with phase 3.
    Rex on the Studio, and the Studio is gone from where it starts agents.
 10. **To undo**: `wh fleet leave --drop` on each, then `wh verify`. See
     "Rolling back" for an older build.
+
+**Prompts change with pairing.** Before it, the MacBook Pro follows the
+Studio's Rex, so you approve the Studio's agents from the MacBook Pro's app,
+on your phone too. Once paired, the MacBook Pro lets go of the Studio's
+Rex: the Studio's agents' prompts show, and are approved, denied, picked
+and typed into, only in **the Studio's app**, at the Studio's address from
+step 1. Keep both addresses on your phone. The MacBook Pro's app refuses
+those on an `S-` docket and says so.
 
 ## Every table, classed
 
@@ -485,6 +501,10 @@ the rest is folded here from them.
   (its Rex, its Herdr machines), never act on one, and never take one this
   hub has as its own. A peer could name a third machine's; that only
   hides its panes here.
+- **Prompts stay on their Mac.** Approve, deny, pick and typing into a
+  pane are done on the Mac that runs the agent, in its own app (see "Whose
+  panes"). Doing them from the other Mac would be a live call to that
+  Mac's hub, the only one that may act on its panes, and isn't built.
 - **Ordinary dockets by repo.** `owner/name` serves a repo's memory and
   review dockets only (see "What each Mac serves").
 
