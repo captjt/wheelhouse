@@ -75,6 +75,8 @@
 }
 .inbox-title {
   flex: 1;
+  /* Chips (a Mac, asleep, a lost runtime) never squeeze the title to nothing. */
+  min-width: 6em;
   font-weight: 500;
   overflow: hidden;
   text-overflow: ellipsis;

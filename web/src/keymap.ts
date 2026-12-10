@@ -3,6 +3,7 @@
 // Pure TypeScript (no React/JSX) so `npm test` runs it directly in Node.
 
 import { liveAgents, type Docket, type HubState, type Msg, type ReviewPr } from "./api.ts";
+import { fleetMessageKey, fleetReviewKey, type FleetItems } from "./fleet.ts";
 
 /** Launch / default route for empty hash or `/`. */
 export const DEFAULT_ROUTE = "/inbox" as const;
@@ -187,15 +188,18 @@ export function inboxEntries(
   dockets: readonly Docket[],
   messages: readonly Msg[] = [],
   prs: readonly ReviewPr[] = [],
+  fleet?: FleetItems | null,
 ): NeedsYouEntry[] {
   const items: NeedsYouEntry[] = [];
   for (const p of prs) {
     if (!p.attention) continue;
     items.push({ key: `rv:${p.full_key}`, kind: "review" });
   }
+  for (const r of fleet?.reviews ?? []) items.push({ key: fleetReviewKey(r), kind: "review" });
   for (const m of messages) {
     items.push({ key: `m${m.id}`, kind: "message" });
   }
+  for (const m of fleet?.messages ?? []) items.push({ key: fleetMessageKey(m), kind: "message" });
   for (const d of dockets) {
     const s = d.live?.state;
     const open = d.status === "todo" || d.status === "in_progress";
@@ -218,7 +222,7 @@ export function inboxEntries(
   return items;
 }
 
-export type NeedsYouState = Pick<HubState, "dockets" | "messages" | "review"> | null | undefined;
+export type NeedsYouState = (Pick<HubState, "dockets" | "messages" | "review"> & Partial<Pick<HubState, "fleet_items">>) | null | undefined;
 
 /** Visible (non-snoozed) Inbox entries for the given hub state. */
 export function visibleNeedsYou(
@@ -228,7 +232,7 @@ export function visibleNeedsYou(
 ): NeedsYouEntry[] {
   if (!state) return [];
   const map = snoozed ?? readSnoozed(now);
-  const all = inboxEntries(state.dockets ?? [], state.messages ?? [], state.review?.prs ?? []);
+  const all = inboxEntries(state.dockets ?? [], state.messages ?? [], state.review?.prs ?? [], state.fleet_items);
   return all.filter((it) => !((map[it.key] ?? 0) > now));
 }
 

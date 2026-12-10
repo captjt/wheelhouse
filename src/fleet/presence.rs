@@ -22,7 +22,12 @@ pub const SILENT_MS: i64 = 30_000;
 /// The most asks a peer may say it has: a count, never a list.
 const MAX_ASKS: u64 = 10_000;
 /// The most a peer's answer to `presence` may be.
-const MAX_PRESENCE: usize = 16 << 10;
+const MAX_PRESENCE: usize = 1 << 20;
+/// The most of each kind of Inbox item that goes to a peer, newest first.
+const MAX_ITEMS: usize = 50;
+/// The most of a message's words that go to a peer: longer, it's cut, and
+/// read in full on the Mac it's on.
+const MAX_BODY: usize = 8 << 10;
 
 /// What this hub knows of a peer's presence.
 #[derive(Clone, Debug, Default)]
@@ -32,8 +37,22 @@ pub struct Presence {
     /// How many of its agents on the dockets it serves this Mac wait on
     /// you, as it last said.
     pub asks: Option<u64>,
+    /// What waits on you in its Inbox, on the dockets it serves this Mac:
+    /// as it last said, checked as it came in.
+    pub items: Items,
     /// Whether the apps were last told it's awake: a change is said once.
     shown_awake: bool,
+}
+
+/// A peer's Inbox items that wait on you: its open messages to you, and
+/// its reviews that need you. Shown with its node; a message is answered
+/// from here through its hub, a review only on that Mac.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Items {
+    pub messages: Vec<Value>,
+    pub reviews: Vec<Value>,
+    /// Its builds that stopped for you: read only here.
+    pub builds: Vec<Value>,
 }
 
 /// Whether `p` was heard from within [`SILENT_MS`] of `now`.
@@ -91,8 +110,8 @@ pub fn asleep_words(core: &Core, node: &str) -> String {
     }
 }
 
-/// Every peer's presence, for `/api/state`: awake or not, when last heard,
-/// and how many asks it last said wait. Display only.
+/// Every peer's presence, for `/api/state`: its docket prefix, awake or
+/// not, when last heard, and how many asks it last said wait. Display only.
 pub fn status(core: &Core) -> Vec<Value> {
     if !core.link.in_fleet() {
         return Vec::new();
@@ -103,17 +122,168 @@ pub fn status(core: &Core) -> Vec<Value> {
         .into_iter()
         .map(|peer| {
             let p = core.link.presence.get(&peer.node).cloned().unwrap_or_default();
-            json!({ "node": peer.node, "awake": awake_at(&p, now), "last_heard": p.last_heard, "asks": p.asks })
+            // Its docket prefix, so the apps badge its dockets with its name.
+            let prefix = core.link.roster.as_ref().and_then(|r| r.nodes.get(&peer.node)).map(|n| n.prefix.clone());
+            json!({ "node": peer.node, "prefix": prefix, "awake": awake_at(&p, now), "last_heard": p.last_heard, "asks": p.asks })
         })
         .collect()
 }
 
-/// This hub's presence, for a peer: awake (it answered), its build, and how
-/// many of its agents on the dockets it serves that peer wait on you. A
-/// count only: which they are goes in `/fleet/v1/agents`, served alike.
-pub fn own(core: &Core) -> anyhow::Result<Value> {
+/// This hub's presence, for a peer: awake (it answered), its build, how
+/// many of its agents on the dockets it serves that peer wait on you (a
+/// count: which they are goes in `/fleet/v1/agents`, served alike), and
+/// what else waits on you in its Inbox on those dockets. `reviews` is the
+/// review controller's list (`review::watch::status`), read off the lock.
+/// Nothing from a docket it doesn't serve that peer, nor a memory docket,
+/// ever goes: not a title, not a word.
+pub fn own(core: &Core, reviews: &Value) -> anyhow::Result<Value> {
+    let served = super::answer::AgentsServed::now(core)?;
     let asks = super::answer::own_agents(core)?.iter().filter(|a| matches!(a["live"]["state"].as_str(), Some("blocked" | "error"))).count();
-    Ok(json!({ "node": core.fleet.node(), "time": link::now_ms(), "commit": env!("WH_COMMIT"), "live": super::answer::LIVE, "asks": asks }))
+    let mut messages: Vec<Value> = core
+        .store
+        .messages_where("to_addr = 'me' AND status = 'open' AND docket IS NOT NULL AND entry IS NOT NULL", [])?
+        .into_iter()
+        .filter(|m| m.docket.as_deref().is_some_and(|d| served.has(core, d)))
+        .map(|m| {
+            let v = crate::messages::view(core, &m);
+            json!({ "entry": m.entry, "docket": m.docket, "from": v["from"], "from_app": v["from_app"], "subject": m.subject, "body": m.body, "options": m.options, "created_at": m.created_at })
+        })
+        .collect();
+    messages.reverse();
+    messages.truncate(MAX_ITEMS);
+    let mut out_reviews: Vec<Value> = reviews["prs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| !p["attention"].is_null() && p["docket"].as_str().is_some_and(|d| served.has(core, d)))
+        .map(|p| json!({ "docket": p["docket"], "key": p["key"], "title": p["title"], "attention": { "kind": p["attention"]["kind"], "round": p["attention"]["round"], "text": p["attention"]["text"] }, "updated_at": p["updated_at"] }))
+        .collect();
+    out_reviews.truncate(MAX_ITEMS);
+    // A build's stop lives in this hub's memory, not on the record the peer holds.
+    let builds: Vec<Value> =
+        core.build.attention.iter().filter(|(d, _)| served.has(core, d)).take(MAX_ITEMS).map(|(d, a)| json!({ "docket": d, "kind": a.kind, "text": a.text })).collect();
+    let items = json!({ "messages": messages, "reviews": out_reviews, "builds": builds });
+    Ok(json!({ "node": core.fleet.node(), "time": link::now_ms(), "commit": env!("WH_COMMIT"), "live": super::answer::LIVE, "asks": asks, "items": items }))
+}
+
+/// Text a peer sent for show: only text, at most `max` bytes (cut at a
+/// character, and marked), or `None` when it isn't a string.
+fn shown_text(v: &Value, max: usize) -> Option<String> {
+    let t = super::answer::only_text(v.as_str()?);
+    if t.len() <= max {
+        return Some(t);
+    }
+    let mut end = max;
+    while !t.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(format!("{}…", &t[..end]))
+}
+
+/// A word a peer sent (a kind, a key, a time): short, and only what such a
+/// word is made of.
+fn word(v: &Value, max: usize) -> Option<String> {
+    v.as_str().filter(|s| !s.is_empty() && s.len() <= max && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.:/#+@".contains(&b))).map(str::to_string)
+}
+
+/// What a peer said waits on you in its Inbox, checked: only on its own
+/// dockets (whatever it says), each field in shape, only text.
+pub fn items_from(core: &Core, node: &str, v: &Value) -> Items {
+    let its = |d: &Value| d.as_str().filter(|d| d.len() <= 40 && core.link.peer_home(&core.fleet, d).as_deref() == Some(node)).map(str::to_string);
+    let messages = v["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(MAX_ITEMS)
+        .filter_map(|m| {
+            let docket = its(&m["docket"])?;
+            let entry = m["entry"].as_str().filter(|e| e.len() == 71 && e.starts_with("sha256:") && e[7..].bytes().all(|b| b.is_ascii_hexdigit()))?;
+            let body = m["body"].as_str()?;
+            let cut = body.len() > MAX_BODY;
+            let options: Vec<String> =
+                m["options"].as_array().into_iter().flatten().take(10).filter_map(|o| shown_text(o, 200)).filter(|o| !o.is_empty() && !o.contains('\n')).collect();
+            let title = core.store.state(&docket).ok().flatten().map(|s| s.title);
+            Some(json!({
+                "node": node, "entry": entry, "docket": docket, "title": title,
+                "from": shown_text(&m["from"], 120).unwrap_or_else(|| "an agent".into()), "from_app": shown_text(&m["from_app"], 40),
+                "subject": shown_text(&m["subject"], 200), "body": shown_text(&json!(body), MAX_BODY), "cut": cut, "options": options,
+                "created_at": word(&m["created_at"], 40),
+            }))
+        })
+        .collect();
+    let reviews = v["reviews"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(MAX_ITEMS)
+        .filter_map(|r| {
+            let docket = its(&r["docket"])?;
+            let a = &r["attention"];
+            Some(json!({
+                "node": node, "docket": docket, "key": shown_text(&r["key"], 200), "title": shown_text(&r["title"], 300),
+                "attention": { "kind": word(&a["kind"], 40), "round": a["round"].as_u64(), "text": shown_text(&a["text"], 2000) },
+                "updated_at": word(&r["updated_at"], 40),
+            }))
+        })
+        .collect();
+    let builds = v["builds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(MAX_ITEMS)
+        .filter_map(|b| Some(json!({ "node": node, "docket": its(&b["docket"])?, "kind": word(&b["kind"], 40), "text": shown_text(&b["text"], 2000)? })))
+        .collect();
+    Items { messages, reviews, builds }
+}
+
+/// The other Macs' builds that stopped for you, for Attention: as this
+/// hub's own build items are, with the Mac's name, read only here.
+pub fn attention(core: &Core) -> Vec<Value> {
+    let now = link::now_ms();
+    let mut out = Vec::new();
+    for (node, p) in &core.link.presence {
+        let away = !awake_at(p, now);
+        for b in &p.items.builds {
+            let docket = b["docket"].as_str().unwrap_or_default();
+            let title = core.store.state(docket).ok().flatten().map(|s| s.title);
+            out.push(json!({ "docket": docket, "title": title, "kind": "build", "text": format!("Build on {node}: {}", b["text"].as_str().unwrap_or_default()), "node": node, "away": away, "at": null }));
+        }
+    }
+    out
+}
+
+/// Every peer's Inbox items, for `/api/state` (`fleet_items`): each with its
+/// node, and `away` while that Mac isn't heard from (shown as last heard,
+/// greyed, with nothing to press).
+pub fn items(core: &Core) -> Value {
+    let now = link::now_ms();
+    let (mut messages, mut reviews) = (Vec::new(), Vec::new());
+    for p in core.link.presence.values() {
+        let away = !awake_at(p, now);
+        for m in &p.items.messages {
+            let mut m = m.clone();
+            m["away"] = json!(away);
+            messages.push(m);
+        }
+        for r in &p.items.reviews {
+            let mut r = r.clone();
+            r["away"] = json!(away);
+            reviews.push(r);
+        }
+    }
+    json!({ "messages": messages, "reviews": reviews })
+}
+
+/// A peer's message to you, answered from here: not shown again before its
+/// hub says what's open next.
+pub fn answered(core: &mut Core, node: &str, entry: &str) {
+    if let Some(p) = core.link.presence.get_mut(node) {
+        let before = p.items.messages.len();
+        p.items.messages.retain(|m| m["entry"] != entry);
+        if p.items.messages.len() != before {
+            shown(core);
+        }
+    }
 }
 
 /// Ask a peer its presence every [`POLL`], for as long as it's a peer.
@@ -124,9 +294,11 @@ pub async fn watch(shared: Shared, node: String) {
             let mut core = shared.lock();
             if let Some(v) = got {
                 let asks = v["asks"].as_u64().map(|n| n.min(MAX_ASKS));
+                let items = items_from(&core, &node, &v["items"]);
                 let p = core.link.presence.entry(node.clone()).or_default();
-                if p.asks != asks {
+                if p.asks != asks || p.items != items {
                     p.asks = asks;
+                    p.items = items;
                     shown(&mut core);
                 }
             }

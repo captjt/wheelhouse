@@ -103,7 +103,13 @@ struct Live: Hashable {
     var short: Bool { j["short"].exists ? j["short"].bool : answerable }
     /// The runtime that owns this pane is disconnected: its state is kept,
     /// and actions wait for it to come back.
-    var stale: Bool { j["stale"].bool }
+    var stale: Bool { j["stale"].bool || away }
+    /// Another Mac's pane (`host` names it) that isn't heard from: kept as
+    /// last known, greyed, nothing to press.
+    var away: Bool { j["away"].bool }
+    /// The machine it runs on (a Rex host, a Herdr machine, another Mac),
+    /// none for this Mac.
+    var host: String? { j["host"].text }
     var app: String { j["app"].str ?? "" }
     var state: LiveState { LiveState(rawValue: j["state"].str ?? "") ?? .idle }
     var kind: String? { j["kind"].text }
@@ -114,7 +120,7 @@ struct Live: Hashable {
     /// Where it runs, for people: "Herdr", "Rex".
     var runtime: String { runtimeName == "herdr" ? "Herdr" : "Rex" }
     /// Quiet stale badge ("Herdr lost" or "Rex lost"), or nil when live.
-    var staleBadge: String? { stale ? "\(runtime) lost" : nil }
+    var staleBadge: String? { away ? Fleet.asleepBadge(host) : stale ? "\(runtime) lost" : nil }
     var rexSession: String { j["rex_session"].str ?? "" }
     var pane: String { j["pane"].str ?? "" }
     var cwd: String? { j["cwd"].text }
@@ -407,6 +413,46 @@ struct Msg: Hashable, Identifiable {
     }
 }
 
+/// An agent's message to you on another Mac (`fleet_items` in /api/state):
+/// answered from here through that Mac's hub.
+struct FleetMessage: Hashable, Identifiable {
+    let j: JSON
+    var node: String { j["node"].str ?? "" }
+    var entry: String { j["entry"].str ?? "" }
+    var id: String { "fm:\(node):\(entry)" }
+    var docket: String { j["docket"].str ?? "" }
+    var docketTitle: String? { j["title"].text }
+    var from: String { j["from"].str ?? "an agent" }
+    var fromApp: String? { j["from_app"].text }
+    var subject: String? { j["subject"].text }
+    var body: String { j["body"].str ?? "" }
+    /// The words were cut to fit: read them whole on that Mac.
+    var cut: Bool { j["cut"].bool }
+    var options: [String] { j["options"].strings }
+    var createdAt: String? { j["created_at"].text }
+    /// That Mac isn't heard from: greyed, nothing to press.
+    var away: Bool { j["away"].bool }
+    var who: String { "\(fromApp.map(appName) ?? from) on \(node)" }
+    var title: String {
+        subject ?? body.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.first { !$0.isEmpty } ?? "A message from \(node)"
+    }
+}
+
+/// A review on another Mac that needs you: read only here, answered there.
+struct FleetReview: Hashable, Identifiable {
+    let j: JSON
+    var node: String { j["node"].str ?? "" }
+    var docket: String { j["docket"].str ?? "" }
+    var key: String? { j["key"].text }
+    var id: String { "fr:\(node):\(docket):\(key ?? "")" }
+    var title: String? { j["title"].text }
+    var kind: String? { j["attention"]["kind"].text }
+    var round: Int? { j["attention"]["round"].int }
+    var text: String? { j["attention"]["text"].text }
+    var updatedAt: String? { j["updated_at"].text }
+    var away: Bool { j["away"].bool }
+}
+
 struct Attention: Hashable {
     let j: JSON
     var kind: String { j["kind"].str ?? "" }
@@ -556,6 +602,9 @@ struct HubState: Hashable {
     let dockets: [Docket]
     let byId: [String: Docket]
     let messages: [Msg]
+    /// What waits on you on the other Macs, on the dockets they serve this one.
+    let fleetMessages: [FleetMessage]
+    let fleetReviews: [FleetReview]
     let review: ReviewStatus?
     let build: BuildStatus?
 
@@ -564,6 +613,8 @@ struct HubState: Hashable {
         dockets = j["dockets"].array.map(Docket.init)
         byId = Dictionary(dockets.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         messages = j["messages"].array.map(Msg.init)
+        fleetMessages = j["fleet_items"]["messages"].array.map(FleetMessage.init).filter { !$0.node.isEmpty && !$0.entry.isEmpty && !$0.docket.isEmpty }
+        fleetReviews = j["fleet_items"]["reviews"].array.map(FleetReview.init).filter { !$0.node.isEmpty && !$0.docket.isEmpty }
         review = j["review"].object == nil ? nil : ReviewStatus(j: j["review"])
         build = j["build"].object == nil ? nil : BuildStatus(j: j["build"])
     }
@@ -697,6 +748,7 @@ struct HubState: Hashable {
     /// Plain-text reason actions are disabled on a stale pane, from `runtimes[].error`.
     func staleReason(for live: Live?) -> String? {
         guard let live, live.stale else { return nil }
+        if live.away { return "\(Fleet.waitingOn(live.host)): answer it once it's back" }
         let title = live.runtime
         let err = runtimes.first { $0.name == live.runtimeName }?.error?.trimmingCharacters(in: .whitespacesAndNewlines)
         let msg = (err?.isEmpty == false ? err! : "\(title) isn't running")
@@ -705,6 +757,7 @@ struct HubState: Hashable {
     /// One-line muted reason inside a stale ask callout.
     func staleAnswerReason(for live: Live?) -> String? {
         guard let live, live.stale else { return nil }
+        if live.away { return "\(Fleet.waitingOn(live.host)): you can answer once it's back." }
         let title = live.runtime
         let err = runtimes.first { $0.name == live.runtimeName }?.error?.trimmingCharacters(in: .whitespacesAndNewlines)
         let msg = (err?.isEmpty == false ? err! : "\(title) isn't running")
@@ -1060,6 +1113,10 @@ struct Concern: Hashable, Identifiable {
     var kind: String { j["kind"].str ?? "" }
     var text: String { j["text"].str ?? "" }
     var at: String? { j["at"].text }
+    /// Another Mac's, said by it (a build that stopped there): read only here.
+    var node: String? { j["node"].text }
+    /// That Mac isn't heard from.
+    var away: Bool { j["away"].bool }
     /// A memory conflict's memory: the id in its link (`/memory/<repo>/@<id>`).
     var memory: String? {
         guard kind == "memory-conflict", let h = j["href"].str, let r = h.range(of: "/@") else { return nil }

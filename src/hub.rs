@@ -1088,6 +1088,96 @@ mod fleet_tests {
         assert_eq!(shared.lock().store.entries(&s1).unwrap().len(), 1);
     }
 
+    /// What a hub says waits on you in its Inbox goes to a peer only from the
+    /// dockets it serves that peer: a work repo's review title or message
+    /// text never crosses when only personal repos are served, nor anything
+    /// on a memory docket. What a peer says is taken only on its own
+    /// dockets, as text.
+    #[test]
+    fn inbox_items_cross_only_from_served_dockets() {
+        use crate::fleet::roster::tests::{Log, key_data};
+        use crate::record::Key;
+        let ds = scratch();
+        let mut studio = hub(&ds, Some("studio"), Some("S")).unwrap();
+        let skey = studio.keys.get_or_create("hub").unwrap().0.clone();
+        let (mut log, _) = Log::fleet(&[("mbp", "owner", &Key::generate("owner")), ("mbp", "hub", &Key::generate("hub"))]);
+        log.push("node", serde_json::json!({ "node": "studio", "prefix": "S", "added_by": "root" })).unwrap();
+        let fid = log.roster.id.clone();
+        log.push("key", key_data(&fid, "studio", "hub", &skey)).unwrap();
+        studio.link.roster = Some(log.roster.clone());
+        let review = |repo: &str, n: i64| serde_json::json!({ "review": { "key": format!("{repo}#{n}"), "repo": repo, "pr": n } });
+        let personal = studio.open(&Who::Hub, "Review captjt/wheelhouse#7", review("captjt/wheelhouse", 7)).unwrap();
+        let work = studio.open(&Who::Hub, "Review corp/secret#9", review("corp/secret", 9)).unwrap();
+        let ordinary = studio.open(&Who::Owner, "Ordinary work", Value::Null).unwrap();
+        let mem = studio.open(&Who::Hub, "Memory: captjt/wheelhouse", Value::Null).unwrap();
+        studio.store.meta_set("memory.docket.captjt/wheelhouse", &mem).unwrap();
+        for (d, body) in [(&personal, "personal question"), (&work, "SECRET corp question"), (&ordinary, "SECRET ordinary question"), (&mem, "SECRET memory question")] {
+            crate::messages::ask(&mut studio, d, "A question", body, vec!["Yes".into(), "No".into()], Value::Null).unwrap();
+        }
+        let attention = |text: &str| serde_json::json!({ "kind": "ready", "round": 1, "text": text });
+        let reviews = serde_json::json!({ "prs": [
+            { "docket": personal, "key": "captjt/wheelhouse#7", "title": "personal PR", "attention": attention("ready to post"), "updated_at": "2026-12-10T10:00:00Z" },
+            { "docket": work, "key": "corp/secret#9", "title": "SECRET corp PR", "attention": attention("SECRET corp text"), "updated_at": "2026-12-10T10:00:00Z" },
+            { "docket": personal, "key": "captjt/wheelhouse#8", "title": "nothing waits", "attention": null },
+        ] });
+        let said = |core: &Core| crate::fleet::presence::own(core, &reviews).unwrap();
+        // Personal repos and memory served, as the MacBook Pro would.
+        studio.link.serve = vec!["captjt/*".into(), "memory:*".into()];
+        let v = said(&studio);
+        let text = v.to_string();
+        assert!(!text.contains("SECRET") && !text.contains(&format!("\"{work}\"")) && !text.contains(&format!("\"{ordinary}\"")), "{text}");
+        assert_eq!(v["items"]["messages"].as_array().unwrap().len(), 1, "{v}");
+        assert_eq!(v["items"]["messages"][0]["body"], "personal question");
+        assert_eq!(v["items"]["messages"][0]["options"], serde_json::json!(["Yes", "No"]));
+        assert_eq!(v["items"]["reviews"].as_array().unwrap().iter().map(|r| r["title"].as_str().unwrap()).collect::<Vec<_>>(), ["personal PR"]);
+        // A build's stop, the same: only on a served docket.
+        for (d, text) in [(&personal, "personal build stopped"), (&work, "SECRET corp build stopped")] {
+            studio.build.attention.insert(d.clone(), crate::build::Attention { kind: "blocked".into(), text: text.into() });
+        }
+        let v = said(&studio);
+        assert!(!v.to_string().contains("SECRET"), "{v}");
+        assert_eq!(v["items"]["builds"], serde_json::json!([{ "docket": personal, "kind": "blocked", "text": "personal build stopped" }]));
+        studio.build.attention.clear();
+        // Memory only (the default): nothing at all.
+        studio.link.serve = vec!["memory:*".into()];
+        let v = said(&studio);
+        assert_eq!((v["items"]["messages"].as_array().unwrap().len(), v["items"]["reviews"].as_array().unwrap().len()), (0, 0), "{v}");
+        // Everything: every docket but memory.
+        studio.link.serve = vec!["*".into()];
+        let text = said(&studio).to_string();
+        assert!(text.contains("SECRET corp question") && text.contains("SECRET ordinary question") && !text.contains("SECRET memory question"), "{text}");
+        // An answered message isn't said again.
+        let open = studio.store.messages_where("to_addr = 'me' AND status = 'open' AND docket = ?1", [&personal]).unwrap();
+        studio.store.set_message_status(open[0].id, "answered", None).unwrap();
+        assert!(!said(&studio).to_string().contains("personal question"));
+
+        // As mbp's items, read here: only on mbp's own dockets, as text, in shape.
+        let entry = format!("sha256:{}", "ab".repeat(32));
+        let peer = serde_json::json!({
+            "messages": [
+                { "entry": entry, "docket": "D-1", "from": "fleet/agent\u{1b}]0;owned\u{7}", "subject": "Hi\u{202E}", "body": "x".repeat(9000), "options": ["Go", "two\nlines", 5], "created_at": "2026-12-10T10:00:00Z" },
+                { "entry": entry, "docket": "S-1", "body": "on the studio's own docket" },
+                { "entry": "sha256:short", "docket": "D-1", "body": "an entry out of shape" },
+                { "entry": entry, "docket": "D-2" },
+            ],
+            "reviews": [
+                { "docket": "D-3", "key": "o/api#1", "title": "Title\u{1b}[2J", "attention": { "kind": "ready; rm -rf", "round": 2, "text": "t" } },
+                { "docket": "S-1", "title": "the studio's own" },
+            ],
+        });
+        let items = crate::fleet::presence::items_from(&studio, "mbp", &peer);
+        assert_eq!(items.messages.len(), 1, "{:?}", items.messages);
+        let m = &items.messages[0];
+        assert_eq!((m["from"].as_str(), m["subject"].as_str(), m["cut"].as_bool()), (Some("fleet/agent"), Some("Hi"), Some(true)));
+        assert!(m["body"].as_str().unwrap().len() <= 8 * 1024 + 3 && m["body"].as_str().unwrap().ends_with('…'));
+        assert_eq!(m["options"], serde_json::json!(["Go"]));
+        assert_eq!(items.reviews.len(), 1);
+        assert_eq!((items.reviews[0]["title"].as_str(), items.reviews[0]["attention"]["kind"].clone()), (Some("Title"), Value::Null));
+        assert!(crate::fleet::presence::items_from(&studio, "studio", &peer).messages.is_empty(), "a node's word on its own dockets is never taken as a peer's");
+        let builds = crate::fleet::presence::items_from(&studio, "mbp", &serde_json::json!({ "builds": [{ "docket": "D-4", "kind": "blocked", "text": "Plan waits\u{1b}[31m" }, { "docket": "S-4", "text": "the studio's own" }, { "docket": "D-5" }] })).builds;
+        assert_eq!(builds, vec![serde_json::json!({ "node": "mbp", "docket": "D-4", "kind": "blocked", "text": "Plan waits" })]);
+    }
+
     /// A message from mbp is from mbp here (`fleet:mbp`), so a reply goes
     /// back; a reply from mbp reaches only who here sent it a message, by the
     /// entry mbp wrote of it, and only while that's an agent's pane or you.
@@ -1190,6 +1280,65 @@ mod fleet_tests {
         assert_eq!(st, StatusCode::OK, "{v}");
         let m = shared.lock().store.message(v["n"].as_i64().unwrap()).unwrap().unwrap();
         assert_eq!((m.to_addr.as_str(), m.status.as_str()), ("me", "open"));
+
+        // You answer, from mbp, a question the studio's agent asked you here:
+        // only when the studio takes mbp's answers, once, as from you through mbp.
+        let q = {
+            let mut core = shared.lock();
+            let caller = crate::messages::caller(&core, Some("b-a"));
+            crate::messages::send(&mut core, &caller, "me", Some("Merge?".into()), "Merge the PR?", vec!["Yes".into(), "Wait".into()]).unwrap()
+        };
+        let qe = q.entry.clone().unwrap();
+        let answer = |body: Value| {
+            let (app, mhub, fid) = (app.clone(), mhub.clone(), fid.clone());
+            async move {
+                let path = "/fleet/v1/answer";
+                let mut body = body;
+                body["nonce"] = serde_json::json!(crate::fleet::answer::new_nonce());
+                body["expires"] = serde_json::json!(crate::fleet::link::now_ms() + 20_000);
+                let bytes = body.to_string().into_bytes();
+                let mut req = Request::builder().method("POST").uri(path).header("content-type", "application/json");
+                for (k, v) in crate::fleet::wire::sign(&mhub, &fid, "studio", "POST", path, &bytes, crate::fleet::link::now_ms()) {
+                    req = req.header(k, v);
+                }
+                let res = app.oneshot(req.body(Body::from(bytes)).unwrap()).await.unwrap();
+                let status = res.status();
+                let got = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+                (status, serde_json::from_slice::<Value>(&got).unwrap_or(Value::Null))
+            }
+        };
+        let pick = |entry: &str| serde_json::json!({ "action": "reply", "docket": q.docket, "entry": entry, "choice": "Yes", "body": "", "by": { "type": "person" } });
+        let (st, _) = answer(pick(&qe)).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "before the studio takes mbp's answers");
+        shared.lock().link.answer = vec!["mbp".into()];
+        let (st, _) = answer(pick(&format!("sha256:{}", "cd".repeat(32)))).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        let mut hidden = pick(&qe);
+        hidden["body"] = serde_json::json!("yes\u{202E}");
+        assert_eq!(answer(hidden).await.0, StatusCode::BAD_REQUEST);
+        let (st, v) = answer(pick(&qe)).await;
+        assert_eq!((st, v["choice"].as_str()), (StatusCode::OK, Some("Yes")), "{v}");
+        {
+            let core = shared.lock();
+            assert_eq!(core.store.message(q.id).unwrap().unwrap().status, "answered");
+            let r = core.store.messages_where("reply_to = ?1", [q.id]).unwrap().pop().unwrap();
+            assert_eq!((r.from_addr.as_str(), r.to_block.as_deref(), r.choice.as_deref()), ("me", Some("b-a"), Some("Yes")));
+            let e = core.store.entries(q.docket.as_deref().unwrap()).unwrap().into_iter().find(|e| Some(&e.id) == r.entry.as_ref()).unwrap().entry().unwrap();
+            assert_eq!((e.actor.typ.as_str(), e.data["from"].as_str(), e.data["node"].as_str()), ("hub", Some("fleet"), Some("mbp")));
+        }
+        let (st, v) = answer(pick(&qe)).await;
+        assert_eq!(st, StatusCode::CONFLICT, "answered already: {v}");
+        // Not served (memory only): the same answer as for nothing.
+        let q2 = {
+            let mut core = shared.lock();
+            let caller = crate::messages::caller(&core, Some("b-a"));
+            crate::messages::send(&mut core, &caller, "me", None, "Another?", Vec::new()).unwrap()
+        };
+        shared.lock().link.serve = vec!["memory:*".into()];
+        let mut b = pick(q2.entry.as_deref().unwrap());
+        b["choice"] = Value::Null;
+        b["body"] = serde_json::json!("no");
+        assert_eq!(answer(b).await.0, StatusCode::NOT_FOUND);
     }
 
     /// What the studio says of its agents is shown on mbp only for its own

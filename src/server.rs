@@ -428,6 +428,7 @@ async fn state(State(shared): State<Shared>, axum::extract::Query(q): axum::extr
     let mut attention = crate::team::member::attention(&core);
     attention.extend(crate::evidence::attention(&core, &core.store.states().map_err(internal)?));
     attention.extend(crate::fleet::link::attention(&core));
+    attention.extend(crate::fleet::presence::attention(&core));
     attention.extend(crate::memory::attention(core.store.conn()));
     let parts = [
         ("review", review),
@@ -445,6 +446,8 @@ async fn state(State(shared): State<Shared>, axum::extract::Query(q): axum::extr
         ("team", crate::team::member::status(&core)),
         // Each peer awake or not, and when last heard: display only.
         ("presence", json!(crate::fleet::presence::status(&core))),
+        // What waits on you in each peer's Inbox, on the dockets it serves this Mac.
+        ("fleet_items", crate::fleet::presence::items(&core)),
     ];
     let fleet = core.fleet.json();
     drop(core);

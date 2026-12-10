@@ -42,6 +42,16 @@ export function StaleChip({ live }: { live?: Live | null }) {
   );
 }
 
+/** Which Mac an item is on, when it's another Mac's: a quiet neutral chip. */
+export function NodeChip({ node }: { node?: string | null }) {
+  if (!node) return null;
+  return (
+    <span className="node-chip" title={`On ${node}`}>
+      {node}
+    </span>
+  );
+}
+
 /** The pane button: Open in Herdr or Rex (and a peek) on the Mac, View pane anywhere else. */
 export function PaneButton({ id, block, small, label, live }: { id: string; block?: string; small?: boolean; label?: string; live?: Live | null }) {
   const hub = useHub();

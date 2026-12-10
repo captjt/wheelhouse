@@ -45,6 +45,7 @@ pub fn routes() -> Router<Shared> {
         .route("/api/fleet/leave", post(leave))
         .route("/api/fleet/follow", post(follow_again))
         .route("/api/fleet/sync", post(sync))
+        .route("/api/fleet/reply", post(reply_there))
 }
 
 type Answer = std::result::Result<Response, Bad>;
@@ -198,8 +199,10 @@ async fn hello(State(shared): State<Shared>, method: Method, uri: Uri, h: Header
 /// the dockets it serves the peer wait on you: polled every 10 s.
 async fn presence(State(shared): State<Shared>, method: Method, uri: Uri, h: HeaderMap) -> Answer {
     signed(&shared, &method, &uri, &h, b"")?;
+    // The reviews that wait on you, read off the hub's lock.
+    let reviews = crate::review::watch::status(&shared);
     let core = shared.lock();
-    super::presence::own(&core).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"))).and_then(ok)
+    super::presence::own(&core, &reviews).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"))).and_then(ok)
 }
 
 #[derive(Deserialize)]
@@ -272,8 +275,11 @@ async fn answer(State(shared): State<Shared>, method: Method, uri: Uri, h: Heade
     }
     taken_from(&shared, &from)?;
     // An answer that acts: good for 30 s, and taken once.
-    let acts = matches!(action.as_str(), "pick" | "send");
+    let acts = matches!(action.as_str(), "pick" | "send" | "reply");
     let expires = if acts { Some(fresh_once(&shared, &from, sent, &req["nonce"], &req["expires"])?) } else { None };
+    if action == "reply" {
+        return reply_to_you(&shared, &from, &req).map(|v| axum::Json(v).into_response());
+    }
     // Typed into an agent: nothing in it that doesn't show, checked before anything else.
     if action == "send" && req["text"].as_str().is_some_and(|t| !crate::approve::plain(Some(t))) {
         return Err(fail(StatusCode::BAD_REQUEST, "That message has characters in it that don't show, so it isn't typed into the pane. Nothing was sent."));
@@ -323,6 +329,48 @@ async fn answer(State(shared): State<Shared>, method: Method, uri: Uri, h: Heade
         _ => unreachable!("checked above"),
     };
     ok(v)
+}
+
+/// Your answer, from the other Mac, to one of this Mac's agents' messages
+/// to you (`wh send --to me`), on a docket it serves that Mac (never a
+/// memory docket), while it's still open here: the first answer wins, here.
+/// Written by this hub as from you through the other Mac (never with this
+/// Mac's owner key), naming it, and delivered to the agent as yours.
+fn reply_to_you(shared: &Shared, from: &str, req: &Value) -> std::result::Result<Value, Bad> {
+    let nothing = || fail(StatusCode::NOT_FOUND, "nothing that answers is here");
+    let entry = req["entry"].as_str().filter(|e| e.len() == 71 && e.starts_with("sha256:") && e[7..].bytes().all(|b| b.is_ascii_hexdigit())).ok_or_else(nothing)?;
+    let body = req["body"].as_str().unwrap_or_default();
+    if body.len() > 64 << 10 || !crate::approve::plain(Some(body)) {
+        return Err(fail(StatusCode::BAD_REQUEST, "That answer has characters in it that don't show, or is over 64 KB. Nothing was sent."));
+    }
+    let choice = match &req["choice"] {
+        Value::Null => None,
+        Value::String(c) if c.len() <= 200 && crate::approve::plain(Some(c)) => Some(c.clone()),
+        _ => return Err(fail(StatusCode::BAD_REQUEST, "an answer's choice is one of the message's options")),
+    };
+    let mut core = shared.lock();
+    let served = answer::AgentsServed::now(&core).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    let m = core
+        .store
+        .messages_where("entry = ?1 AND to_addr = 'me'", [entry])
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?
+        .into_iter()
+        .next()
+        .ok_or_else(nothing)?;
+    if !m.docket.as_deref().is_some_and(|d| served.has(&core, d)) {
+        return Err(nothing());
+    }
+    if m.status != "open" {
+        return Err(fail(StatusCode::CONFLICT, "That message was answered already. Nothing was sent."));
+    }
+    let by = said_by(&req["by"]);
+    let words = if body.trim().is_empty() { String::new() } else { format!("{}\n\n({})", body.trim_end(), by_words(from, &by)) };
+    let you = crate::messages::Caller { addr: crate::messages::ME.into(), block: None, session: None, who: Who::Hub };
+    let mut via = json!({});
+    answer::Via { node: from.to_string(), by, expires: None }.mark(&mut via);
+    let r = crate::messages::reply_with(&mut core, &you, m.id, &words, choice.as_deref(), via).map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    say!("fleet: {from} answered message #{} for you", m.id);
+    Ok(json!({ "ok": true, "choice": r.choice }))
 }
 
 /// The ask a peer approves or denies: which prompt, in which pane, at
@@ -749,6 +797,40 @@ async fn follow_again(State(shared): State<Shared>, axum::Json(req): axum::Json<
     core.link.repair.insert(req.node.clone());
     core.link.restart();
     ok(json!({ "following": true }))
+}
+
+#[derive(Deserialize)]
+struct ReplyThere {
+    docket: String,
+    entry: String,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    choice: Option<String>,
+    #[serde(default)]
+    nonce: Option<String>,
+}
+
+/// Answer another Mac's agent's message to you, from here: sent to that
+/// Mac's hub now, which writes it (`reply_to_you` there). Only for a docket
+/// of the other Mac's; never queued.
+async fn reply_there(State(shared): State<Shared>, axum::Json(req): axum::Json<ReplyThere>) -> Answer {
+    if req.body.trim().is_empty() && req.choice.is_none() {
+        return Err(fail(StatusCode::BAD_REQUEST, "an empty reply"));
+    }
+    let payload = json!({ "entry": req.entry, "body": req.body, "choice": req.choice, "nonce": req.nonce });
+    let Some(r) = answer::forward(&shared, &req.docket, "reply", payload).await else {
+        return Err(fail(StatusCode::BAD_REQUEST, format!("{} is this Mac's: answer its messages with wh reply", req.docket)));
+    };
+    let v = r.map_err(|(s, m)| fail(s, m))?;
+    let home = {
+        let core = shared.lock();
+        core.link.peer_home(&core.fleet, &req.docket)
+    };
+    if let Some(home) = home {
+        super::presence::answered(&mut shared.lock(), &home, &req.entry);
+    }
+    ok(v)
 }
 
 async fn sync(State(shared): State<Shared>) -> Answer {

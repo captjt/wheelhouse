@@ -142,4 +142,26 @@ start studio || fail "the studio didn't start again"
 db studio "SELECT COUNT(*) FROM messages WHERE body LIKE 'still there?%' OR body LIKE 'one more thing%'" | grep -qx 0 || fail "the studio has a message it was asleep for"
 ok "delivered and recorded on the studio; the reply delivered and recorded on mbp, and back again; refused at once while asleep, nothing written"
 
+step "one Inbox: the studio's agent's question to you shows on mbp, with its node; answered from mbp, it reaches the agent"
+fleet_msgs() { api "$(base mbp)/api/state" | jq -c '.fleet_items.messages'; }
+code=$(try -X POST "$(base studio)/api/messages" -d '{"to": "me", "subject": "Release", "body": "Cut the release now?", "options": ["Yes", "Wait"], "block": "block:agent-1"}')
+[ "$code" = 200 ] || fail "the studio's agent asking you: $code $(cat "$t/body")"
+until_ "mbp doesn't show the studio's question: $(fleet_msgs)" sh -c "curl -fsS -H 'x-wheelhouse: 1' $(base mbp)/api/state | jq -e '.fleet_items.messages | any(.node == \"studio\" and .body == \"Cut the release now?\" and .options == [\"Yes\", \"Wait\"] and (.away | not))'"
+entry=$(fleet_msgs | jq -r '.[] | select(.body == "Cut the release now?") | .entry')
+QD=$(fleet_msgs | jq -r '.[] | select(.body == "Cut the release now?") | .docket')
+idle_on studio
+code=$(try -X POST "$(base mbp)/api/fleet/reply" -d "$(jq -nc --arg d "$QD" --arg e "$entry" --arg n "$(nonce)" '{docket: $d, entry: $e, choice: "Wait", body: "", nonce: $n}')")
+[ "$code" = 200 ] && jq -e '.ok and .choice == "Wait"' "$t/body" >/dev/null || fail "answering the studio's question from mbp: $code $(cat "$t/body")"
+fleet_msgs | jq -e 'all(.body != "Cut the release now?")' >/dev/null || fail "mbp still shows the answered question: $(fleet_msgs)"
+pasted_once() { # hub regex: pasted into agent-1 once
+  jq -e --arg re "$2" '[.pasted[] | select(.block == "block:agent-1" and (.text | test($re)))] | length == 1' "$t/$1/rex.json"
+}
+until_ "the answer didn't reach the studio's agent: $(pasted_on studio | tail -6)" pasted_once studio 'from the user \(through Wheelhouse\), replying to #[0-9]+[^\n]*\n(.*\n)*\nWait'
+[ "$(db studio "SELECT status FROM messages WHERE body = 'Cut the release now?'")" = answered ] || fail "the question isn't answered on the studio"
+api "$(base studio)/api/dockets/$QD" | jq -e '[.entries[] | select(.kind == "decision" and .data.choice == "Wait")] | length == 1 and (.[0] | .actor.type == "hub" and .data.node == "mbp")' >/dev/null || fail "the answer isn't on the studio's record as from mbp"
+# The first answer wins, there.
+code=$(try -X POST "$(base mbp)/api/fleet/reply" -d "$(jq -nc --arg d "$QD" --arg e "$entry" --arg n "$(nonce)" '{docket: $d, entry: $e, choice: "Yes", body: "", nonce: $n}')")
+[ "$code" = 409 ] && jq -e '.error | test("answered already")' "$t/body" >/dev/null || fail "a second answer: $code $(cat "$t/body")"
+ok "shown on mbp with its node and options; answered from mbp, delivered on the studio, recorded there as from mbp; a second answer refused"
+
 api -X POST "$(base studio)/api/settings" -d '{"fleet": {"answer": []}}' >/dev/null || fail "fleet.answer emptied on the studio"

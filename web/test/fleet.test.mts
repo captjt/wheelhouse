@@ -54,3 +54,30 @@ test("on a fleet docket the writer is a Mac, never a teammate", () => {
   assert.equal(mateOf({ type: "person", id: "sam" }, "ACME-3", "jordan"), "sam");
   assert.equal(mateOf({ type: "agent", id: "codex@jordan" }, "ACME-3", "jordan"), null);
 });
+
+test("another Mac's items: its node by prefix, asleep said plainly, their own keys", async () => {
+  const { nodeOfDocket, asleepBadge, waitingOn, fleetMessageKey, fleetReviewKey } = await import("../src/fleet.ts");
+  const { staleBadge, staleReason, staleAnswerReason, paneActions } = await import("../src/api.ts");
+  const { inboxEntries, needsYouCount } = await import("../src/keymap.ts");
+  setFleet({ node: "mbp", prefix: "D", suffix: "mbp" });
+  const presence = [{ node: "studio", prefix: "S", awake: false, last_heard: 1 }];
+  assert.equal(nodeOfDocket("S-3", presence), "studio");
+  assert.equal(nodeOfDocket("D-3", presence), null, "this Mac's own has no badge");
+  assert.equal(nodeOfDocket("ACME-3", presence), null, "a team's docket isn't a Mac's");
+  assert.equal(nodeOfDocket("Q-3", presence), null, "a prefix nobody has");
+  assert.equal(asleepBadge("studio"), "studio asleep");
+  assert.equal(waitingOn("mbp"), "waiting on mbp (asleep)");
+  const away = { block: "b", runtime: "rex" as const, stale: true, away: true, host: "mbp", app: "claude-code", state: "blocked", rex_session: "", pane: "", answerable: true };
+  assert.equal(staleBadge(away), "mbp asleep");
+  assert.equal(staleReason(null, away), "waiting on mbp (asleep): answer it once it's back");
+  assert.equal(staleAnswerReason(null, away), "waiting on mbp (asleep): you can answer once it's back.");
+  assert.equal(paneActions(null, { ...away, stale: false }).canApprove, false, "away alone is enough to press nothing");
+  const m = { node: "studio", entry: `sha256:${"ab".repeat(32)}`, docket: "S-1", from: "studio/agent", body: "Merge?", options: ["Yes"] };
+  const r = { node: "studio", docket: "S-2", key: "o/r#1", attention: { kind: "ready" } };
+  assert.equal(fleetMessageKey(m), `fm:studio:sha256:${"ab".repeat(32)}`);
+  assert.equal(fleetReviewKey(r), "fr:studio:S-2:o/r#1");
+  const entries = inboxEntries([], [], [], { messages: [m], reviews: [r] });
+  assert.deepEqual(entries.map((e) => e.kind), ["review", "message"]);
+  assert.equal(needsYouCount({ dockets: [], messages: [], fleet_items: { messages: [m], reviews: [r] } }, Date.now(), {}), 2);
+  setFleet({ node: "mbp", prefix: "D", suffix: "mbp" });
+});

@@ -1,7 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { getText, paneRuntime, post, pressNonce, runtimeOf, runtimeTitle, type ApiError, type Docket, type HubState, type Live } from "./api";
 import { addEvent, affects, cursorOf, emptyChange, foldPage, foldState, isEmpty, lastSeq, merge, share, type Change, type Cursored, type Deps, type Paged } from "./follow";
-import { setFleet } from "./fleet";
+import { setFleet, type FleetMessage } from "./fleet";
 import { useToast } from "./ui";
 
 // One stream of the hub's events for the whole app. Each burst of events
@@ -273,6 +273,8 @@ type Hub = {
   /** `live`: which agent's prompt; the docket's lead's when left out. */
   answer: (d: Docket, approve: boolean, live?: Live | null) => Promise<void>;
   replyTo: (id: number, body: string, choice?: string) => Promise<void>;
+  /** Answer another Mac's agent's message to you: sent to that Mac's hub now, never queued. */
+  replyThere: (m: FleetMessage, body: string, choice?: string) => Promise<void>;
   fileMessage: (id: number) => Promise<void>;
   create: (title: string, note?: string) => Promise<string>;
   /** Hold it (Build and Review take no steps) with why, or resume it. */
@@ -381,6 +383,14 @@ export function HubProvider({ children }: { children: ReactNode }) {
       post<{ to: string; choice?: string }>(`/api/messages/${id}/reply`, { body, choice }).then(
         (r) => {
           toast(`${choice ? `Chose ${choice}` : "Replied"} · it goes to ${r.to} between turns`);
+          reload();
+        },
+        fail,
+      ),
+    replyThere: (m, body, choice) =>
+      post<{ choice?: string }>("/api/fleet/reply", { docket: m.docket, entry: m.entry, body, choice, nonce: pressNonce() }).then(
+        () => {
+          toast(`${choice ? `Chose ${choice}` : "Replied"} · ${m.node} took it`);
           reload();
         },
         fail,

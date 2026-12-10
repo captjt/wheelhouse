@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { appName, appOfName, type Msg } from "./api";
+import { waitingOn, type FleetMessage } from "./fleet";
 import { AppAvatar, HubAvatar, IconExternal } from "./icons";
 import { onThisMac } from "./Pane";
 import { agoLong, useHub } from "./live";
@@ -323,3 +324,97 @@ export function MessageCard({
 export const msgTitle = (m: Msg) => m.subject || m.body.split("\n").find((l) => l.trim())?.trim() || `Message #${m.id}`;
 export const msgFrom = (m: Msg) =>
   m.from === "wheelhouse" ? "Wheelhouse" : m.from_member ? `${m.from_member}'s ${m.from_app || "agent"}` : m.from_app || appName(m.from);
+
+/** An agent's message to you on another Mac: answered from here through that
+ * Mac's hub, at once; while it's asleep, shown greyed with nothing to press. */
+export function FleetMessageCard({ m, compact }: { m: FleetMessage; compact?: boolean }) {
+  const hub = useHub();
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState<string | null>(null);
+  const [replying, setReplying] = useState(!compact);
+  const off = !!m.away || !!busy;
+  const send = (choice?: string) => {
+    if (off || (!choice && !text.trim())) return;
+    setBusy(choice ?? "reply");
+    hub.replyThere(m, text, choice).then(
+      () => setText(""),
+      () => {},
+    ).finally(() => setBusy(null));
+  };
+  const from = `${m.from_app ? appName(m.from_app) : m.from} on ${m.node}`;
+  const stop = (e: { preventDefault: () => void; stopPropagation: () => void }) => {
+    e.preventDefault();
+    e.stopPropagation();
+  };
+  return (
+    <div className={`msg-card${m.away ? " msg-away" : ""}`}>
+      <div className="msg-head">
+        <AppAvatar app={appOfName(m.from_app ?? undefined)} size={18} />
+        <strong>{from}</strong>
+        <span className="muted">{m.options.length ? "asks you" : "wrote to you"}</span>
+        {m.subject && <span className="msg-subject">· {m.subject}</span>}
+        <span className="spacer" />
+        <span className="node-chip">{m.node}</span>
+        {m.created_at && <span className="act-time">{agoLong(m.created_at)}</span>}
+      </div>
+      {compact ? (
+        <div className="msg-body-preview">{bodyPreview(m.body, 3)}</div>
+      ) : (
+        <div className="msg-body">
+          <Prose text={m.body} />
+        </div>
+      )}
+      {m.cut && <div className="muted small">Cut short here: read it whole on {m.node}.</div>}
+      {m.away && <div className="inbox-stale-note">{waitingOn(m.node)}: you can answer once it's back.</div>}
+      {m.options.length > 0 && (
+        <div className="msg-options">
+          {m.options.map((o, i) => (
+            <button
+              key={o}
+              className={`btn btn-small${i === 0 ? " btn-approve" : ""}`}
+              disabled={off}
+              onClick={(e) => {
+                stop(e);
+                send(o);
+              }}
+            >
+              {busy === o ? "Sending…" : o}
+            </button>
+          ))}
+        </div>
+      )}
+      {compact && !replying && !m.away && (
+        <span className="inbox-msg-inline-bar">
+          <button
+            type="button"
+            className="btn btn-small"
+            onClick={(e) => {
+              stop(e);
+              setReplying(true);
+            }}
+          >
+            Reply
+          </button>
+        </span>
+      )}
+      {replying && !m.away && (
+        <div className="msg-reply" onClick={stop}>
+          <textarea
+            placeholder={m.options.length ? "Add words to your choice, or answer in your own…" : `Reply to ${from}…`}
+            value={text}
+            rows={compact ? 2 : 1}
+            onChange={(e) => setText(e.target.value)}
+            onKeyDown={(e) => {
+              e.stopPropagation();
+              if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) (e.preventDefault(), send());
+              else if (e.key === "Escape" && compact) setReplying(false);
+            }}
+          />
+          <button className="btn btn-small" disabled={off || !text.trim()} onClick={() => send()}>
+            {busy === "reply" ? "Sending…" : "Reply"} <Kbd>⌘↩</Kbd>
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}

@@ -1,6 +1,6 @@
 // The hub's API, as the app sees it. See src/server.rs.
 
-import { docketNumber, isFleetDocket, type Fleet } from "./fleet.ts";
+import { asleepBadge, docketNumber, isFleetDocket, waitingOn, type Fleet, type FleetItems, type PeerPresence } from "./fleet.ts";
 
 /** A terminal multiplexer Wheelhouse's agents run in. See docs/runtimes.md. */
 export type RuntimeName = "rex" | "herdr";
@@ -30,14 +30,15 @@ export const openLabel = (d?: { live?: Live | null; agent?: AgentRef | null } | 
   `Open in ${block ? runtimeTitle(runtimeOf(block)) : paneRuntime(d)}`;
 
 /** The quiet badge on a stale pane ("Herdr lost" or "Rex lost"), or null when live. */
-export const staleBadge = (live?: Pick<Live, "block" | "runtime" | "stale"> | null): string | null =>
-  live?.stale ? `${runtimeTitle(live.runtime ?? runtimeOf(live.block))} lost` : null;
+export const staleBadge = (live?: Pick<Live, "block" | "runtime" | "stale" | "away" | "host"> | null): string | null =>
+  live?.away ? asleepBadge(live.host) : live?.stale ? `${runtimeTitle(live.runtime ?? runtimeOf(live.block))} lost` : null;
 
 /** Plain-text reason actions are disabled on a stale pane, from `runtimes[].error`. */
 export function staleReason(
   s: Pick<HubState, "runtimes"> | null | undefined,
-  live?: Pick<Live, "block" | "runtime" | "stale"> | null,
+  live?: Pick<Live, "block" | "runtime" | "stale" | "away" | "host"> | null,
 ): string | null {
+  if (live?.away) return `${waitingOn(live.host)}: answer it once it's back`;
   if (!live?.stale) return null;
   const name = live.runtime ?? runtimeOf(live.block);
   const title = runtimeTitle(name);
@@ -48,8 +49,9 @@ export function staleReason(
 /** One-line muted reason inside a stale ask callout or phone ask row. */
 export function staleAnswerReason(
   s: Pick<HubState, "runtimes"> | null | undefined,
-  live?: Pick<Live, "block" | "runtime" | "stale"> | null,
+  live?: Pick<Live, "block" | "runtime" | "stale" | "away" | "host"> | null,
 ): string | null {
+  if (live?.away) return `${waitingOn(live.host)}: you can answer once it's back.`;
   if (!live?.stale) return null;
   const name = live.runtime ?? runtimeOf(live.block);
   const title = runtimeTitle(name);
@@ -59,7 +61,8 @@ export function staleAnswerReason(
 
 /** Which pane actions are enabled right now, and why not when stale. */
 export function paneActions(s: Pick<HubState, "runtimes"> | null | undefined, live?: Live | null) {
-  const stale = !!live?.stale;
+  // Another Mac's pane that isn't heard from is held as last known: nothing to press.
+  const stale = !!live?.stale || !!live?.away;
   const badge = staleBadge(live);
   const reason = staleReason(s, live);
   const state = live?.state;
@@ -162,6 +165,8 @@ export type Live = {
   steer?: boolean;
   /** The runtime that owns this pane is disconnected: its state is kept, actions wait for it to come back. */
   stale?: boolean;
+  /** Another Mac's pane (`host` names it) that isn't heard from: kept as last known, greyed, nothing to press. */
+  away?: boolean;
   app: string;
   state: string;
   kind?: string | null;
@@ -308,6 +313,10 @@ export type Attention = {
   at?: string | null;
   /** Where it's settled, when that isn't a docket (a memory conflict: its memory). */
   href?: string | null;
+  /** Another Mac's, said by it (a build that stopped there): read only here. */
+  node?: string | null;
+  /** That Mac isn't heard from. */
+  away?: boolean;
 };
 
 export type LinearRef = {
@@ -535,6 +544,10 @@ export type HubState = {
   team?: TeamStatus;
   /** Who this hub is in the fleet: its node id and docket prefix (docs/fleet.md). Older hubs leave it out. */
   fleet?: Fleet;
+  /** Each other Mac: awake, or when it was last heard. Display only (docs/fleet.md, Presence). */
+  presence?: PeerPresence[];
+  /** What waits on you on the other Macs, on the dockets they serve this one. */
+  fleet_items?: FleetItems;
   dockets: Docket[];
   asks: Ask[];
   agents: HubAgent[];

@@ -57,7 +57,7 @@ export function Palette({
   const cmds = useMemo<Cmd[]>(() => {
     const out: Cmd[] = [];
     // What needs you, answerable right here.
-    const asks = inboxItems(hub.state?.dockets ?? [], hub.state?.messages ?? [], hub.state?.review?.prs ?? []);
+    const asks = inboxItems(hub.state?.dockets ?? [], hub.state?.messages ?? [], hub.state?.review?.prs ?? [], hub.state?.fleet_items);
     for (const it of asks) {
       const d = it.d;
       const l = it.live ?? d.live;
@@ -74,6 +74,10 @@ export function Palette({
         const who = it.who ? ` (${it.who})` : "";
         out.push({ id: `ap-${it.key}`, group: "Needs you", label: `Approve ${d.id}${who}: ${l.msg ?? "the prompt"}`, keywords: `approve permission yes ${d.title}`, run: () => hub.answer(d, true, l) });
         out.push({ id: `dn-${it.key}`, group: "Needs you", label: `Deny ${d.id}${who}: ${l.msg ?? "the prompt"}`, keywords: `deny permission no ${d.title}`, run: () => hub.answer(d, false, l) });
+      } else if (it.fm && it.fm.options.length && !it.fm.away) {
+        const m = it.fm;
+        for (const o of m.options)
+          out.push({ id: `fop-${it.key}-${o}`, group: "Needs you", label: `${m.docket} on ${m.node} · ${m.subject || "a question"}: ${o}`, keywords: `answer reply ${m.node} ${d.title}`, run: () => hub.replyThere(m, "", o) });
       } else if (it.m && it.m.options.length) {
         const m = it.m;
         for (const o of m.options)

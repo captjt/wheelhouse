@@ -859,3 +859,77 @@ struct MessageCard: View {
         }
     }
 }
+
+/// An agent's message to you on another Mac: answered from here through that
+/// Mac's hub, at once; while it's asleep, greyed with nothing to press.
+struct FleetMessageCard: View {
+    let m: FleetMessage
+    var compact = false
+    @Environment(Store.self) private var store
+    @State private var text = ""
+    @State private var busy: String?
+
+    var body: some View {
+        let off = m.away || busy != nil
+        VStack(alignment: .leading, spacing: compact ? 6 : 10) {
+            // In an Inbox row, the row says who and what: only the words and the buttons.
+            if !compact {
+                HStack(spacing: 7) {
+                    AppAvatar(app: appOfName(m.fromApp), size: 18)
+                    Text(m.who).font(.system(size: 12.5, weight: .semibold))
+                    Text(m.options.isEmpty ? "wrote to you" : "asks you").foregroundStyle(K.muted)
+                    if let s = m.subject { Text("· \(s)").foregroundStyle(K.text2).lineLimit(1) }
+                    Spacer()
+                    NodeChip(node: m.node)
+                    if let at = m.createdAt { Text(agoLong(at)).foregroundStyle(K.faint) }
+                }
+                .font(.system(size: 12.5))
+            }
+            if compact {
+                let preview = inboxBodyPreview(m.body, maxLines: 3)
+                if !preview.isEmpty {
+                    Text(preview).font(.system(size: 12)).foregroundStyle(K.text2).lineLimit(3).fixedSize(horizontal: false, vertical: true)
+                }
+            } else {
+                MarkdownView(text: m.body)
+            }
+            if m.cut { Text("Cut short here: read it whole on \(m.node).").font(.system(size: 11.5)).foregroundStyle(K.muted) }
+            if m.away { Text("\(Fleet.waitingOn(m.node)): you can answer once it's back.").font(.system(size: 11.5)).foregroundStyle(K.muted) }
+            if !m.options.isEmpty {
+                HStack(spacing: 6) {
+                    ForEach(Array(m.options.enumerated()), id: \.offset) { i, o in
+                        if i == 0 {
+                            Button(busy == o ? "Sending…" : o) { send(o) }.buttonStyle(.borderedProminent).tint(K.accent)
+                        } else {
+                            Button(busy == o ? "Sending…" : o) { send(o) }
+                        }
+                    }
+                }
+                .controlSize(.small)
+                .disabled(off)
+            }
+            if !compact, !m.away {
+                HStack(alignment: .bottom, spacing: 8) {
+                    Editor(text: $text, placeholder: m.options.isEmpty ? "Reply to \(m.who)…" : "Add words to your choice, or answer in your own…", minHeight: 20, maxHeight: 140, focus: false, onSubmit: { send(nil) })
+                        .padding(7)
+                        .background(K.main, in: RoundedRectangle(cornerRadius: 7))
+                        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(K.line))
+                    Button(busy == "reply" ? "Sending…" : "Reply") { send(nil) }
+                        .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || off)
+                        .help("Reply (⌘↩)")
+                }
+                .controlSize(.small)
+            }
+        }
+        .opacity(m.away ? 0.6 : 1)
+    }
+
+    private func send(_ choice: String?) {
+        guard !m.away, busy == nil, choice != nil || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        busy = choice ?? "reply"
+        Task {
+            if await store.replyThere(m, text, choice: choice) { text = "" }
+            busy = nil
+        }
+    }
+}

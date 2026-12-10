@@ -19,7 +19,8 @@ import { atName, composeToast, type ComposeResult } from "./compose";
 import { AttentionIcon } from "./Verify";
 import { attentionShown } from "./evidence";
 import { ReviewActions, RiskChip, VerdictChip, draftLine, schedulePostReview, waitsWhy } from "./Reviews";
-import { MessageCard, msgFrom, msgTitle, scheduleDiscardMessage } from "./Messages";
+import { FleetMessageCard, MessageCard, msgFrom, msgTitle, scheduleDiscardMessage } from "./Messages";
+import { asleepBadge, fleetMessageKey, fleetReviewKey, nodeOfDocket, waitingOn, type FleetItems, type FleetMessage, type FleetReview } from "./fleet";
 import { DocketScreen } from "./Docket";
 import { AppAvatar, IconActive, IconCheck, IconDisplay, IconExternal, IconInbox, IconPR, IconX, LiveIcon, TitleText } from "./icons";
 import { isAnswerableKind } from "./keymap";
@@ -28,7 +29,7 @@ import { InlineMd, Kbd, Sheet, useKeys, useMenu, usePhone, useToast, type MenuIt
 import { rowMenu, swipeEnd } from "./views";
 import { DisplayMenu } from "./Display";
 import { LargeTitle, SwipeRow, type SwipeAction } from "./mobile";
-import { StaleChip, usePane } from "./Pane";
+import { NodeChip, StaleChip, usePane } from "./Pane";
 import { QuestionPicker } from "./Picker";
 import {
   UNDO_MS,
@@ -58,6 +59,10 @@ export type Item = {
   at?: string | null;
   m?: Msg;
   p?: ReviewPr;
+  /** An agent's message to you on another Mac. */
+  fm?: FleetMessage;
+  /** A review on another Mac that needs you: read only here. */
+  fr?: FleetReview;
   key: string;
   live?: Live | null;
   who?: string;
@@ -96,9 +101,20 @@ const placeholder = (id: string, title: string, at: string): Docket =>
     quick: false,
   }) as Docket;
 
-export function inboxItems(dockets: Docket[], messages: Msg[] = [], prs: ReviewPr[] = []): Item[] {
+export function inboxItems(dockets: Docket[], messages: Msg[] = [], prs: ReviewPr[] = [], fleet?: FleetItems | null): Item[] {
   const items: Item[] = [];
   const byId = new Map(dockets.map((d) => [d.id, d]));
+  // The other Macs': read only (a review), or answered through their hub (a message).
+  for (const r of fleet?.reviews ?? []) {
+    const d = byId.get(r.docket) || placeholder(r.docket, `Review ${r.key ?? r.docket}${r.title ? `: ${r.title}` : ""}`, r.updated_at || "");
+    const kind = r.attention.kind ? ATTENTION[r.attention.kind] ?? "Needs you" : "Needs you";
+    const round = r.attention.round ? ` (round ${r.attention.round})` : "";
+    items.push({ d, kind: "review", fr: r, line: `${kind}${round}: ${r.attention.text || r.title || ""} · answer on ${r.node}`, at: r.updated_at, key: fleetReviewKey(r) });
+  }
+  for (const m of fleet?.messages ?? []) {
+    const d = byId.get(m.docket) || placeholder(m.docket, m.title || m.subject || m.docket, m.created_at || "");
+    items.push({ d, kind: "message", fm: m, line: `${m.from_app ? appName(m.from_app) : m.from} on ${m.node}: ${m.subject || firstLine(m.body)}`, at: m.created_at, key: fleetMessageKey(m) });
+  }
   for (const p of prs) {
     if (!p.attention) continue;
     const d = (p.docket && byId.get(p.docket)) || placeholder(p.key, `Review ${p.key}${p.title ? `: ${p.title}` : ""}`, p.updated_at || "");
@@ -396,7 +412,10 @@ export function InboxView() {
   const snoozes = useSnoozes();
   const pending = usePendingActions();
 
-  const allItems = useMemo(() => inboxItems(hub.state?.dockets ?? [], hub.state?.messages ?? [], hub.state?.review?.prs ?? []), [hub.state]);
+  const allItems = useMemo(
+    () => inboxItems(hub.state?.dockets ?? [], hub.state?.messages ?? [], hub.state?.review?.prs ?? [], hub.state?.fleet_items),
+    [hub.state],
+  );
   const { visible: activeItems, snoozed: snoozedItems } = useMemo(() => partitionSnoozed(allItems, snoozes), [allItems, snoozes]);
 
   const [groupBy, setGroupBy] = useState<"priority" | "docket">(() => store<"priority" | "docket">("inbox-group", "priority")[0]);
@@ -551,7 +570,7 @@ export function InboxView() {
         full: false,
       };
     }
-    if (it.kind === "review") return { leading: [], trailing: [snoozeAct], full: false };
+    if (it.kind === "review" || it.fm) return { leading: [], trailing: [snoozeAct], full: false };
     const live = it.live ?? it.d.live;
     const leading: SwipeAction[] =
       it.kind === "blocked" && live?.answerable && !live.stale
@@ -594,6 +613,8 @@ export function InboxView() {
     e: () => {
       if (current?.kind === "message" && current.m) {
         scheduleFileMessage(current.m);
+      } else if (current?.fm || current?.fr) {
+        // The other Mac's: nothing to close from here.
       } else if (current && current.d.entries) {
         void hub.setStatus(current.d.id, "done", current.d.status);
       } else if (shownAtt?.docket) {
@@ -603,12 +624,12 @@ export function InboxView() {
     },
     a: () => {
       const l = current?.live ?? current?.d.live;
-      if (current && current.kind !== "message" && l?.answerable && !l.stale) void hub.answer(current.d, true, current.live);
+      if (current && current.kind === "blocked" && l?.answerable && !l.stale && !l.away) void hub.answer(current.d, true, current.live);
     },
     // `x` denies with 5-second undo (`d` MUST NEVER deny in Inbox).
     x: () => {
       const l = current?.live ?? current?.d.live;
-      if (current && current.kind !== "message" && l?.answerable && !l.stale) scheduleDenyItem(current);
+      if (current && current.kind === "blocked" && l?.answerable && !l.stale && !l.away) scheduleDenyItem(current);
     },
     r: () => {
       if (current?.kind === "done") {
@@ -636,7 +657,9 @@ export function InboxView() {
       [1, 2, 3, 4, 5, 6].map((n) => [
         String(n),
         () => {
-          if (current?.m && current.m.options[n - 1] !== undefined) {
+          if (current?.fm && !current.fm.away && current.fm.options[n - 1] !== undefined) {
+            void hub.replyThere(current.fm, "", current.fm.options[n - 1]);
+          } else if (current?.m && current.m.options[n - 1] !== undefined) {
             const choice = current.m.options[n - 1];
             if (isReviseOption(choice)) {
               setReviseTrigger({ id: current.m.id, choice, seq: Date.now() });
@@ -702,7 +725,7 @@ export function InboxView() {
         }}
       >
         <span className="inbox-avatar">
-          {it.p ? (
+          {it.p || it.fr ? (
             <span className="inbox-pr">
               <IconPR size={14} />
             </span>
@@ -718,7 +741,10 @@ export function InboxView() {
             <span className="inbox-title">
               <TitleText d={it.d} />
             </span>
-            <StaleChip live={l} />
+            <NodeChip node={it.fm?.node ?? it.fr?.node ?? nodeOfDocket(it.d.id, hub.state?.presence)} />
+            {(it.fm?.away || it.fr?.away) && <span className="stale-chip">{asleepBadge(it.fm?.node ?? it.fr?.node)}</span>}
+            {/* Another Mac's message or review is about itself, not its docket's pane. */}
+            {!it.fm && !it.fr && <StaleChip live={l} />}
             <span className="inbox-age">{ago(it.at)}</span>
             {!phone && (
               <button
@@ -741,6 +767,12 @@ export function InboxView() {
             {it.kind === "blocked" ? (l?.kind ? `${l.kind}: ` : "Needs you: ") : it.kind === "error" ? "Failed: " : ""}
             <InlineMd text={it.line} links={false} />
           </span>
+          {it.fm && (
+            <span className="inbox-actions inbox-msg-wrap">
+              <FleetMessageCard m={it.fm} compact />
+            </span>
+          )}
+          {it.fr && <span className="inbox-stale-note">Read only here: answer it on {it.fr.node}{it.fr.away ? `, ${waitingOn(it.fr.node)}` : ""}.</span>}
           {it.p?.attention?.kind === "ready" && (
             <span className="inbox-actions">
               <ReviewActions p={it.p} small />
@@ -1081,6 +1113,8 @@ export function InboxView() {
                       <span className="inbox-main">
                         <span className="inbox-top">
                           <span className="inbox-title">{d ? <TitleText d={d} /> : a.title}</span>
+                          <NodeChip node={a.node ?? nodeOfDocket(a.docket, hub.state?.presence)} />
+                          {a.away && <span className="stale-chip">{asleepBadge(a.node)}</span>}
                           <span className="inbox-age">{ago(a.at)}</span>
                         </span>
                         <span className="inbox-line">
@@ -1097,6 +1131,14 @@ export function InboxView() {
           <div className="split-detail">
             {shownAtt?.docket && hub.byId.get(shownAtt.docket) ? (
               <DocketScreen key={shownAtt.docket} id={shownAtt.docket} embedded />
+            ) : current?.fm ? (
+              <div className="docket embedded">
+                <div className="docket-main">
+                  <div className="docket-col">
+                    <FleetMessageCard key={current.key} m={current.fm} />
+                  </div>
+                </div>
+              </div>
             ) : current && current.d.entries > 0 ? (
               <DocketScreen key={current.d.id} id={current.d.id} embedded />
             ) : current?.m ? (
@@ -1123,12 +1165,16 @@ export function InboxView() {
         <Sheet
           tall
           onClose={() => setSheetKey(null)}
-          title={sheetItem.m ? msgTitle(sheetItem.m) : sheetItem.p ? `Review ${sheetItem.p.key}` : sheetItem.d.title}
+          title={sheetItem.m ? msgTitle(sheetItem.m) : sheetItem.fm ? sheetItem.fm.subject || `From ${sheetItem.fm.node}` : sheetItem.p ? `Review ${sheetItem.p.key}` : sheetItem.d.title}
           className="inbox-detail-sheet"
         >
           {sheetItem.m ? (
             <div className="inbox-sheet-msg">
               <MessageCard m={sheetItem.m} />
+            </div>
+          ) : sheetItem.fm ? (
+            <div className="inbox-sheet-msg">
+              <FleetMessageCard m={sheetItem.fm} />
             </div>
           ) : sheetItem.p ? (
             <DocketlessReviewDetail p={sheetItem.p} />

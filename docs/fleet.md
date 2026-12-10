@@ -558,6 +558,36 @@ took the request and then didn't answer, or broke off, is never said to
 be asleep: it can't be told whether what was sent went in, and you're told
 that, so you look before sending it again.
 
+## One Inbox
+
+Presence also carries what else waits on you in the peer's Inbox: its
+agents' open messages to you, its reviews that need you, and its builds
+that stopped for you, only on the
+dockets it serves this Mac (never a memory docket's). A docket it doesn't
+serve sends nothing: not a review's title, not a message's words. With
+the default `fleet.serve` (memory only), nothing crosses; serving
+`captjt/*` sends the personal repos' items and nothing from any other
+repo. The receiving hub takes each item only on that peer's own dockets,
+as text (anything hidden or a control character dropped), at most 50 of
+each kind, a message cut at 8 KB (and marked, to read whole on its Mac).
+
+The apps list them beside this Mac's, each with its Mac's name. Agents on
+a peer's dockets carry the name too.
+
+- A peer's message to you is answered from here (`POST /api/fleet/reply`),
+  through `/fleet/v1/answer` with action `reply`: good for 30 seconds,
+  taken once, and only by a hub that takes this Mac's answers
+  (`fleet.answer`). The owning hub writes the answer as from you through
+  this Mac, naming it, and delivers it to the agent as yours. The first
+  answer wins, on either Mac; a second is refused as answered already.
+  Not on a docket it serves this Mac, it answers as for nothing there.
+- A peer's review is read only here: answer it on its Mac. So is a build
+  that stopped there, listed in Attention as "Build on studio: …".
+  What Attention says from a peer's record (held, failing, closed on your
+  word) comes from the dockets this Mac holds, with the Mac's name.
+- While the peer is asleep, its items stay, greyed, as waiting on it,
+  with nothing to press.
+
 ## Leaving
 
 `wh fleet leave` stops following every peer. What this Mac holds of
@@ -795,8 +825,7 @@ builds this table again and keeps the embeddings it had.
 
 ## What isn't built yet
 
-One Inbox and one Attention across Macs (phase 4); the phone reaching
-either Mac (phase 5); writing to the other Mac's dockets, decided on the
+The phone reaching either Mac through one of them (phase 5); writing to the other Mac's dockets, decided on the
 counts above (phase 6); controllers moving between Macs (phase 7); a third
 Mac; relaying (a Mac serves only what it wrote); taking a node or key out
 with `purge` (refused for now; `revoke` works); the `after` field; and

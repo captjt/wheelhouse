@@ -43,3 +43,52 @@ export function isOwnDocket(id: unknown, prefix: string = own): boolean {
 
 /** A docket's number, for ordering: 12 for `D-12` and `ACME-12`; 0 for anything else. */
 export const docketNumber = (id: unknown): number => parseDocketId(id)?.n ?? 0;
+
+/** Another Mac in the fleet as this hub last heard it (`presence` in /api/state): display only. */
+export type PeerPresence = { node: string; prefix?: string | null; awake: boolean; last_heard?: number | null; asks?: number | null };
+
+/** An agent's message to you on another Mac, on a docket it serves this one (`fleet_items` in /api/state). */
+export type FleetMessage = {
+  node: string;
+  entry: string;
+  docket: string;
+  title?: string | null;
+  from: string;
+  from_app?: string | null;
+  subject?: string | null;
+  body: string;
+  /** The words were cut to fit: read them whole on that Mac. */
+  cut?: boolean;
+  options: string[];
+  created_at?: string | null;
+  /** That Mac isn't heard from: shown greyed, nothing to press. */
+  away?: boolean;
+};
+
+/** A review on another Mac that needs you: read only here, answered on that Mac. */
+export type FleetReview = {
+  node: string;
+  docket: string;
+  key?: string | null;
+  title?: string | null;
+  attention: { kind?: string | null; round?: number | null; text?: string | null };
+  updated_at?: string | null;
+  away?: boolean;
+};
+
+export type FleetItems = { messages: FleetMessage[]; reviews: FleetReview[] };
+
+/** The Mac a docket is on, when it's another Mac's: by its prefix, from presence. Null for this hub's own and a team's. */
+export function nodeOfDocket(id: unknown, presence?: readonly PeerPresence[] | null): string | null {
+  const d = parseDocketId(id);
+  if (!d || d.prefix.length !== 1 || d.prefix === own) return null;
+  return presence?.find((p) => p.prefix === d.prefix)?.node ?? null;
+}
+
+/** "studio asleep" or "waiting on studio (asleep)": how an item on a Mac that isn't heard from is labelled. */
+export const asleepBadge = (node?: string | null): string => `${node || "Other Mac"} asleep`;
+export const waitingOn = (node?: string | null): string => `waiting on ${node || "the other Mac"} (asleep)`;
+
+/** An Inbox key for another Mac's item: never one of this hub's (`m12`, `rv:…`). */
+export const fleetMessageKey = (m: Pick<FleetMessage, "node" | "entry">): string => `fm:${m.node}:${m.entry}`;
+export const fleetReviewKey = (r: Pick<FleetReview, "node" | "docket" | "key">): string => `fr:${r.node}:${r.docket}:${r.key ?? ""}`;

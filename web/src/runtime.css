@@ -18,6 +18,27 @@
   white-space: nowrap;
 }
 
+/* Which Mac an item is on: neutral, never orange (orange is for asks). */
+.node-chip {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 9px;
+  border: 1px solid var(--line-2);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+/* Another Mac's message while it's asleep: kept, greyed, nothing to press. */
+.msg-card.msg-away {
+  opacity: 0.6;
+}
+
 /* Muted grey reason lines: orange is for asks, not for state. */
 .stale-note,
 .callout-stale-note,

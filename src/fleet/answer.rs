@@ -44,7 +44,7 @@ pub const MAX_ASK: usize = 64 << 10;
 /// The actions a peer may take on this Mac's agents through
 /// `/fleet/v1/answer`, and the reads that go with them (a question's
 /// options, the pane's screen). Approve and deny go to `/fleet/v1/approve`.
-pub const ACTIONS: &[&str] = &["picker", "pick", "send", "screen"];
+pub const ACTIONS: &[&str] = &["picker", "pick", "send", "screen", "reply"];
 
 /// The live plane's version, in `hello` (`live`): 2 has `/fleet/v1/approve`
 /// and a nonce and expiry on every answer that acts. A hub sends answers
@@ -609,6 +609,7 @@ fn reply_keys(action: &str) -> &'static [&'static str] {
         "picker" => &["picker", "since", "typed", "live"],
         "pick" => &["did", "cleared", "picker", "since", "typed", "recorded", "now"],
         "send" => &["ok", "steered"],
+        "reply" => &["ok", "choice"],
         "screen" => &["text", "live", "at"],
         _ => &[],
     }
@@ -761,7 +762,7 @@ async fn ask(shared: &Shared, home: &str, docket: &str, action: &str, path: &str
     for (k, v) in o.iter_mut() {
         let fits = match k.as_str() {
             "cleared" | "recorded" | "ok" | "steered" | "typed" => v.is_boolean(),
-            "answer" | "did" | "now" | "since" => v.is_string() || v.is_null(),
+            "answer" | "did" | "now" | "since" | "choice" => v.is_string() || v.is_null(),
             "at" => v.is_i64() || v.is_null(),
             "picker" | "live" => v.is_object() || v.is_null(),
             _ => true,
