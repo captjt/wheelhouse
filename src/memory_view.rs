@@ -128,7 +128,7 @@ fn link_name(mm: &Mem) -> &str {
 
 /// Live memories' vectors in a repo, whatever text they were made from.
 fn vectors(conn: &Connection, repo: &str) -> Result<Vectors> {
-    let mut st = conn.prepare("SELECT v.id, v.vec FROM memory_vec v JOIN memory m ON m.id = v.id WHERE m.repo = ?1 AND m.expired_at IS NULL AND v.model = ?2")?;
+    let mut st = conn.prepare("SELECT m.id, v.vec FROM memory m JOIN memory_vecs v ON v.sha = m.doc_sha AND v.model = ?2 WHERE m.repo = ?1 AND m.expired_at IS NULL")?;
     Ok(st.query_map(params![repo, f::MODEL], |r| Ok((r.get::<_, String>(0)?, f::from_blob(&r.get::<_, Vec<u8>>(1)?))))?.collect::<rusqlite::Result<_>>()?)
 }
 

@@ -176,9 +176,7 @@ pub(crate) fn from_blob(b: &[u8]) -> Vec<f32> {
 /// before the body. The model reads 512 tokens, and half of Guardian's
 /// memories run past that: the words written to find it go in first.
 pub fn doc_text(mm: &Mem) -> String {
-    let body: String = mm.body.chars().take(1_200).collect();
-    let head = format!("{}. {}.", mm.subject, mm.summary);
-    [head.as_str(), mm.aka.trim(), mm.alt.trim(), body.trim()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ")
+    m::doc_text(&mm.subject, &mm.summary, &mm.aka, &mm.alt, &mm.body)
 }
 
 // ---- step 1: the shortlist ----
@@ -201,14 +199,13 @@ pub fn gather(conn: &Connection, repo: &str, q: &str, tiers: &[&str]) -> Result<
     let keywords = m::search(conn, repo, q, tiers, 50)?.into_iter().map(|(mm, snip)| (mm.id, snip)).collect();
     let mut vectors = HashMap::new();
     let mut missing = 0;
-    let mut st = conn.prepare("SELECT text_sha, vec FROM memory_vec WHERE id = ?1 AND model = ?2")?;
+    let mut st = conn.prepare("SELECT vec FROM memory_vecs WHERE model = ?1 AND sha = ?2")?;
     for mm in &pool {
-        let sha = sha256_hex(doc_text(mm).as_bytes());
-        match st.query_row(params![mm.id, MODEL], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))).optional()? {
-            Some((s, v)) if s == sha => {
+        match st.query_row(params![MODEL, mm.doc_sha], |r| r.get::<_, Vec<u8>>(0)).optional()? {
+            Some(v) => {
                 vectors.insert(mm.id.clone(), from_blob(&v));
             }
-            _ => missing += 1,
+            None => missing += 1,
         }
     }
     Ok(Gathered { pool, keywords, vectors, missing })
@@ -236,9 +233,9 @@ pub fn embed_texts(todo: &[(String, String, String)], embed: &Embedder) -> Vec<(
 
 /// Under the lock: keep vectors made.
 pub fn store_vectors(conn: &Connection, new: &[(String, String, Vec<f32>)]) -> Result<()> {
-    let mut st = conn.prepare("INSERT OR REPLACE INTO memory_vec (id, model, text_sha, vec) VALUES (?1, ?2, ?3, ?4)")?;
-    for (id, sha, v) in new {
-        st.execute(params![id, MODEL, sha, to_blob(v)])?;
+    let mut st = conn.prepare("INSERT OR REPLACE INTO memory_vecs (model, sha, vec) VALUES (?1, ?2, ?3)")?;
+    for (_, sha, v) in new {
+        st.execute(params![MODEL, sha, to_blob(v)])?;
     }
     Ok(())
 }
@@ -740,7 +737,7 @@ async fn warm_pass(shared: &Shared) -> Result<()> {
     {
         let core = shared.lock();
         let conn = core.store.conn();
-        conn.execute("DELETE FROM memory_vec WHERE id NOT IN (SELECT id FROM memory WHERE expired_at IS NULL)", [])?;
+        conn.execute("DELETE FROM memory_vecs WHERE sha NOT IN (SELECT doc_sha FROM memory WHERE expired_at IS NULL)", [])?;
         conn.execute("DELETE FROM memory_alt WHERE id NOT IN (SELECT id FROM memory WHERE expired_at IS NULL)", [])?;
     }
     // Other words first: they're part of what's embedded. A hub with no
@@ -804,23 +801,22 @@ async fn warm_pass(shared: &Shared) -> Result<()> {
     Ok(())
 }
 
-/// Live memories whose text has no vector: (id, text, sha), at most `n`.
+/// Live memories whose text has no vector: (id, text, sha), at most `n`,
+/// each text once.
 pub fn missing_vectors(conn: &Connection, n: usize) -> Result<Vec<(String, String, String)>> {
-    let mut have: HashMap<String, String> = HashMap::new();
-    let mut st = conn.prepare("SELECT id, text_sha FROM memory_vec WHERE model = ?1")?;
-    for row in st.query_map(params![MODEL], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
-        let (id, sha) = row?;
-        have.insert(id, sha);
-    }
-    let mut out = Vec::new();
-    for mm in m::live_everywhere(conn)? {
-        let text = doc_text(&mm);
-        let sha = sha256_hex(text.as_bytes());
-        if have.get(&mm.id) != Some(&sha) {
-            out.push((mm.id, text, sha));
-            if out.len() == n {
-                break;
-            }
+    let mut st = conn.prepare(&format!(
+        "SELECT {} FROM memory m LEFT JOIN memory_vecs v ON v.model = ?1 AND v.sha = m.doc_sha WHERE m.expired_at IS NULL AND v.sha IS NULL ORDER BY m.n",
+        m::COLS
+    ))?;
+    let mut out: Vec<(String, String, String)> = Vec::new();
+    for mm in st.query_map(params![MODEL], m::mem)? {
+        let mm = mm?;
+        if out.iter().any(|(_, _, sha)| *sha == mm.doc_sha) {
+            continue;
+        }
+        out.push((mm.id.clone(), doc_text(&mm), mm.doc_sha));
+        if out.len() == n {
+            break;
         }
     }
     Ok(out)
@@ -1008,7 +1004,7 @@ mod tests {
         assert!(embed_query(q, &|_, _| None).is_none());
         assert!(shortlist(&g, &HashMap::new(), 5).is_empty());
         // A changed memory's old vector doesn't count.
-        conn.execute("UPDATE memory_vec SET text_sha = 'old'", []).unwrap();
+        conn.execute("UPDATE memory_vecs SET sha = 'old' || sha", []).unwrap();
         assert_eq!(missing_vectors(conn, 1).unwrap().len(), 1, "at most n");
         assert_eq!(gather(conn, "o/api", q, &["accepted"]).unwrap().missing, 2);
     }

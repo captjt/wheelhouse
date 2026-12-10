@@ -606,7 +606,8 @@ moving work, "Working state off the record"):
 | `memory` | Derived | The memory projection, folded from memory entries on each node |
 | `memory_fts` | Derived | The projection's search index |
 | `memory_alt` | Derived | Other words a model wrote for a memory, on this Mac: made again here for a copied one |
-| `memory_vec` | Derived | Embeddings made on this Mac: made again here for a copied memory |
+| `memory_entry` | Derived | Every memory entry held, from every node: what the memory fold reads |
+| `memory_vecs` | Derived | Embeddings made on this Mac, by the text embedded: made here for a copied memory |
 | `memory_log` | Node-local | What this hub handed its agents |
 | `meta` | Node-local | This node's settings in the store: node id and prefix, docket count, journal id, memory dockets by repo, controllers' switches |
 | `keys` | Node-local | This node's own keys by name. The fleet's keys are on F-0's roster |

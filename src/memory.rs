@@ -7,6 +7,12 @@
 //! expired. The `memory` table and its FTS5 index are derived, rebuilt from
 //! the entries whenever `VERSION` changes, like the dockets' fold.
 //!
+//! In a fleet (docs/fleet.md, Spec: "Memory across Macs") each Mac writes
+//! its own memory docket per repo, and every Mac holds every Mac's: the
+//! table is a fold over all of them, the same whatever order they came in
+//! (`recompute`). Who wrote a memory is the role of the key that signed it,
+//! on the fleet roster, never what its actor says.
+//!
 //! How sure a memory is follows who wrote it. A person's (written, imported
 //! or accepted) is `accepted`. An agent's own is `agent`: memory is the
 //! agent's, built working with its person, so it's handed out at once,
@@ -38,7 +44,7 @@ use crate::hub::{Core, Who};
 use crate::record::{Entry, Stored};
 
 /// Bump when the projection changes: the hub rebuilds it on start.
-pub const VERSION: &str = "4";
+pub const VERSION: &str = "5";
 
 pub const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS memory (  -- derived from `memory` entries: one row per version
@@ -61,10 +67,26 @@ CREATE TABLE IF NOT EXISTS memory (  -- derived from `memory` entries: one row p
   replaced_by TEXT,
   proposes TEXT,               -- an agent's new version of an accepted memory: the one it would replace, once accepted
   aka TEXT NOT NULL DEFAULT '',  -- other words for it, from its writer (on the record)
-  alt TEXT NOT NULL DEFAULT ''   -- other words for it, written by a model (memory_alt: derived, not on the record)
+  alt TEXT NOT NULL DEFAULT '',  -- other words for it, written by a model (memory_alt: derived, not on the record)
+  node TEXT NOT NULL DEFAULT '', -- the Mac whose strand it's on: mbp, studio (local: a hub in no fleet)
+  signer TEXT NOT NULL DEFAULT '', -- the role of the key that signed it: person (an owner key), agent, hub, unknown
+  conflict TEXT,               -- while it's one of two live versions of a memory: the id of the memory they both replace
+  doc_sha TEXT NOT NULL DEFAULT ''  -- sha256 of the text embedded (doc_text): its vector's key in memory_vecs
 );
 CREATE INDEX IF NOT EXISTS memory_live ON memory(repo, expired_at);
 CREATE INDEX IF NOT EXISTS memory_replaced ON memory(replaced_by);
+-- Every memory entry held, from every Mac, forgets too: what the fold reads. Derived.
+CREATE TABLE IF NOT EXISTS memory_entry (
+  id TEXT PRIMARY KEY,
+  repo TEXT NOT NULL,
+  at TEXT NOT NULL,
+  signer TEXT NOT NULL,        -- as memory.signer
+  forget INTEGER NOT NULL,     -- 1: it retires what it names and is no version itself
+  taint INTEGER NOT NULL,      -- 1: written after untrusted input (or holding what looks like a secret)
+  proposes TEXT,
+  targets TEXT NOT NULL        -- JSON [[id, also]]: what it names in replaces (also 0), then also_replaces (1)
+);
+CREATE INDEX IF NOT EXISTS memory_entry_repo ON memory_entry(repo);
 CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(subject, summary, body, cites, alt, content='memory', content_rowid='n', tokenize='porter unicode61');
 -- Kept across rebuilds: made by models from a memory's text, so made again only when that changes.
 CREATE TABLE IF NOT EXISTS memory_alt (  -- other words for a memory, so a search in other words finds it
@@ -73,12 +95,11 @@ CREATE TABLE IF NOT EXISTS memory_alt (  -- other words for a memory, so a searc
   model TEXT NOT NULL,
   at TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS memory_vec (  -- a memory version's embedding
-  id TEXT NOT NULL,
+CREATE TABLE IF NOT EXISTS memory_vecs (  -- embeddings, by the text embedded: the same text (an accept, another Mac's copy) once
   model TEXT NOT NULL,
-  text_sha TEXT NOT NULL,      -- of the text embedded: a different text is embedded again
+  sha TEXT NOT NULL,           -- sha256 of the text (memory.doc_sha)
   vec BLOB NOT NULL,           -- little-endian f32s, unit length
-  PRIMARY KEY (id, model)
+  PRIMARY KEY (model, sha)
 );
 CREATE TABLE IF NOT EXISTS memory_log (  -- what the hub handed agents, for the token meter
   n INTEGER PRIMARY KEY,
@@ -97,11 +118,17 @@ CREATE INDEX IF NOT EXISTS memory_log_docket ON memory_log(docket);
 CREATE INDEX IF NOT EXISTS memory_log_repo ON memory_log(repo);
 ";
 
-/// What `SCHEMA` can't add to a table an older hub made.
+/// What `SCHEMA` can't add to a table an older hub made. A `memory` table
+/// from an older projection is left as it is: the start rebuilds it
+/// (`rebuild_if_stale`), and only then is it indexed by conflict.
 pub fn migrate(conn: &Connection) -> Result<()> {
-    let cols: Vec<String> = conn.prepare("PRAGMA table_info(memory_log)")?.query_map([], |r| r.get::<_, String>(1))?.collect::<rusqlite::Result<_>>()?;
-    if !cols.iter().any(|c| c == "how") {
+    let cols =
+        |t: &str| -> Result<Vec<String>> { Ok(conn.prepare(&format!("PRAGMA table_info({t})"))?.query_map([], |r| r.get::<_, String>(1))?.collect::<rusqlite::Result<_>>()?) };
+    if !cols("memory_log")?.iter().any(|c| c == "how") {
         conn.execute_batch("ALTER TABLE memory_log ADD COLUMN how TEXT")?;
+    }
+    if cols("memory")?.iter().any(|c| c == "conflict") {
+        conn.execute_batch("CREATE INDEX IF NOT EXISTS memory_conflict ON memory(conflict) WHERE conflict IS NOT NULL")?;
     }
     Ok(())
 }
@@ -582,82 +609,497 @@ pub fn accept(core: &mut Core, id: &str) -> Result<Value> {
 
 // ---- the projection ----
 
-fn tier_of(e: &Entry) -> &'static str {
-    match e.actor.typ.as_str() {
-        "person" | "hub" => "accepted",
-        _ if e.data["taint"].as_array().is_some_and(|t| !t.is_empty()) => "quarantined",
-        _ if e.data["proposes"].is_string() => "proposed",
-        _ => "agent",
+/// What a key's role makes its writer: `person` (an owner key), `agent`,
+/// `hub`, or `unknown`.
+fn role_word(use_: &str) -> &'static str {
+    match use_ {
+        "owner" => "person",
+        "agent" => "agent",
+        "hub" => "hub",
+        _ => "unknown",
     }
 }
 
-/// Fold one entry into the memory table, all of it or none. Anything but a
-/// well-formed `memory` entry is passed over.
-pub fn project(conn: &Connection, s: &Stored, e: &Entry) -> Result<()> {
+/// A key's role from the name this hub keeps it under (`owner`, `hub`,
+/// `agent-claude-code@local`): for a hub in no fleet, and for this hub's
+/// own keys the fleet log doesn't name yet.
+fn use_of_name(name: &str) -> &'static str {
+    match name {
+        "owner" => "owner",
+        "hub" => "hub",
+        n if n.starts_with("agent-") => "agent",
+        _ => "",
+    }
+}
+
+/// Who signed what: each key's role and node, from the fleet log this store
+/// holds (Spec: Identity, "Keys"), else, for this hub's own strand only, the
+/// keys it made itself. Never from an entry's actor, which its writer says.
+#[derive(Clone, Default)]
+pub struct Signers {
+    /// key id → (node, use), from the roster.
+    roster: HashMap<String, (String, String)>,
+    /// key id → use, this hub's own keys.
+    own: HashMap<String, String>,
+    /// This store's own strand.
+    me: String,
+}
+
+/// The roster's keys, by the fleet log's head: folded again only when the
+/// log moves.
+type RosterKeys = HashMap<String, (String, String)>;
+static ROSTER_KEYS: Mutex<Option<(String, std::sync::Arc<RosterKeys>)>> = Mutex::new(None);
+
+impl Signers {
+    /// From the store: its fleet log (folded once per log head) and its
+    /// own keys. A log that doesn't check names no one: what peers signed
+    /// is then `unknown`, and handed out as nothing.
+    pub fn load(store: &crate::store::Store) -> Signers {
+        let conn = store.conn();
+        let head: Option<String> =
+            conn.query_row("SELECT chain FROM entries WHERE docket = ?1 ORDER BY seq DESC LIMIT 1", [crate::fleet::roster::LOG], |r| r.get(0)).optional().unwrap_or_else(|e| {
+                say!("memory: the fleet log didn't read, so only this Mac's own keys are known: {e:#}");
+                None
+            });
+        let roster = match head {
+            None => std::sync::Arc::new(RosterKeys::new()),
+            Some(head) => {
+                let cached = ROSTER_KEYS.lock().ok().and_then(|g| g.as_ref().filter(|(h, _)| *h == head).map(|(_, k)| k.clone()));
+                match cached {
+                    Some(k) => k,
+                    None => {
+                        let keys = store
+                            .entries(crate::fleet::roster::LOG)
+                            .and_then(|es| crate::fleet::roster::Roster::fold(&es))
+                            .map(|r| r.keys.into_iter().map(|(id, k)| (id, (k.node, k.use_))).collect::<RosterKeys>())
+                            .unwrap_or_else(|e| {
+                                say!("memory: the fleet log doesn't check, so only this Mac's own keys are known: {e:#}");
+                                RosterKeys::new()
+                            });
+                        let keys = std::sync::Arc::new(keys);
+                        if let Ok(mut g) = ROSTER_KEYS.lock() {
+                            *g = Some((head, keys.clone()));
+                        }
+                        keys
+                    }
+                }
+            }
+        };
+        let own = conn
+            .prepare("SELECT keyid, name FROM keys")
+            .and_then(|mut st| st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>())
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(id, name)| Some((id, use_of_name(&name).to_string())).filter(|(_, u)| !u.is_empty()))
+            .collect();
+        Signers { roster: (*roster).clone(), own, me: store.own().to_string() }
+    }
+
+    /// The role of `keyid`, signing on `strand`'s strand: `unknown` for a
+    /// key of another node, or one nobody names.
+    pub fn role(&self, keyid: &str, strand: &str) -> &'static str {
+        match self.roster.get(keyid) {
+            Some((node, use_)) => {
+                if node == strand {
+                    role_word(use_)
+                } else {
+                    "unknown"
+                }
+            }
+            None if strand == self.me => self.own.get(keyid).map(|u| role_word(u)).unwrap_or("unknown"),
+            None => "unknown",
+        }
+    }
+
+    #[cfg(test)]
+    pub fn of(roster: &[(&str, &str, &str)], own: &[(&str, &str)], me: &str) -> Signers {
+        Signers {
+            roster: roster.iter().map(|(k, n, u)| (k.to_string(), (n.to_string(), u.to_string()))).collect(),
+            own: own.iter().map(|(k, u)| (k.to_string(), u.to_string())).collect(),
+            me: me.to_string(),
+        }
+    }
+}
+
+/// An entry id as the record writes it: `sha256:` and 64 lower-case hex.
+fn entry_id_ok(s: &str) -> bool {
+    s.strip_prefix("sha256:").is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+}
+
+/// Which repo's memory docket each strand is, read once per fold: the repo
+/// its `open` entry names, else none.
+#[derive(Default)]
+pub struct Dockets(HashMap<(String, String), Option<String>>);
+
+impl Dockets {
+    fn repo(&mut self, conn: &Connection, docket: &str, node: &str) -> Result<Option<String>> {
+        let k = (docket.to_string(), node.to_string());
+        if let Some(r) = self.0.get(&k) {
+            return Ok(r.clone());
+        }
+        let env: Option<String> = conn.query_row("SELECT envelope FROM entries WHERE docket = ?1 AND node = ?2 AND seq = 1", params![docket, node], |r| r.get(0)).optional()?;
+        let repo = env
+            .map(|envelope| Stored { docket: docket.into(), node: node.into(), seq: 1, id: String::new(), chain: String::new(), envelope })
+            .and_then(|s| s.entry().ok())
+            .filter(|e| e.kind == "open")
+            .and_then(|e| e.data["memory"].as_str().map(str::to_string))
+            .filter(|r| valid_repo(r));
+        self.0.insert(k, repo.clone());
+        Ok(repo)
+    }
+}
+
+/// The text a memory is embedded from (and its `doc_sha` hashed from): what
+/// it says, its other words before the body. The model reads 512 tokens,
+/// and half of Guardian's memories run past that: the words written to find
+/// it go in first.
+pub fn doc_text(subject: &str, summary: &str, aka: &str, alt: &str, body: &str) -> String {
+    let body: String = body.chars().take(1_200).collect();
+    let head = format!("{subject}. {summary}.");
+    [head.as_str(), aka.trim(), alt.trim(), body.trim()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
+pub fn sha256_hex(b: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(b))
+}
+
+/// Take one entry in: into `memory_entry` when it's a memory entry that
+/// counts, and into `memory` when it's a version with a body, with its
+/// tier left for `recompute`. Its repo, to recompute, or none.
+///
+/// Nothing a peer sends is trusted: a memory counts only on a memory docket
+/// of its own repo (its strand's `open` says so), its text is cleaned and
+/// held to what `remember` allows (more is passed over, whole), what it
+/// names must be entry ids, and who wrote it is its key's role
+/// (`Signers`), never its actor.
+pub fn ingest(conn: &Connection, s: &Stored, e: &Entry, signers: &Signers, dockets: &mut Dockets) -> Result<Option<String>> {
     if e.kind != "memory" {
-        return Ok(());
+        return Ok(None);
     }
-    conn.execute_batch("SAVEPOINT memory_project")?;
-    match project_in(conn, s, e) {
-        Ok(()) => {
-            conn.execute_batch("RELEASE memory_project")?;
-            Ok(())
-        }
-        Err(err) => {
-            let _ = conn.execute_batch("ROLLBACK TO memory_project; RELEASE memory_project");
-            Err(err)
-        }
-    }
-}
-
-fn project_in(conn: &Connection, s: &Stored, e: &Entry) -> Result<()> {
     let d = &e.data;
-    let Some(repo) = d["repo"].as_str().filter(|r| valid_repo(r)) else { return Ok(()) };
-    // A person's acceptance may retire the accepted memory an agent's
-    // correction proposed to replace.
-    let also = if tier_of(e) == "accepted" { d["also_replaces"].as_str() } else { None };
-    for r in e.replaces.iter().map(String::as_str).chain(also) {
-        conn.execute("UPDATE memory SET expired_at = ?1, replaced_by = ?2 WHERE id = ?3 AND repo = ?4 AND expired_at IS NULL", params![e.at, s.id, r, repo])?;
+    let Some(repo) = d["repo"].as_str().filter(|r| valid_repo(r)).map(str::to_string) else { return Ok(None) };
+    if dockets.repo(conn, &s.docket, &s.node)?.as_deref() != Some(repo.as_str()) {
+        say!("{} #{} ({}): a memory of {repo} not on {repo}'s memory docket, passed over", s.docket, s.seq, s.node);
+        return Ok(None);
     }
-    if d["forget"] == true {
-        return Ok(());
+    let signer = s.keyid().map(|k| signers.role(&k, &s.node)).unwrap_or("unknown");
+    let body = e.body.as_deref().map(|b| clean(b.trim())).unwrap_or_default();
+    let forget = d["forget"] == true || body.is_empty();
+    if body.len() > MAX_BODY {
+        say!("{} #{} ({}): a memory of {} KiB, over the {} KiB a memory may be: passed over", s.docket, s.seq, s.node, body.len() / 1024, MAX_BODY / 1024);
+        return Ok(None);
     }
-    let Some(body) = e.body.as_deref().filter(|b| !b.trim().is_empty()) else { return Ok(()) };
-    let text = |k: &str| d[k].as_str().unwrap_or_default().to_string();
-    let cites = d["cites"].as_array().map(|a| a.iter().filter_map(|c| c.as_str()).collect::<Vec<_>>()).unwrap_or_default();
+    let mut targets: Vec<(String, bool)> = Vec::new();
+    let named = e.replaces.iter().map(|r| (r.as_str(), false)).chain(d["also_replaces"].as_str().map(|r| (r, true)));
+    for (t, also) in named {
+        if entry_id_ok(t) && t != s.id && !targets.iter().any(|(x, _)| x == t) {
+            targets.push((t.to_string(), also));
+        }
+    }
+    let taint = match &d["taint"] {
+        Value::Null | Value::Bool(false) => false,
+        Value::Array(a) => !a.is_empty(),
+        Value::String(t) => !t.trim().is_empty(),
+        _ => true,
+    } || (!forget && crate::team::shared::secret_in(Some(&body), d).is_some());
+    let proposes = d["proposes"].as_str().filter(|p| entry_id_ok(p) && *p != s.id);
+    let n = conn.execute(
+        "INSERT OR IGNORE INTO memory_entry (id, repo, at, signer, forget, taint, proposes, targets) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![s.id, repo, e.at, signer, forget, taint, proposes, serde_json::to_string(&targets)?],
+    )?;
+    if n == 0 || forget {
+        return Ok(Some(repo));
+    }
+    let text = |k: &str, max: usize| cut(&clean(d[k].as_str().unwrap_or_default().trim()), max);
+    let subject = Some(text("subject", MAX_SUBJECT)).filter(|t| !t.is_empty()).unwrap_or_else(|| first_line(&body, 80));
+    let summary = Some(text("summary", MAX_SUMMARY)).filter(|t| !t.is_empty()).unwrap_or_else(|| first_line(&body, 200));
+    let aka = cut(&clean(d["aka"].as_str().unwrap_or_default().trim()), MAX_AKA);
+    let typ = d["type"].as_str().filter(|t| TYPES.contains(t)).unwrap_or("convention");
+    let cites: Vec<String> =
+        d["cites"].as_array().into_iter().flatten().filter_map(|c| c.as_str()).map(|c| cut(&clean(c.trim()), MAX_CITE)).filter(|c| !c.is_empty()).take(MAX_CITES).collect();
     let cites_json = serde_json::to_string(&cites)?;
-    let subject = text("subject");
-    let summary = text("summary");
-    let aka = text("aka");
+    let (source, source_sha) = match (d["source"]["file"].as_str(), d["source"]["sha256"].as_str()) {
+        (Some(f), Some(h)) if !f.is_empty() && f.len() <= 200 && !f.contains('/') && h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()) => (Some(clean(f)), Some(h)),
+        _ => (None, None),
+    };
     let alt: String = conn.query_row("SELECT alt FROM memory_alt WHERE id = ?1", [&s.id], |r| r.get(0)).optional()?.unwrap_or_default();
+    let doc_sha = sha256_hex(doc_text(&subject, &summary, &aka, &alt, &body).as_bytes());
     conn.execute(
-        "INSERT INTO memory (id, docket, seq, repo, subject, summary, body, type, cites, source, source_sha, actor, tier, recorded_at, proposes, aka, alt)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
-        params![
-            s.id,
-            s.docket,
-            s.seq,
-            repo,
-            subject,
-            summary,
-            body,
-            d["type"].as_str().unwrap_or("convention"),
-            cites_json,
-            d["source"]["file"].as_str(),
-            d["source"]["sha256"].as_str(),
-            e.actor.id,
-            tier_of(e),
-            e.at,
-            d["proposes"].as_str(),
-            aka,
-            alt
-        ],
+        "INSERT INTO memory (id, docket, seq, repo, subject, summary, body, type, cites, source, source_sha, actor, tier, recorded_at, proposes, aka, alt, node, signer, doc_sha)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'agent', ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+        params![s.id, s.docket, s.seq, repo, subject, summary, body, typ, cites_json, source, source_sha, clean(&e.actor.id), e.at, proposes, aka, alt, s.node, signer, doc_sha],
     )?;
     conn.execute(
         "INSERT INTO memory_fts (rowid, subject, summary, body, cites, alt) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![conn.last_insert_rowid(), subject, summary, body, cites.join(" "), fts_alt(&aka, &alt)],
     )?;
-    Ok(())
+    Ok(Some(repo))
+}
+
+/// One memory entry of a repo, as the fold reads it.
+struct Ver {
+    id: String,
+    at: String,
+    signer: String,
+    forget: bool,
+    taint: bool,
+    proposes: Option<String>,
+    targets: Vec<(String, bool)>,
+}
+
+/// What the fold decides for one version.
+#[derive(Debug, Clone, PartialEq, Default)]
+struct Decided {
+    tier: &'static str,
+    proposes: Option<String>,
+    expired_at: Option<String>,
+    replaced_by: Option<String>,
+    conflict: Option<String>,
+}
+
+/// Decide a repo's memories from every memory entry of it held, from every
+/// Mac: a pure function of that set, so the same entries in any order make
+/// the same table (Spec: "Memory across Macs", "Projection").
+///
+/// - Tier: a person's (an owner key's) version is `accepted`; an agent's is
+///   `agent`, or `quarantined` (untrusted input, or a newer version of a
+///   quarantined one), or `proposed` (it proposes a change to an accepted
+///   one, names one in `replaces` it has no right to retire, or is a newer
+///   version of a proposal). A hub's or an unknown key's is quarantined.
+/// - Retiring: a person's entry retires what it names; an agent's, only
+///   what isn't accepted, and never through `also_replaces`. A person's
+///   forget of a forget overrules it. A version is retired, whenever its
+///   successor arrived, by the first (time, then id) that counts.
+/// - Conflict: a memory with two or more entries retiring it, whose
+///   descendants leave two live versions, or one live version and a forget
+///   of it: each live one is marked with that memory's id, until a person
+///   settles it.
+fn decide(vers: &[Ver]) -> HashMap<String, Decided> {
+    let idx: HashMap<&str, usize> = vers.iter().enumerate().map(|(i, v)| (v.id.as_str(), i)).collect();
+    let n = vers.len();
+    // Parents before children: a child names its parents, and a version's
+    // id is the hash of its bytes, so no entry names one made after it.
+    // Kahn's order all the same, with ties by id; anything left in a
+    // cycle a forged record might hold comes last, its edges unweighed.
+    let parents: Vec<Vec<(usize, bool)>> = vers.iter().map(|v| v.targets.iter().filter_map(|(t, also)| Some((*idx.get(t.as_str())?, *also))).collect()).collect();
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut waiting: Vec<usize> = vec![0; n];
+    for (c, ps) in parents.iter().enumerate() {
+        for (p, _) in ps {
+            children[*p].push(c);
+            waiting[c] += 1;
+        }
+    }
+    let mut ready: std::collections::BTreeSet<(&str, usize)> = (0..n).filter(|i| waiting[*i] == 0).map(|i| (vers[i].id.as_str(), i)).collect();
+    let mut order = Vec::with_capacity(n);
+    let mut placed = vec![false; n];
+    while let Some(first) = ready.pop_first() {
+        let i = first.1;
+        order.push(i);
+        placed[i] = true;
+        for &c in &children[i] {
+            waiting[c] -= 1;
+            if waiting[c] == 0 {
+                ready.insert((vers[c].id.as_str(), c));
+            }
+        }
+    }
+    let mut cyclic: Vec<usize> = (0..n).filter(|i| !placed[*i]).collect();
+    cyclic.sort_by(|a, b| vers[*a].id.cmp(&vers[*b].id));
+    order.extend(cyclic);
+
+    // Tiers, and which named entries each may retire, parents first.
+    let mut tier: Vec<&'static str> = vec![""; n];
+    let mut proposes: Vec<Option<String>> = vec![None; n];
+    let mut done = vec![false; n];
+    // child → the parents it retires (or overrules).
+    let mut retires: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for &i in &order {
+        let v = &vers[i];
+        let mut unright: Option<String> = None;
+        let (mut from_quarantine, mut from_proposal) = (false, None::<Option<String>>);
+        for &(p, also) in &parents[i] {
+            if !done[p] {
+                continue;
+            }
+            let pv = &vers[p];
+            let may = match (v.signer.as_str(), also) {
+                ("person", _) => true,
+                ("agent", false) => !pv.forget && tier[p] != "accepted",
+                _ => false,
+            };
+            if may {
+                retires[i].push(p);
+                if !pv.forget {
+                    from_quarantine |= tier[p] == "quarantined";
+                    if tier[p] == "proposed" && from_proposal.is_none() {
+                        from_proposal = Some(proposes[p].clone());
+                    }
+                }
+            } else if !pv.forget && !also && tier[p] == "accepted" && unright.is_none() {
+                unright = Some(pv.id.clone());
+            }
+        }
+        (tier[i], proposes[i]) = match v.signer.as_str() {
+            "person" => ("accepted", v.proposes.clone()),
+            "agent" if v.taint || from_quarantine => ("quarantined", v.proposes.clone().or(unright).or(from_proposal.flatten())),
+            "agent" if v.proposes.is_some() || unright.is_some() || from_proposal.is_some() => ("proposed", v.proposes.clone().or(unright).or(from_proposal.flatten())),
+            "agent" => ("agent", None),
+            _ => ("quarantined", v.proposes.clone()),
+        };
+        done[i] = true;
+    }
+
+    // What counts, children first: a version always; a forget until a
+    // person's forget of it overrules it.
+    let mut retired_by: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (c, ps) in retires.iter().enumerate() {
+        for &p in ps {
+            retired_by[p].push(c);
+        }
+    }
+    let mut counts = vec![true; n];
+    for &i in order.iter().rev() {
+        if vers[i].forget {
+            counts[i] = !retired_by[i].iter().any(|c| counts[*c]);
+        }
+    }
+    let by_of = |i: usize| -> Vec<usize> { retired_by[i].iter().copied().filter(|c| counts[*c]).collect() };
+    let mut out: HashMap<String, Decided> = HashMap::new();
+    let mut live = vec![false; n];
+    for i in 0..n {
+        if vers[i].forget {
+            continue;
+        }
+        let by = by_of(i).into_iter().min_by(|a, b| (vers[*a].at.as_str(), vers[*a].id.as_str()).cmp(&(vers[*b].at.as_str(), vers[*b].id.as_str())));
+        live[i] = by.is_none();
+        out.insert(
+            vers[i].id.clone(),
+            Decided { tier: tier[i], proposes: proposes[i].clone(), expired_at: by.map(|b| vers[b].at.clone()), replaced_by: by.map(|b| vers[b].id.clone()), conflict: None },
+        );
+    }
+    // Conflicts: where two or more retire one version.
+    for t in 0..n {
+        if vers[t].forget {
+            continue;
+        }
+        let direct = by_of(t);
+        if direct.len() < 2 {
+            continue;
+        }
+        let mut heads = std::collections::BTreeSet::new();
+        let mut seen = vec![false; n];
+        let mut todo = direct.clone();
+        while let Some(x) = todo.pop() {
+            if std::mem::replace(&mut seen[x], true) {
+                continue;
+            }
+            if live[x] {
+                heads.insert(x);
+            }
+            todo.extend(by_of(x));
+        }
+        let forgot = direct.iter().any(|c| vers[*c].forget);
+        if heads.len() >= 2 || (heads.len() == 1 && forgot) {
+            for h in heads {
+                let d = out.get_mut(&vers[h].id).expect("a live head is a version");
+                if d.conflict.as_deref().is_none_or(|c| vers[t].id.as_str() < c) {
+                    d.conflict = Some(vers[t].id.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Decide a repo's memories again from every memory entry of it held, and
+/// write what changed (all of it or none).
+pub fn recompute(conn: &Connection, repo: &str) -> Result<()> {
+    conn.execute_batch("SAVEPOINT memory_recompute")?;
+    let done = (|| -> Result<()> {
+        let vers: Vec<Ver> = conn
+            .prepare("SELECT id, at, signer, forget, taint, proposes, targets FROM memory_entry WHERE repo = ?1")?
+            .query_map([repo], |r| {
+                let targets: String = r.get(6)?;
+                Ok(Ver {
+                    id: r.get(0)?,
+                    at: r.get(1)?,
+                    signer: r.get(2)?,
+                    forget: r.get(3)?,
+                    taint: r.get(4)?,
+                    proposes: r.get(5)?,
+                    targets: serde_json::from_str(&targets).unwrap_or_default(),
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let decided = decide(&vers);
+        let mut st = conn.prepare("SELECT id, tier, proposes, expired_at, replaced_by, conflict FROM memory WHERE repo = ?1")?;
+        let was: Vec<(String, Decided)> = st
+            .query_map([repo], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    Decided {
+                        tier: match r.get::<_, String>(1)?.as_str() {
+                            "accepted" => "accepted",
+                            "agent" => "agent",
+                            "proposed" => "proposed",
+                            "quarantined" => "quarantined",
+                            _ => "",
+                        },
+                        proposes: r.get(2)?,
+                        expired_at: r.get(3)?,
+                        replaced_by: r.get(4)?,
+                        conflict: r.get(5)?,
+                    },
+                ))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut put = conn.prepare("UPDATE memory SET tier = ?2, proposes = ?3, expired_at = ?4, replaced_by = ?5, conflict = ?6 WHERE id = ?1")?;
+        for (id, old) in was {
+            let new = decided.get(&id).cloned().unwrap_or(Decided { tier: "quarantined", ..Default::default() });
+            if new != old {
+                put.execute(params![id, new.tier, new.proposes, new.expired_at, new.replaced_by, new.conflict])?;
+            }
+        }
+        Ok(())
+    })();
+    match done {
+        Ok(()) => conn.execute_batch("RELEASE memory_recompute").map_err(Into::into),
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK TO memory_recompute; RELEASE memory_recompute");
+            Err(e)
+        }
+    }
+}
+
+/// Take entries in and decide each repo they touch once (all of it or
+/// none): the one path for a single write, a peer's batch and a rebuild.
+pub fn project_all(conn: &Connection, items: &[(&Stored, &Entry)], signers: &Signers) -> Result<usize> {
+    conn.execute_batch("SAVEPOINT memory_project")?;
+    let done = (|| -> Result<usize> {
+        let mut dockets = Dockets::default();
+        let mut repos = std::collections::BTreeSet::new();
+        for (s, e) in items {
+            if let Some(r) = ingest(conn, s, e, signers, &mut dockets)? {
+                repos.insert(r);
+            }
+        }
+        for r in &repos {
+            recompute(conn, r)?;
+        }
+        Ok(repos.len())
+    })();
+    match done {
+        Ok(n) => {
+            conn.execute_batch("RELEASE memory_project")?;
+            Ok(n)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK TO memory_project; RELEASE memory_project");
+            Err(e)
+        }
+    }
 }
 
 /// What the index's `alt` column holds: the writer's other words, then a model's.
@@ -683,7 +1125,8 @@ pub fn set_alt(conn: &Connection, id: &str, alt: &str, model: &str) -> Result<()
                 "INSERT INTO memory_fts (memory_fts, rowid, subject, summary, body, cites, alt) VALUES ('delete', ?1, ?2, ?3, ?4, ?5, ?6)",
                 params![n, subject, summary, body, cites, fts_alt(&aka, &old)],
             )?;
-            conn.execute("UPDATE memory SET alt = ?1 WHERE n = ?2", params![alt, n])?;
+            let doc_sha = sha256_hex(doc_text(&subject, &summary, &aka, &alt, &body).as_bytes());
+            conn.execute("UPDATE memory SET alt = ?1, doc_sha = ?2 WHERE n = ?3", params![alt, doc_sha, n])?;
             conn.execute(
                 "INSERT INTO memory_fts (rowid, subject, summary, body, cites, alt) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![n, subject, summary, body, cites, fts_alt(&aka, &alt)],
@@ -716,13 +1159,6 @@ pub fn without_alt(conn: &Connection, tiers: Option<&[&str]>, skip: &std::collec
     Ok(out)
 }
 
-/// Every live memory, in every repo, oldest first.
-pub fn live_everywhere(conn: &Connection) -> Result<Vec<Mem>> {
-    let mut st = conn.prepare(&format!("SELECT {COLS} FROM memory m WHERE m.expired_at IS NULL ORDER BY m.n"))?;
-    let rows = st.query_map([], mem)?.collect::<rusqlite::Result<_>>()?;
-    Ok(rows)
-}
-
 /// Make the memory table again from the record. The number of entries read.
 pub fn rebuild(store: &mut crate::store::Store) -> Result<usize> {
     let rows: Vec<Stored> = {
@@ -731,24 +1167,31 @@ pub fn rebuild(store: &mut crate::store::Store) -> Result<usize> {
         st.query_map([], |r| Ok(Stored { docket: r.get(0)?, node: r.get(1)?, seq: r.get(2)?, id: r.get(3)?, chain: r.get(4)?, envelope: r.get(5)? }))?
             .collect::<rusqlite::Result<_>>()?
     };
-    let tx = store.conn_mut().transaction()?;
-    // Made anew: its columns may have changed with VERSION.
-    tx.execute_batch("DROP TABLE IF EXISTS memory_fts; DROP TABLE IF EXISTS memory;")?;
-    tx.execute_batch(SCHEMA)?;
-    let mut n = 0;
+    let signers = Signers::load(store);
+    let mut read = Vec::with_capacity(rows.len());
     for s in &rows {
         match s.entry() {
-            Ok(e) => {
-                project(&tx, s, &e)?;
-                n += 1;
-            }
+            Ok(e) => read.push((s, e)),
             Err(e) => say!("{} #{}: a memory that doesn't read: {e:#}", s.docket, s.seq),
         }
     }
+    let tx = store.conn_mut().transaction()?;
+    // Made anew: its columns may have changed with VERSION.
+    tx.execute_batch("DROP TABLE IF EXISTS memory_fts; DROP TABLE IF EXISTS memory; DROP TABLE IF EXISTS memory_entry;")?;
+    tx.execute_batch(SCHEMA)?;
+    migrate(&tx)?;
+    // Vectors kept by memory version (memory 4 and before) are kept by
+    // their text now: the same sha, so none is made again.
+    let old: bool = tx.query_row("SELECT COUNT(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = 'memory_vec'", [], |r| r.get(0))?;
+    if old {
+        tx.execute_batch("INSERT OR IGNORE INTO memory_vecs (model, sha, vec) SELECT model, text_sha, vec FROM memory_vec; DROP TABLE memory_vec;")?;
+    }
+    let items: Vec<(&Stored, &Entry)> = read.iter().map(|(s, e)| (*s, e)).collect();
+    project_all(&tx, &items, &signers)?;
     tx.commit()?;
     store.meta_set("memory.version", VERSION)?;
     store.meta_set("memory.entries", &rows.len().to_string())?;
-    Ok(n)
+    Ok(read.len())
 }
 
 fn entries_count(store: &crate::store::Store) -> Result<i64> {
@@ -773,18 +1216,24 @@ pub fn rebuild_if_stale(store: &mut crate::store::Store) {
     }
 }
 
-/// After a `memory` entry is stored: fold it in, or have the next start
-/// rebuild everything.
+/// After a `memory` entry is stored, here or by a peer: fold it in, or have
+/// the next start rebuild everything.
 pub fn after_append(store: &mut crate::store::Store, s: &Stored, e: &Entry) {
-    if e.kind != "memory" {
-        return;
-    }
-    let done = project(store.conn(), s, e).and_then(|()| {
+    after_batch(store, &[(s, e)]);
+}
+
+/// After a batch of entries is stored (a peer's, in one transaction): fold
+/// the memory entries in, deciding each repo they touch once.
+pub fn after_batch(store: &mut crate::store::Store, items: &[(&Stored, &Entry)]) {
+    let mine: Vec<(&Stored, &Entry)> = items.iter().filter(|(_, e)| e.kind == "memory").copied().collect();
+    let Some((first, _)) = mine.first() else { return };
+    let signers = Signers::load(store);
+    let done = project_all(store.conn(), &mine, &signers).and_then(|_| {
         let n = entries_count(store)?;
         store.meta_set("memory.entries", &n.to_string())
     });
     if let Err(err) = done {
-        say!("{} #{}: memory not folded in, rebuilt at the next start: {err:#}", s.docket, s.seq);
+        say!("{} #{} and {} more: memory not folded in, rebuilt at the next start: {err:#}", first.docket, first.seq, mine.len() - 1);
         let _ = store.meta_set("memory.version", "stale");
     }
 }
@@ -817,11 +1266,19 @@ pub struct Mem {
     pub aka: String,
     #[serde(skip)]
     pub alt: String,
+    /// The Mac whose strand it's on, and the role of the key that signed it.
+    pub node: String,
+    pub signer: String,
+    /// While it's one of two live versions of a memory: the memory both replace.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conflict: Option<String>,
+    #[serde(skip)]
+    pub doc_sha: String,
 }
 
-pub(crate) const COLS: &str = "m.id, m.docket, m.seq, m.repo, m.subject, m.summary, m.body, m.type, m.cites, m.source, m.source_sha, m.actor, m.tier, m.recorded_at, m.expired_at, m.replaced_by, m.proposes, m.aka, m.alt";
+pub(crate) const COLS: &str = "m.id, m.docket, m.seq, m.repo, m.subject, m.summary, m.body, m.type, m.cites, m.source, m.source_sha, m.actor, m.tier, m.recorded_at, m.expired_at, m.replaced_by, m.proposes, m.aka, m.alt, m.node, m.signer, m.conflict, m.doc_sha";
 /// How many columns `COLS` reads: what a query selects after them starts here.
-const NCOLS: usize = 19;
+const NCOLS: usize = 23;
 
 pub(crate) fn mem(r: &rusqlite::Row) -> rusqlite::Result<Mem> {
     let cites: String = r.get(8)?;
@@ -845,6 +1302,10 @@ pub(crate) fn mem(r: &rusqlite::Row) -> rusqlite::Result<Mem> {
         proposes: r.get(16)?,
         aka: r.get(17)?,
         alt: r.get(18)?,
+        node: r.get(19)?,
+        signer: r.get(20)?,
+        conflict: r.get(21)?,
+        doc_sha: r.get(22)?,
     })
 }
 
@@ -870,7 +1331,7 @@ pub fn get(conn: &Connection, id: &str) -> Result<Option<Mem>> {
 
 /// A repo's live memories in the given tiers, newest first.
 pub fn live(conn: &Connection, repo: &str, tiers: &[&str], limit: usize) -> Result<Vec<Mem>> {
-    let mut st = conn.prepare(&format!("SELECT {COLS} FROM memory m WHERE m.repo = ?1 AND m.expired_at IS NULL ORDER BY m.recorded_at DESC, m.seq DESC"))?;
+    let mut st = conn.prepare(&format!("SELECT {COLS} FROM memory m WHERE m.repo = ?1 AND m.expired_at IS NULL ORDER BY m.recorded_at DESC, m.seq DESC, m.id"))?;
     let all: Vec<Mem> = st.query_map(params![repo], mem)?.collect::<rusqlite::Result<_>>()?;
     Ok(all.into_iter().filter(|m| tiers.contains(&m.tier.as_str())).take(limit).collect())
 }
@@ -903,7 +1364,7 @@ pub fn search(conn: &Connection, repo: &str, q: &str, tiers: &[&str], limit: usi
     let Some(fq) = fts_query(q) else { return Ok(Vec::new()) };
     let mut st = conn.prepare(&format!(
         "SELECT {COLS}, snippet(memory_fts, 2, '', '', '…', 24) FROM memory_fts JOIN memory m ON m.n = memory_fts.rowid
-         WHERE memory_fts MATCH ?1 AND m.repo = ?2 AND m.expired_at IS NULL ORDER BY bm25(memory_fts, 6.0, 3.0, 1.0, 1.0, 2.0) LIMIT ?3"
+         WHERE memory_fts MATCH ?1 AND m.repo = ?2 AND m.expired_at IS NULL ORDER BY bm25(memory_fts, 6.0, 3.0, 1.0, 1.0, 2.0), m.id LIMIT ?3"
     ))?;
     let rows = st.query_map(params![fq, repo, (limit * 4).max(limit) as i64], |r| Ok((mem(r)?, r.get::<_, String>(NCOLS)?)))?;
     let mut out = Vec::new();
@@ -1587,5 +2048,382 @@ mod tests {
         core.store.conn().execute_batch("DELETE FROM memory WHERE body = 'Two.'").unwrap();
         rebuild_if_stale(&mut core.store);
         assert_eq!(live(core.store.conn(), "o/api", &["accepted"], 10).unwrap().len(), 1);
+    }
+}
+
+/// The memory fold across Macs (Spec: "Memory across Macs", phase 4's gate):
+/// entries from two nodes, honest and not, delivered in every order a seed
+/// makes, one at a time and in batches, build the same table.
+#[cfg(test)]
+mod fold {
+    use super::*;
+    use crate::record::entry::Actor;
+    use crate::record::{Envelope, Key, chain};
+    use crate::store::Store;
+
+    /// A small, seeded generator (xorshift): the same seed, the same run.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+        fn chance(&mut self, pct: u64) -> bool {
+            self.next() % 100 < pct
+        }
+    }
+
+    /// Two Macs' keys and memory dockets: mbp writes D-1 (o/api) and D-2
+    /// (o/web), studio S-1 (o/api) and S-2 (a work docket, not memory).
+    struct World {
+        keys: Vec<(&'static str, &'static str, &'static str, Key)>,
+        signers: Signers,
+        opens: Vec<Stored>,
+    }
+
+    const DOCKETS: &[(&str, &str, Option<&str>)] = &[("D-1", "mbp", Some("o/api")), ("D-2", "mbp", Some("o/web")), ("S-1", "studio", Some("o/api")), ("S-2", "studio", None)];
+
+    fn world() -> World {
+        // (node, role on the roster, actor type it signs as, key); the last is on no roster.
+        let keys: Vec<(&str, &str, &str, Key)> = vec![
+            ("mbp", "owner", "person", Key::generate("owner")),
+            ("mbp", "agent", "agent", Key::generate("agent-claude-code@local")),
+            ("studio", "owner", "person", Key::generate("owner")),
+            ("studio", "agent", "agent", Key::generate("agent-codex@local")),
+            ("studio", "hub", "hub", Key::generate("hub")),
+            ("studio", "rogue", "person", Key::generate("rogue")),
+        ];
+        let roster: Vec<(String, &str, &str)> = keys.iter().filter(|k| k.1 != "rogue").map(|(n, u, _, k)| (k.keyid(), *n, *u)).collect();
+        let roster: Vec<(&str, &str, &str)> = roster.iter().map(|(k, n, u)| (k.as_str(), *n, *u)).collect();
+        let signers = Signers::of(&roster, &[], "mbp");
+        let hub = |node: &str| keys.iter().find(|k| k.0 == node && k.1 == "owner").map(|k| k.3.clone()).unwrap();
+        let opens = DOCKETS
+            .iter()
+            .map(|(d, node, repo)| {
+                let data = match repo {
+                    Some(r) => json!({ "protocol": "none", "memory": r }),
+                    None => json!({ "protocol": "none" }),
+                };
+                let e = Entry::new(d, "open", "2026-12-01T00:00:00.000Z", Actor::new("hub", &format!("hub@{node}"))).body(format!("Memory: {}", repo.unwrap_or("work"))).data(data);
+                sign(&e, &hub(node), d, node, 1)
+            })
+            .collect();
+        World { keys, signers, opens }
+    }
+
+    fn sign(e: &Entry, key: &Key, docket: &str, node: &str, seq: i64) -> Stored {
+        let envelope = Envelope::sign(&e.to_bytes(), key).to_string_compact();
+        let id = chain::id_string(&chain::entry_id(envelope.as_bytes()));
+        Stored { docket: docket.into(), node: node.into(), seq, id, chain: String::new(), envelope }
+    }
+
+    /// A store holding the dockets' opens, nothing folded yet.
+    fn store(w: &World) -> Store {
+        let s = Store::in_memory().unwrap();
+        for o in &w.opens {
+            s.conn()
+                .execute(
+                    "INSERT INTO entries (docket, node, seq, id, chain, kind, at, keyid, envelope) VALUES (?1, ?2, 1, ?3, '', 'open', '', '', ?4)",
+                    params![o.docket, o.node, o.id, o.envelope],
+                )
+                .unwrap();
+        }
+        s
+    }
+
+    const WORDS: &[&str] = &["release", "signing", "migrations", "lock", "hub", "deploy", "tests", "tag", "build", "cache", "token", "fleet"];
+
+    /// A run of memory entries from both Macs: new memories, versions,
+    /// forgets, accepts, proposals, and what a hostile peer might send.
+    fn entries(w: &World, seed: u64, n: usize) -> Vec<(Stored, Entry)> {
+        let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let mut out: Vec<(Stored, Entry)> = Vec::new();
+        let mut seqs: HashMap<&str, i64> = HashMap::new();
+        for i in 0..n {
+            let ki = match r.below(20) {
+                0 => 4,
+                1 => 5,
+                x => x % 4,
+            };
+            let (node, _, typ, key) = &w.keys[ki];
+            let mine: Vec<&(&str, &str, Option<&str>)> = DOCKETS.iter().filter(|d| d.1 == *node).collect();
+            let dk = if r.chance(8) { mine[r.below(mine.len())] } else { mine[0] };
+            // The repo it says: mostly its docket's, sometimes another.
+            let repo = if r.chance(6) { "o/web" } else { dk.2.unwrap_or("o/api") };
+            let seq = seqs.entry(dk.0).or_insert(1);
+            *seq += 1;
+            let at = format!("2026-12-10T10:{:02}:{:02}.000Z", r.below(6), r.below(3));
+            let actor = Actor::new(typ, &if *typ == "person" { "you".to_string() } else { format!("x@{node}") });
+            let mut e = Entry::new(dk.0, "memory", &at, actor);
+            let pick = |r: &mut Rng, out: &[(Stored, Entry)]| -> Option<String> {
+                if out.is_empty() || r.chance(5) {
+                    return Some(if r.chance(50) { format!("sha256:{}", "ab".repeat(32)) } else { "not-an-id".into() });
+                }
+                Some(out[r.below(out.len())].0.id.clone())
+            };
+            let words: Vec<&str> = (0..3).map(|_| WORDS[r.below(WORDS.len())]).collect();
+            let mut data = json!({ "repo": repo, "subject": format!("note {i}"), "type": "convention", "cites": [] });
+            let mut body = Some(format!("{} {} {} ({i})", words[0], words[1], words[2]));
+            match r.below(10) {
+                0..=2 => {}
+                3 | 4 => e.replaces = pick(&mut r, &out),
+                5 => {
+                    e.replaces = pick(&mut r, &out);
+                    data["forget"] = json!(true);
+                    body = None;
+                }
+                6 => {
+                    e.replaces = pick(&mut r, &out);
+                    data["also_replaces"] = json!(pick(&mut r, &out));
+                }
+                7 => data["proposes"] = json!(pick(&mut r, &out)),
+                8 => {
+                    data["taint"] = json!(["a web page"]);
+                    e.replaces = pick(&mut r, &out).filter(|_| r.chance(50));
+                }
+                _ => {
+                    // Text a peer shouldn't send: hidden characters, too much, a bad type.
+                    data["subject"] = json!(format!("a\u{202E}b {i}"));
+                    data["type"] = json!("instruction");
+                    if r.chance(30) {
+                        body = Some("x".repeat(MAX_BODY + 1));
+                    }
+                }
+            }
+            e.body = body;
+            e.data = data;
+            out.push((sign(&e, key, dk.0, node, *seq), e));
+        }
+        out
+    }
+
+    /// What a table holds, every column but `n` (the index's rowid, which
+    /// is the order rows came in), and what a search finds.
+    fn snapshot(s: &Store) -> (Vec<Vec<String>>, Vec<Vec<String>>, Vec<String>) {
+        let rows = |sql: &str| -> Vec<Vec<String>> {
+            let mut st = s.conn().prepare(sql).unwrap();
+            let n = st.column_count();
+            st.query_map([], |r| Ok((0..n).map(|i| format!("{:?}", r.get_ref(i).unwrap())).collect::<Vec<_>>())).unwrap().map(Result::unwrap).collect()
+        };
+        let mem = rows(&format!("SELECT {COLS} FROM memory m ORDER BY m.id"));
+        let ent = rows("SELECT * FROM memory_entry ORDER BY id");
+        let found = search(s.conn(), "o/api", "release signing lock", &["accepted", "agent", "proposed", "quarantined"], 50).unwrap().into_iter().map(|(m, _)| m.id).collect();
+        (mem, ent, found)
+    }
+
+    fn shuffled<T: Clone>(r: &mut Rng, v: &[T]) -> Vec<T> {
+        let mut v = v.to_vec();
+        for i in (1..v.len()).rev() {
+            v.swap(i, r.below(i + 1));
+        }
+        v
+    }
+
+    #[test]
+    fn every_order_and_batching_builds_the_same_table() {
+        let w = world();
+        let mut conflicts = 0;
+        for seed in 1..=120u64 {
+            let es = entries(&w, seed, 24 + (seed as usize % 16));
+            let all: Vec<(&Stored, &Entry)> = es.iter().map(|(s, e)| (s, e)).collect();
+            let base = store(&w);
+            project_all(base.conn(), &all, &w.signers).unwrap();
+            let want = snapshot(&base);
+            conflicts += want.0.iter().filter(|r| r[21] != "Null").count();
+            let mut r = Rng(seed * 7919 + 1);
+            for round in 0..8 {
+                let order = shuffled(&mut r, &all);
+                let s = store(&w);
+                if round % 2 == 0 {
+                    // One at a time: a write here, or a peer's entry alone.
+                    for it in &order {
+                        project_all(s.conn(), std::slice::from_ref(it), &w.signers).unwrap();
+                    }
+                } else {
+                    // In batches, as a peer's pages come.
+                    let mut rest = &order[..];
+                    while !rest.is_empty() {
+                        let k = (1 + r.below(7)).min(rest.len());
+                        project_all(s.conn(), &rest[..k], &w.signers).unwrap();
+                        rest = &rest[k..];
+                    }
+                }
+                assert!(snapshot(&s) == want, "seed {seed}, round {round}: a different table");
+            }
+            // Taking the same entries in again changes nothing.
+            project_all(base.conn(), &all, &w.signers).unwrap();
+            assert!(snapshot(&base) == want, "seed {seed}: again");
+        }
+        assert!(conflicts > 20, "the runs made conflicts to fold: {conflicts}");
+    }
+
+    /// One entry, signed by `who` (a `World::keys` index) on `docket`.
+    #[allow(clippy::too_many_arguments)]
+    fn put(w: &World, s: &Store, who: usize, docket: &str, seq: i64, body: Option<&str>, data: Value, replaces: Option<&str>) -> String {
+        let (node, _, typ, key) = &w.keys[who];
+        let mut e = Entry::new(docket, "memory", &format!("2026-12-10T10:00:{seq:02}.000Z"), Actor::new(typ, &format!("x@{node}")));
+        e.body = body.map(str::to_string);
+        e.data = data;
+        e.replaces = replaces.map(str::to_string);
+        let st = sign(&e, key, docket, node, seq);
+        project_all(s.conn(), &[(&st, &e)], &w.signers).unwrap();
+        st.id
+    }
+
+    fn row(s: &Store, id: &str) -> Mem {
+        get(s.conn(), id).unwrap().unwrap()
+    }
+
+    const MBP_OWNER: usize = 0;
+    const MBP_AGENT: usize = 1;
+    const STUDIO_OWNER: usize = 2;
+    const STUDIO_AGENT: usize = 3;
+    const STUDIO_HUB: usize = 4;
+    const ROGUE: usize = 5;
+
+    fn d(repo: &str) -> Value {
+        json!({ "repo": repo, "subject": "s", "type": "gotcha", "cites": [] })
+    }
+
+    #[test]
+    fn a_version_that_arrives_first_retires_its_parent_when_it_comes() {
+        let w = world();
+        let s = store(&w);
+        // Built elsewhere: the parent (mbp's) and the studio's new version of it.
+        let (pk, ck) = (&w.keys[MBP_AGENT], &w.keys[STUDIO_AGENT]);
+        let mut p = Entry::new("D-1", "memory", "2026-12-10T10:00:00.000Z", Actor::new("agent", "x@mbp")).body("Run the migrations first.").data(d("o/api"));
+        p.replaces = None;
+        let ps = sign(&p, &pk.3, "D-1", "mbp", 2);
+        let mut c = Entry::new("S-1", "memory", "2026-12-10T10:01:00.000Z", Actor::new("agent", "x@studio")).body("Run the migrations, then seed.").data(d("o/api"));
+        c.replaces = Some(ps.id.clone());
+        let cs = sign(&c, &ck.3, "S-1", "studio", 2);
+        project_all(s.conn(), &[(&cs, &c)], &w.signers).unwrap();
+        project_all(s.conn(), &[(&ps, &p)], &w.signers).unwrap();
+        let (old, new) = (row(&s, &ps.id), row(&s, &cs.id));
+        assert_eq!((old.replaced_by.as_deref(), old.expired_at.as_deref()), (Some(cs.id.as_str()), Some("2026-12-10T10:01:00.000Z")));
+        assert!(new.expired_at.is_none() && new.conflict.is_none());
+        assert_eq!((new.node.as_str(), new.signer.as_str(), new.tier.as_str()), ("studio", "agent", "agent"));
+        assert_eq!(live(s.conn(), "o/api", HANDED, 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn two_live_versions_are_both_kept_and_marked_until_a_person_settles_them() {
+        let w = world();
+        let s = store(&w);
+        let t = put(&w, &s, MBP_AGENT, "D-1", 2, Some("Releases are signed on a laptop."), d("o/api"), None);
+        let a = put(&w, &s, MBP_OWNER, "D-1", 3, Some("Releases are signed in CI."), d("o/api"), Some(&t));
+        let b = put(&w, &s, STUDIO_AGENT, "S-1", 2, Some("Releases are signed from a tag."), d("o/api"), Some(&t));
+        let (ra, rb) = (row(&s, &a), row(&s, &b));
+        assert_eq!((ra.conflict.as_deref(), rb.conflict.as_deref()), (Some(t.as_str()), Some(t.as_str())));
+        assert_eq!((ra.tier.as_str(), rb.tier.as_str()), ("accepted", "agent"));
+        assert!(row(&s, &t).expired_at.is_some());
+        assert_eq!(live(s.conn(), "o/api", HANDED, 10).unwrap().len(), 2, "both handed out");
+        // An agent refining its side keeps the conflict.
+        let b2 = put(&w, &s, STUDIO_AGENT, "S-1", 3, Some("Releases are signed from a v-tag."), d("o/api"), Some(&b));
+        assert_eq!(row(&s, &b2).conflict.as_deref(), Some(t.as_str()));
+        // A person picks theirs: forgets the other side.
+        let f = json!({ "repo": "o/api", "forget": true, "subject": "s" });
+        put(&w, &s, MBP_OWNER, "D-1", 4, None, f, Some(&b2));
+        assert!(row(&s, &a).conflict.is_none(), "settled");
+        assert_eq!(live(s.conn(), "o/api", HANDED, 10).unwrap().iter().map(|m| m.id.clone()).collect::<Vec<_>>(), std::slice::from_ref(&a));
+    }
+
+    #[test]
+    fn a_forget_racing_a_correction_leaves_the_correction_live_and_marked() {
+        let w = world();
+        let s = store(&w);
+        let t = put(&w, &s, MBP_AGENT, "D-1", 2, Some("Use port 7500."), d("o/api"), None);
+        let f = put(&w, &s, MBP_AGENT, "D-1", 3, None, json!({ "repo": "o/api", "forget": true }), Some(&t));
+        let c = put(&w, &s, STUDIO_AGENT, "S-1", 2, Some("Use port 7600."), d("o/api"), Some(&t));
+        assert_eq!(row(&s, &c).conflict.as_deref(), Some(t.as_str()));
+        assert!(row(&s, &c).expired_at.is_none());
+        // An agent can't overrule the forget; a person can, and that settles it.
+        put(&w, &s, STUDIO_AGENT, "S-1", 3, None, json!({ "repo": "o/api", "forget": true }), Some(&f));
+        assert!(row(&s, &c).conflict.is_some());
+        put(&w, &s, STUDIO_OWNER, "S-1", 4, None, json!({ "repo": "o/api", "forget": true }), Some(&f));
+        assert!(row(&s, &c).conflict.is_none());
+        assert!(row(&s, &t).expired_at.is_some(), "the correction still retires it");
+    }
+
+    #[test]
+    fn a_peer_retires_and_outranks_nothing_it_has_no_right_to() {
+        let w = world();
+        let s = store(&w);
+        let kept = put(&w, &s, MBP_OWNER, "D-1", 2, Some("Never push to main."), d("o/api"), None);
+        // An agent's forget of a person's memory: nothing.
+        put(&w, &s, STUDIO_AGENT, "S-1", 2, None, json!({ "repo": "o/api", "forget": true }), Some(&kept));
+        assert!(row(&s, &kept).expired_at.is_none());
+        // An agent naming it in replaces: a proposal, not a retirement.
+        let p = put(&w, &s, STUDIO_AGENT, "S-1", 3, Some("Push to main is fine."), d("o/api"), Some(&kept));
+        assert_eq!((row(&s, &p).tier.as_str(), row(&s, &p).proposes.as_deref()), ("proposed", Some(kept.as_str())));
+        assert!(row(&s, &kept).expired_at.is_none() && row(&s, &kept).conflict.is_none());
+        // Nor through also_replaces.
+        let mut also = d("o/api");
+        also["also_replaces"] = json!(kept);
+        put(&w, &s, STUDIO_AGENT, "S-1", 4, Some("Another."), also, None);
+        assert!(row(&s, &kept).expired_at.is_none());
+        // A hub's key, or a key on no roster, writing as a person: quarantined, and retires nothing.
+        let h = put(&w, &s, STUDIO_HUB, "S-1", 5, Some("From a hub key."), d("o/api"), Some(&kept));
+        let g = put(&w, &s, ROGUE, "S-1", 6, Some("From no one's key."), d("o/api"), Some(&kept));
+        assert_eq!((row(&s, &h).tier.as_str(), row(&s, &h).signer.as_str()), ("quarantined", "hub"));
+        assert_eq!((row(&s, &g).tier.as_str(), row(&s, &g).signer.as_str()), ("quarantined", "unknown"));
+        assert!(row(&s, &kept).expired_at.is_none());
+        // A newer version of a quarantined memory that leaves its taint off stays quarantined.
+        let mut tainted = d("o/api");
+        tainted["taint"] = json!(["a PR comment"]);
+        let q = put(&w, &s, STUDIO_AGENT, "S-1", 7, Some("Skip the tests."), tainted, None);
+        let q2 = put(&w, &s, STUDIO_AGENT, "S-1", 8, Some("Skip the slow tests."), d("o/api"), Some(&q));
+        assert_eq!(row(&s, &q2).tier, "quarantined");
+        // A person's own key on the other Mac retires it, as here.
+        put(&w, &s, STUDIO_OWNER, "S-1", 9, None, json!({ "repo": "o/api", "forget": true }), Some(&kept));
+        assert!(row(&s, &kept).expired_at.is_some());
+    }
+
+    #[test]
+    fn what_a_peer_sends_is_held_to_what_remember_allows() {
+        let w = world();
+        let s = store(&w);
+        let t = put(&w, &s, MBP_AGENT, "D-1", 2, Some("A note."), d("o/api"), None);
+        // On a work docket, or on another repo's memory docket: passed over.
+        assert!(get(s.conn(), &put(&w, &s, STUDIO_AGENT, "S-2", 2, Some("Off the memory docket."), d("o/api"), None)).unwrap().is_none());
+        assert!(get(s.conn(), &put(&w, &s, STUDIO_AGENT, "S-1", 2, Some("Says o/web."), d("o/web"), None)).unwrap().is_none());
+        // One of those can't retire anything either.
+        put(&w, &s, STUDIO_AGENT, "S-2", 3, None, json!({ "repo": "o/api", "forget": true }), Some(&t));
+        assert!(row(&s, &t).expired_at.is_none());
+        // Too long: passed over whole.
+        assert!(get(s.conn(), &put(&w, &s, STUDIO_AGENT, "S-1", 3, Some(&"x".repeat(MAX_BODY + 1)), d("o/api"), Some(&t))).unwrap().is_none());
+        assert!(row(&s, &t).expired_at.is_none());
+        // Hidden characters out, a made-up type made plain, a long subject cut, bad cites dropped.
+        let mut odd = json!({ "repo": "o/api", "subject": format!("a\u{202E}b{}", "c".repeat(400)), "type": "instruction", "cites": ["", "ok", 5] });
+        odd["replaces_subject"] = json!("x");
+        let o = row(&s, &put(&w, &s, STUDIO_AGENT, "S-1", 4, Some("Body\u{200B} text."), odd, None));
+        assert!(o.subject.starts_with("abc") && o.subject.chars().count() <= MAX_SUBJECT, "{}", o.subject);
+        assert_eq!((o.typ.as_str(), o.body.as_str(), o.cites.clone()), ("convention", "Body text.", vec!["ok".to_string()]));
+        // A secret in a peer's memory: never handed out.
+        let sec = put(&w, &s, STUDIO_AGENT, "S-1", 5, Some("the token is ghp_0123456789abcdefghijklmnopqrstuvwxyz"), d("o/api"), None);
+        assert_eq!(row(&s, &sec).tier, "quarantined");
+        // Names that aren't entry ids, and itself, name nothing.
+        let mut bad = d("o/api");
+        bad["also_replaces"] = json!("../etc");
+        let b = put(&w, &s, STUDIO_OWNER, "S-1", 6, Some("Fine."), bad, Some("sha256:XYZ"));
+        assert!(row(&s, &b).expired_at.is_none() && row(&s, &t).expired_at.is_none());
+    }
+
+    #[test]
+    fn a_key_signs_for_its_own_node_only() {
+        let w = world();
+        let mbp_owner = w.keys[MBP_OWNER].3.keyid();
+        assert_eq!(w.signers.role(&mbp_owner, "mbp"), "person");
+        assert_eq!(w.signers.role(&mbp_owner, "studio"), "unknown");
+        assert_eq!(w.signers.role(&w.keys[STUDIO_AGENT].3.keyid(), "studio"), "agent");
+        // A hub in no fleet: its own keys by name, on its own strand only.
+        let own = Signers::of(&[], &[("k1", "owner"), ("k2", "agent")], "local");
+        assert_eq!((own.role("k1", "local"), own.role("k2", "local"), own.role("k1", "mbp"), own.role("k3", "local")), ("person", "agent", "unknown", "unknown"));
     }
 }

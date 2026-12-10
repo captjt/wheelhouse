@@ -284,6 +284,52 @@ fn bench_recall_gather() {
     println!("recall gather for {repo}: {} live memories, {} missing vectors: min {lo:.2} / median {mid:.2} / max {hi:.2} ms", g.pool.len(), g.missing);
 }
 
+/// The memory projection made again in place, as a hub that starts on a
+/// new memory version does: what changed for each version (tier, retired,
+/// by what), and that a second rebuild makes the very same table.
+#[test]
+#[ignore]
+fn bench_memory_rebuild() {
+    let dir = scratch("memory-rebuild");
+    let Some(src) = copy_of(&dir.0) else { return };
+    let mut store = Store::open(&src).unwrap();
+    let rows = |store: &Store, cols: &str| -> Vec<Vec<String>> {
+        let mut st = store.conn().prepare(&format!("SELECT {cols} FROM memory ORDER BY id")).unwrap();
+        let n = st.column_count();
+        st.query_map([], |r| Ok((0..n).map(|i| format!("{:?}", r.get_ref(i).unwrap())).collect::<Vec<_>>())).unwrap().map(Result::unwrap).collect()
+    };
+    let decided = "id, tier, expired_at, replaced_by, proposes";
+    let before = rows(&store, decided);
+    let vecs_before: i64 = store.conn().query_row("SELECT COUNT(*) FROM memory_vec", [], |r| r.get(0)).unwrap_or(0);
+    let t = Instant::now();
+    let n = crate::memory::rebuild(&mut store).unwrap();
+    let took = t.elapsed();
+    let after = rows(&store, decided);
+    let changed: Vec<_> = before.iter().zip(&after).filter(|(a, b)| a != b).collect();
+    let all = format!("{}, docket, seq, repo, subject, summary, body, type, cites, source, source_sha, actor, recorded_at, aka, alt, node, signer, conflict, doc_sha", decided);
+    let first = rows(&store, &all);
+    crate::memory::rebuild(&mut store).unwrap();
+    let second = rows(&store, &all);
+    let vecs_after: i64 = store.conn().query_row("SELECT COUNT(*) FROM memory_vecs", [], |r| r.get(0)).unwrap();
+    let missing = crate::memory_find::missing_vectors(store.conn(), usize::MAX).unwrap().len();
+    let by: Vec<Vec<String>> = {
+        let mut st = store
+            .conn()
+            .prepare("SELECT node, signer, tier, CAST(expired_at IS NULL AS TEXT), CAST(COUNT(*) AS TEXT) FROM memory GROUP BY 1, 2, 3, 4 ORDER BY 1, 2, 3, 4")
+            .unwrap();
+        st.query_map([], |r| (0..5).map(|i| r.get::<_, String>(i)).collect()).unwrap().map(Result::unwrap).collect()
+    };
+    println!("memory rebuilt from {n} entries in {:.1} ms: {} versions before, {} after; {} changed", took.as_secs_f64() * 1e3, before.len(), after.len(), changed.len());
+    for (a, b) in changed.iter().take(20) {
+        println!("  was {a:?}\n  now {b:?}");
+    }
+    println!("by node, signer, tier, live: {by:?}");
+    println!("vectors: {vecs_before} kept by version before, {vecs_after} by text after, {missing} live texts without one");
+    println!("a second rebuild: {}", if first == second { "the same table" } else { "A DIFFERENT TABLE" });
+    assert_eq!(first, second);
+    assert_eq!(before.len(), after.len());
+}
+
 /// Adds the time from its start to when it's dropped to a total.
 struct Lap<'a>(&'a std::cell::Cell<Duration>, Instant);
 

@@ -683,9 +683,11 @@ async fn admit(shared: &Shared, node: &str, wires: Vec<Wire>) -> Result<()> {
             link::resume_waiting(&mut core);
         }
         let mut blobs = Vec::new();
+        // Memory decided once per repo the batch touches, not once an entry.
+        let taken: Vec<(&Stored, &Entry)> = entries.iter().zip(&b.taken).filter_map(|(s, t)| Some((s, t.e.as_ref()?))).collect();
+        crate::memory::after_batch(&mut core.store, &taken);
         for (s, t) in entries.iter().zip(&b.taken) {
             if let Some(e) = &t.e {
-                crate::memory::after_append(&mut core.store, s, e);
                 blobs.extend(e.blobs.iter().map(|b| b.strip_prefix("sha256:").unwrap_or(b).to_string()));
                 let _ = core.events.send(json!({ "type": "docket", "docket": s.docket }));
             }
