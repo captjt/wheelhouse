@@ -268,7 +268,7 @@ dockets, go only when you name them.
 | `*` | Every docket this Mac numbers (its prefix's: never a Teams workspace's it keeps a copy of) |
 | `memory:*` | Every repo's memory docket |
 | `memory:owner/name` | One repo's memory docket |
-| `owner/name`, `owner/*` | That repo's memory docket and its review dockets |
+| `owner/name`, `owner/*` | That repo's memory docket, its review dockets, and its agents' dockets (by the repo of the agent's folder on this Mac) |
 
 A work repo's review dockets go only once you name them: an employer may
 say where its code and its review text may live, and a pattern names
@@ -276,12 +276,23 @@ exactly what leaves this Mac. `memory:*` covers a work repo's memory too;
 where a policy says otherwise, name the repos instead
 (`memory:you/side-project`).
 
-`owner/name` covers only that repo's memory and review dockets, for now.
-An ordinary docket names no repo on the record: its worktree and its PR
-are what this Mac knows of it, not something it signed. For `owner/name`
-to cover every docket of a repo, the repo has to be on the record first:
-named in the docket's opening entry, or in a `link` entry, signed, so a
-peer and the serving Mac read it the same way. A Mac serves only its own strand, never what it
+An agent's docket names no repo on the record. `owner/name` serves it
+by the repos of the folders its agents worked in on this Mac: every
+folder, of every agent it had, on it now or not, each folder's repo
+served. Each folder's git remote is read off the hub's lock, and read
+again every 10 minutes, so a remote that moves (`git remote set-url`, a
+clone of another owner's repo in its place, a folder that becomes a
+repo) moves what's served. Each docket's folders and each folder's repo
+are kept in the store, so a hub that starts again serves the same at
+once. Until every folder's repo is known, nothing of the docket goes:
+not its entries, its asks, its Inbox items or its pushes. A folder that
+isn't a git repo, a repo with no `owner/name` remote, or a folder on
+another machine (a Rex host's) is served only by `*`. An agent that
+joins from a work repo's folder, or an agent that moves there, stops
+the docket being served from that moment, and it stays so after the
+agent leaves or moves back: what it did there is on the docket. `wh
+fleet repos --mine OWNER` lists this Mac's open dockets by repo, yours
+apart from the rest, and which are served now, to choose from. A Mac serves only its own strand, never what it
 holds of a peer's, and only the files a served entry names. A change to
 `fleet.serve` takes effect at once; a peer asks for what it hasn't got
 from its inventory.
@@ -363,8 +374,33 @@ can't learn this Mac's pane names. The receiving hub writes either as
 itself (a `hub` entry), never with its owner key: who wrote it on the
 other Mac (you, or an agent and its app) is that Mac's word, kept in the
 entry's data (`by`) and said in its text ("from an agent (claude-code) on
-studio"). A reply to a peer's message stays on the docket's record, which
-the other Mac follows.
+studio").
+
+A message from the other Mac is from that Mac here (`studio/<pane>`), so
+a reply to it (`wh reply N`) goes back to it, live: to the pane that sent
+the message, or to you if you did. Each Mac numbers messages its own way;
+what both name is the entry the receiving hub wrote of it, which it says
+when it takes the message. The Mac that sent one keeps which of its panes
+sent it, by that entry, for 30 days (`fleet_sent`). A reply from the
+other Mac must name one of those entries, and goes only to that pane,
+while it's still an agent's on the docket it sent it from, served to
+that Mac, or to you. A pane that's another docket's agent now never
+gets it.
+Anything else is refused, the same way as an entry that doesn't exist,
+so a peer can only answer what it was sent: at most 5 replies by one
+message, and at most 20 messages, replies and lines typed in a minute
+from one Mac into this Mac's panes. A message or reply with anything in
+it that doesn't show is refused. The first pane kept for an entry stays
+its pane: a peer naming that entry again moves nothing. A reply to you
+lands in your Inbox from that Mac (its address names it, as
+`mbp/agent`), on no docket of this Mac's: read it here, and answer it
+on that Mac. A reply to it from here is refused, saying so. The reply is
+written on both records: by the hub that delivers it, and by the one it
+was sent from, once the other took it. While the other Mac is asleep, a
+reply fails at once, like any message, and nothing is written on either.
+One the other Mac took and then didn't answer may be there: it's written
+here as perhaps delivered (status `maybe`), so it never vanishes from
+both, and you look on the other Mac before sending it again.
 
 A file an entry names goes to a peer only with a docket it's served, and
 only when one of that docket's entries names it among its files
@@ -435,6 +471,44 @@ app, and more:
 
 - **From a Mac it names**, signed by that Mac's hub key, and taken once:
   the same request again is refused, after a restart too (`fleet_seen`).
+- **Once per press, and only for 30 seconds.** Every answer that acts
+  (approve, deny, a question's answer, a message typed in) carries a
+  nonce and when it expires. The app makes the nonce for each press; the
+  hub makes one when an app doesn't. A nonce this hub has taken from that
+  Mac in the last day is refused, whatever came of it then, after a
+  restart too, whatever expiry it carries the second time.
+  So the same press, sent again or replayed, goes in once at most. A new
+  press is a new answer: after "can't say whether it went in", look at
+  the pane before pressing again. An approve, a pick or a reply is
+  refused anyway once its prompt, question or message was answered; only
+  a message typed in could go in twice. The answer expires at most 30
+  seconds after its hub sent it, and never more than 30 seconds after the
+  hub that takes it got it, by that hub's clock; it's checked again right
+  before a key goes in. A sender whose clock is more than 30 seconds
+  ahead is refused too, since its answer would stay good longer: late
+  means late on the clock of the Mac that runs the agent.
+- **An approval names the prompt, not its words.** Approve and deny go to
+  `/fleet/v1/approve` as `{ask: {docket, block, record, generation},
+  prompt_sha256, answer, nonce, expires}`: the generation is the
+  prompt's report time, and `prompt_sha256` the hash of the words you
+  were shown. This hub reads the prompt from the pane and goes on only if
+  its words hash to that, at that generation. What goes on the record is
+  the prompt as read there. A Mac on an older build that still sends
+  approvals to `/fleet/v1/answer` is refused, naming the Mac to update,
+  and `hello` says the live plane's version (`live`), so a mismatch shows
+  as a banner in Attention before anyone presses anything.
+- **A prompt with no words is told by its record.** Many of Claude Code's
+  permission reports say nothing of what they ask (the hub's own hooks
+  hear nothing of the prompt either). Such a prompt is answered from the
+  other Mac only when it has a record id: `prompt_sha256` is then the hash
+  of that record id and generation, marked as wordless, and this hub goes
+  on only if the prompt in the pane is still wordless at that record and
+  generation. The apps say so plainly ("studio's agent asks permission;
+  it didn't say for what"), and the approval entry records `wordless`.
+  One with no record id, or shown cut short, or with anything hidden in
+  it, shows "Answer it on studio" in place of Approve and Deny.
+  Wheelhouse answers only Claude Code's and Antigravity's prompts at
+  all; Codex's and Pi's are answered in their pane on either Mac.
 - **On a docket of its own that it serves** that Mac, never a memory
   docket. Any other docket, or one that doesn't exist, gets the same answer. The pane is one that
   docket tracks now: never one an agent left open (a shell where it ran).
@@ -500,6 +574,120 @@ with what became of it. A read (a question's options, the screen) isn't.
 
 Only those go across. Starting an agent on the other Mac, focusing its
 pane, or taking back a message queued there is done in that Mac's app.
+
+## Presence
+
+Each hub asks each peer `/fleet/v1/presence` every 10 seconds: whether
+it's awake (it answered), its build, and how many of its agents on the
+dockets it serves this Mac wait on you (a count; which they are comes
+with `/fleet/v1/agents`, served alike). Any answer a peer gives, to that
+or to anything else, counts as hearing from it. A peer not heard from for
+30 seconds shows as asleep or away, with when it was last heard, in the
+apps (`presence` in `/api/state`) and in `wh fleet`.
+
+While it's asleep, what it last said of its agents stays on its dockets
+and in the Inbox, greyed, as waiting on it (`away`), with nothing to press.
+That's at most what it said last, never more, and for 12 hours: a Mac
+off for the weekend leaves nothing greyed by Saturday morning. When it
+answers again, what it says replaces what was held: an ask answered on
+that Mac meanwhile is gone, and one still waiting is shown again without
+a notification or a push (each ask is said once, by its prompt's time).
+
+Presence is display only. It never moves work, asks or controllers, and
+never refuses a call by itself: an answer, a note or a message to a peer
+is always tried, and a peer that doesn't connect within 3 seconds is
+taken as asleep. Presence only words the failure ("studio is asleep, or
+off the network (last heard 4 min ago): nothing was sent"). A peer that
+took the request and then didn't answer, or broke off, is never said to
+be asleep: it can't be told whether what was sent went in, and you're told
+that, so you look before sending it again.
+
+## One Inbox
+
+Presence also carries what else waits on you in the peer's Inbox: its
+agents' open messages to you, its reviews that need you, and its builds
+that stopped for you, only on the
+dockets it serves this Mac (never a memory docket's). A docket it doesn't
+serve sends nothing: not a review's title, not a message's words. With
+the default `fleet.serve` (memory only), nothing crosses; serving
+`captjt/*` sends the personal repos' items and nothing from any other
+repo. The receiving hub takes each item only on that peer's own dockets,
+as text (anything hidden or a control character dropped), at most 50 of
+each kind, a message cut at 8 KB (and marked, to read whole on its Mac),
+cut by the Mac that sends it too. An answer heard but too big or out of
+shape clears what was held of that Mac, rather than keep it as if still so.
+
+The apps list them beside this Mac's, each with its Mac's name. Agents on
+a peer's dockets carry the name too.
+
+- A peer's message to you is answered from here (`POST /api/fleet/reply`),
+  through `/fleet/v1/answer` with action `reply`: good for 30 seconds,
+  taken once, and only by a hub that takes this Mac's answers
+  (`fleet.answer`). The owning hub writes the answer as from you through
+  this Mac, naming it, and delivers it to the agent as yours. The first
+  answer wins, on either Mac; a second is refused as answered already.
+  Not on a docket it serves this Mac, it answers as for nothing there.
+  Wheelhouse's own asks (a Build's "Build it?", a plan to approve) never
+  go to the other Mac: they're answered on the Mac that asks. Where that
+  Mac doesn't take this one's answers, its messages show here with
+  nothing to press, saying so.
+- A peer's review is read only here: answer it on its Mac. So is a build
+  that stopped there, listed in Attention as "Build on studio: …".
+  What Attention says from a peer's record (held, failing, closed on your
+  word) comes from the dockets this Mac holds, with the Mac's name.
+- While the peer is asleep, its items stay, greyed, as waiting on it,
+  with nothing to press.
+
+## Your phone through one Mac
+
+Each Mac's hub pushes to the phones subscribed to it. With
+`fleet.phone_origin` set to one Mac (`studio`) on both, the phone needs
+only that Mac's app: the Studio is the phone's origin.
+
+- **Each Mac says where its pushes go**, in its `hello`, and says
+  again at once when that changes. Until a Mac says it pushes through
+  the origin, the origin pushes that Mac's asks itself, as when it's
+  unset, and takes no push from it (that would be twice). So setting
+  one Mac first, or only one, loses nothing: the phone hears each ask
+  as it did before.
+- **A Mac sends it what it serves it.** A push about one of the MacBook
+  Pro's dockets that it serves the Studio goes to the Studio's
+  `/fleet/v1/push`, signed, as `{docket, kind, title, body}`. The Studio
+  takes it only about a docket that's the MacBook Pro's and held there,
+  as text only, cut to 120 and 1000 characters, at most 5 in 30
+  seconds. It makes where the push opens (`/#/d/D-12`) and how it's
+  grouped (`mbp:D-12`) itself, and names the Mac with its own name
+  (its computer name, from `hello`, cut to 40 characters; the node id
+  when it says none). It pushes only while its notifications are on;
+  otherwise it refuses.
+- **Otherwise from the Mac itself.** When the Studio is asleep,
+  refuses, or says no phone of its took it (none subscribed there, or
+  every push service refused it), the MacBook Pro pushes it to its own
+  phones, as before. When the Studio took it and didn't answer, or says
+  a push service may have it (asked, with no answer), it doesn't: a push
+  twice is worse than one late. A docket it doesn't serve
+  the Studio (a work repo's) is pushed only from the MacBook Pro: so
+  keep its app on the phone too.
+- **Each push from one Mac.** A Mac doesn't push about another Mac's
+  dockets: that Mac pushes them itself, through the origin.
+- **A Mac gone quiet.** When a Mac the origin heard from goes quiet for
+  60 seconds (longer than the 30 the apps wait, so a blip doesn't push)
+  with asks waiting, the origin pushes once: "MacBook Pro asleep with 2
+  asks waiting". Again only after it's heard from and quiet again; never
+  as the hub starts. The quiet counts only while the origin itself was
+  awake: a Studio waking from its own sleep doesn't take the MacBook Pro
+  for asleep.
+- Each push sent through the origin is counted in `wh fleet`'s writes
+  (`push`: sent, asleep, refused, unknown, and `here` when it went from
+  this Mac instead). Settings → Notifications says where pushes go.
+- Unset `fleet.phone_origin` on both (`wh settings set
+  fleet.phone_origin null`) and each Mac pushes its own again. Nothing
+  else changes: no subscription is added, moved or removed.
+
+For tests only, `WH_PUSH_SINK` (an absolute path, read from the
+environment, never from settings) writes each push there as a line of
+JSON and contacts no push service; with it set, pushes go on under
+`WH_NOTIFY=off`, while Mac notifications stay off.
 
 ## Leaving
 
@@ -626,6 +814,7 @@ moving work, "Working state off the record"):
 | `fleet_servers` | Node-local | Runtime servers and the node each belongs to: a hub touches only its own |
 | `fleet_files` | Node-local | Which docket's entries name each file: made again from the entries, so a file goes only with a served docket |
 | `fleet_seen` | Node-local | Peers' requests that wrote here lately: none is taken twice, even across a restart |
+| `fleet_sent` | Node-local | Messages this Mac sent another for one of its panes or you, for 30 days: a reply reaches only who sent one |
 | `fleet_typed` | Node-local | Messages another Mac typed into a pane in the last 6 hours: a prompt in their words is never written as yours |
 
 The code holds the same list (`src/fleet/tables.rs`): a test fails on a
@@ -737,8 +926,7 @@ builds this table again and keeps the embeddings it had.
 
 ## What isn't built yet
 
-One Inbox and one Attention across Macs (phase 4); the phone reaching
-either Mac (phase 5); writing to the other Mac's dockets, decided on the
+Writing to the other Mac's dockets, decided on the
 counts above (phase 6); controllers moving between Macs (phase 7); a third
 Mac; relaying (a Mac serves only what it wrote); taking a node or key out
 with `purge` (refused for now; `revoke` works); the `after` field; and

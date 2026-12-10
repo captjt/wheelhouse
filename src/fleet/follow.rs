@@ -31,11 +31,15 @@ const MAX_ANSWER: usize = 24 << 20;
 pub const MAX_ENVELOPE: usize = crate::team::roster::MAX_ENVELOPE;
 /// How long a `changes` call may wait for something new.
 const WAIT_SECS: u64 = 25;
+/// How long a live call waits to connect before the peer is taken as asleep.
+pub const CONNECT: Duration = Duration::from_secs(3);
 /// How often `hello` is asked again while following.
 const HELLO_EVERY: Duration = Duration::from_secs(600);
 
 fn client() -> reqwest::Client {
-    reqwest::Client::builder().timeout(Duration::from_secs(WAIT_SECS + 20)).connect_timeout(Duration::from_secs(10)).build().expect("an HTTP client")
+    // A Mac asleep on the tailnet doesn't refuse a connection, it just
+    // doesn't answer: 3 s is long enough for one that's awake.
+    reqwest::Client::builder().timeout(Duration::from_secs(WAIT_SECS + 20)).connect_timeout(CONNECT).build().expect("an HTTP client")
 }
 
 /// A response's body, read only up to `cap` bytes: a peer can't make this
@@ -80,6 +84,19 @@ impl std::fmt::Display for Asleep {
 
 impl std::error::Error for Asleep {}
 
+/// A peer took a request and then didn't answer in time, or broke off:
+/// whether it acted on it can't be told.
+#[derive(Debug)]
+pub struct NoAnswer(pub String);
+
+impl std::fmt::Display for NoAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NoAnswer {}
+
 /// A peer's fleet log isn't the one this Mac holds (a fork, or it went
 /// back). The log is never skipped or stopped like a docket's strand: the
 /// pass fails, every time, until it's put right, so no revocation is missed
@@ -112,7 +129,17 @@ fn stop(core: &crate::hub::Core, h: Halt, envelope: Option<&str>) -> Result<()> 
 /// A signed request to a peer, and its answer's bytes.
 pub async fn call_raw(shared: &Shared, node: &str, method: &str, path: &str, body: Option<&Value>, cap: usize) -> Result<Vec<u8>> {
     let req = request(shared, node, method, path, body)?;
-    let resp = req.send().await.map_err(|e| if e.is_connect() || e.is_timeout() { anyhow::Error::new(Asleep(node.to_string())) } else { anyhow::Error::new(e) })?;
+    // Never connected: asleep, nothing went. Sent and then no answer in
+    // time, or broken off: it can't be said whether it was taken.
+    let resp = req.send().await.map_err(|e| {
+        if e.is_connect() {
+            anyhow::Error::new(Asleep(node.to_string()))
+        } else {
+            anyhow::Error::new(NoAnswer(format!("{node} took the request but didn't answer ({e}), so this Mac can't tell whether it went in")))
+        }
+    })?;
+    // Any answer at all: it's awake.
+    super::presence::heard(&mut shared.lock(), node);
     let status = resp.status();
     let got = read_capped(resp, cap).await?;
     if !status.is_success() {
@@ -160,6 +187,7 @@ pub async fn run(shared: Shared) {
     // This Mac's own servers: every 5 minutes, and soon again while its
     // Rex doesn't answer (until then a peer's word could name them).
     let mut look_at = std::time::Instant::now();
+    let mut repos_at = std::time::Instant::now();
     loop {
         // Listening before anything is read: a peer added meanwhile (its
         // wake sent while this looks at its own servers) isn't missed for
@@ -168,6 +196,11 @@ pub async fn run(shared: Shared) {
         let woken = wake.notified();
         tokio::pin!(woken);
         woken.as_mut().enable();
+        // Each docket's repo, for what's served by repo: every 30 s.
+        if shared.lock().link.in_fleet() && std::time::Instant::now() >= repos_at {
+            super::link::learn_repos(&shared).await;
+            repos_at = std::time::Instant::now() + Duration::from_secs(30);
+        }
         if shared.lock().link.in_fleet() && std::time::Instant::now() >= look_at {
             let read = own_servers(&shared).await;
             look_at = std::time::Instant::now() + Duration::from_secs(if read { 300 } else { 15 });
@@ -190,6 +223,10 @@ pub async fn run(shared: Shared) {
             for n in gone {
                 super::answer::drop_peer(&mut core, &n);
             }
+            let quiet: Vec<String> = core.link.presence.keys().filter(|n| !peers.contains(n)).cloned().collect();
+            for n in quiet {
+                super::presence::drop_peer(&mut core, &n);
+            }
         }
         for node in peers {
             running.entry(node.clone()).or_insert_with(|| {
@@ -199,7 +236,8 @@ pub async fn run(shared: Shared) {
                 tokio::spawn(async move {
                     tokio::select! {
                         _ = follow_peer(s.clone(), n.clone()) => {}
-                        _ = super::answer::watch(s, n) => {}
+                        _ = super::answer::watch(s.clone(), n.clone()) => {}
+                        _ = super::presence::watch(s, n) => {}
                     }
                 })
             });
@@ -358,6 +396,11 @@ async fn pass(shared: &Shared, node: &str) -> Result<()> {
             // Hello again, which compares each strand with the inventory.
             return Ok(());
         }
+        // Where its pushes go moved: hello again, so this Mac knows whose
+        // asks it pushes.
+        if h["phone_origin"] != page["phone_origin"] {
+            return Ok(());
+        }
     }
 }
 
@@ -470,7 +513,18 @@ async fn own_servers(shared: &Shared) -> bool {
         .ok()
         .filter(|o| o.status.success())
         .map(|o| format!("{}.local", String::from_utf8_lossy(&o.stdout).trim()));
+    let name = tokio::process::Command::new("scutil")
+        .args(["--get", "ComputerName"])
+        .output()
+        .await
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| super::link::clean_name(&String::from_utf8_lossy(&o.stdout)))
+        .filter(|n| !n.is_empty());
     let mut core = shared.lock();
+    if name.is_some() {
+        core.link.computer_name = name;
+    }
     let own = core.store.own().to_string();
     let mut macs: Vec<String> = core.tailnet_host.iter().cloned().chain(local).filter_map(|h| crate::runtime::rex::endpoint_host(&h)).collect();
     macs.dedup();

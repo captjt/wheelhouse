@@ -1,5 +1,5 @@
 import { forwardRef, memo, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { agentLabel, agentOfEntry, appName, entryBlock, get, liveAgents, paneRuntime, post, runtimeOf, runtimeTitle, staleAnswerReason, staleReason, type Docket, type DocketAgent, type EntryView, type Live } from "./api";
+import { agentLabel, agentOfEntry, appName, entryBlock, get, liveAgents, paneRuntime, post, pressNonce, runtimeOf, runtimeTitle, staleAnswerReason, staleReason, type Docket, type DocketAgent, type EntryView, type Live } from "./api";
 import { AppAvatar, IconDown, IconFile, IconSend, IconTerminal, LiveIcon, liveWord } from "./icons";
 import { agoLong, stamp, useClock, useHub } from "./live";
 import { MessageCard } from "./Messages";
@@ -349,7 +349,7 @@ export const ChatView = forwardRef<
     const t = text.trim();
     if (!t || busy || !canSend || (steer && !canSteer)) return;
     setBusy(true);
-    post<{ ok: boolean; queued?: number; steered?: boolean }>(`/api/dockets/${d.id}/send`, { text: t, queue: true, steer, block: target?.block }).then(
+    post<{ ok: boolean; queued?: number; steered?: boolean }>(`/api/dockets/${d.id}/send`, { text: t, queue: true, steer, block: target?.block, nonce: pressNonce() }).then(
       (r) => {
         setBusy(false);
         setText("");

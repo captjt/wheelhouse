@@ -1,8 +1,46 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { agentLabel, appName, get, liveAgents, quick, paneRuntime, post, spawnRuntime, startAppFor, startApps, type Docket, type StartApp } from "./api";
+import {
+  agentLabel,
+  appName,
+  get,
+  liveAgents,
+  quick,
+  paneRuntime,
+  post,
+  spawnRuntime,
+  startAppFor,
+  startApps,
+  type Docket,
+  type StartApp,
+} from "./api";
 import { LinearPicker } from "./Linear";
-import { isOwnDocket } from "./fleet";
-import { IconActive, IconAgents, IconBuild, IconCall, IconChart, IconDone, IconEye, IconIssue, IconInbox, IconLayers, IconMemory, IconMonitor, IconMoon, IconPause, IconPlay, IconPlus, IconPR, IconSettings, IconShield, IconSun, IconTeam, IconTerminal, IconTraffic, StatusIcon } from "./icons";
+import { answerableThere, isOwnDocket } from "./fleet";
+import {
+  IconActive,
+  IconAgents,
+  IconBuild,
+  IconCall,
+  IconChart,
+  IconDone,
+  IconEye,
+  IconIssue,
+  IconInbox,
+  IconLayers,
+  IconMemory,
+  IconMonitor,
+  IconMoon,
+  IconPause,
+  IconPlay,
+  IconPlus,
+  IconPR,
+  IconSettings,
+  IconShield,
+  IconSun,
+  IconTeam,
+  IconTerminal,
+  IconTraffic,
+  StatusIcon,
+} from "./icons";
 import { AttentionIcon } from "./Verify";
 import { attentionShown } from "./evidence";
 import { go, setTheme, useHub } from "./live";
@@ -12,7 +50,15 @@ import { onThisMac, usePane } from "./Pane";
 import { STATUSES, canStartAgent, startLabel } from "./views";
 import { inboxItems } from "./Inbox";
 
-type Cmd = { id: string; group: string; label: string; icon?: ReactNode; hint?: ReactNode; keywords?: string; run: () => void };
+type Cmd = {
+  id: string;
+  group: string;
+  label: string;
+  icon?: ReactNode;
+  hint?: ReactNode;
+  keywords?: string;
+  run: () => void;
+};
 
 /** How well `q` matches `text`: higher is better, -1 is no match. */
 function score(q: string, text: string): number {
@@ -57,7 +103,12 @@ export function Palette({
   const cmds = useMemo<Cmd[]>(() => {
     const out: Cmd[] = [];
     // What needs you, answerable right here.
-    const asks = inboxItems(hub.state?.dockets ?? [], hub.state?.messages ?? [], hub.state?.review?.prs ?? []);
+    const asks = inboxItems(
+      hub.state?.dockets ?? [],
+      hub.state?.messages ?? [],
+      hub.state?.review?.prs ?? [],
+      hub.state?.fleet_items,
+    );
     for (const it of asks) {
       const d = it.d;
       const l = it.live ?? d.live;
@@ -72,59 +123,387 @@ export function Palette({
         });
       } else if (it.kind === "blocked" && l && quick(l) && !l.stale) {
         const who = it.who ? ` (${it.who})` : "";
-        out.push({ id: `ap-${it.key}`, group: "Needs you", label: `Approve ${d.id}${who}: ${l.msg ?? "the prompt"}`, keywords: `approve permission yes ${d.title}`, run: () => hub.answer(d, true, l) });
-        out.push({ id: `dn-${it.key}`, group: "Needs you", label: `Deny ${d.id}${who}: ${l.msg ?? "the prompt"}`, keywords: `deny permission no ${d.title}`, run: () => hub.answer(d, false, l) });
+        out.push({
+          id: `ap-${it.key}`,
+          group: "Needs you",
+          label: `Approve ${d.id}${who}: ${l.msg ?? "the prompt"}`,
+          keywords: `approve permission yes ${d.title}`,
+          run: () => hub.answer(d, true, l),
+        });
+        out.push({
+          id: `dn-${it.key}`,
+          group: "Needs you",
+          label: `Deny ${d.id}${who}: ${l.msg ?? "the prompt"}`,
+          keywords: `deny permission no ${d.title}`,
+          run: () => hub.answer(d, false, l),
+        });
+      } else if (it.fm && it.fm.options.length && answerableThere(it.fm)) {
+        const m = it.fm;
+        for (const o of m.options)
+          out.push({
+            id: `fop-${it.key}-${o}`,
+            group: "Needs you",
+            label: `${m.docket} on ${m.node} · ${m.subject || "a question"}: ${o}`,
+            keywords: `answer reply ${m.node} ${d.title}`,
+            run: () => hub.replyThere(m, "", o),
+          });
       } else if (it.m && it.m.options.length) {
         const m = it.m;
         for (const o of m.options)
-          out.push({ id: `op-${m.id}-${o}`, group: "Needs you", label: `${d.id} · ${m.subject || "a question"}: ${o}`, keywords: `answer reply ${d.title}`, run: () => hub.replyTo(m.id, "", o) });
+          out.push({
+            id: `op-${m.id}-${o}`,
+            group: "Needs you",
+            label: `${d.id} · ${m.subject || "a question"}: ${o}`,
+            keywords: `answer reply ${d.title}`,
+            run: () => hub.replyTo(m.id, "", o),
+          });
       }
     }
     if (context) {
       const d = context;
-      if (d.live && !d.live.stale && onThisMac()) out.push({ id: "rex", group: d.id, label: `Open in ${paneRuntime(d)}`, icon: <IconTerminal size={15} />, hint: <Kbd>O</Kbd>, run: () => hub.openInRex(d.id) });
+      if (d.live && !d.live.stale && onThisMac())
+        out.push({
+          id: "rex",
+          group: d.id,
+          label: `Open in ${paneRuntime(d)}`,
+          icon: <IconTerminal size={15} />,
+          hint: <Kbd>O</Kbd>,
+          run: () => hub.openInRex(d.id),
+        });
       if (d.live && !d.live.stale && quick(d.live)) {
-        out.push({ id: "approve", group: d.id, label: `Approve: ${d.live.msg ?? "the prompt"}`, keywords: "permission yes allow", run: () => hub.answer(d, true) });
-        out.push({ id: "deny", group: d.id, label: "Deny the prompt", keywords: "permission no reject", run: () => hub.answer(d, false) });
+        out.push({
+          id: "approve",
+          group: d.id,
+          label: `Approve: ${d.live.msg ?? "the prompt"}`,
+          keywords: "permission yes allow",
+          run: () => hub.answer(d, true),
+        });
+        out.push({
+          id: "deny",
+          group: d.id,
+          label: "Deny the prompt",
+          keywords: "permission no reject",
+          run: () => hub.answer(d, false),
+        });
       }
-      if (d.live && !d.live.stale) out.push({ id: "peek", group: d.id, label: onThisMac() ? "Peek at pane" : "View pane", icon: <IconEye size={15} />, keywords: "screen terminal message send", run: () => pane.view(d.id) });
+      if (d.live && !d.live.stale)
+        out.push({
+          id: "peek",
+          group: d.id,
+          label: onThisMac() ? "Peek at pane" : "View pane",
+          icon: <IconEye size={15} />,
+          keywords: "screen terminal message send",
+          run: () => pane.view(d.id),
+        });
       for (const s of STATUSES)
         if (s.key !== d.status)
-          out.push({ id: `st-${s.key}`, group: d.id, label: `Move to ${s.label}`, icon: <StatusIcon status={s.key} />, keywords: "status", run: () => hub.setStatus(d.id, s.key) });
-      if (d.hold) out.push({ id: "resume", group: d.id, label: `Resume: it's on hold (${d.hold})`, icon: <IconPlay size={15} />, keywords: "hold unhold resume", run: () => void hub.resume(d.id).catch(() => {}) });
-      else out.push({ id: "hold", group: d.id, label: "Hold…", icon: <IconPause size={15} />, keywords: "hold pause stop wait", run: () => hub.setDialog({ kind: "hold", id: d.id }) });
-      out.push({ id: "checks", group: d.id, label: "Run checks", icon: <IconShield size={15} />, keywords: "verify test lint witnessed", run: () => void hub.runChecks(d.id).catch(() => {}) });
-      if (canStartAgent(d)) out.push({ id: "start-agent", group: d.id, label: startLabel(d), icon: <IconAgents size={15} />, keywords: "agent claude codex agy antigravity pi start pane work", run: () => hub.setDialog({ kind: "agent", id: d.id }) });
+          out.push({
+            id: `st-${s.key}`,
+            group: d.id,
+            label: `Move to ${s.label}`,
+            icon: <StatusIcon status={s.key} />,
+            keywords: "status",
+            run: () => hub.setStatus(d.id, s.key),
+          });
+      if (d.hold)
+        out.push({
+          id: "resume",
+          group: d.id,
+          label: `Resume: it's on hold (${d.hold})`,
+          icon: <IconPlay size={15} />,
+          keywords: "hold unhold resume",
+          run: () => void hub.resume(d.id).catch(() => {}),
+        });
+      else
+        out.push({
+          id: "hold",
+          group: d.id,
+          label: "Hold…",
+          icon: <IconPause size={15} />,
+          keywords: "hold pause stop wait",
+          run: () => hub.setDialog({ kind: "hold", id: d.id }),
+        });
+      out.push({
+        id: "checks",
+        group: d.id,
+        label: "Run checks",
+        icon: <IconShield size={15} />,
+        keywords: "verify test lint witnessed",
+        run: () => void hub.runChecks(d.id).catch(() => {}),
+      });
+      if (canStartAgent(d))
+        out.push({
+          id: "start-agent",
+          group: d.id,
+          label: startLabel(d),
+          icon: <IconAgents size={15} />,
+          keywords: "agent claude codex agy antigravity pi start pane work",
+          run: () => hub.setDialog({ kind: "agent", id: d.id }),
+        });
     }
     // What else needs a look: held, failing, quiet, closed on your word.
-    for (const a of attentionShown(hub.state?.attention, asks.map((i) => ({ docket: i.d.id, kind: i.kind }))))
+    for (const a of attentionShown(
+      hub.state?.attention,
+      asks.map((i) => ({ docket: i.d.id, kind: i.kind })),
+    ))
       if (a.docket)
-        out.push({ id: `at-${a.docket}-${a.kind}`, group: "Attention", label: `${a.docket} · ${a.text}`, icon: <AttentionIcon kind={a.kind} size={15} />, keywords: `${a.title} ${a.kind}`, run: () => go(`/d/${a.docket}`) });
+        out.push({
+          id: `at-${a.docket}-${a.kind}`,
+          group: "Attention",
+          label: `${a.docket} · ${a.text}`,
+          icon: <AttentionIcon kind={a.kind} size={15} />,
+          keywords: `${a.title} ${a.kind}`,
+          run: () => go(`/d/${a.docket}`),
+        });
     out.push(
-      { id: "new", group: "Create", label: "New docket", icon: <IconPlus size={15} />, hint: <Kbd>C</Kbd>, run: onNew },
-      { id: "new-agent", group: "Create", label: "Start an agent on a new docket", icon: <IconAgents size={15} />, keywords: "claude codex agy antigravity pi start run", run: () => onNewAgent() },
-      { id: "new-call", group: "Create", label: "Add a call's transcript", icon: <IconCall size={15} />, keywords: "call meeting transcript listen listener zoom meet granola", run: () => onNewCall() },
-      { id: "new-linear", group: "Create", label: "New docket from a Linear issue", icon: <IconIssue size={15} />, keywords: "linear issue import", run: () => onNewLinear() },
-      { id: "inbox", group: "Go to", label: "Inbox", icon: <IconInbox size={15} />, hint: <><Kbd>G</Kbd><Kbd>I</Kbd></>, run: () => go("/inbox") },
-      { id: "reviews", group: "Go to", label: "Reviews", icon: <IconPR size={15} />, hint: <><Kbd>G</Kbd><Kbd>R</Kbd></>, keywords: "pr pull request github review", run: () => go("/reviews") },
-      { id: "builds", group: "Go to", label: "Builds", icon: <IconBuild size={15} />, hint: <><Kbd>G</Kbd><Kbd>B</Kbd></>, keywords: "build task plan pr", run: () => go("/builds") },
-      { id: "active", group: "Go to", label: "Active", icon: <IconActive size={15} />, hint: <><Kbd>G</Kbd><Kbd>A</Kbd></>, keywords: "active dockets open", run: () => go("/view/active") },
-      { id: "all", group: "Go to", label: "All dockets", icon: <IconLayers size={15} />, hint: <><Kbd>G</Kbd><Kbd>D</Kbd></>, run: () => go("/view/all") },
-      { id: "done", group: "Go to", label: "Done", icon: <IconDone size={15} />, hint: <><Kbd>G</Kbd><Kbd>X</Kbd></>, run: () => go("/view/done") },
-      { id: "agents", group: "Go to", label: "Agents", icon: <IconAgents size={15} />, hint: <><Kbd>G</Kbd><Kbd>N</Kbd></>, run: () => go("/agents") },
+      {
+        id: "new",
+        group: "Create",
+        label: "New docket",
+        icon: <IconPlus size={15} />,
+        hint: <Kbd>C</Kbd>,
+        run: onNew,
+      },
+      {
+        id: "new-agent",
+        group: "Create",
+        label: "Start an agent on a new docket",
+        icon: <IconAgents size={15} />,
+        keywords: "claude codex agy antigravity pi start run",
+        run: () => onNewAgent(),
+      },
+      {
+        id: "new-call",
+        group: "Create",
+        label: "Add a call's transcript",
+        icon: <IconCall size={15} />,
+        keywords: "call meeting transcript listen listener zoom meet granola",
+        run: () => onNewCall(),
+      },
+      {
+        id: "new-linear",
+        group: "Create",
+        label: "New docket from a Linear issue",
+        icon: <IconIssue size={15} />,
+        keywords: "linear issue import",
+        run: () => onNewLinear(),
+      },
+      {
+        id: "inbox",
+        group: "Go to",
+        label: "Inbox",
+        icon: <IconInbox size={15} />,
+        hint: (
+          <>
+            <Kbd>G</Kbd>
+            <Kbd>I</Kbd>
+          </>
+        ),
+        run: () => go("/inbox"),
+      },
+      {
+        id: "reviews",
+        group: "Go to",
+        label: "Reviews",
+        icon: <IconPR size={15} />,
+        hint: (
+          <>
+            <Kbd>G</Kbd>
+            <Kbd>R</Kbd>
+          </>
+        ),
+        keywords: "pr pull request github review",
+        run: () => go("/reviews"),
+      },
+      {
+        id: "builds",
+        group: "Go to",
+        label: "Builds",
+        icon: <IconBuild size={15} />,
+        hint: (
+          <>
+            <Kbd>G</Kbd>
+            <Kbd>B</Kbd>
+          </>
+        ),
+        keywords: "build task plan pr",
+        run: () => go("/builds"),
+      },
+      {
+        id: "active",
+        group: "Go to",
+        label: "Active",
+        icon: <IconActive size={15} />,
+        hint: (
+          <>
+            <Kbd>G</Kbd>
+            <Kbd>A</Kbd>
+          </>
+        ),
+        keywords: "active dockets open",
+        run: () => go("/view/active"),
+      },
+      {
+        id: "all",
+        group: "Go to",
+        label: "All dockets",
+        icon: <IconLayers size={15} />,
+        hint: (
+          <>
+            <Kbd>G</Kbd>
+            <Kbd>D</Kbd>
+          </>
+        ),
+        run: () => go("/view/all"),
+      },
+      {
+        id: "done",
+        group: "Go to",
+        label: "Done",
+        icon: <IconDone size={15} />,
+        hint: (
+          <>
+            <Kbd>G</Kbd>
+            <Kbd>X</Kbd>
+          </>
+        ),
+        run: () => go("/view/done"),
+      },
+      {
+        id: "agents",
+        group: "Go to",
+        label: "Agents",
+        icon: <IconAgents size={15} />,
+        hint: (
+          <>
+            <Kbd>G</Kbd>
+            <Kbd>N</Kbd>
+          </>
+        ),
+        run: () => go("/agents"),
+      },
       ...(hub.state?.team?.workspace
-        ? [{ id: "team", group: "Go to", label: hub.state.team.workspace.name, icon: <IconTeam size={15} />, hint: <><Kbd>G</Kbd><Kbd>T</Kbd></>, keywords: "team workspace shared", run: () => go("/team") }]
+        ? [
+            {
+              id: "team",
+              group: "Go to",
+              label: hub.state.team.workspace.name,
+              icon: <IconTeam size={15} />,
+              hint: (
+                <>
+                  <Kbd>G</Kbd>
+                  <Kbd>T</Kbd>
+                </>
+              ),
+              keywords: "team workspace shared",
+              run: () => go("/team"),
+            },
+          ]
         : []),
-      { id: "traffic", group: "Go to", label: "Traffic", icon: <IconTraffic size={15} />, hint: <><Kbd>G</Kbd><Kbd>F</Kbd></>, keywords: "traffic messages agents talking live flow graph", run: () => go("/traffic") },
-      { id: "memory", group: "Go to", label: "Memory", icon: <IconMemory size={15} />, hint: <><Kbd>G</Kbd><Kbd>M</Kbd></>, keywords: "remember recall notes knowledge map", run: () => go("/memory") },
-      { id: "recap", group: "Go to", label: "Recap", icon: <IconChart size={15} />, hint: <><Kbd>G</Kbd><Kbd>P</Kbd></>, keywords: "recap summary activity cost stats", run: () => go("/recap") },
-      { id: "settings", group: "Go to", label: "Settings", icon: <IconSettings size={15} />, hint: <><Kbd>G</Kbd><Kbd>S</Kbd></>, keywords: "preferences config options", run: () => go("/settings") },
-      { id: "set-orders", group: "Settings", label: "Standing orders", icon: <IconSettings size={15} />, keywords: "settings pause resume post auto", run: () => go("/settings/orders") },
-      { id: "set-gates", group: "Settings", label: "Gates: where a Build asks you", icon: <IconSettings size={15} />, keywords: "settings ask auto plan open push", run: () => go("/settings/gates") },
-      { id: "set-runtimes", group: "Settings", label: "Runtimes: Herdr, Rex", icon: <IconSettings size={15} />, keywords: "settings runtime herdr rex terminal", run: () => go("/settings/runtimes") },
-      { id: "set-agents", group: "Settings", label: "Agents: builder, checker, reviewers", icon: <IconSettings size={15} />, keywords: "settings claude codex agy antigravity fix rounds", run: () => go("/settings/agents") },
-      { id: "set-repos", group: "Settings", label: "Repos: notes, checks, review guide", icon: <IconSettings size={15} />, keywords: "settings rules notes checks base branch plan", run: () => go("/settings/repos") },
-      { id: "set-guides", group: "Settings", label: "Guides & briefs", icon: <IconSettings size={15} />, keywords: "settings guide brief prompt style", run: () => go("/settings/guides") },
+      {
+        id: "traffic",
+        group: "Go to",
+        label: "Traffic",
+        icon: <IconTraffic size={15} />,
+        hint: (
+          <>
+            <Kbd>G</Kbd>
+            <Kbd>F</Kbd>
+          </>
+        ),
+        keywords: "traffic messages agents talking live flow graph",
+        run: () => go("/traffic"),
+      },
+      {
+        id: "memory",
+        group: "Go to",
+        label: "Memory",
+        icon: <IconMemory size={15} />,
+        hint: (
+          <>
+            <Kbd>G</Kbd>
+            <Kbd>M</Kbd>
+          </>
+        ),
+        keywords: "remember recall notes knowledge map",
+        run: () => go("/memory"),
+      },
+      {
+        id: "recap",
+        group: "Go to",
+        label: "Recap",
+        icon: <IconChart size={15} />,
+        hint: (
+          <>
+            <Kbd>G</Kbd>
+            <Kbd>P</Kbd>
+          </>
+        ),
+        keywords: "recap summary activity cost stats",
+        run: () => go("/recap"),
+      },
+      {
+        id: "settings",
+        group: "Go to",
+        label: "Settings",
+        icon: <IconSettings size={15} />,
+        hint: (
+          <>
+            <Kbd>G</Kbd>
+            <Kbd>S</Kbd>
+          </>
+        ),
+        keywords: "preferences config options",
+        run: () => go("/settings"),
+      },
+      {
+        id: "set-orders",
+        group: "Settings",
+        label: "Standing orders",
+        icon: <IconSettings size={15} />,
+        keywords: "settings pause resume post auto",
+        run: () => go("/settings/orders"),
+      },
+      {
+        id: "set-gates",
+        group: "Settings",
+        label: "Gates: where a Build asks you",
+        icon: <IconSettings size={15} />,
+        keywords: "settings ask auto plan open push",
+        run: () => go("/settings/gates"),
+      },
+      {
+        id: "set-runtimes",
+        group: "Settings",
+        label: "Runtimes: Herdr, Rex",
+        icon: <IconSettings size={15} />,
+        keywords: "settings runtime herdr rex terminal",
+        run: () => go("/settings/runtimes"),
+      },
+      {
+        id: "set-agents",
+        group: "Settings",
+        label: "Agents: builder, checker, reviewers",
+        icon: <IconSettings size={15} />,
+        keywords: "settings claude codex agy antigravity fix rounds",
+        run: () => go("/settings/agents"),
+      },
+      {
+        id: "set-repos",
+        group: "Settings",
+        label: "Repos: notes, checks, review guide",
+        icon: <IconSettings size={15} />,
+        keywords: "settings rules notes checks base branch plan",
+        run: () => go("/settings/repos"),
+      },
+      {
+        id: "set-guides",
+        group: "Settings",
+        label: "Guides & briefs",
+        icon: <IconSettings size={15} />,
+        keywords: "settings guide brief prompt style",
+        run: () => go("/settings/guides"),
+      },
       {
         id: "verify",
         group: "Record",
@@ -133,15 +512,42 @@ export function Palette({
         keywords: "check chain signatures",
         run: () =>
           get<{ ok: boolean; dockets: { ok: boolean }[] }>("/api/verify").then(
-            (r) => toast(r.ok ? `All ${r.dockets.length} records check: chains intact, signatures good` : `${r.dockets.filter((d) => !d.ok).length} records don't check`, r.ok ? undefined : "error"),
+            (r) =>
+              toast(
+                r.ok
+                  ? `All ${r.dockets.length} records check: chains intact, signatures good`
+                  : `${r.dockets.filter((d) => !d.ok).length} records don't check`,
+                r.ok ? undefined : "error",
+              ),
             (e: Error) => toast(e.message, "error"),
           ),
       },
     );
     out.push(
-      { id: "th-system", group: "Theme", label: "Theme: System", icon: <IconMonitor size={15} />, keywords: "appearance mode auto os", run: () => setTheme("system") },
-      { id: "th-light", group: "Theme", label: "Theme: Light", icon: <IconSun size={15} />, keywords: "appearance mode", run: () => setTheme("light") },
-      { id: "th-dark", group: "Theme", label: "Theme: Dark", icon: <IconMoon size={15} />, keywords: "appearance mode", run: () => setTheme("dark") },
+      {
+        id: "th-system",
+        group: "Theme",
+        label: "Theme: System",
+        icon: <IconMonitor size={15} />,
+        keywords: "appearance mode auto os",
+        run: () => setTheme("system"),
+      },
+      {
+        id: "th-light",
+        group: "Theme",
+        label: "Theme: Light",
+        icon: <IconSun size={15} />,
+        keywords: "appearance mode",
+        run: () => setTheme("light"),
+      },
+      {
+        id: "th-dark",
+        group: "Theme",
+        label: "Theme: Dark",
+        icon: <IconMoon size={15} />,
+        keywords: "appearance mode",
+        run: () => setTheme("dark"),
+      },
     );
     for (const d of hub.state?.dockets ?? [])
       out.push({
@@ -159,9 +565,18 @@ export function Palette({
   const shown = useMemo(() => {
     const query = q.trim().toLowerCase();
     // Settings' sections come up when you type; Go to holds Settings itself.
-    if (!query) return cmds.filter((c) => c.group !== "Dockets" && c.group !== "Settings").concat(cmds.filter((c) => c.group === "Dockets").slice(0, 6));
+    if (!query)
+      return cmds
+        .filter((c) => c.group !== "Dockets" && c.group !== "Settings")
+        .concat(cmds.filter((c) => c.group === "Dockets").slice(0, 6));
     return cmds
-      .map((c) => ({ c, s: Math.max(score(query, c.label), score(query, `${c.keywords ?? ""}`) - 20) }))
+      .map((c) => ({
+        c,
+        s: Math.max(
+          score(query, c.label),
+          score(query, `${c.keywords ?? ""}`) - 20,
+        ),
+      }))
       .filter((x) => x.s >= 0)
       .sort((a, b) => b.s - a.s)
       .slice(0, 30)
@@ -170,7 +585,9 @@ export function Palette({
 
   useEffect(() => setSel(0), [q]);
   useEffect(() => {
-    listRef.current?.querySelector(".pal-item.sel")?.scrollIntoView({ block: "nearest" });
+    listRef.current
+      ?.querySelector(".pal-item.sel")
+      ?.scrollIntoView({ block: "nearest" });
   }, [sel]);
 
   const run = (c?: Cmd) => {
@@ -191,8 +608,11 @@ export function Palette({
           value={q}
           onChange={(e) => setQ(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === "ArrowDown" || (e.key === "n" && e.ctrlKey)) (e.preventDefault(), setSel((s) => Math.min(shown.length - 1, s + 1)));
-            else if (e.key === "ArrowUp" || (e.key === "p" && e.ctrlKey)) (e.preventDefault(), setSel((s) => Math.max(0, s - 1)));
+            if (e.key === "ArrowDown" || (e.key === "n" && e.ctrlKey))
+              (e.preventDefault(),
+                setSel((s) => Math.min(shown.length - 1, s + 1)));
+            else if (e.key === "ArrowUp" || (e.key === "p" && e.ctrlKey))
+              (e.preventDefault(), setSel((s) => Math.max(0, s - 1)));
             else if (e.key === "Enter") (e.preventDefault(), run(shown[sel]));
           }}
         />
@@ -200,12 +620,19 @@ export function Palette({
       <div className="pal-list" ref={listRef}>
         {shown.length === 0 && <div className="pal-empty">No results</div>}
         {shown.map((c, i) => {
-          const head = c.group !== lastGroup ? <div className="pal-group">{c.group}</div> : null;
+          const head =
+            c.group !== lastGroup ? (
+              <div className="pal-group">{c.group}</div>
+            ) : null;
           lastGroup = c.group;
           return (
             <div key={c.id}>
               {head}
-              <button className={`pal-item${i === sel ? " sel" : ""}`} onMouseMove={() => setSel(i)} onClick={() => run(c)}>
+              <button
+                className={`pal-item${i === sel ? " sel" : ""}`}
+                onMouseMove={() => setSel(i)}
+                onClick={() => run(c)}
+              >
                 <span className="pal-icon">{c.icon}</span>
                 <span className="pal-label">{c.label}</span>
                 <span className="pal-hint">{c.hint}</span>
@@ -219,7 +646,15 @@ export function Palette({
 }
 
 /** Start an agent on a docket you already have, in a new pane: beside any agents already on it. */
-export function StartAgent({ id, prompt, onClose }: { id: string; prompt?: string; onClose: () => void }) {
+export function StartAgent({
+  id,
+  prompt,
+  onClose,
+}: {
+  id: string;
+  prompt?: string;
+  onClose: () => void;
+}) {
   const hub = useHub();
   const toast = useToast();
   const d = hub.byId.get(id);
@@ -227,14 +662,26 @@ export function StartAgent({ id, prompt, onClose }: { id: string; prompt?: strin
   // Where its agent before it was (this Mac included); the last host used only for a docket that had none.
   const before = d?.agent ? d.agent.host || "local" : null;
   const [host, setHost] = useState(before ?? lastHost());
-  const [cwd, setCwd] = useState(before && before !== "local" ? (d?.agent?.cwd ?? "").replace(/^[^:/~]+:/, "") : before ? (d?.agent?.cwd ?? "") : "");
+  const [cwd, setCwd] = useState(
+    before && before !== "local"
+      ? (d?.agent?.cwd ?? "").replace(/^[^:/~]+:/, "")
+      : before
+        ? (d?.agent?.cwd ?? "")
+        : "",
+  );
   const [app, setApp] = useState<StartApp>(startAppFor(d?.agent?.app));
   // From the composer's /task: what to do, after reading the docket's brief.
-  const [note, setNote] = useState(prompt ? `Read wh brief ${id}, then: ${prompt}` : `Read wh brief ${id}, then work on its intent.`);
+  const [note, setNote] = useState(
+    prompt
+      ? `Read wh brief ${id}, then: ${prompt}`
+      : `Read wh brief ${id}, then work on its intent.`,
+  );
   const [busy, setBusy] = useState(false);
   const others = liveAgents(d);
   useEffect(() => {
-    get<{ folders: string[]; suggested: string | null }>(`/api/folders?docket=${encodeURIComponent(id)}`).then(
+    get<{ folders: string[]; suggested: string | null }>(
+      `/api/folders?docket=${encodeURIComponent(id)}`,
+    ).then(
       (r) => {
         setFolders(r.folders);
         if (r.suggested && host === "local") setCwd((c) => c || r.suggested!);
@@ -245,13 +692,27 @@ export function StartAgent({ id, prompt, onClose }: { id: string; prompt?: strin
   const startIt = () => {
     if (busy || !cwd.trim()) return;
     setBusy(true);
-    post<{ docket: string; pane?: string; others?: number }>("/api/agents/start", { app, cwd: cwd.trim(), prompt: note.trim() || undefined, docket: id, host }).then(
+    post<{ docket: string; pane?: string; others?: number }>(
+      "/api/agents/start",
+      {
+        app,
+        cwd: cwd.trim(),
+        prompt: note.trim() || undefined,
+        docket: id,
+        host,
+      },
+    ).then(
       (r) => {
         rememberFolder(host, cwd.trim());
         const n = r.others ?? 0;
-        toast(`${appName(app)} is on ${id}, in ${r.pane ?? `wheelhouse/${id}`}${n ? `, beside ${n} other agent${n > 1 ? "s" : ""}` : ""}`);
+        toast(
+          `${appName(app)} is on ${id}, in ${r.pane ?? `wheelhouse/${id}`}${n ? `, beside ${n} other agent${n > 1 ? "s" : ""}` : ""}`,
+        );
         // The composer's /task that asked for it is done with.
-        if (prompt) window.dispatchEvent(new CustomEvent("wh-task-started", { detail: id }));
+        if (prompt)
+          window.dispatchEvent(
+            new CustomEvent("wh-task-started", { detail: id }),
+          );
         hub.reload();
         onClose();
       },
@@ -259,14 +720,17 @@ export function StartAgent({ id, prompt, onClose }: { id: string; prompt?: strin
     );
   };
   const keys = (e: React.KeyboardEvent) => {
-    if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) (e.preventDefault(), startIt());
+    if (e.key === "Enter" && (e.metaKey || e.ctrlKey))
+      (e.preventDefault(), startIt());
   };
   return (
     <Modal onClose={onClose} className="new-docket">
       <div className="nd-head">
         <span className="chip">{id}</span>
         <span className="muted nd-crumb">›</span>
-        <span className="nd-name">{others.length ? "Add an agent" : "Start an agent"}</span>
+        <span className="nd-name">
+          {others.length ? "Add an agent" : "Start an agent"}
+        </span>
         <span className="spacer" />
         <span className="muted small nd-for" title={d?.title}>
           {d?.title}
@@ -274,7 +738,11 @@ export function StartAgent({ id, prompt, onClose }: { id: string; prompt?: strin
       </div>
       {others.length > 0 && (
         <div className="nd-beside muted small">
-          It joins {others.length === 1 ? "the agent" : `the ${others.length} agents`} on {id}: {others.map((a) => `${appName(a.app)} (${agentLabel(a)})`).join(", ")}. They can reach each other with <code>wh send --to @{id}</code>.
+          It joins{" "}
+          {others.length === 1 ? "the agent" : `the ${others.length} agents`} on{" "}
+          {id}:{" "}
+          {others.map((a) => `${appName(a.app)} (${agentLabel(a)})`).join(", ")}
+          . They can reach each other with <code>wh send --to @{id}</code>.
         </div>
       )}
       <textarea
@@ -286,17 +754,29 @@ export function StartAgent({ id, prompt, onClose }: { id: string; prompt?: strin
         onChange={(e) => setNote(e.target.value)}
         onKeyDown={keys}
       />
-      <WherePicker host={host} setHost={setHost} cwd={cwd} setCwd={setCwd} suggested={folders} onKeyDown={keys} />
+      <WherePicker
+        host={host}
+        setHost={setHost}
+        cwd={cwd}
+        setCwd={setCwd}
+        suggested={folders}
+        onKeyDown={keys}
+      />
       <div className="nd-row">
         <label className="nd-label">Agent</label>
         <AppPicker app={app} onPick={setApp} />
       </div>
       <div className="nd-foot">
         <span className="muted small nd-hint">
-          {where(hub.state, host)}, named {id}. The agent works on this docket and reads its intent.{noWh(host)}
+          {where(hub.state, host)}, named {id}. The agent works on this docket
+          and reads its intent.{noWh(host)}
         </span>
         <span className="spacer" />
-        <button className="btn btn-primary nd-go" disabled={!cwd.trim() || busy} onClick={startIt}>
+        <button
+          className="btn btn-primary nd-go"
+          disabled={!cwd.trim() || busy}
+          onClick={startIt}
+        >
           {busy ? "Starting…" : "Start agent"} <Kbd>⌘↩</Kbd>
         </button>
       </div>
@@ -306,24 +786,40 @@ export function StartAgent({ id, prompt, onClose }: { id: string; prompt?: strin
 
 /** Where a new agent's pane opens, in words, for the line beside Start. */
 function where(s: Parameters<typeof spawnRuntime>[0], host: string): string {
-  const [kind, name] = host.includes(":") ? host.split(/:(.*)/s) : ["local", ""];
-  if (kind === "herdr") return `A new terminal on ${name}, in Herdr's wheelhouse space`;
-  if (kind === "rex") return `A new tab in ${name}'s wheelhouse session, in Rex`;
+  const [kind, name] = host.includes(":")
+    ? host.split(/:(.*)/s)
+    : ["local", ""];
+  if (kind === "herdr")
+    return `A new terminal on ${name}, in Herdr's wheelhouse space`;
+  if (kind === "rex")
+    return `A new tab in ${name}'s wheelhouse session, in Rex`;
   return `A new tab in ${spawnRuntime(s)}'s wheelhouse session`;
 }
 
 /** What an agent on another machine gets instead of `wh`: the hub puts its brief in its prompt. */
 function noWh(host: string): string {
   const name = host.includes(":") ? host.split(/:(.*)/s)[1] : "";
-  return name ? ` ${name} has no wh: Wheelhouse puts the docket's brief in its first prompt, and it answers messages in its pane.` : "";
+  return name
+    ? ` ${name} has no wh: Wheelhouse puts the docket's brief in its first prompt, and it answers messages in its pane.`
+    : "";
 }
 
 /** Which agent to start: one button each. */
-function AppPicker({ app, onPick }: { app: StartApp; onPick: (a: StartApp) => void }) {
+function AppPicker({
+  app,
+  onPick,
+}: {
+  app: StartApp;
+  onPick: (a: StartApp) => void;
+}) {
   return (
     <div className="seg">
       {startApps.map((a) => (
-        <button key={a} className={app === a ? "on" : ""} onClick={() => onPick(a)}>
+        <button
+          key={a}
+          className={app === a ? "on" : ""}
+          onClick={() => onPick(a)}
+        >
           {appName(a)}
         </button>
       ))}
@@ -331,10 +827,24 @@ function AppPicker({ app, onPick }: { app: StartApp; onPick: (a: StartApp) => vo
   );
 }
 
-export function NewDocket({ onClose, linear, agent, call, docket }: { onClose: () => void; linear?: boolean; agent?: boolean; call?: boolean; docket?: string }) {
+export function NewDocket({
+  onClose,
+  linear,
+  agent,
+  call,
+  docket,
+}: {
+  onClose: () => void;
+  linear?: boolean;
+  agent?: boolean;
+  call?: boolean;
+  docket?: string;
+}) {
   const hub = useHub();
   const toast = useToast();
-  const [mode, setMode] = useState<"blank" | "linear" | "agent" | "call">(call ? "call" : agent ? "agent" : linear ? "linear" : "blank");
+  const [mode, setMode] = useState<"blank" | "linear" | "agent" | "call">(
+    call ? "call" : agent ? "agent" : linear ? "linear" : "blank",
+  );
   const [cwd, setCwd] = useState("");
   const [host, setHost] = useState(lastHost);
   const [app, setApp] = useState<StartApp>("claude-code");
@@ -364,7 +874,8 @@ export function NewDocket({ onClose, linear, agent, call, docket }: { onClose: (
     );
   };
   const keys = (e: React.KeyboardEvent) => {
-    if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) (e.preventDefault(), create());
+    if (e.key === "Enter" && (e.metaKey || e.ctrlKey))
+      (e.preventDefault(), create());
   };
   const head = (
     <div className="nd-head">
@@ -373,30 +884,55 @@ export function NewDocket({ onClose, linear, agent, call, docket }: { onClose: (
       <span className="nd-name">New docket</span>
       <span className="spacer" />
       <div className="seg nd-modes">
-        <button className={mode === "blank" ? "on" : ""} onClick={() => setMode("blank")} title="A blank docket">
+        <button
+          className={mode === "blank" ? "on" : ""}
+          onClick={() => setMode("blank")}
+          title="A blank docket"
+        >
           Blank
         </button>
-        <button className={mode === "linear" ? "on" : ""} onClick={() => setMode("linear")} title="From a Linear issue">
+        <button
+          className={mode === "linear" ? "on" : ""}
+          onClick={() => setMode("linear")}
+          title="From a Linear issue"
+        >
           From Linear
         </button>
-        <button className={mode === "agent" ? "on" : ""} onClick={() => setMode("agent")} title="Start an agent on a new docket">
+        <button
+          className={mode === "agent" ? "on" : ""}
+          onClick={() => setMode("agent")}
+          title="Start an agent on a new docket"
+        >
           Agent
         </button>
-        <button className={mode === "call" ? "on" : ""} onClick={() => setMode("call")} title="A call's transcript: the Listener proposes what it settled for your dockets">
+        <button
+          className={mode === "call" ? "on" : ""}
+          onClick={() => setMode("call")}
+          title="A call's transcript: the Listener proposes what it settled for your dockets"
+        >
           Call
         </button>
       </div>
     </div>
   );
-  if (mode === "call") return <NewCall head={head} onClose={onClose} docket={docket} />;
+  if (mode === "call")
+    return <NewCall head={head} onClose={onClose} docket={docket} />;
   if (mode === "agent") {
     const startIt = () => {
       if (busy || !cwd.trim()) return;
       setBusy(true);
-      post<{ docket: string }>("/api/agents/start", { app, cwd: cwd.trim(), prompt: note, title: title || undefined, host }).then(
+      post<{ docket: string }>("/api/agents/start", {
+        app,
+        cwd: cwd.trim(),
+        prompt: note,
+        title: title || undefined,
+        host,
+      }).then(
         (r) => {
           rememberFolder(host, cwd.trim());
-          toast(`${r.docket}: ${appName(app)} started in wheelhouse/${r.docket}${host === "local" ? "" : ` on ${host.replace(/^[a-z]+:/, "")}`}`);
+          toast(
+            `${r.docket}: ${appName(app)} started in wheelhouse/${r.docket}${host === "local" ? "" : ` on ${host.replace(/^[a-z]+:/, "")}`}`,
+          );
           hub.reload();
           onClose();
           go(`/d/${r.docket}`);
@@ -405,7 +941,8 @@ export function NewDocket({ onClose, linear, agent, call, docket }: { onClose: (
       );
     };
     const keys = (e: React.KeyboardEvent) => {
-      if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) (e.preventDefault(), startIt());
+      if (e.key === "Enter" && (e.metaKey || e.ctrlKey))
+        (e.preventDefault(), startIt());
     };
     return (
       <Modal onClose={onClose} className="new-docket">
@@ -419,15 +956,28 @@ export function NewDocket({ onClose, linear, agent, call, docket }: { onClose: (
           onChange={(e) => setNote(e.target.value)}
           onKeyDown={keys}
         />
-        <WherePicker host={host} setHost={setHost} cwd={cwd} setCwd={setCwd} suggested={folders} onKeyDown={keys} />
+        <WherePicker
+          host={host}
+          setHost={setHost}
+          cwd={cwd}
+          setCwd={setCwd}
+          suggested={folders}
+          onKeyDown={keys}
+        />
         <div className="nd-row">
           <label className="nd-label">Agent</label>
           <AppPicker app={app} onPick={setApp} />
         </div>
         <div className="nd-foot">
-          <span className="muted small nd-hint">{where(hub.state, host)}, named after the docket.{noWh(host)}</span>
+          <span className="muted small nd-hint">
+            {where(hub.state, host)}, named after the docket.{noWh(host)}
+          </span>
           <span className="spacer" />
-          <button className="btn btn-primary nd-go" disabled={!cwd.trim() || busy} onClick={startIt}>
+          <button
+            className="btn btn-primary nd-go"
+            disabled={!cwd.trim() || busy}
+            onClick={startIt}
+          >
             {busy ? "Starting…" : "Start agent"} <Kbd>⌘↩</Kbd>
           </button>
         </div>
@@ -442,9 +992,16 @@ export function NewDocket({ onClose, linear, agent, call, docket }: { onClose: (
           busy={opening}
           onPick={(i) => {
             setOpening(i.identifier);
-            post<{ docket: string; existing?: boolean }>("/api/dockets/from-linear", { key: i.identifier }).then(
+            post<{ docket: string; existing?: boolean }>(
+              "/api/dockets/from-linear",
+              { key: i.identifier },
+            ).then(
               (r) => {
-                toast(r.existing ? `${i.identifier} is already ${r.docket}` : `${r.docket} created from ${i.identifier}`);
+                toast(
+                  r.existing
+                    ? `${i.identifier} is already ${r.docket}`
+                    : `${r.docket} created from ${i.identifier}`,
+                );
                 hub.reload();
                 onClose();
                 go(`/d/${r.docket}`);
@@ -466,16 +1023,29 @@ export function NewDocket({ onClose, linear, agent, call, docket }: { onClose: (
         onChange={(e) => setTitle(e.target.value)}
         onKeyDown={(e) => {
           keys(e);
-          if (e.key === "Enter" && !e.metaKey && !e.ctrlKey) (e.preventDefault(), document.querySelector<HTMLTextAreaElement>(".nd-note")?.focus());
+          if (e.key === "Enter" && !e.metaKey && !e.ctrlKey)
+            (e.preventDefault(),
+              document.querySelector<HTMLTextAreaElement>(".nd-note")?.focus());
         }}
       />
-      <textarea className="nd-note" placeholder="Add a note… (it goes on the record, signed as you)" value={note} rows={4} onChange={(e) => setNote(e.target.value)} onKeyDown={keys} />
+      <textarea
+        className="nd-note"
+        placeholder="Add a note… (it goes on the record, signed as you)"
+        value={note}
+        rows={4}
+        onChange={(e) => setNote(e.target.value)}
+        onKeyDown={keys}
+      />
       <div className="nd-foot">
         <span className="chip">
           <StatusIcon status="todo" size={12} /> To do
         </span>
         <span className="spacer" />
-        <button className="btn btn-primary nd-go" disabled={!title.trim() || busy} onClick={create}>
+        <button
+          className="btn btn-primary nd-go"
+          disabled={!title.trim() || busy}
+          onClick={create}
+        >
           Create docket <Kbd>⌘↩</Kbd>
         </button>
       </div>
@@ -485,11 +1055,27 @@ export function NewDocket({ onClose, linear, agent, call, docket }: { onClose: (
 
 /** A call's transcript, pasted or from a file: a call docket that keeps it, and the Listener reading it (src/calls.rs). */
 /** A docket a call's transcript can be kept on: one of your own, open, not itself a call. */
-export const callable = (d: { id: string; status: string; protocol?: string | null; shared_as?: string | null }) =>
-  isOwnDocket(d.id) && !d.shared_as && (d.status === "todo" || d.status === "in_progress") && d.protocol !== "call";
+export const callable = (d: {
+  id: string;
+  status: string;
+  protocol?: string | null;
+  shared_as?: string | null;
+}) =>
+  isOwnDocket(d.id) &&
+  !d.shared_as &&
+  (d.status === "todo" || d.status === "in_progress") &&
+  d.protocol !== "call";
 
 /** Add a call's transcript from a docket's page: on that docket. */
-export function NewCallModal({ docket, onClose, onAdded }: { docket: string; onClose: () => void; onAdded?: () => void }) {
+export function NewCallModal({
+  docket,
+  onClose,
+  onAdded,
+}: {
+  docket: string;
+  onClose: () => void;
+  onAdded?: () => void;
+}) {
   const head = (
     <div className="nd-head">
       <span className="chip">{docket}</span>
@@ -497,29 +1083,54 @@ export function NewCallModal({ docket, onClose, onAdded }: { docket: string; onC
       <span className="nd-mode">Add a call</span>
     </div>
   );
-  return <NewCall head={head} onClose={onClose} docket={docket} onAdded={onAdded} />;
+  return (
+    <NewCall head={head} onClose={onClose} docket={docket} onAdded={onAdded} />
+  );
 }
 
-function NewCall({ head, onClose, docket, onAdded }: { head: ReactNode; onClose: () => void; docket?: string; onAdded?: () => void }) {
+function NewCall({
+  head,
+  onClose,
+  docket,
+  onAdded,
+}: {
+  head: ReactNode;
+  onClose: () => void;
+  docket?: string;
+  onAdded?: () => void;
+}) {
   const hub = useHub();
   const toast = useToast();
   const dockets = (hub.state?.dockets ?? []).filter(callable);
-  const [on, setOn] = useState(docket && dockets.some((d) => d.id === docket) ? docket : "");
+  const [on, setOn] = useState(
+    docket && dockets.some((d) => d.id === docket) ? docket : "",
+  );
   const [title, setTitle] = useState("");
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const read = (f: File | undefined) => {
     if (!f) return;
-    if (f.size > CALL_MAX) return toast(`${f.name} is over ${Math.round(CALL_MAX / 1000)} KB: a transcript is at most that`, "error");
+    if (f.size > CALL_MAX)
+      return toast(
+        `${f.name} is over ${Math.round(CALL_MAX / 1000)} KB: a transcript is at most that`,
+        "error",
+      );
     f.text().then(
-      (t) => (setText(t), setTitle((x) => x || f.name.replace(/\.[a-z0-9]+$/i, ""))),
+      (t) => (
+        setText(t),
+        setTitle((x) => x || f.name.replace(/\.[a-z0-9]+$/i, ""))
+      ),
       () => toast(`${f.name} couldn't be read`, "error"),
     );
   };
   const add = () => {
     if (!text.trim() || busy) return;
     setBusy(true);
-    post<{ docket: string; call: number }>("/api/calls", { docket: on || undefined, title: title.trim() || undefined, transcript: text }).then(
+    post<{ docket: string; call: number }>("/api/calls", {
+      docket: on || undefined,
+      title: title.trim() || undefined,
+      transcript: text,
+    }).then(
       (r) => {
         toast(`${r.docket}: the Listener is reading the call`);
         hub.reload();
@@ -531,15 +1142,26 @@ function NewCall({ head, onClose, docket, onAdded }: { head: ReactNode; onClose:
     );
   };
   const keys = (e: React.KeyboardEvent) => {
-    if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) (e.preventDefault(), add());
+    if (e.key === "Enter" && (e.metaKey || e.ctrlKey))
+      (e.preventDefault(), add());
   };
   return (
     <Modal onClose={onClose} className="new-docket">
       {head}
-      <input className="nd-title" placeholder="What the call was (Webhooks sync)" value={title} onChange={(e) => setTitle(e.target.value)} onKeyDown={keys} />
+      <input
+        className="nd-title"
+        placeholder="What the call was (Webhooks sync)"
+        value={title}
+        onChange={(e) => setTitle(e.target.value)}
+        onKeyDown={keys}
+      />
       <label className="nd-on small">
         <span className="muted">About</span>
-        <select className="set-select" value={on} onChange={(e) => setOn(e.target.value)}>
+        <select
+          className="set-select"
+          value={on}
+          onChange={(e) => setOn(e.target.value)}
+        >
           <option value="">No one docket: a docket of its own</option>
           {dockets.map((d) => (
             <option key={d.id} value={d.id}>
@@ -562,13 +1184,25 @@ function NewCall({ head, onClose, docket, onAdded }: { head: ReactNode; onClose:
       <div className="nd-foot">
         <label className="btn btn-small btn-ghost nd-file">
           Choose file…
-          <input type="file" accept=".txt,.vtt,.srt,.md,text/plain" hidden onChange={(e) => read(e.target.files?.[0])} />
+          <input
+            type="file"
+            accept=".txt,.vtt,.srt,.md,text/plain"
+            hidden
+            onChange={(e) => read(e.target.files?.[0])}
+          />
         </label>
         <span className="muted small nd-hint">
-          {on ? `The Listener reads it against ${on}: its intent, decisions and agents, and proposes.` : "The Listener reads it against your open dockets and proposes."} Nothing changes until you apply it.
+          {on
+            ? `The Listener reads it against ${on}: its intent, decisions and agents, and proposes.`
+            : "The Listener reads it against your open dockets and proposes."}{" "}
+          Nothing changes until you apply it.
         </span>
         <span className="spacer" />
-        <button className="btn btn-primary nd-go" disabled={!text.trim() || busy || text.length > CALL_MAX} onClick={add}>
+        <button
+          className="btn btn-primary nd-go"
+          disabled={!text.trim() || busy || text.length > CALL_MAX}
+          onClick={add}
+        >
           {busy ? "Adding…" : "Add call"} <Kbd>⌘↩</Kbd>
         </button>
       </div>

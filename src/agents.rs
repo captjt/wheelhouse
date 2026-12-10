@@ -896,6 +896,14 @@ pub struct Live {
     pub rex_session: String,
     pub pane: String,
     pub cwd: Option<String>,
+    /// Another Mac's agent, as that Mac last said it: the Mac isn't
+    /// reached now (asleep or away), so nothing of it can be pressed here.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub away: bool,
+    /// Another Mac's prompt that can be answered only there: the Mac to
+    /// answer it on (one with no words to check from here, or cut short).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_on: Option<String>,
 }
 
 pub fn live(core: &Core, block: &str) -> Option<Live> {
@@ -926,6 +934,8 @@ pub fn live(core: &Core, block: &str) -> Option<Live> {
         pane: p.label.clone(),
         // A folder on another machine isn't under this Mac's home.
         cwd: p.cwd.as_deref().map(|c| if p.host.is_some() { c.to_string() } else { crate::paths::tilde(c) }),
+        away: false,
+        answer_on: None,
     })
 }
 

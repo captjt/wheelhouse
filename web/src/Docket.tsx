@@ -1,13 +1,72 @@
-import { forwardRef, memo, useEffect, useImperativeHandle, useRef, useState, type ReactNode } from "react";
+import {
+  forwardRef,
+  memo,
+  useEffect,
+  useImperativeHandle,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import { Person, PersonDot } from "./Team";
-import { agentLabel, agentOfEntry, agentsOn, appName, entryBlock, liveAgents, mateOf, paneRuntime, runtimeOf, runtimeTitle, spawnRuntime, staleAnswerReason, staleReason, type ApiError, type CheckRun, type Docket, type DocketAgent, type DocketPage, type EntryView } from "./api";
-import { AppAvatar, HubAvatar, IconChevron, IconDown, IconDownload, IconShield, IconUp, LiveIcon, PersonAvatar, SessionIcon, StatusIcon, TitleText, liveWord, shortPath } from "./icons";
-import { ago, agoLong, go, lastList, stamp, useClock, useData, useHub } from "./live";
+import {
+  agentLabel,
+  agentOfEntry,
+  agentsOn,
+  appName,
+  wordlessAsk,
+  entryBlock,
+  liveAgents,
+  mateOf,
+  paneRuntime,
+  runtimeOf,
+  runtimeTitle,
+  spawnRuntime,
+  staleAnswerReason,
+  staleReason,
+  type ApiError,
+  type CheckRun,
+  type Docket,
+  type DocketAgent,
+  type DocketPage,
+  type EntryView,
+} from "./api";
+import {
+  AppAvatar,
+  HubAvatar,
+  IconChevron,
+  IconDown,
+  IconDownload,
+  IconShield,
+  IconUp,
+  LiveIcon,
+  PersonAvatar,
+  SessionIcon,
+  StatusIcon,
+  TitleText,
+  liveWord,
+  shortPath,
+} from "./icons";
+import {
+  ago,
+  agoLong,
+  go,
+  lastList,
+  stamp,
+  useClock,
+  useData,
+  useHub,
+} from "./live";
 import { liveKey } from "./follow";
 import { Kbd, Prose, Sheet, useKeys, useMenu, usePhone } from "./ui";
 import { nav } from "./mobile";
 import { IconBack, IconBuild, IconInfo } from "./icons";
-import { AnswerButtons, PaneButton, StaleChip, onThisMac, usePane } from "./Pane";
+import {
+  AnswerButtons,
+  PaneButton,
+  StaleChip,
+  onThisMac,
+  usePane,
+} from "./Pane";
 import { QuestionPicker } from "./Picker";
 import { DecisionsSection, IntentSection } from "./Intent";
 import { MemoryGiven } from "./Memory";
@@ -32,10 +91,34 @@ import { checkState, checkWord, independence, shortSha } from "./evidence";
 import { IconAgents, IconPause, IconPlay } from "./icons";
 import { SubagentsSection } from "./Subagents";
 import { IconCode, IconDisplay } from "./icons";
-import { ALL_DOCKET_TABS, DEFAULT_DESKTOP_PREFS, useUiPrefs, type DocketTabId } from "./uiPrefs";
+import {
+  ALL_DOCKET_TABS,
+  DEFAULT_DESKTOP_PREFS,
+  useUiPrefs,
+  type DocketTabId,
+} from "./uiPrefs";
 import { commentPlace, diffPath, fenceFor, type DiffView } from "./diffview";
-import { atName, composeButton, composeHint, composeKind, composeToast, composeWarning, imagesHint, suggestions, type ComposeResult, type Suggestion } from "./compose";
-import { addFiles, imageFiles, refsOf, release, takeHanded, trayState, type TrayItem } from "./images";
+import {
+  atName,
+  composeButton,
+  composeHint,
+  composeKind,
+  composeToast,
+  composeWarning,
+  imagesHint,
+  suggestions,
+  type ComposeResult,
+  type Suggestion,
+} from "./compose";
+import {
+  addFiles,
+  imageFiles,
+  refsOf,
+  release,
+  takeHanded,
+  trayState,
+  type TrayItem,
+} from "./images";
 import { ImageTray } from "./ImageTray";
 import { Thumbs } from "./Compare";
 import { carriedBy, entryImages, imagesOf, splitImageBlock } from "./images";
@@ -45,11 +128,14 @@ import "./docket-tabs.css";
 // ---- Phase 4 pure helpers (exported for unit tests) ----
 
 /** Default view for a docket: agent dockets open on Chat on desktop, phone, and Inbox detail. */
-export function defaultDocketView(d: { protocol?: string; agent?: unknown } | null | undefined): "chat" | "docket" {
+export function defaultDocketView(
+  d: { protocol?: string; agent?: unknown } | null | undefined,
+): "chat" | "docket" {
   return d?.protocol === "agent" && !!d.agent ? "chat" : "docket";
 }
 
-export type DocketTabKey = "activity" | "intent" | "calls" | "decisions" | "verify" | "artifacts";
+export type DocketTabKey =
+  "activity" | "intent" | "calls" | "decisions" | "verify" | "artifacts";
 
 export type DocketTabCounts = {
   activity: number;
@@ -63,7 +149,15 @@ export type DocketTabCounts = {
 
 /** Badge counts and Verify status for the Docket tabbed workspace. */
 export function docketTabCounts(
-  page: Partial<Pick<DocketPage, "docket" | "entries" | "calls" | "decisions" | "evidence">> | null | undefined,
+  page:
+    | Partial<
+        Pick<
+          DocketPage,
+          "docket" | "entries" | "calls" | "decisions" | "evidence"
+        >
+      >
+    | null
+    | undefined,
 ): DocketTabCounts {
   const entries = page?.entries ?? [];
   const calls = page?.calls ?? [];
@@ -77,7 +171,11 @@ export function docketTabCounts(
   const verify = checks.length + verdicts.length || evidence.length;
   let verifyStatus: DocketTabCounts["verifyStatus"] = "none";
   if (ev?.running) verifyStatus = "running";
-  else if (checks.some((c) => c.required && !c.ok) || verdicts.some((v) => v.verdict === "fail")) verifyStatus = "fail";
+  else if (
+    checks.some((c) => c.required && !c.ok) ||
+    verdicts.some((v) => v.verdict === "fail")
+  )
+    verifyStatus = "fail";
   else if (
     (checks.length > 0 && checks.every((c) => !c.required || c.ok)) ||
     evidence.length > 0 ||
@@ -100,7 +198,11 @@ export type ComposeMode = "agent" | "note";
 
 /** Shape the text sent to `/api/dockets/{id}/compose`: in `"agent"` mode plain text targets `@<leadHandle>`,
  * in `"note"` mode plain text stays a note, and explicit `@` or `/` commands are always preserved. */
-export function prepareComposePayload(text: string, mode: ComposeMode, leadHandle?: string | null): string {
+export function prepareComposePayload(
+  text: string,
+  mode: ComposeMode,
+  leadHandle?: string | null,
+): string {
   const trimmed = text.trim();
   if (!trimmed) return "";
   if (trimmed.startsWith("@") || trimmed.startsWith("/")) return trimmed;
@@ -111,14 +213,35 @@ export function prepareComposePayload(text: string, mode: ComposeMode, leadHandl
 
 function IconInspector({ size = 14 }: { size?: number }) {
   return (
-    <svg width={size} height={size} viewBox="0 0 16 16" aria-hidden className="glyph">
-      <rect x="2" y="3" width="12" height="10" rx="1.6" fill="none" stroke="currentColor" strokeWidth="1.4" />
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      aria-hidden
+      className="glyph"
+    >
+      <rect
+        x="2"
+        y="3"
+        width="12"
+        height="10"
+        rx="1.6"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.4"
+      />
       <path d="M10 3v10" stroke="currentColor" strokeWidth="1.4" />
     </svg>
   );
 }
 
-export function DocketScreen({ id, embedded }: { id: string; embedded?: boolean }) {
+export function DocketScreen({
+  id,
+  embedded,
+}: {
+  id: string;
+  embedded?: boolean;
+}) {
   const hub = useHub();
   const pane = usePane();
   const toast = useToast();
@@ -126,7 +249,11 @@ export function DocketScreen({ id, embedded }: { id: string; embedded?: boolean 
   // Its own events, not every docket's; after the first read, only the entries past those it holds. A `live` event that doesn't say
   // whose is followed through the hub's state instead: when the state's
   // live view of this docket differs from the page's, the page is behind.
-  const { data, error, reload } = useData<DocketPage>(`/api/dockets/${id}`, { docket: id, live: false }, { paged: true });
+  const { data, error, reload } = useData<DocketPage>(
+    `/api/dockets/${id}`,
+    { docket: id, live: false },
+    { paged: true },
+  );
   const stateLive = liveKey(hub.byId.get(id));
   const pageLive = liveKey(data?.docket);
   useEffect(() => {
@@ -166,7 +293,9 @@ export function DocketScreen({ id, embedded }: { id: string; embedded?: boolean 
     if (!hidden.has(sectionTab)) return;
     const known = ALL_DOCKET_TABS.map((t) => t.id);
     const ordered: DocketTabId[] = [
-      ...prefs.desktop.docket_tabs.filter((t): t is DocketTabId => known.includes(t)),
+      ...prefs.desktop.docket_tabs.filter((t): t is DocketTabId =>
+        known.includes(t),
+      ),
       ...known.filter((t) => !prefs.desktop.docket_tabs.includes(t)),
     ];
     const fallback = ordered.find((t) => !hidden.has(t)) ?? "activity";
@@ -176,7 +305,11 @@ export function DocketScreen({ id, embedded }: { id: string; embedded?: boolean 
   useEffect(() => {
     if (!tabsMenuOpen) return;
     const onDown = (e: MouseEvent) => {
-      if (tabsMenuRef.current && !tabsMenuRef.current.contains(e.target as Node)) setTabsMenuOpen(false);
+      if (
+        tabsMenuRef.current &&
+        !tabsMenuRef.current.contains(e.target as Node)
+      )
+        setTabsMenuOpen(false);
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") setTabsMenuOpen(false);
@@ -190,7 +323,9 @@ export function DocketScreen({ id, embedded }: { id: string; embedded?: boolean 
   }, [tabsMenuOpen]);
 
   const saveUi = (patch: Parameters<typeof saveDesktop>[0]) => {
-    void saveDesktop(patch).catch((e: Error) => toast(e.message || "Couldn't save docket display preference", "error"));
+    void saveDesktop(patch).catch((e: Error) =>
+      toast(e.message || "Couldn't save docket display preference", "error"),
+    );
   };
 
   const toggleInspector = () => {
@@ -204,11 +339,25 @@ export function DocketScreen({ id, embedded }: { id: string; embedded?: boolean 
     if (pos >= 0 && next) go(`/d/${next}`);
   };
   const d = data?.docket;
-  const building = !!d && !!hub.state?.build?.tasks.some((t) => t.docket === d.id);
+  const building =
+    !!d && !!hub.state?.build?.tasks.some((t) => t.docket === d.id);
   const openStatus = () => {
     if (!d) return;
-    const anchor = statusRef.current ?? new DOMRect(typeof window !== "undefined" ? Math.max(16, window.innerWidth / 2 - 90) : 120, 56, 0, 0);
-    menu.open(anchor, statusItems(d, (s) => hub.setStatus(d.id, s).then(reload)), "Change status");
+    const anchor =
+      statusRef.current ??
+      new DOMRect(
+        typeof window !== "undefined"
+          ? Math.max(16, window.innerWidth / 2 - 90)
+          : 120,
+        56,
+        0,
+        0,
+      );
+    menu.open(
+      anchor,
+      statusItems(d, (s) => hub.setStatus(d.id, s).then(reload)),
+      "Change status",
+    );
   };
   const markDone = () => {
     if (!d || d.status === "done") return;
@@ -231,7 +380,12 @@ export function DocketScreen({ id, embedded }: { id: string; embedded?: boolean 
         hub.reload();
       },
       (e: ApiError) => {
-        if (e.status === 409) return hub.setDialog({ kind: "refused", id: d.id, message: e.message });
+        if (e.status === 409)
+          return hub.setDialog({
+            kind: "refused",
+            id: d.id,
+            message: e.message,
+          });
         toast(e.message, "error");
       },
     );
@@ -280,10 +434,20 @@ export function DocketScreen({ id, embedded }: { id: string; embedded?: boolean 
   const counts = docketTabCounts(data);
   const seg = talks && (
     <span className="seg seg-text docket-seg" role="tablist">
-      <button className={chatting ? "on" : ""} onClick={() => setTab("chat")} role="tab" aria-selected={chatting}>
+      <button
+        className={chatting ? "on" : ""}
+        onClick={() => setTab("chat")}
+        role="tab"
+        aria-selected={chatting}
+      >
         Chat
       </button>
-      <button className={!chatting ? "on" : ""} onClick={() => setTab("docket")} role="tab" aria-selected={!chatting}>
+      <button
+        className={!chatting ? "on" : ""}
+        onClick={() => setTab("docket")}
+        role="tab"
+        aria-selected={!chatting}
+      >
         Docket
       </button>
     </span>
@@ -300,15 +464,26 @@ export function DocketScreen({ id, embedded }: { id: string; embedded?: boolean 
     </button>
   );
   const hasBuildTask = !!hub.state?.build?.tasks.some((t) => t.docket === d.id);
-  const foldLinks = d.protocol === "agent" && !hasBuildTask && !d.linear && !(data.calls?.length);
+  const foldLinks =
+    d.protocol === "agent" && !hasBuildTask && !d.linear && !data.calls?.length;
   const buildProp = d.protocol !== "review" && d.protocol !== "call" && (
     <Prop label="Build">
       {hasBuildTask ? (
-        <span className="prop-val">{(() => { const t = hub.state!.build!.tasks.find((x) => x.docket === d.id)!; return `${t.repo} · ${t.state === "active" ? t.phase?.replace("_", " ") : t.state}`; })()}</span>
+        <span className="prop-val">
+          {(() => {
+            const t = hub.state!.build!.tasks.find((x) => x.docket === d.id)!;
+            return `${t.repo} · ${t.state === "active" ? t.phase?.replace("_", " ") : t.state}`;
+          })()}
+        </span>
       ) : d.intent?.body?.trim() ? (
         <BuildIt d={d} />
       ) : (
-        <span className="prop-val muted" title="Write the intent first: what this is for, and how you'll know it's done">Needs an intent</span>
+        <span
+          className="prop-val muted"
+          title="Write the intent first: what this is for, and how you'll know it's done"
+        >
+          Needs an intent
+        </span>
       )}
     </Prop>
   );
@@ -318,7 +493,14 @@ export function DocketScreen({ id, embedded }: { id: string; embedded?: boolean 
         <span className="prop-issues">
           <LinearChip l={d.linear} />
           {(d.linear_also ?? []).map((l) => (
-            <a key={l.key} className="prop-btn" href={l.url || "#"} target="_blank" rel="noreferrer" title={`${l.key}${l.title ? `: ${l.title}` : ""} (open in Linear)`}>
+            <a
+              key={l.key}
+              className="prop-btn"
+              href={l.url || "#"}
+              target="_blank"
+              rel="noreferrer"
+              title={`${l.key}${l.title ? `: ${l.title}` : ""} (open in Linear)`}
+            >
               <IconIssue size={14} />
               <span className="prop-text">
                 {l.key}
@@ -328,7 +510,11 @@ export function DocketScreen({ id, embedded }: { id: string; embedded?: boolean 
           ))}
         </span>
       ) : (
-        <button className="prop-btn muted" onClick={() => setLinking("")} title="Link a Linear issue to this docket">
+        <button
+          className="prop-btn muted"
+          onClick={() => setLinking("")}
+          title="Link a Linear issue to this docket"
+        >
           <IconIssue size={14} /> Link issue
         </button>
       )}
@@ -336,210 +522,334 @@ export function DocketScreen({ id, embedded }: { id: string; embedded?: boolean 
   );
   const callsProp = callable(d) && !data.calls?.length && (
     <Prop label="Calls">
-      <button className="prop-btn muted" onClick={() => setAddingCall(true)} title="Paste or drop a call's transcript: the Listener reads it against this docket and proposes what it settled">
+      <button
+        className="prop-btn muted"
+        onClick={() => setAddingCall(true)}
+        title="Paste or drop a call's transcript: the Listener reads it against this docket and proposes what it settled"
+      >
         <IconCall size={14} /> Add a call…
       </button>
     </Prop>
   );
   const aside = (
-        <aside className="props">
-          <Prop label="Status">
-            <button ref={statusRef} className="prop-btn" onClick={openStatus} title="Change status (S)">
-              <StatusIcon status={d.status} />
-              {STATUSES.find((s) => s.key === d.status)?.label}
+    <aside className="props">
+      <Prop label="Status">
+        <button
+          ref={statusRef}
+          className="prop-btn"
+          onClick={openStatus}
+          title="Change status (S)"
+        >
+          <StatusIcon status={d.status} />
+          {STATUSES.find((s) => s.key === d.status)?.label}
+        </button>
+      </Prop>
+      {(open || d.hold) && (
+        <Prop label="Hold">
+          {d.hold ? (
+            <button
+              className="prop-btn held"
+              onClick={() => void hub.resume(d.id).catch(() => {})}
+              title={`On hold: ${d.hold}\nClick to resume: Build and Review take steps again`}
+            >
+              <IconPause size={14} />
+              <span className="prop-text">On hold</span>
             </button>
-          </Prop>
-          {(open || d.hold) && (
-            <Prop label="Hold">
-              {d.hold ? (
-                <button className="prop-btn held" onClick={() => void hub.resume(d.id).catch(() => {})} title={`On hold: ${d.hold}\nClick to resume: Build and Review take steps again`}>
-                  <IconPause size={14} />
-                  <span className="prop-text">On hold</span>
+          ) : (
+            <button
+              className="prop-btn muted"
+              onClick={() => hub.setDialog({ kind: "hold", id: d.id })}
+              title="Hold it: Build and Review take no steps on it until you resume"
+            >
+              <IconPause size={14} /> Hold…
+            </button>
+          )}
+        </Prop>
+      )}
+      {d.review && (
+        <Prop label="Review">
+          <a
+            className="prop-btn"
+            href={d.review.url || "#"}
+            target="_blank"
+            rel="noreferrer"
+            title={d.review.title ?? ""}
+          >
+            <span className="prop-text">
+              {d.review.key}
+              <span className="muted">
+                {d.review.round ? ` · round ${d.review.round}` : ""}
+                {d.review.verdict
+                  ? ` · ${d.review.verdict.replace("_", " ").toLowerCase()}`
+                  : d.review.phase
+                    ? ` · ${d.review.phase}`
+                    : ""}
+                {d.review.merge_risk ? ` · risk ${d.review.merge_risk}` : ""}
+              </span>
+              <IconExternal size={11} />
+            </span>
+          </a>
+        </Prop>
+      )}
+      <ChangesProp d={d} />
+      {foldLinks ? (
+        <details className="props-link-fold">
+          <summary className="props-link-summary">Link…</summary>
+          <div className="props-link-body">
+            {buildProp}
+            {linearProp}
+            {callsProp}
+          </div>
+        </details>
+      ) : (
+        <>
+          {buildProp}
+          {linearProp}
+          {callsProp}
+        </>
+      )}
+      {!d.agent && !building && canStartAgent(d) && (
+        <Prop label="Agent">
+          <button
+            className="prop-btn muted"
+            onClick={() => hub.setDialog({ kind: "agent", id: d.id })}
+            title={`Start Claude Code, Codex, Antigravity or Pi on this docket, in a new ${spawnRuntime(hub.state)} pane`}
+          >
+            <IconAgents size={14} /> Start an agent…
+          </button>
+        </Prop>
+      )}
+      {agentsOn(d).length > 1 && d.protocol !== "review" && !building && (
+        <AgentsProp d={d} />
+      )}
+      {d.agent &&
+        agentsOn(d).length <= 1 &&
+        d.protocol !== "review" &&
+        !building && (
+          <>
+            <Prop label="Agent">
+              <span className="prop-val">
+                <AppAvatar app={d.agent.app} size={16} />
+                {appName(d.agent.app)}
+              </span>
+            </Prop>
+            <Prop label="Now">
+              {!d.live && canStartAgent(d) ? (
+                <button
+                  className="prop-btn muted"
+                  onClick={() => hub.setDialog({ kind: "agent", id: d.id })}
+                  title={`${d.released ? `Ended: ${d.released}. ` : ""}Start an agent on this docket again, in a new ${spawnRuntime(hub.state)} pane`}
+                >
+                  <LiveIcon state="idle" />
+                  <span className="prop-text">Not running · Start one…</span>
                 </button>
               ) : (
-                <button className="prop-btn muted" onClick={() => hub.setDialog({ kind: "hold", id: d.id })} title="Hold it: Build and Review take no steps on it until you resume">
-                  <IconPause size={14} /> Hold…
+                <span className={`prop-val live-${d.live?.state || "gone"}`}>
+                  <LiveIcon state={d.live?.state ?? "idle"} />
+                  {d.live
+                    ? `${liveWord(d.live.state)}${d.live.since ? ` · ${ago(d.live.since)}` : ""}`
+                    : d.released
+                      ? `Ended · ${d.released}`
+                      : "Not running"}
+                </span>
+              )}
+            </Prop>
+            <Prop label={paneRuntime(d)}>
+              {d.live ? (
+                <button
+                  className="prop-btn"
+                  disabled={!!d.live.stale}
+                  onClick={() => !d.live?.stale && pane.act(d.id)}
+                  title={
+                    staleReason(hub.state, d.live) ??
+                    (onThisMac()
+                      ? `Open ${d.agent.rex_session} / ${d.agent.pane} in ${paneRuntime(d)} (O)`
+                      : "View the pane (O)")
+                  }
+                >
+                  <SessionIcon name={d.agent.rex_session} size={14} />
+                  <span className="prop-text">
+                    {d.live?.rex_session || d.agent.rex_session}{" "}
+                    <span className="muted">
+                      / {d.live?.pane || d.agent.pane || "pane"}
+                      {d.live.stale ? " · lost" : ""}
+                    </span>
+                  </span>
                 </button>
-              )}
-            </Prop>
-          )}
-          {d.review && (
-            <Prop label="Review">
-              <a className="prop-btn" href={d.review.url || "#"} target="_blank" rel="noreferrer" title={d.review.title ?? ""}>
-                <span className="prop-text">
-                  {d.review.key}
-                  <span className="muted">
-                    {d.review.round ? ` · round ${d.review.round}` : ""}
-                    {d.review.verdict ? ` · ${d.review.verdict.replace("_", " ").toLowerCase()}` : d.review.phase ? ` · ${d.review.phase}` : ""}
-                    {d.review.merge_risk ? ` · risk ${d.review.merge_risk}` : ""}
-                  </span>
-                  <IconExternal size={11} />
-                </span>
-              </a>
-            </Prop>
-          )}
-          <ChangesProp d={d} />
-          {foldLinks ? (
-            <details className="props-link-fold">
-              <summary className="props-link-summary">Link…</summary>
-              <div className="props-link-body">
-                {buildProp}
-                {linearProp}
-                {callsProp}
-              </div>
-            </details>
-          ) : (
-            <>
-              {buildProp}
-              {linearProp}
-              {callsProp}
-            </>
-          )}
-          {!d.agent && !building && canStartAgent(d) && (
-            <Prop label="Agent">
-              <button className="prop-btn muted" onClick={() => hub.setDialog({ kind: "agent", id: d.id })} title={`Start Claude Code, Codex, Antigravity or Pi on this docket, in a new ${spawnRuntime(hub.state)} pane`}>
-                <IconAgents size={14} /> Start an agent…
-              </button>
-            </Prop>
-          )}
-          {agentsOn(d).length > 1 && d.protocol !== "review" && !building && <AgentsProp d={d} />}
-          {d.agent && agentsOn(d).length <= 1 && d.protocol !== "review" && !building && (
-            <>
-              <Prop label="Agent">
+              ) : (
                 <span className="prop-val">
-                  <AppAvatar app={d.agent.app} size={16} />
-                  {appName(d.agent.app)}
-                </span>
-              </Prop>
-              <Prop label="Now">
-                {!d.live && canStartAgent(d) ? (
-                  <button className="prop-btn muted" onClick={() => hub.setDialog({ kind: "agent", id: d.id })} title={`${d.released ? `Ended: ${d.released}. ` : ""}Start an agent on this docket again, in a new ${spawnRuntime(hub.state)} pane`}>
-                    <LiveIcon state="idle" />
-                    <span className="prop-text">Not running · Start one…</span>
-                  </button>
-                ) : (
-                  <span className={`prop-val live-${d.live?.state || "gone"}`}>
-                    <LiveIcon state={d.live?.state ?? "idle"} />
-                    {d.live ? `${liveWord(d.live.state)}${d.live.since ? ` · ${ago(d.live.since)}` : ""}` : d.released ? `Ended · ${d.released}` : "Not running"}
+                  <SessionIcon name={d.agent.rex_session} size={14} />
+                  <span className="prop-text muted">
+                    {d.agent.rex_session} / {d.agent.pane || "pane"}
                   </span>
-                )}
-              </Prop>
-              <Prop label={paneRuntime(d)}>
-                {d.live ? (
-                  <button className="prop-btn" disabled={!!d.live.stale} onClick={() => !d.live?.stale && pane.act(d.id)} title={staleReason(hub.state, d.live) ?? (onThisMac() ? `Open ${d.agent.rex_session} / ${d.agent.pane} in ${paneRuntime(d)} (O)` : "View the pane (O)")}>
-                    <SessionIcon name={d.agent.rex_session} size={14} />
-                    <span className="prop-text">
-                      {d.live?.rex_session || d.agent.rex_session}{" "}
-                      <span className="muted">
-                        / {d.live?.pane || d.agent.pane || "pane"}
-                        {d.live.stale ? " · lost" : ""}
-                      </span>
-                    </span>
-                  </button>
-                ) : (
-                  <span className="prop-val">
-                    <SessionIcon name={d.agent.rex_session} size={14} />
-                    <span className="prop-text muted">
-                      {d.agent.rex_session} / {d.agent.pane || "pane"}
-                    </span>
-                  </span>
-                )}
-              </Prop>
-              {d.agent.cwd && (
-                <Prop label="Folder">
-                  <button className="prop-btn" title={`${d.agent.cwd}\nClick to copy`} onClick={() => navigator.clipboard?.writeText(d.agent!.cwd!)}>
-                    <span className="prop-text">{shortPath(d.agent.cwd)}</span>
-                  </button>
-                </Prop>
-              )}
-              {d.session && (
-                <Prop label="Session">
-                  <button className="prop-btn mono-s" title="Copy the agent's session id" onClick={() => navigator.clipboard?.writeText(d.session!)}>
-                    {d.session.slice(0, 8)}
-                  </button>
-                </Prop>
-              )}
-              {d.live && canStartAgent(d) && (
-                <Prop label="">
-                  <button className="prop-btn muted" onClick={() => hub.setDialog({ kind: "agent", id: d.id })} title={`Start another agent on this docket, beside this one, in a new ${spawnRuntime(hub.state)} pane`}>
-                    <IconAgents size={14} /> Add an agent…
-                  </button>
-                </Prop>
-              )}
-            </>
-          )}
-          <Prop label="Protocol">
-            <span className="prop-val">{building ? "Build" : d.protocol === "agent" ? "Agent" : d.protocol === "review" ? "Review" : d.protocol === "call" ? "Call" : "By hand"}</span>
-          </Prop>
-          {d.protocol !== "review" && d.protocol !== "call" && !building && <Prop label="Work">
-            <span className="prop-val">
-              {d.prompts} prompt{d.prompts === 1 ? "" : "s"} · {d.turns} turn{d.turns === 1 ? "" : "s"}
-            </span>
-          </Prop>}
-          <Prop label="Created">
-            <span className="prop-val" title={d.created_at}>
-              {stamp(d.created_at)}
-            </span>
-          </Prop>
-          <Prop label="Updated">
-            <span className="prop-val" title={d.updated_at}>
-              {agoLong(d.updated_at)}
-            </span>
-          </Prop>
-          <SharedProps d={d} />
-          <MemoryGiven docket={d.id} />
-
-          <div className="props-section">Record</div>
-          {ev && ev.configured.length > 0 && ev.checks.length === 0 && !ev.running && open && (
-            <Prop label="Checks">
-              <button className="prop-btn" onClick={() => void hub.runChecks(d.id).catch(() => {})} title={`Run ${ev.repo}'s checks now: Wheelhouse runs them itself and writes down what it saw`}>
-                <IconPlay size={14} />
-                <span className="prop-text">
-                  Run {ev.configured.map((c) => c.name).join(", ")}
                 </span>
-              </button>
+              )}
             </Prop>
-          )}
-          <Prop label="Check">
-            <button className={`prop-btn ${verify.ok ? "ok" : "bad"}`} onClick={() => setRecord(true)} title="Open the record: every signed entry, and what the check means">
-              <IconShield size={14} />
-              <span className="prop-text">{verify.ok ? `Intact · ${verify.entries} signed` : verify.problems[0]}</span>
+            {d.agent.cwd && (
+              <Prop label="Folder">
+                <button
+                  className="prop-btn"
+                  title={`${d.agent.cwd}\nClick to copy`}
+                  onClick={() => navigator.clipboard?.writeText(d.agent!.cwd!)}
+                >
+                  <span className="prop-text">{shortPath(d.agent.cwd)}</span>
+                </button>
+              </Prop>
+            )}
+            {d.session && (
+              <Prop label="Session">
+                <button
+                  className="prop-btn mono-s"
+                  title="Copy the agent's session id"
+                  onClick={() => navigator.clipboard?.writeText(d.session!)}
+                >
+                  {d.session.slice(0, 8)}
+                </button>
+              </Prop>
+            )}
+            {d.live && canStartAgent(d) && (
+              <Prop label="">
+                <button
+                  className="prop-btn muted"
+                  onClick={() => hub.setDialog({ kind: "agent", id: d.id })}
+                  title={`Start another agent on this docket, beside this one, in a new ${spawnRuntime(hub.state)} pane`}
+                >
+                  <IconAgents size={14} /> Add an agent…
+                </button>
+              </Prop>
+            )}
+          </>
+        )}
+      <Prop label="Protocol">
+        <span className="prop-val">
+          {building
+            ? "Build"
+            : d.protocol === "agent"
+              ? "Agent"
+              : d.protocol === "review"
+                ? "Review"
+                : d.protocol === "call"
+                  ? "Call"
+                  : "By hand"}
+        </span>
+      </Prop>
+      {d.protocol !== "review" && d.protocol !== "call" && !building && (
+        <Prop label="Work">
+          <span className="prop-val">
+            {d.prompts} prompt{d.prompts === 1 ? "" : "s"} · {d.turns} turn
+            {d.turns === 1 ? "" : "s"}
+          </span>
+        </Prop>
+      )}
+      <Prop label="Created">
+        <span className="prop-val" title={d.created_at}>
+          {stamp(d.created_at)}
+        </span>
+      </Prop>
+      <Prop label="Updated">
+        <span className="prop-val" title={d.updated_at}>
+          {agoLong(d.updated_at)}
+        </span>
+      </Prop>
+      <SharedProps d={d} />
+      <MemoryGiven docket={d.id} />
+
+      <div className="props-section">Record</div>
+      {ev &&
+        ev.configured.length > 0 &&
+        ev.checks.length === 0 &&
+        !ev.running &&
+        open && (
+          <Prop label="Checks">
+            <button
+              className="prop-btn"
+              onClick={() => void hub.runChecks(d.id).catch(() => {})}
+              title={`Run ${ev.repo}'s checks now: Wheelhouse runs them itself and writes down what it saw`}
+            >
+              <IconPlay size={14} />
+              <span className="prop-text">
+                Run {ev.configured.map((c) => c.name).join(", ")}
+              </span>
             </button>
           </Prop>
-          <Prop label="Head">
-            <button className="prop-btn mono-s" title={`Copy: Docket: ${d.id} @ ${d.short_head}`} onClick={() => navigator.clipboard?.writeText(`Docket: ${d.id} @ ${d.short_head}`)}>
-              {d.short_head}
-            </button>
-          </Prop>
-          <Prop label="Record">
-            <span className="prop-pair">
-              <button className="prop-btn" onClick={() => setRecord(true)} title="Read the record here">
-                Open
-              </button>
-              <a className="prop-btn" href={`/api/dockets/${d.id}/export`} download={`${d.id}.jsonl`} title="Download it: it checks without the hub (wh verify --file)">
-                <IconDownload size={14} /> {d.id}.jsonl
-              </a>
-            </span>
-          </Prop>
-        </aside>
+        )}
+      <Prop label="Check">
+        <button
+          className={`prop-btn ${verify.ok ? "ok" : "bad"}`}
+          onClick={() => setRecord(true)}
+          title="Open the record: every signed entry, and what the check means"
+        >
+          <IconShield size={14} />
+          <span className="prop-text">
+            {verify.ok
+              ? `Intact · ${verify.entries} signed`
+              : verify.problems[0]}
+          </span>
+        </button>
+      </Prop>
+      <Prop label="Head">
+        <button
+          className="prop-btn mono-s"
+          title={`Copy: Docket: ${d.id} @ ${d.short_head}`}
+          onClick={() =>
+            navigator.clipboard?.writeText(`Docket: ${d.id} @ ${d.short_head}`)
+          }
+        >
+          {d.short_head}
+        </button>
+      </Prop>
+      <Prop label="Record">
+        <span className="prop-pair">
+          <button
+            className="prop-btn"
+            onClick={() => setRecord(true)}
+            title="Read the record here"
+          >
+            Open
+          </button>
+          <a
+            className="prop-btn"
+            href={`/api/dockets/${d.id}/export`}
+            download={`${d.id}.jsonl`}
+            title="Download it: it checks without the hub (wh verify --file)"
+          >
+            <IconDownload size={14} /> {d.id}.jsonl
+          </a>
+        </span>
+      </Prop>
+    </aside>
   );
 
   return (
     <div className={`view docket${embedded ? " embedded" : ""}`}>
       {!embedded && phone && (
         <header className="view-head m-nav">
-          <button className="m-back" onClick={() => nav.back()} aria-label={`Back to ${lastList.title}`}>
+          <button
+            className="m-back"
+            onClick={() => nav.back()}
+            aria-label={`Back to ${lastList.title}`}
+          >
             <IconBack size={20} />
             <span>{lastList.title}</span>
           </button>
           {seg || <span className="m-nav-title">{d.id}</span>}
           <span className="m-nav-end">
             {d.live && (
-              <button className="icon-btn m-icon" disabled={!!d.live.stale} title={staleReason(hub.state, d.live) ?? "Terminal"} onClick={() => !d.live?.stale && pane.view(d.id)} aria-label="Terminal">
+              <button
+                className="icon-btn m-icon"
+                disabled={!!d.live.stale}
+                title={staleReason(hub.state, d.live) ?? "Terminal"}
+                onClick={() => !d.live?.stale && pane.view(d.id)}
+                aria-label="Terminal"
+              >
                 <IconTerminal size={20} />
               </button>
             )}
-            <button className="icon-btn m-icon" onClick={() => setDetails(true)} aria-label="Details">
+            <button
+              className="icon-btn m-icon"
+              onClick={() => setDetails(true)}
+              aria-label="Details"
+            >
               <IconInfo size={20} />
             </button>
           </span>
@@ -554,10 +864,20 @@ export function DocketScreen({ id, embedded }: { id: string; embedded?: boolean 
           <span className="crumb-here">{d.id}</span>
           {pos >= 0 && (
             <span className="pager">
-              <button className="icon-btn" title="Previous (K)" disabled={pos <= 0} onClick={() => step(-1)}>
+              <button
+                className="icon-btn"
+                title="Previous (K)"
+                disabled={pos <= 0}
+                onClick={() => step(-1)}
+              >
                 <IconUp size={14} />
               </button>
-              <button className="icon-btn" title="Next (J)" disabled={pos >= ids.length - 1} onClick={() => step(1)}>
+              <button
+                className="icon-btn"
+                title="Next (J)"
+                disabled={pos >= ids.length - 1}
+                onClick={() => step(1)}
+              >
                 <IconDown size={14} />
               </button>
               <span className="muted small">
@@ -589,332 +909,574 @@ export function DocketScreen({ id, embedded }: { id: string; embedded?: boolean 
       )}
 
       {chatting ? (
-        <ChatView ref={chatRef} d={d} entries={entries} queued={data.queued ?? []} reload={reload} onArtifact={setViewing} />
+        <ChatView
+          ref={chatRef}
+          d={d}
+          entries={entries}
+          queued={data.queued ?? []}
+          reload={reload}
+          onArtifact={setViewing}
+        />
       ) : (
-      <div className="docket-body">
-        <div className="docket-main">
-          <div className="docket-col">
-          <Title ref={titleRef} d={d} onSave={(t) => hub.rename(d.id, t).then(reload)} />
-          {!phone && (
-            <div className="docket-status-bar">
-              <button className="docket-status-pill" onClick={openStatus} title="Change status (S)">
-                <StatusIcon status={d.status} size={12} />
-                {STATUSES.find((s) => s.key === d.status)?.label}
-              </button>
-              {d.live && (
-                <span className={`docket-status-pill live-${d.live.state}`}>
-                  <LiveIcon state={d.live.state} size={12} />
-                  {liveWord(d.live.state)}
-                  {d.live.since ? ` · ${ago(d.live.since)}` : ""}
-                </span>
-              )}
-              {d.hold && (
-                <button className="docket-status-pill held" onClick={() => setSectionTab("verify")}>
-                  <IconPause size={12} /> On hold
-                </button>
-              )}
-              {building && (
-                <span className="docket-status-pill">
-                  <IconBuild size={12} /> Building
-                </span>
-              )}
-            </div>
-          )}
-          {phone && (
-            <div className="m-chips">
-              <button className="m-chip" onClick={() => menu.open(new DOMRect(), statusItems(d, (s) => hub.setStatus(d.id, s).then(reload)), "Change status")}>
-                <StatusIcon status={d.status} />
-                {STATUSES.find((s) => s.key === d.status)?.label}
-              </button>
-              {d.live && (
-                <span className={`m-chip live-${d.live.state}`}>
-                  <LiveIcon state={d.live.state} />
-                  {liveWord(d.live.state)}
-                </span>
-              )}
-              <StaleChip live={d.live} />
-              {d.review && (
-                <a className="m-chip" href={d.review.url || "#"} target="_blank" rel="noreferrer">
-                  <IconPR size={14} />
-                  {d.review.key}
-                  {d.review.verdict ? <span className="muted"> · {d.review.verdict.replace("_", " ").toLowerCase()}</span> : null}
-                </a>
-              )}
-              {[...(d.linear ? [d.linear] : []), ...(d.linear_also ?? [])].map((l) => (
-                <a key={l.key} className="m-chip" href={l.url || "#"} target="_blank" rel="noreferrer">
-                  <IconIssue size={14} />
-                  {l.key}
-                </a>
-              ))}
-              {d.hold && (
-                <button className="m-chip held" onClick={() => document.getElementById("verify")?.scrollIntoView({ block: "start", behavior: "smooth" })}>
-                  <IconPause size={14} />
-                  On hold
-                </button>
-              )}
-              {building && (
-                <span className="m-chip">
-                  <IconBuild size={14} />
-                  Building
-                </span>
-              )}
-            </div>
-          )}
-          {/* Each agent that's asking, or failed: on a docket with several, by name. */}
-          {liveAgents(d)
-            .filter((a) => a.live?.state === "blocked" || a.live?.state === "error")
-            .map((a) => {
-              const l = a.live!;
-              const who = agentsOn(d).length > 1 ? `${appName(a.app)} (${agentLabel(a)})` : appName(a.app);
-              const rt = runtimeTitle(runtimeOf(a.block));
-              const answerWhy = staleAnswerReason(hub.state, l);
-              return l.state === "blocked" ? (
-                <div key={a.block} className="callout callout-blocked">
-                  <LiveIcon state="blocked" />
-                  <div>
-                    <div className="callout-head-row">
-                      <strong>
-                        {who} is waiting on you{l.kind ? ` · ${l.kind}` : ""}
-                      </strong>
-                      {agentsOn(d).length > 1 && <StaleChip live={l} />}
-                    </div>
-                    <QuestionPicker d={d} live={l} fallback={l.msg && <div className="callout-msg">{l.msg}</div>} />
-                    {answerWhy && <div className="callout-stale-note">{answerWhy}</div>}
-                  </div>
-                  <span className="spacer" />
-                  {l.answerable ? (
-                    <span className="callout-actions">
-                      <AnswerButtons d={d} live={l} small />
-                      <PaneButton id={d.id} block={a.block} live={l} small />
+        <div className="docket-body">
+          <div className="docket-main">
+            <div className="docket-col">
+              <Title
+                ref={titleRef}
+                d={d}
+                onSave={(t) => hub.rename(d.id, t).then(reload)}
+              />
+              {!phone && (
+                <div className="docket-status-bar">
+                  <button
+                    className="docket-status-pill"
+                    onClick={openStatus}
+                    title="Change status (S)"
+                  >
+                    <StatusIcon status={d.status} size={12} />
+                    {STATUSES.find((s) => s.key === d.status)?.label}
+                  </button>
+                  {d.live && (
+                    <span className={`docket-status-pill live-${d.live.state}`}>
+                      <LiveIcon state={d.live.state} size={12} />
+                      {liveWord(d.live.state)}
+                      {d.live.since ? ` · ${ago(d.live.since)}` : ""}
                     </span>
-                  ) : (
-                    <PaneButton id={d.id} block={a.block} live={l} small label={onThisMac() ? `Answer in ${rt}` : "View pane"} />
+                  )}
+                  {d.hold && (
+                    <button
+                      className="docket-status-pill held"
+                      onClick={() => setSectionTab("verify")}
+                    >
+                      <IconPause size={12} /> On hold
+                    </button>
+                  )}
+                  {building && (
+                    <span className="docket-status-pill">
+                      <IconBuild size={12} /> Building
+                    </span>
                   )}
                 </div>
-              ) : (
-                <div key={a.block} className="callout callout-error">
-                  <LiveIcon state="error" />
-                  <div>
-                    <div className="callout-head-row">
-                      <strong>{who} failed</strong>
-                      {agentsOn(d).length > 1 && <StaleChip live={l} />}
-                    </div>
-                    {l.msg && <div className="callout-msg">{l.msg}</div>}
-                  </div>
-                </div>
-              );
-            })}
-
-          {(hub.state?.messages ?? [])
-            .filter((m) => m.docket === d.id)
-            .map((m) => (
-              <MessageCard key={m.id} m={m} />
-            ))}
-          <ReviewPanel d={d} />
-          <BuildPanel d={d} />
-          <SubagentsSection d={d} />
-
-          {(() => {
-            const knownIds = ALL_DOCKET_TABS.map((t) => t.id);
-            const orderedIds: DocketTabId[] = [
-              ...prefs.desktop.docket_tabs.filter((t): t is DocketTabId => knownIds.includes(t)),
-              ...knownIds.filter((t) => !prefs.desktop.docket_tabs.includes(t)),
-            ];
-            const hiddenSet = new Set(prefs.desktop.docket_hidden_tabs);
-            const eligible = orderedIds.filter((t) => (d.protocol === "call" ? t !== "intent" : true));
-            const visibleIds = eligible.filter((t) => !hiddenSet.has(t));
-            const shownIds: DocketTabId[] = visibleIds.length > 0 ? visibleIds : ["activity"];
-            const activeTab: DocketTabKey = shownIds.includes(sectionTab) ? sectionTab : shownIds[0];
-
-            const moveTab = (tabId: DocketTabId, delta: -1 | 1) => {
-              const idx = orderedIds.indexOf(tabId);
-              const nextIdx = idx + delta;
-              if (idx < 0 || nextIdx < 0 || nextIdx >= orderedIds.length) return;
-              const next = [...orderedIds];
-              [next[idx], next[nextIdx]] = [next[nextIdx], next[idx]];
-              saveUi({ docket_tabs: next });
-            };
-
-            const toggleHidden = (tabId: DocketTabId) => {
-              const nextHidden = new Set(hiddenSet);
-              if (nextHidden.has(tabId)) {
-                nextHidden.delete(tabId);
-              } else {
-                const remaining = orderedIds.filter((t) => !nextHidden.has(t) && t !== tabId);
-                if (remaining.length === 0) return;
-                nextHidden.add(tabId);
-              }
-              saveUi({ docket_hidden_tabs: [...nextHidden] });
-            };
-
-            const renderTabButton = (tabId: DocketTabId) => {
-              const label = ALL_DOCKET_TABS.find((t) => t.id === tabId)?.label ?? tabId;
-              return (
-                <button
-                  key={tabId}
-                  role="tab"
-                  aria-selected={activeTab === tabId}
-                  className={`docket-tab${activeTab === tabId ? " on" : ""}`}
-                  onClick={() => setSectionTab(tabId)}
-                >
-                  <span>{label}</span>
-                  {tabId === "activity" && counts.activity > 0 && <span className="docket-tab-badge">{counts.activity}</span>}
-                  {tabId === "intent" && counts.intent && <span className="docket-tab-dot" aria-label="Has intent" />}
-                  {tabId === "calls" && counts.calls > 0 && <span className="docket-tab-badge">{counts.calls}</span>}
-                  {tabId === "decisions" && counts.decisions > 0 && <span className="docket-tab-badge">{counts.decisions}</span>}
-                  {tabId === "verify" && counts.verifyStatus !== "none" && <span className={`docket-tab-dot st-${counts.verifyStatus}`} aria-label={counts.verifyStatus} />}
-                  {tabId === "verify" && counts.verify > 0 && <span className="docket-tab-badge">{counts.verify}</span>}
-                  {tabId === "artifacts" && counts.artifacts > 0 && <span className="docket-tab-badge">{counts.artifacts}</span>}
-                </button>
-              );
-            };
-
-            return (
-              <div className="docket-tabs-bar" ref={tabsMenuRef}>
-                <div className="docket-tabs" role="tablist" aria-label="Docket sections">
-                  {shownIds.map(renderTabButton)}
-                </div>
-                {!phone && (
-                  <div className="docket-tabs-custom">
-                    <button
-                      type="button"
-                      className={`btn btn-small btn-ghost docket-tabs-custom-btn${tabsMenuOpen ? " on" : ""}`}
-                      aria-haspopup="dialog"
-                      aria-expanded={tabsMenuOpen}
-                      title="Customize docket tabs"
-                      onClick={() => setTabsMenuOpen((o) => !o)}
+              )}
+              {phone && (
+                <div className="m-chips">
+                  <button
+                    className="m-chip"
+                    onClick={() =>
+                      menu.open(
+                        new DOMRect(),
+                        statusItems(d, (s) =>
+                          hub.setStatus(d.id, s).then(reload),
+                        ),
+                        "Change status",
+                      )
+                    }
+                  >
+                    <StatusIcon status={d.status} />
+                    {STATUSES.find((s) => s.key === d.status)?.label}
+                  </button>
+                  {d.live && (
+                    <span className={`m-chip live-${d.live.state}`}>
+                      <LiveIcon state={d.live.state} />
+                      {liveWord(d.live.state)}
+                    </span>
+                  )}
+                  <StaleChip live={d.live} />
+                  {d.review && (
+                    <a
+                      className="m-chip"
+                      href={d.review.url || "#"}
+                      target="_blank"
+                      rel="noreferrer"
                     >
-                      <IconDisplay size={13} />
+                      <IconPR size={14} />
+                      {d.review.key}
+                      {d.review.verdict ? (
+                        <span className="muted">
+                          {" "}
+                          · {d.review.verdict.replace("_", " ").toLowerCase()}
+                        </span>
+                      ) : null}
+                    </a>
+                  )}
+                  {[
+                    ...(d.linear ? [d.linear] : []),
+                    ...(d.linear_also ?? []),
+                  ].map((l) => (
+                    <a
+                      key={l.key}
+                      className="m-chip"
+                      href={l.url || "#"}
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      <IconIssue size={14} />
+                      {l.key}
+                    </a>
+                  ))}
+                  {d.hold && (
+                    <button
+                      className="m-chip held"
+                      onClick={() =>
+                        document
+                          .getElementById("verify")
+                          ?.scrollIntoView({
+                            block: "start",
+                            behavior: "smooth",
+                          })
+                      }
+                    >
+                      <IconPause size={14} />
+                      On hold
                     </button>
-                    {tabsMenuOpen && (
-                      <div className="docket-tabs-pop" role="dialog" aria-label="Customize docket tabs">
-                        <div className="docket-tabs-pop-head">
-                          <span>Docket tabs</span>
-                          <button
-                            type="button"
-                            className="link-btn"
-                            onClick={() =>
-                              saveUi({
-                                docket_tabs: [...DEFAULT_DESKTOP_PREFS.docket_tabs],
-                                docket_hidden_tabs: [],
-                              })
-                            }
+                  )}
+                  {building && (
+                    <span className="m-chip">
+                      <IconBuild size={14} />
+                      Building
+                    </span>
+                  )}
+                </div>
+              )}
+              {/* Each agent that's asking, or failed: on a docket with several, by name. */}
+              {liveAgents(d)
+                .filter(
+                  (a) =>
+                    a.live?.state === "blocked" || a.live?.state === "error",
+                )
+                .map((a) => {
+                  const l = a.live!;
+                  const who =
+                    agentsOn(d).length > 1
+                      ? `${appName(a.app)} (${agentLabel(a)})`
+                      : appName(a.app);
+                  const rt = runtimeTitle(runtimeOf(a.block));
+                  const answerWhy = staleAnswerReason(hub.state, l);
+                  return l.state === "blocked" ? (
+                    <div key={a.block} className="callout callout-blocked">
+                      <LiveIcon state="blocked" />
+                      <div>
+                        <div className="callout-head-row">
+                          <strong>
+                            {who} is waiting on you
+                            {l.kind ? ` · ${l.kind}` : ""}
+                          </strong>
+                          {agentsOn(d).length > 1 && <StaleChip live={l} />}
+                        </div>
+                        <QuestionPicker
+                          d={d}
+                          live={l}
+                          fallback={
+                            l.msg?.trim() ? (
+                              <div className="callout-msg">{l.msg}</div>
+                            ) : (
+                              wordlessAsk(l, a.app) && (
+                                <div className="callout-msg callout-wordless">
+                                  {wordlessAsk(l, a.app)}
+                                </div>
+                              )
+                            )
+                          }
+                        />
+                        {answerWhy && (
+                          <div className="callout-stale-note">{answerWhy}</div>
+                        )}
+                      </div>
+                      <span className="spacer" />
+                      {l.answerable ? (
+                        <span className="callout-actions">
+                          <AnswerButtons d={d} live={l} small />
+                          <PaneButton
+                            id={d.id}
+                            block={a.block}
+                            live={l}
+                            small
+                          />
+                        </span>
+                      ) : l.answer_on && !l.away ? (
+                        <span className="callout-stale-note">
+                          Answer it on {l.answer_on}
+                        </span>
+                      ) : (
+                        <PaneButton
+                          id={d.id}
+                          block={a.block}
+                          live={l}
+                          small
+                          label={onThisMac() ? `Answer in ${rt}` : "View pane"}
+                        />
+                      )}
+                    </div>
+                  ) : (
+                    <div key={a.block} className="callout callout-error">
+                      <LiveIcon state="error" />
+                      <div>
+                        <div className="callout-head-row">
+                          <strong>{who} failed</strong>
+                          {agentsOn(d).length > 1 && <StaleChip live={l} />}
+                        </div>
+                        {l.msg && <div className="callout-msg">{l.msg}</div>}
+                      </div>
+                    </div>
+                  );
+                })}
+
+              {(hub.state?.messages ?? [])
+                .filter((m) => m.docket === d.id)
+                .map((m) => (
+                  <MessageCard key={m.id} m={m} />
+                ))}
+              <ReviewPanel d={d} />
+              <BuildPanel d={d} />
+              <SubagentsSection d={d} />
+
+              {(() => {
+                const knownIds = ALL_DOCKET_TABS.map((t) => t.id);
+                const orderedIds: DocketTabId[] = [
+                  ...prefs.desktop.docket_tabs.filter((t): t is DocketTabId =>
+                    knownIds.includes(t),
+                  ),
+                  ...knownIds.filter(
+                    (t) => !prefs.desktop.docket_tabs.includes(t),
+                  ),
+                ];
+                const hiddenSet = new Set(prefs.desktop.docket_hidden_tabs);
+                const eligible = orderedIds.filter((t) =>
+                  d.protocol === "call" ? t !== "intent" : true,
+                );
+                const visibleIds = eligible.filter((t) => !hiddenSet.has(t));
+                const shownIds: DocketTabId[] =
+                  visibleIds.length > 0 ? visibleIds : ["activity"];
+                const activeTab: DocketTabKey = shownIds.includes(sectionTab)
+                  ? sectionTab
+                  : shownIds[0];
+
+                const moveTab = (tabId: DocketTabId, delta: -1 | 1) => {
+                  const idx = orderedIds.indexOf(tabId);
+                  const nextIdx = idx + delta;
+                  if (idx < 0 || nextIdx < 0 || nextIdx >= orderedIds.length)
+                    return;
+                  const next = [...orderedIds];
+                  [next[idx], next[nextIdx]] = [next[nextIdx], next[idx]];
+                  saveUi({ docket_tabs: next });
+                };
+
+                const toggleHidden = (tabId: DocketTabId) => {
+                  const nextHidden = new Set(hiddenSet);
+                  if (nextHidden.has(tabId)) {
+                    nextHidden.delete(tabId);
+                  } else {
+                    const remaining = orderedIds.filter(
+                      (t) => !nextHidden.has(t) && t !== tabId,
+                    );
+                    if (remaining.length === 0) return;
+                    nextHidden.add(tabId);
+                  }
+                  saveUi({ docket_hidden_tabs: [...nextHidden] });
+                };
+
+                const renderTabButton = (tabId: DocketTabId) => {
+                  const label =
+                    ALL_DOCKET_TABS.find((t) => t.id === tabId)?.label ?? tabId;
+                  return (
+                    <button
+                      key={tabId}
+                      role="tab"
+                      aria-selected={activeTab === tabId}
+                      className={`docket-tab${activeTab === tabId ? " on" : ""}`}
+                      onClick={() => setSectionTab(tabId)}
+                    >
+                      <span>{label}</span>
+                      {tabId === "activity" && counts.activity > 0 && (
+                        <span className="docket-tab-badge">
+                          {counts.activity}
+                        </span>
+                      )}
+                      {tabId === "intent" && counts.intent && (
+                        <span
+                          className="docket-tab-dot"
+                          aria-label="Has intent"
+                        />
+                      )}
+                      {tabId === "calls" && counts.calls > 0 && (
+                        <span className="docket-tab-badge">{counts.calls}</span>
+                      )}
+                      {tabId === "decisions" && counts.decisions > 0 && (
+                        <span className="docket-tab-badge">
+                          {counts.decisions}
+                        </span>
+                      )}
+                      {tabId === "verify" && counts.verifyStatus !== "none" && (
+                        <span
+                          className={`docket-tab-dot st-${counts.verifyStatus}`}
+                          aria-label={counts.verifyStatus}
+                        />
+                      )}
+                      {tabId === "verify" && counts.verify > 0 && (
+                        <span className="docket-tab-badge">
+                          {counts.verify}
+                        </span>
+                      )}
+                      {tabId === "artifacts" && counts.artifacts > 0 && (
+                        <span className="docket-tab-badge">
+                          {counts.artifacts}
+                        </span>
+                      )}
+                    </button>
+                  );
+                };
+
+                return (
+                  <div className="docket-tabs-bar" ref={tabsMenuRef}>
+                    <div
+                      className="docket-tabs"
+                      role="tablist"
+                      aria-label="Docket sections"
+                    >
+                      {shownIds.map(renderTabButton)}
+                    </div>
+                    {!phone && (
+                      <div className="docket-tabs-custom">
+                        <button
+                          type="button"
+                          className={`btn btn-small btn-ghost docket-tabs-custom-btn${tabsMenuOpen ? " on" : ""}`}
+                          aria-haspopup="dialog"
+                          aria-expanded={tabsMenuOpen}
+                          title="Customize docket tabs"
+                          onClick={() => setTabsMenuOpen((o) => !o)}
+                        >
+                          <IconDisplay size={13} />
+                        </button>
+                        {tabsMenuOpen && (
+                          <div
+                            className="docket-tabs-pop"
+                            role="dialog"
+                            aria-label="Customize docket tabs"
                           >
-                            Reset
-                          </button>
-                        </div>
-                        <div className="docket-tabs-pop-list">
-                          {orderedIds.map((tabId, idx) => {
-                            const label = ALL_DOCKET_TABS.find((t) => t.id === tabId)?.label ?? tabId;
-                            const isVisible = !hiddenSet.has(tabId);
-                            const isLastVisible = isVisible && orderedIds.filter((t) => !hiddenSet.has(t)).length <= 1;
-                            return (
-                              <div key={tabId} className="docket-tabs-pop-row">
-                                <label className="docket-tabs-pop-check">
-                                  <input
-                                    type="checkbox"
-                                    checked={isVisible}
-                                    disabled={isLastVisible}
-                                    onChange={() => toggleHidden(tabId)}
-                                  />
-                                  <span>{label}</span>
-                                </label>
-                                <span className="docket-tabs-pop-move">
-                                  <button type="button" className="icon-btn" aria-label={`Move ${label} up`} disabled={idx === 0} onClick={() => moveTab(tabId, -1)}>
-                                    <IconUp size={12} />
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="icon-btn"
-                                    aria-label={`Move ${label} down`}
-                                    disabled={idx === orderedIds.length - 1}
-                                    onClick={() => moveTab(tabId, 1)}
+                            <div className="docket-tabs-pop-head">
+                              <span>Docket tabs</span>
+                              <button
+                                type="button"
+                                className="link-btn"
+                                onClick={() =>
+                                  saveUi({
+                                    docket_tabs: [
+                                      ...DEFAULT_DESKTOP_PREFS.docket_tabs,
+                                    ],
+                                    docket_hidden_tabs: [],
+                                  })
+                                }
+                              >
+                                Reset
+                              </button>
+                            </div>
+                            <div className="docket-tabs-pop-list">
+                              {orderedIds.map((tabId, idx) => {
+                                const label =
+                                  ALL_DOCKET_TABS.find((t) => t.id === tabId)
+                                    ?.label ?? tabId;
+                                const isVisible = !hiddenSet.has(tabId);
+                                const isLastVisible =
+                                  isVisible &&
+                                  orderedIds.filter((t) => !hiddenSet.has(t))
+                                    .length <= 1;
+                                return (
+                                  <div
+                                    key={tabId}
+                                    className="docket-tabs-pop-row"
                                   >
-                                    <IconDown size={12} />
-                                  </button>
-                                </span>
-                              </div>
-                            );
-                          })}
-                        </div>
+                                    <label className="docket-tabs-pop-check">
+                                      <input
+                                        type="checkbox"
+                                        checked={isVisible}
+                                        disabled={isLastVisible}
+                                        onChange={() => toggleHidden(tabId)}
+                                      />
+                                      <span>{label}</span>
+                                    </label>
+                                    <span className="docket-tabs-pop-move">
+                                      <button
+                                        type="button"
+                                        className="icon-btn"
+                                        aria-label={`Move ${label} up`}
+                                        disabled={idx === 0}
+                                        onClick={() => moveTab(tabId, -1)}
+                                      >
+                                        <IconUp size={12} />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="icon-btn"
+                                        aria-label={`Move ${label} down`}
+                                        disabled={idx === orderedIds.length - 1}
+                                        onClick={() => moveTab(tabId, 1)}
+                                      >
+                                        <IconDown size={12} />
+                                      </button>
+                                    </span>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>
-                )}
-              </div>
-            );
-          })()}
+                );
+              })()}
 
-          <div className="docket-tab-panel" role="tabpanel">
-            {sectionTab === "activity" && (
-              <>
-                <div className="activity-head">
-                  <span>Activity</span>
-                  {(d.agents?.length ?? 0) > 1 && (
-                    <span className="act-agents" role="group" aria-label="Show one agent's activity">
-                      <button className={`act-agent-chip${only ? "" : " on"}`} onClick={() => setOnly(null)}>
-                        All
+              <div className="docket-tab-panel" role="tabpanel">
+                {sectionTab === "activity" && (
+                  <>
+                    <div className="activity-head">
+                      <span>Activity</span>
+                      {(d.agents?.length ?? 0) > 1 && (
+                        <span
+                          className="act-agents"
+                          role="group"
+                          aria-label="Show one agent's activity"
+                        >
+                          <button
+                            className={`act-agent-chip${only ? "" : " on"}`}
+                            onClick={() => setOnly(null)}
+                          >
+                            All
+                          </button>
+                          {d.agents!.map((a) => (
+                            <button
+                              key={a.block}
+                              className={`act-agent-chip${only === a.block ? " on" : ""}`}
+                              onClick={() =>
+                                setOnly(only === a.block ? null : a.block)
+                              }
+                              title={`${appName(a.app)} in ${runtimeTitle(runtimeOf(a.block))}${a.on ? "" : `, left${a.left ? `: ${a.left}` : ""}`}`}
+                            >
+                              <AppAvatar app={a.app} size={13} />{" "}
+                              {agentLabel(a)}
+                            </button>
+                          ))}
+                        </span>
+                      )}
+                      <span className="spacer" />
+                      <button
+                        className={`verify-chip ${verify.ok ? "ok" : "bad"}`}
+                        onClick={() => setRecord(true)}
+                        title={
+                          verify.ok
+                            ? `Every entry's id, chain link and signature checks. Head ${verify.head}. Open the record.`
+                            : verify.problems.join("\n")
+                        }
+                      >
+                        <IconShield size={13} />{" "}
+                        {verify.ok
+                          ? `Verified · ${verify.entries} signed`
+                          : "Record doesn't check"}
                       </button>
-                      {d.agents!.map((a) => (
-                        <button key={a.block} className={`act-agent-chip${only === a.block ? " on" : ""}`} onClick={() => setOnly(only === a.block ? null : a.block)} title={`${appName(a.app)} in ${runtimeTitle(runtimeOf(a.block))}${a.on ? "" : `, left${a.left ? `: ${a.left}` : ""}`}`}>
-                          <AppAvatar app={a.app} size={13} /> {agentLabel(a)}
+                    </div>
+                    <div className="activity">
+                      {!earlier && entries.length > 200 && (
+                        <button
+                          className="btn btn-small btn-ghost act-earlier"
+                          onClick={() => setEarlier(true)}
+                        >
+                          Show {entries.length - 150} earlier entries
                         </button>
-                      ))}
-                    </span>
-                  )}
-                  <span className="spacer" />
-                  <button className={`verify-chip ${verify.ok ? "ok" : "bad"}`} onClick={() => setRecord(true)} title={verify.ok ? `Every entry's id, chain link and signature checks. Head ${verify.head}. Open the record.` : verify.problems.join("\n")}>
-                    <IconShield size={13} /> {verify.ok ? `Verified · ${verify.entries} signed` : "Record doesn't check"}
-                  </button>
-                </div>
-                <div className="activity">
-                  {!earlier && entries.length > 200 && (
-                    <button className="btn btn-small btn-ghost act-earlier" onClick={() => setEarlier(true)}>
-                      Show {entries.length - 150} earlier entries
-                    </button>
-                  )}
-                  {(earlier || entries.length <= 200 ? entries : entries.slice(-150))
-                    .filter((e) => !only || entryBlock(e) === only)
-                    .map((e) => (
-                      <Activity key={e.seq} e={e} d={d} entries={entries} owner={hub.state?.owner || "you"} me={hub.state?.team?.workspace?.you} onOpen={setViewing} onCheck={setCheckOut} />
-                    ))}
-                </div>
-                <Composer ref={composerRef} d={d} onDone={reload} />
-              </>
-            )}
-            {sectionTab === "intent" && d.protocol !== "call" && <IntentSection d={d} entries={entries} onSaved={reload} />}
-            {sectionTab === "calls" && <CallsSection d={d} calls={data.calls ?? []} entries={entries} reload={reload} onAdd={callable(d) ? () => setAddingCall(true) : undefined} />}
-            {sectionTab === "decisions" && <DecisionsSection decisions={data.decisions ?? []} docket={d.id} repo={ev?.repo ?? null} showEmpty />}
-            {sectionTab === "verify" && <VerifySection d={d} ev={ev} onCheck={setCheckOut} />}
-            {sectionTab === "artifacts" &&
-              (counts.artifacts > 0 ? (
-                <ArtifactsSection entries={entries} onOpen={setViewing} />
-              ) : (
-                <section className="artifacts">
-                  <div className="empty-inline">
-                    <span className="empty-inline-text">No artifacts yet</span>
-                  </div>
-                </section>
-              ))}
+                      )}
+                      {(earlier || entries.length <= 200
+                        ? entries
+                        : entries.slice(-150)
+                      )
+                        .filter((e) => !only || entryBlock(e) === only)
+                        .map((e) => (
+                          <Activity
+                            key={e.seq}
+                            e={e}
+                            d={d}
+                            entries={entries}
+                            owner={hub.state?.owner || "you"}
+                            me={hub.state?.team?.workspace?.you}
+                            onOpen={setViewing}
+                            onCheck={setCheckOut}
+                          />
+                        ))}
+                    </div>
+                    <Composer ref={composerRef} d={d} onDone={reload} />
+                  </>
+                )}
+                {sectionTab === "intent" && d.protocol !== "call" && (
+                  <IntentSection d={d} entries={entries} onSaved={reload} />
+                )}
+                {sectionTab === "calls" && (
+                  <CallsSection
+                    d={d}
+                    calls={data.calls ?? []}
+                    entries={entries}
+                    reload={reload}
+                    onAdd={callable(d) ? () => setAddingCall(true) : undefined}
+                  />
+                )}
+                {sectionTab === "decisions" && (
+                  <DecisionsSection
+                    decisions={data.decisions ?? []}
+                    docket={d.id}
+                    repo={ev?.repo ?? null}
+                    showEmpty
+                  />
+                )}
+                {sectionTab === "verify" && (
+                  <VerifySection d={d} ev={ev} onCheck={setCheckOut} />
+                )}
+                {sectionTab === "artifacts" &&
+                  (counts.artifacts > 0 ? (
+                    <ArtifactsSection entries={entries} onOpen={setViewing} />
+                  ) : (
+                    <section className="artifacts">
+                      <div className="empty-inline">
+                        <span className="empty-inline-text">
+                          No artifacts yet
+                        </span>
+                      </div>
+                    </section>
+                  ))}
+              </div>
+            </div>
           </div>
-          </div>
-        </div>
 
-        {phone ? (
-          details && (
-            <Sheet title={`${d.id} · Details`} onClose={() => setDetails(false)} className="details-sheet">
-              {aside}
-            </Sheet>
-          )
-        ) : (
-          inspector && aside
-        )}
-      </div>
+          {phone
+            ? details && (
+                <Sheet
+                  title={`${d.id} · Details`}
+                  onClose={() => setDetails(false)}
+                  className="details-sheet"
+                >
+                  {aside}
+                </Sheet>
+              )
+            : inspector && aside}
+        </div>
       )}
       {menu.node}
-      {addingCall && d && <NewCallModal docket={d.id} onClose={() => setAddingCall(false)} onAdded={reload} />}
-      {viewing && <ArtifactViewer key={viewing.seq} e={viewing} docket={d.id} entries={data?.entries ?? []} onOpen={setViewing} onClose={() => setViewing(null)} />}
-      {checkOut && <CheckOutput c={checkOut} onClose={() => setCheckOut(null)} />}
+      {addingCall && d && (
+        <NewCallModal
+          docket={d.id}
+          onClose={() => setAddingCall(false)}
+          onAdded={reload}
+        />
+      )}
+      {viewing && (
+        <ArtifactViewer
+          key={viewing.seq}
+          e={viewing}
+          docket={d.id}
+          entries={data?.entries ?? []}
+          onOpen={setViewing}
+          onClose={() => setViewing(null)}
+        />
+      )}
+      {checkOut && (
+        <CheckOutput c={checkOut} onClose={() => setCheckOut(null)} />
+      )}
       {record && <RecordViewer d={d} onClose={() => setRecord(false)} />}
       {linking !== false && (
         <LinearModal
@@ -926,7 +1488,9 @@ export function DocketScreen({ id, embedded }: { id: string; embedded?: boolean 
             post(`/api/dockets/${d.id}/linear`, { key: i.identifier }).then(
               () => {
                 setLinking(false);
-                toast(`${d.id} linked to ${i.identifier}${d.intent ? "" : ": its description is the intent"}`);
+                toast(
+                  `${d.id} linked to ${i.identifier}${d.intent ? "" : ": its description is the intent"}`,
+                );
                 reload();
               },
               (e: Error) => (setLinking(false), toast(e.message, "error")),
@@ -945,7 +1509,9 @@ function AgentsProp({ d }: { d: Docket }) {
   // A shared docket's teammates' agents are on their Macs: the Team section lists them.
   const me = hub.state?.team?.workspace?.you;
   const mine = (a: DocketAgent) => !a.member || a.member === me;
-  const on = liveAgents(d).concat(agentsOn(d).filter((a) => !a.live)).filter(mine);
+  const on = liveAgents(d)
+    .concat(agentsOn(d).filter((a) => !a.live))
+    .filter(mine);
   const left = (d.agents ?? []).filter((a) => !a.on && mine(a));
   const [earlier, setEarlier] = useState(false);
   const row = (a: DocketAgent) => {
@@ -958,7 +1524,12 @@ function AgentsProp({ d }: { d: Docket }) {
         className="prop-btn da-row"
         disabled={!a.live || !!reason}
         onClick={() => !reason && pane.act(d.id, a.block)}
-        title={reason ?? (a.live ? `${onThisMac() ? `Open ${a.rex_session} / ${a.pane} in ${rt}` : "View the pane"}${a.addr ? `\nMessage it: wh send --to ${a.addr}` : ""}` : `Not running${a.left ? `: ${a.left}` : ""}`)}
+        title={
+          reason ??
+          (a.live
+            ? `${onThisMac() ? `Open ${a.rex_session} / ${a.pane} in ${rt}` : "View the pane"}${a.addr ? `\nMessage it: wh send --to ${a.addr}` : ""}`
+            : `Not running${a.left ? `: ${a.left}` : ""}`)
+        }
       >
         <AppAvatar app={a.app} size={16} />
         <span className="prop-text">
@@ -968,7 +1539,12 @@ function AgentsProp({ d }: { d: Docket }) {
             · {appName(a.app)} · {rt}
           </span>
           <span className={`da-state live-${state || "gone"}`}>
-            <LiveIcon state={state ?? "idle"} size={11} /> {state ? `${liveWord(state)}${a.live?.since ? ` · ${ago(a.live.since)}` : ""}` : a.left ? `Left · ${a.left}` : "Not running"}
+            <LiveIcon state={state ?? "idle"} size={11} />{" "}
+            {state
+              ? `${liveWord(state)}${a.live?.since ? ` · ${ago(a.live.since)}` : ""}`
+              : a.left
+                ? `Left · ${a.left}`
+                : "Not running"}
             <StaleChip live={a.live} />
           </span>
         </span>
@@ -981,12 +1557,20 @@ function AgentsProp({ d }: { d: Docket }) {
         <span className="agent-list">
           {on.map(row)}
           {canStartAgent(d) && (
-            <button className="prop-btn muted" onClick={() => hub.setDialog({ kind: "agent", id: d.id })} title={`Start another agent on this docket, in a new ${spawnRuntime(hub.state)} pane`}>
+            <button
+              className="prop-btn muted"
+              onClick={() => hub.setDialog({ kind: "agent", id: d.id })}
+              title={`Start another agent on this docket, in a new ${spawnRuntime(hub.state)} pane`}
+            >
               <IconAgents size={14} /> {startLabel(d)}
             </button>
           )}
           {left.length > 0 && (
-            <button className="prop-btn muted small" onClick={() => setEarlier((e) => !e)} aria-expanded={earlier}>
+            <button
+              className="prop-btn muted small"
+              onClick={() => setEarlier((e) => !e)}
+              aria-expanded={earlier}
+            >
               {earlier ? "Hide" : "Earlier"} · {left.length} left
             </button>
           )}
@@ -1025,7 +1609,8 @@ function ChangesProp({ d }: { d: Docket }) {
         () => shown.current === id && setGone(true),
       );
     };
-    const wait = last.current.id === id ? last.current.at + DIFF_EVERY - Date.now() : 0;
+    const wait =
+      last.current.id === id ? last.current.at + DIFF_EVERY - Date.now() : 0;
     if (wait <= 0) return void read();
     const t = window.setTimeout(read, wait);
     return () => window.clearTimeout(t);
@@ -1034,12 +1619,17 @@ function ChangesProp({ d }: { d: Docket }) {
   const n = v.files.length;
   return (
     <Prop label="Changes">
-      <a className="prop-btn" href={`#/d/${d.id}/changes`} title={`${v.from.label} → ${v.to.label} (D)`}>
+      <a
+        className="prop-btn"
+        href={`#/d/${d.id}/changes`}
+        title={`${v.from.label} → ${v.to.label} (D)`}
+      >
         <IconCode size={14} />
         <span className="prop-text">
           {n ? (
             <>
-              <span className="ch-add">+{v.added}</span> <span className="ch-del">−{v.removed}</span>
+              <span className="ch-add">+{v.added}</span>{" "}
+              <span className="ch-del">−{v.removed}</span>
               <span className="muted">
                 {" "}
                 · {n} file{n === 1 ? "" : "s"}
@@ -1065,14 +1655,32 @@ function Prop({ label, children }: { label: string; children: ReactNode }) {
 
 // ---- the activity feed ----
 
-type ActivityProps = { e: EntryView; d: Docket; entries: EntryView[]; owner: string; me?: string; onOpen: (e: EntryView) => void; onCheck: (c: CheckRun) => void };
+type ActivityProps = {
+  e: EntryView;
+  d: Docket;
+  entries: EntryView[];
+  owner: string;
+  me?: string;
+  onOpen: (e: EntryView) => void;
+  onCheck: (c: CheckRun) => void;
+};
 
 /** What of a docket an entry's line reads: its id, and who its agents are (not their live state, which moves all the time). */
 const agentsKeys = new WeakMap<Docket, string>();
 function agentsKey(d: Docket): string {
   let k = agentsKeys.get(d);
   if (k === undefined) {
-    k = JSON.stringify([d.id, d.agent ?? null, (d.agents ?? []).map((a) => [a.block, a.app, a.role ?? null, a.pane ?? null, a.cwd ?? null])]);
+    k = JSON.stringify([
+      d.id,
+      d.agent ?? null,
+      (d.agents ?? []).map((a) => [
+        a.block,
+        a.app,
+        a.role ?? null,
+        a.pane ?? null,
+        a.cwd ?? null,
+      ]),
+    ]);
     agentsKeys.set(d, k);
   }
   return k;
@@ -1083,7 +1691,14 @@ function agentsKey(d: Docket): string {
  * (an image it carries, one it's compared with), the entries. Ages move on
  * with the clock. */
 function sameActivity(a: ActivityProps, b: ActivityProps): boolean {
-  if (a.e !== b.e || a.owner !== b.owner || a.me !== b.me || a.onOpen !== b.onOpen || a.onCheck !== b.onCheck) return false;
+  if (
+    a.e !== b.e ||
+    a.owner !== b.owner ||
+    a.me !== b.me ||
+    a.onOpen !== b.onOpen ||
+    a.onCheck !== b.onCheck
+  )
+    return false;
   if (a.d !== b.d && agentsKey(a.d) !== agentsKey(b.d)) return false;
   const reads = b.e.kind === "artifact" || Array.isArray(b.e.data?.images);
   return !reads || a.entries === b.entries;
@@ -1091,19 +1706,35 @@ function sameActivity(a: ActivityProps, b: ActivityProps): boolean {
 
 const Activity = memo(ActivityLine, sameActivity);
 
-function ActivityLine({ e, d, entries, owner, me, onOpen, onCheck }: ActivityProps) {
+function ActivityLine({
+  e,
+  d,
+  entries,
+  owner,
+  me,
+  onOpen,
+  onCheck,
+}: ActivityProps) {
   useClock();
   // On a shared docket, whose it is: a teammate's (`sam`, `hub@sam`,
   // `codex@sam`) is named for them, never "You".
   const mate = mateOf(e.actor, d.id, me);
   const youName = mate && e.actor.type === "person" ? mate : "You";
-  const actorApp = (mate ? `${mate}'s ` : "") + appName(String(e.actor.id).split("@")[0]);
+  const actorApp =
+    (mate ? `${mate}'s ` : "") + appName(String(e.actor.id).split("@")[0]);
   // The entry's own agent, on a docket that's had several; named by its role or pane.
   const who = agentOfEntry(d, e);
   const several = (d.agents?.length ?? 0) > 1;
-  const agent = (mate ? `${mate}'s ` : "") + (several && who ? `${appName(who.app)} (${agentLabel(who)})` : appName(who?.app));
+  const agent =
+    (mate ? `${mate}'s ` : "") +
+    (several && who
+      ? `${appName(who.app)} (${agentLabel(who)})`
+      : appName(who?.app));
   const time = (
-    <span className="act-time" title={`${stamp(e.at)}\n#${e.seq} · ${e.mark}, by ${e.actor?.id || "?"}\n${e.id}`}>
+    <span
+      className="act-time"
+      title={`${stamp(e.at)}\n#${e.seq} · ${e.mark}, by ${e.actor?.id || "?"}\n${e.id}`}
+    >
       {agoLong(e.at)}
     </span>
   );
@@ -1119,7 +1750,14 @@ function ActivityLine({ e, d, entries, owner, me, onOpen, onCheck }: ActivityPro
   );
   // The images an entry carries (src/images.rs), shown under what it says.
   const carried = entryImages(e, entries);
-  const comment = (avatar: ReactNode, name: ReactNode, verb: string, body: string, tone = "", images = true) => (
+  const comment = (
+    avatar: ReactNode,
+    name: ReactNode,
+    verb: string,
+    body: string,
+    tone = "",
+    images = true,
+  ) => (
     <div className={`act act-comment${tone ? ` tone-${tone}` : ""}`}>
       <div className="act-card">
         <div className="act-card-head">
@@ -1138,81 +1776,302 @@ function ActivityLine({ e, d, entries, owner, me, onOpen, onCheck }: ActivityPro
       </div>
     </div>
   );
-  const you = mate && e.actor.type === "person" ? <PersonDot handle={mate} /> : <PersonAvatar name={owner} size={18} />;
+  const you =
+    mate && e.actor.type === "person" ? (
+      <PersonDot handle={mate} />
+    ) : (
+      <PersonAvatar name={owner} size={18} />
+    );
   const hubA = <HubAvatar size={18} />;
   const app = <AppAvatar app={who?.app} size={18} />;
   const data = e.data || {};
 
   switch (e.kind) {
     case "share":
-      return sys(you, <><b>{youName}</b> shared this docket with the team{data.local ? <> from <span className="mono-s">{data.local}</span></> : null}</>);
+      return sys(
+        you,
+        <>
+          <b>{youName}</b> shared this docket with the team
+          {data.local ? (
+            <>
+              {" "}
+              from <span className="mono-s">{data.local}</span>
+            </>
+          ) : null}
+        </>,
+      );
     case "people": {
       const h = data.handle as string | undefined;
       const self = h && h === e.actor.id;
       const them = h === me ? "you" : h;
-      const text = !h
-        ? <>let {data.answer === "members" ? "anyone on it" : "only owners"} answer its agents' questions</>
-        : data.action === "remove"
-          ? self ? <>left this docket</> : <>took {them} off this docket</>
-          : self ? <>joined as {data.role === "owner" ? "an owner" : "a member"}</> : <>made {them} {data.role === "owner" ? "an owner" : "a member"}</>;
-      return sys(you, <><b>{youName}</b> {text}</>);
+      const text = !h ? (
+        <>
+          let {data.answer === "members" ? "anyone on it" : "only owners"}{" "}
+          answer its agents' questions
+        </>
+      ) : data.action === "remove" ? (
+        self ? (
+          <>left this docket</>
+        ) : (
+          <>took {them} off this docket</>
+        )
+      ) : self ? (
+        <>joined as {data.role === "owner" ? "an owner" : "a member"}</>
+      ) : (
+        <>
+          made {them} {data.role === "owner" ? "an owner" : "a member"}
+        </>
+      );
+      return sys(
+        you,
+        <>
+          <b>{youName}</b> {text}
+        </>,
+      );
     }
     case "trust": {
-      const t = data.teammate === me ? "your" : data.teammate ? `${data.teammate}'s` : null;
+      const t =
+        data.teammate === me
+          ? "your"
+          : data.teammate
+            ? `${data.teammate}'s`
+            : null;
       const parts: ReactNode[] = [];
-      if (t) parts.push(<span key="t">{data.on === false ? <>asks before letting {t} agents' messages in</> : <>lets {t} agents' messages in</>}</span>);
-      if (typeof data.private_prompts === "boolean") parts.push(<span key="p">{data.private_prompts ? "keeps their prompts here private" : "shares their prompts here"}</span>);
-      return sys(you, <><b>{youName}</b> {parts.reduce<ReactNode[]>((a, p, i) => (i ? [...a, " and ", p] : [p]), [])}</>);
+      if (t)
+        parts.push(
+          <span key="t">
+            {data.on === false ? (
+              <>asks before letting {t} agents' messages in</>
+            ) : (
+              <>lets {t} agents' messages in</>
+            )}
+          </span>,
+        );
+      if (typeof data.private_prompts === "boolean")
+        parts.push(
+          <span key="p">
+            {data.private_prompts
+              ? "keeps their prompts here private"
+              : "shares their prompts here"}
+          </span>,
+        );
+      return sys(
+        you,
+        <>
+          <b>{youName}</b>{" "}
+          {parts.reduce<ReactNode[]>(
+            (a, p, i) => (i ? [...a, " and ", p] : [p]),
+            [],
+          )}
+        </>,
+      );
     }
     case "open":
       if (data.protocol === "review")
-        return sys(<IconPR size={16} />, <><b>Wheelhouse</b> opened this Review docket{data.review?.key ? <> for {data.review.key}</> : null}</>);
+        return sys(
+          <IconPR size={16} />,
+          <>
+            <b>Wheelhouse</b> opened this Review docket
+            {data.review?.key ? <> for {data.review.key}</> : null}
+          </>,
+        );
       return data.protocol === "agent"
-        ? sys(hubA, <><b>Wheelhouse</b> picked up {agent}{who?.cwd ? <> in <span className="act-path" title={who.cwd}>{shortPath(who.cwd)}</span></> : null}</>)
+        ? sys(
+            hubA,
+            <>
+              <b>Wheelhouse</b> picked up {agent}
+              {who?.cwd ? (
+                <>
+                  {" "}
+                  in{" "}
+                  <span className="act-path" title={who.cwd}>
+                    {shortPath(who.cwd)}
+                  </span>
+                </>
+              ) : null}
+            </>,
+          )
         : e.actor.type === "person"
-          ? sys(you, <><b>{youName}</b> opened this docket</>)
-          : sys(hubA, <><b>Wheelhouse</b> opened this docket</>);
+          ? sys(
+              you,
+              <>
+                <b>{youName}</b> opened this docket
+              </>,
+            )
+          : sys(
+              hubA,
+              <>
+                <b>Wheelhouse</b> opened this docket
+              </>,
+            );
     case "claim": {
       if (data.source === "rex-reviewer")
-        return sys(hubA, <><b>rex-reviewer</b> started its {data.role}{data.round ? ` for round ${data.round}` : ""}</>);
+        return sys(
+          hubA,
+          <>
+            <b>rex-reviewer</b> started its {data.role}
+            {data.round ? ` for round ${data.round}` : ""}
+          </>,
+        );
       if (data.source === "wheelhouse" && data.role)
-        return sys(hubA, <><b>Wheelhouse</b> {data.round ? "started" : "found"} the {data.role}{data.round ? ` for round ${data.round}` : ""}</>);
-      if (data.source === "wheelhouse") return sys(hubA, <><b>Wheelhouse</b> started {agent} in {runtimeTitle(runtimeOf((data.agent as { block?: string } | undefined)?.block))}'s wheelhouse session</>);
-      if (data.source === "join") return sys(app, <><b>{agent}</b> joined this docket{data.role ? <> as {data.role}</> : null}, from {runtimeTitle(runtimeOf((data.agent as { block?: string } | undefined)?.block))}</>);
+        return sys(
+          hubA,
+          <>
+            <b>Wheelhouse</b> {data.round ? "started" : "found"} the {data.role}
+            {data.round ? ` for round ${data.round}` : ""}
+          </>,
+        );
+      if (data.source === "wheelhouse")
+        return sys(
+          hubA,
+          <>
+            <b>Wheelhouse</b> started {agent} in{" "}
+            {runtimeTitle(
+              runtimeOf((data.agent as { block?: string } | undefined)?.block),
+            )}
+            's wheelhouse session
+          </>,
+        );
+      if (data.source === "join")
+        return sys(
+          app,
+          <>
+            <b>{agent}</b> joined this docket
+            {data.role ? <> as {data.role}</> : null}, from{" "}
+            {runtimeTitle(
+              runtimeOf((data.agent as { block?: string } | undefined)?.block),
+            )}
+          </>,
+        );
       if (data.source === "leave") return null;
-      const s = <span className="mono-s">{String(data.session || "").slice(0, 8)}</span>;
+      const s = (
+        <span className="mono-s">{String(data.session || "").slice(0, 8)}</span>
+      );
       const src = data.source;
       return sys(
         hubA,
-        src === "resume" ? <><b>{agent}</b> resumed session {s}</> : src === "clear" ? <><b>{agent}</b> cleared into session {s}</> : <><b>{agent}</b> started session {s}</>,
+        src === "resume" ? (
+          <>
+            <b>{agent}</b> resumed session {s}
+          </>
+        ) : src === "clear" ? (
+          <>
+            <b>{agent}</b> cleared into session {s}
+          </>
+        ) : (
+          <>
+            <b>{agent}</b> started session {s}
+          </>
+        ),
       );
     }
     case "question":
-      return comment(e.actor.type === "agent" ? <AppAvatar app={String(e.actor.id).split("@")[0]} size={18} /> : you, e.actor.type === "agent" ? actorApp : youName, `asked ${data.to === "me" ? "you" : data.to}${data.subject ? ` · ${data.subject}` : ""} (#${data.message})`, `${e.body || ""}\n\nOptions: ${(data.options || []).join(" · ")}`, "ask");
+      return comment(
+        e.actor.type === "agent" ? (
+          <AppAvatar app={String(e.actor.id).split("@")[0]} size={18} />
+        ) : (
+          you
+        ),
+        e.actor.type === "agent" ? actorApp : youName,
+        `asked ${data.to === "me" ? "you" : data.to}${data.subject ? ` · ${data.subject}` : ""} (#${data.message})`,
+        `${e.body || ""}\n\nOptions: ${(data.options || []).join(" · ")}`,
+        "ask",
+      );
     case "proposal":
-      return comment(<AppAvatar app="claude-code" size={18} />, "Listener", `proposed #${data.n}`, `${e.body || ""}\n\n> ${String(data.quote || "").replace(/\n/g, " ")}`, "", false);
+      return comment(
+        <AppAvatar app="claude-code" size={18} />,
+        "Listener",
+        `proposed #${data.n}`,
+        `${e.body || ""}\n\n> ${String(data.quote || "").replace(/\n/g, " ")}`,
+        "",
+        false,
+      );
     case "decision":
-      if (data.proposal != null) return sys(you, <><b>{youName}</b> {data.choice === "Apply" ? "applied" : "ignored"} #{data.proposal}{data.applied?.docket ? <> to <a className="act-link" href={`#/d/${data.applied.docket}`}>{data.applied.docket}</a></> : null}{data.edited ? ", edited" : ""}</>);
+      if (data.proposal != null)
+        return sys(
+          you,
+          <>
+            <b>{youName}</b> {data.choice === "Apply" ? "applied" : "ignored"} #
+            {data.proposal}
+            {data.applied?.docket ? (
+              <>
+                {" "}
+                to{" "}
+                <a className="act-link" href={`#/d/${data.applied.docket}`}>
+                  {data.applied.docket}
+                </a>
+              </>
+            ) : null}
+            {data.edited ? ", edited" : ""}
+          </>,
+        );
       if (data.via === "composer")
-        return comment(you, youName, `decided${data.subject ? ` · ${data.subject}` : ""}`, `**${data.choice}**`, "you");
-      return comment(e.actor.type === "person" ? you : <AppAvatar app={String(e.actor.id).split("@")[0]} size={18} />, e.actor.type === "person" ? youName : actorApp, `chose “${data.choice}” (#${data.replies_to})`, e.body && e.body !== data.choice ? e.body : `**${data.choice}**`, e.actor.type === "person" ? "you" : "");
+        return comment(
+          you,
+          youName,
+          `decided${data.subject ? ` · ${data.subject}` : ""}`,
+          `**${data.choice}**`,
+          "you",
+        );
+      return comment(
+        e.actor.type === "person" ? (
+          you
+        ) : (
+          <AppAvatar app={String(e.actor.id).split("@")[0]} size={18} />
+        ),
+        e.actor.type === "person" ? youName : actorApp,
+        `chose “${data.choice}” (#${data.replies_to})`,
+        e.body && e.body !== data.choice ? e.body : `**${data.choice}**`,
+        e.actor.type === "person" ? "you" : "",
+      );
     case "note":
       if (data.message) {
         const writer = e.actor.type === "agent" ? actorApp : youName;
-        const verb = data.replies_to ? `replied to #${data.replies_to}` : data.to === "me" ? `wrote to you${data.subject ? ` · ${data.subject}` : ""}` : `wrote to ${data.to}`;
-        return comment(e.actor.type === "agent" ? <AppAvatar app={String(e.actor.id).split("@")[0]} size={18} /> : you, writer, verb, e.body || "", e.actor.type === "person" ? "you" : "");
+        const verb = data.replies_to
+          ? `replied to #${data.replies_to}`
+          : data.to === "me"
+            ? `wrote to you${data.subject ? ` · ${data.subject}` : ""}`
+            : `wrote to ${data.to}`;
+        return comment(
+          e.actor.type === "agent" ? (
+            <AppAvatar app={String(e.actor.id).split("@")[0]} size={18} />
+          ) : (
+            you
+          ),
+          writer,
+          verb,
+          e.body || "",
+          e.actor.type === "person" ? "you" : "",
+        );
       }
       // Another Mac's words: its sending, its delivery as the agent took it,
       // or words that may be its. Never yours.
-      if (data.via === "prompt" && (data.from === "fleet" || data.from === "unsure")) {
+      if (
+        data.via === "prompt" &&
+        (data.from === "fleet" || data.from === "unsure")
+      ) {
         const node = String(data.node || "Another Mac");
-        if (data.from === "unsure") return comment(hubA, "Wheelhouse", `asked ${agent}, perhaps in another Mac's words`, e.body || "");
-        return data.delivered ? comment(hubA, `${node}'s message`, `reached ${agent}`, e.body || "") : comment(hubA, node, `asked ${agent}`, e.body || "");
+        if (data.from === "unsure")
+          return comment(
+            hubA,
+            "Wheelhouse",
+            `asked ${agent}, perhaps in another Mac's words`,
+            e.body || "",
+          );
+        return data.delivered
+          ? comment(hubA, `${node}'s message`, `reached ${agent}`, e.body || "")
+          : comment(hubA, node, `asked ${agent}`, e.body || "");
       }
       if (data.via === "prompt") {
         // The images' paths are for the agent; the thumbnails are just above, where they were kept.
         const p = splitImageBlock(e.body || "");
-        return comment(you, youName, `asked ${agent}${p.images ? ` · with ${p.images === 1 ? "an image" : `${p.images} images`}` : ""}`, p.text, "you");
+        return comment(
+          you,
+          youName,
+          `asked ${agent}${p.images ? ` · with ${p.images === 1 ? "an image" : `${p.images} images`}` : ""}`,
+          p.text,
+          "you",
+        );
       }
       // A comment on a diff's lines (src/comments.rs): where, then what it says, and the code it's on.
       if (data.via === "diff" && data.diff) {
@@ -1220,36 +2079,98 @@ function ActivityLine({ e, d, entries, owner, me, onOpen, onCheck }: ActivityPro
         const ex = data.diff.excerpt ? String(data.diff.excerpt) : "";
         const fence = fenceFor(ex);
         const code = ex ? `\n\n${fence}\n${ex}\n${fence}` : "";
-        return comment(e.actor.type === "agent" ? app : you, e.actor.type === "agent" ? agent : youName, `commented on ${place}`, `${e.body || ""}${code}`, e.actor.type === "person" ? "you" : "");
+        return comment(
+          e.actor.type === "agent" ? app : you,
+          e.actor.type === "agent" ? agent : youName,
+          `commented on ${place}`,
+          `${e.body || ""}${code}`,
+          e.actor.type === "person" ? "you" : "",
+        );
       }
-      if (data.via === "message") return comment(hubA, "rex-inbox", "delivered a message", e.body || "");
-      if (e.actor.type === "agent") return comment(app, agent, "noted", e.body || "");
+      if (data.via === "message")
+        return comment(hubA, "rex-inbox", "delivered a message", e.body || "");
+      if (e.actor.type === "agent")
+        return comment(app, agent, "noted", e.body || "");
       return comment(you, youName, "noted", e.body || "", "you");
     case "turn":
-      if (!e.body) return sys(app, <><b>{agent}</b> finished a turn{data.state && data.state !== "done" ? ` (${data.state})` : ""}</>);
+      if (!e.body)
+        return sys(
+          app,
+          <>
+            <b>{agent}</b> finished a turn
+            {data.state && data.state !== "done" ? ` (${data.state})` : ""}
+          </>,
+        );
       return comment(app, agent, "finished a turn", e.body, "agent");
     case "intent": {
       // The agent that wrote it, which may not be the docket's own.
       const writer = String(e.actor.id).split("@")[0];
       const by =
         data.source === "linear" ? (
-          <><b>Linear</b> set the intent from {data.key}'s description{data.taken_by ? " (taken by you)" : ""}</>
+          <>
+            <b>Linear</b> set the intent from {data.key}'s description
+            {data.taken_by ? " (taken by you)" : ""}
+          </>
         ) : data.source === "review" ? (
-          <><b>Wheelhouse</b> wrote the intent from the PR{data.linear?.length ? <> and {data.linear.join(", ")}</> : null}</>
+          <>
+            <b>Wheelhouse</b> wrote the intent from the PR
+            {data.linear?.length ? <> and {data.linear.join(", ")}</> : null}
+          </>
         ) : (
-          <><b>{e.actor.type === "person" ? youName : e.actor.type === "agent" ? appName(writer) : "Wheelhouse"}</b> {e.actor.type === "person" ? "updated" : "proposed"} the intent</>
+          <>
+            <b>
+              {e.actor.type === "person"
+                ? youName
+                : e.actor.type === "agent"
+                  ? appName(writer)
+                  : "Wheelhouse"}
+            </b>{" "}
+            {e.actor.type === "person" ? "updated" : "proposed"} the intent
+          </>
         );
-      return sys(data.source === "linear" ? <IconIssue size={16} /> : e.actor.type === "person" ? you : data.source === "review" ? hubA : <AppAvatar app={writer} size={18} />, by, "intent");
+      return sys(
+        data.source === "linear" ? (
+          <IconIssue size={16} />
+        ) : e.actor.type === "person" ? (
+          you
+        ) : data.source === "review" ? (
+          hubA
+        ) : (
+          <AppAvatar app={writer} size={18} />
+        ),
+        by,
+        "intent",
+      );
     }
     case "link":
       if (data.kind === "linear" && e.actor.type !== "person") {
-        const how: Record<string, string> = { linkback: "Linear links it to the PR", closes: "the PR closes it", refs: "the PR is part of it", branch: "named in the branch", title: "named in the PR's title" };
+        const how: Record<string, string> = {
+          linkback: "Linear links it to the PR",
+          closes: "the PR closes it",
+          refs: "the PR is part of it",
+          branch: "named in the branch",
+          title: "named in the PR's title",
+        };
         return sys(
           <IconIssue size={16} />,
           <>
-            <b>Wheelhouse</b> linked {data.url ? <a className="act-link" href={data.url} target="_blank" rel="noreferrer">{data.key}</a> : data.key}
+            <b>Wheelhouse</b> linked{" "}
+            {data.url ? (
+              <a
+                className="act-link"
+                href={data.url}
+                target="_blank"
+                rel="noreferrer"
+              >
+                {data.key}
+              </a>
+            ) : (
+              data.key
+            )}
             {data.title ? <> · {data.title}</> : null}
-            {how[data.how] ? <span className="muted">: {how[data.how]}</span> : null}
+            {how[data.how] ? (
+              <span className="muted">: {how[data.how]}</span>
+            ) : null}
           </>,
         );
       }
@@ -1257,101 +2178,321 @@ function ActivityLine({ e, d, entries, owner, me, onOpen, onCheck }: ActivityPro
         return sys(
           you,
           <>
-            <b>{youName}</b> linked <a className="act-link" href={data.url} target="_blank" rel="noreferrer">{data.key}</a> {data.title ? <>· {data.title}</> : null}
+            <b>{youName}</b> linked{" "}
+            <a
+              className="act-link"
+              href={data.url}
+              target="_blank"
+              rel="noreferrer"
+            >
+              {data.key}
+            </a>{" "}
+            {data.title ? <>· {data.title}</> : null}
           </>,
         );
       if (data.kind === "github-pr")
-        return sys(<IconPR size={16} />, <>Following <a className="act-link" href={data.url} target="_blank" rel="noreferrer">{data.key}</a> on GitHub</>);
+        return sys(
+          <IconPR size={16} />,
+          <>
+            Following{" "}
+            <a
+              className="act-link"
+              href={data.url}
+              target="_blank"
+              rel="noreferrer"
+            >
+              {data.key}
+            </a>{" "}
+            on GitHub
+          </>,
+        );
       if (data.kind === "github-review")
-        return sys(<IconPR size={16} />, <>Round {data.round}'s review is <a className="act-link" href={data.url} target="_blank" rel="noreferrer">on GitHub</a></>, "approved");
+        return sys(
+          <IconPR size={16} />,
+          <>
+            Round {data.round}'s review is{" "}
+            <a
+              className="act-link"
+              href={data.url}
+              target="_blank"
+              rel="noreferrer"
+            >
+              on GitHub
+            </a>
+          </>,
+          "approved",
+        );
       return sys(hubA, <>Linked {e.body}</>);
     case "observed":
-      if (data.what === "listen") return sys(hubA, <>{e.body}</>, data.state === "failed" ? "error" : undefined);
+      if (data.what === "listen")
+        return sys(
+          hubA,
+          <>{e.body}</>,
+          data.state === "failed" ? "error" : undefined,
+        );
       if (data.what === "review" && data.source === "wheelhouse") return null;
       if (data.what === "review-event") {
-        const tone = data.event === "posted" ? "approved" : data.event === "dismissed" || data.event === "post-refused" ? "denied" : data.event === "merged" ? "approved" : undefined;
+        const tone =
+          data.event === "posted"
+            ? "approved"
+            : data.event === "dismissed" || data.event === "post-refused"
+              ? "denied"
+              : data.event === "merged"
+                ? "approved"
+                : undefined;
         return sys(<IconPR size={16} />, <>{e.body}</>, tone);
       }
       if (data.what === "review-attention")
-        return sys(<LiveIcon state={data.kind === "ready" || data.kind === "blocked" ? "blocked" : "error"} size={16} />, <>{e.body}</>, data.kind === "ready" || data.kind === "blocked" ? "blocked" : "error");
+        return sys(
+          <LiveIcon
+            state={
+              data.kind === "ready" || data.kind === "blocked"
+                ? "blocked"
+                : "error"
+            }
+            size={16}
+          />,
+          <>{e.body}</>,
+          data.kind === "ready" || data.kind === "blocked"
+            ? "blocked"
+            : "error",
+        );
       if (data.what === "review") {
         const r = data.review || {};
-        const bits = [r.round && `round ${r.round}`, r.phase && r.state === "reviewing" ? r.phase : r.state, r.verdict && r.verdict.replace("_", " ").toLowerCase(), r.merge_risk && `risk ${r.merge_risk}`].filter(Boolean);
-        return sys(hubA, <><b>rex-reviewer</b> · {r.key}: {bits.join(" · ")}{r.review_url ? <> · <a className="act-link" href={r.review_url} target="_blank" rel="noreferrer">the review</a></> : null}</>);
+        const bits = [
+          r.round && `round ${r.round}`,
+          r.phase && r.state === "reviewing" ? r.phase : r.state,
+          r.verdict && r.verdict.replace("_", " ").toLowerCase(),
+          r.merge_risk && `risk ${r.merge_risk}`,
+        ].filter(Boolean);
+        return sys(
+          hubA,
+          <>
+            <b>rex-reviewer</b> · {r.key}: {bits.join(" · ")}
+            {r.review_url ? (
+              <>
+                {" "}
+                ·{" "}
+                <a
+                  className="act-link"
+                  href={r.review_url}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  the review
+                </a>
+              </>
+            ) : null}
+          </>,
+        );
       }
-      if (data.what === "linear-comment") return comment(<IconIssue size={18} />, data.author || "Someone", "commented in Linear", e.body || "", "linear");
+      if (data.what === "linear-comment")
+        return comment(
+          <IconIssue size={18} />,
+          data.author || "Someone",
+          "commented in Linear",
+          e.body || "",
+          "linear",
+        );
       if (data.what === "linear") {
         const i = data.issue || {};
         const changed: string[] = data.changed || [];
         if (!changed.length)
-          return sys(<IconIssue size={16} />, <><b>Linear</b>: {i.key} is {i.state ?? "open"}{i.assignee ? `, assigned to ${i.assignee}` : ""}</>);
+          return sys(
+            <IconIssue size={16} />,
+            <>
+              <b>Linear</b>: {i.key} is {i.state ?? "open"}
+              {i.assignee ? `, assigned to ${i.assignee}` : ""}
+            </>,
+          );
         const parts = changed.map((c) =>
-          c === "state" ? `${data.from?.state ?? "?"} → ${i.state}` : c === "title" ? `title “${i.title}”` : c === "assignee" ? `assigned to ${i.assignee ?? "no one"}` : c === "priority" ? `priority ${i.priority ?? "none"}` : "description changed",
+          c === "state"
+            ? `${data.from?.state ?? "?"} → ${i.state}`
+            : c === "title"
+              ? `title “${i.title}”`
+              : c === "assignee"
+                ? `assigned to ${i.assignee ?? "no one"}`
+                : c === "priority"
+                  ? `priority ${i.priority ?? "none"}`
+                  : "description changed",
         );
-        return sys(<IconIssue size={16} />, <><b>Linear</b> · {i.key}: {parts.join(" · ")}</>);
+        return sys(
+          <IconIssue size={16} />,
+          <>
+            <b>Linear</b> · {i.key}: {parts.join(" · ")}
+          </>,
+        );
       }
       return data.what === "error"
-        ? sys(<LiveIcon state="error" size={16} />, <><b>{agent}</b> failed{e.body ? <>: {e.body}</> : null}</>, "error")
-        : sys(<LiveIcon state="blocked" size={16} />, <><b>{agent}</b> waited on you{data.kind ? ` (${data.kind})` : ""}{e.body ? <>: {e.body}</> : null}</>, "blocked");
+        ? sys(
+            <LiveIcon state="error" size={16} />,
+            <>
+              <b>{agent}</b> failed{e.body ? <>: {e.body}</> : null}
+            </>,
+            "error",
+          )
+        : sys(
+            <LiveIcon state="blocked" size={16} />,
+            <>
+              <b>{agent}</b> waited on you{data.kind ? ` (${data.kind})` : ""}
+              {e.body ? <>: {e.body}</> : null}
+            </>,
+            "blocked",
+          );
     case "set": {
       const who = e.actor.type === "person" ? youName : "Wheelhouse";
       const parts: ReactNode[] = [];
       if (data.title)
-        parts.push(data.title_source === "prompt" ? <span key="t">named it from your prompt</span> : <span key="t">renamed it to “{data.title}”</span>);
+        parts.push(
+          data.title_source === "prompt" ? (
+            <span key="t">named it from your prompt</span>
+          ) : (
+            <span key="t">renamed it to “{data.title}”</span>
+          ),
+        );
       if (data.status) {
         const st = STATUSES.find((s) => s.key === data.status);
         parts.push(
           <span key="s">
-            moved it to <StatusIcon status={data.status} size={12} /> {st?.label ?? data.status}
-            {data.on === "word" ? <> on your word{data.reason || e.body ? <>: “{data.reason || e.body}”</> : null}</> : null}
+            moved it to <StatusIcon status={data.status} size={12} />{" "}
+            {st?.label ?? data.status}
+            {data.on === "word" ? (
+              <>
+                {" "}
+                on your word
+                {data.reason || e.body ? (
+                  <>: “{data.reason || e.body}”</>
+                ) : null}
+              </>
+            ) : null}
           </span>,
         );
       }
-      if ("hold" in data) parts.push(<span key="h">{data.hold ? <>put it on hold: “{data.hold}”</> : "resumed it"}</span>);
-      return sys(e.actor.type === "person" ? you : hubA, <><b>{who}</b> {parts.reduce<ReactNode[]>((a, p, i) => (i ? [...a, " and ", p] : [p]), [])}</>);
+      if ("hold" in data)
+        parts.push(
+          <span key="h">
+            {data.hold ? <>put it on hold: “{data.hold}”</> : "resumed it"}
+          </span>,
+        );
+      return sys(
+        e.actor.type === "person" ? you : hubA,
+        <>
+          <b>{who}</b>{" "}
+          {parts.reduce<ReactNode[]>(
+            (a, p, i) => (i ? [...a, " and ", p] : [p]),
+            [],
+          )}
+        </>,
+      );
     }
     case "approval": {
-      if (data.what === "post-review") return sys(you, <><b>{youName}</b> approved posting round {data.round}'s review</>, "approved");
+      if (data.what === "post-review")
+        return sys(
+          you,
+          <>
+            <b>{youName}</b> approved posting round {data.round}'s review
+          </>,
+          "approved",
+        );
       if (data.kind === "review")
-        return sys(you, <><b>{youName}</b> {data.decision === "post" ? "posted" : "dismissed"} the review{e.body ? <>: {e.body}</> : null}{data.url ? <> · <a className="act-link" href={data.url} target="_blank" rel="noreferrer">on GitHub</a></> : null}</>, data.decision === "post" ? "approved" : "denied");
+        return sys(
+          you,
+          <>
+            <b>{youName}</b> {data.decision === "post" ? "posted" : "dismissed"}{" "}
+            the review{e.body ? <>: {e.body}</> : null}
+            {data.url ? (
+              <>
+                {" "}
+                ·{" "}
+                <a
+                  className="act-link"
+                  href={data.url}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  on GitHub
+                </a>
+              </>
+            ) : null}
+          </>,
+          data.decision === "post" ? "approved" : "denied",
+        );
       // From another Mac: its name, never yours.
-      const fromMac = data.from === "fleet" ? String(data.node || "Another Mac") : null;
+      const fromMac =
+        data.from === "fleet" ? String(data.node || "Another Mac") : null;
       if (data.decision === "answer")
-        return sys(fromMac ? hubA : you, <><b>{fromMac ?? youName}</b> answered {agent}'s question{e.body ? <>: {e.body}</> : null}</>, "approved");
+        return sys(
+          fromMac ? hubA : you,
+          <>
+            <b>{fromMac ?? youName}</b> answered {agent}'s question
+            {e.body ? <>: {e.body}</> : null}
+          </>,
+          "approved",
+        );
       const ok = data.decision === "approve";
       return sys(
         fromMac ? hubA : you,
         <>
-          <b>{fromMac ?? youName}</b> {ok ? "approved" : "denied"} {agent}'s {data.kind || "prompt"}
-          {e.body ? <>: <span className="act-path">{e.body}</span></> : null}
+          <b>{fromMac ?? youName}</b> {ok ? "approved" : "denied"} {agent}'s{" "}
+          {data.kind || "prompt"}
+          {e.body ? (
+            <>
+              : <span className="act-path">{e.body}</span>
+            </>
+          ) : null}
         </>,
         ok ? "approved" : "denied",
       );
     }
     case "artifact": {
-      const by = e.actor.type === "person" ? you : e.actor.type === "agent" ? <AppAvatar app={String(e.actor.id).split("@")[0]} size={18} /> : hubA;
-      const name = e.actor.type === "person" ? youName : e.actor.type === "agent" ? actorApp : "Wheelhouse";
+      const by =
+        e.actor.type === "person" ? (
+          you
+        ) : e.actor.type === "agent" ? (
+          <AppAvatar app={String(e.actor.id).split("@")[0]} size={18} />
+        ) : (
+          hubA
+        );
+      const name =
+        e.actor.type === "person"
+          ? youName
+          : e.actor.type === "agent"
+            ? actorApp
+            : "Wheelhouse";
       // Shown already, under the message it went with.
       if (carriedBy(e, entries)) return null;
       // An image: shown, not only named. An original before markup stays a line.
       if (imagesOf([e]).length && data.image !== "original") {
-        const against = data.against != null ? entries.find((x) => x.seq === data.against) : undefined;
+        const against =
+          data.against != null
+            ? entries.find((x) => x.seq === data.against)
+            : undefined;
         return (
           <div className="act act-sys act-image">
             <span className="act-avatar">{by}</span>
             <span className="act-text">
-              <b>{name}</b> {data.image === "attached" && against ? "attached a screenshot to compare with" : data.image === "intent" ? "put an image in the intent" : "shared an image"}
+              <b>{name}</b>{" "}
+              {data.image === "attached" && against
+                ? "attached a screenshot to compare with"
+                : data.image === "intent"
+                  ? "put an image in the intent"
+                  : "shared an image"}
               {against ? (
                 <>
                   {" "}
-                  <button className="act-link link-btn" onClick={() => onOpen(e)}>
+                  <button
+                    className="act-link link-btn"
+                    onClick={() => onOpen(e)}
+                  >
                     #{against.seq} {against.data?.caption || against.body}
                   </button>
                 </>
               ) : null}{" "}
               <span className="act-dot">·</span> {time}
               <Thumbs items={[e]} onOpen={onOpen} />
-              {data.caption ? <span className="act-caption">{data.caption}</span> : null}
+              {data.caption ? (
+                <span className="act-caption">{data.caption}</span>
+              ) : null}
             </span>
             {mark}
           </div>
@@ -1370,8 +2511,19 @@ function ActivityLine({ e, d, entries, owner, me, onOpen, onCheck }: ActivityPro
       );
     }
     case "release":
-      if (several) return sys(app, <><b>{agent}</b> left: {data.reason}</>);
-      return sys(hubA, <><b>Wheelhouse</b> saw the session end: {data.reason}</>);
+      if (several)
+        return sys(
+          app,
+          <>
+            <b>{agent}</b> left: {data.reason}
+          </>,
+        );
+      return sys(
+        hubA,
+        <>
+          <b>Wheelhouse</b> saw the session end: {data.reason}
+        </>,
+      );
     case "check": {
       const st = checkState(data);
       const c: CheckRun = { ...data, seq: e.seq, at: e.at };
@@ -1379,7 +2531,11 @@ function ActivityLine({ e, d, entries, owner, me, onOpen, onCheck }: ActivityPro
         hubA,
         <>
           <b>Wheelhouse</b> ran <span className="act-path">{data.name}</span>
-          {data.required === false ? <span className="muted"> (optional)</span> : null}: {checkWord(data)} at <span className="mono-s">{shortSha(data.head)}</span>
+          {data.required === false ? (
+            <span className="muted"> (optional)</span>
+          ) : null}
+          : {checkWord(data)} at{" "}
+          <span className="mono-s">{shortSha(data.head)}</span>
           {data.output ? (
             <>
               {" "}
@@ -1397,11 +2553,30 @@ function ActivityLine({ e, d, entries, owner, me, onOpen, onCheck }: ActivityPro
       const who = String(e.actor.id).split("@")[0];
       const ind = independence(data);
       const line = `judged ${data.n ? `check ${data.n}` : "the work"}: ${String(data.verdict ?? "no verdict").replace(/_/g, " ")}${typeof data.findings === "number" ? ` · ${data.findings} finding${data.findings === 1 ? "" : "s"}` : ""}${ind ? ` · ${ind}` : ""}`;
-      if (e.body) return comment(<AppAvatar app={who} size={18} />, appName(who), line, e.body, data.verdict === "pass" ? "" : "ask");
-      return sys(<AppAvatar app={who} size={18} />, <><b>{appName(who)}</b> {line}</>, data.verdict === "pass" ? "approved" : "error");
+      if (e.body)
+        return comment(
+          <AppAvatar app={who} size={18} />,
+          appName(who),
+          line,
+          e.body,
+          data.verdict === "pass" ? "" : "ask",
+        );
+      return sys(
+        <AppAvatar app={who} size={18} />,
+        <>
+          <b>{appName(who)}</b> {line}
+        </>,
+        data.verdict === "pass" ? "approved" : "error",
+      );
     }
     default:
-      return sys(hubA, <>{e.kind}{e.body ? `: ${e.body}` : ""}</>);
+      return sys(
+        hubA,
+        <>
+          {e.kind}
+          {e.body ? `: ${e.body}` : ""}
+        </>,
+      );
   }
 }
 
@@ -1435,11 +2610,17 @@ function Clamp({ children }: { children: ReactNode }) {
 
 // ---- title and composer ----
 
-
-const Title = forwardRef<{ edit: () => void }, { d: Docket; onSave: (t: string) => Promise<unknown> }>(function Title({ d, onSave }, ref) {
+const Title = forwardRef<
+  { edit: () => void },
+  { d: Docket; onSave: (t: string) => Promise<unknown> }
+>(function Title({ d, onSave }, ref) {
   const [editing, setEditing] = useState(false);
   const [value, setValue] = useState(d.title);
-  useImperativeHandle(ref, () => ({ edit: () => (setValue(d.title), setEditing(true)) }), [d.title]);
+  useImperativeHandle(
+    ref,
+    () => ({ edit: () => (setValue(d.title), setEditing(true)) }),
+    [d.title],
+  );
   const save = () => {
     const t = value.trim();
     setEditing(false);
@@ -1457,32 +2638,52 @@ const Title = forwardRef<{ edit: () => void }, { d: Docket; onSave: (t: string) 
         onFocus={(e) => e.currentTarget.select()}
         onKeyDown={(e) => {
           if (e.key === "Enter") (e.preventDefault(), save());
-          if (e.key === "Escape") (e.preventDefault(), e.stopPropagation(), setEditing(false));
+          if (e.key === "Escape")
+            (e.preventDefault(), e.stopPropagation(), setEditing(false));
         }}
       />
     );
   return (
-    <h1 className="title" onClick={() => (setValue(d.title), setEditing(true))} title="Rename (⇧R)">
+    <h1
+      className="title"
+      onClick={() => (setValue(d.title), setEditing(true))}
+      title="Rename (⇧R)"
+    >
       <TitleText d={d} />
     </h1>
   );
 });
 
 /** The note box, and more (src/compose.rs): defaults to messaging the attached agent when one is present, or leaving an explicit note on the record. */
-const Composer = forwardRef<HTMLTextAreaElement, { d: Docket; onDone: () => void }>(function Composer({ d, onDone }, ref) {
+const Composer = forwardRef<
+  HTMLTextAreaElement,
+  { d: Docket; onDone: () => void }
+>(function Composer({ d, onDone }, ref) {
   const hub = useHub();
   const toast = useToast();
   const active = liveAgents(d);
   const attached = agentsOn(d);
-  const hasAgent = active.length > 0 || !!d.agent || (d.agents?.length ?? 0) > 0;
+  const hasAgent =
+    active.length > 0 || !!d.agent || (d.agents?.length ?? 0) > 0;
   const leadAgent = active[0] ?? attached[0] ?? d.agents?.[0] ?? null;
   const leadHandle = leadAgent
     ? atName(leadAgent)
     : d.agent
-      ? (d.agent.pane?.trim() || (d.agent.app === "claude-code" ? "claude" : d.agent.app)).split(/\s+/).join("-").toLowerCase()
+      ? (
+          d.agent.pane?.trim() ||
+          (d.agent.app === "claude-code" ? "claude" : d.agent.app)
+        )
+          .split(/\s+/)
+          .join("-")
+          .toLowerCase()
       : null;
-  const targetName = active.length > 1 && leadAgent ? agentLabel(leadAgent) : appName(leadAgent?.app ?? d.agent?.app);
-  const [mode, setMode] = useState<ComposeMode>(() => (hasAgent ? "agent" : "note"));
+  const targetName =
+    active.length > 1 && leadAgent
+      ? agentLabel(leadAgent)
+      : appName(leadAgent?.app ?? d.agent?.app);
+  const [mode, setMode] = useState<ComposeMode>(() =>
+    hasAgent ? "agent" : "note",
+  );
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const [tray, setTray] = useState<TrayItem[]>([]);
@@ -1515,12 +2716,20 @@ const Composer = forwardRef<HTMLTextAreaElement, { d: Docket; onDone: () => void
   const [pick, setPick] = useState(0);
   const effectiveMode: ComposeMode = hasAgent ? mode : "note";
   const payload = prepareComposePayload(text, effectiveMode, leadHandle);
-  const kind = text.trim() ? composeKind(payload) : effectiveMode === "agent" ? "instruct" : "note";
+  const kind = text.trim()
+    ? composeKind(payload)
+    : effectiveMode === "agent"
+      ? "instruct"
+      : "note";
   const sugg = suggestions(text, d);
   const staleWhy = staleReason(hub.state, d.live);
-  const warn = text.trim() ? composeWarning(payload, d, (a) => staleReason(hub.state, a.live)) : null;
+  const warn = text.trim()
+    ? composeWarning(payload, d, (a) => staleReason(hub.state, a.live))
+    : null;
   useEffect(() => {
-    const done = (e: Event) => (e as CustomEvent<string>).detail === d.id && setText((t) => (composeKind(t) === "task" ? "" : t));
+    const done = (e: Event) =>
+      (e as CustomEvent<string>).detail === d.id &&
+      setText((t) => (composeKind(t) === "task" ? "" : t));
     window.addEventListener("wh-task-started", done);
     return () => window.removeEventListener("wh-task-started", done);
   }, [d.id]);
@@ -1530,7 +2739,10 @@ const Composer = forwardRef<HTMLTextAreaElement, { d: Docket; onDone: () => void
     if ((!t && !tray.length) || busy || !trayOk.ok) return;
     setBusy(true);
     const sending = tray;
-    post<ComposeResult>(`/api/dockets/${encodeURIComponent(d.id)}/compose`, { text: t, images: refsOf(sending) }).then(
+    post<ComposeResult>(`/api/dockets/${encodeURIComponent(d.id)}/compose`, {
+      text: t,
+      images: refsOf(sending),
+    }).then(
       (r) => {
         setBusy(false);
         // Kept on the docket now: the images that went leave the tray, whatever the command was.
@@ -1538,7 +2750,8 @@ const Composer = forwardRef<HTMLTextAreaElement, { d: Docket; onDone: () => void
         release(sending);
         setTray((now) => now.filter((x) => !went.has(x.id)));
         // A task's text stays until its dialog starts the agent: cancelling it loses nothing.
-        if (r.did === "task") hub.setDialog({ kind: "agent", id: d.id, prompt: r.prompt });
+        if (r.did === "task")
+          hub.setDialog({ kind: "agent", id: d.id, prompt: r.prompt });
         else setText("");
         const said = composeToast(r);
         if (said) toast(said.text, said.error ? "error" : undefined);
@@ -1551,9 +2764,12 @@ const Composer = forwardRef<HTMLTextAreaElement, { d: Docket; onDone: () => void
     <div
       className={`composer${dragging ? " dropping" : ""}`}
       onDragOver={(e) => {
-        if (Array.from(e.dataTransfer.items).some((i) => i.kind === "file")) (e.preventDefault(), setDragging(true));
+        if (Array.from(e.dataTransfer.items).some((i) => i.kind === "file"))
+          (e.preventDefault(), setDragging(true));
       }}
-      onDragLeave={(e) => e.currentTarget.contains(e.relatedTarget as Node) || setDragging(false)}
+      onDragLeave={(e) =>
+        e.currentTarget.contains(e.relatedTarget as Node) || setDragging(false)
+      }
       onDrop={(e) => {
         const files = imageFiles(e.dataTransfer);
         setDragging(false);
@@ -1564,7 +2780,11 @@ const Composer = forwardRef<HTMLTextAreaElement, { d: Docket; onDone: () => void
     >
       {hasAgent && (
         <div className="composer-mode">
-          <span className="composer-mode-seg" role="tablist" aria-label="Composer target">
+          <span
+            className="composer-mode-seg"
+            role="tablist"
+            aria-label="Composer target"
+          >
             <button
               type="button"
               role="tab"
@@ -1587,9 +2807,19 @@ const Composer = forwardRef<HTMLTextAreaElement, { d: Docket; onDone: () => void
         </div>
       )}
       {sugg.length > 0 && (
-        <div className="compose-sugg" role="listbox" aria-label="Commands and agents">
+        <div
+          className="compose-sugg"
+          role="listbox"
+          aria-label="Commands and agents"
+        >
           {sugg.map((s, i) => (
-            <button key={s.label} role="option" aria-selected={i === pick % sugg.length} className={i === pick % sugg.length ? "on" : ""} onMouseDown={(e) => (e.preventDefault(), complete(s))}>
+            <button
+              key={s.label}
+              role="option"
+              aria-selected={i === pick % sugg.length}
+              className={i === pick % sugg.length ? "on" : ""}
+              onMouseDown={(e) => (e.preventDefault(), complete(s))}
+            >
               <span className="mono-s">{s.label}</span>
               <span className="muted small">{s.sub}</span>
             </button>
@@ -1613,17 +2843,40 @@ const Composer = forwardRef<HTMLTextAreaElement, { d: Docket; onDone: () => void
           add(files);
         }}
         onKeyDown={(e) => {
-          if (sugg.length && (e.key === "Tab" || (e.key === "Enter" && !e.metaKey && !e.ctrlKey && !e.shiftKey))) return (e.preventDefault(), complete(sugg[pick % sugg.length]));
-          if (sugg.length && (e.key === "ArrowDown" || e.key === "ArrowUp")) return (e.preventDefault(), setPick((p) => (p + (e.key === "ArrowDown" ? 1 : sugg.length - 1)) % sugg.length));
-          if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) return (e.preventDefault(), send());
-          if (e.key === "Escape") return (e.currentTarget.blur(), e.stopPropagation());
+          if (
+            sugg.length &&
+            (e.key === "Tab" ||
+              (e.key === "Enter" && !e.metaKey && !e.ctrlKey && !e.shiftKey))
+          )
+            return (e.preventDefault(), complete(sugg[pick % sugg.length]));
+          if (sugg.length && (e.key === "ArrowDown" || e.key === "ArrowUp"))
+            return (
+              e.preventDefault(),
+              setPick(
+                (p) =>
+                  (p + (e.key === "ArrowDown" ? 1 : sugg.length - 1)) %
+                  sugg.length,
+              )
+            );
+          if (e.key === "Enter" && (e.metaKey || e.ctrlKey))
+            return (e.preventDefault(), send());
+          if (e.key === "Escape")
+            return (e.currentTarget.blur(), e.stopPropagation());
           markdownKeys(e);
         }}
       />
       <ImageTray tray={tray} set={setTray} disabled={busy} />
-      {staleWhy && !warn && <div className="stale-note composer-stale">{staleWhy}</div>}
+      {staleWhy && !warn && (
+        <div className="stale-note composer-stale">{staleWhy}</div>
+      )}
       <div className="composer-bar">
-        <button className="icon-btn" title="Add images: or paste or drop them here" aria-label="Add images" disabled={busy} onClick={() => picker.current?.click()}>
+        <button
+          className="icon-btn"
+          title="Add images: or paste or drop them here"
+          aria-label="Add images"
+          disabled={busy}
+          onClick={() => picker.current?.click()}
+        >
           <IconPaperclip size={15} />
         </button>
         <input
@@ -1637,7 +2890,9 @@ const Composer = forwardRef<HTMLTextAreaElement, { d: Docket; onDone: () => void
             e.target.value = "";
           }}
         />
-        <span className={warn || !trayOk.ok ? "small compose-warn" : "muted small"}>
+        <span
+          className={warn || !trayOk.ok ? "small compose-warn" : "muted small"}
+        >
           {warn?.text ??
             trayOk.why ??
             (tray.length
@@ -1647,7 +2902,17 @@ const Composer = forwardRef<HTMLTextAreaElement, { d: Docket; onDone: () => void
                 : composeHint(kind, d.id))}
         </span>
         <span className="spacer" />
-        <button className="btn btn-primary btn-small" disabled={(!text.trim() && !tray.length) || busy || !!warn?.blocked || !trayOk.ok} title={warn?.blocked ? warn.text : undefined} onClick={send}>
+        <button
+          className="btn btn-primary btn-small"
+          disabled={
+            (!text.trim() && !tray.length) ||
+            busy ||
+            !!warn?.blocked ||
+            !trayOk.ok
+          }
+          title={warn?.blocked ? warn.text : undefined}
+          onClick={send}
+        >
           {composeButton(kind)} <Kbd>⌘↩</Kbd>
         </button>
       </div>
@@ -1663,16 +2928,25 @@ function SharedProps({ d }: { d: Docket }) {
   if (d.shared_as)
     return (
       <Prop label="Shared as">
-        <a className="prop-btn" href={`#/d/${d.shared_as}`} title="This docket went on the workspace; it continues there">
+        <a
+          className="prop-btn"
+          href={`#/d/${d.shared_as}`}
+          title="This docket went on the workspace; it continues there"
+        >
           <span className="prop-text">{d.shared_as}</span>
         </a>
       </Prop>
     );
   if (!d.owners?.length || !me) return null;
   const on = d.owners.includes(me) || (d.members ?? []).includes(me);
-  const theirs = (d.agents ?? []).filter((a) => a.on && a.member && a.member !== me);
+  const theirs = (d.agents ?? []).filter(
+    (a) => a.on && a.member && a.member !== me,
+  );
   const join = () =>
-    post(`/api/team/dockets/${encodeURIComponent(d.id)}/people`, { handle: me, role: "member" }).then(
+    post(`/api/team/dockets/${encodeURIComponent(d.id)}/people`, {
+      handle: me,
+      role: "member",
+    }).then(
       () => (toast(`You're on ${d.id}`), hub.reload()),
       (e: Error) => toast(e.message, "error"),
     );
@@ -1699,7 +2973,11 @@ function SharedProps({ d }: { d: Docket }) {
       </Prop>
       {!on && (
         <Prop label="">
-          <button className="prop-btn muted" onClick={join} title="Put yourself on this docket as a member">
+          <button
+            className="prop-btn muted"
+            onClick={join}
+            title="Put yourself on this docket as a member"
+          >
             <span className="prop-text">Join as a member</span>
           </button>
         </Prop>
@@ -1708,7 +2986,11 @@ function SharedProps({ d }: { d: Docket }) {
         <Prop label="Agents">
           <span className="prop-val">
             {theirs.map((a) => (
-              <span key={`${a.member}/${a.block}`} className="prop-text" title={`On ${a.member}'s Mac. Reach them with wh send --to @${d.id}`}>
+              <span
+                key={`${a.member}/${a.block}`}
+                className="prop-text"
+                title={`On ${a.member}'s Mac. Reach them with wh send --to @${d.id}`}
+              >
                 {a.member}'s {appName(a.app)}
                 {a.role ? ` · ${a.role}` : ""}
               </span>

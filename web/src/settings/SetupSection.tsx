@@ -1,6 +1,15 @@
 import { useState, type ReactNode } from "react";
 import type { ApiError } from "../api";
-import { IconBell, IconDownload, IconGlobe, IconHook, IconMemory, IconMoon, IconTeam, IconTerminal } from "../icons";
+import {
+  IconBell,
+  IconDownload,
+  IconGlobe,
+  IconHook,
+  IconMemory,
+  IconMoon,
+  IconTeam,
+  IconTerminal,
+} from "../icons";
 import { useToast } from "../ui";
 import {
   installMemoryModel,
@@ -46,7 +55,15 @@ function SectionShell({
 
 // ---- Memory ----
 
-export function MemorySection({ c, entries, lockReason }: { c: RegistryCtx; entries: SchemaEntry[]; lockReason?: string | null }) {
+export function MemorySection({
+  c,
+  entries,
+  lockReason,
+}: {
+  c: RegistryCtx;
+  entries: SchemaEntry[];
+  lockReason?: string | null;
+}) {
   const toast = useToast();
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
@@ -59,7 +76,11 @@ export function MemorySection({ c, entries, lockReason }: { c: RegistryCtx; entr
     installMemoryModel().then(
       (r) => {
         setBusy(false);
-        toast(r.installed ? "Embedding model is already installed" : "Started downloading the local embedding model");
+        toast(
+          r.installed
+            ? "Embedding model is already installed"
+            : "Started downloading the local embedding model",
+        );
         c.reloadAll();
       },
       (e: ApiError) => {
@@ -83,8 +104,14 @@ export function MemorySection({ c, entries, lockReason }: { c: RegistryCtx; entr
             <div className="set-card-title-row">
               <IconMemory size={14} />
               <span className="set-card-title">Local embedding model</span>
-              <span className={`set-status-pill ${mem.model_installed ? "ok" : mem.model_downloading ? "warn" : "off"}`}>
-                {mem.model_installed ? "Installed" : mem.model_downloading ? "Downloading..." : "Not downloaded"}
+              <span
+                className={`set-status-pill ${mem.model_installed ? "ok" : mem.model_downloading ? "warn" : "off"}`}
+              >
+                {mem.model_installed
+                  ? "Installed"
+                  : mem.model_downloading
+                    ? "Downloading..."
+                    : "Not downloaded"}
               </span>
             </div>
             {!mem.model_installed && (
@@ -94,12 +121,17 @@ export function MemorySection({ c, entries, lockReason }: { c: RegistryCtx; entr
                 disabled={busy || mem.model_downloading}
                 onClick={downloadModel}
               >
-                <IconDownload size={12} /> {mem.model_downloading || busy ? "Downloading..." : "Download model"}
+                <IconDownload size={12} />{" "}
+                {mem.model_downloading || busy
+                  ? "Downloading..."
+                  : "Download model"}
               </button>
             )}
           </div>
           <div className="set-sentence">
-            <span className="mono-s">{mem.model}</span> in <span className="mono-s">{mem.model_dir}</span>. Used to rank memories locally by meaning.
+            <span className="mono-s">{mem.model}</span> in{" "}
+            <span className="mono-s">{mem.model_dir}</span>. Used to rank
+            memories locally by meaning.
           </div>
           {mem.model_error && <div className="set-err">{mem.model_error}</div>}
           {err && <div className="set-err">{err}</div>}
@@ -119,7 +151,15 @@ function hostOf(endpoint: string): string {
   }
 }
 
-export function NotificationsSection({ c, entries, lockReason }: { c: RegistryCtx; entries: SchemaEntry[]; lockReason?: string | null }) {
+export function NotificationsSection({
+  c,
+  entries,
+  lockReason,
+}: {
+  c: RegistryCtx;
+  entries: SchemaEntry[];
+  lockReason?: string | null;
+}) {
   const toast = useToast();
   const [busy, setBusy] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -165,12 +205,15 @@ export function NotificationsSection({ c, entries, lockReason }: { c: RegistryCt
       lockReason={lockReason}
     >
       <RegistryRows c={c} entries={entries} />
+      {push?.route && <div className="set-sentence">{push.route}</div>}
       {push && (
         <div className="set-card set-setup-card">
           <div className="set-card-head">
             <div className="set-card-title-row">
               <IconBell size={14} />
-              <span className="set-card-title">Phone web push subscriptions</span>
+              <span className="set-card-title">
+                Phone web push subscriptions
+              </span>
               <span className="view-count">{push.count}</span>
             </div>
             {push.count > 0 && (
@@ -185,17 +228,27 @@ export function NotificationsSection({ c, entries, lockReason }: { c: RegistryCt
             )}
           </div>
           {push.subscriptions.length === 0 ? (
-            <div className="set-sentence">No phones subscribed to web push yet. Open Wheelhouse over your tailnet on your phone to subscribe.</div>
+            <div className="set-sentence">
+              No phones subscribed to web push yet. Open Wheelhouse over your
+              tailnet on your phone to subscribe.
+            </div>
           ) : (
             <div className="set-sub-list">
               {push.subscriptions.map((sub) => (
                 <div key={sub.endpoint} className="set-sub-row">
                   <div className="set-sub-main">
-                    <span className="set-sub-agent">{sub.agent || hostOf(sub.endpoint)}</span>
-                    <span className="mono-s muted set-sub-ep" title={sub.endpoint}>
+                    <span className="set-sub-agent">
+                      {sub.agent || hostOf(sub.endpoint)}
+                    </span>
+                    <span
+                      className="mono-s muted set-sub-ep"
+                      title={sub.endpoint}
+                    >
                       {hostOf(sub.endpoint)}
                       {sub.last_ok ? ` · last ok ${sub.last_ok}` : ""}
-                      {sub.failures > 0 ? ` · ${sub.failures} failure${sub.failures === 1 ? "" : "s"}` : ""}
+                      {sub.failures > 0
+                        ? ` · ${sub.failures} failure${sub.failures === 1 ? "" : "s"}`
+                        : ""}
                     </span>
                   </div>
                   <button
@@ -219,7 +272,15 @@ export function NotificationsSection({ c, entries, lockReason }: { c: RegistryCt
 
 // ---- Costs ----
 
-export function CostsSection({ c, entries, lockReason }: { c: RegistryCtx; entries: SchemaEntry[]; lockReason?: string | null }) {
+export function CostsSection({
+  c,
+  entries,
+  lockReason,
+}: {
+  c: RegistryCtx;
+  entries: SchemaEntry[];
+  lockReason?: string | null;
+}) {
   return (
     <SectionShell
       id="costs"
@@ -234,7 +295,15 @@ export function CostsSection({ c, entries, lockReason }: { c: RegistryCtx; entri
 
 // ---- Setup ----
 
-export function SetupSection({ c, entries, lockReason }: { c: RegistryCtx; entries: SchemaEntry[]; lockReason?: string | null }) {
+export function SetupSection({
+  c,
+  entries,
+  lockReason,
+}: {
+  c: RegistryCtx;
+  entries: SchemaEntry[];
+  lockReason?: string | null;
+}) {
   const toast = useToast();
   const [busy, setBusy] = useState<string | null>(null);
   const [errs, setErrs] = useState<Record<string, string>>({});
@@ -254,7 +323,11 @@ export function SetupSection({ c, entries, lockReason }: { c: RegistryCtx; entri
     runSetupHooks(action).then(
       () => {
         setBusy(null);
-        toast(action === "install" ? "Installed agent hooks" : "Removed agent hooks");
+        toast(
+          action === "install"
+            ? "Installed agent hooks"
+            : "Removed agent hooks",
+        );
         c.reloadAll();
       },
       (e: ApiError) => {
@@ -270,7 +343,11 @@ export function SetupSection({ c, entries, lockReason }: { c: RegistryCtx; entri
     runSetupSkill(action).then(
       () => {
         setBusy(null);
-        toast(action === "install" ? "Installed Wheelhouse agent skill" : "Removed Wheelhouse agent skill");
+        toast(
+          action === "install"
+            ? "Installed Wheelhouse agent skill"
+            : "Removed Wheelhouse agent skill",
+        );
         c.reloadAll();
       },
       (e: ApiError) => {
@@ -286,7 +363,11 @@ export function SetupSection({ c, entries, lockReason }: { c: RegistryCtx; entri
     runSetupTailnet(action).then(
       () => {
         setBusy(null);
-        toast(action === "publish" ? "Published Wheelhouse over Tailscale" : "Stopped publishing over Tailscale");
+        toast(
+          action === "publish"
+            ? "Published Wheelhouse over Tailscale"
+            : "Stopped publishing over Tailscale",
+        );
         c.reloadAll();
       },
       (e: ApiError) => {
@@ -299,7 +380,11 @@ export function SetupSection({ c, entries, lockReason }: { c: RegistryCtx; entri
   const hooksLock = setupActionLockReason(setup?.hooks?.disabled_reason);
   const skillLock = setupActionLockReason(setup?.skill?.disabled_reason);
   const tailnetLock = setupActionLockReason(setup?.tailnet?.disabled_reason);
-  const hooksComplete = Boolean(setup?.hooks?.claude && setup?.hooks?.agy && (!setup?.hooks?.pi_present || setup?.hooks?.pi));
+  const hooksComplete = Boolean(
+    setup?.hooks?.claude &&
+    setup?.hooks?.agy &&
+    (!setup?.hooks?.pi_present || setup?.hooks?.pi),
+  );
 
   return (
     <SectionShell
@@ -318,7 +403,9 @@ export function SetupSection({ c, entries, lockReason }: { c: RegistryCtx; entri
               <div className="set-card-title-row">
                 <IconHook size={14} />
                 <span className="set-card-title">Agent hooks</span>
-                <span className={`set-status-pill ${setup.hooks.installed ? "ok" : "off"}`}>
+                <span
+                  className={`set-status-pill ${setup.hooks.installed ? "ok" : "off"}`}
+                >
                   {setup.hooks.installed ? "Installed" : "Not installed"}
                 </span>
               </div>
@@ -331,7 +418,11 @@ export function SetupSection({ c, entries, lockReason }: { c: RegistryCtx; entri
                     title={hooksLock ?? undefined}
                     onClick={() => runHooks("install")}
                   >
-                    {busy === "hooks.install" ? "Installing..." : setup.hooks.installed ? "Reinstall" : "Install"}
+                    {busy === "hooks.install"
+                      ? "Installing..."
+                      : setup.hooks.installed
+                        ? "Reinstall"
+                        : "Install"}
                   </button>
                 )}
                 {setup.hooks.installed && (
@@ -348,18 +439,27 @@ export function SetupSection({ c, entries, lockReason }: { c: RegistryCtx; entri
               </div>
             </div>
             <div className="set-setup-kv">
-              <span>Claude Code: {setup.hooks.claude ? "installed" : "not installed"}</span>
+              <span>
+                Claude Code:{" "}
+                {setup.hooks.claude ? "installed" : "not installed"}
+              </span>
               <span className="mono-s muted">{setup.hooks.claude_path}</span>
-              <span>Antigravity: {setup.hooks.agy ? "installed" : "not installed"}</span>
+              <span>
+                Antigravity: {setup.hooks.agy ? "installed" : "not installed"}
+              </span>
               <span className="mono-s muted">{setup.hooks.agy_path}</span>
               {setup.hooks.pi_present && (
                 <>
-                  <span>Pi: {setup.hooks.pi ? "installed" : "not installed"}</span>
+                  <span>
+                    Pi: {setup.hooks.pi ? "installed" : "not installed"}
+                  </span>
                   <span className="mono-s muted">{setup.hooks.pi_path}</span>
                 </>
               )}
             </div>
-            {hooksLock && <div className="set-disabled-reason">{hooksLock}</div>}
+            {hooksLock && (
+              <div className="set-disabled-reason">{hooksLock}</div>
+            )}
             {errs.hooks && <div className="set-err">{errs.hooks}</div>}
           </div>
 
@@ -368,7 +468,9 @@ export function SetupSection({ c, entries, lockReason }: { c: RegistryCtx; entri
             <div className="set-card-head">
               <div className="set-card-title-row">
                 <span className="set-card-title">Wheelhouse skill</span>
-                <span className={`set-status-pill ${setup.skill.installed ? "ok" : "off"}`}>
+                <span
+                  className={`set-status-pill ${setup.skill.installed ? "ok" : "off"}`}
+                >
                   {setup.skill.installed ? "Installed" : "Not installed"}
                 </span>
               </div>
@@ -399,25 +501,38 @@ export function SetupSection({ c, entries, lockReason }: { c: RegistryCtx; entri
             </div>
             <div className="set-sentence">
               <span className="mono-s">{setup.skill.path}</span>
-              {setup.skill.linked.length > 0 && ` · linked in ${setup.skill.linked.join(", ")}`}
+              {setup.skill.linked.length > 0 &&
+                ` · linked in ${setup.skill.linked.join(", ")}`}
             </div>
-            {skillLock && <div className="set-disabled-reason">{skillLock}</div>}
+            {skillLock && (
+              <div className="set-disabled-reason">{skillLock}</div>
+            )}
             {errs.skill && <div className="set-err">{errs.skill}</div>}
           </div>
 
           {/* Keep awake: the toggles are power.* in the rows above; this says what the hub holds now. */}
           {setup.power && (
-            <div className="set-card set-setup-card" data-setting-key="power.status">
+            <div
+              className="set-card set-setup-card"
+              data-setting-key="power.status"
+            >
               <div className="set-card-head">
                 <div className="set-card-title-row">
                   <IconMoon size={14} />
                   <span className="set-card-title">Keep awake</span>
-                  <span className={`set-status-pill ${powerPill(setup.power).tone}`}>{powerPill(setup.power).text}</span>
+                  <span
+                    className={`set-status-pill ${powerPill(setup.power).tone}`}
+                  >
+                    {powerPill(setup.power).text}
+                  </span>
                 </div>
               </div>
               <div className="set-sentence">{setup.power.note}</div>
               {setup.power.locked_by && (
-                <div className="set-disabled-reason">Set by {setup.power.locked_by}: change it there and restart the hub.</div>
+                <div className="set-disabled-reason">
+                  Set by {setup.power.locked_by}: change it there and restart
+                  the hub.
+                </div>
               )}
             </div>
           )}
@@ -428,8 +543,16 @@ export function SetupSection({ c, entries, lockReason }: { c: RegistryCtx; entri
               <div className="set-card-title-row">
                 <IconGlobe size={14} />
                 <span className="set-card-title">Tailnet access</span>
-                <span className={`set-status-pill ${setup.tailnet.published ? "ok" : setup.tailnet.running ? "warn" : "off"}`}>
-                  {setup.tailnet.published ? "Published" : setup.tailnet.running ? "Not published" : setup.tailnet.installed ? "Tailscale offline" : "Tailscale not installed"}
+                <span
+                  className={`set-status-pill ${setup.tailnet.published ? "ok" : setup.tailnet.running ? "warn" : "off"}`}
+                >
+                  {setup.tailnet.published
+                    ? "Published"
+                    : setup.tailnet.running
+                      ? "Not published"
+                      : setup.tailnet.installed
+                        ? "Tailscale offline"
+                        : "Tailscale not installed"}
                 </span>
               </div>
               <div className="set-inline-wrap">
@@ -447,8 +570,15 @@ export function SetupSection({ c, entries, lockReason }: { c: RegistryCtx; entri
                   <button
                     type="button"
                     className="btn btn-small"
-                    disabled={!!busy || !!tailnetLock || !setup.tailnet.installed}
-                    title={tailnetLock ?? (!setup.tailnet.installed ? "Install Tailscale first" : undefined)}
+                    disabled={
+                      !!busy || !!tailnetLock || !setup.tailnet.installed
+                    }
+                    title={
+                      tailnetLock ??
+                      (!setup.tailnet.installed
+                        ? "Install Tailscale first"
+                        : undefined)
+                    }
                     onClick={() => runTailnet("publish")}
                   >
                     {busy === "tailnet.publish" ? "Publishing..." : "Publish"}
@@ -466,7 +596,9 @@ export function SetupSection({ c, entries, lockReason }: { c: RegistryCtx; entri
                 "Serves Wheelhouse over Tailscale HTTPS so you can check work and approve gates from your phone."
               )}
             </div>
-            {tailnetLock && <div className="set-disabled-reason">{tailnetLock}</div>}
+            {tailnetLock && (
+              <div className="set-disabled-reason">{tailnetLock}</div>
+            )}
             {errs.tailnet && <div className="set-err">{errs.tailnet}</div>}
           </div>
 
@@ -476,7 +608,9 @@ export function SetupSection({ c, entries, lockReason }: { c: RegistryCtx; entri
               <div className="set-card-title-row">
                 <IconTeam size={14} />
                 <span className="set-card-title">Team workspace</span>
-                <span className={`set-status-pill ${setup.team.joined ? "ok" : "off"}`}>
+                <span
+                  className={`set-status-pill ${setup.team.joined ? "ok" : "off"}`}
+                >
                   {setup.team.joined ? "Joined" : "Not joined"}
                 </span>
               </div>
@@ -484,7 +618,8 @@ export function SetupSection({ c, entries, lockReason }: { c: RegistryCtx; entri
             <div className="set-sentence">
               {setup.team.joined ? (
                 <>
-                  <strong>{setup.team.name}</strong> as <span className="mono-s">{setup.team.me}</span>
+                  <strong>{setup.team.name}</strong> as{" "}
+                  <span className="mono-s">{setup.team.me}</span>
                   {setup.team.url ? (
                     <>
                       {" "}
@@ -559,12 +694,22 @@ export function LuaAndFilesSection({
           <dt>build.lua</dt>
           <dd className="mono-s">
             {s.build.lua}
-            {!s.build.lua_exists && <span className="muted"> · not there: Build uses settings.json and defaults</span>}
+            {!s.build.lua_exists && (
+              <span className="muted">
+                {" "}
+                · not there: Build uses settings.json and defaults
+              </span>
+            )}
           </dd>
           <dt>review.lua</dt>
           <dd className="mono-s">
             {s.review.lua}
-            {!s.review.lua_exists && <span className="muted"> · not there: Review uses settings.json</span>}
+            {!s.review.lua_exists && (
+              <span className="muted">
+                {" "}
+                · not there: Review uses settings.json
+              </span>
+            )}
           </dd>
           <dt>What you replaced</dt>
           <dd className="mono-s">{s.history}</dd>
@@ -598,7 +743,10 @@ export function HubSection({ entries }: { entries: SchemaEntry[] }) {
             </thead>
             <tbody>
               {entries.map((e) => {
-                const val = e.value === null || e.value === undefined || e.value === "" ? "(not set)" : String(e.value);
+                const val =
+                  e.value === null || e.value === undefined || e.value === ""
+                    ? "(not set)"
+                    : String(e.value);
                 return (
                   <tr key={e.key} data-setting-key={e.key}>
                     <td>
@@ -608,7 +756,9 @@ export function HubSection({ entries }: { entries: SchemaEntry[] }) {
                     <td className="mono-s muted">{e.env ?? ""}</td>
                     <td className="mono-s set-hub-val">{val}</td>
                     <td>
-                      <span className={`set-meta-badge ${e.source === "env" ? "env" : ""}`}>
+                      <span
+                        className={`set-meta-badge ${e.source === "env" ? "env" : ""}`}
+                      >
                         {e.source === "env" ? "env" : "default"}
                       </span>
                     </td>

@@ -176,6 +176,11 @@
   width: 100%;
 }
 
+/* The phone's centred action rows never centre a message card: it reads from the left. */
+.inbox-actions.inbox-msg-wrap {
+  align-items: stretch;
+}
+
 .msg-body-preview {
   color: var(--text-2);
   font-size: 12.5px;

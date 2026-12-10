@@ -1,10 +1,19 @@
 import { useEffect, useRef, useState } from "react";
 import { appName, appOfName, type Msg } from "./api";
+import { waitingOn, type FleetMessage } from "./fleet";
 import { AppAvatar, HubAvatar, IconExternal } from "./icons";
 import { onThisMac } from "./Pane";
 import { agoLong, useHub } from "./live";
 import { Kbd, Prose, useToast } from "./ui";
-import { UNDO_MS, bodyPreview, cancelDelayedAction, isDiscardOption, isReviseOption, scheduleDelayedAction, usePendingActions } from "./undo";
+import {
+  UNDO_MS,
+  bodyPreview,
+  cancelDelayedAction,
+  isDiscardOption,
+  isReviseOption,
+  scheduleDelayedAction,
+  usePendingActions,
+} from "./undo";
 
 export const discardActionKey = (id: number) => `discard:m:${id}`;
 
@@ -134,9 +143,15 @@ export function MessageCard({
   return (
     <div className="msg-card">
       <div className="msg-head">
-        {m.from === "wheelhouse" ? <HubAvatar size={18} /> : <AppAvatar app={appOfName(m.from_app)} size={18} />}
+        {m.from === "wheelhouse" ? (
+          <HubAvatar size={18} />
+        ) : (
+          <AppAvatar app={appOfName(m.from_app)} size={18} />
+        )}
         <strong>{msgFrom(m)}</strong>
-        <span className="muted">{m.options.length ? "asks you" : "wrote to you"}</span>
+        <span className="muted">
+          {m.options.length ? "asks you" : "wrote to you"}
+        </span>
         {m.subject && <span className="msg-subject">· {m.subject}</span>}
         <span className="spacer" />
         <span className="act-time">{agoLong(m.created_at)}</span>
@@ -152,9 +167,17 @@ export function MessageCard({
       {m.preview && (
         <div className="msg-preview">
           {m.preview.down ? (
-            <span className="muted small">The preview is down: {m.preview.down}.</span>
+            <span className="muted small">
+              The preview is down: {m.preview.down}.
+            </span>
           ) : (
-            <a className="btn btn-small btn-primary" href={onThisMac() ? m.preview.local : m.preview.url} target="_blank" rel="noreferrer" onClick={(e) => e.stopPropagation()}>
+            <a
+              className="btn btn-small btn-primary"
+              href={onThisMac() ? m.preview.local : m.preview.url}
+              target="_blank"
+              rel="noreferrer"
+              onClick={(e) => e.stopPropagation()}
+            >
               Open preview <IconExternal size={11} />
             </a>
           )}
@@ -186,7 +209,11 @@ export function MessageCard({
                   answer(o);
                 }}
               >
-                {isPendingDiscard ? "Discarding… Undo" : busy === o ? "Sending…" : o}
+                {isPendingDiscard
+                  ? "Discarding… Undo"
+                  : busy === o
+                    ? "Sending…"
+                    : o}
               </button>
             );
           })}
@@ -300,18 +327,31 @@ export function MessageCard({
         <div className="msg-reply">
           <textarea
             ref={replyRef}
-            placeholder={m.options.length ? "Add words to your choice, or answer in your own…" : `Reply to ${msgFrom(m)}…`}
+            placeholder={
+              m.options.length
+                ? "Add words to your choice, or answer in your own…"
+                : `Reply to ${msgFrom(m)}…`
+            }
             value={text}
             rows={1}
             onChange={(e) => setText(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) (e.preventDefault(), answer());
+              if (e.key === "Enter" && (e.metaKey || e.ctrlKey))
+                (e.preventDefault(), answer());
             }}
           />
-          <button className="btn btn-small" disabled={!text.trim() || !!busy} onClick={() => answer()}>
+          <button
+            className="btn btn-small"
+            disabled={!text.trim() || !!busy}
+            onClick={() => answer()}
+          >
             Reply <Kbd>⌘↩</Kbd>
           </button>
-          <button className="btn btn-small btn-ghost" onClick={() => hub.fileMessage(m.id)} title="File it without answering">
+          <button
+            className="btn btn-small btn-ghost"
+            onClick={() => hub.fileMessage(m.id)}
+            title="File it without answering"
+          >
             Done
           </button>
         </div>
@@ -320,6 +360,150 @@ export function MessageCard({
   );
 }
 
-export const msgTitle = (m: Msg) => m.subject || m.body.split("\n").find((l) => l.trim())?.trim() || `Message #${m.id}`;
+export const msgTitle = (m: Msg) =>
+  m.subject ||
+  m.body
+    .split("\n")
+    .find((l) => l.trim())
+    ?.trim() ||
+  `Message #${m.id}`;
 export const msgFrom = (m: Msg) =>
-  m.from === "wheelhouse" ? "Wheelhouse" : m.from_member ? `${m.from_member}'s ${m.from_app || "agent"}` : m.from_app || appName(m.from);
+  m.from === "wheelhouse"
+    ? "Wheelhouse"
+    : m.from_member
+      ? `${m.from_member}'s ${m.from_app || "agent"}`
+      : m.from_app || appName(m.from);
+
+/** An agent's message to you on another Mac: answered from here through that
+ * Mac's hub, at once; while it's asleep, shown greyed with nothing to press. */
+export function FleetMessageCard({
+  m,
+  compact,
+}: {
+  m: FleetMessage;
+  compact?: boolean;
+}) {
+  const hub = useHub();
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState<string | null>(null);
+  const [replying, setReplying] = useState(!compact);
+  const shut = m.answers === false;
+  const off = !!m.away || shut || !!busy;
+  const send = (choice?: string) => {
+    if (off || (!choice && !text.trim())) return;
+    setBusy(choice ?? "reply");
+    hub
+      .replyThere(m, text, choice)
+      .then(
+        () => setText(""),
+        () => {},
+      )
+      .finally(() => setBusy(null));
+  };
+  const from = `${m.from_app ? appName(m.from_app) : m.from} on ${m.node}`;
+  const stop = (e: {
+    preventDefault: () => void;
+    stopPropagation: () => void;
+  }) => {
+    e.preventDefault();
+    e.stopPropagation();
+  };
+  return (
+    <div className={`msg-card${m.away ? " msg-away" : ""}`}>
+      <div className="msg-head">
+        <AppAvatar app={appOfName(m.from_app ?? undefined)} size={18} />
+        <strong>{from}</strong>
+        <span className="muted">
+          {m.options.length ? "asks you" : "wrote to you"}
+        </span>
+        {m.subject && <span className="msg-subject">· {m.subject}</span>}
+        <span className="spacer" />
+        <span className="node-chip">{m.node}</span>
+        {m.created_at && (
+          <span className="act-time">{agoLong(m.created_at)}</span>
+        )}
+      </div>
+      {compact ? (
+        <div className="msg-body-preview">{bodyPreview(m.body, 3)}</div>
+      ) : (
+        <div className="msg-body">
+          <Prose text={m.body} />
+        </div>
+      )}
+      {m.cut && (
+        <div className="muted small">
+          Cut short here: read it whole on {m.node}.
+        </div>
+      )}
+      {m.away && (
+        <div className="inbox-stale-note">
+          {waitingOn(m.node)}: you can answer once it's back.
+        </div>
+      )}
+      {shut && !m.away && (
+        <div className="inbox-stale-note">
+          {m.node} doesn't take this Mac's answers: answer it on {m.node}, or
+          add this Mac to fleet.answer in its settings.
+        </div>
+      )}
+      {m.options.length > 0 && (
+        <div className="msg-options">
+          {m.options.map((o, i) => (
+            <button
+              key={o}
+              className={`btn btn-small${i === 0 ? " btn-approve" : ""}`}
+              disabled={off}
+              onClick={(e) => {
+                stop(e);
+                send(o);
+              }}
+            >
+              {busy === o ? "Sending…" : o}
+            </button>
+          ))}
+        </div>
+      )}
+      {compact && !replying && !m.away && (
+        <span className="inbox-msg-inline-bar">
+          <button
+            type="button"
+            className="btn btn-small"
+            onClick={(e) => {
+              stop(e);
+              setReplying(true);
+            }}
+          >
+            Reply
+          </button>
+        </span>
+      )}
+      {replying && !m.away && (
+        <div className="msg-reply" onClick={stop}>
+          <textarea
+            placeholder={
+              m.options.length
+                ? "Add words to your choice, or answer in your own…"
+                : `Reply to ${from}…`
+            }
+            value={text}
+            rows={compact ? 2 : 1}
+            onChange={(e) => setText(e.target.value)}
+            onKeyDown={(e) => {
+              e.stopPropagation();
+              if (e.key === "Enter" && (e.metaKey || e.ctrlKey))
+                (e.preventDefault(), send());
+              else if (e.key === "Escape" && compact) setReplying(false);
+            }}
+          />
+          <button
+            className="btn btn-small"
+            disabled={off || !text.trim()}
+            onClick={() => send()}
+          >
+            {busy === "reply" ? "Sending…" : "Reply"} <Kbd>⌘↩</Kbd>
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}

@@ -27,13 +27,21 @@ struct InboxItem: Identifiable, Hashable {
     var agent: DocketAgent? = nil
     /// What it's doing: the prompt it waits on.
     var live: Live? = nil
+    /// An agent's message to you on another Mac.
+    var fleetMsg: FleetMessage? = nil
+    /// A review on another Mac that needs you: read only here.
+    var fleetReview: FleetReview? = nil
+    /// The other Mac it's on, when it's another Mac's.
+    var node: String? = nil
+    /// That Mac isn't heard from: greyed, nothing to press.
+    var away: Bool { fleetMsg?.away == true || fleetReview?.away == true || live?.away == true }
 
     /// Which agent, when its docket has more than one on it.
     var who: String? { docket?.several == true ? agent?.label : nil }
     /// The block to act on: nil means the docket's lead.
     var block: String? { agent?.block }
 
-    static func == (a: InboxItem, b: InboxItem) -> Bool { a.id == b.id && a.line == b.line && a.docket == b.docket && a.msg == b.msg && a.pr == b.pr && a.live == b.live }
+    static func == (a: InboxItem, b: InboxItem) -> Bool { a.id == b.id && a.line == b.line && a.docket == b.docket && a.msg == b.msg && a.pr == b.pr && a.live == b.live && a.fleetMsg == b.fleetMsg && a.fleetReview == b.fleetReview && a.node == b.node }
     func hash(into h: inout Hasher) { h.combine(id) }
 }
 
@@ -554,25 +562,37 @@ final class Store {
             let what = a.kind == "ready" ? [draftLine(p) ?? a.text, p.waitsWhy.map { "waits for you: \($0)" }].compactMap { $0 }.joined(separator: " · ") : a.text
             items.append(InboxItem(kind: .review, docket: d, docketId: p.docket ?? p.key, title: d?.title ?? "Review \(p.key)\(p.title.map { ": \($0)" } ?? "")", line: "\(attention[a.kind] ?? "Needs you") (round \(a.round)): \(what)", at: p.updatedAt, msg: nil, pr: p, id: "rv:\(p.fullKey)"))
         }
+        for r in state.fleetReviews {
+            let d = state.byId[r.docket]
+            let round = r.round.map { " (round \($0))" } ?? ""
+            let line = "\(r.kind.flatMap { attention[$0] } ?? "Needs you")\(round): \(r.text ?? r.title ?? "") · answer on \(r.node)"
+            items.append(InboxItem(kind: .review, docket: d, docketId: r.docket, title: d?.title ?? "Review \(r.key ?? r.docket)\(r.title.map { ": \($0)" } ?? "")", line: line, at: r.updatedAt, msg: nil, pr: nil, id: r.id, fleetReview: r, node: r.node))
+        }
         for m in state.messages {
             let d = m.docket.flatMap { state.byId[$0] }
             items.append(InboxItem(kind: .message, docket: d, docketId: m.docket ?? "#\(m.id)", title: d?.title ?? m.title, line: "\(m.who): \(m.title)", at: m.createdAt, msg: m, pr: nil, id: "m\(m.id)"))
         }
+        for m in state.fleetMessages {
+            let d = state.byId[m.docket]
+            items.append(InboxItem(kind: .message, docket: d, docketId: m.docket, title: d?.title ?? m.docketTitle ?? m.title, line: "\(m.who): \(m.title)", at: m.createdAt, msg: nil, pr: nil, id: m.id, fleetMsg: m, node: m.node))
+        }
         // One for each agent that needs you, not one for each docket: the
         // lead's is the docket's own (its id), the others' are by block.
+        let presence = state.j["presence"]
         for d in state.dockets {
+            let node = Fleet.node(of: d.id, presence: presence)
             for (i, (a, l)) in d.lives.enumerated() {
                 let id = i == 0 ? d.id : "\(d.id)@\(a?.block ?? "\(i)")"
                 let name = a.map { d.several ? $0.label : appName($0.app) } ?? appName(d.agent?.app)
                 switch l.state {
                 case .blocked:
-                    items.append(InboxItem(kind: .blocked, docket: d, docketId: d.id, title: d.title, line: l.msg ?? "\(name) needs you", at: l.since, msg: nil, pr: nil, id: id, agent: a, live: l))
+                    items.append(InboxItem(kind: .blocked, docket: d, docketId: d.id, title: d.title, line: l.msg.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 } ?? l.wordlessAsk(app: a?.app) ?? "\(name) needs you", at: l.since, msg: nil, pr: nil, id: id, agent: a, live: l, node: node))
                 case .error where d.isOpen:
-                    items.append(InboxItem(kind: .error, docket: d, docketId: d.id, title: d.title, line: l.msg ?? "Failed", at: l.since, msg: nil, pr: nil, id: id, agent: a, live: l))
+                    items.append(InboxItem(kind: .error, docket: d, docketId: d.id, title: d.title, line: l.msg ?? "Failed", at: l.since, msg: nil, pr: nil, id: id, agent: a, live: l, node: node))
                 case .done where d.isOpen:
                     // The docket's last turn is the lead's, or the only one's.
                     let said = i == 0 ? firstLine(d.lastTurn) : nil
-                    items.append(InboxItem(kind: .done, docket: d, docketId: d.id, title: d.title, line: said ?? "Finished its turn", at: l.since ?? d.updatedAt, msg: nil, pr: nil, id: id, agent: a, live: l))
+                    items.append(InboxItem(kind: .done, docket: d, docketId: d.id, title: d.title, line: said ?? "Finished its turn", at: l.since ?? d.updatedAt, msg: nil, pr: nil, id: id, agent: a, live: l, node: node))
                 default: break
                 }
             }
@@ -788,6 +808,14 @@ final class Store {
 
     /// `?block=B`, for a pane action on one of a docket's agents; nothing
     /// for its lead.
+    /// A fresh mark for one press (32 hex digits), sent with an approve, a
+    /// deny, a pick or a message: the same press sent twice goes into
+    /// another Mac's agent once.
+    nonisolated static func pressNonce() -> String {
+        var rng = SystemRandomNumberGenerator()
+        return (0..<16).map { _ in String(format: "%02x", UInt8.random(in: 0...255, using: &rng)) }.joined()
+    }
+
     nonisolated static func blockQuery(_ block: String?) -> String {
         guard let block, !block.isEmpty else { return "" }
         return "?block=" + (block.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: "-._~"))) ?? block)
@@ -820,7 +848,7 @@ final class Store {
     /// Answer the prompt as it was shown: the hub refuses if what waits in
     /// the pane now is a different prompt.
     func answer(_ id: String, record: String, since: String?, msg: String?, approve: Bool, block: String? = nil) async {
-        var body: [String: Any] = ["record": record, "updated_at": since ?? NSNull(), "msg": msg ?? NSNull()]
+        var body: [String: Any] = ["record": record, "updated_at": since ?? NSNull(), "msg": msg ?? NSNull(), "nonce": Self.pressNonce()]
         if let block, !block.isEmpty { body["block"] = block }
         guard let r = await act("/api/dockets/\(id)/\(approve ? "approve" : "deny")", body) else { return }
         if r["cleared"].bool {
@@ -837,14 +865,16 @@ final class Store {
 
     /// Answer it: the hub checks the pane still shows what you saw.
     func pick(_ id: String, _ body: [String: Any]) async -> JSON? {
-        await act("/api/dockets/\(id)/pick", body)
+        var body = body
+        body["nonce"] = Self.pressNonce()
+        return await act("/api/dockets/\(id)/pick", body)
     }
 
     /// Message an agent on the docket: that block's, or the lead.
     /// `steer`: while it works, send it now, for it to read at its next
     /// step, instead of queuing it for the turn's end.
     func send(_ id: String, _ text: String, block: String? = nil, steer: Bool = false) async -> Bool {
-        var body: [String: Any] = ["text": text, "queue": true, "steer": steer]
+        var body: [String: Any] = ["text": text, "queue": true, "steer": steer, "nonce": Self.pressNonce()]
         if let block, !block.isEmpty { body["block"] = block }
         guard let r = await act("/api/dockets/\(id)/send", body) else { return false }
         if r["steered"].bool { toast("Sent: it reads it at its next step") }
@@ -935,6 +965,16 @@ final class Store {
         if let choice { b["choice"] = choice }
         guard let r = await act("/api/messages/\(m.id)/reply", b) else { return false }
         toast("\(choice.map { "Chose \($0)" } ?? "Replied") · it goes to \(r["to"].str ?? m.who) between turns")
+        return true
+    }
+
+    /// Answer another Mac's agent's message to you: sent to that Mac's hub
+    /// now, never queued.
+    func replyThere(_ m: FleetMessage, _ body: String, choice: String? = nil) async -> Bool {
+        var b: [String: Any] = ["docket": m.docket, "entry": m.entry, "body": body, "nonce": Self.pressNonce()]
+        if let choice { b["choice"] = choice }
+        guard await act("/api/fleet/reply", b) != nil else { return false }
+        toast("\(choice.map { "Chose \($0)" } ?? "Replied") · \(m.node) took it")
         return true
     }
 

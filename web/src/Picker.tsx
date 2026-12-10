@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { get, post, staleReason, type Docket, type Live } from "./api";
+import { get, post, pressNonce, staleReason, type Docket, type Live } from "./api";
 import { useHub } from "./live";
 import { useToast } from "./ui";
 
@@ -120,6 +120,7 @@ export function QuestionPicker({
       n: o?.n,
       label: o?.label,
       text: o?.kind === "other" ? text : undefined,
+      nonce: pressNonce(),
     })
       .then(
         (r) => {

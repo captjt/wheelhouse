@@ -531,6 +531,20 @@ impl DocketState {
         self.agents_on().find_map(|a| a.agent.cwd.as_deref()).or_else(|| self.agents.iter().find_map(|a| a.agent.cwd.as_deref())).or_else(|| self.agent.as_ref()?.cwd.as_deref())
     }
 
+    /// Every folder its agents worked in, with the machine each is on:
+    /// its first agent's and each that joined, on it now or not.
+    pub fn folders(&self) -> Vec<(&str, &str)> {
+        let mut out: Vec<(&str, &str)> = Vec::new();
+        for a in self.agent.iter().chain(self.agents.iter().map(|x| &x.agent)) {
+            if let Some(c) = a.cwd.as_deref()
+                && !out.contains(&(a.host.as_str(), c))
+            {
+                out.push((a.host.as_str(), c));
+            }
+        }
+        out
+    }
+
     /// The agents on the docket now, every member's.
     pub fn agents_on(&self) -> impl Iterator<Item = &DocketAgent> {
         self.agents.iter().filter(|x| x.on())

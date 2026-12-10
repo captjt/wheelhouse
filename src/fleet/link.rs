@@ -56,12 +56,25 @@ pub struct Link {
     /// Each peer's agents on the dockets it serves this hub, as its hub
     /// last said: shown with its dockets, answered there (`super::answer`).
     pub agents: BTreeMap<String, super::answer::Feed>,
+    /// Whether each peer is awake, as last heard (`super::presence`).
+    pub presence: BTreeMap<String, super::presence::Presence>,
     /// Their dockets whose agents changed since `/api/state` last looked:
     /// their rows are made again.
     pub agents_moved: std::collections::BTreeSet<String>,
     /// When each peer last made this Mac say something waits on you: a peer
     /// can't flood the notifications and push.
     pub needs_said: BTreeMap<String, std::collections::VecDeque<std::time::Instant>>,
+    /// When each peer last had a message or a reply typed into one of this
+    /// Mac's panes: a peer can't flood them.
+    pub typed_by: BTreeMap<String, std::collections::VecDeque<std::time::Instant>>,
+    /// The repos of the folders this Mac's dockets were worked in ([`learn_repos`]).
+    pub repos: Repos,
+    /// The Mac whose hub pushes to your phone (`fleet.phone_origin`).
+    pub phone_origin: Option<String>,
+    /// This Mac's own name (its computer name), said in `hello`.
+    pub computer_name: Option<String>,
+    /// The pushes each peer sent through this hub lately (as the phone's origin).
+    pub pushes_by: BTreeMap<String, std::collections::VecDeque<std::time::Instant>>,
     /// Each peer's agents this Mac said wait on you, by pane: their state
     /// and since. Kept while the peer is asleep, so a blip doesn't say it
     /// again.
@@ -704,6 +717,197 @@ fn repo_matches(pat: &str, repo: &str) -> bool {
     }
 }
 
+// ---- a Mac's name ----
+
+/// A Mac's name as shown: text only, on one line, at most 40 characters.
+pub fn clean_name(n: &str) -> String {
+    let t: String = n.chars().filter(|c| !c.is_control() && !crate::approve::hidden(*c)).collect();
+    t.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(40).collect()
+}
+
+/// A peer's name for itself (its computer name, as its `hello` said),
+/// cleaned as a label; its node id when it says none.
+pub fn peer_name(core: &Core, node: &str) -> String {
+    let said = fs::peers(core.store.conn()).ok().and_then(|ps| ps.into_iter().find(|p| p.node == node)).and_then(|p| p.hello).and_then(|h| h["name"].as_str().map(clean_name));
+    said.filter(|n| !n.is_empty()).unwrap_or_else(|| node.to_string())
+}
+
+/// The phone's origin a peer said in its `hello`: `None` when it pushes
+/// its own, or said nothing this hub reads.
+pub fn peer_phone_origin(core: &Core, node: &str) -> Option<String> {
+    let said = fs::peers(core.store.conn()).ok()?.into_iter().find(|p| p.node == node)?.hello?;
+    said["phone_origin"].as_str().filter(|n| super::node_ok(n)).map(str::to_string)
+}
+
+// ---- a docket's repos ----
+
+/// What a folder on this Mac says its repo is, and when that was read:
+/// read again every 10 minutes, so a remote that moves (another owner, a
+/// clone over it) moves what's served. `repo` is `None` for a folder that
+/// isn't a git repo, or one with no `owner/name` remote.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct FolderRepo {
+    pub repo: Option<String>,
+    pub at: i64,
+}
+
+/// What's known of the folders this hub's dockets were worked in, and of
+/// each docket, every folder it ever was (`fleet.serve` patterns serve an
+/// agent's docket by them): kept in the store too.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Repos {
+    pub folders: BTreeMap<String, FolderRepo>,
+    /// Each docket's folders, once seen: an agent that worked in a work
+    /// repo and moved back doesn't make the docket served again.
+    pub dockets: BTreeMap<String, std::collections::BTreeSet<(String, String)>>,
+}
+
+const FOLDER_META: &str = "fleet.folder.";
+const DOCKET_META: &str = "fleet.folders.";
+
+/// How long what a folder says of its repo is taken as so.
+pub const REPO_FRESH_MS: i64 = 10 * 60_000;
+
+/// The most folders looked at in one pass: the rest wait for the next.
+const REPOS_PER_PASS: usize = 200;
+
+/// What the store kept: read at start, so what's served doesn't shrink and
+/// grow again while it's learned anew.
+pub fn load_repos(store: &crate::store::Store) -> Repos {
+    let folders = store
+        .meta_like(FOLDER_META)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(k, v)| Some((k.strip_prefix(FOLDER_META)?.to_string(), serde_json::from_str(&v).ok()?)))
+        .collect();
+    let dockets = store
+        .meta_like(DOCKET_META)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(k, v)| Some((k.strip_prefix(DOCKET_META)?.to_string(), serde_json::from_str(&v).ok()?)))
+        .collect();
+    Repos { folders, dockets }
+}
+
+/// Every folder a docket was worked in, with the machine it's on (`local`
+/// for this Mac): its agents' now, and each it had before.
+fn folders_of(core: &Core, st: &crate::record::fold::DocketState) -> std::collections::BTreeSet<(String, String)> {
+    let mut all: std::collections::BTreeSet<(String, String)> = st.folders().into_iter().map(|(h, c)| (h.to_string(), c.to_string())).collect();
+    if let Some(seen) = core.link.repos.dockets.get(&st.id) {
+        all.extend(seen.iter().cloned());
+    }
+    all
+}
+
+/// A docket's repos: only when every folder it was worked in is on this
+/// Mac with its repo known; `None` otherwise (served only by `*`).
+pub fn repos_of(core: &Core, st: &crate::record::fold::DocketState) -> Option<Vec<String>> {
+    let folders = folders_of(core, st);
+    if folders.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for (host, cwd) in &folders {
+        if host != "local" {
+            return None;
+        }
+        let r = core.link.repos.folders.get(cwd)?.repo.clone()?;
+        if !out.contains(&r) {
+            out.push(r);
+        }
+    }
+    Some(out)
+}
+
+/// The folders to read now: new, or read more than 10 minutes ago.
+fn repos_wanted(core: &Core, now: i64) -> Vec<String> {
+    let Ok(states) = core.store.states() else { return Vec::new() };
+    let mut want = std::collections::BTreeSet::new();
+    for st in states.iter().filter(|st| st.review.is_none() && core.fleet.owns(&st.id)) {
+        for (host, cwd) in folders_of(core, st) {
+            if host == "local" && core.link.repos.folders.get(&cwd).is_none_or(|r| now.saturating_sub(r.at) >= REPO_FRESH_MS) {
+                want.insert(cwd);
+            }
+        }
+    }
+    want.into_iter().take(REPOS_PER_PASS).collect()
+}
+
+/// Learn the repos of folders that are new or due again (git runs off the
+/// hub's lock, never from a cache), and keep each docket's folders. When
+/// what's served changes, a peer's long poll hears at once.
+pub async fn learn_repos(shared: &crate::hub::Shared) {
+    let want = repos_wanted(&shared.lock(), now_ms());
+    let found = tokio::task::spawn_blocking(move || {
+        want.into_iter()
+            .map(|cwd| {
+                // Only a repo with an owner: a folder's own name isn't one a pattern names.
+                let repo = crate::memory::repo_of_dir_now(&crate::paths::expand(&cwd)).filter(|r| r.contains('/'));
+                (cwd, repo)
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .unwrap_or_default();
+    let mut core = shared.lock();
+    let before = served(&core).map(|s| s.mark()).ok();
+    let now = now_ms();
+    for (cwd, repo) in found {
+        let r = FolderRepo { repo, at: now };
+        if let Ok(v) = serde_json::to_string(&r) {
+            let _ = core.store.meta_set(&format!("{FOLDER_META}{cwd}"), &v);
+        }
+        core.link.repos.folders.insert(cwd, r);
+    }
+    // Each docket's folders, kept: what it was worked in stays its.
+    if let Ok(states) = core.store.states() {
+        let mine: Vec<_> = states.iter().filter(|st| st.review.is_none() && core.fleet.owns(&st.id)).collect();
+        for st in mine {
+            let now: std::collections::BTreeSet<(String, String)> = st.folders().into_iter().map(|(h, c)| (h.to_string(), c.to_string())).collect();
+            let seen = core.link.repos.dockets.get(&st.id);
+            if now.is_empty() || seen.is_some_and(|s| now.is_subset(s)) {
+                continue;
+            }
+            let mut all = seen.cloned().unwrap_or_default();
+            all.extend(now);
+            if let Ok(v) = serde_json::to_string(&all) {
+                let _ = core.store.meta_set(&format!("{DOCKET_META}{}", st.id), &v);
+            }
+            core.link.repos.dockets.insert(st.id.clone(), all);
+        }
+    }
+    if served(&core).map(|s| s.mark()).ok() != before {
+        let _ = core.events.send(json!({ "type": "fleet" }));
+    }
+}
+
+/// This hub's open dockets by repo, for choosing what to serve
+/// (`wh fleet repos`): each repo's count and whether it's served now, and
+/// how many have none known.
+pub fn repos(core: &Core) -> Result<Value> {
+    let served = served(core)?;
+    let mut by: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    let mut unknown = 0;
+    for st in core.store.states()?.iter().filter(|st| st.is_open() && core.fleet.owns(&st.id)) {
+        let repos = match &st.review {
+            Some(r) => Some(vec![r.repo.clone()]),
+            None => repos_of(core, st),
+        };
+        match repos {
+            Some(rs) => {
+                for r in rs {
+                    let e = by.entry(r).or_default();
+                    e.0 += 1;
+                    e.1 += usize::from(served.has(&st.id));
+                }
+            }
+            None => unknown += 1,
+        }
+    }
+    let repos: Vec<Value> = by.into_iter().map(|(r, (n, s))| json!({ "repo": r, "owner": r.split_once('/').map(|(o, _)| o), "open": n, "served": s })).collect();
+    Ok(json!({ "repos": repos, "unknown": unknown, "serve": core.link.serve }))
+}
+
 /// What this hub serves now, by `fleet.serve`: its own dockets only (a hub
 /// never relays another's).
 pub fn served(core: &Core) -> Result<Served> {
@@ -724,9 +928,16 @@ pub fn served(core: &Core) -> Result<Served> {
             }
         }
         for st in core.store.states()? {
-            if let Some(rv) = &st.review
+            // A review's repo is its PR's; an agent's docket's, every
+            // folder's it was worked in, each served. One not known yet
+            // (or on another machine): not served.
+            let repos = match &st.review {
+                Some(rv) => Some(vec![rv.repo.clone()]),
+                None => repos_of(core, &st),
+            };
+            if let Some(repos) = repos
                 && core.fleet.owns(&st.id)
-                && pats.iter().any(|p| !p.starts_with("memory:") && repo_matches(p, &rv.repo))
+                && repos.iter().all(|r| pats.iter().any(|p| !p.starts_with("memory:") && repo_matches(p, r)))
             {
                 dockets.insert(st.id.clone());
             }
@@ -752,7 +963,11 @@ pub fn status(core: &Core) -> Value {
                     "online": live.online, "skew_ms": live.skew_ms.or(p.skew_ms), "banner": live.banner, "incompatible": live.incompatible,
                     "hello": p.hello, "took": core.link.took.get(&p.node),
                     // Whether its hub takes answers from this Mac, and whether this one takes them from it.
-                    "takes_answers": super::answer::takes_answers(core, &p.node), "answers_here": super::answer::takes_from(core, &p.node) })
+                    "takes_answers": super::answer::takes_answers(core, &p.node), "answers_here": super::answer::takes_from(core, &p.node),
+                    // Where its pushes go, as it last said: its asks are pushed here until it says through this Mac's origin.
+                    "phone_origin": super::link::peer_phone_origin(core, &p.node),
+                    // Display only: never what moves work.
+                    "awake": super::presence::awake(core, &p.node), "asleep": (!super::presence::awake(core, &p.node)).then(|| super::presence::asleep_words(core, &p.node)) })
         })
         .collect();
     let nodes: Vec<Value> = r.nodes.values().map(|n| json!({ "node": n.node, "prefix": n.prefix, "since": n.since, "revoked_at": n.revoked_at })).collect();
@@ -765,6 +980,9 @@ pub fn status(core: &Core) -> Value {
         "prefix": core.fleet.prefix(),
         "root": r.root,
         "holds_root": core.link.holds_root(),
+        // Where this Mac's pushes go (`fleet.phone_origin`), and the phones it pushes to itself.
+        "phone_origin": core.link.phone_origin,
+        "push_subs": core.store.push_subs().map(|s| s.len()).unwrap_or(0),
         "root_backed_up": root_backed_up(core),
         "orderer": r.orderer,
         "log": r.seq,
@@ -817,6 +1035,20 @@ pub fn compare(me: &Value, peer: &Value, node: &str) -> (Option<String>, bool) {
     if n(peer, "protocol") != n(me, "protocol") {
         return (Some(format!("{node} speaks fleet protocol {}, this Mac {}: not followed until both run the same build", n(peer, "protocol"), n(me, "protocol"))), true);
     }
+    // Answers between them (approve, a pick, a message typed in) are
+    // refused until both speak the same live plane: said, so it's no
+    // surprise. An older hub doesn't say it at all (1).
+    let live = |v: &Value| v["live"].as_u64().unwrap_or(1);
+    if live(peer) != live(me) {
+        return (
+            Some(format!(
+                "{node} answers prompts across Macs in an older or newer way than this Mac (live {} here, {} there): answers between them are refused until both run the same build",
+                live(me),
+                live(peer)
+            )),
+            false,
+        );
+    }
     if n(peer, "fold") != n(me, "fold") {
         return (Some(format!("{node} is on fold {}, this Mac on fold {}", n(peer, "fold"), n(me, "fold"))), false);
     }
@@ -840,6 +1072,12 @@ pub fn hello(core: &Core) -> Result<Value> {
         "fold": crate::record::fold::VERSION,
         "memory": crate::memory::VERSION,
         "protocol": super::wire::PROTOCOL,
+        "live": super::answer::LIVE,
+        // Its own name, for the other Mac to show: a label, never what's trusted.
+        "name": core.link.computer_name,
+        // Where its pushes go: the other Mac stops pushing its dockets only
+        // once it says they go through the same phone's origin.
+        "phone_origin": core.link.phone_origin,
         "journal_id": fs::journal_id(conn)?,
         "journal": fs::journal_head(conn)?,
         "log": r.seq,
@@ -929,5 +1167,10 @@ mod tests {
         assert_eq!((b.as_deref(), stop), (Some("studio is on fold 3, this Mac on fold 4"), false));
         assert!(compare(&me, &json!({ "protocol": 2, "fold": 4, "memory": "4", "commit": "abc" }), "studio").1);
         assert!(compare(&me, &json!({ "protocol": 1, "fold": 4, "memory": "4", "commit": "def" }), "studio").0.unwrap().contains("build def"));
+        // A peer that answers prompts the older way (it doesn't say `live`): said, still followed.
+        let now = json!({ "protocol": 1, "fold": 4, "memory": "4", "commit": "abc", "live": 2 });
+        let (b, stop) = compare(&now, &me, "studio");
+        assert!(!stop && b.unwrap().contains("live 2 here, 1 there"));
+        assert_eq!(compare(&now, &now, "studio"), (None, false));
     }
 }

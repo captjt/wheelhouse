@@ -452,7 +452,7 @@ function Row({ it, now, open, body, bodyErr, from, to, app, title, onToggle }: {
           <span className="tr-name">{to}</span>
         </span>
         <span className="tr-said">{said}</span>
-        {it.why && phaseOf(it.status) === "failed" && <span className="tr-why">{it.why}</span>}
+        {it.why && (phaseOf(it.status) === "failed" || it.status === "maybe") && <span className="tr-why">{it.why}</span>}
       </button>
       {it.docket && (
         <a className="tr-docket" href={`#/d/${encodeURIComponent(it.docket)}`} title={title}>

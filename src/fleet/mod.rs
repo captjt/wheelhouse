@@ -23,6 +23,7 @@ pub mod backup;
 pub mod cli;
 pub mod follow;
 pub mod link;
+pub mod presence;
 pub mod roster;
 pub mod store;
 pub mod tables;
@@ -221,13 +222,16 @@ pub struct Settings {
     /// The peers whose hubs may answer this Mac's agents' prompts and type
     /// into their panes (`fleet.answer`): none unless named.
     pub answer: Vec<String>,
+    /// The Mac whose hub sends this Mac's pushes to your phone
+    /// (`fleet.phone_origin`): none, each Mac pushes its own.
+    pub phone_origin: Option<String>,
 }
 
 impl Default for Settings {
     /// As a settings.json without them: no node id, and every repo's memory
     /// served once it's paired.
     fn default() -> Self {
-        Settings { node: None, prefix: None, serve: vec!["memory:*".to_string()], answer: Vec::new() }
+        Settings { node: None, prefix: None, serve: vec!["memory:*".to_string()], answer: Vec::new(), phone_origin: None }
     }
 }
 
@@ -280,7 +284,11 @@ impl Settings {
             }
             other => bail!("fleet.answer in settings.json is {other}, not a list"),
         };
-        Ok(Settings { node: text("node")?, prefix: text("prefix")?, serve, answer })
+        let phone_origin = text("phone_origin")?;
+        if let Some(o) = &phone_origin {
+            ensure!(node_ok(o), "fleet.phone_origin: {o:?} isn't a node id (2 to 12 lowercase letters and digits, as studio)");
+        }
+        Ok(Settings { node: text("node")?, prefix: text("prefix")?, serve, answer, phone_origin })
     }
 }
 
@@ -403,7 +411,9 @@ mod tests {
             assert!(!prefix_ok(bad), "{bad:?}");
         }
         assert!(Identity::new("node", "F").is_err());
-        let e = resolve(&Settings { node: Some("studio".into()), prefix: Some("F".into()), serve: Vec::new(), answer: Vec::new() }, &Recorded::default()).unwrap_err().to_string();
+        let e = resolve(&Settings { node: Some("studio".into()), prefix: Some("F".into()), serve: Vec::new(), answer: Vec::new(), phone_origin: None }, &Recorded::default())
+            .unwrap_err()
+            .to_string();
         assert!(e.contains("not F, the fleet log's"), "{e}");
         // No fleet prefix is a Teams prefix, and no Teams prefix a fleet one.
         for p in ('A'..='Z').filter(|c| *c != 'F').map(String::from) {

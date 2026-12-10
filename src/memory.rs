@@ -269,6 +269,20 @@ pub fn normalize_remote(url: &str) -> Option<String> {
 
 static REPOS: Mutex<Option<HashMap<PathBuf, Option<String>>>> = Mutex::new(None);
 
+/// [`repo_of_dir`], read from git now, never from what was remembered: for
+/// what's served, which a remote that moved must move.
+pub fn repo_of_dir_now(dir: &Path) -> Option<String> {
+    if !dir.is_absolute() {
+        return None;
+    }
+    git(dir, &["config", "--get", "remote.origin.url"]).and_then(|u| normalize_remote(&u)).or_else(|| {
+        let common = PathBuf::from(git(dir, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?);
+        let top = if common.file_name().is_some_and(|n| n == ".git") { common.parent()?.to_path_buf() } else { common };
+        let name = top.file_name()?.to_str()?.trim_end_matches(".git").to_ascii_lowercase();
+        valid_repo(&name).then_some(name)
+    })
+}
+
 /// The repo a folder belongs to: its origin's `owner/name`, else its main
 /// checkout's folder name (a worktree's too). Runs git, so call it before
 /// taking the hub's lock. Remembered per folder.
@@ -281,12 +295,7 @@ pub fn repo_of_dir(dir: &Path) -> Option<String> {
     {
         return hit.clone();
     }
-    let found = git(dir, &["config", "--get", "remote.origin.url"]).and_then(|u| normalize_remote(&u)).or_else(|| {
-        let common = PathBuf::from(git(dir, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?);
-        let top = if common.file_name().is_some_and(|n| n == ".git") { common.parent()?.to_path_buf() } else { common };
-        let name = top.file_name()?.to_str()?.trim_end_matches(".git").to_ascii_lowercase();
-        valid_repo(&name).then_some(name)
-    });
+    let found = repo_of_dir_now(dir);
     // Only what was found is kept: a folder that isn't a repo yet may be one later.
     if let Some(r) = &found
         && let Ok(mut m) = REPOS.lock()
@@ -2694,7 +2703,12 @@ mod fold {
     fn a_conflict_within_a_conflict_is_one() {
         let w = world();
         let mut seen = std::collections::HashSet::new();
-        for attempt in 0..8 {
+        // Ids are hashes: at least 8 tries, and on until both orders of the
+        // contested two came up (1 in 2^64 that they don't).
+        for attempt in 0..64 {
+            if attempt >= 8 && seen.len() == 2 {
+                break;
+            }
             let s = store(&w);
             let t = put(&w, &s, MBP_AGENT, "D-1", 2, Some(&format!("base {attempt}")), d("o/api"), None);
             let a = put(&w, &s, MBP_AGENT, "D-1", 3, Some(&format!("a {attempt}")), d("o/api"), Some(&t));

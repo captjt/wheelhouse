@@ -33,7 +33,10 @@ pub fn routes() -> Router<Shared> {
         .route("/fleet/v1/blobs/{hex}", get(blob))
         .route("/fleet/v1/messages", post(message))
         .route("/fleet/v1/agents", get(agents))
+        .route("/fleet/v1/presence", get(presence))
         .route("/fleet/v1/answer", post(answer))
+        .route("/fleet/v1/approve", post(approve))
+        .route("/fleet/v1/push", post(push))
         .route("/fleet/v1/pair/keys", post(pair_keys))
         .route("/fleet/v1/pair/log", post(pair_log))
         .route("/api/fleet/init", post(init))
@@ -43,6 +46,8 @@ pub fn routes() -> Router<Shared> {
         .route("/api/fleet/leave", post(leave))
         .route("/api/fleet/follow", post(follow_again))
         .route("/api/fleet/sync", post(sync))
+        .route("/api/fleet/reply", post(reply_there))
+        .route("/api/fleet/repos", get(repos))
 }
 
 type Answer = std::result::Result<Response, Bad>;
@@ -71,6 +76,12 @@ fn ok(v: Value) -> Answer {
 
 /// The peer a signed request is from, or the answer that refuses it.
 fn signed(shared: &Shared, method: &Method, uri: &Uri, h: &HeaderMap, body: &[u8]) -> std::result::Result<String, Bad> {
+    signed_at(shared, method, uri, h, body).map(|(node, _)| node)
+}
+
+/// [`signed`], and when the peer says it sent it (`x-wh-time`, which its
+/// signature covers).
+fn signed_at(shared: &Shared, method: &Method, uri: &Uri, h: &HeaderMap, body: &[u8]) -> std::result::Result<(String, i64), Bad> {
     let (r, me) = {
         let core = shared.lock();
         let Some(r) = core.link.roster.clone() else { return Err(fail(StatusCode::NOT_FOUND, "this hub isn't in a fleet")) };
@@ -105,7 +116,78 @@ fn signed(shared: &Shared, method: &Method, uri: &Uri, h: &HeaderMap, body: &[u8
             return Err(fail(StatusCode::UNAUTHORIZED, "a request sent twice"));
         }
     }
-    Ok(c.node)
+    let sent = header("x-wh-time").and_then(|t| t.parse::<i64>().ok()).ok_or_else(|| fail(StatusCode::UNAUTHORIZED, "a request with no time"))?;
+    Ok((c.node, sent))
+}
+
+/// An answer that acts, from a peer: still good by this hub's clock
+/// ([`answer::fresh`]), and its nonce never used before by that peer, after
+/// a restart too. The nonce is spent here, whatever comes of the answer:
+/// another press is another nonce.
+fn fresh_once(shared: &Shared, from: &str, sent: i64, nonce: &Value, expires: &Value) -> std::result::Result<i64, Bad> {
+    let (Some(nonce), Some(expires)) = (nonce.as_str().filter(|n| answer::nonce_ok(n)), expires.as_i64()) else {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            format!("an answer that acts carries a nonce (32 lowercase hex digits) and when it expires: {from} runs an older Wheelhouse; update {from}. Nothing was sent."),
+        ));
+    };
+    let core = shared.lock();
+    let me = core.fleet.node().unwrap_or("this Mac").to_string();
+    let now = link::now_ms();
+    answer::fresh(&me, sent, expires, now).map_err(|e| fail(StatusCode::CONFLICT, e))?;
+    // Good for 30 s at most by this hub's clock, whatever the sender's says.
+    let expires = answer::good_until(expires, now);
+    let spent = !fs::nonce_spend(core.store.conn(), from, nonce, link::now_ms()).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    if spent {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            "This answer was sent already (its nonce is spent), so it isn't taken again: nothing was sent. Look at the prompt before answering again.",
+        ));
+    }
+    Ok(expires)
+}
+
+/// A peer this hub takes answers from (`fleet.answer`), or the answer
+/// that says how it could.
+fn taken_from(shared: &Shared, from: &str) -> std::result::Result<(), Bad> {
+    let core = shared.lock();
+    if answer::takes_from(&core, from) {
+        return Ok(());
+    }
+    Err(fail(StatusCode::FORBIDDEN, answer::not_taken(core.fleet.node().unwrap_or("this Mac"), from)))
+}
+
+/// The pane a peer's answer is for, pinned now: on a docket of this Mac's
+/// that it serves the peer (the same answer for one that isn't as for one
+/// that doesn't exist), from a peer `fleet.answer` names, and one the docket
+/// tracks, never one that was on it once and was left open (a shell where
+/// an agent ran).
+fn pane_for(shared: &Shared, from: &str, docket: &str, block: Option<&str>) -> std::result::Result<String, Bad> {
+    let core = shared.lock();
+    let me = core.fleet.node().unwrap_or("this Mac").to_string();
+    if !answer::takes_from(&core, from) {
+        return Err(fail(StatusCode::FORBIDDEN, answer::not_taken(&me, from)));
+    }
+    let served = answer::AgentsServed::now(&core).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    let unserved = || fail(StatusCode::NOT_FOUND, format!("nothing at {docket} is served here"));
+    if !served.has(&core, docket) {
+        return Err(unserved());
+    }
+    let st = core.store.state(docket).ok().flatten().ok_or_else(unserved)?;
+    let b = crate::agents::pane_on(&core, &st, block).map_err(|e| fail(StatusCode::CONFLICT, e))?;
+    if crate::agents::docket_of(&core, &b).as_deref() != Some(docket) {
+        return Err(fail(StatusCode::CONFLICT, format!("{docket}'s agent isn't on it now. Nothing was sent.")));
+    }
+    Ok(b)
+}
+
+/// A pane's block id as a peer names it, or `None` when it names none.
+fn block_named(v: &Value) -> std::result::Result<Option<String>, Bad> {
+    match v {
+        Value::Null => Ok(None),
+        Value::String(b) if !b.is_empty() && b.len() <= 200 && !b.chars().any(|c| c.is_control() || crate::approve::hidden(c)) => Ok(Some(b.clone())),
+        _ => Err(fail(StatusCode::BAD_REQUEST, "a pane is named by its block id")),
+    }
 }
 
 async fn hello(State(shared): State<Shared>, method: Method, uri: Uri, h: HeaderMap) -> Answer {
@@ -115,6 +197,16 @@ async fn hello(State(shared): State<Shared>, method: Method, uri: Uri, h: Header
     // Whether this hub takes answers from the one asking.
     v["answers"] = json!(answer::takes_from(&core, &from));
     ok(v)
+}
+
+/// Whether this hub is awake (it answered), and how many of its agents on
+/// the dockets it serves the peer wait on you: polled every 10 s.
+async fn presence(State(shared): State<Shared>, method: Method, uri: Uri, h: HeaderMap) -> Answer {
+    signed(&shared, &method, &uri, &h, b"")?;
+    // The reviews that wait on you, read off the hub's lock.
+    let reviews = crate::review::watch::status(&shared);
+    let core = shared.lock();
+    super::presence::own(&core, &reviews).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"))).and_then(ok)
 }
 
 #[derive(Deserialize)]
@@ -164,30 +256,33 @@ async fn agents(State(shared): State<Shared>, method: Method, uri: Uri, h: Heade
 /// An answer to one of this hub's agents from a peer it takes them from
 /// (`fleet.answer`): the same guards as from this Mac's own app, on a
 /// docket it serves the peer, written on the record by this hub, naming
-/// the peer and who on it sent it.
+/// the peer and who on it sent it. One that acts (a pick, a message) is
+/// good for 30 seconds and taken once ([`fresh_once`]). Approve and deny
+/// come to [`approve`].
 async fn answer(State(shared): State<Shared>, method: Method, uri: Uri, h: HeaderMap, body: Bytes) -> Answer {
     if body.len() > answer::MAX_ASK {
         return Err(fail(StatusCode::PAYLOAD_TOO_LARGE, "an answer of at most 64 KB"));
     }
-    let from = signed(&shared, &method, &uri, &h, &body)?;
+    let (from, sent) = signed_at(&shared, &method, &uri, &h, &body)?;
     let req: Value = serde_json::from_slice(&body).map_err(|_| fail(StatusCode::BAD_REQUEST, "not JSON"))?;
     let docket = req["docket"].as_str().unwrap_or_default().to_string();
     let action = req["action"].as_str().unwrap_or_default().to_string();
-    {
-        let core = shared.lock();
-        let me = core.fleet.node().unwrap_or("this Mac").to_string();
-        if !answer::takes_from(&core, &from) {
-            return Err(fail(StatusCode::FORBIDDEN, answer::not_taken(&me, &from)));
-        }
-        // Only a docket of this Mac's it serves the peer; the same answer
-        // for one that isn't as for one that doesn't exist.
-        let served = answer::AgentsServed::now(&core).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
-        if !served.has(&core, &docket) || core.store.state(&docket).ok().flatten().is_none() {
-            return Err(fail(StatusCode::NOT_FOUND, format!("nothing at {docket} is served here")));
-        }
+    if matches!(action.as_str(), "approve" | "deny") {
+        let me = shared.lock().fleet.node().unwrap_or("this Mac").to_string();
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            format!("{from} runs an older Wheelhouse than {me}, which takes approvals only in the newer shape: update {from} to answer {me}'s prompts from it. Nothing was sent."),
+        ));
     }
     if !answer::ACTIONS.contains(&action.as_str()) {
         return Err(fail(StatusCode::BAD_REQUEST, format!("an answer of kind {action:?}: one of {}", answer::ACTIONS.join(", "))));
+    }
+    taken_from(&shared, &from)?;
+    // An answer that acts: good for 30 s, and taken once.
+    let acts = matches!(action.as_str(), "pick" | "send" | "reply");
+    let expires = if acts { Some(fresh_once(&shared, &from, sent, &req["nonce"], &req["expires"])?) } else { None };
+    if action == "reply" {
+        return reply_to_you(&shared, &from, &req).map(|v| axum::Json(v).into_response());
     }
     // Typed into an agent: nothing in it that doesn't show, checked before anything else.
     if action == "send" && req["text"].as_str().is_some_and(|t| !crate::approve::plain(Some(t))) {
@@ -199,27 +294,13 @@ async fn answer(State(shared): State<Shared>, method: Method, uri: Uri, h: Heade
         return Err(fail(StatusCode::BAD_REQUEST, why));
     }
     // The pane it's for: named once, at the top or in what it answers.
-    let named = [&req["block"], &req["seen"]["block"], &req["act"]["block"]].into_iter().filter(|b| !b.is_null()).collect::<Vec<_>>();
+    let named = [&req["block"], &req["act"]["block"]].into_iter().filter(|b| !b.is_null()).collect::<Vec<_>>();
     if named.windows(2).any(|w| w[0] != w[1]) {
         return Err(fail(StatusCode::BAD_REQUEST, "an answer names one pane"));
     }
-    let block = match named.first().copied().unwrap_or(&Value::Null) {
-        Value::Null => None,
-        Value::String(b) if b.len() <= 200 && !b.chars().any(char::is_control) => Some(b.clone()),
-        _ => return Err(fail(StatusCode::BAD_REQUEST, "a pane is named by its block id")),
-    };
-    // The pane, pinned now: one the docket tracks, never one that was on it
-    // once and was left open (a shell where an agent ran).
-    let block = {
-        let core = shared.lock();
-        let st = core.store.state(&docket).ok().flatten().ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("nothing at {docket} is served here")))?;
-        let b = crate::agents::pane_on(&core, &st, block.as_deref()).map_err(|e| fail(StatusCode::CONFLICT, e))?;
-        if crate::agents::docket_of(&core, &b).as_deref() != Some(docket.as_str()) {
-            return Err(fail(StatusCode::CONFLICT, format!("{docket}'s agent isn't on it now. Nothing was sent.")));
-        }
-        Some(b)
-    };
-    let via = answer::Via { node: from.clone(), by: said_by(&req["by"]) };
+    let block = block_named(named.first().copied().unwrap_or(&Value::Null))?;
+    let block = Some(pane_for(&shared, &from, &docket, block.as_deref())?);
+    let via = answer::Via { node: from.clone(), by: said_by(&req["by"]), expires };
     // Refused before anything went in; or perhaps in (a 502: the other Mac
     // says it can't tell).
     let refused = |e: anyhow::Error| {
@@ -228,13 +309,6 @@ async fn answer(State(shared): State<Shared>, method: Method, uri: Uri, h: Heade
     };
     let bad_shape = |what: &str| fail(StatusCode::BAD_REQUEST, format!("an answer's {what} isn't one this hub reads"));
     let v = match action.as_str() {
-        "approve" | "deny" => {
-            let mut seen: crate::approve::Seen = serde_json::from_value(req["seen"].clone()).map_err(|_| bad_shape("prompt"))?;
-            seen.block = block.clone();
-            let v = crate::approve::answer(&shared, &docket, action == "approve", &seen, Some(&via)).await.map_err(refused)?;
-            say!("fleet: {from} answered a prompt on {docket} ({action})");
-            v
-        }
         "picker" => crate::picker::current(&shared, &docket, block.as_deref()).await.map_err(refused)?,
         "pick" => {
             let mut act: crate::picker::Act = serde_json::from_value(req["act"].clone()).map_err(|_| bad_shape("answer"))?;
@@ -245,7 +319,9 @@ async fn answer(State(shared): State<Shared>, method: Method, uri: Uri, h: Heade
         }
         "send" => {
             let text = req["text"].as_str().ok_or_else(|| bad_shape("message"))?.to_string();
-            let send = crate::server::SendReq { text, queue: false, block, steer: req["steer"] == true };
+            // Typed into a pane: counted with its messages and replies.
+            typed_by_ok(&mut shared.lock(), &from)?;
+            let send = crate::server::SendReq { text, queue: false, block, steer: req["steer"] == true, nonce: None };
             crate::server::send_to(&shared, docket.clone(), send, Some(&via)).await.map(|j| j.0).map_err(|(s, j)| fail(s, j.0["error"].as_str().unwrap_or("refused")))?
         }
         "screen" => {
@@ -259,6 +335,186 @@ async fn answer(State(shared): State<Shared>, method: Method, uri: Uri, h: Heade
         _ => unreachable!("checked above"),
     };
     ok(v)
+}
+
+/// Your answer, from the other Mac, to one of this Mac's agents' messages
+/// to you (`wh send --to me`), on a docket it serves that Mac (never a
+/// memory docket), while it's still open here: the first answer wins, here.
+/// Written by this hub as from you through the other Mac (never with this
+/// Mac's owner key), naming it, and delivered to the agent as yours.
+fn reply_to_you(shared: &Shared, from: &str, req: &Value) -> std::result::Result<Value, Bad> {
+    let nothing = || fail(StatusCode::NOT_FOUND, "nothing that answers is here");
+    let entry = req["entry"].as_str().filter(|e| e.len() == 71 && e.starts_with("sha256:") && e[7..].bytes().all(|b| b.is_ascii_hexdigit())).ok_or_else(nothing)?;
+    let body = req["body"].as_str().unwrap_or_default();
+    if body.len() > 64 << 10 || !crate::approve::plain(Some(body)) {
+        return Err(fail(StatusCode::BAD_REQUEST, "That answer has characters in it that don't show, or is over 64 KB. Nothing was sent."));
+    }
+    let choice = match &req["choice"] {
+        Value::Null => None,
+        Value::String(c) if c.len() <= 200 && crate::approve::plain(Some(c)) => Some(c.clone()),
+        _ => return Err(fail(StatusCode::BAD_REQUEST, "an answer's choice is one of the message's options")),
+    };
+    let mut core = shared.lock();
+    let served = answer::AgentsServed::now(&core).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    let m = core
+        .store
+        .messages_where("entry = ?1 AND to_addr = 'me' AND from_addr <> ?2", rusqlite::params![entry, crate::messages::HUB])
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?
+        .into_iter()
+        .next()
+        .ok_or_else(nothing)?;
+    if !m.docket.as_deref().is_some_and(|d| served.has(&core, d)) {
+        return Err(nothing());
+    }
+    if m.status != "open" {
+        return Err(fail(StatusCode::CONFLICT, "That message was answered already. Nothing was sent."));
+    }
+    let by = said_by(&req["by"]);
+    let words = if body.trim().is_empty() { String::new() } else { format!("{}\n\n({})", body.trim_end(), by_words(from, &by)) };
+    let you = crate::messages::Caller { addr: crate::messages::ME.into(), block: None, session: None, who: Who::Hub };
+    let mut via = json!({});
+    answer::Via { node: from.to_string(), by, expires: None }.mark(&mut via);
+    let r = crate::messages::reply_with(&mut core, &you, m.id, &words, choice.as_deref(), via).map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    say!("fleet: {from} answered message #{} for you", m.id);
+    Ok(json!({ "ok": true, "choice": r.choice }))
+}
+
+/// The ask a peer approves or denies: which prompt, in which pane, at
+/// which generation (its record's report time).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AskRef {
+    docket: String,
+    #[serde(default)]
+    block: Option<Value>,
+    record: String,
+    generation: String,
+}
+
+/// An approval from another Mac (Spec: "Approving across Macs").
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApproveReq {
+    ask: AskRef,
+    prompt_sha256: String,
+    answer: String,
+    nonce: Value,
+    expires: Value,
+    #[serde(default)]
+    by: Value,
+}
+
+/// Approve or deny one of this hub's agents' prompts, from a peer it takes
+/// answers from: `{ask, prompt_sha256, answer, nonce, expires}`, signed by
+/// the peer's hub key. Good for at most 30 seconds from its sending, by
+/// this hub's clock, and taken once per nonce, after a restart too. This
+/// hub reads the prompt from the pane again and goes on only if it's the
+/// one asked about: the same record and generation, still waiting, its
+/// words hashing to `prompt_sha256`, the only prompt in the pane, on a
+/// pane its docket tracks. It presses the key and writes the approval
+/// itself, naming the peer; otherwise it refuses and says why.
+async fn approve(State(shared): State<Shared>, method: Method, uri: Uri, h: HeaderMap, body: Bytes) -> Answer {
+    if body.len() > answer::MAX_ASK {
+        return Err(fail(StatusCode::PAYLOAD_TOO_LARGE, "an answer of at most 64 KB"));
+    }
+    let (from, sent) = signed_at(&shared, &method, &uri, &h, &body)?;
+    let req: ApproveReq = serde_json::from_slice(&body).map_err(|e| fail(StatusCode::BAD_REQUEST, format!("an approval this hub doesn't read: {e}")))?;
+    let approve = match req.answer.as_str() {
+        "approve" => true,
+        "deny" => false,
+        _ => return Err(fail(StatusCode::BAD_REQUEST, "an approval's answer is approve or deny")),
+    };
+    // A record's id may be empty (a runtime that gives none); its generation never is.
+    let word = |s: &str| s.len() <= 200 && !s.chars().any(|c| c.is_control() || crate::approve::hidden(c));
+    if !(req.ask.docket.len() <= 40 && word(&req.ask.record) && word(&req.ask.generation) && !req.ask.generation.is_empty()) {
+        return Err(fail(StatusCode::BAD_REQUEST, "an ask names a docket, a record and its generation"));
+    }
+    if !(req.prompt_sha256.len() == 64 && req.prompt_sha256.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))) {
+        return Err(fail(StatusCode::BAD_REQUEST, "prompt_sha256 is 64 lowercase hex digits"));
+    }
+    taken_from(&shared, &from)?;
+    // Good for 30 s, and taken once: before anything else is read.
+    let expires = fresh_once(&shared, &from, sent, &req.nonce, &req.expires)?;
+    let docket = req.ask.docket;
+    let block = block_named(req.ask.block.as_ref().unwrap_or(&Value::Null))?;
+    let block = pane_for(&shared, &from, &docket, block.as_deref())?;
+    let via = answer::Via { node: from.clone(), by: said_by(&req.by), expires: Some(expires) };
+    let seen =
+        crate::approve::Seen { record: req.ask.record, updated_at: Some(req.ask.generation), msg: None, block: Some(block), prompt_sha256: Some(req.prompt_sha256), nonce: None };
+    let verb = req.answer;
+    let v = crate::approve::answer(&shared, &docket, approve, &seen, Some(&via)).await.map_err(|e| {
+        let status = if e.downcast_ref::<answer::MaybeIn>().is_some() { StatusCode::BAD_GATEWAY } else { StatusCode::CONFLICT };
+        fail(status, format!("{e:#}"))
+    })?;
+    say!("fleet: {from} answered a prompt on {docket} ({verb})");
+    ok(v)
+}
+
+/// A push another Mac sends this one, the phone's origin, for your phone.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PushReq {
+    docket: String,
+    kind: String,
+    title: String,
+    body: String,
+}
+
+/// The most pushes a peer sends through this hub in 30 seconds.
+const PUSHES_PER_30S: usize = 5;
+
+/// Push to your phone for another Mac, as the phone's origin
+/// (`fleet.phone_origin`): only about one of that Mac's own dockets held
+/// here, so nothing it doesn't serve this one; only text, cut; at most 5
+/// in 30 seconds. This hub makes where it opens and how it's grouped, by
+/// that Mac's name; the peer's word is only the words.
+async fn push(State(shared): State<Shared>, method: Method, uri: Uri, h: HeaderMap, body: Bytes) -> Answer {
+    if body.len() > 16 << 10 {
+        return Err(fail(StatusCode::PAYLOAD_TOO_LARGE, "a push of at most 16 KB"));
+    }
+    let from = signed(&shared, &method, &uri, &h, &body)?;
+    let req: PushReq = serde_json::from_slice(&body).map_err(|e| fail(StatusCode::BAD_REQUEST, format!("a push this hub doesn't read: {e}")))?;
+    let note = {
+        let mut core = shared.lock();
+        let me = core.fleet.node().unwrap_or("this Mac").to_string();
+        if core.link.phone_origin.as_deref() != Some(me.as_str()) {
+            return Err(fail(StatusCode::CONFLICT, format!("{me} isn't the phone's origin (fleet.phone_origin): push from your own Mac")));
+        }
+        if !crate::push::on() {
+            return Err(fail(StatusCode::SERVICE_UNAVAILABLE, format!("notifications are off on {me}")));
+        }
+        // Until its hello says so, this Mac pushes the sender's asks itself
+        // (as when it's unset there): taking this one too would push it twice.
+        if link::peer_phone_origin(&core, &from).as_deref() != Some(me.as_str()) {
+            return Err(fail(StatusCode::CONFLICT, format!("{me} hasn't heard that {from} pushes through it yet: push from your own Mac")));
+        }
+        if !matches!(req.kind.as_str(), "needs" | "review" | "build" | "turn" | "message") {
+            return Err(fail(StatusCode::BAD_REQUEST, "a push's kind is needs, review, build, turn or message"));
+        }
+        let docket = req.docket;
+        if !(docket.len() <= 40 && core.link.peer_home(&core.fleet, &docket).as_deref() == Some(from.as_str()) && core.store.state(&docket).ok().flatten().is_some()) {
+            return Err(fail(StatusCode::NOT_FOUND, format!("nothing at {docket} is held here")));
+        }
+        let q = core.link.pushes_by.entry(from.clone()).or_default();
+        while q.front().is_some_and(|t| t.elapsed() > std::time::Duration::from_secs(30)) {
+            q.pop_front();
+        }
+        if q.len() >= PUSHES_PER_30S {
+            return Err(fail(StatusCode::TOO_MANY_REQUESTS, format!("{from} sent {PUSHES_PER_30S} pushes in 30 s already")));
+        }
+        q.push_back(std::time::Instant::now());
+        let cut = |t: &str, max: usize| -> String {
+            let t = answer::only_text(t);
+            let t: String = t.chars().filter(|c| !crate::approve::hidden(*c) || *c == '\n').collect();
+            if t.chars().count() <= max { t } else { format!("{}…", t.chars().take(max).collect::<String>()) }
+        };
+        let name = link::peer_name(&core, &from);
+        json!({ "title": cut(&format!("{name}: {}", req.title), 120), "body": cut(&req.body, 1000), "tag": format!("{from}:{docket}"), "url": format!("/#/d/{docket}") })
+    };
+    // An error is before any phone was asked; otherwise the sender learns
+    // whether one took it, or may have, so it never pushes it twice.
+    let s = crate::push::send_counted(&shared, &note).await.map_err(|e| fail(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
+    ok(json!({ "sent": s.sent, "unsure": s.unsure }))
 }
 
 #[derive(Deserialize)]
@@ -287,17 +543,19 @@ async fn changes(State(shared): State<Shared>, method: Method, uri: Uri, h: Head
     let wait = q.wait.unwrap_or(0).min(30);
     let err = |e: anyhow::Error| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"));
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(wait);
-    let mut first: Option<String> = None;
+    let mut first: Option<(String, Option<String>)> = None;
     loop {
-        let (own, served, mut events) = {
+        let (own, served, origin, mut events) = {
             let core = shared.lock();
-            (core.store.own().to_string(), link::served(&core).map_err(err)?, core.events.subscribe())
+            (core.store.own().to_string(), link::served(&core).map_err(err)?, core.link.phone_origin.clone(), core.events.subscribe())
         };
         let (entries, next) = read(&shared, |c| fs::changes(c, &own, q.after.max(0), limit, |d| served.has(d))).map_err(err)?;
-        // What's served changed while it waited: the peer hears at once.
-        let moved_on = first.get_or_insert_with(|| served.mark()) != &served.mark();
+        // What's served, or where its pushes go, changed while it waited:
+        // the peer hears at once (and says hello again).
+        let now = (served.mark(), origin.clone());
+        let moved_on = first.get_or_insert_with(|| now.clone()) != &now;
         if !entries.is_empty() || moved_on || tokio::time::Instant::now() >= deadline {
-            return ok(json!({ "entries": entries, "next": next, "served": served.mark() }));
+            return ok(json!({ "entries": entries, "next": next, "served": served.mark(), "phone_origin": origin }));
         }
         // Nothing yet: wait for the record to move, or the deadline.
         let moved = async {
@@ -311,7 +569,7 @@ async fn changes(State(shared): State<Shared>, method: Method, uri: Uri, h: Head
             }
         };
         if tokio::time::timeout_at(deadline, moved).await.is_err() {
-            return ok(json!({ "entries": [], "next": next, "served": served.mark() }));
+            return ok(json!({ "entries": [], "next": next, "served": served.mark(), "phone_origin": origin }));
         }
     }
 }
@@ -382,6 +640,10 @@ async fn message(State(shared): State<Shared>, method: Method, uri: Uri, h: Head
     if text.is_empty() || text.len() > 64 << 10 {
         return Err(fail(StatusCode::BAD_REQUEST, "a note of 1 byte to 64 KB"));
     }
+    // Typed into a pane, or shown: nothing in it that doesn't show.
+    if !crate::approve::plain(Some(text)) || !req["subject"].as_str().is_none_or(|s| crate::approve::plain(Some(s))) {
+        return Err(fail(StatusCode::BAD_REQUEST, "That message has characters in it that don't show. Nothing was sent."));
+    }
     let mut core = shared.lock();
     match req["kind"].as_str().unwrap_or_default() {
         "note" => {
@@ -401,6 +663,7 @@ async fn message(State(shared): State<Shared>, method: Method, uri: Uri, h: Head
             ok(json!({ "docket": docket, "seq": s.seq, "id": s.id }))
         }
         "message" => {
+            typed_by_ok(&mut core, &from)?;
             let to = req["to"].as_str().unwrap_or_default();
             if to.is_empty() || to.len() > 200 {
                 return Err(fail(StatusCode::BAD_REQUEST, "a message names who it's to"));
@@ -427,17 +690,91 @@ async fn message(State(shared): State<Shared>, method: Method, uri: Uri, h: Head
             if !lands.is_some_and(|d| served.has(&d) && core.store.state(&d).ok().flatten().is_some()) {
                 return Err(fail(StatusCode::NOT_FOUND, format!("nothing at {to} is served here")));
             }
-            // From this hub, as what it was told: never from you (`me`), so
-            // nothing a peer sends is signed by this Mac's owner key.
+            // Written by this hub, as what it was told: never from you (`me`),
+            // so nothing a peer sends is signed by this Mac's owner key. From
+            // the other Mac (`fleet:<node>`), so a reply goes back there.
             let by = said_by(&req["by"]);
-            let me = crate::messages::Caller { addr: crate::messages::HUB.into(), block: None, session: None, who: Who::Hub };
             let subject = req["subject"].as_str().filter(|s| s.len() <= 200).map(|s| s.to_string());
-            let m = crate::messages::send(&mut core, &me, to, subject, &format!("{text}\n\n({})", by_words(&from, &by)), Vec::new())
+            let m = crate::messages::send(&mut core, &peer_caller(&from, &req["from"]), to, subject, &format!("{text}\n\n({})", by_words(&from, &by)), Vec::new())
                 .map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
-            ok(json!({ "n": m.id }))
+            ok(json!({ "n": m.id, "entry": m.entry }))
         }
-        other => Err(fail(StatusCode::BAD_REQUEST, format!("a message of kind {other:?}: note or message"))),
+        // A reply to a message one of this hub's panes (or you) sent the
+        // peer, naming the entry the peer wrote of it: it goes to who sent
+        // that, and nowhere else. Anything else answers as nothing here.
+        "reply" => {
+            let entry = req["in_reply_to"].as_str().filter(|e| e.len() <= 80 && e.starts_with("sha256:") && e[7..].bytes().all(|b| b.is_ascii_hexdigit())).unwrap_or_default();
+            let nothing = || fail(StatusCode::NOT_FOUND, "nothing that message answers is here");
+            let (addr, block, sent_on) =
+                fs::sent_get(core.store.conn(), &from, entry, link::now_ms()).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?.ok_or_else(nothing)?;
+            // The pane that sent it, if it's still open; or you.
+            let to = match &block {
+                // Still an agent's pane: never typed into a shell it left.
+                // On a docket served to the peer now, as a message's must be.
+                Some(b) if core.mirror.panes.get(b).is_some_and(|p| p.is_agent()) => {
+                    let served = link::served(&core).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+                    // And on the docket it sent it from: a pane that's another
+                    // docket's agent now never gets the reply.
+                    let on = crate::agents::docket_of(&core, b);
+                    if on.is_none() || on != sent_on || !on.is_some_and(|d| served.has(&d) && core.store.state(&d).ok().flatten().is_some()) {
+                        return Err(fail(StatusCode::NOT_FOUND, "the pane that sent that message isn't open now"));
+                    }
+                    b.clone()
+                }
+                Some(_) => return Err(fail(StatusCode::NOT_FOUND, "the pane that sent that message isn't open now")),
+                None if addr == crate::messages::ME => addr.clone(),
+                None => return Err(nothing()),
+            };
+            typed_by_ok(&mut core, &from)?;
+            if !fs::sent_reply(core.store.conn(), &from, entry).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))? {
+                return Err(fail(StatusCode::TOO_MANY_REQUESTS, format!("that message had its {} replies already: send a new message to go on", fs::REPLIES_PER_MESSAGE)));
+            }
+            let by = said_by(&req["by"]);
+            let subject = req["subject"].as_str().filter(|s| s.len() <= 200).map(|s| if s.starts_with("Re: ") { s.to_string() } else { format!("Re: {s}") });
+            let m = crate::messages::send(
+                &mut core,
+                &peer_caller(&from, &req["from"]),
+                &to,
+                subject,
+                &format!("{text}\n\n({}, replying to your message)", by_words(&from, &by)),
+                Vec::new(),
+            )
+            .map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+            say!("fleet: {from} replied to a message sent from this Mac");
+            ok(json!({ "n": m.id, "entry": m.entry }))
+        }
+        other => Err(fail(StatusCode::BAD_REQUEST, format!("a message of kind {other:?}: note, message or reply"))),
     }
+}
+
+/// The most messages and replies a peer has typed into this Mac's panes in
+/// a minute.
+const TYPED_PER_MINUTE: usize = 20;
+
+/// Whether `from` may have one more message or reply typed into a pane here
+/// now, counted when it may.
+fn typed_by_ok(core: &mut crate::hub::Core, from: &str) -> std::result::Result<(), Bad> {
+    let q = core.link.typed_by.entry(from.to_string()).or_default();
+    while q.front().is_some_and(|t| t.elapsed() > std::time::Duration::from_secs(60)) {
+        q.pop_front();
+    }
+    if q.len() >= TYPED_PER_MINUTE {
+        return Err(fail(StatusCode::TOO_MANY_REQUESTS, format!("{from} sent {TYPED_PER_MINUTE} messages in a minute already: try again in a minute")));
+    }
+    q.push_back(std::time::Instant::now());
+    Ok(())
+}
+
+/// Who a message from a peer is from, here: the peer's hub (`fleet:<node>`,
+/// so a reply goes back to it), with the sender's address as the peer says
+/// it, for show only (`studio/fleet/agent`).
+fn peer_caller(node: &str, label: &Value) -> crate::messages::Caller {
+    let label = label
+        .as_str()
+        .filter(|l| !l.is_empty() && l.len() <= 120 && !l.chars().any(|c| c.is_control() || crate::approve::hidden(c) || c == '@'))
+        .map(|l| if l == crate::messages::ME { "you" } else { l })
+        .unwrap_or("someone");
+    crate::messages::Caller { addr: format!("{node}/{label}"), block: Some(format!("{}{node}", crate::messages::FLEET_FROM)), session: None, who: Who::Hub }
 }
 
 /// Who a peer says wrote a note or message it forwards: a person, or an
@@ -574,6 +911,46 @@ async fn follow_again(State(shared): State<Shared>, axum::Json(req): axum::Json<
     ok(json!({ "following": true }))
 }
 
+#[derive(Deserialize)]
+struct ReplyThere {
+    docket: String,
+    entry: String,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    choice: Option<String>,
+    #[serde(default)]
+    nonce: Option<String>,
+}
+
+/// Answer another Mac's agent's message to you, from here: sent to that
+/// Mac's hub now, which writes it (`reply_to_you` there). Only for a docket
+/// of the other Mac's; never queued.
+async fn reply_there(State(shared): State<Shared>, axum::Json(req): axum::Json<ReplyThere>) -> Answer {
+    if req.body.trim().is_empty() && req.choice.is_none() {
+        return Err(fail(StatusCode::BAD_REQUEST, "an empty reply"));
+    }
+    let payload = json!({ "entry": req.entry, "body": req.body, "choice": req.choice, "nonce": req.nonce });
+    let Some(r) = answer::forward(&shared, &req.docket, "reply", payload).await else {
+        return Err(fail(StatusCode::BAD_REQUEST, format!("{} is this Mac's: answer its messages with wh reply", req.docket)));
+    };
+    let v = r.map_err(|(s, m)| fail(s, m))?;
+    let home = {
+        let core = shared.lock();
+        core.link.peer_home(&core.fleet, &req.docket)
+    };
+    if let Some(home) = home {
+        super::presence::answered(&mut shared.lock(), &home, &req.entry);
+    }
+    ok(v)
+}
+
+/// This Mac's open dockets by repo, and what's served: to choose `fleet.serve`.
+async fn repos(State(shared): State<Shared>) -> Answer {
+    link::learn_repos(&shared).await;
+    link::repos(&shared.lock()).map(ok).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?
+}
+
 async fn sync(State(shared): State<Shared>) -> Answer {
     shared.lock().link.restart();
     ok(json!({ "ok": true }))
@@ -587,14 +964,17 @@ pub async fn send_live(shared: &Shared, home: &str, docket: &str, kind: &str, pa
     let outcome = match &r {
         Ok(_) => "sent",
         Err(e) if e.downcast_ref::<super::follow::Asleep>().is_some() => "asleep",
+        // Taken, then no answer: it may have been written.
+        Err(e) if e.downcast_ref::<super::follow::NoAnswer>().is_some() => "unknown",
         Err(_) => "refused",
     };
     let _ = fs::count_write(shared.lock().store.conn(), docket, home, kind, "live", outcome);
     r.map_err(|e| match outcome {
-        "asleep" => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            format!("{home} is asleep, or off the network: the {kind} wasn't written. Try again when it's awake, or leave it on one of this Mac's dockets"),
-        ),
+        "asleep" => {
+            let asleep = super::presence::asleep_words(&shared.lock(), home);
+            (StatusCode::SERVICE_UNAVAILABLE, format!("{asleep}: the {kind} wasn't sent. Try again when it's awake, or leave it on one of this Mac's dockets"))
+        }
+        "unknown" => (StatusCode::GATEWAY_TIMEOUT, format!("{e:#}: look at the other Mac's record before sending the {kind} again")),
         _ => (StatusCode::BAD_GATEWAY, format!("{e:#}")),
     })
 }

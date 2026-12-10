@@ -5,7 +5,8 @@
 import { get, getText, post, type ApiError } from "../api.ts";
 import type { Change } from "../follow.ts";
 
-export type SchemaSource = "settings" | "lua" | "default" | "db" | "env" | "keychain" | "none";
+export type SchemaSource =
+  "settings" | "lua" | "default" | "db" | "env" | "keychain" | "none";
 
 export type SchemaType = {
   kind: string;
@@ -64,7 +65,9 @@ export const SUPPORTED_SCHEMA_KINDS: ReadonlySet<string> = new Set([
 ]);
 
 /** Whether the generic registry renderer can display and/or edit `entry`. */
-export function canRenderSchemaEntry(entry: SchemaEntry | null | undefined): boolean {
+export function canRenderSchemaEntry(
+  entry: SchemaEntry | null | undefined,
+): boolean {
   if (!entry || entry.access === "hidden") return false;
   const kind = entry.type?.kind;
   if (!kind || !SUPPORTED_SCHEMA_KINDS.has(kind)) return false;
@@ -76,13 +79,19 @@ export function canRenderSchemaEntry(entry: SchemaEntry | null | undefined): boo
 }
 
 /** Concrete, visible schema entries (excluding pattern templates and hidden entries). */
-export function concreteSchemaEntries(schema: SettingsSchema | null | undefined): SchemaEntry[] {
+export function concreteSchemaEntries(
+  schema: SettingsSchema | null | undefined,
+): SchemaEntry[] {
   if (!schema) return [];
-  return schema.settings.filter((e) => e.access !== "hidden" && !e.key.includes("*") && "value" in e);
+  return schema.settings.filter(
+    (e) => e.access !== "hidden" && !e.key.includes("*") && "value" in e,
+  );
 }
 
 /** Unique section names present in `schema` that have at least one renderable entry. */
-export function renderableSections(schema: SettingsSchema | null | undefined): string[] {
+export function renderableSections(
+  schema: SettingsSchema | null | undefined,
+): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
   for (const e of concreteSchemaEntries(schema)) {
@@ -166,27 +175,40 @@ export function formatConflictValue(v: unknown): string {
 }
 
 /** Look up a concrete setting's effective value from `/api/settings/schema`. */
-export function schemaValue(schema: SettingsSchema | null | undefined, key: string): unknown {
+export function schemaValue(
+  schema: SettingsSchema | null | undefined,
+  key: string,
+): unknown {
   if (!schema) return undefined;
   const hit = schema.settings.find((e) => e.key === key && "value" in e);
   if (hit) return hit.value;
   if (key.startsWith("build.gates.")) {
     const gates = schema.settings.find((e) => e.key === "build.gates")?.value;
     if (gates && typeof gates === "object" && !Array.isArray(gates)) {
-      return (gates as Record<string, unknown>)[key.slice("build.gates.".length)];
+      return (gates as Record<string, unknown>)[
+        key.slice("build.gates.".length)
+      ];
     }
   }
   return undefined;
 }
 
 /** Whether `key` is a concrete schema setting key (never a file/doc tag like `file:settings.json`). */
-export function isSchemaExpectKey(schema: SettingsSchema | null | undefined, key: string): boolean {
+export function isSchemaExpectKey(
+  schema: SettingsSchema | null | undefined,
+  key: string,
+): boolean {
   if (!key || key.startsWith("file:") || key.startsWith("doc:")) return false;
   if (!schema) return false;
   if (schema.settings.some((e) => e.key === key && "value" in e)) return true;
   if (key.startsWith("build.gates.")) {
     const gates = schema.settings.find((e) => e.key === "build.gates")?.value;
-    return Boolean(gates && typeof gates === "object" && !Array.isArray(gates) && key.slice("build.gates.".length) in (gates as Record<string, unknown>));
+    return Boolean(
+      gates &&
+      typeof gates === "object" &&
+      !Array.isArray(gates) &&
+      key.slice("build.gates.".length) in (gates as Record<string, unknown>),
+    );
   }
   return false;
 }
@@ -228,14 +250,23 @@ export function extractExpect(
     filterOverride(overrideExpect);
     return out;
   }
-  const known = new Set(schema.settings.filter((e) => "value" in e).map((e) => e.key));
+  const known = new Set(
+    schema.settings.filter((e) => "value" in e).map((e) => e.key),
+  );
   const walk = (obj: Record<string, unknown>, at: string[]) => {
     for (const [k, v] of Object.entries(obj)) {
       if (at.length === 0 && k === "expect") continue;
       const next = [...at, k];
       const key = next.join(".");
       // Special-case `build.gates.<name>` so two different gates never conflict.
-      if (next.length === 2 && next[0] === "build" && next[1] === "gates" && v && typeof v === "object" && !Array.isArray(v)) {
+      if (
+        next.length === 2 &&
+        next[0] === "build" &&
+        next[1] === "gates" &&
+        v &&
+        typeof v === "object" &&
+        !Array.isArray(v)
+      ) {
         for (const gk of Object.keys(v as Record<string, unknown>)) {
           const gkey = `build.gates.${gk}`;
           const cur = schemaValue(schema, gkey);
@@ -247,7 +278,12 @@ export function extractExpect(
         out[key] = schemaValue(schema, key) ?? null;
         continue;
       }
-      if (v && typeof v === "object" && !Array.isArray(v) && Object.keys(v).length > 0) {
+      if (
+        v &&
+        typeof v === "object" &&
+        !Array.isArray(v) &&
+        Object.keys(v).length > 0
+      ) {
         walk(v as Record<string, unknown>, next);
       } else {
         const cur = schemaValue(schema, key);
@@ -267,7 +303,8 @@ export function conflictFrom409(
   done?: FieldConflict["done"],
 ): FieldConflict | null {
   if (err.status !== 409) return null;
-  const body = err.body as { conflicts?: { key: string; now: unknown }[] } | undefined;
+  const body = err.body as
+    { conflicts?: { key: string; now: unknown }[] } | undefined;
   const first = body?.conflicts?.[0];
   if (!first || typeof first.key !== "string") return null;
   const formatted = formatConflictValue(first.now);
@@ -307,7 +344,10 @@ export function fieldConflictOnLiveUpdate(
 }
 
 /** Whether a `settings` event's `changed` set names the open guide/brief `docId`. */
-export function docChangedInEvent(docId: string, changed: Set<string>): boolean {
+export function docChangedInEvent(
+  docId: string,
+  changed: Set<string>,
+): boolean {
   return changed.has(`doc:${docId}`);
 }
 
@@ -320,7 +360,8 @@ export function luaChangedInEvent(file: string, changed: Set<string>): boolean {
 export function docConflictFrom409(err: ApiError): DocNotice | null {
   if (err.status !== 409) return null;
   const body = err.body as { hash?: string; text?: string } | undefined;
-  if (!body || typeof body.hash !== "string" || typeof body.text !== "string") return null;
+  if (!body || typeof body.hash !== "string" || typeof body.text !== "string")
+    return null;
   return { kind: "conflict", hash: body.hash, text: body.text };
 }
 
@@ -334,14 +375,28 @@ function escapeRegex(s: string): string {
 }
 
 /** Strip file/line/column phrasing already stated in the broken banner heading. */
-export function cleanBrokenDetail(file: string, error: string, line?: number, column?: number): string | null {
+export function cleanBrokenDetail(
+  file: string,
+  error: string,
+  line?: number,
+  column?: number,
+): string | null {
   let d = error.trim();
   const f = escapeRegex(file);
-  d = d.replace(new RegExp(`^${f}\\s+(?:doesn't parse|doesn't load|has an error)\\s*:?\\s*`, "i"), "");
+  d = d.replace(
+    new RegExp(
+      `^${f}\\s+(?:doesn't parse|doesn't load|has an error)\\s*:?\\s*`,
+      "i",
+    ),
+    "",
+  );
   d = d.replace(new RegExp(`^${f}\\s*:\\s*`, "i"), "");
   if (typeof line === "number" && line > 0) {
     if (typeof column === "number" && column > 0) {
-      d = d.replace(new RegExp(`\\s*at line ${line},?\\s+column ${column}\\.?$`, "i"), "");
+      d = d.replace(
+        new RegExp(`\\s*at line ${line},?\\s+column ${column}\\.?$`, "i"),
+        "",
+      );
     }
     d = d.replace(new RegExp(`\\s*at line ${line}\\.?$`, "i"), "");
   }
@@ -350,38 +405,79 @@ export function cleanBrokenDetail(file: string, error: string, line?: number, co
 }
 
 /** Normalize `schema.broken` (list or legacy single object) into a list. */
-export function normalizeBroken(broken: BrokenConfig[] | BrokenConfig | null | undefined): BrokenConfig[] {
+export function normalizeBroken(
+  broken: BrokenConfig[] | BrokenConfig | null | undefined,
+): BrokenConfig[] {
   if (!broken) return [];
-  return Array.isArray(broken) ? broken.filter((b) => Boolean(b && b.error)) : broken.error ? [broken] : [];
+  return Array.isArray(broken)
+    ? broken.filter((b) => Boolean(b && b.error))
+    : broken.error
+      ? [broken]
+      : [];
 }
 
 /** Format a single `broken` object from `/api/settings/schema` for the Settings banner. */
-export function brokenBanner(broken: BrokenConfig | null | undefined): { file: string; heading: string; detail: string | null; canHistory: boolean } | null {
+export function brokenBanner(
+  broken: BrokenConfig | null | undefined,
+): {
+  file: string;
+  heading: string;
+  detail: string | null;
+  canHistory: boolean;
+} | null {
   if (!broken || !broken.error) return null;
   const file = broken.file || "settings.json";
-  const where = typeof broken.line === "number" && broken.line > 0
-    ? typeof broken.column === "number" && broken.column > 0
-      ? ` at line ${broken.line}, column ${broken.column}`
-      : ` at line ${broken.line}`
-    : "";
+  const where =
+    typeof broken.line === "number" && broken.line > 0
+      ? typeof broken.column === "number" && broken.column > 0
+        ? ` at line ${broken.line}, column ${broken.column}`
+        : ` at line ${broken.line}`
+      : "";
   const heading = `${file} has an error${where}`;
-  const detail = cleanBrokenDetail(file, broken.error, broken.line, broken.column);
+  const detail = cleanBrokenDetail(
+    file,
+    broken.error,
+    broken.line,
+    broken.column,
+  );
   return {
     file,
     heading,
-    detail: detail && detail.toLowerCase() !== heading.toLowerCase() ? detail : null,
+    detail:
+      detail && detail.toLowerCase() !== heading.toLowerCase() ? detail : null,
     canHistory: file === "settings.json",
   };
 }
 
 /** Format all broken config entries from `/api/settings/schema`. */
-export function brokenBanners(broken: BrokenConfig[] | BrokenConfig | null | undefined): { file: string; heading: string; detail: string | null; canHistory: boolean }[] {
+export function brokenBanners(
+  broken: BrokenConfig[] | BrokenConfig | null | undefined,
+): {
+  file: string;
+  heading: string;
+  detail: string | null;
+  canHistory: boolean;
+}[] {
   return normalizeBroken(broken)
     .map((b) => brokenBanner(b))
-    .filter((b): b is { file: string; heading: string; detail: string | null; canHistory: boolean } => b !== null);
+    .filter(
+      (
+        b,
+      ): b is {
+        file: string;
+        heading: string;
+        detail: string | null;
+        canHistory: boolean;
+      } => b !== null,
+    );
 }
 
-const DB_KEYS = new Set(["review.paused", "review.enabled", "review.post_override", "build.paused"]);
+const DB_KEYS = new Set([
+  "review.paused",
+  "review.enabled",
+  "review.post_override",
+  "build.paused",
+]);
 
 /** Only refetch `/api/settings/schema` on `settings` events (reconnect/refresh handled by `affects`). */
 export function settingsFollow(c: Change): boolean {
@@ -420,7 +516,10 @@ export function canSaveDraft(
 }
 
 /** Look up a concrete schema entry by key. */
-export function schemaEntry(schema: SettingsSchema | null | undefined, key: string): SchemaEntry | null {
+export function schemaEntry(
+  schema: SettingsSchema | null | undefined,
+  key: string,
+): SchemaEntry | null {
   if (!schema) return null;
   return schema.settings.find((e) => e.key === key && "value" in e) ?? null;
 }
@@ -436,7 +535,8 @@ export function controlLockReason(
   if (!schema) return "Loading settings...";
   const entry = schemaEntry(schema, key);
   if (entry?.locked_by) return `Set by ${entry.locked_by}`;
-  if (entry?.access === "read_only") return entry.readonly_reason || "Read-only hub setting";
+  if (entry?.access === "read_only")
+    return entry.readonly_reason || "Read-only hub setting";
   return brokenControlReason(broken, key, source ?? entry?.source);
 }
 
@@ -446,14 +546,17 @@ export function secretLockReason(
   viaTailnet: boolean,
   disabledReason?: string | null,
 ): string | null {
-  if (viaTailnet) return "Secrets can only be changed on this Mac, never over the tailnet.";
+  if (viaTailnet)
+    return "Secrets can only be changed on this Mac, never over the tailnet.";
   if (disabledReason) return disabledReason;
   if (entry?.locked_by) return `Set by ${entry.locked_by}`;
   return null;
 }
 
 /** Reason a Setup action button (Tailnet, Hooks, Skill) is disabled, or null when enabled. */
-export function setupActionLockReason(disabledReason?: string | null): string | null {
+export function setupActionLockReason(
+  disabledReason?: string | null,
+): string | null {
   return disabledReason && disabledReason.trim() ? disabledReason : null;
 }
 
@@ -472,8 +575,10 @@ export function brokenControlReason(
   }
   for (const b of list) {
     const file = b.file || "settings.json";
-    if (file === "review.lua" && key.startsWith("review.")) return "Fix review.lua first";
-    if (file === "build.lua" && key.startsWith("build.")) return "Fix build.lua first";
+    if (file === "review.lua" && key.startsWith("review."))
+      return "Fix review.lua first";
+    if (file === "build.lua" && key.startsWith("build."))
+      return "Fix build.lua first";
   }
   return null;
 }
@@ -487,7 +592,20 @@ export function sectionBrokenReason(
   const list = Array.isArray(broken) ? broken : [broken];
   const files = new Set(list.map((b) => b.file || "settings.json"));
   if (files.has("settings.json")) {
-    return ["orders", "gates", "runtimes", "agents", "repos", "build", "review", "memory", "notifications", "costs", "setup", "lua"].includes(sectionId)
+    return [
+      "orders",
+      "gates",
+      "runtimes",
+      "agents",
+      "repos",
+      "build",
+      "review",
+      "memory",
+      "notifications",
+      "costs",
+      "setup",
+      "lua",
+    ].includes(sectionId)
       ? "Fix settings.json first"
       : null;
   }
@@ -502,7 +620,8 @@ export function sectionBrokenReason(
       return null;
     case "agents":
     case "repos":
-      if (files.has("review.lua") && files.has("build.lua")) return "Fix review.lua and build.lua first";
+      if (files.has("review.lua") && files.has("build.lua"))
+        return "Fix review.lua and build.lua first";
       if (files.has("review.lua")) return "Fix review.lua first";
       if (files.has("build.lua")) return "Fix build.lua first";
       return null;
@@ -519,11 +638,19 @@ export function fetchHistory(file?: string): Promise<HistoryEntry[]> {
 }
 
 export function readHistory(id: string): Promise<string> {
-  return getText(`/api/settings/history/${id.split("/").map(encodeURIComponent).join("/")}`);
+  return getText(
+    `/api/settings/history/${id.split("/").map(encodeURIComponent).join("/")}`,
+  );
 }
 
-export function restoreHistory(id: string, base?: string): Promise<{ file: string; version: number; changed: string[] }> {
-  return post("/api/settings/history/restore", base !== undefined ? { id, base } : { id });
+export function restoreHistory(
+  id: string,
+  base?: string,
+): Promise<{ file: string; version: number; changed: string[] }> {
+  return post(
+    "/api/settings/history/restore",
+    base !== undefined ? { id, base } : { id },
+  );
 }
 
 // ---- Lua viewer API (read-only) ----
@@ -574,8 +701,15 @@ export function previewMigrate(): Promise<MigratePreview> {
   return post<MigratePreview>("/api/settings/migrate", { apply: false });
 }
 
-export function applyMigrate(settings_base: string, lua_base: string): Promise<MigrateResult> {
-  return post<MigrateResult>("/api/settings/migrate", { apply: true, settings_base, lua_base });
+export function applyMigrate(
+  settings_base: string,
+  lua_base: string,
+): Promise<MigrateResult> {
+  return post<MigrateResult>("/api/settings/migrate", {
+    apply: true,
+    settings_base,
+    lua_base,
+  });
 }
 
 // ---- Setup & write-only secrets API ----
@@ -606,7 +740,10 @@ export type PowerInfo = {
 };
 
 /** The pill on Setup's Keep awake card: its words and tone. */
-export function powerPill(p: PowerInfo): { text: string; tone: "ok" | "warn" | "off" } {
+export function powerPill(p: PowerInfo): {
+  text: string;
+  tone: "ok" | "warn" | "off";
+} {
   switch (p.state) {
     case "awake":
       return { text: "Awake", tone: "ok" };
@@ -675,6 +812,8 @@ export type SetupInfo = {
     enabled: boolean;
     count: number;
     subscriptions: PushSubInfo[];
+    /** Where this Mac's pushes go (`fleet.phone_origin`): absent when it pushes its own. */
+    route?: string | null;
   };
   team: {
     joined: boolean;
@@ -695,30 +834,67 @@ export function fetchSetup(): Promise<SetupInfo> {
   return get<SetupInfo>("/api/setup");
 }
 
-export function saveSecret(name: "linear" | "anthropic", value: string): Promise<{ ok: boolean; name: string; configured: boolean; source: string; locked_by?: string | null; version: number }> {
+export function saveSecret(
+  name: "linear" | "anthropic",
+  value: string,
+): Promise<{
+  ok: boolean;
+  name: string;
+  configured: boolean;
+  source: string;
+  locked_by?: string | null;
+  version: number;
+}> {
   return post("/api/setup/secret", { name, value });
 }
 
-export function clearSecret(name: "linear" | "anthropic"): Promise<{ ok: boolean; name: string; configured: boolean; source: string; locked_by?: string | null; version: number }> {
+export function clearSecret(
+  name: "linear" | "anthropic",
+): Promise<{
+  ok: boolean;
+  name: string;
+  configured: boolean;
+  source: string;
+  locked_by?: string | null;
+  version: number;
+}> {
   return post("/api/setup/secret", { name, clear: true });
 }
 
-export function runSetupHooks(action: "install" | "remove"): Promise<{ ok: boolean; hooks: SetupInfo["hooks"] }> {
+export function runSetupHooks(
+  action: "install" | "remove",
+): Promise<{ ok: boolean; hooks: SetupInfo["hooks"] }> {
   return post("/api/setup/hooks", { action });
 }
 
-export function runSetupSkill(action: "install" | "remove"): Promise<{ ok: boolean; skill: SetupInfo["skill"] }> {
+export function runSetupSkill(
+  action: "install" | "remove",
+): Promise<{ ok: boolean; skill: SetupInfo["skill"] }> {
   return post("/api/setup/skill", { action });
 }
 
-export function installMemoryModel(): Promise<{ ok: boolean; installed: boolean; downloading: boolean }> {
+export function installMemoryModel(): Promise<{
+  ok: boolean;
+  installed: boolean;
+  downloading: boolean;
+}> {
   return post("/api/setup/memory/model", { action: "install" });
 }
 
-export function runSetupTailnet(action: "publish" | "unpublish"): Promise<{ ok: boolean; tailnet: SetupInfo["tailnet"] }> {
+export function runSetupTailnet(
+  action: "publish" | "unpublish",
+): Promise<{ ok: boolean; tailnet: SetupInfo["tailnet"] }> {
   return post("/api/setup/tailnet", { action });
 }
 
-export function unsubscribePush(opts: { endpoint?: string; all?: boolean }): Promise<{ ok: boolean; removed: number; count: number; subscriptions: PushSubInfo[] }> {
+export function unsubscribePush(opts: {
+  endpoint?: string;
+  all?: boolean;
+}): Promise<{
+  ok: boolean;
+  removed: number;
+  count: number;
+  subscriptions: PushSubInfo[];
+}> {
   return post("/api/setup/push/unsubscribe", opts);
 }

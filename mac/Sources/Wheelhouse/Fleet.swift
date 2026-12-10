@@ -47,6 +47,18 @@ enum Fleet {
         return d.prefix.count == 1 && d.n >= 1
     }
 
+    /// The Mac a docket is on, when it's another Mac's: by its prefix, from
+    /// `presence` in /api/state. Nil for this hub's own and a team's.
+    static func node(of id: String, presence: JSON) -> String? {
+        guard let d = parse(id), d.prefix.count == 1, d.prefix != prefix else { return nil }
+        return presence.array.first { $0["prefix"].str == d.prefix }?["node"].text
+    }
+
+    /// "studio asleep": the badge on an item on a Mac that isn't heard from.
+    static func asleepBadge(_ node: String?) -> String { "\(node ?? "Other Mac") asleep" }
+    /// "waiting on studio (asleep)".
+    static func waitingOn(_ node: String?) -> String { "waiting on \(node ?? "the other Mac") (asleep)" }
+
     /// One of this hub's own dockets: a fleet docket under its prefix.
     static func isOwn(_ id: String, prefix: String = Fleet.prefix) -> Bool {
         guard let d = parse(id) else { return false }

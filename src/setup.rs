@@ -335,9 +335,10 @@ pub fn routes() -> Router<Shared> {
 
 async fn setup_get(State(shared): State<Shared>, tailnet: Option<Extension<ViaTailnet>>) -> ApiResult {
     let via_tailnet = tailnet.is_some();
-    let (push_subs, team_info, panes) = {
+    let (push_subs, team_info, panes, push_route) = {
         let core = shared.lock();
         let subs = core.store.push_subs_info().unwrap_or_default();
+        let push_route = crate::push::route_words(&core, subs.len());
         let team = core
             .team
             .as_ref()
@@ -366,7 +367,7 @@ async fn setup_get(State(shared): State<Shared>, tailnet: Option<Extension<ViaTa
                 })
             })
             .collect();
-        (subs, team, panes)
+        (subs, team, panes, push_route)
     };
 
     let io = tokio::task::spawn_blocking(move || {
@@ -424,6 +425,8 @@ async fn setup_get(State(shared): State<Shared>, tailnet: Option<Extension<ViaTa
         "enabled": crate::notify::enabled(),
         "count": push_subs.len(),
         "subscriptions": push_subs,
+        // Where this Mac's pushes go (`fleet.phone_origin`): none when it pushes its own.
+        "route": push_route,
     });
     out["team"] = team_info;
     out["panes"] = Value::Array(panes);

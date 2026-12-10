@@ -14,21 +14,66 @@ import {
   type Msg,
   type ReviewPr,
   type RuntimeName,
+  wordlessAsk,
 } from "./api";
 import { atName, composeToast, type ComposeResult } from "./compose";
 import { AttentionIcon } from "./Verify";
 import { attentionShown } from "./evidence";
-import { ReviewActions, RiskChip, VerdictChip, draftLine, schedulePostReview, waitsWhy } from "./Reviews";
-import { MessageCard, msgFrom, msgTitle, scheduleDiscardMessage } from "./Messages";
+import {
+  ReviewActions,
+  RiskChip,
+  VerdictChip,
+  draftLine,
+  schedulePostReview,
+  waitsWhy,
+} from "./Reviews";
+import {
+  FleetMessageCard,
+  MessageCard,
+  msgFrom,
+  msgTitle,
+  scheduleDiscardMessage,
+} from "./Messages";
+import {
+  asleepBadge,
+  fleetMessageKey,
+  fleetReviewKey,
+  answerableThere,
+  nodeOfDocket,
+  waitingOn,
+  type FleetItems,
+  type FleetMessage,
+  type FleetReview,
+} from "./fleet";
 import { DocketScreen } from "./Docket";
-import { AppAvatar, IconActive, IconCheck, IconDisplay, IconExternal, IconInbox, IconPR, IconX, LiveIcon, TitleText } from "./icons";
+import {
+  AppAvatar,
+  IconActive,
+  IconCheck,
+  IconDisplay,
+  IconExternal,
+  IconInbox,
+  IconPR,
+  IconX,
+  LiveIcon,
+  TitleText,
+} from "./icons";
 import { isAnswerableKind } from "./keymap";
 import { ago, go, lastList, store, useHub } from "./live";
-import { InlineMd, Kbd, Sheet, useKeys, useMenu, usePhone, useToast, type MenuItem } from "./ui";
+import {
+  InlineMd,
+  Kbd,
+  Sheet,
+  useKeys,
+  useMenu,
+  usePhone,
+  useToast,
+  type MenuItem,
+} from "./ui";
 import { rowMenu, swipeEnd } from "./views";
 import { DisplayMenu } from "./Display";
 import { LargeTitle, SwipeRow, type SwipeAction } from "./mobile";
-import { StaleChip, usePane } from "./Pane";
+import { NodeChip, StaleChip, usePane } from "./Pane";
 import { QuestionPicker } from "./Picker";
 import {
   UNDO_MS,
@@ -58,6 +103,10 @@ export type Item = {
   at?: string | null;
   m?: Msg;
   p?: ReviewPr;
+  /** An agent's message to you on another Mac. */
+  fm?: FleetMessage;
+  /** A review on another Mac that needs you: read only here. */
+  fr?: FleetReview;
   key: string;
   live?: Live | null;
   who?: string;
@@ -96,15 +145,77 @@ const placeholder = (id: string, title: string, at: string): Docket =>
     quick: false,
   }) as Docket;
 
-export function inboxItems(dockets: Docket[], messages: Msg[] = [], prs: ReviewPr[] = []): Item[] {
+export function inboxItems(
+  dockets: Docket[],
+  messages: Msg[] = [],
+  prs: ReviewPr[] = [],
+  fleet?: FleetItems | null,
+): Item[] {
   const items: Item[] = [];
   const byId = new Map(dockets.map((d) => [d.id, d]));
+  // The other Macs': read only (a review), or answered through their hub (a message).
+  for (const r of fleet?.reviews ?? []) {
+    const d =
+      byId.get(r.docket) ||
+      placeholder(
+        r.docket,
+        `Review ${r.key ?? r.docket}${r.title ? `: ${r.title}` : ""}`,
+        r.updated_at || "",
+      );
+    const kind = r.attention.kind
+      ? (ATTENTION[r.attention.kind] ?? "Needs you")
+      : "Needs you";
+    const round = r.attention.round ? ` (round ${r.attention.round})` : "";
+    items.push({
+      d,
+      kind: "review",
+      fr: r,
+      line: `${kind}${round}: ${r.attention.text || r.title || ""} · answer on ${r.node}`,
+      at: r.updated_at,
+      key: fleetReviewKey(r),
+    });
+  }
+  for (const m of fleet?.messages ?? []) {
+    const d =
+      byId.get(m.docket) ||
+      placeholder(
+        m.docket,
+        m.title || m.subject || m.docket,
+        m.created_at || "",
+      );
+    items.push({
+      d,
+      kind: "message",
+      fm: m,
+      line: `${m.from_app ? appName(m.from_app) : m.from} on ${m.node}: ${m.subject || firstLine(m.body)}`,
+      at: m.created_at,
+      key: fleetMessageKey(m),
+    });
+  }
   for (const p of prs) {
     if (!p.attention) continue;
-    const d = (p.docket && byId.get(p.docket)) || placeholder(p.key, `Review ${p.key}${p.title ? `: ${p.title}` : ""}`, p.updated_at || "");
+    const d =
+      (p.docket && byId.get(p.docket)) ||
+      placeholder(
+        p.key,
+        `Review ${p.key}${p.title ? `: ${p.title}` : ""}`,
+        p.updated_at || "",
+      );
     const why = waitsWhy(p);
-    const what = p.attention.kind === "ready" ? [draftLine(p) ?? p.attention.text, why && `waits for you: ${why}`].filter(Boolean).join(" · ") : p.attention.text;
-    items.push({ d, kind: "review", p, line: `${ATTENTION[p.attention.kind] ?? "Needs you"} (round ${p.attention.round}): ${what}`, at: p.updated_at, key: `rv:${p.full_key}` });
+    const what =
+      p.attention.kind === "ready"
+        ? [draftLine(p) ?? p.attention.text, why && `waits for you: ${why}`]
+            .filter(Boolean)
+            .join(" · ")
+        : p.attention.text;
+    items.push({
+      d,
+      kind: "review",
+      p,
+      line: `${ATTENTION[p.attention.kind] ?? "Needs you"} (round ${p.attention.round}): ${what}`,
+      at: p.updated_at,
+      key: `rv:${p.full_key}`,
+    });
   }
   for (const m of messages) {
     const d =
@@ -126,7 +237,14 @@ export function inboxItems(dockets: Docket[], messages: Msg[] = [], prs: ReviewP
         live: null,
         quick: false,
       } as Docket);
-    items.push({ d, kind: "message", m, line: `${msgFrom(m)}: ${msgTitle(m)}`, at: m.created_at, key: `m${m.id}` });
+    items.push({
+      d,
+      kind: "message",
+      m,
+      line: `${msgFrom(m)}: ${msgTitle(m)}`,
+      at: m.created_at,
+      key: `m${m.id}`,
+    });
   }
   for (const d of dockets) {
     const s = d.live?.state;
@@ -141,18 +259,63 @@ export function inboxItems(dockets: Docket[], messages: Msg[] = [], prs: ReviewP
       const l = a.live!;
       const who = several ? agentLabel(a) : undefined;
       const key = several ? `${d.id}:${a.block}` : d.id;
-      if (l.state === "blocked") items.push({ d, kind: "blocked", line: l.msg || `${appName(a.app)} needs you`, at: l.since, key, live: l, who });
-      else if (l.state === "error" && open) items.push({ d, kind: "error", line: l.msg || "Failed", at: l.since, key, live: l, who });
+      if (l.state === "blocked")
+        items.push({
+          d,
+          kind: "blocked",
+          line:
+            l.msg?.trim() ||
+            wordlessAsk(l, a.app) ||
+            `${appName(a.app)} needs you`,
+          at: l.since,
+          key,
+          live: l,
+          who,
+        });
+      else if (l.state === "error" && open)
+        items.push({
+          d,
+          kind: "error",
+          line: l.msg || "Failed",
+          at: l.since,
+          key,
+          live: l,
+          who,
+        });
       else continue;
       asked = true;
     }
     if (asked || (live.length && s !== "done")) continue;
-    if (!live.length && s === "blocked") items.push({ d, kind: "blocked", line: d.live?.msg || `${appName(d.agent?.app)} needs you`, at: d.live?.since, key: d.id });
-    else if (!live.length && s === "error" && open) items.push({ d, kind: "error", line: d.live?.msg || "Failed", at: d.live?.since, key: d.id });
-    else if (s === "done" && open) items.push({ d, kind: "done", line: firstLine(d.last_turn) || "Finished its turn", at: d.live?.since || d.updated_at, key: d.id });
+    if (!live.length && s === "blocked")
+      items.push({
+        d,
+        kind: "blocked",
+        line: d.live?.msg || `${appName(d.agent?.app)} needs you`,
+        at: d.live?.since,
+        key: d.id,
+      });
+    else if (!live.length && s === "error" && open)
+      items.push({
+        d,
+        kind: "error",
+        line: d.live?.msg || "Failed",
+        at: d.live?.since,
+        key: d.id,
+      });
+    else if (s === "done" && open)
+      items.push({
+        d,
+        kind: "done",
+        line: firstLine(d.last_turn) || "Finished its turn",
+        at: d.live?.since || d.updated_at,
+        key: d.id,
+      });
   }
   const rank = { blocked: 0, review: 1, message: 2, error: 3, done: 4 };
-  return items.sort((a, b) => rank[a.kind] - rank[b.kind] || (b.at || "").localeCompare(a.at || ""));
+  return items.sort(
+    (a, b) =>
+      rank[a.kind] - rank[b.kind] || (b.at || "").localeCompare(a.at || ""),
+  );
 }
 
 /** An attention item's key in the list. */
@@ -161,7 +324,12 @@ const attKey = (a: Attention) => `at:${a.docket ?? a.title}:${a.kind}`;
 function firstLine(s?: string) {
   return s
     ?.split("\n")
-    .map((l) => l.replace(/^[#>*\-\s]+/, "").replace(/\*\*/g, "").trim())
+    .map((l) =>
+      l
+        .replace(/^[#>*\-\s]+/, "")
+        .replace(/\*\*/g, "")
+        .trim(),
+    )
     .find(Boolean);
 }
 
@@ -170,7 +338,11 @@ function leadHandleOf(d: Docket): string {
   const lead = liveAgents(d)[0];
   if (lead) return atName(lead);
   const a = d.agent;
-  if (a) return (a.pane.trim() || (a.app === "claude-code" ? "claude" : a.app)).split(/\s+/).join("-").toLowerCase();
+  if (a)
+    return (a.pane.trim() || (a.app === "claude-code" ? "claude" : a.app))
+      .split(/\s+/)
+      .join("-")
+      .toLowerCase();
   return "claude";
 }
 
@@ -215,7 +387,9 @@ function InboxAnswerButtons({
         type="button"
         className={`btn btn-small${denyPending ? " btn-undo-pending" : ""}`}
         disabled={!denyPending && (!!busy || !!reason)}
-        title={denyPending ? "Cancel deny" : (reason ?? "Deny prompt (5s undo)")}
+        title={
+          denyPending ? "Cancel deny" : (reason ?? "Deny prompt (5s undo)")
+        }
         onClick={(e) => {
           e.preventDefault();
           e.stopPropagation();
@@ -262,10 +436,15 @@ function QuickReply({
     if (!trimmed || busy || reason) return;
     const payload = /^@\S/.test(trimmed) ? trimmed : `@${handle} ${trimmed}`;
     setBusy(true);
-    post<ComposeResult>(`/api/dockets/${encodeURIComponent(d.id)}/compose`, { text: payload })
+    post<ComposeResult>(`/api/dockets/${encodeURIComponent(d.id)}/compose`, {
+      text: payload,
+    })
       .then((r) => {
         const said = composeToast(r);
-        toast(said ? said.text : `Sent to ${who}`, said?.error ? "error" : undefined);
+        toast(
+          said ? said.text : `Sent to ${who}`,
+          said?.error ? "error" : undefined,
+        );
         setText("");
         onClose();
         hub.reload();
@@ -361,7 +540,12 @@ function DocketlessReviewDetail({ p }: { p: ReviewPr }) {
         {p.author && <span className="muted">· by {p.author}</span>}
         <span className="spacer" />
         {p.url && (
-          <a className="btn btn-small btn-ghost" href={p.url} target="_blank" rel="noreferrer">
+          <a
+            className="btn btn-small btn-ghost"
+            href={p.url}
+            target="_blank"
+            rel="noreferrer"
+          >
             PR <IconExternal size={11} />
           </a>
         )}
@@ -375,9 +559,13 @@ function DocketlessReviewDetail({ p }: { p: ReviewPr }) {
         <div className="inbox-sheet-review-box">
           <strong>{ATTENTION[p.attention.kind] ?? "Needs you"}</strong>
           {draftLine(p) && <div className="rv-draft-line">{draftLine(p)}</div>}
-          {p.draft?.verdict && <div className="rv-draft-verdict">{p.draft.verdict}</div>}
+          {p.draft?.verdict && (
+            <div className="rv-draft-verdict">{p.draft.verdict}</div>
+          )}
           {why && <div className="rv-draft-why">Waits for you: {why}</div>}
-          {!p.draft && p.attention.text && <div className="muted">{p.attention.text}</div>}
+          {!p.draft && p.attention.text && (
+            <div className="muted">{p.attention.text}</div>
+          )}
         </div>
       )}
       <div className="inbox-sheet-review-actions">
@@ -396,18 +584,41 @@ export function InboxView() {
   const snoozes = useSnoozes();
   const pending = usePendingActions();
 
-  const allItems = useMemo(() => inboxItems(hub.state?.dockets ?? [], hub.state?.messages ?? [], hub.state?.review?.prs ?? []), [hub.state]);
-  const { visible: activeItems, snoozed: snoozedItems } = useMemo(() => partitionSnoozed(allItems, snoozes), [allItems, snoozes]);
+  const allItems = useMemo(
+    () =>
+      inboxItems(
+        hub.state?.dockets ?? [],
+        hub.state?.messages ?? [],
+        hub.state?.review?.prs ?? [],
+        hub.state?.fleet_items,
+      ),
+    [hub.state],
+  );
+  const { visible: activeItems, snoozed: snoozedItems } = useMemo(
+    () => partitionSnoozed(allItems, snoozes),
+    [allItems, snoozes],
+  );
 
-  const [groupBy, setGroupBy] = useState<"priority" | "docket">(() => store<"priority" | "docket">("inbox-group", "priority")[0]);
+  const [groupBy, setGroupBy] = useState<"priority" | "docket">(
+    () => store<"priority" | "docket">("inbox-group", "priority")[0],
+  );
   const [filter, setFilter] = useState<InboxFilter>({});
   const [showSnoozed, setShowSnoozed] = useState(false);
   const [sel, setSel] = useState<string | null>(null);
-  const [expandedPrompts, setExpandedPrompts] = useState<Set<string>>(() => new Set());
+  const [expandedPrompts, setExpandedPrompts] = useState<Set<string>>(
+    () => new Set(),
+  );
   const [replyKey, setReplyKey] = useState<string | null>(null);
   const [replySeq, setReplySeq] = useState(0);
-  const [reviseTrigger, setReviseTrigger] = useState<{ id: number; choice: string; seq: number } | null>(null);
-  const [msgReplyTrigger, setMsgReplyTrigger] = useState<{ id: number; seq: number } | null>(null);
+  const [reviseTrigger, setReviseTrigger] = useState<{
+    id: number;
+    choice: string;
+    seq: number;
+  } | null>(null);
+  const [msgReplyTrigger, setMsgReplyTrigger] = useState<{
+    id: number;
+    seq: number;
+  } | null>(null);
   const [sheetKey, setSheetKey] = useState<string | null>(null);
   const [filterSheetOpen, setFilterSheetOpen] = useState(false);
 
@@ -417,35 +628,61 @@ export function InboxView() {
   };
 
   const facets = useMemo(() => inboxFacets(activeItems), [activeItems]);
-  const activeFilterCount = (filter.repo ? 1 : 0) + (filter.session ? 1 : 0) + (filter.runtime ? 1 : 0);
+  const activeFilterCount =
+    (filter.repo ? 1 : 0) + (filter.session ? 1 : 0) + (filter.runtime ? 1 : 0);
   const hasFilter = activeFilterCount > 0;
 
   // Clear any stale filter value if no active items match it anymore.
   useEffect(() => {
-    if (filter.repo && !facets.repos.includes(filter.repo)) setFilter((f) => ({ ...f, repo: null }));
-    if (filter.session && !facets.sessions.includes(filter.session)) setFilter((f) => ({ ...f, session: null }));
-    if (filter.runtime && !facets.runtimes.includes(filter.runtime)) setFilter((f) => ({ ...f, runtime: null }));
+    if (filter.repo && !facets.repos.includes(filter.repo))
+      setFilter((f) => ({ ...f, repo: null }));
+    if (filter.session && !facets.sessions.includes(filter.session))
+      setFilter((f) => ({ ...f, session: null }));
+    if (filter.runtime && !facets.runtimes.includes(filter.runtime))
+      setFilter((f) => ({ ...f, runtime: null }));
   }, [facets, filter.repo, filter.session, filter.runtime]);
 
-  const filteredItems = useMemo(() => filterInboxItems(activeItems, filter), [activeItems, filter]);
-  const docketGroups = useMemo(() => (groupBy === "docket" ? groupInboxByDocket(filteredItems) : []), [groupBy, filteredItems]);
+  const filteredItems = useMemo(
+    () => filterInboxItems(activeItems, filter),
+    [activeItems, filter],
+  );
+  const docketGroups = useMemo(
+    () => (groupBy === "docket" ? groupInboxByDocket(filteredItems) : []),
+    [groupBy, filteredItems],
+  );
   const orderedItems = useMemo(
-    () => (groupBy === "docket" ? docketGroups.flatMap((g) => g.items) : filteredItems),
+    () =>
+      groupBy === "docket"
+        ? docketGroups.flatMap((g) => g.items)
+        : filteredItems,
     [groupBy, docketGroups, filteredItems],
   );
 
   // Not asks, but worth a look: held, failing, quiet, closed on your word.
-  const att = useMemo(() => attentionShown(hub.state?.attention, allItems.map((i) => ({ docket: i.d.id, kind: i.kind }))), [hub.state, allItems]);
+  const att = useMemo(
+    () =>
+      attentionShown(
+        hub.state?.attention,
+        allItems.map((i) => ({ docket: i.d.id, kind: i.kind })),
+      ),
+    [hub.state, allItems],
+  );
 
   const selAtt = att.find((a) => attKey(a) === sel);
-  const current = selAtt ? undefined : (orderedItems.find((i) => i.key === sel) ?? orderedItems[0]);
+  const current = selAtt
+    ? undefined
+    : (orderedItems.find((i) => i.key === sel) ?? orderedItems[0]);
   const shownAtt = selAtt ?? (current ? undefined : att[0]);
   const currentKey = current?.key ?? (shownAtt ? attKey(shownAtt) : undefined);
   const currentId = current?.d.id ?? shownAtt?.docket ?? undefined;
   const keys = [...orderedItems.map((i) => i.key), ...att.map(attKey)];
 
   // Keep phone docketless sheet synced with live state.
-  const sheetItem = useMemo(() => (sheetKey ? allItems.find((i) => i.key === sheetKey) ?? null : null), [sheetKey, allItems]);
+  const sheetItem = useMemo(
+    () =>
+      sheetKey ? (allItems.find((i) => i.key === sheetKey) ?? null) : null,
+    [sheetKey, allItems],
+  );
   useEffect(() => {
     if (sheetKey && !sheetItem) setSheetKey(null);
   }, [sheetKey, sheetItem]);
@@ -507,7 +744,13 @@ export function InboxView() {
       } else {
         snoozeItem(key, minutes);
       }
-      const desc = label ?? (minutes === -1 ? "until tomorrow morning" : minutes >= 60 ? `for ${Math.round(minutes / 60)}h` : `for ${minutes}m`);
+      const desc =
+        label ??
+        (minutes === -1
+          ? "until tomorrow morning"
+          : minutes >= 60
+            ? `for ${Math.round(minutes / 60)}h`
+            : `for ${minutes}m`);
       toast(`Snoozed ${desc}`, undefined, {
         label: "Undo",
         run: () => {
@@ -522,9 +765,22 @@ export function InboxView() {
   const itemContextMenu = (it: Item): MenuItem[] => {
     const base: MenuItem[] = it.d.entries ? rowMenu(it.d, hub, pane) : [];
     const snoozeEntries: MenuItem[] = [
-      { key: "snooze-30m", label: "Snooze 30m", hint: "S", onPick: () => doSnooze(it.key, 30) },
-      { key: "snooze-2h", label: "Snooze 2h", onPick: () => doSnooze(it.key, 120, "for 2h") },
-      { key: "snooze-tmrw", label: "Snooze until tomorrow", onPick: () => doSnooze(it.key, -1, "until tomorrow morning") },
+      {
+        key: "snooze-30m",
+        label: "Snooze 30m",
+        hint: "S",
+        onPick: () => doSnooze(it.key, 30),
+      },
+      {
+        key: "snooze-2h",
+        label: "Snooze 2h",
+        onPick: () => doSnooze(it.key, 120, "for 2h"),
+      },
+      {
+        key: "snooze-tmrw",
+        label: "Snooze until tomorrow",
+        onPick: () => doSnooze(it.key, -1, "until tomorrow morning"),
+      },
     ];
     return [...base, ...snoozeEntries];
   };
@@ -532,7 +788,9 @@ export function InboxView() {
   // On a phone each kind swipes to what it's waiting for: a message files,
   // a prompt approves or denies (5s undo on deny), a docket's turn or failure closes,
   // and every row can swipe left to snooze (or long-press for more snooze choices).
-  const swipes = (it: Item): { leading: SwipeAction[]; trailing: SwipeAction[]; full: boolean } => {
+  const swipes = (
+    it: Item,
+  ): { leading: SwipeAction[]; trailing: SwipeAction[]; full: boolean } => {
     const snoozeAct: SwipeAction = {
       key: "snooze",
       label: "Snooze",
@@ -545,19 +803,38 @@ export function InboxView() {
       return {
         leading: [],
         trailing: [
-          { key: "file", label: "File", icon: <IconCheck size={18} />, tone: "done", run: () => scheduleFileMessage(m) },
+          {
+            key: "file",
+            label: "File",
+            icon: <IconCheck size={18} />,
+            tone: "done",
+            run: () => scheduleFileMessage(m),
+          },
           snoozeAct,
         ],
         full: false,
       };
     }
-    if (it.kind === "review") return { leading: [], trailing: [snoozeAct], full: false };
+    if (it.kind === "review" || it.fm)
+      return { leading: [], trailing: [snoozeAct], full: false };
     const live = it.live ?? it.d.live;
     const leading: SwipeAction[] =
       it.kind === "blocked" && live?.answerable && !live.stale
         ? [
-            { key: "approve", label: "Approve", icon: <IconCheck size={18} />, tone: "approve", run: () => void hub.answer(it.d, true, it.live) },
-            { key: "deny", label: "Deny", icon: <IconX size={18} />, tone: "deny", run: () => scheduleDenyItem(it) },
+            {
+              key: "approve",
+              label: "Approve",
+              icon: <IconCheck size={18} />,
+              tone: "approve",
+              run: () => void hub.answer(it.d, true, it.live),
+            },
+            {
+              key: "deny",
+              label: "Deny",
+              icon: <IconX size={18} />,
+              tone: "deny",
+              run: () => scheduleDenyItem(it),
+            },
           ]
         : [];
     const end = it.d.entries ? swipeEnd(it.d, hub).slice(0, 1) : [];
@@ -567,7 +844,12 @@ export function InboxView() {
   useEffect(() => {
     lastList.path = "/inbox";
     lastList.title = "Inbox";
-    lastList.ids = [...new Set([...orderedItems.map((i) => i.d.id), ...att.flatMap((a) => (a.docket ? [a.docket] : []))])];
+    lastList.ids = [
+      ...new Set([
+        ...orderedItems.map((i) => i.d.id),
+        ...att.flatMap((a) => (a.docket ? [a.docket] : [])),
+      ]),
+    ];
   }, [orderedItems, att]);
 
   const move = (delta: number) => {
@@ -575,7 +857,9 @@ export function InboxView() {
     const i = Math.max(0, keys.indexOf(currentKey ?? ""));
     const next = keys[Math.max(0, Math.min(keys.length - 1, i + delta))];
     setSel(next);
-    document.querySelector(`[data-inbox="${CSS.escape(next)}"]`)?.scrollIntoView({ block: "nearest" });
+    document
+      .querySelector(`[data-inbox="${CSS.escape(next)}"]`)
+      ?.scrollIntoView({ block: "nearest" });
   };
 
   useKeys({
@@ -589,11 +873,14 @@ export function InboxView() {
     },
     o: () => {
       const l = current?.live ?? current?.d.live;
-      if (currentId && current?.d.entries && !l?.stale) pane.act(currentId, current?.live?.block);
+      if (currentId && current?.d.entries && !l?.stale)
+        pane.act(currentId, current?.live?.block);
     },
     e: () => {
       if (current?.kind === "message" && current.m) {
         scheduleFileMessage(current.m);
+      } else if (current?.fm || current?.fr) {
+        // The other Mac's: nothing to close from here.
       } else if (current && current.d.entries) {
         void hub.setStatus(current.d.id, "done", current.d.status);
       } else if (shownAtt?.docket) {
@@ -603,23 +890,41 @@ export function InboxView() {
     },
     a: () => {
       const l = current?.live ?? current?.d.live;
-      if (current && current.kind !== "message" && l?.answerable && !l.stale) void hub.answer(current.d, true, current.live);
+      if (
+        current &&
+        current.kind === "blocked" &&
+        l?.answerable &&
+        !l.stale &&
+        !l.away
+      )
+        void hub.answer(current.d, true, current.live);
     },
     // `x` denies with 5-second undo (`d` MUST NEVER deny in Inbox).
     x: () => {
       const l = current?.live ?? current?.d.live;
-      if (current && current.kind !== "message" && l?.answerable && !l.stale) scheduleDenyItem(current);
+      if (
+        current &&
+        current.kind === "blocked" &&
+        l?.answerable &&
+        !l.stale &&
+        !l.away
+      )
+        scheduleDenyItem(current);
     },
     r: () => {
       if (current?.kind === "done") {
         setReplyKey(current.key);
         setReplySeq((n) => n + 1);
       } else if (current?.m) {
-        const detailBox = document.querySelector<HTMLTextAreaElement>(".split-detail .msg-reply textarea");
+        const detailBox = document.querySelector<HTMLTextAreaElement>(
+          ".split-detail .msg-reply textarea",
+        );
         if (detailBox && detailBox.offsetParent !== null) detailBox.focus();
         else setMsgReplyTrigger({ id: current.m.id, seq: Date.now() });
       } else {
-        const box = document.querySelector<HTMLTextAreaElement>(".split-detail .chat-compose textarea, .split-detail .composer textarea, .split-detail .msg-reply textarea");
+        const box = document.querySelector<HTMLTextAreaElement>(
+          ".split-detail .chat-compose textarea, .split-detail .composer textarea, .split-detail .msg-reply textarea",
+        );
         box?.focus();
       }
     },
@@ -636,7 +941,13 @@ export function InboxView() {
       [1, 2, 3, 4, 5, 6].map((n) => [
         String(n),
         () => {
-          if (current?.m && current.m.options[n - 1] !== undefined) {
+          if (
+            current?.fm &&
+            answerableThere(current.fm) &&
+            current.fm.options[n - 1] !== undefined
+          ) {
+            void hub.replyThere(current.fm, "", current.fm.options[n - 1]);
+          } else if (current?.m && current.m.options[n - 1] !== undefined) {
             const choice = current.m.options[n - 1];
             if (isReviseOption(choice)) {
               setReviseTrigger({ id: current.m.id, choice, seq: Date.now() });
@@ -645,8 +956,15 @@ export function InboxView() {
             } else {
               void hub.replyTo(current.m.id, "", choice);
             }
-          } else if (current?.kind === "blocked" && (current.live ?? current.d.live)?.pickable) {
-            window.dispatchEvent(new CustomEvent("wh:inbox-pick", { detail: { key: current.key, n } }));
+          } else if (
+            current?.kind === "blocked" &&
+            (current.live ?? current.d.live)?.pickable
+          ) {
+            window.dispatchEvent(
+              new CustomEvent("wh:inbox-pick", {
+                detail: { key: current.key, n },
+              }),
+            );
           }
         },
       ]),
@@ -672,11 +990,14 @@ export function InboxView() {
   const renderItem = (it: Item) => {
     const l = it.live ?? it.d.live;
     const isPickable = it.kind === "blocked" && !!l?.pickable;
-    const isLongPrompt = it.kind === "blocked" && !isPickable && !!l?.answerable && !quick(l);
+    const isLongPrompt =
+      it.kind === "blocked" && !isPickable && !!l?.answerable && !quick(l);
     const isShortPrompt = it.kind === "blocked" && !isPickable && quick(l);
     const promptExpanded = expandedPrompts.has(it.key);
     const staleNote = phone ? staleAnswerReason(hub.state, l) : null;
-    const filingPending = it.m ? pending.has(fileMessageActionKey(it.m.id)) : false;
+    const filingPending = it.m
+      ? pending.has(fileMessageActionKey(it.m.id))
+      : false;
 
     const el = (
       <a
@@ -695,14 +1016,16 @@ export function InboxView() {
             setSel(it.key);
           }
         }}
-        onDoubleClick={() => (it.d.entries ? go(`/d/${it.d.id}`) : setSheetKey(it.key))}
+        onDoubleClick={() =>
+          it.d.entries ? go(`/d/${it.d.id}`) : setSheetKey(it.key)
+        }
         onContextMenu={(e) => {
           e.preventDefault();
           menu.open({ x: e.clientX, y: e.clientY }, itemContextMenu(it));
         }}
       >
         <span className="inbox-avatar">
-          {it.p ? (
+          {it.p || it.fr ? (
             <span className="inbox-pr">
               <IconPR size={14} />
             </span>
@@ -710,7 +1033,14 @@ export function InboxView() {
             <AppAvatar app={it.d.agent?.app} size={22} />
           )}
           <span className="inbox-badge">
-            <LiveIcon state={it.kind === "message" || it.kind === "review" ? "blocked" : it.kind} size={11} />
+            <LiveIcon
+              state={
+                it.kind === "message" || it.kind === "review"
+                  ? "blocked"
+                  : it.kind
+              }
+              size={11}
+            />
           </span>
         </span>
         <span className="inbox-main">
@@ -718,7 +1048,20 @@ export function InboxView() {
             <span className="inbox-title">
               <TitleText d={it.d} />
             </span>
-            <StaleChip live={l} />
+            <NodeChip
+              node={
+                it.fm?.node ??
+                it.fr?.node ??
+                nodeOfDocket(it.d.id, hub.state?.presence)
+              }
+            />
+            {(it.fm?.away || it.fr?.away) && (
+              <span className="stale-chip">
+                {asleepBadge(it.fm?.node ?? it.fr?.node)}
+              </span>
+            )}
+            {/* Another Mac's message or review is about itself, not its docket's pane. */}
+            {!it.fm && !it.fr && <StaleChip live={l} />}
             <span className="inbox-age">{ago(it.at)}</span>
             {!phone && (
               <button
@@ -738,9 +1081,26 @@ export function InboxView() {
           <span className="inbox-line">
             <span className="row-id">{it.d.id}</span>
             {it.who && <span className="inbox-who">{it.who} · </span>}
-            {it.kind === "blocked" ? (l?.kind ? `${l.kind}: ` : "Needs you: ") : it.kind === "error" ? "Failed: " : ""}
+            {it.kind === "blocked"
+              ? l?.kind
+                ? `${l.kind}: `
+                : "Needs you: "
+              : it.kind === "error"
+                ? "Failed: "
+                : ""}
             <InlineMd text={it.line} links={false} />
           </span>
+          {it.fm && (
+            <span className="inbox-actions inbox-msg-wrap">
+              <FleetMessageCard m={it.fm} compact />
+            </span>
+          )}
+          {it.fr && (
+            <span className="inbox-stale-note">
+              Read only here: answer it on {it.fr.node}
+              {it.fr.away ? `, ${waitingOn(it.fr.node)}` : ""}.
+            </span>
+          )}
           {it.p?.attention?.kind === "ready" && (
             <span className="inbox-actions">
               <ReviewActions p={it.p} small />
@@ -751,9 +1111,17 @@ export function InboxView() {
               <MessageCard
                 m={it.m}
                 compact
-                reviseChoice={reviseTrigger?.id === it.m.id ? reviseTrigger.choice : null}
-                reviseSeq={reviseTrigger?.id === it.m.id ? reviseTrigger.seq : undefined}
-                replySeq={msgReplyTrigger?.id === it.m.id ? msgReplyTrigger.seq : undefined}
+                reviseChoice={
+                  reviseTrigger?.id === it.m.id ? reviseTrigger.choice : null
+                }
+                reviseSeq={
+                  reviseTrigger?.id === it.m.id ? reviseTrigger.seq : undefined
+                }
+                replySeq={
+                  msgReplyTrigger?.id === it.m.id
+                    ? msgReplyTrigger.seq
+                    : undefined
+                }
                 onReviseClose={() => setReviseTrigger(null)}
               />
               {it.m.options.length === 0 && (
@@ -795,7 +1163,12 @@ export function InboxView() {
                 itemKey={it.key}
                 fallback={
                   l?.answerable ? (
-                    <InboxAnswerButtons itemKey={it.key} d={it.d} live={it.live} onDeny={() => scheduleDenyItem(it)} />
+                    <InboxAnswerButtons
+                      itemKey={it.key}
+                      d={it.d}
+                      live={it.live}
+                      onDeny={() => scheduleDenyItem(it)}
+                    />
                   ) : null
                 }
               />
@@ -805,7 +1178,11 @@ export function InboxView() {
             <div className="inbox-long-prompt">
               {l?.msg && (
                 <>
-                  <div className={`inbox-prompt-preview${promptExpanded ? " expanded" : ""}`}>{l.msg}</div>
+                  <div
+                    className={`inbox-prompt-preview${promptExpanded ? " expanded" : ""}`}
+                  >
+                    {l.msg}
+                  </div>
                   <button
                     type="button"
                     className="inbox-prompt-toggle"
@@ -820,17 +1197,41 @@ export function InboxView() {
                 </>
               )}
               <span className="inbox-actions">
-                <InboxAnswerButtons itemKey={it.key} d={it.d} live={it.live} onDeny={() => scheduleDenyItem(it)} />
+                <InboxAnswerButtons
+                  itemKey={it.key}
+                  d={it.d}
+                  live={it.live}
+                  onDeny={() => scheduleDenyItem(it)}
+                />
               </span>
-              {staleNote && <span className="inbox-stale-note">{staleNote}</span>}
+              {staleNote && (
+                <span className="inbox-stale-note">{staleNote}</span>
+              )}
             </div>
           )}
+          {it.kind === "blocked" &&
+            !isPickable &&
+            !l?.answerable &&
+            l?.answer_on &&
+            !l.away && (
+              <span className="inbox-stale-note">
+                Answer it on {l.answer_on}: there's nothing here to check its
+                words against.
+              </span>
+            )}
           {isShortPrompt && (
             <>
               <span className="inbox-actions">
-                <InboxAnswerButtons itemKey={it.key} d={it.d} live={it.live} onDeny={() => scheduleDenyItem(it)} />
+                <InboxAnswerButtons
+                  itemKey={it.key}
+                  d={it.d}
+                  live={it.live}
+                  onDeny={() => scheduleDenyItem(it)}
+                />
               </span>
-              {staleNote && <span className="inbox-stale-note">{staleNote}</span>}
+              {staleNote && (
+                <span className="inbox-stale-note">{staleNote}</span>
+              )}
             </>
           )}
           {it.kind === "done" && (
@@ -842,7 +1243,9 @@ export function InboxView() {
                 setReplyKey(it.key);
                 setReplySeq((n) => n + 1);
               }}
-              onClose={() => setReplyKey((cur) => (cur === it.key ? null : cur))}
+              onClose={() =>
+                setReplyKey((cur) => (cur === it.key ? null : cur))
+              }
             />
           )}
         </span>
@@ -857,7 +1260,9 @@ export function InboxView() {
         leading={sw.leading}
         trailing={sw.trailing}
         fullTrailing={sw.full}
-        onLongPress={() => menu.open(new DOMRect(), itemContextMenu(it), it.d.id)}
+        onLongPress={() =>
+          menu.open(new DOMRect(), itemContextMenu(it), it.d.id)
+        }
       >
         {el}
       </SwipeRow>
@@ -865,28 +1270,52 @@ export function InboxView() {
   };
 
   const showToolbar = activeItems.length > 0 || snoozedItems.length > 0;
-  const completelyEmpty = activeItems.length === 0 && att.length === 0 && snoozedItems.length === 0;
+  const completelyEmpty =
+    activeItems.length === 0 && att.length === 0 && snoozedItems.length === 0;
 
   return (
     <div className="view inbox">
       <header className="view-head">
         <span className="view-title">
-          <IconInbox size={15} /> Inbox <span className="view-count">{counts.waiting}</span>
+          <IconInbox size={15} /> Inbox{" "}
+          <span className="view-count">{counts.waiting}</span>
         </span>
         <span className="spacer" />
-        {counts.waiting > 0 && <span className="inbox-sum blocked">{counts.waiting} waiting on you</span>}
-        {counts.error > 0 && <span className="inbox-sum error">{counts.error} failed</span>}
+        {counts.waiting > 0 && (
+          <span className="inbox-sum blocked">
+            {counts.waiting} waiting on you
+          </span>
+        )}
+        {counts.error > 0 && (
+          <span className="inbox-sum error">{counts.error} failed</span>
+        )}
         {!phone && <DisplayMenu />}
       </header>
       <LargeTitle title="Inbox" count={counts.waiting} />
-      {showToolbar && (
-        phone ? (
-          <div className="inbox-toolbar inbox-toolbar-phone" role="toolbar" aria-label="Inbox triage">
-            <div className="seg seg-text inbox-group-seg" role="group" aria-label="Group by">
-              <button type="button" className={groupBy === "priority" ? "on" : ""} onClick={() => changeGroupBy("priority")}>
+      {showToolbar &&
+        (phone ? (
+          <div
+            className="inbox-toolbar inbox-toolbar-phone"
+            role="toolbar"
+            aria-label="Inbox triage"
+          >
+            <div
+              className="seg seg-text inbox-group-seg"
+              role="group"
+              aria-label="Group by"
+            >
+              <button
+                type="button"
+                className={groupBy === "priority" ? "on" : ""}
+                onClick={() => changeGroupBy("priority")}
+              >
                 Priority
               </button>
-              <button type="button" className={groupBy === "docket" ? "on" : ""} onClick={() => changeGroupBy("docket")}>
+              <button
+                type="button"
+                className={groupBy === "docket" ? "on" : ""}
+                onClick={() => changeGroupBy("docket")}
+              >
                 Docket
               </button>
             </div>
@@ -904,17 +1333,37 @@ export function InboxView() {
             </button>
           </div>
         ) : (
-          <div className="inbox-toolbar" role="toolbar" aria-label="Inbox triage">
-            <div className="seg seg-text inbox-group-seg" role="group" aria-label="Group by">
-              <button type="button" className={groupBy === "priority" ? "on" : ""} onClick={() => changeGroupBy("priority")}>
+          <div
+            className="inbox-toolbar"
+            role="toolbar"
+            aria-label="Inbox triage"
+          >
+            <div
+              className="seg seg-text inbox-group-seg"
+              role="group"
+              aria-label="Group by"
+            >
+              <button
+                type="button"
+                className={groupBy === "priority" ? "on" : ""}
+                onClick={() => changeGroupBy("priority")}
+              >
                 Priority
               </button>
-              <button type="button" className={groupBy === "docket" ? "on" : ""} onClick={() => changeGroupBy("docket")}>
+              <button
+                type="button"
+                className={groupBy === "docket" ? "on" : ""}
+                onClick={() => changeGroupBy("docket")}
+              >
                 Docket
               </button>
             </div>
             <div className="inbox-filters">
-              <button type="button" className={`inbox-filter-pill${!hasFilter ? " on" : ""}`} onClick={() => setFilter({})}>
+              <button
+                type="button"
+                className={`inbox-filter-pill${!hasFilter ? " on" : ""}`}
+                onClick={() => setFilter({})}
+              >
                 All
               </button>
               {facets.repos.length > 0 && (
@@ -922,7 +1371,9 @@ export function InboxView() {
                   className={`inbox-filter-select${filter.repo ? " on" : ""}`}
                   aria-label="Filter by repo"
                   value={filter.repo ?? ""}
-                  onChange={(e) => setFilter((f) => ({ ...f, repo: e.target.value || null }))}
+                  onChange={(e) =>
+                    setFilter((f) => ({ ...f, repo: e.target.value || null }))
+                  }
                 >
                   <option value="">Repo</option>
                   {facets.repos.map((r) => (
@@ -937,7 +1388,12 @@ export function InboxView() {
                   className={`inbox-filter-select${filter.session ? " on" : ""}`}
                   aria-label="Filter by session"
                   value={filter.session ?? ""}
-                  onChange={(e) => setFilter((f) => ({ ...f, session: e.target.value || null }))}
+                  onChange={(e) =>
+                    setFilter((f) => ({
+                      ...f,
+                      session: e.target.value || null,
+                    }))
+                  }
                 >
                   <option value="">Session</option>
                   {facets.sessions.map((s) => (
@@ -953,7 +1409,12 @@ export function InboxView() {
                     type="button"
                     key={rt}
                     className={`inbox-filter-pill${filter.runtime === rt ? " on" : ""}`}
-                    onClick={() => setFilter((f) => ({ ...f, runtime: f.runtime === rt ? null : rt }))}
+                    onClick={() =>
+                      setFilter((f) => ({
+                        ...f,
+                        runtime: f.runtime === rt ? null : rt,
+                      }))
+                    }
                   >
                     {runtimeTitle(rt)}
                   </button>
@@ -970,13 +1431,15 @@ export function InboxView() {
               </button>
             )}
           </div>
-        )
-      )}
+        ))}
       {completelyEmpty ? (
         <div className="view-empty inbox-zero">
           <IconInbox size={28} />
           <div className="inbox-zero-title">You're all caught up</div>
-          <div className="muted">Nothing is waiting on you. Agents that block, fail, or finish a turn show up here.</div>
+          <div className="muted">
+            Nothing is waiting on you. Agents that block, fail, or finish a turn
+            show up here.
+          </div>
         </div>
       ) : (
         <div className="split">
@@ -1010,7 +1473,11 @@ export function InboxView() {
                   <span className="group-label">Snoozed</span>
                   <span className="view-count">{snoozedItems.length}</span>
                   <span className="spacer" />
-                  <button type="button" className="btn btn-small btn-ghost" onClick={() => setShowSnoozed(false)}>
+                  <button
+                    type="button"
+                    className="btn btn-small btn-ghost"
+                    onClick={() => setShowSnoozed(false)}
+                  >
                     Hide
                   </button>
                 </div>
@@ -1023,7 +1490,11 @@ export function InboxView() {
                           <span className="inbox-title">
                             <TitleText d={it.d} />
                           </span>
-                          {until && <span className="inbox-age">{formatSnoozeLeft(until)} left</span>}
+                          {until && (
+                            <span className="inbox-age">
+                              {formatSnoozeLeft(until)} left
+                            </span>
+                          )}
                           <button
                             type="button"
                             className="btn btn-small"
@@ -1051,7 +1522,9 @@ export function InboxView() {
                   <span className="group-label">Attention</span>
                   <span className="view-count">{att.length}</span>
                   <span className="spacer" />
-                  <span className="muted small">Not asks, but worth a look</span>
+                  <span className="muted small">
+                    Not asks, but worth a look
+                  </span>
                 </div>
                 {att.map((a) => {
                   const k = attKey(a);
@@ -1061,18 +1534,29 @@ export function InboxView() {
                       key={k}
                       data-inbox={k}
                       className={`inbox-item att-item att-kind-${a.kind}${currentKey === k ? " sel" : ""}`}
-                      href={a.docket ? `#/d/${a.docket}` : `#${a.href ?? "/reviews"}`}
+                      href={
+                        a.docket
+                          ? `#/d/${a.docket}`
+                          : `#${a.href ?? "/reviews"}`
+                      }
                       onClick={(e) => {
                         e.preventDefault();
                         if (!a.docket) return go(a.href ?? "/reviews");
-                        if (window.matchMedia("(max-width: 760px)").matches || !d) go(`/d/${a.docket}`);
+                        if (
+                          window.matchMedia("(max-width: 760px)").matches ||
+                          !d
+                        )
+                          go(`/d/${a.docket}`);
                         else setSel(k);
                       }}
                       onDoubleClick={() => a.docket && go(`/d/${a.docket}`)}
                       onContextMenu={(e) => {
                         if (!d) return;
                         e.preventDefault();
-                        menu.open({ x: e.clientX, y: e.clientY }, rowMenu(d, hub, pane));
+                        menu.open(
+                          { x: e.clientX, y: e.clientY },
+                          rowMenu(d, hub, pane),
+                        );
                       }}
                     >
                       <span className="inbox-avatar att-avatar">
@@ -1080,11 +1564,26 @@ export function InboxView() {
                       </span>
                       <span className="inbox-main">
                         <span className="inbox-top">
-                          <span className="inbox-title">{d ? <TitleText d={d} /> : a.title}</span>
+                          <span className="inbox-title">
+                            {d ? <TitleText d={d} /> : a.title}
+                          </span>
+                          <NodeChip
+                            node={
+                              a.node ??
+                              nodeOfDocket(a.docket, hub.state?.presence)
+                            }
+                          />
+                          {a.away && (
+                            <span className="stale-chip">
+                              {asleepBadge(a.node)}
+                            </span>
+                          )}
                           <span className="inbox-age">{ago(a.at)}</span>
                         </span>
                         <span className="inbox-line">
-                          {a.docket && <span className="row-id">{a.docket}</span>}
+                          {a.docket && (
+                            <span className="row-id">{a.docket}</span>
+                          )}
                           <InlineMd text={a.text} links={false} />
                         </span>
                       </span>
@@ -1096,7 +1595,19 @@ export function InboxView() {
           </div>
           <div className="split-detail">
             {shownAtt?.docket && hub.byId.get(shownAtt.docket) ? (
-              <DocketScreen key={shownAtt.docket} id={shownAtt.docket} embedded />
+              <DocketScreen
+                key={shownAtt.docket}
+                id={shownAtt.docket}
+                embedded
+              />
+            ) : current?.fm ? (
+              <div className="docket embedded">
+                <div className="docket-main">
+                  <div className="docket-col">
+                    <FleetMessageCard key={current.key} m={current.fm} />
+                  </div>
+                </div>
+              </div>
             ) : current && current.d.entries > 0 ? (
               <DocketScreen key={current.d.id} id={current.d.id} embedded />
             ) : current?.m ? (
@@ -1123,12 +1634,24 @@ export function InboxView() {
         <Sheet
           tall
           onClose={() => setSheetKey(null)}
-          title={sheetItem.m ? msgTitle(sheetItem.m) : sheetItem.p ? `Review ${sheetItem.p.key}` : sheetItem.d.title}
+          title={
+            sheetItem.m
+              ? msgTitle(sheetItem.m)
+              : sheetItem.fm
+                ? sheetItem.fm.subject || `From ${sheetItem.fm.node}`
+                : sheetItem.p
+                  ? `Review ${sheetItem.p.key}`
+                  : sheetItem.d.title
+          }
           className="inbox-detail-sheet"
         >
           {sheetItem.m ? (
             <div className="inbox-sheet-msg">
               <MessageCard m={sheetItem.m} />
+            </div>
+          ) : sheetItem.fm ? (
+            <div className="inbox-sheet-msg">
+              <FleetMessageCard m={sheetItem.fm} />
             </div>
           ) : sheetItem.p ? (
             <DocketlessReviewDetail p={sheetItem.p} />
@@ -1168,7 +1691,11 @@ export function InboxView() {
         </Sheet>
       )}
       {filterSheetOpen && (
-        <Sheet onClose={() => setFilterSheetOpen(false)} title="Filter inbox" className="inbox-filter-sheet">
+        <Sheet
+          onClose={() => setFilterSheetOpen(false)}
+          title="Filter inbox"
+          className="inbox-filter-sheet"
+        >
           <div className="inbox-filter-sheet-body">
             {facets.repos.length > 0 && (
               <label className="inbox-filter-field">
@@ -1177,7 +1704,9 @@ export function InboxView() {
                   className={`inbox-filter-select${filter.repo ? " on" : ""}`}
                   aria-label="Filter by repo"
                   value={filter.repo ?? ""}
-                  onChange={(e) => setFilter((f) => ({ ...f, repo: e.target.value || null }))}
+                  onChange={(e) =>
+                    setFilter((f) => ({ ...f, repo: e.target.value || null }))
+                  }
                 >
                   <option value="">All repos</option>
                   {facets.repos.map((r) => (
@@ -1195,7 +1724,12 @@ export function InboxView() {
                   className={`inbox-filter-select${filter.session ? " on" : ""}`}
                   aria-label="Filter by session"
                   value={filter.session ?? ""}
-                  onChange={(e) => setFilter((f) => ({ ...f, session: e.target.value || null }))}
+                  onChange={(e) =>
+                    setFilter((f) => ({
+                      ...f,
+                      session: e.target.value || null,
+                    }))
+                  }
                 >
                   <option value="">All sessions</option>
                   {facets.sessions.map((s) => (
@@ -1215,7 +1749,12 @@ export function InboxView() {
                       type="button"
                       key={rt}
                       className={`inbox-filter-pill${filter.runtime === rt ? " on" : ""}`}
-                      onClick={() => setFilter((f) => ({ ...f, runtime: f.runtime === rt ? null : rt }))}
+                      onClick={() =>
+                        setFilter((f) => ({
+                          ...f,
+                          runtime: f.runtime === rt ? null : rt,
+                        }))
+                      }
                     >
                       {runtimeTitle(rt)}
                     </button>
@@ -1236,11 +1775,19 @@ export function InboxView() {
             )}
             <div className="inbox-filter-sheet-foot">
               {hasFilter && (
-                <button type="button" className="btn btn-small" onClick={() => setFilter({})}>
+                <button
+                  type="button"
+                  className="btn btn-small"
+                  onClick={() => setFilter({})}
+                >
                   Clear filters
                 </button>
               )}
-              <button type="button" className="btn btn-small btn-primary" onClick={() => setFilterSheetOpen(false)}>
+              <button
+                type="button"
+                className="btn btn-small btn-primary"
+                onClick={() => setFilterSheetOpen(false)}
+              >
                 Done
               </button>
             </div>

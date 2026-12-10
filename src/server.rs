@@ -428,6 +428,7 @@ async fn state(State(shared): State<Shared>, axum::extract::Query(q): axum::extr
     let mut attention = crate::team::member::attention(&core);
     attention.extend(crate::evidence::attention(&core, &core.store.states().map_err(internal)?));
     attention.extend(crate::fleet::link::attention(&core));
+    attention.extend(crate::fleet::presence::attention(&core));
     attention.extend(crate::memory::attention(core.store.conn()));
     let parts = [
         ("review", review),
@@ -443,6 +444,10 @@ async fn state(State(shared): State<Shared>, axum::extract::Query(q): axum::extr
         ("agents", json!(agents_now)),
         ("attention", json!(attention)),
         ("team", crate::team::member::status(&core)),
+        // Each peer awake or not, and when last heard: display only.
+        ("presence", json!(crate::fleet::presence::status(&core))),
+        // What waits on you in each peer's Inbox, on the dockets it serves this Mac.
+        ("fleet_items", crate::fleet::presence::items(&core)),
     ];
     let fleet = core.fleet.json();
     drop(core);
@@ -913,6 +918,10 @@ pub(crate) struct SendReq {
     /// (Claude Code, Codex, Antigravity), instead of when the turn ends.
     #[serde(default)]
     pub(crate) steer: bool,
+    /// The app's mark for this one send, for another Mac's agent: sent
+    /// twice, it's typed once.
+    #[serde(default)]
+    pub(crate) nonce: Option<String>,
 }
 
 /// Take back a prompt queued for the agent, before it goes in.
@@ -930,7 +939,7 @@ async fn unqueue(State(shared): State<Shared>, Path((id, q)): Path<(String, i64)
 /// turns (see `agents::can_send`).
 async fn send(State(shared): State<Shared>, Path(id): Path<String>, Json(req): Json<SendReq>) -> ApiResult {
     // Another Mac's agent: typed in by its hub, if it takes that from this one.
-    if let Some(r) = crate::fleet::answer::forward(&shared, &id, "send", json!({ "text": req.text, "steer": req.steer, "block": req.block })).await {
+    if let Some(r) = crate::fleet::answer::forward(&shared, &id, "send", json!({ "text": req.text, "steer": req.steer, "block": req.block, "nonce": req.nonce })).await {
         return relay(r);
     }
     send_to(&shared, id, req, None).await
@@ -1191,7 +1200,7 @@ async fn run_command_with(shared: &Shared, id: String, cmd: crate::compose::Comm
                 // An agent on another machine can't open a path on this Mac: its images are named.
                 let elsewhere = !images.is_empty() && crate::hosts::elsewhere(&shared.lock(), &block).is_some();
                 let text = if elsewhere { crate::images::with_block(&text, &crate::images::block_elsewhere(&images)) } else { here.clone() };
-                let r = send_to(shared, id.clone(), SendReq { text, queue: true, block: Some(block), steer: false }, None).await;
+                let r = send_to(shared, id.clone(), SendReq { text, queue: true, block: Some(block), steer: false, nonce: None }, None).await;
                 sent.push(match r {
                     Ok(Json(v)) => json!({ "to": shown, "ok": true, "queued": v["queued"].is_number() }),
                     Err((_, Json(e))) => json!({ "to": shown, "ok": false, "error": e["error"] }),
@@ -1713,9 +1722,10 @@ fn bad(e: anyhow::Error) -> (StatusCode, Json<Value>) {
 async fn messages_send(State(shared): State<Shared>, Json(req): Json<SendMsg>) -> ApiResult {
     // To a peer's pane (`studio/<pane>`), or the agents on a peer's docket
     // (`@S-3`): to that peer, now.
-    let (peer, by) = {
+    let (peer, by, from) = {
         let core = shared.lock();
         let by = crate::fleet::api::by_of(&core, req.block.as_deref());
+        let from = crate::messages::caller(&core, req.block.as_deref());
         let peer = match req.to.split_once('/') {
             // A local session of that name keeps its own panes' addresses.
             Some((node, rest))
@@ -1727,12 +1737,20 @@ async fn messages_send(State(shared): State<Shared>, Json(req): Json<SendMsg>) -
             }
             _ => req.to.strip_prefix('@').and_then(|d| core.link.peer_home(&core.fleet, d).map(|h| (h, req.to.clone(), d.to_string()))),
         };
-        (peer, by)
+        (peer, by, from)
     };
     if let Some((home, to, docket)) = peer {
-        let v = crate::fleet::api::send_live(&shared, &home, &docket, "message", json!({ "kind": "message", "to": to, "subject": req.subject, "body": req.body, "by": by }))
-            .await
-            .map_err(|(s, m)| fail(s, m))?;
+        let v = crate::fleet::api::send_live(
+            &shared,
+            &home,
+            &docket,
+            "message",
+            json!({ "kind": "message", "to": to, "subject": req.subject, "body": req.body, "by": by, "from": from.addr }),
+        )
+        .await
+        .map_err(|(s, m)| fail(s, m))?;
+        // A reply naming the entry it wrote comes back to who sent this.
+        sent_to_peer(&shared, &home, &v, &from);
         return Ok(Json(json!({ "sent": true, "node": home, "n": v["n"] })));
     }
     let mut core = shared.lock();
@@ -1751,7 +1769,62 @@ struct ReplyMsg {
     block: Option<String>,
 }
 
+/// Keep that `from` sent `node` a message it wrote as `v["entry"]`: a reply
+/// from it naming that entry goes to `from`, and only there.
+fn sent_to_peer(shared: &Shared, node: &str, v: &Value, from: &crate::messages::Caller) {
+    let Some(entry) = v["entry"].as_str().filter(|e| e.len() <= 80 && e.starts_with("sha256:")) else { return };
+    let core = shared.lock();
+    // The docket its pane is on now: a reply reaches the pane only while it still is.
+    let docket = from.block.as_deref().and_then(|b| crate::agents::docket_of(&core, b));
+    if let Err(e) = crate::fleet::store::sent_put(core.store.conn(), node, entry, &from.addr, from.block.as_deref(), docket.as_deref(), crate::fleet::link::now_ms()) {
+        say!("fleet: a reply from {node} to that message won't find its way back: {e:#}");
+    }
+}
+
 async fn messages_reply(State(shared): State<Shared>, Path(n): Path<i64>, Json(req): Json<ReplyMsg>) -> ApiResult {
+    // A reply to a message from another Mac goes back to it now, and is
+    // written here only once it took it: asleep, nothing is written.
+    let fleet = {
+        let core = shared.lock();
+        let from = crate::messages::caller(&core, req.block.as_deref());
+        crate::messages::fleet_reply_to(&core, &from, n)
+            .map_err(bad)?
+            .map(|(node, entry, subject)| (node, entry, subject, from, crate::fleet::api::by_of(&core, req.block.as_deref())))
+    };
+    if let Some((node, entry, subject, from, by)) = fleet {
+        if req.choice.is_some() {
+            return Err(fail(StatusCode::BAD_REQUEST, format!("#{n} came from {node} and offers no options: reply in words")));
+        }
+        if req.body.trim().is_empty() {
+            return Err(fail(StatusCode::BAD_REQUEST, "an empty reply"));
+        }
+        let docket = shared.lock().store.message(n).ok().flatten().and_then(|m| m.docket).unwrap_or_default();
+        let sent = crate::fleet::api::send_live(
+            &shared,
+            &node,
+            &docket,
+            "reply",
+            json!({ "kind": "reply", "in_reply_to": entry, "subject": subject, "body": req.body, "by": by, "from": from.addr }),
+        )
+        .await;
+        // Taken, then no answer: it may be there. Written here as perhaps
+        // delivered, so it never vanishes from both Macs.
+        if let Err((StatusCode::GATEWAY_TIMEOUT, why)) = &sent {
+            let mut core = shared.lock();
+            let m = crate::messages::reply_with(&mut core, &from, n, &req.body, None, json!({ "maybe": true }))
+                .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{why}; and it wasn't written here: {e:#}")))?;
+            let _ = core.store.set_message_status(m.id, "maybe", Some(&format!("{node} took it and didn't answer: it may not have gone in")));
+            return Err(fail(StatusCode::GATEWAY_TIMEOUT, format!("{why}. It's written here as #{}, perhaps delivered.", m.id)));
+        }
+        let v = sent.map_err(|(s, m)| fail(s, m))?;
+        sent_to_peer(&shared, &node, &v, &from);
+        let mut core = shared.lock();
+        let m = crate::messages::reply(&mut core, &from, n, &req.body, None)
+            .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{node} has your reply, but it wasn't written here: {e:#}")))?;
+        let mut view = crate::messages::view(&core, &m);
+        view["node"] = json!(node);
+        return Ok(Json(view));
+    }
     let mut core = shared.lock();
     let from = crate::messages::caller(&core, req.block.as_deref());
     let m = crate::messages::reply(&mut core, &from, n, &req.body, req.choice.as_deref()).map_err(bad)?;
@@ -3415,7 +3488,9 @@ mod tests {
         let (st, full) = get_json(&app, "/api/state").await;
         assert_eq!(st, StatusCode::OK);
         // The whole answer: what it always had, and a cursor.
-        for k in ["review", "build", "messages", "owner", "flavor", "hooks", "linear", "rex", "runtimes", "dockets", "asks", "agents", "attention", "team", "fleet", "cursor"] {
+        for k in [
+            "review", "build", "messages", "owner", "flavor", "hooks", "linear", "rex", "runtimes", "dockets", "asks", "agents", "attention", "team", "fleet", "presence", "cursor",
+        ] {
             assert!(full.get(k).is_some(), "{k} is missing");
         }
         assert!(full.get("delta").is_none() && full.get("ids").is_none());
