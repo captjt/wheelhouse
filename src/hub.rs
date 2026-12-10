@@ -68,6 +68,8 @@ pub struct Core {
     verified: std::collections::HashMap<String, (String, verify::Report)>,
     /// The workspace this hub is a member of, if any (docs/teams.md).
     pub team: Option<crate::team::member::Team>,
+    /// This hub's fleet: its roster, peers, pairing (docs/fleet.md).
+    pub link: crate::fleet::link::Link,
     /// Where images are written out for agents to open (`crate::images`).
     pub images_dir: std::path::PathBuf,
     /// A test core's own images folder, removed when the core is dropped.
@@ -212,6 +214,7 @@ impl Core {
             mac_apps: Default::default(),
             verified: Default::default(),
             team: None,
+            link: Default::default(),
             images_dir: crate::paths::state_dir().join("images"),
             #[cfg(test)]
             test_dir: None,
@@ -251,6 +254,8 @@ impl Core {
         if core.store.record_fleet(&fleet)? {
             core.refold_all()?;
         }
+        crate::fleet::link::load(&mut core)?;
+        core.link.serve = crate::settings::load_checked().ok().and_then(|v| crate::fleet::Settings::from_json(&v).ok()).map(|s| s.serve).unwrap_or_default();
         Ok(core)
     }
 
@@ -351,6 +356,12 @@ impl Core {
             anyhow::ensure!(replaces.is_none(), "a shared docket's entries don't replace others yet");
             return crate::team::member::append(self, docket, kind, who, body, data, blobs);
         }
+        if let Some(home) = self.link.peer_home(&self.fleet, docket) {
+            // A peer's docket: this hub holds a copy, and never writes it
+            // (fleet phase 3). Each time it would have is counted.
+            let _ = crate::fleet::store::count_write(self.store.conn(), docket, &home, kind, "hub", "refused");
+            anyhow::bail!("{docket} is {home}'s: this Mac holds a read-only copy. A note for it goes to {home} as a live call (wh note), when it's awake");
+        }
         anyhow::ensure!(self.fleet.owns(docket), "{docket} isn't one of this hub's dockets");
         let (actor, key_name) = self.actor(who);
         let at = crate::time::now_ms();
@@ -365,6 +376,12 @@ impl Core {
         };
         if new_key {
             self.store.put_key(&keyid, &key_name, &at)?;
+        }
+        // On the fleet log before anything it signs goes out, on the Mac
+        // that holds the root; on another, its peers hold what it signs
+        // until the root names it (wh fleet add, again).
+        if let Err(err) = crate::fleet::link::new_key(self, &key_name) {
+            say!("fleet: the new key {key_name} isn't on the fleet log: {err:#}");
         }
         let stored = self.store.append_folded(docket, &envelope, kind, &at, &keyid, |s, was| {
             let mut st = was.unwrap_or_else(|| DocketState::new(docket));
@@ -424,6 +441,10 @@ impl Core {
     fn recheck_fleet_settings(&mut self) {
         let Ok(v) = crate::settings::load_checked() else { return };
         let Ok(saved) = crate::fleet::Settings::from_json(&v) else { return };
+        if saved.serve != self.link.serve {
+            say!("fleet: serving {}", if saved.serve.is_empty() { "only the fleet log".to_string() } else { saved.serve.join(", ") });
+            self.link.serve = saved.serve.clone();
+        }
         let held = crate::fleet::held(&self.fleet, &saved);
         if held != self.fleet_held {
             match &held {
@@ -483,6 +504,29 @@ impl Core {
             // A shared docket checks with the keys its workspace's member
             // log names, and every entry against the rules, again.
             Some(t) if t.owns_id(docket) => crate::team::member::verify(t, docket, &entries),
+            // The fleet log checks against its own rules, from entry 1.
+            _ if docket == crate::fleet::roster::LOG => {
+                let root = self.link.roster.as_ref().map(|r| r.root.clone()).unwrap_or_default();
+                let mut r = verify::verify(docket, &entries, |k| k == root);
+                if let Err(e) = crate::fleet::roster::Roster::fold(&entries) {
+                    r.problems.push(format!("{e:#}"));
+                }
+                r
+            }
+            // A peer's docket checks with the keys the fleet log names for
+            // its home node, and its files are fetched behind it.
+            _ if self.link.peer_home(&self.fleet, docket).is_some() => {
+                let home = self.link.peer_home(&self.fleet, docket).unwrap_or_default();
+                let r = self.link.roster.as_ref();
+                let mut rep = verify::verify(docket, &entries, |k| r.and_then(|r| r.keys.get(k)).is_some_and(|k| k.node == home));
+                for s in &entries {
+                    if s.node != home {
+                        rep.problems.push(format!("#{}: on {}'s strand, not {home}'s", s.seq, s.node));
+                    }
+                }
+                rep.ok = rep.problems.is_empty();
+                return Ok(rep);
+            }
             _ => {
                 let known: BTreeSet<String> = self.store.keys()?.into_iter().map(|(id, _)| id).collect();
                 verify::verify(docket, &entries, |k| known.contains(k))
@@ -648,7 +692,7 @@ mod fleet_tests {
     /// `fleet::resolve` gives these settings and this store, or why not.
     fn hub(dir: &std::path::Path, node: Option<&str>, prefix: Option<&str>) -> Result<Core> {
         let store = Store::open(&dir.join("wheelhouse.db"))?;
-        let s = crate::fleet::Settings { node: node.map(Into::into), prefix: prefix.map(Into::into), peers: false };
+        let s = crate::fleet::Settings { node: node.map(Into::into), prefix: prefix.map(Into::into), peers: false, serve: Vec::new() };
         let id = crate::fleet::resolve(&s, &store.fleet_recorded()?)?;
         let mut core = Core::new_as(store, Keyring::open(&dir.join("keys"))?, "you", id)?;
         core.images_dir = dir.join("images");

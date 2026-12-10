@@ -1,0 +1,168 @@
+# Fleet phase 3, end to end: sourced by scripts/fleet-e2e.sh once both stand-in
+# hubs run as mbp (D-) and studio (S-). Pair them, follow read only, and break
+# it every way docs/fleet.md names: a duplicate, a gap, a lost cursor, a
+# journal started again, a fork, a skewed clock.
+# shellcheck shell=bash
+
+db() { sqlite3 "$t/$1/state/wheelhouse.db" "$2"; }
+# Each strand a hub holds, with its length and head: what two hubs compare.
+heads() { db "$1" "SELECT docket || ' ' || node || ' ' || MAX(seq) || ' ' || chain FROM entries GROUP BY docket, node ORDER BY docket, node"; }
+# The memory ids a hub hands out.
+handed() { db "$1" "SELECT id FROM memory WHERE expired_at IS NULL AND tier IN ('accepted', 'agent') ORDER BY id"; }
+same_heads() { [ "$(heads mbp)" = "$(heads studio)" ]; }
+status() { api "$(base "$1")/api/fleet" | jq -c '.fleet'; }
+pass="correct horse battery staple"
+
+step "mbp makes the fleet; its root key is sealed, and opens again elsewhere"
+as mbp "$wh" fleet init --name "Test Macs" --node mbp --prefix D >"$t/init" || fail "wh fleet init: $(cat "$t/init")"
+status mbp | jq -e '.in_fleet and .holds_root and .log >= 3 and (.root_backed_up | not)' >/dev/null || fail "after init: $(status mbp)"
+[ "$(stat -f %Lp "$t/mbp/state/fleet/root.seed")" = 600 ] || fail "the root key's file isn't 600"
+code=$(try -X POST "$(base mbp)/api/fleet/init" -d '{"name": "again"}')
+[ "$code" = 400 ] || fail "a second init: $code"
+# Adding a Mac is refused until the root key is backed up.
+code=$(try -X POST "$(base mbp)/api/fleet/add/fetch" -d '{"node": "studio", "prefix": "S", "code": "whpair1.00000000000000000000000000000000.http://127.0.0.1:1"}')
+[ "$code" = 400 ] && jq -e '.error | test("back the root key up first")' "$t/body" >/dev/null || fail "add before a backup: $code $(cat "$t/body")"
+printf 'short\nshort\n' | as mbp "$wh" fleet backup-root "$t/root.backup" >/dev/null 2>&1 && fail "a short passphrase was taken"
+printf '%s\n%s\n' "$pass" "$pass" | as mbp "$wh" fleet backup-root "$t/root.backup" >/dev/null || fail "wh fleet backup-root"
+printf '%s\n' "wrong horse battery staple" | as studio "$wh" fleet restore-root "$t/root.backup" --check >/dev/null 2>&1 && fail "the wrong passphrase opened it"
+printf '%s\n' "$pass" | as studio "$wh" fleet restore-root "$t/root.backup" --check | grep -q "It opens" || fail "the drill on the studio"
+[ ! -e "$t/studio/state/fleet/root.seed" ] || fail "--check restored the key"
+grep -q "$(jq -r .keyid "$t/root.backup")" <<<"$(status mbp | jq -r .root)" || fail "the backup isn't of this fleet's root key"
+ok "init, backup-root, a drill on the studio; adding refused before the backup"
+
+step "the studio joins: six words, compared by you, and a code"
+api -X POST "$(base mbp)/api/settings" -d '{"fleet": {"serve": ["*"]}}' >/dev/null || fail "fleet.serve on mbp"
+api -X POST "$(base studio)/api/settings" -d '{"fleet": {"serve": ["*"]}}' >/dev/null || fail "fleet.serve on studio"
+code=$(try -X POST "$(base mbp)/api/settings" -d '{"fleet": {"serve": ["../x"]}}')
+[ "$code" = 400 ] || fail "a bad fleet.serve pattern: $code"
+as studio "$wh" fleet join --url "$(base studio)" >"$t/join" || fail "wh fleet join: $(cat "$t/join")"
+pcode=$(grep -o 'whpair1\.[^ ]*' "$t/join" | head -1)
+words=$(sed -n '/Read them from this screen/{n;n;p;}' "$t/join" | xargs)
+[ "$(wc -w <<<"$words" | tr -d ' ')" = 6 ] || fail "six words: $(cat "$t/join")"
+# Another code, or other words: nothing is added.
+bad_code="whpair1.0123456789abcdef0123456789abcdef.$(base studio)"
+as mbp "$wh" fleet add studio --prefix S --code "$bad_code" --fingerprint "$words" --url "$(base mbp)" >"$t/add" 2>&1 && fail "a wrong code added studio"
+grep -q "isn't this Mac's pairing code" "$t/add" || fail "a wrong code: $(cat "$t/add")"
+log_len=$(status mbp | jq .log)
+as mbp "$wh" fleet add studio --prefix S --code "$pcode" --fingerprint "acorn adult agent album alert alley" --url "$(base mbp)" >"$t/add" 2>&1 && fail "the wrong words added studio"
+grep -q "aren't the six words" "$t/add" || fail "the wrong words: $(cat "$t/add")"
+[ "$(status mbp | jq .log)" = "$log_len" ] || fail "the wrong words wrote the fleet log"
+# A node or prefix that's taken.
+as mbp "$wh" fleet add studio --prefix D --code "$pcode" --fingerprint "$words" --url "$(base mbp)" >/dev/null 2>&1 && fail "added studio as D"
+as mbp "$wh" fleet add studio --prefix S --code "$pcode" --fingerprint "$words" --url "$(base mbp)" >"$t/add" || fail "wh fleet add: $(cat "$t/add")"
+status studio | jq -e '.in_fleet and (.holds_root | not) and ([.nodes[].node] == ["mbp", "studio"])' >/dev/null || fail "the studio after add: $(status studio)"
+status mbp | jq -e '[.keys[] | select(.node == "studio")] | length >= 6' >/dev/null || fail "studio's keys on the log: $(status mbp | jq -c .keys)"
+# The code is spent.
+code=$(try -X POST "$(base studio)/fleet/v1/pair/keys" -d '{}')
+[ "$code" = 403 ] || fail "a spent pairing code answered: $code"
+ok "the code and the words checked; studio is on the fleet log with its keys"
+
+step "each follows the other, read only: heads and memories match"
+as mbp env REX_BLOCK=block:agent-1 "$wh" remember --repo o/api "Keep the hub's lock short." >/dev/null || fail "a memory on mbp"
+as studio env REX_BLOCK=block:agent-1 "$wh" remember --repo o/api "Pages are 500 entries." >/dev/null || fail "a memory on studio"
+until_ "the heads don't match: $(diff <(heads mbp) <(heads studio) | head -5)" same_heads
+until_ "the memories handed out don't match" sh -c "[ \"\$(sqlite3 $t/mbp/state/wheelhouse.db \"SELECT id FROM memory WHERE expired_at IS NULL AND tier IN ('accepted','agent') ORDER BY id\")\" = \"\$(sqlite3 $t/studio/state/wheelhouse.db \"SELECT id FROM memory WHERE expired_at IS NULL AND tier IN ('accepted','agent') ORDER BY id\")\" ]"
+[ "$(handed mbp | wc -l | tr -d ' ')" -ge 2 ] || fail "memories: $(handed mbp)"
+heads studio | grep -q '^D-1 mbp ' || fail "the studio doesn't hold D-1"
+heads mbp | grep -q '^S-1 studio ' || fail "mbp doesn't hold S-1"
+as studio "$wh" verify >"$t/verify" 2>&1 || fail "verify on the studio, holding mbp's: $(cat "$t/verify")"
+as mbp "$wh" verify >"$t/verify" 2>&1 || fail "verify on mbp, holding the studio's: $(cat "$t/verify")"
+ok "$(heads mbp | wc -l | tr -d ' ') strands the same on both; $(handed mbp | wc -l | tr -d ' ') memories handed out on each"
+
+step "nothing on one writes the other's dockets; a note goes to it live, and is counted"
+for path in "D-1/set" "D-1/intent" "D-1/hold"; do
+  code=$(try -X POST "$(base studio)/api/dockets/$path" -d '{"title": "x", "text": "x", "reason": "x"}')
+  [ "$code" -ge 400 ] || fail "the studio wrote $path: $code"
+done
+code=$(try -X POST "$(base studio)/api/dockets/D-1/note" -d '{"body": "from the studio"}')
+[ "$code" = 200 ] || fail "a live note to mbp: $code $(cat "$t/body")"
+api "$(base mbp)/api/dockets/D-1" | jq -e '[.entries[] | select(.kind == "note" and .body == "from the studio")] | .[0].actor.id == "you"' >/dev/null ||
+  fail "mbp didn't write the note: $(api "$(base mbp)/api/dockets/D-1" | jq -c '[.entries[-1]]')"
+until_ "the studio doesn't see its note on D-1" same_heads
+stop mbp
+code=$(try -X POST "$(base studio)/api/dockets/D-1/note" -d '{"body": "while asleep"}')
+[ "$code" = 503 ] && jq -e '.error | test("mbp is asleep")' "$t/body" >/dev/null || fail "a note while mbp is down: $code $(cat "$t/body")"
+status studio | jq -e '.writes.by_outcome.sent >= 1 and .writes.by_outcome.asleep >= 1 and .writes.by_outcome.refused >= 1' >/dev/null || fail "the count: $(status studio | jq -c .writes)"
+db studio "SELECT count(*) FROM entries WHERE node = 'studio' AND docket LIKE 'D-%'" | grep -qx 0 || fail "the studio wrote a D- entry"
+start mbp || fail "mbp didn't start again"
+ok "sets refused, the note written by mbp, asleep said plainly; $(status studio | jq .writes.total) writes counted"
+
+step "a duplicate, a lost cursor, a journal started again: dropped, or repaired from the inventory"
+for c in 0 999999999; do
+  stop studio
+  db studio "UPDATE fleet_peers SET cursor = $c WHERE node = 'mbp'"
+  start studio || fail "the studio didn't start (cursor $c)"
+  api -X POST "$(base mbp)/api/dockets/D-3/note" -d "{\"body\": \"after cursor $c\"}" >/dev/null
+  until_ "heads after cursor $c: $(diff <(heads mbp) <(heads studio) | head -3)" same_heads
+done
+stop studio
+db studio "UPDATE fleet_peers SET journal_id = 'another' WHERE node = 'mbp'"
+start studio || fail "the studio didn't start (journal)"
+api -X POST "$(base mbp)/api/dockets/D-3/note" -d '{"body": "after a new journal"}' >/dev/null
+until_ "heads after a new journal" same_heads
+grep -q "repairing from its inventory" "$t/studio/hub.log" || fail "no repair said"
+status studio | jq -e '.halted == []' >/dev/null || fail "something stopped: $(status studio | jq -c .halted)"
+ok "everything again from 0: duplicates dropped; a cursor past the end and a new journal: repaired"
+
+step "a gap: a strand missing its last entries is filled from the peer"
+stop studio
+n=$(db studio "SELECT MAX(seq) FROM entries WHERE docket = 'D-1' AND node = 'mbp'")
+db studio "DELETE FROM entries WHERE docket = 'D-1' AND node = 'mbp' AND seq > $((n - 2)); UPDATE dockets SET state = json_set(state, '$.fold', 0) WHERE id = 'D-1'"
+start studio || fail "the studio didn't start (gap)"
+api -X POST "$(base mbp)/api/dockets/D-1/note" -d '{"body": "past the gap"}' >/dev/null
+until_ "D-1 after the gap: $(diff <(heads mbp) <(heads studio) | head -3)" same_heads
+ok "D-1 had $((n - 2)) of $n: filled to $((n + 1))"
+
+step "a fork: another entry where one is held stops that strand, and says so"
+stop studio
+last=$(db studio "SELECT MAX(seq) FROM entries WHERE docket = 'D-2' AND node = 'mbp'")
+real=$(db studio "SELECT id FROM entries WHERE docket = 'D-2' AND node = 'mbp' AND seq = $last")
+db studio "UPDATE entries SET id = 'sha256:$(printf '0%.0s' $(seq 64))' WHERE docket = 'D-2' AND node = 'mbp' AND seq = $last; UPDATE fleet_peers SET cursor = 0 WHERE node = 'mbp'"
+start studio || fail "the studio didn't start (fork)"
+until_ "the fork isn't seen" sh -c "curl -fsS $(base studio)/api/fleet | jq -e '.fleet.halted | any(.docket == \"D-2\")'"
+api "$(base studio)/api/state" | jq -e --arg w "mbp's strand of D-2 forked at #$last" '.attention | any(.kind == "fleet-halted" and .text == $w)' >/dev/null ||
+  fail "Attention: $(api "$(base studio)/api/state" | jq -c .attention)"
+api -X POST "$(base mbp)/api/dockets/D-2/note" -d '{"body": "after the fork"}' >/dev/null
+api -X POST "$(base mbp)/api/dockets/D-3/note" -d '{"body": "beside the fork"}' >/dev/null
+until_ "D-3 isn't followed beside the fork" sh -c "[ \"\$(sqlite3 $t/mbp/state/wheelhouse.db \"SELECT MAX(seq) FROM entries WHERE docket = 'D-3'\")\" = \"\$(sqlite3 $t/studio/state/wheelhouse.db \"SELECT MAX(seq) FROM entries WHERE docket = 'D-3'\")\" ]"
+[ "$(db studio "SELECT MAX(seq) FROM entries WHERE docket = 'D-2'")" = "$last" ] || fail "the forked strand moved"
+# Put it back, and follow it again.
+db studio "UPDATE entries SET id = '$real' WHERE docket = 'D-2' AND node = 'mbp' AND seq = $last"
+as studio "$wh" fleet follow D-2 mbp >/dev/null || fail "wh fleet follow"
+until_ "D-2 after following again" same_heads
+ok "frozen at #$last, shown in Attention, the rest followed; repaired and followed again"
+
+step "a clock 7 minutes off: requests refused, said in Attention, nothing lost"
+stop studio
+(exec_as=1 as studio env WH_FLEET_CLOCK_MS=420000 "$wh" serve) >>"$t/studio/hub.log" 2>&1 &
+pids+=("$!")
+printf '%s' "$!" >"$t/studio/pid"
+until_ "the skewed studio didn't start" api "$(base studio)/api/state"
+api -X POST "$(base mbp)/api/fleet/sync" -d '{}' >/dev/null
+until_ "mbp doesn't say the studio's clock is off" sh -c "curl -fsS $(base mbp)/api/state | jq -e '.attention | any(.kind == \"fleet-skew\" and .text == \"studio\\u0027s clock is 7 min ahead\")'"
+until_ "the studio doesn't say mbp's clock is off" sh -c "curl -fsS $(base studio)/api/state | jq -e '.attention | any(.kind == \"fleet-skew\" and .text == \"mbp\\u0027s clock is 7 min behind\")'"
+api -X POST "$(base mbp)/api/dockets/D-3/note" -d '{"body": "while the clocks are off"}' >/dev/null
+sleep 2
+same_heads && fail "the skewed studio was followed"
+stop studio
+start studio || fail "the studio didn't start with its clock back"
+until_ "heads after the clock is back" same_heads
+until_ "skew still shown" sh -c "! curl -fsS $(base studio)/api/state | jq -e '.attention | any(.kind == \"fleet-skew\")'"
+ok "refused both ways with the skew said; caught up once the clock is right"
+
+step "requests that aren't a peer's are refused"
+for p in hello changes inventory "strands/D-1/mbp" "blobs/$(printf '0%.0s' $(seq 64))"; do
+  code=$(try "$(base mbp)/fleet/v1/$p")
+  [ "$code" = 401 ] || fail "unsigned /fleet/v1/$p: $code"
+done
+code=$(try -X POST "$(base mbp)/fleet/v1/messages" -d '{"kind": "note", "docket": "D-1", "body": "x"}')
+[ "$code" = 401 ] || fail "an unsigned note: $code"
+ok "unsigned: 401 on every route"
+
+step "after leaving, each store verifies alone"
+as studio "$wh" fleet leave --drop >"$t/leave" || fail "wh fleet leave: $(cat "$t/leave")"
+db studio "SELECT count(*) FROM entries WHERE docket LIKE 'D-%'" | grep -qx 0 || fail "the studio still holds D- entries"
+as studio "$wh" verify >"$t/verify" 2>&1 || fail "verify on the studio after leaving: $(cat "$t/verify")"
+as mbp "$wh" fleet leave >/dev/null || fail "mbp leaving"
+as mbp "$wh" verify >"$t/verify" 2>&1 || fail "verify on mbp after leaving: $(cat "$t/verify")"
+ok "$(cat "$t/leave" | grep -o '[0-9]* entries' | head -1) dropped on the studio; both verify"

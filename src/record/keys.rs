@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use super::hex;
 
+#[derive(Clone)]
 pub struct Key {
     pub name: String,
     pair: ed25519_compact::KeyPair,

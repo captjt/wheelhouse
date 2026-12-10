@@ -17,8 +17,16 @@
 //! The two never overlap, so a shared docket can't be taken for one of
 //! this hub's own, nor the other way round.
 
+pub mod api;
+pub mod backup;
+pub mod cli;
+pub mod follow;
+pub mod link;
+pub mod roster;
 pub mod store;
 pub mod tables;
+pub mod wire;
+pub mod words;
 
 use anyhow::{Result, bail, ensure};
 use std::collections::BTreeSet;
@@ -205,6 +213,8 @@ pub struct Settings {
     pub node: Option<String>,
     pub prefix: Option<String>,
     pub peers: bool,
+    /// Which of its dockets this hub serves its peers (`fleet.serve`).
+    pub serve: Vec<String>,
 }
 
 impl Settings {
@@ -229,7 +239,20 @@ impl Settings {
             serde_json::Value::Array(a) => !a.is_empty(),
             other => bail!("fleet.peers in settings.json is {other}, not a list"),
         };
-        Ok(Settings { node: text("node")?, prefix: text("prefix")?, peers })
+        let serve = match &f["serve"] {
+            serde_json::Value::Null => Vec::new(),
+            serde_json::Value::Array(a) => {
+                let mut out = Vec::new();
+                for p in a {
+                    let p = p.as_str().ok_or_else(|| anyhow::anyhow!("fleet.serve in settings.json holds {p}, not text"))?;
+                    ensure!(link::serve_pattern_ok(p), "fleet.serve: {p:?} isn't a pattern (*, memory:*, memory:owner/name, owner/name, owner/*)");
+                    out.push(p.to_string());
+                }
+                out
+            }
+            other => bail!("fleet.serve in settings.json is {other}, not a list"),
+        };
+        Ok(Settings { node: text("node")?, prefix: text("prefix")?, peers, serve })
     }
 }
 
@@ -321,7 +344,7 @@ mod tests {
     use super::*;
 
     fn set(node: Option<&str>, prefix: Option<&str>) -> Settings {
-        Settings { node: node.map(Into::into), prefix: prefix.map(Into::into), peers: false }
+        Settings { node: node.map(Into::into), prefix: prefix.map(Into::into), peers: false, serve: Vec::new() }
     }
 
     fn rec(node: Option<&str>, ids: &[&str]) -> Recorded {
@@ -350,7 +373,7 @@ mod tests {
             assert!(!prefix_ok(bad), "{bad:?}");
         }
         assert!(Identity::new("node", "F").is_err());
-        let e = resolve(&Settings { node: Some("studio".into()), prefix: Some("F".into()), peers: false }, &Recorded::default()).unwrap_err().to_string();
+        let e = resolve(&Settings { node: Some("studio".into()), prefix: Some("F".into()), peers: false, serve: Vec::new() }, &Recorded::default()).unwrap_err().to_string();
         assert!(e.contains("not F, the fleet log's"), "{e}");
         // No fleet prefix is a Teams prefix, and no Teams prefix a fleet one.
         for p in ('A'..='Z').filter(|c| *c != 'F').map(String::from) {

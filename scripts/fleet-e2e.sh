@@ -1,13 +1,19 @@
 #!/usr/bin/env bash
-# Fleet phase 2, end to end (docs/fleet.md): two scratch hubs on this Mac,
+# The fleet, end to end (docs/fleet.md): two scratch hubs on this Mac,
 # side by side, as the MacBook Pro's and the Studio's would be. The first
 # starts as every hub before the fleet (@local, D-), then takes its node id
 # (mbp, prefix D) and goes on numbering D- under hub@mbp with the same keys
 # and an unchanged record. The second starts fresh as studio, prefix S, and
 # numbers S- under hub@studio and claude-code@studio. Neither writes the
 # other's dockets, Settings refuses a change a hub couldn't start under, and
-# a store that already numbers D- won't start as S. Stand-ins for Rex; nothing
-# touches your Rex, Herdr, GitHub, Linear, or ~/.config.
+# a store that already numbers D- won't start as S. Then phase 3: mbp makes a
+# fleet, its root key is sealed and opened again, the Studio joins with six
+# words and a code, and each follows the other, read only: heads match, a
+# note for the other's docket goes to it live (and fails while it's down),
+# every write not made is counted; a duplicate, a gap, a lost cursor, a
+# journal started again, a fork and a skewed clock each do what docs/fleet.md
+# says; and after leaving, each store verifies alone. Stand-ins for Rex;
+# nothing touches your Rex, Herdr, GitHub, Linear, or ~/.config.
 #
 #   scripts/fleet-e2e.sh           # exits non-zero on the first failure
 #   KEEP=1 scripts/fleet-e2e.sh    # keep the scratch directory to look at
@@ -105,7 +111,7 @@ setup studio "$studio_port"
 
 step "a hub with no fleet settings is as every hub before the fleet"
 start mbp || fail "the mbp hub didn't start"
-api "$(base mbp)/api/fleet" | jq -e '. == {node: null, prefix: "D", suffix: "local"}' >/dev/null || fail "fleet: $(api "$(base mbp)/api/fleet")"
+api "$(base mbp)/api/fleet" | jq -e 'del(.fleet) == {node: null, prefix: "D", suffix: "local"}' >/dev/null || fail "fleet: $(api "$(base mbp)/api/fleet")"
 until_ "the agent has no docket on mbp" sh -c "[ -n \"\$(curl -fsS $(base mbp)/api/state | jq -r '.agents[] | select(.block == \"block:agent-1\") | .docket // empty')\" ]"
 A=$(agent_docket mbp)
 as mbp env REX_BLOCK=block:agent-1 "$wh" note "$A" "before the fleet" >/dev/null || fail "the agent's note"
@@ -130,14 +136,14 @@ ok "a prefix without a node id, a bad node id or prefix, another prefix than its
 step "it takes its node id: mbp, its prefix unset (D)"
 as mbp "$wh" settings set fleet.node mbp >/dev/null || fail "wh settings set fleet.node mbp"
 jq -e '.fleet == {node: "mbp"}' "$t/mbp/settings.json" >/dev/null || fail "settings: $(cat "$t/mbp/settings.json")"
-api "$(base mbp)/api/settings/schema" | jq -e '[.settings[] | select(.key | startswith("fleet.")) | .access] == ["edit", "edit"]' >/dev/null || fail "fleet settings aren't editable before the hub has a node id"
+api "$(base mbp)/api/settings/schema" | jq -e '[.settings[] | select(.key | startswith("fleet.")) | .access] == ["edit", "edit", "edit"]' >/dev/null || fail "fleet settings aren't editable before the hub has a node id"
 api "$(base mbp)/api/fleet" | jq -e '.node == null' >/dev/null || fail "the running hub changed identity before a restart"
 stop mbp
 # A store from before the fleet, as the Studio's stray hub left one.
 cp -R "$t/mbp/state" "$t/pre-fleet-state"
 start mbp || fail "the mbp hub didn't start as mbp"
 grep -q "fleet: node mbp, dockets D-" "$t/mbp/hub.log" || fail "the log doesn't say who it is"
-api "$(base mbp)/api/fleet" | jq -e '. == {node: "mbp", prefix: "D", suffix: "mbp"}' >/dev/null || fail "fleet: $(api "$(base mbp)/api/fleet")"
+api "$(base mbp)/api/fleet" | jq -e 'del(.fleet) == {node: "mbp", prefix: "D", suffix: "mbp"}' >/dev/null || fail "fleet: $(api "$(base mbp)/api/fleet")"
 D3=$(api -X POST "$(base mbp)/api/dockets" -d '{"title": "After"}' | jq -r .docket)
 [ "$D3" = "D-3" ] || fail "numbered $D3 after D-2"
 until_ "the agent isn't back on $A after the restart" sh -c "[ \"\$(curl -fsS $(base mbp)/api/state | jq -r '.agents[] | select(.block == \"block:agent-1\") | .docket // empty')\" = $A ]"
@@ -178,7 +184,7 @@ if start studio; then fail "a new hub started from a broken settings.json"; fi
 grep -q "this hub has no dockets yet, so it can't tell its prefix" "$t/studio/hub.log" || fail "the studio's refusal: $(tail -3 "$t/studio/hub.log")"
 printf '{"fleet": {"node": "studio", "prefix": "S"}}\n' >"$t/studio/settings.json"
 start studio || fail "the studio hub didn't start"
-api "$(base studio)/api/fleet" | jq -e '. == {node: "studio", prefix: "S", suffix: "studio"}' >/dev/null || fail "fleet: $(api "$(base studio)/api/fleet")"
+api "$(base studio)/api/fleet" | jq -e 'del(.fleet) == {node: "studio", prefix: "S", suffix: "studio"}' >/dev/null || fail "fleet: $(api "$(base studio)/api/fleet")"
 until_ "the agent has no docket on studio" sh -c "[ -n \"\$(curl -fsS $(base studio)/api/state | jq -r '.agents[] | select(.block == \"block:agent-1\") | .docket // empty')\" ]"
 SA=$(agent_docket studio)
 S2=$(api -X POST "$(base studio)/api/dockets" -d '{"title": "On the Studio"}' | jq -r .docket)
@@ -229,5 +235,7 @@ start mbp || fail "mbp didn't start again"
 as mbp "$wh" verify >"$t/verify" 2>&1 || fail "verify at the end: $(cat "$t/verify")"
 sqlite3 "$t/pre-fleet-state/wheelhouse.db" "SELECT count(*) FROM meta WHERE k = 'fleet_node'" | grep -qx 0 || fail "a refused start kept a node id"
 ok "refused, with why, and nothing written; mbp starts again and verifies"
+
+. "$here/fleet-e2e-p3.sh"
 
 printf '\nfleet: all passed\n'

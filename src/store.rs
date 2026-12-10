@@ -568,6 +568,30 @@ impl Store {
         }
     }
 
+    /// The parsed states are read again from the table: after a write
+    /// around them (`fleet::store::drop_strands`).
+    pub fn forget_parsed(&self) {
+        self.parsed().all = None;
+    }
+
+    /// Take a docket out whole: its entries and its state. Only for one
+    /// that never got anywhere (a fleet log whose making failed).
+    pub fn drop_docket(&mut self, docket: &str) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM entries WHERE docket = ?1", params![docket])?;
+        tx.execute("DELETE FROM dockets WHERE id = ?1", params![docket])?;
+        tx.commit()?;
+        self.forget_parsed();
+        Ok(())
+    }
+
+    /// Every meta key starting with `prefix`, with its value.
+    pub fn meta_like(&self, prefix: &str) -> Result<Vec<(String, String)>> {
+        let mut st = self.conn.prepare("SELECT k, v FROM meta WHERE substr(k, 1, length(?1)) = ?1 ORDER BY k")?;
+        let rows = st.query_map(params![prefix], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// The connection, for a module that keeps derived tables of its own
     /// (`crate::memory`).
     pub(crate) fn conn(&self) -> &Connection {
@@ -797,9 +821,13 @@ impl Store {
     }
 
     /// What this store already says about whose it is: the node id it was
-    /// run under, and the fleet prefixes its dockets are numbered under.
+    /// run under, and the fleet prefixes its own dockets are numbered under
+    /// (its own strand's: a peer's dockets it holds a copy of aren't its).
     pub fn fleet_recorded(&self) -> Result<crate::fleet::Recorded> {
-        Ok(crate::fleet::Recorded::of(self.meta_get(FLEET_NODE)?, self.meta_get(FLEET_PREFIX)?, self.docket_ids()?))
+        let own = own_strand(&self.conn)?;
+        let mut st = self.conn.prepare("SELECT DISTINCT docket FROM entries WHERE node IN (?1, ?2)")?;
+        let ids: Vec<String> = st.query_map(params![own, LOCAL_STRAND], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(crate::fleet::Recorded::of(self.meta_get(FLEET_NODE)?, self.meta_get(FLEET_PREFIX)?, ids))
     }
 
     /// Keep the node id and prefix this store is run under, the first time:

@@ -1,0 +1,773 @@
+//! A hub in a fleet: the roster its copy of the fleet log folds to, the
+//! root key on the node that holds it, pairing, what it serves its peers,
+//! and what it shows you about them (docs/fleet.md, "Pairing").
+//!
+//! The fleet log is written only by the root key, on the node that holds
+//! it (the MacBook Pro), and copied to every node, which checks it from
+//! entry 1 before it trusts any of it.
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as B64;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use super::roster::{self, LOG, Roster};
+use super::store as fs;
+use super::words;
+use crate::hub::Core;
+use crate::record::entry::Actor;
+use crate::record::{Entry, Envelope, Key, Stored, hex, keys};
+
+/// The agents a node names keys for when it joins: an agent's key is made
+/// the first time it speaks, and only the root's node can put a key on the
+/// fleet log after.
+pub const KNOWN_APPS: &[&str] = &["claude-code", "codex", "agy", "pi"];
+
+/// How long a pairing code answers.
+const JOIN_FOR_SECS: u64 = 30 * 60;
+/// Wrong answers to a pairing code before it's dropped.
+const JOIN_TRIES: u32 = 20;
+
+/// What a hub keeps of its fleet while it runs.
+#[derive(Default)]
+pub struct Link {
+    /// The roster its copy of `F-0` folds to: none before it's in a fleet.
+    pub roster: Option<Roster>,
+    /// The root key, on the node that holds it.
+    root: Option<Key>,
+    /// Requests from peers accepted lately: each is accepted once.
+    pub seen: super::wire::Seen,
+    /// Wakes the follow loop: a peer was added, or `wh fleet sync`.
+    pub wake: Arc<tokio::sync::Notify>,
+    /// Each peer's state now, by node: as last heard.
+    pub live: BTreeMap<String, Live>,
+    /// A pairing code this hub handed out (`wh fleet join`).
+    pub join: Option<Join>,
+    /// What `wh fleet add` fetched with a code, waiting for you to compare
+    /// the fingerprint.
+    pub adds: Vec<Fetched>,
+    /// Which of its dockets this hub serves its peers (`fleet.serve`).
+    pub serve: Vec<String>,
+    /// Bumped to make each peer's loop start again from `hello` (a strand
+    /// followed again, `wh fleet sync`).
+    pub epoch: u64,
+    /// Peers whose strands are to be compared with their inventory at the
+    /// next pass (a strand followed again).
+    pub repair: std::collections::BTreeSet<String>,
+    /// What taking peers' entries in has cost, by peer, since the hub started.
+    pub took: BTreeMap<String, Took>,
+    /// Files peers' entries name that this hub doesn't have yet, by peer.
+    blobs: BTreeMap<String, std::collections::BTreeSet<String>>,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct Live {
+    pub online: bool,
+    pub error: Option<String>,
+    /// The peer's clock less this one's (ms), as its last answer showed.
+    pub skew_ms: Option<i64>,
+    /// What's different about the peer's build, said once.
+    pub banner: Option<String>,
+    /// It speaks another protocol: not followed until both are updated.
+    pub incompatible: bool,
+}
+
+/// What taking a peer's entries in has cost: for the cold seed's report.
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct Took {
+    pub entries: u64,
+    pub pages: u64,
+    /// The envelopes' bytes.
+    pub bytes: u64,
+    /// Hashing and checking signatures, off the lock.
+    pub verify_ms: u64,
+    /// Storing them: the checks, the fold, the commit (and its fsync).
+    pub store_ms: u64,
+    pub first_at: Option<String>,
+    pub last_at: Option<String>,
+}
+
+pub struct Join {
+    secret: [u8; 16],
+    pub fingerprint: String,
+    made: std::time::Instant,
+    tries: u32,
+}
+
+pub struct Fetched {
+    code: String,
+    pub node: String,
+    pub prefix: String,
+    pub url: String,
+    secret: [u8; 16],
+    keys: Vec<Value>,
+    pub fingerprint: String,
+    made: std::time::Instant,
+}
+
+/// Where the root key's seed is kept: outside `keys/`, so the hub never
+/// signs anything but the fleet log with it.
+pub fn root_path() -> PathBuf {
+    crate::paths::state_dir().join("fleet").join("root.seed")
+}
+
+/// Where `wh fleet backup-root` notes that it was backed up.
+pub fn backed_up_path() -> PathBuf {
+    crate::paths::state_dir().join("fleet").join("root.backed-up")
+}
+
+/// A key's use on the roster, by its name here.
+pub fn use_of(name: &str) -> Option<&'static str> {
+    match name {
+        "owner" => Some("owner"),
+        "hub" => Some("hub"),
+        n if n.starts_with("agent-") => Some("agent"),
+        _ => None,
+    }
+}
+
+impl Link {
+    /// Files to fetch from `node`, when they aren't here.
+    pub fn want_blobs(&mut self, node: &str, digests: Vec<String>) {
+        let q = self.blobs.entry(node.to_string()).or_default();
+        for d in digests {
+            if d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) && q.len() < 100_000 {
+                q.insert(d);
+            }
+        }
+    }
+
+    pub fn next_blob(&mut self, node: &str) -> Option<String> {
+        self.blobs.get_mut(node)?.pop_first()
+    }
+
+    /// Start every peer's loop again, from `hello`.
+    pub fn restart(&mut self) {
+        self.epoch += 1;
+        self.wake.notify_waiters();
+    }
+
+    pub fn in_fleet(&self) -> bool {
+        self.roster.is_some()
+    }
+
+    pub fn holds_root(&self) -> bool {
+        self.root.is_some()
+    }
+
+    /// The node whose fleet docket `docket` is, when it's a peer's: one of
+    /// its own this hub holds a copy of, and never writes.
+    pub fn peer_home(&self, me: &crate::fleet::Identity, docket: &str) -> Option<String> {
+        let r = self.roster.as_ref()?;
+        if docket == LOG || me.owns(docket) {
+            return None;
+        }
+        r.home_of(docket).map(|n| n.node.clone()).filter(|n| Some(n.as_str()) != me.node())
+    }
+}
+
+/// Read the fleet log this store holds, check it from entry 1, and check
+/// this hub is the node it names: a hub in a fleet starts only as the node
+/// its log says it is.
+pub fn load(core: &mut Core) -> Result<()> {
+    let entries = core.store.entries(LOG)?;
+    if entries.is_empty() {
+        ensure!(!root_path().exists(), "{} is here but this store has no fleet log: put the store back, or move the root key aside", root_path().display());
+        return Ok(());
+    }
+    let r = Roster::fold(&entries).context("this store's fleet log (F-0) doesn't check")?;
+    let me = core.fleet.node().ok_or_else(|| anyhow!("this store is in fleet {:?}, but fleet.node is unset: set it to the node this Mac is", r.name))?;
+    let n = r.nodes.get(me).ok_or_else(|| anyhow!("fleet.node is {me}, but the fleet log has no node {me}"))?;
+    ensure!(n.prefix == core.fleet.prefix(), "fleet.prefix is {}, but the fleet log says {me}'s is {}", core.fleet.prefix(), n.prefix);
+    if n.revoked_at.is_some() {
+        say!("fleet: this node, {me}, was removed from the fleet: its peers take nothing more from it");
+    }
+    let p = root_path();
+    if p.exists() {
+        let text = std::fs::read_to_string(&p).with_context(|| format!("reading {}", p.display()))?;
+        let seed = hex::decode(text.trim()).ok_or_else(|| anyhow!("{} isn't hex", p.display()))?;
+        let k = Key::from_seed("root", &seed)?;
+        ensure!(k.keyid() == r.root, "{} isn't this fleet's root key ({})", p.display(), crate::team::roster::short(&r.root));
+        core.link.root = Some(k);
+    }
+    core.link.roster = Some(r);
+    Ok(())
+}
+
+/// Append an entry to the fleet log, signed by the root key, after the
+/// same checks every peer makes of it.
+fn log_append(core: &mut Core, kind: &str, data: Value) -> Result<Stored> {
+    let root = core.link.root.clone().ok_or_else(|| anyhow!("this Mac doesn't hold the fleet's root key: the fleet log is written on the Mac that does"))?;
+    let mut r = core.link.roster.clone().unwrap_or_default();
+    let at = crate::time::now_ms();
+    let mut e = Entry::new(LOG, kind, &at, Actor::new("person", "root"));
+    e.data = data;
+    let env = Envelope::sign(&e.to_bytes(), &root).to_string_compact();
+    r.check(&e, &root.keyid(), "")?;
+    let s = core.store.append_folded(LOG, &env, kind, &at, &root.keyid(), |_, _| None)?;
+    r.apply(s.seq, &s.chain, &s.id, &e, &root.keyid());
+    core.link.roster = Some(r);
+    let _ = core.events.send(json!({ "type": "fleet" }));
+    Ok(s)
+}
+
+/// This hub's keys as `key` entries' data, each with its proof, made if
+/// they aren't yet: owner, hub, and an agent key for each known app.
+fn own_keys(core: &mut Core, fleet: &str) -> Result<Vec<Value>> {
+    let node = core.fleet.node().ok_or_else(|| anyhow!("fleet.node is unset: name this Mac first (docs/fleet.md)"))?.to_string();
+    let mut names = vec!["owner".to_string(), "hub".to_string()];
+    names.extend(KNOWN_APPS.iter().map(|a| format!("agent-{a}@local")));
+    for (_, n) in core.store.keys()? {
+        if use_of(&n).is_some() && !names.contains(&n) {
+            names.push(n);
+        }
+    }
+    let mut out = Vec::new();
+    for name in names {
+        let at = crate::time::now_ms();
+        let (keyid, proof, new) = {
+            let (k, new) = core.keys.get_or_create(&name)?;
+            (k.keyid(), B64.encode(k.sign(&roster::key_message(fleet, &node, &k.keyid()))), new)
+        };
+        if new {
+            core.store.put_key(&keyid, &name, &at)?;
+        }
+        let use_ = use_of(&name).expect("named above");
+        out.push(json!({ "node": node, "keyid": keyid, "use": use_, "name": name, "proof": proof }));
+    }
+    Ok(out)
+}
+
+/// `wh fleet init`: make a fleet of this Mac, holding its root key.
+pub fn init(core: &mut Core, name: &str) -> Result<Value> {
+    ensure!(!core.link.in_fleet(), "this Mac is in a fleet already");
+    let node = core.fleet.node().ok_or_else(|| anyhow!("fleet.node is unset: set fleet.node and fleet.prefix, restart the hub, then make the fleet (docs/fleet.md)"))?.to_string();
+    let p = root_path();
+    ensure!(!p.exists(), "{} is here already: this Mac made a fleet before. Move it aside first", p.display());
+    let seed = keys::random32();
+    let root = Key::from_seed("root", &seed)?;
+    write_secret(&p, &super::backup::seed_text(&seed))?;
+    core.link.root = Some(root.clone());
+    let id = hex::encode(&keys::random32()[..16]);
+    let made = (|| -> Result<()> {
+        log_append(core, "fleet", json!({ "id": id, "name": name.trim(), "root": root.keyid(), "local_is": node }))?;
+        log_append(core, "node", json!({ "node": node, "prefix": core.fleet.prefix(), "added_by": "root" }))?;
+        for k in own_keys(core, &id)? {
+            log_append(core, "key", k)?;
+        }
+        Ok(())
+    })();
+    if let Err(e) = made {
+        // Nothing half-made stays: a fleet log that doesn't finish its
+        // first node is no fleet.
+        let _ = core.store.drop_docket(LOG);
+        core.link.roster = None;
+        core.link.root = None;
+        let _ = std::fs::remove_file(&p);
+        return Err(e);
+    }
+    say!("fleet: made {id} as {node}; back the root key up before adding a Mac (wh fleet backup-root)");
+    Ok(status(core))
+}
+
+/// A file only this user can read, written whole or not at all.
+pub fn write_secret(path: &std::path::Path, text: &str) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d)?;
+        let _ = std::fs::set_permissions(d, std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    }
+    let tmp = path.with_extension("partial");
+    let _ = std::fs::remove_file(&tmp);
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).with_context(|| format!("writing {}", tmp.display()))?;
+    f.write_all(text.as_bytes())?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// A key this hub just made, on the node that holds the root: on the log
+/// before anything it signs leaves the hub.
+pub fn new_key(core: &mut Core, name: &str) -> Result<()> {
+    let Some(use_) = use_of(name) else { return Ok(()) };
+    if !core.link.holds_root() {
+        return Ok(());
+    }
+    let Some(r) = core.link.roster.clone() else { return Ok(()) };
+    let node = core.fleet.node().unwrap_or_default().to_string();
+    let k = core.keys.get_or_create(name)?.0.clone();
+    if r.keys.contains_key(&k.keyid()) || (use_ != "agent" && !r.live_now(&node, use_).is_empty()) {
+        return Ok(());
+    }
+    let proof = B64.encode(k.sign(&roster::key_message(&r.id, &node, &k.keyid())));
+    log_append(core, "key", json!({ "node": node, "keyid": k.keyid(), "use": use_, "name": name, "proof": proof }))?;
+    Ok(())
+}
+
+// ---- pairing: the joining Mac ----
+
+/// `wh fleet join`: a pairing code for the Mac that holds the root, and
+/// the six words to compare on both screens.
+pub fn join(core: &mut Core, url: &str) -> Result<Value> {
+    ensure!(!core.link.in_fleet(), "this Mac is in a fleet already");
+    let node =
+        core.fleet.node().ok_or_else(|| anyhow!("fleet.node is unset: set fleet.node and fleet.prefix in settings.json, restart the hub, then join (docs/fleet.md)"))?.to_string();
+    ensure!(words::url_ok(url), "{url} isn't an http(s) address this Mac answers on: pass --url");
+    let secret: [u8; 16] = keys::random32()[..16].try_into().expect("16 bytes");
+    // The keys are named with their proofs once the fleet's id is known; the
+    // fingerprint is over the key ids, made now.
+    let keyids: Vec<String> = own_keys(core, "")?.iter().map(|k| k["keyid"].as_str().unwrap_or_default().to_string()).collect();
+    let fingerprint = words::fingerprint(&words::identity_bytes(&node, core.fleet.prefix(), &keyids));
+    let code = words::code(&secret, url.trim_end_matches('/'));
+    core.link.join = Some(Join { secret, fingerprint: fingerprint.clone(), made: std::time::Instant::now(), tries: 0 });
+    Ok(json!({ "node": node, "prefix": core.fleet.prefix(), "code": code, "fingerprint": fingerprint, "minutes": JOIN_FOR_SECS / 60 }))
+}
+
+/// What a pairing call's MAC covers.
+fn pair_message(what: &str, path: &str, body: &[u8]) -> Vec<u8> {
+    let mut m = format!("wh-fleet-pair/v1\n{what}\n{path}\n").into_bytes();
+    m.extend_from_slice(body);
+    m
+}
+
+/// A pairing call to this hub: the open code it answers to, checked.
+fn check_pair(core: &mut Core, path: &str, body: &[u8], mac: Option<&str>) -> Result<[u8; 16]> {
+    let j = core.link.join.as_mut().ok_or_else(|| anyhow!("this Mac isn't waiting to join a fleet: run wh fleet join on it"))?;
+    if j.made.elapsed().as_secs() > JOIN_FOR_SECS || j.tries >= JOIN_TRIES {
+        core.link.join = None;
+        bail!("that pairing code has expired: run wh fleet join again");
+    }
+    let want = words::hmac(&j.secret, &pair_message("ask", path, body));
+    let got = mac.and_then(hex::decode).unwrap_or_default();
+    if !words::same(&got, &want) {
+        j.tries += 1;
+        bail!("that isn't this Mac's pairing code");
+    }
+    Ok(j.secret)
+}
+
+/// An answer to a pairing call, with its MAC.
+fn sealed_answer(secret: &[u8; 16], path: &str, v: &Value) -> (String, String) {
+    let body = v.to_string();
+    let mac = hex::encode(&words::hmac(secret, &pair_message("answer", path, body.as_bytes())));
+    (body, mac)
+}
+
+/// `POST /fleet/v1/pair/keys`: this joining hub's keys with their proofs
+/// for the fleet the caller names.
+pub fn pair_keys(core: &mut Core, path: &str, body: &[u8], mac: Option<&str>) -> Result<(String, String)> {
+    let secret = check_pair(core, path, body, mac)?;
+    let req: Value = serde_json::from_slice(body).context("the pairing call isn't JSON")?;
+    let fleet = req["fleet"].as_str().unwrap_or_default();
+    ensure!(fleet.len() == 32 && hex::decode(fleet).is_some(), "a fleet id is 16 bytes of hex");
+    let node = core.fleet.node().unwrap_or_default().to_string();
+    ensure!(req["node"] == node.as_str() && req["prefix"] == core.fleet.prefix(), "this Mac is {node} ({}-), not {} ({}-)", core.fleet.prefix(), req["node"], req["prefix"]);
+    let keys = own_keys(core, fleet)?;
+    Ok(sealed_answer(&secret, path, &json!({ "node": node, "prefix": core.fleet.prefix(), "keys": keys })))
+}
+
+/// `POST /fleet/v1/pair/log`: the fleet log, from the Mac that added this
+/// one. Checked from entry 1; this Mac must be on it as itself, with its
+/// keys. Then it's this hub's, and that Mac its peer.
+pub fn pair_log(core: &mut Core, path: &str, body: &[u8], mac: Option<&str>) -> Result<(String, String)> {
+    let secret = check_pair(core, path, body, mac)?;
+    let req: Value = serde_json::from_slice(body).context("the pairing call isn't JSON")?;
+    let wires: Vec<fs::Wire> = serde_json::from_value(req["log"].clone()).context("the fleet log doesn't read")?;
+    ensure!(!wires.is_empty() && wires.len() <= 10_000, "a fleet log of {} entries", wires.len());
+    let entries: Vec<Stored> = wires.iter().map(fs::Wire::stored).collect();
+    let r = Roster::fold(&entries).context("the fleet log doesn't check")?;
+    ensure!(entries.iter().all(|s| s.docket == LOG && s.node == r.orderer), "the fleet log's entries aren't all on its writer's strand");
+    let me = core.fleet.node().unwrap_or_default().to_string();
+    let n = r.nodes.get(&me).ok_or_else(|| anyhow!("the fleet log has no node {me}"))?;
+    ensure!(n.prefix == core.fleet.prefix() && n.revoked_at.is_none(), "the fleet log has {me} as {}-, not {}-", n.prefix, core.fleet.prefix());
+    for k in own_keys(core, &r.id)? {
+        let id = k["keyid"].as_str().unwrap_or_default();
+        let on = r.keys.get(id).ok_or_else(|| anyhow!("the fleet log doesn't name this Mac's {} key", k["name"]))?;
+        ensure!(
+            on.node == me && on.use_ == k["use"].as_str().unwrap_or_default(),
+            "the fleet log names this Mac's key {} as {}'s {}",
+            crate::team::roster::short(id),
+            on.node,
+            on.use_
+        );
+    }
+    let from = req["from"]["node"].as_str().unwrap_or_default().to_string();
+    let url = req["from"]["url"].as_str().unwrap_or_default().to_string();
+    ensure!(from == r.orderer && from != me, "the fleet log comes from its writer, {}, not {from:?}", r.orderer);
+    ensure!(words::url_ok(&url), "{url:?} isn't an address to reach {from} at");
+    ensure!(core.store.entries_len(LOG)? == 0, "this store has a fleet log already");
+    for chunk in entries.chunks(crate::store::BATCH_MAX) {
+        let b = core.store.insert_ordered_batch(
+            Some(&r.orderer),
+            chunk,
+            |s| {
+                let (e, keyid) = crate::team::roster::open_envelope(&s.envelope)?;
+                Ok(crate::store::Opened { kind: e.kind, at: e.at, keyid, with: () })
+            },
+            |_, _, _| false,
+        )?;
+        if let Some(e) = b.stopped {
+            return Err(e.context("keeping the fleet log"));
+        }
+    }
+    fs::peer_put(core.store.conn(), &fs::Peer { node: from.clone(), url, ..Default::default() })?;
+    core.link.roster = Some(r);
+    core.link.join = None;
+    core.link.restart();
+    let _ = core.events.send(json!({ "type": "fleet" }));
+    say!("fleet: joined, as {me}; following {from}");
+    Ok(sealed_answer(&secret, path, &json!({ "ok": true, "node": me })))
+}
+
+// ---- pairing: the Mac that holds the root ----
+
+fn client() -> reqwest::Client {
+    reqwest::Client::builder().timeout(std::time::Duration::from_secs(30)).connect_timeout(std::time::Duration::from_secs(10)).build().expect("an HTTP client")
+}
+
+/// A pairing call to the joining Mac, and its answer, both checked.
+async fn pair_call(url: &str, secret: &[u8; 16], path: &str, body: &Value) -> Result<Value> {
+    let bytes = body.to_string().into_bytes();
+    let mac = hex::encode(&words::hmac(secret, &pair_message("ask", path, &bytes)));
+    let resp = client()
+        .post(format!("{url}{path}"))
+        .header("content-type", "application/json")
+        .header("x-wh-pair", mac)
+        .body(bytes)
+        .send()
+        .await
+        .with_context(|| format!("reaching {url}"))?;
+    let status = resp.status();
+    let their = resp.headers().get("x-wh-pair").and_then(|v| v.to_str().ok()).map(str::to_string);
+    let got = super::follow::read_capped(resp, 4 << 20).await?;
+    if !status.is_success() {
+        let v: Value = serde_json::from_slice(&got).unwrap_or_default();
+        bail!("{url} said no: {}", v["error"].as_str().unwrap_or(&String::from_utf8_lossy(&got)));
+    }
+    let want = words::hmac(secret, &pair_message("answer", path, &got));
+    ensure!(words::same(&their.and_then(|t| hex::decode(&t)).unwrap_or_default(), &want), "{url}'s answer isn't signed with the pairing code: it isn't the Mac that gave it");
+    serde_json::from_slice(&got).context("its answer isn't JSON")
+}
+
+/// `wh fleet add studio --prefix S --code …`, first step: fetch the joining
+/// Mac's keys with the code, and say the six words to compare.
+pub async fn add_fetch(shared: &crate::hub::Shared, node: &str, prefix: &str, code: &str) -> Result<Value> {
+    let fleet = {
+        let core = shared.lock();
+        let r = core.link.roster.as_ref().ok_or_else(|| anyhow!("this Mac isn't in a fleet: wh fleet init first"))?;
+        ensure!(core.link.holds_root(), "this Mac doesn't hold the fleet's root key: add Macs from the one that does");
+        ensure!(crate::fleet::node_ok(node), "{node:?} isn't a node id");
+        ensure!(crate::fleet::prefix_ok(prefix), "{prefix:?} isn't a docket prefix");
+        if let Some(n) = r.nodes.get(node) {
+            ensure!(n.prefix == prefix, "{node} is in the fleet as {}-", n.prefix);
+        } else if let Some(o) = r.node_by_prefix(prefix) {
+            bail!("{prefix}- is {}'s already", o.node);
+        }
+        ensure!(backed_up_path().exists(), "back the root key up first: wh fleet backup-root (and restore it once on another Mac as a drill)");
+        r.id.clone()
+    };
+    let (secret, url) = words::parse_code(code)?;
+    let v = pair_call(&url, &secret, "/fleet/v1/pair/keys", &json!({ "fleet": fleet, "node": node, "prefix": prefix })).await?;
+    ensure!(v["node"] == node && v["prefix"] == prefix, "{url} is {} ({}-), not {node} ({prefix}-)", v["node"], v["prefix"]);
+    let keys: Vec<Value> = v["keys"].as_array().cloned().unwrap_or_default();
+    ensure!(!keys.is_empty() && keys.len() <= 64, "{url} named {} keys", keys.len());
+    let mut ids = Vec::new();
+    for k in &keys {
+        ensure!(k["node"] == node, "a key for {}, not {node}", k["node"]);
+        let id = k["keyid"].as_str().unwrap_or_default();
+        let proof = B64.decode(k["proof"].as_str().unwrap_or_default()).unwrap_or_default();
+        ensure!(keys::verify_by(id, &roster::key_message(&fleet, node, id), &proof), "{url}'s key {} doesn't prove itself", crate::team::roster::short(id));
+        ids.push(id.to_string());
+    }
+    ensure!(keys.iter().filter(|k| k["use"] == "owner").count() == 1 && keys.iter().filter(|k| k["use"] == "hub").count() == 1, "a node names one owner key and one hub key");
+    let fingerprint = words::fingerprint(&words::identity_bytes(node, prefix, &ids));
+    let mut core = shared.lock();
+    core.link.adds.retain(|f| f.made.elapsed().as_secs() < JOIN_FOR_SECS && f.code != code);
+    core.link.adds.push(Fetched {
+        code: code.to_string(),
+        node: node.into(),
+        prefix: prefix.into(),
+        url,
+        secret,
+        keys,
+        fingerprint: fingerprint.clone(),
+        made: std::time::Instant::now(),
+    });
+    Ok(json!({ "node": node, "prefix": prefix, "fingerprint": fingerprint }))
+}
+
+/// `wh fleet add`, second step: you read the same six words on the joining
+/// Mac. The root names it and its keys on the fleet log, and the log goes
+/// to it.
+pub async fn add_commit(shared: &crate::hub::Shared, code: &str, typed: &str, my_url: &str) -> Result<Value> {
+    ensure!(words::url_ok(my_url), "{my_url} isn't an address the other Mac can reach this one at: pass --url");
+    let (f, log, me) = {
+        let mut core = shared.lock();
+        let i = core.link.adds.iter().position(|f| f.code == code).ok_or_else(|| anyhow!("fetch the Mac's keys with this code first"))?;
+        let f = core.link.adds.remove(i);
+        ensure!(f.made.elapsed().as_secs() < JOIN_FOR_SECS, "that was too long ago: fetch again");
+        ensure!(words::same_words(typed, &f.fingerprint), "those aren't the six words this Mac read: nothing was added. Check you're pairing the Mac you think, and fetch again");
+        let r = core.link.roster.clone().ok_or_else(|| anyhow!("not in a fleet"))?;
+        if !r.nodes.contains_key(&f.node) {
+            log_append(&mut core, "node", json!({ "node": f.node, "prefix": f.prefix, "added_by": "root" }))?;
+        }
+        for k in &f.keys {
+            let named = core.link.roster.as_ref().is_some_and(|r| r.keys.contains_key(k["keyid"].as_str().unwrap_or_default()));
+            if !named {
+                log_append(&mut core, "key", json!({ "node": k["node"], "keyid": k["keyid"], "use": k["use"], "name": k["name"], "proof": k["proof"] }))?;
+            }
+        }
+        let log: Vec<fs::Wire> =
+            core.store.entries(LOG)?.into_iter().map(|s| fs::Wire { journal: 0, docket: s.docket, node: s.node, seq: s.seq, chain: s.chain, envelope: s.envelope }).collect();
+        let me = core.fleet.node().unwrap_or_default().to_string();
+        (f, log, me)
+    };
+    pair_call(&f.url, &f.secret, "/fleet/v1/pair/log", &json!({ "log": log, "from": { "node": me, "url": my_url.trim_end_matches('/') } })).await?;
+    let mut core = shared.lock();
+    let had = fs::peers(core.store.conn())?.into_iter().find(|p| p.node == f.node);
+    fs::peer_put(core.store.conn(), &fs::Peer { node: f.node.clone(), url: f.url.clone(), ..had.unwrap_or_default() })?;
+    core.link.restart();
+    say!("fleet: added {} ({}-)", f.node, f.prefix);
+    Ok(status(&core))
+}
+
+// ---- what's served ----
+
+/// Which of this hub's dockets go out to peers.
+pub struct Served {
+    all: bool,
+    dockets: HashSet<String>,
+}
+
+impl Served {
+    pub fn has(&self, docket: &str) -> bool {
+        docket == LOG || self.all || self.dockets.contains(docket)
+    }
+}
+
+/// A `fleet.serve` pattern: `*`; `memory:*`; `memory:owner/name` or
+/// `memory:owner/*`; `owner/name` or `owner/*` (a repo's memory and review
+/// dockets).
+pub fn serve_pattern_ok(p: &str) -> bool {
+    let repo = |r: &str| match r.split_once('/') {
+        Some((o, n)) => !o.is_empty() && o != "*" && (n == "*" || crate::memory::valid_repo(r)),
+        None => false,
+    };
+    match p {
+        "*" | "memory:*" => true,
+        _ => match p.strip_prefix("memory:") {
+            Some(r) => repo(r),
+            None => repo(p),
+        },
+    }
+}
+
+fn repo_matches(pat: &str, repo: &str) -> bool {
+    match pat.strip_suffix("/*") {
+        Some(owner) => repo.split_once('/').is_some_and(|(o, _)| o == owner),
+        None => pat == repo,
+    }
+}
+
+/// What this hub serves now, by `fleet.serve`: its own dockets only (a hub
+/// never relays another's).
+pub fn served(core: &Core) -> Result<Served> {
+    let pats = &core.link.serve;
+    let all = pats.iter().any(|p| p == "*");
+    let mut dockets = HashSet::new();
+    if !all && !pats.is_empty() {
+        let memory: Vec<(String, String)> = core.store.meta_like("memory.docket.")?;
+        for (k, d) in memory {
+            let repo = k.trim_start_matches("memory.docket.");
+            let on = pats.iter().any(|p| match p.strip_prefix("memory:") {
+                Some("*") => true,
+                Some(r) => repo_matches(r, repo),
+                None => repo_matches(p, repo),
+            });
+            if on && core.fleet.owns(&d) {
+                dockets.insert(d);
+            }
+        }
+        for st in core.store.states()? {
+            if let Some(rv) = &st.review
+                && core.fleet.owns(&st.id)
+                && pats.iter().any(|p| !p.starts_with("memory:") && repo_matches(p, &rv.repo))
+            {
+                dockets.insert(st.id.clone());
+            }
+        }
+    }
+    Ok(Served { all, dockets })
+}
+
+// ---- what you see ----
+
+/// The fleet as `wh fleet status` and the apps show it.
+pub fn status(core: &Core) -> Value {
+    let Some(r) = &core.link.roster else {
+        return json!({ "in_fleet": false, "node": core.fleet.node(), "prefix": core.fleet.prefix(), "joining": core.link.join.as_ref().map(|j| json!({ "fingerprint": j.fingerprint })) });
+    };
+    let conn = core.store.conn();
+    let peers: Vec<Value> = fs::peers(conn)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| {
+            let live = core.link.live.get(&p.node).cloned().unwrap_or_default();
+            json!({ "node": p.node, "url": p.url, "cursor": p.cursor, "journal_id": p.journal_id, "last_ok": p.last_ok, "error": live.error.or(p.last_error),
+                    "online": live.online, "skew_ms": live.skew_ms.or(p.skew_ms), "banner": live.banner, "incompatible": live.incompatible,
+                    "hello": p.hello, "took": core.link.took.get(&p.node) })
+        })
+        .collect();
+    let nodes: Vec<Value> = r.nodes.values().map(|n| json!({ "node": n.node, "prefix": n.prefix, "since": n.since, "revoked_at": n.revoked_at })).collect();
+    let keys: Vec<Value> = r.keys.iter().map(|(id, k)| json!({ "keyid": id, "node": k.node, "use": k.use_, "name": k.name, "revoked_at": k.revoked_at })).collect();
+    json!({
+        "in_fleet": true,
+        "id": r.id,
+        "name": r.name,
+        "node": core.fleet.node(),
+        "prefix": core.fleet.prefix(),
+        "root": r.root,
+        "holds_root": core.link.holds_root(),
+        "root_backed_up": backed_up_path().exists(),
+        "orderer": r.orderer,
+        "log": r.seq,
+        "nodes": nodes,
+        "keys": keys,
+        "peers": peers,
+        "serve": core.link.serve,
+        "halted": fs::halted(conn).unwrap_or_default(),
+        "writes": fs::writes(conn).unwrap_or_default(),
+        "journal": { "id": fs::journal_id(conn).unwrap_or_default(), "head": fs::journal_head(conn).unwrap_or_default() },
+    })
+}
+
+/// What needs you about the fleet: a strand that stopped, a clock that's
+/// off, a peer on another build.
+pub fn attention(core: &Core) -> Vec<Value> {
+    if !core.link.in_fleet() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for h in fs::halted(core.store.conn()).unwrap_or_default() {
+        let text = if h.theirs.is_empty() {
+            format!("{}'s strand of {} stopped at #{}: {}", h.node, h.docket, h.seq, h.why)
+        } else {
+            format!("{}'s strand of {} forked at #{}", h.node, h.docket, h.seq)
+        };
+        out.push(json!({ "docket": h.docket, "title": h.docket, "kind": "fleet-halted", "text": text, "at": h.at }));
+    }
+    for (node, l) in &core.link.live {
+        if let Some(ms) = l.skew_ms.filter(|ms| ms.abs() > super::wire::WINDOW_MS) {
+            out.push(json!({ "docket": null, "title": node, "kind": "fleet-skew", "text": format!("{node}'s clock is {}", super::wire::skew_words(ms)), "at": null }));
+        }
+        if let Some(b) = &l.banner {
+            out.push(json!({ "docket": null, "title": node, "kind": "fleet-version", "text": b, "at": null }));
+        }
+    }
+    out
+}
+
+/// What a peer's `hello` says, against this hub: a banner when its build
+/// differs, and whether it can be followed at all.
+pub fn compare(me: &Value, peer: &Value, node: &str) -> (Option<String>, bool) {
+    let n = |v: &Value, k: &str| v[k].as_u64().unwrap_or(0);
+    if n(peer, "protocol") != n(me, "protocol") {
+        return (Some(format!("{node} speaks fleet protocol {}, this Mac {}: not followed until both run the same build", n(peer, "protocol"), n(me, "protocol"))), true);
+    }
+    if n(peer, "fold") != n(me, "fold") {
+        return (Some(format!("{node} is on fold {}, this Mac on fold {}", n(peer, "fold"), n(me, "fold"))), false);
+    }
+    if peer["memory"] != me["memory"] {
+        return (Some(format!("{node} is on memory {}, this Mac on memory {}", peer["memory"], me["memory"])), false);
+    }
+    if peer["commit"] != me["commit"] {
+        return (Some(format!("{node} runs build {}, this Mac {}", peer["commit"].as_str().unwrap_or("?"), me["commit"].as_str().unwrap_or("?"))), false);
+    }
+    (None, false)
+}
+
+/// This hub's `hello`.
+pub fn hello(core: &Core) -> Result<Value> {
+    let r = core.link.roster.as_ref().ok_or_else(|| anyhow!("not in a fleet"))?;
+    let conn = core.store.conn();
+    Ok(json!({
+        "fleet": r.id,
+        "node": core.fleet.node(),
+        "commit": env!("WH_COMMIT"),
+        "fold": crate::record::fold::VERSION,
+        "memory": crate::memory::VERSION,
+        "protocol": super::wire::PROTOCOL,
+        "journal_id": fs::journal_id(conn)?,
+        "journal": fs::journal_head(conn)?,
+        "log": r.seq,
+        "time": now_ms(),
+        "servers": fs::servers(conn)?.into_iter().filter(|s| Some(s.node.as_str()) == core.fleet.node()).collect::<Vec<_>>(),
+    }))
+}
+
+/// This hub's clock for fleet requests, Unix ms. `WH_FLEET_CLOCK_MS` moves
+/// it (a test's stand-in hubs, to show what skew looks like): it's this
+/// hub's own clock, nobody else's.
+pub fn now_ms() -> i64 {
+    static OFFSET: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    let off = *OFFSET.get_or_init(|| std::env::var("WH_FLEET_CLOCK_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
+    (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64 + off
+}
+
+/// The hub key this hub signs its fleet requests with.
+pub fn hub_key(core: &mut Core) -> Result<Key> {
+    Ok(core.keys.get_or_create("hub")?.0.clone())
+}
+
+/// `wh fleet leave`: stop following every peer. With `drop`, take their
+/// strands out of this store too, so it holds only what it wrote (and the
+/// fleet log).
+pub fn leave(core: &mut Core, drop: bool) -> Result<Value> {
+    ensure!(core.link.in_fleet(), "this Mac isn't in a fleet");
+    let own = core.store.own().to_string();
+    let mut dropped = (0, 0);
+    for p in fs::peers(core.store.conn())? {
+        fs::peer_remove(core.store.conn(), &p.node)?;
+        if drop {
+            let (e, d) = fs::drop_strands(core.store.conn_mut(), &p.node, &own)?;
+            dropped = (dropped.0 + e, dropped.1 + d);
+        }
+    }
+    core.link.live.clear();
+    if drop {
+        core.store.forget_parsed();
+        crate::memory::rebuild(&mut core.store)?;
+    }
+    let _ = core.events.send(json!({ "type": "fleet" }));
+    Ok(json!({ "left": true, "entries_dropped": dropped.0, "dockets_dropped": dropped.1 }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serve_patterns() {
+        for ok in ["*", "memory:*", "memory:captjt/*", "memory:captjt/wheelhouse", "captjt/*", "captjt/wheelhouse"] {
+            assert!(serve_pattern_ok(ok), "{ok}");
+        }
+        for bad in ["", "memory:", "memory", "captjt", "*/x", "memory:*/x", "captjt/../x", "captjt/x y", "memory:captjt"] {
+            assert!(!serve_pattern_ok(bad), "{bad}");
+        }
+        assert!(repo_matches("captjt/*", "captjt/wheelhouse") && !repo_matches("captjt/*", "captjtx/w") && repo_matches("a/b", "a/b") && !repo_matches("a/b", "a/bc"));
+    }
+
+    #[test]
+    fn a_peers_build_says_what_differs() {
+        let me = json!({ "protocol": 1, "fold": 4, "memory": "4", "commit": "abc" });
+        assert_eq!(compare(&me, &me, "studio"), (None, false));
+        let (b, stop) = compare(&me, &json!({ "protocol": 1, "fold": 3, "memory": "4", "commit": "def" }), "studio");
+        assert_eq!((b.as_deref(), stop), (Some("studio is on fold 3, this Mac on fold 4"), false));
+        assert!(compare(&me, &json!({ "protocol": 2, "fold": 4, "memory": "4", "commit": "abc" }), "studio").1);
+        assert!(compare(&me, &json!({ "protocol": 1, "fold": 4, "memory": "4", "commit": "def" }), "studio").0.unwrap().contains("build def"));
+    }
+}

@@ -170,6 +170,12 @@ enum Cmd {
         #[command(subcommand)]
         cmd: Option<TeamCmd>,
     },
+    /// The fleet: your Macs, each with its own hub, following each other
+    /// read only (docs/fleet.md). Alone, how it is.
+    Fleet {
+        #[command(subcommand)]
+        cmd: Option<fleet::cli::FleetCmd>,
+    },
     /// Link a Linear issue to a docket.
     Link {
         #[arg(add = complete::dockets())]
@@ -634,6 +640,7 @@ fn main() {
             t.and_then(|t| client::json("POST", "/api/team/new", Some(&json!({ "title": t })))).map(|v| println!("{}", v["docket"].as_str().unwrap_or("?")))
         }
         Some(Cmd::Team { cmd }) => team_cmd(cmd),
+        Some(Cmd::Fleet { cmd }) => fleet::cli::run(cmd),
         Some(Cmd::Recall { words, id, repo, limit, all, json }) => memory_cli::recall(words, id, repo, limit, all, json),
         Some(Cmd::Remember { text, subject, summary, typ, cites, taint, replaces, aka, repo }) => {
             memory_cli::remember(text, subject, summary, typ, cites, taint, replaces, aka, repo)
@@ -1166,6 +1173,7 @@ fn serve() -> Result<()> {
         supervise("logs", shared.clone(), service::trim_logs);
         supervise("token snapshots", shared.clone(), recap::snapshot_loop);
         supervise("the workspace", shared.clone(), team::member::follow);
+        supervise("the fleet", shared.clone(), fleet::follow::run);
         server::serve(shared).await
     })
 }

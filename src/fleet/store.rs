@@ -3,11 +3,22 @@
 //! journal, the strands it stopped following, the writes it didn't make to
 //! a peer's dockets, and which runtime servers are whose. None of it is on
 //! the record, and none of it ever crosses to a peer.
+//!
+//! And the reads a peer's requests are answered from: the journal, each
+//! strand's length and head, one strand's entries.
+
+use anyhow::Result;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::record::Stored;
 
 /// The fleet's own tables.
 pub const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS fleet_peers (  -- each peer this hub follows, and where it is in that peer's journal
   node TEXT PRIMARY KEY,
+  url TEXT NOT NULL,         -- where to reach it, as pairing was told
   journal_id TEXT,           -- the peer's journal it last answered from (a new one: start again from its inventory)
   cursor INTEGER NOT NULL DEFAULT 0,  -- the last journal number of the peer's taken in
   hello TEXT,                -- the peer's last hello, as it said it
@@ -46,3 +57,274 @@ CREATE TABLE IF NOT EXISTS fleet_servers (  -- runtime servers and the node each
   PRIMARY KEY (runtime, server)
 );
 ";
+
+/// An entry as `/fleet/v1/changes` and `strands` send it. Its id isn't
+/// sent: the receiver takes it from the bytes.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Wire {
+    #[serde(default)]
+    pub journal: i64,
+    pub docket: String,
+    pub node: String,
+    pub seq: i64,
+    pub chain: String,
+    pub envelope: String,
+}
+
+impl Wire {
+    fn of(journal: i64, s: Stored) -> Self {
+        Wire { journal, docket: s.docket, node: s.node, seq: s.seq, chain: s.chain, envelope: s.envelope }
+    }
+
+    /// As stored, its id taken from its bytes.
+    pub fn stored(&self) -> Stored {
+        let id = crate::record::chain::id_string(&crate::record::chain::entry_id(self.envelope.as_bytes()));
+        Stored { docket: self.docket.clone(), node: self.node.clone(), seq: self.seq, id, chain: self.chain.clone(), envelope: self.envelope.clone() }
+    }
+}
+
+/// The journal's last number: 0 for a store with no entries.
+pub fn journal_head(c: &Connection) -> Result<i64> {
+    Ok(c.query_row("SELECT COALESCE(MAX(journal), 0) FROM entries", [], |r| r.get(0))?)
+}
+
+/// This store's journal id: a new one means its numbers started again.
+pub fn journal_id(c: &Connection) -> Result<String> {
+    Ok(c.query_row("SELECT v FROM meta WHERE k = 'journal_id'", [], |r| r.get(0)).optional()?.unwrap_or_default())
+}
+
+/// The most rows `changes` reads for one answer, served or not: an answer
+/// is bounded even when little of the journal is served.
+const SCAN_MAX: i64 = 20_000;
+/// The most entry bytes one answer carries.
+const PAGE_BYTES: usize = 8 << 20;
+
+/// Up to `limit` entries of `own`'s strand with journal numbers above
+/// `after`, on dockets `served` says go out; and the journal number to ask
+/// after next (past what was read, served or not).
+pub fn changes(c: &Connection, own: &str, after: i64, limit: usize, served: impl Fn(&str) -> bool) -> Result<(Vec<Wire>, i64)> {
+    let mut st = c.prepare_cached("SELECT journal, docket, node, seq, id, chain, envelope FROM entries WHERE journal > ?1 ORDER BY journal LIMIT ?2")?;
+    let (mut out, mut next, mut read, mut bytes) = (Vec::new(), after, 0, 0);
+    while out.len() < limit && read < SCAN_MAX && bytes < PAGE_BYTES {
+        let rows: Vec<(i64, Stored)> = st
+            .query_map(params![next, 2000], |r| {
+                Ok((r.get(0)?, Stored { docket: r.get(1)?, node: r.get(2)?, seq: r.get(3)?, id: r.get(4)?, chain: r.get(5)?, envelope: r.get(6)? }))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        if rows.is_empty() {
+            break;
+        }
+        for (j, s) in rows {
+            read += 1;
+            if s.node == own && served(&s.docket) {
+                bytes += s.envelope.len();
+                out.push(Wire::of(j, s));
+            }
+            next = j;
+            if out.len() >= limit || bytes >= PAGE_BYTES {
+                break;
+            }
+        }
+    }
+    Ok((out, next))
+}
+
+/// Each of `node`'s strands: (docket, length, head chain).
+pub fn inventory(c: &Connection, node: &str) -> Result<Vec<(String, i64, String)>> {
+    // A bare column beside MAX() comes from the row with the max (SQLite).
+    let mut st = c.prepare("SELECT docket, MAX(seq), chain FROM entries WHERE node = ?1 GROUP BY docket ORDER BY docket")?;
+    let rows = st.query_map(params![node], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// One strand's length and head chain: (0, "") when it has none.
+pub fn strand_head(c: &Connection, docket: &str, node: &str) -> Result<(i64, String)> {
+    Ok(c.query_row("SELECT seq, chain FROM entries WHERE docket = ?1 AND node = ?2 ORDER BY seq DESC LIMIT 1", params![docket, node], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?
+        .unwrap_or((0, String::new())))
+}
+
+/// The id of a strand's entry at `seq`.
+pub fn strand_id(c: &Connection, docket: &str, node: &str, seq: i64) -> Result<Option<String>> {
+    Ok(c.query_row("SELECT id FROM entries WHERE docket = ?1 AND node = ?2 AND seq = ?3", params![docket, node, seq], |r| r.get(0)).optional()?)
+}
+
+/// A strand's entries after `after`, at most `limit`.
+pub fn strand_after(c: &Connection, docket: &str, node: &str, after: i64, limit: usize) -> Result<Vec<Wire>> {
+    let mut st = c.prepare_cached("SELECT journal, docket, node, seq, id, chain, envelope FROM entries WHERE docket = ?1 AND node = ?2 AND seq > ?3 ORDER BY seq LIMIT ?4")?;
+    let rows = st.query_map(params![docket, node, after, limit as i64], |r| {
+        Ok((r.get::<_, i64>(0)?, Stored { docket: r.get(1)?, node: r.get(2)?, seq: r.get(3)?, id: r.get(4)?, chain: r.get(5)?, envelope: r.get(6)? }))
+    })?;
+    Ok(rows.map(|r| r.map(|(j, s)| Wire::of(j, s))).collect::<rusqlite::Result<_>>()?)
+}
+
+/// The dockets whose entries on `node`'s strand name the file `digest`:
+/// a file is served only when one of them is.
+pub fn blob_dockets(c: &Connection, node: &str, digest: &str) -> Result<Vec<String>> {
+    // A file is named as `sha256:<hex>` in an entry's blobs.
+    let needle = format!("%sha256:{digest}%");
+    let mut st = c.prepare_cached("SELECT DISTINCT docket FROM entries WHERE node = ?1 AND envelope LIKE ?2")?;
+    let rows = st.query_map(params![node, needle], |r| r.get(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+// ---- peers ----
+
+/// A peer, as this hub keeps it.
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
+pub struct Peer {
+    pub node: String,
+    pub url: String,
+    pub journal_id: Option<String>,
+    pub cursor: i64,
+    pub hello: Option<Value>,
+    pub skew_ms: Option<i64>,
+    pub last_ok: Option<String>,
+    pub last_error: Option<String>,
+}
+
+pub fn peers(c: &Connection) -> Result<Vec<Peer>> {
+    let mut st = c.prepare("SELECT node, url, journal_id, cursor, hello, skew_ms, last_ok, last_error FROM fleet_peers ORDER BY node")?;
+    let rows = st.query_map([], |r| {
+        Ok(Peer {
+            node: r.get(0)?,
+            url: r.get(1)?,
+            journal_id: r.get(2)?,
+            cursor: r.get(3)?,
+            hello: r.get::<_, Option<String>>(4)?.and_then(|h| serde_json::from_str(&h).ok()),
+            skew_ms: r.get(5)?,
+            last_ok: r.get(6)?,
+            last_error: r.get(7)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+pub fn peer_put(c: &Connection, p: &Peer) -> Result<()> {
+    c.execute(
+        "INSERT INTO fleet_peers (node, url, journal_id, cursor, hello, skew_ms, last_ok, last_error, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT (node) DO UPDATE SET url = ?2, journal_id = ?3, cursor = ?4, hello = ?5, skew_ms = ?6, last_ok = ?7, last_error = ?8, updated_at = ?9",
+        params![p.node, p.url, p.journal_id, p.cursor, p.hello.as_ref().map(|h| h.to_string()), p.skew_ms, p.last_ok, p.last_error, crate::time::now_ms()],
+    )?;
+    Ok(())
+}
+
+pub fn peer_remove(c: &Connection, node: &str) -> Result<bool> {
+    Ok(c.execute("DELETE FROM fleet_peers WHERE node = ?1", params![node])? > 0)
+}
+
+// ---- strands this hub stopped following ----
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct Halt {
+    pub docket: String,
+    pub node: String,
+    pub seq: i64,
+    pub ours: String,
+    pub theirs: String,
+    pub why: String,
+    pub at: String,
+}
+
+pub fn halted(c: &Connection) -> Result<Vec<Halt>> {
+    let mut st = c.prepare("SELECT docket, node, seq, ours, theirs, why, at FROM fleet_halted ORDER BY at")?;
+    let rows = st.query_map([], |r| Ok(Halt { docket: r.get(0)?, node: r.get(1)?, seq: r.get(2)?, ours: r.get(3)?, theirs: r.get(4)?, why: r.get(5)?, at: r.get(6)? }))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Stop following a strand. The first reason stands: a strand stopped
+/// stays stopped, for what first stopped it.
+pub fn halt(c: &Connection, h: &Halt, theirs_envelope: Option<&str>) -> Result<()> {
+    c.execute(
+        "INSERT OR IGNORE INTO fleet_halted (docket, node, seq, ours, theirs, theirs_envelope, why, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![h.docket, h.node, h.seq, h.ours, h.theirs, theirs_envelope, h.why, h.at],
+    )?;
+    Ok(())
+}
+
+pub fn unhalt(c: &Connection, docket: &str, node: &str) -> Result<bool> {
+    Ok(c.execute("DELETE FROM fleet_halted WHERE docket = ?1 AND node = ?2", params![docket, node])? > 0)
+}
+
+// ---- writes not made ----
+
+/// Count a write to a peer's docket: what this hub didn't write, and what
+/// became of it.
+pub fn count_write(c: &Connection, docket: &str, node: &str, kind: &str, via: &str, outcome: &str) -> Result<()> {
+    c.execute("INSERT INTO fleet_writes (docket, node, kind, via, outcome, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![docket, node, kind, via, outcome, crate::time::now_ms()])?;
+    Ok(())
+}
+
+/// The count, as `wh fleet status` and the apps show it: how many, by
+/// outcome and by kind, and the last few.
+pub fn writes(c: &Connection) -> Result<Value> {
+    let total: i64 = c.query_row("SELECT COUNT(*) FROM fleet_writes", [], |r| r.get(0))?;
+    let group = |col: &str| -> Result<serde_json::Map<String, Value>> {
+        let mut st = c.prepare(&format!("SELECT {col}, COUNT(*) FROM fleet_writes GROUP BY {col} ORDER BY {col}"))?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?.into_iter().map(|(k, n)| (k, Value::from(n))).collect())
+    };
+    let mut st = c.prepare("SELECT docket, node, kind, via, outcome, at FROM fleet_writes ORDER BY n DESC LIMIT 10")?;
+    let last = st
+        .query_map([], |r| {
+            Ok(serde_json::json!({ "docket": r.get::<_, String>(0)?, "node": r.get::<_, String>(1)?, "kind": r.get::<_, String>(2)?, "via": r.get::<_, String>(3)?, "outcome": r.get::<_, String>(4)?, "at": r.get::<_, String>(5)? }))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(serde_json::json!({ "total": total, "by_outcome": group("outcome")?, "by_kind": group("kind")?, "last": last }))
+}
+
+// ---- runtime servers ----
+
+/// A runtime server and the node it's whose.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Server {
+    pub runtime: String,
+    pub server: String,
+    pub node: String,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+pub fn servers(c: &Connection) -> Result<Vec<Server>> {
+    let mut st = c.prepare("SELECT runtime, server, node, label FROM fleet_servers ORDER BY runtime, server")?;
+    let rows = st.query_map([], |r| Ok(Server { runtime: r.get(0)?, server: r.get(1)?, node: r.get(2)?, label: r.get(3)? }))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Keep whose a server is. A server this hub has as its own stays its own:
+/// a peer's word never takes one from it.
+pub fn server_put(c: &Connection, s: &Server, own: &str) -> Result<bool> {
+    let was: Option<String> = c.query_row("SELECT node FROM fleet_servers WHERE runtime = ?1 AND server = ?2", params![s.runtime, s.server], |r| r.get(0)).optional()?;
+    if was.as_deref().is_some_and(|w| w == own) && s.node != own {
+        return Ok(false);
+    }
+    c.execute(
+        "INSERT INTO fleet_servers (runtime, server, node, label, seen_at) VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT (runtime, server) DO UPDATE SET node = ?3, label = ?4, seen_at = ?5",
+        params![s.runtime, s.server, s.node, s.label, crate::time::now_ms()],
+    )?;
+    Ok(true)
+}
+
+/// Take a peer's strands out of this store, and what's kept of them: for
+/// leaving the fleet with `--drop`. This store's own strand, and the fleet
+/// log, stay. The dockets it held only through that peer go with them.
+pub fn drop_strands(c: &mut Connection, node: &str, own: &str) -> Result<(usize, usize)> {
+    anyhow::ensure!(node != own, "this hub's own strand is never dropped");
+    let tx = c.transaction()?;
+    let gone: Vec<String> = {
+        let mut st = tx.prepare("SELECT DISTINCT docket FROM entries WHERE node = ?1 AND docket <> ?2")?;
+        st.query_map(params![node, super::roster::LOG], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+    };
+    let entries = tx.execute("DELETE FROM entries WHERE node = ?1 AND docket <> ?2", params![node, super::roster::LOG])?;
+    let mut dockets = 0;
+    for d in &gone {
+        let left: i64 = tx.query_row("SELECT COUNT(*) FROM entries WHERE docket = ?1", params![d], |r| r.get(0))?;
+        if left == 0 {
+            dockets += tx.execute("DELETE FROM dockets WHERE id = ?1", params![d])?;
+        }
+    }
+    tx.execute("DELETE FROM fleet_halted WHERE node = ?1", params![node])?;
+    tx.commit()?;
+    Ok((entries, dockets))
+}
