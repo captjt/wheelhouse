@@ -122,11 +122,13 @@ pub async fn call(shared: &Shared, node: &str, method: &str, path: &str, body: O
 /// as a peer is added and stopped when it's gone.
 pub async fn run(shared: Shared) {
     let mut running: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
-    let mut looked: Option<std::time::Instant> = None;
+    // This Mac's own servers: every 5 minutes, and soon again while its
+    // Rex doesn't answer (until then a peer's word could name them).
+    let mut look_at = std::time::Instant::now();
     loop {
-        if shared.lock().link.in_fleet() && looked.is_none_or(|t| t.elapsed() > Duration::from_secs(300)) {
-            own_servers(&shared).await;
-            looked = Some(std::time::Instant::now());
+        if shared.lock().link.in_fleet() && std::time::Instant::now() >= look_at {
+            let read = own_servers(&shared).await;
+            look_at = std::time::Instant::now() + Duration::from_secs(if read { 300 } else { 15 });
         }
         let (peers, wake) = {
             let core = shared.lock();
@@ -165,7 +167,15 @@ async fn follow_peer(shared: Shared, node: String) {
         readers.read(|c| missing_blobs(c, &node)).ok().flatten().unwrap_or_default()
     };
     shared.lock().link.want_blobs(&node, missing);
-    let blobs = tokio::spawn(fetch_blobs(shared.clone(), node.clone()));
+    // Its files' fetcher goes when this loop does (the peer removed, its
+    // task aborted): dropping a JoinHandle alone would leave it running.
+    struct AbortOnDrop(tokio::task::JoinHandle<()>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let blobs = AbortOnDrop(tokio::spawn(fetch_blobs(shared.clone(), node.clone())));
     loop {
         let r = pass(&shared, &node).await;
         let Err(e) = r else { continue };
@@ -192,7 +202,7 @@ async fn follow_peer(shared: Shared, node: String) {
                 }
                 let _ = fs::peer_put(core.store.conn(), &p);
             } else {
-                blobs.abort();
+                drop(blobs);
                 return;
             }
         }
@@ -372,8 +382,10 @@ async fn theirs_in_herdr(shared: &Shared, node: &str, macs: &[String]) {
 
 /// Which runtime servers are this Mac's own: its Rex's host names and its
 /// own names, for its peers to keep off.
-async fn own_servers(shared: &Shared) {
-    let rex = crate::runtime::rex::Rex::default().own_hosts().await.unwrap_or_default();
+async fn own_servers(shared: &Shared) -> bool {
+    let rex = crate::runtime::rex::Rex::default().own_hosts().await;
+    let read = rex.is_ok();
+    let rex = rex.unwrap_or_default();
     let local = tokio::process::Command::new("scutil")
         .args(["--get", "LocalHostName"])
         .output()
@@ -391,6 +403,7 @@ async fn own_servers(shared: &Shared) {
         }
     }
     link::refresh_foreign(&mut core);
+    read
 }
 
 // ---- taking entries in ----
@@ -399,6 +412,7 @@ async fn own_servers(shared: &Shared) {
 /// only, a docket id, sizes in bounds.
 fn shape_ok(node: &str, w: &Wire) -> Result<()> {
     ensure!(w.node == node, "{node} sent an entry of {}'s strand: a peer serves only its own", w.node);
+    ensure!(w.docket.len() <= 64, "an entry on a docket id of {} bytes", w.docket.len());
     ensure!(w.docket == LOG || crate::fleet::is_fleet(&w.docket), "{node} sent an entry of {:?}, which isn't a fleet docket", w.docket);
     ensure!(w.seq >= 1 && w.seq <= 1_000_000_000, "{} #{}: no such position", w.docket, w.seq);
     ensure!(w.envelope.len() <= MAX_ENVELOPE, "{} #{}: an entry of {} bytes", w.docket, w.seq, w.envelope.len());
@@ -417,19 +431,35 @@ fn halt(core: &crate::hub::Core, h: Halt, envelope: Option<&str>) {
 /// are named, for the caller to repair: their entries in the page wait for
 /// that. A gap in the fleet log takes nothing in: it comes first.
 pub async fn take(shared: &Shared, node: &str, wires: Vec<Wire>) -> Result<Vec<String>> {
+    // Another node's strand is a peer breaking the protocol: nothing of it.
     for w in &wires {
-        shape_ok(node, w)?;
+        ensure!(w.node == node, "{node} sent an entry of {}'s strand: a peer serves only its own", w.node);
     }
     let mut gaps: Vec<String> = Vec::new();
     let fresh: Vec<Wire> = {
         let core = shared.lock();
         let conn = core.store.conn();
-        let halted: HashSet<String> = fs::halted(conn)?.into_iter().filter(|h| h.node == node).map(|h| h.docket).collect();
+        let mut halted: HashSet<String> = fs::halted(conn)?.into_iter().filter(|h| h.node == node).map(|h| h.docket).collect();
         let mut next: HashMap<String, i64> = HashMap::new();
         let mut page: HashMap<(String, i64), String> = HashMap::new();
         let mut out = Vec::new();
+        let mut unnamed = 0;
         for w in wires {
             if halted.contains(&w.docket) || gaps.contains(&w.docket) {
+                continue;
+            }
+            // An entry out of shape stops its own strand, not the page.
+            if let Err(e) = shape_ok(node, &w) {
+                if w.docket.is_empty() || w.docket.len() > 64 || !w.docket.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+                    unnamed += 1;
+                    continue;
+                }
+                halt(
+                    &core,
+                    Halt { docket: w.docket.clone(), node: node.into(), seq: w.seq, ours: String::new(), theirs: String::new(), why: format!("{e:#}"), at: crate::time::now_ms() },
+                    None,
+                );
+                halted.insert(w.docket.clone());
                 continue;
             }
             let want = match next.get(&w.docket) {
@@ -467,6 +497,9 @@ pub async fn take(shared: &Shared, node: &str, wires: Vec<Wire>) -> Result<Vec<S
             next.insert(w.docket.clone(), want + 1);
             page.insert((w.docket.clone(), w.seq), id);
             out.push(w);
+        }
+        if unnamed > 0 {
+            say!("fleet: {node} sent {unnamed} entries on no docket a strand can be named for: left out");
         }
         out
     };
@@ -548,7 +581,7 @@ async fn admit(shared: &Shared, node: &str, wires: Vec<Wire>) -> Result<()> {
                     return Ok(crate::store::Opened { kind, at, keyid, with: Taken { e: None, roster: Some(next) } });
                 }
                 ensure!(node != me, "an entry of this Mac's own strand, from a peer");
-                roster.borrow().admits(&s.docket, node, &e, &keyid).map_err(|err| anyhow!("#{}: {err}", s.seq))?;
+                roster.borrow().admits_new(&s.docket, node, &e, &keyid).map_err(|err| anyhow!("#{}: {err}", s.seq))?;
                 Ok(crate::store::Opened { kind, at, keyid, with: Taken { e: Some(e), roster: None } })
             },
             |s, t, st| {
@@ -560,7 +593,11 @@ async fn admit(shared: &Shared, node: &str, wires: Vec<Wire>) -> Result<()> {
                 true
             },
         )?;
+        let moved = core.link.roster.as_ref().map(|r| r.seq) != Some(roster.borrow().seq);
         core.link.roster = Some(roster.into_inner());
+        if moved {
+            link::resume_waiting(&mut core);
+        }
         let mut blobs = Vec::new();
         for (s, t) in entries.iter().zip(&b.taken) {
             if let Some(e) = &t.e {

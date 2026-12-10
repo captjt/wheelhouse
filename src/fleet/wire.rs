@@ -90,44 +90,67 @@ pub fn skew_words(ms: i64) -> String {
 #[derive(Default)]
 pub struct Seen {
     seen: HashMap<String, i64>,
+    pruned_at: i64,
+}
+
+/// A request that checked: who sent it, and what it's remembered by.
+pub struct Checked {
+    pub node: String,
+    pub what: String,
 }
 
 impl Seen {
     /// Check a request to `me` against `roster` at `now_ms`: the node that
     /// sent it. It's remembered, so the same request is refused after.
+    #[cfg(test)]
     pub fn check(&mut self, roster: &Roster, me: &str, req: &Req, now_ms: i64) -> std::result::Result<String, Refusal> {
-        let (key, time, sig) = match (req.key, req.time, req.sig) {
-            (Some(k), Some(t), Some(s)) if k.len() <= 80 && t.len() <= 20 && s.len() <= 128 => (k, t, s),
-            (Some(_), Some(_), Some(_)) => return Err(anyhow!("its signing headers are too long").into()),
-            _ => return Err(anyhow!("an unsigned request").into()),
-        };
-        let t: i64 = time.parse().map_err(|_| anyhow!("x-wh-time isn't a number"))?;
-        if (t - now_ms).abs() > WINDOW_MS {
-            return Err(Refusal::Skew(t - now_ms));
-        }
-        Ok(self.signed(roster, me, req, key, t, sig, now_ms)?)
+        let c = verify(roster, me, req, now_ms)?;
+        self.remember(&c.what, now_ms)?;
+        Ok(c.node)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn signed(&mut self, roster: &Roster, me: &str, req: &Req, key: &str, t: i64, sig: &str, now_ms: i64) -> Result<String> {
-        let node = roster
-            .keys
-            .get(key)
-            .filter(|k| k.use_ == "hub" && roster.live_now(&k.node, "hub").contains(&key))
-            .map(|k| k.node.clone())
-            .ok_or_else(|| anyhow!("signed by a key that isn't a live hub key in this fleet"))?;
-        ensure!(node != me, "signed by this hub's own key: a request comes from a peer");
-        let raw = B64.decode(sig).map_err(|_| anyhow!("x-wh-sig isn't base64"))?;
-        let msg = message(&roster.id, me, req.method, req.path, t, req.body);
-        ensure!(keys::verify_by(key, &msg, &raw), "the request's signature doesn't match it");
-        // Remembered by what was signed, not by the signature's spelling: a
-        // second signature over the same request is the same request.
-        let what = format!("{key}\n{}", hex::encode(&sha2::Sha256::digest(&msg)));
-        self.seen.retain(|_, at| now_ms - *at <= 2 * WINDOW_MS);
+    /// Remember a request that checked; a second time, it's refused.
+    pub fn remember(&mut self, what: &str, now_ms: i64) -> Result<()> {
+        if now_ms - self.pruned_at > WINDOW_MS || self.seen.len() >= 100_000 {
+            self.seen.retain(|_, at| now_ms - *at <= 2 * WINDOW_MS);
+            self.pruned_at = now_ms;
+        }
         ensure!(self.seen.len() < 100_000, "too many requests");
-        ensure!(self.seen.insert(what, now_ms).is_none(), "a request sent twice");
-        Ok(node)
+        ensure!(self.seen.insert(what.to_string(), now_ms).is_none(), "a request sent twice");
+        Ok(())
     }
+}
+
+/// Check a request to `me` against `roster` at `now_ms`, without
+/// remembering it: its signature, its time, its key. Needs no lock.
+pub fn verify(roster: &Roster, me: &str, req: &Req, now_ms: i64) -> std::result::Result<Checked, Refusal> {
+    let (key, time, sig) = match (req.key, req.time, req.sig) {
+        (Some(k), Some(t), Some(s)) if k.len() <= 80 && t.len() <= 20 && s.len() <= 128 => (k, t, s),
+        (Some(_), Some(_), Some(_)) => return Err(anyhow!("its signing headers are too long").into()),
+        _ => return Err(anyhow!("an unsigned request").into()),
+    };
+    let t: i64 = time.parse().map_err(|_| anyhow!("x-wh-time isn't a number"))?;
+    if (t - now_ms).abs() > WINDOW_MS {
+        return Err(Refusal::Skew(t - now_ms));
+    }
+    Ok(signed(roster, me, req, key, t, sig)?)
+}
+
+fn signed(roster: &Roster, me: &str, req: &Req, key: &str, t: i64, sig: &str) -> Result<Checked> {
+    let node = roster
+        .keys
+        .get(key)
+        .filter(|k| k.use_ == "hub" && roster.live_now(&k.node, "hub").contains(&key))
+        .map(|k| k.node.clone())
+        .ok_or_else(|| anyhow!("signed by a key that isn't a live hub key in this fleet"))?;
+    ensure!(node != me, "signed by this hub's own key: a request comes from a peer");
+    let raw = B64.decode(sig).map_err(|_| anyhow!("x-wh-sig isn't base64"))?;
+    let msg = message(&roster.id, me, req.method, req.path, t, req.body);
+    ensure!(keys::verify_by(key, &msg, &raw), "the request's signature doesn't match it");
+    // Remembered by what was signed, not by the signature's spelling: a
+    // second signature over the same request is the same request.
+    let what = format!("{key}\n{}", hex::encode(&sha2::Sha256::digest(&msg)));
+    Ok(Checked { node, what })
 }
 
 #[cfg(test)]

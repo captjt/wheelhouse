@@ -16,9 +16,11 @@ use axum::routing::{get, post};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use rusqlite::OptionalExtension;
+
 use super::link;
 use super::store as fs;
-use super::wire::{Refusal, Req};
+use super::wire::{self, Refusal, Req};
 use crate::hub::{Shared, Who};
 
 pub fn routes() -> Router<Shared> {
@@ -66,19 +68,33 @@ fn ok(v: Value) -> Answer {
 
 /// The peer a signed request is from, or the answer that refuses it.
 fn signed(shared: &Shared, method: &Method, uri: &Uri, h: &HeaderMap, body: &[u8]) -> std::result::Result<String, Bad> {
-    let mut core = shared.lock();
-    let core = &mut *core;
-    let Some(r) = core.link.roster.as_ref() else { return Err(fail(StatusCode::NOT_FOUND, "this hub isn't in a fleet")) };
-    let me = core.fleet.node().unwrap_or_default();
+    let (r, me) = {
+        let core = shared.lock();
+        let Some(r) = core.link.roster.clone() else { return Err(fail(StatusCode::NOT_FOUND, "this hub isn't in a fleet")) };
+        (r, core.fleet.node().unwrap_or_default().to_string())
+    };
     let header = |k: &str| h.get(k).and_then(|v| v.to_str().ok());
     let path = uri.path_and_query().map(|p| p.as_str()).unwrap_or(uri.path());
     let req = Req { method: method.as_str(), path, body, key: header("x-wh-key"), time: header("x-wh-time"), sig: header("x-wh-sig") };
-    match core.link.seen.check(r, me, &req, link::now_ms()) {
-        Ok(node) => Ok(node),
+    // The signature checked off the hub's lock.
+    let now = link::now_ms();
+    let c = match wire::verify(&r, &me, &req, now) {
+        Ok(c) => c,
         // How far the caller's clock is from this one's, for it to show.
-        Err(Refusal::Skew(ms)) => Err(Bad(StatusCode::UNAUTHORIZED, Refusal::Skew(ms).to_string(), Some(ms))),
-        Err(e) => Err(fail(StatusCode::UNAUTHORIZED, e)),
+        Err(Refusal::Skew(ms)) => return Err(Bad(StatusCode::UNAUTHORIZED, Refusal::Skew(ms).to_string(), Some(ms))),
+        Err(e) => return Err(fail(StatusCode::UNAUTHORIZED, e)),
+    };
+    let mut core = shared.lock();
+    core.link.seen.remember(&c.what, now).map_err(|e| fail(StatusCode::UNAUTHORIZED, e))?;
+    // A request that writes is remembered in the store too, so a hub that
+    // started again doesn't take it a second time within its window.
+    if method != Method::GET && method != Method::HEAD {
+        let fresh = fs::seen_put(core.store.conn(), &c.what, now, 2 * wire::WINDOW_MS).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+        if !fresh {
+            return Err(fail(StatusCode::UNAUTHORIZED, "a request sent twice"));
+        }
     }
+    Ok(c.node)
 }
 
 async fn hello(State(shared): State<Shared>, method: Method, uri: Uri, h: HeaderMap) -> Answer {
@@ -191,7 +207,8 @@ async fn blob(State(shared): State<Shared>, method: Method, uri: Uri, h: HeaderM
     if !dockets.iter().any(|d| served.has(d)) {
         return Err(fail(StatusCode::NOT_FOUND, "no served entry names that file"));
     }
-    let bytes = shared.lock().store.blob(&hex).map_err(err)?;
+    // Read off the hub's lock: a file can be 25 MB.
+    let bytes = read(&shared, |c| Ok(c.query_row("SELECT bytes FROM blobs WHERE digest = ?1", [&hex], |r| r.get::<_, Vec<u8>>(0)).optional()?)).map_err(err)?;
     match bytes {
         Some(b) => Ok(([(header::CONTENT_TYPE, "application/octet-stream")], b).into_response()),
         None => Err(fail(StatusCode::NOT_FOUND, "this hub doesn't have that file")),
@@ -214,8 +231,9 @@ async fn message(State(shared): State<Shared>, method: Method, uri: Uri, h: Head
             if !core.fleet.owns(docket) {
                 return Err(fail(StatusCode::NOT_FOUND, format!("{docket} isn't one of this hub's dockets")));
             }
-            if core.store.state(docket).ok().flatten().is_none() {
-                return Err(fail(StatusCode::NOT_FOUND, format!("no docket {docket}")));
+            // Only what the peer can see: a docket this hub serves it.
+            if core.store.state(docket).ok().flatten().is_none() || !link::served(&core).is_ok_and(|s| s.has(docket)) {
+                return Err(fail(StatusCode::NOT_FOUND, format!("no docket {docket} served here")));
             }
             let s = core.append(docket, "note", &Who::Owner, Some(text.to_string()), json!({ "via": from })).map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
             ok(json!({ "docket": docket, "seq": s.seq, "id": s.id }))
@@ -224,6 +242,15 @@ async fn message(State(shared): State<Shared>, method: Method, uri: Uri, h: Head
             let to = req["to"].as_str().unwrap_or_default();
             if to.is_empty() || to.len() > 200 {
                 return Err(fail(StatusCode::BAD_REQUEST, "a message names who it's to"));
+            }
+            // A pane of this Mac's by name, or the agents on one of its
+            // dockets (`@S-3`): never you (`me`), nor another Mac's address.
+            let to_ok = match to.strip_prefix('@') {
+                Some(d) => core.fleet.owns(d),
+                None => to != "me" && !to.contains(['/', ':', '@']) && !to.chars().any(char::is_control),
+            };
+            if !to_ok {
+                return Err(fail(StatusCode::FORBIDDEN, format!("a peer's message goes to a pane or a docket of this Mac's, not {to:?}")));
             }
             let me = crate::messages::caller(&core, None);
             let subject = req["subject"].as_str().filter(|s| s.len() <= 200).map(|s| s.to_string());

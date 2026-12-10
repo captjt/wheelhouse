@@ -337,6 +337,14 @@ impl Core {
     }
 
     /// `append`, superseding an earlier entry (its id): a memory's new version.
+    /// Whether this hub may write `docket`: not another Mac's, of which it
+    /// holds a read-only copy (fleet phase 3). What looks for a docket to
+    /// write to (a PR's review, a Linear issue's, a call's proposals) looks
+    /// only at these.
+    pub fn writable(&self, docket: &str) -> bool {
+        self.link.peer_home(&self.fleet, docket).is_none()
+    }
+
     pub fn append_replacing(&mut self, docket: &str, kind: &str, who: &Who, body: Option<String>, data: Value, replaces: Option<String>) -> Result<Stored> {
         self.append_entry(docket, kind, who, body, data, Vec::new(), replaces)
     }
@@ -374,12 +382,15 @@ impl Core {
             let (key, new) = self.keys.get_or_create(&key_name)?;
             (Envelope::sign(&e.to_bytes(), key).to_string_compact(), key.keyid(), new)
         };
+        // What a peer, or a workspace, takes: a long text goes as a file.
+        let max = crate::team::roster::MAX_ENVELOPE;
+        anyhow::ensure!(envelope.len() <= max, "an entry of {} KB: at most {} KB. Attach a long text as a file", envelope.len() / 1024, max / 1024);
         if new_key {
             self.store.put_key(&keyid, &key_name, &at)?;
         }
         // On the fleet log before anything it signs goes out, on the Mac
-        // that holds the root; on another, its peers hold what it signs
-        // until the root names it (wh fleet add, again).
+        // that holds the root. On another, its peers stop at what it signs
+        // until the root names it (wh fleet add, again), then follow on.
         if let Err(err) = crate::fleet::link::new_key(self, &key_name) {
             say!("fleet: the new key {key_name} isn't on the fleet log: {err:#}");
         }
@@ -688,6 +699,41 @@ mod fleet_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         TestDir(dir)
+    }
+
+    /// A strand stopped for a key the fleet log didn't name follows again
+    /// once it does; one stopped for a fork stays stopped.
+    #[test]
+    fn a_strand_waiting_for_its_key_follows_on_once_the_log_names_it() {
+        use crate::fleet::roster::tests::{Log, key_data};
+        use crate::fleet::store::{Halt, halt, halted};
+        use crate::record::Key;
+        let d = scratch();
+        let mut core = hub(&d, Some("mbp"), Some("D")).unwrap();
+        let (owner, hubk) = (Key::generate("owner"), Key::generate("hub"));
+        let (mut log, _) = Log::fleet(&[("mbp", "owner", &owner), ("mbp", "hub", &hubk)]);
+        log.push("node", serde_json::json!({ "node": "studio", "prefix": "S", "added_by": "root" })).unwrap();
+        core.link.roster = Some(log.roster.clone());
+        // What looks for a docket to write to skips the studio's.
+        assert!(core.writable("D-1") && !core.writable("S-1") && core.writable("ACME-1"));
+        let agent = Key::generate("agent");
+        let waits = format!("#4: signed by {}, {}", crate::team::roster::short(&agent.keyid()), crate::fleet::roster::NOT_ON_LOG);
+        let at = crate::time::now_ms();
+        let h =
+            |docket: &str, why: &str| Halt { docket: docket.into(), node: "studio".into(), seq: 4, ours: String::new(), theirs: String::new(), why: why.into(), at: at.clone() };
+        halt(core.store.conn(), &h("S-1", &waits), None).unwrap();
+        halt(core.store.conn(), &h("S-2", "forked: another entry where this Mac holds one"), None).unwrap();
+        // Another key named: S-1 still waits.
+        crate::fleet::link::resume_waiting(&mut core);
+        assert_eq!(halted(core.store.conn()).unwrap().len(), 2);
+        let fid = log.roster.id.clone();
+        log.push("key", key_data(&fid, "studio", "agent", &agent)).unwrap();
+        core.link.roster = Some(log.roster.clone());
+        let epoch = core.link.epoch;
+        crate::fleet::link::resume_waiting(&mut core);
+        let left: Vec<String> = halted(core.store.conn()).unwrap().into_iter().map(|h| h.docket).collect();
+        assert_eq!(left, ["S-2"], "the fork stays stopped");
+        assert!(core.link.repair.contains("studio") && core.link.epoch > epoch, "not followed again from what's held");
     }
 
     /// A hub on files in `dir`, as `wh serve` opens one: the identity

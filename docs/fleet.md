@@ -257,7 +257,7 @@ copy. Empty (the default), only `F-0` goes.
 
 | Pattern | Serves |
 | --- | --- |
-| `*` | Every docket this Mac numbers |
+| `*` | Every docket this Mac numbers (its prefix's: never a Teams workspace's it keeps a copy of) |
 | `memory:*` | Every repo's memory docket |
 | `memory:owner/name` | One repo's memory docket |
 | `owner/name`, `owner/*` | That repo's memory docket and its review dockets |
@@ -306,6 +306,9 @@ What goes wrong, and what the hub does:
 | A fork: another entry where one is held | That strand stops, shown in Attention (`fleet_halted`); the rest is followed. `wh fleet follow DOCKET NODE` follows it again, from what it holds |
 | A lost cursor: past the peer's head, or a new journal (its store made again) | Repaired from the peer's inventory: each strand from its head here |
 | A store with nothing of the peer's | A cold seed, page by page through `changes` |
+| An entry out of shape: over 256 KB, on no docket of the peer's, a chain that isn't hex | That strand stops, said in Attention; the rest of the page goes in |
+| Signed by a key `F-0` doesn't name yet (a new app's agent key on a Mac that doesn't hold the root) | That strand waits, said in Attention. Once `wh fleet add` again on the root's Mac names the key, it's followed on from what's held, by itself |
+| Signed by a key, or a node, `F-0` has revoked | Nothing more of it is taken in, whatever time the entry says (it's the signer's word). What was taken in before stands, and verifies |
 
 The cursor is disposable: `fleet_peers` can be emptied and the next pass
 repairs from the inventory. `wh fleet` shows each peer: whether it's
@@ -323,11 +326,22 @@ is 3 minutes.
 A hub never writes to a docket another Mac numbers. Every way in that
 would (a set, a status, a claim, a check) is refused with the docket's
 Mac named, and counted (`fleet_writes`): the count phase 6 is decided on.
+What looks for a docket to write to (a PR's review, a Linear issue's, a
+call's proposals) looks only at this Mac's own. Nor does a hub write an
+entry over 256 KB anywhere, as its peer wouldn't take it: a long text goes
+as an attached file.
+
 Two things reach the other Mac instead, live:
 
 - **A note** on a peer's docket goes to that Mac's hub, which writes it.
 - **A message** to a pane on the other Mac (`studio/<pane>`) or to a
   docket's agents there (`@S-3`) goes to that hub to deliver.
+
+A peer may write only those two: a note on a docket this Mac serves it,
+and a message to one of this Mac's panes by name or to the agents on one
+of its dockets, never to you (`me`) or further. Each such request is
+remembered in the store for its window (`fleet_seen`), so a replay is
+refused even after a restart.
 
 When that Mac's hub isn't reached, you're told it's asleep and nothing is
 written; that's counted too. `wh verify` on each Mac checks the other's
@@ -434,6 +448,7 @@ moving work, "Working state off the record"):
 | `fleet_halted` | Node-local | A peer's strand this hub stopped following (a fork), and why |
 | `fleet_writes` | Node-local | Each time this hub would have written to a peer's docket: the count phase 6 is decided on |
 | `fleet_servers` | Node-local | Runtime servers and the node each belongs to: a hub touches only its own |
+| `fleet_seen` | Node-local | Peers' requests that wrote here lately: none is taken twice, even across a restart |
 
 The code holds the same list (`src/fleet/tables.rs`): a test fails on a
 table nobody classed, or one this page classes otherwise, and a hub logs

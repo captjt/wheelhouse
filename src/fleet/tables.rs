@@ -41,6 +41,7 @@ pub const TABLES: &[(&str, Class, &str)] = &[
     ("fleet_halted", Class::Local, "A peer's strand this hub stopped following (a fork), and why"),
     ("fleet_writes", Class::Local, "Each time this hub would have written to a peer's docket: the count phase 6 is decided on"),
     ("fleet_servers", Class::Local, "Runtime servers and the node each belongs to: this hub touches only its own"),
+    ("fleet_seen", Class::Local, "Peers' requests that wrote here lately: none is taken twice, even across a restart"),
 ];
 
 /// A table's class, if it's classed.

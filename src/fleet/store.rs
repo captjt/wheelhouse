@@ -49,12 +49,16 @@ CREATE TABLE IF NOT EXISTS fleet_writes (  -- each time this hub would have writ
 );
 CREATE INDEX IF NOT EXISTS fleet_writes_docket ON fleet_writes(docket);
 CREATE TABLE IF NOT EXISTS fleet_servers (  -- runtime servers and the node each belongs to: a hub touches only its own
-  runtime TEXT NOT NULL,     -- rex, herdr
+  runtime TEXT NOT NULL,     -- rex (its host names), mac (this Mac's names), herdr (machine names)
   server TEXT NOT NULL,      -- the server's own id
   node TEXT NOT NULL,        -- whose it is
   label TEXT,
   seen_at TEXT NOT NULL,
   PRIMARY KEY (runtime, server)
+);
+CREATE TABLE IF NOT EXISTS fleet_seen (  -- peers' requests that wrote here lately, so none is taken twice, even across a restart
+  what TEXT PRIMARY KEY,     -- the key and the hash of what it signed
+  at INTEGER NOT NULL        -- when it came, ms: forgotten after twice the window
 );
 ";
 
@@ -155,7 +159,17 @@ pub fn strand_after(c: &Connection, docket: &str, node: &str, after: i64, limit:
     let rows = st.query_map(params![docket, node, after, limit as i64], |r| {
         Ok((r.get::<_, i64>(0)?, Stored { docket: r.get(1)?, node: r.get(2)?, seq: r.get(3)?, id: r.get(4)?, chain: r.get(5)?, envelope: r.get(6)? }))
     })?;
-    Ok(rows.map(|r| r.map(|(j, s)| Wire::of(j, s))).collect::<rusqlite::Result<_>>()?)
+    // As many as fit a page: always one, so a strand always moves.
+    let (mut out, mut bytes) = (Vec::new(), 0usize);
+    for r in rows {
+        let (j, s) = r?;
+        bytes += s.envelope.len();
+        if !out.is_empty() && bytes > PAGE_BYTES {
+            break;
+        }
+        out.push(Wire::of(j, s));
+    }
+    Ok(out)
 }
 
 /// The dockets whose entries on `node`'s strand name the file `digest`:
@@ -166,6 +180,13 @@ pub fn blob_dockets(c: &Connection, node: &str, digest: &str) -> Result<Vec<Stri
     let mut st = c.prepare_cached("SELECT DISTINCT docket FROM entries WHERE node = ?1 AND envelope LIKE ?2")?;
     let rows = st.query_map(params![node, needle], |r| r.get(0))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Keep a peer's request that writes, as `what` it signed: false when it's
+/// kept already (a replay). Older ones than `keep_ms` are forgotten.
+pub fn seen_put(c: &Connection, what: &str, now_ms: i64, keep_ms: i64) -> Result<bool> {
+    c.execute("DELETE FROM fleet_seen WHERE at < ?1", params![now_ms - keep_ms])?;
+    Ok(c.execute("INSERT OR IGNORE INTO fleet_seen (what, at) VALUES (?1, ?2)", params![what, now_ms])? == 1)
 }
 
 // ---- peers ----
@@ -345,6 +366,18 @@ mod tests {
 
     fn srv(runtime: &str, server: &str, node: &str) -> Server {
         Server { runtime: runtime.into(), server: server.into(), node: node.into(), label: None }
+    }
+
+    #[test]
+    fn a_request_that_wrote_is_taken_once_until_its_window_has_passed() {
+        let c = db();
+        assert!(seen_put(&c, "k\nabc", 1_000, 600_000).unwrap());
+        assert!(!seen_put(&c, "k\nabc", 2_000, 600_000).unwrap(), "a replay taken");
+        assert!(seen_put(&c, "k\ndef", 2_000, 600_000).unwrap());
+        // Long after, forgotten: its time is out of the window by then anyway.
+        assert!(seen_put(&c, "k\nabc", 700_000, 600_000).unwrap());
+        let n: i64 = c.query_row("SELECT COUNT(*) FROM fleet_seen", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1, "old ones kept");
     }
 
     #[test]

@@ -100,6 +100,11 @@ api -X POST "$(base studio)/api/dockets/$SN/note" -d '{"body": "while unserved"}
 as studio env REX_BLOCK=block:agent-1 "$wh" remember --repo o/api "Served while $SN isn't." >/dev/null || fail "a memory on the studio"
 until_ "mbp didn't get the studio's memory: $(diff <(heads mbp) <(heads studio | grep -v "^$SN ") | head -3)" sh -c "[ \"\$(sqlite3 $t/mbp/state/wheelhouse.db \"SELECT docket || ' ' || node || ' ' || MAX(seq) || ' ' || chain FROM entries GROUP BY docket, node ORDER BY docket, node\")\" = \"\$(sqlite3 $t/studio/state/wheelhouse.db \"SELECT docket || ' ' || node || ' ' || MAX(seq) || ' ' || chain FROM entries WHERE docket <> '$SN' GROUP BY docket, node ORDER BY docket, node\")\" ]"
 heads mbp | grep -q "^$SN " && fail "mbp got $SN while it wasn't served"
+had=$(db studio "SELECT COUNT(*) FROM entries WHERE docket = '$SN'")
+code=$(try -X POST "$(base mbp)/api/dockets/$SN/note" -d '{"body": "to a docket not served"}')
+[ "$code" -ge 400 ] && [ "$(db studio "SELECT COUNT(*) FROM entries WHERE docket = '$SN'")" = "$had" ] || fail "a note on $SN, not served, went in: $code $(cat "$t/body")"
+code=$(try -X POST "$(base mbp)/api/messages" -d '{"to": "studio/me", "body": "to you, through a peer"}')
+[ "$code" -ge 400 ] && jq -r .error "$t/body" | grep -q 'not "me"' || fail "a peer's message to me went in: $code $(cat "$t/body")"
 api -X POST "$(base studio)/api/settings" -d '{"fleet": {"serve": ["*"]}}' >/dev/null || fail "fleet.serve widened on the studio"
 until_ "mbp didn't get $SN once it was served: $(diff <(heads mbp) <(heads studio) | head -3)" same_heads
 grep -q "fleet: studio serves other dockets now" "$t/mbp/hub.log" || fail "mbp didn't say why it compared"
@@ -167,6 +172,26 @@ db studio "UPDATE entries SET id = '$real' WHERE docket = 'D-2' AND node = 'mbp'
 as studio "$wh" fleet follow D-2 mbp >/dev/null || fail "wh fleet follow"
 until_ "D-2 after following again" same_heads
 ok "frozen at #$last, shown in Attention, the rest followed; repaired and followed again"
+
+step "an entry too big stops its own strand, not the rest"
+stop studio
+next=$(( $(db studio "SELECT MAX(seq) FROM entries WHERE docket = 'S-1' AND node = 'studio'") + 1 ))
+hex64=$(printf 'a%.0s' $(seq 64))
+db studio "UPDATE entries_journal SET n = n + 1; INSERT INTO entries (docket, node, seq, id, chain, kind, at, keyid, envelope, journal) VALUES ('S-1', 'studio', $next, 'sha256:$hex64', '$hex64', 'note', '2026-12-10T00:00:00Z', 'k', printf('%.300000c', 'x'), (SELECT n FROM entries_journal))"
+start studio || fail "the studio didn't start (a big entry)"
+until_ "mbp didn't stop S-1 at the big entry" sh -c "curl -fsS $(base mbp)/api/fleet | jq -e '.fleet.halted | any(.docket == \"S-1\")'"
+api "$(base mbp)/api/state" | jq -e --arg w "studio's strand of S-1 stopped at #$next" '.attention | any(.kind == "fleet-halted" and (.text | startswith($w)) and (.text | test("300000 bytes")))' >/dev/null ||
+  fail "Attention: $(api "$(base mbp)/api/state" | jq -c .attention)"
+api -X POST "$(base studio)/api/dockets/S-2/note" -d '{"body": "beside the big entry"}' >/dev/null || fail "a note on S-2"
+until_ "S-2 isn't followed beside the big entry" sh -c "[ \"\$(sqlite3 $t/mbp/state/wheelhouse.db \"SELECT MAX(seq) FROM entries WHERE docket = 'S-2'\")\" = \"\$(sqlite3 $t/studio/state/wheelhouse.db \"SELECT MAX(seq) FROM entries WHERE docket = 'S-2'\")\" ]"
+code=$(try -X POST "$(base studio)/api/dockets/S-2/note" -d "{\"body\": \"$(printf 'y%.0s' $(seq 270000))\"}")
+[ "$code" -ge 400 ] && jq -e '.error | test("at most 256 KB")' "$t/body" >/dev/null || fail "a 270 KB note was written: $code $(head -c 200 "$t/body")"
+stop studio
+db studio "DELETE FROM entries WHERE docket = 'S-1' AND node = 'studio' AND seq = $next"
+start studio || fail "the studio didn't start again"
+as mbp "$wh" fleet follow S-1 studio >/dev/null || fail "wh fleet follow S-1"
+until_ "S-1 after following again" same_heads
+ok "S-1 stopped at #$next, said why; S-2 followed; a note that big refused where it's written"
 
 step "a clock 7 minutes off: requests refused, said in Attention, nothing lost"
 stop studio

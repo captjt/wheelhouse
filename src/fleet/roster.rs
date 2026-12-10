@@ -20,6 +20,10 @@ use crate::record::{Entry, Stored, chain, hex, keys};
 use crate::team::roster::{keyid_ok, open_envelope, short};
 
 /// The fleet log's docket id.
+/// Why a strand waits for its signer's key to be named on the fleet log
+/// (`wh fleet add` again, on the root's Mac): it follows on once it is.
+pub const NOT_ON_LOG: &str = "which isn't on the fleet log yet";
+
 pub const LOG: &str = "F-0";
 
 /// A key's role on the roster: what it may sign (decision 3).
@@ -306,11 +310,7 @@ impl Roster {
         let home = self.home_of(docket).ok_or_else(|| anyhow!("{docket} is no node's: its prefix isn't on the fleet log"))?;
         ensure!(home.node == strand, "{docket} is {}'s, not {strand}'s: until two Macs write one docket, only its home node does", home.node);
         let (node, key) = self.live_key(keyid, &e.at).ok_or_else(|| {
-            if self.keys.contains_key(keyid) {
-                anyhow!("signed by {}, revoked before {}", short(keyid), e.at)
-            } else {
-                anyhow!("signed by {}, which isn't on the fleet log", short(keyid))
-            }
+            if self.keys.contains_key(keyid) { anyhow!("signed by {}, revoked before {}", short(keyid), e.at) } else { anyhow!("signed by {}, {NOT_ON_LOG}", short(keyid)) }
         })?;
         ensure!(node.node == strand, "signed by {}'s key, on {strand}'s strand", node.node);
         let want = match e.actor.typ.as_str() {
@@ -325,6 +325,19 @@ impl Roster {
             let (_, suffix) = e.actor.id.rsplit_once('@').ok_or_else(|| anyhow!("the actor {} names no node", e.actor.id))?;
             ensure!(self.suffix_is(suffix, strand), "the actor {} isn't {strand}'s", e.actor.id);
         }
+        Ok(())
+    }
+
+    /// An entry this hub doesn't hold yet, from a peer: as `admits`, and its
+    /// key and node not revoked at all. An entry's time is its signer's word,
+    /// so once a key is revoked, nothing more of it is taken in, whatever
+    /// time it says; what was taken in before stands (`wh verify`).
+    pub fn admits_new(&self, docket: &str, strand: &str, e: &Entry, keyid: &str) -> Result<()> {
+        self.admits(docket, strand, e, keyid)?;
+        let k = self.keys.get(keyid).ok_or_else(|| anyhow!("signed by {}, {NOT_ON_LOG}", short(keyid)))?;
+        ensure!(k.revoked_at.is_none(), "signed by {}, revoked at {}: nothing more of it is taken in", short(keyid), k.revoked_at.as_deref().unwrap_or("?"));
+        let n = self.nodes.get(&k.node).ok_or_else(|| anyhow!("signed by a key of no node"))?;
+        ensure!(n.revoked_at.is_none(), "{} was revoked at {}: nothing more of it is taken in", n.node, n.revoked_at.as_deref().unwrap_or("?"));
         Ok(())
     }
 }
@@ -379,7 +392,7 @@ pub mod tests {
         pub fn fleet(keys: &[(&str, &str, &Key)]) -> (Log, Key) {
             let mut log = Log { entries: Vec::new(), roster: Roster::default(), seed: keys::random32() };
             let root = log.root();
-            log.push("fleet", json!({ "id": "0123456789abcdef0123456789abcdef", "name": "Jordan's Macs", "root": root.keyid(), "local_is": "mbp" })).unwrap();
+            log.push("fleet", json!({ "id": "0123456789abcdef0123456789abcdef", "name": "My Macs", "root": root.keyid(), "local_is": "mbp" })).unwrap();
             log.push("node", json!({ "node": "mbp", "prefix": "D", "added_by": "root" })).unwrap();
             for (node, use_, k) in keys {
                 let d = key_data(&log.roster.id, node, use_, k);
@@ -403,7 +416,7 @@ pub mod tests {
         let (mut log, root) = Log::fleet(&[("mbp", "owner", &owner), ("mbp", "hub", &hub), ("mbp", "agent", &agent)]);
         assert_eq!((log.roster.orderer.as_str(), log.roster.local_is.as_str(), log.roster.root.clone()), ("mbp", "mbp", root.keyid()));
         let s_hub = Key::generate("hub");
-        log.push_as("node", json!({ "node": "studio", "prefix": "S", "login": "you@example.com", "added_by": "jordan" }), &root).unwrap();
+        log.push_as("node", json!({ "node": "studio", "prefix": "S", "login": "you@example.com", "added_by": "you" }), &root).unwrap();
         log.push_as("key", key_data(&log.roster.id, "studio", "hub", &s_hub), &root).unwrap();
         let again = Roster::fold(&log.entries).unwrap();
         assert_eq!(again, log.roster);
@@ -454,7 +467,7 @@ pub mod tests {
             assert!(e.contains(why), "{kind} {data}: {e}");
         }
         // A person writing as someone other than root; an entry with a body.
-        let mut e = Entry { data: key_data(&fid, "mbp", "hub", &k), ..Entry::new(LOG, "key", "2026-12-10T10:00:00.000Z", Actor::new("person", "jordan")) };
+        let mut e = Entry { data: key_data(&fid, "mbp", "hub", &k), ..Entry::new(LOG, "key", "2026-12-10T10:00:00.000Z", Actor::new("person", "you")) };
         assert!(log.roster.check(&e, &root.keyid(), "").unwrap_err().to_string().contains("the root's"));
         e.actor = Actor::new("person", "root");
         e.body = Some("hi".into());
@@ -491,7 +504,7 @@ pub mod tests {
         log.push("key", key_data(&fid, "studio", "hub", &s_hub)).unwrap();
         let r = &log.roster;
         // The live record's shapes: person/owner, hub/hub (@local too), agent/agent.
-        assert!(r.admits("D-12", "mbp", &entry("D-12", "note", "person", "jordan"), &owner.keyid()).is_ok());
+        assert!(r.admits("D-12", "mbp", &entry("D-12", "note", "person", "you"), &owner.keyid()).is_ok());
         assert!(r.admits("D-12", "mbp", &entry("D-12", "turn", "hub", "hub@local"), &hub.keyid()).is_ok());
         assert!(r.admits("D-12", "mbp", &entry("D-12", "claim", "hub", "hub@mbp"), &hub.keyid()).is_ok());
         assert!(r.admits("D-12", "mbp", &entry("D-12", "memory", "agent", "codex@local"), &agent.keyid()).is_ok());
@@ -504,18 +517,18 @@ pub mod tests {
             // `@local` is mbp's only.
             ("S-3", "studio", entry("S-3", "note", "hub", "hub@local"), s_hub.keyid(), "isn't studio's"),
             // Roles.
-            ("D-12", "mbp", entry("D-12", "note", "person", "jordan"), hub.keyid(), "signed by the owner key"),
+            ("D-12", "mbp", entry("D-12", "note", "person", "you"), hub.keyid(), "signed by the owner key"),
             ("D-12", "mbp", entry("D-12", "note", "hub", "hub@mbp"), owner.keyid(), "signed by the hub key"),
             ("D-12", "mbp", entry("D-12", "note", "agent", "codex@mbp"), owner.keyid(), "signed by the agent key"),
             ("D-12", "mbp", entry("D-12", "turn", "agent", "codex@mbp"), agent.keyid(), "witnessed by a hub"),
-            ("D-12", "mbp", entry("D-12", "claim", "person", "jordan"), owner.keyid(), "witnessed by a hub"),
+            ("D-12", "mbp", entry("D-12", "claim", "person", "you"), owner.keyid(), "witnessed by a hub"),
             ("D-12", "mbp", entry("D-12", "note", "robot", "x"), owner.keyid(), "an actor of type"),
             ("D-12", "mbp", entry("D-12", "note", "hub", "hub"), hub.keyid(), "names no node"),
             // Not on the roster; not a fleet docket; the root.
-            ("D-12", "mbp", entry("D-12", "note", "person", "jordan"), Key::generate("x").keyid(), "isn't on the fleet log"),
-            ("T-1", "mbp", entry("T-1", "note", "person", "jordan"), owner.keyid(), "is no node's"),
-            ("ACME-1", "mbp", entry("ACME-1", "note", "person", "jordan"), owner.keyid(), "is no node's"),
-            ("D-12", "mbp", entry("D-13", "note", "person", "jordan"), owner.keyid(), "an entry for D-13"),
+            ("D-12", "mbp", entry("D-12", "note", "person", "you"), Key::generate("x").keyid(), "isn't on the fleet log"),
+            ("T-1", "mbp", entry("T-1", "note", "person", "you"), owner.keyid(), "is no node's"),
+            ("ACME-1", "mbp", entry("ACME-1", "note", "person", "you"), owner.keyid(), "is no node's"),
+            ("D-12", "mbp", entry("D-13", "note", "person", "you"), owner.keyid(), "an entry for D-13"),
             (LOG, "mbp", entry(LOG, "node", "person", "root"), log.roster.root.clone(), "on its own"),
         ];
         for (d, strand, e, k, why) in refused {
@@ -535,6 +548,9 @@ pub mod tests {
         log.push("revoke", json!({ "node": "studio", "reason": "stolen" })).unwrap();
         let at = |t: &str| Entry::new("S-3", "note", t, Actor::new("hub", "hub@studio"));
         assert!(log.roster.admits("S-3", "studio", &at("2026-12-10T09:59:59.999Z"), &s_hub.keyid()).is_ok());
+        // Held from before stands; nothing new comes, whatever time it says.
+        let err = log.roster.admits_new("S-3", "studio", &at("2026-12-10T09:59:59.999Z"), &s_hub.keyid()).unwrap_err().to_string();
+        assert!(err.contains("nothing more of it is taken in"), "{err}");
         for t in ["2026-12-10T10:00:00.000Z", "2026-12-11T00:00:00.000Z", "not a time"] {
             assert!(log.roster.admits("S-3", "studio", &at(t), &s_hub.keyid()).is_err(), "{t}");
         }
@@ -546,6 +562,10 @@ pub mod tests {
         let hub2 = Key::generate("hub");
         log.push("key", key_data(&log.roster.id.clone(), "mbp", "hub", &hub2)).unwrap();
         assert_eq!(log.roster.live_now("mbp", "hub"), [hub2.keyid().as_str()]);
-        assert!(log.roster.admits("D-1", "mbp", &Entry::new("D-1", "note", "2026-12-12T00:00:00Z", Actor::new("person", "jordan")), &owner.keyid()).is_ok());
+        assert!(log.roster.admits("D-1", "mbp", &Entry::new("D-1", "note", "2026-12-12T00:00:00Z", Actor::new("person", "you")), &owner.keyid()).is_ok());
+        let early = Entry::new("D-1", "turn", "2026-12-01T00:00:00Z", Actor::new("hub", "hub@mbp"));
+        assert!(log.roster.admits("D-1", "mbp", &early, &hub.keyid()).is_ok(), "signed before it was revoked");
+        assert!(log.roster.admits_new("D-1", "mbp", &early, &hub.keyid()).is_err(), "a backdated entry under a revoked key");
+        assert!(log.roster.admits_new("D-1", "mbp", &Entry::new("D-1", "turn", "2026-12-12T00:00:00Z", Actor::new("hub", "hub@mbp")), &hub2.keyid()).is_ok());
     }
 }

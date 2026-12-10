@@ -120,6 +120,14 @@ pub fn root_path() -> PathBuf {
 }
 
 /// Where `wh fleet backup-root` notes that it was backed up.
+/// Whether this root key, the one this Mac holds now, was backed up: the
+/// note `backup-root` leaves names it, so a fleet made again with a new
+/// root isn't taken for backed up.
+pub fn root_backed_up(core: &Core) -> bool {
+    let Some(root) = core.link.root.as_ref() else { return false };
+    std::fs::read_to_string(backed_up_path()).is_ok_and(|t| t.lines().next() == Some(root.keyid().as_str()))
+}
+
 pub fn backed_up_path() -> PathBuf {
     crate::paths::state_dir().join("fleet").join("root.backed-up")
 }
@@ -237,8 +245,30 @@ fn log_append(core: &mut Core, kind: &str, data: Value) -> Result<Stored> {
     let s = core.store.append_folded(LOG, &env, kind, &at, &root.keyid(), |_, _| None)?;
     r.apply(s.seq, &s.chain, &s.id, &e, &root.keyid());
     core.link.roster = Some(r);
+    resume_waiting(core);
     let _ = core.events.send(json!({ "type": "fleet" }));
     Ok(s)
+}
+
+/// The fleet log moved on: a strand stopped for a key it didn't name yet
+/// is followed again, from what's held, if it names it now. One stopped
+/// for anything else stays stopped.
+pub fn resume_waiting(core: &mut Core) {
+    let Some(r) = core.link.roster.as_ref() else { return };
+    let waiting: Vec<fs::Halt> = fs::halted(core.store.conn()).unwrap_or_default().into_iter().filter(|h| h.why.contains(roster::NOT_ON_LOG)).collect();
+    let mut again = false;
+    for h in waiting {
+        // The key it waited for: named now? Its short id is in the why.
+        let named = r.keys.keys().any(|k| h.why.contains(&format!("signed by {}", crate::team::roster::short(k))));
+        if named && fs::unhalt(core.store.conn(), &h.docket, &h.node).unwrap_or(false) {
+            say!("fleet: {}'s strand of {} is followed again: the fleet log names its key now", h.node, h.docket);
+            core.link.repair.insert(h.node.clone());
+            again = true;
+        }
+    }
+    if again {
+        core.link.restart();
+    }
 }
 
 /// This hub's keys as `key` entries' data, each with its proof, made if
@@ -304,12 +334,17 @@ pub fn init(core: &mut Core, name: &str) -> Result<Value> {
 pub fn write_secret(path: &std::path::Path, text: &str) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
+    // A folder of this hub's own state is kept to you alone; a folder you
+    // named (a backup's: a USB drive, ~/Desktop) is left as it is.
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d)?;
-        let _ = std::fs::set_permissions(d, std::os::unix::fs::PermissionsExt::from_mode(0o700));
+        if d.starts_with(crate::paths::state_dir()) {
+            let _ = std::fs::set_permissions(d, std::os::unix::fs::PermissionsExt::from_mode(0o700));
+        }
     }
-    let tmp = path.with_extension("partial");
-    let _ = std::fs::remove_file(&tmp);
+    // Written beside it under a name nothing else has, then put in place.
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let tmp = path.with_file_name(format!(".{name}.{}.{}.partial", std::process::id(), hex::encode(&keys::random32()[..6])));
     let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).with_context(|| format!("writing {}", tmp.display()))?;
     f.write_all(text.as_bytes())?;
     f.sync_all()?;
@@ -494,7 +529,7 @@ pub async fn add_fetch(shared: &crate::hub::Shared, node: &str, prefix: &str, co
         } else if let Some(o) = r.node_by_prefix(prefix) {
             bail!("{prefix}- is {}'s already", o.node);
         }
-        ensure!(backed_up_path().exists(), "back the root key up first: wh fleet backup-root (and restore it once on another Mac as a drill)");
+        ensure!(root_backed_up(&core), "back the root key up first: wh fleet backup-root (and restore it once on another Mac as a drill)");
         r.id.clone()
     };
     let (secret, url) = words::parse_code(code)?;
@@ -568,11 +603,14 @@ pub async fn add_commit(shared: &crate::hub::Shared, code: &str, typed: &str, my
 pub struct Served {
     all: bool,
     dockets: HashSet<String>,
+    /// This hub's docket prefix: `*` is every docket it numbers, never a
+    /// workspace's (`ACME-3`) it keeps a copy of on its own strand.
+    prefix: String,
 }
 
 impl Served {
     pub fn has(&self, docket: &str) -> bool {
-        docket == LOG || self.all || self.dockets.contains(docket)
+        docket == LOG || ((self.all || self.dockets.contains(docket)) && crate::fleet::is_fleet(docket) && docket.split_once('-').is_some_and(|(p, _)| p == self.prefix))
     }
 
     /// A short name for what's served, said in `hello` and each page of
@@ -641,7 +679,7 @@ pub fn served(core: &Core) -> Result<Served> {
             }
         }
     }
-    Ok(Served { all, dockets })
+    Ok(Served { all, dockets, prefix: core.fleet.prefix().to_string() })
 }
 
 // ---- what you see ----
@@ -672,7 +710,7 @@ pub fn status(core: &Core) -> Value {
         "prefix": core.fleet.prefix(),
         "root": r.root,
         "holds_root": core.link.holds_root(),
-        "root_backed_up": backed_up_path().exists(),
+        "root_backed_up": root_backed_up(core),
         "orderer": r.orderer,
         "log": r.seq,
         "nodes": nodes,
@@ -805,15 +843,21 @@ mod tests {
 
     #[test]
     fn what_is_served_has_a_mark_that_moves_with_it() {
-        let a = Served { all: false, dockets: ["D-1", "D-2"].map(String::from).into() };
-        let b = Served { all: false, dockets: ["D-2", "D-1"].map(String::from).into() };
-        let c = Served { all: false, dockets: ["D-1", "D-2", "D-3"].map(String::from).into() };
-        let none = Served { all: false, dockets: HashSet::new() };
+        let a = Served { all: false, dockets: ["D-1", "D-2"].map(String::from).into(), prefix: "D".into() };
+        let b = Served { all: false, dockets: ["D-2", "D-1"].map(String::from).into(), prefix: "D".into() };
+        let c = Served { all: false, dockets: ["D-1", "D-2", "D-3"].map(String::from).into(), prefix: "D".into() };
+        let none = Served { all: false, dockets: HashSet::new(), prefix: "D".into() };
         assert_eq!(a.mark(), b.mark());
         assert_ne!(a.mark(), c.mark());
         assert_ne!(none.mark(), a.mark());
-        assert_eq!(Served { all: true, dockets: HashSet::new() }.mark(), "*");
+        assert_eq!(Served { all: true, dockets: HashSet::new(), prefix: "D".into() }.mark(), "*");
         assert!(none.has(LOG) && !none.has("D-1") && a.has("D-2"));
+        // `*` is this hub's own dockets: never a workspace's, nor a peer's.
+        let all = Served { all: true, dockets: HashSet::new(), prefix: "D".into() };
+        assert!(all.has("D-9") && all.has(LOG));
+        for no in ["ACME-3", "ACME-0", "S-1", "DD-1", "D-0", "D-x", "F-1", ""] {
+            assert!(!all.has(no), "{no}");
+        }
     }
 
     #[test]

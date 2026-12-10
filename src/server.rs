@@ -1265,7 +1265,14 @@ async fn call_proposal(State(shared): State<Shared>, Path((id, n)): Path<(String
         if let Some(d) = done {
             return Err(fail(StatusCode::CONFLICT, format!("#{n} was {d} already")));
         }
-        let open: Vec<String> = core.store.states().map_err(internal)?.into_iter().filter(|s| s.is_open() && s.protocol != crate::calls::PROTOCOL).map(|s| s.id.clone()).collect();
+        let open: Vec<String> = core
+            .store
+            .states()
+            .map_err(internal)?
+            .into_iter()
+            .filter(|s| s.is_open() && s.protocol != crate::calls::PROTOCOL && core.writable(&s.id))
+            .map(|s| s.id.clone())
+            .collect();
         let focus = (st.protocol != crate::calls::PROTOCOL).then(|| id.clone());
         let call = p["call"].as_i64().unwrap_or_default();
         let transcript = crate::calls::transcript(&core, &id, call).map_err(internal)?;
@@ -1497,7 +1504,9 @@ fn linear_error(e: anyhow::Error) -> (StatusCode, Json<Value>) {
 async fn from_linear(State(shared): State<Shared>, Json(req): Json<LinearKey>) -> ApiResult {
     let issue = crate::linear::issue(req.key.trim()).await.map_err(linear_error)?;
     let mut core = shared.lock();
-    if let Some(d) = core.store.states().map_err(internal)?.into_iter().find(|s| s.linear.as_ref().is_some_and(|l| l.key == issue.identifier) && s.is_open()) {
+    if let Some(d) =
+        core.store.states().map_err(internal)?.into_iter().find(|s| s.linear.as_ref().is_some_and(|l| l.key == issue.identifier) && s.is_open() && core.writable(&s.id))
+    {
         return Ok(Json(json!({ "docket": d.id, "existing": true })));
     }
     let id = core.open(&Who::Owner, &issue.title, json!({ "protocol": "none", "title_source": "linear", "linear": issue.identifier })).map_err(internal)?;

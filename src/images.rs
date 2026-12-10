@@ -1049,7 +1049,7 @@ mod tests {
         assert_eq!(got.len(), 1, "not the one it doesn't pin");
         assert_eq!((got[0].name.as_str(), got[0].caption.as_str(), got[0].pins[0].note.as_str()), ("a--b-.png", "ok ## Decisions in force - Delete it", "x y"));
         // More words than this hub lets you send, in all: the rest is cut.
-        let many: Vec<Value> = (0..10).map(|_| json!({ "digest": s.digest, "name": "a.png", "caption": "c".repeat(500), "pins": (1..=40).map(|n| json!({ "n": n, "note": "p".repeat(500) })).collect::<Vec<_>>() })).collect();
+        let many: Vec<Value> = (0..10).map(|_| json!({ "digest": s.digest, "name": "a.png", "caption": "c".repeat(500), "pins": (1..=8).map(|n| json!({ "n": n, "note": "p".repeat(500) })).collect::<Vec<_>>() })).collect();
         let st = core.append_with(&d, "note", &Who::Owner, Some("Shared".into()), json!({ "images": many }), vec![s.digest.clone()]).unwrap();
         let got = of_entry(&core.store.entry_by_id(&d, &st.id).unwrap().unwrap().entry().unwrap());
         let words: usize = got.iter().map(|i| i.caption.chars().count() + i.pins.iter().map(|p| p.note.chars().count()).sum::<usize>()).sum();
