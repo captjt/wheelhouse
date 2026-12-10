@@ -2744,6 +2744,12 @@ mod fold {
         bad["also_replaces"] = json!("../etc");
         let b = put(&w, &s, STUDIO_OWNER, "S-1", 6, Some("Fine."), bad, Some("sha256:XYZ"));
         assert!(row(&s, &b).expired_at.is_none() && row(&s, &t).expired_at.is_none());
+        // also_replaces is one id, as every binary reads it: a list, even of
+        // real ids and from a person's key, names nothing.
+        let mut list = d("o/api");
+        list["also_replaces"] = json!([t.clone(), t.clone()]);
+        put(&w, &s, STUDIO_OWNER, "S-1", 7, Some("Also fine."), list, None);
+        assert!(row(&s, &t).expired_at.is_none(), "a list in also_replaces retired something");
     }
 
     #[test]
