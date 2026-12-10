@@ -36,7 +36,7 @@
 use anyhow::{Result, anyhow, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -654,38 +654,42 @@ pub fn accept(core: &mut Core, id: &str) -> Result<Value> {
 }
 
 /// The other side of a conflict `m` is on: the other live versions marked
-/// with the same conflict, and the forgets still standing of any version
-/// they (or `m`) descend from.
+/// with the same conflict, and the forgets that made it one, as the fold
+/// decides them (never a forget it doesn't count, nor one of a version
+/// that isn't contested).
 fn rivals(conn: &Connection, m: &Mem) -> Result<(Vec<Mem>, Vec<String>)> {
     let Some(t) = m.conflict.as_deref() else { return Ok((Vec::new(), Vec::new())) };
     let mut st = conn.prepare(&format!("SELECT {COLS} FROM memory m WHERE m.conflict = ?1 AND m.expired_at IS NULL AND m.id != ?2 ORDER BY m.id"))?;
     let versions: Vec<Mem> = st.query_map(params![t, m.id], mem)?.collect::<rusqlite::Result<_>>()?;
-    // (id, signer, forget, what it names)
-    type Named = (String, String, bool, Vec<(String, bool)>);
-    let all: Vec<Named> = conn
-        .prepare("SELECT id, signer, forget, targets FROM memory_entry WHERE repo = ?1")?
-        .query_map([&m.repo], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or_default())))?
-        .collect::<rusqlite::Result<_>>()?;
-    let targets: HashMap<&str, &Vec<(String, bool)>> = all.iter().map(|(id, _, _, t)| (id.as_str(), t)).collect();
-    // What the group's versions descend from.
-    let mut above: HashSet<String> = HashSet::new();
-    let mut todo: Vec<String> = versions.iter().map(|v| v.id.clone()).chain([m.id.clone()]).collect();
-    while let Some(x) = todo.pop() {
-        for (p, _) in targets.get(x.as_str()).map(|t| t.as_slice()).unwrap_or_default() {
-            if above.insert(p.clone()) {
-                todo.push(p.clone());
-            }
-        }
-    }
-    let names = |t: &[(String, bool)], id: &str| t.iter().any(|(x, _)| x == id);
-    // Forgets naming any of them, that no person's forget has overruled.
-    let forgets = all
-        .iter()
-        .filter(|(_, _, forget, t)| *forget && t.iter().any(|(x, _)| above.contains(x)))
-        .filter(|(f, ..)| !all.iter().any(|(_, signer, _, t)| signer == "person" && names(t, f)))
-        .map(|(f, ..)| f.clone())
-        .collect();
+    let forgets = decided(conn, &m.repo)?.remove(&m.id).map(|d| d.forgets).unwrap_or_default();
     Ok((versions, forgets))
+}
+
+/// The fold's decisions for a repo, from its entries and the signers the
+/// last fold read (`memory_entry.signer`).
+fn decided(conn: &Connection, repo: &str) -> Result<HashMap<String, Decided>> {
+    let vers: Vec<Ver> = conn
+        .prepare("SELECT id, at, keyid, node, signer, forget, taint, proposes, targets FROM memory_entry WHERE repo = ?1")?
+        .query_map([repo], |r| {
+            Ok(Ver {
+                id: r.get(0)?,
+                at: r.get(1)?,
+                keyid: r.get(2)?,
+                node: r.get(3)?,
+                signer: match r.get::<_, String>(4)?.as_str() {
+                    "person" => "person",
+                    "agent" => "agent",
+                    "hub" => "hub",
+                    _ => "unknown",
+                },
+                forget: r.get(5)?,
+                taint: r.get(6)?,
+                proposes: r.get(7)?,
+                targets: serde_json::from_str(&r.get::<_, String>(8)?).unwrap_or_default(),
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(decide(&vers))
 }
 
 /// A person settles a conflict: the other live versions are forgotten,
@@ -1008,6 +1012,10 @@ struct Decided {
     expired_at: Option<String>,
     replaced_by: Option<String>,
     conflict: Option<String>,
+    /// For a version in a conflict: the forgets that made it one (standing
+    /// forgets of a version contested), which settling it overrules. Not
+    /// kept in the table.
+    forgets: Vec<String>,
 }
 
 /// Decide a repo's memories from every memory entry of it held, from every
@@ -1128,13 +1136,20 @@ fn decide(vers: &[Ver]) -> HashMap<String, Decided> {
         live[i] = by.is_none();
         out.insert(
             vers[i].id.clone(),
-            Decided { tier: tier[i], proposes: proposes[i].clone(), expired_at: by.map(|b| vers[b].at.clone()), replaced_by: by.map(|b| vers[b].id.clone()), conflict: None },
+            Decided {
+                tier: tier[i],
+                proposes: proposes[i].clone(),
+                expired_at: by.map(|b| vers[b].at.clone()),
+                replaced_by: by.map(|b| vers[b].id.clone()),
+                conflict: None,
+                forgets: Vec::new(),
+            },
         );
     }
     // Conflicts: where two or more retire one version. Conflicts that share
     // a live version are one (a conflict within a conflict), marked with
     // the smallest of the versions contested, so keeping one settles all.
-    let mut contested: Vec<(usize, Vec<usize>)> = Vec::new();
+    let mut contested: Vec<(usize, Vec<usize>, Vec<usize>)> = Vec::new();
     for t in 0..n {
         if vers[t].forget {
             continue;
@@ -1155,9 +1170,9 @@ fn decide(vers: &[Ver]) -> HashMap<String, Decided> {
             }
             todo.extend(by_of(x));
         }
-        let forgot = direct.iter().any(|c| vers[*c].forget);
-        if heads.len() >= 2 || (heads.len() == 1 && forgot) {
-            contested.push((t, heads.into_iter().collect()));
+        let forgot: Vec<usize> = direct.iter().copied().filter(|c| vers[*c].forget).collect();
+        if heads.len() >= 2 || (heads.len() == 1 && !forgot.is_empty()) {
+            contested.push((t, heads.into_iter().collect(), forgot));
         }
     }
     // Union-find over the conflicts, joined by the live versions they share.
@@ -1170,7 +1185,7 @@ fn decide(vers: &[Ver]) -> HashMap<String, Decided> {
         x
     }
     let mut first: HashMap<usize, usize> = HashMap::new();
-    for (k, (_, heads)) in contested.iter().enumerate() {
+    for (k, (_, heads, _)) in contested.iter().enumerate() {
         for h in heads {
             match first.get(h) {
                 Some(&j) => {
@@ -1184,15 +1199,21 @@ fn decide(vers: &[Ver]) -> HashMap<String, Decided> {
         }
     }
     let mut label: HashMap<usize, &str> = HashMap::new();
+    let mut forgets: HashMap<usize, std::collections::BTreeSet<&str>> = HashMap::new();
     for k in 0..contested.len() {
         let r = root(&mut parent, k);
         let id = vers[contested[k].0].id.as_str();
         label.entry(r).and_modify(|l| *l = (*l).min(id)).or_insert(id);
+        forgets.entry(r).or_default().extend(contested[k].2.iter().map(|f| vers[*f].id.as_str()));
     }
-    for (k, (_, heads)) in contested.iter().enumerate() {
-        let l = label[&root(&mut parent, k)].to_string();
+    for (k, (_, heads, _)) in contested.iter().enumerate() {
+        let r = root(&mut parent, k);
+        let l = label[&r].to_string();
+        let fs: Vec<String> = forgets[&r].iter().map(|f| f.to_string()).collect();
         for h in heads {
-            out.get_mut(&vers[*h].id).expect("a live head is a version").conflict = Some(l.clone());
+            let d = out.get_mut(&vers[*h].id).expect("a live head is a version");
+            d.conflict = Some(l.clone());
+            d.forgets = fs.clone();
         }
     }
     out
@@ -1248,13 +1269,15 @@ pub fn recompute(conn: &Connection, repo: &str, signers: &Signers) -> Result<()>
                         expired_at: r.get(3)?,
                         replaced_by: r.get(4)?,
                         conflict: r.get(5)?,
+                        forgets: Vec::new(),
                     },
                 ))
             })?
             .collect::<rusqlite::Result<_>>()?;
         let mut put = conn.prepare("UPDATE memory SET tier = ?2, proposes = ?3, expired_at = ?4, replaced_by = ?5, conflict = ?6 WHERE id = ?1")?;
         for (id, old) in was {
-            let new = decided.get(&id).cloned().unwrap_or(Decided { tier: "quarantined", ..Default::default() });
+            let mut new = decided.get(&id).cloned().unwrap_or(Decided { tier: "quarantined", ..Default::default() });
+            new.forgets.clear();
             if new != old {
                 put.execute(params![id, new.tier, new.proposes, new.expired_at, new.replaced_by, new.conflict])?;
             }
@@ -2670,7 +2693,7 @@ mod fold {
     #[test]
     fn a_conflict_within_a_conflict_is_one() {
         let w = world();
-        let mut seen = HashSet::new();
+        let mut seen = std::collections::HashSet::new();
         for attempt in 0..8 {
             let s = store(&w);
             let t = put(&w, &s, MBP_AGENT, "D-1", 2, Some(&format!("base {attempt}")), d("o/api"), None);
@@ -2976,6 +2999,24 @@ mod across {
         // Revoked before it signed this: it counts for nothing again.
         t.log_moves("revoke", json!({ "keyid": late.keyid(), "reason": "lost" }));
         assert_eq!(at(&t), ("unknown".to_string(), "quarantined".to_string()));
+    }
+
+    /// Settling a conflict overrules only the forgets that made it one: a
+    /// person's forget of a memory an agent once proposed to change stands.
+    #[test]
+    fn keeping_one_side_never_brings_back_what_a_person_forgot() {
+        let mut t = two();
+        let a = remember(&mut t.core, &Who::Owner, w("Deploys go out on Fridays.")).unwrap()["id"].as_str().unwrap().to_string();
+        let p = t.studio(false, Some("Deploys go out on Thursdays."), data(), Some(&a));
+        assert_eq!(row(&t, &p).tier, "proposed");
+        forget(&mut t.core, &Who::Owner, &a, Some("no longer true")).unwrap();
+        let q1 = remember(&mut t.core, &agent(), Write { replaces: Some(p.clone()), ..w("Deploys go out Thursday mornings.") }).unwrap()["id"].as_str().unwrap().to_string();
+        let q2 = t.studio(false, Some("Deploys go out Thursday nights."), data(), Some(&p));
+        assert!(row(&t, &q1).conflict.is_some() && row(&t, &q2).conflict.is_some());
+        let k = keep(&mut t.core, &q1).unwrap();
+        assert_eq!(k["settled"], json!([q2.clone()]), "{k}");
+        assert!(row(&t, &a).expired_at.is_some(), "a memory the person forgot came back");
+        assert!(row(&t, &q1).conflict.is_none() && row(&t, &q2).expired_at.is_some());
     }
 
     #[test]
