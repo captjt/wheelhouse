@@ -384,7 +384,11 @@ impl DocketState {
                 self.pick_agent();
             }
             "note" => {
-                if d["via"].as_str() == Some("prompt") {
+                // Another Mac's message as its agent took it: a second entry
+                // of a prompt already counted.
+                if d["via"].as_str() == Some("prompt") && d["delivered"] == true {
+                    self.notes += 1;
+                } else if d["via"].as_str() == Some("prompt") {
                     self.prompts += 1;
                     self.last_prompt = e.body.clone();
                 } else {
@@ -557,7 +561,8 @@ impl DocketState {
 /// hub folds every docket again once, at start, so the saved copies match.
 ///
 /// 4: agents keyed by node (fleet phase 3).
-pub const VERSION: u32 = 4;
+/// 5: another Mac's message, as its agent took it, isn't a second prompt.
+pub const VERSION: u32 = 5;
 
 /// Fold a whole docket from its entries: (node, seq, chain, entry).
 pub fn fold<'a>(id: &str, entries: impl IntoIterator<Item = (&'a str, i64, &'a str, &'a Entry)>) -> DocketState {

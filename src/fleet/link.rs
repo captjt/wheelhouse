@@ -51,6 +51,21 @@ pub struct Link {
     pub adds: Vec<Fetched>,
     /// Which of its dockets this hub serves its peers (`fleet.serve`).
     pub serve: Vec<String>,
+    /// The peers that may answer its agents' prompts (`fleet.answer`).
+    pub answer: Vec<String>,
+    /// Each peer's agents on the dockets it serves this hub, as its hub
+    /// last said: shown with its dockets, answered there (`super::answer`).
+    pub agents: BTreeMap<String, super::answer::Feed>,
+    /// Their dockets whose agents changed since `/api/state` last looked:
+    /// their rows are made again.
+    pub agents_moved: std::collections::BTreeSet<String>,
+    /// When each peer last made this Mac say something waits on you: a peer
+    /// can't flood the notifications and push.
+    pub needs_said: BTreeMap<String, std::collections::VecDeque<std::time::Instant>>,
+    /// Each peer's agents this Mac said wait on you, by pane: their state
+    /// and since. Kept while the peer is asleep, so a blip doesn't say it
+    /// again.
+    pub needs_told: BTreeMap<String, BTreeMap<String, (String, Option<String>)>>,
     /// Bumped to make each peer's loop start again from `hello` (a strand
     /// followed again, `wh fleet sync`).
     pub epoch: u64,
@@ -733,7 +748,9 @@ pub fn status(core: &Core) -> Value {
             let live = core.link.live.get(&p.node).cloned().unwrap_or_default();
             json!({ "node": p.node, "url": p.url, "cursor": p.cursor, "journal_id": p.journal_id, "last_ok": p.last_ok, "failures": live.failures, "error": live.error.or(p.last_error),
                     "online": live.online, "skew_ms": live.skew_ms.or(p.skew_ms), "banner": live.banner, "incompatible": live.incompatible,
-                    "hello": p.hello, "took": core.link.took.get(&p.node) })
+                    "hello": p.hello, "took": core.link.took.get(&p.node),
+                    // Whether its hub takes answers from this Mac, and whether this one takes them from it.
+                    "takes_answers": super::answer::takes_answers(core, &p.node), "answers_here": super::answer::takes_from(core, &p.node) })
         })
         .collect();
     let nodes: Vec<Value> = r.nodes.values().map(|n| json!({ "node": n.node, "prefix": n.prefix, "since": n.since, "revoked_at": n.revoked_at })).collect();
@@ -753,6 +770,7 @@ pub fn status(core: &Core) -> Value {
         "keys": keys,
         "peers": peers,
         "serve": core.link.serve,
+        "answer": core.link.answer,
         "halted": fs::halted(conn).unwrap_or_default(),
         "writes": fs::writes(conn).unwrap_or_default(),
         "journal": { "id": fs::journal_id(conn).unwrap_or_default(), "head": fs::journal_head(conn).unwrap_or_default() },

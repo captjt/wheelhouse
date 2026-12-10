@@ -17,6 +17,7 @@
 //! The two never overlap, so a shared docket can't be taken for one of
 //! this hub's own, nor the other way round.
 
+pub mod answer;
 pub mod api;
 pub mod backup;
 pub mod cli;
@@ -217,13 +218,16 @@ pub struct Settings {
     pub prefix: Option<String>,
     /// Which of its dockets this hub serves its peers (`fleet.serve`).
     pub serve: Vec<String>,
+    /// The peers whose hubs may answer this Mac's agents' prompts and type
+    /// into their panes (`fleet.answer`): none unless named.
+    pub answer: Vec<String>,
 }
 
 impl Default for Settings {
     /// As a settings.json without them: no node id, and every repo's memory
     /// served once it's paired.
     fn default() -> Self {
-        Settings { node: None, prefix: None, serve: vec!["memory:*".to_string()] }
+        Settings { node: None, prefix: None, serve: vec!["memory:*".to_string()], answer: Vec::new() }
     }
 }
 
@@ -261,7 +265,22 @@ impl Settings {
             }
             other => bail!("fleet.serve in settings.json is {other}, not a list"),
         };
-        Ok(Settings { node: text("node")?, prefix: text("prefix")?, serve })
+        let answer = match &f["answer"] {
+            serde_json::Value::Null => Vec::new(),
+            serde_json::Value::Array(a) => {
+                let mut out: Vec<String> = Vec::new();
+                for n in a {
+                    let n = n.as_str().ok_or_else(|| anyhow::anyhow!("fleet.answer in settings.json holds {n}, not a node id"))?;
+                    ensure!(node_ok(n), "fleet.answer: {n:?} isn't a node id (2 to 12 lowercase letters and digits, as mbp)");
+                    if !out.iter().any(|o| o == n) {
+                        out.push(n.to_string());
+                    }
+                }
+                out
+            }
+            other => bail!("fleet.answer in settings.json is {other}, not a list"),
+        };
+        Ok(Settings { node: text("node")?, prefix: text("prefix")?, serve, answer })
     }
 }
 
@@ -384,7 +403,7 @@ mod tests {
             assert!(!prefix_ok(bad), "{bad:?}");
         }
         assert!(Identity::new("node", "F").is_err());
-        let e = resolve(&Settings { node: Some("studio".into()), prefix: Some("F".into()), serve: Vec::new() }, &Recorded::default()).unwrap_err().to_string();
+        let e = resolve(&Settings { node: Some("studio".into()), prefix: Some("F".into()), serve: Vec::new(), answer: Vec::new() }, &Recorded::default()).unwrap_err().to_string();
         assert!(e.contains("not F, the fleet log's"), "{e}");
         // No fleet prefix is a Teams prefix, and no Teams prefix a fleet one.
         for p in ('A'..='Z').filter(|c| *c != 'F').map(String::from) {
@@ -625,8 +644,15 @@ mod tests {
             serde_json::json!({ "fleet": { "node": 3 } }),
             serde_json::json!({ "fleet": { "prefix": ["S"] } }),
             serde_json::json!({ "fleet": { "peers": "mbp" } }),
+            serde_json::json!({ "fleet": { "answer": "mbp" } }),
+            serde_json::json!({ "fleet": { "answer": [7] } }),
+            serde_json::json!({ "fleet": { "answer": ["MBP"] } }),
+            serde_json::json!({ "fleet": { "answer": ["*"] } }),
         ] {
             assert!(read(bad.clone()).is_err(), "{bad}");
         }
+        // No one answers this Mac's prompts unless named; each named once.
+        assert!(read(serde_json::json!({ "fleet": { "node": "studio", "prefix": "S" } })).unwrap().answer.is_empty());
+        assert_eq!(read(serde_json::json!({ "fleet": { "answer": ["mbp", "mbp"] } })).unwrap().answer, ["mbp"]);
     }
 }

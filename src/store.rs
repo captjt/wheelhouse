@@ -524,6 +524,7 @@ fn migrate(conn: &Connection) -> Result<()> {
     // A store made with strands has its journal's id from the start.
     conn.execute("INSERT OR IGNORE INTO meta (k, v) VALUES ('journal_id', ?1)", [crate::record::hex::encode(&crate::record::keys::random32()[..16])])?;
     conn.execute_batch(crate::fleet::store::SCHEMA)?;
+    crate::fleet::store::upgrade(conn)?;
     conn.execute_batch("CREATE INDEX IF NOT EXISTS entries_id ON entries(docket, id)")?;
     // Memory counts its entries on each write (crate::memory::rebuild_if_stale).
     conn.execute_batch("CREATE INDEX IF NOT EXISTS entries_kind ON entries(kind)")?;

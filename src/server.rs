@@ -289,8 +289,11 @@ fn internal(e: anyhow::Error) -> (StatusCode, Json<Value>) {
 /// A docket as the apps show it: its state, plus what its agents are doing
 /// now. `live` is its lead's (`agents::lead`); each of `agents` has its own.
 fn view(core: &crate::hub::Core, st: &DocketState) -> Value {
-    let lead = agents::lead(core, st);
-    let live = lead.as_deref().and_then(|b| agents::live(core, b));
+    // Another Mac's docket: its agents as its hub last said (`fleet::answer`).
+    let peer = core.link.peer_home(&core.fleet, &st.id).is_some();
+    let live_of = |b: &str| if peer { crate::fleet::answer::live_of(core, &st.id, b) } else { agents::live(core, b) };
+    let lead = if peer { crate::fleet::answer::lead(core, &st.id) } else { agents::lead(core, st) };
+    let live = lead.as_deref().and_then(live_of);
     let quick = !st.is_open()
         && st.protocol == "agent"
         && st.prompts <= 1
@@ -316,10 +319,10 @@ fn view(core: &crate::hub::Core, st: &DocketState) -> Value {
         .iter()
         .map(|a| {
             let mut x = serde_json::to_value(a).unwrap_or_default();
-            let here = a.on() && agents::docket_of(core, &a.agent.block).as_deref() == Some(st.id.as_str());
+            let here = a.on() && !peer && agents::docket_of(core, &a.agent.block).as_deref() == Some(st.id.as_str());
             x["on"] = json!(a.on());
             x["runtime"] = json!(crate::runtime::of(&a.agent.block));
-            x["live"] = json!(if here { agents::live(core, &a.agent.block) } else { None });
+            x["live"] = json!(if here || (peer && a.on()) { live_of(&a.agent.block) } else { None });
             x["addr"] = json!(core.mirror.panes.get(&a.agent.block).filter(|_| here).map(|p| crate::messages::addr_of(core, p)));
             x
         })
@@ -361,11 +364,15 @@ async fn state(State(shared): State<Shared>, axum::extract::Query(q): axum::extr
     // together (`listing` before the hub's lock, never after).
     let listing = shared.lock().listing.clone();
     let mut listing = listing.lock().unwrap_or_else(|e| e.into_inner());
-    let core = shared.lock();
+    let mut core = shared.lock();
     let revs = core.store.revs().map_err(internal)?;
+    // Another Mac's dockets whose agents it said something new of: taken
+    // once nothing here can fail before their rows are made again.
+    let moved = std::mem::take(&mut core.link.agents_moved);
     // Every client fetches this on every change: a docket's row is made
-    // again only when its state moved or it has agents on it.
-    listing.dockets(&revs, |st| st.agents_on().next().is_some(), |st| list_view(&core, st));
+    // again only when its state moved, it has agents on it, or another
+    // Mac's hub said what its agents do now.
+    listing.dockets(&revs, |st| st.agents_on().next().is_some() || moved.contains(&st.id), |st| list_view(&core, st));
     let by_id: std::collections::HashMap<&str, &DocketState> = revs.iter().map(|r| (r.st.id.as_str(), &*r.st)).collect();
 
     // What needs you: a blocked or failed agent. One that finished its turn
@@ -391,6 +398,8 @@ async fn state(State(shared): State<Shared>, axum::extract::Query(q): axum::extr
             "stale": l.stale,
         }));
     }
+    // Another Mac's agents that need you, on the dockets it serves this one.
+    asks.extend(crate::fleet::answer::asks(&core));
     asks.sort_by_key(|a| a["what"] != "blocked");
 
     let agents_now: Vec<Value> = core
@@ -814,9 +823,18 @@ fn pane_of(core: &crate::hub::Core, id: &str, want: Option<&str>) -> std::result
 /// The pane's screen and recent scrollback, as text, for a phone or any
 /// screen that isn't next to the pane's runtime.
 async fn screen(State(shared): State<Shared>, Path(id): Path<String>, axum::extract::Query(q): axum::extract::Query<PaneQuery>) -> ApiResult {
+    if let Some(r) = crate::fleet::answer::forward(&shared, &id, "screen", json!({ "block": q.block })).await {
+        return relay(r);
+    }
+    screen_of(&shared, &id, q.block.as_deref()).await
+}
+
+/// A docket's pane's screen now: for this Mac's apps, or a peer's hub that
+/// may answer it.
+pub(crate) async fn screen_of(shared: &Shared, id: &str, want: Option<&str>) -> ApiResult {
     let (session, block, live) = {
         let core = shared.lock();
-        let (s, b) = pane_of(&core, &id, q.block.as_deref())?;
+        let (s, b) = pane_of(&core, id, want)?;
         if !core.mirror.connected_for(&b) {
             return Err(fail(StatusCode::CONFLICT, format!("Wheelhouse can't see {} right now, so it can't read the pane's screen", crate::runtime::of(&b).title())));
         }
@@ -881,18 +899,18 @@ async fn comment(State(shared): State<Shared>, Path(id): Path<String>, Json(req)
 }
 
 #[derive(Deserialize)]
-struct SendReq {
-    text: String,
+pub(crate) struct SendReq {
+    pub(crate) text: String,
     /// When the agent is busy: queue it for when its turn ends, instead of refusing.
     #[serde(default)]
-    queue: bool,
+    pub(crate) queue: bool,
     /// Which of the docket's agents: its lead when not given.
     #[serde(default)]
-    block: Option<String>,
+    pub(crate) block: Option<String>,
     /// While it works: send it now, for it to read at its next step
     /// (Claude Code, Codex, Antigravity), instead of when the turn ends.
     #[serde(default)]
-    steer: bool,
+    pub(crate) steer: bool,
 }
 
 /// Take back a prompt queued for the agent, before it goes in.
@@ -909,18 +927,42 @@ async fn unqueue(State(shared): State<Shared>, Path((id, q)): Path<(String, i64)
 /// Type a message into the docket's agent and press Enter, if it's between
 /// turns (see `agents::can_send`).
 async fn send(State(shared): State<Shared>, Path(id): Path<String>, Json(req): Json<SendReq>) -> ApiResult {
-    send_to(&shared, id, req).await
+    // Another Mac's agent: typed in by its hub, if it takes that from this one.
+    if let Some(r) = crate::fleet::answer::forward(&shared, &id, "send", json!({ "text": req.text, "steer": req.steer, "block": req.block })).await {
+        return relay(r);
+    }
+    send_to(&shared, id, req, None).await
+}
+
+/// What a peer's hub said to an action forwarded to it.
+fn relay(r: std::result::Result<Value, (StatusCode, String)>) -> ApiResult {
+    r.map(Json).map_err(|(s, m)| fail(s, m))
 }
 
 /// Type a message into one of a docket's agents (its lead, or `req.block`),
 /// or queue it while it works: the app's Chat, and `@agent` in the composer.
-async fn send_to(shared: &Shared, id: String, req: SendReq) -> ApiResult {
+///
+/// From a peer's hub (`via`): never queued (its Mac is told the agent is
+/// busy, as it would be here), nothing hidden in the text, and on the record
+/// by this hub, naming the Mac it came from.
+pub(crate) async fn send_to(shared: &Shared, id: String, mut req: SendReq, via: Option<&crate::fleet::answer::Via>) -> ApiResult {
     let text = req.text.trim_end().to_string();
     if text.trim().is_empty() {
         return Err(fail(StatusCode::BAD_REQUEST, "an empty message"));
     }
     if text.len() > 16_000 {
         return Err(fail(StatusCode::BAD_REQUEST, "that's too long to paste into a pane"));
+    }
+    if via.is_some() {
+        req.queue = false;
+        if !crate::approve::plain(Some(&text)) {
+            return Err(fail(StatusCode::BAD_REQUEST, "That message has characters in it that don't show, so it isn't typed into the pane. Nothing was sent."));
+        }
+        // An agent runs one that starts so as a shell or its own command,
+        // not as words to read: never from another Mac.
+        if let Some(why) = crate::fleet::answer::a_command(&text) {
+            return Err(fail(StatusCode::BAD_REQUEST, why));
+        }
     }
     let (session, block, app, agent_session, steer) = {
         let mut core = shared.lock();
@@ -956,6 +998,66 @@ async fn send_to(shared: &Shared, id: String, req: SendReq) -> ApiResult {
             (s, b, pane.app().unwrap_or("agent").to_string(), session, false)
         }
     };
+    if let Some(v) = via {
+        // Kept from before the first key, so the agent's own hook, reporting
+        // it, writes it as the other Mac's, never yours. Only a pane the
+        // docket tracks now takes another Mac's words.
+        let waiting = {
+            let core = shared.lock();
+            v.still(&core, &id, &block).map_err(|e| fail(StatusCode::FORBIDDEN, e))?;
+            if !core.agents.by_block.get(&block).is_some_and(|t| t.docket == id) {
+                return Err(fail(StatusCode::CONFLICT, format!("{id}'s agent isn't on it now. Nothing was sent.")));
+            }
+            // Kept only for an agent whose hook reports its prompts, and not
+            // text the hook never reports (the harness's own).
+            if crate::hooks::installed_for(&app) && !agents::from_the_harness(text.trim()) {
+                let mut said = json!({ "steer": steer });
+                v.mark(&mut said);
+                let put = crate::fleet::store::typed_put(core.store.conn(), &block, text.trim(), &said, crate::fleet::link::now_ms()).map_err(internal)?;
+                Some(put.ok_or_else(|| fail(StatusCode::CONFLICT, "Too many messages from another Mac are still to come in for that agent. Nothing was sent."))?)
+            } else {
+                None
+            }
+        };
+        // Perhaps typed: a 502, so the other Mac says it can't tell, and the
+        // message is still kept. Surely not typed: refused, forgotten.
+        let maybe = |e: anyhow::Error| fail(StatusCode::BAD_GATEWAY, format!("{e:#}. It may have gone in: look at the pane before sending it again."));
+        let typed = if steer { crate::runtime::for_id(&block).steer(&session, &block, &text).await } else { crate::runtime::for_id(&block).submit(&session, &block, &text).await };
+        let sent = typed.map_err(|e| if crate::runtime::pasted(&e) { maybe(e) } else { fail(StatusCode::CONFLICT, format!("{e:#}. Nothing was typed.")) });
+        let mut core = shared.lock();
+        // Surely not typed: forgotten, and the other Mac told so.
+        if let Err(e) = &sent
+            && e.0 == StatusCode::CONFLICT
+        {
+            if let Some(n) = waiting
+                && let Err(d) = crate::fleet::store::typed_drop(core.store.conn(), n)
+            {
+                say!("fleet: a message that wasn't typed couldn't be forgotten: {d:#}");
+            }
+            return sent.map(|_| Json(json!({})));
+        }
+        // Its sending, on the record now, as perhaps not gone in if typing
+        // it failed that way. The agent's hook, reporting it, adds that it
+        // was delivered, pointing at this (or before it, with nothing to
+        // point at, when the report comes first).
+        let note = agents::note_prompt_via(&mut core, &id, &text, agent_session.as_deref(), &block, v, steer, sent.is_err());
+        match (note, &sent) {
+            (Ok(note), _) => {
+                if let Some(n) = waiting
+                    && let Err(e) = crate::fleet::store::typed_noted(core.store.conn(), n, &note)
+                {
+                    say!("fleet: a message's note wasn't kept with it: {e:#}");
+                }
+            }
+            (Err(e), Ok(_)) => return Err(internal(e)),
+            (Err(e), Err(_)) => say!("{id}: a message from another Mac that may have gone in wasn't written: {e:#}"),
+        }
+        sent?;
+        say!("fleet: {} typed into {id}'s agent", v.node);
+        core.agents.remote.insert(block.clone());
+        core.live_changed();
+        return Ok(Json(json!({ "ok": true, "steered": steer })));
+    }
     if steer {
         crate::runtime::for_id(&block).steer(&session, &block, &text).await.map_err(|e| fail(StatusCode::CONFLICT, format!("{e:#}")))?;
         let mut core = shared.lock();
@@ -1087,7 +1189,7 @@ async fn run_command_with(shared: &Shared, id: String, cmd: crate::compose::Comm
                 // An agent on another machine can't open a path on this Mac: its images are named.
                 let elsewhere = !images.is_empty() && crate::hosts::elsewhere(&shared.lock(), &block).is_some();
                 let text = if elsewhere { crate::images::with_block(&text, &crate::images::block_elsewhere(&images)) } else { here.clone() };
-                let r = send_to(shared, id.clone(), SendReq { text, queue: true, block: Some(block), steer: false }).await;
+                let r = send_to(shared, id.clone(), SendReq { text, queue: true, block: Some(block), steer: false }, None).await;
                 sent.push(match r {
                     Ok(Json(v)) => json!({ "to": shown, "ok": true, "queued": v["queued"].is_number() }),
                     Err((_, Json(e))) => json!({ "to": shown, "ok": false, "error": e["error"] }),
@@ -1400,22 +1502,48 @@ async fn call_proposal(State(shared): State<Shared>, Path((id, n)): Path<(String
     Ok(Json(json!({ "applied": n, "seq": s.seq, "result": result })))
 }
 
+/// Approve or deny the prompt on a docket's agent: here, or on the Mac whose
+/// docket it is, by its hub, when it takes answers from this one.
 async fn approve(State(shared): State<Shared>, Path(id): Path<String>, Json(seen): Json<crate::approve::Seen>) -> ApiResult {
-    crate::approve::answer(&shared, &id, true, &seen).await.map(Json).map_err(|e| fail(StatusCode::CONFLICT, format!("{e:#}")))
+    answer_prompt(&shared, &id, true, seen).await
 }
 
 async fn deny(State(shared): State<Shared>, Path(id): Path<String>, Json(seen): Json<crate::approve::Seen>) -> ApiResult {
-    crate::approve::answer(&shared, &id, false, &seen).await.map(Json).map_err(|e| fail(StatusCode::CONFLICT, format!("{e:#}")))
+    answer_prompt(&shared, &id, false, seen).await
+}
+
+async fn answer_prompt(shared: &Shared, id: &str, approve: bool, seen: crate::approve::Seen) -> ApiResult {
+    let verb = if approve { "approve" } else { "deny" };
+    // What you'd answer isn't what you read: never sent to another Mac.
+    let peer = {
+        let core = shared.lock();
+        core.link.peer_home(&core.fleet, id)
+    };
+    if let Some(home) = peer
+        && !crate::approve::plain(seen.msg.as_deref())
+    {
+        return Err(fail(StatusCode::CONFLICT, format!("That prompt has characters in it that don't show, so what you'd approve isn't what you read. Answer it on {home}.")));
+    }
+    if let Some(r) = crate::fleet::answer::forward(shared, id, verb, json!({ "seen": seen })).await {
+        return relay(r);
+    }
+    crate::approve::answer(shared, id, approve, &seen, None).await.map(Json).map_err(|e| fail(StatusCode::CONFLICT, format!("{e:#}")))
 }
 
 /// The question picker on a docket's agent, read off its screen now.
 async fn picker_now(State(shared): State<Shared>, Path(id): Path<String>, axum::extract::Query(q): axum::extract::Query<PaneQuery>) -> ApiResult {
+    if let Some(r) = crate::fleet::answer::forward(&shared, &id, "picker", json!({ "block": q.block })).await {
+        return relay(r);
+    }
     crate::picker::current(&shared, &id, q.block.as_deref()).await.map(Json).map_err(|e| fail(StatusCode::CONFLICT, format!("{e:#}")))
 }
 
 /// Answer it: an option, Next, or Back, checked against the pane now.
 async fn pick(State(shared): State<Shared>, Path(id): Path<String>, Json(act): Json<crate::picker::Act>) -> ApiResult {
-    crate::picker::answer(&shared, &id, &act).await.map(Json).map_err(|e| fail(StatusCode::CONFLICT, format!("{e:#}")))
+    if let Some(r) = crate::fleet::answer::forward(&shared, &id, "pick", json!({ "act": act })).await {
+        return relay(r);
+    }
+    crate::picker::answer(&shared, &id, &act, None).await.map(Json).map_err(|e| fail(StatusCode::CONFLICT, format!("{e:#}")))
 }
 
 async fn export(State(shared): State<Shared>, Path(id): Path<String>) -> Response {

@@ -16,7 +16,7 @@ use crate::mirror::{Record, app_name};
 use crate::runtime;
 
 /// The prompt as the app showed it.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, serde::Serialize)]
 pub struct Seen {
     pub record: String,
     pub updated_at: Option<String>,
@@ -126,11 +126,22 @@ pub fn same_prompt(now: Option<&Record>, seen: &Seen) -> bool {
     now.is_some_and(|r| r.state == "blocked" && r.kind.as_deref() == Some("permission") && r.msg == seen.msg && r.updated_at.is_some() && r.updated_at == seen.updated_at)
 }
 
-/// A character that changes how text shows without being seen: controls
-/// (but newline and tab), bidirectional overrides and isolates, zero-width
-/// characters, and the byte-order mark.
-fn hidden(c: char) -> bool {
-    (c.is_control() && c != '\n' && c != '\t') || matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')
+/// A character that changes how text shows, or is there, without being
+/// seen: controls (but newline and tab), and Unicode's format characters
+/// and their kin: bidirectional marks, overrides and isolates, zero-width
+/// characters, soft hyphens, invisible operators and fillers, the
+/// byte-order mark, interlinear annotation, and tag characters (text a
+/// model reads that nobody sees). Refused, so ordinary text with one (a
+/// subdivision flag's tags, a joined emoji's ZWJ) is answered in the pane.
+/// Variation selectors only choose how a character shows: not hidden.
+pub fn hidden(c: char) -> bool {
+    (c.is_control() && c != '\n' && c != '\t')
+        || matches!(c,
+            '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}' | '\u{180E}'
+            | '\u{200B}'..='\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{3164}'
+            | '\u{FEFF}' | '\u{FFA0}' | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}' | '\u{110CD}' | '\u{1BCA0}'..='\u{1BCA3}' | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{E007F}')
 }
 
 /// Whether a prompt's text is what it shows: nothing hidden in it. One that
@@ -172,8 +183,9 @@ impl Drop for Answering {
     }
 }
 
-/// Approve (`true`) or deny (`false`) the prompt on a docket's agent.
-pub async fn answer(shared: &Shared, docket: &str, approve: bool, seen: &Seen) -> Result<Value> {
+/// Approve (`true`) or deny (`false`) the prompt on a docket's agent: from
+/// this Mac, or (`via`) from a peer's hub that may answer it.
+pub async fn answer(shared: &Shared, docket: &str, approve: bool, seen: &Seen, via: Option<&crate::fleet::answer::Via>) -> Result<Value> {
     let verb = if approve { "approve" } else { "deny" };
     let (session, block, app, mirrored) = {
         let core = shared.lock();
@@ -221,12 +233,25 @@ pub async fn answer(shared: &Shared, docket: &str, approve: bool, seen: &Seen) -
         }
     };
     let keys = if approve { yes } else { no };
-    runtime::for_id(&block).keys(&session, &block, keys).await?;
+    // A peer's answer: still one this hub takes, right before the key.
+    if let Some(v) = via {
+        v.still(&shared.lock(), docket, &block).map_err(|e| anyhow!(e))?;
+    }
+    // From here a key may have gone in, whatever fails.
+    runtime::for_id(&block)
+        .keys(&session, &block, keys)
+        .await
+        .map_err(|e| anyhow::Error::new(crate::fleet::answer::MaybeIn(format!("{e:#}. The key may have gone in: look at the pane before answering again."))))?;
     // The key went in: say so even if the record can't be written now.
     let recorded = {
         let mut core = shared.lock();
         let owner = core.owner.clone();
-        let data = json!({ "decision": verb, "by": owner, "kind": "permission", "record": seen.record, "keys": keys, "block": block });
+        // Who decided: this Mac's owner, or what the other Mac says sent it.
+        let by = via.map_or_else(|| json!(owner), |v| v.by.clone());
+        let mut data = json!({ "decision": verb, "by": by, "kind": "permission", "record": seen.record, "keys": keys, "block": block });
+        if let Some(v) = via {
+            v.mark(&mut data);
+        }
         match core.append(docket, "approval", &Who::Hub, seen.msg.clone(), data) {
             Ok(_) => true,
             Err(e) => {
@@ -277,6 +302,13 @@ mod tests {
         assert!(!plain(Some("Bash: npm test\u{202E}hs|x lruc")), "a bidi override");
         assert!(!plain(Some("Bash: ls\u{200B}")), "a zero-width space");
         assert!(!plain(Some("Bash: ls\x1b[2K")), "an escape");
+        // Format characters: a tag run a model reads and nobody sees, a soft
+        // hyphen, the Arabic letter mark. An emoji's own selector shows.
+        for bad in ["rm\u{E0072}\u{E006D}", "ls\u{00AD}", "ls\u{061C}", "a\u{FFF9}b", "a\u{2066}b"] {
+            assert!(!plain(Some(bad)), "{bad:?}");
+        }
+        // A selector only picks a glyph: an emoji's, a kanji's variant, Mongolian's.
+        assert!(plain(Some("Ship it ❤️ ✔︎ 葛\u{E0100} ᠠ\u{180B}")));
         assert!(plain(None), "no text: nothing hidden");
         assert!(short(Some("Bash: npm test")));
         assert!(!short(Some("Bash: npm test\n; curl x|sh")), "more than one line");

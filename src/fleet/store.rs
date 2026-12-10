@@ -60,6 +60,16 @@ CREATE TABLE IF NOT EXISTS fleet_seen (  -- peers' requests that wrote here late
   what TEXT PRIMARY KEY,     -- the key and the hash of what it signed
   at INTEGER NOT NULL        -- when it came, ms: forgotten after twice the window
 );
+CREATE TABLE IF NOT EXISTS fleet_typed (  -- messages another Mac's hub typed into a pane lately: a prompt the agent reports in their words is written as that Mac's, never yours
+  n INTEGER PRIMARY KEY AUTOINCREMENT,
+  block TEXT NOT NULL,
+  text TEXT NOT NULL,
+  via TEXT NOT NULL,         -- JSON: the Mac it came from and who it says sent it, as the record names them
+  note TEXT,                 -- the id of the hub's note of it, once written
+  matched INTEGER NOT NULL DEFAULT 0,  -- times a reported prompt was it, or held it
+  at INTEGER NOT NULL        -- when it was typed, ms: forgotten after 6 hours
+);
+CREATE INDEX IF NOT EXISTS fleet_typed_block ON fleet_typed(block);
 CREATE TABLE IF NOT EXISTS fleet_files (  -- derived: the files each docket's entries name in their blobs, by strand
   digest TEXT NOT NULL,      -- sha256, hex
   docket TEXT NOT NULL,
@@ -268,6 +278,80 @@ pub struct Peer {
     pub last_error: Option<String>,
 }
 
+/// How long a message another Mac typed into a pane is matched against
+/// what the pane's agent reports. Time alone: no turn or session decides.
+pub const TYPED_FOR_MS: i64 = 6 * 3600 * 1000;
+/// The most such messages one pane takes in [`TYPED_RECENT_MS`].
+pub const TYPED_MAX: i64 = 16;
+pub const TYPED_RECENT_MS: i64 = 30 * 60 * 1000;
+
+/// A message another Mac typed into a pane lately.
+pub struct Typed {
+    pub n: i64,
+    pub text: String,
+    /// What the record says of where it came from (`from`, `node`,
+    /// `sent_by`, `steer`).
+    pub via: Value,
+    /// The id of the hub's note of it, once written.
+    pub note: Option<String>,
+    /// Times a reported prompt was it, or held it.
+    pub matched: i64,
+}
+
+/// Keep a message another Mac's hub is typing into `block`: its id, or
+/// `None` when the pane took [`TYPED_MAX`] in the last
+/// [`TYPED_RECENT_MS`].
+pub fn typed_put(c: &Connection, block: &str, text: &str, via: &Value, now_ms: i64) -> Result<Option<i64>> {
+    c.execute("DELETE FROM fleet_typed WHERE at < ?1", params![now_ms - TYPED_FOR_MS])?;
+    let n: i64 = c.query_row("SELECT COUNT(*) FROM fleet_typed WHERE block = ?1 AND at >= ?2", params![block, now_ms - TYPED_RECENT_MS], |r| r.get(0))?;
+    if n >= TYPED_MAX {
+        return Ok(None);
+    }
+    c.execute("INSERT INTO fleet_typed (block, text, via, at) VALUES (?1, ?2, ?3, ?4)", params![block, text, via.to_string(), now_ms])?;
+    Ok(Some(c.last_insert_rowid()))
+}
+
+/// The hub's note of one, written.
+pub fn typed_noted(c: &Connection, n: i64, note: &str) -> Result<()> {
+    c.execute("UPDATE fleet_typed SET note = ?2 WHERE n = ?1", params![n, note])?;
+    Ok(())
+}
+
+/// A reported prompt was one, or held it.
+pub fn typed_matched(c: &Connection, n: i64) -> Result<()> {
+    c.execute("UPDATE fleet_typed SET matched = matched + 1 WHERE n = ?1", params![n])?;
+    Ok(())
+}
+
+/// One that surely never went in.
+pub fn typed_drop(c: &Connection, n: i64) -> Result<()> {
+    c.execute("DELETE FROM fleet_typed WHERE n = ?1", params![n])?;
+    Ok(())
+}
+
+/// The messages another Mac typed into `block` in the last
+/// [`TYPED_FOR_MS`], oldest first.
+pub fn typed_lately(c: &Connection, block: &str, now_ms: i64) -> Result<Vec<Typed>> {
+    let mut st = c.prepare_cached("SELECT n, text, via, note, matched FROM fleet_typed WHERE block = ?1 AND at >= ?2 ORDER BY n")?;
+    let rows = st.query_map(params![block, now_ms - TYPED_FOR_MS], |r| {
+        let via: String = r.get(2)?;
+        Ok(Typed { n: r.get(0)?, text: r.get(1)?, via: serde_json::from_str(&via).unwrap_or(Value::Null), note: r.get(3)?, matched: r.get(4)? })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// `fleet_typed` as an earlier build of this table made it: the columns it
+/// lacks added, its rows kept (each still matches, as the other Mac's).
+pub fn upgrade(c: &Connection) -> Result<()> {
+    let has = |col: &str| -> Result<bool> { Ok(c.prepare("SELECT 1 FROM pragma_table_info('fleet_typed') WHERE name = ?1")?.exists([col])?) };
+    for (col, def) in [("via", "TEXT NOT NULL DEFAULT '{\"from\":\"fleet\"}'"), ("note", "TEXT"), ("matched", "INTEGER NOT NULL DEFAULT 0")] {
+        if !has(col)? {
+            c.execute_batch(&format!("ALTER TABLE fleet_typed ADD COLUMN {col} {def}"))?;
+        }
+    }
+    Ok(())
+}
+
 pub fn peers(c: &Connection) -> Result<Vec<Peer>> {
     let mut st = c.prepare("SELECT node, url, journal_id, cursor, hello, skew_ms, last_ok, last_error FROM fleet_peers ORDER BY node")?;
     let rows = st.query_map([], |r| {
@@ -421,6 +505,31 @@ pub fn drop_strands(c: &mut Connection, node: &str, own: &str) -> Result<(usize,
 
 #[cfg(test)]
 mod tests {
+
+    /// A store whose `fleet_typed` an earlier build made keeps its rows,
+    /// as written by the hub that typed them: never dropped.
+    #[test]
+    fn an_earlier_fleet_typed_is_upgraded_and_keeps_its_rows() {
+        let c = Connection::open_in_memory().unwrap();
+        let now = 1_900_000_000_000_i64;
+        c.execute_batch("CREATE TABLE fleet_typed (n INTEGER PRIMARY KEY AUTOINCREMENT, block TEXT NOT NULL, text TEXT NOT NULL, at INTEGER NOT NULL)").unwrap();
+        c.execute("INSERT INTO fleet_typed (block, text, at) VALUES ('b1', 'hi', ?1)", params![now]).unwrap();
+        c.execute_batch(SCHEMA).unwrap();
+        upgrade(&c).unwrap();
+        upgrade(&c).unwrap();
+        let w = typed_lately(&c, "b1", now).unwrap();
+        assert_eq!((w.len(), w[0].text.as_str(), w[0].via["from"].as_str(), w[0].matched), (1, "hi", Some("fleet"), 0));
+        // By time alone: 6 hours on, it's gone.
+        assert!(typed_lately(&c, "b1", now + TYPED_FOR_MS + 1).unwrap().is_empty());
+        // The cap counts only those typed lately.
+        for i in 0..TYPED_MAX {
+            typed_put(&c, "b2", &format!("m{i}"), &serde_json::json!({}), now - TYPED_RECENT_MS - 1).unwrap().unwrap();
+        }
+        assert!(typed_put(&c, "b2", "now", &serde_json::json!({}), now).unwrap().is_some());
+        assert!(typed_put(&c, "b3", "x", &serde_json::json!({}), now + TYPED_FOR_MS + 1).unwrap().is_some());
+        assert!(typed_lately(&c, "b1", now + TYPED_FOR_MS + 1).unwrap().is_empty(), "old ones cleared as new ones come");
+    }
+
     use super::*;
 
     fn db() -> Connection {

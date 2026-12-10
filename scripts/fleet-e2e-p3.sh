@@ -159,6 +159,83 @@ db studio "SELECT count(*) FROM entries WHERE node = 'studio' AND docket LIKE 'D
 start mbp || fail "mbp didn't start again"
 ok "sets refused, prompts and panes left to mbp, the note written by mbp, asleep said plainly; $(status studio | jq .writes.total) writes counted"
 
+step "the studio's agents from mbp: shown, refused until the studio takes answers, then the same guards, on the record with who"
+SD=$(api "$(base studio)/api/state" | jq -r '.agents[] | select(.block == "block:agent-1") | .docket')
+case $SD in S-*) ;; *) fail "the studio's agent has no docket: $(api "$(base studio)/api/state" | jq -c .agents)" ;; esac
+until_ "mbp doesn't hold $SD" sh -c "curl -fsS $(base mbp)/api/dockets/$SD >/dev/null"
+host_world studio --arg at "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" '(.sessions[].windows[].blocks[] | select(.block_id == "block:agent-1") | .records) = [{state: "blocked", kind: "permission", app: "claude-code", msg: "Run cargo test?", updated_at: $at}]'
+live_on_mbp() { api "$(base mbp)/api/state" | jq -c --arg d "$SD" '.dockets[] | select(.id == $d) | .live'; }
+shows() { live_on_mbp | jq -e "$1" >/dev/null; }
+# Served as by default (memory only), the studio's agents aren't the MacBook
+# Pro's to see or answer, even from a Mac it takes answers from.
+api -X POST "$(base studio)/api/settings" -d '{"fleet": {"serve": ["memory:*"], "answer": ["mbp"]}}' >/dev/null || fail "the studio back to the default serve"
+until_ "mbp doesn't hear the studio takes its answers" sh -c "curl -fsS $(base mbp)/api/fleet | jq -e '.fleet.peers[] | select(.node == \"studio\") | .takes_answers'"
+sleep 1
+[ "$(live_on_mbp)" = null ] || fail "mbp sees the studio's agent on $SD, not served: $(live_on_mbp)"
+api "$(base mbp)/api/state" | jq -e '[.asks[] | select(.node == "studio")] == []' >/dev/null || fail "the studio's agents in mbp's asks: $(api "$(base mbp)/api/state" | jq -c .asks)"
+code=$(try -X POST "$(base mbp)/api/dockets/$SD/approve" -d '{"record": "", "updated_at": "t", "msg": "Run cargo test?"}')
+[ "$code" = 404 ] && jq -e --arg d "$SD" '.error == "studio: nothing at " + $d + " is served here"' "$t/body" >/dev/null || fail "an answer on an unserved docket: $code $(cat "$t/body")"
+api -X POST "$(base studio)/api/settings" -d '{"fleet": {"serve": ["*"], "answer": []}}' >/dev/null || fail "the studio serving * again"
+until_ "mbp doesn't show the studio's prompt: $(live_on_mbp)" shows '.state == "blocked" and .host == "studio" and .msg == "Run cargo test?" and (.answerable | not)'
+api "$(base mbp)/api/state" | jq -e --arg d "$SD" '.asks | any(.docket == $d and .node == "studio" and .what == "blocked")' >/dev/null || fail "not in mbp's asks: $(api "$(base mbp)/api/state" | jq -c .asks)"
+seen=$(live_on_mbp | jq -c '{record, updated_at: .since, msg, block}')
+pressed() { jq -c '[.keys[]? | select(.block == "block:agent-1")]' "$t/studio/rex.json"; }
+before=$(pressed)
+code=$(try -X POST "$(base mbp)/api/dockets/$SD/approve" -d "$seen")
+[ "$code" = 409 ] && jq -e '.error | test("To answer them here too, add mbp to fleet.answer in studio.s settings")' "$t/body" >/dev/null || fail "an approve before the studio takes answers: $code $(cat "$t/body")"
+[ "$(pressed)" = "$before" ] || fail "a key went in before the studio took answers: $(pressed), was $before"
+api -X POST "$(base studio)/api/settings" -d '{"fleet": {"answer": ["mbp"]}}' >/dev/null || fail "fleet.answer on the studio"
+grep -q "fleet: mbp may answer this Mac's prompts" "$t/studio/hub.log" || fail "the studio didn't say it takes answers"
+until_ "mbp doesn't see it may answer: $(live_on_mbp)" shows '.answerable and .short'
+status mbp | jq -e '.peers[] | select(.node == "studio") | .takes_answers and (.answers_here | not)' >/dev/null || fail "mbp's status: $(status mbp | jq -c .peers)"
+status studio | jq -e '.answer == ["mbp"] and (.peers[] | select(.node == "mbp") | .answers_here)' >/dev/null || fail "the studio's status: $(status studio | jq -c '{answer, peers}')"
+said=$(as mbp "$wh" fleet)
+grep -q "takes this Mac's answers to its prompts; studio doesn't answer this Mac's" <<<"$said" || fail "wh fleet on mbp: $said"
+# The pane's screen, read from mbp: text only, every escape sequence taken out.
+host_world studio '(.sessions[].windows[].blocks[] | select(.block_id == "block:agent-1") | .screen) = "\u001b[31mred\u001b[0m\u001b]0;a title\u0007 ok\u001b[2J\u202e"'
+api "$(base mbp)/api/dockets/$SD/screen" | jq -e '.text == "red ok"' >/dev/null || fail "the studio's screen on mbp: $(api "$(base mbp)/api/dockets/$SD/screen" | jq -c .text)"
+# Seen before it was asked again: refused there, nothing pressed.
+code=$(try -X POST "$(base mbp)/api/dockets/$SD/approve" -d "$(jq -c '.updated_at = "2020-01-01T00:00:00.000Z"' <<<"$seen")")
+[ "$code" = 409 ] && jq -e '.error | startswith("studio: The prompt changed since you saw it")' "$t/body" >/dev/null || fail "a stale approve: $code $(cat "$t/body")"
+code=$(try -X POST "$(base mbp)/api/dockets/$SD/approve" -d "$(jq -c '.msg = "Run cargo test?\u202e"' <<<"$seen")")
+[ "$code" = 409 ] && jq -e '.error | test("characters in it that don.t show")' "$t/body" >/dev/null || fail "a hidden character: $code $(cat "$t/body")"
+[ "$(pressed)" = "$before" ] || fail "a key went in for a stale prompt: $(pressed)"
+# The one seen: pressed there, and on the studio's record by its hub, naming mbp.
+code=$(try -X POST "$(base mbp)/api/dockets/$SD/approve" -d "$seen")
+[ "$code" = 200 ] && jq -e '.answer == "approve" and .cleared' "$t/body" >/dev/null || fail "the approve from mbp: $code $(cat "$t/body")"
+[ "$(pressed)" = "$(jq -c '. + [{block: "block:agent-1", keys: ["1"]}]' <<<"$before")" ] || fail "not one 1 on the studio: $(pressed), was $before"
+api "$(base studio)/api/dockets/$SD" | jq -e '[.entries[] | select(.kind == "approval")] | length == 1 and (.[0] | .actor.type == "hub" and .data.decision == "approve" and .data.from == "fleet" and .data.node == "mbp" and .data.sent_by == {type: "person"} and .data.by == {type: "person"})' >/dev/null ||
+  fail "the approval on the studio's record: $(api "$(base studio)/api/dockets/$SD" | jq -c '[.entries[] | select(.kind == "approval")]')"
+grep -q "fleet: mbp answered a prompt on $SD (approve)" "$t/studio/hub.log" || fail "the studio didn't say who answered"
+until_ "mbp still shows the prompt: $(live_on_mbp)" shows '.state != "blocked"'
+# Typed into the studio's agent, on its record by its hub: never as the studio's owner.
+code=$(try -X POST "$(base mbp)/api/dockets/$SD/send" -d '{"text": "from mbp: run lint too", "queue": true}')
+[ "$code" = 200 ] || fail "a message from mbp to the studio's agent: $code $(cat "$t/body")"
+jq -e '[.pasted[] | select(.block == "block:agent-1" and (.text | contains("from mbp: run lint too")))] | length == 1' "$t/studio/rex.json" >/dev/null || fail "not typed in on the studio"
+api "$(base studio)/api/dockets/$SD" | jq -e '[.entries[] | select(.body == "from mbp: run lint too")] | length == 1 and (.[0] | .actor.type == "hub" and .data.via == "prompt" and .data.node == "mbp")' >/dev/null ||
+  fail "the message on the studio's record: $(api "$(base studio)/api/dockets/$SD" | jq -c '[.entries[] | select(.body == "from mbp: run lint too")]')"
+# No question waits: refused there.
+code=$(try -X POST "$(base mbp)/api/dockets/$SD/pick" -d '{"action": "option", "n": 1}')
+[ "$code" = 409 ] && jq -e '.error | test("^studio: The agent isn.t waiting on a question")' "$t/body" >/dev/null || fail "a pick with no question: $code $(cat "$t/body")"
+[ "$(db mbp "SELECT COUNT(*) FROM fleet_writes WHERE via = 'answer' AND outcome = 'sent'")" = 2 ] || fail "answers counted: $(db mbp "SELECT kind, outcome FROM fleet_writes WHERE via = 'answer'")"
+until_ "mbp doesn't hold the studio's answers: $(diff <(heads mbp) <(heads studio) | head -3)" same_heads
+# Asked without a signature, the studio answers nothing.
+code=$(try -X POST "$(base studio)/fleet/v1/answer" -d "{\"docket\": \"$SD\", \"action\": \"send\", \"text\": \"unsigned\"}")
+[ "$code" = 401 ] || fail "an unsigned answer: $code $(cat "$t/body")"
+# Asleep: said plainly, nothing queued, and its agents no longer shown.
+stop studio
+code=$(try -X POST "$(base mbp)/api/dockets/$SD/deny" -d "$seen")
+[ "$code" = 503 ] && jq -e '.error | startswith("studio is asleep, or off the network: nothing was sent")' "$t/body" >/dev/null || fail "a deny while the studio is down: $code $(cat "$t/body")"
+until_ "mbp still shows the studio's agents while it's asleep: $(live_on_mbp)" sh -c "[ \"\$(curl -fsS -H 'x-wheelhouse: 1' $(base mbp)/api/state | jq -c --arg d $SD '.dockets[] | select(.id == \$d) | .live')\" = null ]"
+start studio || fail "the studio didn't start again"
+until_ "mbp doesn't show the studio's agent again" shows '.state != null'
+# Taken back: mbp refuses again, saying how.
+api -X POST "$(base studio)/api/settings" -d '{"fleet": {"answer": []}}' >/dev/null || fail "fleet.answer emptied on the studio"
+until_ "mbp still thinks it may answer: $(live_on_mbp)" shows '(.answerable | not) and (.steer | not)'
+code=$(try -X POST "$(base mbp)/api/dockets/$SD/send" -d '{"text": "after"}')
+[ "$code" = 409 ] && jq -e '.error | test("add mbp to fleet.answer")' "$t/body" >/dev/null || fail "a send once taken back: $code $(cat "$t/body")"
+ok "$SD's prompt shown on mbp, refused until the studio took answers, a stale one refused there, approved and typed into by the studio's hub naming mbp; asleep said plainly; taken back"
+
 step "a duplicate, a lost cursor, a journal started again: dropped, or repaired from the inventory"
 for c in 0 999999999; do
   stop studio

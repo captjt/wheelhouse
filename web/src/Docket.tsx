@@ -1202,6 +1202,13 @@ function ActivityLine({ e, d, entries, owner, me, onOpen, onCheck }: ActivityPro
         const verb = data.replies_to ? `replied to #${data.replies_to}` : data.to === "me" ? `wrote to you${data.subject ? ` · ${data.subject}` : ""}` : `wrote to ${data.to}`;
         return comment(e.actor.type === "agent" ? <AppAvatar app={String(e.actor.id).split("@")[0]} size={18} /> : you, writer, verb, e.body || "", e.actor.type === "person" ? "you" : "");
       }
+      // Another Mac's words: its sending, its delivery as the agent took it,
+      // or words that may be its. Never yours.
+      if (data.via === "prompt" && (data.from === "fleet" || data.from === "unsure")) {
+        const node = String(data.node || "Another Mac");
+        if (data.from === "unsure") return comment(hubA, "Wheelhouse", `asked ${agent}, perhaps in another Mac's words`, e.body || "");
+        return data.delivered ? comment(hubA, `${node}'s message`, `reached ${agent}`, e.body || "") : comment(hubA, node, `asked ${agent}`, e.body || "");
+      }
       if (data.via === "prompt") {
         // The images' paths are for the agent; the thumbnails are just above, where they were kept.
         const p = splitImageBlock(e.body || "");
@@ -1307,13 +1314,15 @@ function ActivityLine({ e, d, entries, owner, me, onOpen, onCheck }: ActivityPro
       if (data.what === "post-review") return sys(you, <><b>{youName}</b> approved posting round {data.round}'s review</>, "approved");
       if (data.kind === "review")
         return sys(you, <><b>{youName}</b> {data.decision === "post" ? "posted" : "dismissed"} the review{e.body ? <>: {e.body}</> : null}{data.url ? <> · <a className="act-link" href={data.url} target="_blank" rel="noreferrer">on GitHub</a></> : null}</>, data.decision === "post" ? "approved" : "denied");
+      // From another Mac: its name, never yours.
+      const fromMac = data.from === "fleet" ? String(data.node || "Another Mac") : null;
       if (data.decision === "answer")
-        return sys(you, <><b>{youName}</b> answered {agent}'s question{e.body ? <>: {e.body}</> : null}</>, "approved");
+        return sys(fromMac ? hubA : you, <><b>{fromMac ?? youName}</b> answered {agent}'s question{e.body ? <>: {e.body}</> : null}</>, "approved");
       const ok = data.decision === "approve";
       return sys(
-        you,
+        fromMac ? hubA : you,
         <>
-          <b>{youName}</b> {ok ? "approved" : "denied"} {agent}'s {data.kind || "prompt"}
+          <b>{fromMac ?? youName}</b> {ok ? "approved" : "denied"} {agent}'s {data.kind || "prompt"}
           {e.body ? <>: <span className="act-path">{e.body}</span></> : null}
         </>,
         ok ? "approved" : "denied",

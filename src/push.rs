@@ -70,8 +70,9 @@ pub async fn run(shared: Shared) {
         if kind != "needs" && kind != "review" && kind != "build" && kind != "turn" && !(kind == "message" && ev["to"] == "me") {
             continue;
         }
-        // rex-inbox pushes prompts and failures while it runs.
-        if kind == "needs" && crate::notify::rex_inbox_running() {
+        // rex-inbox pushes this Mac's prompts and failures while it runs;
+        // it can't see another Mac's.
+        if kind == "needs" && ev["node"].is_null() && crate::notify::rex_inbox_running() {
             continue;
         }
         let shared = shared.clone();

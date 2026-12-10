@@ -32,6 +32,7 @@ pub fn enabled() -> bool {
 pub async fn run(shared: Shared) {
     let mut rx = shared.lock().events.subscribe();
     let mut recent: VecDeque<Instant> = VecDeque::new();
+    let mut recent_peers: std::collections::HashMap<String, VecDeque<Instant>> = std::collections::HashMap::new();
     loop {
         let ev = match rx.recv().await {
             Ok(ev) => ev,
@@ -45,10 +46,15 @@ pub async fn run(shared: Shared) {
         if kind != "needs" && kind != "review" && kind != "build" && kind != "turn" && !(kind == "message" && ev["to"] == "me") {
             continue;
         }
-        if kind == "needs" && rex_inbox_running() {
+        // rex-inbox says this Mac's own prompts; it can't see another Mac's.
+        let peer = kind == "needs" && ev["node"].is_string();
+        if kind == "needs" && !peer && rex_inbox_running() {
             continue;
         }
         let shared = shared.clone();
+        // Another Mac's have their own budget: they never crowd out this Mac's.
+        // Each peer's own: one can't crowd out another either.
+        let recent = if peer { recent_peers.entry(ev["node"].as_str().unwrap_or_default().to_string()).or_default() } else { &mut recent };
         while recent.front().is_some_and(|t| t.elapsed() > WINDOW) {
             recent.pop_front();
         }
@@ -120,6 +126,34 @@ pub fn still_due(shared: &Shared, ev: &Value) -> Option<Note> {
     let core = shared.lock();
     let base = "";
     match ev["type"].as_str()? {
+        // Another Mac's agent, as its hub said (`fleet::answer`).
+        "needs" if ev["node"].is_string() => {
+            let docket = ev["docket"].as_str()?.to_string();
+            let l = crate::fleet::answer::live_of(&core, &docket, ev["block"].as_str()?)?;
+            if l.state != ev["what"].as_str()? || l.since.as_deref() != ev["updated_at"].as_str() {
+                return None;
+            }
+            let title = core.store.state(&docket).ok()??.title;
+            let app = crate::mirror::app_name(&l.app).to_string();
+            let node = ev["node"].as_str()?;
+            let what = if l.state == "error" { "failed".to_string() } else { l.kind.clone().map(|k| format!("waits on you ({k})")).unwrap_or("waits on you".into()) };
+            Some(Note {
+                title: format!("{app} on {node} {what}"),
+                subtitle: format!("{docket} · {title}"),
+                // Nothing hidden from you in what another Mac said.
+                body: l.msg.as_deref().unwrap_or_default().chars().filter(|c| !crate::approve::hidden(*c)).collect(),
+                path: format!("{base}/#/d/{docket}"),
+                group: format!("wh-{docket}"),
+                kind: "needs",
+                docket: Some(docket),
+                message: None,
+                key: None,
+                sound: if l.state == "error" { "task.error" } else { "input.required" },
+                // Approve and Deny on the banner only when its hub takes them
+                // from this Mac, and the prompt is shown whole.
+                seen: if l.short { serde_json::json!({ "record": l.record, "updated_at": l.since, "msg": l.msg, "block": l.block }) } else { Value::Null },
+            })
+        }
         "needs" => {
             let block = ev["block"].as_str()?;
             let p = core.mirror.panes.get(block)?;

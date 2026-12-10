@@ -206,6 +206,12 @@ struct ActivityRow: View {
                 let verb = data["replies_to"].int.map { "replied to #\($0)" } ?? (data["to"].str == "me" ? "wrote to you\(data["subject"].str.map { " · \($0)" } ?? "")" : "wrote to \(data["to"].str ?? "")")
                 return .comment(writerAvatar, writer, verb, e.body ?? "", e.actorType == "person" ? "you" : nil)
             }
+            // Another Mac's words, or words that may be its: never yours.
+            if data["via"].str == "prompt", data["from"].str == "fleet" || data["from"].str == "unsure" {
+                let node = data["node"].str ?? "Another Mac"
+                if data["from"].str == "unsure" { return .comment(.hub, "Wheelhouse", "asked \(agent), perhaps in another Mac's words", e.body ?? "", nil) }
+                return data["delivered"].bool ? .comment(.hub, "\(node)'s message", "reached \(agent)", e.body ?? "", nil) : .comment(.hub, node, "asked \(agent)", e.body ?? "", nil)
+            }
             if data["via"].str == "prompt" { return .comment(you, youName, "asked \(agent)", e.body ?? "", "you") }
             // A comment on a diff's lines (src/comments.rs): where, what it says, and the code it's on.
             if data["via"].str == "diff", data["diff"].object != nil {
@@ -302,9 +308,12 @@ struct ActivityRow: View {
                 let posted = data["decision"].str == "post"
                 return sys(you, [.b(youName), .t(posted ? " posted the review" : " dismissed the review"), .t(e.body.map { ": \($0)" } ?? ""), data["url"].str.map { .link(" · on GitHub", URL(string: $0)) } ?? .t("")], posted ? "approved" : "denied")
             }
-            if data["decision"].str == "answer" { return sys(you, [.b(youName), .t(" answered \(agent)'s question"), .t(e.body.map { ": \($0)" } ?? "")], "approved") }
+            // From another Mac: its name, never yours.
+            let decider = data["from"].str == "fleet" ? (data["node"].str ?? "Another Mac") : youName
+            let avatar: Avatar = data["from"].str == "fleet" ? .hub : you
+            if data["decision"].str == "answer" { return sys(avatar, [.b(decider), .t(" answered \(agent)'s question"), .t(e.body.map { ": \($0)" } ?? "")], "approved") }
             let ok = data["decision"].str == "approve"
-            return sys(you, [.b(youName), .t(" \(ok ? "approved" : "denied") \(agent)'s \(data["kind"].str ?? "prompt")"), e.body.map { .mono(": \($0)") } ?? .t("")], ok ? "approved" : "denied")
+            return sys(avatar, [.b(decider), .t(" \(ok ? "approved" : "denied") \(agent)'s \(data["kind"].str ?? "prompt")"), e.body.map { .mono(": \($0)") } ?? .t("")], ok ? "approved" : "denied")
         case "artifact":
             // Shown already, with what was said, by the entry that carried it.
             if DocketImage.hiddenInActivity(e, carried: carriedImages) { return .none }

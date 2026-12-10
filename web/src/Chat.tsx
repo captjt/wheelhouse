@@ -46,7 +46,16 @@ function itemsOf(entries: EntryView[], dk: Docket): Item[] {
         break;
       }
       case "note":
-        if (d.via === "prompt") out.push({ t: "you", seq: e.seq, at: e.at, text: e.body || "" });
+        // Another Mac's words, or words that may be its: never yours.
+        if (d.via === "prompt" && (d.from === "fleet" || d.from === "unsure"))
+          out.push({
+            t: "sys",
+            seq: e.seq,
+            at: e.at,
+            text: `${d.from === "unsure" ? "Perhaps another Mac's words" : d.delivered ? `${d.node || "Another Mac"}'s message reached the agent` : `From ${d.node || "another Mac"}${d.maybe ? " (it may not have gone in)" : ""}`}:\n${e.body || ""}`,
+            tone: "peer",
+          });
+        else if (d.via === "prompt") out.push({ t: "you", seq: e.seq, at: e.at, text: e.body || "" });
         else if (d.message && e.actor.type === "agent") out.push({ t: "agent", seq: e.seq, at: e.at, text: `${d.subject ? `**${d.subject}**\n\n` : ""}${e.body || ""}`, app: agentApp, who });
         else if (e.actor.type === "person" && d.via === "diff" && d.diff) out.push({ t: "you", seq: e.seq, at: e.at, text: `On \`${commentPlace(d.diff)}\`: ${e.body || ""}`, note: true });
         else if (e.actor.type === "person" && !d.message) out.push({ t: "you", seq: e.seq, at: e.at, text: e.body || "", note: true });
@@ -69,10 +78,10 @@ function itemsOf(entries: EntryView[], dk: Docket): Item[] {
       case "approval":
         if (!d.what && !d.kind) break;
         if (d.decision === "answer") {
-          out.push({ t: "sys", seq: e.seq, at: e.at, text: `You answered${e.body ? `: ${e.body}` : ""}` });
+          out.push({ t: "sys", seq: e.seq, at: e.at, text: `${d.from === "fleet" ? String(d.node || "Another Mac") : "You"} answered${e.body ? `: ${e.body}` : ""}` });
           break;
         }
-        out.push({ t: "sys", seq: e.seq, at: e.at, text: `You ${d.decision === "approve" ? "approved" : "denied"} ${d.kind || "a prompt"}${e.body ? `: ${e.body}` : ""}` });
+        out.push({ t: "sys", seq: e.seq, at: e.at, text: `${d.from === "fleet" ? String(d.node || "Another Mac") : "You"} ${d.decision === "approve" ? "approved" : "denied"} ${d.kind || "a prompt"}${e.body ? `: ${e.body}` : ""}` });
         break;
       case "artifact":
         out.push({ t: "file", seq: e.seq, at: e.at, e });

@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 
 use rusqlite::OptionalExtension;
 
+use super::answer;
 use super::link;
 use super::store as fs;
 use super::wire::{self, Refusal, Req};
@@ -31,6 +32,8 @@ pub fn routes() -> Router<Shared> {
         .route("/fleet/v1/strands/{docket}/{node}", get(strand))
         .route("/fleet/v1/blobs/{hex}", get(blob))
         .route("/fleet/v1/messages", post(message))
+        .route("/fleet/v1/agents", get(agents))
+        .route("/fleet/v1/answer", post(answer))
         .route("/fleet/v1/pair/keys", post(pair_keys))
         .route("/fleet/v1/pair/log", post(pair_log))
         .route("/api/fleet/init", post(init))
@@ -106,9 +109,156 @@ fn signed(shared: &Shared, method: &Method, uri: &Uri, h: &HeaderMap, body: &[u8
 }
 
 async fn hello(State(shared): State<Shared>, method: Method, uri: Uri, h: HeaderMap) -> Answer {
-    signed(&shared, &method, &uri, &h, b"")?;
+    let from = signed(&shared, &method, &uri, &h, b"")?;
     let core = shared.lock();
-    link::hello(&core).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"))).and_then(ok)
+    let mut v = link::hello(&core).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    // Whether this hub takes answers from the one asking.
+    v["answers"] = json!(answer::takes_from(&core, &from));
+    ok(v)
+}
+
+#[derive(Deserialize)]
+struct AgentsQ {
+    /// The mark of the answer the peer has: this waits for another.
+    #[serde(default)]
+    since: Option<String>,
+    #[serde(default)]
+    wait: Option<u64>,
+}
+
+/// The agents on the dockets this hub serves, live, and whether it takes
+/// answers from the peer asking: at once when they differ from what the
+/// peer has (`since`), else as soon as they change, or at `wait` seconds.
+async fn agents(State(shared): State<Shared>, method: Method, uri: Uri, h: HeaderMap, Query(q): Query<AgentsQ>) -> Answer {
+    let from = signed(&shared, &method, &uri, &h, b"")?;
+    let wait = q.wait.unwrap_or(0).min(30);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(wait);
+    loop {
+        let (v, mark, mut events) = {
+            let core = shared.lock();
+            let events = core.events.subscribe();
+            let agents = answer::own_agents(&core).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+            let answers = answer::takes_from(&core, &from);
+            let mark = answer::mark(answers, &agents);
+            (json!({ "answers": answers, "agents": agents, "mark": mark }), mark, events)
+        };
+        if q.since.as_deref() != Some(mark.as_str()) || tokio::time::Instant::now() >= deadline {
+            return ok(v);
+        }
+        let moved = async {
+            loop {
+                match events.recv().await {
+                    Ok(e) if matches!(e["type"].as_str(), Some("live" | "fleet" | "docket")) => return,
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => return,
+                    Err(_) => std::future::pending::<()>().await,
+                }
+            }
+        };
+        if tokio::time::timeout_at(deadline, moved).await.is_err() {
+            return ok(v);
+        }
+    }
+}
+
+/// An answer to one of this hub's agents from a peer it takes them from
+/// (`fleet.answer`): the same guards as from this Mac's own app, on a
+/// docket it serves the peer, written on the record by this hub, naming
+/// the peer and who on it sent it.
+async fn answer(State(shared): State<Shared>, method: Method, uri: Uri, h: HeaderMap, body: Bytes) -> Answer {
+    if body.len() > answer::MAX_ASK {
+        return Err(fail(StatusCode::PAYLOAD_TOO_LARGE, "an answer of at most 64 KB"));
+    }
+    let from = signed(&shared, &method, &uri, &h, &body)?;
+    let req: Value = serde_json::from_slice(&body).map_err(|_| fail(StatusCode::BAD_REQUEST, "not JSON"))?;
+    let docket = req["docket"].as_str().unwrap_or_default().to_string();
+    let action = req["action"].as_str().unwrap_or_default().to_string();
+    {
+        let core = shared.lock();
+        let me = core.fleet.node().unwrap_or("this Mac").to_string();
+        if !answer::takes_from(&core, &from) {
+            return Err(fail(StatusCode::FORBIDDEN, answer::not_taken(&me, &from)));
+        }
+        // Only a docket of this Mac's it serves the peer; the same answer
+        // for one that isn't as for one that doesn't exist.
+        let served = answer::AgentsServed::now(&core).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+        if !served.has(&core, &docket) || core.store.state(&docket).ok().flatten().is_none() {
+            return Err(fail(StatusCode::NOT_FOUND, format!("nothing at {docket} is served here")));
+        }
+    }
+    if !answer::ACTIONS.contains(&action.as_str()) {
+        return Err(fail(StatusCode::BAD_REQUEST, format!("an answer of kind {action:?}: one of {}", answer::ACTIONS.join(", "))));
+    }
+    // Typed into an agent: nothing in it that doesn't show, checked before anything else.
+    if action == "send" && req["text"].as_str().is_some_and(|t| !crate::approve::plain(Some(t))) {
+        return Err(fail(StatusCode::BAD_REQUEST, "That message has characters in it that don't show, so it isn't typed into the pane. Nothing was sent."));
+    }
+    if action == "send"
+        && let Some(why) = req["text"].as_str().and_then(answer::a_command)
+    {
+        return Err(fail(StatusCode::BAD_REQUEST, why));
+    }
+    // The pane it's for: named once, at the top or in what it answers.
+    let named = [&req["block"], &req["seen"]["block"], &req["act"]["block"]].into_iter().filter(|b| !b.is_null()).collect::<Vec<_>>();
+    if named.windows(2).any(|w| w[0] != w[1]) {
+        return Err(fail(StatusCode::BAD_REQUEST, "an answer names one pane"));
+    }
+    let block = match named.first().copied().unwrap_or(&Value::Null) {
+        Value::Null => None,
+        Value::String(b) if b.len() <= 200 && !b.chars().any(char::is_control) => Some(b.clone()),
+        _ => return Err(fail(StatusCode::BAD_REQUEST, "a pane is named by its block id")),
+    };
+    // The pane, pinned now: one the docket tracks, never one that was on it
+    // once and was left open (a shell where an agent ran).
+    let block = {
+        let core = shared.lock();
+        let st = core.store.state(&docket).ok().flatten().ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("nothing at {docket} is served here")))?;
+        let b = crate::agents::pane_on(&core, &st, block.as_deref()).map_err(|e| fail(StatusCode::CONFLICT, e))?;
+        if crate::agents::docket_of(&core, &b).as_deref() != Some(docket.as_str()) {
+            return Err(fail(StatusCode::CONFLICT, format!("{docket}'s agent isn't on it now. Nothing was sent.")));
+        }
+        Some(b)
+    };
+    let via = answer::Via { node: from.clone(), by: said_by(&req["by"]) };
+    // Refused before anything went in; or perhaps in (a 502: the other Mac
+    // says it can't tell).
+    let refused = |e: anyhow::Error| {
+        let status = if e.downcast_ref::<answer::MaybeIn>().is_some() { StatusCode::BAD_GATEWAY } else { StatusCode::CONFLICT };
+        fail(status, format!("{e:#}"))
+    };
+    let bad_shape = |what: &str| fail(StatusCode::BAD_REQUEST, format!("an answer's {what} isn't one this hub reads"));
+    let v = match action.as_str() {
+        "approve" | "deny" => {
+            let mut seen: crate::approve::Seen = serde_json::from_value(req["seen"].clone()).map_err(|_| bad_shape("prompt"))?;
+            seen.block = block.clone();
+            let v = crate::approve::answer(&shared, &docket, action == "approve", &seen, Some(&via)).await.map_err(refused)?;
+            say!("fleet: {from} answered a prompt on {docket} ({action})");
+            v
+        }
+        "picker" => crate::picker::current(&shared, &docket, block.as_deref()).await.map_err(refused)?,
+        "pick" => {
+            let mut act: crate::picker::Act = serde_json::from_value(req["act"].clone()).map_err(|_| bad_shape("answer"))?;
+            act.block = block.clone();
+            let v = crate::picker::answer(&shared, &docket, &act, Some(&via)).await.map_err(refused)?;
+            say!("fleet: {from} answered a question on {docket}");
+            v
+        }
+        "send" => {
+            let text = req["text"].as_str().ok_or_else(|| bad_shape("message"))?.to_string();
+            let send = crate::server::SendReq { text, queue: false, block, steer: req["steer"] == true };
+            crate::server::send_to(&shared, docket.clone(), send, Some(&via)).await.map(|j| j.0).map_err(|(s, j)| fail(s, j.0["error"].as_str().unwrap_or("refused")))?
+        }
+        "screen" => {
+            let mut v = crate::server::screen_of(&shared, &docket, block.as_deref()).await.map(|j| j.0).map_err(|(s, j)| fail(s, j.0["error"].as_str().unwrap_or("refused")))?;
+            // Only text, and only its end, leaves this Mac.
+            if let Some(t) = v["text"].as_str().map(answer::screen_text) {
+                v["text"] = json!(t);
+            }
+            v
+        }
+        _ => unreachable!("checked above"),
+    };
+    ok(v)
 }
 
 #[derive(Deserialize)]
@@ -299,14 +449,28 @@ fn said_by(v: &Value) -> Value {
             let app = v["app"].as_str().filter(|a| !a.is_empty() && a.len() <= 40 && a.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')).unwrap_or("agent");
             json!({ "type": "agent", "app": app })
         }
-        _ => json!({ "type": "person" }),
+        Some("person") => json!({ "type": "person" }),
+        // What it didn't say, or said in a way this hub doesn't know.
+        _ => json!({ "type": "unknown" }),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn who_a_peer_says_sent_it_is_unknown_unless_it_says() {
+    assert_eq!(said_by(&json!({ "type": "person" })), json!({ "type": "person" }));
+    assert_eq!(said_by(&json!({ "type": "agent", "app": "claude-code\u{202E}" })), json!({ "type": "agent", "app": "agent" }));
+    for v in [Value::Null, json!({}), json!({ "type": "root" }), json!("person")] {
+        assert_eq!(said_by(&v), json!({ "type": "unknown" }), "{v}");
+    }
+    assert_eq!(by_words("mbp", &json!({ "type": "unknown" })), "from mbp, which didn't say who");
 }
 
 fn by_words(node: &str, by: &Value) -> String {
     match by["type"].as_str() {
         Some("agent") => format!("from an agent ({}) on {node}", by["app"].as_str().unwrap_or("agent")),
-        _ => format!("from you, on {node}"),
+        Some("person") => format!("from you, on {node}"),
+        _ => format!("from {node}, which didn't say who"),
     }
 }
 

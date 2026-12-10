@@ -388,17 +388,115 @@ peer then:
 - leaves Herdr machines reached at those names out of what it follows, so
   it never hooks, approves or pastes into their terminals.
 
-So a docket of the other Mac's has no panes here. Approve, deny, a
-question's pick, and typing into its agent are refused on this Mac,
-plainly ("S-4 is studio's: its agents run there, so its prompts are
-answered … from studio's Wheelhouse app"), and its waiting prompts don't
-show here: answer them in that Mac's own app. This Mac shows the docket
-and its record, read only, and a note on it goes to that Mac live.
+So a docket of the other Mac's has no panes here. Its hub tells this one
+what its agents are doing (see "Answering from the other Mac"), and only
+it acts on them. This Mac shows the docket and its record, read only, and
+a note on it goes to that Mac live.
 
 `fleet_servers` is kept, so a hub that starts again stays off them before
 it hears from its peer. A name a hub has as its own is never taken from it
 by a peer's word. A peer can only make this hub keep off a server, never
 act on one.
+
+## Answering from the other Mac
+
+Each hub tells its peers what the agents on the dockets it serves them are
+doing (`/fleet/v1/agents`): the prompt one waits on, a failure, a turn
+finished. The peer asks as a long poll, which answers as soon as that
+changes. The other Mac shows them with those dockets: in its Inbox, on the
+docket, as a Mac notification and a push to your phone, while rex-inbox
+runs too (it sees only this Mac's). At most 5 from one Mac in 30 seconds,
+with a budget of their own, so they never crowd out this Mac's; one held
+back is said when there's room, while it still waits. Each prompt is said
+once, even across a moment the other Mac couldn't be reached. Each is
+checked as it comes in: only that Mac's own dockets that this one holds.
+Its words are shown as text only; a prompt with anything hidden in it, or
+over 64 KB (shown cut), isn't answered from here. While the Mac that runs
+them is asleep, they aren't shown.
+
+A memory docket is never one of them, even when it's served (the default
+serves every repo's): serving memory serves its record, not an agent that
+joined it.
+
+Approving, denying, picking a question's answer, reading the pane and
+typing into its agent stay with the hub of the Mac that runs it. From the
+other Mac they're sent to that hub live (`/fleet/v1/answer`), and only
+when it takes them: `fleet.answer` (Settings → Hub) names the Macs that
+may, and it's empty unless you set it. Until then the other Mac refuses
+them and says how ("S-4 is studio's: its agents run there … To answer them
+here too, add mbp to fleet.answer in studio's settings"), and shows its
+prompts without Approve or Deny.
+
+The hub that runs the agent checks an answer as it checks one from its own
+app, and more:
+
+- **From a Mac it names**, signed by that Mac's hub key, and taken once:
+  the same request again is refused, after a restart too (`fleet_seen`).
+- **On a docket of its own that it serves** that Mac, never a memory
+  docket. Any other docket, or one that doesn't exist, gets the same answer. The pane is one that
+  docket tracks now: never one an agent left open (a shell where it ran).
+  Both are checked again right before a key goes in.
+- **The prompt you saw**: the same one, still waiting, the only one in
+  the pane, read from its runtime now, with nothing in its text that
+  doesn't show. A question's answer, likewise, against the screen now; a
+  question with anything hidden in it isn't answered from the other Mac,
+  and what its hub says back keeps only each action's own fields, as text.
+  One answer per pane at a time.
+- **A message isn't queued**: an agent at work is said to be busy, as it
+  would be on its own Mac. Its text can't hide characters either, and
+  can't start with `!`, `/` or `#` (see "No commands from the other Mac").
+- **The screen goes as text only**: every escape sequence (colors, cursor
+  moves, titles, links) and control character taken out, and characters
+  that change how text shows, and only its last 64 KB. The Mac that shows
+  it does the same again, so nothing in a pane's bytes reaches its app as
+  anything but text.
+
+It writes each answer on the docket's record itself (a `hub` entry), never
+with its owner key, naming the Mac it came from and who sent it there
+(`from: fleet`, `node`, `sent_by`). `sent_by` is the sending hub's
+unverified claim: `person`, an `agent` with its app, or `unknown` when it
+says neither. Today that hub always says `person`: an answer comes through
+its API, which the apps call and which can't tell an agent from you, just
+as a local approve through the API is recorded. It isn't proof that a
+person pressed anything. An approval's or a question's answer's `by` is
+that claim too, not this Mac's owner, and an agent's brief says it came
+from that Mac.
+
+A message typed into an agent names the Mac it came from as well: the
+hub writes its sending when it's typed, or as perhaps not gone in when
+typing it failed after the text may have gone in. It also keeps the
+message in its store (`fleet_typed`) for 6 hours, by time alone: no turn,
+session, restart or docket change lets it go sooner. Every prompt the
+agent reports is written, and any doubt goes to the other Mac, never to
+you:
+
+- A prompt in its words, the first time: written by the hub as delivered
+  from that Mac (`from: fleet`, `delivered`), pointing at the note of its
+  sending (`sent`). So a delivered message is on the record twice, each
+  entry saying what it is. When the agent reports it before its sending
+  is written, the delivery comes first, with nothing to point at. One
+  whose sending wasn't written at all is still the other Mac's.
+- The same words again within the 6 hours, or a prompt holding its lines
+  (joined with another by the harness): written by the hub marked
+  `from: unsure`, since it may be the other Mac's or yours. Never dropped.
+- The cost: your own words identical to such a message within the 6
+  hours are labelled `unsure`, or, if the agent never took the message
+  (a steer it dropped, one that never went in), written as its delivery.
+  Either way the record says it's from, or may be from, the other Mac.
+- The store failing doesn't fail a prompt or a turn's end: it's logged,
+  and the prompt is written as it would be with no other Mac.
+
+The Mac that sends an answer never queues it. When the other hub isn't
+reached, you're told it's asleep and that nothing was sent. When it took
+the request and then didn't answer in time, failed on its side, broke
+off, or says a key may have gone in before something failed, you're told
+it can't be said whether it went in, so look before you answer again.
+What the other hub refused comes back in its words ("studio: The prompt
+changed since you saw it…"). Each answer that acts is counted in `fleet_writes` (`via: answer`)
+with what became of it. A read (a question's options, the screen) isn't.
+
+Only those go across. Starting an agent on the other Mac, focusing its
+pane, or taking back a message queued there is done in that Mac's app.
 
 ## Leaving
 
@@ -412,15 +510,9 @@ follows its panes again as a Rex host.
 
 ## Pairing the MacBook Pro and the Studio
 
-**Don't pair the real Macs yet.** Wait for forwarded answers, the next
-slice: approve, deny, pick and paste on a Studio docket from the MacBook
-Pro's app, sent live to the Studio's hub (which opts in with
-`fleet.answer`). Until then the Studio stays a Rex host of the MacBook
-Pro's hub, as it is today, so its prompts are answered where you answer
-them now.
-
-The run on the two real Macs, once both have a build with phase 3 and
-forwarded answers.
+The run on the two real Macs, once both have a build with forwarded
+answers. Until you pair them, the Studio stays a Rex host of the MacBook
+Pro's hub, as it is today.
 
 1. **Both Macs on the same Tailscale user**: `tailscale status` on each
    shows the same login. On each, `wh web --publish` and note its address
@@ -446,22 +538,49 @@ forwarded answers.
 8. **What to serve**: unset, each Mac serves `memory:*`, every repo's
    memory and nothing else. Add `owner/name` for a repo whose review
    dockets should go, only where that's allowed, or `*` for all of this
-   Mac's dockets.
-9. **Check** on both: `wh fleet` shows the other reached, no skew, no
-   strands stopped; the same docket shows the same head on both
-   (`wh verify` prints them); a note on an `S-` docket from the MacBook Pro
-   lands on the Studio; the MacBook Pro's log says it stopped following
-   Rex on the Studio, and the Studio is gone from where it starts agents.
-10. **To undo**: `wh fleet leave --drop` on each, then `wh verify`. See
+   Mac's dockets. With the default, none of the Studio's agent dockets are
+   served, so the MacBook Pro sees none of its agents and has nothing to
+   answer. For the Studio's agents to show and be answered from the
+   MacBook Pro, the Studio serves their dockets: today that's `*`
+   (`wh settings set fleet.serve '["*"]'` on the Studio), as an agent's
+   docket names no repo on the record (see "What each Mac serves").
+   **What `*` gives the MacBook Pro**: a copy of every docket the Studio
+   numbers (`S-`): agents' prompts and turns, notes, decisions, intents,
+   attached files, review dockets and what reviewers wrote, all of every
+   repo the Studio works in, kept on the MacBook Pro's disk, and the live
+   state of its agents. Not its workspaces' (`ACME-`) dockets, its
+   settings, or its keys. Set it only where every repo the Studio works on
+   may be kept on the MacBook Pro.
+9. **Answers from the MacBook Pro**: on the Studio, `wh settings set
+   fleet.answer '["mbp"]'`. Its log says "fleet: mbp may answer this
+   Mac's prompts". From then on, the MacBook Pro's hub may approve, deny
+   and answer the Studio's agents' prompts, read their screens, and type
+   into them, on the dockets the Studio serves it: give it to a Mac you'd
+   let sit at the Studio. `fleet.answer '[]'` takes it back at once, and
+   so do settings that can't be read, till they can.
+10. **Check** on both: `wh fleet` shows the other reached, no skew, no
+    strands stopped; the same docket shows the same head on both
+    (`wh verify` prints them); a note on an `S-` docket from the MacBook Pro
+    lands on the Studio; the MacBook Pro's log says it stopped following
+    Rex on the Studio, and the Studio is gone from where it starts agents.
+11. **Check an answer**: start an agent on the Studio, on a served
+    docket, and have it ask for a permission. It shows in the MacBook
+    Pro's Inbox, and a notification comes with Approve. Approve it there:
+    the Studio's log says "fleet: mbp answered a prompt on S-…", and the
+    docket's record has the approval, written by the Studio's hub with
+    `node: mbp`.
+12. **To undo**: `wh fleet leave --drop` on each, then `wh verify`. See
     "Rolling back" for an older build.
 
 **Prompts change with pairing.** Before it, the MacBook Pro follows the
-Studio's Rex, so you approve the Studio's agents from the MacBook Pro's app,
-on your phone too. Once paired, the MacBook Pro lets go of the Studio's
-Rex: the Studio's agents' prompts show, and are approved, denied, picked
-and typed into, only in **the Studio's app**, at the Studio's address from
-step 1. Keep both addresses on your phone. The MacBook Pro's app refuses
-those on an `S-` docket and says so.
+Studio's Rex, so you approve the Studio's agents from the MacBook Pro's app
+as if they were its own. Once paired, the MacBook Pro lets go of the
+Studio's Rex, and the Studio's hub answers for its agents. With steps 8
+and 9, they show on the MacBook Pro (and your phone) as before, and an
+answer from there goes to the Studio's hub, which presses the keys. While
+the Studio is asleep they don't show, and an answer is refused as asleep.
+Without step 9, the MacBook Pro shows them but refuses to answer, and you
+answer in the Studio's own app, at its address from step 1.
 
 ## Every table, classed
 
@@ -499,10 +618,11 @@ moving work, "Working state off the record"):
 | `entries_journal` | Node-local | This store's last journal number: its own count, never a peer's |
 | `fleet_peers` | Node-local | Each peer and the cursor into its journal: disposable, made again from its inventory |
 | `fleet_halted` | Node-local | A peer's strand this hub stopped following (a fork), and why |
-| `fleet_writes` | Node-local | Each time this hub would have written to a peer's docket: the count phase 6 is decided on |
+| `fleet_writes` | Node-local | Each time this hub would have written to a peer's docket, or sent an answer to one's agent: the count phase 6 is decided on |
 | `fleet_servers` | Node-local | Runtime servers and the node each belongs to: a hub touches only its own |
 | `fleet_files` | Node-local | Which docket's entries name each file: made again from the entries, so a file goes only with a served docket |
 | `fleet_seen` | Node-local | Peers' requests that wrote here lately: none is taken twice, even across a restart |
+| `fleet_typed` | Node-local | Messages another Mac typed into a pane in the last 6 hours: a prompt in their words is never written as yours |
 
 The code holds the same list (`src/fleet/tables.rs`): a test fails on a
 table nobody classed, or one this page classes otherwise, and a hub logs
@@ -557,10 +677,26 @@ on, is for a later phase.
 - **The root stays on its Mac.** The fleet log is written only by the Mac
   that made the fleet; the root key's backup can't move that to another
   (see "Losing the Mac that holds the root").
-- **Prompts stay on their Mac.** Approve, deny, pick and typing into a
-  pane are done on the Mac that runs the agent, in its own app (see "Whose
-  panes"). Doing them from the other Mac would be a live call to that
-  Mac's hub, the only one that may act on its panes, and isn't built.
+- **Answers go one hop, live.** Approve, deny, a question's answer, the
+  screen and a message go from the other Mac only to the hub that runs
+  the agent, while it's awake, and only when its `fleet.answer` names that
+  Mac (see "Answering from the other Mac"). Nothing is queued for when it
+  wakes. Who sent an answer is the sending Mac's word: its hub signs the
+  request, and the apps on it answer as you.
+- **No commands from the other Mac.** A message it sends can't start with
+  what an agent acts on instead of reading:
+
+  | Starts with | Claude Code | Codex | Antigravity | Pi |
+  | --- | --- | --- | --- | --- |
+  | `!` | a shell command | a shell command | a shell command | a shell command |
+  | `/` | its commands (`/clear`, `/compact`) | its commands | its commands | its commands |
+  | `#` | a line for its memory | | | |
+
+  `@` only names a file for the agent to read, which it could anyway, and
+  is let through. Nor can it start as one of this Mac's own messages to
+  its agents (`[wheelhouse]`, `[rex-inbox]`). Sending a command from the
+  other Mac would be a feature of its own, with an explicit list of the
+  commands allowed.
 - **Ordinary dockets by repo.** `owner/name` serves a repo's memory and
   review dockets only (see "What each Mac serves").
 
