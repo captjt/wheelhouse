@@ -170,18 +170,7 @@ pub async fn pack(docket: &str, dir: &Path) -> Result<Option<Meta>> {
     std::fs::create_dir_all(pen_dir())?;
     // The changes not committed, as a commit on top of HEAD, through an
     // index of its own: the worktree's own index and files stay as they are.
-    let index = pen_dir().join(format!("{docket}.index"));
-    let _ = std::fs::remove_file(&index);
-    let idx = index.to_string_lossy().to_string();
-    let env = [("GIT_INDEX_FILE", idx.as_str())];
-    let snap = async {
-        git_env(&top, &["read-tree", "HEAD"], &env).await?;
-        git_env(&top, &["add", "-A"], &env).await?;
-        git_env(&top, &["write-tree"], &env).await
-    }
-    .await;
-    let _ = std::fs::remove_file(&index);
-    let tree = snap.context("reading the changes not committed")?;
+    let tree = tree_now(&top, &pen_dir().join(format!("{docket}.index"))).await.context("reading the changes not committed")?;
     let head_tree = git(&top, &["rev-parse", "HEAD^{tree}"]).await?;
     let ident =
         [("GIT_AUTHOR_NAME", "Wheelhouse"), ("GIT_AUTHOR_EMAIL", "wheelhouse@localhost"), ("GIT_COMMITTER_NAME", "Wheelhouse"), ("GIT_COMMITTER_EMAIL", "wheelhouse@localhost")];
@@ -253,12 +242,59 @@ async fn clone_of(shared: &Shared, repo: &str) -> Option<PathBuf> {
     None
 }
 
+/// What this Mac noted of a docket's work: a worktree it gave or took.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct Noted {
+    pub way: String,
+    pub path: String,
+    pub branch: String,
+    pub node: String,
+    pub head: String,
+    pub tip: String,
+    pub at: String,
+}
+
+/// Every worktree this Mac gave or took for `docket`, latest first.
+pub fn noted(core: &Core, docket: &str) -> Vec<Noted> {
+    let Ok(mut st) = core.store.conn().prepare("SELECT way, path, branch, node, head, tip, at FROM fleet_work WHERE docket = ?1 ORDER BY rowid DESC LIMIT 20") else {
+        return Vec::new();
+    };
+    st.query_map([docket], |r| Ok(Noted { way: r.get(0)?, path: r.get(1)?, branch: r.get(2)?, node: r.get(3)?, head: r.get(4)?, tip: r.get(5)?, at: r.get(6)? }))
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
+}
+
+/// The main checkout of the repo `dir` is a worktree of.
+async fn main_checkout(dir: &Path) -> Option<PathBuf> {
+    let common = PathBuf::from(git(dir, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).await.ok()?);
+    let top = if common.file_name().is_some_and(|n| n == ".git") { common.parent().map(Path::to_path_buf) } else { None };
+    top.filter(|t| t.is_dir())
+}
+
 /// Take a docket's work in, its pen passed here by `from`: fetch the
-/// bundle (when there is one) and make a fresh worktree of it beside this
-/// Mac's own clone. What became of it, in words.
+/// bundle (when there is one) and put it in this Mac's worktree it handed
+/// off, when that's exactly as it left it, else a fresh one beside its own
+/// clone. What became of it, in words.
 pub async fn receive(shared: &Shared, from: &str, docket: &str, m: &Meta) -> Result<String> {
     ensure!(crate::fleet::is_fleet(docket), "{docket:?} isn't a fleet docket");
-    let clone = clone_of(shared, &m.repo).await.ok_or_else(|| anyhow!("this Mac has no clone of {} it knows of: open it here once, then ask for the pen again", m.repo))?;
+    // The worktree this Mac handed off with the docket, if it's still there.
+    let kept = {
+        let core = shared.lock();
+        noted(&core, docket).into_iter().find(|n| n.way == "gave")
+    }
+    .filter(|g| Path::new(&g.path).is_absolute() && Path::new(&g.path).is_dir());
+    let kept = match kept {
+        Some(g) if crate::memory::repo_of_dir_now(Path::new(&g.path)).as_deref() == Some(m.repo.as_str()) => Some(g),
+        _ => None,
+    };
+    let clone = match &kept {
+        Some(g) => main_checkout(Path::new(&g.path)).await,
+        None => None,
+    };
+    let clone = match clone {
+        Some(c) => c,
+        None => clone_of(shared, &m.repo).await.ok_or_else(|| anyhow!("this Mac has no clone of {} it knows of: open it here once, then wh pen work {docket} --retry", m.repo))?,
+    };
     std::fs::create_dir_all(pen_dir())?;
     let file = pen_dir().join(format!("{docket}.from-{from}.bundle"));
     let _ = std::fs::remove_file(&file);
@@ -274,18 +310,45 @@ pub async fn receive(shared: &Shared, from: &str, docket: &str, m: &Meta) -> Res
         );
         std::fs::write(&file, &bytes)?;
     }
-    let r = take_in(&clone, docket, &file, m).await;
+    let r = take_in(&clone, docket, &file, m, kept.as_ref()).await;
     let _ = std::fs::remove_file(&file);
-    let (path, branch) = r?;
+    let (path, branch, back) = r?;
     note(&shared.lock(), docket, "took", &path, &branch, from, m)?;
     let was = m.branch.as_deref().map(|b| format!(" ({b} on {from})")).unwrap_or_default();
-    Ok(format!("{docket}'s work is in {} on {branch}{was}", path.display()))
+    let on = if branch.is_empty() { "detached".to_string() } else { format!("on {branch}") };
+    Ok(if back {
+        format!("{docket}'s work is back in {}, {on}, brought up to {from}'s{was}", path.display())
+    } else {
+        format!("{docket}'s work is in {} {on}{was}", path.display())
+    })
 }
 
-/// The git half of [`receive`], on this Mac's own clone: verify the
-/// bundle in a bare temp repo borrowing the clone's objects, take only the
-/// docket's ref, and make a fresh worktree on a branch of this Mac's own.
-async fn take_in(clone: &Path, docket: &str, file: &Path, m: &Meta) -> Result<(PathBuf, String)> {
+/// The git half of [`receive`], on this Mac's own clone: the bundle's one
+/// ref fetched in ([`fetch_in`]), then put in the worktree handed off
+/// (`kept`) when it's exactly as it left, else a fresh worktree on a
+/// branch of this Mac's own. The worktree, its branch, and whether it was
+/// the one kept.
+async fn take_in(clone: &Path, docket: &str, file: &Path, m: &Meta, kept: Option<&Noted>) -> Result<(PathBuf, String, bool)> {
+    let r = work_ref(docket);
+    let done = async {
+        fetch_in(clone, docket, file, m).await?;
+        if let Some(g) = kept
+            && let Some(b) = put_back(Path::new(&g.path), docket, g, m).await?
+        {
+            return Ok((PathBuf::from(&g.path), b, true));
+        }
+        let (p, b) = place_fresh(clone, docket, m).await?;
+        Ok((p, b, false))
+    }
+    .await;
+    let _ = git(clone, &["update-ref", "-d", &r]).await;
+    done
+}
+
+/// The bundle's one ref, into `clone`'s repo, checked: verified in a bare
+/// temp repo borrowing the clone's objects, only the docket's ref taken,
+/// at the tip the pen entry names, the changes on the head it names.
+async fn fetch_in(clone: &Path, docket: &str, file: &Path, m: &Meta) -> Result<()> {
     let r = work_ref(docket);
     let common = PathBuf::from(git(clone, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).await?);
     if m.sha256.is_some() {
@@ -318,42 +381,91 @@ async fn take_in(clone: &Path, docket: &str, file: &Path, m: &Meta) -> Result<(P
         }
         git(clone, &["update-ref", &r, &m.tip]).await?;
     }
-    let placed = async {
-        ensure!(git(clone, &["rev-parse", "--verify", &format!("{r}^{{commit}}")]).await? == m.tip, "the work's tip isn't the one its pen entry names");
-        if m.snapshot {
-            let parents = git(clone, &["rev-list", "--parents", "-n", "1", &m.tip]).await?;
-            ensure!(parents.split_whitespace().skip(1).collect::<Vec<_>>() == [m.head.as_str()], "the uncommitted changes aren't on the head its pen entry names");
-        }
-        // A branch of this Mac's own naming, never one that's there: an
-        // existing one (unpushed work on it, perhaps) is never moved.
-        let mut n = 1;
-        let branch = loop {
-            let b = branch_for(docket, n);
-            if git(clone, &["rev-parse", "--verify", "-q", &format!("refs/heads/{b}")]).await.is_err() {
-                break b;
-            }
-            n += 1;
-            ensure!(n <= 20, "twenty branches for {docket} here already: clear some first");
-        };
-        // A fresh folder beside the clone, never one that's there.
-        let name = clone.file_name().and_then(|n| n.to_str()).ok_or_else(|| anyhow!("a clone with no folder name"))?;
-        let parent = clone.parent().ok_or_else(|| anyhow!("a clone at the root"))?;
-        let path = (1..=20)
-            .map(|i| parent.join(if i == 1 { format!("{name}-{docket}") } else { format!("{name}-{docket}-{i}") }))
-            .find(|p| !p.exists())
-            .ok_or_else(|| anyhow!("no free folder for {docket}'s work beside {}", clone.display()))?;
-        git(clone, &["worktree", "add", "-q", "-b", &branch, &path.to_string_lossy(), &m.head]).await?;
-        if m.snapshot {
-            // The changes not committed, back as changes: files as they
-            // were, the index at HEAD.
-            git(&path, &["read-tree", "-m", "-u", "HEAD", &m.tip]).await?;
-            git(&path, &["reset", "-q"]).await?;
-        }
-        Ok((path, branch))
+    ensure!(git(clone, &["rev-parse", "--verify", &format!("{r}^{{commit}}")]).await? == m.tip, "the work's tip isn't the one its pen entry names");
+    if m.snapshot {
+        let parents = git(clone, &["rev-list", "--parents", "-n", "1", &m.tip]).await?;
+        ensure!(parents.split_whitespace().skip(1).collect::<Vec<_>>() == [m.head.as_str()], "the uncommitted changes aren't on the head its pen entry names");
+    }
+    Ok(())
+}
+
+/// The tree a worktree's files make now, tracked or not (ignored files
+/// left out), through an index of its own: its own index untouched.
+async fn tree_now(top: &Path, index: &Path) -> Result<String> {
+    let _ = std::fs::remove_file(index);
+    let idx = index.to_string_lossy().to_string();
+    let env = [("GIT_INDEX_FILE", idx.as_str())];
+    let t = async {
+        git_env(top, &["read-tree", "HEAD"], &env).await?;
+        git_env(top, &["add", "-A"], &env).await?;
+        git_env(top, &["write-tree"], &env).await
     }
     .await;
-    let _ = git(clone, &["update-ref", "-d", &r]).await;
-    placed
+    let _ = std::fs::remove_file(index);
+    t
+}
+
+/// The worktree this Mac handed off with `docket`, brought up to the work
+/// coming back, in place: only when it's exactly as it left (its HEAD and
+/// branch, and its files, tracked or not, as they were bundled) and the
+/// work coming back follows on from it. Its branch, or None when it isn't
+/// (then a fresh one is made, and this is left alone).
+async fn put_back(w: &Path, docket: &str, g: &Noted, m: &Meta) -> Result<Option<String>> {
+    let Ok(head) = git(w, &["rev-parse", "--verify", "HEAD^{commit}"]).await else { return Ok(None) };
+    let branch = git(w, &["symbolic-ref", "--short", "-q", "HEAD"]).await.unwrap_or_default();
+    if head != g.head || branch != g.branch {
+        return Ok(None);
+    }
+    let Ok(was) = git(w, &["rev-parse", "--verify", &format!("{}^{{tree}}", g.tip)]).await else { return Ok(None) };
+    if tree_now(w, &pen_dir().join(format!("{docket}.back.index"))).await? != was {
+        return Ok(None);
+    }
+    // Only forward: the work coming back is on top of what left.
+    if git(w, &["merge-base", "--is-ancestor", &g.head, &m.head]).await.is_err() {
+        return Ok(None);
+    }
+    // The index at what was handed off (the files are, so they're
+    // written back as they are), then both moved to the tip coming back,
+    // then the branch (only from where it was), then the index at the new
+    // HEAD: the changes not committed stay changes.
+    git(w, &["read-tree", "--reset", "-u", &g.tip]).await?;
+    git(w, &["read-tree", "-m", "-u", &g.tip, &m.tip]).await?;
+    if branch.is_empty() {
+        git(w, &["update-ref", "--no-deref", "HEAD", &m.head, &g.head]).await?;
+    } else {
+        git(w, &["update-ref", &format!("refs/heads/{branch}"), &m.head, &g.head]).await?;
+    }
+    git(w, &["reset", "-q"]).await?;
+    Ok(Some(branch))
+}
+
+/// A fresh worktree beside `clone` for the work fetched in, on a branch
+/// of this Mac's own naming: never a folder or a branch that's there (an
+/// existing one, unpushed work on it perhaps, is never moved).
+async fn place_fresh(clone: &Path, docket: &str, m: &Meta) -> Result<(PathBuf, String)> {
+    let mut n = 1;
+    let branch = loop {
+        let b = branch_for(docket, n);
+        if git(clone, &["rev-parse", "--verify", "-q", &format!("refs/heads/{b}")]).await.is_err() {
+            break b;
+        }
+        n += 1;
+        ensure!(n <= 20, "twenty branches for {docket} here already: clear some first");
+    };
+    let name = clone.file_name().and_then(|n| n.to_str()).ok_or_else(|| anyhow!("a clone with no folder name"))?;
+    let parent = clone.parent().ok_or_else(|| anyhow!("a clone at the root"))?;
+    let path = (1..=20)
+        .map(|i| parent.join(if i == 1 { format!("{name}-{docket}") } else { format!("{name}-{docket}-{i}") }))
+        .find(|p| !p.exists())
+        .ok_or_else(|| anyhow!("no free folder for {docket}'s work beside {}", clone.display()))?;
+    git(clone, &["worktree", "add", "-q", "-b", &branch, &path.to_string_lossy(), &m.head]).await?;
+    if m.snapshot {
+        // The changes not committed, back as changes: files as they
+        // were, the index at HEAD.
+        git(&path, &["read-tree", "-m", "-u", "HEAD", &m.tip]).await?;
+        git(&path, &["reset", "-q"]).await?;
+    }
+    Ok((path, branch))
 }
 
 /// The bundle this hub handed `to` with `docket`'s pen: only when its last
@@ -386,28 +498,143 @@ fn took(core: &Core, docket: &str, tip: &str) -> bool {
     core.store.conn().query_row("SELECT 1 FROM fleet_work WHERE docket = ?1 AND way = 'took' AND tip = ?2", [docket, tip], |_| Ok(())).is_ok()
 }
 
-/// A pen passed here by `from` with work, just taken in: take its work in
-/// too, once, and say on the docket where it is, or why it isn't.
-pub async fn arrived(shared: Shared, from: String, docket: String, seq: i64) {
-    let m = {
-        let core = shared.lock();
-        let mine = core.store.state(&docket).ok().flatten().and_then(|st| st.pen).is_some_and(|p| p.seq == seq && Some(p.to.as_str()) == core.fleet.node());
-        match pen_work(&core, &docket, seq) {
-            Some(m) if mine && !took(&core, &docket, &m.tip) => m,
-            _ => return,
+/// A take-in that didn't come off yet, kept on the hub (`Core::work_tries`):
+/// tried again at start and on follow passes, waiting longer each time.
+#[derive(Clone, Debug, Default)]
+pub struct Try {
+    pub tip: String,
+    pub tries: u32,
+    pub why: String,
+    pub next: Option<std::time::Instant>,
+    pub running: bool,
+}
+
+/// How long to wait after `tries` failures: a minute, doubling, at most 30.
+fn wait_after(tries: u32) -> Duration {
+    Duration::from_secs((60u64 << tries.saturating_sub(1).min(5)).min(30 * 60))
+}
+
+/// A docket whose last pen came here, with work, not taken in yet.
+#[derive(Clone, Debug)]
+pub struct Pending {
+    pub docket: String,
+    pub from: String,
+    pub seq: i64,
+    pub work: Meta,
+}
+
+/// Every docket whose last pen a peer passed here with work this Mac
+/// hasn't taken in: what's still to come.
+pub fn pending(core: &Core) -> Vec<Pending> {
+    let Some(me) = core.fleet.node() else { return Vec::new() };
+    let rows: Vec<(String, i64, String)> = core
+        .store
+        .conn()
+        .prepare(
+            "SELECT e.docket, e.seq, e.node FROM entries e WHERE e.pen = ?1 AND e.node != ''
+             AND e.seq = (SELECT MAX(x.seq) FROM entries x WHERE x.docket = e.docket AND x.pen IS NOT NULL)",
+        )
+        .and_then(|mut st| st.query_map([me], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect())
+        .unwrap_or_default();
+    rows.into_iter()
+        .filter_map(|(docket, seq, from)| {
+            let work = pen_work(core, &docket, seq)?;
+            (!took(core, &docket, &work.tip)).then_some(Pending { docket, from, seq, work })
+        })
+        .collect()
+}
+
+/// Try each take-in still to come whose wait is over (none twice at once).
+/// Called at start, on each follow pass, and when a pen with work arrives.
+pub fn retry_pending(shared: &Shared) {
+    let due: Vec<Pending> = {
+        let mut core = shared.lock();
+        let now = std::time::Instant::now();
+        let mut due = Vec::new();
+        for p in pending(&core) {
+            let t = core.work_tries.entry(p.docket.clone()).or_default();
+            if t.tip != p.work.tip {
+                *t = Try { tip: p.work.tip.clone(), ..Default::default() };
+            }
+            if t.running || t.next.is_some_and(|n| now < n) {
+                continue;
+            }
+            t.running = true;
+            due.push(p);
+        }
+        due
+    };
+    for p in due {
+        tokio::spawn(arrived(shared.clone(), p));
+    }
+}
+
+/// Take a pending docket's work in, now, and say on the docket where it
+/// is, or (the first time only) why it isn't. Its words.
+pub async fn arrived(shared: Shared, p: Pending) -> String {
+    let Pending { docket, from, work: m, .. } = p;
+    let r = receive(&shared, &from, &docket, &m).await;
+    let mut core = shared.lock();
+    let (said, tell) = match r {
+        Ok(w) => {
+            core.work_tries.remove(&docket);
+            (w, true)
+        }
+        Err(e) => {
+            let t = core.work_tries.entry(docket.clone()).or_default();
+            t.tip = m.tip.clone();
+            t.tries += 1;
+            t.running = false;
+            t.why = format!("{e:#}");
+            t.next = Some(std::time::Instant::now() + wait_after(t.tries));
+            let again = wait_after(t.tries).as_secs() / 60;
+            (
+                format!(
+                    "{docket}'s work from {from} isn't here yet: {e:#}. It's still on {from}, kept as it was; tried again in {again} min, or now with wh pen work {docket} --retry"
+                ),
+                t.tries == 1,
+            )
         }
     };
-    let said = match receive(&shared, &from, &docket, &m).await {
-        Ok(w) => w,
-        Err(e) => format!("{docket}'s work from {from} didn't come with its pen: {e:#}. It's still on {from}, kept as it was"),
-    };
     say!("fleet: {said}");
-    let mut core = shared.lock();
-    if core.writable(&docket)
-        && let Err(e) = core.append(&docket, "note", &crate::hub::Who::Hub, Some(said), json!({ "via": "pen" }))
+    if tell
+        && core.writable(&docket)
+        && let Err(e) = core.append(&docket, "note", &crate::hub::Who::Hub, Some(said.clone()), json!({ "via": "pen" }))
     {
         say!("fleet: couldn't note {docket}'s work: {e:#}");
     }
+    said
+}
+
+/// Where `docket`'s work is on this Mac: the worktrees it gave and took,
+/// and what's still to come (with why it hasn't).
+pub fn status(core: &Core, docket: &str) -> Value {
+    let pend = pending(core).into_iter().find(|p| p.docket == docket).map(|p| {
+        let t = core.work_tries.get(docket);
+        let wait = t.and_then(|t| t.next).map(|n| n.saturating_duration_since(std::time::Instant::now()).as_secs());
+        json!({
+            "from": p.from, "seq": p.seq, "work": p.work.json(),
+            "tries": t.map(|t| t.tries).unwrap_or(0), "why": t.map(|t| t.why.clone()).filter(|w| !w.is_empty()),
+            "running": t.is_some_and(|t| t.running), "again_in_s": wait,
+        })
+    });
+    json!({ "docket": docket, "noted": noted(core, docket), "pending": pend })
+}
+
+/// Take `docket`'s pending work in now, whatever the wait: its words, or
+/// None when nothing's to come (or a try is under way).
+pub async fn retry_now(shared: &Shared, docket: &str) -> Option<String> {
+    let p = {
+        let mut core = shared.lock();
+        let p = pending(&core).into_iter().find(|p| p.docket == docket)?;
+        let t = core.work_tries.entry(docket.to_string()).or_default();
+        if t.running {
+            return None;
+        }
+        t.running = true;
+        p
+    };
+    Some(arrived(shared.clone(), p).await)
 }
 
 #[cfg(test)]
@@ -479,7 +706,7 @@ mod tests {
         // A branch of that name with work of its own on the taker: never moved.
         sh(&b, &["branch", "wh/D-9001"]);
         let kept = sh(&b, &["rev-parse", "wh/D-9001"]);
-        let (path, branch) = take_in(&b, d, &bundle_path(d), &meta(&m)).await.unwrap();
+        let (path, branch, _) = take_in(&b, d, &bundle_path(d), &meta(&m), None).await.unwrap();
         assert_eq!(branch, "wh/D-9001-2");
         assert_eq!(sh(&b, &["rev-parse", "wh/D-9001"]), kept);
         assert_eq!(path, root.join(format!("b-{d}")));
@@ -514,11 +741,11 @@ mod tests {
         let mut wrong = meta(&m);
         wrong.tip = "0".repeat(40);
         wrong.head = wrong.tip.clone();
-        assert!(take_in(&b, d, &file, &wrong).await.is_err());
+        assert!(take_in(&b, d, &file, &wrong, None).await.is_err());
         // Bytes that aren't a bundle: refused.
         let junk = root.join("junk.bundle");
         std::fs::write(&junk, b"# v2 git bundle\nnot one\n").unwrap();
-        assert!(take_in(&b, d, &junk, &meta(&m)).await.is_err());
+        assert!(take_in(&b, d, &junk, &meta(&m), None).await.is_err());
         assert!(!root.join(format!("b-{d}")).exists());
         assert_eq!(heads(&b), before);
         // A bundle with more in it than the docket's ref: only that is taken.
@@ -527,7 +754,7 @@ mod tests {
         sh(&a, &["branch", "evil"]);
         let extra = root.join("extra.bundle");
         sh(&a, &["bundle", "create", "-q", &extra.to_string_lossy(), &r, "refs/heads/evil", "--not", "--remotes"]);
-        let (path, branch) = take_in(&b, d, &extra, &meta(&m)).await.unwrap();
+        let (path, branch, _) = take_in(&b, d, &extra, &meta(&m), None).await.unwrap();
         assert_eq!(branch, "wh/D-9002");
         assert_eq!(sh(&path, &["rev-parse", "HEAD"]), m.tip);
         assert!(sh(&b, &["for-each-ref", "refs/heads/evil"]).is_empty());
@@ -540,7 +767,7 @@ mod tests {
         let d = "D-9003";
         let m = pack(d, &a).await.unwrap().unwrap();
         assert_eq!((m.sha256.is_none(), m.bytes, m.snapshot), (true, 0, false));
-        let (path, _) = take_in(&b, d, &bundle_path(d), &meta(&m)).await.unwrap();
+        let (path, _, _) = take_in(&b, d, &bundle_path(d), &meta(&m), None).await.unwrap();
         assert_eq!(sh(&path, &["rev-parse", "HEAD"]), m.head);
         // Over the cap: the pen stays, and says to push.
         let mut x: Vec<u8> = Vec::new();
@@ -556,6 +783,72 @@ mod tests {
         assert!(!bundle_path("D-9004").exists());
         // Not a repo: no work to carry.
         assert!(pack("D-9005", &root).await.unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A pen coming back: the worktree handed off is brought up in place
+    /// when it's exactly as it left; touched since, or the work coming
+    /// back not on top of it, it's left alone and a fresh one is made.
+    #[tokio::test]
+    async fn work_coming_back_goes_into_the_worktree_it_left_only_as_it_was() {
+        let (root, a, b) = repos("back");
+        let d = "D-9006";
+        sh(&a, &["checkout", "-q", "-b", "feat/x"]);
+        std::fs::write(a.join("y"), "unpushed\n").unwrap();
+        sh(&a, &["add", "y"]);
+        sh(&a, &["commit", "-q", "-m", "two"]);
+        std::fs::write(a.join("x"), "1\nchanged on a\n").unwrap();
+        std::fs::write(a.join("new"), "n\n").unwrap();
+        let ignored = a.join("target");
+        std::fs::write(a.join(".git/info/exclude"), "target\n").unwrap();
+        std::fs::write(&ignored, "built\n").unwrap();
+        let gave_m = pack(d, &a).await.unwrap().unwrap();
+        let gave = |m: &Meta, path: &Path| Noted {
+            way: "gave".into(),
+            path: path.to_string_lossy().into(),
+            branch: m.branch.clone().unwrap_or_default(),
+            node: "studio".into(),
+            head: m.head.clone(),
+            tip: m.tip.clone(),
+            at: String::new(),
+        };
+        let g = gave(&gave_m, &a);
+        // On b: taken in, worked on (a commit, a change, a file gone), given back.
+        let (bw, _, _) = take_in(&b, d, &bundle_path(d), &meta(&gave_m), None).await.unwrap();
+        sh(&bw, &["add", "-A"]);
+        sh(&bw, &["commit", "-q", "-m", "three"]);
+        std::fs::write(bw.join("x"), "1\nchanged on b\n").unwrap();
+        std::fs::remove_file(bw.join("y")).unwrap();
+        let back_m = pack(d, &bw).await.unwrap().unwrap();
+        let file = bundle_path(d);
+        // a, touched since it left: left alone, and a fresh one made.
+        std::fs::write(a.join("x"), "1\nchanged on a, again\n").unwrap();
+        let (p, _, inplace) = take_in(&a, d, &file, &meta(&back_m), Some(&g)).await.unwrap();
+        assert!(!inplace && p == root.join(format!("a-{d}")));
+        assert_eq!(std::fs::read_to_string(a.join("x")).unwrap(), "1\nchanged on a, again\n");
+        // As it left: brought up in place, on its own branch, the changes
+        // not committed still changes, its ignored files untouched.
+        std::fs::write(a.join("x"), "1\nchanged on a\n").unwrap();
+        let (p, branch, inplace) = take_in(&a, d, &file, &meta(&back_m), Some(&g)).await.unwrap();
+        assert!(inplace && p == a && branch == "feat/x");
+        assert_eq!(sh(&a, &["rev-parse", "feat/x"]), back_m.head);
+        assert_eq!(std::fs::read_to_string(a.join("x")).unwrap(), "1\nchanged on b\n");
+        assert!(!a.join("y").exists() && a.join("new").is_file());
+        assert_eq!(std::fs::read_to_string(&ignored).unwrap(), "built\n");
+        let st = sh(&a, &["status", "--porcelain"]);
+        assert!(st.lines().any(|l| l == " M x") && st.lines().any(|l| l == " D y"), "{st}");
+        // Work coming back that isn't on top of what left: a fresh one.
+        let mut g2 = gave(&back_m, &a);
+        sh(&a, &["checkout", "-q", "-f", "-B", "other", "main"]);
+        sh(&a, &["commit", "-q", "--allow-empty", "-m", "a side of its own"]);
+        g2.branch = "other".into();
+        g2.head = sh(&a, &["rev-parse", "HEAD"]);
+        g2.tip = g2.head.clone();
+        sh(&a, &["clean", "-q", "-fd"]);
+        let (p, _, inplace) = take_in(&a, d, &file, &meta(&back_m), Some(&g2)).await.unwrap();
+        assert!(!inplace && p != a, "{}", p.display());
+        assert_eq!(sh(&a, &["rev-parse", "other"]), g2.head);
+        assert!(!root.join("hook-ran").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 

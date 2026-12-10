@@ -331,6 +331,8 @@ async fn follow_peer(shared: Shared, node: String) {
 /// One connection's worth of following: `hello`, a repair if the cursor
 /// can't be trusted, then `changes` until something fails.
 async fn pass(shared: &Shared, node: &str) -> Result<()> {
+    // Work a pen brought here that didn't come yet (a restart, a failure): again.
+    super::work::retry_pending(shared);
     let h = hello(shared, node).await?;
     let peer = fs::peers(shared.lock().store.conn())?.into_iter().find(|p| p.node == node).ok_or_else(|| anyhow!("{node} is no longer a peer"))?;
     let their_journal = h["journal"].as_i64().unwrap_or(0);
@@ -765,14 +767,12 @@ async fn admit(shared: &Shared, node: &str, wires: Vec<Wire>) -> Result<()> {
         }
         core.link.want_blobs(node, blobs);
         // A pen passed here with its work: that comes next, off the lock.
-        for (s, t) in entries.iter().zip(&b.taken) {
-            if let Some(e) = &t.e
-                && e.kind == crate::record::fold::PEN
-                && e.data["to"].as_str() == Some(me.as_str())
-                && !e.data["work"].is_null()
-            {
-                tokio::spawn(super::work::arrived(shared.clone(), node.to_string(), s.docket.clone(), s.seq));
-            }
+        let with_work =
+            b.taken.iter().filter_map(|t| t.e.as_ref()).any(|e| e.kind == crate::record::fold::PEN && e.data["to"].as_str() == Some(me.as_str()) && !e.data["work"].is_null());
+        if with_work {
+            drop(core);
+            super::work::retry_pending(shared);
+            core = shared.lock();
         }
         if let Some(err) = b.stopped {
             let bad = &entries[b.taken.len()];

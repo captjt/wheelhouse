@@ -41,6 +41,9 @@ pub struct Core {
     /// Dockets whose pen left this Mac that it has said, once, it skips
     /// writes to: each skip is counted, and logged only the first time.
     pub pen_skipped: std::collections::HashSet<String>,
+    /// Dockets whose work, its pen passed here, isn't taken in yet: each
+    /// one's tries (`fleet::work::retry_pending`).
+    pub work_tries: std::collections::HashMap<String, crate::fleet::work::Try>,
     /// Previews up now, by their tailnet port.
     pub previews: std::collections::BTreeMap<u16, crate::preview::Live>,
     /// The Review protocol's live state.
@@ -209,6 +212,7 @@ impl Core {
             linear_ready: false,
             linear_skipped: Default::default(),
             pen_skipped: Default::default(),
+            work_tries: Default::default(),
             previews: Default::default(),
             review: Default::default(),
             build: Default::default(),
@@ -2630,11 +2634,45 @@ mod fleet_tests {
         let before = git(&a, &["status", "--porcelain"]);
         take(&studio, "mbp", wires(&mbp, "studio")).await.unwrap();
 
-        // Asked from the studio: the pen names the work, and it follows.
+        // Asked from the studio: the pen names the work. The studio can't
+        // take it in yet (no clone of o/r it knows of): it says so once on
+        // the docket, and waits before trying again.
+        let b_folder = studio.lock().link.repos.folders.remove(&b.to_string_lossy().to_string()).unwrap();
         let v = pen::ask(&studio, &d).await.unwrap();
         assert!(v["work"]["sha256"].is_string() && v["work"]["snapshot"] == true && v["work"]["branch"] == "feat/x", "{v}");
         take(&studio, "mbp", wires(&mbp, "studio")).await.unwrap();
+        until(|| studio.lock().work_tries.get(&d).filter(|t| t.tries == 1 && !t.running).map(|_| ())).await;
+        let notes = |h: &Shared| {
+            h.lock()
+                .store
+                .entries(&d)
+                .unwrap()
+                .iter()
+                .filter_map(|s| s.entry().ok())
+                .filter(|e| e.kind == "note" && e.data["via"] == "pen")
+                .filter_map(|e| e.body)
+                .collect::<Vec<_>>()
+        };
+        assert!(notes(&studio).len() == 1 && notes(&studio)[0].contains("isn't here yet") && notes(&studio)[0].contains("no clone of o/r"), "{:?}", notes(&studio));
+        assert_eq!(crate::fleet::work::pending(&studio.lock()).len(), 1);
+        crate::fleet::work::retry_pending(&studio);
+        assert!(!studio.lock().work_tries[&d].running, "not again before its wait is over");
+        {
+            use tower::ServiceExt;
+            let app = crate::server::router(studio.clone());
+            let req = axum::http::Request::builder().uri(format!("/api/dockets/{d}/work")).header("host", "127.0.0.1:7500").body(axum::body::Body::empty()).unwrap();
+            let res = app.oneshot(req).await.unwrap();
+            let v: Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap()).unwrap();
+            assert!(v["pending"]["from"] == "mbp" && v["pending"]["tries"] == 1 && v["pending"]["why"].as_str().unwrap().contains("no clone"), "{v}");
+        }
+        // A restart (its tries forgotten), the clone known again: taken in
+        // at the first pass, without being asked.
+        studio.lock().work_tries.clear();
+        studio.lock().link.repos.folders.insert(b.to_string_lossy().into(), b_folder);
+        crate::fleet::work::retry_pending(&studio);
         let (path, branch) = until(|| took(&studio, &d)).await;
+        assert!(crate::fleet::work::pending(&studio.lock()).is_empty() && studio.lock().work_tries.is_empty());
+        assert!(crate::fleet::work::retry_now(&studio, &d).await.is_none(), "nothing more to come");
         let path = std::path::PathBuf::from(path);
         assert_eq!((path.clone(), branch.as_str()), (root.join(format!("b-{d}")), format!("wh/{d}").as_str()));
         assert_eq!(std::fs::read_to_string(path.join("x")).unwrap(), "1\nchanged on mbp\n");
@@ -2644,9 +2682,7 @@ mod fleet_tests {
         let gave: String = mbp.lock().store.conn().query_row("SELECT path FROM fleet_work WHERE docket = ?1 AND way = 'gave'", [&d], |r| r.get(0)).unwrap();
         assert_eq!(gave, a.to_string_lossy());
         // The docket says where it is, on the studio.
-        let said =
-            until(|| studio.lock().store.entries(&d).unwrap().iter().filter_map(|s| s.entry().ok()).find(|e| e.kind == "note" && e.data["via"] == "pen").and_then(|e| e.body))
-                .await;
+        let said = until(|| notes(&studio).get(1).cloned()).await;
         assert!(said.contains(&path.to_string_lossy().to_string()) && said.contains("feat/x on mbp"), "{said}");
 
         // Served only to whom the pen went, only as named: asked for
@@ -2667,18 +2703,20 @@ mod fleet_tests {
         assert!(get(format!("/fleet/v1/pen/{d}/work")).await.is_err(), "a bundle its entry doesn't name");
         std::fs::write(&file, &real).unwrap();
 
-        // Worked on the studio, then given back: mbp takes it in beside its
-        // own clone, its own worktree there untouched.
+        // Worked on the studio, then given back: mbp's worktree, as it
+        // left, is brought up to it in place, on its own branch.
         std::fs::write(path.join("x"), "1\nchanged on the studio\n").unwrap();
         let v = pen::give(&studio, &d, None, false).await.unwrap();
         assert_eq!(v["kept"].as_str(), Some(path.to_string_lossy().as_ref()), "{v}");
         take(&mbp, "studio", wires(&studio, "mbp")).await.unwrap();
-        let (back, _) = until(|| took(&mbp, &d)).await;
-        let back = std::path::PathBuf::from(back);
-        assert_eq!(back, root.join(format!("a-{d}")));
-        assert_eq!(std::fs::read_to_string(back.join("x")).unwrap(), "1\nchanged on the studio\n");
-        assert_eq!(std::fs::read_to_string(back.join("y")).unwrap(), "unpushed\n");
+        let (back, branch) = until(|| took(&mbp, &d)).await;
+        assert_eq!((std::path::PathBuf::from(back), branch.as_str()), (a.clone(), "feat/x"));
+        assert_eq!(std::fs::read_to_string(a.join("x")).unwrap(), "1\nchanged on the studio\n");
+        assert_eq!(std::fs::read_to_string(a.join("y")).unwrap(), "unpushed\n");
         assert_eq!(git(&a, &["status", "--porcelain"]), before);
+        assert!(!root.join(format!("a-{d}")).exists(), "no second worktree");
+        let back_said = until(|| notes(&mbp).into_iter().find(|n| n.contains("is back in"))).await;
+        assert!(back_said.contains("is back in") && back_said.contains("on feat/x"), "{back_said}");
         assert!(mbp.lock().writable(&d));
         take(&studio, "mbp", wires(&mbp, "studio")).await.unwrap();
         for h in [&mbp, &studio] {

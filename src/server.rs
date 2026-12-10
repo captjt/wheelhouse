@@ -52,6 +52,7 @@ pub fn router(shared: Shared) -> Router {
         .route("/api/dockets/{id}/open", post(open_in_rex))
         .route("/api/dockets/{id}/hold", post(hold))
         .route("/api/dockets/{id}/pen", post(pen))
+        .route("/api/dockets/{id}/work", get(pen_work).post(pen_work_retry))
         .route("/api/dockets/{id}/standing", post(standing))
         .route("/api/dockets/{id}/check", post(run_checks))
         .route("/api/dockets/{id}/screen", get(screen))
@@ -668,6 +669,37 @@ async fn pen(State(shared): State<Shared>, Path(id): Path<String>, Json(req): Js
         _ => return Err(fail(StatusCode::BAD_REQUEST, "a pen is given or asked for")),
     };
     r.map(Json).map_err(|(s, m)| fail(s, m))
+}
+
+/// Where a docket's work is on this Mac (`fleet::work`): the worktrees it
+/// gave and took, and what's still to come, with why it hasn't.
+async fn pen_work(State(shared): State<Shared>, Path(id): Path<String>) -> ApiResult {
+    let core = shared.lock();
+    if core.store.state(&id).map_err(internal)?.is_none() {
+        return Err(fail(StatusCode::NOT_FOUND, format!("no docket {id}")));
+    }
+    Ok(Json(crate::fleet::work::status(&core, &id)))
+}
+
+#[derive(Deserialize)]
+struct WorkRetry {
+    #[serde(default)]
+    block: Option<String>,
+}
+
+/// Take a docket's work in now, its pen passed here and the work not yet
+/// (`wh pen work D-12 --retry`): a person's.
+async fn pen_work_retry(State(shared): State<Shared>, Path(id): Path<String>, Json(req): Json<WorkRetry>) -> ApiResult {
+    if matches!(who_in(&shared.lock(), req.block.as_deref()), Who::Agent { .. }) {
+        return Err(fail(StatusCode::FORBIDDEN, "a person takes a docket's work in: from the app, or a shell that isn't an agent's"));
+    }
+    match crate::fleet::work::retry_now(&shared, &id).await {
+        Some(said) => {
+            let core = shared.lock();
+            Ok(Json(json!({ "said": said, "work": crate::fleet::work::status(&core, &id) })))
+        }
+        None => Err(fail(StatusCode::CONFLICT, format!("no work of {id}'s is waiting to come here, or it's being taken in now: wh pen work {id}"))),
+    }
 }
 
 #[derive(Deserialize)]
@@ -3534,6 +3566,14 @@ mod tests {
         assert!(st == StatusCode::CONFLICT && v["error"].as_str().unwrap().contains("no pen to pass"), "{st} {v}");
         let (st, _) = post_json(&app, &format!("/api/dockets/{d}/pen"), json!({ "action": "take" })).await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
+        // Nor takes its work in: a person's too. Nothing to come here: said so.
+        let (st, _) = post_json(&app, &format!("/api/dockets/{d}/work"), json!({ "block": "b1" })).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        let (st, v) = post_json(&app, &format!("/api/dockets/{d}/work"), json!({})).await;
+        assert!(st == StatusCode::CONFLICT && v["error"].as_str().unwrap().contains("no work"), "{st} {v}");
+        let (st, v) = get_json(&app, &format!("/api/dockets/{d}/work")).await;
+        assert!(st == StatusCode::OK && v["pending"].is_null() && v["noted"] == json!([]), "{v}");
+        assert_eq!(get_json(&app, "/api/dockets/D-999/work").await.0, StatusCode::NOT_FOUND);
         let (_, v) = get_json(&app, &format!("/api/dockets/{d}")).await;
         assert!(v["docket"].get("writer").is_none() && v["docket"].get("written_here").is_none(), "{v}");
         assert!(shared.lock().store.entries(&d).unwrap().iter().all(|s| s.entry().unwrap().kind != "pen"));

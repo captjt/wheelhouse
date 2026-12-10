@@ -99,6 +99,15 @@ enum PenCmd {
         #[arg(add = complete::dockets())]
         docket: String,
     },
+    /// Where a docket's work is on this Mac: the worktree it handed off,
+    /// the one it took in, or what's still to come and why.
+    Work {
+        #[arg(add = complete::dockets())]
+        docket: String,
+        /// Take in now the work its pen brought here, not taken in yet.
+        #[arg(long)]
+        retry: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1171,6 +1180,18 @@ fn pen(cmd: Option<PenCmd>, docket: Option<String>) -> Result<()> {
         }
         Some(PenCmd::Give { docket, to, force }) => (normalize(&docket), json!({ "action": "give", "to": to, "force": force, "block": block })),
         Some(PenCmd::Ask { docket }) => (normalize(&docket), json!({ "action": "ask", "block": block })),
+        Some(PenCmd::Work { docket, retry }) => {
+            let d = normalize(&docket);
+            let v = if retry {
+                let r = client::json("POST", &format!("/api/dockets/{d}/work"), Some(&json!({ "block": block })))?;
+                println!("{}", r["said"].as_str().unwrap_or_default());
+                r["work"].clone()
+            } else {
+                client::json("GET", &format!("/api/dockets/{d}/work"), None)?
+            };
+            print_work(&d, &v);
+            return Ok(());
+        }
     };
     let v = client::json("POST", &format!("/api/dockets/{d}/pen"), Some(&body))?;
     if let Some(to) = v["to"].as_str() {
@@ -1191,6 +1212,34 @@ fn pen(cmd: Option<PenCmd>, docket: Option<String>) -> Result<()> {
         println!("Its work comes too ({}): {d}'s record says where it's put, in a moment", work_words(&v["work"]));
     }
     Ok(())
+}
+
+/// Where a docket's work is on this Mac, as `/api/dockets/{id}/work` says.
+fn print_work(d: &str, v: &Value) {
+    let noted = v["noted"].as_array().cloned().unwrap_or_default();
+    if noted.is_empty() && v["pending"].is_null() {
+        println!("{d} has no work handed over on this Mac");
+        return;
+    }
+    if let Some(p) = v["pending"].as_object() {
+        let from = p["from"].as_str().unwrap_or("the other Mac");
+        println!("Still to come from {from}: {}", work_words(&p["work"]));
+        if let Some(why) = p["why"].as_str() {
+            let again = p["again_in_s"].as_u64().map(|s| format!("; tried again in {} min", s.div_ceil(60))).unwrap_or_default();
+            println!("  tried {} times: {why}{again}", p["tries"]);
+        } else if p["running"] == true {
+            println!("  being taken in now");
+        }
+        println!("  take it in now: wh pen work {d} --retry");
+    }
+    for n in &noted {
+        let branch = n["branch"].as_str().filter(|b| !b.is_empty()).unwrap_or("detached");
+        let at = n["at"].as_str().unwrap_or_default();
+        match n["way"].as_str() {
+            Some("gave") => println!("Handed off to {} ({at}), kept as it was: {} on {branch}", n["node"].as_str().unwrap_or("?"), n["path"].as_str().unwrap_or("?")),
+            _ => println!("Taken in from {} ({at}): {} on {branch}", n["node"].as_str().unwrap_or("?"), n["path"].as_str().unwrap_or("?")),
+        }
+    }
 }
 
 /// What a pen's work carries, in a few words.
