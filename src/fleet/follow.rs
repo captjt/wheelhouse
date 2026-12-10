@@ -448,9 +448,13 @@ pub async fn take(shared: &Shared, node: &str, wires: Vec<Wire>) -> Result<Vec<S
             if halted.contains(&w.docket) || gaps.contains(&w.docket) {
                 continue;
             }
-            // An entry out of shape stops its own strand, not the page.
+            // An entry out of shape stops its own strand, not the page: only
+            // a strand of the peer's own dockets, so a peer can't make this
+            // hub keep any number of stops. The fleet log is never skipped.
             if let Err(e) = shape_ok(node, &w) {
-                if w.docket.is_empty() || w.docket.len() > 64 || !w.docket.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+                ensure!(w.docket != LOG, "{node}'s fleet log: {e:#}");
+                let its = core.link.roster.as_ref().and_then(|r| r.home_of(&w.docket)).is_some_and(|n| n.node == node);
+                if !its {
                     unnamed += 1;
                     continue;
                 }
@@ -499,7 +503,7 @@ pub async fn take(shared: &Shared, node: &str, wires: Vec<Wire>) -> Result<Vec<S
             out.push(w);
         }
         if unnamed > 0 {
-            say!("fleet: {node} sent {unnamed} entries on no docket a strand can be named for: left out");
+            say!("fleet: {node} sent {unnamed} entries out of shape on no docket of its own: left out");
         }
         out
     };
@@ -614,11 +618,18 @@ async fn admit(shared: &Shared, node: &str, wires: Vec<Wire>) -> Result<()> {
                 return Err(err.context(format!("{node}'s fleet log")));
             }
             let held = fs::strand_id(core.store.conn(), &bad.docket, node, bad.seq)?.unwrap_or_default();
-            halt(
-                &core,
-                Halt { docket: bad.docket.clone(), node: node.into(), seq: bad.seq, ours: held, theirs: String::new(), why: format!("{err:#}"), at: crate::time::now_ms() },
-                None,
-            );
+            // Signed by a key the fleet log doesn't name yet: it waits for it
+            // (`theirs` names the key, in this hub's words, never the peer's).
+            let signer = serde_json::from_str::<crate::record::Envelope>(&bad.envelope).ok().and_then(|e| e.signatures.first().map(|s| s.keyid.clone()));
+            let unnamed = signer.filter(|k| k.len() <= 80 && core.link.roster.as_ref().is_some_and(|r| !r.keys.contains_key(k)));
+            let (theirs, why) = match &unnamed {
+                Some(k) => (
+                    format!("{}{k}", link::WAITS_FOR_KEY),
+                    format!("signed by {}, a key the fleet log doesn't name yet: run wh fleet add {node} again on the Mac that holds the root", crate::team::roster::short(k)),
+                ),
+                None => (String::new(), format!("{err:#}")),
+            };
+            halt(&core, Halt { docket: bad.docket.clone(), node: node.into(), seq: bad.seq, ours: held, theirs, why, at: crate::time::now_ms() }, None);
             // The rest of the batch, less that strand, goes on.
             let bad = bad.docket.clone();
             let left: Vec<(Stored, Result<(Entry, String)>)> = entries.into_iter().skip(b.taken.len() + 1).zip(opened).filter(|(s, _)| s.docket != bad).collect();

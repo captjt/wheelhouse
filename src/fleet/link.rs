@@ -194,6 +194,7 @@ pub fn load(core: &mut Core) -> Result<()> {
     let entries = core.store.entries(LOG)?;
     if entries.is_empty() {
         ensure!(!root_path().exists(), "{} is here but this store has no fleet log: put the store back, or move the root key aside", root_path().display());
+        ensure!(fs::peers(core.store.conn())?.is_empty(), "this store has peers but no fleet log (F-0), which pairing gave it: put back a copy of the store that has it");
         return Ok(());
     }
     let r = Roster::fold(&entries).context("this store's fleet log (F-0) doesn't check")?;
@@ -250,17 +251,20 @@ fn log_append(core: &mut Core, kind: &str, data: Value) -> Result<Stored> {
     Ok(s)
 }
 
+/// A stop's `theirs` when the strand waits for a key the fleet log doesn't
+/// name yet: the key's id follows.
+pub const WAITS_FOR_KEY: &str = "key:";
+
 /// The fleet log moved on: a strand stopped for a key it didn't name yet
 /// is followed again, from what's held, if it names it now. One stopped
 /// for anything else stays stopped.
 pub fn resume_waiting(core: &mut Core) {
     let Some(r) = core.link.roster.as_ref() else { return };
-    let waiting: Vec<fs::Halt> = fs::halted(core.store.conn()).unwrap_or_default().into_iter().filter(|h| h.why.contains(roster::NOT_ON_LOG)).collect();
+    let named: Vec<fs::Halt> =
+        fs::halted(core.store.conn()).unwrap_or_default().into_iter().filter(|h| h.theirs.strip_prefix(WAITS_FOR_KEY).is_some_and(|k| r.keys.contains_key(k))).collect();
     let mut again = false;
-    for h in waiting {
-        // The key it waited for: named now? Its short id is in the why.
-        let named = r.keys.keys().any(|k| h.why.contains(&format!("signed by {}", crate::team::roster::short(k))));
-        if named && fs::unhalt(core.store.conn(), &h.docket, &h.node).unwrap_or(false) {
+    for h in named {
+        if fs::unhalt(core.store.conn(), &h.docket, &h.node).unwrap_or(false) {
             say!("fleet: {}'s strand of {} is followed again: the fleet log names its key now", h.node, h.docket);
             core.link.repair.insert(h.node.clone());
             again = true;
@@ -345,11 +349,18 @@ pub fn write_secret(path: &std::path::Path, text: &str) -> Result<()> {
     // Written beside it under a name nothing else has, then put in place.
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let tmp = path.with_file_name(format!(".{name}.{}.{}.partial", std::process::id(), hex::encode(&keys::random32()[..6])));
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).with_context(|| format!("writing {}", tmp.display()))?;
-    f.write_all(text.as_bytes())?;
-    f.sync_all()?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    let done = (|| -> Result<()> {
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).with_context(|| format!("writing {}", tmp.display()))?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    // A secret is never left half-written under another name.
+    if done.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    done
 }
 
 /// A key this hub just made, on the node that holds the root: on the log
@@ -731,7 +742,9 @@ pub fn attention(core: &Core) -> Vec<Value> {
     }
     let mut out = Vec::new();
     for h in fs::halted(core.store.conn()).unwrap_or_default() {
-        let text = if h.theirs.is_empty() {
+        let text = if h.theirs.starts_with(WAITS_FOR_KEY) {
+            format!("{}'s strand of {} waits at #{} for a key: run wh fleet add {} again on the Mac that holds the root", h.node, h.docket, h.seq, h.node)
+        } else if h.theirs.is_empty() {
             format!("{}'s strand of {} stopped at #{}: {}", h.node, h.docket, h.seq, h.why)
         } else {
             format!("{}'s strand of {} forked at #{}", h.node, h.docket, h.seq)

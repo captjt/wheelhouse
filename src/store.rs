@@ -419,7 +419,9 @@ fn migrate_strands(conn: &Connection) -> Result<bool> {
             [&own],
         )?;
         let (old, new): (i64, i64) = conn.query_row("SELECT (SELECT COUNT(*) FROM entries), (SELECT COUNT(*) FROM entries_strands)", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        ensure!(old == new, "{old} entries, {new} copied");
+        if old != new {
+            return Err(StrandsFailed(format!("{old} entries, {new} copied")).into());
+        }
         conn.execute_batch("DROP TABLE entries; ALTER TABLE entries_strands RENAME TO entries;")?;
         // Each docket's entries are numbered in seq order: a peer takes them
         // in journal order, and a strand only grows by its next entry.
@@ -428,13 +430,10 @@ fn migrate_strands(conn: &Connection) -> Result<bool> {
             [],
             |r| r.get(0),
         )?;
-        ensure!(
-            disorder == 0,
-            "{disorder} {} stored before the one {} follow{}",
-            if disorder == 1 { "entry was" } else { "entries were" },
-            if disorder == 1 { "it" } else { "they" },
-            if disorder == 1 { "s" } else { "" }
-        );
+        if disorder != 0 {
+            let (n, verb) = if disorder == 1 { ("entry was", "it follows") } else { ("entries were", "they follow") };
+            return Err(StrandsFailed(format!("{disorder} {n} stored before the one {verb}")).into());
+        }
         conn.execute("INSERT OR REPLACE INTO meta (k, v) VALUES ('journal_id', ?1)", [crate::record::hex::encode(&crate::record::keys::random32()[..16])])?;
         Ok(())
     })();
@@ -443,9 +442,12 @@ fn migrate_strands(conn: &Connection) -> Result<bool> {
             conn.execute_batch("COMMIT")?;
             Ok(true)
         }
+        // A check that failed is said once and waited on (`wh serve`);
+        // anything else (a full disk) is an error like any other, and the
+        // hub tries again when it starts again.
         Err(e) => {
             let _ = conn.execute_batch("ROLLBACK");
-            Err(StrandsFailed(format!("{e:#}")).into())
+            if e.downcast_ref::<StrandsFailed>().is_some() { Err(e) } else { Err(e.context("making the record's strands")) }
         }
     }
 }
@@ -869,7 +871,8 @@ impl Store {
         let own = own_strand(&self.conn)?;
         let mut st = self.conn.prepare("SELECT DISTINCT docket FROM entries WHERE node IN (?1, ?2)")?;
         let ids: Vec<String> = st.query_map(params![own, LOCAL_STRAND], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-        Ok(crate::fleet::Recorded::of(self.meta_get(FLEET_NODE)?, self.meta_get(FLEET_PREFIX)?, ids))
+        let peers: bool = self.conn.query_row("SELECT EXISTS (SELECT 1 FROM fleet_peers)", [], |r| r.get(0))?;
+        Ok(crate::fleet::Recorded { peers, ..crate::fleet::Recorded::of(self.meta_get(FLEET_NODE)?, self.meta_get(FLEET_PREFIX)?, ids) })
     }
 
     /// Keep the node id and prefix this store is run under, the first time:

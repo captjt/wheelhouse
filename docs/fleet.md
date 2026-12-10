@@ -95,7 +95,10 @@ won't save a change, when they disagree with what its store already holds:
   `D-` dockets won't start as `S`. On a Mac that once ran a hub by mistake,
   set its state folder aside first
   (`mv ~/.local/state/wheelhouse ~/.local/state/wheelhouse.pre-fleet`).
-- `fleet.peers` (phase 3) without a node id and prefix.
+- A store that was paired (it has peers, in `fleet_peers`) without a node
+  id, or with a node id or prefix its node on the fleet log `F-0` doesn't
+  have, or with peers but no fleet log.
+  Peers aren't a setting: pairing keeps them in the store.
 
 The hub says why in its log (`wh logs`) and exits, naming the setting and
 what the store holds: `fleet.prefix is S, but this store's dockets are
@@ -253,7 +256,9 @@ user: **both Macs must be logged in to Tailscale as the same user.**
 ## What each Mac serves
 
 `fleet.serve` (Settings → Hub) says which of this Mac's dockets its peers
-copy. Empty (the default), only `F-0` goes.
+copy. Unset, it's `memory:*`: every repo's memory, and nothing else.
+Empty (`[]`), only `F-0` goes. Everything (`*`), or a repo's review
+dockets, go only when you name them.
 
 | Pattern | Serves |
 | --- | --- |
@@ -262,9 +267,18 @@ copy. Empty (the default), only `F-0` goes.
 | `memory:owner/name` | One repo's memory docket |
 | `owner/name`, `owner/*` | That repo's memory docket and its review dockets |
 
-A work repo's dockets go only once you name them: an employer may say
-where its code and its review text may live, and a pattern names exactly
-what leaves this Mac. A Mac serves only its own strand, never what it
+A work repo's review dockets go only once you name them: an employer may
+say where its code and its review text may live, and a pattern names
+exactly what leaves this Mac. `memory:*` covers a work repo's memory too;
+where a policy says otherwise, name the repos instead
+(`memory:you/side-project`).
+
+`owner/name` covers only that repo's memory and review dockets, for now.
+An ordinary docket names no repo on the record: its worktree and its PR
+are what this Mac knows of it, not something it signed. For `owner/name`
+to cover every docket of a repo, the repo has to be on the record first:
+named in the docket's opening entry, or in a `link` entry, signed, so a
+peer and the serving Mac read it the same way. A Mac serves only its own strand, never what it
 holds of a peer's, and only the files a served entry names. A change to
 `fleet.serve` takes effect at once; a peer asks for what it hasn't got
 from its inventory.
@@ -455,6 +469,24 @@ table nobody classed, or one this page classes otherwise, and a hub logs
 any it finds at start. Only `entries` and `blobs` are ever served, and what
 a peer sends goes only into `entries` (and the files those entries name);
 the rest is folded here from them.
+
+## Limits of phase 3
+
+- **Two Macs.** Each serves only its own strand, never what it holds of
+  another's: there's no relaying. A third Mac would have to pair with each
+  of the others and follow each directly, and isn't built for.
+- **Revoking.** There's no command to revoke a key or a node yet; the
+  fleet log takes a `revoke` entry, and its rule is strict: once a key or
+  a node is revoked, nothing more it signed is taken in, even entries it
+  signed before and a peer hadn't followed yet (an entry's time is its
+  signer's word). Rotating a key without losing those is for the revoke
+  command to decide.
+- **Whose servers.** A peer's word can make this hub keep off a server
+  (its Rex, its Herdr machines), never act on one, and never take one this
+  hub has as its own. A peer could name a third machine's; that only
+  hides its panes here.
+- **Ordinary dockets by repo.** `owner/name` serves a repo's memory and
+  review dockets only (see "What each Mac serves").
 
 ## What isn't built yet
 

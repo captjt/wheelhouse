@@ -20,10 +20,6 @@ use crate::record::{Entry, Stored, chain, hex, keys};
 use crate::team::roster::{keyid_ok, open_envelope, short};
 
 /// The fleet log's docket id.
-/// Why a strand waits for its signer's key to be named on the fleet log
-/// (`wh fleet add` again, on the root's Mac): it follows on once it is.
-pub const NOT_ON_LOG: &str = "which isn't on the fleet log yet";
-
 pub const LOG: &str = "F-0";
 
 /// A key's role on the roster: what it may sign (decision 3).
@@ -310,7 +306,11 @@ impl Roster {
         let home = self.home_of(docket).ok_or_else(|| anyhow!("{docket} is no node's: its prefix isn't on the fleet log"))?;
         ensure!(home.node == strand, "{docket} is {}'s, not {strand}'s: until two Macs write one docket, only its home node does", home.node);
         let (node, key) = self.live_key(keyid, &e.at).ok_or_else(|| {
-            if self.keys.contains_key(keyid) { anyhow!("signed by {}, revoked before {}", short(keyid), e.at) } else { anyhow!("signed by {}, {NOT_ON_LOG}", short(keyid)) }
+            if self.keys.contains_key(keyid) {
+                anyhow!("signed by {}, revoked before {}", short(keyid), e.at)
+            } else {
+                anyhow!("signed by {}, which isn't on the fleet log yet", short(keyid))
+            }
         })?;
         ensure!(node.node == strand, "signed by {}'s key, on {strand}'s strand", node.node);
         let want = match e.actor.typ.as_str() {
@@ -334,7 +334,7 @@ impl Roster {
     /// time it says; what was taken in before stands (`wh verify`).
     pub fn admits_new(&self, docket: &str, strand: &str, e: &Entry, keyid: &str) -> Result<()> {
         self.admits(docket, strand, e, keyid)?;
-        let k = self.keys.get(keyid).ok_or_else(|| anyhow!("signed by {}, {NOT_ON_LOG}", short(keyid)))?;
+        let k = self.keys.get(keyid).ok_or_else(|| anyhow!("signed by {}, which isn't on the fleet log yet", short(keyid)))?;
         ensure!(k.revoked_at.is_none(), "signed by {}, revoked at {}: nothing more of it is taken in", short(keyid), k.revoked_at.as_deref().unwrap_or("?"));
         let n = self.nodes.get(&k.node).ok_or_else(|| anyhow!("signed by a key of no node"))?;
         ensure!(n.revoked_at.is_none(), "{} was revoked at {}: nothing more of it is taken in", n.node, n.revoked_at.as_deref().unwrap_or("?"));

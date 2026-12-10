@@ -85,6 +85,14 @@ fn signed(shared: &Shared, method: &Method, uri: &Uri, h: &HeaderMap, body: &[u8
         Err(e) => return Err(fail(StatusCode::UNAUTHORIZED, e)),
     };
     let mut core = shared.lock();
+    // The fleet log moved while it waited (a key revoked): checked again.
+    if let Some(now_r) = core.link.roster.as_ref().filter(|n| n.seq != r.seq) {
+        let me = core.fleet.node().unwrap_or_default().to_string();
+        let again = wire::verify(now_r, &me, &req, now).map_err(|e| fail(StatusCode::UNAUTHORIZED, e))?;
+        if again.node != c.node {
+            return Err(fail(StatusCode::UNAUTHORIZED, "the fleet log changed under the request"));
+        }
+    }
     core.link.seen.remember(&c.what, now).map_err(|e| fail(StatusCode::UNAUTHORIZED, e))?;
     // A request that writes is remembered in the store too, so a hub that
     // started again doesn't take it a second time within its window.
@@ -229,11 +237,11 @@ async fn message(State(shared): State<Shared>, method: Method, uri: Uri, h: Head
         "note" => {
             let docket = req["docket"].as_str().unwrap_or_default();
             if !core.fleet.owns(docket) {
-                return Err(fail(StatusCode::NOT_FOUND, format!("{docket} isn't one of this hub's dockets")));
+                return Err(fail(StatusCode::NOT_FOUND, format!("nothing at {docket} is served here")));
             }
             // Only what the peer can see: a docket this hub serves it.
             if core.store.state(docket).ok().flatten().is_none() || !link::served(&core).is_ok_and(|s| s.has(docket)) {
-                return Err(fail(StatusCode::NOT_FOUND, format!("no docket {docket} served here")));
+                return Err(fail(StatusCode::NOT_FOUND, format!("nothing at {docket} is served here")));
             }
             let s = core.append(docket, "note", &Who::Owner, Some(text.to_string()), json!({ "via": from })).map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
             ok(json!({ "docket": docket, "seq": s.seq, "id": s.id }))
@@ -251,6 +259,17 @@ async fn message(State(shared): State<Shared>, method: Method, uri: Uri, h: Head
             };
             if !to_ok {
                 return Err(fail(StatusCode::FORBIDDEN, format!("a peer's message goes to a pane or a docket of this Mac's, not {to:?}")));
+            }
+            // It's written on a docket (the one named, or the pane's): only
+            // one served to the peer, and the same answer for one that isn't
+            // as for one that doesn't exist.
+            let served = link::served(&core).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+            let lands = match to.strip_prefix('@') {
+                Some(d) => Some(d.to_string()),
+                None => crate::messages::resolve(&core, to, None).ok().and_then(|p| crate::agents::docket_of(&core, &p.block_id.clone())),
+            };
+            if lands.is_some_and(|d| !served.has(&d) || core.store.state(&d).ok().flatten().is_none()) {
+                return Err(fail(StatusCode::NOT_FOUND, format!("nothing at {to} is served here")));
             }
             let me = crate::messages::caller(&core, None);
             let subject = req["subject"].as_str().filter(|s| s.len() <= 200).map(|s| s.to_string());

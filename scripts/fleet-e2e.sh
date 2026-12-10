@@ -92,6 +92,21 @@ stop() { # name
   pid=$(cat "$t/$1/pid")
   kill "$pid" 2>/dev/null || true
   wait "$pid" 2>/dev/null || true
+  # Gone for sure (and its socket with it) before the next start looks.
+  for _ in $(seq 40); do kill -0 "$pid" 2>/dev/null || break; sleep 0.25; done
+  local sock
+  sock=$(cat "$t/$1/sock")
+  for _ in $(seq 40); do answers "$sock" || return 0; sleep 0.25; done
+  echo "$1's socket still answers after its hub stopped: $(lsof -n "$sock" 2>/dev/null | tail -n +2 | awk '{print $1, $2}' | tr '\n' ' ')" >&2
+}
+answers() { # socket: whether something accepts on it
+  python3 -I -c 'import socket, sys
+s = socket.socket(socket.AF_UNIX)
+s.settimeout(0.5)
+try:
+    s.connect(sys.argv[1])
+except OSError:
+    sys.exit(1)' "$1"
 }
 until_() { # what command...
   local what=$1

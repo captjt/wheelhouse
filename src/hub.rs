@@ -717,22 +717,27 @@ mod fleet_tests {
         // What looks for a docket to write to skips the studio's.
         assert!(core.writable("D-1") && !core.writable("S-1") && core.writable("ACME-1"));
         let agent = Key::generate("agent");
-        let waits = format!("#4: signed by {}, {}", crate::team::roster::short(&agent.keyid()), crate::fleet::roster::NOT_ON_LOG);
         let at = crate::time::now_ms();
         let h =
-            |docket: &str, why: &str| Halt { docket: docket.into(), node: "studio".into(), seq: 4, ours: String::new(), theirs: String::new(), why: why.into(), at: at.clone() };
-        halt(core.store.conn(), &h("S-1", &waits), None).unwrap();
-        halt(core.store.conn(), &h("S-2", "forked: another entry where this Mac holds one"), None).unwrap();
+            |docket: &str, theirs: String, why: &str| Halt { docket: docket.into(), node: "studio".into(), seq: 4, ours: String::new(), theirs, why: why.into(), at: at.clone() };
+        let waits = format!("{}{}", crate::fleet::link::WAITS_FOR_KEY, agent.keyid());
+        halt(core.store.conn(), &h("S-1", waits, "signed by a key the fleet log doesn't name yet"), None).unwrap();
+        halt(core.store.conn(), &h("S-2", "sha256:00".into(), "forked: another entry where this Mac holds one"), None).unwrap();
+        // A stop whose words a peer chose, naming the key, isn't lifted: only `theirs` counts.
+        let spoof = format!("signed by {}, which isn't on the fleet log yet", crate::team::roster::short(&agent.keyid()));
+        halt(core.store.conn(), &h("S-3", String::new(), &spoof), None).unwrap();
+        let waiting = crate::fleet::link::attention(&core).into_iter().find(|a| a["docket"] == "S-1").unwrap();
+        assert_eq!(waiting["text"], "studio's strand of S-1 waits at #4 for a key: run wh fleet add studio again on the Mac that holds the root");
         // Another key named: S-1 still waits.
         crate::fleet::link::resume_waiting(&mut core);
-        assert_eq!(halted(core.store.conn()).unwrap().len(), 2);
+        assert_eq!(halted(core.store.conn()).unwrap().len(), 3);
         let fid = log.roster.id.clone();
         log.push("key", key_data(&fid, "studio", "agent", &agent)).unwrap();
         core.link.roster = Some(log.roster.clone());
         let epoch = core.link.epoch;
         crate::fleet::link::resume_waiting(&mut core);
         let left: Vec<String> = halted(core.store.conn()).unwrap().into_iter().map(|h| h.docket).collect();
-        assert_eq!(left, ["S-2"], "the fork stays stopped");
+        assert_eq!(left, ["S-2", "S-3"], "the fork, and a stop whose words a peer chose, stay stopped");
         assert!(core.link.repair.contains("studio") && core.link.epoch > epoch, "not followed again from what's held");
     }
 
@@ -740,7 +745,7 @@ mod fleet_tests {
     /// `fleet::resolve` gives these settings and this store, or why not.
     fn hub(dir: &std::path::Path, node: Option<&str>, prefix: Option<&str>) -> Result<Core> {
         let store = Store::open(&dir.join("wheelhouse.db"))?;
-        let s = crate::fleet::Settings { node: node.map(Into::into), prefix: prefix.map(Into::into), peers: false, serve: Vec::new() };
+        let s = crate::fleet::Settings { node: node.map(Into::into), prefix: prefix.map(Into::into), serve: Vec::new() };
         let id = crate::fleet::resolve(&s, &store.fleet_recorded()?)?;
         let mut core = Core::new_as(store, Keyring::open(&dir.join("keys"))?, "you", id)?;
         core.images_dir = dir.join("images");
