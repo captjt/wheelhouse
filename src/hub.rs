@@ -1137,9 +1137,10 @@ mod fleet_tests {
                         axum::http::StatusCode::OK,
                         axum::Json(serde_json::json!({ "picker": { "question": "Pick one", "options": [{ "n": 1, "label": "a" }] }, "since": "t", "extra": "\u{1b}[2J" })),
                     ),
-                    Some("pick") => {
-                        (axum::http::StatusCode::OK, axum::Json(serde_json::json!({ "did": "1", "cleared": false, "picker": { "question": "Next\u{E0041}" }, "recorded": true })))
-                    }
+                    Some("pick") => (
+                        axum::http::StatusCode::OK,
+                        axum::Json(serde_json::json!({ "did": "1", "cleared": "false", "picker": { "question": "Next\u{E0041}" }, "recorded": true, "since": { "x": 1 } })),
+                    ),
                     Some("screen") => (axum::http::StatusCode::OK, axum::Json(serde_json::json!({ "text": 5, "at": 1 }))),
                     // Its key may have gone in.
                     Some("approve") => (axum::http::StatusCode::BAD_GATEWAY, axum::Json(serde_json::json!({ "error": "the key may have gone in" }))),
@@ -1165,6 +1166,7 @@ mod fleet_tests {
         assert!(st == axum::http::StatusCode::CONFLICT && why.starts_with("studio's question has characters in it that don't show"), "{st} {why}");
         let said = forward(&shared, &s1, "pick", serde_json::json!({ "act": { "n": 1 } })).await.unwrap().unwrap();
         assert!(said["picker"].is_null() && said["now"].as_str().is_some_and(|n| n.contains("answer it on studio")), "{said}");
+        assert_eq!((said["cleared"].clone(), said["since"].clone()), (serde_json::json!(false), Value::Null), "a flag that isn't one, a time that isn't one");
         let said = forward(&shared, &s1, "screen", serde_json::json!({})).await.unwrap().unwrap();
         assert_eq!(said, serde_json::json!({ "text": null, "at": 1 }));
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();

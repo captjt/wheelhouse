@@ -582,6 +582,20 @@ async fn ask(shared: &Shared, home: &str, docket: &str, payload: &Value) -> (std
     let action = payload["action"].as_str().unwrap_or_default();
     let keep = reply_keys(action);
     o.retain(|k, _| keep.contains(&k.as_str()));
+    // Each of the type the apps read it as: a flag is true or false, never
+    // a string that reads as true; a time a string or a number.
+    for (k, v) in o.iter_mut() {
+        let fits = match k.as_str() {
+            "cleared" | "recorded" | "ok" | "steered" | "typed" => v.is_boolean(),
+            "answer" | "did" | "now" | "since" => v.is_string() || v.is_null(),
+            "at" => v.is_i64() || v.is_null(),
+            "picker" | "live" => v.is_object() || v.is_null(),
+            _ => true,
+        };
+        if !fits {
+            *v = if matches!(k.as_str(), "cleared" | "recorded" | "ok" | "steered" | "typed") { json!(false) } else { Value::Null };
+        }
+    }
     // A screen's text, cleaned here too, and every other string in it:
     // nothing in it reaches the apps but text.
     match o.get("text") {

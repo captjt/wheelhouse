@@ -291,13 +291,34 @@ pub fn typed_put(c: &Connection, block: &str, text: &str, via: &Value, now_ms: i
     if n >= TYPED_MAX {
         return Ok(None);
     }
-    c.execute("INSERT INTO fleet_typed (block, text, via, at) VALUES (?1, ?2, ?3, ?4)", params![block, text, via.to_string(), now_ms])?;
+    // Not on the record yet, whatever the table's default (an upgraded one's is 1).
+    c.execute("INSERT INTO fleet_typed (block, text, via, recorded, at) VALUES (?1, ?2, ?3, 0, ?4)", params![block, text, via.to_string(), now_ms])?;
     Ok(Some(c.last_insert_rowid()))
 }
 
-/// One of them, now on the record.
-pub fn typed_recorded(c: &Connection, n: i64) -> Result<()> {
-    c.execute("UPDATE fleet_typed SET recorded = 1 WHERE n = ?1", params![n])?;
+/// One of them, about to be on the record: whether it's this caller's to
+/// write. Not when the hook took it first (it wrote it then).
+pub fn typed_recorded(c: &Connection, n: i64) -> Result<bool> {
+    Ok(c.execute("UPDATE fleet_typed SET recorded = 1 WHERE n = ?1 AND recorded = 0", params![n])? == 1)
+}
+
+/// One whose write failed: the hook writes it.
+pub fn typed_unrecorded(c: &Connection, n: i64) -> Result<()> {
+    c.execute("UPDATE fleet_typed SET recorded = 0 WHERE n = ?1", params![n])?;
+    Ok(())
+}
+
+/// `fleet_typed` as an earlier build made it (no `via`, no `recorded`):
+/// its rows kept, never dropped (a dropped one's report would be written
+/// as yours), as written by the hub that typed them, which they were.
+pub fn upgrade(c: &Connection) -> Result<()> {
+    let has_via = c.prepare("SELECT 1 FROM pragma_table_info('fleet_typed') WHERE name = 'via'")?.exists([])?;
+    if !has_via {
+        c.execute_batch(
+            "ALTER TABLE fleet_typed ADD COLUMN via TEXT NOT NULL DEFAULT '{\"from\":\"fleet\"}';
+             ALTER TABLE fleet_typed ADD COLUMN recorded INTEGER NOT NULL DEFAULT 1;",
+        )?;
+    }
     Ok(())
 }
 
@@ -487,6 +508,24 @@ pub fn drop_strands(c: &mut Connection, node: &str, own: &str) -> Result<(usize,
 
 #[cfg(test)]
 mod tests {
+
+    /// A store whose `fleet_typed` an earlier build made keeps its rows,
+    /// as written by the hub that typed them: never dropped.
+    #[test]
+    fn an_earlier_fleet_typed_is_upgraded_and_keeps_its_rows() {
+        let c = Connection::open_in_memory().unwrap();
+        let now = 1_900_000_000_000_i64;
+        c.execute_batch("CREATE TABLE fleet_typed (n INTEGER PRIMARY KEY AUTOINCREMENT, block TEXT NOT NULL, text TEXT NOT NULL, at INTEGER NOT NULL)").unwrap();
+        c.execute("INSERT INTO fleet_typed (block, text, at) VALUES ('b1', 'hi', ?1)", params![now]).unwrap();
+        c.execute_batch(SCHEMA).unwrap();
+        upgrade(&c).unwrap();
+        upgrade(&c).unwrap();
+        let w = typed_waiting(&c, "b1", now).unwrap();
+        assert_eq!((w.len(), w[0].text.as_str(), w[0].recorded, w[0].via["from"].as_str()), (1, "hi", true, Some("fleet")));
+        let n = typed_put(&c, "b1", "more", &serde_json::json!({ "from": "fleet", "node": "mbp" }), now).unwrap().unwrap();
+        assert!(typed_recorded(&c, n).unwrap() && !typed_recorded(&c, n).unwrap(), "marked once");
+    }
+
     use super::*;
 
     fn db() -> Connection {

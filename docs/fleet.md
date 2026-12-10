@@ -465,9 +465,9 @@ an agent. Until the agent's own hook reports that message (an agent reads
 a steered one at its next step), the hub keeps it in its store
 (`fleet_typed`, up to 6 hours, across a restart and the pane changing
 docket, till an agent starts again in that pane). The report isn't
-written again; if the hub that typed it didn't get to write it (something
-failed after the text went in), the report is written then, as the other
-Mac's. A prompt that holds it, joined line by line with another by the
+written again; if the hub that typed it hasn't written it (something
+failed after the text went in, or the agent was quicker), the report is
+written then, as the other Mac's, and never twice. A prompt that holds it, joined line by line with another by the
 harness, is written by the hub, marked `from: unsure`, never as yours.
 
 The Mac that sends an answer never queues it. When the other hub isn't
@@ -667,6 +667,11 @@ on, is for a later phase.
   Mac (see "Answering from the other Mac"). Nothing is queued for when it
   wakes. Who sent an answer is the sending Mac's word: its hub signs the
   request, and the apps on it answer as you.
+- **No commands from the other Mac.** A message it sends can't start with
+  `!` or `/`: an agent runs one that does as a shell command or as its own
+  command (`/compact`, `/clear`), not as words to read. Sending a slash
+  command from the other Mac would be a feature of its own, with an
+  explicit list of the commands allowed.
 - **Ordinary dockets by repo.** `owner/name` serves a repo's memory and
   review dockets only (see "What each Mac serves").
 

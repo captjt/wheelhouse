@@ -1010,7 +1010,8 @@ pub(crate) async fn send_to(shared: &Shared, id: String, mut req: SendReq, via: 
             }
             // Waited for only from an agent whose hook reports its prompts;
             // with none, nothing writes it again.
-            if crate::hooks::installed_for(&app) {
+            // Text the hook never reports (the harness's own) isn't waited for.
+            if crate::hooks::installed_for(&app) && !agents::from_the_harness(text.trim()) {
                 let mut said = json!({ "steer": steer });
                 v.mark(&mut said);
                 let put = crate::fleet::store::typed_put(core.store.conn(), &block, text.trim(), &said, crate::fleet::link::now_ms()).map_err(internal)?;
@@ -1033,9 +1034,18 @@ pub(crate) async fn send_to(shared: &Shared, id: String, mut req: SendReq, via: 
             }
             return Err(e);
         }
-        agents::note_prompt_via(&mut core, &id, &text, agent_session.as_deref(), &block, v, steer).map_err(internal)?;
-        if let Some(n) = waiting {
-            crate::fleet::store::typed_recorded(core.store.conn(), n).map_err(internal)?;
+        // Written once: by this hub, unless the agent's hook already took it
+        // and wrote it while the text went in. Marked first, so a hook after
+        // this never writes it too; unmarked again if the write fails.
+        let mine = match waiting {
+            Some(n) => crate::fleet::store::typed_recorded(core.store.conn(), n).map_err(internal)?,
+            None => true,
+        };
+        if mine && let Err(e) = agents::note_prompt_via(&mut core, &id, &text, agent_session.as_deref(), &block, v, steer) {
+            if let Some(n) = waiting {
+                let _ = crate::fleet::store::typed_unrecorded(core.store.conn(), n);
+            }
+            return Err(internal(e));
         }
         say!("fleet: {} typed into {id}'s agent", v.node);
         core.agents.remote.insert(block.clone());

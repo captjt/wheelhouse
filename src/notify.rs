@@ -32,7 +32,7 @@ pub fn enabled() -> bool {
 pub async fn run(shared: Shared) {
     let mut rx = shared.lock().events.subscribe();
     let mut recent: VecDeque<Instant> = VecDeque::new();
-    let mut recent_peers: VecDeque<Instant> = VecDeque::new();
+    let mut recent_peers: std::collections::HashMap<String, VecDeque<Instant>> = std::collections::HashMap::new();
     loop {
         let ev = match rx.recv().await {
             Ok(ev) => ev,
@@ -53,7 +53,8 @@ pub async fn run(shared: Shared) {
         }
         let shared = shared.clone();
         // Another Mac's have their own budget: they never crowd out this Mac's.
-        let recent = if peer { &mut recent_peers } else { &mut recent };
+        // Each peer's own: one can't crowd out another either.
+        let recent = if peer { recent_peers.entry(ev["node"].as_str().unwrap_or_default().to_string()).or_default() } else { &mut recent };
         while recent.front().is_some_and(|t| t.elapsed() > WINDOW) {
             recent.pop_front();
         }

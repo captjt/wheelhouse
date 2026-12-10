@@ -643,7 +643,7 @@ pub fn hook(core: &mut Core, event: &str, app: &str, block: &str, p: &Value) -> 
                 crate::fleet::store::typed_drop(core.store.conn(), t.n)?;
                 if !t.recorded {
                     let mut d = with(&t.via);
-                    d["why"] = json!("typed in from another Mac; its hub didn't get to write it");
+                    d["why"] = json!("typed in from another Mac, reported by the agent before its hub wrote it");
                     core.append(&docket, "note", &Who::Hub, Some(prompt.to_string()), d)?;
                 }
                 return Ok(json!({ "docket": docket }));
@@ -712,7 +712,7 @@ fn agy_last_message(path: &str) -> Option<String> {
 
 /// Text Claude Code hands its agent as a prompt that nobody typed: a
 /// background subagent's result, or a task's notification.
-fn from_the_harness(prompt: &str) -> bool {
+pub fn from_the_harness(prompt: &str) -> bool {
     ["<agent-message", "<task-notification", "<system-reminder"].iter().any(|p| prompt.starts_with(p))
 }
 
@@ -1057,8 +1057,10 @@ mod tests {
         assert_eq!(notes(&core).last().unwrap().0, "person");
         // Typed, but the hub that typed it didn't get to write it (it failed
         // after the text went in): the hook writes it, as the other Mac's.
-        typed(&mut core, "Deploy it");
+        let n = typed(&mut core, "Deploy it");
         say(&mut core, "Deploy it");
+        // The hub that typed it, back after the hook took it: not its to write again.
+        assert!(!crate::fleet::store::typed_recorded(core.store.conn(), n).unwrap());
         let now_on = docket_of(&core, "b1").unwrap();
         let last = core.store.entries(&now_on).unwrap().iter().filter_map(|s| s.entry().ok()).rfind(|e| e.kind == "note").unwrap();
         assert_eq!((last.actor.typ.as_str(), last.body.as_deref(), last.data["from"].as_str(), last.data["node"].as_str()), ("hub", Some("Deploy it"), Some("fleet"), Some("mbp")));
