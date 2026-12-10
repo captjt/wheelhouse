@@ -380,7 +380,10 @@ dockets against `F-0`'s keys, and `F-0` itself against the root key.
 
 A Mac in the fleet runs its own hub, so its panes are its own. Each hub
 keeps where its Rex is reached and its own host names (its tailnet name,
-`<LocalHostName>.local`) in `fleet_servers`, and says them in `hello`. A
+`<LocalHostName>.local`) in `fleet_servers`, and says them in `hello`.
+Where its Rex is reached comes from Rex's `server.status`: its listeners'
+hosts and its tailnet node (`tailscale.dns_name` and the HTTPS URL's
+host), which is what the other Mac's `rex hosts` reaches it by. A
 peer then:
 
 - lets go at once of a Rex host reached at one of them, even one still in

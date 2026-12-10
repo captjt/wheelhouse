@@ -2,10 +2,15 @@
 
 use std::path::PathBuf;
 
-/// `$WH_STATE`, or `~/.local/state/wheelhouse`.
+/// `$WH_STATE`, or `~/.local/state/wheelhouse`. In unit tests, never the
+/// real one: a folder of the test run's own, so a Mac's own fleet key (or
+/// anything else of its hub's) neither stops a test nor is touched by one.
 pub fn state_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("WH_STATE") {
         return PathBuf::from(dir);
+    }
+    if cfg!(test) {
+        return std::env::temp_dir().join(format!("wh-test-state-{}", std::process::id()));
     }
     home().join(".local/state/wheelhouse")
 }
