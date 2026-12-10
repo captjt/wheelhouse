@@ -508,7 +508,18 @@ async fn own_servers(shared: &Shared) -> bool {
         .ok()
         .filter(|o| o.status.success())
         .map(|o| format!("{}.local", String::from_utf8_lossy(&o.stdout).trim()));
+    let name = tokio::process::Command::new("scutil")
+        .args(["--get", "ComputerName"])
+        .output()
+        .await
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| super::link::clean_name(&String::from_utf8_lossy(&o.stdout)))
+        .filter(|n| !n.is_empty());
     let mut core = shared.lock();
+    if name.is_some() {
+        core.link.computer_name = name;
+    }
     let own = core.store.own().to_string();
     let mut macs: Vec<String> = core.tailnet_host.iter().cloned().chain(local).filter_map(|h| crate::runtime::rex::endpoint_host(&h)).collect();
     macs.dedup();

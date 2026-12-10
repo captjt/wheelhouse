@@ -36,6 +36,7 @@ pub fn routes() -> Router<Shared> {
         .route("/fleet/v1/presence", get(presence))
         .route("/fleet/v1/answer", post(answer))
         .route("/fleet/v1/approve", post(approve))
+        .route("/fleet/v1/push", post(push))
         .route("/fleet/v1/pair/keys", post(pair_keys))
         .route("/fleet/v1/pair/log", post(pair_log))
         .route("/api/fleet/init", post(init))
@@ -448,6 +449,66 @@ async fn approve(State(shared): State<Shared>, method: Method, uri: Uri, h: Head
     })?;
     say!("fleet: {from} answered a prompt on {docket} ({verb})");
     ok(v)
+}
+
+/// A push another Mac sends this one, the phone's origin, for your phone.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PushReq {
+    docket: String,
+    kind: String,
+    title: String,
+    body: String,
+}
+
+/// The most pushes a peer sends through this hub in 30 seconds.
+const PUSHES_PER_30S: usize = 5;
+
+/// Push to your phone for another Mac, as the phone's origin
+/// (`fleet.phone_origin`): only about one of that Mac's own dockets held
+/// here, so nothing it doesn't serve this one; only text, cut; at most 5
+/// in 30 seconds. This hub makes where it opens and how it's grouped, by
+/// that Mac's name; the peer's word is only the words.
+async fn push(State(shared): State<Shared>, method: Method, uri: Uri, h: HeaderMap, body: Bytes) -> Answer {
+    if body.len() > 16 << 10 {
+        return Err(fail(StatusCode::PAYLOAD_TOO_LARGE, "a push of at most 16 KB"));
+    }
+    let from = signed(&shared, &method, &uri, &h, &body)?;
+    let req: PushReq = serde_json::from_slice(&body).map_err(|e| fail(StatusCode::BAD_REQUEST, format!("a push this hub doesn't read: {e}")))?;
+    let note = {
+        let mut core = shared.lock();
+        let me = core.fleet.node().unwrap_or("this Mac").to_string();
+        if core.link.phone_origin.as_deref() != Some(me.as_str()) {
+            return Err(fail(StatusCode::CONFLICT, format!("{me} isn't the phone's origin (fleet.phone_origin): push from your own Mac")));
+        }
+        if !crate::push::on() {
+            return Err(fail(StatusCode::SERVICE_UNAVAILABLE, format!("notifications are off on {me}")));
+        }
+        if !matches!(req.kind.as_str(), "needs" | "review" | "build" | "turn" | "message") {
+            return Err(fail(StatusCode::BAD_REQUEST, "a push's kind is needs, review, build, turn or message"));
+        }
+        let docket = req.docket;
+        if !(docket.len() <= 40 && core.link.peer_home(&core.fleet, &docket).as_deref() == Some(from.as_str()) && core.store.state(&docket).ok().flatten().is_some()) {
+            return Err(fail(StatusCode::NOT_FOUND, format!("nothing at {docket} is held here")));
+        }
+        let q = core.link.pushes_by.entry(from.clone()).or_default();
+        while q.front().is_some_and(|t| t.elapsed() > std::time::Duration::from_secs(30)) {
+            q.pop_front();
+        }
+        if q.len() >= PUSHES_PER_30S {
+            return Err(fail(StatusCode::TOO_MANY_REQUESTS, format!("{from} sent {PUSHES_PER_30S} pushes in 30 s already")));
+        }
+        q.push_back(std::time::Instant::now());
+        let cut = |t: &str, max: usize| -> String {
+            let t = answer::only_text(t);
+            let t: String = t.chars().filter(|c| !crate::approve::hidden(*c) || *c == '\n').collect();
+            if t.chars().count() <= max { t } else { format!("{}…", t.chars().take(max).collect::<String>()) }
+        };
+        let name = link::peer_name(&core, &from);
+        json!({ "title": cut(&format!("{name}: {}", req.title), 120), "body": cut(&req.body, 1000), "tag": format!("{from}:{docket}"), "url": format!("/#/d/{docket}") })
+    };
+    let sent = crate::push::send_all(&shared, &note).await.map_err(|e| fail(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
+    ok(json!({ "sent": sent }))
 }
 
 #[derive(Deserialize)]

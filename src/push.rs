@@ -16,6 +16,82 @@ use crate::hub::Shared;
 
 const GRACE: Duration = Duration::from_secs(2);
 
+/// For tests only: `WH_PUSH_SINK`, an absolute path, read from the
+/// environment and never from settings. With it set, each push is written
+/// there as a line of JSON and no push service is ever contacted; pushes
+/// go on with `WH_NOTIFY=off` (Mac notifications stay off).
+pub fn sink() -> Option<std::path::PathBuf> {
+    std::env::var_os("WH_PUSH_SINK").map(std::path::PathBuf::from).filter(|p| p.is_absolute())
+}
+
+/// Whether this hub pushes now.
+pub fn on() -> bool {
+    crate::notify::enabled() || sink().is_some()
+}
+
+/// Where a push goes: this Mac's own subscriptions, through the phone's
+/// origin, or nowhere (the Mac whose docket it is pushes it).
+#[derive(Debug, PartialEq)]
+pub enum Route {
+    Here,
+    Through(String),
+    Not,
+}
+
+/// Where a push about `docket` goes (`fleet.phone_origin`). Unset: here,
+/// as before. Set: a docket of another Mac's is that Mac's to push (it
+/// sends it through the origin), so not here; one of this Mac's goes
+/// through the origin when it's served there, and here otherwise.
+pub fn route(core: &crate::hub::Core, docket: Option<&str>) -> Route {
+    let Some(origin) = core.link.phone_origin.clone() else { return Route::Here };
+    let Some(d) = docket else { return Route::Here };
+    if crate::fleet::is_fleet(d) && !core.fleet.owns(d) {
+        return Route::Not;
+    }
+    if core.fleet.node() == Some(origin.as_str()) {
+        return Route::Here;
+    }
+    let served = crate::fleet::answer::AgentsServed::now(core).is_ok_and(|s| s.has(core, d));
+    if served { Route::Through(origin) } else { Route::Here }
+}
+
+/// Where this Mac's pushes go, for Settings: `None` when it pushes its own.
+pub fn route_words(core: &crate::hub::Core, subs: usize) -> Option<String> {
+    let origin = core.link.phone_origin.as_deref()?;
+    if core.fleet.node() == Some(origin) {
+        return Some("This Mac is the phone's origin: it pushes for every Mac in the fleet (fleet.phone_origin).".into());
+    }
+    let n = if subs == 1 { "1 phone".to_string() } else { format!("{subs} phones") };
+    Some(format!("Pushes go through {origin}. When it's asleep, or for dockets this Mac doesn't serve it, they come from this Mac ({n} subscribed here)."))
+}
+
+/// A push sent through the phone's origin; here instead when it's asleep
+/// or refuses, never when it may have taken it (a push twice is worse
+/// than one missed). Each is counted, with what became of it.
+pub async fn through(shared: &Shared, origin: &str, docket: &str, kind: &str, title: &str, body: &str, note: &Value) {
+    let ask = json!({ "docket": docket, "kind": kind, "title": title, "body": body });
+    let r = crate::fleet::follow::call(shared, origin, "POST", "/fleet/v1/push", Some(&ask)).await;
+    let outcome = match &r {
+        Ok(_) => "sent",
+        Err(e) if e.downcast_ref::<crate::fleet::follow::Asleep>().is_some() => "asleep",
+        Err(e) if e.downcast_ref::<crate::fleet::follow::NoAnswer>().is_some() => "unknown",
+        Err(_) => "refused",
+    };
+    let _ = crate::fleet::store::count_write(shared.lock().store.conn(), docket, origin, kind, "push", outcome);
+    if matches!(outcome, "asleep" | "refused") {
+        if let Err(e) = &r {
+            say!("push: not through {origin} ({e:#}): from this Mac");
+        }
+        match send_all(shared, note).await {
+            Ok(n) if n > 0 => {
+                let _ = crate::fleet::store::count_write(shared.lock().store.conn(), docket, origin, kind, "push", "here");
+            }
+            Ok(_) => {}
+            Err(e) => say!("push: {e:#}"),
+        }
+    }
+}
+
 /// The hub's VAPID key pair, made on first use and kept in the state dir.
 pub fn vapid() -> Result<ES256KeyPair> {
     let path = crate::paths::state_dir().join("vapid.key");
@@ -63,7 +139,7 @@ pub async fn run(shared: Shared) {
             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
             Err(_) => return,
         };
-        if !crate::notify::enabled() {
+        if !on() {
             continue;
         }
         let kind = ev["type"].as_str().unwrap_or_default();
@@ -81,8 +157,15 @@ pub async fn run(shared: Shared) {
             let Some(n) = crate::notify::still_due(&shared, &ev) else { return };
             let body = if n.body.is_empty() { n.subtitle.clone() } else { format!("{}\n{}", n.subtitle, n.body) };
             let note = json!({ "title": n.title, "body": body, "tag": n.group, "url": format!("/{}", n.path.trim_start_matches('/')) });
-            if let Err(e) = send_all(&shared, &note).await {
-                say!("push: {e:#}");
+            let to = route(&shared.lock(), n.docket.as_deref());
+            match (to, n.docket.as_deref()) {
+                (Route::Not, _) => {}
+                (Route::Through(origin), Some(d)) => through(&shared, &origin, d, n.kind, &n.title, &body, &note).await,
+                _ => {
+                    if let Err(e) = send_all(&shared, &note).await {
+                        say!("push: {e:#}");
+                    }
+                }
             }
         });
     }
@@ -97,6 +180,13 @@ pub async fn send_all(shared: &Shared, note: &Value) -> Result<usize> {
     };
     if subs.is_empty() {
         return Ok(0);
+    }
+    // For tests: written down, and no push service contacted at all.
+    if let Some(path) = sink() {
+        use std::io::Write;
+        let line = json!({ "note": note, "subs": subs.len(), "at": crate::time::now_ms() });
+        std::fs::OpenOptions::new().create(true).append(true).open(&path)?.write_all(format!("{line}\n").as_bytes())?;
+        return Ok(subs.len());
     }
     let kp = vapid()?;
     let client = reqwest::Client::builder().timeout(Duration::from_secs(15)).build()?;

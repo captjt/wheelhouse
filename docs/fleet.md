@@ -268,7 +268,7 @@ dockets, go only when you name them.
 | `*` | Every docket this Mac numbers (its prefix's: never a Teams workspace's it keeps a copy of) |
 | `memory:*` | Every repo's memory docket |
 | `memory:owner/name` | One repo's memory docket |
-| `owner/name`, `owner/*` | That repo's memory docket and its review dockets |
+| `owner/name`, `owner/*` | That repo's memory docket, its review dockets, and its agents' dockets (by the repo of the agent's folder on this Mac) |
 
 A work repo's review dockets go only once you name them: an employer may
 say where its code and its review text may live, and a pattern names
@@ -276,12 +276,17 @@ exactly what leaves this Mac. `memory:*` covers a work repo's memory too;
 where a policy says otherwise, name the repos instead
 (`memory:you/side-project`).
 
-`owner/name` covers only that repo's memory and review dockets, for now.
-An ordinary docket names no repo on the record: its worktree and its PR
-are what this Mac knows of it, not something it signed. For `owner/name`
-to cover every docket of a repo, the repo has to be on the record first:
-named in the docket's opening entry, or in a `link` entry, signed, so a
-peer and the serving Mac read it the same way. A Mac serves only its own strand, never what it
+An agent's docket names no repo on the record. `owner/name` serves it
+by the repo of its home folder (where its agent works) on this Mac: the
+folder's git remote, read off the hub's lock every 30 seconds, once per
+folder, and kept in the store, so a hub that starts again serves the
+same at once. Until it's known, nothing of the docket goes: not its
+entries, its asks, its Inbox items or its pushes. A folder that isn't a
+git repo, a repo with no `owner/name` remote, or a folder on another
+machine (a Rex host's) is served only by `*`. When the agent moves to
+another folder, what's served moves with it. `wh fleet repos --mine
+OWNER` lists this Mac's open dockets by repo, yours apart from the
+rest, and which are served now, to choose from. A Mac serves only its own strand, never what it
 holds of a peer's, and only the files a served entry names. A change to
 `fleet.serve` takes effect at once; a peer asks for what it hasn't got
 from its inventory.
@@ -621,6 +626,47 @@ a peer's dockets carry the name too.
 - While the peer is asleep, its items stay, greyed, as waiting on it,
   with nothing to press.
 
+## Your phone through one Mac
+
+Each Mac's hub pushes to the phones subscribed to it. With
+`fleet.phone_origin` set to one Mac (`studio`) on both, the phone needs
+only that Mac's app: the Studio is the phone's origin.
+
+- **A Mac sends it what it serves it.** A push about one of the MacBook
+  Pro's dockets that it serves the Studio goes to the Studio's
+  `/fleet/v1/push`, signed, as `{docket, kind, title, body}`. The Studio
+  takes it only about a docket that's the MacBook Pro's and held there,
+  as text only, cut to 120 and 1000 characters, at most 5 in 30
+  seconds. It makes where the push opens (`/#/d/D-12`) and how it's
+  grouped (`mbp:D-12`) itself, and names the Mac with its own name
+  (its computer name, from `hello`, cut to 40 characters; the node id
+  when it says none). It pushes only while its notifications are on;
+  otherwise it refuses.
+- **Otherwise from the Mac itself.** When the Studio is asleep, or
+  refuses, the MacBook Pro pushes it to its own phones, as before. When
+  the Studio took it and didn't answer, it doesn't, since it may have
+  gone: a push twice is worse than one late. A docket it doesn't serve
+  the Studio (a work repo's) is pushed only from the MacBook Pro: so
+  keep its app on the phone too.
+- **Each push from one Mac.** A Mac doesn't push about another Mac's
+  dockets: that Mac pushes them itself, through the origin.
+- **A Mac gone quiet.** When a Mac the origin heard from goes quiet for
+  60 seconds (longer than the 30 the apps wait, so a blip doesn't push)
+  with asks waiting, the origin pushes once: "MacBook Pro asleep with 2
+  asks waiting". Again only after it's heard from and quiet again; never
+  as the hub starts.
+- Each push sent through the origin is counted in `wh fleet`'s writes
+  (`push`: sent, asleep, refused, unknown, and `here` when it went from
+  this Mac instead). Settings → Notifications says where pushes go.
+- Unset `fleet.phone_origin` on both (`wh settings set
+  fleet.phone_origin null`) and each Mac pushes its own again. Nothing
+  else changes: no subscription is added, moved or removed.
+
+For tests only, `WH_PUSH_SINK` (an absolute path, read from the
+environment, never from settings) writes each push there as a line of
+JSON and contacts no push service; with it set, pushes go on under
+`WH_NOTIFY=off`, while Mac notifications stay off.
+
 ## Leaving
 
 `wh fleet leave` stops following every peer. What this Mac holds of
@@ -858,7 +904,7 @@ builds this table again and keeps the embeddings it had.
 
 ## What isn't built yet
 
-The phone reaching either Mac through one of them (phase 5); writing to the other Mac's dockets, decided on the
+Writing to the other Mac's dockets, decided on the
 counts above (phase 6); controllers moving between Macs (phase 7); a third
 Mac; relaying (a Mac serves only what it wrote); taking a node or key out
 with `purge` (refused for now; `revoke` works); the `after` field; and

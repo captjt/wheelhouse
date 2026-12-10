@@ -272,6 +272,11 @@ struct PushSubscriptionsSection: View {
         let push = model.setup?["push"] ?? .null
         let subs = push["subscriptions"].array
 
+        if let route = push["route"].text {
+            Section("Phone") {
+                Text(route).font(.system(size: 12)).foregroundStyle(K.text2).fixedSize(horizontal: false, vertical: true)
+            }
+        }
         if !notifyEntries.isEmpty {
             Section("Hub notifications") {
                 ForEach(notifyEntries, id: \.["key"].str) { entry in

@@ -1475,7 +1475,7 @@ pub const REGISTRY: &[Setting] = &[
         kind: Kind::List(&KIND_TEXT_LINE),
         default: Some("[\"memory:*\"]"),
         label: "Served to the fleet",
-        help: "Which of this Mac's dockets its other Macs copy (read only): memory:* (the default) for every repo's memory, memory:owner/name for one repo's, owner/name or owner/* for a repo's memory and review dockets, * for every docket. Empty, only the fleet log goes. Everything (*) or a repo's review dockets go only once you name them: an employer may say where its code and review text live (docs/fleet.md).",
+        help: "Which of this Mac's dockets its other Macs copy (read only): memory:* (the default) for every repo's memory, memory:owner/name for one repo's, owner/name or owner/* for a repo's memory, review dockets and agents' dockets (by the repo of the agent's folder on this Mac), * for every docket. wh fleet repos lists the repos with open dockets. Empty, only the fleet log goes. Everything (*) or a repo's review dockets go only once you name them: an employer may say where its code and review text live (docs/fleet.md).",
         section: "Hub",
         access: Access::Edit,
         restart: false,
@@ -1488,6 +1488,18 @@ pub const REGISTRY: &[Setting] = &[
         default: Some("[]"),
         label: "Answered from",
         help: "The other Macs (by node id, as mbp) that may answer this Mac's agents' prompts (approve, deny, a question's options), type into their panes and read their screens, on the dockets it serves them (never a memory docket). Empty (the default), its prompts are answered only on this Mac. Each answer is on the docket's record, with the Mac it came from (docs/fleet.md).",
+        section: "Hub",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "fleet.phone_origin",
+        store: Store::Settings,
+        kind: Kind::Text { multiline: false },
+        default: None,
+        label: "Phone through",
+        help: "The Mac (by node id, as studio) whose hub sends your phone the pushes of every Mac in the fleet, so the phone needs only that Mac's app. Set the same on each Mac. Each Mac sends it the pushes about the dockets it serves it; when that Mac is asleep, or for dockets it doesn't serve, a Mac pushes through its own app as before. It also pushes once when another Mac goes quiet with asks waiting. Unset (the default), each Mac pushes its own (docs/fleet.md).",
         section: "Hub",
         access: Access::Edit,
         restart: false,
@@ -1637,6 +1649,18 @@ pub const REGISTRY: &[Setting] = &[
         access: Access::ReadOnly,
         restart: true,
         env: Some("WH_FLEET_CLOCK_MS"),
+    },
+    Setting {
+        key: "hub.push_sink",
+        store: Store::Env("WH_PUSH_SINK"),
+        kind: Kind::Text { multiline: false },
+        default: None,
+        label: "Push sink (tests)",
+        help: "For tests only: an absolute path where each push is written as a line of JSON, and no push service is ever contacted; pushes go on with notifications off. Read from the environment only. Leave unset.",
+        section: "Hub",
+        access: Access::ReadOnly,
+        restart: true,
+        env: Some("WH_PUSH_SINK"),
     },
     Setting {
         key: "hub.review_session",
@@ -2657,6 +2681,7 @@ fn check_value(key: &str, v: &Value) -> Result<(), SettingsError> {
         ("fleet.node", Some(n)) if !crate::fleet::node_ok(n) => {
             bad(format!("{n:?} isn't a node id: 2 to 12 lowercase letters and digits, starting with a letter, as mbp or studio (not local, hub, me…)"))
         }
+        ("fleet.phone_origin", Some(n)) if !n.is_empty() && !crate::fleet::node_ok(n) => bad(format!("{n:?} isn't a node id: 2 to 12 lowercase letters and digits, as studio")),
         ("fleet.prefix", Some(p)) if !crate::fleet::prefix_ok(p) => bad(format!("{p:?} isn't a docket prefix: one capital letter, as D or S (not F, the fleet log's)")),
         ("fleet.serve", _) => match v.as_array().into_iter().flatten().find(|p| !p.as_str().is_some_and(crate::fleet::link::serve_pattern_ok)) {
             Some(p) => bad(format!("{p} isn't a pattern: *, memory:*, memory:owner/name, owner/name or owner/*")),

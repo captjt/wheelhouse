@@ -204,3 +204,45 @@ code=$(try -X POST "$(base mbp)/api/fleet/reply" -d "$(jq -nc --arg d "$QD" --ar
 ok "shown on mbp with its node and options; answered from mbp, delivered on the studio, recorded there as from mbp; a second answer refused"
 
 api -X POST "$(base studio)/api/settings" -d '{"fleet": {"answer": []}}' >/dev/null || fail "fleet.answer emptied on the studio"
+
+step "pushes through the studio, the phone's origin: mbp's ask pushed there and not on mbp; from mbp while the studio's down; unset, from mbp again"
+# A made-up phone on each: pushes go to a file (WH_PUSH_SINK), never to a push service.
+b64u() { openssl rand "$1" | base64 | tr '+/' '-_' | tr -d '=\n'; }
+phone() { jq -nc --arg e "https://push.invalid/$1" --arg p "$(b64u 65)" --arg a "$(b64u 16)" '{subscription: {endpoint: $e, keys: {p256dh: $p, auth: $a}}, agent: "a test phone"}'; }
+for h in mbp studio; do
+  api -X POST "$(base "$h")/api/push/subscribe" -d "$(phone "$h")" >/dev/null || fail "a test phone on $h"
+  api -X POST "$(base "$h")/api/settings" -d '{"fleet": {"phone_origin": "studio", "serve": ["*"]}}' >/dev/null || fail "fleet.phone_origin on $h"
+  : >"$t/$h/pushes.jsonl"
+done
+MD=$(agent_docket mbp)
+[ -n "$MD" ] || fail "mbp's agent has no docket"
+pushed() { # hub tag: how many pushes with that tag
+  jq -s --arg g "$2" '[.[] | select(.note.tag == $g)] | length' "$t/$1/pushes.jsonl"
+}
+asks_on_mbp() { # msg
+  host_world mbp --arg m "$1" --arg at "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" '(.sessions[].windows[].blocks[] | select(.block_id == "block:agent-1") | .records) = [{state: "blocked", kind: "permission", app: "claude-code", msg: $m, updated_at: $at}]'
+}
+asks_on_mbp "Deploy to staging?"
+until_ "the studio didn't push mbp's ask: $(cat "$t/studio/pushes.jsonl")" sh -c "[ \"\$(jq -s --arg g 'mbp:$MD' '[.[] | select(.note.tag == \$g)] | length' $t/studio/pushes.jsonl)\" = 1 ]"
+jq -s -e --arg g "mbp:$MD" --arg u "/#/d/$MD" '[.[] | select(.note.tag == $g)][0].note | .url == $u and (.body | contains("Deploy to staging?"))' "$t/studio/pushes.jsonl" >/dev/null ||
+  fail "the push on the studio: $(cat "$t/studio/pushes.jsonl")"
+sleep 3
+[ "$(pushed mbp "wh-$MD")" = 0 ] || fail "mbp pushed its ask itself too: $(cat "$t/mbp/pushes.jsonl")"
+[ "$(pushed studio "mbp:$MD")" = 1 ] || fail "pushed more than once: $(cat "$t/studio/pushes.jsonl")"
+# The studio down: mbp's next ask comes from mbp's own phone list.
+idle_on mbp
+stop studio
+asks_on_mbp "Run the migration?"
+until_ "mbp didn't push its ask itself with the studio down: $(cat "$t/mbp/pushes.jsonl")" sh -c "[ \"\$(jq -s --arg g 'wh-$MD' '[.[] | select(.note.tag == \$g)] | length' $t/mbp/pushes.jsonl)\" = 1 ]"
+start studio || fail "the studio didn't start again"
+[ "$(db mbp "SELECT COUNT(*) FROM fleet_writes WHERE via = 'push' AND outcome = 'sent'")" -ge 1 ] && [ "$(db mbp "SELECT COUNT(*) FROM fleet_writes WHERE via = 'push' AND outcome = 'asleep'")" -ge 1 ] ||
+  fail "the pushes aren't counted: $(db mbp "SELECT kind, via, outcome FROM fleet_writes WHERE via = 'push'")"
+# Undone: each Mac pushes its own again.
+idle_on mbp
+for h in mbp studio; do api -X POST "$(base "$h")/api/settings" -d '{"fleet": {"phone_origin": null}}' >/dev/null || fail "fleet.phone_origin unset on $h"; done
+until_ "mbp still says pushes go through the studio" sh -c "curl -fsS -H 'x-wheelhouse: 1' $(base mbp)/api/fleet | jq -e '.phone_origin == null'"
+asks_on_mbp "Tag the release?"
+until_ "mbp didn't push its ask itself once unset: $(cat "$t/mbp/pushes.jsonl")" sh -c "[ \"\$(jq -s --arg g 'wh-$MD' '[.[] | select(.note.tag == \$g)] | length' $t/mbp/pushes.jsonl)\" = 2 ]"
+[ "$(pushed studio "mbp:$MD")" = 1 ] || fail "the studio pushed mbp's ask once unset: $(cat "$t/studio/pushes.jsonl")"
+idle_on mbp
+ok "mbp's ask pushed once, through the studio, tagged and opening its docket there; from mbp with the studio down; each its own again once unset"

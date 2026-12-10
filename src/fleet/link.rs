@@ -69,6 +69,12 @@ pub struct Link {
     pub typed_by: BTreeMap<String, std::collections::VecDeque<std::time::Instant>>,
     /// Each docket's repo, by its home folder on this Mac ([`learn_repos`]).
     pub repos: BTreeMap<String, DocketRepo>,
+    /// The Mac whose hub pushes to your phone (`fleet.phone_origin`).
+    pub phone_origin: Option<String>,
+    /// This Mac's own name (its computer name), said in `hello`.
+    pub computer_name: Option<String>,
+    /// The pushes each peer sent through this hub lately (as the phone's origin).
+    pub pushes_by: BTreeMap<String, std::collections::VecDeque<std::time::Instant>>,
     /// Each peer's agents this Mac said wait on you, by pane: their state
     /// and since. Kept while the peer is asleep, so a blip doesn't say it
     /// again.
@@ -711,6 +717,21 @@ fn repo_matches(pat: &str, repo: &str) -> bool {
     }
 }
 
+// ---- a Mac's name ----
+
+/// A Mac's name as shown: text only, on one line, at most 40 characters.
+pub fn clean_name(n: &str) -> String {
+    let t: String = n.chars().filter(|c| !c.is_control() && !crate::approve::hidden(*c)).collect();
+    t.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(40).collect()
+}
+
+/// A peer's name for itself (its computer name, as its `hello` said),
+/// cleaned as a label; its node id when it says none.
+pub fn peer_name(core: &Core, node: &str) -> String {
+    let said = fs::peers(core.store.conn()).ok().and_then(|ps| ps.into_iter().find(|p| p.node == node)).and_then(|p| p.hello).and_then(|h| h["name"].as_str().map(clean_name));
+    said.filter(|n| !n.is_empty()).unwrap_or_else(|| node.to_string())
+}
+
 // ---- a docket's repo ----
 
 /// The repo a docket's home folder on this Mac is in, decided once for that
@@ -877,6 +898,9 @@ pub fn status(core: &Core) -> Value {
         "prefix": core.fleet.prefix(),
         "root": r.root,
         "holds_root": core.link.holds_root(),
+        // Where this Mac's pushes go (`fleet.phone_origin`), and the phones it pushes to itself.
+        "phone_origin": core.link.phone_origin,
+        "push_subs": core.store.push_subs().map(|s| s.len()).unwrap_or(0),
         "root_backed_up": root_backed_up(core),
         "orderer": r.orderer,
         "log": r.seq,
@@ -967,6 +991,8 @@ pub fn hello(core: &Core) -> Result<Value> {
         "memory": crate::memory::VERSION,
         "protocol": super::wire::PROTOCOL,
         "live": super::answer::LIVE,
+        // Its own name, for the other Mac to show: a label, never what's trusted.
+        "name": core.link.computer_name,
         "journal_id": fs::journal_id(conn)?,
         "journal": fs::journal_head(conn)?,
         "log": r.seq,

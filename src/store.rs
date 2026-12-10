@@ -1548,7 +1548,7 @@ mod tests {
     fn a_store_with_the_older_memory_table_takes_its_node_id() {
         let mut store = Store::in_memory().unwrap();
         store.conn_for_tests().execute_batch("ALTER TABLE memory DROP COLUMN node; ALTER TABLE memory_entry DROP COLUMN node;").unwrap();
-        let s = crate::fleet::Settings { node: Some("mbp".into()), prefix: Some("D".into()), serve: Vec::new(), answer: Vec::new() };
+        let s = crate::fleet::Settings { node: Some("mbp".into()), prefix: Some("D".into()), serve: Vec::new(), answer: Vec::new(), phone_origin: None };
         let id = crate::fleet::resolve(&s, &store.fleet_recorded().unwrap()).unwrap();
         store.record_fleet(&id).unwrap();
         assert_eq!(store.own(), "mbp");

@@ -240,6 +240,12 @@ fn print_status(v: &Value) {
     }
     let serve = v["serve"].as_array().map(|a| a.iter().filter_map(|p| p.as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default();
     println!("  Serving: {}", if serve.is_empty() { "the fleet log only (fleet.serve)".to_string() } else { serve });
+    let subs = v["push_subs"].as_u64().unwrap_or(0);
+    match v["phone_origin"].as_str() {
+        Some(o) if Some(o) == v["node"].as_str() => println!("  Phone: this Mac pushes for the fleet (fleet.phone_origin); {subs} phones subscribed here"),
+        Some(o) => println!("  Phone: pushes go through {o}; when it's asleep, or for what it isn't served, from this Mac ({subs} phones subscribed here)"),
+        None => {}
+    }
     for p in v["peers"].as_array().into_iter().flatten() {
         // Not following: unheard for 30 s, it's asleep (and when it was last
         // heard); heard, its own error says why.

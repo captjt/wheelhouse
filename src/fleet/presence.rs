@@ -44,6 +44,36 @@ pub struct Presence {
     pub items: Items,
     /// Whether the apps were last told it's awake: a change is said once.
     shown_awake: bool,
+    /// Whether your phone was told it went quiet with asks waiting, this
+    /// time: once per sleep.
+    asleep_told: bool,
+}
+
+/// How long a Mac is quiet before your phone hears it's asleep with asks
+/// waiting: longer than the 30 s the apps wait, so a blip doesn't push.
+pub const ASLEEP_PUSH_MS: i64 = 60_000;
+
+/// What to push when a Mac went quiet with asks waiting: on the phone's
+/// origin only, once per sleep, and only for a Mac heard from since this
+/// hub started (never at its start). `None`: nothing to push.
+pub fn asleep_push(core: &mut Core, node: &str, now: i64) -> Option<Value> {
+    if core.link.phone_origin.is_none() || core.link.phone_origin.as_deref() != core.fleet.node() {
+        return None;
+    }
+    let p = core.link.presence.get(node)?;
+    let asks = p.asks.filter(|n| *n > 0)?;
+    if p.asleep_told || !p.last_heard.is_some_and(|t| now.saturating_sub(t) >= ASLEEP_PUSH_MS) {
+        return None;
+    }
+    let name = link::peer_name(core, node);
+    core.link.presence.get_mut(node)?.asleep_told = true;
+    let (s, them) = if asks == 1 { ("", "it") } else { ("s", "them") };
+    Some(json!({
+        "title": format!("{name} asleep with {asks} ask{s} waiting"),
+        "body": format!("Answer {them} on {name} once it's back."),
+        "tag": format!("asleep:{node}"),
+        "url": "/#/inbox",
+    }))
 }
 
 /// A peer's Inbox items that wait on you: its open messages to you, and
@@ -71,6 +101,7 @@ pub fn awake(core: &Core, node: &str) -> bool {
 pub fn heard(core: &mut Core, node: &str) {
     let p = core.link.presence.entry(node.to_string()).or_default();
     p.last_heard = Some(link::now_ms());
+    p.asleep_told = false;
     if !p.shown_awake {
         p.shown_awake = true;
         shown(core);
@@ -328,7 +359,7 @@ pub async fn watch(shared: Shared, node: String) {
     loop {
         let asked = link::now_ms();
         let got = super::follow::call_raw(&shared, &node, "GET", "/fleet/v1/presence", None, MAX_PRESENCE).await.ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-        {
+        let told = {
             let mut core = shared.lock();
             // Heard, but its answer not taken (too big, out of shape): what
             // it said before isn't kept as if it were still so.
@@ -345,6 +376,12 @@ pub async fn watch(shared: Shared, node: String) {
                 }
             }
             settle(&mut core, &node);
+            asleep_push(&mut core, &node, link::now_ms())
+        };
+        if let Some(note) = told.filter(|_| crate::push::on())
+            && let Err(e) = crate::push::send_all(&shared, &note).await
+        {
+            say!("push: {e:#}");
         }
         tokio::time::sleep(POLL).await;
     }

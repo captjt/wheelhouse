@@ -258,6 +258,7 @@ impl Core {
         let saved = crate::settings::load_checked().ok().and_then(|v| crate::fleet::Settings::from_json(&v).ok());
         core.link.serve = saved.as_ref().map(|s| s.serve.clone()).unwrap_or_default();
         core.link.repos = crate::fleet::link::load_repos(&core.store);
+        core.link.phone_origin = saved.as_ref().and_then(|s| s.phone_origin.clone());
         core.link.answer = saved.map(|s| s.answer).unwrap_or_default();
         Ok(core)
     }
@@ -475,6 +476,17 @@ impl Core {
             say!("fleet: serving {}", if saved.serve.is_empty() { "only the fleet log".to_string() } else { saved.serve.join(", ") });
             self.link.serve = saved.serve.clone();
             // A peer's long poll answers at once, with what's served now.
+            let _ = self.events.send(serde_json::json!({ "type": "fleet" }));
+        }
+        if saved.phone_origin != self.link.phone_origin {
+            say!(
+                "fleet: {}",
+                match &saved.phone_origin {
+                    Some(o) => format!("pushes to your phone go through {o}"),
+                    None => "each Mac pushes to your phone itself".to_string(),
+                }
+            );
+            self.link.phone_origin = saved.phone_origin.clone();
             let _ = self.events.send(serde_json::json!({ "type": "fleet" }));
         }
         if saved.answer != self.link.answer {
@@ -726,6 +738,204 @@ mod fleet_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         TestDir(dir)
+    }
+
+    /// The phone's origin pushes for another Mac only about that Mac's own
+    /// dockets held here, as text, cut, at most 5 in 30 s, making where it
+    /// opens itself; with a test sink no push service is ever contacted.
+    /// A Mac sends a push through the origin only for what it serves it,
+    /// and the origin says once when a Mac went quiet with asks waiting.
+    #[tokio::test]
+    async fn the_phones_origin_pushes_for_another_mac_only_what_it_serves() {
+        use crate::fleet::follow::take;
+        use crate::fleet::roster::tests::{Log, key_data};
+        use crate::fleet::store::Wire;
+        use crate::push::{Route, route};
+        use crate::record::Key;
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+        let _env = crate::settings::ENV_LOCK.lock().await;
+        let (dm, ds) = (scratch(), scratch());
+        let mut mbp = hub(&dm, Some("mbp"), Some("D")).unwrap();
+        let mhub = mbp.keys.get_or_create("hub").unwrap().0.clone();
+        let (mut log, _) = Log::fleet(&[("mbp", "owner", &Key::generate("owner")), ("mbp", "hub", &mhub)]);
+        log.push("node", serde_json::json!({ "node": "studio", "prefix": "S", "added_by": "root" })).unwrap();
+        let fid = log.roster.id.clone();
+        let mut studio = hub(&ds, Some("studio"), Some("S")).unwrap();
+        let skey = studio.keys.get_or_create("hub").unwrap().0.clone();
+        log.push("key", key_data(&fid, "studio", "hub", &skey)).unwrap();
+        studio.link.roster = Some(log.roster.clone());
+        mbp.link.roster = Some(log.roster.clone());
+        let d1 = mbp.open(&Who::Hub, "mbp's own", Value::Null).unwrap();
+        let wires: Vec<Wire> =
+            mbp.store.entries(&d1).unwrap().into_iter().map(|s| Wire { journal: 0, docket: s.docket, node: s.node, seq: s.seq, chain: s.chain, envelope: s.envelope }).collect();
+        let s1 = studio.open(&Who::Owner, "The studio's own", Value::Null).unwrap();
+        // A phone subscribed on the studio, whose push service is a port here: never to be reached.
+        let service = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("https://{}/push/1", service.local_addr().unwrap());
+        studio.store.push_subscribe(&endpoint, "BPeerKey", "AAAAAAAAAAAAAAAAAAAAAA", None).unwrap();
+        let shared = Shared::new(studio);
+        take(&shared, "mbp", wires).await.unwrap();
+        let app = crate::fleet::api::routes().with_state(shared.clone());
+        let push = |body: Value| {
+            let (app, mhub, fid) = (app.clone(), mhub.clone(), fid.clone());
+            async move {
+                let path = "/fleet/v1/push";
+                let bytes = body.to_string().into_bytes();
+                let mut req = Request::builder().method("POST").uri(path).header("content-type", "application/json");
+                for (k, v) in crate::fleet::wire::sign(&mhub, &fid, "studio", "POST", path, &bytes, crate::fleet::link::now_ms()) {
+                    req = req.header(k, v);
+                }
+                let res = app.oneshot(req.body(Body::from(bytes)).unwrap()).await.unwrap();
+                let status = res.status();
+                let got = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+                (status, serde_json::from_slice::<Value>(&got).unwrap_or(Value::Null))
+            }
+        };
+        let ask = |docket: &str, n: usize| serde_json::json!({ "docket": docket, "kind": "needs", "title": format!("Claude Code waits on you {n}"), "body": "Bash: ls\u{202E}\u{1b}[2J" });
+        let sink = ds.0.join("pushes.jsonl");
+        let lines = || std::fs::read_to_string(&sink).unwrap_or_default().lines().map(|l| serde_json::from_str::<Value>(l).unwrap()).collect::<Vec<_>>();
+        let prev = (std::env::var_os("WH_PUSH_SINK"), std::env::var_os("WH_NOTIFY"));
+        unsafe {
+            std::env::set_var("WH_NOTIFY", "off");
+            std::env::remove_var("WH_PUSH_SINK");
+        }
+        // Not the phone's origin: refused.
+        let (st, v) = push(ask(&d1, 0)).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{v}");
+        shared.lock().link.phone_origin = Some("studio".into());
+        // Notifications off, and no test sink: refused, so mbp pushes itself.
+        let (st, v) = push(ask(&d1, 1)).await;
+        assert_eq!((st, v["error"].as_str()), (StatusCode::SERVICE_UNAVAILABLE, Some("notifications are off on studio")));
+        unsafe { std::env::set_var("WH_PUSH_SINK", &sink) };
+        // Only mbp's own dockets held here: not the studio's, not one it doesn't hold.
+        for d in [s1.as_str(), "D-99", "F-0"] {
+            let (st, v) = push(ask(d, 2)).await;
+            assert_eq!(st, StatusCode::NOT_FOUND, "{d}: {v}");
+        }
+        // The peer names only the words: a url, a tag, a kind of its own, refused.
+        let mut b = ask(&d1, 3);
+        b["url"] = serde_json::json!("https://evil.example");
+        assert_eq!(push(b).await.0, StatusCode::BAD_REQUEST);
+        let mut b = ask(&d1, 3);
+        b["kind"] = serde_json::json!("anything");
+        assert_eq!(push(b).await.0, StatusCode::BAD_REQUEST);
+        let (st, v) = push(ask(&d1, 4)).await;
+        assert_eq!((st, v["sent"].as_u64()), (StatusCode::OK, Some(1)), "{v}");
+        let got = lines();
+        assert_eq!(got.len(), 1);
+        let note = &got[0]["note"];
+        assert_eq!(
+            (note["title"].as_str(), note["tag"].as_str(), note["url"].as_str()),
+            (Some("mbp: Claude Code waits on you 4"), Some(format!("mbp:{d1}").as_str()), Some(format!("/#/d/{d1}").as_str()))
+        );
+        let body = note["body"].as_str().unwrap();
+        assert!(body.starts_with("Bash: ls") && !body.chars().any(|c| c == '\u{202E}' || c == '\u{1b}'), "{body:?}");
+        // Long words are cut.
+        let mut long = ask(&d1, 5);
+        long["title"] = serde_json::json!("t".repeat(500));
+        long["body"] = serde_json::json!("b".repeat(5000));
+        assert_eq!(push(long).await.0, StatusCode::OK);
+        let note = &lines()[1]["note"];
+        assert!(note["title"].as_str().unwrap().chars().count() <= 121 && note["body"].as_str().unwrap().chars().count() <= 1001, "{note}");
+        // At most 5 in 30 s from one Mac.
+        for n in 6..9 {
+            assert_eq!(push(ask(&d1, n)).await.0, StatusCode::OK);
+        }
+        let (st, v) = push(ask(&d1, 9)).await;
+        assert_eq!(st, StatusCode::TOO_MANY_REQUESTS, "{v}");
+        assert_eq!(lines().len(), 5);
+        // No push service was contacted, for any of them.
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(200), service.accept()).await.is_err(), "the push service was contacted");
+
+        // Where a push goes. The studio, the origin: its own here; mbp's
+        // dockets are mbp's to push (through it), never pushed here twice.
+        {
+            let core = shared.lock();
+            assert_eq!(route(&core, Some(&s1)), Route::Here);
+            assert_eq!(route(&core, Some(&d1)), Route::Not);
+            assert_eq!(route(&core, None), Route::Here);
+        }
+        // mbp: through the studio what it serves it; the rest here.
+        let mut mbp = mbp;
+        mbp.link.phone_origin = Some("studio".into());
+        mbp.link.serve = vec!["*".into()];
+        let mem = mbp.open(&Who::Hub, "Memory: o/api", Value::Null).unwrap();
+        mbp.store.meta_set("memory.docket.o/api", &mem).unwrap();
+        assert_eq!(route(&mbp, Some(&d1)), Route::Through("studio".into()));
+        assert_eq!(route(&mbp, Some(&mem)), Route::Here, "a memory docket's asks never cross");
+        mbp.link.serve = vec!["memory:*".into()];
+        assert_eq!(route(&mbp, Some(&d1)), Route::Here, "not served there: pushed here");
+        mbp.link.phone_origin = None;
+        mbp.link.serve = vec!["*".into()];
+        assert_eq!(route(&mbp, Some(&d1)), Route::Here, "unset: as before");
+        // The studio asleep: from mbp's own phones instead. Took it and
+        // didn't answer: not again, so never twice.
+        let msink = dm.0.join("pushes.jsonl");
+        unsafe { std::env::set_var("WH_PUSH_SINK", &msink) };
+        mbp.store.push_subscribe("https://127.0.0.1:9/push/m", "BPeerKey", "AAAAAAAAAAAAAAAAAAAAAA", None).unwrap();
+        let mshared = Shared::new(mbp);
+        let peer = |url: String| crate::fleet::store::Peer { node: "studio".into(), url, ..Default::default() };
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        crate::fleet::store::peer_put(mshared.lock().store.conn(), &peer(format!("http://{closed}"))).unwrap();
+        let note = serde_json::json!({ "title": "t", "body": "b", "tag": "g", "url": "/" });
+        crate::push::through(&mshared, "studio", &d1, "needs", "t", "b", &note).await;
+        let mlines = || std::fs::read_to_string(&msink).unwrap_or_default().lines().count();
+        assert_eq!(mlines(), 1, "asleep: pushed from mbp");
+        let broken = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = broken.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = broken.accept().await else { return };
+                let mut buf = [0u8; 4096];
+                let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+                drop(sock);
+            }
+        });
+        crate::fleet::store::peer_put(mshared.lock().store.conn(), &peer(format!("http://{at}"))).unwrap();
+        crate::push::through(&mshared, "studio", &d1, "needs", "t", "b", &note).await;
+        assert_eq!(mlines(), 1, "it may have gone through the studio: not pushed again");
+        let count = |outcome: &str| {
+            mshared.lock().store.conn().query_row("SELECT COUNT(*) FROM fleet_writes WHERE via = 'push' AND outcome = ?1", [outcome], |r| r.get::<_, i64>(0)).unwrap()
+        };
+        assert_eq!((count("asleep"), count("here"), count("unknown")), (1, 1, 1));
+
+        // mbp quiet with asks waiting: the phone is told once, after 60 s, never at the studio's start.
+        let now = crate::fleet::link::now_ms();
+        {
+            let mut core = shared.lock();
+            assert!(crate::fleet::presence::asleep_push(&mut core, "mbp", now + 120_000).is_none(), "never heard since it started");
+            crate::fleet::presence::heard(&mut core, "mbp");
+            core.link.presence.get_mut("mbp").unwrap().asks = Some(2);
+            let heard = core.link.presence["mbp"].last_heard.unwrap();
+            assert!(crate::fleet::presence::asleep_push(&mut core, "mbp", heard + 59_000).is_none(), "a blip");
+            let note = crate::fleet::presence::asleep_push(&mut core, "mbp", heard + 60_000).expect("asleep with asks");
+            assert_eq!((note["title"].as_str(), note["url"].as_str(), note["tag"].as_str()), (Some("mbp asleep with 2 asks waiting"), Some("/#/inbox"), Some("asleep:mbp")));
+            assert!(crate::fleet::presence::asleep_push(&mut core, "mbp", heard + 600_000).is_none(), "once per sleep");
+            // Heard again, then quiet again: once more.
+            crate::fleet::presence::heard(&mut core, "mbp");
+            let heard = core.link.presence["mbp"].last_heard.unwrap();
+            assert!(crate::fleet::presence::asleep_push(&mut core, "mbp", heard + 60_000).is_some());
+            // No asks waiting: nothing to say.
+            crate::fleet::presence::heard(&mut core, "mbp");
+            core.link.presence.get_mut("mbp").unwrap().asks = Some(0);
+            assert!(crate::fleet::presence::asleep_push(&mut core, "mbp", heard + 600_000).is_none());
+            // Not the origin: nothing.
+            core.link.presence.get_mut("mbp").unwrap().asks = Some(1);
+            core.link.phone_origin = Some("mbp".into());
+            assert!(crate::fleet::presence::asleep_push(&mut core, "mbp", heard + 600_000).is_none());
+        }
+        unsafe {
+            match prev.0 {
+                Some(v) => std::env::set_var("WH_PUSH_SINK", v),
+                None => std::env::remove_var("WH_PUSH_SINK"),
+            }
+            match prev.1 {
+                Some(v) => std::env::set_var("WH_NOTIFY", v),
+                None => std::env::remove_var("WH_NOTIFY"),
+            }
+        }
     }
 
     /// An agent's docket is served by a repo pattern by its home folder's
@@ -1891,7 +2101,7 @@ mod fleet_tests {
     /// `fleet::resolve` gives these settings and this store, or why not.
     fn hub(dir: &std::path::Path, node: Option<&str>, prefix: Option<&str>) -> Result<Core> {
         let store = Store::open(&dir.join("wheelhouse.db"))?;
-        let s = crate::fleet::Settings { node: node.map(Into::into), prefix: prefix.map(Into::into), serve: Vec::new(), answer: Vec::new() };
+        let s = crate::fleet::Settings { node: node.map(Into::into), prefix: prefix.map(Into::into), serve: Vec::new(), answer: Vec::new(), phone_origin: None };
         let id = crate::fleet::resolve(&s, &store.fleet_recorded()?)?;
         let mut core = Core::new_as(store, Keyring::open(&dir.join("keys"))?, "you", id)?;
         core.images_dir = dir.join("images");
