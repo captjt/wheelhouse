@@ -261,6 +261,14 @@ pub fn gather(conn: &Connection, repo: &str, q: &str, tiers: &[&str]) -> Result<
     Ok(Gathered { pool, keywords, mems, vectors, missing })
 }
 
+/// Drop from `cache` the vectors the store no longer keeps (a text no live
+/// memory says any more).
+fn keep_kept(conn: &Connection, cache: &mut HashMap<String, Arc<[f32]>>) -> Result<()> {
+    let kept: HashSet<String> = conn.prepare("SELECT sha FROM memory_vecs WHERE model = ?1")?.query_map([MODEL], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    cache.retain(|sha, _| kept.contains(sha));
+    Ok(())
+}
+
 /// The vectors of these texts, from `VECS`, reading those it hasn't got.
 fn vectors_of(conn: &Connection, shas: HashSet<String>) -> Result<HashMap<String, Arc<[f32]>>> {
     let mut out = HashMap::with_capacity(shas.len());
@@ -893,9 +901,8 @@ async fn warm_pass(shared: &Shared) -> Result<()> {
         let conn = core.store.conn();
         conn.execute("DELETE FROM memory_vecs WHERE sha NOT IN (SELECT doc_sha FROM memory WHERE expired_at IS NULL)", [])?;
         // Nor kept in memory: only what a live memory says.
-        let kept: HashSet<String> = conn.prepare("SELECT sha FROM memory_vecs WHERE model = ?1")?.query_map([MODEL], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
         if let Some(cache) = VECS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            cache.retain(|sha, _| kept.contains(sha));
+            keep_kept(conn, cache)?;
         }
         conn.execute("DELETE FROM memory_alt WHERE id NOT IN (SELECT id FROM memory WHERE expired_at IS NULL)", [])?;
     }
@@ -1137,6 +1144,27 @@ mod tests {
     fn a_store_in_memory_has_no_readers() {
         let core = test_core();
         assert!(core.store.readers().read(|_| Ok(())).unwrap().is_none());
+    }
+
+    /// What the background pass leaves of the vectors kept in memory: those
+    /// of texts a live memory says, not one retired.
+    #[test]
+    fn the_vectors_kept_in_memory_follow_the_live_memories() {
+        let mut core = test_core();
+        let a = remember(&mut core, &Who::Owner, w("Tokens refresh every hour.")).unwrap()["id"].as_str().unwrap().to_string();
+        remember(&mut core, &Who::Owner, w("Release notes use US spelling.")).unwrap();
+        let conn = core.store.conn();
+        store_vectors(conn, &embed_texts(&missing_vectors(conn, 32).unwrap(), &fake)).unwrap();
+        let mut cache: HashMap<String, Arc<[f32]>> =
+            conn.prepare("SELECT sha FROM memory_vecs").unwrap().query_map([], |r| r.get::<_, String>(0)).unwrap().map(|s| (s.unwrap(), Arc::from(vec![0f32]))).collect();
+        cache.insert("not a live text".into(), Arc::from(vec![0f32]));
+        let gone = crate::memory::get(conn, &a).unwrap().unwrap().doc_sha;
+        crate::memory::forget(&mut core, &Who::Owner, &a, None).unwrap();
+        let conn = core.store.conn();
+        conn.execute("DELETE FROM memory_vecs WHERE sha NOT IN (SELECT doc_sha FROM memory WHERE expired_at IS NULL)", []).unwrap();
+        keep_kept(conn, &mut cache).unwrap();
+        assert_eq!(cache.len(), 1);
+        assert!(!cache.contains_key(&gone));
     }
 
     #[test]
