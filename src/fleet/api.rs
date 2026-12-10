@@ -113,14 +113,17 @@ async fn changes(State(shared): State<Shared>, method: Method, uri: Uri, h: Head
     let wait = q.wait.unwrap_or(0).min(30);
     let err = |e: anyhow::Error| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"));
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(wait);
+    let mut first: Option<String> = None;
     loop {
         let (own, served, mut events) = {
             let core = shared.lock();
             (core.store.own().to_string(), link::served(&core).map_err(err)?, core.events.subscribe())
         };
         let (entries, next) = read(&shared, |c| fs::changes(c, &own, q.after.max(0), limit, |d| served.has(d))).map_err(err)?;
-        if !entries.is_empty() || tokio::time::Instant::now() >= deadline {
-            return ok(json!({ "entries": entries, "next": next }));
+        // What's served changed while it waited: the peer hears at once.
+        let moved_on = first.get_or_insert_with(|| served.mark()) != &served.mark();
+        if !entries.is_empty() || moved_on || tokio::time::Instant::now() >= deadline {
+            return ok(json!({ "entries": entries, "next": next, "served": served.mark() }));
         }
         // Nothing yet: wait for the record to move, or the deadline.
         let moved = async {
@@ -134,7 +137,7 @@ async fn changes(State(shared): State<Shared>, method: Method, uri: Uri, h: Head
             }
         };
         if tokio::time::timeout_at(deadline, moved).await.is_err() {
-            return ok(json!({ "entries": [], "next": next }));
+            return ok(json!({ "entries": [], "next": next, "served": served.mark() }));
         }
     }
 }

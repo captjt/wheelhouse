@@ -444,6 +444,8 @@ impl Core {
         if saved.serve != self.link.serve {
             say!("fleet: serving {}", if saved.serve.is_empty() { "only the fleet log".to_string() } else { saved.serve.join(", ") });
             self.link.serve = saved.serve.clone();
+            // A peer's long poll answers at once, with what's served now.
+            let _ = self.events.send(serde_json::json!({ "type": "fleet" }));
         }
         let held = crate::fleet::held(&self.fleet, &saved);
         if held != self.fleet_held {

@@ -265,6 +265,12 @@ async fn pass(shared: &Shared, node: &str) -> Result<()> {
             l.online = true;
             l.error = None;
         });
+        if let (Some(then), Some(now)) = (h["served"].as_str(), page["served"].as_str())
+            && then != now
+        {
+            // Hello again, which compares each strand with the inventory.
+            return Ok(());
+        }
     }
 }
 
@@ -318,6 +324,17 @@ fn keep_hello(shared: &Shared, node: &str, h: &Value, sent: i64, back: i64) -> R
         }
     }
     let mut p = fs::peers(core.store.conn())?.into_iter().find(|p| p.node == node).ok_or_else(|| anyhow!("{node} is no longer a peer"))?;
+    // It serves more, or less, than it did: its cursor may be past entries
+    // never sent here. Kept on the peer (no journal id), so a restart
+    // before the repair still repairs.
+    let was = p.hello.as_ref().and_then(|w| w["served"].as_str().map(str::to_string));
+    if let (Some(was), Some(now)) = (was, h["served"].as_str())
+        && was != now
+    {
+        say!("fleet: {node} serves other dockets now");
+        p.journal_id = None;
+        core.link.repair.insert(node.to_string());
+    }
     p.hello = Some(h.clone());
     p.skew_ms = skew;
     fs::peer_put(core.store.conn(), &p)?;

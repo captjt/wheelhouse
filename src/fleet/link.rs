@@ -574,6 +574,19 @@ impl Served {
     pub fn has(&self, docket: &str) -> bool {
         docket == LOG || self.all || self.dockets.contains(docket)
     }
+
+    /// A short name for what's served, said in `hello` and each page of
+    /// `changes`: when it changes, a peer's cursor may be past entries it
+    /// was never sent, so it compares each strand with the inventory.
+    pub fn mark(&self) -> String {
+        if self.all {
+            return "*".into();
+        }
+        let mut d: Vec<&str> = self.dockets.iter().map(String::as_str).collect();
+        d.sort_unstable();
+        use sha2::Digest;
+        hex::encode(&sha2::Sha256::digest(d.join("\n").as_bytes())[..8])
+    }
 }
 
 /// A `fleet.serve` pattern: `*`; `memory:*`; `memory:owner/name` or
@@ -732,6 +745,7 @@ pub fn hello(core: &Core) -> Result<Value> {
         "journal": fs::journal_head(conn)?,
         "log": r.seq,
         "time": now_ms(),
+        "served": served(core)?.mark(),
         "servers": fs::servers(conn)?.into_iter().filter(|s| Some(s.node.as_str()) == core.fleet.node() && matches!(s.runtime.as_str(), "rex" | "mac")).collect::<Vec<_>>(),
     }))
 }
@@ -768,6 +782,7 @@ pub fn leave(core: &mut Core, drop: bool) -> Result<Value> {
     if drop {
         core.store.forget_parsed();
         crate::memory::rebuild(&mut core.store)?;
+        refresh_foreign(core);
     }
     let _ = core.events.send(json!({ "type": "fleet" }));
     Ok(json!({ "left": true, "entries_dropped": dropped.0, "dockets_dropped": dropped.1 }))
@@ -786,6 +801,19 @@ mod tests {
             assert!(!serve_pattern_ok(bad), "{bad}");
         }
         assert!(repo_matches("captjt/*", "captjt/wheelhouse") && !repo_matches("captjt/*", "captjtx/w") && repo_matches("a/b", "a/b") && !repo_matches("a/b", "a/bc"));
+    }
+
+    #[test]
+    fn what_is_served_has_a_mark_that_moves_with_it() {
+        let a = Served { all: false, dockets: ["D-1", "D-2"].map(String::from).into() };
+        let b = Served { all: false, dockets: ["D-2", "D-1"].map(String::from).into() };
+        let c = Served { all: false, dockets: ["D-1", "D-2", "D-3"].map(String::from).into() };
+        let none = Served { all: false, dockets: HashSet::new() };
+        assert_eq!(a.mark(), b.mark());
+        assert_ne!(a.mark(), c.mark());
+        assert_ne!(none.mark(), a.mark());
+        assert_eq!(Served { all: true, dockets: HashSet::new() }.mark(), "*");
+        assert!(none.has(LOG) && !none.has("D-1") && a.has("D-2"));
     }
 
     #[test]

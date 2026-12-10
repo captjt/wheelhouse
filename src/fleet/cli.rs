@@ -151,11 +151,11 @@ pub fn run(cmd: Option<FleetCmd>) -> Result<()> {
             let v = call("/api/fleet/leave", json!({ "drop": drop }))?;
             if drop {
                 println!(
-                    "Left: following no one, and took out {} entries of {} dockets this Mac held for its peers. wh verify checks what's left.",
+                    "Left: following no one, and took out {} entries of {} dockets this Mac held for its peers. Its panes are no longer kept off: stop the other Mac's hub before this one follows them again as a Rex host. wh verify checks what's left.",
                     v["entries_dropped"], v["dockets_dropped"]
                 );
             } else {
-                println!("Left: following no one. The peers' dockets this Mac holds stay, read only; wh fleet leave --drop takes them out.");
+                println!("Left: following no one. The peers' dockets this Mac holds stay, read only, and their panes stay theirs; wh fleet leave --drop takes both out.");
             }
         }
         Some(FleetCmd::Follow { docket, node }) => {

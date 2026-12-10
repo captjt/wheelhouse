@@ -93,6 +93,18 @@ as studio "$wh" verify >"$t/verify" 2>&1 || fail "verify on the studio, holding 
 as mbp "$wh" verify >"$t/verify" 2>&1 || fail "verify on mbp, holding the studio's: $(cat "$t/verify")"
 ok "$(heads mbp | wc -l | tr -d ' ') strands the same on both; $(handed mbp | wc -l | tr -d ' ') memories handed out on each"
 
+step "serving more later: what was written meanwhile comes, though the cursor is past it"
+api -X POST "$(base studio)/api/settings" -d '{"fleet": {"serve": ["memory:*"]}}' >/dev/null || fail "fleet.serve narrowed on the studio"
+SN=$(api -X POST "$(base studio)/api/dockets" -d '{"title": "Not served yet"}' | jq -r .docket)
+api -X POST "$(base studio)/api/dockets/$SN/note" -d '{"body": "while unserved"}' >/dev/null || fail "a note on $SN"
+as studio env REX_BLOCK=block:agent-1 "$wh" remember --repo o/api "Served while $SN isn't." >/dev/null || fail "a memory on the studio"
+until_ "mbp didn't get the studio's memory: $(diff <(heads mbp) <(heads studio | grep -v "^$SN ") | head -3)" sh -c "[ \"\$(sqlite3 $t/mbp/state/wheelhouse.db \"SELECT docket || ' ' || node || ' ' || MAX(seq) || ' ' || chain FROM entries GROUP BY docket, node ORDER BY docket, node\")\" = \"\$(sqlite3 $t/studio/state/wheelhouse.db \"SELECT docket || ' ' || node || ' ' || MAX(seq) || ' ' || chain FROM entries WHERE docket <> '$SN' GROUP BY docket, node ORDER BY docket, node\")\" ]"
+heads mbp | grep -q "^$SN " && fail "mbp got $SN while it wasn't served"
+api -X POST "$(base studio)/api/settings" -d '{"fleet": {"serve": ["*"]}}' >/dev/null || fail "fleet.serve widened on the studio"
+until_ "mbp didn't get $SN once it was served: $(diff <(heads mbp) <(heads studio) | head -3)" same_heads
+grep -q "fleet: studio serves other dockets now" "$t/mbp/hub.log" || fail "mbp didn't say why it compared"
+ok "$SN kept back, then taken in from the inventory once served"
+
 step "nothing on one writes the other's dockets; a note goes to it live, and is counted"
 for path in "D-1/set" "D-1/intent" "D-1/hold"; do
   code=$(try -X POST "$(base studio)/api/dockets/$path" -d '{"title": "x", "text": "x", "reason": "x"}')

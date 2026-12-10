@@ -4,7 +4,9 @@ Wheelhouse can run a hub on each of your Macs (the MacBook Pro and the
 Mac Studio), with no hosted database between them. The design and its
 phases are in the Claude Doc *Wheelhouse Fleet: specification*, attached
 to D-548. This page is what's built so far: **phase 2, node ids and docket
-prefixes.** Pairing, replication and one Inbox across Macs come later.
+prefixes**, and **phase 3, pairing two hubs, each following the other, read
+only.** One Inbox across Macs, and writing to the other Mac's dockets,
+come later.
 
 Until a Mac's hub has its own node id and prefix, don't start a hub there:
 keep it a Rex host of the other Mac's hub (phase 1). An unpaired hub with
@@ -183,6 +185,193 @@ strands), then install the older build. To go back to the store exactly as
 it was, stop the hub and put `wheelhouse.db.pre-strands` in place of
 `wheelhouse.db`: anything written since is lost on this Mac.
 
+## Pairing
+
+Two hubs, each with its node id and prefix, become a fleet in three
+steps. Nothing is shared between them before the last, and you check
+the other Mac's identity yourself, on its screen.
+
+1. **`wh fleet init`**, once, on the Mac that holds the fleet's root key
+   (the MacBook Pro). It makes the root key
+   (`~/.local/state/wheelhouse/fleet/root.seed`, 0600) and the fleet log
+   `F-0`: the fleet's id and name, this Mac as a node, and its keys. `F-0`
+   is ordered on that Mac's strand, and every entry on it after the first
+   is signed by the root key.
+2. **`wh fleet backup-root FILE`**, on the same Mac, before any Mac is
+   added (`wh fleet add` refuses until it's done). It seals the root key
+   under a passphrase of 12 characters or more (scrypt, then
+   XChaCha20-Poly1305) into FILE. Keep FILE off both Macs. Restore it once
+   on the other Mac with `wh fleet restore-root FILE --check`: it says
+   whether it opens and which key it is, and writes nothing. Without
+   `--check`, it makes that Mac the root's holder, for when this one is
+   gone.
+3. **`wh fleet join --url https://<this Mac>.<tailnet>.ts.net`** on the new
+   Mac prints a pairing code and six words: the fingerprint of its node id,
+   prefix and keys. **`wh fleet add studio --prefix S --url
+   https://<root Mac>.<tailnet>.ts.net`** on the root's Mac asks for the
+   code, fetches the new Mac's keys with it, and asks you to type the six
+   words *as the other Mac's screen shows them*. When they match, it writes
+   the new node and its keys to `F-0` and hands the new Mac the log.
+
+The code is `whpair1.<secret>.<url>`. Every pairing call, and its answer,
+carries an HMAC of its path and body under the secret, so neither Mac
+trusts what came back without it. The code is good for 30 minutes, for one
+add, and for 20 wrong tries; it lives only in the joining hub's memory, so
+it's gone if that hub restarts. A prefix or node id already on `F-0`, a
+code that's wrong, spent or out of date, or six words that don't match
+are refused, and nothing is written.
+
+The peers' addresses are kept in the store (`fleet_peers`), not in
+settings. Each hub answers peers on `/fleet/v1` through the tailnet
+listener (`wh web --publish`), which answers only the Mac's own Tailscale
+user: **both Macs must be logged in to Tailscale as the same user.**
+
+## What each Mac serves
+
+`fleet.serve` (Settings → Hub) says which of this Mac's dockets its peers
+copy. Empty (the default), only `F-0` goes.
+
+| Pattern | Serves |
+| --- | --- |
+| `*` | Every docket this Mac numbers |
+| `memory:*` | Every repo's memory docket |
+| `memory:owner/name` | One repo's memory docket |
+| `owner/name`, `owner/*` | That repo's memory docket and its review dockets |
+
+A work repo's dockets go only once you name them: an employer may say
+where its code and its review text may live, and a pattern names exactly
+what leaves this Mac. A Mac serves only its own strand, never what it
+holds of a peer's, and only the files a served entry names. A change to
+`fleet.serve` takes effect at once; a peer asks for what it hasn't got
+from its inventory.
+
+## Following
+
+Each hub runs one loop per peer:
+
+- **`hello`**: the peer's fleet id and node id are checked against `F-0`,
+  its clock is compared (and the difference kept), and its build: a
+  different fold or memory version is shown in Attention; a different
+  protocol stops following until both run the same build.
+- **`changes`**: a long poll (25 s) for what the peer has written after
+  this hub's cursor into its journal, in pages of up to 8 MB.
+- Each page is checked before anything is written: shapes and sizes, then
+  every entry's signature, off the store's lock, against the keys `F-0`
+  says that node had at the entry's time, with the role its signer had
+  (an owner key signs as a person, a hub key as the hub, an agent key as
+  that agent; claims, turns, releases and checks are the hub's). An entry
+  must be on the strand of the node whose prefix its docket has, signed by
+  that node's key, under that node's name (`hub@studio`). Then the page
+  goes in as one transaction, and the cursor moves.
+
+Requests between hubs are signed by the sender's hub key over the fleet
+id, the receiving node, the method, the path and query, the time and the
+body's hash. A request more than 5 minutes off the receiver's clock, a
+replay of one seen, or one signed by a key that isn't another node's live
+hub key on `F-0` is refused. A clock that far off is said in Attention,
+with how far, on both Macs; nothing is lost, and following catches up
+once it's right.
+
+What goes wrong, and what the hub does:
+
+| Case | What happens |
+| --- | --- |
+| An entry it holds already, the same bytes | Dropped |
+| A gap: the next entry isn't the next of that strand | That strand is fetched again from what it holds (`/fleet/v1/strands`) |
+| A gap in `F-0` | Nothing of that page goes in until `F-0` is whole |
+| A fork: another entry where one is held | That strand stops, shown in Attention (`fleet_halted`); the rest is followed. `wh fleet follow DOCKET NODE` follows it again, from what it holds |
+| A lost cursor: past the peer's head, or a new journal (its store made again) | Repaired from the peer's inventory: each strand from its head here |
+| A store with nothing of the peer's | A cold seed, page by page through `changes` |
+
+The cursor is disposable: `fleet_peers` can be emptied and the next pass
+repairs from the inventory. `wh fleet` shows each peer: whether it's
+reached, its clock, its cursor, what taking its entries in has cost, and
+the strands stopped. `wh fleet sync` asks every peer now.
+
+On a re-signed copy of the MacBook Pro's record (31,895 entries, 42 MB),
+two hubs on one Mac seeded it cold in 3.8 s from `wh fleet add` to every
+head matching: 1.3 s checking signatures and hashes, 0.7 s writing,
+fsync and folding included; `wh verify` on the copy took 2.1 s. The target
+is 3 minutes.
+
+## Read only
+
+A hub never writes to a docket another Mac numbers. Every way in that
+would (a set, a status, a claim, a check) is refused with the docket's
+Mac named, and counted (`fleet_writes`): the count phase 6 is decided on.
+Two things reach the other Mac instead, live:
+
+- **A note** on a peer's docket goes to that Mac's hub, which writes it.
+- **A message** to a pane on the other Mac (`studio/<pane>`) or to a
+  docket's agents there (`@S-3`) goes to that hub to deliver.
+
+When that Mac's hub isn't reached, you're told it's asleep and nothing is
+written; that's counted too. `wh verify` on each Mac checks the other's
+dockets against `F-0`'s keys, and `F-0` itself against the root key.
+
+## Whose panes
+
+A Mac in the fleet runs its own hub, so its panes are its own. Each hub
+keeps where its Rex is reached and its own host names (its tailnet name,
+`<LocalHostName>.local`) in `fleet_servers`, and says them in `hello`. A
+peer then:
+
+- lets go at once of a Rex host reached at one of them, even one still in
+  `rex hosts` from phase 1, and doesn't list it to start agents on;
+- leaves Herdr machines reached at those names out of what it follows, so
+  it never hooks, approves or pastes into their terminals.
+
+`fleet_servers` is kept, so a hub that starts again stays off them before
+it hears from its peer. A name a hub has as its own is never taken from it
+by a peer's word. A peer can only make this hub keep off a server, never
+act on one.
+
+## Leaving
+
+`wh fleet leave` stops following every peer. What this Mac holds of
+theirs stays, read only, and their panes stay theirs. `wh fleet leave
+--drop` also takes their strands out of this store (and the dockets it
+held only through them, and their servers), keeps `F-0` and everything
+this Mac wrote, and builds memory again from what's left; `wh verify`
+then passes on what it keeps. Stop the other Mac's hub before this one
+follows its panes again as a Rex host.
+
+## Pairing the MacBook Pro and the Studio
+
+The run on the two real Macs, once both have a build with phase 3.
+
+1. **Both Macs on the same Tailscale user**: `tailscale status` on each
+   shows the same login. On each, `wh web --publish` and note its address
+   (`https://<mac>.<tailnet>.ts.net`).
+2. **The MacBook Pro**: `wh settings get fleet.node` says `mbp`. Then
+   `wh fleet init --name "My Macs" --node mbp --prefix D`.
+3. **Back up the root**: `wh fleet backup-root /Volumes/<USB>/wh-root.sealed`
+   with a passphrase you'll keep in your password manager. Keep the file
+   off both Macs.
+4. **The drill, on the Studio**: copy the file over, then
+   `wh fleet restore-root /path/to/wh-root.sealed --check`. It must say it
+   opens, with the same key id as `wh fleet` shows on the MacBook Pro.
+   Delete the copy from the Studio.
+5. **The Studio's hub**, fresh, as in "Who a hub is" above: `fleet.node`
+   `studio` and `fleet.prefix` `S` in its `settings.json` before its first
+   start. The MacBook Pro may still follow the Studio as a Rex host
+   meanwhile: pairing ends that.
+6. **Join**: on the Studio, `wh fleet join --url https://<studio>.<tailnet>.ts.net`.
+   Leave its screen up.
+7. **Add**: on the MacBook Pro, `wh fleet add studio --prefix S --url
+   https://<mbp>.<tailnet>.ts.net`, paste the code, and type the six words
+   from the Studio's screen.
+8. **What to serve**: on each Mac, `wh settings set fleet.serve '["memory:*"]'`
+   to start with; add `owner/name` for a repo whose review dockets should
+   go, only where that's allowed.
+9. **Check** on both: `wh fleet` shows the other reached, no skew, no
+   strands stopped; the same docket shows the same head on both
+   (`wh verify` prints them); a note on an `S-` docket from the MacBook Pro
+   lands on the Studio; the MacBook Pro's log says it stopped following
+   Rex on the Studio, and the Studio is gone from where it starts agents.
+10. **To undo**: `wh fleet leave --drop` on each, then `wh verify`. See
+    "Rolling back" for an older build.
+
 ## Every table, classed
 
 Replicating the record doesn't replicate what a hub keeps beside it. Every
@@ -230,12 +419,14 @@ the rest is folded here from them.
 
 ## What isn't built yet
 
-Pairing (`wh fleet init`, `join`, `add`) and the fleet log `F-0`;
-`fleet.peers`; following another Mac's dockets; the `after` field; and
+One Inbox and one Attention across Macs (phase 4); the phone reaching
+either Mac (phase 5); writing to the other Mac's dockets, decided on the
+counts above (phase 6); controllers moving between Macs (phase 7); a third
+Mac; relaying (a Mac serves only what it wrote); taking a node or key out
+with `purge` (refused for now; `revoke` works); the `after` field; and
 keying a docket's agents by node in the fold (`src/record/fold.rs`,
-`join`). Until phase 3, no hub holds another Mac's entries, and `@local`
-and `@mbp` are one node, so an agent claimed before the switch stays one
-agent after it.
+`join`). `@local` and `@mbp` are still one node, so an agent claimed
+before the switch stays one agent after it.
 
 A teammate who joins a Teams workspace later with a handle equal to a
 node id is read by docket shape everywhere it matters (the fold, the apps,

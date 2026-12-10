@@ -325,6 +325,53 @@ pub fn drop_strands(c: &mut Connection, node: &str, own: &str) -> Result<(usize,
         }
     }
     tx.execute("DELETE FROM fleet_halted WHERE node = ?1", params![node])?;
+    // Its servers too: a hub rolled back to following that Mac as a Rex
+    // host (phase 1) follows them again.
+    tx.execute("DELETE FROM fleet_servers WHERE node = ?1", params![node])?;
     tx.commit()?;
     Ok((entries, dockets))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn db() -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(SCHEMA).unwrap();
+        c.execute_batch("CREATE TABLE entries (docket TEXT, node TEXT, seq INTEGER); CREATE TABLE dockets (id TEXT);").unwrap();
+        c
+    }
+
+    fn srv(runtime: &str, server: &str, node: &str) -> Server {
+        Server { runtime: runtime.into(), server: server.into(), node: node.into(), label: None }
+    }
+
+    #[test]
+    fn a_peer_never_takes_a_server_this_hub_has_as_its_own() {
+        let c = db();
+        assert!(server_put(&c, &srv("rex", "mbp.ts.net", "mbp"), "mbp").unwrap());
+        assert!(!server_put(&c, &srv("rex", "mbp.ts.net", "studio"), "mbp").unwrap(), "a peer claimed this hub's own Rex");
+        assert_eq!(servers(&c).unwrap()[0].node, "mbp");
+        // A peer's server this hub learns is its own after all is taken back.
+        assert!(server_put(&c, &srv("mac", "studio.local", "studio"), "mbp").unwrap());
+        assert!(server_put(&c, &srv("mac", "studio.local", "mbp"), "mbp").unwrap());
+        assert!(servers(&c).unwrap().iter().all(|s| s.node == "mbp"));
+    }
+
+    #[test]
+    fn dropping_a_peers_strands_forgets_its_servers_and_keeps_ours() {
+        let mut c = db();
+        c.execute_batch(
+            "INSERT INTO entries VALUES ('S-1', 'studio', 1), ('S-1', 'studio', 2), ('D-1', 'mbp', 1), ('F-0', 'studio', 3); INSERT INTO dockets VALUES ('S-1'), ('D-1');",
+        )
+        .unwrap();
+        server_put(&c, &srv("rex", "studio.ts.net", "studio"), "mbp").unwrap();
+        server_put(&c, &srv("rex", "mbp.ts.net", "mbp"), "mbp").unwrap();
+        assert_eq!(drop_strands(&mut c, "studio", "mbp").unwrap(), (2, 1));
+        assert!(drop_strands(&mut c, "mbp", "mbp").is_err(), "its own strand dropped");
+        assert_eq!(servers(&c).unwrap().iter().map(|s| s.server.as_str()).collect::<Vec<_>>(), ["mbp.ts.net"]);
+        let left: i64 = c.query_row("SELECT COUNT(*) FROM entries", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 2, "the fleet log and this hub's own strand stay");
+    }
 }
