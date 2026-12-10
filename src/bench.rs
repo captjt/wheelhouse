@@ -260,3 +260,97 @@ impl Drop for Lap<'_> {
         self.0.set(self.0.get() + self.1.elapsed());
     }
 }
+
+/// A store shaped as the one measured, every entry signed again by a
+/// stand-in key of the same name: the same dockets, kinds, sizes, files and
+/// order, with chains, ids and `replaces` made again to match. For a cold
+/// seed between two stand-in hubs, which can't take in entries signed by
+/// keys they don't have. Writes `WHEELHOUSE_BENCH_OUT/wheelhouse.db` and its
+/// `keys/`. Never point it at the live hub's folder.
+#[test]
+#[ignore]
+fn bench_resigned_copy() {
+    use crate::record::{Envelope, Key, chain, hex};
+    let Ok(out) = std::env::var("WHEELHOUSE_BENCH_OUT") else {
+        eprintln!("WHEELHOUSE_BENCH_OUT isn't set: nothing made");
+        return;
+    };
+    let out = PathBuf::from(out);
+    std::fs::create_dir_all(out.join("keys")).unwrap();
+    let Some(src) = copy_of(&out) else { return };
+    let t = Instant::now();
+    let mut store = Store::open(&src).unwrap();
+    let names: std::collections::BTreeMap<String, String> = store.keys().unwrap().into_iter().collect();
+    let mut keys: std::collections::BTreeMap<String, Key> = Default::default();
+    for n in names.values() {
+        let seed = crate::record::keys::random32();
+        std::fs::write(out.join("keys").join(format!("{n}.seed")), format!("{}\n", hex::encode(&seed))).unwrap();
+        keys.insert(n.clone(), Key::from_seed(n, &seed).unwrap());
+    }
+    let rows: Vec<(String, String, i64, String, String)> = {
+        let c = store.conn();
+        let mut st = c.prepare("SELECT docket, node, seq, keyid, envelope FROM entries ORDER BY docket, node, seq").unwrap();
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+    };
+    // Ids first (a memory may replace one on another docket), then chains.
+    let mut new_ids: std::collections::HashMap<String, String> = Default::default();
+    let mut signed = Vec::with_capacity(rows.len());
+    for (docket, node, seq, keyid, env) in &rows {
+        let parsed: Envelope = serde_json::from_str(env).unwrap();
+        let e: crate::record::Entry = serde_json::from_slice(&parsed.payload_bytes().unwrap()).unwrap();
+        let name = names.get(keyid).unwrap_or_else(|| panic!("{docket} #{seq}: no key name"));
+        let key = &keys[name];
+        let old = chain::id_string(&chain::entry_id(env.as_bytes()));
+        signed.push((docket.clone(), node.clone(), *seq, old, key, e));
+    }
+    // Replaces point at ids made after: sign in an order where each comes
+    // after what it replaces (ids are of signed bytes, so two passes).
+    let mut done = 0;
+    let mut out_rows: Vec<(String, String, i64, String, String, String)> = vec![Default::default(); signed.len()];
+    let mut left: Vec<usize> = (0..signed.len()).collect();
+    while !left.is_empty() {
+        let before = left.len();
+        left.retain(|&i| {
+            let (docket, node, seq, old, key, e) = &signed[i];
+            let mut e = e.clone();
+            if let Some(r) = &e.replaces {
+                match new_ids.get(r) {
+                    Some(n) => e.replaces = Some(n.clone()),
+                    None if signed.iter().any(|s| &s.3 == r) => return true,
+                    None => {}
+                }
+            }
+            let env = Envelope::sign(&e.to_bytes(), key).to_string_compact();
+            let id = chain::id_string(&chain::entry_id(env.as_bytes()));
+            new_ids.insert(old.clone(), id.clone());
+            out_rows[i] = (docket.clone(), node.clone(), *seq, id, key.keyid(), env);
+            done += 1;
+            false
+        });
+        assert!(left.len() < before, "replaces form a loop");
+    }
+    let tx = store.conn_mut().transaction().unwrap();
+    tx.execute("DELETE FROM keys", []).unwrap();
+    for (n, k) in &keys {
+        tx.execute("INSERT INTO keys (keyid, name, added_at) VALUES (?1, ?2, '2026-01-01T00:00:00Z')", rusqlite::params![k.keyid(), n]).unwrap();
+    }
+    let mut prev: Option<(String, String, [u8; 32])> = None;
+    for (docket, node, seq, id, keyid, env) in &out_rows {
+        let p = match &prev {
+            Some((d, n, c)) if d == docket && n == node => *c,
+            _ => chain::GENESIS,
+        };
+        let next = chain::next(&p, &chain::parse_id(id).unwrap());
+        tx.execute(
+            "UPDATE entries SET id = ?4, chain = ?5, keyid = ?6, envelope = ?7 WHERE docket = ?1 AND node = ?2 AND seq = ?3",
+            rusqlite::params![docket, node, seq, id, hex::encode(&next), keyid, env],
+        )
+        .unwrap();
+        prev = Some((docket.clone(), node.clone(), next));
+    }
+    // Folded again, and memory projected again, when a hub opens it.
+    tx.execute("UPDATE dockets SET state = json_set(state, '$.fold', 0)", []).unwrap();
+    tx.execute("INSERT INTO meta (k, v) VALUES ('memory.version', 'stale') ON CONFLICT (k) DO UPDATE SET v = 'stale'", []).unwrap();
+    tx.commit().unwrap();
+    eprintln!("signed {done} entries again under {} stand-in keys in {:.1} s: {}", keys.len(), t.elapsed().as_secs_f64(), src.display());
+}
