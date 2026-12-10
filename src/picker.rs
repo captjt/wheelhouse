@@ -569,7 +569,7 @@ pub fn parse_agy(screen: &str) -> Option<Picker> {
 // ---- answering ----
 
 /// What you did, on the picker as the app showed it.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, serde::Serialize)]
 pub struct Act {
     /// The agent's pane, on a docket with several: its lead when not given.
     #[serde(default)]
@@ -758,8 +758,8 @@ fn same_asking(r: &Record, since: Option<&str>) -> bool {
 }
 
 /// Answer the picker on a docket's agent: `act`, checked against the pane
-/// as it is now.
-pub async fn answer(shared: &Shared, docket: &str, act: &Act) -> Result<Value> {
+/// as it is now. From this Mac, or (`via`) from a peer's hub that may.
+pub async fn answer(shared: &Shared, docket: &str, act: &Act, via: Option<&crate::fleet::answer::Via>) -> Result<Value> {
     let (session, block, app, mirrored) = {
         let core = shared.lock();
         let st = core.store.state(docket)?.ok_or_else(|| anyhow!("no docket {docket}"))?;
@@ -837,7 +837,10 @@ pub async fn answer(shared: &Shared, docket: &str, act: &Act) -> Result<Value> {
         let choice = act.n.and_then(|n| before.options.iter().find(|o| o.n == n)).map(|o| if o.kind == Kind::Other { typed.clone().unwrap_or_default() } else { o.label.clone() });
         let keys: Vec<String> = steps.iter().flat_map(|s| if let Step::Keys(ks) = s { ks.clone() } else { Vec::new() }).collect();
         let body = if failed.is_some() { format!("{said} (only partly: {})", done.join(", then ")) } else { said.clone() };
-        let data = json!({ "decision": "answer", "by": owner, "kind": "question", "action": act.action, "question": (!before.review).then(|| before.question.clone()), "choice": choice, "keys": keys, "partial": failed.is_some(), "block": block });
+        let mut data = json!({ "decision": "answer", "by": owner, "kind": "question", "action": act.action, "question": (!before.review).then(|| before.question.clone()), "choice": choice, "keys": keys, "partial": failed.is_some(), "block": block });
+        if let Some(v) = via {
+            v.mark(&mut data);
+        }
         match core.append(docket, "approval", &Who::Hub, Some(body), data) {
             Ok(_) => true,
             Err(e) => {

@@ -111,6 +111,23 @@ fn stop(core: &crate::hub::Core, h: Halt, envelope: Option<&str>) -> Result<()> 
 
 /// A signed request to a peer, and its answer's bytes.
 pub async fn call_raw(shared: &Shared, node: &str, method: &str, path: &str, body: Option<&Value>, cap: usize) -> Result<Vec<u8>> {
+    let req = request(shared, node, method, path, body)?;
+    let resp = req.send().await.map_err(|e| if e.is_connect() || e.is_timeout() { anyhow::Error::new(Asleep(node.to_string())) } else { anyhow::Error::new(e) })?;
+    let status = resp.status();
+    let got = read_capped(resp, cap).await?;
+    if !status.is_success() {
+        let v: Value = serde_json::from_slice(&got).unwrap_or_default();
+        let msg = v["error"].as_str().map(str::to_string).unwrap_or_else(|| String::from_utf8_lossy(&got[..got.len().min(300)]).into_owned());
+        // It says how far this hub's clock is from its own; its clock less
+        // this one's is the other way round.
+        let skew_ms = v["skew_ms"].as_i64().and_then(i64::checked_neg);
+        return Err(Refused { msg: format!("{node} refused {path}: {msg}"), skew_ms }.into());
+    }
+    Ok(got)
+}
+
+/// A request to a peer, signed by this hub's key, ready to send.
+pub fn request(shared: &Shared, node: &str, method: &str, path: &str, body: Option<&Value>) -> Result<reqwest::RequestBuilder> {
     let bytes = body.map(|b| b.to_string().into_bytes()).unwrap_or_default();
     let (url, headers) = {
         let mut core = shared.lock();
@@ -126,18 +143,7 @@ pub async fn call_raw(shared: &Shared, node: &str, method: &str, path: &str, bod
     if body.is_some() {
         req = req.header("content-type", "application/json").body(bytes);
     }
-    let resp = req.send().await.map_err(|e| if e.is_connect() || e.is_timeout() { anyhow::Error::new(Asleep(node.to_string())) } else { anyhow::Error::new(e) })?;
-    let status = resp.status();
-    let got = read_capped(resp, cap).await?;
-    if !status.is_success() {
-        let v: Value = serde_json::from_slice(&got).unwrap_or_default();
-        let msg = v["error"].as_str().map(str::to_string).unwrap_or_else(|| String::from_utf8_lossy(&got[..got.len().min(300)]).into_owned());
-        // It says how far this hub's clock is from its own; its clock less
-        // this one's is the other way round.
-        let skew_ms = v["skew_ms"].as_i64().and_then(i64::checked_neg);
-        return Err(Refused { msg: format!("{node} refused {path}: {msg}"), skew_ms }.into());
-    }
-    Ok(got)
+    Ok(req)
 }
 
 pub async fn call(shared: &Shared, node: &str, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
@@ -177,8 +183,26 @@ pub async fn run(shared: Shared) {
             }
             keep
         });
+        // A peer no longer followed: its agents aren't shown here any more.
+        {
+            let mut core = shared.lock();
+            let gone: Vec<String> = core.link.agents.keys().filter(|n| !peers.contains(n)).cloned().collect();
+            for n in gone {
+                super::answer::drop_peer(&mut core, &n);
+            }
+        }
         for node in peers {
-            running.entry(node.clone()).or_insert_with(|| tokio::spawn(follow_peer(shared.clone(), node)));
+            running.entry(node.clone()).or_insert_with(|| {
+                let (s, n) = (shared.clone(), node.clone());
+                // Its record, and its agents now: when either ends (the
+                // peer's gone), both do.
+                tokio::spawn(async move {
+                    tokio::select! {
+                        _ = follow_peer(s.clone(), n.clone()) => {}
+                        _ = super::answer::watch(s, n) => {}
+                    }
+                })
+            });
         }
         tokio::select! {
             _ = woken => {}

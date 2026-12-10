@@ -209,6 +209,13 @@ fn print_status(v: &Value) {
         if let Some(ms) = p["skew_ms"].as_i64().filter(|ms| ms.abs() > 1000) {
             println!("    its clock is {}", super::wire::skew_words(ms));
         }
+        let node = p["node"].as_str().unwrap_or("");
+        match (p["takes_answers"] == true, p["answers_here"] == true) {
+            (true, true) => println!("    answers each other's prompts (fleet.answer on both)"),
+            (true, false) => println!("    takes this Mac's answers to its prompts; {node} doesn't answer this Mac's (fleet.answer)"),
+            (false, true) => println!("    answers this Mac's prompts (fleet.answer); its own are answered there"),
+            (false, false) => println!("    prompts are answered on the Mac that runs the agent (fleet.answer)"),
+        }
     }
     for h in v["halted"].as_array().into_iter().flatten() {
         println!(

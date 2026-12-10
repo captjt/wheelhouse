@@ -16,7 +16,7 @@ use crate::mirror::{Record, app_name};
 use crate::runtime;
 
 /// The prompt as the app showed it.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, serde::Serialize)]
 pub struct Seen {
     pub record: String,
     pub updated_at: Option<String>,
@@ -172,8 +172,9 @@ impl Drop for Answering {
     }
 }
 
-/// Approve (`true`) or deny (`false`) the prompt on a docket's agent.
-pub async fn answer(shared: &Shared, docket: &str, approve: bool, seen: &Seen) -> Result<Value> {
+/// Approve (`true`) or deny (`false`) the prompt on a docket's agent: from
+/// this Mac, or (`via`) from a peer's hub that may answer it.
+pub async fn answer(shared: &Shared, docket: &str, approve: bool, seen: &Seen, via: Option<&crate::fleet::answer::Via>) -> Result<Value> {
     let verb = if approve { "approve" } else { "deny" };
     let (session, block, app, mirrored) = {
         let core = shared.lock();
@@ -226,7 +227,10 @@ pub async fn answer(shared: &Shared, docket: &str, approve: bool, seen: &Seen) -
     let recorded = {
         let mut core = shared.lock();
         let owner = core.owner.clone();
-        let data = json!({ "decision": verb, "by": owner, "kind": "permission", "record": seen.record, "keys": keys, "block": block });
+        let mut data = json!({ "decision": verb, "by": owner, "kind": "permission", "record": seen.record, "keys": keys, "block": block });
+        if let Some(v) = via {
+            v.mark(&mut data);
+        }
         match core.append(docket, "approval", &Who::Hub, seen.msg.clone(), data) {
             Ok(_) => true,
             Err(e) => {

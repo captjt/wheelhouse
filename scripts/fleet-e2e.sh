@@ -151,7 +151,7 @@ ok "a prefix without a node id, a bad node id or prefix, another prefix than its
 step "it takes its node id: mbp, its prefix unset (D)"
 as mbp "$wh" settings set fleet.node mbp >/dev/null || fail "wh settings set fleet.node mbp"
 jq -e '.fleet == {node: "mbp"}' "$t/mbp/settings.json" >/dev/null || fail "settings: $(cat "$t/mbp/settings.json")"
-api "$(base mbp)/api/settings/schema" | jq -e '[.settings[] | select(.key | startswith("fleet.")) | .access] == ["edit", "edit", "edit"]' >/dev/null || fail "fleet settings aren't editable before the hub has a node id"
+api "$(base mbp)/api/settings/schema" | jq -e '[.settings[] | select(.key | startswith("fleet.")) | .access] == ["edit", "edit", "edit", "edit"]' >/dev/null || fail "fleet settings aren't editable before the hub has a node id"
 api "$(base mbp)/api/fleet" | jq -e '.node == null' >/dev/null || fail "the running hub changed identity before a restart"
 stop mbp
 # A store from before the fleet, as the Studio's stray hub left one.

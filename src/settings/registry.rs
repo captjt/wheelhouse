@@ -1481,6 +1481,18 @@ pub const REGISTRY: &[Setting] = &[
         restart: false,
         env: None,
     },
+    Setting {
+        key: "fleet.answer",
+        store: Store::Settings,
+        kind: Kind::List(&KIND_TEXT_LINE),
+        default: Some("[]"),
+        label: "Answered from",
+        help: "The other Macs (by node id, as mbp) that may answer this Mac's agents' prompts (approve, deny, a question's options) and type into their panes, on the dockets it serves them. Empty (the default), its prompts are answered only on this Mac. Each answer is on the docket's record, with the Mac it came from (docs/fleet.md).",
+        section: "Hub",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
     // ---- Hub read-only environment settings (decision 5) ----
     Setting {
         key: "hub.http",
@@ -2648,6 +2660,10 @@ fn check_value(key: &str, v: &Value) -> Result<(), SettingsError> {
         ("fleet.prefix", Some(p)) if !crate::fleet::prefix_ok(p) => bad(format!("{p:?} isn't a docket prefix: one capital letter, as D or S (not F, the fleet log's)")),
         ("fleet.serve", _) => match v.as_array().into_iter().flatten().find(|p| !p.as_str().is_some_and(crate::fleet::link::serve_pattern_ok)) {
             Some(p) => bad(format!("{p} isn't a pattern: *, memory:*, memory:owner/name, owner/name or owner/*")),
+            None => Ok(()),
+        },
+        ("fleet.answer", _) => match v.as_array().into_iter().flatten().find(|n| !n.as_str().is_some_and(crate::fleet::node_ok)) {
+            Some(n) => bad(format!("{n} isn't a node id: 2 to 12 lowercase letters and digits, as mbp")),
             None => Ok(()),
         },
         _ => Ok(()),

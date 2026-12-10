@@ -120,6 +120,33 @@ pub fn still_due(shared: &Shared, ev: &Value) -> Option<Note> {
     let core = shared.lock();
     let base = "";
     match ev["type"].as_str()? {
+        // Another Mac's agent, as its hub said (`fleet::answer`).
+        "needs" if ev["node"].is_string() => {
+            let docket = ev["docket"].as_str()?.to_string();
+            let l = crate::fleet::answer::live_of(&core, &docket, ev["block"].as_str()?)?;
+            if l.state != ev["what"].as_str()? || l.since.as_deref() != ev["updated_at"].as_str() {
+                return None;
+            }
+            let title = core.store.state(&docket).ok()??.title;
+            let app = crate::mirror::app_name(&l.app).to_string();
+            let node = ev["node"].as_str()?;
+            let what = if l.state == "error" { "failed".to_string() } else { l.kind.clone().map(|k| format!("waits on you ({k})")).unwrap_or("waits on you".into()) };
+            Some(Note {
+                title: format!("{app} on {node} {what}"),
+                subtitle: format!("{docket} · {title}"),
+                body: l.msg.clone().unwrap_or_default(),
+                path: format!("{base}/#/d/{docket}"),
+                group: format!("wh-{docket}"),
+                kind: "needs",
+                docket: Some(docket),
+                message: None,
+                key: None,
+                sound: if l.state == "error" { "task.error" } else { "input.required" },
+                // Approve and Deny on the banner only when its hub takes them
+                // from this Mac, and the prompt is shown whole.
+                seen: if l.short { serde_json::json!({ "record": l.record, "updated_at": l.since, "msg": l.msg, "block": l.block }) } else { Value::Null },
+            })
+        }
         "needs" => {
             let block = ev["block"].as_str()?;
             let p = core.mirror.panes.get(block)?;

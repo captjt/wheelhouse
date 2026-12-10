@@ -255,7 +255,9 @@ impl Core {
             core.refold_all()?;
         }
         crate::fleet::link::load(&mut core)?;
-        core.link.serve = crate::settings::load_checked().ok().and_then(|v| crate::fleet::Settings::from_json(&v).ok()).map(|s| s.serve).unwrap_or_default();
+        let saved = crate::settings::load_checked().ok().and_then(|v| crate::fleet::Settings::from_json(&v).ok());
+        core.link.serve = saved.as_ref().map(|s| s.serve.clone()).unwrap_or_default();
+        core.link.answer = saved.map(|s| s.answer).unwrap_or_default();
         Ok(core)
     }
 
@@ -459,6 +461,14 @@ impl Core {
             say!("fleet: serving {}", if saved.serve.is_empty() { "only the fleet log".to_string() } else { saved.serve.join(", ") });
             self.link.serve = saved.serve.clone();
             // A peer's long poll answers at once, with what's served now.
+            let _ = self.events.send(serde_json::json!({ "type": "fleet" }));
+        }
+        if saved.answer != self.link.answer {
+            say!(
+                "fleet: {}",
+                if saved.answer.is_empty() { "no other Mac answers this Mac's prompts".to_string() } else { format!("{} may answer this Mac's prompts", saved.answer.join(", ")) }
+            );
+            self.link.answer = saved.answer.clone();
             let _ = self.events.send(serde_json::json!({ "type": "fleet" }));
         }
         let held = crate::fleet::held(&self.fleet, &saved);
@@ -786,6 +796,244 @@ mod fleet_tests {
         assert_eq!(both, want, "a new entry's file isn't kept as it's stored");
     }
 
+    /// A fork stops its strand for the rest of the page too, whichever
+    /// order the page has; on the fleet log it fails the pass and is never
+    /// stopped, so a revocation can't be skipped quietly.
+    #[tokio::test]
+    async fn a_fork_stops_its_strand_in_the_page_and_the_fleet_log_never_stops() {
+        use crate::fleet::follow::{LogBroken, take};
+        use crate::fleet::roster::tests::{Log, key_data};
+        use crate::fleet::store::{Wire, halted, strand_head, unhalt};
+        use crate::record::Key;
+        let (dm, ds) = (scratch(), scratch());
+        let mut studio = hub(&ds, Some("studio"), Some("S")).unwrap();
+        let skey = studio.keys.get_or_create("hub").unwrap().0.clone();
+        let (mut log, _) = Log::fleet(&[("mbp", "owner", &Key::generate("owner")), ("mbp", "hub", &Key::generate("hub"))]);
+        log.push("node", serde_json::json!({ "node": "studio", "prefix": "S", "added_by": "root" })).unwrap();
+        let fid = log.roster.id.clone();
+        log.push("key", key_data(&fid, "studio", "hub", &skey)).unwrap();
+        let s1 = studio.open(&Who::Hub, "On the studio", Value::Null).unwrap();
+        for i in 0..3 {
+            studio.append(&s1, "note", &Who::Hub, Some(format!("note {i}")), Value::Null).unwrap();
+        }
+        let wire = |s: Stored| Wire { journal: 0, docket: s.docket, node: s.node, seq: s.seq, chain: s.chain, envelope: s.envelope };
+        let wires: Vec<Wire> = studio.store.entries(&s1).unwrap().into_iter().map(wire).collect();
+        let mut mbp = hub(&dm, Some("mbp"), Some("D")).unwrap();
+        mbp.link.roster = Some(log.roster.clone());
+        let shared = Shared::new(mbp);
+        let head = |sh: &Shared| strand_head(sh.lock().store.conn(), &s1, "studio").unwrap().0;
+        take(&shared, "studio", wires[..2].to_vec()).await.unwrap();
+        assert_eq!(head(&shared), 2);
+        // #1 again, another entry (a fork), then #3, which follows what's held.
+        let forked = Wire { envelope: wires[3].envelope.clone(), ..wires[0].clone() };
+        take(&shared, "studio", vec![forked.clone(), wires[2].clone()]).await.unwrap();
+        assert_eq!(head(&shared), 2, "a forked strand took more from the same page");
+        assert_eq!(halted(shared.lock().store.conn()).unwrap().len(), 1);
+        // #3 first, the fork after: #3 isn't kept either.
+        assert!(unhalt(shared.lock().store.conn(), &s1, "studio").unwrap());
+        take(&shared, "studio", vec![wires[2].clone(), forked]).await.unwrap();
+        assert_eq!(head(&shared), 2, "what came before the fork in the page was kept");
+        assert_eq!(halted(shared.lock().store.conn()).unwrap().len(), 1);
+        // The fleet log, held as the orderer's: another #1 fails the pass.
+        {
+            let mut core = shared.lock();
+            core.link.roster.as_mut().unwrap().orderer = "studio".into();
+            let s = &log.entries[0];
+            core.store
+                .conn_for_tests()
+                .execute(
+                    "INSERT INTO entries (docket, node, seq, id, chain, kind, at, keyid, envelope, journal) VALUES (?1, 'studio', 1, ?2, ?3, 'fleet', 'x', 'k', ?4, 9999)",
+                    rusqlite::params![crate::fleet::roster::LOG, s.id, s.chain, s.envelope],
+                )
+                .unwrap();
+        }
+        let other = Wire {
+            journal: 0,
+            docket: crate::fleet::roster::LOG.into(),
+            node: "studio".into(),
+            seq: 1,
+            chain: log.entries[1].chain.clone(),
+            envelope: log.entries[1].envelope.clone(),
+        };
+        let e = take(&shared, "studio", vec![other]).await.unwrap_err();
+        assert!(e.downcast_ref::<LogBroken>().is_some(), "{e:#}");
+        assert!(halted(shared.lock().store.conn()).unwrap().iter().all(|h| h.docket != crate::fleet::roster::LOG), "the fleet log was stopped");
+    }
+
+    /// The studio takes an answer only from a peer `fleet.answer` names,
+    /// only on a docket of its own it serves, only an action it knows, and
+    /// each once; it says whether it takes them in its hello and with its
+    /// agents.
+    #[tokio::test]
+    async fn the_studio_takes_answers_only_from_a_peer_it_names_on_what_it_serves() {
+        use crate::fleet::roster::tests::{Log, key_data};
+        use crate::record::Key;
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+        let ds = scratch();
+        let mut studio = hub(&ds, Some("studio"), Some("S")).unwrap();
+        let skey = studio.keys.get_or_create("hub").unwrap().0.clone();
+        let mhub = Key::generate("hub");
+        let (mut log, _) = Log::fleet(&[("mbp", "owner", &Key::generate("owner")), ("mbp", "hub", &mhub)]);
+        log.push("node", serde_json::json!({ "node": "studio", "prefix": "S", "added_by": "root" })).unwrap();
+        let fid = log.roster.id.clone();
+        log.push("key", key_data(&fid, "studio", "hub", &skey)).unwrap();
+        studio.link.roster = Some(log.roster.clone());
+        studio.link.serve = vec!["*".into()];
+        let s1 = studio.open(&Who::Owner, "The studio's", Value::Null).unwrap();
+        let shared = Shared::new(studio);
+        let app = crate::fleet::api::routes().with_state(shared.clone());
+        let call = |method: &'static str, path: String, body: Value| {
+            let app = app.clone();
+            let mhub = mhub.clone();
+            let fid = fid.clone();
+            async move {
+                let bytes = if method == "GET" { Vec::new() } else { body.to_string().into_bytes() };
+                let mut req = Request::builder().method(method).uri(&path).header("content-type", "application/json");
+                for (k, v) in crate::fleet::wire::sign(&mhub, &fid, "studio", method, &path, &bytes, crate::fleet::link::now_ms()) {
+                    req = req.header(k, v);
+                }
+                let res = app.oneshot(req.body(Body::from(bytes)).unwrap()).await.unwrap();
+                let status = res.status();
+                let got = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+                (status, serde_json::from_slice::<Value>(&got).unwrap_or(Value::Null))
+            }
+        };
+        let answer = |body: Value| call("POST", "/fleet/v1/answer".into(), body);
+        let (st, v) = answer(serde_json::json!({ "docket": s1, "action": "send", "text": "hi" })).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{v}");
+        assert_eq!(v["error"], crate::fleet::answer::not_taken("studio", "mbp"));
+        let (_, v) = call("GET", "/fleet/v1/hello?n=1".into(), Value::Null).await;
+        assert_eq!(v["answers"], false);
+        let (_, v) = call("GET", "/fleet/v1/agents?n=1".into(), Value::Null).await;
+        assert_eq!((v["answers"].clone(), v["agents"].clone()), (serde_json::json!(false), serde_json::json!([])));
+        shared.lock().link.answer = vec!["mbp".into()];
+        let (_, v) = call("GET", "/fleet/v1/hello?n=2".into(), Value::Null).await;
+        assert_eq!(v["answers"], true);
+        let (_, v) = call("GET", "/fleet/v1/agents?n=2".into(), Value::Null).await;
+        assert_eq!(v["answers"], true);
+        // Unchanged since the mark it has: it waits, then answers the same.
+        let mark = v["mark"].as_str().unwrap().to_string();
+        let (_, again) = call("GET", format!("/fleet/v1/agents?since={mark}&wait=1"), Value::Null).await;
+        assert_eq!(again["mark"], mark.as_str());
+        // Not its own, or not served: the same answer as for none at all.
+        for (n, docket) in ["D-1", "S-99", "F-0"].into_iter().enumerate() {
+            let (st, v) = answer(serde_json::json!({ "docket": docket, "action": "send", "text": "hi", "n": n })).await;
+            assert_eq!((st, v["error"].as_str()), (StatusCode::NOT_FOUND, Some(format!("nothing at {docket} is served here").as_str())), "{docket}");
+        }
+        shared.lock().link.serve = vec!["memory:*".into()];
+        let (st, v) = answer(serde_json::json!({ "docket": s1, "action": "send", "text": "hi" , "n": "unserved" })).await;
+        assert_eq!((st, v["error"].as_str()), (StatusCode::NOT_FOUND, Some(format!("nothing at {s1} is served here").as_str())));
+        shared.lock().link.serve = vec!["*".into()];
+        let (st, _) = answer(serde_json::json!({ "docket": s1, "action": "rm" })).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        let (st, _) = answer(serde_json::json!({ "docket": s1, "action": "send", "text": "hi", "block": "b\u{1b}" })).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "a pane named with a control character");
+        // The guards run here as for this Mac's app: nothing hidden typed in,
+        // no pane, nothing pressed.
+        let hidden = serde_json::json!({ "docket": s1, "action": "send", "text": "run this\u{202E}txt.exe" });
+        let (st, v) = answer(hidden.clone()).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+        assert!(v["error"].as_str().unwrap().contains("characters in it that don't show"));
+        let (st, v) = answer(serde_json::json!({ "docket": s1, "action": "approve", "seen": { "record": "", "updated_at": "t", "msg": "ls" } })).await;
+        assert_eq!((st, v["error"].as_str()), (StatusCode::CONFLICT, Some(format!("{s1} has no pane open").as_str())));
+        // Each once: the same request again is refused, whatever it asked.
+        let mut once = hidden.clone();
+        once["n"] = serde_json::json!("once");
+        let body = once.to_string().into_bytes();
+        let path = "/fleet/v1/answer";
+        let headers = crate::fleet::wire::sign(&mhub, &fid, "studio", "POST", path, &body, crate::fleet::link::now_ms());
+        let send = |b: Vec<u8>| {
+            let mut req = Request::builder().method("POST").uri(path).header("content-type", "application/json");
+            for (k, v) in &headers {
+                req = req.header(*k, v);
+            }
+            app.clone().oneshot(req.body(Body::from(b)).unwrap())
+        };
+        assert_eq!(send(body.clone()).await.unwrap().status(), StatusCode::BAD_REQUEST);
+        assert_eq!(send(body).await.unwrap().status(), StatusCode::UNAUTHORIZED, "taken twice");
+        // Nothing was written by any of it.
+        assert_eq!(shared.lock().store.entries(&s1).unwrap().len(), 1);
+    }
+
+    /// What the studio says of its agents is shown on mbp only for its own
+    /// dockets mbp holds; a newly waiting prompt is said (notifications);
+    /// asleep, none are shown, and an answer is told so, not how to opt in.
+    #[tokio::test]
+    async fn a_peers_agents_are_shown_only_on_its_dockets_held_here() {
+        use crate::fleet::answer::{Feed, feed_from, forget, forward, keep, lead, takes_answers};
+        use crate::fleet::follow::take;
+        use crate::fleet::roster::tests::{Log, key_data};
+        use crate::fleet::store::Wire;
+        use crate::record::Key;
+        let (dm, ds) = (scratch(), scratch());
+        let mut studio = hub(&ds, Some("studio"), Some("S")).unwrap();
+        let skey = studio.keys.get_or_create("hub").unwrap().0.clone();
+        let (mut log, _) = Log::fleet(&[("mbp", "owner", &Key::generate("owner")), ("mbp", "hub", &Key::generate("hub"))]);
+        log.push("node", serde_json::json!({ "node": "studio", "prefix": "S", "added_by": "root" })).unwrap();
+        let fid = log.roster.id.clone();
+        log.push("key", key_data(&fid, "studio", "hub", &skey)).unwrap();
+        let s1 = studio.open(&Who::Hub, "On the studio", Value::Null).unwrap();
+        let wires: Vec<Wire> =
+            studio.store.entries(&s1).unwrap().into_iter().map(|s| Wire { journal: 0, docket: s.docket, node: s.node, seq: s.seq, chain: s.chain, envelope: s.envelope }).collect();
+        let mut mbp = hub(&dm, Some("mbp"), Some("D")).unwrap();
+        mbp.link.roster = Some(log.roster.clone());
+        let d1 = mbp.open(&Who::Owner, "mbp's own", Value::Null).unwrap();
+        let shared = Shared::new(mbp);
+        take(&shared, "studio", wires).await.unwrap();
+        let live = |block: &str, state: &str| {
+            serde_json::json!({ "block": block, "runtime": "rex", "record": "", "answerable": true, "short": true, "pickable": false, "steer": true, "stale": false,
+                "app": "claude-code", "state": state, "kind": "permission", "msg": "Run cargo test?", "since": "t1", "rex_session": "s", "pane": "p", "cwd": null })
+        };
+        let said = serde_json::json!({ "answers": true, "agents": [
+            { "docket": s1, "live": live("b1", "blocked") },
+            { "docket": s1, "live": live("b1", "idle") },
+            { "docket": d1, "live": live("b2", "blocked") },
+            { "docket": "S-99", "live": live("b3", "blocked") },
+            { "docket": s1, "live": { "block": "b4" } },
+        ] });
+        let mut events = shared.lock().events.subscribe();
+        {
+            let mut core = shared.lock();
+            let feed = feed_from(&core, "studio", &said);
+            let kept: Vec<(String, String)> = feed.agents.iter().map(|(d, l)| (d.clone(), l.block.clone())).collect();
+            assert_eq!(kept, [(s1.clone(), "b1".to_string())], "only the studio's own docket held here, each pane once, in shape");
+            keep(&mut core, "studio", feed);
+            assert_eq!(lead(&core, &s1).as_deref(), Some("b1"));
+            assert!(lead(&core, &d1).is_none(), "mbp's own docket took the studio's word");
+            assert!(takes_answers(&core, "studio"));
+        }
+        let ev = loop {
+            let e = events.try_recv().unwrap();
+            if e["type"] == "needs" {
+                break e;
+            }
+        };
+        assert_eq!((ev["docket"].as_str(), ev["node"].as_str(), ev["what"].as_str()), (Some(s1.as_str()), Some("studio"), Some("blocked")));
+        // Said again, unchanged: not said twice.
+        {
+            let mut core = shared.lock();
+            let feed = feed_from(&core, "studio", &said);
+            keep(&mut core, "studio", feed);
+        }
+        while let Ok(e) = events.try_recv() {
+            assert_ne!(e["type"], "needs", "the same prompt was said twice");
+        }
+        // Asleep: none shown; it still takes answers, so an answer is told it's asleep (no peer
+        // URL in this test: the request can't even be made, and nothing is sent).
+        forget(&mut shared.lock(), "studio");
+        assert!(lead(&shared.lock(), &s1).is_none());
+        assert!(takes_answers(&shared.lock(), "studio"));
+        // This Mac's own docket isn't forwarded; a peer's that doesn't take answers is refused here, saying how.
+        assert!(forward(&shared, &d1, "send", serde_json::json!({ "text": "hi" })).await.is_none());
+        shared.lock().link.agents.insert("studio".into(), Feed { answers: false, agents: Vec::new() });
+        let (st, why) = forward(&shared, &s1, "approve", serde_json::json!({})).await.unwrap().unwrap_err();
+        assert_eq!(st, axum::http::StatusCode::CONFLICT);
+        assert!(why.ends_with("To answer them here too, add mbp to fleet.answer in studio's settings"), "{why}");
+        assert_eq!(shared.lock().store.conn().query_row("SELECT COUNT(*) FROM fleet_writes", [], |r| r.get::<_, i64>(0)).unwrap(), 0, "a refusal here sent nothing");
+    }
+
     /// The fleet log is a log, not a docket: a hub that starts again
     /// doesn't fold it into one, and nothing writes it as one.
     #[test]
@@ -812,7 +1060,7 @@ mod fleet_tests {
     /// `fleet::resolve` gives these settings and this store, or why not.
     fn hub(dir: &std::path::Path, node: Option<&str>, prefix: Option<&str>) -> Result<Core> {
         let store = Store::open(&dir.join("wheelhouse.db"))?;
-        let s = crate::fleet::Settings { node: node.map(Into::into), prefix: prefix.map(Into::into), serve: Vec::new() };
+        let s = crate::fleet::Settings { node: node.map(Into::into), prefix: prefix.map(Into::into), serve: Vec::new(), answer: Vec::new() };
         let id = crate::fleet::resolve(&s, &store.fleet_recorded()?)?;
         let mut core = Core::new_as(store, Keyring::open(&dir.join("keys"))?, "you", id)?;
         core.images_dir = dir.join("images");

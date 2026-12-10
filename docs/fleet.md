@@ -388,17 +388,64 @@ peer then:
 - leaves Herdr machines reached at those names out of what it follows, so
   it never hooks, approves or pastes into their terminals.
 
-So a docket of the other Mac's has no panes here. Approve, deny, a
-question's pick, and typing into its agent are refused on this Mac,
-plainly ("S-4 is studio's: its agents run there, so its prompts are
-answered … from studio's Wheelhouse app"), and its waiting prompts don't
-show here: answer them in that Mac's own app. This Mac shows the docket
-and its record, read only, and a note on it goes to that Mac live.
+So a docket of the other Mac's has no panes here. Its hub tells this one
+what its agents are doing (see "Answering from the other Mac"), and only
+it acts on them. This Mac shows the docket and its record, read only, and
+a note on it goes to that Mac live.
 
 `fleet_servers` is kept, so a hub that starts again stays off them before
 it hears from its peer. A name a hub has as its own is never taken from it
 by a peer's word. A peer can only make this hub keep off a server, never
 act on one.
+
+## Answering from the other Mac
+
+Each hub tells its peers what the agents on the dockets it serves them are
+doing (`/fleet/v1/agents`): the prompt one waits on, a failure, a turn
+finished. The peer asks as a long poll, which answers as soon as that
+changes. The other Mac shows them with those dockets: in its Inbox, on the
+docket, as a Mac notification and a push to your phone. While the Mac
+that runs them is asleep, they aren't shown.
+
+Approving, denying, picking a question's answer, reading the pane and
+typing into its agent stay with the hub of the Mac that runs it. From the
+other Mac they're sent to that hub live (`/fleet/v1/answer`), and only
+when it takes them: `fleet.answer` (Settings → Hub) names the Macs that
+may, and it's empty unless you set it. Until then the other Mac refuses
+them and says how ("S-4 is studio's: its agents run there … To answer them
+here too, add mbp to fleet.answer in studio's settings"), and shows its
+prompts without Approve or Deny.
+
+The hub that runs the agent checks an answer as it checks one from its own
+app, and more:
+
+- **From a Mac it names**, signed by that Mac's hub key, and taken once:
+  the same request again is refused, after a restart too (`fleet_seen`).
+- **On a docket of its own that it serves** that Mac. Any other docket,
+  or one that doesn't exist, gets the same answer.
+- **The prompt you saw**: the same one, still waiting, the only one in
+  the pane, read from its runtime now, with nothing in its text that
+  doesn't show. A question's answer, likewise, against the screen now.
+  One answer per pane at a time.
+- **A message isn't queued**: an agent at work is said to be busy, as it
+  would be on its own Mac. Its text can't hide characters either.
+
+It writes each answer on the docket's record itself (a `hub` entry), never
+with its owner key, naming the Mac it came from and who sent it there
+(`from: fleet`, `node`, `sent_by`). An approval says so, and so does a
+message typed into an agent: the agent's own hook doesn't write it again
+as yours.
+
+The Mac that sends an answer never queues it. When the other hub isn't
+reached, you're told it's asleep and that nothing was sent. When it took
+the request but didn't answer in time, you're told it can't be said
+whether it went in, so look before you answer again. What the other hub
+refused comes back in its words ("studio: The prompt changed since you saw
+it…"). Each answer that acts is counted in `fleet_writes` (`via: answer`)
+with what became of it. A read (a question's options, the screen) isn't.
+
+Only those go across. Starting an agent on the other Mac, focusing its
+pane, or taking back a message queued there is done in that Mac's app.
 
 ## Leaving
 
@@ -412,15 +459,9 @@ follows its panes again as a Rex host.
 
 ## Pairing the MacBook Pro and the Studio
 
-**Don't pair the real Macs yet.** Wait for forwarded answers, the next
-slice: approve, deny, pick and paste on a Studio docket from the MacBook
-Pro's app, sent live to the Studio's hub (which opts in with
-`fleet.answer`). Until then the Studio stays a Rex host of the MacBook
-Pro's hub, as it is today, so its prompts are answered where you answer
-them now.
-
-The run on the two real Macs, once both have a build with phase 3 and
-forwarded answers.
+The run on the two real Macs, once both have a build with forwarded
+answers. Until you pair them, the Studio stays a Rex host of the MacBook
+Pro's hub, as it is today.
 
 1. **Both Macs on the same Tailscale user**: `tailscale status` on each
    shows the same login. On each, `wh web --publish` and note its address
@@ -446,22 +487,35 @@ forwarded answers.
 8. **What to serve**: unset, each Mac serves `memory:*`, every repo's
    memory and nothing else. Add `owner/name` for a repo whose review
    dockets should go, only where that's allowed, or `*` for all of this
-   Mac's dockets.
-9. **Check** on both: `wh fleet` shows the other reached, no skew, no
-   strands stopped; the same docket shows the same head on both
-   (`wh verify` prints them); a note on an `S-` docket from the MacBook Pro
-   lands on the Studio; the MacBook Pro's log says it stopped following
-   Rex on the Studio, and the Studio is gone from where it starts agents.
-10. **To undo**: `wh fleet leave --drop` on each, then `wh verify`. See
+   Mac's dockets. For the Studio's agents to show on the MacBook Pro,
+   their dockets have to be served: on the Studio, `wh settings set
+   fleet.serve '["*"]'`, where that's allowed.
+9. **Answers from the MacBook Pro**: on the Studio, `wh settings set
+   fleet.answer '["mbp"]'`. Its log says "fleet: mbp may answer this
+   Mac's prompts".
+10. **Check** on both: `wh fleet` shows the other reached, no skew, no
+    strands stopped; the same docket shows the same head on both
+    (`wh verify` prints them); a note on an `S-` docket from the MacBook Pro
+    lands on the Studio; the MacBook Pro's log says it stopped following
+    Rex on the Studio, and the Studio is gone from where it starts agents.
+11. **Check an answer**: start an agent on the Studio, on a served
+    docket, and have it ask for a permission. It shows in the MacBook
+    Pro's Inbox, and a notification comes with Approve. Approve it there:
+    the Studio's log says "fleet: mbp answered a prompt on S-…", and the
+    docket's record has the approval, written by the Studio's hub with
+    `node: mbp`.
+12. **To undo**: `wh fleet leave --drop` on each, then `wh verify`. See
     "Rolling back" for an older build.
 
 **Prompts change with pairing.** Before it, the MacBook Pro follows the
-Studio's Rex, so you approve the Studio's agents from the MacBook Pro's app,
-on your phone too. Once paired, the MacBook Pro lets go of the Studio's
-Rex: the Studio's agents' prompts show, and are approved, denied, picked
-and typed into, only in **the Studio's app**, at the Studio's address from
-step 1. Keep both addresses on your phone. The MacBook Pro's app refuses
-those on an `S-` docket and says so.
+Studio's Rex, so you approve the Studio's agents from the MacBook Pro's app
+as if they were its own. Once paired, the MacBook Pro lets go of the
+Studio's Rex, and the Studio's hub answers for its agents. With steps 8
+and 9, they show on the MacBook Pro (and your phone) as before, and an
+answer from there goes to the Studio's hub, which presses the keys. While
+the Studio is asleep they don't show, and an answer is refused as asleep.
+Without step 9, the MacBook Pro shows them but refuses to answer, and you
+answer in the Studio's own app, at its address from step 1.
 
 ## Every table, classed
 
@@ -499,7 +553,7 @@ moving work, "Working state off the record"):
 | `entries_journal` | Node-local | This store's last journal number: its own count, never a peer's |
 | `fleet_peers` | Node-local | Each peer and the cursor into its journal: disposable, made again from its inventory |
 | `fleet_halted` | Node-local | A peer's strand this hub stopped following (a fork), and why |
-| `fleet_writes` | Node-local | Each time this hub would have written to a peer's docket: the count phase 6 is decided on |
+| `fleet_writes` | Node-local | Each time this hub would have written to a peer's docket, or sent an answer to one's agent: the count phase 6 is decided on |
 | `fleet_servers` | Node-local | Runtime servers and the node each belongs to: a hub touches only its own |
 | `fleet_files` | Node-local | Which docket's entries name each file: made again from the entries, so a file goes only with a served docket |
 | `fleet_seen` | Node-local | Peers' requests that wrote here lately: none is taken twice, even across a restart |
@@ -557,10 +611,12 @@ on, is for a later phase.
 - **The root stays on its Mac.** The fleet log is written only by the Mac
   that made the fleet; the root key's backup can't move that to another
   (see "Losing the Mac that holds the root").
-- **Prompts stay on their Mac.** Approve, deny, pick and typing into a
-  pane are done on the Mac that runs the agent, in its own app (see "Whose
-  panes"). Doing them from the other Mac would be a live call to that
-  Mac's hub, the only one that may act on its panes, and isn't built.
+- **Answers go one hop, live.** Approve, deny, a question's answer, the
+  screen and a message go from the other Mac only to the hub that runs
+  the agent, while it's awake, and only when its `fleet.answer` names that
+  Mac (see "Answering from the other Mac"). Nothing is queued for when it
+  wakes. Who sent an answer is the sending Mac's word: its hub signs the
+  request, and the apps on it answer as you.
 - **Ordinary dockets by repo.** `owner/name` serves a repo's memory and
   review dockets only (see "What each Mac serves").
 

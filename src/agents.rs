@@ -675,6 +675,20 @@ pub fn note_prompt(core: &mut Core, docket: &str, prompt: &str, session: Option<
     Ok(())
 }
 
+/// A prompt a peer's hub typed into one of this Mac's agents
+/// (`fleet.answer`): on the record by this hub, naming the Mac it came
+/// from, never as you.
+pub fn note_prompt_via(core: &mut Core, docket: &str, prompt: &str, session: Option<&str>, block: &str, via: &crate::fleet::answer::Via, steer: bool) -> Result<()> {
+    let mut data = json!({ "via": "prompt", "session": session, "block": block, "steer": steer });
+    via.mark(&mut data);
+    core.append(docket, "note", &Who::Hub, Some(prompt.to_string()), data)?;
+    let untitled = core.store.state(docket)?.is_some_and(|st| st.title_source == "pane");
+    if untitled && let Some(title) = title_from(prompt) {
+        core.append(docket, "set", &Who::Hub, None, json!({ "title": title, "title_source": "prompt" }))?;
+    }
+    Ok(())
+}
+
 /// Whether Wheelhouse may type a message into this pane now, and if not, why.
 /// Only an agent, and only between turns: never a shell (the text would run
 /// as a command), never mid-turn, and never over a prompt it's waiting on.
@@ -855,9 +869,7 @@ pub fn pane_on(core: &Core, st: &crate::record::fold::DocketState, want: Option<
     // Another Mac's docket: its panes are that Mac's, and only its hub
     // answers their prompts or types into them.
     if let Some(home) = core.link.peer_home(&core.fleet, &st.id) {
-        let url = crate::fleet::store::peers(core.store.conn()).unwrap_or_default().into_iter().find(|p| p.node == home).map(|p| p.url);
-        let at = url.filter(|u| u.starts_with("https://") && !u.chars().any(char::is_control)).map(|u| format!(", {u}")).unwrap_or_default();
-        return Err(format!("{} is {home}'s: its agents run there, so its prompts are answered and its panes typed into from {home}'s Wheelhouse app{at}, not this Mac's", st.id));
+        return Err(peer_refusal(core, &home, &st.id));
     }
     let ours = |b: &str| match docket_of(core, b) {
         Some(d) => d == st.id,
@@ -868,6 +880,23 @@ pub fn pane_on(core: &Core, st: &crate::record::fold::DocketState, want: Option<
         Some(w) => Err(format!("{w} isn't an agent on {}", st.id)),
         None => lead(core, st).or_else(|| st.agent.as_ref().map(|a| a.block.clone()).filter(|b| ours(b))).ok_or_else(|| format!("{} has no pane open", st.id)),
     }
+}
+
+/// Why a pane of another Mac's docket isn't acted on from here: its hub
+/// doesn't take answers from this Mac (and how it could), or this isn't one
+/// it takes (`crate::fleet::answer::ACTIONS`).
+pub fn peer_refusal(core: &Core, home: &str, docket: &str) -> String {
+    let url = crate::fleet::store::peers(core.store.conn()).unwrap_or_default().into_iter().find(|p| p.node == home).map(|p| p.url);
+    let at = url.filter(|u| u.starts_with("https://") && !u.chars().any(char::is_control)).map(|u| format!(", {u}")).unwrap_or_default();
+    if crate::fleet::answer::takes_answers(core, home) {
+        return format!(
+            "{docket} is {home}'s: from this Mac, its agents take Approve, Deny, a question's answers and messages; for anything else, use {home}'s Wheelhouse app{at}"
+        );
+    }
+    let me = core.fleet.node().unwrap_or("this Mac");
+    format!(
+        "{docket} is {home}'s: its agents run there, so its prompts are answered and its panes typed into from {home}'s Wheelhouse app{at}, not this Mac's. To answer them here too, add {me} to fleet.answer in {home}'s settings"
+    )
 }
 
 /// The docket a pane is on, if any.
