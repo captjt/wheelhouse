@@ -606,7 +606,8 @@ moving work, "Working state off the record"):
 | `memory` | Derived | The memory projection, folded from memory entries on each node |
 | `memory_fts` | Derived | The projection's search index |
 | `memory_alt` | Derived | Other words a model wrote for a memory, on this Mac: made again here for a copied one |
-| `memory_vec` | Derived | Embeddings made on this Mac: made again here for a copied memory |
+| `memory_entry` | Derived | Every memory entry held, from every node: what the memory fold reads |
+| `memory_vecs` | Derived | Embeddings made on this Mac, by the text embedded: made here for a copied memory |
 | `memory_log` | Node-local | What this hub handed its agents |
 | `meta` | Node-local | This node's settings in the store: node id and prefix, docket count, journal id, memory dockets by repo, controllers' switches |
 | `keys` | Node-local | This node's own keys by name. The fleet's keys are on F-0's roster |
@@ -662,6 +663,28 @@ fleet (`wh fleet init` refuses). A new MacBook Pro starts a fleet of its
 own. Moving the orderer to another Mac, so the backup carries the fleet
 on, is for a later phase.
 
+## Memory on either Mac
+
+Each Mac writes its own memory dockets and recalls every Mac's: a memory
+written on the Studio (on `S-`) is handed out on the MacBook Pro as soon as
+it's followed, labelled with the Mac and the kind of key that signed it.
+Forgetting, accepting or correcting another Mac's memory is an entry on
+this Mac's memory docket that names it, so nothing here writes the other
+Mac's dockets. Each Mac folds every memory entry it holds into one table,
+the same whatever order they came in; the key's role on the fleet log, not
+what the entry says, decides what a version may retire. Two versions
+written apart are both handed out, and shown in the Inbox on each Mac,
+until you keep one. [memory.md](memory.md), "Across Macs", has the rules.
+
+Recall stays on each Mac: its own table, its own embeddings, made in the
+background for a memory copied from the other Mac.
+
+Rolling back: an older binary sees a newer memory version, builds its own
+table again from the same entries, makes its embeddings again in the
+background, and leaves this version's tables (`memory_entry`,
+`memory_vecs`) alone, saying they aren't classed. Coming forward again
+builds this table again and keeps the embeddings it had.
+
 ## Limits of phase 3
 
 - **Two Macs.** Each serves only its own strand, never what it holds of
@@ -673,6 +696,15 @@ on, is for a later phase.
   signed before and a peer hadn't followed yet (an entry's time is its
   signer's word). Rotating a key without losing those is for the revoke
   command to decide.
+- **A revoked key's time is its own word.** What a key signed before its
+  revocation stands, and "before" is the entry's own `at`, which the key
+  signs. A stolen key can write an entry dated before its revocation; a
+  Mac that already holds the revocation refuses it (nothing more of a
+  revoked key is taken in), but a Mac whose fleet log lags behind the
+  strands takes it, and memory then counts it as the key's. The better
+  rule, for when keys are revoked by command: a revocation names each
+  strand's head at the time it's written, and only what's at or before
+  that head stands.
 - **Whose servers.** A peer's word can make this hub keep off a server
   (its Rex, its Herdr machines), never act on one, and never take one this
   hub has as its own. A peer could name a third machine's; that only

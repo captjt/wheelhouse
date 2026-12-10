@@ -128,6 +128,7 @@ pub fn router(shared: Shared) -> Router {
         .route("/api/memory/recall", post(memory_recall))
         .route("/api/memory/forget", post(memory_forget))
         .route("/api/memory/accept", post(memory_accept))
+        .route("/api/memory/keep", post(memory_keep))
         .route("/api/memory/stats", get(memory_stats))
         .route("/api/memory/repos", get(memory_repos))
         .route("/api/memory/list", get(memory_view_list))
@@ -427,6 +428,7 @@ async fn state(State(shared): State<Shared>, axum::extract::Query(q): axum::extr
     let mut attention = crate::team::member::attention(&core);
     attention.extend(crate::evidence::attention(&core, &core.store.states().map_err(internal)?));
     attention.extend(crate::fleet::link::attention(&core));
+    attention.extend(crate::memory::attention(core.store.conn()));
     let parts = [
         ("review", review),
         ("build", build),
@@ -2929,7 +2931,23 @@ struct MemoryId {
 async fn memory_forget(State(shared): State<Shared>, Json(req): Json<MemoryId>) -> ApiResult {
     let mut core = shared.lock();
     let who = who_in(&core, req.block.as_deref());
-    crate::memory::forget(&mut core, &who, &req.id, req.why.as_deref()).map(Json).map_err(refused)
+    let done = crate::memory::forget(&mut core, &who, &req.id, req.why.as_deref()).map_err(refused)?;
+    drop(core);
+    // No vector kept for what isn't handed out any more.
+    crate::memory_find::warm(shared.clone());
+    Ok(Json(done))
+}
+
+/// A person settles a conflict: keeps this version (Spec: "Memory across Macs").
+async fn memory_keep(State(shared): State<Shared>, Json(req): Json<MemoryId>) -> ApiResult {
+    let mut core = shared.lock();
+    if matches!(who_in(&core, req.block.as_deref()), Who::Agent { .. }) {
+        return Err(fail(StatusCode::FORBIDDEN, "a person settles a conflict between memories: from the app, or a shell that isn't an agent's"));
+    }
+    let done = crate::memory::keep(&mut core, &req.id).map_err(refused)?;
+    drop(core);
+    crate::memory_find::warm(shared.clone());
+    Ok(Json(done))
 }
 
 async fn memory_accept(State(shared): State<Shared>, Json(req): Json<MemoryId>) -> ApiResult {
@@ -3289,6 +3307,9 @@ mod tests {
         assert_eq!((st, v["tier"].as_str()), (StatusCode::OK, Some("agent")), "{v}");
         let proposed = v["id"].as_str().unwrap().to_string();
         assert_eq!(post_json(&app, "/api/memory/accept", json!({ "id": proposed, "block": "b-mem" })).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(post_json(&app, "/api/memory/keep", json!({ "id": proposed, "block": "b-mem" })).await.0, StatusCode::FORBIDDEN, "an agent settles no conflict");
+        let (st, v) = post_json(&app, "/api/memory/keep", json!({ "id": proposed })).await;
+        assert_eq!((st, v["did"].as_str()), (StatusCode::OK, Some("unchanged")), "in no conflict: {v}");
         assert_eq!(post_json(&app, "/api/memory/forget", json!({ "id": id, "block": "b-mem" })).await.0, StatusCode::BAD_REQUEST);
         let (st, v) = post_json(&app, "/api/memory/accept", json!({ "id": proposed })).await;
         assert_eq!((st, v["did"].as_str()), (StatusCode::OK, Some("accepted")), "{v}");

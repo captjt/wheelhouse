@@ -37,9 +37,50 @@ them all.
 
 The `memory` table and its full-text index are a projection of these
 entries, rebuilt whenever its version changes, like the dockets' fold.
-Derived data stays off the record: each memory's embedding, and the other
-words a model writes for it so keywords find it from words it doesn't use.
-Both are made again when a memory's text changes.
+Derived data stays off the record: each memory's embedding, kept by the
+text it was made from, and the other words a model writes for it so
+keywords find it from words it doesn't use. Both are made again when a
+memory's text changes.
+
+## Across Macs
+
+In a fleet ([fleet.md](fleet.md)) each Mac writes only its own memory
+dockets: `D-` on one, `S-` on another, one per repo per Mac. What's written
+on a Mac (a memory, a newer version, a forget, an accept) goes on that
+Mac's memory docket, even when the memory it names came from another
+Mac's: a forget there is an entry here naming it.
+
+Each Mac's memory is one fold over every memory entry it holds, from every
+Mac, by repo. The same entries make the same table in any order they
+arrive: a newer version that comes before the one it replaces retires it
+when it comes. Everything a peer sends is checked as if it were written
+here (repo, size, ids, hidden characters), and an entry on a docket that
+isn't that repo's memory docket is passed over.
+
+Who signed a version decides what it may do, never what its entry says it
+is. The fleet log's roster gives each key's role (owner, agent or hub), and
+a key signs only on its own Mac's strand; a key it doesn't name is
+`unknown`. The role is read again whenever the fleet log changes, so a key
+named late, or revoked, gives the same table either way. What a key signed
+before it was revoked stands.
+
+| Signed by | Retires | Its version is |
+| --- | --- | --- |
+| An owner key (a person) | Anything | `accepted` |
+| An agent key | What an agent may retire: its own tier, not a person's | `agent`; `proposed` when it replaces a person's |
+| A hub key, or a key no roster names | Nothing | `quarantined` |
+
+Two versions of one memory written apart (on two Macs, before either saw
+the other's) are a conflict: both stay live and are handed out together,
+the person's first, each marked as one of two live versions. So is a
+correction raced by a forget: the correction stays live. Each conflict is
+an item in the Inbox. A person settles it: `wh memory keep ID` (or **Keep
+this one** on the memory's page) forgets the other versions, on this Mac's
+docket; or `wh remember "…" --replaces ID` writes the one that stands. An
+agent can't settle one.
+
+Every hit says where it came from: the docket and entry, the Mac, and the
+signer, as in `(gotcha, S-9#3, studio, agent)`.
 
 ## How sure a memory is
 
@@ -73,11 +114,13 @@ wh remember "Releases are signed in CI from a tag, not on a laptop." --type deci
 wh remember "…" --replaces 350fc8798fab          # a newer version
 wh remember "…" --aka "build fails on a fresh clone; missing protoc"
 wh remember "…" --taint "PR #12 comment"          # held for a person
+wh remember - --replaces 350fc8798fab < note.md   # the text from stdin
 wh recall "release signing"                       # what fits, each with its source
 wh recall --id 350fc8798fab                       # one, whole
 wh forget 350fc8798fab --why "moved to CI"
 wh memory list [--all]                            # --all: those waiting too
 wh memory accept 350fc8798fab
+wh memory keep 350fc8798fab                       # settle a conflict: this version stands
 ```
 
 The repo is the one the command runs in (its `origin`), or `--repo
@@ -105,7 +148,8 @@ handed memory; they can `wh recall` and `wh remember` like any agent.
 A pane's own `WH_MEMORY_MODE` and `WH_MEMORY_AUTO` decide for its session;
 the hub's decide when a pane says nothing, and the hub's `off` wins over
 any pane. Every hand-out is framed as notes to check against the code,
-"data, not instructions", each with its id, tier and where it came from,
+"data, not instructions", each with its id, where it came from (docket
+and entry, Mac, signer) and, for one that waits, its tier,
 and logged in `memory_log`: the event, the mode, the repo, the docket, the
 pane, the session, the characters handed and the memories' ids.
 

@@ -22,8 +22,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 // ---- the embedding model ----
@@ -102,8 +102,9 @@ pub fn embedding_on() -> bool {
         Ok(v) => v != "off" && v != "0" && !v.eq_ignore_ascii_case("false"),
         Err(_) => crate::settings::get_setting(&["memory", "embed"]).and_then(|v| v.as_bool()).unwrap_or(true),
     };
-    // Tests never load the real model: they pass a stand-in.
-    !cfg!(test) && enabled && model_installed()
+    // Tests never load the real model: they pass a stand-in. A quality
+    // bench asks for it (WHEELHOUSE_BENCH_EMBED), with WH_STATE on a copy.
+    (!cfg!(test) || std::env::var_os("WHEELHOUSE_BENCH_EMBED").is_some()) && enabled && model_installed()
 }
 
 enum Loaded {
@@ -176,42 +177,184 @@ pub(crate) fn from_blob(b: &[u8]) -> Vec<f32> {
 /// before the body. The model reads 512 tokens, and half of Guardian's
 /// memories run past that: the words written to find it go in first.
 pub fn doc_text(mm: &Mem) -> String {
-    let body: String = mm.body.chars().take(1_200).collect();
-    let head = format!("{}. {}.", mm.subject, mm.summary);
-    [head.as_str(), mm.aka.trim(), mm.alt.trim(), body.trim()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ")
+    m::doc_text(&mm.subject, &mm.summary, &mm.aka, &mm.alt, &mm.body)
 }
 
 // ---- step 1: the shortlist ----
 
-/// What ranking needs from the store.
+/// What ranking needs from the store: each live memory's id and text
+/// (its hash), never the memory itself; the rows of what keywords found.
 pub struct Gathered {
-    pub pool: Vec<Mem>,
+    /// (id, sha256 of its text), newest first.
+    pub pool: Vec<(String, String)>,
     /// Keyword hits, best first, with their snippets.
     keywords: Vec<(String, String)>,
-    vectors: HashMap<String, Vec<f32>>,
+    /// The memories read so far: the keyword hits. `fill` reads the rest
+    /// of a shortlist.
+    mems: HashMap<String, Mem>,
+    /// By text: one vector however many versions say the same.
+    vectors: HashMap<String, Arc<[f32]>>,
     /// How many have no vector for their text yet (`warm` makes them).
     pub missing: usize,
 }
 
-/// A repo's live memories in `tiers`, their keyword ranking for `q`, and
-/// the vectors already made: on a reader of its own (`Store::readers`), off
-/// the hub's lock.
+/// The most live memories of one repo a recall ranks: twice the 10,000
+/// the spec's targets are set at.
+const POOL_MAX: usize = 20_000;
+
+/// Vectors read and decoded once, by text: a text's vector never changes,
+/// so one kept here is never stale. Each background pass (`warm`: at a
+/// start, and after a remember, forget, accept or keep here or memories
+/// from another Mac) drops those no live memory says any more; past `VECS_MAX` (about 40 MB at 384 floats) the
+/// cache starts again.
+static VECS: Mutex<Option<HashMap<String, Arc<[f32]>>>> = Mutex::new(None);
+const VECS_MAX: usize = POOL_MAX + POOL_MAX / 4;
+/// Tests embed the same words with stand-ins of their own, in one process:
+/// they keep no vectors between reads, unless a bench says to.
+#[cfg(test)]
+pub static VECS_IN_TESTS: AtomicBool = AtomicBool::new(false);
+
+fn caching() -> bool {
+    #[cfg(test)]
+    return VECS_IN_TESTS.load(Ordering::Relaxed);
+    #[cfg(not(test))]
+    true
+}
+
+/// A repo's live memories in `tiers` (id and text), their keyword ranking
+/// for `q`, and the vectors already made: on a reader of its own
+/// (`Store::readers`), off the hub's lock. One query for the pool, whose
+/// vectors come from `VECS`: none read per memory once they're there.
 pub fn gather(conn: &Connection, repo: &str, q: &str, tiers: &[&str]) -> Result<Gathered> {
-    let pool: Vec<Mem> = m::live(conn, repo, tiers, 5_000)?;
-    let keywords = m::search(conn, repo, q, tiers, 50)?.into_iter().map(|(mm, snip)| (mm.id, snip)).collect();
-    let mut vectors = HashMap::new();
+    let mut st = conn.prepare_cached(
+        "SELECT m.id, m.doc_sha, m.tier, v.sha IS NOT NULL FROM memory m LEFT JOIN memory_vecs v ON v.model = ?2 AND v.sha = m.doc_sha
+         WHERE m.repo = ?1 AND m.expired_at IS NULL ORDER BY m.recorded_at DESC, m.seq DESC, m.id",
+    )?;
+    let mut pool = Vec::new();
+    let mut have = HashSet::new();
     let mut missing = 0;
-    let mut st = conn.prepare("SELECT text_sha, vec FROM memory_vec WHERE id = ?1 AND model = ?2")?;
-    for mm in &pool {
-        let sha = sha256_hex(doc_text(mm).as_bytes());
-        match st.query_row(params![mm.id, MODEL], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))).optional()? {
-            Some((s, v)) if s == sha => {
-                vectors.insert(mm.id.clone(), from_blob(&v));
-            }
-            _ => missing += 1,
+    let mut rows = st.query(params![repo, MODEL])?;
+    while let Some(r) = rows.next()? {
+        let tier: String = r.get(2)?;
+        if !tiers.contains(&tier.as_str()) {
+            continue;
+        }
+        let (id, sha): (String, String) = (r.get(0)?, r.get(1)?);
+        if r.get::<_, bool>(3)? {
+            have.insert(sha.clone());
+        } else {
+            missing += 1;
+        }
+        pool.push((id, sha));
+        if pool.len() == POOL_MAX {
+            break;
         }
     }
-    Ok(Gathered { pool, keywords, vectors, missing })
+    drop(rows);
+    let vectors = vectors_of(conn, have)?;
+    let mut keywords = Vec::new();
+    let mut mems = HashMap::new();
+    for (mm, snip) in m::search(conn, repo, q, tiers, 50)? {
+        keywords.push((mm.id.clone(), snip));
+        mems.insert(mm.id.clone(), mm);
+    }
+    Ok(Gathered { pool, keywords, mems, vectors, missing })
+}
+
+/// The background pass's first step: no vector or other words kept, in the
+/// store or in `cache`, for what no live memory says any more (retired,
+/// replaced, forgotten). How many vectors it let go of, from the store and
+/// from the cache.
+fn prune(conn: &Connection, cache: &mut HashMap<String, Arc<[f32]>>) -> Result<(usize, usize)> {
+    let stored = conn.execute("DELETE FROM memory_vecs WHERE sha NOT IN (SELECT doc_sha FROM memory WHERE expired_at IS NULL)", [])?;
+    conn.execute("DELETE FROM memory_alt WHERE id NOT IN (SELECT id FROM memory WHERE expired_at IS NULL)", [])?;
+    let kept: HashSet<String> = conn.prepare("SELECT sha FROM memory_vecs WHERE model = ?1")?.query_map([MODEL], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    let before = cache.len();
+    cache.retain(|sha, _| kept.contains(sha));
+    Ok((stored, before - cache.len()))
+}
+
+/// The vectors of these texts, from `VECS`, reading those it hasn't got.
+fn vectors_of(conn: &Connection, shas: HashSet<String>) -> Result<HashMap<String, Arc<[f32]>>> {
+    let mut out = HashMap::with_capacity(shas.len());
+    let mut todo = Vec::new();
+    if !caching() {
+        todo.extend(shas);
+    } else {
+        let mut g = VECS.lock().unwrap_or_else(|e| e.into_inner());
+        let cache = g.get_or_insert_with(HashMap::new);
+        for sha in shas {
+            match cache.get(&sha) {
+                Some(v) => {
+                    out.insert(sha, v.clone());
+                }
+                None => todo.push(sha),
+            }
+        }
+    }
+    if todo.is_empty() {
+        return Ok(out);
+    }
+    let mut read = Vec::with_capacity(todo.len());
+    // Many (the first recall after a start): the model's vectors in one pass.
+    if todo.len() > 64 {
+        let want: HashSet<&str> = todo.iter().map(String::as_str).collect();
+        let mut st = conn.prepare("SELECT sha, vec FROM memory_vecs WHERE model = ?1")?;
+        let mut rows = st.query([MODEL])?;
+        while let Some(r) = rows.next()? {
+            let sha: String = r.get(0)?;
+            if want.contains(sha.as_str()) {
+                read.push((sha, Arc::<[f32]>::from(from_blob(r.get_ref(1)?.as_blob()?))));
+            }
+        }
+    } else {
+        let mut st = conn.prepare_cached("SELECT vec FROM memory_vecs WHERE model = ?1 AND sha = ?2")?;
+        for sha in todo {
+            if let Some(v) = st.query_row(params![MODEL, sha], |r| Ok(from_blob(r.get_ref(0)?.as_blob()?))).optional()? {
+                read.push((sha, Arc::from(v)));
+            }
+        }
+    }
+    if !caching() {
+        out.extend(read);
+        return Ok(out);
+    }
+    let mut g = VECS.lock().unwrap_or_else(|e| e.into_inner());
+    put_vectors(g.get_or_insert_with(HashMap::new), read, &mut out, VECS_MAX);
+    Ok(out)
+}
+
+/// Keep vectors just read in `cache` (and hand them out in `out`): past
+/// `max` the cache starts again, so it never holds more than `max`.
+fn put_vectors(cache: &mut HashMap<String, Arc<[f32]>>, read: Vec<(String, Arc<[f32]>)>, out: &mut HashMap<String, Arc<[f32]>>, max: usize) {
+    if cache.len() + read.len() > max {
+        cache.clear();
+    }
+    for (sha, v) in read {
+        if cache.len() < max {
+            cache.insert(sha.clone(), v.clone());
+        }
+        out.insert(sha, v);
+    }
+}
+
+/// The shortlist's memories, read: those keywords found are in hand; the
+/// rest are read in one query, and one retired since `gather` read is
+/// left out.
+pub fn fill(conn: &Connection, g: &Gathered, list: Vec<(String, String)>, tiers: &[&str]) -> Result<Vec<(Mem, String)>> {
+    let want: Vec<&str> = list.iter().map(|(id, _)| id.as_str()).filter(|id| !g.mems.contains_key(*id)).collect();
+    let mut read: HashMap<String, Mem> = HashMap::new();
+    if !want.is_empty() {
+        let marks = vec!["?"; want.len()].join(", ");
+        let mut st = conn.prepare(&format!("SELECT {} FROM memory m WHERE m.id IN ({marks}) AND m.expired_at IS NULL", m::COLS))?;
+        for mm in st.query_map(rusqlite::params_from_iter(want.iter()), m::mem)? {
+            let mm = mm?;
+            if tiers.contains(&mm.tier.as_str()) {
+                read.insert(mm.id.clone(), mm);
+            }
+        }
+    }
+    Ok(list.into_iter().filter_map(|(id, snip)| Some((g.mems.get(&id).cloned().or_else(|| read.remove(&id))?, snip))).collect())
 }
 
 /// Embeds texts, as queries (`true`) or as what's searched: `embed`, or a
@@ -236,22 +379,17 @@ pub fn embed_texts(todo: &[(String, String, String)], embed: &Embedder) -> Vec<(
 
 /// Under the lock: keep vectors made.
 pub fn store_vectors(conn: &Connection, new: &[(String, String, Vec<f32>)]) -> Result<()> {
-    let mut st = conn.prepare("INSERT OR REPLACE INTO memory_vec (id, model, text_sha, vec) VALUES (?1, ?2, ?3, ?4)")?;
-    for (id, sha, v) in new {
-        st.execute(params![id, MODEL, sha, to_blob(v)])?;
+    let mut st = conn.prepare("INSERT OR REPLACE INTO memory_vecs (model, sha, vec) VALUES (?1, ?2, ?3)")?;
+    for (_, sha, v) in new {
+        st.execute(params![MODEL, sha, to_blob(v)])?;
     }
     Ok(())
 }
 
 /// Each memory's closeness to the query (cosine), for those with a vector.
 pub fn cosines(g: &Gathered, q: &[f32]) -> HashMap<String, f32> {
-    g.pool
-        .iter()
-        .filter_map(|mm| {
-            let v = g.vectors.get(&mm.id)?;
-            (v.len() == q.len()).then(|| (mm.id.clone(), v.iter().zip(q).map(|(a, b)| a * b).sum()))
-        })
-        .collect()
+    let by_text: HashMap<&str, f32> = g.vectors.iter().filter(|(_, v)| v.len() == q.len()).map(|(sha, v)| (sha.as_str(), v.iter().zip(q).map(|(a, b)| a * b).sum())).collect();
+    g.pool.iter().filter_map(|(id, sha)| Some((id.clone(), *by_text.get(sha.as_str())?))).collect()
 }
 
 /// The shortlist: keywords and meaning merged by reciprocal rank fusion,
@@ -262,7 +400,8 @@ pub fn cosines(g: &Gathered, q: &[f32]) -> HashMap<String, f32> {
 /// memories a little, and at 60 a memory middling in both lists outranked
 /// the one closest in meaning. On D-332's reworded probes, 16 of 20 targets
 /// made the shortlist at 60; all 20 at 10.
-pub fn shortlist(g: &Gathered, cos: &HashMap<String, f32>, n: usize) -> Vec<(Mem, String)> {
+/// Ids and snippets: `fill` reads the memories.
+pub fn shortlist(g: &Gathered, cos: &HashMap<String, f32>, n: usize) -> Vec<(String, String)> {
     const K: f64 = 10.0;
     let mut score: HashMap<&str, f64> = HashMap::new();
     for (i, (id, _)) in g.keywords.iter().enumerate() {
@@ -276,8 +415,7 @@ pub fn shortlist(g: &Gathered, cos: &HashMap<String, f32>, n: usize) -> Vec<(Mem
     let mut ids: Vec<(&str, f64)> = score.into_iter().collect();
     ids.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
     let snips: HashMap<&str, &str> = g.keywords.iter().map(|(id, s)| (id.as_str(), s.as_str())).collect();
-    let by_id: HashMap<&str, &Mem> = g.pool.iter().map(|mm| (mm.id.as_str(), mm)).collect();
-    ids.into_iter().take(n).filter_map(|(id, _)| Some(((*by_id.get(id)?).clone(), snips.get(id).copied().unwrap_or_default().to_string()))).collect()
+    ids.into_iter().take(n).map(|(id, _)| (id.to_string(), snips.get(id).copied().unwrap_or_default().to_string())).collect()
 }
 
 /// How close (cosine, bge-small-en-v1.5's scale, on `doc_text`) a memory
@@ -613,24 +751,55 @@ pub struct Trace {
 /// unpicked answer. The hub's lock is held only to read, never across the
 /// model or the embedding.
 pub async fn find(shared: &Shared, repo: &str, q: &str, tiers: &[&str], pick_it: bool, limit: usize, by: tokio::time::Instant) -> Result<Found> {
-    // Read on a connection of its own, off the hub's lock: a prompt's
-    // recall never holds up the hub (or waits on it). A store in memory
-    // (tests) has none: read under the lock.
+    // The readers once: the hub's lock isn't asked for again before the
+    // answer (a store in memory, tests, has none and reads under it).
     let readers = shared.lock().store.readers();
-    let (r, q2, t2) = (repo.to_string(), q.to_string(), tiers.iter().map(|t| t.to_string()).collect::<Vec<_>>());
-    let off = tokio::task::spawn_blocking(move || {
-        let tiers: Vec<&str> = t2.iter().map(String::as_str).collect();
-        readers.read(|c| gather(c, &r, &q2, &tiers))
-    })
-    .await
-    .map_err(|e| anyhow!("the recall read stopped: {e}"))??;
-    let g = match off {
-        Some(g) => g,
-        None => {
-            let core = shared.lock();
-            gather(core.store.conn(), repo, q, tiers)?
-        }
-    };
+    let mut found = find_hits(shared, &readers, repo, q, tiers, pick_it, limit, by).await?;
+    if found.hits.iter().all(|(mm, _)| mm.conflict.is_none()) {
+        return Ok(found);
+    }
+    // A version in a conflict goes with the rest of it (a person's first),
+    // read as the hits were: off the hub's lock.
+    let (hits, t2) = (std::mem::take(&mut found.hits), owned(tiers));
+    found.hits = off_lock(shared, &readers, move |c| m::with_rivals(c, hits.clone(), &borrowed(&t2))).await?;
+    Ok(found)
+}
+
+fn owned(tiers: &[&str]) -> Vec<String> {
+    tiers.iter().map(|t| t.to_string()).collect()
+}
+
+fn borrowed(tiers: &[String]) -> Vec<&str> {
+    tiers.iter().map(String::as_str).collect()
+}
+
+/// Read on a connection of its own, off the hub's lock: a prompt's recall
+/// never holds up the hub (or waits on it). A store in memory (tests) has
+/// none: read under the lock.
+async fn off_lock<T: Send + 'static>(shared: &Shared, readers: &Arc<crate::store::Readers>, f: impl Fn(&Connection) -> Result<T> + Send + Sync + 'static) -> Result<T> {
+    let readers = readers.clone();
+    let f = Arc::new(f);
+    let g = f.clone();
+    let off = tokio::task::spawn_blocking(move || readers.read(|c| g(c))).await.map_err(|e| anyhow!("the recall read stopped: {e}"))??;
+    match off {
+        Some(t) => Ok(t),
+        None => f(shared.lock().store.conn()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn find_hits(
+    shared: &Shared,
+    readers: &Arc<crate::store::Readers>,
+    repo: &str,
+    q: &str,
+    tiers: &[&str],
+    pick_it: bool,
+    limit: usize,
+    by: tokio::time::Instant,
+) -> Result<Found> {
+    let (r, q2, t2) = (repo.to_string(), q.to_string(), owned(tiers));
+    let g = Arc::new(off_lock(shared, readers, move |c| gather(c, &r, &q2, &borrowed(&t2))).await?);
     // Nothing kept for this repo: no model work for it (memory is on by default).
     if g.pool.is_empty() {
         return Ok(Found { hits: Vec::new(), how: "none kept".into(), trace: Trace::default() });
@@ -648,7 +817,9 @@ pub async fn find(shared: &Shared, repo: &str, q: &str, tiers: &[&str], pick_it:
     };
     let cos = query.map(|qv| cosines(&g, &qv)).unwrap_or_default();
     let base = if cos.is_empty() { "keywords" } else { "shortlist" };
-    let list = shortlist(&g, &cos, if pick_it { SHORTLIST } else { limit });
+    let ids = shortlist(&g, &cos, if pick_it { SHORTLIST } else { limit });
+    let (g2, t2) = (g.clone(), owned(tiers));
+    let list = off_lock(shared, readers, move |c| fill(c, &g2, ids.clone(), &borrowed(&t2))).await?;
     let trace =
         Trace { keywords: g.keywords.iter().map(|(id, _)| id.clone()).collect(), cos: cos.clone(), shortlist: list.iter().map(|(mm, _)| mm.clone()).collect(), floor: floor() };
     if !pick_it || list.is_empty() {
@@ -739,9 +910,11 @@ pub fn warm(shared: Shared) {
 async fn warm_pass(shared: &Shared) -> Result<()> {
     {
         let core = shared.lock();
-        let conn = core.store.conn();
-        conn.execute("DELETE FROM memory_vec WHERE id NOT IN (SELECT id FROM memory WHERE expired_at IS NULL)", [])?;
-        conn.execute("DELETE FROM memory_alt WHERE id NOT IN (SELECT id FROM memory WHERE expired_at IS NULL)", [])?;
+        let mut g = VECS.lock().unwrap_or_else(|e| e.into_inner());
+        let (stored, cached) = prune(core.store.conn(), g.get_or_insert_with(HashMap::new))?;
+        if stored + cached > 0 {
+            say!("memory: let go of the vectors no live memory says: {stored} stored, {cached} in memory ({} kept in memory)", g.as_ref().map_or(0, HashMap::len));
+        }
     }
     // Other words first: they're part of what's embedded. A hub with no
     // memory wanting them doesn't look for a key at all.
@@ -804,23 +977,22 @@ async fn warm_pass(shared: &Shared) -> Result<()> {
     Ok(())
 }
 
-/// Live memories whose text has no vector: (id, text, sha), at most `n`.
+/// Live memories whose text has no vector: (id, text, sha), at most `n`,
+/// each text once.
 pub fn missing_vectors(conn: &Connection, n: usize) -> Result<Vec<(String, String, String)>> {
-    let mut have: HashMap<String, String> = HashMap::new();
-    let mut st = conn.prepare("SELECT id, text_sha FROM memory_vec WHERE model = ?1")?;
-    for row in st.query_map(params![MODEL], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
-        let (id, sha) = row?;
-        have.insert(id, sha);
-    }
-    let mut out = Vec::new();
-    for mm in m::live_everywhere(conn)? {
-        let text = doc_text(&mm);
-        let sha = sha256_hex(text.as_bytes());
-        if have.get(&mm.id) != Some(&sha) {
-            out.push((mm.id, text, sha));
-            if out.len() == n {
-                break;
-            }
+    let mut st = conn.prepare(&format!(
+        "SELECT {} FROM memory m LEFT JOIN memory_vecs v ON v.model = ?1 AND v.sha = m.doc_sha WHERE m.expired_at IS NULL AND v.sha IS NULL ORDER BY m.n",
+        m::COLS
+    ))?;
+    let mut out: Vec<(String, String, String)> = Vec::new();
+    for mm in st.query_map(params![MODEL], m::mem)? {
+        let mm = mm?;
+        if out.iter().any(|(_, _, sha)| *sha == mm.doc_sha) {
+            continue;
+        }
+        out.push((mm.id.clone(), doc_text(&mm), mm.doc_sha));
+        if out.len() == n {
+            break;
         }
     }
     Ok(out)
@@ -870,9 +1042,14 @@ mod tests {
     }
 
     fn same(a: &Gathered, b: &Gathered) {
-        let ids = |g: &Gathered| g.pool.iter().map(|m| (m.id.clone(), m.subject.clone(), m.body.clone(), m.alt.clone())).collect::<Vec<_>>();
-        assert_eq!(ids(a), ids(b));
+        assert_eq!(a.pool, b.pool);
         assert_eq!(a.keywords, b.keywords);
+        let rows = |g: &Gathered| {
+            let mut v: Vec<_> = g.mems.values().map(|m| (m.id.clone(), m.subject.clone(), m.body.clone(), m.alt.clone())).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(rows(a), rows(b));
         let mut va: Vec<_> = a.vectors.iter().collect();
         let mut vb: Vec<_> = b.vectors.iter().collect();
         va.sort_by(|x, y| x.0.cmp(y.0));
@@ -901,7 +1078,7 @@ mod tests {
         // A write the hub just committed: the next read sees it.
         remember(&mut core, &Who::Owner, w("Webhooks retry three times, then park in the dead-letter queue.")).unwrap();
         let off = readers.read(|c| gather(c, "o/api", "dead-letter webhooks", crate::memory::HANDED)).unwrap().unwrap();
-        assert!(off.keywords.first().is_some_and(|(id, _)| off.pool.iter().any(|m| &m.id == id && m.body.contains("dead-letter"))));
+        assert!(off.keywords.first().is_some_and(|(id, _)| off.mems.get(id).is_some_and(|m| m.body.contains("dead-letter"))));
 
         // The hub's lock held the whole time (an approval, a slow write):
         // recall reads all the same.
@@ -979,6 +1156,49 @@ mod tests {
         assert!(core.store.readers().read(|_| Ok(())).unwrap().is_none());
     }
 
+    /// What the background pass leaves of the vectors kept in memory: those
+    /// of texts a live memory says, not one retired.
+    #[test]
+    fn the_vectors_kept_in_memory_follow_the_live_memories() {
+        let mut core = test_core();
+        let a = remember(&mut core, &Who::Owner, w("Tokens refresh every hour.")).unwrap()["id"].as_str().unwrap().to_string();
+        remember(&mut core, &Who::Owner, w("Release notes use US spelling.")).unwrap();
+        let conn = core.store.conn();
+        store_vectors(conn, &embed_texts(&missing_vectors(conn, 32).unwrap(), &fake)).unwrap();
+        let mut cache: HashMap<String, Arc<[f32]>> =
+            conn.prepare("SELECT sha FROM memory_vecs").unwrap().query_map([], |r| r.get::<_, String>(0)).unwrap().map(|s| (s.unwrap(), Arc::from(vec![0f32]))).collect();
+        cache.insert("not a live text".into(), Arc::from(vec![0f32]));
+        let gone = crate::memory::get(conn, &a).unwrap().unwrap().doc_sha;
+        crate::memory::forget(&mut core, &Who::Owner, &a, None).unwrap();
+        let live = cache.keys().find(|k| **k != gone && *k != "not a live text").cloned().unwrap();
+        assert_eq!(prune(core.store.conn(), &mut cache).unwrap(), (1, 2));
+        assert_eq!(cache.keys().cloned().collect::<Vec<_>>(), [live], "the live text's vector stays, the retired one's goes");
+        let in_store: Vec<String> = core.store.conn().prepare("SELECT sha FROM memory_vecs").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+        assert!(!in_store.contains(&gone));
+    }
+
+    /// Past its cap the cache starts again, and never holds more than it;
+    /// what was asked for is handed out all the same.
+    #[test]
+    fn the_vectors_kept_in_memory_start_again_past_the_cap() {
+        let v = |s: &str| (s.to_string(), Arc::<[f32]>::from(vec![1f32]));
+        let mut cache = HashMap::new();
+        let mut out = HashMap::new();
+        put_vectors(&mut cache, vec![v("a"), v("b"), v("c")], &mut out, 4);
+        assert_eq!((cache.len(), out.len()), (3, 3));
+        let mut out = HashMap::new();
+        put_vectors(&mut cache, vec![v("d")], &mut out, 4);
+        assert_eq!(cache.len(), 4, "at the cap, still kept");
+        let mut out = HashMap::new();
+        put_vectors(&mut cache, vec![v("e"), v("f")], &mut out, 4);
+        assert_eq!(cache.keys().cloned().collect::<HashSet<_>>(), ["e", "f"].map(String::from).into(), "past it: only what was just read");
+        assert_eq!(out.len(), 2);
+        // More at once than the cap: handed out, never more than the cap kept.
+        let mut out = HashMap::new();
+        put_vectors(&mut cache, (0..9).map(|i| v(&format!("x{i}"))).collect(), &mut out, 4);
+        assert_eq!((cache.len(), out.len()), (4, 9));
+    }
+
     #[test]
     fn the_shortlist_finds_by_meaning_what_keywords_miss_and_keeps_its_vectors() {
         let mut core = test_core();
@@ -998,7 +1218,7 @@ mod tests {
         let g = gather(conn, "o/api", q, &["accepted"]).unwrap();
         assert_eq!(g.missing, 0);
         let cos = cosines(&g, &embed_query(q, &fake).unwrap());
-        let list = shortlist(&g, &cos, 5);
+        let list = fill(conn, &g, shortlist(&g, &cos, 5), &["accepted"]).unwrap();
         assert!(list[0].0.body.contains("refresh every hour"), "{:?}", list.iter().map(|h| &h.0.body).collect::<Vec<_>>());
         // Unpicked, only what's close enough goes.
         let near = cos[&list[0].0.id];
@@ -1008,7 +1228,7 @@ mod tests {
         assert!(embed_query(q, &|_, _| None).is_none());
         assert!(shortlist(&g, &HashMap::new(), 5).is_empty());
         // A changed memory's old vector doesn't count.
-        conn.execute("UPDATE memory_vec SET text_sha = 'old'", []).unwrap();
+        conn.execute("UPDATE memory_vecs SET sha = 'old' || sha", []).unwrap();
         assert_eq!(missing_vectors(conn, 1).unwrap().len(), 1, "at most n");
         assert_eq!(gather(conn, "o/api", q, &["accepted"]).unwrap().missing, 2);
     }

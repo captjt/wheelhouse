@@ -898,6 +898,15 @@ impl Store {
             }
         }
         let moved = tx.execute("UPDATE entries SET node = ?1 WHERE node = ?2", params![node, LOCAL_STRAND])?;
+        // Memory says whose strand each entry is on (who may have signed it): the same move.
+        // Only where the table has the column: a store whose memory didn't
+        // build again at this start has the older table, rebuilt later.
+        for t in ["memory_entry", "memory"] {
+            let has: bool = tx.query_row(&format!("SELECT COUNT(*) > 0 FROM pragma_table_info('{t}') WHERE name = 'node'"), [], |r| r.get(0))?;
+            if has {
+                tx.execute(&format!("UPDATE {t} SET node = ?1 WHERE node = ?2"), params![node, LOCAL_STRAND])?;
+            }
+        }
         tx.commit()?;
         self.own = node.to_string();
         if moved > 0 {
@@ -1533,6 +1542,18 @@ impl Store {
 
 #[cfg(test)]
 mod tests {
+    /// A store whose memory didn't build again at this start (the older
+    /// table, no `node`) still takes its node id: memory is rebuilt later.
+    #[test]
+    fn a_store_with_the_older_memory_table_takes_its_node_id() {
+        let mut store = Store::in_memory().unwrap();
+        store.conn_for_tests().execute_batch("ALTER TABLE memory DROP COLUMN node; ALTER TABLE memory_entry DROP COLUMN node;").unwrap();
+        let s = crate::fleet::Settings { node: Some("mbp".into()), prefix: Some("D".into()), serve: Vec::new(), answer: Vec::new() };
+        let id = crate::fleet::resolve(&s, &store.fleet_recorded().unwrap()).unwrap();
+        store.record_fleet(&id).unwrap();
+        assert_eq!(store.own(), "mbp");
+    }
+
     use super::*;
 
     /// What the database holds, read past the parsed states.

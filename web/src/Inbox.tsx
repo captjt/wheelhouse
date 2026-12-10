@@ -1061,10 +1061,10 @@ export function InboxView() {
                       key={k}
                       data-inbox={k}
                       className={`inbox-item att-item att-kind-${a.kind}${currentKey === k ? " sel" : ""}`}
-                      href={a.docket ? `#/d/${a.docket}` : "#/reviews"}
+                      href={a.docket ? `#/d/${a.docket}` : `#${a.href ?? "/reviews"}`}
                       onClick={(e) => {
                         e.preventDefault();
-                        if (!a.docket) return go("/reviews");
+                        if (!a.docket) return go(a.href ?? "/reviews");
                         if (window.matchMedia("(max-width: 760px)").matches || !d) go(`/d/${a.docket}`);
                         else setSel(k);
                       }}

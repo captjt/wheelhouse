@@ -683,9 +683,19 @@ async fn admit(shared: &Shared, node: &str, wires: Vec<Wire>) -> Result<()> {
             link::resume_waiting(&mut core);
         }
         let mut blobs = Vec::new();
+        // Memory decided once per repo the batch touches, not once an entry.
+        let taken: Vec<(&Stored, &Entry)> = entries.iter().zip(&b.taken).filter_map(|(s, t)| Some((s, t.e.as_ref()?))).collect();
+        crate::memory::after_batch(&mut core.store, &taken);
+        // Vectors for the memories it brought, and none kept for what they retired.
+        if !taken.is_empty() && taken.iter().any(|(_, e)| e.kind == "memory") {
+            crate::memory_find::warm(shared.clone());
+        }
+        // The fleet log moved: who signed which memory may have changed.
+        if moved {
+            crate::memory::roster_moved(&mut core.store);
+        }
         for (s, t) in entries.iter().zip(&b.taken) {
             if let Some(e) = &t.e {
-                crate::memory::after_append(&mut core.store, s, e);
                 blobs.extend(e.blobs.iter().map(|b| b.strip_prefix("sha256:").unwrap_or(b).to_string()));
                 let _ = core.events.send(json!({ "type": "docket", "docket": s.docket }));
             }

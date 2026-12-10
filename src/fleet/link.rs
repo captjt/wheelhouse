@@ -288,6 +288,7 @@ fn log_append(core: &mut Core, kind: &str, data: Value) -> Result<Stored> {
     let s = core.store.append_folded(LOG, &env, kind, &at, &root.keyid(), |_, _| None)?;
     r.apply(s.seq, &s.chain, &s.id, &e, &root.keyid());
     core.link.roster = Some(r);
+    crate::memory::roster_moved(&mut core.store);
     resume_waiting(core);
     let _ = core.events.send(json!({ "type": "fleet" }));
     Ok(s)
@@ -531,6 +532,7 @@ pub fn pair_log(core: &mut Core, path: &str, body: &[u8], mac: Option<&str>) -> 
     }
     fs::peer_put(core.store.conn(), &fs::Peer { node: from.clone(), url, ..Default::default() })?;
     core.link.roster = Some(r);
+    crate::memory::roster_moved(&mut core.store);
     core.link.join = None;
     core.link.restart();
     let _ = core.events.send(json!({ "type": "fleet" }));

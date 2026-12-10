@@ -284,6 +284,52 @@ fn bench_recall_gather() {
     println!("recall gather for {repo}: {} live memories, {} missing vectors: min {lo:.2} / median {mid:.2} / max {hi:.2} ms", g.pool.len(), g.missing);
 }
 
+/// The memory projection made again in place, as a hub that starts on a
+/// new memory version does: what changed for each version (tier, retired,
+/// by what), and that a second rebuild makes the very same table.
+#[test]
+#[ignore]
+fn bench_memory_rebuild() {
+    let dir = scratch("memory-rebuild");
+    let Some(src) = copy_of(&dir.0) else { return };
+    let mut store = Store::open(&src).unwrap();
+    let rows = |store: &Store, cols: &str| -> Vec<Vec<String>> {
+        let mut st = store.conn().prepare(&format!("SELECT {cols} FROM memory ORDER BY id")).unwrap();
+        let n = st.column_count();
+        st.query_map([], |r| Ok((0..n).map(|i| format!("{:?}", r.get_ref(i).unwrap())).collect::<Vec<_>>())).unwrap().map(Result::unwrap).collect()
+    };
+    let decided = "id, tier, expired_at, replaced_by, proposes";
+    let before = rows(&store, decided);
+    let vecs_before: i64 = store.conn().query_row("SELECT COUNT(*) FROM memory_vec", [], |r| r.get(0)).unwrap_or(0);
+    let t = Instant::now();
+    let n = crate::memory::rebuild(&mut store).unwrap();
+    let took = t.elapsed();
+    let after = rows(&store, decided);
+    let changed: Vec<_> = before.iter().zip(&after).filter(|(a, b)| a != b).collect();
+    let all = format!("{}, docket, seq, repo, subject, summary, body, type, cites, source, source_sha, actor, recorded_at, aka, alt, node, signer, conflict, doc_sha", decided);
+    let first = rows(&store, &all);
+    crate::memory::rebuild(&mut store).unwrap();
+    let second = rows(&store, &all);
+    let vecs_after: i64 = store.conn().query_row("SELECT COUNT(*) FROM memory_vecs", [], |r| r.get(0)).unwrap();
+    let missing = crate::memory_find::missing_vectors(store.conn(), usize::MAX).unwrap().len();
+    let by: Vec<Vec<String>> = {
+        let mut st = store
+            .conn()
+            .prepare("SELECT node, signer, tier, CAST(expired_at IS NULL AS TEXT), CAST(COUNT(*) AS TEXT) FROM memory GROUP BY 1, 2, 3, 4 ORDER BY 1, 2, 3, 4")
+            .unwrap();
+        st.query_map([], |r| (0..5).map(|i| r.get::<_, String>(i)).collect()).unwrap().map(Result::unwrap).collect()
+    };
+    println!("memory rebuilt from {n} entries in {:.1} ms: {} versions before, {} after; {} changed", took.as_secs_f64() * 1e3, before.len(), after.len(), changed.len());
+    for (a, b) in changed.iter().take(20) {
+        println!("  was {a:?}\n  now {b:?}");
+    }
+    println!("by node, signer, tier, live: {by:?}");
+    println!("vectors: {vecs_before} kept by version before, {vecs_after} by text after, {missing} live texts without one");
+    println!("a second rebuild: {}", if first == second { "the same table" } else { "A DIFFERENT TABLE" });
+    assert_eq!(first, second);
+    assert_eq!(before.len(), after.len());
+}
+
 /// Adds the time from its start to when it's dropped to a total.
 struct Lap<'a>(&'a std::cell::Cell<Duration>, Instant);
 
@@ -504,4 +550,191 @@ fn admission_on_a_real_copy() {
         println!("REFUSED {} ({}): {why}", at.len(), at.iter().take(5).cloned().collect::<Vec<_>>().join(", "));
     }
     assert!(refused.is_empty(), "refusals above");
+}
+
+/// Recall at the spec's target size: 10,000 live memories in one repo,
+/// each with a vector. What a prompt's recall reads and ranks (gather,
+/// closeness, shortlist, its rows, conflicts), the query's embedding and a
+/// model's pick aside: p50 / p95 / p99 warm, and the first after a start;
+/// beside it, the read the earlier gather made (every row, every vector).
+/// `cargo test --release bench_recall_at_scale -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn bench_recall_at_scale() {
+    use crate::hub::Who;
+    use crate::memory as m;
+    use crate::memory_find as f;
+    use crate::record::entry::Actor;
+    use crate::record::{Entry, Envelope, Key, chain};
+    use serde_json::json;
+    let n: usize = std::env::var("WHEELHOUSE_BENCH_N").ok().and_then(|n| n.parse().ok()).unwrap_or(10_000);
+    // As the hub keeps them: read and decoded once.
+    crate::memory_find::VECS_IN_TESTS.store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut core = crate::hub::test_core();
+    let seed = m::Write { repo: "o/api".into(), body: "Seed memory.".into(), ..Default::default() };
+    let docket = m::remember(&mut core, &Who::Owner, seed).unwrap()["docket"].as_str().unwrap().to_string();
+    let x = std::cell::Cell::new(0x2545_F491_4F6C_DD1Du64);
+    let next = || {
+        let mut v = x.get();
+        v ^= v << 13;
+        v ^= v >> 7;
+        v ^= v << 17;
+        x.set(v);
+        v
+    };
+    let vocab: Vec<String> = (0..2000)
+        .map(|i| {
+            ["ba", "ko", "ri", "te", "mu", "sa", "lo", "pe", "di", "an"].iter().cycle().skip(i % 7).step_by(3).take(2 + i % 3).cloned().collect::<String>() + &format!("{}", i / 7)
+        })
+        .collect();
+    let sentence = |k: usize| (0..k).map(|_| vocab[(next() % vocab.len() as u64) as usize].as_str()).collect::<Vec<_>>().join(" ");
+    let key = Key::generate("owner");
+    let own = core.store.own().to_string();
+    let signers = m::Signers::of(&[], &[(&key.keyid(), "owner")], &own);
+    let mut items = Vec::with_capacity(n);
+    for i in 0..n {
+        let mut e = Entry::new(&docket, "memory", &format!("2026-12-{:02}T10:{:02}:{:02}.000Z", 1 + i / 3600 % 28, i / 60 % 60, i % 60), Actor::new("person", "you"));
+        e.body = Some(sentence(40));
+        e.data = json!({ "repo": "o/api", "subject": sentence(6), "type": "convention", "cites": [] });
+        let env = Envelope::sign(&e.to_bytes(), &key).to_string_compact();
+        let id = chain::id_string(&chain::entry_id(env.as_bytes()));
+        items.push((Stored { docket: docket.clone(), node: own.clone(), seq: i as i64 + 10, id, chain: String::new(), envelope: env }, e));
+    }
+    let refs: Vec<(&Stored, &Entry)> = items.iter().map(|(s, e)| (s, e)).collect();
+    m::project_all(core.store.conn(), &refs, &signers).unwrap();
+    let conn = core.store.conn();
+    let unit = |d: usize| {
+        let v: Vec<f32> = (0..d).map(|_| (next() % 2001) as f32 / 1000.0 - 1.0).collect();
+        let l = v.iter().map(|a| a * a).sum::<f32>().sqrt();
+        v.into_iter().map(|a| a / l).collect::<Vec<f32>>()
+    };
+    let todo = f::missing_vectors(conn, usize::MAX).unwrap();
+    let made: Vec<(String, String, Vec<f32>)> = todo.into_iter().map(|(id, _, sha)| (id, sha, unit(384))).collect();
+    f::store_vectors(conn, &made).unwrap();
+    let recall = |q: &str, qv: &[f32]| {
+        let g = f::gather(conn, "o/api", q, m::HANDED).unwrap();
+        let cos = f::cosines(&g, qv);
+        let list = f::fill(conn, &g, f::shortlist(&g, &cos, 12), m::HANDED).unwrap();
+        (g.pool.len(), g.missing, m::with_rivals(conn, list, m::HANDED).unwrap().len())
+    };
+    let queries: Vec<(String, Vec<f32>)> = (0..300).map(|_| (sentence(14), unit(384))).collect();
+    let t = Instant::now();
+    let (pool, missing, hits) = recall(&queries[0].0, &queries[0].1);
+    let first = ms(t.elapsed());
+    let mut runs: Vec<f64> = queries
+        .iter()
+        .map(|(q, qv)| {
+            let t = Instant::now();
+            std::hint::black_box(recall(q, qv));
+            ms(t.elapsed())
+        })
+        .collect();
+    runs.sort_by(f64::total_cmp);
+    let p = |q: f64| runs[((runs.len() as f64 * q) as usize).min(runs.len() - 1)];
+    // The earlier gather: every live row, and each one's vector read on its own.
+    let mut old: Vec<f64> = (0..30)
+        .map(|_| {
+            let t = Instant::now();
+            let pool = m::live(conn, "o/api", m::HANDED, 20_000).unwrap();
+            let mut st = conn.prepare("SELECT vec FROM memory_vecs WHERE model = ?1 AND sha = ?2").unwrap();
+            let mut n = 0;
+            for mm in &pool {
+                if let Ok(v) = st.query_row(rusqlite::params![f::MODEL, mm.doc_sha], |r| r.get::<_, Vec<u8>>(0)) {
+                    n += f::from_blob(&v).len();
+                }
+            }
+            std::hint::black_box(n);
+            ms(t.elapsed())
+        })
+        .collect();
+    old.sort_by(f64::total_cmp);
+    println!(
+        "recall over {pool} live memories ({missing} without a vector, {hits} handed): first after a start {first:.1} ms; warm p50 {:.1} / p95 {:.1} / p99 {:.1} ms over {} recalls; the earlier gather's read alone: median {:.1} ms",
+        p(0.5),
+        p(0.95),
+        p(0.99),
+        runs.len(),
+        old[old.len() / 2]
+    );
+}
+
+/// The fleet's view against one hub's, on a copy of the live store: the
+/// same record made into memory on mbp, and on the studio, where every
+/// memory is a peer's (signer from the fleet log, no key of its own to
+/// fall back on). The same memories handed out, none held that one hub
+/// hands out, and each probe's target at the same rank in both.
+/// `WHEELHOUSE_BENCH_DB=… WHEELHOUSE_BENCH_PROBES=dir
+/// WHEELHOUSE_BENCH_SETS=a.json=owner/name,b.json=owner/other
+/// WHEELHOUSE_BENCH_EMBED=1 WH_STATE=<a folder with models/> cargo test
+/// --release quality_fleet_and_one_hub_alike -- --ignored --nocapture`.
+/// A probe file is a list of `{id, file, question}`: `file` is the target
+/// memory's imported source.
+#[test]
+#[ignore]
+fn quality_fleet_and_one_hub_alike() {
+    use crate::memory as m;
+    use crate::memory_find as f;
+    let dir = scratch("quality");
+    let Some(src) = copy_of(&dir.0) else { return };
+    let Ok(probes) = std::env::var("WHEELHOUSE_BENCH_PROBES") else {
+        eprintln!("WHEELHOUSE_BENCH_PROBES isn't set: nothing measured");
+        return;
+    };
+    let studio_path = dir.0.join("studio.db");
+    std::fs::copy(&src, &studio_path).unwrap();
+    {
+        let c = rusqlite::Connection::open(&studio_path).unwrap();
+        c.execute_batch("UPDATE meta SET v = 'studio' WHERE k = 'fleet_node'; UPDATE meta SET v = 'S' WHERE k = 'fleet_prefix'; DELETE FROM keys;").unwrap();
+    }
+    let mut one = Store::open(&src).unwrap();
+    let mut fleet = Store::open(&studio_path).unwrap();
+    assert_eq!(fleet.own(), "studio");
+    m::rebuild(&mut one).unwrap();
+    m::rebuild(&mut fleet).unwrap();
+    let q = |s: &Store, sql: &str| -> Vec<String> { s.conn().prepare(sql).unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect() };
+    let handed = "SELECT id FROM memory WHERE expired_at IS NULL AND tier IN ('accepted', 'agent') ORDER BY id";
+    let held = "SELECT id FROM memory WHERE expired_at IS NULL AND tier IN ('proposed', 'quarantined') ORDER BY id";
+    let signers = "SELECT signer || ' ' || COUNT(*) FROM memory GROUP BY signer ORDER BY signer";
+    println!("one hub: {} handed, {} held, signers {:?}", q(&one, handed).len(), q(&one, held).len(), q(&one, signers));
+    println!("fleet:   {} handed, {} held, signers {:?}", q(&fleet, handed).len(), q(&fleet, held).len(), q(&fleet, signers));
+    let embedding = f::embedding_on();
+    println!("by meaning too: {embedding}");
+    let mut differ = 0;
+    let sets = std::env::var("WHEELHOUSE_BENCH_SETS").unwrap_or_default();
+    for (file, slug) in sets.split(',').filter_map(|s| s.split_once('=')) {
+        let text = std::fs::read_to_string(std::path::Path::new(&probes).join(file)).unwrap_or_else(|e| panic!("{file}: {e}"));
+        let list: Vec<serde_json::Value> = serde_json::from_str(&text).unwrap();
+        let mut ranks: [Vec<Option<usize>>; 2] = [Vec::new(), Vec::new()];
+        for p in &list {
+            let (Some(target_file), Some(question)) = (p["file"].as_str(), p["question"].as_str()) else { continue };
+            let qv = if embedding { f::embed_query(question, &f::embed) } else { None };
+            let mut got = [None, None];
+            for (i, s) in [&one, &fleet].into_iter().enumerate() {
+                let conn = s.conn();
+                let target: Option<String> = conn.query_row("SELECT id FROM memory WHERE expired_at IS NULL AND repo = ?1 AND source = ?2", [slug, target_file], |r| r.get(0)).ok();
+                let Some(target) = target else { continue };
+                let g = f::gather(conn, slug, question, m::HANDED).unwrap();
+                let cos = qv.as_ref().map(|v| f::cosines(&g, v)).unwrap_or_default();
+                let ids = f::shortlist(&g, &cos, 20);
+                got[i] = Some(ids.iter().position(|(id, _)| *id == target).map_or(99, |n| n + 1));
+            }
+            if got[0].is_none() {
+                continue;
+            }
+            if got[0] != got[1] {
+                differ += 1;
+                println!("  {}: rank {:?} on one hub, {:?} in the fleet", p["id"], got[0], got[1]);
+            }
+            ranks[0].push(got[0]);
+            ranks[1].push(got[1]);
+        }
+        for (i, name) in ["one hub", "fleet"].iter().enumerate() {
+            let r = &ranks[i];
+            let at = |k: usize| r.iter().filter(|x| x.is_some_and(|n| n <= k)).count();
+            println!("{file} ({slug}), {name}: hit@1 {}/{n} hit@3 {}/{n} hit@5 {}/{n} hit@10 {}/{n}", at(1), at(3), at(5), at(10), n = r.len());
+        }
+    }
+    assert_eq!(q(&one, handed), q(&fleet, handed), "a different set handed out");
+    assert!(q(&fleet, held).len() <= q(&one, held).len(), "the fleet holds what one hub hands out");
+    assert_eq!(differ, 0, "a probe's target ranks differently");
 }

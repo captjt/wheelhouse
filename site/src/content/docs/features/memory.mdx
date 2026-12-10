@@ -54,6 +54,18 @@ waits for you. See [Security](/reference/security/#memory-is-trusted-by-who-wrot
 A memory is never deleted. A newer version replaces it, and **Retire** stops it
 being handed out. Either way, the old version stays on the record.
 
+### On two Macs
+
+With your Macs paired as a fleet, each Mac's agents write to that Mac's
+memory, and every Mac recalls all of it. A memory from another Mac says so:
+`(gotcha, S-9#3, studio, agent)` is entry 3 of the Studio's docket S-9,
+kept by an agent there. What a memory may change is set by the kind of key
+that signed it, so an agent on either Mac can't overrule what you wrote.
+
+When two versions of one memory were written apart, one on each Mac, both
+are handed out, marked, and the Inbox shows the conflict. Keep the one that
+stands with **Keep this one** on its page, or `wh memory keep ID`.
+
 ## How agents get it
 
 Claude Code's [hooks](/concepts/agents/#what-agents-get-from-memory) ask the hub

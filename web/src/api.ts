@@ -306,6 +306,8 @@ export type Attention = {
   kind: "build" | "review" | "failing" | "held" | "long" | "quiet" | "word" | string;
   text: string;
   at?: string | null;
+  /** Where it's settled, when that isn't a docket (a memory conflict: its memory). */
+  href?: string | null;
 };
 
 export type LinearRef = {
