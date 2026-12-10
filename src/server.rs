@@ -2931,7 +2931,11 @@ struct MemoryId {
 async fn memory_forget(State(shared): State<Shared>, Json(req): Json<MemoryId>) -> ApiResult {
     let mut core = shared.lock();
     let who = who_in(&core, req.block.as_deref());
-    crate::memory::forget(&mut core, &who, &req.id, req.why.as_deref()).map(Json).map_err(refused)
+    let done = crate::memory::forget(&mut core, &who, &req.id, req.why.as_deref()).map_err(refused)?;
+    drop(core);
+    // No vector kept for what isn't handed out any more.
+    crate::memory_find::warm(shared.clone());
+    Ok(Json(done))
 }
 
 /// A person settles a conflict: keeps this version (Spec: "Memory across Macs").
@@ -2940,7 +2944,10 @@ async fn memory_keep(State(shared): State<Shared>, Json(req): Json<MemoryId>) ->
     if matches!(who_in(&core, req.block.as_deref()), Who::Agent { .. }) {
         return Err(fail(StatusCode::FORBIDDEN, "a person settles a conflict between memories: from the app, or a shell that isn't an agent's"));
     }
-    crate::memory::keep(&mut core, &req.id).map(Json).map_err(refused)
+    let done = crate::memory::keep(&mut core, &req.id).map_err(refused)?;
+    drop(core);
+    crate::memory_find::warm(shared.clone());
+    Ok(Json(done))
 }
 
 async fn memory_accept(State(shared): State<Shared>, Json(req): Json<MemoryId>) -> ApiResult {

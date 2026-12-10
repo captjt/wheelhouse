@@ -203,9 +203,9 @@ pub struct Gathered {
 const POOL_MAX: usize = 20_000;
 
 /// Vectors read and decoded once, by text: a text's vector never changes,
-/// so one kept here is never stale. Each background pass (`warm`, after a
-/// memory is written here or comes from another Mac) drops those no live
-/// memory says any more; past `VECS_MAX` (about 40 MB at 384 floats) the
+/// so one kept here is never stale. Each background pass (`warm`: at a
+/// start, and after a remember, forget, accept or keep here or memories
+/// from another Mac) drops those no live memory says any more; past `VECS_MAX` (about 40 MB at 384 floats) the
 /// cache starts again.
 static VECS: Mutex<Option<HashMap<String, Arc<[f32]>>>> = Mutex::new(None);
 const VECS_MAX: usize = POOL_MAX + POOL_MAX / 4;
@@ -261,12 +261,17 @@ pub fn gather(conn: &Connection, repo: &str, q: &str, tiers: &[&str]) -> Result<
     Ok(Gathered { pool, keywords, mems, vectors, missing })
 }
 
-/// Drop from `cache` the vectors the store no longer keeps (a text no live
-/// memory says any more).
-fn keep_kept(conn: &Connection, cache: &mut HashMap<String, Arc<[f32]>>) -> Result<()> {
+/// The background pass's first step: no vector or other words kept, in the
+/// store or in `cache`, for what no live memory says any more (retired,
+/// replaced, forgotten). How many vectors it let go of, from the store and
+/// from the cache.
+fn prune(conn: &Connection, cache: &mut HashMap<String, Arc<[f32]>>) -> Result<(usize, usize)> {
+    let stored = conn.execute("DELETE FROM memory_vecs WHERE sha NOT IN (SELECT doc_sha FROM memory WHERE expired_at IS NULL)", [])?;
+    conn.execute("DELETE FROM memory_alt WHERE id NOT IN (SELECT id FROM memory WHERE expired_at IS NULL)", [])?;
     let kept: HashSet<String> = conn.prepare("SELECT sha FROM memory_vecs WHERE model = ?1")?.query_map([MODEL], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    let before = cache.len();
     cache.retain(|sha, _| kept.contains(sha));
-    Ok(())
+    Ok((stored, before - cache.len()))
 }
 
 /// The vectors of these texts, from `VECS`, reading those it hasn't got.
@@ -315,15 +320,22 @@ fn vectors_of(conn: &Connection, shas: HashSet<String>) -> Result<HashMap<String
         return Ok(out);
     }
     let mut g = VECS.lock().unwrap_or_else(|e| e.into_inner());
-    let cache = g.get_or_insert_with(HashMap::new);
-    if cache.len() + read.len() > VECS_MAX {
+    put_vectors(g.get_or_insert_with(HashMap::new), read, &mut out, VECS_MAX);
+    Ok(out)
+}
+
+/// Keep vectors just read in `cache` (and hand them out in `out`): past
+/// `max` the cache starts again, so it never holds more than `max`.
+fn put_vectors(cache: &mut HashMap<String, Arc<[f32]>>, read: Vec<(String, Arc<[f32]>)>, out: &mut HashMap<String, Arc<[f32]>>, max: usize) {
+    if cache.len() + read.len() > max {
         cache.clear();
     }
     for (sha, v) in read {
-        cache.insert(sha.clone(), v.clone());
+        if cache.len() < max {
+            cache.insert(sha.clone(), v.clone());
+        }
         out.insert(sha, v);
     }
-    Ok(out)
 }
 
 /// The shortlist's memories, read: those keywords found are in hand; the
@@ -898,13 +910,11 @@ pub fn warm(shared: Shared) {
 async fn warm_pass(shared: &Shared) -> Result<()> {
     {
         let core = shared.lock();
-        let conn = core.store.conn();
-        conn.execute("DELETE FROM memory_vecs WHERE sha NOT IN (SELECT doc_sha FROM memory WHERE expired_at IS NULL)", [])?;
-        // Nor kept in memory: only what a live memory says.
-        if let Some(cache) = VECS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            keep_kept(conn, cache)?;
+        let mut g = VECS.lock().unwrap_or_else(|e| e.into_inner());
+        let (stored, cached) = prune(core.store.conn(), g.get_or_insert_with(HashMap::new))?;
+        if stored + cached > 0 {
+            say!("memory: let go of the vectors no live memory says: {stored} stored, {cached} in memory ({} kept in memory)", g.as_ref().map_or(0, HashMap::len));
         }
-        conn.execute("DELETE FROM memory_alt WHERE id NOT IN (SELECT id FROM memory WHERE expired_at IS NULL)", [])?;
     }
     // Other words first: they're part of what's embedded. A hub with no
     // memory wanting them doesn't look for a key at all.
@@ -1160,11 +1170,33 @@ mod tests {
         cache.insert("not a live text".into(), Arc::from(vec![0f32]));
         let gone = crate::memory::get(conn, &a).unwrap().unwrap().doc_sha;
         crate::memory::forget(&mut core, &Who::Owner, &a, None).unwrap();
-        let conn = core.store.conn();
-        conn.execute("DELETE FROM memory_vecs WHERE sha NOT IN (SELECT doc_sha FROM memory WHERE expired_at IS NULL)", []).unwrap();
-        keep_kept(conn, &mut cache).unwrap();
-        assert_eq!(cache.len(), 1);
-        assert!(!cache.contains_key(&gone));
+        let live = cache.keys().find(|k| **k != gone && *k != "not a live text").cloned().unwrap();
+        assert_eq!(prune(core.store.conn(), &mut cache).unwrap(), (1, 2));
+        assert_eq!(cache.keys().cloned().collect::<Vec<_>>(), [live], "the live text's vector stays, the retired one's goes");
+        let in_store: Vec<String> = core.store.conn().prepare("SELECT sha FROM memory_vecs").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+        assert!(!in_store.contains(&gone));
+    }
+
+    /// Past its cap the cache starts again, and never holds more than it;
+    /// what was asked for is handed out all the same.
+    #[test]
+    fn the_vectors_kept_in_memory_start_again_past_the_cap() {
+        let v = |s: &str| (s.to_string(), Arc::<[f32]>::from(vec![1f32]));
+        let mut cache = HashMap::new();
+        let mut out = HashMap::new();
+        put_vectors(&mut cache, vec![v("a"), v("b"), v("c")], &mut out, 4);
+        assert_eq!((cache.len(), out.len()), (3, 3));
+        let mut out = HashMap::new();
+        put_vectors(&mut cache, vec![v("d")], &mut out, 4);
+        assert_eq!(cache.len(), 4, "at the cap, still kept");
+        let mut out = HashMap::new();
+        put_vectors(&mut cache, vec![v("e"), v("f")], &mut out, 4);
+        assert_eq!(cache.keys().cloned().collect::<HashSet<_>>(), ["e", "f"].map(String::from).into(), "past it: only what was just read");
+        assert_eq!(out.len(), 2);
+        // More at once than the cap: handed out, never more than the cap kept.
+        let mut out = HashMap::new();
+        put_vectors(&mut cache, (0..9).map(|i| v(&format!("x{i}"))).collect(), &mut out, 4);
+        assert_eq!((cache.len(), out.len()), (4, 9));
     }
 
     #[test]
