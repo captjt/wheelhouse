@@ -170,6 +170,30 @@ of the MacBook Pro's store (31,895 entries, 626 dockets) it took 2.5 s
 from start to answering, and `wh verify` gave the same head for every
 docket before and after.
 
+### If the migration fails
+
+The migration checks that every entry was copied and that each docket's
+entries were stored in order. If either check fails, the whole
+transaction is rolled back, and the store is exactly as it was. The hub
+then logs once, plainly, what failed. It notes it beside the store
+(`wheelhouse.db.strands-failed`, which `wh doctor` shows) and does not
+start. Under the LaunchAgent it stays waiting rather than exiting, so
+launchd doesn't start it again every 10 seconds to fail the same way.
+`wh down` stops it. A build from before strands runs on the store as it
+is: install one, and report what the log says. On a copy of the MacBook
+Pro's store with one entry moved out of order, the build before strands
+started on it, verified all 626 dockets and appended to one.
+
+### The copy from before strands
+
+`wheelhouse.db.pre-strands` is the whole store as it was before its
+strands, about 150 MB on the MacBook Pro, kept once and never updated.
+It's only for putting the store back exactly as it was, losing anything
+written since. A build from before strands runs on the migrated store
+anyway (below), so the copy is safe to delete once this build has run and
+`wh verify` passes. `wh doctor` reminds you it's there, with its size and
+age.
+
 ### Rolling back
 
 A build from before strands still runs on a migrated store. Its appends

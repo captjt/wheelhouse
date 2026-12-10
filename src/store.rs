@@ -348,17 +348,33 @@ CREATE INDEX IF NOT EXISTS usage_minute ON usage(minute);
 /// whole under an older build: its appends land on this node's strand with
 /// a journal number, and a peer's cursor never skips one.
 const ENTRIES_PLACE: &str = "
+BEGIN;
 CREATE TABLE IF NOT EXISTS entries_journal (n INTEGER NOT NULL);  -- the last journal number given
 INSERT INTO entries_journal (n) SELECT COALESCE((SELECT MAX(journal) FROM entries), 0) WHERE NOT EXISTS (SELECT 1 FROM entries_journal);
 CREATE UNIQUE INDEX IF NOT EXISTS entries_journal_n ON entries(journal);
-CREATE TRIGGER IF NOT EXISTS entries_place AFTER INSERT ON entries BEGIN
+-- An older build's append names no journal number (nor node): it's given
+-- the next, on this node's strand. Rewriting the row is its cost, so this
+-- build names both as it inserts (journal_take), and this fires only for
+-- an older build.
+DROP TRIGGER IF EXISTS entries_place;
+DROP TRIGGER IF EXISTS entries_counted;
+CREATE TRIGGER entries_place AFTER INSERT ON entries WHEN NEW.journal IS NULL BEGIN
   UPDATE entries_journal SET n = n + 1;
   UPDATE entries SET
     journal = (SELECT n FROM entries_journal),
     node = CASE WHEN NEW.node = '' THEN COALESCE((SELECT v FROM meta WHERE k = 'fleet_node'), 'local') ELSE NEW.node END
   WHERE rowid = NEW.rowid;
 END;
+COMMIT;
 ";
+
+/// Take the next `n` journal numbers: the first of them. Every insert into
+/// `entries` by this build names its number; an older build's is given one
+/// by `entries_place`.
+fn journal_take(tx: &rusqlite::Transaction, n: i64) -> Result<i64> {
+    let last: i64 = tx.query_row("UPDATE entries_journal SET n = n + ?1 RETURNING n", [n], |r| r.get(0))?;
+    Ok(last - n + 1)
+}
 
 /// An entry as `SELECT docket, node, seq, id, chain, envelope` reads it.
 fn stored_row(r: &rusqlite::Row) -> rusqlite::Result<Stored> {
@@ -412,7 +428,13 @@ fn migrate_strands(conn: &Connection) -> Result<bool> {
             [],
             |r| r.get(0),
         )?;
-        ensure!(disorder == 0, "{disorder} entries were stored before the one they follow");
+        ensure!(
+            disorder == 0,
+            "{disorder} {} stored before the one {} follow{}",
+            if disorder == 1 { "entry was" } else { "entries were" },
+            if disorder == 1 { "it" } else { "they" },
+            if disorder == 1 { "s" } else { "" }
+        );
         conn.execute("INSERT OR REPLACE INTO meta (k, v) VALUES ('journal_id', ?1)", [crate::record::hex::encode(&crate::record::keys::random32()[..16])])?;
         Ok(())
     })();
@@ -423,9 +445,29 @@ fn migrate_strands(conn: &Connection) -> Result<bool> {
         }
         Err(e) => {
             let _ = conn.execute_batch("ROLLBACK");
-            Err(e.context("making the record's strands"))
+            Err(StrandsFailed(format!("{e:#}")).into())
         }
     }
+}
+
+/// Making a store's strands failed a check, and nothing in it changed: a
+/// build from before strands still runs on it as it is. `wh serve` says so
+/// once and waits (docs/fleet.md, "If the migration fails").
+#[derive(Debug)]
+pub struct StrandsFailed(pub String);
+
+impl std::fmt::Display for StrandsFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "making the record's strands: {}; nothing in the store changed", self.0)
+    }
+}
+
+impl std::error::Error for StrandsFailed {}
+
+/// Where `wh serve` notes a failed strands migration, for `wh doctor`: beside
+/// the store, gone once one succeeds.
+pub fn strands_failed_path(db: &Path) -> std::path::PathBuf {
+    db.with_extension("db.strands-failed")
 }
 
 /// Until two Macs write one docket (phase 6), a docket has one strand: a
@@ -887,9 +929,10 @@ impl Store {
         let id = chain::entry_id(envelope.as_bytes());
         let next = hex::encode(&chain::next(&prev, &id));
         let id = chain::id_string(&id);
+        let j = journal_take(&tx, 1)?;
         tx.execute(
-            "INSERT INTO entries (docket, node, seq, id, chain, kind, at, keyid, envelope) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![docket, own, seq, id, next, kind, at, keyid, envelope],
+            "INSERT INTO entries (docket, node, seq, id, chain, kind, at, keyid, envelope, journal) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![docket, own, seq, id, next, kind, at, keyid, envelope, j],
         )?;
         let stored = Stored { docket: docket.to_string(), node: own.to_string(), seq, id, chain: next, envelope: envelope.to_string() };
         let was: Option<String> = tx.query_row("SELECT state FROM dockets WHERE id = ?1", params![docket], |r| r.get(0)).optional()?;
@@ -937,9 +980,10 @@ impl Store {
         if hex::encode(&chain::next(&prev, &id)) != s.chain {
             bail!("{} #{}: it doesn't follow the chain this hub has: the history changed", s.docket, s.seq);
         }
+        let j = journal_take(&tx, 1)?;
         tx.execute(
-            "INSERT INTO entries (docket, node, seq, id, chain, kind, at, keyid, envelope) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![s.docket, own, s.seq, s.id, s.chain, kind, at, keyid, s.envelope],
+            "INSERT INTO entries (docket, node, seq, id, chain, kind, at, keyid, envelope, journal) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![s.docket, own, s.seq, s.id, s.chain, kind, at, keyid, s.envelope, j],
         )?;
         let was: Option<String> = tx.query_row("SELECT state FROM dockets WHERE id = ?1", params![s.docket], |r| r.get(0)).optional()?;
         let was = match was {
@@ -1003,7 +1047,11 @@ impl Store {
         {
             let mut last = tx.prepare_cached("SELECT seq, chain FROM entries WHERE docket = ?1 AND node = ?2 ORDER BY seq DESC LIMIT 1")?;
             let mut was = tx.prepare_cached("SELECT state FROM dockets WHERE id = ?1")?;
-            let mut put = tx.prepare_cached("INSERT INTO entries (docket, node, seq, id, chain, kind, at, keyid, envelope) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)")?;
+            let mut put =
+                tx.prepare_cached("INSERT INTO entries (docket, node, seq, id, chain, kind, at, keyid, envelope, journal) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)")?;
+            // The journal numbers this batch takes: the counter is moved once,
+            // at its end, by as many as went in.
+            let first: i64 = tx.query_row("SELECT n FROM entries_journal", [], |r| r.get(0))?;
             for s in batch {
                 // What `fold` reads is where it went: this strand.
                 let placed;
@@ -1052,7 +1100,7 @@ impl Store {
                     stopped = Some(e);
                     break;
                 }
-                put.execute(params![s.docket, node, s.seq, s.id, s.chain, o.kind, o.at, o.keyid, s.envelope])?;
+                put.execute(params![s.docket, node, s.seq, s.id, s.chain, o.kind, o.at, o.keyid, s.envelope, first + 1 + taken.len() as i64])?;
                 heads.insert(s.docket.clone(), (want + 1, next));
                 let i = match states.iter().position(|(d, _, _)| *d == s.docket) {
                     Some(i) => i,
@@ -1072,6 +1120,9 @@ impl Store {
                 }
                 taken.push(o.with);
             }
+        }
+        if !taken.is_empty() {
+            journal_take(&tx, taken.len() as i64)?;
         }
         let mut wrote = Vec::new();
         for (_, st, changed) in &states {
@@ -1915,6 +1966,43 @@ mod tests {
         assert_eq!(table(&s, "SELECT docket || '#' || seq FROM entries ORDER BY journal"), journal);
         assert_eq!(s.meta_get("journal_id").unwrap(), id_before);
         assert_eq!(std::fs::metadata(&copy).unwrap().modified().unwrap(), copied_at);
+    }
+
+    /// A store whose entries were stored out of order fails the strands
+    /// check: the hub says why, and the store is exactly as it was, so a
+    /// build from before strands runs on it. Opening again fails again, the
+    /// same way, and changes nothing either.
+    #[test]
+    fn a_failed_strands_migration_leaves_the_store_as_it_was() {
+        let mut rnd = Rnd(0x0bad_0de5_7a4d);
+        let recs = records(&mut rnd, 3, 6);
+        let mut order = interleaved(&mut rnd, &recs);
+        // One docket's #2 stored before its #1.
+        let first = order.iter().position(|x| x.seq == 1).unwrap();
+        let second = order.iter().position(|x| x.seq == 2 && x.docket == order[first].docket).unwrap();
+        let moved = order.remove(second);
+        order.insert(first, moved);
+        let dir = scratch("strands-fail");
+        let path = dir.join("wheelhouse.db");
+        store_before_strands(&path, Some("mbp"), &order.iter().collect::<Vec<_>>());
+        let dump = |p: &Path| -> Vec<String> {
+            let c = Connection::open(p).unwrap();
+            let mut st = c.prepare("SELECT rowid || ' ' || docket || '#' || seq || ' ' || id || ' ' || chain || ' ' || envelope FROM entries ORDER BY rowid").unwrap();
+            st.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+        };
+        let before = dump(&path);
+        for _ in 0..2 {
+            let e = Store::open(&path).err().expect("a store out of order opened");
+            let f = e.downcast_ref::<StrandsFailed>().expect("a StrandsFailed");
+            assert!(f.0.contains("1 entry was stored before the one it follows"), "{f}");
+            assert_eq!(dump(&path), before, "the store changed");
+            let c = Connection::open(&path).unwrap();
+            assert!(c.prepare("SELECT node FROM entries").is_err(), "entries has strands");
+            assert!(c.prepare("SELECT * FROM entries_strands").is_err(), "a half-made table left");
+            let journal: Option<String> = c.query_row("SELECT v FROM meta WHERE k = 'journal_id'", [], |r| r.get(0)).optional().unwrap();
+            assert_eq!(journal, None);
+        }
+        assert!(path.with_extension("db.pre-strands").exists(), "the copy from before is kept");
     }
 
     /// A store from before the hub had a node id migrates as `local`; the

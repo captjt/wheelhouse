@@ -1102,6 +1102,21 @@ fn alone() -> Result<()> {
     Ok(())
 }
 
+/// The store's strands migration failed a check (and rolled back): said
+/// once, plainly, and kept for `wh doctor`. Under the LaunchAgent the hub
+/// then waits rather than exit, so launchd doesn't start it again every
+/// 10 s to fail the same way; `wh down` stops it.
+async fn strands_failed(note: &std::path::Path, e: &anyhow::Error) -> Result<()> {
+    let _ = std::fs::write(note, format!("{} {e:#}\n", crate::time::now_ms()));
+    say!("wh: {e:#}. A build from before strands runs on this store as it is: install one (docs/fleet.md, \"If the migration fails\")");
+    if std::os::unix::process::parent_id() != 1 {
+        bail!("{e:#}");
+    }
+    say!("wh: started by launchd, so this hub waits here instead of starting again every 10 s: wh down stops it");
+    std::future::pending::<()>().await;
+    Ok(())
+}
+
 fn serve() -> Result<()> {
     alone()?;
     setup::warn_if_test_keychain_dir();
@@ -1114,7 +1129,15 @@ fn serve() -> Result<()> {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
         }
-        let store = store::Store::open(&paths::db())?;
+        let failed = store::strands_failed_path(&paths::db());
+        let store = match store::Store::open(&paths::db()) {
+            Ok(s) => {
+                let _ = std::fs::remove_file(&failed);
+                s
+            }
+            Err(e) if e.downcast_ref::<store::StrandsFailed>().is_some() => return strands_failed(&failed, &e).await,
+            Err(e) => return Err(e),
+        };
         {
             use std::os::unix::fs::PermissionsExt;
             for f in ["wheelhouse.db", "wheelhouse.db-wal", "wheelhouse.db-shm"] {

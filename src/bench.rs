@@ -43,6 +43,21 @@ fn copy_of(dir: &std::path::Path) -> Option<PathBuf> {
     Some(to)
 }
 
+/// An empty store at `path`, on the same node as `src` (its `fleet_node`),
+/// so a replay folds each docket's agents on the node the source has.
+fn fresh_like(src: &std::path::Path, path: &std::path::Path) -> Store {
+    let node: Option<String> = rusqlite::Connection::open_with_flags(src, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .unwrap()
+        .query_row("SELECT v FROM meta WHERE k = 'fleet_node'", [], |r| r.get(0))
+        .ok();
+    if let Some(n) = node {
+        let c = rusqlite::Connection::open(path).unwrap();
+        c.execute_batch("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)").unwrap();
+        c.execute("INSERT OR REPLACE INTO meta (k, v) VALUES ('fleet_node', ?1)", [n]).unwrap();
+    }
+    Store::open(path).unwrap()
+}
+
 /// Every entry of the store at `path`, docket by docket, in order, with
 /// what the store keeps beside it.
 pub(crate) fn all_entries(path: &std::path::Path) -> Vec<(Stored, String, String, String)> {
@@ -86,7 +101,7 @@ fn bench_replay_one_at_a_time() {
     let dir = scratch("replay-one");
     let Some(src) = copy_of(&dir.0) else { return };
     let all = all_entries(&src);
-    let mut store = Store::open(&dir.0.join("new.db")).unwrap();
+    let mut store = fresh_like(&src, &dir.0.join("new.db"));
     let t = Instant::now();
     for (s, kind, at, keyid) in &all {
         store.insert_ordered(s, kind, at, keyid, fold_one).unwrap();
@@ -112,7 +127,7 @@ fn bench_replay_in_batches() {
         st.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
     };
     let stored: Vec<Stored> = all.iter().map(|(s, ..)| s.clone()).collect();
-    let mut store = Store::open(&dir.0.join("new.db")).unwrap();
+    let mut store = fresh_like(&src, &dir.0.join("new.db"));
     let t = Instant::now();
     let (mut batches, mut opening) = (Vec::new(), Duration::ZERO);
     let folding = std::cell::Cell::new(Duration::ZERO);
@@ -203,9 +218,26 @@ fn bench_live_append() {
 
 /// The states a replay folded are the ones the source has, byte for byte.
 fn assert_states_match(src: &std::path::Path, new: &std::path::Path) {
+    // The source's states as this build folds them: a source from an older
+    // fold is folded again when a hub opens it (it's a copy).
+    drop(crate::hub::Core::new(Store::open(src).unwrap(), crate::record::Keyring::in_memory(), "you").unwrap());
     let (a, b) = (states_of(src), states_of(new));
     let differ: Vec<&String> = a.keys().filter(|k| a.get(*k) != b.get(*k)).collect();
     println!("  states: {} in the source, {} folded, {} differ", a.len(), b.len(), differ.len());
+    if let Some(k) = differ.first() {
+        let (x, y): (serde_json::Value, serde_json::Value) = (serde_json::from_str(&a[*k]).unwrap(), serde_json::from_str(b.get(*k).map_or("null", |v| v)).unwrap());
+        for (f, v) in x.as_object().into_iter().flatten() {
+            if y.get(f) != Some(v) {
+                let (v, w) = (v.to_string(), y.get(f).map_or("absent".into(), |w| w.to_string()));
+                let at = v.bytes().zip(w.bytes()).take_while(|(a, b)| a == b).count().saturating_sub(40);
+                eprintln!(
+                    "  {k}.{f}: source …{} / folded …{}",
+                    v.get(at..).unwrap_or("").chars().take(120).collect::<String>(),
+                    w.get(at..).unwrap_or("").chars().take(120).collect::<String>()
+                );
+            }
+        }
+    }
     assert!(differ.is_empty(), "these fold differently: {:?}", &differ[..differ.len().min(10)]);
 }
 

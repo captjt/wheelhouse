@@ -73,6 +73,8 @@ pub fn run() -> Result<()> {
         }
     }
 
+    store_files(&mut r);
+
     println!("\nAgents");
     // Every runtime that's on this Mac should be followed; the one new
     // agents open in must be.
@@ -226,7 +228,30 @@ fn completion(r: &mut Report) {
 }
 
 /// Without a hub: what can still be checked here.
+/// What's kept beside the store: a strands migration that failed, and the
+/// copy from before strands (docs/fleet.md).
+fn store_files(r: &mut Report) {
+    let db = crate::paths::db();
+    if let Ok(why) = std::fs::read_to_string(crate::store::strands_failed_path(&db)) {
+        r.bad(
+            "store",
+            &format!("its strands couldn't be made, and it's as it was: {}", why.trim()),
+            "install a build from before strands (it runs on this store), and report this",
+        );
+    }
+    let copy = db.with_extension("db.pre-strands");
+    if let Ok(m) = std::fs::metadata(&copy) {
+        let days = m.modified().ok().and_then(|t| t.elapsed().ok()).map_or(0, |d| d.as_secs() / 86_400);
+        r.note(
+            "store",
+            &format!("a copy from before strands, {} MB, {days} days old: {}", m.len() / 1_000_000, crate::paths::tilde(&copy.display().to_string())),
+            "safe to delete once wh verify passes here: a build from before strands runs on this store as it is",
+        );
+    }
+}
+
 fn offline(r: &mut Report) {
+    store_files(r);
     if tool("luajit").is_none() && !Path::new("/opt/homebrew/bin/luajit").exists() {
         r.warn("luajit", "not found, so review.lua and build.lua can't be read", "brew install luajit");
     }
