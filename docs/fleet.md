@@ -383,7 +383,10 @@ so a peer can only answer what it was sent: at most 5 replies by one
 message, and at most 20 messages, replies and lines typed in a minute
 from one Mac into this Mac's panes. A message or reply with anything in
 it that doesn't show is refused. The first pane kept for an entry stays
-its pane: a peer naming that entry again moves nothing. The reply is
+its pane: a peer naming that entry again moves nothing. A reply to you
+lands in your Inbox from that Mac (its address names it, as
+`mbp/agent`), on no docket of this Mac's: read it here, and answer it
+on that Mac. A reply to it from here is refused, saying so. The reply is
 written on both records: by the hub that delivers it, and by the one it
 was sent from, once the other took it. While the other Mac is asleep, a
 reply fails at once, like any message, and nothing is written on either.
