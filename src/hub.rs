@@ -1271,6 +1271,69 @@ mod fleet_tests {
         assert!(halted(shared.lock().store.conn()).unwrap().iter().all(|h| h.docket != crate::fleet::roster::LOG), "the fleet log was stopped");
     }
 
+    /// A docket a later build let two Macs write, one at a time: this build
+    /// stops following that one strand, saying why, and follows the rest.
+    #[tokio::test]
+    async fn a_docket_two_macs_wrote_stops_its_strand_not_the_peer() {
+        use crate::fleet::follow::{TWO_WRITERS, take_all};
+        use crate::fleet::roster::tests::{Log, key_data};
+        use crate::fleet::store::{self as fs, Wire};
+        use crate::record::Key;
+        let (dm, ds) = (scratch(), scratch());
+        let mut mbp = hub(&dm, Some("mbp"), Some("D")).unwrap();
+        let mh = mbp.keys.get_or_create("hub").unwrap().0.clone();
+        let mut studio = hub(&ds, Some("studio"), Some("S")).unwrap();
+        let sh = studio.keys.get_or_create("hub").unwrap().0.clone();
+        let (mut log, _) = Log::fleet(&[("mbp", "owner", &Key::generate("owner")), ("mbp", "hub", &mh)]);
+        log.push("node", serde_json::json!({ "node": "studio", "prefix": "S", "added_by": "root" })).unwrap();
+        let fid = log.roster.id.clone();
+        log.push("key", key_data(&fid, "studio", "hub", &sh)).unwrap();
+        mbp.link.roster = Some(log.roster.clone());
+        studio.link.roster = Some(log.roster.clone());
+        studio.link.serve = vec!["*".into()];
+        let s1 = studio.open(&Who::Hub, "Two writers", Value::Null).unwrap();
+        studio.append(&s1, "note", &Who::Hub, Some("#2".into()), Value::Null).unwrap();
+        let (mbp, studio) = (Shared::new(mbp), Shared::new(studio));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let app = crate::fleet::api::routes().with_state(studio.clone());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let peer = |node: &str, url: String| fs::Peer { node: node.into(), url, journal_id: None, cursor: 0, hello: None, skew_ms: None, last_ok: None, last_error: None };
+        fs::peer_put(mbp.lock().store.conn(), &peer("studio", url)).unwrap();
+        fs::peer_put(studio.lock().store.conn(), &peer("mbp", "http://127.0.0.1:9".into())).unwrap();
+        let wires = |h: &Shared| -> Vec<Wire> {
+            let core = h.lock();
+            let served = crate::fleet::link::served(&core).unwrap();
+            fs::changes(core.store.conn(), core.store.own(), 0, 500, |d| served.has(d)).unwrap().0
+        };
+        take_all(&mbp, "studio", wires(&studio)).await.unwrap();
+        assert_eq!(fs::strand_head(mbp.lock().store.conn(), &s1, "studio").unwrap().0, 2);
+        // mbp wrote #3 while it held the pen; the studio wrote #4 after.
+        let raw = |h: &Shared, node: &str, seq: i64, envelope: &str| {
+            let id = crate::record::chain::id_string(&crate::record::chain::entry_id(envelope.as_bytes()));
+            h.lock()
+                .store
+                .conn_for_tests()
+                .execute(
+                    "INSERT INTO entries (docket, node, seq, id, chain, kind, at, keyid, envelope) VALUES (?1, ?2, ?3, ?4, ?5, 'note', '2026-12-10T00:00:00.000Z', 'k', ?6)",
+                    rusqlite::params![s1, node, seq, id, "0".repeat(64), envelope],
+                )
+                .unwrap();
+        };
+        raw(&mbp, "mbp", 3, "{\"three\":1}");
+        raw(&studio, "mbp", 3, "{\"three\":1}");
+        raw(&studio, "studio", 4, "{\"four\":1}");
+        let s2 = studio.lock().open(&Who::Hub, "One writer", Value::Null).unwrap();
+        // #4 is a gap here however much of the studio's strand comes: that
+        // strand stops, said why, and the page's other docket is taken in.
+        let page: Vec<Wire> = wires(&studio).into_iter().filter(|w| (w.docket == s1 && w.seq == 4) || w.docket == s2).collect();
+        assert_eq!(page.len(), 2, "{page:?}");
+        take_all(&mbp, "studio", page).await.expect("the pass goes on");
+        let halted = fs::halted(mbp.lock().store.conn()).unwrap();
+        assert!(halted.iter().any(|h| h.docket == s1 && h.node == "studio" && h.why == TWO_WRITERS), "{halted:?}");
+        assert_eq!(fs::strand_head(mbp.lock().store.conn(), &s2, "studio").unwrap().0, 1, "the rest is followed");
+    }
+
     /// The studio takes an answer only from a peer `fleet.answer` names,
     /// only on a docket of its own it serves, only an action it knows, and
     /// each once; it says whether it takes them in its hello and with its

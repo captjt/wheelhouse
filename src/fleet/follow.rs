@@ -648,9 +648,13 @@ pub async fn take(shared: &Shared, node: &str, wires: Vec<Wire>) -> Result<Vec<S
     Ok(gaps)
 }
 
+/// Why a strand stops when another Mac wrote between its entries: a later
+/// build that passes a docket's pen between Macs clears it.
+pub const TWO_WRITERS: &str = "written by two Macs, which a later build allows: this build can't follow it; update to follow it again";
+
 /// A page, its gaps repaired: the fleet log's first, then the page again
 /// (what repair took in is dropped as a duplicate), then each other strand.
-async fn take_all(shared: &Shared, node: &str, wires: Vec<Wire>) -> Result<()> {
+pub(crate) async fn take_all(shared: &Shared, node: &str, wires: Vec<Wire>) -> Result<()> {
     let mut gaps = take(shared, node, wires.clone()).await?;
     if gaps.iter().any(|d| d == LOG) {
         repair_strand(shared, node, LOG, None).await?;
@@ -855,7 +859,20 @@ async fn repair_strand(shared: &Shared, node: &str, docket: &str, known: Option<
         ensure!(more || known.is_none(), "{node} has more of {docket} and sent none");
         let before = len;
         let gaps = take(shared, node, wires).await?;
-        ensure!(gaps.is_empty(), "{node} sent {docket} with a gap in it");
+        if !gaps.is_empty() {
+            // Still a gap with all the peer's strand in hand: another Mac
+            // wrote between its entries (a later build lets two Macs write
+            // one docket, one at a time). This strand stops, said why; the
+            // rest of the peer's are followed on. The fleet log never stops.
+            ensure!(docket != LOG, "{node} sent its fleet log with a gap in it");
+            let core = shared.lock();
+            stop(
+                &core,
+                Halt { docket: docket.into(), node: node.into(), seq: len + 1, ours: String::new(), theirs: String::new(), why: TWO_WRITERS.into(), at: crate::time::now_ms() },
+                None,
+            )?;
+            return Ok(());
+        }
         if !more {
             return Ok(());
         }

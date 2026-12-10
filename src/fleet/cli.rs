@@ -61,8 +61,8 @@ pub enum FleetCmd {
         #[arg(long)]
         check: bool,
     },
-    /// Stop following every peer. With --drop, take their dockets out of
-    /// this Mac's store: it keeps only what it wrote.
+    /// Stop following every peer. With --drop, take the dockets they
+    /// opened out of this Mac's store, whole: it keeps only its own.
     Leave {
         #[arg(long)]
         drop: bool,
