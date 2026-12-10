@@ -655,3 +655,80 @@ fn bench_recall_at_scale() {
         old[old.len() / 2]
     );
 }
+
+/// The fleet's view against one hub's, on a copy of the live store: the
+/// same record made into memory on mbp, and on the studio, where every
+/// memory is a peer's (signer from the fleet log, no key of its own to
+/// fall back on). The same memories handed out, none held that one hub
+/// hands out, and each probe's target at the same rank in both.
+/// `WHEELHOUSE_BENCH_DB=… WHEELHOUSE_BENCH_PROBES=dir WHEELHOUSE_BENCH_EMBED=1
+/// WH_STATE=<a folder with models/> cargo test --release
+/// quality_fleet_and_one_hub_alike -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn quality_fleet_and_one_hub_alike() {
+    use crate::memory as m;
+    use crate::memory_find as f;
+    let dir = scratch("quality");
+    let Some(src) = copy_of(&dir.0) else { return };
+    let Ok(probes) = std::env::var("WHEELHOUSE_BENCH_PROBES") else {
+        eprintln!("WHEELHOUSE_BENCH_PROBES isn't set: nothing measured");
+        return;
+    };
+    let studio_path = dir.0.join("studio.db");
+    std::fs::copy(&src, &studio_path).unwrap();
+    {
+        let c = rusqlite::Connection::open(&studio_path).unwrap();
+        c.execute_batch("UPDATE meta SET v = 'studio' WHERE k = 'fleet_node'; UPDATE meta SET v = 'S' WHERE k = 'fleet_prefix'; DELETE FROM keys;").unwrap();
+    }
+    let mut one = Store::open(&src).unwrap();
+    let mut fleet = Store::open(&studio_path).unwrap();
+    assert_eq!(fleet.own(), "studio");
+    m::rebuild(&mut one).unwrap();
+    m::rebuild(&mut fleet).unwrap();
+    let q = |s: &Store, sql: &str| -> Vec<String> { s.conn().prepare(sql).unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect() };
+    let handed = "SELECT id FROM memory WHERE expired_at IS NULL AND tier IN ('accepted', 'agent') ORDER BY id";
+    let held = "SELECT id FROM memory WHERE expired_at IS NULL AND tier IN ('proposed', 'quarantined') ORDER BY id";
+    let signers = "SELECT signer || ' ' || COUNT(*) FROM memory GROUP BY signer ORDER BY signer";
+    println!("one hub: {} handed, {} held, signers {:?}", q(&one, handed).len(), q(&one, held).len(), q(&one, signers));
+    println!("fleet:   {} handed, {} held, signers {:?}", q(&fleet, handed).len(), q(&fleet, held).len(), q(&fleet, signers));
+    let embedding = f::embedding_on();
+    println!("by meaning too: {embedding}");
+    let mut differ = 0;
+    for (file, slug) in [("guardian_t.json", "eqtylab/guardian"), ("bimbo_t.json", "captjt/bimbo"), ("rexhub_t.json", "captjt/wheelhouse")] {
+        let Ok(text) = std::fs::read_to_string(std::path::Path::new(&probes).join(file)) else { continue };
+        let list: Vec<serde_json::Value> = serde_json::from_str(&text).unwrap();
+        let mut ranks: [Vec<Option<usize>>; 2] = [Vec::new(), Vec::new()];
+        for p in &list {
+            let (Some(target_file), Some(question)) = (p["file"].as_str(), p["question"].as_str()) else { continue };
+            let qv = if embedding { f::embed_query(question, &f::embed) } else { None };
+            let mut got = [None, None];
+            for (i, s) in [&one, &fleet].into_iter().enumerate() {
+                let conn = s.conn();
+                let target: Option<String> = conn.query_row("SELECT id FROM memory WHERE expired_at IS NULL AND repo = ?1 AND source = ?2", [slug, target_file], |r| r.get(0)).ok();
+                let Some(target) = target else { continue };
+                let g = f::gather(conn, slug, question, m::HANDED).unwrap();
+                let cos = qv.as_ref().map(|v| f::cosines(&g, v)).unwrap_or_default();
+                let ids = f::shortlist(&g, &cos, 20);
+                got[i] = Some(ids.iter().position(|(id, _)| *id == target).map_or(99, |n| n + 1));
+            }
+            if got[0].is_none() {
+                continue;
+            }
+            if got[0] != got[1] {
+                differ += 1;
+                println!("  {}: rank {:?} on one hub, {:?} in the fleet", p["id"], got[0], got[1]);
+            }
+            ranks[0].push(got[0]);
+            ranks[1].push(got[1]);
+        }
+        for (i, name) in ["one hub", "fleet"].iter().enumerate() {
+            let r = &ranks[i];
+            let at = |k: usize| r.iter().filter(|x| x.is_some_and(|n| n <= k)).count();
+            println!("{file} ({slug}), {name}: hit@1 {}/{n} hit@3 {}/{n} hit@5 {}/{n} hit@10 {}/{n}", at(1), at(3), at(5), at(10), n = r.len());
+        }
+    }
+    assert_eq!(q(&one, handed), q(&fleet, handed), "a different set handed out");
+    assert!(q(&fleet, held).len() <= q(&one, held).len(), "the fleet holds what one hub hands out");
+    assert_eq!(differ, 0, "a probe's target ranks differently");
+}

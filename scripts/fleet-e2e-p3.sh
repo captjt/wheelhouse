@@ -110,6 +110,8 @@ as studio "$wh" verify >"$t/verify" 2>&1 || fail "verify on the studio, holding 
 as mbp "$wh" verify >"$t/verify" 2>&1 || fail "verify on mbp, holding the studio's: $(cat "$t/verify")"
 ok "$(heads mbp | wc -l | tr -d ' ') strands the same on both; $(handed mbp | wc -l | tr -d ' ') memories handed out on each; a file came with its docket"
 
+. "$here/fleet-e2e-p4.sh"
+
 step "serving more later: what was written meanwhile comes, though the cursor is past it"
 api -X POST "$(base studio)/api/settings" -d '{"fleet": {"serve": ["memory:*"]}}' >/dev/null || fail "fleet.serve narrowed on the studio"
 SN=$(api -X POST "$(base studio)/api/dockets" -d '{"title": "Not served yet"}' | jq -r .docket)

@@ -102,8 +102,9 @@ pub fn embedding_on() -> bool {
         Ok(v) => v != "off" && v != "0" && !v.eq_ignore_ascii_case("false"),
         Err(_) => crate::settings::get_setting(&["memory", "embed"]).and_then(|v| v.as_bool()).unwrap_or(true),
     };
-    // Tests never load the real model: they pass a stand-in.
-    !cfg!(test) && enabled && model_installed()
+    // Tests never load the real model: they pass a stand-in. A quality
+    // bench asks for it (WHEELHOUSE_BENCH_EMBED), with WH_STATE on a copy.
+    (!cfg!(test) || std::env::var_os("WHEELHOUSE_BENCH_EMBED").is_some()) && enabled && model_installed()
 }
 
 enum Loaded {

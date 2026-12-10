@@ -129,6 +129,7 @@ a shell. Without `--repo`, a command works on the repo of the folder you're in
 | `wh forget ID [--why "…"]` | Stop handing a memory out. It stays on the record. An agent can't forget one a person wrote or accepted |
 | `wh memory list [--all]` | A repo's memories, newest first. `--all` adds those waiting for a person |
 | `wh memory accept ID` | Accept a memory as yours: one waiting is handed out from then on. Only from a shell, never from an agent's pane |
+| `wh memory keep ID` | Settle a conflict: two versions of one memory, written apart on two Macs, are both handed out until you keep one. The others are forgotten, on this Mac's memory docket. Only from a shell |
 | `wh memory import DIR [--dry-run]` | Keep a Claude Code memory folder (`~/.claude/projects/…/memory`) as the repo's memories. Again later, a changed file supersedes what it gave and an unchanged one is skipped. `MEMORY.md` and index files are left out |
 | `wh memory stats` | What each repo holds, and what the hub has handed agents |
 | `wh memory model` | Fetch the embedding model (bge-small-en-v1.5, about 135 MB, each file checked against its pinned hash), so memories are found by meaning too. The hub never fetches it on its own |

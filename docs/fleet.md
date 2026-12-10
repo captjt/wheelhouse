@@ -663,6 +663,28 @@ fleet (`wh fleet init` refuses). A new MacBook Pro starts a fleet of its
 own. Moving the orderer to another Mac, so the backup carries the fleet
 on, is for a later phase.
 
+## Memory on either Mac
+
+Each Mac writes its own memory dockets and recalls every Mac's: a memory
+written on the Studio (on `S-`) is handed out on the MacBook Pro as soon as
+it's followed, labelled with the Mac and the kind of key that signed it.
+Forgetting, accepting or correcting another Mac's memory is an entry on
+this Mac's memory docket that names it, so nothing here writes the other
+Mac's dockets. Each Mac folds every memory entry it holds into one table,
+the same whatever order they came in; the key's role on the fleet log, not
+what the entry says, decides what a version may retire. Two versions
+written apart are both handed out, and shown in the Inbox on each Mac,
+until you keep one. [memory.md](memory.md), "Across Macs", has the rules.
+
+Recall stays on each Mac: its own table, its own embeddings, made in the
+background for a memory copied from the other Mac.
+
+Rolling back: an older binary sees a newer memory version, builds its own
+table again from the same entries, makes its embeddings again in the
+background, and leaves this version's tables (`memory_entry`,
+`memory_vecs`) alone, saying they aren't classed. Coming forward again
+builds this table again and keeps the embeddings it had.
+
 ## Limits of phase 3
 
 - **Two Macs.** Each serves only its own strand, never what it holds of
