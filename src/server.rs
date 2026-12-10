@@ -999,56 +999,47 @@ pub(crate) async fn send_to(shared: &Shared, id: String, mut req: SendReq, via: 
         }
     };
     if let Some(v) = via {
-        // From the first key on it's in the pane: the agent's own hook, if
-        // it reports it too, is told it's already on the record. Only a pane
-        // the docket tracks now takes another Mac's words.
+        // Kept from before the first key, so the agent's own hook, reporting
+        // it, writes it as the other Mac's, never yours. Only a pane the
+        // docket tracks now takes another Mac's words.
         let waiting = {
             let core = shared.lock();
             v.still(&core, &id, &block).map_err(|e| fail(StatusCode::FORBIDDEN, e))?;
             if !core.agents.by_block.get(&block).is_some_and(|t| t.docket == id) {
                 return Err(fail(StatusCode::CONFLICT, format!("{id}'s agent isn't on it now. Nothing was sent.")));
             }
-            // Waited for only from an agent whose hook reports its prompts;
-            // with none, nothing writes it again.
-            // Text the hook never reports (the harness's own) isn't waited for.
+            // Kept only for an agent whose hook reports its prompts, and not
+            // text the hook never reports (the harness's own).
             if crate::hooks::installed_for(&app) && !agents::from_the_harness(text.trim()) {
                 let mut said = json!({ "steer": steer });
                 v.mark(&mut said);
-                let put =
-                    crate::fleet::store::typed_put(core.store.conn(), &block, agent_session.as_deref(), text.trim(), &said, crate::fleet::link::now_ms()).map_err(internal)?;
+                let put = crate::fleet::store::typed_put(core.store.conn(), &block, text.trim(), &said, crate::fleet::link::now_ms()).map_err(internal)?;
                 Some(put.ok_or_else(|| fail(StatusCode::CONFLICT, "Too many messages from another Mac are still to come in for that agent. Nothing was sent."))?)
             } else {
                 None
             }
         };
         // Perhaps typed: a 502, so the other Mac says it can't tell, and the
-        // message is still waited for. Surely not typed: refused, forgotten.
+        // message is still kept. Surely not typed: refused, forgotten.
         let maybe = |e: anyhow::Error| fail(StatusCode::BAD_GATEWAY, format!("{e:#}. It may have gone in: look at the pane before sending it again."));
         let typed = if steer { crate::runtime::for_id(&block).steer(&session, &block, &text).await } else { crate::runtime::for_id(&block).submit(&session, &block, &text).await };
         let sent = typed.map_err(|e| if crate::runtime::pasted(&e) { maybe(e) } else { fail(StatusCode::CONFLICT, format!("{e:#}. Nothing was typed.")) });
         let mut core = shared.lock();
         if let Err(e) = sent {
-            if let Some(n) = waiting {
-                if e.0 == StatusCode::CONFLICT {
-                    crate::fleet::store::typed_drop(core.store.conn(), n).map_err(internal)?;
-                } else {
-                    crate::fleet::store::typed_maybe(core.store.conn(), n).map_err(internal)?;
-                }
+            if let Some(n) = waiting
+                && e.0 == StatusCode::CONFLICT
+            {
+                crate::fleet::store::typed_drop(core.store.conn(), n).map_err(internal)?;
             }
             return Err(e);
         }
-        // Written once: by this hub, unless the agent's hook already took it
-        // and wrote it while the text went in. Marked first, so a hook after
-        // this never writes it too; unmarked again if the write fails.
-        let mine = match waiting {
-            Some(n) => crate::fleet::store::typed_recorded(core.store.conn(), n).map_err(internal)?,
-            None => true,
-        };
-        if mine && let Err(e) = agents::note_prompt_via(&mut core, &id, &text, agent_session.as_deref(), &block, v, steer) {
-            if let Some(n) = waiting {
-                let _ = crate::fleet::store::typed_unrecorded(core.store.conn(), n);
-            }
-            return Err(internal(e));
+        // Its sending, on the record now; the agent's hook, reporting it,
+        // adds that it was delivered, pointing at this.
+        let note = agents::note_prompt_via(&mut core, &id, &text, agent_session.as_deref(), &block, v, steer).map_err(internal)?;
+        if let Some(n) = waiting
+            && let Err(e) = crate::fleet::store::typed_noted(core.store.conn(), n, &note)
+        {
+            say!("fleet: a message's note wasn't kept with it: {e:#}");
         }
         say!("fleet: {} typed into {id}'s agent", v.node);
         core.agents.remote.insert(block.clone());

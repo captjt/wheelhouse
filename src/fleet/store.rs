@@ -60,17 +60,14 @@ CREATE TABLE IF NOT EXISTS fleet_seen (  -- peers' requests that wrote here late
   what TEXT PRIMARY KEY,     -- the key and the hash of what it signed
   at INTEGER NOT NULL        -- when it came, ms: forgotten after twice the window
 );
-CREATE TABLE IF NOT EXISTS fleet_typed (  -- messages another Mac's hub typed into a pane, till the agent's own hook reports them or its turn ends: never written as yours
+CREATE TABLE IF NOT EXISTS fleet_typed (  -- messages another Mac's hub typed into a pane lately: a prompt the agent reports in their words is written as that Mac's, never yours
   n INTEGER PRIMARY KEY AUTOINCREMENT,
   block TEXT NOT NULL,
-  session TEXT,              -- the pane's agent session it was typed into (what the record says of it)
-  turns INTEGER NOT NULL DEFAULT 0,  -- the pane's turns begun since, that weren't it: one begun, it's settled at that turn's end
-  stops INTEGER NOT NULL DEFAULT 0,  -- turn ends since a steered one was typed, before any turn began
-  maybe INTEGER NOT NULL DEFAULT 0,  -- 1 when typing it failed in a way that may have left it out
   text TEXT NOT NULL,
   via TEXT NOT NULL,         -- JSON: the Mac it came from and who it says sent it, as the record names them
-  recorded INTEGER NOT NULL DEFAULT 0,  -- 1 once the hub wrote it on the record; till then the hook writes it
-  at INTEGER NOT NULL        -- when it was typed, ms
+  note TEXT,                 -- the id of the hub's note of it, once written
+  matched INTEGER NOT NULL DEFAULT 0,  -- times a reported prompt was it, or held it
+  at INTEGER NOT NULL        -- when it was typed, ms: forgotten after 6 hours
 );
 CREATE INDEX IF NOT EXISTS fleet_typed_block ON fleet_typed(block);
 CREATE TABLE IF NOT EXISTS fleet_files (  -- derived: the files each docket's entries name in their blobs, by strand
@@ -281,129 +278,77 @@ pub struct Peer {
     pub last_error: Option<String>,
 }
 
-/// When a row nothing settled (its pane gone, its agent's hooks not
-/// running) is cleared away. Never what a match depends on: that's the
-/// pane's turns.
-pub const TYPED_FOR_MS: i64 = 7 * 24 * 3600 * 1000;
-/// The most such messages one pane waits for at once, of those typed in
-/// the last [`TYPED_RECENT_MS`].
+/// How long a message another Mac typed into a pane is matched against
+/// what the pane's agent reports. Time alone: no turn or session decides.
+pub const TYPED_FOR_MS: i64 = 6 * 3600 * 1000;
+/// The most such messages one pane takes in [`TYPED_RECENT_MS`].
 pub const TYPED_MAX: i64 = 16;
 pub const TYPED_RECENT_MS: i64 = 30 * 60 * 1000;
 
-/// A message another Mac typed into a pane, not yet settled.
+/// A message another Mac typed into a pane lately.
 pub struct Typed {
     pub n: i64,
     pub text: String,
     /// What the record says of where it came from (`from`, `node`,
     /// `sent_by`, `steer`).
     pub via: Value,
-    /// The pane's turns begun since it was typed that weren't it.
-    pub turns: i64,
-    /// Turn ends since it was steered in, before any turn began.
-    pub stops: i64,
-    /// Typing it failed in a way that may have left it out.
-    pub maybe: bool,
+    /// The id of the hub's note of it, once written.
+    pub note: Option<String>,
+    /// Times a reported prompt was it, or held it.
+    pub matched: i64,
 }
 
-impl Typed {
-    pub fn steered(&self) -> bool {
-        self.via["steer"] == true
-    }
-}
-
-/// Keep a message another Mac's hub is typing into `block` (its agent in
-/// `session`): its id, or `None` when the pane already waits for
-/// [`TYPED_MAX`] typed lately.
-pub fn typed_put(c: &Connection, block: &str, session: Option<&str>, text: &str, via: &Value, now_ms: i64) -> Result<Option<i64>> {
+/// Keep a message another Mac's hub is typing into `block`: its id, or
+/// `None` when the pane took [`TYPED_MAX`] in the last
+/// [`TYPED_RECENT_MS`].
+pub fn typed_put(c: &Connection, block: &str, text: &str, via: &Value, now_ms: i64) -> Result<Option<i64>> {
     c.execute("DELETE FROM fleet_typed WHERE at < ?1", params![now_ms - TYPED_FOR_MS])?;
     let n: i64 = c.query_row("SELECT COUNT(*) FROM fleet_typed WHERE block = ?1 AND at >= ?2", params![block, now_ms - TYPED_RECENT_MS], |r| r.get(0))?;
     if n >= TYPED_MAX {
         return Ok(None);
     }
-    // Not on the record yet, whatever the table's default (an upgraded one's is 1).
-    c.execute(
-        "INSERT INTO fleet_typed (block, session, turns, stops, maybe, text, via, recorded, at) VALUES (?1, ?2, 0, 0, 0, ?3, ?4, 0, ?5)",
-        params![block, session, text, via.to_string(), now_ms],
-    )?;
+    c.execute("INSERT INTO fleet_typed (block, text, via, at) VALUES (?1, ?2, ?3, ?4)", params![block, text, via.to_string(), now_ms])?;
     Ok(Some(c.last_insert_rowid()))
 }
 
-/// One of them, about to be on the record: whether it's this caller's to
-/// write. Not when the hook or a turn end took it first (and wrote it).
-pub fn typed_recorded(c: &Connection, n: i64) -> Result<bool> {
-    Ok(c.execute("UPDATE fleet_typed SET recorded = 1 WHERE n = ?1 AND recorded = 0", params![n])? == 1)
-}
-
-/// One whose write failed: whoever settles it writes it.
-pub fn typed_unrecorded(c: &Connection, n: i64) -> Result<()> {
-    c.execute("UPDATE fleet_typed SET recorded = 0 WHERE n = ?1", params![n])?;
+/// The hub's note of one, written.
+pub fn typed_noted(c: &Connection, n: i64, note: &str) -> Result<()> {
+    c.execute("UPDATE fleet_typed SET note = ?2 WHERE n = ?1", params![n, note])?;
     Ok(())
 }
 
-/// One whose typing failed in a way that may have left it out: written,
-/// if it's settled unreported, as perhaps not gone in.
-pub fn typed_maybe(c: &Connection, n: i64) -> Result<()> {
-    c.execute("UPDATE fleet_typed SET maybe = 1 WHERE n = ?1", params![n])?;
+/// A reported prompt was one, or held it.
+pub fn typed_matched(c: &Connection, n: i64) -> Result<()> {
+    c.execute("UPDATE fleet_typed SET matched = matched + 1 WHERE n = ?1", params![n])?;
     Ok(())
 }
 
-/// `fleet_typed` as an earlier build made it: its rows kept, never dropped
-/// (a dropped one's report would be written as yours), as written by the
-/// hub that typed them, which they were.
-pub fn upgrade(c: &Connection) -> Result<()> {
-    let has = |col: &str| -> Result<bool> { Ok(c.prepare("SELECT 1 FROM pragma_table_info('fleet_typed') WHERE name = ?1")?.exists([col])?) };
-    for (col, def) in [
-        ("via", "TEXT NOT NULL DEFAULT '{\"from\":\"fleet\"}'"),
-        ("recorded", "INTEGER NOT NULL DEFAULT 1"),
-        ("session", "TEXT"),
-        ("turns", "INTEGER NOT NULL DEFAULT 0"),
-        ("stops", "INTEGER NOT NULL DEFAULT 0"),
-        ("maybe", "INTEGER NOT NULL DEFAULT 0"),
-    ] {
-        if !has(col)? {
-            c.execute_batch(&format!("ALTER TABLE fleet_typed ADD COLUMN {col} {def}"))?;
-        }
-    }
+/// One that surely never went in.
+pub fn typed_drop(c: &Connection, n: i64) -> Result<()> {
+    c.execute("DELETE FROM fleet_typed WHERE n = ?1", params![n])?;
     Ok(())
 }
 
-/// The messages another Mac typed into `block` not yet settled, oldest first.
-pub fn typed_waiting(c: &Connection, block: &str) -> Result<Vec<Typed>> {
-    let mut st = c.prepare_cached("SELECT n, text, via, turns, stops, maybe FROM fleet_typed WHERE block = ?1 ORDER BY n")?;
-    let rows = st.query_map(params![block], |r| {
+/// The messages another Mac typed into `block` in the last
+/// [`TYPED_FOR_MS`], oldest first.
+pub fn typed_lately(c: &Connection, block: &str, now_ms: i64) -> Result<Vec<Typed>> {
+    let mut st = c.prepare_cached("SELECT n, text, via, note, matched FROM fleet_typed WHERE block = ?1 AND at >= ?2 ORDER BY n")?;
+    let rows = st.query_map(params![block, now_ms - TYPED_FOR_MS], |r| {
         let via: String = r.get(2)?;
-        Ok(Typed { n: r.get(0)?, text: r.get(1)?, via: serde_json::from_str(&via).unwrap_or(Value::Null), turns: r.get(3)?, stops: r.get(4)?, maybe: r.get::<_, i64>(5)? == 1 })
+        Ok(Typed { n: r.get(0)?, text: r.get(1)?, via: serde_json::from_str(&via).unwrap_or(Value::Null), note: r.get(3)?, matched: r.get(4)? })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// A turn of the pane's agent began, and wasn't any of those still waiting
-/// (one it was is dropped first): each is settled at this turn's end.
-pub fn typed_began(c: &Connection, block: &str) -> Result<()> {
-    c.execute("UPDATE fleet_typed SET turns = turns + 1 WHERE block = ?1", params![block])?;
-    Ok(())
-}
-
-/// The pane's agent's turn ended: the messages settled now, to be written
-/// if they aren't on the record, then dropped. Those a turn began after
-/// without taking. One steered in mid-turn, before any began, waits: the
-/// agent may take it as its next prompt. A turn end with none begun since
-/// a message (an earlier turn's, said late) settles nothing.
-pub fn typed_turn_ended(c: &Connection, block: &str) -> Result<Vec<Typed>> {
-    let mut settled = Vec::new();
-    for t in typed_waiting(c, block)? {
-        if t.turns >= 1 {
-            settled.push(t);
-        } else if t.steered() {
-            c.execute("UPDATE fleet_typed SET stops = stops + 1 WHERE n = ?1", params![t.n])?;
+/// `fleet_typed` as an earlier build of this table made it: the columns it
+/// lacks added, its rows kept (each still matches, as the other Mac's).
+pub fn upgrade(c: &Connection) -> Result<()> {
+    let has = |col: &str| -> Result<bool> { Ok(c.prepare("SELECT 1 FROM pragma_table_info('fleet_typed') WHERE name = ?1")?.exists([col])?) };
+    for (col, def) in [("via", "TEXT NOT NULL DEFAULT '{\"from\":\"fleet\"}'"), ("note", "TEXT"), ("matched", "INTEGER NOT NULL DEFAULT 0")] {
+        if !has(col)? {
+            c.execute_batch(&format!("ALTER TABLE fleet_typed ADD COLUMN {col} {def}"))?;
         }
     }
-    Ok(settled)
-}
-
-/// One of them, reported, settled, or never typed.
-pub fn typed_drop(c: &Connection, n: i64) -> Result<()> {
-    c.execute("DELETE FROM fleet_typed WHERE n = ?1", params![n])?;
     Ok(())
 }
 
@@ -572,23 +517,17 @@ mod tests {
         c.execute_batch(SCHEMA).unwrap();
         upgrade(&c).unwrap();
         upgrade(&c).unwrap();
-        let w = typed_waiting(&c, "b1").unwrap();
-        assert_eq!((w.len(), w[0].text.as_str(), w[0].via["from"].as_str()), (1, "hi", Some("fleet")));
-        assert!(!typed_recorded(&c, w[0].n).unwrap(), "on the record already, as its hub wrote it");
-        let n = typed_put(&c, "b1", Some("s-1"), "more", &serde_json::json!({ "from": "fleet", "node": "mbp" }), now).unwrap().unwrap();
-        assert!(typed_recorded(&c, n).unwrap() && !typed_recorded(&c, n).unwrap(), "marked once");
-        // A turn end with none begun since: nothing settled, a steered one counted.
-        let steered = typed_put(&c, "b1", Some("s-1"), "and this", &serde_json::json!({ "steer": true }), now).unwrap().unwrap();
-        assert!(typed_turn_ended(&c, "b1").unwrap().is_empty());
-        assert_eq!(typed_waiting(&c, "b1").unwrap().iter().map(|t| (t.n, t.stops)).collect::<Vec<_>>(), [(w[0].n, 0), (n, 0), (steered, 1)]);
-        // A turn began that wasn't them: all settled at its end.
-        typed_began(&c, "b1").unwrap();
-        assert_eq!(typed_turn_ended(&c, "b1").unwrap().iter().map(|t| t.n).collect::<Vec<_>>(), [w[0].n, n, steered]);
+        let w = typed_lately(&c, "b1", now).unwrap();
+        assert_eq!((w.len(), w[0].text.as_str(), w[0].via["from"].as_str(), w[0].matched), (1, "hi", Some("fleet"), 0));
+        // By time alone: 6 hours on, it's gone.
+        assert!(typed_lately(&c, "b1", now + TYPED_FOR_MS + 1).unwrap().is_empty());
         // The cap counts only those typed lately.
         for i in 0..TYPED_MAX {
-            typed_put(&c, "b2", None, &format!("m{i}"), &serde_json::json!({}), now - TYPED_RECENT_MS - 1).unwrap().unwrap();
+            typed_put(&c, "b2", &format!("m{i}"), &serde_json::json!({}), now - TYPED_RECENT_MS - 1).unwrap().unwrap();
         }
-        assert!(typed_put(&c, "b2", None, "now", &serde_json::json!({}), now).unwrap().is_some());
+        assert!(typed_put(&c, "b2", "now", &serde_json::json!({}), now).unwrap().is_some());
+        assert!(typed_put(&c, "b3", "x", &serde_json::json!({}), now + TYPED_FOR_MS + 1).unwrap().is_some());
+        assert!(typed_lately(&c, "b1", now + TYPED_FOR_MS + 1).unwrap().is_empty(), "old ones cleared as new ones come");
     }
 
     use super::*;

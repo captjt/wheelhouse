@@ -1202,6 +1202,13 @@ function ActivityLine({ e, d, entries, owner, me, onOpen, onCheck }: ActivityPro
         const verb = data.replies_to ? `replied to #${data.replies_to}` : data.to === "me" ? `wrote to you${data.subject ? ` · ${data.subject}` : ""}` : `wrote to ${data.to}`;
         return comment(e.actor.type === "agent" ? <AppAvatar app={String(e.actor.id).split("@")[0]} size={18} /> : you, writer, verb, e.body || "", e.actor.type === "person" ? "you" : "");
       }
+      // Another Mac's words: its sending, its delivery as the agent took it,
+      // or words that may be its. Never yours.
+      if (data.via === "prompt" && (data.from === "fleet" || data.from === "unsure")) {
+        const node = String(data.node || "Another Mac");
+        if (data.from === "unsure") return comment(hubA, "Wheelhouse", `asked ${agent}, perhaps in another Mac's words`, e.body || "");
+        return data.delivered ? comment(hubA, `${node}'s message`, `reached ${agent}`, e.body || "") : comment(hubA, node, `asked ${agent}`, e.body || "");
+      }
       if (data.via === "prompt") {
         // The images' paths are for the agent; the thumbnails are just above, where they were kept.
         const p = splitImageBlock(e.body || "");

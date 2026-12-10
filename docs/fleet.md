@@ -462,22 +462,24 @@ person pressed anything. An approval's or a question's answer's `by` is
 that claim too, not this Mac's owner, and an agent's brief says it came
 from that Mac.
 
-A message typed into an agent names the Mac it came from as well. The hub
-keeps it in its store (`fleet_typed`), across a restart, the pane changing
-docket and an agent session starting in it, till the pane's agent reports
-it or a turn that began after it, without it, ends. Any prompt from the
-pane is matched against it, even from a session the hub hasn't caught up
-with; only the pane's own agent's turns settle it, not a `claude -p` it
-runs. Its report isn't written again.
-One the hub that typed it hasn't written (something failed after the text
-went in, or the agent was quicker) is written when it's reported or
-settled, as the other Mac's, never twice, and as perhaps not gone in if
-typing it failed that way. A prompt that holds it, joined line by line
-with another by the harness, is written by the hub, marked `from: unsure`,
-never as yours. So is the same words as one steered in mid-turn, once that
-turn has ended: the agent may be reading it as its next prompt, or it may
-be yours. Nothing waits past the end of the turn after it, so a later
-"yes" of yours is never taken for one.
+A message typed into an agent names the Mac it came from as well: the
+hub writes its sending when it's typed. It also keeps the message in its
+store (`fleet_typed`) for 6 hours, by time alone: no turn, session,
+restart or docket change lets it go sooner. Every prompt the agent
+reports is written, and any doubt goes to the other Mac, never to you:
+
+- A prompt in its words, the first time: written by the hub as delivered
+  from that Mac (`from: fleet`, `delivered`), pointing at the note of its
+  sending (`sent`). So a message is on the record twice, each entry
+  saying what it is. One whose sending wasn't written (something failed
+  after the text went in) is still on the record as that Mac's.
+- The same words again within the 6 hours, or a prompt holding its lines
+  (joined with another by the harness): written by the hub marked
+  `from: unsure`, since it may be the other Mac's or yours. Your own
+  identical words in that window are labelled so; never dropped, never
+  silently the other Mac's.
+- The store failing doesn't fail a prompt or a turn's end: it's logged,
+  and the prompt is written as it would be with no other Mac.
 
 The Mac that sends an answer never queues it. When the other hub isn't
 reached, you're told it's asleep and that nothing was sent. When it took
@@ -615,7 +617,7 @@ moving work, "Working state off the record"):
 | `fleet_servers` | Node-local | Runtime servers and the node each belongs to: a hub touches only its own |
 | `fleet_files` | Node-local | Which docket's entries name each file: made again from the entries, so a file goes only with a served docket |
 | `fleet_seen` | Node-local | Peers' requests that wrote here lately: none is taken twice, even across a restart |
-| `fleet_typed` | Node-local | Messages another Mac typed into a pane, till its agent's hook reports them: never written as yours |
+| `fleet_typed` | Node-local | Messages another Mac typed into a pane in the last 6 hours: a prompt in their words is never written as yours |
 
 The code holds the same list (`src/fleet/tables.rs`): a test fails on a
 table nobody classed, or one this page classes otherwise, and a hub logs

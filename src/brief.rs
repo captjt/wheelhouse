@@ -172,6 +172,9 @@ Its intent has acceptance items, so it closes on evidence (passing checks, a mer
         let Ok(e) = s.entry() else { continue };
         let line = match (e.kind.as_str(), e.data["via"].as_str(), e.data["what"].as_str()) {
             // Another Mac's words, never yours, wherever the agent is.
+            ("note", Some("prompt"), _) if e.data["from"] == "fleet" && e.data["delivered"] == true => {
+                format!("Delivered from {}: {}", e.data["node"].as_str().unwrap_or("another Mac"), one_line(e.body.as_deref()))
+            }
             ("note", Some("prompt"), _) if e.data["from"] == "fleet" => format!("From {}: {}", e.data["node"].as_str().unwrap_or("another Mac"), one_line(e.body.as_deref())),
             ("note", Some("prompt"), _) if e.data["from"] == "unsure" => format!("Asked, with words from another Mac in it: {}", one_line(e.body.as_deref())),
             // For an agent elsewhere, an app's "Read wh brief D-12, then …" is its task alone.
@@ -183,10 +186,16 @@ Its intent has acceptance items, so it closes on evidence (passing checks, a mer
             ("observed", _, Some("github-feedback")) => format!("{} on GitHub: {}", e.data["summary"].as_str().unwrap_or("someone"), one_line(e.body.as_deref())),
             ("approval", _, _) => {
                 let who = if e.data["from"] == "fleet" { format!("From {},", e.data["node"].as_str().unwrap_or("another Mac")) } else { "You".to_string() };
-                let did = match e.data["decision"].as_str() {
-                    Some("answer") => "answered",
-                    Some("approve") => "approved",
-                    _ => "denied",
+                let did = match (e.data["decision"].as_str(), e.data["what"].as_str()) {
+                    (Some("answer"), _) => "answered",
+                    (Some("approve"), _) => "approved",
+                    (Some("deny"), _) => "denied",
+                    (Some("post"), _) => "posted the review",
+                    (Some("dismiss"), _) => "dismissed the review",
+                    (_, Some("open-pr")) => "approved opening the PR",
+                    (_, Some("post-review")) => "approved posting the review",
+                    (_, Some("plan")) => "approved the plan",
+                    _ => "decided",
                 };
                 format!("{who} {did}: {}", one_line(e.body.as_deref()))
             }

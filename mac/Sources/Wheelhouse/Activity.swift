@@ -206,6 +206,12 @@ struct ActivityRow: View {
                 let verb = data["replies_to"].int.map { "replied to #\($0)" } ?? (data["to"].str == "me" ? "wrote to you\(data["subject"].str.map { " · \($0)" } ?? "")" : "wrote to \(data["to"].str ?? "")")
                 return .comment(writerAvatar, writer, verb, e.body ?? "", e.actorType == "person" ? "you" : nil)
             }
+            // Another Mac's words, or words that may be its: never yours.
+            if data["via"].str == "prompt", data["from"].str == "fleet" || data["from"].str == "unsure" {
+                let node = data["node"].str ?? "Another Mac"
+                if data["from"].str == "unsure" { return .comment(.hub, "Wheelhouse", "asked \(agent), perhaps in another Mac's words", e.body ?? "", nil) }
+                return data["delivered"].bool ? .comment(.hub, "\(node)'s message", "reached \(agent)", e.body ?? "", nil) : .comment(.hub, node, "asked \(agent)", e.body ?? "", nil)
+            }
             if data["via"].str == "prompt" { return .comment(you, youName, "asked \(agent)", e.body ?? "", "you") }
             // A comment on a diff's lines (src/comments.rs): where, what it says, and the code it's on.
             if data["via"].str == "diff", data["diff"].object != nil {
