@@ -44,6 +44,7 @@ pub const TABLES: &[(&str, Class, &str)] = &[
     ("entries_journal", Class::Local, "This store's last journal number: its own count, never a peer's"),
     ("fleet_peers", Class::Local, "Each peer and the cursor into its journal: disposable, made again from its inventory"),
     ("fleet_halted", Class::Local, "A peer's strand this hub stopped following (a fork), and why"),
+    ("fleet_work", Class::Local, "Each docket's worktree handed over with its pen, given or taken here: kept, never deleted by the hub"),
     ("fleet_writes", Class::Local, "Each time this hub would have written to a peer's docket: the count phase 6 is decided on"),
     ("fleet_servers", Class::Local, "Runtime servers and the node each belongs to: this hub touches only its own"),
     ("fleet_files", Class::Local, "Which docket's entries name each file: made again from the entries, so a file goes only with a served docket"),

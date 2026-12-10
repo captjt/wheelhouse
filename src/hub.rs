@@ -382,6 +382,9 @@ impl Core {
         anyhow::ensure!(Some(to) != self.fleet.node(), "{docket}'s pen is this Mac's already");
         anyhow::ensure!(r.nodes.get(to).is_some_and(|n| n.revoked_at.is_none()), "{to} isn't a node of this fleet's");
         anyhow::ensure!(data["request"]["by"].as_str().is_some_and(|b| !b.is_empty()), "a pen names who asked for it");
+        if !data["work"].is_null() {
+            crate::fleet::work::Meta::from_peer(&data["work"])?;
+        }
         Ok(())
     }
 
@@ -2508,6 +2511,183 @@ mod fleet_tests {
     /// agent, never a memory docket, never one not served to the asker,
     /// and never while the other Mac is asleep (failing at once, counted,
     /// nothing written).
+    /// A docket's work goes with its pen and comes back (fleet phase 6,
+    /// decision 9): its commits not pushed and its changes not committed,
+    /// over the signed routes, into a fresh worktree of the taker's own
+    /// clone; the giver's kept. The bundle is served only to the Mac the
+    /// pen went to, and only as its pen entry names it.
+    #[tokio::test]
+    async fn a_dockets_work_goes_with_its_pen_and_comes_back() {
+        use crate::fleet::follow::{call_raw, take};
+        use crate::fleet::pen;
+        use crate::fleet::roster::tests::{Log, key_data};
+        use crate::fleet::store::{self as fs, Wire};
+        let git = |dir: &std::path::Path, args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "-c", "init.defaultBranch=main"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim_end().to_string()
+        };
+        // One repo, cloned on each Mac, named alike (o/r).
+        let root = std::env::temp_dir().join(format!("wh-pen-work-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        git(&root, &["init", "-q", "--bare", "origin.git"]);
+        git(&root, &["clone", "-q", "origin.git", "a"]);
+        let (a, b) = (root.join("a"), root.join("b"));
+        std::fs::write(a.join("x"), "1\n").unwrap();
+        git(&a, &["add", "."]);
+        git(&a, &["commit", "-q", "-m", "one"]);
+        git(&a, &["push", "-q", "origin", "HEAD:main"]);
+        git(&root, &["clone", "-q", "origin.git", "b"]);
+        for c in [&a, &b] {
+            git(c, &["remote", "set-url", "origin", "https://example.invalid/o/r.git"]);
+        }
+
+        let (dm, ds) = (scratch(), scratch());
+        let mut mbp = hub(&dm, Some("mbp"), Some("D")).unwrap();
+        let (mh, mo) = (mbp.keys.get_or_create("hub").unwrap().0.clone(), mbp.keys.get_or_create("owner").unwrap().0.clone());
+        let mut studio = hub(&ds, Some("studio"), Some("S")).unwrap();
+        let (sh, so) = (studio.keys.get_or_create("hub").unwrap().0.clone(), studio.keys.get_or_create("owner").unwrap().0.clone());
+        let (mut log, _) = Log::fleet(&[("mbp", "owner", &mo), ("mbp", "hub", &mh)]);
+        log.push("node", serde_json::json!({ "node": "studio", "prefix": "S", "added_by": "root" })).unwrap();
+        let fid = log.roster.id.clone();
+        log.push("key", key_data(&fid, "studio", "hub", &sh)).unwrap();
+        log.push("key", key_data(&fid, "studio", "owner", &so)).unwrap();
+        mbp.link.roster = Some(log.roster.clone());
+        studio.link.roster = Some(log.roster.clone());
+        mbp.link.serve = vec!["*".into()];
+        studio.link.serve = vec!["*".into()];
+        for (h, c) in [(&mut mbp, &a), (&mut studio, &b)] {
+            h.link.repos.folders.insert(c.to_string_lossy().into(), crate::fleet::link::FolderRepo { repo: Some("o/r".into()), at: crate::fleet::link::now_ms() });
+        }
+        let (mbp, studio) = (Shared::new(mbp), Shared::new(studio));
+        let mut at = std::collections::HashMap::new();
+        for (name, h) in [("mbp", &mbp), ("studio", &studio)] {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            at.insert(name, format!("http://{}", l.local_addr().unwrap()));
+            let app = crate::fleet::api::routes().with_state(h.clone());
+            tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        }
+        let peer = |node: &str, url: String| fs::Peer {
+            node: node.into(),
+            url,
+            journal_id: None,
+            cursor: 0,
+            hello: Some(serde_json::json!({ "pen": pen::PEN })),
+            skew_ms: None,
+            last_ok: None,
+            last_error: None,
+        };
+        fs::peer_put(mbp.lock().store.conn(), &peer("studio", at["studio"].clone())).unwrap();
+        fs::peer_put(studio.lock().store.conn(), &peer("mbp", at["mbp"].clone())).unwrap();
+        let wires = |from: &Shared, to: &str| -> Vec<Wire> {
+            let core = from.lock();
+            let served = crate::fleet::link::served(&core).unwrap();
+            fs::changes(core.store.conn(), core.store.own(), 0, 500, |d| served.has_for(d, to)).unwrap().0
+        };
+        let took = |h: &Shared, d: &str| -> Option<(String, String)> {
+            h.lock().store.conn().query_row("SELECT path, branch FROM fleet_work WHERE docket = ?1 AND way = 'took'", [d], |r| Ok((r.get(0)?, r.get(1)?))).ok()
+        };
+        async fn until<T>(mut f: impl FnMut() -> Option<T>) -> T {
+            for _ in 0..200 {
+                if let Some(t) = f() {
+                    return t;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            panic!("never came")
+        }
+
+        // An agent on mbp worked the docket in `a`, then stopped.
+        let d = {
+            let mut core = mbp.lock();
+            let fg = serde_json::json!({ "foreground": { "name": "claude", "cwd": a.to_string_lossy() } });
+            core.mirror.apply_pane_status(
+                "s1",
+                "b1",
+                vec![crate::mirror::Record { state: "working".into(), app: Some("claude-code".into()), ..Default::default() }],
+                Some(&fg),
+                None,
+            );
+            crate::agents::reconcile(&mut core, ["b1".to_string()]);
+            let d = crate::agents::docket_of(&core, "b1").expect("the agent's docket");
+            core.mirror.apply_pane_status("s1", "b1", Vec::new(), None, None);
+            crate::agents::reconcile(&mut core, ["b1".to_string()]);
+            d
+        };
+        git(&a, &["checkout", "-q", "-b", "feat/x"]);
+        std::fs::write(a.join("y"), "unpushed\n").unwrap();
+        git(&a, &["add", "y"]);
+        git(&a, &["commit", "-q", "-m", "two"]);
+        std::fs::write(a.join("x"), "1\nchanged on mbp\n").unwrap();
+        let before = git(&a, &["status", "--porcelain"]);
+        take(&studio, "mbp", wires(&mbp, "studio")).await.unwrap();
+
+        // Asked from the studio: the pen names the work, and it follows.
+        let v = pen::ask(&studio, &d).await.unwrap();
+        assert!(v["work"]["sha256"].is_string() && v["work"]["snapshot"] == true && v["work"]["branch"] == "feat/x", "{v}");
+        take(&studio, "mbp", wires(&mbp, "studio")).await.unwrap();
+        let (path, branch) = until(|| took(&studio, &d)).await;
+        let path = std::path::PathBuf::from(path);
+        assert_eq!((path.clone(), branch.as_str()), (root.join(format!("b-{d}")), format!("wh/{d}").as_str()));
+        assert_eq!(std::fs::read_to_string(path.join("x")).unwrap(), "1\nchanged on mbp\n");
+        assert_eq!(std::fs::read_to_string(path.join("y")).unwrap(), "unpushed\n");
+        // The giver's is kept as it was, noted handed off.
+        assert_eq!(git(&a, &["status", "--porcelain"]), before);
+        let gave: String = mbp.lock().store.conn().query_row("SELECT path FROM fleet_work WHERE docket = ?1 AND way = 'gave'", [&d], |r| r.get(0)).unwrap();
+        assert_eq!(gave, a.to_string_lossy());
+        // The docket says where it is, on the studio.
+        let said =
+            until(|| studio.lock().store.entries(&d).unwrap().iter().filter_map(|s| s.entry().ok()).find(|e| e.kind == "note" && e.data["via"] == "pen").and_then(|e| e.body))
+                .await;
+        assert!(said.contains(&path.to_string_lossy().to_string()) && said.contains("feat/x on mbp"), "{said}");
+
+        // Served only to whom the pen went, only as named: asked for
+        // anything else, it isn't there.
+        let get = |p: String| {
+            let studio = studio.clone();
+            async move { call_raw(&studio, "mbp", "GET", &p, None, 1 << 20).await }
+        };
+        assert!(get(format!("/fleet/v1/pen/{d}/work")).await.is_ok());
+        let other = mbp.lock().open(&Who::Owner, "No pen passed", Value::Null).unwrap();
+        for x in [other.as_str(), "D-999", "S-1", "..%2F..%2Fetc", "x"] {
+            assert!(get(format!("/fleet/v1/pen/{x}/work")).await.is_err(), "{x}");
+        }
+        assert!(call_raw(&mbp, "studio", "GET", &format!("/fleet/v1/pen/{d}/work"), None, 1 << 20).await.is_err(), "studio handed nothing");
+        let file = crate::fleet::work::bundle_path(&d);
+        let real = std::fs::read(&file).unwrap();
+        std::fs::write(&file, b"not the bundle").unwrap();
+        assert!(get(format!("/fleet/v1/pen/{d}/work")).await.is_err(), "a bundle its entry doesn't name");
+        std::fs::write(&file, &real).unwrap();
+
+        // Worked on the studio, then given back: mbp takes it in beside its
+        // own clone, its own worktree there untouched.
+        std::fs::write(path.join("x"), "1\nchanged on the studio\n").unwrap();
+        let v = pen::give(&studio, &d, None, false).await.unwrap();
+        assert_eq!(v["kept"].as_str(), Some(path.to_string_lossy().as_ref()), "{v}");
+        take(&mbp, "studio", wires(&studio, "mbp")).await.unwrap();
+        let (back, _) = until(|| took(&mbp, &d)).await;
+        let back = std::path::PathBuf::from(back);
+        assert_eq!(back, root.join(format!("a-{d}")));
+        assert_eq!(std::fs::read_to_string(back.join("x")).unwrap(), "1\nchanged on the studio\n");
+        assert_eq!(std::fs::read_to_string(back.join("y")).unwrap(), "unpushed\n");
+        assert_eq!(git(&a, &["status", "--porcelain"]), before);
+        assert!(mbp.lock().writable(&d));
+        take(&studio, "mbp", wires(&mbp, "studio")).await.unwrap();
+        for h in [&mbp, &studio] {
+            let r = h.lock().verify(&d).unwrap();
+            assert!(r.ok, "{:?}", r.problems);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[tokio::test]
     async fn a_person_asks_for_the_pen_and_gives_it_back_live() {
         use crate::fleet::follow::take;

@@ -355,6 +355,10 @@ impl Roster {
             let n = self.nodes.get(to).ok_or_else(|| anyhow!("a pen passed to {to}, no node on the fleet log"))?;
             ensure!(n.revoked_at.is_none(), "a pen passed to {to}, which was revoked");
             ensure!(e.data["request"]["by"].as_str().is_some_and(|b| !b.is_empty() && b.len() <= 200), "a pen that names no one who asked for it");
+            // The work it hands over, when it does: in shape, every field.
+            if !e.data["work"].is_null() {
+                super::work::Meta::from_peer(&e.data["work"]).map_err(|err| anyhow!("a pen's work: {err:#}"))?;
+            }
         }
         Ok(())
     }

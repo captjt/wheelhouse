@@ -1179,12 +1179,28 @@ fn pen(cmd: Option<PenCmd>, docket: Option<String>) -> Result<()> {
         if !here.is_empty() {
             println!("Told {} that {d} isn't written here now: what they write on it is counted, not kept", here.join(", "));
         }
+        if let Some(kept) = v["kept"].as_str() {
+            println!("Its work went too ({}); the worktree here is kept as it was: {kept}", work_words(&v["work"]));
+        }
     } else if v["here"] == true {
         println!("{d}'s pen is here now, from {}: this Mac writes it", v["from"].as_str().unwrap_or("the other Mac"));
     } else {
         println!("{} passed {d}'s pen (#{}): it's on its way here", v["from"].as_str().unwrap_or("the other Mac"), v["seq"]);
     }
+    if v["to"].is_null() && v["work"].is_object() {
+        println!("Its work comes too ({}): {d}'s record says where it's put, in a moment", work_words(&v["work"]));
+    }
     Ok(())
+}
+
+/// What a pen's work carries, in a few words.
+fn work_words(w: &Value) -> String {
+    let branch = w["branch"].as_str().map(|b| format!("{b}, ")).unwrap_or_default();
+    let changes = if w["snapshot"] == true { " with its changes not committed" } else { "" };
+    match w["bytes"].as_u64().unwrap_or(0) {
+        0 => format!("{branch}all pushed{changes}"),
+        n => format!("{branch}{} KB not pushed{changes}", n.div_ceil(1024)),
+    }
 }
 
 fn serve() -> Result<()> {

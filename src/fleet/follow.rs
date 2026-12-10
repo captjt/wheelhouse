@@ -764,6 +764,16 @@ async fn admit(shared: &Shared, node: &str, wires: Vec<Wire>) -> Result<()> {
             }
         }
         core.link.want_blobs(node, blobs);
+        // A pen passed here with its work: that comes next, off the lock.
+        for (s, t) in entries.iter().zip(&b.taken) {
+            if let Some(e) = &t.e
+                && e.kind == crate::record::fold::PEN
+                && e.data["to"].as_str() == Some(me.as_str())
+                && !e.data["work"].is_null()
+            {
+                tokio::spawn(super::work::arrived(shared.clone(), node.to_string(), s.docket.clone(), s.seq));
+            }
+        }
         if let Some(err) = b.stopped {
             let bad = &entries[b.taken.len()];
             if bad.docket == LOG {

@@ -38,6 +38,7 @@ pub fn routes() -> Router<Shared> {
         .route("/fleet/v1/approve", post(approve))
         .route("/fleet/v1/push", post(push))
         .route("/fleet/v1/pen", post(pen))
+        .route("/fleet/v1/pen/{docket}/work", get(pen_work))
         .route("/fleet/v1/pair/keys", post(pair_keys))
         .route("/fleet/v1/pair/log", post(pair_log))
         .route("/api/fleet/init", post(init))
@@ -983,8 +984,28 @@ async fn repos(State(shared): State<Shared>) -> Answer {
 async fn pen(State(shared): State<Shared>, method: Method, uri: Uri, h: HeaderMap, body: Bytes) -> Answer {
     let from = signed(&shared, &method, &uri, &h, &body)?;
     let req: Value = serde_json::from_slice(&body).map_err(|_| fail(StatusCode::BAD_REQUEST, "not JSON"))?;
-    let v = super::pen::from_peer(&mut shared.lock(), &from, &req).map_err(|(s, m)| fail(s, m))?;
-    ok(v)
+    let step = {
+        let mut core = shared.lock();
+        super::pen::from_peer(&mut core, &from, &req).map_err(|(s, m)| fail(s, m))?
+    };
+    match step {
+        super::pen::Step::Answer(v) => ok(v),
+        super::pen::Step::Hand(docket) => ok(super::pen::hand_to(&shared, &docket, &from).await.map_err(|(s, m)| fail(s, m))?),
+    }
+}
+
+/// The work a docket's pen handed to the peer asking (`fleet::work`): its
+/// bundle, only to the node this hub's last pen entry on it names, and
+/// only the one that entry's hash names. Anything else is not there.
+async fn pen_work(State(shared): State<Shared>, Path(docket): Path<String>, method: Method, uri: Uri, h: HeaderMap, body: Bytes) -> Answer {
+    let from = signed(&shared, &method, &uri, &h, &body)?;
+    let nothing = || fail(StatusCode::NOT_FOUND, "no work handed over here");
+    let file = {
+        let core = shared.lock();
+        super::work::handed(&core, &docket, &from).ok_or_else(nothing)?
+    };
+    let bytes = tokio::task::spawn_blocking(move || super::work::read_handed(&file)).await.map_err(|_| nothing())?.ok_or_else(nothing)?;
+    Ok(([(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response())
 }
 
 async fn sync(State(shared): State<Shared>) -> Answer {

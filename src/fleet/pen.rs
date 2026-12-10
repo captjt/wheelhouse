@@ -92,6 +92,36 @@ async fn call(shared: &Shared, node: &str, docket: &str, how: &str, body: Value)
     })
 }
 
+/// The work to hand over with `docket`'s pen, from this Mac's own folder
+/// for it, bundled off the lock (`fleet::work`): none when it has no
+/// folder here, or it isn't a git worktree. Too big, or git failing, and
+/// the pen doesn't move.
+async fn pack_work(shared: &Shared, docket: &str) -> Result<Option<(std::path::PathBuf, super::work::Meta)>, Refused> {
+    let Some(dir) = super::work::folder(&shared.lock(), docket) else { return Ok(None) };
+    match super::work::pack(docket, &dir).await {
+        Ok(Some(m)) => Ok(Some((dir, m))),
+        Ok(None) => Ok(None),
+        Err(e) => Err(refuse(StatusCode::CONFLICT, format!("{e:#}: the pen stays here"))),
+    }
+}
+
+/// A `pen` entry's data, with the work it hands over.
+fn with_work(mut d: Value, work: &Option<(std::path::PathBuf, super::work::Meta)>) -> Value {
+    if let Some((_, m)) = work {
+        d["work"] = m.json();
+    }
+    d
+}
+
+/// This Mac's worktree for `docket`, handed off to `to`: kept as it was.
+fn gave(core: &Core, docket: &str, to: &str, work: &Option<(std::path::PathBuf, super::work::Meta)>) {
+    if let Some((dir, m)) = work
+        && let Err(e) = super::work::note(core, docket, "gave", dir, m.branch.as_deref().unwrap_or_default(), to, m)
+    {
+        say!("fleet: couldn't note {docket}'s worktree as handed off: {e:#}");
+    }
+}
+
 /// The agents on `docket` here now: their addresses, and panes.
 fn agents_on(core: &Core, docket: &str) -> Vec<(String, String)> {
     core.agents
@@ -136,7 +166,10 @@ pub async fn give(shared: &Shared, docket: &str, to: Option<&str>, force: bool) 
         }
         to
     };
-    call(shared, &to, docket, "give", json!({ "action": "offer", "docket": docket, "by": { "type": "person" } })).await?;
+    // The work goes with it, bundled first: nothing moves when it can't be.
+    let work = pack_work(shared, docket).await?;
+    let repo = work.as_ref().map(|(_, m)| m.repo.clone());
+    call(shared, &to, docket, "give", json!({ "action": "offer", "docket": docket, "by": { "type": "person" }, "repo": repo })).await?;
     let mut core = shared.lock();
     let me = core.fleet.node().unwrap_or_default().to_string();
     // It may have moved while the other Mac answered.
@@ -162,9 +195,11 @@ pub async fn give(shared: &Shared, docket: &str, to: Option<&str>, force: bool) 
             say!("fleet: couldn't tell {addr} that {docket}'s pen left: {e:#}");
         }
     }
-    let s = core.append(docket, crate::record::fold::PEN, &Who::Hub, None, data(&to, &me, "give")).map_err(|e| refuse(StatusCode::CONFLICT, format!("{e:#}")))?;
+    let s = core.append(docket, crate::record::fold::PEN, &Who::Hub, None, with_work(data(&to, &me, "give"), &work)).map_err(|e| refuse(StatusCode::CONFLICT, format!("{e:#}")))?;
+    gave(&core, docket, &to, &work);
     let agents: Vec<&str> = here.iter().map(|(a, _)| a.as_str()).collect();
-    Ok(json!({ "docket": docket, "seq": s.seq, "id": s.id, "to": to, "agents_here": agents }))
+    let kept = work.as_ref().map(|(dir, _)| dir.to_string_lossy().to_string());
+    Ok(json!({ "docket": docket, "seq": s.seq, "id": s.id, "to": to, "agents_here": agents, "work": work.as_ref().map(|(_, m)| m.json()), "kept": kept }))
 }
 
 /// Ask the Mac holding `docket`'s pen for it: its hub passes it here now,
@@ -195,7 +230,15 @@ pub async fn ask(shared: &Shared, docket: &str) -> Result<Value, Refused> {
         }
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     };
-    Ok(json!({ "docket": docket, "seq": seq, "id": v["id"], "from": holder, "here": here }))
+    Ok(json!({ "docket": docket, "seq": seq, "id": v["id"], "from": holder, "here": here, "work": v["work"] }))
+}
+
+/// What a peer's pen call comes to: an answer now, or the pen to hand
+/// over to it (its work bundled first, off the lock: [`hand_to`]).
+#[derive(Debug)]
+pub enum Step {
+    Answer(Value),
+    Hand(String),
 }
 
 /// A peer's call about a pen, checked: `ask` (it wants the pen this hub
@@ -203,7 +246,7 @@ pub async fn ask(shared: &Shared, docket: &str) -> Result<Value, Refused> {
 /// say whether it's taken). Only a person's, as the peer says; only a
 /// docket served to the peer. The answer for one that isn't is the same
 /// as for one that doesn't exist.
-pub fn from_peer(core: &mut Core, from: &str, req: &Value) -> Result<Value, Refused> {
+pub fn from_peer(core: &mut Core, from: &str, req: &Value) -> Result<Step, Refused> {
     let docket = req["docket"].as_str().filter(|d| d.len() <= 40 && crate::fleet::is_fleet(d)).unwrap_or_default().to_string();
     let nothing = || refuse(StatusCode::NOT_FOUND, format!("nothing at {docket} is served here"));
     if docket.is_empty() || core.store.state(&docket).ok().flatten().is_none() {
@@ -223,9 +266,7 @@ pub fn from_peer(core: &mut Core, from: &str, req: &Value) -> Result<Value, Refu
                 return Err(nothing());
             }
             movable(core, &docket)?;
-            let s = core.append(&docket, crate::record::fold::PEN, &Who::Hub, None, data(from, from, "ask")).map_err(|e| refuse(StatusCode::CONFLICT, format!("{e:#}")))?;
-            say!("fleet: {docket}'s pen went to {from}, asked for there");
-            Ok(json!({ "docket": docket, "seq": s.seq, "id": s.id }))
+            Ok(Step::Hand(docket))
         }
         "offer" => {
             // Only from the Mac holding it, on one held here and taken in
@@ -238,10 +279,35 @@ pub fn from_peer(core: &mut Core, from: &str, req: &Value) -> Result<Value, Refu
                 return Err(refuse(StatusCode::CONFLICT, format!("this Mac stopped following {docket}: see wh fleet")));
             }
             movable(core, &docket)?;
-            Ok(json!({ "docket": docket, "taken": true }))
+            // Its work comes too: this Mac needs a clone of its repo to take it in.
+            if let Some(repo) = req["repo"].as_str() {
+                let known = crate::memory::valid_repo(repo) && core.link.repos.folders.values().any(|f| f.repo.as_deref() == Some(repo));
+                if !known {
+                    return Err(refuse(
+                        StatusCode::CONFLICT,
+                        format!("{docket}'s work is in a clone of {repo}, and this Mac has none it knows of: open {repo} here once, then pass the pen"),
+                    ));
+                }
+            }
+            Ok(Step::Answer(json!({ "docket": docket, "taken": true })))
         }
         _ => Err(refuse(StatusCode::BAD_REQUEST, "a pen call is ask or offer")),
     }
+}
+
+/// Hand `docket`'s pen to `from`, which asked for it: its work bundled
+/// first, then the pen written, if it's still this Mac's.
+pub async fn hand_to(shared: &Shared, docket: &str, from: &str) -> Result<Value, Refused> {
+    let work = pack_work(shared, docket).await?;
+    let mut core = shared.lock();
+    if !core.writable(docket) {
+        return Err(refuse(StatusCode::CONFLICT, format!("{docket}'s pen left this Mac meanwhile")));
+    }
+    let s =
+        core.append(docket, crate::record::fold::PEN, &Who::Hub, None, with_work(data(from, from, "ask"), &work)).map_err(|e| refuse(StatusCode::CONFLICT, format!("{e:#}")))?;
+    gave(&core, docket, from, &work);
+    say!("fleet: {docket}'s pen went to {from}, asked for there");
+    Ok(json!({ "docket": docket, "seq": s.seq, "id": s.id, "work": work.as_ref().map(|(_, m)| m.json()) }))
 }
 
 /// The fleet log moved (taken in, or written here): the pen's rule reads

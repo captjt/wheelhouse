@@ -48,6 +48,17 @@ CREATE TABLE IF NOT EXISTS fleet_writes (  -- each time this hub would have writ
   at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS fleet_writes_docket ON fleet_writes(docket);
+CREATE TABLE IF NOT EXISTS fleet_work (  -- a docket's worktree, handed over with its pen (fleet phase 6): kept, never deleted by the hub
+  docket TEXT NOT NULL,
+  way TEXT NOT NULL,         -- gave (this Mac's worktree, kept as it was) or took (the fresh one made of a peer's bundle)
+  path TEXT NOT NULL,        -- the worktree, on this Mac
+  branch TEXT NOT NULL,      -- its branch here ('' when detached)
+  node TEXT NOT NULL,        -- the Mac it went to, or came from
+  head TEXT NOT NULL,        -- the last commit
+  tip TEXT NOT NULL,         -- the commit carried: head, or the changes not committed on top of it
+  at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS fleet_work_docket ON fleet_work(docket);
 CREATE TABLE IF NOT EXISTS fleet_servers (  -- runtime servers and the node each belongs to: a hub touches only its own
   runtime TEXT NOT NULL,     -- rex (its host names), mac (this Mac's names), herdr (machine names)
   server TEXT NOT NULL,      -- the server's own id

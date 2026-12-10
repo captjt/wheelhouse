@@ -817,6 +817,7 @@ moving work, "Working state off the record"):
 | `entries_journal` | Node-local | This store's last journal number: its own count, never a peer's |
 | `fleet_peers` | Node-local | Each peer and the cursor into its journal: disposable, made again from its inventory |
 | `fleet_halted` | Node-local | A peer's strand this hub stopped following (a fork), and why |
+| `fleet_work` | Node-local | Each docket's worktree handed over with its pen, given or taken here: kept, never deleted by the hub |
 | `fleet_writes` | Node-local | Each time this hub would have written to a peer's docket, or sent an answer to one's agent: the count phase 6 is decided on |
 | `fleet_servers` | Node-local | Runtime servers and the node each belongs to: a hub touches only its own |
 | `fleet_files` | Node-local | Which docket's entries name each file: made again from the entries, so a file goes only with a served docket |

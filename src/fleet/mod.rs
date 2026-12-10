@@ -30,6 +30,7 @@ pub mod store;
 pub mod tables;
 pub mod wire;
 pub mod words;
+pub mod work;
 
 use anyhow::{Result, bail, ensure};
 use std::collections::BTreeSet;
