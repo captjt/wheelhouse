@@ -310,8 +310,8 @@ impl Roster {
     /// Whether `e`, on `docket`, signed by `keyid`, on `strand`'s strand,
     /// may be taken in from a peer (Spec: Replication, "Admission"): the
     /// key is on the roster for that node, live when it was signed, in a
-    /// role that may sign it; the actor names that node; and, until two
-    /// Macs write one docket (phase 6), the strand is the docket's home.
+    /// role that may sign it; the actor names that node. Whether that node
+    /// may write the docket there is the pen's, which the store keeps.
     pub fn admits(&self, docket: &str, strand: &str, e: &Entry, keyid: &str) -> Result<()> {
         ensure!(e.docket == docket, "an entry for {}, not {docket}", e.docket);
         ensure!(docket != LOG, "the fleet log is taken in on its own (Roster::admit)");

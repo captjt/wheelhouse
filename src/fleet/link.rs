@@ -213,7 +213,8 @@ impl Link {
     }
 
     /// The node whose fleet docket `docket` is, when it's a peer's: one of
-    /// its own this hub holds a copy of, and never writes.
+    /// its own this hub holds a copy of. Who writes it is the pen's
+    /// (`Core::pen_away`), which reads this only before any pen entry.
     pub fn peer_home(&self, me: &crate::fleet::Identity, docket: &str) -> Option<String> {
         let r = self.roster.as_ref()?;
         if docket == LOG || me.owns(docket) {
@@ -1175,8 +1176,8 @@ pub fn revoke_plan(core: &Core, node: &str) -> Result<Value> {
 }
 
 /// `wh fleet leave`: stop following every peer. With `drop`, take their
-/// strands out of this store too, so it holds only what it wrote (and the
-/// fleet log).
+/// dockets out of this store too, whole, so it holds only its own (each
+/// whole, what a peer wrote on one under its pen too) and the fleet log.
 pub fn leave(core: &mut Core, drop: bool) -> Result<Value> {
     ensure!(core.link.in_fleet(), "this Mac isn't in a fleet");
     let own = core.store.own().to_string();

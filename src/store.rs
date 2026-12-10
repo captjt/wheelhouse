@@ -555,12 +555,12 @@ pub fn strands_failed_path(db: &Path) -> std::path::PathBuf {
     db.with_extension("db.strands-failed")
 }
 
-/// Until two Macs write one docket (phase 6), a docket has one strand: a
-/// store never takes a second node's entries onto a docket it holds.
+/// A workspace's docket has one strand, this store's: its entries are
+/// ordered by the workspace's hub, and never take a second node's.
 fn one_strand(conn: &Connection, docket: &str, node: &str) -> Result<()> {
     let other: Option<String> = conn.query_row("SELECT node FROM entries WHERE docket = ?1 AND node <> ?2 LIMIT 1", params![docket, node], |r| r.get(0)).optional()?;
     if let Some(o) = other {
-        bail!("{docket} is {o}'s strand here: a docket has one strand until two Macs write one (fleet phase 6), so {node}'s isn't taken");
+        bail!("{docket} is {o}'s strand here: a workspace's docket is ordered on one strand, so {node}'s isn't taken");
     }
     Ok(())
 }

@@ -1433,8 +1433,14 @@ struct ProposalAct {
 /// Calls are kept on your own dockets, never one shared with a team: its
 /// record goes to the workspace.
 fn own_calls(core: &crate::hub::Core, id: &str, st: &crate::record::fold::DocketState) -> Result<(), (StatusCode, Json<Value>)> {
-    if !core.fleet.owns(id) || st.shared_as.is_some() {
+    if st.shared_as.is_some() || !crate::fleet::is_fleet(id) {
         return Err(fail(StatusCode::BAD_REQUEST, format!("{id} is shared with your team: calls stay on your own dockets")));
+    }
+    if let Some(h) = core.pen_away(id) {
+        return Err(fail(StatusCode::CONFLICT, format!("{id} is written on {h} now: its calls are worked there")));
+    }
+    if !core.fleet.owns(id) {
+        return Err(fail(StatusCode::BAD_REQUEST, format!("{id} is another Mac's: calls stay on this Mac's own dockets")));
     }
     Ok(())
 }

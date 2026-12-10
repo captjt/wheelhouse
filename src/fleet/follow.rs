@@ -582,11 +582,12 @@ pub async fn take(shared: &Shared, node: &str, wires: Vec<Wire>) -> Result<Vec<S
                 continue;
             }
             // An entry out of shape stops its own strand, not the page: only
-            // a strand of the peer's own dockets, so a peer can't make this
-            // hub keep any number of stops. The fleet log is never skipped.
+            // on a docket the peer writes (its own, or one whose pen it
+            // holds), so a peer can't make this hub keep any number of
+            // stops. The fleet log is never skipped.
             if let Err(e) = shape_ok(node, &w) {
                 ensure!(w.docket != LOG, "{node}'s fleet log: {e:#}");
-                let its = core.link.roster.as_ref().and_then(|r| r.home_of(&w.docket)).is_some_and(|n| n.node == node);
+                let its = core.link.roster.as_ref().and_then(|r| r.home_of(&w.docket)).is_some_and(|n| n.node == node) || core.pen_away(&w.docket).as_deref() == Some(node);
                 if !its {
                     unnamed += 1;
                     continue;

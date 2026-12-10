@@ -2801,7 +2801,22 @@ mod fleet_tests {
         assert!(s == StatusCode::CONFLICT && why.contains("this Mac's already"), "{why}");
         let (s, why) = pen::give(&mbp, &d, None, false, false).await.unwrap_err();
         assert!(s == StatusCode::CONFLICT && why.contains("pen is studio's"), "{why}");
+        // Nor a call or a build on it here: refused before anything is made.
+        let e = crate::calls::add(&mut mbp.lock(), Some(&d), None, "hello").unwrap_err().to_string();
+        assert!(e.contains("is written on studio now"), "{e}");
+        let e = crate::calls::add(&mut studio.lock(), Some(&d), None, "hello").unwrap_err().to_string();
+        assert!(e.contains("is another Mac's"), "{e}");
+        let e = crate::build::steps::start_from(&mbp, &d, None).await.unwrap_err().to_string();
+        assert!(e.contains("is written on studio now"), "{e}");
+        assert_eq!(mbp.lock().store.entries(&d).unwrap().len(), 2, "nothing written");
         studio.lock().append(&d, "note", &Who::Owner, Some("on the studio".into()), Value::Null).unwrap();
+        // Out of shape, from the studio under the pen: it stops the studio's
+        // writing on mbp's docket and says so, as on one of its own.
+        let mut bad = wires(&studio, "mbp").into_iter().find(|w| w.docket == d && w.seq == 3).unwrap();
+        bad.chain = "z".repeat(64);
+        take(&mbp, "studio", vec![bad]).await.unwrap();
+        assert!(fs::halted(mbp.lock().store.conn()).unwrap().iter().any(|h| h.docket == d && h.node == "studio" && h.seq == 3), "skipped, not stopped");
+        assert!(fs::unhalt(mbp.lock().store.conn(), &d, "studio").unwrap());
         // Given back from the studio: mbp says it takes it first.
         let v = pen::give(&studio, &d, None, false, false).await.unwrap();
         assert_eq!((v["to"].as_str(), v["seq"].as_i64()), (Some("mbp"), Some(4)), "{v}");
