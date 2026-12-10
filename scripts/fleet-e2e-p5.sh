@@ -245,4 +245,15 @@ asks_on_mbp "Tag the release?"
 until_ "mbp didn't push its ask itself once unset: $(cat "$t/mbp/pushes.jsonl")" sh -c "[ \"\$(jq -s --arg g 'wh-$MD' '[.[] | select(.note.tag == \$g)] | length' $t/mbp/pushes.jsonl)\" = 2 ]"
 [ "$(pushed studio "mbp:$MD")" = 1 ] || fail "the studio pushed mbp's ask once unset: $(cat "$t/studio/pushes.jsonl")"
 idle_on mbp
-ok "mbp's ask pushed once, through the studio, tagged and opening its docket there; from mbp with the studio down; each its own again once unset"
+# As it's run today: unset on both, the phone on mbp's app only, the studio
+# taking mbp's answers. mbp pushes the studio's asks, as before.
+api -X POST "$(base studio)/api/setup/push/unsubscribe" -d '{"all": true}' >/dev/null || fail "the studio's test phone taken off"
+api -X POST "$(base studio)/api/settings" -d '{"fleet": {"answer": ["mbp"]}}' >/dev/null || fail "fleet.answer on the studio"
+: >"$t/studio/pushes.jsonl"
+blocked_on_studio "Publish the docs?" "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)"
+until_ "mbp didn't push the studio's ask with the origin unset: $(cat "$t/mbp/pushes.jsonl")" sh -c "[ \"\$(jq -s --arg g 'wh-$SD' '[.[] | select(.note.tag == \$g)] | length' $t/mbp/pushes.jsonl)\" = 1 ]"
+jq -s -e --arg g "wh-$SD" '[.[] | select(.note.tag == $g)][0].note.body | contains("Publish the docs?")' "$t/mbp/pushes.jsonl" >/dev/null || fail "mbp's push of the studio's ask: $(cat "$t/mbp/pushes.jsonl")"
+[ ! -s "$t/studio/pushes.jsonl" ] || fail "the studio pushed with no phone on it: $(cat "$t/studio/pushes.jsonl")"
+blocked_on_studio_clear
+api -X POST "$(base studio)/api/settings" -d '{"fleet": {"answer": []}}' >/dev/null || fail "fleet.answer emptied on the studio"
+ok "mbp's ask pushed once, through the studio, tagged and opening its docket there; from mbp with the studio down; unset, each its own again, and mbp pushes the studio's asks as before"

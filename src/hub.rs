@@ -857,6 +857,13 @@ mod fleet_tests {
             assert_eq!(route(&core, Some(&d1)), Route::Not);
             assert_eq!(route(&core, None), Route::Here);
         }
+        {
+            // Unset: another Mac's asks are pushed here, as before the origin.
+            let mut core = shared.lock();
+            core.link.phone_origin = None;
+            assert_eq!(route(&core, Some(&d1)), Route::Here);
+            core.link.phone_origin = Some("studio".into());
+        }
         // mbp: through the studio what it serves it; the rest here.
         let mut mbp = mbp;
         mbp.link.phone_origin = Some("studio".into());
