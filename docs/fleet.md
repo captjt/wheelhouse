@@ -465,8 +465,10 @@ from that Mac.
 A message typed into an agent names the Mac it came from as well. The hub
 keeps it in its store (`fleet_typed`), across a restart, the pane changing
 docket and an agent session starting in it, till the pane's agent reports
-it or a turn that began after it, without it, ends. Only the pane's own
-agent counts, not a `claude -p` it runs. Its report isn't written again.
+it or a turn that began after it, without it, ends. Any prompt from the
+pane is matched against it, even from a session the hub hasn't caught up
+with; only the pane's own agent's turns settle it, not a `claude -p` it
+runs. Its report isn't written again.
 One the hub that typed it hasn't written (something failed after the text
 went in, or the agent was quicker) is written when it's reported or
 settled, as the other Mac's, never twice, and as perhaps not gone in if

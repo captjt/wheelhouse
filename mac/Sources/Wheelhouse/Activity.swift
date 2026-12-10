@@ -304,9 +304,10 @@ struct ActivityRow: View {
             }
             // From another Mac: its name, never yours.
             let decider = data["from"].str == "fleet" ? (data["node"].str ?? "Another Mac") : youName
-            if data["decision"].str == "answer" { return sys(you, [.b(decider), .t(" answered \(agent)'s question"), .t(e.body.map { ": \($0)" } ?? "")], "approved") }
+            let avatar: Avatar = data["from"].str == "fleet" ? .hub : you
+            if data["decision"].str == "answer" { return sys(avatar, [.b(decider), .t(" answered \(agent)'s question"), .t(e.body.map { ": \($0)" } ?? "")], "approved") }
             let ok = data["decision"].str == "approve"
-            return sys(you, [.b(decider), .t(" \(ok ? "approved" : "denied") \(agent)'s \(data["kind"].str ?? "prompt")"), e.body.map { .mono(": \($0)") } ?? .t("")], ok ? "approved" : "denied")
+            return sys(avatar, [.b(decider), .t(" \(ok ? "approved" : "denied") \(agent)'s \(data["kind"].str ?? "prompt")"), e.body.map { .mono(": \($0)") } ?? .t("")], ok ? "approved" : "denied")
         case "artifact":
             // Shown already, with what was said, by the entry that carried it.
             if DocketImage.hiddenInActivity(e, carried: carriedImages) { return .none }

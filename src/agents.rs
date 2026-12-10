@@ -604,7 +604,14 @@ pub fn hook(core: &mut Core, event: &str, app: &str, block: &str, p: &Value) -> 
                 return Ok(json!({ "docket": core.agents.by_block.get(block).map(|t| t.docket.clone()) }));
             }
             let prompt = p["prompt"].as_str().or_else(|| p["lastUserInput"].as_str()).unwrap_or_default().trim();
+            // The pane's own agent (not a `claude -p` it runs): a turn of its
+            // beginning settles another Mac's messages it didn't take at its
+            // end, whatever began it.
+            let own = |core: &Core| session.is_none() || core.agents.by_block.get(block).is_some_and(|t| t.session.as_deref() == session);
             if prompt.is_empty() || from_the_harness(prompt) {
+                if own(core) {
+                    crate::fleet::store::typed_began(core.store.conn(), block)?;
+                }
                 return Ok(json!({}));
             }
             if let Some(s) = session
@@ -613,20 +620,25 @@ pub fn hook(core: &mut Core, event: &str, app: &str, block: &str, p: &Value) -> 
                 claim(core, block, s, "startup")?;
             }
             let docket = core.agents.by_block[block].docket.clone();
+            let own = own(core);
             // Yours, typed from this Mac's app and on the record already.
             if let Some(t) = core.agents.by_block.get_mut(block)
                 && t.pending_prompt.as_deref() == Some(prompt)
             {
                 t.pending_prompt = None;
+                if own {
+                    crate::fleet::store::typed_began(core.store.conn(), block)?;
+                }
                 return Ok(json!({ "docket": docket }));
             }
             // Messages another Mac's hub typed into this pane (`fleet.answer`),
             // kept in the store till the agent reports them or a turn that
             // began after them ends: neither a restart, the pane changing
             // docket, nor a session starting in it makes one yours. Only the
-            // pane's own agent's prompts count (not a `claude -p` it runs).
-            let own = session.is_none() || core.agents.by_block.get(block).is_some_and(|t| t.session.as_deref() == session);
-            let waiting = if own { crate::fleet::store::typed_waiting(core.store.conn(), block)? } else { Vec::new() };
+            // pane's own agent's turns settle them (not a `claude -p` it runs);
+            // any prompt from the pane is matched, so one from a session this
+            // hub hasn't caught up with is never yours.
+            let waiting = crate::fleet::store::typed_waiting(core.store.conn(), block)?;
             let base = json!({ "via": "prompt", "session": session, "block": block });
             let with = |extra: &Value| {
                 let mut d = base.clone();
@@ -639,8 +651,8 @@ pub fn hook(core: &mut Core, event: &str, app: &str, block: &str, p: &Value) -> 
             // record once, by the hub that typed it or here. One steered in
             // whose turn has ended since may be this, or yours in the same
             // words: never dropped as its report, never written as yours.
-            let exact = waiting.iter().find(|t| t.turns == 0 && t.text.trim() == prompt.trim());
-            if let Some(t) = exact.filter(|t| !(t.steered() && t.stops >= 1)) {
+            let exact = waiting.iter().find(|t| t.turns == 0 && !(t.steered() && t.stops >= 1) && t.text.trim() == prompt.trim());
+            if let Some(t) = exact {
                 if crate::fleet::store::typed_recorded(core.store.conn(), t.n)?
                     && let Err(e) = core.append(&docket, "note", &Who::Hub, Some(prompt.to_string()), {
                         let mut d = with(&t.via);
@@ -701,7 +713,7 @@ pub fn hook(core: &mut Core, event: &str, app: &str, block: &str, p: &Value) -> 
             // turn (not a `claude -p` it runs). A record that can't be written
             // now leaves it for the next turn's end, and the turn's own words
             // still go on.
-            let own = core.agents.by_block.get(block).filter(|t| session.is_some() && t.session.as_deref() == session).map(|t| t.docket.clone());
+            let own = core.agents.by_block.get(block).filter(|t| session.is_none() || t.session.as_deref() == session).map(|t| t.docket.clone());
             if let Some(docket) = own {
                 for t in crate::fleet::store::typed_turn_ended(core.store.conn(), block)? {
                     if crate::fleet::store::typed_recorded(core.store.conn(), t.n)? {
@@ -1150,7 +1162,7 @@ mod tests {
         stop(&mut core, "s-child");
         assert_eq!(waiting(&core), 1);
         say3(&mut core, "something else");
-        hook(&mut core, "UserPromptSubmit", "claude-code", "b1", &json!({ "session_id": "s-child", "prompt": "continue" })).unwrap();
+        hook(&mut core, "UserPromptSubmit", "claude-code", "b1", &json!({ "session_id": "s-child", "prompt": "summarize this file" })).unwrap();
         stop(&mut core, "s-child");
         assert_eq!(waiting(&core), 1, "a `claude -p`'s prompt and turn end touch none of the pane's");
         stop(&mut core, "s-3");
@@ -1177,6 +1189,20 @@ mod tests {
         assert_eq!(notes(&core).last().unwrap(), &("person".to_string(), "next".to_string()));
         stop(&mut core, "s-3");
         assert_eq!(waiting(&core), 0);
+        // A turn your app's own steer began counts too: let go at its end.
+        let n = typed_as(&mut core, "and docs", true);
+        crate::fleet::store::typed_recorded(core.store.conn(), n).unwrap();
+        stop(&mut core, "s-3");
+        core.agents.by_block.get_mut("b1").unwrap().pending_prompt = Some("run tests".into());
+        say3(&mut core, "run tests");
+        stop(&mut core, "s-3");
+        assert_eq!(waiting(&core), 0);
+        // Reported from a session this hub hasn't caught up with (a /clear
+        // while it restarted): still its report, never yours.
+        wait(&mut core, "stale");
+        let before = notes(&core).len();
+        hook(&mut core, "UserPromptSubmit", "claude-code", "b1", &json!({ "session_id": "s-9", "prompt": "stale" })).unwrap();
+        assert_eq!((notes(&core).len(), waiting(&core)), (before, 0));
     }
 
     #[test]
