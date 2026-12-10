@@ -2421,6 +2421,9 @@ mod fleet_tests {
             fs::halt(core.store.conn(), &old(&d1, "studio", 3, &home_only), None).unwrap();
             fs::halt(core.store.conn(), &old(&d2, "studio", 2, &home_only.replace(&d1, &d2)), None).unwrap();
             fs::halt(core.store.conn(), &old(&d3, "studio", 2, "forked: its head isn't the one this Mac holds"), None).unwrap();
+            // The bridge's stop for a docket two Macs wrote, in its words exactly.
+            let bridge = "written by two Macs, which a later build allows: this build can't follow it; update to follow it again";
+            fs::halt(core.store.conn(), &old(&d1, "mbp", 4, bridge), None).unwrap();
             crate::fleet::pen::clear_old_halts(&mut core);
             let left: Vec<String> = fs::halted(core.store.conn()).unwrap().into_iter().map(|h| h.docket).collect();
             assert_eq!(left, [d2.clone(), d3.clone()], "only D-1's: its pen went to the studio at #2");

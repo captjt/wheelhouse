@@ -379,12 +379,27 @@ pub fn roster_moved(core: &mut Core) {
 /// of a docket that wasn't the peer's own.
 const OLD_HOME_ONLY: &str = "until two Macs write one docket, only its home node does";
 
+/// What the bridge build (the last before the pen, the first a Mac rolls
+/// back to) says when it stops a strand because two Macs wrote the docket.
+/// Its words exactly: the bridge never changes them.
+const BRIDGE_TWO_WRITERS: &str = "written by two Macs, which a later build allows: this build can't follow it; update to follow it again";
+
 /// After an upgrade from a build before the pen: a peer's strand it
 /// stopped only because the docket wasn't the peer's own is followed again
 /// where this docket's record says the pen went to the peer before the
-/// stopped entry. Each one cleared is logged; any other stop stays.
+/// stopped entry; one the bridge stopped because two Macs wrote the docket
+/// is followed again whatever (this build follows a docket as one chain,
+/// and stops it again with its own reason if it must). Each one cleared is
+/// logged; any other stop stays.
 pub fn clear_old_halts(core: &mut Core) {
     let halts = super::store::halted(core.store.conn()).unwrap_or_default();
+    for h in halts.iter().filter(|h| h.why == BRIDGE_TWO_WRITERS) {
+        match super::store::unhalt(core.store.conn(), &h.docket, &h.node) {
+            Ok(true) => say!("fleet: following {}'s strand of {} again: an older build stopped it at #{} as written by two Macs", h.node, h.docket, h.seq),
+            Ok(false) => {}
+            Err(e) => say!("fleet: couldn't follow {}'s strand of {} again: {e:#}", h.node, h.docket),
+        }
+    }
     for h in halts.iter().filter(|h| h.why.contains(OLD_HOME_ONLY)) {
         let passed = core
             .store
