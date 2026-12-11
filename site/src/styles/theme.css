@@ -131,6 +131,7 @@ body {
   font-weight: 500;
   color: var(--wh-muted);
   text-decoration: none;
+  white-space: nowrap;
 }
 .wh-hdr-nav a:hover {
   color: var(--wh-text);
@@ -177,7 +178,8 @@ body {
     display: flex;
   }
 }
-@media (min-width: 72rem) {
+/* Six sections and the search box fit from here; below, the sidebar has them. */
+@media (min-width: 78rem) {
   .wh-hdr-nav {
     display: flex;
   }

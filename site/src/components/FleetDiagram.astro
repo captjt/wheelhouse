@@ -1,0 +1,360 @@
+---
+// The fleet, drawn: two Macs, each writing its own dockets and reading the
+// other's ("model"), or one docket's chain as its pen moves between them
+// ("pen"). Inline SVG colored by the site's own variables, so it follows
+// the theme; a wide drawing for wide screens and a tall one for a phone.
+// No script, no style attribute: CSP-clean.
+interface Props {
+  kind: "model" | "pen";
+}
+const { kind } = Astro.props;
+const id = `fd-${kind}`;
+
+// The pen: one docket's entries, in order, and which Mac wrote each.
+type Dot = { n: number; on: "mbp" | "studio"; pen?: string };
+const chain: Dot[] = [
+  { n: 1, on: "mbp" },
+  { n: 2, on: "mbp" },
+  { n: 3, on: "mbp" },
+  { n: 4, on: "mbp" },
+  { n: 5, on: "mbp" },
+  { n: 6, on: "mbp", pen: "give" },
+  { n: 7, on: "studio" },
+  { n: 8, on: "studio" },
+  { n: 9, on: "studio" },
+  { n: 10, on: "studio" },
+  { n: 11, on: "studio", pen: "ask" },
+  { n: 12, on: "mbp" },
+  { n: 13, on: "mbp" },
+];
+// Wide: time left to right, a lane per Mac.
+const wx = (i: number) => 196 + i * 44;
+const wy = (on: string) => (on === "mbp" ? 118 : 238);
+const widePath = chain.map((d, i) => `${i ? "L" : "M"}${wx(i)} ${wy(d.on)}`).join(" ");
+// Tall: time top to bottom, a column per Mac.
+const tx = (on: string) => (on === "mbp" ? 96 : 264);
+const ty = (i: number) => 132 + i * 38;
+const tallPath = chain.map((d, i) => `${i ? "L" : "M"}${tx(d.on)} ${ty(i)}`).join(" ");
+---
+
+{
+  kind === "model" ? (
+    <figure class="fd not-content" aria-labelledby={`${id}-cap`}>
+      <svg class="fd-wide" viewBox="0 0 760 452" role="img" aria-labelledby={`${id}-t ${id}-d`}>
+        <title id={`${id}-t`}>Two Macs, one Wheelhouse</title>
+        <desc id={`${id}-d`}>
+          The MacBook Pro writes its own dockets, D-12 and D-13, and reads the Mac Studio's, S-7 and S-8. The Mac Studio writes
+          S-7 and S-8 and reads D-12 and D-13. Each copies what the other serves, signed and read only. Answers, notes and
+          messages go between them live. Your phone is subscribed on the Mac Studio and hears the asks of both.
+        </desc>
+        <defs>
+          <marker id={`${id}-a`} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path class="fd-head" d="M0 0 L10 5 L0 10 z" />
+          </marker>
+          <marker id={`${id}-l`} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path class="fd-head-live" d="M0 0 L10 5 L0 10 z" />
+          </marker>
+        </defs>
+
+        <!-- The live plane, across the top -->
+        <path class="fd-live" d="M316 46 L444 46" marker-start={`url(#${id}-l)`} marker-end={`url(#${id}-l)`} />
+        <text class="fd-note fd-mid" x="380" y="72">live: answers,</text>
+        <text class="fd-note fd-mid" x="380" y="88">notes, messages</text>
+
+        {[
+          { x: 16, name: "MacBook Pro", sub: "node mbp · numbers D-", own: [["D-12", "Retry failed webhooks"], ["D-13", "Dark mode for settings"]], other: "Mac Studio", copy: [["S-7", "Catalog import retries"], ["S-8", "Search ranking"]] },
+          { x: 444, name: "Mac Studio", sub: "node studio · numbers S-", own: [["S-7", "Catalog import retries"], ["S-8", "Search ranking"]], other: "MacBook Pro", copy: [["D-12", "Retry failed webhooks"], ["D-13", "Dark mode for settings"]] },
+        ].map((m) => (
+          <g>
+            <rect class="fd-mac" x={m.x} y="16" width="300" height="290" rx="14" />
+            <text class="fd-name" x={m.x + 20} y="48">{m.name}</text>
+            <text class="fd-sub" x={m.x + 20} y="68">{m.sub}</text>
+            <text class="fd-label" x={m.x + 20} y="104">WRITES</text>
+            {m.own.map(([d, t], i) => (
+              <g>
+                <rect class="fd-own" x={m.x + 20} y={114 + i * 38} width="260" height="30" rx="7" />
+                <text class="fd-id" x={m.x + 32} y={134 + i * 38}>{d}</text>
+                <text class="fd-t" x={m.x + 76} y={134 + i * 38}>{t}</text>
+              </g>
+            ))}
+            <text class="fd-label" x={m.x + 20} y="208">READS, FROM {m.other.toUpperCase()}</text>
+            {m.copy.map(([d, t], i) => (
+              <g>
+                <rect class="fd-copy" x={m.x + 20} y={218 + i * 38} width="260" height="30" rx="7" />
+                <text class="fd-id fd-dim" x={m.x + 32} y={238 + i * 38}>{d}</text>
+                <text class="fd-t fd-dim" x={m.x + 76} y={238 + i * 38}>{t}</text>
+              </g>
+            ))}
+          </g>
+        ))}
+
+        <!-- The record plane: each copies what the other serves -->
+        <path class="fd-flow" d="M296 148 C 370 148, 390 252, 462 252" marker-end={`url(#${id}-a)`} />
+        <path class="fd-flow" d="M464 148 C 390 148, 370 252, 298 252" marker-end={`url(#${id}-a)`} />
+        <text class="fd-note fd-mid" x="380" y="282">signed,</text>
+        <text class="fd-note fd-mid" x="380" y="298">read only</text>
+
+        <!-- The phone, through one Mac -->
+        <path class="fd-push" d="M594 306 L594 388 L410 388" marker-end={`url(#${id}-a)`} />
+        <rect class="fd-phone" x="364" y="344" width="44" height="88" rx="9" />
+        <rect class="fd-screen" x="370" y="356" width="32" height="62" rx="3" />
+        <text class="fd-note fd-end" x="350" y="378">Your phone, subscribed</text>
+        <text class="fd-note fd-end" x="350" y="396">on one Mac, hears both</text>
+        <text class="fd-note" x="604" y="352">pushes for both</text>
+        <text class="fd-note" x="604" y="368">(fleet.phone_origin)</text>
+      </svg>
+
+      <svg class="fd-tall" viewBox="0 0 360 700" role="img" aria-labelledby={`${id}-tt ${id}-d`}>
+        <title id={`${id}-tt`}>Two Macs, one Wheelhouse</title>
+        <defs>
+          <marker id={`${id}-ta`} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path class="fd-head" d="M0 0 L10 5 L0 10 z" />
+          </marker>
+          <marker id={`${id}-tl`} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path class="fd-head-live" d="M0 0 L10 5 L0 10 z" />
+          </marker>
+        </defs>
+        {[
+          { y: 8, name: "MacBook Pro", sub: "node mbp · numbers D-", own: "D-12, D-13", copy: "S-7, S-8, from Mac Studio" },
+          { y: 384, name: "Mac Studio", sub: "node studio · numbers S-", own: "S-7, S-8", copy: "D-12, D-13, from MacBook Pro" },
+        ].map((m) => (
+          <g>
+            <rect class="fd-mac" x="8" y={m.y} width="344" height="196" rx="14" />
+            <text class="fd-name" x="28" y={m.y + 34}>{m.name}</text>
+            <text class="fd-sub" x="28" y={m.y + 54}>{m.sub}</text>
+            <text class="fd-label" x="28" y={m.y + 88}>WRITES</text>
+            <rect class="fd-own" x="28" y={m.y + 96} width="304" height="30" rx="7" />
+            <text class="fd-id" x="40" y={m.y + 116}>{m.own}</text>
+            <text class="fd-label" x="28" y={m.y + 152}>READS</text>
+            <rect class="fd-copy" x="28" y={m.y + 158} width="304" height="30" rx="7" />
+            <text class="fd-t fd-dim" x="40" y={m.y + 178}>{m.copy}</text>
+          </g>
+        ))}
+        <path class="fd-flow" d="M120 204 L120 384" marker-end={`url(#${id}-ta)`} />
+        <path class="fd-flow" d="M150 384 L150 204" marker-end={`url(#${id}-ta)`} />
+        <text class="fd-note" x="164" y="270">signed, read only</text>
+        <path class="fd-live" d="M290 210 L290 378" marker-start={`url(#${id}-tl)`} marker-end={`url(#${id}-tl)`} />
+        <text class="fd-note" x="164" y="306">live: answers,</text>
+        <text class="fd-note" x="164" y="322">notes, messages</text>
+        <path class="fd-push" d="M180 580 L180 612" marker-end={`url(#${id}-ta)`} />
+        <rect class="fd-phone" x="158" y="616" width="44" height="80" rx="9" />
+        <rect class="fd-screen" x="164" y="628" width="32" height="54" rx="3" />
+        <text class="fd-note fd-end" x="146" y="646">Your phone,</text>
+        <text class="fd-note fd-end" x="146" y="662">through one Mac</text>
+      </svg>
+      <figcaption id={`${id}-cap`}>
+        Each Mac writes the dockets it numbers and reads the other's. What crosses is signed, and only what a Mac serves.
+      </figcaption>
+    </figure>
+  ) : (
+    <figure class="fd not-content" aria-labelledby={`${id}-cap`}>
+      <svg class="fd-wide" viewBox="0 0 760 282" role="img" aria-labelledby={`${id}-t ${id}-d`}>
+        <title id={`${id}-t`}>D-12's pen moves to the Mac Studio and back</title>
+        <desc id={`${id}-d`}>
+          One docket, D-12, is one chain of entries. The MacBook Pro writes entries 1 to 6; entry 6 hands the pen to the Mac
+          Studio, with the work. The Mac Studio writes 7 to 11, while the MacBook Pro's lid is closed; entry 11 passes the pen
+          back when the MacBook Pro asks for it, and the MacBook Pro writes from 12 on.
+        </desc>
+        <defs>
+          <marker id={`${id}-a`} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path class="fd-head" d="M0 0 L10 5 L0 10 z" />
+          </marker>
+        </defs>
+        <rect class="fd-lane" x="16" y="90" width="728" height="56" rx="12" />
+        <rect class="fd-lane" x="16" y="210" width="728" height="56" rx="12" />
+        <text class="fd-name" x="34" y="114">MacBook Pro</text>
+        <text class="fd-sub" x="34" y="132">writes D-12</text>
+        <text class="fd-name" x="34" y="234">Mac Studio</text>
+        <text class="fd-sub" x="34" y="252">writes D-12</text>
+        <path class="fd-chain" d={widePath} />
+        {chain.map((d, i) =>
+          d.pen ? (
+            <g>
+              <circle class="fd-pen" cx={wx(i)} cy={wy(d.on)} r="11" />
+              <text class="fd-pen-n" x={wx(i)} y={wy(d.on) + 4}>{d.n}</text>
+            </g>
+          ) : (
+            <g>
+              <circle class={d.on === "mbp" ? "fd-dot" : "fd-dot fd-dot-s"} cx={wx(i)} cy={wy(d.on)} r="9" />
+              <text class="fd-dot-n" x={wx(i)} y={wy(d.on) + 4}>{d.n}</text>
+            </g>
+          ),
+        )}
+        <text class="fd-note fd-mid" x={wx(5)} y="40">Hand to Mac Studio</text>
+        <text class="fd-note fd-mid fd-dim" x={wx(5)} y="56">its work goes too: commits</text>
+        <text class="fd-note fd-mid fd-dim" x={wx(5)} y="72">not pushed, changes not committed</text>
+        <path class="fd-flow" d={`M${wx(5)} 80 L${wx(5)} 102`} marker-end={`url(#${id}-a)`} />
+        <text class="fd-note fd-mid" x={wx(10)} y="40">Ask for it</text>
+        <text class="fd-note fd-mid fd-dim" x={wx(10)} y="56">the work comes back into</text>
+        <text class="fd-note fd-mid fd-dim" x={wx(10)} y="72">the worktree it left</text>
+        <path class="fd-flow" d={`M${wx(10)} 80 L${wx(10)} 102`} marker-end={`url(#${id}-a)`} />
+        <text class="fd-note fd-mid fd-dim" x="558" y="124">lid closed: catches up when it wakes</text>
+      </svg>
+
+      <svg class="fd-tall" viewBox="0 0 360 660" role="img" aria-labelledby={`${id}-tt ${id}-d`}>
+        <title id={`${id}-tt`}>D-12's pen moves to the Mac Studio and back</title>
+        <rect class="fd-lane" x="40" y="16" width="112" height="620" rx="12" />
+        <rect class="fd-lane" x="208" y="16" width="112" height="620" rx="12" />
+        <text class="fd-name fd-mid" x="96" y="46">MacBook Pro</text>
+        <text class="fd-sub fd-mid" x="96" y="66">writes D-12</text>
+        <text class="fd-name fd-mid" x="264" y="46">Mac Studio</text>
+        <text class="fd-sub fd-mid" x="264" y="66">writes D-12</text>
+        <path class="fd-chain" d={tallPath} />
+        {chain.map((d, i) =>
+          d.pen ? (
+            <g>
+              <circle class="fd-pen" cx={tx(d.on)} cy={ty(i)} r="11" />
+              <text class="fd-pen-n" x={tx(d.on)} y={ty(i) + 4}>{d.n}</text>
+            </g>
+          ) : (
+            <g>
+              <circle class={d.on === "mbp" ? "fd-dot" : "fd-dot fd-dot-s"} cx={tx(d.on)} cy={ty(i)} r="9" />
+              <text class="fd-dot-n" x={tx(d.on)} y={ty(i) + 4}>{d.n}</text>
+            </g>
+          ),
+        )}
+        <text class="fd-note fd-mid" x="180" y={ty(5) - 18}>Hand to</text>
+        <text class="fd-note fd-mid" x="180" y={ty(5) + 34}>with its work</text>
+        <text class="fd-note fd-mid" x="180" y={ty(10) - 18}>Ask for it</text>
+        <text class="fd-note fd-mid fd-dim" x="96" y={ty(8)}>lid closed</text>
+      </svg>
+      <figcaption id={`${id}-cap`}>
+        D-12 stays one signed chain, #1 to #13. Each entry is written by the Mac that held the pen at its place, and both
+        Macs refuse anything else.
+      </figcaption>
+    </figure>
+  )
+}
+
+<style>
+  .fd {
+    margin: 2rem 0;
+  }
+  .fd svg {
+    display: block;
+    width: 100%;
+    height: auto;
+    font-family: var(--wh-sans);
+  }
+  .fd-tall {
+    display: none !important;
+    max-width: 24rem;
+    margin: 0 auto;
+  }
+  @media (max-width: 40rem) {
+    .fd-wide {
+      display: none !important;
+    }
+    .fd-tall {
+      display: block !important;
+    }
+  }
+  .fd figcaption {
+    margin-top: 0.75rem;
+    color: var(--wh-muted);
+    font-size: var(--sl-text-sm);
+    text-align: center;
+  }
+  .fd-mac {
+    fill: var(--wh-elev);
+    stroke: var(--wh-line-2);
+  }
+  .fd-lane {
+    fill: var(--wh-frame);
+    stroke: var(--wh-line);
+  }
+  .fd-own {
+    fill: var(--wh-accent-soft);
+    stroke: color-mix(in oklab, var(--wh-accent) 45%, transparent);
+  }
+  .fd-copy {
+    fill: none;
+    stroke: var(--wh-line-2);
+    stroke-dasharray: 4 3;
+  }
+  .fd-name {
+    fill: var(--wh-text);
+    font-size: 16px;
+    font-weight: 600;
+  }
+  .fd-sub {
+    fill: var(--wh-muted);
+    font-size: 12.5px;
+  }
+  .fd-label {
+    fill: var(--wh-muted);
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+  }
+  .fd-id {
+    fill: var(--wh-text);
+    font-family: var(--wh-mono);
+    font-size: 12.5px;
+    font-weight: 600;
+  }
+  .fd-t {
+    fill: var(--wh-text-2);
+    font-size: 13px;
+  }
+  .fd-note {
+    fill: var(--wh-text-2);
+    font-size: 12.5px;
+  }
+  .fd-dim {
+    fill: var(--wh-muted);
+  }
+  .fd-mid {
+    text-anchor: middle;
+  }
+  .fd-end {
+    text-anchor: end;
+  }
+  .fd-flow,
+  .fd-push {
+    fill: none;
+    stroke: var(--wh-accent);
+    stroke-width: 1.75;
+  }
+  .fd-live {
+    fill: none;
+    stroke: var(--wh-brand);
+    stroke-width: 1.75;
+    stroke-dasharray: 5 4;
+  }
+  .fd-head {
+    fill: var(--wh-accent);
+  }
+  .fd-head-live {
+    fill: var(--wh-brand);
+  }
+  .fd-phone {
+    fill: var(--wh-elev);
+    stroke: var(--wh-line-2);
+    stroke-width: 1.5;
+  }
+  .fd-screen {
+    fill: var(--wh-accent-soft);
+  }
+  .fd-chain {
+    fill: none;
+    stroke: var(--wh-line-2);
+    stroke-width: 2;
+  }
+  .fd-dot {
+    fill: var(--wh-accent);
+  }
+  .fd-dot-s {
+    fill: color-mix(in oklab, var(--wh-accent) 55%, var(--wh-success));
+  }
+  .fd-dot-n,
+  .fd-pen-n {
+    fill: #fff;
+    font-size: 10px;
+    font-weight: 600;
+    text-anchor: middle;
+  }
+  .fd-pen {
+    fill: var(--wh-brand);
+  }
+</style>

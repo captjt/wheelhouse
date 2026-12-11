@@ -1,0 +1,136 @@
+---
+title: Answer from either Mac
+description: One Inbox across both Macs. Approve the other Mac's agents, answer their questions, see when a Mac is asleep, and have your phone hear both Macs through one.
+---
+
+import { Aside, CardGrid, LinkCard } from "@astrojs/starlight/components";
+import Shot from "../../../components/Shot.astro";
+import Shots from "../../../components/Shots.astro";
+
+Once the Macs are paired, each Mac's Inbox lists what waits on you on both.
+The other Mac's items carry its name, such as **Mac Studio**. You answer
+most of them where you are.
+
+What shows is only what the other Mac [serves](/fleet/pair/#choose-what-each-mac-serves)
+this one. With the default, memory only, nothing of its agents crosses.
+
+## What you can answer here
+
+| From the other Mac | Here |
+| --- | --- |
+| A permission prompt (Claude Code, Antigravity) | **Approve** and **Deny**, once that Mac takes this one's answers |
+| A question an agent asks in its pane | Its options, likewise |
+| A message an agent sent you (`wh send --to me`) | Its buttons, or **Reply**, likewise. The first answer, on either Mac, stands |
+| The agent's screen, and a message to it | Read it, and type to it, likewise |
+| A review that needs you | Shown, read only: answer it on that Mac |
+| A build that stopped for you | In Attention, as "Build on Mac Studio: …", read only |
+
+A Mac takes this one's answers when its `fleet.answer` names this Mac
+(Settings → Hub → **Answered from**). Until then, its prompts show here
+without Approve and Deny, and its messages say so: "Mac Studio doesn't take
+this Mac's answers: answer it on Mac Studio, or add this Mac to
+fleet.answer in its settings."
+
+<Shot name="fleet-inbox" alt="The Inbox on the MacBook Pro: the Mac Studio's agent asks to run the catalog import's tests, with Approve and Deny, and another asks whether a SKU prefix should outrank a fuzzy match, with its two options and Reply. Each is marked Mac Studio" />
+
+## What stays on the other Mac
+
+Some things are answered only on the Mac that runs them:
+
+- **Codex's and Pi's prompts.** Wheelhouse answers only Claude Code's and
+  Antigravity's prompts, on either Mac. Codex and Pi ask in their pane.
+- **A prompt it can't check from here.** A prompt shown cut short, with
+  something in it that doesn't show, or with no words and nothing on record
+  to name it by, shows "Answer it on Mac Studio" in place of Approve and Deny.
+- **Wheelhouse's own asks**, such as a Build's "Build it?" or a plan to
+  approve. They never go to the other Mac.
+- **Reviews and stopped builds**, as above.
+- **Starting an agent**, focusing its pane, or taking back a message queued
+  there. Do those in that Mac's app.
+
+Some of Claude Code's permission prompts don't say what they ask. One of
+those reads "Mac Studio's agent asks permission; it didn't say for what",
+and you can still answer it when the Mac Studio has it on record.
+
+## How an answer gets there
+
+Your answer goes to the Mac that runs the agent, live, and that Mac's hub
+presses the key. It checks the answer first, as it would one from its own
+app, and more:
+
+- **The prompt you saw.** An approval names the prompt by a hash of the
+  words you were shown. If the prompt in the pane has changed, the answer is
+  refused: "The prompt changed since you saw it".
+- **Once, and only for 30 seconds.** Each press carries a one-time code and
+  expires 30 seconds after it was sent. The same press sent twice goes in
+  once at most.
+- **On a docket it serves you**, never a memory docket.
+
+The approval goes on that docket's record, written by the Mac that runs the
+agent, with the Mac it came from.
+
+A message you type to the other Mac's agent isn't queued: if the agent is
+working, you're told it's busy. It can't start with `!`, `/` or `#`, which
+an agent would run as a command rather than read.
+
+<Aside type="caution" title="When it can't be said">
+  If the other Mac took your answer and then didn't reply in time, you're
+  told it can't be said whether it went in. Look at the pane before you
+  press again.
+</Aside>
+
+## When a Mac is asleep
+
+Each Mac asks the other every 10 seconds whether it's there. A Mac not
+heard from for 30 seconds is **asleep**: its lid is closed, or it's off the
+network.
+
+While it's asleep, what it last said waits on you stays in the Inbox,
+greyed, marked "Mac Studio asleep", with nothing to press: "waiting on Mac
+Studio (asleep): you can answer once it's back." It's kept for up to 12
+hours. When the Mac wakes, its Inbox items are brought up to date: an ask
+answered on it meanwhile is gone, and one still waiting is shown again,
+without a second notification.
+
+<Shot name="fleet-asleep" alt="The Inbox on the MacBook Pro with the Mac Studio asleep: both of its items are greyed and marked Mac Studio asleep, with no Approve, Deny or options to press, and the line waiting on Mac Studio (asleep): you can answer once it's back" />
+
+An answer, a note or a message to a Mac that's asleep fails at once, and
+nothing is sent: "studio is asleep, or off the network (last heard 4 min
+ago): nothing was sent". Nothing is queued for when it wakes.
+
+## Your phone through one Mac
+
+Your phone gets pushes from each hub it's subscribed to. To need only one
+Mac's app on your phone, choose that Mac as the phone's **origin**, and set
+the same on both Macs, in Settings → Hub → **Phone through**, or:
+
+```sh
+wh settings set fleet.phone_origin studio
+```
+
+Then:
+
+- **Each Mac sends the origin its pushes**, about the dockets it serves it.
+  The origin pushes them to your phone, naming the Mac.
+- **When the origin is asleep**, the other Mac pushes from its own app,
+  as before.
+- **A docket a Mac doesn't serve**, such as a work repo's, is pushed only
+  from that Mac. If you have one, keep that Mac's app on your phone too.
+- **A Mac that goes quiet with asks waiting** gets one push from the
+  origin after a minute: "MacBook Pro asleep with 2 asks waiting".
+
+From the origin's app on your phone you answer the other Mac's agents as
+from its Inbox: the other Mac's `fleet.answer` must name the origin.
+
+<Shots>
+  <Shot name="phone-fleet-inbox" alt="The Inbox on a phone: the Mac Studio's permission prompt with Approve and Deny, and its agent's question with its options, each marked Mac Studio" />
+</Shots>
+
+To go back to each Mac pushing its own, unset it on both:
+`wh settings set fleet.phone_origin null`. No subscription is added or
+removed either way.
+
+<CardGrid>
+  <LinkCard title="Hand off work with the pen" description="Move a docket, and its work, to the other Mac." href="/fleet/pen/" />
+  <LinkCard title="How it stays correct" description="What each Mac checks, and the limits." href="/fleet/correct/" />
+</CardGrid>

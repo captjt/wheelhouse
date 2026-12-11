@@ -1,0 +1,87 @@
+---
+title: Two Macs, one Wheelhouse
+description: Pair the hubs on two Macs so each shows the other's dockets, you answer agents from either one and from your phone, and a docket's work moves with you when you change desks.
+---
+
+import { Aside, CardGrid, LinkCard } from "@astrojs/starlight/components";
+import FleetDiagram from "../../../components/FleetDiagram.astro";
+import Shot from "../../../components/Shot.astro";
+
+Say you work on a MacBook Pro and keep agents running on a Mac Studio. Each
+Mac runs its own hub, with its own record. Pair the two and you have one
+Wheelhouse across both: each Mac shows the other's dockets, you answer any
+agent from either Mac or your phone, and when you change desks, the docket
+you were on comes with you.
+
+Two paired Macs are a **fleet**. This section says "fleet" where the
+settings and commands do (`fleet.serve`, `wh fleet`), and "the other Mac"
+everywhere else.
+
+<FleetDiagram kind="model" />
+
+## What each Mac keeps
+
+Each Mac writes its own dockets and numbers them under its own letter: the
+MacBook Pro `D-12`, the Mac Studio `S-7`. Neither ever writes the other's.
+What a Mac **serves** goes to the other as a signed copy, and is read only
+there. You choose what's served, repo by repo: unless you say otherwise,
+that's memory and nothing else.
+
+There's no server between them. The two hubs reach each other over your
+[Tailscale](https://tailscale.com) network, signed in as the same user, and
+check every entry's signature before they keep it.
+
+## What crosses
+
+| From the other Mac | What you get here |
+| --- | --- |
+| Its dockets you served | Each one, its record and its files, read only |
+| Its agents' prompts | In your Inbox, with **Approve** and **Deny** once that Mac takes your answers |
+| Its agents' messages to you | In your Inbox, answered from here |
+| Its reviews and builds that need you | In your Inbox and Attention, read only: you answer them there |
+| Its memory | Recalled here, labelled with the Mac it came from |
+| Whether it's awake | On its items: "Mac Studio asleep" when it isn't heard from |
+
+A note you write on one of its dockets, or a message to its agents, goes to
+that Mac while it's awake, and its hub writes it there. Nothing is queued
+for later.
+
+<Shot name="fleet-inbox" alt="The Inbox on the MacBook Pro: a permission prompt from an agent on the Mac Studio with Approve and Deny, and a question from another, each marked Mac Studio" />
+
+## The pen
+
+One Mac writes a docket at a time: the one holding its **pen**. A docket's
+pen starts on the Mac that opened it. Hand it to the other Mac when you
+move there, and the docket's work goes with it: commits not pushed and
+changes not committed, into a worktree of its own on the other Mac. Ask for
+it back when you return. [Hand off work with the pen](/fleet/pen/) shows
+how.
+
+## Words this section uses
+
+| Word | Means |
+| --- | --- |
+| Node id | A Mac's short id in the fleet, such as `mbp` or `studio`. It goes into every entry the Mac signs, so it's set once, for life |
+| Prefix | The letter a Mac numbers its dockets under: `D` on the first Mac, `S` on another. Never `F` |
+| Root key | The key that adds a Mac to the fleet or removes one. It's on the Mac that made the fleet, with a sealed backup you keep elsewhere |
+| Fleet log | `F-0`: the fleet's own docket. It lists each Mac and its keys, signed by the root key |
+| Serve | Send a docket to the other Mac, read only. `fleet.serve` says which |
+| Pen | Which Mac writes a docket now |
+
+## What you need
+
+- Two Macs, each with Wheelhouse installed and its own hub.
+- Tailscale on both, signed in as the same user, with the web app published
+  on each (`wh web --publish`).
+- Ten minutes at both Macs at once: pairing has you read six words off one
+  screen and type them on the other.
+
+<Aside type="note" title="What's next">
+  Today a fleet is two Macs. Starting an agent on the other Mac, and the
+  Mac Studio running Review and Build for both, come later.
+</Aside>
+
+<CardGrid>
+  <LinkCard title="Pair your Macs" description="Make the fleet, back up its root key, and choose what each Mac serves." href="/fleet/pair/" />
+  <LinkCard title="Answer from either Mac" description="One Inbox across both Macs, and your phone through one of them." href="/fleet/answer/" />
+</CardGrid>

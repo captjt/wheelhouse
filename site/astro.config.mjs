@@ -91,6 +91,16 @@ export default defineConfig({
           ],
         },
         {
+          label: "Two Macs",
+          items: [
+            { label: "Two Macs, one Wheelhouse", slug: "fleet/overview" },
+            { label: "Pair your Macs", slug: "fleet/pair" },
+            { label: "Answer from either Mac", slug: "fleet/answer" },
+            { label: "Hand off work with the pen", slug: "fleet/pen" },
+            { label: "How it stays correct", slug: "fleet/correct" },
+          ],
+        },
+        {
           label: "Teams",
           items: [
             { label: "How teams work", slug: "teams/overview" },
