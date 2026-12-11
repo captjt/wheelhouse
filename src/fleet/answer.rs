@@ -782,8 +782,11 @@ async fn ask(shared: &Shared, home: &str, docket: &str, action: &str, path: &str
         Ok(r) => r,
         // Never connected: nothing went.
         Err(e) if e.is_connect() => {
-            let asleep = super::presence::asleep_words(&shared.lock(), home);
-            return (Err((StatusCode::SERVICE_UNAVAILABLE, format!("{asleep}: nothing was sent. Answer it on {home}, or here once it's awake"))), "asleep");
+            let (asleep, name) = {
+                let core = shared.lock();
+                (super::presence::asleep_words(&core, home), super::link::peer_name(&core, home))
+            };
+            return (Err((StatusCode::SERVICE_UNAVAILABLE, format!("{asleep}: nothing was sent. Answer it on {name}, or here once it's awake"))), "asleep");
         }
         // Sent, perhaps taken, no answer: it can't be said either way.
         Err(e) if e.is_timeout() => return (Err(unknown("didn't answer in time")), "unknown"),

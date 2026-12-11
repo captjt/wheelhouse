@@ -2270,6 +2270,20 @@ mod fleet_tests {
         assert_eq!(st, axum::http::StatusCode::SERVICE_UNAVAILABLE, "{why}");
         assert!(why.starts_with("studio is asleep, or off the network (last heard ") && why.contains(" ago): nothing was sent"), "{why}");
         assert_eq!(count(&shared, "asleep"), 1);
+        // By the Mac's name once its hello gave one, as the apps say it.
+        crate::fleet::store::peer_put(
+            shared.lock().store.conn(),
+            &crate::fleet::store::Peer {
+                hello: speaks.clone().map(|mut h| {
+                    h["name"] = "Mac Studio".into();
+                    h
+                }),
+                ..peer(format!("http://{closed}"))
+            },
+        )
+        .unwrap();
+        let (_, why) = forward(&shared, &s1, "approve", seen.clone()).await.unwrap().unwrap_err();
+        assert!(why.starts_with("Mac Studio is asleep, or off the network (last heard ") && why.ends_with("Answer it on Mac Studio, or here once it's awake"), "{why}");
         // A message the studio took and then broke off from: never "asleep,
         // wasn't written". It can't be told.
         let broken = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

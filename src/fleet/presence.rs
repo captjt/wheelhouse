@@ -146,12 +146,14 @@ fn ago(ms: i64) -> String {
     }
 }
 
-/// "studio is asleep (last heard 4 min ago)": how a failed live call says
-/// the peer wasn't reached. Never heard at all, it says so plainly.
+/// "Mac Studio is asleep (last heard 4 min ago)": how a failed live call
+/// says the peer wasn't reached, by the Mac's name (its node id when it
+/// gave none), as the apps show it. Never heard at all, it says so plainly.
 pub fn asleep_words(core: &Core, node: &str) -> String {
+    let name = link::peer_name(core, node);
     match core.link.presence.get(node).and_then(|p| p.last_heard) {
-        Some(t) => format!("{node} is asleep, or off the network (last heard {} ago)", ago(link::now_ms().saturating_sub(t))),
-        None => format!("{node} is asleep, or off the network"),
+        Some(t) => format!("{name} is asleep, or off the network (last heard {} ago)", ago(link::now_ms().saturating_sub(t))),
+        None => format!("{name} is asleep, or off the network"),
     }
 }
 
