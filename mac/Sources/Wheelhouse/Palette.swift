@@ -72,7 +72,9 @@ struct PaletteOverlay: View {
                 for (a, l) in d.lives where !l.stale {
                     guard let a else { continue }
                     let b = d.blockFor(a)
-                    out.append(Command(id: "rex-\(a.block)", group: d.id, label: "Open \(a.label) in \(a.runtime)", symbol: "terminal", keywords: "\(appName(a.app)) \(a.pane)") { store.openInRex(d.id, block: b) })
+                    if d.penAway == nil {
+                        out.append(Command(id: "rex-\(a.block)", group: d.id, label: "Open \(a.label) in \(a.runtime)", symbol: "terminal", keywords: "\(appName(a.app)) \(a.pane)") { store.openInRex(d.id, block: b) })
+                    }
                     out.append(Command(id: "peek-\(a.block)", group: d.id, label: "Peek at \(a.label)'s pane", symbol: "eye", keywords: "screen terminal message send \(appName(a.app)) \(a.pane)") { reveal(); nav.peek(d.id, block: b) })
                     if l.state == .blocked, l.short {
                         out.append(Command(id: "approve-\(a.block)", group: d.id, label: "Approve \(a.label): \(l.msg ?? "the prompt")", symbol: "checkmark.circle", keywords: "permission yes allow") { Task { await store.answer(d.id, record: l.record ?? "", since: l.since, msg: l.msg, approve: true, block: b) } })
@@ -81,7 +83,9 @@ struct PaletteOverlay: View {
                 }
             } else {
                 if let l = d.live, !l.stale {
-                    out.append(Command(id: "rex", group: d.id, label: "Open in \(d.runtime)", symbol: "terminal", hint: "O") { store.openInRex(d.id) })
+                    if d.penAway == nil {
+                        out.append(Command(id: "rex", group: d.id, label: "Open in \(d.runtime)", symbol: "terminal", hint: "O") { store.openInRex(d.id) })
+                    }
                     out.append(Command(id: "peek", group: d.id, label: "Peek at pane", symbol: "eye", keywords: "screen terminal message send") { reveal(); nav.peek(d.id) })
                     if l.short {
                         out.append(Command(id: "approve", group: d.id, label: "Approve: \(l.msg ?? "the prompt")", symbol: "checkmark.circle", keywords: "permission yes allow") { Task { await store.answer(d, approve: true) } })

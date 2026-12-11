@@ -46,7 +46,7 @@ import { attentionShown } from "./evidence";
 import { go, setTheme, useHub } from "./live";
 import { Kbd, Modal, useToast } from "./ui";
 import { WherePicker, lastHost, rememberFolder } from "./Where";
-import { onThisMac, usePane } from "./Pane";
+import { focusHere, usePane } from "./Pane";
 import { STATUSES, canStartAgent, startLabel } from "./views";
 import { inboxItems } from "./Inbox";
 
@@ -161,7 +161,7 @@ export function Palette({
     }
     if (context) {
       const d = context;
-      if (d.live && !d.live.stale && onThisMac())
+      if (d.live && !d.live.stale && focusHere(d))
         out.push({
           id: "rex",
           group: d.id,
@@ -190,7 +190,7 @@ export function Palette({
         out.push({
           id: "peek",
           group: d.id,
-          label: onThisMac() ? "Peek at pane" : "View pane",
+          label: focusHere(d) ? "Peek at pane" : "View pane",
           icon: <IconEye size={15} />,
           keywords: "screen terminal message send",
           run: () => pane.view(d.id),

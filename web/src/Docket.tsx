@@ -64,7 +64,7 @@ import {
   AnswerButtons,
   PaneButton,
   StaleChip,
-  onThisMac,
+  focusHere,
   usePane,
 } from "./Pane";
 import { QuestionPicker } from "./Picker";
@@ -83,7 +83,7 @@ import { BuildIt, BuildPanel } from "./Builds";
 import { IconExternal } from "./icons";
 import { LinearChip, LinearModal } from "./Linear";
 import { get, post } from "./api";
-import { handTo, macName, penAway, penBanner, penSaid } from "./fleet";
+import { composeMode as sendMode, handTo, macName, penAway, penBanner, penSaid, waitsWords } from "./fleet";
 import { useHandPen } from "./Pen";
 import { IconIssue, IconPR } from "./icons";
 import { useToast } from "./ui";
@@ -686,7 +686,7 @@ export function DocketScreen({
                   onClick={() => !d.live?.stale && pane.act(d.id)}
                   title={
                     staleReason(hub.state, d.live) ??
-                    (onThisMac()
+                    (focusHere(d)
                       ? `Open ${d.agent.rex_session} / ${d.agent.pane} in ${paneRuntime(d)} (O)`
                       : "View the pane (O)")
                   }
@@ -1136,7 +1136,7 @@ export function DocketScreen({
                           block={a.block}
                           live={l}
                           small
-                          label={onThisMac() ? `Answer in ${rt}` : "View pane"}
+                          label={focusHere(d) ? `Answer in ${rt}` : "View pane"}
                         />
                       )}
                     </div>
@@ -1560,7 +1560,7 @@ function AgentsProp({ d }: { d: Docket }) {
         title={
           reason ??
           (a.live
-            ? `${onThisMac() ? `Open ${a.rex_session} / ${a.pane} in ${rt}` : "View the pane"}${a.addr ? `\nMessage it: wh send --to ${a.addr}` : ""}`
+            ? `${focusHere(d) ? `Open ${a.rex_session} / ${a.pane} in ${rt}` : "View the pane"}${a.addr ? `\nMessage it: wh send --to ${a.addr}` : ""}`
             : `Not running${a.left ? `: ${a.left}` : ""}`)
         }
       >
@@ -2807,9 +2807,16 @@ const Composer = forwardRef<
       : "note";
   const sugg = suggestions(text, d);
   const staleWhy = staleReason(hub.state, d.live);
-  const warn = text.trim()
-    ? composeWarning(payload, d, (a) => staleReason(hub.state, a.live))
-    : null;
+  // A prompt to another Mac's agent while it's busy: that Mac's hub takes
+  // one from here only between turns, never queued.
+  const busyOn =
+    effectiveMode === "agent" && kind === "instruct" && sendMode((leadAgent?.live ?? d.live)?.state, d) === "wait"
+      ? penAway(d)
+      : null;
+  const warn =
+    (text.trim()
+      ? composeWarning(payload, d, (a) => staleReason(hub.state, a.live))
+      : null) ?? (busyOn ? { text: waitsWords(targetName, busyOn), blocked: true } : null);
   useEffect(() => {
     const done = (e: Event) =>
       (e as CustomEvent<string>).detail === d.id &&
@@ -2820,7 +2827,7 @@ const Composer = forwardRef<
   const complete = (s: Suggestion) => (setText(s.insert), setPick(0));
   const send = () => {
     const t = prepareComposePayload(text, effectiveMode, leadHandle);
-    if ((!t && !tray.length) || busy || !trayOk.ok) return;
+    if ((!t && !tray.length) || busy || !trayOk.ok || busyOn) return;
     setBusy(true);
     const sending = tray;
     post<ComposeResult>(`/api/dockets/${encodeURIComponent(d.id)}/compose`, {

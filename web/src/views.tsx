@@ -25,7 +25,7 @@ import {
 import { ago, go, lastList, useClock, useHub } from "./live";
 import { useKeys, useMenu, usePhone, useToast, type MenuItem } from "./ui";
 import { LargeTitle, SwipeRow, type SwipeAction } from "./mobile";
-import { StaleChip, onThisMac, usePane } from "./Pane";
+import { StaleChip, focusHere, usePane } from "./Pane";
 import { DisplayMenu, type DisplayViewOverride } from "./Display";
 import {
   DEFAULT_DESKTOP_PREFS,
@@ -69,8 +69,8 @@ export function rowMenu(d: Docket, hub: ReturnType<typeof useHub>, pane: ReturnT
   ];
   if (d.live) {
     const reason = staleReason(hub.state, d.live);
-    if (onThisMac()) items.push({ key: "rex", label: `Open in ${paneRuntime(d)}`, icon: <IconTerminal size={14} />, hint: "O", disabled: !!reason, title: reason ?? undefined, onPick: () => hub.openInRex(d.id) });
-    items.push({ key: "peek", label: onThisMac() ? "Peek at pane" : "View pane", icon: <IconEye size={14} />, hint: onThisMac() ? undefined : "O", disabled: !!reason, title: reason ?? undefined, onPick: () => pane.view(d.id) });
+    if (focusHere(d)) items.push({ key: "rex", label: `Open in ${paneRuntime(d)}`, icon: <IconTerminal size={14} />, hint: "O", disabled: !!reason, title: reason ?? undefined, onPick: () => hub.openInRex(d.id) });
+    items.push({ key: "peek", label: focusHere(d) ? "Peek at pane" : "View pane", icon: <IconEye size={14} />, hint: focusHere(d) ? undefined : "O", disabled: !!reason, title: reason ?? undefined, onPick: () => pane.view(d.id) });
     if (quick(d.live)) {
       items.push({ key: "approve", label: <>Approve <span className="menu-sub">{d.live.msg}</span></>, disabled: !!reason, title: reason ?? undefined, onPick: () => hub.answer(d, true) });
       items.push({ key: "deny", label: "Deny", disabled: !!reason, title: reason ?? undefined, onPick: () => hub.answer(d, false) });
@@ -930,14 +930,14 @@ function AgentPhoneRow({ a, d, by, runtimes, reason, onPane }: { a: AgentLine; d
         <button
           className="icon-btn ap-pane"
           disabled={!!reason}
-          title={reason ?? (onThisMac() ? `Open in ${runtime}` : "View pane")}
-          aria-label={onThisMac() ? `Open in ${runtime}` : "View pane"}
+          title={reason ?? (focusHere(d) ? `Open in ${runtime}` : "View pane")}
+          aria-label={focusHere(d) ? `Open in ${runtime}` : "View pane"}
           onClick={(e) => {
             e.preventDefault();
             if (!reason) onPane();
           }}
         >
-          {onThisMac() ? <IconTerminal size={16} /> : <IconEye size={16} />}
+          {focusHere(d) ? <IconTerminal size={16} /> : <IconEye size={16} />}
         </button>
       ) : null}
       {asks ? <span className="ap-asks">{a.msg}</span> : null}
@@ -1065,13 +1065,13 @@ export function AgentsView() {
                       <button
                         className="icon-btn"
                         disabled={!!reason}
-                        title={reason ?? (onThisMac() ? `Open in ${runtimeTitle(a.runtime ?? runtimeOf(a.block))}` : "View pane")}
+                        title={reason ?? (focusHere(d) ? `Open in ${runtimeTitle(a.runtime ?? runtimeOf(a.block))}` : "View pane")}
                         onClick={(e) => {
                           e.preventDefault();
                           if (!reason && a.docket) pane.act(a.docket, a.block);
                         }}
                       >
-                        {onThisMac() ? <IconTerminal size={14} /> : <IconEye size={14} />}
+                        {focusHere(d) ? <IconTerminal size={14} /> : <IconEye size={14} />}
                       </button>
                     </a>
                   );

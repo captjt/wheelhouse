@@ -286,10 +286,13 @@ struct DocketView: View {
             }
             if let l = d.live {
                 let reason = store.state?.staleReason(for: l)
-                Button("Open in \(d.runtime)", systemImage: "terminal") { store.openInRex(d.id) }
-                    .controlSize(.small)
-                    .disabled(reason != nil)
-                    .help(reason ?? "Bring the pane to the front in \(d.runtime)")
+                // Another Mac's docket: its panes are that Mac's; Peek shows their screen here.
+                if d.penAway == nil {
+                    Button("Open in \(d.runtime)", systemImage: "terminal") { store.openInRex(d.id) }
+                        .controlSize(.small)
+                        .disabled(reason != nil)
+                        .help(reason ?? "Bring the pane to the front in \(d.runtime)")
+                }
                 Button { nav.peek(d.id) } label: { Image(systemName: "eye") }
                     .controlSize(.small)
                     .disabled(reason != nil)
@@ -321,9 +324,11 @@ struct DocketView: View {
                 if l.stale {
                     StaleChip(live: l, reason: reason)
                 }
-                Button { store.openInRex(d.id) } label: { Label("Open in \(d.runtime)", systemImage: "terminal") }
-                    .disabled(reason != nil)
-                    .help(reason ?? "Bring the agent's pane to the front in \(d.runtime) (O)")
+                if d.penAway == nil {
+                    Button { store.openInRex(d.id) } label: { Label("Open in \(d.runtime)", systemImage: "terminal") }
+                        .disabled(reason != nil)
+                        .help(reason ?? "Bring the agent's pane to the front in \(d.runtime) (O)")
+                }
                 Button { nav.peek(d.id) } label: { Label("Peek", systemImage: "eye") }
                     .disabled(reason != nil)
                     .help(reason ?? "Peek at the agent's pane here")
@@ -1153,7 +1158,10 @@ struct Properties: View {
                     prop(a.runtime) {
                         let reason = store.state?.staleReason(for: a.live)
                         Button {
-                            if let l = a.live, !l.stale { store.openInRex(d.id, block: d.blockFor(a)) }
+                            if let l = a.live, !l.stale {
+                                // Another Mac's docket: its screen, here; its pane is that Mac's.
+                                if d.penAway == nil { store.openInRex(d.id, block: d.blockFor(a)) } else { nav.peek(d.id, block: d.blockFor(a)) }
+                            }
                         } label: {
                             HStack(spacing: 6) {
                                 SessionIcon(name: a.rexSession, size: 14)
@@ -1448,10 +1456,12 @@ struct AgentLine: View {
             Spacer(minLength: 8)
             if l != nil, a.on {
                 HStack(spacing: 6) {
-                    Button("Open in \(a.runtime)", systemImage: "terminal") { store.openInRex(d.id, block: block) }
-                        .labelStyle(.iconOnly)
-                        .disabled(reason != nil)
-                        .help(reason ?? "Bring \(a.label)'s pane to the front in \(a.runtime)")
+                    if d.penAway == nil {
+                        Button("Open in \(a.runtime)", systemImage: "terminal") { store.openInRex(d.id, block: block) }
+                            .labelStyle(.iconOnly)
+                            .disabled(reason != nil)
+                            .help(reason ?? "Bring \(a.label)'s pane to the front in \(a.runtime)")
+                    }
                     Button { nav.peek(d.id, block: block) } label: { Image(systemName: "eye") }
                         .disabled(reason != nil)
                         .help(reason ?? "Peek at \(a.label)'s pane here")
@@ -1509,7 +1519,9 @@ struct Composer: View {
         let target = hasAgent ? (targetOverride ?? defaultComposerTarget(for: d)) : .note
         let targetLive = leadAgent?.live ?? d.live
         let staleWhy = store.state?.staleReason(for: targetLive)
-        let sendBlocked = target == .agent && kind == .note && (targetLive == nil || targetLive?.state == .error || staleWhy != nil)
+        // Another Mac's agent, busy: its hub takes a message from here only between turns, never queued.
+        let busyOn = target == .agent && kind == .note && Fleet.compose(targetLive?.state, penAway: d.penAway) == .wait ? d.penAway : nil
+        let sendBlocked = target == .agent && kind == .note && (targetLive == nil || targetLive?.state == .error || staleWhy != nil || busyOn != nil)
         let blank = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let trayWarn = tray.contains { $0.failure != nil } ? "Remove the image that couldn't be added" : !Images.ready(tray) ? "Adding the images…" : nil
         let placeholder: String = {
@@ -1525,6 +1537,7 @@ struct Composer: View {
         let hintText: String = {
             if let trayWarn { return trayWarn }
             if let warn { return warn.text }
+            if let busyOn { return Fleet.waitsWords(agentName, on: busyOn) }
             if sendBlocked, let staleWhy { return staleWhy }
             if blank && !tray.isEmpty {
                 return target == .agent
@@ -1575,7 +1588,7 @@ struct Composer: View {
                     .padding(.vertical, 2)
                 }
             }
-            Editor(text: $text, placeholder: placeholder, minHeight: 40, maxHeight: 240, focus: focusSeq > 0, onSubmit: { send(target: target) }, onImages: { images, _ in add(images) })
+            Editor(text: $text, placeholder: placeholder, minHeight: 40, maxHeight: 240, focus: focusSeq > 0, onSubmit: { if busyOn == nil { send(target: target) } }, onImages: { images, _ in add(images) })
                 .id("composer-\(d.id)-\(focusSeq)")
             if let staleWhy, warn == nil, !sendBlocked {
                 Text(staleWhy)
@@ -1598,7 +1611,7 @@ struct Composer: View {
                     .tint(K.accent)
                     .controlSize(.small)
                     .disabled((blank && tray.isEmpty) || busy || warn?.blocked == true || trayWarn != nil || sendBlocked)
-                    .help(warn?.blocked == true ? warn!.text : (sendBlocked ? (staleWhy ?? "\(agentName) isn't running") : ""))
+                    .help(warn?.blocked == true ? warn!.text : (sendBlocked ? (busyOn.map { Fleet.waitsWords(agentName, on: $0) } ?? staleWhy ?? "\(agentName) isn't running") : ""))
             }
         }
         .padding(12)

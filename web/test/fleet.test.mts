@@ -1,7 +1,7 @@
 // Docket ids and this hub's own (src/fleet.ts, mirroring src/fleet.rs).
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { docketNumber, isFleetDocket, isOwnDocket, macName, ownPrefix, parseDocketId, penAway, penSaid, setFleet } from "../src/fleet.ts";
+import { composeMode, docketNumber, isFleetDocket, isOwnDocket, macName, ownPrefix, parseDocketId, penAway, penSaid, setFleet, waitsWords } from "../src/fleet.ts";
 import { docketRefAt, docketRefStart } from "../src/markdown.ts";
 import { mateOf, wordlessAsk, type Live } from "../src/api.ts";
 
@@ -158,4 +158,22 @@ test("a pen entry says who moved the pen, where, and what went with it", () => {
     assert.match(said.text, /^handed the pen to The other Mac/);
   }
   assert.equal(penSaid({ to: "s", work: { branch: 5, snapshot: "true" } }).text, "handed the pen to s, with its work on its branch");
+});
+
+test("a message to an agent on another Mac's docket is never queued there", () => {
+  const here = { writer: "mbp", written_here: true };
+  const there = { writer: "studio", written_here: false };
+  for (const st of ["working", "starting", "blocked"]) {
+    assert.equal(composeMode(st, here), "queue", st);
+    assert.equal(composeMode(st, there), "wait", st);
+    // Outside a fleet, or from a hub that doesn't say: as here.
+    assert.equal(composeMode(st, {}), "queue", st);
+  }
+  for (const st of ["idle", "done", undefined, null]) {
+    assert.equal(composeMode(st, here), "send", String(st));
+    assert.equal(composeMode(st, there), "send", String(st));
+  }
+  setFleet({ node: "mbp", prefix: "D", names: { studio: "Mac Studio" } });
+  assert.equal(waitsWords("Claude Code", "studio"), "Claude Code is busy on Mac Studio: message it when its turn ends");
+  setFleet({ names: {} });
 });

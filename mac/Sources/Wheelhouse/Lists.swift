@@ -806,7 +806,11 @@ struct DocketList: View {
             switch press.characters {
             case "j": move(1)
             case "k": move(-1)
-            case "o": if let id = nav.selected(section), let l = store.docket(id)?.live, !l.stale { store.openInRex(id) }
+            case "o":
+                // Another Mac's docket: its screen, here; its pane is that Mac's.
+                if let id = nav.selected(section), let d = store.docket(id), let l = d.live, !l.stale {
+                    if d.penAway == nil { store.openInRex(id) } else { nav.peek(id) }
+                }
             case "s": if let id = nav.selected(section) { statusFor = IdBox(id: id) }
             default: return .ignored
             }
@@ -899,7 +903,7 @@ struct DocketMenu: View {
                     let b = d.blockFor(a)
                     let l = x.live
                     Menu("\(a.label) · \(l.state.word)") {
-                        Button("Open in \(a.runtime)") { store.openInRex(d.id, block: b) }.disabled(l.stale)
+                        if d.penAway == nil { Button("Open in \(a.runtime)") { store.openInRex(d.id, block: b) }.disabled(l.stale) }
                         Button("Peek at Pane") { nav.peek(d.id, block: b) }.disabled(l.stale)
                         if l.state == .blocked, l.short {
                             Divider()
@@ -911,7 +915,7 @@ struct DocketMenu: View {
             }
         } else if let l = d.live {
             Divider()
-            Button("Open in \(d.runtime)") { store.openInRex(d.id) }.disabled(l.stale)
+            if d.penAway == nil { Button("Open in \(d.runtime)") { store.openInRex(d.id) }.disabled(l.stale) }
             Button("Peek at Pane") { nav.peek(d.id) }.disabled(l.stale)
             if l.short {
                 Button("Approve\(l.msg.map { ": \($0.prefix(40))" } ?? "")") { Task { await store.answer(d, approve: true) } }.disabled(l.stale)

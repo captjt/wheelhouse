@@ -61,6 +61,24 @@ export function penAway(d: { writer?: string | null; written_here?: boolean }): 
   return d.written_here === false && typeof d.writer === "string" && d.writer ? d.writer : null;
 }
 
+/**
+ * What a message to an agent in `state` does, on docket `d`: it's sent, or
+ * queued for the turn's end, or, to an agent at work on another Mac (its
+ * pen is there), it waits: that Mac's hub takes one from here only between
+ * turns, never queued (Send now still steers an agent that takes it).
+ */
+export function composeMode(
+  state: string | null | undefined,
+  d: { writer?: string | null; written_here?: boolean },
+): "send" | "queue" | "wait" {
+  if (state !== "working" && state !== "starting" && state !== "blocked") return "send";
+  return penAway(d) ? "wait" : "queue";
+}
+
+/** The box's hint while it waits, for an agent at work on `node`. */
+export const waitsWords = (app: string, node: string): string =>
+  `${app} is busy on ${macName(node)}: message it when its turn ends`;
+
 /** A node's name to show: the Mac's own name as the hub has it ("MacBook Pro"), else its node id. Display only. */
 export const macName = (node: string): string => (node ? (names.get(node) ?? node) : "The other Mac");
 
