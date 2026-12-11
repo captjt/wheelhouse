@@ -205,6 +205,30 @@ See [Build](/features/build/).
 
 See [How teams work](/teams/overview/).
 
+## Two Macs
+
+For [two paired Macs](/fleet/overview/). A Mac is named by its node id.
+
+| Command | What it does |
+| --- | --- |
+| `wh fleet` | The fleet: each Mac, its keys, what this Mac serves, and the other Mac, reached or not |
+| `wh fleet init [--name NAME]` | Make a fleet of this Mac: it holds the root key and writes the fleet log. Once |
+| `wh fleet backup-root FILE` | Seal the root key under a passphrase into FILE, to keep offline. Before adding a Mac |
+| `wh fleet restore-root FILE [--check]` | With `--check`, only say whether the backup opens and which key it is. Without, put the root key back on the Mac that made the fleet |
+| `wh fleet join --url URL` | On the Mac joining: print a pairing code and six words. URL is this Mac's address on your tailnet |
+| `wh fleet add NODE --prefix X --url URL` | On the Mac holding the root key: add the Mac that ran `join`. Asks for the code and for the six words, read off the other Mac's screen. URL is this Mac's address |
+| `wh fleet repos [--mine OWNER]` | This Mac's open dockets by repo, yours apart from the rest, and which are served now |
+| `wh fleet revoke NODE --reason "…"` | On the Mac holding the root key: a Mac gone for good. Shows what it will do and asks you to type NODE (`--yes` skips that). Can't be undone |
+| `wh fleet leave [--drop]` | Stop following the other Mac. `--drop` also takes its dockets out of this Mac's store |
+| `wh pen D-12` | Which Mac writes D-12 now |
+| `wh pen give D-12 [--force] [--without-work]` | Hand its pen, and its work, to the other Mac |
+| `wh pen ask D-12` | Ask the Mac holding its pen for it |
+| `wh pen work D-12 [--retry]` | Where its work is on this Mac; `--retry` takes it in now |
+
+For troubleshooting: `wh fleet sync` asks the other Mac for what's new now,
+and `wh fleet follow DOCKET NODE` follows a docket this Mac stopped
+following (a fork) again. See [How it stays correct](/fleet/correct/#for-troubleshooting).
+
 ## The hub
 
 | Command | What it does |

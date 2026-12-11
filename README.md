@@ -56,6 +56,9 @@ On top of the record, Wheelhouse runs the work you'd otherwise babysit:
 - **Recap.** What happened today, this week, or in 30 days, as a standup
   note, and the tokens all of it took, by provider and model, with what
   they cost at each model's API price.
+- **Two Macs.** Pair the hubs on your laptop and your desktop: one Inbox
+  for both Macs' agents, and a docket handed to the other Mac takes its
+  unpushed commits and uncommitted changes with it.
 - **Teams.** A wheelhouse of wheelhouses: share the dockets you choose
   with your teammates, see who's on each, people and agents alike, and let
   your agents work with theirs across Macs, on one signed record. Your
@@ -225,6 +228,37 @@ you. **What would an agent get for…** shows a question's ranking and where
 the budget cuts. `wh memory import` brings in Claude Code's own memory
 folders. See [docs/memory.md](docs/memory.md).
 
+## Two Macs
+
+Run a hub on each of your Macs, say a MacBook Pro and a Mac Studio, and
+pair them into a **fleet**. There's no server between them: each Mac
+writes its own dockets (`D-12` on one, `S-7` on the other) and follows the
+other's over Tailscale, read only, checking every entry's signature.
+
+- **Pair them once.** `wh fleet init` on one Mac, back up its root key
+  with `wh fleet backup-root`, then `wh fleet join` on the other and `wh
+  fleet add` here, typing the six words the other Mac shows.
+- **Serve what you choose.** `fleet.serve` names the repos whose dockets
+  the other Mac copies: memory only until you say more.
+- **One Inbox.** The other Mac's agents' prompts and questions show in
+  yours, answered from here when it allows (`fleet.answer`), and your phone
+  can hear both Macs through one (`fleet.phone_origin`). A Mac that's
+  asleep shows as asleep, with nothing to press.
+- **The pen.** One Mac writes a docket at a time. `wh pen give D-12` hands
+  it to the other Mac with its work, in a worktree of its own there;
+  `wh pen ask D-12` brings it back.
+
+<table>
+  <tr>
+    <td><img src="docs/images/fleet-inbox-light.png" alt="The Inbox on the MacBook Pro: the Mac Studio's agent asks to run the catalog import's tests, with Approve and Deny, and another asks a question, each marked Mac Studio"></td>
+    <td><img src="docs/images/fleet-pen-away-dark.png" alt="A docket in dark mode on the MacBook Pro: on Mac Studio's pen, with Ask for it, as the agent on the Mac Studio works it"></td>
+  </tr>
+</table>
+
+[getwheelhouse.dev/fleet/overview](https://getwheelhouse.dev/fleet/overview/)
+is the guide, and [docs/fleet.md](docs/fleet.md) is the design and the
+protocol.
+
 ## Teams
 
 A **workspace** joins each engineer's own Wheelhouse into one: a wheelhouse
@@ -377,6 +411,8 @@ approved: agents' panes have no GitHub token, and their pushes fail.
 | `wh start [--codex\|--agy\|--pi] [-C DIR] [--docket D-4] [--host rex:studio] "prompt"` | Start an agent on a new docket, or on one you have (beside any agents already on it), in Rex (or Herdr, with `runtime` set); `--host` starts it on a Rex host or Herdr machine, with `-C` a folder there |
 | `wh join D-4 [--role R]`, `wh leave` | From an agent's pane: put it on a docket beside the agents there, or take it off its docket |
 | `wh send --to ADDR "text"`, `wh reply N "text"`, `wh whoami`, `wh name NAME` | From an agent's pane, in either runtime: message another agent (`api/builder`, `reviewer`, `herdr:wheelhouse/D-12`, `herdr:t2h`), every agent on a docket (`@D-12`), or you (`--to me`); answer; where you are; name your pane |
+| `wh fleet`, `wh fleet init\|backup-root\|restore-root\|join\|add\|repos\|revoke\|leave` | Your two Macs as one fleet: pair them, choose what each serves, and remove a Mac gone for good ([docs/fleet.md](docs/fleet.md)) |
+| `wh pen D-4`, `wh pen give\|ask\|work D-4` | Which Mac writes a docket; hand it, and its work, to the other Mac, or ask for it back |
 | `wh team`, `wh team create\|invite\|join\|members\|share\|people\|trust\|role\|remove\|leave\|send\|drop\|sync\|follow` | Your workspace, and everything a team does with it ([docs/teams-guide.md](docs/teams-guide.md#commands)) |
 | `wh new --team "title"`, `wh serve --workspace`, `wh up --workspace` | Open a docket shared from the start; run a workspace hub |
 | `wh open [D-4]` | Open a docket (or the Inbox) in Wheelhouse.app, or the web app without it |
