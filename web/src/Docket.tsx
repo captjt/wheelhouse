@@ -7,6 +7,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { docketFrom } from "./hubs.ts";
 import { Person, PersonDot } from "./Team";
 import {
   agentLabel,
@@ -2825,7 +2826,10 @@ const Composer = forwardRef<
   const warn =
     (text.trim()
       ? composeWarning(payload, d, (a) => staleReason(hub.state, a.live))
-      : null) ?? (busyOn ? { text: waitsWords(targetName, busyOn), blocked: true } : null);
+      : null) ??
+    (busyOn ? { text: waitsWords(targetName, busyOn), blocked: true } : null) ??
+    // Images are kept by the hub this app came from: another Mac's agent can't open them yet.
+    (tray.length && docketFrom(d.id) ? { text: "Images can't go to another Mac's docket from this app yet: send the words alone, or send it from that Mac's own app.", blocked: true } : null);
   useEffect(() => {
     const done = (e: Event) =>
       (e as CustomEvent<string>).detail === d.id &&

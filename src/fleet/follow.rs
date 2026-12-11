@@ -406,6 +406,11 @@ async fn pass(shared: &Shared, node: &str) -> Result<()> {
         if h["phone_origin"] != page["phone_origin"] {
             return Ok(());
         }
+        // Its app's address moved (Tailscale named the Mac): hello again,
+        // so this Mac answers the phone's app from the right address.
+        if page.get("web").is_some() && h["web"] != page["web"] {
+            return Ok(());
+        }
     }
 }
 

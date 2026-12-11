@@ -25,6 +25,7 @@ import {
 import { ago, go, lastList, useClock, useHub } from "./live";
 import { useKeys, useMenu, usePhone, useToast, type MenuItem } from "./ui";
 import { LargeTitle, SwipeRow, type SwipeAction } from "./mobile";
+import { AwayMacs } from "./Away";
 import { StaleChip, focusHere, usePane } from "./Pane";
 import { DisplayMenu, type DisplayViewOverride } from "./Display";
 import {
@@ -241,6 +242,7 @@ function DocketCollection({
         <DisplayMenu showLayout showGrouping showOrdering showFields viewOverride={viewOverride} />
       </header>
       <LargeTitle title={title} count={sorted.length} />
+      <AwayMacs />
       {subbar}
 
       {!hub.state ? (

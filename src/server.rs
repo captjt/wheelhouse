@@ -143,7 +143,7 @@ pub fn router(shared: Shared) -> Router {
         .merge(crate::fleet::api::routes())
         .fallback(asset)
         .layer(middleware::from_fn(etag))
-        .layer(middleware::from_fn(guard))
+        .layer(middleware::from_fn_with_state(shared.clone(), guard))
         .with_state(shared)
 }
 
@@ -234,8 +234,9 @@ async fn owner_only(State(shared): State<Shared>, mut req: Request, next: Next) 
 
 // ---- the guard ----
 
-/// Our own host names only (DNS rebinding), and no cross-site writes.
-async fn guard(req: Request, next: Next) -> Response {
+/// Our own host names only (DNS rebinding), and no cross-site writes but
+/// another fleet member's app's (`fleet::web`), on the routes it needs.
+async fn guard(State(shared): State<Shared>, req: Request, next: Next) -> Response {
     let via_tailnet = req.extensions().get::<ViaTailnet>().is_some();
     let h = req.headers();
     if !host_ok(h, via_tailnet) {
@@ -244,10 +245,67 @@ async fn guard(req: Request, next: Next) -> Response {
     // A peer's call is signed by its hub key, checked on every route
     // (`fleet::api`): it's never a browser's, so carries no site to check.
     let peer = req.uri().path().starts_with("/fleet/v1/");
-    if req.method() != Method::GET && req.method() != Method::HEAD && !peer && !same_site(h) {
+    // The phone's one app, at another Mac's address (fleet phase 8): that
+    // exact address, as a live member's hello names it, and only on what a
+    // docket's page and the Inbox call. Anything else is as it always was.
+    // Only through the tailnet listener, past its owner check (a stand-in's loopback aside).
+    let cross = if peer || !(via_tailnet || crate::fleet::web::loopback_ok()) { None } else { member_app(&shared, &req) };
+    if let Some(origin) = &cross
+        && req.method() == Method::OPTIONS
+    {
+        return preflight(origin);
+    }
+    let h = req.headers();
+    let writes_ok = same_site(h) || (cross.is_some() && h.get("x-wheelhouse").is_some());
+    if req.method() != Method::GET && req.method() != Method::HEAD && !peer && !writes_ok {
         return (StatusCode::FORBIDDEN, "cross-site request refused").into_response();
     }
-    next.run(req).await
+    let api = req.uri().path().starts_with("/api/");
+    let mut res = next.run(req).await;
+    let rh = res.headers_mut();
+    if api {
+        // An answer that differs by who asks is never taken for another's.
+        rh.append(header::VARY, axum::http::HeaderValue::from_static("Origin"));
+    }
+    if let Some(origin) = cross
+        && let Ok(v) = axum::http::HeaderValue::from_str(&origin)
+    {
+        rh.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, v);
+        rh.insert(header::ACCESS_CONTROL_EXPOSE_HEADERS, axum::http::HeaderValue::from_static("ETag"));
+    }
+    res
+}
+
+/// The origin of a browser call from another fleet member's app that this
+/// hub answers: one a live member's hello names exactly, to a route
+/// `fleet::web::cross_ok` lets through (for a preflight, the method it
+/// asks for). `None` for anything else, the hub's own app included.
+fn member_app(shared: &Shared, req: &Request) -> Option<String> {
+    let h = req.headers();
+    let origin = h.get(header::ORIGIN)?.to_str().ok()?;
+    // Its own app is same-site, as before; a name no member could have isn't looked up.
+    if same_origin(h, origin) || !crate::fleet::web::origin_ok(origin, true) {
+        return None;
+    }
+    let method = if req.method() == Method::OPTIONS { h.get(header::ACCESS_CONTROL_REQUEST_METHOD)?.to_str().ok()?.parse::<Method>().ok()? } else { req.method().clone() };
+    if !crate::fleet::web::cross_ok(&method, req.uri().path()) {
+        return None;
+    }
+    crate::fleet::web::allowed(&shared.lock()).into_iter().find(|o| o == origin)
+}
+
+/// A preflight from a member's app: that origin alone, the methods and
+/// headers the app sends, no credentials.
+fn preflight(origin: &str) -> Response {
+    let Ok(o) = axum::http::HeaderValue::from_str(origin) else { return (StatusCode::FORBIDDEN, "cross-site request refused").into_response() };
+    let mut r = StatusCode::NO_CONTENT.into_response();
+    let h = r.headers_mut();
+    h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, o);
+    h.insert(header::ACCESS_CONTROL_ALLOW_METHODS, axum::http::HeaderValue::from_static("GET, POST"));
+    h.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, axum::http::HeaderValue::from_static("content-type, x-wheelhouse"));
+    h.insert(header::ACCESS_CONTROL_MAX_AGE, axum::http::HeaderValue::from_static("600"));
+    h.insert(header::VARY, axum::http::HeaderValue::from_static("Origin, Access-Control-Request-Method, Access-Control-Request-Headers"));
+    r
 }
 
 /// Set on requests that came through the tailnet listener, after the owner check.
@@ -272,6 +330,11 @@ fn same_site(h: &HeaderMap) -> bool {
         return false;
     }
     let Some(origin) = h.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else { return true };
+    same_origin(h, origin)
+}
+
+/// Whether `origin` is this host's own: the app this hub serves.
+fn same_origin(h: &HeaderMap, origin: &str) -> bool {
     let host = h.get("x-forwarded-host").or_else(|| h.get(header::HOST)).and_then(|v| v.to_str().ok()).unwrap_or("");
     let origin_host = origin.split_once("://").map_or(origin, |(_, rest)| rest);
     origin_host.eq_ignore_ascii_case(host)
@@ -461,6 +524,10 @@ async fn state(State(shared): State<Shared>, axum::extract::Query(q): axum::extr
     // Each Mac's name, as both apps show it ("on Mac Studio's pen"): a
     // peer's as its hello said, this Mac's its computer name, else the node id.
     fleet["names"] = Value::Object(crate::fleet::link::mac_names(&core));
+    // The phone's one app (fleet phase 8): its address, when this hub is the
+    // phone's origin. Only an app loaded from there reads the other Macs.
+    let origin = core.link.phone_origin.is_some() && core.link.phone_origin.as_deref() == core.fleet.node();
+    fleet["phone_app"] = json!(if origin { crate::fleet::web::own_web(&core) } else { None });
     drop(core);
     // Off the hub's lock: what changed, and the answer's text.
     for (k, v) in &parts {
@@ -3281,7 +3348,7 @@ async fn events(State(shared): State<Shared>, axum::extract::Query(q): axum::ext
 
 // ---- the web app ----
 
-async fn asset(uri: Uri) -> Response {
+async fn asset(State(shared): State<Shared>, uri: Uri) -> Response {
     let path = uri.path().trim_start_matches('/');
     if path.starts_with("api/") {
         return (StatusCode::NOT_FOUND, "not found").into_response();
@@ -3295,7 +3362,7 @@ async fn asset(uri: Uri) -> Response {
         let safe = !path.split('/').any(|p| p == ".." || p.starts_with('.'));
         let file = if safe && !path.is_empty() && dir.join(path).is_file() { dir.join(path) } else { dir.join("index.html") };
         return match tokio::fs::read(&file).await {
-            Ok(bytes) => page(&file.to_string_lossy(), "no-cache", bytes),
+            Ok(bytes) => page(&file.to_string_lossy(), "no-cache", bytes, &shared),
             Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{}: {e}", file.display())).into_response(),
         };
     }
@@ -3305,22 +3372,27 @@ async fn asset(uri: Uri) -> Response {
     let name = file.path().to_string_lossy();
     // Built assets have hashed names and never change; the page always might.
     let cache = if name.starts_with("assets/") { "public, max-age=31536000, immutable" } else { "no-cache" };
-    page(&name, cache, file.contents().to_vec())
+    page(&name, cache, file.contents().to_vec(), &shared)
 }
 
 /// The app's own scripts and nothing else run in it; no other site can
 /// frame it (a click on Approve or Post is always yours); the files agents
-/// keep open only in sandboxed frames of their own.
+/// keep open only in sandboxed frames of their own. In a fleet it may also
+/// connect to each other Mac's app address, exactly (`fleet::web::csp`);
+/// this is that policy with none.
+#[cfg_attr(not(test), allow(dead_code))]
 const APP_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; \
      font-src 'self' data:; connect-src 'self'; frame-src 'self'; worker-src 'self'; manifest-src 'self'; \
      object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
-fn page(name: &str, cache: &'static str, bytes: Vec<u8>) -> Response {
+fn page(name: &str, cache: &'static str, bytes: Vec<u8>, shared: &Shared) -> Response {
     let ty = mime_of(name);
     let mut r = ([(header::CONTENT_TYPE, ty), (header::CACHE_CONTROL, cache), (header::X_CONTENT_TYPE_OPTIONS, "nosniff")], bytes).into_response();
     if ty.starts_with("text/html") {
+        let csp = crate::fleet::web::csp(&shared.lock());
+        let Ok(csp) = axum::http::HeaderValue::from_str(&csp) else { return (StatusCode::INTERNAL_SERVER_ERROR, "the app's policy didn't make a header").into_response() };
         let h = r.headers_mut();
-        h.insert(header::CONTENT_SECURITY_POLICY, axum::http::HeaderValue::from_static(APP_CSP));
+        h.insert(header::CONTENT_SECURITY_POLICY, csp);
         h.insert(header::X_FRAME_OPTIONS, axum::http::HeaderValue::from_static("DENY"));
         h.insert(header::REFERRER_POLICY, axum::http::HeaderValue::from_static("same-origin"));
     }
@@ -4693,5 +4765,169 @@ mod tests {
             assert_eq!(res.status(), StatusCode::BAD_REQUEST, "expected 400 for {body}");
         }
         assert!(!marker.exists(), "validation must never execute API-supplied Lua");
+    }
+
+    /// The phone's one app (fleet phase 8): another Mac's app gets this
+    /// hub's answers only from its exact address, as a live member's hello
+    /// names it, on the routes the table lets through; every other origin
+    /// (a third Mac's, `null`, a lookalike, a revoked member's) is refused
+    /// exactly as before, preflight included.
+    #[tokio::test]
+    async fn another_macs_app_is_answered_only_from_its_exact_address() {
+        use crate::fleet::roster::tests::Log;
+        use crate::record::Key;
+        const MBP: &str = "https://mbp.tail1.ts.net:7500";
+        let mut core = crate::hub::test_core();
+        core.tailnet_owner = Some("you@example.com".into());
+        core.tailnet_host = Some("studio.tail1.ts.net".into());
+        let me = crate::fleet::Settings { node: Some("studio".into()), prefix: Some("S".into()), ..Default::default() };
+        core.fleet = crate::fleet::resolve(&me, &crate::fleet::Recorded::default()).unwrap();
+        // This hub pushes through mbp: mbp's app, the phone's one, is answered here.
+        core.link.phone_origin = Some("mbp".into());
+        let (mut log, _) = Log::fleet(&[("mbp", "owner", &Key::generate("owner")), ("mbp", "hub", &Key::generate("hub"))]);
+        log.push("node", json!({ "node": "studio", "prefix": "S", "added_by": "root" })).unwrap();
+        log.push("node", json!({ "node": "old", "prefix": "O", "added_by": "root" })).unwrap();
+        log.push("node", json!({ "node": "mini", "prefix": "M", "added_by": "root" })).unwrap();
+        core.link.roster = Some(log.roster.clone());
+        let peer = |node: &str, web: &str| crate::fleet::store::Peer {
+            node: node.into(),
+            url: format!("https://{node}.tail1.ts.net:7500"),
+            journal_id: None,
+            cursor: 0,
+            hello: Some(json!({ "node": node, "web": web })),
+            skew_ms: None,
+            last_ok: None,
+            last_error: None,
+        };
+        crate::fleet::store::peer_put(core.store.conn(), &peer("mbp", MBP)).unwrap();
+        // A member revoked: what its hello said no longer counts.
+        crate::fleet::store::peer_put(core.store.conn(), &peer("old", "https://old.tail1.ts.net:7500")).unwrap();
+        core.link.roster.as_mut().unwrap().nodes.get_mut("old").unwrap().revoked_at = Some("2026-12-10T12:00:00.000Z".into());
+        let shared = Shared::new(core);
+        let local = router(shared.clone());
+        let tailnet = router(shared.clone()).layer(middleware::from_fn_with_state(shared.clone(), owner_only));
+        let call = |app: &Router, method: &str, uri: &str, origin: &str, extra: &[(&str, &str)]| {
+            // The loopback listener answers only loopback names; the tailnet one, its tailnet name.
+            let host = if std::ptr::eq(app, &local) { "127.0.0.1:7500" } else { "studio.tail1.ts.net:7500" };
+            let mut req = HttpRequest::builder().method(method).uri(uri).header("host", host).header("tailscale-user-login", "you@example.com");
+            if !origin.is_empty() {
+                req = req.header("origin", origin);
+            }
+            for (k, v) in extra {
+                req = req.header(*k, *v);
+            }
+            app.clone().oneshot(req.body(Body::from(if method == "POST" { "{}" } else { "" })).unwrap())
+        };
+        let acao = |r: &Response| r.headers().get("access-control-allow-origin").map(|v| v.to_str().unwrap().to_string());
+        let pre = [("access-control-request-method", "POST"), ("access-control-request-headers", "content-type,x-wheelhouse")];
+        let write = [("x-wheelhouse", "web"), ("content-type", "application/json")];
+
+        // The member's app: preflight, read, write, each naming its one origin.
+        let r = call(&tailnet, "OPTIONS", "/api/dockets/D-1/approve", MBP, &pre).await.unwrap();
+        assert_eq!((r.status(), acao(&r).as_deref()), (StatusCode::NO_CONTENT, Some(MBP)));
+        assert_eq!(r.headers()["access-control-allow-methods"], "GET, POST");
+        assert_eq!(r.headers()["access-control-allow-headers"], "content-type, x-wheelhouse");
+        assert!(r.headers().get("access-control-allow-credentials").is_none(), "never credentials");
+        let r = call(&tailnet, "GET", "/api/state", MBP, &[]).await.unwrap();
+        assert_eq!((r.status(), acao(&r).as_deref()), (StatusCode::OK, Some(MBP)));
+        assert!(r.headers().get_all("vary").iter().any(|v| v == "Origin"));
+        assert_eq!(r.headers()["access-control-expose-headers"], "ETag");
+        let r = call(&tailnet, "POST", "/api/dockets/D-1/note", MBP, &write).await.unwrap();
+        assert_ne!(r.status(), StatusCode::FORBIDDEN, "a write from the member's app goes through the guard");
+        assert_eq!(acao(&r).as_deref(), Some(MBP));
+        // Every route on the table is one the hub has, with that method:
+        // not a 405, nor the router's own empty 404.
+        for (m, pat) in crate::fleet::web::CROSS {
+            if *pat == "/api/events" {
+                continue;
+            }
+            let uri = pat.replace("{id}", "D-1").replace("{n}", "1").replace("{digest}", &"a".repeat(64));
+            let r = call(&tailnet, m, &uri, MBP, if *m == "POST" { &write[..] } else { &[] }).await.unwrap();
+            let status = r.status();
+            assert_eq!(acao(&r).as_deref(), Some(MBP), "{m} {uri}");
+            let body = axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap();
+            assert!(status != StatusCode::METHOD_NOT_ALLOWED && !(status == StatusCode::NOT_FOUND && body.is_empty()), "{m} {pat}: no such route ({status})");
+        }
+        // Still the x-wheelhouse header on a write, from any origin.
+        let r = call(&tailnet, "POST", "/api/dockets/D-1/note", MBP, &[("content-type", "application/json")]).await.unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        // The owner check comes first, preflight and all.
+        let mut req = HttpRequest::builder()
+            .method("OPTIONS")
+            .uri("/api/state")
+            .header("host", "studio.tail1.ts.net:7500")
+            .header("origin", MBP)
+            .header("tailscale-user-login", "mallory@example.com");
+        for (k, v) in pre {
+            req = req.header(k, v);
+        }
+        let r = tailnet.clone().oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!((r.status(), acao(&r)), (StatusCode::FORBIDDEN, None));
+        // Off the table, even from the member's app: refused as before.
+        for (m, uri) in [("POST", "/api/settings"), ("POST", "/api/share"), ("POST", "/api/dockets/D-1/pen"), ("POST", "/api/hub/stop")] {
+            let r = call(&tailnet, "OPTIONS", uri, MBP, &pre).await.unwrap();
+            assert_eq!((r.status(), acao(&r)), (StatusCode::FORBIDDEN, None), "{m} {uri}");
+            let r = call(&tailnet, m, uri, MBP, &write).await.unwrap();
+            assert_eq!((r.status(), acao(&r)), (StatusCode::FORBIDDEN, None), "{m} {uri}");
+        }
+        let r = call(&tailnet, "GET", "/api/settings", MBP, &[]).await.unwrap();
+        assert_eq!(acao(&r), None, "a read off the table carries no allow");
+
+        // Anyone else: a third Mac, null, a lookalike, a revoked member, the same name on another port or scheme.
+        for other in [
+            "https://other.tail1.ts.net:7500",
+            "null",
+            "https://mbp.tail1.ts.net.evil.example",
+            "https://mbp.tail1.ts.net.evil.example:7500",
+            "https://old.tail1.ts.net:7500",
+            "https://mbp.tail1.ts.net:7501",
+            "https://mbp.tail1.ts.net",
+            "http://mbp.tail1.ts.net:7500",
+            "https://MBP.tail1.ts.net:7500",
+        ] {
+            for app in [&local, &tailnet] {
+                let r = call(app, "OPTIONS", "/api/dockets/D-1/approve", other, &pre).await.unwrap();
+                assert_eq!((r.status(), acao(&r)), (StatusCode::FORBIDDEN, None), "{other}: preflight");
+                let r = call(app, "POST", "/api/dockets/D-1/approve", other, &write).await.unwrap();
+                assert_eq!((r.status(), acao(&r)), (StatusCode::FORBIDDEN, None), "{other}: a write");
+                let r = call(app, "GET", "/api/state", other, &[]).await.unwrap();
+                assert_eq!((r.status(), acao(&r)), (StatusCode::OK, None), "{other}: a read runs, and the browser can't read it");
+            }
+        }
+
+        // This hub isn't the phone's origin: its app reads no other Mac.
+        let r = call(&tailnet, "GET", "/", "", &[]).await.unwrap();
+        assert_eq!(r.headers()["content-security-policy"], APP_CSP);
+        // As the origin, with mbp pushing through it: its app connects to mbp's address exactly, and no other.
+        shared.lock().link.phone_origin = Some("studio".into());
+        let mut said = peer("mbp", MBP);
+        said.hello = Some(json!({ "node": "mbp", "web": MBP, "phone_origin": "studio" }));
+        crate::fleet::store::peer_put(shared.lock().store.conn(), &said).unwrap();
+        let r = call(&tailnet, "GET", "/", "", &[]).await.unwrap();
+        let csp = r.headers()["content-security-policy"].to_str().unwrap().to_string();
+        assert!(csp.contains(&format!("connect-src 'self' {MBP};")), "{csp}");
+        assert!(!csp.contains("old.tail1") && csp.contains("script-src 'self';") && !csp.contains('*'), "{csp}");
+
+        // A live member that isn't the phone's origin: its app isn't answered.
+        const MINI: &str = "https://mini.tail1.ts.net:7500";
+        crate::fleet::store::peer_put(shared.lock().store.conn(), &peer("mini", MINI)).unwrap();
+        let r = call(&tailnet, "OPTIONS", "/api/dockets/D-1/approve", MINI, &pre).await.unwrap();
+        assert_eq!((r.status(), acao(&r)), (StatusCode::FORBIDDEN, None), "not the origin");
+        // The origin's hello naming a host on another tailnet (a Funnel's): refused.
+        const AWAY: &str = "https://mbp.tail9.ts.net:7500";
+        crate::fleet::store::peer_put(shared.lock().store.conn(), &peer("mbp", AWAY)).unwrap();
+        let r = call(&tailnet, "OPTIONS", "/api/dockets/D-1/approve", AWAY, &pre).await.unwrap();
+        assert_eq!((r.status(), acao(&r)), (StatusCode::FORBIDDEN, None), "another tailnet");
+        crate::fleet::store::peer_put(shared.lock().store.conn(), &peer("mbp", MBP)).unwrap();
+        // On the loopback listener (no owner check there), no member's app at all.
+        let r = call(&local, "OPTIONS", "/api/dockets/D-1/approve", MBP, &pre).await.unwrap();
+        assert_eq!((r.status(), acao(&r)), (StatusCode::FORBIDDEN, None), "loopback");
+
+        // The member leaves: its address is refused at once, its policy gone.
+        crate::fleet::store::peer_remove(shared.lock().store.conn(), "mbp").unwrap();
+        let r = call(&tailnet, "OPTIONS", "/api/dockets/D-1/approve", MBP, &pre).await.unwrap();
+        assert_eq!((r.status(), acao(&r)), (StatusCode::FORBIDDEN, None), "left");
+        let r = call(&tailnet, "GET", "/", "", &[]).await.unwrap();
+        assert_eq!(r.headers()["content-security-policy"], APP_CSP, "no member, the policy as it ever was");
     }
 }

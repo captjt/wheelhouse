@@ -1139,6 +1139,8 @@ mod fleet_tests {
         crate::fleet::link::learn_repos(&shared).await;
         assert!(served(&d_mine), "captjt/tool, under captjt/*");
         assert_eq!(items(), 1);
+        // How many it doesn't serve, never which: the phone's app counts them.
+        assert_eq!(crate::fleet::presence::own(&shared.lock(), &Value::Null).unwrap()["unserved"], 4);
         for d in [&d_work, &d_plain, &d_bare, &d_host] {
             assert!(!served(d), "{d}");
         }

@@ -73,6 +73,8 @@ pub struct Link {
     pub phone_origin: Option<String>,
     /// This Mac's own name (its computer name), said in `hello`.
     pub computer_name: Option<String>,
+    /// The sealed push relay: the origin's phones, and what's held for its window.
+    pub relay: super::relay::Relay,
     /// The pushes each peer sent through this hub lately (as the phone's origin).
     pub pushes_by: BTreeMap<String, std::collections::VecDeque<std::time::Instant>>,
     /// Each peer's agents this Mac said wait on you, by pane: their state
@@ -1136,6 +1138,11 @@ pub fn hello(core: &Core) -> Result<Value> {
         // Where its pushes go: the other Mac stops pushing its dockets only
         // once it says they go through the same phone's origin.
         "phone_origin": core.link.phone_origin,
+        // Its app's address: the other Mac answers a browser from it
+        // (fleet phase 8: one app on the phone), and only from it.
+        "web": super::web::own_web(core),
+        // It seals its pushes for the phone, and passes a peer's on unread.
+        "relay": super::web::RELAY,
         "journal_id": fs::journal_id(conn)?,
         "journal": fs::journal_head(conn)?,
         "log": r.seq,

@@ -6,6 +6,19 @@
 self.addEventListener("install", () => self.skipWaiting());
 self.addEventListener("activate", (e) => e.waitUntil(self.clients.claim()));
 
+// Where a push opens: a path in this app, never another site. A push
+// another Mac sealed for the phone passes the phone's origin unread
+// (docs/fleet.md, "One app on the phone"), so it's checked here.
+const inApp = (u) => {
+  if (typeof u !== "string" || !u.startsWith("/") || u.startsWith("//") || u.includes("\\") || u.length > 200) return "/";
+  try {
+    return new URL(u, self.location.origin).origin === self.location.origin ? u : "/";
+  } catch {
+    return "/";
+  }
+};
+const text = (v, n) => (typeof v === "string" ? v.slice(0, n) : "");
+
 self.addEventListener("push", (e) => {
   let d = {};
   try {
@@ -13,11 +26,12 @@ self.addEventListener("push", (e) => {
   } catch {
     d = { body: e.data && e.data.text() };
   }
+  if (!d || typeof d !== "object") d = {};
   e.waitUntil(
-    self.registration.showNotification(d.title || "Wheelhouse", {
-      body: d.body || "",
-      tag: d.tag,
-      data: { url: d.url || "/" },
+    self.registration.showNotification(text(d.title, 200) || "Wheelhouse", {
+      body: text(d.body, 2000),
+      tag: text(d.tag, 200) || undefined,
+      data: { url: inApp(d.url) },
       icon: "/icon-192.png",
       badge: "/icon-192.png",
     }),
@@ -26,7 +40,7 @@ self.addEventListener("push", (e) => {
 
 self.addEventListener("notificationclick", (e) => {
   e.notification.close();
-  const url = (e.notification.data && e.notification.data.url) || "/";
+  const url = inApp(e.notification.data && e.notification.data.url);
   e.waitUntil(
     (async () => {
       const wins = await self.clients.matchAll({ type: "window", includeUncontrolled: true });

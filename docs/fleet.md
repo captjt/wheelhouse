@@ -826,8 +826,9 @@ only that Mac's app: the Studio is the phone's origin.
   phones, as before. When the Studio took it and didn't answer, or says
   a push service may have it (asked, with no answer), it doesn't: a push
   twice is worse than one late. A docket it doesn't serve
-  the Studio (a work repo's) is pushed only from the MacBook Pro: so
-  keep its app on the phone too.
+  the Studio (a work repo's) is pushed only from the MacBook Pro.
+  Once both run phase 8 (below), neither falls back: the phone has only
+  the Studio's app, and a docket the Studio isn't served goes sealed.
 - **Each push from one Mac.** A Mac doesn't push about another Mac's
   dockets: that Mac pushes them itself, through the origin.
 - **A Mac gone quiet.** When a Mac the origin heard from goes quiet for
@@ -848,6 +849,121 @@ For tests only, `WH_PUSH_SINK` (an absolute path, read from the
 environment, never from settings) writes each push there as a line of
 JSON and contacts no push service; with it set, pushes go on under
 `WH_NOTIFY=off`, while Mac notifications stay off.
+
+## One app on the phone
+
+Phase 8: the phone keeps one Wheelhouse app, the phone origin's (the
+Studio's). That one app shows and answers every Mac's dockets, and
+every push comes through it. When the Studio is off, the app doesn't
+load: there's no copy kept offline and no other Mac to fall back to.
+
+- **Each hub names its app's address** in its `hello`: `web`, its
+  tailnet name on port 7500 (`https://studio-rex.tail0.ts.net:7500`),
+  and `relay: 1` when it passes sealed pushes on. It's said again at
+  once when it changes, like `phone_origin`.
+- **The app calls each Mac at its own address** for that Mac's
+  dockets: the list, a docket's page and record, `/api/events`, and
+  answers (approve, deny, send, notes, picks, a message's reply). The
+  MacBook Pro's hub answers a browser at another address only when that
+  address is the exact `web` of its phone origin (`fleet.phone_origin`),
+  a member whose node isn't revoked, on this Mac's own tailnet (never a
+  name on another), and only through the tailnet listener, past its
+  owner check: no wildcard, no `null`, no credentials, and only `GET`,
+  `HEAD`, `POST` and the preflight. Each answer names that one origin
+  (`Access-Control-Allow-Origin`, with `Vary: Origin`). Writes still
+  need the `x-wheelhouse` header, which a plain form can't send, and the
+  tailnet's owner check runs on every call, preflight included. The
+  Studio, as the origin, answers no other Mac's app.
+- **That app answers as this Mac's own does.** `fleet.answer` is about
+  another *hub* answering this Mac's agents for you (phase 5); the
+  phone's app at the origin's address calls this Mac's hub itself, as
+  you, so `fleet.answer` doesn't gate it. Setting `fleet.phone_origin`
+  to a Mac is trusting that Mac's app with this one's dockets.
+- **Only a docket's reads and answers.** One table in
+  `src/fleet/web.rs` (`CROSS`) lists every path another Mac's app may
+  call, and the app keeps a copy it routes by (`web/src/hubs.ts`); a
+  test keeps the two equal. Settings, the pen, Linear, calls, proposals,
+  running a docket's checks, PR comments, files and the record's export
+  answer only the Mac's own app. A message with images to another Mac's
+  agent is refused in the app, saying so, and its intent takes no pasted
+  image: images are kept by the hub the app came from. On a docket the
+  origin holds no copy of, its file links and export lead nowhere yet:
+  open them in that Mac's own app. A test fails when the app calls a docket or message path that's
+  in neither list. A revoked or removed member is refused from its
+  next call; a browser may keep a preflight it already has for up to 10
+  minutes, but every call it makes is checked again.
+- **The app's `connect-src`**, on the origin, names each other Mac's
+  address it reads (one that says it pushes through the origin), exactly;
+  on any other Mac it's `'self'` only, as before. Nothing else in the
+  policy changes.
+- **One docket, once.** The Studio holds copies of what the MacBook Pro
+  serves it; the app shows each docket from the Mac that wrote it while
+  that Mac answers, and its asks and agents only from there. What another
+  Mac's hub says is checked: only its own dockets (its prefix) or one
+  whose pen the Studio says it holds, each in the shape the app shows.
+- **Only that app reads the others**: loaded from the origin's `web`
+  (`/api/state`'s `fleet.phone_app`). The same hub's app on loopback, or
+  another Mac's app, shows its own hub only, as before.
+- **A Mac that's away** is named at the top of the Inbox and the lists,
+  as Recap names it: "MacBook Pro asleep since 9:12: 4 dockets not
+  shown". The dockets it serves the Studio still show, from the
+  Studio's copy; the rest are a count from its last `/fleet/v1/presence`
+  (`unserved`). A Mac on an older build ("runs an older build of
+  Wheelhouse") or one that won't answer the app ("isn't answering this
+  app": a new build that hasn't its tailnet name yet, too) is named the
+  same way.
+
+### Sealed pushes
+
+For a docket the MacBook Pro doesn't serve the Studio, the Studio must
+not see its words, and the MacBook Pro has no push key of the Studio's.
+So the MacBook Pro seals each push for each phone (RFC 8291, as a push
+service would get it) and the Studio passes the sealed bytes on:
+
+1. The MacBook Pro asks the Studio's `/fleet/v1/phones` (signed) for
+   its phones: an id for each (the first 16 bytes of a hash of its
+   address) and its public keys. Never the address itself.
+2. It seals the push (title, body, where it opens) for each phone, and
+   posts them to `/fleet/v1/push/sealed`. The Studio checks each is one
+   aes128gcm record of at most 4096 bytes, signs the call to the push
+   service with its own key, and sends it.
+3. The Studio refuses it unless it's the phone origin and the MacBook
+   Pro said it pushes through it, while its notifications are off, and
+   past 5 in 30 seconds. A phone the Studio no longer has comes back
+   as `stale`: the MacBook Pro asks for the phones once more and seals
+   for the new ones, once (counted in its window too).
+4. Over 5 in 30 seconds, or refused for that, the MacBook Pro holds what
+   it would have sent and, when the window opens, sends one: "MacBook
+   Pro: 3 asks waiting" ("notifications" when not all were asks).
+   Refused as not ready yet (409: the Studio hasn't heard it pushes
+   through it, after a restart, say), it's held the same way, for up to
+   3 windows, then dropped, said in the log and counted. Nothing is
+   dropped silently. A push about a docket it serves the Studio that the
+   Studio refuses as it is (too many, not ready, its copy not in yet)
+   goes sealed instead, the same way. When a held one goes, a phone the
+   first try reached may get it twice, once as itself and once in the
+   combined push (its count includes it).
+
+The MacBook Pro seals only once the Studio says both that it relays
+(`relay: 1`) and that it's the phone origin: set on the MacBook Pro
+first, its pushes go as before until then.
+
+The MacBook Pro never pushes to its own subscriptions while the Studio
+relays. Settings → Notifications on the MacBook Pro says they're unused;
+nothing removes them for you.
+
+### Moving the phone to one app
+
+1. Set `fleet.phone_origin` to `studio` on both Macs (above), and run
+   this build on both.
+2. On the phone, open the Studio's app and turn on notifications there.
+3. Remove the MacBook Pro's app from the phone.
+4. On the MacBook Pro, Settings → Notifications: unsubscribe the
+   phones listed there.
+
+For tests only, `WH_FLEET_WEB` (read from the environment) stands in for
+a hub's `web`: a loopback address (`http://127.0.0.1:7600`), which a hub
+then also takes from another member. Never set it on a real Mac.
 
 ## Leaving
 
