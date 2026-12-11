@@ -76,7 +76,7 @@ as() { # name command...
   ${exec_as:+exec} env HOME="$h/home" WH_STATE="$h/state" WH_SOCKET="$(cat "$h/sock")" WH_HTTP="127.0.0.1:$(cat "$h/port")" \
     WH_SETTINGS="$h/settings.json" WH_REX="$here/fake-rex" WH_WORLD="$h/rex.json" \
     WH_REVIEW_CONFIG="$(conf "$h" review)" WH_BUILD_CONFIG="$(conf "$h" build)" WH_BUILD_DATA="$h/build" WH_REVIEW_DATA="$h/review" \
-    WH_PUSH_SINK="$h/pushes.jsonl" WH_FLEET_WEB="http://127.0.0.1:$(cat "$h/port")" "$@"
+    WH_PUSH_SINK="$h/pushes.jsonl" WH_FLEET_WEB="http://127.0.0.1:$(cat "$h/port")" WH_MAC_NAME="Stand-in ${h##*/}" "$@"
 }
 base() { printf 'http://127.0.0.1:%s' "$(cat "$t/$1/port")"; }
 api() { curl -fsS -H 'x-wheelhouse: 1' -H 'content-type: application/json' "$@"; }
@@ -256,5 +256,12 @@ sqlite3 "$t/pre-fleet-state/wheelhouse.db" "SELECT count(*) FROM meta WHERE k = 
 ok "refused, with why, and nothing written; mbp starts again and verifies"
 
 . "$here/fleet-e2e-p3.sh"
+
+step "nothing a stand-in hub said carries this Mac's own name"
+real=$(scutil --get ComputerName 2>/dev/null || true)
+if [ -n "$real" ] && grep -rlF -- "$real" "$t"/*/hub.log >/dev/null 2>&1; then
+  fail "a hub log names this Mac: $(grep -rlF -- "$real" "$t"/*/hub.log | tr '\n' ' ')"
+fi
+ok "each hub named Stand-in <node>; no hub log carries this Mac's name"
 
 printf '\nfleet: all passed\n'

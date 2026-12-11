@@ -111,7 +111,7 @@ ok "refused in the browser: $(cat "$p8/refused")"
 
 step "phase 8: mbp stopped, the studio's app names it and shows what it serves from its copy"
 name=$(api "$(base studio)/api/state" | jq -r '.presence[] | select(.node == "mbp") | .name')
-[ -n "$name" ] || fail "the studio has no name for mbp"
+[ "$name" = "Stand-in mbp" ] || fail "the studio names mbp: $name (a stand-in hub's name is WH_MAC_NAME's)"
 # Said in mbp's presence, asked every 10 s: how many, never which.
 until_ "mbp's unserved count: $(api "$(base studio)/api/state" | jq -c .presence)" sh -c "curl -fsS $(base studio)/api/state | jq -e '.presence[] | select(.node == \"mbp\") | .unserved >= 1'"
 stop mbp
