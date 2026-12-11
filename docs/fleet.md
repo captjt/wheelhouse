@@ -803,8 +803,8 @@ docket of this Mac's written on the other now (left, it would stay read
 only here), or one of the other Mac's written here (`--drop` would take
 what this Mac wrote on it with it). It names each, with what brings it
 back (`wh pen ask`, `wh pen give`); a Mac gone for good is revoked first,
-which brings its pens home. Stop the other Mac's hub before this one
-follows its panes again as a Rex host.
+on the Mac holding the root, which brings its pens home. Stop the other
+Mac's hub before this one follows its panes again as a Rex host.
 
 ## Pairing the MacBook Pro and the Studio
 
@@ -957,7 +957,11 @@ If the MacBook Pro itself is lost, the Studio goes on alone: it keeps its
 own dockets and its copy of the MacBook Pro's, read only, and `wh verify`
 checks them. Nothing more can be done to the fleet: no Mac added, none
 removed, and the Studio's store, which holds `F-0`, can't start another
-fleet (`wh fleet init` refuses). A new MacBook Pro starts a fleet of its
+fleet (`wh fleet init` refuses). A docket of the Studio's whose pen was on
+the MacBook Pro stays read only: only a revocation brings a pen home, and
+only the root writes one. One of the MacBook Pro's whose pen is on the
+Studio stays written there. Either way `wh fleet leave` is refused, so the
+Studio stays in the fleet, alone. A new MacBook Pro starts a fleet of its
 own. Moving the orderer to another Mac, so the backup carries the fleet
 on, is for a later phase.
 

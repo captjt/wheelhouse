@@ -2933,6 +2933,8 @@ mod fleet_tests {
         assert!(e.contains(&format!("{d} is written on studio (wh pen ask {d})")), "{e}");
         let e = crate::fleet::link::leave(&mut studio.lock(), true).unwrap_err().to_string();
         assert!(e.contains(&format!("{d} is mbp's, written here (wh pen give {d})")), "{e}");
+        // Only the root revokes: the studio is told where, and that it goes on alone without it.
+        assert!(e.contains("revoke it on mbp, which holds the fleet's root") && e.contains("With mbp itself gone, this Mac goes on in the fleet alone"), "{e}");
         assert_eq!(fs::peers(mbp.lock().store.conn()).unwrap().len(), 1, "still following the studio");
         assert!(studio.lock().store.state(&d).unwrap().is_some(), "nothing dropped");
         // Nor shared with a workspace from here: refused before the

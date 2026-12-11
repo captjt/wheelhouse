@@ -1224,11 +1224,16 @@ fn pens_away(core: &Core) -> Result<Vec<String>> {
 pub fn leave(core: &mut Core, drop: bool) -> Result<Value> {
     ensure!(core.link.in_fleet(), "this Mac isn't in a fleet");
     let away = pens_away(core)?;
-    ensure!(
-        away.is_empty(),
-        "a docket's pen is away, so leaving would strand it: {}. Bring each back first, or revoke a Mac gone for good (wh fleet revoke NODE), which brings its pens home",
-        away.join("; ")
-    );
+    // Only the Mac holding the root revokes: from any other, say which.
+    let revoke = if core.link.holds_root() {
+        "or revoke a Mac gone for good (wh fleet revoke NODE), which brings its pens home".to_string()
+    } else {
+        let root = core.link.roster.as_ref().map(|r| r.orderer.clone()).unwrap_or_default();
+        format!(
+            "or, for a Mac gone for good, revoke it on {root}, which holds the fleet's root and brings its pens home. With {root} itself gone, this Mac goes on in the fleet alone"
+        )
+    };
+    ensure!(away.is_empty(), "a docket's pen is away, so leaving would strand it: {}. Bring each back first, {revoke}", away.join("; "));
     let own = core.store.own().to_string();
     let mut dropped = (0, 0);
     for p in fs::peers(core.store.conn())? {
