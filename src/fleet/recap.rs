@@ -429,7 +429,8 @@ fn when(v: &Value) -> Value {
     v.as_str()
         .filter(|s| s.len() <= 40)
         .and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok())
-        .and_then(|t| t.to_offset(time::UtcOffset::UTC).format(&Rfc3339).ok())
+        .and_then(|t| t.checked_to_offset(time::UtcOffset::UTC))
+        .and_then(|t| t.format(&Rfc3339).ok())
         .map_or(Value::Null, Value::String)
 }
 

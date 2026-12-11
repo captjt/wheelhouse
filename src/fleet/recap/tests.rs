@@ -336,6 +336,7 @@ fn a_part_is_cut_to_what_the_asker_takes_newest_first() {
 fn a_peers_times_are_in_utc_and_its_links_plain() {
     assert_eq!(when(&json!("2026-12-06T01:00:00+02:00")), json!("2026-12-05T23:00:00Z"));
     assert_eq!(when(&json!("2026-12-06T01:00:00Z")), json!("2026-12-06T01:00:00Z"));
+    assert_eq!(when(&json!("9999-12-31T23:00:00-05:00")), Value::Null, "past year 9999 in UTC: no time, never a panic");
     assert_eq!(url(&json!("https://github.com/o/api/pull/7")), json!("https://github.com/o/api/pull/7"));
     for bad in ["https://x.test/a)[b](https://y.test", "https://x.test/(a)", "http://x.test/a"] {
         assert_eq!(url(&json!(bad)), Value::Null, "{bad}");

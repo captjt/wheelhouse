@@ -1113,7 +1113,7 @@ pub fn markdown(r: &Value, label: &str) -> String {
     let you = &r["you"];
     let ds = you["decisions"].as_array().cloned().unwrap_or_default();
     let decided = you["decided"].as_i64().unwrap_or(ds.len() as i64);
-    if decided > 0 || n(&you["approved"]) + n(&you["denied"]) > 0 {
+    if decided > 0 || n(&you["approved"]).saturating_add(n(&you["denied"])) > 0 {
         md.push_str(&format!(
             "\n**You:** {} decision{}, {} approval{}, {} denied\n",
             decided,

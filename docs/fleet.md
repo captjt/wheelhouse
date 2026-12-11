@@ -794,7 +794,9 @@ time zone, and at most 93 days.
   4 MB, and every field of it is checked: counts and dollars bounded,
   series the window's length, text one line with nothing hidden, links
   https only, docket ids well formed. One that fails a check is dropped
-  whole and said as unreadable.
+  whole and said as unreadable. The answering Mac cuts its part to fit
+  first: each list its newest 2,000 (what's cut stays in the totals, with
+  no line of its own), and halved until it's within 4 MB.
 
 ## Your phone through one Mac
 
