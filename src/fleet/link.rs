@@ -1039,6 +1039,8 @@ pub fn status(core: &Core) -> Value {
         // Where this Mac's pushes go (`fleet.phone_origin`), and the phones it pushes to itself.
         "phone_origin": core.link.phone_origin,
         "push_subs": core.store.push_subs().map(|s| s.len()).unwrap_or(0),
+        // Whether the origin passes this Mac's pushes on sealed (fleet phase 8): it says it relays and is the origin.
+        "phone_relays": core.link.phone_origin.as_deref().is_some_and(|o| Some(o) != core.fleet.node() && super::web::origin_relays(core, o)),
         "root_backed_up": root_backed_up(core),
         "orderer": r.orderer,
         "log": r.seq,
