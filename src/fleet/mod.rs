@@ -29,6 +29,7 @@ pub mod recap;
 pub mod roster;
 pub mod store;
 pub mod tables;
+pub mod web;
 pub mod wire;
 pub mod words;
 pub mod work;

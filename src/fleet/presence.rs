@@ -21,6 +21,8 @@ pub const POLL: Duration = Duration::from_secs(10);
 pub const SILENT_MS: i64 = 30_000;
 /// The most asks a peer may say it has: a count, never a list.
 const MAX_ASKS: u64 = 10_000;
+/// The most dockets a peer may say it doesn't serve: a count, never a list.
+const MAX_UNSERVED: u64 = 1_000_000;
 /// The most a peer's answer to `presence` may be.
 const MAX_PRESENCE: usize = 1 << 20;
 /// The most of each kind of Inbox item that goes to a peer, newest first.
@@ -39,6 +41,9 @@ pub struct Presence {
     /// How many of its agents on the dockets it serves this Mac wait on
     /// you, as it last said.
     pub asks: Option<u64>,
+    /// How many of its open dockets it doesn't serve this Mac, as it last
+    /// said: a count only (an older build says none).
+    pub unserved: Option<u64>,
     /// What waits on you in its Inbox, on the dockets it serves this Mac:
     /// as it last said, checked as it came in.
     pub items: Items,
@@ -171,7 +176,12 @@ pub fn status(core: &Core) -> Vec<Value> {
             let p = core.link.presence.get(&peer.node).cloned().unwrap_or_default();
             // Its docket prefix, so the apps badge its dockets with its name.
             let prefix = core.link.roster.as_ref().and_then(|r| r.nodes.get(&peer.node)).map(|n| n.prefix.clone());
-            json!({ "node": peer.node, "prefix": prefix, "awake": awake_at(&p, now), "last_heard": p.last_heard, "asks": p.asks })
+            let mut v = json!({ "node": peer.node, "prefix": prefix, "awake": awake_at(&p, now), "last_heard": p.last_heard, "asks": p.asks });
+            // What the phone's one app needs of it: its name, its app's address, whether it relays pushes.
+            if let (Some(o), Value::Object(m)) = (v.as_object_mut(), super::web::mac(core, &peer.node)) {
+                o.extend(m);
+            }
+            v
         })
         .collect()
 }
@@ -223,7 +233,9 @@ pub fn own(core: &Core, reviews: &Value) -> anyhow::Result<Value> {
         .map(|(d, a)| json!({ "docket": d, "kind": a.kind, "text": cut_at(&a.text, MAX_TEXT).0 }))
         .collect();
     let items = json!({ "messages": messages, "reviews": out_reviews, "builds": builds });
-    Ok(json!({ "node": core.fleet.node(), "time": link::now_ms(), "commit": env!("WH_COMMIT"), "live": super::answer::LIVE, "asks": asks, "items": items }))
+    // Its open dockets it doesn't serve: how many, never which.
+    let unserved = super::web::unserved(core)?;
+    Ok(json!({ "node": core.fleet.node(), "time": link::now_ms(), "commit": env!("WH_COMMIT"), "live": super::answer::LIVE, "asks": asks, "unserved": unserved, "items": items }))
 }
 
 /// At most `max` bytes of `t`, cut at a character; and whether it was cut.
@@ -390,10 +402,12 @@ pub async fn watch(shared: Shared, node: String) {
             let got = got.or_else(|| heard_now.then(|| json!({})));
             if let Some(v) = got {
                 let asks = v["asks"].as_u64().map(|n| n.min(MAX_ASKS));
+                let unserved = v["unserved"].as_u64().map(|n| n.min(MAX_UNSERVED));
                 let items = items_from(&core, &node, &v["items"]);
                 let p = core.link.presence.entry(node.clone()).or_default();
-                if p.asks != asks || p.items != items {
+                if p.asks != asks || p.items != items || p.unserved != unserved {
                     p.asks = asks;
+                    p.unserved = unserved;
                     p.items = items;
                     shown(&mut core);
                 }

@@ -601,19 +601,19 @@ async fn changes(State(shared): State<Shared>, method: Method, uri: Uri, h: Head
     let wait = q.wait.unwrap_or(0).min(30);
     let err = |e: anyhow::Error| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"));
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(wait);
-    let mut first: Option<(String, Option<String>)> = None;
+    let mut first: Option<(String, Option<String>, Option<String>)> = None;
     loop {
-        let (own, served, origin, mut events) = {
+        let (own, served, origin, web, mut events) = {
             let core = shared.lock();
-            (core.store.own().to_string(), link::served(&core).map_err(err)?, core.link.phone_origin.clone(), core.events.subscribe())
+            (core.store.own().to_string(), link::served(&core).map_err(err)?, core.link.phone_origin.clone(), super::web::own_web(&core), core.events.subscribe())
         };
         let (entries, next) = read(&shared, |c| fs::changes(c, &own, q.after.max(0), limit, |d| served.has_for(d, &from))).map_err(err)?;
         // What's served, or where its pushes go, changed while it waited:
         // the peer hears at once (and says hello again).
-        let now = (served.mark(), origin.clone());
+        let now = (served.mark(), origin.clone(), web.clone());
         let moved_on = first.get_or_insert_with(|| now.clone()) != &now;
         if !entries.is_empty() || moved_on || tokio::time::Instant::now() >= deadline {
-            return ok(json!({ "entries": entries, "next": next, "served": served.mark(), "phone_origin": origin }));
+            return ok(json!({ "entries": entries, "next": next, "served": served.mark(), "phone_origin": origin, "web": web }));
         }
         // Nothing yet: wait for the record to move, or the deadline.
         let moved = async {
@@ -627,7 +627,7 @@ async fn changes(State(shared): State<Shared>, method: Method, uri: Uri, h: Head
             }
         };
         if tokio::time::timeout_at(deadline, moved).await.is_err() {
-            return ok(json!({ "entries": [], "next": next, "served": served.mark(), "phone_origin": origin }));
+            return ok(json!({ "entries": [], "next": next, "served": served.mark(), "phone_origin": origin, "web": web }));
         }
     }
 }

@@ -1136,6 +1136,11 @@ pub fn hello(core: &Core) -> Result<Value> {
         // Where its pushes go: the other Mac stops pushing its dockets only
         // once it says they go through the same phone's origin.
         "phone_origin": core.link.phone_origin,
+        // Its app's address: the other Mac answers a browser from it
+        // (fleet phase 8: one app on the phone), and only from it.
+        "web": super::web::own_web(core),
+        // It seals its pushes for the phone, and passes a peer's on unread.
+        "relay": super::web::RELAY,
         "journal_id": fs::journal_id(conn)?,
         "journal": fs::journal_head(conn)?,
         "log": r.seq,
