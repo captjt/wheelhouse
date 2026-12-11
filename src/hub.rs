@@ -2764,6 +2764,14 @@ mod fleet_tests {
         let (s, why) = pen::ask(&mbp, &d).await.unwrap_err();
         assert!(s == axum::http::StatusCode::BAD_GATEWAY && why.contains("studio refused") && why.contains("ask again once it's here"), "{s} {why}");
         assert!(mbp.lock().pen_away(&d).is_some() && studio.lock().pen_away(&d).is_none(), "the pen moved");
+        // A take-in that ended without an answer (its task dropped, say)
+        // isn't left under way; one that answered is left as it says.
+        for (done, left) in [(false, false), (true, true)] {
+            studio.lock().work_tries.get_mut(&d).unwrap().running = true;
+            drop(crate::fleet::work::Running { shared: studio.clone(), docket: d.clone(), done });
+            assert_eq!(studio.lock().work_tries[&d].running, left);
+        }
+        studio.lock().work_tries.get_mut(&d).unwrap().running = false;
         // A restart (its tries forgotten), the clone known again: taken in
         // at the first pass, without being asked.
         studio.lock().work_tries.clear();

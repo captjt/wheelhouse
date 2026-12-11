@@ -482,11 +482,15 @@ async fn put_back(w: &Path, docket: &str, g: &Noted, m: &Meta) -> Result<Option<
         return Ok(None);
     }
     let Ok(was) = git(w, &["rev-parse", "--verify", &format!("{}^{{tree}}", g.tip)]).await else { return Ok(None) };
-    if tree_now(w, &scratch(docket, "index")).await? != was {
-        return Ok(None);
-    }
     // Only forward: the work coming back is on top of what left.
     if git(w, &["merge-base", "--is-ancestor", &g.head, &m.head]).await.is_err() {
+        return Ok(None);
+    }
+    // As it left, looked at last, just before it's written: an edit made
+    // in a worktree handed off in the moment between this and the next
+    // git call would be written over (it's said handed off, so none is
+    // expected; git has no compare-and-swap for a worktree's files).
+    if tree_now(w, &scratch(docket, "index")).await? != was {
         return Ok(None);
     }
     // The index at what was handed off (the files are, so they're
@@ -527,8 +531,19 @@ async fn place_fresh(clone: &Path, docket: &str, m: &Meta) -> Result<(PathBuf, S
     if m.snapshot {
         // The changes not committed, back as changes: files as they
         // were, the index at HEAD.
-        git(&path, &["read-tree", "-m", "-u", "HEAD", &m.tip]).await?;
-        git(&path, &["reset", "-q"]).await?;
+        let back = async {
+            git(&path, &["read-tree", "-m", "-u", "HEAD", &m.tip]).await?;
+            git(&path, &["reset", "-q"]).await
+        }
+        .await;
+        if let Err(e) = back {
+            // Half made: the worktree and branch just made go, so the next
+            // try makes them again by the same names. (A hub stopped right
+            // here leaves them: the next try then makes the next names.)
+            let _ = git(clone, &["worktree", "remove", "--force", &path.to_string_lossy()]).await;
+            let _ = git(clone, &["branch", "-D", &branch]).await;
+            return Err(e);
+        }
     }
     Ok((path, branch))
 }
@@ -650,12 +665,33 @@ pub fn retry_pending(shared: &Shared) {
     }
 }
 
+/// A take-in under way (`Try::running`): one that ends without an answer
+/// (its task dropped, or a panic) is no longer under way, so the next
+/// pass, or a retry, tries again. `done` once its answer is kept.
+pub(crate) struct Running {
+    pub shared: Shared,
+    pub docket: String,
+    pub done: bool,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if !self.done
+            && let Some(t) = self.shared.lock().work_tries.get_mut(&self.docket)
+        {
+            t.running = false;
+        }
+    }
+}
+
 /// Take a pending docket's work in, now, and say on the docket where it
 /// is, or (the first time only) why it isn't. Its words.
 pub async fn arrived(shared: Shared, p: Pending) -> String {
     let Pending { docket, from, work: m, .. } = p;
+    let mut running = Running { shared: shared.clone(), docket: docket.clone(), done: false };
     let r = receive(&shared, &from, &docket, &m).await;
     let mut core = shared.lock();
+    running.done = true;
     let (said, tell) = match r {
         Ok(w) => {
             core.work_tries.remove(&docket);
