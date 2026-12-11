@@ -2874,6 +2874,20 @@ mod fleet_tests {
         };
         fs::peer_put(mbp.lock().store.conn(), &peer("studio", at["studio"].clone(), true)).unwrap();
         fs::peer_put(studio.lock().store.conn(), &peer("mbp", at["mbp"].clone(), true)).unwrap();
+        // The apps show each Mac by its name: this Mac's computer name,
+        // the peer's as its hello said, cleaned; its node id when unsaid.
+        {
+            let mut core = mbp.lock();
+            core.link.computer_name = Some("Jordan\u{202e}s\n  MacBook   Pro".into());
+            let names = crate::fleet::link::status(&core)["names"].clone();
+            assert_eq!(names, serde_json::json!({ "mbp": "Jordans MacBook Pro", "studio": "studio" }));
+            let mut named = peer("studio", at["studio"].clone(), true);
+            named.hello = Some(serde_json::json!({ "pen": pen::PEN, "name": "Mac\u{7}  Studio " }));
+            fs::peer_put(core.store.conn(), &named).unwrap();
+            assert_eq!(crate::fleet::link::status(&core)["names"]["studio"], "Mac Studio");
+            core.link.computer_name = None;
+            assert_eq!(crate::fleet::link::status(&core)["names"]["mbp"], "mbp");
+        }
         let wires = |from: &Shared, to: &str| -> Vec<Wire> {
             let core = from.lock();
             let served = crate::fleet::link::served(&core).unwrap();

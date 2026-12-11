@@ -613,7 +613,9 @@ wh pen work D-12            # where its work is on this Mac; --retry takes it in
 In the apps, a docket whose pen is the other Mac's shows "on Studio's pen
 · Ask for it", and what would write it (status, title, intent, links) is
 greyed. **Hand to Studio** is in the Mac app's Docket menu and in the
-inspector of both apps (a chip on a phone).
+inspector of both apps (a chip on a phone). Each Mac goes by the name it
+gives itself in its `hello` (its computer name, as pushes say it), or its
+node id when it gives none; `/api/state` serves them as `fleet.names`.
 
 Both Macs must be awake: the giving Mac asks the other first whether it's
 there, holds the docket and passes pens, and nothing is written when it

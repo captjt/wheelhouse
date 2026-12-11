@@ -15,6 +15,23 @@ enum Fleet {
     /// capital letter is ignored.
     static func set(_ j: JSON) {
         if let p = prefix(of: j) { prefix = p }
+        if let n = names(of: j) { names = n }
+    }
+
+    /// Each Mac's name to show, as the hub has it (`fleet.names`): "on
+    /// MacBook Pro's pen". An older hub says none: they stay as they were.
+    nonisolated(unsafe) static var names: [String: String] = [:]
+
+    /// The names `fleet` says: strings only, one line, at most 40 characters.
+    static func names(of j: JSON) -> [String: String]? {
+        guard let o = j["names"].object else { return nil }
+        var out: [String: String] = [:]
+        for (node, v) in o {
+            if case let .string(name) = v, !name.isEmpty, name.count <= 40, !name.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }) {
+                out[node] = name
+            }
+        }
+        return out
     }
 
     /// The prefix `fleet` says, when it's one a hub can have.

@@ -1261,10 +1261,11 @@ func firstLine(_ s: String?) -> String? {
     }.first { !$0.isEmpty }
 }
 
-/// A node's name to show: `studio` is `Studio`. Display only.
+/// A node's name to show: the Mac's own name as the hub has it ("MacBook
+/// Pro"), else its node id. Display only.
 func macName(_ node: String) -> String {
-    guard let f = node.first else { return "The other Mac" }
-    return f.uppercased() + node.dropFirst()
+    if node.isEmpty { return "The other Mac" }
+    return Fleet.names[node] ?? node
 }
 
 /// A `pen` entry, said plainly (docs/record.md): what was done with the pen,

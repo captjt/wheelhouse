@@ -99,11 +99,22 @@ test("a docket is written elsewhere only when the hub says its pen is on another
   assert.equal(penAway({ written_here: false }), null);
   assert.equal(penAway({ writer: "", written_here: false }), null);
   assert.equal(penAway({ writer: null, written_here: false }), null);
-  assert.equal(macName("studio"), "Studio");
   assert.equal(macName(""), "The other Mac");
 });
 
+test("a Mac is shown by the name the hub has for it, else its node id", () => {
+  setFleet({ prefix: "D" });
+  assert.equal(macName("studio"), "studio", "no names yet: the node id");
+  setFleet({ prefix: "D", names: { mbp: "MacBook Pro", studio: "Mac Studio", air: 7, bad: "two\nlines", long: "x".repeat(41) } });
+  assert.deepEqual(["mbp", "studio", "air", "bad", "long", "new"].map(macName), ["MacBook Pro", "Mac Studio", "air", "bad", "long", "new"]);
+  setFleet({ prefix: "D", names: { mbp: "MacBook Pro" } });
+  assert.equal(macName("studio"), "studio", "names are replaced whole");
+  setFleet({ prefix: "D" });
+  assert.equal(macName("mbp"), "MacBook Pro", "an older hub that says none leaves them as they were");
+});
+
 test("a pen entry says who moved the pen, where, and what went with it", () => {
+  setFleet({ prefix: "D", names: { studio: "Studio", mbp: "MacBook Pro" } });
   const work = { branch: "feat/pen", snapshot: true, sha256: "x", bytes: 1 };
   assert.deepEqual(penSaid({ to: "studio", request: { by: "you", on: "mbp", how: "give" }, work }), {
     hub: false,
@@ -113,10 +124,10 @@ test("a pen entry says who moved the pen, where, and what went with it", () => {
     hub: false,
     text: "asked for the pen on Studio, with its work on wh/D-6",
   });
-  assert.deepEqual(penSaid({ to: "mbp", request: { how: "give" } }), { hub: false, text: "handed the pen to Mbp" });
+  assert.deepEqual(penSaid({ to: "mbp", request: { how: "give" } }), { hub: false, text: "handed the pen to MacBook Pro" });
   assert.deepEqual(penSaid({ to: "mbp", request: { by: "fleet log", how: "reclaim", revoked: "studio", log: 4 } }), {
     hub: true,
-    text: "brought the pen home to Mbp: the fleet log revoked Studio",
+    text: "brought the pen home to MacBook Pro: the fleet log revoked Studio",
   });
   // A peer's bytes: anything out of shape reads as missing, never throws.
   for (const bad of [null, undefined, 7, "pen", [], { to: 3, request: "give", work: { branch: { x: 1 }, snapshot: "yes" } }]) {
@@ -124,5 +135,5 @@ test("a pen entry says who moved the pen, where, and what went with it", () => {
     assert.equal(said.hub, false);
     assert.match(said.text, /^handed the pen to The other Mac/);
   }
-  assert.equal(penSaid({ to: "s", work: { branch: 5, snapshot: "true" } }).text, "handed the pen to S, with its work on its branch");
+  assert.equal(penSaid({ to: "s", work: { branch: 5, snapshot: "true" } }).text, "handed the pen to s, with its work on its branch");
 });

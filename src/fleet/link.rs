@@ -759,6 +759,20 @@ pub fn peer_name(core: &Core, node: &str) -> String {
     said.filter(|n| !n.is_empty()).unwrap_or_else(|| node.to_string())
 }
 
+/// Every node of the fleet's, with its name as shown: a peer's as its
+/// hello said (`peer_name`), this Mac's its own computer name.
+pub fn mac_names(core: &Core) -> serde_json::Map<String, Value> {
+    let me = core.fleet.node().unwrap_or_default();
+    let nodes: Vec<String> = core.link.roster.as_ref().map(|r| r.nodes.keys().cloned().collect()).unwrap_or_default();
+    nodes
+        .into_iter()
+        .map(|n| {
+            let name = if n == me { core.link.computer_name.as_deref().map(clean_name).filter(|c| !c.is_empty()).unwrap_or_else(|| n.clone()) } else { peer_name(core, &n) };
+            (n, Value::String(name))
+        })
+        .collect()
+}
+
 /// The phone's origin a peer said in its `hello`: `None` when it pushes
 /// its own, or said nothing this hub reads.
 pub fn peer_phone_origin(core: &Core, node: &str) -> Option<String> {
@@ -1027,6 +1041,9 @@ pub fn status(core: &Core) -> Value {
         "orderer": r.orderer,
         "log": r.seq,
         "nodes": nodes,
+        // Each Mac's name to show (its computer name, as its hello said;
+        // its node id when it said none): "on MacBook Pro's pen".
+        "names": mac_names(core),
         "keys": keys,
         "peers": peers,
         "serve": core.link.serve,

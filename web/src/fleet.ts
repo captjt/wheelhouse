@@ -8,14 +8,22 @@
  */
 
 /** This hub in the fleet, as `/api/state` serves it. Older hubs leave it out. */
-export type Fleet = { node: string | null; prefix: string; suffix: string };
+export type Fleet = { node: string | null; prefix: string; suffix: string; names?: Record<string, unknown> };
 
 let own = "D";
+let names = new Map<string, string>();
 
 /** Keep the hub's prefix once `/api/state` says it. Anything but one capital letter (not F, the fleet log's) is ignored. */
 export function setFleet(f?: Partial<Fleet> | null): void {
   if (typeof f?.prefix === "string" && /^[A-EG-Z]$/.test(f.prefix))
     own = f.prefix;
+  // Each Mac's name to show, as the hub has it: strings only, one line.
+  if (f && typeof f.names === "object" && f.names) {
+    const next = new Map<string, string>();
+    for (const [node, name] of Object.entries(f.names))
+      if (typeof name === "string" && name && name.length <= 40 && !/[\u0000-\u001f\u007f]/.test(name)) next.set(node, name);
+    names = next;
+  }
 }
 
 /** The prefix this hub numbers its own dockets under: `D`, the Studio's `S`. */
@@ -53,8 +61,8 @@ export function penAway(d: { writer?: string | null; written_here?: boolean }): 
   return d.written_here === false && typeof d.writer === "string" && d.writer ? d.writer : null;
 }
 
-/** A node's name to show: `studio` is `Studio`. Display only. */
-export const macName = (node: string): string => (node ? node[0].toUpperCase() + node.slice(1) : "The other Mac");
+/** A node's name to show: the Mac's own name as the hub has it ("MacBook Pro"), else its node id. Display only. */
+export const macName = (node: string): string => (node ? (names.get(node) ?? node) : "The other Mac");
 
 const str = (v: unknown): string => (typeof v === "string" ? v : "");
 
