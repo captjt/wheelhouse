@@ -250,6 +250,33 @@ fn print_repos(v: &Value, mine: Option<&str>) {
     println!("To serve your own: wh settings set fleet.serve '[\"OWNER/*\",\"memory:*\"]'. Never \"*\" on a Mac with work repos.");
 }
 
+/// Where this Mac's pushes go, as `wh fleet` says it (`fleet.phone_origin`,
+/// docs/fleet.md): the origin pushes for the fleet; a Mac whose origin
+/// relays seals everything for it and pushes nothing itself; before the
+/// origin says it relays, as phase 5 had it.
+fn phone_lines(v: &Value) -> Vec<String> {
+    let subs = v["push_subs"].as_u64().unwrap_or(0);
+    let phones = |n: u64| if n == 1 { "1 phone".to_string() } else { format!("{n} phones") };
+    let Some(o) = v["phone_origin"].as_str() else { return Vec::new() };
+    if Some(o) == v["node"].as_str() {
+        return vec![format!("Phone: this Mac pushes for the fleet (fleet.phone_origin); {} subscribed here", phones(subs))];
+    }
+    if v["phone_relays"] == true {
+        let mut out = vec![
+            format!("Phone: every push goes through {o}: as it is for what it's served, sealed for the phone for the rest."),
+            format!("  Too many at once, or {o} not ready yet: held, then sent as one. When {o} is asleep, nothing is pushed: not from this Mac either."),
+        ];
+        if subs > 0 {
+            out.push(format!("  The {} subscribed here {} unused: unsubscribe in Settings → Notifications.", phones(subs), if subs == 1 { "is" } else { "are" }));
+        }
+        return out;
+    }
+    vec![
+        format!("Phone: pushes go through {o} for what it's served; when it's asleep, or for the rest, from this Mac ({} subscribed here).", phones(subs)),
+        format!("  Not sealed through {o} yet: it hasn't said it relays and is the phone's origin (an older build, or fleet.phone_origin unset there)."),
+    ]
+}
+
 fn print_status(v: &Value) {
     if v["in_fleet"] != true {
         println!("Not in a fleet. This Mac is {} ({}-).", v["node"].as_str().unwrap_or("unnamed"), v["prefix"].as_str().unwrap_or("D"));
@@ -281,11 +308,8 @@ fn print_status(v: &Value) {
     }
     let serve = v["serve"].as_array().map(|a| a.iter().filter_map(|p| p.as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default();
     println!("  Serving: {}", if serve.is_empty() { "the fleet log only (fleet.serve)".to_string() } else { serve });
-    let subs = v["push_subs"].as_u64().unwrap_or(0);
-    match v["phone_origin"].as_str() {
-        Some(o) if Some(o) == v["node"].as_str() => println!("  Phone: this Mac pushes for the fleet (fleet.phone_origin); {subs} phones subscribed here"),
-        Some(o) => println!("  Phone: pushes go through {o}; when it's asleep, or for what it isn't served, from this Mac ({subs} phones subscribed here)"),
-        None => {}
+    for l in phone_lines(v) {
+        println!("  {l}");
     }
     for p in v["peers"].as_array().into_iter().flatten() {
         // Not following: unheard for 30 s, it's asleep (and when it was last
@@ -393,4 +417,27 @@ fn restore_root(file: &Path, check: bool) -> Result<()> {
     write_secret(&p, &backup::seed_text(&seed))?;
     println!("Restored the root key {keyid} to {}. Restart the hub (wh down && wh up) for it to write the fleet log.", crate::paths::tilde(&p.to_string_lossy()));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn wh_fleet_says_where_pushes_really_go() {
+        let st = |origin: Option<&str>, relays: bool, subs: u64| json!({ "node": "mbp", "phone_origin": origin, "phone_relays": relays, "push_subs": subs });
+        assert!(phone_lines(&st(None, false, 2)).is_empty(), "unset: nothing to say");
+        assert_eq!(phone_lines(&st(Some("mbp"), false, 1)), ["Phone: this Mac pushes for the fleet (fleet.phone_origin); 1 phone subscribed here"]);
+        // The origin relays: everything through it, sealed for what it isn't served; nothing from here, ever.
+        let relay = phone_lines(&st(Some("studio"), true, 2)).join("\n");
+        assert!(relay.contains("every push goes through studio") && relay.contains("sealed for the phone for the rest"), "{relay}");
+        assert!(relay.contains("held, then sent as one") && relay.contains("When studio is asleep, nothing is pushed: not from this Mac either"), "{relay}");
+        assert!(relay.contains("The 2 phones subscribed here are unused"), "{relay}");
+        assert!(!relay.contains("from this Mac ("), "never says this Mac pushes: {relay}");
+        assert!(!phone_lines(&st(Some("studio"), true, 0)).join("\n").contains("unused"));
+        // Not yet: as phase 5 had it, and why.
+        let before = phone_lines(&st(Some("studio"), false, 1)).join("\n");
+        assert!(before.contains("when it's asleep, or for the rest, from this Mac (1 phone subscribed here)") && before.contains("Not sealed through studio yet"), "{before}");
+    }
 }
