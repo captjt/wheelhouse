@@ -91,6 +91,13 @@ pub enum FleetCmd {
         #[arg(long)]
         mine: Option<String>,
     },
+    /// Where Review and Build's intake run, whether either waits, and
+    /// whether moving one here is safe now (docs/fleet.md, "Controllers on
+    /// either Mac").
+    Controllers {
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn call(path: &str, body: Value) -> Result<Value> {
@@ -217,8 +224,79 @@ pub fn run(cmd: Option<FleetCmd>) -> Result<()> {
             let v = client::json_within("GET", "/api/fleet/repos", None, Duration::from_secs(90))?;
             print_repos(&v, mine.as_deref());
         }
+        Some(FleetCmd::Controllers { json }) => {
+            let v = client::json_within("GET", "/api/fleet/controllers", None, Duration::from_secs(90))?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&v)?);
+            } else {
+                print_controllers(&v);
+            }
+        }
     }
     Ok(())
+}
+
+/// `wh fleet controllers`, in words: each controller, where it's on, and
+/// whether it can move here now.
+fn print_controllers(v: &Value) {
+    let when = |ms: &Value| {
+        ms.as_i64().and_then(|m| time::OffsetDateTime::from_unix_timestamp(m / 1000).ok()).map(|t| format!(" since {:02}:{:02} UTC {}", t.hour(), t.minute(), t.date()))
+    };
+    for c in v["controllers"].as_array().into_iter().flatten() {
+        let name = c["name"].as_str().unwrap_or("?");
+        let here = c["node"].as_str().unwrap_or("this Mac");
+        let peers: Vec<&Value> = c["peers"].as_array().into_iter().flatten().collect();
+        let on_at: Vec<&str> = peers.iter().filter(|p| p["on"] == true).filter_map(|p| p["name"].as_str()).collect();
+        let at = match (c["on"] == true, on_at.is_empty()) {
+            (true, true) => format!("on here ({here}){}", when(&c["since"]).unwrap_or_default()),
+            (true, false) => format!("on here ({here}) and on {}", on_at.join(", ")),
+            (false, false) => format!("on {}", on_at.join(", ")),
+            (false, true) => "on nowhere".to_string(),
+        };
+        println!("{name}: {at}");
+        if let Some(h) = c["held"].as_str() {
+            println!("  held here: {h}");
+        }
+        if c["on"] == true && c["in_flight"].as_u64().unwrap_or(0) > 0 {
+            let what = if c["controller"] == "review" { "round(s) in flight here" } else { "Build(s) queued here" };
+            println!("  {} {what}", c["in_flight"]);
+        }
+        for p in &peers {
+            let pn = p["name"].as_str().unwrap_or("?");
+            let state = if p["awake"] == true {
+                "awake".to_string()
+            } else {
+                match p["last_heard"].as_i64() {
+                    Some(t) => format!("asleep or away (last heard {} ago)", crate::fleet::presence::ago(crate::fleet::link::now_ms().saturating_sub(t))),
+                    None => "not heard from".into(),
+                }
+            };
+            println!(
+                "  {pn}: {state}{}",
+                match p["on"].as_bool() {
+                    Some(true) => format!(", {name} on{}", when(&p["since"]).unwrap_or_default()),
+                    Some(false) => format!(", {name} off"),
+                    None => String::new(),
+                }
+            );
+            match (p["take"]["safe"].as_bool(), p["take"]["why"].as_str()) {
+                (Some(true), _) => {
+                    println!("    safe to move here now: {} (its working state comes with it)", if c["controller"] == "review" { "wh review on" } else { "wh build resume" })
+                }
+                (Some(false), Some(why)) => {
+                    println!("    not safe to move here now: {why}");
+                    if let Some(u) = p["take"]["uncovered"].as_str().filter(|u| !why.contains(u)) {
+                        println!("    and: {u}");
+                    }
+                }
+                _ => {}
+            }
+        }
+        if c["on"] == true {
+            let off = if c["controller"] == "review" { "wh review pause, then wh review off once nothing is in flight" } else { "wh build pause, once nothing is queued" };
+            println!("  to move it away: {off} here; then turn it on at the other Mac");
+        }
+    }
 }
 
 fn print_repos(v: &Value, mine: Option<&str>) {

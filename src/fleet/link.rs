@@ -96,6 +96,9 @@ pub struct Link {
     pub took: BTreeMap<String, Took>,
     /// Files peers' entries name that this hub doesn't have yet, by peer.
     blobs: BTreeMap<String, std::collections::BTreeSet<String>>,
+    /// The controllers on here that hold, by name, and why (a peer runs
+    /// it, or this hub can't tell): `super::controllers`.
+    pub held: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize)]
@@ -1151,6 +1154,8 @@ pub fn hello(core: &Core) -> Result<Value> {
         "time": now_ms(),
         "served": served(core)?.mark(),
         "servers": fs::servers(conn)?.into_iter().filter(|s| Some(s.node.as_str()) == core.fleet.node() && matches!(s.runtime.as_str(), "rex" | "mac")).collect::<Vec<_>>(),
+        // Which of Review and Build's intake it has on (phase 7).
+        "controllers": super::controllers::own(core),
     }))
 }
 

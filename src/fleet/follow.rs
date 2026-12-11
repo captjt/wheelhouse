@@ -477,6 +477,7 @@ fn keep_hello(shared: &Shared, node: &str, h: &Value, sent: i64, back: i64) -> R
     }
     p.hello = Some(h.clone());
     p.skew_ms = skew;
+    super::controllers::keep_said(&mut core, node, Some(h));
     fs::peer_put(core.store.conn(), &p)?;
     let l = core.link.live.entry(node.to_string()).or_default();
     l.online = true;

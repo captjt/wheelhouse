@@ -56,6 +56,13 @@ pub struct Presence {
     /// quiet counts only from then, so this hub waking from its own sleep
     /// doesn't take the other for asleep.
     watching_since: Option<i64>,
+    /// Which controllers it said it has on (`super::controllers`), checked;
+    /// an error when what it said couldn't be read.
+    pub controllers: Option<std::result::Result<super::controllers::PeerSaid, String>>,
+    /// When it said so, by this hub's clock (Unix ms).
+    pub controllers_at: Option<i64>,
+    /// When a call to it last didn't connect: asleep, or off the network.
+    pub asleep_at: Option<i64>,
 }
 
 /// How long a Mac is quiet before your phone hears it's asleep with asks
@@ -116,6 +123,11 @@ pub fn heard(core: &mut Core, node: &str) {
         p.shown_awake = true;
         shown(core);
     }
+}
+
+/// A call to a peer didn't connect: it's asleep, or off the network.
+pub fn asleep(core: &mut Core, node: &str) {
+    core.link.presence.entry(node.to_string()).or_default().asleep_at = Some(link::now_ms());
 }
 
 /// The apps are told presence changed.
@@ -235,7 +247,10 @@ pub fn own(core: &Core, reviews: &Value) -> anyhow::Result<Value> {
     let items = json!({ "messages": messages, "reviews": out_reviews, "builds": builds });
     // Its open dockets it doesn't serve: how many, never which.
     let unserved = super::web::unserved(core)?;
-    Ok(json!({ "node": core.fleet.node(), "time": link::now_ms(), "commit": env!("WH_COMMIT"), "live": super::answer::LIVE, "asks": asks, "unserved": unserved, "items": items }))
+    Ok(json!({
+        "node": core.fleet.node(), "time": link::now_ms(), "commit": env!("WH_COMMIT"), "live": super::answer::LIVE, "asks": asks, "unserved": unserved, "items": items,
+        "controllers": super::controllers::own(core),
+    }))
 }
 
 /// At most `max` bytes of `t`, cut at a character; and whether it was cut.
@@ -393,9 +408,19 @@ pub async fn watch(shared: Shared, node: String) {
         let asked = link::now_ms();
         watching(&mut shared.lock(), &node, last, asked);
         last = Some(asked);
-        let got = super::follow::call_raw(&shared, &node, "GET", "/fleet/v1/presence", None, MAX_PRESENCE).await.ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+        let res = super::follow::call_raw(&shared, &node, "GET", "/fleet/v1/presence", None, MAX_PRESENCE).await;
+        let asleep_now = res.as_ref().err().is_some_and(|e| e.downcast_ref::<super::follow::Asleep>().is_some());
+        let answered = res.is_ok();
+        let got = res.ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
         let told = {
             let mut core = shared.lock();
+            // Which controllers it runs, as it said: what didn't read is kept
+            // as unread, never as off.
+            if answered {
+                super::controllers::keep_said(&mut core, &node, got.as_ref());
+            } else if asleep_now {
+                asleep(&mut core, &node);
+            }
             // Heard, but its answer not taken (too big, out of shape): what
             // it said before isn't kept as if it were still so.
             let heard_now = core.link.presence.get(&node).and_then(|p| p.last_heard).is_some_and(|t| t >= asked);

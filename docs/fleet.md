@@ -1087,16 +1087,16 @@ moving work, "Working state off the record"):
 | `memory_entry` | Derived | Every memory entry held, from every node: what the memory fold reads |
 | `memory_vecs` | Derived | Embeddings made on this Mac, by the text embedded: made here for a copied memory |
 | `memory_log` | Node-local | What this hub handed its agents |
-| `meta` | Node-local | This node's settings in the store: node id and prefix, docket count, journal id, memory dockets by repo, controllers' switches |
+| `meta` | Node-local | This node's settings in the store: node id and prefix, docket count, journal id, memory dockets by repo, controllers' switches and when each was turned on |
 | `keys` | Node-local | This node's own keys by name. The fleet's keys are on F-0's roster |
 | `messages` | Node-local | Message numbers and delivery. The content is on the record; the entry id is the shared name |
 | `prompt_queue` | Node-local | Prompts queued for this node's panes: they stay with the pane's node |
 | `push_subs` | Node-local | Web Push subscriptions: only the phone origin's matter (phase 5) |
-| `review_prs` | Node-local | Review's working state per PR: with the controller's node, on the record before controllers move (phase 7) |
-| `build_tasks` | Node-local | Build's working state per task: with the controller's node, on the record before controllers move (phase 7) |
+| `review_prs` | Node-local | Review's working state per PR: with the controller's node. When Review moves, the open PRs' rows go to the other Mac in a signed hand-over (never their history), not on the record |
+| `build_tasks` | Node-local | Build's working state per task: with its docket's node, never moved. When Build's intake moves, only the keys it handled go |
 | `team_outbox` | Node-local | Entries signed for a Teams workspace, waiting to be ordered |
 | `staged_images` | Node-local | Images put up and not sent yet |
-| `usage` | Node-local | Token use per transcript on this Mac; a daily roll-up entry makes it add up across Macs (phase 7) |
+| `usage` | Node-local | Token use per transcript on this Mac: its own part of the recap across Macs ("One Recap") |
 | `entries_journal` | Node-local | This store's last journal number: its own count, never a peer's |
 | `fleet_peers` | Node-local | Each peer and the cursor into its journal: disposable, made again from its inventory |
 | `fleet_halted` | Node-local | A peer's strand this hub stopped following (a fork), and why |

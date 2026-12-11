@@ -42,6 +42,8 @@ pub fn routes() -> Router<Shared> {
         .route("/fleet/v1/push/sealed", post(push_sealed))
         .route("/fleet/v1/pen", post(pen))
         .route("/fleet/v1/pen/{docket}/work", get(pen_work))
+        .route("/fleet/v1/controllers/{name}", get(controller_handover))
+        .route("/fleet/v1/controllers/{name}/taken", post(controller_taken))
         .route("/fleet/v1/pair/keys", post(pair_keys))
         .route("/fleet/v1/pair/log", post(pair_log))
         .route("/api/fleet/init", post(init))
@@ -54,6 +56,7 @@ pub fn routes() -> Router<Shared> {
         .route("/api/fleet/sync", post(sync))
         .route("/api/fleet/reply", post(reply_there))
         .route("/api/fleet/repos", get(repos))
+        .route("/api/fleet/controllers", get(controllers_status))
 }
 
 type Answer = std::result::Result<Response, Bad>;
@@ -1046,6 +1049,62 @@ async fn reply_there(State(shared): State<Shared>, axum::Json(req): axum::Json<R
         super::presence::answered(&mut shared.lock(), &home, &req.entry);
     }
     ok(v)
+}
+
+#[derive(Deserialize)]
+struct HandoverQ {
+    #[serde(default)]
+    repos: Option<String>,
+    #[serde(default)]
+    teams: Option<String>,
+}
+
+/// A peer asks for this Mac's hand-over of a controller, to turn it on
+/// there (`fleet::controllers`): the facts (whether it's on here, what's in
+/// flight, what the peer doesn't cover), and its working state for the
+/// repos the peer names, only when it's off here and drained. Reads only.
+async fn controller_handover(State(shared): State<Shared>, Path(name): Path<String>, method: Method, uri: Uri, h: HeaderMap, Query(q): Query<HandoverQ>) -> Answer {
+    use super::controllers as ctl;
+    signed(&shared, &method, &uri, &h, b"")?;
+    let c = ctl::Ctl::parse(&name).ok_or_else(|| fail(StatusCode::NOT_FOUND, "no such controller"))?;
+    let repos = ctl::read_list(q.repos.as_deref(), ctl::repo_ok).map_err(|e| fail(StatusCode::BAD_REQUEST, format!("repos: {e:#}")))?;
+    let teams = ctl::read_list(q.teams.as_deref(), ctl::team_ok).map_err(|e| fail(StatusCode::BAD_REQUEST, format!("teams: {e:#}")))?;
+    // Its config read now, so what it reviews counts even while it's off.
+    match c {
+        ctl::Ctl::Review => {
+            let _ = crate::review::config(&shared);
+        }
+        ctl::Ctl::Build => {
+            let _ = crate::build::config(&shared);
+        }
+    }
+    let core = shared.lock();
+    ctl::handover(&core, c, &repos, &teams).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"))).and_then(ok)
+}
+
+/// The peer took this Mac's hand-over: each review it took says so here.
+async fn controller_taken(State(shared): State<Shared>, Path(name): Path<String>, method: Method, uri: Uri, h: HeaderMap, body: Bytes) -> Answer {
+    use super::controllers as ctl;
+    let from = signed(&shared, &method, &uri, &h, &body)?;
+    let c = ctl::Ctl::parse(&name).ok_or_else(|| fail(StatusCode::NOT_FOUND, "no such controller"))?;
+    let req: Value = serde_json::from_slice(&body).map_err(|_| fail(StatusCode::BAD_REQUEST, "not JSON"))?;
+    let keys: Vec<String> = req["keys"]
+        .as_array()
+        .filter(|a| a.len() <= ctl::MAX_ROWS)
+        .ok_or_else(|| fail(StatusCode::BAD_REQUEST, format!("keys: a list of at most {}", ctl::MAX_ROWS)))?
+        .iter()
+        .map(|k| k.as_str().filter(|k| crate::review::pr::parse_key(k).is_some_and(|(r, _)| ctl::repo_ok(&r))).map(str::to_string))
+        .collect::<Option<_>>()
+        .ok_or_else(|| fail(StatusCode::BAD_REQUEST, "a key isn't owner/name#N"))?;
+    let mut core = shared.lock();
+    let n = ctl::taken(&mut core, c, &from, &keys).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    ok(json!({ "noted": n }))
+}
+
+/// Where each controller runs, whether it's held, and whether moving it
+/// here is safe now: `wh fleet controllers`.
+async fn controllers_status(State(shared): State<Shared>) -> Answer {
+    ok(super::controllers::status(&shared).await)
 }
 
 /// This Mac's open dockets by repo, and what's served: to choose `fleet.serve`.

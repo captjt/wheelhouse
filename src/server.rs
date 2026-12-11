@@ -500,6 +500,7 @@ async fn state(State(shared): State<Shared>, axum::extract::Query(q): axum::extr
     attention.extend(crate::evidence::attention(&core, &core.store.states().map_err(internal)?));
     attention.extend(crate::fleet::link::attention(&core));
     attention.extend(crate::fleet::presence::attention(&core));
+    attention.extend(crate::fleet::controllers::attention(&core));
     attention.extend(crate::memory::attention(core.store.conn()));
     let parts = [
         ("review", review),
@@ -2268,17 +2269,70 @@ async fn build_start(State(shared): State<Shared>, Json(req): Json<BuildStart>) 
 struct BuildSettings {
     #[serde(default)]
     paused: Option<bool>,
+    /// Resume with the other Mac asleep or gone: without its word or its
+    /// hand-over (`wh build resume --peer-away`).
+    #[serde(default)]
+    peer_away: bool,
+    /// Resume although the other Mac takes in repos or teams this one doesn't.
+    #[serde(default)]
+    drop_repos: bool,
 }
 
 async fn build_settings(State(shared): State<Shared>, Json(req): Json<BuildSettings>) -> ApiResult {
-    let shared_c = shared.clone();
-    let change = crate::settings::MetaChange { build_paused: req.paused, ..Default::default() };
-    tokio::task::spawn_blocking(move || crate::settings::apply_meta(&shared_c, &change))
-        .await
-        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?
-        .map_err(settings_err)?;
+    let mut change = crate::settings::MetaChange { build_paused: req.paused, ..Default::default() };
+    let opts = crate::fleet::controllers::Opts { peer_away: req.peer_away, drop_repos: req.drop_repos };
+    let took = apply_turning_on(&shared, &mut change, opts, None).await?;
     shared.lock().build.check_now.notify_one();
-    Ok(Json(crate::build::watch::status(&shared)))
+    let mut v = crate::build::watch::status(&shared);
+    v["handover"] = took;
+    Ok(Json(v))
+}
+
+/// Apply a change to Review's or Build's switches. One that turns either on,
+/// in a fleet, asks the other Mac first and takes its working state
+/// (`fleet::controllers`); refused, nothing changes. With `patch`, it's a
+/// Settings change (`POST /api/settings`) rather than a `MetaChange`.
+async fn apply_turning_on(
+    shared: &Shared,
+    change: &mut crate::settings::MetaChange,
+    opts: crate::fleet::controllers::Opts,
+    patch: Option<Value>,
+) -> Result<Value, (StatusCode, Json<Value>)> {
+    use crate::fleet::controllers as ctl;
+    let turns = {
+        let core = shared.lock();
+        if core.link.in_fleet() { crate::settings::turns_on(&core, change) } else { Vec::new() }
+    };
+    let mut taking = Vec::new();
+    for c in &turns {
+        let t = ctl::prepare_on(shared, *c, opts).await.map_err(|e| fail(StatusCode::CONFLICT, format!("{e:#}")))?;
+        taking.push((*c, t));
+    }
+    // Taken in the same write as the switch: refused, nothing's taken.
+    let handover: Option<crate::settings::Handover> = (!turns.is_empty()).then(|| std::sync::Arc::new(taking));
+    change.handover = handover.clone();
+    let shared_c = shared.clone();
+    let change = change.clone();
+    let h = handover.clone();
+    tokio::task::spawn_blocking(move || match (patch, h) {
+        (Some(p), Some(h)) => crate::settings::apply_change_checked(&shared_c, &p, h).map(|_| ()),
+        (Some(p), None) => crate::settings::apply_change(&shared_c, &p).map(|_| ()),
+        (None, _) => crate::settings::apply_meta(&shared_c, &change).map(|_| ()),
+    })
+    .await
+    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?
+    .map_err(settings_err)?;
+    // The Mac it came from says so on its dockets.
+    let mut took = Vec::new();
+    for (c, t) in handover.iter().flat_map(|h| h.iter()) {
+        took.push(json!({ "controller": c.key(), "from": t.from, "rows": t.rows.len(), "keys": t.keys.len(), "dropped": t.dropped }));
+        if let Some(from) = t.from.clone() {
+            let keys: Vec<String> = t.rows.iter().map(|r| format!("{}#{}", r.repo, r.pr)).collect();
+            let (sh, c) = (shared.clone(), *c);
+            tokio::spawn(async move { ctl::tell_taken(&sh, c, &from, keys).await });
+        }
+    }
+    Ok(json!(took))
 }
 
 #[derive(Deserialize)]
@@ -2379,16 +2433,22 @@ struct ReviewSettings {
     /// Turn on even though rex-reviewer still runs.
     #[serde(default)]
     force: bool,
+    /// Turn on with the other Mac asleep or gone: without its word or its
+    /// hand-over (`wh review on --peer-away`).
+    #[serde(default)]
+    peer_away: bool,
+    /// Turn on although the other Mac reviews repos this one doesn't.
+    #[serde(default)]
+    drop_repos: bool,
 }
 
 async fn review_settings(State(shared): State<Shared>, Json(req): Json<ReviewSettings>) -> ApiResult {
-    let shared_c = shared.clone();
-    let change = crate::settings::MetaChange { review_enabled: req.enabled, review_paused: req.paused, review_post: req.post, force: req.force, ..Default::default() };
-    tokio::task::spawn_blocking(move || crate::settings::apply_meta(&shared_c, &change))
-        .await
-        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?
-        .map_err(settings_err)?;
-    Ok(Json(crate::review::watch::status(&shared)))
+    let mut change = crate::settings::MetaChange { review_enabled: req.enabled, review_paused: req.paused, review_post: req.post, force: req.force, ..Default::default() };
+    let opts = crate::fleet::controllers::Opts { peer_away: req.peer_away, drop_repos: req.drop_repos };
+    let took = apply_turning_on(&shared, &mut change, opts, None).await?;
+    let mut v = crate::review::watch::status(&shared);
+    v["handover"] = took;
+    Ok(Json(v))
 }
 
 // ---- Settings ----
@@ -2434,6 +2494,17 @@ async fn ui_views_get(State(shared): State<Shared>) -> ApiResult {
 /// Change settings: `{ "build": {…}, "review": {…}, "expect": {…} }`, laid over
 /// what's set. `null` removes a value; `expect` enables per-key compare-and-set.
 async fn settings_change(State(shared): State<Shared>, Json(patch): Json<Value>) -> ApiResult {
+    // Review or Build's intake turned on here: the other Mac is asked first,
+    // as `wh review on` does (no `--peer-away` from Settings).
+    let mut change = crate::settings::patch_switches(&patch);
+    let checks = {
+        let core = shared.lock();
+        core.link.in_fleet() && !crate::settings::turns_on(&core, &change).is_empty()
+    };
+    if checks {
+        apply_turning_on(&shared, &mut change, crate::fleet::controllers::Opts::default(), Some(patch)).await?;
+        return Ok(Json(tokio::task::spawn_blocking(move || settings_now(&shared)).await.map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?));
+    }
     let v = tokio::task::spawn_blocking(move || {
         let ui_only = patch.as_object().is_some_and(|o| o.contains_key("ui") && o.keys().all(|k| k == "ui" || k == "expect"));
         let outcome = crate::settings::apply_change(&shared, &patch)?;

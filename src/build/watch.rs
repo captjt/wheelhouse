@@ -24,7 +24,10 @@ pub async fn run(shared: Shared) {
             let poll = last_poll.is_none_or(|t| t.elapsed() >= Duration::from_secs(cfg.poll_seconds));
             if poll {
                 last_poll = Some(Instant::now());
-                if !super::paused(&shared.lock()) {
+                // Its intake runs at one Mac only: held while a peer runs it,
+                // or can't be asked (docs/fleet.md, "Controllers on either Mac").
+                let has_intake = !cfg.repos.is_empty() || cfg.linear.as_ref().is_some_and(|l| !l.teams.is_empty());
+                if !super::paused(&shared.lock()) && has_intake && crate::fleet::controllers::may_run(&shared, crate::fleet::controllers::Ctl::Build).await {
                     if cfg.github_label.is_some() {
                         intake(&shared, &cfg).await;
                     }
@@ -57,7 +60,10 @@ async fn intake(shared: &Shared, cfg: &super::config::Config) {
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     let Ok(out) = crate::review::github::gh(&a, None).await else { return };
     let found: Vec<Value> = serde_json::from_str(&out).unwrap_or_default();
-    let known: Vec<String> = super::all(&shared.lock()).unwrap_or_default().into_iter().map(|t| t.key).collect();
+    // Its own Builds' keys, and what another Mac's intake handled before
+    // it moved here (its hand-over).
+    let mut known: Vec<String> = super::all(&shared.lock()).unwrap_or_default().into_iter().map(|t| t.key).collect();
+    known.extend(super::intake::handled_keys(shared));
     for i in found {
         let (Some(repo), Some(n)) = (i["repository"]["nameWithOwner"].as_str(), i["number"].as_i64()) else { continue };
         let key = format!("{repo}#{n}");
@@ -173,6 +179,7 @@ pub fn status(shared: &Shared) -> Value {
     let cfg = core.build.config.as_ref().map(|(c, _, _, _)| c.clone());
     json!({
         "paused": super::paused(&core),
+        "held": crate::fleet::controllers::held(&core, crate::fleet::controllers::Ctl::Build),
         "doing": core.build.doing,
         "config": cfg.as_ref().map(|c| json!({
             "path": c.path.as_ref().map(|p| crate::paths::tilde(&p.to_string_lossy())),
