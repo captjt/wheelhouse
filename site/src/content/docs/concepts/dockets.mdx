@@ -3,7 +3,7 @@ title: Dockets
 description: One piece of agent work, from the first ask to the last merge. How dockets open, what they hold, and how they close.
 ---
 
-import { Aside, CardGrid, LinkCard } from "@astrojs/starlight/components";
+import { Aside } from "@astrojs/starlight/components";
 import Shot from "../../../components/Shot.astro";
 import Experimental from "../../../components/Experimental.astro";
 
@@ -184,8 +184,3 @@ The app's lists are views of the same dockets:
 
 From a terminal, `wh` shows what needs you and what's in flight,
 `wh ls --all` lists every docket, and `wh show D-12` prints one docket's record.
-
-<CardGrid>
-  <LinkCard title="The record" description="Signed, chained entries, and what wh verify checks." href="/concepts/record/" />
-  <LinkCard title="Agents on a docket" description="Briefs, messages, and several agents on one docket." href="/concepts/agents/" />
-</CardGrid>

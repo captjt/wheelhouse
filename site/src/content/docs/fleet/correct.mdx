@@ -3,13 +3,15 @@ title: How it stays correct
 description: What each Mac checks before it keeps what the other sent, what the other Mac may and may not do here, what happens when something goes wrong, and the limits of a fleet today.
 ---
 
-import { Aside, CardGrid, LinkCard } from "@astrojs/starlight/components";
+import { Aside } from "@astrojs/starlight/components";
 import Experimental from "../../../components/Experimental.astro";
 
 <Experimental of="fleet" />
 
 Two hubs, two records, no server between them. This page says what keeps
-them in step, and what neither Mac takes on the other's word.
+them in step, and what neither Mac takes on the other's word. What
+Wheelhouse protects on two Macs is in [Security](/reference/security/#two-macs),
+and every fleet and pen command in [the wh CLI](/reference/cli/#two-macs).
 
 ## Every entry is signed and checked
 
@@ -169,8 +171,3 @@ first (`wh pen ask`, `wh pen give`), or revoke a Mac that's gone.
   Starting an agent on the other Mac, and the Mac Studio running Review and
   Build for both Macs, are planned. A third Mac isn't yet.
 </Aside>
-
-<CardGrid>
-  <LinkCard title="Security" description="What Wheelhouse protects, on one Mac or two." href="/reference/security/#two-macs" />
-  <LinkCard title="The wh CLI" description="Every fleet and pen command." href="/reference/cli/#two-macs" />
-</CardGrid>

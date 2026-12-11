@@ -3,7 +3,7 @@ title: Answer from either Mac
 description: One Inbox across both Macs. Approve the other Mac's agents, answer their questions, see when a Mac is asleep, and keep one app on your phone for both Macs.
 ---
 
-import { Aside, CardGrid, LinkCard } from "@astrojs/starlight/components";
+import { Aside } from "@astrojs/starlight/components";
 import Shot from "../../../components/Shot.astro";
 import Shots from "../../../components/Shots.astro";
 import Experimental from "../../../components/Experimental.astro";
@@ -148,8 +148,3 @@ Nothing removes them for you.
 To go back to each Mac pushing its own, unset it on both:
 `wh settings set fleet.phone_origin null`, and keep each Mac's app on
 your phone again. No subscription is added or removed either way.
-
-<CardGrid>
-  <LinkCard title="Hand off work with the pen" description="Move a docket, and its work, to the other Mac." href="/fleet/pen/" />
-  <LinkCard title="How it stays correct" description="What each Mac checks, and the limits." href="/fleet/correct/" />
-</CardGrid>

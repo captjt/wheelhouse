@@ -501,18 +501,42 @@ starlight-toc a[aria-current="true"] {
 .wh-docs-footer {
   margin-top: 4rem;
 }
+/* Previous and next: the one way on at the foot of a page, so quiet and
+   compact, a label over a one-line title, not two big cards. */
+.wh-docs-footer .pagination-links {
+  gap: 0.75rem;
+}
 .wh-docs-footer .pagination-links a {
-  border-radius: 12px;
+  gap: 0.75rem;
+  padding: 0.75rem 1rem;
+  border-radius: 10px;
   border-color: var(--wh-line-2);
   box-shadow: none;
   background: var(--wh-main);
+  font-size: 0.8rem;
+  line-height: 1.4;
+  color: var(--wh-faint);
+  transition: border-color 120ms ease, background-color 120ms ease;
 }
 .wh-docs-footer .pagination-links a:hover {
   border-color: var(--wh-faint);
 }
+.wh-docs-footer .pagination-links a:focus-visible {
+  outline: 2px solid var(--wh-accent);
+  outline-offset: 2px;
+}
+.wh-docs-footer .pagination-links svg {
+  width: 1rem;
+  height: 1rem;
+  color: var(--wh-muted);
+}
 .wh-docs-footer .pagination-links .link-title {
+  display: inline-block;
+  margin-top: 0.15rem;
   color: var(--wh-text);
+  font-size: 0.95rem;
   font-weight: 600;
+  line-height: 1.35;
 }
 .wh-docs-footer-base {
   display: flex;

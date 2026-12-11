@@ -3,7 +3,7 @@ title: A workspace hub on GCP
 description: Run a team's workspace hub in a GCP project of its own with the Terraform module, with no public address, reachable only through Tailscale.
 ---
 
-import { Aside, CardGrid, LinkCard, Steps } from "@astrojs/starlight/components";
+import { Aside, Steps } from "@astrojs/starlight/components";
 
 The [Terraform module](https://github.com/captjt/wheelhouse/tree/main/examples/workspace/gcp)
 runs a team's workspace hub (`wh serve --workspace`) on one VM in a GCP project
@@ -335,8 +335,3 @@ What it doesn't do yet:
   the clear, encrypted at rest by Google or your key.
 - **No alerting, and no high availability:** one VM, one zone. Members'
   outboxes ride out an outage; a lost zone means a restore.
-
-<CardGrid>
-  <LinkCard title="Start a workspace" description="Make the workspace, invite the team, and join." href="/teams/start/" />
-  <LinkCard title="The module on GitHub" description="examples/workspace/gcp: the module, an example root, and the tailnet policy." href="https://github.com/captjt/wheelhouse/tree/main/examples/workspace/gcp" />
-</CardGrid>

@@ -3,7 +3,7 @@ title: How teams work
 description: A workspace joins each engineer's own Wheelhouse into one. Share the dockets you choose, see who's on each, and let your agents work with your teammates' across Macs, on one signed record.
 ---
 
-import { Aside, CardGrid, LinkCard } from "@astrojs/starlight/components";
+import { Aside } from "@astrojs/starlight/components";
 import Shot from "../../../components/Shot.astro";
 import Shots from "../../../components/Shots.astro";
 
@@ -203,8 +203,3 @@ its operators as you'd choose admins.
 | `wh team sync`, `wh team follow ACME-1` | Sync now; follow a docket your hub stopped following |
 | `wh verify ACME-1`, `wh verify ACME-0` | Check your copy of a shared docket, or of the member log |
 | `wh serve --workspace`, `wh up --workspace` | Run a workspace hub, or keep one running on an always-on Mac |
-
-<CardGrid>
-  <LinkCard title="Start a workspace" description="Run the workspace hub, make the workspace, and invite your team." href="/teams/start/" />
-  <LinkCard title="A workspace hub on GCP" description="Run the hub in a GCP project of its own, with the Terraform module." href="/teams/gcp/" />
-</CardGrid>

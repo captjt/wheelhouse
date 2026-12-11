@@ -3,7 +3,7 @@ title: Move Review and Build
 description: Run Review and Build's intake on the other Mac, from its own clones, and move them back, with nothing reviewed or taken in twice.
 ---
 
-import { Aside, CardGrid, LinkCard, Steps } from "@astrojs/starlight/components";
+import { Aside, Steps } from "@astrojs/starlight/components";
 import Experimental from "../../../components/Experimental.astro";
 
 <Experimental of="fleet" />
@@ -106,8 +106,3 @@ later: turn it off there.
 | `wh build resume` | Turn Build's intake on here, the same way |
 | `--drop-repos` | Turn it on although the other Mac reviews or takes in repos this one doesn't |
 | `--peer-away` | Turn it on with the other Mac gone, without its working state |
-
-<CardGrid>
-  <LinkCard title="Hand off work with the pen" description="Move a docket and its work to the other Mac." href="/fleet/pen/" />
-  <LinkCard title="How it stays correct" description="One writer per docket, signed and checked on both Macs." href="/fleet/correct/" />
-</CardGrid>

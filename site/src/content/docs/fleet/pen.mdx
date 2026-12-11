@@ -3,7 +3,7 @@ title: Hand off work with the pen
 description: Move a docket to the other Mac when you change desks, its unpushed commits and uncommitted changes with it, and ask for it back when you return.
 ---
 
-import { Aside, CardGrid, LinkCard, Steps } from "@astrojs/starlight/components";
+import { Aside, Steps } from "@astrojs/starlight/components";
 import FleetDiagram from "../../../components/FleetDiagram.astro";
 import Shot from "../../../components/Shot.astro";
 import Experimental from "../../../components/Experimental.astro";
@@ -190,8 +190,3 @@ revoked joins again as a new node, with a new node id and prefix.
 | `wh pen ask D-12` | Ask the Mac holding it for its pen: it comes now, or fails at once if that Mac is asleep |
 | `wh pen work D-12` | Where its work is on this Mac. `--retry` takes it in now |
 | `wh fleet revoke NODE --reason "…"` | On the Mac holding the root key: a Mac gone for good. Its pens come home |
-
-<CardGrid>
-  <LinkCard title="How it stays correct" description="One writer per docket, signed and checked on both Macs." href="/fleet/correct/" />
-  <LinkCard title="Answer from either Mac" description="One Inbox across both Macs." href="/fleet/answer/" />
-</CardGrid>

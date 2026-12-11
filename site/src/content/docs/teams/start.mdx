@@ -3,7 +3,7 @@ title: Start a workspace
 description: Get a team workspace running. One person runs the workspace hub, the first admin makes the workspace, and every engineer joins from their own Mac.
 ---
 
-import { Aside, CardGrid, LinkCard, Steps, Tabs, TabItem } from "@astrojs/starlight/components";
+import { Aside, Steps, Tabs, TabItem } from "@astrojs/starlight/components";
 import Shot from "../../../components/Shot.astro";
 
 One person runs the workspace hub, once. The first admin makes the workspace
@@ -156,8 +156,3 @@ holds a secret is held in your Inbox before it leaves: `wh team send N` or
   Nothing was taken in. Tell the workspace's admin, and keep the hub's log
   (`wh logs`).
 - **`wh verify ACME-1`** checks your copy against every member's keys.
-
-<CardGrid>
-  <LinkCard title="How teams work" description="Shared dockets, owners and members, agents across Macs, and what stays on your Mac." href="/teams/overview/" />
-  <LinkCard title="A workspace hub on GCP" description="The Terraform module, step by step." href="/teams/gcp/" />
-</CardGrid>
