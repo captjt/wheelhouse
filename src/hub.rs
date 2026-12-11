@@ -2284,6 +2284,10 @@ mod fleet_tests {
         .unwrap();
         let (_, why) = forward(&shared, &s1, "approve", seen.clone()).await.unwrap().unwrap_err();
         assert!(why.starts_with("Mac Studio is asleep, or off the network (last heard ") && why.ends_with("Answer it on Mac Studio, or here once it's awake"), "{why}");
+        // A pane there that isn't acted on from here names the Mac too; the
+        // setting it points at still takes this Mac's node id.
+        let why = crate::agents::peer_refusal(&shared.lock(), "studio", &s1);
+        assert!(why.starts_with(&format!("{s1} is Mac Studio's: ")) && !why.contains("studio's"), "{why}");
         // A message the studio took and then broke off from: never "asleep,
         // wasn't written". It can't be told.
         let broken = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
