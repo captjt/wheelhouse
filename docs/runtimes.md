@@ -28,8 +28,9 @@ wh status                    # each runtime: following, not connected, or not in
 
 ## Where new agents open
 
-`wh start`, Build and Review open their panes on one runtime: Rex unless
-you pick Herdr in Settings (Runtimes), or set it yourself:
+`wh start`, Build and Review open their panes on one runtime: Rex, or
+Herdr when Rex isn't installed. With both installed, pick Herdr in Settings
+(Runtimes), or set it yourself:
 
 ```json
 // ~/.config/wheelhouse/settings.json

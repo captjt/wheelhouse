@@ -39,9 +39,9 @@ test("a pane id names its runtime and Open label follows the pane, falling back 
   assert.equal(openLabel(null, "herdr:t9"), "Open in Herdr");
 });
 
-test("new agents open where the hub says, Herdr first and as fallback", () => {
+test("new agents open where the hub says, and in Rex when it says nothing", () => {
   assert.equal(spawnRuntime({ runtimes: [rex({ spawn: false }), herdr({ spawn: true })] }), "Herdr");
-  assert.equal(spawnRuntime({}), "Herdr");
+  assert.equal(spawnRuntime({}), "Rex");
   assert.equal(followedRuntimes({ runtimes: [rex(), herdr()] }), "Rex and Herdr");
   assert.equal(followedRuntimes({ runtimes: [rex(), herdr({ connected: false })] }), "Rex");
   assert.deepEqual(

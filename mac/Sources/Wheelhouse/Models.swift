@@ -764,7 +764,7 @@ struct HubState: Hashable {
         return a.isEmpty ? [RuntimeLink(j: .object(["name": .string("rex"), "title": .string("Rex"), "connected": .bool(rexConnected), "error": j["rex"]["error"], "installed": .bool(true), "spawn": .bool(true)]))] : a
     }
     /// Where new agents open, for people.
-    var spawnRuntime: String { runtimes.first { $0.spawn }?.title ?? "Herdr" }
+    var spawnRuntime: String { runtimes.first { $0.spawn }?.title ?? "Rex" }
     /// The runtimes followed now: "Rex and Herdr".
     var followed: String {
         let on = orderRuntimes(runtimes).filter(\.connected).map(\.title)

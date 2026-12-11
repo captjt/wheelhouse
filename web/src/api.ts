@@ -263,7 +263,7 @@ export const followedRuntimes = (
 
 /** Where new agents open, for people. */
 export const spawnRuntime = (s?: { runtimes?: RuntimeLink[] } | null): string =>
-  s?.runtimes?.find((r) => r.spawn)?.title ?? "Herdr";
+  s?.runtimes?.find((r) => r.spawn)?.title ?? "Rex";
 
 export type Live = {
   block: string;

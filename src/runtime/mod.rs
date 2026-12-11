@@ -104,20 +104,15 @@ pub fn pane_from_env() -> Option<String> {
 }
 
 /// The runtime Wheelhouse picks when neither `$WH_RUNTIME` nor `settings.json`
-/// sets one: Herdr if installed, else Rex if installed, else Herdr.
-fn default_spawn_kind_with(herdr_installed: bool, rex_installed: bool) -> Kind {
-    if herdr_installed {
-        Kind::Herdr
-    } else if rex_installed {
-        Kind::Rex
-    } else {
-        Kind::Herdr
-    }
+/// sets one: Rex, the runtime Wheelhouse recommends, if it's installed, else
+/// Herdr.
+fn default_spawn_kind_with(rex_installed: bool) -> Kind {
+    if rex_installed { Kind::Rex } else { Kind::Herdr }
 }
 
 /// The default runtime for new agents on this Mac right now.
 pub fn default_spawn_kind() -> Kind {
-    default_spawn_kind_with(herdr::installed(), rex::installed())
+    default_spawn_kind_with(rex::installed())
 }
 
 /// Where Wheelhouse opens the agents it starts (`wh start`, Build, Review):
@@ -939,11 +934,9 @@ mod tests {
     }
 
     #[test]
-    fn default_spawn_kind_prefers_herdr_then_installed_rex_then_herdr() {
-        assert_eq!(default_spawn_kind_with(true, true), Kind::Herdr);
-        assert_eq!(default_spawn_kind_with(true, false), Kind::Herdr);
-        assert_eq!(default_spawn_kind_with(false, true), Kind::Rex);
-        assert_eq!(default_spawn_kind_with(false, false), Kind::Herdr);
+    fn default_spawn_kind_is_rex_when_installed_else_herdr() {
+        assert_eq!(default_spawn_kind_with(true), Kind::Rex);
+        assert_eq!(default_spawn_kind_with(false), Kind::Herdr);
     }
 
     #[test]

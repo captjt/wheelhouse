@@ -473,7 +473,7 @@ struct RuntimeSection: View {
     var body: some View {
         let rt = model.view?["runtime"] ?? .null
         let all = orderRuntimes(rt["runtimes"].array.map(RuntimeLink.init))
-        let current = rt["value"].str ?? "herdr"
+        let current = rt["value"].str ?? "rex"
         let lock = model.lockReason(for: "runtime")
         let locked = rt["env"].text != nil || model.busy.contains("runtime") || lock != nil
         if !all.isEmpty {
