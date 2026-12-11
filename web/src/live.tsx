@@ -78,7 +78,7 @@ export function LiveProvider({ children }: { children: ReactNode }) {
     connect();
     // Each other Mac's hub the app reads (fleet phase 8): its events too,
     // on the one stream. One that drops is tried again, slower.
-    const others = new Map<string, { es: EventSource | null; retry?: number }>();
+    const others = new Map<string, { es: EventSource | null; retry?: number; up?: boolean }>();
     const follow = () => {
       const want = new Map(peers().map((p) => [`${p.node}=${p.base}`, p.base]));
       for (const [k, o] of others)
@@ -89,7 +89,7 @@ export function LiveProvider({ children }: { children: ReactNode }) {
         }
       for (const [k, base] of want) {
         if (others.has(k)) continue;
-        const o: { es: EventSource | null; retry?: number } = { es: null };
+        const o: { es: EventSource | null; retry?: number; up?: boolean } = { es: null };
         others.set(k, o);
         const open = () => {
           if (others.get(k) !== o) return;
@@ -99,15 +99,21 @@ export function LiveProvider({ children }: { children: ReactNode }) {
             addEvent(pending, m.data, performance.now());
             schedule();
           };
+          // Everything read again only as it comes or goes, never on each failed retry.
           es.onopen = () => {
+            if (o.up) return;
+            o.up = true;
             merge(pending, { ...emptyChange(performance.now()), all: true });
             schedule();
           };
           es.onerror = () => {
             es.close();
-            // Gone away: read again, so the app shows it away and its copies stand in.
-            merge(pending, { ...emptyChange(performance.now()), all: true });
-            schedule();
+            if (o.up) {
+              // Gone away: read again, so the app shows it away and its copies stand in.
+              o.up = false;
+              merge(pending, { ...emptyChange(performance.now()), all: true });
+              schedule();
+            }
             o.retry = window.setTimeout(open, 10_000);
           };
         };

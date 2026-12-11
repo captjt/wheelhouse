@@ -53,7 +53,7 @@ pub fn route(core: &crate::hub::Core, docket: Option<&str>) -> Route {
     let Some(origin) = core.link.phone_origin.clone() else { return Route::Here };
     // The origin relays sealed pushes (fleet phase 8): the phone has only
     // its app, so nothing of this Mac's goes to this Mac's own phones.
-    let relays = core.fleet.node() != Some(origin.as_str()) && crate::fleet::web::peer_relays(core, &origin);
+    let relays = core.fleet.node() != Some(origin.as_str()) && crate::fleet::web::origin_relays(core, &origin);
     let Some(d) = docket else { return if relays { Route::Sealed(origin) } else { Route::Here } };
     if let Some(holder) = core.pen_away(d) {
         // Written on another Mac (its own, or one whose pen it holds): it
@@ -81,7 +81,7 @@ pub fn route_words(core: &crate::hub::Core, subs: usize) -> Option<String> {
         return Some("This Mac is the phone's origin: it pushes for every Mac in the fleet (fleet.phone_origin).".into());
     }
     let n = if subs == 1 { "1 phone".to_string() } else { format!("{subs} phones") };
-    if crate::fleet::web::peer_relays(core, origin) {
+    if crate::fleet::web::origin_relays(core, origin) {
         let name = crate::fleet::link::peer_name(core, origin);
         // Kept, never removed for you: Unsubscribe them below (docs/fleet.md).
         let unused = if subs == 0 {
@@ -106,7 +106,7 @@ pub async fn through(shared: &Shared, origin: &str, docket: &str, kind: &str, ti
     let relays = {
         let core = shared.lock();
         let _ = crate::fleet::store::count_write(core.store.conn(), docket, origin, kind, "push", outcome);
-        crate::fleet::web::peer_relays(&core, origin)
+        crate::fleet::web::origin_relays(&core, origin)
     };
     // The origin relays: the phone has only its app, so never from here.
     if relays {

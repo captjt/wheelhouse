@@ -36,7 +36,7 @@ fn test_web() -> Option<String> {
 }
 
 /// Whether this is a stand-in hub that takes loopback app addresses.
-fn loopback_ok() -> bool {
+pub fn loopback_ok() -> bool {
     test_web().is_some()
 }
 
@@ -81,33 +81,64 @@ pub fn origin_ok(o: &str, loopback: bool) -> bool {
     }
 }
 
-/// The app addresses this hub answers a browser from, other than its own:
-/// each peer's, as its last `hello` named it, while it's a live node on
-/// the fleet log. A peer that left (no longer a peer) or was revoked is
-/// gone from it at once: it's read anew each time, never kept.
+/// The app address this hub answers a browser from, other than its own:
+/// the phone origin's (`fleet.phone_origin`), as its last `hello` named
+/// it, while it's a live node on the fleet log, and only on this Mac's own
+/// tailnet. None when this hub is the origin, or has none: no other Mac's
+/// app answers for this one's agents but the one the phone keeps (that
+/// app answers them as this Mac's own does: `fleet.answer` is about
+/// another hub, not a page). A peer that left or was revoked is gone from
+/// it at once: it's read anew each time, never kept.
 pub fn allowed(core: &Core) -> Vec<String> {
     let Some(r) = core.link.roster.as_ref() else { return Vec::new() };
-    let me = core.fleet.node();
+    let Some(origin) = core.link.phone_origin.as_deref().filter(|o| Some(*o) != core.fleet.node()) else { return Vec::new() };
+    if !r.nodes.get(origin).is_some_and(|n| n.revoked_at.is_none()) {
+        return Vec::new();
+    }
     let loopback = loopback_ok();
     let own = own_web(core);
-    let mut out: Vec<String> = super::store::peers(core.store.conn())
+    // Only a name on this Mac's tailnet: never a host on another (a Funnel's).
+    let tailnet = |o: &str| loopback || own.as_deref().and_then(domain).is_some_and(|d| domain(o) == Some(d));
+    super::store::peers(core.store.conn())
         .unwrap_or_default()
         .into_iter()
-        .filter(|p| Some(p.node.as_str()) != me && r.nodes.get(&p.node).is_some_and(|n| n.revoked_at.is_none()))
+        .filter(|p| p.node == origin)
         .filter_map(|p| p.hello.as_ref()?["web"].as_str().map(str::to_string))
-        .filter(|o| origin_ok(o, loopback) && Some(o) != own.as_ref())
-        .collect();
-    out.sort();
-    out.dedup();
-    out
+        .filter(|o| origin_ok(o, loopback) && Some(o) != own.as_ref() && tailnet(o))
+        .take(1)
+        .collect()
+}
+
+/// An app address's tailnet (`tail1234.ts.net` of `https://mbp.tail1234.ts.net:7500`).
+fn domain(o: &str) -> Option<&str> {
+    let host = o.split_once("://")?.1;
+    let host = host.rsplit_once(':').map_or(host, |(h, _)| h);
+    host.split_once('.').map(|(_, d)| d).filter(|d| d.ends_with(".ts.net"))
 }
 
 /// A peer's app address, as its last `hello` named it, when it's one this
 /// hub answers (`allowed`).
 pub fn peer_web(core: &Core, node: &str) -> Option<String> {
+    // Only the phone's origin reads the others, and only one that answers it:
+    // it names this hub its origin too (its `allowed` is this hub's app).
+    let me = core.fleet.node()?;
+    if core.link.phone_origin.as_deref() != Some(me) || node == me || super::link::peer_phone_origin(core, node).as_deref() != Some(me) {
+        return None;
+    }
+    core.link.roster.as_ref()?.nodes.get(node).filter(|n| n.revoked_at.is_none())?;
     let said = super::store::peers(core.store.conn()).ok()?.into_iter().find(|p| p.node == node)?.hello?;
     let web = said["web"].as_str()?.to_string();
-    allowed(core).contains(&web).then_some(web)
+    let loopback = loopback_ok();
+    let own = own_web(core);
+    let tailnet = loopback || own.as_deref().and_then(domain).is_some_and(|d| domain(&web) == Some(d));
+    (origin_ok(&web, loopback) && Some(&web) != own.as_ref() && tailnet).then_some(web)
+}
+
+/// Whether `origin` passes this Mac's pushes on sealed: it speaks the
+/// relay, and says it's the phone's origin. Until it says both (set on
+/// this Mac first, or not heard yet), pushes go as before.
+pub fn origin_relays(core: &Core, origin: &str) -> bool {
+    peer_relays(core, origin) && super::link::peer_phone_origin(core, origin).as_deref() == Some(origin)
 }
 
 /// Whether a peer said it speaks the sealed push relay.
@@ -117,8 +148,8 @@ pub fn peer_relays(core: &Core, node: &str) -> bool {
 
 /// The routes another member's app may call here, in one table: what a
 /// docket's page, the lists and the Inbox read, and what answers an agent
-/// there. `{id}` is a fleet docket id, `{n}` a number, `{digest}` 64 hex
-/// digits. Never Settings, a share, a push subscription, memory, starting
+/// there. `{id}` is a fleet docket id, `{n}` a number.
+/// Never Settings, a share, a push subscription, memory, starting
 /// an agent, the pen, a call's proposals or the hub itself: those are done
 /// in this Mac's own app. A test holds the app to it: every docket or
 /// message route the app calls is here or in `OWN_ONLY`.
@@ -130,7 +161,6 @@ pub fn peer_relays(core: &Core, node: &str) -> bool {
 pub const CROSS: &[(&str, &str)] = &[
     ("GET", "/api/state"),
     ("GET", "/api/events"),
-    ("GET", "/api/status"),
     ("GET", "/api/dockets/{id}"),
     ("GET", "/api/dockets/{id}/screen"),
     ("GET", "/api/dockets/{id}/subagents"),
@@ -138,8 +168,6 @@ pub const CROSS: &[(&str, &str)] = &[
     ("GET", "/api/dockets/{id}/record/{n}"),
     ("GET", "/api/dockets/{id}/picker"),
     ("GET", "/api/dockets/{id}/diff"),
-    ("GET", "/api/dockets/{id}/export"),
-    ("GET", "/api/blobs/{digest}"),
     ("POST", "/api/dockets/{id}/note"),
     ("POST", "/api/dockets/{id}/compose"),
     ("POST", "/api/dockets/{id}/send"),
@@ -158,9 +186,9 @@ pub const CROSS: &[(&str, &str)] = &[
 
 /// The docket and message routes the app calls only on its own hub, never
 /// at another Mac's address: what moves work, runs a repo's checks, writes
-/// to GitHub or Linear, or isn't an answer.
+/// to GitHub or Linear, isn't an answer, or is a link (the record's export).
 #[cfg(test)]
-const OWN_ONLY: &[&str] = &["pen", "linear", "calls", "proposals", "check", "comments"];
+const OWN_ONLY: &[&str] = &["pen", "linear", "calls", "proposals", "check", "comments", "export"];
 
 /// Whether another member's app may call `method path` here (`CROSS`).
 pub fn cross_ok(method: &axum::http::Method, path: &str) -> bool {
@@ -173,7 +201,6 @@ pub fn cross_ok(method: &axum::http::Method, path: &str) -> bool {
             && pat.iter().zip(&segs).all(|(p, s)| match *p {
                 "{id}" => crate::fleet::is_fleet(s),
                 "{n}" => !s.is_empty() && s.len() <= 12 && s.bytes().all(|b| b.is_ascii_digit()),
-                "{digest}" => s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()),
                 lit => lit == *s,
             })
     })
@@ -322,7 +349,6 @@ mod tests {
             (&get, "/api/dockets/D-12"),
             (&get, "/api/dockets/D-12/screen"),
             (&get, "/api/dockets/D-12/record/3"),
-            (&get, &format!("/api/blobs/{}", "a".repeat(64))),
             (&post, "/api/dockets/D-12/approve"),
             (&post, "/api/dockets/D-12/deny"),
             (&post, "/api/dockets/D-12/compose"),
@@ -340,6 +366,10 @@ mod tests {
             (&get, "/api/dockets/ACME-1"),
             (&get, "/api/dockets/F-0"),
             (&get, "/api/blobs/abc"),
+            // Files and the record's export load as links from the app's own hub, never another's.
+            (&get, &format!("/api/blobs/{}", "a".repeat(64))),
+            (&get, "/api/dockets/D-12/export"),
+            (&get, "/api/status"),
             (&get, "/fleet/v1/hello"),
             (&get, "/"),
             (&get, "/api/dockets//x"),

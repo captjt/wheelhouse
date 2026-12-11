@@ -5,6 +5,7 @@ import { awayWords, mergeStates, readable, routed, setRoutes, webOk, type PeerRe
 import type { HubState } from "../src/api.ts";
 
 const MBP = "https://mbp.tail1.ts.net:7500";
+const STUDIO = "https://studio.tail1.ts.net:7500";
 const d = (id: string, written_here: boolean | undefined, title = id, updated_at = "2026-12-11T10:00:00Z") => ({ id, title, status: "in_progress", created_at: updated_at, updated_at, written_here });
 
 function state(over: Partial<HubState>): HubState {
@@ -91,5 +92,36 @@ test("only an app address a hub could have is read", () => {
   for (const ok of [MBP, "https://a.b.c.ts.net", "http://127.0.0.1:7741", "http://localhost:9"]) assert.ok(webOk(ok), ok);
   for (const bad of ["", "https://evil.example", "https://mbp.tail1.ts.net.evil.example", "javascript:alert(1)", "http://10.0.0.1:80", "https://mbp.tail1.ts.net:7500/x", "//mbp.tail1.ts.net", null, 7]) assert.ok(!webOk(bad), String(bad));
   const s = state({ presence: [{ node: "mbp", awake: true, web: MBP }, { node: "x", awake: true, web: "https://evil.example" }, { node: "y", awake: true }] as never });
-  assert.deepEqual(readable(s), [{ node: "mbp", base: MBP }]);
+  // Only the phone's one app, at the address the other Macs answer, reads them.
+  assert.deepEqual(readable(s, STUDIO), []);
+  const origin = state({ ...s, fleet: { node: "studio", prefix: "S", suffix: "studio", phone_app: STUDIO } } as never);
+  assert.deepEqual(readable(origin, STUDIO), [{ node: "mbp", base: MBP }]);
+  assert.deepEqual(readable(origin, "http://127.0.0.1:7500"), [], "the same hub's app on loopback: its own only");
+  assert.deepEqual(readable(origin, undefined), []);
+});
+
+test("another Mac's word is checked: only its own dockets, or one whose pen it holds, and only in the shape shown", () => {
+  const liar = state({
+    fleet: { node: "mbp", prefix: "D", suffix: "mbp" },
+    dockets: [
+      d("S-1", true, "taken over"),
+      d("D-3", true, { toString: () => "x" } as never),
+      { id: "D-4", title: "no status" },
+      d("D-5", true, "fine"),
+    ] as never,
+    asks: [{ docket: "D-5", what: "blocked", app: "claude-code", msg: { html: "<b>" } }, { docket: "D-5", what: "blocked", app: "claude-code", msg: "Ok?" }] as never,
+    messages: [{ id: 1, docket: "D-5", from: "b", to: "me", body: ["not", "text"], options: [], status: "open", created_at: "x" }] as never,
+  });
+  const m = mergeStates(studio, [{ node: "mbp", base: MBP, state: liar, live: true }]);
+  const s1 = m.state.dockets.find((x) => x.id === "S-1");
+  assert.equal(s1?.title, "S-1", "the studio's own docket stays its own");
+  assert.equal(m.dockets.get("S-1"), undefined);
+  assert.deepEqual(m.state.dockets.filter((x) => x.id === "D-3" || x.id === "D-4"), []);
+  assert.equal(m.dockets.get("D-5"), MBP);
+  assert.deepEqual(m.state.asks.filter((a) => a.docket === "D-5").map((a) => a.msg), ["Ok?"]);
+  assert.equal(m.state.messages.filter((x) => x.docket === "D-5").length, 0);
+  // A docket of the studio's whose pen the studio says mbp holds: mbp's word stands.
+  const penned = state({ ...studio, dockets: [{ ...d("S-1", false), writer: "mbp" }, d("D-2", false, "served copy")] } as never);
+  const m2 = mergeStates(penned, [{ node: "mbp", base: MBP, state: liar, live: true }]);
+  assert.equal(m2.dockets.get("S-1"), MBP);
 });

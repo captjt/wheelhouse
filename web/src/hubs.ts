@@ -60,10 +60,18 @@ export function peerMacs(s: HubState | null | undefined): PeerMac[] {
   return ((s?.presence ?? []) as PeerMac[]).filter((p) => p && typeof p.node === "string");
 }
 
-/** The other Macs this app reads directly: those whose app address it has. */
-export function readable(s: HubState | null | undefined): { node: string; base: string }[] {
+/**
+ * The other Macs this app reads directly: those whose app address it has,
+ * and only when this is the phone's one app, loaded from the address the
+ * other Macs answer (`fleet.phone_app`). Anywhere else (this Mac's app on
+ * loopback, or a Mac that isn't the origin) it reads its own hub only, as
+ * before: the others wouldn't answer it.
+ */
+export function readable(s: HubState | null | undefined, here: string | undefined = typeof location === "undefined" ? undefined : location.origin): { node: string; base: string }[] {
+  const app = (s?.fleet as { phone_app?: unknown } | undefined)?.phone_app;
+  if (!here || !webOk(app) || app !== here) return [];
   return peerMacs(s)
-    .filter((p) => webOk(p.web) && (typeof location === "undefined" || p.web !== location.origin))
+    .filter((p) => webOk(p.web) && p.web !== here)
     .map((p) => ({ node: p.node, base: p.web as string }));
 }
 
@@ -107,7 +115,6 @@ export function setRoutes(dockets: Map<string, string>, msgs: Map<number, { base
 export const CROSS: readonly (readonly [string, string])[] = [
   ["GET", "/api/state"],
   ["GET", "/api/events"],
-  ["GET", "/api/status"],
   ["GET", "/api/dockets/{id}"],
   ["GET", "/api/dockets/{id}/screen"],
   ["GET", "/api/dockets/{id}/subagents"],
@@ -115,8 +122,6 @@ export const CROSS: readonly (readonly [string, string])[] = [
   ["GET", "/api/dockets/{id}/record/{n}"],
   ["GET", "/api/dockets/{id}/picker"],
   ["GET", "/api/dockets/{id}/diff"],
-  ["GET", "/api/dockets/{id}/export"],
-  ["GET", "/api/blobs/{digest}"],
   ["POST", "/api/dockets/{id}/note"],
   ["POST", "/api/dockets/{id}/compose"],
   ["POST", "/api/dockets/{id}/send"],
@@ -145,7 +150,6 @@ export function crossOk(method: string, path: string): boolean {
         const s = segs[i];
         if (w === "{id}") return parseDocketId(decodeURIComponent(s)) != null;
         if (w === "{n}") return /^[0-9]{1,12}$/.test(s);
-        if (w === "{digest}") return /^[0-9a-f]{64}$/.test(s);
         return w === s;
       })
     );
@@ -191,6 +195,22 @@ const ALIAS = 1e12;
  * Everything else (settings, runtimes, the team, presence) stays the
  * origin's.
  */
+// ---- what another hub says, checked ----
+
+const str = (v: unknown): v is string => typeof v === "string";
+const optStr = (v: unknown) => v == null || typeof v === "string";
+
+/** A docket as another Mac's hub lists it, in the shape the app shows; else not shown. */
+function docketOk(d: unknown): d is Docket {
+  const x = d as Partial<Docket> | null;
+  return !!x && typeof x === "object" && str(x.id) && parseDocketId(x.id) != null && str(x.title) && str(x.status) && str(x.updated_at) && optStr(x.writer);
+}
+const askOk = (a: Ask) => !!a && str(a.docket) && str(a.what) && str(a.app) && optStr(a.msg) && optStr(a.title) && optStr(a.kind) && optStr(a.since);
+const agentOk = (a: HubAgent) => !!a && str(a.block) && optStr(a.docket) && optStr(a.state) && optStr(a.msg);
+const msgOk = (m: Msg) =>
+  !!m && str(m.body) && str(m.from) && str(m.status) && optStr(m.subject) && optStr(m.docket) && Array.isArray(m.options) && m.options.every(str);
+const attentionOk = (a: Attention) => !!a && optStr(a.docket);
+
 export function mergeStates(
   own: HubState,
   reads: readonly PeerRead[],
@@ -206,9 +226,13 @@ export function mergeStates(
   ];
   const pick = new Map<string, { base: string; d: Docket }>();
   const all = new Map<string, { base: string; prefix: string; d: Docket }[]>();
+  // This hub's own word on who writes each docket (its pen), to check another's claim by.
+  const ownWriter = new Map((own.dockets ?? []).filter((d) => d && str(d.id)).map((d) => [d.id, d.writer ?? null]));
   for (const src of srcs)
-    for (const d of src.s.dockets ?? []) {
-      if (!d || typeof d.id !== "string") continue;
+    for (const d of Array.isArray(src.s.dockets) ? src.s.dockets : []) {
+      if (src.base === "" ? !d || !str(d.id) : !docketOk(d)) continue;
+      // Another Mac lists only its own (its prefix) or one whose pen this hub says it holds.
+      if (src.base !== "" && parseDocketId(d.id)?.prefix !== src.prefix && ownWriter.get(d.id) !== src.node) continue;
       const l = all.get(d.id) ?? [];
       l.push({ base: src.base, prefix: src.prefix, d });
       all.set(d.id, l);
@@ -234,11 +258,13 @@ export function mergeStates(
   const attention: Attention[] = [];
   const messages: Msg[] = [];
   const msgs = new Map<number, { base: string; id: number }>();
+  const list = <T,>(v: T[] | undefined, own: boolean, ok: (x: T) => boolean): T[] => (Array.isArray(v) ? (own ? v : v.filter(ok)) : []);
   srcs.forEach((src, i) => {
-    for (const a of src.s.asks ?? []) if (from(a.docket, src.base)) asks.push(a);
-    for (const a of src.s.agents ?? []) if (a.docket ? from(a.docket, src.base) : src.base === "") agents.push(a);
-    for (const a of src.s.attention ?? []) if (a.docket ? from(a.docket, src.base) : src.base === "") attention.push(a);
-    for (const m of src.s.messages ?? []) {
+    const mine = src.base === "";
+    for (const a of list(src.s.asks, mine, askOk)) if (from(a.docket, src.base)) asks.push(a);
+    for (const a of list(src.s.agents, mine, agentOk)) if (a.docket ? from(a.docket, src.base) : mine) agents.push(a);
+    for (const a of list(src.s.attention, mine, attentionOk)) if (a.docket ? from(a.docket, src.base) : mine) attention.push(a);
+    for (const m of list(src.s.messages, mine, msgOk)) {
       if (m.docket ? !from(m.docket, src.base) : false) continue;
       if (src.base === "") messages.push(m);
       else if (Number.isSafeInteger(m.id) && m.id >= 0 && m.id < ALIAS) {
@@ -256,9 +282,12 @@ export function mergeStates(
   const items = own.fleet_items ?? { messages: [], reviews: [] };
   const reviews: FleetReview[] = items.reviews.filter((r) => !direct.has(r.node));
   for (const r of live)
-    for (const p of r.state?.review?.prs ?? []) {
-      const pr = p as { docket?: string | null; key?: string | null; title?: string | null; attention?: FleetReview["attention"] | null; updated_at?: string | null };
-      if (pr.attention && pr.docket) reviews.push({ node: r.node, docket: pr.docket, key: pr.key ?? null, title: pr.title ?? null, attention: pr.attention, updated_at: pr.updated_at ?? null });
+    for (const p of Array.isArray(r.state?.review?.prs) ? (r.state?.review?.prs ?? []) : []) {
+      const pr = p as { docket?: unknown; key?: unknown; title?: unknown; attention?: unknown; updated_at?: unknown } | null;
+      const at = pr?.attention as FleetReview["attention"] | null | undefined;
+      const atOk = !!at && typeof at === "object" && optStr(at.kind) && optStr(at.text) && (at.round == null || typeof at.round === "number");
+      if (!pr || !atOk || !str(pr.docket) || !parseDocketId(pr.docket) || !optStr(pr.key) || !optStr(pr.title) || !optStr(pr.updated_at)) continue;
+      reviews.push({ node: r.node, docket: pr.docket, key: (pr.key as string | null) ?? null, title: (pr.title as string | null) ?? null, attention: at, updated_at: (pr.updated_at as string | null) ?? null });
     }
   const fleetItems = { ...items, messages: items.messages.filter((m) => !direct.has(m.node)), reviews };
   const away: AwayMac[] = macs
@@ -266,7 +295,8 @@ export function mergeStates(
     .map((m) => ({
       node: m.node,
       name: (typeof m.name === "string" && m.name) || m.node,
-      why: !m.awake ? ("asleep" as const) : webOk(m.web) ? ("unreachable" as const) : ("older" as const),
+      // A hub that doesn't say `relay` is an older build; one that does, with no address yet, isn't answering this app.
+      why: !m.awake ? ("asleep" as const) : webOk(m.web) || m.relay === true ? ("unreachable" as const) : ("older" as const),
       lastHeard: m.last_heard ?? null,
       unserved: typeof m.unserved === "number" && m.unserved >= 0 ? m.unserved : null,
     }));

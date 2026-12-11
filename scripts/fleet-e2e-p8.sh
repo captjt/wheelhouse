@@ -32,20 +32,21 @@ for h in mbp studio; do
   [ "$h" = studio ] && other=mbp
   until_ "$h doesn't know $other's app address" sh -c "curl -fsS -H 'x-wheelhouse: 1' $(base "$h")/api/fleet | jq -e --arg w '$(base "$other")' '.fleet.peers[] | select(.node == \"$other\") | .hello.web == \$w and .hello.relay == 1'"
 done
+# Narrowed first: a docket the studio has followed stays with it.
+api -X POST "$(base mbp)/api/settings" -d '{"fleet": {"serve": ["you/side", "memory:*"], "phone_origin": "studio"}}' >/dev/null || fail "fleet settings on mbp"
 # Two folders on mbp: a side project it serves the studio, and a client's repo it doesn't.
 for f in side:https://github.com/you/side.git work:git@github.com:acme/quartzwing-portal.git; do
   dir=$t/mbp/${f%%:*}
   mkdir -p "$dir" && git -C "$dir" init -q && git -C "$dir" remote add origin "${f#*:}"
 done
-host_world mbp --arg side "$t/mbp/side" --arg work "$t/mbp/work" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '.sessions[0].windows[0].blocks += [
-  {block_id: "block:side", label: "side", cwd: $side, process: "claude", records: [{state: "idle", app: "claude-code", updated_at: $at}]},
-  {block_id: "block:work", label: "work", cwd: $work, process: "claude", records: [{state: "idle", app: "claude-code", updated_at: $at}]}]'
+# An agent in each, as phase 6 starts one (start_agent): its folder from its SessionStart.
+start_agent mbp block:side "$t/mbp/side"
+start_agent mbp block:work "$t/mbp/work"
 until_ "the side and work agents have no dockets on mbp" sh -c "curl -fsS $(base mbp)/api/state | jq -e '[.agents[] | select(.block == \"block:side\" or .block == \"block:work\") | .docket // empty] | length == 2'"
 SDk=$(docket_of mbp block:side)
 WD=$(docket_of mbp block:work)
 api -X POST "$(base mbp)/api/dockets/$SDk/set" -d '{"title": "Side project notes"}' >/dev/null || fail "titling $SDk"
 api -X POST "$(base mbp)/api/dockets/$WD/set" -d '{"title": "Quartzwing payroll rollout"}' >/dev/null || fail "titling $WD"
-api -X POST "$(base mbp)/api/settings" -d '{"fleet": {"serve": ["you/side", "memory:*"], "phone_origin": "studio"}}' >/dev/null || fail "fleet settings on mbp"
 api -X POST "$(base studio)/api/settings" -d '{"fleet": {"serve": ["*"], "phone_origin": "studio"}}' >/dev/null || fail "fleet settings on the studio"
 api "$(base mbp)/api/fleet/repos" >/dev/null || fail "mbp's repos"
 until_ "the studio doesn't hold mbp's side docket $SDk" sh -c "curl -fsS $(base studio)/api/dockets/$SDk >/dev/null"
@@ -85,14 +86,14 @@ jq -e --arg u "/#/d/$WD" '.url == $u and (.body | test("Quartzwing payroll rollo
 jq -e 'select(.note)' "$t/studio/pushes.jsonl" >/dev/null && fail "the studio pushed words of its own about it: $(cat "$t/studio/pushes.jsonl")"
 [ ! -s "$t/mbp/pushes.jsonl" ] || fail "mbp pushed to its own subscriptions: $(cat "$t/mbp/pushes.jsonl")"
 # Then answered in the studio's app, straight to mbp.
-app answer "$(base studio)" "$WD" "Deploy quartzwing to production?" >"$p8/answer" || fail "the studio's app: $(cat "$p8/answer")"
+app answer "$(base studio)" "$WD" "Deploy quartzwing to production?" >"$p8/answer" 2>&1 || fail "the studio's app: $(cat "$p8/answer")"
 jq -e --arg u "$(base mbp)/api/dockets/$WD/approve" '.url == $u' "$p8/answer" >/dev/null || fail "the approve didn't go to mbp: $(cat "$p8/answer")"
 jq -e '[.keys[]? | select(.block == "block:work") | .keys[]] | index("1") != null' "$t/mbp/rex.json" >/dev/null || fail "mbp's work agent wasn't answered: $(jq -c '.keys' "$t/mbp/rex.json")"
 # Nothing of it on the studio: not its title, its ask's words, its repo.
 # Binary files too (the store and its log, -a); case aside (-i).
-if grep -rlai -e quartzwing "$t/studio/state" "$t/studio/hub.log" "$t/studio/pushes.jsonl" >"$p8/trace" 2>/dev/null; then
-  fail "the studio holds a trace of $WD: $(cat "$p8/trace")"
-fi
+rc=0
+grep -rlai -e quartzwing "$t/studio/state" "$t/studio/hub.log" "$t/studio/pushes.jsonl" >"$p8/trace" 2>&1 || rc=$?
+[ "$rc" = 1 ] || fail "the studio holds a trace of $WD (grep $rc): $(cat "$p8/trace")"
 block_on mbp block:work idle
 ok "$WD's ask in the studio's app, approved straight to mbp; the phone opened its push, the studio kept only ciphertext, mbp's own subscription unused, no trace of it on the studio"
 
@@ -103,7 +104,7 @@ python3 -I -m http.server "$((port + 2))" --bind 127.0.0.1 --directory "$p8/thir
 third_pid=$!
 pids+=("$third_pid")
 until_ "the third address didn't start" curl -fsS "$third/"
-app refused "$third/" "$(base mbp)" "$WD" >"$p8/refused" || fail "$(cat "$p8/refused")"
+app refused "$third/" "$(base mbp)" "$WD" >"$p8/refused" 2>&1 || fail "$(cat "$p8/refused")"
 kill "$third_pid" 2>/dev/null || true
 api "$(base mbp)/api/dockets/$WD" | jq -e '[.entries[] | select(.body == "from another address")] | length == 0' >/dev/null || fail "a note from the third address went in"
 ok "refused in the browser: $(cat "$p8/refused")"
@@ -111,9 +112,10 @@ ok "refused in the browser: $(cat "$p8/refused")"
 step "phase 8: mbp stopped, the studio's app names it and shows what it serves from its copy"
 name=$(api "$(base studio)/api/state" | jq -r '.presence[] | select(.node == "mbp") | .name')
 [ -n "$name" ] || fail "the studio has no name for mbp"
-api "$(base studio)/api/state" | jq -e '.presence[] | select(.node == "mbp") | .unserved >= 1' >/dev/null || fail "mbp's unserved count: $(api "$(base studio)/api/state" | jq -c .presence)"
+# Said in mbp's presence, asked every 10 s: how many, never which.
+until_ "mbp's unserved count: $(api "$(base studio)/api/state" | jq -c .presence)" sh -c "curl -fsS $(base studio)/api/state | jq -e '.presence[] | select(.node == \"mbp\") | .unserved >= 1'"
 stop mbp
-app shows "$(base studio)" "Side project notes" --not "Quartzwing payroll rollout" --away "$name" >"$p8/shows" || fail "$(cat "$p8/shows")"
+app shows "$(base studio)" "Side project notes" --not "Quartzwing payroll rollout" --away "$name" >"$p8/shows" 2>&1 || fail "$(cat "$p8/shows")"
 jq -e '.away[0] | test("dockets? not shown")' "$p8/shows" >/dev/null || fail "the unserved dockets aren't counted: $(cat "$p8/shows")"
 start mbp || fail "mbp didn't start again"
 api -X POST "$(base mbp)/api/settings" -d '{"fleet": {"serve": ["*"], "phone_origin": null}}' >/dev/null || fail "mbp's fleet settings back"

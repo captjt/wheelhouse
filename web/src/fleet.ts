@@ -8,7 +8,14 @@
  */
 
 /** This hub in the fleet, as `/api/state` serves it. Older hubs leave it out. */
-export type Fleet = { node: string | null; prefix: string; suffix: string; names?: Record<string, unknown> };
+export type Fleet = {
+  node: string | null;
+  prefix: string;
+  suffix: string;
+  names?: Record<string, unknown>;
+  /** The phone's one app's address, when this hub is the phone's origin (fleet phase 8). */
+  phone_app?: string | null;
+};
 
 let own = "D";
 let names = new Map<string, string>();

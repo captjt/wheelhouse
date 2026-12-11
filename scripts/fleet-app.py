@@ -22,7 +22,14 @@ TIMEOUT = 30_000
 
 
 def browser(p):
-    return p.chromium.launch(headless=True, args=["--use-mock-keychain", "--password-store=basic", "--no-first-run"])
+    args = ["--use-mock-keychain", "--password-store=basic", "--no-first-run"]
+    try:
+        return p.chromium.launch(headless=True, args=args)
+    except Exception as e:
+        if "Executable doesn't exist" not in str(e):
+            raise
+    # Playwright's own Chromium isn't downloaded: the installed Chrome, as headless, in a scratch profile.
+    return p.chromium.launch(channel="chrome", headless=True, args=args)
 
 
 def answer(page, app: str, docket: str, text: str) -> None:

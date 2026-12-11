@@ -75,6 +75,10 @@ pub struct Relay {
     sent: VecDeque<Instant>,
     /// Pushes held for the window, to go as one.
     held: u64,
+    /// Whether each held was an ask (it says "asks"; otherwise "notifications").
+    held_all_asks: bool,
+    /// Windows a held push waited on an origin not ready for it (409): a few, then it's dropped, said and counted.
+    not_yet: u8,
     /// Whether a task waits to send what's held.
     flushing: bool,
     /// On the origin: when each peer last sent a sealed push.
@@ -235,8 +239,13 @@ fn seal(phones: &[Phone], note: &[u8]) -> Result<Value> {
 enum Said {
     Took(Value),
     TooMany,
+    /// The origin isn't ready for it yet (409): it hasn't heard this Mac pushes through it.
+    NotYet(String),
     Failed(anyhow::Error),
 }
+
+/// Held pushes wait at most this many windows on an origin that isn't ready (`Said::NotYet`).
+const NOT_YET_TRIES: u8 = 3;
 
 /// A signed call to the origin, with its status kept (a 429 is held for).
 async fn call(shared: &Shared, origin: &str, method: &str, path: &str, body: Option<&Value>) -> Said {
@@ -259,8 +268,11 @@ async fn call(shared: &Shared, origin: &str, method: &str, path: &str, body: Opt
         return Said::TooMany;
     }
     let v: Value = serde_json::from_slice(&got).unwrap_or_default();
+    if status == reqwest::StatusCode::CONFLICT {
+        return Said::NotYet(said(&v, "not ready"));
+    }
     if !status.is_success() {
-        let msg = v["error"].as_str().map(str::to_string).unwrap_or_else(|| status.to_string());
+        let msg = said(&v, status.as_str());
         return Said::Failed(anyhow!("{origin} refused the push: {msg}"));
     }
     Said::Took(v)
@@ -279,6 +291,7 @@ async fn phones_of(shared: &Shared, origin: &str, fresh: bool) -> Result<Vec<Pho
     let v = match call(shared, origin, "GET", "/fleet/v1/phones", None).await {
         Said::Took(v) => v,
         Said::TooMany => bail!("{origin} said too many"),
+        Said::NotYet(m) => return Err(anyhow::Error::new(NotYetErr(m))),
         Said::Failed(e) => return Err(e),
     };
     let mut out = Vec::new();
@@ -301,7 +314,7 @@ async fn phones_of(shared: &Shared, origin: &str, fresh: bool) -> Result<Vec<Pho
 async fn deliver(shared: &Shared, origin: &str, note: &[u8]) -> Said {
     let phones = match phones_of(shared, origin, false).await {
         Ok(p) => p,
-        Err(e) => return Said::Failed(e),
+        Err(e) => return e.downcast::<NotYetErr>().map_or_else(Said::Failed, |n| Said::NotYet(n.0)),
     };
     if phones.is_empty() {
         return Said::Took(json!({ "sent": 0, "unsure": 0 }));
@@ -328,10 +341,15 @@ async fn deliver(shared: &Shared, origin: &str, note: &[u8]) -> Said {
         return Said::Took(first);
     }
     let n = |v: &Value, k: &str| v[k].as_u64().unwrap_or(0);
+    // A second push through the origin: counted in this Mac's window too.
+    shared.lock().link.relay.sent.push_back(Instant::now());
     match seal(&again, note) {
         Ok(body) => match call(shared, origin, "POST", "/fleet/v1/push/sealed", Some(&body)).await {
             Said::Took(v) => Said::Took(json!({ "sent": n(&first, "sent") + n(&v, "sent"), "unsure": n(&first, "unsure") + n(&v, "unsure") })),
-            _ => Said::Took(first),
+            // The new phone not reached: held, so it hears of it in the next one.
+            Said::TooMany => Said::TooMany,
+            Said::NotYet(m) => Said::NotYet(m),
+            Said::Failed(_) => Said::Took(first),
         },
         Err(_) => Said::Took(first),
     }
@@ -345,7 +363,7 @@ pub async fn send(shared: &Shared, origin: &str, docket: Option<&str>, kind: &st
     let note = {
         let mut core = shared.lock();
         if !window_open(&mut core.link.relay) {
-            hold(shared, &mut core, origin, docket, kind);
+            hold(shared, &mut core, origin, docket, kind, "held");
             return;
         }
         let name = own_name(&core);
@@ -357,7 +375,13 @@ pub async fn send(shared: &Shared, origin: &str, docket: Option<&str>, kind: &st
     let mut core = shared.lock();
     let outcome = match &said {
         Said::TooMany => {
-            hold(shared, &mut core, origin, docket, kind);
+            hold(shared, &mut core, origin, docket, kind, "held");
+            return;
+        }
+        // Set on this Mac first, or the origin restarted and hasn't heard it yet: held, not dropped.
+        Said::NotYet(m) => {
+            say!("push: {origin} isn't ready for it yet ({m}): held");
+            hold(shared, &mut core, origin, docket, kind, "not yet");
             return;
         }
         Said::Took(v) => crate::push::outcome(&Ok(v.clone())),
@@ -396,9 +420,11 @@ fn window_open(r: &mut Relay) -> bool {
 
 /// One more push held, and a task to send what's held once the window
 /// opens, if none waits already.
-fn hold(shared: &Shared, core: &mut Core, origin: &str, docket: Option<&str>, kind: &str) {
-    core.link.relay.held = core.link.relay.held.saturating_add(1);
-    let _ = super::store::count_write(core.store.conn(), docket.unwrap_or(""), origin, kind, "sealed", "held");
+fn hold(shared: &Shared, core: &mut Core, origin: &str, docket: Option<&str>, kind: &str, why: &str) {
+    let r = &mut core.link.relay;
+    r.held_all_asks = (r.held == 0 || r.held_all_asks) && kind == "needs";
+    r.held = r.held.saturating_add(1);
+    let _ = super::store::count_write(core.store.conn(), docket.unwrap_or(""), origin, kind, "sealed", if why == "held" { "held" } else { "not yet" });
     if core.link.relay.flushing {
         return;
     }
@@ -406,6 +432,31 @@ fn hold(shared: &Shared, core: &mut Core, origin: &str, docket: Option<&str>, ki
     let (shared, origin) = (shared.clone(), origin.to_string());
     tokio::spawn(async move { flush(shared, origin).await });
 }
+
+/// The one push for what was held: "MacBook Pro: 3 asks waiting".
+fn held_note(name: &str, n: u64, asks: bool, node: &str) -> Value {
+    let (s, them) = if n == 1 { ("", "it") } else { ("s", "them") };
+    let (what, body) = if asks { ("ask", format!("Open the Inbox to answer {them}.")) } else { ("notification", "Open the Inbox to see what's new.".to_string()) };
+    json!({ "title": format!("{name}: {n} {what}{s} waiting"), "body": body, "tag": format!("held:{node}"), "url": "/#/inbox" })
+}
+
+/// What the origin said went wrong, as it may be shown and logged: one
+/// line, no control characters, at most 200 characters.
+fn said(v: &Value, or: &str) -> String {
+    v["error"].as_str().unwrap_or(or).chars().filter(|c| !c.is_control()).take(200).collect()
+}
+
+/// An origin's 409, carried through `phones_of`.
+#[derive(Debug)]
+struct NotYetErr(String);
+
+impl std::fmt::Display for NotYetErr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "not ready: {}", self.0)
+    }
+}
+
+impl std::error::Error for NotYetErr {}
 
 /// What's held, as one push, once the window opens: "MacBook Pro: 3 asks
 /// waiting". Refused as too many again, it waits another window.
@@ -426,30 +477,41 @@ async fn flush(shared: Shared, origin: String) {
                 continue;
             }
             let n = std::mem::take(&mut r.held);
+            let asks = std::mem::take(&mut r.held_all_asks);
             if n == 0 {
                 r.flushing = false;
                 return;
             }
             r.sent.push_back(Instant::now());
             let name = own_name(&core);
-            let (s, them) = if n == 1 { ("", "it") } else { ("s", "them") };
-            (
-                n,
-                fit(
-                    &json!({ "title": format!("{name}: {n} ask{s} waiting"), "body": format!("Open the Inbox to answer {them}."), "tag": format!("held:{}", core.fleet.node().unwrap_or_default()), "url": "/#/inbox" }),
-                ),
-            )
+            (n, asks, fit(&held_note(&name, n, asks, core.fleet.node().unwrap_or_default())))
         };
-        let said = deliver(&shared, &origin, &note.1).await;
+        let said = deliver(&shared, &origin, &note.2).await;
         let mut core = shared.lock();
+        let r = &mut core.link.relay;
+        let again = |r: &mut Relay| {
+            r.held_all_asks = (r.held == 0 || r.held_all_asks) && note.1;
+            r.held = r.held.saturating_add(note.0);
+        };
         match said {
-            Said::TooMany => {
-                core.link.relay.held = core.link.relay.held.saturating_add(note.0);
+            Said::TooMany => again(r),
+            Said::NotYet(m) if r.not_yet < NOT_YET_TRIES => {
+                r.not_yet += 1;
+                again(r);
+                say!("push: {origin} isn't ready for what's held yet ({m}): another window");
+            }
+            Said::NotYet(m) => {
+                r.not_yet = 0;
+                say!("push: {origin} wasn't ready for {} held in {NOT_YET_TRIES} windows ({m}): not sent", note.0);
+                let _ = super::store::count_write(core.store.conn(), "", &origin, "held", "sealed", "refused");
             }
             Said::Took(v) => {
+                r.not_yet = 0;
                 let _ = super::store::count_write(core.store.conn(), "", &origin, "held", "sealed", crate::push::outcome(&Ok(v)));
             }
+            // Asleep or refused: as any push then, not sent (the phone has only the origin's app), said and counted.
             Said::Failed(e) => {
+                core.link.relay.not_yet = 0;
                 say!("push: what was held didn't go through {origin}: {e:#}");
                 let _ = super::store::count_write(core.store.conn(), "", &origin, "held", "sealed", failed(&e));
             }
@@ -682,11 +744,27 @@ mod tests {
         assert_eq!(take(&studio, "mbp", one(&gid, &gbody).as_bytes()).await.map_err(|e| e.0), Err(StatusCode::CONFLICT));
         assert_eq!(lines().len(), 8, "nothing refused was sent");
 
+        // Not the origin yet (set on this Mac first, or it restarted): held,
+        // not dropped, and sent once it is. Not an ask: said as what it is.
+        tokio::time::sleep(WINDOW * 2).await;
+        mbp.lock().link.relay = Relay::default();
+        send(&mbp, "studio", Some("D-4"), "turn", &ask).await;
+        assert_eq!((lines().len(), mbp.lock().link.relay.held), (8, 1), "held while the Studio isn't ready");
+        studio.lock().link.phone_origin = Some("studio".into());
+        tokio::time::sleep(WINDOW * 3).await;
+        let got = lines();
+        assert_eq!(got.len(), 9, "sent once it was: {got:?}");
+        assert_eq!(open(&got[8], &secret2, &auth2)["title"], "mbp: 1 notification waiting");
+        // Only an origin that says it's the origin relays: until it does, pushed here as before.
+        super::super::store::peer_put(mbp.lock().store.conn(), &peer("studio", &url, json!({ "relay": RELAY }))).unwrap();
+        assert_eq!(crate::push::route(&mbp.lock(), Some("D-4")), crate::push::Route::Here);
+        super::super::store::peer_put(mbp.lock().store.conn(), &peer("studio", &url, json!({ "phone_origin": "studio", "relay": RELAY }))).unwrap();
+
         // The Studio asleep: nothing pushed, from anywhere.
         mbp.lock().link.relay = Relay::default();
         super::super::store::peer_put(mbp.lock().store.conn(), &peer("studio", "http://127.0.0.1:9", json!({ "phone_origin": "studio", "relay": RELAY }))).unwrap();
         send(&mbp, "studio", Some("D-4"), "needs", &ask).await;
-        assert_eq!(lines().len(), 8);
+        assert_eq!(lines().len(), 9);
         unsafe {
             match prev.0 {
                 Some(v) => std::env::set_var("WH_PUSH_SINK", v),

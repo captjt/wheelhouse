@@ -248,7 +248,8 @@ async fn guard(State(shared): State<Shared>, req: Request, next: Next) -> Respon
     // The phone's one app, at another Mac's address (fleet phase 8): that
     // exact address, as a live member's hello names it, and only on what a
     // docket's page and the Inbox call. Anything else is as it always was.
-    let cross = if peer { None } else { member_app(&shared, &req) };
+    // Only through the tailnet listener, past its owner check (a stand-in's loopback aside).
+    let cross = if peer || !(via_tailnet || crate::fleet::web::loopback_ok()) { None } else { member_app(&shared, &req) };
     if let Some(origin) = &cross
         && req.method() == Method::OPTIONS
     {
@@ -523,6 +524,10 @@ async fn state(State(shared): State<Shared>, axum::extract::Query(q): axum::extr
     // Each Mac's name, as both apps show it ("on Mac Studio's pen"): a
     // peer's as its hello said, this Mac's its computer name, else the node id.
     fleet["names"] = Value::Object(crate::fleet::link::mac_names(&core));
+    // The phone's one app (fleet phase 8): its address, when this hub is the
+    // phone's origin. Only an app loaded from there reads the other Macs.
+    let origin = core.link.phone_origin.is_some() && core.link.phone_origin.as_deref() == core.fleet.node();
+    fleet["phone_app"] = json!(if origin { crate::fleet::web::own_web(&core) } else { None });
     drop(core);
     // Off the hub's lock: what changed, and the answer's text.
     for (k, v) in &parts {
@@ -4774,9 +4779,13 @@ mod tests {
         const MBP: &str = "https://mbp.tail1.ts.net:7500";
         let mut core = crate::hub::test_core();
         core.tailnet_owner = Some("you@example.com".into());
+        core.tailnet_host = Some("studio.tail1.ts.net".into());
+        // This hub pushes through mbp: mbp's app, the phone's one, is answered here.
+        core.link.phone_origin = Some("mbp".into());
         let (mut log, _) = Log::fleet(&[("mbp", "owner", &Key::generate("owner")), ("mbp", "hub", &Key::generate("hub"))]);
         log.push("node", json!({ "node": "studio", "prefix": "S", "added_by": "root" })).unwrap();
         log.push("node", json!({ "node": "old", "prefix": "O", "added_by": "root" })).unwrap();
+        log.push("node", json!({ "node": "mini", "prefix": "M", "added_by": "root" })).unwrap();
         core.link.roster = Some(log.roster.clone());
         let peer = |node: &str, web: &str| crate::fleet::store::Peer {
             node: node.into(),
@@ -4889,6 +4898,21 @@ mod tests {
         let csp = r.headers()["content-security-policy"].to_str().unwrap().to_string();
         assert!(csp.contains(&format!("connect-src 'self' {MBP};")), "{csp}");
         assert!(!csp.contains("old.tail1") && csp.contains("script-src 'self';") && !csp.contains('*'), "{csp}");
+
+        // A live member that isn't the phone's origin: its app isn't answered.
+        const MINI: &str = "https://mini.tail1.ts.net:7500";
+        crate::fleet::store::peer_put(shared.lock().store.conn(), &peer("mini", MINI)).unwrap();
+        let r = call(&tailnet, "OPTIONS", "/api/dockets/D-1/approve", MINI, &pre).await.unwrap();
+        assert_eq!((r.status(), acao(&r)), (StatusCode::FORBIDDEN, None), "not the origin");
+        // The origin's hello naming a host on another tailnet (a Funnel's): refused.
+        const AWAY: &str = "https://mbp.tail9.ts.net:7500";
+        crate::fleet::store::peer_put(shared.lock().store.conn(), &peer("mbp", AWAY)).unwrap();
+        let r = call(&tailnet, "OPTIONS", "/api/dockets/D-1/approve", AWAY, &pre).await.unwrap();
+        assert_eq!((r.status(), acao(&r)), (StatusCode::FORBIDDEN, None), "another tailnet");
+        crate::fleet::store::peer_put(shared.lock().store.conn(), &peer("mbp", MBP)).unwrap();
+        // On the loopback listener (no owner check there), no member's app at all.
+        let r = call(&local, "OPTIONS", "/api/dockets/D-1/approve", MBP, &pre).await.unwrap();
+        assert_eq!((r.status(), acao(&r)), (StatusCode::FORBIDDEN, None), "loopback");
 
         // The member leaves: its address is refused at once, its policy gone.
         crate::fleet::store::peer_remove(shared.lock().store.conn(), "mbp").unwrap();
