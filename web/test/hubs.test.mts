@@ -1,7 +1,7 @@
 // One app on the phone (src/hubs.ts, fleet phase 8): several hubs' state as one, each docket from one hub.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { awayWords, mergeStates, readable, routed, setRoutes, webOk, type PeerRead } from "../src/hubs.ts";
+import { awayWords, mergeStates, phoneApp, readable, routed, setRoutes, webOk, type PeerRead } from "../src/hubs.ts";
 import type { HubState } from "../src/api.ts";
 
 const MBP = "https://mbp.tail1.ts.net:7500";
@@ -98,6 +98,9 @@ test("only an app address a hub could have is read", () => {
   assert.deepEqual(readable(origin, STUDIO), [{ node: "mbp", base: MBP }]);
   assert.deepEqual(readable(origin, "http://127.0.0.1:7500"), [], "the same hub's app on loopback: its own only");
   assert.deepEqual(readable(origin, undefined), []);
+  // Only the phone's app names a Mac away (live.tsx): not this hub's app on loopback.
+  assert.ok(phoneApp(origin, STUDIO));
+  assert.ok(!phoneApp(origin, "http://127.0.0.1:7500") && !phoneApp(s, STUDIO));
 });
 
 test("another Mac's word is checked: only its own dockets, or one whose pen it holds, and only in the shape shown", () => {

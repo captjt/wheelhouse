@@ -755,6 +755,14 @@ mod tests {
         let got = lines();
         assert_eq!(got.len(), 9, "sent once it was: {got:?}");
         assert_eq!(open(&got[8], &secret2, &auth2)["title"], "mbp: 1 notification waiting");
+        // Sent as it is (a docket it serves the Studio) but refused there (its
+        // copy not in yet; too many; not ready): sealed instead, never dropped.
+        tokio::time::sleep(WINDOW * 2).await;
+        mbp.lock().link.relay = Relay::default();
+        crate::push::through(&mbp, "studio", "D-4", "needs", title, "Claude Code asks", &ask).await;
+        let got = lines();
+        assert_eq!(got.len(), 10, "refused as it is, sent sealed: {got:?}");
+        assert_eq!(open(&got[9], &secret2, &auth2)["title"], format!("mbp: {title}"));
         // Only an origin that says it's the origin relays: until it does, pushed here as before.
         super::super::store::peer_put(mbp.lock().store.conn(), &peer("studio", &url, json!({ "relay": RELAY }))).unwrap();
         assert_eq!(crate::push::route(&mbp.lock(), Some("D-4")), crate::push::Route::Here);
@@ -764,7 +772,7 @@ mod tests {
         mbp.lock().link.relay = Relay::default();
         super::super::store::peer_put(mbp.lock().store.conn(), &peer("studio", "http://127.0.0.1:9", json!({ "phone_origin": "studio", "relay": RELAY }))).unwrap();
         send(&mbp, "studio", Some("D-4"), "needs", &ask).await;
-        assert_eq!(lines().len(), 9);
+        assert_eq!(lines().len(), 10);
         unsafe {
             match prev.0 {
                 Some(v) => std::env::set_var("WH_PUSH_SINK", v),

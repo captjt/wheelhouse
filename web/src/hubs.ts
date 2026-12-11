@@ -60,6 +60,12 @@ export function peerMacs(s: HubState | null | undefined): PeerMac[] {
   return ((s?.presence ?? []) as PeerMac[]).filter((p) => p && typeof p.node === "string");
 }
 
+/** Whether this is the phone's one app: loaded from the address the hub says it's at, as the phone's origin. */
+export function phoneApp(s: HubState | null | undefined, here: string | undefined = typeof location === "undefined" ? undefined : location.origin): boolean {
+  const app = (s?.fleet as { phone_app?: unknown } | undefined)?.phone_app;
+  return !!here && webOk(app) && app === here;
+}
+
 /**
  * The other Macs this app reads directly: those whose app address it has,
  * and only when this is the phone's one app, loaded from the address the
@@ -68,8 +74,7 @@ export function peerMacs(s: HubState | null | undefined): PeerMac[] {
  * before: the others wouldn't answer it.
  */
 export function readable(s: HubState | null | undefined, here: string | undefined = typeof location === "undefined" ? undefined : location.origin): { node: string; base: string }[] {
-  const app = (s?.fleet as { phone_app?: unknown } | undefined)?.phone_app;
-  if (!here || !webOk(app) || app !== here) return [];
+  if (!phoneApp(s, here)) return [];
   return peerMacs(s)
     .filter((p) => webOk(p.web) && p.web !== here)
     .map((p) => ({ node: p.node, base: p.web as string }));

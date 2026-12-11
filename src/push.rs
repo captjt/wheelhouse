@@ -110,7 +110,13 @@ pub async fn through(shared: &Shared, origin: &str, docket: &str, kind: &str, ti
     };
     // The origin relays: the phone has only its app, so never from here.
     if relays {
-        if outcome != "sent" {
+        // Refused (too many just now, not ready for this Mac yet, its copy of
+        // the docket not in yet): sealed instead, held for the window as any
+        // sealed push, never dropped. Asleep or unsure: as any push then.
+        if outcome == "refused" && r.is_err() {
+            say!("push: {origin} refused it as it is: sealed instead");
+            crate::fleet::relay::send(shared, origin, Some(docket), kind, note).await;
+        } else if outcome != "sent" {
             say!("push: not through {origin} ({outcome}): the phone has only its app, so not from this Mac");
         }
         return;

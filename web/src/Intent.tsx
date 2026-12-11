@@ -3,6 +3,7 @@ import { actorName, post, type Decision, type Docket, type EntryView } from "./a
 import { IconEdit, IconHistory, IconIssue } from "./icons";
 import { agoLong, stamp, useHub } from "./live";
 import { Kbd, Modal, Prose, useToast } from "./ui";
+import { docketFrom } from "./hubs.ts";
 import { MarkdownEditor, type EditorHandle } from "./Editor";
 import { renderMarkdown, toggleTask } from "./markdown";
 import { stillAdding } from "./images";
@@ -144,11 +145,12 @@ export function IntentSection({ d, entries, onSaved, locked }: { d: Docket; entr
             onChange={setText}
             onSubmit={save}
             onCancel={() => setEditing(false)}
-            images
+            // Images are kept by the hub this app came from: not on another Mac's docket (fleet phase 8).
+            images={!docketFrom(d.id)}
             placeholder={"What must be true when this is done?\n\n## Acceptance\n- [ ] …\n\n## Out of scope\n- …"}
             footer={
               <div className="intent-bar">
-                <span className="muted small">{stillAdding(text) ? "Adding images…" : "Each save is a new version on the record, signed as you. Paste or drop a mockup to put it in."}</span>
+                <span className="muted small">{stillAdding(text) ? "Adding images…" : docketFrom(d.id) ? "Each save is a new version on the record, signed as you. Images go in from that Mac's own app." : "Each save is a new version on the record, signed as you. Paste or drop a mockup to put it in."}</span>
                 <span className="spacer" />
                 <button className="btn btn-small" onClick={() => setEditing(false)}>
                   Cancel

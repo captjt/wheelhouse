@@ -2,7 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { getText, paneRuntime, post, pressNonce, runtimeOf, runtimeTitle, type ApiError, type Docket, type HubState, type Live } from "./api";
 import { addEvent, affects, cursorOf, emptyChange, foldPage, foldState, isEmpty, lastSeq, merge, share, type Change, type Cursored, type Deps, type Paged } from "./follow";
 import { setFleet, type FleetMessage } from "./fleet";
-import { mergeStates, onPeers, peers, readable, routed, setPeers, setRoutes, type AwayMac, type PeerRead } from "./hubs";
+import { mergeStates, onPeers, peers, phoneApp, readable, routed, setPeers, setRoutes, type AwayMac, type PeerRead } from "./hubs";
 import { useToast } from "./ui";
 
 // One stream of the hub's events for the whole app. Each burst of events
@@ -379,6 +379,8 @@ export function HubProvider({ children }: { children: ReactNode }) {
     // One not tried yet isn't named away: its first read is on its way.
     const m = mergeStates(own, got);
     const tried = new Set(got.map((r) => r.node));
+    // Only the phone's app names a Mac away: anywhere else, this hub's own app shows its own, as before.
+    if (!phoneApp(own)) return { ...m, away: [] };
     return { ...m, away: m.away.filter((a) => tried.has(a.node) || !want.some((w) => w.node === a.node)) };
   }, [own, reads, want]);
   // Before anything renders: where each docket and message is asked about.

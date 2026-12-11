@@ -116,8 +116,9 @@ fn domain(o: &str) -> Option<&str> {
     host.split_once('.').map(|(_, d)| d).filter(|d| d.ends_with(".ts.net"))
 }
 
-/// A peer's app address, as its last `hello` named it, when it's one this
-/// hub answers (`allowed`).
+/// A peer's app address, as its last `hello` named it, for this hub's own
+/// app to read: only on the phone's origin, for a live member that says it
+/// pushes through this hub, on this Mac's tailnet (`csp`, `mac`).
 pub fn peer_web(core: &Core, node: &str) -> Option<String> {
     // Only the phone's origin reads the others, and only one that answers it:
     // it names this hub its origin too (its `allowed` is this hub's app).

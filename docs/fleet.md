@@ -885,8 +885,10 @@ load: there's no copy kept offline and no other Mac to fall back to.
   test keeps the two equal. Settings, the pen, Linear, calls, proposals,
   running a docket's checks, PR comments, files and the record's export
   answer only the Mac's own app. A message with images to another Mac's
-  agent is refused in the app, saying so: the images are kept by the hub
-  the app came from. A test fails when the app calls a docket or message path that's
+  agent is refused in the app, saying so, and its intent takes no pasted
+  image: images are kept by the hub the app came from. On a docket the
+  origin holds no copy of, its file links and export lead nowhere yet:
+  open them in that Mac's own app. A test fails when the app calls a docket or message path that's
   in neither list. A revoked or removed member is refused from its
   next call; a browser may keep a preflight it already has for up to 10
   minutes, but every call it makes is checked again.
@@ -936,7 +938,11 @@ service would get it) and the Studio passes the sealed bytes on:
    Refused as not ready yet (409: the Studio hasn't heard it pushes
    through it, after a restart, say), it's held the same way, for up to
    3 windows, then dropped, said in the log and counted. Nothing is
-   dropped silently.
+   dropped silently. A push about a docket it serves the Studio that the
+   Studio refuses as it is (too many, not ready, its copy not in yet)
+   goes sealed instead, the same way. When a held one goes, a phone the
+   first try reached may get it twice, once as itself and once in the
+   combined push (its count includes it).
 
 The MacBook Pro seals only once the Studio says both that it relays
 (`relay: 1`) and that it's the phone origin: set on the MacBook Pro
