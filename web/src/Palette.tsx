@@ -14,7 +14,7 @@ import {
   type StartApp,
 } from "./api";
 import { LinearPicker } from "./Linear";
-import { answerableThere, isOwnDocket } from "./fleet";
+import { answerableThere, isOwnDocket, macName } from "./fleet";
 import {
   IconActive,
   IconAgents,
@@ -143,7 +143,7 @@ export function Palette({
           out.push({
             id: `fop-${it.key}-${o}`,
             group: "Needs you",
-            label: `${m.docket} on ${m.node} · ${m.subject || "a question"}: ${o}`,
+            label: `${m.docket} on ${macName(m.node)} · ${m.subject || "a question"}: ${o}`,
             keywords: `answer reply ${m.node} ${d.title}`,
             run: () => hub.replyThere(m, "", o),
           });

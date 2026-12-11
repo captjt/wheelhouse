@@ -114,7 +114,7 @@ struct Live: Hashable {
     /// (never a blank card); nil when it has words.
     func wordlessAsk(app: String? = nil) -> String? {
         guard state == .blocked, kind == "permission", (msg ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-        return "\(host.map { "\($0)'s agent" } ?? appName(app ?? self.app)) asks permission; it didn't say for what"
+        return "\(host.map { "\(macName($0))'s agent" } ?? appName(app ?? self.app)) asks permission; it didn't say for what"
     }
     /// The machine it runs on (a Rex host, a Herdr machine, another Mac),
     /// none for this Mac.
@@ -457,7 +457,7 @@ struct FleetMessage: Hashable, Identifiable {
     var answers: Bool { j["answers"].bool || j["answers"].isNull }
     /// Whether it can be answered from here now.
     var answerableHere: Bool { !away && answers }
-    var who: String { "\(fromApp.map(appName) ?? from) on \(node)" }
+    var who: String { "\(fromApp.map(appName) ?? from) on \(macName(node))" }
     var title: String {
         subject ?? body.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.first { !$0.isEmpty } ?? "A message from \(node)"
     }

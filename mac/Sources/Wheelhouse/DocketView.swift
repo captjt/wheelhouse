@@ -512,7 +512,7 @@ struct DocketBody: View {
                         if l.answerable {
                             AnswerButtons(d: d, block: block, live: l)
                         } else if let on = l.answerOn, !l.away {
-                            Text("Answer it on \(on)").font(.system(size: 12)).foregroundStyle(K.muted)
+                            Text("Answer it on \(macName(on))").font(.system(size: 12)).foregroundStyle(K.muted)
                         } else {
                             Button("Answer in \(runtime)") { store.openInRex(d.id, block: block) }
                                 .disabled(reason != nil)

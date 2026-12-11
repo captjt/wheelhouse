@@ -659,7 +659,7 @@ struct InboxRow: View {
                 if let fm = it.fleetMsg {
                     FleetMessageCard(m: fm, compact: true).padding(.top, 2)
                 } else if let fr = it.fleetReview {
-                    Text("Read only here: answer it on \(fr.node)\(fr.away ? ", \(Fleet.waitingOn(fr.node))" : "").")
+                    Text("Read only here: answer it on \(macName(fr.node))\(fr.away ? ", \(Fleet.waitingOn(fr.node))" : "").")
                         .font(.system(size: 11.5))
                         .foregroundStyle(K.muted)
                 } else if let p = it.pr, p.attention?.kind == "ready" {
@@ -678,7 +678,7 @@ struct InboxRow: View {
                         }
                         .padding(.top, 2)
                     } else if !l.answerable, let on = l.answerOn, !l.away {
-                        Text("Answer it on \(on): there's nothing here to check its words against.")
+                        Text("Answer it on \(macName(on)): there's nothing here to check its words against.")
                             .font(.system(size: 11.5))
                             .foregroundStyle(K.muted)
                     } else if l.short {

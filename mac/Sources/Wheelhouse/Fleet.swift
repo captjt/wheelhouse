@@ -71,10 +71,11 @@ enum Fleet {
         return presence.array.first { $0["prefix"].str == d.prefix }?["node"].text
     }
 
-    /// "studio asleep": the badge on an item on a Mac that isn't heard from.
-    static func asleepBadge(_ node: String?) -> String { "\(node ?? "Other Mac") asleep" }
-    /// "waiting on studio (asleep)".
-    static func waitingOn(_ node: String?) -> String { "waiting on \(node ?? "the other Mac") (asleep)" }
+    /// "Mac Studio asleep": the badge on an item on a Mac that isn't heard
+    /// from, by its name (its node id when the hub has none).
+    static func asleepBadge(_ node: String?) -> String { "\(node.map(macName) ?? "Other Mac") asleep" }
+    /// "waiting on Mac Studio (asleep)".
+    static func waitingOn(_ node: String?) -> String { "waiting on \(node.map(macName) ?? "the other Mac") (asleep)" }
 
     /// One of this hub's own dockets: a fleet docket under its prefix.
     static func isOwn(_ id: String, prefix: String = Fleet.prefix) -> Bool {

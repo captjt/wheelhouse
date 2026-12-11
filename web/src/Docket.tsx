@@ -83,7 +83,7 @@ import { BuildIt, BuildPanel } from "./Builds";
 import { IconExternal } from "./icons";
 import { LinearChip, LinearModal } from "./Linear";
 import { get, post } from "./api";
-import { macName, penAway, penSaid } from "./fleet";
+import { handTo, macName, penAway, penBanner, penSaid } from "./fleet";
 import { useHandPen } from "./Pen";
 import { IconIssue, IconPR } from "./icons";
 import { useToast } from "./ui";
@@ -548,7 +548,7 @@ export function DocketScreen({
           onClick={() => d.hand_to && void handPen(d.id, d.hand_to, reload)}
           title={`Hand ${d.id}'s pen to ${macName(d.hand_to ?? "")}: it writes ${d.id} from then, with its work`}
         >
-          <span className="prop-text">Hand to {macName(d.hand_to ?? "")}</span>
+          <span className="prop-text">{handTo(d.hand_to ?? "")}</span>
         </button>
       )}
     </Prop>
@@ -1012,7 +1012,7 @@ export function DocketScreen({
                   <StaleChip live={d.live} />
                   {d.hand_to && (
                     <button className="m-chip" onClick={() => d.hand_to && void handPen(d.id, d.hand_to, reload)}>
-                      Hand to {macName(d.hand_to)}
+                      {handTo(d.hand_to)}
                     </button>
                   )}
                   {d.review && (
@@ -1128,7 +1128,7 @@ export function DocketScreen({
                         </span>
                       ) : l.answer_on && !l.away ? (
                         <span className="callout-stale-note">
-                          Answer it on {l.answer_on}
+                          Answer it on {macName(l.answer_on)}
                         </span>
                       ) : (
                         <PaneButton
@@ -2679,7 +2679,7 @@ function PenBar({ d, reload }: { d: Docket; reload: () => void }) {
   };
   return (
     <div className="pen-away" role="status">
-      <span>on {macName(node)}'s pen</span>
+      <span>{penBanner(node)}</span>
       <span className="muted">·</span>
       <button className="link-btn" onClick={ask} disabled={busy} title={`Ask ${macName(node)} for ${d.id}'s pen: this Mac writes it from then`}>
         {busy ? "Asking…" : "Ask for it"}

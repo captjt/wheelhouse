@@ -2,6 +2,7 @@
 
 import {
   asleepBadge,
+  macName,
   docketNumber,
   isFleetDocket,
   waitingOn,
@@ -240,7 +241,7 @@ export function wordlessAsk(
     (l.msg ?? "").trim()
   )
     return null;
-  return `${l.host ? `${l.host}'s agent` : appName(app ?? l.app)} asks permission; it didn't say for what`;
+  return `${l.host ? `${macName(l.host)}'s agent` : appName(app ?? l.app)} asks permission; it didn't say for what`;
 }
 
 /** The runtimes the hub follows now, for people: "Herdr and Rex". */

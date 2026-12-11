@@ -36,6 +36,7 @@ import {
 } from "./Messages";
 import {
   asleepBadge,
+  macName,
   fleetMessageKey,
   fleetReviewKey,
   answerableThere,
@@ -170,7 +171,7 @@ export function inboxItems(
       d,
       kind: "review",
       fr: r,
-      line: `${kind}${round}: ${r.attention.text || r.title || ""} · answer on ${r.node}`,
+      line: `${kind}${round}: ${r.attention.text || r.title || ""} · answer on ${macName(r.node)}`,
       at: r.updated_at,
       key: fleetReviewKey(r),
     });
@@ -187,7 +188,7 @@ export function inboxItems(
       d,
       kind: "message",
       fm: m,
-      line: `${m.from_app ? appName(m.from_app) : m.from} on ${m.node}: ${m.subject || firstLine(m.body)}`,
+      line: `${m.from_app ? appName(m.from_app) : m.from} on ${macName(m.node)}: ${m.subject || firstLine(m.body)}`,
       at: m.created_at,
       key: fleetMessageKey(m),
     });
@@ -1097,7 +1098,7 @@ export function InboxView() {
           )}
           {it.fr && (
             <span className="inbox-stale-note">
-              Read only here: answer it on {it.fr.node}
+              Read only here: answer it on {macName(it.fr.node)}
               {it.fr.away ? `, ${waitingOn(it.fr.node)}` : ""}.
             </span>
           )}
@@ -1215,7 +1216,7 @@ export function InboxView() {
             l?.answer_on &&
             !l.away && (
               <span className="inbox-stale-note">
-                Answer it on {l.answer_on}: there's nothing here to check its
+                Answer it on {macName(l.answer_on)}: there's nothing here to check its
                 words against.
               </span>
             )}

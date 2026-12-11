@@ -65,12 +65,18 @@ test("another Mac's items: its node by prefix, asleep said plainly, their own ke
   assert.equal(nodeOfDocket("D-3", presence), null, "this Mac's own has no badge");
   assert.equal(nodeOfDocket("ACME-3", presence), null, "a team's docket isn't a Mac's");
   assert.equal(nodeOfDocket("Q-3", presence), null, "a prefix nobody has");
-  assert.equal(asleepBadge("studio"), "studio asleep");
-  assert.equal(waitingOn("mbp"), "waiting on mbp (asleep)");
+  // By the Mac's name, as the hub has it; its node id from a hub that says none.
+  setFleet({ node: "studio", prefix: "S", suffix: "studio", names: { mbp: "MacBook Pro", studio: "Mac Studio" } });
+  assert.equal(asleepBadge("studio"), "Mac Studio asleep");
+  assert.equal(waitingOn("mbp"), "waiting on MacBook Pro (asleep)");
+  assert.equal(asleepBadge(null), "Other Mac asleep");
   const away = { block: "b", runtime: "rex" as const, stale: true, away: true, host: "mbp", app: "claude-code", state: "blocked", rex_session: "", pane: "", answerable: true };
+  assert.equal(staleBadge(away), "MacBook Pro asleep");
+  assert.equal(staleReason(null, away), "waiting on MacBook Pro (asleep): answer it once it's back");
+  assert.equal(staleAnswerReason(null, away), "waiting on MacBook Pro (asleep): you can answer once it's back.");
+  setFleet({ node: "mbp", prefix: "D", suffix: "mbp", names: {} });
+  assert.equal(asleepBadge("studio"), "studio asleep");
   assert.equal(staleBadge(away), "mbp asleep");
-  assert.equal(staleReason(null, away), "waiting on mbp (asleep): answer it once it's back");
-  assert.equal(staleAnswerReason(null, away), "waiting on mbp (asleep): you can answer once it's back.");
   assert.equal(paneActions(null, { ...away, stale: false }).canApprove, false, "away alone is enough to press nothing");
   const m = { node: "studio", entry: `sha256:${"ab".repeat(32)}`, docket: "S-1", from: "studio/agent", body: "Merge?", options: ["Yes"] };
   const r = { node: "studio", docket: "S-2", key: "o/r#1", attention: { kind: "ready" } };
@@ -84,6 +90,9 @@ test("another Mac's items: its node by prefix, asleep said plainly, their own ke
 
 test("a permission prompt with no words says so plainly, naming whose", () => {
   const ask = (l: Partial<Live>) => ({ block: "b", state: "blocked", kind: "permission", app: "claude-code", msg: null, ...l }) as Live;
+  setFleet({ prefix: "D", names: { studio: "Mac Studio" } });
+  assert.equal(wordlessAsk(ask({ host: "studio" })), "Mac Studio's agent asks permission; it didn't say for what");
+  setFleet({ prefix: "D", names: {} });
   assert.equal(wordlessAsk(ask({ host: "studio" })), "studio's agent asks permission; it didn't say for what");
   assert.equal(wordlessAsk(ask({ msg: "  " })), "Claude Code asks permission; it didn't say for what");
   assert.equal(wordlessAsk(ask({ msg: "Bash: ls" })), null);
@@ -100,6 +109,19 @@ test("a docket is written elsewhere only when the hub says its pen is on another
   assert.equal(penAway({ writer: "", written_here: false }), null);
   assert.equal(penAway({ writer: null, written_here: false }), null);
   assert.equal(macName(""), "The other Mac");
+});
+
+test("the pen's banner and Hand to say the Mac's name, else its node id", async () => {
+  const { penBanner, handTo } = await import("../src/fleet.ts");
+  // As /api/state's fleet says them now.
+  setFleet({ node: "mbp", prefix: "D", suffix: "mbp", names: { mbp: "MacBook Pro", studio: "Mac Studio" } });
+  assert.equal(penBanner("studio"), "on Mac Studio's pen");
+  assert.equal(handTo("studio"), "Hand to Mac Studio");
+  // An older hub, or a peer that gave no name: the node id.
+  setFleet({ node: "mbp", prefix: "D", suffix: "mbp", names: { mbp: "MacBook Pro" } });
+  assert.equal(penBanner("studio"), "on studio's pen");
+  assert.equal(handTo("studio"), "Hand to studio");
+  setFleet({ prefix: "D", names: {} });
 });
 
 test("a Mac is shown by the name the hub has for it, else its node id", () => {

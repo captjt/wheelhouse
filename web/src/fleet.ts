@@ -144,11 +144,16 @@ export function nodeOfDocket(
   return presence?.find((p) => p.prefix === d.prefix)?.node ?? null;
 }
 
-/** "studio asleep" or "waiting on studio (asleep)": how an item on a Mac that isn't heard from is labelled. */
+/** "Mac Studio asleep" or "waiting on Mac Studio (asleep)": how an item on a Mac that isn't heard from is labelled, by the Mac's name. */
 export const asleepBadge = (node?: string | null): string =>
-  `${node || "Other Mac"} asleep`;
+  `${node ? macName(node) : "Other Mac"} asleep`;
 export const waitingOn = (node?: string | null): string =>
-  `waiting on ${node || "the other Mac"} (asleep)`;
+  `waiting on ${node ? macName(node) : "the other Mac"} (asleep)`;
+
+/** The banner on a docket another Mac writes: "on Mac Studio's pen". */
+export const penBanner = (node: string): string => `on ${macName(node)}'s pen`;
+/** The button that passes a docket's pen: "Hand to Mac Studio". */
+export const handTo = (node: string): string => `Hand to ${macName(node)}`;
 
 /** An Inbox key for another Mac's item: never one of this hub's (`m12`, `rv:…`). */
 export const fleetMessageKey = (

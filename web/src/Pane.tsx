@@ -1,3 +1,4 @@
+import { macName } from "./fleet";
 import {
   createContext,
   useCallback,
@@ -99,8 +100,8 @@ export function StaleChip({ live }: { live?: Live | null }) {
 export function NodeChip({ node }: { node?: string | null }) {
   if (!node) return null;
   return (
-    <span className="node-chip" title={`On ${node}`}>
-      {node}
+    <span className="node-chip" title={`On ${macName(node)}`}>
+      {macName(node)}
     </span>
   );
 }
