@@ -4,6 +4,7 @@ description: What Wheelhouse protects, what it doesn't, and what to do about the
 ---
 
 import { Aside } from "@astrojs/starlight/components";
+import Experimental from "../../../components/Experimental.astro";
 
 Wheelhouse runs on your Mac, as you, next to agents that also run as you. This
 page says what it protects, what it doesn't, and what to do about the gap.
@@ -180,7 +181,7 @@ other text, and the agents' instructions say so.
 
 ### Two Macs
 
-[Paired Macs](/fleet/overview/) trust each other only as far as you set:
+[Paired Macs](/fleet/overview/) <Experimental of="fleet" tag /> trust each other only as far as you set:
 
 - **Every entry is signed** and checked against the fleet log's keys before
   the other Mac keeps it. Each docket has one writer, the Mac holding its
@@ -242,7 +243,7 @@ Two narrow gaps remain in what the hub itself does:
   `--dangerously-skip-permissions`, or with blanket allow rules for `curl`,
   `security` or `git push`.
 - **For untrusted code, isolate the agents:** Claude Code's sandbox with
-  network limits, or a separate macOS user with its own Rex or Herdr. Real
+  network limits, or a separate macOS user with its own Rex. Real
   isolation between agents and the hub is planned.
 
 ## Reporting a problem

@@ -7,10 +7,11 @@ import Site from "../layouts/Site.astro";
 import Window from "../components/site/Window.astro";
 import Phone from "../components/site/Phone.astro";
 import Logo from "../components/site/Logo.astro";
+import Experimental from "../components/Experimental.astro";
 
 const title = "Wheelhouse: every piece of agent work as a docket";
 const description =
-  "Wheelhouse follows your Claude Code, Codex, Antigravity and Pi agents in Rex and Herdr. Approve what they ask from your Mac or your phone, let them review PRs and build issues, and check what happened on a signed record.";
+  "Wheelhouse follows your Claude Code, Codex, Antigravity and Pi agents in Rex. Approve what they ask from your Mac or your phone, let them review PRs and build issues, and check what happened on a signed record.";
 
 const install = ["git clone https://github.com/captjt/wheelhouse ~/src/wheelhouse", "cd ~/src/wheelhouse", "just setup"];
 ---
@@ -22,7 +23,7 @@ const install = ["git clone https://github.com/captjt/wheelhouse ~/src/wheelhous
     <div class="wrap hero-copy">
       <a class="pill" href="/concepts/runtimes/">
         <span class="pill-dot"></span>
-        Claude Code, Codex, Antigravity and Pi, in Rex and Herdr
+        Claude Code, Codex, Antigravity and Pi, in Rex
         <span class="pill-arrow" aria-hidden="true">→</span>
       </a>
       <h1>Every piece of agent work<br /> as a docket.</h1>
@@ -35,7 +36,7 @@ const install = ["git clone https://github.com/captjt/wheelhouse ~/src/wheelhous
         <a class="wh-btn wh-btn-ghost" href="/start/introduction/">Read the docs</a>
       </div>
       <p class="hero-meta">
-        <span>macOS</span><span>Rex or Herdr</span><span>MIT licensed</span>
+        <span>macOS</span><span>Rex</span><span>MIT licensed</span>
       </p>
     </div>
 
@@ -50,15 +51,15 @@ const install = ["git clone https://github.com/captjt/wheelhouse ~/src/wheelhous
       <div class="float-prompt" role="img" aria-label="A permission prompt in the Inbox">
         <div class="fp-head">
           <span class="fp-avatar"><Logo size={13} /></span>
-          <span class="fp-who"><b>Claude Code</b> · acme-web · D-10</span>
+          <span class="fp-who"><b>Claude Code</b> · acme-api · D-1</span>
           <span class="fp-time">now</span>
         </div>
-        <div class="fp-title">Fix the checkout's a11y findings</div>
-        <div class="fp-ask"><span class="tag tag-warn">Permission</span> Bash: <code>npx playwright test a11y</code></div>
+        <div class="fp-title">Fix the checkout tests after the cart refactor</div>
+        <div class="fp-ask"><span class="tag tag-warn">Permission</span> Bash: <code>pnpm test --filter checkout</code></div>
         <div class="fp-actions">
           <span class="ui-btn ui-btn-primary">Approve <kbd>A</kbd></span>
           <span class="ui-btn">Deny <kbd>X</kbd></span>
-          <span class="ui-btn ui-btn-quiet">Open in Herdr</span>
+          <span class="ui-btn ui-btn-quiet">Open in Rex</span>
         </div>
       </div>
 
@@ -73,7 +74,7 @@ const install = ["git clone https://github.com/captjt/wheelhouse ~/src/wheelhous
   <!-- What it follows -->
   <section class="strip wrap" aria-label="What Wheelhouse works with">
     <div><span class="strip-k">Agents</span><span>Claude Code</span><span>Codex</span><span>Antigravity</span><span>Pi</span></div>
-    <div><span class="strip-k">Runtimes</span><span>Rex</span><span>Herdr</span></div>
+    <div><span class="strip-k">Runtimes</span><span>Rex</span><span>Herdr <Experimental of="herdr" tag /></span></div>
     <div><span class="strip-k">With</span><span>GitHub</span><span>Linear</span><span>Tailscale</span></div>
   </section>
 
@@ -164,8 +165,10 @@ const install = ["git clone https://github.com/captjt/wheelhouse ~/src/wheelhous
       <p class="kicker">The composer</p>
       <h2>Steer the whole docket from one box.</h2>
       <p>
-        On a docket, one box messages the lead agent or leaves a note on the record. A command reaches every agent on
-        it, in Rex and Herdr alike, and lands on the record.
+        On a docket, one box messages the lead agent or leaves a note on the record. Its commands <Experimental
+          of="composer"
+          tag
+        /> reach every agent on it, and land on the record.
       </p>
       <ul class="ticks">
         <li><code>@tests</code> instructs one agent, <code>@all</code> every one. It waits if they're working.</li>
@@ -373,24 +376,26 @@ D-6  Retry failed webhook deliveries
   <!-- Runtimes -->
   <section class="section wrap" id="runtimes">
     <div class="section-head">
-      <p class="kicker">Rex and Herdr, together</p>
+      <p class="kicker">Built on Rex</p>
       <h2>One list of agents, wherever they run.</h2>
       <p>
-        Wheelhouse follows <a href="https://www.superlogical.com/rex">Rex</a> and <a href="https://herdr.dev">Herdr</a> at
-        the same time. Several agents can work one docket in both at once, and message each other across them.
+        Every agent in a <a href="https://www.superlogical.com/rex">Rex</a> pane is on one list, with its state and its
+        docket, and several can work one docket. Wheelhouse can follow <span class="nowrap"
+          ><a href="/concepts/runtimes/#herdr">Herdr</a> <Experimental of="herdr" tag /></span
+        > beside it too, and agents message each other across the two.
       </p>
     </div>
     <Window
       name="agents"
       title="Agents"
-      alt="The Agents view: agents in Rex's acme-api and storefront sessions and in Herdr's acme-web space, side by side, each with its state and docket"
+      alt="The Agents view: agents in Rex's acme-api and storefront sessions and in Herdr's acme-web space, each session tagged with its runtime, and each agent with its state and docket"
     />
   </section>
 
   <!-- Two Macs -->
   <section class="feature wrap" id="two-macs">
     <div class="feature-copy">
-      <p class="kicker">Two Macs</p>
+      <p class="kicker">Two Macs <Experimental of="fleet" tag /></p>
       <h2>Change desks. The work comes with you.</h2>
       <p>
         Run Wheelhouse on your laptop and your desktop, and pair them. Each Mac shows the other's dockets, and you answer

@@ -4,6 +4,7 @@ import { defineConfig } from "astro/config";
 import starlight from "@astrojs/starlight";
 import csp from "./src/integrations/csp.mjs";
 import prune from "./src/integrations/prune.mjs";
+import { badge } from "./src/experimental.mjs";
 
 // The repo's root: screenshots come from ../docs/images, one source for the
 // README and the site.
@@ -77,7 +78,7 @@ export default defineConfig({
             { label: "Verify", slug: "features/verify" },
             { label: "Recap", slug: "features/recap" },
             { label: "Traffic", slug: "features/traffic" },
-            { label: "Calls", slug: "features/calls" },
+            { label: "Calls", slug: "features/calls", ...badge("calls") },
             { label: "Images", slug: "features/images" },
             { label: "Memory", slug: "features/memory" },
           ],
@@ -92,6 +93,9 @@ export default defineConfig({
         },
         {
           label: "Two Macs",
+          // One badge on the group, none on its pages; a feature that is a single
+          // page (Calls) has its own. Each page still opens with the aside.
+          ...badge("fleet"),
           items: [
             { label: "Two Macs, one Wheelhouse", slug: "fleet/overview" },
             { label: "Pair your Macs", slug: "fleet/pair" },

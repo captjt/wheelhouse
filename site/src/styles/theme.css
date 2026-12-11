@@ -546,3 +546,22 @@ starlight-toc a[aria-current="true"] {
 .wh-shots:has(.is-window) {
   grid-template-columns: 1fr;
 }
+
+/* The Experimental badge in the sidebar (src/experimental.mjs): the look of
+   <Experimental tag /> on pages, not Starlight's mono caution badge. Also on
+   the current page, which Starlight would outline. */
+.sidebar-content .sl-badge.caution,
+.sidebar-content a[aria-current="page"] > .sl-badge.caution {
+  --sl-color-bg-badge: var(--wh-warning-tint);
+  --sl-color-border-badge: color-mix(in oklab, var(--wh-warning) 40%, transparent);
+  --sl-color-text-badge: color-mix(in oklab, var(--wh-warning) 68%, var(--wh-text));
+  color: var(--sl-color-text-badge);
+  padding: 0.0625rem 0.4rem;
+  border-radius: 4px;
+  font-family: var(--wh-sans);
+  font-size: 0.6875rem;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  line-height: 1.45;
+  text-transform: none;
+}

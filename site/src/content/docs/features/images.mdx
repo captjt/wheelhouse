@@ -5,6 +5,7 @@ description: Show the agents on a docket what you mean. Paste a mockup, an inspi
 
 import { Aside } from "@astrojs/starlight/components";
 import Shot from "../../../components/Shot.astro";
+import Experimental from "../../../components/Experimental.astro";
 
 Some things are quicker to show than to say: what the page should look like, a
 design you like, the spot on a screenshot that's wrong. Paste the image into a
@@ -36,7 +37,8 @@ In a docket's composer, in the web app, on your phone, or in Wheelhouse.app:
 
   The agents get the marked-up image at full size and each pin's note as
   text. The docket keeps the image you started from beside it.
-- **Send it** with what you type:
+- **Send it** with what you type, a note or one of the composer's
+  [commands](/concepts/dockets/#commands) <Experimental of="composer" tag />:
 
   | You type | The images go |
   | --- | --- |
@@ -62,8 +64,8 @@ An image comes with this (open it to see it: Read in Claude Code, view_image in 
    Numbered pins on it: 1. Yearly and monthly as a toggle, yearly first; 2. One filled button, on Team only; the others outlined
 ```
 
-Claude Code opens it with Read, Codex with view_image, and Pi with read, in
-Rex and in Herdr alike. An agent that joins later finds the docket's images in
+Claude Code opens it with Read, Codex with view_image, and Pi with read. An
+agent that joins later finds the docket's images in
 its brief, and `wh images` writes them all out:
 
 ```sh

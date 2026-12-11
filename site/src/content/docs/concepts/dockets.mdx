@@ -5,6 +5,7 @@ description: One piece of agent work, from the first ask to the last merge. How 
 
 import { Aside, CardGrid, LinkCard } from "@astrojs/starlight/components";
 import Shot from "../../../components/Shot.astro";
+import Experimental from "../../../components/Experimental.astro";
 
 A **docket** is one piece of work, from the first ask to the last merge. It's
 numbered `D-41`, and a docket shared with your team is numbered by its
@@ -15,8 +16,8 @@ happens to a docket is an entry on its [record](/concepts/record/).
 
 ## How a docket opens
 
-- **You start an agent.** Type `claude`, `codex`, `agy` or `pi` in a Rex pane or
-  a Herdr terminal, and a docket appears. Claude Code's and Antigravity's hooks
+- **You start an agent.** Type `claude`, `codex`, `agy` or `pi` in a Rex pane (or
+  a Herdr terminal), and a docket appears. Claude Code's and Antigravity's hooks
   and Pi's extension name it from your first prompt and add your prompts and
   their turns; a Codex is followed by its pane only, so its docket keeps the
   pane's title (unless `wh start --codex` started it, with its prompt). `/clear`
@@ -41,7 +42,7 @@ customize button.
 | **Title and status** | Status is To do, In progress, Done, or Dropped. An agent's docket starts In progress. |
 | **Intent** | The docket's living spec: what must be true when it's done, acceptance boxes, and what's out of scope. Agents read it in their brief and keep it current. |
 | **Activity** | Every entry, in order: your prompts, each turn's last message, notes, questions and answers, approvals, checks, and files. Each says how it's known. The [composer](#the-composer) sits with it. |
-| **Calls** | Transcripts added to the docket and the Listener's proposals. |
+| **Calls** <Experimental of="calls" tag /> | Transcripts added to the docket and the Listener's proposals. |
 | **Decisions** | What's been decided on it, yours and the agents' answered questions. The newest for a subject stands, and every agent's brief carries it. |
 | **Verify** | Its checks, their results at each commit, and whether its record is intact. |
 | **Artifacts** | What the work made and you'll want later: a plan, a report, a screenshot, a link to a Claude artifact. Each is pinned by its hash. |
@@ -67,18 +68,28 @@ On the Docket view, in Wheelhouse.app and the web app, one box handles both
 messaging and notes. When the docket has a live agent, it defaults to
 **Message &lt;agent&gt;** (sending straight to the lead agent; queued while it
 works). Switch to **Note on record** to leave a passive note without messaging
-the agent. Slash and `@` commands work in either mode:
+the agent.
 
 | Type | What happens |
 | --- | --- |
 | Plain text (in **Message &lt;agent&gt;**) | Sends straight to the docket's lead agent (queued while it works). |
 | Plain text (in **Note on record**) | A note on the record, signed as you. Markdown works. |
+| `/note /tmp is full again` | A note that starts with `/` or `@`. |
+
+### Commands
+
+<Experimental of="composer" />
+
+Slash and `@` commands work in either mode, and reach every agent on the
+docket, wherever it runs:
+
+| Type | What happens |
+| --- | --- |
 | `@tests fix the flaky retry test` | Instructs that agent on the docket, by its pane's name, its role or its app, as a prompt. `@all` instructs every agent on it. While an agent works, it waits and goes in when the turn ends. |
 | `/ask Which store? \| Postgres \| SQLite` | Asks the docket's agents, with the options after each `\|` as buttons. The answer stands under **Decisions**. |
 | `/decide Retries: 5xx and timeouts only` | Records a decision of yours, as `Subject: answer`, and tells the agents on the docket. It stands under **Decisions** in every `wh brief`. A later one for the same subject replaces it. |
 | `/decide #12 Postgres` | Answers a question that waits on you, by its key (`#12`, or a Build's `D1`, `D2`), or by the question's own words before the colon. When you asked several agents, the others hear the answer too. |
 | `/task write the migration's tests` | Starts another agent on the docket: **Add an agent…** opens with its prompt filled in (`Read wh brief D-12, then: write the migration's tests`), for you to pick the agent and where it runs. |
-| `/note /tmp is full again` | A note that starts with `/` or `@`. |
 
 `/` and `@` complete as you type: the commands, and the agents on the docket by
 name. The button says what will happen (**Note**, **Send**, **Ask**, **Decide**,
@@ -169,7 +180,7 @@ The app's lists are views of the same dockets:
 - **Views:** five starter saved views (**Waiting on me**, **Building**,
   **Reviewing**, **Stalled**, **By repo**), plus any filtered view you save.
 - **All** and **Done:** everything, and what's closed.
-- **Agents:** every pane, in Rex and Herdr, under its session or docket.
+- **Agents:** every pane, in each runtime, under its session or docket.
 
 From a terminal, `wh` shows what needs you and what's in flight,
 `wh ls --all` lists every docket, and `wh show D-12` prints one docket's record.

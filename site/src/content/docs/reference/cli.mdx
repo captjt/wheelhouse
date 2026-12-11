@@ -4,6 +4,7 @@ description: Every wh command, for you and for your agents, grouped by what it's
 ---
 
 import { Aside } from "@astrojs/starlight/components";
+import Experimental from "../../../components/Experimental.astro";
 
 `wh` is Wheelhouse's command line. You use it from any terminal; your agents
 use it from their panes. Every command talks to the hub on this Mac over its
@@ -41,8 +42,8 @@ A docket is written `D-12`, or `ACME-12` when it's shared with a team.
 | `wh set D-4 --status todo\|in_progress\|done\|dropped` | Set its status |
 | `wh set D-4 --status done --anyway --reason "…"` | Close a docket with acceptance items without evidence, on your word. The record says so |
 | `wh link D-4 ENG-142` | Link a Linear issue |
-| `wh call FILE --docket D-4 [--title T]`, `wh call - --docket D-4` | A call's transcript, from a file or stdin, kept on the docket it was about: the Listener proposes what it settled (the intent revised, decisions, work and questions for its agents). Without `--docket`, a docket of its own. See [Calls](/features/calls/) |
-| `wh call --again D-4` | Read the docket's latest call again |
+| `wh call FILE --docket D-4 [--title T]`, `wh call - --docket D-4` | A call's transcript, from a file or stdin, kept on the docket it was about: the Listener proposes what it settled (the intent revised, decisions, work and questions for its agents). Without `--docket`, a docket of its own. See [Calls](/features/calls/) <Experimental of="calls" tag /> |
+| `wh call --again D-4` | Read the docket's latest call again <Experimental of="calls" tag /> |
 | `wh attach FILE\|URL [--title T] [--docket D-4]` | Keep a file (pinned by its hash) or an `https://` link with a docket. From an agent's pane, its own docket. The title defaults to the file's name |
 | `wh attach SHOT.png --against N` | Keep a screenshot to compare with image #N on the docket: side by side, as a swipe, or as an onion skin. See [Images](/features/images/) |
 | `wh images [D-4] [--json]` | A docket's images (what you shared, the intent's, and screenshots kept against them), each written out as a file, with who shared it, its caption and its pins |
@@ -129,7 +130,7 @@ a shell. Without `--repo`, a command works on the repo of the folder you're in
 | `wh forget ID [--why "…"]` | Stop handing a memory out. It stays on the record. An agent can't forget one a person wrote or accepted |
 | `wh memory list [--all]` | A repo's memories, newest first. `--all` adds those waiting for a person |
 | `wh memory accept ID` | Accept a memory as yours: one waiting is handed out from then on. Only from a shell, never from an agent's pane |
-| `wh memory keep ID` | Settle a conflict: two versions of one memory, written apart on two Macs, are both handed out until you keep one. The others are forgotten, on this Mac's memory docket. Only from a shell |
+| `wh memory keep ID` | Settle a conflict: two versions of one memory, written apart on two Macs <Experimental of="fleet" tag />, are both handed out until you keep one. The others are forgotten, on this Mac's memory docket. Only from a shell |
 | `wh memory import DIR [--dry-run]` | Keep a Claude Code memory folder (`~/.claude/projects/…/memory`) as the repo's memories. Again later, a changed file supersedes what it gave and an unchanged one is skipped. `MEMORY.md` and index files are left out |
 | `wh memory stats` | What each repo holds, and what the hub has handed agents |
 | `wh memory model` | Fetch the embedding model (bge-small-en-v1.5, about 135 MB, each file checked against its pinned hash), so memories are found by meaning too. The hub never fetches it on its own |
@@ -207,7 +208,7 @@ See [How teams work](/teams/overview/).
 
 ## Two Macs
 
-For [two paired Macs](/fleet/overview/). A Mac is named by its node id.
+For [two paired Macs](/fleet/overview/) <Experimental of="fleet" tag />. A Mac is named by its node id.
 
 | Command | What it does |
 | --- | --- |

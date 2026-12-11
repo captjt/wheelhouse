@@ -5,24 +5,24 @@ description: Every piece of agent work as a docket, on a record you can check. W
 
 import { LinkCard, CardGrid } from "@astrojs/starlight/components";
 import Shot from "../../../components/Shot.astro";
+import Experimental from "../../../components/Experimental.astro";
 
 Wheelhouse is where you run all your agent work on your Mac. Each piece of work
 is a **docket**. Your agents (Claude Code, Codex, Antigravity or Pi) run in
-[Rex](https://www.superlogical.com/rex) or [Herdr](https://herdr.dev), side by
-side. Wheelhouse follows them, briefs them and watches them. It asks you only
+[Rex](https://www.superlogical.com/rex), and Wheelhouse follows them, briefs them and watches them. It asks you only
 what you must decide, and keeps a record you can check.
 
 <Shot name="mac-inbox" alt="Wheelhouse.app's Inbox: an agent asking to run the checkout tests with Approve and Deny, a question with two answers as buttons, a failed migration, and a finished turn; beside it the first item's docket" />
 
 ## Who it's for
 
-One developer running many agents in Rex or Herdr, across their own Macs. Your
+One developer running many agents in Rex, across their own Macs. Your
 work is in GitHub repos, with issues in Linear or GitHub. You review other
 people's PRs and write your own, and you start agents by hand all day. You want
 to steer all of it from one place, on the Mac or on your phone, without
 watching panes.
 
-With [two Macs](/fleet/overview/), such as a laptop and a desktop, each runs
+With [two Macs](/fleet/overview/) <Experimental of="fleet" tag />, such as a laptop and a desktop, each runs
 its own hub, and the two are one Wheelhouse: one Inbox, and a docket's work
 moves with you when you change desks.
 
@@ -31,8 +31,8 @@ they choose, and their agents work together across Macs.
 
 ## What you get
 
-- **A docket for every agent.** Every agent in a Rex pane or a Herdr terminal
-  gets one: when it worked and when it waited on you, the files it made, and how
+- **A docket for every agent.** Every agent in a Rex pane gets one, and so
+  does every agent in a [Herdr](/concepts/runtimes/#herdr) terminal <Experimental of="herdr" tag />: when it worked and when it waited on you, the files it made, and how
   it ended. For Claude Code, Antigravity and Pi, also what you asked and what
   the agent answered.
 - **Inbox first.** Both apps open on your Inbox, with one canonical needs-you
@@ -44,7 +44,7 @@ they choose, and their agents work together across Macs.
   when its turn ends.
 - **Steer a docket from one box.** On the Docket view, the composer defaults
   to messaging the lead agent (or switch to **Note on record**), with `@tests`,
-  `@all`, `/ask`, `/decide`, and `/task`.
+  `@all`, `/ask`, `/decide`, and `/task` <Experimental of="composer" tag />.
 - **Make it yours.** Tune layout, grouping, ordering, density, font size, row
   fields, saved views, sidebar order, docket tabs, and phone tabs. Desktop
   choices sync between Wheelhouse.app and the web app; phone choices stay their
@@ -80,8 +80,8 @@ they choose, and their agents work together across Macs.
 4. **Every claim says how it's known.** An entry is *said*, *witnessed* or
    *checkable*. A docket with acceptance boxes closes on evidence, not on what
    was said, unless you close it on your word, with a reason, on the record.
-5. **The runtime holds the panes.** Panes live in Rex or Herdr. Wheelhouse
-   never draws a terminal: **Open** takes you to the pane.
+5. **The runtime holds the panes.** Panes live in Rex. Wheelhouse never draws
+   a terminal: **Open in Rex** takes you to the pane.
 6. **Answer from anywhere.** The window, the menu bar, a notification, the
    phone, the keyboard, or a terminal.
 7. **Quiet by default.** It notifies only for what needs you, and only once.
@@ -96,13 +96,13 @@ they choose, and their agents work together across Macs.
 | **Protocol** | The playbook a docket follows: **Agent** (one you started by hand), **Review** or **Build**. |
 | **Ask** | Something that waits on you: a permission prompt, a question, a gate, a failure, a message. Your Inbox is your open asks. |
 | **Standing order** | A rule your config sets, shown as a sentence in Settings: when something happens, do something. "When a PR in acme/api requests me, Review it." |
-| **Runtime** | The terminal multiplexer an agent's pane is in: Rex or Herdr. |
+| **Runtime** | The terminal multiplexer an agent's pane is in: Rex, or Herdr <Experimental of="herdr" tag />. |
 | **Hub** | `wh serve`: the process on your Mac that follows the runtimes, keeps the record and serves the apps. |
 
 ## How it fits together
 
-The **hub** runs at login on your Mac. It follows Rex's and Herdr's events,
-mirrors their sessions and panes, and gives each agent a docket. Claude Code's
+The **hub** runs at login on your Mac. It follows Rex's events (and Herdr's,
+when it's installed), mirrors their sessions and panes, and gives each agent a docket. Claude Code's
 and Antigravity's hooks, and Pi's extension, add your prompts and their turns.
 
 The **record** is a local SQLite database: one signed, chained entry per thing

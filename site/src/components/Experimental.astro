@@ -1,0 +1,55 @@
+---
+// The Experimental label, for a feature listed in src/experimental.mjs: an
+// aside at the top of a page or section, or with `tag`, a small tag beside a
+// heading, a list item or a table row. It renders nothing once the feature
+// is set to false there. Anything inside it follows the standard words.
+import { Aside } from "@astrojs/starlight/components";
+import { isExperimental, label } from "../experimental.mjs";
+
+interface Props {
+  of: "calls" | "fleet" | "composer" | "herdr";
+  tag?: boolean;
+}
+
+const { of, tag = false } = Astro.props;
+const on = isExperimental(of);
+---
+
+{
+  on &&
+    (tag ? (
+      <span class="wh-exp" title="Works and is tested, but hasn't had much daily use yet">
+        {label}
+      </span>
+    ) : (
+      <Aside type="caution" title={label}>
+        <p>
+          This works and is tested, but it hasn't had much daily use yet. Expect rough edges, and{" "}
+          <a href="https://github.com/captjt/wheelhouse/issues">tell us what breaks</a>.
+        </p>
+        <slot />
+      </Aside>
+    ))
+}
+
+<style>
+  .wh-exp {
+    display: inline-block;
+    margin-inline-start: 0.45em;
+    padding: 0 0.45em;
+    border: 1px solid color-mix(in oklab, var(--wh-warning) 40%, transparent);
+    border-radius: 4px;
+    background: var(--wh-warning-tint);
+    /* Toward the text colour: darker on light, lighter on dark, AA either way. */
+    color: color-mix(in oklab, var(--wh-warning) 68%, var(--wh-text));
+    font-family: var(--wh-sans);
+    font-size: 0.6875rem;
+    font-weight: 600;
+    font-style: normal;
+    line-height: 1.55;
+    letter-spacing: 0.01em;
+    vertical-align: 0.15em;
+    white-space: nowrap;
+    text-transform: none;
+  }
+</style>

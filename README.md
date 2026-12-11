@@ -4,9 +4,9 @@
 
 Every piece of agent work as a docket, on a record you can check.
 
-Wheelhouse follows [Rex](https://www.superlogical.com/rex) and [Herdr](https://herdr.dev), side
-by side. Every Claude Code, Codex, Antigravity or Pi agent running in a Rex pane
-or a Herdr terminal gets a **docket**: what you asked,
+Wheelhouse follows your agents in [Rex](https://www.superlogical.com/rex).
+Every Claude Code, Codex, Antigravity or Pi agent running in a Rex pane gets a
+**docket**: what you asked,
 what the agent answered, when it waited on you, the files it made, and how
 it ended. Each entry is signed and chained, so `wh verify` shows that
 nothing in a docket's record was changed, removed or reordered.
@@ -56,7 +56,7 @@ On top of the record, Wheelhouse runs the work you'd otherwise babysit:
 - **Recap.** What happened today, this week, or in 30 days, as a standup
   note, and the tokens all of it took, by provider and model, with what
   they cost at each model's API price.
-- **Two Macs.** Pair the hubs on your laptop and your desktop: one Inbox
+- **Two Macs** (experimental). Pair the hubs on your laptop and your desktop: one Inbox
   for both Macs' agents, and a docket handed to the other Mac takes its
   unpushed commits and uncommitted changes with it.
 - **Teams.** A wheelhouse of wheelhouses: share the dockets you choose
@@ -78,56 +78,45 @@ On top of the record, Wheelhouse runs the work you'd otherwise babysit:
   <img src="docs/images/phone-artifact-light.png" width="210" alt="A kept file open on the phone, pinned by its entry's hash">
 </p>
 
-> Rex is in private beta. Wheelhouse needs a Rex build, or
-> [herdr-core](https://herdr.dev/core/) 0.1.20 or later, whose agents report program status (OSC 7501): Claude
-> Code, Codex, Antigravity and Pi do on their own. With both installed,
-> Wheelhouse follows both.
+> Rex is in private beta. Wheelhouse needs a Rex build whose agents report
+> program status (OSC 7501): Claude Code, Codex, Antigravity and Pi do on
+> their own.
 
-## Rex and Herdr, together
+## Built on Rex
 
-Wheelhouse isn't tied to one terminal. It follows
-[Rex](https://www.superlogical.com/rex) and [Herdr](https://herdr.dev)
-([herdr-core](https://herdr.dev/core/), with the Herdr app and its
-[phone app](https://herdr.dev/mobile/)) at the same time, through one interface, so
-it doesn't matter which one an agent runs in:
+Wheelhouse is built around [Rex](https://www.superlogical.com/rex): it's the
+runtime we recommend, and the one the docs show. Wheelhouse follows Rex's
+sessions and panes, and never draws a terminal itself:
 
-- **One list of agents.** Every agent in a Rex pane or a Herdr terminal
-  gets a docket, in the same Inbox, Active list, Agents view and sessions.
-- **Several agents on one docket.** Any number of agents, in Rex and
-  Herdr at once, can work on one docket: `wh join D-12`, or **Add an
-  agent…** on its page. Each has its own place on the record, the apps
-  say which one did what and which one is asking, and `wh send --to
-  @D-12` reaches all of them.
-- **Agents talk across runtimes.** A Claude Code in Rex can `wh send` to a
-  Codex in Herdr and get its reply. A message goes in through the
-  receiving pane's own runtime, between its turns. When both runtimes have
-  a session of the same name, addresses say which: `herdr:wheelhouse/D-12`.
+- **One list of agents.** Every agent in a Rex pane gets a docket, in the
+  Inbox, Active list, Agents view and sessions.
+- **Several agents on one docket.** Any number of agents can work on one
+  docket: `wh join D-12`, or **Add an agent…** on its page. Each has its
+  own place on the record, the apps say which one did what and which one
+  is asking, and `wh send --to @D-12` reaches all of them.
 - **Talk to it while it works.** In Chat, what you send while an agent
   works is queued, and everything queued goes in together when its turn
   ends; **Send now** (⌘⇧↩) steers Claude Code, Codex or Antigravity
   mid-turn instead.
-- **Answer either the same way.** Approve a prompt, queue a prompt, read
-  the screen, or **Open in Rex** / **Open in Herdr**, from the Mac, the
-  menu bar or your phone. The prompt is read again from its own runtime
-  before a key goes in.
-- **New agents open where you say.** `wh start`, Build and Review open
-  their panes in Rex or Herdr: Settings → Runtimes.
-- **More to come.** Each runtime is an adapter behind the same verbs
-  (identify, observe, deliver, lay out), so another multiplexer is one
-  more adapter: [docs/runtimes.md](docs/runtimes.md).
+- **Answer it from anywhere.** Approve a prompt, queue a prompt, read the
+  screen, or **Open in Rex**, from the Mac, the menu bar or your phone.
+  The prompt is read again from Rex before a key goes in.
+- **Herdr, too (experimental).** Wheelhouse can also follow
+  [Herdr](https://herdr.dev) ([herdr-core](https://herdr.dev/core/) 0.1.20
+  or later), beside Rex or instead of it: its agents join the same lists,
+  and agents message each other across the two. Herdr support is newer,
+  and has had less use than Rex. Pick where new agents open in Settings →
+  Runtimes. Each runtime is an adapter behind the same verbs (identify,
+  observe, deliver, lay out): [docs/runtimes.md](docs/runtimes.md).
 
 <table>
   <tr>
-    <td><img src="docs/images/agents-light.png" alt="The Agents view: agents in Rex's acme-api and storefront sessions and in Herdr's acme-web space, side by side, each with its state and docket"></td>
-    <td><img src="docs/images/docket-herdr-dark.png" alt="A docket whose agent runs in Herdr, in dark mode: its Herdr pane in the properties, and Open in Herdr"></td>
+    <td><img src="docs/images/agents-light.png" alt="The Agents view: agents in Rex's acme-api and storefront sessions and in Herdr's acme-web space, each session tagged with its runtime, and each agent with its state and docket"></td>
+    <td><img src="docs/images/runtimes-light.png" alt="Settings, Runtimes: new agents open in Rex, and both runtimes are followed, each with its agents"></td>
   </tr>
   <tr>
-    <td><img src="docs/images/runtimes-light.png" alt="Settings, Runtimes: new agents open in Rex or Herdr, and both are followed, each with its agents"></td>
+    <td><img src="docs/images/mac-agents-light.png" alt="Wheelhouse.app's Agents: Rex's acme-api and storefront and Herdr's acme-web, each tagged with its runtime, and the webhook retries agent's docket beside them, in Rex"></td>
     <td><img src="docs/images/mac-settings-agents-dark.png" alt="Wheelhouse.app's Settings in dark mode: Runtimes, where new agents open and each runtime's state, above Build's and Review's agents"></td>
-  </tr>
-  <tr>
-    <td><img src="docs/images/mac-agents-light.png" alt="Wheelhouse.app's Agents: Rex's acme-api and storefront and Herdr's acme-web, each tagged with its runtime, and a Herdr agent's docket beside them"></td>
-    <td><img src="docs/images/inbox-dark.png" alt="The Inbox in dark mode: a Herdr agent asking to run the a11y tests, with Approve, Deny and Open in Herdr, above a Rex agent's prompt"></td>
   </tr>
 </table>
 
@@ -230,6 +219,9 @@ folders. See [docs/memory.md](docs/memory.md).
 
 ## Two Macs
 
+> **Experimental:** this works and is tested, but it hasn't had much daily
+> use yet. Expect rough edges, and [tell us what breaks](https://github.com/captjt/wheelhouse/issues).
+
 Run a hub on each of your Macs, say a MacBook Pro and a Mac Studio, and
 pair them into a **fleet**. There's no server between them: each Mac
 writes its own dockets (`D-12` on one, `S-7` on the other) and follows the
@@ -299,10 +291,10 @@ every engineer's hub keeps a copy it checks entry by entry.
 
 ## Requirements
 
-- macOS and [Rex](https://www.superlogical.com/rex), with the `rex` CLI, or
+- macOS and [Rex](https://www.superlogical.com/rex), with the `rex` CLI.
   [Herdr](https://herdr.dev) ([herdr-core](https://herdr.dev/core/) 0.1.20
-  or later, with the `hc` CLI), or both: see
-  [docs/runtimes.md](docs/runtimes.md)
+  or later, with the `hc` CLI) works too, beside Rex or instead of it, and
+  is experimental: see [docs/runtimes.md](docs/runtimes.md)
 - [Rust](https://rustup.rs) 1.88 or later, [Node](https://nodejs.org) 22.18
   or later, and [just](https://github.com/casey/just) (`brew install just`)
 - Xcode 26 (Swift 6.2), for Wheelhouse.app
@@ -335,8 +327,8 @@ after pulling to update (`just app` rebuilds only the Mac app).
 Then:
 
 1. Open Wheelhouse.app, and allow its notifications. Both apps open on the
-   Inbox, and every agent pane in Rex and every agent terminal in Herdr is
-   already a docket. (Or open http://127.0.0.1:7500.)
+   Inbox, and every agent pane in Rex is already a docket. (Or open
+   http://127.0.0.1:7500.)
 2. Tell your agents about Wheelhouse: paste the block in
    [docs/agent-instructions.md](docs/agent-instructions.md) into
    `~/.claude/CLAUDE.md` (and `~/.codex/AGENTS.md`,
@@ -408,12 +400,12 @@ approved: agents' panes have no GitHub token, and their pushes fail.
 | `wh link D-4 ENG-142` | Link a Linear issue |
 | `wh attach FILE\|URL [--title T] [--docket D-4]` | Keep a file (pinned by its hash) or a link with a docket |
 | `wh images [D-4]`, `wh attach SHOT.png --against N` | A docket's images as files an agent opens; keep a screenshot to compare with image #N ([docs/images.md](docs/images.md)) |
-| `wh call FILE --docket D-4` | A call's transcript, kept on its docket: the Listener proposes what it settled (the intent revised, decisions, work and questions for its agents), to apply or ignore |
+| `wh call FILE --docket D-4` | (Experimental) A call's transcript, kept on its docket: the Listener proposes what it settled (the intent revised, decisions, work and questions for its agents), to apply or ignore |
 | `wh start [--codex\|--agy\|--pi] [-C DIR] [--docket D-4] [--host rex:studio] "prompt"` | Start an agent on a new docket, or on one you have (beside any agents already on it), in Rex (or Herdr, with `runtime` set); `--host` starts it on a Rex host or Herdr machine, with `-C` a folder there |
 | `wh join D-4 [--role R]`, `wh leave` | From an agent's pane: put it on a docket beside the agents there, or take it off its docket |
 | `wh send --to ADDR "text"`, `wh reply N "text"`, `wh whoami`, `wh name NAME` | From an agent's pane, in either runtime: message another agent (`api/builder`, `reviewer`, `herdr:wheelhouse/D-12`, `herdr:t2h`), every agent on a docket (`@D-12`), or you (`--to me`); answer; where you are; name your pane |
-| `wh fleet`, `wh fleet init\|backup-root\|restore-root\|join\|add\|repos\|revoke\|leave` | Your two Macs as one fleet: pair them, choose what each serves, and remove a Mac gone for good ([docs/fleet.md](docs/fleet.md)) |
-| `wh pen D-4`, `wh pen give\|ask\|work D-4` | Which Mac writes a docket; hand it, and its work, to the other Mac, or ask for it back |
+| `wh fleet`, `wh fleet init\|backup-root\|restore-root\|join\|add\|repos\|revoke\|leave` | (Experimental) Your two Macs as one fleet: pair them, choose what each serves, and remove a Mac gone for good ([docs/fleet.md](docs/fleet.md)) |
+| `wh pen D-4`, `wh pen give\|ask\|work D-4` | (Experimental) Which Mac writes a docket; hand it, and its work, to the other Mac, or ask for it back |
 | `wh team`, `wh team create\|invite\|join\|members\|share\|people\|trust\|role\|remove\|leave\|send\|drop\|sync\|follow` | Your workspace, and everything a team does with it ([docs/teams-guide.md](docs/teams-guide.md#commands)) |
 | `wh new --team "title"`, `wh serve --workspace`, `wh up --workspace` | Open a docket shared from the start; run a workspace hub |
 | `wh open [D-4]` | Open a docket (or the Inbox) in Wheelhouse.app, or the web app without it |
@@ -485,7 +477,7 @@ odd setups.
 
 ## How it works
 
-- **The hub** (`wh serve`) follows Rex's and Herdr's events and mirrors
+- **The hub** (`wh serve`) follows Rex's events (and Herdr's) and mirrors
   their sessions, panes and each agent's program status
   ([docs/runtimes.md](docs/runtimes.md)). An agent pane gets a docket;
   Claude Code's and Antigravity's hooks, and Pi's extension, add your
@@ -498,7 +490,7 @@ odd setups.
   and, through Tailscale, on your phone. Both follow the hub's API and its
   server-sent events. While Wheelhouse.app listens, it posts the Mac's
   notifications, with their actions; the hub posts none of its own.
-- **Review and Build** run agents in panes of their own, in Rex or Herdr, with a wall
+- **Review and Build** run agents in panes of their own, in Rex (or Herdr), with a wall
   around them, and keep their working state per PR or docket.
 
 [DESIGN.md](DESIGN.md) has the why. [docs/roadmap.md](docs/roadmap.md) has

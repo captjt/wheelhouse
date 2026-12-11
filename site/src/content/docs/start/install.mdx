@@ -4,23 +4,24 @@ description: What Wheelhouse needs, how to build and run the hub, and the first 
 ---
 
 import { Aside, Steps, CardGrid, LinkCard } from "@astrojs/starlight/components";
+import Experimental from "../../../components/Experimental.astro";
 
 Wheelhouse runs on your Mac. You build it from source, and one command sets
 up the rest: the hub at login, your agents' hooks and skill, and
 Wheelhouse.app.
 
 <Aside type="note">
-Rex is in private beta. Wheelhouse needs a Rex build, or
-[herdr-core](https://herdr.dev/core/) 0.1.20 or later, whose agents report
+Rex is in private beta. Wheelhouse needs a Rex build whose agents report
 program status (OSC 7501). Claude Code, Codex, Antigravity and Pi do on their
-own. With both installed, Wheelhouse follows both.
+own.
 </Aside>
 
 ## Requirements
 
-- macOS, and [Rex](https://www.superlogical.com/rex) with the `rex` CLI, or
-  [Herdr](https://herdr.dev) ([herdr-core](https://herdr.dev/core/) 0.1.20 or
-  later, with the `hc` CLI), or both. See [Rex and Herdr](/concepts/runtimes/).
+- macOS, and [Rex](https://www.superlogical.com/rex) with the `rex` CLI.
+  Wheelhouse can follow [Herdr](https://herdr.dev) too
+  ([herdr-core](https://herdr.dev/core/) 0.1.20 or later, with the `hc` CLI),
+  beside Rex or instead of it <Experimental of="herdr" tag />. See [Rex and Herdr](/concepts/runtimes/).
 - [Rust](https://rustup.rs) 1.88 or later, [Node](https://nodejs.org) 22.18 or
   later, and [just](https://github.com/casey/just) (`brew install just`).
 - Xcode 26 (Swift 6.2), for Wheelhouse.app.
@@ -58,8 +59,7 @@ Optional:
    skill for agents, and puts Wheelhouse.app in `~/Applications`.
 
 2. Open Wheelhouse.app and allow its notifications. Both apps open on the
-   **Inbox** by default, and every agent pane in Rex and every agent terminal
-   in Herdr is already a docket. Without the Mac app, open
+   **Inbox** by default, and every agent pane in Rex is already a docket. Without the Mac app, open
    `http://127.0.0.1:7500` in a browser.
 
 3. Tell your agents about Wheelhouse. Paste the block from
@@ -126,7 +126,7 @@ tab completion.
 
 ```sh
 wh doctor     # what's set up, and what to do about the rest
-wh status     # whether the hub runs, and what it sees in Rex and in Herdr
+wh status     # whether the hub runs, and what it sees in each runtime
 wh            # what needs you, and what's in flight
 ```
 

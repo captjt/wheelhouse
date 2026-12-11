@@ -6,6 +6,7 @@ description: Every setting in both apps, from one registry, live everywhere. Sta
 import { Aside } from "@astrojs/starlight/components";
 import Shot from "../../../components/Shot.astro";
 import Shots from "../../../components/Shots.astro";
+import Experimental from "../../../components/Experimental.astro";
 
 Settings is in both apps: ⌘, in Wheelhouse.app or the web app (or `G` then `S`),
 and `wh settings` in a terminal. Every control in both apps comes from one
@@ -73,12 +74,12 @@ sentence worked out from your config:
 | **Costs** | Custom token prices for Recap, in US dollars per million tokens |
 | **Setup** | Linear and Anthropic keys in the Keychain, Claude Code and Antigravity hooks, the agent skill, Tailscale publishing, and live agent panes. In Wheelhouse.app, this is **Setup & Hub** |
 | **Lua & files** | Read-only viewer for `review.lua` and `build.lua`, backup history and restore, and the one-time move from `review.lua` to `settings.json` |
-| **Hub** | This Mac's place in a [fleet of two Macs](#two-macs), and read-only environment settings for the hub process (`WH_HTTP`, `WH_TAILNET`, `WH_SOCKET`, paths, and tool paths) |
+| **Hub** | This Mac's place in a [fleet of two Macs](#two-macs) <Experimental of="fleet" tag />, and read-only environment settings for the hub process (`WH_HTTP`, `WH_TAILNET`, `WH_SOCKET`, paths, and tool paths) |
 | **Display** | Per-device defaults for layout, grouping, ordering, density, font size, visible row fields, landing view, and phone tabs |
 
 ### Two Macs
 
-Under **Hub**, for [two paired Macs](/fleet/overview/). Set them on each Mac.
+Under **Hub**, for [two paired Macs](/fleet/overview/) <Experimental of="fleet" tag />. Set them on each Mac.
 
 | Key | Label | Default | What it does |
 | --- | --- | --- | --- |
