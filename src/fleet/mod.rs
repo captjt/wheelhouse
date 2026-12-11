@@ -26,6 +26,7 @@ pub mod link;
 pub mod pen;
 pub mod presence;
 pub mod recap;
+pub mod relay;
 pub mod roster;
 pub mod store;
 pub mod tables;

@@ -10,11 +10,15 @@ use serde_json::{Value, json};
 use std::time::Duration;
 use web_push_native::jwt_simple::algorithms::{ECDSAP256PublicKeyLike, ES256KeyPair};
 use web_push_native::p256::PublicKey;
-use web_push_native::{Auth, WebPushBuilder};
+use web_push_native::Auth;
+use web_push_native::vapid::VapidSignature;
 
 use crate::hub::Shared;
 
 const GRACE: Duration = Duration::from_secs(2);
+/// How long a push service keeps a push for a phone that's off, and how
+/// long its VAPID signature is good for.
+const VALID: Duration = Duration::from_secs(3600);
 
 /// For tests only: `WH_PUSH_SINK`, an absolute path, read from the
 /// environment and never from settings. With it set, each push is written
@@ -35,6 +39,9 @@ pub fn on() -> bool {
 pub enum Route {
     Here,
     Through(String),
+    /// Sealed here for the phone, and passed on by the origin unread
+    /// (`fleet::relay`): this Mac's own dockets it doesn't serve the origin.
+    Sealed(String),
     Not,
 }
 
@@ -44,7 +51,10 @@ pub enum Route {
 /// through the origin when it's served there, and here otherwise.
 pub fn route(core: &crate::hub::Core, docket: Option<&str>) -> Route {
     let Some(origin) = core.link.phone_origin.clone() else { return Route::Here };
-    let Some(d) = docket else { return Route::Here };
+    // The origin relays sealed pushes (fleet phase 8): the phone has only
+    // its app, so nothing of this Mac's goes to this Mac's own phones.
+    let relays = core.fleet.node() != Some(origin.as_str()) && crate::fleet::web::peer_relays(core, &origin);
+    let Some(d) = docket else { return if relays { Route::Sealed(origin) } else { Route::Here } };
     if let Some(holder) = core.pen_away(d) {
         // Written on another Mac (its own, or one whose pen it holds): it
         // pushes it itself, through the same origin, only once it says so.
@@ -57,7 +67,11 @@ pub fn route(core: &crate::hub::Core, docket: Option<&str>) -> Route {
         return Route::Here;
     }
     let served = crate::fleet::answer::AgentsServed::now(core).is_ok_and(|s| s.has(core, d));
-    if served { Route::Through(origin) } else { Route::Here }
+    match (served, relays) {
+        (true, _) => Route::Through(origin),
+        (false, true) => Route::Sealed(origin),
+        (false, false) => Route::Here,
+    }
 }
 
 /// Where this Mac's pushes go, for Settings: `None` when it pushes its own.
@@ -67,6 +81,11 @@ pub fn route_words(core: &crate::hub::Core, subs: usize) -> Option<String> {
         return Some("This Mac is the phone's origin: it pushes for every Mac in the fleet (fleet.phone_origin).".into());
     }
     let n = if subs == 1 { "1 phone".to_string() } else { format!("{subs} phones") };
+    if crate::fleet::web::peer_relays(core, origin) {
+        let name = crate::fleet::link::peer_name(core, origin);
+        let unused = if subs == 0 { String::new() } else { format!(" The {n} subscribed here {} unused: remove {} below.", if subs == 1 { "is" } else { "are" }, if subs == 1 { "it" } else { "them" }) };
+        return Some(format!("Every push goes through {name}'s app, sealed for your phone for dockets this Mac doesn't serve it. When it's asleep, nothing is pushed.{unused}"));
+    }
     Some(format!("Pushes go through {origin}. When it's asleep, or for dockets this Mac doesn't serve it, they come from this Mac ({n} subscribed here)."))
 }
 
@@ -77,7 +96,18 @@ pub async fn through(shared: &Shared, origin: &str, docket: &str, kind: &str, ti
     let ask = json!({ "docket": docket, "kind": kind, "title": title, "body": body });
     let r = crate::fleet::follow::call(shared, origin, "POST", "/fleet/v1/push", Some(&ask)).await;
     let outcome = outcome(&r);
-    let _ = crate::fleet::store::count_write(shared.lock().store.conn(), docket, origin, kind, "push", outcome);
+    let relays = {
+        let core = shared.lock();
+        let _ = crate::fleet::store::count_write(core.store.conn(), docket, origin, kind, "push", outcome);
+        crate::fleet::web::peer_relays(&core, origin)
+    };
+    // The origin relays: the phone has only its app, so never from here.
+    if relays {
+        if outcome != "sent" {
+            say!("push: not through {origin} ({outcome}): the phone has only its app, so not from this Mac");
+        }
+        return;
+    }
     if matches!(outcome, "asleep" | "refused") {
         match &r {
             Err(e) => say!("push: not through {origin} ({e:#}): from this Mac"),
@@ -177,6 +207,7 @@ pub async fn run(shared: Shared) {
             match (to, n.docket.as_deref()) {
                 (Route::Not, _) => {}
                 (Route::Through(origin), Some(d)) => through(&shared, &origin, d, n.kind, &n.title, &body, &note).await,
+                (Route::Sealed(origin), d) => crate::fleet::relay::send(&shared, &origin, d, n.kind, &note).await,
                 _ => {
                     if let Err(e) = send_all(&shared, &note).await {
                         say!("push: {e:#}");
@@ -202,38 +233,81 @@ pub struct Sent {
 
 /// [`send_all`], telling a phone that may have it from one that hasn't.
 pub async fn send_counted(shared: &Shared, note: &Value) -> Result<Sent> {
-    let (subs, contact) = {
-        let core = shared.lock();
-        // RFC 8292 wants a contact; the app's own address serves.
-        let contact = core.tailnet_host.as_ref().map(|h| format!("https://{h}:{}", crate::tailnet::TAILNET_PORT)).unwrap_or_else(|| "https://localhost".into());
-        (core.store.push_subs()?, contact)
-    };
+    let subs = shared.lock().store.push_subs()?;
     if subs.is_empty() {
         return Ok(Sent::default());
     }
     // For tests: written down, and no push service contacted at all.
     if let Some(path) = sink() {
-        use std::io::Write;
         let line = json!({ "note": note, "subs": subs.len(), "at": crate::time::now_ms() });
-        std::fs::OpenOptions::new().create(true).append(true).open(&path)?.write_all(format!("{line}\n").as_bytes())?;
+        write_sink(&path, &line)?;
         return Ok(Sent { sent: subs.len(), unsure: 0 });
     }
+    let body = serde_json::to_vec(note)?;
+    let sends = subs
+        .into_iter()
+        .map(|(endpoint, p256dh, auth)| {
+            // Sealed here for each phone (RFC 8291), or not at all.
+            let sealed = (|| {
+                let ua_public = PublicKey::from_sec1_bytes(&B64.decode(&p256dh)?)?;
+                let raw = B64.decode(&auth)?;
+                anyhow::ensure!(raw.len() == 16, "a subscription's auth key isn't 16 bytes");
+                web_push_native::encrypt(body.clone(), &ua_public, &Auth::clone_from_slice(&raw)).map_err(|e| anyhow!("sealing a push: {e:?}"))
+            })();
+            (endpoint, sealed)
+        })
+        .collect();
+    deliver(shared, sends).await
+}
+
+/// Pushes another Mac sealed for this hub's phones (`fleet::relay`),
+/// signed and sent on unread: `(endpoint, phone id, sealed bytes)`. A test
+/// sink gets the sealed bytes only, never anything readable.
+pub async fn send_sealed(shared: &Shared, sends: Vec<(String, String, Vec<u8>)>) -> Result<Sent> {
+    if sends.is_empty() {
+        return Ok(Sent::default());
+    }
+    if let Some(path) = sink() {
+        let sealed: Vec<Value> = sends.iter().map(|(_, id, b)| json!({ "phone": id, "body": B64.encode(b) })).collect();
+        let line = json!({ "sealed": sealed, "subs": sends.len(), "at": crate::time::now_ms() });
+        write_sink(&path, &line)?;
+        return Ok(Sent { sent: sends.len(), unsure: 0 });
+    }
+    deliver(shared, sends.into_iter().map(|(e, _, b)| (e, Ok(b))).collect()).await
+}
+
+fn write_sink(path: &std::path::Path, line: &Value) -> Result<()> {
+    use std::io::Write;
+    std::fs::OpenOptions::new().create(true).append(true).open(path)?.write_all(format!("{line}\n").as_bytes())?;
+    Ok(())
+}
+
+/// Each sealed push signed with this hub's VAPID key and sent to its push
+/// service; what became of each kept on its subscription.
+async fn deliver(shared: &Shared, sends: Vec<(String, Result<Vec<u8>>)>) -> Result<Sent> {
+    // RFC 8292 wants a contact; the app's own address serves.
+    let contact = {
+        let core = shared.lock();
+        core.tailnet_host.as_ref().map(|h| format!("https://{h}:{}", crate::tailnet::TAILNET_PORT)).unwrap_or_else(|| "https://localhost".into())
+    };
     let kp = vapid()?;
     let client = reqwest::Client::builder().timeout(Duration::from_secs(15)).build()?;
-    let body = serde_json::to_vec(note)?;
     let mut out = Sent::default();
-    for (endpoint, p256dh, auth) in subs {
+    for (endpoint, sealed) in sends {
         // Made here, or not at all; then asked, answered or not.
-        let request = (|| {
-            let ua_public = PublicKey::from_sec1_bytes(&B64.decode(&p256dh)?)?;
-            let raw = B64.decode(&auth)?;
-            anyhow::ensure!(raw.len() == 16, "a subscription's auth key isn't 16 bytes");
-            let ua_auth = Auth::clone_from_slice(&raw);
-            let request =
-                WebPushBuilder::new(endpoint.parse()?, ua_public, ua_auth).with_valid_duration(Duration::from_secs(3600)).with_vapid(&kp, &contact).build(body.clone())?;
+        let request = sealed.and_then(|body| {
+            let uri: axum::http::Uri = endpoint.parse()?;
+            let vapid = VapidSignature::sign(&uri, VALID, contact.clone(), &kp)?;
+            let request = axum::http::Request::post(uri)
+                .header("TTL", VALID.as_secs())
+                .header("Content-Encoding", "aes128gcm")
+                .header("Content-Type", "application/octet-stream")
+                .header("Content-Length", body.len())
+                .header("Authorization", vapid.to_string())
+                .body(body)?;
             let request: reqwest::Request = request.try_into()?;
             anyhow::Ok(request)
-        })();
+        });
         let outcome = match request {
             // Not connected: no push service has it. Anything later may have.
             Ok(r) => client.execute(r).await.map(|r| r.status()).map_err(|e| (!e.is_connect(), anyhow::Error::from(e))),

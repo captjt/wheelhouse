@@ -38,6 +38,8 @@ pub fn routes() -> Router<Shared> {
         .route("/fleet/v1/answer", post(answer))
         .route("/fleet/v1/approve", post(approve))
         .route("/fleet/v1/push", post(push))
+        .route("/fleet/v1/phones", get(phones))
+        .route("/fleet/v1/push/sealed", post(push_sealed))
         .route("/fleet/v1/pen", post(pen))
         .route("/fleet/v1/pen/{docket}/work", get(pen_work))
         .route("/fleet/v1/pair/keys", post(pair_keys))
@@ -573,6 +575,23 @@ async fn push(State(shared): State<Shared>, method: Method, uri: Uri, h: HeaderM
     // whether one took it, or may have, so it never pushes it twice.
     let s = crate::push::send_counted(&shared, &note).await.map_err(|e| fail(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
     ok(json!({ "sent": s.sent, "unsure": s.unsure }))
+}
+
+/// The phones subscribed here, for a peer that pushes through this hub:
+/// their public keys under an id, never their push addresses
+/// (`super::relay`).
+async fn phones(State(shared): State<Shared>, method: Method, uri: Uri, h: HeaderMap) -> Answer {
+    let from = signed(&shared, &method, &uri, &h, b"")?;
+    super::relay::phones(&shared.lock(), &from).map_err(|(s, m)| fail(s, m)).and_then(ok)
+}
+
+/// A peer's push, sealed for the phones here: passed on unread (`super::relay`).
+async fn push_sealed(State(shared): State<Shared>, method: Method, uri: Uri, h: HeaderMap, body: Bytes) -> Answer {
+    if body.len() > super::relay::MAX_REQUEST {
+        return Err(fail(StatusCode::PAYLOAD_TOO_LARGE, "a sealed push of at most 96 KB"));
+    }
+    let from = signed(&shared, &method, &uri, &h, &body)?;
+    super::relay::take(&shared, &from, &body).await.map_err(|(s, m)| fail(s, m)).and_then(ok)
 }
 
 #[derive(Deserialize)]

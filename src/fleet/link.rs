@@ -73,6 +73,8 @@ pub struct Link {
     pub phone_origin: Option<String>,
     /// This Mac's own name (its computer name), said in `hello`.
     pub computer_name: Option<String>,
+    /// The sealed push relay: the origin's phones, and what's held for its window.
+    pub relay: super::relay::Relay,
     /// The pushes each peer sent through this hub lately (as the phone's origin).
     pub pushes_by: BTreeMap<String, std::collections::VecDeque<std::time::Instant>>,
     /// Each peer's agents this Mac said wait on you, by pane: their state

@@ -1663,6 +1663,18 @@ pub const REGISTRY: &[Setting] = &[
         env: Some("WH_PUSH_SINK"),
     },
     Setting {
+        key: "fleet.web_test",
+        store: Store::Env("WH_FLEET_WEB"),
+        kind: Kind::Text { multiline: false },
+        default: None,
+        label: "App address (tests)",
+        help: "For tests only: the app address this hub names in its fleet hello (http://127.0.0.1:PORT on a stand-in), and it then also answers a peer's loopback app address. Read from the environment only. Leave unset: a hub names its tailnet address.",
+        section: "Hub",
+        access: Access::ReadOnly,
+        restart: true,
+        env: Some("WH_FLEET_WEB"),
+    },
+    Setting {
         key: "hub.review_session",
         store: Store::Env("WH_REVIEW_SESSION"),
         kind: Kind::Text { multiline: false },
