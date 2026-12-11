@@ -499,6 +499,9 @@ api -X POST "$base/api/messages" -d "$(jq -n '{to: "me", block: "block:search", 
 api -X POST "$base/api/import/rex-reviewer" -d '{"force": true}' >/dev/null
 api -X POST "$base/api/review/settings" -d '{"enabled": true, "paused": true}' >/dev/null || true
 api -X POST "$base/api/build/settings" -d '{"paused": true}' >/dev/null || true
+# New agents open in Rex, the runtime the site recommends, whatever the hub
+# would pick on its own.
+"$wh" settings set runtime rex >/dev/null
 # Verify: the hero docket's checks, run by the hub; a docket on hold.
 "$wh" check "$W" --wait >/dev/null || true
 "$wh" hold "$M" "Waiting on the DBA's review of the migration" >/dev/null
@@ -567,6 +570,8 @@ PY
 
 # Herdr: the acme-web space, beside Rex's sessions, last, so its dockets
 # come after the others (D-8, D-9).
+# Its a11y agent's ask is older than Rex's checkout ask, so the Inbox leads
+# with Rex, the runtime the site recommends.
 ms() { echo $(( ($(date +%s) - $1 * 60) * 1000 )); }
 herdr_term() { # address pane app status-json minutes-ago
   jq -nc --arg a "$1" --arg p "$2" --arg app "$3" --argjson st "$4" --argjson ms "$(ms "$5")" --arg c "$demo/home/code/acme-web" --rawfile screen "$here/screens/$2.txt" \
@@ -574,7 +579,7 @@ herdr_term() { # address pane app status-json minutes-ago
       status: ($st + {app: $app}), status_ms: $ms, foreground: {name: (if $app == "codex" then "codex" else "claude" end), cwd: $c}, screen: $screen}'
 }
 jq -n --argjson a "$(herdr_term t1 landing codex '{"state": "working", "msg": "Rebuilding the hero with the new pricing"}' 1)" \
-  --argjson b "$(herdr_term t2 a11y claude-code '{"state": "blocked", "kind": "permission", "msg": "Bash: npx playwright test a11y"}' 0)" \
+  --argjson b "$(herdr_term t2 a11y claude-code '{"state": "blocked", "kind": "permission", "msg": "Bash: npx playwright test a11y"}' 6)" \
   --arg dgx "$demo/dgx" '{terminals: [$a, $b], sent: [], keys: [], focused: [], restarts: 0, n: 2, machines: [{name: "dgx", home: $dgx}]}' >"$demo/hc.json.new" && mv "$demo/hc.json.new" "$demo/hc.json"
 for _ in $(seq 60); do
   n=$(api "$base/api/state" | jq '[.agents[] | select(.runtime == "herdr" and .docket)] | length')
