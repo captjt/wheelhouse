@@ -160,9 +160,10 @@ first (`wh pen ask`, `wh pen give`), or revoke a Mac that's gone.
 - **When the pen comes back**, an edit made in the worktree it left, in the
   moment between Wheelhouse's last look and its write, would be written over.
   The worktree was handed off, so you shouldn't be editing it.
-- **A hub that starts before Tailscale** (after a power cut, say) can answer
+- **A hub that starts before Tailscale** (after a power cut, say) answers
   the other Mac, and your phone, with "Wheelhouse doesn't know its owner yet"
-  until you restart it: `wh down && wh up`.
+  until Tailscale is up. It asks Tailscale again every 10 seconds, so it
+  answers within about 20 seconds of Tailscale coming up, without a restart.
 
 <Aside type="note" title="What's next">
   Starting an agent on the other Mac, and the Mac Studio running Review and

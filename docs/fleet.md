@@ -267,7 +267,12 @@ are refused, and nothing is written.
 The peers' addresses are kept in the store (`fleet_peers`), not in
 settings. Each hub answers peers on `/fleet/v1` through the tailnet
 listener (`wh web --publish`), which answers only the Mac's own Tailscale
-user: **both Macs must be logged in to Tailscale as the same user.**
+user: **both Macs must be logged in to Tailscale as the same user.** Until
+the hub knows that user it answers 503 ("doesn't know its owner yet"): a hub
+that starts before Tailscale (a reboot, a power cut) asks `tailscale status`
+every 10 seconds, each ask cut off after 10, so it answers within about 20
+seconds of Tailscale coming up, without a restart. Once known, it's read
+again every 2 minutes.
 
 ## What each Mac serves
 

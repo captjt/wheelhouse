@@ -34,9 +34,97 @@ pub fn tailscale_bin() -> Option<PathBuf> {
     app.is_file().then_some(app)
 }
 
+/// The longest a `tailscale` call may take. While Tailscale starts (after
+/// a reboot, or a Mac waking), `tailscale status` can wait without end: a
+/// call past this is killed, and treated as no answer.
+pub const CALL_TIMEOUT: Duration = Duration::from_secs(10);
+/// The most of a call's output that's read: a tailnet's status, many times over.
+const MAX_OUTPUT: u64 = 16 << 20;
+
+/// What a finished `tailscale` call gave.
+pub struct Output {
+    pub ok: bool,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+/// Run `bin ARGS…` for at most `timeout`: killed past it, an error. Its
+/// output is read beside it (a status bigger than a pipe holds can't stall
+/// it), at most [`MAX_OUTPUT`] of each.
+pub fn call(bin: &std::path::Path, args: &[&str], timeout: Duration) -> Result<Output> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let spawn = || Command::new(bin).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
+    // "Text file busy": the file was being written a moment ago (an update
+    // of Tailscale, or a test's stand-in): a moment later it runs.
+    let mut child = spawn();
+    for _ in 0..10 {
+        match &child {
+            Err(e) if e.raw_os_error() == Some(26) => {
+                std::thread::sleep(Duration::from_millis(20));
+                child = spawn();
+            }
+            _ => break,
+        }
+    }
+    let mut child = child?;
+    let read = |pipe: Option<Box<dyn Read + Send>>| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(p) = pipe {
+                let _ = p.take(MAX_OUTPUT).read_to_end(&mut buf);
+            }
+            let _ = tx.send(buf);
+        });
+        rx
+    };
+    let out = read(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let err = read(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!("{} {} didn't answer within {} s", bin.display(), args.join(" "), timeout.as_secs_f32());
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e.into());
+            }
+        }
+    };
+    // It's done; what it wrote is read by now, unless something it started
+    // still holds its output open: then what came so far isn't waited for.
+    let left = deadline.saturating_duration_since(std::time::Instant::now()).max(Duration::from_millis(200));
+    let stdout = out.recv_timeout(left).unwrap_or_default();
+    let stderr = err.recv_timeout(Duration::from_millis(200)).unwrap_or_default();
+    Ok(Output { ok: status.success(), stdout, stderr })
+}
+
+/// `bin ARGS…` read as JSON, or `None`: not there, failed, not JSON, or no
+/// answer within `timeout`.
+fn json_from(bin: &std::path::Path, args: &[&str], timeout: Duration) -> Option<Value> {
+    let out = call(bin, args, timeout).ok()?;
+    out.ok.then(|| serde_json::from_slice(&out.stdout).ok()).flatten()
+}
+
 fn run_json(args: &[&str]) -> Option<Value> {
-    let out = std::process::Command::new(tailscale_bin()?).args(args).output().ok()?;
-    out.status.success().then(|| serde_json::from_slice(&out.stdout).ok()).flatten()
+    json_from(&tailscale_bin()?, args, CALL_TIMEOUT)
+}
+
+/// `tailscale ARGS…` for a change (`serve`), within [`CALL_TIMEOUT`]: an
+/// error says what it said, or that it didn't answer.
+fn run_change(bin: &std::path::Path, args: &[&str]) -> Result<()> {
+    let out = call(bin, args, CALL_TIMEOUT)?;
+    if !out.ok {
+        bail!("tailscale {}: {}", args.first().unwrap_or(&""), String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(())
 }
 
 /// This Mac's Tailscale user (`WH_OWNER` overrides) and its name on the tailnet.
@@ -50,22 +138,57 @@ pub fn owner_and_host(status: Option<&Value>) -> (Option<String>, Option<String>
     (owner, host)
 }
 
-/// Keep the owner current: Tailscale may start after the hub.
+/// How often the owner is read again once known, and while it isn't yet
+/// (Tailscale starting after the hub, or not signed in).
+const KNOWN_EVERY: Duration = Duration::from_secs(120);
+const UNKNOWN_EVERY: Duration = Duration::from_secs(10);
+
+/// Keep the owner current: Tailscale may start after the hub (D-729). Each
+/// read is bounded ([`CALL_TIMEOUT`]), so one that hangs while Tailscale
+/// comes up never stops the next; while the owner is unknown it's read
+/// again every 10 s, so the tailnet answers soon after Tailscale does.
 pub async fn watch(shared: Shared) {
+    watch_with(shared, tailscale_bin, CALL_TIMEOUT, UNKNOWN_EVERY, KNOWN_EVERY).await
+}
+
+async fn watch_with<B>(shared: Shared, bin: B, timeout: Duration, unknown: Duration, known: Duration)
+where
+    B: Fn() -> Option<PathBuf> + Clone + Send + 'static,
+{
+    let mut told_hang = false;
     loop {
-        let status = tokio::task::spawn_blocking(|| run_json(&["status", "--json"])).await.ok().flatten();
+        let bin = bin.clone();
+        let read = tokio::task::spawn_blocking(move || bin().map(|b| call(&b, &["status", "--json"], timeout)));
+        // A backstop: the call is bounded, but the loop never waits on it
+        // much longer whatever happens to the thread.
+        let status = match tokio::time::timeout(timeout + Duration::from_secs(5), read).await {
+            Ok(Ok(Some(Ok(out)))) => {
+                told_hang = false;
+                out.ok.then(|| serde_json::from_slice::<Value>(&out.stdout).ok()).flatten()
+            }
+            Ok(Ok(Some(Err(e)))) => {
+                if !told_hang {
+                    say!("tailnet: {e:#}; reading it again in {} s", unknown.as_secs());
+                    told_hang = true;
+                }
+                None
+            }
+            _ => None,
+        };
         let (owner, host) = owner_and_host(status.as_ref());
+        let again = if owner.is_some() { known } else { unknown };
         {
             let mut core = shared.lock();
-            if core.tailnet_owner != owner
-                && let Some(o) = &owner
-            {
-                say!("tailnet owner: {o}");
+            if core.tailnet_owner != owner {
+                match &owner {
+                    Some(o) => say!("tailnet owner: {o}"),
+                    None => say!("tailnet owner unknown: the tailnet listener answers 503 until Tailscale says who it is"),
+                }
             }
             core.tailnet_owner = owner;
             core.tailnet_host = host;
         }
-        tokio::time::sleep(Duration::from_secs(120)).await;
+        tokio::time::sleep(again).await;
     }
 }
 
@@ -128,10 +251,7 @@ pub fn publish() -> Result<Value> {
     }
     let backend = listen_addr().map(|a| format!(":{}", a.port())).unwrap_or_else(|| ":7501".into());
     let target = format!("http://127.0.0.1{backend}");
-    let out = std::process::Command::new(&bin).args(["serve", "--bg", &format!("--https={TAILNET_PORT}"), &target]).output()?;
-    if !out.status.success() {
-        bail!("tailscale serve: {}", String::from_utf8_lossy(&out.stderr).trim());
-    }
+    run_change(&bin, &["serve", "--bg", &format!("--https={TAILNET_PORT}"), &target])?;
     Ok(status_info())
 }
 
@@ -140,16 +260,13 @@ pub fn unpublish() -> Result<Value> {
     let Some(bin) = tailscale_bin() else {
         bail!("Tailscale isn't installed");
     };
-    let out = std::process::Command::new(&bin).args(["serve", &format!("--https={TAILNET_PORT}"), "off"]).output()?;
-    if !out.status.success() {
-        bail!("tailscale serve off: {}", String::from_utf8_lossy(&out.stderr).trim());
-    }
+    run_change(&bin, &["serve", &format!("--https={TAILNET_PORT}"), "off"])?;
     Ok(status_info())
 }
 
 /// `wh web`: publish the app on the tailnet if it isn't, and print its address.
 pub fn cli(publish: bool) -> Result<()> {
-    let Some(_) = tailscale_bin() else { bail!("Tailscale isn't installed. brew install --cask tailscale-app, sign in, then run wh web") };
+    let Some(bin) = tailscale_bin() else { bail!("Tailscale isn't installed. brew install --cask tailscale-app, sign in, then run wh web") };
     let status = run_json(&["status", "--json"]);
     let (owner, host) = owner_and_host(status.as_ref());
     let Some(host) = host else { bail!("Tailscale isn't running or signed in") };
@@ -165,10 +282,7 @@ pub fn cli(publish: bool) -> Result<()> {
             return Ok(());
         }
         let target = format!("http://127.0.0.1{backend}");
-        let out = std::process::Command::new(tailscale_bin().unwrap()).args(["serve", "--bg", &format!("--https={TAILNET_PORT}"), &target]).output()?;
-        if !out.status.success() {
-            bail!("tailscale serve: {}", String::from_utf8_lossy(&out.stderr).trim());
-        }
+        run_change(&bin, &["serve", "--bg", &format!("--https={TAILNET_PORT}"), &target])?;
     }
     println!("https://{host}:{TAILNET_PORT}");
     println!("Answers only {} (this Mac's Tailscale user). On a phone: Share › Add to Home Screen.", owner.as_deref().unwrap_or("this Mac's Tailscale user"));
@@ -191,5 +305,70 @@ mod tests {
         assert_eq!(served(Some(&serve), ":7501"), Some(true));
         assert_eq!(served(Some(&serve), ":7600"), Some(false));
         assert_eq!(served(None, ":7501"), None);
+    }
+
+    const STATUS: &str = r#"{"Self":{"UserID":7,"DNSName":"mac.tail1.ts.net."},"User":{"7":{"LoginName":"you@example.com"}}}"#;
+
+    /// A stand-in `tailscale` in `dir`: its first `hang` calls never answer
+    /// (Tailscale starting), the rest answer `STATUS`.
+    fn fake(dir: &std::path::Path, hang: u32) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(dir).unwrap();
+        let p = dir.join("tailscale");
+        let script = format!(
+            "#!/bin/sh\nn=$(( $(cat '{d}/calls' 2>/dev/null || echo 0) + 1 ))\necho $n > '{d}/calls'\nif [ $n -le {hang} ]; then exec sleep 1000; fi\necho '{STATUS}'\n",
+            d = dir.display()
+        );
+        std::fs::write(&p, script).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    fn scratch(name: &str) -> crate::hub::TestDir {
+        crate::hub::TestDir(std::env::temp_dir().join(format!("wh-tailnet-{name}-{}", std::process::id())))
+    }
+
+    #[test]
+    fn a_call_that_hangs_is_killed_and_said() {
+        let d = scratch("hang");
+        let bin = fake(&d.0, 1);
+        let t = std::time::Instant::now();
+        let err = call(&bin, &["status", "--json"], Duration::from_millis(300)).err().expect("no answer is an error");
+        assert!(t.elapsed() < Duration::from_secs(3), "killed at its timeout, not waited out: {:?}", t.elapsed());
+        assert!(err.to_string().contains("didn't answer within"), "{err}");
+        // The next call answers, and is read.
+        let v = json_from(&bin, &["status", "--json"], Duration::from_secs(5)).expect("it answers now");
+        assert_eq!(owner_and_host(Some(&v)).1.as_deref(), Some("mac.tail1.ts.net"));
+        // Not there, or not JSON: no answer, never a panic.
+        assert!(json_from(&d.0.join("nothing"), &["status"], Duration::from_secs(1)).is_none());
+        assert!(json_from(std::path::Path::new("/bin/echo"), &["not json"], Duration::from_secs(1)).is_none());
+    }
+
+    #[test]
+    fn output_bigger_than_a_pipe_is_read_whole() {
+        // 1 MB on stdout: a call that read only after the exit would stall.
+        let v = json_from(std::path::Path::new("/bin/sh"), &["-c", "printf '\"'; head -c 1048576 /dev/zero | tr '\\0' a; printf '\"'"], Duration::from_secs(10));
+        assert_eq!(v.and_then(|v| v.as_str().map(str::len)), Some(1 << 20));
+    }
+
+    /// D-729: a hub that starts before Tailscale answers (its status call
+    /// hangs) learns its owner by itself once Tailscale does, without a
+    /// restart, at the quick re-read.
+    #[tokio::test]
+    async fn the_owner_is_learnt_once_tailscale_answers_after_a_hang() {
+        let d = scratch("watch");
+        let bin = fake(&d.0, 2);
+        let shared = Shared::new(crate::hub::test_core());
+        let watching = tokio::spawn(watch_with(shared.clone(), move || Some(bin.clone()), Duration::from_millis(300), Duration::from_millis(100), Duration::from_secs(3600)));
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(shared.lock().tailnet_owner.is_none(), "unknown while its call hangs");
+        let t = std::time::Instant::now();
+        while shared.lock().tailnet_owner.is_none() && t.elapsed() < Duration::from_secs(10) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        watching.abort();
+        assert_eq!(shared.lock().tailnet_owner.as_deref(), Some("you@example.com"), "learnt after two hung calls");
+        assert_eq!(shared.lock().tailnet_host.as_deref(), Some("mac.tail1.ts.net"));
+        assert_eq!(std::fs::read_to_string(d.0.join("calls")).unwrap().trim(), "3");
     }
 }
