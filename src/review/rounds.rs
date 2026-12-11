@@ -151,61 +151,89 @@ fn gitfile_target(wt: &Path) -> Option<PathBuf> {
     Some(if p.is_absolute() { p.to_path_buf() } else { wt.join(p) })
 }
 
+/// The record `admin` names, as a path in this checkout's own
+/// `.git/worktrees`; None when it names anything else.
+async fn record_in_checkout(checkout: &Path, admin: &Path) -> Result<Option<PathBuf>> {
+    let common = git(checkout, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).await?;
+    let common = std::fs::canonicalize(common.trim()).context("the checkout's git dir")?;
+    let name = admin.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    let parent = admin.parent().filter(|p| p.file_name().is_some_and(|n| n == "worktrees"));
+    let in_checkout = parent.and_then(|p| p.parent()).and_then(|g| std::fs::canonicalize(g).ok()).is_some_and(|g| g == common);
+    Ok((in_checkout && !name.is_empty() && !name.starts_with('.')).then(|| common.join("worktrees").join(name)))
+}
+
+/// Whether the record at `admin` is this worktree's: git hands a pruned
+/// record's name to the next worktree it makes, so a stale `.git` file can
+/// point at another worktree's record.
+fn record_is_for(admin: &Path, wt: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(admin.join("gitdir")) else { return false };
+    let p = Path::new(text.trim());
+    let p = if p.is_absolute() { p.to_path_buf() } else { admin.join(p) };
+    matches!((std::fs::canonicalize(p), std::fs::canonicalize(wt.join(".git"))), (Ok(a), Ok(b)) if a == b)
+}
+
+/// A rebuilt record: the commit HEAD went to, and how many tracked files
+/// in the worktree differ from it.
+#[derive(Debug)]
+struct Repaired {
+    at: String,
+    differ: usize,
+}
+
 /// Rebuild a worktree's record in its checkout's `.git/worktrees` when the
 /// record is gone but the worktree's files are still there: what a `git
 /// worktree prune` does to a worktree it can't see (a sandboxed agent's, for
 /// one). Without it every git command in the worktree fails, and the round
 /// can't start. The record points HEAD at the candidate commit the files
 /// match best and rebuilds the index from it; no file in the worktree is
-/// touched. Returns the commit, or None when the record was there.
-async fn repair_worktree(checkout: &Path, wt: &Path, candidates: &[String]) -> Result<Option<String>> {
-    let Some(admin) = gitfile_target(wt) else { return Ok(None) };
-    if admin.exists() {
+/// touched. It's locked from the start, so a prune can't take it while
+/// it's rebuilt. Returns None when the record was there.
+async fn repair_worktree(checkout: &Path, wt: &Path, candidates: &[String]) -> Result<Option<Repaired>> {
+    let Some(target) = gitfile_target(wt) else { return Ok(None) };
+    if target.exists() {
         return Ok(None);
     }
     // Only ever write inside this checkout's own `.git/worktrees`.
-    let common = git(checkout, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).await?;
-    let common = std::fs::canonicalize(common.trim()).context("the checkout's git dir")?;
-    let name = admin.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-    let parent = admin.parent().filter(|p| p.file_name().is_some_and(|n| n == "worktrees"));
-    let in_checkout = parent.and_then(|p| p.parent()).and_then(|g| std::fs::canonicalize(g).ok()).is_some_and(|g| g == common);
-    if !in_checkout || name.is_empty() || name.starts_with('.') {
-        bail!("{}'s .git points at {}, which isn't a worktree record of {}", wt.display(), admin.display(), checkout.display());
-    }
-    let admin = common.join("worktrees").join(name);
-    std::fs::create_dir_all(common.join("worktrees"))?;
+    let Some(admin) = record_in_checkout(checkout, &target).await? else {
+        bail!("{}'s .git points at {}, which isn't a worktree record of {}", wt.display(), target.display(), checkout.display());
+    };
+    std::fs::create_dir_all(admin.parent().unwrap_or(&admin))?;
     std::fs::create_dir(&admin).with_context(|| format!("creating {}", admin.display()))?;
     let rebuilt = async {
+        std::fs::write(admin.join("locked"), LOCK_REASON)?;
         std::fs::write(admin.join("gitdir"), format!("{}\n", wt.join(".git").display()))?;
         std::fs::write(admin.join("commondir"), "../..\n")?;
-        let mut best: Option<(usize, String)> = None;
+        let mut best: Option<Repaired> = None;
         for sha in candidates {
-            std::fs::write(admin.join("HEAD"), format!("{sha}\n"))?;
-            let _ = std::fs::remove_file(admin.join("index"));
-            if git(wt, &["reset", "-q"]).await.is_err() {
+            // A commit the checkout doesn't have is skipped; any other
+            // failure (another git's index.lock, say) fails the repair.
+            if git(checkout, &["cat-file", "-e", &format!("{sha}^{{commit}}")]).await.is_err() {
                 continue;
             }
+            std::fs::write(admin.join("HEAD"), format!("{sha}\n"))?;
+            let _ = std::fs::remove_file(admin.join("index"));
+            git(wt, &["reset", "-q"]).await?;
             let differ = git(wt, &["diff", "--name-only"]).await?.lines().count();
-            if best.as_ref().is_none_or(|(n, _)| differ < *n) {
-                best = Some((differ, sha.clone()));
+            if best.as_ref().is_none_or(|b| differ < b.differ) {
+                best = Some(Repaired { at: sha.clone(), differ });
             }
             if differ == 0 {
                 break;
             }
         }
-        let (_, sha) = best.ok_or_else(|| anyhow!("none of the PR's commits are in {}", checkout.display()))?;
-        std::fs::write(admin.join("HEAD"), format!("{sha}\n"))?;
+        let best = best.ok_or_else(|| anyhow!("none of the PR's commits are in {}", checkout.display()))?;
+        std::fs::write(admin.join("HEAD"), format!("{}\n", best.at))?;
         let _ = std::fs::remove_file(admin.join("index"));
         git(wt, &["reset", "-q"]).await?;
-        anyhow::Ok(sha)
+        anyhow::Ok(best)
     }
     .await;
     match rebuilt {
-        Ok(sha) => {
+        Ok(r) => {
             // Let git write the links its own way (relative, if the repo
             // asks for that).
             let _ = git(checkout, &["worktree", "repair", &wt.to_string_lossy()]).await;
-            Ok(Some(sha))
+            Ok(Some(r))
         }
         Err(err) => {
             let _ = std::fs::remove_dir_all(&admin);
@@ -214,8 +242,10 @@ async fn repair_worktree(checkout: &Path, wt: &Path, candidates: &[String]) -> R
     }
 }
 
-/// The commits a PR's worktree may be on, newest first: its round refs
-/// (Wheelhouse's and rex-reviewer's) and the heads it was seen at.
+/// The commits a PR's worktree may be on, most likely first: the heads it
+/// was seen at, its round refs (Wheelhouse's and rex-reviewer's), then its
+/// base and where it branched from (a reviewer comparing behavior leaves
+/// its worktree there).
 async fn pr_commits(checkout: &Path, e: &Pr) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for s in [e.round_head.as_deref(), e.reviewed_head.as_deref(), e.head.as_deref()].into_iter().flatten() {
@@ -225,8 +255,17 @@ async fn pr_commits(checkout: &Path, e: &Pr) -> Vec<String> {
         let refs = git(checkout, &["for-each-ref", "--sort=-committerdate", "--format=%(objectname)", &format!("refs/{ns}/pr-{}/", e.pr)]).await.unwrap_or_default();
         out.extend(refs.lines().filter(|l| !l.is_empty()).map(str::to_string));
     }
+    let base = format!("refs/remotes/origin/{}", e.base.as_deref().unwrap_or("main"));
+    if let Ok(b) = git(checkout, &["rev-parse", "--verify", "--quiet", &base]).await {
+        out.push(b.trim().to_string());
+        if let Some(h) = out.first().cloned()
+            && let Ok(m) = git(checkout, &["merge-base", &h, &base]).await
+        {
+            out.push(m.trim().to_string());
+        }
+    }
     let mut seen = std::collections::HashSet::new();
-    out.retain(|s| seen.insert(s.clone()));
+    out.retain(|s| !s.is_empty() && seen.insert(s.clone()));
     out
 }
 
@@ -236,17 +275,27 @@ const LOCK_REASON: &str = "Wheelhouse review worktree: the hub removes it when t
 /// Make sure a review worktree's git record is there (rebuilt if pruned)
 /// and locked, so a `git worktree prune` run where the worktree can't be
 /// seen (a sandboxed agent's) leaves it alone. A lock that can't be taken
-/// is said, not fatal: the round works without it.
-async fn keep_record(checkout: &Path, wt: &Path, e: &Pr, key: &str) -> Result<()> {
-    if gitfile_target(wt).is_some_and(|a| !a.exists())
-        && let Some(at) = repair_worktree(checkout, wt, &pr_commits(checkout, e).await).await?
-    {
-        say!("review: {key}: {}'s git record was gone; rebuilt it at {}", wt.display(), &at[..at.len().min(9)]);
+/// is said, not fatal: the round works without it. True when the record
+/// was rebuilt at a commit some tracked files differ from: the checkout
+/// that follows must reset them (`--force`), or they'd be carried over to
+/// the new head as if they were changes.
+async fn keep_record(checkout: &Path, wt: &Path, e: &Pr, key: &str) -> Result<bool> {
+    let mut force = false;
+    if let Some(admin) = gitfile_target(wt) {
+        if !admin.exists() {
+            if let Some(r) = repair_worktree(checkout, wt, &pr_commits(checkout, e).await).await? {
+                let differ = if r.differ > 0 { format!("; {} tracked files differed from it, and the checkout resets them", r.differ) } else { String::new() };
+                say!("review: {key}: {}'s git record was gone; rebuilt it at {}{differ}", wt.display(), &r.at[..r.at.len().min(9)]);
+                force = r.differ > 0;
+            }
+        } else if !record_is_for(&admin, wt) {
+            bail!("{}'s .git points at {}, another worktree's record", wt.display(), admin.display());
+        }
     }
     if let Err(err) = lock_worktree(checkout, wt).await {
         say!("review: {key}: locking {}: {err:#}", wt.display());
     }
-    Ok(())
+    Ok(force)
 }
 
 /// Lock a worktree against `git worktree prune`, once.
@@ -261,10 +310,27 @@ async fn lock_worktree(checkout: &Path, wt: &Path) -> Result<()> {
     git(checkout, &["worktree", "lock", "--reason", LOCK_REASON, &wt.to_string_lossy()]).await.map(drop)
 }
 
-/// Remove a review worktree, locked or not. One whose git record is gone
-/// can't be removed through git, so its folder goes on its own.
+/// Make a review worktree, locked from the start. A locked record whose
+/// folder is gone (deleted by hand, or by a disk clean-up) would block it,
+/// and a prune skips locked records, so that record is unlocked first.
+async fn add_review_worktree(checkout: &Path, wt: &Path, head: &str) -> Result<()> {
+    let path = wt.to_string_lossy();
+    if git(checkout, &["worktree", "unlock", &path]).await.is_ok() {
+        let _ = git(checkout, &["worktree", "prune"]).await;
+    }
+    git(checkout, &["worktree", "add", "--detach", "--quiet", "--lock", "--reason", LOCK_REASON, &path, head]).await.map(drop)
+}
+
+/// Remove a review worktree, locked or not. One whose record is gone from
+/// this checkout can't be removed through git, so its folder goes on its
+/// own; one whose `.git` points anywhere else is left where it is.
 async fn remove_review_worktree(checkout: &Path, wt: &Path) -> Result<()> {
-    if gitfile_target(wt).is_some_and(|a| !a.exists()) {
+    if let Some(target) = gitfile_target(wt)
+        && !target.exists()
+    {
+        if record_in_checkout(checkout, &target).await?.is_none() {
+            bail!("left {}: its .git points at {}, not a worktree record of {}", wt.display(), target.display(), checkout.display());
+        }
         return std::fs::remove_dir_all(wt).with_context(|| format!("removing {}", wt.display()));
     }
     git(checkout, &["worktree", "remove", "--force", "--force", &wt.to_string_lossy()]).await.map(drop)
@@ -538,8 +604,13 @@ async fn prep_round(shared: &Shared, key: &str, busy: &[String]) -> Result<()> {
             // A reviewer at work keeps its worktree as it is: only a lock,
             // and only on a record that's there.
             if !busy.iter().any(|b| Path::new(b) == wt) {
-                keep_record(&checkout, &wt, &e, key).await?;
-                git(&wt, &["checkout", "--detach", "--quiet", &head]).await?;
+                let force = keep_record(&checkout, &wt, &e, key).await?;
+                let mut args = vec!["checkout", "--detach", "--quiet"];
+                if force {
+                    args.push("--force");
+                }
+                args.push(&head);
+                git(&wt, &args).await?;
             } else if let Err(err) = lock_worktree(&checkout, &wt).await {
                 say!("review: {key}: locking {}: {err:#}", wt.display());
             }
@@ -547,10 +618,7 @@ async fn prep_round(shared: &Shared, key: &str, busy: &[String]) -> Result<()> {
             if let Some(p) = wt.parent() {
                 std::fs::create_dir_all(p)?;
             }
-            git(&checkout, &["worktree", "add", "--detach", "--quiet", &wt.to_string_lossy(), &head]).await?;
-            if let Err(err) = lock_worktree(&checkout, &wt).await {
-                say!("review: {key}: locking {}: {err:#}", wt.display());
-            }
+            add_review_worktree(&checkout, &wt, &head).await?;
         }
         if !r.primary && !e.extra_worktrees.iter().any(|x| Some(x.as_str()) == r.worktree.as_deref()) {
             e.extra_worktrees.push(r.worktree.clone().unwrap_or_default());
@@ -976,14 +1044,20 @@ pub async fn start_checker(shared: &Shared, key: &str) -> Result<()> {
     let checkout = cfg.repos.get(&e.repo).map(|r| r.checkout.clone());
     for r in &rs {
         let wt = PathBuf::from(r.worktree.as_deref().unwrap_or_default());
+        let mut force = false;
         if let Some(c) = &checkout
             && wt.join(".git").exists()
         {
-            keep_record(c, &wt, &e, key).await?;
+            force = keep_record(c, &wt, &e, key).await?;
         }
         let at = git(&wt, &["rev-parse", "HEAD"]).await.map(|h| h.trim().to_string()).unwrap_or_default();
-        if wt.join(".git").exists() && at != head {
-            git(&wt, &["checkout", "--detach", "--quiet", &head]).await?;
+        if wt.join(".git").exists() && (at != head || force) {
+            let mut args = vec!["checkout", "--detach", "--quiet"];
+            if force {
+                args.push("--force");
+            }
+            args.push(&head);
+            git(&wt, &args).await?;
         }
     }
     let program = |a: &str| agentcli::program(&cfg, a);
@@ -2087,6 +2161,9 @@ pub async fn cleanup(shared: &Shared, key: &str) -> Result<()> {
         let uid = std::fs::metadata(crate::paths::home()).map(|m| m.uid()).unwrap_or(501);
         for wt in e.worktrees() {
             if !Path::new(&wt).join(".git").exists() {
+                // Its folder is gone; a locked record would outlive the
+                // prune below, and block a worktree at this path later.
+                let _ = git(&checkout, &["worktree", "unlock", &wt]).await;
                 continue;
             }
             for nested in all.iter().filter(|w| w.starts_with(&format!("{wt}/"))) {
@@ -2417,6 +2494,21 @@ esac
         assert_eq!((port(1, 632), port(2, 632), port(1, 10632)), (20632, 30632, 20632));
     }
 
+    /// Git for a test's own repo, without the user's config.
+    fn sh(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
     /// A repo with two commits and a worktree at the first, its record
     /// pruned away as a sandboxed `git worktree prune` leaves it.
     fn pruned_worktree(tag: &str) -> (PathBuf, PathBuf, PathBuf, String, String) {
@@ -2424,19 +2516,6 @@ esac
         let _ = std::fs::remove_dir_all(&root);
         let repo = root.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
-        let sh = |dir: &Path, args: &[&str]| -> String {
-            let out = std::process::Command::new("git")
-                .arg("-C")
-                .arg(dir)
-                .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
-                .args(args)
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-            String::from_utf8_lossy(&out.stdout).trim().to_string()
-        };
         sh(&repo, &["init", "-q"]);
         std::fs::write(repo.join("a.txt"), "one\n").unwrap();
         sh(&repo, &["add", "."]);
@@ -2459,8 +2538,8 @@ esac
     async fn a_pruned_worktree_gets_its_record_back_at_the_commit_its_files_are_on() {
         let (root, repo, wt, first, second) = pruned_worktree("back");
         assert!(git(&wt, &["status"]).await.is_err(), "the record is gone, so git fails in the worktree");
-        let at = repair_worktree(&repo, &wt, &[second.clone(), first.clone()]).await.unwrap();
-        assert_eq!(at.as_deref(), Some(first.as_str()), "the newer head doesn't match the files; the older one does");
+        let r = repair_worktree(&repo, &wt, &[second.clone(), first.clone()]).await.unwrap().unwrap();
+        assert_eq!((r.at.as_str(), r.differ), (first.as_str(), 0), "the newer head doesn't match the files; the older one does");
         let porcelain = git(&wt, &["status", "--porcelain", "--untracked-files=all"]).await.unwrap();
         assert_eq!(porcelain.trim(), "?? .tmp/rounds/1/review.md", "nothing tracked differs, and the round's files stay");
         assert!(git(&repo, &["worktree", "list"]).await.unwrap().contains("pr-7"));
@@ -2469,7 +2548,7 @@ esac
         assert_eq!(std::fs::read_to_string(wt.join("a.txt")).unwrap(), "two\n");
         assert_eq!(std::fs::read_to_string(wt.join(".tmp/rounds/1/review.md")).unwrap(), "kept\n");
         // A record that's there is left alone.
-        assert_eq!(repair_worktree(&repo, &wt, &[second]).await.unwrap(), None);
+        assert!(repair_worktree(&repo, &wt, &[second]).await.unwrap().is_none());
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -2484,6 +2563,66 @@ esac
         // `..` in the name can't climb out either.
         std::fs::write(wt.join(".git"), format!("gitdir: {}\n", repo.join(".git/worktrees/..").display())).unwrap();
         assert!(repair_worktree(&repo, &wt, &[first]).await.is_err());
+        // Nor is its folder deleted when the PR closes: its record, if any,
+        // is another repo's.
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", elsewhere.display())).unwrap();
+        let err = remove_review_worktree(&repo, &wt).await.unwrap_err();
+        assert!(format!("{err:#}").starts_with("left "), "{err:#}");
+        assert!(wt.join(".tmp/rounds/1/review.md").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn files_on_a_commit_no_candidate_matches_are_reset_to_the_head_not_carried_over() {
+        // The reviewer left its worktree at a commit the hub doesn't know.
+        let (root, repo, wt, _, second) = pruned_worktree("mixed");
+        let mut e = Pr::new("o/api", 7);
+        e.round_head = Some(second.clone());
+        let force = keep_record(&repo, &wt, &e, "o/api#7").await.unwrap();
+        assert!(force, "the files differ from every candidate, so the checkout must reset them");
+        // What the round does with it.
+        git(&wt, &["checkout", "--detach", "--quiet", "--force", &second]).await.unwrap();
+        assert_eq!(std::fs::read_to_string(wt.join("a.txt")).unwrap(), "two\n", "the head's file, not the old one under the head's name");
+        assert!(git(&wt, &["status", "--porcelain", "--untracked-files=no"]).await.unwrap().trim().is_empty());
+        assert_eq!(std::fs::read_to_string(wt.join(".tmp/rounds/1/review.md")).unwrap(), "kept\n");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn a_stale_git_file_pointing_at_another_worktrees_record_is_refused() {
+        let (root, repo, wt, first, second) = pruned_worktree("reused");
+        // Git hands the freed name to the next worktree it makes.
+        let other = root.join("other/pr-7");
+        sh(&repo, &["worktree", "add", "-q", "--detach", &other.to_string_lossy(), &second]);
+        assert!(repo.join(".git/worktrees/pr-7").exists());
+        let mut e = Pr::new("o/api", 7);
+        e.round_head = Some(first);
+        let err = keep_record(&repo, &wt, &e, "o/api#7").await.unwrap_err();
+        assert!(format!("{err:#}").contains("another worktree's record"), "{err:#}");
+        assert_eq!(sh(&other, &["rev-parse", "HEAD"]), second, "the other worktree wasn't touched");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn a_relative_git_file_is_repaired_too() {
+        let (root, repo, wt, first, _) = pruned_worktree("relative");
+        std::fs::write(wt.join(".git"), "gitdir: ../../repo/.git/worktrees/pr-7\n").unwrap();
+        let r = repair_worktree(&repo, &wt, std::slice::from_ref(&first)).await.unwrap().unwrap();
+        assert_eq!((r.at.as_str(), r.differ), (first.as_str(), 0));
+        assert_eq!(git(&wt, &["rev-parse", "HEAD"]).await.unwrap().trim(), first);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn a_locked_record_whose_folder_was_deleted_doesnt_block_the_next_worktree_there() {
+        let (root, repo, _, first, second) = pruned_worktree("deleted");
+        let wt = root.join("worktrees/pr-8");
+        add_review_worktree(&repo, &wt, &first).await.unwrap();
+        assert!(repo.join(".git/worktrees/pr-8/locked").exists(), "locked from the start");
+        std::fs::remove_dir_all(&wt).unwrap();
+        add_review_worktree(&repo, &wt, &second).await.unwrap();
+        assert_eq!(git(&wt, &["rev-parse", "HEAD"]).await.unwrap().trim(), second);
+        assert!(repo.join(".git/worktrees/pr-8/locked").exists());
         let _ = std::fs::remove_dir_all(root);
     }
 
