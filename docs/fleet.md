@@ -605,7 +605,7 @@ by every store (a trigger, `entries_pen`), and `wh verify` checks each
 entry was written by the Mac holding the pen at its place.
 
 ```sh
-wh pen give D-12            # to the other Mac (--to NODE with more than one)
+wh pen give D-12            # to the other Mac
 wh pen ask D-12             # from the Mac holding it: it comes here now
 wh pen work D-12            # where its work is on this Mac; --retry takes it in now
 ```
@@ -622,11 +622,16 @@ passed:
 
 - while an agent on this Mac works the docket: it's named, and the apps
   ask before giving it anyway (`--force`); the agent is told, and what it
-  writes on the docket after is counted, not kept;
+  writes on the docket after is counted, not kept. Asked for from the other
+  Mac, it's refused then, naming the agents: only a person at this Mac
+  gives it from under one;
 - on a memory docket (each Mac writes its own), or a docket not served to
   the other Mac (`fleet.serve`);
 - to a Mac whose build doesn't pass pens;
-- while the work its pen brought here isn't here yet (below).
+- while the work its pen brought here isn't here yet (below);
+- in a fleet of more than two live Macs: each Mac serves what it wrote, and
+  a docket's home follows the Mac holding its pen, so a third Mac would be
+  left with a gap. A pen passes between two Macs.
 
 What the agents on this Mac did on a docket while its pen was away and
 couldn't be kept (leaving it, say) is written when the pen comes back.

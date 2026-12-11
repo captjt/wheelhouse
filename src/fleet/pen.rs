@@ -46,6 +46,13 @@ fn movable(core: &Core, docket: &str) -> Result<(), Refused> {
     if core.store.state(docket).ok().flatten().is_none() {
         return Err(refuse(StatusCode::NOT_FOUND, format!("no docket {docket}")));
     }
+    // Between two Macs only: the moved entries reach a third through
+    // neither of them (each Mac serves what it wrote, and a docket's home
+    // follows the Mac holding its pen), so it would be left with a gap.
+    let live = core.link.roster.as_ref().map_or(0, |r| r.nodes.values().filter(|n| n.revoked_at.is_none()).count());
+    if live > 2 {
+        return Err(refuse(StatusCode::CONFLICT, format!("a pen passes between two Macs, and this fleet has {live}: {docket}'s stays where it is")));
+    }
     let memory = core.store.meta_like("memory.docket.").unwrap_or_default();
     if memory.iter().any(|(_, d)| d == docket) {
         return Err(refuse(StatusCode::CONFLICT, format!("{docket} keeps a repo's memory: each Mac writes its own, so its pen stays")));

@@ -385,6 +385,7 @@ pub mod tests {
     use serde_json::json;
 
     /// A fleet log being written, as the root's hub writes it.
+    #[derive(Clone)]
     pub struct Log {
         pub entries: Vec<Stored>,
         pub roster: Roster,

@@ -2946,6 +2946,20 @@ mod fleet_tests {
         mbp.lock().store.meta_set("memory.docket.o/api", &mem).unwrap();
         let (s, why) = pen::give(&mbp, &mem, None, false, false).await.unwrap_err();
         assert!(s == StatusCode::CONFLICT && why.contains("keeps a repo's memory"), "{why}");
+        // A third Mac in the fleet: a pen passes between two only, so it
+        // stays, given here or asked for from the studio.
+        {
+            let two = mbp.lock().link.roster.clone();
+            let mut three = log.clone();
+            three.push("node", serde_json::json!({ "node": "air", "prefix": "A", "added_by": "root" })).unwrap();
+            mbp.lock().link.roster = Some(three.roster.clone());
+            let (s, why) = pen::give(&mbp, &d, None, false, false).await.unwrap_err();
+            assert!(s == StatusCode::CONFLICT && why.contains("between two Macs, and this fleet has 3"), "{why}");
+            let (_, why) = pen::ask(&studio, &d).await.unwrap_err();
+            assert!(why.contains("between two Macs, and this fleet has 3"), "{why}");
+            assert!(pen::hand_target(&mbp.lock(), &d).is_none(), "the apps offer no Hand to");
+            mbp.lock().link.roster = two;
+        }
         // An agent at work on a docket here: the pen stays unless forced;
         // forced, the agent is told first, and what it writes after is
         // counted as skipped (said once), never kept.

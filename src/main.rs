@@ -85,7 +85,8 @@ enum PenCmd {
     Give {
         #[arg(add = complete::dockets())]
         docket: String,
-        /// The Mac it goes to, when the fleet has more than one other.
+        /// The Mac it goes to: the fleet's other one (a pen passes
+        /// between two Macs only).
         #[arg(long)]
         to: Option<String>,
         /// Give it while an agent here works the docket: it's told, and
