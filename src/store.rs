@@ -592,6 +592,24 @@ fn keep_before_strands(conn: &Connection, path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// A `pen` entry's `pen` column, where a build that didn't know it (the
+/// bridge build, rolled back to) stored the entry with none: the trigger
+/// and `last_of` read who writes next from it. At each open, so a store
+/// that went back and forth is right. Only the column is written, read
+/// from the entry's own signed bytes.
+fn backfill_pens(conn: &Connection) -> Result<()> {
+    let rows: Vec<(String, i64, String)> = conn
+        .prepare("SELECT docket, seq, envelope FROM entries WHERE kind = ?1 AND pen IS NULL")?
+        .query_map(params![crate::record::fold::PEN], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (docket, seq, envelope) in rows {
+        if let Some(to) = pen_of(crate::record::fold::PEN, &envelope) {
+            conn.execute("UPDATE entries SET pen = ?1 WHERE docket = ?2 AND seq = ?3 AND pen IS NULL", params![to, docket, seq])?;
+        }
+    }
+    Ok(())
+}
+
 /// Columns added after a table was first made.
 fn migrate(conn: &Connection) -> Result<()> {
     let has = |table: &str, col: &str| -> Result<bool> {
@@ -607,6 +625,7 @@ fn migrate(conn: &Connection) -> Result<()> {
     if !has("entries", "pen")? {
         conn.execute_batch("ALTER TABLE entries ADD COLUMN pen TEXT")?;
     }
+    backfill_pens(conn)?;
     conn.execute_batch(ENTRIES_PEN).context("two entries stand at one place on a docket: wh verify names it")?;
     // A store made with strands has its journal's id from the start.
     conn.execute("INSERT OR IGNORE INTO meta (k, v) VALUES ('journal_id', ?1)", [crate::record::hex::encode(&crate::record::keys::random32()[..16])])?;
@@ -2293,6 +2312,29 @@ mod tests {
     /// A docket is one chain, written by the node holding its pen (fleet
     /// phase 6): a peer's entries go on it only while the pen is the
     /// peer's, this hub's only while it's this hub's, whoever passed it.
+    /// A `pen` entry a bridge build stored (it knows no `pen` column) is
+    /// read right again when this build opens the store: who writes next
+    /// is the Mac it names, not the Mac that wrote it.
+    #[test]
+    fn a_pen_a_bridge_build_stored_names_its_holder_after_the_upgrade() {
+        let dir = scratch("backfill");
+        let path = dir.0.join("wheelhouse.db");
+        let d = penned("S-1", &[("studio", "open", None), ("studio", "pen", Some("mbp")), ("mbp", "note", None)]);
+        {
+            let mut s = Store::open(&path).unwrap();
+            s.record_fleet(&crate::fleet::Identity::new("mbp", "D").unwrap()).unwrap();
+            let b = s.insert_ordered_batch(Some("studio"), &d[..2], opened, fold_in).unwrap();
+            assert!(b.stopped.is_none());
+            // As the bridge build left it.
+            s.conn.execute("UPDATE entries SET pen = NULL", []).unwrap();
+            let e = s.append_folded("S-1", &d[2].envelope, "note", "2026-12-10T00:00:00.000Z", "k", |_, _| None).unwrap_err().to_string();
+            assert!(e.contains("S-1's pen is studio's"), "read wrong without the column: {e}");
+        }
+        let mut s = Store::open(&path).unwrap();
+        assert_eq!(table(&s, "SELECT COALESCE(pen, '-') FROM entries ORDER BY seq"), ["-", "mbp"]);
+        assert_eq!(s.append_folded("S-1", &d[2].envelope, "note", "2026-12-10T00:00:00.000Z", "k", |_, _| None).unwrap().chain, d[2].chain);
+    }
+
     #[test]
     fn only_the_node_holding_a_dockets_pen_writes_it() {
         // mbp opens D-1 and writes, passes the pen to the studio, which
