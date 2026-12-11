@@ -22,7 +22,7 @@ set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/.." && pwd)
-t=$(mktemp -d)
+t=$(mktemp -d "${TMPDIR:-/tmp}/tmp.XXXXXX")
 port=${PORT:-7740}
 mbp_port=$port
 studio_port=$((port + 1))
