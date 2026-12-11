@@ -335,6 +335,15 @@ enum Cmd {
         /// With `on`: even though rex-reviewer still runs.
         #[arg(long)]
         force: bool,
+        /// With `on`, in a fleet: the other Mac is gone. Review runs here
+        /// without its hand-over; if that Mac comes back with Review on, it
+        /// holds there, as this turn-on is later.
+        #[arg(long)]
+        peer_away: bool,
+        /// With `on`, in a fleet: although the other Mac reviews repos this
+        /// one's config doesn't. Their PRs stop being reviewed.
+        #[arg(long)]
+        drop_repos: bool,
         #[arg(long)]
         json: bool,
     },
@@ -355,6 +364,15 @@ enum Cmd {
         args: Vec<String>,
         #[arg(long)]
         repo: Option<String>,
+        /// With `resume`, in a fleet: the other Mac is gone. Build's intake
+        /// runs here without its hand-over; if that Mac comes back with it
+        /// on, it holds there, as this turn-on is later.
+        #[arg(long)]
+        peer_away: bool,
+        /// With `resume`, in a fleet: although the other Mac takes in repos
+        /// or Linear teams this one's build.lua doesn't.
+        #[arg(long)]
+        drop_repos: bool,
         #[arg(long)]
         json: bool,
     },
@@ -751,13 +769,17 @@ fn main() {
             }),
             other => Err(anyhow::anyhow!("wh import takes rex-reviewer, not {other}")),
         },
-        Some(Cmd::Build { action, args, repo, json: as_json }) => build_cmd(action.as_deref().unwrap_or("status"), &args, repo, as_json),
+        Some(Cmd::Build { action, args, repo, peer_away, drop_repos, json: as_json }) => {
+            build_cmd(action.as_deref().unwrap_or("status"), &args, repo, Move { peer_away, drop_repos }, as_json)
+        }
         Some(Cmd::Recap { period }) => {
             let p = period.as_deref().unwrap_or("week");
             client::json("GET", &format!("/api/recap?period={}", enc(p)), None).map(|v| print!("{}", v["markdown"].as_str().unwrap_or("")))
         }
         Some(Cmd::Settings { cmd }) => settings_cli::run(cmd),
-        Some(Cmd::Review { action, args, force, json }) => review_cmd(action.as_deref().unwrap_or("status"), &args, force, json),
+        Some(Cmd::Review { action, args, force, peer_away, drop_repos, json }) => {
+            review_cmd(action.as_deref().unwrap_or("status"), &args, force, Move { peer_away, drop_repos }, json)
+        }
         Some(Cmd::Share { port, title, ask, options, stop }) => {
             let block = crate::runtime::pane_from_env();
             if stop {
@@ -1381,7 +1403,33 @@ fn call(file: Option<String>, docket: Option<String>, title: Option<String>, aga
     Ok(())
 }
 
-fn build_cmd(action: &str, args: &[String], repo: Option<String>, as_json: bool) -> Result<()> {
+/// How a controller is turned on in a fleet: `--peer-away`, `--drop-repos`.
+#[derive(Clone, Copy, Default)]
+struct Move {
+    peer_away: bool,
+    drop_repos: bool,
+}
+
+/// What a turn-on took from the other Mac, said once.
+fn print_handover(v: &Value) {
+    for h in v["handover"].as_array().into_iter().flatten() {
+        let Some(from) = h["from"].as_str() else { continue };
+        let n = h["rows"].as_u64().unwrap_or(0) + h["keys"].as_u64().unwrap_or(0);
+        let what = match (h["controller"] == "review", n == 1) {
+            (true, true) => "PR",
+            (true, false) => "PRs",
+            (false, true) => "issue already handled",
+            (false, false) => "issues already handled",
+        };
+        println!("Took {from}'s working state: {n} {what}.");
+        let dropped: Vec<&str> = h["dropped"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        if !dropped.is_empty() {
+            println!("Let go (--drop-repos): {}", dropped.join(", "));
+        }
+    }
+}
+
+fn build_cmd(action: &str, args: &[String], repo: Option<String>, mv: Move, as_json: bool) -> Result<()> {
     let v = match action {
         "status" => client::json("GET", "/api/build", None)?,
         "start" => {
@@ -1401,7 +1449,18 @@ fn build_cmd(action: &str, args: &[String], repo: Option<String>, as_json: bool)
         }
         "discard" => client::json("POST", "/api/build/discard", Some(&json!({ "docket": args.first().ok_or_else(|| anyhow::anyhow!("discard which? wh build discard D-12"))? })))?,
         "pause" => client::json("POST", "/api/build/settings", Some(&json!({ "paused": true })))?,
-        "resume" => client::json("POST", "/api/build/settings", Some(&json!({ "paused": false })))?,
+        "resume" => {
+            let v = client::json_within(
+                "POST",
+                "/api/build/settings",
+                Some(&json!({ "paused": false, "peer_away": mv.peer_away, "drop_repos": mv.drop_repos })),
+                std::time::Duration::from_secs(90),
+            )?;
+            if !as_json {
+                print_handover(&v);
+            }
+            v
+        }
         other => bail!("wh build takes start, discard, pause or resume, not {other}"),
     };
     if as_json || action != "status" {
@@ -1412,6 +1471,9 @@ fn build_cmd(action: &str, args: &[String], repo: Option<String>, as_json: bool)
         println!("config   {e}");
     }
     println!("Build    {}{}", if v["paused"] == true { "paused" } else { "on" }, v["doing"].as_str().map(|d| format!(" · {d}")).unwrap_or_default());
+    if let Some(h) = v["held"].as_str() {
+        println!("held     {h}");
+    }
     for t in v["tasks"].as_array().into_iter().flatten() {
         let mut bits: Vec<String> = Vec::new();
         if let Some(p) = t["phase"].as_str() {
@@ -1453,12 +1515,23 @@ fn pr_key(args: &[String]) -> Result<String> {
     review::pr::parse_key(&key).map(|(r, n)| format!("{r}#{n}")).ok_or_else(|| anyhow::anyhow!("give the PR as OWNER/NAME N, such as: acme/api 12"))
 }
 
-fn review_cmd(action: &str, args: &[String], force: bool, as_json: bool) -> Result<()> {
+fn review_cmd(action: &str, args: &[String], force: bool, mv: Move, as_json: bool) -> Result<()> {
     let block = crate::runtime::pane_from_env();
     let settings = |body: Value| client::json("POST", "/api/review/settings", Some(&body));
     let out = match action {
         "status" => client::json("GET", "/api/review", None)?,
-        "on" => settings(json!({ "enabled": true, "force": force }))?,
+        "on" => {
+            let v = client::json_within(
+                "POST",
+                "/api/review/settings",
+                Some(&json!({ "enabled": true, "force": force, "peer_away": mv.peer_away, "drop_repos": mv.drop_repos })),
+                std::time::Duration::from_secs(90),
+            )?;
+            if !as_json {
+                print_handover(&v);
+            }
+            v
+        }
         "off" => settings(json!({ "enabled": false }))?,
         "pause" => settings(json!({ "paused": true }))?,
         "resume" => settings(json!({ "paused": false }))?,
@@ -1506,6 +1579,9 @@ fn print_review_status(v: &Value) {
         if on { "on" } else { "off (wh review on turns it on; docs/review.md)" },
         if on && paused { " · paused: no new rounds start (wh review resume)" } else { "" }
     );
+    if let Some(h) = v["held"].as_str() {
+        println!("held     {h}");
+    }
     if let Some(e) = v["config_error"].as_str() {
         println!("config   {e}");
     } else if let Some(c) = v["config"].as_object() {

@@ -269,6 +269,9 @@ pub(crate) fn docket_for(core: &mut Core, p: &Pr) -> Result<String> {
         }
     };
     core.store.put_review_pr(&p.key(), &p.repo, p.pr, Some(&id), &serde_json::to_string(p)?)?;
+    // Its review moved here from another Mac: the docket it goes on now
+    // says where its rounds before were.
+    crate::fleet::controllers::continued(core, p)?;
     Ok(id)
 }
 
@@ -386,6 +389,22 @@ pub fn event(core: &mut Core, p: &Pr, kind: &str, data: Value, who: &Who) -> Res
         "dismissed" => format!("Round {} dismissed; nothing was posted.", d["round"]),
         "cleaned" => "Cleaned up: the panes, worktrees and refs.".into(),
         "imported" => format!("Imported from rex-reviewer: {} round(s) so far, {}.", p.round, p.state),
+        // Review moved between Macs (fleet::controllers): where the rounds
+        // before were, and where the next one is.
+        "continued" => {
+            let n = d["rounds"].as_i64().unwrap_or(0);
+            let rounds = match n {
+                0 => "no round yet".to_string(),
+                1 => "round 1 there".to_string(),
+                n => format!("rounds 1 to {n} there"),
+            };
+            let name = d["name"].as_str().or(d["from_node"].as_str()).unwrap_or("the other Mac");
+            match d["from_docket"].as_str() {
+                Some(from) => format!("Continues the review on {from} ({name}): {rounds}."),
+                None => format!("Continues the review from {name}: {rounds}."),
+            }
+        }
+        "moved" => format!("Review moved to {}: its next round is there.", d["name"].as_str().or(d["to"].as_str()).unwrap_or("the other Mac")),
         other => other.to_string(),
     };
     let mut data = data.clone();

@@ -27,8 +27,11 @@ pub async fn run(shared: Shared) {
     tokio::time::sleep(step * 3 / 5).await;
     let mut last_scan: Option<Instant> = None;
     loop {
-        let on = super::enabled(&shared.lock());
-        if on {
+        // Its switch, unless it yielded to the other Mac (fleet::controllers).
+        let on = crate::fleet::controllers::on(&shared.lock(), crate::fleet::controllers::Ctl::Review);
+        // On at one Mac only: held while a peer runs it, or can't be asked
+        // (docs/fleet.md, "Controllers on either Mac").
+        if on && crate::fleet::controllers::may_run(&shared, crate::fleet::controllers::Ctl::Review).await {
             match super::config(&shared) {
                 Ok(cfg) => {
                     let due = last_scan.is_none_or(|t| t.elapsed() >= Duration::from_secs(cfg.poll_seconds));
@@ -420,6 +423,7 @@ pub fn status(shared: &Shared) -> Value {
         let prs: Vec<(std::sync::Arc<super::Pr>, Option<String>)> = rows.into_iter().map(|r| r.pr.map(|p| (p, r.docket))).collect::<Result<_, _>>().unwrap_or_default();
         let cfg = core.review.config.as_ref().map(|(c, _, _)| c.clone());
         let top = json!({
+            "held": crate::fleet::controllers::held(&core, crate::fleet::controllers::Ctl::Review),
             "enabled": super::enabled(&core),
             "paused": super::paused(&core),
             "config_error": core.review.config_error,
@@ -464,6 +468,7 @@ pub fn status(shared: &Shared) -> Value {
         .collect();
     json!({
         "enabled": top["enabled"],
+        "held": top["held"],
         "paused": top["paused"],
         "post": mode,
         "post_rule": rule,

@@ -67,13 +67,15 @@ setup() { # name port
   printf '%s' "$(mktemp -u /tmp/wh-fl.XXXX).sock" >"$h/sock"
   printf '%s' "$2" >"$h/port"
 }
+# A hub's review.lua or build.lua when a step gave it one; none otherwise.
+conf() { if [ -f "$1/$2.lua" ]; then echo "$1/$2.lua"; else echo "$1/none.lua"; fi; } # hub-dir review|build
 # Run a command as one hub's (its env), e.g. `as mbp "$wh" verify`.
 as() { # name command...
   local h=$t/$1
   shift
   ${exec_as:+exec} env HOME="$h/home" WH_STATE="$h/state" WH_SOCKET="$(cat "$h/sock")" WH_HTTP="127.0.0.1:$(cat "$h/port")" \
     WH_SETTINGS="$h/settings.json" WH_REX="$here/fake-rex" WH_WORLD="$h/rex.json" \
-    WH_REVIEW_CONFIG="$h/none.lua" WH_BUILD_CONFIG="$h/none.lua" WH_BUILD_DATA="$h/build" WH_REVIEW_DATA="$h/review" \
+    WH_REVIEW_CONFIG="$(conf "$h" review)" WH_BUILD_CONFIG="$(conf "$h" build)" WH_BUILD_DATA="$h/build" WH_REVIEW_DATA="$h/review" \
     WH_PUSH_SINK="$h/pushes.jsonl" WH_FLEET_WEB="http://127.0.0.1:$(cat "$h/port")" "$@"
 }
 base() { printf 'http://127.0.0.1:%s' "$(cat "$t/$1/port")"; }

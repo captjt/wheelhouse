@@ -492,7 +492,15 @@ pub struct MetaChange {
     pub review_post: Option<String>,
     /// Allow enabling Review even when `rex-reviewer` is still running.
     pub force: bool,
+    /// The other Macs were asked first, and this is what their hand-over
+    /// gave (`fleet::controllers::prepare_on`): a hub in a fleet turns
+    /// Review or Build's intake on only so, and takes it in the same write.
+    /// Set by the hub's own code, never from a request's body.
+    pub handover: Option<Handover>,
 }
+
+/// What turning controllers on takes from the other Mac, by controller.
+pub type Handover = std::sync::Arc<Vec<(crate::fleet::controllers::Ctl, crate::fleet::controllers::Taking)>>;
 
 impl MetaChange {
     pub fn is_empty(&self) -> bool {
@@ -502,6 +510,21 @@ impl MetaChange {
 
 /// Check preconditions for `MetaChange` without taking the hub lock.
 fn check_meta_preconditions(shared: &Shared, change: &MetaChange) -> Result<(), SettingsError> {
+    // In a fleet, a controller is turned on only after the other Mac was
+    // asked whether it runs it, and its working state taken.
+    let (turning, in_fleet) = {
+        let core = shared.lock();
+        (turns_on(&core, change), core.link.in_fleet())
+    };
+    for c in turning {
+        if in_fleet && !asked_for(change, c) {
+            return Err(SettingsError::RuntimeConflict(format!(
+                "{} is turned on with {} on a Mac in a fleet: it asks the other Mac first, and takes its working state (docs/fleet.md, \"Controllers on either Mac\")",
+                c.name(),
+                c.on_cmd()
+            )));
+        }
+    }
     if change.review_enabled == Some(true) {
         if crate::review::rex_reviewer_running() && !change.force {
             return Err(SettingsError::RuntimeConflict(
@@ -534,8 +557,73 @@ pub fn apply_meta(shared: &Shared, change: &MetaChange) -> Result<Vec<String>, S
     Ok(changed)
 }
 
+/// The switches a Settings patch (`POST /api/settings`) turns on, read as
+/// [`apply_change`] reads them: a patch that doesn't read turns none on
+/// (and is refused there).
+pub fn patch_switches(patch: &Value) -> MetaChange {
+    let mut out = MetaChange::default();
+    let Some(obj) = patch.as_object() else { return out };
+    let mut m = obj.clone();
+    m.remove("expect");
+    let Ok(v) = registry::validate_patch(&m) else { return out };
+    for (setting, val) in &v.meta_updates {
+        match setting.key {
+            "build.paused" => out.build_paused = Some(val.as_bool().unwrap_or(false)),
+            "review.enabled" => out.review_enabled = Some(val.as_bool().unwrap_or(false)),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Whether `change` carries the other Mac's word on `c`: asked, and its
+/// hand-over read, for that controller itself.
+fn asked_for(change: &MetaChange, c: crate::fleet::controllers::Ctl) -> bool {
+    change.handover.as_ref().is_some_and(|h| h.iter().any(|(hc, _)| *hc == c))
+}
+
+/// The controllers `change` turns on that aren't on now: Review off, Build
+/// paused, or either yielded to the other Mac.
+pub fn turns_on(core: &crate::hub::Core, change: &MetaChange) -> Vec<crate::fleet::controllers::Ctl> {
+    use crate::fleet::controllers::Ctl;
+    let mut out = Vec::new();
+    if change.review_enabled == Some(true) && !crate::fleet::controllers::on(core, Ctl::Review) {
+        out.push(Ctl::Review);
+    }
+    // Resuming Build turns a controller on only where it has an intake: a
+    // Mac with none runs its own Builds and takes nothing in.
+    if change.build_paused == Some(false) && crate::fleet::controllers::build_configured(core) && !crate::fleet::controllers::on(core, Ctl::Build) {
+        out.push(Ctl::Build);
+    }
+    out
+}
+
 fn write_meta_locked(core: &mut crate::hub::Core, change: &MetaChange) -> Result<Vec<String>, SettingsError> {
     let mut changed = Vec::new();
+    // When each goes on, kept: the later turn-on runs, if two Macs ever both
+    // have it on (fleet::controllers).
+    // Checked again under the hub's lock: what turns on is decided here.
+    for c in turns_on(core, change) {
+        if core.link.in_fleet() && !asked_for(change, c) {
+            return Err(SettingsError::RuntimeConflict(format!("{} wasn't turned on: the other Mac wasn't asked about it. Turn it on with {}", c.name(), c.on_cmd())));
+        }
+    }
+    for c in turns_on(core, change) {
+        if let Some(h) = &change.handover {
+            for (_, t) in h.iter().filter(|(hc, _)| *hc == c) {
+                crate::fleet::controllers::import(core, c, t).map_err(SettingsError::Internal)?;
+            }
+        }
+        crate::fleet::controllers::turned_on(core, c).map_err(SettingsError::Internal)?;
+    }
+    // A switch written (on or off): what it yielded or held for before is
+    // past; its next step decides.
+    if change.review_enabled.is_some() {
+        crate::fleet::controllers::switched(core, crate::fleet::controllers::Ctl::Review).map_err(SettingsError::Internal)?;
+    }
+    if change.build_paused.is_some() {
+        crate::fleet::controllers::switched(core, crate::fleet::controllers::Ctl::Build).map_err(SettingsError::Internal)?;
+    }
     if let Some(p) = change.build_paused {
         core.store.meta_set("build.paused", if p { "1" } else { "0" }).map_err(SettingsError::Internal)?;
         core.build.check_now.notify_one();
@@ -653,6 +741,25 @@ pub fn apply_change(shared: &Shared, body: &Value) -> Result<ChangeOutcome, Sett
     apply_change_with_hooks(shared, body, || {}, None)
 }
 
+/// [`apply_change`] for a change the hub checked with the other Macs first
+/// ([`MetaChange::handover`]): one that turns Review or Build's intake on.
+pub fn apply_change_checked(shared: &Shared, body: &Value, handover: Handover) -> Result<ChangeOutcome, SettingsError> {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            HANDOVER.with(|c| c.borrow_mut().take());
+        }
+    }
+    HANDOVER.with(|c| *c.borrow_mut() = Some(handover));
+    let _reset = Reset;
+    apply_change_with_hooks(shared, body, || {}, None)
+}
+
+thread_local! {
+    /// Set for the length of one [`apply_change_checked`], on its thread.
+    static HANDOVER: std::cell::RefCell<Option<Handover>> = const { std::cell::RefCell::new(None) };
+}
+
 #[allow(clippy::type_complexity)]
 fn apply_change_with_hooks<F: FnOnce()>(
     shared: &Shared,
@@ -697,7 +804,7 @@ fn apply_change_with_hooks<F: FnOnce()>(
 
     // Build MetaChange from any `Store::Meta` keys in the patch, plus clearing
     // `review.post_override` whenever `review.post` is changed in settings.json.
-    let mut meta_change = MetaChange::default();
+    let mut meta_change = MetaChange { handover: HANDOVER.with(|c| c.borrow().clone()), ..Default::default() };
     for (setting, val) in &validated.meta_updates {
         match setting.key {
             "build.paused" => meta_change.build_paused = Some(val.as_bool().unwrap_or(false)),

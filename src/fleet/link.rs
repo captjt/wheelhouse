@@ -96,6 +96,9 @@ pub struct Link {
     pub took: BTreeMap<String, Took>,
     /// Files peers' entries name that this hub doesn't have yet, by peer.
     blobs: BTreeMap<String, std::collections::BTreeSet<String>>,
+    /// The controllers on here that hold, by name, and why (a peer runs
+    /// it, or this hub can't tell): `super::controllers`.
+    pub held: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize)]
@@ -273,6 +276,23 @@ pub fn load(core: &mut Core) -> Result<()> {
     Ok(())
 }
 
+/// The runtime servers this hub names as its own in `hello`.
+fn own_servers(core: &Core) -> Result<Vec<fs::Server>> {
+    Ok(fs::servers(core.store.conn())?.into_iter().filter(|s| Some(s.node.as_str()) == core.fleet.node() && matches!(s.runtime.as_str(), "rex" | "mac")).collect())
+}
+
+/// Which servers this hub names as its own, as a short mark: said in
+/// `hello` and `presence`, so a peer whose `hello` predates one this hub
+/// learned asks `hello` again (`presence::watch`).
+pub fn servers_v(core: &Core) -> String {
+    let mut names: Vec<String> = own_servers(core).unwrap_or_default().into_iter().map(|s| format!("{}\0{}", s.runtime, s.server)).collect();
+    names.sort();
+    // FNV-1a: the same on every build, and only ever compared with what
+    // the same hub said.
+    let h = names.join("\n").bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+    format!("{h:016x}")
+}
+
 /// Read again which servers are other nodes' (`fleet_servers`): kept so a
 /// restarted hub keeps off them before it hears from its peers.
 pub fn refresh_foreign(core: &mut Core) {
@@ -285,7 +305,9 @@ pub fn refresh_foreign(core: &mut Core) {
     }
     if core.link.foreign != f {
         core.link.foreign = f;
-        core.link.foreign_changed.notify_waiters();
+        // A permit, not a wake-up: the Rex hosts loop (its one waiter) may be
+        // mid-listing, and must still look again rather than wait a minute.
+        core.link.foreign_changed.notify_one();
     }
 }
 
@@ -1150,7 +1172,10 @@ pub fn hello(core: &Core) -> Result<Value> {
         "log": r.seq,
         "time": now_ms(),
         "served": served(core)?.mark(),
-        "servers": fs::servers(conn)?.into_iter().filter(|s| Some(s.node.as_str()) == core.fleet.node() && matches!(s.runtime.as_str(), "rex" | "mac")).collect::<Vec<_>>(),
+        "servers": own_servers(core)?,
+        "servers_v": servers_v(core),
+        // Which of Review and Build's intake it has on (phase 7).
+        "controllers": super::controllers::own(core),
     }))
 }
 

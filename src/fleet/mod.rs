@@ -21,6 +21,7 @@ pub mod answer;
 pub mod api;
 pub mod backup;
 pub mod cli;
+pub mod controllers;
 pub mod follow;
 pub mod link;
 pub mod pen;

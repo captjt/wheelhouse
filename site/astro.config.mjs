@@ -101,6 +101,7 @@ export default defineConfig({
             { label: "Pair your Macs", slug: "fleet/pair" },
             { label: "Answer from either Mac", slug: "fleet/answer" },
             { label: "Hand off work with the pen", slug: "fleet/pen" },
+            { label: "Move Review and Build", slug: "fleet/controllers" },
             { label: "How it stays correct", slug: "fleet/correct" },
           ],
         },

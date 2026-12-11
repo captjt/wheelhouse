@@ -52,6 +52,12 @@ fn handled(shared: &Shared) -> BTreeSet<String> {
     shared.lock().store.meta_get(HANDLED).ok().flatten().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
 }
 
+/// The keys already handled: by this Mac's intake, or by another Mac's
+/// before it moved here.
+pub fn handled_keys(shared: &Shared) -> BTreeSet<String> {
+    handled(shared)
+}
+
 fn mark(shared: &Shared, key: &str) {
     let mut core = shared.lock();
     let mut h: BTreeSet<String> = core.store.meta_get(HANDLED).ok().flatten().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();

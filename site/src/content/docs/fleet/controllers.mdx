@@ -1,0 +1,113 @@
+---
+title: Move Review and Build
+description: Run Review and Build's intake on the other Mac, from its own clones, and move them back, with nothing reviewed or taken in twice.
+---
+
+import { Aside, CardGrid, LinkCard, Steps } from "@astrojs/starlight/components";
+import Experimental from "../../../components/Experimental.astro";
+
+<Experimental of="fleet" />
+
+Review and Build's intake act for you on GitHub and Linear, so they run on
+one Mac at a time. Each is on in one Mac's settings, and stays there until
+you move it: nothing moves it when a Mac sleeps.
+
+- **Review**: `wh review on`. It finds the PRs that ask for your review,
+  runs rounds and posts.
+- **Build's intake**: Build resumed (`wh build resume`) on a Mac whose
+  `build.lua` has a GitHub label or Linear teams. A Mac without either runs
+  its own Builds and takes nothing in. With two Macs, a label added to
+  `build.lua` doesn't start it: `wh build resume` does, once the other
+  Mac's intake is off.
+
+The Recap, Linear following and everything else run on each Mac for
+itself, and never move.
+
+## Where they run
+
+```sh
+wh fleet controllers
+```
+
+It says where each is on and since when, whether the other Mac is awake,
+and whether moving it here is safe now. If it isn't, it says why: a round
+in flight there, or a repo this Mac's config doesn't review.
+
+## Move them
+
+Between rounds, with both Macs awake and on the same version.
+
+<Steps>
+
+1. **Ready the Mac they're moving to.** Sign in to GitHub there (`gh auth
+   login`) and clone each repo. Its `review.lua` names every repo the other
+   Mac reviews, with this Mac's checkout paths, and its `build.lua` has the
+   same label and Linear teams.
+
+2. **Turn them off where they run.** `wh review pause`, so no new round
+   starts. Let the rounds in flight post, or dismiss them, then `wh review
+   off`. For Build, answer any Linear offers, start or discard the queued
+   Builds, then `wh build pause`.
+
+3. **Turn them on here.** `wh fleet controllers` says it's safe. Then:
+
+   ```sh
+   wh review on      # Took mbp's working state: 12 PRs.
+   wh review resume
+   wh build resume
+   ```
+
+   Each PR's review goes on where it was: its next round is round 4 here if
+   the other Mac ran three. Its docket here says where those were, and the
+   other Mac's says the next round is here.
+
+</Steps>
+
+Moving them back is the same, the other way.
+
+## What's refused
+
+| You run | While | You're told |
+| --- | --- | --- |
+| `wh review on` | The other Mac has Review on | "Review is on at mbp (since 14:02 UTC): turn it off there first (wh review off), then turn it on here" |
+| `wh review on` | A round is in flight there | Which round, and to let it post or dismiss it there first |
+| `wh review on` | It reviews a repo this Mac's config doesn't | "not reviewed at studio: acme/web (3 open PRs). Add them to studio's review config, or those PRs stop being reviewed" |
+| `wh build resume` | Builds queued or Linear offers waiting there | Which, and to start, discard or answer them there first |
+| Either | The other Mac is asleep | To wake it, so its working state comes with it |
+
+`--drop-repos` turns it on anyway, saying which repos stop being reviewed.
+
+## A Mac that's gone
+
+If the other Mac is lost, or off for good:
+
+```sh
+wh review on --peer-away
+```
+
+Review runs here without what the other Mac knew. It starts from GitHub: a
+PR the other Mac already posted on doesn't ask for your review any more,
+so it isn't reviewed again until its author asks. If that Mac comes back
+with Review on, it stays off there and says so, because this turn-on is
+later: turn it off there.
+
+<Aside>
+  If both Macs ever have one on, the one turned on later runs and the other
+  stays off, saying so in Attention and in `wh review`, even once the first
+  is turned off: turn it on there again to move it, with its working state.
+</Aside>
+
+## Commands
+
+| Command | Does |
+| --- | --- |
+| `wh fleet controllers` | Where Review and Build's intake run, and whether moving them here is safe now |
+| `wh review on` | Turn Review on here, taking the other Mac's working state |
+| `wh build resume` | Turn Build's intake on here, the same way |
+| `--drop-repos` | Turn it on although the other Mac reviews or takes in repos this one doesn't |
+| `--peer-away` | Turn it on with the other Mac gone, without its working state |
+
+<CardGrid>
+  <LinkCard title="Hand off work with the pen" description="Move a docket and its work to the other Mac." href="/fleet/pen/" />
+  <LinkCard title="How it stays correct" description="One writer per docket, signed and checked on both Macs." href="/fleet/correct/" />
+</CardGrid>
