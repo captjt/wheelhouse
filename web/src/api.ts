@@ -10,6 +10,7 @@ import {
   type FleetItems,
   type PeerPresence,
 } from "./fleet.ts";
+import { routed } from "./hubs.ts";
 
 /** A terminal multiplexer Wheelhouse's agents run in. See docs/runtimes.md. */
 export type RuntimeName = "rex" | "herdr";
@@ -944,9 +945,20 @@ async function handle<T>(res: Response): Promise<T> {
   return body as T;
 }
 
+/**
+ * The options of a fetch to `url`: another Mac's hub (fleet phase 8) is
+ * asked with no credentials, and given up on after 10 s, so a Mac that's
+ * asleep shows as away instead of a read that never ends.
+ */
+function opts(url: string, init: RequestInit): RequestInit {
+  if (!/^https?:\/\//.test(url)) return init;
+  return { ...init, credentials: "omit", mode: "cors", signal: AbortSignal.timeout(10_000) };
+}
+
 /** A GET's body as text, so a caller can tell an unchanged answer cheaply. */
 export async function getText(path: string): Promise<string> {
-  const res = await fetch(path, { headers: { Accept: "application/json" } });
+  const url = routed(path);
+  const res = await fetch(url, opts(url, { headers: { Accept: "application/json" } }));
   const text = await res.text();
   if (!res.ok) {
     let msg = text;
@@ -962,18 +974,23 @@ export async function getText(path: string): Promise<string> {
 }
 
 export async function get<T>(path: string): Promise<T> {
+  const url = routed(path);
   return handle<T>(
-    await fetch(path, { headers: { Accept: "application/json" } }),
+    await fetch(url, opts(url, { headers: { Accept: "application/json" } })),
   );
 }
 
 export async function post<T>(path: string, body: unknown = {}): Promise<T> {
+  const url = routed(path);
   return handle<T>(
-    await fetch(path, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-Wheelhouse": "web" },
-      body: JSON.stringify(body),
-    }),
+    await fetch(
+      url,
+      opts(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Wheelhouse": "web" },
+        body: JSON.stringify(body),
+      }),
+    ),
   );
 }
 

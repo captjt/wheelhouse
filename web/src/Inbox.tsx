@@ -74,6 +74,7 @@ import {
 import { rowMenu, swipeEnd } from "./views";
 import { DisplayMenu } from "./Display";
 import { LargeTitle, SwipeRow, type SwipeAction } from "./mobile";
+import { AwayMacs } from "./Away";
 import { NodeChip, StaleChip, usePane } from "./Pane";
 import { QuestionPicker } from "./Picker";
 import {
@@ -1293,6 +1294,7 @@ export function InboxView() {
         {!phone && <DisplayMenu />}
       </header>
       <LargeTitle title="Inbox" count={counts.waiting} />
+      <AwayMacs />
       {showToolbar &&
         (phone ? (
           <div

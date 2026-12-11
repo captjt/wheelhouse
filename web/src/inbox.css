@@ -483,3 +483,16 @@
     gap: 8px;
   }
 }
+
+/* Another Mac the app can't show whole now (fleet phase 8): said by name, as Recap says one missing. */
+.away-macs {
+  margin: 0 16px 8px;
+}
+.away-mac {
+  margin: 0 0 6px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: var(--warning-tint);
+  color: var(--text);
+  font-size: 13px;
+}
