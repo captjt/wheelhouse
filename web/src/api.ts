@@ -190,6 +190,11 @@ export const liveAgents = (d?: Docket | null): DocketAgent[] => {
   );
 };
 
+/** What an agent did when it came off a docket: "left", with the reason
+ * when it gave one (`wh leave --reason`). With none, the hub writes "left". */
+export const leftWords = (reason?: string | null): string =>
+  reason && reason.trim() && reason.trim() !== "left" ? `left: ${reason.trim()}` : "left";
+
 /** An agent, for people, beside others on its docket: its role, else its pane, else its app. */
 export const agentLabel = (
   a?: { role?: string | null; pane?: string; app: string } | null,

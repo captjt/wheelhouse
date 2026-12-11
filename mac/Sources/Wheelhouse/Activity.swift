@@ -322,6 +322,11 @@ struct ActivityRow: View {
             if DocketImage.hiddenInActivity(e, carried: carriedImages) { return .none }
             return .file(writerAvatar, writer, e.body ?? data["name"].str ?? "a file", data["group"].str)
         case "release":
+            // One of several agents came off it, or one left with no reason
+            // given (wh leave): it left, and its session goes on.
+            if d.crew.count > 1 || data["reason"].str == "left" {
+                return sys(app, [.b(agent), .t(" \(Fleet.leftWords(data["reason"].str))")])
+            }
             return sys(.hub, [.b("Wheelhouse"), .t(" saw the session end: \(data["reason"].str ?? "released")")])
         case "pen":
             // Who writes the docket from here on (docs/record.md, `pen`).

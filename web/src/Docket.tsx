@@ -10,6 +10,7 @@ import {
 import { Person, PersonDot } from "./Team";
 import {
   agentLabel,
+  leftWords,
   agentOfEntry,
   agentsOn,
   appName,
@@ -2551,7 +2552,15 @@ function ActivityLine({
         return sys(
           app,
           <>
-            <b>{agent}</b> left: {data.reason}
+            <b>{agent}</b> {leftWords(data.reason)}
+          </>,
+        );
+      // Left with no reason given (wh leave): it left, its session goes on.
+      if (data.reason === "left")
+        return sys(
+          app,
+          <>
+            <b>{agent}</b> left
           </>,
         );
       return sys(

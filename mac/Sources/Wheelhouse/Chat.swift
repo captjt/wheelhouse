@@ -117,7 +117,12 @@ struct ChatView: View {
             case "artifact":
                 put(.file(e), e.actorType == "agent" ? by : nil)
             case "release":
-                put(.pause(e.seq, "\(who.map { "\($0)'s session" } ?? "The session") ended: \(x["reason"].str ?? "released")"), by)
+                // Left with no reason given (wh leave): it left, its session goes on.
+                if x["reason"].str == "left" {
+                    put(.pause(e.seq, "\(who ?? "The agent") left"), by)
+                } else {
+                    put(.pause(e.seq, "\(who.map { "\($0)'s session" } ?? "The session") ended: \(x["reason"].str ?? "released")"), by)
+                }
             default: break
             }
         }
