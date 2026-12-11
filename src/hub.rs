@@ -3115,6 +3115,9 @@ mod fleet_tests {
             crate::agents::reconcile(&mut core, ["b1".to_string()]);
             p
         };
+        // The same ask in the same millisecond is the same signed request,
+        // refused as sent twice: let the clock move, as a second press would.
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
         let (_, why) = pen::ask(&studio, &ad).await.unwrap_err();
         assert!(why.contains(&format!("at work on {ad} on mbp")), "{why}");
         {
