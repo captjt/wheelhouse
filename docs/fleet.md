@@ -1,9 +1,8 @@
 # The fleet: one hub per Mac
 
 Wheelhouse can run a hub on each of your Macs (the MacBook Pro and the
-Mac Studio), with no hosted database between them. The design and its
-phases are in the Claude Doc *Wheelhouse Fleet: specification*, attached
-to D-548. This page is what's built: node ids and docket prefixes (phase
+Mac Studio), with no hosted database between them. This page is the
+design, and what's built of it: node ids and docket prefixes (phase
 2), pairing two hubs, each following the other, read only (phase 3),
 memory from either Mac (phase 4), one Inbox and answers across Macs, with
 the phone through one of them (phase 5), and the pen, which moves the
