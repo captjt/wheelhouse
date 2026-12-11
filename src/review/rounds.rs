@@ -139,6 +139,97 @@ async fn existing_ref(checkout: &Path, pr: i64, round: i64) -> Option<String> {
     None
 }
 
+/// Where a worktree's `.git` file says its record is, when the worktree
+/// has one: `gitdir: <path>`, relative to the worktree or absolute.
+fn gitfile_target(wt: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(wt.join(".git")).ok()?;
+    let line = text.lines().next()?.strip_prefix("gitdir:")?.trim();
+    if line.is_empty() {
+        return None;
+    }
+    let p = Path::new(line);
+    Some(if p.is_absolute() { p.to_path_buf() } else { wt.join(p) })
+}
+
+/// Rebuild a worktree's record in its checkout's `.git/worktrees` when the
+/// record is gone but the worktree's files are still there: what a `git
+/// worktree prune` does to a worktree it can't see (a sandboxed agent's, for
+/// one). Without it every git command in the worktree fails, and the round
+/// can't start. The record points HEAD at the candidate commit the files
+/// match best and rebuilds the index from it; no file in the worktree is
+/// touched. Returns the commit, or None when the record was there.
+async fn repair_worktree(checkout: &Path, wt: &Path, candidates: &[String]) -> Result<Option<String>> {
+    let Some(admin) = gitfile_target(wt) else { return Ok(None) };
+    if admin.exists() {
+        return Ok(None);
+    }
+    // Only ever write inside this checkout's own `.git/worktrees`.
+    let common = git(checkout, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).await?;
+    let common = std::fs::canonicalize(common.trim()).context("the checkout's git dir")?;
+    let name = admin.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    let parent = admin.parent().filter(|p| p.file_name().is_some_and(|n| n == "worktrees"));
+    let in_checkout = parent.and_then(|p| p.parent()).and_then(|g| std::fs::canonicalize(g).ok()).is_some_and(|g| g == common);
+    if !in_checkout || name.is_empty() || name.starts_with('.') {
+        bail!("{}'s .git points at {}, which isn't a worktree record of {}", wt.display(), admin.display(), checkout.display());
+    }
+    let admin = common.join("worktrees").join(name);
+    std::fs::create_dir_all(common.join("worktrees"))?;
+    std::fs::create_dir(&admin).with_context(|| format!("creating {}", admin.display()))?;
+    let rebuilt = async {
+        std::fs::write(admin.join("gitdir"), format!("{}\n", wt.join(".git").display()))?;
+        std::fs::write(admin.join("commondir"), "../..\n")?;
+        let mut best: Option<(usize, String)> = None;
+        for sha in candidates {
+            std::fs::write(admin.join("HEAD"), format!("{sha}\n"))?;
+            let _ = std::fs::remove_file(admin.join("index"));
+            if git(wt, &["reset", "-q"]).await.is_err() {
+                continue;
+            }
+            let differ = git(wt, &["diff", "--name-only"]).await?.lines().count();
+            if best.as_ref().is_none_or(|(n, _)| differ < *n) {
+                best = Some((differ, sha.clone()));
+            }
+            if differ == 0 {
+                break;
+            }
+        }
+        let (_, sha) = best.ok_or_else(|| anyhow!("none of the PR's commits are in {}", checkout.display()))?;
+        std::fs::write(admin.join("HEAD"), format!("{sha}\n"))?;
+        let _ = std::fs::remove_file(admin.join("index"));
+        git(wt, &["reset", "-q"]).await?;
+        anyhow::Ok(sha)
+    }
+    .await;
+    match rebuilt {
+        Ok(sha) => {
+            // Let git write the links its own way (relative, if the repo
+            // asks for that).
+            let _ = git(checkout, &["worktree", "repair", &wt.to_string_lossy()]).await;
+            Ok(Some(sha))
+        }
+        Err(err) => {
+            let _ = std::fs::remove_dir_all(&admin);
+            Err(err.context(format!("rebuilding {}'s git record", wt.display())))
+        }
+    }
+}
+
+/// The commits a PR's worktree may be on, newest first: its round refs
+/// (Wheelhouse's and rex-reviewer's) and the heads it was seen at.
+async fn pr_commits(checkout: &Path, e: &Pr) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for s in [e.round_head.as_deref(), e.reviewed_head.as_deref(), e.head.as_deref()].into_iter().flatten() {
+        out.push(s.to_string());
+    }
+    for ns in ["wheelhouse", "rex-reviewer"] {
+        let refs = git(checkout, &["for-each-ref", "--sort=-committerdate", "--format=%(objectname)", &format!("refs/{ns}/pr-{}/", e.pr)]).await.unwrap_or_default();
+        out.extend(refs.lines().filter(|l| !l.is_empty()).map(str::to_string));
+    }
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|s| seen.insert(s.clone()));
+    out
+}
+
 // ---- Files in a worktree ----
 
 pub fn status(wt: &Path) -> String {
@@ -405,6 +496,11 @@ async fn prep_round(shared: &Shared, key: &str, busy: &[String]) -> Result<()> {
         let wt = PathBuf::from(r.worktree.as_deref().unwrap_or_default());
         if wt.join(".git").exists() {
             if !busy.iter().any(|b| Path::new(b) == wt) {
+                if gitfile_target(&wt).is_some_and(|a| !a.exists())
+                    && let Some(at) = repair_worktree(&checkout, &wt, &pr_commits(&checkout, &e).await).await?
+                {
+                    say!("review: {key}: {}'s git record was gone; rebuilt it at {}", wt.display(), &at[..at.len().min(9)]);
+                }
                 git(&wt, &["checkout", "--detach", "--quiet", &head]).await?;
             }
         } else {
@@ -2270,6 +2366,85 @@ esac
         let e = Pr::new("o/9lives", 7);
         assert_eq!(label(&e, &cfg, None), "pr-9lives-7");
         assert_eq!((port(1, 632), port(2, 632), port(1, 10632)), (20632, 30632, 20632));
+    }
+
+    /// A repo with two commits and a worktree at the first, its record
+    /// pruned away as a sandboxed `git worktree prune` leaves it.
+    fn pruned_worktree(tag: &str) -> (PathBuf, PathBuf, PathBuf, String, String) {
+        let root = std::env::temp_dir().join(format!("wh-repair-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let sh = |dir: &Path, args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        sh(&repo, &["init", "-q"]);
+        std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+        sh(&repo, &["add", "."]);
+        sh(&repo, &["commit", "-qm", "one"]);
+        let first = sh(&repo, &["rev-parse", "HEAD"]);
+        std::fs::write(repo.join("a.txt"), "two\n").unwrap();
+        std::fs::write(repo.join("b.txt"), "new\n").unwrap();
+        sh(&repo, &["add", "."]);
+        sh(&repo, &["commit", "-qm", "two"]);
+        let second = sh(&repo, &["rev-parse", "HEAD"]);
+        let wt = root.join("worktrees/pr-7");
+        sh(&repo, &["worktree", "add", "-q", "--detach", &wt.to_string_lossy(), &first]);
+        std::fs::create_dir_all(wt.join(".tmp/rounds/1")).unwrap();
+        std::fs::write(wt.join(".tmp/rounds/1/review.md"), "kept\n").unwrap();
+        std::fs::remove_dir_all(repo.join(".git/worktrees")).unwrap();
+        (root, repo, wt, first, second)
+    }
+
+    #[tokio::test]
+    async fn a_pruned_worktree_gets_its_record_back_at_the_commit_its_files_are_on() {
+        let (root, repo, wt, first, second) = pruned_worktree("back");
+        assert!(git(&wt, &["status"]).await.is_err(), "the record is gone, so git fails in the worktree");
+        let at = repair_worktree(&repo, &wt, &[second.clone(), first.clone()]).await.unwrap();
+        assert_eq!(at.as_deref(), Some(first.as_str()), "the newer head doesn't match the files; the older one does");
+        let porcelain = git(&wt, &["status", "--porcelain", "--untracked-files=all"]).await.unwrap();
+        assert_eq!(porcelain.trim(), "?? .tmp/rounds/1/review.md", "nothing tracked differs, and the round's files stay");
+        assert!(git(&repo, &["worktree", "list"]).await.unwrap().contains("pr-7"));
+        // And the round's own step now works: on to the new head.
+        git(&wt, &["checkout", "--detach", "--quiet", &second]).await.unwrap();
+        assert_eq!(std::fs::read_to_string(wt.join("a.txt")).unwrap(), "two\n");
+        assert_eq!(std::fs::read_to_string(wt.join(".tmp/rounds/1/review.md")).unwrap(), "kept\n");
+        // A record that's there is left alone.
+        assert_eq!(repair_worktree(&repo, &wt, &[second]).await.unwrap(), None);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn a_worktree_record_is_only_ever_rebuilt_inside_its_own_checkout() {
+        let (root, repo, wt, first, _) = pruned_worktree("outside");
+        let elsewhere = root.join("elsewhere/worktrees/pr-7");
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", elsewhere.display())).unwrap();
+        let err = repair_worktree(&repo, &wt, std::slice::from_ref(&first)).await.unwrap_err();
+        assert!(format!("{err:#}").contains("isn't a worktree record of"), "{err:#}");
+        assert!(!elsewhere.exists() && !root.join("elsewhere").exists());
+        // `..` in the name can't climb out either.
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", repo.join(".git/worktrees/..").display())).unwrap();
+        assert!(repair_worktree(&repo, &wt, &[first]).await.is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn with_no_commit_to_rebuild_at_the_record_stays_gone() {
+        let (root, repo, wt, _, _) = pruned_worktree("none");
+        let err = repair_worktree(&repo, &wt, &["0123456789abcdef0123456789abcdef01234567".into()]).await.unwrap_err();
+        assert!(format!("{err:#}").contains("none of the PR's commits"), "{err:#}");
+        assert!(!repo.join(".git/worktrees/pr-7").exists(), "no half-written record is left");
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
