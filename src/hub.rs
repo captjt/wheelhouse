@@ -2928,9 +2928,9 @@ mod fleet_tests {
         // the peer's as its hello said, cleaned; its node id when unsaid.
         {
             let mut core = mbp.lock();
-            core.link.computer_name = Some("Jordan\u{202e}s\n  MacBook   Pro".into());
+            core.link.computer_name = Some("Sam\u{202e}s\n  MacBook   Pro".into());
             let names = crate::fleet::link::status(&core)["names"].clone();
-            assert_eq!(names, serde_json::json!({ "mbp": "Jordans MacBook Pro", "studio": "studio" }));
+            assert_eq!(names, serde_json::json!({ "mbp": "Sams MacBook Pro", "studio": "studio" }));
             let mut named = peer("studio", at["studio"].clone(), true);
             named.hello = Some(serde_json::json!({ "pen": pen::PEN, "name": "Mac\u{7}  Studio " }));
             fs::peer_put(core.store.conn(), &named).unwrap();
