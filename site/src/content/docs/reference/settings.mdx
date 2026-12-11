@@ -82,7 +82,7 @@ Under **Hub**, for [two paired Macs](/fleet/overview/). Set them on each Mac.
 
 | Key | Label | Default | What it does |
 | --- | --- | --- | --- |
-| `fleet.node` | Node id | unset | This Mac's id in the fleet, such as `mbp` or `studio`: 2 to 12 lowercase letters and digits. In every entry it signs, so it's for life. Takes effect when the hub starts again |
+| `fleet.node` | Node id | unset | This Mac's id in the fleet, such as `mbp` or `studio`: 2 to 12 lowercase letters and digits, starting with a letter, and not `local`, `hub`, `me` or another word Wheelhouse uses. In every entry it signs, so it's for life. Takes effect when the hub starts again |
 | `fleet.prefix` | Docket prefix | unset, which means `D` | The capital letter this Mac numbers its dockets under. Never `F`. A new Mac's hub needs it, with `fleet.node`, before its first start. For life; takes effect when the hub starts again |
 | `fleet.serve` | Served to the fleet | `["memory:*"]` | Which of this Mac's dockets the other Mac copies, read only: `memory:*`, `memory:owner/name`, `owner/name`, `owner/*`, or `*`. Empty, only the fleet log goes. See [what each Mac serves](/fleet/pair/#choose-what-each-mac-serves) |
 | `fleet.answer` | Answered from | `[]` | The other Mac, by node id, that may answer this Mac's agents' prompts, read their screens and type to them, on the dockets it serves it |

@@ -235,9 +235,10 @@ pair them into a **fleet**. There's no server between them: each Mac
 writes its own dockets (`D-12` on one, `S-7` on the other) and follows the
 other's over Tailscale, read only, checking every entry's signature.
 
-- **Pair them once.** `wh fleet init` on one Mac, back up its root key
-  with `wh fleet backup-root`, then `wh fleet join` on the other and `wh
-  fleet add` here, typing the six words the other Mac shows.
+- **Pair them once.** Give each Mac a node id and docket prefix
+  (`fleet.node`, `fleet.prefix`), then `wh fleet init` on one Mac, back up
+  its root key with `wh fleet backup-root`, `wh fleet join` on the other,
+  and `wh fleet add` here, typing the six words the other Mac shows.
 - **Serve what you choose.** `fleet.serve` names the repos whose dockets
   the other Mac copies: memory only until you say more.
 - **One Inbox.** The other Mac's agents' prompts and questions show in

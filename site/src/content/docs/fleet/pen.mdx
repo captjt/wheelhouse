@@ -25,14 +25,18 @@ Mac Studio for the afternoon.
 
 <Steps>
 
-1. **Stop the agent on D-12**, or let it finish its turn. Once the pen
-   leaves, nothing the agent writes on D-12 here is kept, so the MacBook Pro
-   asks before it hands a docket over from under one:
+1. **Take the agent off D-12** once it has finished its turn: run `wh
+   leave` in its pane (in Claude Code, type `!wh leave`). The docket stays
+   open, and the agent stays in its pane, on a docket of its own.
+
+   While an agent is still on a docket, the MacBook Pro asks before it hands
+   it over, since nothing the agent writes on it there is kept once the pen
+   leaves. Here it's D-13, whose agent is at work:
 
    <Shot name="fleet-hand" alt="The MacBook Pro asks Hand D-13 to Mac Studio? An agent is at work on D-13 here, with its pane listed, and a note that once the pen leaves nothing it writes on D-13 is kept. Buttons Cancel and Hand to Mac Studio anyway" />
 
    **Hand to Mac Studio anyway** tells the agent first, and counts what it
-   writes after as skipped. From a shell, that's `--force`.
+   writes on the docket after as skipped. From a shell, that's `--force`.
 
 2. **Hand it over.** In the docket's inspector, press **Hand to Mac
    Studio** (on a phone, it's a chip). In Wheelhouse.app it's also in the
@@ -99,14 +103,21 @@ deletes it.
 
 ### When the work can't be taken in
 
-If the receiving Mac has no clone of the repo, or the other Mac fell asleep
-partway, the pen still moves, and the work is tried again: at each start,
-and after 1 minute, then 2, 4, and on to every 30. The docket gets a note
-when it first fails, and another once the work is in.
+The receiving Mac takes the work into its own clone of the repo: one it
+knows because one of its agents worked in it. Handing a pen to a Mac with
+no clone it knows of is refused, and the pen stays: "D-12's work is in a
+clone of acme/api, and this Mac has none it knows of: open acme/api here
+once, then pass the pen". Start an agent in your clone of it there once,
+then hand it over.
+
+When you ask for a pen back and the work can't come in at once (no clone
+here, or the other Mac fell asleep partway), the pen still moves, and the
+work is tried again: at each start, and after 1 minute, then 2, 4, and on
+to every 30. The docket gets a note when it first fails, and another once
+the work is in.
 
 - `wh pen work D-12` says what's waiting and why.
-- `wh pen work D-12 --retry` tries now. Open the repo on that Mac first if
-  it had no clone.
+- `wh pen work D-12 --retry` tries now.
 - Until the work is in, the pen stays put: handing it on would send older
   work. `wh pen give D-12 --without-work` hands it over without any,
   leaving the work where it is.
@@ -114,8 +125,8 @@ when it first fails, and another once the work is in.
 ## When the pen won't move
 
 Both Macs must be awake. The giving Mac asks the other first, and when it
-doesn't answer, nothing moves: "studio is asleep, or off the network (last
-heard 4 min ago): D-12's pen didn't move. Try again when it's awake".
+doesn't answer, nothing moves: "Mac Studio is asleep, or off the network
+(last heard 4 min ago): D-12's pen didn't move. Try again when it's awake".
 
 A pen isn't passed:
 
@@ -126,10 +137,14 @@ A pen isn't passed:
 - **On a docket not served to the other Mac**: it can't write what it
   doesn't hold. [Serve its repo](/fleet/pair/#choose-what-each-mac-serves)
   first.
+- **To a Mac with no clone of the docket's repo** that it knows of, as
+  above.
 - **To a Mac whose Wheelhouse doesn't pass pens.** Update it.
 - **While the work the pen brought isn't in yet**, as above.
 
-Agents never move a pen. Run from an agent's pane, `wh pen give` and `wh pen ask` are refused: "a person passes a docket's pen: from the app, or a shell that isn't an agent's".
+Agents never move a pen. Run from an agent's pane, `wh pen give` and `wh
+pen ask` are refused: "a person passes a docket's pen: from the app, or a
+shell that isn't an agent's".
 
 ## If the Mac holding the pen is gone
 

@@ -216,7 +216,7 @@ For [two paired Macs](/fleet/overview/). A Mac is named by its node id.
 | `wh fleet backup-root FILE` | Seal the root key under a passphrase into FILE, to keep offline. Before adding a Mac |
 | `wh fleet restore-root FILE [--check]` | With `--check`, only say whether the backup opens and which key it is. Without, put the root key back on the Mac that made the fleet |
 | `wh fleet join --url URL` | On the Mac joining: print a pairing code and six words. URL is this Mac's address on your tailnet |
-| `wh fleet add NODE --prefix X --url URL` | On the Mac holding the root key: add the Mac that ran `join`. Asks for the code and for the six words, read off the other Mac's screen. URL is this Mac's address |
+| `wh fleet add NODE --prefix X --url URL [--code CODE]` | On the Mac holding the root key: add the Mac that ran `join`, with the code it printed. Asks for the six words, read off the other Mac's screen. URL is this Mac's address |
 | `wh fleet repos [--mine OWNER]` | This Mac's open dockets by repo, yours apart from the rest, and which are served now |
 | `wh fleet revoke NODE --reason "…"` | On the Mac holding the root key: a Mac gone for good. Shows what it will do and asks you to type NODE (`--yes` skips that). Can't be undone |
 | `wh fleet leave [--drop]` | Stop following the other Mac. `--drop` also takes its dockets out of this Mac's store |

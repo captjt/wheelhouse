@@ -39,7 +39,7 @@ Its record doesn't change: what it wrote stays as it was and keeps
 verifying, and numbering goes on from the last `D-` docket.
 
 The Mac Studio needs a hub of its own, with both set **before its first
-start**:
+start**. On a Mac with no `~/.config/wheelhouse/settings.json` yet:
 
 ```sh
 mkdir -p ~/.config/wheelhouse
@@ -47,9 +47,13 @@ printf '{"fleet": {"node": "studio", "prefix": "S"}}\n' > ~/.config/wheelhouse/s
 wh up
 ```
 
-A node id is 2 to 12 lowercase letters and digits, starting with a letter.
-Pick a short word, not the Mac's hostname. A prefix is one capital letter,
-never `F`: that's the fleet log's.
+If that file is there already, add the two keys to its `fleet` object
+instead: the command above would replace it.
+
+A node id is 2 to 12 lowercase letters and digits, starting with a letter,
+and not a word Wheelhouse uses itself, such as `local`, `hub` or `me`. Pick
+a short word, not the Mac's hostname. A prefix is one capital letter, never
+`F`: that's the fleet log's.
 
 <Aside type="caution">
   If the Mac Studio already ran a hub of its own, it has `D-` dockets, and it
@@ -88,8 +92,8 @@ never `F`: that's the fleet log's.
    ```
 
    It says whether it opens and which key it is, and writes nothing.
-   Compare the key with the one `wh fleet` shows on the MacBook Pro. Then
-   delete the copy from the Mac Studio.
+   Compare the key with the one `wh fleet` shows on the MacBook Pro, which
+   shows its first characters. Then delete the copy from the Mac Studio.
 
 </Steps>
 
@@ -156,9 +160,9 @@ Mac Studio's. So:
   an agent.** Type the code, or carry it across with Universal Clipboard.
 
 A code is good for 30 minutes, one add, and 20 wrong tries, and only while
-the Mac Studio's hub keeps running. A wrong code, wrong words, or a node id
-or prefix already in the fleet is refused, and nothing is written. Run `wh
-fleet join` again for a new code.
+the Mac Studio's hub keeps running. A wrong code, wrong words, a node id
+already in the fleet under another prefix, or a prefix another Mac has, is
+refused, and nothing is written. Run `wh fleet join` again for a new code.
 
 ## Choose what each Mac serves
 
@@ -167,7 +171,8 @@ Mac serves every repo's memory and nothing else: the other Mac sees none of
 its dockets or agents.
 
 Serve a repo's dockets with `fleet.serve`, in Settings → Hub → **Served to
-the fleet**, or from a shell:
+the fleet** (in Wheelhouse.app, Hub is under **Setup & Hub**), or from a
+shell:
 
 ```sh
 wh fleet repos --mine <your-github-login>
@@ -229,9 +234,10 @@ Mac](/fleet/answer/#your-phone-through-one-mac).
     Root key ed25519:<key id>…; fleet log 15 entries
     node mbp        D-  6 keys
     node studio     S-  6 keys
-    Serving: acme/*, memory:*
+    Serving: you/*, memory:*
     peer studio     https://<studio>.<tailnet>.ts.net  at journal 61  following
       answers each other's prompts (fleet.answer on both)
+    Writes to a peer's dockets: none
   ```
 
 - A note you write on an `S-` docket from the MacBook Pro shows on the Mac

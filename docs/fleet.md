@@ -852,9 +852,9 @@ Pro's hub, as it is today.
    Studio's agent dockets are served, so the MacBook Pro sees none of its
    agents and has nothing to answer. For the Studio's agents to show and be
    answered from the MacBook Pro, the Studio serves their repos: `wh fleet
-   repos --mine captjt` lists them, and `wh settings set fleet.serve
-   '["captjt/*","memory:*"]'` on the Studio serves every agent's docket
-   worked in a folder of a `captjt/…` repo (by the folder's remote, as
+   repos --mine OWNER` lists them, and `wh settings set fleet.serve
+   '["OWNER/*","memory:*"]'` on the Studio serves every agent's docket
+   worked in a folder of one of your repos (by the folder's remote, as
    "What each Mac serves" says). A folder that isn't a git repo with an
    `owner/name` remote is served only by `*`.
    **What `*` gives the MacBook Pro**: a copy of every docket the Studio
