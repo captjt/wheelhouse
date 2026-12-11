@@ -366,7 +366,7 @@ fn restore_root(file: &Path, check: bool) -> Result<()> {
         match fleet_root {
             Some(r) if r == keyid => println!("It's this fleet's root key."),
             Some(r) => bail!("it isn't this fleet's root key, {}", crate::team::roster::short(&r)),
-            None => println!("Compare it with Root key in wh fleet status on the Mac that holds it."),
+            None => println!("Compare it with the root key wh fleet shows on the Mac that holds it."),
         }
         return Ok(());
     }

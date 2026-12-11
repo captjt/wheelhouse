@@ -14,7 +14,7 @@ import {
   type StartApp,
 } from "./api";
 import { LinearPicker } from "./Linear";
-import { answerableThere, isOwnDocket } from "./fleet";
+import { answerableThere, isOwnDocket, macName } from "./fleet";
 import {
   IconActive,
   IconAgents,
@@ -46,7 +46,7 @@ import { attentionShown } from "./evidence";
 import { go, setTheme, useHub } from "./live";
 import { Kbd, Modal, useToast } from "./ui";
 import { WherePicker, lastHost, rememberFolder } from "./Where";
-import { onThisMac, usePane } from "./Pane";
+import { focusHere, usePane } from "./Pane";
 import { STATUSES, canStartAgent, startLabel } from "./views";
 import { inboxItems } from "./Inbox";
 
@@ -143,7 +143,7 @@ export function Palette({
           out.push({
             id: `fop-${it.key}-${o}`,
             group: "Needs you",
-            label: `${m.docket} on ${m.node} · ${m.subject || "a question"}: ${o}`,
+            label: `${m.docket} on ${macName(m.node)} · ${m.subject || "a question"}: ${o}`,
             keywords: `answer reply ${m.node} ${d.title}`,
             run: () => hub.replyThere(m, "", o),
           });
@@ -161,7 +161,7 @@ export function Palette({
     }
     if (context) {
       const d = context;
-      if (d.live && !d.live.stale && onThisMac())
+      if (d.live && !d.live.stale && focusHere(d))
         out.push({
           id: "rex",
           group: d.id,
@@ -190,7 +190,7 @@ export function Palette({
         out.push({
           id: "peek",
           group: d.id,
-          label: onThisMac() ? "Peek at pane" : "View pane",
+          label: focusHere(d) ? "Peek at pane" : "View pane",
           icon: <IconEye size={15} />,
           keywords: "screen terminal message send",
           run: () => pane.view(d.id),
@@ -475,9 +475,9 @@ export function Palette({
       {
         id: "set-runtimes",
         group: "Settings",
-        label: "Runtimes: Herdr, Rex",
+        label: "Runtimes: Rex, Herdr",
         icon: <IconSettings size={15} />,
-        keywords: "settings runtime herdr rex terminal",
+        keywords: "settings runtime rex herdr terminal",
         run: () => go("/settings/runtimes"),
       },
       {

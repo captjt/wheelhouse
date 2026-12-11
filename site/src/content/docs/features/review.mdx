@@ -7,7 +7,7 @@ import { Aside, Steps } from "@astrojs/starlight/components";
 import Shot from "../../../components/Shot.astro";
 
 A PR that requests you by name, in a repo your review config lists, becomes one
-**Review docket** for its whole life. Agents review it in Rex or Herdr, a
+**Review docket** for its whole life. Agents review it in Rex, a
 checker checks their findings, and you decide what gets posted. The review
 posts from your GitHub account.
 
@@ -95,7 +95,8 @@ PATH. Claude Code is the one most tested in live rounds so far.
    working copy isn't touched.
 
 2. **Reviewers.** One to four agents, each blind to the others, each in its own
-   pane of the `wheelhouse-reviews` session (a tab per PR, in Rex or Herdr).
+   pane of the `wheelhouse-reviews` session (a tab per PR, in Rex, or in Herdr
+   if you [open new agents there](/concepts/runtimes/#where-new-agents-open)).
    `gh` is signed out in their panes. Each writes a draft review and a report.
 
 3. **Checker.** A fresh agent merges the drafts, checks every finding, notes

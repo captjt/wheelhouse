@@ -61,6 +61,24 @@ export function penAway(d: { writer?: string | null; written_here?: boolean }): 
   return d.written_here === false && typeof d.writer === "string" && d.writer ? d.writer : null;
 }
 
+/**
+ * What a message to an agent in `state` does, on docket `d`: it's sent, or
+ * queued for the turn's end, or, to an agent at work on another Mac (its
+ * pen is there), it waits: that Mac's hub takes one from here only between
+ * turns, never queued (Send now still steers an agent that takes it).
+ */
+export function composeMode(
+  state: string | null | undefined,
+  d: { writer?: string | null; written_here?: boolean },
+): "send" | "queue" | "wait" {
+  if (state !== "working" && state !== "starting" && state !== "blocked") return "send";
+  return penAway(d) ? "wait" : "queue";
+}
+
+/** The box's hint while it waits, for an agent at work on `node`. */
+export const waitsWords = (app: string, node: string): string =>
+  `${app} is busy on ${macName(node)}: message it when its turn ends`;
+
 /** A node's name to show: the Mac's own name as the hub has it ("MacBook Pro"), else its node id. Display only. */
 export const macName = (node: string): string => (node ? (names.get(node) ?? node) : "The other Mac");
 
@@ -144,11 +162,16 @@ export function nodeOfDocket(
   return presence?.find((p) => p.prefix === d.prefix)?.node ?? null;
 }
 
-/** "studio asleep" or "waiting on studio (asleep)": how an item on a Mac that isn't heard from is labelled. */
+/** "Mac Studio asleep" or "waiting on Mac Studio (asleep)": how an item on a Mac that isn't heard from is labelled, by the Mac's name. */
 export const asleepBadge = (node?: string | null): string =>
-  `${node || "Other Mac"} asleep`;
+  `${node ? macName(node) : "Other Mac"} asleep`;
 export const waitingOn = (node?: string | null): string =>
-  `waiting on ${node || "the other Mac"} (asleep)`;
+  `waiting on ${node ? macName(node) : "the other Mac"} (asleep)`;
+
+/** The banner on a docket another Mac writes: "on Mac Studio's pen". */
+export const penBanner = (node: string): string => `on ${macName(node)}'s pen`;
+/** The button that passes a docket's pen: "Hand to Mac Studio". */
+export const handTo = (node: string): string => `Hand to ${macName(node)}`;
 
 /** An Inbox key for another Mac's item: never one of this hub's (`m12`, `rv:…`). */
 export const fleetMessageKey = (

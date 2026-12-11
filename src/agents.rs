@@ -1021,14 +1021,16 @@ pub fn pane_on(core: &Core, st: &crate::record::fold::DocketState, want: Option<
 pub fn peer_refusal(core: &Core, home: &str, docket: &str) -> String {
     let url = crate::fleet::store::peers(core.store.conn()).unwrap_or_default().into_iter().find(|p| p.node == home).map(|p| p.url);
     let at = url.filter(|u| u.starts_with("https://") && !u.chars().any(char::is_control)).map(|u| format!(", {u}")).unwrap_or_default();
+    let name = crate::fleet::link::peer_name(core, home);
     if crate::fleet::answer::takes_answers(core, home) {
         return format!(
-            "{docket} is {home}'s: from this Mac, its agents take Approve, Deny, a question's answers and messages; for anything else, use {home}'s Wheelhouse app{at}"
+            "{docket} is {name}'s: from this Mac, its agents take Approve, Deny, a question's answers and messages; for anything else, use {name}'s Wheelhouse app{at}"
         );
     }
+    // The setting takes node ids: this Mac's, as it's written there.
     let me = core.fleet.node().unwrap_or("this Mac");
     format!(
-        "{docket} is {home}'s: its agents run there, so its prompts are answered and its panes typed into from {home}'s Wheelhouse app{at}, not this Mac's. To answer them here too, add {me} to fleet.answer in {home}'s settings"
+        "{docket} is {name}'s: its agents run there, so its prompts are answered and its panes typed into from {name}'s Wheelhouse app{at}, not this Mac's. To answer them here too, add {me} to fleet.answer in {name}'s settings"
     )
 }
 

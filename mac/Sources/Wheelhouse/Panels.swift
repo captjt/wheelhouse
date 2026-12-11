@@ -305,7 +305,7 @@ struct InboxFilter: Equatable {
     static func facets(from items: [InboxItem], tasks: [BuildTask] = []) -> (repos: [String], sessions: [String], runtimes: [String]) {
         let repos = Array(Set(items.compactMap { repo(of: $0, tasks: tasks) })).sorted()
         let sessions = Array(Set(items.compactMap { session(of: $0) })).sorted()
-        let runtimes = Array(Set(items.compactMap { runtime(of: $0) })).sorted()
+        let runtimes = Array(Set(items.compactMap { runtime(of: $0) })).sorted { ($0 == "Rex" ? 0 : 1, $0) < ($1 == "Rex" ? 0 : 1, $1) }
         return (repos, sessions, runtimes)
     }
 }
@@ -896,7 +896,7 @@ struct FleetMessageCard: View {
             if m.cut { Text("Cut short here: read it whole on \(m.node).").font(.system(size: 11.5)).foregroundStyle(K.muted) }
             if m.away { Text("\(Fleet.waitingOn(m.node)): you can answer once it's back.").font(.system(size: 11.5)).foregroundStyle(K.muted) }
             if !m.away, !m.answers {
-                Text("\(m.node) doesn't take this Mac's answers: answer it on \(m.node), or add this Mac to fleet.answer in its settings.")
+                Text("\(macName(m.node)) doesn't take this Mac's answers: answer it on \(macName(m.node)), or add this Mac to fleet.answer in its settings.")
                     .font(.system(size: 11.5))
                     .foregroundStyle(K.muted)
                     .fixedSize(horizontal: false, vertical: true)

@@ -2,6 +2,7 @@ import { forwardRef, memo, useEffect, useImperativeHandle, useLayoutEffect, useM
 import { agentLabel, agentOfEntry, appName, entryBlock, get, liveAgents, paneRuntime, post, pressNonce, runtimeOf, runtimeTitle, staleAnswerReason, staleReason, type Docket, type DocketAgent, type EntryView, type Live } from "./api";
 import { AppAvatar, IconDown, IconFile, IconSend, IconTerminal, LiveIcon, liveWord } from "./icons";
 import { agoLong, stamp, useClock, useHub } from "./live";
+import { composeMode, penAway, waitsWords } from "./fleet";
 import { MessageCard } from "./Messages";
 import { commentPlace } from "./diffview";
 import { AnswerButtons, StaleChip, usePane } from "./Pane";
@@ -322,7 +323,11 @@ export const ChatView = forwardRef<
   const state = tl?.state;
   const reason = staleReason(hub.state, tl);
   const canSend = !!tl && state !== "error" && !reason;
-  const willQueue = state === "working" || state === "starting" || state === "blocked";
+  const mode = composeMode(state, d);
+  const willQueue = mode === "queue";
+  // At work on another Mac: its hub takes a message from here only between turns.
+  const waits = mode === "wait";
+  const away = penAway(d);
 
   // What you sent shows at once, until the record has it.
   const pending = sent.filter((t) => !items.some((i) => i.t === "you" && i.text.trim() === t.trim()) && !queued.some((q) => q.body.trim() === t.trim()));
@@ -343,11 +348,11 @@ export const ChatView = forwardRef<
 
   // While it works: Enter queues it for the turn's end; Send now (⌘⇧↩)
   // steers the running turn, for an agent that reads it at its next step.
-  const showSteer = willQueue && state !== "blocked" && !!tl?.steer;
+  const showSteer = (willQueue || waits) && state !== "blocked" && !!tl?.steer;
   const canSteer = showSteer && canSend;
   const send = (steer = false) => {
     const t = text.trim();
-    if (!t || busy || !canSend || (steer && !canSteer)) return;
+    if (!t || busy || !canSend || (steer ? !canSteer : waits)) return;
     setBusy(true);
     post<{ ok: boolean; queued?: number; steered?: boolean }>(`/api/dockets/${d.id}/send`, { text: t, queue: true, steer, block: target?.block, nonce: pressNonce() }).then(
       (r) => {
@@ -458,7 +463,7 @@ export const ChatView = forwardRef<
             )}
             {showSteer && (
               <>
-                <span className="muted small">Enter queues</span>
+                <span className="muted small">{waits ? "Send now steers it" : "Enter queues"}</span>
                 <span className="spacer" />
                 <button className="chat-steer" disabled={!text.trim() || busy || !canSteer} onClick={() => send(true)} title={reason ?? `Send now: ${app} reads it at its next step, without waiting for the turn to end (⌘⇧↩)`}>
                   Send now
@@ -477,7 +482,9 @@ export const ChatView = forwardRef<
                 ? `${app} isn't running`
                 : state === "error"
                   ? `${app} stopped with an error`
-                  : willQueue
+                  : waits && away
+                    ? waitsWords(app, away)
+                    : willQueue
                     ? `Queue for ${app}…`
                     : state === "done"
                       ? `Reply to ${app}…`
@@ -502,7 +509,7 @@ export const ChatView = forwardRef<
               }
             }}
           />
-          <button className="chat-send" disabled={!text.trim() || busy || !canSend} onClick={() => send()} aria-label={willQueue ? "Queue it" : "Send"} title={reason ?? (willQueue ? `Queue it: it goes in when ${app}'s turn ends (↩)` : `Send to ${app}`)}>
+          <button className="chat-send" disabled={!text.trim() || busy || !canSend || waits} onClick={() => send()} aria-label={willQueue ? "Queue it" : "Send"} title={reason ?? (willQueue ? `Queue it: it goes in when ${app}'s turn ends (↩)` : `Send to ${app}`)}>
             <IconSend size={18} />
           </button>
         </div>

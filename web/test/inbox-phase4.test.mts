@@ -284,7 +284,7 @@ test("filterInboxItems filters by repo, session, and runtime, and inboxFacets de
   assert.deepEqual(inboxFacets(items), {
     repos: ["alpha", "beta", "org/gamma"],
     sessions: ["personal", "work"],
-    runtimes: ["herdr", "rex"],
+    runtimes: ["rex", "herdr"],
   });
 
   assert.deepEqual(

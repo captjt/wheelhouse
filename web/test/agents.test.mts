@@ -2,7 +2,7 @@
 // which agent an entry was.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { agentLabel, agentOfEntry, agentsOn, appName, appOfName, entryBlock, groupAgents, liveAgents, startAppFor, startApps, type Docket, type DocketAgent, type HubAgent, type Live } from "../src/api.ts";
+import { agentLabel, agentOfEntry, leftWords, agentsOn, appName, appOfName, entryBlock, groupAgents, liveAgents, startAppFor, startApps, type Docket, type DocketAgent, type HubAgent, type Live } from "../src/api.ts";
 
 const live = (block: string, state: string): Live => ({ block, state, app: "claude-code", rex_session: "wheelhouse", pane: block });
 const agent = (block: string, o: Partial<DocketAgent> = {}): DocketAgent => ({
@@ -82,4 +82,13 @@ test("agents group with what needs you first", () => {
   assert.deepEqual(bySession[0][1].map((x) => x.block), ["b3", "b4", "b7"]);
   assert.deepEqual(bySession[1][1].map((x) => x.block), ["b2", "b6", "b1", "b5"], "same rank keeps the hub's order");
   assert.deepEqual(groupAgents([], "docket"), []);
+});
+
+test("an agent that left with no reason just left", () => {
+  // The hub writes "left" when wh leave gives none.
+  assert.equal(leftWords("left"), "left");
+  assert.equal(leftWords(""), "left");
+  assert.equal(leftWords(null), "left");
+  assert.equal(leftWords(" going on on the Mac Studio "), "left: going on on the Mac Studio");
+  assert.equal(leftWords("joined D-4"), "left: joined D-4");
 });

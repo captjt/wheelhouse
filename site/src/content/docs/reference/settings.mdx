@@ -6,6 +6,7 @@ description: Every setting in both apps, from one registry, live everywhere. Sta
 import { Aside } from "@astrojs/starlight/components";
 import Shot from "../../../components/Shot.astro";
 import Shots from "../../../components/Shots.astro";
+import Experimental from "../../../components/Experimental.astro";
 
 Settings is in both apps: ⌘, in Wheelhouse.app or the web app (or `G` then `S`),
 and `wh settings` in a terminal. Every control in both apps comes from one
@@ -73,8 +74,22 @@ sentence worked out from your config:
 | **Costs** | Custom token prices for Recap, in US dollars per million tokens |
 | **Setup** | Linear and Anthropic keys in the Keychain, Claude Code and Antigravity hooks, the agent skill, Tailscale publishing, and live agent panes. In Wheelhouse.app, this is **Setup & Hub** |
 | **Lua & files** | Read-only viewer for `review.lua` and `build.lua`, backup history and restore, and the one-time move from `review.lua` to `settings.json` |
-| **Hub** | Read-only environment settings for the hub process (`WH_HTTP`, `WH_TAILNET`, `WH_SOCKET`, paths, and tool paths) |
+| **Hub** | This Mac's place in a [fleet of two Macs](#two-macs) <Experimental of="fleet" tag />, and read-only environment settings for the hub process (`WH_HTTP`, `WH_TAILNET`, `WH_SOCKET`, paths, and tool paths) |
 | **Display** | Per-device defaults for layout, grouping, ordering, density, font size, visible row fields, landing view, and phone tabs |
+
+### Two Macs
+
+Under **Hub**, for [two paired Macs](/fleet/overview/) <Experimental of="fleet" tag />. Set them on each Mac.
+
+| Key | Label | Default | What it does |
+| --- | --- | --- | --- |
+| `fleet.node` | Node id | unset | This Mac's id in the fleet, such as `mbp` or `studio`: 2 to 12 lowercase letters and digits, starting with a letter, and not `local`, `hub`, `me` or another word Wheelhouse uses. In every entry it signs, so it's for life. Takes effect when the hub starts again |
+| `fleet.prefix` | Docket prefix | unset, which means `D` | The capital letter this Mac numbers its dockets under. Never `F`. A new Mac's hub needs it, with `fleet.node`, before its first start. For life; takes effect when the hub starts again |
+| `fleet.serve` | Served to the fleet | `["memory:*"]` | Which of this Mac's dockets the other Mac copies, read only: `memory:*`, `memory:owner/name`, `owner/name`, `owner/*`, or `*`. Empty, only the fleet log goes. See [what each Mac serves](/fleet/pair/#choose-what-each-mac-serves) |
+| `fleet.answer` | Answered from | `[]` | The other Mac, by node id, that may answer this Mac's agents' prompts, read their screens and type to them, on the dockets it serves it |
+| `fleet.phone_origin` | Phone through | unset | The Mac, by node id, whose hub pushes to your phone for both Macs. Set the same on both. See [your phone through one Mac](/fleet/answer/#your-phone-through-one-mac) |
+
+`fleet.serve`, `fleet.answer` and `fleet.phone_origin` take effect at once.
 
 ### Build's gates
 

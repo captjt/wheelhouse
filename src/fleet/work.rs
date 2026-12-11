@@ -459,13 +459,17 @@ pub async fn receive(shared: &Shared, from: &str, docket: &str, m: &Meta) -> Res
     let _ = std::fs::remove_file(&file);
     let (path, branch, back) = r?;
     note(&shared.lock(), docket, "took", &path, &branch, from, m)?;
-    let was = m.branch.as_deref().map(|b| format!(" ({b} on {from})")).unwrap_or_default();
+    Ok(taken_words(docket, &path, &branch, from, m.branch.as_deref(), back, &crate::paths::home().to_string_lossy()))
+}
+
+/// Where a docket's work went in, said on its record: the worktree as
+/// `~/…` under `home` (this Mac's), as the record keeps agents' folders,
+/// never the account's name. `back`: into the worktree this Mac handed off.
+fn taken_words(docket: &str, path: &Path, branch: &str, from: &str, was: Option<&str>, back: bool, home: &str) -> String {
+    let path = crate::paths::tilde_in_home(&path.to_string_lossy(), home);
+    let was = was.map(|b| format!(" ({b} on {from})")).unwrap_or_default();
     let on = if branch.is_empty() { "detached".to_string() } else { format!("on {branch}") };
-    Ok(if back {
-        format!("{docket}'s work is back in {}, {on}, brought up to {from}'s{was}", path.display())
-    } else {
-        format!("{docket}'s work is in {} {on}{was}", path.display())
-    })
+    if back { format!("{docket}'s work is back in {path}, {on}, brought up to {from}'s{was}") } else { format!("{docket}'s work is in {path} {on}{was}") }
 }
 
 /// The git half of [`receive`], on this Mac's own clone: the bundle's one
@@ -827,7 +831,8 @@ pub async fn arrived(shared: Shared, p: Pending) -> String {
     say!("fleet: {said}");
     if tell
         && core.writable(&docket)
-        && let Err(e) = core.append(&docket, "note", &crate::hub::Who::Hub, Some(said.clone()), json!({ "via": "pen" }))
+        // Why it failed may name a folder (git says where): `~/…` on the record.
+        && let Err(e) = core.append(&docket, "note", &crate::hub::Who::Hub, Some(crate::paths::tilde_in(&said)), json!({ "via": "pen" }))
     {
         say!("fleet: couldn't note {docket}'s work: {e:#}");
     }
@@ -868,6 +873,21 @@ pub async fn retry_now(shared: &Shared, docket: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_note_names_the_worktree_from_home_never_the_account() {
+        let home = "/Users/you";
+        let fresh = taken_words("D-12", Path::new("/Users/you/code/api-D-12"), "wh/D-12", "mbp", Some("feat/retries"), false, home);
+        assert_eq!(fresh, "D-12's work is in ~/code/api-D-12 on wh/D-12 (feat/retries on mbp)");
+        let back = taken_words("D-12", Path::new("/Users/you/code/api"), "feat/retries", "studio", Some("wh/D-12"), true, home);
+        assert_eq!(back, "D-12's work is back in ~/code/api, on feat/retries, brought up to studio's (wh/D-12 on studio)");
+        // Outside the home folder, a path is as it is; detached, it says so.
+        let elsewhere = taken_words("S-3", Path::new("/Volumes/work/api-S-3"), "", "mbp", None, false, home);
+        assert_eq!(elsewhere, "S-3's work is in /Volumes/work/api-S-3 detached");
+        for said in [&fresh, &back] {
+            assert!(!said.contains("/Users/"), "{said}");
+        }
+    }
 
     /// Where the bundle `m` names is kept (none, when there's nothing to carry).
     fn file_of(d: &str, m: &Meta) -> PathBuf {

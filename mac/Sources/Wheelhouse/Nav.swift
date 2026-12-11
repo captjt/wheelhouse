@@ -375,7 +375,7 @@ enum Keymap {
         Entry(scope: .inbox, key: "J / ↓", binding: "j", action: "Next row", guardNote: nil, undoSeconds: nil),
         Entry(scope: .inbox, key: "K / ↑", binding: "k", action: "Previous row", guardNote: nil, undoSeconds: nil),
         Entry(scope: .inbox, key: "↩", binding: "Enter", action: "Open selected docket", guardNote: nil, undoSeconds: nil),
-        Entry(scope: .inbox, key: "O", binding: "o", action: "Open in Herdr / Rex", guardNote: "disabled if stale", undoSeconds: nil),
+        Entry(scope: .inbox, key: "O", binding: "o", action: "Open in Rex / Herdr", guardNote: "disabled if stale", undoSeconds: nil),
         Entry(scope: .inbox, key: "A", binding: "a", action: "Approve selected prompt", guardNote: "disabled if stale", undoSeconds: nil),
         Entry(scope: .inbox, key: "X", binding: "x", action: "Deny selected prompt", guardNote: "5-second undo", undoSeconds: undoSeconds),
         Entry(scope: .inbox, key: "R", binding: "r", action: "Reply to selected item", guardNote: nil, undoSeconds: nil),
@@ -386,7 +386,7 @@ enum Keymap {
         // Docket
         Entry(scope: .docket, key: "J / K", binding: "j/k", action: "Next / previous docket in list", guardNote: nil, undoSeconds: nil),
         Entry(scope: .docket, key: "Esc", binding: "Escape", action: "Back to list", guardNote: nil, undoSeconds: nil),
-        Entry(scope: .docket, key: "O", binding: "o", action: "Open in Herdr / Rex", guardNote: "disabled if stale", undoSeconds: nil),
+        Entry(scope: .docket, key: "O", binding: "o", action: "Open in Rex / Herdr", guardNote: "disabled if stale", undoSeconds: nil),
         Entry(scope: .docket, key: "R", binding: "r", action: "Focus reply / composer", guardNote: nil, undoSeconds: nil),
         Entry(scope: .docket, key: "⇧R", binding: "R", action: "Rename docket", guardNote: nil, undoSeconds: nil),
         Entry(scope: .docket, key: "S", binding: "s", action: "Change status menu", guardNote: nil, undoSeconds: nil),

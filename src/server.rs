@@ -457,7 +457,10 @@ async fn state(State(shared): State<Shared>, axum::extract::Query(q): axum::extr
         // What waits on you in each peer's Inbox, on the dockets it serves this Mac.
         ("fleet_items", crate::fleet::presence::items(&core)),
     ];
-    let fleet = core.fleet.json();
+    let mut fleet = core.fleet.json();
+    // Each Mac's name, as both apps show it ("on Mac Studio's pen"): a
+    // peer's as its hello said, this Mac's its computer name, else the node id.
+    fleet["names"] = Value::Object(crate::fleet::link::mac_names(&core));
     drop(core);
     // Off the hub's lock: what changed, and the answer's text.
     for (k, v) in &parts {

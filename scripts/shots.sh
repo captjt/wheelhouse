@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Take only the screenshots you name, by their names in docs/images
 # (without .png), globs welcome: the web app's, Wheelhouse.app's (mac-*),
-# the Teams ones (team-*, phone-team-*, mac-team-*) and the social card
+# the Teams ones (team-*, phone-team-*, mac-team-*), the two-Mac ones
+# (fleet-*, phone-fleet-*, mac-fleet-*) and the social card
 # (social-preview). The rest of docs/images stays as it is.
 #
 # A world `just shots-serve` keeps is shot from again, in seconds (after
@@ -27,15 +28,16 @@ case $1 in -h | --help) usage; exit 0 ;; esac
 
 main_names=$("$here/screenshots.sh" --names)
 team_names=$("$here/team-screenshots.sh" --names)
+fleet_names=$("$here/fleet-screenshots.sh" --names)
 dry=""
 if [ "$1" = -n ]; then dry=1; shift; [ $# -gt 0 ] || { usage >&2; exit 2; }; fi
 if [ "$1" = -l ] || [ "$1" = --list ]; then
-  printf '%s\n%s\n' "$main_names" "$team_names"
+  printf '%s\n%s\n%s\n' "$main_names" "$team_names" "$fleet_names"
   exit 0
 fi
 
 # Which shots each name takes, by world and kind: comma-separated lists.
-main_web="" main_mac="" team_web="" team_mac=""
+main_web="" main_mac="" team_web="" team_mac="" fleet_web="" fleet_mac=""
 add() { # list-var item: append, once
   local cur=${!1}
   case ",$cur," in *",$2,"*) return 0 ;; esac
@@ -64,11 +66,20 @@ for pat in "$@"; do
       *) add team_web "$n" ;;
     esac
   done <<<"$team_names"
+  while IFS= read -r n; do
+    # shellcheck disable=SC2254
+    case $n in $pat) ;; *) continue ;; esac
+    hit=1
+    case $n in
+      mac-fleet-*) add fleet_mac pen ;;
+      *) add fleet_web "$n" ;;
+    esac
+  done <<<"$fleet_names"
   [ -n "$hit" ] || { echo "no shot is called \"$pat\" (scripts/shots.sh -l lists them)" >&2; exit 2; }
 done
 set +f
 if [ -n "$dry" ]; then
-  printf 'web:        %s\nmac:        %s\nteams web:  %s\nteams mac:  %s\n' "${main_web:--}" "${main_mac:--}" "${team_web:--}" "${team_mac:--}"
+  printf 'web:        %s\nmac:        %s\nteams web:  %s\nteams mac:  %s\nfleet web:  %s\nfleet mac:  %s\n' "${main_web:--}" "${main_mac:--}" "${team_web:--}" "${team_mac:--}" "${fleet_web:--}" "${fleet_mac:--}"
   exit 0
 fi
 
@@ -86,4 +97,8 @@ fi
 if [ -n "$team_web$team_mac" ]; then
   echo "making the Teams world"
   SHOTS="${team_web:-none}" MAC_SHOTS="${team_mac:-none}" "$here/team-screenshots.sh"
+fi
+if [ -n "$fleet_web$fleet_mac" ]; then
+  echo "making the two-Mac world"
+  SHOTS="${fleet_web:-none}" MAC_SHOTS="${fleet_mac:-none}" "$here/fleet-screenshots.sh"
 fi

@@ -1,0 +1,175 @@
+---
+title: How it stays correct
+description: What each Mac checks before it keeps what the other sent, what the other Mac may and may not do here, what happens when something goes wrong, and the limits of a fleet today.
+---
+
+import { Aside, CardGrid, LinkCard } from "@astrojs/starlight/components";
+import Experimental from "../../../components/Experimental.astro";
+
+<Experimental of="fleet" />
+
+Two hubs, two records, no server between them. This page says what keeps
+them in step, and what neither Mac takes on the other's word.
+
+## Every entry is signed and checked
+
+Each Mac signs what it writes with its own keys, and the
+[fleet log](/fleet/overview/#words-this-section-uses), `F-0`, lists every
+Mac and its keys, signed by the root key. Before a Mac keeps anything the
+other sent, it checks:
+
+- **The signature**, against the keys the fleet log says that Mac had at the
+  time, and with the role the key has: an agent's key signs as that agent,
+  never as you.
+- **Whose docket it is.** An entry on an `S-` docket must come from the
+  Mac that numbers `S-`, signed by its key, under its name.
+- **The chain.** Each docket is one chain of entries, each naming the one
+  before. A gap is fetched again; nothing is taken out of order.
+
+Every request between the two hubs is signed too, over who it's to, what it
+asks and when. One more than 5 minutes off the receiving Mac's clock, or
+one seen before, is refused. A clock that far off is said in Attention, on
+both Macs.
+
+`wh verify`, on either Mac, checks every docket it holds, the other Mac's
+included, against the fleet log's keys, and the fleet log against the root
+key.
+
+## Only what you serve leaves a Mac
+
+A Mac sends the other only the dockets [it serves](/fleet/pair/#choose-what-each-mac-serves),
+and the files their entries name. It sends only what it wrote itself, never
+what it holds of the other's. Its settings, its keys, and its Teams
+workspaces' dockets never go.
+
+What's served is the whole docket: prompts, turns, notes, attached files.
+Choose `fleet.serve` as you would choose where a repo's code may live.
+
+## One writer per docket
+
+The [pen](/fleet/pen/) says which Mac writes a docket. Both stores refuse an
+entry written by a Mac that didn't hold the docket's pen at its place, and
+`wh verify` checks each one. So the two Macs never write the same docket at
+once, and a docket's record is one chain whichever Mac wrote each entry.
+
+Everything here that would write the other Mac's docket (a status, a title,
+a claim, a Build) is refused, naming the Mac.
+
+## What the other Mac may do here
+
+Only these, and only on the dockets this Mac serves it:
+
+- **Write a note**, or **send a message** to an agent there. This Mac's hub
+  writes it, as itself, saying who sent it on the other Mac. A message never
+  goes to you here, and a reply reaches only the pane that sent the message.
+- **Answer an agent's prompt, read its screen, or type to it**, only when
+  this Mac's `fleet.answer` names it. See [How an answer gets
+  there](/fleet/answer/#how-an-answer-gets-there).
+- **Ask for a docket's pen**, when you ask for it there. Never from under an
+  agent working the docket here: that you hand over only at this Mac.
+
+It can't start an agent here, or approve anything Wheelhouse itself asks
+(a Build's "Build it?"). Who sent an answer is the other Mac's word: its hub
+signs the request, and its apps answer as you.
+
+### No commands from the other Mac
+
+A message from the other Mac can't start with a character an agent acts on
+rather than reads:
+
+| Starts with | Claude Code | Codex | Antigravity | Pi |
+| --- | --- | --- | --- | --- |
+| `!` | a shell command | a shell command | a shell command | a shell command |
+| `/` | its commands (`/clear`, `/compact`) | its commands | its commands | its commands |
+| `#` | a line for its memory | | | |
+
+Nor can it pass as one of this Mac's own messages to its agents. Text with
+anything in it that doesn't show is refused, and the screen comes back as
+text only.
+
+## Memory from either Mac
+
+Each Mac writes its own memory, and recalls both Macs'. A memory from the
+other Mac says where it came from: `(gotcha, S-9#3, studio, agent)` is entry
+3 of the Mac Studio's docket S-9, kept by an agent there. What a memory may
+replace follows the kind of key that signed it, not what it says, so an
+agent on either Mac can't overrule what you wrote. Two versions written
+apart are both handed out, and shown in the Inbox, until you keep one. See
+[Memory on two Macs](/features/memory/#on-two-macs).
+
+## When something goes wrong
+
+| What | What happens |
+| --- | --- |
+| The other Mac is asleep | Its items stay, greyed, for up to 12 hours. Answers, notes and messages to it fail at once, and nothing is sent |
+| A docket's chain forked: another entry where one is held | That docket stops being followed, said in Attention. The rest goes on |
+| The fleet log forked, or went back | Nothing more is taken from the Mac that writes it, said in Attention on every pass, until it's put right |
+| Different Wheelhouse builds | Said in Attention. A different protocol stops following until both Macs run the same build |
+| A key or Mac revoked on the fleet log | Nothing more it signed is taken in. What was taken before stands, and verifies |
+
+### For troubleshooting
+
+You won't need these day to day:
+
+| Command | Does |
+| --- | --- |
+| `wh fleet` | The fleet, each Mac and its keys, each peer: reached or not, its clock, what's stopped |
+| `wh fleet sync` | Ask the other Mac for what's new, now, rather than at the next pass |
+| `wh fleet follow DOCKET NODE` | Follow a docket this Mac stopped following (a fork) again, from what it holds |
+
+## Losing a Mac
+
+**The Mac that doesn't hold the root key.** Revoke it from the one that
+does: its pens come home. See [If the Mac holding the pen is
+gone](/fleet/pen/#if-the-mac-holding-the-pen-is-gone).
+
+**Only the root key's file.** Put it back from your backup, on that same
+Mac: `wh fleet restore-root FILE`, then `wh down && wh up`.
+
+**The Mac that holds the root key.** The other Mac goes on alone: it keeps
+its dockets and its copy of the lost Mac's, read only, and `wh verify`
+checks them. Nothing more can change in the fleet: no Mac added or
+revoked. The backup can't make the other Mac the root: it puts the key back
+only on the Mac that made the fleet. A docket whose pen the lost Mac held
+stays read only, since only the root can revoke it, and `wh fleet leave`
+is refused, so the other Mac stays in the fleet, alone. A new Mac starts a
+fleet of its own.
+
+## Leaving a fleet
+
+`wh fleet leave` stops following the other Mac. What this Mac holds of its
+dockets stays, read only. `wh fleet leave --drop` also takes those dockets
+out of this Mac's store, and keeps its own whole.
+
+Both are refused while a pen is away, in either direction: bring it back
+first (`wh pen ask`, `wh pen give`), or revoke a Mac that's gone.
+
+## Limits today
+
+- **Two Macs.** A Mac serves only what it wrote, so a third would have to
+  follow each of the others, and that isn't built.
+- **A Mac added after one was revoked** doesn't get what the revoked Mac
+  wrote on a docket under its pen: it follows that docket up to there, and
+  stops, naming the Mac that wrote the rest.
+- **The root key stays on the Mac that made the fleet.** Its backup can't
+  move the fleet to another Mac.
+- **A revoked key's dates are its own.** What a key signed before it was
+  revoked stands, and "before" is the date the key itself signed. A Mac
+  that already has the revocation takes nothing more from it.
+- **Answers go one hop, live.** Nothing is queued for a Mac that's asleep.
+- **When the pen comes back**, an edit made in the worktree it left, in the
+  moment between Wheelhouse's last look and its write, would be written over.
+  The worktree was handed off, so you shouldn't be editing it.
+- **A hub that starts before Tailscale** (after a power cut, say) can answer
+  the other Mac, and your phone, with "Wheelhouse doesn't know its owner yet"
+  until you restart it: `wh down && wh up`.
+
+<Aside type="note" title="What's next">
+  Starting an agent on the other Mac, and the Mac Studio running Review and
+  Build for both Macs, are planned. A third Mac isn't yet.
+</Aside>
+
+<CardGrid>
+  <LinkCard title="Security" description="What Wheelhouse protects, on one Mac or two." href="/reference/security/#two-macs" />
+  <LinkCard title="The wh CLI" description="Every fleet and pen command." href="/reference/cli/#two-macs" />
+</CardGrid>

@@ -31,27 +31,27 @@ test("a pane id names its runtime and Open label follows the pane, falling back 
   assert.equal(paneRuntime({ agent: { app: "codex", host: "local", block: "herdr:t2h", rex_session: "wheelhouse", pane: "D-1" } }), "Herdr");
   assert.equal(paneRuntime({ live: { block: "herdr:t2h", runtime: "herdr", app: "codex", state: "idle", rex_session: "s", pane: "p" } }), "Herdr");
   assert.equal(paneRuntime({ live: { block: "block:01a2", runtime: "rex", app: "claude-code", state: "idle", rex_session: "s", pane: "p" } }), "Rex");
-  assert.equal(paneRuntime(null), "Herdr");
-  assert.equal(openLabel(null), "Open in Herdr");
+  assert.equal(paneRuntime(null), "Rex");
+  assert.equal(openLabel(null), "Open in Rex");
   assert.equal(openLabel({ agent: { app: "claude-code", host: "local", block: "block:01a2", rex_session: "s", pane: "p" } }), "Open in Rex");
   assert.equal(openLabel({ agent: { app: "claude-code", host: "local", block: "herdr:t1", rex_session: "s", pane: "p" } }), "Open in Herdr");
   assert.equal(openLabel(null, "block:01a2"), "Open in Rex");
   assert.equal(openLabel(null, "herdr:t9"), "Open in Herdr");
 });
 
-test("new agents open where the hub says, Herdr first and as fallback", () => {
+test("new agents open where the hub says, and in Rex when it says nothing", () => {
   assert.equal(spawnRuntime({ runtimes: [rex({ spawn: false }), herdr({ spawn: true })] }), "Herdr");
-  assert.equal(spawnRuntime({}), "Herdr");
-  assert.equal(followedRuntimes({ runtimes: [rex(), herdr()] }), "Herdr and Rex");
+  assert.equal(spawnRuntime({}), "Rex");
+  assert.equal(followedRuntimes({ runtimes: [rex(), herdr()] }), "Rex and Herdr");
   assert.equal(followedRuntimes({ runtimes: [rex(), herdr({ connected: false })] }), "Rex");
   assert.deepEqual(
     orderRuntimes([rex(), herdr()]).map((r) => r.name),
-    ["herdr", "rex"],
+    ["rex", "herdr"],
   );
 });
 
 test("the footer lists every lost runtime with its agents, and stays calm about uninstalled ones", () => {
-  assert.deepEqual(connLine({ rex: off, runtimes: [rex(), herdr()] }), { ok: true, text: "Herdr · Rex", title: "Following Herdr and Rex" });
+  assert.deepEqual(connLine({ rex: off, runtimes: [rex(), herdr()] }), { ok: true, text: "Rex · Herdr", title: "Following Rex and Herdr" });
   assert.deepEqual(connLine({ rex: off, runtimes: [rex(), herdr({ connected: false, installed: false, agents: 0 })] }), {
     ok: true,
     text: "Following Rex",
@@ -69,14 +69,14 @@ test("the footer lists every lost runtime with its agents, and stays calm about 
     lostRuntimes({ runtimes: [rex(), herdr({ connected: false, agents: 3, error: "Herdr isn't running" })] }),
     [{ name: "herdr", title: "Herdr", agents: 3, text: "Herdr lost · 3 agents", detail: "Herdr isn't running · 3 agents" }],
   );
-  // Both lost with agents: names both, Herdr first.
+  // Both lost with agents: names both, Rex first.
   const bothLost = connLine({
     rex: off,
     runtimes: [rex({ connected: false, agents: 2, error: "Rex isn't running" }), herdr({ connected: false, agents: 1, error: "Herdr isn't running" })],
   });
   assert.equal(bothLost.ok, false);
-  assert.equal(bothLost.text, "Herdr lost · 1 agent; Rex lost · 2 agents");
-  assert.equal(bothLost.title, "Herdr isn't running · 1 agent; Rex isn't running · 2 agents (open Settings › Runtime)");
+  assert.equal(bothLost.text, "Rex lost · 2 agents; Herdr lost · 1 agent");
+  assert.equal(bothLost.title, "Rex isn't running · 2 agents; Herdr isn't running · 1 agent (open Settings › Runtime)");
   // Spawn runtime down with 0 agents: still flagged.
   const spawnDown = connLine({ rex: off, runtimes: [rex({ connected: false, agents: 0, error: "no server" }), herdr()] });
   assert.equal(spawnDown.ok, false);

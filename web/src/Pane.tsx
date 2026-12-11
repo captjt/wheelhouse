@@ -1,3 +1,4 @@
+import { composeMode, macName, penAway, waitsWords } from "./fleet";
 import {
   createContext,
   useCallback,
@@ -42,6 +43,13 @@ import { Kbd, Modal, useToast } from "./ui";
 export const onThisMac = () =>
   ["localhost", "127.0.0.1", "[::1]"].includes(window.location.hostname);
 
+/** Whether "Open in Rex" (or Herdr) is for a docket here: on the Mac, and
+ * not another Mac's docket, whose panes are that Mac's (its screen still
+ * comes here, in the pane sheet). */
+export const focusHere = (
+  d?: { writer?: string | null; written_here?: boolean } | null,
+) => onThisMac() && !penAway(d ?? {});
+
 /** `block`: which of the docket's agents; its lead when left out. */
 type PaneCtx = {
   view: (id: string, block?: string) => void;
@@ -60,7 +68,9 @@ export function PaneProvider({ children }: { children: ReactNode }) {
   // The one action for "show me this agent": its runtime's app on the Mac, the sheet elsewhere.
   const act = useCallback(
     (id: string, block?: string) =>
-      onThisMac() ? hub.openInRex(id, block) : setOpen({ id, block }),
+      focusHere(hub.byId.get(id))
+        ? hub.openInRex(id, block)
+        : setOpen({ id, block }),
     [hub],
   );
   return (
@@ -80,7 +90,7 @@ export function PaneProvider({ children }: { children: ReactNode }) {
 
 export const usePane = () => useContext(Ctx);
 
-/** Quiet stale badge on a pane whose runtime is lost: "Herdr lost" or "Rex lost". */
+/** Quiet stale badge on a pane whose runtime is lost: "Rex lost" or "Herdr lost". */
 export function StaleChip({ live }: { live?: Live | null }) {
   const hub = useHub();
   const badge = staleBadge(live);
@@ -99,13 +109,13 @@ export function StaleChip({ live }: { live?: Live | null }) {
 export function NodeChip({ node }: { node?: string | null }) {
   if (!node) return null;
   return (
-    <span className="node-chip" title={`On ${node}`}>
-      {node}
+    <span className="node-chip" title={`On ${macName(node)}`}>
+      {macName(node)}
     </span>
   );
 }
 
-/** The pane button: Open in Herdr or Rex (and a peek) on the Mac, View pane anywhere else. */
+/** The pane button: Open in Rex or Herdr (and a peek) on the Mac, View pane anywhere else. */
 export function PaneButton({
   id,
   block,
@@ -129,7 +139,7 @@ export function PaneButton({
     null;
   const reason = staleReason(hub.state, l);
   const rt = block ? runtimeTitle(runtimeOf(block)) : paneRuntime(d);
-  if (!onThisMac())
+  if (!focusHere(d))
     return (
       <button
         className={cls}
@@ -292,14 +302,15 @@ function PaneSheet({
         : !state
           ? `The pane isn't open in ${rt}.`
           : null);
-  const queues =
-    state === "working" || state === "starting" || state === "blocked";
+  const mode = composeMode(state, d ?? {});
+  const queues = mode === "queue";
+  const away = penAway(d ?? {});
   // While it works: Queue for the turn's end, or Send now to steer it.
   const canSteer =
     (state === "working" || state === "starting") && !!activeLive?.steer;
   const send = (steer = false) => {
     const t = text.trim();
-    if (!t || busy || why || (steer && !canSteer)) return;
+    if (!t || busy || why || (steer ? !canSteer : mode === "wait")) return;
     setBusy(true);
     post<{ queued?: number; steered?: boolean }>(`/api/dockets/${id}/send`, {
       text: t,
@@ -351,6 +362,7 @@ function PaneSheet({
           </div>
         </div>
         <span className="spacer" />
+        {!away && (
         <button
           className="btn btn-small"
           disabled={!!staleWhy}
@@ -365,6 +377,7 @@ function PaneSheet({
           <IconTerminal size={13} />{" "}
           {onThisMac() ? `Open in ${rt}` : "Show on Mac"}
         </button>
+        )}
         <button className="icon-btn" onClick={onClose} aria-label="Close">
           <IconX size={15} />
         </button>
@@ -418,7 +431,11 @@ function PaneSheet({
             <textarea
               placeholder={
                 why ||
-                (queues ? `Queue a message for ${app}…` : `Message ${app}…`)
+                (mode === "wait" && away
+                  ? waitsWords(app, away)
+                  : queues
+                    ? `Queue a message for ${app}…`
+                    : `Message ${app}…`)
               }
               value={text}
               disabled={!!why}
@@ -446,7 +463,7 @@ function PaneSheet({
             )}
             <button
               className="btn btn-primary"
-              disabled={!text.trim() || busy || !!why}
+              disabled={!text.trim() || busy || !!why || mode === "wait"}
               onClick={() => send()}
               title={staleWhy ?? undefined}
             >

@@ -398,7 +398,7 @@ export function inboxFacets<T extends InboxItemLike>(
     const rt = itemRuntime(it);
     if (rt) runtimes.add(rt);
   }
-  const rtOrder = (r: RuntimeName) => (r === "herdr" ? 0 : 1);
+  const rtOrder = (r: RuntimeName) => (r === "rex" ? 0 : 1);
   return {
     repos: [...repos].sort((a, b) => a.localeCompare(b)),
     sessions: [...sessions].sort((a, b) => a.localeCompare(b)),

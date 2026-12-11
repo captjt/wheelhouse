@@ -173,8 +173,8 @@ state | jq -e '[.agents[] | {block, runtime}] | sort_by(.block) == [
   {block: "herdr:t1", runtime: "herdr"}, {block: "herdr:t2", runtime: "herdr"}]' >/dev/null || fail "the agents' runtimes: $(state | jq -c '[.agents[] | {block, runtime}]')"
 D_REX=$(docket_of block:builder-2) D_HERDR=$(docket_of herdr:t2)
 st=$("$wh" status)
-grep -q "Rex      following · 2 agents" <<<"$st" || fail "wh status: $st"
-grep -q "Herdr    following · 2 agents · new agents open here" <<<"$st" || fail "wh status: $st"
+grep -q "Rex      following · 2 agents · new agents open here" <<<"$st" || fail "wh status: $st"
+grep -q "Herdr    following · 2 agents" <<<"$st" || fail "wh status: $st"
 ok "4 agents, 2 in each, each on a docket ($D_REX in Rex, $D_HERDR in Herdr); wh status lists both"
 
 step "each agent knows where it is"
@@ -477,7 +477,7 @@ ok "open and screen verified in both Herdr and Rex"
 # --- New agents ---------------------------------------------------------------
 
 step "new agents open in the runtime Settings picks"
-api "$base/api/settings" | jq -e '.runtime.value == "herdr"' >/dev/null || fail "default runtime wasn't herdr with both installed"
+api "$base/api/settings" | jq -e '.runtime.value == "rex"' >/dev/null || fail "default runtime wasn't rex with both installed"
 api -X POST "$base/api/settings" -d '{"runtime": "herdr"}' | jq -e '.runtime.value == "herdr"' >/dev/null || fail "the runtime didn't change"
 [ "$(code -X POST "$base/api/settings" -d '{"runtime": "tmux"}')" = 400 ] || fail "a runtime that isn't one was taken"
 in_rex block:builder-2 start -C "$t/code/web" "Write the changelog" >/dev/null || fail "wh start from Rex"
@@ -488,8 +488,9 @@ api -X POST "$base/api/settings" -d '{"runtime": "rex"}' | jq -e '.runtime.value
 in_herdr t2 start -C "$t/code/api" "Bump the version" >/dev/null || fail "wh start from Herdr"
 until_ "the next one isn't in Rex's wheelhouse" jq -e '[.sessions[] | select(.label == "wheelhouse") | .windows[].blocks[]] | length == 2' "$t/rex.json"
 until_ "Rex's new agent isn't followed" has '[.agents[] | select(.runtime == "rex")] | length == 3'
-api -X POST "$base/api/settings" -d '{"runtime": null}' | jq -e '.runtime.value == "herdr"' >/dev/null || fail "clearing runtime didn't return to default Herdr"
-ok "started from a Rex pane into Herdr (herdr:$herdr_new via created event), then from a Herdr pane into Rex, and null reverted to Herdr"
+api -X POST "$base/api/settings" -d '{"runtime": "herdr"}' >/dev/null || fail "the runtime didn't go back to Herdr"
+api -X POST "$base/api/settings" -d '{"runtime": null}' | jq -e '.runtime.value == "rex"' >/dev/null || fail "clearing runtime didn't return to default Rex"
+ok "started from a Rex pane into Herdr (herdr:$herdr_new via created event), then from a Herdr pane into Rex, and null reverted to Rex, the default"
 
 # --- Losing a pane, missed events, restarts -----------------------------------
 

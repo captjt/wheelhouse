@@ -1,0 +1,266 @@
+---
+title: Pair your Macs
+description: Give each Mac its node id and prefix, make the fleet on one, back up its root key, pair the other by six words read off its screen, and choose what each Mac serves and who answers its agents.
+---
+
+import { Aside, CardGrid, LinkCard, Steps } from "@astrojs/starlight/components";
+import Experimental from "../../../components/Experimental.astro";
+
+<Experimental of="fleet" />
+
+Pairing takes ten minutes, at both Macs. This page calls them the MacBook
+Pro and the Mac Studio. The MacBook Pro makes the fleet and holds its root
+key. Use whichever Mac you'd rather keep that key on.
+
+## Before you start
+
+- **Tailscale on both Macs, signed in as the same user.** `tailscale
+  status` shows the same login on each. A hub answers the other Mac only
+  through Tailscale, and only that user.
+- **The web app published on both.** Run `wh web --publish` on each, and
+  note the address it prints, such as `https://<mac>.<tailnet>.ts.net`.
+  Each Mac reaches the other at that address.
+- **The same Wheelhouse build on both.** A hub follows a peer only on the
+  same protocol, and says so when they differ.
+
+## Give each Mac its name
+
+Each Mac has a **node id** and a **prefix**. The node id goes into every
+entry the Mac signs (`hub@studio`), and the prefix numbers its dockets
+(`S-7`). Both are for life: a hub refuses to start under another once
+it has run under them.
+
+On the MacBook Pro, whose hub you've been using, keep the prefix `D` (unset
+means `D`) and set its node id:
+
+```sh
+wh settings set fleet.node mbp
+wh down && wh up
+```
+
+Its record doesn't change: what it wrote stays as it was and keeps
+verifying, and numbering goes on from the last `D-` docket.
+
+The Mac Studio needs a hub of its own, with both set **before its first
+start**. On a Mac with no `~/.config/wheelhouse/settings.json` yet:
+
+```sh
+mkdir -p ~/.config/wheelhouse
+printf '{"fleet": {"node": "studio", "prefix": "S"}}\n' > ~/.config/wheelhouse/settings.json
+wh up
+```
+
+If that file is there already, add the two keys to its `fleet` object
+instead: the command above would replace it.
+
+A node id is 2 to 12 lowercase letters and digits, starting with a letter,
+and not a word Wheelhouse uses itself, such as `local`, `hub` or `me`. Pick
+a short word, not the Mac's hostname. A prefix is one capital letter, never
+`F`: that's the fleet log's.
+
+<Aside type="caution">
+  If the Mac Studio already ran a hub of its own, it has `D-` dockets, and it
+  won't start as `S`. Move its state folder aside first (`mv
+  ~/.local/state/wheelhouse ~/.local/state/wheelhouse.pre-fleet`), then start
+  it as above. Until you pair, the Mac Studio can stay a Rex host of the
+  MacBook Pro's hub, as before.
+</Aside>
+
+## Make the fleet
+
+<Steps>
+
+1. **Make the fleet**, on the MacBook Pro:
+
+   ```sh
+   wh fleet init --name "My Macs"
+   ```
+
+   It makes the fleet's root key (`~/.local/state/wheelhouse/fleet/root.seed`)
+   and the fleet log, `F-0`, with this Mac on it.
+
+2. **Back up the root key**, on the MacBook Pro, before anything else:
+
+   ```sh
+   wh fleet backup-root /Volumes/<USB>/wh-root.sealed
+   ```
+
+   It asks for a passphrase of 12 characters or more, and seals the key
+   under it. `wh fleet add` refuses until you've done this.
+
+3. **Run the drill.** Copy the sealed file to the Mac Studio, and there run:
+
+   ```sh
+   wh fleet restore-root /path/to/wh-root.sealed --check
+   ```
+
+   It says whether it opens and which key it is, and writes nothing.
+   Compare the key with the one `wh fleet` shows on the MacBook Pro, which
+   shows its first characters. Then delete the copy from the Mac Studio.
+
+</Steps>
+
+### Where the backup goes
+
+The root key's backup is the one step you can't redo. It's what puts the
+key back if the MacBook Pro loses it, and nothing else can.
+
+- **Keep the sealed file offline:** on a USB drive you put away, not on
+  either Mac.
+- **Never put it in a repo, or in a folder that syncs**: not in iCloud
+  Drive, Dropbox, or anything else that copies it somewhere you don't
+  control.
+- **Keep the passphrase apart from the file**, in your password manager.
+
+The file is sealed (scrypt, then XChaCha20-Poly1305), so it's safe from
+anyone without the passphrase. But a passphrase can be guessed, so the file
+is better kept where nobody can try.
+
+## Pair the Mac Studio
+
+<Steps>
+
+1. **Join**, on the Mac Studio:
+
+   ```sh
+   wh fleet join --url https://<studio>.<tailnet>.ts.net
+   ```
+
+   It prints the command to run on the MacBook Pro, with a pairing code, and
+   six words. Leave the screen up.
+
+   ```txt
+   This Mac is studio (S-). On the Mac that holds the root, run:
+
+     wh fleet add studio --prefix S --url <that Mac's address> --code whpair1.…
+
+   It asks for these six words. Read them from this screen, nowhere else:
+
+       <six words>
+
+   The code is a secret, good for 30 minutes or until it's used, and only while this hub runs.
+   ```
+
+2. **Add**, on the MacBook Pro: run that command with the MacBook Pro's own
+   address after `--url`. It fetches the Mac Studio's keys with the code,
+   then asks for the six words. Read them off the Mac Studio's screen and
+   type them.
+
+   ```txt
+   Added studio (S-): it has the fleet log, and each Mac follows the other.
+   ```
+
+</Steps>
+
+The six words are a fingerprint of the Mac Studio's node id, prefix and
+keys. The MacBook Pro never shows them: it checks the words you type
+against the keys it fetched. That check is what tells you the keys are the
+Mac Studio's. So:
+
+- **Read the six words off the Mac Studio's screen, and type them
+  yourself.** Never copy them from anywhere else.
+- **Never paste the words or the pairing code into a chat or give them to
+  an agent.** Type the code, or carry it across with Universal Clipboard.
+
+A code is good for 30 minutes, one add, and 20 wrong tries, and only while
+the Mac Studio's hub keeps running. A wrong code, wrong words, a node id
+already in the fleet under another prefix, or a prefix another Mac has, is
+refused, and nothing is written. Run `wh fleet join` again for a new code.
+
+## Choose what each Mac serves
+
+Each Mac sends the other only what it **serves**. Until you change it, a
+Mac serves every repo's memory and nothing else: the other Mac sees none of
+its dockets or agents.
+
+Serve a repo's dockets with `fleet.serve`, in Settings → Hub → **Served to
+the fleet** (in Wheelhouse.app, Hub is under **Setup & Hub**), or from a
+shell:
+
+```sh
+wh fleet repos --mine <your-github-login>
+wh settings set fleet.serve '["<your-github-login>/*", "memory:*"]'
+```
+
+`wh fleet repos` lists this Mac's open dockets by repo, yours apart from the
+rest, and which are served now.
+
+| Pattern | Serves |
+| --- | --- |
+| `memory:*` | Every repo's memory. The default |
+| `memory:owner/name` | One repo's memory |
+| `owner/name`, `owner/*` | That repo's memory, its review dockets, and its agents' dockets |
+| `*` | Every docket this Mac numbers |
+| `[]` (empty) | Nothing but the fleet log |
+
+An agent's docket is served by the repos of the folders its agents worked
+in, by each folder's git remote. A docket worked in a folder that isn't a
+git repo with an `owner/name` remote is served only by `*`. So is a docket
+any of whose agents ever worked in a repo you don't serve: it stops being
+served from that moment, and stays so.
+
+<Aside type="caution" title="Before you serve a work repo">
+  A served docket is copied to the other Mac whole: prompts, turns, notes,
+  attached files, and what reviewers wrote. Your employer may say where its
+  code and review text may live. Name your own repos, and serve a work repo
+  only where that's allowed. `*` serves every repo this Mac works in.
+</Aside>
+
+A change takes effect at once. Set `fleet.serve` on each Mac for what that
+Mac serves.
+
+## Let the other Mac answer
+
+To approve and deny the Mac Studio's agents from the MacBook Pro, the Mac
+Studio has to allow it. On the Mac Studio, in Settings → Hub → **Answered
+from**, or:
+
+```sh
+wh settings set fleet.answer '["mbp"]'
+```
+
+That lets the MacBook Pro approve and deny its agents' prompts, pick a
+question's answer, read their screens and type into them, on the dockets
+the Mac Studio serves it. Give it to a Mac you'd let sit at the Mac Studio.
+`fleet.answer '[]'` takes it back at once. Do the same on the MacBook Pro,
+naming `studio`, to answer its agents from the Mac Studio.
+
+To have your phone hear both Macs through one, see [Your phone through one
+Mac](/fleet/answer/#your-phone-through-one-mac).
+
+## Check it
+
+- `wh fleet`, on each Mac, shows the other reached, and nothing stopped:
+
+  ```txt
+  Fleet "My Macs" (<fleet id>), this Mac mbp (D-), holding the root key
+    Root key ed25519:<key id>…; fleet log 15 entries
+    node mbp        D-  6 keys
+    node studio     S-  6 keys
+    Serving: you/*, memory:*
+    peer studio     https://<studio>.<tailnet>.ts.net  at journal 61  following
+      answers each other's prompts (fleet.answer on both)
+    Writes to a peer's dockets: none
+  ```
+
+- A note you write on an `S-` docket from the MacBook Pro shows on the Mac
+  Studio.
+- An agent on the Mac Studio, on a served docket, that asks for a
+  permission shows in the MacBook Pro's Inbox, with Approve.
+
+Before pairing, the MacBook Pro may have followed the Mac Studio's Rex as a
+host. Pairing ends that: the Mac Studio's hub answers for its own agents
+now.
+
+## Undo it
+
+`wh fleet leave` on each Mac stops following the other. What it holds of
+the other's stays, read only. `wh fleet leave --drop` also takes the other
+Mac's dockets out of this Mac's store, and keeps its own whole. Both are
+refused while a pen is away: bring it back first. See [Leaving a
+fleet](/fleet/correct/#leaving-a-fleet).
+
+<CardGrid>
+  <LinkCard title="Answer from either Mac" description="One Inbox, and your phone through one Mac." href="/fleet/answer/" />
+  <LinkCard title="Hand off work with the pen" description="Move a docket, and its work, to the other Mac." href="/fleet/pen/" />
+</CardGrid>

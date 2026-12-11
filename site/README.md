@@ -42,22 +42,38 @@ A Workers project connected to `captjt/wheelhouse` (Workers Builds), serving
 deploy` configures the project itself, adding Astro's Cloudflare adapter and
 server rendering, and the build fails.
 
+The dashboard holds the rest. Check these on the Worker, under
+**Settings → Build** unless the table says otherwise:
+
 | Setting | Value |
 | --- | --- |
-| Production branch | `main` |
+| Production branch (**Branch control**) | `main` |
+| **Enable Preview Builds** (**Branch control**) | On: a push to any other branch builds a Preview |
 | Root directory | `site` |
 | Build command | `npm run build` (dependencies install from the lockfile first) |
 | Deploy command | `npx wrangler deploy` (the `wrangler` pinned in `package.json`) |
+| Preview command | `npx wrangler preview` (an open beta command in Wrangler 4.160.1), the default for Worker Previews. If it says `npx wrangler versions upload`, the Worker predates them: the **Set up Worker Previews** banner switches it, once, and it can't be switched back. Until then a branch gets a Version URL per build, not a Preview of its own |
+| **Build watch paths** | Include `site/*` and `docs/images/*`, so a change to the Rust or the Mac app doesn't rebuild the site |
 | Node | `site/.nvmrc`, 24.22.1 (Astro 7 needs 22.23.4 or later) |
-| Custom domain | `getwheelhouse.dev`, under the Worker's **Domains & Routes** |
+| Preview URLs (**Settings → Domains & Routes**) | On. `preview_urls` in `wrangler.jsonc` turns them on at the next deploy from `main` |
+| Custom domain (**Settings → Domains & Routes**) | `getwheelhouse.dev` |
 
 The build clones the whole repo, so `../docs/images` is there at build time.
-Under **Build watch paths**, include `site/*` and `docs/images/*`, so a
-change to the Rust or the Mac app doesn't rebuild the site.
 
-`npx wrangler deploy --dry-run` after a build checks the config without
-deploying. A missing page gets `dist/404.html` with a 404 status, and
-`/start/install` serves `/start/install/`.
+A branch's Preview is the same Worker, `wheelhouse`, not a second one: it
+serves that branch's `dist/` with the same 404 page, trailing slashes and
+`_headers`, at `<preview>-wheelhouse.<subdomain>.workers.dev`, the Preview
+named after the branch. It's public to anyone with the URL, like the site.
+Two things in `wrangler.jsonc` make it work: the `previews` block, without
+which `npx wrangler preview` stops, and `preview_urls`, without which the
+Preview builds but has no URL. The first branch Preview with a URL comes
+after `main` has deployed with both.
+
+`npx wrangler deploy --dry-run` and `npx wrangler versions upload --dry-run`
+after a build check the config without deploying. `npx wrangler preview`
+has no dry run and needs a Cloudflare login. A missing page gets
+`dist/404.html` with a 404 status, and `/start/install` serves
+`/start/install/`.
 
 Headers: after the build, `src/integrations/csp.mjs` writes a `<meta>` CSP
 into every page with a hash of each of its inline scripts and styles, so a

@@ -2,15 +2,33 @@
 // Worker that serves dist/ as static assets, nothing server-side. Without
 // this file Wrangler configures the project itself, adding Astro's
 // Cloudflare adapter and server rendering, which the site doesn't use.
+//
+// A push to any other branch builds a Preview of the same Worker instead,
+// with `npx wrangler preview` (open beta), at its own URL,
+// <preview>-wheelhouse.<subdomain>.workers.dev, the Preview named after the
+// branch. README.md says what the dashboard needs for that.
 {
   "$schema": "./node_modules/wrangler/config-schema.json",
   "name": "wheelhouse",
   "compatibility_date": "2026-11-11",
   "assets": {
+    // Production and Previews both serve the branch's own dist/, with
+    // public/_headers' headers.
     "directory": "./dist",
     // dist/404.html for a path that isn't there, with a 404 status
     "not_found_handling": "404-page",
     // /start/install serves /start/install/index.html at /start/install/
     "html_handling": "auto-trailing-slash"
-  }
+  },
+  // Preview and version URLs on workers.dev, for branch builds. Wrangler
+  // applies it on the next `wrangler deploy` from main; without it a
+  // branch's Preview builds but gets no URL ("This Preview deployment has
+  // no active URLs"). getwheelhouse.dev, its custom domain, is unchanged.
+  // workers_dev stays unset: as before, Wrangler keeps the workers.dev
+  // route on, since the Worker has no `routes`.
+  "preview_urls": true,
+  // `npx wrangler preview` stops without this block ("Your Wrangler
+  // configuration is missing a `previews` block"). Empty: a Preview needs
+  // no bindings or vars of its own, and `assets` above applies to it.
+  "previews": {}
 }

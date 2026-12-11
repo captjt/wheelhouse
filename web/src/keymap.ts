@@ -118,7 +118,7 @@ export const KEYMAP_ENTRIES: readonly KeymapEntry[] = [
   { scope: "Inbox", key: "j / ↓", binding: "j", action: "Next row" },
   { scope: "Inbox", key: "k / ↑", binding: "k", action: "Previous row" },
   { scope: "Inbox", key: "↵", binding: "Enter", action: "Open selected docket" },
-  { scope: "Inbox", key: "o", binding: "o", action: "Open in Herdr / Rex", guard: "disabled if stale" },
+  { scope: "Inbox", key: "o", binding: "o", action: "Open in Rex / Herdr", guard: "disabled if stale" },
   { scope: "Inbox", key: "a", binding: "a", action: "Approve selected prompt", guard: "disabled if stale" },
   { scope: "Inbox", key: "x", binding: "x", action: "Deny selected prompt", guard: "5-second undo (delayed send)", undoMs: UNDO_MS },
   { scope: "Inbox", key: "r", binding: "r", action: "Reply to selected item (focus reply box / open chat composer)" },
@@ -136,7 +136,7 @@ export const KEYMAP_ENTRIES: readonly KeymapEntry[] = [
   // Docket
   { scope: "Docket", key: "j / k", binding: "j/k", action: "Next / previous docket in list" },
   { scope: "Docket", key: "Esc", binding: "Escape", action: "Back to list" },
-  { scope: "Docket", key: "o", binding: "o", action: "Open in Herdr / Rex", guard: "disabled if stale" },
+  { scope: "Docket", key: "o", binding: "o", action: "Open in Rex / Herdr", guard: "disabled if stale" },
   { scope: "Docket", key: "r", binding: "r", action: "Focus reply / composer" },
   { scope: "Docket", key: "⇧R", binding: "R", action: "Rename docket" },
   { scope: "Docket", key: "s", binding: "s", action: "Change status menu" },

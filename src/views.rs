@@ -23,7 +23,7 @@ pub const SIDEBAR_VIEWS: &[&str] = &["inbox", "reviews", "builds", "active", "al
 pub const DOCKET_TABS: &[&str] = &["activity", "intent", "calls", "decisions", "verify", "artifacts"];
 pub const PHONE_TABS: &[&str] = &["inbox", "active", "reviews", "builds", "agents", "traffic", "memory", "recap"];
 
-pub const FILTER_RUNTIMES: &[&str] = &["herdr", "rex"];
+pub const FILTER_RUNTIMES: &[&str] = &["rex", "herdr"];
 pub const FILTER_PROTOCOLS: &[&str] = &["agent", "build", "review", "call", "none"];
 pub const FILTER_STATUSES: &[&str] = &["todo", "in_progress", "done", "dropped"];
 

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { appName, appOfName, type Msg } from "./api";
-import { waitingOn, type FleetMessage } from "./fleet";
+import { macName, waitingOn, type FleetMessage } from "./fleet";
 import { AppAvatar, HubAvatar, IconExternal } from "./icons";
 import { onThisMac } from "./Pane";
 import { agoLong, useHub } from "./live";
@@ -400,7 +400,7 @@ export function FleetMessageCard({
       )
       .finally(() => setBusy(null));
   };
-  const from = `${m.from_app ? appName(m.from_app) : m.from} on ${m.node}`;
+  const from = `${m.from_app ? appName(m.from_app) : m.from} on ${macName(m.node)}`;
   const stop = (e: {
     preventDefault: () => void;
     stopPropagation: () => void;
@@ -442,7 +442,7 @@ export function FleetMessageCard({
       )}
       {shut && !m.away && (
         <div className="inbox-stale-note">
-          {m.node} doesn't take this Mac's answers: answer it on {m.node}, or
+          {macName(m.node)} doesn't take this Mac's answers: answer it on {macName(m.node)}, or
           add this Mac to fleet.answer in its settings.
         </div>
       )}

@@ -153,11 +153,11 @@ until_ "the studio doesn't see its note on D-1" same_heads
 # mbp's panes are mbp's: the studio answers no prompt and types into no pane of D-1's.
 for act in "approve:{\"record\": \"r\"}" "deny:{\"record\": \"r\"}" "pick:{\"action\": \"option\", \"n\": 1}" "send:{\"text\": \"hi\"}"; do
   code=$(try -X POST "$(base studio)/api/dockets/D-1/${act%%:*}" -d "${act#*:}")
-  [ "$code" = 409 ] && jq -e '.error | test("D-1 is mbp.s: its agents run there")' "$t/body" >/dev/null || fail "${act%%:*} on D-1 from the studio: $code $(cat "$t/body")"
+  [ "$code" = 409 ] && jq -e '.error | test("^D-1 is [^:]+.s: its agents run there")' "$t/body" >/dev/null || fail "${act%%:*} on D-1 from the studio: $code $(cat "$t/body")"
 done
 stop mbp
 code=$(try -X POST "$(base studio)/api/dockets/D-1/note" -d '{"body": "while asleep"}')
-[ "$code" = 503 ] && jq -e '.error | test("mbp is asleep")' "$t/body" >/dev/null || fail "a note while mbp is down: $code $(cat "$t/body")"
+[ "$code" = 503 ] && jq -e '.error | test("^[^:]+ is asleep, or off the network")' "$t/body" >/dev/null || fail "a note while mbp is down: $code $(cat "$t/body")"
 status studio | jq -e '.writes.by_outcome.sent >= 1 and .writes.by_outcome.asleep >= 1 and .writes.by_outcome.refused >= 1' >/dev/null || fail "the count: $(status studio | jq -c .writes)"
 db studio "SELECT count(*) FROM entries WHERE node = 'studio' AND docket LIKE 'D-%'" | grep -qx 0 || fail "the studio wrote a D- entry"
 start mbp || fail "mbp didn't start again"
@@ -186,7 +186,7 @@ seen=$(live_on_mbp | jq -c '{record, updated_at: .since, msg, block}')
 pressed() { jq -c '[.keys[]? | select(.block == "block:agent-1")]' "$t/studio/rex.json"; }
 before=$(pressed)
 code=$(try -X POST "$(base mbp)/api/dockets/$SD/approve" -d "$seen")
-[ "$code" = 409 ] && jq -e '.error | test("To answer them here too, add mbp to fleet.answer in studio.s settings")' "$t/body" >/dev/null || fail "an approve before the studio takes answers: $code $(cat "$t/body")"
+[ "$code" = 409 ] && jq -e '.error | test("To answer them here too, add mbp to fleet.answer in [^:]+.s settings$")' "$t/body" >/dev/null || fail "an approve before the studio takes answers: $code $(cat "$t/body")"
 [ "$(pressed)" = "$before" ] || fail "a key went in before the studio took answers: $(pressed), was $before"
 api -X POST "$(base studio)/api/settings" -d '{"fleet": {"answer": ["mbp"]}}' >/dev/null || fail "fleet.answer on the studio"
 grep -q "fleet: mbp may answer this Mac's prompts" "$t/studio/hub.log" || fail "the studio didn't say it takes answers"
@@ -229,7 +229,7 @@ code=$(try -X POST "$(base studio)/fleet/v1/answer" -d "{\"docket\": \"$SD\", \"
 # Asleep: said plainly, nothing queued, and its agents shown as last heard, greyed.
 stop studio
 code=$(try -X POST "$(base mbp)/api/dockets/$SD/deny" -d "$seen")
-[ "$code" = 503 ] && jq -e '.error | test("^studio is asleep, or off the network \\(last heard [0-9]+ s ago\\): nothing was sent")' "$t/body" >/dev/null || fail "a deny while the studio is down: $code $(cat "$t/body")"
+[ "$code" = 503 ] && jq -e '.error | test("^[^:]+ is asleep, or off the network \\(last heard [0-9]+ s ago\\): nothing was sent")' "$t/body" >/dev/null || fail "a deny while the studio is down: $code $(cat "$t/body")"
 # What it last said stays, greyed, waiting on it: nothing to press.
 until_ "mbp doesn't show the studio's agent as away: $(live_on_mbp)" shows '.away and .stale and (.answerable | not) and (.steer | not)'
 start studio || fail "the studio didn't start again"

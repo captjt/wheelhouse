@@ -1,0 +1,197 @@
+---
+title: Hand off work with the pen
+description: Move a docket to the other Mac when you change desks, its unpushed commits and uncommitted changes with it, and ask for it back when you return.
+---
+
+import { Aside, CardGrid, LinkCard, Steps } from "@astrojs/starlight/components";
+import FleetDiagram from "../../../components/FleetDiagram.astro";
+import Shot from "../../../components/Shot.astro";
+import Experimental from "../../../components/Experimental.astro";
+
+<Experimental of="fleet" />
+
+One Mac writes a docket at a time: the one holding its **pen**. A docket's
+pen starts on the Mac that opened it. While the other Mac holds it, the
+docket is read only here, and the other Mac's agents work on it.
+
+Hand the pen over when you change desks. The docket's work goes with it:
+the commits you haven't pushed, and the changes you haven't committed.
+
+<FleetDiagram kind="pen" />
+
+## A hand-off, start to finish
+
+You've been working on the MacBook Pro. D-12, "Retry failed webhook
+deliveries", has an agent in `~/code/acme-api`, on `feat/webhook-retries`,
+with a commit not pushed and a change not committed. You're moving to the
+Mac Studio for the afternoon.
+
+<Steps>
+
+1. **Take the agent off D-12** once it has finished its turn: run `wh
+   leave` in its pane (in Claude Code, type `!wh leave`). The docket stays
+   open, and the agent stays in its pane, on a docket of its own.
+
+   While an agent is still on a docket, the MacBook Pro asks before it hands
+   it over, since nothing the agent writes on it there is kept once the pen
+   leaves. Here it's D-13, whose agent is at work:
+
+   <Shot name="fleet-hand" alt="The MacBook Pro asks Hand D-13 to Mac Studio? An agent is at work on D-13 here, with its pane listed, and a note that once the pen leaves nothing it writes on D-13 is kept. Buttons Cancel and Hand to Mac Studio anyway" />
+
+   **Hand to Mac Studio anyway** tells the agent first, and counts what it
+   writes on the docket after as skipped. From a shell, that's `--force`.
+
+2. **Hand it over.** In the docket's inspector, press **Hand to Mac
+   Studio** (on a phone, it's a chip). In Wheelhouse.app it's also in the
+   **Docket** menu. Or, from a shell:
+
+   ```sh
+   wh pen give D-12
+   ```
+
+   ```txt
+   D-12's pen went to studio (#10): studio writes it now
+   Its work went too (feat/webhook-retries, 2 KB not pushed with its changes not committed); the worktree here is kept as it was: /Users/you/code/acme-api
+   ```
+
+3. **On the Mac Studio, the work is waiting.** It lands in a new worktree
+   beside the Mac Studio's own clone of the repo, on a branch of its own,
+   and the docket says where:
+
+   ```txt
+   D-12's work is in ~/code/acme-api-D-12 on wh/D-12 (feat/webhook-retries on mbp)
+   ```
+
+   `wh pen work D-12` says the same. Start an agent on D-12 there, in that
+   folder, and go on.
+
+   <Shot name="fleet-pen-here" alt="D-12 on the Mac Studio: its Activity shows the pen handed over with the work on feat/webhook-retries and changes not committed, and a note that D-12's work is in ~/code/acme-api-D-12 on wh/D-12" />
+
+4. **On the MacBook Pro, D-12 is read only now.** It says **on Mac Studio's
+   pen · Ask for it**, and what would write it (status, title, intent,
+   links) is greyed. Its record keeps coming in from the Mac Studio, as the
+   agent there works.
+
+   <Shot name="fleet-pen-away" alt="D-12 on the MacBook Pro: under its title, on Mac Studio's pen and Ask for it; its status greyed in the inspector, which says Pen: Mac Studio's; the agent on the Mac Studio working" />
+
+5. **Back at the MacBook Pro, ask for it.** Press **Ask for it**, or run
+   `wh pen ask D-12`. The pen comes back now, with the work. If the
+   worktree it left is just as you left it, the work goes back into it, on
+   its branch, brought up to where the Mac Studio got to. Otherwise it lands
+   in a new worktree, and the old one is left alone.
+
+</Steps>
+
+The phone shows the same: the banner, **Ask for it**, and a chip to hand
+it over.
+
+<Shot name="phone-fleet-pen" alt="D-12 on a phone: under its title, on Mac Studio's pen and Ask for it" />
+
+## What the work is
+
+When a docket's agents worked in a git repo, its work goes with the pen:
+
+- **Commits not pushed**, on the docket's branch.
+- **Changes not committed**, as one snapshot commit. Your index and files
+  on the giving Mac are left as they are.
+
+It travels as one git bundle of at most 64 MB, checked by its hash on the
+way. The receiving Mac takes it into its own clone of the same repo (by
+`owner/name`), and never overwrites a branch: the work lands on
+`wh/D-12` (or `wh/D-12-2`, and so on) in a new worktree, `<clone>-D-12`. No
+hooks or git config come across.
+
+The worktree on the Mac you left is kept as it was. Wheelhouse never
+deletes it.
+
+### When the work can't be taken in
+
+The receiving Mac takes the work into its own clone of the repo: one it
+knows because one of its agents worked in it. Handing a pen to a Mac with
+no clone it knows of is refused, and the pen stays: "D-12's work is in a
+clone of acme/api, and this Mac has none it knows of: open acme/api here
+once, then pass the pen". Start an agent in your clone of it there once,
+then hand it over.
+
+When you ask for a pen back and the work can't come in at once (no clone
+here, or the other Mac fell asleep partway), the pen still moves, and the
+work is tried again: at each start, and after 1 minute, then 2, 4, and on
+to every 30. The docket gets a note when it first fails, and another once
+the work is in.
+
+- `wh pen work D-12` says what's waiting and why.
+- `wh pen work D-12 --retry` tries now.
+- Until the work is in, the pen stays put: handing it on would send older
+  work. `wh pen give D-12 --without-work` hands it over without any,
+  leaving the work where it is.
+
+## When the pen won't move
+
+Both Macs must be awake. The giving Mac asks the other first, and when it
+doesn't answer, nothing moves: "Mac Studio is asleep, or off the network
+(last heard 4 min ago): D-12's pen didn't move. Try again when it's awake".
+
+A pen isn't passed:
+
+- **While an agent on the giving Mac works the docket**, unless you hand it
+  anyway, from that Mac. Asked for from the other Mac, it's refused, naming
+  the agents: only you, at the Mac where it works, hand it from under one.
+- **On a memory docket.** Each Mac writes its own.
+- **On a docket not served to the other Mac**: it can't write what it
+  doesn't hold. [Serve its repo](/fleet/pair/#choose-what-each-mac-serves)
+  first.
+- **To a Mac with no clone of the docket's repo** that it knows of, as
+  above.
+- **To a Mac whose Wheelhouse doesn't pass pens.** Update it.
+- **While the work the pen brought isn't in yet**, as above.
+
+Agents never move a pen. Run from an agent's pane, `wh pen give` and `wh
+pen ask` are refused: "a person passes a docket's pen: from the app, or a
+shell that isn't an agent's".
+
+## If the Mac holding the pen is gone
+
+When the Mac holding a pen is asleep or off the network, the docket waits:
+it's read only on the other Mac until the holder wakes and you ask for the
+pen. Nothing is lost.
+
+If that Mac is gone for good (lost, wiped, stolen), **revoke** it, from the
+Mac holding the root key:
+
+```sh
+wh fleet revoke studio --reason "lost on a trip"
+```
+
+It shows what it will do first, and asks you to type the node id again:
+
+```txt
+Revoking studio is for good. It writes on the fleet log, signed by the root key:
+- Its keys stop signing, here and on every Mac: …
+- These dockets' pens come back here, and anything studio wrote on them that this Mac doesn't have is lost: D-12
+- studio can't join again under that name, and S- stays its prefix: set it up again as a new node.
+Type studio to revoke it:
+```
+
+Each of this Mac's dockets whose pen it held comes back, and nothing more
+the revoked Mac signs is taken in, anywhere. It can't be undone: a Mac
+revoked joins again as a new node, with a new node id and prefix.
+
+<Aside type="caution">
+  Revoke only a Mac that's gone. A Mac that's asleep comes back on its own,
+  with everything it wrote; a revoked one doesn't.
+</Aside>
+
+## Commands
+
+| Command | Does |
+| --- | --- |
+| `wh pen D-12` | Which Mac writes D-12 now |
+| `wh pen give D-12` | Hand its pen, and its work, to the other Mac. `--force` while an agent here works it; `--without-work` to leave the work behind |
+| `wh pen ask D-12` | Ask the Mac holding it for its pen: it comes now, or fails at once if that Mac is asleep |
+| `wh pen work D-12` | Where its work is on this Mac. `--retry` takes it in now |
+| `wh fleet revoke NODE --reason "…"` | On the Mac holding the root key: a Mac gone for good. Its pens come home |
+
+<CardGrid>
+  <LinkCard title="How it stays correct" description="One writer per docket, signed and checked on both Macs." href="/fleet/correct/" />
+  <LinkCard title="Answer from either Mac" description="One Inbox across both Macs." href="/fleet/answer/" />
+</CardGrid>

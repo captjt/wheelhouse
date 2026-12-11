@@ -513,7 +513,7 @@ pub fn count_write(c: &Connection, docket: &str, node: &str, kind: &str, via: &s
     Ok(())
 }
 
-/// The count, as `wh fleet status` and the apps show it: how many, by
+/// The count, as `wh fleet` and the apps show it: how many, by
 /// outcome and by kind, and the last few.
 pub fn writes(c: &Connection) -> Result<Value> {
     let total: i64 = c.query_row("SELECT COUNT(*) FROM fleet_writes", [], |r| r.get(0))?;

@@ -72,7 +72,9 @@ struct PaletteOverlay: View {
                 for (a, l) in d.lives where !l.stale {
                     guard let a else { continue }
                     let b = d.blockFor(a)
-                    out.append(Command(id: "rex-\(a.block)", group: d.id, label: "Open \(a.label) in \(a.runtime)", symbol: "terminal", keywords: "\(appName(a.app)) \(a.pane)") { store.openInRex(d.id, block: b) })
+                    if d.penAway == nil {
+                        out.append(Command(id: "rex-\(a.block)", group: d.id, label: "Open \(a.label) in \(a.runtime)", symbol: "terminal", keywords: "\(appName(a.app)) \(a.pane)") { store.openInRex(d.id, block: b) })
+                    }
                     out.append(Command(id: "peek-\(a.block)", group: d.id, label: "Peek at \(a.label)'s pane", symbol: "eye", keywords: "screen terminal message send \(appName(a.app)) \(a.pane)") { reveal(); nav.peek(d.id, block: b) })
                     if l.state == .blocked, l.short {
                         out.append(Command(id: "approve-\(a.block)", group: d.id, label: "Approve \(a.label): \(l.msg ?? "the prompt")", symbol: "checkmark.circle", keywords: "permission yes allow") { Task { await store.answer(d.id, record: l.record ?? "", since: l.since, msg: l.msg, approve: true, block: b) } })
@@ -81,7 +83,9 @@ struct PaletteOverlay: View {
                 }
             } else {
                 if let l = d.live, !l.stale {
-                    out.append(Command(id: "rex", group: d.id, label: "Open in \(d.runtime)", symbol: "terminal", hint: "O") { store.openInRex(d.id) })
+                    if d.penAway == nil {
+                        out.append(Command(id: "rex", group: d.id, label: "Open in \(d.runtime)", symbol: "terminal", hint: "O") { store.openInRex(d.id) })
+                    }
                     out.append(Command(id: "peek", group: d.id, label: "Peek at pane", symbol: "eye", keywords: "screen terminal message send") { reveal(); nav.peek(d.id) })
                     if l.short {
                         out.append(Command(id: "approve", group: d.id, label: "Approve: \(l.msg ?? "the prompt")", symbol: "checkmark.circle", keywords: "permission yes allow") { Task { await store.answer(d, approve: true) } })
@@ -140,7 +144,7 @@ struct PaletteOverlay: View {
         out += [
             Command(id: "verify", group: "Record", label: "Verify every docket's record", symbol: "checkmark.shield", keywords: "check chain signatures") { store.verifyAll() },
             Command(id: "settings", group: "Settings", label: "Standing orders and gates", symbol: "list.bullet.clipboard", hint: "⌘,", keywords: "settings preferences gates ask auto pause post") { openSettingsTab("orders") },
-            Command(id: "settings-agents", group: "Settings", label: "Runtimes & Agents: Herdr, Rex, builder, checker", symbol: "person.2", keywords: "settings runtime herdr rex claude codex agy antigravity fix rounds pre-review") { openSettingsTab("agents") },
+            Command(id: "settings-agents", group: "Settings", label: "Runtimes & Agents: Rex, Herdr, builder, checker", symbol: "person.2", keywords: "settings runtime rex herdr claude codex agy antigravity fix rounds pre-review") { openSettingsTab("agents") },
             Command(id: "settings-repos", group: "Settings", label: "Repos: notes, checks, review guide", symbol: "folder", keywords: "settings checks base branch plan notes rules") { openSettingsTab("repos") },
             Command(id: "settings-guides", group: "Settings", label: "Guides and briefs", symbol: "text.book.closed", keywords: "settings guide brief prompt markdown pr style plan format") { openSettingsTab("guides") },
             Command(id: "th-system", group: "Theme", label: "Theme: System", symbol: "circle.lefthalf.filled", keywords: "appearance mode auto") { UserDefaults.standard.set("system", forKey: "theme") },

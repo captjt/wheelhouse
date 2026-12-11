@@ -105,7 +105,7 @@ final class Store {
     private(set) var reviewPaused = false
     /// How Review posts: "auto", or "ask".
     private(set) var reviewPost: String?
-    private(set) var spawnRuntime = "Herdr"
+    private(set) var spawnRuntime = "Rex"
     private(set) var buildRepos: [String] = []
     /// This hub's member handle in its workspace, if it's in one.
     private(set) var me: String?
@@ -565,7 +565,7 @@ final class Store {
         for r in state.fleetReviews {
             let d = state.byId[r.docket]
             let round = r.round.map { " (round \($0))" } ?? ""
-            let line = "\(r.kind.flatMap { attention[$0] } ?? "Needs you")\(round): \(r.text ?? r.title ?? "") · answer on \(r.node)"
+            let line = "\(r.kind.flatMap { attention[$0] } ?? "Needs you")\(round): \(r.text ?? r.title ?? "") · answer on \(macName(r.node))"
             items.append(InboxItem(kind: .review, docket: d, docketId: r.docket, title: d?.title ?? "Review \(r.key ?? r.docket)\(r.title.map { ": \($0)" } ?? "")", line: line, at: r.updatedAt, msg: nil, pr: nil, id: r.id, fleetReview: r, node: r.node))
         }
         for m in state.messages {
@@ -954,7 +954,7 @@ final class Store {
         let others = r["others"].int ?? 0
         let on = host == "local" ? "" : " on \(Where.split(host).1)"
         if docket == nil {
-            toast(host == "local" ? "\(id): \(appName(app)) started in \(state?.spawnRuntime ?? "Herdr")'s wheelhouse session" : "\(id): \(appName(app)) started\(on)")
+            toast(host == "local" ? "\(id): \(appName(app)) started in \(state?.spawnRuntime ?? "Rex")'s wheelhouse session" : "\(id): \(appName(app)) started\(on)")
         } else if others > 0 {
             toast("\(appName(app)) joined \(id) beside \(plural(others, "other agent")), in wheelhouse/\(pane)\(on)")
         } else {

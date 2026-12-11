@@ -4,6 +4,7 @@ description: What Wheelhouse protects, what it doesn't, and what to do about the
 ---
 
 import { Aside } from "@astrojs/starlight/components";
+import Experimental from "../../../components/Experimental.astro";
 
 Wheelhouse runs on your Mac, as you, next to agents that also run as you. This
 page says what it protects, what it doesn't, and what to do about the gap.
@@ -178,6 +179,25 @@ on it, so you can see who joined and when. Review's and Build's dockets refuse j
 protocol's. A message from another agent carries no more authority than any
 other text, and the agents' instructions say so.
 
+### Two Macs
+
+[Paired Macs](/fleet/overview/) <Experimental of="fleet" tag /> trust each other only as far as you set:
+
+- **Every entry is signed** and checked against the fleet log's keys before
+  the other Mac keeps it. Each docket has one writer, the Mac holding its
+  pen, and both Macs refuse anything else.
+- **Only what you serve leaves a Mac**, with `fleet.serve`. The default is
+  memory only. A served docket is copied whole, to be kept on the other
+  Mac's disk.
+- **The other Mac answers your agents only when you let it**, with
+  `fleet.answer`. Each answer names the prompt you saw, counts once, and
+  expires in 30 seconds. A message from it can't start with `!`, `/` or `#`.
+- **Pairing is checked by a person.** You read six words off one Mac's
+  screen and type them on the other. The root key's backup is sealed under
+  your passphrase, and kept offline.
+
+See [How it stays correct](/fleet/correct/).
+
 ## What it doesn't protect
 
 **Agents run as you, so a determined agent can do what you can.** The wall
@@ -202,6 +222,10 @@ reviews. Running as you, an agent can:
   each save replaces in `~/.config/wheelhouse/.history/`, but it can't tell
   such a call from yours.
 
+A Mac you name in `fleet.answer` can do to your agents what you can from
+this Mac's app: approve, deny, and type to them. Who pressed is that Mac's
+word. Name only a Mac you'd let sit at this one.
+
 Two narrow gaps remain in what the hub itself does:
 
 - A runtime can't check a prompt and send a key in one step. Between the
@@ -219,7 +243,7 @@ Two narrow gaps remain in what the hub itself does:
   `--dangerously-skip-permissions`, or with blanket allow rules for `curl`,
   `security` or `git push`.
 - **For untrusted code, isolate the agents:** Claude Code's sandbox with
-  network limits, or a separate macOS user with its own Rex or Herdr. Real
+  network limits, or a separate macOS user with its own Rex. Real
   isolation between agents and the hub is planned.
 
 ## Reporting a problem

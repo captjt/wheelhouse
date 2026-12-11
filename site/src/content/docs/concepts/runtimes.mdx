@@ -1,35 +1,37 @@
 ---
 title: Rex and Herdr
-description: Wheelhouse follows Rex and Herdr at the same time, through one interface. Where new agents open, how agents talk across runtimes, and how addresses work.
+description: Rex is the runtime Wheelhouse recommends, and the one these docs show. Herdr works too, as a second runtime. Where new agents open, how agents talk across runtimes, and how addresses work.
 ---
 
 import { Aside, CardGrid, LinkCard } from "@astrojs/starlight/components";
 import Shot from "../../../components/Shot.astro";
-import Shots from "../../../components/Shots.astro";
+import Experimental from "../../../components/Experimental.astro";
 
 Your agents run in terminals, and a **runtime** is the terminal multiplexer that
-holds them: [Rex](https://www.superlogical.com/rex) or
-[Herdr](https://herdr.dev) ([herdr-core](https://herdr.dev/core/), with the
-Herdr app and its [phone app](https://herdr.dev/mobile/)). Wheelhouse follows
-every runtime on your Mac at once, so it doesn't matter which one an agent runs
-in. Wheelhouse never draws a terminal itself: **Open in Rex** or **Open in
-Herdr** takes you to the pane.
+holds them. Wheelhouse is built around [Rex](https://www.superlogical.com/rex):
+it's the runtime we recommend, and the one these docs show. Wheelhouse also
+follows [Herdr](https://herdr.dev) ([herdr-core](https://herdr.dev/core/), with
+the Herdr app and its [phone app](https://herdr.dev/mobile/)), as a
+[second runtime](#herdr) <Experimental of="herdr" tag />. With both installed, it follows both at
+once. Wheelhouse never draws a terminal itself: **Open in Rex** takes you to the
+pane.
 
-<Shot name="agents" alt="The Agents view: agents in Rex's acme-api and storefront sessions and in Herdr's acme-web space, side by side, each with its state and docket" />
+<Shot name="agents" alt="The Agents view: agents in Rex's acme-api and storefront sessions and in Herdr's acme-web space, each session tagged with its runtime, and each agent with its state and docket" />
 
-## One interface for both
+## One interface
 
-- **One list of agents.** Every agent in a Rex pane or a Herdr terminal gets a
-  docket, in the same Inbox, Active list, Agents view and sessions.
-- **Several agents on one docket.** Any number, in Rex and Herdr at once. See
+- **One list of agents.** Every agent in a Rex pane gets a docket, in the
+  Inbox, Active list, Agents view and sessions. With Herdr installed too, its
+  agents join the same lists.
+- **Several agents on one docket.** Any number. See
   [Agents on a docket](/concepts/agents/#several-agents-on-one-docket).
+- **Answer every agent the same way.** Approve a prompt, queue a prompt, read
+  the screen, or open the pane, from the Mac, the menu bar or your phone.
+  Before a key goes in, the hub reads the prompt again from the agent's own
+  runtime and sends the key only if it's the one you saw.
 - **Agents talk across runtimes.** A Claude Code in Rex can `wh send` to a Codex
   in Herdr and get its reply. A message goes in through the receiving pane's own
   runtime, between its turns.
-- **Answer either the same way.** Approve a prompt, queue a prompt, read the
-  screen, or open the pane, from the Mac, the menu bar or your phone. Before a
-  key goes in, the hub reads the prompt again from its own runtime and sends the
-  key only if it's the one you saw.
 
 ```sh
 wh status     # each runtime: following, not connected, or not installed
@@ -38,54 +40,39 @@ wh status     # each runtime: following, not connected, or not installed
 A runtime that isn't installed isn't an error. The hub looks for it again every
 minute.
 
-## How they compare
-
-| | Rex | Herdr |
-| --- | --- | --- |
-| Runs the panes | the Rex server | herdr-core (`hc` 0.1.20 or later) |
-| Shows them | Rex.app | the Herdr app, and its phone app |
-| A pane | a block (`block:…`) | a terminal (`herdr:t2h`) |
-| A session | a Rex session | a space |
-| A tab | a window | a tab |
-| Open in… | Rex.app | the Herdr app |
-
 ## Where new agents open
 
-`wh start`, Build and Review open their panes in one runtime: Rex, unless you
-pick Herdr in Settings (**Runtimes** in the web app, **Agents** in
-Wheelhouse.app), or set it in
-`~/.config/wheelhouse/settings.json`:
+`wh start`, Build and Review open their panes in Rex. With only Herdr
+installed, they open in Herdr. To open them in Herdr with both installed, pick
+it in Settings (**Runtimes** in the web app, **Agents** in Wheelhouse.app), or
+set it in `~/.config/wheelhouse/settings.json`:
 
 ```json
 { "runtime": "herdr" }
 ```
 
 The sessions keep their names in either runtime: `wheelhouse` for agents you
-start, `wheelhouse-builds` and `wheelhouse-reviews` for the protocols. In Herdr
-each is a space, and each docket, task or PR a tab in it.
+start, `wheelhouse-builds` and `wheelhouse-reviews` for the protocols.
 
 Switching takes effect for the next pane. A Build or a Review already running
 keeps its panes where they are: every pane is driven by its own runtime,
 whatever the setting says now.
 
-<Shots>
-  <Shot name="runtimes" alt="Settings, Runtimes: new agents open in Rex or Herdr, and both are followed, each with its agents" />
-  <Shot name="docket-herdr" alt="A docket whose agent runs in Herdr: its Herdr pane in the properties, and Open in Herdr" />
-</Shots>
+<Shot name="runtimes" alt="Settings, Runtimes: new agents open in Rex, and both runtimes are followed, each with its agents" />
 
 ## Agents on other hosts
 
-An agent can run on another machine: a Herdr machine you added with
-`hc machine add`, or a Rex host in `rex hosts`. **New docket** (Agent) and
-**Start an agent** list them beside This Mac; pick one, then browse its folders
-or type a path there. Wheelhouse doesn't add hosts: set them up in Herdr or Rex,
-and they appear.
+An agent can run on another machine: a Rex host in `rex hosts`, or a Herdr
+machine you added with `hc machine add`. **New docket** (Agent) and **Start an
+agent** list them beside This Mac; pick one, then browse its folders or type a
+path there. Wheelhouse doesn't add hosts: set them up in Rex or Herdr, and they
+appear.
 
-- **A Herdr machine:** the agent opens with `hc run --on`, and herdr-core
-  streams its terminal with the rest.
 - **A Rex host:** the agent opens on that host's Rex server, and the hub follows
   that server beside your own. Messages, keys and approvals go to the agent's
   own server.
+- **A Herdr machine:** the agent opens with `hc run --on`, and herdr-core
+  streams its terminal with the rest.
 
 An agent on another machine starts through that machine's login shell, so it
 gets that machine's PATH. Its docket follows its status, and you approve,
@@ -112,12 +99,29 @@ runtimes (each has a `wheelhouse`), its panes' addresses name their runtime, in
 both and not in your own session is never a guess: the hub refuses it and
 names each match.
 
-## Agents in Herdr
+## Herdr
+
+<Experimental of="herdr">
+  <p>Rex is the runtime we recommend. Herdr support is newer, and has had less use than Rex.</p>
+</Experimental>
 
 An agent you start yourself in a Herdr terminal gets a docket once it reports
 its status, as in Rex. `wh` and the hooks find its pane from `HC_TERMINAL_ID`,
 so `wh brief`, `wh send` and the rest work the same, and the agent instructions
-apply when either `REX_SESSION` or `HC_TERMINAL_ID` is set.
+apply when either `REX_SESSION` or `HC_TERMINAL_ID` is set. **Open in Herdr**
+takes you to its pane.
+
+| | Rex | Herdr |
+| --- | --- | --- |
+| Runs the panes | the Rex server | herdr-core (`hc` 0.1.20 or later) |
+| Shows them | Rex.app | the Herdr app, and its phone app |
+| A pane | a block (`block:…`) | a terminal (`herdr:t2h`) |
+| A session | a Rex session | a space |
+| A tab | a window | a tab |
+| Open in… | Rex.app | the Herdr app |
+
+In Herdr, each of Wheelhouse's sessions is a space, and each docket, task or PR
+a tab in it.
 
 - herdr-core starts programs in its own environment. Wheelhouse gives each agent
   it starts your shell's PATH, as it does in Rex.
@@ -125,6 +129,8 @@ apply when either `REX_SESSION` or `HC_TERMINAL_ID` is set.
   Claude Code or Codex is first on that PATH.
 - `wh doctor` checks each runtime that's installed. The one new agents open in
   must be followed.
+
+<Shot name="docket-herdr" alt="A docket whose agent runs in Herdr: its Herdr pane in the properties, and Open in Herdr" />
 
 <Aside type="note">
 Wheelhouse needs a Rex build, or herdr-core 0.1.20 or later, whose agents report

@@ -106,7 +106,7 @@ static KIND_AGENT: Kind = Kind::Agent;
 static KIND_TEXT_LINE: Kind = Kind::Text { multiline: false };
 static KIND_DIR: Kind = Kind::Path { dir: true };
 
-const RUNTIMES: &[&str] = &["herdr", "rex"];
+const RUNTIMES: &[&str] = &["rex", "herdr"];
 const UPDATE_MODES: &[&str] = &["merge", "rebase"];
 const PLAN_MODES: &[&str] = &["full", "summary", "off"];
 const POST_OVERRIDES: &[&str] = &["config", "ask", "auto"];
@@ -121,9 +121,9 @@ pub const REGISTRY: &[Setting] = &[
         key: "runtime",
         store: Store::Settings,
         kind: Kind::Choice(RUNTIMES),
-        default: Some("\"herdr\""),
+        default: Some("\"rex\""),
         label: "New agents open in",
-        help: "Where wh start, Build and Review open new panes. Agents already running stay where they are.",
+        help: "Where wh start, Build and Review open new panes: Rex by default, or Herdr when Rex isn't installed. Agents already running stay where they are.",
         section: "Agents",
         access: Access::Edit,
         restart: false,
@@ -2966,8 +2966,8 @@ mod tests {
         // Choice
         let ch = Kind::Choice(RUNTIMES);
         assert!(ch.validate("runtime", &json!("herdr")).is_ok());
-        expect_bad(ch, "runtime", json!("tmux"), "one of herdr, rex");
-        expect_bad(ch, "runtime", json!(1), "one of herdr, rex");
+        expect_bad(ch, "runtime", json!("tmux"), "one of rex, herdr");
+        expect_bad(ch, "runtime", json!(1), "one of rex, herdr");
         // Plan accepts `false` as `"off"`
         assert!(Kind::Choice(PLAN_MODES).validate("build.repos.acme/api.plan", &json!(false)).is_ok());
         assert!(Kind::Choice(PLAN_MODES).validate("build.repos.acme/api.plan", &json!("off")).is_ok());

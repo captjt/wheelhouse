@@ -202,7 +202,7 @@ its trust boundary (docs/security.md).
 
 | Key | Type | Default | Env | Notes |
 | --- | --- | --- | --- | --- |
-| `runtime` | `herdr` \| `rex` | `"herdr"` | `WH_RUNTIME` | Where wh start, Build and Review open new panes. Agents already running stay where they are. |
+| `runtime` | `rex` \| `herdr` | `"rex"` | `WH_RUNTIME` | Where wh start, Build and Review open new panes: Rex by default, or Herdr when Rex isn't installed. Agents already running stay where they are. |
 | `build.builder` | agent (`claude`, `codex`, `agy`, `pi`) | `"claude"` | none | Plans the work, builds it, and addresses review comments. |
 | `build.checker` | agent (`claude`, `codex`, `agy`, `pi`) | `"claude"` | none | Judges the branch against the intent and the plan in a fresh session. |
 | `build.prereview.reviewers` | list of agent (`claude`, `codex`, `agy`, `pi`) | `[]` | none | Blind reviewers that read the branch before the PR opens. |

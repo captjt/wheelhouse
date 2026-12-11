@@ -64,8 +64,8 @@ enum Snapshot {
         Shot(name: "inbox", place: .inbox),
         // A workspace's shared dockets (docs/teams.md): only against a hub in one.
         Shot(name: "team", place: .team, select: "ACME-1"),
-        // Rex and Herdr side by side: every agent, and a docket whose agent is in Herdr.
-        Shot(name: "agents", place: .agents, select: snapHerdr),
+        // Every agent, Rex's sessions with Herdr's, and a Rex agent's docket.
+        Shot(name: "agents", place: .agents, select: "D-6"),
         Shot(name: "docket-herdr", place: .active, select: snapHerdr) { _ in docketTab("docket") },
         Shot(name: "chat", place: .active, select: "D-6") { _ in docketTab("chat") },
         Shot(name: "reviews", place: .reviews, select: snapReview),

@@ -1002,7 +1002,7 @@ pub fn served(core: &Core) -> Result<Served> {
 
 // ---- what you see ----
 
-/// The fleet as `wh fleet status` and the apps show it.
+/// The fleet as `wh fleet` and the apps show it.
 pub fn status(core: &Core) -> Value {
     let Some(r) = &core.link.roster else {
         return json!({ "in_fleet": false, "node": core.fleet.node(), "prefix": core.fleet.prefix(), "joining": core.link.join.as_ref().map(|j| json!({ "fingerprint": j.fingerprint })) });

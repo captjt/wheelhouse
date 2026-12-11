@@ -117,7 +117,12 @@ struct ChatView: View {
             case "artifact":
                 put(.file(e), e.actorType == "agent" ? by : nil)
             case "release":
-                put(.pause(e.seq, "\(who.map { "\($0)'s session" } ?? "The session") ended: \(x["reason"].str ?? "released")"), by)
+                // Left with no reason given (wh leave): it left, its session goes on.
+                if x["reason"].str == "left" {
+                    put(.pause(e.seq, "\(who ?? "The agent") left"), by)
+                } else {
+                    put(.pause(e.seq, "\(who.map { "\($0)'s session" } ?? "The session") ended: \(x["reason"].str ?? "released")"), by)
+                }
             default: break
             }
         }
@@ -139,7 +144,10 @@ struct ChatView: View {
         let state = tlive?.state
         let reason = store.state?.staleReason(for: tlive)
         let canSend = tlive != nil && state != .error && reason == nil
-        let willQueue = state == .working || state == .starting || state == .blocked
+        let mode = Fleet.compose(state, penAway: d.penAway)
+        let willQueue = mode == .queue
+        // At work on another Mac: its hub takes a message from here only between turns.
+        let waits = mode == .wait
         // While it works: ↩ queues it for the turn's end; Send now (⌘⇧↩)
         // steers the running turn, for an agent that reads it at its next step.
         let showSteer = (state == .working || state == .starting) && tlive?.steer == true
@@ -225,7 +233,7 @@ struct ChatView: View {
                     }
                     Editor(
                         text: $text,
-                        placeholder: tlive == nil ? "\(app) isn't running" : state == .error ? "\(app) stopped with an error" : willQueue ? "Queue a message for \(app)…" : state == .done ? "Reply to \(app)…" : "Message \(app)…",
+                        placeholder: tlive == nil ? "\(app) isn't running" : state == .error ? "\(app) stopped with an error" : waits ? Fleet.waitsWords(app, on: d.penAway ?? "") : willQueue ? "Queue a message for \(app)…" : state == .done ? "Reply to \(app)…" : "Message \(app)…",
                         returnSends: true,
                         minHeight: 20,
                         maxHeight: 180,
@@ -254,7 +262,7 @@ struct ChatView: View {
                             .foregroundStyle(.white)
                     }
                     .buttonStyle(.plain)
-                    .disabled(empty || busy || !canSend)
+                    .disabled(empty || busy || !canSend || waits)
                     .help(reason ?? (willQueue ? "Queue it: everything queued goes in together when \(app)'s turn ends (↩)" : "Send to \(app) (↩; ⇧↩ for a new line)"))
                 }
             }
@@ -282,6 +290,7 @@ struct ChatView: View {
         let target = d.member(block: to).flatMap { $0.on ? $0 : nil }
         let live = d.hasAgents ? (target ?? d.onAgents.first)?.live : d.live
         guard !t.isEmpty, !busy, let live, !live.stale else { return }
+        guard steer || Fleet.compose(live.state, penAway: d.penAway) != .wait else { return }
         busy = true
         Task {
             if await store.send(d.id, t, block: d.blockFor(target), steer: steer) {
@@ -617,10 +626,12 @@ struct PaneSheet: View {
         let state = live?.state
         let several = d?.several == true
         let app = a.map { several ? $0.label : appName($0.app) } ?? appName(d?.agent?.app)
-        let runtime = a?.runtime ?? d?.runtime ?? "Herdr"
+        let runtime = a?.runtime ?? d?.runtime ?? "Rex"
         let staleWhy = store.state?.staleReason(for: live)
         let why: String? = staleWhy ?? (gone ? "\(a.map { several ? $0.label : appName($0.app) } ?? "That agent") left \(id)." : state == .error ? "\(app) stopped with an error." : state == nil ? "The pane isn't open in \(runtime)." : nil)
-        let queues = state == .working || state == .starting || state == .blocked
+        let mode = Fleet.compose(state, penAway: d?.penAway)
+        let queues = mode == .queue
+        let away = d?.penAway
         let act = d?.blockFor(a)
         VStack(spacing: 0) {
             HStack(spacing: 10) {
@@ -645,9 +656,12 @@ struct PaneSheet: View {
                     .fixedSize()
                     .help("Which of \(d.id)'s agents to look at")
                 }
-                Button("Open in \(runtime)", systemImage: "terminal") { store.openInRex(id, block: act) }
-                    .disabled(staleWhy != nil)
-                    .help(staleWhy ?? "Bring the pane to the front in \(runtime)")
+                // Another Mac's docket: its panes are that Mac's (their screen still comes here).
+                if away == nil {
+                    Button("Open in \(runtime)", systemImage: "terminal") { store.openInRex(id, block: act) }
+                        .disabled(staleWhy != nil)
+                        .help(staleWhy ?? "Bring the pane to the front in \(runtime)")
+                }
                 Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
             }
             .padding(14)
@@ -702,11 +716,11 @@ struct PaneSheet: View {
                             .foregroundStyle(K.muted)
                     }
                     HStack(alignment: .bottom, spacing: 8) {
-                        Editor(text: $text, placeholder: why ?? (queues ? "Queue a message for \(app)…" : "Message \(app)…"), minHeight: 20, maxHeight: 120, onSubmit: { send(act) })
+                        Editor(text: $text, placeholder: why ?? (mode == .wait ? Fleet.waitsWords(app, on: away ?? "") : queues ? "Queue a message for \(app)…" : "Message \(app)…"), minHeight: 20, maxHeight: 120, onSubmit: { if mode != .wait { send(act) } })
                             .disabled(why != nil)
                         Button(queues ? "Queue  ⌘↩" : "Send  ⌘↩") { send(act) }
                             .buttonStyle(.borderedProminent).tint(K.accent)
-                            .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || busy || why != nil)
+                            .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || busy || why != nil || mode == .wait)
                             .help(staleWhy ?? "")
                     }
                 }

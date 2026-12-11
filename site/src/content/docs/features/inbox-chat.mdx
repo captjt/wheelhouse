@@ -6,9 +6,10 @@ description: Everything that waits on you, from every agent, in one list, and a 
 import { Aside } from "@astrojs/starlight/components";
 import Shot from "../../../components/Shot.astro";
 import Shots from "../../../components/Shots.astro";
+import Experimental from "../../../components/Experimental.astro";
 
 Agents ask only what only you can decide. Both apps open on the **Inbox** by
-default, where those asks land from every agent in Rex and Herdr alike (you can
+default, where those asks land from every agent you run (you can
 pick another opening view per device in Display settings). **Chat** is how you
 talk back: to any agent, from your Mac or your phone, while it works or between
 turns.
@@ -94,7 +95,7 @@ answer goes nowhere.
 <Aside type="note">
 Claude Code's permission prompts and multi-choice questions are answered from
 the apps today. Codex's and Antigravity's prompts show in the Inbox; to answer
-one, **Open in Rex** or **Open in Herdr** takes you to its pane.
+one, **Open in Rex** (or **Open in Herdr**) takes you to its pane.
 </Aside>
 
 ### Keys
@@ -170,8 +171,8 @@ See [Agents on a docket](/concepts/agents/).
 
 Chat talks to one agent. On the **Docket** view, the composer defaults to
 **Message &lt;agent&gt;** when an agent is live on the docket (switch to **Note
-on record** for a passive note), and supports `@tests`, `@all`, `/ask`,
-`/decide`, `/task`, and `/note`. See
+on record** for a passive note), and supports `/note`, and the commands
+`@tests`, `@all`, `/ask`, `/decide` and `/task` <Experimental of="composer" tag />. See
 [the composer](/concepts/dockets/#the-composer).
 
 ### From an agent

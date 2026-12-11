@@ -10,6 +10,7 @@ import {
 import { Person, PersonDot } from "./Team";
 import {
   agentLabel,
+  leftWords,
   agentOfEntry,
   agentsOn,
   appName,
@@ -64,7 +65,7 @@ import {
   AnswerButtons,
   PaneButton,
   StaleChip,
-  onThisMac,
+  focusHere,
   usePane,
 } from "./Pane";
 import { QuestionPicker } from "./Picker";
@@ -83,7 +84,7 @@ import { BuildIt, BuildPanel } from "./Builds";
 import { IconExternal } from "./icons";
 import { LinearChip, LinearModal } from "./Linear";
 import { get, post } from "./api";
-import { macName, penAway, penSaid } from "./fleet";
+import { composeMode as sendMode, handTo, macName, penAway, penBanner, penSaid, waitsWords } from "./fleet";
 import { useHandPen } from "./Pen";
 import { IconIssue, IconPR } from "./icons";
 import { useToast } from "./ui";
@@ -548,7 +549,7 @@ export function DocketScreen({
           onClick={() => d.hand_to && void handPen(d.id, d.hand_to, reload)}
           title={`Hand ${d.id}'s pen to ${macName(d.hand_to ?? "")}: it writes ${d.id} from then, with its work`}
         >
-          <span className="prop-text">Hand to {macName(d.hand_to ?? "")}</span>
+          <span className="prop-text">{handTo(d.hand_to ?? "")}</span>
         </button>
       )}
     </Prop>
@@ -686,7 +687,7 @@ export function DocketScreen({
                   onClick={() => !d.live?.stale && pane.act(d.id)}
                   title={
                     staleReason(hub.state, d.live) ??
-                    (onThisMac()
+                    (focusHere(d)
                       ? `Open ${d.agent.rex_session} / ${d.agent.pane} in ${paneRuntime(d)} (O)`
                       : "View the pane (O)")
                   }
@@ -1012,7 +1013,7 @@ export function DocketScreen({
                   <StaleChip live={d.live} />
                   {d.hand_to && (
                     <button className="m-chip" onClick={() => d.hand_to && void handPen(d.id, d.hand_to, reload)}>
-                      Hand to {macName(d.hand_to)}
+                      {handTo(d.hand_to)}
                     </button>
                   )}
                   {d.review && (
@@ -1128,7 +1129,7 @@ export function DocketScreen({
                         </span>
                       ) : l.answer_on && !l.away ? (
                         <span className="callout-stale-note">
-                          Answer it on {l.answer_on}
+                          Answer it on {macName(l.answer_on)}
                         </span>
                       ) : (
                         <PaneButton
@@ -1136,7 +1137,7 @@ export function DocketScreen({
                           block={a.block}
                           live={l}
                           small
-                          label={onThisMac() ? `Answer in ${rt}` : "View pane"}
+                          label={focusHere(d) ? `Answer in ${rt}` : "View pane"}
                         />
                       )}
                     </div>
@@ -1560,7 +1561,7 @@ function AgentsProp({ d }: { d: Docket }) {
         title={
           reason ??
           (a.live
-            ? `${onThisMac() ? `Open ${a.rex_session} / ${a.pane} in ${rt}` : "View the pane"}${a.addr ? `\nMessage it: wh send --to ${a.addr}` : ""}`
+            ? `${focusHere(d) ? `Open ${a.rex_session} / ${a.pane} in ${rt}` : "View the pane"}${a.addr ? `\nMessage it: wh send --to ${a.addr}` : ""}`
             : `Not running${a.left ? `: ${a.left}` : ""}`)
         }
       >
@@ -2551,7 +2552,15 @@ function ActivityLine({
         return sys(
           app,
           <>
-            <b>{agent}</b> left: {data.reason}
+            <b>{agent}</b> {leftWords(data.reason)}
+          </>,
+        );
+      // Left with no reason given (wh leave): it left, its session goes on.
+      if (data.reason === "left")
+        return sys(
+          app,
+          <>
+            <b>{agent}</b> left
           </>,
         );
       return sys(
@@ -2679,7 +2688,7 @@ function PenBar({ d, reload }: { d: Docket; reload: () => void }) {
   };
   return (
     <div className="pen-away" role="status">
-      <span>on {macName(node)}'s pen</span>
+      <span>{penBanner(node)}</span>
       <span className="muted">·</span>
       <button className="link-btn" onClick={ask} disabled={busy} title={`Ask ${macName(node)} for ${d.id}'s pen: this Mac writes it from then`}>
         {busy ? "Asking…" : "Ask for it"}
@@ -2807,9 +2816,16 @@ const Composer = forwardRef<
       : "note";
   const sugg = suggestions(text, d);
   const staleWhy = staleReason(hub.state, d.live);
-  const warn = text.trim()
-    ? composeWarning(payload, d, (a) => staleReason(hub.state, a.live))
-    : null;
+  // A prompt to another Mac's agent while it's busy: that Mac's hub takes
+  // one from here only between turns, never queued.
+  const busyOn =
+    effectiveMode === "agent" && kind === "instruct" && sendMode((leadAgent?.live ?? d.live)?.state, d) === "wait"
+      ? penAway(d)
+      : null;
+  const warn =
+    (text.trim()
+      ? composeWarning(payload, d, (a) => staleReason(hub.state, a.live))
+      : null) ?? (busyOn ? { text: waitsWords(targetName, busyOn), blocked: true } : null);
   useEffect(() => {
     const done = (e: Event) =>
       (e as CustomEvent<string>).detail === d.id &&
@@ -2820,7 +2836,7 @@ const Composer = forwardRef<
   const complete = (s: Suggestion) => (setText(s.insert), setPick(0));
   const send = () => {
     const t = prepareComposePayload(text, effectiveMode, leadHandle);
-    if ((!t && !tray.length) || busy || !trayOk.ok) return;
+    if ((!t && !tray.length) || busy || !trayOk.ok || busyOn) return;
     setBusy(true);
     const sending = tray;
     post<ComposeResult>(`/api/dockets/${encodeURIComponent(d.id)}/compose`, {

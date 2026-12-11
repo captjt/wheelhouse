@@ -196,7 +196,7 @@ private func waitUntil(
     let facets = InboxFilter.facets(from: items, tasks: state.tasks)
     #expect(facets.repos == ["acme-api", "acme-web"])
     #expect(facets.sessions == ["frontend", "wheelhouse"])
-    #expect(facets.runtimes == ["Herdr", "Rex"])
+    #expect(facets.runtimes == ["Rex", "Herdr"])
 
     let byRepo = InboxFilter(repo: "acme-api").apply(items)
     #expect(byRepo.map(\.id) == ["D-1", "m9"])

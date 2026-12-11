@@ -122,7 +122,7 @@ quiet=$(($(date +%s) - t0))
 presence_of mbp studio | jq -e '(.awake | not) and .last_heard > 0' >/dev/null || fail "the studio still shows awake after ${quiet}s: $(presence_of mbp studio)"
 [ "$quiet" -ge 20 ] || fail "the studio showed asleep after only ${quiet}s"
 said=$(as mbp "$wh" fleet)
-grep -qE "peer studio .* studio is asleep, or off the network \(last heard [0-9]+ s ago\)" <<<"$said" || fail "wh fleet on mbp: $said"
+grep -qE "peer studio .* is asleep, or off the network \(last heard [0-9]+ s ago\)" <<<"$said" || fail "wh fleet on mbp: $said"
 # Display only: its prompt is still shown, greyed, waiting on it; an answer
 # is still tried (and fails at once, saying when it was last heard).
 shows '.away and .msg == "Run the linter?" and (.answerable | not)' || fail "the studio's prompt while it's asleep: $(live_on_mbp)"
@@ -130,7 +130,7 @@ api "$(base mbp)/api/state" | jq -e --arg d "$SD" '.asks | any(.docket == $d and
 asleep_before=$(db mbp "SELECT COUNT(*) FROM fleet_writes WHERE outcome = 'asleep'")
 t0=$(date +%s)
 code=$(try -X POST "$(base mbp)/api/dockets/$SD/send" -d '{"text": "are you there?"}')
-[ "$code" = 503 ] && jq -e '.error | test("^studio is asleep, or off the network \\(last heard [0-9]+ s ago\\)")' "$t/body" >/dev/null || fail "a message while the studio is down: $code $(cat "$t/body")"
+[ "$code" = 503 ] && jq -e '.error | test("^[^:]+ is asleep, or off the network \\(last heard [0-9]+ s ago\\)")' "$t/body" >/dev/null || fail "a message while the studio is down: $code $(cat "$t/body")"
 [ $(($(date +%s) - t0)) -le 4 ] || fail "the message to a sleeping studio took $(($(date +%s) - t0))s to fail"
 [ "$(db mbp "SELECT COUNT(*) FROM fleet_writes WHERE outcome = 'asleep'")" -gt "$asleep_before" ] || fail "the try wasn't counted as asleep"
 start studio || fail "the studio didn't start again"
@@ -170,7 +170,7 @@ stop studio
 before_mbp=$(db mbp "SELECT COUNT(*) FROM messages")
 t0=$(date +%s)
 code=$(try -X POST "$(base mbp)/api/messages" -d '{"to": "studio/agent", "body": "still there?", "block": "block:agent-1"}')
-[ "$code" = 503 ] && jq -e '.error | test("^studio is asleep, or off the network.*: the message wasn.t sent")' "$t/body" >/dev/null || fail "a message while the studio is down: $code $(cat "$t/body")"
+[ "$code" = 503 ] && jq -e '.error | test("^[^:]+ is asleep, or off the network.*: the message wasn.t sent")' "$t/body" >/dev/null || fail "a message while the studio is down: $code $(cat "$t/body")"
 code=$(try -X POST "$(base mbp)/api/messages/$n2/reply" -d '{"body": "one more thing", "block": "block:agent-1"}')
 [ "$code" = 503 ] && jq -e '.error | test("the reply wasn.t sent")' "$t/body" >/dev/null || fail "a reply while the studio is down: $code $(cat "$t/body")"
 [ $(($(date +%s) - t0)) -le 8 ] || fail "two sends to a sleeping studio took $(($(date +%s) - t0))s"

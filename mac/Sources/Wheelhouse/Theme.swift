@@ -89,19 +89,19 @@ struct NodeChip: View {
 
     var body: some View {
         if let node {
-            Text(node)
+            Text(macName(node))
                 .font(.system(size: 10.5, weight: .medium))
                 .foregroundStyle(K.muted)
                 .padding(.horizontal, 6)
                 .padding(.vertical, 1.5)
                 .overlay(Capsule().strokeBorder(K.line2))
                 .fixedSize()
-                .help("On \(node)")
+                .help("On \(macName(node))")
         }
     }
 }
 
-/// "studio asleep": another Mac's item while that Mac isn't heard from.
+/// "Mac Studio asleep": another Mac's item while that Mac isn't heard from.
 struct AsleepChip: View {
     let node: String?
 

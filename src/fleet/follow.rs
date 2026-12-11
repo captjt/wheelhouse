@@ -295,13 +295,14 @@ async fn follow_peer(shared: Shared, node: String) {
             say!("fleet: {node}: {msg}");
         }
         let broken = e.downcast_ref::<LogBroken>().map(|b| b.0.clone());
+        let asleep_words = asleep.then(|| super::presence::asleep_words(&shared.lock(), &node));
         set_live(&shared, &node, |l| {
             l.failures += 1;
             l.online = false;
             if broken.is_some() {
                 l.log_broken = broken.clone();
             }
-            l.error = Some(if asleep { format!("{node} is asleep, or off the network") } else { msg.clone() });
+            l.error = Some(asleep_words.clone().unwrap_or_else(|| msg.clone()));
             if skew.is_some() {
                 l.skew_ms = skew;
             }

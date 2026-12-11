@@ -46,6 +46,36 @@ pub fn tilde(path: &str) -> String {
     }
 }
 
+/// Every path in `text` under the home folder as `~/…`: for words that go
+/// on the record, which keeps this Mac's home as `~` (as it does agents'
+/// folders), never the account's name in it.
+pub fn tilde_in(text: &str) -> String {
+    tilde_in_home(text, &home().to_string_lossy())
+}
+
+/// [`tilde_in`] with the home folder given. Only the whole folder is
+/// taken: `/Users/you/x` and `/Users/you` alone, never `/Users/yours`
+/// or `/Volumes/x/Users/you`.
+pub fn tilde_in_home(text: &str, home: &str) -> String {
+    let home = home.trim_end_matches('/');
+    if home.is_empty() {
+        return text.to_string();
+    }
+    let name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/');
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find(home) {
+        let (before, after) = (&rest[..i], &rest[i + home.len()..]);
+        let starts = !before.ends_with(name);
+        let ends = after.is_empty() || after.starts_with('/') || !after.starts_with(name);
+        out.push_str(before);
+        out.push_str(if starts && ends { "~" } else { home });
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
 /// `~/x` as a path in the home folder; anything else as it is.
 pub fn expand(path: &str) -> PathBuf {
     match path.strip_prefix("~/") {
@@ -59,4 +89,28 @@ pub fn expand(path: &str) -> PathBuf {
 pub fn which(name: &str) -> Option<PathBuf> {
     let path = std::env::var("PATH").unwrap_or_default();
     path.split(':').map(PathBuf::from).chain(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from)).map(|d| d.join(name)).find(|p| p.is_file())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_home_folder_in_words_is_tilde_only_whole() {
+        let h = "/Users/you";
+        for (text, want) in [
+            ("in /Users/you/code/api-D-12 on wh/D-12", "in ~/code/api-D-12 on wh/D-12"),
+            ("/Users/you", "~"),
+            ("fatal: '/Users/you/code/api' and '/Users/you/x' differ", "fatal: '~/code/api' and '~/x' differ"),
+            ("no clone at /Users/yours/api", "no clone at /Users/yours/api"),
+            ("/Volumes/b/Users/you/api", "/Volumes/b/Users/you/api"),
+            ("/Users/you.old/api", "/Users/you.old/api"),
+            ("nothing here", "nothing here"),
+        ] {
+            assert_eq!(tilde_in_home(text, h), want, "{text}");
+        }
+        assert_eq!(tilde_in_home("/Users/you/x", "/Users/you/"), "~/x");
+        assert_eq!(tilde_in_home("/x", "/"), "/x", "a home of / changes nothing");
+        assert_eq!(tilde_in_home("/x", ""), "/x");
+    }
 }

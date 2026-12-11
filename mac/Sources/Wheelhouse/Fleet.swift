@@ -71,10 +71,30 @@ enum Fleet {
         return presence.array.first { $0["prefix"].str == d.prefix }?["node"].text
     }
 
-    /// "studio asleep": the badge on an item on a Mac that isn't heard from.
-    static func asleepBadge(_ node: String?) -> String { "\(node ?? "Other Mac") asleep" }
-    /// "waiting on studio (asleep)".
-    static func waitingOn(_ node: String?) -> String { "waiting on \(node ?? "the other Mac") (asleep)" }
+    /// "Mac Studio asleep": the badge on an item on a Mac that isn't heard
+    /// from, by its name (its node id when the hub has none).
+    static func asleepBadge(_ node: String?) -> String { "\(node.map(macName) ?? "Other Mac") asleep" }
+    /// "waiting on Mac Studio (asleep)".
+    static func waitingOn(_ node: String?) -> String { "waiting on \(node.map(macName) ?? "the other Mac") (asleep)" }
+
+    /// What a message to an agent in `state` does on a docket whose pen is
+    /// `penAway` (nil: this Mac's): sent, queued for the turn's end, or, to
+    /// an agent at work on another Mac, it waits: that Mac's hub takes one
+    /// from here only between turns, never queued (Send now still steers).
+    enum Compose: Equatable { case send, queue, wait }
+    static func compose(_ state: LiveState?, penAway: String?) -> Compose {
+        guard state == .working || state == .starting || state == .blocked else { return .send }
+        return penAway == nil ? .queue : .wait
+    }
+    /// The box's hint while it waits.
+    static func waitsWords(_ app: String, on node: String) -> String { "\(app) is busy on \(macName(node)): message it when its turn ends" }
+
+    /// What an agent did when it came off a docket: "left", with the reason
+    /// when it gave one (`wh leave --reason`). With none, the hub writes "left".
+    static func leftWords(_ reason: String?) -> String {
+        let r = reason?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return r.isEmpty || r == "left" ? "left" : "left: \(r)"
+    }
 
     /// One of this hub's own dockets: a fleet docket under its prefix.
     static func isOwn(_ id: String, prefix: String = Fleet.prefix) -> Bool {

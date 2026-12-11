@@ -5,9 +5,10 @@ description: How agents learn about Wheelhouse, what they do with wh from their 
 
 import { Aside, CardGrid, LinkCard } from "@astrojs/starlight/components";
 import Shot from "../../../components/Shot.astro";
+import Experimental from "../../../components/Experimental.astro";
 
-Every Claude Code, Codex, Antigravity or Pi agent in a Rex pane or a Herdr
-terminal is on a docket. You don't have to tell it: the hub sees the agent start
+Every Claude Code, Codex, Antigravity or Pi agent in a Rex pane (or a Herdr
+terminal) is on a docket. You don't have to tell it: the hub sees the agent start
 and opens one. Telling your agents about Wheelhouse lets them do more with it:
 read their brief, ask you things with buttons, keep files, and talk to each
 other.
@@ -133,7 +134,7 @@ reload over websockets doesn't pass through yet: reload by hand.
 
 ## Agents talking to each other
 
-`wh send --to ADDR` messages another agent, in Rex or Herdr. A message waits
+`wh send --to ADDR` messages another agent, in any runtime. A message waits
 until the receiving agent is between turns, then goes into its pane (see
 [When a message goes in](#when-a-message-goes-in)). Addresses
 are a pane's name (`reviewer`), `session/pane` (`api/builder`), a pane id, or
@@ -149,18 +150,17 @@ asked. Only your own messages, through Wheelhouse, are yours.
 
 ## Several agents on one docket
 
-A docket can have any number of agents, in Rex and Herdr at once. Each has its
-own place on the record, and the apps say which one did what and which one is
-asking.
+A docket can have any number of agents. Each has its own place on the record,
+and the apps say which one did what and which one is asking.
 
 - **Add one:** `wh start --docket D-12 "Write the tests"`, **Add an agent…** on
-  the docket's page, `/task write the tests` in its [composer](/concepts/dockets/#the-composer),
+  the docket's page, `/task write the tests` in its [composer](/concepts/dockets/#commands) <Experimental of="composer" tag />,
   or `wh join D-12 --role tests` from an agent's own pane.
-- **Instruct them:** `@tests check the retry jitter` in the docket's composer
+- **Instruct them** <Experimental of="composer" tag />: `@tests check the retry jitter` in the docket's composer
   goes to that agent as a prompt, by its pane's name, its role or its app.
   `@all` goes to every agent on it. What you send while one works waits for its
   turn to end.
-- **Ask them, or decide for them:** `/ask Which store? | Postgres | SQLite`
+- **Ask them, or decide for them** <Experimental of="composer" tag />: `/ask Which store? | Postgres | SQLite`
   puts a question to all of them, with the options as buttons. `/decide
   Store: Postgres` records your decision and tells them; it stands in each of
   their briefs.
@@ -198,9 +198,9 @@ it reads the pane again and types only when all of these hold:
 When any of these is in doubt, the message waits for the agent to go idle.
 After the hub restarts, it waits for the agent's next Stop.
 
-<Shot name="mac-agents" alt="Wheelhouse.app's Agents: Rex's acme-api and storefront and Herdr's acme-web, each tagged with its runtime, and a Herdr agent's docket beside them" />
+<Shot name="mac-agents" alt="Wheelhouse.app's Agents: Rex's acme-api and storefront and Herdr's acme-web, each tagged with its runtime, and the webhook retries agent's docket beside them, in Rex" />
 
 <CardGrid>
-  <LinkCard title="Rex and Herdr" description="Both runtimes at once, and how addresses work." href="/concepts/runtimes/" />
+  <LinkCard title="Rex and Herdr" description="Rex, Herdr, and how addresses work." href="/concepts/runtimes/" />
   <LinkCard title="Inbox and Chat" description="Answering agents, and talking to them from your phone." href="/features/inbox-chat/" />
 </CardGrid>

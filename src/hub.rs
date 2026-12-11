@@ -1793,6 +1793,11 @@ mod fleet_tests {
         assert!(crate::fleet::presence::items_from(&studio, "studio", &peer).messages.is_empty(), "a node's word on its own dockets is never taken as a peer's");
         let builds = crate::fleet::presence::items_from(&studio, "mbp", &serde_json::json!({ "builds": [{ "docket": "D-4", "kind": "blocked", "text": "Plan waits\u{1b}[31m" }, { "docket": "S-4", "text": "the studio's own" }, { "docket": "D-5" }] })).builds;
         assert_eq!(builds, vec![serde_json::json!({ "node": "mbp", "docket": "D-4", "kind": "blocked", "text": "Plan waits" })]);
+        // In Attention, by the Mac's name: its node id here, as mbp's hello gave none.
+        crate::fleet::presence::heard(&mut studio, "mbp");
+        studio.link.presence.get_mut("mbp").unwrap().items.builds = builds;
+        let said = crate::fleet::presence::attention(&studio);
+        assert_eq!((said.len(), said[0]["text"].as_str(), said[0]["node"].as_str()), (1, Some("Build on mbp: Plan waits"), Some("mbp")));
     }
 
     /// A message from mbp is from mbp here (`fleet:mbp`), so a reply goes
@@ -2265,6 +2270,24 @@ mod fleet_tests {
         assert_eq!(st, axum::http::StatusCode::SERVICE_UNAVAILABLE, "{why}");
         assert!(why.starts_with("studio is asleep, or off the network (last heard ") && why.contains(" ago): nothing was sent"), "{why}");
         assert_eq!(count(&shared, "asleep"), 1);
+        // By the Mac's name once its hello gave one, as the apps say it.
+        crate::fleet::store::peer_put(
+            shared.lock().store.conn(),
+            &crate::fleet::store::Peer {
+                hello: speaks.clone().map(|mut h| {
+                    h["name"] = "Mac Studio".into();
+                    h
+                }),
+                ..peer(format!("http://{closed}"))
+            },
+        )
+        .unwrap();
+        let (_, why) = forward(&shared, &s1, "approve", seen.clone()).await.unwrap().unwrap_err();
+        assert!(why.starts_with("Mac Studio is asleep, or off the network (last heard ") && why.ends_with("Answer it on Mac Studio, or here once it's awake"), "{why}");
+        // A pane there that isn't acted on from here names the Mac too; the
+        // setting it points at still takes this Mac's node id.
+        let why = crate::agents::peer_refusal(&shared.lock(), "studio", &s1);
+        assert!(why.starts_with(&format!("{s1} is Mac Studio's: ")) && !why.contains("studio's"), "{why}");
         // A message the studio took and then broke off from: never "asleep,
         // wasn't written". It can't be told.
         let broken = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2909,15 +2932,28 @@ mod fleet_tests {
         // the peer's as its hello said, cleaned; its node id when unsaid.
         {
             let mut core = mbp.lock();
-            core.link.computer_name = Some("Jordan\u{202e}s\n  MacBook   Pro".into());
+            core.link.computer_name = Some("Sam\u{202e}s\n  MacBook   Pro".into());
             let names = crate::fleet::link::status(&core)["names"].clone();
-            assert_eq!(names, serde_json::json!({ "mbp": "Jordans MacBook Pro", "studio": "studio" }));
+            assert_eq!(names, serde_json::json!({ "mbp": "Sams MacBook Pro", "studio": "studio" }));
             let mut named = peer("studio", at["studio"].clone(), true);
             named.hello = Some(serde_json::json!({ "pen": pen::PEN, "name": "Mac\u{7}  Studio " }));
             fs::peer_put(core.store.conn(), &named).unwrap();
             assert_eq!(crate::fleet::link::status(&core)["names"]["studio"], "Mac Studio");
             core.link.computer_name = None;
             assert_eq!(crate::fleet::link::status(&core)["names"]["mbp"], "mbp");
+        }
+        // Both apps read them from /api/state's fleet, in every answer.
+        {
+            use tower::ServiceExt;
+            mbp.lock().link.computer_name = Some("MacBook Pro".into());
+            for (h, want) in [(&mbp, serde_json::json!({ "mbp": "MacBook Pro", "studio": "Mac Studio" })), (&studio, serde_json::json!({ "mbp": "mbp", "studio": "studio" }))] {
+                let app = crate::server::router(h.clone());
+                let req = axum::http::Request::builder().uri("/api/state").header("host", "127.0.0.1:7500").body(axum::body::Body::empty()).unwrap();
+                let res = app.oneshot(req).await.unwrap();
+                let v: Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 24).await.unwrap()).unwrap();
+                assert_eq!(v["fleet"]["names"], want, "{}", v["fleet"]);
+            }
+            mbp.lock().link.computer_name = None;
         }
         let wires = |from: &Shared, to: &str| -> Vec<Wire> {
             let core = from.lock();
@@ -3015,7 +3051,10 @@ mod fleet_tests {
         }
         // Given to a Mac it isn't served to: refused here.
         let (s, why) = pen::give(&mbp, &hidden, None, false, false).await.unwrap_err();
-        assert!(s == StatusCode::CONFLICT && why.contains("isn't served to studio"), "{why}");
+        assert!(
+            s == StatusCode::CONFLICT && why.contains("isn't served to studio") && why.contains("serve it to studio first (fleet.serve") && !why.contains("wh fleet serve"),
+            "{why}"
+        );
         // An offer only from the Mac holding it, on one held there.
         let (s, _) = pen::from_peer(&mut studio.lock(), "mbp", &serde_json::json!({ "action": "offer", "docket": hidden, "by": { "type": "person" } })).unwrap_err();
         assert_eq!(s, StatusCode::NOT_FOUND);
@@ -3094,6 +3133,9 @@ mod fleet_tests {
             crate::agents::reconcile(&mut core, ["b1".to_string()]);
             p
         };
+        // The same ask in the same millisecond is the same signed request,
+        // refused as sent twice: let the clock move, as a second press would.
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
         let (_, why) = pen::ask(&studio, &ad).await.unwrap_err();
         assert!(why.contains(&format!("at work on {ad} on mbp")), "{why}");
         {
