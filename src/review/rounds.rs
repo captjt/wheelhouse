@@ -230,6 +230,46 @@ async fn pr_commits(checkout: &Path, e: &Pr) -> Vec<String> {
     out
 }
 
+/// Why a review worktree is locked, as `git worktree list` shows it.
+const LOCK_REASON: &str = "Wheelhouse review worktree: the hub removes it when the PR closes";
+
+/// Make sure a review worktree's git record is there (rebuilt if pruned)
+/// and locked, so a `git worktree prune` run where the worktree can't be
+/// seen (a sandboxed agent's) leaves it alone. A lock that can't be taken
+/// is said, not fatal: the round works without it.
+async fn keep_record(checkout: &Path, wt: &Path, e: &Pr, key: &str) -> Result<()> {
+    if gitfile_target(wt).is_some_and(|a| !a.exists())
+        && let Some(at) = repair_worktree(checkout, wt, &pr_commits(checkout, e).await).await?
+    {
+        say!("review: {key}: {}'s git record was gone; rebuilt it at {}", wt.display(), &at[..at.len().min(9)]);
+    }
+    if let Err(err) = lock_worktree(checkout, wt).await {
+        say!("review: {key}: locking {}: {err:#}", wt.display());
+    }
+    Ok(())
+}
+
+/// Lock a worktree against `git worktree prune`, once.
+async fn lock_worktree(checkout: &Path, wt: &Path) -> Result<()> {
+    let admin = gitfile_target(wt).ok_or_else(|| anyhow!("{} has no .git file", wt.display()))?;
+    if !admin.exists() {
+        bail!("{} has no git record", wt.display());
+    }
+    if admin.join("locked").exists() {
+        return Ok(());
+    }
+    git(checkout, &["worktree", "lock", "--reason", LOCK_REASON, &wt.to_string_lossy()]).await.map(drop)
+}
+
+/// Remove a review worktree, locked or not. One whose git record is gone
+/// can't be removed through git, so its folder goes on its own.
+async fn remove_review_worktree(checkout: &Path, wt: &Path) -> Result<()> {
+    if gitfile_target(wt).is_some_and(|a| !a.exists()) {
+        return std::fs::remove_dir_all(wt).with_context(|| format!("removing {}", wt.display()));
+    }
+    git(checkout, &["worktree", "remove", "--force", "--force", &wt.to_string_lossy()]).await.map(drop)
+}
+
 // ---- Files in a worktree ----
 
 pub fn status(wt: &Path) -> String {
@@ -495,19 +535,22 @@ async fn prep_round(shared: &Shared, key: &str, busy: &[String]) -> Result<()> {
     for r in &rs {
         let wt = PathBuf::from(r.worktree.as_deref().unwrap_or_default());
         if wt.join(".git").exists() {
+            // A reviewer at work keeps its worktree as it is: only a lock,
+            // and only on a record that's there.
             if !busy.iter().any(|b| Path::new(b) == wt) {
-                if gitfile_target(&wt).is_some_and(|a| !a.exists())
-                    && let Some(at) = repair_worktree(&checkout, &wt, &pr_commits(&checkout, &e).await).await?
-                {
-                    say!("review: {key}: {}'s git record was gone; rebuilt it at {}", wt.display(), &at[..at.len().min(9)]);
-                }
+                keep_record(&checkout, &wt, &e, key).await?;
                 git(&wt, &["checkout", "--detach", "--quiet", &head]).await?;
+            } else if let Err(err) = lock_worktree(&checkout, &wt).await {
+                say!("review: {key}: locking {}: {err:#}", wt.display());
             }
         } else {
             if let Some(p) = wt.parent() {
                 std::fs::create_dir_all(p)?;
             }
             git(&checkout, &["worktree", "add", "--detach", "--quiet", &wt.to_string_lossy(), &head]).await?;
+            if let Err(err) = lock_worktree(&checkout, &wt).await {
+                say!("review: {key}: locking {}: {err:#}", wt.display());
+            }
         }
         if !r.primary && !e.extra_worktrees.iter().any(|x| Some(x.as_str()) == r.worktree.as_deref()) {
             e.extra_worktrees.push(r.worktree.clone().unwrap_or_default());
@@ -930,8 +973,14 @@ pub async fn start_checker(shared: &Shared, key: &str) -> Result<()> {
     let head = e.round_head.clone().unwrap_or_default();
     // The reviewers are done: every worktree goes to the round's head, for
     // the checker and the probes it reruns (one a reviewer didn't move).
+    let checkout = cfg.repos.get(&e.repo).map(|r| r.checkout.clone());
     for r in &rs {
         let wt = PathBuf::from(r.worktree.as_deref().unwrap_or_default());
+        if let Some(c) = &checkout
+            && wt.join(".git").exists()
+        {
+            keep_record(c, &wt, &e, key).await?;
+        }
         let at = git(&wt, &["rev-parse", "HEAD"]).await.map(|h| h.trim().to_string()).unwrap_or_default();
         if wt.join(".git").exists() && at != head {
             git(&wt, &["checkout", "--detach", "--quiet", &head]).await?;
@@ -2041,9 +2090,9 @@ pub async fn cleanup(shared: &Shared, key: &str) -> Result<()> {
                 continue;
             }
             for nested in all.iter().filter(|w| w.starts_with(&format!("{wt}/"))) {
-                let _ = git(&checkout, &["worktree", "remove", "--force", nested]).await;
+                let _ = git(&checkout, &["worktree", "remove", "--force", "--force", nested]).await;
             }
-            if let Err(err) = git(&checkout, &["worktree", "remove", "--force", &wt]).await {
+            if let Err(err) = remove_review_worktree(&checkout, Path::new(&wt)).await {
                 say!("review: {key}: {err:#}");
             }
             let scratch: String = wt.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
@@ -2435,6 +2484,38 @@ esac
         // `..` in the name can't climb out either.
         std::fs::write(wt.join(".git"), format!("gitdir: {}\n", repo.join(".git/worktrees/..").display())).unwrap();
         assert!(repair_worktree(&repo, &wt, &[first]).await.is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn a_kept_record_is_locked_so_a_prune_that_cant_see_the_worktree_leaves_it() {
+        let (root, repo, wt, first, _) = pruned_worktree("lock");
+        let mut e = Pr::new("o/api", 7);
+        e.round_head = Some(first.clone());
+        keep_record(&repo, &wt, &e, "o/api#7").await.unwrap();
+        let list = git(&repo, &["worktree", "list", "--porcelain"]).await.unwrap();
+        assert!(list.contains(&format!("locked {LOCK_REASON}")), "{list}");
+        // What a sandboxed prune sees: no folder where the worktree is.
+        let hidden = root.join("hidden");
+        std::fs::rename(&wt, &hidden).unwrap();
+        git(&repo, &["worktree", "prune"]).await.unwrap();
+        std::fs::rename(&hidden, &wt).unwrap();
+        assert_eq!(git(&wt, &["rev-parse", "HEAD"]).await.unwrap().trim(), first, "the record outlived the prune");
+        // Keeping it again changes nothing.
+        keep_record(&repo, &wt, &e, "o/api#7").await.unwrap();
+        // And when the PR closes, the locked worktree still goes.
+        remove_review_worktree(&repo, &wt).await.unwrap();
+        assert!(!wt.exists());
+        assert!(!git(&repo, &["worktree", "list"]).await.unwrap().contains("pr-7"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn a_worktree_whose_record_is_gone_is_still_removed_when_the_pr_closes() {
+        let (root, repo, wt, _, _) = pruned_worktree("gone");
+        remove_review_worktree(&repo, &wt).await.unwrap();
+        assert!(!wt.exists());
+        assert!(repo.join("a.txt").exists(), "only the worktree went");
         let _ = std::fs::remove_dir_all(root);
     }
 
