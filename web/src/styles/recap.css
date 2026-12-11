@@ -371,3 +371,71 @@
   }
 }
 
+/* A Mac whose part isn't in the totals, and whose the totals are. */
+.rc-missing {
+  margin: 0 0 6px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: var(--warning-tint);
+  color: var(--text);
+}
+.rc-missing + .rc-tiles {
+  margin-top: 10px;
+}
+/* What another Mac counted in a list but doesn't share. */
+.rc-more {
+  padding: 6px 2px 2px 28px;
+  font-size: 12.5px;
+}
+/* Another Mac's work it doesn't share: one line, nothing to open. */
+.rc-other {
+  cursor: default;
+}
+/* Each Mac's own part of the totals. */
+.rc-macs {
+  margin-top: 14px;
+}
+.rc-mac {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  padding: 6px 2px;
+  border-bottom: 1px solid var(--line);
+  font-size: 13px;
+}
+.rc-mac:last-child {
+  border-bottom: 0;
+}
+.rc-mac-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rc-mac .rc-row-num {
+  min-width: 96px;
+  text-align: right;
+}
+.rc-mac-meta {
+  flex: none;
+  min-width: 180px;
+  text-align: right;
+  font-size: 12px;
+}
+/* On a phone: each Mac stacked, its numbers on a line under its name. */
+@media (max-width: 760px) {
+  .rc-mac {
+    flex-wrap: wrap;
+    gap: 2px 10px;
+  }
+  .rc-mac-name {
+    flex-basis: 100%;
+  }
+  .rc-mac .rc-row-num,
+  .rc-mac .rc-row-cost,
+  .rc-mac-meta {
+    min-width: 0;
+    text-align: left;
+  }
+}

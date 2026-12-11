@@ -243,6 +243,7 @@ ok "$SD's prompt shown on mbp, refused until the studio took answers, a stale on
 
 . "$here/fleet-e2e-p5.sh"
 . "$here/fleet-e2e-p6.sh"
+. "$here/fleet-e2e-recap.sh"
 
 step "a duplicate, a lost cursor, a journal started again: dropped, or repaired from the inventory"
 for c in 0 999999999; do

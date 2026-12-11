@@ -5,6 +5,7 @@ import { ago, useData } from "./live";
 import { RiskChip } from "./Reviews";
 import { InlineMd, useToast } from "./ui";
 import { LargeTitle } from "./mobile";
+import { byMac, missingLines, moreLines, type Fleet } from "./recapFleet";
 
 type PrRecap = {
   key: string;
@@ -45,7 +46,8 @@ type RecapData = {
     cached?: number | null;
     prs: { merged: PrRecap[]; open: PrRecap[]; closed: PrRecap[] };
   };
-  agents: { started: number; turns: number; per_day: number[]; prompts: number; done: { id: string; title: string; app?: string | null; turns: number; at: string; summary?: string | null }[] };
+  /** `finished` counts every docket done, `done` lists those this Mac may name (another Mac's it doesn't share are counted only). */
+  agents: { started: number; turns: number; per_day: number[]; prompts: number; finished?: number; done: { id: string; title: string; app?: string | null; turns: number; at: string; summary?: string | null }[] };
   builds?: {
     opened: number;
     rounds: number;
@@ -53,8 +55,10 @@ type RecapData = {
     merged: number;
     list: { id: string; title: string; key?: string; pr?: number | null; url?: string | null; opened: boolean; rounds: number; replies: number; outcome?: string | null; at: string }[];
   };
-  you: { decisions: { docket: string; title: string; choice: string; at: string }[]; approved: number; denied: number; asked: number; answered: number; intents: number };
+  you: { decisions: { docket: string; title: string; choice: string; at: string }[]; decided?: number; approved: number; denied: number; asked: number; answered: number; intents: number };
   usage?: Usage;
+  /** Which Macs' parts are in the totals, and which aren't: only on a hub in a fleet. */
+  fleet?: Fleet;
 };
 
 type Split = { input: number; cache_read: number; cache_write: number; output: number; cache_write_1h?: number };
@@ -69,7 +73,8 @@ type Usage = {
   providers: { provider: string; name: string; tokens: number; cost?: number; unpriced?: number }[];
   models: { model: string; provider: string; provider_name: string; tokens: number; split: Split; dockets: number; cost?: number | null; unpriced?: number; price?: Price | null }[];
   work: Work;
-  dockets: { id: string; title: string; kind: string; tokens: number; models: string[]; cost?: number; unpriced?: number }[];
+  /** The dockets that took the most; one with no id is another Mac's work it doesn't share (`other`), as one line. */
+  dockets: { id: string | null; title: string; kind: string | null; tokens: number; models: string[]; cost?: number; unpriced?: number; other?: boolean; node?: string }[];
   cost?: number;
   prev_cost?: number;
   cost_per_day?: number[];
@@ -192,7 +197,20 @@ function PrItem({ p, kind }: { p: PrRecap; kind: "merged" | "open" | "closed" })
   );
 }
 
-function Group({ title, n, children }: { title: string; n: number; children: React.ReactNode }) {
+/** What another Mac counted in a list but doesn't share: a line each, by its name. */
+function More({ lines }: { lines: string[] }) {
+  return (
+    <>
+      {lines.map((l) => (
+        <div key={l} className="rc-more muted">
+          {l}
+        </div>
+      ))}
+    </>
+  );
+}
+
+function Group({ title, n, more = [], children }: { title: string; n: number; more?: string[]; children: React.ReactNode }) {
   if (!n) return null;
   return (
     <div className="rc-group">
@@ -200,6 +218,38 @@ function Group({ title, n, children }: { title: string; n: number; children: Rea
         {title} <span className="view-count">{n}</span>
       </div>
       {children}
+      <More lines={more} />
+    </div>
+  );
+}
+
+/** The count a list's "… and N more on" lines add to it. */
+const moreCount = (lines: string[]) => lines.reduce((a, l) => a + (Number(/and (\d+) more/.exec(l)?.[1]) || 0), 0);
+
+/** Each Mac's own part: its tokens and cost, reviews and work. Shown when more than one Mac's part is in. */
+function ByMac({ fleet }: { fleet?: Fleet }) {
+  const rows = byMac(fleet, compact);
+  if (!rows.length) return null;
+  return (
+    <div className="rc-macs" role="table" aria-label="By Mac">
+      <div className="rc-group-head">By Mac</div>
+      {rows.map((m) => (
+        <div key={m.node} className="rc-mac" role="row">
+          <span className="rc-mac-name" role="cell">
+            {m.name}
+            {m.me && <span className="muted"> · this Mac</span>}
+          </span>
+          <span className="rc-row-num" role="cell">
+            {m.tokens}
+          </span>
+          <span className="rc-row-cost" role="cell">
+            {m.cost}
+          </span>
+          <span className="rc-mac-meta muted" role="cell">
+            {m.reviews} · {m.work}
+          </span>
+        </div>
+      ))}
     </div>
   );
 }
@@ -312,32 +362,44 @@ function UsageSection({ u, words }: { u: Usage; words: string }) {
         </div>
       </div>
       <Group title="Most tokens" n={u.dockets.length}>
-        {u.dockets.map((d) => (
-          <a key={d.id} className="rc-pr" href={`#/d/${d.id}`}>
-            <span className="rc-pr-icon">{d.kind === "builds" ? <IconBuild size={14} /> : d.kind === "reviews" ? <IconPR size={14} /> : <StatusIcon status="in_progress" size={14} />}</span>
-            <span className="rc-pr-main">
-              <span className="rc-pr-top">
-                <span className="rc-pr-key">{d.id}</span>
-                <span className="rc-pr-title">{d.title}</span>
-                <span className="spacer" />
-                <span className="rc-pr-at rc-row-num">
-                  {compact(d.tokens)}
-                  {d.cost != null && <span className="muted"> · {costOf(d)}</span>}
+        {u.dockets.map((d) => {
+          const body = (
+            <>
+              <span className="rc-pr-icon">{d.kind === "builds" ? <IconBuild size={14} /> : d.kind === "reviews" ? <IconPR size={14} /> : <StatusIcon status="in_progress" size={14} />}</span>
+              <span className="rc-pr-main">
+                <span className="rc-pr-top">
+                  {d.id && <span className="rc-pr-key">{d.id}</span>}
+                  <span className="rc-pr-title">{d.title}</span>
+                  <span className="spacer" />
+                  <span className="rc-pr-at rc-row-num">
+                    {compact(d.tokens)}
+                    {d.cost != null && <span className="muted"> · {costOf(d)}</span>}
+                  </span>
+                </span>
+                <span className="rc-pr-meta">
+                  {[
+                    WORK.find((w) => w.key === d.kind)?.label.replace(/s$/, ""),
+                    d.models.join(", "),
+                    `${share(d.tokens, u.tokens)} of the tokens`,
+                    d.unpriced && d.cost != null && d.unpriced < d.tokens ? `${compact(d.unpriced)} tokens unpriced` : null,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")}
                 </span>
               </span>
-              <span className="rc-pr-meta">
-                {[
-                  WORK.find((w) => w.key === d.kind)?.label.replace(/s$/, ""),
-                  d.models.join(", "),
-                  `${share(d.tokens, u.tokens)} of the tokens`,
-                  d.unpriced && d.cost != null && d.unpriced < d.tokens ? `${compact(d.unpriced)} tokens unpriced` : null,
-                ]
-                  .filter(Boolean)
-                  .join(" · ")}
-              </span>
-            </span>
-          </a>
-        ))}
+            </>
+          );
+          // Another Mac's work it doesn't share: one line, nothing to open.
+          return d.id ? (
+            <a key={d.id} className="rc-pr" href={`#/d/${d.id}`}>
+              {body}
+            </a>
+          ) : (
+            <div key={`other:${d.node ?? ""}`} className="rc-pr rc-other" title="Work on another Mac that it doesn't share with this one">
+              {body}
+            </div>
+          );
+        })}
       </Group>
     </section>
   );
@@ -374,6 +436,11 @@ export function RecapView() {
   const r = data?.reviews;
   const ag = data?.agents;
   const you = data?.you;
+  const fleet = data?.fleet;
+  // Counted on every Mac, though only what's shared is listed.
+  const finished = ag?.finished ?? ag?.done.length ?? 0;
+  const decided = you?.decided ?? you?.decisions.length ?? 0;
+  const more = { merged: moreLines(fleet, "merged"), open: moreLines(fleet, "open"), closed: moreLines(fleet, "closed"), done: moreLines(fleet, "done"), builds: moreLines(fleet, "builds"), decisions: moreLines(fleet, "decisions") };
   return (
     <div className="view">
       <header className="view-head">
@@ -399,6 +466,11 @@ export function RecapView() {
       ) : (
         <div className="rc-scroll">
           <div className="rc">
+            {missingLines(fleet).map((l) => (
+              <p key={l} className="rc-line rc-missing" role="status">
+                {l}
+              </p>
+            ))}
             <div className="rc-tiles">
               <Tile label="Reviews posted" value={r!.posted}>
                 <Delta now={r!.posted} before={r!.prev_posted} words={meta.before} />
@@ -415,7 +487,7 @@ export function RecapView() {
               </Tile>
               <Tile label="Agent turns" value={ag!.turns}>
                 <span className="rc-sub">
-                  {ag!.done.length} docket{ag!.done.length === 1 ? "" : "s"} done · {ag!.prompts} prompt{ag!.prompts === 1 ? "" : "s"}
+                  {finished} docket{finished === 1 ? "" : "s"} done · {ag!.prompts} prompt{ag!.prompts === 1 ? "" : "s"}
                 </span>
                 <Spark values={ag!.per_day} since={data.since} what="turns" />
               </Tile>
@@ -440,6 +512,7 @@ export function RecapView() {
                   </Tile>
                 ))}
             </div>
+            <ByMac fleet={fleet} />
             {(r!.median_to_review != null || r!.tokens > 0 || r!.dismissed > 0) && (
               <div className="rc-line">
                 {[
@@ -456,21 +529,21 @@ export function RecapView() {
 
             <section className="rc-section">
               <h2>Reviews</h2>
-              {r!.prs.merged.length + r!.prs.open.length + r!.prs.closed.length === 0 ? (
+              {r!.prs.merged.length + r!.prs.open.length + r!.prs.closed.length + moreCount([...more.merged, ...more.open, ...more.closed]) === 0 ? (
                 <p className="muted rc-empty">No reviews {meta.words}.</p>
               ) : (
                 <>
-                  <Group title="Merged" n={r!.prs.merged.length}>
+                  <Group title="Merged" n={r!.prs.merged.length + moreCount(more.merged)} more={more.merged}>
                     {r!.prs.merged.map((p) => (
                       <PrItem key={p.full_key} p={p} kind="merged" />
                     ))}
                   </Group>
-                  <Group title="Waiting on their authors" n={r!.prs.open.length}>
+                  <Group title="Waiting on their authors" n={r!.prs.open.length + moreCount(more.open)} more={more.open}>
                     {r!.prs.open.map((p) => (
                       <PrItem key={p.full_key} p={p} kind="open" />
                     ))}
                   </Group>
-                  <Group title="Closed without merging" n={r!.prs.closed.length}>
+                  <Group title="Closed without merging" n={r!.prs.closed.length + moreCount(more.closed)} more={more.closed}>
                     {r!.prs.closed.map((p) => (
                       <PrItem key={p.full_key} p={p} kind="closed" />
                     ))}
@@ -482,7 +555,7 @@ export function RecapView() {
             <section className="rc-section">
               <h2>Agents</h2>
               <p className="rc-line">
-                {ag!.started} docket{ag!.started === 1 ? "" : "s"} started · {ag!.done.length} done · {ag!.turns} turns · {ag!.prompts} prompt{ag!.prompts === 1 ? "" : "s"} from you
+                {ag!.started} docket{ag!.started === 1 ? "" : "s"} started · {finished} done · {ag!.turns} turns · {ag!.prompts} prompt{ag!.prompts === 1 ? "" : "s"} from you
               </p>
               {ag!.done.map((d) => (
                 <a key={d.id} className="rc-pr" href={`#/d/${d.id}`}>
@@ -503,9 +576,10 @@ export function RecapView() {
                   </span>
                 </a>
               ))}
+              <More lines={more.done} />
             </section>
 
-            {(data.builds?.list.length ?? 0) > 0 && (
+            {((data.builds?.list.length ?? 0) > 0 || more.builds.length > 0) && (
               <section className="rc-section">
                 <h2>Builds</h2>
                 <p className="rc-line">
@@ -529,12 +603,13 @@ export function RecapView() {
                     </span>
                   </a>
                 ))}
+                <More lines={more.builds} />
               </section>
             )}
             <section className="rc-section">
               <h2>You</h2>
               <p className="rc-line">
-                {you!.decisions.length} decision{you!.decisions.length === 1 ? "" : "s"} · {you!.approved} approval{you!.approved === 1 ? "" : "s"} · {you!.denied} denied · {you!.intents} intent edit{you!.intents === 1 ? "" : "s"}
+                {decided} decision{decided === 1 ? "" : "s"} · {you!.approved} approval{you!.approved === 1 ? "" : "s"} · {you!.denied} denied · {you!.intents} intent edit{you!.intents === 1 ? "" : "s"}
                 {you!.asked > 0 ? ` · agents asked you ${you!.asked} time${you!.asked === 1 ? "" : "s"}` : ""}
               </p>
               {you!.decisions.map((d, i) => (
@@ -545,6 +620,7 @@ export function RecapView() {
                   <span className="rc-pr-at muted">{ago(d.at)}</span>
                 </a>
               ))}
+              <More lines={more.decisions} />
             </section>
           </div>
         </div>

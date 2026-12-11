@@ -369,11 +369,13 @@ fn gather_with<G: std::ops::Deref<Target = Core>>(lock: impl Fn() -> G, since: &
             }
             builds.push(x);
         }
-        // Agents' work, and Builds': never a review's or a memory's.
+        // Agents' work, Builds' and yours: never a review's, nor a repo's
+        // memory (its docket, opened as one, or kept as one).
+        let a_memory = memory.contains(&st.id) || entries.first().is_some_and(|e| e.kind == "open" && e.data.get("memory").is_some());
         if let Some(when) = finished
             && st.status == "done"
-            && !matches!(st.protocol.as_str(), "review" | "none")
-            && !memory.contains(&st.id)
+            && st.protocol != "review"
+            && !a_memory
         {
             done.push(json!({ "id": st.id, "title": st.title, "protocol": st.protocol, "app": st.agent.as_ref().map(|a| a.app.clone()), "turns": d_turns, "at": when, "summary": st.last_turn.as_deref().and_then(crate::agents::summarize) }));
         }
