@@ -477,7 +477,9 @@ pub fn strands_failed_path(db: &Path) -> std::path::PathBuf {
 fn one_strand(conn: &Connection, docket: &str, node: &str) -> Result<()> {
     let other: Option<String> = conn.query_row("SELECT node FROM entries WHERE docket = ?1 AND node <> ?2 LIMIT 1", params![docket, node], |r| r.get(0)).optional()?;
     if let Some(o) = other {
-        bail!("{docket} is {o}'s strand here: a docket has one strand until two Macs write one (fleet phase 6), so {node}'s isn't taken");
+        bail!(
+            "{docket} has {o}'s entries too (two Macs wrote it, one at a time, which a later build allows): this build holds it read only, and takes no more of {node}'s on it. Update to write it again"
+        );
     }
     Ok(())
 }
@@ -866,11 +868,13 @@ impl Store {
     }
 
     /// What this store already says about whose it is: the node id it was
-    /// run under, and the fleet prefixes its own dockets are numbered under
-    /// (its own strand's: a peer's dockets it holds a copy of aren't its).
+    /// run under, and the fleet prefixes its own dockets are numbered under:
+    /// those it opened, whose #1 is on its own strand. A peer's dockets it
+    /// holds a copy of aren't its, nor one of a peer's it wrote on (a later
+    /// build lets two Macs write one docket, one at a time).
     pub fn fleet_recorded(&self) -> Result<crate::fleet::Recorded> {
         let own = own_strand(&self.conn)?;
-        let mut st = self.conn.prepare("SELECT DISTINCT docket FROM entries WHERE node IN (?1, ?2)")?;
+        let mut st = self.conn.prepare("SELECT DISTINCT docket FROM entries WHERE seq = 1 AND node IN (?1, ?2)")?;
         let ids: Vec<String> = st.query_map(params![own, LOCAL_STRAND], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
         let peers: bool = self.conn.query_row("SELECT EXISTS (SELECT 1 FROM fleet_peers)", [], |r| r.get(0))?;
         Ok(crate::fleet::Recorded { peers, ..crate::fleet::Recorded::of(self.meta_get(FLEET_NODE)?, self.meta_get(FLEET_PREFIX)?, ids) })
@@ -1205,7 +1209,7 @@ impl Store {
     }
 
     pub fn entries(&self, docket: &str) -> Result<Vec<Stored>> {
-        let mut st = self.conn.prepare("SELECT docket, node, seq, id, chain, envelope FROM entries WHERE docket = ?1 ORDER BY node, seq")?;
+        let mut st = self.conn.prepare("SELECT docket, node, seq, id, chain, envelope FROM entries WHERE docket = ?1 ORDER BY seq, node")?;
         let rows = st.query_map(params![docket], stored_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -1238,7 +1242,7 @@ impl Store {
 
     /// A docket's entries after `after`, at most `limit` of them.
     pub fn entries_after(&self, docket: &str, after: i64, limit: usize) -> Result<Vec<Stored>> {
-        let mut st = self.conn.prepare("SELECT docket, node, seq, id, chain, envelope FROM entries WHERE docket = ?1 AND seq > ?2 ORDER BY node, seq LIMIT ?3")?;
+        let mut st = self.conn.prepare("SELECT docket, node, seq, id, chain, envelope FROM entries WHERE docket = ?1 AND seq > ?2 ORDER BY seq, node LIMIT ?3")?;
         let rows = st.query_map(params![docket, after, limit as i64], stored_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -1900,6 +1904,45 @@ mod tests {
 
     // ---- strands ----
 
+    #[test]
+    fn a_stores_own_dockets_are_those_it_opened() {
+        let dir = scratch("own");
+        let s = Store::open(&dir.0.join("wheelhouse.db")).unwrap();
+        // D-1 its own; S-6 the studio's, which this store (local) wrote #2
+        // and #3 of, as a later build lets it while it holds S-6's pen.
+        s.conn
+            .execute_batch(
+                "INSERT INTO entries (docket, node, seq, id, chain, kind, at, keyid, envelope) VALUES
+                 ('D-1', 'local', 1, 'sha256:1', '00', 'open', '2026-12-10T00:00:00.000Z', 'k', '{}'),
+                 ('S-6', 'studio', 1, 'sha256:2', '00', 'open', '2026-12-10T00:00:00.000Z', 'k', '{}'),
+                 ('S-6', 'local', 2, 'sha256:3', '00', 'note', '2026-12-10T00:00:00.000Z', 'k', '{}'),
+                 ('S-6', 'local', 3, 'sha256:4', '00', 'note', '2026-12-10T00:00:00.000Z', 'k', '{}');",
+            )
+            .unwrap();
+        let r = s.fleet_recorded().unwrap();
+        assert_eq!(r.prefixes.into_iter().collect::<Vec<_>>(), [("D".to_string(), 1)]);
+    }
+
+    #[test]
+    fn a_docket_two_macs_wrote_reads_in_seq_order() {
+        let dir = scratch("order");
+        let s = Store::open(&dir.0.join("wheelhouse.db")).unwrap();
+        // S-6's #3 written by another Mac than #1 and #2, as a later build
+        // lets it: read and folded in seq order, never by who wrote it.
+        s.conn
+            .execute_batch(
+                "INSERT INTO entries (docket, node, seq, id, chain, kind, at, keyid, envelope) VALUES
+                 ('S-6', 'studio', 1, 'sha256:1', '00', 'open', '2026-12-10T00:00:00.000Z', 'k', '{}'),
+                 ('S-6', 'studio', 2, 'sha256:2', '00', 'note', '2026-12-10T00:00:01.000Z', 'k', '{}'),
+                 ('S-6', 'mbp', 3, 'sha256:3', '00', 'note', '2026-12-10T00:00:02.000Z', 'k', '{}'),
+                 ('S-6', 'studio', 4, 'sha256:4', '00', 'note', '2026-12-10T00:00:03.000Z', 'k', '{}');",
+            )
+            .unwrap();
+        let seqs = |v: Vec<Stored>| v.into_iter().map(|s| s.seq).collect::<Vec<_>>();
+        assert_eq!(seqs(s.entries("S-6").unwrap()), [1, 2, 3, 4]);
+        assert_eq!(seqs(s.entries_after("S-6", 1, 2).unwrap()), [2, 3]);
+    }
+
     /// A folder of its own for a test's store, gone after.
     fn scratch(name: &str) -> crate::hub::TestDir {
         static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -2118,13 +2161,13 @@ mod tests {
         s.append_folded("D-1", "mine", "note", "2026-12-10T00:00:00.000Z", "k", |_, _| None).unwrap();
         let b = s.insert_ordered_batch(Some("studio"), &page, opened, fold_in).unwrap();
         let why = b.stopped.expect("refused").to_string();
-        assert!(b.taken.is_empty() && why.contains("D-1 is local's strand here"), "{why}");
+        assert!(b.taken.is_empty() && why.contains("D-1 has local's entries too"), "{why}");
         // A peer's docket, held: this hub doesn't append to it.
         let mut s = Store::in_memory().unwrap();
         assert!(s.insert_ordered_batch(Some("studio"), &page, opened, fold_in).unwrap().stopped.is_none());
         assert_eq!(table(&s, "SELECT DISTINCT node FROM entries"), ["studio"]);
         let e = s.append_folded("D-1", "mine", "note", "2026-12-10T00:00:00.000Z", "k", |_, _| None).unwrap_err().to_string();
-        assert!(e.contains("D-1 is studio's strand here"), "{e}");
+        assert!(e.contains("D-1 has studio's entries too"), "{e}");
         // What the fold read is where it went: the peer's agents are its.
         let st = s.state("D-1").unwrap().unwrap();
         assert!(st.agents.iter().all(|a| a.node.as_deref() == Some("studio")), "{:?}", st.agents);

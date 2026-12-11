@@ -539,23 +539,26 @@ pub fn server_put(c: &Connection, s: &Server, own: &str) -> Result<bool> {
     Ok(true)
 }
 
-/// Take a peer's strands out of this store, and what's kept of them: for
-/// leaving the fleet with `--drop`. This store's own strand, and the fleet
-/// log, stay. The dockets it held only through that peer go with them.
+/// Take a peer's dockets out of this store, and what's kept of them: for
+/// leaving the fleet with `--drop`. A peer's docket is one it opened (its
+/// #1): it goes whole, with anything this hub wrote on it (a later build
+/// lets two Macs write one docket, one at a time). This store's own
+/// dockets stay whole, a peer's entries on them too (a hole would break
+/// each chain), and so does the fleet log.
 pub fn drop_strands(c: &mut Connection, node: &str, own: &str) -> Result<(usize, usize)> {
     anyhow::ensure!(node != own, "this hub's own strand is never dropped");
     let tx = c.transaction()?;
     let gone: Vec<String> = {
-        let mut st = tx.prepare("SELECT DISTINCT docket FROM entries WHERE node = ?1 AND docket <> ?2")?;
+        let mut st = tx.prepare("SELECT DISTINCT docket FROM entries WHERE seq = 1 AND node = ?1 AND docket <> ?2")?;
         st.query_map(params![node, super::roster::LOG], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
     };
-    let entries = tx.execute("DELETE FROM entries WHERE node = ?1 AND docket <> ?2", params![node, super::roster::LOG])?;
+    let mut entries = 0;
     let mut dockets = 0;
     for d in &gone {
-        let left: i64 = tx.query_row("SELECT COUNT(*) FROM entries WHERE docket = ?1", params![d], |r| r.get(0))?;
-        if left == 0 {
-            dockets += tx.execute("DELETE FROM dockets WHERE id = ?1", params![d])?;
-        }
+        entries += tx.execute("DELETE FROM entries WHERE docket = ?1", params![d])?;
+        dockets += tx.execute("DELETE FROM dockets WHERE id = ?1", params![d])?;
+        // Nor its files asked for, if the fleet is paired again.
+        tx.execute("DELETE FROM fleet_files WHERE docket = ?1", params![d])?;
     }
     tx.execute("DELETE FROM fleet_halted WHERE node = ?1", params![node])?;
     // Its servers too: a hub rolled back to following that Mac as a Rex
@@ -639,15 +642,19 @@ mod tests {
     fn dropping_a_peers_strands_forgets_its_servers_and_keeps_ours() {
         let mut c = db();
         c.execute_batch(
-            "INSERT INTO entries VALUES ('S-1', 'studio', 1), ('S-1', 'studio', 2), ('D-1', 'mbp', 1), ('F-0', 'studio', 3); INSERT INTO dockets VALUES ('S-1'), ('D-1');",
+            // S-1 the studio's, with mbp's #3 (a later build lets mbp write it
+            // while it holds S-1's pen); D-1 mbp's, with the studio's #2.
+            "INSERT INTO entries VALUES ('S-1', 'studio', 1), ('S-1', 'studio', 2), ('S-1', 'mbp', 3), ('D-1', 'mbp', 1), ('D-1', 'studio', 2), ('F-0', 'studio', 3);
+             INSERT INTO dockets VALUES ('S-1'), ('D-1');",
         )
         .unwrap();
         server_put(&c, &srv("rex", "studio.ts.net", "studio"), "mbp").unwrap();
         server_put(&c, &srv("rex", "mbp.ts.net", "mbp"), "mbp").unwrap();
-        assert_eq!(drop_strands(&mut c, "studio", "mbp").unwrap(), (2, 1));
+        assert_eq!(drop_strands(&mut c, "studio", "mbp").unwrap(), (3, 1), "S-1 whole, mbp's entry on it too");
         assert!(drop_strands(&mut c, "mbp", "mbp").is_err(), "its own strand dropped");
         assert_eq!(servers(&c).unwrap().iter().map(|s| s.server.as_str()).collect::<Vec<_>>(), ["mbp.ts.net"]);
-        let left: i64 = c.query_row("SELECT COUNT(*) FROM entries", [], |r| r.get(0)).unwrap();
-        assert_eq!(left, 2, "the fleet log and this hub's own strand stay");
+        let left: Vec<String> =
+            c.prepare("SELECT docket || ' ' || node || ' ' || seq FROM entries ORDER BY docket, seq").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+        assert_eq!(left, ["D-1 mbp 1", "D-1 studio 2", "F-0 studio 3"], "the fleet log and this hub's own dockets stay whole");
     }
 }
