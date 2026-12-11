@@ -75,9 +75,34 @@ fn scratch(docket: &str, what: &str) -> PathBuf {
     pen_dir().join(format!("{docket}.{}-{n}.{what}", std::process::id()))
 }
 
+/// The bundles packed for a give or an ask not written or dropped yet, by
+/// file, with how many hold each: two packings of the same work make the
+/// same file, and one dropped never takes it from under the other.
+static HELD: std::sync::Mutex<std::collections::BTreeMap<PathBuf, u32>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn held() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<PathBuf, u32>> {
+    HELD.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Let go of a bundle `pack` made once its pen is written: kept, served
+/// while that pen is the last.
+pub fn release(docket: &str, m: &Meta) {
+    if let Some(sha) = m.sha256.as_deref() {
+        let mut h = held();
+        let file = bundle_path(docket, sha);
+        if let Some(n) = h.get_mut(&file) {
+            *n -= 1;
+            if *n == 0 {
+                h.remove(&file);
+            }
+        }
+    }
+}
+
 /// Forget the bundles of `docket` this hub handed off before, all but
 /// `keep`'s: only the last pen's is ever served. By the hashes its own pen
-/// entries name, so nothing another hub keeps beside it is touched.
+/// entries name, so nothing another hub keeps beside it is touched, and
+/// never one a give or an ask holds now.
 pub fn forget_bundles(core: &Core, docket: &str, keep: Option<&str>) {
     let Some(me) = core.fleet.node() else { return };
     let seqs: Vec<i64> = core
@@ -90,15 +115,65 @@ pub fn forget_bundles(core: &Core, docket: &str, keep: Option<&str>) {
         if let Some(sha) = pen_work(core, docket, seq).and_then(|m| m.sha256)
             && Some(sha.as_str()) != keep
         {
-            let _ = std::fs::remove_file(bundle_path(docket, &sha));
+            let h = held();
+            let file = bundle_path(docket, &sha);
+            if !h.contains_key(&file) {
+                let _ = std::fs::remove_file(file);
+            }
+        }
+    }
+}
+
+/// At start: what a hub stopped mid-give or mid-take-in left in the pen
+/// folder. Only the bundle a docket's last pen of this hub's names is ever
+/// served, so any other bundle goes (unless a give holds it now), and so
+/// does each scratch file an earlier run of the hub made.
+pub fn sweep(core: &Core) {
+    sweep_in(core, &pen_dir());
+}
+
+pub(crate) fn sweep_in(core: &Core, dir: &Path) {
+    let Ok(list) = std::fs::read_dir(dir) else { return };
+    let me = core.fleet.node().unwrap_or_default();
+    let pid = std::process::id().to_string();
+    for e in list.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        let Some((docket, rest)) = name.split_once('.') else { continue };
+        if !crate::fleet::is_fleet(docket) {
+            continue;
+        }
+        let path = e.path();
+        let gone = if let Some(sha) = rest.strip_suffix(".bundle").filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())) {
+            let last = core.store.state(docket).ok().flatten().and_then(|st| st.pen).filter(|p| p.from == me).and_then(|p| pen_work(core, docket, p.seq)).and_then(|m| m.sha256);
+            last.as_deref() != Some(sha) && !held().contains_key(&path)
+        } else if let Some((run, _)) = rest.split_once('-').filter(|(run, _)| !run.is_empty() && run.bytes().all(|b| b.is_ascii_digit())) {
+            run != pid
+        } else {
+            false
+        };
+        if gone {
+            let _ = if path.is_dir() { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
         }
     }
 }
 
 /// A bundle made for a pen that wasn't written (refused, or the pen moved
-/// meanwhile): gone, unless a pen of this hub's names the same bytes.
+/// meanwhile): let go, and gone unless another give or ask still holds
+/// the same bytes, or a pen of this hub's names them.
 pub fn discard(core: &Core, docket: &str, m: &Meta) {
     let Some(sha) = m.sha256.as_deref() else { return };
+    let mut h = held();
+    let file = bundle_path(docket, sha);
+    match h.get_mut(&file) {
+        Some(n) if *n > 1 => {
+            *n -= 1;
+            return;
+        }
+        Some(_) => {
+            h.remove(&file);
+        }
+        None => {}
+    }
     let me = core.fleet.node().unwrap_or_default();
     let named = core
         .store
@@ -109,7 +184,7 @@ pub fn discard(core: &Core, docket: &str, m: &Meta) {
         .into_iter()
         .any(|seq| pen_work(core, docket, seq).and_then(|w| w.sha256).as_deref() == Some(sha));
     if !named {
-        let _ = std::fs::remove_file(bundle_path(docket, sha));
+        let _ = std::fs::remove_file(file);
     }
 }
 
@@ -253,7 +328,12 @@ pub async fn pack(docket: &str, dir: &Path) -> Result<Option<Meta>> {
                 }
                 use sha2::Digest;
                 let sha = crate::record::hex::encode(&sha2::Sha256::digest(std::fs::read(&file)?));
-                std::fs::rename(&file, bundle_path(docket, &sha))?;
+                // Held from its rename on: a give or ask dropped now
+                // never deletes it from under this one.
+                let mut h = held();
+                let kept = bundle_path(docket, &sha);
+                std::fs::rename(&file, &kept)?;
+                *h.entry(kept).or_default() += 1;
                 Ok((Some(sha), bytes))
             })();
             if kept.is_err() {
@@ -542,7 +622,8 @@ async fn place_fresh(clone: &Path, docket: &str, m: &Meta) -> Result<(PathBuf, S
         if let Err(e) = back {
             // Half made: the worktree and branch just made go, so the next
             // try makes them again by the same names. (A hub stopped right
-            // here leaves them: the next try then makes the next names.)
+            // here leaves them: the next try takes them as they are when
+            // they're the work, `made_before`, or makes the next names.)
             let _ = git(clone, &["worktree", "remove", "--force", &path.to_string_lossy()]).await;
             let _ = git(clone, &["branch", "-D", &branch]).await;
             return Err(e);
@@ -568,6 +649,10 @@ async fn made_before(clone: &Path, docket: &str, m: &Meta) -> Option<(PathBuf, S
         let ours = (1..=20).any(|n| branch == branch_for(docket, n))
             && (1..=20).any(|i| path == parent.join(if i == 1 { format!("{name}-{docket}") } else { format!("{name}-{docket}-{i}") }));
         if ours && head == m.head && tree_now(&path, &scratch(docket, "index")).await.ok().as_deref() == Some(tip_tree.as_str()) {
+            // Its changes not committed come back as changes, not staged:
+            // a hub stopped between the two steps above left them staged.
+            // Files stay as they are.
+            git(&path, &["reset", "-q"]).await.ok()?;
             return Some((path, branch));
         }
     }
@@ -919,7 +1004,10 @@ mod tests {
         std::fs::write(a.join("x"), "1\nnot committed\n").unwrap();
         let m = pack(d, &a).await.unwrap().unwrap();
         let (p1, b1, _) = take_in(&b, d, &file_of(d, &m), &meta(&m), None).await.unwrap();
+        // Stopped between its two steps: the changes left staged.
+        sh(&p1, &["add", "-A"]);
         let (p2, b2, _) = take_in(&b, d, &file_of(d, &m), &meta(&m), None).await.unwrap();
+        assert_eq!(sh(&p2, &["status", "--porcelain"]), " M x", "changes, not staged");
         assert_eq!((p2.canonicalize().unwrap(), b2.as_str()), (p1.canonicalize().unwrap(), b1.as_str()), "taken as it is");
         assert_eq!(sh(&b, &["worktree", "list", "--porcelain"]).matches("\nworktree ").count(), 1, "no second worktree");
         std::fs::write(p1.join("x"), "1\nworked on since\n").unwrap();
@@ -954,6 +1042,57 @@ mod tests {
         let left: Vec<String> = std::fs::read_dir(pen_dir()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.starts_with("D-9007.")).collect();
         assert!(left.is_empty(), "{left:?}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_give_never_takes_the_bundle_another_still_holds() {
+        // Work all committed packs to the same bytes, so a give and an ask
+        // one after the other hold one file: the one dropped (refused, or
+        // its offer failed) leaves it to the other; the last one dropped
+        // takes it.
+        let (root, a, _b) = repos("held");
+        let d = "D-9010";
+        sh(&a, &["commit", "-q", "--allow-empty", "-m", "not pushed"]);
+        let core = crate::hub::test_core();
+        let one = pack(d, &a).await.unwrap().unwrap();
+        let two = pack(d, &a).await.unwrap().unwrap();
+        assert_eq!(one.sha256, two.sha256, "the same work, the same file");
+        let file = file_of(d, &one);
+        discard(&core, d, &one);
+        assert!(file.is_file(), "the other still holds it");
+        forget_bundles(&core, d, None);
+        assert!(file.is_file());
+        discard(&core, d, &two);
+        assert!(!file.is_file(), "the last one dropped takes it");
+        // Written, it's let go and stays, served.
+        let three = pack(d, &a).await.unwrap().unwrap();
+        release(d, &three);
+        assert!(file.is_file() && !held().contains_key(&file));
+        let _ = std::fs::remove_file(&file);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn at_start_only_what_a_last_pen_names_or_a_give_holds_stays() {
+        let dir = std::env::temp_dir().join(format!("wh-sweep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("D-1.1-0.tmp.git")).unwrap();
+        let pid = std::process::id();
+        let held_one = format!("D-3.{}.bundle", "b".repeat(64));
+        let names =
+            [format!("D-1.{}.bundle", "a".repeat(64)), held_one.clone(), "D-2.1-4.index".to_string(), format!("D-2.{pid}-4.index"), "notes.txt".into(), "D-2.short.bundle".into()];
+        for n in &names {
+            std::fs::write(dir.join(n), "x").unwrap();
+        }
+        *held().entry(dir.join(&held_one)).or_default() += 1;
+        sweep_in(&crate::hub::test_core(), &dir);
+        let mut left: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        left.sort();
+        let mut want = vec!["D-2.short.bundle".to_string(), held_one.clone(), format!("D-2.{pid}-4.index"), "notes.txt".into()];
+        want.sort();
+        assert_eq!(left, want, "an old run's scratch, and a bundle no last pen names, gone");
+        held().remove(&dir.join(&held_one));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

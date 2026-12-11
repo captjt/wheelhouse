@@ -52,12 +52,19 @@ pub struct Tracked {
     pub turn_ended: Option<String>,
 }
 
-impl Tracked {
-    /// Gone from its pane, waiting out its grace before it's released.
-    pub fn gone(&self) -> bool {
-        self.missing_since.is_some()
+/// For tests elsewhere: `block`'s agent gone from its pane and its grace
+/// over, so it's released as a closed pane is.
+#[cfg(test)]
+pub(crate) fn gone_for_good(core: &mut Core, block: &str) {
+    core.mirror.panes.remove(block);
+    reconcile(core, [block.to_string()]);
+    if let Some(t) = core.agents.by_block.get_mut(block) {
+        t.missing_since = Some(Instant::now() - GRACE);
     }
+    tick(core);
+}
 
+impl Tracked {
     fn on(docket: &str, app: &str, session: Option<String>) -> Self {
         Tracked {
             docket: docket.to_string(),

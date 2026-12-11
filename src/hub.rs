@@ -2712,10 +2712,9 @@ mod fleet_tests {
             );
             crate::agents::reconcile(&mut core, ["b1".to_string()]);
             let d = crate::agents::docket_of(&core, "b1").expect("the agent's docket");
-            // Its pane closed: no agent at work on it here (an ask is
-            // refused while one is).
-            core.mirror.panes.remove("b1");
-            crate::agents::reconcile(&mut core, ["b1".to_string()]);
+            // Its pane closed and its grace out: no agent at work on it
+            // here (an ask is refused while one is, or waits out grace).
+            crate::agents::gone_for_good(&mut core, "b1");
             d
         };
         git(&a, &["checkout", "-q", "-b", "feat/x"]);
@@ -2809,6 +2808,18 @@ mod fleet_tests {
         std::fs::write(&file, b"not the bundle").unwrap();
         assert!(get(format!("/fleet/v1/pen/{d}/work")).await.is_err(), "a bundle its entry doesn't name");
         std::fs::write(&file, &real).unwrap();
+        // A restart's sweep keeps the bundle its last pen names, and only
+        // it (in a folder of its own: tests share the pen folder).
+        {
+            let dir = dm.join("swept");
+            std::fs::create_dir_all(&dir).unwrap();
+            let kept = dir.join(file.file_name().unwrap());
+            let stale = dir.join(format!("{d}.{}.bundle", "0".repeat(64)));
+            std::fs::write(&kept, &real).unwrap();
+            std::fs::write(&stale, "older").unwrap();
+            crate::fleet::work::sweep_in(&mbp.lock(), &dir);
+            assert!(kept.is_file() && !stale.exists(), "only the last pen's stays");
+        }
 
         // Worked on the studio, then given back: mbp's worktree, as it
         // left, is brought up to it in place, on its own branch.
@@ -3052,6 +3063,22 @@ mod fleet_tests {
         // Asked for from the studio: never taken from under the agent.
         let (_, why) = pen::ask(&studio, &ad).await.unwrap_err();
         assert!(why.contains(&format!("at work on {ad} on mbp")) && why.contains("give the pen from mbp"), "{why}");
+        assert_eq!(pens(&mbp, &ad), 0);
+        // Nor while its pane is gone a moment (a runtime's mirror replaced):
+        // it counts until its grace is out.
+        let pane = {
+            let mut core = mbp.lock();
+            let p = core.mirror.panes.remove("b1").unwrap();
+            crate::agents::reconcile(&mut core, ["b1".to_string()]);
+            p
+        };
+        let (_, why) = pen::ask(&studio, &ad).await.unwrap_err();
+        assert!(why.contains(&format!("at work on {ad} on mbp")), "{why}");
+        {
+            let mut core = mbp.lock();
+            core.mirror.panes.insert("b1".into(), pane);
+            crate::agents::reconcile(&mut core, ["b1".to_string()]);
+        }
         assert_eq!(pens(&mbp, &ad), 0);
         let (s, why) = pen::give(&mbp, &ad, None, false, false).await.unwrap_err();
         assert!(s == StatusCode::CONFLICT && why.contains("--force") && why.contains(&format!("on {ad} here")), "{why}");

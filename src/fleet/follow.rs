@@ -183,6 +183,8 @@ pub async fn call(shared: &Shared, node: &str, method: &str, path: &str, body: O
 /// Follow every peer, for as long as the hub runs: one loop each, started
 /// as a peer is added and stopped when it's gone.
 pub async fn run(shared: Shared) {
+    // What a give or a take-in stopped midway left in the pen folder.
+    super::work::sweep(&shared.lock());
     let mut running: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
     // This Mac's own servers: every 5 minutes, and soon again while its
     // Rex doesn't answer (until then a peer's word could name them).

@@ -123,6 +123,9 @@ fn with_work(mut d: Value, work: &Option<(std::path::PathBuf, super::work::Meta)
 /// This Mac's worktree for `docket`, handed off to `to`: kept as it was.
 fn gave(core: &Core, docket: &str, to: &str, work: &Option<(std::path::PathBuf, super::work::Meta)>) {
     // Only this pen's bundle is served from now on.
+    if let Some((_, m)) = work {
+        super::work::release(docket, m);
+    }
     super::work::forget_bundles(core, docket, work.as_ref().and_then(|(_, m)| m.sha256.as_deref()));
     if let Some((dir, m)) = work
         && let Err(e) = super::work::note(core, docket, "gave", dir, m.branch.as_deref().unwrap_or_default(), to, m)
@@ -152,8 +155,10 @@ fn agents_on(core: &Core, docket: &str) -> Vec<(String, String)> {
     core.agents
         .by_block
         .iter()
-        // One gone from its pane (waiting out its grace) isn't at work.
-        .filter(|(_, t)| t.docket == docket && !t.gone())
+        // One gone from its pane still counts until its grace is out and
+        // it's released: a runtime's mirror replaced marks every agent
+        // gone at once, for a few seconds, with none of them gone.
+        .filter(|(_, t)| t.docket == docket)
         .map(|(b, _)| (core.mirror.panes.get(b).map(|p| crate::messages::addr_of(core, p)).unwrap_or_else(|| b.clone()), b.clone()))
         .collect()
 }
