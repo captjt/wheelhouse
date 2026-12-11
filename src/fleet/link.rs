@@ -37,7 +37,7 @@ pub struct Link {
     /// The roster its copy of `F-0` folds to: none before it's in a fleet.
     pub roster: Option<Roster>,
     /// The root key, on the node that holds it.
-    root: Option<Key>,
+    pub(crate) root: Option<Key>,
     /// Requests from peers accepted lately: each is accepted once.
     pub seen: super::wire::Seen,
     /// Wakes the follow loop: a peer was added, or `wh fleet sync`.
@@ -213,7 +213,8 @@ impl Link {
     }
 
     /// The node whose fleet docket `docket` is, when it's a peer's: one of
-    /// its own this hub holds a copy of, and never writes.
+    /// its own this hub holds a copy of. Who writes it is the pen's
+    /// (`Core::pen_away`), which reads this only before any pen entry.
     pub fn peer_home(&self, me: &crate::fleet::Identity, docket: &str) -> Option<String> {
         let r = self.roster.as_ref()?;
         if docket == LOG || me.owns(docket) {
@@ -265,6 +266,7 @@ pub fn load(core: &mut Core) -> Result<()> {
         }
     }
     core.link.roster = Some(r);
+    super::pen::roster_moved(core);
     refresh_foreign(core);
     Ok(())
 }
@@ -302,6 +304,7 @@ fn log_append(core: &mut Core, kind: &str, data: Value) -> Result<Stored> {
     r.apply(s.seq, &s.chain, &s.id, &e, &root.keyid());
     core.link.roster = Some(r);
     crate::memory::roster_moved(&mut core.store);
+    super::pen::roster_moved(core);
     resume_waiting(core);
     let _ = core.events.send(json!({ "type": "fleet" }));
     Ok(s)
@@ -546,6 +549,7 @@ pub fn pair_log(core: &mut Core, path: &str, body: &[u8], mac: Option<&str>) -> 
     fs::peer_put(core.store.conn(), &fs::Peer { node: from.clone(), url, ..Default::default() })?;
     core.link.roster = Some(r);
     crate::memory::roster_moved(&mut core.store);
+    super::pen::roster_moved(core);
     core.link.join = None;
     core.link.restart();
     let _ = core.events.send(json!({ "type": "fleet" }));
@@ -663,6 +667,10 @@ pub async fn add_commit(shared: &crate::hub::Shared, code: &str, typed: &str, my
 pub struct Served {
     all: bool,
     dockets: HashSet<String>,
+    /// Another Mac's dockets whose pen has moved (fleet phase 6), by their
+    /// home: what this hub wrote on one while it held the pen goes back to
+    /// that Mac, and only to it, whatever `fleet.serve` says.
+    penned: std::collections::HashMap<String, String>,
     /// This hub's docket prefix: `*` is every docket it numbers, never a
     /// workspace's (`ACME-3`) it keeps a copy of on its own strand.
     prefix: String,
@@ -672,22 +680,41 @@ impl Served {
     /// `*` on a hub that numbers `prefix`-: what a test serves.
     #[cfg(test)]
     pub fn everything(prefix: &str) -> Served {
-        Served { all: true, dockets: HashSet::new(), prefix: prefix.into() }
+        Served { all: true, dockets: HashSet::new(), penned: Default::default(), prefix: prefix.into() }
     }
 
+    /// Served to every peer: this hub's own dockets `fleet.serve` names.
     pub fn has(&self, docket: &str) -> bool {
         docket == LOG || ((self.all || self.dockets.contains(docket)) && crate::fleet::is_fleet(docket) && docket.split_once('-').is_some_and(|(p, _)| p == self.prefix))
+    }
+
+    /// Served to `peer`: as `has`, and the peer's own dockets whose pen was
+    /// passed to this hub.
+    pub fn has_for(&self, docket: &str, peer: &str) -> bool {
+        self.has(docket) || self.penned.get(docket).is_some_and(|home| home == peer)
+    }
+
+    /// Whether `docket` is a peer's whose pen has moved.
+    pub fn penned(&self, docket: &str) -> bool {
+        self.penned.contains_key(docket)
     }
 
     /// A short name for what's served, said in `hello` and each page of
     /// `changes`: when it changes, a peer's cursor may be past entries it
     /// was never sent, so it compares each strand with the inventory.
     pub fn mark(&self) -> String {
+        let mut p: Vec<&str> = self.penned.keys().map(String::as_str).collect();
+        p.sort_unstable();
+        let penned = if p.is_empty() { String::new() } else { format!("+{}", Self::hash(&p)) };
         if self.all {
-            return "*".into();
+            return format!("*{penned}");
         }
         let mut d: Vec<&str> = self.dockets.iter().map(String::as_str).collect();
         d.sort_unstable();
+        format!("{}{penned}", Self::hash(&d))
+    }
+
+    fn hash(d: &[&str]) -> String {
         use sha2::Digest;
         hex::encode(&sha2::Sha256::digest(d.join("\n").as_bytes())[..8])
     }
@@ -730,6 +757,20 @@ pub fn clean_name(n: &str) -> String {
 pub fn peer_name(core: &Core, node: &str) -> String {
     let said = fs::peers(core.store.conn()).ok().and_then(|ps| ps.into_iter().find(|p| p.node == node)).and_then(|p| p.hello).and_then(|h| h["name"].as_str().map(clean_name));
     said.filter(|n| !n.is_empty()).unwrap_or_else(|| node.to_string())
+}
+
+/// Every node of the fleet's, with its name as shown: a peer's as its
+/// hello said (`peer_name`), this Mac's its own computer name.
+pub fn mac_names(core: &Core) -> serde_json::Map<String, Value> {
+    let me = core.fleet.node().unwrap_or_default();
+    let nodes: Vec<String> = core.link.roster.as_ref().map(|r| r.nodes.keys().cloned().collect()).unwrap_or_default();
+    nodes
+        .into_iter()
+        .map(|n| {
+            let name = if n == me { core.link.computer_name.as_deref().map(clean_name).filter(|c| !c.is_empty()).unwrap_or_else(|| n.clone()) } else { peer_name(core, &n) };
+            (n, Value::String(name))
+        })
+        .collect()
 }
 
 /// The phone's origin a peer said in its `hello`: `None` when it pushes
@@ -943,7 +984,20 @@ pub fn served(core: &Core) -> Result<Served> {
             }
         }
     }
-    Ok(Served { all, dockets, prefix: core.fleet.prefix().to_string() })
+    // Another Mac's dockets whose pen moved: what this hub wrote on one goes
+    // back to its home. Few: a pen moves by hand.
+    let mut penned = std::collections::HashMap::new();
+    if let Some(r) = &core.link.roster {
+        for st in core.store.states()? {
+            if st.pen.is_some()
+                && !core.fleet.owns(&st.id)
+                && let Some(home) = r.home_of(&st.id).filter(|n| Some(n.node.as_str()) != core.fleet.node())
+            {
+                penned.insert(st.id.clone(), home.node.clone());
+            }
+        }
+    }
+    Ok(Served { all, dockets, penned, prefix: core.fleet.prefix().to_string() })
 }
 
 // ---- what you see ----
@@ -987,6 +1041,9 @@ pub fn status(core: &Core) -> Value {
         "orderer": r.orderer,
         "log": r.seq,
         "nodes": nodes,
+        // Each Mac's name to show (its computer name, as its hello said;
+        // its node id when it said none): "on MacBook Pro's pen".
+        "names": mac_names(core),
         "keys": keys,
         "peers": peers,
         "serve": core.link.serve,
@@ -1073,6 +1130,7 @@ pub fn hello(core: &Core) -> Result<Value> {
         "memory": crate::memory::VERSION,
         "protocol": super::wire::PROTOCOL,
         "live": super::answer::LIVE,
+        "pen": super::pen::PEN,
         // Its own name, for the other Mac to show: a label, never what's trusted.
         "name": core.link.computer_name,
         // Where its pushes go: the other Mac stops pushing its dockets only
@@ -1101,11 +1159,81 @@ pub fn hub_key(core: &mut Core) -> Result<Key> {
     Ok(core.keys.get_or_create("hub")?.0.clone())
 }
 
+/// `wh fleet revoke NODE`: on the Mac holding the root key, write on the
+/// fleet log that `node` is gone (lost, wiped, stolen). Nothing it signs
+/// from now is taken in anywhere; what it signed before stands. Each
+/// docket whose pen it held comes back to its home (`pen::roster_moved`).
+/// A person's, never an agent's: the caller refuses agents.
+pub fn revoke_node(core: &mut Core, node: &str, reason: &str) -> Result<Value> {
+    let plan = revoke_plan(core, node)?;
+    let reason = reason.trim();
+    ensure!(!reason.is_empty() && reason.len() <= 200, "say why {node} is revoked, in at most 200 characters (--reason)");
+    let s = log_append(core, "revoke", json!({ "node": node, "reason": reason }))?;
+    // Each that was planned and is written here now (`pen::roster_moved`
+    // took it back as the log moved).
+    let back: Vec<&str> = plan["dockets"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|d| core.writable(d)).collect();
+    say!("fleet: {node} revoked on the fleet log (#{}): {reason}", s.seq);
+    Ok(json!({ "node": node, "seq": s.seq, "keys": plan["keys"], "pens_back": back }))
+}
+
+/// What revoking `node` would do, before anything is written: its keys
+/// that stop signing, the dockets of this Mac's whose pen it holds (they
+/// come back here), and its prefix, kept for it for good.
+pub fn revoke_plan(core: &Core, node: &str) -> Result<Value> {
+    ensure!(core.link.root.is_some(), "the fleet log is written on the Mac holding the root key: revoke {node} there");
+    ensure!(Some(node) != core.fleet.node(), "a Mac can't revoke itself");
+    let r = core.link.roster.as_ref().ok_or_else(|| anyhow!("this Mac isn't in a fleet"))?;
+    let n = r.nodes.get(node).ok_or_else(|| anyhow!("no node {node} in the fleet"))?;
+    ensure!(n.revoked_at.is_none(), "{node} is revoked already");
+    let keys: Vec<Value> = r.keys.iter().filter(|(_, k)| k.node == node && k.revoked_at.is_none()).map(|(id, k)| json!({ "keyid": id, "use": k.use_, "name": k.name })).collect();
+    let me = core.fleet.node().unwrap_or_default();
+    let dockets: Vec<String> =
+        core.store.states()?.iter().filter(|st| core.fleet.owns(&st.id) && st.pen.as_ref().is_some_and(|p| p.to == node && p.to != me)).map(|st| st.id.clone()).collect();
+    Ok(json!({ "node": node, "prefix": n.prefix, "keys": keys, "dockets": dockets }))
+}
+
+/// The dockets whose pen is away, said with what brings each back: this
+/// Mac's own, written on another Mac now (left, it would stay read only
+/// here for good), and another Mac's, written here now (`--drop` would
+/// take what this Mac wrote on it with it, the other Mac not having
+/// followed it yet). A Mac the fleet log revoked holds none: its pens
+/// come home.
+fn pens_away(core: &Core) -> Result<Vec<String>> {
+    let me = core.fleet.node().unwrap_or_default();
+    let revoked = |n: &str| core.link.roster.as_ref().and_then(|r| r.nodes.get(n)).is_some_and(|x| x.revoked_at.is_some());
+    let mut away = Vec::new();
+    for st in core.store.states()? {
+        let Some(pen) = st.pen.as_ref() else { continue };
+        if core.fleet.owns(&st.id) {
+            if pen.to != me && !revoked(&pen.to) {
+                away.push(format!("{} is written on {} (wh pen ask {})", st.id, pen.to, st.id));
+            }
+        } else if pen.to == me
+            && let Some(home) = core.link.peer_home(&core.fleet, &st.id)
+            && !revoked(&home)
+        {
+            away.push(format!("{} is {home}'s, written here (wh pen give {})", st.id, st.id));
+        }
+    }
+    Ok(away)
+}
+
 /// `wh fleet leave`: stop following every peer. With `drop`, take their
-/// strands out of this store too, so it holds only what it wrote (and the
-/// fleet log).
+/// dockets out of this store too, whole, so it holds only its own (each
+/// whole, what a peer wrote on one under its pen too) and the fleet log.
 pub fn leave(core: &mut Core, drop: bool) -> Result<Value> {
     ensure!(core.link.in_fleet(), "this Mac isn't in a fleet");
+    let away = pens_away(core)?;
+    // Only the Mac holding the root revokes: from any other, say which.
+    let revoke = if core.link.holds_root() {
+        "or revoke a Mac gone for good (wh fleet revoke NODE), which brings its pens home".to_string()
+    } else {
+        let root = core.link.roster.as_ref().map(|r| r.orderer.clone()).unwrap_or_default();
+        format!(
+            "or, for a Mac gone for good, revoke it on {root}, which holds the fleet's root and brings its pens home. With {root} itself gone, this Mac goes on in the fleet alone"
+        )
+    };
+    ensure!(away.is_empty(), "a docket's pen is away, so leaving would strand it: {}. Bring each back first, {revoke}", away.join("; "));
     let own = core.store.own().to_string();
     let mut dropped = (0, 0);
     for p in fs::peers(core.store.conn())? {
@@ -1142,17 +1270,17 @@ mod tests {
 
     #[test]
     fn what_is_served_has_a_mark_that_moves_with_it() {
-        let a = Served { all: false, dockets: ["D-1", "D-2"].map(String::from).into(), prefix: "D".into() };
-        let b = Served { all: false, dockets: ["D-2", "D-1"].map(String::from).into(), prefix: "D".into() };
-        let c = Served { all: false, dockets: ["D-1", "D-2", "D-3"].map(String::from).into(), prefix: "D".into() };
-        let none = Served { all: false, dockets: HashSet::new(), prefix: "D".into() };
+        let a = Served { all: false, dockets: ["D-1", "D-2"].map(String::from).into(), penned: Default::default(), prefix: "D".into() };
+        let b = Served { all: false, dockets: ["D-2", "D-1"].map(String::from).into(), penned: Default::default(), prefix: "D".into() };
+        let c = Served { all: false, dockets: ["D-1", "D-2", "D-3"].map(String::from).into(), penned: Default::default(), prefix: "D".into() };
+        let none = Served { all: false, dockets: HashSet::new(), penned: Default::default(), prefix: "D".into() };
         assert_eq!(a.mark(), b.mark());
         assert_ne!(a.mark(), c.mark());
         assert_ne!(none.mark(), a.mark());
-        assert_eq!(Served { all: true, dockets: HashSet::new(), prefix: "D".into() }.mark(), "*");
+        assert_eq!(Served { all: true, dockets: HashSet::new(), penned: Default::default(), prefix: "D".into() }.mark(), "*");
         assert!(none.has(LOG) && !none.has("D-1") && a.has("D-2"));
         // `*` is this hub's own dockets: never a workspace's, nor a peer's.
-        let all = Served { all: true, dockets: HashSet::new(), prefix: "D".into() };
+        let all = Served { all: true, dockets: HashSet::new(), penned: Default::default(), prefix: "D".into() };
         assert!(all.has("D-9") && all.has(LOG));
         for no in ["ACME-3", "ACME-0", "S-1", "DD-1", "D-0", "D-x", "F-1", ""] {
             assert!(!all.has(no), "{no}");

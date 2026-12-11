@@ -8,14 +8,22 @@
  */
 
 /** This hub in the fleet, as `/api/state` serves it. Older hubs leave it out. */
-export type Fleet = { node: string | null; prefix: string; suffix: string };
+export type Fleet = { node: string | null; prefix: string; suffix: string; names?: Record<string, unknown> };
 
 let own = "D";
+let names = new Map<string, string>();
 
 /** Keep the hub's prefix once `/api/state` says it. Anything but one capital letter (not F, the fleet log's) is ignored. */
 export function setFleet(f?: Partial<Fleet> | null): void {
   if (typeof f?.prefix === "string" && /^[A-EG-Z]$/.test(f.prefix))
     own = f.prefix;
+  // Each Mac's name to show, as the hub has it: strings only, one line.
+  if (f && typeof f.names === "object" && f.names) {
+    const next = new Map<string, string>();
+    for (const [node, name] of Object.entries(f.names))
+      if (typeof name === "string" && name && name.length <= 40 && !/[\u0000-\u001f\u007f]/.test(name)) next.set(node, name);
+    names = next;
+  }
 }
 
 /** The prefix this hub numbers its own dockets under: `D`, the Studio's `S`. */
@@ -42,6 +50,35 @@ export function isFleetDocket(id: unknown): boolean {
 export function isOwnDocket(id: unknown, prefix: string = own): boolean {
   const d = parseDocketId(id);
   return !!d && d.prefix.length === 1 && d.prefix === prefix && d.n >= 1;
+}
+
+/**
+ * The Mac a docket is written on now, when it isn't this one: its pen is
+ * there (fleet phase 6, docs/fleet.md). Null when this Mac writes it, or
+ * outside a fleet, or from an older hub that doesn't say.
+ */
+export function penAway(d: { writer?: string | null; written_here?: boolean }): string | null {
+  return d.written_here === false && typeof d.writer === "string" && d.writer ? d.writer : null;
+}
+
+/** A node's name to show: the Mac's own name as the hub has it ("MacBook Pro"), else its node id. Display only. */
+export const macName = (node: string): string => (node ? (names.get(node) ?? node) : "The other Mac");
+
+const str = (v: unknown): string => (typeof v === "string" ? v : "");
+
+/**
+ * A `pen` entry, said plainly (docs/record.md): what was done with the pen,
+ * after who did it. `hub` when the fleet log brought it home, not a person.
+ * Display only; anything not a string reads as missing.
+ */
+export function penSaid(data: unknown): { hub: boolean; text: string } {
+  const d = (data && typeof data === "object" ? data : {}) as Record<string, unknown>;
+  const req = (d.request && typeof d.request === "object" ? d.request : {}) as Record<string, unknown>;
+  const to = macName(str(d.to));
+  if (req.how === "reclaim") return { hub: true, text: `brought the pen home to ${to}: the fleet log revoked ${macName(str(req.revoked))}` };
+  const w = (d.work && typeof d.work === "object" ? d.work : null) as Record<string, unknown> | null;
+  const work = w ? `, with its work on ${str(w.branch) || "its branch"}${w.snapshot === true ? " and changes not committed" : ""}` : "";
+  return { hub: false, text: `${req.how === "ask" ? `asked for the pen on ${to}` : `handed the pen to ${to}`}${work}` };
 }
 
 /** A docket's number, for ordering: 12 for `D-12` and `ACME-12`; 0 for anything else. */

@@ -424,8 +424,14 @@ pub fn add(core: &mut Core, docket: Option<&str>, title: Option<&str>, transcrip
     let id = match docket {
         Some(d) => {
             let st = core.store.state(d)?.ok_or_else(|| anyhow!("no docket {d}"))?;
-            if !core.fleet.owns(d) || st.shared_as.is_some() {
+            if st.shared_as.is_some() || !crate::fleet::is_fleet(d) {
                 bail!("{d} is shared with your workspace: a call's transcript stays on your own dockets for now");
+            }
+            if let Some(h) = core.pen_away(d) {
+                bail!("{d} is written on {h} now: keep the call there, or on a docket of this Mac's");
+            }
+            if !core.fleet.owns(d) {
+                bail!("{d} is another Mac's: a call's transcript stays on this Mac's own dockets");
             }
             if !st.is_open() {
                 bail!("{d} is {}: reopen it first", st.status.replace('_', " "));

@@ -191,6 +191,12 @@ struct AppCommands: Commands {
             }
             Button(d?.onAgents.isEmpty == false ? "Add an Agent…" : "Start an Agent…") { if let d { here.starting = d.id } }
                 .keyboardShortcut("a", modifiers: [.command, .shift]).disabled(d?.canStartAgent != true)
+            // Its pen, in a fleet: hand it to the other Mac, or ask for it.
+            if let d, let away = d.penAway {
+                Button("Ask \(macName(away)) for Its Pen") { store.askPen(d.id, from: away) }
+            } else if let d, let to = focused?.handTo {
+                Button("Hand to \(macName(to))…") { here.handPen(d.id, to: to, store: store) }
+            }
             Divider()
             Button("Verify Every Record") { store.verifyAll() }
         }

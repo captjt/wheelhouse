@@ -52,6 +52,18 @@ pub struct Tracked {
     pub turn_ended: Option<String>,
 }
 
+/// For tests elsewhere: `block`'s agent gone from its pane and its grace
+/// over, so it's released as a closed pane is.
+#[cfg(test)]
+pub(crate) fn gone_for_good(core: &mut Core, block: &str) {
+    core.mirror.panes.remove(block);
+    reconcile(core, [block.to_string()]);
+    if let Some(t) = core.agents.by_block.get_mut(block) {
+        t.missing_since = Some(Instant::now() - GRACE);
+    }
+    tick(core);
+}
+
 impl Tracked {
     fn on(docket: &str, app: &str, session: Option<String>) -> Self {
         Tracked {
@@ -108,6 +120,28 @@ pub fn load(core: &mut Core) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// `docket`'s pen came back: each of this Mac's agents it still has on
+/// that no pane here is tracked for (it left while the pen was away, and
+/// its leaving wasn't kept) leaves it now. One still at work stays. As at
+/// a start (`load`), a Review's or a Build's panes are their protocol's.
+pub fn settle(core: &mut Core, docket: &str) {
+    if !core.writable(docket) || core.store.build_task(docket).ok().flatten().is_some() {
+        return;
+    }
+    let Ok(Some(st)) = core.store.state(docket) else { return };
+    if matches!(st.protocol.as_str(), "review" | "build") {
+        return;
+    }
+    let me = core.team.as_ref().map(|t| t.config.handle.clone());
+    let gone: Vec<String> = st.own_agents_on(me.as_deref(), core.store.own()).map(|a| a.agent.block.clone()).filter(|b| !core.agents.by_block.contains_key(b)).collect();
+    for b in gone {
+        let reason = if core.mirror.panes.contains_key(&b) { "agent exited" } else { "pane closed" };
+        if let Err(e) = core.append(docket, "release", &Who::Hub, None, json!({ "reason": reason, "block": b })) {
+            say!("agents: {docket}: {b} left while its pen was away, and still can't be said: {e:#}");
+        }
+    }
 }
 
 /// Bring the dockets in line with these panes, as Rex has them now.
@@ -967,7 +1001,7 @@ pub fn lead(core: &Core, st: &crate::record::fold::DocketState) -> Option<String
 pub fn pane_on(core: &Core, st: &crate::record::fold::DocketState, want: Option<&str>) -> std::result::Result<String, String> {
     // Another Mac's docket: its panes are that Mac's, and only its hub
     // answers their prompts or types into them.
-    if let Some(home) = core.link.peer_home(&core.fleet, &st.id) {
+    if let Some(home) = core.pen_away(&st.id) {
         return Err(peer_refusal(core, &home, &st.id));
     }
     let ours = |b: &str| match docket_of(core, b) {

@@ -183,6 +183,8 @@ pub async fn call(shared: &Shared, node: &str, method: &str, path: &str, body: O
 /// Follow every peer, for as long as the hub runs: one loop each, started
 /// as a peer is added and stopped when it's gone.
 pub async fn run(shared: Shared) {
+    // What a give or a take-in stopped midway left in the pen folder.
+    super::work::sweep(&shared.lock());
     let mut running: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
     // This Mac's own servers: every 5 minutes, and soon again while its
     // Rex doesn't answer (until then a peer's word could name them).
@@ -331,6 +333,8 @@ async fn follow_peer(shared: Shared, node: String) {
 /// One connection's worth of following: `hello`, a repair if the cursor
 /// can't be trusted, then `changes` until something fails.
 async fn pass(shared: &Shared, node: &str) -> Result<()> {
+    // Work a pen brought here that didn't come yet (a restart, a failure): again.
+    super::work::retry_pending(shared);
     let h = hello(shared, node).await?;
     let peer = fs::peers(shared.lock().store.conn())?.into_iter().find(|p| p.node == node).ok_or_else(|| anyhow!("{node} is no longer a peer"))?;
     let their_journal = h["journal"].as_i64().unwrap_or(0);
@@ -580,11 +584,12 @@ pub async fn take(shared: &Shared, node: &str, wires: Vec<Wire>) -> Result<Vec<S
                 continue;
             }
             // An entry out of shape stops its own strand, not the page: only
-            // a strand of the peer's own dockets, so a peer can't make this
-            // hub keep any number of stops. The fleet log is never skipped.
+            // on a docket the peer writes (its own, or one whose pen it
+            // holds), so a peer can't make this hub keep any number of
+            // stops. The fleet log is never skipped.
             if let Err(e) = shape_ok(node, &w) {
                 ensure!(w.docket != LOG, "{node}'s fleet log: {e:#}");
-                let its = core.link.roster.as_ref().and_then(|r| r.home_of(&w.docket)).is_some_and(|n| n.node == node);
+                let its = core.link.roster.as_ref().and_then(|r| r.home_of(&w.docket)).is_some_and(|n| n.node == node) || core.pen_away(&w.docket).as_deref() == Some(node);
                 if !its {
                     unnamed += 1;
                     continue;
@@ -597,15 +602,17 @@ pub async fn take(shared: &Shared, node: &str, wires: Vec<Wire>) -> Result<Vec<S
                 halted.insert(w.docket.clone());
                 continue;
             }
+            // A docket is one chain, whoever holds its pen: the peer's next
+            // follows the last held, its own or this hub's.
             let want = match next.get(&w.docket) {
                 Some(n) => *n,
-                None => fs::strand_head(conn, &w.docket, node)?.0 + 1,
+                None => fs::docket_head(conn, &w.docket)?.0 + 1,
             };
             let id = w.stored().id;
             if w.seq < want {
                 let held = match page.get(&(w.docket.clone(), w.seq)) {
                     Some(i) => Some(i.clone()),
-                    None => fs::strand_id(conn, &w.docket, node, w.seq)?,
+                    None => fs::docket_id(conn, &w.docket, w.seq)?,
                 };
                 if held.as_deref() != Some(id.as_str()) {
                     let ours = held.unwrap_or_default();
@@ -647,11 +654,6 @@ pub async fn take(shared: &Shared, node: &str, wires: Vec<Wire>) -> Result<Vec<S
     admit(shared, node, fresh).await?;
     Ok(gaps)
 }
-
-/// Why a strand stops when another Mac wrote between its entries: a later
-/// build that passes a docket's pen between Macs clears the stops that say
-/// this, by these words exactly, so they never change.
-pub const TWO_WRITERS: &str = "written by two Macs, which a later build allows: this build can't follow it; update to follow it again";
 
 /// A page, its gaps repaired: the fleet log's first, then the page again
 /// (what repair took in is dropped as a duplicate), then each other strand.
@@ -725,6 +727,12 @@ async fn admit(shared: &Shared, node: &str, wires: Vec<Wire>) -> Result<()> {
                 }
                 ensure!(node != me, "an entry of this Mac's own strand, from a peer");
                 roster.borrow().admits_new(&s.docket, node, &e, &keyid).map_err(|err| anyhow!("#{}: {err}", s.seq))?;
+                // Its first entry only from the Mac whose docket it is; after
+                // that, only while the pen is the peer's (the store's rule).
+                if s.seq == 1 {
+                    let home = roster.borrow().home_of(&s.docket).map(|n| n.node.clone());
+                    ensure!(home.as_deref() == Some(node), "#1: {} opens only on its own Mac, not {node}", s.docket);
+                }
                 Ok(crate::store::Opened { kind, at, keyid, with: Taken { e: Some(e), roster: None } })
             },
             |s, t, st| {
@@ -740,6 +748,7 @@ async fn admit(shared: &Shared, node: &str, wires: Vec<Wire>) -> Result<()> {
         core.link.roster = Some(roster.into_inner());
         if moved {
             link::resume_waiting(&mut core);
+            super::pen::roster_moved(&mut core);
         }
         let mut blobs = Vec::new();
         // Memory decided once per repo the batch touches, not once an entry.
@@ -760,13 +769,31 @@ async fn admit(shared: &Shared, node: &str, wires: Vec<Wire>) -> Result<()> {
             }
         }
         core.link.want_blobs(node, blobs);
+        // A pen passed here: what this Mac's agents did on it meanwhile that
+        // wasn't kept (leaving it) is said now.
+        let arrived: std::collections::BTreeSet<&str> = entries
+            .iter()
+            .zip(&b.taken)
+            .filter_map(|(s, t)| t.e.as_ref().filter(|e| e.kind == crate::record::fold::PEN && e.data["to"].as_str() == Some(me.as_str())).map(|_| s.docket.as_str()))
+            .collect();
+        for d in arrived {
+            crate::agents::settle(&mut core, d);
+        }
+        // A pen passed here with its work: that comes next, off the lock.
+        let with_work =
+            b.taken.iter().filter_map(|t| t.e.as_ref()).any(|e| e.kind == crate::record::fold::PEN && e.data["to"].as_str() == Some(me.as_str()) && !e.data["work"].is_null());
+        if with_work {
+            drop(core);
+            super::work::retry_pending(shared);
+            core = shared.lock();
+        }
         if let Some(err) = b.stopped {
             let bad = &entries[b.taken.len()];
             if bad.docket == LOG {
                 // The fleet log can't be skipped: everything after may rest on it.
                 return Err(err.context(format!("{node}'s fleet log")));
             }
-            let held = fs::strand_id(core.store.conn(), &bad.docket, node, bad.seq)?.unwrap_or_default();
+            let held = fs::docket_id(core.store.conn(), &bad.docket, bad.seq)?.unwrap_or_default();
             // Signed by a key the fleet log doesn't name yet: it waits for it
             // (`theirs` names the key, in this hub's words, never the peer's).
             let signer = serde_json::from_str::<crate::record::Envelope>(&bad.envelope).ok().and_then(|e| e.signatures.first().map(|s| s.keyid.clone()));
@@ -873,11 +900,29 @@ async fn repair_strand(shared: &Shared, node: &str, docket: &str, known: Option<
                 say!("fleet: {node} sent {docket} with a gap in it, from its first entry: left out");
                 return Ok(());
             }
-            // Another Mac wrote between its entries (a later build lets two
-            // Macs write one docket, one at a time), or the peer lost some.
-            let two: bool = conn.query_row("SELECT EXISTS (SELECT 1 FROM entries WHERE docket = ?1 AND node <> ?2)", rusqlite::params![docket, node], |r| r.get(0))?;
-            let why = if two { TWO_WRITERS.to_string() } else { format!("{node}'s strand has a gap it doesn't fill") };
-            let seq = fs::strand_head(conn, docket, node)?.0 + 1;
+            // What this Mac wrote under the pen is held here already, so
+            // what's still missing is lost on the peer (or a third Mac's).
+            // Never the bridge build's words for this (pen::clear_old_halts
+            // clears those at start).
+            let held: Vec<i64> =
+                conn.prepare("SELECT seq FROM entries WHERE docket = ?1 ORDER BY seq")?.query_map(rusqlite::params![docket], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            let seq = held.iter().zip(1..).find(|(s, n)| **s != *n).map_or(held.len() as i64 + 1, |(_, n)| n);
+            // A pen passed to a third Mac before the gap: what it wrote
+            // under it is served by it alone, never passed on (a Mac added
+            // after a docket's pen moved).
+            let holder: Option<String> = conn
+                .query_row(
+                    "SELECT pen FROM entries WHERE docket = ?1 AND seq < ?2 AND kind = ?3 ORDER BY seq DESC LIMIT 1",
+                    rusqlite::params![docket, seq, crate::record::fold::PEN],
+                    |r| r.get(0),
+                )
+                .ok()
+                .flatten();
+            let me = core.fleet.node().unwrap_or_default();
+            let why = match holder.filter(|h| h != node && h != me && super::node_ok(h)) {
+                Some(h) => format!("{docket} was written on {h} under its pen from #{seq}, and only {h} serves what it wrote there: this Mac follows {docket} no further"),
+                None => format!("{node}'s strand of {docket} has a gap at #{seq} it doesn't fill"),
+            };
             stop(&core, Halt { docket: docket.into(), node: node.into(), seq, ours: String::new(), theirs: String::new(), why, at: crate::time::now_ms() }, None)?;
             return Ok(());
         }

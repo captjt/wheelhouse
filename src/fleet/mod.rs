@@ -23,12 +23,14 @@ pub mod backup;
 pub mod cli;
 pub mod follow;
 pub mod link;
+pub mod pen;
 pub mod presence;
 pub mod roster;
 pub mod store;
 pub mod tables;
 pub mod wire;
 pub mod words;
+pub mod work;
 
 use anyhow::{Result, bail, ensure};
 use std::collections::BTreeSet;

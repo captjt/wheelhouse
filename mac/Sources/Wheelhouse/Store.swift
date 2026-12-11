@@ -745,6 +745,34 @@ final class Store {
         }
     }
 
+    /// Ask the Mac holding a docket's pen for it (fleet phase 6): it comes
+    /// here now, or the hub says why not (that Mac asleep, say).
+    func askPen(_ id: String, from node: String) {
+        Task {
+            guard let r = await act("/api/dockets/\(id)/pen", ["action": "ask"], slow: true) else { return }
+            toast(r["here"].bool ? "\(id) is written here now" : "\(macName(node)) passed \(id)'s pen: on its way here")
+        }
+    }
+
+    /// Hand a docket's pen to `to` (fleet phase 6), a person's. Agents at
+    /// work on it here: refused, nothing moved, and their names returned
+    /// for you to confirm (then `force`).
+    func handPen(_ id: String, to: String, force: Bool = false) async -> [String] {
+        do {
+            let r = try await hub.post("/api/dockets/\(id)/pen", ["action": "give", "to": to, "force": force], slow: true)
+            let kept = r["kept"].text.map { "; your worktree here is kept as it was (\($0))" } ?? ""
+            toast("\(id)'s pen went to \(macName(to)): it writes \(id) now\(kept)")
+            reload()
+            return []
+        } catch let e as HubError where e.status == 409 && !force && !e.body["agents"].array.isEmpty {
+            return e.body["agents"].array.compactMap(\.text)
+        } catch {
+            toast(Self.words(error), error: true)
+            reload()
+            return []
+        }
+    }
+
     func rename(_ id: String, _ title: String) {
         Task { await act("/api/dockets/\(id)/set", ["title": title]) }
     }

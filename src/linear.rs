@@ -324,6 +324,39 @@ pub fn apply(core: &mut crate::hub::Core, docket: &str, i: &Issue) -> Result<usi
     Ok(n)
 }
 
+/// The open docket of this hub's already following a Linear issue. One
+/// open on another Mac isn't taken (a docket is opened here instead), and
+/// the write it would have had is counted.
+pub fn docket_of_issue(core: &crate::hub::Core, key: &str) -> Result<Option<String>> {
+    let states = core.store.states()?;
+    let of_issue = |s: &&std::sync::Arc<crate::record::DocketState>| s.is_open() && s.linear.as_ref().is_some_and(|l| l.key == key);
+    if let Some(d) = states.iter().filter(of_issue).find(|s| core.writable(&s.id)) {
+        return Ok(Some(d.id.clone()));
+    }
+    if let Some(theirs) = states.iter().filter(of_issue).find(|s| !core.writable(&s.id)) {
+        core.count_skipped(&theirs.id, "open", "linear");
+    }
+    Ok(None)
+}
+
+/// What `apply` would write for an issue seen as `seen`: a mark of the
+/// change (the issue's time, and its newest comment's), or none.
+fn change(seen: &crate::record::fold::LinearRef, i: &Issue) -> Option<String> {
+    let newest = i.comments.iter().filter(|c| seen.comments_seen_at.as_deref().is_none_or(|t| c.created_at.as_str() > t)).map(|c| c.created_at.as_str()).max();
+    (seen.updated_at.as_deref() != Some(i.updated_at.as_str()) || newest.is_some()).then(|| format!("{} {}", i.updated_at, newest.unwrap_or("")))
+}
+
+/// Another Mac's docket whose issue changed: nothing is written here (it
+/// isn't this hub's), and what would have been is counted, once a change.
+pub(crate) fn skipped(core: &mut crate::hub::Core, docket: &str, i: &Issue) {
+    let Some(seen) = core.store.state(docket).ok().flatten().and_then(|s| s.linear.clone()) else { return };
+    let Some(mark) = change(&seen, i) else { return };
+    if core.linear_skipped.get(docket) != Some(&mark) {
+        core.count_skipped(docket, "observed", "linear");
+        core.linear_skipped.insert(docket.to_string(), mark);
+    }
+}
+
 /// Every two minutes, read each open docket's issue again.
 pub async fn follow(shared: Shared) {
     let ready = tokio::task::spawn_blocking(|| key().is_some()).await.unwrap_or(false);
@@ -335,21 +368,25 @@ pub async fn follow(shared: Shared) {
         if !ready {
             continue;
         }
-        let linked: Vec<(String, String)> = {
+        // Each open docket's issue: this hub's own, to follow; another
+        // Mac's, only to count what following it would have written.
+        let linked: Vec<(String, String, bool)> = {
             let core = shared.lock();
             core.store
                 .states()
                 .unwrap_or_default()
                 .into_iter()
-                .filter(|s| s.is_open() && core.writable(&s.id))
-                .filter_map(|s| Some((s.id.clone(), s.linear.as_ref()?.key.clone())))
+                .filter(|s| s.is_open() && (core.writable(&s.id) || core.pen_away(&s.id).is_some()))
+                .filter_map(|s| Some((s.id.clone(), s.linear.as_ref()?.key.clone(), core.writable(&s.id))))
                 .collect()
         };
-        for (docket, key) in linked {
+        for (docket, key, ours) in linked {
             match issue(&key).await {
                 Ok(i) => {
                     let mut core = shared.lock();
-                    if let Err(e) = apply(&mut core, &docket, &i) {
+                    if !ours {
+                        skipped(&mut core, &docket, &i);
+                    } else if let Err(e) = apply(&mut core, &docket, &i) {
                         say!("linear {key}: {e:#}");
                     }
                 }

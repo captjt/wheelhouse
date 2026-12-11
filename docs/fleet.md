@@ -132,12 +132,13 @@ no node id). `/api/state` and `/api/status` carry the same as `fleet`.
 
 ## Strands: how the store keeps the record
 
-A docket is its **strands**: a strand is one docket's entries from one node,
-today's v1 chain exactly (`docs/record.md`), and only that node's hub
-appends to it (Spec: Record). Until two Macs write one docket (phase 6),
-every docket has one strand, its home node's: `D-12`'s is the MacBook
-Pro's, `S-3`'s the Studio's. A store refuses a second node's entries on a
-docket it holds, and a hub never appends to a docket held as a peer's.
+A docket is one v1 chain (`docs/record.md`), numbered by its **home**: the
+node whose prefix it has, which writes its #1 (`D-12` is the MacBook
+Pro's, `S-3` the Studio's). One node writes it at a time: the one holding
+its **pen** (see "The pen"), its home until the pen is passed. A **strand**
+is the entries of one docket one node wrote; a docket whose pen never
+moved has one, its home's. A store takes a peer's entries on a docket only
+while the pen is that peer's, and a hub appends only where it holds it.
 
 The store keys each entry (docket, node, seq), and numbers every entry it
 stores, its own or a peer's, in a **journal**: its own gapless count, in
@@ -148,11 +149,12 @@ peer can tell a journal that started again from one it knows.
 
 | Column | Meaning |
 | --- | --- |
-| `node` | The strand's node: whose hub ordered the entry. This hub's own is its node id, or `local` on a hub that has none; the first start under a node id moves `local` to it |
+| `node` | The node whose hub wrote the entry (it held the pen). This hub's own is its node id, or `local` on a hub that has none; the first start under a node id moves `local` to it. It says who wrote an entry, never whose the docket is: that's its prefix |
+| `pen` | On a `pen` entry, the node it passes the pen to |
 | `journal` | This store's number for the entry, set as it's stored (a trigger, `entries_place`) |
 
-An entry's address is still `D-12#4`: the fourth entry of D-12's home
-strand. PR footers (`Docket: D-12 @ 9f2c41ab`), memories' cites and
+An entry's address is still `D-12#4`: the fourth entry of D-12's chain,
+whichever Mac wrote it. PR footers (`Docket: D-12 @ 9f2c41ab`), memories' cites and
 `D-12#4` references keep their meaning, byte for byte.
 
 A docket's agents are keyed by node, block and member in the fold: two
@@ -208,7 +210,16 @@ docket has one strand. What it doesn't do: follow a peer or serve one
 (`/fleet/v1` is new), or verify a peer's dockets (it doesn't know the
 fleet's keys; its own still verify). So before rolling back a paired hub,
 unpair it (`wh fleet leave --drop`: it forgets its peers and drops their
-strands), then install the older build. To go back to the store exactly as
+dockets), then install the older build.
+
+Once a pen has moved, an older build reads that docket's chain as the
+home's alone. On a Mac that only read the docket meanwhile, it starts and
+refuses writes on it, and its `wh verify` reports the docket as failing (an
+entry where it expects one of its own, signed by a key it doesn't know). On
+a Mac that wrote another Mac's docket under its pen, it doesn't start: it
+counts that docket as one of its own, numbered under the other prefix, and
+says so, writing nothing. Nothing is lost either way, and upgrading again
+folds each docket as before. To go back to the store exactly as
 it was, stop the hub and put `wheelhouse.db.pre-strands` in place of
 `wheelhouse.db`: anything written since is lost on this Mac.
 
@@ -352,11 +363,19 @@ is 3 minutes.
 
 ## Read only
 
-A hub never writes to a docket another Mac numbers. Every way in that
-would (a set, a status, a claim, a check) is refused with the docket's
-Mac named, and counted (`fleet_writes`): the count phase 6 is decided on.
+A hub never writes to a docket whose pen another Mac holds: another Mac's
+docket, unless its pen was passed here, or one of its own whose pen is
+there. Every way in that would (a set, a status, a claim, a check, a call,
+a build) is refused with the Mac named, and counted (`fleet_writes`).
 What looks for a docket to write to (a PR's review, a Linear issue's, a
-call's proposals) looks only at this Mac's own. Nor does a hub write an
+call's proposals) looks only at this Mac's own. Where that skips a write
+another Mac's docket would have had, it's counted too, as `skipped`: a
+PR's review that's on the other Mac's docket (Review opens one here),
+an issue opened again from Linear whose docket is there, and each change
+to a Linear issue the other Mac's docket follows (read by the poll, once
+a change; nothing is written). A call's proposals and memory dockets
+aren't counted: neither names a write the other Mac's docket missed.
+Nor does a hub write an
 entry over 256 KB anywhere, as its peer wouldn't take it: a long text goes
 as an attached file.
 
@@ -575,6 +594,95 @@ with what became of it. A read (a question's options, the screen) isn't.
 Only those go across. Starting an agent on the other Mac, focusing its
 pane, or taking back a message queued there is done in that Mac's app.
 
+## The pen
+
+One Mac writes a docket at a time: the one holding its **pen**. It's its
+home's until passed, and passing it is a person's act, from either Mac.
+The Mac passing it writes a `pen` entry on the docket, signed by its hub,
+naming the Mac it goes to and who asked where (`{to, request: {by, on,
+how}}`); from that entry on, only that Mac's entries are taken in on it,
+by every store (a trigger, `entries_pen`), and `wh verify` checks each
+entry was written by the Mac holding the pen at its place.
+
+```sh
+wh pen give D-12            # to the other Mac
+wh pen ask D-12             # from the Mac holding it: it comes here now
+wh pen work D-12            # where its work is on this Mac; --retry takes it in now
+```
+
+In the apps, a docket whose pen is the other Mac's shows "on Studio's pen
+· Ask for it", and what would write it (status, title, intent, links) is
+greyed. **Hand to Studio** is in the Mac app's Docket menu and in the
+inspector of both apps (a chip on a phone). Each Mac goes by the name it
+gives itself in its `hello` (its computer name, as pushes say it), or its
+node id when it gives none; `/api/state` serves them as `fleet.names`.
+
+Both Macs must be awake: the giving Mac asks the other first whether it's
+there, holds the docket and passes pens, and nothing is written when it
+doesn't answer ("didn't move. Try again when it's awake"). A pen isn't
+passed:
+
+- while an agent on this Mac works the docket: it's named, and the apps
+  ask before giving it anyway (`--force`); the agent is told, and what it
+  writes on the docket after is counted, not kept. Asked for from the other
+  Mac, it's refused then, naming the agents: only a person at this Mac
+  gives it from under one;
+- on a memory docket (each Mac writes its own), or a docket not served to
+  the other Mac (`fleet.serve`);
+- to a Mac whose build doesn't pass pens;
+- while the work its pen brought here isn't here yet (below);
+- in a fleet of more than two live Macs: each Mac serves what it wrote, and
+  a docket's home follows the Mac holding its pen, so a third Mac would be
+  left with a gap. A pen passes between two Macs.
+
+  That holds for pens passed from now on, not for those passed before. A
+  Mac added later (after a revoked one, say) gets a docket whose pen once
+  moved without what the other Mac wrote under it, since nothing passes
+  that on: it holds the docket up to the pen, and stops there, saying
+  "D-12 was written on studio under its pen from #7, and only studio
+  serves what it wrote there". The rest of the fleet goes on.
+
+What the agents on this Mac did on a docket while its pen was away and
+couldn't be kept (leaving it, say) is written when the pen comes back.
+
+### The work goes with it
+
+When the docket's agents worked in a git repo on this Mac, its work goes
+with the pen: commits not pushed, and changes not committed (as a snapshot
+commit, made with a temporary index, so this Mac's index and worktree are
+left as they are). It's one `git bundle` of the docket's branch less what's
+on the remotes, at most 64 MB, written under the hub's state folder. The
+`pen` entry names it by sha256 and size, with its branch, head and tip.
+
+The other Mac fetches it over the signed fleet API, checks its hash,
+verifies it in a bare scratch repo, and takes only the one ref the entry
+names into its own clone of the same repo (`owner/name`, as `wh fleet
+repos` knows it). No hooks or config come across, no git command runs on a
+path or ref the other Mac chose, and an existing branch is never
+overwritten: the work lands in a new worktree beside the clone
+(`<clone>-D-12`) on `wh/D-12` (or `wh/D-12-2`, and so on).
+
+This Mac's worktree is kept as it was, and noted as handed off (`wh pen
+work`). When the pen comes back, its work goes into that same worktree,
+brought up to the other Mac's, if the worktree is exactly as it was handed
+off (same branch, same head, nothing changed since); otherwise it lands in
+a new one, and the old one is left alone.
+
+Work that can't be taken in (no clone of the repo on this Mac, the other
+Mac asleep) is tried again at each start and each follow pass, after 1
+minute, then 2, 4 and on to every 30; the docket gets one note on the first
+failure and one when it's in. Meanwhile its pen goes nowhere from here,
+given or asked for: what's here is older, and bundling it would undo what
+the other Mac handed over. `wh pen give --without-work` gives it without
+any, leaving the work on the other Mac.
+
+### A Mac lost with a pen
+
+`wh fleet revoke NODE --reason "…"`, on the Mac holding the root key,
+revokes a lost Mac on the fleet log; each docket of this Mac's whose pen it
+held comes back here (a `pen` entry with `how: reclaim`, written by this
+Mac's hub), and nothing more the lost Mac signed is taken in.
+
 ## Presence
 
 Each hub asks each peer `/fleet/v1/presence` every 10 seconds: whether
@@ -693,11 +801,17 @@ JSON and contacts no push service; with it set, pushes go on under
 
 `wh fleet leave` stops following every peer. What this Mac holds of
 theirs stays, read only, and their panes stay theirs. `wh fleet leave
---drop` also takes the dockets they opened out of this store, whole, and
-their servers; it keeps `F-0` and this Mac's own dockets whole, and builds
-memory again from what's left; `wh verify` then passes on the dockets
-only this Mac wrote. Stop the other Mac's hub before this one
-follows its panes again as a Rex host.
+--drop` also takes their dockets out of this store, whole (what this Mac
+wrote on one under its pen goes with it), and their servers; it keeps
+`F-0` and this Mac's own dockets whole (what a peer wrote on one under its
+pen too), and builds memory again from what's left; `wh verify` then
+passes on what it keeps. It's refused while a pen is away, either way: a
+docket of this Mac's written on the other now (left, it would stay read
+only here), or one of the other Mac's written here (`--drop` would take
+what this Mac wrote on it with it). It names each, with what brings it
+back (`wh pen ask`, `wh pen give`); a Mac gone for good is revoked first,
+on the Mac holding the root, which brings its pens home. Stop the other
+Mac's hub before this one follows its panes again as a Rex host.
 
 ## Pairing the MacBook Pro and the Studio
 
@@ -788,7 +902,7 @@ moving work, "Working state off the record"):
 
 | Table | Class | Fleet rule |
 | --- | --- | --- |
-| `entries` | On the record | Each docket's strands. Served to a peer under `fleet.serve`; a peer's taken in only after admission |
+| `entries` | On the record | Each docket's one chain, written by the node holding its pen. Served to a peer under `fleet.serve` (and what this hub wrote under another's pen, back to its home); a peer's taken in only after admission, and only while the pen is the peer's |
 | `blobs` | On the record | Files an entry names, served only when a served entry names them. A staged image no entry names yet stays here |
 | `dockets` | Derived | Each docket's state, folded from its entries on each node |
 | `memory` | Derived | The memory projection, folded from memory entries on each node |
@@ -810,10 +924,12 @@ moving work, "Working state off the record"):
 | `entries_journal` | Node-local | This store's last journal number: its own count, never a peer's |
 | `fleet_peers` | Node-local | Each peer and the cursor into its journal: disposable, made again from its inventory |
 | `fleet_halted` | Node-local | A peer's strand this hub stopped following (a fork), and why |
+| `fleet_work` | Node-local | Each docket's worktree handed over with its pen, given or taken here: kept, never deleted by the hub |
 | `fleet_writes` | Node-local | Each time this hub would have written to a peer's docket, or sent an answer to one's agent: the count phase 6 is decided on |
 | `fleet_servers` | Node-local | Runtime servers and the node each belongs to: a hub touches only its own |
 | `fleet_files` | Node-local | Which docket's entries name each file: made again from the entries, so a file goes only with a served docket |
 | `fleet_seen` | Node-local | Peers' requests that wrote here lately: none is taken twice, even across a restart |
+| `fleet_nodes` | Derived | The fleet log's nodes as the pen's rule in the database reads them: each one's prefix, and whether it's revoked. Made again from `F-0` |
 | `fleet_sent` | Node-local | Messages this Mac sent another for one of its panes or you, for 30 days: a reply reaches only who sent one |
 | `fleet_typed` | Node-local | Messages another Mac typed into a pane in the last 6 hours: a prompt in their words is never written as yours |
 
@@ -848,7 +964,11 @@ If the MacBook Pro itself is lost, the Studio goes on alone: it keeps its
 own dockets and its copy of the MacBook Pro's, read only, and `wh verify`
 checks them. Nothing more can be done to the fleet: no Mac added, none
 removed, and the Studio's store, which holds `F-0`, can't start another
-fleet (`wh fleet init` refuses). A new MacBook Pro starts a fleet of its
+fleet (`wh fleet init` refuses). A docket of the Studio's whose pen was on
+the MacBook Pro stays read only: only a revocation brings a pen home, and
+only the root writes one. One of the MacBook Pro's whose pen is on the
+Studio stays written there. Either way `wh fleet leave` is refused, so the
+Studio stays in the fleet, alone. A new MacBook Pro starts a fleet of its
 own. Moving the orderer to another Mac, so the backup carries the fleet
 on, is for a later phase.
 
@@ -879,12 +999,13 @@ builds this table again and keeps the embeddings it had.
 - **Two Macs.** Each serves only its own strand, never what it holds of
   another's: there's no relaying. A third Mac would have to pair with each
   of the others and follow each directly, and isn't built for.
-- **Revoking.** There's no command to revoke a key or a node yet; the
-  fleet log takes a `revoke` entry, and its rule is strict: once a key or
-  a node is revoked, nothing more it signed is taken in, even entries it
-  signed before and a peer hadn't followed yet (an entry's time is its
-  signer's word). Rotating a key without losing those is for the revoke
-  command to decide.
+- **Revoking.** A node is revoked with `wh fleet revoke NODE --reason
+  "…"`, on the Mac holding the root key (phase 6, for a lost Mac's pens:
+  see "The pen"). There's no command to revoke one key yet. The rule is
+  strict: once a key or a node is revoked, nothing more it signed is taken
+  in, even entries it signed before and a peer hadn't followed yet (an
+  entry's time is its signer's word). Rotating a key without losing those
+  is for a key revoke command to decide.
 - **A revoked key's time is its own word.** What a key signed before its
   revocation stands, and "before" is the entry's own `at`, which the key
   signs. A stolen key can write an entry dated before its revocation; a
@@ -926,8 +1047,7 @@ builds this table again and keeps the embeddings it had.
 
 ## What isn't built yet
 
-Writing to the other Mac's dockets, decided on the
-counts above (phase 6); controllers moving between Macs (phase 7); a third
+Controllers moving between Macs (phase 7); a third
 Mac; relaying (a Mac serves only what it wrote); taking a node or key out
 with `purge` (refused for now; `revoke` works); the `after` field; and
 keying a docket's agents by node in the fold (`src/record/fold.rs`,

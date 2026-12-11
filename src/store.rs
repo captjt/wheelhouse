@@ -239,6 +239,7 @@ CREATE TABLE IF NOT EXISTS entries (  -- the record: each docket's strands (docs
   keyid TEXT NOT NULL,
   envelope TEXT NOT NULL,    -- the exact bytes
   journal INTEGER,           -- this store's own number for it, in the order it was stored (ENTRIES_PLACE)
+  pen TEXT,                  -- a `pen` entry's: the node it passed the docket to (ENTRIES_PEN)
   PRIMARY KEY (docket, node, seq)
 );
 CREATE TABLE IF NOT EXISTS dockets (  -- derived
@@ -368,6 +369,88 @@ END;
 COMMIT;
 ";
 
+/// A docket is one chain, written by one node at a time: the one holding
+/// its pen (fleet phase 6, docs/fleet.md). Whoever ordered its last entry
+/// holds it, unless that entry is a `pen`, which passes it to the node it
+/// names (`pen`). So each entry goes at one place (`entries_seq`), and only
+/// from the node holding the pen there: kept by the database itself, so a
+/// build from before the pen, run on this store, can't write a docket
+/// whose pen is away either. An empty docket takes its first entry from
+/// any node (whose it is, is the fleet log's to say).
+///
+/// One exception: a node the fleet log revoked holds no pen. Its docket's
+/// home takes the pen back with one `pen` to itself (a reclaim), and
+/// nothing else, while the revoked node holds it. `fleet_nodes` is the
+/// fleet log's nodes as this store last read them: each one's prefix (whose
+/// dockets it is home to), and whether it's revoked.
+const ENTRIES_PEN: &str = "
+BEGIN;
+CREATE UNIQUE INDEX IF NOT EXISTS entries_seq ON entries(docket, seq);
+CREATE TABLE IF NOT EXISTS fleet_nodes (node TEXT PRIMARY KEY, prefix TEXT NOT NULL, revoked INTEGER NOT NULL DEFAULT 0);
+DROP TRIGGER IF EXISTS entries_pen;
+CREATE TRIGGER entries_pen BEFORE INSERT ON entries
+WHEN COALESCE(
+  (SELECT CASE WHEN e.kind = 'pen' AND e.pen IS NOT NULL THEN e.pen ELSE e.node END FROM entries e WHERE e.docket = NEW.docket ORDER BY e.seq DESC LIMIT 1),
+  CASE WHEN NEW.node = '' THEN COALESCE((SELECT v FROM meta WHERE k = 'fleet_node'), 'local') ELSE NEW.node END
+) IS NOT CASE WHEN NEW.node = '' THEN COALESCE((SELECT v FROM meta WHERE k = 'fleet_node'), 'local') ELSE NEW.node END
+AND NOT (
+  NEW.kind = 'pen'
+  AND NEW.pen IS CASE WHEN NEW.node = '' THEN COALESCE((SELECT v FROM meta WHERE k = 'fleet_node'), 'local') ELSE NEW.node END
+  AND (SELECT f.revoked FROM fleet_nodes f WHERE f.node = (SELECT CASE WHEN e.kind = 'pen' AND e.pen IS NOT NULL THEN e.pen ELSE e.node END FROM entries e WHERE e.docket = NEW.docket ORDER BY e.seq DESC LIMIT 1)) = 1
+  AND (SELECT f.prefix FROM fleet_nodes f WHERE f.node = NEW.pen) = substr(NEW.docket, 1, instr(NEW.docket, '-') - 1)
+)
+BEGIN
+  SELECT RAISE(ABORT, 'this docket''s pen is another Mac''s: only the Mac holding it writes it');
+END;
+COMMIT;
+";
+
+/// Whether `node` may write `docket`'s next entry, held by `writer`: the
+/// writer itself, or the docket's home taking the pen back from a revoked
+/// node (`reclaim`: a `pen` to itself). The trigger's rule, said first.
+fn may_write(conn: &Connection, docket: &str, writer: &str, node: &str, reclaim: bool) -> Result<()> {
+    if writer == node {
+        return Ok(());
+    }
+    if reclaim {
+        let revoked: bool = conn.query_row("SELECT revoked FROM fleet_nodes WHERE node = ?1", params![writer], |r| r.get(0)).optional()?.unwrap_or(false);
+        let home: Option<String> = conn.query_row("SELECT prefix FROM fleet_nodes WHERE node = ?1", params![node], |r| r.get(0)).optional()?;
+        if revoked && home.is_some_and(|p| docket.split_once('-').is_some_and(|(d, _)| d == p)) {
+            return Ok(());
+        }
+    }
+    Err(not_the_pen(docket, writer, node))
+}
+
+/// The node a `pen` entry passes its docket to, from its bytes: what the
+/// store keeps in `pen`. None for any other entry, or one naming no node.
+pub fn pen_of(kind: &str, envelope: &str) -> Option<String> {
+    if kind != crate::record::fold::PEN {
+        return None;
+    }
+    let env: crate::record::Envelope = serde_json::from_str(envelope).ok()?;
+    let e: crate::record::Entry = serde_json::from_slice(&env.payload_bytes().ok()?).ok()?;
+    crate::record::fold::pen_to(&e).map(str::to_string)
+}
+
+/// A docket's last entry, and who writes the next: (its seq, its chain,
+/// the node holding the pen after it). None: the docket has no entries.
+fn last_of(conn: &Connection, docket: &str) -> Result<Option<(i64, [u8; 32], String)>> {
+    let row: Option<(i64, String, String, String, Option<String>)> = conn
+        .prepare_cached("SELECT seq, chain, node, kind, pen FROM entries WHERE docket = ?1 ORDER BY seq DESC LIMIT 1")?
+        .query_row(params![docket], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+        .optional()?;
+    let Some((seq, c, node, kind, pen)) = row else { return Ok(None) };
+    let prev = chain::parse_chain(&c).context("a stored chain value isn't hex")?;
+    let writer = if kind == crate::record::fold::PEN { pen.unwrap_or(node) } else { node };
+    Ok(Some((seq, prev, writer)))
+}
+
+/// Why `node` may not write `docket` next, held by `writer`.
+fn not_the_pen(docket: &str, writer: &str, node: &str) -> anyhow::Error {
+    anyhow!("{docket}'s pen is {writer}'s: {node} writes it only once {writer} passes the pen")
+}
+
 /// Take the next `n` journal numbers: the first of them. Every insert into
 /// `entries` by this build names its number; an older build's is given one
 /// by `entries_place`.
@@ -472,14 +555,12 @@ pub fn strands_failed_path(db: &Path) -> std::path::PathBuf {
     db.with_extension("db.strands-failed")
 }
 
-/// Until two Macs write one docket (phase 6), a docket has one strand: a
-/// store never takes a second node's entries onto a docket it holds.
+/// A workspace's docket has one strand, this store's: its entries are
+/// ordered by the workspace's hub, and never take a second node's.
 fn one_strand(conn: &Connection, docket: &str, node: &str) -> Result<()> {
     let other: Option<String> = conn.query_row("SELECT node FROM entries WHERE docket = ?1 AND node <> ?2 LIMIT 1", params![docket, node], |r| r.get(0)).optional()?;
     if let Some(o) = other {
-        bail!(
-            "{docket} has {o}'s entries too (two Macs wrote it, one at a time, which a later build allows): this build holds it read only, and takes no more of {node}'s on it. Update to write it again"
-        );
+        bail!("{docket} is {o}'s strand here: a workspace's docket is ordered on one strand, so {node}'s isn't taken");
     }
     Ok(())
 }
@@ -511,6 +592,24 @@ fn keep_before_strands(conn: &Connection, path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// A `pen` entry's `pen` column, where a build that didn't know it (the
+/// bridge build, rolled back to) stored the entry with none: the trigger
+/// and `last_of` read who writes next from it. At each open, so a store
+/// that went back and forth is right. Only the column is written, read
+/// from the entry's own signed bytes.
+fn backfill_pens(conn: &Connection) -> Result<()> {
+    let rows: Vec<(String, i64, String)> = conn
+        .prepare("SELECT docket, seq, envelope FROM entries WHERE kind = ?1 AND pen IS NULL")?
+        .query_map(params![crate::record::fold::PEN], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (docket, seq, envelope) in rows {
+        if let Some(to) = pen_of(crate::record::fold::PEN, &envelope) {
+            conn.execute("UPDATE entries SET pen = ?1 WHERE docket = ?2 AND seq = ?3 AND pen IS NULL", params![to, docket, seq])?;
+        }
+    }
+    Ok(())
+}
+
 /// Columns added after a table was first made.
 fn migrate(conn: &Connection) -> Result<()> {
     let has = |table: &str, col: &str| -> Result<bool> {
@@ -523,6 +622,11 @@ fn migrate(conn: &Connection) -> Result<()> {
     }
     migrate_strands(conn)?;
     conn.execute_batch(ENTRIES_PLACE)?;
+    if !has("entries", "pen")? {
+        conn.execute_batch("ALTER TABLE entries ADD COLUMN pen TEXT")?;
+    }
+    backfill_pens(conn)?;
+    conn.execute_batch(ENTRIES_PEN).context("two entries stand at one place on a docket: wh verify names it")?;
     // A store made with strands has its journal's id from the start.
     conn.execute("INSERT OR IGNORE INTO meta (k, v) VALUES ('journal_id', ?1)", [crate::record::hex::encode(&crate::record::keys::random32()[..16])])?;
     conn.execute_batch(crate::fleet::store::SCHEMA)?;
@@ -868,10 +972,10 @@ impl Store {
     }
 
     /// What this store already says about whose it is: the node id it was
-    /// run under, and the fleet prefixes its own dockets are numbered under:
-    /// those it opened, whose #1 is on its own strand. A peer's dockets it
-    /// holds a copy of aren't its, nor one of a peer's it wrote on (a later
-    /// build lets two Macs write one docket, one at a time).
+    /// run under, and the fleet prefixes its own dockets are numbered under
+    /// (those it opened: a peer's dockets it holds a copy of aren't its,
+    /// nor one it wrote while the peer passed it the pen). Only a docket's
+    /// home writes its #1.
     pub fn fleet_recorded(&self) -> Result<crate::fleet::Recorded> {
         let own = own_strand(&self.conn)?;
         let mut st = self.conn.prepare("SELECT DISTINCT docket FROM entries WHERE seq = 1 AND node IN (?1, ?2)")?;
@@ -935,21 +1039,21 @@ impl Store {
     ) -> Result<Stored> {
         let tx = self.conn.transaction()?;
         let own = self.own.as_str();
-        one_strand(&tx, docket, own)?;
-        let last: Option<(i64, String)> = tx
-            .query_row("SELECT seq, chain FROM entries WHERE docket = ?1 AND node = ?2 ORDER BY seq DESC LIMIT 1", params![docket, own], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()?;
-        let (seq, prev) = match last {
+        let pen = pen_of(kind, envelope);
+        let (seq, prev) = match last_of(&tx, docket)? {
             None => (1, chain::GENESIS),
-            Some((s, c)) => (s + 1, chain::parse_chain(&c).context("a stored chain value isn't hex")?),
+            Some((s, c, w)) => {
+                may_write(&tx, docket, &w, own, pen.as_deref() == Some(own))?;
+                (s + 1, c)
+            }
         };
         let id = chain::entry_id(envelope.as_bytes());
         let next = hex::encode(&chain::next(&prev, &id));
         let id = chain::id_string(&id);
         let j = journal_take(&tx, 1)?;
         tx.execute(
-            "INSERT INTO entries (docket, node, seq, id, chain, kind, at, keyid, envelope, journal) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            params![docket, own, seq, id, next, kind, at, keyid, envelope, j],
+            "INSERT INTO entries (docket, node, seq, id, chain, kind, at, keyid, envelope, journal, pen) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![docket, own, seq, id, next, kind, at, keyid, envelope, j, pen],
         )?;
         crate::fleet::store::files_put(&tx, docket, own, envelope)?;
         let stored = Stored { docket: docket.to_string(), node: own.to_string(), seq, id, chain: next, envelope: envelope.to_string() };
@@ -1059,15 +1163,15 @@ impl Store {
         let tx = self.conn.transaction()?;
         // Each docket's place (the next seq, the chain so far) and state,
         // read once, kept as the batch goes.
-        let mut heads: std::collections::HashMap<String, (i64, [u8; 32])> = Default::default();
+        let mut heads: std::collections::HashMap<String, (i64, [u8; 32], Option<String>)> = Default::default();
         let mut states: Vec<(String, Option<DocketState>, bool)> = Vec::new();
         let mut taken = Vec::with_capacity(batch.len());
         let mut stopped = None;
         {
-            let mut last = tx.prepare_cached("SELECT seq, chain FROM entries WHERE docket = ?1 AND node = ?2 ORDER BY seq DESC LIMIT 1")?;
             let mut was = tx.prepare_cached("SELECT state FROM dockets WHERE id = ?1")?;
-            let mut put =
-                tx.prepare_cached("INSERT INTO entries (docket, node, seq, id, chain, kind, at, keyid, envelope, journal) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)")?;
+            let mut put = tx.prepare_cached(
+                "INSERT INTO entries (docket, node, seq, id, chain, kind, at, keyid, envelope, journal, pen) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            )?;
             // The journal numbers this batch takes: the counter is moved once,
             // at its end, by as many as went in.
             let first: i64 = tx.query_row("SELECT n FROM entries_journal", [], |r| r.get(0))?;
@@ -1088,22 +1192,25 @@ impl Store {
                     }
                 };
                 let head = match heads.get(s.docket.as_str()) {
-                    Some(h) => *h,
+                    Some(h) => h.clone(),
                     None => {
-                        if let Err(e) = one_strand(&tx, &s.docket, node) {
-                            stopped = Some(e);
-                            break;
-                        }
-                        let l: Option<(i64, String)> = last.query_row(params![s.docket, node], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
-                        let h = match l {
-                            None => (1, chain::GENESIS),
-                            Some((n, c)) => (n + 1, chain::parse_chain(&c).context("a stored chain value isn't hex")?),
+                        let h = match last_of(&tx, &s.docket)? {
+                            None => (1, chain::GENESIS, None),
+                            Some((n, c, w)) => (n + 1, c, Some(w)),
                         };
-                        heads.insert(s.docket.clone(), h);
+                        heads.insert(s.docket.clone(), h.clone());
                         h
                     }
                 };
-                let (want, prev) = head;
+                let (want, prev, writer) = head;
+                // Only the node holding the docket's pen writes its next entry.
+                let pen = pen_of(&o.kind, &s.envelope);
+                if let Some(w) = writer
+                    && let Err(e) = may_write(&tx, &s.docket, &w, node, pen.as_deref() == Some(node))
+                {
+                    stopped = Some(e);
+                    break;
+                }
                 let id = chain::entry_id(s.envelope.as_bytes());
                 let next = chain::next(&prev, &id);
                 let fails = if s.seq != want {
@@ -1119,9 +1226,9 @@ impl Store {
                     stopped = Some(e);
                     break;
                 }
-                put.execute(params![s.docket, node, s.seq, s.id, s.chain, o.kind, o.at, o.keyid, s.envelope, first + 1 + taken.len() as i64])?;
+                put.execute(params![s.docket, node, s.seq, s.id, s.chain, o.kind, o.at, o.keyid, s.envelope, first + 1 + taken.len() as i64, pen])?;
                 crate::fleet::store::files_put(&tx, &s.docket, node, &s.envelope)?;
-                heads.insert(s.docket.clone(), (want + 1, next));
+                heads.insert(s.docket.clone(), (want + 1, next, Some(pen.unwrap_or_else(|| node.to_string()))));
                 let i = match states.iter().position(|(d, _, _)| *d == s.docket) {
                     Some(i) => i,
                     None => {
@@ -1209,7 +1316,7 @@ impl Store {
     }
 
     pub fn entries(&self, docket: &str) -> Result<Vec<Stored>> {
-        let mut st = self.conn.prepare("SELECT docket, node, seq, id, chain, envelope FROM entries WHERE docket = ?1 ORDER BY seq, node")?;
+        let mut st = self.conn.prepare("SELECT docket, node, seq, id, chain, envelope FROM entries WHERE docket = ?1 ORDER BY seq")?;
         let rows = st.query_map(params![docket], stored_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -1242,7 +1349,7 @@ impl Store {
 
     /// A docket's entries after `after`, at most `limit` of them.
     pub fn entries_after(&self, docket: &str, after: i64, limit: usize) -> Result<Vec<Stored>> {
-        let mut st = self.conn.prepare("SELECT docket, node, seq, id, chain, envelope FROM entries WHERE docket = ?1 AND seq > ?2 ORDER BY seq, node LIMIT ?3")?;
+        let mut st = self.conn.prepare("SELECT docket, node, seq, id, chain, envelope FROM entries WHERE docket = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3")?;
         let rows = st.query_map(params![docket, after, limit as i64], stored_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -1256,6 +1363,27 @@ impl Store {
             Some(s) => Some(serde_json::from_str(&s)?),
             None => None,
         })
+    }
+
+    /// A docket's state, shared when the states are kept parsed: nothing
+    /// is copied (for a look at one field, many times over).
+    pub fn state_arc(&self, id: &str) -> Result<Option<std::sync::Arc<DocketState>>> {
+        if let Some(all) = self.parsed().all.as_ref() {
+            return Ok(all.get(&(std::cmp::Reverse(docket_n(id)), id.to_string())).map(|k| k.st.clone()));
+        }
+        Ok(self.state(id)?.map(std::sync::Arc::new))
+    }
+
+    /// The fleet log's nodes as the pen's rule reads them (`ENTRIES_PEN`):
+    /// (node, prefix, revoked), all of them, replacing what was kept.
+    pub fn put_fleet_nodes(&mut self, nodes: &[(String, String, bool)]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM fleet_nodes", [])?;
+        for (n, p, r) in nodes {
+            tx.execute("INSERT INTO fleet_nodes (node, prefix, revoked) VALUES (?1, ?2, ?3)", params![n, p, r])?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Every docket, newest first, shared: nothing is copied.
@@ -1908,15 +2036,16 @@ mod tests {
     fn a_stores_own_dockets_are_those_it_opened() {
         let dir = scratch("own");
         let s = Store::open(&dir.0.join("wheelhouse.db")).unwrap();
-        // D-1 its own; S-6 the studio's, which this store (local) wrote #2
-        // and #3 of, as a later build lets it while it holds S-6's pen.
+        // D-1 its own; S-6 the studio's, which this store (local) wrote #3
+        // and #4 of while it held S-6's pen.
         s.conn
             .execute_batch(
-                "INSERT INTO entries (docket, node, seq, id, chain, kind, at, keyid, envelope) VALUES
-                 ('D-1', 'local', 1, 'sha256:1', '00', 'open', '2026-12-10T00:00:00.000Z', 'k', '{}'),
-                 ('S-6', 'studio', 1, 'sha256:2', '00', 'open', '2026-12-10T00:00:00.000Z', 'k', '{}'),
-                 ('S-6', 'local', 2, 'sha256:3', '00', 'note', '2026-12-10T00:00:00.000Z', 'k', '{}'),
-                 ('S-6', 'local', 3, 'sha256:4', '00', 'note', '2026-12-10T00:00:00.000Z', 'k', '{}');",
+                "INSERT INTO entries (docket, node, seq, id, chain, kind, at, keyid, envelope, pen) VALUES
+                 ('D-1', 'local', 1, 'sha256:1', '00', 'open', '2026-12-10T00:00:00.000Z', 'k', '{}', NULL),
+                 ('S-6', 'studio', 1, 'sha256:2', '00', 'open', '2026-12-10T00:00:00.000Z', 'k', '{}', NULL),
+                 ('S-6', 'studio', 2, 'sha256:5', '00', 'pen', '2026-12-10T00:00:00.000Z', 'k', '{}', 'local'),
+                 ('S-6', 'local', 3, 'sha256:3', '00', 'note', '2026-12-10T00:00:00.000Z', 'k', '{}', NULL),
+                 ('S-6', 'local', 4, 'sha256:4', '00', 'note', '2026-12-10T00:00:00.000Z', 'k', '{}', NULL);",
             )
             .unwrap();
         let r = s.fleet_recorded().unwrap();
@@ -1927,15 +2056,15 @@ mod tests {
     fn a_docket_two_macs_wrote_reads_in_seq_order() {
         let dir = scratch("order");
         let s = Store::open(&dir.0.join("wheelhouse.db")).unwrap();
-        // S-6's #3 written by another Mac than #1 and #2, as a later build
-        // lets it: read and folded in seq order, never by who wrote it.
+        // S-6's #3 written by another Mac than #1, #2 and #4, under the pen
+        // passed to it and back: read in seq order, never by who wrote it.
         s.conn
             .execute_batch(
-                "INSERT INTO entries (docket, node, seq, id, chain, kind, at, keyid, envelope) VALUES
-                 ('S-6', 'studio', 1, 'sha256:1', '00', 'open', '2026-12-10T00:00:00.000Z', 'k', '{}'),
-                 ('S-6', 'studio', 2, 'sha256:2', '00', 'note', '2026-12-10T00:00:01.000Z', 'k', '{}'),
-                 ('S-6', 'mbp', 3, 'sha256:3', '00', 'note', '2026-12-10T00:00:02.000Z', 'k', '{}'),
-                 ('S-6', 'studio', 4, 'sha256:4', '00', 'note', '2026-12-10T00:00:03.000Z', 'k', '{}');",
+                "INSERT INTO entries (docket, node, seq, id, chain, kind, at, keyid, envelope, pen) VALUES
+                 ('S-6', 'studio', 1, 'sha256:1', '00', 'open', '2026-12-10T00:00:00.000Z', 'k', '{}', NULL),
+                 ('S-6', 'studio', 2, 'sha256:2', '00', 'pen', '2026-12-10T00:00:01.000Z', 'k', '{}', 'mbp'),
+                 ('S-6', 'mbp', 3, 'sha256:3', '00', 'pen', '2026-12-10T00:00:02.000Z', 'k', '{}', 'studio'),
+                 ('S-6', 'studio', 4, 'sha256:4', '00', 'note', '2026-12-10T00:00:03.000Z', 'k', '{}', NULL);",
             )
             .unwrap();
         let seqs = |v: Vec<Stored>| v.into_iter().map(|s| s.seq).collect::<Vec<_>>();
@@ -2149,29 +2278,410 @@ mod tests {
         assert_eq!(table(&s, "SELECT CAST(journal AS TEXT) FROM entries ORDER BY journal"), ["1", "2", "4"]);
     }
 
-    /// Until two Macs write one docket (phase 6), a docket is one strand:
-    /// a peer's entries never go onto a docket held as another node's, nor
-    /// this hub's onto a peer's.
+    /// A docket's entries, signed and chained as one record: each written
+    /// by the node it names (whose hub ordered it), a `pen` passing it on.
+    fn penned(docket: &str, items: &[(&str, &str, Option<&str>)]) -> Vec<Stored> {
+        use crate::record::entry::Actor;
+        use crate::record::{Entry, Envelope, Key};
+        let key = Key::generate("hub");
+        let mut prev = chain::GENESIS;
+        items
+            .iter()
+            .enumerate()
+            .map(|(i, (node, kind, to))| {
+                let mut e = Entry::new(docket, kind, &format!("2026-12-10T10:00:{:02}.000Z", i % 60), Actor::new("hub", &format!("hub@{node}")));
+                if let Some(to) = to {
+                    // To itself: its home taking it back (a reclaim).
+                    let how = if to == node { "reclaim" } else { "give" };
+                    e.data = serde_json::json!({ "to": to, "request": { "by": "you", "on": node, "how": how, "revoked": "studio" } });
+                }
+                let env = Envelope::sign(&e.to_bytes(), &key).to_string_compact();
+                let id = chain::entry_id(env.as_bytes());
+                prev = chain::next(&prev, &id);
+                Stored { docket: docket.into(), node: (*node).into(), seq: i as i64 + 1, id: chain::id_string(&id), chain: hex::encode(&prev), envelope: env }
+            })
+            .collect()
+    }
+
+    fn mbp() -> Store {
+        let mut s = Store::in_memory().unwrap();
+        s.record_fleet(&crate::fleet::Identity::new("mbp", "D").unwrap()).unwrap();
+        s
+    }
+
+    /// A docket is one chain, written by the node holding its pen (fleet
+    /// phase 6): a peer's entries go on it only while the pen is the
+    /// peer's, this hub's only while it's this hub's, whoever passed it.
+    /// A `pen` entry a bridge build stored (it knows no `pen` column) is
+    /// read right again when this build opens the store: who writes next
+    /// is the Mac it names, not the Mac that wrote it.
     #[test]
-    fn a_docket_takes_one_strand_until_phase_6() {
-        let mut rnd = Rnd(3);
-        let recs = records(&mut rnd, 1, 4);
-        let page: Vec<Stored> = recs[0].iter().map(|(x, _)| x.clone()).collect();
-        let mut s = Store::in_memory().unwrap();
-        s.append_folded("D-1", "mine", "note", "2026-12-10T00:00:00.000Z", "k", |_, _| None).unwrap();
-        let b = s.insert_ordered_batch(Some("studio"), &page, opened, fold_in).unwrap();
-        let why = b.stopped.expect("refused").to_string();
-        assert!(b.taken.is_empty() && why.contains("D-1 has local's entries too"), "{why}");
-        // A peer's docket, held: this hub doesn't append to it.
-        let mut s = Store::in_memory().unwrap();
-        assert!(s.insert_ordered_batch(Some("studio"), &page, opened, fold_in).unwrap().stopped.is_none());
-        assert_eq!(table(&s, "SELECT DISTINCT node FROM entries"), ["studio"]);
-        let e = s.append_folded("D-1", "mine", "note", "2026-12-10T00:00:00.000Z", "k", |_, _| None).unwrap_err().to_string();
-        assert!(e.contains("D-1 has studio's entries too"), "{e}");
-        // What the fold read is where it went: the peer's agents are its.
-        let st = s.state("D-1").unwrap().unwrap();
-        assert!(st.agents.iter().all(|a| a.node.as_deref() == Some("studio")), "{:?}", st.agents);
-        assert_eq!(st.own_agents_on(None, s.own()).count(), 0, "none of a peer's panes is this hub's");
+    fn a_pen_a_bridge_build_stored_names_its_holder_after_the_upgrade() {
+        let dir = scratch("backfill");
+        let path = dir.0.join("wheelhouse.db");
+        let d = penned("S-1", &[("studio", "open", None), ("studio", "pen", Some("mbp")), ("mbp", "note", None)]);
+        {
+            let mut s = Store::open(&path).unwrap();
+            s.record_fleet(&crate::fleet::Identity::new("mbp", "D").unwrap()).unwrap();
+            let b = s.insert_ordered_batch(Some("studio"), &d[..2], opened, fold_in).unwrap();
+            assert!(b.stopped.is_none());
+            // As the bridge build left it.
+            s.conn.execute("UPDATE entries SET pen = NULL", []).unwrap();
+            let e = s.append_folded("S-1", &d[2].envelope, "note", "2026-12-10T00:00:00.000Z", "k", |_, _| None).unwrap_err().to_string();
+            assert!(e.contains("S-1's pen is studio's"), "read wrong without the column: {e}");
+        }
+        let mut s = Store::open(&path).unwrap();
+        assert_eq!(table(&s, "SELECT COALESCE(pen, '-') FROM entries ORDER BY seq"), ["-", "mbp"]);
+        assert_eq!(s.append_folded("S-1", &d[2].envelope, "note", "2026-12-10T00:00:00.000Z", "k", |_, _| None).unwrap().chain, d[2].chain);
+    }
+
+    #[test]
+    fn only_the_node_holding_a_dockets_pen_writes_it() {
+        // mbp opens D-1 and writes, passes the pen to the studio, which
+        // writes and passes it back; mbp writes again.
+        let d = penned(
+            "D-1",
+            &[("mbp", "open", None), ("mbp", "note", None), ("mbp", "pen", Some("studio")), ("studio", "note", None), ("studio", "pen", Some("mbp")), ("mbp", "note", None)],
+        );
+        let mut s = mbp();
+        let mine = |s: &mut Store, x: &Stored| s.append_folded(&x.docket, &x.envelope, &x.entry().unwrap().kind, "2026-12-10T00:00:00.000Z", "k", |_, _| None);
+        for x in &d[..3] {
+            assert_eq!(mine(&mut s, x).unwrap().chain, x.chain);
+        }
+        // The pen is the studio's: nothing more of mbp's, and only the studio's next.
+        let e = mine(&mut s, &d[3]).unwrap_err().to_string();
+        assert!(e.contains("D-1's pen is studio's"), "{e}");
+        let b = s.insert_ordered_batch(Some("studio"), &d[3..5], opened, fold_in).unwrap();
+        assert!(b.stopped.is_none() && b.taken.len() == 2, "{:?}", b.stopped);
+        // Back with mbp: the studio's next is refused, mbp's goes on.
+        let late = penned(
+            "D-1",
+            &[("mbp", "open", None), ("mbp", "note", None), ("mbp", "pen", Some("studio")), ("studio", "note", None), ("studio", "pen", Some("mbp")), ("studio", "note", None)],
+        );
+        let b = s.insert_ordered_batch(Some("studio"), &late[5..], opened, fold_in).unwrap();
+        assert!(b.stopped.unwrap().to_string().contains("D-1's pen is mbp's"));
+        assert_eq!(mine(&mut s, &d[5]).unwrap().chain, d[5].chain);
+        // One chain, read in its order, whoever wrote each.
+        let held = s.entries("D-1").unwrap();
+        assert_eq!(held.iter().map(|x| (x.seq, x.node.as_str())).collect::<Vec<_>>(), [(1, "mbp"), (2, "mbp"), (3, "mbp"), (4, "studio"), (5, "studio"), (6, "mbp")]);
+        assert_eq!(held.iter().map(|x| x.chain.clone()).collect::<Vec<_>>(), d.iter().map(|x| x.chain.clone()).collect::<Vec<_>>());
+        assert_eq!(table(&s, "SELECT COALESCE(pen, '-') FROM entries ORDER BY seq"), ["-", "-", "studio", "-", "mbp", "-"]);
+        // A batch from the peer, the pen passed to it inside the batch.
+        let mut t = mbp();
+        let b =
+            t.insert_ordered_batch(Some("studio"), &penned("S-1", &[("studio", "open", None), ("studio", "pen", Some("mbp")), ("studio", "note", None)]), opened, fold_in).unwrap();
+        assert_eq!(b.taken.len(), 2, "the studio's entry after it passed the pen");
+        assert!(b.stopped.unwrap().to_string().contains("S-1's pen is mbp's"));
+        // The fold says who holds it.
+        let st = t.state("S-1").unwrap().unwrap();
+        let pen = st.pen.as_ref().unwrap();
+        assert_eq!((pen.to.as_str(), pen.from.as_str(), pen.seq, pen.by.as_str()), ("mbp", "studio", 2, "you"));
+        // A `pen` naming no node passes nothing.
+        let mut u = mbp();
+        let bad = penned("D-2", &[("mbp", "open", None), ("mbp", "pen", Some("Studio!")), ("mbp", "note", None)]);
+        for x in &bad {
+            mine(&mut u, x).unwrap();
+        }
+        assert!(u.state("D-2").unwrap().is_none_or(|st| st.pen.is_none()));
+    }
+
+    /// The pen keeps each docket one chain, written by one node at a
+    /// time, whatever order the two Macs hear each other in (fleet phase
+    /// 6): over 1,000 seeds, two stores write up to three dockets, passing
+    /// pens at random, each pulling the other's journal in pages of random
+    /// size at random moments. Along the way the node without the pen
+    /// tries to write, here and as a peer, and is refused every time, with
+    /// nothing kept. At the end both hold the same chains, fold the same
+    /// pens, and `verify::pen` finds nothing; then each kind of forgery
+    /// put into a chain is found.
+    #[test]
+    fn the_pen_keeps_one_chain_whatever_order_the_macs_hear_it_in() {
+        use crate::record::entry::Actor;
+        use crate::record::{Entry, Envelope, Key};
+        let nodes = ["mbp", "studio"];
+        let keys = [Key::generate("hub"), Key::generate("hub")];
+        let other = |n: usize| 1 - n;
+        let sign = |node: usize, e: &Entry| Envelope::sign(&e.to_bytes(), &keys[node]).to_string_compact();
+        let fold = |s: &Stored, was: Option<DocketState>| {
+            let mut st = was.unwrap_or_else(|| DocketState::new(&s.docket));
+            st.apply(&s.node, s.seq, &s.chain, &s.entry().unwrap());
+            Some(st)
+        };
+        let key_of = |k: &str, node: &str| nodes.iter().position(|n| *n == node).is_some_and(|i| keys[i].keyid() == k);
+        let (mut refused_here, mut refused_peer, mut found) = (0, 0, 0);
+        for seed in 1..=1000u64 {
+            let mut rnd = Rnd(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+            let mut stores = [Store::in_memory().unwrap(), Store::in_memory().unwrap()];
+            stores[0].record_fleet(&crate::fleet::Identity::new("mbp", "D").unwrap()).unwrap();
+            stores[1].record_fleet(&crate::fleet::Identity::new("studio", "S").unwrap()).unwrap();
+            // Each docket: its id, home, the true chain, who holds its pen, how long it gets.
+            let count = 1 + rnd.n(3);
+            let mut dockets: Vec<(String, usize, Vec<Stored>, usize, usize)> = (0..count)
+                .map(|i| {
+                    let home = rnd.n(2);
+                    (format!("{}-{}", if home == 0 { "D" } else { "S" }, i + 1), home, Vec::new(), home, 3 + rnd.n(25))
+                })
+                .collect();
+            // Each node's journal (what it wrote, in order), and how far the other has read it.
+            let mut journal: [Vec<Stored>; 2] = [Vec::new(), Vec::new()];
+            let mut cursor = [0usize; 2];
+            let held = |s: &Store, d: &str| s.entries(d).unwrap().len();
+            let mut clock = 0u32;
+            let mut steps = 0;
+            loop {
+                steps += 1;
+                assert!(steps < 100_000, "seed {seed}: no way on");
+                let writable: Vec<usize> = (0..dockets.len())
+                    .filter(|&i| {
+                        let (id, _, c, h, n) = &dockets[i];
+                        c.len() < *n && held(&stores[*h], id) == c.len()
+                    })
+                    .collect();
+                let unread = (0..2).any(|n| cursor[n] < journal[other(n)].len());
+                if writable.is_empty() && !unread {
+                    break;
+                }
+                if !writable.is_empty() && (!unread || rnd.n(2) == 0) {
+                    // The holder, caught up, writes: a note, or (now and then) the pen to the other.
+                    let i = writable[rnd.n(writable.len())];
+                    let (id, _, chain, h, _) = &mut dockets[i];
+                    let h0 = *h;
+                    clock += 1;
+                    let at = format!("2026-12-10T{:02}:{:02}:{:02}.000Z", clock / 3600 % 24, clock / 60 % 60, clock % 60);
+                    let kind = if chain.is_empty() {
+                        "open"
+                    } else if rnd.n(4) == 0 {
+                        "pen"
+                    } else {
+                        "note"
+                    };
+                    let mut e = Entry::new(id, kind, &at, Actor::new("hub", &format!("hub@{}", nodes[h0])));
+                    if kind == "pen" {
+                        e.data = serde_json::json!({ "to": nodes[other(h0)], "request": { "by": "you", "on": nodes[h0], "how": "give" } });
+                    }
+                    let env = sign(h0, &e);
+                    let s = stores[h0].append_folded(id, &env, kind, &at, &keys[h0].keyid(), fold).unwrap_or_else(|e| panic!("seed {seed}: the holder's own write: {e:#}"));
+                    let s = Stored { node: nodes[h0].into(), ..s };
+                    chain.push(s.clone());
+                    journal[h0].push(s);
+                    if kind == "pen" {
+                        *h = other(h0);
+                    }
+                    // The other node, caught up too, writes there: refused, nothing kept.
+                    let o = other(*h);
+                    if rnd.n(3) == 0 && held(&stores[o], id) == chain.len() {
+                        let note = Entry::new(id, "note", &at, Actor::new("hub", &format!("hub@{}", nodes[o])));
+                        let err = stores[o].append_folded(id, &sign(o, &note), "note", &at, &keys[o].keyid(), fold).unwrap_err().to_string();
+                        assert!(err.contains(&format!("{id}'s pen is {}'s", nodes[*h])), "seed {seed}: {err}");
+                        assert_eq!(held(&stores[o], id), chain.len(), "seed {seed}");
+                        refused_here += 1;
+                    }
+                } else {
+                    // A node reads a page of the other's journal.
+                    let n = if cursor[0] < journal[1].len() && (cursor[1] >= journal[0].len() || rnd.n(2) == 0) { 0 } else { 1 };
+                    let p = other(n);
+                    let k = 1 + rnd.n(8);
+                    let page: Vec<Stored> = journal[p][cursor[n]..(cursor[n] + k).min(journal[p].len())].to_vec();
+                    let b = stores[n].insert_ordered_batch(Some(nodes[p]), &page, opened, fold_in).unwrap();
+                    assert!(b.stopped.is_none() && b.taken.len() == page.len(), "seed {seed}: {:?}", b.stopped);
+                    cursor[n] += page.len();
+                    // The peer, without the pen where this node is, sends an entry
+                    // of its own at the next place: refused, nothing kept.
+                    if rnd.n(4) == 0 {
+                        for (id, _, chain, h, _) in &dockets {
+                            let have = held(&stores[n], id);
+                            let Some(last) = chain.get(have.wrapping_sub(1)).filter(|_| have > 0) else { continue };
+                            // Who writes after what this node holds.
+                            let writer = chain[..have].iter().fold(dockets.iter().find(|x| &x.0 == id).unwrap().1, |w, s| {
+                                let e = s.entry().unwrap();
+                                if e.kind == "pen" { nodes.iter().position(|x| Some(*x) == e.data["to"].as_str()).unwrap() } else { w }
+                            });
+                            if writer == p {
+                                continue;
+                            }
+                            let _ = h;
+                            let e = Entry::new(id, "note", "2026-12-10T23:59:59.000Z", Actor::new("hub", &format!("hub@{}", nodes[p])));
+                            let env = sign(p, &e);
+                            let eid = chain::entry_id(env.as_bytes());
+                            let prev: [u8; 32] = hex::decode(&last.chain).unwrap().try_into().unwrap();
+                            let forged = Stored {
+                                docket: id.clone(),
+                                node: nodes[p].into(),
+                                seq: have as i64 + 1,
+                                id: chain::id_string(&eid),
+                                chain: hex::encode(&chain::next(&prev, &eid)),
+                                envelope: env,
+                            };
+                            let b = stores[n].insert_ordered_batch(Some(nodes[p]), &[forged], opened, fold_in).unwrap();
+                            let why = b.stopped.map(|e| e.to_string()).unwrap_or_default();
+                            assert!(b.taken.is_empty() && why.contains("'s pen is"), "seed {seed}: {why}");
+                            assert_eq!(held(&stores[n], id), have, "seed {seed}");
+                            refused_peer += 1;
+                            break;
+                        }
+                    }
+                }
+            }
+            for (id, home, chain, holder, _) in &dockets {
+                for (n, s) in stores.iter().enumerate() {
+                    let got = s.entries(id).unwrap();
+                    let want: Vec<(i64, String, String, String)> =
+                        chain.iter().map(|x| (x.seq, x.id.clone(), x.chain.clone(), if x.node == nodes[n] { String::new() } else { x.node.clone() })).collect();
+                    let have: Vec<(i64, String, String, String)> =
+                        got.iter().map(|x| (x.seq, x.id.clone(), x.chain.clone(), if x.node == nodes[n] { String::new() } else { x.node.clone() })).collect();
+                    assert_eq!(have, want, "seed {seed}: {id} on {}", nodes[n]);
+                    let st = s.state(id).unwrap().unwrap();
+                    let to = st.pen.as_ref().map(|p| p.to.clone()).unwrap_or_else(|| nodes[*home].to_string());
+                    assert_eq!(to, nodes[*holder], "seed {seed}: {id}'s pen on {}", nodes[n]);
+                }
+                let problems = crate::record::verify::pen(chain, nodes[*home], key_of, |n| nodes.contains(&n), |_| None);
+                assert!(problems.is_empty(), "seed {seed}: {problems:?}");
+                // Each forgery put into the chain is found.
+                if chain.len() < 2 {
+                    continue;
+                }
+                let i = 1 + rnd.n(chain.len() - 1);
+                let e = chain[i].entry().unwrap();
+                let w = nodes.iter().position(|n| *n == chain[i].node).unwrap();
+                let resigned = |node: usize, e: &Entry| Stored { node: nodes[node].into(), envelope: sign(node, e), ..chain[i].clone() };
+                let mut forged: Vec<(&str, Vec<Stored>, &str)> = vec![
+                    (
+                        "written by the other",
+                        {
+                            let mut c = chain.clone();
+                            c[i] = resigned(other(w), &e);
+                            c
+                        },
+                        "while the pen was",
+                    ),
+                    (
+                        "signed by the other's key",
+                        {
+                            let mut c = chain.clone();
+                            c[i] = Stored { envelope: sign(other(w), &e), ..chain[i].clone() };
+                            c
+                        },
+                        "signed by a key that isn't",
+                    ),
+                ];
+                if e.kind == "pen" {
+                    let mut to_self = e.clone();
+                    to_self.data["to"] = serde_json::json!(nodes[w]);
+                    let mut nowhere = e.clone();
+                    nowhere.data["to"] = serde_json::json!("laptop");
+                    forged.push((
+                        "to who holds it",
+                        {
+                            let mut c = chain.clone();
+                            c[i] = resigned(w, &to_self);
+                            c
+                        },
+                        "who holds it",
+                    ));
+                    forged.push((
+                        "to no node",
+                        {
+                            let mut c = chain.clone();
+                            c[i] = resigned(w, &nowhere);
+                            c
+                        },
+                        "no node of the fleet's",
+                    ));
+                }
+                for (what, c, says) in forged {
+                    let problems = crate::record::verify::pen(&c, nodes[*home], key_of, |n| nodes.contains(&n), |_| None);
+                    assert!(problems.iter().any(|p| p.starts_with(&format!("#{}: ", i + 1)) && p.contains(says)), "seed {seed}, {what} at #{}: {problems:?}", i + 1);
+                    found += 1;
+                }
+            }
+        }
+        // Every kind of refusal came up, many times over.
+        assert!(refused_here > 500 && refused_peer > 500 && found > 2000, "{refused_here} {refused_peer} {found}");
+    }
+
+    /// A node the fleet log revoked holds no pen: the docket's home takes
+    /// it back with one `pen` to itself, and nothing else goes in before
+    /// it; no other node can, nor on another home's docket, nor while the
+    /// holder isn't revoked.
+    #[test]
+    fn a_revoked_nodes_pen_comes_back_to_the_dockets_home_alone() {
+        let d = penned("D-1", &[("mbp", "open", None), ("mbp", "pen", Some("studio")), ("mbp", "pen", Some("mbp")), ("mbp", "note", None)]);
+        let mut s = mbp();
+        let mine = |s: &mut Store, x: &Stored| s.append_folded(&x.docket, &x.envelope, &x.entry().unwrap().kind, "2026-12-10T00:00:00.000Z", "k", |_, _| None);
+        for x in &d[..2] {
+            mine(&mut s, x).unwrap();
+        }
+        let nodes =
+            |revoked: bool| vec![("mbp".to_string(), "D".to_string(), false), ("studio".to_string(), "S".to_string(), revoked), ("laptop".to_string(), "L".to_string(), false)];
+        // The studio isn't revoked: no reclaim, and nothing else of mbp's.
+        s.put_fleet_nodes(&nodes(false)).unwrap();
+        assert!(mine(&mut s, &d[2]).unwrap_err().to_string().contains("pen is studio's"));
+        s.put_fleet_nodes(&nodes(true)).unwrap();
+        // Revoked: a note first is still refused; the reclaim goes in, then the note.
+        assert!(mine(&mut s, &d[3]).unwrap_err().to_string().contains("pen is studio's"));
+        assert_eq!(mine(&mut s, &d[2]).unwrap().seq, 3);
+        assert_eq!(mine(&mut s, &d[3]).unwrap().seq, 4);
+        // Another node can't take a revoked node's pen: not by a reclaim of
+        // its own (it isn't D-1's home), nor raw, as an older build would.
+        let mut t = mbp();
+        for x in &d[..2] {
+            t.append_folded(&x.docket, &x.envelope, &x.entry().unwrap().kind, "2026-12-10T00:00:00.000Z", "k", |_, _| None).unwrap();
+        }
+        t.put_fleet_nodes(&nodes(true)).unwrap();
+        let theirs = penned("D-1", &[("mbp", "open", None), ("mbp", "pen", Some("studio")), ("laptop", "pen", Some("laptop"))]);
+        let b = t.insert_ordered_batch(Some("laptop"), &theirs[2..], opened, fold_in).unwrap();
+        assert!(b.stopped.unwrap().to_string().contains("pen is studio's"));
+        let raw = t.conn.execute(
+            "INSERT INTO entries (docket, node, seq, id, chain, kind, at, keyid, envelope, journal, pen) VALUES ('D-1', 'laptop', 3, 'sha256:00', '00', 'pen', 'now', 'k', 'x', 99, 'laptop')",
+            [],
+        );
+        assert!(raw.unwrap_err().to_string().contains("pen is another Mac's"));
+        // Nor a reclaim to someone else, raw: only a pen to the writer itself.
+        let raw = t.conn.execute(
+            "INSERT INTO entries (docket, node, seq, id, chain, kind, at, keyid, envelope, journal, pen) VALUES ('D-1', 'mbp', 3, 'sha256:00', '00', 'pen', 'now', 'k', 'x', 99, 'laptop')",
+            [],
+        );
+        assert!(raw.unwrap_err().to_string().contains("pen is another Mac's"));
+        // The home's reclaim, raw, goes in: the trigger's rule is the store's.
+        t.conn
+            .execute("INSERT INTO entries (docket, node, seq, id, chain, kind, at, keyid, envelope, journal, pen) VALUES ('D-1', 'mbp', 3, 'sha256:00', '00', 'pen', 'now', 'k', 'x', 99, 'mbp')", [])
+            .unwrap();
+    }
+
+    /// The database keeps the pen too: an insert as a build from before
+    /// the pen makes one (no node, the next place after this node's own
+    /// last) is refused on a docket whose pen is away, and two entries
+    /// never stand at one place.
+    #[test]
+    fn an_older_builds_insert_is_refused_where_the_pen_is_away() {
+        let d = penned("D-1", &[("mbp", "open", None), ("mbp", "pen", Some("studio"))]);
+        let mut s = mbp();
+        for x in &d {
+            s.append_folded(&x.docket, &x.envelope, &x.entry().unwrap().kind, "2026-12-10T00:00:00.000Z", "k", |_, _| None).unwrap();
+        }
+        s.append_folded("D-2", "e", "note", "2026-12-10T00:00:00.000Z", "k", |_, _| None).unwrap();
+        let old = |s: &Store, docket: &str, seq: i64| {
+            s.conn.execute(
+                "INSERT INTO entries (docket, seq, id, chain, kind, at, keyid, envelope) VALUES (?1, ?2, 'sha256:00', '00', 'note', 'now', 'k', 'x')",
+                params![docket, seq],
+            )
+        };
+        let e = old(&s, "D-1", 3).unwrap_err().to_string();
+        assert!(e.contains("pen is another Mac's"), "{e}");
+        // On a docket whose pen is here, it goes in, on this node's strand.
+        old(&s, "D-2", 2).unwrap();
+        assert_eq!(table(&s, "SELECT node FROM entries WHERE docket = 'D-2' AND seq = 2"), ["mbp"]);
+        // Never a second entry at a held place, from anyone.
+        let e = s
+            .conn
+            .execute(
+                "INSERT INTO entries (docket, node, seq, id, chain, kind, at, keyid, envelope, journal) VALUES ('D-2', 'mbp', 2, 'sha256:01', '00', 'note', 'now', 'k', 'y', 999)",
+                [],
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("UNIQUE"), "{e}");
+        assert_eq!(table(&s, "SELECT CAST(COUNT(*) AS TEXT) FROM entries"), ["4"]);
     }
 
     #[test]

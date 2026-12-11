@@ -45,11 +45,12 @@ pub enum Route {
 pub fn route(core: &crate::hub::Core, docket: Option<&str>) -> Route {
     let Some(origin) = core.link.phone_origin.clone() else { return Route::Here };
     let Some(d) = docket else { return Route::Here };
-    if crate::fleet::is_fleet(d) && !core.fleet.owns(d) {
-        // Another Mac's: it pushes it itself, through the same origin, only
-        // once it says so. Until then (unset there, or not heard), pushed
-        // here as before, so setting one Mac first loses nothing.
-        let theirs = core.link.peer_home(&core.fleet, d).and_then(|n| crate::fleet::link::peer_phone_origin(core, &n));
+    if let Some(holder) = core.pen_away(d) {
+        // Written on another Mac (its own, or one whose pen it holds): it
+        // pushes it itself, through the same origin, only once it says so.
+        // Until then (unset there, or not heard), pushed here as before, so
+        // setting one Mac first loses nothing.
+        let theirs = crate::fleet::link::peer_phone_origin(core, &holder);
         return if theirs.as_deref() == Some(origin.as_str()) { Route::Not } else { Route::Here };
     }
     if core.fleet.node() == Some(origin.as_str()) {

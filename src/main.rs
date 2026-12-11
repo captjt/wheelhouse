@@ -79,6 +79,43 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+enum PenCmd {
+    /// Give a docket's pen, held on this Mac, to the other: it writes the
+    /// docket from then, until it gives the pen back or you ask for it.
+    Give {
+        #[arg(add = complete::dockets())]
+        docket: String,
+        /// The Mac it goes to: the fleet's other one (a pen passes
+        /// between two Macs only).
+        #[arg(long)]
+        to: Option<String>,
+        /// Give it while an agent here works the docket: it's told, and
+        /// what it writes on the docket after is counted, not kept.
+        #[arg(long)]
+        force: bool,
+        /// Give it without its work: for when the work the pen brought
+        /// can't be taken in here. What's on the other Mac stays there.
+        #[arg(long)]
+        without_work: bool,
+    },
+    /// Ask the Mac holding a docket's pen for it: it comes here now, or
+    /// fails at once when that Mac is asleep.
+    Ask {
+        #[arg(add = complete::dockets())]
+        docket: String,
+    },
+    /// Where a docket's work is on this Mac: the worktree it handed off,
+    /// the one it took in, or what's still to come and why.
+    Work {
+        #[arg(add = complete::dockets())]
+        docket: String,
+        /// Take in now the work its pen brought here, not taken in yet.
+        #[arg(long)]
+        retry: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum Cmd {
     /// Run the hub: follow Rex, keep the record, serve the app.
     /// --workspace runs a workspace hub instead (docs/teams.md).
@@ -410,6 +447,14 @@ enum Cmd {
         docket: String,
         #[arg(long)]
         wait: bool,
+    },
+    /// Which Mac writes a docket now (its pen), or move the pen: give it
+    /// to the other Mac, or ask that Mac for it. Yours, never an agent's.
+    Pen {
+        #[command(subcommand)]
+        cmd: Option<PenCmd>,
+        #[arg(add = complete::dockets())]
+        docket: Option<String>,
     },
     /// Hold a docket: its protocol takes no steps until you resume it
     /// (--off). The reason goes on the record.
@@ -776,6 +821,7 @@ fn main() {
                 .map(|v| println!("{}", placed(&d, &v)))
         }
         Some(Cmd::Check { docket, wait }) => check(&normalize(&docket), wait),
+        Some(Cmd::Pen { cmd, docket }) => pen(cmd, docket),
         Some(Cmd::Hold { docket, reason, off }) => {
             let d = normalize(&docket);
             client::json("POST", &format!("/api/dockets/{d}/hold"), Some(&json!({ "reason": reason, "off": off }))).map(|v| {
@@ -1121,6 +1167,100 @@ async fn strands_failed(note: &std::path::Path, e: &anyhow::Error) -> Result<()>
     say!("wh: started by launchd, so this hub waits here instead of starting again every 10 s: wh down stops it");
     std::future::pending::<()>().await;
     Ok(())
+}
+
+/// `wh pen`: which Mac writes a docket, or move its pen.
+fn pen(cmd: Option<PenCmd>, docket: Option<String>) -> Result<()> {
+    let block = crate::runtime::pane_from_env();
+    let (d, body) = match cmd {
+        None => {
+            let d = normalize(&docket.ok_or_else(|| anyhow::anyhow!("name a docket: wh pen D-12"))?);
+            let v = client::json("GET", &format!("/api/dockets/{d}"), None)?;
+            match (v["docket"]["writer"].as_str(), v["docket"]["written_here"].as_bool()) {
+                (Some(w), Some(true)) => println!("{d} is written here, on {w}: give its pen with wh pen give {d}"),
+                (Some(w), _) => println!("{d} is written on {w}: ask for its pen with wh pen ask {d}"),
+                _ => println!("{d} is written here: outside a fleet it has no pen to pass"),
+            }
+            return Ok(());
+        }
+        Some(PenCmd::Give { docket, to, force, without_work }) => {
+            (normalize(&docket), json!({ "action": "give", "to": to, "force": force, "without_work": without_work, "block": block }))
+        }
+        Some(PenCmd::Ask { docket }) => (normalize(&docket), json!({ "action": "ask", "block": block })),
+        Some(PenCmd::Work { docket, retry }) => {
+            let d = normalize(&docket);
+            let v = if retry {
+                let r = client::json("POST", &format!("/api/dockets/{d}/work"), Some(&json!({ "block": block })))?;
+                println!("{}", r["said"].as_str().unwrap_or_default());
+                r["work"].clone()
+            } else {
+                client::json("GET", &format!("/api/dockets/{d}/work"), None)?
+            };
+            print_work(&d, &v);
+            return Ok(());
+        }
+    };
+    let v = client::json("POST", &format!("/api/dockets/{d}/pen"), Some(&body))?;
+    if let Some(to) = v["to"].as_str() {
+        println!("{d}'s pen went to {to} (#{}): {to} writes it now", v["seq"]);
+        let here: Vec<&str> = v["agents_here"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        if !here.is_empty() {
+            println!("Told {} that {d} isn't written here now: what they write on it is counted, not kept", here.join(", "));
+        }
+        if let Some(kept) = v["kept"].as_str() {
+            println!("Its work went too ({}); the worktree here is kept as it was: {kept}", work_words(&v["work"]));
+        }
+    } else if v["here"] == true {
+        println!("{d}'s pen is here now, from {}: this Mac writes it", v["from"].as_str().unwrap_or("the other Mac"));
+    } else {
+        println!("{} passed {d}'s pen (#{}): it's on its way here", v["from"].as_str().unwrap_or("the other Mac"), v["seq"]);
+    }
+    if v["to"].is_null() && v["work"].is_object() {
+        println!("Its work comes too ({}): {d}'s record says where it's put, in a moment", work_words(&v["work"]));
+    }
+    Ok(())
+}
+
+/// Where a docket's work is on this Mac, as `/api/dockets/{id}/work` says.
+fn print_work(d: &str, v: &Value) {
+    let noted = v["noted"].as_array().cloned().unwrap_or_default();
+    if noted.is_empty() && v["pending"].is_null() {
+        println!("{d} has no work handed over on this Mac");
+        return;
+    }
+    if let Some(p) = v["pending"].as_object() {
+        let from = p["from"].as_str().unwrap_or("the other Mac");
+        println!("Still to come from {from}: {}", work_words(&p["work"]));
+        if let Some(why) = p["why"].as_str() {
+            let again = p["again_in_s"].as_u64().map(|s| format!("; tried again in {} min", s.div_ceil(60))).unwrap_or_default();
+            let tries = match p["tries"].as_u64().unwrap_or(0) {
+                1 => "once".to_string(),
+                n => format!("{n} times"),
+            };
+            println!("  tried {tries}: {why}{again}");
+        } else if p["running"] == true {
+            println!("  being taken in now");
+        }
+        println!("  take it in now: wh pen work {d} --retry");
+    }
+    for n in &noted {
+        let branch = n["branch"].as_str().filter(|b| !b.is_empty()).unwrap_or("detached");
+        let at = n["at"].as_str().unwrap_or_default();
+        match n["way"].as_str() {
+            Some("gave") => println!("Handed off to {} ({at}), kept as it was: {} on {branch}", n["node"].as_str().unwrap_or("?"), n["path"].as_str().unwrap_or("?")),
+            _ => println!("Taken in from {} ({at}): {} on {branch}", n["node"].as_str().unwrap_or("?"), n["path"].as_str().unwrap_or("?")),
+        }
+    }
+}
+
+/// What a pen's work carries, in a few words.
+fn work_words(w: &Value) -> String {
+    let branch = w["branch"].as_str().map(|b| format!("{b}, ")).unwrap_or_default();
+    let changes = if w["snapshot"] == true { " with its changes not committed" } else { "" };
+    match w["bytes"].as_u64().unwrap_or(0) {
+        0 => format!("{branch}all pushed{changes}"),
+        n => format!("{branch}{} KB not pushed{changes}", n.div_ceil(1024)),
+    }
 }
 
 fn serve() -> Result<()> {

@@ -918,6 +918,11 @@ pub async fn share(shared: &Shared, local: &str) -> Result<Value> {
         let t = core.team.as_ref().ok_or_else(|| anyhow!("this hub isn't in a workspace: wh team join"))?;
         ensure!(!t.owns_id(local), "{local} is shared already");
         ensure!(core.fleet.owns(local), "{local} isn't one of this hub's dockets");
+        // Written on another Mac now: the share couldn't be marked here,
+        // and the workspace would hold a docket nothing here points to.
+        if let Some(h) = core.pen_away(local) {
+            bail!("{local} is written on {h} now: share it once its pen is back (wh pen ask {local})");
+        }
         let st = core.store.state(local)?.ok_or_else(|| anyhow!("no docket {local}"))?;
         if let Some(to) = &st.shared_as {
             bail!("{local} was shared as {to}");

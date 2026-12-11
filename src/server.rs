@@ -51,6 +51,8 @@ pub fn router(shared: Shared) -> Router {
         .route("/api/dockets/{id}/set", post(set))
         .route("/api/dockets/{id}/open", post(open_in_rex))
         .route("/api/dockets/{id}/hold", post(hold))
+        .route("/api/dockets/{id}/pen", post(pen))
+        .route("/api/dockets/{id}/work", get(pen_work).post(pen_work_retry))
         .route("/api/dockets/{id}/standing", post(standing))
         .route("/api/dockets/{id}/check", post(run_checks))
         .route("/api/dockets/{id}/screen", get(screen))
@@ -291,7 +293,7 @@ fn internal(e: anyhow::Error) -> (StatusCode, Json<Value>) {
 /// now. `live` is its lead's (`agents::lead`); each of `agents` has its own.
 fn view(core: &crate::hub::Core, st: &DocketState) -> Value {
     // Another Mac's docket: its agents as its hub last said (`fleet::answer`).
-    let peer = core.link.peer_home(&core.fleet, &st.id).is_some();
+    let peer = core.pen_away(&st.id).is_some();
     let live_of = |b: &str| if peer { crate::fleet::answer::live_of(core, &st.id, b) } else { agents::live(core, b) };
     let lead = if peer { crate::fleet::answer::lead(core, &st.id) } else { agents::lead(core, st) };
     let live = lead.as_deref().and_then(live_of);
@@ -330,6 +332,12 @@ fn view(core: &crate::hub::Core, st: &DocketState) -> Value {
         .collect();
     v["quick"] = json!(quick);
     v["short_head"] = json!(st.short_head());
+    // Which Mac writes it now (its pen's, fleet phase 6): editing is
+    // there. Only in a fleet, for a fleet docket.
+    if core.link.in_fleet() && crate::fleet::is_fleet(&st.id) {
+        v["writer"] = json!(crate::fleet::pen::holder(core, &st.id));
+        v["written_here"] = json!(!peer);
+    }
     v
 }
 
@@ -550,6 +558,10 @@ async fn docket(State(shared): State<Shared>, Path(id): Path<String>, axum::extr
     if let Some(a) = after {
         page["after"] = json!(a);
     }
+    // The Mac its pen can be handed to from here, for the apps' Hand to.
+    if let Some(to) = crate::fleet::pen::hand_target(&core, &id) {
+        page["docket"]["hand_to"] = json!(to);
+    }
     // Calls are kept on your own dockets only (never one shared with a team).
     if core.fleet.owns(&id) && st.shared_as.is_none() {
         let calls = crate::calls::view(&numbered, |c| crate::calls::is_listening(&id, c));
@@ -605,7 +617,7 @@ async fn note(State(shared): State<Shared>, Path(id): Path<String>, Json(req): J
         if core.store.state(&id).map_err(internal)?.is_none() {
             return Err(fail(StatusCode::NOT_FOUND, format!("no docket {id}")));
         }
-        (core.link.peer_home(&core.fleet, &id), crate::fleet::api::by_of(&core, req.block.as_deref()))
+        (core.pen_away(&id), crate::fleet::api::by_of(&core, req.block.as_deref()))
     };
     // A peer's docket: the note goes to it, now, and its hub writes it, as
     // told by this one.
@@ -622,6 +634,75 @@ async fn note(State(shared): State<Shared>, Path(id): Path<String>, Json(req): J
     };
     let s = core.append(&id, "note", &who, Some(body.to_string()), Value::Null).map_err(internal)?;
     Ok(Json(json!({ "seq": s.seq, "id": s.id })))
+}
+
+#[derive(Deserialize)]
+struct Pen {
+    /// give or ask.
+    action: String,
+    #[serde(default)]
+    to: Option<String>,
+    /// Give it while an agent here works the docket.
+    #[serde(default)]
+    force: bool,
+    /// Give it without its work, when the work it brought isn't here yet.
+    #[serde(default)]
+    without_work: bool,
+    #[serde(default)]
+    block: Option<String>,
+}
+
+/// Give a docket's pen to the other Mac, or ask it for the pen: a
+/// person's, from the app or a shell that isn't an agent's (`fleet::pen`).
+async fn pen(State(shared): State<Shared>, Path(id): Path<String>, Json(req): Json<Pen>) -> ApiResult {
+    if matches!(who_in(&shared.lock(), req.block.as_deref()), Who::Agent { .. }) {
+        return Err(fail(StatusCode::FORBIDDEN, "a person passes a docket's pen: from the app, or a shell that isn't an agent's"));
+    }
+    let r = match req.action.as_str() {
+        "give" => {
+            // Agents at work on it here: refused, naming them, so the app
+            // can ask you to give it anyway (`force`).
+            let here = if req.force { Vec::new() } else { crate::fleet::pen::agents_here(&shared.lock(), &id) };
+            match crate::fleet::pen::give(&shared, &id, req.to.as_deref(), req.force, req.without_work).await {
+                Err((s, m)) if s == StatusCode::CONFLICT && !here.is_empty() && m.contains("--force") => return Err((s, Json(json!({ "error": m, "agents": here })))),
+                r => r,
+            }
+        }
+        "ask" => crate::fleet::pen::ask(&shared, &id).await,
+        _ => return Err(fail(StatusCode::BAD_REQUEST, "a pen is given or asked for")),
+    };
+    r.map(Json).map_err(|(s, m)| fail(s, m))
+}
+
+/// Where a docket's work is on this Mac (`fleet::work`): the worktrees it
+/// gave and took, and what's still to come, with why it hasn't.
+async fn pen_work(State(shared): State<Shared>, Path(id): Path<String>) -> ApiResult {
+    let core = shared.lock();
+    if core.store.state(&id).map_err(internal)?.is_none() {
+        return Err(fail(StatusCode::NOT_FOUND, format!("no docket {id}")));
+    }
+    Ok(Json(crate::fleet::work::status(&core, &id)))
+}
+
+#[derive(Deserialize)]
+struct WorkRetry {
+    #[serde(default)]
+    block: Option<String>,
+}
+
+/// Take a docket's work in now, its pen passed here and the work not yet
+/// (`wh pen work D-12 --retry`): a person's.
+async fn pen_work_retry(State(shared): State<Shared>, Path(id): Path<String>, Json(req): Json<WorkRetry>) -> ApiResult {
+    if matches!(who_in(&shared.lock(), req.block.as_deref()), Who::Agent { .. }) {
+        return Err(fail(StatusCode::FORBIDDEN, "a person takes a docket's work in: from the app, or a shell that isn't an agent's"));
+    }
+    match crate::fleet::work::retry_now(&shared, &id).await {
+        Some(said) => {
+            let core = shared.lock();
+            Ok(Json(json!({ "said": said, "work": crate::fleet::work::status(&core, &id) })))
+        }
+        None => Err(fail(StatusCode::CONFLICT, format!("no work of {id}'s is waiting to come here, or it's being taken in now: wh pen work {id}"))),
+    }
 }
 
 #[derive(Deserialize)]
@@ -1352,8 +1433,14 @@ struct ProposalAct {
 /// Calls are kept on your own dockets, never one shared with a team: its
 /// record goes to the workspace.
 fn own_calls(core: &crate::hub::Core, id: &str, st: &crate::record::fold::DocketState) -> Result<(), (StatusCode, Json<Value>)> {
-    if !core.fleet.owns(id) || st.shared_as.is_some() {
+    if st.shared_as.is_some() || !crate::fleet::is_fleet(id) {
         return Err(fail(StatusCode::BAD_REQUEST, format!("{id} is shared with your team: calls stay on your own dockets")));
+    }
+    if let Some(h) = core.pen_away(id) {
+        return Err(fail(StatusCode::CONFLICT, format!("{id} is written on {h} now: its calls are worked there")));
+    }
+    if !core.fleet.owns(id) {
+        return Err(fail(StatusCode::BAD_REQUEST, format!("{id} is another Mac's: calls stay on this Mac's own dockets")));
     }
     Ok(())
 }
@@ -1528,7 +1615,7 @@ async fn answer_prompt(shared: &Shared, id: &str, approve: bool, seen: crate::ap
     // What you'd answer isn't what you read: never sent to another Mac.
     let peer = {
         let core = shared.lock();
-        core.link.peer_home(&core.fleet, id)
+        core.pen_away(id)
     };
     if let Some(home) = peer
         && !crate::approve::plain(seen.msg.as_deref())
@@ -1644,10 +1731,8 @@ fn linear_error(e: anyhow::Error) -> (StatusCode, Json<Value>) {
 async fn from_linear(State(shared): State<Shared>, Json(req): Json<LinearKey>) -> ApiResult {
     let issue = crate::linear::issue(req.key.trim()).await.map_err(linear_error)?;
     let mut core = shared.lock();
-    if let Some(d) =
-        core.store.states().map_err(internal)?.into_iter().find(|s| s.linear.as_ref().is_some_and(|l| l.key == issue.identifier) && s.is_open() && core.writable(&s.id))
-    {
-        return Ok(Json(json!({ "docket": d.id, "existing": true })));
+    if let Some(d) = crate::linear::docket_of_issue(&core, &issue.identifier).map_err(internal)? {
+        return Ok(Json(json!({ "docket": d, "existing": true })));
     }
     let id = core.open(&Who::Owner, &issue.title, json!({ "protocol": "none", "title_source": "linear", "linear": issue.identifier })).map_err(internal)?;
     crate::linear::link(&mut core, &id, &issue, &Who::Owner).map_err(internal)?;
@@ -1735,7 +1820,7 @@ async fn messages_send(State(shared): State<Shared>, Json(req): Json<SendMsg>) -
             {
                 Some((node.to_string(), rest.to_string(), String::new()))
             }
-            _ => req.to.strip_prefix('@').and_then(|d| core.link.peer_home(&core.fleet, d).map(|h| (h, req.to.clone(), d.to_string()))),
+            _ => req.to.strip_prefix('@').and_then(|d| core.pen_away(d).map(|h| (h, req.to.clone(), d.to_string()))),
         };
         (peer, by, from)
     };
@@ -3464,6 +3549,43 @@ mod tests {
         let res = app.clone().oneshot(req.body(Body::from(json!({ "body": "hi" }).to_string())).unwrap()).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         assert!(!res.headers().contains_key(header::ETAG));
+    }
+
+    /// A docket's pen is a person's to pass: an agent's pane is refused
+    /// before anything is asked of the other Mac, and a docket outside a
+    /// fleet has no pen. The view says which Mac writes it only in a fleet.
+    #[tokio::test]
+    async fn an_agent_never_passes_a_pen() {
+        use crate::mirror::Record;
+        let shared = Shared::new(crate::hub::test_core());
+        let app = router(shared.clone());
+        let d = shared.lock().open(&Who::Owner, "Mine", json!({})).unwrap();
+        {
+            let mut core = shared.lock();
+            let fg = json!({ "foreground": { "name": "claude", "cwd": "/Users/you/git/api" } });
+            core.mirror.apply_pane_status("s1", "b1", vec![Record { state: "working".into(), app: Some("claude-code".into()), ..Default::default() }], Some(&fg), None);
+            crate::agents::reconcile(&mut core, ["b1".to_string()]);
+        }
+        for action in ["give", "ask"] {
+            let (st, v) = post_json(&app, &format!("/api/dockets/{d}/pen"), json!({ "action": action, "block": "b1" })).await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "{v}");
+            assert!(v["error"].as_str().unwrap().contains("a person passes"), "{v}");
+        }
+        let (st, v) = post_json(&app, &format!("/api/dockets/{d}/pen"), json!({ "action": "give" })).await;
+        assert!(st == StatusCode::CONFLICT && v["error"].as_str().unwrap().contains("no pen to pass"), "{st} {v}");
+        let (st, _) = post_json(&app, &format!("/api/dockets/{d}/pen"), json!({ "action": "take" })).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        // Nor takes its work in: a person's too. Nothing to come here: said so.
+        let (st, _) = post_json(&app, &format!("/api/dockets/{d}/work"), json!({ "block": "b1" })).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        let (st, v) = post_json(&app, &format!("/api/dockets/{d}/work"), json!({})).await;
+        assert!(st == StatusCode::CONFLICT && v["error"].as_str().unwrap().contains("no work"), "{st} {v}");
+        let (st, v) = get_json(&app, &format!("/api/dockets/{d}/work")).await;
+        assert!(st == StatusCode::OK && v["pending"].is_null() && v["noted"] == json!([]), "{v}");
+        assert_eq!(get_json(&app, "/api/dockets/D-999/work").await.0, StatusCode::NOT_FOUND);
+        let (_, v) = get_json(&app, &format!("/api/dockets/{d}")).await;
+        assert!(v["docket"].get("writer").is_none() && v["docket"].get("written_here").is_none(), "{v}");
+        assert!(shared.lock().store.entries(&d).unwrap().iter().all(|s| s.entry().unwrap().kind != "pen"));
     }
 
     /// Every app that asks by cursor holds, after folding each answer,

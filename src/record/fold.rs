@@ -82,6 +82,10 @@ pub struct DocketState {
     pub owners: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub members: Vec<String>,
+    /// Who writes the docket now, when its pen was passed (fleet phase 6):
+    /// its last `pen` entry. None: the node that opened it still does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pen: Option<PenRef>,
     /// The fold that made this state (`VERSION`). An older build that saves
     /// a state leaves it out, so the next start folds that docket again.
     #[serde(default)]
@@ -126,6 +130,32 @@ pub struct ReviewRef {
     #[serde(default)]
     pub implementation: Option<String>,
 }
+
+/// A docket's pen, as its last `pen` entry passed it: who holds it, who
+/// passed it, and for whom.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct PenRef {
+    /// The node that writes the docket from the entry after it.
+    pub to: String,
+    /// The node that held it and passed it (whose hub wrote the entry).
+    pub from: String,
+    /// The `pen` entry's place.
+    pub seq: i64,
+    pub at: String,
+    /// The person whose request it was, as the hub that wrote it says.
+    #[serde(default)]
+    pub by: String,
+}
+
+/// The node a `pen` entry passes the docket to: a node id, or none (an
+/// entry that names no well-formed node passes nothing). The one reading
+/// of a `pen` entry: the fold, the store and admission all use it.
+pub fn pen_to(e: &Entry) -> Option<&str> {
+    (e.kind == PEN).then(|| e.data["to"].as_str()).flatten().filter(|n| crate::fleet::node_ok(n))
+}
+
+/// The kind of entry that passes a docket's pen.
+pub const PEN: &str = "pen";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct IntentRef {
@@ -293,6 +323,12 @@ impl DocketState {
                 }
                 if let Ok(r) = serde_json::from_value::<ReviewRef>(d["review"].clone()) {
                     self.review = Some(r);
+                }
+            }
+            PEN => {
+                if let Some(to) = pen_to(e) {
+                    let by = d["request"]["by"].as_str().unwrap_or_default().chars().take(64).collect();
+                    self.pen = Some(PenRef { to: to.to_string(), from: node.clone().unwrap_or_default(), seq, at: e.at.clone(), by });
                 }
             }
             "share" => {
@@ -576,7 +612,8 @@ impl DocketState {
 ///
 /// 4: agents keyed by node (fleet phase 3).
 /// 5: another Mac's message, as its agent took it, isn't a second prompt.
-pub const VERSION: u32 = 5;
+/// 6: the pen (fleet phase 6).
+pub const VERSION: u32 = 6;
 
 /// Fold a whole docket from its entries: (node, seq, chain, entry).
 pub fn fold<'a>(id: &str, entries: impl IntoIterator<Item = (&'a str, i64, &'a str, &'a Entry)>) -> DocketState {

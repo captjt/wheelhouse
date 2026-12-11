@@ -273,6 +273,17 @@ struct Docket: Hashable, Identifiable {
     var linearAlso: [LinearRef] { j["linear_also"].array.map(LinearRef.init) }
     var review: ReviewRef? { j["review"].object == nil ? nil : ReviewRef(j: j["review"]) }
     var isOpen: Bool { status.isOpen }
+    /// On its page: the Mac its pen can be handed to from here now.
+    var handTo: String? { j["hand_to"].text }
+    /// In a fleet: the Mac that writes it now, its pen's (fleet phase 6).
+    var writer: String? { j["writer"].text }
+    /// The other Mac, when its pen is there: this Mac reads it, and changes
+    /// nothing on it until you ask for the pen. Nil when it's written here,
+    /// outside a fleet, or from an older hub that doesn't say.
+    var penAway: String? {
+        guard j["written_here"].exists, !j["written_here"].bool, let w = writer, !w.isEmpty else { return nil }
+        return w
+    }
     /// It can take an agent now: open, not a Review's or a call's, and no agent working on it.
     /// A hub that lists agents adds one beside those on it.
     var canStartAgent: Bool { isOpen && proto != "review" && !isCall && (hasAgents || live == nil) }
@@ -1248,4 +1259,35 @@ func firstLine(_ s: String?) -> String? {
     s?.split(separator: "\n").lazy.map {
         $0.replacingOccurrences(of: "**", with: "").trimmingCharacters(in: CharacterSet(charactersIn: "#>*- \t"))
     }.first { !$0.isEmpty }
+}
+
+/// A node's name to show: the Mac's own name as the hub has it ("MacBook
+/// Pro"), else its node id. Display only.
+func macName(_ node: String) -> String {
+    if node.isEmpty { return "The other Mac" }
+    return Fleet.names[node] ?? node
+}
+
+/// A `pen` entry, said plainly (docs/record.md): what was done with the pen,
+/// after who did it. `hub` when the fleet log brought it home, not a person.
+/// Display only; anything not a string reads as missing.
+func penSaid(_ data: JSON) -> (hub: Bool, text: String) {
+    // Strings only: `str` would read a number as one.
+    func s(_ j: JSON) -> String? { if case let .string(v) = j { return v } else { return nil } }
+    let req = data["request"]
+    let to = macName(s(data["to"]) ?? "")
+    if s(req["how"]) == "reclaim" {
+        return (true, "brought the pen home to \(to): the fleet log revoked \(macName(s(req["revoked"]) ?? ""))")
+    }
+    let w = data["work"]
+    let work = w.object != nil ? ", with its work on \(s(w["branch"]).flatMap { $0.isEmpty ? nil : $0 } ?? "its branch")\(w["snapshot"].bool ? " and changes not committed" : "")" : ""
+    return (false, "\(s(req["how"]) == "ask" ? "asked for the pen on \(to)" : "handed the pen to \(to)")\(work)")
+}
+
+/// Agents at work on a docket here when you hand its pen: whether to hand it anyway.
+struct PenAsk: Identifiable, Hashable {
+    let docket: String
+    let to: String
+    let agents: [String]
+    var id: String { docket }
 }

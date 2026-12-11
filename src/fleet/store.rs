@@ -48,6 +48,17 @@ CREATE TABLE IF NOT EXISTS fleet_writes (  -- each time this hub would have writ
   at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS fleet_writes_docket ON fleet_writes(docket);
+CREATE TABLE IF NOT EXISTS fleet_work (  -- a docket's worktree, handed over with its pen (fleet phase 6): kept, never deleted by the hub
+  docket TEXT NOT NULL,
+  way TEXT NOT NULL,         -- gave (this Mac's worktree, kept as it was) or took (the fresh one made of a peer's bundle)
+  path TEXT NOT NULL,        -- the worktree, on this Mac
+  branch TEXT NOT NULL,      -- its branch here ('' when detached)
+  node TEXT NOT NULL,        -- the Mac it went to, or came from
+  head TEXT NOT NULL,        -- the last commit
+  tip TEXT NOT NULL,         -- the commit carried: head, or the changes not committed on top of it
+  at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS fleet_work_docket ON fleet_work(docket);
 CREATE TABLE IF NOT EXISTS fleet_servers (  -- runtime servers and the node each belongs to: a hub touches only its own
   runtime TEXT NOT NULL,     -- rex (its host names), mac (this Mac's names), herdr (machine names)
   server TEXT NOT NULL,      -- the server's own id
@@ -172,6 +183,20 @@ pub fn strand_head(c: &Connection, docket: &str, node: &str) -> Result<(i64, Str
     Ok(c.query_row("SELECT seq, chain FROM entries WHERE docket = ?1 AND node = ?2 ORDER BY seq DESC LIMIT 1", params![docket, node], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?
         .unwrap_or((0, String::new())))
+}
+
+/// A docket's last place and chain, whoever wrote it: (0, "") for none.
+/// A docket is one chain (its pen passes between nodes): what a peer's
+/// next entry must follow.
+pub fn docket_head(c: &Connection, docket: &str) -> Result<(i64, String)> {
+    Ok(c.query_row("SELECT seq, chain FROM entries WHERE docket = ?1 ORDER BY seq DESC LIMIT 1", params![docket], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?
+        .unwrap_or((0, String::new())))
+}
+
+/// The id of a docket's entry at `seq`, whoever wrote it.
+pub fn docket_id(c: &Connection, docket: &str, seq: i64) -> Result<Option<String>> {
+    Ok(c.query_row("SELECT id FROM entries WHERE docket = ?1 AND seq = ?2", params![docket, seq], |r| r.get(0)).optional()?)
 }
 
 /// The id of a strand's entry at `seq`.
@@ -541,10 +566,10 @@ pub fn server_put(c: &Connection, s: &Server, own: &str) -> Result<bool> {
 
 /// Take a peer's dockets out of this store, and what's kept of them: for
 /// leaving the fleet with `--drop`. A peer's docket is one it opened (its
-/// #1): it goes whole, with anything this hub wrote on it (a later build
-/// lets two Macs write one docket, one at a time). This store's own
-/// dockets stay whole, a peer's entries on them too (a hole would break
-/// each chain), and so does the fleet log.
+/// #1): it goes whole, with whatever this hub wrote on it while it held
+/// the pen. This store's own dockets stay whole, the peer's entries on
+/// them too (written while it held their pen: a hole would break each
+/// chain), and so does the fleet log.
 pub fn drop_strands(c: &mut Connection, node: &str, own: &str) -> Result<(usize, usize)> {
     anyhow::ensure!(node != own, "this hub's own strand is never dropped");
     let tx = c.transaction()?;
@@ -642,8 +667,8 @@ mod tests {
     fn dropping_a_peers_strands_forgets_its_servers_and_keeps_ours() {
         let mut c = db();
         c.execute_batch(
-            // S-1 the studio's, with mbp's #3 (a later build lets mbp write it
-            // while it holds S-1's pen); D-1 mbp's, with the studio's #2.
+            // S-1 the studio's, with mbp's entry #3 written while it held S-1's
+            // pen; D-1 mbp's, with the studio's #2 written under D-1's pen.
             "INSERT INTO entries VALUES ('S-1', 'studio', 1), ('S-1', 'studio', 2), ('S-1', 'mbp', 3), ('D-1', 'mbp', 1), ('D-1', 'studio', 2), ('F-0', 'studio', 3);
              INSERT INTO dockets VALUES ('S-1'), ('D-1');",
         )

@@ -26,7 +26,7 @@ pub const LOG: &str = "F-0";
 pub const USES: &[&str] = &["owner", "hub", "agent"];
 
 /// Kinds only a hub witnesses: never a person's or an agent's to sign.
-pub const HUB_ONLY: &[&str] = &["claim", "turn", "release", "check"];
+pub const HUB_ONLY: &[&str] = &["claim", "turn", "release", "check", crate::record::fold::PEN];
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Roster {
@@ -63,6 +63,9 @@ pub struct Node {
     pub since: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revoked_at: Option<String>,
+    /// The fleet log entry that revoked it: what a docket's reclaim names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_seq: Option<i64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -244,7 +247,15 @@ impl Roster {
                 }
                 self.nodes.insert(
                     n.clone(),
-                    Node { node: n, prefix: st("prefix"), login: d["login"].as_str().map(str::to_string), added_by: st("added_by"), since: seq, revoked_at: None },
+                    Node {
+                        node: n,
+                        prefix: st("prefix"),
+                        login: d["login"].as_str().map(str::to_string),
+                        added_by: st("added_by"),
+                        since: seq,
+                        revoked_at: None,
+                        revoked_seq: None,
+                    },
                 );
             }
             "key" => {
@@ -257,6 +268,7 @@ impl Roster {
                 if let Some(n) = d["node"].as_str() {
                     if let Some(node) = self.nodes.get_mut(n) {
                         node.revoked_at = Some(e.at.clone());
+                        node.revoked_seq = Some(seq);
                     }
                     for k in self.keys.values_mut().filter(|k| k.node == n && k.revoked_at.is_none()) {
                         k.revoked_at = Some(e.at.clone());
@@ -298,13 +310,14 @@ impl Roster {
     /// Whether `e`, on `docket`, signed by `keyid`, on `strand`'s strand,
     /// may be taken in from a peer (Spec: Replication, "Admission"): the
     /// key is on the roster for that node, live when it was signed, in a
-    /// role that may sign it; the actor names that node; and, until two
-    /// Macs write one docket (phase 6), the strand is the docket's home.
+    /// role that may sign it; the actor names that node. Whether that node
+    /// may write the docket there is the pen's, which the store keeps.
     pub fn admits(&self, docket: &str, strand: &str, e: &Entry, keyid: &str) -> Result<()> {
         ensure!(e.docket == docket, "an entry for {}, not {docket}", e.docket);
         ensure!(docket != LOG, "the fleet log is taken in on its own (Roster::admit)");
-        let home = self.home_of(docket).ok_or_else(|| anyhow!("{docket} is no node's: its prefix isn't on the fleet log"))?;
-        ensure!(home.node == strand, "{docket} is {}'s, not {strand}'s: until two Macs write one docket, only its home node does", home.node);
+        // Whose docket it is: a node's. Who may write it is the pen's, which
+        // the store keeps (fleet phase 6).
+        self.home_of(docket).ok_or_else(|| anyhow!("{docket} is no node's: its prefix isn't on the fleet log"))?;
         let (node, key) = self.live_key(keyid, &e.at).ok_or_else(|| {
             if self.keys.contains_key(keyid) {
                 anyhow!("signed by {}, revoked before {}", short(keyid), e.at)
@@ -325,6 +338,27 @@ impl Roster {
         if e.actor.typ != "person" {
             let (_, suffix) = e.actor.id.rsplit_once('@').ok_or_else(|| anyhow!("the actor {} names no node", e.actor.id))?;
             ensure!(self.suffix_is(suffix, strand), "the actor {} isn't {strand}'s", e.actor.id);
+        }
+        // A pen goes only to another node there is, live; or back to its
+        // docket's home, from a node the fleet log revoked (a reclaim).
+        if e.kind == crate::record::fold::PEN {
+            let to = crate::record::fold::pen_to(e).ok_or_else(|| anyhow!("a pen entry that names no node"))?;
+            if to == strand {
+                let r = &e.data["request"];
+                ensure!(r["how"] == "reclaim", "{strand} passes the pen to itself");
+                let home = self.home_of(docket).map(|n| n.node.as_str());
+                ensure!(home == Some(strand), "only {docket}'s home takes its pen back");
+                let gone = r["revoked"].as_str().and_then(|n| self.nodes.get(n)).is_some_and(|n| n.revoked_at.is_some());
+                ensure!(gone, "a pen taken back from a node the fleet log hasn't revoked");
+                return Ok(());
+            }
+            let n = self.nodes.get(to).ok_or_else(|| anyhow!("a pen passed to {to}, no node on the fleet log"))?;
+            ensure!(n.revoked_at.is_none(), "a pen passed to {to}, which was revoked");
+            ensure!(e.data["request"]["by"].as_str().is_some_and(|b| !b.is_empty() && b.len() <= 200), "a pen that names no one who asked for it");
+            // The work it hands over, when it does: in shape, every field.
+            if !e.data["work"].is_null() {
+                super::work::Meta::from_peer(&e.data["work"]).map_err(|err| anyhow!("a pen's work: {err:#}"))?;
+            }
         }
         Ok(())
     }
@@ -351,6 +385,7 @@ pub mod tests {
     use serde_json::json;
 
     /// A fleet log being written, as the root's hub writes it.
+    #[derive(Clone)]
     pub struct Log {
         pub entries: Vec<Stored>,
         pub roster: Roster,
@@ -511,8 +546,7 @@ pub mod tests {
         assert!(r.admits("D-12", "mbp", &entry("D-12", "memory", "agent", "codex@local"), &agent.keyid()).is_ok());
         assert!(r.admits("S-3", "studio", &entry("S-3", "open", "hub", "hub@studio"), &s_hub.keyid()).is_ok());
         let refused: Vec<(&str, &str, Entry, String, &str)> = vec![
-            // A peer claiming the other's dockets, strand, node or keys.
-            ("D-12", "studio", entry("D-12", "note", "hub", "hub@studio"), s_hub.keyid(), "is mbp's, not studio's"),
+            // A peer claiming the other's strand, node or keys.
             ("S-3", "studio", entry("S-3", "note", "hub", "hub@mbp"), hub.keyid(), "signed by mbp's key, on studio's strand"),
             ("S-3", "studio", entry("S-3", "note", "hub", "hub@mbp"), s_hub.keyid(), "isn't studio's"),
             // `@local` is mbp's only.
@@ -535,6 +569,55 @@ pub mod tests {
         for (d, strand, e, k, why) in refused {
             let err = r.admits(d, strand, &e, &k).unwrap_err().to_string();
             assert!(err.contains(why), "{d} {strand} {} {}: {err}", e.actor.typ, e.actor.id);
+        }
+        // Another Mac's docket, from the studio: whether its pen is the
+        // studio's is the store's to say (fleet phase 6), not the log's.
+        assert!(r.admits("D-12", "studio", &entry("D-12", "note", "hub", "hub@studio"), &s_hub.keyid()).is_ok());
+        // A pen: from a hub, to another node there is.
+        let pen = |to: &str| {
+            let mut e = entry("D-12", "pen", "hub", "hub@mbp");
+            e.data = json!({ "to": to, "request": { "by": "you" } });
+            e
+        };
+        assert!(r.admits("D-12", "mbp", &pen("studio"), &hub.keyid()).is_ok());
+        // Taken back by its home only from a node the log revoked.
+        let reclaim = |revoked: &str| {
+            let mut e = pen("mbp");
+            e.data["request"] = json!({ "by": "fleet log", "how": "reclaim", "revoked": revoked });
+            e
+        };
+        let err = r.admits("D-12", "mbp", &reclaim("studio"), &hub.keyid()).unwrap_err().to_string();
+        assert!(err.contains("hasn't revoked"), "{err}");
+        let mut by_studio = reclaim("mbp");
+        by_studio.data["to"] = json!("studio");
+        by_studio.actor = Actor::new("hub", "hub@studio");
+        let err = r.admits("D-12", "studio", &by_studio, &s_hub.keyid()).unwrap_err().to_string();
+        assert!(err.contains("only D-12's home"), "{err}");
+        for (e, k, why) in [
+            (pen("mbp"), hub.keyid(), "passes the pen to itself"),
+            (pen("ghost"), hub.keyid(), "no node on the fleet log"),
+            (pen("Bad Node"), hub.keyid(), "names no node"),
+            (
+                {
+                    let mut e = pen("studio");
+                    e.data["request"] = json!({});
+                    e
+                },
+                hub.keyid(),
+                "no one who asked",
+            ),
+            (
+                {
+                    let mut e = pen("studio");
+                    e.actor = Actor::new("person", "you");
+                    e
+                },
+                owner.keyid(),
+                "witnessed by a hub",
+            ),
+        ] {
+            let err = r.admits("D-12", "mbp", &e, &k).unwrap_err().to_string();
+            assert!(err.contains(why), "{err}");
         }
     }
 
