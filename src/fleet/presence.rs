@@ -137,7 +137,7 @@ fn let_go(p: &Presence, now: i64) -> bool {
 }
 
 /// How long ago, in words: `12 s`, `4 min`, `3 h`.
-fn ago(ms: i64) -> String {
+pub fn ago(ms: i64) -> String {
     let s = ms.max(0) / 1000;
     match s {
         0..=89 => format!("{s} s"),

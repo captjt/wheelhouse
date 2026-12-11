@@ -307,6 +307,26 @@ fn codex_threads(conn: &rusqlite::Connection, listings: &mut Option<HashMap<Path
 struct Listings {
     claude: HashMap<PathBuf, Vec<(String, i64)>>,
     codex: Option<HashMap<PathBuf, Vec<(String, i64)>>>,
+    /// Antigravity's conversations in a folder, updated since the time
+    /// kept beside them: a recap's hundreds of dockets in a few folders
+    /// look through its conversations once a folder, not once a docket.
+    agy: HashMap<PathBuf, (i64, Vec<agentcli::AgyConversation>)>,
+}
+
+/// How much further back than asked a folder's Antigravity conversations
+/// are listed the first time, so the next (older) docket's ask is served
+/// from the listing.
+const AGY_AHEAD: i64 = 30 * 86400;
+
+/// `cwd`'s Antigravity conversations updated since `since`, listed once
+/// per folder (again only for an ask from further back).
+fn agy_listing(listings: &mut Listings, agy_root: &Path, cwd: &Path, since: i64) -> Vec<agentcli::AgyConversation> {
+    let fresh = listings.agy.get(cwd).is_some_and(|(from, _)| *from <= since);
+    if !fresh {
+        let from = since.saturating_sub(AGY_AHEAD);
+        listings.agy.insert(cwd.to_path_buf(), (from, agentcli::agy_conversations(agy_root, cwd, from)));
+    }
+    listings.agy.get(cwd).map(|(_, all)| all.iter().filter(|c| c.updated >= since).cloned().collect()).unwrap_or_default()
 }
 
 /// Every subagent under `thread`, nested ones too (`depth` counts down).
@@ -447,7 +467,7 @@ fn collect(claims: &[Claim], conn: Option<&rusqlite::Connection>, agy_root: &Pat
     let mut agy: AgyByFolder = HashMap::new();
     for c in claims.iter().filter(|c| c.app == "agy") {
         let first = claims.iter().filter(|x| x.app == "agy" && x.cwd == c.cwd).map(|x| x.from).min().unwrap_or(c.from);
-        let all = agy.entry(c.cwd.clone()).or_insert_with(|| agentcli::agy_conversations(agy_root, &c.cwd, first - SLACK)).clone();
+        let all = agy.entry(c.cwd.clone()).or_insert_with(|| agy_listing(listings, agy_root, &c.cwd, first - SLACK)).clone();
         match &c.session {
             Some(s) => put("agy", s.clone(), c, c.from),
             None => {

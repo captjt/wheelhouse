@@ -3605,6 +3605,185 @@ mod fleet_tests {
         let core = test_core();
         assert_eq!(core.fleet, Identity::default());
     }
+
+    /// The recap across Macs: each counts only its own, even holding a copy
+    /// of the other's dockets; the other's part comes over a signed call,
+    /// naming only what its own fleet.serve shares, kept for the same ask
+    /// until what it serves changes; and a peer that's asleep, older,
+    /// refusing, silent or garbled is named as missing, never a failure.
+    #[tokio::test]
+    async fn the_recap_counts_each_macs_own_and_names_only_what_is_served() {
+        use crate::fleet::follow::take;
+        use crate::fleet::recap::{Mac, Missing, clean_part, combine};
+        use crate::fleet::roster::tests::{Log, key_data};
+        use crate::fleet::store::Wire;
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+        let _env = crate::settings::ENV_LOCK.lock().await;
+        let (dm, ds) = (scratch(), scratch());
+        let mut mbp = hub(&dm, Some("mbp"), Some("D")).unwrap();
+        let mhub = mbp.keys.get_or_create("hub").unwrap().0.clone();
+        let (mut log, _) = Log::fleet(&[("mbp", "owner", &crate::record::Key::generate("owner")), ("mbp", "hub", &mhub)]);
+        log.push("node", serde_json::json!({ "node": "studio", "prefix": "S", "added_by": "root" })).unwrap();
+        let fid = log.roster.id.clone();
+        let mut studio = hub(&ds, Some("studio"), Some("S")).unwrap();
+        let skey = studio.keys.get_or_create("hub").unwrap().0.clone();
+        log.push("key", key_data(&fid, "studio", "hub", &skey)).unwrap();
+        studio.link.roster = Some(log.roster.clone());
+        mbp.link.roster = Some(log.roster.clone());
+        // mbp: two dockets done, one with a decision of yours; a memory docket.
+        let work = |core: &mut Core, title: &str| {
+            let d = core.open(&Who::Hub, title, serde_json::json!({ "protocol": "agent" })).unwrap();
+            core.append(&d, "turn", &Who::Hub, Some("Done.".into()), Value::Null).unwrap();
+            core.append(&d, "set", &Who::Hub, None, serde_json::json!({ "status": "done" })).unwrap();
+            d
+        };
+        let d1 = work(&mut mbp, "Shared work");
+        let d2 = work(&mut mbp, "Private work");
+        mbp.append(&d2, "decision", &Who::Owner, None, serde_json::json!({ "choice": "Left" })).unwrap();
+        let m = mbp.open(&Who::Hub, "Memory: o/api", serde_json::json!({ "protocol": "none", "memory": "o/api" })).unwrap();
+        mbp.store.meta_set("memory.docket.o/api", &m).unwrap();
+        mbp.append(&m, "set", &Who::Hub, None, serde_json::json!({ "status": "done" })).unwrap();
+        let s1 = work(&mut studio, "The studio's");
+        // The studio holds copies of mbp's, as it does following it.
+        let wires: Vec<Wire> = [&d1, &d2]
+            .iter()
+            .flat_map(|d| mbp.store.entries(d).unwrap())
+            .map(|s| Wire { journal: 0, docket: s.docket, node: s.node, seq: s.seq, chain: s.chain, envelope: s.envelope })
+            .collect();
+        let (mbp, studio) = (Shared::new(mbp), Shared::new(studio));
+        take(&studio, "mbp", wires).await.unwrap();
+        assert!(studio.lock().store.state(&d1).unwrap().is_some(), "held on the studio");
+
+        let now = time::OffsetDateTime::now_utc();
+        let fmt = |t: time::OffsetDateTime| t.format(&time::format_description::well_known::Rfc3339).unwrap();
+        let (since, until) = (fmt(now - time::Duration::days(6)), fmt(now + time::Duration::days(1)));
+        // The studio's own part: its own docket, never the copies it holds.
+        let sp = crate::recap::part(&studio, &since, &until, None).unwrap();
+        assert_eq!((sp["agents"]["turns"].as_i64(), sp["agents"]["finished"].as_i64()), (Some(1), Some(1)), "{}", sp["agents"]);
+        assert_eq!(sp["agents"]["done"][0]["id"], s1.as_str());
+        // mbp's own: never the memory docket among what's done.
+        let mp = crate::recap::part(&mbp, &since, &until, None).unwrap();
+        assert_eq!(mp["agents"]["done"].as_array().unwrap().iter().map(|d| d["id"].as_str().unwrap()).collect::<Vec<_>>().len(), 2, "{}", mp["agents"]["done"]);
+        assert!(!mp["agents"]["done"].as_array().unwrap().iter().any(|d| d["id"] == m.as_str()), "a memory docket isn't agent work");
+
+        // mbp's part for the studio, over the signed route.
+        let app = crate::fleet::api::routes().with_state(mbp.clone());
+        let ask = |path: String| {
+            let (app, skey, fid) = (app.clone(), skey.clone(), fid.clone());
+            async move {
+                let mut req = Request::builder().method("GET").uri(&path);
+                for (k, v) in crate::fleet::wire::sign(&skey, &fid, "mbp", "GET", &path, b"", crate::fleet::link::now_ms()) {
+                    req = req.header(k, v);
+                }
+                let res = app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+                let status = res.status();
+                let got = axum::body::to_bytes(res.into_body(), 8 << 20).await.unwrap();
+                (status, serde_json::from_slice::<Value>(&got).unwrap_or(Value::Null))
+            }
+        };
+        let enc = |s: &str| s.replace(':', "%3A").replace('+', "%2B");
+        let path = format!("/fleet/v1/recap?since={}&until={}", enc(&since), enc(&until));
+        // Serving nothing: every total, no name.
+        let (st, v) = ask(path.clone()).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["v"], 1);
+        let shared_none = clean_part(&v["part"], 7).unwrap();
+        assert_eq!((shared_none["agents"]["turns"].as_i64(), shared_none["agents"]["finished"].as_i64()), (Some(2), Some(2)));
+        assert_eq!((shared_none["agents"]["done"].as_array().map(Vec::len), shared_none["agents"]["unnamed"].as_i64()), (Some(0), Some(2)));
+        assert_eq!(
+            (shared_none["you"]["decisions"].as_array().map(Vec::len), shared_none["you"]["unnamed"].as_i64(), shared_none["you"]["decided"].as_i64()),
+            (Some(0), Some(1), Some(1))
+        );
+        assert!(!v.to_string().contains("Private work") && !v.to_string().contains("Shared work"), "no title crosses: {v}");
+        // Serving everything: named, made again though the window is the same.
+        mbp.lock().link.serve = vec!["*".into()];
+        let (_, v) = ask(path.clone()).await;
+        let all = clean_part(&v["part"], 7).unwrap();
+        assert_eq!(all["agents"]["unnamed"], 0);
+        assert_eq!(all["agents"]["done"].as_array().unwrap().len(), 2);
+        assert_eq!(all["you"]["decisions"][0]["docket"], d2.as_str());
+        // And back: what's no longer served is never named from before.
+        mbp.lock().link.serve = Vec::new();
+        let (_, v) = ask(path.clone()).await;
+        assert!(!v.to_string().contains("Private work"), "{v}");
+        // A window too long, or not a window: refused.
+        let (st, _) = ask("/fleet/v1/recap?since=2026-01-01T00%3A00%3A00Z&until=2026-12-01T00%3A00%3A00Z".into()).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        // Unsigned: refused like every fleet route.
+        let res = app.clone().oneshot(Request::builder().uri(&path).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+        // One recap on the studio: each Mac's own, once.
+        let me = Mac { node: "studio".into(), name: "Mac Studio".into(), me: true };
+        let peer = crate::fleet::recap::Peer { node: "mbp".into(), name: "MacBook Pro".into(), part: Ok(shared_none), last_heard: None };
+        let r = combine(sp.clone(), me, vec![peer], true);
+        assert_eq!((r["agents"]["turns"].as_i64(), r["agents"]["finished"].as_i64(), r["you"]["decided"].as_i64()), (Some(3), Some(3), Some(1)));
+        assert_eq!(r["fleet"]["unnamed"][0]["done"], 2);
+
+        // Asking peers that don't give a part: each named, none a failure.
+        async fn fake(status: &str, body: &str) -> String {
+            let reply: &'static [u8] = if status.is_empty() {
+                b""
+            } else {
+                let ctype = if body.starts_with('{') { "application/json" } else { "text/html" };
+                Box::leak(
+                    format!("HTTP/1.1 {status}\r\ncontent-type: {ctype}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).into_bytes().into_boxed_slice(),
+                )
+            };
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", l.local_addr().unwrap());
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                while let Ok((mut c, _)) = l.accept().await {
+                    let mut buf = [0u8; 4096];
+                    let _ = c.read(&mut buf).await;
+                    if reply.is_empty() {
+                        // Took it, and never answers.
+                        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                    }
+                    let _ = c.write_all(reply).await;
+                }
+            });
+            url
+        }
+        let closed = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", l.local_addr().unwrap())
+        };
+        let cases: Vec<(String, Missing)> = vec![
+            (closed, Missing::Asleep),
+            (fake("200 OK", "<!doctype html><title>Wheelhouse</title>").await, Missing::Older),
+            (fake("404 Not Found", "not found").await, Missing::Older),
+            (fake("200 OK", r#"{"v":0,"part":{}}"#).await, Missing::Older),
+            (fake("401 Unauthorized", r#"{"error":"a request sent \u001b[2Jtwice\u202e"}"#).await, Missing::Refused("a request sent [2Jtwice".into())),
+            (fake("503 Service Unavailable", r#"{"error":"busy making another recap"}"#).await, Missing::Busy),
+            (fake("200 OK", r#"{"v":1,"part":{"reviews":{"posted":-1}}}"#).await, Missing::Unreadable),
+            (fake("200 OK", "{\"v\":1,\"part\":").await, Missing::Older),
+            (fake("", "").await, Missing::NoAnswer),
+        ];
+        for (url, want) in cases {
+            crate::fleet::store::peer_put(studio.lock().store.conn(), &crate::fleet::store::Peer { node: "mbp".into(), url, ..Default::default() }).unwrap();
+            let asking = crate::fleet::recap::ask_all(&studio, &since, &until, std::time::Duration::from_millis(800));
+            let got = asking.parts(&studio, tokio::time::Instant::now() + std::time::Duration::from_secs(5)).await;
+            assert_eq!(got.len(), 1);
+            assert_eq!(got[0].part.as_ref().err(), Some(&want), "{:?}", got[0].part.as_ref().map(|_| "a part"));
+            assert_eq!(got[0].name, "mbp", "its node id when it said no name");
+        }
+        // Silent past the wait: not ready yet, though it may still answer.
+        crate::fleet::store::peer_put(studio.lock().store.conn(), &crate::fleet::store::Peer { node: "mbp".into(), url: fake("", "").await, ..Default::default() }).unwrap();
+        let asking = crate::fleet::recap::ask_all(&studio, &since, &until, std::time::Duration::from_secs(10));
+        let t = std::time::Instant::now();
+        let got = asking.parts(&studio, tokio::time::Instant::now() + std::time::Duration::from_millis(300)).await;
+        assert!(t.elapsed() < std::time::Duration::from_secs(2), "the recap doesn't wait out the peer");
+        assert_eq!(got[0].part.as_ref().err(), Some(&Missing::NotReady));
+        // A window too long: not asked, said.
+        let got = crate::fleet::recap::ask_all(&studio, "2026-01-01T00:00:00Z", "2026-12-01T00:00:00Z", std::time::Duration::from_secs(1))
+            .parts(&studio, tokio::time::Instant::now() + std::time::Duration::from_secs(1))
+            .await;
+        assert_eq!(got[0].part.as_ref().err(), Some(&Missing::TooLong));
+    }
 }
 
 #[cfg(test)]
