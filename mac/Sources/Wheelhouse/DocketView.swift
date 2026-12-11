@@ -1831,7 +1831,7 @@ struct PenAskAlert: ViewModifier {
     func body(content: Content) -> some View {
         content.alert(title, isPresented: shown, presenting: nav.penAsk) { p in
             Button("Cancel", role: .cancel) {}
-            Button("Hand to \(macName(p.to)) Anyway", role: .destructive) { Task { _ = await store.handPen(p.docket, to: p.to, force: true) } }
+            Button("Hand to \(macName(p.to)) anyway", role: .destructive) { Task { _ = await store.handPen(p.docket, to: p.to, force: true) } }
         } message: { p in
             Text(Self.words(p))
         }
