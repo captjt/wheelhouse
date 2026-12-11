@@ -52,12 +52,65 @@ fn branch_for(docket: &str, n: usize) -> String {
 }
 
 fn pen_dir() -> PathBuf {
+    // Tests run side by side in one process, and some point WH_STATE at a
+    // folder of their own for a moment, then remove it: the pen's files
+    // keep to one folder of the process's.
+    if cfg!(test) {
+        return std::env::temp_dir().join(format!("wh-test-pen-{}", std::process::id()));
+    }
     crate::paths::state_dir().join("pen")
 }
 
-/// Where this hub keeps the bundle of a docket it handed off, to serve.
-pub fn bundle_path(docket: &str) -> PathBuf {
-    pen_dir().join(format!("{docket}.bundle"))
+/// Where this hub keeps the bundle of a docket it handed off, to serve:
+/// named by its hash, so a bundle made for a give that lost a race never
+/// stands in for the one the pen entry names.
+pub fn bundle_path(docket: &str, sha256: &str) -> PathBuf {
+    pen_dir().join(format!("{docket}.{sha256}.bundle"))
+}
+
+/// A name no other bundling or check running now has: for a scratch file.
+fn scratch(docket: &str, what: &str) -> PathBuf {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    pen_dir().join(format!("{docket}.{}-{n}.{what}", std::process::id()))
+}
+
+/// Forget the bundles of `docket` this hub handed off before, all but
+/// `keep`'s: only the last pen's is ever served. By the hashes its own pen
+/// entries name, so nothing another hub keeps beside it is touched.
+pub fn forget_bundles(core: &Core, docket: &str, keep: Option<&str>) {
+    let Some(me) = core.fleet.node() else { return };
+    let seqs: Vec<i64> = core
+        .store
+        .conn()
+        .prepare("SELECT seq FROM entries WHERE docket = ?1 AND node = ?2 AND kind = ?3")
+        .and_then(|mut st| st.query_map(rusqlite::params![docket, me, crate::record::fold::PEN], |r| r.get(0))?.collect())
+        .unwrap_or_default();
+    for seq in seqs {
+        if let Some(sha) = pen_work(core, docket, seq).and_then(|m| m.sha256)
+            && Some(sha.as_str()) != keep
+        {
+            let _ = std::fs::remove_file(bundle_path(docket, &sha));
+        }
+    }
+}
+
+/// A bundle made for a pen that wasn't written (refused, or the pen moved
+/// meanwhile): gone, unless a pen of this hub's names the same bytes.
+pub fn discard(core: &Core, docket: &str, m: &Meta) {
+    let Some(sha) = m.sha256.as_deref() else { return };
+    let me = core.fleet.node().unwrap_or_default();
+    let named = core
+        .store
+        .conn()
+        .prepare("SELECT seq FROM entries WHERE docket = ?1 AND node = ?2 AND kind = ?3")
+        .and_then(|mut st| st.query_map(rusqlite::params![docket, me, crate::record::fold::PEN], |r| r.get::<_, i64>(0))?.collect::<Result<Vec<_>, _>>())
+        .unwrap_or_default()
+        .into_iter()
+        .any(|seq| pen_work(core, docket, seq).and_then(|w| w.sha256).as_deref() == Some(sha));
+    if !named {
+        let _ = std::fs::remove_file(bundle_path(docket, sha));
+    }
 }
 
 /// Run git in `dir`, hooks off, asking nothing, with `env`: its output, or
@@ -177,7 +230,7 @@ pub async fn pack(docket: &str, dir: &Path) -> Result<Option<Meta>> {
     std::fs::create_dir_all(pen_dir())?;
     // The changes not committed, as a commit on top of HEAD, through an
     // index of its own: the worktree's own index and files stay as they are.
-    let tree = tree_now(&top, &pen_dir().join(format!("{docket}.index"))).await.context("reading the changes not committed")?;
+    let tree = tree_now(&top, &scratch(docket, "index")).await.context("reading the changes not committed")?;
     let head_tree = git(&top, &["rev-parse", "HEAD^{tree}"]).await?;
     let ident =
         [("GIT_AUTHOR_NAME", "Wheelhouse"), ("GIT_AUTHOR_EMAIL", "wheelhouse@localhost"), ("GIT_COMMITTER_NAME", "Wheelhouse"), ("GIT_COMMITTER_EMAIL", "wheelhouse@localhost")];
@@ -187,20 +240,26 @@ pub async fn pack(docket: &str, dir: &Path) -> Result<Option<Meta>> {
         git_env(&top, &["commit-tree", "--no-gpg-sign", &tree, "-p", &head, "-m", &format!("{docket}: changes not committed, handed over with the pen")], &ident).await?
     };
     let r = work_ref(docket);
-    let file = bundle_path(docket);
-    let _ = std::fs::remove_file(&file);
+    let file = scratch(docket, "bundle.tmp");
     git(&top, &["update-ref", &r, &tip]).await?;
     let made = git(&top, &["bundle", "create", "-q", &file.to_string_lossy(), &r, "--not", "--remotes"]).await;
     let _ = git(&top, &["update-ref", "-d", &r]).await;
     let (sha256, bytes) = match made {
         Ok(_) if file.is_file() => {
-            let bytes = std::fs::metadata(&file)?.len();
-            if bytes > BUNDLE_MAX {
+            let kept = (|| {
+                let bytes = std::fs::metadata(&file)?.len();
+                if bytes > BUNDLE_MAX {
+                    bail!("{docket}'s work not pushed is {} MB, over {} MB: push its branch first, then pass the pen", bytes >> 20, BUNDLE_MAX >> 20);
+                }
+                use sha2::Digest;
+                let sha = crate::record::hex::encode(&sha2::Sha256::digest(std::fs::read(&file)?));
+                std::fs::rename(&file, bundle_path(docket, &sha))?;
+                Ok((Some(sha), bytes))
+            })();
+            if kept.is_err() {
                 let _ = std::fs::remove_file(&file);
-                bail!("{docket}'s work not pushed is {} MB, over {} MB: push its branch first, then pass the pen", bytes >> 20, BUNDLE_MAX >> 20);
             }
-            use sha2::Digest;
-            (Some(crate::record::hex::encode(&sha2::Sha256::digest(std::fs::read(&file)?))), bytes)
+            kept?
         }
         // Everything is on a remote already: nothing to carry but where it is.
         Err(e) if format!("{e:#}").contains("empty bundle") => (None, 0),
@@ -303,8 +362,7 @@ pub async fn receive(shared: &Shared, from: &str, docket: &str, m: &Meta) -> Res
         None => clone_of(shared, &m.repo).await.ok_or_else(|| anyhow!("this Mac has no clone of {} it knows of: open it here once, then wh pen work {docket} --retry", m.repo))?,
     };
     std::fs::create_dir_all(pen_dir())?;
-    let file = pen_dir().join(format!("{docket}.from-{from}.bundle"));
-    let _ = std::fs::remove_file(&file);
+    let file = scratch(docket, &format!("from-{from}.bundle"));
     if let Some(sha) = &m.sha256 {
         let req = super::follow::request(shared, from, "GET", &format!("/fleet/v1/pen/{docket}/work"), None)?.timeout(FETCH_DEADLINE);
         let resp = req.send().await.with_context(|| format!("fetching {docket}'s work from {from}"))?;
@@ -360,8 +418,7 @@ async fn fetch_in(clone: &Path, docket: &str, file: &Path, m: &Meta) -> Result<(
     let mine = took_ref(docket);
     let common = PathBuf::from(git(clone, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).await?);
     if m.sha256.is_some() {
-        let tmp = pen_dir().join(format!("{docket}.tmp.git"));
-        let _ = std::fs::remove_dir_all(&tmp);
+        let tmp = scratch(docket, "tmp.git");
         std::fs::create_dir_all(&tmp)?;
         let checked = async {
             git(&tmp, &["init", "--bare", "-q"]).await?;
@@ -425,7 +482,7 @@ async fn put_back(w: &Path, docket: &str, g: &Noted, m: &Meta) -> Result<Option<
         return Ok(None);
     }
     let Ok(was) = git(w, &["rev-parse", "--verify", &format!("{}^{{tree}}", g.tip)]).await else { return Ok(None) };
-    if tree_now(w, &pen_dir().join(format!("{docket}.back.index"))).await? != was {
+    if tree_now(w, &scratch(docket, "index")).await? != was {
         return Ok(None);
     }
     // Only forward: the work coming back is on top of what left.
@@ -484,7 +541,8 @@ pub fn handed(core: &Core, docket: &str, to: &str) -> Option<(PathBuf, String, u
     let st = core.store.state(docket).ok().flatten()?;
     let pen = st.pen.as_ref().filter(|p| p.to == to && p.from == me)?;
     let m = pen_work(core, docket, pen.seq)?;
-    Some((bundle_path(docket), m.sha256?, m.bytes))
+    let sha = m.sha256?;
+    Some((bundle_path(docket, &sha), sha, m.bytes))
 }
 
 /// The bundle at `file`, only when it's the one its pen entry names.
@@ -664,6 +722,11 @@ pub async fn retry_now(shared: &Shared, docket: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    /// Where the bundle `m` names is kept (none, when there's nothing to carry).
+    fn file_of(d: &str, m: &Meta) -> PathBuf {
+        bundle_path(d, m.sha256.as_deref().unwrap_or("none"))
+    }
+
     fn sh(dir: &Path, args: &[&str]) -> String {
         let out = std::process::Command::new("git")
             .arg("-C")
@@ -729,7 +792,7 @@ mod tests {
         // A branch of that name with work of its own on the taker: never moved.
         sh(&b, &["branch", "wh/D-9001"]);
         let kept = sh(&b, &["rev-parse", "wh/D-9001"]);
-        let (path, branch, _) = take_in(&b, d, &bundle_path(d), &meta(&m), None).await.unwrap();
+        let (path, branch, _) = take_in(&b, d, &file_of(d, &m), &meta(&m), None).await.unwrap();
         assert_eq!(branch, "wh/D-9001-2");
         assert_eq!(sh(&b, &["rev-parse", "wh/D-9001"]), kept);
         assert_eq!(path, root.join(format!("b-{d}")));
@@ -757,7 +820,7 @@ mod tests {
         sh(&a, &["commit", "-q", "-m", "two"]);
         let m = pack(d, &a).await.unwrap().unwrap();
         assert!(!m.snapshot && m.head == m.tip);
-        let file = bundle_path(d);
+        let file = file_of(d, &m);
         let heads = |b: &Path| sh(b, &["for-each-ref", "--format=%(refname)"]);
         let before = heads(&b);
         // Another tip than the record's: refused, nothing made.
@@ -785,12 +848,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn two_bundlings_of_one_docket_keep_each_its_own_file() {
+        // A give and an ask bundling at once: each file is the one its hash
+        // names, so whichever pen is written serves its own bundle.
+        let (root, a, _b) = repos("twice");
+        let d = "D-9007";
+        std::fs::write(a.join("x"), "1\none\n").unwrap();
+        let (one, two) = {
+            let one = pack(d, &a).await.unwrap().unwrap();
+            std::fs::write(a.join("x"), "1\ntwo\n").unwrap();
+            (one, pack(d, &a).await.unwrap().unwrap())
+        };
+        assert_ne!(one.sha256, two.sha256);
+        for m in [&one, &two] {
+            let sha = m.sha256.clone().unwrap();
+            assert!(read_handed(&(bundle_path(d, &sha), sha, m.bytes)).is_some(), "each bundle is as its hash says");
+        }
+        for m in [&one, &two] {
+            let _ = std::fs::remove_file(file_of(d, m));
+        }
+        // No scratch index or bundle is left behind.
+        let left: Vec<String> = std::fs::read_dir(pen_dir()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.starts_with("D-9007.")).collect();
+        assert!(left.is_empty(), "{left:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
     async fn work_all_pushed_carries_no_bundle_and_too_much_stays() {
         let (root, a, b) = repos("pushed");
         let d = "D-9003";
         let m = pack(d, &a).await.unwrap().unwrap();
         assert_eq!((m.sha256.is_none(), m.bytes, m.snapshot), (true, 0, false));
-        let (path, _, _) = take_in(&b, d, &bundle_path(d), &meta(&m), None).await.unwrap();
+        let (path, _, _) = take_in(&b, d, &file_of(d, &m), &meta(&m), None).await.unwrap();
         assert_eq!(sh(&path, &["rev-parse", "HEAD"]), m.head);
         // Over the cap: the pen stays, and says to push.
         let mut x: Vec<u8> = Vec::new();
@@ -803,7 +892,10 @@ mod tests {
         std::fs::write(a.join("big"), &x).unwrap();
         let e = pack("D-9004", &a).await.unwrap_err();
         assert!(format!("{e:#}").contains("push its branch first"), "{e:#}");
-        assert!(!bundle_path("D-9004").exists());
+        assert!(
+            std::fs::read_dir(pen_dir()).map(|d| d.flatten().all(|e| !e.file_name().to_string_lossy().starts_with("D-9004."))).unwrap_or(true),
+            "nothing of the bundle over the cap is kept"
+        );
         // Not a repo: no work to carry.
         assert!(pack("D-9005", &root).await.unwrap().is_none());
         let _ = std::fs::remove_dir_all(&root);
@@ -837,13 +929,13 @@ mod tests {
         };
         let g = gave(&gave_m, &a);
         // On b: taken in, worked on (a commit, a change, a file gone), given back.
-        let (bw, _, _) = take_in(&b, d, &bundle_path(d), &meta(&gave_m), None).await.unwrap();
+        let (bw, _, _) = take_in(&b, d, &file_of(d, &gave_m), &meta(&gave_m), None).await.unwrap();
         sh(&bw, &["add", "-A"]);
         sh(&bw, &["commit", "-q", "-m", "three"]);
         std::fs::write(bw.join("x"), "1\nchanged on b\n").unwrap();
         std::fs::remove_file(bw.join("y")).unwrap();
         let back_m = pack(d, &bw).await.unwrap().unwrap();
-        let file = bundle_path(d);
+        let file = file_of(d, &back_m);
         // a, touched since it left: left alone, and a fresh one made.
         std::fs::write(a.join("x"), "1\nchanged on a, again\n").unwrap();
         let (p, _, inplace) = take_in(&a, d, &file, &meta(&back_m), Some(&g)).await.unwrap();

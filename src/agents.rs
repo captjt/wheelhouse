@@ -53,6 +53,11 @@ pub struct Tracked {
 }
 
 impl Tracked {
+    /// Gone from its pane, waiting out its grace before it's released.
+    pub fn gone(&self) -> bool {
+        self.missing_since.is_some()
+    }
+
     fn on(docket: &str, app: &str, session: Option<String>) -> Self {
         Tracked {
             docket: docket.to_string(),

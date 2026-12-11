@@ -2625,7 +2625,9 @@ mod fleet_tests {
             );
             crate::agents::reconcile(&mut core, ["b1".to_string()]);
             let d = crate::agents::docket_of(&core, "b1").expect("the agent's docket");
-            core.mirror.apply_pane_status("s1", "b1", Vec::new(), None, None);
+            // Its pane closed: no agent at work on it here (an ask is
+            // refused while one is).
+            core.mirror.panes.remove("b1");
             crate::agents::reconcile(&mut core, ["b1".to_string()]);
             d
         };
@@ -2707,7 +2709,7 @@ mod fleet_tests {
             assert!(get(format!("/fleet/v1/pen/{x}/work")).await.is_err(), "{x}");
         }
         assert!(call_raw(&mbp, "studio", "GET", &format!("/fleet/v1/pen/{d}/work"), None, 1 << 20).await.is_err(), "studio handed nothing");
-        let file = crate::fleet::work::bundle_path(&d);
+        let file = crate::fleet::work::handed(&mbp.lock(), &d, "studio").expect("handed to the studio").0;
         let real = std::fs::read(&file).unwrap();
         std::fs::write(&file, b"not the bundle").unwrap();
         assert!(get(format!("/fleet/v1/pen/{d}/work")).await.is_err(), "a bundle its entry doesn't name");
@@ -2898,6 +2900,10 @@ mod fleet_tests {
             assert_eq!(st, StatusCode::CONFLICT);
             assert_eq!(v["agents"].as_array().map(Vec::len), Some(1), "{v}");
         }
+        // Asked for from the studio: never taken from under the agent.
+        let (_, why) = pen::ask(&studio, &ad).await.unwrap_err();
+        assert!(why.contains(&format!("at work on {ad} on mbp")) && why.contains("give the pen from mbp"), "{why}");
+        assert_eq!(pens(&mbp, &ad), 0);
         let (s, why) = pen::give(&mbp, &ad, None, false, false).await.unwrap_err();
         assert!(s == StatusCode::CONFLICT && why.contains("--force") && why.contains(&format!("on {ad} here")), "{why}");
         assert_eq!(pens(&mbp, &ad), 0);
