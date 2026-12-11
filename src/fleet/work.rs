@@ -512,6 +512,9 @@ async fn put_back(w: &Path, docket: &str, g: &Noted, m: &Meta) -> Result<Option<
 /// of this Mac's own naming: never a folder or a branch that's there (an
 /// existing one, unpushed work on it perhaps, is never moved).
 async fn place_fresh(clone: &Path, docket: &str, m: &Meta) -> Result<(PathBuf, String)> {
+    if let Some(found) = made_before(clone, docket, m).await {
+        return Ok(found);
+    }
     let mut n = 1;
     let branch = loop {
         let b = branch_for(docket, n);
@@ -546,6 +549,29 @@ async fn place_fresh(clone: &Path, docket: &str, m: &Meta) -> Result<(PathBuf, S
         }
     }
     Ok((path, branch))
+}
+
+/// A worktree a try before this one made for exactly this work, then
+/// stopped before keeping where (the hub stopped, say): beside `clone`,
+/// named for `docket`, on one of its `wh/` branches, at the head the work
+/// names, its files exactly the work's. Taken as it is, so no second one
+/// is made. Anything else of that name is left alone.
+async fn made_before(clone: &Path, docket: &str, m: &Meta) -> Option<(PathBuf, String)> {
+    let name = clone.file_name()?.to_str()?;
+    let parent = clone.parent()?.canonicalize().ok()?;
+    let tip_tree = git(clone, &["rev-parse", "--verify", &format!("{}^{{tree}}", m.tip)]).await.ok()?;
+    let list = git(clone, &["worktree", "list", "--porcelain"]).await.ok()?;
+    for block in list.split("\n\n") {
+        let field = |k: &str| block.lines().find_map(|l| l.strip_prefix(k)).map(str::to_string);
+        let (Some(path), Some(head), Some(branch)) = (field("worktree "), field("HEAD "), field("branch refs/heads/")) else { continue };
+        let Ok(path) = PathBuf::from(path).canonicalize() else { continue };
+        let ours = (1..=20).any(|n| branch == branch_for(docket, n))
+            && (1..=20).any(|i| path == parent.join(if i == 1 { format!("{name}-{docket}") } else { format!("{name}-{docket}-{i}") }));
+        if ours && head == m.head && tree_now(&path, &scratch(docket, "index")).await.ok().as_deref() == Some(tip_tree.as_str()) {
+            return Some((path, branch));
+        }
+    }
+    None
 }
 
 /// The bundle this hub handed `to` with `docket`'s pen: only when its last
@@ -880,6 +906,27 @@ mod tests {
         assert_eq!(branch, "wh/D-9002");
         assert_eq!(sh(&path, &["rev-parse", "HEAD"]), m.tip);
         assert!(sh(&b, &["for-each-ref", "refs/heads/evil"]).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_worktree_a_stopped_try_made_is_taken_as_it_is() {
+        // A try made the worktree, then the hub stopped before keeping
+        // where: the next try takes that one, exactly the work, and makes
+        // no second; touched since, it's left alone and a fresh one made.
+        let (root, a, b) = repos("again");
+        let d = "D-9008";
+        std::fs::write(a.join("x"), "1\nnot committed\n").unwrap();
+        let m = pack(d, &a).await.unwrap().unwrap();
+        let (p1, b1, _) = take_in(&b, d, &file_of(d, &m), &meta(&m), None).await.unwrap();
+        let (p2, b2, _) = take_in(&b, d, &file_of(d, &m), &meta(&m), None).await.unwrap();
+        assert_eq!((p2.canonicalize().unwrap(), b2.as_str()), (p1.canonicalize().unwrap(), b1.as_str()), "taken as it is");
+        assert_eq!(sh(&b, &["worktree", "list", "--porcelain"]).matches("\nworktree ").count(), 1, "no second worktree");
+        std::fs::write(p1.join("x"), "1\nworked on since\n").unwrap();
+        let (p3, b3, _) = take_in(&b, d, &file_of(d, &m), &meta(&m), None).await.unwrap();
+        assert!(p3 != p1 && b3 == format!("wh/{d}-2"), "{p3:?} {b3}");
+        assert_eq!(std::fs::read_to_string(p1.join("x")).unwrap(), "1\nworked on since\n", "left alone");
+        let _ = std::fs::remove_file(file_of(d, &m));
         let _ = std::fs::remove_dir_all(&root);
     }
 
