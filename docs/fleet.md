@@ -6,8 +6,9 @@ design, and what's built of it: node ids and docket prefixes (phase
 2), pairing two hubs, each following the other, read only (phase 3),
 memory from either Mac (phase 4), one Inbox and answers across Macs, with
 the phone through one of them (phase 5), the pen, which moves the
-writing of one docket, its work with it (phase 6), and Review and Build's
-intake on either Mac, moved by hand (phase 7). A third Mac comes later. The user's guide is on
+writing of one docket, its work with it (phase 6), Review and Build's
+intake on either Mac, moved by hand (phase 7), and one app on the phone
+(phase 8). A third Mac comes later. The user's guide is on
 getwheelhouse.dev, under "Two Macs" (`site/src/content/docs/fleet/`).
 
 Until a Mac's hub has its own node id and prefix, don't start a hub there:
@@ -718,8 +719,8 @@ a notification or a push (each ask is said once, by its prompt's time).
 
 Presence never moves work, asks or controllers (those move by hand: see
 "Controllers on either Mac", which reads what each Mac says it runs from
-presence), and never refuses a call by itself: an answer, a note or a message to a peer
-is always tried, and a peer that doesn't connect within 3 seconds is
+presence), and never refuses a call by itself: an answer, a note or a
+message to a peer is always tried, and a peer that doesn't connect within 3 seconds is
 taken as asleep. Presence only words the failure ("studio is asleep, or
 off the network (last heard 4 min ago): nothing was sent"). A peer that
 took the request and then didn't answer, or broke off, is never said to
@@ -1388,8 +1389,8 @@ forward again reads them.
 ## What isn't built yet
 
 Controllers moving by themselves (they move by hand: see "Controllers on
-either Mac"); a third Mac; relaying (a Mac serves only what it wrote); taking a node or key out
-with `purge` (refused for now; `revoke` works); and the `after` field.
+either Mac"); a third Mac; relaying (a Mac serves only what it wrote);
+taking a node or key out with `purge` (refused for now; `revoke` works); and the `after` field.
 
 A teammate who joins a Teams workspace later with a handle equal to a
 node id is read by docket shape everywhere it matters (the fold, the apps,
