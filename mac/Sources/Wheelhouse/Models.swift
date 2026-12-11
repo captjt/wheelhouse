@@ -1267,6 +1267,22 @@ func macName(_ node: String) -> String {
     return f.uppercased() + node.dropFirst()
 }
 
+/// A `pen` entry, said plainly (docs/record.md): what was done with the pen,
+/// after who did it. `hub` when the fleet log brought it home, not a person.
+/// Display only; anything not a string reads as missing.
+func penSaid(_ data: JSON) -> (hub: Bool, text: String) {
+    // Strings only: `str` would read a number as one.
+    func s(_ j: JSON) -> String? { if case let .string(v) = j { return v } else { return nil } }
+    let req = data["request"]
+    let to = macName(s(data["to"]) ?? "")
+    if s(req["how"]) == "reclaim" {
+        return (true, "brought the pen home to \(to): the fleet log revoked \(macName(s(req["revoked"]) ?? ""))")
+    }
+    let w = data["work"]
+    let work = w.object != nil ? ", with its work on \(s(w["branch"]).flatMap { $0.isEmpty ? nil : $0 } ?? "its branch")\(w["snapshot"].bool ? " and changes not committed" : "")" : ""
+    return (false, "\(s(req["how"]) == "ask" ? "asked for the pen on \(to)" : "handed the pen to \(to)")\(work)")
+}
+
 /// Agents at work on a docket here when you hand its pen: whether to hand it anyway.
 struct PenAsk: Identifiable, Hashable {
     let docket: String

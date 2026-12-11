@@ -83,7 +83,7 @@ import { BuildIt, BuildPanel } from "./Builds";
 import { IconExternal } from "./icons";
 import { LinearChip, LinearModal } from "./Linear";
 import { get, post } from "./api";
-import { macName, penAway } from "./fleet";
+import { macName, penAway, penSaid } from "./fleet";
 import { useHandPen } from "./Pen";
 import { IconIssue, IconPR } from "./icons";
 import { useToast } from "./ui";
@@ -2124,6 +2124,9 @@ function ActivityLine({
         return comment(hubA, "rex-inbox", "delivered a message", e.body || "");
       if (e.actor.type === "agent")
         return comment(app, agent, "noted", e.body || "");
+      // Where a docket's work went, which the hub wrote down itself: never yours.
+      // (A note relayed from another Mac carries `by`, and stays whoever wrote it.)
+      if (e.actor.type === "hub" && data.via === "pen") return comment(hubA, "Wheelhouse", "noted", e.body || "");
       return comment(you, youName, "noted", e.body || "", "you");
     case "turn":
       if (!e.body)
@@ -2601,6 +2604,13 @@ function ActivityLine({
         </>,
         data.verdict === "pass" ? "approved" : "error",
       );
+    }
+    case "pen": {
+      // Who writes the docket from here on (docs/record.md, `pen`).
+      const said = penSaid(data);
+      return said.hub
+        ? sys(hubA, <><b>Wheelhouse</b> {said.text}</>)
+        : sys(you, <><b>{youName}</b> {said.text}</>);
     }
     default:
       return sys(

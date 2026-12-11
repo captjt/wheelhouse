@@ -222,6 +222,9 @@ struct ActivityRow: View {
             }
             if data["via"].str == "message" { return .comment(.hub, "rex-inbox", "delivered a message", e.body ?? "", nil) }
             if e.actorType == "agent" { return .comment(app, agent, "noted", e.body ?? "", nil) }
+            // Where a docket's work went, which the hub wrote down itself: never yours.
+            // (A note relayed from another Mac carries `by`, and stays whoever wrote it.)
+            if e.actorType == "hub", data["via"].str == "pen" { return .comment(.hub, "Wheelhouse", "noted", e.body ?? "", nil) }
             return .comment(you, youName, "noted", e.body ?? "", mate == nil ? "you" : nil)
         case "turn":
             guard let b = e.body, !b.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -320,6 +323,10 @@ struct ActivityRow: View {
             return .file(writerAvatar, writer, e.body ?? data["name"].str ?? "a file", data["group"].str)
         case "release":
             return sys(.hub, [.b("Wheelhouse"), .t(" saw the session end: \(data["reason"].str ?? "released")")])
+        case "pen":
+            // Who writes the docket from here on (docs/record.md, `pen`).
+            let said = penSaid(data)
+            return said.hub ? sys(.hub, [.b("Wheelhouse"), .t(" \(said.text)")]) : sys(you, [.b(youName), .t(" \(said.text)")])
         default:
             return sys(.hub, [.t("\(e.kind)\(e.body.map { ": \($0)" } ?? "")")])
         }

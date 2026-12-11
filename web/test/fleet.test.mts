@@ -1,7 +1,7 @@
 // Docket ids and this hub's own (src/fleet.ts, mirroring src/fleet.rs).
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { docketNumber, isFleetDocket, isOwnDocket, macName, ownPrefix, parseDocketId, penAway, setFleet } from "../src/fleet.ts";
+import { docketNumber, isFleetDocket, isOwnDocket, macName, ownPrefix, parseDocketId, penAway, penSaid, setFleet } from "../src/fleet.ts";
 import { docketRefAt, docketRefStart } from "../src/markdown.ts";
 import { mateOf, wordlessAsk, type Live } from "../src/api.ts";
 
@@ -101,4 +101,28 @@ test("a docket is written elsewhere only when the hub says its pen is on another
   assert.equal(penAway({ writer: null, written_here: false }), null);
   assert.equal(macName("studio"), "Studio");
   assert.equal(macName(""), "The other Mac");
+});
+
+test("a pen entry says who moved the pen, where, and what went with it", () => {
+  const work = { branch: "feat/pen", snapshot: true, sha256: "x", bytes: 1 };
+  assert.deepEqual(penSaid({ to: "studio", request: { by: "you", on: "mbp", how: "give" }, work }), {
+    hub: false,
+    text: "handed the pen to Studio, with its work on feat/pen and changes not committed",
+  });
+  assert.deepEqual(penSaid({ to: "studio", request: { how: "ask", on: "studio" }, work: { branch: "wh/D-6", snapshot: false } }), {
+    hub: false,
+    text: "asked for the pen on Studio, with its work on wh/D-6",
+  });
+  assert.deepEqual(penSaid({ to: "mbp", request: { how: "give" } }), { hub: false, text: "handed the pen to Mbp" });
+  assert.deepEqual(penSaid({ to: "mbp", request: { by: "fleet log", how: "reclaim", revoked: "studio", log: 4 } }), {
+    hub: true,
+    text: "brought the pen home to Mbp: the fleet log revoked Studio",
+  });
+  // A peer's bytes: anything out of shape reads as missing, never throws.
+  for (const bad of [null, undefined, 7, "pen", [], { to: 3, request: "give", work: { branch: { x: 1 }, snapshot: "yes" } }]) {
+    const said = penSaid(bad);
+    assert.equal(said.hub, false);
+    assert.match(said.text, /^handed the pen to The other Mac/);
+  }
+  assert.equal(penSaid({ to: "s", work: { branch: 5, snapshot: "true" } }).text, "handed the pen to S, with its work on its branch");
 });

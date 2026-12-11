@@ -56,6 +56,23 @@ export function penAway(d: { writer?: string | null; written_here?: boolean }): 
 /** A node's name to show: `studio` is `Studio`. Display only. */
 export const macName = (node: string): string => (node ? node[0].toUpperCase() + node.slice(1) : "The other Mac");
 
+const str = (v: unknown): string => (typeof v === "string" ? v : "");
+
+/**
+ * A `pen` entry, said plainly (docs/record.md): what was done with the pen,
+ * after who did it. `hub` when the fleet log brought it home, not a person.
+ * Display only; anything not a string reads as missing.
+ */
+export function penSaid(data: unknown): { hub: boolean; text: string } {
+  const d = (data && typeof data === "object" ? data : {}) as Record<string, unknown>;
+  const req = (d.request && typeof d.request === "object" ? d.request : {}) as Record<string, unknown>;
+  const to = macName(str(d.to));
+  if (req.how === "reclaim") return { hub: true, text: `brought the pen home to ${to}: the fleet log revoked ${macName(str(req.revoked))}` };
+  const w = (d.work && typeof d.work === "object" ? d.work : null) as Record<string, unknown> | null;
+  const work = w ? `, with its work on ${str(w.branch) || "its branch"}${w.snapshot === true ? " and changes not committed" : ""}` : "";
+  return { hub: false, text: `${req.how === "ask" ? `asked for the pen on ${to}` : `handed the pen to ${to}`}${work}` };
+}
+
 /** A docket's number, for ordering: 12 for `D-12` and `ACME-12`; 0 for anything else. */
 export const docketNumber = (id: unknown): number => parseDocketId(id)?.n ?? 0;
 
