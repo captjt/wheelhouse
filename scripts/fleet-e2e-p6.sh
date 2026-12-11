@@ -42,6 +42,8 @@ until_ "mbp's agent in o/api has no docket" sh -c "curl -fsS $(base mbp)/api/sta
 until_ "the studio's agent in o/api has no docket" sh -c "curl -fsS $(base studio)/api/state | jq -e '.agents[] | select(.block == \"block:agent-pen\") | .docket | startswith(\"S-\")'"
 PD=$(docket_of mbp block:agent-pen)
 api "$(base mbp)/api/dockets/$PD" | jq -e --arg c "$t/mbp/api" '.docket.agents | any(.cwd == $c and .on)' >/dev/null || fail "$PD's agent isn't on it in $t/mbp/api: $(api "$(base mbp)/api/dockets/$PD" | jq -c .docket.agents)"
+# mbp reads its folders' repos every 30 s: now, so the pen can come back to this clone.
+api "$(base mbp)/api/fleet/repos" | jq -e '.repos | tostring | contains("o/api")' >/dev/null || fail "mbp doesn't know its clone of o/api: $(api "$(base mbp)/api/fleet/repos")"
 # The studio reads its folders' repos at start: o/api is one it has a clone of.
 stop studio
 start studio || fail "the studio didn't start again"

@@ -205,7 +205,7 @@ ok "shown on mbp with its node and options; answered from mbp, delivered on the 
 
 api -X POST "$(base studio)/api/settings" -d '{"fleet": {"answer": []}}' >/dev/null || fail "fleet.answer emptied on the studio"
 
-step "pushes through the studio, the phone's origin: mbp's ask pushed there and not on mbp; from mbp while the studio's down; unset, from mbp again"
+step "pushes through the studio, the phone's origin: mbp's ask pushed there and not on mbp, nor while the studio's down; unset, from mbp again"
 # A made-up phone on each: pushes go to a file (WH_PUSH_SINK), never to a push service.
 b64u() { openssl rand "$1" | base64 | tr '+/' '-_' | tr -d '=\n'; }
 phone() { jq -nc --arg e "https://push.invalid/$1" --arg p "$(b64u 65)" --arg a "$(b64u 16)" '{subscription: {endpoint: $e, keys: {p256dh: $p, auth: $a}}, agent: "a test phone"}'; }
@@ -235,11 +235,14 @@ jq -s -e --arg g "mbp:$MD" --arg u "/#/d/$MD" '[.[] | select(.note.tag == $g)][0
 sleep 3
 [ "$(pushed mbp "wh-$MD")" = 0 ] || fail "mbp pushed its ask itself too: $(cat "$t/mbp/pushes.jsonl")"
 [ "$(pushed studio "mbp:$MD")" = 1 ] && [ "$(pushed studio "wh-$MD")" = 0 ] || fail "pushed more than once: $(cat "$t/studio/pushes.jsonl")"
-# The studio down: mbp's next ask comes from mbp's own phone list.
+# The studio down: it relays (phase 8), so the phone has only its app and
+# nothing comes from mbp's own phone list; counted asleep.
 idle_on mbp
 stop studio
 asks_on_mbp "Run the migration?"
-until_ "mbp didn't push its ask itself with the studio down: $(cat "$t/mbp/pushes.jsonl")" sh -c "[ \"\$(jq -s --arg g 'wh-$MD' '[.[] | select(.note.tag == \$g)] | length' $t/mbp/pushes.jsonl)\" = 1 ]"
+until_ "mbp didn't count its push asleep" sh -c "[ \"\$(sqlite3 $t/mbp/state/wheelhouse.db \"SELECT COUNT(*) FROM fleet_writes WHERE via = 'push' AND outcome = 'asleep'\")\" -ge 1 ]"
+sleep 2
+[ "$(pushed mbp "wh-$MD")" = 0 ] || fail "mbp pushed its ask itself with the studio down: $(cat "$t/mbp/pushes.jsonl")"
 start studio || fail "the studio didn't start again"
 [ "$(db mbp "SELECT COUNT(*) FROM fleet_writes WHERE via = 'push' AND outcome = 'sent'")" -ge 1 ] && [ "$(db mbp "SELECT COUNT(*) FROM fleet_writes WHERE via = 'push' AND outcome = 'asleep'")" -ge 1 ] ||
   fail "the pushes aren't counted: $(db mbp "SELECT kind, via, outcome FROM fleet_writes WHERE via = 'push'")"
@@ -249,7 +252,7 @@ for h in mbp studio; do api -X POST "$(base "$h")/api/settings" -d '{"fleet": {"
 until_ "mbp still says pushes go through the studio" sh -c "curl -fsS -H 'x-wheelhouse: 1' $(base mbp)/api/fleet | jq -e '.fleet.in_fleet and .fleet.phone_origin == null'"
 until_ "the studio didn't hear mbp pushes its own again" says_origin studio mbp null
 asks_on_mbp "Tag the release?"
-until_ "mbp didn't push its ask itself once unset: $(cat "$t/mbp/pushes.jsonl")" sh -c "[ \"\$(jq -s --arg g 'wh-$MD' '[.[] | select(.note.tag == \$g)] | length' $t/mbp/pushes.jsonl)\" = 2 ]"
+until_ "mbp didn't push its ask itself once unset: $(cat "$t/mbp/pushes.jsonl")" sh -c "[ \"\$(jq -s --arg g 'wh-$MD' '[.[] | select(.note.tag == \$g)] | length' $t/mbp/pushes.jsonl)\" = 1 ]"
 [ "$(pushed studio "mbp:$MD")" = 1 ] || fail "the studio pushed mbp's ask once unset: $(cat "$t/studio/pushes.jsonl")"
 idle_on mbp
 # As it's run today: unset on both, the phone on mbp's app only, the studio
@@ -263,4 +266,4 @@ jq -s -e --arg g "wh-$SD" '[.[] | select(.note.tag == $g)][0].note.body | contai
 [ ! -s "$t/studio/pushes.jsonl" ] || fail "the studio pushed with no phone on it: $(cat "$t/studio/pushes.jsonl")"
 blocked_on_studio_clear
 api -X POST "$(base studio)/api/settings" -d '{"fleet": {"answer": []}}' >/dev/null || fail "fleet.answer emptied on the studio"
-ok "mbp's ask pushed once, through the studio, tagged and opening its docket there; from mbp with the studio down; unset, each its own again, and mbp pushes the studio's asks as before"
+ok "mbp's ask pushed once, through the studio, tagged and opening its docket there; nothing from mbp with the studio down; unset, each its own again, and mbp pushes the studio's asks as before"

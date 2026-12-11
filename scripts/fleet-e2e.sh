@@ -74,7 +74,7 @@ as() { # name command...
   ${exec_as:+exec} env HOME="$h/home" WH_STATE="$h/state" WH_SOCKET="$(cat "$h/sock")" WH_HTTP="127.0.0.1:$(cat "$h/port")" \
     WH_SETTINGS="$h/settings.json" WH_REX="$here/fake-rex" WH_WORLD="$h/rex.json" \
     WH_REVIEW_CONFIG="$h/none.lua" WH_BUILD_CONFIG="$h/none.lua" WH_BUILD_DATA="$h/build" WH_REVIEW_DATA="$h/review" \
-    WH_PUSH_SINK="$h/pushes.jsonl" "$@"
+    WH_PUSH_SINK="$h/pushes.jsonl" WH_FLEET_WEB="http://127.0.0.1:$(cat "$h/port")" "$@"
 }
 base() { printf 'http://127.0.0.1:%s' "$(cat "$t/$1/port")"; }
 api() { curl -fsS -H 'x-wheelhouse: 1' -H 'content-type: application/json' "$@"; }
