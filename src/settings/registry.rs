@@ -1675,6 +1675,18 @@ pub const REGISTRY: &[Setting] = &[
         env: Some("WH_FLEET_WEB"),
     },
     Setting {
+        key: "hub.mac_name",
+        store: Store::Env("WH_MAC_NAME"),
+        kind: Kind::Text { multiline: false },
+        default: None,
+        label: "Mac's name (tests)",
+        help: "For tests only: the Mac's name a stand-in hub gives its peers and apps in place of this Mac's own. Read from the environment only, and only on a hub with WH_FLEET_WEB set. Leave unset: a hub gives this Mac's name.",
+        section: "Hub",
+        access: Access::ReadOnly,
+        restart: true,
+        env: Some("WH_MAC_NAME"),
+    },
+    Setting {
         key: "hub.review_session",
         store: Store::Env("WH_REVIEW_SESSION"),
         kind: Kind::Text { multiline: false },

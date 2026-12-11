@@ -530,14 +530,17 @@ async fn own_servers(shared: &Shared) -> bool {
         .ok()
         .filter(|o| o.status.success())
         .map(|o| format!("{}.local", String::from_utf8_lossy(&o.stdout).trim()));
-    let name = tokio::process::Command::new("scutil")
-        .args(["--get", "ComputerName"])
-        .output()
-        .await
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| super::link::clean_name(&String::from_utf8_lossy(&o.stdout)))
-        .filter(|n| !n.is_empty());
+    let name = match super::web::test_mac_name() {
+        Some(n) => Some(n),
+        None => tokio::process::Command::new("scutil")
+            .args(["--get", "ComputerName"])
+            .output()
+            .await
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| super::link::clean_name(&String::from_utf8_lossy(&o.stdout)))
+            .filter(|n| !n.is_empty()),
+    };
     let mut core = shared.lock();
     if name.is_some() {
         core.link.computer_name = name;

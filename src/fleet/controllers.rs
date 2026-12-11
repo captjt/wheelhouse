@@ -768,6 +768,14 @@ fn covers(shared: &Shared, c: Ctl) -> Result<(BTreeSet<String>, BTreeSet<String>
     }
 }
 
+/// Why `c` couldn't run here: this Mac's config gives it nothing to do.
+fn nothing_here(c: Ctl) -> String {
+    match c {
+        Ctl::Review => "this Mac's review config names no repos: add them to its review.lua first".into(),
+        Ctl::Build => "this Mac's Build has no intake: give its build.lua a GitHub label (sources.github.label) or Linear teams (sources.linear) first".into(),
+    }
+}
+
 /// A peer's words in a message here: what doesn't show taken out, and cut.
 pub fn clean(s: &str) -> String {
     let mut out: String =
@@ -993,6 +1001,8 @@ pub async fn status(shared: &Shared) -> Value {
             } else {
                 match &covers {
                     Err(e) => json!({ "safe": false, "why": format!("this Mac's config: {e:#}") }),
+                    // Nothing this Mac would run: turning it on here does nothing.
+                    Ok((repos, teams)) if repos.is_empty() && teams.is_empty() => json!({ "safe": false, "why": nothing_here(c) }),
                     Ok((repos, teams)) => match fetch(shared, c, node, repos, teams).await {
                         Ok(v) => {
                             let left = uncovered(c, &v);

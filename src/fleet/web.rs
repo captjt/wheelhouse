@@ -35,6 +35,14 @@ fn test_web() -> Option<String> {
     std::env::var("WH_FLEET_WEB").ok().filter(|v| origin_ok(v, true))
 }
 
+/// For tests only: `WH_MAC_NAME`, the Mac's name a stand-in hub (one with
+/// `WH_FLEET_WEB`) gives in place of this Mac's own, so nothing a test
+/// prints carries it. Ignored on any other hub.
+pub fn test_mac_name() -> Option<String> {
+    test_web()?;
+    std::env::var("WH_MAC_NAME").ok().map(|v| super::link::clean_name(&v)).filter(|n| !n.is_empty())
+}
+
 /// Whether this is a stand-in hub that takes loopback app addresses.
 pub fn loopback_ok() -> bool {
     test_web().is_some()

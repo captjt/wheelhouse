@@ -143,6 +143,11 @@ code=$(try -X POST "$(base studio)/api/settings" -d '{"review": {"enabled": true
 [ "$code" = 409 ] && grep -q "Review is on at mbp" "$t/body" || fail "Settings turned it on at the studio: $code $(cat "$t/body")"
 ok "refused at the CLI and in Settings: $(sed 's/^Error: //' "$t/refused7" | head -1)"
 
+step "phase 7: with no Build intake (no label or teams in build.lua), moving Build here isn't safe, saying why"
+as studio "$wh" fleet controllers >"$t/ctl7" 2>&1 || fail "wh fleet controllers: $(cat "$t/ctl7")"
+grep -q "not safe to move here now: this Mac's Build has no intake: give its build.lua a GitHub label" "$t/ctl7" || fail "wh fleet controllers at the studio: $(cat "$t/ctl7")"
+ok "$(grep -o "not safe to move here now: this Mac's Build has no intake" "$t/ctl7" | head -1)"
+
 step "phase 7: round 1 on mbp, posted once"
 request7
 round7 mbp 1 "$c71"
