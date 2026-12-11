@@ -475,9 +475,9 @@ export function Palette({
       {
         id: "set-runtimes",
         group: "Settings",
-        label: "Runtimes: Herdr, Rex",
+        label: "Runtimes: Rex, Herdr",
         icon: <IconSettings size={15} />,
-        keywords: "settings runtime herdr rex terminal",
+        keywords: "settings runtime rex herdr terminal",
         run: () => go("/settings/runtimes"),
       },
       {

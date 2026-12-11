@@ -38,15 +38,15 @@ enum LiveState: String {
 }
 
 /// The runtime a pane id is in, for people: Herdr's ids start `herdr:`,
-/// Rex's are its own (docs/runtimes.md). Fallback with no pane is Herdr.
+/// Rex's are its own (docs/runtimes.md). Fallback with no pane is Rex, the default.
 func runtimeTitle(block: String?) -> String {
-    guard let block, !block.isEmpty else { return "Herdr" }
+    guard let block, !block.isEmpty else { return "Rex" }
     return block.hasPrefix("herdr:") ? "Herdr" : "Rex"
 }
 
-/// Put Herdr first, then Rex, wherever runtimes are listed.
+/// Put Rex first, then Herdr, wherever runtimes are listed.
 func orderRuntimes(_ rs: [RuntimeLink]) -> [RuntimeLink] {
-    let rank: (String) -> Int = { $0 == "herdr" ? 0 : $0 == "rex" ? 1 : 2 }
+    let rank: (String) -> Int = { $0 == "rex" ? 0 : $0 == "herdr" ? 1 : 2 }
     return rs.sorted { rank($0.name) < rank($1.name) }
 }
 
@@ -249,12 +249,12 @@ struct Docket: Hashable, Identifiable {
     var status: Status { Status(rawValue: j["status"].str ?? "") ?? .todo }
     var proto: String { j["protocol"].str ?? "none" }
     var agent: AgentRef? { j["agent"].object == nil ? nil : AgentRef(j: j["agent"]) }
-    /// Where its agent runs, for people: "Herdr", "Rex". Fallback with no pane is Herdr.
-    var runtime: String { live?.runtime ?? agent?.runtime ?? "Herdr" }
-    /// The Open button's label, following the pane's runtime (Herdr fallback).
+    /// Where its agent runs, for people: "Rex", "Herdr". Fallback with no pane is Rex.
+    var runtime: String { live?.runtime ?? agent?.runtime ?? "Rex" }
+    /// The Open button's label, following the pane's runtime (Rex fallback).
     static func openTitle(for docket: Docket?, block: String? = nil) -> String {
         if let block, !block.isEmpty { return "Open in \(runtimeTitle(block: block))" }
-        return "Open in \(docket?.runtime ?? "Herdr")"
+        return "Open in \(docket?.runtime ?? "Rex")"
     }
     var session: String? { j["session"].text }
     var prompts: Int { j["prompts"].int ?? 0 }
@@ -765,10 +765,10 @@ struct HubState: Hashable {
     }
     /// Where new agents open, for people.
     var spawnRuntime: String { runtimes.first { $0.spawn }?.title ?? "Herdr" }
-    /// The runtimes followed now: "Herdr and Rex".
+    /// The runtimes followed now: "Rex and Herdr".
     var followed: String {
         let on = orderRuntimes(runtimes).filter(\.connected).map(\.title)
-        return on.isEmpty ? "Herdr or Rex" : on.joined(separator: " and ")
+        return on.isEmpty ? "Rex or Herdr" : on.joined(separator: " and ")
     }
     /// Plain-text reason actions are disabled on a stale pane, from `runtimes[].error`.
     func staleReason(for live: Live?) -> String? {
@@ -843,7 +843,7 @@ struct HubState: Hashable {
             return (false, "\(down.title): \(err ?? "connecting")")
         }
         let on = rs.filter(\.connected).map(\.title)
-        // Two fit the sidebar's footer as "Herdr · Rex".
+        // Two fit the sidebar's footer as "Rex · Herdr".
         return on.isEmpty ? (false, "\(spawnRuntime) isn't installed") : (true, on.count > 1 ? on.joined(separator: " · ") : "Following \(on[0])")
     }
     var agents: [Live] { j["agents"].array.map(Live.init) }

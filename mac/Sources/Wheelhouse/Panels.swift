@@ -305,7 +305,7 @@ struct InboxFilter: Equatable {
     static func facets(from items: [InboxItem], tasks: [BuildTask] = []) -> (repos: [String], sessions: [String], runtimes: [String]) {
         let repos = Array(Set(items.compactMap { repo(of: $0, tasks: tasks) })).sorted()
         let sessions = Array(Set(items.compactMap { session(of: $0) })).sorted()
-        let runtimes = Array(Set(items.compactMap { runtime(of: $0) })).sorted()
+        let runtimes = Array(Set(items.compactMap { runtime(of: $0) })).sorted { ($0 == "Rex" ? 0 : 1, $0) < ($1 == "Rex" ? 0 : 1, $1) }
         return (repos, sessions, runtimes)
     }
 }

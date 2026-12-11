@@ -556,7 +556,7 @@ struct SavedViewScreen: View {
                 Menu {
                     Button("Any runtime") { filters.runtime = nil }
                     Divider()
-                    ForEach([("herdr", "Herdr"), ("rex", "Rex")], id: \.0) { raw, label in
+                    ForEach([("rex", "Rex"), ("herdr", "Herdr")], id: \.0) { raw, label in
                         Button {
                             filters.runtime = raw
                         } label: {
@@ -1140,7 +1140,7 @@ struct AgentsScreen: View {
             : Dictionary(grouping: agents) { $0.rexSession.isEmpty ? "—" : $0.rexSession }.map { ($0.key, $0.value) }.sorted { $0.key < $1.key }
         Group {
             if store.state != nil && agents.isEmpty {
-                ContentUnavailableView("No agents running", systemImage: "terminal", description: Text("Every Claude Code, Codex, Antigravity and Pi pane in \(store.state?.followed ?? "Herdr") shows up here, live."))
+                ContentUnavailableView("No agents running", systemImage: "terminal", description: Text("Every Claude Code, Codex, Antigravity and Pi pane in \(store.state?.followed ?? "Rex") shows up here, live."))
             } else {
                 SplitPane {
                     List(selection: Binding<String?>(get: { nav.selected(.agents) }, set: { nav.select($0, in: .agents) })) {
@@ -1167,7 +1167,7 @@ struct AgentsScreen: View {
                 }
             }
         }
-        .navigationSubtitle(agents.isEmpty ? "" : "\(agents.count) in \(store.state?.followed ?? "Herdr")")
+        .navigationSubtitle(agents.isEmpty ? "" : "\(agents.count) in \(store.state?.followed ?? "Rex")")
         .toolbar {
             ToolbarItem {
                 Picker("Group by", selection: $group) {

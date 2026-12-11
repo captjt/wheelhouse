@@ -94,12 +94,12 @@ start_hub
 
 # --- Hosts and their folders ---------------------------------------------------
 
-step "the hosts: this Mac, the Herdr machine and the Rex host"
+step "the hosts: this Mac, the Rex host and the Herdr machine"
 until_ "the Rex host isn't followed" sh -c "curl -fsS -H 'x-wheelhouse: 1' $base/api/hosts | jq -e '.[] | select(.id == \"rex:studio\") | .ready'"
-hosts | jq -e '[.[] | {id, kind, ready}] == [{id: "local", kind: "local", ready: true}, {id: "herdr:dgx", kind: "herdr", ready: true}, {id: "rex:studio", kind: "rex", ready: true}]' >/dev/null ||
+hosts | jq -e '[.[] | {id, kind, ready}] == [{id: "local", kind: "local", ready: true}, {id: "rex:studio", kind: "rex", ready: true}, {id: "herdr:dgx", kind: "herdr", ready: true}]' >/dev/null ||
   fail "the hosts: $(hosts | jq -c '[.[] | {id, kind, ready, note}]')"
 grep -q "following Rex on mac" "$t/hub.log" && fail "the hub follows this Mac as a host of its own"
-ok "local, herdr:dgx and rex:studio, each ready; this Mac, listed as a host in your home, isn't one"
+ok "local, rex:studio and herdr:dgx, each ready; this Mac, listed as a host in your home, isn't one"
 
 step "each host's folders, by browsing"
 browse local "~" | jq -e '.path == "~" and ([.dirs[].name] == ["code"])' >/dev/null || fail "this Mac's home: $(browse local '~')"

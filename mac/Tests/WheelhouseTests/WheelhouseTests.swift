@@ -141,9 +141,9 @@ private func boxes(_ text: String) -> [(Int, Bool)] {
     let rex = Docket(j: try JSON.parse(Data(#"{"id":"D-3","agent":{"block":"block:01a2"},"live":{"block":"block:01a2","runtime":"rex"}}"#.utf8)))
     #expect(rex.runtime == "Rex")
     #expect(Docket.openTitle(for: rex) == "Open in Rex")
-    // Fallback with no pane is Herdr.
-    #expect(Docket(j: .null).runtime == "Herdr")
-    #expect(Docket.openTitle(for: nil) == "Open in Herdr")
+    // Fallback with no pane is Rex, the default.
+    #expect(Docket(j: .null).runtime == "Rex")
+    #expect(Docket.openTitle(for: nil) == "Open in Rex")
     #expect(Docket.openTitle(for: nil, block: "block:01a2") == "Open in Rex")
     #expect(Docket.openTitle(for: nil, block: "herdr:t7") == "Open in Herdr")
 }
@@ -151,18 +151,18 @@ private func boxes(_ text: String) -> [(Int, Bool)] {
 @Test func followsEveryRuntimeAndFlagsLostOnesWithAgents() throws {
     let s = { (json: String) throws in HubState(try JSON.parse(Data(json.utf8))) }
     let both = try s(#"{"rex":{"connected":true},"runtimes":[{"name":"rex","title":"Rex","connected":true,"installed":true,"spawn":true},{"name":"herdr","title":"Herdr","connected":true,"installed":true}]}"#)
-    #expect(both.connection.ok && both.connection.text == "Herdr · Rex")
+    #expect(both.connection.ok && both.connection.text == "Rex · Herdr")
     #expect(both.spawnRuntime == "Rex")
-    #expect(orderRuntimes(both.runtimes).map(\.name) == ["herdr", "rex"])
+    #expect(orderRuntimes(both.runtimes).map(\.name) == ["rex", "herdr"])
     let noHerdr = try s(#"{"runtimes":[{"name":"rex","title":"Rex","connected":true,"installed":true,"spawn":true},{"name":"herdr","title":"Herdr","connected":false,"installed":false,"agents":0}]}"#)
     #expect(noHerdr.connection.ok && noHerdr.connection.text == "Following Rex")
     // Herdr lost with 3 agents while Rex is still spawn+connected: single-line footer with full detail for tooltip.
     let herdrLost = try s(#"{"runtimes":[{"name":"rex","title":"Rex","connected":true,"installed":true,"agents":2,"spawn":true},{"name":"herdr","title":"Herdr","connected":false,"installed":true,"agents":3,"error":"Herdr isn't running"}]}"#)
     #expect(!herdrLost.connection.ok && herdrLost.connection.text == "Herdr lost · 3 agents")
     #expect(herdrLost.lostRuntimes.first?.detail == "Herdr isn't running · 3 agents")
-    // Both lost with agents: names both, Herdr first.
+    // Both lost with agents: names both, Rex first.
     let bothLost = try s(#"{"runtimes":[{"name":"rex","title":"Rex","connected":false,"installed":true,"agents":2,"error":"Rex isn't running","spawn":true},{"name":"herdr","title":"Herdr","connected":false,"installed":true,"agents":1,"error":"Herdr isn't running"}]}"#)
-    #expect(!bothLost.connection.ok && bothLost.connection.text == "Herdr lost · 1 agent; Rex lost · 2 agents")
+    #expect(!bothLost.connection.ok && bothLost.connection.text == "Rex lost · 2 agents; Herdr lost · 1 agent")
     // Spawn runtime down with 0 agents: still flagged.
     let down = try s(#"{"runtimes":[{"name":"rex","title":"Rex","connected":true,"installed":true,"agents":1},{"name":"herdr","title":"Herdr","connected":false,"installed":true,"agents":0,"error":"no core","spawn":true}]}"#)
     #expect(!down.connection.ok && down.connection.text == "Herdr: no core")

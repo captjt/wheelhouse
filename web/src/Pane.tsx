@@ -90,7 +90,7 @@ export function PaneProvider({ children }: { children: ReactNode }) {
 
 export const usePane = () => useContext(Ctx);
 
-/** Quiet stale badge on a pane whose runtime is lost: "Herdr lost" or "Rex lost". */
+/** Quiet stale badge on a pane whose runtime is lost: "Rex lost" or "Herdr lost". */
 export function StaleChip({ live }: { live?: Live | null }) {
   const hub = useHub();
   const badge = staleBadge(live);
@@ -115,7 +115,7 @@ export function NodeChip({ node }: { node?: string | null }) {
   );
 }
 
-/** The pane button: Open in Herdr or Rex (and a peek) on the Mac, View pane anywhere else. */
+/** The pane button: Open in Rex or Herdr (and a peek) on the Mac, View pane anywhere else. */
 export function PaneButton({
   id,
   block,

@@ -144,7 +144,7 @@ struct PaletteOverlay: View {
         out += [
             Command(id: "verify", group: "Record", label: "Verify every docket's record", symbol: "checkmark.shield", keywords: "check chain signatures") { store.verifyAll() },
             Command(id: "settings", group: "Settings", label: "Standing orders and gates", symbol: "list.bullet.clipboard", hint: "⌘,", keywords: "settings preferences gates ask auto pause post") { openSettingsTab("orders") },
-            Command(id: "settings-agents", group: "Settings", label: "Runtimes & Agents: Herdr, Rex, builder, checker", symbol: "person.2", keywords: "settings runtime herdr rex claude codex agy antigravity fix rounds pre-review") { openSettingsTab("agents") },
+            Command(id: "settings-agents", group: "Settings", label: "Runtimes & Agents: Rex, Herdr, builder, checker", symbol: "person.2", keywords: "settings runtime rex herdr claude codex agy antigravity fix rounds pre-review") { openSettingsTab("agents") },
             Command(id: "settings-repos", group: "Settings", label: "Repos: notes, checks, review guide", symbol: "folder", keywords: "settings checks base branch plan notes rules") { openSettingsTab("repos") },
             Command(id: "settings-guides", group: "Settings", label: "Guides and briefs", symbol: "text.book.closed", keywords: "settings guide brief prompt markdown pr style plan format") { openSettingsTab("guides") },
             Command(id: "th-system", group: "Theme", label: "Theme: System", symbol: "circle.lefthalf.filled", keywords: "appearance mode auto") { UserDefaults.standard.set("system", forKey: "theme") },

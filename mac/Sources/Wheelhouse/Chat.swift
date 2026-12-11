@@ -626,7 +626,7 @@ struct PaneSheet: View {
         let state = live?.state
         let several = d?.several == true
         let app = a.map { several ? $0.label : appName($0.app) } ?? appName(d?.agent?.app)
-        let runtime = a?.runtime ?? d?.runtime ?? "Herdr"
+        let runtime = a?.runtime ?? d?.runtime ?? "Rex"
         let staleWhy = store.state?.staleReason(for: live)
         let why: String? = staleWhy ?? (gone ? "\(a.map { several ? $0.label : appName($0.app) } ?? "That agent") left \(id)." : state == .error ? "\(app) stopped with an error." : state == nil ? "The pane isn't open in \(runtime)." : nil)
         let mode = Fleet.compose(state, penAway: d?.penAway)

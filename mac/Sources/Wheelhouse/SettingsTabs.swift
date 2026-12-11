@@ -465,7 +465,7 @@ struct GateRow: View {
 
 // ---- runtimes ----
 
-/// Where new agents open (Herdr or Rex), and whether each runtime is
+/// Where new agents open (Rex or Herdr), and whether each runtime is
 /// followed. The hub follows every one that's installed, whatever this says.
 struct RuntimeSection: View {
     @Environment(SettingsModel.self) private var model

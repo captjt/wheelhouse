@@ -55,7 +55,7 @@ An agent can run on another machine: a **Herdr machine** (one you added
 with `hc machine add`) or a **Rex host** (one in `rex hosts`). New
 docket's Agent mode and Start an agent list them beside This Mac, and
 let you browse that host's folders or type a path there. Wheelhouse
-doesn't add hosts; set them up in Herdr or Rex, and they appear.
+doesn't add hosts; set them up in Rex or Herdr, and they appear.
 
 | | Herdr machine | Rex host |
 | --- | --- | --- |

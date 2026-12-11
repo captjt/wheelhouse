@@ -31,21 +31,21 @@ export const runtimeOf = (block?: string | null): RuntimeName =>
 export const runtimeTitle = (r: RuntimeName): string =>
   r === "herdr" ? "Herdr" : "Rex";
 
-/** Put Herdr first, then Rex, wherever runtimes are listed. */
+/** Put Rex first, then Herdr, wherever runtimes are listed. */
 export function orderRuntimes<T extends { name: RuntimeName }>(
   rs: readonly T[],
 ): T[] {
-  const rank = (n: RuntimeName) => (n === "herdr" ? 0 : n === "rex" ? 1 : 2);
+  const rank = (n: RuntimeName) => (n === "rex" ? 0 : n === "herdr" ? 1 : 2);
   return [...rs].sort((a, b) => rank(a.name) - rank(b.name));
 }
 
-/** Where a docket's agent runs, for people: "Herdr", "Rex". Fallback with no pane is Herdr. */
+/** Where a docket's agent runs, for people: "Rex", "Herdr". Fallback with no pane is Rex, the default. */
 export const paneRuntime = (
   d?: { live?: Live | null; agent?: AgentRef | null } | null,
 ): string => {
   if (d?.live?.runtime) return runtimeTitle(d.live.runtime);
   const block = d?.live?.block || d?.agent?.block;
-  return block ? runtimeTitle(runtimeOf(block)) : "Herdr";
+  return block ? runtimeTitle(runtimeOf(block)) : "Rex";
 };
 
 /** The Open button's label for a pane, following its runtime; Herdr when there's no pane. */
@@ -249,7 +249,7 @@ export function wordlessAsk(
   return `${l.host ? `${macName(l.host)}'s agent` : appName(app ?? l.app)} asks permission; it didn't say for what`;
 }
 
-/** The runtimes the hub follows now, for people: "Herdr and Rex". */
+/** The runtimes the hub follows now, for people: "Rex and Herdr". */
 export const followedRuntimes = (
   s?: { runtimes?: RuntimeLink[] } | null,
 ): string => {
@@ -257,8 +257,8 @@ export const followedRuntimes = (
     ? orderRuntimes(s.runtimes)
         .filter((r) => r.connected)
         .map((r) => r.title)
-    : ["Herdr"];
-  return on.length ? on.join(" and ") : "Herdr or Rex";
+    : ["Rex"];
+  return on.length ? on.join(" and ") : "Rex or Herdr";
 };
 
 /** Where new agents open, for people. */
@@ -1119,7 +1119,7 @@ export function connLine(s: Pick<HubState, "rex" | "runtimes">): {
       text: `${spawnRuntime(s)} isn't installed`,
       title: "Open Settings › Runtime",
     };
-  // Two fit the sidebar's footer as "Herdr · Rex"; the title says it whole.
+  // Two fit the sidebar's footer as "Rex · Herdr"; the title says it whole.
   return {
     ok: true,
     text: on.length > 1 ? on.join(" · ") : `Following ${on[0]}`,

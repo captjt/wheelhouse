@@ -77,7 +77,8 @@ fn check_path(path: &str) -> Result<&str> {
     Ok(p)
 }
 
-/// Every host, this Mac first: `{id, kind, name, title, state, ready, note}`.
+/// Every host, this Mac first, then Rex's hosts, then Herdr's machines:
+/// `{id, kind, name, title, state, ready, note}`.
 /// `ready`: an agent can start there now. A runtime that isn't installed
 /// adds none; one that doesn't answer says so in `note` on its own row.
 pub async fn list(shared: &crate::hub::Shared) -> Value {
@@ -90,6 +91,8 @@ pub async fn list(shared: &crate::hub::Shared) -> Value {
     };
     let rex = crate::runtime::rex::Rex::default();
     let (herdr, rex) = tokio::join!(crate::runtime::herdr::Herdr.machines(), rex.hosts());
+    // Herdr's rows go after Rex's, the runtime listed first everywhere.
+    let mut herdr_rows = Vec::new();
     match herdr {
         Ok(ms) => {
             for m in ms {
@@ -97,11 +100,11 @@ pub async fn list(shared: &crate::hub::Shared) -> Value {
                 let state = m["state"].as_str().unwrap_or("connected");
                 let ready = herdr_on && state == "connected";
                 let note = (!herdr_on).then(|| "Herdr isn't followed".to_string()).or_else(|| (state != "connected").then(|| state.replace('_', " ")));
-                out.push(json!({ "id": format!("herdr:{name}"), "kind": "herdr", "name": name, "title": m["host"].as_str().filter(|h| !h.is_empty() && *h != name).map_or(name.to_string(), |h| format!("{name} ({h})")), "state": state, "ready": ready, "note": note }));
+                herdr_rows.push(json!({ "id": format!("herdr:{name}"), "kind": "herdr", "name": name, "title": m["host"].as_str().filter(|h| !h.is_empty() && *h != name).map_or(name.to_string(), |h| format!("{name} ({h})")), "state": state, "ready": ready, "note": note }));
             }
         }
         Err(e) if crate::runtime::herdr::installed() => {
-            out.push(json!({ "id": "herdr", "kind": "herdr", "name": "Herdr", "title": "Herdr", "state": "error", "ready": false, "note": format!("{e:#}") }))
+            herdr_rows.push(json!({ "id": "herdr", "kind": "herdr", "name": "Herdr", "title": "Herdr", "state": "error", "ready": false, "note": format!("{e:#}") }))
         }
         Err(_) => {}
     }
@@ -125,6 +128,7 @@ pub async fn list(shared: &crate::hub::Shared) -> Value {
         }
         Err(e) => out.push(json!({ "id": "rex", "kind": "rex", "name": "Rex", "title": "Rex", "state": "error", "ready": false, "note": format!("{e:#}") })),
     }
+    out.extend(herdr_rows);
     Value::Array(out)
 }
 
