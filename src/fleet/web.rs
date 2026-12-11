@@ -207,9 +207,12 @@ pub fn cross_ok(method: &axum::http::Method, path: &str) -> bool {
 }
 
 /// The app's content security policy: its own scripts only, as ever, and
-/// it may connect to its own hub and each member's app address, exactly.
+/// it may connect to its own hub and, on the phone's origin, each other
+/// Mac's app address it reads (`peer_web`), exactly.
 pub fn csp(core: &Core) -> String {
-    let others = allowed(core);
+    let mut others: Vec<String> = super::store::peers(core.store.conn()).unwrap_or_default().iter().filter_map(|p| peer_web(core, &p.node)).collect();
+    others.sort();
+    others.dedup();
     let connect = if others.is_empty() { "'self'".to_string() } else { format!("'self' {}", others.join(" ")) };
     format!(
         "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; \

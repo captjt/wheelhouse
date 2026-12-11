@@ -890,8 +890,10 @@ load: there's no copy kept offline and no other Mac to fall back to.
   in neither list. A revoked or removed member is refused from its
   next call; a browser may keep a preflight it already has for up to 10
   minutes, but every call it makes is checked again.
-- **The app's `connect-src`** names those same addresses, and nothing
-  else in its policy changes.
+- **The app's `connect-src`**, on the origin, names each other Mac's
+  address it reads (one that says it pushes through the origin), exactly;
+  on any other Mac it's `'self'` only, as before. Nothing else in the
+  policy changes.
 - **One docket, once.** The Studio holds copies of what the MacBook Pro
   serves it; the app shows each docket from the Mac that wrote it while
   that Mac answers, and its asks and agents only from there. What another

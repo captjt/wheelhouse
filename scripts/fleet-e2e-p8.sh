@@ -115,8 +115,13 @@ name=$(api "$(base studio)/api/state" | jq -r '.presence[] | select(.node == "mb
 # Said in mbp's presence, asked every 10 s: how many, never which.
 until_ "mbp's unserved count: $(api "$(base studio)/api/state" | jq -c .presence)" sh -c "curl -fsS $(base studio)/api/state | jq -e '.presence[] | select(.node == \"mbp\") | .unserved >= 1'"
 stop mbp
-app shows "$(base studio)" "Side project notes" --not "Quartzwing payroll rollout" --away "$name" >"$p8/shows" 2>&1 || fail "$(cat "$p8/shows")"
-jq -e '.away[0] | test("dockets? not shown")' "$p8/shows" >/dev/null || fail "the unserved dockets aren't counted: $(cat "$p8/shows")"
+# Asleep once unheard for 30 s, as presence says it everywhere.
+for _ in $(seq 60); do
+  api "$(base studio)/api/state" | jq -e '.presence[] | select(.node == "mbp") | .awake == false' >/dev/null && break
+  sleep 1
+done
+app shows "$(base studio)" "Side project notes" --not "Quartzwing payroll rollout" --away "$name asleep since" >"$p8/shows" 2>&1 || fail "$(cat "$p8/shows")"
+jq -e '.away[0] | test("asleep since [0-9]+:[0-9]+[^:]*: [0-9]+ dockets? not shown")' "$p8/shows" >/dev/null || fail "not named as Recap does, nor counted: $(cat "$p8/shows")"
 start mbp || fail "mbp didn't start again"
 api -X POST "$(base mbp)/api/settings" -d '{"fleet": {"serve": ["*"], "phone_origin": null}}' >/dev/null || fail "mbp's fleet settings back"
 api -X POST "$(base studio)/api/settings" -d '{"fleet": {"phone_origin": null}}' >/dev/null || fail "the studio's phone origin back"

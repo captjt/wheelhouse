@@ -4780,6 +4780,8 @@ mod tests {
         let mut core = crate::hub::test_core();
         core.tailnet_owner = Some("you@example.com".into());
         core.tailnet_host = Some("studio.tail1.ts.net".into());
+        let me = crate::fleet::Settings { node: Some("studio".into()), prefix: Some("S".into()), ..Default::default() };
+        core.fleet = crate::fleet::resolve(&me, &crate::fleet::Recorded::default()).unwrap();
         // This hub pushes through mbp: mbp's app, the phone's one, is answered here.
         core.link.phone_origin = Some("mbp".into());
         let (mut log, _) = Log::fleet(&[("mbp", "owner", &Key::generate("owner")), ("mbp", "hub", &Key::generate("hub"))]);
@@ -4893,7 +4895,14 @@ mod tests {
             }
         }
 
-        // The app's policy connects to the member's address exactly, and no other.
+        // This hub isn't the phone's origin: its app reads no other Mac.
+        let r = call(&tailnet, "GET", "/", "", &[]).await.unwrap();
+        assert_eq!(r.headers()["content-security-policy"], APP_CSP);
+        // As the origin, with mbp pushing through it: its app connects to mbp's address exactly, and no other.
+        shared.lock().link.phone_origin = Some("studio".into());
+        let mut said = peer("mbp", MBP);
+        said.hello = Some(json!({ "node": "mbp", "web": MBP, "phone_origin": "studio" }));
+        crate::fleet::store::peer_put(shared.lock().store.conn(), &said).unwrap();
         let r = call(&tailnet, "GET", "/", "", &[]).await.unwrap();
         let csp = r.headers()["content-security-policy"].to_str().unwrap().to_string();
         assert!(csp.contains(&format!("connect-src 'self' {MBP};")), "{csp}");
