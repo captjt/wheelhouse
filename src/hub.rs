@@ -1793,6 +1793,11 @@ mod fleet_tests {
         assert!(crate::fleet::presence::items_from(&studio, "studio", &peer).messages.is_empty(), "a node's word on its own dockets is never taken as a peer's");
         let builds = crate::fleet::presence::items_from(&studio, "mbp", &serde_json::json!({ "builds": [{ "docket": "D-4", "kind": "blocked", "text": "Plan waits\u{1b}[31m" }, { "docket": "S-4", "text": "the studio's own" }, { "docket": "D-5" }] })).builds;
         assert_eq!(builds, vec![serde_json::json!({ "node": "mbp", "docket": "D-4", "kind": "blocked", "text": "Plan waits" })]);
+        // In Attention, by the Mac's name: its node id here, as mbp's hello gave none.
+        crate::fleet::presence::heard(&mut studio, "mbp");
+        studio.link.presence.get_mut("mbp").unwrap().items.builds = builds;
+        let said = crate::fleet::presence::attention(&studio);
+        assert_eq!((said.len(), said[0]["text"].as_str(), said[0]["node"].as_str()), (1, Some("Build on mbp: Plan waits"), Some("mbp")));
     }
 
     /// A message from mbp is from mbp here (`fleet:mbp`), so a reply goes

@@ -307,16 +307,18 @@ pub fn items_from(core: &Core, node: &str, v: &Value) -> Items {
 }
 
 /// The other Macs' builds that stopped for you, for Attention: as this
-/// hub's own build items are, with the Mac's name, read only here.
+/// hub's own build items are, with the Mac's name ("Build on Mac Studio:"),
+/// its node id when it gave none, read only here.
 pub fn attention(core: &Core) -> Vec<Value> {
     let now = link::now_ms();
     let mut out = Vec::new();
     for (node, p) in core.link.presence.iter().filter(|(_, p)| !let_go(p, now)) {
         let away = !awake_at(p, now);
+        let name = link::peer_name(core, node);
         for b in &p.items.builds {
             let docket = b["docket"].as_str().unwrap_or_default();
             let title = core.store.state(docket).ok().flatten().map(|s| s.title);
-            out.push(json!({ "docket": docket, "title": title, "kind": "build", "text": format!("Build on {node}: {}", b["text"].as_str().unwrap_or_default()), "node": node, "away": away, "at": null }));
+            out.push(json!({ "docket": docket, "title": title, "kind": "build", "text": format!("Build on {name}: {}", b["text"].as_str().unwrap_or_default()), "node": node, "away": away, "at": null }));
         }
     }
     out
