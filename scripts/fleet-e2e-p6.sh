@@ -118,7 +118,7 @@ ok "asked for and taken back into its worktree on the studio; given back; refuse
 # whose own dockets are those it opened) or later, and must start on both
 # Macs. Run by hand; `just e2e` has one build.
 if [ -n "${WH_E2E_OLD:-}" ]; then
-  step "rolled back to an older build with a pen away: where the docket is only read, it starts, refuses writes on it, and verify fails naming it; where it was written under the pen, it refuses to start; upgraded again, nothing lost"
+  step "rolled back to an older build with a pen away: where the docket is only read, it starts, refuses writes on it, and verify fails naming it; where it was written under the pen, the bridge build or later starts the same way (one before it refuses to start); upgraded again, nothing lost"
   as mbp "$wh" pen give "$PD" >/dev/null 2>&1 || fail "the pen to the studio again"
   until_ "the studio doesn't write $PD again" sh -c "[ \"\$(curl -fsS $(base studio)/api/dockets/$PD | jq -r '.docket.written_here')\" = true ]"
   api -X POST "$(base studio)/api/dockets/$PD/note" -d '{"body": "before the rollback"}' >/dev/null || fail "a note on the studio"
