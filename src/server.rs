@@ -4824,6 +4824,19 @@ mod tests {
         let r = call(&tailnet, "POST", "/api/dockets/D-1/note", MBP, &write).await.unwrap();
         assert_ne!(r.status(), StatusCode::FORBIDDEN, "a write from the member's app goes through the guard");
         assert_eq!(acao(&r).as_deref(), Some(MBP));
+        // Every route on the table is one the hub has, with that method:
+        // not a 405, nor the router's own empty 404.
+        for (m, pat) in crate::fleet::web::CROSS {
+            if *pat == "/api/events" {
+                continue;
+            }
+            let uri = pat.replace("{id}", "D-1").replace("{n}", "1").replace("{digest}", &"a".repeat(64));
+            let r = call(&tailnet, m, &uri, MBP, if *m == "POST" { &write[..] } else { &[] }).await.unwrap();
+            let status = r.status();
+            assert_eq!(acao(&r).as_deref(), Some(MBP), "{m} {uri}");
+            let body = axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap();
+            assert!(status != StatusCode::METHOD_NOT_ALLOWED && !(status == StatusCode::NOT_FOUND && body.is_empty()), "{m} {pat}: no such route ({status})");
+        }
         // Still the x-wheelhouse header on a write, from any origin.
         let r = call(&tailnet, "POST", "/api/dockets/D-1/note", MBP, &[("content-type", "application/json")]).await.unwrap();
         assert_eq!(r.status(), StatusCode::FORBIDDEN);

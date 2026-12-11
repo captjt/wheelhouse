@@ -137,10 +137,7 @@ pub const CROSS: &[(&str, &str)] = &[
     ("GET", "/api/dockets/{id}/record"),
     ("GET", "/api/dockets/{id}/record/{n}"),
     ("GET", "/api/dockets/{id}/picker"),
-    ("GET", "/api/dockets/{id}/standing"),
-    ("GET", "/api/dockets/{id}/check"),
     ("GET", "/api/dockets/{id}/diff"),
-    ("GET", "/api/dockets/{id}/comments"),
     ("GET", "/api/dockets/{id}/export"),
     ("GET", "/api/blobs/{digest}"),
     ("POST", "/api/dockets/{id}/note"),
@@ -149,6 +146,7 @@ pub const CROSS: &[(&str, &str)] = &[
     ("POST", "/api/dockets/{id}/approve"),
     ("POST", "/api/dockets/{id}/deny"),
     ("POST", "/api/dockets/{id}/pick"),
+    ("POST", "/api/dockets/{id}/standing"),
     ("POST", "/api/dockets/{id}/set"),
     ("POST", "/api/dockets/{id}/hold"),
     ("POST", "/api/dockets/{id}/open"),
@@ -159,9 +157,10 @@ pub const CROSS: &[(&str, &str)] = &[
 ];
 
 /// The docket and message routes the app calls only on its own hub, never
-/// at another Mac's address: what moves work or isn't an answer.
+/// at another Mac's address: what moves work, runs a repo's checks, writes
+/// to GitHub or Linear, or isn't an answer.
 #[cfg(test)]
-const OWN_ONLY: &[&str] = &["pen", "linear", "calls", "proposals"];
+const OWN_ONLY: &[&str] = &["pen", "linear", "calls", "proposals", "check", "comments"];
 
 /// Whether another member's app may call `method path` here (`CROSS`).
 pub fn cross_ok(method: &axum::http::Method, path: &str) -> bool {
@@ -293,6 +292,20 @@ mod tests {
             }
         }
         assert!(words.len() > 10, "the app's calls weren't found: {words:?}");
+        // The app's copy of the table (web/src/hubs.ts), which it routes by, is this one.
+        let hubs = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("web/src/hubs.ts")).unwrap();
+        let table = &hubs[hubs.find("export const CROSS").expect("hubs.ts has no CROSS")..];
+        let table = &table[..table.find("];").unwrap()];
+        let theirs: Vec<(String, String)> = table
+            .lines()
+            .filter_map(|l| {
+                let l = l.trim().strip_prefix("[\"")?.strip_suffix("\"],")?;
+                let (m, p) = l.split_once("\", \"")?;
+                Some((m.to_string(), p.to_string()))
+            })
+            .collect();
+        let ours: Vec<(String, String)> = CROSS.iter().map(|(m, p)| (m.to_string(), p.to_string())).collect();
+        assert_eq!(theirs, ours, "web/src/hubs.ts's CROSS isn't src/fleet/web.rs's");
         let crossable: std::collections::BTreeSet<&str> = CROSS.iter().filter_map(|(_, p)| p.split('/').nth(4)).collect();
         for (base, word) in &words {
             assert!(crossable.contains(word.as_str()) || OWN_ONLY.contains(&word.as_str()), "{base}…}}/{word}: add it to CROSS or OWN_ONLY");

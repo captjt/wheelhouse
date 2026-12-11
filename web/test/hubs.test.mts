@@ -41,11 +41,20 @@ test("each docket from the hub that writes it, and what's tied to it from the sa
   const alias = m.state.messages.find((x) => x.body === "mbp's own")!.id;
   assert.notEqual(alias, 7);
   setRoutes(m.dockets, m.msgs);
-  assert.equal(routed(`/api/messages/${alias}/reply`), `${MBP}/api/messages/7/reply`);
-  assert.equal(routed("/api/messages/7/reply"), "/api/messages/7/reply");
-  assert.equal(routed("/api/dockets/D-9/approve"), `${MBP}/api/dockets/D-9/approve`);
+  assert.equal(routed(`/api/messages/${alias}/reply`, "POST"), `${MBP}/api/messages/7/reply`);
+  assert.equal(routed("/api/messages/7/reply", "POST"), "/api/messages/7/reply");
+  assert.equal(routed("/api/dockets/D-9/approve", "POST"), `${MBP}/api/dockets/D-9/approve`);
   assert.equal(routed("/api/dockets/D-9"), `${MBP}/api/dockets/D-9`);
-  assert.equal(routed("/api/dockets/S-1/note"), "/api/dockets/S-1/note");
+  assert.equal(routed("/api/dockets/D-9/record/3"), `${MBP}/api/dockets/D-9/record/3`);
+  assert.equal(routed("/api/dockets/D-9/diff?file=a.rs"), `${MBP}/api/dockets/D-9/diff?file=a.rs`);
+  assert.equal(routed("/api/dockets/S-1/note", "POST"), "/api/dockets/S-1/note");
+  // Only what the other Mac answers this app for (CROSS), by method too; the rest stays here.
+  assert.equal(routed("/api/dockets/D-9/pen", "POST"), "/api/dockets/D-9/pen", "the pen is this hub's to ask");
+  assert.equal(routed("/api/dockets/D-9/check", "POST"), "/api/dockets/D-9/check");
+  assert.equal(routed("/api/dockets/D-9/comments", "POST"), "/api/dockets/D-9/comments");
+  assert.equal(routed("/api/dockets/D-9/approve"), "/api/dockets/D-9/approve", "a GET of a POST route");
+  assert.equal(routed("/api/dockets/D-9", "POST"), "/api/dockets/D-9");
+  assert.equal(routed(`/api/messages/${alias}`), `/api/messages/${alias}`);
   assert.equal(routed("/api/settings"), "/api/settings");
   assert.equal(routed(`${MBP}/api/state`), `${MBP}/api/state`, "a full address as it is");
   assert.equal(routed("/api/dockets/..%2Fsettings"), "/api/dockets/..%2Fsettings", "not a docket id: this hub");

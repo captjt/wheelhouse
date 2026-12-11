@@ -99,22 +99,80 @@ export function setRoutes(dockets: Map<string, string>, msgs: Map<number, { base
 }
 
 /**
- * A request path as it goes: one about a docket or a message to the hub
- * that docket or message came from, at its address; anything else (and a
- * full address already) as it is, to this hub.
+ * What another Mac's hub answers this app for (method, path), exactly as
+ * src/fleet/web.rs's `CROSS` lists it; a test there keeps the two equal.
+ * Anything else about a docket (its pen, Linear, calls, checks, PR
+ * comments) goes to this hub, as before.
  */
-export function routed(path: string): string {
+export const CROSS: readonly (readonly [string, string])[] = [
+  ["GET", "/api/state"],
+  ["GET", "/api/events"],
+  ["GET", "/api/status"],
+  ["GET", "/api/dockets/{id}"],
+  ["GET", "/api/dockets/{id}/screen"],
+  ["GET", "/api/dockets/{id}/subagents"],
+  ["GET", "/api/dockets/{id}/record"],
+  ["GET", "/api/dockets/{id}/record/{n}"],
+  ["GET", "/api/dockets/{id}/picker"],
+  ["GET", "/api/dockets/{id}/diff"],
+  ["GET", "/api/dockets/{id}/export"],
+  ["GET", "/api/blobs/{digest}"],
+  ["POST", "/api/dockets/{id}/note"],
+  ["POST", "/api/dockets/{id}/compose"],
+  ["POST", "/api/dockets/{id}/send"],
+  ["POST", "/api/dockets/{id}/approve"],
+  ["POST", "/api/dockets/{id}/deny"],
+  ["POST", "/api/dockets/{id}/pick"],
+  ["POST", "/api/dockets/{id}/standing"],
+  ["POST", "/api/dockets/{id}/set"],
+  ["POST", "/api/dockets/{id}/hold"],
+  ["POST", "/api/dockets/{id}/open"],
+  ["POST", "/api/dockets/{id}/intent"],
+  ["POST", "/api/dockets/{id}/queue/{n}/cancel"],
+  ["POST", "/api/messages/{n}/reply"],
+  ["POST", "/api/messages/{n}/done"],
+];
+
+/** Whether `method path` (its query aside) is on `CROSS`, segment by segment. */
+export function crossOk(method: string, path: string): boolean {
+  const segs = path.split(/[?#]/, 1)[0].split("/");
+  return CROSS.some(([m, pat]) => {
+    if (m !== method) return false;
+    const want = pat.split("/");
+    return (
+      want.length === segs.length &&
+      want.every((w, i) => {
+        const s = segs[i];
+        if (w === "{id}") return parseDocketId(decodeURIComponent(s)) != null;
+        if (w === "{n}") return /^[0-9]{1,12}$/.test(s);
+        if (w === "{digest}") return /^[0-9a-f]{64}$/.test(s);
+        return w === s;
+      })
+    );
+  });
+}
+
+/**
+ * A request path as it goes: one about a docket or a message to the hub
+ * that docket or message came from, at its address, when that hub answers
+ * this app for it (`CROSS`); anything else (and a full address already)
+ * as it is, to this hub.
+ */
+export function routed(path: string, method = "GET"): string {
   if (!path.startsWith("/api/")) return path;
   const m = /^\/api\/dockets\/([^/?#]+)(.*)$/.exec(path);
   if (m) {
     const id = decodeURIComponent(m[1]);
     const base = parseDocketId(id) ? docketBase.get(id) : undefined;
-    return base ? `${base}${path}` : path;
+    return base && crossOk(method, path) ? `${base}${path}` : path;
   }
   const n = /^\/api\/messages\/(\d+)(\/.*)?$/.exec(path);
   if (n) {
     const a = msgAlias.get(Number(n[1]));
-    return a ? `${a.base}/api/messages/${a.id}${n[2] ?? ""}` : path;
+    if (!a) return path;
+    const real = `/api/messages/${a.id}${n[2] ?? ""}`;
+    // A peer's message is known here only by its alias: off the table, it isn't anywhere.
+    return crossOk(method, real) ? `${a.base}${real}` : path;
   }
   return path;
 }

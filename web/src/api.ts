@@ -981,7 +981,7 @@ export async function get<T>(path: string): Promise<T> {
 }
 
 export async function post<T>(path: string, body: unknown = {}): Promise<T> {
-  const url = routed(path);
+  const url = routed(path, "POST");
   return handle<T>(
     await fetch(
       url,
