@@ -1415,7 +1415,13 @@ fn print_handover(v: &Value) {
     for h in v["handover"].as_array().into_iter().flatten() {
         let Some(from) = h["from"].as_str() else { continue };
         let n = h["rows"].as_u64().unwrap_or(0) + h["keys"].as_u64().unwrap_or(0);
-        println!("Took {from}'s working state: {n} {}.", if h["controller"] == "review" { "PRs" } else { "issues already handled" });
+        let what = match (h["controller"] == "review", n == 1) {
+            (true, true) => "PR",
+            (true, false) => "PRs",
+            (false, true) => "issue already handled",
+            (false, false) => "issues already handled",
+        };
+        println!("Took {from}'s working state: {n} {what}.");
         let dropped: Vec<&str> = h["dropped"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
         if !dropped.is_empty() {
             println!("Let go (--drop-repos): {}", dropped.join(", "));

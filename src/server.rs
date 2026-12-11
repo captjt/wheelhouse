@@ -2299,6 +2299,11 @@ async fn apply_turning_on(
     patch: Option<Value>,
 ) -> Result<Value, (StatusCode, Json<Value>)> {
     use crate::fleet::controllers as ctl;
+    // Build's intake as its config says now: whether resuming turns one on.
+    if change.build_paused == Some(false) {
+        let sh = shared.clone();
+        let _ = tokio::task::spawn_blocking(move || crate::build::config(&sh)).await;
+    }
     let turns = {
         let core = shared.lock();
         if core.link.in_fleet() { crate::settings::turns_on(&core, change) } else { Vec::new() }
@@ -2497,6 +2502,10 @@ async fn settings_change(State(shared): State<Shared>, Json(patch): Json<Value>)
     // Review or Build's intake turned on here: the other Mac is asked first,
     // as `wh review on` does (no `--peer-away` from Settings).
     let mut change = crate::settings::patch_switches(&patch);
+    if change.build_paused == Some(false) {
+        let sh = shared.clone();
+        let _ = tokio::task::spawn_blocking(move || crate::build::config(&sh)).await;
+    }
     let checks = {
         let core = shared.lock();
         core.link.in_fleet() && !crate::settings::turns_on(&core, &change).is_empty()

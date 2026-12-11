@@ -425,6 +425,12 @@ fn save_cursor(shared: &Shared, node: &str, journal_id: &str, cursor: i64) -> Re
 }
 
 /// Ask a peer who it is; keep what it says, its clock and its build.
+/// `hello` again, outside a pass: what it says of itself is kept, as a
+/// pass's is (`presence::watch`, when its servers changed).
+pub async fn rehello(shared: &Shared, node: &str) -> Result<Value> {
+    hello(shared, node).await
+}
+
 async fn hello(shared: &Shared, node: &str) -> Result<Value> {
     let sent = link::now_ms();
     let h = call(shared, node, "GET", "/fleet/v1/hello", None).await?;

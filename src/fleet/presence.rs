@@ -63,6 +63,9 @@ pub struct Presence {
     pub controllers_at: Option<i64>,
     /// When a call to it last didn't connect: asleep, or off the network.
     pub asleep_at: Option<i64>,
+    /// When its `hello` was last asked again because the servers it names
+    /// as its own changed since (`servers_v`).
+    rehello_at: Option<i64>,
 }
 
 /// How long a Mac is quiet before your phone hears it's asleep with asks
@@ -250,6 +253,7 @@ pub fn own(core: &Core, reviews: &Value) -> anyhow::Result<Value> {
     Ok(json!({
         "node": core.fleet.node(), "time": link::now_ms(), "commit": env!("WH_COMMIT"), "live": super::answer::LIVE, "asks": asks, "unserved": unserved, "items": items,
         "controllers": super::controllers::own(core),
+        "servers_v": link::servers_v(core),
     }))
 }
 
@@ -412,6 +416,7 @@ pub async fn watch(shared: Shared, node: String) {
         let asleep_now = res.as_ref().err().is_some_and(|e| e.downcast_ref::<super::follow::Asleep>().is_some());
         let answered = res.is_ok();
         let got = res.ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+        let got_servers_v = got.as_ref().and_then(|v| v["servers_v"].as_str()).filter(|s| s.len() <= 32 && s.bytes().all(|b| b.is_ascii_hexdigit())).map(str::to_string);
         let told = {
             let mut core = shared.lock();
             // Which controllers it runs, as it said: what didn't read is kept
@@ -445,8 +450,37 @@ pub async fn watch(shared: Shared, node: String) {
         {
             say!("push: {e:#}");
         }
+        // The servers it names as its own aren't those its last `hello`
+        // named (it learned one since: its Rex, its tailnet name): `hello`
+        // again, so this hub keeps off them now, not when following next
+        // starts again. At most once a minute.
+        if stale_hello(&mut shared.lock(), &node, got_servers_v.as_deref()) {
+            let _ = super::follow::rehello(&shared, &node).await;
+        }
         tokio::time::sleep(POLL).await;
     }
+}
+
+/// Whether `node`'s presence says its own servers changed since the
+/// `hello` this hub holds, and it's been a minute since it was asked again.
+fn stale_hello(core: &mut Core, node: &str, said: Option<&str>) -> bool {
+    let Some(said) = said else { return false };
+    let held = super::store::peers(core.store.conn())
+        .unwrap_or_default()
+        .into_iter()
+        .find(|p| p.node == node)
+        .and_then(|p| p.hello)
+        .and_then(|h| h["servers_v"].as_str().map(str::to_string));
+    if held.as_deref() == Some(said) {
+        return false;
+    }
+    let now = link::now_ms();
+    let p = core.link.presence.entry(node.to_string()).or_default();
+    if p.rehello_at.is_some_and(|t| now.saturating_sub(t) < 60_000) {
+        return false;
+    }
+    p.rehello_at = Some(now);
+    true
 }
 
 /// A peer that's gone: nothing of it kept.
@@ -459,6 +493,22 @@ pub fn drop_peer(core: &mut Core, node: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A peer's presence naming other servers than its `hello` held here:
+    /// `hello` is asked again, at most once a minute; the same, or nothing
+    /// said (an older build), never.
+    #[test]
+    fn a_peer_naming_other_servers_is_asked_hello_again() {
+        let mut core = crate::hub::test_core();
+        let peer = super::super::store::Peer { node: "studio".into(), url: "http://127.0.0.1:9".into(), hello: Some(json!({ "servers_v": "aa" })), ..Default::default() };
+        super::super::store::peer_put(core.store.conn(), &peer).unwrap();
+        assert!(!stale_hello(&mut core, "studio", None));
+        assert!(!stale_hello(&mut core, "studio", Some("aa")));
+        assert!(stale_hello(&mut core, "studio", Some("bb")));
+        assert!(!stale_hello(&mut core, "studio", Some("bb")), "once a minute");
+        core.link.presence.get_mut("studio").unwrap().rehello_at = Some(link::now_ms() - 61_000);
+        assert!(stale_hello(&mut core, "studio", Some("bb")));
+    }
 
     #[test]
     fn a_peer_unheard_for_thirty_seconds_is_asleep() {

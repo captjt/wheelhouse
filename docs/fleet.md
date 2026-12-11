@@ -5,9 +5,9 @@ Mac Studio), with no hosted database between them. This page is the
 design, and what's built of it: node ids and docket prefixes (phase
 2), pairing two hubs, each following the other, read only (phase 3),
 memory from either Mac (phase 4), one Inbox and answers across Macs, with
-the phone through one of them (phase 5), and the pen, which moves the
-writing of one docket, its work with it (phase 6). Controllers on either
-Mac (phase 7) and a third Mac come later. The user's guide is on
+the phone through one of them (phase 5), the pen, which moves the
+writing of one docket, its work with it (phase 6), and Review and Build's
+intake on either Mac, moved by hand (phase 7). A third Mac comes later. The user's guide is on
 getwheelhouse.dev, under "Two Macs" (`site/src/content/docs/fleet/`).
 
 Until a Mac's hub has its own node id and prefix, don't start a hub there:
@@ -458,6 +458,12 @@ what its agents are doing (see "Answering from the other Mac"), and only
 it acts on them. This Mac shows the docket and its record, read only, and
 a note on it goes to that Mac live.
 
+A hub learns its own names a moment after it joins, and again when its Rex
+or tailnet name changes, so a `hello` can name fewer than it has: its
+`presence` says a mark of the names it has now (`servers_v`), and a peer
+whose `hello` from it says another asks `hello` again, at most once a
+minute.
+
 `fleet_servers` is kept, so a hub that starts again stays off them before
 it hears from its peer. A name a hub has as its own is never taken from it
 by a peer's word. A peer can only make this hub keep off a server, never
@@ -710,8 +716,9 @@ answers again, what it says replaces what was held: an ask answered on
 that Mac meanwhile is gone, and one still waiting is shown again without
 a notification or a push (each ask is said once, by its prompt's time).
 
-Presence is display only. It never moves work, asks or controllers, and
-never refuses a call by itself: an answer, a note or a message to a peer
+Presence never moves work, asks or controllers (those move by hand: see
+"Controllers on either Mac", which reads what each Mac says it runs from
+presence), and never refuses a call by itself: an answer, a note or a message to a peer
 is always tried, and a peer that doesn't connect within 3 seconds is
 taken as asleep. Presence only words the failure ("studio is asleep, or
 off the network (last heard 4 min ago): nothing was sent"). A peer that
@@ -1170,8 +1177,141 @@ background, and leaves this version's tables (`memory_entry`,
 `memory_vecs`) alone, saying they aren't classed. Coming forward again
 builds this table again and keeps the embeddings it had.
 
+## Controllers on either Mac
+
+Two of a hub's loops act outward for you, and must run on one Mac only:
+
+- **Review**: on with `wh review on` (`review.enabled`). It finds PRs that
+  ask for your review, runs rounds and posts.
+- **Build's intake**: Build unpaused (`wh build resume`) on a Mac whose
+  `build.lua` gives it an intake: a GitHub label (`sources.github.label`,
+  for Build's repos) or Linear teams (`sources.linear`). That's the "Linear
+  poll" too: Build's Linear intake moves with it. Build's repos alone (as
+  it takes them from Review's config) take nothing in, so a Mac without an
+  intake resumes its own Builds without asking the other.
+
+Not controllers: the Recap is each Mac's own, made when you ask, with the
+other Mac's part asked live ("One Recap"); Linear following keeps its
+cursor on each docket's record and follows only this Mac's own dockets;
+the usage snapshot is each Mac's own. None of those move. Daily usage
+roll-ups on the record aren't needed for the same reason: each Mac's
+Recap part counts its own usage.
+
+**One Mac at a time.** Each is on in one Mac's own settings; nothing
+moves it by itself, before a Mac sleeps or after.
+
+- Each hub says in `hello` and `presence` which it has on, and since when
+  it was turned on (`controller.review.since`, `controller.build.since` in
+  its `meta`, by its own clock). An older build says nothing: off.
+- Turning one on asks the other Mac first, live, and is refused while it
+  has it on: "Review is on at mbp (since 14:02 UTC): turn it off there
+  first (wh review off), then turn it on here". The same from Settings and
+  the apps. A Mac that can't be asked (it answered something unreadable,
+  or took the request and didn't answer) refuses it too.
+- If both ever have it on (a turn-on with `--peer-away`, a race), the
+  later turn-on runs and the other holds: each step of Review's loop, and
+  each poll of Build's intake, first checks. A Mac not heard from in 30 s
+  is asked live before the step; one that doesn't connect is asleep, and
+  this Mac runs. Holding is said in Attention, in `wh review` and `wh
+  build` (`held`), and in the log once: "Review is on here and on studio,
+  turned on there later (14:02 UTC): studio runs it. Turn it off here: wh
+  review off". The same time, or none on either (from before this was
+  kept), goes to the lower node id. While Review holds, nothing of it
+  steps, its rounds in flight included; while Build's intake holds, its
+  Builds go on, as they're each docket's own.
+
+**Its working state comes with it**, in a signed, one-time hand-over from
+the Mac that had it (`GET /fleet/v1/controllers/{review|build}`), not on
+the record. Turning one on reads it; nothing is taken unless all of it
+reads.
+
+- Review: the rows of the PRs still open (queued, posted, or no longer
+  asking) for the repos this Mac's config names: round, heads, when it
+  was asked and posted, trigger, verdict, and its docket's id. Never its
+  history, title, text or paths: the Recap counts rounds from each Mac's
+  own history, so nothing is counted twice. A PR new here takes the row
+  and opens its docket at its next round, which says "Continues the
+  review on D-41 (mbp): rounds 1 to 3 there."; one this Mac had takes the
+  row when it's newer (a later round, or asked or posted later), and its
+  docket says the same. The Mac it left says on its dockets "Review moved
+  to studio: its next round is there." A round posted there isn't
+  posted again here: its row says posted, and GitHub no longer asks for
+  your review until the author asks again, which starts the next round.
+- Build: the issue keys its intake already handled for the repos and
+  Linear teams this Mac takes in, so nothing is offered or started twice.
+- Refused while the other Mac has it on, has a round in flight, has
+  Builds queued or Linear offers waiting for you, or runs an older build:
+  each said, with what to do there.
+- Refused while the other Mac reviews (or takes in) what this one
+  wouldn't: "not reviewed at studio: acme/web (3 open PRs). Add them to
+  studio's review config, or those PRs stop being reviewed: turn it on
+  with --drop-repos to let them go". For Build, the label's repos and the
+  Linear teams. `--drop-repos` (CLI only) turns it on anyway, saying what
+  was let go.
+- Bounds: 5,000 rows or keys, 4 MiB, every field checked (a repo is
+  `owner/name`, a head 40 or 64 hex digits, a time RFC 3339, a docket a
+  fleet docket id).
+
+`wh fleet controllers` (`GET /api/fleet/controllers`) says, for each,
+where it's on and since when, whether it holds here, what's in flight
+here, each other Mac awake or not, and whether moving it here is safe now
+or why not: what's in flight there, and what this Mac wouldn't cover,
+named even while it's still on there.
+
+### Moving them, by hand
+
+Between rounds, with both Macs awake and on the same build. Here from the
+MacBook Pro to the Studio; back is the same the other way. The MacBook
+Pro's `fleet.serve` doesn't change.
+
+1. On the Studio: give it what it needs to run them from its own clones
+   and its own GitHub sign-in: `gh auth login`, a clone of each repo,
+   `review.lua` naming each repo the MacBook Pro reviews (with the
+   Studio's checkout paths), and `build.lua` with the same label and
+   Linear teams. Then `wh fleet controllers`: it names any repo or team
+   the Studio wouldn't cover.
+2. On the MacBook Pro: `wh review pause` (no new round starts), then let
+   the rounds in flight post, or dismiss them (`wh review` lists them).
+   Then `wh review off`. For Build: answer any Linear offers, start or
+   discard queued Builds, then `wh build pause`.
+3. On the Studio: `wh fleet controllers` says "safe to move here now".
+   `wh review on` (it says what it took: "Took mbp's working state: 12
+   PRs."), then `wh review resume`; `wh build resume`.
+4. Check: `wh fleet controllers` on either Mac shows them on the Studio,
+   and nothing held.
+
+**A Mac that's gone** (lost, or off for good): `wh review on --peer-away`
+(or `wh build resume --peer-away`) on the other, CLI only. It runs there
+without the hand-over: it starts from what GitHub says. A PR whose review
+the gone Mac posted no longer asks for it, so it isn't reviewed again
+until its author asks; one it was mid-round on still asks, and gets a
+round here, its rounds counted from 1 on this Mac's docket. If that Mac comes back with it on, it holds
+there, as this turn-on is later; turn it off there.
+
+**Rolling back** a Mac to a build before this: it says nothing of
+controllers, so the other takes it as off, and a move from it is refused
+("it runs an older Wheelhouse"). Keep a controller on only one of them
+then. The `controller.*.since` keys stay in `meta`, unread; coming
+forward again reads them.
+
 ## Limits
 
+- **Controllers move by hand, and their state isn't on the record.** The
+  hand-over is a node-to-node copy at the moment of the move, and nothing
+  of it is written to the record: if the Mac that had Review is lost, the
+  other starts from GitHub (`--peer-away`). A Build stays with its docket
+  and its Mac: the pen doesn't carry `build_tasks`, so a Build in progress
+  finishes where it started; only the intake moves.
+- **The hand-over isn't `fleet.serve`'s.** It's asked only by a Mac
+  turning the controller on, signed, and carries rows only for the repos
+  that Mac reviews itself. But to name what it wouldn't cover, it tells
+  that Mac every repo this one reviews (or takes Builds in for), with a
+  count of open PRs, whatever `fleet.serve` says: the two Macs are yours.
+- **Two Macs that can't reach each other** each take the other as asleep.
+  With a controller on one Mac only, nothing changes. Turned on at both
+  through a partition (`--peer-away`), both run until they hear each
+  other again; then the later turn-on runs. `since` is each Mac's own
+  clock; their clocks are within the 5 minutes signatures allow.
 - **Two Macs.** Each serves only its own strand, never what it holds of
   another's: there's no relaying. A third Mac would have to pair with each
   of the others and follow each directly, and isn't built for.
@@ -1233,8 +1373,8 @@ builds this table again and keeps the embeddings it had.
 
 ## What isn't built yet
 
-Controllers moving between Macs (phase 7); a third
-Mac; relaying (a Mac serves only what it wrote); taking a node or key out
+Controllers moving by themselves (they move by hand: see "Controllers on
+either Mac"); a third Mac; relaying (a Mac serves only what it wrote); taking a node or key out
 with `purge` (refused for now; `revoke` works); and the `after` field.
 
 A teammate who joins a Teams workspace later with a handle equal to a

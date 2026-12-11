@@ -95,6 +95,10 @@ fn a_quiet_peer_is_asked_and_an_unread_one_holds() {
     let mut asleep = view("studio", stale, Some(Ok(said(true, Some(now)))));
     asleep.asleep_at = Some(now - 1000);
     assert_eq!(decide(Ctl::Review, "mbp", None, &[asleep.clone()], now), Gate::Run);
+    // Heard 5 s ago, but a connect failed since (it just stopped): asleep.
+    let mut stopped = view("studio", Some(now - 5000), Some(Ok(said(true, Some(now)))));
+    stopped.asleep_at = Some(now - 1000);
+    assert_eq!(decide(Ctl::Review, "mbp", None, &[stopped], now), Gate::Run);
     // Asleep long ago: asked again.
     asleep.asleep_at = Some(now - presence::SILENT_MS - 5);
     assert_eq!(decide(Ctl::Review, "mbp", None, &[asleep], now), Gate::Ask("studio".into()));
@@ -194,10 +198,10 @@ fn builds_handover_names_what_it_wouldnt_take_in() {
     o["offers"] = json!(2);
     assert!(read(&o, Opts::default()).unwrap_err().to_string().contains("2 Linear offers wait for your answer on mbp"));
     let mut u = base();
-    u["uncovered"] = json!([{ "repo": "acme/web", "tasks": 1 }]);
+    u["uncovered"] = json!([{ "repo": "acme/web" }]);
     u["uncovered_teams"] = json!(["OPS"]);
     let e = read(&u, Opts::default()).unwrap_err().to_string();
-    assert!(e.contains("not taken in at studio: acme/web (1 open Build), Linear team OPS") && e.contains("build.lua"), "{e}");
+    assert!(e.contains("not taken in at studio: acme/web, Linear team OPS") && e.contains("build.lua"), "{e}");
     for bad in ["OPS-1", "acme/web#1", "ENG-x", "acme/api#0", "rm -rf /"] {
         let mut k = base();
         k["keys"] = json!([bad]);
@@ -341,6 +345,9 @@ fn a_switch_in_a_fleet_turns_on_only_after_the_other_mac_was_asked() {
     let (log, _) = Log::fleet(&[("mbp", "owner", &Key::generate("owner"))]);
     core.link.roster = Some(log.roster.clone());
     core.store.meta_set("build.paused", "1").unwrap();
+    let rc = crate::review::config::from_value("/x".into(), json!({ "repos": { "acme/api": { "checkout": "/src/api" } } })).unwrap();
+    let cfg = crate::build::config::from_value(None, json!({ "sources": { "github": { "label": "wh" } } }), Some(&rc)).unwrap();
+    core.build.config = Some((Arc::new(cfg), None, None, None));
     let shared = Shared::new(core);
     let on = crate::settings::MetaChange { build_paused: Some(false), ..Default::default() };
     let e = crate::settings::apply_meta(&shared, &on).unwrap_err();
@@ -352,4 +359,40 @@ fn a_switch_in_a_fleet_turns_on_only_after_the_other_mac_was_asked() {
     assert!(since(&shared.lock(), Ctl::Build).is_some());
     // Pausing never asks.
     crate::settings::apply_meta(&shared, &crate::settings::MetaChange { build_paused: Some(true), ..Default::default() }).unwrap();
+}
+
+/// Build's repos alone (as Review's, which it takes on) take nothing in:
+/// only a GitHub label or Linear teams make it an intake, so a Mac without
+/// one resumes its own Builds without asking the other.
+#[test]
+fn builds_intake_is_its_label_or_its_teams() {
+    let rc = crate::review::config::from_value("/x".into(), json!({ "repos": { "acme/api": { "checkout": "/src/api" } } })).unwrap();
+    let none = crate::build::config::from_value(None, json!({}), Some(&rc)).unwrap();
+    assert_eq!(build_intake(&none), (set(&[]), set(&[])));
+    let label = crate::build::config::from_value(None, json!({ "sources": { "github": { "label": "wh" } } }), Some(&rc)).unwrap();
+    assert_eq!(build_intake(&label), (set(&["acme/api"]), set(&[])));
+    let linear = crate::build::config::from_value(None, json!({ "sources": { "linear": { "teams": { "ENG": "acme/api" }, "label": "wh" } } }), Some(&rc)).unwrap();
+    assert_eq!(build_intake(&linear), (set(&[]), set(&["ENG"])));
+    let mut core = test_core();
+    core.build.config = Some((Arc::new(none), None, None, None));
+    assert!(!on(&core, Ctl::Build), "no intake: not a controller");
+    core.build.config = Some((Arc::new(label), None, None, None));
+    assert!(on(&core, Ctl::Build));
+    core.store.meta_set("build.paused", "1").unwrap();
+    assert!(!on(&core, Ctl::Build));
+}
+
+/// What a peer sends that ends up in a message here shows as text only.
+#[test]
+fn a_peers_words_show_as_text_only() {
+    assert_eq!(clean("ok\u{1b}[2J\u{202E}x"), "ok [2J x");
+    assert!(clean(&"a".repeat(5000)).chars().count() <= 601);
+    let mut busy = json!({ "v": HANDOVER_V, "controller": "review", "node": "mbp", "on": false, "ready": false, "uncovered": [],
+        "in_flight": [{ "repo": "acme/api\u{1b}[2J", "pr": "45\u{1b}", "round": { "x": 1 } }] });
+    let e = read_handover(Ctl::Review, "studio", "mbp", "mbp", &busy, &set(&["acme/api"]), &set(&[]), Opts::default()).unwrap_err().to_string();
+    assert!(e.contains("round ? of a repo#?") && !e.contains('\u{1b}'), "{e}");
+    busy["controller"] = json!("build");
+    busy["queued"] = json!([{ "docket": "D-1\u{1b}[2J" }, { "docket": "D-2" }]);
+    let e = read_handover(Ctl::Build, "studio", "mbp", "mbp", &busy, &set(&[]), &set(&[]), Opts::default()).unwrap_err().to_string();
+    assert!(e.contains("(D-2)") && !e.contains('\u{1b}'), "{e}");
 }

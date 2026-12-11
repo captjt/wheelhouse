@@ -21,13 +21,17 @@ pub async fn run(shared: Shared) {
     let mut last_poll: Option<Instant> = None;
     loop {
         if let Ok(cfg) = super::config(&shared) {
+            // Its intake runs at one Mac only: held while a peer runs it, or
+            // can't be asked (docs/fleet.md, "Controllers on either Mac").
+            // Checked every step, so what's said of it is current; it takes
+            // in only when it polls.
+            let (r, t) = crate::fleet::controllers::build_intake(&cfg);
+            let has_intake = !r.is_empty() || !t.is_empty();
+            let runs = has_intake && !super::paused(&shared.lock()) && crate::fleet::controllers::may_run(&shared, crate::fleet::controllers::Ctl::Build).await;
             let poll = last_poll.is_none_or(|t| t.elapsed() >= Duration::from_secs(cfg.poll_seconds));
             if poll {
                 last_poll = Some(Instant::now());
-                // Its intake runs at one Mac only: held while a peer runs it,
-                // or can't be asked (docs/fleet.md, "Controllers on either Mac").
-                let has_intake = !cfg.repos.is_empty() || cfg.linear.as_ref().is_some_and(|l| !l.teams.is_empty());
-                if !super::paused(&shared.lock()) && has_intake && crate::fleet::controllers::may_run(&shared, crate::fleet::controllers::Ctl::Build).await {
+                if runs {
                     if cfg.github_label.is_some() {
                         intake(&shared, &cfg).await;
                     }

@@ -13,6 +13,8 @@
 //!   `--peer-away` turn-on, a race): the later turn-on runs, the other
 //!   holds and says so. A step that hasn't heard from the peer in 30 s
 //!   asks it live first, so a Mac waking doesn't act before it knows.
+//! - Macs are named by node id here (`mbp`, `studio`), as `wh fleet`
+//!   and the commands that name them do.
 //! - Turning one on takes its working state from the peer that had it, in
 //!   a signed one-time hand-over, not on the record: Review's PR rows for
 //!   the repos this Mac reviews (no history, no text, no paths), Build's
@@ -90,8 +92,21 @@ impl Ctl {
 // ---- this hub's own ----
 
 /// Whether Build has something to take in: a repo, or a Linear team.
-fn build_configured(core: &Core) -> bool {
-    core.build.config.as_ref().is_some_and(|(c, ..)| !c.repos.is_empty() || c.linear.as_ref().is_some_and(|l| !l.teams.is_empty()))
+/// What Build's intake takes in under `cfg`: the repos whose issues with
+/// its GitHub label start a Build, and the Linear teams. Neither: it has no
+/// intake (its repos alone, as Review's, take nothing in).
+pub fn build_intake(cfg: &crate::build::config::Config) -> (BTreeSet<String>, BTreeSet<String>) {
+    let repos = if cfg.github_label.is_some() { cfg.repos.keys().cloned().collect() } else { BTreeSet::new() };
+    let teams = cfg.linear.iter().flat_map(|l| l.teams.keys().cloned()).collect();
+    (repos, teams)
+}
+
+/// Whether Build has an intake to run here, by the config last read.
+pub fn build_configured(core: &Core) -> bool {
+    core.build.config.as_ref().is_some_and(|(c, ..)| {
+        let (r, t) = build_intake(c);
+        !r.is_empty() || !t.is_empty()
+    })
 }
 
 /// Whether `c` is on in this hub's settings.
@@ -217,12 +232,13 @@ fn hhmm(ms: Option<i64>) -> String {
 pub fn decide(c: Ctl, me: &str, mine: Option<i64>, peers: &[View], now: i64) -> Gate {
     for p in peers {
         let fresh = |t: Option<i64>| t.is_some_and(|t| now.saturating_sub(t) <= presence::SILENT_MS);
+        // A connect that failed lately, since it was last heard: asleep, so
+        // it runs nothing.
+        if fresh(p.asleep_at) && p.asleep_at >= p.heard {
+            continue;
+        }
+        // Not heard lately: asked before this hub acts.
         if !fresh(p.heard) {
-            // A connect that failed since it was last heard: asleep, so it
-            // runs nothing. Otherwise it's asked before this hub acts.
-            if fresh(p.asleep_at) && p.asleep_at >= p.heard {
-                continue;
-            }
             return Gate::Ask(p.node.clone());
         }
         if !fresh(p.said_at) {
@@ -234,14 +250,12 @@ pub fn decide(c: Ctl, me: &str, mine: Option<i64>, peers: &[View], now: i64) -> 
             Some(Ok(s)) => {
                 let theirs = s.get(&c).copied().unwrap_or_default();
                 if theirs.on && later(theirs.since, &p.node, mine, me) {
-                    return Gate::Hold(format!(
-                        "{} is on here and on {}, turned on there later ({}): {} runs it. Turn it off here: {}",
-                        c.name(),
-                        p.name,
-                        hhmm(theirs.since),
-                        p.name,
-                        c.off_cmd()
-                    ));
+                    let why = if theirs.since > mine {
+                        format!("turned on there later ({})", hhmm(theirs.since))
+                    } else {
+                        "neither turned on later, and its node id comes first".to_string()
+                    };
+                    return Gate::Hold(format!("{} is on here and on {}, {why}: {} runs it. Turn it off here: {}", c.name(), p.name, p.name, c.off_cmd()));
                 }
             }
         }
@@ -259,25 +273,26 @@ fn views(core: &Core) -> Vec<View> {
         .into_iter()
         .map(|peer| {
             let p = core.link.presence.get(&peer.node).cloned().unwrap_or_default();
-            View { name: link::peer_name(core, &peer.node), node: peer.node, heard: p.last_heard, said: p.controllers, said_at: p.controllers_at, asleep_at: p.asleep_at }
+            View { name: peer.node.clone(), node: peer.node, heard: p.last_heard, said: p.controllers, said_at: p.controllers_at, asleep_at: p.asleep_at }
         })
         .collect()
 }
 
 /// Ask a peer its presence now: what it says is kept, as the presence
 /// loop's is. Asleep (it didn't connect): kept as asleep now.
-async fn ask(shared: &Shared, node: &str) -> std::result::Result<(), String> {
+/// `Ok(true)`: it answered; `Ok(false)`: it didn't connect (asleep).
+async fn ask(shared: &Shared, node: &str) -> std::result::Result<bool, String> {
     match super::follow::call_raw(shared, node, "GET", "/fleet/v1/presence", None, 1 << 20).await {
         Ok(b) => {
             let v = serde_json::from_slice::<Value>(&b).ok();
             keep_said(&mut shared.lock(), node, v.as_ref());
-            Ok(())
+            Ok(true)
         }
         Err(e) if e.downcast_ref::<super::follow::Asleep>().is_some() => {
             presence::asleep(&mut shared.lock(), node);
-            Ok(())
+            Ok(false)
         }
-        Err(e) => Err(format!("{e:#}")),
+        Err(e) => Err(clean(&format!("{e:#}"))),
     }
 }
 
@@ -294,12 +309,12 @@ pub async fn may_run(shared: &Shared, c: Ctl) -> bool {
         match decide(c, &me, mine, &peers, link::now_ms()) {
             Gate::Ask(node) if asked.insert(node.clone()) => {
                 if let Err(why) = ask(shared, &node).await {
-                    let name = link::peer_name(&shared.lock(), &node);
+                    let name = &node;
                     break Gate::Hold(format!("{} waits: this Mac can't tell whether {name} runs it ({why})", c.name()));
                 }
             }
             Gate::Ask(node) => {
-                let name = link::peer_name(&shared.lock(), &node);
+                let name = &node;
                 break Gate::Hold(format!("{} waits: {name} answered, but not whether it runs it", c.name()));
             }
             g => break g,
@@ -419,15 +434,14 @@ pub fn handover(core: &Core, c: Ctl, repos: &BTreeSet<String>, teams: &BTreeSet<
             let cfg = core.build.config.as_ref().map(|(cfg, ..)| cfg.clone());
             let queued: Vec<Value> = tasks.iter().filter(|t| t.state == "queued").take(100).map(|t| json!({ "docket": t.docket, "key": t.key })).collect();
             let offers = core.store.meta_get("build.linear.offers").ok().flatten().and_then(|s| serde_json::from_str::<BTreeMap<String, Value>>(&s).ok()).map_or(0, |o| o.len());
-            let mut uncovered_repos: BTreeMap<String, usize> = cfg.iter().flat_map(|c| c.repos.keys()).filter(|r| !repos.contains(*r)).map(|r| (r.clone(), 0)).collect();
-            for t in tasks.iter().filter(|t| !t.finished() && !repos.contains(&t.repo)) {
-                *uncovered_repos.entry(t.repo.clone()).or_default() += 1;
-            }
-            let uncovered_teams: Vec<String> =
-                cfg.iter().flat_map(|c| c.linear.iter().flat_map(|l| l.teams.keys())).filter(|t| !teams.contains(*t)).take(MAX_ASKED).cloned().collect();
+            // What its intake takes in that the peer's wouldn't. Its Builds
+            // stay with their dockets, so they aren't counted.
+            let (mine_r, mine_t) = cfg.as_deref().map(build_intake).unwrap_or_default();
+            let uncovered_repos: Vec<Value> = mine_r.iter().filter(|r| !repos.contains(*r)).take(MAX_ASKED).map(|r| json!({ "repo": r })).collect();
+            let uncovered_teams: Vec<&String> = mine_t.iter().filter(|t| !teams.contains(*t)).take(MAX_ASKED).collect();
             v["queued"] = json!(queued);
             v["offers"] = json!(offers);
-            v["uncovered"] = json!(uncovered_repos.into_iter().take(MAX_ASKED).map(|(repo, tasks)| json!({ "repo": repo, "tasks": tasks })).collect::<Vec<_>>());
+            v["uncovered"] = json!(uncovered_repos);
             v["uncovered_teams"] = json!(uncovered_teams);
             let ready = !is_on && queued.is_empty() && offers == 0;
             v["ready"] = json!(ready);
@@ -453,7 +467,7 @@ pub fn taken(core: &mut Core, c: Ctl, by: &str, keys: &[String]) -> Result<usize
     if c != Ctl::Review || on(core, c) {
         return Ok(0);
     }
-    let name = link::peer_name(core, by);
+    let name = by;
     let mut n = 0;
     for key in keys.iter().take(MAX_ROWS) {
         let Some(mut p) = crate::review::get(core, key)? else { continue };
@@ -561,9 +575,8 @@ pub fn uncovered(c: Ctl, v: &Value) -> Vec<String> {
         .take(MAX_ASKED)
         .filter_map(|u| {
             let repo = u["repo"].as_str().filter(|r| repo_ok(r))?;
-            let n = u["prs"].as_u64().or(u["tasks"].as_u64()).unwrap_or(0).min(1_000_000);
-            let what = if c == Ctl::Review { "open PR" } else { "open Build" };
-            Some(if n > 0 { format!("{repo} ({n} {what}{})", if n == 1 { "" } else { "s" }) } else { repo.to_string() })
+            let n = u["prs"].as_u64().unwrap_or(0).min(1_000_000);
+            Some(if n > 0 && c == Ctl::Review { format!("{repo} ({n} open PR{})", if n == 1 { "" } else { "s" }) } else { repo.to_string() })
         })
         .collect();
     out.extend(list("uncovered_teams").iter().take(MAX_ASKED).filter_map(|t| t.as_str().filter(|t| team_ok(t)).map(|t| format!("Linear team {t}"))));
@@ -594,7 +607,10 @@ pub fn read_handover(c: Ctl, here: &str, from: &str, name: &str, v: &Value, repo
         Ctl::Review => {
             let busy = list("in_flight");
             if !busy.is_empty() {
-                let what: Vec<String> = busy.iter().take(5).map(|r| format!("round {} of {}#{}", r["round"], r["repo"].as_str().unwrap_or("?"), r["pr"])).collect();
+                // Its words, as far as they read: never text of its own.
+                let n = |v: &Value| v.as_i64().filter(|n| (0..=1_000_000_000).contains(n)).map_or("?".to_string(), |n| n.to_string());
+                let what: Vec<String> =
+                    busy.iter().take(5).map(|r| format!("round {} of {}#{}", n(&r["round"]), r["repo"].as_str().filter(|r| repo_ok(r)).unwrap_or("a repo"), n(&r["pr"]))).collect();
                 bail!(
                     "{} in flight on {name} ({}{}): let {} post, or dismiss {}, there first",
                     if busy.len() == 1 { "a round is" } else { "rounds are" },
@@ -608,7 +624,7 @@ pub fn read_handover(c: Ctl, here: &str, from: &str, name: &str, v: &Value, repo
         Ctl::Build => {
             let queued = list("queued");
             if !queued.is_empty() {
-                let what: Vec<&str> = queued.iter().take(5).filter_map(|q| q["docket"].as_str()).collect();
+                let what: Vec<&str> = queued.iter().take(5).filter_map(|q| q["docket"].as_str().filter(|d| super::DocketId::parse(d).is_some())).collect();
                 bail!(
                     "{} Build{} queued on {name} ({}): start or discard {} there first",
                     queued.len(),
@@ -679,11 +695,18 @@ fn covers(shared: &Shared, c: Ctl) -> Result<(BTreeSet<String>, BTreeSet<String>
             let cfg = crate::review::config(shared)?;
             Ok((cfg.repos.keys().cloned().collect(), BTreeSet::new()))
         }
-        Ctl::Build => {
-            let cfg = crate::build::config(shared)?;
-            Ok((cfg.repos.keys().cloned().collect(), cfg.linear.iter().flat_map(|l| l.teams.keys().cloned()).collect()))
-        }
+        Ctl::Build => Ok(build_intake(&*crate::build::config(shared)?)),
     }
+}
+
+/// A peer's words in a message here: what doesn't show taken out, and cut.
+pub fn clean(s: &str) -> String {
+    let mut out: String =
+        s.chars().map(|c| if c.is_control() || matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}') { ' ' } else { c }).take(600).collect();
+    if s.chars().count() > 600 {
+        out.push('…');
+    }
+    out
 }
 
 /// A query value, percent-encoded.
@@ -719,18 +742,17 @@ pub async fn prepare_on(shared: &Shared, c: Ctl, opts: Opts) -> Result<Taking> {
         if !core.link.in_fleet() {
             return Ok(Taking::default());
         }
-        super::store::peers(core.store.conn())?.into_iter().map(|p| (link::peer_name(&core, &p.node), p.node)).collect()
+        super::store::peers(core.store.conn())?.into_iter().map(|p| (p.node.clone(), p.node)).collect()
     };
     let (repos, teams) = covers(shared, c)?;
     let mut taking = Taking::default();
     for (name, node) in peers {
         // Its word now, live: never only what was last heard.
-        match ask(shared, &node).await {
-            Ok(()) => {}
-            Err(why) => bail!("{} wasn't turned on: this Mac can't tell whether {name} runs it ({why}). Try again once it answers", c.name()),
-        }
-        let awake = presence::awake(&shared.lock(), &node);
-        if !awake {
+        let answered = match ask(shared, &node).await {
+            Ok(a) => a,
+            Err(why) => bail!("{} wasn't turned on: this Mac can't tell whether {name} runs it ({}). Try again once it answers", c.name(), clean(&why)),
+        };
+        if !answered {
             if opts.peer_away {
                 say!("fleet: {} turned on here with {name} away, without its hand-over", c.name());
                 continue;
@@ -761,7 +783,7 @@ pub async fn prepare_on(shared: &Shared, c: Ctl, opts: Opts) -> Result<Taking> {
             Some(Err(why)) => bail!("{} wasn't turned on: this Mac can't read whether {name} runs it ({why})", c.name()),
             _ => {}
         }
-        let v = fetch(shared, c, &node, &repos, &teams).await.map_err(|e| anyhow!("{} wasn't turned on: {e:#}", c.name()))?;
+        let v = fetch(shared, c, &node, &repos, &teams).await.map_err(|e| anyhow!("{} wasn't turned on: {}", c.name(), clean(&format!("{e:#}"))))?;
         let here = shared.lock().fleet.node().unwrap_or("this Mac").to_string();
         let t = read_handover(c, &here, &node, &name, &v, &repos, &teams, opts).map_err(|e| anyhow!("{} wasn't turned on: {e:#}", c.name()))?;
         taking.from = t.from;
@@ -846,7 +868,7 @@ pub fn import(core: &mut Core, c: Ctl, t: &Taking) -> Result<Vec<String>> {
 /// On a moved PR's docket: where its rounds were before, once.
 pub fn continued(core: &mut Core, p: &Pr) -> Result<()> {
     let Some(m) = p.extra.get("moved_from").filter(|m| m.is_object()).cloned() else { return Ok(()) };
-    let name = m["node"].as_str().map(|n| link::peer_name(core, n)).unwrap_or_default();
+    let name = m["node"].as_str().unwrap_or_default();
     crate::review::event(core, p, "continued", json!({ "from_node": m["node"], "from_docket": m["docket"], "name": name, "rounds": m["round"] }), &Who::Hub)
 }
 
@@ -868,11 +890,7 @@ pub async fn tell_taken(shared: &Shared, c: Ctl, from: &str, keys: Vec<String>) 
 pub async fn status(shared: &Shared) -> Value {
     let peers: Vec<(String, String)> = {
         let core = shared.lock();
-        if core.link.in_fleet() {
-            super::store::peers(core.store.conn()).unwrap_or_default().into_iter().map(|p| (p.node.clone(), link::peer_name(&core, &p.node))).collect()
-        } else {
-            Vec::new()
-        }
+        if core.link.in_fleet() { super::store::peers(core.store.conn()).unwrap_or_default().into_iter().map(|p| (p.node.clone(), p.node)).collect() } else { Vec::new() }
     };
     for (node, _) in &peers {
         let _ = ask(shared, node).await;
@@ -893,7 +911,9 @@ pub async fn status(shared: &Shared) -> Value {
             let (awake, last, said) = {
                 let core = shared.lock();
                 let p = core.link.presence.get(node).cloned().unwrap_or_default();
-                (presence::awake(&core, node), p.last_heard, p.controllers.clone())
+                // Awake, and no connect failed since it was last heard.
+                let answering = presence::awake(&core, node) && !(p.asleep_at.is_some() && p.asleep_at >= p.last_heard);
+                (answering, p.last_heard, p.controllers.clone())
             };
             let said = said.and_then(|s| s.ok()).and_then(|s| s.get(&c).copied());
             // Moving it here from this peer: its hand-over, judged as a
@@ -910,10 +930,10 @@ pub async fn status(shared: &Shared) -> Value {
                             let not = (!left.is_empty()).then(|| uncovered_words(c, &me, &left));
                             match read_handover(c, &me, node, name, &v, repos, teams, Opts::default()) {
                                 Ok(t) => json!({ "safe": true, "rows": t.rows.len() + t.keys.len() }),
-                                Err(e) => json!({ "safe": false, "why": format!("{e:#}"), "uncovered": not }),
+                                Err(e) => json!({ "safe": false, "why": clean(&format!("{e:#}")), "uncovered": not }),
                             }
                         }
-                        Err(e) => json!({ "safe": false, "why": format!("{e:#}") }),
+                        Err(e) => json!({ "safe": false, "why": clean(&format!("{e:#}")) }),
                     },
                 }
             };

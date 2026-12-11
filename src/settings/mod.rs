@@ -584,7 +584,9 @@ pub fn turns_on(core: &crate::hub::Core, change: &MetaChange) -> Vec<crate::flee
     if change.review_enabled == Some(true) && !crate::review::enabled(core) {
         out.push(Ctl::Review);
     }
-    if change.build_paused == Some(false) && crate::build::paused(core) {
+    // Resuming Build turns a controller on only where it has an intake: a
+    // Mac with none runs its own Builds and takes nothing in.
+    if change.build_paused == Some(false) && crate::build::paused(core) && crate::fleet::controllers::build_configured(core) {
         out.push(Ctl::Build);
     }
     out
@@ -601,6 +603,8 @@ fn write_meta_locked(core: &mut crate::hub::Core, change: &MetaChange) -> Result
             }
         }
         crate::fleet::controllers::turned_on(core, c).map_err(SettingsError::Internal)?;
+        // What it held for before is no longer so: its next step decides.
+        core.link.held.remove(c.key());
     }
     if let Some(p) = change.build_paused {
         core.store.meta_set("build.paused", if p { "1" } else { "0" }).map_err(SettingsError::Internal)?;
