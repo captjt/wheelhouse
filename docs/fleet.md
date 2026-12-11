@@ -3,10 +3,13 @@
 Wheelhouse can run a hub on each of your Macs (the MacBook Pro and the
 Mac Studio), with no hosted database between them. The design and its
 phases are in the Claude Doc *Wheelhouse Fleet: specification*, attached
-to D-548. This page is what's built so far: **phase 2, node ids and docket
-prefixes**, and **phase 3, pairing two hubs, each following the other, read
-only.** One Inbox across Macs, and writing to the other Mac's dockets,
-come later.
+to D-548. This page is what's built: node ids and docket prefixes (phase
+2), pairing two hubs, each following the other, read only (phase 3),
+memory from either Mac (phase 4), one Inbox and answers across Macs, with
+the phone through one of them (phase 5), and the pen, which moves the
+writing of one docket, its work with it (phase 6). Controllers on either
+Mac (phase 7) and a third Mac come later. The user's guide is on
+getwheelhouse.dev, under "Two Macs" (`site/src/content/docs/fleet/`).
 
 Until a Mac's hub has its own node id and prefix, don't start a hub there:
 keep it a Rex host of the other Mac's hub (phase 1). An unpaired hub with
@@ -610,12 +613,14 @@ wh pen ask D-12             # from the Mac holding it: it comes here now
 wh pen work D-12            # where its work is on this Mac; --retry takes it in now
 ```
 
-In the apps, a docket whose pen is the other Mac's shows "on Studio's pen
-· Ask for it", and what would write it (status, title, intent, links) is
-greyed. **Hand to Studio** is in the Mac app's Docket menu and in the
-inspector of both apps (a chip on a phone). Each Mac goes by the name it
-gives itself in its `hello` (its computer name, as pushes say it), or its
-node id when it gives none; `/api/state` serves them as `fleet.names`.
+In the apps, a docket whose pen is the other Mac's shows "on Mac Studio's
+pen · Ask for it", and what would write it (status, title, intent, links)
+is greyed. **Hand to Mac Studio** is in the Mac app's Docket menu and in
+the inspector of both apps (a chip on a phone). Each Mac goes by the name
+it gives itself in its `hello` (its computer name, as pushes say it), or
+its node id when it gives none; `/api/state` serves them as `fleet.names`
+in every answer, and the apps use them wherever they name a Mac: the pen,
+the Inbox's Mac chip, "Mac Studio asleep", "answer it on Mac Studio".
 
 Both Macs must be awake: the giving Mac asks the other first whether it's
 there, holds the docket and passes pens, and nothing is written when it
@@ -842,13 +847,16 @@ Pro's hub, as it is today.
    from the Studio's screen.
 8. **What to serve**: unset, each Mac serves `memory:*`, every repo's
    memory and nothing else. Add `owner/name` for a repo whose review
-   dockets should go, only where that's allowed, or `*` for all of this
-   Mac's dockets. With the default, none of the Studio's agent dockets are
-   served, so the MacBook Pro sees none of its agents and has nothing to
-   answer. For the Studio's agents to show and be answered from the
-   MacBook Pro, the Studio serves their dockets: today that's `*`
-   (`wh settings set fleet.serve '["*"]'` on the Studio), as an agent's
-   docket names no repo on the record (see "What each Mac serves").
+   dockets and agents' dockets should go, only where that's allowed, or
+   `*` for all of this Mac's dockets. With the default, none of the
+   Studio's agent dockets are served, so the MacBook Pro sees none of its
+   agents and has nothing to answer. For the Studio's agents to show and be
+   answered from the MacBook Pro, the Studio serves their repos: `wh fleet
+   repos --mine captjt` lists them, and `wh settings set fleet.serve
+   '["captjt/*","memory:*"]'` on the Studio serves every agent's docket
+   worked in a folder of a `captjt/…` repo (by the folder's remote, as
+   "What each Mac serves" says). A folder that isn't a git repo with an
+   `owner/name` remote is served only by `*`.
    **What `*` gives the MacBook Pro**: a copy of every docket the Studio
    numbers (`S-`): agents' prompts and turns, notes, decisions, intents,
    attached files, review dockets and what reviewers wrote, all of every
@@ -994,7 +1002,7 @@ background, and leaves this version's tables (`memory_entry`,
 `memory_vecs`) alone, saying they aren't classed. Coming forward again
 builds this table again and keeps the embeddings it had.
 
-## Limits of phase 3
+## Limits
 
 - **Two Macs.** Each serves only its own strand, never what it holds of
   another's: there's no relaying. A third Mac would have to pair with each
@@ -1042,17 +1050,17 @@ builds this table again and keeps the embeddings it had.
   its agents (`[wheelhouse]`, `[rex-inbox]`). Sending a command from the
   other Mac would be a feature of its own, with an explicit list of the
   commands allowed.
-- **Ordinary dockets by repo.** `owner/name` serves a repo's memory and
-  review dockets only (see "What each Mac serves").
+- **Agents' dockets by their folders.** `owner/name` serves an agent's
+  docket by the repos of the folders its agents worked in on this Mac;
+  one worked in a folder that isn't a git repo with an `owner/name`
+  remote, or on another machine, goes only with `*` (see "What each Mac
+  serves").
 
 ## What isn't built yet
 
 Controllers moving between Macs (phase 7); a third
 Mac; relaying (a Mac serves only what it wrote); taking a node or key out
-with `purge` (refused for now; `revoke` works); the `after` field; and
-keying a docket's agents by node in the fold (`src/record/fold.rs`,
-`join`). `@local` and `@mbp` are still one node, so an agent claimed
-before the switch stays one agent after it.
+with `purge` (refused for now; `revoke` works); and the `after` field.
 
 A teammate who joins a Teams workspace later with a handle equal to a
 node id is read by docket shape everywhere it matters (the fold, the apps,
