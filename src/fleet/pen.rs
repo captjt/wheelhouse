@@ -214,7 +214,10 @@ pub async fn give(shared: &Shared, docket: &str, to: Option<&str>, force: bool, 
         }
         let served = link::served(&core).map_err(|e| refuse(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
         if !served.has_for(docket, &to) {
-            return Err(refuse(StatusCode::CONFLICT, format!("{docket} isn't served to {to}, so it can't write it: serve it there first (wh fleet serve)")));
+            return Err(refuse(
+                StatusCode::CONFLICT,
+                format!("{docket} isn't served to {to}, so it can't write it: serve it to {to} first (fleet.serve, in Settings; wh fleet repos says what's served)"),
+            ));
         }
         to
     };

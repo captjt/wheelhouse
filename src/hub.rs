@@ -3033,7 +3033,10 @@ mod fleet_tests {
         }
         // Given to a Mac it isn't served to: refused here.
         let (s, why) = pen::give(&mbp, &hidden, None, false, false).await.unwrap_err();
-        assert!(s == StatusCode::CONFLICT && why.contains("isn't served to studio"), "{why}");
+        assert!(
+            s == StatusCode::CONFLICT && why.contains("isn't served to studio") && why.contains("serve it to studio first (fleet.serve") && !why.contains("wh fleet serve"),
+            "{why}"
+        );
         // An offer only from the Mac holding it, on one held there.
         let (s, _) = pen::from_peer(&mut studio.lock(), "mbp", &serde_json::json!({ "action": "offer", "docket": hidden, "by": { "type": "person" } })).unwrap_err();
         assert_eq!(s, StatusCode::NOT_FOUND);
