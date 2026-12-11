@@ -1452,6 +1452,26 @@ mod fleet_tests {
         let why = format!("studio's strand of {s2} has a gap at #2 it doesn't fill");
         assert!(halted.iter().any(|h| h.docket == s2 && h.seq == 2 && h.why == why), "{halted:?}");
         assert!(halted.iter().all(|h| h.docket != "S-9"), "a docket not held here stopped: {halted:?}");
+        // A gap after the pen went to a third Mac (one added after the
+        // docket's pen moved, say): only that Mac serves what it wrote
+        // there, and nothing passes it on. Said so.
+        let s3 = studio.lock().open(&Who::Hub, "Moved on", Value::Null).unwrap();
+        take_all(&mbp, "studio", wires(&studio).into_iter().filter(|w| w.docket == s3).collect()).await.unwrap();
+        let env = "{\"pen\":\"air\"}";
+        let id = crate::record::chain::id_string(&crate::record::chain::entry_id(env.as_bytes()));
+        mbp.lock()
+            .store
+            .conn_for_tests()
+            .execute(
+                "INSERT INTO entries (docket, node, seq, id, chain, kind, at, keyid, envelope, pen) VALUES (?1, 'studio', 2, ?2, ?3, 'pen', '2026-12-10T00:00:00.000Z', 'k', ?4, 'air')",
+                rusqlite::params![s3, id, "0".repeat(64), env],
+            )
+            .unwrap();
+        raw_on(&studio, &s3, 4, "{\"later\":1}");
+        take_all(&mbp, "studio", wires(&studio).into_iter().filter(|w| w.docket == s3 && w.seq == 4).collect()).await.expect("the pass goes on");
+        let halted = fs::halted(mbp.lock().store.conn()).unwrap();
+        let why = format!("{s3} was written on air under its pen from #3, and only air serves what it wrote there: this Mac follows {s3} no further");
+        assert!(halted.iter().any(|h| h.docket == s3 && h.seq == 3 && h.why == why), "{halted:?}");
     }
 
     /// The studio takes an answer only from a peer `fleet.answer` names,

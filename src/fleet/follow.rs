@@ -907,7 +907,22 @@ async fn repair_strand(shared: &Shared, node: &str, docket: &str, known: Option<
             let held: Vec<i64> =
                 conn.prepare("SELECT seq FROM entries WHERE docket = ?1 ORDER BY seq")?.query_map(rusqlite::params![docket], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
             let seq = held.iter().zip(1..).find(|(s, n)| **s != *n).map_or(held.len() as i64 + 1, |(_, n)| n);
-            let why = format!("{node}'s strand of {docket} has a gap at #{seq} it doesn't fill");
+            // A pen passed to a third Mac before the gap: what it wrote
+            // under it is served by it alone, never passed on (a Mac added
+            // after a docket's pen moved).
+            let holder: Option<String> = conn
+                .query_row(
+                    "SELECT pen FROM entries WHERE docket = ?1 AND seq < ?2 AND kind = ?3 ORDER BY seq DESC LIMIT 1",
+                    rusqlite::params![docket, seq, crate::record::fold::PEN],
+                    |r| r.get(0),
+                )
+                .ok()
+                .flatten();
+            let me = core.fleet.node().unwrap_or_default();
+            let why = match holder.filter(|h| h != node && h != me && super::node_ok(h)) {
+                Some(h) => format!("{docket} was written on {h} under its pen from #{seq}, and only {h} serves what it wrote there: this Mac follows {docket} no further"),
+                None => format!("{node}'s strand of {docket} has a gap at #{seq} it doesn't fill"),
+            };
             stop(&core, Halt { docket: docket.into(), node: node.into(), seq, ours: String::new(), theirs: String::new(), why, at: crate::time::now_ms() }, None)?;
             return Ok(());
         }

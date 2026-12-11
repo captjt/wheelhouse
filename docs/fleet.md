@@ -635,6 +635,13 @@ passed:
   a docket's home follows the Mac holding its pen, so a third Mac would be
   left with a gap. A pen passes between two Macs.
 
+  That holds for pens passed from now on, not for those passed before. A
+  Mac added later (after a revoked one, say) gets a docket whose pen once
+  moved without what the other Mac wrote under it, since nothing passes
+  that on: it holds the docket up to the pen, and stops there, saying
+  "D-12 was written on studio under its pen from #7, and only studio
+  serves what it wrote there". The rest of the fleet goes on.
+
 What the agents on this Mac did on a docket while its pen was away and
 couldn't be kept (leaving it, say) is written when the pen comes back.
 
