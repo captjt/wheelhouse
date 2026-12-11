@@ -2910,6 +2910,23 @@ mod fleet_tests {
         assert!(e.contains(&format!("{d} is mbp's, written here (wh pen give {d})")), "{e}");
         assert_eq!(fs::peers(mbp.lock().store.conn()).unwrap().len(), 1, "still following the studio");
         assert!(studio.lock().store.state(&d).unwrap().is_some(), "nothing dropped");
+        // Nor shared with a workspace from here: refused before the
+        // workspace is asked for anything.
+        mbp.lock().team = Some(crate::team::member::Team {
+            config: crate::team::member::Config { url: "http://127.0.0.1:9".into(), id: "ws".into(), name: "Acme".into(), prefix: "ACME".into(), handle: "you".into() },
+            roster: Default::default(),
+            people: Default::default(),
+            aliases: Default::default(),
+            halted: Default::default(),
+            online: false,
+            last_error: None,
+            cursor: 0,
+            wake: Default::default(),
+            busy: Default::default(),
+        });
+        let e = crate::team::member::share(&mbp, &d).await.unwrap_err().to_string();
+        assert!(e.contains(&format!("{d} is written on studio now")), "{e}");
+        mbp.lock().team = None;
         // Nor a call or a build on it here: refused before anything is made.
         let e = crate::calls::add(&mut mbp.lock(), Some(&d), None, "hello").unwrap_err().to_string();
         assert!(e.contains("is written on studio now"), "{e}");
