@@ -2013,6 +2013,46 @@ mod tests {
 
     // ---- strands ----
 
+    #[test]
+    fn a_stores_own_dockets_are_those_it_opened() {
+        let dir = scratch("own");
+        let s = Store::open(&dir.0.join("wheelhouse.db")).unwrap();
+        // D-1 its own; S-6 the studio's, which this store (local) wrote #3
+        // and #4 of while it held S-6's pen.
+        s.conn
+            .execute_batch(
+                "INSERT INTO entries (docket, node, seq, id, chain, kind, at, keyid, envelope, pen) VALUES
+                 ('D-1', 'local', 1, 'sha256:1', '00', 'open', '2026-12-10T00:00:00.000Z', 'k', '{}', NULL),
+                 ('S-6', 'studio', 1, 'sha256:2', '00', 'open', '2026-12-10T00:00:00.000Z', 'k', '{}', NULL),
+                 ('S-6', 'studio', 2, 'sha256:5', '00', 'pen', '2026-12-10T00:00:00.000Z', 'k', '{}', 'local'),
+                 ('S-6', 'local', 3, 'sha256:3', '00', 'note', '2026-12-10T00:00:00.000Z', 'k', '{}', NULL),
+                 ('S-6', 'local', 4, 'sha256:4', '00', 'note', '2026-12-10T00:00:00.000Z', 'k', '{}', NULL);",
+            )
+            .unwrap();
+        let r = s.fleet_recorded().unwrap();
+        assert_eq!(r.prefixes.into_iter().collect::<Vec<_>>(), [("D".to_string(), 1)]);
+    }
+
+    #[test]
+    fn a_docket_two_macs_wrote_reads_in_seq_order() {
+        let dir = scratch("order");
+        let s = Store::open(&dir.0.join("wheelhouse.db")).unwrap();
+        // S-6's #3 written by another Mac than #1, #2 and #4, under the pen
+        // passed to it and back: read in seq order, never by who wrote it.
+        s.conn
+            .execute_batch(
+                "INSERT INTO entries (docket, node, seq, id, chain, kind, at, keyid, envelope, pen) VALUES
+                 ('S-6', 'studio', 1, 'sha256:1', '00', 'open', '2026-12-10T00:00:00.000Z', 'k', '{}', NULL),
+                 ('S-6', 'studio', 2, 'sha256:2', '00', 'pen', '2026-12-10T00:00:01.000Z', 'k', '{}', 'mbp'),
+                 ('S-6', 'mbp', 3, 'sha256:3', '00', 'pen', '2026-12-10T00:00:02.000Z', 'k', '{}', 'studio'),
+                 ('S-6', 'studio', 4, 'sha256:4', '00', 'note', '2026-12-10T00:00:03.000Z', 'k', '{}', NULL);",
+            )
+            .unwrap();
+        let seqs = |v: Vec<Stored>| v.into_iter().map(|s| s.seq).collect::<Vec<_>>();
+        assert_eq!(seqs(s.entries("S-6").unwrap()), [1, 2, 3, 4]);
+        assert_eq!(seqs(s.entries_after("S-6", 1, 2).unwrap()), [2, 3]);
+    }
+
     /// A folder of its own for a test's store, gone after.
     fn scratch(name: &str) -> crate::hub::TestDir {
         static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

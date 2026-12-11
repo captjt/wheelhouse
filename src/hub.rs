@@ -1367,6 +1367,93 @@ mod fleet_tests {
         assert!(halted(shared.lock().store.conn()).unwrap().iter().all(|h| h.docket != crate::fleet::roster::LOG), "the fleet log was stopped");
     }
 
+    /// A peer's strand of a docket with a gap no repair fills: that strand
+    /// stops, at the first entry missing and in this build's words, and the
+    /// rest of the peer's are followed on.
+    #[tokio::test]
+    async fn a_strand_with_a_gap_stops_and_the_peer_is_followed_on() {
+        use crate::fleet::follow::take_all;
+        use crate::fleet::roster::tests::{Log, key_data};
+        use crate::fleet::store::{self as fs, Wire};
+        use crate::record::Key;
+        let (dm, ds) = (scratch(), scratch());
+        let mut mbp = hub(&dm, Some("mbp"), Some("D")).unwrap();
+        let mh = mbp.keys.get_or_create("hub").unwrap().0.clone();
+        let mut studio = hub(&ds, Some("studio"), Some("S")).unwrap();
+        let sh = studio.keys.get_or_create("hub").unwrap().0.clone();
+        let (mut log, _) = Log::fleet(&[("mbp", "owner", &Key::generate("owner")), ("mbp", "hub", &mh)]);
+        log.push("node", serde_json::json!({ "node": "studio", "prefix": "S", "added_by": "root" })).unwrap();
+        let fid = log.roster.id.clone();
+        log.push("key", key_data(&fid, "studio", "hub", &sh)).unwrap();
+        mbp.link.roster = Some(log.roster.clone());
+        studio.link.roster = Some(log.roster.clone());
+        studio.link.serve = vec!["*".into()];
+        let s1 = studio.open(&Who::Hub, "Two writers", Value::Null).unwrap();
+        studio.append(&s1, "note", &Who::Hub, Some("#2".into()), Value::Null).unwrap();
+        let (mbp, studio) = (Shared::new(mbp), Shared::new(studio));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let app = crate::fleet::api::routes().with_state(studio.clone());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let peer = |node: &str, url: String| fs::Peer { node: node.into(), url, journal_id: None, cursor: 0, hello: None, skew_ms: None, last_ok: None, last_error: None };
+        fs::peer_put(mbp.lock().store.conn(), &peer("studio", url)).unwrap();
+        fs::peer_put(studio.lock().store.conn(), &peer("mbp", "http://127.0.0.1:9".into())).unwrap();
+        let wires = |h: &Shared| -> Vec<Wire> {
+            let core = h.lock();
+            let served = crate::fleet::link::served(&core).unwrap();
+            fs::changes(core.store.conn(), core.store.own(), 0, 500, |d| served.has(d)).unwrap().0
+        };
+        take_all(&mbp, "studio", wires(&studio)).await.unwrap();
+        assert_eq!(fs::strand_head(mbp.lock().store.conn(), &s1, "studio").unwrap().0, 2);
+        // The studio's strand of it skips #3 (lost there, say), then #4.
+        let raw = |h: &Shared, node: &str, seq: i64, envelope: &str| {
+            let id = crate::record::chain::id_string(&crate::record::chain::entry_id(envelope.as_bytes()));
+            h.lock()
+                .store
+                .conn_for_tests()
+                .execute(
+                    "INSERT INTO entries (docket, node, seq, id, chain, kind, at, keyid, envelope) VALUES (?1, ?2, ?3, ?4, ?5, 'note', '2026-12-10T00:00:00.000Z', 'k', ?6)",
+                    rusqlite::params![s1, node, seq, id, "0".repeat(64), envelope],
+                )
+                .unwrap();
+        };
+        raw(&studio, "studio", 4, "{\"four\":1}");
+        let s2 = studio.lock().open(&Who::Hub, "One writer", Value::Null).unwrap();
+        // #4 is a gap here however much of the studio's strand comes: that
+        // strand stops, said why, and the page's other docket is taken in.
+        let page: Vec<Wire> = wires(&studio).into_iter().filter(|w| (w.docket == s1 && w.seq == 4) || w.docket == s2).collect();
+        assert_eq!(page.len(), 2, "{page:?}");
+        take_all(&mbp, "studio", page).await.expect("the pass goes on");
+        let halted = fs::halted(mbp.lock().store.conn()).unwrap();
+        let why = format!("studio's strand of {s1} has a gap at #3 it doesn't fill");
+        assert!(halted.iter().any(|h| h.docket == s1 && h.node == "studio" && h.seq == 3 && h.why == why), "{halted:?}");
+        assert!(halted.iter().all(|h| !h.why.contains("which a later build allows")), "never the bridge build's words: {halted:?}");
+        assert_eq!(fs::strand_head(mbp.lock().store.conn(), &s2, "studio").unwrap().0, 1, "the rest is followed");
+        // A gap in a docket only the studio wrote: it lost entries, which no
+        // update mends; said so, at the first entry missing.
+        let raw_on = |h: &Shared, docket: &str, seq: i64, envelope: &str| {
+            let id = crate::record::chain::id_string(&crate::record::chain::entry_id(envelope.as_bytes()));
+            h.lock()
+                .store
+                .conn_for_tests()
+                .execute(
+                    "INSERT INTO entries (docket, node, seq, id, chain, kind, at, keyid, envelope) VALUES (?1, 'studio', ?2, ?3, ?4, 'note', '2026-12-10T00:00:00.000Z', 'k', ?5)",
+                    rusqlite::params![docket, seq, id, "0".repeat(64), envelope],
+                )
+                .unwrap();
+        };
+        raw_on(&studio, &s2, 3, "{\"lost\":1}");
+        // And one this Mac doesn't hold at all, from its second entry: left out.
+        raw_on(&studio, "S-9", 2, "{\"stray\":1}");
+        let page: Vec<Wire> = wires(&studio).into_iter().filter(|w| (w.docket == s2 && w.seq == 3) || w.docket == "S-9").collect();
+        assert_eq!(page.len(), 2, "{page:?}");
+        take_all(&mbp, "studio", page).await.expect("the pass goes on");
+        let halted = fs::halted(mbp.lock().store.conn()).unwrap();
+        let why = format!("studio's strand of {s2} has a gap at #2 it doesn't fill");
+        assert!(halted.iter().any(|h| h.docket == s2 && h.seq == 2 && h.why == why), "{halted:?}");
+        assert!(halted.iter().all(|h| h.docket != "S-9"), "a docket not held here stopped: {halted:?}");
+    }
+
     /// The studio takes an answer only from a peer `fleet.answer` names,
     /// only on a docket of its own it serves, only an action it knows, and
     /// each once; it says whether it takes them in its hello and with its
@@ -3323,6 +3410,27 @@ mod fleet_tests {
         assert!(e.contains("fleet.prefix is S, but this store's dockets are numbered under D- (1 docket)"), "{e}");
         // And nothing was kept of the attempt.
         assert_eq!(Store::open(&dir.join("wheelhouse.db")).unwrap().fleet_recorded().unwrap().node, None);
+    }
+
+    #[test]
+    fn a_hub_that_wrote_another_macs_docket_still_starts_as_itself() {
+        let dir = scratch();
+        let mut core = hub(&dir, Some("studio"), Some("S")).unwrap();
+        core.open(&Who::Owner, "Its own", json!({})).unwrap();
+        // mbp's D-6, which the studio wrote #3 of while it held D-6's pen,
+        // followed here.
+        core.store
+            .conn()
+            .execute_batch(
+                "INSERT INTO entries (docket, node, seq, id, chain, kind, at, keyid, envelope, pen) VALUES
+                 ('D-6', 'mbp', 1, 'sha256:1', '00', 'open', '2026-12-10T00:00:00.000Z', 'k', '{}', NULL),
+                 ('D-6', 'mbp', 2, 'sha256:3', '00', 'pen', '2026-12-10T00:00:00.500Z', 'k', '{}', 'studio'),
+                 ('D-6', 'studio', 3, 'sha256:2', '00', 'note', '2026-12-10T00:00:01.000Z', 'k', '{}', NULL);",
+            )
+            .unwrap();
+        drop(core);
+        let core = hub(&dir, Some("studio"), Some("S")).expect("starts as studio, prefix S");
+        assert_eq!(core.store.fleet_recorded().unwrap().prefixes.into_keys().collect::<Vec<_>>(), ["S"]);
     }
 
     #[test]

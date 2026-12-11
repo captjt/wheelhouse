@@ -582,6 +582,8 @@ pub fn drop_strands(c: &mut Connection, node: &str, own: &str) -> Result<(usize,
     for d in &gone {
         entries += tx.execute("DELETE FROM entries WHERE docket = ?1", params![d])?;
         dockets += tx.execute("DELETE FROM dockets WHERE id = ?1", params![d])?;
+        // Nor its files asked for, if the fleet is paired again.
+        tx.execute("DELETE FROM fleet_files WHERE docket = ?1", params![d])?;
     }
     tx.execute("DELETE FROM fleet_halted WHERE node = ?1", params![node])?;
     // Its servers too: a hub rolled back to following that Mac as a Rex

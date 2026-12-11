@@ -351,8 +351,8 @@ pub fn resolve(s: &Settings, rec: &Recorded) -> Result<Identity> {
         let set = if s.prefix.is_some() { format!("fleet.prefix is {}", id.prefix()) } else { format!("fleet.prefix is unset ({})", id.prefix()) };
         bail!("{set}, but this store was written with prefix {was} (meta fleet_prefix): a hub's prefix is for life");
     }
-    // Every fleet docket on this store's own strand is its own: a peer's
-    // are on the peer's (`Store::fleet_recorded` counts only its own).
+    // Every fleet docket whose #1 is on this store's own strand is its own:
+    // a peer's are the peer's (`Store::fleet_recorded` counts only those).
     let others: Vec<String> = rec.prefixes.iter().filter(|(p, _)| p.as_str() != id.prefix()).map(|(p, n)| format!("{p}- ({n} docket{})", if *n == 1 { "" } else { "s" })).collect();
     if !others.is_empty() {
         let set = if s.prefix.is_some() { format!("fleet.prefix is {}", id.prefix()) } else { format!("fleet.prefix is unset ({})", id.prefix()) };
