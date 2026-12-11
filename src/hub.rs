@@ -2893,6 +2893,15 @@ mod fleet_tests {
         assert!(s == StatusCode::CONFLICT && why.contains("this Mac's already"), "{why}");
         let (s, why) = pen::give(&mbp, &d, None, false, false).await.unwrap_err();
         assert!(s == StatusCode::CONFLICT && why.contains("pen is studio's"), "{why}");
+        // Neither Mac leaves the fleet while the pen is away: mbp's docket
+        // would stay read only there, and the studio's writes on it would go
+        // with --drop. Refused before anything changes.
+        let e = crate::fleet::link::leave(&mut mbp.lock(), true).unwrap_err().to_string();
+        assert!(e.contains(&format!("{d} is written on studio (wh pen ask {d})")), "{e}");
+        let e = crate::fleet::link::leave(&mut studio.lock(), true).unwrap_err().to_string();
+        assert!(e.contains(&format!("{d} is mbp's, written here (wh pen give {d})")), "{e}");
+        assert_eq!(fs::peers(mbp.lock().store.conn()).unwrap().len(), 1, "still following the studio");
+        assert!(studio.lock().store.state(&d).unwrap().is_some(), "nothing dropped");
         // Nor a call or a build on it here: refused before anything is made.
         let e = crate::calls::add(&mut mbp.lock(), Some(&d), None, "hello").unwrap_err().to_string();
         assert!(e.contains("is written on studio now"), "{e}");

@@ -796,8 +796,12 @@ theirs stays, read only, and their panes stay theirs. `wh fleet leave
 wrote on one under its pen goes with it), and their servers; it keeps
 `F-0` and this Mac's own dockets whole (what a peer wrote on one under its
 pen too), and builds memory again from what's left; `wh verify` then
-passes on what it keeps. Give back the pens you hold first: a docket of
-the other Mac's whose pen is here is dropped with the rest. Stop the other Mac's hub before this one
+passes on what it keeps. It's refused while a pen is away, either way: a
+docket of this Mac's written on the other now (left, it would stay read
+only here), or one of the other Mac's written here (`--drop` would take
+what this Mac wrote on it with it). It names each, with what brings it
+back (`wh pen ask`, `wh pen give`); a Mac gone for good is revoked first,
+which brings its pens home. Stop the other Mac's hub before this one
 follows its panes again as a Rex host.
 
 ## Pairing the MacBook Pro and the Studio

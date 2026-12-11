@@ -1175,11 +1175,43 @@ pub fn revoke_plan(core: &Core, node: &str) -> Result<Value> {
     Ok(json!({ "node": node, "prefix": n.prefix, "keys": keys, "dockets": dockets }))
 }
 
+/// The dockets whose pen is away, said with what brings each back: this
+/// Mac's own, written on another Mac now (left, it would stay read only
+/// here for good), and another Mac's, written here now (`--drop` would
+/// take what this Mac wrote on it with it, the other Mac not having
+/// followed it yet). A Mac the fleet log revoked holds none: its pens
+/// come home.
+fn pens_away(core: &Core) -> Result<Vec<String>> {
+    let me = core.fleet.node().unwrap_or_default();
+    let revoked = |n: &str| core.link.roster.as_ref().and_then(|r| r.nodes.get(n)).is_some_and(|x| x.revoked_at.is_some());
+    let mut away = Vec::new();
+    for st in core.store.states()? {
+        let Some(pen) = st.pen.as_ref() else { continue };
+        if core.fleet.owns(&st.id) {
+            if pen.to != me && !revoked(&pen.to) {
+                away.push(format!("{} is written on {} (wh pen ask {})", st.id, pen.to, st.id));
+            }
+        } else if pen.to == me
+            && let Some(home) = core.link.peer_home(&core.fleet, &st.id)
+            && !revoked(&home)
+        {
+            away.push(format!("{} is {home}'s, written here (wh pen give {})", st.id, st.id));
+        }
+    }
+    Ok(away)
+}
+
 /// `wh fleet leave`: stop following every peer. With `drop`, take their
 /// dockets out of this store too, whole, so it holds only its own (each
 /// whole, what a peer wrote on one under its pen too) and the fleet log.
 pub fn leave(core: &mut Core, drop: bool) -> Result<Value> {
     ensure!(core.link.in_fleet(), "this Mac isn't in a fleet");
+    let away = pens_away(core)?;
+    ensure!(
+        away.is_empty(),
+        "a docket's pen is away, so leaving would strand it: {}. Bring each back first, or revoke a Mac gone for good (wh fleet revoke NODE), which brings its pens home",
+        away.join("; ")
+    );
     let own = core.store.own().to_string();
     let mut dropped = (0, 0);
     for p in fs::peers(core.store.conn())? {
