@@ -7,11 +7,9 @@
 # totals are its own only.
 # shellcheck shell=bash
 
-recap() { # hub
-  local q
-  q=$(jq -rn --arg s "$(date -u -v-6d +%Y-%m-%dT00:00:00Z)" --arg u "$(date -u -v+1d +%Y-%m-%dT00:00:00Z)" '"since=" + ($s | @uri) + "&until=" + ($u | @uri)')
-  api "$(base "$1")/api/recap?$q"
-}
+# One window for every recap here, so the two Macs' agree across midnight.
+recap_q=$(jq -rn --arg s "$(date -u -v-6d +%Y-%m-%dT00:00:00Z)" --arg u "$(date -u -v+1d +%Y-%m-%dT00:00:00Z)" '"since=" + ($s | @uri) + "&until=" + ($u | @uri)')
+recap() { api "$(base "$1")/api/recap?$recap_q"; } # hub
 # Every total the recap shows, Macs aside.
 totals='{posted: .reviews.posted, approved: .reviews.approved, merged: .reviews.merged, started: .agents.started, turns: .agents.turns,
   finished: .agents.finished, prompts: .agents.prompts, turns_per_day: .agents.per_day, decided: .you.decided, approved_you: .you.approved,

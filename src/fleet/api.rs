@@ -228,10 +228,16 @@ async fn recap(State(shared): State<Shared>, method: Method, uri: Uri, h: Header
     use super::recap as rc;
     let from = signed(&shared, &method, &uri, &h, b"")?;
     rc::window_ok(&q.since, &q.until).map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
-    let err = |e: anyhow::Error| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"));
+    // What went wrong is said here, in this hub's log; the peer hears only
+    // that it couldn't be made (its words could name what isn't served it).
+    let asker = from.clone();
+    let err = move |e: anyhow::Error| {
+        say!("fleet: the recap for {asker} couldn't be made: {e:#}");
+        fail(StatusCode::INTERNAL_SERVER_ERROR, "this Mac couldn't make its part")
+    };
     let (served, roster) = {
         let core = shared.lock();
-        (link::served(&core).map_err(err)?, core.link.roster.clone())
+        (link::served(&core).map_err(&err)?, core.link.roster.clone())
     };
     let key: rc::Key = (from.clone(), q.since.clone(), q.until.clone(), served.mark());
     let answer = |part: Value| ok(json!({ "v": rc::VERSION, "part": part }));
@@ -240,7 +246,8 @@ async fn recap(State(shared): State<Shared>, method: Method, uri: Uri, h: Header
     }
     static BUSY: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
     let busy = BUSY.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(2))).clone();
-    let Ok(Ok(permit)) = tokio::time::timeout(rc::TIMEOUT, busy.acquire_owned()).await else {
+    // A second at most: the peer waits for this one only a little past its own.
+    let Ok(Ok(permit)) = tokio::time::timeout(rc::PERMIT_WAIT, busy.acquire_owned()).await else {
         return Err(fail(StatusCode::SERVICE_UNAVAILABLE, "busy making another recap"));
     };
     // Made by the one before it while this waited.
@@ -250,13 +257,13 @@ async fn recap(State(shared): State<Shared>, method: Method, uri: Uri, h: Header
     let part = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let named = |d: &str| rc::nameable(roster.as_ref(), &served, &from, d);
-        let part = crate::recap::part(&shared, &q.since, &q.until, Some(&named))?;
+        let part = rc::fit(crate::recap::part(&shared, &q.since, &q.until, Some(&named))?);
         rc::keep(key, part.clone());
         anyhow::Ok(part)
     })
     .await
-    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?
-    .map_err(err)?;
+    .map_err(|e| err(anyhow::anyhow!("{e}")))?
+    .map_err(&err)?;
     answer(part)
 }
 

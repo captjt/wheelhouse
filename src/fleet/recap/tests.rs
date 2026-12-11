@@ -283,3 +283,61 @@ fn a_part_made_for_a_peer_is_kept_for_that_peer_window_and_what_was_served() {
     assert!(kept().lock().unwrap().len() <= CACHE_MAX);
     assert_eq!(cached(&key(&format!("many-cache-test-{}", CACHE_MAX + 3), "m")), Some(json!(CACHE_MAX + 3)));
 }
+
+#[test]
+fn a_docket_worked_on_both_macs_is_one_line_of_the_top_dockets() {
+    // S-2 worked under a pen on mbp: each Mac's part names it, with its own tokens.
+    let mut mine = part("D", 1);
+    mine["usage"]["dockets"] = json!([
+        { "id": "S-2", "title": "Done on S", "kind": "agents", "tokens": 400_000, "cost": 4.25, "unpriced": 0, "models": ["Sonnet 5.5"] },
+        { "id": "D-2", "title": "Done on D", "kind": "agents", "tokens": 600_000, "cost": 6.25, "unpriced": 0, "models": ["Opus 5.5"] },
+    ]);
+    let r = combine(clean_part(&mine, DAYS).unwrap(), mbp(), vec![studio(Ok(clean_part(&part("S", 1), DAYS).unwrap()), Some(link::now_ms()))], true);
+    let ds = r["usage"]["dockets"].as_array().unwrap();
+    assert_eq!(ds.iter().filter(|d| d["id"] == "S-2").count(), 1, "{ds:?}");
+    assert_eq!(ds[0]["id"], "S-2", "its parts together top the list");
+    assert_eq!(ds[0]["tokens"], 1_400_000);
+    assert_eq!(ds[0]["cost"], 14.75);
+    assert_eq!(ds[0]["models"], json!(["Sonnet 5.5", "Opus 5.5"]));
+    assert_eq!(ds.len(), 2);
+}
+
+#[test]
+fn a_part_is_cut_to_what_the_asker_takes_newest_first() {
+    let mut p = part("S", 1);
+    p["agents"]["done"] = json!(
+        (0..2500)
+            .map(|i| json!({ "id": format!("S-{}", i + 1), "title": "t", "app": "claude", "turns": 1,
+        "at": format!("2026-12-{:02}T{:02}:{:02}:00Z", 5 + i / 1440, (i % 1440) / 60, i % 60), "summary": null }))
+            .collect::<Vec<_>>()
+    );
+    p["reviews"]["waits"] = json!((0..50_000).collect::<Vec<i64>>());
+    let p = fit(p);
+    let done = p["agents"]["done"].as_array().unwrap();
+    assert_eq!(done.len(), MAX_ITEMS);
+    assert_eq!(done[0]["id"], "S-2500", "the newest kept");
+    assert!(p["reviews"]["waits"].as_array().unwrap().len() <= MAX_WAITS);
+    assert!(clean_part(&p, DAYS).is_ok(), "the asker takes it");
+    // Too big for an answer: the longest list halves until it fits.
+    let mut big = part("S", 1);
+    big["agents"]["done"] = json!(
+        (0..MAX_ITEMS)
+            .map(|i| json!({ "id": format!("S-{}", i + 1), "title": "x".repeat(3000), "app": "claude", "turns": 1,
+        "at": "2026-12-06T00:00:00Z", "summary": null }))
+            .collect::<Vec<_>>()
+    );
+    let big = fit(big);
+    assert!(serde_json::to_vec(&big).unwrap().len() <= MAX_PART);
+    assert!(!big["agents"]["done"].as_array().unwrap().is_empty());
+    assert_eq!(big["agents"]["finished"], 2, "the totals stay as they were");
+}
+
+#[test]
+fn a_peers_times_are_in_utc_and_its_links_plain() {
+    assert_eq!(when(&json!("2026-12-06T01:00:00+02:00")), json!("2026-12-05T23:00:00Z"));
+    assert_eq!(when(&json!("2026-12-06T01:00:00Z")), json!("2026-12-06T01:00:00Z"));
+    assert_eq!(url(&json!("https://github.com/o/api/pull/7")), json!("https://github.com/o/api/pull/7"));
+    for bad in ["https://x.test/a)[b](https://y.test", "https://x.test/(a)", "http://x.test/a"] {
+        assert_eq!(url(&json!(bad)), Value::Null, "{bad}");
+    }
+}

@@ -41,8 +41,11 @@ pub const MAX_PART: usize = 4 << 20;
 /// The longest window a peer is asked for: the app's 30 days, with the 30
 /// before for its comparisons, and a little over.
 pub const MAX_DAYS: i64 = 93;
-/// The most of each list a part may carry.
-const MAX_ITEMS: usize = 1000;
+/// The most of each list a part may carry: 30 days of a busy reviewer's
+/// PRs, and their 30 before, fit.
+const MAX_ITEMS: usize = 2000;
+/// How long a peer's ask waits for one of the two recaps made at once.
+pub const PERMIT_WAIT: Duration = Duration::from_secs(1);
 /// The most review waits a part may carry, for the median.
 const MAX_WAITS: usize = 20_000;
 /// No count is more than this; a bigger one is garbage.
@@ -91,6 +94,47 @@ pub fn redact(mut part: Value, named: impl Fn(&str) -> bool) -> Value {
     part["agents"]["unnamed"] = json!(keep(&mut part["agents"]["done"], "id"));
     part["builds"]["unnamed"] = json!(keep(&mut part["builds"]["list"], "id"));
     part["you"]["unnamed"] = json!(keep(&mut part["you"]["decisions"], "docket"));
+    part
+}
+
+/// A part as the asker takes one: each list its newest `MAX_ITEMS`, the
+/// waits at most `MAX_WAITS`, and all of it within `MAX_PART`, the longest
+/// list halved until it fits. What's cut is still in the totals, which are
+/// counts of their own; only its line in a list goes.
+pub fn fit(mut part: Value) -> Value {
+    const LISTS: [(&[&str], &[&str]); 6] = [
+        (&["reviews", "prs", "merged"], &["ended_at", "last_at"]),
+        (&["reviews", "prs", "open"], &["last_at"]),
+        (&["reviews", "prs", "closed"], &["ended_at", "last_at"]),
+        (&["agents", "done"], &["at"]),
+        (&["builds", "list"], &["at"]),
+        (&["you", "decisions"], &["at"]),
+    ];
+    fn at<'a>(v: &'a mut Value, path: &[&str]) -> Option<&'a mut Vec<Value>> {
+        path.iter().try_fold(v, |v, k| v.get_mut(*k))?.as_array_mut()
+    }
+    for (path, by) in LISTS {
+        if let Some(a) = at(&mut part, path) {
+            let t = |x: &Value| by.iter().find_map(|k| x[*k].as_str().map(str::to_string)).unwrap_or_default();
+            a.sort_by_key(|x| std::cmp::Reverse(t(x)));
+            a.truncate(MAX_ITEMS);
+        }
+    }
+    if let Some(w) = at(&mut part, &["reviews", "waits"]) {
+        // Evenly through them, so the median stays about where it was.
+        if w.len() > MAX_WAITS {
+            let step = w.len().div_ceil(MAX_WAITS);
+            *w = w.iter().step_by(step).cloned().collect();
+        }
+    }
+    // Room for the answer's wrapping.
+    while serde_json::to_vec(&part).map_or(0, |b| b.len()) > MAX_PART - 1024 {
+        let longest = LISTS.iter().map(|(p, _)| *p).max_by_key(|p| at(&mut part, p).map_or(0, |a| a.len()));
+        match longest.and_then(|p| at(&mut part, p)) {
+            Some(a) if !a.is_empty() => a.truncate(a.len() / 2),
+            _ => break,
+        }
+    }
     part
 }
 
@@ -352,7 +396,8 @@ fn text(v: &Value, max: usize) -> Value {
     v.as_str().map(|s| clean(s, max)).filter(|s| !s.is_empty()).map_or(Value::Null, Value::String)
 }
 
-/// A short word from a closed shape: letters, digits, `_`, `-`, `.`.
+/// A short word from a closed shape: letters, digits, `_`, `-`, `.`, and
+/// `[]` (a bot's login, `dependabot[bot]`).
 fn word(v: &Value, max: usize) -> Value {
     v.as_str().filter(|s| !s.is_empty() && s.len() <= max && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.[]".contains(&b))).map_or(Value::Null, |s| json!(s))
 }
@@ -371,7 +416,7 @@ fn url(v: &Value) -> Value {
         .filter(|u| {
             u.len() <= 500
                 && u.starts_with("https://")
-                && !u.chars().any(|c| c.is_whitespace() || c.is_control() || crate::approve::hidden(c) || matches!(c, '<' | '>' | '"' | '\\' | '`'))
+                && !u.chars().any(|c| c.is_whitespace() || c.is_control() || crate::approve::hidden(c) || matches!(c, '<' | '>' | '"' | '\\' | '`' | '(' | ')' | '[' | ']'))
         })
         .map_or(Value::Null, |u| json!(u))
 }
@@ -380,7 +425,12 @@ fn url(v: &Value) -> Value {
 fn when(v: &Value) -> Value {
     use time::OffsetDateTime;
     use time::format_description::well_known::Rfc3339;
-    v.as_str().filter(|s| s.len() <= 40).and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok()).and_then(|t| t.format(&Rfc3339).ok()).map_or(Value::Null, Value::String)
+    // In UTC, as this Mac's own are, so the lists sort by time as text.
+    v.as_str()
+        .filter(|s| s.len() <= 40)
+        .and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok())
+        .and_then(|t| t.to_offset(time::UtcOffset::UTC).format(&Rfc3339).ok())
+        .map_or(Value::Null, Value::String)
 }
 
 fn pr(p: &Value) -> Result<Value> {
@@ -584,7 +634,7 @@ fn median(mut v: Vec<i64>) -> Option<i64> {
     }
     v.sort_unstable();
     let k = v.len();
-    Some(if k % 2 == 1 { v[k / 2] } else { (v[k / 2 - 1] + v[k / 2]) / 2 })
+    Some(if k % 2 == 1 { v[k / 2] } else { ((v[k / 2 - 1] as i128 + v[k / 2] as i128) / 2) as i64 })
 }
 
 /// A list from every part, newest first by `key`.
@@ -612,7 +662,7 @@ fn usage_of(us: &[(&Mac, &Value)]) -> Value {
         Value::Object(o)
     };
     let split = split_of(&at("split"));
-    let input_side = n(&split["input"]) + n(&split["cache_read"]) + n(&split["cache_write"]);
+    let input_side = n(&split["input"]).saturating_add(n(&split["cache_read"])).saturating_add(n(&split["cache_write"]));
     // Providers and models, each once.
     let mut providers: BTreeMap<String, (Value, i64, i64, i64)> = BTreeMap::new();
     let mut models: BTreeMap<(String, String), Vec<&Value>> = BTreeMap::new();
@@ -655,19 +705,49 @@ fn usage_of(us: &[(&Mac, &Value)]) -> Value {
     let mut unpriced: Vec<Value> =
         unpriced.into_values().map(|(m, t)| json!({ "model": m["model"], "provider": m["provider"], "provider_name": m["provider_name"], "tokens": t })).collect();
     unpriced.sort_by_key(|m| std::cmp::Reverse(n(&m["tokens"])));
-    // The dockets that took the most, any Mac's; a peer's unnamed work as
-    // one line, by the name this Mac knows it by.
-    let mut dockets: Vec<Value> = Vec::new();
+    // The dockets that took the most, any Mac's, each once: a docket worked
+    // on both Macs (under a pen) adds its parts. A peer's unnamed work is one
+    // line, by the name this Mac knows it by.
+    let mut by_key: BTreeMap<String, Value> = BTreeMap::new();
     for (mac, x) in &present {
         for d in x["dockets"].as_array().into_iter().flatten() {
             let mut d = d.clone();
-            if d["other"] == true {
+            let key = if d["other"] == true {
                 d["title"] = json!(format!("Other work on {}", mac.name));
                 d["node"] = json!(mac.node);
+                format!("other:{}", mac.node)
+            } else {
+                match d["id"].as_str() {
+                    Some(id) => format!("id:{id}"),
+                    None => continue,
+                }
+            };
+            match by_key.get_mut(&key) {
+                None => {
+                    by_key.insert(key, d);
+                }
+                Some(e) => {
+                    e["tokens"] = json!(n(&e["tokens"]).saturating_add(n(&d["tokens"])));
+                    e["unpriced"] = json!(n(&e["unpriced"]).saturating_add(n(&d["unpriced"])));
+                    if !(e["cost"].is_null() && d["cost"].is_null()) {
+                        e["cost"] = dollars(micros(&e["cost"]).saturating_add(micros(&d["cost"])));
+                    }
+                    let mut ms: Vec<Value> = e["models"].as_array().cloned().unwrap_or_default();
+                    for m in d["models"].as_array().into_iter().flatten() {
+                        if !ms.contains(m) {
+                            ms.push(m.clone());
+                        }
+                    }
+                    e["models"] = json!(ms);
+                    if e["title"].is_null() {
+                        e["title"] = d["title"].clone();
+                        e["kind"] = d["kind"].clone();
+                    }
+                }
             }
-            dockets.push(d);
         }
     }
+    let mut dockets: Vec<Value> = by_key.into_values().collect();
     dockets.sort_by_key(|d| std::cmp::Reverse(n(&d["tokens"])));
     dockets.truncate(10);
     let work = |k: &str| {
@@ -771,14 +851,14 @@ pub fn combine(mine: Value, me: Mac, peers: Vec<Peer>, in_fleet: bool) -> Value 
             .iter()
             .filter(|(m, _)| !m.me)
             .map(|(m, p)| {
-                let prs = n(&p["reviews"]["unnamed"]["merged"]) + n(&p["reviews"]["unnamed"]["open"]) + n(&p["reviews"]["unnamed"]["closed"]);
+                let prs = n(&p["reviews"]["unnamed"]["merged"]).saturating_add(n(&p["reviews"]["unnamed"]["open"])).saturating_add(n(&p["reviews"]["unnamed"]["closed"]));
                 json!({
                     "node": m.node, "name": m.name,
                     "prs": { "merged": n(&p["reviews"]["unnamed"]["merged"]), "open": n(&p["reviews"]["unnamed"]["open"]), "closed": n(&p["reviews"]["unnamed"]["closed"]), "all": prs },
                     "done": n(&p["agents"]["unnamed"]), "builds": n(&p["builds"]["unnamed"]), "decisions": n(&p["you"]["unnamed"]),
                 })
             })
-            .filter(|u| n(&u["prs"]["all"]) + n(&u["done"]) + n(&u["builds"]) + n(&u["decisions"]) > 0)
+            .filter(|u| ["done", "builds", "decisions"].iter().any(|k| n(&u[*k]) > 0) || n(&u["prs"]["all"]) > 0)
             .collect();
         // Totals that leave a Mac out say so: whose they are.
         let only = (!missing.is_empty()).then(|| {

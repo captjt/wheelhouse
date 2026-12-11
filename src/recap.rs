@@ -220,7 +220,8 @@ fn gather_with<G: std::ops::Deref<Target = Core>>(lock: impl Fn() -> G, since: &
                     *d += 1;
                 }
                 if let Some(r) = at(h["requested_at"].as_str()) {
-                    waits.push((t - r).whole_seconds());
+                    // GitHub's clock against this Mac's: a review never comes before its request.
+                    waits.push((t - r).whole_seconds().max(0));
                 }
             }
             tok_total += h["tokens"]["total"].as_i64().unwrap_or(0);

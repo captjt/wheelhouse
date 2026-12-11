@@ -759,12 +759,16 @@ each peer for its part, live, over `GET /fleet/v1/recap?since=…&until=…`
 (signed, as every fleet route). The window is the asking app's, in its
 time zone, and at most 93 days.
 
-- **Whose work.** A docket's turns, decisions and tokens are counted by
-  the Mac where they happened: the record a Mac wrote (its own strand),
-  and the transcripts on its disk. A docket worked under a pen on the
-  Studio has its tokens on the Studio's line, though its home is the
-  MacBook Pro. Nothing is counted twice: a copy of a peer's docket held
-  here is never counted here.
+- **Whose work.** A docket's turns, decisions and whether it's done are
+  counted by its home, from all it holds of the docket, whichever Mac
+  wrote them. Its tokens are counted where the transcripts are: by the
+  Mac whose agents worked it, from its own record of them (its strand).
+  A docket worked under a pen on the Studio has its turns on the MacBook
+  Pro's line (its home) and its tokens on the Studio's. Nothing is
+  counted twice: a copy of a peer's docket held here is never counted
+  here. Turns written on the Studio and not followed home yet are counted
+  once they are; with the Studio asleep, the MacBook Pro's totals still
+  hold the turns it has of its own dockets.
 - **What crosses.** Totals cross for everything: counts, per-day series,
   tokens and cost by provider, model and kind of work. Named items (a PR's
   title and link, a docket's title and summary, a decision's text, the
