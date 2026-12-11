@@ -4,6 +4,7 @@ description: What happened today, this week or in the last 30 days, as a standup
 ---
 
 import Shot from "../../../components/Shot.astro";
+import Experimental from "../../../components/Experimental.astro";
 
 **Recap** reads the record back to you: what your agents did, what got reviewed
 and merged, what you decided, and the tokens all of it took and what they cost.
@@ -66,6 +67,17 @@ by provider, model and kind of work:
 ```md
 **Cost:** $145.90 at API prices (+$12.40 vs the period before) · Anthropic $107.92 (Opus 5.5 $107.88, Haiku 5.5 $0.05) · OpenAI $35.19 (GPT-6.2 Sol $14.17, GPT-6.2 Astra $21.02) · Google $2.79 · agents $38.02, reviews $107.88 · 2M tokens unpriced: Llama 4 (Ollama)
 ```
+
+## Two Macs <Experimental of="fleet" tag />
+
+With [two Macs](/fleet/overview/), either Mac's Recap is your work on both:
+each Mac counts its own and asks the other for its part. The totals add both
+up, and **By Mac** shows each Mac's tokens, cost, reviews and work. What the
+other Mac doesn't share with this one (its `fleet.serve`) is counted, never
+named: "… and 3 more on Mac Studio, not shared", and its tokens as "Other
+work on Mac Studio". When the other Mac is asleep or can't answer, Recap says
+so ("Mac Studio's part isn't included: asleep since 9:12") and that the
+totals are this Mac's only.
 
 ## Cost
 

@@ -34,6 +34,7 @@ pub fn routes() -> Router<Shared> {
         .route("/fleet/v1/messages", post(message))
         .route("/fleet/v1/agents", get(agents))
         .route("/fleet/v1/presence", get(presence))
+        .route("/fleet/v1/recap", get(recap))
         .route("/fleet/v1/answer", post(answer))
         .route("/fleet/v1/approve", post(approve))
         .route("/fleet/v1/push", post(push))
@@ -210,6 +211,60 @@ async fn presence(State(shared): State<Shared>, method: Method, uri: Uri, h: Hea
     let reviews = crate::review::watch::status(&shared);
     let core = shared.lock();
     super::presence::own(&core, &reviews).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"))).and_then(ok)
+}
+
+#[derive(Deserialize)]
+struct RecapQ {
+    since: String,
+    until: String,
+}
+
+/// This hub's part of the recap, for the peer asking: its own work's
+/// totals, and named only what it serves that peer (decided here, by its
+/// own `fleet.serve`) or what's the peer's own (`fleet::recap`). Made in a
+/// task of its own that keeps it (`recap::CACHE`) even when the peer stops
+/// waiting, so its next ask is answered at once; two at a time at most.
+async fn recap(State(shared): State<Shared>, method: Method, uri: Uri, h: HeaderMap, Query(q): Query<RecapQ>) -> Answer {
+    use super::recap as rc;
+    let from = signed(&shared, &method, &uri, &h, b"")?;
+    rc::window_ok(&q.since, &q.until).map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    // What went wrong is said here, in this hub's log; the peer hears only
+    // that it couldn't be made (its words could name what isn't served it).
+    let asker = from.clone();
+    let err = move |e: anyhow::Error| {
+        say!("fleet: the recap for {asker} couldn't be made: {e:#}");
+        fail(StatusCode::INTERNAL_SERVER_ERROR, "this Mac couldn't make its part")
+    };
+    let (served, roster) = {
+        let core = shared.lock();
+        (link::served(&core).map_err(&err)?, core.link.roster.clone())
+    };
+    let key: rc::Key = (from.clone(), q.since.clone(), q.until.clone(), served.mark());
+    let answer = |part: Value| ok(json!({ "v": rc::VERSION, "part": part }));
+    if let Some(part) = rc::cached(&key) {
+        return answer(part);
+    }
+    static BUSY: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    let busy = BUSY.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(2))).clone();
+    // A second at most: the peer waits for this one only a little past its own.
+    let Ok(Ok(permit)) = tokio::time::timeout(rc::PERMIT_WAIT, busy.acquire_owned()).await else {
+        return Err(fail(StatusCode::SERVICE_UNAVAILABLE, "busy making another recap"));
+    };
+    // Made by the one before it while this waited.
+    if let Some(part) = rc::cached(&key) {
+        return answer(part);
+    }
+    let part = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let named = |d: &str| rc::nameable(roster.as_ref(), &served, &from, d);
+        let part = rc::fit(crate::recap::part(&shared, &q.since, &q.until, Some(&named))?);
+        rc::keep(key, part.clone());
+        anyhow::Ok(part)
+    })
+    .await
+    .map_err(|e| err(anyhow::anyhow!("{e}")))?
+    .map_err(&err)?;
+    answer(part)
 }
 
 #[derive(Deserialize)]

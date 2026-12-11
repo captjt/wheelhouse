@@ -2265,38 +2265,25 @@ async fn recap(State(shared): State<Shared>, axum::extract::Query(q): axum::extr
             (start.format(&Rfc3339).unwrap_or_default(), end.format(&Rfc3339).unwrap_or_default(), label.to_string())
         }
     };
-    // Off the async workers: it reads a month of entries, taking the
-    // hub's lock for one docket at a time.
-    let gathered = {
+    // Off the async workers: it reads a month of entries, taking the hub's
+    // lock for one docket at a time, and the transcripts off it. Each
+    // peer's part is asked for meanwhile, each bounded (`fleet::recap`).
+    let asking = crate::fleet::recap::ask_all(&shared, &since, &until, crate::fleet::recap::TIMEOUT);
+    let mine = {
         let shared = shared.clone();
         let (since, until) = (since.clone(), until.clone());
-        tokio::task::spawn_blocking(move || {
-            let g = crate::recap::gather_shared(&shared, &since, &until)?;
-            let now = time::OffsetDateTime::now_utc().unix_timestamp();
-            Ok::<_, anyhow::Error>((g, crate::recap::bounds(&shared.lock(), &since, &until, now)?))
-        })
-        .await
-        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?
+        tokio::task::spawn_blocking(move || crate::recap::part(&shared, &since, &until, None)).await
     };
-    let ((out, work, names), (from, read_from, to)) = gathered.map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
-    // The tokens: what the store keeps (it outlasts the transcripts), with
-    // what was written since the last snapshot read over it, off the lock.
-    let v = tokio::task::spawn_blocking(move || {
-        let live = crate::recap::read(&work, read_from).rows;
-        let kept = shared.lock().store.usage_between(from, to);
-        let rows = match kept {
-            Ok(kept) => crate::recap::merge(kept, live),
-            Err(e) => {
-                say!("Recap couldn't read the kept tokens, so it counts what's on disk: {e:#}");
-                live
-            }
-        };
-        // Prices from settings.json: one that's broken or missing leaves
-        // the built-in ones, never no recap.
-        crate::recap::finish(out, &names, &rows, &crate::pricing::Prices::load(), &label)
-    })
-    .await
-    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
+    // Its own part made, the recap waits a little more for the others'.
+    let peers = asking.parts(&shared, tokio::time::Instant::now() + crate::fleet::recap::GRACE).await;
+    let mine = mine.map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?.map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    let (me, in_fleet) = {
+        let core = shared.lock();
+        let node = core.fleet.node().unwrap_or_default().to_string();
+        let name = crate::fleet::link::mac_names(&core).get(&node).and_then(|v| v.as_str()).map(str::to_string).unwrap_or_else(|| "this Mac".into());
+        (crate::fleet::recap::Mac { node, name, me: true }, core.link.in_fleet())
+    };
+    let v = crate::recap::shown(crate::fleet::recap::combine(mine, me, peers, in_fleet), &label);
     Ok(Json(v))
 }
 

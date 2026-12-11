@@ -84,10 +84,27 @@ fn kind_of(core: &Core, st: &crate::record::DocketState) -> Result<&'static str>
     })
 }
 
-/// A docket's agents, from its record, if it has any.
+/// A docket's agents, from its record, if it has any: those this Mac ran.
 fn work_of(core: &Core, st: &crate::record::DocketState) -> Result<Option<Work>> {
     let stored = core.store.entries(&st.id)?;
-    Ok(work_from(&st.id, &stored.iter().filter_map(|s| s.entry().ok()).collect::<Vec<_>>()))
+    Ok(work_from(&st.id, &own_strand(core, &stored)))
+}
+
+/// The entries this Mac wrote, of a docket's: its agents' claims are the
+/// ones whose transcripts are on this Mac's disk. A claim a peer wrote (its
+/// own docket, or one of this Mac's while it held the pen) names a session
+/// on the peer's disk, and the peer counts its tokens.
+fn own_strand(core: &Core, stored: &[crate::record::Stored]) -> Vec<crate::record::Entry> {
+    let own = core.store.own();
+    stored.iter().filter(|s| s.node == own || s.node == crate::store::LOCAL_STRAND).filter_map(|s| s.entry().ok()).collect()
+}
+
+/// Whether this Mac counts a docket's work in its recap: one it's home of
+/// (a fleet docket under its prefix), or one that isn't a fleet docket (a
+/// workspace's, or a hub's before the fleet). Its peers count theirs, so
+/// nothing is counted twice.
+pub fn counts_here(core: &Core, id: &str) -> bool {
+    !crate::fleet::is_fleet(id) || core.fleet.owns(id)
 }
 
 /// A docket's agents, from its entries.
@@ -203,7 +220,8 @@ fn gather_with<G: std::ops::Deref<Target = Core>>(lock: impl Fn() -> G, since: &
                     *d += 1;
                 }
                 if let Some(r) = at(h["requested_at"].as_str()) {
-                    waits.push((t - r).whole_seconds());
+                    // GitHub's clock against this Mac's: a review never comes before its request.
+                    waits.push((t - r).whole_seconds().max(0));
                 }
             }
             tok_total += h["tokens"]["total"].as_i64().unwrap_or(0);
@@ -253,23 +271,28 @@ fn gather_with<G: std::ops::Deref<Target = Core>>(lock: impl Fn() -> G, since: &
     let mut work = Vec::new();
     let mut names = Names::new();
     let states = core.store.states()?;
+    let memory: std::collections::HashSet<String> = core.store.meta_like("memory.docket.")?.into_iter().map(|(_, d)| d).collect();
     drop(guard);
     for st in states {
-        // Under the lock: what the store has of it. Read off it.
-        let (kind, stored) = {
+        // Under the lock: what the store has of it, and what this Mac wrote
+        // of it (its agents' claims). Read off it.
+        let (kind, stored, here) = {
             let core = lock();
             let kind = kind_of(&core, &st)?;
             let updated = at(Some(&st.updated_at));
             let stored = if updated.is_some_and(|u| u < prev.since) { None } else { Some(core.store.entries(&st.id)?) };
-            (kind, stored)
+            let mine = stored.as_deref().map(|s| own_strand(&core, s));
+            (kind, stored.zip(mine), counts_here(&core, &st.id))
         };
         names.insert(st.id.clone(), (st.title.clone(), kind));
-        let Some(stored) = stored else { continue };
-        let entries: Vec<crate::record::Entry> = stored.iter().filter_map(|s| s.entry().ok()).collect();
-        work.extend(work_from(&st.id, &entries));
-        if at(Some(&st.updated_at)).is_some_and(|u| u < w.since) {
+        let Some((stored, mine)) = stored else { continue };
+        work.extend(work_from(&st.id, &mine));
+        // Another Mac's docket: its home counts it (its turns, decisions,
+        // whether it's done), with what this Mac wrote of it.
+        if !here || at(Some(&st.updated_at)).is_some_and(|u| u < w.since) {
             continue;
         }
+        let entries: Vec<crate::record::Entry> = stored.iter().filter_map(|s| s.entry().ok()).collect();
         let mut d_turns = 0;
         let mut finished = None;
         let mut b: Option<Value> = None;
@@ -347,9 +370,13 @@ fn gather_with<G: std::ops::Deref<Target = Core>>(lock: impl Fn() -> G, since: &
             }
             builds.push(x);
         }
+        // Agents' work, Builds' and yours: never a review's, nor a repo's
+        // memory (its docket, opened as one, or kept as one).
+        let a_memory = memory.contains(&st.id) || entries.first().is_some_and(|e| e.kind == "open" && e.data.get("memory").is_some());
         if let Some(when) = finished
             && st.status == "done"
             && st.protocol != "review"
+            && !a_memory
         {
             done.push(json!({ "id": st.id, "title": st.title, "protocol": st.protocol, "app": st.agent.as_ref().map(|a| a.app.clone()), "turns": d_turns, "at": when, "summary": st.last_turn.as_deref().and_then(crate::agents::summarize) }));
         }
@@ -364,13 +391,13 @@ fn gather_with<G: std::ops::Deref<Target = Core>>(lock: impl Fn() -> G, since: &
             "posted": posted, "prev_posted": prev_posted, "per_day": per_day,
             "approved": approved, "changes": changes, "dismissed": dismissed,
             "merged": merged.len(), "prev_merged": prev_merged,
-            "median_to_review": median(waits),
-            "tokens": tok_total, "cached": if tok_total > 0 { Some(tok_cached as f64 / tok_total as f64) } else { None },
+            "median_to_review": median(waits.clone()), "waits": waits,
+            "tokens": tok_total, "cached_tokens": tok_cached, "cached": if tok_total > 0 { Some(tok_cached as f64 / tok_total as f64) } else { None },
             "prs": { "merged": merged, "open": open, "closed": closed },
         },
-        "agents": { "started": started, "turns": turns, "per_day": turns_per_day, "prompts": prompts, "done": done },
+        "agents": { "started": started, "turns": turns, "per_day": turns_per_day, "prompts": prompts, "finished": done.len(), "done": done },
         "builds": { "opened": b_opened, "rounds": b_rounds, "replies": b_replies, "merged": b_merged, "list": builds },
-        "you": { "decisions": decisions, "approved": ok, "denied": denied, "asked": asked, "answered": answered, "intents": intents },
+        "you": { "decisions": decisions, "decided": answered, "approved": ok, "denied": denied, "asked": asked, "answered": answered, "intents": intents },
     });
     Ok((out, work, names))
 }
@@ -504,14 +531,60 @@ pub fn merge(kept: Vec<crate::usage::Row>, live: Vec<crate::usage::Row>) -> Vec<
 
 /// The recap with its usage, from the rows `merge` gave, at `prices`, and
 /// its Markdown.
-pub fn finish(mut out: Value, names: &Names, rows: &[crate::usage::Row], prices: &crate::pricing::Prices, label: &str) -> Value {
+#[cfg(test)]
+pub fn finish(out: Value, names: &Names, rows: &[crate::usage::Row], prices: &crate::pricing::Prices, label: &str) -> Value {
+    shown(with_usage(out, names, rows, prices, None), label)
+}
+
+/// A part with its usage, from the rows `merge` gave, at `prices`. With
+/// `named`, a docket it doesn't pass is one of the other work's, unnamed.
+pub fn with_usage(mut out: Value, names: &Names, rows: &[crate::usage::Row], prices: &crate::pricing::Prices, named: Option<&dyn Fn(&str) -> bool>) -> Value {
     if let (Some(s), Some(u)) = (out["since"].as_str(), out["until"].as_str())
         && let Ok(w) = window(s, u)
     {
-        out["usage"] = usage(&w, names, rows, prices);
+        out["usage"] = usage(&w, names, rows, prices, named);
+    }
+    out
+}
+
+/// The recap as shown: what only crosses between Macs left out, and its
+/// Markdown.
+pub fn shown(mut out: Value, label: &str) -> Value {
+    if let Some(r) = out["reviews"].as_object_mut() {
+        r.remove("waits");
+        r.remove("cached_tokens");
     }
     out["markdown"] = json!(markdown(&out, label));
     out
+}
+
+/// This Mac's part of the recap: its own work and the tokens of the
+/// transcripts on its disk (see `counts_here`, `own_strand`). Reads files:
+/// call it off the async workers; the hub's lock is taken a docket at a
+/// time. With `named`, for a peer: what names a docket it doesn't pass is
+/// left out (`fleet::recap::redact`), counted instead.
+pub fn part(shared: &crate::hub::Shared, since: &str, until: &str, named: Option<&dyn Fn(&str) -> bool>) -> Result<Value> {
+    let (out, work, names) = gather_shared(shared, since, until)?;
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let (from, read_from, to) = bounds(&shared.lock(), since, until, now)?;
+    // The tokens: what the store keeps (it outlasts the transcripts), with
+    // what was written since the last snapshot read over it, off the lock.
+    let live = read(&work, read_from).rows;
+    let kept = shared.lock().store.usage_between(from, to);
+    let rows = match kept {
+        Ok(kept) => merge(kept, live),
+        Err(e) => {
+            say!("Recap couldn't read the kept tokens, so it counts what's on disk: {e:#}");
+            live
+        }
+    };
+    // Prices from settings.json: one that's broken or missing leaves the
+    // built-in ones, never no recap.
+    let out = with_usage(out, &names, &rows, &crate::pricing::Prices::load(), named);
+    Ok(match named {
+        Some(f) => crate::fleet::recap::redact(out, f),
+        None => out,
+    })
 }
 
 /// A docket's hold on a file (an index into the plan's files): its calls
@@ -559,7 +632,7 @@ fn attribute<'a>(ids: &[String], spans: &[&Span], calls: impl Fn(usize) -> Optio
 /// beside it, at the model's price when the minute was (`pricing`), and
 /// the tokens of models with no price, so a cost never quietly leaves
 /// them out.
-fn usage(w: &Window, names: &Names, kept: &[crate::usage::Row], prices: &crate::pricing::Prices) -> Value {
+fn usage(w: &Window, names: &Names, kept: &[crate::usage::Row], prices: &crate::pricing::Prices, named: Option<&dyn Fn(&str) -> bool>) -> Value {
     use crate::pricing::{Price, Spend};
     use std::collections::{BTreeMap, HashSet};
     let prev = w.before();
@@ -609,7 +682,9 @@ fn usage(w: &Window, names: &Names, kept: &[crate::usage::Row], prices: &crate::
         let k = kinds.entry(kind(&r.docket)).or_default();
         k.0 = k.0.saturating_add(n);
         k.1.add(cost, n);
-        let d = dockets.entry(&r.docket).or_default();
+        // A docket a peer isn't to see named: the other work's, as one.
+        let id = if named.is_some_and(|f| !f(&r.docket)) { OTHER } else { r.docket.as_str() };
+        let d = dockets.entry(id).or_default();
         d.0 = d.0.saturating_add(n);
         d.1.add(cost, n);
         let dm = d.2.entry(r.model.clone()).or_default();
@@ -652,8 +727,12 @@ fn usage(w: &Window, names: &Names, kept: &[crate::usage::Row], prices: &crate::
         .map(|(n, id, c, m)| {
             let mut m: Vec<(String, i64)> = m.into_iter().collect();
             m.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+            let models = m.into_iter().map(|(name, _)| name).collect::<Vec<_>>();
+            if id == OTHER {
+                return json!({ "id": null, "other": true, "title": null, "kind": null, "tokens": n, "cost": c.usd(), "unpriced": c.unpriced, "models": models });
+            }
             let title = names.get(id).map_or(id, |n| n.0.as_str());
-            json!({ "id": id, "title": title, "kind": kind(id), "tokens": n, "cost": c.usd(), "unpriced": c.unpriced, "models": m.into_iter().map(|(name, _)| name).collect::<Vec<_>>() })
+            json!({ "id": id, "title": title, "kind": kind(id), "tokens": n, "cost": c.usd(), "unpriced": c.unpriced, "models": models })
         })
         .collect();
     let input_side = split[0].saturating_add(split[1]).saturating_add(split[2]);
@@ -672,6 +751,10 @@ fn usage(w: &Window, names: &Names, kept: &[crate::usage::Row], prices: &crate::
         "price_notes": prices.notes,
     })
 }
+
+/// The other work's dockets, folded into one in a part for a peer: never a
+/// docket id.
+const OTHER: &str = "";
 
 /// `D-12` before `D-112`, and a shared docket's by its own prefix.
 fn docket_order(id: &str) -> (&str, i64) {
@@ -872,6 +955,18 @@ pub fn markdown(r: &Value, label: &str) -> String {
     let rv = &r["reviews"];
     let n = |v: &Value| v.as_i64().unwrap_or(0);
     let mut md = format!("## Recap: {label}\n\n");
+    md.push_str(&fleet_lines(&r["fleet"]));
+    // What a peer counted but doesn't share, under each list: by its name.
+    let unnamed = |what: &dyn Fn(&Value) -> i64| -> String {
+        let mut out = String::new();
+        for u in r["fleet"]["unnamed"].as_array().into_iter().flatten() {
+            let k = what(u);
+            if k > 0 {
+                out.push_str(&format!("- … and {k} more on {}, not shared\n", u["name"].as_str().unwrap_or("another Mac")));
+            }
+        }
+        out
+    };
     let diff = n(&rv["posted"]) - n(&rv["prev_posted"]);
     let mut line =
         vec![format!("{} review{} posted ({}{diff} vs the period before)", n(&rv["posted"]), if n(&rv["posted"]) == 1 { "" } else { "s" }, if diff >= 0 { "+" } else { "" })];
@@ -887,7 +982,8 @@ pub fn markdown(r: &Value, label: &str) -> String {
     md.push_str(&format!("**Reviews:** {}\n", line.join(" · ")));
     for (title, key) in [("Merged", "merged"), ("Waiting on their authors", "open"), ("Closed without merging", "closed")] {
         let list = rv["prs"][key].as_array().cloned().unwrap_or_default();
-        if list.is_empty() {
+        let others = unnamed(&|u| n(&u["prs"][key]));
+        if list.is_empty() && others.is_empty() {
             continue;
         }
         md.push_str(&format!("\n**{title}**\n"));
@@ -919,6 +1015,7 @@ pub fn markdown(r: &Value, label: &str) -> String {
         if more > 0 {
             md.push_str(&format!("- … and {more} more\n"));
         }
+        md.push_str(&others);
     }
     let ag = &r["agents"];
     let done = ag["done"].as_array().cloned().unwrap_or_default();
@@ -926,7 +1023,7 @@ pub fn markdown(r: &Value, label: &str) -> String {
         "\n**Agents:** {} docket{} started, {} done, {} turns, {} prompt{} from you\n",
         n(&ag["started"]),
         if n(&ag["started"]) == 1 { "" } else { "s" },
-        done.len(),
+        ag["finished"].as_i64().unwrap_or(done.len() as i64),
         n(&ag["turns"]),
         n(&ag["prompts"]),
         if n(&ag["prompts"]) == 1 { "" } else { "s" }
@@ -938,9 +1035,14 @@ pub fn markdown(r: &Value, label: &str) -> String {
         }
         md.push('\n');
     }
+    if done.len() > 15 {
+        md.push_str(&format!("- … and {} more\n", done.len() - 15));
+    }
+    md.push_str(&unnamed(&|u| n(&u["done"])));
     let bs = &r["builds"];
     let list = bs["list"].as_array().cloned().unwrap_or_default();
-    if !list.is_empty() {
+    let other_builds = unnamed(&|u| n(&u["builds"]));
+    if !list.is_empty() || !other_builds.is_empty() {
         let s = |k: i64, w: &str| format!("{k} {w}{}", if k == 1 { "" } else { "s" });
         md.push_str(&format!(
             "\n**Builds:** {} opened, {} ({}), {} merged\n",
@@ -972,6 +1074,7 @@ pub fn markdown(r: &Value, label: &str) -> String {
                 if bits.is_empty() { String::new() } else { format!(": {}", bits.join(", ")) }
             ));
         }
+        md.push_str(&other_builds);
     }
     let us = &r["usage"];
     if n(&us["tokens"]) > 0 {
@@ -1000,16 +1103,21 @@ pub fn markdown(r: &Value, label: &str) -> String {
         md.push_str(&format!("\n**Tokens:** {}\n", line.join(" · ")));
         md.push_str(&cost_line(us));
         for d in us["dockets"].as_array().into_iter().flatten().take(5) {
-            md.push_str(&format!("- {} {}: {}{}\n", d["id"].as_str().unwrap_or(""), d["title"].as_str().unwrap_or(""), compact(n(&d["tokens"])), cost_of(d)));
+            let name = match d["id"].as_str() {
+                Some(id) => format!("{id} {}", d["title"].as_str().unwrap_or("")),
+                None => d["title"].as_str().unwrap_or("Other work").to_string(),
+            };
+            md.push_str(&format!("- {name}: {}{}\n", compact(n(&d["tokens"])), cost_of(d)));
         }
     }
     let you = &r["you"];
     let ds = you["decisions"].as_array().cloned().unwrap_or_default();
-    if !ds.is_empty() || n(&you["approved"]) + n(&you["denied"]) > 0 {
+    let decided = you["decided"].as_i64().unwrap_or(ds.len() as i64);
+    if decided > 0 || n(&you["approved"]).saturating_add(n(&you["denied"])) > 0 {
         md.push_str(&format!(
             "\n**You:** {} decision{}, {} approval{}, {} denied\n",
-            ds.len(),
-            if ds.len() == 1 { "" } else { "s" },
+            decided,
+            if decided == 1 { "" } else { "s" },
             n(&you["approved"]),
             if n(&you["approved"]) == 1 { "" } else { "s" },
             n(&you["denied"])
@@ -1017,6 +1125,39 @@ pub fn markdown(r: &Value, label: &str) -> String {
         for d in ds.iter().take(15) {
             md.push_str(&format!("- {} {}: chose “{}”\n", d["docket"].as_str().unwrap_or(""), d["title"].as_str().unwrap_or(""), d["choice"].as_str().unwrap_or("")));
         }
+        if ds.len() > 15 {
+            md.push_str(&format!("- … and {} more\n", ds.len() - 15));
+        }
+        md.push_str(&unnamed(&|u| n(&u["decisions"])));
+    }
+    md
+}
+
+/// Whose work the recap counts, when the hub is in a fleet: each Mac's
+/// tokens and cost, and any Mac whose part isn't in it, with why.
+fn fleet_lines(f: &Value) -> String {
+    let n = |v: &Value| v.as_i64().unwrap_or(0);
+    let macs = f["macs"].as_array().cloned().unwrap_or_default();
+    let mut md = String::new();
+    if macs.len() > 1 {
+        let each: Vec<String> = macs
+            .iter()
+            .map(|m| {
+                let (tokens, unpriced) = (n(&m["tokens"]), n(&m["unpriced"]));
+                let cost = if tokens > 0 && unpriced >= tokens { "unpriced".to_string() } else { usd(&m["cost"]) };
+                format!("{} {} tokens, {cost}, {} review{}", m["name"].as_str().unwrap_or(""), compact(tokens), n(&m["reviews"]), if n(&m["reviews"]) == 1 { "" } else { "s" })
+            })
+            .collect();
+        md.push_str(&format!("**Macs:** {}\n", each.join(" · ")));
+    }
+    for m in f["missing"].as_array().into_iter().flatten() {
+        md.push_str(&format!("**Not included:** {}\n", m["words"].as_str().unwrap_or("")));
+    }
+    if let Some(only) = f["only"].as_str() {
+        md.push_str(&format!("{only}\n"));
+    }
+    if !md.is_empty() {
+        md.push('\n');
     }
     md
 }
@@ -1129,7 +1270,7 @@ mod tests {
 
     /// `usage` at the built-in prices.
     fn usage_of(w: &Window, names: &Names, rows: &[crate::usage::Row]) -> Value {
-        usage(w, names, rows, &crate::pricing::Prices::built_in())
+        usage(w, names, rows, &crate::pricing::Prices::built_in(), None)
     }
 
     /// `attribute` over calls already read, one list per file.
@@ -1201,6 +1342,31 @@ mod tests {
     }
 
     #[test]
+    fn for_a_peer_the_dockets_it_isnt_shown_are_one_unnamed_line() {
+        let w = window("2026-11-24T00:00:00Z", "2026-12-01T00:00:00Z").unwrap();
+        let row = |docket: &str, n: i64| crate::usage::Row {
+            file: format!("x:{docket}"),
+            minute: OffsetDateTime::parse("2026-11-25T10:00:00Z", &Rfc3339).unwrap().unix_timestamp(),
+            provider: "anthropic".into(),
+            model: "Opus 5.5".into(),
+            docket: docket.into(),
+            tokens: [n, 0, 0, 0],
+            write_1h: 0,
+        };
+        let rows = vec![row("D-1", 100), row("D-2", 300), row("D-3", 50)];
+        let all = usage(&w, &names(), &rows, &crate::pricing::Prices::built_in(), None);
+        let shown = |d: &str| d == "D-3";
+        let peer = usage(&w, &names(), &rows, &crate::pricing::Prices::built_in(), Some(&shown));
+        assert_eq!((all["tokens"].clone(), all["cost"].clone()), (peer["tokens"].clone(), peer["cost"].clone()), "the same totals");
+        assert_eq!(peer["work"], all["work"], "and the same kinds of work");
+        let top = peer["dockets"].as_array().unwrap();
+        assert_eq!(top.len(), 2);
+        assert_eq!(top[0], json!({ "id": null, "other": true, "title": null, "kind": null, "tokens": 400, "cost": top[0]["cost"], "unpriced": 0, "models": ["Opus 5.5"] }));
+        assert_eq!((top[1]["id"].as_str(), top[1]["title"].as_str()), (Some("D-3"), Some("D-3 title")));
+        assert!(!peer.to_string().contains("D-1") && !peer.to_string().contains("D-2"), "{peer}");
+    }
+
+    #[test]
     fn cost_at_each_models_price_and_the_tokens_no_price_covers() {
         let w = window("2026-11-24T00:00:00Z", "2026-12-03T00:00:00Z").unwrap();
         let row = |at: &str, docket: &str, provider: &str, model: &str, tokens| crate::usage::Row {
@@ -1268,7 +1434,7 @@ mod tests {
         let set = crate::pricing::Prices::with(
             &json!({ "ollama": { "Llama 4": { "input": 0.5, "cache_read": 0, "cache_write": 0, "output": 1 } }, "openrouter": { "Sonnet 5.5": { "input": -2 } } }),
         );
-        let v = usage(&w, &names(), &rows, &set);
+        let v = usage(&w, &names(), &rows, &set, None);
         assert_eq!(v["cost"], 61.7);
         assert_eq!(v["unpriced"]["tokens"], m);
         let llama = v["models"].as_array().unwrap().iter().find(|x| x["model"] == "Llama 4").unwrap();

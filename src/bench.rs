@@ -797,3 +797,50 @@ fn bench_pen_trigger() {
         );
     }
 }
+
+/// A week's recap on a copy, step by step: the gather (under the lock a
+/// docket at a time), the plan of transcripts, reading them, the kept
+/// usage, and the finish.
+#[test]
+#[ignore]
+fn bench_recap() {
+    let dir = scratch("recap");
+    let Some(src) = copy_of(&dir.0) else { return };
+    let core = crate::hub::Core::new_as(Store::open(&src).unwrap(), crate::record::keys::Keyring::in_memory(), "you", crate::fleet::Identity::new("mbp", "D").unwrap()).unwrap();
+    let shared = crate::hub::Shared::new(core);
+    let now = time::OffsetDateTime::now_utc();
+    let midnight = now.replace_time(time::Time::MIDNIGHT);
+    let f = |t: time::OffsetDateTime| t.format(&time::format_description::well_known::Rfc3339).unwrap();
+    let (since, until) = (f(midnight - time::Duration::days(6)), f(midnight + time::Duration::days(1)));
+    for round in 0..3 {
+        let t = Instant::now();
+        let (out, work, names) = crate::recap::gather_shared(&shared, &since, &until).unwrap();
+        let gathered = t.elapsed();
+        let (from, read_from, to) = crate::recap::bounds(&shared.lock(), &since, &until, now.unix_timestamp()).unwrap();
+        let t = Instant::now();
+        let p = crate::recap::plan(&work);
+        let planned = t.elapsed();
+        drop(p);
+        let t = Instant::now();
+        let live = crate::recap::read(&work, read_from).rows;
+        let read = t.elapsed();
+        let t = Instant::now();
+        let kept = shared.lock().store.usage_between(from, to).unwrap();
+        let kept_t = t.elapsed();
+        let t = Instant::now();
+        let rows = crate::recap::merge(kept, live);
+        let v = crate::recap::finish(out, &names, &rows, &crate::pricing::Prices::built_in(), "this week");
+        let fin = t.elapsed();
+        println!(
+            "recap round {round}: gather {:.0} ms ({} dockets with work), plan {:.0} ms, read {:.0} ms, kept {:.0} ms ({} rows), finish {:.0} ms; {} tokens",
+            ms(gathered),
+            work.len(),
+            ms(planned),
+            ms(read),
+            ms(kept_t),
+            rows.len(),
+            ms(fin),
+            v["usage"]["tokens"]
+        );
+    }
+}

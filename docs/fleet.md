@@ -750,6 +750,54 @@ a peer's dockets carry the name too.
 - While the peer is asleep, its items stay, greyed, as waiting on it,
   with nothing to press.
 
+## One Recap
+
+Each Mac's Recap (`/api/recap`, `wh recap`, the apps) is one recap of
+your work on both Macs. Each Mac counts only the dockets it's the home of
+(its prefix), from its own store and its own agents' transcripts, and asks
+each peer for its part, live, over `GET /fleet/v1/recap?since=…&until=…`
+(signed, as every fleet route). The window is the asking app's, in its
+time zone, and at most 93 days.
+
+- **Whose work.** A docket's turns, decisions and whether it's done are
+  counted by its home, from all it holds of the docket, whichever Mac
+  wrote them. Its tokens are counted where the transcripts are: by the
+  Mac whose agents worked it, from its own record of them (its strand).
+  A docket worked under a pen on the Studio has its turns on the MacBook
+  Pro's line (its home) and its tokens on the Studio's. Nothing is
+  counted twice: a copy of a peer's docket held here is never counted
+  here. Turns written on the Studio and not followed home yet are counted
+  once they are; with the Studio asleep, the MacBook Pro's totals still
+  hold the turns it has of its own dockets.
+- **What crosses.** Totals cross for everything: counts, per-day series,
+  tokens and cost by provider, model and kind of work. Named items (a PR's
+  title and link, a docket's title and summary, a decision's text, the
+  dockets that took the most) cross only for the dockets the answering
+  Mac's `fleet.serve` shares with the asker, decided on the answering
+  side. The rest are counted ("… and 12 more on Mac Studio, not shared")
+  and their tokens are one line, "Other work on Mac Studio".
+- **By Mac.** With more than one Mac's part in, the apps and the Markdown
+  break the totals down by Mac (names from `fleet.names`): tokens, cost,
+  reviews and work.
+- **A Mac missing is said.** A peer asleep, not answering within 10
+  seconds, running a build without the route, refusing, busy, or sending a
+  part this Mac can't read is named ("Mac Studio's part isn't included:
+  asleep since 9:12"), and the totals then say they're this Mac's only.
+  The recap never fails for it.
+- **Bounded on both sides.** The asker sends its request beside its own
+  part and waits at most 3 seconds more for the peer once its own is done
+  ("its part isn't ready yet: it comes with the next refresh"). The
+  answering hub makes its part in a task of its own that finishes even if
+  the asker hangs up, two at a time at most, and keeps it for 2 minutes,
+  keyed by the asker, the window and what it serves the asker then, so a
+  docket unshared a minute ago never comes back named. A part is at most
+  4 MB, and every field of it is checked: counts and dollars bounded,
+  series the window's length, text one line with nothing hidden, links
+  https only, docket ids well formed. One that fails a check is dropped
+  whole and said as unreadable. The answering Mac cuts its part to fit
+  first: each list its newest 2,000 (what's cut stays in the totals, with
+  no line of its own), and halved until it's within 4 MB.
+
 ## Your phone through one Mac
 
 Each Mac's hub pushes to the phones subscribed to it. With
@@ -1049,6 +1097,13 @@ builds this table again and keeps the embeddings it had.
   its agents (`[wheelhouse]`, `[rex-inbox]`). Sending a command from the
   other Mac would be a feature of its own, with an explicit list of the
   commands allowed.
+- **A Teams docket in the Recap.** A docket shared with a Teams
+  workspace (`ACME-12`) has no fleet home, so each Mac that holds it counts
+  it whole, as before the fleet: with both Macs in one workspace, its
+  turns, decisions and whether it's done are counted on both, twice in the
+  totals. Its tokens aren't: each Mac reads only its own transcripts.
+  Recap across Macs is built for the personal fleet; Teams dockets in it
+  are for later.
 - **Agents' dockets by their folders.** `owner/name` serves an agent's
   docket by the repos of the folders its agents worked in on this Mac;
   one worked in a folder that isn't a git repo with an `owner/name`

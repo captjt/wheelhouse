@@ -749,24 +749,32 @@ fn file_uri(cwd: &Path) -> Vec<u8> {
     out
 }
 
-/// Whether a conversation's metadata (protobuf) holds `uri` as a whole
-/// string field: its length goes just before it, so `/w/pr-7` isn't
-/// `/w/pr-70`.
-fn holds_string(blob: &[u8], uri: &[u8]) -> bool {
-    let mut len = Vec::new();
-    let mut n = uri.len();
-    loop {
-        let b = (n & 0x7f) as u8;
-        n >>= 7;
-        if n == 0 {
-            len.push(b);
-            break;
+/// Every string a conversation's metadata (protobuf) holds that starts
+/// `file://`, whole: each a field's bytes, as its length (just before it)
+/// says, so `/w/pr-7` is never `/w/pr-70`. Read once per change of its
+/// database; then a folder is looked up, not searched for.
+fn file_strings(blob: &[u8]) -> std::collections::HashSet<Vec<u8>> {
+    const AT: &[u8] = b"file://";
+    let mut out = std::collections::HashSet::new();
+    let mut i = 0;
+    while let Some(k) = blob.get(i..).and_then(|rest| rest.windows(AT.len()).position(|w| w == AT)) {
+        let start = i + k;
+        // A length is a varint of 1 to 3 bytes ending just before: its last
+        // byte under 0x80, the others over, and spelled shortest.
+        for n in 1..=3usize.min(start) {
+            let len = &blob[start - n..start];
+            let (last, rest) = len.split_last().expect("n >= 1");
+            if *last >= 0x80 || rest.iter().any(|b| *b < 0x80) || (n > 1 && *last == 0) {
+                continue;
+            }
+            let v = len.iter().rev().fold(0usize, |a, b| (a << 7) | usize::from(b & 0x7f));
+            if let Some(s) = blob.get(start..start.saturating_add(v)) {
+                out.insert(s.to_vec());
+            }
         }
-        len.push(b | 0x80);
+        i = start + 1;
     }
-    let mut want = len;
-    want.extend_from_slice(uri);
-    blob.windows(want.len()).any(|w| w == want.as_slice())
+    out
 }
 
 fn agy_workspace_blob(db: &Path) -> Option<Vec<u8>> {
@@ -799,7 +807,8 @@ fn agy_parent(root: &Path, id: &str) -> Option<String> {
 #[derive(Clone)]
 struct AgySeen {
     stamp: AgyStamp,
-    blob: Vec<u8>,
+    /// The folders it names (`file_strings`).
+    folders: std::collections::HashSet<Vec<u8>>,
     /// Its caller, once its transcript has been read (one that wasn't
     /// written yet is read again next time).
     parent: Option<Option<String>>,
@@ -846,30 +855,35 @@ pub fn agy_conversations(root: &Path, cwd: &Path, since: i64) -> Vec<AgyConversa
             wal_meta.as_ref().and_then(|m| m.modified().ok()),
             wal_meta.as_ref().map_or(0, |m| m.len()),
         );
-        let known = seen.lock().unwrap_or_else(|e| e.into_inner()).get(&p).filter(|s| s.stamp == stamp).cloned();
-        let mut s = match known {
-            Some(s) => s,
+        // Read again only when it changed; looked at under the lock, never
+        // copied out (a recap asks for hundreds of folders).
+        let known = seen.lock().unwrap_or_else(|e| e.into_inner()).get(&p).filter(|s| s.stamp == stamp).map(|s| (s.folders.contains(&uri), s.parent.clone()));
+        let (here, parent) = match known {
+            Some(k) => k,
             // One that can't be read now isn't remembered: it's tried again.
             None => match agy_workspace_blob(&p) {
-                Some(blob) => AgySeen { stamp, blob, parent: None },
+                Some(blob) => {
+                    let folders = file_strings(&blob);
+                    let here = folders.contains(&uri);
+                    seen.lock().unwrap_or_else(|e| e.into_inner()).insert(p.clone(), AgySeen { stamp, folders, parent: None });
+                    (here, None)
+                }
                 None => continue,
             },
         };
-        if !holds_string(&s.blob, &uri) {
-            seen.lock().unwrap_or_else(|e| e.into_inner()).insert(p, s);
+        if !here {
             continue;
         }
-        let parent = match s.parent.clone() {
+        let parent = match parent {
             Some(parent) => parent,
             None => {
                 let (parent, read) = agy_parent_read(root, &id);
-                if read {
+                if read && let Some(s) = seen.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&p).filter(|s| s.stamp == stamp) {
                     s.parent = Some(parent.clone());
                 }
                 parent
             }
         };
-        seen.lock().unwrap_or_else(|e| e.into_inner()).insert(p, s);
         let created = meta.as_ref().and_then(|m| epoch_of(m.created())).unwrap_or(updated);
         out.push(AgyConversation { parent, id, created, updated });
     }
@@ -1430,6 +1444,39 @@ mod tests {
         // `--disable plugins` a Codex without the feature would refuse.
         let a = mcp_off_args(None, || vec!["linear".into()]);
         assert_eq!(a, ["-c", "mcp_servers.linear.enabled=false"]);
+    }
+
+    #[test]
+    fn a_folder_is_a_whole_string_field_by_its_length() {
+        let field = |tag: u8, s: &[u8]| {
+            let mut v = vec![tag];
+            let mut n = s.len();
+            loop {
+                let b = (n & 0x7f) as u8;
+                n >>= 7;
+                if n == 0 {
+                    v.push(b);
+                    break;
+                }
+                v.push(b | 0x80);
+            }
+            v.extend_from_slice(s);
+            v
+        };
+        let long = format!("file:///w/{}", "x".repeat(300));
+        let mut blob = field(0x0a, b"file:///w/pr-70");
+        blob.extend(field(0x92, b"file:///w/a"));
+        blob.extend(field(0x0a, long.as_bytes()));
+        // A length that runs past the end names nothing.
+        blob.extend([0x0a, 0x7f]);
+        blob.extend(b"file:///w/cut");
+        let got = file_strings(&blob);
+        assert!(got.contains(b"file:///w/pr-70".as_slice()));
+        assert!(!got.contains(b"file:///w/pr-7".as_slice()), "a prefix of a field isn't the field");
+        assert!(got.contains(b"file:///w/a".as_slice()), "after a tag over 0x80");
+        assert!(got.contains(long.as_bytes()), "a two-byte length");
+        assert!(!got.iter().any(|s| s.starts_with(b"file:///w/cut")));
+        assert!(file_strings(b"file://").is_empty() && file_strings(b"").is_empty());
     }
 
     #[test]

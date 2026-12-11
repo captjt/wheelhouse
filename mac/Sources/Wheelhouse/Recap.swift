@@ -84,16 +84,29 @@ struct RecapScreen: View {
 
     @ViewBuilder
     private func content(_ d: JSON) -> some View {
-        let r = d["reviews"], ag = d["agents"], you = d["you"]
+        let r = d["reviews"], ag = d["agents"], you = d["you"], fleet = d["fleet"]
         let posted = r["posted"].int ?? 0
+        // Counted on every Mac, though only what's shared is listed.
+        let finished = ag["finished"].int ?? ag["done"].array.count
+        let decided = you["decided"].int ?? you["decisions"].array.count
         VStack(alignment: .leading, spacing: 28) {
+            let missing = RecapFleet.missingLines(fleet)
+            if !missing.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(missing, id: \.self) { Text($0).font(.system(size: 12.5)).foregroundStyle(K.text) }
+                }
+                .padding(.horizontal, 10).padding(.vertical, 7)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(K.warningTint, in: RoundedRectangle(cornerRadius: 6))
+                .padding(.bottom, -14)
+            }
             // Seven tiles, cost the last: they fit a row in a docket-width window.
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 112), spacing: 12, alignment: .top)], spacing: 12) {
                 Tile(label: "Reviews posted", value: posted, delta: (posted, r["prev_posted"].int ?? 0, words.before), spark: r["per_day"].array.compactMap(\.int), since: d["since"].str)
                 Tile(label: "Approved", value: r["approved"].int ?? 0, sub: "\(pct(r["approved"].int ?? 0, posted)) of reviews")
                 Tile(label: "Changes requested", value: r["changes"].int ?? 0, sub: "\(pct(r["changes"].int ?? 0, posted)) of reviews")
                 Tile(label: "PRs merged", value: r["merged"].int ?? 0, delta: (r["merged"].int ?? 0, r["prev_merged"].int ?? 0, words.before))
-                Tile(label: "Agent turns", value: ag["turns"].int ?? 0, sub: "\(plural(ag["done"].array.count, "docket")) done · \(plural(ag["prompts"].int ?? 0, "prompt"))", spark: ag["per_day"].array.compactMap(\.int), since: d["since"].str)
+                Tile(label: "Agent turns", value: ag["turns"].int ?? 0, sub: "\(plural(finished, "docket")) done · \(plural(ag["prompts"].int ?? 0, "prompt"))", spark: ag["per_day"].array.compactMap(\.int), since: d["since"].str)
                 if d["usage"]["tokens"].int != nil {
                     let u = d["usage"]
                     Tile(label: "Tokens", value: u["tokens"].int ?? 0, delta: (u["tokens"].int ?? 0, u["prev_tokens"].int ?? 0, words.before), spark: u["per_day"].array.compactMap(\.int), since: d["since"].str, format: compact, neutral: true)
@@ -112,30 +125,32 @@ struct RecapScreen: View {
             }
             let extras = [r["median_to_review"].double.map { "Median time from request to review: \(dur($0))" }, (r["tokens"].int ?? 0) > 0 ? "\(compact(r["tokens"].int ?? 0)) review tokens\(r["cached"].double.map { ", \(Int($0 * 100))% cached" } ?? "")" : nil, (r["dismissed"].int ?? 0) > 0 ? "\(r["dismissed"].int!) dismissed" : nil].compactMap { $0 }
             if !extras.isEmpty { Text(extras.joined(separator: " · ")).font(.system(size: 12.5)).foregroundStyle(K.muted) }
+            ByMac(rows: RecapFleet.byMac(fleet, count: compact))
 
             if d["usage"]["tokens"].int != nil {
                 section("Tokens") { UsageView(u: d["usage"], words: words.now) { id in nav.show(id, store: store) } }
             }
             section("Reviews") {
                 let merged = r["prs"]["merged"].array, open = r["prs"]["open"].array, closed = r["prs"]["closed"].array
-                if merged.isEmpty && open.isEmpty && closed.isEmpty {
+                if merged.isEmpty && open.isEmpty && closed.isEmpty && ["merged", "open", "closed"].allSatisfy({ RecapFleet.moreCount(fleet, $0) == 0 }) {
                     Text("No reviews \(words.now).").foregroundStyle(K.muted)
                 } else {
-                    prGroup("Merged", merged, kind: "merged")
-                    prGroup("Waiting on their authors", open, kind: "open")
-                    prGroup("Closed without merging", closed, kind: "closed")
+                    prGroup("Merged", merged, kind: "merged", fleet: fleet)
+                    prGroup("Waiting on their authors", open, kind: "open", fleet: fleet)
+                    prGroup("Closed without merging", closed, kind: "closed", fleet: fleet)
                 }
             }
             section("Agents") {
-                Text("\(plural(ag["started"].int ?? 0, "docket")) started · \(ag["done"].array.count) done · \(ag["turns"].int ?? 0) turns · \(plural(ag["prompts"].int ?? 0, "prompt")) from you").font(.system(size: 12.5)).foregroundStyle(K.muted)
+                Text("\(plural(ag["started"].int ?? 0, "docket")) started · \(finished) done · \(ag["turns"].int ?? 0) turns · \(plural(ag["prompts"].int ?? 0, "prompt")) from you").font(.system(size: 12.5)).foregroundStyle(K.muted)
                 ForEach(Array(ag["done"].array.enumerated()), id: \.offset) { _, x in
                     RecapRow(icon: AnyView(AppAvatar(app: x["app"].str, size: 16)), key: x["id"].str ?? "", title: x["title"].str ?? "", meta: "\(plural(x["turns"].int ?? 0, "turn")) \(words.now)", detail: x["summary"].text, at: x["at"].str) {
                         if let id = x["id"].str { nav.show(id, store: store) }
                     }
                 }
+                More(lines: RecapFleet.moreLines(fleet, "done"))
             }
             let bs = d["builds"]
-            if !bs["list"].array.isEmpty {
+            if !bs["list"].array.isEmpty || RecapFleet.moreCount(fleet, "builds") > 0 {
                 section("Builds") {
                     Text("\(plural(bs["opened"].int ?? 0, "PR")) opened · \(plural(bs["rounds"].int ?? 0, "address round")) (\(bs["replies"].int ?? 0) \((bs["replies"].int ?? 0) == 1 ? "reply" : "replies")) · \(bs["merged"].int ?? 0) merged").font(.system(size: 12.5)).foregroundStyle(K.muted)
                     ForEach(Array(bs["list"].array.enumerated()), id: \.offset) { _, x in
@@ -144,16 +159,18 @@ struct RecapScreen: View {
                             if let id = x["id"].str { nav.show(id, store: store) }
                         }
                     }
+                    More(lines: RecapFleet.moreLines(fleet, "builds"))
                 }
             }
             section("You") {
                 let decisions = you["decisions"].array
-                Text("\(plural(decisions.count, "decision")) · \(plural(you["approved"].int ?? 0, "approval")) · \(you["denied"].int ?? 0) denied · \(plural(you["intents"].int ?? 0, "intent edit"))\((you["asked"].int ?? 0) > 0 ? " · agents asked you \(plural(you["asked"].int!, "time"))" : "")").font(.system(size: 12.5)).foregroundStyle(K.muted)
+                Text("\(plural(decided, "decision")) · \(plural(you["approved"].int ?? 0, "approval")) · \(you["denied"].int ?? 0) denied · \(plural(you["intents"].int ?? 0, "intent edit"))\((you["asked"].int ?? 0) > 0 ? " · agents asked you \(plural(you["asked"].int!, "time"))" : "")").font(.system(size: 12.5)).foregroundStyle(K.muted)
                 ForEach(Array(decisions.enumerated()), id: \.offset) { _, x in
                     RecapRow(icon: AnyView(Image(systemName: "checkmark.circle").foregroundStyle(K.accent)), key: x["docket"].str ?? "", title: x["title"].str ?? "", meta: "“\(x["choice"].str ?? "")”", detail: nil, at: x["at"].str) {
                         if let id = x["docket"].str { nav.show(id, store: store) }
                     }
                 }
+                More(lines: RecapFleet.moreLines(fleet, "decisions"))
             }
         }
     }
@@ -166,9 +183,10 @@ struct RecapScreen: View {
     }
 
     @ViewBuilder
-    private func prGroup(_ title: String, _ prs: [JSON], kind: String) -> some View {
-        if !prs.isEmpty {
-            Text("\(title) · \(prs.count)").sectionLabel().padding(.top, 4)
+    private func prGroup(_ title: String, _ prs: [JSON], kind: String, fleet: JSON) -> some View {
+        let more = RecapFleet.moreCount(fleet, kind)
+        if !prs.isEmpty || more > 0 {
+            Text("\(title) · \(prs.count + more)").sectionLabel().padding(.top, 4)
             ForEach(Array(prs.enumerated()), id: \.offset) { _, p in
                 let verdicts = p["verdicts"].strings
                 let last = verdicts.last
@@ -180,6 +198,40 @@ struct RecapScreen: View {
                          meta: [state, plural(p["rounds"].int ?? 0, "round"), p["author"].str, lines.isEmpty ? nil : lines, p["merge_risk"].str.map { "risk \($0)" }].compactMap { $0 }.joined(separator: " · "),
                          detail: p["implementation"].text, at: p["ended_at"].str ?? p["last_at"].str) {
                     if let id = p["docket"].str { nav.show(id, store: store) } else if let u = p["url"].str.flatMap(URL.init(string:)) { NSWorkspace.shared.open(u) }
+                }
+            }
+            More(lines: RecapFleet.moreLines(fleet, kind))
+        }
+    }
+}
+
+/// What another Mac counted in a list but doesn't share: a line each, by its name.
+private struct More: View {
+    let lines: [String]
+    var body: some View {
+        ForEach(lines, id: \.self) { Text($0).font(.system(size: 12.5)).foregroundStyle(K.muted).padding(.leading, 28) }
+    }
+}
+
+/// Each Mac's own part: its tokens and cost, reviews and work. Shown when
+/// more than one Mac's part is in the recap.
+private struct ByMac: View {
+    let rows: [RecapFleet.Row]
+    var body: some View {
+        if !rows.isEmpty {
+            VStack(alignment: .leading, spacing: 0) {
+                Text("By Mac").sectionLabel().padding(.bottom, 4)
+                ForEach(rows, id: \.node) { m in
+                    HStack(alignment: .firstTextBaseline, spacing: 12) {
+                        Text(m.name).font(.system(size: 13, weight: .medium)).foregroundStyle(K.text).lineLimit(1)
+                        if m.me { Text("this Mac").font(.system(size: 12)).foregroundStyle(K.muted) }
+                        Spacer(minLength: 8)
+                        Text(m.tokens).font(.system(size: 12.5).monospacedDigit()).foregroundStyle(K.text)
+                        Text(m.cost).font(.system(size: 12.5).monospacedDigit()).foregroundStyle(K.text2).frame(minWidth: 56, alignment: .trailing)
+                        Text("\(m.reviews) · \(m.work)").font(.system(size: 12)).foregroundStyle(K.muted).frame(minWidth: 170, alignment: .trailing)
+                    }
+                    .padding(.vertical, 6)
+                    if m.node != rows.last?.node { Divider() }
                 }
             }
         }
@@ -318,6 +370,8 @@ private struct UsageView: View {
                              detail: nil, at: nil, trailing: compact(x["tokens"].int ?? 0) + (x["cost"].exists ? " · \(Cost.of(x))" : "")) {
                         if let id = x["id"].str { open(id) }
                     }
+                    .disabled(x["id"].str == nil)
+                    .help(x["id"].str == nil ? "Work on another Mac that it doesn't share with this one" : "")
                 }
             }
         }
