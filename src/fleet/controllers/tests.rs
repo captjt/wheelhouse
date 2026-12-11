@@ -384,6 +384,29 @@ fn a_switch_in_a_fleet_turns_on_only_after_the_other_mac_was_asked() {
     crate::settings::apply_meta(&shared, &crate::settings::MetaChange { build_paused: Some(true), ..Default::default() }).unwrap();
 }
 
+/// In a fleet, a build.lua that gains a label, with Build unpaused, doesn't
+/// start the intake: it waits for a turn-on here, which asks the other Mac.
+#[test]
+fn in_a_fleet_builds_intake_waits_to_be_turned_on() {
+    use crate::fleet::roster::tests::Log;
+    use crate::record::Key;
+    let mut core = test_core();
+    let rc = crate::review::config::from_value("/x".into(), json!({ "repos": { "acme/api": { "checkout": "/src/api" } } })).unwrap();
+    let cfg = crate::build::config::from_value(None, json!({ "sources": { "github": { "label": "wh" } } }), Some(&rc)).unwrap();
+    core.build.config = Some((Arc::new(cfg), None, None, None));
+    assert!(on(&core, Ctl::Build), "alone, as before the fleet");
+    let (log, _) = Log::fleet(&[("mbp", "owner", &Key::generate("owner"))]);
+    core.link.roster = Some(log.roster.clone());
+    assert!(!on(&core, Ctl::Build) && !crate::build::paused(&core));
+    assert!(held(&core, Ctl::Build).is_some_and(|w| w.contains("wh build resume")));
+    let shared = Shared::new(core);
+    let resume = crate::settings::MetaChange { build_paused: Some(false), ..Default::default() };
+    assert!(crate::settings::apply_meta(&shared, &resume).is_err(), "counts as a turn-on: asks first");
+    let asked = crate::settings::MetaChange { handover: Some(Arc::new(vec![(Ctl::Build, Taking::default())])), ..resume.clone() };
+    crate::settings::apply_meta(&shared, &asked).unwrap();
+    assert!(on(&shared.lock(), Ctl::Build) && held(&shared.lock(), Ctl::Build).is_none());
+}
+
 /// A Mac that yielded to the other (both on, the other's the later turn-on)
 /// stays off when the other turns it off: it never starts by itself, with
 /// no hand-over. Turned on here again (asked), it runs; turned off, the

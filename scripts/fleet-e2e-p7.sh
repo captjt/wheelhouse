@@ -200,6 +200,38 @@ posts7 | jq -e --arg a "$c71" --arg b "$c72" --arg c "$c73" 'map(.marker) == ["r
   fail "the posts: $(posts7)"
 ok "three rounds, three posts, one each: $(posts7 | jq -r 'map(.node) | join(", ")')"
 
+# A deploy, one Mac at a time: with WH_E2E_OLD_WH naming a build from before
+# phase 7 (whose presence says nothing of controllers), the studio runs it
+# beside this build's mbp, then the other way round. Off unless named.
+if [ -n "${WH_E2E_OLD_WH:-}" ]; then
+  step "phase 7, a deploy: beside a Mac on the build before, Review runs where it's on, and a move is refused, saying why"
+  [ -x "$WH_E2E_OLD_WH" ] || fail "WH_E2E_OLD_WH isn't a program: $WH_E2E_OLD_WH"
+  new_wh=$wh
+  stop studio
+  wh=$WH_E2E_OLD_WH
+  start studio || fail "the studio didn't start on the build before"
+  wh=$new_wh
+  until_ "mbp doesn't hear the studio on the build before" sh -c "curl -fsS -H 'x-wheelhouse: 1' $(base mbp)/api/fleet/controllers | jq -e '.controllers[0].peers[0].awake == true'"
+  sleep 12 # past a presence poll (10 s) of the older studio
+  api "$(base mbp)/api/review" | jq -e '.enabled == true and .held == null' >/dev/null || fail "mbp's Review beside the older studio: $(api "$(base mbp)/api/review" | jq -c '{enabled, held}')"
+  grep -q "fleet: Review waits\|fleet: Review is on here and on studio" "$t/mbp/hub.log" && fail "mbp's Review held or yielded: $(grep 'fleet: Review' "$t/mbp/hub.log" | tail -2)"
+  api "$(base mbp)/api/fleet/controllers" | jq -e '.controllers[0].peers[0].on == false' >/dev/null || fail "mbp reads the older studio as: $(api "$(base mbp)/api/fleet/controllers" | jq -c '.controllers[0].peers')"
+  # The other way: this build's studio, the older mbp with Review on.
+  stop mbp
+  stop studio
+  wh=$WH_E2E_OLD_WH
+  start mbp || fail "mbp didn't start on the build before"
+  wh=$new_wh
+  start studio || fail "the studio didn't start again"
+  until_ "the studio doesn't hear the older mbp" sh -c "curl -fsS -H 'x-wheelhouse: 1' $(base studio)/api/fleet/controllers | jq -e '.controllers[0].peers[0].awake == true'"
+  if as studio "$wh" review on >"$t/refused7" 2>&1; then fail "Review moved from a Mac on the build before"; fi
+  grep -q "mbp answered with no hand-over: it runs an older Wheelhouse. Update both Macs to the same build first" "$t/refused7" || fail "the refusal: $(cat "$t/refused7")"
+  stop mbp
+  start mbp || fail "mbp didn't start on this build again"
+  until_ "the studio doesn't hear mbp" sh -c "curl -fsS -H 'x-wheelhouse: 1' $(base studio)/api/fleet/controllers | jq -e '.controllers[0].peers[0].awake == true'"
+  ok "mbp's Review ran beside the older studio, neither held nor yielded; a move from the older mbp: $(sed 's/^Error: //' "$t/refused7" | head -1)"
+fi
+
 step "phase 7: with mbp gone, the studio turns Review on only with --peer-away; mbp, back, stays off"
 stop mbp
 if as studio "$wh" review on >"$t/refused7" 2>&1; then fail "Review turned on with mbp away, unasked"; fi
@@ -215,30 +247,34 @@ as mbp "$wh" review off >/dev/null
 as studio "$wh" review off >/dev/null
 ok "refused, then on with --peer-away; mbp, back with Review on, stays off and says so"
 
-step "phase 7: Build's intake: on at both by default, mbp runs it, the studio stays off, even once mbp pauses, until it's moved"
+step "phase 7: Build's intake: a build.lua with a label starts it at neither Mac; resumed at mbp it runs there; the studio's stays off until it's moved"
 for h in mbp studio; do printf 'return { sources = { github = { label = "wh" } } }\n' >"$t/$h/build.lua"; done
 stop mbp
 stop studio
 start mbp || fail "mbp didn't start with a Build intake"
 start studio || fail "the studio didn't start with a Build intake"
-until_ "the studio doesn't hold Build's intake" sh -c "curl -fsS -H 'x-wheelhouse: 1' $(base studio)/api/build | jq -e '.held | test(\"Build intake is on here and on mbp.*stays off here until you turn it on here again [(]wh build resume[)]\")'"
-api "$(base mbp)/api/build" | jq -e '.held == null' >/dev/null || fail "mbp holds Build's intake too"
+for h in mbp studio; do
+  api "$(base $h)/api/build" | jq -e '.paused == false and (.held | test("isn.t on here yet: in a fleet it.s turned on with wh build resume"))' >/dev/null ||
+    fail "$h's Build intake started from build.lua alone: $(api "$(base $h)/api/build" | jq -c '{paused, held}')"
+done
+as mbp "$wh" build resume >"$t/on7" 2>&1 || fail "Build resumed at mbp: $(cat "$t/on7")"
+api "$(base mbp)/api/build" | jq -e '.held == null' >/dev/null || fail "mbp's Build: $(api "$(base mbp)/api/build" | jq -c '{paused, held}')"
 if as studio "$wh" build resume >"$t/refused7" 2>&1; then fail "Build resumed at the studio while mbp runs its intake"; fi
-grep -q "Build intake is on at mbp: turn it off there first (wh build pause), then turn it on here" "$t/refused7" || fail "the refusal: $(cat "$t/refused7")"
-# mbp turns it off: the studio, which yielded, never starts by itself (it
-# would have no hand-over): it stays off until it's turned on there.
-ran=$(grep -c "Build intake runs here again" "$t/studio/hub.log" || true)
+grep -q "Build intake is on at mbp (since [0-9:]* UTC): turn it off there first (wh build pause), then turn it on here" "$t/refused7" || fail "the refusal: $(cat "$t/refused7")"
+# mbp turns it off: the studio never starts by itself (it would have no
+# hand-over): it stays off until it's turned on there.
+ran=$(grep -c "Build intake runs here" "$t/studio/hub.log" || true)
 as mbp "$wh" build pause >/dev/null
 sleep 3
-api "$(base studio)/api/build" | jq -e '.paused == false and (.held | test("on here and on mbp"))' >/dev/null || fail "the studio started Build's intake by itself: $(api "$(base studio)/api/build" | jq -c '{paused, held}')"
-[ "$(grep -c "Build intake runs here again" "$t/studio/hub.log" || true)" = "$ran" ] || fail "the studio's log says its intake runs again"
+api "$(base studio)/api/build" | jq -e '.paused == false and (.held | test("isn.t on here yet"))' >/dev/null || fail "the studio started Build's intake by itself: $(api "$(base studio)/api/build" | jq -c '{paused, held}')"
+[ "$(grep -c "Build intake runs here" "$t/studio/hub.log" || true)" = "$ran" ] || fail "the studio's log says its intake runs"
 # mbp's intake takes in acme/web (Build's repos are Review's), the studio's doesn't.
 if as studio "$wh" build resume >"$t/refused7" 2>&1; then fail "Build's intake moved, dropping acme/web unsaid"; fi
 grep -q "not taken in at studio: acme/web. Add them to studio's build.lua" "$t/refused7" || fail "the refusal: $(cat "$t/refused7")"
 as studio "$wh" build resume --drop-repos >"$t/on7" 2>&1 || fail "Build resumed at the studio: $(cat "$t/on7")"
 grep -q "Let go (--drop-repos): acme/web" "$t/on7" || fail "what was let go: $(cat "$t/on7")"
 api "$(base studio)/api/build" | jq -e '.paused == false and .held == null' >/dev/null || fail "the studio's Build: $(api "$(base studio)/api/build" | jq -c '{paused, held}')"
-ok "the later one runs, the other stays off, mbp's pause or not; refused until mbp pauses and for acme/web, then moved with --drop-repos"
+ok "neither from build.lua alone; mbp's once resumed; the studio's stays off after mbp pauses, refused for acme/web, then moved with --drop-repos"
 
 # Back as the steps after this one expect: no Review, no Build, no stand-in gh.
 rm -f "$t/mbp/review.lua" "$t/studio/review.lua" "$t/mbp/build.lua" "$t/studio/build.lua"

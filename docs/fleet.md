@@ -1189,7 +1189,11 @@ Two of a hub's loops act outward for you, and must run on one Mac only:
   for Build's repos) or Linear teams (`sources.linear`). That's the "Linear
   poll" too: Build's Linear intake moves with it. Build's repos alone (as
   it takes them from Review's config) take nothing in, so a Mac without an
-  intake resumes its own Builds without asking the other.
+  intake resumes its own Builds without asking the other. In a fleet, the
+  intake runs only once it's turned on on that Mac (`wh build resume`, kept
+  as `controller.build.since`): a `build.lua` that gains a label or teams,
+  with Build unpaused, doesn't start it, and `wh build` says so ("Build
+  intake isn't on here yet"). A hub outside a fleet is as before.
 
 Not controllers: the Recap is each Mac's own, made when you ask, with the
 other Mac's part asked live ("One Recap"); Linear following keeps its
@@ -1209,8 +1213,8 @@ moves it by itself, before a Mac sleeps or after.
   first (wh review off), then turn it on here". The same from Settings and
   the apps. A Mac that can't be asked (it answered something unreadable,
   or took the request and didn't answer) refuses it too.
-- If both ever have it on (a turn-on with `--peer-away`, a race, or a
-  `build.lua` that gains a label at both), the later turn-on runs and the
+- If both ever have it on (a turn-on with `--peer-away`, or a race), the
+  later turn-on runs and the
   other yields: each step of Review's loop, and of Build's, first checks.
   A Mac not heard from in 30 s is asked live before the step; one that
   doesn't connect is asleep, and this Mac runs. While it can't tell (an

@@ -140,9 +140,18 @@ pub fn switched(core: &mut Core, c: Ctl) -> Result<()> {
     Ok(())
 }
 
-/// Whether `c` is on here: its switch, and it hasn't yielded to a peer.
+/// In a fleet, Build's intake runs only once it's turned on here (asked,
+/// with the hand-over): a `build.lua` that gains a label or teams, with
+/// Build unpaused, doesn't start it by itself. Why, if so.
+fn not_turned_on(core: &Core, c: Ctl) -> Option<String> {
+    (c == Ctl::Build && core.link.in_fleet() && since(core, c).is_none())
+        .then(|| "Build intake isn't on here yet: in a fleet it's turned on with wh build resume, which asks the other Mac first and takes what it already took in".to_string())
+}
+
+/// Whether `c` is on here: its switch, turned on here if it must be, and
+/// it hasn't yielded to a peer.
 pub fn on(core: &Core, c: Ctl) -> bool {
-    switch(core, c) && yielded(core, c).is_none()
+    switch(core, c) && not_turned_on(core, c).is_none() && yielded(core, c).is_none()
 }
 
 /// When `c` was last turned on here (this hub's clock, ms), if it was since
@@ -393,7 +402,7 @@ pub fn held(core: &Core, c: Ctl) -> Option<String> {
     if !switch(core, c) {
         return None;
     }
-    yielded(core, c).or_else(|| core.link.held.get(c.key()).cloned())
+    not_turned_on(core, c).or_else(|| yielded(core, c)).or_else(|| core.link.held.get(c.key()).cloned())
 }
 
 /// What Attention shows of controllers held here.

@@ -16,7 +16,9 @@ you move it: nothing moves it when a Mac sleeps.
   runs rounds and posts.
 - **Build's intake**: Build resumed (`wh build resume`) on a Mac whose
   `build.lua` has a GitHub label or Linear teams. A Mac without either runs
-  its own Builds and takes nothing in.
+  its own Builds and takes nothing in. With two Macs, a label added to
+  `build.lua` doesn't start it: `wh build resume` does, once the other
+  Mac's intake is off.
 
 The Recap, Linear following and everything else run on each Mac for
 itself, and never move.
