@@ -159,13 +159,18 @@ world() { # mac [jq options] filter
   shift
   jq "$@" "$d/rex.json" >"$d/rex.tmp" && mv "$d/rex.tmp" "$d/rex.json"
 }
-# An agent starting in a folder: its SessionStart hook says where (as Claude
-# Code's does), then its pane is in the stand-in Rex.
+# A session id shaped as Claude Code's (a UUID), the same for a block each time.
+sid() { printf %s "$1" | shasum | sed -E 's/^(.{8})(.{4})(.{4})(.{4})(.{12}).*/\1-\2-\3-\4-\5/'; }
+# An agent starting in a folder. Its pane is in the stand-in Rex first, as a
+# shell, until the hub knows its name; then Claude Code starts in it, so its
+# docket records the pane's name, and its SessionStart hook says where.
 agent() { # mac block label cwd
-  jq -nc --arg s "s-$2" --arg c "$4" '{session_id: $s, source: "startup", cwd: $c}' |
+  world "$1" --arg b "$2" --arg l "$3" --arg c "$4" '.sessions[0].windows[0].blocks += [{block_id: $b, label: $l, cwd: $c, process: "zsh", records: []}]'
+  until_ "$1's hub doesn't see the pane $2" api -X POST "$(base "$1")/api/panes/name" -d "$(jq -nc --arg b "$2" --arg n "$3" '{block: $b, name: $n}')"
+  world "$1" --arg b "$2" --arg at "$(now)" '(.sessions[0].windows[0].blocks[] | select(.block_id == $b)) |= . + {process: "claude", records: [{state: "idle", app: "claude-code", updated_at: $at}]}'
+  until_ "$1's hub doesn't see the agent in $2" sh -c "curl -fsS -H 'x-wheelhouse: 1' $(base "$1")/api/state | jq -e --arg b '$2' 'any(.agents[]; .block == \$b)' >/dev/null"
+  jq -nc --arg s "$(sid "$2")" --arg c "$4" '{session_id: $s, source: "startup", cwd: $c}' |
     as "$1" env REX_BLOCK="$2" WH_HOOK_ANY_AGENT=1 "$wh" hook --agent claude-code SessionStart >/dev/null || fail "$1's agent's SessionStart hook"
-  world "$1" --arg b "$2" --arg l "$3" --arg c "$4" --arg at "$(now)" '.sessions[0].windows[0].blocks += [{block_id: $b, label: $l, cwd: $c, process: "claude",
-    records: [{state: "idle", app: "claude-code", updated_at: $at}]}]'
 }
 gone() { world "$1" --arg b "$2" '.sessions[0].windows[0].blocks |= map(select(.block_id != $b))'; }
 state_of() { # mac block state [jq record fields]
@@ -178,7 +183,7 @@ docket_of() { api "$(base "$1")/api/state" | jq -r --arg b "$2" '.agents[] | sel
 hook() { # mac block event payload
   api -X POST "$(base "$1")/api/hook" -d "$(jq -nc --arg b "$2" --arg e "$3" --argjson p "$4" '{event: $e, agent: "claude-code", block: $b, payload: $p}')" >/dev/null
 }
-prompt() { hook "$1" "$2" UserPromptSubmit "$(jq -nc --arg t "$3" --arg s "s-$2" '{session_id: $s, prompt: $t}')"; }
+prompt() { hook "$1" "$2" UserPromptSubmit "$(jq -nc --arg t "$3" --arg s "$(sid "$2")" '{session_id: $s, prompt: $t}')"; }
 reply() { hook "$1" "$2" Stop "$(jq -nc --arg t "$3" '{last_assistant_message: $t}')"; sleep 1; }
 gitq() { git -c user.name="You" -c user.email=you@example.invalid -c commit.gpgsign=false -c init.defaultBranch=main "$@"; }
 
@@ -293,16 +298,17 @@ as mbp env REX_BLOCK=block:mbp-1 "$wh" remember --repo acme/api --type gotcha "W
 as studio env REX_BLOCK=block:studio-1 "$wh" remember --repo acme/api --type convention "The supplier's API rate-limits at 10 requests a second: batch catalog calls." >/dev/null
 
 # --- The pen -------------------------------------------------------------------------
-# The webhooks agent stops on the MacBook Pro; its docket goes to the Studio, work and all.
-gone mbp block:mbp-1
+# The webhooks agent stops on the MacBook Pro, leaving the docket open; it goes to
+# the Studio, work and all.
+as mbp env REX_BLOCK=block:mbp-1 "$wh" leave --reason "going on on the Mac Studio" >/dev/null || fail "the webhooks agent didn't leave $P"
 until_ "the webhooks agent is still on $P" sh -c "! curl -fsS -H 'x-wheelhouse: 1' $(base mbp)/api/dockets/$P | jq -e '.docket.agents | any(.on)'"
-# It's not done: it goes on on the Studio.
-as mbp "$wh" set "$P" --status in_progress >/dev/null
 as mbp "$wh" pen give "$P" >"$t/give" 2>&1 || fail "wh pen give $P: $(cat "$t/give")"
+# Its pane closes after.
+gone mbp block:mbp-1
 until_ "the Studio didn't take $P's work in" sh -c "as_ok=\$(sqlite3 $t/studio/state/wheelhouse.db \"SELECT 1 FROM fleet_work WHERE docket = '$P' AND way = 'took'\"); [ -n \"\$as_ok\" ]"
 taken=$(sqlite3 "$t/studio/state/wheelhouse.db" "SELECT path FROM fleet_work WHERE docket = '$P' AND way = 'took' ORDER BY rowid DESC LIMIT 1")
 # An agent goes on with it on the Studio, in the worktree it made.
-agent studio block:studio-3 webhooks "$taken"
+agent studio block:studio-3 retries "$taken"
 until_ "the Studio's webhooks agent has no docket" sh -c "[ -n \"\$(curl -fsS -H 'x-wheelhouse: 1' $(base studio)/api/state | jq -r '.agents[] | select(.block == \"block:studio-3\") | .docket // empty')\" ]"
 as studio env REX_BLOCK=block:studio-3 "$wh" join "$P" >/dev/null || fail "the Studio's agent didn't join $P"
 prompt studio block:studio-3 "Go on with the webhook retries: log each attempt with its number, then the dead-letter queue."
