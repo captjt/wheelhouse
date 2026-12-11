@@ -2919,6 +2919,19 @@ mod fleet_tests {
             core.link.computer_name = None;
             assert_eq!(crate::fleet::link::status(&core)["names"]["mbp"], "mbp");
         }
+        // Both apps read them from /api/state's fleet, in every answer.
+        {
+            use tower::ServiceExt;
+            mbp.lock().link.computer_name = Some("MacBook Pro".into());
+            for (h, want) in [(&mbp, serde_json::json!({ "mbp": "MacBook Pro", "studio": "Mac Studio" })), (&studio, serde_json::json!({ "mbp": "mbp", "studio": "studio" }))] {
+                let app = crate::server::router(h.clone());
+                let req = axum::http::Request::builder().uri("/api/state").header("host", "127.0.0.1:7500").body(axum::body::Body::empty()).unwrap();
+                let res = app.oneshot(req).await.unwrap();
+                let v: Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 24).await.unwrap()).unwrap();
+                assert_eq!(v["fleet"]["names"], want, "{}", v["fleet"]);
+            }
+            mbp.lock().link.computer_name = None;
+        }
         let wires = |from: &Shared, to: &str| -> Vec<Wire> {
             let core = from.lock();
             let served = crate::fleet::link::served(&core).unwrap();
