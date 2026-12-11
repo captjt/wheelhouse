@@ -27,7 +27,8 @@ pub async fn run(shared: Shared) {
     tokio::time::sleep(step * 3 / 5).await;
     let mut last_scan: Option<Instant> = None;
     loop {
-        let on = super::enabled(&shared.lock());
+        // Its switch, unless it yielded to the other Mac (fleet::controllers).
+        let on = crate::fleet::controllers::on(&shared.lock(), crate::fleet::controllers::Ctl::Review);
         // On at one Mac only: held while a peer runs it, or can't be asked
         // (docs/fleet.md, "Controllers on either Mac").
         if on && crate::fleet::controllers::may_run(&shared, crate::fleet::controllers::Ctl::Review).await {

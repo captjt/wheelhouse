@@ -71,12 +71,12 @@ fn both_on_the_later_turn_on_runs() {
     let now = 10_000_000;
     let at = Some(now - 1000);
     let peer = |since| [view("studio", at, Some(Ok(said(true, since))))];
-    assert!(matches!(decide(Ctl::Review, "mbp", Some(100), &peer(Some(200)), now), Gate::Hold(w) if w.contains("studio runs it") && w.contains("wh review off")));
+    assert!(matches!(decide(Ctl::Review, "mbp", Some(100), &peer(Some(200)), now), Gate::Yield(w) if w.contains("studio runs it") && w.contains("wh review on")));
     assert_eq!(decide(Ctl::Review, "mbp", Some(300), &peer(Some(200)), now), Gate::Run);
-    assert!(matches!(decide(Ctl::Review, "mbp", None, &peer(Some(1)), now), Gate::Hold(_)));
+    assert!(matches!(decide(Ctl::Review, "mbp", None, &peer(Some(1)), now), Gate::Yield(_)));
     assert_eq!(decide(Ctl::Review, "mbp", Some(1), &peer(None), now), Gate::Run);
     // The same time: the lower node id runs.
-    assert!(matches!(decide(Ctl::Review, "studio", Some(5), &[view("mbp", at, Some(Ok(said(true, Some(5)))))], now), Gate::Hold(_)));
+    assert!(matches!(decide(Ctl::Review, "studio", Some(5), &[view("mbp", at, Some(Ok(said(true, Some(5)))))], now), Gate::Yield(w) if w.contains("its node id comes first")));
     assert_eq!(decide(Ctl::Review, "mbp", Some(5), &[view("studio", at, Some(Ok(said(true, Some(5)))))], now), Gate::Run);
     // Off there: runs here.
     assert_eq!(decide(Ctl::Review, "mbp", None, &[view("studio", at, Some(Ok(said(false, Some(9_999_999)))))], now), Gate::Run);
@@ -262,6 +262,25 @@ fn the_giver_hands_over_only_what_the_peer_covers() {
     assert_eq!(handover(&core, Ctl::Review, &asked, &set(&[])).unwrap()["on"], true);
 }
 
+/// More than a hand-over carries: nothing is handed over, and the Mac
+/// taking it says so; never the first 5,000 and the rest dropped unsaid.
+#[test]
+fn past_the_cap_nothing_is_handed_over() {
+    let mut core = test_core();
+    core.store.meta_set("build.paused", "1").unwrap();
+    let keys: Vec<String> = (1..=MAX_ROWS + 1).map(|n| format!("acme/api#{n}")).collect();
+    core.store.meta_set("build.linear.handled", &serde_json::to_string(&keys).unwrap()).unwrap();
+    let asked = set(&["acme/api"]);
+    let v = handover(&core, Ctl::Build, &asked, &set(&[])).unwrap();
+    assert_eq!((v["ready"].clone(), v.get("keys").is_none(), v["too_many"].as_u64()), (json!(false), true, Some(MAX_ROWS as u64 + 1)));
+    let e = read_handover(Ctl::Build, "studio", "", "mbp", &v, &asked, &set(&[]), Opts::default()).unwrap_err().to_string();
+    assert!(e.contains("more than a hand-over carries") && e.contains("nothing was taken"), "{e}");
+    // At the cap: all of them.
+    core.store.meta_set("build.linear.handled", &serde_json::to_string(&keys[..MAX_ROWS]).unwrap()).unwrap();
+    let v = handover(&core, Ctl::Build, &asked, &set(&[])).unwrap();
+    assert_eq!(v["keys"].as_array().map(Vec::len), Some(MAX_ROWS));
+}
+
 /// The Mac taking it: a new row says where it came from and opens no docket
 /// yet; one it had is taken only when newer, its round's leftovers cleared.
 #[test]
@@ -353,12 +372,47 @@ fn a_switch_in_a_fleet_turns_on_only_after_the_other_mac_was_asked() {
     let e = crate::settings::apply_meta(&shared, &on).unwrap_err();
     assert!(format!("{e:?}").contains("asks the other Mac first"), "{e:?}");
     assert!(crate::build::paused(&shared.lock()));
-    let checked = crate::settings::MetaChange { handover: Some(Arc::new(Vec::new())), ..on.clone() };
+    // Asked about another controller only: still refused.
+    let other = crate::settings::MetaChange { handover: Some(Arc::new(vec![(Ctl::Review, Taking::default())])), ..on.clone() };
+    assert!(crate::settings::apply_meta(&shared, &other).is_err());
+    assert!(crate::build::paused(&shared.lock()));
+    let checked = crate::settings::MetaChange { handover: Some(Arc::new(vec![(Ctl::Build, Taking::default())])), ..on.clone() };
     crate::settings::apply_meta(&shared, &checked).unwrap();
     assert!(!crate::build::paused(&shared.lock()));
     assert!(since(&shared.lock(), Ctl::Build).is_some());
     // Pausing never asks.
     crate::settings::apply_meta(&shared, &crate::settings::MetaChange { build_paused: Some(true), ..Default::default() }).unwrap();
+}
+
+/// A Mac that yielded to the other (both on, the other's the later turn-on)
+/// stays off when the other turns it off: it never starts by itself, with
+/// no hand-over. Turned on here again (asked), it runs; turned off, the
+/// yield is past.
+#[test]
+fn a_mac_that_yielded_stays_off_until_turned_on_here_again() {
+    use crate::fleet::roster::tests::Log;
+    use crate::record::Key;
+    let mut core = test_core();
+    let (log, _) = Log::fleet(&[("mbp", "owner", &Key::generate("owner"))]);
+    core.link.roster = Some(log.roster.clone());
+    core.store.meta_set("review.enabled", "1").unwrap();
+    assert!(on(&core, Ctl::Review));
+    core.store.meta_set("controller.review.yielded", "Review is on here and on mbp …").unwrap();
+    assert!(!on(&core, Ctl::Review), "yielded: off here whatever the other Mac does next");
+    assert!(switch(&core, Ctl::Review));
+    assert!(held(&core, Ctl::Review).is_some_and(|w| w.contains("on mbp")));
+    let shared = Shared::new(core);
+    // Turning it on again counts as a turn-on: it asks the other Mac first.
+    let again = crate::settings::MetaChange { review_enabled: Some(true), ..Default::default() };
+    assert!(crate::settings::apply_meta(&shared, &again).is_err());
+    assert!(!on(&shared.lock(), Ctl::Review));
+    let asked = crate::settings::MetaChange { handover: Some(Arc::new(vec![(Ctl::Review, Taking::default())])), ..again.clone() };
+    crate::settings::apply_meta(&shared, &asked).unwrap();
+    assert!(on(&shared.lock(), Ctl::Review) && yielded(&shared.lock(), Ctl::Review).is_none());
+    // Off: what it yielded to is past either way.
+    shared.lock().store.meta_set("controller.review.yielded", "x").unwrap();
+    crate::settings::apply_meta(&shared, &crate::settings::MetaChange { review_enabled: Some(false), ..Default::default() }).unwrap();
+    assert!(yielded(&shared.lock(), Ctl::Review).is_none() && held(&shared.lock(), Ctl::Review).is_none());
 }
 
 /// Build's repos alone (as Review's, which it takes on) take nothing in:

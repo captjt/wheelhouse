@@ -517,7 +517,7 @@ fn check_meta_preconditions(shared: &Shared, change: &MetaChange) -> Result<(), 
         (turns_on(&core, change), core.link.in_fleet())
     };
     for c in turning {
-        if change.handover.is_none() && in_fleet {
+        if in_fleet && !asked_for(change, c) {
             return Err(SettingsError::RuntimeConflict(format!(
                 "{} is turned on with {} on a Mac in a fleet: it asks the other Mac first, and takes its working state (docs/fleet.md, \"Controllers on either Mac\")",
                 c.name(),
@@ -576,17 +576,23 @@ pub fn patch_switches(patch: &Value) -> MetaChange {
     out
 }
 
-/// The controllers `change` turns on that are off now: Review off, Build
-/// paused.
+/// Whether `change` carries the other Mac's word on `c`: asked, and its
+/// hand-over read, for that controller itself.
+fn asked_for(change: &MetaChange, c: crate::fleet::controllers::Ctl) -> bool {
+    change.handover.as_ref().is_some_and(|h| h.iter().any(|(hc, _)| *hc == c))
+}
+
+/// The controllers `change` turns on that aren't on now: Review off, Build
+/// paused, or either yielded to the other Mac.
 pub fn turns_on(core: &crate::hub::Core, change: &MetaChange) -> Vec<crate::fleet::controllers::Ctl> {
     use crate::fleet::controllers::Ctl;
     let mut out = Vec::new();
-    if change.review_enabled == Some(true) && !crate::review::enabled(core) {
+    if change.review_enabled == Some(true) && !crate::fleet::controllers::on(core, Ctl::Review) {
         out.push(Ctl::Review);
     }
     // Resuming Build turns a controller on only where it has an intake: a
     // Mac with none runs its own Builds and takes nothing in.
-    if change.build_paused == Some(false) && crate::build::paused(core) && crate::fleet::controllers::build_configured(core) {
+    if change.build_paused == Some(false) && crate::fleet::controllers::build_configured(core) && !crate::fleet::controllers::on(core, Ctl::Build) {
         out.push(Ctl::Build);
     }
     out
@@ -596,6 +602,12 @@ fn write_meta_locked(core: &mut crate::hub::Core, change: &MetaChange) -> Result
     let mut changed = Vec::new();
     // When each goes on, kept: the later turn-on runs, if two Macs ever both
     // have it on (fleet::controllers).
+    // Checked again under the hub's lock: what turns on is decided here.
+    for c in turns_on(core, change) {
+        if core.link.in_fleet() && !asked_for(change, c) {
+            return Err(SettingsError::RuntimeConflict(format!("{} wasn't turned on: the other Mac wasn't asked about it. Turn it on with {}", c.name(), c.on_cmd())));
+        }
+    }
     for c in turns_on(core, change) {
         if let Some(h) = &change.handover {
             for (_, t) in h.iter().filter(|(hc, _)| *hc == c) {
@@ -603,8 +615,14 @@ fn write_meta_locked(core: &mut crate::hub::Core, change: &MetaChange) -> Result
             }
         }
         crate::fleet::controllers::turned_on(core, c).map_err(SettingsError::Internal)?;
-        // What it held for before is no longer so: its next step decides.
-        core.link.held.remove(c.key());
+    }
+    // A switch written (on or off): what it yielded or held for before is
+    // past; its next step decides.
+    if change.review_enabled.is_some() {
+        crate::fleet::controllers::switched(core, crate::fleet::controllers::Ctl::Review).map_err(SettingsError::Internal)?;
+    }
+    if change.build_paused.is_some() {
+        crate::fleet::controllers::switched(core, crate::fleet::controllers::Ctl::Build).map_err(SettingsError::Internal)?;
     }
     if let Some(p) = change.build_paused {
         core.store.meta_set("build.paused", if p { "1" } else { "0" }).map_err(SettingsError::Internal)?;

@@ -27,7 +27,9 @@ pub async fn run(shared: Shared) {
             // in only when it polls.
             let (r, t) = crate::fleet::controllers::build_intake(&cfg);
             let has_intake = !r.is_empty() || !t.is_empty();
-            let runs = has_intake && !super::paused(&shared.lock()) && crate::fleet::controllers::may_run(&shared, crate::fleet::controllers::Ctl::Build).await;
+            let runs = has_intake
+                && crate::fleet::controllers::on(&shared.lock(), crate::fleet::controllers::Ctl::Build)
+                && crate::fleet::controllers::may_run(&shared, crate::fleet::controllers::Ctl::Build).await;
             let poll = last_poll.is_none_or(|t| t.elapsed() >= Duration::from_secs(cfg.poll_seconds));
             if poll {
                 last_poll = Some(Instant::now());

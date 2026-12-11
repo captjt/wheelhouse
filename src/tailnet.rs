@@ -161,10 +161,13 @@ where
         let read = tokio::task::spawn_blocking(move || bin().map(|b| call(&b, &["status", "--json"], timeout)));
         // A backstop: the call is bounded, but the loop never waits on it
         // much longer whatever happens to the thread.
+        // `Some`: Tailscale answered (what it said, if it read). `None`: no
+        // answer (it hung, or couldn't be run): what was known stands, and
+        // it's asked again soon.
         let status = match tokio::time::timeout(timeout + Duration::from_secs(5), read).await {
             Ok(Ok(Some(Ok(out)))) => {
                 told_hang = false;
-                out.ok.then(|| serde_json::from_slice::<Value>(&out.stdout).ok()).flatten()
+                Some(out.ok.then(|| serde_json::from_slice::<Value>(&out.stdout).ok()).flatten())
             }
             Ok(Ok(Some(Err(e)))) => {
                 if !told_hang {
@@ -173,7 +176,12 @@ where
                 }
                 None
             }
+            Ok(Ok(None)) => Some(None),
             _ => None,
+        };
+        let Some(status) = status else {
+            tokio::time::sleep(unknown).await;
+            continue;
         };
         let (owner, host) = owner_and_host(status.as_ref());
         let again = if owner.is_some() { known } else { unknown };
@@ -370,5 +378,32 @@ mod tests {
         assert_eq!(shared.lock().tailnet_owner.as_deref(), Some("you@example.com"), "learnt after two hung calls");
         assert_eq!(shared.lock().tailnet_host.as_deref(), Some("mac.tail1.ts.net"));
         assert_eq!(std::fs::read_to_string(d.0.join("calls")).unwrap().trim(), "3");
+    }
+
+    /// Once known, the owner stays known through a call that hangs (a busy
+    /// or waking Mac): only Tailscale's own answer changes it.
+    #[tokio::test]
+    async fn a_known_owner_stands_while_tailscale_hangs() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = scratch("stands");
+        let bin = fake(&d.0, 0);
+        let shared = Shared::new(crate::hub::test_core());
+        let b = bin.clone();
+        let watching = tokio::spawn(watch_with(shared.clone(), move || Some(b.clone()), Duration::from_millis(300), Duration::from_millis(100), Duration::from_millis(100)));
+        let t = std::time::Instant::now();
+        while shared.lock().tailnet_owner.is_none() && t.elapsed() < Duration::from_secs(10) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(shared.lock().tailnet_owner.as_deref(), Some("you@example.com"));
+        std::fs::write(&bin, format!("#!/bin/sh\necho h >> '{}/hung'\nexec sleep 1000\n", d.0.display())).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let t = std::time::Instant::now();
+        while std::fs::read_to_string(d.0.join("hung")).map_or(0, |s| s.lines().count()) < 2 && t.elapsed() < Duration::from_secs(10) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let owner = shared.lock().tailnet_owner.clone();
+        watching.abort();
+        assert!(std::fs::read_to_string(d.0.join("hung")).unwrap().lines().count() >= 2, "it hung twice");
+        assert_eq!(owner.as_deref(), Some("you@example.com"), "kept through the hangs");
     }
 }

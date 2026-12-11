@@ -1208,17 +1208,23 @@ moves it by itself, before a Mac sleeps or after.
   first (wh review off), then turn it on here". The same from Settings and
   the apps. A Mac that can't be asked (it answered something unreadable,
   or took the request and didn't answer) refuses it too.
-- If both ever have it on (a turn-on with `--peer-away`, a race), the
-  later turn-on runs and the other holds: each step of Review's loop, and
-  each poll of Build's intake, first checks. A Mac not heard from in 30 s
-  is asked live before the step; one that doesn't connect is asleep, and
-  this Mac runs. Holding is said in Attention, in `wh review` and `wh
-  build` (`held`), and in the log once: "Review is on here and on studio,
-  turned on there later (14:02 UTC): studio runs it. Turn it off here: wh
-  review off". The same time, or none on either (from before this was
-  kept), goes to the lower node id. While Review holds, nothing of it
-  steps, its rounds in flight included; while Build's intake holds, its
-  Builds go on, as they're each docket's own.
+- If both ever have it on (a turn-on with `--peer-away`, a race, or a
+  `build.lua` that gains a label at both), the later turn-on runs and the
+  other yields: each step of Review's loop, and of Build's, first checks.
+  A Mac not heard from in 30 s is asked live before the step; one that
+  doesn't connect is asleep, and this Mac runs. While it can't tell (an
+  answer it can't read), it holds that step. A Mac that yielded stays off
+  (`controller.*.yielded` in its `meta`), even once the other turns it
+  off: it would run without the hand-over. Turning it on there again
+  (`wh review on`, `wh build resume`) asks the other Mac and takes the
+  hand-over, as any turn-on does; turning it off clears it. Said in
+  Attention, in `wh review` and `wh build` (`held`), and in the log once:
+  "Review is on here and on studio, turned on there later (14:02 UTC):
+  studio runs it, and it stays off here until you turn it on here again
+  (wh review on)". The same time, or none on either (from before this
+  was kept), goes to the lower node id. While Review is held or yielded,
+  nothing of it steps, its rounds in flight included; while Build's
+  intake is, its Builds go on, as they're each docket's own.
 
 **Its working state comes with it**, in a signed, one-time hand-over from
 the Mac that had it (`GET /fleet/v1/controllers/{review|build}`), not on
@@ -1250,7 +1256,11 @@ reads.
   was let go.
 - Bounds: 5,000 rows or keys, 4 MiB, every field checked (a repo is
   `owner/name`, a head 40 or 64 hex digits, a time RFC 3339, a docket a
-  fleet docket id).
+  fleet docket id). Past 5,000, nothing is handed over and the turn-on is
+  refused, saying how many; never the first 5,000 with the rest dropped.
+- A hand-over that fails partway (a store write) leaves the switch off and
+  the other Mac untold; the rows already written are taken again, the
+  same, by the next turn-on.
 
 `wh fleet controllers` (`GET /api/fleet/controllers`) says, for each,
 where it's on and since when, whether it holds here, what's in flight
@@ -1285,8 +1295,9 @@ Pro's `fleet.serve` doesn't change.
 without the hand-over: it starts from what GitHub says. A PR whose review
 the gone Mac posted no longer asks for it, so it isn't reviewed again
 until its author asks; one it was mid-round on still asks, and gets a
-round here, its rounds counted from 1 on this Mac's docket. If that Mac comes back with it on, it holds
-there, as this turn-on is later; turn it off there.
+round here, its rounds counted from 1 on this Mac's docket. If that Mac
+comes back with it on, it stays off there, as this turn-on is later; turn
+it off there to clear it.
 
 **Rolling back** a Mac to a build before this: it says nothing of
 controllers, so the other takes it as off, and a move from it is refused
@@ -1310,7 +1321,10 @@ forward again reads them.
 - **Two Macs that can't reach each other** each take the other as asleep.
   With a controller on one Mac only, nothing changes. Turned on at both
   through a partition (`--peer-away`), both run until they hear each
-  other again; then the later turn-on runs. `since` is each Mac's own
+  other again; then the later turn-on runs. Two turn-ons at the same
+  moment, each asking the other before either is on, can both go through:
+  both run until the next presence (10 s), then the earlier yields. A
+  round it started meanwhile stays `reviewing` there until dismissed. `since` is each Mac's own
   clock; their clocks are within the 5 minutes signatures allow.
 - **Two Macs.** Each serves only its own strand, never what it holds of
   another's: there's no relaying. A third Mac would have to pair with each

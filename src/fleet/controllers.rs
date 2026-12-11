@@ -81,6 +81,13 @@ impl Ctl {
         }
     }
 
+    fn yielded_key(self) -> &'static str {
+        match self {
+            Ctl::Review => "controller.review.yielded",
+            Ctl::Build => "controller.build.yielded",
+        }
+    }
+
     fn since_key(self) -> &'static str {
         match self {
             Ctl::Review => "controller.review.since",
@@ -109,12 +116,33 @@ pub fn build_configured(core: &Core) -> bool {
     })
 }
 
-/// Whether `c` is on in this hub's settings.
-pub fn on(core: &Core, c: Ctl) -> bool {
+/// Whether `c`'s switch is on in this hub's settings.
+pub fn switch(core: &Core, c: Ctl) -> bool {
     match c {
         Ctl::Review => crate::review::enabled(core),
         Ctl::Build => !crate::build::paused(core) && build_configured(core),
     }
+}
+
+/// Why `c` yielded here to a peer that runs it, if it did: it stays off
+/// until it's turned on here again, which asks that Mac and takes its
+/// hand-over. Never only because that Mac turned it off.
+pub fn yielded(core: &Core, c: Ctl) -> Option<String> {
+    core.link.in_fleet().then(|| core.store.meta_get(c.yielded_key()).ok().flatten().filter(|s| !s.is_empty())).flatten()
+}
+
+/// Its switch is written: whatever it yielded to is past.
+pub fn switched(core: &mut Core, c: Ctl) -> Result<()> {
+    if core.store.meta_get(c.yielded_key())?.is_some_and(|s| !s.is_empty()) {
+        core.store.meta_set(c.yielded_key(), "")?;
+    }
+    core.link.held.remove(c.key());
+    Ok(())
+}
+
+/// Whether `c` is on here: its switch, and it hasn't yielded to a peer.
+pub fn on(core: &Core, c: Ctl) -> bool {
+    switch(core, c) && yielded(core, c).is_none()
 }
 
 /// When `c` was last turned on here (this hub's clock, ms), if it was since
@@ -206,8 +234,10 @@ pub struct View {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Gate {
     Run,
-    /// Don't run it this step, and why.
+    /// Don't run it this step, and why: this Mac can't tell yet.
     Hold(String),
+    /// A peer runs it, turned on later: it stays off here, and why.
+    Yield(String),
     /// Ask this peer live first: not heard from lately.
     Ask(String),
 }
@@ -255,7 +285,13 @@ pub fn decide(c: Ctl, me: &str, mine: Option<i64>, peers: &[View], now: i64) -> 
                     } else {
                         "neither turned on later, and its node id comes first".to_string()
                     };
-                    return Gate::Hold(format!("{} is on here and on {}, {why}: {} runs it. Turn it off here: {}", c.name(), p.name, p.name, c.off_cmd()));
+                    return Gate::Yield(format!(
+                        "{} is on here and on {}, {why}: {} runs it, and it stays off here until you turn it on here again ({})",
+                        c.name(),
+                        p.name,
+                        p.name,
+                        c.on_cmd()
+                    ));
                 }
             }
         }
@@ -321,6 +357,17 @@ pub async fn may_run(shared: &Shared, c: Ctl) -> bool {
         }
     };
     let mut core = shared.lock();
+    // A peer runs it: it stays off here, said once, until it's turned on
+    // here again.
+    if let Gate::Yield(why) = &gate {
+        say!("fleet: {why}");
+        if let Err(e) = core.store.meta_set(c.yielded_key(), why) {
+            say!("fleet: keeping that {} yielded: {e:#}", c.name());
+        }
+        core.link.held.remove(c.key());
+        core.live_changed();
+        return false;
+    }
     let was = core.link.held.get(c.key()).cloned();
     let now = match gate {
         Gate::Hold(why) => Some(why),
@@ -340,9 +387,13 @@ pub async fn may_run(shared: &Shared, c: Ctl) -> bool {
     now.is_none()
 }
 
-/// What `c` waits on, while it's held here.
+/// What `c` waits on, while its switch is on here: the peer it yielded to,
+/// or what this Mac can't tell yet.
 pub fn held(core: &Core, c: Ctl) -> Option<String> {
-    on(core, c).then(|| core.link.held.get(c.key()).cloned()).flatten()
+    if !switch(core, c) {
+        return None;
+    }
+    yielded(core, c).or_else(|| core.link.held.get(c.key()).cloned())
 }
 
 /// What Attention shows of controllers held here.
@@ -411,13 +462,16 @@ pub fn handover(core: &Core, c: Ctl, repos: &BTreeSet<String>, teams: &BTreeSet<
             }
             v["in_flight"] = json!(in_flight);
             v["uncovered"] = json!(uncovered.into_iter().take(MAX_ASKED).map(|(repo, prs)| json!({ "repo": repo, "prs": prs })).collect::<Vec<_>>());
-            let ready = !is_on && in_flight.is_empty();
+            let moving = prs.iter().filter(|p| repos.contains(&p.repo) && MOVES.contains(&p.state.as_str())).count();
+            if moving > MAX_ROWS {
+                v["too_many"] = json!(moving);
+            }
+            let ready = !is_on && in_flight.is_empty() && moving <= MAX_ROWS;
             v["ready"] = json!(ready);
             if ready {
                 let rows: Vec<Value> = prs
                     .iter()
                     .filter(|p| repos.contains(&p.repo) && MOVES.contains(&p.state.as_str()))
-                    .take(MAX_ROWS)
                     .map(|p| {
                         json!({
                             "repo": p.repo, "pr": p.pr, "state": p.state, "round": p.round, "head": p.head, "reviewed_head": p.reviewed_head,
@@ -443,18 +497,21 @@ pub fn handover(core: &Core, c: Ctl, repos: &BTreeSet<String>, teams: &BTreeSet<
             v["offers"] = json!(offers);
             v["uncovered"] = json!(uncovered_repos);
             v["uncovered_teams"] = json!(uncovered_teams);
-            let ready = !is_on && queued.is_empty() && offers == 0;
+            // The keys the peer's intake would take in: a Linear issue of its
+            // teams, a GitHub issue of its repos. All of them, or none.
+            let handled: BTreeSet<String> = core.store.meta_get("build.linear.handled").ok().flatten().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+            let theirs = |k: &str| match k.split_once('#') {
+                Some((repo, _)) => repos.contains(repo),
+                None => crate::linear::is_key(k) && k.split_once('-').is_some_and(|(t, _)| teams.contains(t)),
+            };
+            let keys: BTreeSet<&str> = handled.iter().map(String::as_str).chain(tasks.iter().map(|t| t.key.as_str())).filter(|k| theirs(k)).collect();
+            if keys.len() > MAX_ROWS {
+                v["too_many"] = json!(keys.len());
+            }
+            let ready = !is_on && queued.is_empty() && offers == 0 && keys.len() <= MAX_ROWS;
             v["ready"] = json!(ready);
             if ready {
-                // The keys the peer's intake would take in: a Linear issue of
-                // its teams, a GitHub issue of its repos.
-                let handled: BTreeSet<String> = core.store.meta_get("build.linear.handled").ok().flatten().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-                let theirs = |k: &str| match k.split_once('#') {
-                    Some((repo, _)) => repos.contains(repo),
-                    None => crate::linear::is_key(k) && k.split_once('-').is_some_and(|(t, _)| teams.contains(t)),
-                };
-                let keys: BTreeSet<&str> = handled.iter().map(String::as_str).chain(tasks.iter().map(|t| t.key.as_str())).filter(|k| theirs(k)).collect();
-                v["keys"] = json!(keys.into_iter().take(MAX_ROWS).collect::<Vec<_>>());
+                v["keys"] = json!(keys);
             }
         }
     }
@@ -644,6 +701,9 @@ pub fn read_handover(c: Ctl, here: &str, from: &str, name: &str, v: &Value, repo
             }
         }
     }
+    if let Some(n) = v["too_many"].as_u64() {
+        bail!("{name} has {n} {} to hand over, more than a hand-over carries ({MAX_ROWS}): nothing was taken", if c == Ctl::Review { "PRs" } else { "handled issues" });
+    }
     if v["ready"] != true {
         bail!("{name} isn't ready to hand {} over", c.name());
     }
@@ -679,7 +739,7 @@ pub fn read_handover(c: Ctl, here: &str, from: &str, name: &str, v: &Value, repo
                     None => crate::linear::is_key(k) && k.len() <= 40 && k.split_once('-').is_some_and(|(team, _)| teams.contains(team)),
                 };
                 if !ok {
-                    bail!("{name}'s hand-over: {k:?} isn't an issue this Mac takes in; nothing was taken");
+                    bail!("{name}'s hand-over: {:?} isn't an issue this Mac takes in; nothing was taken", k.chars().take(60).collect::<String>());
                 }
                 t.keys.push(k.to_string());
             }
@@ -764,7 +824,7 @@ pub async fn prepare_on(shared: &Shared, c: Ctl, opts: Opts) -> Result<Taking> {
                 _ => "it hasn't been heard from".into(),
             };
             bail!(
-                "{} wasn't turned on: {name} is asleep or away, and {what}. Wake it to move {} (its working state comes with it), or, if {name} is gone, turn it on with --peer-away: {} will run here without the hand-over, and if {name} comes back with it on, it holds there, as this turn-on is later",
+                "{} wasn't turned on: {name} is asleep or away, and {what}. Wake it to move {} (its working state comes with it), or, if {name} is gone, turn it on with --peer-away: {} will run here without the hand-over, and if {name} comes back with it on, it stays off there, as this turn-on is later",
                 c.name(),
                 c.name(),
                 c.name()
@@ -785,7 +845,7 @@ pub async fn prepare_on(shared: &Shared, c: Ctl, opts: Opts) -> Result<Taking> {
         }
         let v = fetch(shared, c, &node, &repos, &teams).await.map_err(|e| anyhow!("{} wasn't turned on: {}", c.name(), clean(&format!("{e:#}"))))?;
         let here = shared.lock().fleet.node().unwrap_or("this Mac").to_string();
-        let t = read_handover(c, &here, &node, &name, &v, &repos, &teams, opts).map_err(|e| anyhow!("{} wasn't turned on: {e:#}", c.name()))?;
+        let t = read_handover(c, &here, &node, &name, &v, &repos, &teams, opts).map_err(|e| anyhow!("{} wasn't turned on: {}", c.name(), clean(&format!("{e:#}"))))?;
         taking.from = t.from;
         taking.rows.extend(t.rows);
         taking.keys.extend(t.keys);
@@ -879,7 +939,7 @@ pub async fn tell_taken(shared: &Shared, c: Ctl, from: &str, keys: Vec<String>) 
     }
     let path = format!("/fleet/v1/controllers/{}/taken", c.key());
     if let Err(e) = super::follow::call_raw(shared, from, "POST", &path, Some(&json!({ "keys": keys })), 1 << 20).await {
-        say!("fleet: {from} wasn't told its {} hand-over was taken: {e:#}", c.name());
+        say!("fleet: {from} wasn't told its {} hand-over was taken: {}", c.name(), clean(&format!("{e:#}")));
     }
 }
 
@@ -930,7 +990,7 @@ pub async fn status(shared: &Shared) -> Value {
                             let not = (!left.is_empty()).then(|| uncovered_words(c, &me, &left));
                             match read_handover(c, &me, node, name, &v, repos, teams, Opts::default()) {
                                 Ok(t) => json!({ "safe": true, "rows": t.rows.len() + t.keys.len() }),
-                                Err(e) => json!({ "safe": false, "why": clean(&format!("{e:#}")), "uncovered": not }),
+                                Err(e) => json!({ "safe": false, "why": clean(&format!("{e:#}")), "uncovered": not.map(|n| clean(&n)) }),
                             }
                         }
                         Err(e) => json!({ "safe": false, "why": clean(&format!("{e:#}")) }),
