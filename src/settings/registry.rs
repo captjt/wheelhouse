@@ -1663,7 +1663,7 @@ pub const REGISTRY: &[Setting] = &[
         env: Some("WH_PUSH_SINK"),
     },
     Setting {
-        key: "fleet.web_test",
+        key: "hub.fleet_web",
         store: Store::Env("WH_FLEET_WEB"),
         kind: Kind::Text { multiline: false },
         default: None,

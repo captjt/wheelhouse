@@ -8,9 +8,9 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use serde_json::{Value, json};
 use std::time::Duration;
+use web_push_native::Auth;
 use web_push_native::jwt_simple::algorithms::{ECDSAP256PublicKeyLike, ES256KeyPair};
 use web_push_native::p256::PublicKey;
-use web_push_native::Auth;
 use web_push_native::vapid::VapidSignature;
 
 use crate::hub::Shared;
@@ -83,8 +83,15 @@ pub fn route_words(core: &crate::hub::Core, subs: usize) -> Option<String> {
     let n = if subs == 1 { "1 phone".to_string() } else { format!("{subs} phones") };
     if crate::fleet::web::peer_relays(core, origin) {
         let name = crate::fleet::link::peer_name(core, origin);
-        let unused = if subs == 0 { String::new() } else { format!(" The {n} subscribed here {} unused: remove {} below.", if subs == 1 { "is" } else { "are" }, if subs == 1 { "it" } else { "them" }) };
-        return Some(format!("Every push goes through {name}'s app, sealed for your phone for dockets this Mac doesn't serve it. When it's asleep, nothing is pushed.{unused}"));
+        // Kept, never removed for you: Unsubscribe them below (docs/fleet.md).
+        let unused = if subs == 0 {
+            String::new()
+        } else {
+            format!(" The {n} subscribed here {} unused: unsubscribe {} below.", if subs == 1 { "is" } else { "are" }, if subs == 1 { "it" } else { "them" })
+        };
+        return Some(format!(
+            "Every push goes through {name}'s app: as it is for dockets this Mac serves it, sealed for your phone for the rest. When {name} is asleep, nothing is pushed.{unused}"
+        ));
     }
     Some(format!("Pushes go through {origin}. When it's asleep, or for dockets this Mac doesn't serve it, they come from this Mac ({n} subscribed here)."))
 }

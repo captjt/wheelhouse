@@ -1,6 +1,6 @@
 ---
 title: Answer from either Mac
-description: One Inbox across both Macs. Approve the other Mac's agents, answer their questions, see when a Mac is asleep, and have your phone hear both Macs through one.
+description: One Inbox across both Macs. Approve the other Mac's agents, answer their questions, see when a Mac is asleep, and keep one app on your phone for both Macs.
 ---
 
 import { Aside, CardGrid, LinkCard } from "@astrojs/starlight/components";
@@ -108,9 +108,8 @@ once it's awake". Nothing is queued for when it wakes.
 
 ## Your phone through one Mac
 
-Your phone gets pushes from each hub it's subscribed to. To need only one
-Mac's app on your phone, choose that Mac as the phone's **origin**, and set
-the same on both Macs, in Settings → Hub → **Phone through**, or:
+Keep one Wheelhouse app on your phone: one Mac's, the phone's **origin**.
+Choose that Mac on both Macs, in Settings → Hub → **Phone through**, or:
 
 ```sh
 wh settings set fleet.phone_origin studio
@@ -118,25 +117,37 @@ wh settings set fleet.phone_origin studio
 
 Then:
 
-- **Each Mac sends the origin its pushes**, about the dockets it serves it.
-  The origin pushes them to your phone, naming the Mac.
-- **When the origin is asleep**, the other Mac pushes from its own app,
-  as before.
-- **A docket a Mac doesn't serve**, such as a work repo's, is pushed only
-  from that Mac. If you have one, keep that Mac's app on your phone too.
+- **That one app shows both Macs.** It reads the other Mac's dockets from
+  the other Mac itself, at its own address on your tailnet, and answers
+  its agents there. The other Mac answers only that exact address of a
+  Mac in your fleet, and only for its dockets and messages: its Settings
+  stay its own.
+- **Every push comes through the origin.** A push about a docket the
+  other Mac serves it goes as before. One it doesn't serve, such as a
+  work repo's, is sealed on that Mac for your phone: the origin passes it
+  on without being able to read it.
+- **Too many at once** become one push when the next ones may go:
+  "MacBook Pro: 3 asks waiting".
+- **A Mac that's away** is named at the top of the Inbox: "MacBook Pro
+  asleep since 9:12: 4 dockets not shown". What it serves the origin
+  still shows; the rest is a count.
 - **A Mac that goes quiet with asks waiting** gets one push from the
   origin after a minute: "MacBook Pro asleep with 2 asks waiting".
+- **When the origin is off**, the app doesn't open and nothing is pushed.
+  There's no copy on the phone and no other Mac's app to fall back to.
 
-From the origin's app on your phone you answer the other Mac's agents as
-from its Inbox: the other Mac's `fleet.answer` must name the origin.
+To move your phone to one app: turn notifications on in the origin's app,
+remove the other Mac's app from your phone, and on the other Mac, in
+Settings → Notifications, unsubscribe the phones it lists as unused.
+Nothing removes them for you.
 
 <Shots>
   <Shot name="phone-fleet-inbox" alt="The Inbox on a phone: the Mac Studio's permission prompt with Approve and Deny, and its agent's question with its options, each marked Mac Studio" />
 </Shots>
 
 To go back to each Mac pushing its own, unset it on both:
-`wh settings set fleet.phone_origin null`. No subscription is added or
-removed either way.
+`wh settings set fleet.phone_origin null`, and keep each Mac's app on
+your phone again. No subscription is added or removed either way.
 
 <CardGrid>
   <LinkCard title="Hand off work with the pen" description="Move a docket, and its work, to the other Mac." href="/fleet/pen/" />

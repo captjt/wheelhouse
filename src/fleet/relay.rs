@@ -155,7 +155,11 @@ pub async fn take(shared: &Shared, from: &str, body: &[u8]) -> std::result::Resu
             return Err(bad("a phone's id is 32 hex digits, each once"));
         }
         // Its length checked before it's decoded: 4096 bytes is 5462 in base64.
-        let b = (p.body.len() <= MAX_SEALED.div_ceil(3) * 4).then(|| B64.decode(&p.body).ok()).flatten().filter(|b| sealed_ok(b)).ok_or_else(|| bad("a sealed push is one aes128gcm record of at most 4096 bytes"))?;
+        let b = (p.body.len() <= MAX_SEALED.div_ceil(3) * 4)
+            .then(|| B64.decode(&p.body).ok())
+            .flatten()
+            .filter(|b| sealed_ok(b))
+            .ok_or_else(|| bad("a sealed push is one aes128gcm record of at most 4096 bytes"))?;
         sealed.push((p.id.clone(), b));
     }
     let (send, stale) = {
@@ -173,7 +177,8 @@ pub async fn take(shared: &Shared, from: &str, body: &[u8]) -> std::result::Resu
             return Err((StatusCode::TOO_MANY_REQUESTS, format!("{from} sent {PER_WINDOW} pushes in 30 s already")));
         }
         q.push_back(Instant::now());
-        let subs: BTreeMap<String, String> = core.store.push_subs().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?.into_iter().map(|(e, _, _)| (phone_id(&e), e)).collect();
+        let subs: BTreeMap<String, String> =
+            core.store.push_subs().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?.into_iter().map(|(e, _, _)| (phone_id(&e), e)).collect();
         let mut send = Vec::new();
         let mut stale = Vec::new();
         for (id, b) in sealed {
@@ -264,7 +269,8 @@ async fn call(shared: &Shared, origin: &str, method: &str, path: &str, body: Opt
 /// The origin's phones: as kept, or asked for again (`fresh`, or kept too
 /// long, or for another origin). Each one's keys checked as they come.
 async fn phones_of(shared: &Shared, origin: &str, fresh: bool) -> Result<Vec<Phone>> {
-    if !fresh && let Some((o, at, ps)) = &shared.lock().link.relay.phones
+    if !fresh
+        && let Some((o, at, ps)) = &shared.lock().link.relay.phones
         && o == origin
         && at.elapsed() < PHONES_FOR
     {
@@ -427,7 +433,12 @@ async fn flush(shared: Shared, origin: String) {
             r.sent.push_back(Instant::now());
             let name = own_name(&core);
             let (s, them) = if n == 1 { ("", "it") } else { ("s", "them") };
-            (n, fit(&json!({ "title": format!("{name}: {n} ask{s} waiting"), "body": format!("Open the Inbox to answer {them}."), "tag": format!("held:{}", core.fleet.node().unwrap_or_default()), "url": "/#/inbox" })))
+            (
+                n,
+                fit(
+                    &json!({ "title": format!("{name}: {n} ask{s} waiting"), "body": format!("Open the Inbox to answer {them}."), "tag": format!("held:{}", core.fleet.node().unwrap_or_default()), "url": "/#/inbox" }),
+                ),
+            )
         };
         let said = deliver(&shared, &origin, &note.1).await;
         let mut core = shared.lock();
@@ -688,4 +699,3 @@ mod tests {
         }
     }
 }
-
