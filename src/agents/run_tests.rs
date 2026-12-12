@@ -594,3 +594,31 @@ fn a_basic_unknown_start_with_m0s_note_is_adopted_once() {
     let prompts = data_of(&core, &acc.docket).into_iter().filter(|(k, d)| k == "note" && d["via"] == "prompt").count();
     assert_eq!(prompts, 1, "its first prompt, once");
 }
+
+/// §7.2, B3: only a join run's binding is exempt from `binding_managed`.
+/// A Review pane's attached run is Review's, tracked or not; a join run
+/// the tracker lost track of still ends (`joined_elsewhere`) as its pane
+/// joins elsewhere, so a pane never has two live bindings.
+#[test]
+fn only_a_join_runs_pane_moves_by_join() {
+    use crate::execution::spec::RoleKind;
+    let mut core = at::core();
+    let review = core.open(&Who::Hub, "Review acme/api#5", json!({ "protocol": "review" })).unwrap();
+    let d = core.open(&Who::Owner, "Elsewhere", json!({ "protocol": "none" })).unwrap();
+    opened(&mut core, &review, "block:r5", "api-5", "review", role(RoleKind::Reviewer, "review:acme/api#5/r1/claude", "claude reviewer"), "claude reviewer").unwrap();
+    shown(&mut core, "block:r5", "api-5");
+    core.agents.by_block.remove("block:r5");
+    let err = join(&mut core, "block:r5", &d, None).unwrap_err();
+    assert!(err.downcast_ref::<agent_tx::Managed>().is_some(), "{err:#}");
+
+    let d1 = core.open(&Who::Owner, "First", json!({ "protocol": "none" })).unwrap();
+    shown(&mut core, "block:j5", "api");
+    reconcile(&mut core, ["block:j5".to_string()]);
+    join(&mut core, "block:j5", &d1, None).unwrap();
+    let (_, old, _) = join_run(&core, "block:j5");
+    core.agents.by_block.remove("block:j5");
+    join(&mut core, "block:j5", &d, None).unwrap();
+    assert_eq!(end_of(&core, old.attempt_ref()), (AttemptPhase::Ended, Some(Outcome::Exited), Some(ReasonCode::JoinedElsewhere)));
+    let (run, a, _) = join_run(&core, "block:j5");
+    assert_eq!((run.docket.as_str(), a.phase), (d.as_str(), AttemptPhase::Running));
+}

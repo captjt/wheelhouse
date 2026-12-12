@@ -1017,21 +1017,25 @@ pub fn join(core: &mut Core, block: &str, docket: &str, role: Option<&str>) -> R
             anyhow::bail!("this pane is {p}'s, on {}", t.docket);
         }
     }
-    // A pane a dispatched or basic run holds isn't joined elsewhere (§7.2,
-    // 409 `binding_managed`). A join run's is: the move ends it below.
-    if let Some((_, run, a)) = binding_of(core, block)
-        && a.kind != AttemptKind::Attached
-        && a.phase != crate::execution::state::AttemptPhase::Ended
-    {
+    // A pane another run holds isn't joined elsewhere (§7.2, 409
+    // `binding_managed`): a dispatched or basic run's, or Review's or
+    // Build's. A join run's is exempt: the move ends it below (B3).
+    let bound = binding_of(core, block);
+    if let Some((_, run, _)) = bound.as_ref().filter(|(_, run, a)| a.phase != crate::execution::state::AttemptPhase::Ended && run.origin != "join") {
         return Err(agent_tx::Managed(format!("this pane is {}'s", run.alias())).into());
     }
     let app = p.app().unwrap_or("agent").to_string();
     let session = t.as_ref().and_then(|t| t.session.clone());
     let a = agent_ref(core, &p);
     let others = st.agents_on().filter(|a| a.agent.block != block).count();
-    // The docket it leaves: one with nothing on it yet is dropped.
-    let from = match &t {
-        Some(t) => Some((t.docket.clone(), core.store.state(&t.docket)?.is_some_and(|s| s.prompts == 0 && s.turns == 0))),
+    // The docket it leaves (the one the tracker has it on, else its join
+    // run's): one with nothing on it yet is dropped.
+    let old = t.as_ref().map(|t| t.docket.clone()).or_else(|| bound.map(|(_, run, _)| run.docket)).filter(|o| o != docket);
+    let from = match old {
+        Some(o) => {
+            let fresh = core.store.state(&o)?.is_some_and(|s| s.prompts == 0 && s.turns == 0);
+            Some((o, fresh))
+        }
         None => None,
     };
     let leaving = format!("joined {docket}");
@@ -1061,7 +1065,8 @@ pub fn join(core: &mut Core, block: &str, docket: &str, role: Option<&str>) -> R
     // in that same commit. A Herdr terminal's join makes no run (N7).
     let x = attach_of(&p, docket, "join", "owner", role_spec(crate::execution::spec::RoleKind::Agent, None, role.map(str::to_string)), session.as_deref());
     let x = x.as_ref().map(Attaching::as_attach);
-    let leave_old = from.filter(|(old, _)| core.agents.by_block.get(block).is_some_and(|t| &t.docket == old));
+    // Not when the shared side's release went first, above.
+    let leave_old = from.filter(|(old, _)| core.agents.by_block.get(block).is_none_or(|t| &t.docket == old) && !shared(core, old));
     if leave_old.is_some() {
         flush_turn(core, block)?;
     }
