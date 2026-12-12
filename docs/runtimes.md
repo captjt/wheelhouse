@@ -66,6 +66,17 @@ look, and nothing is opened again. A start runs to its end whatever its
 caller does: `wh start` and the apps wait long enough to hear how it
 went, and one that gave up still finds it on the docket.
 
+When the pane of such a start turns up, it joins that docket, claimed as
+the start would have claimed it, with a note that it did. It's known by
+where the note says to look: the `wheelhouse` session in the same runtime
+on the same host, and the start's name for it on the pane or its tab (Rex
+names the pane as `rex run` makes it, and the tab as `rex new` does). A
+pane Wheelhouse first followed on a docket of its own, before its name was
+read or before the start settled, moves over, and the docket opened for it
+is dropped, as it is when Rex answers late. None moves when two panes have
+that name, when the docket is closed or written on another Mac, or when
+the pane is on a docket it was put on or joined.
+
 A folder that isn't there doesn't stop a Rex pane: Rex starts it in the
 home folder instead.
 
