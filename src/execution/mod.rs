@@ -23,6 +23,9 @@ pub mod worker;
 pub mod workspace;
 
 #[cfg(test)]
+mod fixtures;
+
+#[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
 
