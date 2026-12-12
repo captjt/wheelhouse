@@ -73,8 +73,15 @@ pub struct Record {
     /// The pane's foreground process when the report arrived, as Rex keeps
     /// it (`owner {pid, name}`): what a wrapper's record is checked against
     /// (docs/fleet-v2.md §8.3, N5). Absent when Rex couldn't tell.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_owner")]
     pub owner: Option<Owner>,
+}
+
+/// An `owner` that doesn't read is no owner: the record itself is kept
+/// (C10). A reader that skipped the whole record would lose an agent's status.
+fn lenient_owner<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Owner>, D::Error> {
+    let v = Option::<Value>::deserialize(d)?;
+    Ok(v.and_then(|v| serde_json::from_value(v).ok()))
 }
 
 /// The process that made a status report: Rex's `ReportingProcess`. Compare
@@ -751,6 +758,15 @@ mod tests {
         // A wrapper's record serializes its owner as Rex gives it.
         let r = Record { state: "working".into(), app: Some(WRAPPER_APP.into()), owner: Some(Owner { pid: 7, name: "wh".into() }), ..Default::default() };
         assert_eq!(serde_json::to_value(&r).unwrap()["owner"], json!({ "pid": 7, "name": "wh" }));
+    }
+
+    /// C10: an `owner` that doesn't read is no owner, and the record stays.
+    #[test]
+    fn a_record_with_a_bad_owner_is_kept() {
+        for owner in [json!({ "name": "claude" }), json!("garbage"), json!(null)] {
+            let r: Record = serde_json::from_value(json!({ "state": "blocked", "app": "claude-code", "owner": owner })).unwrap();
+            assert_eq!((r.state.as_str(), r.owner), ("blocked", None));
+        }
     }
 
     #[test]
