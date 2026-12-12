@@ -1122,10 +1122,36 @@ moving work, "Working state off the record"):
 | `fleet_writes` | Node-local | Each time this hub would have written to a peer's docket, or sent an answer to one's agent: the count phase 6 is decided on |
 | `fleet_servers` | Node-local | Runtime servers and the node each belongs to: a hub touches only its own |
 | `fleet_files` | Node-local | Which docket's entries name each file: made again from the entries, so a file goes only with a served docket |
-| `fleet_seen` | Node-local | Peers' requests that wrote here lately: none is taken twice, even across a restart |
+| `fleet_seen` | Node-local | Peers' and workers' requests that wrote here lately: none is taken twice, even across a restart |
 | `fleet_nodes` | Derived | The fleet log's nodes as the pen's rule in the database reads them: each one's prefix, and whether it's revoked. Made again from `F-0` |
 | `fleet_sent` | Node-local | Messages this Mac sent another for one of its panes or you, for 30 days: a reply reaches only who sent one |
 | `fleet_typed` | Node-local | Messages another Mac typed into a pane in the last 6 hours: a prompt in their words is never written as yours |
+| `exec_workers` | Node-local | Workers this control plane enrolled, and their grants: the control plane's own |
+| `exec_runtimes` | Node-local | Which worker drives each runtime installation: one driver each |
+| `exec_providers` | Node-local | Providers enrolled here, and their pools |
+| `exec_invites` | Node-local | One-use enrollment codes, by hash only |
+| `exec_runs` | Node-local | Runs and their state: the record keeps their milestones |
+| `exec_requests` | Node-local | Each request ID's run and first response, for replay |
+| `exec_owner_commands` | Node-local | Each owner command ID's result, for replay |
+| `exec_attempts` | Node-local | Each run's attempts, placement and phase |
+| `exec_bindings` | Node-local | Each attempt's runtime target and generation |
+| `exec_activations` | Node-local | One-time activations issued, and their fate |
+| `exec_allocations` | Node-local | Slots and permits held per attempt |
+| `exec_outbox` | Node-local | Commands to each worker or provider, until acknowledged |
+| `exec_events` | Node-local | Every worker event taken or refused, by stream and sequence |
+| `exec_cursors` | Node-local | The committed cursor per worker stream |
+| `exec_receipts` | Node-local | Terminal receipts per attempt; their bytes are blobs the record names |
+| `exec_deliveries` | Node-local | Input sent to bindings, and how it went |
+| `exec_tokens` | Node-local | Run-scoped `wh` credentials, by hash only |
+| `exec_audit` | Node-local | Owner actions on workers, providers and invites |
+| `exec_record_outbox` | Node-local | Run entries waiting for their docket's pen to come back (V2). Essential for disaster recovery: they're on no record yet |
+
+The `exec_*` tables are Fleet v2's control plane ([fleet-v2.md](fleet-v2.md)
+§5.2, §5.6): every one is this node's own, never sent to a peer and never
+taken from one, and each is still essential to recovery, since the signed
+record can't rebuild runs in flight, cursors, pending commands or
+activations not yet used. The worker's journal is a database of its own
+(`worker/journal.db`) and isn't classed here.
 
 The code holds the same list (`src/fleet/tables.rs`): a test fails on a
 table nobody classed, or one this page classes otherwise, and a hub logs

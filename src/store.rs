@@ -631,6 +631,10 @@ fn migrate(conn: &Connection) -> Result<()> {
     conn.execute("INSERT OR IGNORE INTO meta (k, v) VALUES ('journal_id', ?1)", [crate::record::hex::encode(&crate::record::keys::random32()[..16])])?;
     conn.execute_batch(crate::fleet::store::SCHEMA)?;
     crate::fleet::store::upgrade(conn)?;
+    // Fleet v2's control plane (docs/fleet-v2.md §5.2): its own tables, in
+    // one transaction, each made only if it isn't there. Older builds
+    // ignore them.
+    conn.execute_batch(crate::control::store::SCHEMA).context("making the control plane's tables")?;
     conn.execute_batch("CREATE INDEX IF NOT EXISTS entries_id ON entries(docket, id)")?;
     // Memory counts its entries on each write (crate::memory::rebuild_if_stale).
     conn.execute_batch("CREATE INDEX IF NOT EXISTS entries_kind ON entries(kind)")?;

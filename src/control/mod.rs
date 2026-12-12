@@ -1,0 +1,13 @@
+//! Fleet v2's control plane (docs/fleet-v2.md §5, §7): runs, attempts and
+//! bindings in the hub store, and the transactions that change them. The
+//! types and the state machine are `crate::execution`'s; what's here does
+//! the I/O.
+//!
+//! - `store`: the tables (§5.2) and their rows.
+//! - `accept`: a submission becomes a durable run (§5.4 #1), with replay.
+//! - `admit`: an edge of §4.2 committed, with its record entries (§6.2);
+//!   a worker's events (§5.4 #4, #5); and `started_embedded` (B2).
+//! - `agent_tx`: the tracker's record-writing cores over one transaction (S1).
+//! - `record_outbox`: entries a pen that's away can't take now (V2).
+
+pub mod store;

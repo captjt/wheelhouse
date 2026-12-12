@@ -18,6 +18,10 @@ mod build;
 mod checks;
 mod client;
 mod complete;
+// Fleet v2's control plane (docs/fleet-v2.md §5): the store's run tables and
+// their transactions. The dispatcher and the owner API (M1-D, M1-E) call it.
+#[allow(dead_code)]
+mod control;
 mod decisions;
 mod diffs;
 mod doctor;
