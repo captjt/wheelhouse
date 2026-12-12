@@ -703,7 +703,7 @@ fn expect(shared: &Shared, docket: &str, label: &str, role: &str) {
 /// (`review:<repo>#<pr>/r<round>/<name>`, `…/check`), so a pane opened
 /// again for it gives up the one before.
 #[allow(clippy::too_many_arguments)]
-fn adopt(shared: &Shared, e: &Pr, docket: &str, agent: &str, created: &panes::Created, label: &str, cwd: &Path, prompt: &str, role: &str, round: i64) {
+fn adopt(shared: &Shared, e: &Pr, docket: &str, agent: &str, created: &panes::Created, label: &str, cwd: &Path, prompt: &str, role: &str, round: i64, resumed: Option<&str>) {
     let a = AgentRef {
         app: app_of(agent).into(),
         host: "local".into(),
@@ -727,6 +727,7 @@ fn adopt(shared: &Shared, e: &Pr, docket: &str, agent: &str, created: &panes::Cr
         claim: json!({ "source": "wheelhouse", "role": role, "round": round, "agent": a }),
         origin: "review",
         role: spec,
+        agent_session: resumed,
     };
     if let Err(err) = crate::agents::claim_opened(&mut core, opened) {
         say!("review: {docket}: {label}'s claim wasn't kept: {err:#}");
@@ -805,7 +806,7 @@ async fn open_reviewer(
     expect(shared, docket, &label, &role);
     let since = epoch();
     let created = panes::open(shared, &label, &wt.to_string_lossy(), &l.argv, place).await?;
-    adopt(shared, e, docket, &r.agent, &created, &label, &wt, prompt, &role, round);
+    adopt(shared, e, docket, &r.agent, &created, &label, &wt, prompt, &role, round, if resume { r.session.as_deref() } else { None });
     let program = agentcli::program(cfg, &r.agent);
     let block = created.block_id.clone();
     let session = created.session_id.clone();
@@ -1140,7 +1141,7 @@ pub async fn start_checker(shared: &Shared, key: &str) -> Result<()> {
     let since = epoch();
     let created = panes::open(shared, &check_label, &primary.to_string_lossy(), &l.argv, place).await?;
     let prompt = CHECKER_PROMPT.replace("{n}", &round.to_string());
-    adopt(shared, &e, &docket, &cfg.checker, &created, &check_label, &primary, &prompt, "checker", round);
+    adopt(shared, &e, &docket, &cfg.checker, &created, &check_label, &primary, &prompt, "checker", round, None);
     let ok = match panes::settled(shared, &created.block_id, Duration::from_secs(120)).await {
         Ok(s) if s == "blocked" => Err(anyhow!("it's waiting on a prompt")),
         Ok(_) => panes::deliver(shared, &created.session_id, &created.block_id, &prompt).await,

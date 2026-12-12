@@ -1141,6 +1141,9 @@ pub struct Opened<'a> {
     /// `reviewer` or `checker` with its instance (`review:<repo>#<pr>/r<round>/<name>`,
     /// `…/check`), or Build's (`build:<docket>/<role>`).
     pub role: crate::execution::spec::RoleSpec,
+    /// The agent session the pane was opened to resume, when it was: the
+    /// binding's own, so the agent's `SessionStart` for it keeps the run (A29).
+    pub agent_session: Option<&'a str>,
 }
 
 /// Review's and Build's one claim of a pane they opened, with its attached
@@ -1171,7 +1174,7 @@ pub fn claim_opened(core: &mut Core, o: Opened<'_>) -> Result<Option<agent_tx::A
         window: o.created.window_id.as_deref(),
         block: &o.created.block_id,
         label: &o.agent.pane,
-        agent_session: None,
+        agent_session: o.agent_session,
     };
     let (attached, _) = core.commit(&[Who::Hub], |tx, s| {
         let attached = agent_tx::attach(tx, s, &x)?;
@@ -1432,7 +1435,12 @@ pub fn hook(core: &mut Core, event: &str, app: &str, block: &str, p: &Value) -> 
             // of its binding's own session keeps it (A29); `/clear`, a fork
             // or another session ends it (A19t, `new_session`).
             let run = run_here(core, block, &t.docket);
-            let own = run.as_ref().and_then(|(b, ..)| b.agent_session.clone().or_else(|| t.session.clone()));
+            // The binding's own session: the one it was made with (a
+            // Review's or a Build's resume), else the pane's. A binding with
+            // none yet takes the first it's given as its own (A29), never as
+            // another's: a run opened to resume a session isn't ended by it.
+            let own = run.as_ref().map(|(b, ..)| b.agent_session.clone().or_else(|| t.session.clone()));
+            let its_own = matches!(&own, Some(None)) || matches!(&own, Some(Some(o)) if o == s);
             if let Some(d) = resumed {
                 if d.id != t.docket {
                     // A docket opened for the pane, with nothing on it yet,
@@ -1446,7 +1454,7 @@ pub fn hook(core: &mut Core, event: &str, app: &str, block: &str, p: &Value) -> 
                 }
                 let here = Some(pane_ref(core, block, app, cwd));
                 match (&run, d.id == t.docket) {
-                    (Some(_), true) if own.as_deref() == Some(s) => claim_with(core, block, s, source, here, RunClaim::Resume)?,
+                    (Some(_), true) if its_own => claim_with(core, block, s, source, here, RunClaim::Resume)?,
                     (Some(_), true) => claim_with(core, block, s, source, here, RunClaim::Ends("resumed another session"))?,
                     _ if d.id != t.docket || t.session.as_deref() != Some(s) => claim_in(core, block, s, source, here)?,
                     _ => {}

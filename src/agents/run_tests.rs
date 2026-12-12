@@ -337,6 +337,22 @@ fn settle_ends_the_attempt_of_a_pane_that_left_meanwhile() {
 /// `build::steps::open_role` record it: tracked, then its one claim with
 /// its attached run.
 fn opened(core: &mut Core, docket: &str, block: &str, label: &str, origin: &str, role: crate::execution::spec::RoleSpec, claim_role: &str) -> Option<agent_tx::Attached> {
+    opened_resuming(core, docket, block, label, origin, role, claim_role, None)
+}
+
+/// `opened`, for a pane opened to resume `agent_session` (Review's next
+/// round, Build's address round), as their launches say it.
+#[allow(clippy::too_many_arguments)]
+fn opened_resuming(
+    core: &mut Core,
+    docket: &str,
+    block: &str,
+    label: &str,
+    origin: &str,
+    role: crate::execution::spec::RoleSpec,
+    claim_role: &str,
+    agent_session: Option<&str>,
+) -> Option<agent_tx::Attached> {
     let a = AgentRef {
         app: "claude-code".into(),
         host: "local".into(),
@@ -347,7 +363,16 @@ fn opened(core: &mut Core, docket: &str, block: &str, label: &str, origin: &str,
     };
     let created = crate::runtime::Created { session_id: "session:wh-r".into(), window_id: Some("window:3".into()), block_id: block.into() };
     adopt(core, docket, &a, Some("Read .tmp/ground-rules.md"));
-    let o = Opened { docket, agent: &a, created: &created, cwd: "/Users/you/git/api", claim: json!({ "source": "wheelhouse", "role": claim_role, "agent": a }), origin, role };
+    let o = Opened {
+        docket,
+        agent: &a,
+        created: &created,
+        cwd: "/Users/you/git/api",
+        claim: json!({ "source": "wheelhouse", "role": claim_role, "agent": a }),
+        origin,
+        role,
+        agent_session,
+    };
     claim_opened(core, o).unwrap()
 }
 
@@ -754,4 +779,80 @@ fn r2_t4_a_share_ends_each_run_on_its_panes_first() {
     pass(GRACE);
     tick(&mut core);
     assert_eq!((core.store.entries(&d).unwrap().len(), core.store.states().unwrap().len()), (n, states));
+}
+
+fn kinds_after(core: &Core, docket: &str, n: usize) -> Vec<String> {
+    data_of(core, docket)[n..].iter().map(|(k, _)| k.clone()).collect()
+}
+
+/// A pane shown gone, its grace over, and the tick: as Review's or Build's
+/// close of it ends up.
+fn let_go_of(core: &mut Core, block: &str) {
+    followed(core);
+    core.mirror.panes.remove(block);
+    core.mirror.gone.insert(block.into());
+    reconcile(core, [block.to_string()]);
+    pass(GRACE);
+    tick(core);
+}
+
+/// T1: Review's next round opens a reviewer's pane resuming the session
+/// its round-1 pane had. That pane's run has no session of its own yet, so
+/// the resume is its own (A29), never another's: one `claim`, as M0 wrote,
+/// and the new run stays Running. Before, it ended at once: `release`,
+/// `run ended (new_session)`, then the claim.
+#[test]
+fn r2_t1_a_reviewer_resuming_its_session_keeps_its_new_run() {
+    use crate::execution::spec::RoleKind;
+    let mut core = at::core();
+    let d = core.open(&Who::Hub, "Review acme/api#7", json!({ "protocol": "review" })).unwrap();
+    opened(&mut core, &d, "block:t1a", "api-7", "review", role(RoleKind::Reviewer, "review:acme/api#7/r1/claude", "claude reviewer"), "claude reviewer").unwrap();
+    hook_at(&mut core, "SessionStart", "block:t1a", json!({ "session_id": "s-rev", "source": "startup" }));
+    let_go_of(&mut core, "block:t1a");
+    let r2 = opened(&mut core, &d, "block:t1b", "api-7", "review", role(RoleKind::Reviewer, "review:acme/api#7/r2/claude", "claude reviewer"), "claude reviewer").unwrap();
+    let n = core.store.entries(&d).unwrap().len();
+    hook_at(&mut core, "SessionStart", "block:t1b", json!({ "session_id": "s-rev", "source": "resume" }));
+    assert_eq!(kinds_after(&core, &d, n), ["claim"], "one claim, as M0");
+    assert_eq!(attempt(&core, r2.attempt).phase, AttemptPhase::Running);
+    assert_eq!(docket_of(&core, "block:t1b").as_deref(), Some(d.as_str()));
+}
+
+/// T1: Build's address round reopens its builder with `--resume`: the
+/// label's close lets the old pane go, and the new run keeps its role and
+/// stays Running through its first `SessionStart`.
+#[test]
+fn r2_t1_a_builder_reopened_to_resume_keeps_its_run() {
+    use crate::execution::spec::RoleKind;
+    let mut core = at::core();
+    let d = core.open(&Who::Hub, "Build ENG-21", json!({ "protocol": "none" })).unwrap();
+    let inst = format!("build:{d}/builder");
+    opened(&mut core, &d, "block:t1c", "D-1-builder", "build", role(RoleKind::Builder, &inst, "Build builder"), "Build builder").unwrap();
+    hook_at(&mut core, "SessionStart", "block:t1c", json!({ "session_id": "s-build", "source": "startup" }));
+    let_go_of(&mut core, "block:t1c");
+    let new = opened(&mut core, &d, "block:t1d", "D-1-builder", "build", role(RoleKind::Builder, &inst, "Build builder"), "Build builder").unwrap();
+    let n = core.store.entries(&d).unwrap().len();
+    hook_at(&mut core, "SessionStart", "block:t1d", json!({ "session_id": "s-build", "source": "resume" }));
+    // (This docket has no Build task, so the old pane's release closed it,
+    // and M0's resume opens it again with a `set`.)
+    let after = kinds_after(&core, &d, n);
+    assert_eq!(after.iter().filter(|k| *k == "claim").count(), 1, "{after:?}");
+    assert!(!after.iter().any(|k| k == "release" || k == "observed"), "no end: {after:?}");
+    assert_eq!(attempt(&core, new.attempt).phase, AttemptPhase::Running);
+    assert_eq!(cs::run_holding(core.store.conn(), &inst).unwrap().map(|r| r.run_id), Some(new.run.run_id), "its role kept");
+}
+
+/// T1: a launch that knows the session it resumes records it as the
+/// binding's own (`Opened.agent_session`), and the agent's `SessionStart`
+/// for it keeps the run (A29); another session then ends it.
+#[test]
+fn r2_t1_a_resumed_launch_records_its_session_on_the_binding() {
+    use crate::execution::spec::RoleKind;
+    let mut core = at::core();
+    let d = core.open(&Who::Hub, "Build ENG-22", json!({ "protocol": "none" })).unwrap();
+    let inst = format!("build:{d}/builder");
+    let x = opened_resuming(&mut core, &d, "block:t1e", "D-1-builder", "build", role(RoleKind::Builder, &inst, "Build builder"), "Build builder", Some("s-9")).unwrap();
+    let b = cs::binding(core.store.conn(), x.binding).unwrap().unwrap();
+    assert_eq!(b.agent_session.as_deref(), Some("s-9"));
+    hook_at(&mut core, "SessionStart", "block:t1e", json!({ "session_id": "s-9", "source": "resume" }));
+    assert_eq!(attempt(&core, x.attempt).phase, AttemptPhase::Running);
 }

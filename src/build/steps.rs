@@ -401,6 +401,7 @@ pub(super) async fn open_role(shared: &Shared, cfg: &Config, t: &mut Task, role:
             claim: json!({ "source": "wheelhouse", "role": format!("Build {role}"), "agent": a }),
             origin: "build",
             role: spec,
+            agent_session: resume.as_deref(),
         };
         if let Err(e) = crate::agents::claim_opened(&mut core, opened) {
             say!("build: {}: {label}'s claim wasn't kept: {e:#}", t.docket);
