@@ -647,3 +647,111 @@ fn a_shared_docket_and_its_alias_stay_on_the_legacy_path() {
     assert!(shared(&core, "ACME-1") && shared(&core, "D-1"));
     assert!(!shared(&core, "D-2"));
 }
+
+// ==== Round 2 regressions (spec/review-m1-d2-r1.md) ====
+
+/// A run on `docket` all the way to Running on the embedded worker, its
+/// pane `block`: as `at::running`, on a docket that's there already.
+fn running_on(core: &mut Core, docket: &str, request: &str, block: &str) -> crate::execution::ids::AttemptRef {
+    use crate::execution::wire::{Command, EventBody};
+    let mut spec = at::spec_a();
+    spec.target = crate::execution::spec::Target::Docket { docket: docket.into() };
+    let acc = crate::control::accept::submit_in(core, &at::submission(spec, request)).unwrap();
+    let a = at::offer(core, acc.run);
+    let me = a.attempt_ref();
+    at::send(core, me, &[EventBody::Reserved { offer: a.offer_id.unwrap(), workspace: None }, EventBody::Prepared { cwd: "/Users/you/git/api".into(), head: None }]);
+    let bind = at::last_bind(core, me);
+    at::send(core, me, &[at::bound(&bind, block), EventBody::Registered { binding: bind.binding, block: block.into() }]);
+    let act = at::commands(core)
+        .into_iter()
+        .find_map(|c| match c.body {
+            Command::Activate(x) if x.attempt == me => Some(x),
+            _ => None,
+        })
+        .unwrap();
+    crate::control::admit::started_embedded(core, crate::control::admit::Exec { binding: bind.binding, activation: act.activation, generation: 1 }).unwrap().unwrap();
+    me
+}
+
+/// This hub in the workspace ACME as `jordan`, its owner key the
+/// workspace's creator's, with ACME-1 shared there (its `share` ordered).
+fn in_workspace(core: &mut Core) {
+    use crate::record::{Envelope, chain, hex};
+    let owner = core.keys.get_or_create("owner").unwrap().0.clone();
+    let log = crate::team::roster::tests::create(&owner);
+    core.team = Some(crate::team::member::Team {
+        config: crate::team::member::Config { url: "http://127.0.0.1:9".into(), id: log.roster.id.clone(), name: "Acme".into(), prefix: "ACME".into(), handle: "jordan".into() },
+        roster: log.roster.clone(),
+        people: Default::default(),
+        aliases: Default::default(),
+        halted: Default::default(),
+        online: false,
+        last_error: None,
+        cursor: 0,
+        wake: Default::default(),
+        busy: Default::default(),
+    });
+    let e = crate::team::roster::tests::entry("ACME-1", "share", "jordan", json!({ "title": "Retry webhooks", "owners": ["jordan"], "protocol": "none", "status": "in_progress" }));
+    let env = Envelope::sign(&e.to_bytes(), &owner).to_string_compact();
+    let id = chain::entry_id(env.as_bytes());
+    let s = crate::record::Stored {
+        docket: "ACME-1".into(),
+        node: String::new(),
+        seq: 1,
+        id: chain::id_string(&id),
+        chain: hex::encode(&chain::next(&chain::GENESIS, &id)),
+        envelope: env,
+    };
+    crate::team::member::admit(core, &s).unwrap();
+}
+
+/// What `team::member::share` does under the lock once the workspace gave
+/// the shared docket `to`: each run on a pane here ends first, then the
+/// `shared_as`, the alias, and each pane's move, as today.
+fn as_share_does(core: &mut Core, local: &str, to: &str) {
+    end_runs_for_share(core, local, to);
+    core.append(local, "set", &Who::Owner, None, json!({ "shared_as": to })).unwrap();
+    core.team.as_mut().unwrap().aliases.insert(local.into(), to.into());
+    let moving: Vec<String> = core.agents.by_block.iter().filter(|(_, t)| t.docket == local).map(|(b, _)| b.clone()).collect();
+    for b in moving {
+        join(core, &b, to, None).unwrap();
+    }
+}
+
+/// T4 (the lead's option b): sharing a docket with a join run and a
+/// dispatched run on it ends both first (`exited`, `left`), each `release`
+/// saying `via: share`, on the local docket's own record. Its panes then
+/// move to the shared docket as today, with no run, and a restart writes
+/// nothing more.
+#[test]
+fn r2_t4_a_share_ends_each_run_on_its_panes_first() {
+    let mut core = at::core();
+    in_workspace(&mut core);
+    let d = core.open(&Who::Owner, "Retry webhooks", json!({ "protocol": "none" })).unwrap();
+    shown(&mut core, "block:t4a", "api");
+    reconcile(&mut core, ["block:t4a".to_string()]);
+    join(&mut core, "block:t4a", &d, None).unwrap();
+    let (_, joined, _) = join_run(&core, "block:t4a");
+    let dispatched = running_on(&mut core, &d, "f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4", "block:t4b");
+    shown(&mut core, "block:t4b", &d);
+    as_share_does(&mut core, &d, "ACME-1");
+    for a in [joined.attempt_ref(), dispatched] {
+        assert_eq!(end_of(&core, a), (AttemptPhase::Ended, Some(Outcome::Exited), Some(ReasonCode::Left)), "{a}");
+    }
+    let rels: Vec<Value> = data_of(&core, &d).into_iter().filter(|(k, d)| k == "release" && d["via"] == "share").map(|(_, d)| d).collect();
+    assert_eq!(rels.len(), 2, "{rels:?}");
+    assert_eq!(rels[0]["reason"], "shared as ACME-1");
+    for b in ["block:t4a", "block:t4b"] {
+        assert_eq!(docket_of(&core, b).as_deref(), Some("ACME-1"), "{b} moved as today");
+        assert!(binding_of(&core, b).is_none(), "{b}: no run");
+    }
+    assert!(cs::runs_on(core.store.conn(), "ACME-1").unwrap().is_empty());
+    // A restart writes nothing more.
+    let (n, states) = (core.store.entries(&d).unwrap().len(), core.store.states().unwrap().len());
+    core.agents.by_block.clear();
+    load(&mut core).unwrap();
+    followed(&mut core);
+    pass(GRACE);
+    tick(&mut core);
+    assert_eq!((core.store.entries(&d).unwrap().len(), core.store.states().unwrap().len()), (n, states));
+}

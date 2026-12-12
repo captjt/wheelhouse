@@ -926,6 +926,34 @@ fn run_here(core: &Core, block: &str, docket: &str) -> Option<(cs::BindingRow, c
     binding_of(core, block).filter(|(_, run, a)| a.kind.tracker_owned() && run.docket == docket)
 }
 
+/// Before `team::member::share` makes `local` a local alias of the shared
+/// docket `to`, each run on a pane this hub tracks there ends (`exited`,
+/// `left`), in a commit of its own on `local`'s record, whose `release`
+/// says `via: "share"`. Once `local` is an alias its entries can't share a
+/// commit (§6.4), so this comes first. The panes stay tracked, and the
+/// share then moves them as today, on M0's path, with no run (N9). A run
+/// that can't end is said, and the share goes on. The attempts ended.
+pub fn end_runs_for_share(core: &mut Core, local: &str, to: &str) -> Vec<crate::execution::ids::AttemptRef> {
+    let panes: Vec<String> = core.agents.by_block.iter().filter(|(_, t)| t.docket == local).map(|(b, _)| b.clone()).collect();
+    let mut out = Vec::new();
+    for block in panes {
+        if run_here(core, &block, local).is_none() {
+            continue;
+        }
+        if let Err(e) = flush_turn(core, &block) {
+            say!("agents: turn {block}: {e:#}");
+        }
+        let signer = receipts();
+        let end = TrackerEnd { why: ReasonCode::Left, receipts: signer.as_ref().map(|s| s as &dyn SignReceipt) };
+        let release = json!({ "reason": format!("shared as {to}"), "block": block, "via": "share" });
+        match core.commit(&[Who::Hub], |tx, s| agent_tx::release_with(tx, s, local, &block, release, end)) {
+            Ok((r, _)) => out.extend(r.ended),
+            Err(e) => say!("runs: {local}: {block}'s run didn't end before the share, and stays as it is: {e:#}"),
+        }
+    }
+    out
+}
+
 /// N10: the agent's exec failed after its admission (`/exec {ok:
 /// false}`). The tracker lets its pane go and ends its attempt through
 /// A19t (`failed`, `exec_failed`) in one commit, with its receipt. The
