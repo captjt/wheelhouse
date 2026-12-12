@@ -542,11 +542,87 @@ fn hold(c: &rusqlite::Connection, r: &RunRow, code: ReasonCode, text: String, at
 /// command went into the outbox.
 pub fn drive(core: &mut Core) -> Result<bool> {
     let prepared = prepare(core)?;
+    bind_registered(core)?;
     let activated = activate(core)?;
     if prepared || activated {
         core.runs.outbox.notify_one();
     }
     Ok(prepared || activated)
+}
+
+/// A7's Persisted column for `registered` (§4.2): "`exec_bindings` row
+/// `pending`, or its identity filled in". M1-B's admission writes the row
+/// on `Bound` only, and the worker says `Bound` once: when its wrapper
+/// registers after the hub's mirror already shows the pane, the create's
+/// reply adds nothing to what the registration filled in, and no `Bound`
+/// comes (M1-C's C7). So a registered binding with no row gets its pending
+/// row here: its Bind's correlation, generation and name, and the pane as
+/// the mirror shows it (the embedded worker reads the same mirror). One the
+/// mirror doesn't show yet waits for the next pass. A `Bound` after it
+/// fills in its identity, as A7 does.
+fn bind_registered(core: &mut Core) -> Result<()> {
+    use crate::execution::wire::EventBody;
+    let found: Vec<(AttemptRef, WorkerId, String)> = {
+        let c = core.store.conn();
+        let mut st = c.prepare(
+            "SELECT a.run_id, a.n, a.worker_id, e.bytes FROM exec_attempts a
+             JOIN exec_events e ON e.stream = 'attempt:' || a.run_id || '.' || a.n AND e.disposition = 'admitted' AND e.bytes LIKE '%\"type\":\"registered\"%'
+             WHERE a.phase = 'starting' AND a.kind = 'embedded' AND a.worker_id IS NOT NULL
+               AND NOT EXISTS (SELECT 1 FROM exec_bindings b WHERE b.run_id = a.run_id AND b.n = a.n AND b.state <> 'released')",
+        )?;
+        let rows =
+            st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut out = Vec::new();
+        for (run, n, worker, bytes) in rows {
+            out.push((AttemptRef { run: RunId::parse(&run).map_err(|e| anyhow!("{e}"))?, n }, WorkerId::parse(&worker).map_err(|e| anyhow!("{e}"))?, bytes));
+        }
+        out
+    };
+    for (me, worker, bytes) in found {
+        let Ok(EventBody::Registered { binding, block }) = serde_json::from_str::<EventBody>(&bytes) else { continue };
+        let Some(pane) = core.mirror.panes.get(&block).cloned() else { continue };
+        let c = core.store.conn();
+        if cs::binding(c, binding)?.is_some() {
+            continue;
+        }
+        let Some(bind) = cs::binds_of(c, me)?.into_iter().find(|b| b.binding == binding) else { continue };
+        let instance: String =
+            c.query_row("SELECT instance FROM exec_runtimes WHERE worker_id = ?1 ORDER BY seen_at DESC LIMIT 1", [worker.hex()], |r| r.get(0)).optional()?.unwrap_or_default();
+        let held: bool =
+            c.query_row("SELECT EXISTS (SELECT 1 FROM exec_bindings WHERE instance = ?1 AND block = ?2 AND state <> 'released')", params![instance, block], |r| r.get(0))?;
+        if held {
+            continue;
+        }
+        // Its name as the worker gave it; a pane Rex hasn't renamed yet keeps the Bind's.
+        let label = if pane.label == bind.label || pane.label.strip_prefix(&format!("{}-", bind.label)).is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit())) {
+            pane.label.clone()
+        } else {
+            bind.label.clone()
+        };
+        core.store.write(|tx| {
+            cs::insert_binding(
+                tx.conn(),
+                &cs::NewBinding {
+                    binding_id: binding,
+                    attempt: me,
+                    generation: bind.generation,
+                    worker_id: worker,
+                    instance: &instance,
+                    session: Some(&pane.session_id),
+                    window: pane.window_id.as_deref(),
+                    block: Some(&block),
+                    label: &label,
+                    agent_session: None,
+                    activation: crate::execution::state::ActivationMode::Required,
+                    correlation: Some(bind.correlation),
+                    state: crate::execution::binding::BindingState::Pending,
+                    at: &crate::time::now_ms(),
+                },
+            )
+        })?;
+        say!("runs: {me}'s wrapper registered with no Bound from its worker: its binding is {block}'s, from the mirror");
+    }
+    Ok(())
 }
 
 /// A10 for the bindings that wait for it: the attempt Starting, its binding

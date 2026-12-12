@@ -660,6 +660,47 @@ fn a_wrapper_that_registers_before_its_panes_reply_is_activated() {
     assert_eq!(activates(&core), 1);
 }
 
+/// A7 for a `Registered` that no `Bound` follows: the worker says `Bound`
+/// once, and not at all when its wrapper registered after the mirror
+/// showed the pane (M1-C's C7), so the binding is written from the Bind and
+/// the mirror, the Activate goes out, and the run gets to Running with its
+/// pane. (Found by the fleet suite's slow start: the run stayed Starting.)
+#[test]
+fn a_registered_wrapper_with_no_bound_gets_its_binding_and_its_activate() {
+    use crate::control::admit::tests::{last_bind, send};
+    use crate::execution::wire::EventBody;
+    let mut core = crate::control::admit::tests::core();
+    let acc = accept::submit_in(&mut core, &crate::control::admit::tests::submission(crate::control::admit::tests::spec_a(), REQ)).unwrap();
+    place(&mut core, acc.run).unwrap();
+    let me = AttemptRef { run: acc.run, n: 1 };
+    let offer = cs::attempt(core.store.conn(), me).unwrap().unwrap().offer_id.unwrap();
+    send(&mut core, me, &[EventBody::Reserved { offer, workspace: None }]);
+    drive(&mut core).unwrap();
+    send(&mut core, me, &[EventBody::Prepared { cwd: "/Users/you/git/api".into(), head: None }]);
+    let bind = last_bind(&core, me);
+    send(&mut core, me, &[EventBody::Registered { binding: bind.binding, block: "block:91".into() }]);
+    let activates = |core: &Core| commands(core).iter().filter(|c| matches!(c.body, Command::Activate(_))).count();
+    drive(&mut core).unwrap();
+    assert_eq!(activates(&core), 0, "the mirror doesn't show the pane yet: it waits");
+    // The mirror shows it (Rex named it after its program first: the Bind's name is kept).
+    let mut p = crate::mirror::Pane::new("session:wheelhouse", "block:91");
+    p.label = "claude".into();
+    p.window_id = Some("window:7".into());
+    core.mirror.panes.insert("block:91".into(), p);
+    assert!(drive(&mut core).unwrap());
+    assert_eq!(activates(&core), 1);
+    let b = cs::binding_of(core.store.conn(), me).unwrap().unwrap();
+    assert_eq!(
+        (b.state, b.session.as_deref(), b.window.as_deref(), b.label.as_str()),
+        (crate::execution::binding::BindingState::Pending, Some("session:wheelhouse"), Some("window:7"), acc.docket.as_str())
+    );
+    assert_eq!(b.correlation, Some(bind.correlation));
+    let act = commands(&core).into_iter().find_map(|c| if let Command::Activate(a) = c.body { Some(a) } else { None }).unwrap();
+    let s = crate::control::admit::started_embedded(&mut core, crate::control::admit::Exec { binding: bind.binding, activation: act.activation, generation: 1 }).unwrap().unwrap();
+    assert_eq!(s.block, "block:91");
+    assert!(matches!(bound_now(core.store.conn(), acc.run).unwrap(), Some(Bound::Running { .. })));
+}
+
 /// `until_bound` answers from the run's watch: Running with its pane once
 /// the attempt runs, Ended once it ended, and Waiting when time's up.
 #[tokio::test]
