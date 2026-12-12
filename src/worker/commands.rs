@@ -365,16 +365,14 @@ impl Worker {
         {
             return Ok(());
         }
-        self.end_launch(l, ReasonCode::CanceledByOwner, EventBody::Stopped { never_started: true, process_gone: false, workspace: WorkspaceDisposition::Released })
+        self.end_launch(l, EventBody::Stopped { never_started: true, process_gone: false, workspace: WorkspaceDisposition::Released })
     }
 
     /// The worker ends a launch itself: the event, and its reservation
-    /// released, in one journal transaction.
-    pub(super) fn end_launch(&self, l: &super::journal::Launch, void: ReasonCode, event: EventBody) -> Result<()> {
+    /// released, in one journal transaction. (A cancel's fence is
+    /// `wj_fences`; a launch is void only for §5.3's reasons.)
+    pub(super) fn end_launch(&self, l: &super::journal::Launch, event: EventBody) -> Result<()> {
         self.tx(|t| {
-            if l.activation.as_ref().is_none_or(|a| a.consumed_at.is_none()) {
-                t.void_launch(l.binding, l.spawn, void)?;
-            }
             if let Some(r) = t.reservation_of(l.control, l.attempt)? {
                 t.set_reservation(r.offer, ReservationState::Released)?;
             }

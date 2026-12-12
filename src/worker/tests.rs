@@ -412,7 +412,11 @@ async fn a_wrapper_that_never_registers_is_fenced_and_closed() {
     h.w.sweep(Pass::Tick).await;
     assert!(h.launch(s.binding).void.is_none(), "inside its deadline, it waits");
     tokio::time::sleep(Duration::from_millis(2_100)).await;
-    h.w.sweep(Pass::Tick).await;
+    h.eventually("the deadline's sweep fences it", async || {
+        h.w.sweep(Pass::Tick).await;
+        h.launch(s.binding).void.is_some()
+    })
+    .await;
     let l = h.launch(s.binding);
     assert_eq!(l.void.as_ref().map(|v| v.reason), Some(ReasonCode::WrapperTimeout));
     assert!(h.world.block(&block).is_none(), "its pane is closed");
@@ -482,9 +486,15 @@ async fn a_rex_restore_that_leaves_a_shell_ends_through_wrapper_gone() {
     assert_eq!(changed.map(|b| b.boot), Some("rex-boot-1".into()), "the adapter sees the new instance_id");
     h.until("the follower reads Rex again", || h.w.observe.coverage() == crate::mirror::Coverage::Complete && h.w.observe.connected()).await;
     h.until("the shell's pid shows", || matches!(h.w.observe.pane(&reg.block), Seen::Here(p) if p.pid == Some(99_999))).await;
-    h.w.sweep(Pass::RexRestart).await;
+    // The pass a changed instance_id runs; under load the follower's read
+    // can be partial at that moment, and the next one settles it.
+    h.eventually("the restart's pass ends it", async || {
+        h.w.sweep(Pass::RexRestart).await;
+        h.w.retry_unproven().await;
+        h.kinds(s.a).last().map(String::as_str) == Some("wrapper_gone")
+    })
+    .await;
     assert_eq!(h.launch(s.binding).void.map(|v| v.reason), Some(ReasonCode::WrapperGone));
-    assert_eq!(h.kinds(s.a).last().map(String::as_str), Some("wrapper_gone"));
     assert!(h.world.block(&reg.block).is_none());
 }
 
@@ -1014,6 +1024,8 @@ fn a_tick_waits_out_the_grace_and_a_restart_does_not() {
     assert_eq!(judge(&l, &f, Pass::RexRestart), Step::WrapperGone { reason: ReasonCode::WrapperGone, close: true });
     let fresh = launch(created(), None, None);
     assert_eq!(judge(&fresh, &f, Pass::Tick), Step::Keep(None), "a login shell before the wrapper starts");
+    let unseen = Facts { settled: true, ..facts(Seen::Gone, None, true, BootId(random_id())) };
+    assert_eq!(judge(&fresh, &unseen, Pass::Tick), Step::Keep(Some(Evidence::Doubt)), "a new pane the mirror hasn't shown: its deadline decides");
     let intent = launch(CreateOutcome::Pending, None, None);
     assert_eq!(judge(&intent, &facts(Seen::Unknown, None, true, BootId(random_id())), Pass::Tick), Step::Keep(None), "absence is proved only by a full pass");
 }

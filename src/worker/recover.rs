@@ -20,6 +20,9 @@ use crate::execution::transition::{Evidence, MAX_SPAWN};
 use crate::execution::wire::{EventBody, Lane, Stream};
 use crate::mirror::Coverage;
 
+/// How long the boot's reconciliation waits for complete coverage (§8.6 step 2).
+pub const BOOT_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Why a pass runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pass {
@@ -127,7 +130,9 @@ pub fn judge(l: &Launch, f: &Facts, pass: Pass) -> Step {
             // waits for the deadline, as the pane may not be the wrapper's yet.
             Some(_) if pass.full() => Step::WrapperGone { reason: ReasonCode::WrapperTimeout, close: true },
             Some(_) => Step::Keep(None),
-            None if gone && (pass.full() || f.settled) => Step::WrapperGone { reason: ReasonCode::WrapperGone, close: false },
+            // A tick leaves an unregistered pane to its deadline: the mirror
+            // can show a new pane a read late.
+            None if gone && pass.full() => Step::WrapperGone { reason: ReasonCode::WrapperGone, close: false },
             None => Step::Keep(Some(Evidence::Doubt)),
         },
         // registered, not activated
@@ -162,6 +167,7 @@ impl Worker {
     pub async fn run(&self) {
         let mut was_connected = false;
         let mut first = true;
+        let booted = Instant::now();
         loop {
             let connected = self.observe.connected();
             if connected && !was_connected {
@@ -174,7 +180,9 @@ impl Worker {
                     Err(e) => say!("worker: {e:#}"),
                 }
             }
-            if first && self.observe.coverage() == Coverage::Complete {
+            // §8.6 step 2: settled at once under complete coverage; under
+            // partial coverage, after 30 s at most, and what it can't show stays Unknown.
+            if first && (self.observe.coverage() == Coverage::Complete || booted.elapsed() >= BOOT_WAIT) {
                 self.sweep(Pass::Boot).await;
                 first = false;
             }
@@ -338,7 +346,7 @@ impl Worker {
                     return Ok(None);
                 }
                 let Some(a) = &l.activation else { return Ok(None) };
-                self.end_launch(l, ReasonCode::NotAdmitted, EventBody::NotAdmitted { activation: a.activation, binding: l.binding, reason: ReasonCode::WrapperGone })?;
+                self.end_launch(l, EventBody::NotAdmitted { activation: a.activation, binding: l.binding, reason: ReasonCode::WrapperGone })?;
                 Ok(Some(Evidence::Unstarted))
             }
             Step::Readmit => {
@@ -363,7 +371,7 @@ impl Worker {
                 if self.close_with_proof(l.session(), block).await
                     && let Some(a) = &l.activation
                 {
-                    self.end_launch(l, ReasonCode::NotAdmitted, EventBody::NotAdmitted { activation: a.activation, binding: l.binding, reason: ReasonCode::NotAdmitted })?;
+                    self.end_launch(l, EventBody::NotAdmitted { activation: a.activation, binding: l.binding, reason: ReasonCode::NotAdmitted })?;
                 }
                 Ok(None)
             }

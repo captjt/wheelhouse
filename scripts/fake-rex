@@ -63,10 +63,14 @@ done
 set -- "${args[@]}"
 
 # Change the world: a jq filter over this server's part, one writer at a time.
+# A world that's gone (its test ended) can't be changed.
 edit() { # filter [jq args...]
   local f=$1
   shift
-  until mkdir "$world.lock" 2>/dev/null; do sleep 0.05; done
+  until mkdir "$world.lock" 2>/dev/null; do
+    [ -e "$world" ] || return 1
+    sleep 0.05
+  done
   if jq --arg srv "$srv" "$@" "if \$srv == \"\" then ($f) else .hosts[\$srv] |= ($f) end" "$world" >"$world.tmp"; then mv "$world.tmp" "$world"; fi
   rmdir "$world.lock"
 }
@@ -148,6 +152,11 @@ spawn_argv() { # session block cwd tty argv... ; prints the pid
 monitor() { # session block pid tty
   local sid=$1 b=$2 pid=$3 tty=$4 applied=0 last="" name reports n
   while :; do
+    # The world went with its test: so does the pane's program.
+    if [ ! -e "$world" ]; then
+      kill -9 "$pid" 2>/dev/null || true
+      return
+    fi
     if kill -0 "$pid" 2>/dev/null; then
       name=$(ps -o comm= -p "$pid" 2>/dev/null | sed 's#.*/##')
       [ -n "$name" ] || name=$last

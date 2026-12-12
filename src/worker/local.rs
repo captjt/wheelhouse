@@ -87,7 +87,10 @@ impl Worker {
         let Some(l) = self.read(|t| t.launch_by_correlation(b.correlation))? else {
             return Ok(error(ErrorCode::NotFound, "No launch has this correlation: this pane gets nothing."));
         };
-        if l.void.is_some() {
+        // Void, or a create Rex said made nothing: this pane gets nothing,
+        // and the worker closes it.
+        let not_created = matches!(l.create, CreateOutcome::NotCreated { .. }) && self.tx(|t| t.void_launch(l.binding, l.spawn, ReasonCode::NotCreated))?;
+        if l.void.is_some() || not_created {
             let w = self.clone();
             let block = b.block.clone();
             tokio::spawn(async move { w.close_with_proof(None, &block).await });
@@ -268,7 +271,7 @@ impl Worker {
                     (true, _) | (false, None) => EventBody::Stopped { never_started: true, process_gone: false, workspace: WorkspaceDisposition::Released },
                     (false, Some(activation)) => EventBody::NotAdmitted { activation, binding: l.binding, reason },
                 };
-                if let Err(e) = self.end_launch(l, ReasonCode::NotAdmitted, event) {
+                if let Err(e) = self.end_launch(l, event) {
                     say!("worker: ending {}: {e:#}", l.attempt);
                 }
                 return;

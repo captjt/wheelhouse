@@ -75,7 +75,7 @@ impl Settings {
         Settings {
             register_deadline: Duration::from_millis(crate::execution::transition::REGISTER_DEADLINE_MS),
             activate_hold: Duration::from_secs(25),
-            gone_grace: Duration::from_secs(5),
+            gone_grace: Duration::from_secs(10),
             wrapper,
             socket,
             path: None,
