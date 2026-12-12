@@ -200,7 +200,12 @@ pub async fn serve(shared: Shared) -> Result<()> {
     // Vectors and other words the memory search lacks (crate::memory_find).
     crate::memory_find::warm(shared.clone());
     let tailnet_app = router(shared.clone()).layer(middleware::from_fn_with_state(shared.clone(), owner_only));
-    let on_unix = async { axum::serve(unix, app.clone()).await.context("socket") };
+    // The worker's local endpoint is on the socket only (docs/fleet-v2.md §8.1).
+    let unix_app = match crate::worker::installed() {
+        Some(w) => app.clone().merge(crate::worker::local::router(w)),
+        None => app.clone(),
+    };
+    let on_unix = async { axum::serve(unix, unix_app).await.context("socket") };
     let on_http = async {
         let Some(addr) = http_addr() else { return std::future::pending::<Result<()>>().await };
         let tcp = tokio::net::TcpListener::bind(addr).await.with_context(|| format!("binding {addr}"))?;

@@ -1,0 +1,421 @@
+//! What the worker does with each command (docs/fleet-v2.md §10.6). A
+//! command is journaled in `wj_commands` as it's applied, and a command
+//! seen before isn't applied again: its first disposition stands (§10.5).
+//! Effects come back as events, journaled before they're sent.
+
+use anyhow::Result;
+use std::time::Instant;
+
+use super::journal::{NotReserved, Reservation};
+use super::{Worker, open_launches};
+use crate::execution::codes::ReasonCode;
+use crate::execution::ids::{AttemptRef, ControlId};
+use crate::execution::journal::{CreateOutcome, ReservationState};
+use crate::execution::spec::WorkspaceSpec;
+use crate::execution::transition::MAX_SPAWN;
+use crate::execution::wire::{Activate, Bind, Cancel, Command, EventBody, Lane, Offer, Prepare, ReleaseOffer, Settle, Stream, WireCommand, WorkspaceDisposition};
+
+impl Worker {
+    /// Apply one command from `control`'s link, in its `cmd_seq` order.
+    pub async fn apply(&self, control: ControlId, cmd: &WireCommand) -> Result<()> {
+        if self.read(|t| t.command(control, cmd))?.is_some() {
+            return Ok(());
+        }
+        match &cmd.body {
+            Command::Offer(o) => self.offer(control, cmd, o)?,
+            Command::Prepare(p) => self.prepare(control, cmd, p)?,
+            Command::Bind(b) => self.bind(control, cmd, b).await?,
+            Command::Activate(a) => self.activate(control, cmd, a)?,
+            Command::Cancel(c) => self.cancel(control, cmd, c).await?,
+            Command::Settle(s) => self.settle(control, cmd, s)?,
+            Command::ReleaseOffer(r) => self.release_offer(control, cmd, r)?,
+            Command::Inspect(i) => {
+                self.tx(|t| t.put_command(control, cmd, "accepted"))?;
+                match i.attempt {
+                    Some(a) => {
+                        self.reconcile_one(control, a).await;
+                    }
+                    None => {
+                        self.sweep(super::recover::Pass::One).await;
+                    }
+                }
+            }
+            Command::Deliver(d) => {
+                self.tx(|t| t.put_command(control, cmd, "accepted"))?;
+                let w = self.clone();
+                let d = d.clone();
+                tokio::spawn(async move { w.deliver(control, &d).await });
+            }
+            Command::Drain(_) | Command::Undrain => {
+                let drain = matches!(cmd.body, Command::Drain(_));
+                self.mem(|m| m.draining = drain);
+                let active: Vec<AttemptRef> = self.read(|t| Ok(open_launches(t)?.into_iter().map(|l| l.attempt).collect()))?;
+                self.tx(|t| {
+                    t.put_command(control, cmd, "accepted")?;
+                    t.event(control, &Stream::Principal, Lane::Control, &EventBody::Drained { active })
+                })?;
+                self.events.notify_waiters();
+            }
+            Command::Revoke(_) => {
+                self.mem(|m| m.revoked = true);
+                self.tx(|t| t.put_command(control, cmd, "accepted"))?;
+            }
+            // Provider commands aren't a worker's.
+            Command::ReserveCapacity(_) | Command::Wake(_) | Command::ReleaseSandbox(_) => {
+                self.tx(|t| {
+                    t.put_command(control, cmd, "rejected")?;
+                    t.event(
+                        control,
+                        &Stream::Principal,
+                        Lane::Control,
+                        &EventBody::CommandRejected { command: cmd.command, reason: ReasonCode::Other, detail: "a worker takes no provider commands".into() },
+                    )
+                })?;
+                self.events.notify_waiters();
+            }
+        }
+        Ok(())
+    }
+
+    /// §5.4 #3a: decide locally and atomically. A fence from an earlier
+    /// Cancel declines it (S4); so does a draining worker; the workspace
+    /// lock is `wj_lock`. Slots are `u32::MAX` in M1 (§8.2): nothing queues.
+    fn offer(&self, control: ControlId, cmd: &WireCommand, o: &Offer) -> Result<()> {
+        let stopped = self.mem(|m| m.draining || m.revoked);
+        let stream = Stream::Attempt { attempt: o.attempt };
+        let reserved = self.tx(|t| {
+            t.put_command(control, cmd, "accepted")?;
+            let decline = |reason, permanent| t.event(control, &stream, Lane::Run, &EventBody::Declined { offer: o.offer, reason, permanent }).map(|_| false);
+            if t.fenced(control, o.attempt)? {
+                return decline(ReasonCode::CanceledByOwner, true);
+            }
+            if stopped {
+                return decline(ReasonCode::Declined, false);
+            }
+            let r = Reservation {
+                offer: o.offer,
+                control,
+                attempt: o.attempt,
+                slots: o.resources.slots,
+                workspace: Some(o.workspace_key.clone()),
+                boot: self.boot,
+                lease_until_mono_ms: self.mono_ms() + u64::from(o.ttl_ms),
+                state: ReservationState::Held,
+            };
+            match t.reserve(&r)? {
+                Ok(()) => t.event(control, &stream, Lane::Run, &EventBody::Reserved { offer: o.offer, workspace: Some(o.workspace_key.clone()) }).map(|_| true),
+                Err(NotReserved::Locked) => decline(ReasonCode::WorkspaceLocked, false),
+                Err(NotReserved::Exists) => decline(ReasonCode::Declined, true),
+            }
+        })?;
+        if reserved {
+            self.mem(|m| m.spaces.insert(o.offer, (o.workspace.clone(), None)));
+        }
+        self.events.notify_waiters();
+        Ok(())
+    }
+
+    /// A Folder's Prepare is a path check: `Prepared` with no `Preparing`
+    /// (A5). M1's worker prepares folders only; git workspaces are M3 and M4.
+    fn prepare(&self, control: ControlId, cmd: &WireCommand, p: &Prepare) -> Result<()> {
+        let now = self.mono_ms();
+        let space = self.mem(|m| m.spaces.get(&p.offer).map(|s| s.0.clone()));
+        let stream = Stream::Attempt { attempt: p.attempt };
+        let prepared = self.tx(|t| {
+            t.put_command(control, cmd, "accepted")?;
+            let failed = |reason, permanent, detail: String| {
+                t.set_reservation(p.offer, ReservationState::Released)?;
+                t.event(control, &stream, Lane::Run, &EventBody::PrepareFailed { reason, permanent, detail }).map(|_| None)
+            };
+            let held = t.reservation(p.offer)?.filter(|r| r.boot == self.boot && r.state == ReservationState::Held && r.lease_until_mono_ms >= now);
+            if held.is_none() {
+                return failed(ReasonCode::OfferExpired, false, "the reservation for this offer isn't held now".into());
+            }
+            match space {
+                Some(WorkspaceSpec::Folder { path }) if std::path::Path::new(&path).is_dir() => {
+                    t.event(control, &stream, Lane::Run, &EventBody::Prepared { cwd: path.clone(), head: None })?;
+                    Ok(Some(path))
+                }
+                Some(WorkspaceSpec::Folder { path }) => failed(ReasonCode::PrepareFailed, true, format!("{path} isn't a folder on this Mac")),
+                Some(WorkspaceSpec::Git { .. }) => failed(ReasonCode::UnsupportedMode, true, "this worker prepares folders only".into()),
+                None => failed(ReasonCode::OfferExpired, false, "this worker restarted since the offer".into()),
+            }
+        })?;
+        if let Some(cwd) = prepared {
+            self.mem(|m| {
+                if let Some(s) = m.spaces.get_mut(&p.offer) {
+                    s.1 = Some(cwd);
+                }
+            });
+        }
+        self.events.notify_waiters();
+        Ok(())
+    }
+
+    /// The pane's name (§8.3 step 1, N): `Bind.label`, or the first free
+    /// `D-12-2`, `D-12-3`, … in that session of its own Rex, counting the
+    /// panes this worker is launching that the mirror hasn't shown yet.
+    fn pane_name(&self, session_label: &str, base: &str) -> String {
+        let mut taken: std::collections::BTreeSet<String> = self.observe.panes().into_iter().filter(|p| p.session_label == session_label).map(|p| p.label).collect();
+        if let Ok(names) = self.pending_names() {
+            taken.extend(names);
+        }
+        if !taken.contains(base) {
+            return base.to_string();
+        }
+        (2..).map(|i| format!("{base}-{i}")).find(|n| !taken.contains(n)).unwrap_or_else(|| base.to_string())
+    }
+
+    fn pending_names(&self) -> Result<Vec<String>> {
+        Ok(self.mem(|m| m.names.values().cloned().collect()))
+    }
+
+    /// §8.3 step 1: journal the launch, then create the wrapper's pane,
+    /// then journal what Rex said (M0's three outcomes) and say it.
+    async fn bind(&self, control: ControlId, cmd: &WireCommand, b: &Bind) -> Result<()> {
+        let stream = Stream::Attempt { attempt: b.attempt };
+        // The folder Prepare checked. A restart since then lost it: nothing
+        // is created, which is definite (A8a, then A8).
+        let cwd = self.read(|t| Ok(t.reservation_of(control, b.attempt)?.map(|r| r.offer)))?.and_then(|o| self.mem(|m| m.spaces.get(&o).and_then(|s| s.1.clone())));
+        let fenced = self.read(|t| t.fenced(control, b.attempt))?;
+        let label = self.pane_name(&b.session_label, &b.label);
+        let wrong = self.tx(|t| {
+            t.put_command(control, cmd, "accepted")?;
+            if let Some(old) = t.latest_launch(b.binding)?.filter(|l| l.spawn < b.spawn) {
+                // A8a: the spawn this one replaces is void [decided in §4.2].
+                t.void_launch(b.binding, old.spawn, ReasonCode::NotCreated)?;
+            }
+            if fenced {
+                return Ok(Some("the run was canceled".to_string()));
+            }
+            if cwd.is_none() {
+                return Ok(Some("this worker has no prepared folder for the attempt (it restarted since)".to_string()));
+            }
+            t.put_launch(control, b.attempt, b.binding, b.generation, b.spawn, b.correlation, None)?;
+            if let Some(r) = t.reservation_of(control, b.attempt)? {
+                t.set_reservation(r.offer, ReservationState::Launched)?;
+            }
+            Ok(None)
+        })?;
+        if let Some(why) = wrong {
+            self.tx(|t| {
+                if b.spawn >= MAX_SPAWN
+                    && let Some(r) = t.reservation_of(control, b.attempt)?
+                {
+                    t.set_reservation(r.offer, ReservationState::Released)?;
+                }
+                t.event(control, &stream, Lane::Run, &EventBody::NotCreated { binding: b.binding, why })
+            })?;
+            self.events.notify_waiters();
+            return Ok(());
+        }
+        self.mem(|m| m.names.insert((b.binding, b.spawn), label.clone()));
+        let cwd = cwd.unwrap_or_default();
+        let argv = self.wrapper_argv(b.correlation);
+        let anchor = match &b.place {
+            crate::execution::wire::Place::Beside { anchor, .. } => self.read(|t| Ok(t.latest_launch(*anchor)?.and_then(|l| l.block().map(str::to_string))))?,
+            crate::execution::wire::Place::Tab => None,
+        };
+        let req =
+            super::rex::CreateReq { session_label: &b.session_label, label: &label, cwd: &cwd, argv: &argv, place: &b.place, anchor: anchor.as_deref(), idempotency_key: None };
+        let outcome = self.rex.create(&req).await;
+        self.created(control, b, &label, outcome)?;
+        self.mem(|m| m.names.remove(&(b.binding, b.spawn)));
+        Ok(())
+    }
+
+    /// Journal and say a create's outcome. A wrapper that registered first
+    /// proved the creation: its identity stands, and an Unknown or a
+    /// NotCreated after it changes nothing (§8.3 step 2).
+    fn created(&self, control: ControlId, b: &Bind, label: &str, outcome: CreateOutcome) -> Result<()> {
+        let stream = Stream::Attempt { attempt: b.attempt };
+        let ins = self.capability_instance();
+        let worker = self.worker;
+        let block = self.tx(|t| {
+            let Some(l) = t.launch(b.binding, b.spawn)? else { return Ok(None) };
+            let registered = l.registered.is_some();
+            match &outcome {
+                CreateOutcome::Created { session, window, block } => {
+                    t.set_create(b.binding, b.spawn, &outcome)?;
+                    let binding = crate::execution::binding::Binding {
+                        binding: b.binding,
+                        attempt: b.attempt,
+                        generation: b.generation,
+                        worker,
+                        runtime: crate::execution::worker::RuntimeKind::Rex,
+                        instance: ins.clone(),
+                        session: session.clone(),
+                        window: window.clone(),
+                        block: block.clone(),
+                        label: label.to_string(),
+                        agent_session: None,
+                        correlation: Some(b.correlation),
+                        state: crate::execution::binding::BindingState::Pending,
+                    };
+                    t.event(control, &stream, Lane::Run, &EventBody::Bound { binding })?;
+                    Ok(Some(block.clone()))
+                }
+                _ if registered => Ok(None),
+                CreateOutcome::NotCreated { why } => {
+                    t.set_create(b.binding, b.spawn, &outcome)?;
+                    if b.spawn >= MAX_SPAWN
+                        && let Some(r) = t.reservation_of(control, b.attempt)?
+                    {
+                        t.set_reservation(r.offer, ReservationState::Released)?;
+                    }
+                    t.event(control, &stream, Lane::Run, &EventBody::NotCreated { binding: b.binding, why: why.clone() })?;
+                    Ok(None)
+                }
+                CreateOutcome::Unknown { why } => {
+                    t.set_create(b.binding, b.spawn, &outcome)?;
+                    t.event(control, &stream, Lane::Run, &EventBody::CreateUncertain { binding: b.binding, why: why.clone() })?;
+                    Ok(None)
+                }
+                CreateOutcome::Pending => Ok(None),
+            }
+        })?;
+        if let Some(block) = block {
+            self.partition.insert(&block);
+            self.mem(|m| m.created_at.insert((b.binding, b.spawn), Instant::now()));
+        }
+        self.events.notify_waiters();
+        Ok(())
+    }
+
+    /// The Rex installation's id for a binding (`RuntimeCap::instance`, B5).
+    pub fn capability_instance(&self) -> String {
+        self.rex.ids().instance
+    }
+
+    /// §8.3 step 4's first half: journal the Activate, then wake the
+    /// wrapper's poll, which consumes it. Delayed past its TTL, for an older
+    /// generation, after a Cancel, or for a void launch: refused.
+    fn activate(&self, control: ControlId, cmd: &WireCommand, a: &Activate) -> Result<()> {
+        let stream = Stream::Attempt { attempt: a.attempt };
+        let deadline = self.mono_ms() + u64::from(a.ttl_ms);
+        let refused = self.tx(|t| {
+            t.put_command(control, cmd, "accepted")?;
+            let refuse = |reason| t.event(control, &stream, Lane::Control, &EventBody::ActivationRefused { activation: a.activation, reason }).map(|_| true);
+            let launch = t.latest_launch(a.binding)?;
+            match launch {
+                _ if t.fenced(control, a.attempt)? => refuse(ReasonCode::CanceledByOwner),
+                None => refuse(ReasonCode::ActivationRefused),
+                Some(l) if l.void.is_some() || l.generation != a.generation || l.attempt != a.attempt => refuse(ReasonCode::ActivationRefused),
+                Some(l) if l.activation.is_some() => refuse(ReasonCode::ActivationRefused),
+                Some(_) => {
+                    t.put_activation(control, a, self.boot, deadline)?;
+                    Ok(false)
+                }
+            }
+        })?;
+        if refused {
+            self.events.notify_waiters();
+        } else {
+            self.activations.notify_waiters();
+        }
+        Ok(())
+    }
+
+    /// The fence first (S4): an unconsumed activation of this attempt is
+    /// refused from now on, and an Offer not seen yet is declined. Then
+    /// stop it. An embedded attempt whose agent ran is the tracker's (B1):
+    /// with `close_pane` its pane closes, and the tracker ends it; without,
+    /// the worker interrupts it. One that never started is closed with
+    /// proof, and `Stopped {never_started}` ends it (A21).
+    async fn cancel(&self, control: ControlId, cmd: &WireCommand, c: &Cancel) -> Result<()> {
+        let launches = self.tx(|t| {
+            t.put_command(control, cmd, "accepted")?;
+            t.fence(control, c.attempt)?;
+            t.launches_of(control, c.attempt)
+        })?;
+        let stream = Stream::Attempt { attempt: c.attempt };
+        let Some(l) = launches.into_iter().filter(|l| l.void.is_none()).max_by_key(|l| l.spawn) else {
+            // Nothing launched: an unused reservation goes, and nothing ran.
+            self.tx(|t| {
+                if let Some(r) = t.reservation_of(control, c.attempt)?
+                    && matches!(r.state, ReservationState::Held | ReservationState::Preparing)
+                {
+                    t.set_reservation(r.offer, ReservationState::Released)?;
+                    t.event(control, &stream, Lane::Control, &EventBody::Stopped { never_started: true, process_gone: false, workspace: WorkspaceDisposition::Released })?;
+                }
+                Ok(())
+            })?;
+            self.events.notify_waiters();
+            return Ok(());
+        };
+        let started = l.activation.as_ref().is_some_and(|a| a.consumed_at.is_some());
+        if started {
+            if let (Some(block), Some(session)) = (l.block(), l.session()) {
+                if c.close_pane {
+                    let _ = self.rex.close(session, block).await;
+                } else {
+                    let _ = self.rex.keys(session, block, &["escape"]).await;
+                }
+            }
+            return Ok(());
+        }
+        self.stop_unstarted(&l).await
+    }
+
+    /// Close a launch that never started with proof, then `Stopped
+    /// {never_started}` (A21). Without proof yet, the sweep tries again.
+    pub(super) async fn stop_unstarted(&self, l: &super::journal::Launch) -> Result<()> {
+        if let Some(block) = l.block()
+            && !self.close_with_proof(l.session(), block).await
+        {
+            return Ok(());
+        }
+        self.end_launch(l, ReasonCode::CanceledByOwner, EventBody::Stopped { never_started: true, process_gone: false, workspace: WorkspaceDisposition::Released })
+    }
+
+    /// The worker ends a launch itself: the event, and its reservation
+    /// released, in one journal transaction.
+    pub(super) fn end_launch(&self, l: &super::journal::Launch, void: ReasonCode, event: EventBody) -> Result<()> {
+        self.tx(|t| {
+            if l.activation.as_ref().is_none_or(|a| a.consumed_at.is_none()) {
+                t.void_launch(l.binding, l.spawn, void)?;
+            }
+            if let Some(r) = t.reservation_of(l.control, l.attempt)? {
+                t.set_reservation(r.offer, ReservationState::Released)?;
+            }
+            t.event(l.control, &Stream::Attempt { attempt: l.attempt }, Lane::Control, &event)
+        })?;
+        if let Some(b) = l.block() {
+            self.partition.remove(b);
+        }
+        self.events.notify_waiters();
+        Ok(())
+    }
+
+    /// B1: the control plane ended the attempt itself. Free its reservation
+    /// and lock, keep the workspace, and send nothing more for it.
+    fn settle(&self, control: ControlId, cmd: &WireCommand, s: &Settle) -> Result<()> {
+        let blocks = self.tx(|t| {
+            t.put_command(control, cmd, "accepted")?;
+            if let Some(r) = t.reservation_of(control, s.attempt)? {
+                t.set_reservation(r.offer, ReservationState::Released)?;
+            }
+            Ok(t.launches_of(control, s.attempt)?.into_iter().filter_map(|l| l.block().map(str::to_string)).collect::<Vec<_>>())
+        })?;
+        for b in blocks {
+            self.partition.remove(&b);
+        }
+        Ok(())
+    }
+
+    /// Only unused capacity: a launched attempt ignores it.
+    fn release_offer(&self, control: ControlId, cmd: &WireCommand, r: &ReleaseOffer) -> Result<()> {
+        self.tx(|t| {
+            t.put_command(control, cmd, "accepted")?;
+            if let Some(res) = t.reservation(r.offer)?
+                && matches!(res.state, ReservationState::Held | ReservationState::Preparing)
+            {
+                t.set_reservation(r.offer, ReservationState::Released)?;
+                t.event(control, &Stream::Attempt { attempt: r.attempt }, Lane::Run, &EventBody::Declined { offer: r.offer, reason: ReasonCode::OfferExpired, permanent: false })?;
+            }
+            Ok(())
+        })?;
+        self.events.notify_waiters();
+        Ok(())
+    }
+}

@@ -691,6 +691,10 @@ enum TeamCmd {
 }
 
 fn main() {
+    // The Fleet v2 wrapper, before anything else `wh` does at startup (§8.3).
+    if let Some(code) = worker::wrapper::run_if_asked() {
+        std::process::exit(code);
+    }
     complete::answer(Cli::command);
     let cli = Cli::parse();
     let result = match cli.cmd {
@@ -1361,6 +1365,11 @@ fn serve() -> Result<()> {
                 None => format!("no node id (@local, dockets {}-)", core.fleet.prefix()),
             }
         );
+        // Fleet v2's worker, before the agents load (N8): its journal, boot,
+        // partition and receipt signer. Without it the hub runs as before.
+        if let Err(e) = worker::boot(&dir) {
+            say!("the worker didn't start: {e:#}");
+        }
         agents::load(&mut core)?;
         let tracked = core.agents.by_block.len();
         let shared = hub::Shared::new(core);
@@ -1371,6 +1380,7 @@ fn serve() -> Result<()> {
         supervise("Rex hosts", shared.clone(), runtime::rex::follow_hosts);
         supervise("the Herdr mirror", shared.clone(), runtime::herdr::follow);
         supervise("agents", shared.clone(), agents::tick_loop);
+        supervise("the worker", shared.clone(), worker::run_embedded);
         supervise("the tailnet", shared.clone(), tailnet::watch);
         supervise("Linear", shared.clone(), linear::follow);
         supervise("message delivery", shared.clone(), messages::deliver_loop);
