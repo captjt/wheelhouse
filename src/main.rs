@@ -18,6 +18,10 @@ mod build;
 mod checks;
 mod client;
 mod complete;
+// Fleet v2's control plane (docs/fleet-v2.md §5): the store's run tables and
+// their transactions. The dispatcher and the owner API (M1-D, M1-E) call it.
+#[allow(dead_code)]
+mod control;
 mod decisions;
 mod diffs;
 mod doctor;
@@ -1357,6 +1361,14 @@ fn serve() -> Result<()> {
                 None => format!("no node id (@local, dockets {}-)", core.fleet.prefix()),
             }
         );
+        // Run entries queued while a docket's pen was away, for dockets
+        // written here now (docs/fleet-v2.md §5.4 #6, V2): before the
+        // tracker loads, so it doesn't follow a pane whose release waited,
+        // and before anything is written. (After worker::boot, N8.)
+        let drained = control::record_outbox::drain_at_boot(&mut core);
+        if drained > 0 {
+            say!("runs: {drained} entries that waited for their docket's pen are on the record");
+        }
         agents::load(&mut core)?;
         let tracked = core.agents.by_block.len();
         let shared = hub::Shared::new(core);

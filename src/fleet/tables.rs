@@ -56,10 +56,33 @@ pub const TABLES: &[(&str, Class, &str)] = &[
     ("fleet_writes", Class::Local, "Each time this hub would have written to a peer's docket: the count phase 6 is decided on"),
     ("fleet_servers", Class::Local, "Runtime servers and the node each belongs to: this hub touches only its own"),
     ("fleet_files", Class::Local, "Which docket's entries name each file: made again from the entries, so a file goes only with a served docket"),
-    ("fleet_seen", Class::Local, "Peers' requests that wrote here lately: none is taken twice, even across a restart"),
+    ("fleet_seen", Class::Local, "Peers' and workers' requests that wrote here lately: none is taken twice, even across a restart"),
     ("fleet_nodes", Class::Derived, "The fleet log's nodes as the pen's rule in the database reads them: each one's prefix, and whether it's revoked. Made again from F-0"),
     ("fleet_sent", Class::Local, "Messages this Mac sent another for one of its panes or you, for 30 days: a reply reaches only who sent one"),
     ("fleet_typed", Class::Local, "Messages another Mac typed into a pane in the last 6 hours: a prompt in their words is never written as yours"),
+    // Fleet v2's control plane (docs/fleet-v2.md §5.6): every table is this
+    // node's own, and each is still essential to recovery, since the signed
+    // log can't rebuild runs in flight, cursors, pending commands or
+    // unconsumed activations.
+    ("exec_workers", Class::Local, "Workers this control plane enrolled, and their grants: the control plane's own"),
+    ("exec_runtimes", Class::Local, "Which worker drives each runtime installation: one driver each"),
+    ("exec_providers", Class::Local, "Providers enrolled here, and their pools"),
+    ("exec_invites", Class::Local, "One-use enrollment codes, by hash only"),
+    ("exec_runs", Class::Local, "Runs and their state: the record keeps their milestones"),
+    ("exec_requests", Class::Local, "Each request ID's run and first response, for replay"),
+    ("exec_owner_commands", Class::Local, "Each owner command ID's result, for replay"),
+    ("exec_attempts", Class::Local, "Each run's attempts, placement and phase"),
+    ("exec_bindings", Class::Local, "Each attempt's runtime target and generation"),
+    ("exec_activations", Class::Local, "One-time activations issued, and their fate"),
+    ("exec_allocations", Class::Local, "Slots and permits held per attempt"),
+    ("exec_outbox", Class::Local, "Commands to each worker or provider, until acknowledged"),
+    ("exec_events", Class::Local, "Every worker event taken or refused, by stream and sequence"),
+    ("exec_cursors", Class::Local, "The committed cursor per worker stream"),
+    ("exec_receipts", Class::Local, "Terminal receipts per attempt; their bytes are blobs the record names"),
+    ("exec_deliveries", Class::Local, "Input sent to bindings, and how it went"),
+    ("exec_tokens", Class::Local, "Run-scoped wh credentials, by hash only"),
+    ("exec_audit", Class::Local, "Owner actions on workers, providers and invites"),
+    ("exec_record_outbox", Class::Local, "Run entries waiting for their docket's pen to come back (V2). Essential for disaster recovery: they're on no record yet"),
 ];
 
 /// A table's class, if it's classed.

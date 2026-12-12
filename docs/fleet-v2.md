@@ -2199,7 +2199,7 @@ CREATE TABLE IF NOT EXISTS exec_attempts (
   CHECK (worker_id IS NOT NULL OR (provider_id IS NOT NULL AND phase IN ('offered', 'ended'))),
   CHECK ((activation = 'required') = (offer_id IS NOT NULL AND workspace_key IS NOT NULL)),  -- N7
   CHECK ((activation = 'required') = (kind IN ('remote', 'embedded'))),  -- M1-A r1
-  CHECK (held = 0 OR (phase = 'ended' AND outcome = 'lost'))             -- V8
+  CHECK (held = 0 OR (phase = 'ended' AND outcome IS 'lost'))            -- V8
 );
 -- One active attempt per run; with exec_runs_role, one per role instance.
 CREATE UNIQUE INDEX IF NOT EXISTS exec_attempts_active ON exec_attempts(run_id) WHERE phase <> 'ended';

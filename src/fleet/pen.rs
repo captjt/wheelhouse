@@ -474,7 +474,13 @@ pub fn roster_moved(core: &mut Core) {
         let Some(n) = r.nodes.get(&holder).filter(|n| n.revoked_at.is_some()) else { continue };
         let data = json!({ "to": me, "request": { "by": "fleet log", "on": me, "how": "reclaim", "revoked": holder, "log": n.revoked_seq } });
         match core.append(&docket, crate::record::fold::PEN, &Who::Hub, None, data) {
-            Ok(s) => say!("fleet: {docket}'s pen came back here from {holder}, which the fleet log revoked (#{})", s.seq),
+            Ok(s) => {
+                say!("fleet: {docket}'s pen came back here from {holder}, which the fleet log revoked (#{})", s.seq);
+                // What its runs couldn't write while it was away (docs/fleet-v2.md §5.4 #6).
+                if let Err(e) = crate::control::record_outbox::drain(core, &docket) {
+                    say!("runs: {docket}: the entries that waited for its pen didn't go on the record: {e:#}");
+                }
+            }
             Err(e) => say!("fleet: couldn't take {docket}'s pen back from {holder}: {e:#}"),
         }
     }

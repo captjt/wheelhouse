@@ -623,7 +623,8 @@ fn never_work(core: &Core, st: &crate::record::fold::DocketState) -> Result<bool
         let hub = e.actor.typ == "hub";
         let quiet = match e.kind.as_str() {
             "open" | "claim" | "release" => true,
-            "observed" => matches!(e.data["what"].as_str(), Some("blocked" | "error")),
+            // A run's milestones aren't work either (docs/fleet-v2.md §6.5, S7).
+            "observed" => matches!(e.data["what"].as_str(), Some("blocked" | "error" | "run")),
             "set" => e.data.get("status").is_some() && e.data.get("title").is_none() && e.data.get("hold").is_none(),
             _ => false,
         };
@@ -1775,6 +1776,22 @@ mod tests {
         leave(&mut core, "b1", None).unwrap();
         let st = core.store.state(&worked).unwrap().unwrap();
         assert_eq!((st.status.as_str(), st.released.as_deref()), ("in_progress", Some("left")));
+    }
+
+    /// A run's milestones aren't work (docs/fleet-v2.md §6.5, S7): an
+    /// empty pane docket with only `observed run` entries on it still goes
+    /// when its last agent leaves.
+    #[test]
+    fn run_milestones_arent_work() {
+        let mut core = test_core();
+        agent_pane(&mut core, "b1", Some("idle"));
+        reconcile(&mut core, ["b1".to_string()]);
+        let d = docket_of(&core, "b1").unwrap();
+        for event in ["requested", "uncertain", "reconciled"] {
+            core.append(&d, "observed", &Who::Hub, None, json!({ "what": "run", "v": 1, "event": event, "run": "7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c" })).unwrap();
+        }
+        leave(&mut core, "b1", None).unwrap();
+        assert_eq!(core.store.state(&d).unwrap().unwrap().status, "dropped");
     }
 
     #[test]
