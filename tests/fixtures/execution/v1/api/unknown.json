@@ -39,6 +39,20 @@
       ]
     },
     {
+      "step": "evidence: the pane's wrapper status record (B5)",
+      "program_status": {
+        "id": "wh",
+        "state": "working",
+        "app": "wh",
+        "title": "c0441e1a7f3b5d9e2a4c6e8f0b2d4f6a",
+        "msg": "Waiting for Wheelhouse to start this agent",
+        "owner": {
+          "pid": 48213,
+          "name": "wh"
+        }
+      }
+    },
+    {
       "step": "A7 (Registered while Unknown)",
       "local_request": {
         "path": "/worker/local/v1/register",

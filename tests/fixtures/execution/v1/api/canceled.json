@@ -1,8 +1,9 @@
 {
-  "about": "M1. Cancel in the queue (R2), and cancel after activation with a late success (A20, A20a, A20b, A21; §4.4). Proves T12.",
+  "about": "Cancel in the queue (R2, M1); cancel of an embedded attempt after activation, ended by the tracker (A20, A19t, B1, M1); cancel of a remote attempt with a late success receipt (A20, A20b, A21, §4.4, M2). Proves T12.",
   "keys": {
-    "worker": "ed25519:03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8",
-    "seed": "bytes 0..31. Test only."
+    "m1_worker": "ed25519:03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8",
+    "laptop_worker": "ed25519:29acbae141bccaf0b22e1a94d34d0bc7361e526d0bfe12c89794bc9322966dd7",
+    "seeds": "M1 worker: bytes 0..31; laptop: bytes 32..63. Test only."
   },
   "in_queue": {
     "given": {
@@ -68,29 +69,63 @@
       ]
     }
   },
-  "after_activation_with_late_success": {
+  "embedded_after_activation": {
+    "about": "M1, D-57/r1 on the Mac's own worker. The tracker owns the end (B1): the worker sends no Ended or Stopped for this pane.",
     "sequence": [
-      "A11: Started admitted (attempt 1 running, run rev 5)",
+      "A11: Started admitted by the /exec handler before the agent ran (attempt 1 running, run rev 5)",
       "A20: the cancel commits (desired cancel, attempt stopping, run rev 6); Cancel queued on the control lane",
+      "the worker closes the pane; the mirror shows it Seen::Gone",
+      "the tracker's grace passes; its release ends the attempt (A19t) with an observed_exit receipt the worker's key signs on request",
+      "Settle tells the worker to free its reservation and lock"
+    ],
+    "receipt_envelope": "{\"payloadType\":\"application/vnd.wheelhouse.receipt+json\",\"payload\":\"eyJ2IjoxLCJjb250cm9sIjoiOGYxNGU0NWZjZWVhMTY3YTVhMzZkZWRkNGJlYTI1NDMiLCJ3b3JrZXIiOiI1ZjBjMmE5YmUxZDg0ZjdhYTBjM2U2ZDFiMmY0OWE3NyIsImVucm9sbG1lbnQiOjEsImJvb3QiOiI5YjJlNGQ2ZjhhMWMzZTVmN2E5YjFkM2Y1ZTdjOWEyYiIsImF0dGVtcHQiOnsicnVuIjoiN2MxZTVhMGI5ZDJmNGU2YThiM2MxZDBlOWY4YTdiNmMiLCJuIjoxfSwiYmluZGluZyI6WyJiMTZkMGMzYTVlN2Y5YTFiM2M1ZDdlOWYxYTNiNWM3ZCIsMV0sIm91dGNvbWUiOiJjYW5jZWxlZCIsInJlYXNvbiI6Im9ic2VydmVkX2V4aXQiLCJldmVudHNfdGhyb3VnaCI6NCwid29ya3NwYWNlIjoia2VwdCIsImF0IjoiMjAyNi0xMi0xMlQxODowOTowOS4yMDBaIn0=\",\"signatures\":[{\"keyid\":\"ed25519:03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8\",\"sig\":\"p9PlPEyMD3b8qaldYQOw6VaQ/hQRsFtEh6O8zXhGt4+Pr3yinZ2RFnAJg50DWzqDnB2BKd7DyNc9yz8UJSgkBw==\"}]}",
+    "final_attempt_end": {
+      "outcome": "canceled",
+      "reason": "canceled_by_owner",
+      "at": "2026-12-12T18:09:09.200Z",
+      "receipt": "sha256:e1b23f90ddb4910f05dd7bf4d73b052359e50eb054c682becc6d5df7759c619e"
+    },
+    "settle_command": {
+      "type": "settle",
+      "body": {
+        "attempt": {
+          "run": "7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c",
+          "n": 1
+        },
+        "outcome": "canceled",
+        "reason": "canceled_by_owner"
+      }
+    },
+    "record": [
+      "observed run cancel-requested",
+      "release (the tracker's, once)",
+      "observed run ended (outcome canceled, receipt as a blob)"
+    ]
+  },
+  "remote_after_activation_with_late_success": {
+    "about": "M2, S-61/r1 on the laptop. The worker's events drive the end (A20b, A21).",
+    "sequence": [
+      "A11: Started admitted (attempt 1 running)",
+      "A20: the cancel commits; Cancel queued on the control lane",
       "A20b: the worker sends Ended with a receipt saying exited: stored late, the attempt stays stopping",
       "the worker sends Stopped {never_started: false, process_gone: true, workspace: kept}",
       "A21: attempt ended canceled, with the receipt in end.late"
     ],
-    "late_receipt_envelope": "{\"payloadType\":\"application/vnd.wheelhouse.receipt+json\",\"payload\":\"eyJ2IjoxLCJjb250cm9sIjoiOGYxNGU0NWZjZWVhMTY3YTVhMzZkZWRkNGJlYTI1NDMiLCJ3b3JrZXIiOiI1ZjBjMmE5YmUxZDg0ZjdhYTBjM2U2ZDFiMmY0OWE3NyIsImVucm9sbG1lbnQiOjEsImJvb3QiOiI5YjJlNGQ2ZjhhMWMzZTVmN2E5YjFkM2Y1ZTdjOWEyYiIsImF0dGVtcHQiOnsicnVuIjoiN2MxZTVhMGI5ZDJmNGU2YThiM2MxZDBlOWY4YTdiNmMiLCJuIjoxfSwiYmluZGluZyI6WyJiMTZkMGMzYTVlN2Y5YTFiM2M1ZDdlOWYxYTNiNWM3ZCIsMV0sIm91dGNvbWUiOiJleGl0ZWQiLCJyZWFzb24iOiJhZ2VudF9leGl0ZWQiLCJleGl0IjowLCJldmVudHNfdGhyb3VnaCI6Niwid29ya3NwYWNlIjoia2VwdCIsImF0IjoiMjAyNi0xMi0xMlQxODowOTowMi41NTFaIn0=\",\"signatures\":[{\"keyid\":\"ed25519:03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8\",\"sig\":\"ADLvc4t0cU8+LVDaxPMEsFu4ODy5A5fikOIB4wZWXVezSXbwM+eKULx684RzZpA3Ahnt3LQy/TcEnoyWFCKaDw==\"}]}",
+    "late_receipt_envelope": "{\"payloadType\":\"application/vnd.wheelhouse.receipt+json\",\"payload\":\"eyJ2IjoxLCJjb250cm9sIjoiYzlmMGY4OTVmYjk4YWI5MTU5ZjUxZmQwMjk3ZTIzNmQiLCJ3b3JrZXIiOiJhM2M1ZTdmOWIxZDNmNWE3YzllMWIzZDVmN2E5YzFlMyIsImVucm9sbG1lbnQiOjEsImJvb3QiOiI0YTZjOGUwYjJkNGY2YThjMGUyYjRkNmY4YTBjMmU0YiIsImF0dGVtcHQiOnsicnVuIjoiM2Q1ZjdhOWMxZTJiNGQ2ZjhhMGMyZTRiNmQ4ZjBhMWMiLCJuIjoxfSwiYmluZGluZyI6WyI0YjZkOGYwYTJjNGU2YThiMGQyZjRhNmM4ZTBiMmQ0ZiIsMV0sIm91dGNvbWUiOiJleGl0ZWQiLCJyZWFzb24iOiJhZ2VudF9leGl0ZWQiLCJleGl0IjowLCJldmVudHNfdGhyb3VnaCI6Niwid29ya3NwYWNlIjoia2VwdCIsImF0IjoiMjAyNi0xMi0xMlQxODowOTowMi41NTFaIn0=\",\"signatures\":[{\"keyid\":\"ed25519:29acbae141bccaf0b22e1a94d34d0bc7361e526d0bfe12c89794bc9322966dd7\",\"sig\":\"+bEvm4NeT6VFUh6Y1fXz0eSHr7DzpJvoE+yFKbdmfQol6kfeQ2Xol9uxOnMHt4MDtleEjPxdiDwpDyeHKygbBg==\"}]}",
     "final_attempt_end": {
       "outcome": "canceled",
       "reason": "canceled_by_owner",
       "at": "2026-12-12T18:09:03.010Z",
       "late": [
-        "sha256:3dc3bb7ce2050856435b022fcc1809de79c0e21379311d7f1607a72b06be9034"
+        "sha256:53cd4995ad19bba9d06fb907c0c0a670e2e6599ac92541aef713592e4f60e082"
       ]
     },
     "exec_receipts": [
       {
-        "run_id": "7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c",
+        "run_id": "3d5f7a9c1e2b4d6f8a0c2e4b6d8f0a1c",
         "n": 1,
-        "digest": "sha256:3dc3bb7ce2050856435b022fcc1809de79c0e21379311d7f1607a72b06be9034",
-        "worker_id": "5f0c2a9be1d84f7aa0c3e6d1b2f49a77",
+        "digest": "sha256:53cd4995ad19bba9d06fb907c0c0a670e2e6599ac92541aef713592e4f60e082",
+        "worker_id": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
         "outcome": "exited",
         "disposition": "late"
       }

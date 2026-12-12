@@ -227,6 +227,41 @@
         "by": "you",
         "reason": "canceled_by_owner"
       }
+    },
+    {
+      "v": 1,
+      "docket": "D-57",
+      "kind": "release",
+      "at": "2026-12-12T18:04:13.000Z",
+      "actor": {
+        "type": "hub",
+        "id": "hub@mbp"
+      },
+      "data": {
+        "reason": "new session (clear)",
+        "block": "block:91",
+        "run": "7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c",
+        "attempt": 2
+      }
+    },
+    {
+      "v": 1,
+      "docket": "D-57",
+      "kind": "observed",
+      "at": "2026-12-12T18:04:14.000Z",
+      "actor": {
+        "type": "hub",
+        "id": "hub@mbp"
+      },
+      "data": {
+        "what": "run",
+        "v": 1,
+        "event": "ended",
+        "run": "7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c",
+        "attempt": 2,
+        "outcome": "exited",
+        "reason": "new_session"
+      }
     }
   ],
   "reported": {

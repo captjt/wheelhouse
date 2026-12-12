@@ -26,7 +26,7 @@ Contents: [1 Scope](#1-scope-and-decisions) · [2 Vocabulary](#2-vocabulary-and-
 
 | Milestone | Delivers | Acceptance |
 | --- | --- | --- |
-| M1 · Run model, fleet of one | This document and its fixtures. `src/execution/` types. Durable requests, runs, attempts and bindings in the hub store, with request-ID idempotency. One dispatcher for every creation surface. An embedded worker with its own journal database, an inert wrapper and a one-time activation. `Store::append_folded` made transaction-aware, so admission is one commit. Owner API v1 for runs, and `wh run`. **No user-visible behavior change.** | T04, T05, T12 on one Mac. P01: local p95 start overhead within 10% of `3cea05b`. |
+| M1 · Run model, fleet of one | This document and its fixtures. `src/execution/` types. Durable requests, runs, attempts and bindings in the hub store, with request-ID idempotency. One dispatcher for every creation surface. An embedded worker with its own journal database, an inert wrapper and a one-time activation. `Store::append_folded` made transaction-aware, so admission is one commit. Owner API v1 for runs, and `wh run`. **No workflow change; the timeline gains run milestones** (S7; the S-30 intent is amended to say so). | T04, T05, T12 on one Mac. P01: local p95 start overhead within 10% of `3cea05b`. |
 | M2 · Two Macs, one control plane | The Studio's hub is the control plane plus its embedded worker. The MacBook Pro enrolls with a one-use invite and connects out over the tailnet. Inventory and reconciliation on reconnect. A run-scoped local endpoint and run tokens for `wh` in a managed pane. Live prompts answered by binding. `wh workers`. | J1 steps 1–4 in both directions. A lid close leaves the laptop's attempt uncertain, then reconciles with no second start. One driver per Rex. T09, T10, T11 on the real Macs. |
 
 ### Deferred
@@ -385,9 +385,9 @@ pub enum Priority { Interactive, Normal, Background }
 | `target.docket` | Trimmed, upper-cased (as `main.rs` `normalize` does), must parse as a docket ID (`crate::fleet::is_fleet`, or a workspace's). |
 | `agent.app` | `""`, `claude`, `claude-code` → `claude-code`; `agy`, `antigravity` → `agy`; `codex`; `pi`. Anything else: `invalid_spec` (the list `start::program` accepts). |
 | `agent.model`, `agent.effort` | Trimmed; empty → none. |
-| `prompt.text` | Trimmed. Empty with no images → `prompt` is none. At most `compose::MAX_TEXT` bytes. |
+| `prompt.text` | Trimmed. Empty with no images → `prompt` is none. No length limit beyond what `wh start` takes today (S7). |
 | `title` | Trimmed; empty → none; only with `new_docket`, else `invalid_spec`. |
-| `workspace.path` | `~` and `~/…` expanded with `Ctx.home` when the placement is this endpoint's worker, then `std::fs::canonicalize`d there (as `main.rs` `Cmd::Start` does). For another worker it must already be absolute; that worker validates it. Relative paths: `invalid_spec`. |
+| `workspace.path` | `~` and `~/…` expanded with `Ctx.home` when the placement is this endpoint's worker, then `std::fs::canonicalize`d there (as `main.rs` `Cmd::Start` does), before the accept transaction, outside the hub lock (S6). For another worker it must already be absolute; that worker validates it. Relative paths: `invalid_spec`. |
 | `workspace.repo` | `owner/name`, as `crate::memory` validates repo names. |
 | `placement` | Absent → `auto`. `this_device` (a `RawPlacement` only) → `pin` with `Ctx.worker`; a phone has no worker and gets `invalid_spec`. Legacy `host`: `local` → `pin` to the endpoint's worker; `rex:x` → `basic`. A `herdr:y` host, or a local start on a Mac whose spawn runtime is Herdr, never reaches normalization: the legacy path takes it (§7.2). |
 | `requires` sets | Trimmed, lower-cased, deduplicated, empty strings dropped. |
@@ -602,6 +602,8 @@ pub enum ReasonCode {
     // observation
     CoveragePartial, CoverageFailed, Unreachable, GapInStream, StreamConflict, IdentityConflict,
     LateResult, Unreconciled,
+    // round 2: B1, B3, B4, B5, S8
+    ObservedExit, NewSession, Left, JoinedElsewhere, WrapperGone, PenAway, RuntimeRestarted,
     #[serde(other)]
     Other,
 }
@@ -632,6 +634,7 @@ pub enum ErrorCode {
     AdmissionPressure,    // 429 later        retry_after_ms set
     Unavailable,          // 503 later
     OutcomeUnknown,       // 502 same_request the runtime may have acted: replay the request id
+    RuntimeEnrolled,      // 409 never        a basic `rex:` start on an enrolled worker's Rex (S10)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -739,9 +742,14 @@ pub struct ProtocolRange { pub major: u16, pub minor_min: u16, pub minor_max: u1
 pub struct RuntimeCap {
     pub kind: RuntimeKind,
     pub version: String,
-    /// The runtime installation's own id (Rex `server.status` host id). Unique
-    /// among live workers: a duplicate is quarantined (one driver per Rex).
+    /// The runtime installation's own id: Rex's `server.status.host_id`, stable
+    /// across restarts (B5). Unique among live workers: a duplicate is
+    /// quarantined (one driver per Rex). A Rex with no `host_id` (no state
+    /// directory) isn't offered as a worker runtime **[decided here]**.
     pub instance: String,
+    /// The runtime's boot: Rex's `server.status.instance_id`. A change means a
+    /// Rex restart or restore, and re-runs §8.6's reconciliation (B4, B5).
+    pub boot: String,
     pub create_idempotency: CreateIdempotency,
     pub coverage: bool,                       // can report a complete inventory
     pub input: InputCaps,
@@ -1249,6 +1257,8 @@ pub enum Command {
     ReserveCapacity(ReserveCapacity),
     Wake(Wake),
     ReleaseSandbox(ReleaseSandbox),
+    // round 2 (B1)
+    Settle(Settle),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1292,7 +1302,7 @@ pub struct Bind {
     pub spawn: u32,                           // 1, or 2 after a definite NotCreated (A8a)
     pub correlation: CorrelationId,           // new for each spawn
     pub session_label: String,                // `wheelhouse`, `wheelhouse-review`
-    pub label: String,                        // the pane's name: `D-12`, `D-12-2`
+    pub label: String,                        // the base name (`D-12`); the worker picks the free one (`D-12-2`) in its own Rex (N)
     pub place: Place,
 }
 
@@ -1321,7 +1331,7 @@ pub struct Launch {
     /// or `agentcli::reviewer` for Build and Review. Never from a caller.
     pub argv: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub env: BTreeMap<String, String>,        // non-secret: WH_RUN, WH_BINDING, WH_SOCKET, PATH
+    pub env: BTreeMap<String, String>,        // non-secret: WH_RUN, WH_BINDING, WH_SOCKET; never PATH: the worker adds its own (S6)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unset: Vec<String>,                   // the other runtime's pane variables (start.rs:116)
     pub cwd: String,
@@ -1373,6 +1383,7 @@ pub enum EventBody {
     Started { activation: ActivationId, binding: BindingId, generation: BindingGen },
     ActivationRefused { activation: ActivationId, reason: ReasonCode },
     ExecFailed { binding: BindingId, why: String },
+    WrapperGone { binding: BindingId, reason: ReasonCode }, // B4: closed with proof; `wrapper_gone` or `activation_expired`
     Rebound { binding: Binding },             // a newer generation (new agent session)
     Waiting { reason: ReasonCode, #[serde(default, skip_serializing_if = "Option::is_none")] prompt: Option<Digest> },
     Resumed,
@@ -1388,7 +1399,7 @@ pub enum EventBody {
     CommandRejected { command: CommandId, reason: ReasonCode, detail: String },
     // provider principal stream (§10.9)
     CapacityQueued { offer: OfferId, #[serde(default, skip_serializing_if = "Option::is_none")] position: Option<u32> },
-    CapacityReserved { offer: OfferId, sandbox: String, worker: WorkerId },
+    CapacityReserved { offer: OfferId, sandbox: String, worker: WorkerId, receipt_key: String }, // receipt_key: `ed25519:<hex>`, the sandbox's own (S5)
     CapacityDeclined { offer: OfferId, reason: ReasonCode },
     SandboxSuspended { sandbox: String },
     SandboxResumed { sandbox: String },
@@ -1417,6 +1428,7 @@ pub struct Inventory {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RuntimeInventory {
     pub instance: String,
+    pub boot: String,                         // Rex's instance_id when read (B5)
     pub coverage: Coverage,
     /// Managed panes and wrapper candidates only. Unmanaged panes stay the
     /// owner's local business: counted, never listed.
@@ -1479,6 +1491,15 @@ pub struct Wake { pub sandbox: String }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ReleaseSandbox { pub sandbox: String, pub keep_volume: bool }
+
+/// B1: the control plane ended this attempt itself (the tracker's release of
+/// an embedded attempt). Free its reservation and lock; send nothing more for it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Settle {
+    pub attempt: AttemptRef,
+    pub outcome: Outcome,
+    pub reason: ReasonCode,
+}
 ```
 
 ## 4. State machine
@@ -1489,7 +1510,8 @@ pub struct ReleaseSandbox { pub sandbox: String, pub keep_volume: bool }
 
 | Actor | Who | May advance |
 | --- | --- | --- |
-| `Control` | The control plane's accept and admit code, under the hub lock | Accept, requeue, ending a run with no attempt |
+| `Control` | The control plane's accept and admit code, under the hub lock | Accept, requeue, ending a run with no attempt, attached and basic attempts (A30–A32, S3) |
+| `Tracker` | M0's agent tracker on the control plane's hub (`agents::tick`, `hook`, `leave`, `join`), for embedded, basic and attached attempts only | Ending them (A19t, B1) |
 | `Scheduler` | `src/scheduler/` choosing, `control::dispatch` committing | New attempts (offers) |
 | `Worker` | The attempt's worker, current enrollment, connection and boot | Its own attempt's progress, by events |
 | `Provider` | The provider that owns the sandbox the attempt is bound to | Suspend and resume |
@@ -1503,7 +1525,7 @@ pub struct ReleaseSandbox { pub sandbox: String, pub keep_volume: bool }
 
 | # | From → To | Edge | Actor | Guard | Persisted |
 | --- | --- | --- | --- | --- | --- |
-| A1 | none → Offered | dispatch | Scheduler | Run `desired = run`, status `queued`, revision matches. No active attempt on the run. The run holds its role instance. A host: worker `active`, eligible, the allocation fits. A pool: provider `active`, the pool eligible. Authority generation current. | Control tx: `exec_attempts` row (`n = max + 1`; `worker_id` for a host, `provider_id` for a pool), `exec_allocations` provisional, `exec_outbox` Offer (host) or ReserveCapacity (pool), run `placing`, rev +1. Record: none (R5 writes `run retried`). |
+| A1 | none → Offered | dispatch | Scheduler | Run `desired = run`, status `queued`, revision matches. No active attempt on the run. The run holds its role instance. `Signer::writable` passes: a docket whose pen left holds the run with reason `pen_away` instead (S8). A host: worker `active`, eligible, the allocation fits. A pool: provider `active`, the pool eligible. Authority generation current. | Control tx: `exec_attempts` row (`n = max + 1`; `worker_id` for a host, `provider_id` for a pool), `exec_allocations` provisional, `exec_outbox` Offer (host) or ReserveCapacity (pool), run `placing`, rev +1. Record: none (R5 writes `run retried`). |
 | A2 | Offered → Reserved | `Reserved` (host) or `CapacityReserved` (pool) | Worker, Provider | Worker: offer TTL not passed on its monotonic clock, same boot; slots free counting unmanaged load; workspace lock free. Provider: names a sandbox it owns. Control: offer ID and attempt match, phase `offered`. | Journal first (host): reservation and lock. Control tx: phase, allocation claimed. Pool: the sandbox's `exec_workers` row is upserted under its derived ID (§10.3) and becomes the attempt's `worker_id`. |
 | A3 | Offered, Reserved or Preparing → Ended (`not_started`) | `Declined`, `CapacityDeclined`, `ReleaseOffer` confirmed, a `Void` verdict, a new boot, or revocation | Worker, Provider, Observer | Nothing was created: no Bind was issued for the attempt. Positive only: elapsed time alone never ends it, except for a revoked worker. | Journal: reservation `void` and lock released. Control tx: allocation released, run requeued (R4). |
 | A4 | Reserved → Preparing | `Preparing` | Worker | Reservation `held`. | Journal: lease. Control tx: phase. |
@@ -1514,19 +1536,20 @@ pub struct ReleaseSandbox { pub sandbox: String, pub keep_volume: bool }
 | A8 | Starting → Ended (`not_started`) | `NotCreated` for spawn 2 | Worker | Definite non-creation. | Control tx: allocation released. Record: `run ended`; a docket made by this run also gets a note and `set dropped` (as `start.rs:146–154` does now). |
 | A9 | Starting → Unknown | `CreateUncertain`, or a crash finding a journaled intent with no receipt and partial coverage | Worker, Observer | | Control tx: phase, reason `create_unknown`. Record: `run uncertain`. |
 | A10 | Starting → Starting | issue Activate | Control | Under the hub lock and in the tx: docket open, unheld, writable (`Core::writable`, the pen trigger), run `desired = run`, attempt current, binding `pending` with a registered wrapper, generation current, worker `active`. | Control tx: `exec_activations` issued; outbox Activate. |
-| A11 | Starting → Running | `Started` | Worker | Worker: activation ID journaled, not consumed before, not expired, the registered wrapper's pane matches the binding; consumes it durably, then releases the task. Control: activation issued for this binding and not fenced. | Journal: consumption. Control tx: phase, binding `live`, run `running`. Record: `claim` with run fields; `set in_progress` if `todo`; the prompt's `note` (as `start.rs:160–165`). |
-| A12 | Starting → Ended (`not_started`) | `ActivationRefused`, or the wrapper never registered and the pane is closed with proof | Worker | Activation never consumed (journal). | Control tx: binding `released`. Record: `run ended`, and as A8 for a docket made by this run. |
+| A11 | Starting → Running | `Started` | Worker | Worker: activation ID journaled, not consumed before, not expired, the registered wrapper's pane matches the binding; consumes it durably, then releases the task. Control: activation issued for this binding and not fenced. | Journal: consumption. Control tx (embedded: committed by the `/exec` handler, with `agents::adopt`, before the wrapper execs, B2): phase, binding `live`, run `running`. Record: `claim` with run fields; `set in_progress` if `todo`; the prompt's `note` (as `start.rs:160–165`). |
+| A12 | Starting → Ended (`not_started`) | `ActivationRefused`; `WrapperGone` (the registered wrapper's process is gone, or the activation expired unconsumed; the pane closed with proof, B4); or the wrapper never registered and the pane is closed with proof | Worker | Activation never consumed (journal). | Control tx: binding `released`. Record: `run ended`, and as A8 for a docket made by this run. |
 | A13 | Starting → Ended (`failed`) | `ExecFailed` | Worker | Activation consumed, exec failed. | Control tx: binding `released`. Record: `run ended`. |
 | A14 | Running → Waiting | `Waiting` | Worker | Positive status `blocked` held for `review::panes::BLOCKED_HOLD`, or a hook's question. | Control tx: phase, reason. Record: the `observed blocked` entry `agents::status` already writes. |
 | A15 | Waiting → Running | `Resumed` | Worker | Positive status after the answer. A typed reply alone isn't proof (WH-FLEET §6). | Control tx: phase. |
 | A16 | Running or Waiting → Suspended | `Suspended`, or the provider's `SandboxSuspended` | Worker, Provider | Volume kept. **[Yard 2]** | Control tx: phase; slot released, workspace lock kept. Record: `run suspended`. |
 | A17 | Suspended → Running or Waiting | `Woken`, plus inventory showing the binding live, same block and correlation | Worker | Reconciled on the sandbox worker's new boot (Yard's block IDs survive a restore). The provider's `SandboxResumed` alone only updates the observation. | Control tx: phase; slot charged again. Record: `run resumed`. |
-| A18 | Running, Waiting or Suspended → Finishing | `Finishing` | Worker | The process ended. | Control tx: phase. |
-| A19 | Running, Waiting or Finishing → Ended (`exited`, `completed`, `failed`) | `Ended` with a receipt | Worker | Receipt verifies under the worker's key, names this attempt and generation, `events_through` is contiguous. `desired = run`. `completed` needs the role's required outputs (M4). | Control tx: binding `released`; allocations released by the receipt's `workspace`; `exec_receipts` `admitted`; run `ended` (R6). Record: `release`, then `run ended` (receipt as a blob), then today's status rule (`agents::release_as`: the last agent on an ordinary docket sets it done). |
+| A18 | Running, Waiting or Suspended → Finishing | `Finishing` | Worker | Remote attempts only (B1). The process ended. | Control tx: phase. |
+| A19 | Running, Waiting or Finishing → Ended (`exited`, `completed`, `failed`) | `Ended` with a receipt | Worker | Remote attempts only (B1). Receipt verifies under the worker's key, names this attempt and generation, `events_through` is contiguous. `desired = run`. `completed` needs the role's required outputs (M4). | Control tx: binding `released`; allocations released by the receipt's `workspace`; `exec_receipts` `admitted`; run `ended` (R6). Record: `release`, then `run ended` (receipt as a blob), then today's status rule (`agents::release_as`: the last agent on an ordinary docket sets it done). |
+| A19t | Running, Waiting, Suspended, Stopping or Unknown → Ended (`exited`; `canceled` when `desired = cancel`) | the tracker's release | Tracker | Embedded, basic and attached attempts only (B1). The tracker's `Grace` is over (the mirror showed the pane `Seen::Gone` for the whole grace, M0), or a hook, `wh leave` or `wh join` released the pane (§7.3). | One `Core::commit`, as the release: binding `released`; allocations released; `exec_receipts` `admitted` with the worker's receipt if one is in, else an `observed_exit` receipt from `worker::ReceiptSigner`; run `ended` (R6); outbox `Settle` for a dispatched attempt (attached and basic ones hold nothing at a worker). Record: `release`, then `run ended`, then `agents::release_as`'s status rule. |
 | A20 | any non-terminal but Stopping and Quarantined → Stopping | cancel | Owner, Controller | The cancel commits first (§4.4). A second cancel on Stopping is a no-op (200). Quarantined is resolved by A27. | Control tx: run `desired = cancel`, rev +1; no Activate issued after this; outbox Cancel on the control lane. Record: `run cancel-requested`. |
 | A20a | Stopping → Stopping | `Bound`, `Registered`, `Started`, `Waiting`, `Resumed`, `Suspended`, `Woken`, `Finishing` | Worker | Progress that was already under way when the cancel committed. | Control tx: kept as evidence; binding facts recorded (a `Started` makes it `live`, so the stop can be proven). No Activate. Record: a `Started` writes the `claim` (an agent did start), so A21's `release` closes it. |
 | A20b | Stopping → Stopping | `Ended` with a receipt | Worker | The cancel committed first (§4.4). | Control tx: `exec_receipts` `late`, its blob kept. Record: none. |
-| A21 | Stopping → Ended (`canceled`) | `Stopped` | Worker | `never_started`, or `process_gone` with a workspace disposition. A deadline never proves an exit. | Control tx: binding `released`, allocations released, late receipts in `AttemptEnd.late`. Record: `release` if claimed, then `run ended`. |
+| A21 | Stopping → Ended (`canceled`) | `Stopped` | Worker | `never_started` (embedded or remote), or, for a remote attempt, `process_gone` with a workspace disposition (an embedded one that ran ends through A19t, B1). A deadline never proves an exit. | Control tx: binding `released`, allocations released, late receipts in `AttemptEnd.late`. Record: `release` if claimed, then `run ended`. |
 | A22 | Starting, Running, Waiting, Suspended, Finishing or Stopping → Unknown | reconcile | Observer | Only on positive grounds: the worker reports uncertainty; a new boot's inventory can't confirm the binding (partial coverage); a stream gap that can't be filled; the worker is revoked with live work; `SandboxGone` without its volume. A sleeping laptop stays in phase with observation `unreachable` **[decided here]**. | Control tx: phase, reason; prior phase kept in `exec_attempts.prior_phase`. Record: `run uncertain`. |
 | A23 | Unknown → prior phase | reconcile | Observer | Complete coverage shows the binding live with its correlation and generation. From a prior phase of Starting: a pending binding whose registered wrapper's pane is present, with no activation issued. | Control tx. Record: `run reconciled`. |
 | A24 | Unknown → Ended (`not_started`) | reconcile | Observer | The journal proves the activation unconsumed (or never issued), and the pane is absent under complete coverage or closed by the worker. | Control tx. Record: `run ended`. |
@@ -1534,7 +1557,13 @@ pub struct ReleaseSandbox { pub sandbox: String, pub keep_volume: bool }
 | A26 | any non-terminal → Quarantined | conflict | Observer | Contradictory evidence: two panes with one correlation, a stream conflict, a duplicate runtime instance, a cloned worker key, a `Started` for an activation the control plane never issued. | Control tx; the worker stops new launches on that runtime. Record: `run quarantined`. An attempt already Ended doesn't move: the conflict is kept in `exec_events` (`conflict`) and its stream stops. |
 | A27 | Quarantined → Ended (`lost`, `canceled`) | resolve | Owner | Stop or isolation proof: pane closed, or worker revoked and its runtime instance fenced. | Control tx with the owner's reason. Record: `release` if claimed, `run ended` with `by`. |
 | A28 | Unknown or Quarantined → Ended (`superseded`) | retry with `supersede` | Owner | Not for a `writable` workspace until its lock is released with proof. | Control tx: the new attempt is A1 in the same transaction. Record: `release` if claimed, `run ended`, then R5's `run retried`. |
-| A29 | Running or Waiting → the same | `Rebound` | Worker | A new agent session in the same pane (`clear`, `resume`, `fork`). | Control tx: binding generation +1; older run tokens revoked. Record: the `claim` `agents::hook` already writes. |
+| A29 | Running or Waiting → the same | `Rebound` (remote), or `agents::hook`'s `SessionStart` (embedded) | Worker, Tracker | Only a resume of the binding's **own** session (B3). `clear`, a fork, or a resume of another session ends the attempt instead (A19t, `new_session`). | Control tx: binding generation +1; older run tokens revoked. Record: the `claim` `agents::hook` already writes. |
+
+| A30 | none → Starting | dispatch to a basic host | Control | `Placement::Basic`, not an enrolled runtime (S10); the docket checks of A1. No offer: there's no worker to reserve (S3). | Control tx: attempt with the basic pseudo-worker, run `starting`. |
+| A31 | Starting → Running | M0's `Created` | Control | A basic attempt's create returned its identity (S3). M0's other outcomes take A8 and A9 (actor Control). | Control tx: binding `live`. Record: the `claim` `start.rs` writes, with run fields. |
+| A32 | none → Running | attach | Control | `wh join`, or Review or Build recording the pane it opened (S2, S3). No create, no activation. | In the same commit as the claim: run, attempt, binding (`live`, `activation: not_required`). Record: the one `claim`, with run fields. |
+
+The generated `step()` test accepts A30–A32 and A19t with their actors (S3).
 
 Every transition edge not in this table is refused. In particular: nothing leaves `Ended`; `Offered` can't jump to `Running`; a `Started` for an activation the control plane didn't issue is a conflict (A26), never a start.
 
@@ -1542,7 +1571,7 @@ Every transition edge not in this table is refused. In particular: nothing leave
 
 | Event | Stream | Handled by |
 | --- | --- | --- |
-| `Hook` | attempt | `agents::hook` through the control plane (§10.7): `claim`, `turn`, prompt `note` as today. A hook from a pane that isn't the binding's is refused. |
+| `Hook` | attempt | Remote attempts only: `control::live::hook`, keyed by binding (B6, §10.7), writing the `claim`, `turn` and prompt `note` `agents::hook` would. An embedded pane's hooks reach `agents::hook` directly, as today, and never travel as events. A hook from a pane that isn't the binding's is refused. |
 | `Delivered` | attempt | `exec_deliveries` state; the composer and Inbox see the disposition. |
 | `Drained` | principal | `exec_workers.state`, `exec_audit`. |
 | `CommandRejected` | principal | The command's row in `exec_outbox` becomes `void`; an attempt it named goes to Inspect. |
@@ -1621,7 +1650,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS exec_workers_sandbox ON exec_workers(provider_
 
 CREATE TABLE IF NOT EXISTS exec_runtimes (  -- one driver per runtime installation (I06)
   runtime TEXT NOT NULL CHECK (runtime = 'rex'),  -- Rex only (§1)
-  instance TEXT NOT NULL,                  -- RuntimeCap::instance
+  instance TEXT NOT NULL,                  -- RuntimeCap::instance: Rex's server.status.host_id (B5)
   worker_id TEXT NOT NULL REFERENCES exec_workers(worker_id),
   seen_at TEXT NOT NULL,
   PRIMARY KEY (runtime, instance)
@@ -1874,16 +1903,29 @@ COMMIT;
 
 ```sql
 CREATE TABLE IF NOT EXISTS wj_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
-  -- control_id, control_key (pinned fingerprint), worker_id, enrollment, boot_id, endpoint
+  -- boot_id; per control plane (S9): control.<id>.key (pinned fingerprint), .worker_id, .enrollment, .endpoint
+-- Every table below names its control plane (`control`): a worker linked to two
+-- (the laptop in M2, S9) arbitrates slots and workspace locks across both.
 CREATE TABLE IF NOT EXISTS wj_commands (   -- every command applied: re-delivery returns this
-  command_id TEXT PRIMARY KEY,
-  cmd_seq INTEGER NOT NULL UNIQUE,
+  control TEXT NOT NULL,
+  command_id TEXT NOT NULL,
+  cmd_seq INTEGER NOT NULL,
   type TEXT NOT NULL,
-  disposition TEXT NOT NULL,               -- applied | rejected | expired
-  at TEXT NOT NULL
+  disposition TEXT NOT NULL,               -- accepted | rejected | expired (S4: journaled is accepted)
+  at TEXT NOT NULL,
+  PRIMARY KEY (control, command_id),
+  UNIQUE (control, cmd_seq)
+);
+CREATE TABLE IF NOT EXISTS wj_fences (     -- S4: a Cancel for an attempt not seen yet declines its later Offer
+  control TEXT NOT NULL,
+  run_id TEXT NOT NULL,
+  n INTEGER NOT NULL,
+  at TEXT NOT NULL,
+  PRIMARY KEY (control, run_id, n)
 );
 CREATE TABLE IF NOT EXISTS wj_reservations (
   offer_id TEXT PRIMARY KEY,
+  control TEXT NOT NULL,
   run_id TEXT NOT NULL,
   n INTEGER NOT NULL,
   slots INTEGER NOT NULL,
@@ -1891,12 +1933,13 @@ CREATE TABLE IF NOT EXISTS wj_reservations (
   boot_id TEXT NOT NULL,
   lease_until_mono_ms INTEGER NOT NULL,    -- this boot's monotonic clock
   state TEXT NOT NULL,                     -- held | preparing | launched | released | void
-  UNIQUE (run_id, n)
+  UNIQUE (control, run_id, n)
 );
 -- One live writer per mutable workspace, enforced locally too.
 CREATE UNIQUE INDEX IF NOT EXISTS wj_lock ON wj_reservations(workspace_key)
   WHERE workspace_key IS NOT NULL AND workspace_key NOT LIKE 'folder:%' AND state IN ('held', 'preparing', 'launched');
 CREATE TABLE IF NOT EXISTS wj_launches (
+  control TEXT NOT NULL,
   binding_id TEXT NOT NULL,
   spawn INTEGER NOT NULL,
   run_id TEXT NOT NULL,
@@ -1924,7 +1967,7 @@ CREATE TABLE IF NOT EXISTS wj_activations (
   deadline_mono_ms INTEGER NOT NULL,
   received_at TEXT NOT NULL,
   consumed_at TEXT,                        -- committed before the wrapper gets anything
-  exec TEXT,                               -- started | failed
+  exec TEXT,                               -- started | failed | refused (B2: canceled before exec)
   exec_why TEXT
 );
 CREATE TABLE IF NOT EXISTS wj_deliveries (
@@ -1935,6 +1978,7 @@ CREATE TABLE IF NOT EXISTS wj_deliveries (
   disposition TEXT                         -- JSON; NULL after a crash mid-type means uncertain
 );
 CREATE TABLE IF NOT EXISTS wj_events (     -- the durable outbox
+  control TEXT NOT NULL,
   stream TEXT NOT NULL,
   seq INTEGER NOT NULL,
   event_id TEXT NOT NULL UNIQUE,
@@ -1942,12 +1986,14 @@ CREATE TABLE IF NOT EXISTS wj_events (     -- the durable outbox
   digest TEXT NOT NULL,
   bytes TEXT NOT NULL,
   acked INTEGER NOT NULL DEFAULT 0,
-  PRIMARY KEY (stream, seq)
+  PRIMARY KEY (control, stream, seq)
 );
 CREATE TABLE IF NOT EXISTS wj_cursors (
-  stream TEXT PRIMARY KEY,
+  control TEXT NOT NULL,
+  stream TEXT NOT NULL,
   next_seq INTEGER NOT NULL,
-  acked INTEGER NOT NULL DEFAULT 0
+  acked INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (control, stream)
 );
 ```
 
@@ -1962,8 +2008,8 @@ All control-plane writes happen under the hub lock (`Shared::lock`, `src/hub.rs:
 | 1 | **Accept** | `control::accept::submit(shared, principal, req)` | 1. Look up `exec_requests (principal, request_id)`: same digest → return the stored response (replay); other digest → `request_conflict`. 2. Recheck, reading inside the tx: the docket exists, `is_open()`, no `hold`, `Core::writable` (no `pen_away`), the role instance free (or `supersede` names its live run, which goes to Stopping and gives up the role here). A shared docket is accepted with no record entries (§6.4). 3. New docket: `Tx::next_docket`, then the signed `open`. 4. Insert `exec_runs` (rev 1, `queued`, the next ordinal) and `exec_requests` with the response bytes. 5. Append `run requested`. | Parsed-state cache, `docket` event, wake the dispatcher. |
 | 2 | **Dispatch** | `control::dispatch::place(core, run)` | Revision and authority recheck; `scheduler::choose` (pure, in memory); insert `exec_attempts` (A1), `exec_allocations` provisional, `exec_outbox` Offer; run `placing`. | Wake the worker's link (embedded: a channel; remote: answer its waiting exchange). |
 | 3a | **Worker reserve** | `worker::journal::reserve(offer)` | Journal tx: check the TTL on the monotonic clock and this boot; insert `wj_reservations` (the `wj_lock` index is the workspace lock); append `Reserved` to `wj_events`. A storage error is a decline. | Send on the next exchange. |
-| 3b | **Worker activate** | `worker::activate::consume(correlation)` | Journal tx: `wj_activations.consumed_at` for an activation received this boot, unexpired, binding matching the registered wrapper. Then, separately, the wrapper's exec report: `exec` plus `Started` in `wj_events`. | Hand the Launch to the wrapper only after the first commit. |
-| 4 | **Admit** | `control::admit::batch(core, principal, events)` | Per event in stream order: verify principal, session, generation, sequence; `exec_events` row; the transition (`execution::transition::step`, for transition events) or its handler (§4.2's other events) against the attempt's revision; a refused one is stored `refused` and the cursor moves on; only a database error stops the batch; attempt, run, binding, allocation rows; receipt blob and `exec_receipts`; the record entries the edge names (§6); follow-up commands into `exec_outbox`. | Memory fold (`memory::after_append`, a no-op for these kinds), `docket` events, in-memory tracker updates (`agents::adopt`), wake the dispatcher. |
+| 3b | **Worker activate** | `worker::activate::consume(correlation)`, then the `/exec` handler | Journal tx: `wj_activations.consumed_at` for an activation received this boot, unexpired, binding matching the registered wrapper. Then, separately, the wrapper's exec report: `exec: started` (and `Started` in `wj_events` on a remote link). | The Launch goes to the wrapper only after the first commit. Embedded (B2): after the second, the handler lets go of the journal, commits A11 and `agents::adopt` under the hub lock (`control::admit::started_embedded`), and only then answers the wrapper, which only then execs. |
+| 4 | **Admit** | `control::admit::batch(core, principal, events)` | Per event in stream order: verify principal, session, generation, sequence; `exec_events` row; the transition (`execution::transition::step`, for transition events) or its handler (§4.2's other events) against the attempt's revision; a refused one is stored `refused` and the cursor moves on; only a database error stops the batch; attempt, run, binding, allocation rows; receipt blob and `exec_receipts`; the record entries the edge names (§6); follow-up commands into `exec_outbox`. | Memory fold (`memory::after_append`, a no-op for these kinds), `docket` events, `control::live` updates for remote bindings (B6), wake the dispatcher. An embedded attempt's end isn't admitted here: the tracker's release commits it (A19t, B1). |
 | 5 | **Acknowledge** | `control::admit` then `exchange` reply | The reply reads `exec_cursors.committed` after the commit. A repeated `(stream, seq)` with the same digest returns its stored disposition; another digest stops that stream (`conflict`, A26). | Worker journal tx: `wj_events.acked`, then trim. |
 
 ### 5.5 Making `Store::append_folded` transaction-aware
@@ -2002,10 +2048,22 @@ impl Tx<'_> {
 }
 
 // src/hub.rs
-/// What `append_entry` checks and signs, without storing.
-pub struct Signer<'a> { keys: &'a mut Keyring, fleet: &'a crate::fleet::Identity, owner: &'a str }
-pub struct Staged { pub docket: String, pub kind: String, pub at: String, pub keyid: String,
-                    pub envelope: String, pub entry: Entry }
+/// What `append_entry` checks and signs, without storing (S1). It carries
+/// everything append_entry reads besides the store: a split borrow of Core.
+pub struct Signer<'a> {
+    keys: &'a mut Keyring,
+    fleet: &'a crate::fleet::Identity,
+    fleet_held: &'a Option<String>,         // checked by Tx::next_docket too
+    owner: &'a str,
+    team: Option<&'a crate::team::member::Team>, // aliases (shared-as) and shares
+    link: &'a crate::fleet::link::Link,     // peer_home, and the roster for pen_ok and reclaims
+    refused: Vec<Refusal>,                  // count_write calls, made after the transaction
+}
+pub struct Staged {
+    pub docket: String, pub kind: String, pub at: String, pub keyid: String,
+    pub envelope: String, pub entry: Entry,
+    pub stored: Option<Stored>,             // set by Tx::append_staged (S1)
+}
 
 impl Core {
     /// Several entries and other writes in one commit. First, outside any
@@ -2024,6 +2082,9 @@ impl Signer<'_> {
     /// anything is stored. A docket `tx.next_docket` just made is this hub's
     /// own and passes. Never makes a key: one `commit` didn't prepare is an error.
     pub fn sign(&mut self, tx: &Tx<'_>, docket: &str, kind: &str, who: &Who, body: Option<String>, data: Value, blobs: Vec<String>) -> Result<Staged>;
+    /// Accept's and A1's recheck (S1, S8): this hub writes `docket` now (its own,
+    /// or its pen is here; not a shared docket's alias elsewhere).
+    pub fn writable(&self, tx: &Tx<'_>, docket: &str) -> std::result::Result<(), Unwritable>;
 }
 
 impl Tx<'_> {
@@ -2032,7 +2093,9 @@ impl Tx<'_> {
 }
 ```
 
-`Core::append_entry` becomes `commit(&[who], |tx, s| tx.append_staged(&s.sign(tx, ..)?))` plus the same after-commit steps (`crate::memory::after_append`, the `docket` event). `fleet::link::new_key` stays before the store write, as now (`src/hub.rs:492–500`). Its behavior and every existing test stay the same. The pen check stays twice, as now: `pen_away` before signing, and `may_write` plus the `entries_pen` trigger inside the transaction.
+`Core::append_entry` becomes `commit(&[who], |tx, s| tx.append_staged(&s.sign(tx, ..)?))` plus the same after-commit steps (`crate::memory::after_append`, the `docket` event). `count_write` runs after the transaction, from `Signer::refused`, whether it committed or not (S1). `fleet::link::new_key` stays before the store write, as now (`src/hub.rs:492–500`). Its behavior and every existing test stay the same. The pen check stays twice, as now: `pen_away` before signing, and `may_write` plus the `entries_pen` trigger inside the transaction.
+
+**The tracker's writes in a transaction (S1).** M1-B owns the record-writing cores of `agents::release_as`, `release_only`, `claim_in` and `join`, as functions over `(&mut Tx, &mut Signer)` in `src/control/agent_tx.rs`, so a release and the attempt's end (A19t), or a join and its attached run (A32), commit together. M1-D switches `agents.rs`'s callers to them. `flush_turn` runs before the commit, as it runs before a release today.
 
 ### 5.6 Table classes (`src/fleet/tables.rs`)
 
@@ -2084,7 +2147,7 @@ All are written by the hub (`Who::Hub`, mark **witnessed**) in the same control 
 | --- | --- | --- | --- |
 | A new docket for a run | R1 | `open` (existing) | `run` |
 | Run requested | R1 | `observed` | `{what: "run", v: 1, event: "requested", run, alias, role, origin, spec: <spec_digest>, placement: <mode>}` |
-| Agent on the docket | A11 | `claim` (existing, `source: "wheelhouse"`; `join` for an attached run) | `run`, `attempt`, `binding`, `generation`, `worker` (label) |
+| Agent on the docket | A11, A31, A32 (one claim each) | `claim` (existing, `source: "wheelhouse"`; `join` for an attached run) | `run`, `attempt`, `binding`, `generation`, `worker` (label) |
 | Prompt it started with | A11 | `note` (existing, `Who::Owner`, `via: "prompt"`) | unchanged |
 | Under way | A11 | `set {status: in_progress}` (existing, only from `todo`) | unchanged |
 | Waiting on a person | A14 | `observed {what: "blocked"}` (existing, `agents::status`) | unchanged |
@@ -2092,8 +2155,8 @@ All are written by the hub (`Who::Hub`, mark **witnessed**) in the same control 
 | Cancel requested | A20, R2 | `observed` | `{…, event: "cancel-requested", run, by, reason}` |
 | Suspended, resumed | A16, A17 | `observed` | `{…, event: "suspended" \| "resumed", run, attempt, worker}` |
 | Uncertain, reconciled, quarantined | A9, A22, A23, A26 | `observed` | `{…, event, run, attempt, reason}` |
-| Agent left | A19, and A21, A25, A27, A28 if claimed | `release` (existing) | `run`, `attempt` |
-| Attempt or run ended | A8, A12, A13, A19, A21, A24, A25, A27, A28, R2 | `observed` | `{…, event: "ended", run, attempt, outcome, reason, exit}`; `blobs: [receipt]` when there is one |
+| Agent left | A19, A19t (the tracker's own release, B1), and A21, A25, A27, A28 if claimed | `release` (existing) | `run`, `attempt` |
+| Attempt or run ended | A8, A12, A13, A19, A19t, A21, A24, A25, A27, A28, R2 | `observed` | `{…, event: "ended", run, attempt, outcome, reason, exit}`; `blobs: [receipt]` when there is one |
 | A docket made for a run that never started | A8, A12 | `note` and `set {status: dropped}` (existing, as `start.rs:146–154`) | unchanged |
 
 Ordering inside one transaction: `release` before `observed ended`, then the status `set` from `agents::release_as`. Order never depends on clock time.
@@ -2111,7 +2174,8 @@ A run on a shared docket (`team.shares(docket)`) keeps its run rows locally but 
 ### 6.5 Fixtures and views
 
 - `tests/fixtures/execution/v1/record.json` holds every `observed run` data shape and the enriched `claim` and `release`. A test folds them with `fold::fold` and asserts the state equals the fold of the same entries without the new fields (the fold ignores them).
-- `diffs.rs` `label_of` and the timeline learn `what: "run"` labels ("Run D-12/r2 requested", "… ended: exited"). The compact timeline hides `requested` when the run's `claim` follows, so a local start looks as it does today. The record view shows everything.
+- Run milestones are on the record, rendered compactly (S7): `diffs.rs` `label_of`, the timeline and the CLI's record view (`wh show`; the review's "`wh log`" is `wh show`, since there's no `wh log`) show one short line each ("Run D-12/r2 requested", "… ended: exited"). M1-E owns it.
+- Run milestones aren't work (S7): `agents::never_work` (`src/agents.rs:390`) counts `observed` with `what: "run"` as quiet, like `blocked` and `error`, so `wh leave` still drops an empty pane docket.
 
 ## 7. Dispatcher and surfaces
 
@@ -2131,6 +2195,8 @@ pub fn submit(shared: &Shared, by: &Submitter, req: RunRequest, origin: Origin, 
 
 /// For callers that need a pane back (the legacy start route, Review, Build):
 /// wait until the attempt is Running, Ended, or Unknown, or the timeout passes.
+/// Waits on the run's `tokio::sync::watch` channel, which each commit that
+/// changes the run notifies (S6); never polls under the hub lock.
 pub async fn until_bound(shared: &Shared, run: RunId, timeout: Duration) -> Bound;
 
 pub enum Bound {
@@ -2152,41 +2218,60 @@ pub struct PolicyInput {
 }
 ```
 
-The effective policy that `submit` stores in `exec_runs.policy` is `PolicyInput` plus what the control plane adds: the resolved argv (`start::program`, `start::prompt_args`, `review::agentcli::agent_path` for `PATH`, the runtime's `unset` list from `start.rs:116–121`), the code source, and the resource ceiling.
+The effective policy that `submit` stores in `exec_runs.policy` is `PolicyInput` plus what the control plane adds: the resolved argv (`start::program`, `start::prompt_args`, the runtime's `unset` list from `start.rs:116–121`), the code source, and the resource ceiling. `PATH` isn't policy: the worker adds its own login shell's when it builds the Launch (S6), so nothing heavy runs under the hub lock.
 
 ### 7.2 Surfaces
 
 | Surface | Today (`3cea05b`) | M1 | What the old caller gets |
 | --- | --- | --- | --- |
 | `wh start` (`src/main.rs:726`) | `POST /api/agents/start` | The CLI makes a request ID per invocation and sends it as `x-wh-request-id`. Same body. | The same line it prints today. On `outcome_unknown` (502) it prints the request ID and `wh run show <alias>`, and exits 3. |
-| `POST /api/agents/start` (`src/server.rs:2165` → `start::start`) | Validates, opens, sends the task, adopts, claims | `start::start` becomes an adapter: the legacy body → `RunRequest` (normalized as vector A), `submit`, then `until_bound` for up to 45 s. With no `x-wh-request-id`, the server makes one: no replay across separate requests, as WH-FLEET §4 says. | **200** `{docket, block, pane, others}` as today, plus `run`, `attempt`, `request_id` (additive), only once bound. Refusals: **400** `{error}` as today, plus `code`. Unknown or not bound in time: **502** `{error, code: "outcome_unknown", docket, run, request_id}`; never an invented pane. |
+| `POST /api/agents/start` (`src/server.rs:2165` → `start::start`) | Validates, opens, sends the task, adopts, claims | `start::start` becomes an adapter: the legacy body → `RunRequest` (normalized as vector A, the path canonicalized before the accept transaction, S6), `submit`, then `until_bound` for up to 45 s. With no `x-wh-request-id`, the server makes one: no replay across separate requests, as WH-FLEET §4 says. No new prompt-length refusal: today's limits stay (S7). | **200** `{docket, block, pane, others}` as today, plus `run`, `attempt`, `request_id` (additive), only once bound. Refusals: **400** `{error}` as today, plus `code`. Unknown or not bound in time: **502** `{error, code: "outcome_unknown", docket, run, request_id}`; never an invented pane. |
 | Composer `/task` (`server.rs:1268` `compose` → `Command::Task`) | Returns the prompt; the app opens Add an agent, which posts to the start route | Unchanged: the start goes through the row above. | Unchanged. |
 | Composer `@agent`, `/ask`, `/decide`, notes | Input to existing panes, or the record | Not creation. `send_to` stays; in M2 a managed pane on another worker gets a `Deliver` by binding (§10.6). | Unchanged. |
-| `wh join` (`main.rs:806` → `/api/join` → `agents::join`, `src/agents.rs:438`) | Claims the running pane for a docket | **Attaches, never allocates.** No create, wrapper or activation. A pane with a live binding of another run is refused: 409 `binding_managed` ("this pane is D-12/r2's"). Otherwise `agents::join` runs as today and, in the same transaction, makes an `origin: join` run whose attempt starts in Running with `activation: not_required` and a binding of the existing pane **[decided here]**. Its `claim` (`source: "join"`) gets the run fields; nothing else is added to the record. | Same JSON. |
-| Review reviewer (`src/review/rounds.rs:783`) and checker (`:1117`) via `review::panes::open` | `rt.open`, `adopt`, settle, `panes::deliver` | `review::panes::open_in` (`src/review/panes.rs:69`) calls `submit` with `origin: review`, role `reviewer` (instance `review:<repo>#<pr>/r<round>/<name>`) or `checker` (`…/r<round>/check`), `WorkspaceSpec::Folder` (the worktree Review already prepared), `LaunchInput::Argv(l.argv)`, `deliver_after_ready: false`, then `until_bound`. | `runtime::Created`, the type it returns now. `adopt`, `expect` and `panes::deliver` stay; the binding is what adoption checks first. |
-| Build roles (`open_role`, `src/build/steps.rs:342`, which opens at `:373`; called from `:444`, `:948–949`, `src/build/address.rs:460`, `src/build/prereview.rs:67`) | Close any pane with the label, `panes::open_in`, adopt, claim, settle, deliver | Same as Review with `origin: build`, instance `build:<docket>/<role>`, and `supersede` set to the role's live run. That replaces the label-based close at `steps.rs:368–371`: the old run gives up the role (`holds_role = 0`), its attempt goes to Stopping, and its worker closes the pane. | `runtime::Created`. |
-| `--host rex:<h>` (`start.rs` remote branch) | `rt.open` on that host, the brief in the prompt | `Placement::Basic`: worker kind `basic`, one `exec_workers` row per host id (`basic:rex:studio`), created on first use. No journal and no wrapper (there's no `wh` there): the attempt goes from Starting to Running on M0's `Created` outcome, and `prompt_elsewhere` is kept. M0's three outcomes still apply. | As the start row above. |
+| `wh join` (`main.rs:806` → `/api/join` → `agents::join`, `src/agents.rs:438`) | Claims the running pane for a docket | **Attaches, never allocates.** No create, wrapper or activation. `agents::join` runs as today and, in the same commit, records an `origin: join` run born Running (A32), `activation: not_required`, with a binding of the existing pane; its `claim` (`source: "join"`) gets the run fields. A pane bound to a dispatched run is refused: 409 `binding_managed` ("this pane is D-12/r2's"). A join binding is exempt: a second `wh join` ends the old join run (`exited`, `joined_elsewhere`) in the join's own commit, so moving a pane between dockets works as today (B3). | Same JSON. |
+| `wh leave` (`/api/leave` → `agents::leave`, `src/agents.rs:479`) | Releases the pane; it gets a docket of its own | From a managed pane, the leave ends the attempt (`exited`, `left`) in the same commit (A19t). The pane goes unmanaged and gets its own docket as today (B3). Run milestones don't count as work, so `never_work` still drops an empty pane docket (S7). | Same JSON. |
+| An agent's own `/clear`, a fork, or a resume of another session (`agents::hook` `SessionStart`) | Releases the pane from its docket, opens or resumes another | In a managed pane, the attempt ends (`exited`, `new_session`) in the same commit as the tracker's release (A19t). The pane goes unmanaged and the tracker moves it as today (`resumed_docket`, `open_for`) (B3). A resume of the binding's own session keeps the attempt and raises the binding's generation (A29). | Unchanged. |
+| Review reviewer (`src/review/rounds.rs:783`) and checker (`:1117`) via `review::panes::open` | `rt.open`, `adopt`, settle, `panes::deliver` | **Unchanged launch** (S2). In the same commit as Review's own `claim` (one claim, not two), an attached run is recorded: `origin: review`, role `reviewer` (instance `review:<repo>#<pr>/r<round>/<name>`) or `checker` (`…/r<round>/check`), born Running (A32), `activation: not_required`. A close of its pane (`panes::close`) ends the run through the tracker (B1). Dispatch and the wrapper for Review are M4. | `runtime::Created`, as now. |
+| Build roles (`open_role`, `src/build/steps.rs:342`, which opens at `:373`; called from `:444`, `:948–949`, `src/build/address.rs:460`, `src/build/prereview.rs:67`) | Close any pane with the label, `panes::open_in`, adopt, claim, settle, deliver | **Unchanged launch** (S2), with an attached run (`origin: build`, instance `build:<docket>/<role>`) recorded in the claim's commit, as for Review. Its label-based close (`steps.rs:368–371`) stays: recording the new run gives up the old run's role in the same commit (`holds_role = 0`), and the old run ends when the tracker lets its pane go (B1). Dispatch and the wrapper for Build are M4. | `runtime::Created`. |
+| `--host rex:<h>` (`start.rs` remote branch) | `rt.open` on that host, the brief in the prompt | `Placement::Basic`: worker kind `basic`, one `exec_workers` row per host id (`basic:rex:studio`), created on first use. No journal and no wrapper (there's no `wh` there). The attempt is born Starting (A30) and goes Running on M0's `Created` outcome (A31); M0's other two outcomes take A8 and A9. `prompt_elsewhere` is kept. Refused with 409 `runtime_enrolled` when the host's `host_id` (from `rex hosts list`) is an enrolled worker's runtime instance: one driver per Rex (S10). | As the start row above. |
 | Herdr: `--host herdr:<m>`, a local start when `runtime::spawn_kind()` is Herdr, Review or Build on such a Mac | `start::start` and `panes::open_in` on Herdr | **Untouched** (Rex only, §1). `start::start` sends these to its M0-fixed body, kept as `start::legacy`; `review::panes::open_in` keeps its direct `rt.open` when the spawn runtime is Herdr. No run, attempt or binding; M0's guarantees still hold there. | Exactly today's. `POST /api/v1/runs` refuses them: 422 `invalid_spec` ("Fleet v2 runs agents in Rex only"). |
 | `POST /api/v1/runs`, `wh run start` | New | Native (§9). | 202. |
 | `POST /api/dockets` (`server.rs:663`), Build's `start_from` (`steps.rs:60`) | Open dockets with no agent | Not runs. Unchanged. | Unchanged. |
 
-A grep for `rt.open(`, `panes::open`, `open_in(` and `open_role(` on the M1 head must find only the dispatcher's worker path, these call sites, and the two Herdr legacy branches named above (WH-FLEET §9 asks for the search).
+A grep for `rt.open(`, `panes::open`, `open_in(` and `open_role(` on the M1 head must find only the dispatcher's worker path, Review's and Build's unchanged launch sites (S2), and the two Herdr legacy branches named above (WH-FLEET §9 asks for the search).
 
-### 7.3 Panes nobody started through Wheelhouse
+### 7.3 Panes, hooks, and the one owner of "the agent left"
 
-Auto-adoption stays for unmanaged panes. `agents::reconcile_one` (`src/agents.rs:162`) for a pane it doesn't track checks, in this order:
+**One owner (B1).** For an embedded attempt, M0's tracker decides that an agent left. `agents::judge` runs its `Grace` only while the mirror shows the pane `Seen::Gone`, and `agents::tick` releases it once the grace is over (M0, `src/agents.rs`). That release ends the attempt in the same `Core::commit` (A19t): the `release`, the `run ended` entry, and `agents::release_as`'s status rule. The receipt is the worker's if one is in. Otherwise it's an `observed_exit` receipt that the worker's key signs on request, through `worker::ReceiptSigner`: a lock-free handle on the key, with no journal read under the hub lock. A `Settle` command then tells the worker to free its reservation and lock. The worker never writes record entries for a pane the tracker owns, and never sends `Finishing`, `Ended`, or an exit's `Stopped` for one. A remote attempt (M2) has no tracker entry on the control plane (B6): its worker's events drive A18–A21.
 
-1. The pane's binding. On a hub that runs the control plane: `control::bindings::by_block(core, block)`, a binding in `pending`, `live` or `stale`; adopt into its run's docket (no new docket). On a hub whose embedded worker's control plane is remote (the laptop in M2, §11): `worker::journal::live_block(block)`, a launch in the worker journal that isn't void; then skip the pane entirely, since it belongs to a run on the other Mac and this hub writes nothing for it. Either way a `pending` one is skipped until activation: its pane runs the wrapper and isn't an agent yet (`Pane::is_agent` is false for `wh`).
-2. `review::pane_docket`, then `build::pane_docket`, as today.
-3. `open_for`, as today: a new docket for a pane you opened by hand.
+| What ends an embedded attempt | Tracker path | Outcome, reason |
+| --- | --- | --- |
+| The pane closed, or the agent exited, past the grace | `tick` → `release` | `exited`, `pane_closed` or `agent_exited` (`canceled` when `desired = cancel`) |
+| `/clear`, a fork, or a resume of another session | `agents::hook` `SessionStart` → `release` or `release_as` | `exited`, `new_session` (B3) |
+| `wh leave` | `agents::leave` → `release_only` | `exited`, `left` (B3) |
+| A second `wh join` of a join run | `agents::join` → `release_as` | `exited`, `joined_elsewhere` (B3) |
+| Review or Build closed its pane | `panes::close`, then `tick` | `exited`, `pane_closed` (S2) |
 
-Herdr terminals never have bindings, so they always take steps 2 and 3, exactly as today.
+**Adopted before the agent runs (B2).** On the embedded worker, the local endpoint's `/exec` handler commits A11 before it answers the wrapper: the `claim`, `set in_progress`, the prompt's `note`, and `agents::adopt` with `pending_prompt`, in one `Core::commit`. The wrapper calls `execvp` only after that answer (§8.3 step 5). So the agent's first hook always finds its pane tracked on its run's docket. Also:
 
-Hooks keep working. `agents::hook` `SessionStart` for a managed pane writes its `claim` as today; `clear`, `resume` and `fork` also raise the binding's generation (A29).
+- `agents::hook` looks for a binding on the block first (`control::bindings::by_block`). A block with a binding is never given a docket of its own.
+- After a restart, `agents::load` takes a live binding's docket over any claim with a session. Today a claim with a session wins (`src/agents.rs:113–116`), which would let a stray docket win.
+- M0's stray-docket cleanup stays (M0 `start::settle`, `src/start.rs:276–285`), and A11 runs the same cleanup.
+- A test sends `SessionStart` and `UserPromptSubmit` before `Started` is admitted, and checks there's one docket.
+
+**Panes nobody started through Wheelhouse.** Auto-adoption stays. For a pane it doesn't track, `agents::reconcile_one` (`src/agents.rs:162`) checks, in order:
+
+1. Its binding, as above: adopt into the run's docket. A `pending` one is skipped until activation: the wrapper isn't an agent (`Pane::is_agent` is false for `wh`).
+2. On a Mac whose worker serves a remote control plane too (the laptop in M2), the worker's partition set (B6, §11): skip the pane entirely.
+3. `review::pane_docket`, then `build::pane_docket`, then `open_for`, as today.
+
+Herdr terminals never have bindings, so they always take step 3, exactly as today.
+
+**Remote bindings (B6).** On the control plane, a binding on a remote worker never enters `core.agents.by_block`. Instead the control plane keeps `control::live::Bindings`, one entry per binding: program status, input readiness, last turn and observation, fed only by that worker's events. Views (`/api/state`, the docket page) read it for remote bindings. A remote `Hook` event goes through `control::live::hook(tx, signer, binding, …)`, which writes the entries `agents::hook` would (the claim with its session, a turn, a prompt's note), keyed by the binding, never by block.
 
 ### 7.4 The pen
 
-`fleet::pen::movable` (`src/fleet/pen.rs:42`), used by `give` (`:193`), `ask` (`:288`) and `hand_to` (`:384`), also refuses while `control::store::blocking_pen(conn, docket)` finds an attempt whose phase `blocks_pen()`: "D-12 has a run starting (D-12/r2): try again when it's running, or cancel it". This replaces M0's in-memory set of pending starts with durable state. A forced move (`force`) cancels those attempts (A20) and says so in its reply. Running agents don't block a move, as today.
+`fleet::pen::movable` (`src/fleet/pen.rs:42`), used by `give` (`:193`), `ask` (`:288`) and `hand_to` (`:384`), also refuses while `control::store::blocking_pen(conn, docket)` finds an attempt whose phase `blocks_pen()`: "D-12 has a run starting (D-12/r2): try again when it's running, or cancel it". That covers runs, durably. For `start::legacy` (Herdr), M0's in-memory `Starting` ticket (`core.starting`, M0 `src/start.rs:44–80`) stays beside it (S7). `blocks_pen()` also holds for an attempt Unknown after Running. That's acceptable, because today's `at_work` (M0 `src/fleet/pen.rs:169`) already refuses an ask while an agent works the docket (S7). A forced move (`force`) cancels the blocking attempts (A20) and says so in its reply.
 
 ### 7.5 Placement in M1 and M2
 
@@ -2195,11 +2280,11 @@ Hooks keep working. `agents::hook` `SessionStart` for a managed pane writes its 
 | Placement | M1 | M2 |
 | --- | --- | --- |
 | `pin` | That worker, if `active` and capable; else queued with `pinned_worker_offline` or `pinned_worker_draining`. | Same. |
-| `auto` | The embedded worker (the only one). | The submitting endpoint's worker when eligible, else the other eligible worker; ties broken by run ID. |
+| `auto` | The embedded worker (the only one). | The laptop's own control plane: its own worker only (S9). The Studio: the submitting endpoint's worker when eligible, else the other eligible worker; ties broken by run ID. |
 | `pool` | Refused: `invalid_spec` ("no pools yet"). | Refused. M3. |
-| `basic` | The basic host. | Same. |
+| `basic` | The basic host, unless it's an enrolled runtime (S10). | Same. |
 
-The legacy start route always pins: `local` to the endpoint's worker. So no existing call moves.
+A1 rechecks `Signer::writable` (S8). A queued run whose docket's pen left while it waited is held, with queue reason `pen_away`, and isn't offered. It's offered again when the pen comes back. The legacy start route always pins `local` to the endpoint's worker, so no existing call moves.
 
 ### 7.6 Two kinds of capacity in the filter [Yard 1]
 
@@ -2211,38 +2296,44 @@ The legacy start route always pins: `local` to the endpoint's worker. So no exis
 
 | Part | Where | Notes |
 | --- | --- | --- |
-| Worker task | `src/worker/mod.rs`, `worker::run_embedded(shared)`, supervised in `serve` (`src/main.rs:1288`) after `agents::load` | Owns the journal. Talks to the control plane only through `ControlLink`. |
-| Link | `trait ControlLink { register, exchange }` with `Embedded` (direct typed calls into `control::admit` and the outbox, under the hub lock) and `Remote` (HTTPS, §10) | Same messages, same sequence numbers, same outbox rows. Embedded just skips HTTP. |
+| Worker task | `src/worker/mod.rs`, `worker::run_embedded(shared)`, supervised in `serve` (`src/main.rs:1288`) after `agents::load` | Owns the journal. Talks to a control plane only through a `ControlLink`. |
+| Links | `trait ControlLink { register, exchange }` with `Embedded` (direct typed calls into `control::admit` and the outbox, under the hub lock) and `Remote` (HTTPS, §10) | Same messages, same sequence numbers, same outbox rows; embedded just skips HTTP. A worker may hold both at once: the laptop in M2 (S9, §11). |
 | Observation | `trait Observe` over the hub's mirror (`Mirror::panes`, `host_links`, M0's coverage), Rex panes only | The hub's Rex follower (`runtime::rex::follow`), as today; the embedded worker never starts a second one. It ignores Herdr terminals, which the legacy hub keeps following (`runtime::herdr::follow`) unchanged. |
 | Runtime calls | `worker::rex::RexAdapter` only (§8.7), never `runtime::Runtime` or `runtime::herdr` directly | Never under the hub lock. |
 | Local endpoint | `/worker/local/v1/*` on the hub's unix socket (`paths::socket`, mode 0600) | The wrapper's routes (§8.3). A worker-only install serves the same routes on its own socket. |
+| Receipt signer | `worker::ReceiptSigner`: a lock-free handle on the worker key | Signs the tracker's `observed_exit` receipts on request (B1). No journal access. |
+| Partition set | `worker::Partition`: an in-memory set of the blocks the worker holds for a remote control plane | Filled from `Bound` or `Registered` until `Settle` or the release. Read by `agents::hook` and the pane-keyed legacy routes without a journal read (B6, §11). |
 
-Lock rule: the worker never holds its journal lock while taking the hub lock, and control code never awaits the worker. Admission and the outbox are the only meeting points.
+Lock rule: the worker never holds its journal lock while taking the hub lock, and control code never awaits the worker. Admission, the outbox, the receipt signer and the partition set are the only meeting points. Of those, only admission takes the hub lock: the `/exec` handler (B2) takes it after letting go of the journal.
 
 ### 8.2 Its journal and identity
 
-At the first M1 start, `worker::Journal::open` makes `<WH_STATE>/worker/journal.db`, a worker key, and a `worker_id`. The control plane enrolls it itself: an `exec_workers` row, `kind: embedded`, `label` = the fleet node id (`studio`, `mbp`) or `this-mac`, `trust: owner`, every role. `exec.embedded_worker` names it. Capacity is `Fixed` with `slots = u32::MAX` in M1, so nothing queues that doesn't today **[decided here]**. M3 makes slots a setting.
+At the first M1 start, `worker::Journal::open` makes `<WH_STATE>/worker/journal.db`, a worker key, and a `worker_id`. The control plane enrolls it itself: an `exec_workers` row, `kind: embedded`, `label` = the fleet node id (`studio`, `mbp`) or `this-mac`, `trust: owner`, every role. `exec.embedded_worker` names it. Capacity is `Fixed` with `slots = u32::MAX` in M1, so nothing queues that doesn't today **[decided here]**. M3 makes slots a setting. A worker linked to a second control plane (S9) has one `worker_id` per control plane, and every journal row names its control plane (§5.3).
 
 ### 8.3 The wrapper and the one-time activation
 
-Rex can't create a pane conditionally or tie a create to a key across its restarts (§8.4). So the pane starts something inert. The wrapper is the `wh` binary itself, under a hidden subcommand: `wh __activate --correlation <32 hex> --socket <path>`. Its argv holds no task and no secret.
+Rex can't create a pane conditionally, and its create key dies with a restart (§8.4). So the pane starts something inert. The wrapper is the `wh` binary itself, run by its absolute path (the worker's own `current_exe`, N) under a hidden subcommand: `<path to wh> __activate --correlation <32 hex> --socket <path>`. Its argv holds no task and no secret. `__activate` skips `wh`'s normal startup work: no settings load, no hub contact but the socket (N).
 
 | Step | Wrapper | Worker | Journal (committed before the next step) |
 | --- | --- | --- | --- |
-| 1 | | `Bind` arrives. Journals the launch, then calls `RexAdapter::create` with the wrapper's argv, the label, cwd and key. Records M0's outcome: `Created` (identity), `NotCreated`, or `Unknown`. Renaming is cosmetic and never fails the launch (M0). | `wj_launches` intent (`pending`), then `create_state`. `Bound`, `NotCreated` or `CreateUncertain` in `wj_events`. |
-| 2 | Starts in the pane. Reads its pane id from `REX_BLOCK` (not `runtime::pane_from_env`, which prefers a Herdr id). `POST /worker/local/v1/register {correlation, block, pid}`. | Finds the launch by correlation. Void (a later spawn replaced it) → **410** `gone`, the wrapper exits. Already registered from another pane, or the receipt names another block → **409** `duplicate_wrapper`, the wrapper exits 0 with nothing. Else records it. A registration that comes before the create's reply fills in the identity (it's proof of creation). | `registered_*`. `Registered` event. |
+| 1 | | `Bind` arrives. The worker picks the pane's name itself (N): `Bind.label` (`D-12`), or the first free `D-12-2`, `D-12-3`, … in that session of its own Rex, as `start::pane_name` does. Journals the launch, then calls `RexAdapter::create` with the wrapper's argv, the name, cwd and key. Records M0's outcome: `Created` (identity), `NotCreated`, or `Unknown`. Renaming is cosmetic and never fails the launch (M0). | `wj_launches` intent (`pending`), then `create_state`. `Bound`, `NotCreated` or `CreateUncertain` in `wj_events`. |
+| 2 | Starts in the pane. First announces itself with an OSC 7501 program-status report (B5): record `id: "wh"`, `app: "wh"`, `state: "working"`, `title: "<correlation>"`, `msg: "Waiting for Wheelhouse to start this agent"`. Then reads its pane id from `REX_BLOCK` (not `runtime::pane_from_env`, which prefers a Herdr id) and sends `POST /worker/local/v1/register {correlation, block, pid}`. While the socket is down (the worker restarting), it retries with backoff inside its 120 s budget (N). | Finds the launch by correlation. Void (a later spawn replaced it): **410** `gone`; the wrapper exits and the worker closes the pane (N). Already registered from another pane, or the receipt names another block: **409** `duplicate_wrapper`; the wrapper exits 0 with nothing. Else records it. A registration that comes before the create's reply fills in the identity, since it proves the creation. | `registered_*`. `Registered` event. |
 | 3 | `POST /worker/local/v1/activate {correlation}`, held for up to 25 s and repeated, for at most 120 s in all. Then exits 75 with "Wheelhouse didn't start this agent". | Waits for an `Activate` (A10) for this binding. | |
-| 4 | | `Activate` arrives: checks the binding, generation, this boot, the monotonic deadline, and that no activation was consumed for this binding. Consumes it. Answers the wrapper with the `Launch` (argv, env, unset, cwd). | `wj_activations.consumed_at`, before the answer leaves. |
-| 5 | Applies env and unset, changes directory, reports `POST /worker/local/v1/exec {correlation, ok: true}`, then `execvp`s the agent. If `execvp` fails: reports `{ok: false, why}`, prints it, exits 127. | Records the report. | `exec`. `Started` or `ExecFailed`. |
-| 6 | (the agent runs) | `then_deliver`, when set: waits for `Ready` and delivers once (§8.5). In M1 nothing sets it: Review and Build keep their own `panes::deliver`. | `wj_deliveries`. `Delivered`. |
+| 4 | | `Activate` arrives: checks the binding, generation, this boot, the monotonic deadline, and that no activation was consumed for this binding. Consumes it. Answers the wrapper with the `Launch` (argv, env, unset, cwd), adding `PATH` from its own login shell (`review::agentcli::agent_path`, read once per boot, S6). | `wj_activations.consumed_at`, before the answer leaves. |
+| 5 | Applies env and unset, changes directory, reports `POST /worker/local/v1/exec {correlation, ok: true}`, and waits for the answer. Only a 200 lets it `execvp` the agent. If `execvp` fails, it reports `{ok: false, why}`, prints it and exits 127. | Journals `exec: started`, lets go of the journal, then (B2) on the embedded worker: commits A11 and `agents::adopt` in one `Core::commit` before answering 200. If the run was canceled meanwhile, answers 409 and journals `exec: refused`; the wrapper exits and the attempt ends canceled, never started (A20a, A21). On a remote worker: journals `Started` before answering 200; the stream's order puts every later `Hook` after it. | `exec`. `Started`, `ExecFailed`, or nothing (refused). |
+| 6 | (the agent runs) | `then_deliver`, when set: waits for `Ready` and delivers once (§8.5). In M1 nothing sets it. | `wj_deliveries`. `Delivered`. |
 
 What this guarantees:
 
 - A pane never sees its task before the activation is consumed, and an activation is consumed at most once (`wj_activations.binding_id` is unique; so is `exec_activations.binding_id`).
+- The agent's first hook finds its pane already on its run's docket (B2).
 - A second wrapper with the same correlation, or one from a replaced spawn, gets nothing.
 - After a worker restart, the same registered wrapper (same correlation, block and pid) polling again gets the same `Launch` for the consumed activation. No other process can.
+- **A wrapper's liveness is its process, not its pane (B4).** The worker judges it by the pane's foreground process: name `wh` and the registered pid, compared together since pids are reused (`com.superlogical.terminal.process`, or the status record's `owner`). The registered wrapper gone (a Rex restore brought the pane back as a shell, or it exited 75), or an activation that expired unconsumed in the journal: the worker closes the pane with proof and sends `WrapperGone` (A12). So no attempt stays in Starting, and `blocks_pen()` never wedges.
 - A refusal at activation (the docket was held, the run canceled) leaves an inert wrapper, which the worker closes with proof (A12). The agent never ran.
 - **Two activation forms [decided here].** `ExecGate`, above, is the default for every Mac worker. `DeliveryGate` is for a worker whose runtime has `create_idempotency: server_lifetime` and which delivers the task by paste (deckhand's model): the agent starts with no task, and the activation gates the first `Deliver` instead of the exec. In both, the task is released only after the activation is consumed. A worker says which it uses in its features (`activation.exec_gate`, `activation.delivery_gate`).
+
+The OSC 7501 record is readable through both backends: rex-rs's `com.superlogical.terminal.program_status` returns `ProgramStatusRecord { id, state, app, title, msg, owner { pid, name }, … }` (`rex-rs api/types.rs`), and the hub's mirror already keeps `id`, `state`, `app` and `title` per record (`mirror::Record`). Rex documents what a report carries, not its escape bytes here. M1-C pins the exact bytes with a fixture captured from Rex 1.0.1 and teaches `scripts/fake-rex` the same record.
 
 ### 8.4 Create idempotency: correcting WH-FLEET §6 step 4 [Yard 9]
 
@@ -2267,28 +2358,33 @@ Every `Deliver`, and every `then_deliver`, follows deckhand's rules:
 
 The control plane's existing paths keep their checks: `approve.rs` answers prompts with live revalidation; `submit_err` maps `MaybeTyped` to 409 (`src/server.rs:1261`).
 
-### 8.6 Crash recovery on boot
+### 8.6 Recovery: at boot, and when Rex restarts
 
-Before the worker takes any offer, in this order:
+This runs when the worker boots, and again whenever its Rex's `instance_id` changes, which means a Rex restart or restore (B4, B5). Recovery never blocks new starts (S7).
 
-1. Open the journal. Make a new boot ID. Void reservations from another boot that never launched. Activations received in another boot and not consumed are void.
-2. Wait for the runtime's coverage (M0) to be complete, up to 30 s. Partial coverage leaves the affected launches `unknown`.
-3. For each launch that isn't void:
+1. **Worker boot only.** Open the journal and make a new boot ID. Void reservations from another boot that never launched (A3). Activations received in another boot and never consumed are void too; they take the `activation_expired` row below.
+2. **Coverage.** Launches whose panes are under complete coverage (M0) are settled at once. Only launches under partial coverage wait, up to 30 s, and then stay `Unknown`. New offers are taken as soon as the journal is reconciled; unaffected work goes on meanwhile.
+3. For each launch that isn't void, the evidence is the pane's status record with `app: "wh"` and `title` = its correlation (§8.3 step 2), and its foreground process (name and pid):
 
-| Journal says | Runtime shows (complete coverage) | Becomes |
+| Journal says | Rex shows (complete coverage unless it says otherwise) | Becomes |
 | --- | --- | --- |
-| intent, no create reply | a pane running the wrapper with this correlation (argv or label) | `Created`, then wait for its wrapper |
-| intent, no create reply | nothing | `NotCreated` |
-| created, not activated | its pane with the wrapper | kept: the wrapper registers again |
-| created, not activated | nothing | `NotStarted` (A12) |
+| intent, no create reply | a pane whose `wh` record has this correlation | `Created`; wait for its wrapper |
+| intent, no create reply | no such record anywhere | `NotCreated` |
+| intent, no create reply | no wrapper record visible: partial coverage, or a Rex that doesn't keep it | `Unknown` until the wrapper registers or absence is proved (B5) |
+| created, not registered | its pane, with the `wh` record | kept: the wrapper registers |
+| created, not registered | its pane gone | `NotStarted` (A12) |
+| registered, not activated | foreground `wh` with the registered pid | kept: the wrapper polls again |
+| registered, not activated | a shell in the pane, or another pid | `WrapperGone`: close with proof, A12 (B4) |
+| registered, not activated | its pane gone | A12 |
+| activation received, not consumed, past its deadline | anything | `WrapperGone` (`activation_expired`): close with proof, A12 (B4) |
 | activation consumed, exec started | the pane with its agent | `Continue` |
-| activation consumed, exec started | nothing | `Lost`, unless an exit was seen |
-| activation consumed, no exec report | the pane with the agent | `Started` (positive) |
-| activation consumed, no exec report | a shell, or nothing | `ExecFailed` or `Lost` |
+| activation consumed, exec started | a shell in the pane, or the pane gone | The attempt ends, never `Continue` (B5). Embedded: the tracker's grace ends it (A19t, `exited`). Remote: `exited` with a receipt, or `lost` when the exit can't be shown (A19, A25). |
+| activation consumed, no exec report | the pane with its agent | `Started` (positive) |
+| activation consumed, no exec report | a shell, or nothing | `ExecFailed`, or `Lost` |
 | anything | partial coverage | `Unknown` (A22) |
 
 4. Deliveries with intent and no disposition become `Uncertain`.
-5. Register with a full inventory (embedded: in-process). Act on the verdicts. Only then take offers.
+5. On boot, register with a full inventory (embedded: in-process). Act on the verdicts. After a Rex restart only, send an inventory snapshot instead.
 
 ### 8.7 The runtime adapter: Rex only
 
@@ -2298,8 +2394,11 @@ The worker reaches its runtime through one type, so the boundary WH-FLEET §9 as
 // src/worker/rex.rs
 pub struct RexAdapter {
     backend: RexBackend,
-    /// Rex's own id for this server (`server.status`), reported as RuntimeCap::instance.
+    /// `server.status.host_id`, stable across Rex restarts: RuntimeCap::instance (B5).
     instance: String,
+    /// `server.status.instance_id`, new each time Rex starts: RuntimeCap::boot.
+    /// The adapter watches it; a change re-runs §8.6 (B4, B5).
+    boot: String,
 }
 
 pub enum RexBackend {
@@ -2354,7 +2453,7 @@ With `Auto`, a connection failure or `NoCommonRevision` falls back to Cli, and `
 
 Reasons:
 
-- M1 promises no behavior change and measures P01 against `3cea05b`, whose launch cost is the CLI's. M0 has just fixed the CLI paths.
+- M1 promises no workflow change and measures P01 against `3cea05b`, whose launch cost is the CLI's. M0 has just fixed the CLI paths.
 - The create call is where the key pays off, and it's one call: small enough for M2, and it tests rex-rs against the real Macs before M3 moves the follower.
 - The follower (`runtime::rex::follow`) carries M0's coverage fix and the fleet's foreign-server exclusion. Moving it is M3's larger job.
 - The alternative, all of rex-rs in M2, would cut the cold-follow cost (2+2S+3P processes per host, architecture §06) a milestone earlier, but it puts two risky changes in the two-Mac milestone.
@@ -2364,6 +2463,7 @@ Reasons:
 ### 9.1 Rules
 
 - Served on the hub's existing listeners with their existing checks: unix socket, loopback HTTP, and the tailnet listener behind `owner_only` and `guard` (`src/server.rs:191–330`). The principal is `owner`.
+- Reads never take the hub lock: `GET /api/v1/runs*` and `/api/v1/workers*` read through `Store::readers()` (S6).
 - Request and response bodies are the types in §3. Every error is `{"error": ApiError}` (§3.5).
 - GET answers carry an `ETag` and honor `If-None-Match`, as every hub GET does.
 - Idempotency: a `POST /api/v1/runs` with a seen `(principal, request_id)` and the same spec digest answers **202** with the stored body, byte for byte, plus `x-wh-replayed: true` **[decided here]**. Another digest: **409** `request_conflict`. A replay from a principal that can no longer see the docket gets **404**, and the stored body isn't shown. Commands use `command_id` the same way (`exec_owner_commands`).
@@ -2483,6 +2583,8 @@ Worker-initiated HTTPS, request and response, with a bounded long poll. No WebSo
 | `PUT /worker/v1/blobs/{digest}?attempt=<run>.<n>&purpose=<p>` | a worker, for a receipt, artifact or return bundle | 201 once the bytes hash to the digest; ≤ 25 MiB (`artifacts::MAX`) |
 | `POST /worker/v1/tokens/claim` | a worker, once per activation that asked for a token | `{activation}` → `{token, secret, expires_at, scope}`; 410 `gone` after the first claim |
 
+Every reply to `enroll`, `register`, `exchange` and `tokens/claim` is signed by the control plane (§10.2, S4), so a TLS-terminating gateway can't alter a `Launch`.
+
 Where it listens: the control plane's tailnet listener (`tailnet::listen_addr`, 127.0.0.1:7501), published by `wh web --publish` at `https://<studio>.<tailnet>.ts.net:7500` (`src/tailnet.rs`). `/worker/v1/*` is outside `owner_only` (`src/server.rs:222`): a tagged node or a sandbox carries no `Tailscale-User-Login`. It's also exempt from `guard`'s same-site write check, as `/fleet/v1/` is (`src/server.rs:239–247`). Each request is authenticated by worker credentials instead (§10.2). The host-name check stays.
 
 Why this shape:
@@ -2512,9 +2614,9 @@ What's not reused: the fleet's hub-to-hub routes and the roster. A worker isn't 
 | Provider | The same scheme with `x-wh-provider`, against `exec_providers.key`. | The same. |
 | Sandbox worker | `Authorization: Bearer whsbx1.<base64url payload>.<base64url signature>`. The payload is `{v: 1, control, provider, sandbox, worker, boot, exp}` (`exp` in Unix seconds); the provider's key signs `wh-sandbox-cred/v1\n` followed by the payload bytes. At most 15 minutes from issue. | The provider is `active`; the signature verifies; `exp` hasn't passed by the control plane's clock (the same 5-minute allowance); `worker` equals the derived ID (§10.3); the sandbox isn't gone. |
 | Managed agent | A run token (§9.6). | `exec_tokens` by hash: not revoked, not expired, the generation current. |
-| The control plane, to a worker | TLS to the enrolled endpoint, and `Welcome.signature`: base64 of the `exec-control` key's Ed25519 signature over the lines `wh-welcome/v1\n<control>\n<authority>\n<principal kind>:<id>\n<enrollment>\n<session>\n<connection>\n<boot>`. `Enrolled` is signed the same way over `wh-enrolled/v1\n<control>\n<authority>\n<worker or provider id>\n<enrollment>\n<its key>`. | The worker checks it against the fingerprint it pinned at enrollment. A Welcome with another control ID, or an older authority generation, is refused. |
+| The control plane, to a worker | TLS to the enrolled endpoint, and `Welcome.signature`: base64 of the `exec-control` key's Ed25519 signature over the lines `wh-welcome/v1\n<control>\n<authority>\n<principal kind>:<id>\n<enrollment>\n<session>\n<connection>\n<boot>`. `Enrolled` is signed the same way over `wh-enrolled/v1\n<control>\n<authority>\n<worker or provider id>\n<enrollment>\n<its key>`. Every `exchange` and `tokens/claim` reply carries `x-wh-control-sig`: the same key's signature over `wh-exchange-resp/v1\n<control>\n<session>\n<lowercase hex SHA-256 of the exact body bytes>` (S4). | The worker checks it against the fingerprint it pinned at enrollment, before acting on anything in the reply. A Welcome with another control ID, or an older authority generation, is refused; so is a reply whose signature doesn't check. |
 
-Secrets never go in argv, logs, events or the record. `runtime::redact_secrets` learns the `whinv1_`, `whrun1_` and `whsbx1.` prefixes.
+Secrets never go in argv, logs, events or the record. `runtime::redact_secrets` learns the `whinv1_`, `whrun1_` and `whsbx1.` prefixes. For its expiry sweep of `fleet_seen`, M2-A adds `CREATE INDEX IF NOT EXISTS fleet_seen_at ON fleet_seen(at)` (S6).
 
 ### 10.3 Enrollment
 
@@ -2530,6 +2632,8 @@ Secrets never go in argv, logs, events or the record. `runtime::redact_secrets` 
 A used, expired or unknown code is 403 with nothing more said. Enrollment is independent of fleet pairing (`wh fleet add`) and of `rex hosts` (WH-FLEET §5).
 
 **A provider (designed now, built after M5) [Yard 5].** Enrolled once, the same way, with `kind: "provider"`: a person runs `wh workers invite yard --provider` and gives the code to the Yard controller's configuration. From then on the provider mints credentials for its own sandboxes (§10.2). No person reads a code per pod.
+
+**A sandbox's credentials (S5, contract only; nothing is built).** The provider hands each sandbox two things through one channel: a per-sandbox Kubernetes Secret, mounted at `/run/wh/` and written by the Yard controller. It holds `credential`, the current `whsbx1` bearer (at most 15 minutes, §10.2), and `receipt.seed`, the sandbox's own Ed25519 receipt key. The controller rewrites `credential` every 5 minutes, and before the pod starts on every wake, so a woken sandbox never starts with an expired one. deckhand rereads the file before each exchange. If it's older than 10 minutes (a controller that's behind), deckhand asks for a fresh one through the Yard gateway (`POST /deckhand/v1/credential`, which wakes nothing since the sandbox is awake). The receipt key is made when the sandbox is created and kept across pauses. Its public half is registered with the control plane in `CapacityReserved.receipt_key` and kept as that sandbox worker's `exec_workers.key`; A19 verifies receipts against it. A recreated sandbox gets a new one.
 
 **A sandbox worker.** Never enrolls itself. Its ID is derived, so a replaced pod (Yard's pause and resume) is the same worker and never counts as new capacity:
 
@@ -2547,13 +2651,21 @@ At `CapacityReserved` (A2), or at its first `register` if that comes first, the 
 2. The control plane, off the lock: authenticate. Under the lock, in one transaction:
    - Negotiate: `minor = min(theirs.max, ours.max)` if `≥ max(theirs.min, ours.min)`, else **400** `unsupported_version`. Features: the intersection. A worker missing a feature some run needs is ineligible for that run, visibly (`missing_tool`, `unsupported_mode`).
    - `connection += 1`, a new `session_id`, the new `boot_id`. An older session's exchanges are refused from now on (**401**).
-   - Runtime instances: each `RuntimeCap::instance` goes into `exec_runtimes` for this worker. One that another live worker holds is a **duplicate**: that runtime is quarantined for both (no offers, attempts on it `Inspect`) until an owner revokes one (T07, I06).
+   - Runtime instances: each `RuntimeCap::instance` (Rex's `host_id`) goes into `exec_runtimes` for this worker. A runtime whose `boot` (`instance_id`) differs from the last one seen restarted: its attempts are reconciled as §8.6 says, and later inventories carry the new `boot` (B5). One that another live worker holds is a **duplicate**: that runtime is quarantined for both (no offers, attempts on it `Inspect`) until an owner revokes one (T07, I06).
    - Reconcile every attempt the control plane has on this worker against the inventory, by the §8.6 table: `Continue` when the binding is live with its correlation and generation under complete coverage; `Inspect` when coverage is partial; `Stop` when it was canceled or superseded meanwhile; `Void` for an offer or reservation the control plane no longer holds. A new boot voids unused offers (A3).
    - `acks`: `exec_cursors.committed` per stream the worker reported.
 3. `Welcome` goes back with the verdicts, the grant, the tuning, and its signature.
 4. After that, inventory travels as deltas on `exchange` (`base` = the last revision). A delta whose `base` isn't the control plane's last → `snapshot_wanted: true`, and the worker sends a full one. Freshness is the receiver's monotonic time since the last exchange; nothing orders by the worker's clock (WH-FLEET §5).
 
 ### 10.5 Sequences, acknowledgments and replay
+
+**Exchange semantics (S4).**
+
+- A new exchange from the same session supersedes the one waiting: the waiting one is answered at once, empty but for acks.
+- A command journaled in `wj_commands` is accepted; that's what `ack_commands` says. Its execution is asynchronous, and its effects come back as events.
+- Order is per attempt: commands for one attempt run in `cmd_seq` order; commands for different attempts may interleave.
+- A `Cancel` for an attempt the worker hasn't seen leaves a fence (`wj_fences`), and its later `Offer` is declined (`canceled_by_owner`).
+- Lanes order streams, never events within one: a stream's events in an exchange are a contiguous run by `seq`.
 
 **Commands (control plane → worker).** `cmd_seq` grows by one per principal, never reused, across sessions and boots (`exec_outbox`). Every exchange returns all unacked commands for that principal, in lane order, up to the limits. The worker applies them in `cmd_seq` order, journals each in `wj_commands`, and sends `ack_commands` = its highest contiguous journaled `cmd_seq`. A command seen before (`command_id` in `wj_commands`) isn't applied again: its first disposition stands. A command whose deadline passed when it arrives is rejected (`expired`). On an ack the control plane marks rows `acked`.
 
@@ -2581,10 +2693,12 @@ At `CapacityReserved` (A2), or at its first `register` if that comes first, the 
 | `Activate` | control | §8.3 steps 4 and 5 | `Started`, `ActivationRefused`, `ExecFailed` | Delayed past its TTL, or after a newer generation: refused |
 | `Deliver` | input | §8.5 | `Delivered` | Never queued for later if the binding isn't live: `Stale` at once |
 | `Inspect` | control | Answer from the journal and a fresh inventory, with coverage | an inventory snapshot, then events for anything it settles | Resolves uncertainty only on positive evidence |
-| `Cancel` | control | Fence: an unconsumed activation for that attempt is refused from now on. Then stop the agent (close the pane, or with `close_pane: false`, interrupt and release it), release the workspace by policy | `Stopped` | Cancel is never a success (WH-FLEET §5) |
+| `Cancel` | control | Fence: an unconsumed activation for that attempt is refused from now on; for an attempt not seen yet, a `wj_fences` row declines its later Offer (S4). Then stop the agent (close the pane, or with `close_pane: false`, interrupt and release it), release the workspace by policy | `Stopped` | Cancel is never a success (WH-FLEET §5) |
 | `ReleaseOffer` | run | Release an unused reservation for that offer, if any | `Declined {reason: offer_expired}` | Only unused capacity; a launched attempt ignores it |
 | `Drain`, `Undrain` | control | Stop (or resume) taking offers; existing work goes on | `Drained {active}` | |
 | `Revoke` | control | Stop taking offers, close the session; keep the journal for an owner to inspect | none: the next exchange gets 401 | Live attempts go Unknown at the control plane (A22); ones not yet bound end `not_started` (A3) |
+| `Settle` | control | The control plane ended the attempt itself (the tracker's release of an embedded attempt, A19t, B1): free its reservation and lock, keep the workspace by policy, send nothing more for it | none | Embedded only in M1 and M2 |
+| (no command) | | The registered wrapper's process is gone, or an activation expired unconsumed: close the pane with proof | `WrapperGone` | A12 (B4) |
 | `ReserveCapacity`, `Wake`, `ReleaseSandbox` | run, control, run | Provider only (§10.9) | `Capacity*`, `Sandbox*` | |
 
 **Code out [Yard 7].** A worker that changed commits (Build, M4) uploads a `ReturnBundle` with `PUT /worker/v1/blobs` and names it in its receipt's `outputs`. Only the control plane's publisher pushes. No worker gets GitHub credentials, and a Mac worker's own credentials are never used to publish for the fleet.
@@ -2593,7 +2707,7 @@ At `CapacityReserved` (A2), or at its first `register` if that comes first, the 
 
 1. With `Launch.token: true`, the worker, after consuming the activation, calls `POST /worker/v1/tokens/claim {activation}` once, writes the secret to `<run dir>/token` (0600), and puts its path in `WH_RUN_TOKEN_FILE`. The control plane stores only the hash and answers 410 `gone` to a second claim.
 2. The worker's local endpoint (`/agent/v1/*` on `WH_SOCKET`) forwards to the control plane with the token, over HTTPS, signed as the worker too: the agent's request is the agent's, and it came through this worker.
-3. Hooks: the agent's hooks call `wh hook`, which reaches `WH_SOCKET`. The local endpoint turns each hook into a `Hook` event on the attempt's stream, and the control plane applies it through `agents::hook`, so `claim`, `turn` and prompt `note` entries are written by the control plane's hub as they are today for a local pane.
+3. Hooks: the agent's hooks call `wh hook`, which reaches `WH_SOCKET` (or, after a Rex restore lost it, the legacy hub's socket, which routes it to the worker by the partition set, §11). The local endpoint turns each hook into a `Hook` event on the attempt's stream. The control plane applies it through `control::live::hook`, keyed by binding (B6): the `claim`, `turn` and prompt `note` entries `agents::hook` would write, without the remote block ever entering `core.agents.by_block`.
 4. `wh share` resolves to the executing worker's loopback service (WH-FLEET §9 step 4); `wh check` runs on the worker that holds the checkout, and its result is `reported`.
 
 ### 10.8 Lanes, limits and timeouts
@@ -2629,7 +2743,7 @@ A provider is one enrolled principal speaking the same `register` and `exchange`
 | --- | --- | --- | --- |
 | Reserve | A1 makes the attempt; `ReserveCapacity {offer, pool, affinity_key: docket}` | Finds or claims the docket's sandbox (Yard: resume if paused, claim from the warm pool) | |
 | Queue | Attempt stays Offered with observation `unknown {provider_queued}`; the offer's TTL renews while `CapacityQueued` keeps coming | `CapacityQueued {position}` | |
-| Reserved | A2 with the sandbox's derived worker ID | `CapacityReserved {sandbox, worker}`, and mints the sandbox's credential | Starts, `register`s with the credential |
+| Reserved | A2 with the sandbox's derived worker ID | `CapacityReserved {sandbox, worker, receipt_key}`, and writes the sandbox's Secret: its credential and receipt key (§10.3, S5) | Starts, `register`s with the credential |
 | Prepare, Bind, Activate | As for a host, addressed to the sandbox worker; code as `Bundle` only | | Clones from the bundle, creates with the idempotency key, `DeliveryGate` activation |
 | Pause | A16 on `SandboxSuspended` | Idle pause (pod deleted, volume kept) | Stops exchanging (paused) |
 | Wake | `Wake {sandbox}` when a command or a person needs it | Resumes the pod | New boot: `register`, inventory, A17 |
@@ -2641,14 +2755,17 @@ A provider may also send events for its sandboxes on their behalf (Yard step 4's
 
 During M2 the laptop's legacy hub holds its `D-` dockets and observes its own Rex, and its new worker must drive panes in that same Rex for the Studio.
 
-**Recommendation: the worker runs inside the MacBook Pro's existing `wh serve`, as its embedded worker, linked to the Studio's control plane.**
+**Decision: the worker runs inside the MacBook Pro's existing `wh serve`, as its embedded worker, linked both to the laptop's own control plane and to the Studio's** (§16 Q5, S9).
 
-- One process, one Rex follower: the hub's `runtime::rex::follow` feeds both the legacy agent tracker and the worker's inventory (`Observe`, §8.1). One driver per Rex holds by construction. The laptop's Herdr terminals, if it has any, stay the legacy hub's alone (Rex only, §1).
-- Panes are partitioned by binding, not by session name. A pane with a live binding in the worker's journal is the worker's: `agents::reconcile_one` doesn't adopt it into a `D-` docket (§7.3), the legacy hub never types into it, and its input comes only through `Deliver` from the Studio. Every other pane stays the legacy hub's, with auto-adoption, `wh join` and hooks as today.
-- The laptop's `wh serve` gets a second role, set by `execution.control = "https://studio…:7500"` in its settings: its embedded worker uses `ControlLink::Remote` to the Studio instead of its own control plane. New managed runs from the laptop's clients go to the Studio. Its own `D-` dockets keep their legacy paths (D3).
-- Hooks: a managed pane's `WH_SOCKET` names the worker's local endpoint, so its hooks go to the Studio's run. An unmanaged pane's hooks reach the legacy hub as now.
-- The Studio doesn't follow the laptop's Rex as a basic host: enrollment records the laptop's runtime instance in `exec_runtimes`, and the Studio's `runtime::rex::follow_hosts` (`src/runtime/rex.rs:837`) skips it the way it skips a paired peer's servers (`link.foreign`, `fleet_servers`).
-- Pairing (the legacy fleet) and enrollment don't depend on each other. If the Macs are paired, the pen and replication go on as today for `D-` and `S-` dockets.
+- **Two control planes, one authority each (S9).** The laptop's embedded control plane stays the authority for the dockets it writes (its `D-` dockets, with the pen here), and places those runs only onto its own worker. The Studio is the control plane for everything else, and for everything new. This follows D3: in-flight laptop dockets finish where they are. Setting `execution.control = "https://studio…:7500"` adds the Studio link; it doesn't replace the local one, so nothing is orphaned.
+- **One worker, two links (S9).** The laptop's worker takes offers from both control links. Its journal arbitrates between them: every journal row names its control plane (§5.3), and slots and workspace locks are counted across both, so neither control plane can over-book the Mac.
+- **Routing a start made on the laptop (S9).** If the target is a docket this hub writes (`Core::writable`: a `D-` docket with the pen here), the start goes to the local control plane. Anything else goes to the Studio: a new docket, an `S-` docket, or a docket whose pen is the Studio's. The laptop's hub forwards it to the Studio's `POST /api/v1/runs` over the tailnet as the owner, with the same request ID, and relays the answer. So a new docket started from the laptop is an `S-` docket.
+- **What the laptop's clients show (S9).** Its own dockets and runs, as today. The Studio's runs placed on this Mac, from the worker journal, labeled "on the Studio". `wh run show` and `wh run cancel` go to the run's own control plane: a run this hub has, locally; any other ID, at the Studio.
+- **One process, one Rex follower.** The hub's `runtime::rex::follow` feeds both the legacy agent tracker and the worker's inventory (`Observe`, §8.1). One driver per Rex holds by construction. The laptop's Herdr terminals, if it has any, stay the legacy hub's alone (Rex only, §1).
+- **Partition by binding (B6).** A pane the worker holds for the Studio is the worker's alone. The worker keeps `worker::Partition`, an in-memory set of those blocks, never a journal read under the hub lock. `agents::hook` checks it first, and so does every pane-keyed legacy route: `/api/hook`, `/api/join`, `/api/leave`, `/api/panes/name`, `/api/whoami`, `send_to`, and the approve and pick paths. `agents::reconcile_one` skips such a pane (§7.3). The legacy hub never types into it, and its input comes only through `Deliver` from the Studio.
+- **Hooks.** A managed pane's `WH_SOCKET` names the worker's local endpoint, so its hooks reach the worker, which sends them to the Studio as `Hook` events. After a Rex restore the pane's environment may have lost `WH_RUN` and `WH_SOCKET`, and its hooks then reach the legacy hub's socket. The partition set routes them to the worker; they never open a docket (B6). An unmanaged pane's hooks reach the legacy hub as now.
+- **The Studio doesn't follow the laptop's Rex** as a basic host. Enrollment records the laptop's runtime instance (`host_id`) in `exec_runtimes`, and the Studio's `runtime::rex::follow_hosts` (`src/runtime/rex.rs:837`) skips it, the way it skips a paired peer's servers (`link.foreign`, `fleet_servers`). A basic `rex:` start on it is refused (S10).
+- **Pairing and enrollment don't depend on each other.** If the Macs are paired, the pen and replication go on as today for `D-` and `S-` dockets.
 
 **Alternative: a separate `wh worker serve` process** on the laptop, with its own rex-rs connection, and the legacy hub told to ignore the worker's panes (by session label or a shared exclusion list). Simpler code boundaries, and it's what a Linux host or pod runs anyway. But two processes observe one Rex, and a classification bug or a stale exclusion list lets both act on a pane: the "two drivers" WH-FLEET §9 refuses. Keep it for worker-only machines.
 
@@ -2711,10 +2828,10 @@ What Fleet v2 changes in Yard's plan: step 2 no longer starts agents "through th
 | `api/queued.json` | A pin to an unreachable worker: 202 `queued` with its reason, no attempt | T09 (placement refusal is visible), T06 (pre) |
 | `api/stale.json` | A cancel against an old revision: 409 with the current one, nothing changed | T12 |
 | `api/replayed.json` | Same ID same intent: 202, same bytes, `x-wh-replayed`; same ID other intent: 409; concurrent duplicates: one run | T04, I05 |
-| `api/canceled.json` | Cancel in queue (R2); cancel after activation with a late success receipt (A20, A21, §4.4); cancel after a result (409) | T12 |
+| `api/canceled.json` | Cancel in queue (R2, M1); cancel of an embedded attempt after activation, ended by the tracker with an `observed_exit` receipt (A20, A19t, B1); cancel of a remote attempt with a late success receipt (A20, A20b, A21, §4.4, M2); cancel after a result (409) | T12 |
 | `api/unknown.json` | A lost create reply: Unknown, the wrapper's registration proves creation, reconciled with no second create; the legacy route's 502 | T03, T05 |
 | `wire/register-welcome.json` | A reconnect with a new boot and a live attempt: Register, the signed Welcome, `continue`, the cursors | T07, J1 step 4 |
-| `wire/exchange.json` | Offer → Reserved → Prepare → Prepared → Bind → Bound, Registered → Activate → Started as exchanges, with each command's expected revision; the local endpoint's register, activate and exec; a duplicate wrapper refused | T08, T09, T21 |
+| `wire/exchange.json` | Offer → Reserved → Prepare → Prepared → Bind → Bound, Registered → Activate → Started as exchanges, with each command's expected revision, each reply's exact bytes and its `x-wh-control-sig` (S4); the local endpoint's register, activate and exec; a duplicate wrapper refused | T08, T09, T21 |
 | `wire/lost-ack.json` | WH-FLEET §6's four branches with exact bytes and a signed receipt | T04, T05, T08 |
 | `record.json` | Every run milestone's entry shape, including a reported one and its marks | I09, §6 |
 
@@ -2725,11 +2842,11 @@ M1-B adds the three store fixtures of §5.7. Nothing else is frozen here: a pack
 | Package | Tests | T-IDs |
 | --- | --- | --- |
 | M1-A types | Decode every fixture; digest vectors; the generated transition test over every `(phase, edge, actor)`; the import-whitelist test for `src/execution/` | T04 (digest), T12 (cancel edges) |
-| M1-B control store | `Store::write` commits all or nothing (extend `a_batch_that_crashes_partway_leaves_nothing`); every partial unique index refuses its second row (one active attempt per run, one live run per role instance, one writer per workspace, one admitted receipt, one live binding per pane, one activation per binding); accept replay and conflict, including two threads racing one request ID; the pen still refuses inside `Tx::append_folded`; migration from the three store fixtures; `every_table_is_classed` | T04, T05, T19 (old stores) |
-| M1-C worker core | Rex only: no Herdr adapter or parity tests (§1). Journal transactions and the `wj_lock` index; the wrapper against `scripts/fake-rex` with a new world flag `exec_argv: true` (a new pane runs its argv with `REX_BLOCK` set, so the wrapper really registers) and `drop_create_reply: true`; duplicate wrapper; activation expiry on the monotonic clock; §8.6's recovery table row by row; §8.5's delivery rules (port deckhand's `classify` tests: ready, placeholder, draft, dismissable upsell, trust dialog, sign-in, busy) | T02 (via M0's coverage), T03, T05, T06 (local), T21 |
-| M1-D dispatcher and surfaces | Every surface in §7.2 goes through `submit` (a test double counts calls); the legacy start route's 200, 400 and 502 shapes; `wh join` never creates (zero creates in fake-rex's world); Review and Build launches still pass `scripts/review-e2e.sh` and `scripts/build-e2e.sh`; Herdr starts and Herdr Review and Build take the legacy path untouched (no new Herdr tests; a Herdr-only step in a mixed suite that breaks is removed, D8); `agents::reconcile_one` doesn't adopt a pending binding; a pen move waits for a starting run | T01, T04, T12, T17 (shared dockets untouched), T21 |
+| M1-B control store | `Store::write` commits all or nothing (extend `a_batch_that_crashes_partway_leaves_nothing`); every partial unique index refuses its second row (one active attempt per run, one live run per role instance, one writer per workspace, one admitted receipt, one live binding per pane, one activation per binding); accept replay and conflict, including two threads racing one request ID; the pen still refuses inside `Tx::append_folded`; migration from the three store fixtures; `every_table_is_classed`; the agent cores over `Tx` (S1): a release and A19t in one commit, a join and A32 in one commit; `never_work` ignores run milestones (S7) | T04, T05, T19 (old stores) |
+| M1-C worker core | Rex only: no Herdr adapter or parity tests (§1). Journal transactions and the `wj_lock` index; the wrapper against `scripts/fake-rex` with a new world flag `exec_argv: true` (a new pane runs its argv with `REX_BLOCK` set, so the wrapper really registers) and `drop_create_reply: true`; duplicate wrapper; activation expiry on the monotonic clock; a wrapper killed after registering, and a Rex restore that leaves a shell, each end Starting through `WrapperGone` (B4); §8.6's recovery table row by row, at boot and on a changed `instance_id` (B4, B5); a fake-rex world with no wrapper record stays `Unknown` (B5); §8.5's delivery rules (port deckhand's `classify` tests: ready, placeholder, draft, dismissable upsell, trust dialog, sign-in, busy) | T02 (via M0's coverage), T03, T05, T06 (local), T21 |
+| M1-D dispatcher and surfaces | Every surface in §7.2 goes through `submit` (a test double counts calls); the legacy start route's 200, 400 and 502 shapes; `wh join` never creates (zero creates in fake-rex's world); Review and Build launches still pass `scripts/review-e2e.sh` and `scripts/build-e2e.sh`; Herdr starts and Herdr Review and Build take the legacy path untouched (no new Herdr tests; a Herdr-only step in a mixed suite that breaks is removed, D8); `agents::reconcile_one` doesn't adopt a pending binding; a pen move waits for a starting run; **a `SessionStart` and a `UserPromptSubmit` sent before `Started` is admitted leave one docket** (B2); the tracker's release ends the attempt once, with one `release` (B1); `/clear`, a resume of another session, `wh leave` and a second `wh join` each end the attempt with their reason, and the pane moves as today (B3); Review and Build record one claim and an attached run (S2); a basic `rex:` start on an enrolled Rex is refused (S10); a queued run whose pen left is held `pen_away` (S8) | T01, T04, T12, T17 (shared dockets untouched), T21 |
 | M1-E owner API and CLI | Each endpoint against the `api/` fixtures, byte for byte where the fixture gives bytes; CLI exit codes 0 to 4; JSON output; completion of aliases | T04, T12, T16 (CLI part) |
-| M1-F qualification | **T05 kill matrix** below; T04 concurrency (100 identical submits in parallel: one run); T12 cancel at every phase; **P01**: local p95 from `wh start` to the claim, `3cea05b` against the M1 head, 50 starts each on fake-rex and 10 on real Rex, with `src/bench.rs`; a new suite `runs` in `scripts/e2e.sh` | T04, T05, T12, P01 |
+| M1-F qualification | **T05 kill matrix** below; T04 concurrency (100 identical submits in parallel: one run); T12 cancel at every phase; **P01**: local p95 from `wh start` to its HTTP 200, measured the same way in both builds (S7), `3cea05b` against the M1 head, 50 starts each on fake-rex and 10 on real Rex, with `src/bench.rs`; a new suite `runs` in `scripts/e2e.sh` | T04, T05, T12, P01 |
 
 **T05 kill points** (M1). Each is a named fault point, compiled only under `cfg(any(test, feature = "faults"))`, that aborts the process (`WH_FAULT=<name>`). After a restart the state must match the right-hand column.
 
@@ -2758,30 +2875,56 @@ Each package is sized for one agent and owns its files. Shared files get one own
 | Package | Scope | Owns | Needs | Runs alongside |
 | --- | --- | --- | --- | --- |
 | **M1-A · Execution types** (W01) | `src/execution/` exactly as §3, the digest, `transition.rs` and its generated test, fixture decoding | `src/execution/` | this document | nothing: it's first, and small |
-| **M1-B · Control store** (W03) | `Store::write`, `Tx`, `Core::commit`, `Signer`, `append_staged` (§5.5); `src/control/store.rs` (DDL, queries); accept (§5.4 #1) and admit (#4, #5) transactions; replay; table classes and the `docs/fleet.md` rows; migration fixtures | `src/store.rs`, `src/hub.rs` (the append path only), `src/control/{store,accept,admit}.rs`, `src/fleet/tables.rs`, `docs/fleet.md` (its table) | M1-A | M1-C |
-| **M1-C · Worker core** (W04 local, Rex only) | `src/worker/`: journal, launch, the wrapper (`wh __activate`), the local endpoint's handlers, boot recovery, safe delivery, the readiness classifier; `worker::rex::RexAdapter` with its Cli backend (§8.7); fake-rex's `exec_argv` and `drop_create_reply` | `src/worker/`, `scripts/fake-rex` | M1-A, M0 merged | M1-B |
-| **M1-D · Dispatcher and surfaces** (W07) | `src/control/dispatch.rs`, `src/scheduler/` (pin and embedded-only auto); `start::start` as an adapter, with its Herdr branch kept as `start::legacy`; the start and join handlers; `agents::reconcile_one` and `agents::join`; `review::panes::open_in`; `build::steps::open_role` with supersede; `pen::movable` | `src/control/dispatch.rs`, `src/scheduler/`, `src/start.rs`, `src/agents.rs`, `src/review/panes.rs`, `src/build/steps.rs`, `src/fleet/pen.rs`, the two handlers in `src/server.rs` | M1-B, M1-C | M1-E |
+| **M1-B · Control store** (W03) | `Store::write`, `Tx`, `Core::commit`, `Signer` with all it carries, `append_staged` (§5.5, S1); `src/control/store.rs` (DDL, queries); accept (§5.4 #1) and admit (#4, #5) transactions, with `started_embedded` for the `/exec` handler (B2); replay; the agent cores over `Tx` (`release_as`, `release_only`, `claim_in`, `join`) and A19t (S1, B1); `Envelope::sign_as` and `verify_as`; table classes and the `docs/fleet.md` rows; migration fixtures | `src/store.rs`, `src/hub.rs` (the append path only), `src/control/{store,accept,admit,agent_tx}.rs`, `src/record/envelope.rs` (the two functions), `src/fleet/tables.rs`, `docs/fleet.md` (its table) | M1-A | M1-C |
+| **M1-C · Worker core** (W04 local, Rex only) | `src/worker/`: journal, launch, the wrapper (`wh __activate`, its OSC 7501 record, B5), the local endpoint's handlers (`/exec` calling M1-B's `started_embedded`, B2), recovery at boot and on a Rex restart (B4, B5), `WrapperGone`, `ReceiptSigner`, safe delivery, the readiness classifier; `worker::rex::RexAdapter` with its Cli backend (§8.7); fake-rex's `exec_argv` and `drop_create_reply` | `src/worker/`, `scripts/fake-rex` | M1-A, M0 merged | M1-B |
+| **M1-D · Dispatcher and surfaces** (W07, smaller after S2) | `src/control/dispatch.rs`, `src/scheduler/` (pin, embedded-only auto, basic with S10, the S8 hold); `start::start` as an adapter, with its Herdr branch kept as `start::legacy`; the start, join and leave handlers; `agents.rs` switched to M1-B's cores, `hook` and `load` checking bindings first (B2), `/clear`, resume, leave and join ending attempts (B3), `never_work` (S7); Review's and Build's attached runs in their claim's commit, with their launches unchanged (S2); `pen::movable` | `src/control/dispatch.rs`, `src/scheduler/`, `src/start.rs`, `src/agents.rs`, `src/review/rounds.rs` (its `adopt`), `src/build/steps.rs` (`open_role`'s claim), `src/fleet/pen.rs`, the start, join and leave handlers in `src/server.rs` | M1-B, M1-C | M1-E |
 | **M1-E · Owner API and CLI** | `/api/v1/runs*`, `/api/v1/workers` (read), the `run` event; `wh run`, `wh workers ls\|show`; completions; timeline labels for `what: run` | `src/control/api.rs`, `src/main.rs`, `src/server.rs` `router()`, `src/complete.rs`, `src/diffs.rs` | M1-B (it can start against the fixtures once M1-A lands) | M1-D |
 | **M1-F · Qualification** | Fault points and the T05 matrix, T04 concurrency, T12 matrix, P01, the `runs` e2e suite | `src/fault.rs` (new, test-only), `scripts/runs-e2e.sh`, `scripts/e2e.sh` (registration) | M1-D, M1-E | |
 
-Order: A, then B and C together, then D and E together, then F. M1 adds no UI beyond the timeline labels: users see no change, as the intent asks.
+Order: A, then B and C together, then D and E together, then F. M1 adds no UI beyond the run milestones' compact lines in the timeline and `wh show` (S7).
 
 ### 15.2 M2
 
 | Package | Scope | Owns | Needs | Proves |
 | --- | --- | --- | --- | --- |
-| **M2-A · Transport and enrollment** (W08 core) | `/worker/v1/*`; signed and bearer auth; invites and `enroll`; `register` and `Welcome`; `exchange`, cursors, lanes, limits; `ControlLink::Remote`; the `owner_only` and `guard` exemptions; `wh workers invite\|drain\|undrain\|revoke`, `wh worker enroll\|status\|leave`; secret redaction | `src/control/{worker_api,enroll}.rs`, `src/worker/link.rs`, `src/server.rs` (exemptions) | M1 | T07, T08, P03 (on stand-ins) |
-| **M2-B · The laptop's worker** (§11) | `execution.control` setting; the embedded worker on a remote link; the pane partition in `agents`; the Studio's `follow_hosts` skipping enrolled runtime instances; `RexAdapter`'s Api backend for create (§16 Q2) | `src/worker/`, `src/settings/` (the keys), `src/runtime/rex.rs` (`follow_hosts` skip), `Cargo.toml` (rex-rs) | M2-A | T02 (remote), T21, J1 step 4 |
-| **M2-C · Run-scoped `wh`** (W09) | Run tokens and their claim; `/agent/v1/*`; the local endpoint's proxy; `Hook` events into `agents::hook`; brief, recall, send, reply, wait, attach, images, checks (reported), share | `src/control/agent_api.rs`, `src/worker/local.rs`, `src/client.rs` (token file) | M2-A | T10 |
+| **M2-A · Transport and enrollment** (W08 core) | `/worker/v1/*`; signed and bearer auth; invites and `enroll`; `register` and `Welcome`; `exchange`, cursors, lanes, limits; `ControlLink::Remote`; reply signatures and the exchange semantics (S4); the `fleet_seen.at` index (S6); the `owner_only` and `guard` exemptions; `wh workers invite\|drain\|undrain\|revoke`, `wh worker enroll\|status\|leave`; secret redaction | `src/control/{worker_api,enroll}.rs`, `src/worker/link.rs`, `src/server.rs` (exemptions) | M1 | T07, T08, P03 (on stand-ins) |
+| **M2-B · The laptop's worker** (§11) | `execution.control` setting, adding the Studio link beside the local control plane (S9); the worker's arbitration across both links and the routing of the laptop's starts (S9); `worker::Partition` and its checks in `agents::hook` and the pane-keyed routes (B6); the Studio's `follow_hosts` skipping enrolled runtime instances; `RexAdapter`'s Api backend for create (§16 Q2) | `src/worker/`, `src/settings/` (the keys), `src/runtime/rex.rs` (`follow_hosts` skip), `Cargo.toml` (rex-rs) | M2-A | T02 (remote), T21, J1 step 4 |
+| **M2-C · Run-scoped `wh`** (W09) | Run tokens and their claim; `/agent/v1/*`; the local endpoint's proxy; `control::live` (per-binding state) and `Hook` events through `control::live::hook` (B6); brief, recall, send, reply, wait, attach, images, checks (reported), share | `src/control/agent_api.rs`, `src/worker/local.rs`, `src/client.rs` (token file) | M2-A | T10 |
 | **M2-D · Live input by binding** | `Deliver`; `/api/v1/bindings/*/deliveries` and `answer`; `approve.rs` revalidation through the worker; the composer's `@agent` by binding | `src/approve.rs`, `src/worker/deliver.rs`, `send_to` in `src/server.rs` | M2-A, M1-C's delivery rules | T11 |
-| **M2-E · Web and phone** | Run and worker views (alias, placement, `uncertain`, `suspended`, `unreachable`), an invite flow, a binding's live prompt answered from the phone. The Mac app may trail to M3 | `web/src/` | M1-E | T16 (web and phone part) |
+| **M2-E · Web and phone** | Run and worker views (alias, placement, `uncertain`, `suspended`, `unreachable`), reading `control::live` for remote bindings (B6), an invite flow, a binding's live prompt answered from the phone. The Mac app may trail to M3 | `web/src/` | M1-E | T16 (web and phone part) |
 | **M2-F · Two-Mac qualification** | J1 steps 1 to 4 both ways; lid close and reconcile; T09 to T11 on the real Macs; a two-hub stand-in suite | `scripts/fleet-v2-e2e.sh` | all of M2 | J1, T09, T10, T11 |
 
 M2-B, M2-C and M2-D can run side by side once M2-A lands.
 
 ## 16. Decisions
 
-The lead decided each of these on 2026-12-12. Each was recommended here and accepted as written.
+### Round 2 changes
+
+The independent design review (`spec/review-m1-contracts-r1.md`) found six blockers, ten should-fix items and some notes. The lead's decision on each is binding, and each change is marked in the text with its ID.
+
+| ID | Decision, in short | Where |
+| --- | --- | --- |
+| B1 | One owner for "the agent left": for an embedded, basic or attached attempt, M0's tracker; its release ends the attempt in the same commit (A19t), with the worker's receipt or an `observed_exit` one the worker's key signs on request; `Settle` frees the worker. The worker writes nothing for a pane the tracker owns. Remote attempts keep A18–A21. | §4.1, §4.2 (A18, A19, A19t, A21), §5.4, §6.2, §7.3, §8.1, §10.6, `Settle` |
+| B2 | The `/exec` handler commits A11 and `agents::adopt` before answering, and the wrapper execs only after. `agents::hook` and `agents::load` check bindings first; M0's stray-docket cleanup stays; a hook-before-admission test. | §5.4 #3b, §7.3, §8.3 step 5, §14.2 |
+| B3 | `/clear`, a fork, a resume of another session, and `wh leave` end the attempt (`new_session`, `left`); A29 is a resume of the same session only; join runs are exempt from `binding_managed`, and a second join ends the old join run. | §4.2 (A19t, A29), §7.2, §7.3 |
+| B4 | A wrapper's liveness is its process (`wh`, registered pid). A gone wrapper or an expired unconsumed activation: close with proof, `WrapperGone`, A12. Recovery runs again whenever Rex's `instance_id` changes. | §4.2 A12, §8.3, §8.6, `WrapperGone` |
+| B5 | The wrapper announces its correlation in an OSC 7501 record (`id: "wh"`, `app: "wh"`, `title`); without it a launch stays Unknown. The missing recovery rows are added. `RuntimeCap::instance` = `host_id`; `boot` = `instance_id`. | §3.6, §3.13 (inventory), §8.3, §8.6, §8.7 |
+| B6 | Remote bindings never enter `core.agents.by_block`; the control plane keeps `control::live` per binding. On the laptop, `agents::hook` and the pane-keyed routes check the worker's in-memory partition set first, which also routes hooks that lost `WH_SOCKET`. | §7.3, §8.1, §10.7, §11, §15.2 |
+| S1 | `Signer` carries all `append_entry` reads, adds `writable`; `Staged` carries its `Stored`; `count_write` runs after the transaction. M1-B owns the agent cores over `Tx`; `flush_turn` runs before the commit. | §5.5, §15.1 |
+| S2 | Review and Build in M1 launch as today and record attached runs in their claim's commit; dispatch and the wrapper for them are M4. Q12 reversed. | §7.2, §15.1, Q12 |
+| S3 | Control edges for basic placements (A30, A31) and attached runs (A32); the generated test accepts them. | §4.1, §4.2 |
+| S4 | Exchange semantics: superseding waits, accepted on journaling, order per attempt, cancel fences, lanes order streams only. Replies signed with `exec-control`. | §5.3 (`wj_fences`), §10.1, §10.2, §10.5, §10.6 |
+| S5 | deckhand: the per-sandbox Secret channel for the `whsbx1` credential (refreshed on wake) and a per-sandbox receipt key registered with the control plane. Contract only. | §10.3, §10.9, `CapacityReserved.receipt_key` |
+| S6 | Nothing heavy under the hub lock: `canonicalize` before accept, `PATH` at the worker, `until_bound` on a watch channel, API reads through `readers()`, a `fleet_seen.at` index. | §3.2, §7.1, §8.3 step 4, §9.1, §10.2 |
+| S7 | Run milestones are on the record, rendered compactly; `never_work` ignores them; P01 measures start to HTTP 200; recovery never blocks new starts; no new prompt limit; M0's `Starting` ticket stays for Herdr; `blocks_pen()` on Unknown is acceptable. | §1, §3.2, §6.5, §7.4, §8.6, §14.2 |
+| S8 | A1 rechecks `writable`; a run whose pen left is held `pen_away`. | §4.2 A1, §7.5 |
+| S9 | The laptop's own control plane stays the authority for its `D-` dockets; its worker takes offers from both links, and its journal arbitrates; routing and what the laptop shows. | §5.3, §7.5, §8.1, §8.2, §11, §15.2 |
+| S10 | A basic `rex:` start on an enrolled worker's Rex is refused (`runtime_enrolled`). | §7.2, §7.5, `ErrorCode::RuntimeEnrolled` |
+| N | The wrapper runs by absolute path, skips `wh`'s startup work, retries `register` while the socket is down; the worker closes panes refused with 410 and picks a free pane name itself. | §8.3, `Bind.label` |
+
+### Round 1 decisions
+
+The lead decided each of these on 2026-12-12. Each was recommended here and accepted as written; round 2 reversed Q12 (S2).
 
 | # | Question | Decision |
 | --- | --- | --- |
@@ -2796,6 +2939,6 @@ The lead decided each of these on 2026-12-12. Each was recommended here and acce
 | Q9 | Long-poll HTTPS or a WebSocket for the worker transport (§10.1)? | **Long poll.** |
 | Q10 | A replayed `POST /api/v1/runs` answers 202 with the stored bytes and `x-wh-replayed: true`. | **Yes.** |
 | Q11 | Rex only: Herdr starts, and Review and Build on a Herdr Mac, keep the M0-fixed legacy body (`start::legacy`, `panes::open_in`'s direct open), outside the run model, until Herdr's removal is decided (§7.2). | **Yes.** |
-| Q12 | Review and Build's local launches (`review::panes::open_in`, `build::steps::open_role`) route through the dispatcher in M1 (§7.2). | **Yes, in M1-D.** |
+| Q12 | Review and Build's local launches (`review::panes::open_in`, `build::steps::open_role`) route through the dispatcher in M1 (§7.2). | **Reversed in round 2 (S2):** in M1 they launch as today and record attached runs; the dispatcher and wrapper for them are M4. |
 
 Nothing here blocks M1.

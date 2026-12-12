@@ -14,10 +14,10 @@ digest and signature.
 | `api/queued.json` | An accepted run that waits, with its reason |
 | `api/stale.json` | A command against an old revision |
 | `api/replayed.json` | Request-ID replay and conflict (T04) |
-| `api/canceled.json` | Cancel in the queue and the cancel-and-result race (§4.4) |
-| `api/unknown.json` | A lost create reply, reconciled without a second start (T03) |
+| `api/canceled.json` | Cancel in the queue; an embedded cancel ended by the tracker (B1); a remote cancel with a late receipt (§4.4) |
+| `api/unknown.json` | A lost create reply, reconciled by the wrapper's status record and registration, without a second start (T03) |
 | `wire/register-welcome.json` | A reconnect with a new boot and a live attempt |
-| `wire/exchange.json` | One attempt from offer to running, plus the wrapper's local calls |
+| `wire/exchange.json` | One attempt from offer to running, each reply's exact bytes and signature, plus the wrapper's local calls |
 | `wire/lost-ack.json` | WH-FLEET §6's lost acknowledgment, all four branches |
 | `record.json` | Every run milestone's entry shape (§6) |
 

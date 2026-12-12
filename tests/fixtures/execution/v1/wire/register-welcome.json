@@ -31,7 +31,8 @@
         {
           "kind": "rex",
           "version": "1.0.1",
-          "instance": "rex-host-mbp-01",
+          "instance": "3f1c2b7a-5d4e-4c3b-9a8f-7e6d5c4b3a21",
+          "boot": "0b6f2c1e-6d0a-4c4e-9a53-2f7c0d8e5b41",
           "create_idempotency": "none",
           "coverage": true,
           "input": {
@@ -80,7 +81,8 @@
       "revision": 1,
       "runtimes": [
         {
-          "instance": "rex-host-mbp-01",
+          "instance": "3f1c2b7a-5d4e-4c3b-9a8f-7e6d5c4b3a21",
+          "boot": "0b6f2c1e-6d0a-4c4e-9a53-2f7c0d8e5b41",
           "coverage": {
             "coverage": "complete"
           },
