@@ -217,19 +217,81 @@ done
 api "$base/api/dockets/$D_SHUT" | jq -e '.docket.status == "done" and (.docket.agents | length) == 0' >/dev/null || fail "$D_SHUT changed: $(api "$base/api/dockets/$D_SHUT" | jq -c '.docket | {status, agents}')"
 ok "$D_SHUT (done) and $D_HELD (on hold) refused on this Mac and studio: no pane, no task"
 
-step "a pane made but its reply lost, or unreadable: its docket stays open, marked unknown"
-for how in bad lost; do
-  set_studio_world ".hosts.studio.open_reply = \"$how\""
+step "a pane made but its reply lost, or unreadable: its docket stays open, marked unknown, and the pane joins it"
+# However the hub comes to see the pane, it joins the start's docket and
+# no other: whenever it does (bad, lost); followed and named before the
+# start settles, Rex answering only after (late); or named only after the
+# start settled, its session's view failing until then, so it's followed
+# first from its events alone (unread). The panes stay open: see KEPT.
+wh_sid=$(jq -r '.hosts.studio.sessions[] | select(.label == "wheelhouse") | .session_id' "$t/rex.json")
+pane_of() { jq -r --arg p "$1" '[.hosts.studio.sessions[].windows[].blocks[] | select((.argv[-1] // "") | startswith($p)) | .block_id][0] // empty' "$t/rex.json"; }
+docket_of() { state | jq -r --arg b "$1" '.agents[] | select(.block == $b) | .docket // empty'; }
+made() { [ -n "$(pane_of "$1")" ]; }
+followed() { [ -n "$(docket_of "$1")" ]; }
+claimed_on() { # docket block: claimed on it once, as its start would have claimed it, and followed there
+  api "$base/api/dockets/$1" | jq -e --arg d "$1" --arg b "$2" '[.entries[] | select(.kind == "claim" and .data.agent.block == $b)] as $c
+    | ($c | length) == 1 and $c[0].data.agent.pane == $d and $c[0].data.agent.host == "rex:studio" and $c[0].data.source == "wheelhouse"' >/dev/null &&
+    [ "$(docket_of "$2")" = "$1" ]
+}
+start_unknown() { # how
+  curl -sS -H 'x-wheelhouse: 1' -H 'content-type: application/json' -w '\n%{http_code}' -X POST "$base/api/agents/start" -d "{\"app\": \"claude-code\", \"host\": \"rex:studio\", \"cwd\": \"~/git/app\", \"prompt\": \"Reply $1\"}"
+}
+KEPT=()
+for how in bad lost late unread; do
   p0=$(panes)
-  r=$(curl -sS -H 'x-wheelhouse: 1' -H 'content-type: application/json' -w '\n%{http_code}' -X POST "$base/api/agents/start" -d "{\"app\": \"claude-code\", \"host\": \"rex:studio\", \"cwd\": \"~/git/app\", \"prompt\": \"Reply $how\"}")
+  O=""
+  case $how in
+    late)
+      set_studio_world '.hosts.studio.open_reply = "lost" | .hosts.studio.hold_reply = true'
+      start_unknown "$how" >"$t/start-$how" &
+      caller=$!
+      until_ "the late start's pane wasn't made" made "Reply $how"
+      b=$(pane_of "Reply $how")
+      d=$(state | jq -r --arg t "Reply $how" '[.dockets[] | select(.title == $t)][0].id')
+      until_ "the hub didn't follow $b by its name ($d) before its start settled" has --arg b "$b" --arg d "$d" '.agents[] | select(.block == $b and .pane == $d and .docket != null)'
+      O=$(docket_of "$b")
+      [ "$O" != "$d" ] || fail "$b was put on $d before its start settled"
+      set_studio_world 'del(.hosts.studio.hold_reply)'
+      wait "$caller" || true
+      r=$(cat "$t/start-$how")
+      ;;
+    unread)
+      set_studio_world ".hosts.studio.open_reply = \"lost\" | .hosts.studio.fail_view = [\"$wh_sid\"]"
+      r=$(start_unknown "$how")
+      b=$(pane_of "Reply $how")
+      until_ "the hub didn't follow $b from its events" followed "$b"
+      O=$(docket_of "$b")
+      ;;
+    *)
+      set_studio_world ".hosts.studio.open_reply = \"$how\""
+      r=$(start_unknown "$how")
+      b=$(pane_of "Reply $how")
+      ;;
+  esac
   set_studio_world 'del(.hosts.studio.open_reply)'
   [ "$(tail -1 <<<"$r")" = 400 ] && grep -q 'stays open: its agent may have started' <<<"$r" || fail "an unknown start ($how) wasn't said: $r"
-  [ "$(panes)" = $((p0 + 1)) ] && [ "$(told "Reply $how")" = 1 ] || fail "the stand-in didn't make the pane ($how): $p0 -> $(panes)"
+  [ "$(panes)" = $((p0 + 1)) ] && [ "$(told "Reply $how")" = 1 ] && [ -n "$b" ] || fail "the stand-in didn't make the pane ($how): $p0 -> $(panes)"
   D_UNK=$(state | jq -r --arg t "Reply $how" '[.dockets[] | select(.title == $t)][0].id')
-  api "$base/api/dockets/$D_UNK" | jq -e '.docket.status != "dropped" and ([.entries[] | select(.kind == "note" and .data.start == "unknown")] | length) == 1' >/dev/null ||
+  unknown_note='[.entries[] | select(.kind == "note" and .data.start == "unknown")]'
+  api "$base/api/dockets/$D_UNK" | jq -e ".docket.status != \"dropped\" and ($unknown_note | length) == 1" >/dev/null ||
     fail "$D_UNK ($how) was dropped or not marked unknown: $(api "$base/api/dockets/$D_UNK" | jq -c '{s: .docket.status, n: [.entries[] | select(.kind == "note") | .body]}')"
-  api "$base/api/dockets/$D_UNK" | jq -e '[.entries[] | select(.kind == "note")][-1].body | test("Look for the pane wheelhouse/.* on rex:studio before starting another")' >/dev/null || fail "$D_UNK's note doesn't say where to look"
-  ok "reply $how: the pane was made once, $D_UNK stays open, its note says where to look"
+  api "$base/api/dockets/$D_UNK" | jq -e "$unknown_note[0].body | test(\"Look for the pane wheelhouse/.* on rex:studio before starting another\")" >/dev/null || fail "$D_UNK's note doesn't say where to look"
+  case $how in
+    unread)
+      [ "$O" != "$D_UNK" ] || fail "$b was put on $D_UNK before its name could be read"
+      set_studio_world '.hosts.studio.fail_view = false'
+      ;;
+  esac
+  until_ "$b, the pane of $D_UNK's unknown start ($how), didn't join it" claimed_on "$D_UNK" "$b"
+  api "$base/api/dockets/$D_UNK" | jq -e --arg b "$b" '[.entries[] | select(.kind == "note" and .data.start == "found" and .data.block == $b)] | length == 1' >/dev/null || fail "$D_UNK doesn't say its pane turned up"
+  # No other docket has it: one the hub opened for it as it turned up is dropped.
+  others=$(state | jq -c --arg b "$b" --arg d "$D_UNK" '[.dockets[] | select(.id != $d and .status != "dropped" and ((.agents // []) | any(.block == $b and .left == null)))] | map(.id)')
+  [ "$others" = "[]" ] || fail "$b is on $others besides $D_UNK"
+  if [ -n "$O" ] && [ "$O" != "$D_UNK" ]; then
+    api "$base/api/dockets/$O" | jq -e '.docket.status == "dropped"' >/dev/null || fail "$O, opened for $b as it turned up, isn't dropped"
+  fi
+  KEPT+=("$D_UNK $b")
+  ok "reply $how: the pane was made once, $D_UNK stays open saying where to look, and $b joined it${O:+ (from $O, opened for it first)}"
 done
 
 step "a start whose caller gives up while Rex opens its pane still settles"
@@ -244,6 +306,7 @@ api "$base/api/dockets/$D_GAVE" | jq -e '([.entries[] | select(.kind == "claim")
   fail "$D_GAVE isn't claimed on studio: $(api "$base/api/dockets/$D_GAVE" | jq -c '{s: .docket.status, k: [.entries[].kind]}')"
 [ "$(told "Caller gave up")" = 1 ] || fail "the pane wasn't made once"
 until_ "$D_GAVE's agent isn't followed" has --arg d "$D_GAVE" '.agents[] | select(.docket == $d and .host == "studio")'
+KEPT+=("$D_GAVE $(api "$base/api/dockets/$D_GAVE" | jq -r '.docket.agent.block')")
 ok "$D_GAVE: the caller gave up after 1 s, and the start went on: one pane, claimed, followed"
 
 # --- A restart ------------------------------------------------------------------
@@ -275,6 +338,11 @@ ok "a start on studio while it's away: refused at once, no docket left"
 # whole host down for longer than the grace. Each time $D_STUDIO keeps its
 # agent, and once studio is read in full again it's followed on the same
 # docket, with no second one. Then its pane closes: done, once.
+#
+# Earlier steps leave more agents in studio's wheelhouse session, open and
+# read along with $B_STUDIO here: KEPT, each claimed on a docket of its own
+# (the unknown starts' and $D_GAVE's). A restart follows each on its docket,
+# so none opens another and the counts below hold; each check says so.
 
 n_dockets() { state | jq '.dockets | length'; }
 docket_is() { api "$base/api/dockets/$D_STUDIO" | jq -e --arg s "$1" '.docket.status == $s'; }
@@ -286,6 +354,9 @@ kept() { # what-would-have-let-it-go
 }
 followed_again() { # how-it-was-lost
   until_ "studio's agent isn't followed again after $1" has --arg b "$B_STUDIO" --arg d "$D_STUDIO" '.agents[] | select(.block == $b and .docket == $d and .stale == false)'
+  for k in "${KEPT[@]}"; do
+    until_ "${k#* } isn't followed on ${k%% *} again after $1" has --arg d "${k%% *}" --arg b "${k#* }" '.agents[] | select(.block == $b and .docket == $d and .stale == false)'
+  done
   [ "$(n_dockets)" = "$n0" ] || fail "a second docket after $1: $(state | jq -c '[.dockets[] | {id, title, status}]')"
 }
 studio_ready() { hosts | jq -e '.[] | select(.id == "rex:studio") | .ready'; }
