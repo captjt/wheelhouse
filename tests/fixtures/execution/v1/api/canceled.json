@@ -1,0 +1,153 @@
+{
+  "about": "Cancel in the queue (R2, M1); cancel of an embedded attempt after activation, ended by the tracker (A20, A19t, B1, M1); cancel of a remote attempt with a late success receipt (A20, A20b, A21, §4.4, M2). Proves T12.",
+  "keys": {
+    "m1_worker": "ed25519:03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8",
+    "laptop_worker": "ed25519:29acbae141bccaf0b22e1a94d34d0bc7361e526d0bfe12c89794bc9322966dd7",
+    "seeds": "M1 worker: bytes 0..31; laptop: bytes 32..63. Test only."
+  },
+  "in_queue": {
+    "given": {
+      "run": "1e2d3c4b5a69788796a5b4c3d2e1f0a9",
+      "alias": "D-58/r1",
+      "status": "queued",
+      "revision": 1
+    },
+    "request": {
+      "method": "POST",
+      "path": "/api/v1/runs/1e2d3c4b5a69788796a5b4c3d2e1f0a9/commands",
+      "body": {
+        "command_id": "1f2e3d4c5b6a79880a9b8c7d6e5f4a3b",
+        "action": "cancel",
+        "expected_revision": 1
+      }
+    },
+    "response": {
+      "status": 200,
+      "body": {
+        "run": {
+          "run": "1e2d3c4b5a69788796a5b4c3d2e1f0a9",
+          "alias": "D-58/r1",
+          "docket": "D-58",
+          "role": {
+            "kind": "agent"
+          },
+          "spec_digest": "sha256:a4b08cf76bb7ac6416ee804bd00fe495fb8f5f01e58cab76627b818a7361949d",
+          "desired": "cancel",
+          "status": "ended",
+          "revision": 2,
+          "outcome": "canceled",
+          "created_at": "2026-12-12T18:04:11.120Z",
+          "updated_at": "2026-12-12T18:04:11.120Z"
+        }
+      }
+    },
+    "then": {
+      "runtime_create_calls": 0,
+      "record": [
+        {
+          "kind": "observed",
+          "data": {
+            "what": "run",
+            "v": 1,
+            "event": "cancel-requested",
+            "run": "1e2d3c4b5a69788796a5b4c3d2e1f0a9",
+            "by": "you",
+            "reason": "canceled_by_owner"
+          }
+        },
+        {
+          "kind": "observed",
+          "data": {
+            "what": "run",
+            "v": 1,
+            "event": "ended",
+            "run": "1e2d3c4b5a69788796a5b4c3d2e1f0a9",
+            "outcome": "canceled",
+            "reason": "canceled_by_owner"
+          }
+        }
+      ]
+    }
+  },
+  "embedded_after_activation": {
+    "about": "M1, D-57/r1 on the Mac's own worker. The tracker owns the end (B1): the worker sends no Ended or Stopped for this pane.",
+    "sequence": [
+      "A11: Started admitted by the /exec handler before the agent ran (attempt 1 running, run rev 5)",
+      "A20: the cancel commits (desired cancel, attempt stopping, run rev 6); Cancel queued on the control lane",
+      "the worker closes the pane; the mirror shows it Seen::Gone",
+      "the tracker's grace passes; its release ends the attempt (A19t) with an observed_exit receipt the worker's key signs on request",
+      "Settle tells the worker to free its reservation and lock"
+    ],
+    "receipt_envelope": "{\"payloadType\":\"application/vnd.wheelhouse.receipt+json\",\"payload\":\"eyJ2IjoxLCJjbGFzcyI6Im9ic2VydmVkX2V4aXQiLCJjb250cm9sIjoiOGYxNGU0NWZjZWVhMTY3YTVhMzZkZWRkNGJlYTI1NDMiLCJ3b3JrZXIiOiI1ZjBjMmE5YmUxZDg0ZjdhYTBjM2U2ZDFiMmY0OWE3NyIsImVucm9sbG1lbnQiOjEsImJvb3QiOiI5YjJlNGQ2ZjhhMWMzZTVmN2E5YjFkM2Y1ZTdjOWEyYiIsImF0dGVtcHQiOnsicnVuIjoiN2MxZTVhMGI5ZDJmNGU2YThiM2MxZDBlOWY4YTdiNmMiLCJuIjoxfSwiYmluZGluZyI6WyJiMTZkMGMzYTVlN2Y5YTFiM2M1ZDdlOWYxYTNiNWM3ZCIsMV0sIm91dGNvbWUiOiJjYW5jZWxlZCIsInJlYXNvbiI6ImNhbmNlbGVkX2J5X293bmVyIiwiZXZlbnRzX3Rocm91Z2giOjQsIndvcmtzcGFjZSI6ImtlcHQiLCJhdCI6IjIwMjYtMTItMTJUMTg6MDk6MDkuMjAwWiJ9\",\"signatures\":[{\"keyid\":\"ed25519:03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8\",\"sig\":\"lebN4JXJXmqgc5nP0Q1rEFyCCKc4K2+6jYJPeILnCYDBgTQRwiWW3R+kwgzsrL4cRdItMoTaEgWC7SEsHA7+Dw==\"}]}",
+    "final_attempt_end": {
+      "outcome": "canceled",
+      "reason": "canceled_by_owner",
+      "at": "2026-12-12T18:09:09.200Z",
+      "receipt": "sha256:4665fb3fcf0a979d5ad12cc53b3a3f869336d38efef2cc5387a25d6fbc80ab66"
+    },
+    "keep_pane_variant": {
+      "about": "N3: the same cancel with keep_pane: its own commit runs release_only and A19t (canceled), then queues Settle; the interrupt runs after the commit. The attempt never enters Stopping.",
+      "request_body": {
+        "command_id": "2a3b4c5d6e7f80910a1b2c3d4e5f6a7b",
+        "action": "cancel",
+        "expected_revision": 5,
+        "keep_pane": true
+      }
+    },
+    "settle_command": {
+      "type": "settle",
+      "body": {
+        "attempt": {
+          "run": "7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c",
+          "n": 1
+        },
+        "outcome": "canceled",
+        "reason": "canceled_by_owner"
+      }
+    },
+    "record": [
+      "observed run cancel-requested",
+      "release (the tracker's, once)",
+      "observed run ended (outcome canceled, receipt as a blob)"
+    ]
+  },
+  "remote_after_activation_with_late_success": {
+    "about": "M2, S-61/r1 on the laptop. The worker's events drive the end (A20b, A21).",
+    "sequence": [
+      "A11: Started admitted (attempt 1 running)",
+      "A20: the cancel commits; Cancel queued on the control lane",
+      "A20b: the worker sends Ended with a receipt saying exited: stored late, the attempt stays stopping",
+      "the worker sends Stopped {never_started: false, process_gone: true, workspace: kept}",
+      "A21: attempt ended canceled, with the receipt in end.late"
+    ],
+    "late_receipt_envelope": "{\"payloadType\":\"application/vnd.wheelhouse.receipt+json\",\"payload\":\"eyJ2IjoxLCJjbGFzcyI6IndvcmtlciIsImNvbnRyb2wiOiJjOWYwZjg5NWZiOThhYjkxNTlmNTFmZDAyOTdlMjM2ZCIsIndvcmtlciI6ImEzYzVlN2Y5YjFkM2Y1YTdjOWUxYjNkNWY3YTljMWUzIiwiZW5yb2xsbWVudCI6MSwiYm9vdCI6IjRhNmM4ZTBiMmQ0ZjZhOGMwZTJiNGQ2ZjhhMGMyZTRiIiwiYXR0ZW1wdCI6eyJydW4iOiIzZDVmN2E5YzFlMmI0ZDZmOGEwYzJlNGI2ZDhmMGExYyIsIm4iOjF9LCJiaW5kaW5nIjpbIjRiNmQ4ZjBhMmM0ZTZhOGIwZDJmNGE2YzhlMGIyZDRmIiwxXSwib3V0Y29tZSI6ImV4aXRlZCIsInJlYXNvbiI6ImFnZW50X2V4aXRlZCIsImV4aXQiOjAsImV2ZW50c190aHJvdWdoIjo2LCJ3b3Jrc3BhY2UiOiJrZXB0IiwiYXQiOiIyMDI2LTEyLTEyVDE4OjA5OjAyLjU1MVoifQ==\",\"signatures\":[{\"keyid\":\"ed25519:29acbae141bccaf0b22e1a94d34d0bc7361e526d0bfe12c89794bc9322966dd7\",\"sig\":\"s5/zTOjGN16b+H9pfVZbKO1NdYioM7EMn9T4aIH2c8S1osYAyjfhNartgoPkZyLwOrmQZktr8RwOOAIw9eSvCw==\"}]}",
+    "final_attempt_end": {
+      "outcome": "canceled",
+      "reason": "canceled_by_owner",
+      "at": "2026-12-12T18:09:03.010Z",
+      "late": [
+        "sha256:c26a417473bbecbec26f400f13aa2ce559ef67eaa456e47949995023f40ce1d2"
+      ]
+    },
+    "exec_receipts": [
+      {
+        "run_id": "3d5f7a9c1e2b4d6f8a0c2e4b6d8f0a1c",
+        "n": 1,
+        "digest": "sha256:c26a417473bbecbec26f400f13aa2ce559ef67eaa456e47949995023f40ce1d2",
+        "worker_id": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+        "outcome": "exited",
+        "disposition": "late"
+      }
+    ],
+    "record": [
+      "observed run cancel-requested",
+      "release",
+      "observed run ended (outcome canceled)"
+    ]
+  },
+  "after_result": {
+    "about": "A receipt admitted first wins: a cancel then answers 409 already_ended.",
+    "status": 409,
+    "code": "already_ended"
+  }
+}

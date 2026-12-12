@@ -1,0 +1,293 @@
+{
+  "about": "M2. One attempt on the laptop, for run S-61/r1 on the Studio, from offer to running, as exchanges. Attempt revisions: 1 at A1, 2 Reserved, 3 Prepared, 4 Bound, 5 Registered, 6 Started. Proves §10.5's sequencing and §8.3's activation. Each reply is its exact bytes with x-wh-control-sig (S4): Ed25519 by the Studio's control key over wh-exchange-resp/v1, the control ID, the session and the hex SHA-256 of the bytes.",
+  "given": {
+    "run": "3d5f7a9c1e2b4d6f8a0c2e4b6d8f0a1c",
+    "alias": "S-61/r1",
+    "spec_digest": "sha256:73bb58a57f4b5379207cf8e2fa84c3ac17ddd52d9d72acc88c9a3b5f4fd12d95",
+    "commands_acked": 9
+  },
+  "exchanges": [
+    {
+      "request": {
+        "header": {
+          "v": 1,
+          "minor": 0,
+          "control": "c9f0f895fb98ab9159f51fd0297e236d",
+          "authority": 1,
+          "principal": {
+            "kind": "worker",
+            "worker": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+            "enrollment": 1
+          },
+          "session": "5e55a1b2c3d4e5f6a7b8c9d0e1f2a3b4",
+          "connection": 3,
+          "boot": "4a6c8e0b2d4f6a8c0e2b4d6f8a0c2e4b"
+        },
+        "ack_commands": 9,
+        "wait_ms": 10000
+      },
+      "response_bytes": "{\"header\":{\"v\":1,\"minor\":0,\"control\":\"c9f0f895fb98ab9159f51fd0297e236d\",\"authority\":1,\"principal\":{\"kind\":\"worker\",\"worker\":\"a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3\",\"enrollment\":1},\"session\":\"5e55a1b2c3d4e5f6a7b8c9d0e1f2a3b4\",\"connection\":3,\"boot\":\"4a6c8e0b2d4f6a8c0e2b4d6f8a0c2e4b\"},\"commands\":[{\"cmd_seq\":10,\"command\":\"c0000000000000000000000000000010\",\"lane\":\"run\",\"attempt\":{\"run\":\"3d5f7a9c1e2b4d6f8a0c2e4b6d8f0a1c\",\"n\":1},\"expected_revision\":1,\"body\":{\"type\":\"offer\",\"body\":{\"offer\":\"0ffe12a4c6e8f0a2b4c6d8e0f2a4b6c8\",\"attempt\":{\"run\":\"3d5f7a9c1e2b4d6f8a0c2e4b6d8f0a1c\",\"n\":1},\"spec_digest\":\"sha256:73bb58a57f4b5379207cf8e2fa84c3ac17ddd52d9d72acc88c9a3b5f4fd12d95\",\"docket\":\"S-61\",\"role\":{\"kind\":\"agent\"},\"agent\":{\"app\":\"claude-code\"},\"workspace\":{\"kind\":\"folder\",\"path\":\"/Users/you/git/api\"},\"workspace_key\":\"folder:a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3:/Users/you/git/api\",\"resources\":{\"slots\":1},\"ttl_ms\":30000}}}]}",
+      "headers": {
+        "x-wh-control-sig": "ogYJrTOy/K/7OfxFwjiP3sW/4YjJQRjTJi5S8fLvlt2VeqH2I9gkPFB1v/pG4meZfJlzAXZjLRGJ00mGq+DWAw=="
+      }
+    },
+    {
+      "request": {
+        "header": {
+          "v": 1,
+          "minor": 0,
+          "control": "c9f0f895fb98ab9159f51fd0297e236d",
+          "authority": 1,
+          "principal": {
+            "kind": "worker",
+            "worker": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+            "enrollment": 1
+          },
+          "session": "5e55a1b2c3d4e5f6a7b8c9d0e1f2a3b4",
+          "connection": 3,
+          "boot": "4a6c8e0b2d4f6a8c0e2b4d6f8a0c2e4b"
+        },
+        "ack_commands": 10,
+        "events": [
+          {
+            "stream": {
+              "kind": "attempt",
+              "attempt": {
+                "run": "3d5f7a9c1e2b4d6f8a0c2e4b6d8f0a1c",
+                "n": 1
+              }
+            },
+            "seq": 1,
+            "event": "e1000000000000000000000000000001",
+            "lane": "run",
+            "digest": "sha256:1760e8ca805537bfe179e5d5d962e177662e641d4311857e2b4ced6e3767c199",
+            "bytes": "{\"type\":\"reserved\",\"offer\":\"0ffe12a4c6e8f0a2b4c6d8e0f2a4b6c8\",\"workspace\":\"folder:a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3:/Users/you/git/api\"}"
+          }
+        ],
+        "wait_ms": 0
+      },
+      "response_bytes": "{\"header\":{\"v\":1,\"minor\":0,\"control\":\"c9f0f895fb98ab9159f51fd0297e236d\",\"authority\":1,\"principal\":{\"kind\":\"worker\",\"worker\":\"a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3\",\"enrollment\":1},\"session\":\"5e55a1b2c3d4e5f6a7b8c9d0e1f2a3b4\",\"connection\":3,\"boot\":\"4a6c8e0b2d4f6a8c0e2b4d6f8a0c2e4b\"},\"acks\":[{\"stream\":{\"kind\":\"attempt\",\"attempt\":{\"run\":\"3d5f7a9c1e2b4d6f8a0c2e4b6d8f0a1c\",\"n\":1}},\"seq\":1}],\"commands\":[{\"cmd_seq\":11,\"command\":\"c0000000000000000000000000000011\",\"lane\":\"run\",\"attempt\":{\"run\":\"3d5f7a9c1e2b4d6f8a0c2e4b6d8f0a1c\",\"n\":1},\"expected_revision\":2,\"body\":{\"type\":\"prepare\",\"body\":{\"offer\":\"0ffe12a4c6e8f0a2b4c6d8e0f2a4b6c8\",\"attempt\":{\"run\":\"3d5f7a9c1e2b4d6f8a0c2e4b6d8f0a1c\",\"n\":1},\"lease_ms\":120000}}}]}",
+      "headers": {
+        "x-wh-control-sig": "2BkVFXs5qnRzq0rQBrQAWAkLDJuXPOgf0YbJWsW/0tNqkXn3/asyKFjixDCqdqlL7ISk1NCrW69DuTGHsKVODw=="
+      }
+    },
+    {
+      "request": {
+        "header": {
+          "v": 1,
+          "minor": 0,
+          "control": "c9f0f895fb98ab9159f51fd0297e236d",
+          "authority": 1,
+          "principal": {
+            "kind": "worker",
+            "worker": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+            "enrollment": 1
+          },
+          "session": "5e55a1b2c3d4e5f6a7b8c9d0e1f2a3b4",
+          "connection": 3,
+          "boot": "4a6c8e0b2d4f6a8c0e2b4d6f8a0c2e4b"
+        },
+        "ack_commands": 11,
+        "events": [
+          {
+            "stream": {
+              "kind": "attempt",
+              "attempt": {
+                "run": "3d5f7a9c1e2b4d6f8a0c2e4b6d8f0a1c",
+                "n": 1
+              }
+            },
+            "seq": 2,
+            "event": "e1000000000000000000000000000002",
+            "lane": "run",
+            "digest": "sha256:10ed06d2d50ab68499f347fcd8a346345fde0f189a7d86519772567ce3f4c135",
+            "bytes": "{\"type\":\"prepared\",\"cwd\":\"/Users/you/git/api\"}"
+          }
+        ],
+        "wait_ms": 0
+      },
+      "response_bytes": "{\"header\":{\"v\":1,\"minor\":0,\"control\":\"c9f0f895fb98ab9159f51fd0297e236d\",\"authority\":1,\"principal\":{\"kind\":\"worker\",\"worker\":\"a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3\",\"enrollment\":1},\"session\":\"5e55a1b2c3d4e5f6a7b8c9d0e1f2a3b4\",\"connection\":3,\"boot\":\"4a6c8e0b2d4f6a8c0e2b4d6f8a0c2e4b\"},\"acks\":[{\"stream\":{\"kind\":\"attempt\",\"attempt\":{\"run\":\"3d5f7a9c1e2b4d6f8a0c2e4b6d8f0a1c\",\"n\":1}},\"seq\":2}],\"commands\":[{\"cmd_seq\":12,\"command\":\"c0000000000000000000000000000012\",\"lane\":\"run\",\"attempt\":{\"run\":\"3d5f7a9c1e2b4d6f8a0c2e4b6d8f0a1c\",\"n\":1},\"expected_revision\":3,\"body\":{\"type\":\"bind\",\"body\":{\"attempt\":{\"run\":\"3d5f7a9c1e2b4d6f8a0c2e4b6d8f0a1c\",\"n\":1},\"binding\":\"4b6d8f0a2c4e6a8b0d2f4a6c8e0b2d4f\",\"generation\":1,\"spawn\":1,\"correlation\":\"6e8a0c2e4b6d8f0a1c3e5a7b9d1f3a5c\",\"session_label\":\"wheelhouse\",\"label\":\"S-61\",\"place\":{\"kind\":\"tab\"}}}}]}",
+      "headers": {
+        "x-wh-control-sig": "/8IQoCgMltjs4LFgt/Uh3foJ3QqKax05Fw5dK/zr1IlT5JbdDvZxEjBRL/U/v6sZEesUvkyxmHn7JFB92lqcDg=="
+      }
+    },
+    {
+      "request": {
+        "header": {
+          "v": 1,
+          "minor": 0,
+          "control": "c9f0f895fb98ab9159f51fd0297e236d",
+          "authority": 1,
+          "principal": {
+            "kind": "worker",
+            "worker": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+            "enrollment": 1
+          },
+          "session": "5e55a1b2c3d4e5f6a7b8c9d0e1f2a3b4",
+          "connection": 3,
+          "boot": "4a6c8e0b2d4f6a8c0e2b4d6f8a0c2e4b"
+        },
+        "ack_commands": 12,
+        "events": [
+          {
+            "stream": {
+              "kind": "attempt",
+              "attempt": {
+                "run": "3d5f7a9c1e2b4d6f8a0c2e4b6d8f0a1c",
+                "n": 1
+              }
+            },
+            "seq": 3,
+            "event": "e1000000000000000000000000000003",
+            "lane": "run",
+            "digest": "sha256:673ac3167c51961f618c52dd891cc4176e133ea5aa226e71507a16fff66a6fbc",
+            "bytes": "{\"type\":\"bound\",\"binding\":{\"binding\":\"4b6d8f0a2c4e6a8b0d2f4a6c8e0b2d4f\",\"attempt\":{\"run\":\"3d5f7a9c1e2b4d6f8a0c2e4b6d8f0a1c\",\"n\":1},\"generation\":1,\"worker\":\"a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3\",\"runtime\":\"rex\",\"instance\":\"3f1c2b7a-5d4e-4c3b-9a8f-7e6d5c4b3a21\",\"session\":\"session:wh-1\",\"window\":\"window:7\",\"block\":\"block:91\",\"label\":\"S-61\",\"correlation\":\"6e8a0c2e4b6d8f0a1c3e5a7b9d1f3a5c\",\"state\":\"pending\"}}"
+          },
+          {
+            "stream": {
+              "kind": "attempt",
+              "attempt": {
+                "run": "3d5f7a9c1e2b4d6f8a0c2e4b6d8f0a1c",
+                "n": 1
+              }
+            },
+            "seq": 4,
+            "event": "e1000000000000000000000000000004",
+            "lane": "run",
+            "digest": "sha256:34c999908ff68c0243df9eb16cdead73ac0285837585539feef632f6ef2374f5",
+            "bytes": "{\"type\":\"registered\",\"binding\":\"4b6d8f0a2c4e6a8b0d2f4a6c8e0b2d4f\",\"block\":\"block:91\"}"
+          }
+        ],
+        "wait_ms": 0
+      },
+      "response_bytes": "{\"header\":{\"v\":1,\"minor\":0,\"control\":\"c9f0f895fb98ab9159f51fd0297e236d\",\"authority\":1,\"principal\":{\"kind\":\"worker\",\"worker\":\"a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3\",\"enrollment\":1},\"session\":\"5e55a1b2c3d4e5f6a7b8c9d0e1f2a3b4\",\"connection\":3,\"boot\":\"4a6c8e0b2d4f6a8c0e2b4d6f8a0c2e4b\"},\"acks\":[{\"stream\":{\"kind\":\"attempt\",\"attempt\":{\"run\":\"3d5f7a9c1e2b4d6f8a0c2e4b6d8f0a1c\",\"n\":1}},\"seq\":4}],\"commands\":[{\"cmd_seq\":13,\"command\":\"c0000000000000000000000000000013\",\"lane\":\"control\",\"attempt\":{\"run\":\"3d5f7a9c1e2b4d6f8a0c2e4b6d8f0a1c\",\"n\":1},\"expected_revision\":5,\"body\":{\"type\":\"activate\",\"body\":{\"attempt\":{\"run\":\"3d5f7a9c1e2b4d6f8a0c2e4b6d8f0a1c\",\"n\":1},\"activation\":\"8a0c2e4b6d8f0a2c4e6b8d0f2a4c6e8b\",\"binding\":\"4b6d8f0a2c4e6a8b0d2f4a6c8e0b2d4f\",\"generation\":1,\"intent_revision\":3,\"ttl_ms\":60000,\"launch\":{\"argv\":[\"claude\",\"--\",\"Fix the flaky retry test\"],\"env\":{\"WH_RUN\":\"3d5f7a9c1e2b4d6f8a0c2e4b6d8f0a1c\",\"WH_BINDING\":\"4b6d8f0a2c4e6a8b0d2f4a6c8e0b2d4f\",\"WH_SOCKET\":\"/Users/you/.local/state/wheelhouse/wh.sock\"},\"unset\":[\"HC_TERMINAL_ID\",\"HC_SCOPE\",\"HC_TERMINAL_SOCKET\"],\"cwd\":\"/Users/you/git/api\",\"token\":true}}}}]}",
+      "headers": {
+        "x-wh-control-sig": "pjGsC6exNZqdIG50RK03KVNK3N67OGTf9TxeWO4T5VWKpzHPJOO9uTGMSxrj5UxBhvvy1fb1VORBbgl03shvCA=="
+      }
+    },
+    {
+      "request": {
+        "header": {
+          "v": 1,
+          "minor": 0,
+          "control": "c9f0f895fb98ab9159f51fd0297e236d",
+          "authority": 1,
+          "principal": {
+            "kind": "worker",
+            "worker": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+            "enrollment": 1
+          },
+          "session": "5e55a1b2c3d4e5f6a7b8c9d0e1f2a3b4",
+          "connection": 3,
+          "boot": "4a6c8e0b2d4f6a8c0e2b4d6f8a0c2e4b"
+        },
+        "ack_commands": 13,
+        "events": [
+          {
+            "stream": {
+              "kind": "attempt",
+              "attempt": {
+                "run": "3d5f7a9c1e2b4d6f8a0c2e4b6d8f0a1c",
+                "n": 1
+              }
+            },
+            "seq": 5,
+            "event": "e1000000000000000000000000000005",
+            "lane": "control",
+            "digest": "sha256:1a19fbe45bdcebfcc55f1d1b369abcad0652b45e36f87ba16f674de2b3c5ea26",
+            "bytes": "{\"type\":\"started\",\"activation\":\"8a0c2e4b6d8f0a2c4e6b8d0f2a4c6e8b\",\"binding\":\"4b6d8f0a2c4e6a8b0d2f4a6c8e0b2d4f\",\"generation\":1}"
+          }
+        ],
+        "wait_ms": 10000
+      },
+      "response_bytes": "{\"header\":{\"v\":1,\"minor\":0,\"control\":\"c9f0f895fb98ab9159f51fd0297e236d\",\"authority\":1,\"principal\":{\"kind\":\"worker\",\"worker\":\"a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3\",\"enrollment\":1},\"session\":\"5e55a1b2c3d4e5f6a7b8c9d0e1f2a3b4\",\"connection\":3,\"boot\":\"4a6c8e0b2d4f6a8c0e2b4d6f8a0c2e4b\"},\"acks\":[{\"stream\":{\"kind\":\"attempt\",\"attempt\":{\"run\":\"3d5f7a9c1e2b4d6f8a0c2e4b6d8f0a1c\",\"n\":1}},\"seq\":5}]}",
+      "headers": {
+        "x-wh-control-sig": "nHWziLIqXaXMiW30U5zNLd46d06fuID+h1OoyLdeA1itPGeQlooUPIyQcwTvMrASTyBDcT4RrLaUxlA2i4E/Cw=="
+      }
+    }
+  ],
+  "local_endpoint": [
+    {
+      "path": "/worker/local/v1/register",
+      "body": {
+        "correlation": "6e8a0c2e4b6d8f0a1c3e5a7b9d1f3a5c",
+        "block": "block:91",
+        "pid": 48213
+      },
+      "status": 200,
+      "reply": {
+        "wait": true
+      }
+    },
+    {
+      "path": "/worker/local/v1/activate",
+      "body": {
+        "correlation": "6e8a0c2e4b6d8f0a1c3e5a7b9d1f3a5c"
+      },
+      "status": 200,
+      "reply": {
+        "argv": [
+          "claude",
+          "--",
+          "Fix the flaky retry test"
+        ],
+        "env": {
+          "WH_RUN": "3d5f7a9c1e2b4d6f8a0c2e4b6d8f0a1c",
+          "WH_BINDING": "4b6d8f0a2c4e6a8b0d2f4a6c8e0b2d4f",
+          "WH_SOCKET": "/Users/you/.local/state/wheelhouse/wh.sock",
+          "WH_RUN_TOKEN_FILE": "/Users/you/.local/state/wheelhouse/worker/runs/3d5f7a9c1e2b4d6f8a0c2e4b6d8f0a1c.1/token"
+        },
+        "unset": [
+          "HC_TERMINAL_ID",
+          "HC_SCOPE",
+          "HC_TERMINAL_SOCKET"
+        ],
+        "cwd": "/Users/you/git/api"
+      }
+    },
+    {
+      "path": "/worker/local/v1/exec",
+      "body": {
+        "correlation": "6e8a0c2e4b6d8f0a1c3e5a7b9d1f3a5c",
+        "ok": true
+      },
+      "status": 200
+    },
+    {
+      "path": "/worker/local/v1/register",
+      "about": "a second wrapper with the same correlation",
+      "body": {
+        "correlation": "6e8a0c2e4b6d8f0a1c3e5a7b9d1f3a5c",
+        "block": "block:92",
+        "pid": 48555
+      },
+      "status": 409,
+      "reply": {
+        "error": {
+          "code": "duplicate_wrapper",
+          "message": "Another pane already holds this launch: this one gets nothing.",
+          "retry": "never",
+          "correlation": "aa01bb02"
+        }
+      }
+    },
+    {
+      "path": "/worker/local/v1/register",
+      "about": "a wrapper from a spawn that was replaced",
+      "body": {
+        "correlation": "9c1e3a5b7d9f1b3d5f7a9c1e3b5d7f9a",
+        "block": "block:93",
+        "pid": 48601
+      },
+      "status": 410,
+      "reply": {
+        "error": {
+          "code": "gone",
+          "message": "This launch was replaced: this pane gets nothing.",
+          "retry": "never",
+          "correlation": "aa01bb03"
+        }
+      }
+    }
+  ]
+}

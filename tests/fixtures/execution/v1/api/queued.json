@@ -1,0 +1,79 @@
+{
+  "about": "M2, on the Studio's control plane. A run pinned to the laptop, which isn't reporting, is accepted and waits, visibly. A valid queued run is accepted, never an error (WH-FLEET §4).",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/runs",
+    "body": {
+      "v": 1,
+      "request_id": "2c3d4e5f60718293a4b5c6d7e8f90a1b",
+      "spec": {
+        "v": 1,
+        "target": {
+          "kind": "new_docket"
+        },
+        "role": {
+          "kind": "agent"
+        },
+        "agent": {
+          "app": "claude-code"
+        },
+        "prompt": {
+          "text": "Fix the flaky retry test"
+        },
+        "workspace": {
+          "kind": "folder",
+          "path": "/Users/you/git/api"
+        },
+        "placement": {
+          "mode": "pin",
+          "worker": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3"
+        }
+      }
+    }
+  },
+  "normalized_spec_digest": "sha256:73bb58a57f4b5379207cf8e2fa84c3ac17ddd52d9d72acc88c9a3b5f4fd12d95",
+  "response": {
+    "status": 202,
+    "body": {
+      "run": {
+        "run": "2c4e6a8b0d2f4a6c8e0b2d4f6a8c0e2b",
+        "alias": "S-62/r1",
+        "docket": "S-62",
+        "role": {
+          "kind": "agent"
+        },
+        "spec_digest": "sha256:73bb58a57f4b5379207cf8e2fa84c3ac17ddd52d9d72acc88c9a3b5f4fd12d95",
+        "desired": "run",
+        "status": "queued",
+        "revision": 1,
+        "queue": {
+          "code": "pinned_worker_offline",
+          "text": "Waiting · pinned to mbp, which hasn't reported for 2 min",
+          "since": "2026-12-12T18:04:11.120Z"
+        },
+        "created_at": "2026-12-12T18:04:11.120Z",
+        "updated_at": "2026-12-12T18:04:11.120Z"
+      },
+      "request": {
+        "id": "2c3d4e5f60718293a4b5c6d7e8f90a1b",
+        "replayed": false
+      }
+    }
+  },
+  "then": {
+    "runtime_create_calls": 0,
+    "exec_attempts": [],
+    "record": [
+      {
+        "kind": "observed",
+        "data": {
+          "what": "run",
+          "v": 1,
+          "event": "requested",
+          "run": "2c4e6a8b0d2f4a6c8e0b2d4f6a8c0e2b",
+          "alias": "S-62/r1"
+        }
+      }
+    ]
+  }
+}

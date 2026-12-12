@@ -1,0 +1,240 @@
+{
+  "about": "M2. The laptop reconnects after its lid was closed, with a new boot and a live attempt on S-61. Proves T07's new-boot case and §10.4.",
+  "keys": {
+    "worker": "ed25519:29acbae141bccaf0b22e1a94d34d0bc7361e526d0bfe12c89794bc9322966dd7",
+    "control": "ed25519:ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+    "seeds": "worker: bytes 32..63; control: 32 bytes of 7. Test only."
+  },
+  "register": {
+    "v": 1,
+    "minor_min": 0,
+    "minor_max": 0,
+    "control": "c9f0f895fb98ab9159f51fd0297e236d",
+    "principal": {
+      "kind": "worker",
+      "worker": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+      "enrollment": 1
+    },
+    "boot": "4a6c8e0b2d4f6a8c0e2b4d6f8a0c2e4b",
+    "capabilities": {
+      "protocol": {
+        "major": 1,
+        "minor_min": 0,
+        "minor_max": 0
+      },
+      "features": [
+        "activation.exec_gate"
+      ],
+      "os": "macos",
+      "arch": "aarch64",
+      "runtimes": [
+        {
+          "kind": "rex",
+          "version": "1.0.1",
+          "instance": "3f1c2b7a-5d4e-4c3b-9a8f-7e6d5c4b3a21",
+          "boot": "0b6f2c1e-6d0a-4c4e-9a53-2f7c0d8e5b41",
+          "create_idempotency": "none",
+          "coverage": true,
+          "input": {
+            "readiness": true,
+            "paste": true,
+            "keys": true,
+            "answers": [
+              "claude-code",
+              "agy"
+            ]
+          }
+        }
+      ],
+      "agents": [
+        {
+          "app": "claude-code",
+          "version": "2.1.341",
+          "hooks": true
+        },
+        {
+          "app": "codex",
+          "hooks": true
+        }
+      ],
+      "tools": [
+        "git",
+        "node",
+        "rust"
+      ],
+      "workspace": {
+        "folder": true,
+        "modes": [
+          "isolated"
+        ],
+        "local_clone": true,
+        "bundles": true
+      },
+      "limits": {
+        "slots": 4,
+        "disk_free_mb": 182000,
+        "max_bundle_mb": 64
+      },
+      "ephemeral": false
+    },
+    "inventory": {
+      "revision": 1,
+      "runtimes": [
+        {
+          "instance": "3f1c2b7a-5d4e-4c3b-9a8f-7e6d5c4b3a21",
+          "boot": "0b6f2c1e-6d0a-4c4e-9a53-2f7c0d8e5b41",
+          "coverage": {
+            "coverage": "complete"
+          },
+          "panes": [
+            {
+              "block": "block:91",
+              "session": "session:wh-1",
+              "label": "S-61",
+              "binding": [
+                "4b6d8f0a2c4e6a8b0d2f4a6c8e0b2d4f",
+                1
+              ],
+              "correlation": "6e8a0c2e4b6d8f0a1c3e5a7b9d1f3a5c",
+              "state": "working",
+              "input": {
+                "input": "busy"
+              }
+            }
+          ],
+          "unmanaged": 3
+        }
+      ],
+      "launches": [
+        {
+          "attempt": {
+            "run": "3d5f7a9c1e2b4d6f8a0c2e4b6d8f0a1c",
+            "n": 1
+          },
+          "binding": "4b6d8f0a2c4e6a8b0d2f4a6c8e0b2d4f",
+          "generation": 1,
+          "correlation": "6e8a0c2e4b6d8f0a1c3e5a7b9d1f3a5c",
+          "spawn": 1,
+          "intent_at": "2026-12-12T18:04:11.120Z",
+          "create": {
+            "create": "created",
+            "session": "session:wh-1",
+            "window": "window:7",
+            "block": "block:91"
+          },
+          "registered": {
+            "block": "block:91",
+            "pid": 48213,
+            "at": "2026-12-12T18:04:12.010Z"
+          },
+          "activation": {
+            "activation": "8a0c2e4b6d8f0a2c4e6b8d0f2a4c6e8b",
+            "consumed_at": "2026-12-12T18:04:12.300Z",
+            "exec": {
+              "exec": "started"
+            }
+          }
+        }
+      ],
+      "capacity": {
+        "slots_free": 3,
+        "slots_total": 4,
+        "unmanaged_agents": 3,
+        "disk_free_mb": 182000,
+        "draining": false
+      }
+    },
+    "cursors": {
+      "commands_acked": 13,
+      "written": [
+        {
+          "stream": {
+            "kind": "attempt",
+            "attempt": {
+              "run": "3d5f7a9c1e2b4d6f8a0c2e4b6d8f0a1c",
+              "n": 1
+            }
+          },
+          "seq": 6
+        }
+      ]
+    }
+  },
+  "welcome": {
+    "header": {
+      "v": 1,
+      "minor": 0,
+      "control": "c9f0f895fb98ab9159f51fd0297e236d",
+      "authority": 1,
+      "principal": {
+        "kind": "worker",
+        "worker": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+        "enrollment": 1
+      },
+      "session": "5e55a1b2c3d4e5f6a7b8c9d0e1f2a3b4",
+      "connection": 3,
+      "boot": "4a6c8e0b2d4f6a8c0e2b4d6f8a0c2e4b"
+    },
+    "features": [
+      "activation.exec_gate"
+    ],
+    "grant": {
+      "revision": 1,
+      "projects": [
+        "captjt/*"
+      ],
+      "roles": [
+        "agent",
+        "reviewer"
+      ],
+      "max_slots": 4,
+      "trust": "owner"
+    },
+    "tuning": {
+      "max_wait_ms": 10000,
+      "stale_after_ms": 30000,
+      "offer_ttl_ms": 30000,
+      "prepare_lease_ms": 120000,
+      "activation_ttl_ms": 60000,
+      "max_events": 256,
+      "max_event_bytes": 65536,
+      "max_body_bytes": 1048576
+    },
+    "acks": [
+      {
+        "stream": {
+          "kind": "attempt",
+          "attempt": {
+            "run": "3d5f7a9c1e2b4d6f8a0c2e4b6d8f0a1c",
+            "n": 1
+          }
+        },
+        "seq": 5
+      }
+    ],
+    "resume": [
+      {
+        "attempt": {
+          "run": "3d5f7a9c1e2b4d6f8a0c2e4b6d8f0a1c",
+          "n": 1
+        },
+        "verdict": "continue"
+      }
+    ],
+    "signature": "ILxwSQIuqmncoO/YOjAajFtyq1d7P7ry6LgslL1g/Y04TbBYpZA01Rf9Ey0POo0vI76TnNdcZjrI+l20vXSOBQ=="
+  },
+  "welcome_signed_lines": "wh-welcome/v1\nc9f0f895fb98ab9159f51fd0297e236d\n1\nworker:a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3\n1\n5e55a1b2c3d4e5f6a7b8c9d0e1f2a3b4\n3\n4a6c8e0b2d4f6a8c0e2b4d6f8a0c2e4b",
+  "then": {
+    "exec_workers": {
+      "worker_id": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+      "boot_id": "4a6c8e0b2d4f6a8c0e2b4d6f8a0c2e4b",
+      "connection": 3,
+      "session_id": "5e55a1b2c3d4e5f6a7b8c9d0e1f2a3b4"
+    },
+    "attempt": {
+      "phase": "running",
+      "obs_quality": "current"
+    },
+    "worker_resends": "event 6 of the attempt stream (written 6, acked 5)"
+  }
+}
