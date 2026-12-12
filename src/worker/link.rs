@@ -1,0 +1,214 @@
+//! `ControlLink` (docs/fleet-v2.md §8.1, §10): the one way a worker talks to
+//! a control plane. `Embedded` makes direct typed calls into the hub's
+//! control plane (M1-B's `control::admit` and the outbox, M1-D's dispatch);
+//! `Remote` is HTTPS (M2-A). Same messages, same sequence numbers, same
+//! outbox rows: embedded just skips HTTP.
+//!
+//! [`pump`] drives one link: `Register` with a full inventory and the
+//! cursors, then `exchange` in a loop, applying commands in `cmd_seq` order
+//! and resending every unacked event until it's acked (§10.5).
+
+use anyhow::Result;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use super::Worker;
+use crate::execution::ids::{ControlId, EnrollmentGen};
+use crate::execution::journal::ReservationState;
+use crate::execution::wire::{
+    CapacityNow, Cursors, ExchangeRequest, ExchangeResponse, Header, Inventory, PROTOCOL_MAJOR, PaneSeen, Principal, Register, RuntimeInventory, Verdict, Welcome,
+};
+
+pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+pub trait ControlLink: Send + Sync {
+    /// The control plane this link reaches: every journal row it touches names it (S9).
+    fn control(&self) -> ControlId;
+    fn enrollment(&self) -> EnrollmentGen {
+        1
+    }
+    fn register(&self, r: Register) -> BoxFut<'_, Result<Welcome>>;
+    /// Answers at once with what's there, or waits up to `wait_ms` for a
+    /// command. A newer exchange supersedes a waiting one (S4).
+    fn exchange(&self, r: ExchangeRequest) -> BoxFut<'_, Result<ExchangeResponse>>;
+}
+
+impl Worker {
+    /// A full inventory (§10.4): the local Rex's managed panes and its
+    /// coverage, the reservations and launches that haven't ended.
+    pub fn inventory(&self, control: ControlId) -> Result<Inventory> {
+        let (reservations, launches) = self.read(|t| {
+            let r: Vec<_> = t
+                .reservations()?
+                .into_iter()
+                .filter(|r| r.control == control && matches!(r.state, ReservationState::Held | ReservationState::Preparing | ReservationState::Launched))
+                .map(|r| r.view())
+                .collect();
+            let l: Vec<_> = super::open_launches(t)?.into_iter().filter(|l| l.control == control).collect();
+            Ok((r, l))
+        })?;
+        let panes = self.observe.panes();
+        let mut seen = Vec::new();
+        let mut managed = std::collections::BTreeSet::new();
+        for l in &launches {
+            let Some(b) = l.block() else { continue };
+            managed.insert(b.to_string());
+            if let Some(p) = panes.iter().find(|p| p.block == b) {
+                let state = p.records.iter().find(|r| r.is_root()).map(|r| r.state.clone());
+                seen.push(PaneSeen {
+                    block: p.block.clone(),
+                    session: p.session.clone(),
+                    label: p.label.clone(),
+                    binding: Some((l.binding, l.generation)),
+                    correlation: Some(l.correlation),
+                    state,
+                    input: None,
+                });
+            }
+        }
+        let unmanaged = panes.iter().filter(|p| !managed.contains(&p.block) && p.records.iter().any(|r| !r.is_wrapper())).count() as u32;
+        let ids = self.rex.ids();
+        let coverage = match self.observe.coverage() {
+            crate::mirror::Coverage::Complete => crate::execution::wire::Coverage::Complete,
+            crate::mirror::Coverage::Partial => crate::execution::wire::Coverage::Partial { missing: vec![] },
+            crate::mirror::Coverage::Failed => crate::execution::wire::Coverage::Failed { why: "Rex isn't read now".into() },
+        };
+        Ok(Inventory {
+            revision: 1,
+            base: None,
+            runtimes: vec![RuntimeInventory { instance: ids.instance, boot: ids.boot, coverage, panes: seen, unmanaged }],
+            reservations,
+            launches: launches.iter().map(|l| l.view()).collect(),
+            capacity: CapacityNow { slots_free: u32::MAX, slots_total: u32::MAX, unmanaged_agents: unmanaged, disk_free_mb: 0, draining: self.mem(|m| m.draining) },
+        })
+    }
+
+    /// What this worker can do (§3.6): its Rex, the exec-gated activation
+    /// (§8.3), registered folders only (M1), and no slot limit (§8.2).
+    pub fn capabilities(&self) -> crate::execution::worker::Capabilities {
+        use crate::execution::spec::AgentApp;
+        use crate::execution::worker::{AgentCap, Capabilities, Limits, ProtocolRange, WorkspaceCaps};
+        let agent = |app| AgentCap { app, version: None, hooks: true, models: vec![] };
+        Capabilities {
+            protocol: ProtocolRange { major: PROTOCOL_MAJOR, minor_min: 0, minor_max: crate::execution::wire::PROTOCOL_MINOR },
+            features: ["activation.exec_gate".to_string()].into(),
+            os: if std::env::consts::OS == "macos" { "macos".into() } else { std::env::consts::OS.into() },
+            arch: std::env::consts::ARCH.into(),
+            runtimes: vec![self.rex.capability()],
+            agents: vec![agent(AgentApp::ClaudeCode), agent(AgentApp::Codex), agent(AgentApp::Agy), agent(AgentApp::Pi)],
+            tools: Default::default(),
+            workspace: WorkspaceCaps { folder: true, modes: Default::default(), local_clone: false, bundles: false },
+            limits: Limits { slots: u32::MAX, disk_free_mb: 0, max_bundle_mb: 0 },
+            ephemeral: false,
+        }
+    }
+
+    fn register_message(&self, link: &dyn ControlLink) -> Result<Register> {
+        let control = link.control();
+        let (acked, written) = self.journal(|j| Ok((j.commands_acked(control)?, j.written(control)?)))?;
+        Ok(Register {
+            v: PROTOCOL_MAJOR,
+            minor_min: 0,
+            minor_max: crate::execution::wire::PROTOCOL_MINOR,
+            control,
+            principal: Principal::Worker { worker: self.worker, enrollment: link.enrollment() },
+            boot: self.boot,
+            capabilities: Some(self.capabilities()),
+            pools: vec![],
+            inventory: self.inventory(control)?,
+            cursors: Cursors { commands_acked: acked, written },
+        })
+    }
+
+    /// Act on Welcome's verdicts (§10.4): `Void` releases a reservation the
+    /// control plane no longer holds; `Stop` stops it as a Cancel would;
+    /// `Inspect` reconciles it; `Continue` goes on.
+    async fn welcome(&self, control: ControlId, w: &Welcome) -> Result<()> {
+        self.journal(|j| j.ack(control, &w.acks))?;
+        for v in &w.resume {
+            match v.verdict {
+                Verdict::Continue => {}
+                Verdict::Inspect => {
+                    self.reconcile_one(control, v.attempt).await;
+                }
+                Verdict::Void => {
+                    self.tx(|t| {
+                        if let Some(r) = t.reservation_of(control, v.attempt)?
+                            && matches!(r.state, ReservationState::Held | ReservationState::Preparing)
+                        {
+                            t.set_reservation(r.offer, ReservationState::Void)?;
+                        }
+                        Ok(())
+                    })?;
+                }
+                Verdict::Stop => {
+                    let launches = self.tx(|t| {
+                        t.fence(control, v.attempt)?;
+                        t.launches_of(control, v.attempt)
+                    })?;
+                    // As a Cancel with its pane closed (C1).
+                    if let Some(l) = launches.into_iter().filter(|l| l.void.is_none()).max_by_key(|l| l.spawn) {
+                        self.stop(&l, true).await?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A command that couldn't be applied is journaled `rejected`, and
+    /// `CommandRejected` says so (the control plane voids it), so the link
+    /// goes on past it rather than meeting it again after every Register
+    /// (C12). Only a journal that can't take even that stops the link.
+    fn reject(&self, control: ControlId, c: &crate::execution::wire::WireCommand, e: &anyhow::Error) -> Result<()> {
+        say!("worker: command {} ({}) wasn't applied: {e:#}", c.cmd_seq, c.command);
+        self.tx(|t| {
+            if t.command(control, c)?.is_none() {
+                t.put_command(control, c, "rejected")?;
+            }
+            let detail = crate::runtime::redact_secrets(&format!("{e:#}"));
+            t.event(
+                control,
+                &crate::execution::wire::Stream::Principal,
+                crate::execution::wire::Lane::Control,
+                &crate::execution::wire::EventBody::CommandRejected { command: c.command, reason: crate::execution::codes::ReasonCode::Other, detail },
+            )
+        })?;
+        self.events.notify_waiters();
+        Ok(())
+    }
+
+    /// Drive one link until it fails: register, then exchange. The caller
+    /// supervises it and calls again after a failure.
+    pub async fn pump(&self, link: Arc<dyn ControlLink>) -> Result<()> {
+        let control = link.control();
+        // §8.1: reconciliation, then offers. No Register, so no offers,
+        // until the boot's pass has run (C5).
+        self.until_booted().await;
+        let welcome = link.register(self.register_message(link.as_ref())?).await?;
+        self.welcome(control, &welcome).await?;
+        let header: Header = welcome.header.clone();
+        loop {
+            let events = self.journal(|j| j.unacked(control))?;
+            let ack_commands = self.journal(|j| j.commands_acked(control))?;
+            let idle = events.is_empty();
+            let req = ExchangeRequest { header: header.clone(), ack_commands, events, inventory: None, wait_ms: if idle { welcome.tuning.max_wait_ms } else { 0 } };
+            // A new event supersedes a waiting exchange (S4).
+            let notified = self.events.notified();
+            let reply = tokio::select! {
+                r = link.exchange(req) => Some(r?),
+                _ = notified, if idle => None,
+            };
+            let Some(reply) = reply else { continue };
+            self.journal(|j| j.ack(control, &reply.acks))?;
+            let mut commands = reply.commands;
+            commands.sort_by_key(|c| c.cmd_seq);
+            for c in &commands {
+                if let Err(e) = self.apply(control, c).await {
+                    self.reject(control, c, &e)?;
+                }
+            }
+        }
+    }
+}

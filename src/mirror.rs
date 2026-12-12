@@ -70,11 +70,41 @@ pub struct Record {
     pub msg: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
+    /// The pane's foreground process when the report arrived, as Rex keeps
+    /// it (`owner {pid, name}`): what a wrapper's record is checked against
+    /// (docs/fleet-v2.md §8.3, N5). Absent when Rex couldn't tell.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_owner")]
+    pub owner: Option<Owner>,
 }
+
+/// An `owner` that doesn't read is no owner: the record itself is kept
+/// (C10). A reader that skipped the whole record would lose an agent's status.
+fn lenient_owner<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Owner>, D::Error> {
+    let v = Option::<Value>::deserialize(d)?;
+    Ok(v.and_then(|v| serde_json::from_value(v).ok()))
+}
+
+/// The process that made a status report: Rex's `ReportingProcess`. Compare
+/// the name as well as the pid, since the system reuses pids.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Owner {
+    pub pid: u32,
+    #[serde(default)]
+    pub name: String,
+}
+
+/// The app a Wheelhouse wrapper reports as while it waits to start an
+/// agent (`wh __activate`, docs/fleet-v2.md §8.3). Never an agent's.
+pub const WRAPPER_APP: &str = "wh";
 
 impl Record {
     pub fn is_root(&self) -> bool {
         self.id.is_empty()
+    }
+
+    /// Whether a Wheelhouse wrapper made this record (N4).
+    pub fn is_wrapper(&self) -> bool {
+        self.effective_app.as_deref().or(self.app.as_deref()) == Some(WRAPPER_APP)
     }
 }
 
@@ -134,6 +164,10 @@ pub struct Pane {
     process_cwd: Option<String>,
     /// The foreground process's name, such as `claude` or `zsh`.
     pub process: Option<String>,
+    /// The foreground process's id, when Rex gave it: with `process`, what
+    /// tells a live wrapper from another program (docs/fleet-v2.md §8.3, N5).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
     pub records: BTreeMap<String, Record>,
     /// How much of it was read: `failed` when its status couldn't be (its
     /// records are from before), `partial` when it's known only from its
@@ -161,6 +195,7 @@ impl Pane {
             reported_cwd: None,
             process_cwd: None,
             process: None,
+            pid: None,
             records: BTreeMap::new(),
             coverage: Coverage::Complete,
         }
@@ -186,19 +221,21 @@ impl Pane {
     }
 
     /// The agent or program that reports status here, such as `claude-code`.
-    /// Before an agent reports anything, the program running says which.
+    /// Before an agent reports anything, the program running says which. A
+    /// Wheelhouse wrapper's record (`app: "wh"`) is never taken for the
+    /// pane's app, so a wrapper waiting to start an agent isn't an agent,
+    /// and one whose record outlived its exec doesn't hide the agent (N4).
     pub fn app(&self) -> Option<&str> {
-        self.root()
-            .and_then(|r| r.effective_app.as_deref().or(r.app.as_deref()))
-            .or_else(|| self.records.values().find_map(|r| r.effective_app.as_deref().or(r.app.as_deref())))
-            .map(canonical_app)
-            .or(match self.process.as_deref() {
-                Some("claude") => Some("claude-code"),
-                Some("codex") => Some("codex"),
-                Some("agy") => Some("agy"),
-                Some("pi") => Some("pi"),
-                _ => None,
-            })
+        fn app(r: &Record) -> Option<&str> {
+            r.effective_app.as_deref().or(r.app.as_deref()).filter(|_| !r.is_wrapper())
+        }
+        self.root().and_then(app).or_else(|| self.records.values().find_map(app)).map(canonical_app).or(match self.process.as_deref() {
+            Some("claude") => Some("claude-code"),
+            Some("codex") => Some("codex"),
+            Some("agy") => Some("agy"),
+            Some("pi") => Some("pi"),
+            _ => None,
+        })
     }
 
     /// The most urgent record, or `None` with no records.
@@ -551,6 +588,7 @@ fn set_process(p: &mut Pane, fg: &Value) {
         return;
     }
     p.process = s(&fg["name"]).map(|name| launcher(fg).filter(|_| INTERPRETERS.contains(&name.as_str())).unwrap_or(name));
+    p.pid = fg["pid"].as_u64().and_then(|n| u32::try_from(n).ok());
     if let Some(cwd) = s(&fg["cwd"]) {
         p.process_cwd = Some(cwd);
         p.refresh_cwd();
@@ -689,6 +727,46 @@ mod tests {
         );
         assert_eq!(m.panes["d"].app(), Some("agy"));
         assert!(m.panes["d"].is_agent());
+    }
+
+    /// N4, N5: a Wheelhouse wrapper's status record (`app: "wh"`) is never
+    /// the pane's app, before or after its exec; Rex's `owner` on a record
+    /// and the foreground pid are kept.
+    #[test]
+    fn a_wrapper_is_never_an_agent_and_its_owner_and_pid_are_kept() {
+        let mut m = Mirror::default();
+        let wrapper: Record = serde_json::from_value(json!({
+            "id": "wh", "state": "working", "app": "wh", "title": "c0441e1a7f3b5d9e2a4c6e8f0b2d4f6a",
+            "msg": "Waiting for Wheelhouse to start this agent", "updated_at": "2026-12-12T18:04:12.000Z",
+            "owner": { "pid": 48213, "name": "wh" }
+        }))
+        .unwrap();
+        assert_eq!(wrapper.owner, Some(Owner { pid: 48213, name: "wh".into() }));
+        assert!(wrapper.is_wrapper() && !wrapper.is_root());
+        let fg = |name: &str, pid: u32| json!({ "foreground": { "pid": pid, "name": name, "cwd": "/w" } });
+        m.apply_pane_status("s", "w", vec![wrapper.clone()], Some(&fg("wh", 48213)), None);
+        let p = &m.panes["w"];
+        assert_eq!((p.app(), p.is_agent()), (None, false), "a waiting wrapper isn't an agent");
+        assert_eq!((p.process.as_deref(), p.pid), (Some("wh"), Some(48213)));
+        // Its record left behind after the exec doesn't hide the agent.
+        m.apply_pane_status("s", "w", vec![wrapper], Some(&fg("claude", 48213)), None);
+        assert_eq!(m.panes["w"].app(), Some("claude-code"));
+        assert!(m.panes["w"].is_agent());
+        // A foreground with no pid leaves none.
+        m.apply_pane_status("s", "w", vec![], Some(&json!({ "foreground": { "name": "zsh" } })), None);
+        assert_eq!(m.panes["w"].pid, None);
+        // A wrapper's record serializes its owner as Rex gives it.
+        let r = Record { state: "working".into(), app: Some(WRAPPER_APP.into()), owner: Some(Owner { pid: 7, name: "wh".into() }), ..Default::default() };
+        assert_eq!(serde_json::to_value(&r).unwrap()["owner"], json!({ "pid": 7, "name": "wh" }));
+    }
+
+    /// C10: an `owner` that doesn't read is no owner, and the record stays.
+    #[test]
+    fn a_record_with_a_bad_owner_is_kept() {
+        for owner in [json!({ "name": "claude" }), json!("garbage"), json!(null)] {
+            let r: Record = serde_json::from_value(json!({ "state": "blocked", "app": "claude-code", "owner": owner })).unwrap();
+            assert_eq!((r.state.as_str(), r.owner), ("blocked", None));
+        }
     }
 
     #[test]

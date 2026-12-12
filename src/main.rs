@@ -73,6 +73,10 @@ mod traffic;
 mod usage;
 mod views;
 mod watch;
+// Fleet v2's worker (docs/fleet-v2.md §8). Most of it waits for the
+// embedded control link (M1-B, M1-D) to drive it.
+#[allow(dead_code)]
+mod worker;
 
 use anyhow::{Context, Result, bail};
 use clap::{CommandFactory, Parser, Subcommand};
@@ -691,6 +695,10 @@ enum TeamCmd {
 }
 
 fn main() {
+    // The Fleet v2 wrapper, before anything else `wh` does at startup (§8.3).
+    if let Some(code) = worker::wrapper::run_if_asked() {
+        std::process::exit(code);
+    }
     complete::answer(Cli::command);
     let cli = Cli::parse();
     let result = match cli.cmd {
@@ -1361,6 +1369,11 @@ fn serve() -> Result<()> {
                 None => format!("no node id (@local, dockets {}-)", core.fleet.prefix()),
             }
         );
+        // Fleet v2's worker, before the agents load (N8): its journal, boot,
+        // partition and receipt signer. Without it the hub runs as before.
+        if let Err(e) = worker::boot(&dir) {
+            say!("the worker didn't start: {e:#}");
+        }
         // Run entries queued while a docket's pen was away, for dockets
         // written here now (docs/fleet-v2.md §5.4 #6, V2): before the
         // tracker loads, so it doesn't follow a pane whose release waited,
@@ -1379,6 +1392,7 @@ fn serve() -> Result<()> {
         supervise("Rex hosts", shared.clone(), runtime::rex::follow_hosts);
         supervise("the Herdr mirror", shared.clone(), runtime::herdr::follow);
         supervise("agents", shared.clone(), agents::tick_loop);
+        supervise("the worker", shared.clone(), worker::run_embedded);
         supervise("the tailnet", shared.clone(), tailnet::watch);
         supervise("Linear", shared.clone(), linear::follow);
         supervise("message delivery", shared.clone(), messages::deliver_loop);

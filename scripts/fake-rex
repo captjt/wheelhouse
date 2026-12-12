@@ -31,7 +31,19 @@
 # (a pane's process), each true for every one or a list of the session or
 # block ids that fail.
 # A pane keeps the words it runs in "argv". Records are program
-# status records. Each of "hosts" is another Rex server, reached with -S:
+# status records, each with the "owner" ({pid, name}) that reported it.
+# "exec_argv": true makes a new pane really run its argv, with REX_BLOCK
+# and REX_SESSION set, so a program in it can call back (Fleet v2's
+# wrapper registers): the pane's "pid" is its process, "process" follows
+# the name that process runs as (it changes on an exec), and the OSC 7501
+# program status reports it writes become its records, as Rex keeps them
+# (a "clear" report removes one). When the process exits the pane closes,
+# as Rex closes a terminal whose command ended, unless "keep_open": true
+# leaves a shell in it, with a pid above any real one (1000000 + the
+# program's), so nothing ever signals it. "drop_create_reply": true makes the pane (and runs
+# its argv) and then loses the reply, as a connection that drops after
+# the request went in. server.status says the server's "instance_id"
+# (a new one is a Rex restart). Each of "hosts" is another Rex server, reached with -S:
 # what's read and written then is that host's part, and its "endpoints" are
 # where it's reached; "listeners" are where this server is. A pane's list_dir lists
 # real folders: "~" is its server's "home", a folder on this Mac.
@@ -52,10 +64,14 @@ done
 set -- "${args[@]}"
 
 # Change the world: a jq filter over this server's part, one writer at a time.
+# A world that's gone (its test ended) can't be changed.
 edit() { # filter [jq args...]
   local f=$1
   shift
-  until mkdir "$world.lock" 2>/dev/null; do sleep 0.05; done
+  until mkdir "$world.lock" 2>/dev/null; do
+    [ -e "$world" ] || return 1
+    sleep 0.05
+  done
   if jq --arg srv "$srv" "$@" "if \$srv == \"\" then ($f) else .hosts[\$srv] |= ($f) end" "$world" >"$world.tmp"; then mv "$world.tmp" "$world"; fi
   rmdir "$world.lock"
 }
@@ -68,6 +84,16 @@ pane_json() { # block label cwd [argv...]: what it runs, word for word, for a te
   jq -nc --arg b "$b" --arg l "$l" --arg c "$c" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
     --argjson argv "$(printf '%s\0' "$@" | jq -Rsc 'split("\u0000")[:-1]')" \
     '{block_id: $b, label: $l, cwd: $c, process: "claude", argv: $argv, records: [{state: "idle", app: "claude-code", updated_at: $at}]}'
+}
+
+# A new pane that really runs its argv ("exec_argv"): no status until its
+# program reports one, named after the program, with its pid.
+exec_pane_json() { # block label cwd pid [argv...]
+  local b=$1 l=$2 c=$3 pid=$4
+  shift 4
+  jq -nc --arg b "$b" --arg l "$l" --arg c "$c" --argjson pid "$pid" --arg name "${1##*/}" \
+    --argjson argv "$(printf '%s\0' "$@" | jq -Rsc 'split("\u0000")[:-1]')" \
+    '{block_id: $b, label: $l, cwd: $c, process: $name, pid: $pid, argv: $argv, records: []}'
 }
 
 # jq over this server's part of the world: $w.
@@ -92,18 +118,114 @@ before_open() {
     sleep "$delay"
   fi
 }
-# Its reply, once it's open: as asked, or one that doesn't read, or none.
+# Its reply, once it's open: as asked, or one that doesn't read, or none;
+# held first while "hold_reply" stays true, then lost with "drop_create_reply".
 open_reply() { # json
   local i=0
   while [ "$(q '$w.hold_reply // false')" = true ] && [ $i -lt 600 ]; do
     sleep 0.1
     i=$((i + 1))
   done
+  drop_reply
   case "$(q '$w.open_reply // ""' | jq -r .)" in
     bad) echo '{"session_id": "trunc' ;;
     lost) echo 'Error: stream response "control-1" failed: connection lost' >&2; exit 1 ;;
     *) printf '%s\n' "$1" ;;
   esac
+}
+
+# Run a new pane's argv for real, in the background: its output goes to a
+# file standing for the terminal, never to this call's own output.
+spawn_argv() { # session block cwd tty argv... ; prints the pid
+  local sid=$1 b=$2 c=$3 tty=$4
+  shift 4
+  (
+    cd "$c" 2>/dev/null || cd /
+    export REX_BLOCK=$b REX_SESSION=$sid
+    unset REX_CLIENT REX_SERVER
+    exec "$@"
+  ) >"$tty" 2>&1 </dev/null &
+  echo $!
+}
+
+# Follow a pane's program as Rex does, until it exits: the OSC 7501 reports
+# it writes become the pane's records (owned by it), and its name is read
+# again as it runs (an exec changes it). Then the pane closes, or with
+# "keep_open" shows a shell with only its done, error and idle records.
+monitor() { # session block pid tty
+  local sid=$1 b=$2 pid=$3 tty=$4 applied=0 last="" name reports n
+  while :; do
+    # The world went with its test: so does the pane's program.
+    if [ ! -e "$world" ]; then
+      kill -9 "$pid" 2>/dev/null || true
+      return
+    fi
+    if kill -0 "$pid" 2>/dev/null; then
+      name=$(ps -o comm= -p "$pid" 2>/dev/null | sed 's#.*/##')
+      [ -n "$name" ] || name=$last
+    else
+      name=""
+    fi
+    if [ -n "$name" ] && [ "$name" != "$last" ]; then
+      edit '(.sessions[] | select(.session_id == $s) | .windows[].blocks[] | select(.block_id == $b) | .process) = $n' --arg s "$sid" --arg b "$b" --arg n "$name"
+      last=$name
+    fi
+    # Every complete report in the terminal so far: OSC 7501 ; pairs ST,
+    # where ST is ESC \ or BEL.
+    reports=$(jq -Rsc '[split("\u001b]7501;")[1:][] | capture("^(?<b>[^\u0007\u001b]*)(\u0007|\u001b\\\\)")?.b]' <"$tty" 2>/dev/null || echo '[]')
+    n=$(jq 'length' <<<"$reports")
+    if [ "$n" -gt "$applied" ]; then
+      edit '(.sessions[] | select(.session_id == $s) | .windows[].blocks[] | select(.block_id == $b) | .records) |=
+        reduce ($r[$from:][] | [split(":")[] | select(contains("=")) | {key: (split("=")[0] | gsub("^ +| +$"; "")), value: (split("=")[1:] | join("=") | gsub("^ +| +$"; ""))}] | from_entries) as $p
+          ((. // []);
+           if ($p.state // "") == "clear" then
+             (if $p.id then map(select(((.id // "") != $p.id) and (((.id // "") | startswith($p.id + "/")) | not))) else [] end)
+           elif (["idle", "working", "done", "blocked", "error"] | index($p.state // "")) == null then .
+           else
+             map(select((.id // "") != ($p.id // "")))
+             + [{state: $p.state, updated_at: $at, owner: {pid: $pid, name: $n}}
+                + (if $p.id then {id: $p.id} else {} end)
+                + (if $p.app then {app: $p.app, effective_app: $p.app} else {} end)
+                + (if $p.kind then {kind: $p.kind} else {} end)
+                + (if $p.title then {title: ($p.title | @base64d)} else {} end)
+                + (if $p.msg then {msg: ($p.msg | @base64d)} else {} end)]
+           end)' --arg s "$sid" --arg b "$b" --argjson r "$reports" --argjson from "$applied" \
+        --argjson pid "$pid" --arg n "${name:-$last}" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+      applied=$n
+    fi
+    if [ -z "$name" ]; then
+      if [ "$(q '$w.keep_open // false')" = true ]; then
+        edit '(.sessions[] | select(.session_id == $s) | .windows[].blocks[] | select(.block_id == $b)) |=
+          (.process = "zsh" | .pid = $shell | .records = [(.records // [])[] | select(.state != "working" and .state != "blocked")])' --arg s "$sid" --arg b "$b" --argjson shell "$((1000000 + pid))"
+      else
+        edit '(.sessions[] | select(.session_id == $s) | .windows) |= [.[] | .blocks |= [.[] | select(.block_id != $b)] | select(.blocks | length > 0)]' --arg s "$sid" --arg b "$b"
+      fi
+      return
+    fi
+    sleep 0.1
+  done
+}
+
+# A new pane's program, when the world runs argvs: started, then followed.
+start_argv() { # session block cwd argv... ; sets $pane_pid and $pane_tty
+  local sid=$1 b=$2 c=$3
+  shift 3
+  pane_tty="$world.$RANDOM$RANDOM.tty"
+  : >"$pane_tty"
+  pane_pid=$(spawn_argv "$sid" "$b" "$c" "$pane_tty" "$@")
+}
+
+follow_argv() { # session block
+  monitor "$1" "$2" "$pane_pid" "$pane_tty" >/dev/null 2>&1 </dev/null &
+  disown $! 2>/dev/null || true
+}
+
+# The reply is lost after the pane was made ("drop_create_reply").
+drop_reply() {
+  if [ "$(q '$w.drop_create_reply // false')" = true ]; then
+    echo 'Error: stream response "control-1" failed: connection lost' >&2
+    exit 1
+  fi
 }
 
 block() { # session block filter
@@ -126,13 +248,16 @@ case "${1:-}" in
     # the hub goes. Adding to "restarts" ends the stream; "down": true exits
     # with an error on stderr.
     # Each pane's records go out as status events too, as Rex sends them,
-    # since the hub reads a pane it knows only from its events.
+    # since the hub reads a pane it knows only from its events; and a pane
+    # whose foreground process changed (an exec, an exit) says so.
     if [ "$(q '$w.down // false')" = true ]; then
       echo "simulated rex server down" >&2
       exit 1
     fi
     restarts=$(q '$w.restarts // 0')
     prev_ids=$(q '[($w.sessions // [])[] | .windows[].blocks[] | {key: .block_id, value: [(.records // [])[] | (.id // "")]}] | from_entries')
+    procs='[($w.sessions // [])[] | .windows[].blocks[] | {key: .block_id, value: {name: .process, pid: .pid, cwd: .cwd}}] | from_entries'
+    prev_procs=$(q "$procs")
     last=$(md5 -q "$world" 2>/dev/null || true)
     while kill -0 "$PPID" 2>/dev/null; do
       if [ "$(q '$w.down // false')" = true ]; then
@@ -155,7 +280,14 @@ case "${1:-}" in
           {type: "session_event", payload: {session_id: $s.session_id, event: {type: "block_event", payload: {
             block_id: $b.block_id, creator_name: "com.superlogical.terminal", name: "program_status_changed",
             payload: {id: (.id // ""), record: .}}}}}'
+        q '($w.sessions // [])[] as $s | $s.windows[].blocks[] as $b
+          | {name: $b.process, pid: $b.pid, cwd: $b.cwd} as $now
+          | select($prev[$b.block_id] != $now)
+          | {type: "session_event", payload: {session_id: $s.session_id, event: {type: "block_event", payload: {
+              block_id: $b.block_id, creator_name: "com.superlogical.terminal", name: "process_changed",
+              payload: {foreground: ($now | with_entries(select(.value != null)))}}}}}' --argjson prev "$prev_procs"
         prev_ids=$(q '[($w.sessions // [])[] | .windows[].blocks[] | {key: .block_id, value: [(.records // [])[] | (.id // "")]}] | from_entries')
+        prev_procs=$(q "$procs")
       fi
       sleep 0.4
     done
@@ -176,9 +308,15 @@ case "${1:-}" in
     # Named after its program until it's renamed, when renames fail.
     first=$label
     [ "$(q '$w.fail_rename // 0')" = 0 ] || first=claude
-    pane=$(pane_json "$bid" "$first" "$cwd" "$@")
+    if [ "$(q '$w.exec_argv // false')" = true ]; then
+      start_argv "$sid" "$bid" "$cwd" "$@"
+      pane=$(exec_pane_json "$bid" "$first" "$cwd" "$pane_pid" "$@")
+    else
+      pane=$(pane_json "$bid" "$first" "$cwd" "$@")
+    fi
     edit '.sessions += [{session_id: $s, label: $n, windows: [{window_id: $wi, label: $l, blocks: [$p]}]}]' \
       --arg s "$sid" --arg n "$name" --arg wi "$wid" --arg l "$label" --argjson p "$pane"
+    [ "$(q '$w.exec_argv // false')" = true ] && follow_argv "$sid" "$bid"
     open_reply "$(jq -nc --arg s "$sid" --arg wi "$wid" --arg b "$bid" '{session_id: $s, initial_windows: [{window_id: $wi, block_ids: [$b]}]}')"
     ;;
   run)
@@ -193,7 +331,12 @@ case "${1:-}" in
     before_open
     n=$RANDOM
     bid="block:$label-$n"
-    pane=$(pane_json "$bid" "$label" "$cwd" "$@")
+    if [ "$(q '$w.exec_argv // false')" = true ]; then
+      start_argv "$sid" "$bid" "$cwd" "$@"
+      pane=$(exec_pane_json "$bid" "$label" "$cwd" "$pane_pid" "$@")
+    else
+      pane=$(pane_json "$bid" "$label" "$cwd" "$@")
+    fi
     if [ -n "$anchor" ]; then
       # Beside the anchor, in its window.
       wid=$(q '[$w.sessions[] | select(.session_id == $s) | .windows[] | select(any(.blocks[]; .block_id == $a)) | .window_id][0]' --arg s "$sid" --arg a "$anchor" | jq -r .)
@@ -204,6 +347,7 @@ case "${1:-}" in
       edit '(.sessions[] | select(.session_id == $s) | .windows) += [{window_id: $wi, label: $l, blocks: [$p]}]' \
         --arg s "$sid" --arg wi "$wid" --arg l "$label" --argjson p "$pane"
     fi
+    [ "$(q '$w.exec_argv // false')" = true ] && follow_argv "$sid" "$bid"
     open_reply "$(jq -nc --arg wi "$wid" --arg b "$bid" '{window_id: $wi, block_ids: [$b]}')"
     ;;
   window)
@@ -235,8 +379,9 @@ case "${1:-}" in
         ;;
       server.status)
         # Where this server is reached: its listeners (on a Mac, its socket
-        # only) and its own tailnet node, as a real server says them.
-        q '{host_id: ($w.host_id // ""), listeners: ($w.listeners // [])} + (if $w.tailscale then {tailscale: $w.tailscale} else {} end)'
+        # only) and its own tailnet node, as a real server says them; and
+        # its instance_id, new each time Rex starts.
+        q '{host_id: ($w.host_id // ""), instance_id: ($w.instance_id // "fake-instance"), listeners: ($w.listeners // [])} + (if $w.tailscale then {tailscale: $w.tailscale} else {} end)'
         ;;
       session.list)
         if [ "$(q '$w.down // false')" = true ]; then
@@ -275,7 +420,16 @@ case "${1:-}" in
         exit 0
         ;;
       close)
-        # block close -s SESSION BLOCK: the pane goes, and an empty window with it.
+        # block close -s SESSION BLOCK: the pane goes, and an empty window
+        # with it; a program it really runs is ended, as Rex hangs it up.
+        # The next "fail_close" closes fail, the pane staying.
+        if [ "$(q '$w.fail_close // 0')" != 0 ]; then
+          edit '.fail_close -= 1'
+          echo "Error: block close: the pane didn't close" >&2
+          exit 1
+        fi
+        pid=$(block "$4" "$5" '.pid // empty')
+        [ -z "$pid" ] || kill -HUP "$pid" 2>/dev/null || true
         edit '(.sessions[] | select(.session_id == $s) | .windows) |= [.[] | .blocks |= [.[] | select(.block_id != $b)] | select(.blocks | length > 0)]' \
           --arg s "$4" --arg b "$5"
         echo '{}'
@@ -296,7 +450,7 @@ case "${1:-}" in
           echo "rex: the pane has no process" >&2
           exit 1
         fi
-        block "$4" "$6" '{foreground: {name: .process, cwd: .cwd}, home: $w.home}'
+        block "$4" "$6" '{foreground: ({name: .process, cwd: .cwd} + (if .pid then {pid: .pid} else {} end)), home: $w.home}'
         ;;
       pwd) block "$4" "$6" '{pwd: ("file://localhost" + .cwd)}' ;;
       list_dir)
