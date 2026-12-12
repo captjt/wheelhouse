@@ -73,7 +73,7 @@ pub enum AttemptPhase {
     Finishing,   // the process ended; outputs being collected
     Stopping,    // cancel committed; waiting for stop proof
     Unknown,     // may be running; prior phase and locks kept until resolved
-    Quarantined, // contradictory evidence, or stalled (V8); an operator decides
+    Quarantined, // contradictory evidence, or stalled (V8); an owner decides
     Ended,       // terminal: see AttemptEnd
 }
 
@@ -96,20 +96,19 @@ impl AttemptPhase {
     pub fn is_terminal(self) -> bool {
         matches!(self, AttemptPhase::Ended)
     }
-    /// Holds its workspace lock and allocation.
+    /// Holds its workspace lock and allocation (Quarantined too: I07, V8).
     pub fn holds(self) -> bool {
         !self.is_terminal()
     }
     /// Counts against slots (Suspended keeps the workspace, frees the slot).
-    /// Quarantined keeps its slot charged: no success is inferred (V8, I07).
     pub fn charges_slot(self) -> bool {
         !matches!(self, AttemptPhase::Ended | AttemptPhase::Suspended | AttemptPhase::Offered)
     }
     /// A pen move on its docket must wait (replaces M0's in-memory pending set).
     /// `control::store::blocking_pen` also skips basic attempts (N6): a basic
     /// attempt in Unknown never blocks the pen, as M0's ticket ends at `settle`.
-    /// `transition::blocks_pen` applies that rule. Quarantined never blocks
-    /// one: a pen move notes it on the record instead (V8).
+    /// Quarantined never blocks it: the move notes it on the record (V8, §7.4).
+    /// `transition::blocks_pen` applies both rules.
     pub fn blocks_pen(self) -> bool {
         matches!(self, AttemptPhase::Offered | AttemptPhase::Reserved | AttemptPhase::Preparing | AttemptPhase::Starting | AttemptPhase::Unknown)
     }
@@ -161,7 +160,7 @@ pub struct AttemptState {
     pub activation: ActivationMode, // N7
     pub phase: AttemptPhase,
     /// V7: while Unknown, the phase it left (`exec_attempts.prior_phase`);
-    /// A23's `prior` target returns to it.
+    /// A23's `Prior` target returns to it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prior_phase: Option<AttemptPhase>,
     pub observation: Observation,

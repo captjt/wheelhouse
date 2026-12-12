@@ -38,6 +38,7 @@ fn events() -> Vec<Event> {
         Event::Conflict,
         Event::Resolve,
         Event::Supersede,
+        Event::MarkLost,
         Event::BasicCreated,
         Event::BasicNotCreated,
         Event::BasicUnknown,
@@ -164,7 +165,7 @@ fn the_table_has_every_edge_of_section_4() {
     let distinct: HashSet<(AttemptPhase, On, Actor, Guard)> =
         EDGES.iter().flat_map(|r| r.from.iter().flat_map(move |&p| r.on.iter().map(move |&(on, actor)| (p, on, actor, r.guard)))).collect();
     assert_eq!(keys, distinct.len(), "no (phase, event, actor, guard) key is listed twice");
-    assert_eq!(keys, 118);
+    assert_eq!(keys, 119, "118 in round 3's reading, less A26 from Quarantined, plus A28's mark_lost from Unknown and Quarantined");
 }
 
 #[test]
@@ -234,8 +235,22 @@ fn cancel_leaves_every_non_terminal_phase_but_stopping_and_quarantined() {
 }
 
 #[test]
-fn a_conflict_quarantines_any_non_terminal_attempt() {
-    assert_eq!(from_of(Edge::A26), phases(|p| !p.is_terminal()));
+fn a_conflict_quarantines_any_phase_but_ended_and_quarantined() {
+    assert_eq!(from_of(Edge::A26), phases(|p| !p.is_terminal() && p != Quarantined));
+    // M1-A r1: a second conflict is refused (and stored so), with no second "run quarantined".
+    for kind in AttemptKind::ALL {
+        assert_eq!(edge(at(Quarantined, None, kind), Event::Conflict, Actor::Observer), Err(Refusal::NoEdge));
+        assert_eq!(edge(at(Running, None, kind), Event::Conflict, Actor::Observer), Ok((Edge::A26, Quarantined)));
+    }
+}
+
+#[test]
+fn a_refusal_is_stored_as_a_reason_code() {
+    assert_eq!(ReasonCode::from(Refusal::NoEdge), ReasonCode::NoEdge);
+    assert_eq!(ReasonCode::from(Refusal::AmbiguousEdge), ReasonCode::AmbiguousEdge);
+    for r in [Refusal::NoEdge, Refusal::AmbiguousEdge] {
+        assert_eq!(serde_json::to_value(r).unwrap(), serde_json::to_value(ReasonCode::from(r)).unwrap(), "one name for both");
+    }
 }
 
 #[test]
@@ -368,6 +383,23 @@ fn v8_a_stall_quarantines_and_a_quarantine_never_blocks_the_pen() {
     assert_eq!(edge(q, Event::Supersede, Actor::Owner), Ok((Edge::A28, Ended)));
     assert_eq!(edge(q, Event::Release, Actor::Tracker), Err(Refusal::NoEdge), "A19t from Quarantined is refused and stored");
     assert_eq!(edge(q, Event::Stalled, Actor::Control), Err(Refusal::NoEdge));
+}
+
+#[test]
+fn v8_mark_lost_ends_an_unknown_or_quarantined_attempt_lost() {
+    for kind in AttemptKind::ALL {
+        for a in [at(Quarantined, None, kind), at(Unknown, Some(Running), kind), at(Unknown, Some(Starting), kind)] {
+            let s = step(&a, &Event::MarkLost, Actor::Owner).unwrap();
+            assert_eq!((s.edge, s.to), (Edge::A28, Ended), "{a:?}");
+            assert!(s.outcomes().contains(&Outcome::Lost) && s.outcomes().contains(&Outcome::Superseded));
+            for actor in [Actor::Controller, Actor::Tracker, Actor::Observer] {
+                assert_eq!(edge(a, Event::MarkLost, actor), Err(Refusal::NoEdge), "only the owner's word");
+            }
+        }
+        for phase in [Running, Waiting, Starting, Stopping, Ended] {
+            assert_eq!(edge(at(phase, None, kind), Event::MarkLost, Actor::Owner), Err(Refusal::NoEdge), "{phase:?}");
+        }
+    }
 }
 
 #[test]

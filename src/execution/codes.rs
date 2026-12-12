@@ -94,7 +94,9 @@ pub enum ReasonCode {
     // round 3: N1, S9 note
     NotAdmitted,
     Contended,
-    // round 4: V8 (A33)
+    // round 4: V7 (what `step()` refuses with, M1-A r1), V8
+    NoEdge,
+    AmbiguousEdge,
     Stalled,
     #[serde(other)]
     Other,
@@ -221,6 +223,8 @@ mod tests {
     fn an_unknown_reason_is_other_but_an_unknown_outcome_fails() {
         assert_eq!(serde_json::from_str::<ReasonCode>("\"from_the_future\"").unwrap(), ReasonCode::Other);
         assert_eq!(serde_json::from_str::<ReasonCode>("\"stalled\"").unwrap(), ReasonCode::Stalled);
+        assert_eq!(serde_json::from_str::<ReasonCode>("\"no_edge\"").unwrap(), ReasonCode::NoEdge);
+        assert_eq!(serde_json::from_str::<ReasonCode>("\"ambiguous_edge\"").unwrap(), ReasonCode::AmbiguousEdge);
         assert!(serde_json::from_str::<Outcome>("\"from_the_future\"").is_err());
         assert!(serde_json::from_str::<ErrorCode>("\"from_the_future\"").is_err());
     }

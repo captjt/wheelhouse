@@ -438,13 +438,14 @@ pub enum EventBody {
         binding: BindingId,
         why: String,
     },
-    /// B4, N5: an unconsumed activation, fenced first, then closed with
-    /// proof. V4: also a wrapper that never registered (`wrapper_timeout`).
+    /// B4, N5, V6: the launch fenced first (unconsumed), then closed with
+    /// proof; `wrapper_timeout` past the register deadline (V4).
     WrapperGone {
         binding: BindingId,
         reason: ReasonCode,
     },
-    /// N1: consumed, but `/exec` refused it or it was never admitted; closed with proof.
+    /// N1: consumed, but `/exec` refused it or it was never admitted; closed
+    /// with proof; from Unknown too (V3).
     NotAdmitted {
         activation: ActivationId,
         binding: BindingId,

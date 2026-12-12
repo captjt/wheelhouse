@@ -14,17 +14,25 @@ use std::path::PathBuf;
 use super::binding::{Binding, BindingState};
 use super::codes::{ApiError, ErrorCode, Outcome, ReasonCode};
 use super::digest::{SPEC_DOMAIN, canonical, canonical_json, canonical_value, spec_digest};
-use super::ids::{BindingId, CommandId, CorrelationId, Digest, RequestId, RunId, WorkerId, hex};
+use super::ids::{BindingId, CommandId, CorrelationId, Digest, OfferId, RequestId, RunId, WorkerId, hex};
+use super::journal::{ExecReport, JournalLaunch};
 use super::receipt::{RECEIPT_PAYLOAD_TYPE, Receipt, ReceiptClass};
 use super::spec::{RawRunSpec, RoleSpec, RunRequest, RunSpec};
-use super::state::{ActivationMode, AttemptEnd, AttemptPhase, RunState, RunStatus};
-use super::transition::{Attempt, AttemptKind, Classified, Event, Evidence, On, classify, is_late, step};
-use super::wire::{Command, EventBody, ExchangeRequest, ExchangeResponse, Launch, Need, Register, StreamCursor, Welcome, WireEvent, exchange_reply_lines};
+use super::state::{ActivationMode, AttemptEnd, AttemptPhase, AttemptState, RunState, RunStatus};
+use super::transition::{
+    Actor, Attempt, AttemptKind, Classified, Edge, Event, Evidence, On, Run, RunEdge, RunEvent, UNKNOWN_STALL_MS, begin, blocks_pen, classify, is_late, run_status, run_step,
+    status_of, step,
+};
+use super::wire::{Command, EventBody, ExchangeRequest, ExchangeResponse, Launch, Need, Register, Settle, StreamCursor, Welcome, WireEvent, exchange_reply_lines};
 use super::workspace::WorkspaceKey;
 
 const FILES: &[&str] = &[
     "digest-vectors.json",
     "record.json",
+    "api/basic.json",
+    "api/not-admitted.json",
+    "api/pen-away.json",
+    "api/stalled.json",
     "api/canceled.json",
     "api/denied.json",
     "api/queued.json",
@@ -115,6 +123,11 @@ fn control_key() -> String {
     keyid([7; 32])
 }
 
+/// The Mac's own hub's `exec-control` key, for a `control_observed` receipt (V9).
+fn exec_control_key() -> String {
+    keyid(std::array::from_fn(|i| 64 + i as u8))
+}
+
 fn verify(keyid: &str, msg: &[u8], sig_b64: &str) -> bool {
     let pk = ed25519_compact::PublicKey::from_slice(&decode_hex(keyid.strip_prefix("ed25519:").unwrap())).unwrap();
     let sig = ed25519_compact::Signature::from_slice(&B64.decode(sig_b64).unwrap()).unwrap();
@@ -180,6 +193,9 @@ fn accepted(bytes: &str, request_id: &str) -> RunState {
 
 /// A record entry's run fields: IDs, outcomes, reasons and roles in their §3 types.
 fn record_entry(e: &Value) {
+    if let Some(blobs) = e.get("blobs") {
+        blobs.as_array().unwrap().iter().for_each(|b| drop(digest(b, "blob")));
+    }
     let d = &e["data"];
     if let Some(run) = d.get("run") {
         id(run, "run", RunId::parse);
@@ -240,6 +256,8 @@ fn the_fixture_keys_come_from_their_seeds() {
     assert_eq!(rw["keys"]["worker"], laptop_key());
     assert_eq!(rw["keys"]["control"], control_key());
     assert_eq!(load("wire/lost-ack.json")["keys"]["worker"], laptop_key());
+    assert_eq!(load("api/basic.json")["keys"]["exec_control"], exec_control_key());
+    assert_eq!(load("api/pen-away.json")["keys"]["m1_worker"], m1_worker_key());
 }
 
 #[test]
@@ -299,6 +317,7 @@ fn api_success() {
         assert_eq!(round::<ActivationMode>(&a["activation"], "activation"), ActivationMode::Required);
         assert_eq!(round::<AttemptPhase>(&a["phase"], "phase"), AttemptPhase::Running);
         round::<WorkspaceKey>(&a["workspace_key"], "workspace_key");
+        id(&a["offer_id"], "offer_id", OfferId::parse);
     }
     for b in then["exec_bindings_final"].as_array().unwrap() {
         let b: Binding = round(b, "Binding");
@@ -510,7 +529,6 @@ fn wire_exchange() {
     let f = load("wire/exchange.json");
     let mut a = Attempt { phase: AttemptPhase::Offered, prior: None, kind: AttemptKind::Remote };
     let mut walked = vec![];
-    let mut inexact = vec![];
     let mut seqs = vec![];
     for (i, x) in f["exchanges"].as_array().unwrap().iter().enumerate() {
         let req: ExchangeRequest = round(&x["request"], "ExchangeRequest");
@@ -533,9 +551,7 @@ fn wire_exchange() {
         }
         let bytes = s(&x["response_bytes"], "response_bytes");
         let resp: ExchangeResponse = round_bytes(bytes, "ExchangeResponse");
-        if !same_bytes(&resp, bytes) {
-            inexact.push(i);
-        }
+        assert!(same_bytes(&resp, bytes), "exchange {i}: the reply is exactly the bytes the types write");
         let sig = s(&x["headers"]["x-wh-control-sig"], "x-wh-control-sig");
         let lines = exchange_reply_lines(resp.header.control, resp.header.session, bytes.as_bytes());
         assert!(verify(&control_key(), lines.as_bytes(), sig), "exchange {i}: the reply's signature verifies");
@@ -550,9 +566,6 @@ fn wire_exchange() {
     assert_eq!(seqs, [(10, Some(1)), (11, Some(2)), (12, Some(3)), (13, Some(5))]);
     assert_eq!(walked, [Edge::A2, Edge::A5, Edge::A7, Edge::A7, Edge::A10, Edge::A11]);
     assert_eq!(a.phase, AttemptPhase::Running);
-    // The Activate reply's `Launch.env` is a BTreeMap in §3.13, which writes
-    // its keys sorted; the fixture's bytes have them in another order.
-    assert_eq!(inexact, [3], "only the Activate reply's bytes differ from the types' own");
 
     for l in f["local_endpoint"].as_array().unwrap() {
         id(&l["body"]["correlation"], "correlation", CorrelationId::parse);
@@ -653,4 +666,218 @@ fn every_id_and_digest_in_the_fixtures_parses() {
         walk(&load(file), file, &mut n);
     }
     assert!(n > 100, "{n}");
+}
+
+// ---- Round 4's fixtures (V9) ----------------------------------------------------------
+
+/// Every record entry a fixture step lists.
+fn records(v: &Value) {
+    if let Some(r) = v.get("record") {
+        r.as_array().unwrap().iter().for_each(record_entry);
+    }
+}
+
+/// A fixture's `event`: an `On` name (`"stalled"`) or `{"reconcile": "doubt"}`.
+fn fixture_event(v: &Value) -> Event {
+    if let Some(e) = v.get("reconcile") {
+        return Event::Reconcile(round(e, "evidence"));
+    }
+    match round::<On>(v, "event") {
+        On::BasicUnknown => Event::BasicUnknown,
+        On::Adopted => Event::Adopted,
+        On::Release => Event::Release,
+        On::Stalled => Event::Stalled,
+        On::MarkLost => Event::MarkLost,
+        other => panic!("no fixture event {other:?}"),
+    }
+}
+
+/// The attempt `step()` sees after a step: an edge into Unknown keeps the
+/// phase it left; any other edge clears it (§4).
+fn after(a: Attempt, to: AttemptPhase) -> Attempt {
+    let prior = if to == AttemptPhase::Unknown && a.phase != AttemptPhase::Unknown {
+        Some(a.phase)
+    } else if to == AttemptPhase::Unknown {
+        a.prior
+    } else {
+        None
+    };
+    Attempt { phase: to, prior, ..a }
+}
+
+#[test]
+fn api_not_admitted() {
+    let f = load("api/not-admitted.json");
+    let steps = f["steps"].as_array().unwrap();
+    // The journal says `exec: admitting` when the hub stops (T05's `exec.admitting`).
+    let launch: JournalLaunch = round(&steps[0]["journal"]["launch"], "JournalLaunch");
+    assert!(matches!(launch.activation.as_ref().and_then(|u| u.exec.as_ref()), Some(ExecReport::Admitting)));
+    assert!(launch.void.is_none(), "a consumed activation's launch is never fenced (V6)");
+    assert_eq!(steps[0]["local_request"]["body"]["correlation"], launch.correlation.hex());
+    // At boot, doubt: A22 from Starting.
+    let a = Attempt { phase: AttemptPhase::Starting, prior: None, kind: AttemptKind::Embedded };
+    let x = step(&a, &Event::Reconcile(Evidence::Doubt), Actor::Observer).unwrap();
+    assert_eq!(x.edge, Edge::A22);
+    let a = after(a, x.to);
+    let st: AttemptState = round(&steps[2]["attempt"], "AttemptState");
+    assert_eq!((st.phase, st.prior_phase, st.activation), (a.phase, a.prior, a.kind.activation()));
+    records(&steps[2]);
+    // The wrapper gone: NotAdmitted from Unknown (prior Starting) takes A12 (V3).
+    let body: EventBody = round(&steps[3]["worker_event"], "EventBody");
+    assert_eq!(classify(&body), Classified::Transition(On::NotAdmitted));
+    let x = step(&a, &Event::NotAdmitted, Actor::Worker).unwrap();
+    assert_eq!((x.edge, x.to), (Edge::A12, AttemptPhase::Ended));
+    assert!(s(&steps[3]["edge"], "edge").starts_with("A12 "));
+    let st: AttemptState = round(&steps[3]["attempt"], "AttemptState");
+    let end = st.end.expect("an end");
+    assert_eq!((st.phase, st.prior_phase, end.reason), (x.to, None, ReasonCode::NotAdmitted));
+    assert!(x.outcomes().contains(&end.outcome));
+    records(&steps[3]);
+    // With the wrapper alive instead, its retried /exec takes A23a.
+    let v = &f["variant_wrapper_alive"];
+    assert_eq!(step(&a, &Event::Started, Actor::Worker).map(|x| x.edge.to_string()), Ok(s(&v["edge"], "edge").to_string()));
+    assert!(matches!(round::<ExecReport>(&v["journal_exec_after"], "exec"), ExecReport::Started));
+    let b = &f["then"]["exec_bindings"];
+    assert_eq!(id(&b["binding_id"], "binding_id", BindingId::parse), launch.binding);
+    assert_eq!(round::<BindingState>(&b["state"], "state"), BindingState::Released);
+    assert_eq!(f["then"]["claims"], 0, "the agent never ran");
+}
+
+#[test]
+fn api_basic() {
+    let f = load("api/basic.json");
+    let b = begin(AttemptKind::Basic);
+    assert_eq!((b.edge, b.actor, b.to), (Edge::A30, Actor::Control, AttemptPhase::Starting));
+    let mut a = Attempt { phase: b.to, prior: None, kind: AttemptKind::Basic };
+    let (mut walked, mut revision) = (vec![], 0);
+    for st in f["steps"].as_array().unwrap() {
+        if let Some(e) = st.get("event") {
+            let ev = fixture_event(e);
+            let actor = if ev == Event::BasicUnknown { Actor::Control } else { Actor::Tracker };
+            let x = step(&a, &ev, actor).unwrap_or_else(|r| panic!("{}: {r}", st["step"]));
+            walked.push(x.edge);
+            a = after(a, x.to);
+        }
+        if let Some(at) = st.get("attempt") {
+            let state: AttemptState = round(at, "AttemptState");
+            assert_eq!((state.phase, state.prior_phase, state.activation), (a.phase, a.prior, ActivationMode::NotRequired), "{}", st["step"]);
+            assert!(state.revision > revision, "revisions grow");
+            revision = state.revision;
+        }
+        if let Some(bp) = st.get("blocks_pen") {
+            assert_eq!(bp.as_bool(), Some(blocks_pen(a.phase, a.kind)), "a basic attempt in Unknown never blocks the pen (N6)");
+        }
+        if let Some(b) = st.get("binding") {
+            let b: Binding = round(b, "Binding");
+            assert_eq!((b.state, b.correlation), (BindingState::Live, None), "N7: a basic binding has no correlation");
+        }
+        if let Some(env) = st.get("receipt_envelope") {
+            let env = s(env, "receipt_envelope");
+            let r = receipt(env, &exec_control_key());
+            let end: AttemptEnd = round(&st["final_attempt_end"], "AttemptEnd");
+            assert_eq!((r.class, r.outcome, end.receipt.clone()), (ReceiptClass::ControlObserved, end.outcome, Some(Digest::of(env.as_bytes()))));
+            assert!(Edge::A19t.outcomes().contains(&end.outcome));
+            let ended = &st["record"][1];
+            assert_eq!(ended["blobs"][0], Digest::of(env.as_bytes()).as_str(), "the run ended entry names the receipt");
+        }
+        records(st);
+    }
+    assert_eq!(walked, [Edge::A31u, Edge::A31a, Edge::A19t]);
+    assert_eq!(a.phase, AttemptPhase::Ended);
+    assert_eq!(f["then"]["settle_commands"], 0, "a basic attempt holds nothing at a worker");
+}
+
+#[test]
+fn api_stalled() {
+    let f = load("api/stalled.json");
+    let given: AttemptState = round(&f["given"]["attempt"], "AttemptState");
+    assert_eq!(f["given"]["unknown_for_ms"].as_u64(), Some(UNKNOWN_STALL_MS));
+    let a = Attempt { phase: given.phase, prior: given.prior_phase, kind: AttemptKind::Embedded };
+    let steps = f["steps"].as_array().unwrap();
+    // The pass finds doubt again: no row takes it.
+    let x = step(&a, &fixture_event(&steps[0]["event"]), Actor::Observer).unwrap_err();
+    assert_eq!(serde_json::to_value(ReasonCode::from(x.reason)).unwrap(), steps[0]["refused"]);
+    // The next sweep: A33.
+    let ev = fixture_event(&steps[1]["event"]);
+    let x = step(&a, &ev, Actor::Control).unwrap();
+    assert_eq!(x.edge.to_string(), s(&steps[1]["edge"], "edge"));
+    let a = after(a, x.to);
+    let run: RunState = round(&steps[1]["run"], "RunState");
+    let att = &run.attempts[0];
+    assert_eq!((att.phase, att.prior_phase, att.reason), (a.phase, None, Some(ReasonCode::Stalled)));
+    assert_eq!(Some(run.status), status_of(a.phase));
+    assert_eq!(run.status, run_status(run.desired, Some(a.phase), false));
+    assert_eq!(steps[1]["slot_charged"].as_bool(), Some(a.phase.charges_slot()));
+    assert_eq!(steps[1]["blocks_pen"].as_bool(), Some(blocks_pen(a.phase, a.kind)));
+    assert_eq!(id(&steps[1]["attention"]["run"], "attention.run", RunId::parse), run.run);
+    records(&steps[1]);
+    records(&f["pen_move"]);
+    // Marked lost instead: A28 on mark_lost, then R6.
+    let m = &f["mark_lost"];
+    id(&m["request"]["body"]["command_id"], "command_id", CommandId::parse);
+    assert_eq!(serde_json::to_value(On::MarkLost).unwrap(), m["request"]["body"]["action"]);
+    let x = step(&a, &Event::MarkLost, Actor::Owner).unwrap();
+    assert_eq!((x.edge, x.to), (Edge::A28, AttemptPhase::Ended));
+    let end: AttemptEnd = round(&m["final_attempt_end"], "AttemptEnd");
+    assert_eq!(end.outcome, Outcome::Lost);
+    assert!(x.outcomes().contains(&end.outcome));
+    let r = Run { status: run.status, desired: run.desired, outcome: None };
+    let ended = run_step(&r, &RunEvent::AttemptEnded { outcome: end.outcome, retryable: false, requeues: 0 }, Actor::Control).unwrap();
+    assert_eq!((ended.edge, ended.outcome), (RunEdge::R6, Some(Outcome::Lost)));
+    assert_eq!(serde_json::to_value(ended.to).unwrap(), m["run_after"]["status"]);
+    assert_eq!(m["run_after"]["outcome"], "lost");
+    records(m);
+}
+
+#[test]
+fn api_pen_away() {
+    let f = load("api/pen-away.json");
+    let given: AttemptState = round(&f["given"]["attempt"], "AttemptState");
+    let a = Attempt { phase: given.phase, prior: None, kind: AttemptKind::Embedded };
+    let x = step(&a, &Event::Release, Actor::Tracker).unwrap();
+    assert_eq!((x.edge, x.to), (Edge::A19t, AttemptPhase::Ended));
+    let first = &f["steps"][0];
+    let env = s(&first["receipt_envelope"], "receipt_envelope");
+    let blob = Digest::of(env.as_bytes());
+    let r = receipt(env, &m1_worker_key());
+    let end: AttemptEnd = round(&first["final_attempt_end"], "AttemptEnd");
+    assert_eq!((r.class, r.attempt, r.outcome, end.receipt.clone()), (ReceiptClass::ObservedExit, given.attempt, end.outcome, Some(blob.clone())));
+    assert!(x.outcomes().contains(&end.outcome));
+    // The control rows commit.
+    let rows = &first["control_rows"];
+    assert_eq!(round::<AttemptPhase>(&rows["exec_attempts"]["phase"], "phase"), x.to);
+    assert_eq!(round::<Outcome>(&rows["exec_attempts"]["outcome"], "outcome"), end.outcome);
+    assert_eq!(reason(&rows["exec_attempts"]["end_reason"]), end.reason);
+    assert_eq!(digest(&rows["exec_receipts"]["digest"], "digest"), blob);
+    id(&rows["exec_receipts"]["worker_id"], "worker_id", WorkerId::parse);
+    let principal = s(&rows["exec_outbox"]["principal"], "principal");
+    id(&Value::from(principal.strip_prefix("worker:").unwrap()), "principal", WorkerId::parse);
+    let settle = Command::Settle(Settle { attempt: r.attempt, outcome: end.outcome, reason: end.reason });
+    assert_eq!(serde_json::to_value(&settle).unwrap()["type"], rows["exec_outbox"]["type"]);
+    // Nothing is signed while the pen is away: the entries wait in order (V2).
+    assert_eq!(first["record"], serde_json::json!([]));
+    let queued = first["exec_record_outbox"].as_array().unwrap();
+    for (i, q) in queued.iter().enumerate() {
+        assert_eq!(q["seq"].as_u64(), Some(i as u64 + 1));
+        assert_eq!(id(&q["run_id"], "run_id", RunId::parse), r.attempt.run);
+        assert_eq!(q["n"].as_u64(), Some(u64::from(r.attempt.n)));
+        let data: Value = serde_json::from_str(s(&q["data"], "data")).unwrap();
+        record_entry(&serde_json::json!({"kind": q["kind"], "data": data}));
+        if let Some(b) = q.get("blobs") {
+            let blobs: Vec<Digest> = serde_json::from_str(s(b, "blobs")).unwrap();
+            assert_eq!(blobs, std::slice::from_ref(&blob));
+        }
+    }
+    // The pen's return drains them in order, each with its queued_at.
+    let drained = f["steps"][1]["record"].as_array().unwrap();
+    assert_eq!(drained.len(), queued.len());
+    for (e, q) in drained.iter().zip(queued) {
+        assert_eq!(e["kind"], q["kind"]);
+        let mut want: Value = serde_json::from_str(s(&q["data"], "data")).unwrap();
+        want["queued_at"] = q["queued_at"].clone();
+        assert_eq!(canonical_value(&e["data"]), canonical_value(&want));
+        record_entry(e);
+    }
+    assert_eq!(f["steps"][1]["exec_record_outbox"], serde_json::json!([]));
+    assert_eq!(f["steps"][1]["settle_releases"], 0, "settle finds the release and writes nothing");
 }

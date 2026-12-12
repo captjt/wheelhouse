@@ -19,7 +19,7 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-use super::codes::Outcome;
+use super::codes::{Outcome, ReasonCode};
 use super::state::{ActivationMode, AttemptPhase, Desired, RunStatus};
 use super::wire::EventBody;
 
@@ -32,14 +32,16 @@ pub const MAX_SPAWN: u32 = 2;
 /// R4: automatic requeues of a run before it ends instead.
 pub const MAX_REQUEUES: u32 = 3;
 
-/// V4: how long a wrapper has, from `Bound`, to register (a worker setting).
+/// V4: how long a wrapper has, from `Bound`, to register: the default of the
+/// worker's `execution.register_deadline`.
 pub const REGISTER_DEADLINE_MS: u64 = 60_000;
 
 /// V8: no admitted progress in Starting for this long runs a reconciliation;
-/// one that can't settle the attempt quarantines it (A33, `stalled`).
+/// one that can't settle the attempt quarantines it (A33, `stalled`). The
+/// default of `execution.starting_stall`.
 pub const STARTING_STALL_MS: u64 = 10 * 60_000;
 
-/// V8: the same for an attempt in Unknown.
+/// V8: the same for an attempt in Unknown: the default of `execution.unknown_stall`.
 pub const UNKNOWN_STALL_MS: u64 = 30 * 60_000;
 
 // ---- Actors and attempts ------------------------------------------------------
@@ -70,8 +72,9 @@ impl Actor {
     pub const ALL: [Actor; 8] = [Actor::Control, Actor::Tracker, Actor::Scheduler, Actor::Worker, Actor::Provider, Actor::Owner, Actor::Controller, Actor::Observer];
 }
 
-/// How an attempt is driven, which decides who reports its end (B1) and
-/// which edges exist for it (N7).
+/// How an attempt is driven: stored in `exec_attempts.kind`, set by `begin()`,
+/// never changed (M1-A r1). It decides which edges exist for it (N7), and who
+/// reports its end (B1). Basic and attached can't be told apart by `activation`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AttemptKind {
@@ -213,6 +216,8 @@ pub enum Event {
     Resolve,
     /// A28: an owner retries with `supersede`.
     Supersede,
+    /// A28 (V8): an owner marks it lost: no new attempt; its slot and lock stay held.
+    MarkLost,
     /// A31: M0's `Created` for a basic attempt.
     BasicCreated,
     /// A31n: M0's `NotCreated` for a basic attempt.
@@ -264,6 +269,7 @@ pub enum On {
     Conflict,
     Resolve,
     Supersede,
+    MarkLost,
     BasicCreated,
     BasicNotCreated,
     BasicUnknown,
@@ -309,6 +315,7 @@ impl Event {
             Event::Conflict => On::Conflict,
             Event::Resolve => On::Resolve,
             Event::Supersede => On::Supersede,
+            Event::MarkLost => On::MarkLost,
             Event::BasicCreated => On::BasicCreated,
             Event::BasicNotCreated => On::BasicNotCreated,
             Event::BasicUnknown => On::BasicUnknown,
@@ -380,26 +387,24 @@ impl Guard {
         }
     }
 
-    /// What the guard means, in a sentence.
+    /// What the guard means: §4.5's "Passes when", word for word.
     pub fn definition(self) -> &'static str {
         match self {
-            Guard::Always => "Nothing beyond the caller's checks of identity, generation and state.",
+            Guard::Always => "Always: nothing beyond the caller's checks of identity, generation and state.",
             Guard::Dispatched => "The attempt was dispatched (embedded or remote): it has an offer, a workspace, a wrapper and an activation (N7).",
             Guard::Remote => "The attempt is on a remote worker, whose own events end it (B1).",
             Guard::TrackerOwned => "The attempt is embedded, basic or attached: M0's tracker owns its end (B1).",
             Guard::Basic => "The attempt is basic (A30): the hub drives a legacy Rex host itself.",
-            Guard::SpawnLtMax => "Dispatched, and the binding the event names is spawn 1 to MAX_SPAWN - 1: another spawn follows (A8a).",
-            Guard::SpawnEqMax => "Dispatched, and the binding the event names is spawn MAX_SPAWN: none is left (A8).",
-            Guard::PriorStarting => "Dispatched, and the attempt left Starting for Unknown (prior_phase is starting, V3).",
-            Guard::AgentRunning => "The woken binding's agent isn't waiting on a person (A17).",
-            Guard::AgentWaiting => "The woken binding's agent is waiting on a person (A17w).",
-            Guard::StopProven => {
-                "Stopped proves the stop: never_started for a dispatched attempt, or process_gone for a remote one (A21; an embedded attempt that ran ends through A19t)."
-            }
-            Guard::Doubt => "The reconciliation found positive grounds for doubt (A22).",
-            Guard::Restorable => "The reconciliation found the binding live, the attempt isn't basic (V1), and its prior phase is one Unknown is entered from (A23).",
-            Guard::ProvedUnstarted => "The reconciliation proved the agent never started (A24).",
-            Guard::ProvedLost => "The reconciliation proved the agent gone, with no receipt (A25).",
+            Guard::SpawnLtMax => "Dispatched, and the `NotCreated` names a spawn from 1 to `MAX_SPAWN - 1` (2 − 1): another spawn follows.",
+            Guard::SpawnEqMax => "Dispatched, and the `NotCreated` names spawn `MAX_SPAWN`: none is left.",
+            Guard::PriorStarting => "Dispatched, and the attempt left Starting for Unknown (`prior_phase` is `starting`, V3).",
+            Guard::AgentRunning => "The woken binding's agent isn't waiting on a person (`Woken {waiting: false}`, from the inventory's program status).",
+            Guard::AgentWaiting => "The woken binding's agent waits on a person (`Woken {waiting: true}`).",
+            Guard::StopProven => "The `Stopped` proves the stop: `never_started` for a dispatched attempt, or `process_gone` for a remote one.",
+            Guard::Doubt => "The reconciliation found `doubt`.",
+            Guard::Restorable => "The reconciliation found `live`, the attempt isn't basic (V1), and its prior phase is one Unknown is entered from (`UNKNOWN_FROM`).",
+            Guard::ProvedUnstarted => "The reconciliation found `unstarted`.",
+            Guard::ProvedLost => "The reconciliation found `gone`.",
         }
     }
 
@@ -429,7 +434,8 @@ impl Guard {
 
 /// The phases an attempt can leave for Unknown (A9, A22, A31u): the only
 /// prior phases A23 returns to.
-pub const UNKNOWN_FROM: [AttemptPhase; 6] = [Starting, Running, Waiting, Suspended, Finishing, Stopping];
+pub const UNKNOWN_FROM: [AttemptPhase; 6] =
+    [AttemptPhase::Starting, AttemptPhase::Running, AttemptPhase::Waiting, AttemptPhase::Suspended, AttemptPhase::Finishing, AttemptPhase::Stopping];
 
 // ---- Edges --------------------------------------------------------------------
 
@@ -533,7 +539,7 @@ impl Edge {
             Edge::A21 => &[Outcome::Canceled],
             Edge::A25 => &[Outcome::Lost],
             Edge::A27 => &[Outcome::Lost, Outcome::Canceled],
-            Edge::A28 => &[Outcome::Superseded],
+            Edge::A28 => &[Outcome::Superseded, Outcome::Lost],
             _ => &[],
         }
     }
@@ -574,8 +580,8 @@ use Actor::{Control, Controller, Observer, Owner, Provider, Tracker, Worker};
 use Guard as G;
 use Target::{Phase, Prior, Same};
 
-/// Every phase but Ended.
-const NON_TERMINAL: &[AttemptPhase] = &[Offered, Reserved, Preparing, Starting, Running, Waiting, Suspended, Finishing, Stopping, Unknown, Quarantined];
+/// Any phase but Ended and Quarantined: A26's From (M1-A r1).
+const CONFLICTABLE: &[AttemptPhase] = &[Offered, Reserved, Preparing, Starting, Running, Waiting, Suspended, Finishing, Stopping, Unknown];
 
 /// §4.2, with round 4's V1, V3, V7 and V8, in its order. A1, A30 and A32
 /// create an attempt: they're [`BEGINS`], not rows.
@@ -642,9 +648,11 @@ pub const EDGES: &[Row] = &[
     row(Edge::A23a, &[Unknown], &[(On::Started, Worker)], G::PriorStarting, Phase(Running)), // V3
     row(Edge::A24, &[Unknown], &[(On::Reconcile, Observer)], G::ProvedUnstarted, Phase(Ended)),
     row(Edge::A25, &[Unknown], &[(On::Reconcile, Observer)], G::ProvedLost, Phase(Ended)),
-    row(Edge::A26, NON_TERMINAL, &[(On::Conflict, Observer)], G::Always, Phase(Quarantined)),
+    // A second conflict on a Quarantined attempt has no row: stored `refused` (M1-A r1).
+    row(Edge::A26, CONFLICTABLE, &[(On::Conflict, Observer)], G::Always, Phase(Quarantined)),
     row(Edge::A27, &[Quarantined], &[(On::Resolve, Owner)], G::Always, Phase(Ended)),
-    row(Edge::A28, &[Unknown, Quarantined], &[(On::Supersede, Owner)], G::Always, Phase(Ended)),
+    // `supersede` ends it `superseded`; `mark_lost` ends it `lost` (V8).
+    row(Edge::A28, &[Unknown, Quarantined], &[(On::Supersede, Owner), (On::MarkLost, Owner)], G::Always, Phase(Ended)),
     row(Edge::A29, &[Running, Waiting], &[(On::Rebound, Worker)], G::Remote, Same),
     row(Edge::A29, &[Running, Waiting], &[(On::SessionStart, Tracker)], G::TrackerOwned, Same),
     row(Edge::A31, &[Starting], &[(On::BasicCreated, Control)], G::Basic, Phase(Running)),
@@ -666,11 +674,11 @@ pub struct Begin {
 
 pub const BEGINS: &[Begin] = &[
     // A1: an offer to a host or a pool, embedded included.
-    Begin { edge: Edge::A1, actor: Actor::Scheduler, kinds: &[AttemptKind::Remote, AttemptKind::Embedded], to: Offered },
+    Begin { edge: Edge::A1, actor: Actor::Scheduler, kinds: &[AttemptKind::Remote, AttemptKind::Embedded], to: AttemptPhase::Offered },
     // A30: a basic placement: no offer, no worker to reserve (S3).
-    Begin { edge: Edge::A30, actor: Actor::Control, kinds: &[AttemptKind::Basic], to: Starting },
+    Begin { edge: Edge::A30, actor: Actor::Control, kinds: &[AttemptKind::Basic], to: AttemptPhase::Starting },
     // A32: an attached pane, born live (S2, S3).
-    Begin { edge: Edge::A32, actor: Actor::Control, kinds: &[AttemptKind::Attached], to: Running },
+    Begin { edge: Edge::A32, actor: Actor::Control, kinds: &[AttemptKind::Attached], to: AttemptPhase::Running },
 ];
 
 // ---- step ---------------------------------------------------------------------
@@ -689,7 +697,8 @@ impl Step {
     }
 }
 
-/// Why an event was refused (V7).
+/// Why `step()` refused (V7). Its `ReasonCode` is what `exec_events.reason`
+/// stores, one reason type for every refusal (M1-A r1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Refusal {
@@ -697,6 +706,15 @@ pub enum Refusal {
     NoEdge,
     /// More than one guard passed: a table bug, never guessed at.
     AmbiguousEdge,
+}
+
+impl From<Refusal> for ReasonCode {
+    fn from(r: Refusal) -> ReasonCode {
+        match r {
+            Refusal::NoEdge => ReasonCode::NoEdge,
+            Refusal::AmbiguousEdge => ReasonCode::AmbiguousEdge,
+        }
+    }
 }
 
 /// A refused event. Nothing changes.
@@ -982,13 +1000,14 @@ pub enum RunGuard {
 impl RunGuard {
     pub const ALL: [RunGuard; 5] = [RunGuard::Always, RunGuard::DesiredRun, RunGuard::Requeue, RunGuard::NoRequeue, RunGuard::RetryableOutcome];
 
+    /// What the guard means: §4.3's "Passes when", word for word.
     pub fn definition(self) -> &'static str {
         match self {
-            RunGuard::Always => "Nothing beyond the caller's checks.",
-            RunGuard::DesiredRun => "desired = run (A1).",
-            RunGuard::Requeue => "The attempt ended not_started for a retryable reason, desired = run, and fewer than MAX_REQUEUES automatic requeues so far (R4).",
-            RunGuard::NoRequeue => "Anything an R4 requeue doesn't take (R6).",
-            RunGuard::RetryableOutcome => "The run ended failed, lost, not_started or superseded (R5).",
+            RunGuard::Always => "Always: nothing beyond the caller's checks.",
+            RunGuard::DesiredRun => "`desired = run`.",
+            RunGuard::Requeue => "The `attempt_ended` says `not_started`, retryable, with fewer than `MAX_REQUEUES` requeues so far, and `desired = run`.",
+            RunGuard::NoRequeue => "An `attempt_ended` that `requeue` doesn't take.",
+            RunGuard::RetryableOutcome => "The run ended `failed`, `lost`, `not_started` or `superseded`.",
         }
     }
 

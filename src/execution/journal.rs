@@ -46,18 +46,18 @@ pub struct JournalLaunch {
     pub registered: Option<WrapperRegistration>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activation: Option<ActivationUse>,
-    /// V6: the launch's fence (`wj_launches.void`, `void_reason`,
-    /// `voided_at`). Set by `WrapperGone`, a registration timeout (V4) or a
-    /// replacement spawn, in a journal transaction that first checks the
-    /// activation isn't consumed. Consuming an activation refuses a voided launch.
+    /// V6: the launch's fence (`wj_launches.void`, `void_reason`, `voided_at`).
+    /// Set by `WrapperGone`, a registration timeout (V4) or a replacement
+    /// spawn, in a journal transaction that first checks the activation isn't
+    /// consumed. Consuming an activation refuses a voided launch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub void: Option<LaunchVoid>,
 }
 
-/// V6: why and when a launch was fenced.
+/// V6: why and when a launch was fenced (§5.3).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LaunchVoid {
-    pub reason: ReasonCode, // `wrapper_gone`, `wrapper_timeout`, `activation_expired`, `not_created`
+    pub reason: ReasonCode, // `not_created`, `runtime_restarted`, `wrapper_gone`, `activation_expired`, `wrapper_timeout`
     pub at: String,
 }
 
