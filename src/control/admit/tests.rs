@@ -1,0 +1,402 @@
+//! Admission's tests, and the helpers the control plane's other tests
+//! share: an enrolled embedded worker, vector A's spec, and a run driven
+//! from accept to Running through the events the worker sends.
+
+use super::*;
+use crate::control::accept::{self, Accepted, Submission};
+use crate::execution::ids::{EventId, OfferId, RequestId, RunId};
+use crate::execution::spec::{AgentApp, AgentProfile, Placement, Priority, PromptSpec, Resources, RoleKind, RoleSpec, RunSpec, Target, WorkspaceSpec};
+use crate::hub::Core;
+use crate::record::Key;
+
+pub(crate) const WORKER: &str = "5f0c2a9be1d84f7aa0c3e6d1b2f49a77";
+
+/// M1's embedded worker key: the fixtures' seed, bytes 0 to 31.
+pub(crate) fn worker_key() -> Key {
+    Key::from_seed("worker", &(0u8..32).collect::<Vec<_>>()).unwrap()
+}
+
+pub(crate) fn worker() -> WorkerId {
+    WorkerId::parse(WORKER).unwrap()
+}
+
+/// The control plane enrolls its embedded worker, as M1-C's boot does.
+pub(crate) fn enroll(core: &mut Core) {
+    cs::enroll_embedded(core.store.conn(), worker(), "mbp", &worker_key().keyid(), &crate::time::now_ms()).unwrap();
+}
+
+/// A test hub with its embedded worker.
+pub(crate) fn core() -> Core {
+    let mut c = crate::hub::test_core();
+    enroll(&mut c);
+    c
+}
+
+/// Vector A (§3.2): `wh start "Fix the flaky retry test"` in ~/git/api.
+pub(crate) fn spec_a() -> RunSpec {
+    RunSpec {
+        v: 1,
+        target: Target::NewDocket,
+        role: RoleSpec { kind: RoleKind::Agent, instance: None, label: None, round: None },
+        agent: AgentProfile { app: AgentApp::ClaudeCode, model: None, effort: None },
+        prompt: Some(PromptSpec { text: "Fix the flaky retry test".into(), images: Vec::new() }),
+        workspace: WorkspaceSpec::Folder { path: "/Users/you/git/api".into() },
+        placement: Placement::Pin { worker: worker(), requires: Default::default() },
+        resources: Resources { slots: 1 },
+        priority: Priority::Interactive,
+        title: None,
+    }
+}
+
+/// A submission from you, as the owner API makes one.
+pub(crate) fn submission(spec: RunSpec, request: &str) -> Submission {
+    let launch = wire::Launch {
+        argv: vec!["claude".into(), "Fix the flaky retry test".into()],
+        env: Default::default(),
+        unset: Vec::new(),
+        cwd: "/Users/you/git/api".into(),
+        then_deliver: None,
+        token: false,
+    };
+    Submission {
+        principal: "owner".into(),
+        request_id: RequestId::parse(request).unwrap(),
+        spec,
+        supersede: None,
+        origin: "api".into(),
+        policy: cs::Policy { session_label: "wheelhouse".into(), label: None, shown: Some("~/git/api".into()), launch: Some(launch), rest: Default::default() },
+    }
+}
+
+/// A1, as the dispatcher commits it (M1-D): an embedded attempt offered on
+/// the run's docket's folder, its slot charged provisionally, run placing.
+pub(crate) fn offer(core: &mut Core, run: RunId) -> AttemptRow {
+    let c = core.store.conn();
+    let at = crate::time::now_ms();
+    let r = cs::run(c, run).unwrap().unwrap();
+    let n = cs::attempts(c, run).unwrap().len() as u32 + 1;
+    cs::insert_attempt(
+        c,
+        &cs::NewAttempt {
+            run_id: run,
+            n,
+            worker_id: worker(),
+            kind: AttemptKind::Embedded,
+            phase: AttemptPhase::Offered,
+            offer_id: Some(OfferId(cs::new_id())),
+            workspace_key: Some(&format!("folder:{WORKER}:/Users/you/git/api")),
+            placement: None,
+            at: &at,
+        },
+    )
+    .unwrap();
+    cs::allocate(c, AttemptRef { run, n }, &cs::slot_class(worker()), 1, "provisional", &at).unwrap();
+    let mut placing = r.clone();
+    placing.status = RunStatus::Placing;
+    placing.current_n = Some(n);
+    placing.queue = None;
+    cs::put_run(c, &r, &placing, &at).unwrap();
+    cs::attempt(c, AttemptRef { run, n }).unwrap().unwrap()
+}
+
+pub(crate) fn principal() -> Principal {
+    Principal::Worker { worker: worker(), enrollment: 1 }
+}
+
+/// A worker's event on an attempt's stream at `seq`, its bytes exact.
+pub(crate) fn event(a: AttemptRef, seq: u64, body: &EventBody) -> WireEvent {
+    let bytes = serde_json::to_string(body).unwrap();
+    WireEvent { stream: Stream::Attempt { attempt: a }, seq, event: EventId(cs::new_id()), lane: Lane::Run, digest: Digest::of(bytes.as_bytes()), bytes }
+}
+
+/// Send `bodies` as the next events on `a`'s stream.
+pub(crate) fn send(core: &mut Core, a: AttemptRef, bodies: &[EventBody]) -> Batch {
+    let committed: i64 = core
+        .store
+        .conn()
+        .query_row(
+            "SELECT COALESCE(MAX(committed), 0) FROM exec_cursors WHERE principal = ?1 AND stream = ?2",
+            params![principal().tag(), stream_key(&Stream::Attempt { attempt: a })],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let events: Vec<WireEvent> = bodies.iter().enumerate().map(|(i, b)| event(a, committed as u64 + 1 + i as u64, b)).collect();
+    batch(core, &principal(), &events).unwrap()
+}
+
+/// The commands waiting for the embedded worker.
+pub(crate) fn commands(core: &Core) -> Vec<wire::WireCommand> {
+    cs::outbox_pending(core.store.conn(), &cs::worker_principal(worker())).unwrap()
+}
+
+/// The last Bind for an attempt.
+pub(crate) fn last_bind(core: &Core, a: AttemptRef) -> wire::Bind {
+    cs::binds_of(core.store.conn(), a).unwrap().pop().expect("a Bind was issued")
+}
+
+/// What the worker says once its create returned the pane (`Bound`).
+pub(crate) fn bound(bind: &wire::Bind, block: &str) -> EventBody {
+    EventBody::Bound {
+        binding: crate::execution::binding::Binding {
+            binding: bind.binding,
+            attempt: bind.attempt,
+            generation: bind.generation,
+            worker: worker(),
+            runtime: crate::execution::worker::RuntimeKind::Rex,
+            instance: "3f1c2b7a-5d4e-4c3b-9a8f-7e6d5c4b3a21".into(),
+            session: "session:wh-1".into(),
+            window: Some("window:7".into()),
+            block: block.into(),
+            label: bind.label.clone(),
+            agent_session: None,
+            correlation: Some(bind.correlation),
+            state: BindingState::Pending,
+        },
+    }
+}
+
+/// A run accepted, offered, reserved, prepared, bound and registered: its
+/// Activate waits in the outbox. (accepted, attempt, the Bind, the Activate)
+pub(crate) fn registered(core: &mut Core, request: &str, block: &str) -> (Accepted, AttemptRef, wire::Bind, wire::Activate) {
+    let acc = accept::submit_in(core, &submission(spec_a(), request)).unwrap();
+    let a = offer(core, acc.run);
+    let me = a.attempt_ref();
+    send(core, me, &[EventBody::Reserved { offer: a.offer_id.unwrap(), workspace: None }, EventBody::Prepared { cwd: "/Users/you/git/api".into(), head: None }]);
+    let bind = last_bind(core, me);
+    send(core, me, &[bound(&bind, block), EventBody::Registered { binding: bind.binding, block: block.into() }]);
+    let act = commands(core)
+        .into_iter()
+        .find_map(|c| match c.body {
+            Command::Activate(x) if x.attempt == me => Some(x),
+            _ => None,
+        })
+        .expect("an Activate for the registered wrapper");
+    (acc, me, bind, act)
+}
+
+/// A run all the way to Running on the embedded worker: the /exec admission.
+pub(crate) fn running(core: &mut Core, request: &str, block: &str) -> (Accepted, AttemptRef, BindingId) {
+    let (acc, me, bind, act) = registered(core, request, block);
+    let s = started_embedded(core, Exec { binding: bind.binding, activation: act.activation, generation: 1 }).unwrap().unwrap();
+    assert_eq!(s.edge, Some(Edge::A11));
+    (acc, me, bind.binding)
+}
+
+pub(crate) fn kinds(core: &Core, docket: &str) -> Vec<String> {
+    core.store.entries(docket).unwrap().iter().map(|s| s.entry().unwrap().kind).collect()
+}
+
+pub(crate) fn entries(core: &Core, docket: &str) -> Vec<crate::record::Entry> {
+    core.store.entries(docket).unwrap().iter().map(|s| s.entry().unwrap()).collect()
+}
+
+/// success.json's path (T04, T05's happy path): accept, then A1, A2, A5,
+/// A7 twice, A10, and the /exec admission's A11. The run is at revision 5
+/// and its attempt at 6 (1 at A1, 2 Reserved, 3 Prepared, 4 Bound, 5
+/// Registered, 6 Started); the binding is live; the record is the
+/// fixture's four entries: the open, `run requested`, the claim with the
+/// run's fields, and the prompt's note (an agent docket opens in
+/// progress, so there's no `set`); the pane is tracked on the run's docket.
+#[test]
+fn a_run_goes_from_its_request_to_running() {
+    let mut core = core();
+    let (acc, me, binding) = running(&mut core, "d799ea38df6c4621924c0e6580551bf0", "block:91");
+    let c = core.store.conn();
+    let run = cs::run(c, acc.run).unwrap().unwrap();
+    let a = cs::attempt(c, me).unwrap().unwrap();
+    assert_eq!((run.status, run.revision, run.current_n, run.origin.as_str(), run.made_docket, run.holds_role), (RunStatus::Running, 5, Some(1), "api", true, true));
+    assert_eq!((a.phase, a.revision, a.kind), (AttemptPhase::Running, 6, AttemptKind::Embedded));
+    let b = cs::binding(c, binding).unwrap().unwrap();
+    assert_eq!((b.state, b.block.as_deref(), b.label.as_str(), b.generation), (BindingState::Live, Some("block:91"), acc.docket.as_str(), 1));
+    assert!(b.correlation.is_some());
+    let claimed: String = c.query_row("SELECT state FROM exec_allocations WHERE run_id = ?1", [acc.run.hex()], |r| r.get(0)).unwrap();
+    assert_eq!(claimed, "claimed");
+    assert_eq!(kinds(&core, &acc.docket), ["open", "observed", "claim", "note"]);
+    let e = entries(&core, &acc.docket);
+    let fixture: Value =
+        serde_json::from_str(&std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/execution/v1/api/success.json")).unwrap()).unwrap();
+    let want = &fixture["then"]["record"];
+    // Each entry's actor and data keys are the fixture's; the values the
+    // run's own.
+    for (got, want) in [(&e[0], &want[0]), (&e[1], &want[1]), (&e[2], &want[2]), (&e[3], &want[3])] {
+        assert_eq!(got.kind, want["kind"].as_str().unwrap());
+        assert_eq!(got.actor.typ, want["actor"]["type"].as_str().unwrap());
+        let keys = |v: &Value| v.as_object().map(|m| m.keys().cloned().collect::<Vec<_>>()).unwrap_or_default();
+        assert_eq!(keys(&got.data), keys(&want["data"]), "{}", got.kind);
+    }
+    let mut pane = want[2]["data"]["agent"].clone();
+    pane["pane"] = Value::String(acc.docket.clone());
+    assert_eq!(e[2].data["agent"], pane, "the claim's agent is the pane, named for its docket");
+    assert_eq!((e[2].data["attempt"].as_u64(), e[2].data["generation"].as_u64(), e[2].data["worker"].as_str()), (Some(1), Some(1), Some("mbp")));
+    assert_eq!(e[2].data["binding"].as_str(), Some(binding.hex().as_str()));
+    assert_eq!(e[3].body.as_deref(), Some("Fix the flaky retry test"));
+    assert_eq!(core.store.state(&acc.docket).unwrap().unwrap().status, "in_progress");
+    assert_eq!(core.agents.by_block.get("block:91").map(|t| t.docket.clone()), Some(acc.docket.clone()), "the pane is tracked on its run's docket before the agent runs (B2)");
+    let activation: String = c.query_row("SELECT state FROM exec_activations WHERE binding_id = ?1", [binding.hex()], |r| r.get(0)).unwrap();
+    assert_eq!(activation, "consumed");
+    assert!(core.verify(&acc.docket).unwrap().ok);
+}
+
+/// `/exec` is idempotent (N1, T05's `exec.admitted`): a retried call for a
+/// binding already Running answers at once and writes nothing more.
+#[test]
+fn exec_again_for_a_running_binding_writes_nothing() {
+    let mut core = core();
+    let (acc, _, bind, act) = registered(&mut core, "11111111111111111111111111111111", "block:5");
+    let x = Exec { binding: bind.binding, activation: act.activation, generation: 1 };
+    assert_eq!(started_embedded(&mut core, x).unwrap().unwrap().edge, Some(Edge::A11));
+    let n = core.store.entries(&acc.docket).unwrap().len();
+    let again = started_embedded(&mut core, x).unwrap().unwrap();
+    assert_eq!((again.edge, again.docket.as_str(), again.block.as_str()), (None, acc.docket.as_str(), "block:5"));
+    assert_eq!(core.store.entries(&acc.docket).unwrap().len(), n);
+    assert_eq!(kinds(&core, &acc.docket).iter().filter(|k| *k == "claim").count(), 1, "one claim");
+}
+
+/// `/exec`'s refusals (N1): a canceled run, an activation that isn't the
+/// binding's; and a docket closed meanwhile starts anyway, with a note.
+#[test]
+fn exec_refuses_what_it_must_and_starts_on_a_closed_docket_with_a_note() {
+    let mut core = core();
+    let (acc, me, bind, act) = registered(&mut core, "22222222222222222222222222222222", "block:6");
+    let other = ActivationId(cs::new_id());
+    let r = started_embedded(&mut core, Exec { binding: bind.binding, activation: other, generation: 1 }).unwrap();
+    assert!(matches!(r, Err(NotStarted::Refused(ReasonCode::ActivationRefused, _))), "{r:?}");
+    // Closed meanwhile: started all the same, and the record says so.
+    core.append(&acc.docket, "set", &Who::Owner, None, json!({ "status": "done" })).unwrap();
+    let s = started_embedded(&mut core, Exec { binding: bind.binding, activation: act.activation, generation: 1 }).unwrap().unwrap();
+    assert_eq!(s.edge, Some(Edge::A11));
+    let e = entries(&core, &acc.docket);
+    let note = e.iter().find(|x| x.kind == "note" && x.actor.typ == "hub").expect("a note that it started on a closed docket");
+    assert!(note.body.as_deref().unwrap().contains("was done as it started"), "{:?}", note.body);
+    assert!(!e.iter().any(|x| x.kind == "set" && x.data["status"] == "in_progress"), "no status moved past done");
+    assert_eq!(cs::attempt(core.store.conn(), me).unwrap().unwrap().phase, AttemptPhase::Running);
+
+    // A run canceled before its wrapper execs: 409, nothing started.
+    let mut core = self::core();
+    let (acc, me, bind, act) = registered(&mut core, "33333333333333333333333333333333", "block:7");
+    let c = core.store.conn();
+    let r0 = cs::run(c, acc.run).unwrap().unwrap();
+    let mut r1 = r0.clone();
+    r1.desired = Desired::Cancel;
+    cs::put_run(c, &r0, &r1, "x").unwrap();
+    let n = core.store.entries(&acc.docket).unwrap().len();
+    assert_eq!(started_embedded(&mut core, Exec { binding: bind.binding, activation: act.activation, generation: 1 }).unwrap(), Err(NotStarted::Canceled));
+    assert_eq!(core.store.entries(&acc.docket).unwrap().len(), n);
+    assert_eq!(cs::attempt(core.store.conn(), me).unwrap().unwrap().phase, AttemptPhase::Starting);
+}
+
+/// V3, not-admitted.json: from Unknown with prior Starting (a create
+/// whose reply was lost), the wrapper's retried `/exec` takes A23a; or,
+/// its wrapper gone, `NotAdmitted` ends it through A12, not started.
+#[test]
+fn from_unknown_with_prior_starting_it_starts_or_ends_not_started() {
+    let mut core = core();
+    let (acc, me, bind, act) = registered(&mut core, "44444444444444444444444444444444", "block:8");
+    send(&mut core, me, &[EventBody::CreateUncertain { binding: bind.binding, why: "the reply was lost".into() }]);
+    let a = cs::attempt(core.store.conn(), me).unwrap().unwrap();
+    assert_eq!((a.phase, a.prior_phase, a.reason), (AttemptPhase::Unknown, Some(AttemptPhase::Starting), Some(ReasonCode::CreateUnknown)));
+    assert_eq!(cs::run(core.store.conn(), acc.run).unwrap().unwrap().status, RunStatus::Uncertain);
+    let s = started_embedded(&mut core, Exec { binding: bind.binding, activation: act.activation, generation: 1 }).unwrap().unwrap();
+    assert_eq!(s.edge, Some(Edge::A23a));
+    let a = cs::attempt(core.store.conn(), me).unwrap().unwrap();
+    assert_eq!((a.phase, a.prior_phase), (AttemptPhase::Running, None));
+    let ev: Vec<String> = entries(&core, &acc.docket).iter().filter(|e| e.kind == "observed").map(|e| e.data["event"].as_str().unwrap_or_default().to_string()).collect();
+    assert_eq!(ev, ["requested", "uncertain", "reconciled"]);
+
+    let mut core = self::core();
+    let (acc, me, bind, act) = registered(&mut core, "55555555555555555555555555555555", "block:9");
+    send(&mut core, me, &[EventBody::CreateUncertain { binding: bind.binding, why: "lost".into() }]);
+    let b = send(&mut core, me, &[EventBody::NotAdmitted { activation: act.activation, binding: bind.binding, reason: ReasonCode::WrapperGone }]);
+    assert_eq!(b.taken[0].disposition, Disposition::Admitted);
+    let a = cs::attempt(core.store.conn(), me).unwrap().unwrap();
+    assert_eq!((a.phase, a.outcome, a.end_reason, a.prior_phase), (AttemptPhase::Ended, Some(Outcome::NotStarted), Some(ReasonCode::NotAdmitted), None));
+    let run = cs::run(core.store.conn(), acc.run).unwrap().unwrap();
+    assert_eq!((run.status, run.outcome, run.holds_role), (RunStatus::Ended, Some(Outcome::NotStarted), false));
+    let e = entries(&core, &acc.docket);
+    assert!(!e.iter().any(|x| x.kind == "claim" || x.kind == "release"), "no claim, so no release");
+    let ended = e.iter().find(|x| x.kind == "observed" && x.data["event"] == "ended").unwrap();
+    assert_eq!((ended.data["outcome"].as_str(), ended.data["reason"].as_str()), (Some("not_started"), Some("not_admitted")));
+    // A docket made for a run that never started goes, the reason first.
+    assert_eq!(kinds(&core, &acc.docket).iter().rev().take(2).cloned().collect::<Vec<_>>(), ["set", "note"]);
+    assert_eq!(core.store.state(&acc.docket).unwrap().unwrap().status, "dropped");
+    assert_eq!(cs::binding_of(core.store.conn(), me).unwrap(), None, "released");
+}
+
+/// V7: an event no row takes is kept `refused` with its reason; the cursor
+/// moves past it and nothing else changes.
+#[test]
+fn a_refused_event_is_kept_with_its_reason() {
+    let mut core = core();
+    let (acc, me, _, _) = registered(&mut core, "66666666666666666666666666666666", "block:10");
+    let before = (cs::attempt(core.store.conn(), me).unwrap().unwrap(), core.store.entries(&acc.docket).unwrap().len());
+    // Finishing is a remote attempt's (A18's guard): an embedded one in Starting has no row.
+    let b = send(&mut core, me, &[EventBody::Finishing, EventBody::Resumed]);
+    assert_eq!(
+        b.taken.iter().map(|t| (t.disposition, t.reason)).collect::<Vec<_>>(),
+        [(Disposition::Refused, Some(ReasonCode::NoEdge)), (Disposition::Refused, Some(ReasonCode::NoEdge))]
+    );
+    let rows: Vec<(String, Option<String>)> = {
+        let mut st = core.store.conn().prepare("SELECT disposition, reason FROM exec_events WHERE stream = ?1 AND seq > 4 ORDER BY seq").unwrap();
+        st.query_map([stream_key(&Stream::Attempt { attempt: me })], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
+    };
+    assert_eq!(rows, [("refused".to_string(), Some("no_edge".to_string())), ("refused".to_string(), Some("no_edge".to_string()))]);
+    assert_eq!(b.acks, [StreamCursor { stream: Stream::Attempt { attempt: me }, seq: 6 }], "the cursor moved past them");
+    assert_eq!((cs::attempt(core.store.conn(), me).unwrap().unwrap(), core.store.entries(&acc.docket).unwrap().len()), before);
+    // A failed check is refused with its own reason, not no_edge.
+    let b = send(&mut core, me, &[EventBody::Registered { binding: BindingId(cs::new_id()), block: "block:10".into() }]);
+    assert_eq!((b.taken[0].disposition, b.taken[0].reason), (Disposition::Refused, Some(ReasonCode::IdentityConflict)));
+}
+
+/// T05's `admit.commit` and WH-FLEET §6's lost acknowledgment: the same
+/// events again are duplicates, answered with the same cursor, and change
+/// nothing; another event at a taken place stops its stream and
+/// quarantines the attempt (A26); a gap waits for what's missing.
+#[test]
+fn a_lost_ack_is_a_duplicate_and_a_conflict_stops_the_stream() {
+    let mut core = core();
+    let acc = accept::submit_in(&mut core, &submission(spec_a(), "77777777777777777777777777777777")).unwrap();
+    let a = offer(&mut core, acc.run);
+    let me = a.attempt_ref();
+    let reserved = event(me, 1, &EventBody::Reserved { offer: a.offer_id.unwrap(), workspace: None });
+    let first = batch(&mut core, &principal(), std::slice::from_ref(&reserved)).unwrap();
+    let state = (cs::attempt(core.store.conn(), me).unwrap().unwrap(), cs::run(core.store.conn(), acc.run).unwrap().unwrap());
+    let again = batch(&mut core, &principal(), std::slice::from_ref(&reserved)).unwrap();
+    assert_eq!(again.taken[0].disposition, Disposition::Duplicate);
+    assert_eq!(again.acks, first.acks, "the same cursor");
+    assert_eq!((cs::attempt(core.store.conn(), me).unwrap().unwrap(), cs::run(core.store.conn(), acc.run).unwrap().unwrap()), state);
+    // A gap: 3 before 2.
+    let gap = batch(&mut core, &principal(), &[event(me, 3, &EventBody::Preparing { lease_ms: 1 })]).unwrap();
+    assert!(gap.taken.is_empty());
+    assert_eq!(gap.need.iter().map(|n| n.from_seq).collect::<Vec<_>>(), [2]);
+    // Another event at 1: the stream stops and the attempt is quarantined.
+    let other = event(me, 1, &EventBody::Preparing { lease_ms: 5 });
+    let c = batch(&mut core, &principal(), &[other, event(me, 2, &EventBody::Preparing { lease_ms: 1 })]).unwrap();
+    assert_eq!(c.taken.iter().map(|t| t.disposition).collect::<Vec<_>>(), [Disposition::Conflict]);
+    let a = cs::attempt(core.store.conn(), me).unwrap().unwrap();
+    assert_eq!((a.phase, a.reason), (AttemptPhase::Quarantined, Some(ReasonCode::StreamConflict)));
+    let q = entries(&core, &acc.docket).into_iter().filter(|e| e.data["event"] == "quarantined").count();
+    assert_eq!(q, 1);
+}
+
+/// A8a then A8: a definite NotCreated binds again with a new correlation;
+/// a second ends the attempt not started.
+#[test]
+fn not_created_binds_once_more_then_ends() {
+    let mut core = core();
+    let acc = accept::submit_in(&mut core, &submission(spec_a(), "88888888888888888888888888888888")).unwrap();
+    let a = offer(&mut core, acc.run);
+    let me = a.attempt_ref();
+    send(&mut core, me, &[EventBody::Reserved { offer: a.offer_id.unwrap(), workspace: None }, EventBody::Prepared { cwd: "/x".into(), head: None }]);
+    let one = last_bind(&core, me);
+    assert_eq!(one.spawn, 1);
+    send(&mut core, me, &[EventBody::NotCreated { binding: one.binding, why: "no Rex".into() }]);
+    let two = last_bind(&core, me);
+    assert_eq!(two.spawn, 2);
+    assert!(two.correlation != one.correlation && two.binding != one.binding);
+    assert_eq!(cs::attempt(core.store.conn(), me).unwrap().unwrap().phase, AttemptPhase::Starting);
+    send(&mut core, me, &[EventBody::NotCreated { binding: two.binding, why: "no Rex".into() }]);
+    let a = cs::attempt(core.store.conn(), me).unwrap().unwrap();
+    assert_eq!((a.phase, a.outcome, a.end_reason), (AttemptPhase::Ended, Some(Outcome::NotStarted), Some(ReasonCode::NotCreated)));
+    let released: String = core.store.conn().query_row("SELECT state FROM exec_allocations WHERE run_id = ?1", [acc.run.hex()], |r| r.get(0)).unwrap();
+    assert_eq!(released, "released");
+}

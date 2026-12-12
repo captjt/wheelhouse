@@ -10,4 +10,7 @@
 //! - `agent_tx`: the tracker's record-writing cores over one transaction (S1).
 //! - `record_outbox`: entries a pen that's away can't take now (V2).
 
+pub mod accept;
+pub mod admit;
+pub mod record_outbox;
 pub mod store;

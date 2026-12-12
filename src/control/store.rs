@@ -511,7 +511,7 @@ pub struct Queue {
 /// The effective policy `exec_runs.policy` keeps (§7.1): what the
 /// dispatcher derived for the run and the control plane needs again at
 /// admission. Fields it doesn't know are kept, for the dispatcher's own.
-#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Policy {
     /// The runtime session the pane opens in (`wheelhouse`, `wheelhouse-review`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -522,6 +522,11 @@ pub struct Policy {
     /// The folder the agent runs in, as the record shows it (`~/git/api`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shown: Option<String>,
+    /// What the wrapper execs once activated (A10's `Activate.launch`): the
+    /// argv, env, unset and folder the dispatcher derived. None: the run
+    /// isn't dispatched (attached, basic).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch: Option<crate::execution::wire::Launch>,
     #[serde(flatten)]
     pub rest: serde_json::Map<String, serde_json::Value>,
 }
@@ -678,7 +683,14 @@ pub fn insert_run(c: &Connection, n: &NewRun<'_>) -> Result<u32> {
 /// Write a run's changed columns back, a revision on (§3.1: +1 per
 /// committed change), unless nothing changed.
 pub fn put_run(c: &Connection, was: &RunRow, now: &RunRow, at: &str) -> Result<RunRow> {
-    if was == now {
+    put_run_moved(c, was, now, at, false)
+}
+
+/// `put_run`, a revision on even when its row is the same: `moved` says
+/// its current attempt's phase changed, which is a change of the run's too
+/// (Offered to Reserved leaves it `placing`, a revision on).
+pub fn put_run_moved(c: &Connection, was: &RunRow, now: &RunRow, at: &str, moved: bool) -> Result<RunRow> {
+    if was == now && !moved {
         return Ok(now.clone());
     }
     let mut next = now.clone();
@@ -874,7 +886,14 @@ pub fn insert_attempt(c: &Connection, a: &NewAttempt<'_>) -> Result<()> {
 /// Write an attempt's changed columns back, a revision on, unless nothing
 /// changed. Refused when it changed underneath (another revision).
 pub fn put_attempt(c: &Connection, was: &AttemptRow, now: &AttemptRow, at: &str) -> Result<AttemptRow> {
-    if was == now {
+    put_attempt_moved(c, was, now, at, false)
+}
+
+/// `put_attempt`, a revision on even when its row is the same: an edge
+/// that only records its binding's facts (A7, A29, A20a) is a committed
+/// change of the attempt too.
+pub fn put_attempt_moved(c: &Connection, was: &AttemptRow, now: &AttemptRow, at: &str, moved: bool) -> Result<AttemptRow> {
+    if was == now && !moved {
         return Ok(now.clone());
     }
     let mut next = now.clone();
@@ -1131,6 +1150,56 @@ pub fn held_on_block(c: &Connection, block: &str) -> Result<Vec<AttemptRef>> {
     )?;
     let rows = st.query_map([block], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
     rows.into_iter().map(|(r, n)| Ok(AttemptRef { run: id(&r, RunId)?, n })).collect()
+}
+
+// ---- the outbox ---------------------------------------------------------------------------
+
+/// `worker:<id>`: the principal a worker's commands go to.
+pub fn worker_principal(w: WorkerId) -> String {
+    format!("worker:{w}")
+}
+
+/// Queue a command for a worker or provider, kept until acknowledged: the
+/// principal's next `cmd_seq`, a new command ID. The `WireCommand` is what
+/// the row keeps.
+pub fn outbox_push(
+    c: &Connection,
+    principal: &str,
+    lane: crate::execution::wire::Lane,
+    attempt: Option<AttemptRef>,
+    expected_revision: Option<u64>,
+    body: crate::execution::wire::Command,
+    at: &str,
+) -> Result<crate::execution::wire::WireCommand> {
+    let seq: u64 = c.query_row("SELECT COALESCE(MAX(cmd_seq), 0) + 1 FROM exec_outbox WHERE principal = ?1", [principal], |r| r.get::<_, i64>(0))? as u64;
+    let cmd = crate::execution::wire::WireCommand { cmd_seq: seq, command: crate::execution::ids::CommandId(new_id()), lane, attempt, expected_revision, body };
+    c.execute(
+        "INSERT INTO exec_outbox (principal, cmd_seq, command_id, lane, run_id, n, body, state, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8)",
+        params![principal, seq as i64, cmd.command.hex(), word(&lane), attempt.map(|a| a.run.hex()), attempt.map(|a| a.n), serde_json::to_string(&cmd)?, at],
+    )?;
+    Ok(cmd)
+}
+
+/// The commands waiting for `principal`, in `cmd_seq` order.
+pub fn outbox_pending(c: &Connection, principal: &str) -> Result<Vec<crate::execution::wire::WireCommand>> {
+    let mut st = c.prepare("SELECT body FROM exec_outbox WHERE principal = ?1 AND state = 'pending' ORDER BY cmd_seq")?;
+    let rows = st.query_map([principal], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.iter().map(|b| Ok(serde_json::from_str(b)?)).collect()
+}
+
+/// Every Bind issued for an attempt, oldest first: the spawn a `NotCreated`
+/// names is its place here (A8a, A8).
+pub fn binds_of(c: &Connection, a: AttemptRef) -> Result<Vec<crate::execution::wire::Bind>> {
+    let mut st = c.prepare("SELECT body FROM exec_outbox WHERE run_id = ?1 AND n = ?2 ORDER BY principal, cmd_seq")?;
+    let rows = st.query_map(params![a.run.hex(), a.n], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut out = Vec::new();
+    for b in rows {
+        let cmd: crate::execution::wire::WireCommand = serde_json::from_str(&b)?;
+        if let crate::execution::wire::Command::Bind(bind) = cmd.body {
+            out.push(bind);
+        }
+    }
+    Ok(out)
 }
 
 // ---- the pen (§7.4) ------------------------------------------------------------------

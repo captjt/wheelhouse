@@ -765,6 +765,10 @@ pub async fn run_live(shared: Shared) {
 }
 
 /// Why this hub doesn't write `docket`: `holder` does now.
+/// The control plane's key in the hub keyring (docs/fleet-v2.md §5.1): it
+/// signs Welcome and enrollment replies, and a basic attempt's receipts.
+pub const CONTROL_KEY: &str = "exec-control";
+
 /// Who an entry is from, as the count of refused writes says it.
 fn via_of(who: &Who) -> &'static str {
     match who {
@@ -1006,6 +1010,14 @@ impl Signer<'_> {
         tx.next_docket(self.fleet)
     }
 
+    /// Sign `payload` under `payload_type` with this hub's `exec-control`
+    /// key (docs/fleet-v2.md §5.1), made the first time it's asked for: a
+    /// basic attempt's `control_observed` receipt (N7). Never a record entry.
+    pub fn sign_control(&mut self, payload_type: &str, payload: &[u8]) -> Result<String> {
+        let (key, _) = self.keys.get_or_create(CONTROL_KEY)?;
+        Ok(Envelope::sign_as(payload_type, payload, key).to_string_compact())
+    }
+
     /// Who this hub is in the fleet.
     pub fn fleet(&self) -> &crate::fleet::Identity {
         self.fleet
@@ -1188,7 +1200,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod fleet_tests {
+pub(crate) mod fleet_tests {
     use super::*;
     use crate::fleet::Identity;
 
@@ -4004,7 +4016,7 @@ mod fleet_tests {
     /// mbp, in a fleet with the studio, holding none of the studio's
     /// dockets yet: what a test needs to pass one of its own dockets' pen
     /// away (`pen_to_studio`).
-    pub(crate) fn mbp_with_studio(dir: &std::path::Path) -> Core {
+    pub(crate) fn mbp_with_studio(dir: &std::path::Path) -> (Core, crate::record::Key) {
         use crate::fleet::roster::tests::{Log, key_data};
         let mut mbp = hub(dir, Some("mbp"), Some("D")).unwrap();
         let (mh, mo) = (mbp.keys.get_or_create("hub").unwrap().0.clone(), mbp.keys.get_or_create("owner").unwrap().0.clone());
@@ -4015,7 +4027,7 @@ mod fleet_tests {
         log.push("key", key_data(&fid, "studio", "hub", &sh)).unwrap();
         log.push("key", key_data(&fid, "studio", "owner", &so)).unwrap();
         mbp.link.roster = Some(log.roster.clone());
-        mbp
+        (mbp, sh)
     }
 
     /// Pass `docket`'s pen to the studio, as a person's give does.
@@ -4031,7 +4043,7 @@ mod fleet_tests {
     #[test]
     fn the_signer_refuses_a_docket_whose_pen_is_away_and_counts_it() {
         let dir = scratch();
-        let mut core = mbp_with_studio(&dir);
+        let (mut core, _) = mbp_with_studio(&dir);
         let d = core.open(&Who::Owner, "Moving", json!({})).unwrap();
         let mine = core.open(&Who::Owner, "Staying", json!({})).unwrap();
         pen_to_studio(&mut core, &d);
