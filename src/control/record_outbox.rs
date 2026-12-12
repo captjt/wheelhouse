@@ -153,3 +153,6 @@ pub fn drain_at_boot(core: &mut Core) -> usize {
     }
     total
 }
+
+#[cfg(test)]
+mod tests;

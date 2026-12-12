@@ -12,5 +12,6 @@
 
 pub mod accept;
 pub mod admit;
+pub mod agent_tx;
 pub mod record_outbox;
 pub mod store;

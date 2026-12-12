@@ -1362,6 +1362,12 @@ fn serve() -> Result<()> {
             }
         );
         agents::load(&mut core)?;
+        // Run entries queued while a docket's pen was away, for dockets
+        // written here now (docs/fleet-v2.md §5.4 #6, V2).
+        let drained = control::record_outbox::drain_at_boot(&mut core);
+        if drained > 0 {
+            say!("runs: {drained} entries that waited for their docket's pen are on the record");
+        }
         let tracked = core.agents.by_block.len();
         let shared = hub::Shared::new(core);
         say!("state in {} ({tracked} agent dockets open)", paths::tilde(&dir.to_string_lossy()));
