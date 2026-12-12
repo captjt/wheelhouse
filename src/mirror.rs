@@ -12,6 +12,44 @@ use crate::runtime::Kind;
 /// The creator Rex gives terminal blocks. Other runtimes' panes are all terminals.
 pub const TERMINAL: &str = "com.superlogical.terminal";
 
+/// How much of a runtime's server, session or pane its follower's last read
+/// covered (WH-FLEET §9). What a read missed isn't taken as gone: it's kept
+/// as last read, stale, until a read lands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Coverage {
+    /// Read in full.
+    Complete,
+    /// Read in part: a server some of whose sessions or panes couldn't be
+    /// read, or a pane known only from its events so far.
+    Partial,
+    /// Not read: a server whose session list couldn't be, a session whose
+    /// layout couldn't be, a pane whose status couldn't be. What the mirror
+    /// holds of it is from before.
+    Failed,
+}
+
+impl Coverage {
+    pub fn is_complete(&self) -> bool {
+        *self == Coverage::Complete
+    }
+}
+
+/// What the mirror shows of a tracked agent's pane, for its docket (WH-FLEET
+/// I07: evidence outranks liveness). Only `Gone` starts the grace before its
+/// docket lets it go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Seen {
+    /// Its pane is here, running an agent, as last read.
+    Agent,
+    /// Shown gone: its pane closed, or a full read of it, its session or its
+    /// server found no agent there.
+    Gone,
+    /// Neither is shown: its runtime isn't followed now, or the read that
+    /// would say couldn't be made.
+    Unknown,
+}
+
 /// One program status record, as Rex reports it (other runtimes' status is
 /// made into one).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -97,6 +135,11 @@ pub struct Pane {
     /// The foreground process's name, such as `claude` or `zsh`.
     pub process: Option<String>,
     pub records: BTreeMap<String, Record>,
+    /// How much of it was read: `failed` when its status couldn't be (its
+    /// records are from before), `partial` when it's known only from its
+    /// events so far.
+    #[serde(skip_serializing_if = "Coverage::is_complete")]
+    pub coverage: Coverage,
 }
 
 impl Pane {
@@ -119,6 +162,7 @@ impl Pane {
             process_cwd: None,
             process: None,
             records: BTreeMap::new(),
+            coverage: Coverage::Complete,
         }
     }
 
@@ -183,6 +227,10 @@ pub struct Session {
     /// holds every machine's terminals).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+    /// `failed` when its layout couldn't be read: its panes are as last
+    /// read, and one it has now may be missing.
+    #[serde(skip_serializing_if = "Coverage::is_complete")]
+    pub coverage: Coverage,
 }
 
 /// What a session snapshot holds, fetched outside the hub's lock.
@@ -205,13 +253,22 @@ pub struct Changes {
 }
 
 /// Whether the hub is following a runtime now, and why not.
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Link {
     pub connected: bool,
     pub error: Option<String>,
     /// Whether the runtime is on this Mac at all. One that isn't is no
     /// error: it just isn't followed.
     pub installed: bool,
+    /// How much of the server its follower's reads cover now: `failed`
+    /// while it isn't followed or its session list couldn't be read.
+    pub coverage: Coverage,
+}
+
+impl Default for Link {
+    fn default() -> Self {
+        Link { connected: false, error: None, installed: false, coverage: Coverage::Failed }
+    }
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -221,6 +278,11 @@ pub struct Mirror {
     pub host_links: BTreeMap<String, Link>,
     pub sessions: BTreeMap<String, Session>,
     pub panes: BTreeMap<String, Pane>,
+    /// Panes shown gone: closed (Rex's `block_closed`), or missing from a
+    /// full read of their session or of their server's session list. Kept
+    /// while an agent's docket still tracks them (`agents::tick`).
+    #[serde(skip)]
+    pub gone: BTreeSet<String>,
 }
 
 fn s(v: &Value) -> Option<String> {
@@ -232,28 +294,118 @@ impl Mirror {
         self.links.get(&k).cloned().unwrap_or_default()
     }
 
+    /// Note whether runtime `k` is followed. Connected, it's taken as read
+    /// in full until its follower says otherwise (`settle_coverage`).
     pub fn set_link(&mut self, k: Kind, connected: bool, error: Option<String>, installed: bool) {
-        self.links.insert(k, Link { connected, error, installed });
+        self.links.insert(k, Link { connected, error, installed, coverage: if connected { Coverage::Complete } else { Coverage::Failed } });
     }
 
     pub fn set_host_link(&mut self, host: &str, connected: bool, error: Option<String>) {
-        self.host_links.insert(host.to_string(), Link { connected, error, installed: true });
+        let coverage = if connected { Coverage::Complete } else { Coverage::Failed };
+        self.host_links.insert(host.to_string(), Link { connected, error, installed: true, coverage });
     }
 
     pub fn drop_host_link(&mut self, host: &str) {
         self.host_links.remove(host);
     }
 
-    /// Whether the pane or session `id` is followed now: its runtime, or
-    /// for one on a Rex host, that host. A mirror that lost it may be stale.
-    pub fn connected_for(&self, id: &str) -> bool {
+    /// The link of the server the pane or session `id` is on: its
+    /// runtime's, or for one on a Rex host, that host's.
+    fn link_of(&self, id: &str) -> Option<&Link> {
         let k = crate::runtime::of(id);
         if k == Kind::Rex
             && let Some(h) = crate::runtime::rex::host_of(id)
         {
-            return self.host_links.get(&h).is_some_and(|l| l.connected);
+            return self.host_links.get(&h);
         }
-        self.links.get(&k).is_some_and(|l| l.connected)
+        self.links.get(&k)
+    }
+
+    /// Whether the pane or session `id` is followed now: its runtime, or
+    /// for one on a Rex host, that host. A mirror that lost it may be stale.
+    pub fn connected_for(&self, id: &str) -> bool {
+        self.link_of(id).is_some_and(|l| l.connected)
+    }
+
+    /// Whether what the mirror holds of pane `block` is current: its server
+    /// followed and its session list read, and the pane and its session
+    /// read when last asked. A pane as it was before a failed read is
+    /// stale, for the apps to say so.
+    pub fn current(&self, block: &str) -> bool {
+        let Some(l) = self.link_of(block).filter(|l| l.connected) else { return false };
+        let read = |p: &Pane| p.coverage != Coverage::Failed && self.sessions.get(&p.session_id).is_none_or(|s| s.coverage != Coverage::Failed);
+        l.coverage != Coverage::Failed && self.panes.get(block).is_some_and(read)
+    }
+
+    /// What the mirror shows of the agent in pane `block` (WH-FLEET I07). A
+    /// pane that isn't here, or isn't an agent's, is shown gone only by a
+    /// close, or by a full read: of the pane, while its server is followed,
+    /// or of every session on its server. A failed or missing read shows
+    /// nothing either way.
+    pub fn seen(&self, block: &str) -> Seen {
+        let link = self.link_of(block).filter(|l| l.connected);
+        match self.panes.get(block) {
+            Some(p) if p.is_agent() => Seen::Agent,
+            Some(p) => {
+                let read = p.coverage == Coverage::Complete && self.sessions.get(&p.session_id).is_none_or(|s| s.coverage != Coverage::Failed);
+                if link.is_some() && read { Seen::Gone } else { Seen::Unknown }
+            }
+            None if self.gone.contains(block) => Seen::Gone,
+            None => match link {
+                Some(l) if l.coverage != Coverage::Failed && self.layout_read(block) => Seen::Gone,
+                _ => Seen::Unknown,
+            },
+        }
+    }
+
+    /// Whether every session on the server of pane `block` had its layout
+    /// read, so a pane missing from them all isn't there.
+    fn layout_read(&self, block: &str) -> bool {
+        let k = crate::runtime::of(block);
+        let server = if k == Kind::Rex { crate::runtime::rex::host_of(block) } else { None };
+        !self.sessions.values().any(|s| on_server(s.runtime, s.host.as_deref(), k, server.as_deref()) && s.coverage == Coverage::Failed)
+    }
+
+    /// How much of runtime `k`'s server `server` the mirror covers now,
+    /// `Failed` while it isn't followed.
+    pub fn coverage_on(&self, k: Kind, server: Option<&str>) -> Coverage {
+        let l = match server {
+            Some(h) if k == Kind::Rex => self.host_links.get(h),
+            _ => self.links.get(&k),
+        };
+        l.filter(|l| l.connected).map_or(Coverage::Failed, |l| l.coverage)
+    }
+
+    /// Note how much of runtime `k`'s server `server` its follower has
+    /// read, `listed`: whether its session list was. Complete when every
+    /// session and pane on it was read too. A server read in part says so
+    /// in its link's error, the apps' reason for its stale panes.
+    pub fn settle_coverage(&mut self, k: Kind, server: Option<&str>, listed: bool) -> Coverage {
+        let on = |runtime: Kind, host: Option<&str>| on_server(runtime, host, k, server);
+        let unread = self.sessions.values().any(|s| on(s.runtime, s.host.as_deref()) && s.coverage == Coverage::Failed)
+            || self.panes.values().any(|p| on(p.runtime, p.host.as_deref()) && p.coverage == Coverage::Failed);
+        let c = match (listed, unread) {
+            (false, _) => Coverage::Failed,
+            (true, true) => Coverage::Partial,
+            (true, false) => Coverage::Complete,
+        };
+        let name = match server {
+            Some(h) if k == Kind::Rex => format!("{} on {h}", k.title()),
+            _ => k.title().to_string(),
+        };
+        let l = match server {
+            Some(h) if k == Kind::Rex => self.host_links.get_mut(h),
+            _ => self.links.get_mut(&k),
+        };
+        if let Some(l) = l.filter(|l| l.connected) {
+            l.coverage = c;
+            l.error = match c {
+                Coverage::Complete => None,
+                Coverage::Partial => Some(format!("Some panes in {name} couldn't be read; retrying")),
+                Coverage::Failed => Some(format!("{name}'s sessions couldn't be listed; retrying")),
+            };
+        }
+        c
     }
 
     /// Put `fresh` in place of everything this mirror holds for runtime
@@ -277,6 +429,7 @@ impl Mirror {
             if old.get(&b).map(as_json) != Some(as_json(&p)) {
                 changed.insert(b.clone());
             }
+            self.gone.remove(&b);
             self.panes.insert(b, p);
         }
         self.sessions.retain(|_, s| !on_server(s.runtime, s.host.as_deref(), k, server));
@@ -288,7 +441,9 @@ impl Mirror {
         self.sessions.get(session_id).map_or("", |s| s.label.as_str())
     }
 
-    /// Replace one session's layout, keeping the records of panes that stay.
+    /// Replace one session's layout, read in full, keeping the records of
+    /// panes that stay. One it no longer has is shown gone; one new to it
+    /// is read only in part until its status is.
     pub fn apply_session(&mut self, snap: SessionSnapshot) -> Changes {
         let mut changes = Changes::default();
         let sid = snap.session.session_id.clone();
@@ -296,10 +451,12 @@ impl Mirror {
         let gone: Vec<String> = self.panes.values().filter(|p| p.session_id == sid && !keep.contains(&p.block_id)).map(|p| p.block_id.clone()).collect();
         for b in gone {
             self.panes.remove(&b);
+            self.gone.insert(b.clone());
             changes.panes.insert(b);
         }
         for (block_id, label, creator, window_id) in snap.blocks {
-            let p = self.panes.entry(block_id.clone()).or_insert_with(|| Pane::new(&sid, &block_id));
+            self.gone.remove(&block_id);
+            let p = self.panes.entry(block_id.clone()).or_insert_with(|| Pane { coverage: Coverage::Partial, ..Pane::new(&sid, &block_id) });
             let moved = p.label != label || p.window_id != window_id;
             p.label = label;
             p.creator = creator;
@@ -313,7 +470,8 @@ impl Mirror {
     }
 
     /// Drop the sessions of runtime `k`'s server `server` (`None`: the
-    /// local one) that no longer exist.
+    /// local one) that no longer exist, by its session list, read in full:
+    /// their panes are shown gone.
     pub fn retain_sessions_on(&mut self, k: Kind, server: Option<&str>, live: &BTreeSet<String>) -> Changes {
         let mut changes = Changes::default();
         self.sessions.retain(|id, s| !on_server(s.runtime, s.host.as_deref(), k, server) || live.contains(id));
@@ -321,15 +479,45 @@ impl Mirror {
             self.panes.values().filter(|p| on_server(p.runtime, p.host.as_deref(), k, server) && !live.contains(&p.session_id)).map(|p| p.block_id.clone()).collect();
         for b in gone {
             self.panes.remove(&b);
+            self.gone.insert(b.clone());
             changes.panes.insert(b);
         }
         changes
     }
 
-    /// Set a pane's records, process and reported folder from a snapshot.
+    /// A session of runtime `k`'s server `server` whose layout couldn't be
+    /// read: its panes stay as last read, stale. One never read before is
+    /// kept as a name only, so a pane missing from the mirror might be in it.
+    pub fn unread_session(&mut self, k: Kind, server: Option<&str>, session_id: &str) {
+        let s = self.sessions.entry(session_id.to_string()).or_insert_with(|| Session {
+            runtime: k,
+            session_id: session_id.to_string(),
+            label: String::new(),
+            windows: vec![],
+            host: server.map(str::to_string),
+            coverage: Coverage::Failed,
+        });
+        s.coverage = Coverage::Failed;
+    }
+
+    /// Set a pane's records, process and reported folder from a snapshot
+    /// that read them in full.
+    #[cfg(test)]
     pub fn apply_pane_status(&mut self, session_id: &str, block_id: &str, records: Vec<Record>, process: Option<&Value>, pwd: Option<&Value>) {
+        self.apply_status(session_id, block_id, Some(records), process, pwd, true);
+    }
+
+    /// As `apply_pane_status`, for a read that may have failed in part
+    /// (`complete` false): `None` records leave the pane's as they were, and
+    /// it's marked unread until a read lands. A failed status means
+    /// unknown, not absent.
+    pub fn apply_status(&mut self, session_id: &str, block_id: &str, records: Option<Vec<Record>>, process: Option<&Value>, pwd: Option<&Value>, complete: bool) {
+        self.gone.remove(block_id);
         let p = self.panes.entry(block_id.to_string()).or_insert_with(|| Pane::new(session_id, block_id));
-        p.records = records.into_iter().map(|r| (r.id.clone(), r)).collect();
+        p.coverage = if complete { Coverage::Complete } else { Coverage::Failed };
+        if let Some(records) = records {
+            p.records = records.into_iter().map(|r| (r.id.clone(), r)).collect();
+        }
         if let Some(fg) = process.and_then(|v| v.get("foreground")) {
             set_process(p, fg);
         }
@@ -418,7 +606,10 @@ mod tests {
         crate::runtime::rex::remember(sid, host);
         crate::runtime::rex::remember(block, host);
         let mut m = Mirror::default();
-        m.sessions.insert(sid.into(), Session { runtime: Kind::Rex, session_id: sid.into(), label: "wheelhouse".into(), windows: vec![], host: host.map(str::to_string) });
+        m.sessions.insert(
+            sid.into(),
+            Session { runtime: Kind::Rex, session_id: sid.into(), label: "wheelhouse".into(), windows: vec![], host: host.map(str::to_string), coverage: Coverage::Complete },
+        );
         m.panes.insert(block.into(), Pane::new(sid, block));
         m
     }
