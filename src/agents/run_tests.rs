@@ -466,7 +466,7 @@ fn at_boot_a_live_binding_wins_over_a_claim_with_a_session() {
 
 /// A basic run (A30, `--host rex:<h>`) whose create's outcome is unknown
 /// (A31u), as M1-D1's basic placement leaves it.
-pub(super) fn basic_unknown_run(core: &mut Core, request: &str, host: &str) -> (crate::control::accept::Accepted, crate::execution::ids::AttemptRef) {
+pub(crate) fn basic_unknown_run(core: &mut Core, request: &str, host: &str) -> (crate::control::accept::Accepted, crate::execution::ids::AttemptRef) {
     use crate::control::admit::{Effects, apply};
     use crate::execution::transition::{self as tr, Actor, Event};
     let mut spec = at::spec_a();
