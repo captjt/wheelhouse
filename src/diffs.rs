@@ -225,6 +225,7 @@ fn label_of(kind: &str, body: Option<&str>, data: &Value) -> String {
         (_, Some("open-pr"), _) => Some("PR opened".into()),
         (_, Some("push-round"), _) => n("round").map(|r| format!("Round {r} pushed")),
         ("verdict", ..) => n("n").map(|r| format!("Check {r} verdict")),
+        ("observed", Some("run"), _) => run_label(data, None),
         _ => None,
     };
     named.unwrap_or_else(|| {
@@ -232,6 +233,48 @@ fn label_of(kind: &str, body: Option<&str>, data: &Value) -> String {
         let first = b.split(". ").next().unwrap_or(b).trim_end_matches('.');
         if first.chars().count() > 60 { format!("{}…", first.chars().take(59).collect::<String>()) } else { first.to_string() }
     })
+}
+
+/// A run milestone's compact line (docs/fleet-v2.md §6.5, S7): "Run
+/// D-12/r2 requested", "Run D-12/r2 ended: exited". `alias` is the run's,
+/// when the caller knows it (from its `requested` entry); else the entry's
+/// own, else its ID's first 8. The attempt's own events name the attempt
+/// (D-12/r2.1). None for an entry that isn't one.
+pub fn run_label(data: &Value, alias: Option<&str>) -> Option<String> {
+    if data.get("what").and_then(Value::as_str) != Some("run") {
+        return None;
+    }
+    let s = |k: &str| data.get(k).and_then(Value::as_str);
+    let words = |k: &str| s(k).map(|w| w.replace('_', " "));
+    let run = alias.or(s("alias")).map(str::to_string).or_else(|| s("run").map(|r| r.chars().take(8).collect()))?;
+    let attempt = data.get("attempt").and_then(Value::as_u64).map(|n| format!("{run}.{n}")).unwrap_or_else(|| run.clone());
+    let by = s("by").map(|b| format!(", by {b}")).unwrap_or_default();
+    let why = words("reason").map(|r| format!(": {r}")).unwrap_or_default();
+    Some(match s("event")? {
+        "requested" => format!("Run {run} requested"),
+        "retried" => match data.get("attempt").and_then(Value::as_u64) {
+            Some(n) => format!("Run {run} retried: attempt {n}{by}"),
+            None => format!("Run {run} retried{by}"),
+        },
+        "cancel-requested" => format!("Run {run} cancel requested{by}"),
+        "ended" => format!("Run {run} ended: {}{by}", words("outcome").unwrap_or_else(|| "?".into())),
+        "uncertain" => format!("Run {attempt} uncertain{why}"),
+        "reconciled" => format!("Run {attempt} reconciled"),
+        "quarantined" => format!("Run {attempt} quarantined{why}"),
+        "suspended" => format!("Run {attempt} suspended"),
+        "resumed" => format!("Run {attempt} resumed"),
+        other => format!("Run {run} {}", other.replace(['_', '-'], " ")),
+    })
+}
+
+/// Each run's alias on a docket, from its `requested` entry: what the run
+/// milestones after it are named by.
+pub fn run_aliases<'a>(entries: impl IntoIterator<Item = &'a Value>) -> std::collections::BTreeMap<String, String> {
+    entries
+        .into_iter()
+        .filter(|d| d.get("what").and_then(Value::as_str) == Some("run") && d.get("event").and_then(Value::as_str) == Some("requested"))
+        .filter_map(|d| Some((d.get("run")?.as_str()?.to_string(), d.get("alias")?.as_str()?.to_string())))
+        .collect()
 }
 
 // ---- git ----
@@ -765,6 +808,39 @@ mod tests {
         assert_eq!(label_of("observed", None, &json!({ "what": "review-event", "event": "started", "round": 2 })), "Review round 2");
         assert_eq!(label_of("approval", None, &json!({ "what": "open-pr" })), "PR opened");
         assert_eq!(label_of("observed", Some("Check 1 of wh/x at abc1234. More."), &json!({})), "Check 1 of wh/x at abc1234");
+        assert_eq!(label_of("observed", None, &json!({ "what": "run", "v": 1, "event": "requested", "run": "7c1e5a0b9d2f", "alias": "D-12/r2" })), "Run D-12/r2 requested");
+    }
+
+    /// §6.5, S7: every run milestone in record.json reads as one short
+    /// line, named by its run's alias from its `requested` entry.
+    #[test]
+    fn run_milestones_read_as_one_short_line() {
+        let f: Value = serde_json::from_str(&std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/execution/v1/record.json")).unwrap()).unwrap();
+        let entries = f["entries"].as_array().unwrap();
+        let aliases = run_aliases(entries.iter().map(|e| &e["data"]));
+        let lines: Vec<String> = entries.iter().filter_map(|e| run_label(&e["data"], e["data"]["run"].as_str().and_then(|r| aliases.get(r)).map(String::as_str))).collect();
+        assert_eq!(
+            lines,
+            [
+                "Run D-57/r1 requested",
+                "Run D-57/r1.1 uncertain: coverage partial",
+                "Run D-57/r1.1 reconciled",
+                "Run D-57/r1.1 suspended",
+                "Run D-57/r1.1 resumed",
+                "Run D-57/r1.1 quarantined: identity conflict",
+                "Run D-57/r1 ended: superseded, by you",
+                "Run D-57/r1 retried: attempt 2, by you",
+                "Run D-57/r1 cancel requested, by you",
+                "Run D-57/r1 ended: exited",
+            ]
+        );
+        assert!(lines.iter().all(|l| l.chars().count() <= 60), "short");
+        // Without its requested entry: the run's ID, short.
+        assert_eq!(
+            run_label(&json!({ "what": "run", "event": "ended", "run": "8a0c2e4a6c8e0a2c", "attempt": 1, "outcome": "exited" }), None).unwrap(),
+            "Run 8a0c2e4a ended: exited"
+        );
+        assert_eq!(run_label(&json!({ "what": "blocked" }), None), None);
     }
 
     #[test]

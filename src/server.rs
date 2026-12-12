@@ -141,6 +141,7 @@ pub fn router(shared: Shared) -> Router {
         .route("/api/events", get(events))
         .merge(crate::team::api::routes())
         .merge(crate::fleet::api::routes())
+        .merge(crate::control::api::routes())
         .fallback(asset)
         .layer(middleware::from_fn(etag))
         .layer(middleware::from_fn_with_state(shared.clone(), guard))

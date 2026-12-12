@@ -653,6 +653,7 @@ pub enum ErrorCode {
     Unavailable,          // 503 later
     OutcomeUnknown,       // 502 same_request the runtime may have acted: replay the request id
     RuntimeEnrolled,      // 409 never        a basic `rex:` start on an enrolled worker's Rex (S10)
+    InvalidState,         // 409 after_change the run's state doesn't take that command (M1-E r2)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2147,6 +2148,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS exec_runs_ordinal ON exec_runs(docket, ordinal
 CREATE UNIQUE INDEX IF NOT EXISTS exec_runs_role ON exec_runs(role_instance) WHERE role_instance IS NOT NULL AND holds_role = 1;
 CREATE INDEX IF NOT EXISTS exec_runs_docket ON exec_runs(docket, status);
 CREATE INDEX IF NOT EXISTS exec_runs_status ON exec_runs(status);
+-- The run event reads what changed since its high-water mark by this (M1-E r2).
+CREATE INDEX IF NOT EXISTS exec_runs_updated ON exec_runs(updated_at);
 
 CREATE TABLE IF NOT EXISTS exec_requests (  -- request-ID idempotency
   principal TEXT NOT NULL,
@@ -3025,7 +3028,7 @@ HTTP/1.1 409 Conflict
 | Normalization refused, unknown required feature | 422 |
 | No credentials | 401 |
 | Not allowed (or 404 where existence is private) | 403 / 404 |
-| Same request ID with another intent; docket closed, held or not writable; role busy; stale revision; already ended; binding managed; duplicate wrapper; label taken | 409 |
+| Same request ID with another intent; docket closed, held or not writable; role busy; stale revision; already ended; binding managed; duplicate wrapper; label taken; a command the run's state doesn't take (`invalid_state`, M1-E r2) | 409 |
 | A void launch, a token already claimed; cursor expired (M3) | 410 |
 | Admission pressure | 429 with `retry_after_ms` |
 | The runtime may have acted and the outcome isn't known yet | 502 `outcome_unknown` (only from the legacy start route and `until_bound` callers; v1 answers 202 and the run shows `uncertain`) |

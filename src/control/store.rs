@@ -116,6 +116,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS exec_runs_ordinal ON exec_runs(docket, ordinal
 CREATE UNIQUE INDEX IF NOT EXISTS exec_runs_role ON exec_runs(role_instance) WHERE role_instance IS NOT NULL AND holds_role = 1;
 CREATE INDEX IF NOT EXISTS exec_runs_docket ON exec_runs(docket, status);
 CREATE INDEX IF NOT EXISTS exec_runs_status ON exec_runs(status);
+-- The run event reads what changed since its high-water mark by this (M1-E r2).
+CREATE INDEX IF NOT EXISTS exec_runs_updated ON exec_runs(updated_at);
 
 CREATE TABLE IF NOT EXISTS exec_requests (  -- request-ID idempotency
   principal TEXT NOT NULL,
