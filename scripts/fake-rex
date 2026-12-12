@@ -25,6 +25,7 @@
 # first (counting each wait in "opening"); and "fail_rename": N names a new
 # session's first pane after its program, as Rex does, and fails the next N
 # `block rename` calls.
+# "fail_hosts": N fails the next N `rex hosts` listings.
 # Reads that fail alone, the rest answering: "fail_view" (a session's
 # session.view), "fail_status" (a pane's program_status) and "fail_process"
 # (a pane's process), each true for every one or a list of the session or
@@ -111,7 +112,12 @@ block() { # session block filter
 
 case "${1:-}" in
   hosts)
-    # hosts list --json
+    # hosts list --json: the next "fail_hosts" fail.
+    if [ "$(q '$w.fail_hosts // 0')" != 0 ]; then
+      edit '.fail_hosts -= 1'
+      echo "Error: hosts list: the hosts couldn't be read" >&2
+      exit 1
+    fi
     jq -c '{hosts: [(.hosts // {}) | to_entries[] | {host: ({label: .key} + (.value | {this_machine, host_id, endpoints} | with_entries(select(.value != null))))}], home: {label: "mac", this_machine: true}}' "$world"
     ;;
   events)

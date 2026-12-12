@@ -102,7 +102,10 @@ an approval goes to the agent's own server. Each follower replaces only
 its own server's part of the mirror. An agent on a host is that host's
 from the record as soon as the hub starts, so a hub that comes back
 before the host answers never takes it for a pane that closed. A host
-taken out of `rex hosts` is stopped being followed within a minute.
+taken out of `rex hosts` is stopped being followed within a minute. The
+list is read every minute; when reading it fails, the hub says so once
+(and again only if the error changes) and reads it again a second later,
+then twice as long each time, up to the minute.
 
 An agent on another machine runs through that machine's own login shell
 (`$SHELL -i -l`), so it gets that machine's PATH, not this Mac's. Its
