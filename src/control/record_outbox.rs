@@ -35,15 +35,23 @@ pub enum Written {
     Queued(i64),
 }
 
-/// Sign `e` as the hub and store it; or, when its docket's pen is away,
-/// queue it (V2): that refusal is the cue, not an error. Any other refusal
-/// is an error.
+/// Sign `e` as the hub and store it; or queue it (V2): when its docket's
+/// pen is away, and whenever entries already wait for that docket, so it
+/// never goes on the record ahead of them. A queued entry is kept, so it
+/// isn't counted as a write this Mac skipped. Any other refusal is an
+/// error.
 pub fn write(tx: &mut Tx<'_>, s: &mut Signer<'_>, e: RunEntry<'_>) -> Result<Written> {
-    match s.sign(tx, e.docket, e.kind, &Who::Hub, e.body.clone(), e.data.clone(), e.blobs.clone()) {
-        Ok(staged) => Ok(Written::Stored(tx.append_staged(&staged)?)),
-        Err(err) if matches!(err.downcast_ref::<Unwritable>(), Some(Unwritable::PenAway { .. })) => Ok(Written::Queued(queue(tx.conn(), &e, &crate::time::now_ms())?)),
-        Err(err) => Err(err),
+    let away = matches!(s.writable(tx, e.docket), Err(Unwritable::PenAway { .. }));
+    if away || waits(tx.conn(), e.docket)? {
+        return Ok(Written::Queued(queue(tx.conn(), &e, &crate::time::now_ms())?));
     }
+    let staged = s.sign(tx, e.docket, e.kind, &Who::Hub, e.body.clone(), e.data.clone(), e.blobs.clone())?;
+    Ok(Written::Stored(tx.append_staged(&staged)?))
+}
+
+/// Whether entries wait for `docket`.
+pub fn waits(c: &Connection, docket: &str) -> Result<bool> {
+    Ok(c.query_row("SELECT EXISTS (SELECT 1 FROM exec_record_outbox WHERE docket = ?1)", [docket], |r| r.get(0))?)
 }
 
 /// Queue `e` for its docket's pen. Its place: the next `seq`.
@@ -102,33 +110,35 @@ pub fn waiting(c: &Connection) -> Result<Vec<(String, i64, String)>> {
 
 /// §5.4 #6: `docket` is writable here again. In one commit, each entry
 /// queued for it is signed as the hub in order, its `data` gaining
-/// `queued_at`, appended, and taken off the queue. A refusal (the pen moved
-/// again) stops the drain: what's drained so far stays drained, the rest
-/// stays queued. The count drained.
+/// `queued_at`, appended, and taken off the queue. A docket whose pen is
+/// still away keeps them all. The count drained.
 pub fn drain(core: &mut Core, docket: &str) -> Result<usize> {
-    let rows = queued(core.store.conn(), docket)?;
-    if rows.is_empty() {
+    if !waits(core.store.conn(), docket)? {
         return Ok(0);
     }
-    let (n, _) = core.commit(&[Who::Hub], |tx, s| {
-        let mut n = 0;
-        for q in &rows {
-            let mut data = q.data.clone();
-            if let Some(m) = data.as_object_mut() {
-                m.insert("queued_at".into(), Value::String(q.queued_at.clone()));
-            }
-            let staged = match s.sign(tx, &q.docket, &q.kind, &Who::Hub, q.body.clone(), data, q.blobs.clone()) {
-                Ok(x) => x,
-                Err(e) if e.downcast_ref::<Unwritable>().is_some() => break,
-                Err(e) => return Err(e),
-            };
-            tx.append_staged(&staged)?;
-            tx.conn().execute("DELETE FROM exec_record_outbox WHERE seq = ?1", [q.seq])?;
-            n += 1;
-        }
-        Ok(n)
-    })?;
+    let (n, _) = core.commit(&[Who::Hub], |tx, s| drain_in(tx, s, docket))?;
     Ok(n)
+}
+
+/// `drain`, in the caller's transaction: what waits for `docket` goes on
+/// the record first, when the docket is writable here. For an entry that
+/// must go straight on the record (an agent starting, A11), so it never
+/// overtakes what waits. None, while the pen is away.
+pub fn drain_in(tx: &mut Tx<'_>, s: &mut Signer<'_>, docket: &str) -> Result<usize> {
+    if s.writable(tx, docket).is_err() {
+        return Ok(0);
+    }
+    let rows = queued(tx.conn(), docket)?;
+    for q in &rows {
+        let mut data = q.data.clone();
+        if let Some(m) = data.as_object_mut() {
+            m.insert("queued_at".into(), Value::String(q.queued_at.clone()));
+        }
+        let staged = s.sign(tx, &q.docket, &q.kind, &Who::Hub, q.body.clone(), data, q.blobs.clone())?;
+        tx.append_staged(&staged)?;
+        tx.conn().execute("DELETE FROM exec_record_outbox WHERE seq = ?1", [q.seq])?;
+    }
+    Ok(rows.len())
 }
 
 /// At boot: drain every docket with entries waiting that's writable here.

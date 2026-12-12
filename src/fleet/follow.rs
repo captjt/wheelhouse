@@ -795,8 +795,11 @@ async fn admit(shared: &Shared, node: &str, wires: Vec<Wire>) -> Result<()> {
         for d in arrived {
             // What its runs couldn't write while it was away goes first, so
             // settle finds their releases on the record (docs/fleet-v2.md §5.4 #6).
+            // Not drained, settle waits too: it would say a release that's
+            // still queued, and the next drain would say it again.
             if let Err(e) = crate::control::record_outbox::drain(&mut core, d) {
-                say!("runs: {d}: the entries that waited for its pen didn't go on the record: {e:#}");
+                say!("runs: {d}: the entries that waited for its pen didn't go on the record, so its agents aren't settled yet: {e:#}");
+                continue;
             }
             crate::agents::settle(&mut core, d);
         }

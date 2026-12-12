@@ -1,5 +1,5 @@
 use super::*;
-use crate::control::admit::tests::{enroll, entries, running, worker_key};
+use crate::control::admit::tests::{core as test_hub, enroll, entries, running, worker_key};
 use crate::control::agent_tx::tests::KeySigner;
 use crate::control::agent_tx::{TrackerEnd, release_as};
 use crate::control::store as cs;
@@ -103,4 +103,149 @@ fn at_boot_what_waits_for_a_writable_docket_goes_on_the_record() {
     let ev: Vec<String> = entries(&core, &here).iter().filter(|e| e.kind == "observed").map(|e| e.data["event"].as_str().unwrap().to_string()).collect();
     assert_eq!(ev, ["uncertain", "reconciled"]);
     assert_eq!(waiting(core.store.conn()).unwrap().iter().map(|w| (w.0.clone(), w.1)).collect::<Vec<_>>(), [(away.clone(), 1)]);
+}
+
+fn ended(run: crate::execution::ids::RunId) -> RunEntry<'static> {
+    RunEntry {
+        docket: "",
+        kind: "observed",
+        body: None,
+        data: json!({ "what": "run", "v": 1, "event": "ended", "run": run.hex(), "attempt": 1, "outcome": "exited", "reason": "pane_closed" }),
+        blobs: Vec::new(),
+        run,
+        n: Some(1),
+    }
+}
+
+/// B-4a (review round 1): while entries wait for a docket, a new run entry
+/// for it waits behind them, whether or not its pen is here now: it never
+/// overtakes them on the record.
+#[test]
+fn a_run_entry_never_overtakes_what_waits_for_its_docket() {
+    let mut core = test_hub();
+    let d = core.open(&Who::Owner, "Here", json!({})).unwrap();
+    let run = crate::execution::ids::RunId(cs::new_id());
+    queue(
+        core.store.conn(),
+        &RunEntry {
+            docket: &d,
+            kind: "release",
+            body: None,
+            data: json!({ "reason": "pane closed", "block": "block:1", "run": run.hex(), "attempt": 1 }),
+            blobs: Vec::new(),
+            run,
+            n: Some(1),
+        },
+        "2026-12-12T21:40:05.010Z",
+    )
+    .unwrap();
+    let n = core.store.entries(&d).unwrap().len();
+    let (w, _) = core.commit(&[Who::Hub], |tx, s| write(tx, s, RunEntry { docket: &d, ..ended(run) })).unwrap();
+    assert!(matches!(w, Written::Queued(2)), "{w:?}");
+    assert_eq!(core.store.entries(&d).unwrap().len(), n);
+    assert_eq!(drain(&mut core, &d).unwrap(), 2);
+    let kinds: Vec<String> = entries(&core, &d)[n..].iter().map(|e| e.kind.clone()).collect();
+    assert_eq!(kinds, ["release", "observed"]);
+}
+
+/// B-4a: a pen this hub takes back from a node the fleet log revoked (a
+/// reclaim) drains what waited for it, as a peer's pen entry does.
+#[test]
+fn a_reclaimed_pen_drains_what_waits() {
+    let dir = scratch("reclaim");
+    let (mut core, _) = mbp_with_studio(&dir);
+    let d = core.open(&Who::Owner, "Lent", json!({})).unwrap();
+    pen_to_studio(&mut core, &d);
+    let run = crate::execution::ids::RunId(cs::new_id());
+    queue(core.store.conn(), &RunEntry { docket: &d, ..ended(run) }, "2026-12-12T21:40:05.010Z").unwrap();
+    {
+        let r = core.link.roster.as_mut().unwrap();
+        let n = r.nodes.get_mut("studio").unwrap();
+        n.revoked_at = Some("2026-12-12T22:00:00.000Z".into());
+        n.revoked_seq = Some(9);
+    }
+    crate::fleet::pen::roster_moved(&mut core);
+    assert!(core.writable(&d), "the pen came home");
+    assert!(queued(core.store.conn(), &d).unwrap().is_empty(), "what waited is drained");
+    let e = entries(&core, &d);
+    let tail: Vec<(&str, &str)> = e[e.len() - 2..].iter().map(|x| (x.kind.as_str(), x.data["how"].as_str().or(x.data["event"].as_str()).unwrap_or_default())).collect();
+    assert_eq!(tail[1], ("observed", "ended"));
+    assert_eq!(e[e.len() - 2].kind, "pen");
+}
+
+/// B-4c: an entry queued for a pen that's away is kept, so it isn't
+/// counted as a write this Mac skipped and didn't keep.
+#[test]
+fn a_queued_entry_isnt_counted_as_dropped() {
+    let dir = scratch("count");
+    let (mut core, _) = mbp_with_studio(&dir);
+    let d = core.open(&Who::Owner, "Lent", json!({})).unwrap();
+    pen_to_studio(&mut core, &d);
+    let count = |core: &Core| core.store.conn().query_row("SELECT COUNT(*) FROM fleet_writes WHERE docket = ?1", [&d], |r| r.get::<_, i64>(0)).unwrap();
+    let before = count(&core);
+    let run = crate::execution::ids::RunId(cs::new_id());
+    let (w, _) = core.commit(&[Who::Hub], |tx, s| write(tx, s, RunEntry { docket: &d, ..ended(run) })).unwrap();
+    assert!(matches!(w, Written::Queued(_)));
+    assert_eq!(count(&core), before, "kept, so not counted as skipped");
+}
+
+/// B-4b: when the drain on a pen's return fails, `agents::settle` doesn't
+/// run for that docket: it would write a plain release for a pane whose
+/// run's release still waits, and the next drain would write a second.
+#[tokio::test]
+async fn a_failed_drain_doesnt_settle_its_docket() {
+    let dir = scratch("failed");
+    let (mut core, studio) = mbp_with_studio(&dir);
+    enroll(&mut core);
+    let (acc, _, _) = running(&mut core, "9a0c2e4a6c8e0a2c4e6a8c0e2a4c6e8b", "block:150");
+    let d = acc.docket.clone();
+    pen_to_studio(&mut core, &d);
+    core.agents.by_block.remove("block:150");
+    core.commit(&[Who::Hub], |tx, s| release_as(tx, s, &d, "block:150", "pane closed", "done", TrackerEnd::new(ReasonCode::PaneClosed))).unwrap();
+    core.store.conn().execute_batch("CREATE TRIGGER stuck BEFORE DELETE ON exec_record_outbox BEGIN SELECT RAISE(ABORT, 'disk full'); END").unwrap();
+    let back = pen_back(&core, &d, &studio);
+    let shared = crate::hub::Shared::new(core);
+    crate::fleet::follow::take(&shared, "studio", vec![back]).await.unwrap();
+    let mut core = shared.lock();
+    let releases = |core: &Core| entries(core, &d).iter().filter(|x| x.kind == "release" && x.data["block"] == "block:150").count();
+    assert_eq!(releases(&core), 0, "settle didn't write one while the run's release waits");
+    assert_eq!(queued(core.store.conn(), &d).unwrap().len(), 2);
+    core.store.conn().execute_batch("DROP TRIGGER stuck").unwrap();
+    assert_eq!(drain(&mut core, &d).unwrap(), 2);
+    assert_eq!(releases(&core), 1, "one release, the run's");
+}
+
+/// B-4a: why `serve` drains before `agents::load`. A pane whose run's
+/// release waited for the pen is still on its docket until the drain: the
+/// tracker, loaded first, would follow it again, and release it a second
+/// time. Drained first, it isn't followed.
+#[test]
+fn the_boot_drain_goes_before_the_tracker_loads() {
+    let boot = |drain_first: bool| {
+        let mut core = test_hub();
+        let d = core.open(&Who::Owner, "Agent", json!({ "protocol": "agent" })).unwrap();
+        let agent = json!({ "app": "claude-code", "host": "local", "block": "block:7", "rex_session": "wheelhouse", "pane": d });
+        core.append(&d, "claim", &Who::Hub, None, json!({ "source": "wheelhouse", "agent": agent })).unwrap();
+        let run = crate::execution::ids::RunId(cs::new_id());
+        let rel = RunEntry {
+            docket: &d,
+            kind: "release",
+            body: None,
+            data: json!({ "reason": "pane closed", "block": "block:7", "run": run.hex(), "attempt": 1 }),
+            blobs: Vec::new(),
+            run,
+            n: Some(1),
+        };
+        queue(core.store.conn(), &rel, "2026-12-12T21:40:05.010Z").unwrap();
+        if drain_first {
+            drain_at_boot(&mut core);
+            crate::agents::load(&mut core).unwrap();
+        } else {
+            crate::agents::load(&mut core).unwrap();
+            drain_at_boot(&mut core);
+        }
+        core.agents.by_block.contains_key("block:7")
+    };
+    assert!(!boot(true), "drained first: the pane isn't followed");
+    assert!(boot(false), "loaded first, the tracker follows a pane whose release was waiting");
 }

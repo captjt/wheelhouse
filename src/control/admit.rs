@@ -179,6 +179,8 @@ pub fn apply(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &AttemptRow, 
         if queue {
             written.push(record_outbox::write(tx, s, e)?);
         } else {
+            // What waits for the docket goes first (B-4).
+            record_outbox::drain_in(tx, s, e.docket)?;
             let st = s.sign(tx, e.docket, e.kind, &Who::Hub, e.body, e.data, e.blobs)?;
             written.push(Written::Stored(tx.append_staged(&st)?));
         }
