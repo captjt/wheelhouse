@@ -17,6 +17,7 @@ pub mod journal;
 pub mod receipt;
 pub mod spec;
 pub mod state;
+pub mod transition;
 pub mod wire;
 pub mod worker;
 pub mod workspace;
