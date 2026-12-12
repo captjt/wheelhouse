@@ -1,0 +1,708 @@
+//! `wh run` and `wh workers` (docs/fleet-v2.md §9.5): the owner API from a
+//! shell, and `wh start`'s request ID and uncertain outcome (§7.2).
+//!
+//! Exit codes for `wh run` and `wh workers`: 0 done (accepted; for
+//! `follow` and `--wait`, bound, or ended `exited` or `completed`); 1 an
+//! error not listed here; 2 refused (a 4xx other than a stale revision);
+//! 3 uncertain: a transport failure after sending, or `outcome_unknown`,
+//! with the request ID and the command that shows the run; 4 ended
+//! otherwise (`failed`, `lost`, `canceled`, `not_started`), from `follow`
+//! and `--wait`. `--json` prints the response body, or `{"error":
+//! ApiError}`, on stdout in every case.
+
+use anyhow::Result;
+use clap::Subcommand;
+use serde_json::{Value, json};
+use std::time::Duration;
+
+use crate::client;
+use crate::complete;
+use crate::control::api::REQUEST_ID_HEADER;
+
+#[derive(Subcommand)]
+pub enum RunCmd {
+    /// Start an agent as a run: on a new docket in a folder (-C), or on
+    /// --docket D-12. Prints `D-57/r1 queued (request d799ea38)`; --wait
+    /// follows it until its agent runs.
+    Start {
+        #[arg(long)]
+        codex: bool,
+        #[arg(long, conflicts_with = "codex")]
+        agy: bool,
+        #[arg(long, conflicts_with_all = ["codex", "agy"])]
+        pi: bool,
+        #[arg(long, add = complete::dockets())]
+        docket: Option<String>,
+        #[arg(short = 'C', long, default_value = ".", value_hint = clap::ValueHint::DirPath)]
+        dir: String,
+        #[arg(long)]
+        title: Option<String>,
+        /// The worker to run it on, by label or ID (wh workers ls).
+        #[arg(long, add = complete::workers(), conflicts_with = "auto")]
+        on: Option<String>,
+        /// Let the control plane place it. Without --on or --auto, it runs
+        /// on this Mac, where its folder is.
+        #[arg(long)]
+        auto: bool,
+        /// The request's ID (32 hex): the same ID again answers the same
+        /// run, never a second one. A new one by default.
+        #[arg(long)]
+        request_id: Option<String>,
+        #[arg(long)]
+        wait: bool,
+        #[arg(long)]
+        json: bool,
+        /// The task, or - to read it from stdin.
+        prompt: Option<String>,
+    },
+    /// Runs: the live ones (--all: every one), newest first.
+    Ls {
+        #[arg(long, add = complete::dockets())]
+        docket: Option<String>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// One run and its attempts. RUN is its alias (D-57/r1), its ID, or an
+    /// 8-character prefix of it.
+    Show {
+        #[arg(add = complete::runs())]
+        run: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print each change of a run until it ends.
+    Follow {
+        #[arg(add = complete::runs())]
+        run: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Cancel a run: its pane closes, unless --keep-pane.
+    Cancel {
+        #[arg(add = complete::runs())]
+        run: String,
+        #[arg(long)]
+        reason: Option<String>,
+        #[arg(long)]
+        keep_pane: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Queue a run again for a new attempt: one that failed, was lost,
+    /// never started or was superseded. --supersede ends an uncertain or
+    /// quarantined attempt as superseded first.
+    Retry {
+        #[arg(add = complete::runs())]
+        run: String,
+        #[arg(long)]
+        supersede: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// End a quarantined run as lost or canceled, once its pane is closed.
+    Resolve {
+        #[arg(add = complete::runs())]
+        run: String,
+        #[arg(long = "as", value_parser = ["lost", "canceled"])]
+        as_: String,
+        #[arg(long)]
+        reason: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Say an uncertain or quarantined run's agent is gone: it ends lost,
+    /// with no new attempt. Its slot stays held until its pane is shown
+    /// closed.
+    MarkLost {
+        #[arg(add = complete::runs())]
+        run: String,
+        #[arg(long)]
+        reason: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum WorkersCmd {
+    /// The workers runs go to: on one Mac, its own.
+    Ls {
+        #[arg(long)]
+        json: bool,
+    },
+    /// One worker, by label or ID, with its live attempts.
+    Show {
+        #[arg(add = complete::workers())]
+        worker: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// How `wh run` and `wh workers` end: their exit code, and what's said on
+/// stderr (nothing with `--json`, which said it on stdout).
+#[derive(Debug)]
+pub struct Exit(pub i32, pub Option<String>);
+
+impl std::fmt::Display for Exit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.1.as_deref().unwrap_or(""))
+    }
+}
+
+impl std::error::Error for Exit {}
+
+fn exit(code: i32, msg: Option<String>) -> anyhow::Error {
+    Exit(code, msg).into()
+}
+
+/// A hub's answer: its status and body.
+struct Answer {
+    status: u16,
+    body: Value,
+}
+
+impl Answer {
+    fn ok(&self) -> bool {
+        (200..300).contains(&self.status)
+    }
+
+    fn code(&self) -> &str {
+        self.body["error"]["code"].as_str().unwrap_or_default()
+    }
+
+    fn message(&self) -> String {
+        match &self.body["error"] {
+            Value::String(s) => s.clone(),
+            e => e["message"].as_str().map(str::to_string).unwrap_or_else(|| self.body.to_string()),
+        }
+    }
+}
+
+/// §9.5's exit code for an answer that isn't a success.
+pub fn exit_code(status: u16, code: &str) -> i32 {
+    match (status, code) {
+        (_, "outcome_unknown") | (502, _) => 3,
+        (409, "stale_revision") => 1,
+        (400..=499, _) => 2,
+        _ => 1,
+    }
+}
+
+/// One call. A failure after the request went out is uncertain (exit 3):
+/// `what` says what to look at.
+fn ask(method: &str, path: &str, headers: &[(&str, &str)], body: Option<&Value>, json_out: bool, what: &str) -> Result<Answer> {
+    let timeout = Duration::from_secs(45);
+    match client::call_with(method, path, headers, body, timeout) {
+        Ok((status, bytes)) => {
+            let body = serde_json::from_slice(&bytes).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+            Ok(Answer { status, body })
+        }
+        Err(e) if e.downcast_ref::<client::AfterSend>().is_some() => {
+            let msg = format!("{e}. It may have gone through: {what}");
+            if json_out {
+                println!("{}", json!({ "error": { "code": "outcome_unknown", "message": msg, "retry": "same_request", "correlation": "local" } }));
+            }
+            Err(exit(3, (!json_out).then_some(msg)))
+        }
+        Err(e) => {
+            if json_out {
+                println!("{}", json!({ "error": { "code": "unavailable", "message": format!("{e:#}"), "retry": "later", "correlation": "local" } }));
+            }
+            Err(exit(1, (!json_out).then(|| format!("{e:#}"))))
+        }
+    }
+}
+
+/// An answer that isn't a success, as an exit: printed whole with `--json`.
+fn refused(a: &Answer, json_out: bool) -> anyhow::Error {
+    if json_out {
+        println!("{}", a.body);
+    }
+    exit(exit_code(a.status, a.code()), (!json_out).then(|| a.message()))
+}
+
+/// A run's or worker's name in a path: `D-57/r1` as `D-57%2Fr1`.
+fn seg(s: &str) -> String {
+    crate::enc(s.trim())
+}
+
+/// A new 128-bit ID, as 32 hex.
+pub fn new_id() -> String {
+    crate::control::store::new_id().hex()
+}
+
+pub fn run(cmd: RunCmd) -> Result<()> {
+    match cmd {
+        RunCmd::Start { codex, agy, pi, docket, dir, title, on, auto, request_id, wait, json: json_out, prompt } => {
+            let app = if codex {
+                "codex"
+            } else if agy {
+                "agy"
+            } else if pi {
+                "pi"
+            } else {
+                "claude-code"
+            };
+            let prompt = match prompt.as_deref() {
+                Some("-") => crate::text_or_stdin(prompt.clone())?,
+                _ => prompt.unwrap_or_default(),
+            };
+            let path = std::fs::canonicalize(&dir).map(|p| p.to_string_lossy().into_owned()).unwrap_or(dir);
+            let placement = match (on, auto) {
+                (Some(w), _) => json!({ "mode": "pin", "worker": worker_id(&w, json_out)? }),
+                (None, true) => json!({ "mode": "auto" }),
+                (None, false) => json!({ "mode": "this_device" }),
+            };
+            let target = match docket {
+                Some(d) => json!({ "kind": "docket", "docket": crate::normalize(&d) }),
+                None => json!({ "kind": "new_docket" }),
+            };
+            let mut spec =
+                json!({ "v": 1, "target": target, "role": { "kind": "agent" }, "agent": { "app": app }, "workspace": { "kind": "folder", "path": path }, "placement": placement });
+            if !prompt.trim().is_empty() {
+                spec["prompt"] = json!({ "text": prompt });
+            }
+            if let Some(t) = title {
+                spec["title"] = json!(t);
+            }
+            let id = request_id.map(|r| r.trim().to_ascii_lowercase()).unwrap_or_else(new_id);
+            let body = json!({ "v": 1, "request_id": id, "spec": spec });
+            let short = &id[..id.len().min(8)];
+            let a = ask("POST", "/api/v1/runs", &[], Some(&body), json_out, &format!("request {short}; wh run ls shows the runs"))?;
+            if !a.ok() {
+                return Err(refused(&a, json_out));
+            }
+            let r = &a.body["run"];
+            let alias = r["alias"].as_str().unwrap_or("?").to_string();
+            if json_out && !wait {
+                println!("{}", a.body);
+                return Ok(());
+            }
+            if !json_out {
+                let replayed = if a.body["request"]["replayed"] == true || r["revision"].as_u64() > Some(1) { ", replayed" } else { "" };
+                let why = r["queue"]["text"].as_str().map(|t| format!(": {t}")).unwrap_or_default();
+                println!("{alias} {} (request {short}{replayed}){why}", r["status"].as_str().unwrap_or("?"));
+            }
+            if wait {
+                return follow(r["run"].as_str().unwrap_or(&alias), json_out, true);
+            }
+            Ok(())
+        }
+        RunCmd::Ls { docket, all, json: json_out } => ls(docket, all, json_out),
+        RunCmd::Show { run, json: json_out } => {
+            let a = ask("GET", &format!("/api/v1/runs/{}", seg(&run)), &[], None, json_out, "")?;
+            if !a.ok() {
+                return Err(refused(&a, json_out));
+            }
+            if json_out {
+                println!("{}", a.body);
+            } else {
+                print!("{}", show_text(&a.body));
+            }
+            Ok(())
+        }
+        RunCmd::Follow { run, json: json_out } => follow(&run, json_out, false),
+        RunCmd::Cancel { run, reason, keep_pane, json: json_out } => {
+            command(&run, json!({ "action": "cancel", "reason": reason, "keep_pane": keep_pane }), "Cancel it now?", json_out)
+        }
+        RunCmd::Retry { run, supersede, json: json_out } => command(&run, json!({ "action": "retry", "supersede": supersede }), "Retry it now?", json_out),
+        RunCmd::Resolve { run, as_, reason, json: json_out } => command(&run, json!({ "action": "resolve", "as": as_, "reason": reason }), "Resolve it now?", json_out),
+        RunCmd::MarkLost { run, reason, json: json_out } => command(&run, json!({ "action": "mark_lost", "reason": reason }), "Mark it lost now?", json_out),
+    }
+}
+
+/// A worker's ID, from its label or ID.
+fn worker_id(w: &str, json_out: bool) -> Result<String> {
+    let a = ask("GET", &format!("/api/v1/workers/{}", seg(w)), &[], None, json_out, "")?;
+    if !a.ok() {
+        return Err(refused(&a, json_out));
+    }
+    Ok(a.body["worker"].as_str().unwrap_or_default().to_string())
+}
+
+fn ls(docket: Option<String>, all: bool, json_out: bool) -> Result<()> {
+    let mut q = format!("status={}&limit=200", if all { "all" } else { "live" });
+    if let Some(d) = &docket {
+        q.push_str(&format!("&docket={}", seg(&crate::normalize(d))));
+    }
+    let mut runs: Vec<Value> = Vec::new();
+    let mut after: Option<String> = None;
+    // Every page, to a few thousand runs.
+    for _ in 0..20 {
+        let path = match &after {
+            Some(a) => format!("/api/v1/runs?{q}&after={a}"),
+            None => format!("/api/v1/runs?{q}"),
+        };
+        let a = ask("GET", &path, &[], None, json_out, "")?;
+        if !a.ok() {
+            return Err(refused(&a, json_out));
+        }
+        runs.extend(a.body["runs"].as_array().cloned().unwrap_or_default());
+        match a.body["next"].as_str() {
+            Some(n) => after = Some(n.to_string()),
+            None => break,
+        }
+    }
+    if json_out {
+        println!("{}", json!({ "runs": runs, "next": Value::Null }));
+        return Ok(());
+    }
+    if runs.is_empty() {
+        println!("{}", if all { "No runs yet." } else { "No live runs. wh run ls --all shows every one." });
+    }
+    for r in &runs {
+        println!("{}", ls_line(r));
+    }
+    Ok(())
+}
+
+/// One run in `wh run ls`: alias, status, role, worker, last change.
+pub fn ls_line(r: &Value) -> String {
+    let current = current_attempt(r);
+    let worker = current.and_then(|a| a["worker_label"].as_str()).filter(|w| !w.is_empty()).unwrap_or("-");
+    let status = match (r["status"].as_str(), r["outcome"].as_str()) {
+        (Some("ended"), Some(o)) => format!("ended: {}", o.replace('_', " ")),
+        (Some(s), _) => s.to_string(),
+        _ => "?".into(),
+    };
+    let at = r["updated_at"].as_str().unwrap_or_default();
+    let when = at.get(..16).map(|t| t.replace('T', " ")).unwrap_or_default();
+    format!("{:<10} {:<18} {:<8} {:<8} {}", r["alias"].as_str().unwrap_or("?"), status, r["role"]["kind"].as_str().unwrap_or("?"), worker, when)
+}
+
+fn current_attempt(r: &Value) -> Option<&Value> {
+    let n = r["current"].as_u64()?;
+    r["attempts"].as_array()?.iter().find(|a| a["attempt"]["n"].as_u64() == Some(n))
+}
+
+/// `wh run show`'s text: the run, then each attempt, then what it permits.
+pub fn show_text(r: &Value) -> String {
+    let mut out = String::new();
+    let s = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    let words = |v: &Value| s(v).replace('_', " ");
+    let status = match r["outcome"].as_str() {
+        Some(o) => format!("ended: {}", o.replace('_', " ")),
+        None => words(&r["status"]),
+    };
+    let id = s(&r["run"]);
+    out.push_str(&format!("{}  {status}  (run {}, revision {})\n", s(&r["alias"]), id.get(..8).unwrap_or(&id), r["revision"]));
+    let role = match r["role"]["instance"].as_str() {
+        Some(i) => format!("{} {i}", words(&r["role"]["kind"])),
+        None => words(&r["role"]["kind"]),
+    };
+    out.push_str(&format!("    {role} on {}, requested {}\n", s(&r["docket"]), s(&r["created_at"]).replace('T', " ")));
+    if r["desired"] == "cancel" && r["status"] != "ended" {
+        out.push_str("    canceling\n");
+    }
+    if let Some(t) = r["queue"]["text"].as_str() {
+        out.push_str(&format!("    waiting: {t}\n"));
+    }
+    for a in r["attempts"].as_array().into_iter().flatten() {
+        let mut line = format!("  {}  {}", s(&a["alias"]), words(&a["phase"]));
+        if let Some(w) = a["worker_label"].as_str().filter(|w| !w.is_empty()) {
+            line.push_str(&format!(" on {w}"));
+        }
+        if let Some(b) = a["binding"].as_object() {
+            line.push_str(&format!(" · pane {}", b.get("block").and_then(Value::as_str).unwrap_or("?")));
+        }
+        out.push_str(&line);
+        out.push('\n');
+        if let Some(why) = a["reason"].as_str() {
+            let was = a["prior_phase"].as_str().map(|p| format!(" (was {})", p.replace('_', " "))).unwrap_or_default();
+            out.push_str(&format!("      why: {}{was}\n", why.replace('_', " ")));
+        }
+        if a["observation"]["quality"] != "current" && a["phase"] != "ended" {
+            let o = &a["observation"];
+            let why = o["reason"].as_str().map(|r| format!(": {}", r.replace('_', " "))).unwrap_or_default();
+            out.push_str(&format!("      seen: {}{why}\n", words(&o["quality"])));
+        }
+        if let Some(e) = a["end"].as_object() {
+            let exit = e.get("exit").and_then(Value::as_i64).map(|x| format!(", exit {x}")).unwrap_or_default();
+            out.push_str(&format!(
+                "      ended {}: {}{exit}, {}\n",
+                e.get("outcome").and_then(Value::as_str).unwrap_or("?").replace('_', " "),
+                e.get("reason").and_then(Value::as_str).unwrap_or("?").replace('_', " "),
+                e.get("at").and_then(Value::as_str).unwrap_or("").replace('T', " ")
+            ));
+        }
+    }
+    let can: Vec<String> = r["permitted"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|p| p.replace('_', "-")).collect();
+    if !can.is_empty() {
+        out.push_str(&format!("  can: {}\n", can.join(", ")));
+    }
+    out
+}
+
+/// A command on a run (§9.5): its revision read first, then the command
+/// with a new ID. On `stale_revision`, the run as it is now, and (at a
+/// terminal) the question again.
+fn command(run: &str, mut body: Value, again: &str, json_out: bool) -> Result<()> {
+    let path = format!("/api/v1/runs/{}", seg(run));
+    let mut read = ask("GET", &path, &[], None, json_out, "")?;
+    loop {
+        if !read.ok() {
+            return Err(refused(&read, json_out));
+        }
+        body["command_id"] = json!(new_id());
+        body["expected_revision"] = read.body["revision"].clone();
+        let id = read.body["run"].as_str().unwrap_or(run).to_string();
+        let alias = read.body["alias"].as_str().unwrap_or(run).to_string();
+        let a = ask("POST", &format!("/api/v1/runs/{id}/commands"), &[], Some(&body), json_out, &format!("wh run show {alias}"))?;
+        if a.ok() {
+            if json_out {
+                println!("{}", a.body);
+            } else {
+                let r = &a.body["run"];
+                let status = match (r["status"].as_str(), r["outcome"].as_str()) {
+                    (Some("ended"), Some(o)) => format!("ended: {}", o.replace('_', " ")),
+                    (Some(s), _) => s.to_string(),
+                    _ => "?".into(),
+                };
+                println!("{alias} {status}");
+            }
+            return Ok(());
+        }
+        if a.code() != "stale_revision" {
+            return Err(refused(&a, json_out));
+        }
+        read = ask("GET", &path, &[], None, json_out, "")?;
+        let tty = std::io::IsTerminal::is_terminal(&std::io::stdin()) && !json_out;
+        if !tty || !read.ok() {
+            if !json_out && read.ok() {
+                eprint!("{}", show_text(&read.body));
+            }
+            return Err(refused(&a, json_out));
+        }
+        eprintln!("{}", a.message());
+        eprint!("{}", show_text(&read.body));
+        eprint!("{again} [y/N] ");
+        let mut yes = String::new();
+        std::io::stdin().read_line(&mut yes)?;
+        if !matches!(yes.trim(), "y" | "Y" | "yes") {
+            return Err(exit(1, Some("left as it is".into())));
+        }
+    }
+}
+
+/// Follow a run (§9.5): a line for each change, until it ends; with
+/// `until_bound`, until its agent runs (`--wait`).
+fn follow(run: &str, json_out: bool, until_bound: bool) -> Result<()> {
+    let path = format!("/api/v1/runs/{}", seg(run));
+    let mut last = String::new();
+    loop {
+        let a = ask("GET", &path, &[], None, json_out, "")?;
+        if !a.ok() {
+            return Err(refused(&a, json_out));
+        }
+        let r = &a.body;
+        let phase = current_attempt(r).and_then(|x| x["phase"].as_str()).unwrap_or("");
+        let now = format!("{} {phase} {}", r["status"].as_str().unwrap_or(""), r["outcome"].as_str().unwrap_or(""));
+        if now != last {
+            if json_out {
+                println!("{r}");
+            } else {
+                println!("{}", ls_line(r));
+            }
+            last = now;
+        }
+        let status = r["status"].as_str().unwrap_or("");
+        let bound = matches!(status, "running" | "waiting" | "suspended" | "finishing");
+        if status == "ended" {
+            return match r["outcome"].as_str() {
+                Some("exited" | "completed") => Ok(()),
+                _ => Err(exit(4, None)),
+            };
+        }
+        if until_bound && bound {
+            return Ok(());
+        }
+        if until_bound && status == "uncertain" {
+            let alias = r["alias"].as_str().unwrap_or(run);
+            return Err(exit(3, (!json_out).then(|| format!("{alias}'s start is uncertain: wh run show {alias} says what Wheelhouse finds"))));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+pub fn workers(cmd: WorkersCmd) -> Result<()> {
+    match cmd {
+        WorkersCmd::Ls { json: json_out } => {
+            let a = ask("GET", "/api/v1/workers", &[], None, json_out, "")?;
+            if !a.ok() {
+                return Err(refused(&a, json_out));
+            }
+            if json_out {
+                println!("{}", a.body);
+                return Ok(());
+            }
+            let ws = a.body["workers"].as_array().cloned().unwrap_or_default();
+            if ws.is_empty() {
+                println!("No workers yet: this hub's own starts when it does.");
+            }
+            for w in &ws {
+                println!("{}", worker_line(w));
+            }
+            Ok(())
+        }
+        WorkersCmd::Show { worker, json: json_out } => {
+            let a = ask("GET", &format!("/api/v1/workers/{}", seg(&worker)), &[], None, json_out, "")?;
+            if !a.ok() {
+                return Err(refused(&a, json_out));
+            }
+            if json_out {
+                println!("{}", a.body);
+                return Ok(());
+            }
+            let w = &a.body;
+            println!("{}", worker_line(w));
+            println!("    {} · trust {}", w["worker"].as_str().unwrap_or_default(), w["grant"]["trust"].as_str().unwrap_or("?"));
+            if let Some(c) = w["capabilities"].as_object() {
+                let agents: Vec<&str> = c.get("agents").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+                println!("    {} · {}", c.get("os").and_then(Value::as_str).unwrap_or("?"), agents.join(", "));
+            }
+            if let Some(at) = w["last_seen_at"].as_str() {
+                println!("    last heard {}", at.replace('T', " "));
+            }
+            for x in w["live"].as_array().into_iter().flatten() {
+                let pane = x["binding"]["block"].as_str().map(|b| format!(" · pane {b}")).unwrap_or_default();
+                println!("  {}  {}{pane}", x["alias"].as_str().unwrap_or("?"), x["phase"].as_str().unwrap_or("?").replace('_', " "));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// One worker in `wh workers ls`: label, kind, state, what's seen of it,
+/// its live attempts and its slots.
+pub fn worker_line(w: &Value) -> String {
+    let total = w["capacity"]["slots_total"].as_u64().unwrap_or(0);
+    let slots = if total >= u32::MAX as u64 { "no slot limit".to_string() } else { format!("{} of {total} slots free", w["capacity"]["slots_free"].as_u64().unwrap_or(0)) };
+    let n = w["attempts"].as_array().map_or(0, Vec::len);
+    format!(
+        "{:<8} {:<9} {:<9} {:<12} {n} live · {slots}",
+        w["label"].as_str().unwrap_or("?"),
+        w["kind"].as_str().unwrap_or("?"),
+        w["state"].as_str().unwrap_or("?"),
+        w["observation"]["quality"].as_str().unwrap_or("?")
+    )
+}
+
+/// `wh start` (§7.2): the legacy route, with a request ID made for this
+/// invocation in `x-wh-request-id`. Its 200 prints as before. On 502
+/// `outcome_unknown` (or a hub that went quiet after the request went
+/// out), it says the request ID and the command that shows the run, and
+/// exits 3.
+pub fn start(body: &Value, label: &str) -> Result<()> {
+    let id = new_id();
+    let short = id[..8].to_string();
+    // Longer than Rex may take to open the pane (30 s), so its outcome is
+    // said here, not a timeout.
+    let res = client::call_with("POST", "/api/agents/start", &[(REQUEST_ID_HEADER, &id)], Some(body), Duration::from_secs(50));
+    let (status, bytes) = match res {
+        Ok(x) => x,
+        Err(e) if e.downcast_ref::<client::AfterSend>().is_some() => {
+            return Err(exit(3, Some(format!("{e}. The agent may have started: request {short}; wh run ls shows the runs"))));
+        }
+        Err(e) => return Err(e),
+    };
+    let v: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+    if (200..300).contains(&status) {
+        println!("{}", started_line(&v, label));
+        return Ok(());
+    }
+    if status == 502 || v["code"] == "outcome_unknown" {
+        return Err(exit(3, Some(uncertain_start(&v, &short, alias_of))));
+    }
+    let msg = v["error"].as_str().map(str::to_string).unwrap_or_else(|| v.to_string());
+    anyhow::bail!("{msg}")
+}
+
+/// `wh start`'s line for a started agent, as it always was.
+pub fn started_line(v: &Value, label: &str) -> String {
+    let beside = match v["others"].as_u64().unwrap_or(0) {
+        0 => String::new(),
+        1 => ", beside 1 other agent".into(),
+        n => format!(", beside {n} other agents"),
+    };
+    format!("{label} started in {}: {}{beside}", v["docket"].as_str().unwrap_or("?"), v["pane"].as_str().unwrap_or("?"))
+}
+
+/// What `wh start` says of a start whose outcome isn't known (§7.2's 502):
+/// the hub's words, the request ID, and the command that shows the run.
+pub fn uncertain_start(v: &Value, short: &str, alias: impl Fn(&str) -> Option<String>) -> String {
+    let said = v["error"].as_str().unwrap_or("The agent may have started, and Wheelhouse can't tell yet");
+    let short = v["request_id"].as_str().and_then(|r| r.get(..8)).unwrap_or(short);
+    let run = v["run"].as_str().map(|r| alias(r).unwrap_or_else(|| r.get(..8).unwrap_or(r).to_string()));
+    match run {
+        Some(r) => format!("{said}\nrequest {short}: wh run show {r}"),
+        None => format!("{said}\nrequest {short}: wh run ls shows the runs"),
+    }
+}
+
+/// A run's alias, by asking the hub.
+fn alias_of(run: &str) -> Option<String> {
+    let (status, bytes) = client::call("GET", &format!("/api/v1/runs/{}", seg(run)), None, Duration::from_secs(5)).ok()?;
+    let v: Value = (status == 200).then(|| serde_json::from_slice(&bytes).ok())??;
+    v["alias"].as_str().map(str::to_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// §9.5's exit codes for the answers that aren't successes.
+    #[test]
+    fn exit_codes_follow_the_status() {
+        for (status, code, want) in [
+            (400, "malformed", 2),
+            (404, "not_found", 2),
+            (409, "docket_held", 2),
+            (409, "already_ended", 2),
+            (409, "stale_revision", 1),
+            (422, "invalid_spec", 2),
+            (429, "admission_pressure", 2),
+            (502, "outcome_unknown", 3),
+            (503, "unavailable", 1),
+            (500, "", 1),
+        ] {
+            assert_eq!(exit_code(status, code), want, "{status} {code}");
+        }
+    }
+
+    /// §7.2: a 502 `outcome_unknown` says the hub's words, the request ID
+    /// and `wh run show <alias>`; with no run named, `wh run ls`.
+    #[test]
+    fn an_uncertain_start_names_its_request_and_run() {
+        let f: Value = serde_json::from_str(&std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/execution/v1/api/unknown.json")).unwrap()).unwrap();
+        let body = &f["legacy_route"]["body"];
+        let said = uncertain_start(body, "00000000", |r| (r == "7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c").then(|| "D-57/r1".to_string()));
+        assert_eq!(said, format!("{}\nrequest d799ea38: wh run show D-57/r1", body["error"].as_str().unwrap()));
+        let said = uncertain_start(body, "00000000", |_| None);
+        assert!(said.ends_with("request d799ea38: wh run show 7c1e5a0b"), "{said}");
+        let said = uncertain_start(&json!({ "error": "Rex didn't answer", "code": "outcome_unknown" }), "abcdef01", |_| None);
+        assert_eq!(said, "Rex didn't answer\nrequest abcdef01: wh run ls shows the runs");
+    }
+
+    #[test]
+    fn a_started_agent_reads_as_before() {
+        assert_eq!(started_line(&json!({ "docket": "D-3", "pane": "D-3", "others": 0 }), "Claude Code"), "Claude Code started in D-3: D-3");
+        assert_eq!(started_line(&json!({ "docket": "D-3", "pane": "x", "others": 2, "run": "r" }), "Codex"), "Codex started in D-3: x, beside 2 other agents");
+    }
+
+    /// `wh run show` and `ls` say what the API gives: stalled.json's run.
+    #[test]
+    fn show_and_ls_read_a_run() {
+        let f: Value = serde_json::from_str(&std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/execution/v1/api/stalled.json")).unwrap()).unwrap();
+        let mut r = f["steps"][1]["run"].clone();
+        r["permitted"] = json!(["retry", "resolve", "mark_lost"]);
+        let text = show_text(&r);
+        assert_eq!(
+            text,
+            "D-61/r1  uncertain  (run 6f8a0c2e, revision 9)\n    agent on D-61, requested 2026-12-12 20:00:00.000Z\n  D-61/r1.1  quarantined on mbp\n      why: stalled\n      seen: unknown: coverage failed\n  can: retry, resolve, mark-lost\n"
+        );
+        assert_eq!(ls_line(&r), "D-61/r1    uncertain          agent    mbp      2026-12-12 20:00");
+    }
+}

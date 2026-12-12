@@ -57,6 +57,7 @@ mod push;
 mod recap;
 mod record;
 mod review;
+mod runs_cli;
 mod runtime;
 mod server;
 mod service;
@@ -322,6 +323,17 @@ enum Cmd {
         #[arg(long)]
         host: Option<String>,
         prompt: Option<String>,
+    },
+    /// Runs: an agent's work on a docket, and each try of it (docs/fleet-v2.md).
+    /// start, ls, show, follow, cancel, retry, resolve, mark-lost.
+    Run {
+        #[command(subcommand)]
+        cmd: runs_cli::RunCmd,
+    },
+    /// The workers runs go to: ls, show.
+    Workers {
+        #[command(subcommand)]
+        cmd: runs_cli::WorkersCmd,
     },
     /// Show the user an app this pane serves on PORT, on the tailnet, with a
     /// question and answers as buttons. --stop takes it (or all yours) down.
@@ -761,23 +773,11 @@ fn main() {
             } else {
                 ("claude-code", "Claude Code")
             };
-            // Longer than Rex may take to open the pane (30 s), so its
-            // outcome is said here, not a timeout.
-            client::json_within(
-                "POST",
-                "/api/agents/start",
-                Some(&json!({ "app": app, "cwd": cwd, "prompt": prompt, "title": title, "docket": docket.as_deref().map(normalize), "host": host })),
-                std::time::Duration::from_secs(45),
-            )
-            .map(|v| {
-                let beside = match v["others"].as_u64().unwrap_or(0) {
-                    0 => String::new(),
-                    1 => ", beside 1 other agent".into(),
-                    n => format!(", beside {n} other agents"),
-                };
-                println!("{label} started in {}: {}{beside}", v["docket"].as_str().unwrap_or("?"), v["pane"].as_str().unwrap_or("?"))
-            })
+            // A request ID for this invocation, in x-wh-request-id (§7.2).
+            runs_cli::start(&json!({ "app": app, "cwd": cwd, "prompt": prompt, "title": title, "docket": docket.as_deref().map(normalize), "host": host }), label)
         }
+        Some(Cmd::Run { cmd }) => runs_cli::run(cmd),
+        Some(Cmd::Workers { cmd }) => runs_cli::workers(cmd),
         Some(Cmd::Skill { action }) => skill(action.as_deref()),
         Some(Cmd::Import { from, force }) => match from.as_str() {
             "rex-reviewer" => client::json("POST", "/api/import/rex-reviewer", Some(&json!({ "force": force }))).map(|v| {
@@ -882,6 +882,12 @@ fn main() {
         Some(Cmd::Export { docket }) => client::text(&format!("/api/dockets/{}/export", normalize(&docket))).map(|t| print!("{t}")),
     };
     if let Err(e) = result {
+        if let Some(runs_cli::Exit(code, msg)) = e.downcast_ref::<runs_cli::Exit>() {
+            if let Some(m) = msg {
+                eprintln!("wh: {m}");
+            }
+            std::process::exit(*code);
+        }
         if let Some(ex) = e.downcast_ref::<settings_cli::CliExit>() {
             eprintln!("wh: {}", ex.1);
             std::process::exit(ex.0);
