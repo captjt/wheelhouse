@@ -3562,9 +3562,10 @@ mod fleet_tests {
 
     /// T01: a docket's pen doesn't move from under an agent starting on it.
     /// Given from here, or asked for from the other Mac, it's refused while
-    /// the start is in flight, saying so. Forced, it goes, said on the
-    /// record first; the start, once its pane opens, follows the pane here
-    /// and says plainly that what it writes isn't kept.
+    /// the start is in flight, saying so (and counting it, for the apps).
+    /// Forced, it goes, said on the record first; the start, once its pane
+    /// opens, leaves the pane on a docket this Mac writes (the one the
+    /// mirror made for it, when there's one) and says so.
     #[tokio::test]
     async fn a_pen_stays_while_an_agent_starts_on_its_docket() {
         use crate::fleet::pen;
@@ -3574,6 +3575,17 @@ mod fleet_tests {
         let d = mbp.lock().open(&Who::Owner, "Starting", Value::Null).unwrap();
         follow(&mbp, &studio, "studio", "mbp").await;
         let pens = |h: &Shared| h.lock().store.entries(&d).unwrap().iter().filter(|s| s.entry().unwrap().kind == "pen").count();
+        let started = |prompt: Option<&str>| crate::start::Started {
+            docket: d.clone(),
+            made: false,
+            app: "claude-code",
+            host: "local".into(),
+            pane: d.clone(),
+            shown: "~/api".into(),
+            prompt: prompt.map(str::to_string),
+            others: 0,
+        };
+        let created = |b: &str| Ok(crate::runtime::Created { session_id: "session:wheelhouse".into(), window_id: None, block_id: b.into() });
 
         // A start admitted on mbp, its pane opening: its ticket, as `start` takes it.
         let ticket = mbp.lock().starting.begin(&d);
@@ -3582,49 +3594,66 @@ mod fleet_tests {
         let (s, why) = pen::ask(&studio, &d).await.unwrap_err();
         assert!(s == StatusCode::BAD_GATEWAY && why.contains(&format!("An agent is starting on {d} on mbp: ask again once it's done")), "{s} {why}");
         assert!(mbp.lock().pen_away(&d).is_none() && pens(&mbp) == 0, "the pen stayed");
+        // The apps' refusal counts it, as it names agents at work, so a
+        // later app can offer to give it anyway.
+        {
+            use tower::ServiceExt;
+            let req = axum::http::Request::builder()
+                .method("POST")
+                .uri(format!("/api/dockets/{d}/pen"))
+                .header("host", "127.0.0.1:7500")
+                .header("x-wheelhouse", "1")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(r#"{"action": "give"}"#))
+                .unwrap();
+            let res = crate::server::router(mbp.clone()).oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::CONFLICT);
+            let v: Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap()).unwrap();
+            assert!(v["starting"] == 1 && v.get("agents").is_none() && v["error"].as_str().unwrap().contains("--force"), "{v}");
+        }
 
         // Its pane on the record: the pen moves again.
-        let v = crate::start::settle(
-            &mbp,
-            ticket,
-            crate::start::Started { docket: d.clone(), made: false, app: "claude-code", host: "local".into(), pane: d.clone(), shown: "~/api".into(), prompt: None, others: 0 },
-            Ok(crate::runtime::Created { session_id: "session:wheelhouse".into(), window_id: None, block_id: "block:first".into() }),
-        )
-        .unwrap();
+        let v = crate::start::settle(&mbp, ticket, started(None), created("block:first")).unwrap();
         assert_eq!(v["block"], "block:first");
         assert_eq!(mbp.lock().starting.on(&d), 0);
         crate::agents::gone_for_good(&mut mbp.lock(), "block:first");
 
-        // Forced while another starts: on the record before the pen goes.
+        // Forced while two more start: on the record before the pen goes.
         let ticket = mbp.lock().starting.begin(&d);
+        let ticket2 = mbp.lock().starting.begin(&d);
         let v = pen::give(&mbp, &d, None, true, false).await.unwrap();
-        assert!(v["to"] == "studio" && v["starting"] == 1, "{v}");
+        assert!(v["to"] == "studio" && v["starting"] == 2, "{v}");
         let entries: Vec<crate::record::Entry> = mbp.lock().store.entries(&d).unwrap().iter().map(|s| s.entry().unwrap()).collect();
         let (said, pen_entry) = (&entries[entries.len() - 2], &entries[entries.len() - 1]);
-        assert!(pen_entry.kind == "pen" && said.kind == "note" && said.data["starting"] == 1, "{said:?}");
-        assert!(said.body.as_deref().unwrap().contains("An agent was starting on") && said.body.as_deref().unwrap().contains("counted, not kept"), "{said:?}");
-        // The start's pane opens after: followed here, and said, not lost.
+        assert!(pen_entry.kind == "pen" && said.kind == "note" && said.data["starting"] == 2, "{said:?}");
+        assert!(said.body.as_deref().unwrap().contains("2 agents were starting on") && said.body.as_deref().unwrap().contains("counted, not kept"), "{said:?}");
         let n = mbp.lock().store.entries(&d).unwrap().len();
-        let e = crate::start::settle(
-            &mbp,
-            ticket,
-            crate::start::Started {
-                docket: d.clone(),
-                made: false,
-                app: "claude-code",
+        // One pane opens after the mirror gave it a docket of its own: it
+        // stays there, a docket this Mac writes, and the start says so.
+        let mine = {
+            let mut core = mbp.lock();
+            let o = core.open(&Who::Hub, "Claude Code in api", json!({ "protocol": "agent" })).unwrap();
+            let a = crate::record::fold::AgentRef {
+                app: "claude-code".into(),
                 host: "local".into(),
+                block: "block:seen".into(),
+                rex_session: "wheelhouse".into(),
                 pane: d.clone(),
-                shown: "~/api".into(),
-                prompt: Some("Fix it"),
-                others: 0,
-            },
-            Ok(crate::runtime::Created { session_id: "session:wheelhouse".into(), window_id: None, block_id: "block:late".into() }),
-        )
-        .unwrap_err();
-        let e = format!("{e:#}");
-        assert!(e.contains(&format!("{d}'s agent started in wheelhouse/{d}")) && e.contains("doesn't write") && e.contains("written on studio now"), "{e}");
+                cwd: None,
+            };
+            crate::agents::adopt(&mut core, &o, &a, None);
+            o
+        };
+        let e = format!("{:#}", crate::start::settle(&mbp, ticket, started(Some("Fix it")), created("block:seen")).unwrap_err());
+        assert!(e.contains(&format!("{d}'s agent started in wheelhouse/{d}")) && e.contains(&format!("it stays on {mine}")) && e.contains("written on studio now"), "{e}");
+        // The other opens before the mirror sees it: it isn't put on the
+        // docket this Mac doesn't write, so the mirror gives it one.
+        let e = format!("{:#}", crate::start::settle(&mbp, ticket2, started(Some("Fix it")), created("block:late")).unwrap_err());
+        assert!(e.contains("it gets a docket of its own here once Wheelhouse sees it"), "{e}");
         let core = mbp.lock();
-        assert_eq!(core.agents.by_block["block:late"].docket, d, "its pane is followed here");
+        assert_eq!(core.agents.by_block["block:seen"].docket, mine, "the pane keeps the docket this Mac writes");
+        assert!(core.store.state(&mine).unwrap().unwrap().is_open(), "{mine} isn't dropped");
+        assert!(!core.agents.by_block.contains_key("block:late"), "not followed on a docket this Mac doesn't write");
         assert_eq!(core.store.entries(&d).unwrap().len(), n, "nothing written on a docket this Mac doesn't write");
         assert_eq!(core.starting.on(&d), 0);
     }

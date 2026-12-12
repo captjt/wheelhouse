@@ -647,8 +647,10 @@ passed:
   the apps), from the checks that let it start until its pane is on the
   record: given from here, or asked for from the other Mac, it's refused,
   saying so. Given anyway (`--force`), the start is said on the docket's
-  record before the pen goes; its pane, once open, is followed here, what
-  it writes on the docket is counted, not kept, and the start says so.
+  record before the pen goes; its pane, once open, keeps a docket of its
+  own here (one this Mac writes), what it writes on the docket is counted,
+  not kept, and the start says so. The refusal's answer counts the starts
+  (`starting`), beside the agents at work (`agents`).
   An agent starts only on a docket this Mac writes: on a copy, the start is
   refused before Rex is asked for anything;
 - on a memory docket (each Mac writes its own), or a docket not served to

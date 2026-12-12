@@ -312,12 +312,15 @@ impl Rex {
     }
 
     async fn start_within(&self, session: Option<&str>, name: &str, label: &str, cwd: &str, argv: &[&str], wait: Duration) -> Result<Created> {
-        let created = match session {
+        let (created, first) = match session {
             Some(sid) => {
                 let mut args = vec!["run", "-s", sid, "--label", label, "-c", cwd, "--focus=false", "--json", "--"];
                 args.extend_from_slice(argv);
                 let v = self.create_json(&args, wait).await?;
-                Created { session_id: sid.to_string(), window_id: v["window_id"].as_str().map(str::to_string), block_id: created_id(&v["block_ids"][0], "rex run", "pane")? }
+                (
+                    Created { session_id: sid.to_string(), window_id: v["window_id"].as_str().map(str::to_string), block_id: created_id(&v["block_ids"][0], "rex run", "pane")? },
+                    false,
+                )
             }
             None => {
                 let mut args = vec!["new", name, "-c", cwd, "--window", label, "--json", "--"];
@@ -329,37 +332,48 @@ impl Rex {
                     window_id: w["window_id"].as_str().map(str::to_string),
                     block_id: created_id(&w["block_ids"][0], "rex new", "pane")?,
                 };
-                // Rex names a new session's first pane after its program:
-                // named as asked, so it's reached by that name. Tried again
-                // a little later when it fails; never the start's failure.
-                if let Err(e) = self.rename_block(&c.session_id, &c.block_id, label).await {
-                    say!("rex: the new pane {} isn't named {label} yet: {e:#}", c.block_id);
-                    self.rename_later(&c.session_id, &c.block_id, label);
-                }
-                c
+                (c, true)
             }
         };
-        if let Some(w) = &created.window_id {
-            let _ = self.run(&["window", "rename", "-s", &created.session_id, w, label], None).await;
-        }
+        // Rex names a new session's first pane after its program: it's
+        // named as asked, so it's reached by that name, and its tab too.
+        self.name_later(&created, label, first);
         Ok(created)
     }
 
-    /// Name a new pane `label` a little later, after its first try failed:
-    /// a few more tries, then it's said in the log and left as Rex named it.
-    fn rename_later(&self, session: &str, block: &str, label: &str) {
-        let (r, session, block, label) = (self.clone(), session.to_string(), block.to_string(), label.to_string());
+    /// Name a new pane's tab `label`, and the pane itself when it's a new
+    /// session's first (`block`), off the start's way: it's started once
+    /// Rex gave its ids, whatever its name. A pane's rename is tried again
+    /// twice, a little later, then it's said in the log and left as Rex
+    /// named it.
+    fn name_later(&self, c: &Created, label: &str, block: bool) {
+        if !block && c.window_id.is_none() {
+            return;
+        }
+        let (r, c, label) = (self.clone(), c.clone(), label.to_string());
         tokio::spawn(async move {
-            let mut last = None;
-            for wait_ms in [1000, 4000] {
-                sleep(Duration::from_millis(wait_ms)).await;
-                match r.rename_block(&session, &block, &label).await {
-                    Ok(()) => return,
-                    Err(e) => last = Some(e),
+            if block {
+                let mut last = None;
+                for wait_ms in [0, 1000, 4000] {
+                    sleep(Duration::from_millis(wait_ms)).await;
+                    match r.rename_block(&c.session_id, &c.block_id, &label).await {
+                        Ok(()) => {
+                            last = None;
+                            break;
+                        }
+                        Err(e) if last.is_none() => {
+                            say!("rex: the new pane {} isn't named {label} yet: {e:#}", c.block_id);
+                            last = Some(e);
+                        }
+                        Err(e) => last = Some(e),
+                    }
+                }
+                if let Some(e) = last {
+                    say!("rex: left the new pane {} unnamed (it's still {label}'s): {e:#}", c.block_id);
                 }
             }
-            if let Some(e) = last {
-                say!("rex: left the new pane {block} unnamed (it's still {label}'s): {e:#}");
+            if let Some(w) = &c.window_id {
+                let _ = r.run(&["window", "rename", "-s", &c.session_id, w, &label], None).await;
             }
         });
     }
@@ -403,11 +417,9 @@ impl Rex {
         args.extend(argv.iter().map(String::as_str));
         let v = self.create_json(&args, CREATE_WAIT).await?;
         let c = Created { session_id: session.to_string(), window_id: v["window_id"].as_str().map(str::to_string), block_id: created_id(&v["block_ids"][0], "rex run", "pane")? };
-        if split.is_none()
-            && let Some(w) = &c.window_id
-        {
-            let _ = self.run(&["window", "rename", "-s", session, w, label], None).await;
-        }
+        // A tab of its own is named after it; a split leaves its tab's name.
+        let tab = Created { window_id: c.window_id.clone().filter(|_| split.is_none()), ..c.clone() };
+        self.name_later(&tab, label, false);
         Ok(c)
     }
 

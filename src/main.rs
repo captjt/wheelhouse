@@ -745,10 +745,13 @@ fn main() {
             } else {
                 ("claude-code", "Claude Code")
             };
-            client::json(
+            // Longer than Rex may take to open the pane (30 s), so its
+            // outcome is said here, not a timeout.
+            client::json_within(
                 "POST",
                 "/api/agents/start",
                 Some(&json!({ "app": app, "cwd": cwd, "prompt": prompt, "title": title, "docket": docket.as_deref().map(normalize), "host": host })),
+                std::time::Duration::from_secs(45),
             )
             .map(|v| {
                 let beside = match v["others"].as_u64().unwrap_or(0) {

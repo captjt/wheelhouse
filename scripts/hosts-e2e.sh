@@ -231,6 +231,20 @@ for how in bad lost; do
   ok "reply $how: the pane was made once, $D_UNK stays open, its note says where to look"
 done
 
+step "a start whose caller gives up while Rex opens its pane still settles"
+set_studio_world '.hosts.studio.open_delay = 3'
+code_gone=$(curl -s -o /dev/null -m 1 -w '%{http_code}' -H 'x-wheelhouse: 1' -H 'content-type: application/json' -X POST "$base/api/agents/start" \
+  -d '{"app": "claude-code", "host": "rex:studio", "cwd": "~/git/app", "prompt": "Caller gave up"}' || true)
+[ "$code_gone" = 000 ] || fail "the caller didn't give up first: $code_gone"
+D_GAVE=$(state | jq -r '[.dockets[] | select(.title == "Caller gave up")][0].id')
+until_ "the start the caller gave up on ($D_GAVE) wasn't claimed" sh -c "curl -fsS -H 'x-wheelhouse: 1' $base/api/dockets/$D_GAVE | jq -e '[.entries[] | select(.kind == \"claim\")] | length == 1'"
+set_studio_world 'del(.hosts.studio.open_delay)'
+api "$base/api/dockets/$D_GAVE" | jq -e '([.entries[] | select(.kind == "claim")] | length) == 1 and .docket.agent.host == "rex:studio"' >/dev/null ||
+  fail "$D_GAVE isn't claimed on studio: $(api "$base/api/dockets/$D_GAVE" | jq -c '{s: .docket.status, k: [.entries[].kind]}')"
+[ "$(told "Caller gave up")" = 1 ] || fail "the pane wasn't made once"
+until_ "$D_GAVE's agent isn't followed" has --arg d "$D_GAVE" '.agents[] | select(.docket == $d and .host == "studio")'
+ok "$D_GAVE: the caller gave up after 1 s, and the start went on: one pane, claimed, followed"
+
 # --- A restart ------------------------------------------------------------------
 
 step "the hub restarts while the host is away"

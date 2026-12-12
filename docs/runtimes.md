@@ -52,13 +52,22 @@ other runtime gets a tab of its own.
 
 In Rex, opening a pane has three outcomes. Once Rex gives the new pane's
 ids it's started, and its name follows: a new session's first pane is
-renamed after it opens, and a rename that fails is tried again a moment
-later, never failing the start. When Rex refuses before making anything
-(its server isn't reached, say), nothing was started, and a docket made
-for that start is dropped, saying why. When the call fails after Rex took
-it (a timeout, a reply that doesn't read, a connection that drops), the
-pane may be open with its task: the docket stays open with a note saying
-so and where to look, and nothing is opened again.
+renamed after it opens, off the start's way, and a rename that fails is
+tried again a moment later, never failing the start. When Rex refuses
+before making anything, nothing was started, and a docket made for that
+start is dropped, saying why. That's read from Rex's own error line and
+exit status: its usage (exit 2), no server reached (exit 4), no such
+session (exit 3), or a server error code that means it made nothing
+(`bad_request`, `not_found`, `conflict` and the like). Any other failure
+after Rex took the call (a timeout, a reply that doesn't read, a
+connection that drops, `timeout` or `internal`) may have opened the pane
+with its task: the docket stays open with a note saying so and where to
+look, and nothing is opened again. A start runs to its end whatever its
+caller does: `wh start` and the apps wait long enough to hear how it
+went, and one that gave up still finds it on the docket.
+
+A folder that isn't there doesn't stop a Rex pane: Rex starts it in the
+home folder instead.
 
 ## Agents on other hosts
 
