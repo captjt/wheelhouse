@@ -3,9 +3,10 @@
 # (scripts/fake-rex with a Rex host, scripts/fake-hc with a Herdr machine):
 # the hosts are listed, their folders browsed, an agent started on each, the
 # hub follows them like this Mac's (a message reaches the one on the Rex
-# host, its status reaches its docket), and a hub that restarts before the
-# host answers keeps its agent. Nothing touches your Rex, your Herdr, your
-# hosts, GitHub, Linear, or ~/.config.
+# host, its status reaches its docket), a hub that restarts before the host
+# answers keeps its agent, and so does one whose reads of the host fail in
+# part or for longer than the grace. Nothing touches your Rex, your Herdr,
+# your hosts, GitHub, Linear, or ~/.config.
 #
 #   scripts/hosts-e2e.sh           # exits non-zero on the first failure
 #   KEEP=1 scripts/hosts-e2e.sh    # keep the scratch directory to look at
@@ -211,6 +212,71 @@ r=$(curl -sS -H 'x-wheelhouse: 1' -H 'content-type: application/json' -w '\n%{ht
 [ $(($(date +%s) - s0)) -lt 5 ] || fail "the refusal waited on the host"
 [ "$(state | jq '.dockets | length')" = "$n0" ] || fail "a start refused while studio is away left a docket"
 ok "a start on studio while it's away: refused at once, no docket left"
+
+# --- Reads that fail in part (T02) -----------------------------------------------
+# A failed read never finishes live work: studio comes back across a restart
+# with its sessions' views failing, then only its agent's status, then the
+# whole host down for longer than the grace. Each time $D_STUDIO keeps its
+# agent, and once studio is read in full again it's followed on the same
+# docket, with no second one. Then its pane closes: done, once.
+
+n_dockets() { state | jq '.dockets | length'; }
+docket_is() { api "$base/api/dockets/$D_STUDIO" | jq -e --arg s "$1" '.docket.status == $s'; }
+released() { api "$base/api/dockets/$D_STUDIO" | jq --arg b "$B_STUDIO" '[.entries[] | select(.kind == "release" and .data.block == $b)] | length'; }
+kept() { # what-would-have-let-it-go
+  api "$base/api/dockets/$D_STUDIO" | jq -e --arg b "$B_STUDIO" '.docket.status == "in_progress" and ([.docket.agents[] | select(.block == $b and .left == null)] | length) == 1' >/dev/null ||
+    fail "$1 let $D_STUDIO go: $(api "$base/api/dockets/$D_STUDIO" | jq -c '.docket | {status, agents}')"
+  [ "$(released)" = 0 ] || fail "$1 released $B_STUDIO"
+}
+followed_again() { # how-it-was-lost
+  until_ "studio's agent isn't followed again after $1" has --arg b "$B_STUDIO" --arg d "$D_STUDIO" '.agents[] | select(.block == $b and .docket == $d and .stale == false)'
+  [ "$(n_dockets)" = "$n0" ] || fail "a second docket after $1: $(state | jq -c '[.dockets[] | {id, title, status}]')"
+}
+studio_ready() { hosts | jq -e '.[] | select(.id == "rex:studio") | .ready'; }
+
+step "the hub restarts with studio back, but its sessions' views fail"
+stop_hub
+set_studio_world '.hosts = .hosts_off | del(.hosts_off) | .hosts.studio.fail_view = true'
+start_hub
+n0=$(n_dockets)
+until_ "studio isn't followed" studio_ready
+sleep 9 # past the grace
+kept "a failed session view"
+has --arg b "$B_STUDIO" '[.agents[] | select(.block == $b)] | length == 0' >/dev/null || fail "an agent shown from a session that wasn't read"
+ok "studio ready but read in part: $D_STUDIO keeps its agent past the grace"
+set_studio_world '.hosts.studio.fail_view = false'
+followed_again "a failed session view"
+ok "studio's views read again: $B_STUDIO followed on $D_STUDIO, no second docket"
+
+step "the hub restarts, and only the agent's status fails"
+stop_hub
+set_studio_world ".hosts.studio.fail_status = [\"$B_STUDIO\"]"
+start_hub
+until_ "studio's agent isn't shown, stale" has --arg b "$B_STUDIO" --arg d "$D_STUDIO" '.agents[] | select(.block == $b and .docket == $d and .stale == true)'
+sleep 9
+kept "a failed status"
+has --arg d "$D_STUDIO" '.dockets[] | select(.id == $d) | .live.stale == true' >/dev/null || fail "$D_STUDIO's live state isn't marked stale"
+ok "its status unknown, not absent: kept, and shown stale"
+set_studio_world '.hosts.studio.fail_status = false'
+followed_again "a failed status"
+ok "its status read again: current, on the same docket"
+
+step "studio can't be read at all, for longer than the grace"
+set_studio_world '.hosts.studio.down = true'
+until_ "studio's agent isn't shown stale" has --arg b "$B_STUDIO" '.agents[] | select(.block == $b and .stale == true)'
+sleep 9
+kept "studio being down"
+set_studio_world '.hosts.studio.down = false'
+followed_again "studio being down"
+ok "lost isn't gone: kept while studio was down, followed again after"
+
+step "studio's agent's pane closes: its docket is done, once"
+set_studio_world "(.hosts.studio.sessions[].windows[]).blocks |= [.[] | select(.block_id != \"$B_STUDIO\")]"
+until_ "$D_STUDIO isn't done" docket_is done
+sleep 3
+[ "$(released)" = 1 ] || fail "$B_STUDIO was released $(released) times"
+docket_is done >/dev/null || fail "$D_STUDIO didn't stay done"
+ok "a true close: released once, $D_STUDIO done"
 
 echo
 echo "Hosts: every step passed."

@@ -17,12 +17,13 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use crate::hub::{Core, Who};
-use crate::mirror::{Pane, app_name};
+use crate::mirror::{Pane, Seen, app_name};
 use crate::record::fold::AgentRef;
 
-/// How long an agent may be gone before its docket is released: long enough
-/// for a restart in the same pane.
-const GRACE: Duration = Duration::from_secs(6);
+/// How long an agent may be shown gone before its docket is released: long
+/// enough for a restart in the same pane. Only time it's shown gone counts
+/// (`Grace`).
+pub(crate) const GRACE: Duration = Duration::from_secs(6);
 /// How long a turn's end waits for the other half (the hook's message, or
 /// the status change) before it's written alone.
 const TURN_WAIT: Duration = Duration::from_secs(3);
@@ -41,7 +42,8 @@ pub struct Tracked {
     root: Option<String>,
     /// The blocked record already written, by its report time.
     blocked_seen: Option<String>,
-    missing_since: Option<Instant>,
+    /// How long it's been shown gone, while it isn't in its pane.
+    missing: Option<Grace>,
     /// A prompt Wheelhouse already recorded (one it started the agent with,
     /// or sent mid-turn): the agent's own hook reports it again, once.
     pub pending_prompt: Option<String>,
@@ -52,31 +54,68 @@ pub struct Tracked {
     pub turn_ended: Option<String>,
 }
 
-/// For tests elsewhere: `block`'s agent gone from its pane and its grace
-/// over, so it's released as a closed pane is.
+/// The time a grace counts by. Tests move it on (`pass`), each on its own
+/// thread, rather than wait.
+fn now() -> Instant {
+    #[cfg(test)]
+    let skew = SKEW.with(|s| s.get());
+    #[cfg(not(test))]
+    let skew = Duration::ZERO;
+    Instant::now() + skew
+}
+
+#[cfg(test)]
+thread_local! {
+    static SKEW: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+}
+
+/// For tests: `d` passes, as the graces count it.
+#[cfg(test)]
+pub(crate) fn pass(d: Duration) {
+    SKEW.with(|s| s.set(s.get() + d));
+}
+
+/// How long a tracked agent has been shown gone (WH-FLEET §6): it runs
+/// while the mirror shows its absence (`Seen::Gone`), and holds, keeping
+/// what it counted, while the mirror can't say (`Seen::Unknown`), such as
+/// while its runtime isn't followed or a read of it failed.
+#[derive(Debug, Clone, Default)]
+struct Grace {
+    counted: Duration,
+    since: Option<Instant>,
+}
+
+impl Grace {
+    fn run(&mut self) {
+        self.since.get_or_insert_with(now);
+    }
+
+    fn hold(&mut self) {
+        if let Some(s) = self.since.take() {
+            self.counted += now().saturating_duration_since(s);
+        }
+    }
+
+    /// Over: shown gone now, for the whole grace.
+    fn over(&self) -> bool {
+        self.since.is_some_and(|s| self.counted + now().saturating_duration_since(s) >= GRACE)
+    }
+}
+
+/// For tests elsewhere: `block`'s pane closed and its grace over, so it's
+/// released as a closed pane is.
 #[cfg(test)]
 pub(crate) fn gone_for_good(core: &mut Core, block: &str) {
     core.mirror.panes.remove(block);
+    core.mirror.gone.insert(block.to_string());
     reconcile(core, [block.to_string()]);
-    if let Some(t) = core.agents.by_block.get_mut(block) {
-        t.missing_since = Some(Instant::now() - GRACE);
-    }
+    pass(GRACE);
     tick(core);
 }
 
 impl Tracked {
     fn on(docket: &str, app: &str, session: Option<String>) -> Self {
-        Tracked {
-            docket: docket.to_string(),
-            app: app.to_string(),
-            session,
-            state: None,
-            root: None,
-            blocked_seen: None,
-            missing_since: None,
-            pending_prompt: None,
-            turn_ended: None,
-        }
+        Tracked { docket: docket.to_string(), app: app.to_string(), session, state: None, root: None, blocked_seen: None, missing: None, pending_prompt: None, turn_ended: None }
     }
 }
 
@@ -175,24 +214,37 @@ fn reconcile_one(core: &mut Core, block: &str) -> Result<()> {
         }
         (Some(p), true) => {
             if let Some(t) = core.agents.by_block.get_mut(block) {
-                t.missing_since = None;
+                t.missing = None;
             }
             status(core, &p)
         }
         (None, true) => {
-            if let Some(t) = core.agents.by_block.get_mut(block) {
-                t.missing_since.get_or_insert_with(Instant::now);
-            }
+            judge(core, block);
             Ok(())
         }
         (None, false) => Ok(()),
     }
 }
 
-/// Every second: write turns that waited long enough, and release agents
-/// that have been gone past the grace period.
-/// Every second: turns that ended are written, and agents gone past the
-/// grace are released, whichever runtime they were in.
+/// Start, run or hold the grace of the tracked agent in `block` by what the
+/// mirror shows (WH-FLEET I07): only a shown absence counts toward its
+/// release. A failed read, or a runtime that isn't followed, holds it.
+fn judge(core: &mut Core, block: &str) {
+    let seen = core.mirror.seen(block);
+    let Some(t) = core.agents.by_block.get_mut(block) else { return };
+    match seen {
+        Seen::Gone => t.missing.get_or_insert_with(Grace::default).run(),
+        Seen::Unknown => {
+            if let Some(g) = &mut t.missing {
+                g.hold();
+            }
+        }
+        Seen::Agent => t.missing = None,
+    }
+}
+
+/// Every second: turns that ended are written, and agents shown gone past
+/// the grace are released, whichever runtime they were in.
 pub async fn tick_loop(shared: crate::hub::Shared) {
     let mut t = tokio::time::interval(std::time::Duration::from_secs(1));
     loop {
@@ -208,13 +260,23 @@ pub fn tick(core: &mut Core) {
             say!("agents: turn {b}: {e:#}");
         }
     }
-    let gone: Vec<String> = core.agents.by_block.iter().filter(|(_, t)| t.missing_since.is_some_and(|m| m.elapsed() >= GRACE)).map(|(b, _)| b.clone()).collect();
+    // What the mirror shows can change with no pane changing (a runtime
+    // lost or followed again, a read that failed or landed): each grace is
+    // run or held by what it shows now.
+    let missing: Vec<String> = core.agents.by_block.iter().filter(|(_, t)| t.missing.is_some()).map(|(b, _)| b.clone()).collect();
+    for b in &missing {
+        judge(core, b);
+    }
+    let gone: Vec<String> = core.agents.by_block.iter().filter(|(_, t)| t.missing.as_ref().is_some_and(Grace::over)).map(|(b, _)| b.clone()).collect();
     for b in gone {
         let reason = if core.mirror.panes.contains_key(&b) { "agent exited" } else { "pane closed" };
         if let Err(e) = release(core, &b, reason) {
             say!("agents: release {b}: {e:#}");
         }
     }
+    // A pane shown gone matters only while an agent's docket tracks it.
+    let Core { mirror, agents, .. } = core;
+    mirror.gone.retain(|b| agents.by_block.contains_key(b));
 }
 
 fn agent_ref(core: &Core, p: &Pane) -> AgentRef {
@@ -920,7 +982,8 @@ pub struct Live {
     /// Antigravity.
     pub steer: bool,
     /// True when the pane's runtime (or Rex host) is currently disconnected,
-    /// so the mirrored status may be out of date and actions can't reach it.
+    /// or the last read of the pane, its session or its server's session
+    /// list failed: the mirrored status may be out of date.
     pub stale: bool,
     pub app: String,
     pub state: String,
@@ -958,7 +1021,7 @@ pub fn live(core: &Core, block: &str) -> Option<Live> {
         short,
         pickable,
         steer: p.app().is_some_and(crate::runtime::steers),
-        stale: !core.mirror.connected_for(block),
+        stale: !core.mirror.current(block),
         app: p.app().unwrap_or("agent").to_string(),
         state: h.map_or("starting".into(), |r| r.state.clone()),
         kind: h.and_then(|r| r.kind.clone()),
@@ -1191,11 +1254,17 @@ mod tests {
         assert!(l.answerable);
         assert_eq!(can_send(&core.mirror.panes["herdr:t2h"]).unwrap_err(), "Claude Code is waiting on a prompt in its pane. Answer that in Herdr first.");
 
-        // Herdr went away: its agent is missing, Rex's isn't.
+        // Herdr's snapshot no longer has its terminal: its agent is shown
+        // gone, Rex's isn't.
+        core.mirror.set_link(crate::runtime::Kind::Herdr, true, None, true);
         let changed = core.mirror.replace(crate::runtime::Kind::Herdr, crate::mirror::Mirror::default());
         reconcile(&mut core, changed);
-        assert!(core.agents.by_block["herdr:t2h"].missing_since.is_some());
-        assert!(core.agents.by_block["block:1"].missing_since.is_none());
+        assert!(core.agents.by_block["herdr:t2h"].missing.as_ref().is_some_and(|g| g.since.is_some()));
+        assert!(core.agents.by_block["block:1"].missing.is_none());
+        // Herdr lost: the grace holds.
+        core.mirror.set_link(crate::runtime::Kind::Herdr, false, None, true);
+        tick(&mut core);
+        assert!(core.agents.by_block["herdr:t2h"].missing.as_ref().is_some_and(|g| g.since.is_none()));
     }
 
     #[test]
@@ -1379,13 +1448,19 @@ mod tests {
         assert_eq!(core.agents.by_block["b1"].session.as_deref(), Some("s-1"));
     }
 
+    /// `block`'s pane closed, and the grace passed.
     fn gone(core: &mut Core, block: &str) {
         core.mirror.panes.remove(block);
+        core.mirror.gone.insert(block.to_string());
         reconcile(core, [block.to_string()]);
-        if let Some(t) = core.agents.by_block.get_mut(block) {
-            t.missing_since = Some(Instant::now() - GRACE);
-        }
+        pass(GRACE);
         tick(core);
+    }
+
+    /// The runtimes' followers connected, each with its server read in full.
+    fn followed(core: &mut Core) {
+        core.mirror.set_link(crate::runtime::Kind::Rex, true, None, true);
+        core.mirror.set_link(crate::runtime::Kind::Herdr, true, None, true);
     }
 
     #[test]
@@ -1547,14 +1622,13 @@ mod tests {
         let first = docket_of(&core, "b1").unwrap();
         let b = core.open(&Who::Owner, "B", json!({ "protocol": "none" })).unwrap();
         join(&mut core, "b1", &b, None).unwrap();
+        followed(&mut core);
         for _ in 0..2 {
             // Claude exits past the grace, and is resumed in the same pane.
             let shell = json!({ "foreground": { "name": "zsh", "cwd": "/w" } });
             core.mirror.apply_pane_status("s1", "b1", vec![], Some(&shell), None);
             reconcile(&mut core, ["b1".to_string()]);
-            if let Some(t) = core.agents.by_block.get_mut("b1") {
-                t.missing_since = Some(Instant::now() - GRACE);
-            }
+            pass(GRACE);
             tick(&mut core);
             agent_pane(&mut core, "b1", Some("idle"));
             reconcile(&mut core, ["b1".to_string()]);
@@ -1619,12 +1693,11 @@ mod tests {
         reconcile(&mut core, ["b1".to_string()]);
         let d = docket_of(&core, "b1").unwrap();
         // The agent exits and leaves a shell: released, but the pane is still there.
+        followed(&mut core);
         let shell = json!({ "foreground": { "name": "zsh", "cwd": "/w" } });
         core.mirror.apply_pane_status("s1", "b1", vec![], Some(&shell), None);
         reconcile(&mut core, ["b1".to_string()]);
-        if let Some(t) = core.agents.by_block.get_mut("b1") {
-            t.missing_since = Some(Instant::now() - GRACE);
-        }
+        pass(GRACE);
         tick(&mut core);
         let st = core.store.state(&d).unwrap().unwrap();
         assert!(st.released.is_some());
@@ -1661,19 +1734,44 @@ mod tests {
     }
 
     #[test]
+    fn a_closed_pane_is_let_go_while_another_session_cant_be_read() {
+        let mut core = test_core();
+        followed(&mut core);
+        agent_pane(&mut core, "block:cl-1", Some("idle"));
+        agent_pane(&mut core, "block:cl-2", Some("idle"));
+        reconcile(&mut core, ["block:cl-1".to_string(), "block:cl-2".to_string()]);
+        let (d1, d2) = (docket_of(&core, "block:cl-1").unwrap(), docket_of(&core, "block:cl-2").unwrap());
+        // Another session's view fails: a pane missing from the mirror might be in it.
+        core.mirror.unread_session(crate::runtime::Kind::Rex, None, "session:cl-unread");
+        core.mirror.panes.remove("block:cl-2");
+        // Rex says block:cl-1 closed.
+        let ev = json!({ "type": "session_event", "payload": { "session_id": "s1", "event": { "type": "block_closed", "payload": { "block_id": "block:cl-1" } } } });
+        let changed = crate::runtime::rex::apply_event(&mut core.mirror, &ev).panes;
+        reconcile(&mut core, changed.into_iter().chain(["block:cl-2".to_string()]));
+        for _ in 0..3 {
+            pass(GRACE);
+            tick(&mut core);
+        }
+        assert_eq!(core.store.state(&d1).unwrap().unwrap().status, "done", "a close is shown, whatever else couldn't be read");
+        assert_eq!(docket_of(&core, "block:cl-2").as_deref(), Some(d2.as_str()), "missing from a partial read isn't gone");
+        assert!(core.store.state(&d2).unwrap().unwrap().is_open());
+        assert!(core.mirror.gone.is_empty(), "a closed pane is forgotten once its agent is let go");
+    }
+
+    #[test]
     fn a_closed_pane_is_released_after_the_grace() {
         let mut core = test_core();
         agent_pane(&mut core, "b1", Some("blocked"));
         reconcile(&mut core, ["b1".to_string()]);
         let d = docket_of(&core, "b1").unwrap();
         assert!(entries(&core, &d).contains(&"observed".to_string()), "blocked is written");
+        // A read of Rex in full no longer has the pane.
+        followed(&mut core);
         core.mirror.panes.remove("b1");
         reconcile(&mut core, ["b1".to_string()]);
         tick(&mut core);
         assert!(docket_of(&core, "b1").is_some(), "still in the grace period");
-        if let Some(t) = core.agents.by_block.get_mut("b1") {
-            t.missing_since = Some(Instant::now() - GRACE);
-        }
+        pass(GRACE);
         tick(&mut core);
         assert!(docket_of(&core, "b1").is_none());
         let st = core.store.state(&d).unwrap().unwrap();
@@ -1703,7 +1801,14 @@ mod tests {
         let mut core = test_core();
         core.mirror.sessions.insert(
             "s1".into(),
-            crate::mirror::Session { runtime: crate::runtime::Kind::Rex, session_id: "s1".into(), label: crate::review::session_name(), windows: vec![], host: None },
+            crate::mirror::Session {
+                runtime: crate::runtime::Kind::Rex,
+                session_id: "s1".into(),
+                label: crate::review::session_name(),
+                windows: vec![],
+                host: None,
+                coverage: crate::mirror::Coverage::Complete,
+            },
         );
         let mut p = crate::review::pr::Pr::new("acme/api", 341);
         p.title = Some("Add rate limiting".into());
@@ -1735,11 +1840,10 @@ mod tests {
         // Its panes closing doesn't end the review: the protocol does.
         for b in ["r1", "r2"] {
             core.mirror.panes.remove(b);
+            core.mirror.gone.insert(b.to_string());
             reconcile(&mut core, [b.to_string()]);
-            if let Some(t) = core.agents.by_block.get_mut(b) {
-                t.missing_since = Some(Instant::now() - GRACE);
-            }
         }
+        pass(GRACE);
         tick(&mut core);
         assert!(core.agents.by_block.is_empty());
         assert_eq!(core.store.state(&d1).unwrap().unwrap().status, "in_progress");

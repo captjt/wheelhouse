@@ -121,7 +121,8 @@ pub async fn list(shared: &crate::hub::Shared) -> Value {
                 let note = match link {
                     None => Some("connecting".to_string()),
                     Some(l) if !l.connected => Some(l.error.clone().unwrap_or_else(|| "not reached".into())),
-                    _ => None,
+                    // Followed, but read in part (`Mirror::settle_coverage`): ready, and says so.
+                    Some(l) => l.error.clone(),
                 };
                 out.push(json!({ "id": format!("rex:{label}"), "kind": "rex", "name": label, "title": label, "state": if ready { "connected" } else { "unreachable" }, "ready": ready, "note": note }));
             }

@@ -16,6 +16,10 @@
 # "hosts": {"<label>": {"home", "sessions": [...]}}}. Adding to "restarts"
 # ends the event stream, as a server restart does; "fail_open": true makes
 # opening a session or a pane fail, as a server that goes away mid-start.
+# Reads that fail alone, the rest answering: "fail_view" (a session's
+# session.view), "fail_status" (a pane's program_status) and "fail_process"
+# (a pane's process), each true for every one or a list of the session or
+# block ids that fail.
 # A pane keeps the words it runs in "argv". Records are program
 # status records. Each of "hosts" is another Rex server, reached with -S:
 # what's read and written then is that host's part, and its "endpoints" are
@@ -61,6 +65,11 @@ q() { # filter [jq args...]
   local f=$1
   shift
   jq -c --arg srv "$srv" "$@" "(if \$srv == \"\" then . else .hosts[\$srv] end) as \$w | $f" "$world"
+}
+
+# Whether the read of `id` fails by this server's world: "KEY" true, or a list holding it.
+faulty() { # key id
+  [ "$(q '($w[$k] // false) as $f | if $f == true then true elif ($f | type) == "array" then ($f | index($id)) != null else false end' --arg k "$1" --arg id "$2")" = true ]
 }
 
 block() { # session block filter
@@ -197,6 +206,10 @@ case "${1:-}" in
         q '{sessions: [$w.sessions[] | {session_id, label}]}'
         ;;
       session.view)
+        if faulty fail_view "$session"; then
+          echo "rex: the session's view is unavailable" >&2
+          exit 1
+        fi
         q '$w.sessions[] | select(.session_id == $s)
           | {label, active_window_id: .windows[0].window_id, windows: [.windows[] | {window_id, label}]}' --arg s "$session"
         ;;
@@ -226,8 +239,20 @@ case "${1:-}" in
     esac
     # block call -s SESSION -b BLOCK METHOD ARGS
     case $7 in
-      program_status) block "$4" "$6" '{records: .records}' ;;
-      process) block "$4" "$6" '{foreground: {name: .process, cwd: .cwd}, home: $w.home}' ;;
+      program_status)
+        if faulty fail_status "$6"; then
+          echo "rex: the pane's status is unavailable" >&2
+          exit 1
+        fi
+        block "$4" "$6" '{records: .records}'
+        ;;
+      process)
+        if faulty fail_process "$6"; then
+          echo "rex: the pane has no process" >&2
+          exit 1
+        fi
+        block "$4" "$6" '{foreground: {name: .process, cwd: .cwd}, home: $w.home}'
+        ;;
       pwd) block "$4" "$6" '{pwd: ("file://localhost" + .cwd)}' ;;
       list_dir)
         # Real folders under this server's home, never hidden ones.

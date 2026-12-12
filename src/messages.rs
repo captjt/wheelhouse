@@ -1041,7 +1041,10 @@ mod tests {
             crate::runtime::Kind::Rex => format!("session:{session}"),
             crate::runtime::Kind::Herdr => format!("herdr:space:{session}"),
         };
-        core.mirror.sessions.insert(sid.clone(), crate::mirror::Session { runtime: kind, session_id: sid.clone(), label: session.into(), windows: vec![], host: None });
+        core.mirror.sessions.insert(
+            sid.clone(),
+            crate::mirror::Session { runtime: kind, session_id: sid.clone(), label: session.into(), windows: vec![], host: None, coverage: crate::mirror::Coverage::Complete },
+        );
         let fg = json!({ "foreground": { "name": "claude", "cwd": "/w" } });
         let rec = Record { state: "idle".into(), app: Some("claude-code".into()), updated_at: Some("2026-01-01T00:00:00Z".into()), ..Default::default() };
         core.mirror.apply_pane_status(&sid, block, vec![rec], Some(&fg), None);

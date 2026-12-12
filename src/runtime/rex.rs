@@ -22,7 +22,7 @@ use tokio::time::{Instant, sleep, sleep_until};
 use super::{Created, Kind};
 use crate::agents;
 use crate::hub::Shared;
-use crate::mirror::{Changes, Mirror, Pane, Record, Session, SessionSnapshot, TERMINAL, Window};
+use crate::mirror::{Changes, Coverage, Mirror, Pane, Record, Session, SessionSnapshot, TERMINAL, Window};
 
 /// Where the Rex Server app installs the CLI on macOS, for when `rex` is
 /// not on PATH (a LaunchAgent's PATH is short).
@@ -522,10 +522,7 @@ async fn follow_server(shared: Shared, server: Option<String>) {
             {
                 let mut core = shared.lock();
                 if core.mirror.link(Kind::Rex).connected || !said_missing {
-                    let changed = core.mirror.replace_on(Kind::Rex, None, Mirror::default());
-                    core.mirror.set_link(Kind::Rex, false, None, false);
-                    agents::reconcile(&mut core, changed);
-                    core.live_changed();
+                    not_installed(&mut core);
                 }
             }
             said_missing = true;
@@ -536,14 +533,7 @@ async fn follow_server(shared: Shared, server: Option<String>) {
         let started = std::time::Instant::now();
         let err = follow_once(&shared, &rex).await.err().map(|e| format!("{e:#}"));
         let plain = super::plain_link_error(Kind::Rex, err.as_deref());
-        {
-            let mut core = shared.lock();
-            match &server {
-                None => core.mirror.set_link(Kind::Rex, false, Some(plain), installed()),
-                Some(h) => core.mirror.set_host_link(h, false, Some(plain)),
-            }
-            core.live_changed();
-        }
+        lost(&mut shared.lock(), server.as_deref(), plain);
         if let Some(h) = &server {
             HOST_TERMINALS.lock().unwrap_or_else(|e| e.into_inner()).remove(h);
         }
@@ -554,6 +544,34 @@ async fn follow_server(shared: Shared, server: Option<String>) {
         sleep(backoff).await;
         backoff = (backoff * 2).min(Duration::from_secs(30));
     }
+}
+
+/// Local Rex isn't on this Mac now: its part of the mirror goes. That
+/// shows nothing of its agents (WH-FLEET I07), so their dockets wait for it.
+fn not_installed(core: &mut crate::hub::Core) {
+    let mut changed = core.mirror.replace_on(Kind::Rex, None, Mirror::default());
+    core.mirror.set_link(Kind::Rex, false, None, false);
+    changed.extend(mine_tracked(core, None));
+    agents::reconcile(core, changed);
+    core.live_changed();
+}
+
+/// Server `server`'s follower lost it (`None`: the local one's): its link
+/// says why, and each of its agents' graces holds from now, not from the
+/// hub's next tick.
+fn lost(core: &mut crate::hub::Core, server: Option<&str>, why: String) {
+    match server {
+        None => core.mirror.set_link(Kind::Rex, false, Some(why), installed()),
+        Some(h) => core.mirror.set_host_link(h, false, Some(why)),
+    }
+    let tracked = mine_tracked(core, server);
+    agents::reconcile(core, tracked);
+    core.live_changed();
+}
+
+/// The panes of the agents tracked on server `server` (`None`: the local one).
+fn mine_tracked(core: &crate::hub::Core, server: Option<&str>) -> Vec<String> {
+    core.agents.by_block.keys().filter(|b| mine(b, server)).cloned().collect()
 }
 
 /// Whether the pane `block` is this server's to judge: on it, by the
@@ -571,7 +589,7 @@ async fn follow_once(shared: &Shared, rex: &Rex) -> Result<()> {
     let stdout = child.stdout.take().context("events stdout")?;
     let (stderr_task, stderr_last) = match child.stderr.take() {
         Some(err) => {
-            let (t, l) = super::drain_stderr(label, err);
+            let (t, l) = super::drain_stderr(label.clone(), err);
             (Some(t), Some(l))
         }
         None => (None, None),
@@ -587,24 +605,7 @@ async fn follow_once(shared: &Shared, rex: &Rex) -> Result<()> {
             return Err(e);
         }
     };
-    {
-        let mut core = shared.lock();
-        let mut m = Mirror::default();
-        apply_snapshot(&mut m, snap, server);
-        core.mirror.replace_on(Kind::Rex, server, m);
-        match server {
-            None => core.mirror.set_link(Kind::Rex, true, None, true),
-            Some(h) => core.mirror.set_host_link(h, true, None),
-        }
-        note_terminal(&core.mirror, server);
-        // Every pane on this server now, and every agent the record thinks
-        // is open on it, so dockets whose panes went away while the hub was
-        // down are released. Other servers' and runtimes' agents are their
-        // followers'.
-        let mut all: BTreeSet<String> = core.mirror.panes.values().filter(|p| p.runtime == Kind::Rex && p.host.as_deref() == server).map(|p| p.block_id.clone()).collect();
-        all.extend(core.agents.by_block.keys().filter(|b| mine(b, server)).cloned());
-        agents::reconcile(&mut core, all);
-    }
+    let coverage = install(&mut shared.lock(), snap, server);
     match server {
         None => say!("following Rex"),
         Some(h) => say!("following Rex on {h}"),
@@ -613,6 +614,9 @@ async fn follow_once(shared: &Shared, rex: &Rex) -> Result<()> {
     let mut pending: BTreeSet<String> = BTreeSet::new();
     let mut pending_all = false;
     let mut deadline: Option<Instant> = None;
+    // What a read missed is read again, waiting longer each time it fails.
+    let mut retry = Retry::default();
+    retry.after(coverage);
     let res: Result<()> = loop {
         tokio::select! {
             line = lines.next_line() => {
@@ -635,11 +639,19 @@ async fn follow_once(shared: &Shared, rex: &Rex) -> Result<()> {
             }
             _ = async { sleep_until(deadline.unwrap()).await }, if deadline.is_some() => {
                 deadline = None;
-                let only = if std::mem::take(&mut pending_all) { None } else { Some(std::mem::take(&mut pending)) };
+                let what = if std::mem::take(&mut pending_all) { Fetch::All } else { Fetch::Sessions(std::mem::take(&mut pending)) };
                 pending.clear();
-                if let Err(e) = resync(shared, rex, only).await {
+                if let Err(e) = resync(shared, rex, what).await {
                     say!("resync: {e:#}");
                 }
+                retry.after(shared.lock().mirror.coverage_on(Kind::Rex, server));
+            }
+            _ = async { sleep_until(retry.at.unwrap()).await }, if retry.at.is_some() => {
+                retry.at = None;
+                if let Err(e) = resync(shared, rex, Fetch::Missing).await {
+                    say!("reading {label} again: {e:#}");
+                }
+                retry.again(shared.lock().mirror.coverage_on(Kind::Rex, server));
             }
         }
     };
@@ -653,13 +665,91 @@ async fn follow_once(shared: &Shared, rex: &Rex) -> Result<()> {
     }
 }
 
-/// One pane's status in a snapshot: `(session, block, records, process, pwd)`.
-type PaneStatus = (String, String, Vec<Record>, Option<Value>, Option<Value>);
+/// Put a server's first snapshot, after connecting, into the mirror: on top
+/// of what it held, so a session or pane the snapshot couldn't read stays as
+/// last read, stale. Then every pane on the server, and every agent the
+/// record thinks is open on it, is judged again, so dockets whose panes went
+/// away while the hub was down are released, once that's shown. Other
+/// servers' and runtimes' agents are their followers'. Returns how much of
+/// the server the mirror covers now.
+fn install(core: &mut crate::hub::Core, snap: Snapshot, server: Option<&str>) -> Coverage {
+    match server {
+        None => core.mirror.set_link(Kind::Rex, true, None, true),
+        Some(h) => core.mirror.set_host_link(h, true, None),
+    }
+    let read: BTreeSet<String> = snap.statuses.iter().map(|s| s.block.clone()).collect();
+    apply_snapshot(&mut core.mirror, snap, server);
+    // Events were missed while the server wasn't followed: a terminal whose
+    // status this snapshot didn't read (one in a session it couldn't read)
+    // is as it was before, so unknown until a read lands, and read again.
+    for p in core.mirror.panes.values_mut() {
+        if p.runtime == Kind::Rex && p.host.as_deref() == server && p.creator == TERMINAL && !read.contains(&p.block_id) {
+            p.coverage = Coverage::Failed;
+        }
+    }
+    let coverage = core.mirror.settle_coverage(Kind::Rex, server, true);
+    note_terminal(&core.mirror, server);
+    let mut all: BTreeSet<String> = core.mirror.panes.values().filter(|p| p.runtime == Kind::Rex && p.host.as_deref() == server).map(|p| p.block_id.clone()).collect();
+    all.extend(core.agents.by_block.keys().filter(|b| mine(b, server)).cloned());
+    agents::reconcile(core, all);
+    core.live_changed();
+    coverage
+}
+
+/// How soon a read that missed something is made again, and the longest
+/// it waits between tries while reads keep failing.
+const RETRY_FIRST: Duration = Duration::from_secs(1);
+const RETRY_MAX: Duration = Duration::from_secs(30);
+
+/// When a follower reads again what its last reads missed. One read at a
+/// time, in the follower's own loop, through the snapshot's permits: never
+/// more calls at once than a resync makes.
+#[derive(Default)]
+struct Retry {
+    at: Option<Instant>,
+    wait: Option<Duration>,
+}
+
+impl Retry {
+    /// After a read: a server read in full needs no retry; one read in part
+    /// gets one, unless it's already due.
+    fn after(&mut self, c: Coverage) {
+        if c == Coverage::Complete {
+            *self = Retry::default();
+        } else if self.at.is_none() {
+            let wait = *self.wait.get_or_insert(RETRY_FIRST);
+            self.at = Some(Instant::now() + wait);
+        }
+    }
+
+    /// After a retry: another, waiting twice as long, while it still isn't read in full.
+    fn again(&mut self, c: Coverage) {
+        if c == Coverage::Complete {
+            *self = Retry::default();
+            return;
+        }
+        let wait = self.wait.map_or(RETRY_FIRST, |w| (w * 2).min(RETRY_MAX));
+        self.wait = Some(wait);
+        self.at = Some(Instant::now() + wait);
+    }
+}
+
+/// One pane's status in a snapshot. A read that failed is `None`.
+struct PaneStatus {
+    session: String,
+    block: String,
+    records: Option<Vec<Record>>,
+    process: Option<Value>,
+    pwd: Option<Value>,
+}
 
 struct Snapshot {
-    /// `None` when only some sessions were fetched.
+    /// Every session on the server, when its list was read; `None` when
+    /// only some were fetched.
     all_sessions: Option<BTreeSet<String>>,
     sessions: Vec<SessionSnapshot>,
+    /// Sessions asked for whose layout couldn't be read.
+    unread: BTreeSet<String>,
     statuses: Vec<PaneStatus>,
 }
 
@@ -677,23 +767,33 @@ fn apply_snapshot(m: &mut Mirror, snap: Snapshot, server: Option<&str>) -> BTree
     for s in snap.sessions {
         changed.extend(m.apply_session(s).panes);
     }
-    for (sid, bid, records, process, pwd) in snap.statuses {
-        m.apply_pane_status(&sid, &bid, records, process.as_ref(), pwd.as_ref());
-        changed.insert(bid);
+    // Not read isn't gone: its panes stay as last read, marked stale.
+    for sid in snap.unread {
+        remember(&sid, server);
+        m.unread_session(Kind::Rex, server, &sid);
+        changed.extend(m.panes.values().filter(|p| p.session_id == sid).map(|p| p.block_id.clone()));
+    }
+    for st in snap.statuses {
+        // Read in full when its status was. A process that couldn't be read
+        // stays as it was: some panes never answer it (one whose program
+        // exited), and they'd never be read in full.
+        let complete = st.records.is_some();
+        m.apply_status(&st.session, &st.block, st.records, st.process.as_ref(), st.pwd.as_ref(), complete);
+        changed.insert(st.block);
     }
     changed
 }
 
 /// Fetch sessions (all, or `only`), their layouts, and the status of their
-/// terminals. With `known`, status is fetched just for panes new to the mirror.
+/// terminals. With `known`, status is fetched just for panes not in it.
+/// A session or a status that can't be read is said so, not left out.
 async fn snapshot(rex: &Rex, only: Option<(BTreeSet<String>, BTreeSet<String>)>) -> Result<Snapshot> {
     let (wanted, all_sessions, known) = match only {
         Some((sessions, known)) => (sessions.into_iter().collect::<Vec<_>>(), None, Some(known)),
         None => {
             let list = rex.session_list().await?;
-            let ids: Vec<String> = list["sessions"].as_array().map(|a| a.iter().filter_map(|s| s["session_id"].as_str().map(str::to_string)).collect()).unwrap_or_default();
-            let all = ids.iter().cloned().collect();
-            (ids, Some(all), None)
+            let ids = session_ids(&list);
+            (ids.iter().cloned().collect(), Some(ids), None)
         }
     };
 
@@ -704,15 +804,21 @@ async fn snapshot(rex: &Rex, only: Option<(BTreeSet<String>, BTreeSet<String>)>)
         let rex = rex.clone();
         set.spawn(async move {
             let _permit = limit.acquire_owned().await;
-            fetch_session(&rex, &sid).await
+            let r = fetch_session(&rex, &sid).await;
+            (sid, r)
         });
     }
     let mut sessions = Vec::new();
+    let mut unread = BTreeSet::new();
     while let Some(r) = set.join_next().await {
         match r? {
-            Ok(s) => sessions.push(s),
-            // A session can vanish between list and view.
-            Err(e) => say!("{e:#}"),
+            (_, Ok(s)) => sessions.push(s),
+            // A session can vanish between list and view, or its read fail:
+            // either way it wasn't read. The next list says which.
+            (sid, Err(e)) => {
+                say!("{e:#}");
+                unread.insert(sid);
+            }
         }
     }
 
@@ -725,20 +831,26 @@ async fn snapshot(rex: &Rex, only: Option<(BTreeSet<String>, BTreeSet<String>)>)
             let (rex, sid, bid, limit) = (rex.clone(), s.session.session_id.clone(), bid.clone(), limit.clone());
             set.spawn(async move {
                 let _permit = limit.acquire_owned().await;
-                let status = rex.records(&sid, &bid).await;
+                let records = rex.records(&sid, &bid).await;
                 let process = rex.block_call(&sid, &bid, "process", &json!({})).await.ok();
                 let pwd = rex.block_call(&sid, &bid, "pwd", &json!({})).await.ok();
-                (sid, bid, status, process, pwd)
+                if let Err(e) = &records {
+                    say!("{e:#}");
+                }
+                PaneStatus { session: sid, block: bid, records: records.ok(), process, pwd }
             });
         }
     }
     let mut statuses = Vec::new();
     while let Some(r) = set.join_next().await {
-        let (sid, bid, status, process, pwd) = r?;
-        let Ok(records) = status else { continue };
-        statuses.push((sid, bid, records, process, pwd));
+        statuses.push(r?);
     }
-    Ok(Snapshot { all_sessions, sessions, statuses })
+    Ok(Snapshot { all_sessions, sessions, unread, statuses })
+}
+
+/// The session ids in a `session.list` answer.
+fn session_ids(list: &Value) -> BTreeSet<String> {
+    list["sessions"].as_array().map(|a| a.iter().filter_map(|s| s["session_id"].as_str().map(str::to_string)).collect()).unwrap_or_default()
 }
 
 async fn fetch_session(rex: &Rex, sid: &str) -> Result<SessionSnapshot> {
@@ -763,30 +875,78 @@ async fn fetch_session(rex: &Rex, sid: &str) -> Result<SessionSnapshot> {
                 .collect()
         })
         .unwrap_or_default();
-    let session = Session { runtime: Kind::Rex, session_id: sid.to_string(), label: view["label"].as_str().unwrap_or_default().to_string(), windows, host: rex.server.clone() };
+    let session = Session {
+        runtime: Kind::Rex,
+        session_id: sid.to_string(),
+        label: view["label"].as_str().unwrap_or_default().to_string(),
+        windows,
+        host: rex.server.clone(),
+        coverage: Coverage::Complete,
+    };
     Ok(SessionSnapshot { session, blocks })
 }
 
-/// Fetch some sessions again (or the whole list, with `None`). Status is
-/// fetched only for panes new to the mirror; events keep the rest current.
-async fn resync(shared: &Shared, rex: &Rex, only: Option<BTreeSet<String>>) -> Result<()> {
+/// What a resync reads.
+enum Fetch {
+    /// These sessions, after their events said they changed.
+    Sessions(BTreeSet<String>),
+    /// The session list, then every session on it.
+    All,
+    /// The session list, then the sessions a read missed: ones new to the
+    /// mirror, or whose layout or a pane's status couldn't be read.
+    Missing,
+}
+
+/// Fetch some sessions again (`Fetch`). Status is fetched only for panes
+/// the mirror doesn't hold read in full; events keep the rest current.
+async fn resync(shared: &Shared, rex: &Rex, what: Fetch) -> Result<()> {
     let server = rex.server.as_deref();
-    let known: BTreeSet<String> = shared.lock().mirror.panes.values().filter(|p| p.runtime == Kind::Rex && p.host.as_deref() == server).map(|p| p.block_id.clone()).collect();
-    let sessions = match only {
-        Some(s) => s,
-        None => {
-            let list = rex.session_list().await?;
-            let ids: BTreeSet<String> = list["sessions"].as_array().map(|a| a.iter().filter_map(|s| s["session_id"].as_str().map(str::to_string)).collect()).unwrap_or_default();
+    let (known, laid_out) = {
+        let core = shared.lock();
+        let known: BTreeSet<String> =
+            core.mirror.panes.values().filter(|p| p.runtime == Kind::Rex && p.host.as_deref() == server && p.coverage == Coverage::Complete).map(|p| p.block_id.clone()).collect();
+        (known, core.mirror.layout_read_on(Kind::Rex, server))
+    };
+    let (sessions, listed) = match what {
+        Fetch::Sessions(s) => (s, false),
+        Fetch::All | Fetch::Missing => {
+            let list = match rex.session_list().await {
+                Ok(l) => l,
+                Err(e) => {
+                    let mut core = shared.lock();
+                    core.mirror.settle_coverage(Kind::Rex, server, false);
+                    core.live_changed();
+                    return Err(e);
+                }
+            };
+            let ids = session_ids(&list);
             let mut core = shared.lock();
             let changed = core.mirror.retain_sessions_on(Kind::Rex, server, &ids).panes;
             agents::reconcile(&mut core, changed);
-            ids
+            let m = &core.mirror;
+            let missed = |sid: &String| {
+                m.sessions.get(sid).is_none_or(|s| s.coverage != Coverage::Complete) || m.panes.values().any(|p| &p.session_id == sid && p.coverage == Coverage::Failed)
+            };
+            let ids = if matches!(what, Fetch::Missing) { ids.into_iter().filter(missed).collect() } else { ids };
+            (ids, true)
         }
     };
     let snap = snapshot(rex, Some((sessions, known))).await?;
     let mut core = shared.lock();
-    let changed = apply_snapshot(&mut core.mirror, snap, server);
+    let before = core.mirror.coverage_on(Kind::Rex, server);
+    let mut changed = apply_snapshot(&mut core.mirror, snap, server);
+    // A list that failed before still counts until one is read.
+    let listed = listed || before != Coverage::Failed;
+    let after = core.mirror.settle_coverage(Kind::Rex, server, listed);
     note_terminal(&core.mirror, server);
+    // Every layout read again, or read in full again: an agent a partial
+    // read couldn't show gone or here, whose pane is in none, is judged again.
+    if (!laid_out && core.mirror.layout_read_on(Kind::Rex, server)) || (before != Coverage::Complete && after == Coverage::Complete) {
+        changed.extend(mine_tracked(&core, server));
+    }
+    if before != after {
+        core.live_changed();
+    }
     agents::reconcile(&mut core, changed);
     Ok(())
 }
@@ -869,6 +1029,9 @@ pub async fn follow_hosts(shared: Shared) {
                 {
                     let mut core = shared.lock();
                     let changed = core.mirror.replace_on(Kind::Rex, Some(&l), Mirror::default());
+                    // Let go on purpose, not lost: its panes are this hub's no
+                    // longer, and their agents leave their dockets as before.
+                    core.mirror.gone.extend(changed.iter().cloned());
                     core.mirror.drop_host_link(&l);
                     agents::reconcile(&mut core, changed);
                     core.live_changed();
@@ -917,7 +1080,9 @@ pub fn apply_event(m: &mut Mirror, ev: &Value) -> Changes {
                 "block_event" => apply_block_event(m, &sid, p, &mut changes),
                 "block_closed" => {
                     if let Some(b) = s(&p["block_id"]) {
+                        // Closed: shown gone, whatever else couldn't be read.
                         m.panes.remove(&b);
+                        m.gone.insert(b.clone());
                         changes.panes.insert(b);
                     }
                 }
@@ -942,8 +1107,19 @@ fn apply_block_event(m: &mut Mirror, sid: &str, p: &Value, changes: &mut Changes
     let name = p["name"].as_str().unwrap_or_default();
     let body = &p["payload"];
     let known = m.panes.contains_key(&block);
-    let pane = m.panes.entry(block.clone()).or_insert_with(|| Pane::new(sid, &block));
+    // A closed pane's last events can come after its close (or after the
+    // read that showed it gone): these say nothing runs there, so it stays gone.
+    if !known && m.gone.contains(&block) && matches!(name, "child_exited" | "program_status_removed") {
+        return;
+    }
+    // Known only from its events until its session's resync reads it.
+    let pane = m.panes.entry(block.clone()).or_insert_with(|| {
+        let mut p = Pane::new(sid, &block);
+        p.coverage = Coverage::Partial;
+        p
+    });
     if !known {
+        m.gone.remove(&block);
         changes.resync.insert(sid.to_string());
     }
     match name {
@@ -1155,5 +1331,529 @@ mod tests {
         assert!(!crate::runtime::pasted(&err_refused), "pre-paste connection refused must NOT be MaybeTyped, got: {err_refused:#}");
         let err_timeout = res_timeout.expect_err("timeout after paste must fail");
         assert!(crate::runtime::pasted(&err_timeout), "timeout after paste must be MaybeTyped, got: {err_timeout:#}");
+    }
+
+    // --- Coverage (T02, WH-FLEET I07): a failed read never finishes live work.
+
+    /// fake-rex as the hub's Rex, on a world of one host, `host`, with one
+    /// agent pane in its wheelhouse session. Restores the environment when
+    /// dropped; hold `ENV_LOCK` while it lives.
+    struct World {
+        dir: crate::hub::TestDir,
+        path: std::path::PathBuf,
+        prev: [Option<std::ffi::OsString>; 2],
+        host: &'static str,
+        session: &'static str,
+        block: &'static str,
+    }
+
+    impl World {
+        fn new(name: &str, host: &'static str, session: &'static str, block: &'static str) -> World {
+            let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-rex-{name}-{}", std::process::id())));
+            let _ = std::fs::remove_dir_all(&dir.0);
+            std::fs::create_dir_all(&dir.0).unwrap();
+            let path = dir.0.join("world.json");
+            let pane = json!({ "block_id": block, "label": "ship", "cwd": "/w", "process": "claude", "records": [{ "state": "idle", "app": "claude-code", "updated_at": "2026-12-12T00:00:00Z" }] });
+            let part = json!({ "sessions": [{ "session_id": session, "label": "wheelhouse", "windows": [{ "window_id": format!("window:{name}"), "label": "ship", "blocks": [pane] }] }] });
+            std::fs::write(&path, json!({ "sessions": [], "hosts": { host: part } }).to_string()).unwrap();
+            let prev = [std::env::var_os("WH_REX"), std::env::var_os("WH_WORLD")];
+            unsafe {
+                std::env::set_var("WH_REX", std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/fake-rex"));
+                std::env::set_var("WH_WORLD", &path);
+            }
+            World { dir, path, prev, host, session, block }
+        }
+
+        /// Change the host's part of the world.
+        fn edit(&self, f: impl FnOnce(&mut Value)) {
+            let mut w: Value = serde_json::from_str(&std::fs::read_to_string(&self.path).unwrap()).unwrap();
+            f(&mut w["hosts"][self.host]);
+            std::fs::write(&self.path, w.to_string()).unwrap();
+        }
+    }
+
+    impl Drop for World {
+        fn drop(&mut self) {
+            unsafe {
+                for (k, v) in ["WH_REX", "WH_WORLD"].into_iter().zip(self.prev.iter()) {
+                    match v {
+                        Some(v) => std::env::set_var(k, v),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+            let _ = &self.dir;
+        }
+    }
+
+    /// A hub restarted with a known agent on Rex host `host`: its docket is
+    /// open on the record with `block` on it, and nothing is followed yet.
+    fn restarted_with(host: &str, block: &str) -> (crate::hub::Shared, String) {
+        let mut core = crate::hub::test_core();
+        let agent = json!({ "app": "claude-code", "host": format!("rex:{host}"), "block": block, "rex_session": "wheelhouse", "pane": "ship" });
+        let d = core.open(&crate::hub::Who::Hub, "Ship it", json!({ "protocol": "agent", "title_source": "pane", "agent": agent })).unwrap();
+        core.append(&d, "note", &crate::hub::Who::Owner, Some("Ship it".into()), json!({ "via": "prompt" })).unwrap();
+        core.agents.by_block.clear();
+        agents::load(&mut core).unwrap();
+        assert_eq!(agents::docket_of(&core, block).as_deref(), Some(d.as_str()), "the record's agent is tracked again");
+        (crate::hub::Shared::new(core), d)
+    }
+
+    /// The docket's status, how many dockets there are, and how many times
+    /// `block` was released from `d`.
+    fn after(shared: &crate::hub::Shared, d: &str, block: &str) -> (String, usize, usize) {
+        let core = shared.lock();
+        let st = core.store.state(d).unwrap().unwrap();
+        let released = core.store.entries(d).unwrap().iter().filter(|e| e.entry().is_ok_and(|e| e.kind == "release" && e.data["block"] == block)).count();
+        (st.status, core.store.states().unwrap().len(), released)
+    }
+
+    /// Well past the grace, with the hub's every-second tick between.
+    fn wait_out_grace(shared: &crate::hub::Shared) {
+        for _ in 0..3 {
+            agents::pass(agents::GRACE);
+            agents::tick(&mut shared.lock());
+        }
+    }
+
+    /// Coverage back: the agent is followed again on the same docket, with
+    /// no second docket for its pane. Then it exits for real (its pane
+    /// closes) and its docket is done, once.
+    async fn recovers_then_exits_once(shared: &crate::hub::Shared, world: &World, rex: &Rex, d: &str, dockets: usize) {
+        let (host, session, block) = (world.host, world.session, world.block);
+        world.edit(|w| {
+            w["fail_view"] = json!(false);
+            w["fail_status"] = json!(false);
+        });
+        resync(shared, rex, Fetch::Missing).await.unwrap();
+        {
+            let core = shared.lock();
+            assert_eq!(core.mirror.coverage_on(Kind::Rex, Some(host)), Coverage::Complete);
+            let l = agents::live(&core, block).expect("followed again");
+            assert!(!l.stale && l.state == "idle", "{l:?}");
+            assert_eq!(agents::docket_of(&core, block).as_deref(), Some(d));
+        }
+        wait_out_grace(shared);
+        assert_eq!(after(shared, d, block), ("in_progress".into(), dockets, 0), "no second docket for the pane");
+
+        world.edit(|w| w["sessions"] = json!([{ "session_id": session, "label": "wheelhouse", "windows": [] }]));
+        resync(shared, rex, Fetch::Sessions(BTreeSet::from([session.to_string()]))).await.unwrap();
+        agents::tick(&mut shared.lock());
+        assert_eq!(after(shared, d, block).0, "in_progress", "a closed pane waits out the grace");
+        wait_out_grace(shared);
+        assert_eq!(after(shared, d, block), ("done".into(), dockets, 1), "a true exit finishes the docket once");
+        resync(shared, rex, Fetch::All).await.unwrap();
+        wait_out_grace(shared);
+        assert_eq!(after(shared, d, block), ("done".into(), dockets, 1), "and only once");
+    }
+
+    #[tokio::test]
+    async fn a_failed_session_view_across_a_restart_keeps_the_agent() {
+        let _lock = crate::settings::ENV_LOCK.lock().await;
+        let (host, session, block) = ("cov-view", "session:cov-view", "block:cov-view");
+        let world = World::new("cov-view", host, session, block);
+        world.edit(|w| w["fail_view"] = json!([session]));
+        let (shared, d) = restarted_with(host, block);
+        let dockets = shared.lock().store.states().unwrap().len();
+
+        // The session is listed, but its view fails: the host is ready, and
+        // read in part.
+        let rex = Rex::on(Some(host));
+        let snap = snapshot(&rex, None).await.unwrap();
+        let c = install(&mut shared.lock(), snap, Some(host));
+        assert_eq!(c, Coverage::Partial);
+        {
+            let core = shared.lock();
+            assert!(core.mirror.connected_for(block));
+            assert_eq!(core.mirror.seen(block), crate::mirror::Seen::Unknown, "a pane missing from a partial read isn't gone");
+            assert_eq!(core.mirror.sessions[session].coverage, Coverage::Failed);
+            assert!(core.mirror.host_links[host].error.as_deref().is_some_and(|e| e.contains("couldn't be read")));
+        }
+        wait_out_grace(&shared);
+        assert_eq!(after(&shared, &d, block), ("in_progress".into(), dockets, 0), "the docket stays open");
+        assert_eq!(agents::docket_of(&shared.lock(), block).as_deref(), Some(d.as_str()), "its agent is kept");
+
+        // Still failing on a retry: still kept.
+        resync(&shared, &rex, Fetch::Missing).await.unwrap();
+        wait_out_grace(&shared);
+        assert_eq!(after(&shared, &d, block), ("in_progress".into(), dockets, 0));
+
+        recovers_then_exits_once(&shared, &world, &rex, &d, dockets).await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_program_status_across_a_restart_keeps_the_agent_as_stale() {
+        let _lock = crate::settings::ENV_LOCK.lock().await;
+        let (host, session, block) = ("cov-status", "session:cov-status", "block:cov-status");
+        let world = World::new("cov-status", host, session, block);
+        world.edit(|w| w["fail_status"] = json!([block]));
+        let (shared, d) = restarted_with(host, block);
+        let dockets = shared.lock().store.states().unwrap().len();
+
+        // The pane is listed, but its status can't be read: unknown, not
+        // absent. Its process says it's an agent, shown stale.
+        let rex = Rex::on(Some(host));
+        let snap = snapshot(&rex, None).await.unwrap();
+        assert_eq!(install(&mut shared.lock(), snap, Some(host)), Coverage::Partial);
+        {
+            let core = shared.lock();
+            assert_eq!(core.mirror.panes[block].coverage, Coverage::Failed);
+            let l = agents::live(&core, block).expect("kept as read");
+            assert!(l.stale, "a pane whose status couldn't be read isn't shown as current: {l:?}");
+        }
+        wait_out_grace(&shared);
+        assert_eq!(after(&shared, &d, block), ("in_progress".into(), dockets, 0), "the docket stays open");
+
+        // Neither its status nor its process read: still unknown, still kept.
+        {
+            let mut core = shared.lock();
+            core.mirror.apply_status(session, block, None, None, None, false);
+            core.mirror.panes.get_mut(block).unwrap().process = None;
+            assert!(!core.mirror.panes[block].is_agent());
+            assert_eq!(core.mirror.seen(block), crate::mirror::Seen::Unknown);
+            agents::reconcile(&mut core, [block.to_string()]);
+        }
+        wait_out_grace(&shared);
+        assert_eq!(after(&shared, &d, block), ("in_progress".into(), dockets, 0));
+
+        recovers_then_exits_once(&shared, &world, &rex, &d, dockets).await;
+    }
+
+    #[tokio::test]
+    async fn a_host_lost_for_longer_than_the_grace_holds_it() {
+        let _lock = crate::settings::ENV_LOCK.lock().await;
+        let (host, session, block) = ("cov-down", "session:cov-down", "block:cov-down");
+        let world = World::new("cov-down", host, session, block);
+        let (shared, d) = restarted_with(host, block);
+        let dockets = shared.lock().store.states().unwrap().len();
+        let rex = Rex::on(Some(host));
+        let snap = snapshot(&rex, None).await.unwrap();
+        assert_eq!(install(&mut shared.lock(), snap, Some(host)), Coverage::Complete);
+        assert!(agents::live(&shared.lock(), block).is_some_and(|l| !l.stale));
+
+        // The agent exits, leaving its shell: shown, so its grace runs.
+        let ev = |name: &str, payload: Value| json!({ "type": "session_event", "payload": { "session_id": session, "event": { "type": "block_event", "payload": { "block_id": block, "creator_name": TERMINAL, "name": name, "payload": payload } } } });
+        {
+            let mut core = shared.lock();
+            let mut changed = apply_event_on(&mut core.mirror, &ev("program_status_removed", json!({})), Some(host)).panes;
+            changed.extend(apply_event_on(&mut core.mirror, &ev("process_changed", json!({ "foreground": { "name": "zsh", "cwd": "/w" } })), Some(host)).panes);
+            agents::reconcile(&mut core, changed);
+        }
+        agents::pass(Duration::from_secs(2));
+        agents::tick(&mut shared.lock());
+
+        // Then the host can't be read at all, for far longer than the grace:
+        // its follower is lost, and its session list fails.
+        world.edit(|w| w["down"] = json!(true));
+        shared.lock().mirror.set_host_link(host, false, Some(super::super::plain_link_error(Kind::Rex, Some("event stream ended"))));
+        assert!(snapshot(&rex, None).await.is_err());
+        for _ in 0..20 {
+            wait_out_grace(&shared);
+        }
+        assert_eq!(after(&shared, &d, block), ("in_progress".into(), dockets, 0), "lost isn't gone");
+        assert!(agents::live(&shared.lock(), block).is_some_and(|l| l.stale));
+
+        // It was restarted in its pane meanwhile. The host is back, read in full.
+        world.edit(|w| {
+            w["down"] = json!(false);
+            w["sessions"][0]["windows"][0]["blocks"][0]["process"] = json!("claude");
+        });
+        let snap = snapshot(&rex, None).await.unwrap();
+        assert_eq!(install(&mut shared.lock(), snap, Some(host)), Coverage::Complete);
+        wait_out_grace(&shared);
+        assert_eq!(after(&shared, &d, block), ("in_progress".into(), dockets, 0), "the grace held, and the agent is back");
+
+        recovers_then_exits_once(&shared, &world, &rex, &d, dockets).await;
+    }
+
+    #[test]
+    fn local_rex_gone_from_this_mac_shows_nothing_of_its_agents() {
+        let mut core = crate::hub::test_core();
+        core.mirror.set_link(Kind::Rex, true, None, true);
+        let rec = vec![Record { state: "working".into(), app: Some("claude-code".into()), ..Default::default() }];
+        core.mirror.apply_pane_status("session:cov-local", "block:cov-local", rec, None, None);
+        agents::reconcile(&mut core, ["block:cov-local".to_string()]);
+        let d = agents::docket_of(&core, "block:cov-local").unwrap();
+        // The CLI is gone (an update in progress, say): the mirror's part goes.
+        not_installed(&mut core);
+        for _ in 0..5 {
+            agents::pass(agents::GRACE);
+            agents::tick(&mut core);
+        }
+        assert_eq!(agents::docket_of(&core, "block:cov-local").as_deref(), Some(d.as_str()));
+        assert!(core.store.state(&d).unwrap().unwrap().is_open());
+    }
+
+    // Review round 1's probes, kept as regressions.
+
+    #[tokio::test]
+    async fn an_absent_agent_is_judged_again_once_every_layout_is_read() {
+        let _lock = crate::settings::ENV_LOCK.lock().await;
+        let (host, session, p3) = ("cov-probe", "session:cov-probe", "block:cov-probe-p3");
+        let world = World::new("cov-probe", host, session, p3);
+        world.edit(|w| {
+            let s2 = json!({ "session_id": "session:cov-probe-2", "label": "other", "windows": [] });
+            w["sessions"].as_array_mut().unwrap().push(s2);
+            w["fail_view"] = json!(["session:cov-probe-2"]);
+            w["fail_status"] = json!([p3]);
+        });
+        // B's pane closed while the hub was down.
+        let b = "block:cov-probe-b";
+        let (shared, d) = restarted_with(host, b);
+        let rex = Rex::on(Some(host));
+        let snap = snapshot(&rex, None).await.unwrap();
+        assert_eq!(install(&mut shared.lock(), snap, Some(host)), Coverage::Partial);
+        assert_eq!(shared.lock().mirror.seen(b), crate::mirror::Seen::Unknown);
+        // S2 reads now; P3's status still fails, so the host stays read in part.
+        world.edit(|w| w["fail_view"] = json!(false));
+        resync(&shared, &rex, Fetch::Missing).await.unwrap();
+        assert_eq!(shared.lock().mirror.coverage_on(Kind::Rex, Some(host)), Coverage::Partial);
+        assert_eq!(shared.lock().mirror.seen(b), crate::mirror::Seen::Gone, "every layout read, B in none");
+        for _ in 0..5 {
+            resync(&shared, &rex, Fetch::Missing).await.unwrap();
+            wait_out_grace(&shared);
+        }
+        assert_eq!(after(&shared, &d, b), ("done".into(), shared.lock().store.states().unwrap().len(), 1), "B shown gone, and released once");
+    }
+
+    #[tokio::test]
+    async fn a_status_from_before_a_reconnect_is_read_again() {
+        let _lock = crate::settings::ENV_LOCK.lock().await;
+        let (host, session, b) = ("cov-probe2", "session:cov-probe2", "block:cov-probe2");
+        let world = World::new("cov-probe2", host, session, b);
+        let (shared, d) = restarted_with(host, b);
+        let rex = Rex::on(Some(host));
+        let snap = snapshot(&rex, None).await.unwrap();
+        assert_eq!(install(&mut shared.lock(), snap, Some(host)), Coverage::Complete);
+        assert!(shared.lock().mirror.panes[b].is_agent());
+        // The follower is lost; while it's away the agent exits, leaving a shell.
+        shared.lock().mirror.set_host_link(host, false, Some("lost".into()));
+        world.edit(|w| {
+            w["sessions"][0]["windows"][0]["blocks"][0]["process"] = json!("zsh");
+            w["sessions"][0]["windows"][0]["blocks"][0]["records"] = json!([]);
+            w["fail_view"] = json!([session]);
+        });
+        // Reconnected, the session's view fails: its pane's status is from
+        // before, events missed, so unknown.
+        let snap = snapshot(&rex, None).await.unwrap();
+        assert_eq!(install(&mut shared.lock(), snap, Some(host)), Coverage::Partial);
+        {
+            let core = shared.lock();
+            assert_eq!(core.mirror.panes[b].coverage, Coverage::Failed);
+            assert!(agents::live(&core, b).is_some_and(|l| l.stale), "kept as last read, and shown stale");
+        }
+        // The view reads again: so does the status, and the exit shows.
+        world.edit(|w| w["fail_view"] = json!(false));
+        resync(&shared, &rex, Fetch::Missing).await.unwrap();
+        {
+            let core = shared.lock();
+            assert_eq!(core.mirror.coverage_on(Kind::Rex, Some(host)), Coverage::Complete);
+            assert!(!core.mirror.panes[b].is_agent() && core.mirror.panes[b].coverage == Coverage::Complete);
+        }
+        wait_out_grace(&shared);
+        let dockets = shared.lock().store.states().unwrap().len();
+        assert_eq!(after(&shared, &d, b), ("done".into(), dockets, 1), "the agent exited while the hub was away");
+    }
+
+    #[tokio::test]
+    async fn an_exit_seen_before_a_reconnect_doesnt_finish_an_agent_restarted_meanwhile() {
+        let _lock = crate::settings::ENV_LOCK.lock().await;
+        let (host, session, b) = ("cov-probe3", "session:cov-probe3", "block:cov-probe3");
+        let world = World::new("cov-probe3", host, session, b);
+        let (shared, d) = restarted_with(host, b);
+        let dockets = shared.lock().store.states().unwrap().len();
+        let rex = Rex::on(Some(host));
+        let snap = snapshot(&rex, None).await.unwrap();
+        assert_eq!(install(&mut shared.lock(), snap, Some(host)), Coverage::Complete);
+        // The agent exits, leaving its shell: its grace runs.
+        let ev = |name: &str, payload: Value| json!({ "type": "session_event", "payload": { "session_id": session, "event": { "type": "block_event", "payload": { "block_id": b, "creator_name": TERMINAL, "name": name, "payload": payload } } } });
+        {
+            let mut core = shared.lock();
+            let mut changed = apply_event_on(&mut core.mirror, &ev("program_status_removed", json!({})), Some(host)).panes;
+            changed.extend(apply_event_on(&mut core.mirror, &ev("process_changed", json!({ "foreground": { "name": "zsh", "cwd": "/w" } })), Some(host)).panes);
+            agents::reconcile(&mut core, changed);
+        }
+        agents::pass(Duration::from_secs(2));
+        agents::tick(&mut shared.lock());
+        // Lost; meanwhile the agent is started again in its pane (the world
+        // still runs it). Reconnected, the session's view fails.
+        shared.lock().mirror.set_host_link(host, false, Some("lost".into()));
+        agents::tick(&mut shared.lock());
+        world.edit(|w| w["fail_view"] = json!([session]));
+        let snap = snapshot(&rex, None).await.unwrap();
+        assert_eq!(install(&mut shared.lock(), snap, Some(host)), Coverage::Partial);
+        wait_out_grace(&shared);
+        assert_eq!(after(&shared, &d, b).0, "in_progress");
+        // The view reads again: the agent is back, not an exit to finish.
+        world.edit(|w| w["fail_view"] = json!(false));
+        resync(&shared, &rex, Fetch::Missing).await.unwrap();
+        wait_out_grace(&shared);
+        assert_eq!(after(&shared, &d, b), ("in_progress".into(), dockets, 0), "a running agent finished on stale evidence");
+        // It reports its status: still its one docket.
+        {
+            let mut core = shared.lock();
+            let rec = json!({ "id": "", "record": { "state": "working", "app": "claude-code", "updated_at": "2026-12-12T00:01:00Z" } });
+            let changed = apply_event_on(&mut core.mirror, &ev("program_status_changed", rec), Some(host)).panes;
+            agents::reconcile(&mut core, changed);
+            assert_eq!(agents::docket_of(&core, b).as_deref(), Some(d.as_str()));
+        }
+        assert_eq!(after(&shared, &d, b), ("in_progress".into(), dockets, 0), "no second docket for the pane");
+    }
+
+    #[tokio::test]
+    async fn a_pane_whose_process_never_answers_is_still_read_in_full() {
+        let _lock = crate::settings::ENV_LOCK.lock().await;
+        let (host, session, b) = ("cov-proc", "session:cov-proc", "block:cov-proc");
+        let world = World::new("cov-proc", host, session, b);
+        world.edit(|w| w["fail_process"] = json!(true));
+        let (shared, d) = restarted_with(host, b);
+        let dockets = shared.lock().store.states().unwrap().len();
+        let rex = Rex::on(Some(host));
+        let snap = snapshot(&rex, None).await.unwrap();
+        // Its status read, its process not: read in full, nothing to retry.
+        assert_eq!(install(&mut shared.lock(), snap, Some(host)), Coverage::Complete);
+        let mut retry = Retry::default();
+        retry.after(shared.lock().mirror.coverage_on(Kind::Rex, Some(host)));
+        assert!(retry.at.is_none());
+        {
+            let core = shared.lock();
+            assert_eq!(core.mirror.panes[b].coverage, Coverage::Complete);
+            assert!(core.mirror.host_links[host].error.is_none());
+            assert!(agents::live(&core, b).is_some_and(|l| !l.stale && l.state == "idle"));
+        }
+        // It exits for real, its process still never answering: shown, and let go once.
+        world.edit(|w| w["sessions"][0]["windows"][0]["blocks"][0]["records"] = json!([]));
+        let ev = json!({ "type": "session_event", "payload": { "session_id": session, "event": { "type": "block_event", "payload": { "block_id": b, "creator_name": TERMINAL, "name": "program_status_removed", "payload": {} } } } });
+        {
+            let mut core = shared.lock();
+            let changed = apply_event_on(&mut core.mirror, &ev, Some(host)).panes;
+            agents::reconcile(&mut core, changed);
+            assert_eq!(core.mirror.seen(b), crate::mirror::Seen::Gone);
+        }
+        wait_out_grace(&shared);
+        assert_eq!(after(&shared, &d, b), ("done".into(), dockets, 1));
+    }
+
+    #[test]
+    fn a_lost_link_holds_the_grace_at_once_and_late_events_dont_reopen_a_close() {
+        let host = "cov-minor";
+        remember("session:cov-minor", Some(host));
+        remember("block:cov-minor", Some(host));
+        let mut core = crate::hub::test_core();
+        core.mirror.set_host_link(host, true, None);
+        let rec = vec![Record { state: "idle".into(), app: Some("claude-code".into()), ..Default::default() }];
+        core.mirror.apply_pane_status("session:cov-minor", "block:cov-minor", rec, None, None);
+        agents::reconcile(&mut core, ["block:cov-minor".to_string()]);
+        let d = agents::docket_of(&core, "block:cov-minor").unwrap();
+        // Its pane closes, then the pane's last events come late.
+        let ev = |kind: &str, name: Option<&str>| {
+            let inner = match name {
+                Some(n) => json!({ "type": kind, "payload": { "block_id": "block:cov-minor", "creator_name": TERMINAL, "name": n, "payload": {} } }),
+                None => json!({ "type": kind, "payload": { "block_id": "block:cov-minor" } }),
+            };
+            json!({ "type": "session_event", "payload": { "session_id": "session:cov-minor", "event": inner } })
+        };
+        let mut changed = apply_event_on(&mut core.mirror, &ev("block_closed", None), Some(host)).panes;
+        for late in ["child_exited", "program_status_removed"] {
+            changed.extend(apply_event_on(&mut core.mirror, &ev("block_event", Some(late)), Some(host)).panes);
+        }
+        assert!(!core.mirror.panes.contains_key("block:cov-minor") && core.mirror.gone.contains("block:cov-minor"), "still closed");
+        agents::reconcile(&mut core, changed);
+        assert_eq!(core.mirror.seen("block:cov-minor"), crate::mirror::Seen::Gone);
+
+        // An agent whose exit was shown, then its host lost: its grace holds
+        // from the loss, before the next tick.
+        let rec = vec![Record { state: "idle".into(), app: Some("claude-code".into()), ..Default::default() }];
+        core.mirror.apply_pane_status("session:cov-minor", "block:cov-minor-2", rec, None, None);
+        remember("block:cov-minor-2", Some(host));
+        agents::reconcile(&mut core, ["block:cov-minor-2".to_string()]);
+        let d2 = agents::docket_of(&core, "block:cov-minor-2").unwrap();
+        core.mirror.apply_pane_status("session:cov-minor", "block:cov-minor-2", vec![], Some(&json!({ "foreground": { "name": "zsh" } })), None);
+        agents::reconcile(&mut core, ["block:cov-minor-2".to_string()]);
+        agents::pass(Duration::from_secs(5));
+        lost(&mut core, Some(host), "lost".into());
+        agents::pass(Duration::from_secs(5));
+        agents::tick(&mut core);
+        assert_eq!(core.store.state(&d).unwrap().unwrap().status, "done", "the closed pane's docket is let go, lost or not");
+        assert!(core.store.state(&d2).unwrap().unwrap().is_open(), "5 s shown gone, then 5 s lost: not past the grace");
+        // Followed again, its exit still shown: it counted 5 s, none of them lost.
+        core.mirror.set_host_link(host, true, None);
+        agents::tick(&mut core);
+        assert!(core.store.state(&d2).unwrap().unwrap().is_open(), "the lost time didn't count");
+        agents::pass(Duration::from_secs(1));
+        agents::tick(&mut core);
+        assert_eq!(core.store.state(&d2).unwrap().unwrap().status, "done");
+    }
+
+    #[test]
+    fn a_retry_waits_longer_each_time_up_to_a_bound() {
+        let mut r = Retry::default();
+        r.after(Coverage::Complete);
+        assert!(r.at.is_none(), "nothing missed, nothing to read again");
+        r.after(Coverage::Partial);
+        assert_eq!(r.wait, Some(RETRY_FIRST));
+        let due = r.at;
+        r.after(Coverage::Partial);
+        assert_eq!(r.at, due, "one retry at a time");
+        let mut waits = vec![];
+        for _ in 0..8 {
+            r.again(Coverage::Failed);
+            waits.push(r.wait.unwrap().as_secs());
+        }
+        assert_eq!(waits, [2, 4, 8, 16, 30, 30, 30, 30]);
+        r.again(Coverage::Complete);
+        assert!(r.at.is_none() && r.wait.is_none(), "read in full: back to soon");
+    }
+
+    #[test]
+    fn a_partial_snapshot_keeps_what_it_couldnt_read() {
+        let host = "cov-merge";
+        remember("session:cov-a", Some(host));
+        remember("session:cov-b", Some(host));
+        let mut m = Mirror::default();
+        m.set_host_link(host, true, None);
+        let session = |sid: &str, blocks: &[&str]| SessionSnapshot {
+            session: Session { runtime: Kind::Rex, session_id: sid.into(), label: "wheelhouse".into(), windows: vec![], host: Some(host.into()), coverage: Coverage::Complete },
+            blocks: blocks.iter().map(|b| (b.to_string(), "x".to_string(), TERMINAL.to_string(), None)).collect(),
+        };
+        let idle = || Some(vec![Record { state: "idle".into(), app: Some("claude-code".into()), ..Default::default() }]);
+        let fg = json!({ "foreground": { "name": "claude" } });
+        let status = |sid: &str, b: &str, records: Option<Vec<Record>>| PaneStatus { session: sid.into(), block: b.into(), records, process: Some(fg.clone()), pwd: None };
+        let full = Snapshot {
+            all_sessions: Some(BTreeSet::from(["session:cov-a".into(), "session:cov-b".into()])),
+            sessions: vec![session("session:cov-a", &["block:cov-a1"]), session("session:cov-b", &["block:cov-b1"])],
+            unread: BTreeSet::new(),
+            statuses: vec![status("session:cov-a", "block:cov-a1", idle()), status("session:cov-b", "block:cov-b1", idle())],
+        };
+        apply_snapshot(&mut m, full, Some(host));
+        assert_eq!(m.settle_coverage(Kind::Rex, Some(host), true), Coverage::Complete);
+
+        // Reconnected: a's view fails, b1's status fails.
+        let partial = Snapshot {
+            all_sessions: Some(BTreeSet::from(["session:cov-a".into(), "session:cov-b".into()])),
+            sessions: vec![session("session:cov-b", &["block:cov-b1"])],
+            unread: BTreeSet::from(["session:cov-a".into()]),
+            statuses: vec![status("session:cov-b", "block:cov-b1", None)],
+        };
+        apply_snapshot(&mut m, partial, Some(host));
+        assert_eq!(m.settle_coverage(Kind::Rex, Some(host), true), Coverage::Partial);
+        assert!(m.panes["block:cov-a1"].is_agent() && m.sessions["session:cov-a"].coverage == Coverage::Failed, "a's pane kept as last read");
+        assert_eq!(m.panes["block:cov-b1"].records.len(), 1, "b1's records kept");
+        assert_eq!(m.panes["block:cov-b1"].coverage, Coverage::Failed);
+        assert!(!m.current("block:cov-a1") && !m.current("block:cov-b1"), "both stale");
+        assert_eq!(m.seen("block:cov-elsewhere"), crate::mirror::Seen::Unknown, "a pane in no session read might be in a");
+
+        // The list no longer has a: its pane is shown gone, by a full list.
+        let gone = Snapshot {
+            all_sessions: Some(BTreeSet::from(["session:cov-b".into()])),
+            sessions: vec![session("session:cov-b", &["block:cov-b1"])],
+            unread: BTreeSet::new(),
+            statuses: vec![status("session:cov-b", "block:cov-b1", idle())],
+        };
+        apply_snapshot(&mut m, gone, Some(host));
+        assert_eq!(m.settle_coverage(Kind::Rex, Some(host), true), Coverage::Complete);
+        remember("block:cov-a1", Some(host));
+        assert_eq!(m.seen("block:cov-a1"), crate::mirror::Seen::Gone);
+        assert!(m.current("block:cov-b1"));
     }
 }

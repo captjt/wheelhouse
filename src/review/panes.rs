@@ -246,7 +246,14 @@ mod tests {
         let mut core = crate::hub::test_core();
         core.mirror.sessions.insert(
             "herdr:space:wheelhouse-builds".into(),
-            Session { runtime: runtime::Kind::Herdr, session_id: "herdr:space:wheelhouse-builds".into(), label: "wheelhouse-builds".into(), windows: vec![], host: None },
+            Session {
+                runtime: runtime::Kind::Herdr,
+                session_id: "herdr:space:wheelhouse-builds".into(),
+                label: "wheelhouse-builds".into(),
+                windows: vec![],
+                host: None,
+                coverage: crate::mirror::Coverage::Complete,
+            },
         );
         let mut hp = Pane::new("herdr:space:wheelhouse-builds", "herdr:t7");
         hp.label = "d-12".into();
@@ -254,7 +261,14 @@ mod tests {
 
         core.mirror.sessions.insert(
             "session:builds".into(),
-            Session { runtime: runtime::Kind::Rex, session_id: "session:builds".into(), label: "wheelhouse-builds".into(), windows: vec![], host: None },
+            Session {
+                runtime: runtime::Kind::Rex,
+                session_id: "session:builds".into(),
+                label: "wheelhouse-builds".into(),
+                windows: vec![],
+                host: None,
+                coverage: crate::mirror::Coverage::Complete,
+            },
         );
         let mut rp = Pane::new("session:builds", "block:d-13");
         rp.label = "d-13".into();

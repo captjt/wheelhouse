@@ -181,6 +181,17 @@ only by its own follower, with a link per runtime (connected, its error,
 installed). A runtime that isn't installed isn't an error: it's looked for
 again every minute.
 
+Each server, session and pane in the mirror also says how much of it the
+last read covered: `complete`, `partial` or `failed`. A Rex session whose
+view fails keeps its panes as last read, and a pane whose status fails
+keeps its records; both are marked stale (`live.stale`, and the link's
+error says why) and read again, waiting longer each time, up to 30 s. A
+failed read never shows an agent gone. An agent's docket is released only
+after it's been shown gone for the whole grace (six seconds): its pane
+closed, or a read in full of its pane, its session or its server's session
+list found no agent there. While its runtime isn't followed, or a read
+that would say failed, the grace holds.
+
 Pane ids carry their runtime: Rex's are its own, and every other runtime's
 start with its name. So the record, the store and the apps' JSON keep one
 `block` field for any runtime, and history written before Herdr reads the
