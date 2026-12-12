@@ -1393,6 +1393,8 @@ fn serve() -> Result<()> {
         supervise("the Herdr mirror", shared.clone(), runtime::herdr::follow);
         supervise("agents", shared.clone(), agents::tick_loop);
         supervise("the worker", shared.clone(), worker::run_embedded);
+        // Each run's new revision as a `run` event (docs/fleet-v2.md §9.2).
+        supervise("run events", shared.clone(), control::api::announce);
         supervise("the tailnet", shared.clone(), tailnet::watch);
         supervise("Linear", shared.clone(), linear::follow);
         supervise("message delivery", shared.clone(), messages::deliver_loop);

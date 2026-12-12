@@ -9,9 +9,11 @@
 //!   a worker's events (§5.4 #4, #5); and `started_embedded` (B2).
 //! - `agent_tx`: the tracker's record-writing cores over one transaction (S1).
 //! - `record_outbox`: entries a pen that's away can't take now (V2).
+//! - `api`: the owner API v1, `/api/v1/runs*` and `/api/v1/workers*` (§9).
 
 pub mod accept;
 pub mod admit;
 pub mod agent_tx;
+pub mod api;
 pub mod record_outbox;
 pub mod store;

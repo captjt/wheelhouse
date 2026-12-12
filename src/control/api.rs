@@ -1,0 +1,995 @@
+//! The owner API v1 (docs/fleet-v2.md §9): runs and workers, for `wh run`,
+//! `wh workers` and the apps. Served on the hub's own listeners with their
+//! own checks (`server::router`); the principal is the owner.
+//!
+//! - Reads take no hub lock: they read through `Store::readers()` (S6).
+//! - Every error is `{"error": ApiError}` (§3.5), with the status §9.4 gives.
+//! - `POST /api/v1/runs` and a cancel go to the dispatcher (§7.1) through
+//!   [`Dispatch`], the one seam to `control::dispatch`. Everything else a
+//!   command does (mark lost, retry, resolve) commits here, through M1-B's
+//!   `admit::apply`, in one transaction with its command's row.
+//! - Clients learn of a run's change from `/api/events`'s `run` event,
+//!   which [`announce`] sends for every revision it sees (§9.2).
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Result, anyhow};
+use axum::body::Bytes;
+use axum::extract::{Extension, Path, Query, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::accept::{Accepted, api_error};
+use super::admit::{self, Effects, End};
+use super::record_outbox::{self, RunEntry};
+use super::store::{self as cs, AttemptRow, RunRow};
+use crate::execution::codes::{ApiError, ErrorCode, Outcome, ReasonCode};
+use crate::execution::ids::{AttemptRef, CommandId, Digest, Revision, RunId, WorkerId};
+use crate::execution::spec::{RawPlacement, RawTarget, RunRequest, SPEC_VERSION};
+use crate::execution::state::{AttemptPhase, AttemptState, Desired, Observation, RunState, RunStatus};
+use crate::execution::transition::{self as tr, Actor, Event};
+use crate::execution::wire::CapacityNow;
+use crate::hub::{Shared, Who};
+use crate::store::Tx;
+
+/// The principal every owner API call acts as (§9.1).
+pub const OWNER: &str = "owner";
+
+// ---- the seam to the dispatcher (§7.1) ---------------------------------------------
+
+/// A cancel, as the owner API asks the dispatcher for one (N3, §7.3's two
+/// cancel rows). The dispatcher checks the revision again inside its own
+/// transaction.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Cancel {
+    pub run: RunId,
+    pub expected_revision: Revision,
+    pub expected_attempt: Option<u32>,
+    pub reason: Option<String>,
+    /// Keep the pane open: the attempt ends in the cancel's own commit
+    /// (`release_only` and A19t); else the pane is closed after it.
+    pub keep_pane: bool,
+}
+
+/// What the owner API needs of the dispatcher (§7.1): its `submit` and
+/// `cancel`, as the owner, and a nudge when a retry queued a run again.
+/// `control::dispatch` implements it; tests give a stand-in.
+pub trait Dispatch: Send + Sync {
+    /// Normalize, accept, then place and drive the run. Returns once the
+    /// run is durable; never waits on a runtime.
+    #[allow(clippy::result_large_err)] // The API's own error body (§3.5), answered as it is.
+    fn submit(&self, shared: &Shared, req: RunRequest) -> std::result::Result<Accepted, ApiError>;
+    /// A20 (or R2 in the queue), as the owner.
+    #[allow(clippy::result_large_err)]
+    fn cancel(&self, shared: &Shared, c: &Cancel) -> std::result::Result<(), ApiError>;
+    /// A retry queued `run` again (R5): place it.
+    fn wake(&self, shared: &Shared, run: RunId);
+}
+
+/// The dispatcher this build has. Until M1-D1's `control::dispatch` is
+/// wired here, a submit or a cancel answers 503 and changes nothing.
+struct Dispatcher;
+
+impl Dispatch for Dispatcher {
+    fn submit(&self, _: &Shared, _: RunRequest) -> std::result::Result<Accepted, ApiError> {
+        Err(not_yet())
+    }
+
+    fn cancel(&self, _: &Shared, _: &Cancel) -> std::result::Result<(), ApiError> {
+        Err(not_yet())
+    }
+
+    fn wake(&self, _: &Shared, _: RunId) {}
+}
+
+fn not_yet() -> ApiError {
+    let mut e = api_error(ErrorCode::Unavailable, "This build can't start or cancel runs yet: its dispatcher isn't wired in.");
+    e.retry_after_ms = Some(60_000);
+    e
+}
+
+/// `/api/v1/runs*` and `/api/v1/workers*`, on this build's dispatcher.
+pub fn routes() -> Router<Shared> {
+    routes_with(Arc::new(Dispatcher))
+}
+
+/// The same routes on a dispatcher of the caller's (a test's stand-in).
+pub fn routes_with(d: Arc<dyn Dispatch>) -> Router<Shared> {
+    Router::new()
+        .route("/api/v1/runs", get(runs_list).post(runs_submit))
+        .route("/api/v1/runs/{run}", get(runs_one))
+        .route("/api/v1/runs/{run}/commands", post(runs_command))
+        .route("/api/v1/workers", get(workers_list))
+        .route("/api/v1/workers/{worker}", get(workers_one))
+        .layer(Extension(d))
+}
+
+// ---- answers ----------------------------------------------------------------------------
+
+/// An `ApiError` as an error, so a refusal rolls its transaction back.
+#[derive(Debug)]
+struct Refused(ApiError);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0.message)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+fn refused(code: ErrorCode, message: impl Into<String>) -> anyhow::Error {
+    Refused(api_error(code, message)).into()
+}
+
+/// A refusal about one run, naming it.
+fn refused_on(code: ErrorCode, message: impl Into<String>, run: &RunRow) -> anyhow::Error {
+    let mut e = api_error(code, message);
+    e.run = Some(run.run_id);
+    if code == ErrorCode::StaleRevision {
+        e.revision = Some(run.revision);
+    }
+    Refused(e).into()
+}
+
+/// A failure's `ApiError`: a refusal as it is; anything else is the
+/// store's, logged with its correlation, and answered 503.
+fn as_api(e: anyhow::Error) -> ApiError {
+    match e.downcast::<Refused>() {
+        Ok(Refused(api)) => api,
+        Err(e) => {
+            let mut api = api_error(ErrorCode::Unavailable, "Wheelhouse couldn't read or write its runs just now. Try again.");
+            say!("runs: the owner API failed ({}): {e:#}", api.correlation);
+            api.retry_after_ms = Some(1000);
+            api
+        }
+    }
+}
+
+/// `{"error": ApiError}` with its status (§9.4).
+fn error(e: ApiError) -> Response {
+    let status = StatusCode::from_u16(e.code.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    (status, Json(json!({ "error": e }))).into_response()
+}
+
+/// A JSON body, exact bytes.
+fn bytes(status: StatusCode, body: String) -> Response {
+    (status, [(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))], body).into_response()
+}
+
+fn replayed(mut res: Response) -> Response {
+    res.headers_mut().insert("x-wh-replayed", HeaderValue::from_static("true"));
+    res
+}
+
+/// Read on a reader of its own, never under the hub lock (S6); a store in
+/// memory (tests) has none, so it's read under the lock there.
+fn read<R>(shared: &Shared, f: impl Fn(&Connection) -> Result<R>) -> Result<R> {
+    let readers = shared.lock().store.readers();
+    match readers.read(&f)? {
+        Some(r) => Ok(r),
+        None => f(shared.lock().store.conn()),
+    }
+}
+
+// ---- POST /api/v1/runs ------------------------------------------------------------------
+
+/// §9.2's submit: the request read and checked here (400, 422), then the
+/// dispatcher's `submit`. 202 with the stored bytes, `Location`, and
+/// `x-wh-replayed` on a replay.
+async fn runs_submit(State(shared): State<Shared>, Extension(d): Extension<Arc<dyn Dispatch>>, body: Bytes) -> Response {
+    let req = match request(&shared, &body) {
+        Ok(r) => r,
+        Err(e) => return error(e),
+    };
+    let sh = shared.clone();
+    let res = tokio::task::spawn_blocking(move || d.submit(&sh, req).map_err(Box::new)).await;
+    match res {
+        Ok(Ok(acc)) => submitted(&acc),
+        Ok(Err(e)) => error(*e),
+        Err(e) => error(as_api(anyhow!("the submit stopped: {e}"))),
+    }
+}
+
+/// The 202 for an accepted run, or its replay.
+fn submitted(acc: &Accepted) -> Response {
+    let mut res = bytes(StatusCode::ACCEPTED, acc.body.clone());
+    if let Ok(v) = HeaderValue::from_str(&format!("/api/v1/runs/{}", acc.run.hex())) {
+        res.headers_mut().insert(header::LOCATION, v);
+    }
+    if acc.replayed { replayed(res) } else { res }
+}
+
+/// A `RunRequest` from the body, with §9's refusals that come before the
+/// dispatcher: a body that isn't one (400 `malformed`, a duplicate field
+/// included), another version (400), a required feature this build
+/// doesn't know (422 `unsupported_feature`), and what Fleet v2 leaves on
+/// the legacy path (422 `invalid_spec`): Herdr (§7.2, D8) and shared
+/// dockets (§6.4).
+#[allow(clippy::result_large_err)] // The API's own error body (§3.5), answered as it is.
+fn request(shared: &Shared, body: &[u8]) -> std::result::Result<RunRequest, ApiError> {
+    let v: Value = serde_json::from_slice(body).map_err(|e| api_error(ErrorCode::Malformed, format!("The body isn't JSON: {e}.")))?;
+    // The versions first: another version's shape may not read as this one's.
+    if v.get("v").and_then(Value::as_u64) != Some(1) {
+        return Err(api_error(ErrorCode::UnsupportedVersion, "This hub takes run requests of version 1 (\"v\": 1)."));
+    }
+    if let Some(sv) = v.get("spec").and_then(|s| s.get("v"))
+        && sv.as_u64() != Some(SPEC_VERSION as u64)
+    {
+        return Err(api_error(ErrorCode::UnsupportedVersion, format!("This hub takes run specs of version {SPEC_VERSION} (\"spec\": {{\"v\": {SPEC_VERSION}}}).")));
+    }
+    let req: RunRequest = serde_json::from_slice(body).map_err(|e| api_error(ErrorCode::Malformed, format!("That isn't a run request: {e}.")))?;
+    if let Some(f) = req.requires.iter().next() {
+        return Err(api_error(ErrorCode::UnsupportedFeature, format!("This hub doesn't know the feature {f:?} the request requires.")));
+    }
+    if let RawTarget::Docket { docket } = &req.spec.target {
+        let d = docket.trim().to_ascii_uppercase();
+        if shared.lock().team.as_ref().is_some_and(|t| t.shares(&d)) {
+            let mut e = api_error(ErrorCode::InvalidSpec, "Shared dockets aren't in Fleet v2 yet: start its agent with wh start.");
+            e.docket = Some(d);
+            return Err(e);
+        }
+    }
+    let herdr = match &req.spec.placement {
+        Some(RawPlacement::Basic { host }) => host.trim().to_ascii_lowercase().starts_with("herdr:"),
+        // Anything else runs on this Mac's own worker in M1: Herdr when it spawns there.
+        _ => crate::runtime::spawn_kind() == crate::runtime::Kind::Herdr,
+    };
+    if herdr {
+        return Err(api_error(ErrorCode::InvalidSpec, "Fleet v2 runs agents in Rex only: start a Herdr agent with wh start."));
+    }
+    Ok(req)
+}
+
+// ---- GET /api/v1/runs/{run} and the list ---------------------------------------------
+
+/// What `GET /api/v1/runs/{run}` answers: the run with its attempts and
+/// what's allowed now.
+#[derive(Serialize)]
+struct RunView {
+    #[serde(flatten)]
+    run: RunState,
+    permitted: Vec<&'static str>,
+}
+
+async fn runs_one(State(shared): State<Shared>, Path(run): Path<String>) -> Response {
+    let res = read(&shared, |c| {
+        let id = find_run(c, &run)?;
+        let r = cs::run(c, id)?.ok_or_else(|| refused(ErrorCode::NotFound, format!("There's no run {run}.")))?;
+        let attempts = cs::attempts(c, id)?;
+        let permitted = permitted(&r, attempts.iter().find(|a| Some(a.n) == r.current_n));
+        let states = attempts.iter().map(|a| cs::attempt_state(c, &r, a)).collect::<Result<Vec<_>>>()?;
+        Ok(RunView { run: r.state(states), permitted })
+    });
+    match res {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => error(as_api(e)),
+    }
+}
+
+/// What a command may do to a run now (§9.2's `permitted`), in its order.
+fn permitted(r: &RunRow, current: Option<&AttemptRow>) -> Vec<&'static str> {
+    let phase = current.map(|a| a.phase).filter(|p| *p != AttemptPhase::Ended);
+    let uncertain = matches!(phase, Some(AttemptPhase::Unknown | AttemptPhase::Quarantined));
+    let mut out = Vec::new();
+    if r.status != RunStatus::Ended && r.desired == Desired::Run && phase != Some(AttemptPhase::Quarantined) {
+        out.push("cancel");
+    }
+    let retryable = r.status == RunStatus::Ended && matches!(r.outcome, Some(Outcome::Failed | Outcome::Lost | Outcome::NotStarted | Outcome::Superseded));
+    if retryable || uncertain {
+        out.push("retry");
+    }
+    if phase == Some(AttemptPhase::Quarantined) {
+        out.push("resolve");
+    }
+    if uncertain {
+        out.push("mark_lost");
+    }
+    out
+}
+
+#[derive(Deserialize)]
+struct ListQ {
+    docket: Option<String>,
+    status: Option<String>,
+    limit: Option<String>,
+    after: Option<String>,
+}
+
+/// The most a page holds.
+const PAGE_MAX: u32 = 200;
+
+/// `GET /api/v1/runs?docket=D-12&status=live&limit=50&after=<run>`:
+/// newest first, `next` naming where the next page starts.
+async fn runs_list(State(shared): State<Shared>, Query(q): Query<ListQ>) -> Response {
+    let status = q.status.as_deref().unwrap_or("live");
+    if !matches!(status, "live" | "ended" | "all") {
+        return error(api_error(ErrorCode::Malformed, format!("status is live, ended or all, not {status:?}.")));
+    }
+    let limit = match q.limit.as_deref().map(str::parse::<u32>) {
+        None => 50,
+        Some(Ok(n)) if (1..=PAGE_MAX).contains(&n) => n,
+        _ => return error(api_error(ErrorCode::Malformed, format!("limit is a number from 1 to {PAGE_MAX}."))),
+    };
+    let after = match q.after.as_deref().map(RunId::parse) {
+        None => None,
+        Some(Ok(r)) => Some(r),
+        Some(Err(_)) => return error(api_error(ErrorCode::Malformed, "after is a run's ID, as a page's next gives it.")),
+    };
+    let docket = q.docket.as_deref().map(|d| d.trim().to_ascii_uppercase()).filter(|d| !d.is_empty());
+    let res = read(&shared, |c| list(c, docket.as_deref(), status, limit, after));
+    match res {
+        Ok((runs, next)) => Json(json!({ "runs": runs, "next": next })).into_response(),
+        Err(e) => error(as_api(e)),
+    }
+}
+
+/// A page of runs, newest first, with their attempts; and the last one's ID
+/// when there's more.
+fn list(c: &Connection, docket: Option<&str>, status: &str, limit: u32, after: Option<RunId>) -> Result<(Vec<RunState>, Option<RunId>)> {
+    let cursor: Option<(String, String)> = match after {
+        Some(a) => Some(
+            c.query_row("SELECT created_at, run_id FROM exec_runs WHERE run_id = ?1", [a.hex()], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?
+                .ok_or_else(|| refused(ErrorCode::Malformed, format!("There's no run {a} to page after.")))?,
+        ),
+        None => None,
+    };
+    let state = match status {
+        "live" => "status <> 'ended'",
+        "ended" => "status = 'ended'",
+        _ => "1",
+    };
+    let sql = format!(
+        "SELECT run_id FROM exec_runs WHERE {state} AND (?1 IS NULL OR docket = ?1) AND (?2 IS NULL OR (created_at, run_id) < (?2, ?3))
+         ORDER BY created_at DESC, run_id DESC LIMIT ?4"
+    );
+    let (at, id) = cursor.unzip();
+    let mut st = c.prepare(&sql)?;
+    let ids: Vec<String> = st.query_map(params![docket, at, id, limit + 1], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    let more = ids.len() > limit as usize;
+    let mut runs = Vec::new();
+    for id in ids.iter().take(limit as usize) {
+        let id = RunId::parse(id).map_err(|e| anyhow!("{e}"))?;
+        if let Some(s) = cs::run_state(c, id)? {
+            runs.push(s);
+        }
+    }
+    let next = if more { runs.last().map(|r| r.run) } else { None };
+    Ok((runs, next))
+}
+
+/// A run named as the CLI takes it: its ID, an 8-hex (or longer) prefix of
+/// it, its alias (`D-57/r1`), or one of its attempts' (`D-57/r1.1`).
+fn find_run(c: &Connection, s: &str) -> Result<RunId> {
+    let s = s.trim();
+    if let Ok(id) = RunId::parse(s) {
+        return Ok(id);
+    }
+    if let Some((docket, rest)) = s.split_once('/') {
+        let n = rest.strip_prefix(['r', 'R']).map(|n| n.split('.').next().unwrap_or(n)).and_then(|n| n.parse::<u32>().ok());
+        let Some(n) = n else { return Err(refused(ErrorCode::Malformed, format!("{s:?} isn't a run: name one as D-12/r2, or by its ID."))) };
+        let docket = docket.trim().to_ascii_uppercase();
+        let id: Option<String> = c.query_row("SELECT run_id FROM exec_runs WHERE docket = ?1 AND ordinal = ?2", params![docket, n], |r| r.get(0)).optional()?;
+        return match id {
+            Some(id) => RunId::parse(&id).map_err(|e| anyhow!("{e}")),
+            None => Err(refused(ErrorCode::NotFound, format!("There's no run {docket}/r{n}."))),
+        };
+    }
+    let hex = s.to_ascii_lowercase();
+    if (8..32).contains(&hex.len()) && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let mut st = c.prepare("SELECT run_id FROM exec_runs WHERE substr(run_id, 1, ?2) = ?1 LIMIT 2")?;
+        let ids: Vec<String> = st.query_map(params![hex, hex.len() as i64], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        return match ids.as_slice() {
+            [one] => RunId::parse(one).map_err(|e| anyhow!("{e}")),
+            [] => Err(refused(ErrorCode::NotFound, format!("There's no run {s}."))),
+            _ => Err(refused(ErrorCode::Malformed, format!("More than one run starts with {s}: give more of its ID, or its alias."))),
+        };
+    }
+    Err(refused(ErrorCode::Malformed, format!("{s:?} isn't a run: name one by its ID, an 8-character prefix of it, or its alias (D-12/r2).")))
+}
+
+// ---- POST /api/v1/runs/{run}/commands -----------------------------------------------------
+
+/// §9.2's command body.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CommandBody {
+    command_id: CommandId,
+    action: Action,
+    expected_revision: Revision,
+    #[serde(default)]
+    expected_attempt: Option<u32>,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default, rename = "as")]
+    as_: Option<ResolveAs>,
+    #[serde(default)]
+    supersede: bool,
+    #[serde(default)]
+    keep_pane: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Action {
+    Cancel,
+    Retry,
+    Resolve,
+    MarkLost,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ResolveAs {
+    Lost,
+    Canceled,
+}
+
+impl CommandBody {
+    /// What the command asks, without its ID: the same intent digests the
+    /// same (`exec_owner_commands.digest`).
+    fn digest(&self) -> Digest {
+        let reason = self.reason.as_deref().map(str::trim).filter(|r| !r.is_empty());
+        let v = json!({
+            "action": self.action, "expected_revision": self.expected_revision, "expected_attempt": self.expected_attempt,
+            "reason": reason, "as": self.as_, "supersede": self.supersede, "keep_pane": self.keep_pane,
+        });
+        Digest::of(v.to_string().as_bytes())
+    }
+
+    fn reason(&self) -> Option<String> {
+        self.reason.as_deref().map(str::trim).filter(|r| !r.is_empty()).map(str::to_string)
+    }
+}
+
+/// `POST /api/v1/runs/{run}/commands`: cancel (the dispatcher's), retry,
+/// resolve and mark_lost (here). 200 `{run: RunState}`; the same
+/// command ID with the same body answers its first bytes again, with
+/// `x-wh-replayed` (§9.1).
+async fn runs_command(State(shared): State<Shared>, Extension(d): Extension<Arc<dyn Dispatch>>, Path(run): Path<String>, body: Bytes) -> Response {
+    let cmd: CommandBody = match serde_json::from_slice(&body) {
+        Ok(c) => c,
+        Err(e) => return error(api_error(ErrorCode::Malformed, format!("That isn't a run command: {e}."))),
+    };
+    match (cmd.action, cmd.reason(), cmd.as_) {
+        (Action::MarkLost, None, _) => return error(api_error(ErrorCode::InvalidSpec, "Say why it's lost: mark_lost needs a reason.")),
+        (Action::Resolve, _, None) => return error(api_error(ErrorCode::InvalidSpec, "Say how it ended: resolve needs as, lost or canceled.")),
+        (Action::Resolve, None, _) => return error(api_error(ErrorCode::InvalidSpec, "Say what proves it stopped: resolve needs a reason.")),
+        _ => {}
+    }
+    let sh = shared.clone();
+    let res = tokio::task::spawn_blocking(move || command(&sh, d.as_ref(), &run, &cmd).map_err(Box::new)).await;
+    match res {
+        Ok(Ok((body, again))) => {
+            let res = bytes(StatusCode::OK, body);
+            if again { replayed(res) } else { res }
+        }
+        Ok(Err(e)) => error(*e),
+        Err(e) => error(as_api(anyhow!("the command stopped: {e}"))),
+    }
+}
+
+/// A command, done: (the 200's bytes, whether it's a replay).
+#[allow(clippy::result_large_err)] // The API's own error body (§3.5), answered as it is.
+fn command(shared: &Shared, d: &dyn Dispatch, run: &str, cmd: &CommandBody) -> std::result::Result<(String, bool), ApiError> {
+    if cmd.action == Action::Cancel {
+        return cancel(shared, d, run, cmd);
+    }
+    let mut core = shared.lock();
+    // A27's stop proof is the mirror's (the pane shown gone), read under the
+    // same lock as the commit, so nothing moves between.
+    let gone = (cmd.action == Action::Resolve).then(|| shown_gone(&core, run)).flatten();
+    let res = core.commit(&[Who::Hub], |tx, s| {
+        let r = checked(tx.conn(), run, cmd)?;
+        let r = match r {
+            Checked::Replay(body) => return Ok((body, true, None)),
+            Checked::Run(r) => *r,
+        };
+        let current = r.current_n.map(|n| cs::attempt(tx.conn(), AttemptRef { run: r.run_id, n })).transpose()?.flatten();
+        let wake = match cmd.action {
+            Action::MarkLost => mark_lost(tx, s, &r, current, cmd).map(|_| None)?,
+            Action::Resolve => resolve(tx, s, &r, current, cmd, gone).map(|_| None)?,
+            Action::Retry => Some(retry(tx, s, &r, current, cmd)?),
+            Action::Cancel => unreachable!("taken above"),
+        };
+        let body = answer(tx.conn(), r.run_id)?;
+        remember(tx.conn(), &r, cmd, &body)?;
+        Ok((body, false, wake))
+    });
+    drop(core);
+    match res {
+        Ok(((body, again, wake), _)) => {
+            if let Some(run) = wake {
+                d.wake(shared, run);
+            }
+            Ok((body, again))
+        }
+        Err(e) => Err(as_api(e)),
+    }
+}
+
+/// The current attempt's pane, and whether the mirror shows it gone (A27's
+/// stop proof); none when there's no such pane to look at.
+fn shown_gone(core: &crate::hub::Core, run: &str) -> Option<(String, bool)> {
+    let c = core.store.conn();
+    let r = cs::run(c, find_run(c, run).ok()?).ok()??;
+    let a = cs::attempt(c, AttemptRef { run: r.run_id, n: r.current_n? }).ok()??;
+    let block = cs::binding_of(c, a.attempt_ref()).ok()??.block?;
+    let gone = core.mirror.seen(&block) == crate::mirror::Seen::Gone;
+    Some((block, gone))
+}
+
+/// What a command's checks found: its first answer again, or the run to
+/// act on.
+enum Checked {
+    Replay(String),
+    Run(Box<RunRow>),
+}
+
+/// A command's checks, inside its transaction: a replay or a conflict by
+/// its ID; the run (404); a run that ended, for what only a live one takes
+/// (409 `already_ended`); and the revision it was read at (409
+/// `stale_revision`, with the current one).
+fn checked(c: &Connection, run: &str, cmd: &CommandBody) -> Result<Checked> {
+    let id = find_run(c, run)?;
+    let had: Option<(String, String, String)> = c
+        .query_row("SELECT subject, digest, response FROM exec_owner_commands WHERE principal = ?1 AND command_id = ?2", params![OWNER, cmd.command_id.hex()], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .optional()?;
+    if let Some((subject, digest, body)) = had {
+        if subject == format!("run:{}", id.hex()) && digest == cmd.digest().as_str() {
+            return Ok(Checked::Replay(body));
+        }
+        let mut e = api_error(ErrorCode::RequestConflict, format!("Command {} was already used for another command. Use a new command ID.", cmd.command_id.short()));
+        e.run = Some(id);
+        return Err(Refused(e).into());
+    }
+    let r = cs::run(c, id)?.ok_or_else(|| refused(ErrorCode::NotFound, format!("There's no run {run}.")))?;
+    let doing = match cmd.action {
+        Action::Cancel => "canceling",
+        Action::Retry => "retrying",
+        Action::Resolve => "resolving",
+        Action::MarkLost => "marking it lost",
+    };
+    if r.status == RunStatus::Ended && cmd.action != Action::Retry {
+        let what = r.outcome.map(|o| cs::word(&o).replace('_', " ")).unwrap_or_else(|| "ended".into());
+        return Err(refused_on(ErrorCode::AlreadyEnded, format!("{} already ended: {what}.", r.alias()), &r));
+    }
+    if r.revision != cmd.expected_revision {
+        return Err(refused_on(
+            ErrorCode::StaleRevision,
+            format!("{} changed since revision {}: it's {} now. Look again before {doing}.", r.alias(), cmd.expected_revision, cs::word(&r.status).replace('_', " ")),
+            &r,
+        ));
+    }
+    if let Some(n) = cmd.expected_attempt
+        && r.current_n != Some(n)
+    {
+        let now = r.current_n.map(|c| format!("attempt {c}")).unwrap_or_else(|| "no attempt".into());
+        return Err(refused_on(ErrorCode::StaleRevision, format!("{} is on {now} now, not attempt {n}. Look again before {doing}.", r.alias()), &r));
+    }
+    Ok(Checked::Run(Box::new(r)))
+}
+
+/// The 200's body: the run as it is now, with its attempts.
+fn answer(c: &Connection, run: RunId) -> Result<String> {
+    let st = cs::run_state(c, run)?.ok_or_else(|| anyhow!("run {run} wasn't kept"))?;
+    Ok(serde_json::to_string(&json!({ "run": st }))?)
+}
+
+/// Keep a command's answer by its ID (`exec_owner_commands`).
+fn remember(c: &Connection, r: &RunRow, cmd: &CommandBody, body: &str) -> Result<()> {
+    c.execute(
+        "INSERT INTO exec_owner_commands (principal, command_id, subject, digest, response, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![OWNER, cmd.command_id.hex(), format!("run:{}", r.run_id.hex()), cmd.digest().as_str(), body, crate::time::now_ms()],
+    )?;
+    Ok(())
+}
+
+/// An owner's word on a run, kept with its reason (`exec_audit`).
+fn audit(c: &Connection, action: &str, r: &RunRow, reason: Option<&str>) -> Result<()> {
+    c.execute(
+        "INSERT INTO exec_audit (at, principal, action, subject, reason) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![crate::time::now_ms(), OWNER, action, format!("run:{}", r.run_id.hex()), reason],
+    )?;
+    Ok(())
+}
+
+/// The attempt a command acts on: the run's current one, while it's live.
+fn live<'a>(r: &RunRow, current: Option<&'a AttemptRow>, doing: &str) -> Result<&'a AttemptRow> {
+    match current {
+        Some(a) if a.phase != AttemptPhase::Ended => Ok(a),
+        _ => Err(refused_on(ErrorCode::StaleRevision, format!("{} has no attempt under way to {doing}.", r.alias()), r)),
+    }
+}
+
+fn alias_of(r: &RunRow, a: &AttemptRow) -> String {
+    format!("{}.{}", r.alias(), a.n)
+}
+
+/// An attempt's pane, for its `release`.
+fn block_of(c: &Connection, a: &AttemptRow) -> Result<String> {
+    Ok(cs::binding_of(c, a.attempt_ref())?.and_then(|b| b.block).unwrap_or_default())
+}
+
+/// A28's check (§4.2): never for a writable workspace until its lock is
+/// released with proof. In M1 every dispatched workspace is a folder.
+fn writable(r: &RunRow, a: &AttemptRow, doing: &str) -> Result<()> {
+    let spec = r.spec()?;
+    if matches!(spec.workspace, crate::execution::spec::WorkspaceSpec::Git { mode: crate::execution::spec::IsolationMode::Writable, .. }) {
+        return Err(refused_on(
+            ErrorCode::UnsupportedFeature,
+            format!("{} holds a writable workspace: its lock needs stop proof before {doing} (wh run resolve).", alias_of(r, a)),
+            r,
+        ));
+    }
+    Ok(())
+}
+
+/// A28 on `mark_lost` (V8, §4.6): the attempt ends `lost` on your word, with
+/// no new attempt. Its slot and any lock stay held until stop or absence
+/// proof (`held`). Its release, if claimed, and `run ended` with `by`, in
+/// one commit with the command.
+fn mark_lost(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, r: &RunRow, current: Option<AttemptRow>, cmd: &CommandBody) -> Result<()> {
+    let a = live(r, current.as_ref(), "mark lost")?;
+    let step = tr::step(&a.attempt(), &Event::MarkLost, Actor::Owner).map_err(|_| {
+        refused_on(
+            ErrorCode::StaleRevision,
+            format!("{} is {}: only an uncertain or quarantined attempt can be marked lost. Cancel it instead.", alias_of(r, a), cs::word(&a.phase)),
+            r,
+        )
+    })?;
+    writable(r, a, "it's marked lost")?;
+    let block = block_of(tx.conn(), a)?;
+    let fx = Effects {
+        end: Some(End::new(Outcome::Lost, ReasonCode::Lost)),
+        by: Some(s.owner().to_string()),
+        hold: true,
+        release: Some(json!({ "reason": "marked lost", "block": block })),
+        ..Default::default()
+    };
+    admit::apply(tx, s, r, a, step, fx)?;
+    audit(tx.conn(), "mark_lost", r, cmd.reason().as_deref())
+}
+
+/// A27 (§4.2): a quarantined attempt ends `lost` or `canceled`, your word,
+/// with stop or isolation proof: its pane shown gone, or never made.
+fn resolve(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, r: &RunRow, current: Option<AttemptRow>, cmd: &CommandBody, gone: Option<(String, bool)>) -> Result<()> {
+    let a = live(r, current.as_ref(), "resolve")?;
+    let step = tr::step(&a.attempt(), &Event::Resolve, Actor::Owner)
+        .map_err(|_| refused_on(ErrorCode::StaleRevision, format!("{} is {}: only a quarantined attempt is resolved.", alias_of(r, a), cs::word(&a.phase)), r))?;
+    let block = block_of(tx.conn(), a)?;
+    let proven = block.is_empty() || gone.as_ref().is_some_and(|(b, g)| *b == block && *g);
+    if !proven {
+        return Err(refused_on(
+            ErrorCode::StaleRevision,
+            format!("{}'s pane ({block}) isn't shown closed, so nothing proves it stopped: close it first, or mark it lost.", alias_of(r, a)),
+            r,
+        ));
+    }
+    let (outcome, reason) = match cmd.as_ {
+        Some(ResolveAs::Canceled) => (Outcome::Canceled, ReasonCode::CanceledByOwner),
+        _ => (Outcome::Lost, ReasonCode::Lost),
+    };
+    let fx =
+        Effects { end: Some(End::new(outcome, reason)), by: Some(s.owner().to_string()), release: Some(json!({ "reason": "resolved", "block": block })), ..Default::default() };
+    admit::apply(tx, s, r, a, step, fx)?;
+    audit(tx.conn(), "resolve", r, cmd.reason().as_deref())
+}
+
+/// R5 (§4.3), after A28 `superseded` for an uncertain or quarantined
+/// attempt when `supersede` is set: the run is queued again for a new
+/// attempt, with `run retried` on the record. The dispatcher places it
+/// once this commits (its `wake`).
+fn retry(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, r: &RunRow, current: Option<AttemptRow>, cmd: &CommandBody) -> Result<RunId> {
+    let by = s.owner().to_string();
+    let mut r = r.clone();
+    if let Some(a) = current.filter(|a| a.phase != AttemptPhase::Ended) {
+        match a.phase {
+            AttemptPhase::Unknown | AttemptPhase::Quarantined if cmd.supersede => {
+                writable(&r, &a, "it's superseded")?;
+                let step = tr::step(&a.attempt(), &Event::Supersede, Actor::Owner).map_err(|e| anyhow!("{}: {e}", alias_of(&r, &a)))?;
+                let block = block_of(tx.conn(), &a)?;
+                let fx = Effects {
+                    end: Some(End::new(Outcome::Superseded, ReasonCode::SupersededByRun)),
+                    by: Some(by.clone()),
+                    release: Some(json!({ "reason": "superseded", "block": block })),
+                    ..Default::default()
+                };
+                r = admit::apply(tx, s, &r, &a, step, fx)?.run;
+            }
+            AttemptPhase::Unknown | AttemptPhase::Quarantined => {
+                return Err(refused_on(
+                    ErrorCode::StaleRevision,
+                    format!("{} is {}: retry it with --supersede, which ends it as superseded first.", alias_of(&r, &a), cs::word(&a.phase)),
+                    &r,
+                ));
+            }
+            p => {
+                return Err(refused_on(ErrorCode::StaleRevision, format!("{} is {} now: cancel it before you retry it.", alias_of(&r, &a), cs::word(&p)), &r));
+            }
+        }
+    }
+    let rs = tr::run_step(&tr::Run { status: r.status, desired: r.desired, outcome: r.outcome }, &tr::RunEvent::Retry, Actor::Owner).map_err(|_| {
+        let how = r.outcome.map(|o| cs::word(&o).replace('_', " ")).unwrap_or_else(|| cs::word(&r.status));
+        refused_on(
+            ErrorCode::AlreadyEnded,
+            format!("{} ended {how}: only a run that failed, was lost, never started or was superseded is retried. Start a new run instead.", r.alias()),
+            &r,
+        )
+    })?;
+    if let Some(inst) = &r.role_instance
+        && let Some(other) = cs::run_holding(tx.conn(), inst)?
+        && other.run_id != r.run_id
+    {
+        return Err(refused_on(ErrorCode::RoleBusy, format!("{inst} is {}'s now: cancel it first.", other.alias()), &r));
+    }
+    let c = tx.conn();
+    let at = crate::time::now_ms();
+    let mut next = r.clone();
+    next.status = rs.to;
+    next.outcome = rs.outcome;
+    next.desired = Desired::Run;
+    next.holds_role = true;
+    next.queue = None;
+    let next = cs::put_run_moved(c, &r, &next, &at, true)?;
+    let n = cs::attempts(c, r.run_id)?.iter().map(|a| a.n).max().unwrap_or(0) + 1;
+    let data = json!({ "what": "run", "v": 1, "event": "retried", "run": r.run_id.hex(), "attempt": n, "by": by });
+    record_outbox::write(tx, s, RunEntry { docket: &next.docket, kind: "observed", body: None, data, blobs: Vec::new(), run: r.run_id, n: None })?;
+    Ok(r.run_id)
+}
+
+/// A cancel goes to the dispatcher (N3), between this command's checks
+/// and its row: the dispatcher checks the revision again in its own
+/// commit. A second cancel of a run already stopping changes nothing
+/// (A20's note).
+#[allow(clippy::result_large_err)] // The API's own error body (§3.5), answered as it is.
+fn cancel(shared: &Shared, d: &dyn Dispatch, run: &str, cmd: &CommandBody) -> std::result::Result<(String, bool), ApiError> {
+    let r = {
+        let core = shared.lock();
+        match checked(core.store.conn(), run, cmd).map_err(as_api)? {
+            Checked::Replay(body) => return Ok((body, true)),
+            Checked::Run(r) => *r,
+        }
+    };
+    if r.desired == Desired::Run {
+        let quarantined = match r.current_n {
+            Some(n) => cs::attempt(shared.lock().store.conn(), AttemptRef { run: r.run_id, n }).map_err(as_api)?.is_some_and(|a| a.phase == AttemptPhase::Quarantined),
+            None => false,
+        };
+        if quarantined {
+            let mut e = api_error(ErrorCode::StaleRevision, format!("{} is quarantined: retry it, resolve it, or mark it lost.", r.alias()));
+            (e.run, e.revision) = (Some(r.run_id), Some(r.revision));
+            return Err(e);
+        }
+        d.cancel(
+            shared,
+            &Cancel { run: r.run_id, expected_revision: cmd.expected_revision, expected_attempt: cmd.expected_attempt, reason: cmd.reason(), keep_pane: cmd.keep_pane },
+        )?;
+    }
+    let core = shared.lock();
+    let c = core.store.conn();
+    let body = answer(c, r.run_id).map_err(as_api)?;
+    // Kept once: a racing replay of the same command keeps the first.
+    c.execute(
+        "INSERT OR IGNORE INTO exec_owner_commands (principal, command_id, subject, digest, response, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![OWNER, cmd.command_id.hex(), format!("run:{}", r.run_id.hex()), cmd.digest().as_str(), body, crate::time::now_ms()],
+    )
+    .map_err(|e| as_api(e.into()))?;
+    Ok((body, false))
+}
+
+// ---- GET /api/v1/workers ------------------------------------------------------------------
+
+/// A worker as the owner sees it (§9.2).
+#[derive(Clone, Debug, Serialize)]
+pub struct WorkerView {
+    pub worker: WorkerId,
+    pub label: String,
+    pub kind: String,
+    pub state: String,
+    pub observation: Observation,
+    pub capacity: CapacityNow,
+    /// A summary of its last `Capabilities`: os, runtimes, agents, tools.
+    pub capabilities: Option<Value>,
+    pub grant: Value,
+    /// Its live attempts (held ones included: they keep their slot).
+    pub attempts: Vec<AttemptRef>,
+    pub last_seen_at: Option<String>,
+}
+
+async fn workers_list(State(shared): State<Shared>) -> Response {
+    let installed = crate::worker::installed().map(|w| w.worker);
+    let res = read(&shared, |c| {
+        let mut st = c.prepare("SELECT worker_id FROM exec_workers WHERE state <> 'revoked' ORDER BY kind <> 'embedded', label")?;
+        let ids: Vec<String> = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        ids.iter().map(|w| worker_view(c, WorkerId::parse(w).map_err(|e| anyhow!("{e}"))?, installed)).collect::<Result<Vec<_>>>()
+    });
+    match res {
+        Ok(ws) => Json(json!({ "workers": ws })).into_response(),
+        Err(e) => error(as_api(e)),
+    }
+}
+
+/// One worker, by its ID or label, with its live attempts in full.
+async fn workers_one(State(shared): State<Shared>, Path(worker): Path<String>) -> Response {
+    let installed = crate::worker::installed().map(|w| w.worker);
+    let res = read(&shared, |c| {
+        let id: Option<String> = match WorkerId::parse(worker.trim()) {
+            Ok(w) => Some(w.hex()),
+            Err(_) => c.query_row("SELECT worker_id FROM exec_workers WHERE label = ?1 ORDER BY state = 'revoked' LIMIT 1", [worker.trim()], |r| r.get(0)).optional()?,
+        };
+        let id = id.ok_or_else(|| refused(ErrorCode::NotFound, format!("There's no worker {}.", worker.trim())))?;
+        let w = WorkerId::parse(&id).map_err(|e| anyhow!("{e}"))?;
+        if cs::worker(c, w)?.is_none() {
+            return Err(refused(ErrorCode::NotFound, format!("There's no worker {}.", worker.trim())));
+        }
+        let view = worker_view(c, w, installed)?;
+        let mut live: Vec<AttemptState> = Vec::new();
+        for a in &view.attempts {
+            if let (Some(r), Some(at)) = (cs::run(c, a.run)?, cs::attempt(c, *a)?) {
+                live.push(cs::attempt_state(c, &r, &at)?);
+            }
+        }
+        let mut v = serde_json::to_value(&view)?;
+        v["live"] = serde_json::to_value(live)?;
+        Ok(v)
+    });
+    match res {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => error(as_api(e)),
+    }
+}
+
+fn worker_view(c: &Connection, w: WorkerId, installed: Option<WorkerId>) -> Result<WorkerView> {
+    type Row = (String, String, String, String, Option<String>, Option<String>);
+    let (label, kind, state, grant, caps, seen): Row =
+        c.query_row("SELECT label, kind, state, grant_json, capabilities, last_seen_at FROM exec_workers WHERE worker_id = ?1", [w.hex()], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+        })?;
+    let grant: Value = serde_json::from_str(&grant).unwrap_or(Value::Null);
+    let caps: Option<Value> = caps.and_then(|c| serde_json::from_str(&c).ok());
+    let mut st = c.prepare("SELECT run_id, n FROM exec_attempts WHERE worker_id = ?1 AND (phase <> 'ended' OR held = 1) ORDER BY created_at, run_id, n")?;
+    let attempts = st
+        .query_map([w.hex()], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)))?
+        .map(|x| {
+            let (run, n) = x?;
+            Ok(AttemptRef { run: RunId::parse(&run).map_err(|e| anyhow!("{e}"))?, n })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let charged: i64 = c.query_row("SELECT COALESCE(SUM(amount), 0) FROM exec_allocations WHERE class = ?1 AND state = 'claimed'", [cs::slot_class(w)], |r| r.get(0))?;
+    let total = caps.as_ref().and_then(|c| c["limits"]["slots"].as_u64()).or_else(|| grant["max_slots"].as_u64()).unwrap_or(0).min(u32::MAX as u64) as u32;
+    let total = total.min(grant["max_slots"].as_u64().unwrap_or(u32::MAX as u64).min(u32::MAX as u64) as u32);
+    let capacity = CapacityNow { slots_free: total.saturating_sub(charged.max(0) as u32), slots_total: total, unmanaged_agents: 0, disk_free_mb: 0, draining: state == "draining" };
+    let observation = match (&seen, kind.as_str()) {
+        // The embedded worker is this process: current while it runs here.
+        (_, "embedded") if installed == Some(w) => Observation::Current { age_ms: 0 },
+        (Some(at), _) => {
+            let age = crate::time::parse(at).map(|t| (time::OffsetDateTime::now_utc() - t).whole_milliseconds().max(0) as u64).unwrap_or(0);
+            if age > UNREACHABLE_MS { Observation::Unreachable { since: at.clone() } } else { Observation::Current { age_ms: age } }
+        }
+        (None, _) => Observation::Unknown { reason: ReasonCode::Unreconciled },
+    };
+    let capabilities = caps.map(|c| {
+        json!({
+            "os": c["os"],
+            "runtimes": c["runtimes"].as_array().into_iter().flatten().map(|r| json!({ "kind": r["kind"], "version": r["version"] })).collect::<Vec<_>>(),
+            "agents": c["agents"].as_array().into_iter().flatten().map(|a| a["app"].clone()).collect::<Vec<_>>(),
+            "tools": c.get("tools").cloned().unwrap_or_else(|| json!([])),
+        })
+    });
+    Ok(WorkerView { worker: w, label, kind, state, observation, capacity, capabilities, grant, attempts, last_seen_at: seen })
+}
+
+/// A worker not heard from for three exchange intervals is unreachable
+/// (§3.4's `Unreachable`): 3 × 10 s.
+const UNREACHABLE_MS: u64 = 30_000;
+
+// ---- the run event (§9.2) -----------------------------------------------------------------
+
+/// The event `/api/events` sends when a run changes.
+pub fn run_event(run: RunId, docket: &str, revision: Revision) -> Value {
+    json!({ "type": "run", "run": run.hex(), "docket": docket, "revision": revision })
+}
+
+/// How long an ended run is still watched for a last change.
+const RECENT: Duration = Duration::from_secs(600);
+
+/// `announce_every`, at the hub's pace: a look at once on each other hub
+/// event, and once a second whatever happens.
+pub async fn announce(shared: Shared) {
+    announce_every(shared, Duration::from_secs(1)).await
+}
+
+/// Send a `run` event for each new revision of a run (§9.2): every
+/// commit that changes one moves its revision (§3.1), whoever made it
+/// (accept, the dispatcher, the worker's events, the tracker, a command).
+/// It reads on a reader of its own, never under the hub lock, and looks
+/// on each other hub event (a record entry is a `docket` event) and every
+/// `tick`, so a change that writes no entry (Offered to Reserved) is sent
+/// within a tick.
+pub async fn announce_every(shared: Shared, tick: Duration) {
+    let (mut rx, tx) = {
+        let core = shared.lock();
+        (core.events.subscribe(), core.events.clone())
+    };
+    let mut seen: HashMap<RunId, Revision> = match revisions(&shared) {
+        Ok(rows) => rows.into_iter().map(|(r, _, rev)| (r, rev)).collect(),
+        Err(e) => {
+            say!("runs: their events can't start: {e:#}");
+            HashMap::new()
+        }
+    };
+    loop {
+        tokio::select! {
+            got = rx.recv() => match got {
+                // Its own events, and nothing new to look at.
+                Ok(v) if v["type"] == "run" => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                _ => {}
+            },
+            _ = tokio::time::sleep(tick) => {}
+        }
+        let rows = match revisions(&shared) {
+            Ok(r) => r,
+            Err(e) => {
+                say!("runs: reading their revisions failed: {e:#}");
+                continue;
+            }
+        };
+        let mut now: HashMap<RunId, Revision> = HashMap::with_capacity(rows.len());
+        for (run, docket, rev) in rows {
+            if seen.get(&run) != Some(&rev) {
+                let _ = tx.send(run_event(run, &docket, rev));
+            }
+            now.insert(run, rev);
+        }
+        seen = now;
+    }
+}
+
+/// Every live run's revision, and every run's that changed lately.
+fn revisions(shared: &Shared) -> Result<Vec<(RunId, String, Revision)>> {
+    let since = crate::time::ms_ago(RECENT.as_secs() as i64);
+    read(shared, |c| {
+        let mut st = c.prepare("SELECT run_id, docket, revision FROM exec_runs WHERE status <> 'ended' OR updated_at >= ?1")?;
+        let rows = st.query_map([&since], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))?;
+        rows.map(|x| {
+            let (run, docket, rev) = x?;
+            Ok((RunId::parse(&run).map_err(|e| anyhow!("{e}"))?, docket, rev as u64))
+        })
+        .collect()
+    })
+}
+
+// ---- for the attention list ------------------------------------------------------------
+
+/// Every quarantined attempt, with its run, oldest change first (§4.6).
+pub fn quarantined(c: &Connection) -> Result<Vec<(RunRow, AttemptRow)>> {
+    let mut st = c.prepare("SELECT run_id, n FROM exec_attempts WHERE phase = 'quarantined' ORDER BY updated_at")?;
+    let refs = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut out = Vec::new();
+    for (run, n) in refs {
+        let run = RunId::parse(&run).map_err(|e| anyhow!("{e}"))?;
+        if let (Some(r), Some(a)) = (cs::run(c, run)?, cs::attempt(c, AttemptRef { run, n })?) {
+            out.push((r, a));
+        }
+    }
+    Ok(out)
+}
+
+/// The header `wh start` sends its request ID in (§7.2); the legacy start
+/// route reads it.
+pub const REQUEST_ID_HEADER: &str = "x-wh-request-id";
+
+#[cfg(test)]
+pub(crate) mod tests;
