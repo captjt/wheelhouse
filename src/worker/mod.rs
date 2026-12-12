@@ -420,9 +420,9 @@ pub fn boot(state_dir: &Path) -> Result<Worker> {
         return Ok(w.clone());
     }
     let wrapper = std::env::current_exe().and_then(|p| p.canonicalize()).context("finding wh's own binary for the wrapper")?;
-    let settings = Settings::new(wrapper, crate::paths::socket());
+    let (settings, rex_setting) = crate::settings::registry::worker_settings(wrapper, crate::paths::socket());
     let later = LATER.get_or_init(|| Arc::new(observe::Later::default())).clone();
-    let w = Worker::open(&state_dir.join("worker"), settings, later, rex::RexAdapter::open(rex::RexSetting::Cli))?;
+    let w = Worker::open(&state_dir.join("worker"), settings, later, rex::RexAdapter::open(rex_setting))?;
     let _ = INSTALLED.set(w.clone());
     Ok(installed().unwrap_or(w))
 }

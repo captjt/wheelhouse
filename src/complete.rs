@@ -157,6 +157,16 @@ pub fn dockets() -> ArgValueCompleter {
     ArgValueCompleter::new(|typed: &OsStr| typed.to_str().zip(get("/api/state")).map(|(t, state)| docket_candidates(&state, t)).unwrap_or_default())
 }
 
+/// A live run, by its alias: `wh run show D-<Tab>`.
+pub fn runs() -> ArgValueCompleter {
+    ArgValueCompleter::new(|typed: &OsStr| typed.to_str().zip(get("/api/v1/runs?status=live&limit=200")).map(|(t, v)| run_candidates(&v, t)).unwrap_or_default())
+}
+
+/// A worker, by its label: `wh workers show <Tab>`, `wh run start --on <Tab>`.
+pub fn workers() -> ArgValueCandidates {
+    ArgValueCandidates::new(|| get("/api/v1/workers").map(|v| worker_candidates(&v)).unwrap_or_default())
+}
+
 /// A message to you, or to this pane: `wh reply <Tab>`.
 pub fn messages() -> ArgValueCandidates {
     ArgValueCandidates::new(|| inbox().map(|v| message_candidates(&v)).unwrap_or_default())
@@ -315,6 +325,34 @@ fn starting(typed: &str, list: Vec<CompletionCandidate>) -> Vec<CompletionCandid
 /// In-flight dockets, newest first, with their titles; closed ones too
 /// once a number is typed (`D-2<Tab>`), or when none is in flight. As it's
 /// typed: `D-12`, `d-12` or `12`.
+/// Live runs whose alias starts as typed (any case), with their status
+/// and role: `D-57/r1  running · agent`.
+fn run_candidates(list: &Value, typed: &str) -> Vec<CompletionCandidate> {
+    let typed = typed.to_ascii_uppercase();
+    list["runs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| {
+            let alias = r["alias"].as_str()?;
+            alias.to_ascii_uppercase().starts_with(&typed).then(|| {
+                let role = r["role"]["instance"].as_str().or(r["role"]["kind"].as_str()).unwrap_or_default();
+                cand(alias, format!("{} · {role}", r["status"].as_str().unwrap_or_default()))
+            })
+        })
+        .collect()
+}
+
+/// Every worker's label, with its kind and state.
+fn worker_candidates(list: &Value) -> Vec<CompletionCandidate> {
+    list["workers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|w| Some(cand(w["label"].as_str()?, format!("{} · {}", w["kind"].as_str().unwrap_or_default(), w["state"].as_str().unwrap_or_default()))))
+        .collect()
+}
+
 fn docket_candidates(state: &Value, typed: &str) -> Vec<CompletionCandidate> {
     let (lead, digits) = typed.split_at(typed.find(|c: char| c.is_ascii_digit()).unwrap_or(typed.len()));
     if !digits.chars().all(|c| c.is_ascii_digit()) {
@@ -448,6 +486,28 @@ mod tests {
         let args = line.iter().map(Into::into).collect();
         let all = values(&clap_complete::engine::complete(&mut cmd, args, line.len() - 1, None).unwrap());
         all.into_iter().filter(|v| line.last().is_some_and(|l| l.starts_with('-')) || !v.starts_with('-')).collect()
+    }
+
+    /// §9.5: completion lists live run aliases and worker labels.
+    #[test]
+    fn run_aliases_and_worker_labels() {
+        let runs = json!({ "runs": [
+            { "alias": "D-57/r1", "status": "running", "role": { "kind": "agent" } },
+            { "alias": "D-57/r2", "status": "queued", "role": { "kind": "builder", "instance": "build:D-57/builder" } },
+            { "alias": "D-6/r1", "status": "uncertain", "role": { "kind": "agent" } },
+        ], "next": null });
+        let c = run_candidates(&runs, "d-57");
+        assert_eq!(values(&c), ["D-57/r1", "D-57/r2"]);
+        assert_eq!(helps(&c), ["running · agent", "queued · build:D-57/builder"]);
+        assert_eq!(values(&run_candidates(&runs, "")).len(), 3);
+        assert!(run_candidates(&runs, "S-").is_empty());
+        let workers = json!({ "workers": [{ "label": "mbp", "kind": "embedded", "state": "active" }] });
+        let c = worker_candidates(&workers);
+        assert_eq!((values(&c), helps(&c)), (vec!["mbp".to_string()], vec!["embedded · active".to_string()]));
+        // The commands are there to complete.
+        assert_eq!(tab(&["wh", "run", ""]), ["start", "ls", "show", "follow", "cancel", "retry", "resolve", "mark-lost", "help"]);
+        assert_eq!(tab(&["wh", "workers", ""]), ["ls", "show", "help"]);
+        assert_eq!(tab(&["wh", "run", "resolve", "D-1/r1", "--as", ""]), ["lost", "canceled"]);
     }
 
     #[test]

@@ -57,8 +57,9 @@ mod push;
 mod recap;
 mod record;
 mod review;
-// Fleet v2's placement (docs/fleet-v2.md §7.5): pure, the dispatcher's.
+mod runs_cli;
 mod runtime;
+// Fleet v2's placement (docs/fleet-v2.md §7.5): pure, the dispatcher's.
 mod scheduler;
 mod server;
 mod service;
@@ -324,6 +325,17 @@ enum Cmd {
         #[arg(long)]
         host: Option<String>,
         prompt: Option<String>,
+    },
+    /// Runs: an agent's work on a docket, and each try of it (docs/fleet-v2.md).
+    /// start, ls, show, follow, cancel, retry, resolve, mark-lost.
+    Run {
+        #[command(subcommand)]
+        cmd: runs_cli::RunCmd,
+    },
+    /// The workers runs go to: ls, show.
+    Workers {
+        #[command(subcommand)]
+        cmd: runs_cli::WorkersCmd,
     },
     /// Show the user an app this pane serves on PORT, on the tailnet, with a
     /// question and answers as buttons. --stop takes it (or all yours) down.
@@ -763,23 +775,11 @@ fn main() {
             } else {
                 ("claude-code", "Claude Code")
             };
-            // Longer than Rex may take to open the pane (30 s), so its
-            // outcome is said here, not a timeout.
-            client::json_within(
-                "POST",
-                "/api/agents/start",
-                Some(&json!({ "app": app, "cwd": cwd, "prompt": prompt, "title": title, "docket": docket.as_deref().map(normalize), "host": host })),
-                std::time::Duration::from_secs(45),
-            )
-            .map(|v| {
-                let beside = match v["others"].as_u64().unwrap_or(0) {
-                    0 => String::new(),
-                    1 => ", beside 1 other agent".into(),
-                    n => format!(", beside {n} other agents"),
-                };
-                println!("{label} started in {}: {}{beside}", v["docket"].as_str().unwrap_or("?"), v["pane"].as_str().unwrap_or("?"))
-            })
+            // A request ID for this invocation, in x-wh-request-id (§7.2).
+            runs_cli::start(&json!({ "app": app, "cwd": cwd, "prompt": prompt, "title": title, "docket": docket.as_deref().map(normalize), "host": host }), label)
         }
+        Some(Cmd::Run { cmd }) => runs_cli::run(cmd),
+        Some(Cmd::Workers { cmd }) => runs_cli::workers(cmd),
         Some(Cmd::Skill { action }) => skill(action.as_deref()),
         Some(Cmd::Import { from, force }) => match from.as_str() {
             "rex-reviewer" => client::json("POST", "/api/import/rex-reviewer", Some(&json!({ "force": force }))).map(|v| {
@@ -878,12 +878,22 @@ fn main() {
             }
             for a in items {
                 println!("{:<6} {:<9} {}", a["docket"].as_str().unwrap_or("-"), a["kind"].as_str().unwrap_or(""), a["text"].as_str().unwrap_or(""));
+                // A quarantined run's Inspect, Retry and Mark lost (§4.6).
+                for c in a["actions"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                    println!("{:<6} {:<9}   {c}", "", "");
+                }
             }
         }),
         Some(Cmd::Verify { docket, file }) => verify(docket.as_deref().map(normalize), file),
         Some(Cmd::Export { docket }) => client::text(&format!("/api/dockets/{}/export", normalize(&docket))).map(|t| print!("{t}")),
     };
     if let Err(e) = result {
+        if let Some(runs_cli::Exit(code, msg)) = e.downcast_ref::<runs_cli::Exit>() {
+            if let Some(m) = msg {
+                eprintln!("wh: {m}");
+            }
+            std::process::exit(*code);
+        }
         if let Some(ex) = e.downcast_ref::<settings_cli::CliExit>() {
             eprintln!("wh: {}", ex.1);
             std::process::exit(ex.0);
@@ -1401,6 +1411,10 @@ fn serve() -> Result<()> {
         supervise("the worker", shared.clone(), worker::run_embedded);
         supervise("the dispatcher", shared.clone(), control::dispatch::run);
         supervise("the worker's link", shared.clone(), control::embedded::run);
+        // The stall sweep and its quarantine (docs/fleet-v2.md §4.6, V8).
+        supervise("liveness", shared.clone(), control::liveness::run);
+        // Each run's new revision as a `run` event (docs/fleet-v2.md §9.2).
+        supervise("run events", shared.clone(), control::api::announce);
         supervise("the tailnet", shared.clone(), tailnet::watch);
         supervise("Linear", shared.clone(), linear::follow);
         supervise("message delivery", shared.clone(), messages::deliver_loop);
@@ -2132,6 +2146,8 @@ fn show(d: &str) -> Result<()> {
     println!();
     let entries = v["entries"].as_array().map(Vec::as_slice).unwrap_or_default();
     let width = entries.iter().map(|e| who_wrote(e).chars().count()).max().unwrap_or(0).min(24);
+    // Run milestones are named by their run's alias (§6.5).
+    let aliases = diffs::run_aliases(entries.iter().map(|e| &e["data"]));
     for e in entries {
         let at = e["at"].as_str().unwrap_or_default();
         let hm = at.get(11..16).unwrap_or(at);
@@ -2141,6 +2157,7 @@ fn show(d: &str) -> Result<()> {
             Some("claim") => format!("session {} ({})", e["data"]["session"].as_str().unwrap_or("?"), e["data"]["source"].as_str().unwrap_or("?")),
             Some("release") => e["data"]["reason"].as_str().unwrap_or_default().to_string(),
             Some("observed") => match e["data"]["what"].as_str() {
+                Some("run") => diffs::run_label(&e["data"], e["data"]["run"].as_str().and_then(|r| aliases.get(r)).map(String::as_str)).unwrap_or_default(),
                 Some("linear") => {
                     let changed: Vec<&str> = e["data"]["changed"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
                     let i = &e["data"]["issue"];

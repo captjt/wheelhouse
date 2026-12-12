@@ -564,8 +564,10 @@ struct DocketBody: View {
                         if shown.count < all.count {
                             Button("Show \(all.count - shown.count) earlier entries") { earlier = true }.buttonStyle(.link)
                         }
+                        // Run milestones are named by their run's alias, from the page's own entries.
+                        let aliases = runAliases(page.entries)
                         LazyVStack(alignment: .leading, spacing: 10) {
-                            ForEach(shown) { e in ActivityRow(e: e, d: d, owner: store.owner) }
+                            ForEach(shown) { e in ActivityRow(e: e, d: d, owner: store.owner, aliases: aliases) }
                         }
                     }
                     .id("activity")

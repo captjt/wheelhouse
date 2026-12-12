@@ -203,6 +203,8 @@ its trust boundary (docs/security.md).
 | Key | Type | Default | Env | Notes |
 | --- | --- | --- | --- | --- |
 | `runtime` | `rex` \| `herdr` | `"rex"` | `WH_RUNTIME` | Where wh start, Build and Review open new panes: Rex by default, or Herdr when Rex isn't installed. Agents already running stay where they are. |
+| `execution.register_deadline` | seconds (10..600) | `60` | none | How long a run's new pane has for its wrapper to start and register with this Mac's worker, in seconds. Past it, the worker closes the pane and that try of the run ends not started (docs/fleet-v2.md §8.3). (restart required) |
+| `execution.rex` | `cli` \| `auto` \| `api` | `"cli"` | none | How this Mac's worker drives Rex: cli, the rex command. auto and api (Rex's own API) come in a later build; until then they use the command too (docs/fleet-v2.md §8.8). (restart required) |
 | `build.builder` | agent (`claude`, `codex`, `agy`, `pi`) | `"claude"` | none | Plans the work, builds it, and addresses review comments. |
 | `build.checker` | agent (`claude`, `codex`, `agy`, `pi`) | `"claude"` | none | Judges the branch against the intent and the plan in a fresh session. |
 | `build.prereview.reviewers` | list of agent (`claude`, `codex`, `agy`, `pi`) | `[]` | none | Blind reviewers that read the branch before the PR opens. |

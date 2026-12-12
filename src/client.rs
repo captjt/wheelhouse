@@ -8,19 +8,38 @@ use std::time::Duration;
 
 /// One request. `timeout` bounds connecting, writing and reading.
 pub fn call(method: &str, path: &str, body: Option<&Value>, timeout: Duration) -> Result<(u16, Vec<u8>)> {
+    call_with(method, path, &[], body, timeout)
+}
+
+/// A failure after the whole request went out: the hub may have acted on
+/// it (`wh start`'s and `wh run`'s exit 3). Downcast an error to it.
+#[derive(Debug)]
+pub struct AfterSend(pub String);
+
+impl std::fmt::Display for AfterSend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the hub didn't answer: {}", self.0)
+    }
+}
+
+impl std::error::Error for AfterSend {}
+
+/// `call`, with headers of the caller's (`x-wh-request-id`).
+pub fn call_with(method: &str, path: &str, headers: &[(&str, &str)], body: Option<&Value>, timeout: Duration) -> Result<(u16, Vec<u8>)> {
     let sock = crate::paths::socket();
     let mut s = UnixStream::connect(&sock).with_context(|| format!("the hub isn't running ({}): start it with `wh serve`", sock.display()))?;
     s.set_read_timeout(Some(timeout))?;
     s.set_write_timeout(Some(timeout))?;
     let body = body.map(Value::to_string).unwrap_or_default();
+    let extra: String = headers.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
     write!(
         s,
-        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nX-Wheelhouse: cli\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nX-Wheelhouse: cli\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )?;
     let mut resp = Vec::new();
-    s.read_to_end(&mut resp)?;
-    parse(&resp)
+    s.read_to_end(&mut resp).map_err(|e| AfterSend(e.to_string()))?;
+    parse(&resp).map_err(|e| AfterSend(e.to_string()).into())
 }
 
 fn parse(resp: &[u8]) -> Result<(u16, Vec<u8>)> {

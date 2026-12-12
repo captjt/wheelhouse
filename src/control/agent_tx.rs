@@ -88,6 +88,13 @@ fn control_boot() -> BootId {
 /// away, the entries wait in `exec_record_outbox` (V2). And an attempt
 /// `mark_lost` kept on this pane lets go of its slot and lock (V8).
 pub fn release_only(tx: &mut Tx<'_>, s: &mut Signer<'_>, docket: &str, block: &str, reason: &str, end: TrackerEnd<'_>) -> Result<Released> {
+    release_with(tx, s, docket, block, json!({ "reason": reason, "block": block }), end)
+}
+
+/// `release_only`, with the release's own `data` (its `reason` and
+/// `block`, and what more the caller says, such as `via: "share"`, M1-D2
+/// round 2's T4).
+pub fn release_with(tx: &mut Tx<'_>, s: &mut Signer<'_>, docket: &str, block: &str, release: Value, end: TrackerEnd<'_>) -> Result<Released> {
     let mut out = Released::default();
     let c = tx.conn();
     let at = crate::time::now_ms();
@@ -108,7 +115,6 @@ pub fn release_only(tx: &mut Tx<'_>, s: &mut Signer<'_>, docket: &str, block: &s
         )),
         None => None,
     };
-    let release = json!({ "reason": reason, "block": block });
     if let Some((b, run, a)) = bound
         && a.kind.tracker_owned()
         && run.docket == docket

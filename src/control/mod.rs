@@ -14,12 +14,16 @@
 //! - `embedded`: the control plane and its own worker in one `wh serve`:
 //!   `worker::Admit` and the embedded `ControlLink` (§8.1).
 //! - `normalize`: what a caller sent, as the `RunSpec` that's stored (§3.2).
+//! - `liveness`: the stall sweep and its quarantine (§4.6, V8).
+//! - `api`: the owner API v1, `/api/v1/runs*` and `/api/v1/workers*` (§9).
 
 pub mod accept;
 pub mod admit;
 pub mod agent_tx;
+pub mod api;
 pub mod dispatch;
 pub mod embedded;
+pub mod liveness;
 pub mod normalize;
 pub mod record_outbox;
 pub mod store;
