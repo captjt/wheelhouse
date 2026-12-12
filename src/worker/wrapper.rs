@@ -52,8 +52,17 @@ pub const MESSAGE: &str = "Waiting for Wheelhouse to start this agent";
 
 /// `wh __activate …`, when `main` sees it first: its exit status.
 pub fn run_if_asked() -> Option<i32> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    (args.first().map(String::as_str) == Some(SUBCOMMAND)).then(|| run(&args[1..]))
+    // Never `std::env::args`: it panics on a word that isn't UTF-8, and
+    // this runs first for every `wh` command (C9).
+    asked(std::env::args_os().skip(1)).map(|rest| run(&rest))
+}
+
+/// The wrapper's own words, when the first is `__activate`.
+fn asked(mut args: impl Iterator<Item = std::ffi::OsString>) -> Option<Vec<String>> {
+    if args.next()? != SUBCOMMAND {
+        return None;
+    }
+    Some(args.map(|a| a.to_string_lossy().into_owned()).collect())
 }
 
 struct Args {
@@ -100,11 +109,15 @@ pub fn run(args: &[String]) -> i32 {
     say(MESSAGE);
     let started = Instant::now();
     let left = || BUDGET.saturating_sub(started.elapsed());
+    // Each call waits no longer than the budget has left (C11): a last poll
+    // that starts with a second left gives up with it, not 30 s later.
+    let within = |most: Duration| bounded(most, left());
     let body = json!({ "correlation": a.correlation, "block": block, "pid": std::process::id() });
     // Register, retrying while the socket is down (the worker restarting).
     let mut backoff = Duration::from_millis(200);
     loop {
-        match post(&a.socket, super::local::REGISTER, &body, Duration::from_secs(10)) {
+        let Some(wait) = within(Duration::from_secs(10)) else { return timeout() };
+        match post(&a.socket, super::local::REGISTER, &body, wait) {
             Ok((200, _)) => break,
             Ok((status, v)) if status == 409 || status == 410 || status == 404 => return nothing(&v),
             Ok(_) | Err(_) if left() > backoff => {
@@ -117,7 +130,8 @@ pub fn run(args: &[String]) -> i32 {
     let poll = json!({ "correlation": a.correlation });
     let mut backoff = Duration::from_millis(200);
     loop {
-        let launch = match post(&a.socket, super::local::ACTIVATE, &poll, POLL) {
+        let Some(wait) = within(POLL) else { return timeout() };
+        let launch = match post(&a.socket, super::local::ACTIVATE, &poll, wait) {
             Ok((200, v)) if super::local::is_wait(&v) => None,
             Ok((200, v)) => match serde_json::from_value::<Launch>(v) {
                 Ok(l) => Some(l),
@@ -168,6 +182,12 @@ pub fn run(args: &[String]) -> i32 {
         eprintln!("{why}");
         return EXIT_EXEC;
     }
+}
+
+/// How long one call may wait: `most`, or what the budget has left if
+/// that's less; `None` once it's spent.
+pub fn bounded(most: Duration, left: Duration) -> Option<Duration> {
+    Some(most.min(left)).filter(|d| !d.is_zero())
 }
 
 fn nothing(v: &Value) -> i32 {
@@ -260,6 +280,26 @@ mod tests {
         assert_eq!(String::from_utf8(B64.decode(pairs["msg"]).unwrap()).unwrap(), MESSAGE);
         assert!(r.len() < 4096 && pairs["title"].len() <= 256, "within the protocol's limits");
         assert_eq!(CLEAR, "\x1b]7501;state=clear:id=wh\x1b\\");
+    }
+
+    /// C11: a call never waits past what the budget has left.
+    #[test]
+    fn a_call_waits_no_longer_than_the_budget_left() {
+        let s = Duration::from_secs;
+        assert_eq!(bounded(s(30), s(120)), Some(s(30)));
+        assert_eq!(bounded(s(30), Duration::from_millis(1500)), Some(Duration::from_millis(1500)));
+        assert_eq!(bounded(s(30), Duration::ZERO), None, "spent: no more calls");
+    }
+
+    /// C9: only `__activate` first; a word that isn't UTF-8 is never a panic.
+    #[test]
+    fn it_runs_only_when_asked_and_reads_any_word() {
+        use std::os::unix::ffi::OsStringExt;
+        let os = |v: &[&[u8]]| v.iter().map(|b| std::ffi::OsString::from_vec(b.to_vec())).collect::<Vec<_>>();
+        assert_eq!(asked(os(&[b"show", b"D-1"]).into_iter()), None);
+        assert_eq!(asked(os(&[b"\xff\xfe"]).into_iter()), None);
+        assert_eq!(asked(os(&[]).into_iter()), None);
+        assert_eq!(asked(os(&[b"__activate", b"--socket", b"/s\xff"]).into_iter()), Some(vec!["--socket".to_string(), "/s\u{fffd}".to_string()]));
     }
 
     #[test]
