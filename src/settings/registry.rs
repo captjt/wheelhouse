@@ -107,6 +107,7 @@ static KIND_TEXT_LINE: Kind = Kind::Text { multiline: false };
 static KIND_DIR: Kind = Kind::Path { dir: true };
 
 const RUNTIMES: &[&str] = &["rex", "herdr"];
+const REX_BACKENDS: &[&str] = &["cli", "auto", "api"];
 const UPDATE_MODES: &[&str] = &["merge", "rebase"];
 const PLAN_MODES: &[&str] = &["full", "summary", "off"];
 const POST_OVERRIDES: &[&str] = &["config", "ask", "auto"];
@@ -128,6 +129,31 @@ pub const REGISTRY: &[Setting] = &[
         access: Access::Edit,
         restart: false,
         env: Some("WH_RUNTIME"),
+    },
+    // ---- Fleet v2's worker (docs/fleet-v2.md §8) ----
+    Setting {
+        key: "execution.register_deadline",
+        store: Store::Settings,
+        kind: Kind::Duration { min_s: 10, max_s: 600 },
+        default: Some("60"),
+        label: "Wrapper register deadline",
+        help: "How long a run's new pane has for its wrapper to start and register with this Mac's worker, in seconds. Past it, the worker closes the pane and that try of the run ends not started (docs/fleet-v2.md §8.3).",
+        section: "Agents",
+        access: Access::Edit,
+        restart: true,
+        env: None,
+    },
+    Setting {
+        key: "execution.rex",
+        store: Store::Settings,
+        kind: Kind::Choice(REX_BACKENDS),
+        default: Some("\"cli\""),
+        label: "Worker drives Rex by",
+        help: "How this Mac's worker drives Rex: cli, the rex command. auto and api (Rex's own API) come in a later build; until then they use the command too (docs/fleet-v2.md §8.8).",
+        section: "Agents",
+        access: Access::Edit,
+        restart: true,
+        env: None,
     },
     Setting {
         key: "prices",
@@ -2836,8 +2862,53 @@ fn insert_path(root: &mut serde_json::Map<String, Value>, path: &[String], val: 
     }
 }
 
+/// The worker's settings (docs/fleet-v2.md §8.3, §8.8), from what
+/// Settings set: `execution.register_deadline` and `execution.rex`, each
+/// its default when unset or not one this build takes.
+#[allow(dead_code)] // `worker::boot` reads it once its line lands (M1-E's report, Lines for other owners).
+pub fn worker_settings_from(set: &Value) -> (std::time::Duration, crate::worker::rex::RexSetting) {
+    let value = |key: &str| {
+        let s = REGISTRY.iter().find(|s| s.key == key).expect("a registered key");
+        let mut cur = Some(set);
+        for seg in key.split('.') {
+            cur = cur.and_then(|c| c.get(seg));
+        }
+        cur.filter(|v| s.kind.validate(key, v).is_ok()).cloned().or_else(|| s.default_value()).unwrap_or(Value::Null)
+    };
+    let deadline = std::time::Duration::from_secs(value("execution.register_deadline").as_u64().unwrap_or(crate::execution::transition::REGISTER_DEADLINE_MS / 1000));
+    let rex = match value("execution.rex").as_str() {
+        Some("auto") => crate::worker::rex::RexSetting::Auto,
+        Some("api") => crate::worker::rex::RexSetting::Api,
+        _ => crate::worker::rex::RexSetting::Cli,
+    };
+    (deadline, rex)
+}
+
+/// `worker_settings_from` on settings.json as it is now.
+#[allow(dead_code)] // As above.
+pub fn worker_settings() -> (std::time::Duration, crate::worker::rex::RexSetting) {
+    worker_settings_from(&super::load().unwrap_or_default())
+}
+
 #[cfg(test)]
 mod tests {
+    /// The worker's two keys (M1-C's report): their defaults are the
+    /// contract's (60 s, the CLI); a value Settings saved is taken; one
+    /// this build doesn't take is its default.
+    #[test]
+    fn the_workers_settings_have_the_contracts_defaults() {
+        use crate::worker::rex::RexSetting;
+        use std::time::Duration;
+        assert_eq!(worker_settings_from(&json!({})), (Duration::from_secs(60), RexSetting::Cli));
+        assert_eq!(worker_settings_from(&json!({ "execution": { "register_deadline": 90, "rex": "auto" } })), (Duration::from_secs(90), RexSetting::Auto));
+        assert_eq!(worker_settings_from(&json!({ "execution": { "register_deadline": 1, "rex": "telnet" } })), (Duration::from_secs(60), RexSetting::Cli), "out of bounds");
+        assert_eq!(crate::execution::transition::REGISTER_DEADLINE_MS, 60_000, "§10.8's default");
+        for (key, v) in [("execution.register_deadline", json!(600)), ("execution.rex", json!("api"))] {
+            assert!(validate_patch(json!({ key.split('.').next().unwrap(): { key.split('.').nth(1).unwrap(): v } }).as_object().unwrap()).is_ok(), "{key}");
+        }
+        assert!(validate_patch(json!({ "execution": { "rex": "telnet" } }).as_object().unwrap()).is_err());
+    }
+
     use super::*;
     use std::collections::BTreeSet;
 
