@@ -32,6 +32,11 @@
 # block ids that fail.
 # A pane keeps the words it runs in "argv". Records are program
 # status records, each with the "owner" ({pid, name}) that reported it.
+# A new pane whose argv is Fleet v2's wrapper (`wh __activate`) in a world
+# that doesn't run argvs gets a played wrapper: it registers, is activated
+# and execs through the worker's socket, then shows the agent idle, never
+# running a real program (wrapper_pane_json, play_wrapper).
+# "play_wrapper": false leaves such a pane with nothing running in it.
 # "exec_argv": true makes a new pane really run its argv, with REX_BLOCK
 # and REX_SESSION set, so a program in it can call back (Fleet v2's
 # wrapper registers): the pane's "pid" is its process, "process" follows
@@ -220,6 +225,78 @@ follow_argv() { # session block
   disown $! 2>/dev/null || true
 }
 
+# Fleet v2's wrapper (`<wh> __activate --correlation C --socket S`) in a
+# world that doesn't run argvs: played here, so a scratch hub starts its
+# agents through its worker without running any real program. The pane
+# shows the wrapper (its process, a pid above any real one, and the OSC
+# 7501 record the real one reports) until the worker admits its exec, then
+# the agent, idle, with the agent's argv kept for a test to read and never
+# run. Refused, or past the real wrapper's 120 s, the pane closes, as it
+# does when the real one exits.
+wrapper_pane_json() { # block label cwd pid argv...
+  local b=$1 l=$2 c=$3 pid=$4 corr=""
+  shift 4
+  local name=${1##*/} i
+  for ((i = 1; i <= $#; i++)); do [ "${!i}" = --correlation ] && { i=$((i + 1)); corr=${!i}; }; done
+  jq -nc --arg b "$b" --arg l "$l" --arg c "$c" --arg n "$name" --argjson pid "$pid" --arg corr "$corr" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    --argjson argv "$(printf '%s\0' "$@" | jq -Rsc 'split("\u0000")[:-1]')" \
+    '{block_id: $b, label: $l, cwd: $c, process: $n, pid: $pid, argv: $argv,
+      records: [{id: "wh", app: "wh", effective_app: "wh", state: "working", title: $corr, msg: "Waiting for Wheelhouse to start this agent", updated_at: $at, owner: {pid: $pid, name: $n}}]}'
+}
+
+play_wrapper() { # session block pid argv...
+  play_wrapper_loop "$@" >/dev/null 2>&1 </dev/null &
+  disown $! 2>/dev/null || true
+}
+
+play_wrapper_loop() { # session block pid argv...
+  local sid=$1 b=$2 pid=$3 corr="" sock="" stage=register out code body launch="" deadline
+  shift 3
+  while [ $# -gt 0 ]; do
+    case $1 in --correlation) corr=$2; shift ;; --socket) sock=$2; shift ;; esac
+    shift
+  done
+  call() { # route body: the reply's body, then its status on a line of its own
+    curl -sS -m 30 --unix-socket "$sock" -H 'content-type: application/json' -X POST -d "$2" -w '\n%{http_code}' "http://localhost/worker/local/v1/$1" 2>/dev/null || printf '\n000'
+  }
+  close() {
+    edit '(.sessions[] | select(.session_id == $s) | .windows) |= [.[] | .blocks |= [.[] | select(.block_id != $b)] | select(.blocks | length > 0)]' --arg s "$sid" --arg b "$b" || true
+  }
+  deadline=$(($(date +%s) + 120))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    [ -e "$world" ] || return 0
+    case $stage in
+      register) out=$(call register "$(jq -nc --arg c "$corr" --arg b "$b" --argjson p "$pid" '{correlation: $c, block: $b, pid: $p}')") ;;
+      activate) out=$(call activate "$(jq -nc --arg c "$corr" '{correlation: $c}')") ;;
+      exec) out=$(call exec "$(jq -nc --arg c "$corr" '{correlation: $c, ok: true}')") ;;
+    esac
+    code=${out##*$'\n'}
+    body=${out%$'\n'*}
+    case "$stage:$code" in
+      register:200) stage=activate ;;
+      activate:200) [ "$(jq -r '.wait // false' <<<"$body" 2>/dev/null)" = true ] || { launch=$body; stage=exec; } ;;
+      exec:200)
+        local app
+        app=$(jq -r '.argv[0] // "claude"' <<<"$launch" 2>/dev/null || echo claude)
+        app=${app##*/}
+        edit '(.sessions[] | select(.session_id == $s) | .windows[].blocks[] | select(.block_id == $b)) |=
+          (.process = $n | .argv = ($l.argv // .argv) | .cwd = ($l.cwd // .cwd) | .records = [{state: "idle", app: (if $n == "claude" then "claude-code" else $n end), updated_at: $at}])' \
+          --arg s "$sid" --arg b "$b" --arg n "$app" --argjson l "$launch" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" || true
+        return 0
+        ;;
+      *:404 | *:409 | *:410) close; return 0 ;;
+      exec:*) stage=activate; sleep 0.3 ;;
+      *) sleep 0.3 ;;
+    esac
+  done
+  close
+}
+
+# Whether a new pane's argv is Fleet v2's wrapper (`<wh> __activate …`) to
+# play: unless the world says "play_wrapper": false (a pane where nothing
+# runs, as a test of a wrapper that never registers wants).
+is_wrapper() { [ "${2:-}" = __activate ] && [ "$(q '$w.play_wrapper != false')" = true ]; }
+
 # The reply is lost after the pane was made ("drop_create_reply").
 drop_reply() {
   if [ "$(q '$w.drop_create_reply // false')" = true ]; then
@@ -308,15 +385,20 @@ case "${1:-}" in
     # Named after its program until it's renamed, when renames fail.
     first=$label
     [ "$(q '$w.fail_rename // 0')" = 0 ] || first=claude
+    played=""
     if [ "$(q '$w.exec_argv // false')" = true ]; then
       start_argv "$sid" "$bid" "$cwd" "$@"
       pane=$(exec_pane_json "$bid" "$first" "$cwd" "$pane_pid" "$@")
+    elif is_wrapper "$@"; then
+      played=$((3000000 + RANDOM))
+      pane=$(wrapper_pane_json "$bid" "$first" "$cwd" "$played" "$@")
     else
       pane=$(pane_json "$bid" "$first" "$cwd" "$@")
     fi
     edit '.sessions += [{session_id: $s, label: $n, windows: [{window_id: $wi, label: $l, blocks: [$p]}]}]' \
       --arg s "$sid" --arg n "$name" --arg wi "$wid" --arg l "$label" --argjson p "$pane"
     [ "$(q '$w.exec_argv // false')" = true ] && follow_argv "$sid" "$bid"
+    [ -n "$played" ] && play_wrapper "$sid" "$bid" "$played" "$@"
     open_reply "$(jq -nc --arg s "$sid" --arg wi "$wid" --arg b "$bid" '{session_id: $s, initial_windows: [{window_id: $wi, block_ids: [$b]}]}')"
     ;;
   run)
@@ -331,9 +413,13 @@ case "${1:-}" in
     before_open
     n=$RANDOM
     bid="block:$label-$n"
+    played=""
     if [ "$(q '$w.exec_argv // false')" = true ]; then
       start_argv "$sid" "$bid" "$cwd" "$@"
       pane=$(exec_pane_json "$bid" "$label" "$cwd" "$pane_pid" "$@")
+    elif is_wrapper "$@"; then
+      played=$((3000000 + RANDOM))
+      pane=$(wrapper_pane_json "$bid" "$label" "$cwd" "$played" "$@")
     else
       pane=$(pane_json "$bid" "$label" "$cwd" "$@")
     fi
@@ -348,6 +434,7 @@ case "${1:-}" in
         --arg s "$sid" --arg wi "$wid" --arg l "$label" --argjson p "$pane"
     fi
     [ "$(q '$w.exec_argv // false')" = true ] && follow_argv "$sid" "$bid"
+    [ -n "$played" ] && play_wrapper "$sid" "$bid" "$played" "$@"
     open_reply "$(jq -nc --arg wi "$wid" --arg b "$bid" '{window_id: $wi, block_ids: [$b]}')"
     ;;
   window)

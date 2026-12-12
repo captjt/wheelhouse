@@ -272,7 +272,7 @@ for how in bad lost late unread; do
       ;;
   esac
   set_studio_world 'del(.hosts.studio.open_reply)'
-  [ "$(tail -1 <<<"$r")" = 400 ] && grep -q 'stays open: its agent may have started' <<<"$r" || fail "an unknown start ($how) wasn't said: $r"
+  [ "$(tail -1 <<<"$r")" = 502 ] && grep -q 'stays open: its agent may have started' <<<"$r" && grep -q '"code":"outcome_unknown"' <<<"$r" || fail "an unknown start ($how) wasn't said: $r"
   [ "$(panes)" = $((p0 + 1)) ] && [ "$(told "Reply $how")" = 1 ] && [ -n "$b" ] || fail "the stand-in didn't make the pane ($how): $p0 -> $(panes)"
   D_UNK=$(state | jq -r --arg t "Reply $how" '[.dockets[] | select(.title == $t)][0].id')
   unknown_note='[.entries[] | select(.kind == "note" and .data.start == "unknown")]'

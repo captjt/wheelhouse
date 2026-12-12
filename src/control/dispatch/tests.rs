@@ -263,6 +263,28 @@ async fn a_start_runs_the_real_wrapper_and_claims_once() {
     assert_eq!(kinds(&h.shared.lock(), &d).iter().filter(|k| *k == "claim").count(), 1);
 }
 
+/// The e2e suites' worlds don't run argvs: fake-rex plays the wrapper
+/// there (registers, is activated, execs through the worker's socket), so
+/// a scratch `wh serve` starts agents through its worker as a Mac does,
+/// and no real program runs. The pane shows the agent after, with the
+/// agent's argv for a test to read.
+#[tokio::test]
+async fn a_world_that_runs_nothing_gets_a_played_wrapper() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let h = Scratch::new("played", json!({ "exec_argv": false })).await;
+    let (status, v) = h.post_start(json!({ "app": "codex", "cwd": h.work, "prompt": "Write the changelog" }), None).await;
+    assert_eq!(status, 200, "{v}");
+    // Admitted first; the played wrapper's exec follows its 200.
+    h.until("the pane shows the agent", || h.world.blocks(None).first().is_some_and(|p| p["process"] == "codex")).await;
+    let panes = h.world.blocks(None);
+    assert_eq!(panes.len(), 1);
+    assert_eq!(panes[0]["records"][0]["app"].as_str(), Some("codex"));
+    assert_eq!(panes[0]["argv"], json!(["codex", "--", "Write the changelog"]));
+    assert!(h.ran().is_none(), "nothing ran");
+    let d = v["docket"].as_str().unwrap();
+    assert_eq!(kinds(&h.shared.lock(), d).iter().filter(|k| *k == "claim").count(), 1);
+}
+
 /// §7.2's refusals: 400 with today's words and a code, before any runtime
 /// call and with no run kept (T01, I04). A request ID that isn't one is
 /// `malformed`.
@@ -304,7 +326,7 @@ async fn the_route_refuses_with_todays_words_and_a_code() {
 #[tokio::test]
 async fn a_start_not_bound_in_time_is_502_outcome_unknown() {
     let _lock = crate::settings::ENV_LOCK.lock().await;
-    let h = Scratch::new("slow", json!({ "exec_argv": false })).await;
+    let h = Scratch::new("slow", json!({ "exec_argv": false, "play_wrapper": false })).await;
     let b = crate::control::normalize::Legacy { app: "claude".into(), cwd: h.work.to_string_lossy().into(), prompt: Some("Wait for me".into()), ..Default::default() };
     let e = crate::start::request_within(&h.shared, &b, Some(rid(REQ)), Duration::from_secs(3)).await.unwrap_err();
     assert_eq!((e.status, e.body["code"].as_str()), (502, Some("outcome_unknown")), "{}", e.body);

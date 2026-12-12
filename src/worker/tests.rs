@@ -393,7 +393,7 @@ async fn a_lost_create_reply_is_settled_by_the_wrappers_registration() {
 #[tokio::test]
 async fn with_no_wrapper_record_a_lost_create_stays_unknown() {
     let _lock = crate::settings::ENV_LOCK.lock().await;
-    let h = Harness::new("b5", json!({ "drop_create_reply": true, "exec_argv": false }), |_| {}).await;
+    let h = Harness::new("b5", json!({ "drop_create_reply": true, "exec_argv": false, "play_wrapper": false }), |_| {}).await;
     let s = h.start("D-10").await;
     for _ in 0..5 {
         h.w.sweep(Pass::Tick).await;
@@ -410,7 +410,7 @@ async fn with_no_wrapper_record_a_lost_create_stays_unknown() {
 #[tokio::test]
 async fn a_wrapper_that_never_registers_is_fenced_and_closed() {
     let _lock = crate::settings::ENV_LOCK.lock().await;
-    let h = Harness::new("v4", json!({ "exec_argv": false }), |s| s.register_deadline = Duration::from_secs(2)).await;
+    let h = Harness::new("v4", json!({ "exec_argv": false, "play_wrapper": false }), |s| s.register_deadline = Duration::from_secs(2)).await;
     let s = h.start("D-11").await;
     let l = h.launch(s.binding);
     let block = l.block().unwrap().to_string();
@@ -585,7 +585,7 @@ async fn a_duplicate_wrapper_gets_nothing() {
 #[tokio::test]
 async fn a_wrapper_rex_never_made_gets_nothing() {
     let _lock = crate::settings::ENV_LOCK.lock().await;
-    let h = Harness::new("nc", json!({ "exec_argv": false }), |_| {}).await;
+    let h = Harness::new("nc", json!({ "exec_argv": false, "play_wrapper": false }), |_| {}).await;
     let s = h.start("D-25").await;
     // Rex said it made nothing (as `rex_refused_create` reads it).
     h.w.tx(|t| t.set_create(s.binding, 1, &CreateOutcome::NotCreated { why: "Error: no Rex server is running".into() })).unwrap();
