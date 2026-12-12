@@ -351,19 +351,19 @@ impl Mirror {
                 if link.is_some() && read { Seen::Gone } else { Seen::Unknown }
             }
             None if self.gone.contains(block) => Seen::Gone,
-            None => match link {
-                Some(l) if l.coverage != Coverage::Failed && self.layout_read(block) => Seen::Gone,
-                _ => Seen::Unknown,
-            },
+            None => {
+                let k = crate::runtime::of(block);
+                let server = if k == Kind::Rex { crate::runtime::rex::host_of(block) } else { None };
+                if link.is_some() && self.layout_read_on(k, server.as_deref()) { Seen::Gone } else { Seen::Unknown }
+            }
         }
     }
 
-    /// Whether every session on the server of pane `block` had its layout
-    /// read, so a pane missing from them all isn't there.
-    fn layout_read(&self, block: &str) -> bool {
-        let k = crate::runtime::of(block);
-        let server = if k == Kind::Rex { crate::runtime::rex::host_of(block) } else { None };
-        !self.sessions.values().any(|s| on_server(s.runtime, s.host.as_deref(), k, server.as_deref()) && s.coverage == Coverage::Failed)
+    /// Whether runtime `k`'s server `server` is followed with its session
+    /// list and every session's layout read, so a pane missing from them
+    /// all isn't there.
+    pub fn layout_read_on(&self, k: Kind, server: Option<&str>) -> bool {
+        self.coverage_on(k, server) != Coverage::Failed && !self.sessions.values().any(|s| on_server(s.runtime, s.host.as_deref(), k, server) && s.coverage == Coverage::Failed)
     }
 
     /// How much of runtime `k`'s server `server` the mirror covers now,

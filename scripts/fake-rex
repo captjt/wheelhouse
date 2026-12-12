@@ -17,8 +17,9 @@
 # ends the event stream, as a server restart does; "fail_open": true makes
 # opening a session or a pane fail, as a server that goes away mid-start.
 # Reads that fail alone, the rest answering: "fail_view" (a session's
-# session.view) and "fail_status" (a pane's program_status), each true for
-# every one or a list of the session or block ids that fail.
+# session.view), "fail_status" (a pane's program_status) and "fail_process"
+# (a pane's process), each true for every one or a list of the session or
+# block ids that fail.
 # A pane keeps the words it runs in "argv". Records are program
 # status records. Each of "hosts" is another Rex server, reached with -S:
 # what's read and written then is that host's part, and its "endpoints" are
@@ -245,7 +246,13 @@ case "${1:-}" in
         fi
         block "$4" "$6" '{records: .records}'
         ;;
-      process) block "$4" "$6" '{foreground: {name: .process, cwd: .cwd}, home: $w.home}' ;;
+      process)
+        if faulty fail_process "$6"; then
+          echo "rex: the pane has no process" >&2
+          exit 1
+        fi
+        block "$4" "$6" '{foreground: {name: .process, cwd: .cwd}, home: $w.home}'
+        ;;
       pwd) block "$4" "$6" '{pwd: ("file://localhost" + .cwd)}' ;;
       list_dir)
         # Real folders under this server's home, never hidden ones.
