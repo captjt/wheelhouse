@@ -711,7 +711,7 @@ mod tests {
         let world = dir.0.join("world.json");
         let host = "m0-gone";
         let shared = Shared::new(crate::hub::test_core());
-        shared.lock().mirror.host_links.insert(host.into(), crate::mirror::Link { connected: true, error: None, installed: true });
+        shared.lock().mirror.set_host_link(host, true, None);
         let (prev_rex, prev_world) = (std::env::var_os("WH_REX"), std::env::var_os("WH_WORLD"));
         unsafe {
             std::env::set_var("WH_REX", std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/fake-rex"));
