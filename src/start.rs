@@ -3,6 +3,14 @@
 //! with your prompt. The docket comes
 //! first, and the pane is named after it (`wheelhouse/D-12`), so others can
 //! message it.
+//!
+//! Since Fleet v2's M1 (docs/fleet-v2.md §7.2), [`start`] is an adapter: the
+//! legacy body becomes a normalized run (vector A), `control::dispatch`
+//! accepts and places it, and the answer waits for its pane with
+//! `until_bound`. A start on this Mac runs through the embedded worker and
+//! its wrapper; one on a Rex host (`rex:<h>`) is a basic placement the hub
+//! drives itself ([`basic`]). A Herdr start, a start on a shared docket, and
+//! any start on a hub with no worker keep M0's body, [`legacy`] (N9).
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -114,7 +122,10 @@ fn admits(core: &crate::hub::Core, docket: &str) -> Result<()> {
 /// ([`Starting`]). Its pane's opening in Rex then has three outcomes (`runtime::open`):
 /// created, and the pane goes on the record; not created, and a docket made
 /// for it is dropped; or unknown, and the docket stays open, saying so.
-pub async fn start(shared: &Shared, app: &str, cwd: &str, prompt: Option<&str>, title: Option<&str>, docket: Option<&str>, host: Option<&str>) -> Result<Value> {
+///
+/// M0's start, kept for what stays outside the run model (§7.2, N9): Herdr
+/// hosts and Herdr Macs, shared dockets, and a hub with no worker.
+pub async fn legacy(shared: &Shared, app: &str, cwd: &str, prompt: Option<&str>, title: Option<&str>, docket: Option<&str>, host: Option<&str>) -> Result<Value> {
     let (bin, app) = program(app)?;
     let host = crate::hosts::Host::parse(host.unwrap_or(""))?;
     // An existing docket this Mac can't start an agent on: said before any
@@ -218,7 +229,7 @@ async fn open(host: &Host, bin: &str, app: &str, session: Option<&str>, name: &s
                 // from one multiplexer never confuses hooks inside the other.
                 let unset: &[&str] = match rt.kind() {
                     crate::runtime::Kind::Herdr => &["REX_BLOCK", "REX_SESSION", "REX_CLIENT", "REX_SERVER"],
-                    crate::runtime::Kind::Rex => &["HC_TERMINAL_ID", "HC_SCOPE", "HC_TERMINAL_SOCKET"],
+                    crate::runtime::Kind::Rex => &REX_UNSET,
                 };
                 for k in unset {
                     v.push("-u".into());
@@ -430,8 +441,13 @@ fn remote_argv(bin: &str) -> Vec<String> {
 
 const REMOTE_SH: &str = r#"exec "${SHELL:-/bin/sh}" -i -l -c 'exec "$@"' sh "$@""#;
 
+/// Herdr's pane variables, unset in a Rex pane's agent, so a leaked
+/// environment from one multiplexer never confuses hooks inside the other
+/// (a dispatched run's `Launch.unset`, too).
+pub const REX_UNSET: [&str; 3] = ["HC_TERMINAL_ID", "HC_SCOPE", "HC_TERMINAL_SOCKET"];
+
 /// The words after the program that give it its first prompt.
-fn prompt_args(app: &str, p: &str) -> Vec<String> {
+pub(crate) fn prompt_args(app: &str, p: &str) -> Vec<String> {
     match app {
         // agy's `-i` takes the next word: a prompt that starts with `-`
         // gets a space first, so it's never read as a flag.
@@ -452,6 +468,530 @@ fn pane_name(core: &crate::hub::Core, docket: &str) -> String {
         return docket.to_string();
     }
     (2..).map(|i| format!("{docket}-{i}")).find(|n| !taken(n)).unwrap_or_else(|| docket.to_string())
+}
+
+// ---- The start route as an adapter (docs/fleet-v2.md §7.2) ------------------------
+
+/// How long the legacy route waits for the agent's pane (§7.2): longer than
+/// Rex may take to open one (30 s), under `wh start`'s own 45 s.
+pub const START_WAIT: std::time::Duration = std::time::Duration::from_secs(44);
+
+/// The legacy route's answer when it isn't a 200: its status and body.
+/// Refusals are 400 `{error, code}`; an outcome that isn't known is 502
+/// `{error, code: "outcome_unknown", docket, run, request_id}`, never an
+/// invented pane.
+#[derive(Clone, Debug)]
+pub struct Answer {
+    pub status: u16,
+    pub body: Value,
+}
+
+impl std::fmt::Display for Answer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.body["error"].as_str().unwrap_or("the start failed"))
+    }
+}
+
+impl std::error::Error for Answer {}
+
+impl Answer {
+    /// 400 with today's words and a code. The route's words have no full stop.
+    fn coded(code: &str, error: impl std::fmt::Display) -> Answer {
+        let error = error.to_string();
+        Answer { status: 400, body: json!({ "error": error.trim_end_matches('.'), "code": code }) }
+    }
+
+    /// A refusal the control plane gave, as the route says it: 400.
+    fn refused(e: crate::execution::codes::ApiError) -> Answer {
+        let mut a = Answer::coded(&crate::control::store::word(&e.code), &e.message);
+        if let Some(d) = e.docket {
+            a.body["docket"] = Value::String(d);
+        }
+        if let Some(r) = e.run {
+            a.body["run"] = Value::String(r.hex());
+        }
+        a
+    }
+
+    /// M0's error, as today: 400 `{error}`.
+    fn plain(e: anyhow::Error) -> Answer {
+        Answer { status: 400, body: json!({ "error": format!("{e:#}") }) }
+    }
+}
+
+/// `POST /api/agents/start` with no request ID: the server makes one, so
+/// separate requests never replay each other (WH-FLEET §4). For in-process
+/// callers; the route itself passes the caller's request ID to [`request`].
+#[cfg_attr(not(test), allow(dead_code))]
+pub async fn start(shared: &Shared, app: &str, cwd: &str, prompt: Option<&str>, title: Option<&str>, docket: Option<&str>, host: Option<&str>) -> Result<Value> {
+    let b = crate::control::normalize::Legacy {
+        app: app.into(),
+        cwd: cwd.into(),
+        prompt: prompt.map(str::to_string),
+        title: title.map(str::to_string),
+        docket: docket.map(str::to_string),
+        host: host.map(str::to_string),
+    };
+    request(shared, &b, None).await.map_err(anyhow::Error::new)
+}
+
+/// The start route (§7.2): the legacy body as a run, through the one
+/// dispatcher, and back as today's answer once its pane is bound.
+///
+/// What can refuse it is checked before any runtime call, as M0 does (T01):
+/// the app, the docket (open, not held, written here), the host's link, the
+/// folder. Then the run is normalized (vector A, the folder canonicalized
+/// outside the hub lock, S6), accepted and placed, and the answer waits up
+/// to [`START_WAIT`] for it: 200 with today's `{docket, block, pane,
+/// others}` plus `run`, `attempt` and `request_id`; 400 `{error, code}`;
+/// 502 `outcome_unknown` when the runtime's answer isn't known or the pane
+/// isn't there in time. A replay of `request` answers for the same run.
+/// The docket's M0 ticket ([`Starting`]) is held until the answer, so a pen
+/// move waits for it as before.
+pub async fn request(shared: &Shared, b: &crate::control::normalize::Legacy, request: Option<crate::execution::ids::RequestId>) -> std::result::Result<Value, Answer> {
+    request_within(shared, b, request, START_WAIT).await
+}
+
+/// `request`, waiting up to `wait` for the pane.
+pub(crate) async fn request_within(
+    shared: &Shared,
+    b: &crate::control::normalize::Legacy,
+    request: Option<crate::execution::ids::RequestId>,
+    wait: std::time::Duration,
+) -> std::result::Result<Value, Answer> {
+    use crate::control::dispatch::{self, Origin, PolicyInput, Submitter};
+    use crate::execution::codes::ErrorCode;
+    program(&b.app).map_err(|e| Answer::coded("invalid_spec", format!("{e:#}")))?;
+    let host = Host::parse(b.host.as_deref().unwrap_or("")).map_err(|e| Answer::coded("invalid_spec", format!("{e:#}")))?;
+    let docket = b.docket.as_deref().map(str::trim).filter(|d| !d.is_empty());
+    // Outside the run model (§7.2, N9): Herdr, a shared docket, and a hub
+    // with no worker, which runs as it did before M1.
+    let herdr_here = host == Host::Local && crate::runtime::spawn_kind() == crate::runtime::Kind::Herdr;
+    let outside = {
+        let core = shared.lock();
+        matches!(host, Host::Herdr(_))
+            || herdr_here
+            || docket.is_some_and(|d| core.team.as_ref().is_some_and(|t| t.shares(d) || t.aliases.contains_key(d)))
+            || core.runs.worker.is_none()
+    };
+    if outside {
+        return legacy(shared, &b.app, &b.cwd, b.prompt.as_deref(), b.title.as_deref(), docket, b.host.as_deref()).await.map_err(Answer::plain);
+    }
+    // Before any runtime call (T01): the docket, then the host.
+    if let Some(d) = docket {
+        precheck(&shared.lock(), d).map_err(Answer::refused)?;
+    }
+    if let Host::Rex(h) = &host {
+        let link = shared.lock().mirror.host_links.get(h).cloned();
+        match link {
+            Some(l) if l.connected => {}
+            Some(l) => {
+                return Err(Answer::coded(
+                    "unavailable",
+                    format!("{h} isn't reached now{}: start it on another host, or once it's back", l.error.map(|e| format!(" ({e})")).unwrap_or_default()),
+                ));
+            }
+            None => {
+                return Err(Answer::coded(
+                    "unavailable",
+                    format!("{h} isn't followed yet: if it's in `rex hosts`, Wheelhouse is still connecting to it, so try again in a moment"),
+                ));
+            }
+        }
+    }
+    let mut hosts = std::collections::BTreeMap::new();
+    let cwd = match &host {
+        Host::Local => {
+            let cwd = expand(&b.cwd);
+            if !std::path::Path::new(&cwd).is_dir() {
+                return Err(Answer::coded("invalid_spec", format!("{cwd} isn't a folder on this Mac")));
+            }
+            cwd
+        }
+        remote => {
+            let abs = crate::hosts::resolve(remote, &b.cwd).await.map_err(Answer::plain)?;
+            if let Some(id) = host_id(remote).await {
+                hosts.insert(remote.id(), id);
+            }
+            abs
+        }
+    };
+    let body = crate::control::normalize::Legacy { cwd, docket: docket.map(str::to_string), ..b.clone() };
+    let worker = shared.lock().runs.embedded();
+    let spec = crate::control::normalize::legacy(&body, &crate::control::normalize::Ctx::here(worker)).map_err(Answer::refused)?;
+    let request = request.unwrap_or_else(|| crate::execution::ids::RequestId(crate::control::store::new_id()));
+    let (acc, ticket) = {
+        let mut core = shared.lock();
+        let acc = dispatch::submit_in(&mut core, &Submitter::Owner, request, spec, None, Origin::Start, PolicyInput::start(), &hosts).map_err(|e| match e.code {
+            ErrorCode::RuntimeEnrolled => Answer { status: 409, body: json!({ "error": e.message, "code": "runtime_enrolled" }) },
+            _ => Answer::refused(e),
+        })?;
+        let ticket = core.starting.begin(&acc.docket);
+        (acc, ticket)
+    };
+    let bound = dispatch::until_bound(shared, acc.run, wait).await;
+    let mut core = shared.lock();
+    drop(ticket);
+    let ids = |mut v: Value| {
+        v["docket"] = Value::String(acc.docket.clone());
+        v["run"] = Value::String(acc.run.hex());
+        v["request_id"] = Value::String(request.hex());
+        v
+    };
+    let unknown = |error: String| Answer { status: 502, body: ids(json!({ "error": error, "code": "outcome_unknown", "alias": acc.alias })) };
+    match bound {
+        dispatch::Bound::Running { binding, created } => {
+            let others = core
+                .store
+                .state(&acc.docket)
+                .ok()
+                .flatten()
+                .map_or(0, |st| st.agents_on().filter(|a| a.agent.block != created.block_id && agents::live(&core, &a.agent.block).is_some()).count());
+            Ok(ids(json!({ "block": created.block_id, "pane": format!("{SESSION}/{}", binding.label), "others": others, "attempt": binding.attempt.n })))
+        }
+        dispatch::Bound::Ended(end) => {
+            let why = core.runs.take_why(acc.run).unwrap_or_else(|| format!("its agent didn't start ({})", crate::control::store::word(&end.reason).replace('_', " ")));
+            Err(Answer { status: 400, body: ids(json!({ "error": why, "code": crate::control::store::word(&end.reason) })) })
+        }
+        dispatch::Bound::Unknown { .. } => {
+            let why = core.runs.take_why(acc.run).unwrap_or_else(|| "the runtime didn't say whether it opened the pane".into());
+            Err(unknown(format!("{} stays open: its agent may have started: {why}. Look before starting another: wh run show {}", acc.docket, acc.alias)))
+        }
+        dispatch::Bound::Waiting { status, .. } => Err(unknown(format!(
+            "{}'s agent wasn't running in {} s ({}): it may still start. Look before starting another: wh run show {}",
+            acc.docket,
+            wait.as_secs(),
+            crate::control::store::word(&status),
+            acc.alias
+        ))),
+    }
+}
+
+/// `admits`, with the control plane's codes (§7.2's refusals): this hub
+/// writes the docket (its own, or its pen is here), and it's open and not
+/// on hold. Said in M0's words.
+#[allow(clippy::result_large_err)]
+fn precheck(core: &crate::hub::Core, docket: &str) -> std::result::Result<(), crate::execution::codes::ApiError> {
+    use crate::control::accept::api_error;
+    use crate::execution::codes::ErrorCode;
+    let on = |code, msg: String| {
+        let mut e = api_error(code, msg);
+        e.docket = Some(docket.to_string());
+        e
+    };
+    let st = match core.store.state(docket) {
+        Ok(Some(st)) => st,
+        Ok(None) => return Err(on(ErrorCode::NotFound, format!("no docket {docket}"))),
+        Err(e) => return Err(on(ErrorCode::Unavailable, format!("{e:#}"))),
+    };
+    if let Some(why) = core.unwritable(docket) {
+        return Err(match core.pen_away(docket) {
+            Some(holder) => on(
+                ErrorCode::DocketNotWritable,
+                format!("{docket} is written on {holder} now, and this Mac holds a copy: start its agent on {holder}, or ask {holder} for the pen first (wh pen ask {docket})"),
+            ),
+            None => on(ErrorCode::DocketNotWritable, why),
+        });
+    }
+    if !st.is_open() {
+        return Err(on(ErrorCode::DocketClosed, format!("{docket} is {}: reopen it first", st.status.replace('_', " "))));
+    }
+    if let Some(h) = &st.hold {
+        return Err(on(ErrorCode::DocketHeld, format!("{docket} is on hold ({h}): resume it first")));
+    }
+    Ok(())
+}
+
+/// A Rex host's installation id (`host_id`), from `rex hosts list`: what a
+/// basic binding names (N7), and what S10 compares with enrolled workers'.
+pub async fn host_id(host: &Host) -> Option<String> {
+    let Host::Rex(label) = host else { return None };
+    let hosts = crate::runtime::rex::Rex::default().hosts().await.ok()?;
+    let entry = hosts.iter().find(|h| crate::runtime::rex::host_label(h) == Some(label.as_str()))?;
+    let id = entry["host_id"].as_str().or_else(|| entry["host"]["host_id"].as_str())?;
+    (!id.is_empty()).then(|| id.to_string())
+}
+
+// ---- A basic placement (A30, A31, A31n, A31u) ----------------------------------------
+
+/// What a basic attempt's create needs, read under the hub lock.
+struct Basic {
+    attempt: crate::execution::ids::AttemptRef,
+    docket: String,
+    host: Host,
+    bin: &'static str,
+    app: &'static str,
+    session: Option<String>,
+    pane: String,
+    cwd: String,
+    shown: String,
+    prompt: Option<String>,
+    sent: String,
+    /// The host's Rex `host_id`, or its `rex:<label>` when Rex didn't say.
+    instance: String,
+}
+
+fn basic_plan(core: &crate::hub::Core, a: crate::execution::ids::AttemptRef) -> Result<Option<Basic>> {
+    use crate::control::store as cs;
+    let c = core.store.conn();
+    let (Some(run), Some(at)) = (cs::run(c, a.run)?, cs::attempt(c, a)?) else { return Ok(None) };
+    if at.phase != crate::execution::state::AttemptPhase::Starting || at.kind != crate::execution::transition::AttemptKind::Basic {
+        return Ok(None);
+    }
+    let spec = run.spec()?;
+    let policy = run.policy();
+    let crate::execution::spec::Placement::Basic { host } = &spec.placement else { return Ok(None) };
+    let host = Host::parse(host)?;
+    let (bin, app) = program(&cs::word(&spec.agent.app))?;
+    let cwd = match &spec.workspace {
+        crate::execution::spec::WorkspaceSpec::Folder { path } => path.clone(),
+        crate::execution::spec::WorkspaceSpec::Git { .. } => bail!("a basic host takes a folder"),
+    };
+    let docket = run.docket.clone();
+    let session = core
+        .mirror
+        .sessions
+        .values()
+        .find(|s| s.runtime == crate::runtime::Kind::Rex && s.label == SESSION && s.host.as_deref() == host_of_session(&host))
+        .map(|s| s.session_id.clone());
+    let prompt = spec.prompt.as_ref().map(|p| p.text.clone()).filter(|p| !p.is_empty());
+    let brief = crate::brief::elsewhere(core, &docket, None).unwrap_or_else(|e| {
+        say!("{docket}: the brief for an agent on {}: {e:#}", crate::hosts::host_name(&host));
+        format!("# {docket}\n\n(Wheelhouse couldn't put its brief together: ask the user for it.)\n")
+    });
+    let sent = prompt_elsewhere(prompt.as_deref(), &docket, &crate::hosts::host_name(&host), &brief);
+    let instance = policy.rest.get("instance").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| host.id());
+    Ok(Some(Basic { attempt: a, pane: pane_name(core, &docket), docket, host, bin, app, session, cwd, shown: policy.shown.unwrap_or_default(), prompt, sent, instance }))
+}
+
+/// A basic attempt's create (A30's follow-up): the hub opens the agent on
+/// its Rex host as M0 does, with its brief in the prompt (no `wh` there),
+/// and commits M0's outcome as A31 (created: the binding live, the claim),
+/// A31n (not created: ended, a docket made for it dropped) or A31u
+/// (unknown: the docket stays open, noted, and the tracker adopts the pane
+/// by its label if it turns up, A31a). It runs as a task of its own, so a
+/// caller that goes away doesn't cut it short.
+pub(crate) async fn basic(shared: Shared, a: crate::execution::ids::AttemptRef) {
+    let plan = {
+        let core = shared.lock();
+        basic_plan(&core, a)
+    };
+    let plan = match plan {
+        Ok(Some(p)) => p,
+        Ok(None) => return,
+        Err(e) => {
+            say!("runs: the basic attempt {a} can't start: {e:#}");
+            settle_basic_failed(&shared, a, &format!("{e:#}"));
+            return;
+        }
+    };
+    // S10 again, from what Rex says now: one driver per Rex.
+    if let Some(id) = host_id(&plan.host).await {
+        let enrolled = {
+            let core = shared.lock();
+            crate::control::dispatch::snapshot(core.store.conn()).ok().is_some_and(|s| s.runtimes.contains_key(&id))
+        };
+        if enrolled {
+            settle_basic_failed(&shared, a, &format!("{}'s Rex is an enrolled worker's: one driver per Rex", plan.host.id()));
+            return;
+        }
+    }
+    let opened = open(&plan.host, plan.bin, plan.app, plan.session.as_deref(), &plan.pane, &plan.cwd, Some(&plan.sent)).await;
+    settle_basic(&shared, &plan, opened);
+}
+
+/// A31n without a create: what stopped it before the runtime was asked.
+fn settle_basic_failed(shared: &Shared, a: crate::execution::ids::AttemptRef, why: &str) {
+    use crate::control::{admit, store as cs};
+    use crate::execution::transition::{self as tr, Actor, Event};
+    let mut core = shared.lock();
+    let res = core.commit(&[Who::Hub], |tx, s| {
+        let (Some(run), Some(at)) = (cs::run(tx.conn(), a.run)?, cs::attempt(tx.conn(), a)?) else { return Ok(()) };
+        if let Ok(step) = tr::step(&at.attempt(), &Event::BasicNotCreated, Actor::Control) {
+            let end = admit::End::new(crate::execution::codes::Outcome::NotStarted, crate::execution::codes::ReasonCode::NotCreated);
+            admit::apply(tx, s, &run, &at, step, admit::Effects { end: Some(end), ..Default::default() })?;
+        }
+        Ok(())
+    });
+    if let Err(e) = res {
+        say!("runs: ending the basic attempt {a}: {e:#}");
+    }
+    core.runs.set_why(a.run, why.to_string());
+    core.runs.changed(a.run);
+    core.runs.wake();
+}
+
+/// What a basic create's commit leaves to do.
+enum Settled {
+    /// A31: on the record; the tracker follows it now.
+    Running,
+    /// Canceled or ended while it opened: its pane closes.
+    Close,
+}
+
+/// Commit what the basic create came to (A31, A31n, A31u), as M0's
+/// `settle` does for the pane, the record and the tracker.
+fn settle_basic(shared: &Shared, p: &Basic, opened: Result<crate::runtime::Created>) {
+    use crate::control::{admit, agent_tx, record_outbox, store as cs};
+    use crate::execution::binding::BindingState;
+    use crate::execution::codes::{Outcome, ReasonCode};
+    use crate::execution::state::AttemptPhase;
+    use crate::execution::transition::{self as tr, Actor, Event};
+    let mut core = shared.lock();
+    let docket = p.docket.as_str();
+    let place = format!("{SESSION}/{} on {}", p.pane, p.host.id());
+    match opened {
+        Ok(created) => {
+            let agent =
+                AgentRef { app: p.app.into(), host: p.host.id(), block: created.block_id.clone(), rex_session: SESSION.into(), pane: p.pane.clone(), cwd: Some(p.shown.clone()) };
+            // The runtime may have shown the new pane to the mirror first,
+            // and it got a docket of its own: it goes, for this one.
+            let stray = core.agents.by_block.get(&created.block_id).map(|t| t.docket.clone()).filter(|d| d != docket);
+            let res = core.commit(&[Who::Hub, Who::Owner], |tx, s| {
+                let c = tx.conn();
+                let (Some(run), Some(a)) = (cs::run(c, p.attempt.run)?, cs::attempt(c, p.attempt)?) else { return Ok(Settled::Close) };
+                let binding = crate::execution::ids::BindingId(cs::new_id());
+                let bind = |c: &rusqlite::Connection| {
+                    cs::insert_binding(
+                        c,
+                        &cs::NewBinding {
+                            binding_id: binding,
+                            attempt: p.attempt,
+                            generation: 1,
+                            worker_id: a.worker_id.ok_or_else(|| anyhow::anyhow!("a basic attempt names the embedded worker"))?,
+                            instance: &p.instance,
+                            session: Some(&created.session_id),
+                            window: created.window_id.as_deref(),
+                            block: Some(&created.block_id),
+                            label: &p.pane,
+                            agent_session: None,
+                            activation: a.activation,
+                            correlation: None,
+                            state: BindingState::Pending,
+                            at: &crate::time::now_ms(),
+                        },
+                    )
+                };
+                match a.phase {
+                    AttemptPhase::Starting => {
+                        bind(c)?;
+                        if let Some(other) = &stray
+                            && s.writable(tx, other).is_ok()
+                        {
+                            let set = s.sign(tx, other, "set", &Who::Hub, None, json!({ "status": "dropped" }), Vec::new())?;
+                            tx.append_staged(&set)?;
+                            let rel = s.sign(
+                                tx,
+                                other,
+                                "release",
+                                &Who::Hub,
+                                None,
+                                json!({ "reason": format!("it's {docket}, started from Wheelhouse"), "block": created.block_id }),
+                                Vec::new(),
+                            )?;
+                            tx.append_staged(&rel)?;
+                        }
+                        let step = tr::step(&a.attempt(), &Event::BasicCreated, Actor::Control).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                        admit::apply(tx, s, &run, &a, step, admit::Effects { claim: Some(json!({ "source": "wheelhouse", "agent": agent })), ..Default::default() })?;
+                        // Closed or put on hold while it opened: it's still started, and the record says so.
+                        let changed = tx.state(docket)?.and_then(|st| match &st.hold {
+                            _ if !st.is_open() => Some(format!("was {} as it started", st.status.replace('_', " "))),
+                            Some(h) => Some(format!("was put on hold ({h}) as it started")),
+                            None => None,
+                        });
+                        if let Some(ch) = &changed {
+                            let n = s.sign(
+                                tx,
+                                docket,
+                                "note",
+                                &Who::Hub,
+                                Some(format!("{docket} {ch}: its agent is in {place}. Stop it if it shouldn't go on.")),
+                                json!({ "block": created.block_id }),
+                                Vec::new(),
+                            )?;
+                            tx.append_staged(&n)?;
+                        } else if tx.state(docket)?.is_some_and(|st| st.status == "todo") {
+                            let set = s.sign(tx, docket, "set", &Who::Hub, None, json!({ "status": "in_progress" }), Vec::new())?;
+                            tx.append_staged(&set)?;
+                        }
+                        if let Some(pr) = &p.prompt {
+                            let n =
+                                s.sign(tx, docket, "note", &Who::Owner, Some(pr.clone()), json!({ "via": "prompt", "from": "wheelhouse", "block": created.block_id }), Vec::new())?;
+                            tx.append_staged(&n)?;
+                        }
+                        Ok(Settled::Running)
+                    }
+                    // Canceled while it opened (A20): it never reached its
+                    // docket; the tracker's end, then its pane closes.
+                    AttemptPhase::Stopping => {
+                        bind(c)?;
+                        agent_tx::release_only(tx, s, docket, &created.block_id, "canceled", agent_tx::TrackerEnd::new(ReasonCode::CanceledByOwner))?;
+                        Ok(Settled::Close)
+                    }
+                    _ => Ok(Settled::Close),
+                }
+            });
+            match res {
+                Ok((Settled::Running, _)) => {
+                    agents::adopt(&mut core, docket, &agent, p.prompt.as_deref());
+                    core.live_changed();
+                }
+                Ok((Settled::Close, _)) => {
+                    let (session, block) = (created.session_id.clone(), created.block_id.clone());
+                    tokio::spawn(async move {
+                        if let Err(e) = crate::runtime::for_id(&block).close(&session, &block).await {
+                            say!("runs: closing {block}, whose run ended as it opened: {e:#}");
+                        }
+                    });
+                }
+                Err(e) => {
+                    // The docket's pen moved by force as it opened: the pane
+                    // keeps a docket this Mac writes, as M0 does.
+                    say!("{docket}: its agent started in {place} ({}), and it isn't on {docket}: {e:#}", created.block_id);
+                    core.runs.set_why(p.attempt.run, format!("{docket}'s agent started in {place}, but it isn't on {docket}: {e:#}"));
+                }
+            }
+        }
+        // The pane may be open, with its task: the docket stays, saying so,
+        // and nothing is opened again. The note says where it would be, so
+        // it joins the docket if it turns up (`agents::take_unknown`, A31a).
+        Err(e) if crate::runtime::maybe_created(&e) => {
+            let note = format!("Its agent may have started: {e:#}. Look for the pane {place} before starting another, and close {docket} if there's none.");
+            let data = json!({ "start": "unknown", "pane": place, "name": p.pane, "host": p.host.id(), "runtime": "rex", "app": p.app, "cwd": p.shown, "prompt": p.prompt });
+            let res = core.commit(&[Who::Hub], |tx, s| {
+                let (Some(run), Some(a)) = (cs::run(tx.conn(), p.attempt.run)?, cs::attempt(tx.conn(), p.attempt)?) else { return Ok(()) };
+                if let Ok(step) = tr::step(&a.attempt(), &Event::BasicUnknown, Actor::Control) {
+                    admit::apply(tx, s, &run, &a, step, admit::Effects { reason: Some(ReasonCode::CreateUnknown), ..Default::default() })?;
+                }
+                record_outbox::write(
+                    tx,
+                    s,
+                    record_outbox::RunEntry { docket, kind: "note", body: Some(note.clone()), data: data.clone(), blobs: Vec::new(), run: run.run_id, n: Some(a.n) },
+                )?;
+                Ok(())
+            });
+            match res {
+                Ok(_) => agents::take_unknown_on(&mut core, docket),
+                Err(x) => say!("{docket}: its agent may have started in {place}, and it couldn't be noted: {x:#}"),
+            }
+            core.runs.set_why(p.attempt.run, format!("{e:#}"));
+        }
+        Err(e) => {
+            let res = core.commit(&[Who::Hub], |tx, s| {
+                let (Some(run), Some(a)) = (cs::run(tx.conn(), p.attempt.run)?, cs::attempt(tx.conn(), p.attempt)?) else { return Ok(()) };
+                if let Ok(step) = tr::step(&a.attempt(), &Event::BasicNotCreated, Actor::Control) {
+                    admit::apply(tx, s, &run, &a, step, admit::Effects { end: Some(admit::End::new(Outcome::NotStarted, ReasonCode::NotCreated)), ..Default::default() })?;
+                }
+                Ok(())
+            });
+            if let Err(x) = res {
+                say!("{docket}: its agent didn't start ({e:#}), and that couldn't be noted: {x:#}");
+            }
+            core.runs.set_why(p.attempt.run, format!("{e:#}"));
+        }
+    }
+    core.runs.changed(p.attempt.run);
+    core.runs.wake();
 }
 
 /// Folders an agent could start in: where agents have worked, Build's and

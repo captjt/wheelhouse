@@ -1,0 +1,227 @@
+//! The embedded link (docs/fleet-v2.md §8.1, §14.2, M1-D): admission's
+//! answers as the worker reads them (B2, N1), an exec failure ended by the
+//! tracker (N10), Register's Welcome (§10.4), and an exchange that admits
+//! a worker's events and waits for its commands (§10.5).
+
+use super::*;
+use crate::control::admit::tests::{commands, entries, registered, running, send, submission, worker};
+use crate::control::dispatch::tests::Scratch;
+use crate::execution::codes::Outcome;
+use crate::execution::ids::{ActivationId, AttemptRef, BootId, RunId};
+use crate::execution::state::AttemptPhase;
+use crate::execution::wire::{Command, Cursors, EventBody, Inventory};
+use serde_json::json;
+
+const REQ: &str = "d799ea38df6c4621924c0e6580551bf0";
+
+fn exec_start(core: &crate::hub::Core, a: AttemptRef) -> ExecStart {
+    let c = core.store.conn();
+    let b = cs::binding_of(c, a).unwrap().unwrap();
+    let (activation, _) = cs::activation_of(c, b.binding_id).unwrap().unwrap_or((ActivationId(cs::new_id()), String::new()));
+    ExecStart {
+        control: cs::control_id(c).unwrap(),
+        attempt: a,
+        binding: b.binding_id,
+        generation: b.generation,
+        activation,
+        session: b.session.clone().unwrap_or_default(),
+        block: b.block.clone().unwrap_or_default(),
+    }
+}
+
+/// B2, N1: `started` is M1-B's admission, as the `/exec` handler reads it:
+/// admitted (A11, with the claim, and again idempotently); refused for a
+/// run canceled meanwhile (the worker then stops it, A21); refused for a
+/// docket whose pen left (the worker closes the pane, `NotAdmitted`).
+#[tokio::test]
+async fn admission_answers_as_the_exec_handler_reads_it() {
+    let mut core = crate::control::admit::tests::core();
+    let (acc, me, _, _) = registered(&mut core, REQ, "block:91");
+    let x = exec_start(&core, me);
+    let shared = Shared::new(core);
+    let admit = HubAdmit(shared.clone());
+    assert_eq!(admit.started(&x), Admission::Admitted);
+    assert_eq!(admit.started(&x), Admission::Admitted, "a retried /exec answers at once");
+    {
+        let core = shared.lock();
+        assert_eq!(cs::attempt(core.store.conn(), me).unwrap().unwrap().phase, AttemptPhase::Running);
+        assert_eq!(entries(&core, &acc.docket).iter().filter(|e| e.kind == "claim").count(), 1);
+        assert!(core.agents.by_block.contains_key("block:91"), "adopted after the commit");
+    }
+    // Canceled meanwhile.
+    let mut core = crate::control::admit::tests::core();
+    let (acc, me, _, _) = registered(&mut core, "2c3d4e5f60718293a4b5c6d7e8f90a1b", "block:92");
+    let x = exec_start(&core, me);
+    let shared = Shared::new(core);
+    crate::control::dispatch::cancel(
+        &shared,
+        &crate::control::dispatch::Submitter::Owner,
+        acc.run,
+        crate::control::dispatch::Cancel { expected_revision: None, pane: crate::control::dispatch::Pane::Close, reason: None, command: None },
+    )
+    .unwrap();
+    assert_eq!(HubAdmit(shared.clone()).started(&x), Admission::Refused { reason: ReasonCode::CanceledByOwner, canceled: true });
+    // The docket's pen left.
+    let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-d1-admit-{}", cs::new_id().short())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let (mut core, _) = crate::hub::fleet_tests::mbp_with_studio(&dir);
+    crate::control::admit::tests::enroll(&mut core);
+    let (acc, me, _, _) = registered(&mut core, "6b1f0e2d3c4a59687a6b5c4d3e2f1a0b", "block:93");
+    crate::hub::fleet_tests::pen_to_studio(&mut core, &acc.docket);
+    let x = exec_start(&core, me);
+    let shared = Shared::new(core);
+    assert_eq!(HubAdmit(shared.clone()).started(&x), Admission::Refused { reason: ReasonCode::DocketNotWritable, canceled: false });
+    assert_eq!(cs::attempt(shared.lock().store.conn(), me).unwrap().unwrap().phase, AttemptPhase::Starting, "nothing admitted");
+}
+
+/// N10: an exec that fails after its admission ends the attempt through
+/// the tracker (A19t, `failed`, `exec_failed`), in one commit with its
+/// pane's release, with the worker's `observed_exit` receipt; `Settle`
+/// follows to the worker, and the tracker forgets the pane.
+#[tokio::test]
+async fn an_exec_failure_after_admission_ends_through_the_tracker() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let h = Scratch::new("n10", json!({})).await;
+    let (status, v) = h.post_start(json!({ "app": "claude", "cwd": h.work, "prompt": "Fix it" }), None).await;
+    assert_eq!(status, 200, "{v}");
+    let run = RunId::parse(v["run"].as_str().unwrap()).unwrap();
+    let (d, block) = (v["docket"].as_str().unwrap().to_string(), v["block"].as_str().unwrap().to_string());
+    let me = AttemptRef { run, n: 1 };
+    let x = exec_start(&h.shared.lock(), me);
+    HubAdmit(h.shared.clone()).exec_failed(&x, "no such file: claude");
+    let core = h.shared.lock();
+    let c = core.store.conn();
+    let a = cs::attempt(c, me).unwrap().unwrap();
+    assert_eq!((a.phase, a.outcome, a.end_reason), (AttemptPhase::Ended, Some(Outcome::Failed), Some(ReasonCode::ExecFailed)));
+    let receipt = a.receipt.expect("an observed_exit receipt");
+    let blob = core.store.blob(receipt.hex()).unwrap().expect("its blob");
+    let env: crate::record::Envelope = serde_json::from_slice(&blob).unwrap();
+    env.verify_as(crate::execution::receipt::RECEIPT_PAYLOAD_TYPE, |k| k == h.w.signer.keyid()).expect("signed by the worker's key");
+    let e = entries(&core, &d);
+    assert_eq!(e.iter().filter(|x| x.kind == "release" && x.data["block"] == block.as_str()).count(), 1);
+    let ended = e.iter().find(|x| x.kind == "observed" && x.data["event"] == "ended").unwrap();
+    assert_eq!((ended.data["outcome"].as_str(), ended.data["reason"].as_str()), (Some("failed"), Some("exec_failed")));
+    assert!(
+        cs::outbox_pending(c, &cs::worker_principal(h.w.worker)).unwrap().iter().any(|c| matches!(&c.body, Command::Settle(s) if s.attempt == me)) || {
+            // The link may have handed it on already: then it's acked.
+            c.query_row("SELECT count(*) FROM exec_outbox WHERE body LIKE '%\"type\":\"settle\"%'", [], |r| r.get::<_, i64>(0)).unwrap() == 1
+        }
+    );
+    assert!(!core.agents.by_block.contains_key(&block));
+}
+
+/// A test link to a hub whose worker is M1-B's test worker.
+fn link(shared: &Shared) -> Embedded {
+    let mut core = shared.lock();
+    let control = core.store.write(|tx| cs::control_id(tx.conn())).unwrap();
+    Embedded { shared: shared.clone(), control, worker: worker(), outbox: core.runs.outbox.clone() }
+}
+
+fn register(l: &Embedded, held: &[AttemptRef], written: Vec<StreamCursor>) -> Register {
+    let inventory: Inventory = serde_json::from_value(json!({
+        "revision": 1,
+        "runtimes": [{ "instance": "host-studio", "boot": "rex-boot-2", "coverage": { "coverage": "complete" }, "panes": [], "unmanaged": 0 }],
+        "launches": [],
+        "reservations": held.iter().map(|a| json!({ "offer": cs::new_id().hex(), "attempt": a, "slots": 1, "boot": cs::new_id().hex(), "lease_until_mono_ms": 0, "state": "held" })).collect::<Vec<_>>(),
+        "capacity": { "slots_free": 1, "slots_total": 1, "unmanaged_agents": 0, "disk_free_mb": 0, "draining": false }
+    }))
+    .unwrap();
+    Register {
+        v: wire::PROTOCOL_MAJOR,
+        minor_min: 0,
+        minor_max: 0,
+        control: l.control,
+        principal: crate::control::admit::tests::principal(),
+        boot: BootId(cs::new_id()),
+        capabilities: None,
+        pools: Vec::new(),
+        inventory,
+        cursors: Cursors { commands_acked: 0, written },
+    }
+}
+
+/// §10.4 on the embedded link: a new session and connection; the worker's
+/// Rex kept as its runtime (one driver per Rex); its streams' committed
+/// cursors; and a verdict per attempt it holds: `stop` for a run canceled
+/// meanwhile, `void` for one this control plane doesn't know, else
+/// `continue`. Another worker's Register is refused.
+#[tokio::test]
+async fn register_answers_welcome_with_a_verdict_for_each_attempt() {
+    let mut core = crate::control::admit::tests::core();
+    let (going, me, _) = running(&mut core, REQ, "block:91");
+    let (canceled, other, _) = running(&mut core, "2c3d4e5f60718293a4b5c6d7e8f90a1b", "block:92");
+    let shared = Shared::new(core);
+    crate::control::dispatch::cancel(
+        &shared,
+        &crate::control::dispatch::Submitter::Owner,
+        canceled.run,
+        crate::control::dispatch::Cancel { expected_revision: None, pane: crate::control::dispatch::Pane::Close, reason: None, command: None },
+    )
+    .unwrap();
+    let l = link(&shared);
+    let stranger = AttemptRef { run: RunId(cs::new_id()), n: 1 };
+    let written = vec![StreamCursor { stream: Stream::Attempt { attempt: me }, seq: 99 }];
+    let w = l.register(register(&l, &[me, other, stranger], written)).await.unwrap();
+    assert_eq!((w.header.connection, w.header.control, w.header.principal), (1, l.control, crate::control::admit::tests::principal()));
+    let verdict = |a: AttemptRef| w.resume.iter().find(|v| v.attempt == a).map(|v| v.verdict);
+    assert_eq!((verdict(me), verdict(other), verdict(stranger)), (Some(Verdict::Continue), Some(Verdict::Stop), Some(Verdict::Void)));
+    assert_eq!(w.acks, [StreamCursor { stream: Stream::Attempt { attempt: me }, seq: 4 }], "what's committed, not what it wrote");
+    let core = shared.lock();
+    let rt: String = core.store.conn().query_row("SELECT worker_id FROM exec_runtimes WHERE instance = 'host-studio'", [], |r| r.get(0)).unwrap();
+    assert_eq!(rt, worker().hex());
+    drop(core);
+    let w2 = l.register(register(&l, &[], Vec::new())).await.unwrap();
+    assert_eq!(w2.header.connection, 2, "a new connection each Register");
+    let _ = going;
+    let mut wrong = register(&l, &[], Vec::new());
+    wrong.principal = Principal::Worker { worker: WorkerId(cs::new_id()), enrollment: 1 };
+    assert!(l.register(wrong).await.is_err());
+}
+
+/// §5.4 #4 on the embedded link: an exchange admits the worker's events in
+/// one commit and answers with the cursors and what waits for it (here the
+/// Prepare its reservation leads to); an idle one waits until a command is
+/// queued, then hands it over; the commands it journaled are acknowledged.
+#[tokio::test]
+async fn an_exchange_admits_events_and_waits_for_commands() {
+    let mut core = crate::control::admit::tests::core();
+    let acc = crate::control::accept::submit_in(&mut core, &submission(crate::control::admit::tests::spec_a(), REQ)).unwrap();
+    crate::control::dispatch::place(&mut core, acc.run).unwrap();
+    let me = AttemptRef { run: acc.run, n: 1 };
+    let offer = cs::attempt(core.store.conn(), me).unwrap().unwrap().offer_id.unwrap();
+    let shared = Shared::new(core);
+    let l = link(&shared);
+    let w = l.register(register(&l, &[], Vec::new())).await.unwrap();
+    let ev = crate::control::admit::tests::event(me, 1, &EventBody::Reserved { offer, workspace: None });
+    let req = ExchangeRequest { header: w.header.clone(), ack_commands: 0, events: vec![ev], inventory: None, wait_ms: 0 };
+    let r = l.exchange(req).await.unwrap();
+    assert_eq!(r.acks, [StreamCursor { stream: Stream::Attempt { attempt: me }, seq: 1 }]);
+    let kinds: Vec<&str> = r
+        .commands
+        .iter()
+        .map(|c| {
+            if matches!(c.body, Command::Offer(_)) {
+                "offer"
+            } else if matches!(c.body, Command::Prepare(_)) {
+                "prepare"
+            } else {
+                "other"
+            }
+        })
+        .collect();
+    assert_eq!(kinds, ["offer", "prepare"], "the Prepare follows the reservation");
+    assert_eq!(cs::attempt(shared.lock().store.conn(), me).unwrap().unwrap().phase, AttemptPhase::Reserved);
+    // Both journaled: acknowledged, and an idle exchange waits.
+    let idle = ExchangeRequest { header: w.header.clone(), ack_commands: 2, events: Vec::new(), inventory: None, wait_ms: 5_000 };
+    let waiting = tokio::spawn({
+        let l = Embedded { shared: l.shared.clone(), control: l.control, worker: l.worker, outbox: l.outbox.clone() };
+        async move { l.exchange(idle).await }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!waiting.is_finished(), "nothing to hand over yet");
+    send(&mut shared.lock(), me, &[EventBody::Prepared { cwd: "/Users/you/git/api".into(), head: None }]);
+    shared.lock().runs.outbox.notify_one();
+    let r = tokio::time::timeout(Duration::from_secs(2), waiting).await.expect("woken by the outbox").unwrap().unwrap();
+    assert!(r.commands.iter().any(|c| matches!(c.body, Command::Bind(_))), "{:?}", r.commands);
+    assert!(commands(&shared.lock()).iter().all(|c| !matches!(c.body, Command::Offer(_) | Command::Prepare(_))), "acknowledged");
+}

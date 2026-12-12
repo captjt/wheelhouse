@@ -1,0 +1,312 @@
+//! The embedded link (docs/fleet-v2.md §8.1): the hub's control plane and
+//! its own worker, in one `wh serve`, speaking the worker protocol by
+//! direct calls instead of HTTPS. Same messages, sequence numbers and
+//! outbox rows as a remote link (§10).
+//!
+//! - [`install`]: at boot, the control plane enrolls its embedded worker
+//!   (§8.2) before the link registers, and admits through the hub.
+//! - [`HubAdmit`]: `worker::Admit`, the `/exec` handler's way in. `started`
+//!   commits A11 (or A23a) with `agents::adopt` after it, under the same
+//!   lock (B2, N1); `exec_failed` ends the attempt through the tracker's
+//!   A19t, `failed`, `exec_failed` (N10).
+//! - [`Embedded`]: `worker::link::ControlLink`: `register` answers Welcome,
+//!   `exchange` admits the worker's events in one commit (§5.4 #4) and
+//!   hands back what waits in the outbox, waiting for one when there's none.
+//! - [`run`]: the worker's `pump` over that link, supervised.
+//!
+//! Locks (§8.1): the worker never holds its journal while it calls in here,
+//! and nothing here calls the worker while it holds the hub's.
+
+use anyhow::{Context, Result, bail};
+use rusqlite::{OptionalExtension, params};
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::time::Duration;
+
+use super::admit::{self, NotStarted};
+use super::agent_tx::{self, TrackerEnd};
+use super::dispatch::{self, Receipts};
+use super::store as cs;
+use crate::execution::codes::ReasonCode;
+use crate::execution::ids::{ControlId, SessionId, WorkerId};
+use crate::execution::wire::{self, ExchangeRequest, ExchangeResponse, Header, Principal, Register, ResumeVerdict, Stream, StreamCursor, Verdict, Welcome};
+use crate::hub::{Shared, Who};
+use crate::worker::link::{BoxFut, ControlLink};
+use crate::worker::{Admission, Admit, ExecStart, Worker};
+
+/// What this control plane says it can do to its own worker (§10.4's
+/// negotiation): the exec-gated activation (§8.3).
+const FEATURES: [&str; 1] = ["activation.exec_gate"];
+
+/// At boot, before the link registers (§8.1, §8.2): the control plane
+/// enrolls its embedded worker (`exec_workers`, `kind: embedded`, labeled
+/// with the fleet node id or `this-mac`, the owner's trust, every role),
+/// the dispatcher takes it, and `/exec` admits through this hub. Without
+/// it, starts take the legacy path.
+pub fn install(shared: &Shared, w: &Worker) -> Result<()> {
+    {
+        let mut core = shared.lock();
+        let label = core.fleet.node().unwrap_or("this-mac").to_string();
+        let key = w.signer.keyid();
+        let at = crate::time::now_ms();
+        core.store.write(|tx| {
+            cs::control_id(tx.conn())?;
+            cs::enroll_embedded(tx.conn(), w.worker, &label, &key, &at)
+        })?;
+        core.runs.worker = Some(w.clone());
+    }
+    w.set_admit(Arc::new(HubAdmit(shared.clone())));
+    Ok(())
+}
+
+/// `install` with the worker `wh serve` booted, if it booted one.
+pub fn install_booted(shared: &Shared) {
+    let Some(w) = crate::worker::installed() else { return };
+    if let Err(e) = install(shared, &w) {
+        say!("runs: the embedded worker isn't enrolled, so starts take the legacy path: {e:#}");
+    }
+}
+
+/// The worker's link to this control plane, pumped until the hub stops: a
+/// failed register or exchange is said, and the link starts again a second
+/// later.
+pub async fn run(shared: Shared) {
+    let Some(w) = shared.lock().runs.worker.clone() else { return };
+    let link = match Embedded::new(&shared, &w) {
+        Ok(l) => Arc::new(l),
+        Err(e) => {
+            say!("runs: the embedded link can't start: {e:#}");
+            return;
+        }
+    };
+    loop {
+        if let Err(e) = w.pump(link.clone()).await {
+            say!("runs: the embedded link stopped: {e:#}; it starts again in a second");
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+// ---- admission (B2, N1, N10) ----------------------------------------------------------
+
+/// `worker::Admit` for the hub the worker runs in.
+pub struct HubAdmit(pub Shared);
+
+impl Admit for HubAdmit {
+    /// §5.4 #3b: M1-B's `started_embedded` (A11 from Starting, or A23a from
+    /// Unknown with prior Starting, idempotent), which runs `agents::adopt`
+    /// after its commit under the same lock.
+    fn started(&self, s: &ExecStart) -> Admission {
+        let mut core = self.0.lock();
+        let r = admit::started_embedded(&mut core, admit::Exec { binding: s.binding, activation: s.activation, generation: s.generation });
+        core.runs.changed(s.attempt.run);
+        core.runs.wake();
+        match r {
+            Ok(Ok(_)) => Admission::Admitted,
+            Ok(Err(NotStarted::PenAway { docket, holder })) => {
+                say!("runs: {} wasn't admitted: {docket}'s pen is on {holder}", s.attempt);
+                Admission::Refused { reason: ReasonCode::DocketNotWritable, canceled: false }
+            }
+            Ok(Err(NotStarted::Canceled)) => Admission::Refused { reason: ReasonCode::CanceledByOwner, canceled: true },
+            Ok(Err(NotStarted::Refused(reason, why))) => {
+                say!("runs: {} wasn't admitted ({}): {why}", s.attempt, cs::word(&reason));
+                Admission::Refused { reason, canceled: false }
+            }
+            Err(e) => Admission::Unavailable(format!("{e:#}")),
+        }
+    }
+
+    /// N10: the agent's exec failed after its admission. The tracker's end:
+    /// the pane's release and A19t (`failed`, `exec_failed`) in one commit,
+    /// with the worker's `observed_exit` receipt, then `Settle`.
+    fn exec_failed(&self, s: &ExecStart, why: &str) {
+        let mut core = self.0.lock();
+        say!("runs: {}'s agent didn't exec: {why}", s.attempt);
+        let receipts = core.runs.worker.as_ref().map(|w| Receipts(w.signer.clone()));
+        let docket = match cs::run(core.store.conn(), s.attempt.run) {
+            Ok(Some(r)) => r.docket,
+            Ok(None) => return,
+            Err(e) => {
+                say!("runs: reading {}: {e:#}", s.attempt);
+                return;
+            }
+        };
+        let res = core.commit(&[Who::Hub], |tx, sg| {
+            let end = TrackerEnd { why: ReasonCode::ExecFailed, receipts: receipts.as_ref().map(|r| r as &dyn agent_tx::SignReceipt) };
+            agent_tx::release_as(tx, sg, &docket, &s.block, "exec failed", "done", end)
+        });
+        match res {
+            Ok(_) => {
+                core.agents.by_block.remove(&s.block);
+                core.live_changed();
+                core.runs.outbox.notify_one();
+            }
+            Err(e) => say!("runs: ending {} after its failed exec: {e:#}", s.attempt),
+        }
+        core.runs.changed(s.attempt.run);
+    }
+}
+
+// ---- the link (§10.4, §10.5) ---------------------------------------------------------
+
+/// The embedded `ControlLink`: direct calls into the hub's admission and
+/// its outbox, under the hub lock, never across an await.
+pub struct Embedded {
+    shared: Shared,
+    control: ControlId,
+    worker: WorkerId,
+    outbox: Arc<tokio::sync::Notify>,
+}
+
+impl Embedded {
+    pub fn new(shared: &Shared, w: &Worker) -> Result<Embedded> {
+        let mut core = shared.lock();
+        let control = core.store.write(|tx| cs::control_id(tx.conn()))?;
+        Ok(Embedded { shared: shared.clone(), control, worker: w.worker, outbox: core.runs.outbox.clone() })
+    }
+}
+
+impl ControlLink for Embedded {
+    fn control(&self) -> ControlId {
+        self.control
+    }
+
+    /// §10.4: a new session and connection for this boot; its Rex
+    /// installations kept (`exec_runtimes`, one driver per Rex); the
+    /// commands it journaled acknowledged; its streams' committed cursors;
+    /// and a verdict for each attempt it holds: `stop` for one canceled
+    /// meanwhile, `void` for one this control plane doesn't know, else
+    /// `continue`.
+    fn register(&self, r: Register) -> BoxFut<'_, Result<Welcome>> {
+        Box::pin(async move {
+            let Principal::Worker { worker, .. } = r.principal else { bail!("the embedded link takes a worker, not a provider") };
+            if worker != self.worker || r.control != self.control {
+                bail!("the embedded link is {}'s to {}, not {worker}'s to {}", self.worker, self.control, r.control);
+            }
+            let tag = r.principal.tag();
+            let principal = cs::worker_principal(worker);
+            let session = SessionId(cs::new_id());
+            let at = crate::time::now_ms();
+            let caps = r.capabilities.as_ref().map(serde_json::to_string).transpose()?;
+            let mut core = self.shared.lock();
+            let (connection, authority, acks, resume) = core.store.write(|tx| {
+                let c = tx.conn();
+                c.execute(
+                    "UPDATE exec_workers SET connection = connection + 1, session_id = ?2, boot_id = ?3, capabilities = COALESCE(?4, capabilities), last_seen_at = ?5, updated_at = ?5 WHERE worker_id = ?1",
+                    params![worker.hex(), session.hex(), r.boot.hex(), caps, at],
+                )?;
+                let connection: i64 = c.query_row("SELECT connection FROM exec_workers WHERE worker_id = ?1", [worker.hex()], |x| x.get(0)).context("the embedded worker isn't enrolled")?;
+                for rt in r.inventory.runtimes.iter().filter(|rt| !rt.instance.is_empty()) {
+                    c.execute(
+                        "INSERT INTO exec_runtimes (runtime, instance, worker_id, seen_at) VALUES ('rex', ?1, ?2, ?3)
+                         ON CONFLICT (runtime, instance) DO UPDATE SET worker_id = ?2, seen_at = ?3",
+                        params![rt.instance, worker.hex(), at],
+                    )?;
+                }
+                cs::ack_commands(c, &principal, r.cursors.commands_acked)?;
+                let mut acks = Vec::new();
+                for sc in &r.cursors.written {
+                    let committed: Option<i64> =
+                        c.query_row("SELECT committed FROM exec_cursors WHERE principal = ?1 AND stream = ?2", params![tag, admit::stream_key(&sc.stream)], |x| x.get(0)).optional()?;
+                    if let Some(seq) = committed {
+                        acks.push(StreamCursor { stream: sc.stream.clone(), seq: seq as u64 });
+                    }
+                }
+                let mut held: BTreeSet<_> = r.inventory.reservations.iter().map(|x| x.attempt).collect();
+                held.extend(r.inventory.launches.iter().map(|x| x.attempt));
+                let mut resume = Vec::new();
+                for attempt in held {
+                    let verdict = match (cs::run(c, attempt.run)?, cs::attempt(c, attempt)?) {
+                        (Some(run), Some(a)) if run.desired == crate::execution::state::Desired::Cancel && a.phase != crate::execution::state::AttemptPhase::Ended => Verdict::Stop,
+                        (Some(_), Some(_)) => Verdict::Continue,
+                        _ => Verdict::Void,
+                    };
+                    resume.push(ResumeVerdict { attempt, verdict });
+                }
+                Ok((connection as u64, cs::authority(c)?, acks, resume))
+            })?;
+            core.runs.wake();
+            let features = r.capabilities.as_ref().map(|c| c.features.iter().filter(|f| FEATURES.contains(&f.as_str())).cloned().collect()).unwrap_or_default();
+            Ok(Welcome {
+                header: Header {
+                    v: wire::PROTOCOL_MAJOR,
+                    minor: wire::PROTOCOL_MINOR,
+                    control: self.control,
+                    authority,
+                    principal: r.principal,
+                    session,
+                    connection,
+                    boot: r.boot,
+                },
+                features,
+                grant: None,
+                tuning: wire::Tuning::default(),
+                acks,
+                resume,
+                signature: None,
+            })
+        })
+    }
+
+    /// §5.4 #4 and #5, then the commands: the worker's journaled commands
+    /// acknowledged, its events admitted in one commit, the runs they moved
+    /// told, and what's placed driven (Prepare); then every command still
+    /// pending, waiting up to `wait_ms` for one when there's none and it
+    /// sent nothing.
+    fn exchange(&self, req: ExchangeRequest) -> BoxFut<'_, Result<ExchangeResponse>> {
+        Box::pin(async move {
+            let Principal::Worker { worker, .. } = req.header.principal else { bail!("the embedded link takes a worker, not a provider") };
+            if worker != self.worker {
+                bail!("{worker} isn't this link's worker");
+            }
+            let principal = cs::worker_principal(worker);
+            let wait = Duration::from_millis(u64::from(req.wait_ms.min(wire::Tuning::default().max_wait_ms)));
+            let deadline = tokio::time::Instant::now() + wait;
+            let (acks, need) = {
+                let mut core = self.shared.lock();
+                let at = crate::time::now_ms();
+                core.store.write(|tx| {
+                    cs::ack_commands(tx.conn(), &principal, req.ack_commands)?;
+                    tx.conn().execute(
+                        "UPDATE exec_workers SET last_seen_at = ?2, commands_acked = MAX(commands_acked, ?3) WHERE worker_id = ?1",
+                        params![worker.hex(), at, req.ack_commands as i64],
+                    )?;
+                    Ok(())
+                })?;
+                if req.events.is_empty() {
+                    (Vec::new(), Vec::new())
+                } else {
+                    let b = admit::batch(&mut core, &req.header.principal, &req.events)?;
+                    for t in &b.taken {
+                        if let Stream::Attempt { attempt } = t.stream {
+                            core.runs.changed(attempt.run);
+                        }
+                    }
+                    if let Err(e) = dispatch::drive(&mut core) {
+                        say!("runs: driving after the worker's events: {e:#}");
+                    }
+                    core.runs.wake();
+                    (b.acks, b.need)
+                }
+            };
+            loop {
+                let notified = self.outbox.notified();
+                let commands = {
+                    let core = self.shared.lock();
+                    cs::outbox_pending(core.store.conn(), &principal)?
+                };
+                let done = !commands.is_empty() || !req.events.is_empty() || tokio::time::Instant::now() >= deadline;
+                if done {
+                    return Ok(ExchangeResponse { header: req.header.clone(), acks, commands, need, snapshot_wanted: false });
+                }
+                tokio::select! {
+                    _ = notified => {}
+                    _ = tokio::time::sleep_until(deadline) => {}
+                }
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

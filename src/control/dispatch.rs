@@ -1,0 +1,1072 @@
+//! The dispatcher (docs/fleet-v2.md §7.1, §5.4 #2): every creation surface
+//! ends in `submit`, which accepts a run (§5.4 #1) and places it. Placing
+//! is A1 (an offer to a worker) or A30 (a basic host the hub drives). The
+//! loop (`run`) places what waits and drives what's placed: Prepare once an
+//! offer is reserved; M1-B's admission issues Bind, Activate and Settle as
+//! their edges commit. A run whose docket's pen left waits, held `pen_away`,
+//! and is placed again when its pen comes back (S8). Callers that need a
+//! pane back wait with `until_bound` on the run's watch channel, which every
+//! commit here notifies (S6); nobody polls under the hub lock.
+//!
+//! `cancel` (N3, §7.3) and `cancel_blocking` (a forced pen move, A20) end
+//! what an owner, a controller or a pen move asks to.
+
+use anyhow::{Result, anyhow};
+use rusqlite::{OptionalExtension, params};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::{Notify, watch};
+
+use super::accept::{self, Accepted, Submission, api_error};
+use super::admit::{self, Effects};
+use super::agent_tx::{self, SignReceipt, TrackerEnd};
+use super::normalize::{self, Ctx};
+use super::record_outbox::{self, RunEntry};
+use super::store::{self as cs, Queue, RunRow};
+use crate::execution::binding::Binding;
+use crate::execution::codes::{ApiError, ErrorCode, Outcome, ReasonCode};
+use crate::execution::ids::{AttemptRef, CommandId, Digest, OfferId, RequestId, Revision, RunId, WorkerId};
+use crate::execution::spec::{Placement, RunRequest, RunSpec, Target, WorkspaceSpec};
+use crate::execution::state::{AttemptEnd, AttemptPhase, Desired, QueueReason, RunState, RunStatus};
+use crate::execution::transition::{self as tr, Actor, AttemptKind, Event};
+use crate::execution::wire::{self, Command, Lane, Place};
+use crate::execution::worker::{Capacity, WorkerState};
+use crate::hub::{Core, Shared, Unwritable, Who};
+use crate::scheduler::{self, Candidate, Choice, Snapshot};
+use crate::store::Tx;
+
+/// Who submits a run (not the wire `Principal`, which is a worker or
+/// provider). Kept as `exec_runs.principal` and `exec_requests.principal`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Submitter {
+    Owner,
+    Controller(ControllerKind),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControllerKind {
+    Review,
+    Build,
+}
+
+impl Submitter {
+    /// `owner`, `controller:review`, `controller:build`.
+    pub fn principal(&self) -> String {
+        match self {
+            Submitter::Owner => "owner".into(),
+            Submitter::Controller(ControllerKind::Review) => "controller:review".into(),
+            Submitter::Controller(ControllerKind::Build) => "controller:build".into(),
+        }
+    }
+
+    fn actor(&self) -> Actor {
+        match self {
+            Submitter::Owner => Actor::Owner,
+            Submitter::Controller(_) => Actor::Controller,
+        }
+    }
+}
+
+/// Where a run came from (`exec_runs.origin`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Origin {
+    Api,
+    Start,
+    Join,
+    Review,
+    Build,
+}
+
+impl Origin {
+    pub fn word(self) -> &'static str {
+        match self {
+            Origin::Api => "api",
+            Origin::Start => "start",
+            Origin::Join => "join",
+            Origin::Review => "review",
+            Origin::Build => "build",
+        }
+    }
+}
+
+/// What the agent's pane runs once activated.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LaunchInput {
+    /// Derived from the spec's agent and prompt, as `wh start` does
+    /// (`start::program`, `start::prompt_args`).
+    Profile,
+    /// A controller's own argv (Review's, Build's: M4).
+    Argv(Vec<String>),
+}
+
+/// From in-process callers only: the owner API can't set these (§7.1).
+#[derive(Clone, Debug)]
+pub struct PolicyInput {
+    pub launch: LaunchInput,
+    /// The worker pastes the prompt once Ready (`then_deliver`): M2's remote
+    /// starts, Review and Build from M4. Nothing sets it in M1.
+    pub deliver_after_ready: bool,
+    /// `start::SESSION`, `review::session_name()`, Build's.
+    pub session_label: String,
+    pub place: Place,
+    /// A fixed pane label (Build's `t.label(role)`); else the docket's.
+    pub label: Option<String>,
+}
+
+impl PolicyInput {
+    /// `wh start`'s, and the owner API's: the profile's argv, in a tab of
+    /// the `wheelhouse` session, named after the docket.
+    pub fn start() -> Self {
+        PolicyInput { launch: LaunchInput::Profile, deliver_after_ready: false, session_label: crate::start::SESSION.into(), place: Place::Tab, label: None }
+    }
+}
+
+/// What `until_bound` saw.
+#[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)] // Made once per wait, and §7.1 gives its shape.
+pub enum Bound {
+    /// The attempt runs, in this pane.
+    Running { binding: Binding, created: crate::runtime::Created },
+    /// The run ended (no attempt is coming).
+    Ended(AttemptEnd),
+    /// It may be running: the runtime's answer isn't known, or the attempt
+    /// went where a person must decide (Unknown, Quarantined).
+    Unknown { reason: ReasonCode },
+    /// The timeout passed first.
+    Waiting { status: RunStatus, queue: Option<QueueReason> },
+}
+
+/// The dispatcher's memory in the hub (`Core::runs`), for this boot.
+#[derive(Default)]
+pub struct Runs {
+    /// The embedded worker, once `control::embedded::install` enrolled it.
+    /// Without one, starts take the legacy path (as the hub ran before M1).
+    pub worker: Option<crate::worker::Worker>,
+    /// Wakes the dispatcher's loop.
+    pub wake: Arc<Notify>,
+    /// New commands in the outbox: wakes the embedded link's waiting exchange.
+    pub outbox: Arc<Notify>,
+    /// A run's watch: its count of changes, for `until_bound` (S6).
+    watches: HashMap<RunId, watch::Sender<u64>>,
+    /// Basic attempts placed (A30) whose create hasn't run yet.
+    basic: Vec<AttemptRef>,
+    /// Why a basic create made nothing, for its caller's answer.
+    why: HashMap<RunId, String>,
+    /// Dockets with a run held for its pen (S8): a change on one wakes the loop.
+    held: BTreeSet<String>,
+}
+
+impl Runs {
+    /// The embedded worker's ID, once there's one.
+    pub fn embedded(&self) -> Option<WorkerId> {
+        self.worker.as_ref().map(|w| w.worker)
+    }
+
+    /// A run changed: whoever waits on it looks again.
+    pub fn changed(&mut self, run: RunId) {
+        if let Some(tx) = self.watches.get(&run) {
+            if tx.receiver_count() == 0 {
+                self.watches.remove(&run);
+            } else {
+                tx.send_modify(|n| *n += 1);
+            }
+        }
+    }
+
+    fn watch(&mut self, run: RunId) -> watch::Receiver<u64> {
+        self.watches.entry(run).or_insert_with(|| watch::Sender::new(0)).subscribe()
+    }
+
+    /// Wake the loop: something may be placed, or driven.
+    pub fn wake(&self) {
+        self.wake.notify_one();
+    }
+
+    /// Why the basic create of `run` made nothing, said once.
+    pub fn take_why(&mut self, run: RunId) -> Option<String> {
+        self.why.remove(&run)
+    }
+
+    pub(crate) fn set_why(&mut self, run: RunId, why: String) {
+        self.why.insert(run, why);
+    }
+
+    pub(crate) fn push_basic(&mut self, a: AttemptRef) {
+        self.basic.push(a);
+        self.wake();
+    }
+}
+
+/// An `ApiError` as an error, so a refusal rolls the transaction back.
+#[derive(Debug)]
+struct Refused(ApiError);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0.message)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+fn unavailable(what: &str, e: &anyhow::Error) -> ApiError {
+    let mut api = api_error(ErrorCode::Unavailable, format!("Wheelhouse couldn't {what}. Try again."));
+    say!("runs: couldn't {what} ({}): {e:#}", api.correlation);
+    api.retry_after_ms = Some(1000);
+    api
+}
+
+// ---- submit (§7.1) -----------------------------------------------------------------
+
+/// Every creation surface ends here: the request checked and normalized
+/// (§3.2, outside the hub lock), accepted (§5.4 #1), then placed (§5.4 #2).
+/// Returns once the run is durable; never waits on a runtime.
+#[allow(clippy::result_large_err)] // The API's own error body (§3.5).
+pub fn submit(shared: &Shared, by: &Submitter, req: RunRequest, origin: Origin, policy: PolicyInput) -> Result<Accepted, ApiError> {
+    if req.v != crate::execution::spec::SPEC_VERSION {
+        return Err(api_error(ErrorCode::UnsupportedVersion, format!("This hub knows run requests of version 1, not {}.", req.v)));
+    }
+    if !req.requires.is_empty() {
+        let names: Vec<&str> = req.requires.iter().map(String::as_str).collect();
+        return Err(api_error(ErrorCode::UnsupportedFeature, format!("This hub doesn't know {}: it has no feature beyond v1.", names.join(", "))));
+    }
+    let worker = shared.lock().runs.embedded();
+    let spec = normalize::spec(req.spec, &Ctx::here(worker))?;
+    submit_spec(shared, by, req.request_id, spec, req.supersede, origin, policy, &BTreeMap::new())
+}
+
+/// `submit` for a spec already normalized (the legacy start route
+/// normalizes its own body). `hosts`: the basic hosts' Rex `host_id`s, as
+/// `rex hosts list` gave them (S10).
+#[allow(clippy::result_large_err, clippy::too_many_arguments)]
+pub fn submit_spec(
+    shared: &Shared,
+    by: &Submitter,
+    request: RequestId,
+    spec: RunSpec,
+    supersede: Option<RunId>,
+    origin: Origin,
+    policy: PolicyInput,
+    hosts: &BTreeMap<String, String>,
+) -> Result<Accepted, ApiError> {
+    submit_in(&mut shared.lock(), by, request, spec, supersede, origin, policy, hosts)
+}
+
+/// `submit_spec` under the hub lock the caller holds.
+#[allow(clippy::result_large_err, clippy::too_many_arguments)]
+pub fn submit_in(
+    core: &mut Core,
+    by: &Submitter,
+    request: RequestId,
+    spec: RunSpec,
+    supersede: Option<RunId>,
+    origin: Origin,
+    policy: PolicyInput,
+    hosts: &BTreeMap<String, String>,
+) -> Result<Accepted, ApiError> {
+    #[cfg(test)]
+    tests::SUBMITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // A shared docket stays outside the run model (§6.4, N9).
+    if let Target::Docket { docket } = &spec.target
+        && core.team.as_ref().is_some_and(|t| t.shares(docket) || t.aliases.contains_key(docket))
+    {
+        let mut api = api_error(ErrorCode::InvalidSpec, "Shared dockets aren't in Fleet v2 yet.");
+        api.docket = Some(docket.clone());
+        return Err(api);
+    }
+    let mut snap = snapshot(core.store.conn()).map_err(|e| unavailable("read its workers", &e))?;
+    snap.hosts = hosts.clone();
+    match scheduler::check(&snap, &spec) {
+        Ok(()) => {}
+        Err(scheduler::Refusal::Invalid(m)) => return Err(api_error(ErrorCode::InvalidSpec, m)),
+        Err(scheduler::Refusal::RuntimeEnrolled(m)) => return Err(api_error(ErrorCode::RuntimeEnrolled, m)),
+    }
+    let effective = effective(&spec, &policy, hosts)?;
+    let sub = Submission { principal: by.principal(), request_id: request, spec, supersede, origin: origin.word().into(), policy: effective };
+    let acc = accept::submit_in(core, &sub)?;
+    core.runs.changed(acc.run);
+    if !acc.replayed
+        && let Err(e) = place(core, acc.run)
+    {
+        // The run is durable: the loop places it again.
+        say!("runs: placing {} failed, and it's tried again: {e:#}", acc.alias);
+    }
+    core.runs.wake();
+    Ok(acc)
+}
+
+/// The effective policy `exec_runs.policy` keeps (§7.1): the caller's
+/// input, plus the folder as the record shows it and, for a dispatched
+/// run, the Launch its wrapper execs (A10): the argv as `start` derives it,
+/// the other runtime's pane variables unset, and no PATH (the worker adds
+/// its own, S6).
+#[allow(clippy::result_large_err)]
+fn effective(spec: &RunSpec, p: &PolicyInput, hosts: &BTreeMap<String, String>) -> Result<cs::Policy, ApiError> {
+    let (shown, cwd) = match (&spec.workspace, &spec.placement) {
+        (WorkspaceSpec::Folder { path }, Placement::Basic { host }) => (format!("{}:{path}", host.strip_prefix("rex:").unwrap_or(host)), path.clone()),
+        (WorkspaceSpec::Folder { path }, _) => (crate::paths::tilde(path), path.clone()),
+        (WorkspaceSpec::Git { repo, .. }, _) => (repo.clone(), String::new()),
+    };
+    let launch = match &spec.placement {
+        Placement::Basic { .. } => None,
+        _ => {
+            let argv = match &p.launch {
+                LaunchInput::Argv(v) => v.clone(),
+                LaunchInput::Profile => {
+                    let (bin, app) = crate::start::program(&cs::word(&spec.agent.app)).map_err(|e| api_error(ErrorCode::InvalidSpec, format!("{e:#}.")))?;
+                    let mut v = vec![bin.to_string()];
+                    if let Some(pr) = spec.prompt.as_ref().filter(|pr| !pr.text.is_empty()) {
+                        v.extend(crate::start::prompt_args(app, &pr.text));
+                    }
+                    v
+                }
+            };
+            Some(wire::Launch { argv, env: Default::default(), unset: crate::start::REX_UNSET.iter().map(|s| s.to_string()).collect(), cwd, then_deliver: None, token: false })
+        }
+    };
+    let mut rest = serde_json::Map::new();
+    rest.insert("place".into(), serde_json::to_value(&p.place).unwrap_or(Value::Null));
+    if p.deliver_after_ready {
+        rest.insert("deliver_after_ready".into(), Value::Bool(true));
+    }
+    if let Placement::Basic { host } = &spec.placement
+        && let Some(id) = hosts.get(host)
+    {
+        rest.insert("instance".into(), Value::String(id.clone()));
+    }
+    Ok(cs::Policy { session_label: p.session_label.clone(), label: p.label.clone(), shown: Some(shown), launch, rest })
+}
+
+/// What the scheduler reads (§7.5): the live workers, with what they're
+/// charged now, and the Rex installations enrolled workers drive.
+pub fn snapshot(c: &rusqlite::Connection) -> Result<Snapshot> {
+    let embedded = cs::embedded_worker(c)?;
+    let mut st = c.prepare("SELECT worker_id, kind, label, state, grant_json FROM exec_workers WHERE state <> 'revoked' ORDER BY created_at, worker_id")?;
+    let rows = st
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut workers = Vec::new();
+    for (id, kind, label, state, grant) in rows {
+        let worker = WorkerId::parse(&id).map_err(|e| anyhow!("{id}: {e}"))?;
+        let grant: Value = serde_json::from_str(&grant).unwrap_or(Value::Null);
+        let roles = grant["roles"].as_array().into_iter().flatten().filter_map(|r| serde_json::from_value(r.clone()).ok()).collect();
+        let slots = grant["max_slots"].as_u64().map_or(u32::MAX, |n| u32::try_from(n).unwrap_or(u32::MAX));
+        let charged: i64 = c.query_row("SELECT COALESCE(SUM(amount), 0) FROM exec_allocations WHERE class = ?1 AND state <> 'released'", [cs::slot_class(worker)], |r| r.get(0))?;
+        workers.push(Candidate {
+            worker,
+            label,
+            kind: cs::parse(&kind)?,
+            state: cs::parse(&state).unwrap_or(WorkerState::Quarantined),
+            capacity: Capacity::Fixed { slots },
+            charged: u32::try_from(charged).unwrap_or(u32::MAX),
+            roles,
+            folders: grant["trust"] == "owner",
+        });
+    }
+    let mut st = c.prepare("SELECT r.instance, r.worker_id FROM exec_runtimes r JOIN exec_workers w ON w.worker_id = r.worker_id WHERE w.state <> 'revoked'")?;
+    let runtimes = st
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .filter_map(|(i, w)| WorkerId::parse(&w).ok().map(|w| (i, w)))
+        .collect();
+    Ok(Snapshot { embedded, workers, runtimes, hosts: BTreeMap::new() })
+}
+
+// ---- placing (§5.4 #2) ------------------------------------------------------------
+
+/// What `place` did.
+#[derive(Debug, PartialEq)]
+enum Placed {
+    /// Not queued (any more), or it has an attempt already.
+    Nothing,
+    /// A1: an offer to a worker.
+    Offered(AttemptRef),
+    /// A30: a basic attempt, whose create runs after the commit.
+    Basic(AttemptRef),
+    /// It waits: its pen is away (S8), or no worker can take it now.
+    Held { docket: String, pen: bool },
+}
+
+/// §5.4 #2 under the hub lock: the run's next attempt, in one commit. A
+/// run whose docket's pen left is held `pen_away` instead (A1's recheck,
+/// S8); one no worker can take now waits with its reason (§7.5).
+pub fn place(core: &mut Core, run: RunId) -> Result<()> {
+    let snap = snapshot(core.store.conn())?;
+    let (placed, _) = core.commit(&[Who::Hub], |tx, s| place_in(tx, s, run, &snap))?;
+    match placed {
+        Placed::Nothing => {}
+        Placed::Offered(_) => core.runs.outbox.notify_one(),
+        Placed::Basic(a) => core.runs.push_basic(a),
+        Placed::Held { docket, pen } => {
+            if pen {
+                core.runs.held.insert(docket);
+            }
+        }
+    }
+    core.runs.changed(run);
+    Ok(())
+}
+
+fn place_in(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, run: RunId, snap: &Snapshot) -> Result<Placed> {
+    let c = tx.conn();
+    let Some(r) = cs::run(c, run)? else { return Ok(Placed::Nothing) };
+    if r.status != RunStatus::Queued || r.desired != Desired::Run {
+        return Ok(Placed::Nothing);
+    }
+    if let Some(n) = r.current_n
+        && cs::attempt(c, AttemptRef { run, n })?.is_some_and(|a| a.phase != AttemptPhase::Ended)
+    {
+        return Ok(Placed::Nothing);
+    }
+    let at = crate::time::now_ms();
+    // A1's recheck (S8): a docket whose pen left holds the run.
+    match s.writable(tx, &r.docket) {
+        Ok(()) => {}
+        Err(Unwritable::PenAway { holder, .. }) => {
+            hold(c, &r, ReasonCode::PenAway, format!("Waiting · {}'s pen is on {holder}: it starts when the pen comes back", r.docket), &at)?;
+            return Ok(Placed::Held { docket: r.docket.clone(), pen: true });
+        }
+        Err(e) => {
+            hold(c, &r, ReasonCode::DocketNotWritable, format!("Waiting · {e}"), &at)?;
+            return Ok(Placed::Held { docket: r.docket.clone(), pen: false });
+        }
+    }
+    let spec = r.spec()?;
+    let mut snap = snap.clone();
+    if let (Placement::Basic { host }, Some(id)) = (&spec.placement, r.policy().rest.get("instance").and_then(Value::as_str)) {
+        snap.hosts.insert(host.clone(), id.to_string());
+    }
+    let choice = match scheduler::choose(&snap, &spec) {
+        Ok(c) => c,
+        Err(reasons) => {
+            let code = reasons.first().copied().unwrap_or(ReasonCode::NoEligibleWorker);
+            hold(c, &r, code, scheduler::waiting(&reasons, &spec, &snap), &at)?;
+            return Ok(Placed::Held { docket: r.docket.clone(), pen: false });
+        }
+    };
+    // R3 (with A1): the run is still wanted.
+    tr::run_step(&tr::Run { status: r.status, desired: r.desired, outcome: r.outcome }, &tr::RunEvent::Dispatch, Actor::Scheduler).map_err(|e| anyhow!("{}: {e:?}", r.alias()))?;
+    let n: u32 = c.query_row("SELECT COALESCE(MAX(n), 0) + 1 FROM exec_attempts WHERE run_id = ?1", [run.hex()], |x| x.get(0))?;
+    let me = AttemptRef { run, n };
+    let (placed, kind) = match choice {
+        Choice::Worker { worker, kind, note } => {
+            let offer = OfferId(cs::new_id());
+            let key = match &spec.workspace {
+                WorkspaceSpec::Folder { path } => format!("folder:{worker}:{path}"),
+                WorkspaceSpec::Git { repo, lineage, .. } => format!("git:{repo}:{}", lineage.clone().unwrap_or_else(|| run.hex())),
+            };
+            let begin = tr::begin(kind);
+            let placement = serde_json::to_string(&note)?;
+            cs::insert_attempt(
+                c,
+                &cs::NewAttempt {
+                    run_id: run,
+                    n,
+                    worker_id: worker,
+                    kind,
+                    phase: begin.to,
+                    offer_id: Some(offer),
+                    workspace_key: Some(&key),
+                    placement: Some(&placement),
+                    at: &at,
+                },
+            )?;
+            cs::allocate(c, me, &cs::slot_class(worker), spec.resources.slots, "provisional", &at)?;
+            let body = Command::Offer(wire::Offer {
+                offer,
+                attempt: me,
+                spec_digest: r.spec_digest.clone(),
+                docket: r.docket.clone(),
+                role: spec.role.clone(),
+                agent: spec.agent.clone(),
+                workspace: spec.workspace.clone(),
+                workspace_key: crate::execution::workspace::WorkspaceKey(key),
+                resources: spec.resources.clone(),
+                ttl_ms: wire::Tuning::default().offer_ttl_ms,
+            });
+            cs::outbox_push(c, &cs::worker_principal(worker), Lane::Run, Some(me), Some(1), body, &at)?;
+            (Placed::Offered(me), begin.to)
+        }
+        Choice::Basic { worker, note, .. } => {
+            let begin = tr::begin(AttemptKind::Basic);
+            let placement = serde_json::to_string(&note)?;
+            cs::insert_attempt(
+                c,
+                &cs::NewAttempt {
+                    run_id: run,
+                    n,
+                    worker_id: worker,
+                    kind: AttemptKind::Basic,
+                    phase: begin.to,
+                    offer_id: None,
+                    workspace_key: None,
+                    placement: Some(&placement),
+                    at: &at,
+                },
+            )?;
+            (Placed::Basic(me), begin.to)
+        }
+    };
+    let mut next = r.clone();
+    next.status = tr::status_of(kind).unwrap_or(RunStatus::Placing);
+    next.current_n = Some(n);
+    next.queue = None;
+    next.outcome = None;
+    cs::put_run_moved(c, &r, &next, &at, true)?;
+    Ok(placed)
+}
+
+/// A queued run waits, saying why: its queue reason, a revision on only
+/// when the reason changed.
+fn hold(c: &rusqlite::Connection, r: &RunRow, code: ReasonCode, text: String, at: &str) -> Result<()> {
+    if r.queue.as_ref().is_some_and(|q| q.code == code) {
+        return Ok(());
+    }
+    let mut next = r.clone();
+    next.queue = Some(Queue { code, text, since: at.to_string() });
+    cs::put_run(c, r, &next, at)?;
+    Ok(())
+}
+
+/// Drive what's placed: a reserved offer is prepared (A2, then Prepare),
+/// and a registered wrapper whose binding has no activation yet gets its
+/// Activate (A10). M1-B's admission issues the rest as their edges commit:
+/// Bind after Prepared (A5), a second Bind after a definite NotCreated
+/// (A8a), Settle after the tracker's end (A19t). It issues the Activate as
+/// `Registered` commits too, but a wrapper that registers before its
+/// create's reply has no binding row yet then, so the `Bound` after it
+/// would leave it waiting forever: this pass catches that. True when a
+/// command went into the outbox.
+pub fn drive(core: &mut Core) -> Result<bool> {
+    let prepared = prepare(core)?;
+    let activated = activate(core)?;
+    if prepared || activated {
+        core.runs.outbox.notify_one();
+    }
+    Ok(prepared || activated)
+}
+
+/// A10 for the bindings that wait for it: the attempt Starting, its binding
+/// pending, its wrapper's `Registered` admitted, no activation issued for
+/// it ever; the run still wanted, its docket open, unheld and written
+/// here, its worker active, and a Launch in its policy. One activation per
+/// binding, ever (`exec_activations.binding_id` is unique).
+fn activate(core: &mut Core) -> Result<bool> {
+    let waiting: Vec<(RunId, u32, String, WorkerId, i64, crate::execution::ids::BindingId, u32)> = {
+        let c = core.store.conn();
+        let mut st = c.prepare(
+            "SELECT a.run_id, a.n, r.docket, a.worker_id, a.revision, b.binding_id, b.generation
+             FROM exec_attempts a
+             JOIN exec_runs r ON r.run_id = a.run_id AND r.current_n = a.n AND r.desired = 'run'
+             JOIN exec_bindings b ON b.run_id = a.run_id AND b.n = a.n AND b.state = 'pending' AND b.correlation IS NOT NULL
+             JOIN exec_workers w ON w.worker_id = a.worker_id AND w.state = 'active'
+             WHERE a.phase = 'starting' AND a.kind IN ('embedded', 'remote')
+               AND NOT EXISTS (SELECT 1 FROM exec_activations x WHERE x.binding_id = b.binding_id)
+               AND EXISTS (SELECT 1 FROM exec_events e WHERE e.stream = 'attempt:' || a.run_id || '.' || a.n AND e.disposition = 'admitted'
+                           AND e.bytes LIKE '%\"type\":\"registered\"%' AND e.bytes LIKE '%' || b.binding_id || '%')",
+        )?;
+        let rows = st
+            .query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, i64>(4)?, r.get::<_, String>(5)?, r.get::<_, u32>(6)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut out = Vec::new();
+        for (run, n, docket, worker, rev, binding, generation) in rows {
+            let parse = |s: &str| crate::execution::ids::Id128::parse(s).map_err(|e| anyhow!("{s}: {e}"));
+            out.push((RunId(parse(&run)?), n, docket, WorkerId(parse(&worker)?), rev, crate::execution::ids::BindingId(parse(&binding)?), generation));
+        }
+        out
+    };
+    let mut issued = false;
+    for (run, n, docket, worker, rev, binding, generation) in waiting {
+        // Written here now (the pen trigger), open and unheld.
+        let open = core.store.state(&docket)?.is_some_and(|st| st.is_open() && st.hold.is_none());
+        if !open || !core.writable(&docket) {
+            continue;
+        }
+        let Some(r) = cs::run(core.store.conn(), run)? else { continue };
+        let Some(launch) = r.policy().launch else {
+            say!("runs: {} has no launch in its policy: its wrapper isn't activated", r.alias());
+            continue;
+        };
+        let me = AttemptRef { run, n };
+        core.store.write(|tx| {
+            let c = tx.conn();
+            let at = crate::time::now_ms();
+            let id = crate::execution::ids::ActivationId(cs::new_id());
+            c.execute(
+                "INSERT INTO exec_activations (activation_id, binding_id, run_id, n, intent_revision, state, issued_at) VALUES (?1, ?2, ?3, ?4, ?5, 'issued', ?6)",
+                params![id.hex(), binding.hex(), run.hex(), n, r.revision as i64, at],
+            )?;
+            let body = Command::Activate(wire::Activate {
+                attempt: me,
+                activation: id,
+                binding,
+                generation,
+                intent_revision: r.revision,
+                ttl_ms: wire::Tuning::default().activation_ttl_ms,
+                launch,
+            });
+            cs::outbox_push(c, &cs::worker_principal(worker), Lane::Control, Some(me), Some(rev as u64), body, &at)?;
+            Ok(())
+        })?;
+        say!("runs: {}.{n}'s wrapper registered before its pane's reply: activated now", r.alias());
+        issued = true;
+    }
+    Ok(issued)
+}
+
+/// A reserved offer is prepared: Prepare, once.
+fn prepare(core: &mut Core) -> Result<bool> {
+    core.store.write(|tx| {
+        let c = tx.conn();
+        let mut st = c.prepare(
+            "SELECT a.run_id, a.n, a.offer_id, a.worker_id, a.revision FROM exec_attempts a
+             WHERE a.phase = 'reserved' AND a.offer_id IS NOT NULL AND a.worker_id IS NOT NULL
+               AND NOT EXISTS (SELECT 1 FROM exec_outbox o WHERE o.run_id = a.run_id AND o.n = a.n AND o.body LIKE '%\"type\":\"prepare\"%')",
+        )?;
+        let rows = st
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, i64>(4)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(st);
+        let at = crate::time::now_ms();
+        for (run, n, offer, worker, rev) in &rows {
+            let me = AttemptRef { run: RunId::parse(run).map_err(|e| anyhow!("{e}"))?, n: *n };
+            let body = Command::Prepare(wire::Prepare {
+                offer: OfferId::parse(offer).map_err(|e| anyhow!("{e}"))?,
+                attempt: me,
+                source: None,
+                inputs: Vec::new(),
+                lease_ms: wire::Tuning::default().prepare_lease_ms,
+            });
+            let w = WorkerId::parse(worker).map_err(|e| anyhow!("{e}"))?;
+            cs::outbox_push(c, &cs::worker_principal(w), Lane::Run, Some(me), Some(*rev as u64), body, &at)?;
+        }
+        Ok(!rows.is_empty())
+    })
+}
+
+/// One pass of the loop: place every run that waits, drive what's placed.
+/// Returns the basic creates to run, and the dockets whose pen holds a run.
+fn pass(core: &mut Core) -> (Vec<AttemptRef>, BTreeSet<String>) {
+    let queued: Vec<RunId> = (|| -> Result<Vec<RunId>> {
+        let c = core.store.conn();
+        let mut st = c.prepare("SELECT run_id FROM exec_runs WHERE status = 'queued' AND desired = 'run' ORDER BY created_at, run_id")?;
+        let ids = st.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(ids.iter().filter_map(|i| RunId::parse(i).ok()).collect())
+    })()
+    .unwrap_or_else(|e| {
+        say!("runs: reading the queued runs: {e:#}");
+        Vec::new()
+    });
+    core.runs.held.clear();
+    for run in queued {
+        if let Err(e) = place(core, run) {
+            say!("runs: placing {run}: {e:#}");
+        }
+    }
+    if let Err(e) = drive(core) {
+        say!("runs: driving placed runs: {e:#}");
+    }
+    (std::mem::take(&mut core.runs.basic), core.runs.held.clone())
+}
+
+/// The dispatcher's loop, supervised in `serve`: a pass, then wait for a
+/// wake (a submit, an admitted edge, a requeue), a change on a docket whose
+/// pen holds a run (its return, S8 note), or five seconds.
+pub async fn run(shared: Shared) {
+    let (wake, mut events) = {
+        let core = shared.lock();
+        (core.runs.wake.clone(), core.events.subscribe())
+    };
+    loop {
+        let (basic, held) = pass(&mut shared.lock());
+        for a in basic {
+            tokio::spawn(crate::start::basic(shared.clone(), a));
+        }
+        let tick = tokio::time::sleep(Duration::from_secs(5));
+        tokio::pin!(tick);
+        loop {
+            tokio::select! {
+                _ = wake.notified() => break,
+                _ = &mut tick => break,
+                ev = events.recv() => match ev {
+                    Ok(v) if v["type"] == "docket" && v["docket"].as_str().is_some_and(|d| held.contains(d)) => break,
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => break,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                },
+            }
+        }
+    }
+}
+
+// ---- until_bound (§7.1, S6) --------------------------------------------------------
+
+/// For callers that need a pane back (the legacy start route, Review,
+/// Build): wait until the run's attempt is Running, Ended, or Unknown, or
+/// `timeout` passes. Waits on the run's watch channel, which each change
+/// here notifies, and looks again every two seconds besides, for a change
+/// made elsewhere (the tracker's); never holds the hub lock while it waits.
+pub async fn until_bound(shared: &Shared, run: RunId, timeout: Duration) -> Bound {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut rx = shared.lock().runs.watch(run);
+    loop {
+        let now = {
+            let core = shared.lock();
+            bound_now(core.store.conn(), run)
+        };
+        match now {
+            Ok(Some(b)) => return b,
+            Ok(None) => {}
+            Err(e) => say!("runs: reading {run}: {e:#}"),
+        }
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            let core = shared.lock();
+            return match cs::run(core.store.conn(), run) {
+                Ok(Some(r)) => Bound::Waiting { status: r.status, queue: r.queue.map(|q| QueueReason { code: q.code, text: q.text, since: q.since }) },
+                _ => Bound::Waiting { status: RunStatus::Queued, queue: None },
+            };
+        }
+        let _ = tokio::time::timeout(left.min(Duration::from_secs(2)), rx.changed()).await;
+    }
+}
+
+/// The run's state as `until_bound` answers it, or None while it's still
+/// on its way.
+pub fn bound_now(c: &rusqlite::Connection, run: RunId) -> Result<Option<Bound>> {
+    let Some(r) = cs::run(c, run)? else { return Ok(Some(Bound::Unknown { reason: ReasonCode::Other })) };
+    let current = match r.current_n {
+        Some(n) => cs::attempt(c, AttemptRef { run, n })?,
+        None => None,
+    };
+    let Some(a) = current else {
+        return Ok((r.status == RunStatus::Ended).then(|| {
+            Bound::Ended(AttemptEnd {
+                outcome: r.outcome.unwrap_or(Outcome::Canceled),
+                reason: ReasonCode::CanceledByOwner,
+                at: r.updated_at.clone(),
+                exit: None,
+                receipt: None,
+                late: Vec::new(),
+            })
+        }));
+    };
+    Ok(match a.phase {
+        AttemptPhase::Running | AttemptPhase::Waiting | AttemptPhase::Suspended | AttemptPhase::Finishing => {
+            let b = cs::binding_of(c, a.attempt_ref())?.and_then(|b| b.binding());
+            b.map(|binding| {
+                let created = crate::runtime::Created { session_id: binding.session.clone(), window_id: binding.window.clone(), block_id: binding.block.clone() };
+                Bound::Running { binding, created }
+            })
+        }
+        AttemptPhase::Unknown | AttemptPhase::Quarantined => Some(Bound::Unknown { reason: a.reason.unwrap_or(ReasonCode::Unreconciled) }),
+        // Requeued (R4): another attempt follows.
+        AttemptPhase::Ended if r.status != RunStatus::Ended => None,
+        AttemptPhase::Ended => a.end().map(Bound::Ended),
+        _ => None,
+    })
+}
+
+// ---- cancel (N3, §7.3) -------------------------------------------------------------
+
+/// What a cancel does with the agent's pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pane {
+    /// Interrupt the agent and keep its terminal: a tracker-owned attempt
+    /// that runs ends in the cancel's own commit (A19t), the interrupt after.
+    Keep,
+    /// Stop it and close its pane (A20); the attempt ends with the proof.
+    Close,
+}
+
+/// A cancel, as the owner API's `cancel` command carries it (§9.2).
+#[derive(Clone, Debug)]
+pub struct Cancel {
+    pub expected_revision: Option<Revision>,
+    pub pane: Pane,
+    /// The owner's words, for the log.
+    pub reason: Option<String>,
+    /// The command's ID: the same command again gets the first answer
+    /// (`exec_owner_commands`).
+    pub command: Option<CommandId>,
+}
+
+/// What a cancel leaves to do after its commit, off the hub lock.
+#[derive(Debug, Default)]
+struct After {
+    /// Panes to close: (session, block).
+    close: Vec<(String, String)>,
+    /// Panes to interrupt: (session, block).
+    interrupt: Vec<(String, String)>,
+    /// Panes the tracker let go of in the commit.
+    forget: Vec<String>,
+    outbox: bool,
+}
+
+/// The owner API's (and a controller's) cancel of a run (§7.3's two rows,
+/// N3, §4.4): refused when the revision moved (`stale_revision`) or the
+/// run ended (`already_ended`); a run still queued ends at once (R2); a
+/// tracker-owned attempt that runs, with `Pane::Keep`, ends in this commit
+/// (A19t, `canceled`), with its interrupt after; anything else goes to
+/// Stopping (A20), and its worker is told (a Cancel on the control lane),
+/// or for a basic or attached one the control plane closes its pane after
+/// the commit, and the tracker ends it. A second cancel of a stopping run
+/// is a no-op.
+#[allow(clippy::result_large_err)] // The API's own error body (§3.5).
+pub fn cancel(shared: &Shared, by: &Submitter, run: RunId, req: Cancel) -> Result<RunState, ApiError> {
+    let mut core = shared.lock();
+    let (state, after) = cancel_in(&mut core, by, run, &req)?;
+    finish(&mut core, run, after);
+    Ok(state)
+}
+
+#[allow(clippy::result_large_err)]
+fn cancel_in(core: &mut Core, by: &Submitter, run: RunId, req: &Cancel) -> Result<(RunState, After), ApiError> {
+    let signer = core.runs.worker.as_ref().map(|w| Receipts(w.signer.clone()));
+    let principal = by.principal();
+    let digest =
+        Digest::of(json!({ "action": "cancel", "run": run.hex(), "expected_revision": req.expected_revision, "keep_pane": req.pane == Pane::Keep }).to_string().as_bytes());
+    let res = core.commit(&[Who::Hub, Who::Owner], |tx, s| {
+        let c = tx.conn();
+        if let Some(cmd) = req.command
+            && let Some((d, body)) = c
+                .query_row("SELECT digest, response FROM exec_owner_commands WHERE principal = ?1 AND command_id = ?2", params![principal, cmd.hex()], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .optional()?
+        {
+            if d != digest.as_str() {
+                return Err(Refused(api_error(ErrorCode::RequestConflict, format!("Command {} was already used for another command. Use a new command ID.", cmd.short()))).into());
+            }
+            let state: RunState = serde_json::from_str(&body)?;
+            return Ok((state, After::default()));
+        }
+        let Some(r) = cs::run(c, run)? else { return Err(Refused(api_error(ErrorCode::NotFound, format!("There's no run {run}."))).into()) };
+        let mut after = After::default();
+        cancel_tx(tx, s, &r, by, req, signer.as_ref().map(|x| x as &dyn SignReceipt), &mut after)?;
+        let state = cs::run_state(tx.conn(), run)?.ok_or_else(|| anyhow!("run {run} wasn't kept"))?;
+        if let Some(cmd) = req.command {
+            tx.conn().execute(
+                "INSERT INTO exec_owner_commands (principal, command_id, subject, digest, response, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![principal, cmd.hex(), format!("run:{}", run.hex()), digest.as_str(), serde_json::to_string(&state)?, crate::time::now_ms()],
+            )?;
+        }
+        Ok((state, after))
+    });
+    match res {
+        Ok((v, _)) => Ok(v),
+        Err(e) => match e.downcast::<Refused>() {
+            Ok(Refused(api)) => Err(api),
+            Err(e) => Err(unavailable("cancel the run", &e)),
+        },
+    }
+}
+
+/// The cancel itself, inside the caller's transaction.
+fn cancel_tx(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, r: &RunRow, by: &Submitter, req: &Cancel, receipts: Option<&dyn SignReceipt>, after: &mut After) -> Result<()> {
+    let c = tx.conn();
+    let at = crate::time::now_ms();
+    if let Some(want) = req.expected_revision
+        && want != r.revision
+    {
+        let mut api = api_error(
+            ErrorCode::StaleRevision,
+            format!("{} changed since revision {want}: it's {} now. Look again before canceling.", r.alias(), cs::word(&r.status).replace('_', " ")),
+        );
+        api.revision = Some(r.revision);
+        api.run = Some(r.run_id);
+        return Err(Refused(api).into());
+    }
+    if r.status == RunStatus::Ended {
+        let mut api =
+            api_error(ErrorCode::AlreadyEnded, format!("{} ended already ({}).", r.alias(), r.outcome.map(|o| cs::word(&o).replace('_', " ")).unwrap_or_else(|| "ended".into())));
+        api.run = Some(r.run_id);
+        return Err(Refused(api).into());
+    }
+    let who = match by {
+        Submitter::Owner => s.owner().to_string(),
+        Submitter::Controller(_) => by.principal(),
+    };
+    if let Some(why) = &req.reason {
+        say!("runs: {} canceled by {who}: {why}", r.alias());
+    }
+    let current = match r.current_n {
+        Some(n) => cs::attempt(c, AttemptRef { run: r.run_id, n })?.filter(|a| a.phase != AttemptPhase::Ended),
+        None => None,
+    };
+    let reason = Value::String(cs::word(&ReasonCode::CanceledByOwner));
+    let Some(a) = current else {
+        // R2: still queued, with no attempt: it ends now.
+        let rs = tr::run_step(&tr::Run { status: r.status, desired: r.desired, outcome: r.outcome }, &tr::RunEvent::Cancel, by.actor()).map_err(|e| {
+            let mut api = api_error(ErrorCode::StaleRevision, format!("{} can't be canceled now ({:?}): look again.", r.alias(), e.reason));
+            api.revision = Some(r.revision);
+            Refused(api)
+        })?;
+        let mut next = r.clone();
+        next.desired = Desired::Cancel;
+        next.status = rs.to;
+        next.outcome = rs.outcome;
+        next.holds_role = false;
+        next.queue = None;
+        cs::put_run(c, r, &next, &at)?;
+        for data in [
+            json!({ "what": "run", "v": 1, "event": "cancel-requested", "run": r.run_id.hex(), "by": who, "reason": reason }),
+            json!({ "what": "run", "v": 1, "event": "ended", "run": r.run_id.hex(), "outcome": "canceled", "reason": reason }),
+        ] {
+            record_outbox::write(tx, s, RunEntry { docket: &r.docket, kind: "observed", body: None, data, blobs: Vec::new(), run: r.run_id, n: None })?;
+        }
+        return Ok(());
+    };
+    if a.phase == AttemptPhase::Stopping {
+        return Ok(());
+    }
+    if a.phase == AttemptPhase::Quarantined {
+        let mut api = api_error(ErrorCode::StaleRevision, format!("{}.{} is quarantined: resolve it (wh run resolve) or mark it lost (wh run mark-lost).", r.alias(), a.n));
+        api.revision = Some(r.revision);
+        api.run = Some(r.run_id);
+        return Err(Refused(api).into());
+    }
+    let binding = cs::binding_of(c, a.attempt_ref())?;
+    let pane = binding.as_ref().and_then(|b| Some((b.session.clone().unwrap_or_default(), b.block.clone()?)));
+    // N3: a tracker-owned attempt that runs, its pane kept: it ends in this
+    // commit (A19t, canceled), and its interrupt runs after.
+    if req.pane == Pane::Keep
+        && a.kind.tracker_owned()
+        && let Some((session, block)) = &pane
+        && tr::step(&a.attempt(), &Event::Release, Actor::Tracker).is_ok()
+    {
+        let mut want = r.clone();
+        want.desired = Desired::Cancel;
+        cs::put_run(c, r, &want, &at)?;
+        record_outbox::write(
+            tx,
+            s,
+            RunEntry {
+                docket: &r.docket,
+                kind: "observed",
+                body: None,
+                data: json!({ "what": "run", "v": 1, "event": "cancel-requested", "run": r.run_id.hex(), "by": who, "reason": reason }),
+                blobs: Vec::new(),
+                run: r.run_id,
+                n: None,
+            },
+        )?;
+        let end = TrackerEnd { why: ReasonCode::CanceledByOwner, receipts };
+        let released = agent_tx::release_only(tx, s, &r.docket, block, "canceled", end)?;
+        anyhow::ensure!(released.ended == Some(a.attempt_ref()), "{}.{}'s release didn't end it", r.alias(), a.n);
+        after.forget.push(block.clone());
+        after.interrupt.push((session.clone(), block.clone()));
+        after.outbox = a.kind.dispatched();
+        return Ok(());
+    }
+    // A20: Stopping. The cancel commits first (§4.4).
+    let step = tr::step(&a.attempt(), &Event::Cancel, by.actor()).map_err(|e| {
+        let mut api = api_error(ErrorCode::StaleRevision, format!("{}.{} can't be canceled while it's {} ({:?}).", r.alias(), a.n, cs::word(&a.phase), e.reason));
+        api.revision = Some(r.revision);
+        Refused(api)
+    })?;
+    let mut want = r.clone();
+    want.desired = Desired::Cancel;
+    let reason_code = if matches!(by, Submitter::Controller(_)) { ReasonCode::CanceledByController } else { ReasonCode::CanceledByOwner };
+    let applied = admit::apply(tx, s, &want, &a, step, Effects { reason: Some(reason_code), by: Some(who), ..Default::default() })?;
+    if a.kind.dispatched()
+        && let Some(w) = a.worker_id
+    {
+        // An agent that never ran has no pane to keep.
+        let close = req.pane == Pane::Close || !matches!(a.phase, AttemptPhase::Running | AttemptPhase::Waiting | AttemptPhase::Suspended | AttemptPhase::Unknown);
+        let body = Command::Cancel(wire::Cancel { attempt: a.attempt_ref(), generation: binding.as_ref().map(|b| b.generation), reason: reason_code, close_pane: close });
+        cs::outbox_push(tx.conn(), &cs::worker_principal(w), Lane::Control, Some(a.attempt_ref()), Some(applied.attempt.revision), body, &at)?;
+        after.outbox = true;
+    } else if let Some((session, block)) = pane {
+        // A basic or attached run: the control plane closes the pane after
+        // the commit, and the tracker ends the attempt (N3).
+        if req.pane == Pane::Close {
+            after.close.push((session, block));
+        } else {
+            after.interrupt.push((session, block));
+        }
+    }
+    Ok(())
+}
+
+/// After a cancel's commit, under the same lock: the tracker forgets the
+/// panes it let go of, the link and the loop wake, and the runtime calls
+/// (close, interrupt) run off the lock.
+fn finish(core: &mut Core, run: RunId, after: After) {
+    for b in &after.forget {
+        core.agents.by_block.remove(b);
+    }
+    if !after.forget.is_empty() {
+        core.live_changed();
+    }
+    if after.outbox {
+        core.runs.outbox.notify_one();
+    }
+    core.runs.changed(run);
+    core.runs.wake();
+    if after.close.is_empty() && after.interrupt.is_empty() {
+        return;
+    }
+    let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
+    rt.spawn(async move {
+        for (session, block) in after.close {
+            if let Err(e) = crate::runtime::for_id(&block).close(&session, &block).await {
+                say!("runs: closing {block} after its cancel: {e:#}");
+            }
+        }
+        for (session, block) in after.interrupt {
+            if let Err(e) = crate::runtime::for_id(&block).keys(&session, &block, &["escape"]).await {
+                say!("runs: interrupting {block} after its cancel: {e:#}");
+            }
+        }
+    });
+}
+
+/// A forced pen move (§7.4's last sentence): every attempt on `docket`
+/// that blocks it is canceled (A20), its pane closed, under the hub lock
+/// the move holds. The aliases canceled (`D-12/r2.1`), for its reply.
+/// `fleet::pen` calls it.
+pub fn cancel_blocking(core: &mut Core, docket: &str) -> Result<Vec<String>> {
+    let blocking: Vec<(RunId, String)> = {
+        let c = core.store.conn();
+        let mut out = Vec::new();
+        for r in cs::runs_on(c, docket)? {
+            for a in cs::attempts(c, r.run_id)? {
+                if tr::blocks_pen(a.phase, a.kind) && r.current_n == Some(a.n) {
+                    out.push((r.run_id, format!("{}.{}", r.alias(), a.n)));
+                }
+            }
+        }
+        out
+    };
+    let mut done = Vec::new();
+    for (run, alias) in blocking {
+        let req = Cancel { expected_revision: None, pane: Pane::Close, reason: Some(format!("{docket}'s pen was given with force")), command: None };
+        match cancel_in(core, &Submitter::Owner, run, &req) {
+            Ok((_, after)) => {
+                finish(core, run, after);
+                done.push(alias);
+            }
+            Err(e) => say!("runs: {alias} wasn't canceled for {docket}'s pen move: {}", e.message),
+        }
+    }
+    Ok(done)
+}
+
+/// The embedded worker's receipt signer, for the tracker's ends this module
+/// commits (A19t on a cancel with its pane kept).
+pub(crate) struct Receipts(pub crate::worker::ReceiptSigner);
+
+impl SignReceipt for Receipts {
+    fn observed_exit(&self, r: crate::execution::receipt::Receipt) -> Result<String> {
+        Ok(self.0.sign(&r))
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

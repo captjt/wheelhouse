@@ -49,6 +49,9 @@ pub struct Core {
     ///
     /// Lock order: the hub lock first, then this one's, never the reverse.
     pub starting: crate::start::Starting,
+    /// Fleet v2's dispatcher, for this boot: its embedded worker, its wakes
+    /// and the runs callers wait on (`control::dispatch`).
+    pub runs: crate::control::dispatch::Runs,
     /// Previews up now, by their tailnet port.
     pub previews: std::collections::BTreeMap<u16, crate::preview::Live>,
     /// The Review protocol's live state.
@@ -219,6 +222,7 @@ impl Core {
             pen_skipped: Default::default(),
             work_tries: Default::default(),
             starting: Default::default(),
+            runs: Default::default(),
             previews: Default::default(),
             review: Default::default(),
             build: Default::default(),
