@@ -19,10 +19,13 @@
 # session or a pane: "fail_open": true refuses it before anything is made,
 # as a server that's gone does (exit 4); "open_reply": "bad" makes it and then answers with JSON
 # that doesn't read, and "lost" makes it and then fails, as a connection
-# that drops after the request went in; "open_delay": N waits N seconds
+# that drops after the request went in; "hold_reply": true makes it and
+# then waits to answer while it stays true (a minute at most), so a test
+# lets the hub see the pane before the start settles; "open_delay": N waits N seconds
 # first (counting each wait in "opening"); and "fail_rename": N names a new
 # session's first pane after its program, as Rex does, and fails the next N
 # `block rename` calls.
+# "fail_hosts": N fails the next N `rex hosts` listings.
 # Reads that fail alone, the rest answering: "fail_view" (a session's
 # session.view), "fail_status" (a pane's program_status) and "fail_process"
 # (a pane's process), each true for every one or a list of the session or
@@ -91,6 +94,11 @@ before_open() {
 }
 # Its reply, once it's open: as asked, or one that doesn't read, or none.
 open_reply() { # json
+  local i=0
+  while [ "$(q '$w.hold_reply // false')" = true ] && [ $i -lt 600 ]; do
+    sleep 0.1
+    i=$((i + 1))
+  done
   case "$(q '$w.open_reply // ""' | jq -r .)" in
     bad) echo '{"session_id": "trunc' ;;
     lost) echo 'Error: stream response "control-1" failed: connection lost' >&2; exit 1 ;;
@@ -104,7 +112,12 @@ block() { # session block filter
 
 case "${1:-}" in
   hosts)
-    # hosts list --json
+    # hosts list --json: the next "fail_hosts" fail.
+    if [ "$(q '$w.fail_hosts // 0')" != 0 ]; then
+      edit '.fail_hosts -= 1'
+      echo "Error: hosts list: the hosts couldn't be read" >&2
+      exit 1
+    fi
     jq -c '{hosts: [(.hosts // {}) | to_entries[] | {host: ({label: .key} + (.value | {this_machine, host_id, endpoints} | with_entries(select(.value != null))))}], home: {label: "mac", this_machine: true}}' "$world"
     ;;
   events)

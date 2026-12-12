@@ -20,11 +20,16 @@ digest and signature.
 | `wire/exchange.json` | One attempt from offer to running, each reply's exact bytes and signature, plus the wrapper's local calls |
 | `wire/lost-ack.json` | WH-FLEET §6's lost acknowledgment, all four branches |
 | `record.json` | Every run milestone's entry shape (§6) |
+| `api/not-admitted.json` | A consumed activation never admitted: `exec: admitting`, then `NotAdmitted` from Unknown (V3) |
+| `api/basic.json` | A basic start adopted by its label (A31a), ended with a `control_observed` receipt |
+| `api/stalled.json` | A stalled attempt quarantined (A33), its attention item, a pen move's note, and `mark_lost` |
+| `api/pen-away.json` | A run ending while its docket's pen is away: `exec_record_outbox` rows and their drain |
 
 Keys are made from fixed test seeds: M1's embedded worker is bytes 0 to 31,
-the enrolled laptop (M2) is bytes 32 to 63, and the Studio's control key is
-32 bytes of 7. They sign nothing outside these files. The `api/` files are M1
-on one Mac (`D-` dockets), except `queued.json`; the `wire/` files are M2 on
-the Studio (`S-` dockets).
+the enrolled laptop (M2) is bytes 32 to 63, the Studio's control key is
+32 bytes of 7, and the Mac's own hub's `exec-control` key is bytes 64 to 95.
+They sign nothing outside these files. The `api/` files are M1 on one Mac
+(`D-` dockets), except `queued.json`; the `wire/` files are M2 on the Studio
+(`S-` dockets).
 
 A change to any file here needs a revision of `docs/fleet-v2.md` first.

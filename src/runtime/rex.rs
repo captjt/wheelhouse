@@ -1112,15 +1112,55 @@ pub fn apply_event_on(m: &mut Mirror, ev: &Value, server: Option<&str>) -> Chang
     changes
 }
 
+/// How often `rex hosts` is listed once it lists.
+const HOSTS_EVERY: Duration = Duration::from_secs(60);
+
+/// When `rex hosts` is listed next: a minute after a listing that worked,
+/// and after one that failed, soon (a second, then twice as long each
+/// time, up to the minute). A failure is said once, and again only when
+/// its error changes; the first listing after it says so too.
+#[derive(Default)]
+struct Listing {
+    retry: Option<Duration>,
+    said: Option<String>,
+}
+
+impl Listing {
+    /// A listing worked: the wait until the next, and what to say.
+    fn listed(&mut self) -> (Duration, Option<String>) {
+        self.retry = None;
+        (HOSTS_EVERY, self.said.take().map(|_| "listing Rex's hosts again".to_string()))
+    }
+
+    /// A listing failed with `err`: the wait until the next, and what to say.
+    fn failed(&mut self, err: &str) -> (Duration, Option<String>) {
+        let wait = self.retry.unwrap_or(Duration::from_secs(1));
+        self.retry = Some((wait * 2).min(HOSTS_EVERY));
+        let say = (self.said.as_deref() != Some(err)).then(|| format!("couldn't list Rex's hosts, trying again soon: {err}"));
+        self.said = Some(err.to_string());
+        (wait, say)
+    }
+}
+
 /// The Rex hosts' followers: one for each host in `rex hosts`, started when
-/// it's added and stopped when it's taken out, the list read every minute.
-/// A host that's gone takes its panes out of the mirror with it.
+/// it's added and stopped when it's taken out, the list read every minute
+/// ([`Listing`]: sooner after one that failed). A host that's gone takes
+/// its panes out of the mirror with it.
 pub async fn follow_hosts(shared: Shared) {
     let mut running: std::collections::BTreeMap<String, tokio::task::JoinHandle<()>> = std::collections::BTreeMap::new();
     // How many listings in a row each followed host has been missing from.
     let mut missing: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
+    let mut listing = Listing::default();
     loop {
-        if let Ok(hosts) = Rex::default().hosts().await {
+        let listed = Rex::default().hosts().await;
+        let (wait, say) = match &listed {
+            Ok(_) => listing.listed(),
+            Err(e) => listing.failed(&format!("{e:#}")),
+        };
+        if let Some(s) = say {
+            say!("{s}");
+        }
+        if let Ok(hosts) = listed {
             // A Mac in the fleet with its own hub runs its own panes: this hub
             // keeps off its Rex, even when it's still in rex hosts (fleet).
             let foreign = shared.lock().link.foreign("rex");
@@ -1175,7 +1215,7 @@ pub async fn follow_hosts(shared: Shared) {
         }
         let changed = shared.lock().link.foreign_changed.clone();
         tokio::select! {
-            _ = sleep(Duration::from_secs(60)) => {}
+            _ = sleep(wait) => {}
             _ = changed.notified() => {}
         }
     }
@@ -1566,6 +1606,51 @@ mod tests {
         resync(shared, rex, Fetch::All).await.unwrap();
         wait_out_grace(shared);
         assert_eq!(after(shared, d, block), ("done".into(), dockets, 1), "and only once");
+    }
+
+    /// A failed `rex hosts` listing is tried again after 1 s, then twice
+    /// as long each time up to a minute, said once per error; one that
+    /// works says so and waits the minute again.
+    #[test]
+    fn a_failed_hosts_listing_is_said_once_and_tried_again_soon() {
+        let s = |n: u64| Duration::from_secs(n);
+        let mut l = Listing::default();
+        let (wait, said) = l.failed("busy");
+        assert_eq!(wait, s(1));
+        assert!(said.is_some_and(|m| m.contains("busy")));
+        let waits: Vec<_> = (0..7).map(|_| l.failed("busy")).collect();
+        assert_eq!(waits.iter().map(|w| w.0).collect::<Vec<_>>(), [2, 4, 8, 16, 32, 60, 60].map(s));
+        assert!(waits.iter().all(|w| w.1.is_none()), "the same error is said once");
+        let (wait, said) = l.failed("gone");
+        assert!(wait == s(60) && said.is_some_and(|m| m.contains("gone")), "a new error is said");
+        assert_eq!(l.listed(), (s(60), Some("listing Rex's hosts again".into())));
+        assert_eq!(l.listed(), (s(60), None));
+        assert_eq!(l.failed("busy").0, s(1), "a failure after one that worked starts over");
+    }
+
+    /// A first `rex hosts` listing that fails (Rex busy as the hub starts)
+    /// is tried again within seconds, not a minute later: the host is
+    /// followed, ready for agents, well before then.
+    #[tokio::test]
+    async fn a_host_is_followed_soon_after_its_listing_fails() {
+        let _lock = crate::settings::ENV_LOCK.lock().await;
+        let (host, session, block) = ("m0-listing", "session:m0-listing", "block:m0-listing");
+        let world = World::new("m0-listing", host, session, block);
+        let mut w: Value = serde_json::from_str(&std::fs::read_to_string(&world.path).unwrap()).unwrap();
+        w["fail_hosts"] = json!(1);
+        std::fs::write(&world.path, w.to_string()).unwrap();
+        let shared = Shared::new(crate::hub::test_core());
+        let since = std::time::Instant::now();
+        let follower = tokio::spawn(follow_hosts(shared.clone()));
+        let ready = || shared.lock().mirror.host_links.get(host).is_some_and(|l| l.connected);
+        while !ready() && since.elapsed() < Duration::from_secs(20) {
+            sleep(Duration::from_millis(100)).await;
+        }
+        follower.abort();
+        let took = since.elapsed();
+        let w: Value = serde_json::from_str(&std::fs::read_to_string(&world.path).unwrap()).unwrap();
+        assert_eq!(w["fail_hosts"], 0, "the first listing failed");
+        assert!(ready() && took < Duration::from_secs(10), "{host} followed after {took:?}");
     }
 
     #[tokio::test]
