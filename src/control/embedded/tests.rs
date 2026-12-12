@@ -71,7 +71,7 @@ async fn admission_answers_as_the_exec_handler_reads_it() {
         &shared,
         &crate::control::dispatch::Submitter::Owner,
         acc.run,
-        crate::control::dispatch::Cancel { expected_revision: None, pane: crate::control::dispatch::Pane::Close, reason: None, command: None },
+        crate::control::dispatch::Cancel { expected_revision: None, expected_attempt: None, pane: crate::control::dispatch::Pane::Close, reason: None, command: None },
     )
     .unwrap();
     assert_eq!(HubAdmit(shared.clone()).started(&x), Admission::Refused { reason: ReasonCode::CanceledByOwner, canceled: true });
@@ -86,6 +86,35 @@ async fn admission_answers_as_the_exec_handler_reads_it() {
     let shared = Shared::new(core);
     assert_eq!(HubAdmit(shared.clone()).started(&x), Admission::Refused { reason: ReasonCode::DocketNotWritable, canceled: false });
     assert_eq!(cs::attempt(shared.lock().store.conn(), me).unwrap().unwrap().phase, AttemptPhase::Starting, "nothing admitted");
+}
+
+/// Review m1-d1 r1 §4, Settle's wake: a tracker release of an embedded
+/// attempt (its pane gone) queues a Settle, and the embedded link hands it
+/// to the worker at once, not after its idle exchange's 10 s.
+#[tokio::test]
+async fn a_tracker_release_hands_its_settle_on_at_once() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let h = Scratch::new("settle", json!({})).await;
+    let (status, v) = h.post_start(json!({ "app": "claude", "cwd": h.work, "prompt": "Fix it" }), None).await;
+    assert_eq!(status, 200, "{v}");
+    let run = RunId::parse(v["run"].as_str().unwrap()).unwrap();
+    let block = v["block"].as_str().unwrap().to_string();
+    let me = AttemptRef { run, n: 1 };
+    let principal = cs::worker_principal(h.w.worker);
+    // The link goes idle: its exchange waits on the outbox.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    crate::agents::TEST_RECEIPTS.with(|r| *r.borrow_mut() = Some(h.w.signer.clone()));
+    crate::agents::gone_for_good(&mut h.shared.lock(), &block);
+    crate::agents::TEST_RECEIPTS.with(|r| *r.borrow_mut() = None);
+    let t = std::time::Instant::now();
+    assert_eq!(cs::attempt(h.shared.lock().store.conn(), me).unwrap().unwrap().phase, AttemptPhase::Ended);
+    let settled = |core: &crate::hub::Core| {
+        let c = core.store.conn();
+        let queued: i64 = c.query_row("SELECT count(*) FROM exec_outbox WHERE body LIKE '%\"type\":\"settle\"%'", [], |r| r.get(0)).unwrap();
+        queued == 1 && !cs::outbox_pending(c, &principal).unwrap().iter().any(|c| matches!(&c.body, Command::Settle(s) if s.attempt == me))
+    };
+    h.until("the worker took the Settle", || settled(&h.shared.lock())).await;
+    assert!(t.elapsed() < Duration::from_secs(3), "the Settle waited {:?}: the link wasn't woken", t.elapsed());
 }
 
 /// N10: an exec that fails after its admission ends the attempt through
@@ -172,7 +201,7 @@ async fn register_answers_welcome_with_a_verdict_for_each_attempt() {
         &shared,
         &crate::control::dispatch::Submitter::Owner,
         canceled.run,
-        crate::control::dispatch::Cancel { expected_revision: None, pane: crate::control::dispatch::Pane::Close, reason: None, command: None },
+        crate::control::dispatch::Cancel { expected_revision: None, expected_attempt: None, pane: crate::control::dispatch::Pane::Close, reason: None, command: None },
     )
     .unwrap();
     // An attempt the control plane ended (a keep-pane cancel): it holds nothing now.
@@ -184,7 +213,7 @@ async fn register_answers_welcome_with_a_verdict_for_each_attempt() {
         &shared,
         &crate::control::dispatch::Submitter::Owner,
         gone.run,
-        crate::control::dispatch::Cancel { expected_revision: None, pane: crate::control::dispatch::Pane::Keep, reason: None, command: None },
+        crate::control::dispatch::Cancel { expected_revision: None, expected_attempt: None, pane: crate::control::dispatch::Pane::Keep, reason: None, command: None },
     )
     .unwrap();
     let l = link(&shared);

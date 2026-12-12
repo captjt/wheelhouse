@@ -12,7 +12,7 @@
 //! what an owner, a controller or a pen move asks to.
 
 use anyhow::{Result, anyhow};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::params;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -22,12 +22,13 @@ use tokio::sync::{Notify, watch};
 use super::accept::{self, Accepted, Submission, api_error};
 use super::admit::{self, Effects};
 use super::agent_tx::{self, SignReceipt, TrackerEnd};
+use super::api::{self, OwnerCommand};
 use super::normalize::{self, Ctx};
 use super::record_outbox::{self, RunEntry};
 use super::store::{self as cs, Queue, RunRow};
 use crate::execution::binding::Binding;
 use crate::execution::codes::{ApiError, ErrorCode, Outcome, ReasonCode};
-use crate::execution::ids::{AttemptRef, CommandId, Digest, OfferId, RequestId, Revision, RunId, WorkerId};
+use crate::execution::ids::{AttemptRef, OfferId, RequestId, Revision, RunId, WorkerId};
 use crate::execution::spec::{Placement, RunRequest, RunSpec, Target, WorkspaceSpec};
 use crate::execution::state::{AttemptEnd, AttemptPhase, Desired, QueueReason, RunState, RunStatus};
 use crate::execution::transition::{self as tr, Actor, AttemptKind, Event};
@@ -405,7 +406,7 @@ pub fn snapshot(c: &rusqlite::Connection) -> Result<Snapshot> {
 
 /// What `place` did.
 #[derive(Debug, PartialEq)]
-enum Placed {
+pub enum Placed {
     /// Not queued (any more), or it has an attempt already.
     Nothing,
     /// A1: an offer to a worker.
@@ -422,6 +423,20 @@ enum Placed {
 pub fn place(core: &mut Core, run: RunId) -> Result<()> {
     let snap = snapshot(core.store.conn())?;
     let (placed, _) = core.commit(&[Who::Hub], |tx, s| place_in(tx, s, run, &snap))?;
+    after_place(core, run, placed);
+    Ok(())
+}
+
+/// `place` inside the caller's transaction (a retry's, A28 then A1): call
+/// `after_place` once it commits.
+pub fn place_tx(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, run: RunId) -> Result<Placed> {
+    let snap = snapshot(tx.conn())?;
+    place_in(tx, s, run, &snap)
+}
+
+/// After a placement commits: its worker's offer goes out, its basic
+/// create runs, or a pen that holds it is watched.
+pub fn after_place(core: &mut Core, run: RunId, placed: Placed) {
     match placed {
         Placed::Nothing => {}
         Placed::Offered(_) => core.runs.outbox.notify_one(),
@@ -433,7 +448,6 @@ pub fn place(core: &mut Core, run: RunId) -> Result<()> {
         }
     }
     core.runs.changed(run);
-    Ok(())
 }
 
 fn place_in(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, run: RunId, snap: &Snapshot) -> Result<Placed> {
@@ -740,12 +754,21 @@ pub enum Pane {
 #[derive(Clone, Debug)]
 pub struct Cancel {
     pub expected_revision: Option<Revision>,
+    /// The attempt the caller saw current.
+    pub expected_attempt: Option<u32>,
     pub pane: Pane,
     /// The owner's words, for the log.
     pub reason: Option<String>,
-    /// The command's ID: the same command again gets the first answer
-    /// (`exec_owner_commands`).
-    pub command: Option<CommandId>,
+    /// The owner API's command, kept by its ID in the cancel's own commit:
+    /// the same command again gets the first answer's bytes.
+    pub command: Option<OwnerCommand>,
+}
+
+impl Cancel {
+    /// A cancel with no expectations and no command.
+    pub fn plain(pane: Pane, reason: Option<String>) -> Self {
+        Cancel { expected_revision: None, expected_attempt: None, pane, reason, command: None }
+    }
 }
 
 /// What a cancel leaves to do after its commit, off the hub lock.
@@ -774,17 +797,30 @@ pub fn cancel(shared: &Shared, by: &Submitter, run: RunId, req: Cancel) -> Resul
     cancel_locked(&mut shared.lock(), by, run, req)
 }
 
+/// The owner API's cancel command: (its 200's bytes, kept by its ID in the
+/// cancel's commit, and whether they're a replay).
+#[allow(clippy::result_large_err)] // The API's own error body (§3.5).
+pub fn cancel_command(shared: &Shared, by: &Submitter, run: RunId, req: Cancel) -> Result<(String, bool), ApiError> {
+    let mut core = shared.lock();
+    let (_, kept, after) = cancel_in(&mut core, by, run, &req)?;
+    finish(&mut core, run, after);
+    kept.ok_or_else(|| api_error(ErrorCode::Malformed, "A cancel command needs its command ID."))
+}
+
 /// `cancel`, under the hub lock the caller holds (the owner API's checks
 /// and the cancel in one hold). Its runtime calls still run off the lock.
 #[allow(clippy::result_large_err)] // The API's own error body (§3.5).
 pub fn cancel_locked(core: &mut Core, by: &Submitter, run: RunId, req: Cancel) -> Result<RunState, ApiError> {
-    let (state, after) = cancel_in(core, by, run, &req)?;
+    let (state, _, after) = cancel_in(core, by, run, &req)?;
     finish(core, run, after);
     Ok(state)
 }
 
 #[allow(clippy::result_large_err)]
-fn cancel_in(core: &mut Core, by: &Submitter, run: RunId, req: &Cancel) -> Result<(RunState, After), ApiError> {
+type Kept = Option<(String, bool)>;
+
+#[allow(clippy::result_large_err)]
+fn cancel_in(core: &mut Core, by: &Submitter, run: RunId, req: &Cancel) -> Result<(RunState, Kept, After), ApiError> {
     let signer = core.runs.worker.as_ref().map(|w| w.signer.clone());
     // A pane its cancel keeps: its pending turn goes on the record first, as
     // before any release (M1-D2's `before_release`).
@@ -794,35 +830,30 @@ fn cancel_in(core: &mut Core, by: &Submitter, run: RunId, req: &Cancel) -> Resul
     {
         say!("runs: {block}'s turn before its cancel: {e:#}");
     }
-    let principal = by.principal();
-    let digest =
-        Digest::of(json!({ "action": "cancel", "run": run.hex(), "expected_revision": req.expected_revision, "keep_pane": req.pane == Pane::Keep }).to_string().as_bytes());
     let res = core.commit(&[Who::Hub, Who::Owner], |tx, s| {
         let c = tx.conn();
-        if let Some(cmd) = req.command
-            && let Some((d, body)) = c
-                .query_row("SELECT digest, response FROM exec_owner_commands WHERE principal = ?1 AND command_id = ?2", params![principal, cmd.hex()], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                })
-                .optional()?
-        {
-            if d != digest.as_str() {
-                return Err(Refused(api_error(ErrorCode::RequestConflict, format!("Command {} was already used for another command. Use a new command ID.", cmd.short()))).into());
+        // The command's row is in this commit: a duplicate that raced past
+        // the owner API's own look gets the first one's bytes here.
+        if let Some(cmd) = &req.command {
+            match api::seen(c, run, cmd)? {
+                api::Seen::New => {}
+                api::Seen::Replay(body) => {
+                    let v: Value = serde_json::from_str(&body)?;
+                    let state: RunState = serde_json::from_value(v["run"].clone())?;
+                    return Ok((state, Some((body, true)), After::default()));
+                }
+                api::Seen::Conflict(e) => return Err(Refused(e).into()),
             }
-            let state: RunState = serde_json::from_str(&body)?;
-            return Ok((state, After::default()));
         }
         let Some(r) = cs::run(c, run)? else { return Err(Refused(api_error(ErrorCode::NotFound, format!("There's no run {run}."))).into()) };
         let mut after = After::default();
         cancel_tx(tx, s, &r, by, req, signer.as_ref().map(|x| x as &dyn SignReceipt), &mut after)?;
         let state = cs::run_state(tx.conn(), run)?.ok_or_else(|| anyhow!("run {run} wasn't kept"))?;
-        if let Some(cmd) = req.command {
-            tx.conn().execute(
-                "INSERT INTO exec_owner_commands (principal, command_id, subject, digest, response, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![principal, cmd.hex(), format!("run:{}", run.hex()), digest.as_str(), serde_json::to_string(&state)?, crate::time::now_ms()],
-            )?;
-        }
-        Ok((state, after))
+        let kept = match &req.command {
+            Some(cmd) => Some((api::keep(tx.conn(), run, cmd)?, false)),
+            None => None,
+        };
+        Ok((state, kept, after))
     });
     match res {
         Ok((v, _)) => Ok(v),
@@ -844,6 +875,15 @@ fn cancel_tx(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, r: &RunRow, by: &S
             ErrorCode::StaleRevision,
             format!("{} changed since revision {want}: it's {} now. Look again before canceling.", r.alias(), cs::word(&r.status).replace('_', " ")),
         );
+        api.revision = Some(r.revision);
+        api.run = Some(r.run_id);
+        return Err(Refused(api).into());
+    }
+    if let Some(n) = req.expected_attempt
+        && r.current_n != Some(n)
+    {
+        let now = r.current_n.map(|c| format!("attempt {c}")).unwrap_or_else(|| "no attempt".into());
+        let mut api = api_error(ErrorCode::StaleRevision, format!("{} is on {now} now, not attempt {n}. Look again before canceling.", r.alias()));
         api.revision = Some(r.revision);
         api.run = Some(r.run_id);
         return Err(Refused(api).into());
@@ -1012,13 +1052,56 @@ pub fn cancel_blocking(core: &mut Core, docket: &str) -> Result<Vec<String>> {
     };
     let mut done = Vec::new();
     for (run, alias) in blocking {
-        let req = Cancel { expected_revision: None, pane: Pane::Close, reason: Some(format!("{docket}'s pen was given with force")), command: None };
+        let req = Cancel::plain(Pane::Close, Some(format!("{docket}'s pen was given with force")));
         match cancel_in(core, &Submitter::Owner, run, &req) {
-            Ok((_, after)) => {
+            Ok((_, _, after)) => {
                 finish(core, run, after);
                 done.push(alias);
             }
             Err(e) => say!("runs: {alias} wasn't canceled for {docket}'s pen move: {}", e.message),
+        }
+    }
+    Ok(done)
+}
+
+/// Before `docket` is shared (§6.4, N9; M1-D2's open item, the lead's
+/// option b): each run on it whose pane the tracker doesn't hold yet
+/// (queued, placing, starting, or Unknown) is canceled (R2, or A20 with
+/// its pane closed), on the docket's own record while it's still written
+/// here. Runs on tracked panes are the tracker's to end (`left`). Their
+/// aliases.
+pub fn cancel_for_share(core: &mut Core, docket: &str, to: &str) -> Result<Vec<String>> {
+    let runs: Vec<(RunId, String)> = {
+        let c = core.store.conn();
+        let mut out = Vec::new();
+        for r in cs::runs_on(c, docket)? {
+            if r.status == RunStatus::Ended || r.desired != Desired::Run {
+                continue;
+            }
+            let current = match r.current_n {
+                Some(n) => cs::attempt(c, AttemptRef { run: r.run_id, n })?,
+                None => None,
+            };
+            let early = matches!(r.status, RunStatus::Queued | RunStatus::Placing | RunStatus::Starting) || current.as_ref().is_some_and(|a| a.phase == AttemptPhase::Unknown);
+            let tracked = match &current {
+                Some(a) => cs::binding_of(c, a.attempt_ref())?.and_then(|b| b.block).is_some_and(|b| core.agents.by_block.contains_key(&b)),
+                None => false,
+            };
+            if early && !tracked {
+                out.push((r.run_id, r.alias()));
+            }
+        }
+        out
+    };
+    let mut done = Vec::new();
+    for (run, alias) in runs {
+        let req = Cancel::plain(Pane::Close, Some(format!("{docket} was shared as {to}")));
+        match cancel_in(core, &Submitter::Owner, run, &req) {
+            Ok((_, _, after)) => {
+                finish(core, run, after);
+                done.push(alias);
+            }
+            Err(e) => say!("runs: {alias} wasn't canceled as {docket} was shared: {}", e.message),
         }
     }
     Ok(done)
@@ -1038,3 +1121,32 @@ fn keeps(c: &rusqlite::Connection, run: RunId) -> Option<String> {
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+// ---- the owner API's dispatcher (§9, M1-E's seam) ---------------------------------------
+
+/// `control::api::Dispatch` on this dispatcher: the owner API's submit,
+/// cancel and retry go through the same entry points as every other
+/// surface (§7.1).
+pub struct Dispatcher;
+
+impl api::Dispatch for Dispatcher {
+    fn submit(&self, shared: &Shared, req: RunRequest) -> Result<Accepted, ApiError> {
+        submit(shared, &Submitter::Owner, req, Origin::Api, PolicyInput::start())
+    }
+
+    fn cancel(&self, shared: &Shared, c: &api::Cancel, cmd: &OwnerCommand) -> Result<(String, bool), ApiError> {
+        let pane = if c.keep_pane { Pane::Keep } else { Pane::Close };
+        let req = Cancel { expected_revision: Some(c.expected_revision), expected_attempt: c.expected_attempt, pane, reason: c.reason.clone(), command: Some(cmd.clone()) };
+        cancel_command(shared, &Submitter::Owner, c.run, req)
+    }
+
+    fn place(&self, tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, run: RunId) -> Result<Placed> {
+        place_tx(tx, s, run)
+    }
+
+    fn wake(&self, shared: &Shared, run: RunId, placed: Placed) {
+        let mut core = shared.lock();
+        after_place(&mut core, run, placed);
+        core.runs.wake();
+    }
+}

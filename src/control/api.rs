@@ -58,46 +58,78 @@ pub struct Cancel {
     pub keep_pane: bool,
 }
 
+/// A command kept by its ID (`exec_owner_commands`, §9.1): what it asked,
+/// as its digest. The same ID asking the same again gets its first answer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OwnerCommand {
+    pub id: CommandId,
+    pub digest: Digest,
+}
+
+/// What `exec_owner_commands` holds for a command's ID.
+pub enum Seen {
+    New,
+    /// Its first answer's bytes.
+    Replay(String),
+    /// The ID was used for another command.
+    Conflict(ApiError),
+}
+
+/// Look a command up by its ID, inside the caller's transaction.
+pub fn seen(c: &Connection, run: RunId, cmd: &OwnerCommand) -> Result<Seen> {
+    let had: Option<(String, String, String)> = c
+        .query_row("SELECT subject, digest, response FROM exec_owner_commands WHERE principal = ?1 AND command_id = ?2", params![OWNER, cmd.id.hex()], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .optional()?;
+    Ok(match had {
+        None => Seen::New,
+        Some((subject, digest, body)) if subject == format!("run:{}", run.hex()) && digest == cmd.digest.as_str() => Seen::Replay(body),
+        Some(_) => {
+            let mut e = api_error(ErrorCode::RequestConflict, format!("Command {} was already used for another command. Use a new command ID.", cmd.id.short()));
+            e.run = Some(run);
+            Seen::Conflict(e)
+        }
+    })
+}
+
+/// A command's 200 (`{run: RunState}`, the run as it is now), kept by its
+/// ID in the caller's transaction, so a replay gets these bytes.
+pub fn keep(c: &Connection, run: RunId, cmd: &OwnerCommand) -> Result<String> {
+    let body = answer(c, run)?;
+    c.execute(
+        "INSERT INTO exec_owner_commands (principal, command_id, subject, digest, response, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![OWNER, cmd.id.hex(), format!("run:{}", run.hex()), cmd.digest.as_str(), body, crate::time::now_ms()],
+    )?;
+    Ok(body)
+}
+
 /// What the owner API needs of the dispatcher (§7.1): its `submit` and
-/// `cancel`, as the owner, and a nudge when a retry queued a run again.
-/// `control::dispatch` implements it; tests give a stand-in.
+/// `cancel`, as the owner, and a retry's next attempt.
+/// `control::dispatch::Dispatcher` implements it; tests give a stand-in.
 pub trait Dispatch: Send + Sync {
     /// Normalize, accept, then place and drive the run. Returns once the
     /// run is durable; never waits on a runtime.
     #[allow(clippy::result_large_err)] // The API's own error body (§3.5), answered as it is.
     fn submit(&self, shared: &Shared, req: RunRequest) -> std::result::Result<Accepted, ApiError>;
-    /// A20 (or R2 in the queue), as the owner.
+    /// A20 (or R2 in the queue), as the owner, with the command's row in
+    /// the cancel's own commit (`keep`): (the 200's bytes, whether it's a
+    /// replay). A racing duplicate gets the first one's bytes.
     #[allow(clippy::result_large_err)]
-    fn cancel(&self, shared: &Shared, c: &Cancel) -> std::result::Result<(), ApiError>;
-    /// A retry queued `run` again (R5): place it.
-    fn wake(&self, shared: &Shared, run: RunId);
-}
-
-/// The dispatcher this build has. Until M1-D1's `control::dispatch` is
-/// wired here, a submit or a cancel answers 503 and changes nothing.
-struct Dispatcher;
-
-impl Dispatch for Dispatcher {
-    fn submit(&self, _: &Shared, _: RunRequest) -> std::result::Result<Accepted, ApiError> {
-        Err(not_yet())
+    fn cancel(&self, shared: &Shared, c: &Cancel, cmd: &OwnerCommand) -> std::result::Result<(String, bool), ApiError>;
+    /// A retry's next attempt (§4.2 A28, then A1 or A30), placed in the
+    /// retry's own transaction.
+    fn place(&self, _tx: &mut Tx<'_>, _s: &mut crate::hub::Signer<'_>, _run: RunId) -> Result<crate::control::dispatch::Placed> {
+        Ok(crate::control::dispatch::Placed::Nothing)
     }
-
-    fn cancel(&self, _: &Shared, _: &Cancel) -> std::result::Result<(), ApiError> {
-        Err(not_yet())
-    }
-
-    fn wake(&self, _: &Shared, _: RunId) {}
-}
-
-fn not_yet() -> ApiError {
-    let mut e = api_error(ErrorCode::Unavailable, "This build can't start or cancel runs yet: its dispatcher isn't wired in.");
-    e.retry_after_ms = Some(60_000);
-    e
+    /// After that commit: what was placed is driven (its worker told, or
+    /// its create run).
+    fn wake(&self, shared: &Shared, run: RunId, placed: crate::control::dispatch::Placed);
 }
 
 /// `/api/v1/runs*` and `/api/v1/workers*`, on this build's dispatcher.
 pub fn routes() -> Router<Shared> {
-    routes_with(Arc::new(Dispatcher))
+    routes_with(Arc::new(crate::control::dispatch::Dispatcher))
 }
 
 /// The same routes on a dispatcher of the caller's (a test's stand-in).
@@ -451,6 +483,10 @@ impl CommandBody {
     fn reason(&self) -> Option<String> {
         self.reason.as_deref().map(str::trim).filter(|r| !r.is_empty()).map(str::to_string)
     }
+
+    fn key(&self) -> OwnerCommand {
+        OwnerCommand { id: self.command_id, digest: self.digest() }
+    }
 }
 
 /// `POST /api/v1/runs/{run}/commands`: cancel (the dispatcher's), retry,
@@ -500,7 +536,10 @@ fn command(shared: &Shared, d: &dyn Dispatch, run: &str, cmd: &CommandBody) -> s
         let wake = match cmd.action {
             Action::MarkLost => mark_lost(tx, s, &r, current, cmd).map(|_| None)?,
             Action::Resolve => resolve(tx, s, &r, current, cmd, gone).map(|_| None)?,
-            Action::Retry => Some(retry(tx, s, &r, current, cmd)?),
+            Action::Retry => {
+                let run = retry(tx, s, &r, current, cmd)?;
+                Some((run, d.place(tx, s, run)?))
+            }
             Action::Cancel => unreachable!("taken above"),
         };
         let body = answer(tx.conn(), r.run_id)?;
@@ -510,8 +549,8 @@ fn command(shared: &Shared, d: &dyn Dispatch, run: &str, cmd: &CommandBody) -> s
     drop(core);
     match res {
         Ok(((body, again, wake), _)) => {
-            if let Some(run) = wake {
-                d.wake(shared, run);
+            if let Some((run, placed)) = wake {
+                d.wake(shared, run, placed);
             }
             Ok((body, again))
         }
@@ -543,18 +582,10 @@ enum Checked {
 /// `stale_revision`, with the current one).
 fn checked(c: &Connection, run: &str, cmd: &CommandBody) -> Result<Checked> {
     let id = find_run(c, run)?;
-    let had: Option<(String, String, String)> = c
-        .query_row("SELECT subject, digest, response FROM exec_owner_commands WHERE principal = ?1 AND command_id = ?2", params![OWNER, cmd.command_id.hex()], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })
-        .optional()?;
-    if let Some((subject, digest, body)) = had {
-        if subject == format!("run:{}", id.hex()) && digest == cmd.digest().as_str() {
-            return Ok(Checked::Replay(body));
-        }
-        let mut e = api_error(ErrorCode::RequestConflict, format!("Command {} was already used for another command. Use a new command ID.", cmd.command_id.short()));
-        e.run = Some(id);
-        return Err(Refused(e).into());
+    match seen(c, id, &cmd.key())? {
+        Seen::New => {}
+        Seen::Replay(body) => return Ok(Checked::Replay(body)),
+        Seen::Conflict(e) => return Err(Refused(e).into()),
     }
     let r = cs::run(c, id)?.ok_or_else(|| refused(ErrorCode::NotFound, format!("There's no run {run}.")))?;
     let doing = match cmd.action {
@@ -764,10 +795,10 @@ fn retry(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, r: &RunRow, current: O
     Ok(r.run_id)
 }
 
-/// A cancel goes to the dispatcher (N3), between this command's checks
-/// and its row: the dispatcher checks the revision again in its own
-/// commit. A second cancel of a run already stopping changes nothing
-/// (A20's note).
+/// A cancel goes to the dispatcher (N3) after this command's checks: the
+/// dispatcher checks them again in its own commit, and keeps the command's
+/// row in it. A second cancel of a run already stopping changes nothing
+/// (A20's note): its row alone is kept.
 #[allow(clippy::result_large_err)] // The API's own error body (§3.5), answered as it is.
 fn cancel(shared: &Shared, d: &dyn Dispatch, run: &str, cmd: &CommandBody) -> std::result::Result<(String, bool), ApiError> {
     let r = {
@@ -787,21 +818,22 @@ fn cancel(shared: &Shared, d: &dyn Dispatch, run: &str, cmd: &CommandBody) -> st
             e.run = Some(r.run_id);
             return Err(e);
         }
-        d.cancel(
+        return d.cancel(
             shared,
             &Cancel { run: r.run_id, expected_revision: cmd.expected_revision, expected_attempt: cmd.expected_attempt, reason: cmd.reason(), keep_pane: cmd.keep_pane },
-        )?;
+            &cmd.key(),
+        );
     }
-    let core = shared.lock();
-    let c = core.store.conn();
-    let body = answer(c, r.run_id).map_err(as_api)?;
-    // Kept once: a racing replay of the same command keeps the first.
-    c.execute(
-        "INSERT OR IGNORE INTO exec_owner_commands (principal, command_id, subject, digest, response, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![OWNER, cmd.command_id.hex(), format!("run:{}", r.run_id.hex()), cmd.digest().as_str(), body, crate::time::now_ms()],
-    )
-    .map_err(|e| as_api(e.into()))?;
-    Ok((body, false))
+    let key = cmd.key();
+    shared
+        .lock()
+        .store
+        .write(|tx| match seen(tx.conn(), r.run_id, &key)? {
+            Seen::New => Ok((keep(tx.conn(), r.run_id, &key)?, false)),
+            Seen::Replay(body) => Ok((body, true)),
+            Seen::Conflict(e) => Err(Refused(e).into()),
+        })
+        .map_err(as_api)
 }
 
 // ---- GET /api/v1/workers ------------------------------------------------------------------

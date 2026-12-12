@@ -805,7 +805,7 @@ async fn until_bound_answers_running_ended_or_waiting() {
     });
     tokio::time::sleep(Duration::from_millis(100)).await;
     let t = std::time::Instant::now();
-    cancel(&shared, &Submitter::Owner, queued.run, Cancel { expected_revision: None, pane: Pane::Close, reason: None, command: None }).unwrap();
+    cancel(&shared, &Submitter::Owner, queued.run, Cancel { expected_revision: None, expected_attempt: None, pane: Pane::Close, reason: None, command: None }).unwrap();
     match waiter.await.unwrap() {
         Bound::Ended(end) => assert_eq!(end.outcome, Outcome::Canceled),
         b => panic!("{b:?}"),
@@ -816,7 +816,7 @@ async fn until_bound_answers_running_ended_or_waiting() {
 // ---- cancels (N3, §7.3, §4.4, T12) ---------------------------------------------------
 
 fn cancel_req(rev: Option<u64>, pane: Pane) -> Cancel {
-    Cancel { expected_revision: rev, pane, reason: None, command: None }
+    Cancel { expected_revision: rev, expected_attempt: None, pane, reason: None, command: None }
 }
 
 /// canceled.json's `in_queue` (R2): a run still queued ends at once,
@@ -865,8 +865,12 @@ fn a_cancel_of_an_embedded_run_goes_stopping_and_tells_its_worker() {
     let mut core = crate::control::admit::tests::core();
     let (acc, me, _) = running(&mut core, REQ, "block:91");
     let shared = Shared::new(core);
-    let cmd = CommandId::parse("1f2e3d4c5b6a79880a9b8c7d6e5f4a3b").unwrap();
-    let st = cancel(&shared, &Submitter::Owner, acc.run, Cancel { expected_revision: Some(5), pane: Pane::Close, reason: None, command: Some(cmd) }).unwrap();
+    let id = crate::execution::ids::CommandId::parse("1f2e3d4c5b6a79880a9b8c7d6e5f4a3b").unwrap();
+    let cmd = crate::control::api::OwnerCommand { id, digest: crate::execution::ids::Digest::of(b"cancel, close") };
+    let other = crate::control::api::OwnerCommand { id, digest: crate::execution::ids::Digest::of(b"cancel, keep") };
+    let st =
+        cancel(&shared, &Submitter::Owner, acc.run, Cancel { expected_revision: Some(5), expected_attempt: None, pane: Pane::Close, reason: None, command: Some(cmd.clone()) })
+            .unwrap();
     assert_eq!((st.status, st.desired, st.revision), (RunStatus::Stopping, Desired::Cancel, 6));
     {
         let core = shared.lock();
@@ -879,9 +883,11 @@ fn a_cancel_of_an_embedded_run_goes_stopping_and_tells_its_worker() {
         assert!(x.close_pane && x.attempt == me && x.reason == ReasonCode::CanceledByOwner);
     }
     // The same command: its first answer. A second cancel: a no-op.
-    let again = cancel(&shared, &Submitter::Owner, acc.run, Cancel { expected_revision: Some(5), pane: Pane::Close, reason: None, command: Some(cmd) }).unwrap();
+    let again =
+        cancel(&shared, &Submitter::Owner, acc.run, Cancel { expected_revision: Some(5), expected_attempt: None, pane: Pane::Close, reason: None, command: Some(cmd) }).unwrap();
     assert_eq!(again.revision, 6);
-    let e = cancel(&shared, &Submitter::Owner, acc.run, Cancel { expected_revision: Some(5), pane: Pane::Keep, reason: None, command: Some(cmd) }).unwrap_err();
+    let e = cancel(&shared, &Submitter::Owner, acc.run, Cancel { expected_revision: Some(5), expected_attempt: None, pane: Pane::Keep, reason: None, command: Some(other) })
+        .unwrap_err();
     assert_eq!(e.code, ErrorCode::RequestConflict);
     let noop = cancel_locked(&mut shared.lock(), &Submitter::Owner, acc.run, cancel_req(None, Pane::Close)).unwrap();
     assert_eq!(noop.revision, 6, "a second cancel on Stopping changes nothing");
@@ -1031,4 +1037,23 @@ fn the_launch_sites_are_only_the_ones_section_7_2_names() {
     // The worker creates through its adapter, never a runtime's open.
     let worker = std::fs::read_to_string(root.join("worker/commands.rs")).unwrap();
     assert!(worker.contains("w.rex.create(&req)"), "the worker creates through its adapter");
+}
+
+/// M1-D2's open item, the lead's option (b) (review m1-d1 r1 §4): a run
+/// on a docket whose pane isn't tracked yet (here placed, its offer out)
+/// is canceled before the docket is shared, on its own record, so it never
+/// reaches an admission the alias would refuse.
+#[test]
+fn a_share_cancels_the_runs_not_yet_on_a_pane() {
+    let mut core = crate::control::admit::tests::core();
+    let d = core.open(&crate::hub::Who::Owner, "Retry webhooks", json!({ "protocol": "none" })).unwrap();
+    let mut spec = crate::control::admit::tests::spec_a();
+    spec.target = Target::Docket { docket: d.clone() };
+    let acc = submit_in(&mut core, &Submitter::Owner, rid(REQ), spec, None, Origin::Start, PolicyInput::start(), &BTreeMap::new()).unwrap();
+    assert_eq!(cs::run(core.store.conn(), acc.run).unwrap().unwrap().status, RunStatus::Placing);
+    crate::agents::end_runs_for_share(&mut core, &d, "ACME-3");
+    let r = cs::run(core.store.conn(), acc.run).unwrap().unwrap();
+    assert_eq!(r.desired, Desired::Cancel, "canceled before the share");
+    let e = entries(&core, &d);
+    assert!(e.iter().any(|x| x.data["event"] == "cancel-requested" && x.data["run"] == acc.run.hex()), "on {d}'s own record");
 }

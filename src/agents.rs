@@ -908,8 +908,16 @@ fn let_go(core: &mut Core, docket: &str, block: &str, reason: &str, why: ReasonC
     })?;
     if let Some(a) = out.ended {
         say!("runs: {docket}: {block} left ({reason}), and its attempt {a} ended");
+        settle_wake(core);
     }
     Ok(())
+}
+
+/// An attempt the tracker ended may have queued its worker's Settle (B1,
+/// in the same commit): the embedded link's waiting exchange hands it on
+/// now, rather than at its next heartbeat.
+fn settle_wake(core: &Core) {
+    core.runs.outbox.notify_one();
 }
 
 /// The embedded worker's receipt signer (M1-C's `worker::signer()`), once
@@ -977,7 +985,8 @@ fn run_here(core: &Core, block: &str, docket: &str) -> Option<(cs::BindingRow, c
 /// says `via: "share"`. Once `local` is an alias its entries can't share a
 /// commit (§6.4), so this comes first. The panes stay tracked, and the
 /// share then moves them as today, on M0's path, with no run (N9). A run
-/// that can't end is said, and the share goes on. The attempts ended.
+/// with no pane tracked yet is canceled. A run that can't end is said, and
+/// the share goes on. The attempts ended here.
 pub fn end_runs_for_share(core: &mut Core, local: &str, to: &str) -> Vec<crate::execution::ids::AttemptRef> {
     let panes: Vec<String> = core.agents.by_block.iter().filter(|(_, t)| t.docket == local).map(|(b, _)| b.clone()).collect();
     let mut out = Vec::new();
@@ -995,6 +1004,17 @@ pub fn end_runs_for_share(core: &mut Core, local: &str, to: &str) -> Vec<crate::
             Ok((r, _)) => out.extend(r.ended),
             Err(e) => say!("runs: {local}: {block}'s run didn't end before the share, and stays as it is: {e:#}"),
         }
+    }
+    if !out.is_empty() {
+        settle_wake(core);
+    }
+    // A run with no pane tracked here yet (queued, placing, starting, or
+    // Unknown) is canceled (A20) through M1-D1's cancel, the lead's option
+    // (b): once `local` is an alias, its admission couldn't write it.
+    match crate::control::dispatch::cancel_for_share(core, local, to) {
+        Ok(c) if !c.is_empty() => say!("runs: {local}: {} canceled before its share", c.join(", ")),
+        Ok(_) => {}
+        Err(e) => say!("runs: {local}: its starting runs couldn't be read before the share: {e:#}"),
     }
     out
 }
@@ -1172,6 +1192,9 @@ pub fn join(core: &mut Core, block: &str, docket: &str, role: Option<&str>) -> R
     };
     if let Some(r) = &attached {
         say!("runs: {block} joined {docket} as {}", r.run.alias());
+    }
+    if leave_old.is_some() {
+        settle_wake(core);
     }
     core.agents.by_block.insert(block.to_string(), Tracked::on(docket, &app, session.clone()));
     core.live_changed();
@@ -1437,12 +1460,14 @@ fn claim_with(core: &mut Core, block: &str, session: &str, source: &str, here: O
             agent_tx::claim_in(tx, s, &docket, block, session, source, &agent, matches!(run, RunClaim::Resume))
         });
         match both {
+            Ok(_) if matches!(run, RunClaim::Ends(_)) => settle_wake(core),
             Ok(_) => {}
             // The docket's pen is away: the attempt's end still commits, its
             // entries waiting for the pen (V2). The claim is refused, as M0's
             // is, and the next session's claims it once the pen is back.
             Err(e) if matches!(run, RunClaim::Ends(_)) && matches!(e.downcast_ref::<crate::hub::Unwritable>(), Some(crate::hub::Unwritable::PenAway { .. })) => {
                 core.commit(&[Who::Hub], |tx, s| ends(tx, s))?;
+                settle_wake(core);
                 return Err(e);
             }
             Err(e) => return Err(e),

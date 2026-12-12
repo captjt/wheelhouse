@@ -1711,7 +1711,9 @@ mod tests {
         }
 
         fn cancel(h: &Scratch, run: RunId) {
-            let st = dispatch::cancel(&h.shared, &Submitter::Owner, run, Cancel { expected_revision: None, pane: Pane::Close, reason: None, command: None }).unwrap();
+            let st =
+                dispatch::cancel(&h.shared, &Submitter::Owner, run, Cancel { expected_revision: None, expected_attempt: None, pane: Pane::Close, reason: None, command: None })
+                    .unwrap();
             assert_eq!(st.status, RunStatus::Stopping, "A20: Stopping, its create still in flight");
         }
 
@@ -1804,7 +1806,8 @@ mod tests {
         async fn canceled_then_not_created_ends_canceled() {
             let (shared, acc) = placed();
             let plan = basic_plan(&shared.lock(), AttemptRef { run: acc.run, n: 1 }).unwrap().unwrap();
-            dispatch::cancel(&shared, &Submitter::Owner, acc.run, Cancel { expected_revision: None, pane: Pane::Close, reason: None, command: None }).unwrap();
+            dispatch::cancel(&shared, &Submitter::Owner, acc.run, Cancel { expected_revision: None, expected_attempt: None, pane: Pane::Close, reason: None, command: None })
+                .unwrap();
             settle_basic(&shared, &plan, Err(anyhow::anyhow!("Error: no Rex server is running at /tmp/rex.sock, and autostart is disabled")));
             let core = shared.lock();
             let a = cs::attempt(core.store.conn(), AttemptRef { run: acc.run, n: 1 }).unwrap().unwrap();
@@ -1820,7 +1823,8 @@ mod tests {
         #[tokio::test]
         async fn canceled_before_its_create_asks_rex_nothing() {
             let (shared, acc) = placed();
-            dispatch::cancel(&shared, &Submitter::Owner, acc.run, Cancel { expected_revision: None, pane: Pane::Close, reason: None, command: None }).unwrap();
+            dispatch::cancel(&shared, &Submitter::Owner, acc.run, Cancel { expected_revision: None, expected_attempt: None, pane: Pane::Close, reason: None, command: None })
+                .unwrap();
             // No WH_REX: a runtime call here would fail loudly, and none is made.
             basic(shared.clone(), AttemptRef { run: acc.run, n: 1 }).await;
             let core = shared.lock();
@@ -1849,7 +1853,8 @@ mod tests {
             let bound = dispatch::bound_now(core.store.conn(), acc.run).unwrap().unwrap();
             assert!(matches!(bound, Bound::Running { .. }));
             let shared = Shared::new(core);
-            dispatch::cancel(&shared, &Submitter::Owner, acc.run, Cancel { expected_revision: None, pane: Pane::Keep, reason: None, command: None }).unwrap();
+            dispatch::cancel(&shared, &Submitter::Owner, acc.run, Cancel { expected_revision: None, expected_attempt: None, pane: Pane::Keep, reason: None, command: None })
+                .unwrap();
             let mut core = shared.lock();
             let e = answer(&mut core, &acc, RequestId(crate::control::store::new_id()), &Host::Local, "claude", START_WAIT, bound).unwrap_err();
             assert_eq!((e.status, e.body["code"].as_str()), (400, Some("canceled_by_owner")), "{}", e.body);
