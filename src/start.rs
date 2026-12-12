@@ -149,7 +149,7 @@ pub async fn start(shared: &Shared, app: &str, cwd: &str, prompt: Option<&str>, 
         }
     };
     let prompt = prompt.map(str::trim).filter(|p| !p.is_empty());
-    let (docket, made, ticket, session, others, name, sent) = {
+    let (docket, made, ticket, kind, session, others, name, sent) = {
         let mut core = shared.lock();
         let (t, src) = match (title.map(str::trim).filter(|t| !t.is_empty()), prompt.and_then(agents::title_from)) {
             (Some(t), _) => (t.to_string(), "person"),
@@ -184,7 +184,7 @@ pub async fn start(shared: &Shared, app: &str, cwd: &str, prompt: Option<&str>, 
                 Some(prompt_elsewhere(p, &id, &crate::hosts::host_name(remote), &brief))
             }
         };
-        (id, made, ticket, session, others, name, sent)
+        (id, made, ticket, kind, session, others, name, sent)
     };
     // A runtime starts the agent from its own server, with its short login
     // PATH (`rex run` from Rex Server, `hc run` from herdr-core): no nvm,
@@ -192,7 +192,7 @@ pub async fn start(shared: &Shared, app: &str, cwd: &str, prompt: Option<&str>, 
     // From here it runs as a task of its own: a caller that goes away (a
     // client that gave up waiting) doesn't cut it short, so whatever the
     // runtime did is settled on the record.
-    let started = Started { docket, made, app, host: host.id(), pane: name, shown, prompt: prompt.map(str::to_string), others };
+    let started = Started { docket, made, app, host: host.id(), runtime: kind, pane: name, shown, prompt: prompt.map(str::to_string), others };
     let shared = shared.clone();
     tokio::spawn(async move {
         let opened = open(&host, bin, app, session.as_deref(), &started.pane, &cwd, sent.as_deref()).await;
@@ -247,6 +247,8 @@ pub(crate) struct Started {
     pub app: &'static str,
     /// `Host::id`: `local`, `rex:studio`, `herdr:dgx`.
     pub host: String,
+    /// The runtime it opens in, on that host.
+    pub runtime: crate::runtime::Kind,
     /// The pane's name in the `wheelhouse` session.
     pub pane: String,
     /// Its folder, as the record shows it.
@@ -264,12 +266,16 @@ pub(crate) fn settle(shared: &Shared, ticket: Ticket, s: Started, opened: Result
     let created = match opened {
         Ok(c) => c,
         // The pane may be open, with its task: the docket stays, saying so,
-        // and nothing is opened again.
+        // and nothing is opened again. The note says where the pane would
+        // be, so it joins the docket if it turns up (`agents::take_unknown`):
+        // now, when the mirror shows it already, or once it does.
         Err(e) if crate::runtime::maybe_created(&e) => {
             let mut core = shared.lock();
             let note = format!("Its agent may have started: {e:#}. Look for the pane {place} before starting another, and close {docket} if there's none.");
-            if let Err(x) = core.append(docket, "note", &Who::Hub, Some(note), json!({ "start": "unknown", "pane": place })) {
-                say!("{docket}: its agent may have started in {place}, and it couldn't be noted: {x:#}");
+            let data = json!({ "start": "unknown", "pane": place, "name": s.pane, "host": s.host, "runtime": s.runtime.name(), "app": s.app, "cwd": s.shown, "prompt": s.prompt });
+            match core.append(docket, "note", &Who::Hub, Some(note), data) {
+                Ok(_) => agents::take_unknown_on(&mut core, docket),
+                Err(x) => say!("{docket}: its agent may have started in {place}, and it couldn't be noted: {x:#}"),
             }
             drop(ticket);
             return Err(e.context(format!("{docket} stays open: its agent may have started")));
@@ -600,7 +606,17 @@ mod tests {
     }
 
     fn started(docket: &str, made: bool) -> Started {
-        Started { docket: docket.into(), made, app: "claude-code", host: "local".into(), pane: docket.into(), shown: "~/code".into(), prompt: Some("Fix it".into()), others: 0 }
+        Started {
+            docket: docket.into(),
+            made,
+            app: "claude-code",
+            host: "local".into(),
+            runtime: crate::runtime::Kind::Rex,
+            pane: docket.into(),
+            shown: "~/code".into(),
+            prompt: Some("Fix it".into()),
+            others: 0,
+        }
     }
 
     fn created(block: &str) -> crate::runtime::Created {
@@ -756,5 +772,240 @@ mod tests {
                 assert!(st.is_open() && st.agents.is_empty() && notes.iter().any(|n| n.starts_with("Its agent may have started")), "{reply}: {notes:?}");
             }
         }
+    }
+
+    /// The `wheelhouse` session in Rex on `host` (`None`: this Mac), with
+    /// its tabs, as the mirror read it.
+    fn wheelhouse(core: &mut crate::hub::Core, sid: &str, host: Option<&str>, tabs: &[(&str, &str)]) {
+        use crate::mirror::{Coverage, Session, Window};
+        crate::runtime::rex::remember(sid, host);
+        let windows = tabs.iter().map(|(w, l)| Window { window_id: w.to_string(), label: l.to_string() }).collect();
+        core.mirror.sessions.insert(
+            sid.into(),
+            Session { runtime: crate::runtime::Kind::Rex, session_id: sid.into(), label: SESSION.into(), windows, host: host.map(str::to_string), coverage: Coverage::Complete },
+        );
+    }
+
+    /// An agent's pane in `sid`, named `label` (none yet: known only from
+    /// its events), in the tab `window`, as the mirror shows it to the
+    /// dockets.
+    fn shown(core: &mut crate::hub::Core, sid: &str, block: &str, host: Option<&str>, label: &str, window: Option<&str>) {
+        crate::runtime::rex::remember(block, host);
+        let mut p = crate::mirror::Pane::new(sid, block);
+        p.label = label.into();
+        p.window_id = window.map(str::to_string);
+        p.process = Some("claude".into());
+        core.mirror.panes.insert(block.into(), p);
+        agents::reconcile(core, [block.to_string()]);
+    }
+
+    /// A start on `s.docket` whose outcome is unknown (Rex's reply lost).
+    fn unknown(shared: &Shared, s: Started) {
+        let t = shared.lock().starting.begin(&s.docket);
+        settle(shared, t, s, Err(crate::runtime::MaybeCreated("rex run: connection lost".into()).into())).unwrap_err();
+    }
+
+    fn opened(shared: &Shared, title: &str) -> String {
+        shared.lock().open(&Who::Owner, title, json!({ "protocol": "agent", "started": true })).unwrap()
+    }
+
+    /// The prompts kept on `d` for the pane `block`, as `settle` keeps them.
+    fn prompts(core: &crate::hub::Core, d: &str, block: &str) -> Vec<String> {
+        let entries = core.store.entries(d).unwrap();
+        let kept =
+            entries.iter().filter_map(|s| s.entry().ok()).filter(|e| e.kind == "note" && e.data["via"] == "prompt" && e.data["from"] == "wheelhouse" && e.data["block"] == block);
+        kept.filter_map(|e| e.body).collect()
+    }
+
+    fn claims(core: &crate::hub::Core, d: &str) -> Vec<Value> {
+        core.store.entries(d).unwrap().iter().filter_map(|s| s.entry().ok()).filter(|e| e.kind == "claim").map(|e| e.data).collect()
+    }
+
+    /// A start whose outcome was unknown, and whose pane turns up after all
+    /// (T03): it joins that start's docket, claimed as the start would have
+    /// claimed it, with a note, and no docket of its own. Whether the
+    /// mirror shows it before or after the start settles, and with or
+    /// without its name at first: a docket the hub opened for it as it
+    /// turned up goes, as one does when a start is answered (`settle`).
+    /// A pane `rex new` made keeps its program's name, and its tab has the
+    /// start's. A second agent's (`D-12-2`) joins the docket beside the first.
+    #[test]
+    fn an_unknown_start_s_pane_joins_its_own_docket() {
+        let shared = Shared::new(crate::hub::test_core());
+        let (host, sid) = ("unk-studio", "session:unk-studio-wh");
+        let on = format!("rex:{host}");
+        wheelhouse(&mut shared.lock(), sid, Some(host), &[]);
+        let at_host = |d: &str| Started { host: on.clone(), ..started(d, true) };
+        let joined = |d: &str, block: &str, name: &str| {
+            let core = shared.lock();
+            assert_eq!(core.agents.by_block.get(block).map(|t| t.docket.as_str()), Some(d), "{block} is followed on {d}");
+            let c = claims(&core, d);
+            assert_eq!(c.len(), 1, "{d}: {c:?}");
+            let a = &c[0]["agent"];
+            assert!(
+                c[0]["source"] == "wheelhouse" && a["block"] == block && a["pane"] == name && a["host"] == on.as_str() && a["app"] == "claude-code" && a["cwd"] == "~/code",
+                "{d}: {c:?}"
+            );
+            let st = core.store.state(d).unwrap().unwrap();
+            assert!(st.status == "in_progress" && st.agents_on().count() == 1, "{d}: {st:?}");
+            let found: Vec<_> = core.store.entries(d).unwrap().iter().filter_map(|s| s.entry().ok()).filter(|e| e.kind == "note" && e.data["start"] == "found").collect();
+            assert!(found.len() == 1 && found[0].data["block"] == block, "{d}: {found:?}");
+            assert!(found[0].body.as_deref().unwrap().contains(&format!("wheelhouse/{name} on {on}")), "{d}: {found:?}");
+            assert_eq!(prompts(&core, d, block), ["Fix it"], "{d}: its first prompt, as the start would have kept it");
+            assert_eq!(core.agents.by_block[block].pending_prompt.as_deref(), Some("Fix it"), "{d}: its hook's report of it is waited for");
+        };
+        let dockets = || shared.lock().store.states().unwrap().len();
+        let dropped_for = |o: &str, d: &str| {
+            let core = shared.lock();
+            let st = core.store.state(o).unwrap().unwrap();
+            assert!(st.status == "dropped" && st.agents_on().next().is_none(), "{o}: {st:?}");
+            let why: Vec<String> = core
+                .store
+                .entries(o)
+                .unwrap()
+                .iter()
+                .filter_map(|s| s.entry().ok())
+                .filter(|e| e.kind == "release")
+                .filter_map(|e| e.data["reason"].as_str().map(str::to_string))
+                .collect();
+            assert!(why.iter().any(|w| w.contains(d)), "{o}: {why:?}");
+        };
+
+        // Settled first, then seen, by its name: it joins, and no docket opens for it.
+        let a = opened(&shared, "Turns up later");
+        unknown(&shared, at_host(&a));
+        let n = dockets();
+        shown(&mut shared.lock(), sid, "block:unk-a", Some(host), &a, None);
+        joined(&a, "block:unk-a", &a);
+        assert_eq!(dockets(), n, "no docket opened for it");
+
+        // Seen first, from its events alone (no name yet): a docket opens
+        // for it. Once it's settled and its name is read, it joins.
+        let b = opened(&shared, "Seen before it settled");
+        shown(&mut shared.lock(), sid, "block:unk-b", Some(host), "", None);
+        let o = shared.lock().agents.by_block["block:unk-b"].docket.clone();
+        assert_ne!(o, b);
+        unknown(&shared, at_host(&b));
+        assert_eq!(shared.lock().agents.by_block["block:unk-b"].docket, o, "nameless, it can't be told");
+        shown(&mut shared.lock(), sid, "block:unk-b", Some(host), &b, None);
+        joined(&b, "block:unk-b", &b);
+        dropped_for(&o, &b);
+
+        // Seen first with its name, before the start settled: it joins as it settles.
+        let c = opened(&shared, "Named before it settled");
+        shown(&mut shared.lock(), sid, "block:unk-c", Some(host), &c, None);
+        let o = shared.lock().agents.by_block["block:unk-c"].docket.clone();
+        unknown(&shared, at_host(&c));
+        joined(&c, "block:unk-c", &c);
+        dropped_for(&o, &c);
+
+        // A session `rex new` made: its pane has its program's name, its tab the start's.
+        let d = opened(&shared, "In a new session");
+        unknown(&shared, at_host(&d));
+        wheelhouse(&mut shared.lock(), sid, Some(host), &[("window:unk-d", &d)]);
+        shown(&mut shared.lock(), sid, "block:unk-d", Some(host), "claude", Some("window:unk-d"));
+        joined(&d, "block:unk-d", &d);
+
+        // On this Mac, its agent's hook first, before the mirror had the
+        // pane (Rex took its 30 s): the docket the hook opened, with the
+        // prompt on it, goes once the pane's name is read.
+        let here = "session:unk-here-1-wh";
+        wheelhouse(&mut shared.lock(), here, None, &[]);
+        let f = opened(&shared, "Its hook first");
+        let o = {
+            let mut core = shared.lock();
+            agents::hook(&mut core, "SessionStart", "claude-code", "block:unk-f", &json!({ "session_id": "s-f", "source": "startup" })).unwrap();
+            agents::hook(&mut core, "UserPromptSubmit", "claude-code", "block:unk-f", &json!({ "session_id": "s-f", "prompt": "Fix it" })).unwrap();
+            core.agents.by_block["block:unk-f"].docket.clone()
+        };
+        assert_ne!(o, f);
+        unknown(&shared, started(&f, true));
+        shown(&mut shared.lock(), here, "block:unk-f", None, &f, None);
+        {
+            let core = shared.lock();
+            assert_eq!(core.agents.by_block["block:unk-f"].docket, f);
+            let c = claims(&core, &f);
+            assert!(c.len() == 1 && c[0]["agent"]["host"] == "local" && c[0]["agent"]["pane"] == f.as_str(), "{c:?}");
+            assert_eq!(prompts(&core, &f, "block:unk-f"), ["Fix it"]);
+            assert_eq!(core.agents.by_block["block:unk-f"].pending_prompt, None, "its hook said it already");
+        }
+        dropped_for(&o, &f);
+
+        // A second agent on a docket that has one: `D-12-2` joins D-12.
+        let e = opened(&shared, "Two agents");
+        let t = shared.lock().starting.begin(&e);
+        settle(&shared, t, at_host(&e), Ok(created("block:unk-e1"))).unwrap();
+        let second = format!("{e}-2");
+        unknown(&shared, Started { pane: second.clone(), made: false, others: 1, ..at_host(&e) });
+        shown(&mut shared.lock(), sid, "block:unk-e2", Some(host), &second, None);
+        let core = shared.lock();
+        assert_eq!(core.agents.by_block["block:unk-e2"].docket, e);
+        let c = claims(&core, &e);
+        assert!(c.len() == 2 && c[1]["agent"]["block"] == "block:unk-e2" && c[1]["agent"]["pane"] == second.as_str(), "{c:?}");
+    }
+
+    /// A pane is put on an unknown start's docket only when it can be no
+    /// other's: two panes with its name, a pane on another host, or on a
+    /// docket closed since, or one that joined another docket itself, each
+    /// stays where it is, and the start's note stays.
+    #[test]
+    fn an_unknown_start_takes_no_pane_that_may_not_be_its() {
+        let shared = Shared::new(crate::hub::test_core());
+        let (host, sid, here) = ("unk-studio-2", "session:unk-studio-2-wh", "session:unk-here-wh");
+        let on = format!("rex:{host}");
+        wheelhouse(&mut shared.lock(), sid, Some(host), &[]);
+        wheelhouse(&mut shared.lock(), here, None, &[]);
+        let at_host = |d: &str| Started { host: on.clone(), ..started(d, true) };
+        let untouched = |d: &str| {
+            let core = shared.lock();
+            let st = core.store.state(d).unwrap().unwrap();
+            assert!(st.agents.is_empty() && claims(&core, d).is_empty(), "{d}: {st:?}");
+            assert!(!core.store.entries(d).unwrap().iter().filter_map(|s| s.entry().ok()).any(|e| e.data["start"] == "found"), "{d}");
+        };
+
+        // Two panes with its name: neither is put on it.
+        let a = opened(&shared, "Twice over");
+        unknown(&shared, at_host(&a));
+        {
+            let mut core = shared.lock();
+            for b in ["block:unk-a1", "block:unk-a2"] {
+                crate::runtime::rex::remember(b, Some(host));
+                let mut p = crate::mirror::Pane::new(sid, b);
+                p.label = a.clone();
+                p.process = Some("claude".into());
+                core.mirror.panes.insert(b.into(), p);
+            }
+            agents::reconcile(&mut core, ["block:unk-a1".to_string(), "block:unk-a2".to_string()]);
+            agents::reconcile(&mut core, ["block:unk-a1".to_string(), "block:unk-a2".to_string()]);
+            for b in ["block:unk-a1", "block:unk-a2"] {
+                assert_ne!(core.agents.by_block[b].docket, a, "{b}");
+            }
+        }
+        untouched(&a);
+
+        // Its name on this Mac, when it started on the host.
+        let b = opened(&shared, "Elsewhere");
+        unknown(&shared, at_host(&b));
+        shown(&mut shared.lock(), here, "block:unk-b", None, &b, None);
+        assert_ne!(shared.lock().agents.by_block["block:unk-b"].docket, b);
+        untouched(&b);
+
+        // Its docket closed since.
+        let c = opened(&shared, "Closed since");
+        unknown(&shared, at_host(&c));
+        shared.lock().append(&c, "set", &Who::Owner, None, json!({ "status": "done" })).unwrap();
+        shown(&mut shared.lock(), sid, "block:unk-c", Some(host), &c, None);
+        assert_ne!(shared.lock().agents.by_block["block:unk-c"].docket, c);
+        untouched(&c);
+
+        // A pane that joined another docket itself (`wh join`) stays on it.
+        let d = opened(&shared, "Joined elsewhere");
+        let j = opened(&shared, "Where it joined");
+        shown(&mut shared.lock(), sid, "block:unk-d", Some(host), &d, None);
+        agents::join(&mut shared.lock(), "block:unk-d", &j, None).unwrap();
+        unknown(&shared, at_host(&d));
+        shown(&mut shared.lock(), sid, "block:unk-d", Some(host), &d, None);
+        assert_eq!(shared.lock().agents.by_block["block:unk-d"].docket, j);
+        untouched(&d);
     }
 }

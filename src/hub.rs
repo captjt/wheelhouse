@@ -3581,6 +3581,7 @@ mod fleet_tests {
             made: false,
             app: "claude-code",
             host: "local".into(),
+            runtime: crate::runtime::Kind::Rex,
             pane: d.clone(),
             shown: "~/api".into(),
             prompt: prompt.map(str::to_string),

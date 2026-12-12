@@ -66,6 +66,18 @@ look, and nothing is opened again. A start runs to its end whatever its
 caller does: `wh start` and the apps wait long enough to hear how it
 went, and one that gave up still finds it on the docket.
 
+When the pane of such a start turns up, it joins that docket, claimed as
+the start would have claimed it, with its first prompt (an agent on
+another host has no hook to say it) and a note that it did. It's known by
+where the note says to look: the `wheelhouse` session in the same runtime
+on the same host, and the start's name for it on the pane or its tab (Rex
+names the pane as `rex run` makes it, and the tab as `rex new` does). A
+pane Wheelhouse first followed on a docket of its own, before its name was
+read or before the start settled, moves over, and the docket opened for it
+is dropped, as it is when Rex answers late. None moves when two panes have
+that name, when the docket is closed or written on another Mac, or when
+the pane is on a docket it was put on or joined.
+
 A folder that isn't there doesn't stop a Rex pane: Rex starts it in the
 home folder instead.
 
@@ -91,7 +103,10 @@ an approval goes to the agent's own server. Each follower replaces only
 its own server's part of the mirror. An agent on a host is that host's
 from the record as soon as the hub starts, so a hub that comes back
 before the host answers never takes it for a pane that closed. A host
-taken out of `rex hosts` is stopped being followed within a minute.
+taken out of `rex hosts` is stopped being followed within a minute. The
+list is read every minute; when reading it fails, the hub says so once
+(and again only if the error changes) and reads it again a second later,
+then twice as long each time, up to the minute.
 
 An agent on another machine runs through that machine's own login shell
 (`$SHELL -i -l`), so it gets that machine's PATH, not this Mac's. Its

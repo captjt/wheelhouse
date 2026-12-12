@@ -209,12 +209,19 @@ fn reconcile_one(core: &mut Core, block: &str) -> Result<()> {
                 core.append(&docket, "claim", &Who::Hub, None, json!({ "source": "wheelhouse", "role": role, "agent": a }))?;
                 return status(core, &p);
             }
-            open_for(core, a, None, None)?;
+            if !take_unknown(core, &p)? {
+                open_for(core, a, None, None)?;
+            }
             status(core, &p)
         }
         (Some(p), true) => {
             if let Some(t) = core.agents.by_block.get_mut(block) {
                 t.missing = None;
+            }
+            // Followed from before its name was read: it may be the pane of
+            // a start whose outcome was unknown.
+            if let Err(e) = take_unknown(core, &p) {
+                say!("agents: {block}: {e:#}");
             }
             status(core, &p)
         }
@@ -312,6 +319,164 @@ fn open_for(core: &mut Core, a: AgentRef, session: Option<&str>, source: Option<
     let id = core.open(&Who::Hub, &default_title(&a), data)?;
     core.agents.by_block.insert(a.block.clone(), Tracked::on(&id, &a.app, session.map(str::to_string)));
     Ok(id)
+}
+
+/// The names a pane in the `wheelhouse` session carries: its own and its
+/// tab's. A start gives it both (`start::pane_name`), one as Rex makes it
+/// (`rex run --label` names the pane, `rex new --window` its tab) and the
+/// other after, which may not take. None in any other session.
+fn start_names(core: &Core, p: &Pane) -> Vec<String> {
+    if core.mirror.session_label(&p.session_id) != crate::start::SESSION {
+        return Vec::new();
+    }
+    let tab = p.window_id.as_ref().and_then(|w| core.mirror.sessions.get(&p.session_id)?.windows.iter().find(|x| &x.window_id == w)).map(|w| w.label.clone());
+    let mut names: Vec<String> = [Some(p.label.clone()), tab].into_iter().flatten().filter(|n| !n.is_empty()).collect();
+    names.dedup();
+    names
+}
+
+/// The dockets a start's pane name can be for: the name (`D-12`), and the
+/// name without its number (`D-12-2`, a second agent on D-12).
+fn named_dockets(name: &str) -> Vec<String> {
+    let mut v = vec![name.to_string()];
+    if let Some((d, n)) = name.rsplit_once('-')
+        && !n.is_empty()
+        && n.bytes().all(|b| b.is_ascii_digit())
+    {
+        v.push(d.to_string());
+    }
+    v
+}
+
+/// What `docket`'s starts whose outcome is unknown (`start::settle`) noted
+/// of their panes, for each whose pane isn't claimed on it since. None on
+/// a docket that's closed or this Mac doesn't write, and only this hub's
+/// own notes: their `local` is this Mac.
+fn unsettled(core: &Core, docket: &str) -> Vec<Value> {
+    let open = core.store.state_arc(docket).ok().flatten().is_some_and(|st| st.is_open());
+    if !open || core.unwritable(docket).is_some() {
+        return Vec::new();
+    }
+    let own = core.store.own().to_string();
+    let mut notes: Vec<Value> = Vec::new();
+    for s in core.store.entries(docket).unwrap_or_default() {
+        let Ok(e) = s.entry() else { continue };
+        match e.kind.as_str() {
+            "note" if s.node == own && e.data["start"] == "unknown" && e.data["name"].is_string() => notes.push(e.data),
+            "claim" => notes.retain(|n| n["name"] != e.data["agent"]["pane"] || n["host"] != e.data["agent"]["host"]),
+            _ => {}
+        }
+    }
+    notes
+}
+
+/// The start whose outcome was unknown that `p` is the pane of, its agent
+/// as that start would have claimed it, and its prompt: in the `wheelhouse`
+/// session of the start's runtime and host, named as the start named it
+/// (`names`, [`start_names`]), the only pane there by that name, for one
+/// docket alone.
+fn unknown_start_of(core: &Core, p: &Pane, names: &[String]) -> Option<(String, AgentRef, Option<String>)> {
+    let host = crate::runtime::host_id(&p.block_id);
+    let its = |n: &Value| n["host"] == host.as_str() && n["runtime"] == p.runtime.name() && names.iter().any(|x| n["name"] == x.as_str());
+    let tracked = core.agents.by_block.get(&p.block_id).map(|t| t.docket.as_str());
+    let mut dockets: Vec<String> = names.iter().flat_map(|n| named_dockets(n)).filter(|d| Some(d.as_str()) != tracked).collect();
+    dockets.sort();
+    dockets.dedup();
+    let mut found = dockets.into_iter().filter_map(|d| unsettled(core, &d).into_iter().rev().find(its).map(|n| (d, n)));
+    let (docket, note) = found.next()?;
+    if found.next().is_some() {
+        return None;
+    }
+    let name = note["name"].as_str()?.to_string();
+    // Another pane by its name there may be the start's as well.
+    let twins = core
+        .mirror
+        .panes
+        .values()
+        .any(|o| o.block_id != p.block_id && o.runtime == p.runtime && crate::runtime::host_id(&o.block_id) == host && start_names(core, o).contains(&name));
+    if twins {
+        return None;
+    }
+    let cwd = note["cwd"].as_str().map(str::to_string);
+    let agent = AgentRef { app: note["app"].as_str().unwrap_or("agent").to_string(), host, block: p.block_id.clone(), rex_session: crate::start::SESSION.into(), pane: name, cwd };
+    Some((docket, agent, note["prompt"].as_str().map(str::to_string)))
+}
+
+/// Whether `docket` is one the hub opened for the pane `block` as it turned
+/// up (`open_for`), still open, with no other agent on it ever.
+fn opened_for(core: &Core, docket: &str, block: &str) -> bool {
+    let Ok(Some(st)) = core.store.state_arc(docket) else { return false };
+    let [only] = st.agents.as_slice() else { return false };
+    let first = || core.store.entries(docket).ok().and_then(|v| v.first().and_then(|s| s.entry().ok()));
+    st.is_open()
+        && st.protocol == "agent"
+        && only.agent.block == block
+        && only.joined_at == st.created_at
+        && first().is_some_and(|e| e.kind == "open" && e.data["agent"]["block"] == block)
+}
+
+/// Put `p` on the docket of the start whose outcome was unknown that it's
+/// the pane of ([`unknown_start_of`]), as that start would have put it
+/// (`start::settle`): claimed, with its prompt and a note that it turned
+/// up. A pane
+/// followed already moves only from a docket the hub opened for it as it
+/// turned up ([`opened_for`]), which is dropped, as `settle` drops one
+/// when Rex answers; never from one it was put on or joined. Whether it was.
+pub(crate) fn take_unknown(core: &mut Core, p: &Pane) -> Result<bool> {
+    // Run on each change of a followed pane: a started agent's name is its
+    // own docket's, which is never looked in, so it reads nothing more.
+    let names = start_names(core, p);
+    if names.is_empty() {
+        return Ok(false);
+    }
+    let Some((docket, agent, prompt)) = unknown_start_of(core, p, &names) else { return Ok(false) };
+    let from = core.agents.by_block.get(&p.block_id).map(|t| t.docket.clone());
+    if from.as_deref().is_some_and(|d| !opened_for(core, d, &p.block_id)) {
+        return Ok(false);
+    }
+    // Its own hook may have said its prompt already, on the docket opened
+    // for it: then that prompt isn't waited for again.
+    let heard = from.as_deref().is_some_and(|o| core.store.state_arc(o).ok().flatten().is_some_and(|st| st.prompts > 0));
+    let place = format!("{}/{}{}", crate::start::SESSION, agent.pane, if agent.host == "local" { String::new() } else { format!(" on {}", agent.host) });
+    core.append(&docket, "claim", &Who::Hub, None, json!({ "source": "wheelhouse", "agent": agent }))?;
+    if let Some(o) = &from {
+        let gone = core.append(o, "set", &Who::Hub, None, json!({ "status": "dropped" }));
+        let why = format!("it's {docket}'s agent, from a start whose outcome was unknown");
+        if let Err(e) = gone.and_then(|_| core.append(o, "release", &Who::Hub, None, json!({ "reason": why, "block": p.block_id }))) {
+            say!("{o}: couldn't drop it for {docket}, whose agent's pane {} is: {e:#}", p.block_id);
+        }
+    }
+    adopt(core, &docket, &agent, prompt.as_deref().filter(|_| !heard));
+    let was = from.map(|o| format!(" Wheelhouse had opened {o} for it as it turned up, and dropped that."));
+    let note = format!("Its agent started after all: its pane {place} turned up ({}).{}", p.block_id, was.unwrap_or_default());
+    let mut after = vec![core.append(&docket, "note", &Who::Hub, Some(note), json!({ "start": "found", "block": p.block_id }))];
+    if core.store.state(&docket)?.is_some_and(|st| st.status == "todo") {
+        after.push(core.append(&docket, "set", &Who::Hub, None, json!({ "status": "in_progress" })));
+    }
+    // Its first prompt, as `settle` keeps it: an agent on another host has
+    // no hook to say it.
+    if let Some(text) = prompt {
+        after.push(core.append(&docket, "note", &Who::Owner, Some(text), json!({ "via": "prompt", "from": "wheelhouse", "block": p.block_id })));
+    }
+    for e in after.into_iter().filter_map(Result::err) {
+        say!("{docket}: its agent's pane {} turned up, and this didn't go on the record: {e:#}", p.block_id);
+    }
+    Ok(true)
+}
+
+/// Once a start on `docket` settled with its outcome unknown: its pane, if
+/// the mirror shows it already (Rex answered late, or not at all), goes on
+/// `docket` now ([`take_unknown`]).
+pub(crate) fn take_unknown_on(core: &mut Core, docket: &str) {
+    let mine = |core: &Core, p: &Pane| start_names(core, p).iter().any(|n| named_dockets(n).iter().any(|d| d == docket));
+    let panes: Vec<Pane> = core.mirror.panes.values().filter(|p| p.is_agent() && mine(core, p)).cloned().collect();
+    for p in panes {
+        match take_unknown(core, &p) {
+            Ok(true) => core.live_changed(),
+            Ok(false) => {}
+            Err(e) => say!("{docket}: its agent's pane {} turned up, and it couldn't be put on it: {e:#}", p.block_id),
+        }
+    }
 }
 
 /// Whether a prompt as the hook reports it is, or holds, `typed`: the same
