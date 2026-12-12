@@ -634,6 +634,7 @@ fn record_of(id: &str, v: &Value) -> Option<Record> {
         title: str_of("title"),
         msg: str_of("msg"),
         updated_at: str_of("updated_at").or_else(|| v["status_ms"].as_i64().and_then(crate::time::from_unix_ms)),
+        owner: None,
     })
 }
 
