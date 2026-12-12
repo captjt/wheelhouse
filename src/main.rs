@@ -1229,6 +1229,14 @@ fn pen(cmd: Option<PenCmd>, docket: Option<String>) -> Result<()> {
         if !here.is_empty() {
             println!("Told {} that {d} isn't written here now: what they write on it is counted, not kept", here.join(", "));
         }
+        match v["starting"].as_u64().unwrap_or(0) {
+            0 => {}
+            n => println!(
+                "{} starting on {d} here: said on {d}'s record. What {} on it here is counted, not kept",
+                if n == 1 { "An agent was".to_string() } else { format!("{n} agents were") },
+                if n == 1 { "it writes" } else { "they write" }
+            ),
+        }
         if let Some(kept) = v["kept"].as_str() {
             println!("Its work went too ({}); the worktree here is kept as it was: {kept}", work_words(&v["work"]));
         }

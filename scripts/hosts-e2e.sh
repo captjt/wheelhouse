@@ -189,10 +189,34 @@ code_unknown=$(code -X POST "$base/api/agents/start" -d '{"app": "claude-code", 
 [ "$(state | jq '.dockets | length')" = $((n0 + 1)) ] || fail "a refused start left a docket"
 ok "the start that failed on studio dropped its docket ($D_GONE), saying why; an unknown host refused before any docket"
 
-step "a pane made but its reply lost, or unreadable: its docket stays open, marked unknown"
-# Every pane in each Rex server's world, and the words each runs.
+step "a start on a docket that's closed or on hold opens nothing, here or on studio"
+# Every pane in each Rex server's world, and the words each runs: a refused
+# start adds none, and its task goes nowhere.
 panes() { jq '[.. | objects | select(has("block_id"))] | length' "$t/rex.json"; }
 told() { grep -c "$1" "$t/rex.json" || true; }
+D_SHUT=$(api -X POST "$base/api/dockets" -d '{"title": "Shut already"}' | jq -r .docket)
+api -X POST "$base/api/dockets/$D_SHUT/set" -d '{"status": "done", "anyway": true}' >/dev/null || fail "closing $D_SHUT"
+D_HELD=$(api -X POST "$base/api/dockets" -d '{"title": "Held for now"}' | jq -r .docket)
+api -X POST "$base/api/dockets/$D_HELD/hold" -d '{"reason": "waiting on review"}' >/dev/null || fail "holding $D_HELD"
+p0=$(panes)
+for d in "$D_SHUT" "$D_HELD"; do
+  # A folder each host has: refused for the docket alone.
+  for hc in local:~/code/api rex:studio:~/git/app; do
+    h=${hc%:*} c=${hc##*:}
+    r=$(curl -sS -H 'x-wheelhouse: 1' -H 'content-type: application/json' -w '\n%{http_code}' -X POST "$base/api/agents/start" -d "{\"app\": \"claude-code\", \"host\": \"$h\", \"cwd\": \"$c\", \"docket\": \"$d\", \"prompt\": \"Refused task $d\"}")
+    [ "$(tail -1 <<<"$r")" = 400 ] || fail "a start on $d on $h wasn't refused: $r"
+    case $d in
+      "$D_SHUT") grep -q "$d is done: reopen it first" <<<"$r" || fail "the refusal on $h doesn't say $d is done: $r" ;;
+      *) grep -q "$d is on hold (waiting on review): resume it first" <<<"$r" || fail "the refusal on $h doesn't say $d is on hold: $r" ;;
+    esac
+  done
+done
+[ "$(panes)" = "$p0" ] || fail "a refused start opened a pane: $p0 -> $(panes) panes"
+[ "$(told "Refused task")" = 0 ] || fail "a refused start's task reached a pane"
+api "$base/api/dockets/$D_SHUT" | jq -e '.docket.status == "done" and (.docket.agents | length) == 0' >/dev/null || fail "$D_SHUT changed: $(api "$base/api/dockets/$D_SHUT" | jq -c '.docket | {status, agents}')"
+ok "$D_SHUT (done) and $D_HELD (on hold) refused on this Mac and studio: no pane, no task"
+
+step "a pane made but its reply lost, or unreadable: its docket stays open, marked unknown"
 for how in bad lost; do
   set_studio_world ".hosts.studio.open_reply = \"$how\""
   p0=$(panes)

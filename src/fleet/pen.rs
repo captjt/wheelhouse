@@ -183,6 +183,28 @@ fn at_work(core: &Core, docket: &str) -> Result<(), Refused> {
     ))
 }
 
+/// Refused while an agent is starting on `docket` here (`start::Starting`):
+/// its claim would come after the pen left. `ask` is how the other Mac
+/// says it (a peer asking for the pen, `false` for a give from here).
+fn starting(core: &Core, docket: &str, ask: bool) -> Result<(), Refused> {
+    let n = core.starting.on(docket);
+    if n == 0 {
+        return Ok(());
+    }
+    let me = core.fleet.node().unwrap_or("this Mac");
+    let who = if n == 1 { "An agent is".to_string() } else { format!("{n} agents are") };
+    Err(refuse(
+        StatusCode::CONFLICT,
+        if ask {
+            format!("{who} starting on {docket} on {me}: ask again once it's done, or give the pen from {me}")
+        } else {
+            format!(
+                "{who} starting on {docket} here: once the pen leaves, nothing it writes on {docket} is kept. Stop it once it's up, or give the pen anyway (--force), and what it writes is counted as skipped"
+            )
+        },
+    ))
+}
+
 /// Give `docket`'s pen, held here, to the other Mac (`to`, or the fleet's
 /// only other): it says first that it's awake and holds the docket, then
 /// this hub writes the pen. Not while an agent here works the docket,
@@ -207,6 +229,9 @@ pub async fn give(shared: &Shared, docket: &str, to: Option<&str>, force: bool, 
         }
         if let Some(h) = core.pen_away(docket) {
             return Err(refuse(StatusCode::CONFLICT, format!("{docket}'s pen is {h}'s: ask for it (wh pen ask {docket})")));
+        }
+        if !force {
+            starting(&core, docket, false)?;
         }
         let to = other_node(&core, to)?;
         if !speaks_pen(&core, &to) {
@@ -236,7 +261,7 @@ pub async fn give(shared: &Shared, docket: &str, to: Option<&str>, force: bool, 
         }
         None => pack_work(shared, docket).await?,
     };
-    let given = give_with(shared, docket, &to, &work).await;
+    let given = give_with(shared, docket, &to, &work, force).await;
     if given.is_err()
         && let Some((_, m)) = &work
     {
@@ -245,16 +270,23 @@ pub async fn give(shared: &Shared, docket: &str, to: Option<&str>, force: bool, 
     given
 }
 
-/// The rest of a give, its work bundled: offered, then written.
-async fn give_with(shared: &Shared, docket: &str, to: &str, work: &Option<(std::path::PathBuf, super::work::Meta)>) -> Result<Value, Refused> {
+/// The rest of a give, its work bundled: offered, then written. Forced,
+/// it goes while agents work the docket here, or start on it: each one at
+/// work is told, and a start under way is said on the record first.
+async fn give_with(shared: &Shared, docket: &str, to: &str, work: &Option<(std::path::PathBuf, super::work::Meta)>, force: bool) -> Result<Value, Refused> {
     let to = to.to_string();
     let repo = work.as_ref().map(|(_, m)| m.repo.clone());
     call(shared, &to, docket, "give", json!({ "action": "offer", "docket": docket, "by": { "type": "person" }, "repo": repo })).await?;
     let mut core = shared.lock();
     let me = core.fleet.node().unwrap_or_default().to_string();
-    // It may have moved while the other Mac answered.
+    // It may have moved while the other Mac answered, or an agent may
+    // have started on it.
     if let Some(h) = core.pen_away(docket) {
         return Err(refuse(StatusCode::CONFLICT, format!("{docket}'s pen went to {h} meanwhile")));
+    }
+    let pending = core.starting.on(docket);
+    if !force {
+        starting(&core, docket, false)?;
     }
     // Each agent here hears it first, on the record while it's still written here.
     let here = agents_on(&core, docket);
@@ -275,11 +307,19 @@ async fn give_with(shared: &Shared, docket: &str, to: &str, work: &Option<(std::
             say!("fleet: couldn't tell {addr} that {docket}'s pen left: {e:#}");
         }
     }
+    // A start under way here: on the record before the pen goes, as the
+    // last thing this Mac writes on it, so it's never left unsaid. Its
+    // pane, once open, is followed here, and the start says it isn't kept.
+    if pending > 0 {
+        let what = if pending == 1 { "An agent was".to_string() } else { format!("{pending} agents were") };
+        let note = format!("{what} starting on {docket} on {me} as its pen went to {to}: what it writes on {docket} there is counted, not kept.");
+        core.append(docket, "note", &Who::Hub, Some(note), json!({ "via": "pen", "starting": pending })).map_err(|e| refuse(StatusCode::CONFLICT, format!("{e:#}")))?;
+    }
     let s = core.append(docket, crate::record::fold::PEN, &Who::Hub, None, with_work(data(&to, &me, "give"), work)).map_err(|e| refuse(StatusCode::CONFLICT, format!("{e:#}")))?;
     gave(&core, docket, &to, work);
     let agents: Vec<&str> = here.iter().map(|(a, _)| a.as_str()).collect();
     let kept = work.as_ref().map(|(dir, _)| dir.to_string_lossy().to_string());
-    Ok(json!({ "docket": docket, "seq": s.seq, "id": s.id, "to": to, "agents_here": agents, "work": work.as_ref().map(|(_, m)| m.json()), "kept": kept }))
+    Ok(json!({ "docket": docket, "seq": s.seq, "id": s.id, "to": to, "agents_here": agents, "starting": pending, "work": work.as_ref().map(|(_, m)| m.json()), "kept": kept }))
 }
 
 /// Ask the Mac holding `docket`'s pen for it: its hub passes it here now,
@@ -350,6 +390,7 @@ pub fn from_peer(core: &mut Core, from: &str, req: &Value) -> Result<Step, Refus
                 return Err(refuse(StatusCode::CONFLICT, format!("{w}: ask again once it's here")));
             }
             at_work(core, &docket)?;
+            starting(core, &docket, true)?;
             Ok(Step::Hand(docket))
         }
         "offer" => {
@@ -388,8 +429,9 @@ pub async fn hand_to(shared: &Shared, docket: &str, from: &str) -> Result<Value,
         if !core.writable(docket) {
             return Err(refuse(StatusCode::CONFLICT, format!("{docket}'s pen left this Mac meanwhile")));
         }
-        // An agent may have come to it while the work was bundled.
+        // An agent may have come to it, or started on it, while the work was bundled.
         at_work(&core, docket)?;
+        starting(&core, docket, true)?;
         core.append(docket, crate::record::fold::PEN, &Who::Hub, None, with_work(data(from, from, "ask"), &work)).map_err(|e| refuse(StatusCode::CONFLICT, format!("{e:#}")))
     })();
     let s = match written {

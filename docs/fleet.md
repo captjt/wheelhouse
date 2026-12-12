@@ -643,6 +643,14 @@ passed:
   writes on the docket after is counted, not kept. Asked for from the other
   Mac, it's refused then, naming the agents: only a person at this Mac
   gives it from under one;
+- while an agent is starting on the docket here (`wh start`, or Start in
+  the apps), from the checks that let it start until its pane is on the
+  record: given from here, or asked for from the other Mac, it's refused,
+  saying so. Given anyway (`--force`), the start is said on the docket's
+  record before the pen goes; its pane, once open, is followed here, what
+  it writes on the docket is counted, not kept, and the start says so.
+  An agent starts only on a docket this Mac writes: on a copy, the start is
+  refused before Rex is asked for anything;
 - on a memory docket (each Mac writes its own), or a docket not served to
   the other Mac (`fleet.serve`);
 - to a Mac whose build doesn't pass pens;

@@ -115,6 +115,34 @@ as studio "$wh" verify >"$t/verify" 2>&1 || fail "verify on the studio: $(cat "$
 drop_agent studio block:agent-pen
 ok "asked for and taken back into its worktree on the studio; given back; refused while the studio slept; same heads, both verify"
 
+step "an agent starting on a docket keeps its pen here until it's on the record; a pane Rex won't name at first is still started"
+SX=$(api -X POST "$(base mbp)/api/dockets" -d '{"title": "Started slowly"}' | jq -r .docket)
+until_ "the studio doesn't hold $SX" sh -c "curl -fsS $(base studio)/api/dockets/$SX >/dev/null"
+# mbp's Rex opens it slowly, names a new session's first pane after its
+# program (as Rex does), and fails the first rename.
+host_world mbp '.open_delay = 3 | .fail_rename = 1 | .opening = 0'
+curl -sS -o "$t/slow-body" -w '%{http_code}' -H 'x-wheelhouse: 1' -H 'content-type: application/json' -X POST "$(base mbp)/api/agents/start" \
+  -d "$(jq -nc --arg dir "$t/mbp/code" --arg d "$SX" '{cwd: $dir, docket: $d, prompt: "Start slowly"}')" >"$t/slow-code" &
+slow=$!
+until_ "mbp's Rex isn't opening $SX's pane" sh -c "jq -e '.opening >= 1' '$t/mbp/rex.json'"
+if as mbp "$wh" pen give "$SX" >"$t/give" 2>&1; then fail "given while an agent starts on $SX: $(cat "$t/give")"; fi
+grep -q "An agent is starting on $SX here" "$t/give" || fail "the give doesn't say an agent is starting: $(cat "$t/give")"
+if as studio "$wh" pen ask "$SX" >"$t/ask" 2>&1; then fail "handed to the studio while an agent starts on $SX: $(cat "$t/ask")"; fi
+grep -q "An agent is starting on $SX on mbp" "$t/ask" || fail "the studio's ask doesn't say an agent is starting: $(cat "$t/ask")"
+wait "$slow" || true
+host_world mbp 'del(.open_delay)'
+[ "$(cat "$t/slow-code")" = 200 ] || fail "the slow start: $(cat "$t/slow-code") $(cat "$t/slow-body")"
+SB=$(jq -r .block "$t/slow-body")
+[ "$(writer mbp "$SX")" = "mbp true" ] || fail "$SX's pen moved while its agent started: $(writer mbp "$SX")"
+api "$(base mbp)/api/dockets/$SX" | jq -e '.docket.status == "in_progress" and ([.entries[] | select(.kind == "claim")] | length) == 1' >/dev/null ||
+  fail "$SX isn't claimed and in progress: $(api "$(base mbp)/api/dockets/$SX" | jq -c '{s: .docket.status, k: [.entries[].kind]}')"
+until_ "mbp doesn't follow $SB on $SX" sh -c "curl -fsS $(base mbp)/api/state | jq -e --arg b '$SB' --arg d '$SX' '.agents[] | select(.block == \$b and .docket == \$d)'"
+grep -q "the new pane $SB isn't named $SX yet" "$t/mbp/hub.log" || fail "the failed rename isn't in mbp's log"
+until_ "$SB isn't named $SX a moment later" sh -c "jq -e --arg b '$SB' --arg l '$SX' '[.. | objects | select(.block_id? == \$b)][0].label == \$l' '$t/mbp/rex.json'"
+host_world mbp --arg b "$SB" '(.sessions[].windows[].blocks) |= map(select(.block_id != $b))'
+until_ "$SB is still on $SX" sh -c "! curl -fsS $(base mbp)/api/state | jq -e --arg b '$SB' '.agents[] | select(.block == \$b)'"
+ok "$SX: give and ask refused while its agent started; then claimed and in progress on mbp, its pane followed and named $SX a moment after the rename failed"
+
 # Rolling back (WH_E2E_OLD: an older build's wh): what it makes of dockets
 # whose pen moved. With WH_E2E_OLD_BRIDGE=1 it's the bridge build (the first
 # whose own dockets are those it opened) or later, and must start on both
