@@ -78,12 +78,21 @@
       "the tracker's grace passes; its release ends the attempt (A19t) with an observed_exit receipt the worker's key signs on request",
       "Settle tells the worker to free its reservation and lock"
     ],
-    "receipt_envelope": "{\"payloadType\":\"application/vnd.wheelhouse.receipt+json\",\"payload\":\"eyJ2IjoxLCJjb250cm9sIjoiOGYxNGU0NWZjZWVhMTY3YTVhMzZkZWRkNGJlYTI1NDMiLCJ3b3JrZXIiOiI1ZjBjMmE5YmUxZDg0ZjdhYTBjM2U2ZDFiMmY0OWE3NyIsImVucm9sbG1lbnQiOjEsImJvb3QiOiI5YjJlNGQ2ZjhhMWMzZTVmN2E5YjFkM2Y1ZTdjOWEyYiIsImF0dGVtcHQiOnsicnVuIjoiN2MxZTVhMGI5ZDJmNGU2YThiM2MxZDBlOWY4YTdiNmMiLCJuIjoxfSwiYmluZGluZyI6WyJiMTZkMGMzYTVlN2Y5YTFiM2M1ZDdlOWYxYTNiNWM3ZCIsMV0sIm91dGNvbWUiOiJjYW5jZWxlZCIsInJlYXNvbiI6Im9ic2VydmVkX2V4aXQiLCJldmVudHNfdGhyb3VnaCI6NCwid29ya3NwYWNlIjoia2VwdCIsImF0IjoiMjAyNi0xMi0xMlQxODowOTowOS4yMDBaIn0=\",\"signatures\":[{\"keyid\":\"ed25519:03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8\",\"sig\":\"p9PlPEyMD3b8qaldYQOw6VaQ/hQRsFtEh6O8zXhGt4+Pr3yinZ2RFnAJg50DWzqDnB2BKd7DyNc9yz8UJSgkBw==\"}]}",
+    "receipt_envelope": "{\"payloadType\":\"application/vnd.wheelhouse.receipt+json\",\"payload\":\"eyJ2IjoxLCJjbGFzcyI6Im9ic2VydmVkX2V4aXQiLCJjb250cm9sIjoiOGYxNGU0NWZjZWVhMTY3YTVhMzZkZWRkNGJlYTI1NDMiLCJ3b3JrZXIiOiI1ZjBjMmE5YmUxZDg0ZjdhYTBjM2U2ZDFiMmY0OWE3NyIsImVucm9sbG1lbnQiOjEsImJvb3QiOiI5YjJlNGQ2ZjhhMWMzZTVmN2E5YjFkM2Y1ZTdjOWEyYiIsImF0dGVtcHQiOnsicnVuIjoiN2MxZTVhMGI5ZDJmNGU2YThiM2MxZDBlOWY4YTdiNmMiLCJuIjoxfSwiYmluZGluZyI6WyJiMTZkMGMzYTVlN2Y5YTFiM2M1ZDdlOWYxYTNiNWM3ZCIsMV0sIm91dGNvbWUiOiJjYW5jZWxlZCIsInJlYXNvbiI6ImNhbmNlbGVkX2J5X293bmVyIiwiZXZlbnRzX3Rocm91Z2giOjQsIndvcmtzcGFjZSI6ImtlcHQiLCJhdCI6IjIwMjYtMTItMTJUMTg6MDk6MDkuMjAwWiJ9\",\"signatures\":[{\"keyid\":\"ed25519:03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8\",\"sig\":\"lebN4JXJXmqgc5nP0Q1rEFyCCKc4K2+6jYJPeILnCYDBgTQRwiWW3R+kwgzsrL4cRdItMoTaEgWC7SEsHA7+Dw==\"}]}",
     "final_attempt_end": {
       "outcome": "canceled",
       "reason": "canceled_by_owner",
       "at": "2026-12-12T18:09:09.200Z",
-      "receipt": "sha256:e1b23f90ddb4910f05dd7bf4d73b052359e50eb054c682becc6d5df7759c619e"
+      "receipt": "sha256:4665fb3fcf0a979d5ad12cc53b3a3f869336d38efef2cc5387a25d6fbc80ab66"
+    },
+    "keep_pane_variant": {
+      "about": "N3: the same cancel with keep_pane: its own commit runs release_only and A19t (canceled), then queues Settle; the interrupt runs after the commit. The attempt never enters Stopping.",
+      "request_body": {
+        "command_id": "2a3b4c5d6e7f80910a1b2c3d4e5f6a7b",
+        "action": "cancel",
+        "expected_revision": 5,
+        "keep_pane": true
+      }
     },
     "settle_command": {
       "type": "settle",
@@ -111,20 +120,20 @@
       "the worker sends Stopped {never_started: false, process_gone: true, workspace: kept}",
       "A21: attempt ended canceled, with the receipt in end.late"
     ],
-    "late_receipt_envelope": "{\"payloadType\":\"application/vnd.wheelhouse.receipt+json\",\"payload\":\"eyJ2IjoxLCJjb250cm9sIjoiYzlmMGY4OTVmYjk4YWI5MTU5ZjUxZmQwMjk3ZTIzNmQiLCJ3b3JrZXIiOiJhM2M1ZTdmOWIxZDNmNWE3YzllMWIzZDVmN2E5YzFlMyIsImVucm9sbG1lbnQiOjEsImJvb3QiOiI0YTZjOGUwYjJkNGY2YThjMGUyYjRkNmY4YTBjMmU0YiIsImF0dGVtcHQiOnsicnVuIjoiM2Q1ZjdhOWMxZTJiNGQ2ZjhhMGMyZTRiNmQ4ZjBhMWMiLCJuIjoxfSwiYmluZGluZyI6WyI0YjZkOGYwYTJjNGU2YThiMGQyZjRhNmM4ZTBiMmQ0ZiIsMV0sIm91dGNvbWUiOiJleGl0ZWQiLCJyZWFzb24iOiJhZ2VudF9leGl0ZWQiLCJleGl0IjowLCJldmVudHNfdGhyb3VnaCI6Niwid29ya3NwYWNlIjoia2VwdCIsImF0IjoiMjAyNi0xMi0xMlQxODowOTowMi41NTFaIn0=\",\"signatures\":[{\"keyid\":\"ed25519:29acbae141bccaf0b22e1a94d34d0bc7361e526d0bfe12c89794bc9322966dd7\",\"sig\":\"+bEvm4NeT6VFUh6Y1fXz0eSHr7DzpJvoE+yFKbdmfQol6kfeQ2Xol9uxOnMHt4MDtleEjPxdiDwpDyeHKygbBg==\"}]}",
+    "late_receipt_envelope": "{\"payloadType\":\"application/vnd.wheelhouse.receipt+json\",\"payload\":\"eyJ2IjoxLCJjbGFzcyI6IndvcmtlciIsImNvbnRyb2wiOiJjOWYwZjg5NWZiOThhYjkxNTlmNTFmZDAyOTdlMjM2ZCIsIndvcmtlciI6ImEzYzVlN2Y5YjFkM2Y1YTdjOWUxYjNkNWY3YTljMWUzIiwiZW5yb2xsbWVudCI6MSwiYm9vdCI6IjRhNmM4ZTBiMmQ0ZjZhOGMwZTJiNGQ2ZjhhMGMyZTRiIiwiYXR0ZW1wdCI6eyJydW4iOiIzZDVmN2E5YzFlMmI0ZDZmOGEwYzJlNGI2ZDhmMGExYyIsIm4iOjF9LCJiaW5kaW5nIjpbIjRiNmQ4ZjBhMmM0ZTZhOGIwZDJmNGE2YzhlMGIyZDRmIiwxXSwib3V0Y29tZSI6ImV4aXRlZCIsInJlYXNvbiI6ImFnZW50X2V4aXRlZCIsImV4aXQiOjAsImV2ZW50c190aHJvdWdoIjo2LCJ3b3Jrc3BhY2UiOiJrZXB0IiwiYXQiOiIyMDI2LTEyLTEyVDE4OjA5OjAyLjU1MVoifQ==\",\"signatures\":[{\"keyid\":\"ed25519:29acbae141bccaf0b22e1a94d34d0bc7361e526d0bfe12c89794bc9322966dd7\",\"sig\":\"s5/zTOjGN16b+H9pfVZbKO1NdYioM7EMn9T4aIH2c8S1osYAyjfhNartgoPkZyLwOrmQZktr8RwOOAIw9eSvCw==\"}]}",
     "final_attempt_end": {
       "outcome": "canceled",
       "reason": "canceled_by_owner",
       "at": "2026-12-12T18:09:03.010Z",
       "late": [
-        "sha256:53cd4995ad19bba9d06fb907c0c0a670e2e6599ac92541aef713592e4f60e082"
+        "sha256:c26a417473bbecbec26f400f13aa2ce559ef67eaa456e47949995023f40ce1d2"
       ]
     },
     "exec_receipts": [
       {
         "run_id": "3d5f7a9c1e2b4d6f8a0c2e4b6d8f0a1c",
         "n": 1,
-        "digest": "sha256:53cd4995ad19bba9d06fb907c0c0a670e2e6599ac92541aef713592e4f60e082",
+        "digest": "sha256:c26a417473bbecbec26f400f13aa2ce559ef67eaa456e47949995023f40ce1d2",
         "worker_id": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
         "outcome": "exited",
         "disposition": "late"

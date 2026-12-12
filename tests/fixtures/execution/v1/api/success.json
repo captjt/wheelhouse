@@ -67,6 +67,7 @@
         "run_id": "7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c",
         "n": 1,
         "worker_id": "5f0c2a9be1d84f7aa0c3e6d1b2f49a77",
+        "activation": "required",
         "phase": "running",
         "workspace_key": "folder:5f0c2a9be1d84f7aa0c3e6d1b2f49a77:/Users/you/git/api"
       }
@@ -90,6 +91,24 @@
         "state": "live"
       }
     ],
+    "attached_binding_example": {
+      "about": "N7: a wh join run's binding: no correlation, born live (A32).",
+      "binding": {
+        "binding": "9e8d7c6b5a4938271605f4e3d2c1b0a9",
+        "attempt": {
+          "run": "5a4b3c2d1e0f9a8b7c6d5e4f3a2b1c0d",
+          "n": 1
+        },
+        "generation": 1,
+        "worker": "5f0c2a9be1d84f7aa0c3e6d1b2f49a77",
+        "runtime": "rex",
+        "instance": "3f1c2b7a-5d4e-4c3b-9a8f-7e6d5c4b3a21",
+        "session": "session:wh-1",
+        "block": "block:44",
+        "label": "D-57",
+        "state": "live"
+      }
+    },
     "record": [
       {
         "kind": "open",
