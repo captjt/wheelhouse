@@ -30,7 +30,7 @@ pub fn session_name() -> String {
 }
 
 pub fn data_dir() -> PathBuf {
-    std::env::var_os("WH_BUILD_DATA").map(PathBuf::from).unwrap_or_else(|| crate::paths::home().join(".local/share/wheelhouse/build"))
+    std::env::var_os("WH_BUILD_DATA").map(PathBuf::from).unwrap_or_else(|| crate::paths::wh_home().join(".local/share/wheelhouse/build"))
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]

@@ -35,6 +35,18 @@ pub fn home() -> PathBuf {
     PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/".into()))
 }
 
+/// The home that Wheelhouse's folders default to (`~/.config/wheelhouse`,
+/// `~/.cache/wheelhouse`, `~/.local/share/wheelhouse`, and rex-reviewer's,
+/// which it imports from). It's your home, except in unit tests: there it's
+/// a folder of the test run's own, so a test never reads your settings or
+/// writes over your files.
+pub fn wh_home() -> PathBuf {
+    if cfg!(test) {
+        return std::env::temp_dir().join(format!("wh-test-home-{}", std::process::id()));
+    }
+    home()
+}
+
 /// The environment every git run gets in unit tests: none of your own git
 /// config (global, system, or the ignore and attributes files in
 /// `~/.config/git`). A global ignore, a hook or signing then can't change
@@ -121,6 +133,37 @@ mod tests {
         assert_eq!(tilde_in_home("/Users/you/x", "/Users/you/"), "~/x");
         assert_eq!(tilde_in_home("/x", "/"), "/x", "a home of / changes nothing");
         assert_eq!(tilde_in_home("/x", ""), "/x");
+    }
+
+    /// In unit tests, the folders Wheelhouse otherwise keeps in your home
+    /// are the test run's own: a test never reads your settings or review
+    /// config, nor writes over your guides or caches.
+    #[test]
+    fn in_tests_wheelhouses_folders_are_never_yours() {
+        let _lock = crate::settings::ENV_LOCK.blocking_lock();
+        let _env = crate::settings::EnvGuard::set(&[
+            ("WH_CONFIG", None),
+            ("WH_SETTINGS", None),
+            ("WH_REVIEW_CONFIG", None),
+            ("WH_BUILD_CONFIG", None),
+            ("WH_REVIEW_DATA", None),
+            ("WH_REVIEW_CACHE", None),
+            ("WH_BUILD_DATA", None),
+            ("REX_REVIEWER_STATE_DIR", None),
+        ]);
+        let temp = std::env::temp_dir();
+        for (what, p) in [
+            ("config", crate::review::config::dir()),
+            ("settings", crate::settings::path()),
+            ("review config", crate::review::config::path()),
+            ("build config", crate::build::config::path()),
+            ("review data", crate::review::data_dir()),
+            ("caches", crate::review::cache_dir()),
+            ("build data", crate::build::data_dir()),
+            ("rex-reviewer's state", crate::review::rex_reviewer_state_dir()),
+        ] {
+            assert!(p.starts_with(&temp), "{what} in a test is {}, not the test run's own", p.display());
+        }
     }
 
     /// The tests that run git pass whatever git config a developer keeps.

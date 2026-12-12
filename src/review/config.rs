@@ -81,7 +81,7 @@ pub struct Config {
 /// Wheelhouse's config (settings, review.lua, build.lua, briefs): `$WH_CONFIG`
 /// for a second hub beside the daily one, or `~/.config/wheelhouse`.
 pub fn dir() -> PathBuf {
-    std::env::var_os("WH_CONFIG").map(PathBuf::from).unwrap_or_else(|| crate::paths::home().join(".config/wheelhouse"))
+    std::env::var_os("WH_CONFIG").map(PathBuf::from).unwrap_or_else(|| crate::paths::wh_home().join(".config/wheelhouse"))
 }
 
 /// Where the config is: `$WH_REVIEW_CONFIG`, or `~/.config/wheelhouse/review.lua`.
@@ -97,7 +97,7 @@ pub fn import_rex_reviewer() -> Result<Vec<PathBuf>> {
     if to.exists() {
         bail!("{} already exists; Wheelhouse's review config is its own now", crate::paths::tilde(&to.to_string_lossy()));
     }
-    let from_dir = std::env::var_os("REX_REVIEWER_CONFIG_DIR").map(PathBuf::from).unwrap_or_else(|| crate::paths::home().join(".config/rex-reviewer"));
+    let from_dir = std::env::var_os("REX_REVIEWER_CONFIG_DIR").map(PathBuf::from).unwrap_or_else(|| crate::paths::wh_home().join(".config/rex-reviewer"));
     let from = from_dir.join("config.lua");
     let text = std::fs::read_to_string(&from).map_err(|e| anyhow!("reading {}: {e}", from.display()))?;
     let mut written = Vec::new();
