@@ -67,7 +67,8 @@ caller does: `wh start` and the apps wait long enough to hear how it
 went, and one that gave up still finds it on the docket.
 
 When the pane of such a start turns up, it joins that docket, claimed as
-the start would have claimed it, with a note that it did. It's known by
+the start would have claimed it, with its first prompt (an agent on
+another host has no hook to say it) and a note that it did. It's known by
 where the note says to look: the `wheelhouse` session in the same runtime
 on the same host, and the start's name for it on the pane or its tab (Rex
 names the pane as `rex run` makes it, and the tab as `rex new` does). A

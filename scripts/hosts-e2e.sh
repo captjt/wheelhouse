@@ -287,6 +287,8 @@ for how in bad lost late unread; do
   esac
   until_ "$b, the pane of $D_UNK's unknown start ($how), didn't join it" claimed_on "$D_UNK" "$b"
   api "$base/api/dockets/$D_UNK" | jq -e --arg b "$b" '[.entries[] | select(.kind == "note" and .data.start == "found" and .data.block == $b)] | length == 1' >/dev/null || fail "$D_UNK doesn't say its pane turned up"
+  api "$base/api/dockets/$D_UNK" | jq -e --arg b "$b" --arg p "Reply $how" '[.entries[] | select(.kind == "note" and .data.via == "prompt" and .data.block == $b) | .body] == [$p]' >/dev/null ||
+    fail "$D_UNK doesn't keep its agent's first prompt: $(api "$base/api/dockets/$D_UNK" | jq -c '[.entries[] | select(.kind == "note") | {body, data}]')"
   # No other docket has it: one the hub opened for it as it turned up is dropped.
   others=$(state | jq -c --arg b "$b" --arg d "$D_UNK" '[.dockets[] | select(.id != $d and .status != "dropped" and ((.agents // []) | any(.block == $b and .left == null)))] | map(.id)')
   [ "$others" = "[]" ] || fail "$b is on $others besides $D_UNK"
@@ -294,7 +296,7 @@ for how in bad lost late unread; do
     api "$base/api/dockets/$O" | jq -e '.docket.status == "dropped"' >/dev/null || fail "$O, opened for $b as it turned up, isn't dropped"
   fi
   KEPT+=("$D_UNK $b")
-  ok "reply $how: the pane was made once, $D_UNK stays open saying where to look, and $b joined it${O:+ (from $O, opened for it first)}"
+  ok "reply $how: the pane was made once, $D_UNK stays open saying where to look, and $b joined it with its prompt${O:+ (from $O, opened for it first)}"
 done
 
 step "a start whose caller gives up while Rex opens its pane still settles"

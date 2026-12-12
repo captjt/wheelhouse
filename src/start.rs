@@ -272,7 +272,7 @@ pub(crate) fn settle(shared: &Shared, ticket: Ticket, s: Started, opened: Result
         Err(e) if crate::runtime::maybe_created(&e) => {
             let mut core = shared.lock();
             let note = format!("Its agent may have started: {e:#}. Look for the pane {place} before starting another, and close {docket} if there's none.");
-            let data = json!({ "start": "unknown", "pane": place, "name": s.pane, "host": s.host, "runtime": s.runtime.name(), "app": s.app, "cwd": s.shown });
+            let data = json!({ "start": "unknown", "pane": place, "name": s.pane, "host": s.host, "runtime": s.runtime.name(), "app": s.app, "cwd": s.shown, "prompt": s.prompt });
             match core.append(docket, "note", &Who::Hub, Some(note), data) {
                 Ok(_) => agents::take_unknown_on(&mut core, docket),
                 Err(x) => say!("{docket}: its agent may have started in {place}, and it couldn't be noted: {x:#}"),
@@ -809,6 +809,14 @@ mod tests {
         shared.lock().open(&Who::Owner, title, json!({ "protocol": "agent", "started": true })).unwrap()
     }
 
+    /// The prompts kept on `d` for the pane `block`, as `settle` keeps them.
+    fn prompts(core: &crate::hub::Core, d: &str, block: &str) -> Vec<String> {
+        let entries = core.store.entries(d).unwrap();
+        let kept =
+            entries.iter().filter_map(|s| s.entry().ok()).filter(|e| e.kind == "note" && e.data["via"] == "prompt" && e.data["from"] == "wheelhouse" && e.data["block"] == block);
+        kept.filter_map(|e| e.body).collect()
+    }
+
     fn claims(core: &crate::hub::Core, d: &str) -> Vec<Value> {
         core.store.entries(d).unwrap().iter().filter_map(|s| s.entry().ok()).filter(|e| e.kind == "claim").map(|e| e.data).collect()
     }
@@ -843,6 +851,8 @@ mod tests {
             let found: Vec<_> = core.store.entries(d).unwrap().iter().filter_map(|s| s.entry().ok()).filter(|e| e.kind == "note" && e.data["start"] == "found").collect();
             assert!(found.len() == 1 && found[0].data["block"] == block, "{d}: {found:?}");
             assert!(found[0].body.as_deref().unwrap().contains(&format!("wheelhouse/{name} on {on}")), "{d}: {found:?}");
+            assert_eq!(prompts(&core, d, block), ["Fix it"], "{d}: its first prompt, as the start would have kept it");
+            assert_eq!(core.agents.by_block[block].pending_prompt.as_deref(), Some("Fix it"), "{d}: its hook's report of it is waited for");
         };
         let dockets = || shared.lock().store.states().unwrap().len();
         let dropped_for = |o: &str, d: &str| {
@@ -916,6 +926,8 @@ mod tests {
             assert_eq!(core.agents.by_block["block:unk-f"].docket, f);
             let c = claims(&core, &f);
             assert!(c.len() == 1 && c[0]["agent"]["host"] == "local" && c[0]["agent"]["pane"] == f.as_str(), "{c:?}");
+            assert_eq!(prompts(&core, &f, "block:unk-f"), ["Fix it"]);
+            assert_eq!(core.agents.by_block["block:unk-f"].pending_prompt, None, "its hook said it already");
         }
         dropped_for(&o, &f);
 
