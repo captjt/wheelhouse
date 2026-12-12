@@ -270,7 +270,8 @@ pub fn run(cmd: RunCmd) -> Result<()> {
             }
             let id = request_id.map(|r| r.trim().to_ascii_lowercase()).unwrap_or_else(new_id);
             let body = json!({ "v": 1, "request_id": id, "spec": spec });
-            let short = &id[..id.len().min(8)];
+            // Its first 8 characters, whatever was typed (review r1, E7).
+            let short: String = id.chars().take(8).collect();
             let a = ask("POST", "/api/v1/runs", &[], Some(&body), json_out, &format!("request {short}; wh run ls shows the runs"))?;
             if !a.ok() {
                 return Err(refused(&a, json_out));
