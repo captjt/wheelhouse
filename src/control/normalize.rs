@@ -59,12 +59,17 @@ pub struct Legacy {
 /// The legacy body as an owner's `RawRunSpec` (vector A): a new docket
 /// unless it names one; the agent role; the folder as written (`~` and an
 /// empty one mean the home folder); `local` pinned to this endpoint's
-/// worker, `rex:<h>` a basic placement. A Herdr host never gets here: the
-/// legacy path keeps it (§7.2).
+/// worker, `rex:<h>` a basic placement. A title beside a docket is dropped,
+/// as M0's start ignored it (S7). A Herdr host never gets here: the legacy
+/// path keeps it (§7.2).
 pub fn raw_of_legacy(b: &Legacy) -> RawRunSpec {
     let target = match b.docket.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
         Some(d) => RawTarget::Docket { docket: d.to_string() },
         None => RawTarget::NewDocket,
+    };
+    let title = match target {
+        RawTarget::NewDocket => b.title.clone(),
+        RawTarget::Docket { .. } => None,
     };
     let host = b.host.as_deref().map(str::trim).unwrap_or_default();
     let placement = match host {
@@ -85,7 +90,7 @@ pub fn raw_of_legacy(b: &Legacy) -> RawRunSpec {
         placement: Some(placement),
         resources: None,
         priority: None,
-        title: b.title.clone(),
+        title,
     }
 }
 
@@ -314,7 +319,11 @@ mod tests {
             b.docket = Some("D-12".into());
             b.title = Some("x".into());
         });
-        assert_eq!(legacy(&both, &ctx).unwrap_err().code, ErrorCode::InvalidSpec);
+        assert_eq!(legacy(&both, &ctx).unwrap().title, None, "M0 ignored a title beside a docket (S7)");
+        assert_eq!(spec(raw_of_legacy(&both), &ctx).unwrap().title, None);
+        let mut owner = raw_of_legacy(&both);
+        owner.title = Some("x".into());
+        assert_eq!(spec(owner, &ctx).unwrap_err().code, ErrorCode::InvalidSpec, "an owner's spec: refused");
         // An empty prompt is none.
         assert_eq!(legacy(&body(&|b| b.prompt = Some(" \n".into())), &ctx).unwrap().prompt, None);
         // Each app by each of its names.
