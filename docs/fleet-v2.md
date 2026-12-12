@@ -620,8 +620,8 @@ pub enum ReasonCode {
     ObservedExit, NewSession, Left, JoinedElsewhere, WrapperGone, PenAway, RuntimeRestarted,
     // round 3: N1, S9 note
     NotAdmitted, Contended,
-    // round 4: V8
-    Stalled,
+    // round 4: V7 (what `step()` refuses with, M1-A r1), V8
+    NoEdge, AmbiguousEdge, Stalled,
     #[serde(other)]
     Other,
 }
@@ -1555,16 +1555,20 @@ Before `step()`, the caller checks what the guards don't: identities (the offer,
 `prior_phase` is the caller's to keep: an edge into Unknown from another phase stores the phase it left; an edge out of Unknown clears it.
 
 ```rust
-// src/execution/transition.rs (V7). Uses `AttemptPhase` and `ActivationMode` from state.rs.
-pub const MAX_SPAWN: u32 = 2;
+// src/execution/transition.rs (V7). Uses `AttemptPhase`, `ReasonCode` and `Outcome` from §3.
+pub const MAX_SPAWN: u32 = 2;                    // spawn 1, then one more after a definite NotCreated (A8a)
+pub const MAX_REQUEUES: u32 = 3;                 // R4's automatic requeues
+pub const REGISTER_DEADLINE_MS: u64 = 60_000;    // V4: the default of the worker's `execution.register_deadline`
+pub const STARTING_STALL_MS: u64 = 10 * 60_000;  // V8: the default of `execution.starting_stall`
+pub const UNKNOWN_STALL_MS: u64 = 30 * 60_000;   // V8: the default of `execution.unknown_stall`
 
 /// Who advances an edge (§4.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Actor { Control, Tracker, Scheduler, Worker, Provider, Owner, Controller, Observer }
 
-/// How an attempt is driven: fixed when it begins. Which edges exist for it
-/// (N7), and who reports its end (B1).
+/// How an attempt is driven: stored in `exec_attempts.kind`, set by `begin()`,
+/// never changed (M1-A r1). Which edges exist for it (N7), and who reports its end (B1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AttemptKind {
@@ -1587,6 +1591,13 @@ pub struct Attempt {
     pub phase: AttemptPhase,
     pub prior: Option<AttemptPhase>,  // `exec_attempts.prior_phase`: the phase it left for Unknown
     pub kind: AttemptKind,
+}
+
+/// A pen move on the attempt's docket must wait: `AttemptPhase::blocks_pen`,
+/// except that a basic attempt in Unknown never blocks it (N6).
+/// `control::store::blocking_pen` asks this (§7.4).
+pub fn blocks_pen(phase: AttemptPhase, kind: AttemptKind) -> bool {
+    phase.blocks_pen() && !(kind == AttemptKind::Basic && phase == AttemptPhase::Unknown)
 }
 
 /// What a reconciliation found for one attempt (§4.5), for the Observer's edges.
@@ -1695,13 +1706,42 @@ pub struct Row {
     pub to: Target,
 }
 
+/// A1, A30 and A32: how an attempt of each kind begins (none of them is a row).
+#[derive(Clone, Copy, Debug)]
+pub struct Begin {
+    pub edge: Edge,
+    pub actor: Actor,                  // the one actor that may make it
+    pub kinds: &'static [AttemptKind],
+    pub to: AttemptPhase,              // its first phase; "none" is never an AttemptPhase (N6)
+}
+
+pub const BEGINS: &[Begin] = &[
+    Begin { edge: Edge::A1, actor: Actor::Scheduler, kinds: &[AttemptKind::Remote, AttemptKind::Embedded], to: AttemptPhase::Offered },
+    Begin { edge: Edge::A30, actor: Actor::Control, kinds: &[AttemptKind::Basic], to: AttemptPhase::Starting },
+    Begin { edge: Edge::A32, actor: Actor::Control, kinds: &[AttemptKind::Attached], to: AttemptPhase::Running },
+];
+
+pub fn begin(kind: AttemptKind) -> &'static Begin {
+    BEGINS.iter().find(|b| b.kinds.contains(&kind)).expect("every kind has a begin edge")
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Step { pub edge: Edge, pub to: AttemptPhase }
 
-/// Why `step()` refused (V7). Stored as `exec_events.reason` for a worker's event.
+/// Why `step()` refused (V7). Its `ReasonCode` is what `exec_events.reason`
+/// stores, one reason type for every refusal (M1-A r1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Refusal { NoEdge, AmbiguousEdge }
+
+impl From<Refusal> for ReasonCode {
+    fn from(r: Refusal) -> ReasonCode {
+        match r {
+            Refusal::NoEdge => ReasonCode::NoEdge,
+            Refusal::AmbiguousEdge => ReasonCode::AmbiguousEdge,
+        }
+    }
+}
 
 /// A refused event: nothing changes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1736,7 +1776,7 @@ pub fn step(a: &Attempt, event: &Event, actor: Actor) -> Result<Step, Refused> {
 }
 ```
 
-`AttemptKind` comes from the stored row: `activation = 'required'` on the embedded worker is `Embedded`, `required` elsewhere is `Remote`, `not_required` with a basic placement is `Basic`, and the rest are `Attached`. The outcome of an edge to Ended is in its row (A19 takes the receipt's; A19t, A27 and A28 say how theirs is chosen); `step()` gives only the edge and the phase.
+`AttemptKind` is stored, not derived: `exec_attempts.kind`, set by `begin()` and never changed (M1-A r1). Basic and attached attempts can't be told apart by `activation` alone. The outcome of an edge to Ended is in its row (A19 takes the receipt's; A19t, A27 and A28 say how theirs is chosen); `step()` gives only the edge and the phase.
 
 ### 4.1 Actors
 
@@ -1789,9 +1829,9 @@ pub fn step(a: &Attempt, event: &Event, actor: Actor) -> Result<Step, Refused> {
 | A23a | Unknown (prior Starting) → Running | `started` (Worker) | `prior_starting`: positive evidence (N2), a `Started` for the activation issued for this binding. The embedded `/exec` handler's `started_embedded` takes it as it takes A11 (V3). | As A11: binding `live`, run `running`, `prior_phase` cleared. Record: the `claim`, as A11. |
 | A24 | Unknown → Ended (`not_started`) | `reconcile` (Observer) | `proved_unstarted`: the journal proves the activation unconsumed (or never issued), or a basic attempt never left Starting, and the pane is absent under complete coverage or closed by the worker. | Control tx. Record: `run ended`. |
 | A25 | Unknown → Ended (`lost`) | `reconcile` (Observer) | `proved_lost`: the activation was consumed, complete coverage shows no pane and no process, and there's no receipt. Only a remote attempt is ever found so: an embedded attempt's end is the tracker's (A19t, B1; §8.6). | Control tx. Record: `release` if claimed, `run ended`. |
-| A26 | Any phase but Ended → Quarantined | `conflict` (Observer) | `always`. Checked first: contradictory evidence: two panes with one correlation, a stream conflict, a duplicate runtime instance, a cloned worker key, a `Started` for an activation the control plane never issued. | Control tx; the worker stops new launches on that runtime; `prior_phase` cleared. Record: `run quarantined`. An attempt already Ended has no row: the conflict is kept in `exec_events` (`conflict`) and its stream stops. |
+| A26 | Any phase but Ended and Quarantined → Quarantined | `conflict` (Observer) | `always`. Checked first: contradictory evidence: two panes with one correlation, a stream conflict, a duplicate runtime instance, a cloned worker key, a `Started` for an activation the control plane never issued. | Control tx; the worker stops new launches on that runtime; `prior_phase` cleared. Record: `run quarantined`. An attempt already Ended or Quarantined has no row (M1-A r1): the conflict is kept in `exec_events` (`conflict`; a second one on a Quarantined attempt is stored `refused`), its stream stops, and no second `run quarantined` is written. |
 | A27 | Quarantined → Ended (`lost` or `canceled`: the owner's `as`) | `resolve` (Owner) | `always`. Checked first: stop or isolation proof: pane closed, or worker revoked and its runtime instance fenced. | Control tx with the owner's reason. Record: `release` if claimed, `run ended` with `by`. |
-| A28 | Unknown or Quarantined → Ended (`superseded` on `supersede`; `lost` on `mark_lost`, V8) | `supersede`, `mark_lost` (Owner) | `always`. Checked first: not for a `writable` workspace until its lock is released with proof. `mark_lost` is the owner's word, with a reason: it makes no new attempt and infers nothing about success (I07). | Control tx, `prior_phase` cleared; for `supersede`, the new attempt is A1 in the same transaction. Record: `release` if claimed, `run ended` with `by`, then, for `supersede`, R5's `run retried`. |
+| A28 | Unknown or Quarantined → Ended (`superseded` on `supersede`; `lost` on `mark_lost`, V8) | `supersede`, `mark_lost` (Owner) | `always`. Checked first: not for a `writable` workspace until its lock is released with proof. `mark_lost` is the owner's word, with a reason: it makes no new attempt and infers nothing about success (I07). It changes only the attempt's outcome and the run's status: the attempt's slot and any mutable workspace lock stay charged (`exec_attempts.held`) until stop or absence proof arrives (A27's evidence, or the tracker or the worker showing the pane gone), so no second writer gets onto a workspace an old process might still use (I06, I07; the lead, reply #3). | Control tx, `prior_phase` cleared; for `supersede`, the new attempt is A1 in the same transaction; for `mark_lost`, `held = 1` and its allocations stay `claimed` (V8). Record: `release` if claimed, `run ended` with `by`, then, for `supersede`, R5's `run retried`. |
 | A29 | Running or Waiting → `Same` | `rebound` (Worker: a remote `Rebound`) | `remote`. Checked first: only a resume of the binding's **own** session (B3). `clear`, a fork, or a resume of another session ends the attempt instead (A19t, `new_session`). | Control tx: binding generation +1; older run tokens revoked. Record: the `claim` `agents::hook` already writes. |
 | A29 | Running or Waiting → `Same` | `session_start` (Tracker: `agents::hook`'s `SessionStart`) | `tracker_owned`. Checked first: as the row above. | As the row above. |
 | A30 | none → Starting (`begin`, basic) | dispatch to a basic host (Control) | Not a `step()` row (N6). Checked first: `Placement::Basic`, not an enrolled runtime (S10); the docket checks of A1. No offer: there's no worker to reserve (S3). | Control tx: attempt with `activation: not_required`, naming the embedded worker (N7); run `starting`. |
@@ -1802,7 +1842,7 @@ pub fn step(a: &Attempt, event: &Event, actor: Actor) -> Result<Step, Refused> {
 | A32 | none → Running (`begin`, attached) | attach (Control) | Not a `step()` row (N6). Checked first: `wh join` from a Rex pane, or Review or Build recording the pane it opened (S2, S3). Not a Herdr terminal, and not a shared docket: those stay on the legacy path (N7, N9). No create, no activation. | In the same commit as the claim: run, attempt (`activation: not_required`, naming the embedded worker, N7), binding (`live`, no correlation). Record: the one `claim`, with run fields. |
 | A33 | Starting or Unknown → Quarantined | `stalled` (Control) | `always` (V8). Checked first: the attempt made no admitted progress in Starting for `starting_stall`, or stayed Unknown for `unknown_stall`, and the §8.6 pass for this one attempt didn't settle it (§4.6). | Control tx: phase, reason `stalled`, `prior_phase` cleared; its slot and workspace stay charged (I07). Record: `run quarantined` with reason `stalled`. After the commit: the owner's attention item (§4.6). |
 
-Creating an attempt isn't a step: `transition::begin(placement) -> AttemptPhase` gives the first phase (Offered for a host or pool, Starting for a basic placement, Running for an attached one), and "none" is never an `AttemptPhase` (N6). The generated `step()` test walks every row here, A17w, A19t, A23a, A31a, A31n, A31u and A33 included, with their actors and guards (V7); `begin` has its own test (S3, N6).
+Creating an attempt isn't a step: `transition::begin(kind) -> &Begin` gives its edge, the one actor that may make it, and its first phase (Offered for a host or pool, Starting for a basic placement, Running for an attached one), and "none" is never an `AttemptPhase` (N6, M1-A r1). The generated `step()` test walks every row here, A17w, A19t, A23a, A31a, A31n, A31u and A33 included, with their actors and guards (V7); `begin` has its own test (S3, N6).
 
 Every key not in this table is refused `no_edge` (V7). In particular: nothing leaves `Ended`; `Offered` can't jump to `Running`; a `Started` for an activation the control plane didn't issue is a conflict (A26), never a start.
 
@@ -1824,16 +1864,118 @@ A transition event that the table refuses is stored with disposition `refused` a
 
 ### 4.3 Run transitions and derived status
 
-| # | Run edge | Actor | Guard | Persisted |
-| --- | --- | --- | --- | --- |
-| R1 | none → Queued | Control (accept) | §5.4 step 1 | `exec_requests`, `exec_runs` rev 1, the `open` for a new docket, `run requested` |
-| R2 | Queued → Ended (`canceled`) | Owner, Controller | No active attempt | `desired = cancel`, outcome. Record: `run cancel-requested`, then `run ended`. |
-| R3 | Queued → Placing | Scheduler | A1 | |
-| R4 | attempt Ended (`not_started`) → Queued | Control | A retryable reason, `desired = run`, fewer than 3 automatic requeues **[decided here]**. A loser of a contention between two control planes for one workspace (`contended`, S9 note) is held instead, retried when the workspace frees, and never counted toward the 3. | Run `queued` with the reason. No record entry. |
-| R5 | Ended (`failed`, `lost`, `not_started`, `superseded`) → Queued | Owner (`retry`) | The last attempt is terminal, or A28 ends it in the same transaction; a `writable` workspace's lock is released | Run `desired = run`, rev +1. Record: `run retried` with the new `n`. |
-| R6 | attempt Ended → Ended | Control | No requeue (anything but R4) | Outcome copied from the attempt. |
+Run edges are a table too, with the same model as §4.2 (M1-A r1): `RUN_EDGES` holds R2–R6 as rows `{edge, from: &[RunStatus], on: &[(RunOn, Actor)], guard, to}`, R1 is `run_begin`, and `run_step()` refuses `no_edge` or `ambiguous_edge` as `step()` does. R4 and R6 are told apart by one fact the `attempt_ended` event carries, so exactly one passes.
 
-`status` is derived and stored: no attempt and `desired = run` → `queued`; Offered, Reserved, Preparing → `placing`; Starting → `starting`; Running, Waiting, Suspended, Finishing → the same word; Unknown, Quarantined → `uncertain`; Stopping → `stopping`; terminal with no requeue → `ended`.
+| # | From → To | On (event, actor) | Guard | Persisted |
+| --- | --- | --- | --- | --- |
+| R1 | none → Queued | `run_begin` (Control: accept) | Not a `run_step()` row. Checked first: §5.4 step 1. | `exec_requests`, `exec_runs` rev 1, the `open` for a new docket, `run requested` |
+| R2 | Queued → Ended (`canceled`) | `cancel` (Owner, Controller) | `always`. Checked first: no active attempt. | `desired = cancel`, outcome. Record: `run cancel-requested`, then `run ended`. |
+| R3 | Queued → Placing | `dispatch` (Scheduler) | `desired_run`, with A1. | |
+| R4 | Placing, Starting, Running, Waiting, Suspended, Finishing, Uncertain or Stopping → Queued | `attempt_ended` (Control) | `requeue`: the attempt ended `not_started` for a retryable reason, `desired = run`, and fewer than `MAX_REQUEUES` (3) automatic requeues so far **[decided here]**. A loser of a contention between two control planes for one workspace (`contended`, S9 note) is held instead, retried when the workspace frees, and never counted toward the 3. | Run `queued` with the reason. No record entry. |
+| R5 | Ended (`failed`, `lost`, `not_started`, `superseded`) → Queued | `retry` (Owner) | `retryable_outcome`. Checked first: the last attempt is terminal, or A28 ends it in the same transaction; a `writable` workspace's lock is released. | Run `desired = run`, rev +1. Record: `run retried` with the new `n`. |
+| R6 | Placing, Starting, Running, Waiting, Suspended, Finishing, Uncertain or Stopping → Ended (the attempt's outcome) | `attempt_ended` (Control) | `no_requeue`: anything R4 doesn't take. | Outcome copied from the attempt. |
+
+| Run guard | Passes when |
+| --- | --- |
+| `always` | Always: nothing beyond the caller's checks. |
+| `desired_run` | `desired = run`. |
+| `requeue` | The `attempt_ended` says `not_started`, retryable, with fewer than `MAX_REQUEUES` requeues so far, and `desired = run`. |
+| `no_requeue` | An `attempt_ended` that `requeue` doesn't take. |
+| `retryable_outcome` | The run ended `failed`, `lost`, `not_started` or `superseded`. |
+
+```rust
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum RunEdge { R1, R2, R3, R4, R5, R6 }
+
+/// What `run_step()` knows about a run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Run { pub status: RunStatus, pub desired: Desired, pub outcome: Option<Outcome> }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RunEvent {
+    Cancel,                                                          // R2
+    Dispatch,                                                        // R3, with A1
+    AttemptEnded { outcome: Outcome, retryable: bool, requeues: u32 }, // R4 or R6; a contended hold never counts (S9)
+    Retry,                                                           // R5
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunOn { Cancel, Dispatch, AttemptEnded, Retry }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunGuard { Always, DesiredRun, Requeue, NoRequeue, RetryableOutcome }
+
+impl RunGuard {
+    pub fn passes(self, r: &Run, e: &RunEvent) -> bool {
+        let requeue = matches!(*e, RunEvent::AttemptEnded { outcome: Outcome::NotStarted, retryable: true, requeues } if requeues < MAX_REQUEUES)
+            && r.desired == Desired::Run;
+        match self {
+            RunGuard::Always => true,
+            RunGuard::DesiredRun => r.desired == Desired::Run,
+            RunGuard::Requeue => requeue,
+            RunGuard::NoRequeue => matches!(e, RunEvent::AttemptEnded { .. }) && !requeue,
+            RunGuard::RetryableOutcome => matches!(r.outcome, Some(Outcome::Failed | Outcome::Lost | Outcome::NotStarted | Outcome::Superseded)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunTarget {
+    Status(RunStatus),  // the outcome is cleared
+    EndedAs(Outcome),   // R2
+    EndedAsAttempt,     // R6: the attempt's outcome
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RunRow {
+    pub edge: RunEdge,
+    pub from: &'static [RunStatus],
+    pub on: &'static [(RunOn, Actor)],
+    pub guard: RunGuard,
+    pub to: RunTarget,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RunStep { pub edge: RunEdge, pub to: RunStatus, pub outcome: Option<Outcome> }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunRefused { pub reason: Refusal, pub status: RunStatus, pub on: RunOn, pub actor: Actor, pub edges: Vec<RunEdge> }
+
+// `RUN_EDGES`: the table above, R2–R6. `run_begin(actor)` takes R1 for Control
+// only. `run_step(&Run, &RunEvent, Actor) -> Result<RunStep, RunRefused>`
+// matches and refuses as `step()` does.
+
+/// The run status a live attempt's phase shows; none for Ended.
+pub fn status_of(phase: AttemptPhase) -> Option<RunStatus> {
+    use AttemptPhase as P;
+    Some(match phase {
+        P::Offered | P::Reserved | P::Preparing => RunStatus::Placing,
+        P::Starting => RunStatus::Starting,
+        P::Running => RunStatus::Running,
+        P::Waiting => RunStatus::Waiting,
+        P::Suspended => RunStatus::Suspended,
+        P::Finishing => RunStatus::Finishing,
+        P::Unknown | P::Quarantined => RunStatus::Uncertain,
+        P::Stopping => RunStatus::Stopping,
+        P::Ended => return None,
+    })
+}
+
+/// A run's derived status, from `desired`, its current attempt's phase, and
+/// whether R4 requeued it after that attempt ended.
+pub fn run_status(desired: Desired, current: Option<AttemptPhase>, requeued: bool) -> RunStatus {
+    match current {
+        None if desired == Desired::Run => RunStatus::Queued,
+        None => RunStatus::Ended,
+        Some(AttemptPhase::Ended) if requeued => RunStatus::Queued,
+        Some(p) => status_of(p).unwrap_or(RunStatus::Ended),
+    }
+}
+```
+
+`status` is derived and stored (`run_status`): no attempt and `desired = run` → `queued`; Offered, Reserved, Preparing → `placing`; Starting → `starting`; Running, Waiting, Suspended, Finishing → the same word; Unknown, Quarantined → `uncertain`; Stopping → `stopping`; terminal with no requeue → `ended`.
 
 ### 4.4 The cancel and result race
 
@@ -1887,8 +2029,9 @@ It bounds every stuck state the rows above leave. Elapsed time alone never ends 
    - The owner sees an attention item: in `wh attention`, and in the Inbox's "needs attention", from the same list (`evidence::attention`, `src/evidence.rs:108`): `{docket, kind: "quarantined", run, text: "D-12/r2.1 stalled starting: inspect it, retry it, or mark it lost"}`. Its actions:
      - **Inspect:** the run with the stall's evidence (`wh run show`).
      - **Retry:** a new attempt (`wh run retry --supersede`: A28 `superseded`, then R5).
-     - **Mark lost:** `wh run mark-lost` (A28 on `mark_lost`: `lost`, no new attempt).
+     - **Mark lost:** `wh run mark-lost` (A28 on `mark_lost`: `lost`, no new attempt). It changes only the attempt's outcome and the run's status. The attempt's slot and any mutable workspace lock stay charged (`exec_attempts.held`) until stop or absence proof arrives: A27's evidence, or the tracker or the worker showing the pane gone. A person marking an attempt lost never lets a second writer onto a workspace an old process might still use (I06, I07). A28's own guard still refuses it on a `writable` workspace whose lock isn't released with proof.
    - A27 (`wh run resolve`) stays for an owner who has stop or isolation proof.
+5. **Releasing what Mark lost kept.** When that proof arrives for a `held` attempt, the control plane releases its allocations and its workspace lock and clears `held`, in one transaction. That's not an edge: the attempt is already Ended, and nothing goes on the record.
 
 ## 5. Storage
 
@@ -2037,6 +2180,8 @@ CREATE TABLE IF NOT EXISTS exec_attempts (
   reason TEXT,
   revision INTEGER NOT NULL,
   activation TEXT NOT NULL CHECK (activation IN ('required', 'not_required')),  -- N7
+  kind TEXT NOT NULL CHECK (kind IN ('remote', 'embedded', 'basic', 'attached')),  -- AttemptKind: set by begin(), never changed (M1-A r1)
+  held INTEGER NOT NULL DEFAULT 0,         -- V8: 1 while an attempt ended by mark_lost keeps its slot and workspace lock, until stop or absence proof
   offer_id TEXT UNIQUE,                    -- dispatched attempts only
   workspace_key TEXT,                      -- dispatched attempts only
   placement TEXT,                          -- PlacementNote, JSON
@@ -2052,12 +2197,15 @@ CREATE TABLE IF NOT EXISTS exec_attempts (
   updated_at TEXT NOT NULL,
   PRIMARY KEY (run_id, n),
   CHECK (worker_id IS NOT NULL OR (provider_id IS NOT NULL AND phase IN ('offered', 'ended'))),
-  CHECK ((activation = 'required') = (offer_id IS NOT NULL AND workspace_key IS NOT NULL))  -- N7
+  CHECK ((activation = 'required') = (offer_id IS NOT NULL AND workspace_key IS NOT NULL)),  -- N7
+  CHECK ((activation = 'required') = (kind IN ('remote', 'embedded'))),  -- M1-A r1
+  CHECK (held = 0 OR (phase = 'ended' AND outcome = 'lost'))             -- V8
 );
 -- One active attempt per run; with exec_runs_role, one per role instance.
 CREATE UNIQUE INDEX IF NOT EXISTS exec_attempts_active ON exec_attempts(run_id) WHERE phase <> 'ended';
--- One writer per mutable workspace. Folders are shared on purpose.
-CREATE UNIQUE INDEX IF NOT EXISTS exec_attempts_writer ON exec_attempts(workspace_key) WHERE phase <> 'ended' AND workspace_key NOT LIKE 'folder:%';
+-- One writer per mutable workspace. Folders are shared on purpose. A held
+-- (marked lost, V8) attempt keeps its lock until stop or absence proof.
+CREATE UNIQUE INDEX IF NOT EXISTS exec_attempts_writer ON exec_attempts(workspace_key) WHERE (phase <> 'ended' OR held = 1) AND workspace_key NOT LIKE 'folder:%';
 CREATE INDEX IF NOT EXISTS exec_attempts_worker ON exec_attempts(worker_id, phase);
 
 CREATE TABLE IF NOT EXISTS exec_bindings (
@@ -2128,7 +2276,7 @@ CREATE TABLE IF NOT EXISTS exec_events (   -- every event taken or refused: dedu
   digest TEXT NOT NULL,
   bytes TEXT NOT NULL,                     -- exact; M3 compaction may keep only digest
   disposition TEXT NOT NULL,               -- admitted | late | refused | conflict
-  reason TEXT,                             -- V7: refused: no_edge | ambiguous_edge, or the failed check's ReasonCode; conflict: stream_conflict
+  reason TEXT,                             -- V7: a ReasonCode. Refused: no_edge or ambiguous_edge (step()'s), or the failed check's; conflict: stream_conflict
   entry TEXT,                              -- the record entry it produced
   received_at TEXT NOT NULL,
   PRIMARY KEY (principal, stream, seq)
@@ -2600,7 +2748,7 @@ Herdr terminals never have bindings, so they always take step 3, exactly as toda
 
 ### 7.4 The pen
 
-`fleet::pen::movable` (`src/fleet/pen.rs:42`), used by `give` (`:193`), `ask` (`:288`) and `hand_to` (`:384`), also refuses while `control::store::blocking_pen(conn, docket)` finds an attempt whose phase `blocks_pen()`: "D-12 has a run starting (D-12/r2): try again when it's running, or cancel it". That covers runs, durably. For `start::legacy` (Herdr), M0's in-memory `Starting` ticket (`core.starting`, M0 `src/start.rs:44–80`) stays beside it (S7). `blocks_pen()` also holds for an attempt Unknown after Running. That's acceptable, because today's `at_work` (M0 `src/fleet/pen.rs:169`) already refuses an ask while an agent works the docket (S7). A forced move (`force`) cancels the blocking attempts (A20) and says so in its reply.
+`fleet::pen::movable` (`src/fleet/pen.rs:42`), used by `give` (`:193`), `ask` (`:288`) and `hand_to` (`:384`), also refuses while `control::store::blocking_pen(conn, docket)` finds an attempt for which `transition::blocks_pen(phase, kind)` holds (M1-A r1): "D-12 has a run starting (D-12/r2): try again when it's running, or cancel it". That covers runs, durably. For `start::legacy` (Herdr), M0's in-memory `Starting` ticket (`core.starting`, M0 `src/start.rs:44–80`) stays beside it (S7). `blocks_pen()` also holds for an attempt Unknown after Running. That's acceptable, because today's `at_work` (M0 `src/fleet/pen.rs:169`) already refuses an ask while an agent works the docket (S7). A forced move (`force`) cancels the blocking attempts (A20) and says so in its reply.
 
 A **Quarantined** attempt doesn't block an ordinary pen move (V8, §4.6). `give`, `ask` and `hand_to` go ahead, and the move writes a `note` naming it, as `give_with` does for a start under way (`src/fleet/pen.rs:311–317`): "D-12/r2.1 is quarantined (stalled) as D-12's pen went to mbp: it keeps its slot until you retry it or mark it lost", with `data {via: "pen", quarantined: ["D-12/r2.1"]}`. The attempt keeps its slot, its workspace and its attention item.
 
@@ -2893,7 +3041,7 @@ HTTP/1.1 409 Conflict
 | `wh run cancel RUN [--reason TEXT] [--keep-pane]` | `POST …/commands` `cancel` | Reads the revision first. On `stale_revision`, shows the new state and asks again. |
 | `wh run retry RUN [--supersede]` | `POST …/commands` `retry` | `--supersede` ends an uncertain or quarantined attempt as `superseded` first (A28). |
 | `wh run resolve RUN --as lost\|canceled --reason TEXT` | `POST …/commands` `resolve` | Quarantined runs only, with stop or isolation proof (A27). |
-| `wh run mark-lost RUN --reason TEXT` | `POST …/commands` `mark_lost` | An Unknown or Quarantined attempt, on the owner's word: it ends `lost`, with no new attempt (A28, V8). The attention item's "Mark lost". |
+| `wh run mark-lost RUN --reason TEXT` | `POST …/commands` `mark_lost` | An Unknown or Quarantined attempt, on the owner's word: it ends `lost`, with no new attempt (A28, V8). Its slot and any mutable workspace lock stay held until stop or absence proof (§4.6). The attention item's "Mark lost". |
 | `wh workers ls [--json]`, `wh workers show WORKER [--json]` | `GET /api/v1/workers` | M1 lists the embedded worker (a basic placement has no worker of its own, N7). |
 | `wh workers invite NAME [--projects 'captjt/*'] [--roles agent,reviewer] [--pool P] [--provider] [--ttl 15m]` | `POST /api/v1/workers/invites` | M2. Prints the code once, with the control key's fingerprint. |
 | `wh workers drain\|undrain WORKER [--reason TEXT]`, `wh workers revoke WORKER --reason TEXT` | `POST /api/v1/workers/{w}/commands` | M2. |
@@ -3177,7 +3325,7 @@ What Fleet v2 changes in Yard's plan: step 2 no longer starts agents "through th
 | `api/canceled.json` | Cancel in queue (R2, M1); cancel of an embedded attempt after activation, ended by the tracker with an `observed_exit` receipt (A20, A19t, B1); cancel of a remote attempt with a late success receipt (A20, A20b, A21, §4.4, M2); cancel after a result (409) | T12 |
 | `api/unknown.json` | A lost create reply: Unknown, the wrapper's registration proves creation, reconciled with no second create; the legacy route's 502 | T03, T05 |
 | `wire/register-welcome.json` | A reconnect with a new boot and a live attempt: Register, the signed Welcome, `continue`, the cursors | T07, J1 step 4 |
-| `wire/exchange.json` | Offer → Reserved → Prepare → Prepared → Bind → Bound, Registered → Activate → Started as exchanges, with each command's expected revision, each reply's exact bytes and its `x-wh-control-sig` (S4); the local endpoint's register, activate and exec; a duplicate wrapper refused | T08, T09, T21 |
+| `wire/exchange.json` | Offer → Reserved → Prepare → Prepared → Bind → Bound, Registered → Activate → Started as exchanges, with each command's expected revision, each reply's exact bytes and its `x-wh-control-sig` (S4; the Activate reply's `Launch.env` in `BTreeMap` order, re-signed, M1-A r1); the local endpoint's register, activate and exec; a duplicate wrapper refused | T08, T09, T21 |
 | `wire/lost-ack.json` | WH-FLEET §6's four branches with exact bytes and a signed receipt | T04, T05, T08 |
 | `record.json` | Every run milestone's entry shape, including a reported one and its marks | I09, §6 |
 | `api/not-admitted.json` | V9: a journal at `exec: admitting` (T05's `exec.admitting`), the attempt Unknown with prior Starting, and `NotAdmitted` ending it through A12 (V3); the wrapper-alive variant takes A23a | T05, V3 |
@@ -3191,7 +3339,7 @@ M1-B adds the three store fixtures of §5.7. Nothing else is frozen here: a pack
 
 | Package | Tests | T-IDs |
 | --- | --- | --- |
-| M1-A types | Decode every fixture; digest vectors; the generated transition test over every `(phase, event, actor)` and every value of the facts the guards read: each row taken exactly when its guard passes, no two guards passing for one input (V7); the import-whitelist test for `src/execution/` | T04 (digest), T12 (cancel edges) |
+| M1-A types | Decode every fixture; digest vectors; the generated transition test over every `(phase, event, actor)` and every value of the facts the guards read: each row taken exactly when its guard passes, no two guards passing for one input (V7); the same for the run edges, `begin` and `blocks_pen(phase, kind)` (M1-A r1); the import-whitelist test for `src/execution/` | T04 (digest), T12 (cancel edges) |
 | M1-B control store | `Store::write` commits all or nothing (extend `a_batch_that_crashes_partway_leaves_nothing`); every partial unique index refuses its second row (one active attempt per run, one live run per role instance, one writer per workspace, one admitted receipt, one live binding per pane, one activation per binding); accept replay and conflict, including two threads racing one request ID; the pen still refuses inside `Tx::append_folded`; migration from the three store fixtures; `every_table_is_classed`; the agent cores over `Tx` (S1): a release and A19t in one commit, a join and A32 in one commit; `never_work` ignores run milestones (S7); a run that ends while its docket's pen is away commits its rows and queues its entries in `exec_record_outbox`, and the pen's return drains them in order before `settle`, with one `release` (V2); a refused event's `exec_events.reason` (V7) | T04, T05, T19 (old stores) |
 | M1-C worker core | Rex only: no Herdr adapter or parity tests (§1). Journal transactions and the `wj_lock` index; the wrapper against `scripts/fake-rex` with a new world flag `exec_argv: true` (a new pane runs its argv with `REX_BLOCK` set, so the wrapper really registers) and `drop_create_reply: true`; duplicate wrapper; activation expiry on the monotonic clock; a wrapper killed after registering, and a Rex restore that leaves a shell, each end Starting through `WrapperGone` (B4); §8.6's recovery table row by row, at boot and on a changed `instance_id` (B4, B5); a fake-rex world with no wrapper record stays `Unknown` (B5); the wrapper's record is cleared before exec and `Pane::app()` ignores `app: "wh"` (N4); `WrapperGone` fences the activation before it looks, and never closes a consumed one (N5); the pid and `owner` read through the new mirror fields (N5); `/exec` is idempotent, and a 5xx sends the wrapper back to `/activate` for the same `Launch` (N1); a wrapper that never registers (fake-rex runs a shell instead) is fenced, its pane closed, and `WrapperGone {wrapper_timeout}` sent after `register_deadline` (V4); a fence and a consume racing on one launch: exactly one wins, and a void launch's wrapper gets 410 (V6); §8.5's delivery rules (port deckhand's `classify` tests: ready, placeholder, draft, dismissable upsell, trust dialog, sign-in, busy) | T02 (via M0's coverage), T03, T05, T06 (local), T21 |
 | M1-D dispatcher and surfaces | Every surface in §7.2 goes through `submit` (a test double counts calls); the legacy start route's 200, 400 and 502 shapes; `wh join` never creates (zero creates in fake-rex's world); Review and Build launches still pass `scripts/review-e2e.sh` and `scripts/build-e2e.sh`; Herdr starts and Herdr Review and Build take the legacy path untouched (no new Herdr tests; a Herdr-only step in a mixed suite that breaks is removed, D8); `agents::reconcile_one` doesn't adopt a pending binding; a pen move waits for a starting run; **a `SessionStart` and a `UserPromptSubmit` sent before `Started` is admitted leave one docket** (B2); the tracker's release ends the attempt once, with one `release` (B1); `/clear`, a resume of another session, `wh leave` and a second `wh join` each end the attempt with their reason, and the pane moves as today (B3); Review and Build record one claim and an attached run (S2); a basic `rex:` start on an enrolled Rex is refused (S10); a queued run whose pen left is held `pen_away` (S8); a cancel with `keep_pane` ends a tracker-owned attempt in its own commit, and one with `close_pane` of an attached run closes the pane after the commit (N3); `/exec` on a held docket starts anyway with a note, and on a docket whose pen left refuses (N1); an exec failure ends through A19t `failed` (N10); `wh join` and `wh leave` from a Herdr terminal, and any start, join or leave on a shared docket, make no run (N7, N9); attached Review and Build panes are tracked at boot and judged only after the follower's first complete read, and a gone one ends through A19t then (V5); an Unknown basic attempt whose pane the tracker adopts by its label goes Running through A31a, with its claim (V1); a Starting attempt with no progress for `starting_stall` gets one reconciliation, then A33 (`stalled`), its attention item, and a pen move past it that writes the note; `mark_lost` ends it `lost` (V8) | T01, T04, T12, T17 (shared dockets untouched), T21 |
@@ -3226,7 +3374,7 @@ Each package is sized for one agent and owns its files. Shared files get one own
 | Package | Scope | Owns | Needs | Runs alongside |
 | --- | --- | --- | --- | --- |
 | **M1-A · Execution types** (W01) | `src/execution/` exactly as §3, the digest, `transition.rs` and its generated test, fixture decoding | `src/execution/` | this document | nothing: it's first, and small |
-| **M1-B · Control store** (W03) | `Store::write`, `Tx`, `Core::commit`, `Signer` with all it carries, `append_staged` (§5.5, S1); `src/control/store.rs` (DDL, queries); accept (§5.4 #1) and admit (#4, #5) transactions, with `started_embedded` for the `/exec` handler (B2); replay; the agent cores over `Tx` (`release_as`, `release_only`, `claim_in`, `join`) and A19t (S1, B1); `Envelope::sign_as` and `verify_as`; table classes and the `docs/fleet.md` rows; migration fixtures; `exec_record_outbox`, queueing on `pen_away`, and its drain on a pen's return and at boot (V2) | `src/store.rs`, `src/hub.rs` (the append path only), `src/control/{store,accept,admit,agent_tx,record_outbox}.rs`, `src/fleet/follow.rs` (the drain's call before `settle`), `src/record/envelope.rs` (the two functions), `src/fleet/tables.rs`, `docs/fleet.md` (its table) | M1-A | M1-C |
+| **M1-B · Control store** (W03) | `Store::write`, `Tx`, `Core::commit`, `Signer` with all it carries, `append_staged` (§5.5, S1); `src/control/store.rs` (DDL, queries); accept (§5.4 #1) and admit (#4, #5) transactions, with `started_embedded` for the `/exec` handler (B2); replay; the agent cores over `Tx` (`release_as`, `release_only`, `claim_in`, `join`) and A19t (S1, B1); `Envelope::sign_as` and `verify_as`; table classes and the `docs/fleet.md` rows; migration fixtures; `exec_record_outbox`, queueing on `pen_away`, and its drain on a pen's return and at boot (V2); `exec_attempts.kind` (M1-A r1); `exec_attempts.held` and releasing a marked-lost attempt's slot and lock on stop or absence proof (V8) | `src/store.rs`, `src/hub.rs` (the append path only), `src/control/{store,accept,admit,agent_tx,record_outbox}.rs`, `src/fleet/follow.rs` (the drain's call before `settle`), `src/record/envelope.rs` (the two functions), `src/fleet/tables.rs`, `docs/fleet.md` (its table) | M1-A | M1-C |
 | **M1-C · Worker core** (W04 local, Rex only) | `src/worker/`: `worker::boot` before `agents::load` (N8), journal, launch, the wrapper (`wh __activate`, its OSC 7501 record and clearing it, B5, N4), `Pane::app()` ignoring `wh` and the new `mirror::Pane` pid and `mirror::Record` owner fields (N4, N5), the local endpoint's handlers (`/exec` calling M1-B's `started_embedded`, B2), recovery at boot and on a Rex restart (B4, B5), `WrapperGone`, the register deadline (V4) and the launch fence (V6), `worker::reconcile_one` for the stall pass (V8), `ReceiptSigner`, safe delivery, the readiness classifier; `worker::rex::RexAdapter` with its Cli backend (§8.7); fake-rex's `exec_argv` and `drop_create_reply` | `src/worker/`, `scripts/fake-rex`, `src/mirror.rs` (those two structs' new fields and `Pane::app`), `src/main.rs` (the `worker::boot` call, sent to M1-E's owner) | M1-A, M0 merged | M1-B |
 | **M1-D · Dispatcher and surfaces** (W07, smaller after S2) | `src/control/dispatch.rs`, `src/scheduler/` (pin, embedded-only auto, basic with S10, the S8 hold); `start::start` as an adapter, with its Herdr and shared-docket branches kept as `start::legacy` (N9); the start, join and leave handlers; `agents.rs` switched to M1-B's cores, `hook` and `load` checking bindings first (B2), `/clear`, resume, leave and join ending attempts (B3), cancels with `keep_pane` or `close_pane` (N3), `never_work` (S7), Herdr and shared-docket joins and leaves left legacy (N7, N9); Review's and Build's attached runs in their claim's commit, with their launches unchanged (S2); `load` tracking attached panes without judging them (V5); the tracker's A31a adoption (V1); `control::liveness::sweep` and A33 (V8); `pen::movable`, and the pen move's note for a quarantined attempt (V8) | `src/control/{dispatch,liveness}.rs`, `src/scheduler/`, `src/start.rs`, `src/agents.rs`, `src/review/rounds.rs` (its `adopt`), `src/build/steps.rs` (`open_role`'s claim), `src/fleet/pen.rs`, the start, join and leave handlers in `src/server.rs` | M1-B, M1-C | M1-E |
 | **M1-E · Owner API and CLI** | `/api/v1/runs*`, `/api/v1/workers` (read), the `run` event; `wh run` (`mark-lost` included, V8), `wh workers ls\|show`; completions; timeline labels for `what: run`; the quarantined attempt's attention item (V8); `wh doctor`'s list of queued record entries (V2) | `src/control/api.rs`, `src/main.rs`, `src/server.rs` `router()`, `src/complete.rs`, `src/diffs.rs`, `src/evidence.rs` (`attention`), `src/doctor.rs` | M1-B (it can start against the fixtures once M1-A lands) | M1-D |
@@ -3294,7 +3442,7 @@ The verification of round 2 (`spec/review-m1-contracts-r2.md`) found B1, B3, B5,
 
 ### Round 4 changes
 
-The focused verification of round 3 (`spec/review-m1-contracts-r3.md`) found N3, N4, N5, N8, N9, N10 and N11 resolved, five holes where an attempt could stay stuck or end wrongly, and a gap in §4's edge model. The lead's decisions V1–V9 are binding, and each change is marked with its ID. §4 uses the names `src/execution/transition.rs` uses (the lead, 2026-12-12).
+The focused verification of round 3 (`spec/review-m1-contracts-r3.md`) found N3, N4, N5, N8, N9, N10 and N11 resolved, five holes where an attempt could stay stuck or end wrongly, and a gap in §4's edge model. The lead's decisions V1–V9 are binding, and each change is marked with its ID. §4 uses the names `src/execution/transition.rs` uses, and the lead's decisions on M1-A's contract deltas (`spec/review-m1-a-r1.md`) are marked **M1-A r1** (the lead, 2026-12-12).
 
 | ID | Decision, in short | Where |
 | --- | --- | --- |
@@ -3305,12 +3453,12 @@ The focused verification of round 3 (`spec/review-m1-contracts-r3.md`) found N3,
 | V5 | `agents::load` tracks the panes of live attached bindings (Review and Build included) and judges none at load. The tracker's grace, after the follower's first complete read, ends a gone one (A19t). | §7.3, §14.2 |
 | V6 | The fence is `wj_launches.void`, with `void_reason` and `voided_at` (`JournalLaunch.void`, `LaunchVoid`). It's set in a journal transaction that first checks the activation isn't consumed; consuming checks `void` in its own transaction. | §3.11, §5.3, §5.4 #3b, §8.3, §8.6 |
 | V7 | §4's edge model. The key is `(phase, event, actor, guard)`; each edge has an `Edge` id (A12 and A29 take two rows); §4.5 defines every guard. Targets are `Phase`, `Same` and `Prior` (`prior_phase`, also on `AttemptState`). `step()` refuses `no_edge` or `ambiguous_edge` (`exec_events.reason`), and a generated test shows no two guards pass for one input. A9's Observer half is A22; A17 splits into A17 and A17w. | §3.4, §4, §4.2, §4.5, §5.2 |
-| V8 | The liveness safety net. Starting with no progress for `starting_stall` (10 min), or Unknown for `unknown_stall` (30 min), gets one reconciliation, then A33 to Quarantined (`stalled`). Quarantined keeps its slot and workspace, doesn't block pen moves (the move writes a note), and shows an attention item: Inspect, Retry, Mark lost (A28 on `mark_lost`). | §3.4, §3.5 `Stalled`, §4.1, §4.2 (A28, A33), §4.6, §6.2, §7.4, §9.2, §9.5, §10.8, §15.1 |
+| V8 | The liveness safety net. Starting with no progress for `starting_stall` (10 min), or Unknown for `unknown_stall` (30 min), gets one reconciliation, then A33 to Quarantined (`stalled`). Quarantined keeps its slot and workspace, doesn't block pen moves (the move writes a note), and shows an attention item: Inspect, Retry, Mark lost. Mark lost is A28 on a new owner event, `mark_lost` (outcome `lost`, no new attempt; `POST …/commands {action: "mark_lost"}`, `wh run mark-lost`); A27 is unchanged. It keeps the slot and any mutable workspace lock (`exec_attempts.held`) until stop or absence proof (the lead, reply #3). | §3.4, §3.5 `Stalled`, §4.1, §4.2 (A28, A33), §4.6, §6.2, §7.4, §9.2, §9.5, §10.8, §15.1 |
+| M1-A r1 | M1-A's 13 contract deltas, adopted as written: `step(&Attempt, &Event, Actor) -> Result<Step, Refused>` over rows `{edge, from, on, guard, to}`; edge ids with A17w; the guards and their definitions; targets `Phase`, `Same`, `Prior`; `AttemptKind`; `Evidence` and the control plane's events; the constants; `blocks_pen(phase, kind)`; `begin(kind) -> &Begin`; run edges as a table with their guards; `prior_phase`; `JournalLaunch.void`. Also: A26 excludes Quarantined; `no_edge` and `ambiguous_edge` are `ReasonCode`s that `Refusal` maps onto; `AttemptKind` is stored (`exec_attempts.kind`, with CHECKs); `wire/exchange.json`'s Activate reply is re-signed with `Launch.env` sorted. | §3.5, §4, §4.2 A26, §4.3, §5.2, §7.4, §14.1, `wire/exchange.json` |
 | V9 | §7.3 no longer says an embedded attempt's receipt may be the worker's. `api/success.json`'s attempt row has an `offer_id`, and its rows are labeled partial. New fixtures: `api/not-admitted.json`, `api/basic.json`, `api/stalled.json`, `api/pen-away.json`. | §7.3, §14.1, `tests/fixtures/execution/v1/` |
 
 Decided here in round 4, for the lead's check:
 
-- **Mark lost is A28 on a new owner event, `mark_lost`** (outcome `lost`, no new attempt, the owner's reason), with `POST …/commands {action: "mark_lost"}` and `wh run mark-lost`. V8 names A28, which otherwise ends an attempt `superseded`; A27 needs stop or isolation proof that a stalled attempt usually lacks.
 - **A remote worker that can't be reached hasn't run the stall's pass.** Its attempts keep their phase with observation `unreachable` (D2) until it reconnects, so a closed lid isn't quarantined (§4.6).
 - **`gone` is only ever found for a remote attempt.** An embedded attempt's end stays the tracker's (B1), so A25 never races A19t.
 - **The status `set` isn't queued while the pen is away**, as `agents::settle` writes none on a pen's return (§6.2).
