@@ -978,7 +978,13 @@ fn facts(pane: Seen, record: Option<PaneView>, complete: bool, boot: BootId) -> 
 #[test]
 fn recovery_judges_every_row_of_section_8_6() {
     let boot_of = |l: &super::journal::Launch| l.activation.as_ref().map_or(BootId(random_id()), |a| a.boot);
-    let j = |l: &super::journal::Launch, pane: Seen, record: Option<PaneView>, complete: bool| judge(l, &facts(pane, record, complete, boot_of(l)), Pass::Boot);
+    // Each row is judged at boot and on a changed instance_id alike (B4, B5).
+    let j = |l: &super::journal::Launch, pane: Seen, record: Option<PaneView>, complete: bool| {
+        let f = facts(pane, record, complete, boot_of(l));
+        let at_boot = judge(l, &f, Pass::Boot);
+        assert_eq!(at_boot, judge(l, &f, Pass::RexRestart), "the same row on a Rex restart");
+        at_boot
+    };
     let wrapper = || pane("wh", 48_213, true);
     let shell = || pane("zsh", 50_001, false);
     // intent, no create reply
