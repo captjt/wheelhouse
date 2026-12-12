@@ -1,0 +1,334 @@
+//! The tracker and runs (docs/fleet-v2.md §7.2, §7.3; B1, B2, B3, N7, N9,
+//! N10, S7, A29, A32): each row of §7.3's table ends the attempt in the
+//! release's own commit, with its outcome and reason.
+
+use super::*;
+use crate::control::admit::tests as at;
+use crate::execution::binding::BindingState;
+use crate::execution::codes::Outcome;
+use crate::execution::receipt::{RECEIPT_PAYLOAD_TYPE, Receipt, ReceiptClass};
+use crate::execution::state::{AttemptPhase, RunStatus};
+use crate::execution::wire::Command;
+use crate::mirror::Record;
+use crate::record::Envelope;
+
+/// The mirror shows an agent in `block`, a pane named `label`, read in full.
+pub(super) fn shown(core: &mut Core, block: &str, label: &str) {
+    let fg = json!({ "foreground": { "name": "claude", "cwd": "/Users/you/git/api" } });
+    let recs = vec![Record { state: "idle".into(), app: Some("claude-code".into()), ..Default::default() }];
+    core.mirror.apply_pane_status("session:wh-1", block, recs, Some(&fg), None);
+    core.mirror.panes.get_mut(block).unwrap().label = label.into();
+}
+
+/// Rex's follower connected, its server read in full.
+pub(super) fn followed(core: &mut Core) {
+    core.mirror.set_link(crate::runtime::Kind::Rex, true, None, true);
+}
+
+/// The embedded worker's key signs receipts on this thread (M1-C's
+/// `ReceiptSigner`), as `worker::boot` installs it in `wh serve`.
+pub(super) fn signing() {
+    TEST_RECEIPTS.with(|s| *s.borrow_mut() = Some(crate::worker::ReceiptSigner::new(at::worker_key())));
+}
+
+pub(super) fn attempt(core: &Core, a: crate::execution::ids::AttemptRef) -> cs::AttemptRow {
+    cs::attempt(core.store.conn(), a).unwrap().unwrap()
+}
+
+fn end_of(core: &Core, a: crate::execution::ids::AttemptRef) -> (AttemptPhase, Option<Outcome>, Option<ReasonCode>) {
+    let a = attempt(core, a);
+    (a.phase, a.outcome, a.end_reason)
+}
+
+fn hook_at(core: &mut Core, event: &str, block: &str, p: Value) -> Value {
+    hook(core, event, "claude-code", block, &p).unwrap()
+}
+
+fn data_of(core: &Core, docket: &str) -> Vec<(String, Value)> {
+    at::entries(core, docket).into_iter().map(|e| (e.kind, e.data)).collect()
+}
+
+/// The pane's run, as `wh join` made it: (run, attempt, binding).
+fn join_run(core: &Core, block: &str) -> (cs::RunRow, cs::AttemptRow, cs::BindingRow) {
+    let (b, run, a) = binding_of(core, block).expect("a binding");
+    (run, a, b)
+}
+
+/// B1, §7.3 row 1, T05's `tracker.release`: the pane closed, and once its
+/// grace is over the tracker's release ends the attempt in the same
+/// commit: the `release` with the run's fields, `run ended` naming an
+/// `observed_exit` receipt the worker's key signed, the status, and
+/// `Settle` for the worker. Once: later ticks write nothing more.
+#[test]
+fn a_closed_panes_release_ends_its_attempt_once() {
+    let mut core = at::core();
+    signing();
+    let (acc, me, binding) = at::running(&mut core, "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1", "block:91");
+    shown(&mut core, "block:91", &acc.docket);
+    reconcile(&mut core, ["block:91".to_string()]);
+    assert_eq!(docket_of(&core, "block:91").as_deref(), Some(acc.docket.as_str()), "tracked on its run's docket");
+    let before = core.store.entries(&acc.docket).unwrap().len();
+    followed(&mut core);
+    // Not before the grace is over.
+    core.mirror.panes.remove("block:91");
+    reconcile(&mut core, ["block:91".to_string()]);
+    tick(&mut core);
+    assert_eq!(attempt(&core, me).phase, AttemptPhase::Running);
+    pass(GRACE);
+    tick(&mut core);
+    assert!(docket_of(&core, "block:91").is_none());
+    assert_eq!(end_of(&core, me), (AttemptPhase::Ended, Some(Outcome::Exited), Some(ReasonCode::PaneClosed)));
+    let c = core.store.conn();
+    assert_eq!(cs::binding(c, binding).unwrap().unwrap().state, BindingState::Released);
+    let run = cs::run(c, acc.run).unwrap().unwrap();
+    assert_eq!((run.status, run.outcome), (RunStatus::Ended, Some(Outcome::Exited)));
+    // The receipt: observed_exit, the worker's key.
+    let digest = attempt(&core, me).receipt.expect("an observed_exit receipt");
+    let env: Envelope = serde_json::from_slice(&core.store.blob(digest.hex()).unwrap().unwrap()).unwrap();
+    assert_eq!(env.verify_as(RECEIPT_PAYLOAD_TYPE, |k| k == at::worker_key().keyid()).unwrap(), at::worker_key().keyid());
+    let r: Receipt = serde_json::from_slice(&env.payload_bytes().unwrap()).unwrap();
+    assert_eq!((r.class, r.attempt, r.outcome, r.reason), (ReceiptClass::ObservedExit, me, Outcome::Exited, ReasonCode::PaneClosed));
+    // The record: one release, run ended, the status.
+    let e = data_of(&core, &acc.docket);
+    assert_eq!(e[before..].iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["release", "observed", "set"]);
+    assert_eq!(e[before].1, json!({ "reason": "pane closed", "block": "block:91", "run": acc.run.hex(), "attempt": 1 }));
+    assert_eq!(e[before + 1].1["event"], "ended");
+    assert_eq!(core.store.state(&acc.docket).unwrap().unwrap().status, "done");
+    // Settle for the worker (B1).
+    let settle = at::commands(&core).into_iter().find_map(|c| match c.body {
+        Command::Settle(x) => Some(x),
+        _ => None,
+    });
+    assert_eq!(settle.map(|s| (s.attempt, s.reason)), Some((me, ReasonCode::PaneClosed)));
+    // Once: the tracker has let it go.
+    pass(GRACE);
+    tick(&mut core);
+    reconcile(&mut core, ["block:91".to_string()]);
+    tick(&mut core);
+    assert_eq!(core.store.entries(&acc.docket).unwrap().len(), before + 3, "one release, one run ended");
+    assert!(core.verify(&acc.docket).unwrap().ok);
+}
+
+/// B3, §7.3: `/clear` (a new session on a docket with work on it) ends the
+/// attempt with `new_session` in the release's commit, and the pane moves
+/// to a docket of its own as today.
+#[test]
+fn clear_ends_the_attempt_and_the_pane_moves_as_today() {
+    let mut core = at::core();
+    let (acc, me, _) = at::running(&mut core, "a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2", "block:92");
+    shown(&mut core, "block:92", &acc.docket);
+    hook_at(&mut core, "SessionStart", "block:92", json!({ "session_id": "s-1", "source": "startup" }));
+    assert_eq!(attempt(&core, me).phase, AttemptPhase::Running, "its first session keeps it");
+    hook_at(&mut core, "SessionStart", "block:92", json!({ "session_id": "s-2", "source": "clear" }));
+    assert_eq!(end_of(&core, me), (AttemptPhase::Ended, Some(Outcome::Exited), Some(ReasonCode::NewSession)));
+    let moved = docket_of(&core, "block:92").unwrap();
+    assert_ne!(moved, acc.docket, "a docket of its own, as today");
+    assert_eq!(core.store.state(&moved).unwrap().unwrap().session.as_deref(), Some("s-2"));
+    let e = data_of(&core, &acc.docket);
+    let rel = e.iter().rposition(|(k, _)| k == "release").unwrap();
+    assert_eq!(e[rel].1["reason"], "new session (clear)");
+    assert_eq!(e[rel + 1].1["reason"], "new_session");
+    assert!(binding_of(&core, "block:92").is_none(), "the pane is unmanaged now");
+}
+
+/// A29, B3: a resume of the binding's own session keeps the attempt and
+/// raises its generation; a resume of another session on the same docket
+/// ends it (`new_session`), and the pane stays there, unmanaged.
+#[test]
+fn a_resume_keeps_its_own_session_and_ends_for_another() {
+    let mut core = at::core();
+    let (acc, me, binding) = at::running(&mut core, "a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3", "block:93");
+    shown(&mut core, "block:93", &acc.docket);
+    hook_at(&mut core, "SessionStart", "block:93", json!({ "session_id": "s-1", "source": "startup" }));
+    hook_at(&mut core, "SessionStart", "block:93", json!({ "session_id": "s-1", "source": "resume" }));
+    assert_eq!(attempt(&core, me).phase, AttemptPhase::Running);
+    let b = cs::binding(core.store.conn(), binding).unwrap().unwrap();
+    assert_eq!((b.generation, b.agent_session.as_deref()), (2, Some("s-1")), "A29");
+    let claim = data_of(&core, &acc.docket).into_iter().rfind(|(k, _)| k == "claim").unwrap().1;
+    assert_eq!((claim["generation"].as_u64(), claim["run"].as_str()), (Some(2), Some(acc.run.hex().as_str())));
+
+    // Another session that was on this docket, resumed in this pane.
+    let other = AgentRef { app: "claude-code".into(), host: "local".into(), block: "block:old".into(), ..Default::default() };
+    core.append(&acc.docket, "claim", &Who::Hub, None, json!({ "session": "s-0", "source": "startup", "agent": other })).unwrap();
+    hook_at(&mut core, "SessionStart", "block:93", json!({ "session_id": "s-0", "source": "resume" }));
+    assert_eq!(end_of(&core, me), (AttemptPhase::Ended, Some(Outcome::Exited), Some(ReasonCode::NewSession)));
+    assert_eq!(docket_of(&core, "block:93").as_deref(), Some(acc.docket.as_str()), "it stays on the docket");
+    let tail: Vec<String> = data_of(&core, &acc.docket).into_iter().rev().take(3).map(|(k, _)| k).collect();
+    assert_eq!(tail, ["claim", "observed", "release"], "the release and the run's end, then the claim, in one commit");
+    assert_eq!(core.agents.by_block["block:93"].session.as_deref(), Some("s-0"));
+}
+
+/// §7.3: a `/clear` on a fresh docket re-claims it without a release
+/// today; for a run's pane, the attempt ends there too (`new_session`).
+/// A32: `wh join` attaches a run born Running, and the pane's empty
+/// docket of its own is dropped, as today.
+#[test]
+fn a_fresh_clear_ends_a_join_run_and_the_pane_stays() {
+    let mut core = at::core();
+    let d = core.open(&Who::Owner, "Fix the retry test", json!({ "protocol": "none" })).unwrap();
+    shown(&mut core, "block:94", "api");
+    reconcile(&mut core, ["block:94".to_string()]);
+    let own = docket_of(&core, "block:94").unwrap();
+    hook_at(&mut core, "SessionStart", "block:94", json!({ "session_id": "s-1", "source": "startup" }));
+    join(&mut core, "block:94", &d, None).unwrap();
+    assert_eq!(core.store.state(&own).unwrap().unwrap().status, "dropped");
+    let (run, a, b) = join_run(&core, "block:94");
+    assert_eq!((run.origin.as_str(), run.docket.as_str(), a.kind, a.phase), ("join", d.as_str(), AttemptKind::Attached, AttemptPhase::Running));
+    assert_eq!((b.state, b.agent_session.as_deref(), b.label.as_str()), (BindingState::Live, Some("s-1"), "api"));
+    let claim = data_of(&core, &d).into_iter().find(|(k, _)| k == "claim").unwrap().1;
+    assert_eq!((claim["source"].as_str(), claim["run"].as_str()), (Some("join"), Some(run.run_id.hex().as_str())), "one claim, with the run's fields");
+
+    hook_at(&mut core, "SessionStart", "block:94", json!({ "session_id": "s-2", "source": "clear" }));
+    let me = a.attempt_ref();
+    assert_eq!(end_of(&core, me), (AttemptPhase::Ended, Some(Outcome::Exited), Some(ReasonCode::NewSession)));
+    assert_eq!(docket_of(&core, "block:94").as_deref(), Some(d.as_str()), "re-claimed, as today");
+    assert_eq!(core.store.state(&d).unwrap().unwrap().session.as_deref(), Some("s-2"));
+}
+
+/// B3, §7.2: `wh leave` ends a managed attempt (`exited`, `left`) in the
+/// release's commit; the pane gets a docket of its own as today. S7: run
+/// milestones aren't work, so an empty pane docket is still dropped once
+/// its last agent leaves.
+#[test]
+fn leave_ends_the_attempt_and_an_empty_pane_docket_still_drops() {
+    let mut core = at::core();
+    shown(&mut core, "block:95", "api");
+    shown(&mut core, "block:96", "web");
+    reconcile(&mut core, ["block:95".to_string(), "block:96".to_string()]);
+    let p = docket_of(&core, "block:95").unwrap();
+    // Another pane joins the first's own docket, then leaves it.
+    join(&mut core, "block:96", &p, Some("tests")).unwrap();
+    let (run, a, _) = join_run(&core, "block:96");
+    assert_eq!(run.docket, p);
+    let v = leave(&mut core, "block:96", None).unwrap();
+    assert_eq!(end_of(&core, a.attempt_ref()), (AttemptPhase::Ended, Some(Outcome::Exited), Some(ReasonCode::Left)));
+    assert_eq!(v["left"], p.as_str());
+    let own = v["docket"].as_str().unwrap().to_string();
+    assert_eq!(docket_of(&core, "block:96").as_deref(), Some(own.as_str()), "a docket of its own");
+    assert!(data_of(&core, &p).iter().any(|(k, d)| k == "observed" && d["what"] == "run"), "the run's milestones are on it");
+    assert_eq!(core.store.state(&p).unwrap().unwrap().status, "in_progress", "its first pane is still on it");
+    // The first pane leaves too: nothing but the hub's own writes, so dropped.
+    leave(&mut core, "block:95", None).unwrap();
+    assert_eq!(core.store.state(&p).unwrap().unwrap().status, "dropped");
+}
+
+/// B3, §7.2: a second `wh join` ends the old join run (`exited`,
+/// `joined_elsewhere`) in the join's own commit, and the new docket gets
+/// its own join run.
+#[test]
+fn a_second_join_ends_the_old_join_run() {
+    let mut core = at::core();
+    let d1 = core.open(&Who::Owner, "First", json!({ "protocol": "none" })).unwrap();
+    let d2 = core.open(&Who::Owner, "Second", json!({ "protocol": "none" })).unwrap();
+    shown(&mut core, "block:97", "api");
+    reconcile(&mut core, ["block:97".to_string()]);
+    join(&mut core, "block:97", &d1, None).unwrap();
+    let (r1, a1, _) = join_run(&core, "block:97");
+    let n1 = core.store.entries(&d1).unwrap().len();
+    join(&mut core, "block:97", &d2, Some("reviewer")).unwrap();
+    assert_eq!(end_of(&core, a1.attempt_ref()), (AttemptPhase::Ended, Some(Outcome::Exited), Some(ReasonCode::JoinedElsewhere)));
+    let e = data_of(&core, &d1);
+    assert_eq!(e[n1..].iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["release", "observed", "set"]);
+    assert_eq!((e[n1].1["reason"].as_str(), e[n1].1["run"].as_str()), (Some(format!("joined {d2}").as_str()), Some(r1.run_id.hex().as_str())));
+    let (r2, a2, _) = join_run(&core, "block:97");
+    assert_eq!((r2.docket.as_str(), r2.origin.as_str(), a2.phase), (d2.as_str(), "join", AttemptPhase::Running));
+    assert_eq!(docket_of(&core, "block:97").as_deref(), Some(d2.as_str()));
+    // Joining where it is already: nothing new.
+    let v = join(&mut core, "block:97", &d2, None).unwrap();
+    assert_eq!(v["already"], true);
+    assert_eq!(cs::runs_on(core.store.conn(), &d2).unwrap().len(), 1);
+}
+
+/// §7.2: a pane a dispatched run holds is refused (`binding_managed`):
+/// nothing is written, and the pane stays on its run's docket.
+#[test]
+fn a_dispatched_runs_pane_isnt_joined_elsewhere() {
+    let mut core = at::core();
+    let (acc, me, _) = at::running(&mut core, "a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4", "block:98");
+    shown(&mut core, "block:98", &acc.docket);
+    let other = core.open(&Who::Owner, "Elsewhere", json!({ "protocol": "none" })).unwrap();
+    let (n, m) = (core.store.entries(&other).unwrap().len(), core.store.entries(&acc.docket).unwrap().len());
+    let err = join(&mut core, "block:98", &other, None).unwrap_err();
+    assert_eq!(err.downcast_ref::<agent_tx::Managed>().map(|m| m.0.clone()), Some(format!("this pane is {}'s", acc.alias)));
+    assert_eq!((core.store.entries(&other).unwrap().len(), core.store.entries(&acc.docket).unwrap().len()), (n, m));
+    assert_eq!(attempt(&core, me).phase, AttemptPhase::Running);
+    assert_eq!(docket_of(&core, "block:98").as_deref(), Some(acc.docket.as_str()));
+}
+
+/// N7: a Herdr terminal's join stays on the legacy path, with no run;
+/// §7.2: `wh join` never creates a pane.
+#[test]
+fn a_herdr_join_makes_no_run() {
+    let mut core = at::core();
+    let d = core.open(&Who::Owner, "Herdr", json!({ "protocol": "none" })).unwrap();
+    let fg = json!({ "foreground": { "name": "claude", "cwd": "/Users/you/git/api" } });
+    let rec = vec![Record { state: "idle".into(), app: Some("claude-code".into()), ..Default::default() }];
+    core.mirror.apply_pane_status("herdr:s1", "herdr:t7", rec, Some(&fg), None);
+    reconcile(&mut core, ["herdr:t7".to_string()]);
+    join(&mut core, "herdr:t7", &d, None).unwrap();
+    assert_eq!(docket_of(&core, "herdr:t7").as_deref(), Some(d.as_str()));
+    assert!(cs::runs_on(core.store.conn(), &d).unwrap().is_empty(), "no run");
+    let claim = data_of(&core, &d).into_iter().find(|(k, _)| k == "claim").unwrap().1;
+    assert!(claim.get("run").is_none());
+    leave(&mut core, "herdr:t7", None).unwrap();
+    assert!(cs::runs_on(core.store.conn(), &d).unwrap().is_empty());
+}
+
+/// B2, §7.3's last bullet: a `SessionStart` and a `UserPromptSubmit` sent
+/// before `Started` is admitted leave one docket: a pane with a pending
+/// binding never gets one of its own, nor does the follower adopt it; the
+/// admission tracks it on its run's docket.
+#[test]
+fn hooks_before_the_admission_leave_one_docket() {
+    let mut core = at::core();
+    let (acc, me, bind, act) = at::registered(&mut core, "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5", "block:99");
+    let before = dockets(&core);
+    shown(&mut core, "block:99", &bind.label);
+    reconcile(&mut core, ["block:99".to_string()]);
+    assert!(docket_of(&core, "block:99").is_none(), "a pending binding isn't adopted");
+    let v = hook_at(&mut core, "SessionStart", "block:99", json!({ "session_id": "s-1", "source": "startup" }));
+    assert_eq!(v["docket"], acc.docket.as_str());
+    hook_at(&mut core, "UserPromptSubmit", "block:99", json!({ "session_id": "s-1", "prompt": "Fix the flaky retry test" }));
+    assert_eq!(dockets(&core), before, "no docket of its own");
+    // Started is admitted: the pane is on its run's docket, and only there.
+    crate::control::admit::started_embedded(&mut core, crate::control::admit::Exec { binding: bind.binding, activation: act.activation, generation: 1 }).unwrap().unwrap();
+    assert_eq!(attempt(&core, me).phase, AttemptPhase::Running);
+    hook_at(&mut core, "SessionStart", "block:99", json!({ "session_id": "s-1", "source": "startup" }));
+    hook_at(&mut core, "UserPromptSubmit", "block:99", json!({ "session_id": "s-1", "prompt": "Fix the flaky retry test" }));
+    assert_eq!(docket_of(&core, "block:99").as_deref(), Some(acc.docket.as_str()));
+    assert_eq!(dockets(&core), before, "one docket");
+    let claims = data_of(&core, &acc.docket).into_iter().filter(|(k, _)| k == "claim").count();
+    assert_eq!(claims, 2, "the admission's, then its session's");
+    let notes = data_of(&core, &acc.docket).into_iter().filter(|(k, d)| k == "note" && d["via"] == "prompt").count();
+    assert_eq!(notes, 1, "the prompt once: the admission's, which the hook's report matches");
+}
+
+fn dockets(core: &Core) -> usize {
+    core.store.states().unwrap().len()
+}
+
+/// N10: the agent's exec failed after its admission: the tracker lets the
+/// pane go and ends the attempt (`failed`, `exec_failed`) in one commit.
+#[test]
+fn an_exec_failure_ends_the_attempt_failed() {
+    let mut core = at::core();
+    let (acc, me, _) = at::running(&mut core, "a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6", "block:100");
+    exec_failed(&mut core, "block:100").unwrap();
+    assert_eq!(end_of(&core, me), (AttemptPhase::Ended, Some(Outcome::Failed), Some(ReasonCode::ExecFailed)));
+    assert!(docket_of(&core, "block:100").is_none());
+    assert_eq!(cs::run(core.store.conn(), acc.run).unwrap().unwrap().outcome, Some(Outcome::Failed));
+}
+
+/// B1, §7.3's `agents::settle` row: the pen came back and the pane's agent
+/// left meanwhile, untracked here: its release ends the attempt.
+#[test]
+fn settle_ends_the_attempt_of_a_pane_that_left_meanwhile() {
+    let mut core = at::core();
+    let (acc, me, _) = at::running(&mut core, "a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7", "block:101");
+    // Its leaving wasn't kept: untracked, and the pane isn't there.
+    core.agents.by_block.remove("block:101");
+    settle(&mut core, &acc.docket);
+    assert_eq!(end_of(&core, me), (AttemptPhase::Ended, Some(Outcome::Exited), Some(ReasonCode::PaneClosed)));
+    let rel = data_of(&core, &acc.docket).into_iter().rfind(|(k, _)| k == "release").unwrap().1;
+    assert_eq!(rel["run"], acc.run.hex().as_str());
+}

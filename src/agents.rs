@@ -9,6 +9,13 @@
 //! - Rex's program status says when it's blocked or failed, and when a turn
 //!   ended, for agents without hooks.
 //! - When the pane closes or the agent exits, the docket is released and done.
+//!
+//! Fleet v2 (docs/fleet-v2.md §7.3): the tracker is the one owner of "the
+//! agent left" for a run's pane (B1). A pane bound to a run (dispatched,
+//! basic, or attached by `wh join`, Review and Build) is on its run's
+//! docket, never one of its own (B2), and each release of it ends its
+//! attempt in the same commit (A19t), through `control::agent_tx`. Herdr
+//! terminals and shared dockets stay on M0's path, with no run (N7, N9).
 
 use anyhow::Result;
 use serde::Serialize;
@@ -16,6 +23,10 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+use crate::control::agent_tx::{self, SignReceipt, TrackerEnd};
+use crate::control::store as cs;
+use crate::execution::codes::ReasonCode;
+use crate::execution::transition::AttemptKind;
 use crate::hub::{Core, Who};
 use crate::mirror::{Pane, Seen, app_name};
 use crate::record::fold::AgentRef;
@@ -141,7 +152,20 @@ pub struct Tracker {
 /// through their own maps. When two dockets claim one pane, the one with a
 /// session wins over one without: a docket opened for the pane before it
 /// was found.
+///
+/// A run's pane comes back first, on its run's docket, over any claim (B2,
+/// §7.3): each live binding's, Review's and Build's attached ones included
+/// (V5). Nothing is judged here, since the mirror is empty: a gone one's
+/// grace runs only once its follower has read its server in full, and
+/// then its release ends the attempt (A19t).
 pub fn load(core: &mut Core) -> Result<()> {
+    let bound = bound_panes(core)?;
+    for (block, docket, app, session, host) in &bound {
+        if let Some(h) = host {
+            crate::runtime::note_host(block, h);
+        }
+        core.agents.by_block.insert(block.clone(), Tracked::on(docket, app, session.clone()));
+    }
     // On a shared docket, only this hub's own agents are its to follow: a
     // teammate's are on their Mac.
     let me = core.team.as_ref().map(|t| t.config.handle.clone());
@@ -150,6 +174,9 @@ pub fn load(core: &mut Core) -> Result<()> {
             continue;
         }
         for a in st.own_agents_on(me.as_deref(), core.store.own()) {
+            if bound.iter().any(|(b, ..)| *b == a.agent.block) {
+                continue;
+            }
             if core.agents.by_block.get(&a.agent.block).is_some_and(|cur| cur.session.is_some() || a.session.is_none()) {
                 continue;
             }
@@ -159,6 +186,37 @@ pub fn load(core: &mut Core) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The panes of the runs the tracker owns the end of (B1), as `load`
+/// tracks them: each binding that's live (or stale: kept, M0) with its
+/// block, on its run's docket, with its app, its agent's session, and the
+/// Rex host a basic attempt's pane is on. A pending one isn't an agent yet
+/// (its wrapper waits to be activated): its admission tracks it (B2).
+type BoundPane = (String, String, String, Option<String>, Option<String>);
+
+fn bound_panes(core: &Core) -> Result<Vec<BoundPane>> {
+    use crate::execution::binding::BindingState;
+    let c = core.store.conn();
+    let mut out = Vec::new();
+    for b in cs::live_bindings(c)? {
+        let Some(block) = b.block.clone().filter(|_| matches!(b.state, BindingState::Live | BindingState::Stale)) else { continue };
+        let (Some(run), Some(a)) = (cs::run(c, b.run_id)?, cs::attempt(c, b.attempt_ref())?) else { continue };
+        if !a.kind.tracker_owned() || a.phase == crate::execution::state::AttemptPhase::Ended {
+            continue;
+        }
+        let spec = run.spec().ok();
+        let app = spec.as_ref().map_or_else(|| "agent".to_string(), |s| cs::word(&s.agent.app));
+        let host = match spec.map(|s| s.placement) {
+            Some(crate::execution::spec::Placement::Basic { host }) => Some(host),
+            _ => None,
+        };
+        // The agent's session, as its hooks last claimed it on the docket.
+        let claimed = || core.store.state(&run.docket).ok().flatten().and_then(|st| st.agents_on().filter(|x| x.agent.block == block).find_map(|x| x.session.clone()));
+        let session = b.agent_session.clone().or_else(claimed);
+        out.push((block, run.docket.clone(), app, session, host));
+    }
+    Ok(out)
 }
 
 /// `docket`'s pen came back: each of this Mac's agents it still has on
@@ -177,7 +235,8 @@ pub fn settle(core: &mut Core, docket: &str) {
     let gone: Vec<String> = st.own_agents_on(me.as_deref(), core.store.own()).map(|a| a.agent.block.clone()).filter(|b| !core.agents.by_block.contains_key(b)).collect();
     for b in gone {
         let reason = if core.mirror.panes.contains_key(&b) { "agent exited" } else { "pane closed" };
-        if let Err(e) = core.append(docket, "release", &Who::Hub, None, json!({ "reason": reason, "block": b })) {
+        // A run's pane ends its attempt here too (§7.3's table, B1).
+        if let Err(e) = let_go(core, docket, &b, reason, TrackerEnd::of_words(reason), None) {
             say!("agents: {docket}: {b} left while its pen was away, and still can't be said: {e:#}");
         }
     }
@@ -198,12 +257,33 @@ pub fn reconcile(core: &mut Core, blocks: impl IntoIterator<Item = String>) {
     }
 }
 
+/// A pane nobody started through Wheelhouse is checked in order (§7.3):
+/// its binding first (adopted into its run's docket; a pending one is
+/// skipped until its activation), then the worker's partition (M2), then
+/// Review's, Build's, an unknown start's, and a docket of its own.
 fn reconcile_one(core: &mut Core, block: &str) -> Result<()> {
     let pane = core.mirror.panes.get(block).filter(|p| p.is_agent()).cloned();
     let tracked = core.agents.by_block.contains_key(block);
     match (pane, tracked) {
         (Some(p), false) => {
             let a = agent_ref(core, &p);
+            // 1. Its binding: on its run's docket, whose claim is on the
+            //    record already (A11, A31, A31a, A32). A pending one's
+            //    wrapper isn't an agent: it waits for its activation.
+            if let Some((b, run, _)) = binding_of(core, block) {
+                if b.state != crate::execution::binding::BindingState::Pending {
+                    adopt(core, &run.docket, &a, None);
+                    return status(core, &p);
+                }
+                return Ok(());
+            }
+            // 2. The worker's partition: a pane this Mac's worker runs for
+            //    another control plane (the laptop in M2, B6) isn't this
+            //    tracker's at all. M2-B fills this in; in M1 none is.
+            if served_elsewhere(core, block) {
+                return Ok(());
+            }
+            // 3. As M0.
             if let Some((docket, role)) = crate::review::pane_docket(core, &p).or_else(|| crate::build::pane_docket(core, &p).map(|(d, r)| (d, format!("Build {r}")))) {
                 adopt(core, &docket, &a, None);
                 core.append(&docket, "claim", &Who::Hub, None, json!({ "source": "wheelhouse", "role": role, "agent": a }))?;
@@ -231,6 +311,14 @@ fn reconcile_one(core: &mut Core, block: &str) -> Result<()> {
         }
         (None, false) => Ok(()),
     }
+}
+
+/// §7.3's step 2 (B6, §11): a pane this Mac's worker runs for a remote
+/// control plane, which the local tracker never adopts. M1's embedded
+/// worker serves only this control plane, so none is. M2-B: `true` when
+/// `worker::Partition` holds `block` for another control plane's link.
+fn served_elsewhere(_core: &Core, _block: &str) -> bool {
+    false
 }
 
 /// Start, run or hold the grace of the tracked agent in `block` by what the
@@ -589,26 +677,126 @@ fn release(core: &mut Core, block: &str, reason: &str) -> Result<()> {
 /// The pane leaves its docket. When it was the last agent on it, the
 /// docket is released and set to `status`.
 fn release_as(core: &mut Core, block: &str, reason: &str, status: &str) -> Result<()> {
-    release_only(core, block, reason)?.map_or(Ok(()), |d| {
-        // A Review's or a Build's docket status is its protocol's to set: a
-        // Review docket outlives any one of its panes, and ends when the PR's
-        // review is over and no pane of it is left.
-        let st = core.store.state(&d)?;
-        let ours = st.as_ref().is_none_or(|s| s.protocol != "review") && core.store.build_task(&d)?.is_none();
-        let last = st.as_ref().is_none_or(|s| s.agents_on().next().is_none());
-        if ours && last {
-            core.append(&d, "set", &Who::Hub, None, json!({ "status": status }))?;
+    release_why(core, block, reason, TrackerEnd::of_words(reason), Some(status)).map(|_| ())
+}
+
+/// The pane leaves the docket the tracker has it on, for `why` (§7.3's
+/// table), and the tracker lets it go. `status`: as `release_as`; with
+/// none, the docket keeps its status. Returns the docket.
+fn release_why(core: &mut Core, block: &str, reason: &str, why: ReasonCode, status: Option<&str>) -> Result<Option<String>> {
+    flush_turn(core, block)?;
+    let Some(t) = core.agents.by_block.remove(block) else { return Ok(None) };
+    let_go(core, &t.docket, block, reason, why, status)?;
+    Ok(Some(t.docket))
+}
+
+/// The record of a pane leaving `docket`: its `release` and, with
+/// `status`, `release_as`'s status rule (the last agent on a docket whose
+/// status is its own to set). When the pane is a run's (embedded, basic or
+/// attached), its attempt ends in the same commit (A19t, B1), `why` its
+/// reason, with the receipt §4.2 gives it. A shared docket's is M0's,
+/// written through its workspace, with no run (§6.4, N9).
+fn let_go(core: &mut Core, docket: &str, block: &str, reason: &str, why: ReasonCode, status: Option<&str>) -> Result<()> {
+    if shared(core, docket) {
+        core.append(docket, "release", &Who::Hub, None, json!({ "reason": reason, "block": block }))?;
+        if let Some(status) = status {
+            // A Review's or a Build's docket status is its protocol's to set: a
+            // Review docket outlives any one of its panes, and ends when the PR's
+            // review is over and no pane of it is left.
+            let st = core.store.state(docket)?;
+            let ours = st.as_ref().is_none_or(|s| s.protocol != "review") && core.store.build_task(docket)?.is_none();
+            let last = st.as_ref().is_none_or(|s| s.agents_on().next().is_none());
+            if ours && last {
+                core.append(docket, "set", &Who::Hub, None, json!({ "status": status }))?;
+            }
         }
-        Ok(())
+        return Ok(());
+    }
+    let signer = receipts();
+    let end = TrackerEnd { why, receipts: signer.as_ref().map(|s| s as &dyn SignReceipt) };
+    let (out, _) = core.commit(&[Who::Hub], |tx, s| match status {
+        Some(status) => agent_tx::release_as(tx, s, docket, block, reason, status, end),
+        None => agent_tx::release_only(tx, s, docket, block, reason, end),
+    })?;
+    if let Some(a) = out.ended {
+        say!("runs: {docket}: {block} left ({reason}), and its attempt {a} ended");
+    }
+    Ok(())
+}
+
+/// The embedded worker's receipt signer (M1-C's `worker::signer()`), once
+/// `worker::boot` installed it: none before, and none for a hub with no
+/// worker, whose attempts end with no receipt.
+fn receipts() -> Option<crate::worker::ReceiptSigner> {
+    #[cfg(test)]
+    if let Some(s) = TEST_RECEIPTS.with(|s| s.borrow().clone()) {
+        return Some(s);
+    }
+    crate::worker::signer()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests: the worker's signer, without installing a worker in the
+    /// process (`worker::boot` is once per process).
+    pub(crate) static TEST_RECEIPTS: std::cell::RefCell<Option<crate::worker::ReceiptSigner>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The embedded worker's key signs the `observed_exit` receipt of an
+/// attempt the tracker ends (A19t, B1, V9): M1-C's lock-free handle, with
+/// no journal read under the hub's lock. The receipt's boot is the one the
+/// control plane gives it, this process's, as the fixtures have it.
+impl SignReceipt for crate::worker::ReceiptSigner {
+    fn observed_exit(&self, r: crate::execution::receipt::Receipt) -> Result<String> {
+        Ok(self.sign(&r))
+    }
+}
+
+/// Whether `docket` is written through a Teams workspace (§6.4, N9),
+/// directly or as a local docket that was shared: its entries go through
+/// the workspace's outbox (`core.append`), never one `Core::commit`, and
+/// its panes never have a run.
+fn shared(core: &Core, docket: &str) -> bool {
+    core.team.as_ref().is_some_and(|t| t.shares(t.aliases.get(docket).map_or(docket, String::as_str)))
+}
+
+/// The binding a pane has, if one isn't released, with its run: what
+/// `hook`, `reconcile_one` and `load` ask first (§7.3, B2). A store that
+/// can't be read is said and taken as none: the pane is tracked as M0 did.
+fn binding_of(core: &Core, block: &str) -> Option<(cs::BindingRow, cs::RunRow, cs::AttemptRow)> {
+    let c = core.store.conn();
+    let read = || -> Result<Option<(cs::BindingRow, cs::RunRow, cs::AttemptRow)>> {
+        let Some(b) = cs::binding_by_block(c, block)? else { return Ok(None) };
+        let (Some(run), Some(a)) = (cs::run(c, b.run_id)?, cs::attempt(c, b.attempt_ref())?) else { return Ok(None) };
+        Ok(Some((b, run, a)))
+    };
+    read().unwrap_or_else(|e| {
+        say!("runs: {block}'s binding couldn't be read: {e:#}");
+        None
     })
 }
 
-/// The pane leaves its docket, which keeps its status. Returns the docket.
-fn release_only(core: &mut Core, block: &str, reason: &str) -> Result<Option<String>> {
-    flush_turn(core, block)?;
-    let Some(t) = core.agents.by_block.remove(block) else { return Ok(None) };
-    core.append(&t.docket, "release", &Who::Hub, None, json!({ "reason": reason, "block": block }))?;
-    Ok(Some(t.docket))
+/// The pane's run, when the tracker owns its end there: a binding that
+/// isn't released, of an embedded, basic or attached attempt (B1), whose
+/// run is on `docket`.
+fn run_here(core: &Core, block: &str, docket: &str) -> Option<(cs::BindingRow, cs::RunRow, cs::AttemptRow)> {
+    binding_of(core, block).filter(|(_, run, a)| a.kind.tracker_owned() && run.docket == docket)
+}
+
+/// N10: the agent's exec failed after its admission (`/exec {ok:
+/// false}`). The tracker lets its pane go and ends its attempt through
+/// A19t (`failed`, `exec_failed`) in one commit, with its receipt. The
+/// embedded link's `worker::Admit::exec_failed` calls it under the lock.
+#[allow(dead_code)] // Until M1-D1's embedded link calls it.
+pub fn exec_failed(core: &mut Core, block: &str) -> Result<()> {
+    match release_why(core, block, "agent exited", ReasonCode::ExecFailed, Some("done"))? {
+        Some(_) => Ok(()),
+        // Not tracked (a restart since): the attempt still ends.
+        None => match binding_of(core, block) {
+            Some((_, run, _)) => let_go(core, &run.docket, block, "agent exited", ReasonCode::ExecFailed, Some("done")),
+            None => Ok(()),
+        },
+    }
 }
 
 /// A docket the hub opened for a pane, with nothing on it since: only what
@@ -685,21 +873,152 @@ pub fn join(core: &mut Core, block: &str, docket: &str, role: Option<&str>) -> R
         if let Some(p) = protocols(core, &t.docket)? {
             anyhow::bail!("this pane is {p}'s, on {}", t.docket);
         }
-        let fresh = core.store.state(&t.docket)?.is_some_and(|s| s.prompts == 0 && s.turns == 0);
-        release_as(core, block, &format!("joined {docket}"), if fresh { "dropped" } else { "done" })?;
+    }
+    // A pane a dispatched or basic run holds isn't joined elsewhere (§7.2,
+    // 409 `binding_managed`). A join run's is: the move ends it below.
+    if let Some((_, run, a)) = binding_of(core, block)
+        && a.kind != AttemptKind::Attached
+        && a.phase != crate::execution::state::AttemptPhase::Ended
+    {
+        return Err(agent_tx::Managed(format!("this pane is {}'s", run.alias())).into());
     }
     let app = p.app().unwrap_or("agent").to_string();
-    let session = t.and_then(|t| t.session);
-    core.agents.by_block.insert(block.to_string(), Tracked::on(docket, &app, session.clone()));
+    let session = t.as_ref().and_then(|t| t.session.clone());
     let a = agent_ref(core, &p);
-    core.append(docket, "claim", &Who::Hub, None, json!({ "session": session, "source": "join", "role": role, "agent": a }))?;
-    // Under way now; on a shared docket only if this hub may say so (an
-    // owner's): a member's agent joining doesn't move it.
-    if st.status == "todo" && crate::team::member::may(core, docket, "set") {
-        core.append(docket, "set", &Who::Hub, None, json!({ "status": "in_progress" }))?;
+    let others = st.agents_on().filter(|a| a.agent.block != block).count();
+    // The docket it leaves: one with nothing on it yet is dropped.
+    let from = match &t {
+        Some(t) => Some((t.docket.clone(), core.store.state(&t.docket)?.is_some_and(|s| s.prompts == 0 && s.turns == 0))),
+        None => None,
+    };
+    let leaving = format!("joined {docket}");
+    // A shared docket either side keeps M0's path (§6.4, N9): its entries go
+    // through its workspace, and can't share a commit. The pane's old
+    // docket's release goes first, by itself, as M0 wrote it.
+    let legacy = shared(core, docket);
+    if let Some((old, fresh)) = &from
+        && (legacy || shared(core, old))
+    {
+        release_as(core, block, &leaving, if *fresh { "dropped" } else { "done" })?;
     }
+    if legacy {
+        core.agents.by_block.insert(block.to_string(), Tracked::on(docket, &app, session.clone()));
+        core.append(docket, "claim", &Who::Hub, None, json!({ "session": session, "source": "join", "role": role, "agent": a }))?;
+        // Under way now; on a shared docket only if this hub may say so (an
+        // owner's): a member's agent joining doesn't move it.
+        if st.status == "todo" && crate::team::member::may(core, docket, "set") {
+            core.append(docket, "set", &Who::Hub, None, json!({ "status": "in_progress" }))?;
+        }
+        core.live_changed();
+        return Ok(json!({ "docket": docket, "others": others }));
+    }
+    // Attaches, never allocates (A32): an `origin: join` run born Running,
+    // with a binding of this pane, in the commit of its claim. And the old
+    // docket's release, with its join run's end (`joined_elsewhere`, B3),
+    // in that same commit. A Herdr terminal's join makes no run (N7).
+    let x = attach_of(&p, docket, "join", "owner", role_spec(crate::execution::spec::RoleKind::Agent, None, role.map(str::to_string)), session.as_deref());
+    let x = x.as_ref().map(Attaching::as_attach);
+    let leave_old = from.filter(|(old, _)| core.agents.by_block.get(block).is_some_and(|t| &t.docket == old));
+    if leave_old.is_some() {
+        flush_turn(core, block)?;
+    }
+    let was = core.agents.by_block.remove(block);
+    let signer = receipts();
+    let end = TrackerEnd { why: ReasonCode::JoinedElsewhere, receipts: signer.as_ref().map(|s| s as &dyn SignReceipt) };
+    let joined = core.commit(&[Who::Hub], |tx, s| {
+        if let Some((old, fresh)) = &leave_old {
+            agent_tx::release_as(tx, s, old, block, &leaving, if *fresh { "dropped" } else { "done" }, end)?;
+        }
+        agent_tx::join(tx, s, docket, block, role, &a, session.as_deref(), x.as_ref())
+    });
+    let attached = match joined {
+        Ok((attached, _)) => attached,
+        Err(e) => {
+            // Nothing was written: the pane stays where it was.
+            if let Some(w) = was {
+                core.agents.by_block.insert(block.to_string(), w);
+            }
+            return Err(e);
+        }
+    };
+    if let Some(r) = &attached {
+        say!("runs: {block} joined {docket} as {}", r.run.alias());
+    }
+    core.agents.by_block.insert(block.to_string(), Tracked::on(docket, &app, session.clone()));
     core.live_changed();
-    Ok(json!({ "docket": docket, "others": st.agents_on().filter(|a| a.agent.block != block).count() }))
+    Ok(json!({ "docket": docket, "others": others }))
+}
+
+/// A role for an attached run (§7.2): its kind, its exclusion key, and
+/// what the claim says.
+fn role_spec(kind: crate::execution::spec::RoleKind, instance: Option<String>, label: Option<String>) -> crate::execution::spec::RoleSpec {
+    crate::execution::spec::RoleSpec { kind, instance, label, round: None }
+}
+
+/// What an attached run (A32) records of a pane that's already there: a
+/// Rex pane on this Mac's Rex or a Rex host, running an agent app runs know.
+/// None for a Herdr terminal (N7) or another app: the pane is tracked as
+/// M0 tracks it, with no run.
+pub(crate) fn attach_of<'a>(
+    p: &'a Pane,
+    docket: &'a str,
+    origin: &'a str,
+    principal: &'a str,
+    role: crate::execution::spec::RoleSpec,
+    agent_session: Option<&'a str>,
+) -> Option<Attaching<'a>> {
+    if p.runtime != crate::runtime::Kind::Rex {
+        return None;
+    }
+    let app: crate::execution::spec::AgentApp = cs::parse(p.app()?).ok()?;
+    let cwd = p.cwd.clone().unwrap_or_default();
+    Some(Attaching { docket, origin, principal, role, app, cwd, instance: rex_instance(&p.block_id), session: p.session_id.clone(), window: p.window_id.clone(), p, agent_session })
+}
+
+/// An attached run's pane, owned, for `agent_tx::Attach` to borrow.
+pub(crate) struct Attaching<'a> {
+    docket: &'a str,
+    origin: &'a str,
+    principal: &'a str,
+    role: crate::execution::spec::RoleSpec,
+    app: crate::execution::spec::AgentApp,
+    cwd: String,
+    instance: String,
+    session: String,
+    window: Option<String>,
+    p: &'a Pane,
+    agent_session: Option<&'a str>,
+}
+
+impl Attaching<'_> {
+    pub(crate) fn as_attach(&self) -> agent_tx::Attach<'_> {
+        agent_tx::Attach {
+            docket: self.docket,
+            origin: self.origin,
+            principal: self.principal,
+            role: self.role.clone(),
+            app: self.app,
+            cwd: &self.cwd,
+            instance: &self.instance,
+            session: &self.session,
+            window: self.window.as_deref(),
+            block: &self.p.block_id,
+            label: &self.p.label,
+            agent_session: self.agent_session,
+        }
+    }
+}
+
+/// The Rex server a pane is on, as a binding names it (`RuntimeCap::
+/// instance`, Rex's `host_id`): this Mac's, as its worker last read it,
+/// or the host's (`rex:<h>`) for a pane on a Rex host, or this Mac's
+/// (`local`) before the worker has read it.
+fn rex_instance(block: &str) -> String {
+    let host = crate::runtime::host_id(block);
+    if host != "local" {
+        return host;
+    }
+    crate::worker::installed().map(|w| w.rex.ids().instance).filter(|i| !i.is_empty()).unwrap_or(host)
 }
 
 /// The pane leaves its docket, which stays as it is: held by the agents
@@ -710,7 +1029,9 @@ pub fn leave(core: &mut Core, block: &str, reason: Option<&str>) -> Result<Value
         anyhow::bail!("this pane is {p}'s, on {}: {p} ends it", t.docket);
     }
     let reason = reason.map(str::trim).filter(|r| !r.is_empty()).unwrap_or("left");
-    release_only(core, block, reason)?;
+    // From a run's pane, the attempt ends (`exited`, `left`) in the same
+    // commit (A19t, B3), and the pane goes unmanaged with a docket of its own.
+    release_why(core, block, reason, ReasonCode::Left, None)?;
     // Its last agent left a docket the hub opened for its pane, with
     // nothing on it since: no prompt, turn, note, intent, link, check or
     // anything kept. It was never work. Any other keeps its status: leaving
@@ -766,6 +1087,24 @@ fn claim(core: &mut Core, block: &str, session: &str, source: &str) -> Result<()
 /// Claim the session for the pane's docket. `here`: the pane it's in now,
 /// when that may not be the pane the docket last had.
 fn claim_in(core: &mut Core, block: &str, session: &str, source: &str, here: Option<AgentRef>) -> Result<()> {
+    claim_with(core, block, session, source, here, RunClaim::Plain)
+}
+
+/// What a session's claim does to the pane's run (B3).
+#[derive(Clone, Copy)]
+enum RunClaim<'a> {
+    /// Nothing: the claim alone, as M0 writes it.
+    Plain,
+    /// A resume of the binding's own session: the attempt stays, its
+    /// binding's generation goes up (A29), and the claim names the run.
+    Resume,
+    /// Another session in the same pane, which stays on its docket: the
+    /// attempt ends first (A19t, `new_session`, its `release` saying
+    /// why), then the claim, in one commit.
+    Ends(&'a str),
+}
+
+fn claim_with(core: &mut Core, block: &str, session: &str, source: &str, here: Option<AgentRef>, run: RunClaim<'_>) -> Result<()> {
     let Some(t) = core.agents.by_block.get(block).cloned() else { return Ok(()) };
     // This pane, as the docket has it, never the docket's other agents.
     let agent = match here {
@@ -776,7 +1115,22 @@ fn claim_in(core: &mut Core, block: &str, session: &str, source: &str, here: Opt
             .and_then(|s| s.agents.into_iter().rev().find(|x| x.agent.block == block).map(|x| x.agent))
             .unwrap_or_else(|| pane_ref(core, block, &t.app, None)),
     };
-    core.append(&t.docket, "claim", &Who::Hub, None, json!({ "session": session, "source": source, "agent": agent }))?;
+    if shared(core, &t.docket) {
+        core.append(&t.docket, "claim", &Who::Hub, None, json!({ "session": session, "source": source, "agent": agent }))?;
+    } else {
+        if matches!(run, RunClaim::Ends(_)) {
+            flush_turn(core, block)?;
+        }
+        let signer = receipts();
+        let end = TrackerEnd { why: ReasonCode::NewSession, receipts: signer.as_ref().map(|s| s as &dyn SignReceipt) };
+        let docket = t.docket.clone();
+        core.commit(&[Who::Hub], |tx, s| {
+            if let RunClaim::Ends(reason) = run {
+                agent_tx::release_only(tx, s, &docket, block, reason, end)?;
+            }
+            agent_tx::claim_in(tx, s, &docket, block, session, source, &agent, matches!(run, RunClaim::Resume))
+        })?;
+    }
     if let Some(tt) = core.agents.by_block.get_mut(block) {
         tt.session = Some(session.to_string());
     }
@@ -806,10 +1160,20 @@ pub fn hook(core: &mut Core, event: &str, app: &str, block: &str, p: &Value) -> 
 
     if !core.agents.by_block.contains_key(block) {
         let a = pane_ref(core, block, app, cwd);
-        match &resumed {
-            Some(d) => adopt(core, &d.id, &a, None),
-            None => {
-                open_for(core, a, session, Some(source))?;
+        // A pane bound to a run is on its run's docket, never one of its
+        // own (B2, §7.3). One whose wrapper isn't activated yet is the
+        // run's admission's to track: nothing is written for it before.
+        if let Some((b, run, _)) = binding_of(core, block) {
+            if b.state == crate::execution::binding::BindingState::Pending {
+                return Ok(json!({ "docket": run.docket }));
+            }
+            adopt(core, &run.docket, &a, None);
+        } else {
+            match &resumed {
+                Some(d) => adopt(core, &d.id, &a, None),
+                None => {
+                    open_for(core, a, session, Some(source))?;
+                }
             }
         }
     }
@@ -822,19 +1186,28 @@ pub fn hook(core: &mut Core, event: &str, app: &str, block: &str, p: &Value) -> 
             }
             let Some(s) = session else { return Ok(json!({})) };
             let t = core.agents.by_block[block].clone();
+            // The pane's run, when the tracker owns its end (B3): a resume
+            // of its binding's own session keeps it (A29); `/clear`, a fork
+            // or another session ends it (A19t, `new_session`).
+            let run = run_here(core, block, &t.docket);
+            let own = run.as_ref().and_then(|(b, ..)| b.agent_session.clone().or_else(|| t.session.clone()));
             if let Some(d) = resumed {
                 if d.id != t.docket {
                     // A docket opened for the pane, with nothing on it yet,
                     // was never work: it's dropped, not done.
                     let fresh = core.store.state(&t.docket)?.is_some_and(|st| st.prompts == 0 && st.turns == 0);
-                    release_as(core, block, "resumed another session", if fresh { "dropped" } else { "done" })?;
+                    release_why(core, block, "resumed another session", ReasonCode::NewSession, Some(if fresh { "dropped" } else { "done" }))?;
                     core.agents.by_block.insert(block.to_string(), Tracked { docket: d.id.clone(), session: None, ..t.clone() });
                 }
                 if !d.is_open() {
                     core.append(&d.id, "set", &Who::Hub, None, json!({ "status": "in_progress" }))?;
                 }
-                if d.id != t.docket || t.session.as_deref() != Some(s) {
-                    claim_in(core, block, s, source, Some(pane_ref(core, block, app, cwd)))?;
+                let here = Some(pane_ref(core, block, app, cwd));
+                match (&run, d.id == t.docket) {
+                    (Some(_), true) if own.as_deref() == Some(s) => claim_with(core, block, s, source, here, RunClaim::Resume)?,
+                    (Some(_), true) => claim_with(core, block, s, source, here, RunClaim::Ends("resumed another session"))?,
+                    _ if d.id != t.docket || t.session.as_deref() != Some(s) => claim_in(core, block, s, source, here)?,
+                    _ => {}
                 }
                 core.live_changed();
                 return Ok(json!({ "docket": d.id }));
@@ -844,7 +1217,12 @@ pub fn hook(core: &mut Core, event: &str, app: &str, block: &str, p: &Value) -> 
                 Some(cur) if cur == s => {}
                 Some(_) => {
                     let fresh = core.store.state(&t.docket)?.is_some_and(|st| st.prompts == 0 && st.turns == 0);
-                    if fresh {
+                    if fresh && run.is_some() {
+                        // A `/clear` on a fresh docket re-claims it, and its
+                        // run's attempt ends (§7.3).
+                        let why = format!("new session ({source})");
+                        claim_with(core, block, s, source, None, RunClaim::Ends(&why))?;
+                    } else if fresh {
                         claim(core, block, s, source)?;
                     } else {
                         release(core, block, &format!("new session ({source})"))?;
@@ -2164,3 +2542,6 @@ mod tests {
         assert!(live(&core, "herdr:t1").unwrap().stale);
     }
 }
+
+#[cfg(test)]
+mod run_tests;
