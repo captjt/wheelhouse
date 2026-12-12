@@ -600,3 +600,23 @@ fn a_registered_with_no_bound_writes_its_pending_binding() {
     assert_eq!((b.label.as_str(), b.correlation, b.generation, b.session), (bind.label.as_str(), Some(bind.correlation), 1, None));
     assert_eq!(activates(&core).len(), 1);
 }
+
+/// A create's reply after the attempt runs (the create runs beside the
+/// worker's other commands, review m1-d1 r1 D1-2): the wrapper registered,
+/// was activated and admitted first. The late `Bound` fills in the pane its
+/// `Registered` made the binding for, and changes nothing else.
+#[test]
+fn a_bound_after_the_attempt_runs_fills_in_its_pane() {
+    let mut core = core();
+    let (_, me, bind) = reserved_and_prepared(&mut core, "6b1f0e2d3c4a59687a6b5c4d3e2f1a0b");
+    send(&mut core, me, &[EventBody::Registered { binding: bind.binding, block: "block:93".into() }]);
+    let act = activates(&core).into_iter().find_map(|c| if let Command::Activate(a) = c.body { Some(a) } else { None }).unwrap();
+    started_embedded(&mut core, Exec { binding: bind.binding, activation: act.activation, generation: 1 }).unwrap().unwrap();
+    assert_eq!(cs::attempt(core.store.conn(), me).unwrap().unwrap().phase, AttemptPhase::Running);
+    let rev = cs::attempt(core.store.conn(), me).unwrap().unwrap().revision;
+    let b = send(&mut core, me, &[bound(&bind, "block:93")]);
+    assert_eq!(b.taken[0].disposition, Disposition::Admitted, "{:?}", b.taken);
+    let row = cs::binding_of(core.store.conn(), me).unwrap().unwrap();
+    assert_eq!((row.state, row.session.as_deref(), row.window.as_deref()), (BindingState::Live, Some("session:wh-1"), Some("window:7")));
+    assert_eq!(cs::attempt(core.store.conn(), me).unwrap().unwrap().revision, rev, "no edge");
+}

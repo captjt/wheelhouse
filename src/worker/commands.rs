@@ -216,11 +216,23 @@ impl Worker {
             crate::execution::wire::Place::Beside { anchor, .. } => self.read(|t| Ok(t.latest_launch(*anchor)?.and_then(|l| l.block().map(str::to_string))))?,
             crate::execution::wire::Place::Tab => None,
         };
-        let req =
-            super::rex::CreateReq { session_label: &b.session_label, label: &label, cwd: &cwd, argv: &argv, place: &b.place, anchor: anchor.as_deref(), idempotency_key: None };
-        let outcome = self.rex.create(&req).await;
-        self.created(control, b, &label, outcome)?;
-        self.mem(|m| m.names.remove(&(b.binding, b.spawn)));
+        // The create is a task of its own (review m1-d1 r1, D1-2): its
+        // intent is journaled and the command accepted already, its outcome
+        // is journaled and said as events when Rex answers, and the commands
+        // after it (another start's Bind) don't wait on this one's Rex.
+        let w = self.clone();
+        let b = b.clone();
+        self.creating(true);
+        tokio::spawn(async move {
+            let req =
+                super::rex::CreateReq { session_label: &b.session_label, label: &label, cwd: &cwd, argv: &argv, place: &b.place, anchor: anchor.as_deref(), idempotency_key: None };
+            let outcome = w.rex.create(&req).await;
+            if let Err(e) = w.created(control, &b, &label, outcome) {
+                say!("worker: {}'s create: {e:#}", b.attempt);
+            }
+            w.mem(|m| m.names.remove(&(b.binding, b.spawn)));
+            w.creating(false);
+        });
         Ok(())
     }
 

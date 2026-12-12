@@ -204,6 +204,8 @@ pub struct Inner {
     /// offers, only after it (§8.1, C5).
     booted: tokio::sync::watch::Sender<bool>,
     path_env: OnceLock<String>,
+    /// Creates under way: each Bind's runs as a task of its own.
+    creates: tokio::sync::watch::Sender<usize>,
 }
 
 /// The worker: a cheap handle, shared by its endpoint, its link and its sweep.
@@ -256,6 +258,7 @@ impl Worker {
             events: tokio::sync::Notify::new(),
             booted: tokio::sync::watch::Sender::new(false),
             path_env: OnceLock::new(),
+            creates: tokio::sync::watch::Sender::new(0),
         })))
     }
 
@@ -271,6 +274,18 @@ impl Worker {
     /// Note that the boot's reconciliation has run.
     pub fn set_booted(&self) {
         self.booted.send_replace(true);
+    }
+
+    /// Note a create starting, or ending.
+    pub(crate) fn creating(&self, starts: bool) {
+        self.creates.send_modify(|n| *n = if starts { *n + 1 } else { n.saturating_sub(1) });
+    }
+
+    /// Wait until no create is under way: what a Bind applied so far has
+    /// made, or said it couldn't.
+    pub async fn until_created(&self) {
+        let mut rx = self.creates.subscribe();
+        let _ = rx.wait_for(|n| *n == 0).await;
     }
 
     /// Wait until the boot's reconciliation has run.

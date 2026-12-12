@@ -318,6 +318,36 @@ async fn a_world_that_runs_nothing_gets_a_played_wrapper() {
     assert_eq!(kinds(&h.shared.lock(), d).iter().filter(|k| *k == "claim").count(), 1);
 }
 
+/// D1-2 (review m1-d1 r1): concurrent starts don't queue behind each
+/// other's Rex create. Five starts against a Rex that takes 5 s to open
+/// each pane all bind well inside the start's budget; with the creates in
+/// turn they'd take 25 s or more.
+#[tokio::test]
+async fn five_starts_on_a_slow_rex_bind_together() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let h = Scratch::new("five", json!({ "exec_argv": false, "open_delay": 5, "sessions": [{ "session_id": "session:wheelhouse", "label": "wheelhouse", "windows": [] }] })).await;
+    h.until("the follower knows the wheelhouse session", || h.shared.lock().mirror.sessions.values().any(|s| s.label == "wheelhouse")).await;
+    let t = std::time::Instant::now();
+    let mut tasks = tokio::task::JoinSet::new();
+    for i in 0..5 {
+        let (shared, work) = (h.shared.clone(), h.work.clone());
+        tasks.spawn(async move {
+            let b = crate::control::normalize::Legacy { app: "claude".into(), cwd: work.to_string_lossy().into(), prompt: Some(format!("Start {i}")), ..Default::default() };
+            match crate::start::request(&shared, &b, None).await {
+                Ok(v) => (200, v),
+                Err(a) => (a.status, a.body),
+            }
+        });
+    }
+    let answers = tasks.join_all().await;
+    let took = t.elapsed();
+    for (status, v) in &answers {
+        assert_eq!(*status, 200, "{v}");
+    }
+    assert!(took < Duration::from_secs(20), "five starts took {took:?}: their creates waited on each other");
+    assert_eq!(h.world.blocks(None).len(), 5);
+}
+
 /// §7.2's refusals: 400 with today's words and a code, before any runtime
 /// call and with no run kept (T01, I04). A request ID that isn't one is
 /// `malformed`.
@@ -902,5 +932,5 @@ fn the_launch_sites_are_only_the_ones_section_7_2_names() {
     assert!(start.contains("let opened = open(&plan.host,") && start.contains("let opened = open(&host, bin, app,"), "both through start::open");
     // The worker creates through its adapter, never a runtime's open.
     let worker = std::fs::read_to_string(root.join("worker/commands.rs")).unwrap();
-    assert!(worker.contains("self.rex.create(&req)"));
+    assert!(worker.contains("w.rex.create(&req)"), "the worker creates through its adapter");
 }

@@ -199,9 +199,12 @@ impl Harness {
         WireCommand { cmd_seq: *s, command: CommandId(random_id()), lane: Lane::Run, attempt: None, expected_revision: None, body }
     }
 
+    /// Apply a command, then wait for a create it started (a Bind's runs
+    /// as a task of its own).
     async fn apply(&self, body: Command) {
         let c = self.cmd(body);
         self.w.apply(self.control, &c).await.unwrap();
+        self.w.until_created().await;
     }
 
     /// The events sent so far, as `type` names, for one attempt.

@@ -760,6 +760,20 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, worker: WorkerId, ev: &WireEve
         _ => return refused(ReasonCode::NoEdge),
     };
     debug_assert_eq!(event.on(), on);
+    // A create's reply that comes after its wrapper registered, was
+    // activated and admitted (the create runs beside the worker's other
+    // commands): no edge takes `bound` from Running, but it's the pane's
+    // identity A7 writes, so it fills in the binding its `Registered` made,
+    // for the same pane, and changes nothing else.
+    if let EventBody::Bound { binding: b } = &body
+        && !matches!(a.phase, AttemptPhase::Starting | AttemptPhase::Unknown | AttemptPhase::Stopping)
+        && let Some(row) = cs::binding(tx.conn(), b.binding)?
+        && row.session.is_none()
+        && row.block.as_deref() == Some(b.block.as_str())
+    {
+        cs::set_binding_pane(tx.conn(), b, &crate::time::now_ms())?;
+        return Ok((Disposition::Admitted, None, None));
+    }
     let step = match tr::step(&a.attempt(), &event, Actor::Worker) {
         Ok(st) => st,
         Err(e) => return refused(e.reason.into()),
