@@ -68,6 +68,9 @@ pub struct Settings {
     pub path: Option<String>,
     /// How often the sweep runs.
     pub tick: Duration,
+    /// How long the boot's reconciliation waits for complete coverage
+    /// before it runs anyway (§8.6 step 2).
+    pub boot_wait: Duration,
 }
 
 impl Settings {
@@ -80,6 +83,7 @@ impl Settings {
             socket,
             path: None,
             tick: Duration::from_secs(1),
+            boot_wait: recover::BOOT_WAIT,
         }
     }
 

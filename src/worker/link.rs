@@ -84,6 +84,26 @@ impl Worker {
         })
     }
 
+    /// What this worker can do (§3.6): its Rex, the exec-gated activation
+    /// (§8.3), registered folders only (M1), and no slot limit (§8.2).
+    pub fn capabilities(&self) -> crate::execution::worker::Capabilities {
+        use crate::execution::spec::AgentApp;
+        use crate::execution::worker::{AgentCap, Capabilities, Limits, ProtocolRange, WorkspaceCaps};
+        let agent = |app| AgentCap { app, version: None, hooks: true, models: vec![] };
+        Capabilities {
+            protocol: ProtocolRange { major: PROTOCOL_MAJOR, minor_min: 0, minor_max: crate::execution::wire::PROTOCOL_MINOR },
+            features: ["activation.exec_gate".to_string()].into(),
+            os: if std::env::consts::OS == "macos" { "macos".into() } else { std::env::consts::OS.into() },
+            arch: std::env::consts::ARCH.into(),
+            runtimes: vec![self.rex.capability()],
+            agents: vec![agent(AgentApp::ClaudeCode), agent(AgentApp::Codex), agent(AgentApp::Agy), agent(AgentApp::Pi)],
+            tools: Default::default(),
+            workspace: WorkspaceCaps { folder: true, modes: Default::default(), local_clone: false, bundles: false },
+            limits: Limits { slots: u32::MAX, disk_free_mb: 0, max_bundle_mb: 0 },
+            ephemeral: false,
+        }
+    }
+
     fn register_message(&self, link: &dyn ControlLink) -> Result<Register> {
         let control = link.control();
         let (acked, written) = self.journal(|j| Ok((j.commands_acked(control)?, j.written(control)?)))?;
@@ -94,7 +114,7 @@ impl Worker {
             control,
             principal: Principal::Worker { worker: self.worker, enrollment: link.enrollment() },
             boot: self.boot,
-            capabilities: None,
+            capabilities: Some(self.capabilities()),
             pools: vec![],
             inventory: self.inventory(control)?,
             cursors: Cursors { commands_acked: acked, written },

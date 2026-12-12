@@ -182,7 +182,7 @@ impl Worker {
             }
             // §8.6 step 2: settled at once under complete coverage; under
             // partial coverage, after 30 s at most, and what it can't show stays Unknown.
-            if first && (self.observe.coverage() == Coverage::Complete || booted.elapsed() >= BOOT_WAIT) {
+            if first && (self.observe.coverage() == Coverage::Complete || booted.elapsed() >= self.settings.boot_wait) {
                 self.sweep(Pass::Boot).await;
                 first = false;
             }

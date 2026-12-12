@@ -575,6 +575,27 @@ async fn a_duplicate_wrapper_gets_nothing() {
     same(&v["error"], &pinned(410));
 }
 
+/// A registration for a launch Rex said it didn't create gets 410, its
+/// launch goes void, and its pane is closed: it can't be activated.
+#[tokio::test]
+async fn a_wrapper_rex_never_made_gets_nothing() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let h = Harness::new("nc", json!({ "exec_argv": false }), |_| {}).await;
+    let s = h.start("D-25").await;
+    // Rex said it made nothing (as `rex_refused_create` reads it).
+    h.w.tx(|t| t.set_create(s.binding, 1, &CreateOutcome::NotCreated { why: "Error: no Rex server is running".into() })).unwrap();
+    let r = h.w.register(&super::local::RegisterBody { correlation: s.correlation, block: "block:stray".into(), pid: 4242 }).unwrap();
+    assert_eq!(r.status(), 410);
+    assert_eq!(h.launch(s.binding).void.map(|v| v.reason), Some(ReasonCode::NotCreated));
+    assert!(h.launch(s.binding).registered.is_none());
+    // The register flow from the capabilities' side: what Register says.
+    let caps = h.w.capabilities();
+    assert!(caps.features.contains("activation.exec_gate"));
+    assert_eq!(caps.runtimes[0].instance, "host-m1c", "RuntimeCap::instance is host_id (B5)");
+    assert_eq!(caps.runtimes[0].boot, "rex-boot-1", "RuntimeCap::boot is instance_id (B5)");
+    assert_eq!(caps.runtimes[0].create_idempotency, crate::execution::worker::CreateIdempotency::None, "the Cli backend has no key (§8.4)");
+}
+
 /// A Cancel fences first (S4): a later Offer is declined, and an
 /// unconsumed activation's wrapper is refused; the pane of one that never
 /// started is closed with proof and `Stopped {never_started}` sent (A21).
@@ -1085,4 +1106,30 @@ async fn the_osc_7501_record_is_rexs() {
     if let Some(pid) = world.blocks().first().and_then(|b| b["pid"].as_u64()) {
         kill9(pid as u32);
     }
+}
+
+/// §8.6 step 2: with Rex never read in full, the boot's reconciliation
+/// still runs once its wait is over, and a launch it can't show is
+/// Unknown (`create_uncertain`), never left pending.
+#[tokio::test]
+async fn the_boots_reconciliation_runs_under_partial_coverage_after_its_wait() {
+    let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-wbootwait-{}", random_id().short())));
+    let mut settings = Settings::new(wh_bin(), dir.0.join("w.sock"));
+    settings.boot_wait = Duration::from_millis(200);
+    settings.tick = Duration::from_millis(50);
+    let blind = Arc::new(super::observe::Later::default());
+    let w = Worker::open(&dir.0.join("worker"), settings, blind, super::rex::RexAdapter::open(super::rex::RexSetting::Cli)).unwrap();
+    let (control, a, b) = (ControlId(random_id()), AttemptRef { run: RunId(random_id()), n: 1 }, BindingId(random_id()));
+    w.tx(|t| t.put_launch(control, a, b, 1, 1, CorrelationId(random_id()), None)).unwrap();
+    let run = tokio::spawn({
+        let w = w.clone();
+        async move { w.run().await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(matches!(w.read(|t| t.launch(b, 1)).unwrap().unwrap().create, CreateOutcome::Pending), "inside its wait");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    run.abort();
+    assert!(matches!(w.read(|t| t.launch(b, 1)).unwrap().unwrap().create, CreateOutcome::Unknown { .. }), "after it: Unknown (B5)");
+    let ev = w.journal(|j| j.unacked(control)).unwrap();
+    assert!(ev.iter().any(|e| e.bytes.contains("\"create_uncertain\"")));
 }
