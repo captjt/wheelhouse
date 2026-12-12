@@ -949,6 +949,72 @@ pub fn join(core: &mut Core, block: &str, docket: &str, role: Option<&str>) -> R
     Ok(json!({ "docket": docket, "others": others }))
 }
 
+/// A pane Review or Build opened (S2): its launch is theirs, unchanged, and
+/// its one claim records an attached run in the same commit (A32, §7.2).
+pub struct Opened<'a> {
+    pub docket: &'a str,
+    /// The pane as the claim names it.
+    pub agent: &'a AgentRef,
+    pub created: &'a crate::runtime::Created,
+    /// The pane's folder, absolute.
+    pub cwd: &'a str,
+    /// The protocol's own claim: `source`, `role`, `round`, `agent`.
+    pub claim: Value,
+    /// `review`, `build`.
+    pub origin: &'a str,
+    /// `reviewer` or `checker` with its instance (`review:<repo>#<pr>/r<round>/<name>`,
+    /// `…/check`), or Build's (`build:<docket>/<role>`).
+    pub role: crate::execution::spec::RoleSpec,
+}
+
+/// Review's and Build's one claim of a pane they opened, with its attached
+/// run (origin `review` or `build`, born Running, `activation:
+/// not_required`) and the run's fields on the claim, in one commit (S2,
+/// A32). A run that held the role instance gives it up there (`holds_role
+/// = 0`), and ends when the tracker lets its pane go (B1). A Herdr pane,
+/// an app runs don't know, or a shared docket: the claim alone, as M0
+/// writes it. Track the pane first (`adopt`).
+pub fn claim_opened(core: &mut Core, o: Opened<'_>) -> Result<Option<agent_tx::Attached>> {
+    let app = cs::parse::<crate::execution::spec::AgentApp>(&o.agent.app).ok();
+    let rex = crate::runtime::of(&o.created.block_id) == crate::runtime::Kind::Rex;
+    let (Some(app), true, false) = (app, rex, shared(core, o.docket)) else {
+        core.append(o.docket, "claim", &Who::Hub, None, o.claim)?;
+        return Ok(None);
+    };
+    let principal = format!("controller:{}", o.origin);
+    let instance = rex_instance(&o.created.block_id);
+    let x = agent_tx::Attach {
+        docket: o.docket,
+        origin: o.origin,
+        principal: &principal,
+        role: o.role,
+        app,
+        cwd: o.cwd,
+        instance: &instance,
+        session: &o.created.session_id,
+        window: o.created.window_id.as_deref(),
+        block: &o.created.block_id,
+        label: &o.agent.pane,
+        agent_session: None,
+    };
+    let (attached, _) = core.commit(&[Who::Hub], |tx, s| {
+        let attached = agent_tx::attach(tx, s, &x)?;
+        let mut data = o.claim;
+        if let (Some(a), Some(d)) = (&attached, data.as_object_mut())
+            && let Some(f) = a.fields.as_object()
+        {
+            d.extend(f.clone());
+        }
+        let claim = s.sign(tx, o.docket, "claim", &Who::Hub, None, data, Vec::new())?;
+        tx.append_staged(&claim)?;
+        Ok(attached)
+    })?;
+    if let Some(a) = &attached {
+        say!("runs: {} ({}) is {}", o.created.block_id, o.agent.pane, a.run.alias());
+    }
+    Ok(attached)
+}
+
 /// A role for an attached run (§7.2): its kind, its exclusion key, and
 /// what the claim says.
 fn role_spec(kind: crate::execution::spec::RoleKind, instance: Option<String>, label: Option<String>) -> crate::execution::spec::RoleSpec {

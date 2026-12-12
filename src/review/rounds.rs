@@ -14,6 +14,7 @@ use super::config::Config;
 use super::panes::{self, Place};
 use super::pr::{Pr, Reviewer};
 use super::{github, rules};
+use crate::execution::spec::{RoleKind, RoleSpec};
 use crate::hub::{Shared, Who};
 use crate::record::fold::AgentRef;
 
@@ -696,19 +697,40 @@ fn expect(shared: &Shared, docket: &str, label: &str, role: &str) {
     shared.lock().review.panes.insert(label.to_string(), (docket.to_string(), role.to_string()));
 }
 
+/// Track a pane this round opened on the PR's docket, and claim it once.
+/// The claim's commit records its attached run (docs/fleet-v2.md §7.2,
+/// S2): a reviewer's or the checker's role instance for this round
+/// (`review:<repo>#<pr>/r<round>/<name>`, `…/check`), so a pane opened
+/// again for it gives up the one before.
 #[allow(clippy::too_many_arguments)]
-fn adopt(shared: &Shared, docket: &str, agent: &str, block: &str, label: &str, cwd: &Path, prompt: &str, role: &str, round: i64) {
+fn adopt(shared: &Shared, e: &Pr, docket: &str, agent: &str, created: &panes::Created, label: &str, cwd: &Path, prompt: &str, role: &str, round: i64) {
     let a = AgentRef {
         app: app_of(agent).into(),
         host: "local".into(),
-        block: block.into(),
+        block: created.block_id.clone(),
         rex_session: super::session_name(),
         pane: label.into(),
         cwd: Some(crate::paths::tilde(&cwd.to_string_lossy())),
     };
+    let (kind, who) = match role {
+        "checker" => (RoleKind::Checker, "check".to_string()),
+        _ => (RoleKind::Reviewer, role.strip_suffix(" reviewer").unwrap_or(role).to_string()),
+    };
+    let spec = RoleSpec { kind, instance: Some(format!("review:{}/r{round}/{who}", e.key())), label: Some(role.into()), round: u32::try_from(round).ok() };
     let mut core = shared.lock();
     crate::agents::adopt(&mut core, docket, &a, Some(prompt));
-    let _ = core.append(docket, "claim", &Who::Hub, None, json!({ "source": "wheelhouse", "role": role, "round": round, "agent": a }));
+    let opened = crate::agents::Opened {
+        docket,
+        agent: &a,
+        created,
+        cwd: &cwd.to_string_lossy(),
+        claim: json!({ "source": "wheelhouse", "role": role, "round": round, "agent": a }),
+        origin: "review",
+        role: spec,
+    };
+    if let Err(err) = crate::agents::claim_opened(&mut core, opened) {
+        say!("review: {docket}: {label}'s claim wasn't kept: {err:#}");
+    }
 }
 
 /// A PR's pane: by its block, or by label in the session it opened in.
@@ -783,7 +805,7 @@ async fn open_reviewer(
     expect(shared, docket, &label, &role);
     let since = epoch();
     let created = panes::open(shared, &label, &wt.to_string_lossy(), &l.argv, place).await?;
-    adopt(shared, docket, &r.agent, &created.block_id, &label, &wt, prompt, &role, round);
+    adopt(shared, e, docket, &r.agent, &created, &label, &wt, prompt, &role, round);
     let program = agentcli::program(cfg, &r.agent);
     let block = created.block_id.clone();
     let session = created.session_id.clone();
@@ -1118,7 +1140,7 @@ pub async fn start_checker(shared: &Shared, key: &str) -> Result<()> {
     let since = epoch();
     let created = panes::open(shared, &check_label, &primary.to_string_lossy(), &l.argv, place).await?;
     let prompt = CHECKER_PROMPT.replace("{n}", &round.to_string());
-    adopt(shared, &docket, &cfg.checker, &created.block_id, &check_label, &primary, &prompt, "checker", round);
+    adopt(shared, &e, &docket, &cfg.checker, &created, &check_label, &primary, &prompt, "checker", round);
     let ok = match panes::settled(shared, &created.block_id, Duration::from_secs(120)).await {
         Ok(s) if s == "blocked" => Err(anyhow!("it's waiting on a prompt")),
         Ok(_) => panes::deliver(shared, &created.session_id, &created.block_id, &prompt).await,

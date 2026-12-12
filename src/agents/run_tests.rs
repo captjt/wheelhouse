@@ -332,3 +332,134 @@ fn settle_ends_the_attempt_of_a_pane_that_left_meanwhile() {
     let rel = data_of(&core, &acc.docket).into_iter().rfind(|(k, _)| k == "release").unwrap().1;
     assert_eq!(rel["run"], acc.run.hex().as_str());
 }
+
+/// A pane Review or Build opened, as `review::rounds::adopt` and
+/// `build::steps::open_role` record it: tracked, then its one claim with
+/// its attached run.
+fn opened(core: &mut Core, docket: &str, block: &str, label: &str, origin: &str, role: crate::execution::spec::RoleSpec, claim_role: &str) -> Option<agent_tx::Attached> {
+    let a = AgentRef {
+        app: "claude-code".into(),
+        host: "local".into(),
+        block: block.into(),
+        rex_session: "wheelhouse-review".into(),
+        pane: label.into(),
+        cwd: Some("~/git/api".into()),
+    };
+    let created = crate::runtime::Created { session_id: "session:wh-r".into(), window_id: Some("window:3".into()), block_id: block.into() };
+    adopt(core, docket, &a, Some("Read .tmp/ground-rules.md"));
+    let o = Opened { docket, agent: &a, created: &created, cwd: "/Users/you/git/api", claim: json!({ "source": "wheelhouse", "role": claim_role, "agent": a }), origin, role };
+    claim_opened(core, o).unwrap()
+}
+
+fn role(kind: crate::execution::spec::RoleKind, instance: &str, label: &str) -> crate::execution::spec::RoleSpec {
+    crate::execution::spec::RoleSpec { kind, instance: Some(instance.into()), label: Some(label.into()), round: None }
+}
+
+/// S2, §7.2: Review's reviewer and checker panes are claimed once each,
+/// and each claim's commit records an attached run (`origin: review`, the
+/// round's role instance, born Running, `activation: not_required`). A
+/// close of its pane ends the run through the tracker (B1), and the
+/// Review docket's status stays its protocol's.
+#[test]
+fn reviews_panes_record_one_claim_and_an_attached_run() {
+    use crate::execution::spec::RoleKind;
+    let mut core = at::core();
+    let d = core.open(&Who::Hub, "Review acme/api#3", json!({ "protocol": "review" })).unwrap();
+    let before = core.store.entries(&d).unwrap().len();
+    let r = opened(&mut core, &d, "block:r1", "api-3", "review", role(RoleKind::Reviewer, "review:acme/api#3/r1/claude", "claude reviewer"), "claude reviewer").expect("a run");
+    let c = opened(&mut core, &d, "block:r2", "api-3-check", "review", role(RoleKind::Checker, "review:acme/api#3/r1/check", "checker"), "checker").expect("a run");
+    let e = data_of(&core, &d);
+    assert_eq!(e[before..].iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["claim", "claim"], "one claim each, and nothing else");
+    assert_eq!((e[before].1["role"].as_str(), e[before].1["run"].as_str()), (Some("claude reviewer"), Some(r.run.run_id.hex().as_str())));
+    let conn = core.store.conn();
+    for (x, inst) in [(&r, "review:acme/api#3/r1/claude"), (&c, "review:acme/api#3/r1/check")] {
+        let run = cs::run(conn, x.run.run_id).unwrap().unwrap();
+        assert_eq!((run.origin.as_str(), run.principal.as_str(), run.role_instance.as_deref(), run.status), ("review", "controller:review", Some(inst), RunStatus::Running));
+        let a = cs::attempt(conn, x.attempt).unwrap().unwrap();
+        assert_eq!((a.kind, a.activation), (AttemptKind::Attached, crate::execution::state::ActivationMode::NotRequired));
+    }
+    // Review closes its checker's pane: the tracker ends the run.
+    followed(&mut core);
+    core.mirror.gone.insert("block:r2".into());
+    reconcile(&mut core, ["block:r2".to_string()]);
+    pass(GRACE);
+    tick(&mut core);
+    assert_eq!(end_of(&core, c.attempt), (AttemptPhase::Ended, Some(Outcome::Exited), Some(ReasonCode::PaneClosed)));
+    assert_eq!(attempt(&core, r.attempt).phase, AttemptPhase::Running);
+    assert_eq!(core.store.state(&d).unwrap().unwrap().status, "in_progress", "a Review docket's status is its protocol's");
+}
+
+/// S2, §7.2: Build's label-based close stays; recording the new run gives
+/// up the old run's role (`holds_role = 0`) in the claim's commit, and
+/// the old run ends when the tracker lets its pane go (B1).
+#[test]
+fn builds_new_role_pane_takes_the_role_from_the_old_run() {
+    use crate::execution::spec::RoleKind;
+    let mut core = at::core();
+    let d = core.open(&Who::Hub, "Build ENG-12", json!({ "protocol": "none" })).unwrap();
+    let old = opened(&mut core, &d, "block:b1", "D-1-builder", "build", role(RoleKind::Builder, &format!("build:{d}/builder"), "Build builder"), "Build builder").unwrap();
+    let new = opened(&mut core, &d, "block:b2", "D-1-builder", "build", role(RoleKind::Builder, &format!("build:{d}/builder"), "Build builder"), "Build builder").unwrap();
+    let conn = core.store.conn();
+    let (o, n) = (cs::run(conn, old.run.run_id).unwrap().unwrap(), cs::run(conn, new.run.run_id).unwrap().unwrap());
+    assert_eq!((o.holds_role, o.status), (false, RunStatus::Running), "given up, still running until its pane goes");
+    assert_eq!((n.holds_role, n.principal.as_str()), (true, "controller:build"));
+    assert_eq!(cs::run_holding(conn, &format!("build:{d}/builder")).unwrap().map(|r| r.run_id), Some(new.run.run_id));
+    followed(&mut core);
+    core.mirror.gone.insert("block:b1".into());
+    reconcile(&mut core, ["block:b1".to_string()]);
+    pass(GRACE);
+    tick(&mut core);
+    assert_eq!(end_of(&core, old.attempt), (AttemptPhase::Ended, Some(Outcome::Exited), Some(ReasonCode::PaneClosed)));
+    assert_eq!(attempt(&core, new.attempt).phase, AttemptPhase::Running);
+}
+
+/// V5, §7.3: at boot, `load` tracks the panes of live attached bindings,
+/// Review's included, on their run's docket, without judging them: the
+/// mirror is empty then. Nothing is judged before the follower's first
+/// complete read; after it, a gone pane's grace runs and its release ends
+/// the attempt (A19t).
+#[test]
+fn at_boot_attached_panes_are_tracked_and_judged_only_after_a_full_read() {
+    use crate::execution::spec::RoleKind;
+    let mut core = at::core();
+    let d = core.open(&Who::Hub, "Review acme/api#4", json!({ "protocol": "review" })).unwrap();
+    let r = opened(&mut core, &d, "block:r9", "api-4", "review", role(RoleKind::Reviewer, "review:acme/api#4/r1/claude", "claude reviewer"), "claude reviewer").unwrap();
+    // A restart: the tracker's memory and the mirror are gone.
+    core.agents.by_block.clear();
+    core.mirror = crate::mirror::Mirror::default();
+    load(&mut core).unwrap();
+    assert_eq!(docket_of(&core, "block:r9").as_deref(), Some(d.as_str()), "tracked at boot");
+    for _ in 0..3 {
+        reconcile(&mut core, ["block:r9".to_string()]);
+        pass(GRACE);
+        tick(&mut core);
+    }
+    assert_eq!(attempt(&core, r.attempt).phase, AttemptPhase::Running, "nothing judged before a full read");
+    assert_eq!(docket_of(&core, "block:r9").as_deref(), Some(d.as_str()));
+    // The follower reads Rex in full, and the pane isn't there.
+    followed(&mut core);
+    reconcile(&mut core, ["block:r9".to_string()]);
+    tick(&mut core);
+    assert_eq!(attempt(&core, r.attempt).phase, AttemptPhase::Running, "its grace runs first");
+    pass(GRACE);
+    tick(&mut core);
+    assert_eq!(end_of(&core, r.attempt), (AttemptPhase::Ended, Some(Outcome::Exited), Some(ReasonCode::PaneClosed)));
+}
+
+/// B2, §7.3: after a restart, `load` takes a live binding's docket over a
+/// claim with a session elsewhere (a stray docket a hook opened for it).
+#[test]
+fn at_boot_a_live_binding_wins_over_a_claim_with_a_session() {
+    let mut core = at::core();
+    let (acc, _, _) = at::running(&mut core, "a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8", "block:102");
+    shown(&mut core, "block:102", &acc.docket);
+    hook_at(&mut core, "SessionStart", "block:102", json!({ "session_id": "s-1", "source": "startup" }));
+    // A stray docket claims the same pane with a session, newer.
+    let a = AgentRef { app: "claude-code".into(), host: "local".into(), block: "block:102".into(), ..Default::default() };
+    let stray = core.open(&Who::Hub, "Claude Code in git/api", json!({ "protocol": "agent", "title_source": "pane", "agent": a })).unwrap();
+    core.append(&stray, "claim", &Who::Hub, None, json!({ "session": "s-9", "source": "startup", "agent": a })).unwrap();
+    core.agents.by_block.clear();
+    load(&mut core).unwrap();
+    assert_eq!(docket_of(&core, "block:102").as_deref(), Some(acc.docket.as_str()), "the run's, over {stray}");
+    assert_eq!(core.agents.by_block["block:102"].session.as_deref(), Some("s-1"), "its session, as its docket claims it");
+}
