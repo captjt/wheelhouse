@@ -320,6 +320,7 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
         .arg(dir)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
+        .envs(crate::paths::test_git_env())
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())

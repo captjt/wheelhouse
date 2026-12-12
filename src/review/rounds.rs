@@ -75,6 +75,7 @@ pub(crate) fn ssh_command() -> [String; 2] {
     let cmd = GLOBAL.get_or_init(|| {
         std::process::Command::new("git")
             .args(["config", "--global", "--get", "core.sshCommand"])
+            .envs(crate::paths::test_git_env())
             .stdin(std::process::Stdio::null())
             .output()
             .ok()
@@ -98,6 +99,7 @@ pub(crate) async fn git(dir: &Path, args: &[&str]) -> Result<String> {
         .args(args)
         .env("PATH", github::command_path())
         .env("GIT_TERMINAL_PROMPT", "0")
+        .envs(crate::paths::test_git_env())
         .env_remove("CDPATH")
         .current_dir(crate::paths::home())
         .stdin(std::process::Stdio::null())
@@ -2501,8 +2503,7 @@ esac
             .arg(dir)
             .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
             .args(args)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .envs(crate::paths::test_git_env())
             .output()
             .unwrap();
         assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));

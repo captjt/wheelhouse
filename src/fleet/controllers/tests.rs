@@ -19,6 +19,26 @@ fn view(node: &str, heard: Option<i64>, s: Option<std::result::Result<PeerSaid, 
     View { node: node.into(), name: node.into(), heard, said_at: heard, said: s, asleep_at: None }
 }
 
+/// A config folder of the test's own, with a review config listing one
+/// repo, in place of `~/.config/wheelhouse`. Set while the caller holds
+/// `settings::ENV_LOCK`; put back when the guard drops.
+fn stand_in_config(tag: &str) -> (crate::hub::TestDir, crate::settings::EnvGuard) {
+    let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-ctl-{tag}-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&dir.0);
+    let cfg = dir.0.join("cfg");
+    std::fs::create_dir_all(dir.0.join("api/.git")).unwrap();
+    std::fs::create_dir_all(&cfg).unwrap();
+    let review = cfg.join("review.lua");
+    std::fs::write(&review, format!("return {{ repos = {{ [\"acme/api\"] = {{ checkout = {:?} }} }} }}\n", dir.0.join("api").display().to_string())).unwrap();
+    let env = crate::settings::EnvGuard::set(&[
+        ("WH_CONFIG", Some(&cfg)),
+        ("WH_SETTINGS", Some(&cfg.join("settings.json"))),
+        ("WH_REVIEW_CONFIG", Some(&review)),
+        ("WH_BUILD_CONFIG", Some(&cfg.join("build.lua"))),
+    ]);
+    (dir, env)
+}
+
 // ---- what a peer says ----
 
 /// An older build says nothing of controllers: all off. What's there is
@@ -415,6 +435,9 @@ fn in_a_fleet_builds_intake_waits_to_be_turned_on() {
 fn a_mac_that_yielded_stays_off_until_turned_on_here_again() {
     use crate::fleet::roster::tests::Log;
     use crate::record::Key;
+    // Turning Review on reads its config: the test's own, never yours.
+    let _env_lock = crate::settings::ENV_LOCK.blocking_lock();
+    let (_cfg, _env) = stand_in_config("yielded");
     let mut core = test_core();
     let (log, _) = Log::fleet(&[("mbp", "owner", &Key::generate("owner"))]);
     core.link.roster = Some(log.roster.clone());

@@ -40,12 +40,12 @@ pub fn session_name() -> String {
 /// Worktrees, bundled guides, the draft format: `$WH_REVIEW_DATA`, or
 /// `~/.local/share/wheelhouse/review`.
 pub fn data_dir() -> PathBuf {
-    std::env::var_os("WH_REVIEW_DATA").map(PathBuf::from).unwrap_or_else(|| crate::paths::home().join(".local/share/wheelhouse/review"))
+    std::env::var_os("WH_REVIEW_DATA").map(PathBuf::from).unwrap_or_else(|| crate::paths::wh_home().join(".local/share/wheelhouse/review"))
 }
 
 /// Shared caches the agents write to (Cargo's, so far).
 pub fn cache_dir() -> PathBuf {
-    std::env::var_os("WH_REVIEW_CACHE").map(PathBuf::from).unwrap_or_else(|| crate::paths::home().join(".cache/wheelhouse"))
+    std::env::var_os("WH_REVIEW_CACHE").map(PathBuf::from).unwrap_or_else(|| crate::paths::wh_home().join(".cache/wheelhouse"))
 }
 
 /// The first part of `path`, from its `.tmp` folder down, that's a symbolic
@@ -417,7 +417,7 @@ pub fn event(core: &mut Core, p: &Pr, kind: &str, data: Value, who: &Who) -> Res
 // ---- Moving over from rex-reviewer ----
 
 pub fn rex_reviewer_state_dir() -> PathBuf {
-    std::env::var_os("REX_REVIEWER_STATE_DIR").map(PathBuf::from).unwrap_or_else(|| crate::paths::home().join(".local/state/rex-reviewer"))
+    std::env::var_os("REX_REVIEWER_STATE_DIR").map(PathBuf::from).unwrap_or_else(|| crate::paths::wh_home().join(".local/state/rex-reviewer"))
 }
 
 /// Whether rex-reviewer's watcher has run lately (it steps at least every

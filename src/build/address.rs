@@ -687,6 +687,7 @@ pub fn ask_push(shared: &Shared, t: &mut Task) -> Result<()> {
         .args(crate::review::rounds::ssh_command())
         .args(["log", "--oneline", &format!("{from}..HEAD")])
         .env("PATH", github::command_path())
+        .envs(crate::paths::test_git_env())
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
         .unwrap_or_default();

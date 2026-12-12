@@ -1185,6 +1185,7 @@ fn ask_open(shared: &Shared, t: &mut Task, failed: Option<&str>) -> Result<()> {
         .args(crate::review::rounds::ssh_command())
         .args(["log", "--oneline", &format!("{}..HEAD", t.base_head.clone().unwrap_or_default())])
         .env("PATH", github::command_path())
+        .envs(crate::paths::test_git_env())
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
         .unwrap_or_default();
