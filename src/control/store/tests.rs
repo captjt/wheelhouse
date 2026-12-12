@@ -215,9 +215,9 @@ fn the_checks_hold_an_attempt_to_its_kind() {
     raw(1, "not_required", "basic", None, None).unwrap();
     raw(2, "required", "remote", Some("o2"), Some("git:x")).unwrap();
     check(c.execute("UPDATE exec_attempts SET held = 1, outcome = 'exited' WHERE run_id = ?1 AND n = 1", [rid(1).hex()]), "held only once ended lost");
-    // §5.2's check reads `outcome = 'lost'`, which a NULL outcome passes
-    // (SQLite takes a NULL check as met): only `mark_lost` sets `held`, and
-    // it sets the outcome in the same write. Named in the report for the lead.
+    // A NULL outcome isn't `lost` either: the check reads `outcome IS
+    // 'lost'`, since SQLite takes a NULL check as met (review round 1).
+    check(c.execute("UPDATE exec_attempts SET held = 1, outcome = NULL WHERE run_id = ?1 AND n = 1", [rid(1).hex()]), "held with no outcome");
     c.execute("UPDATE exec_attempts SET held = 1, outcome = 'lost' WHERE run_id = ?1 AND n = 1", [rid(1).hex()]).unwrap();
     check(
         c.execute(

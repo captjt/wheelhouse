@@ -81,7 +81,7 @@ CREATE TABLE exec_attempts (
   CHECK (worker_id IS NOT NULL OR (provider_id IS NOT NULL AND phase IN ('offered', 'ended'))),
   CHECK ((activation = 'required') = (offer_id IS NOT NULL AND workspace_key IS NOT NULL)),  -- N7
   CHECK ((activation = 'required') = (kind IN ('remote', 'embedded'))),  -- M1-A r1
-  CHECK (held = 0 OR (phase = 'ended' AND outcome = 'lost'))             -- V8
+  CHECK (held = 0 OR (phase = 'ended' AND outcome IS 'lost'))            -- V8
 );
 CREATE TABLE exec_audit (    -- owner actions on workers, providers and invites
   at TEXT NOT NULL,
