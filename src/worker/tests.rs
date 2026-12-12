@@ -1017,3 +1017,60 @@ fn a_tick_waits_out_the_grace_and_a_restart_does_not() {
     let intent = launch(CreateOutcome::Pending, None, None);
     assert_eq!(judge(&intent, &facts(Seen::Unknown, None, true, BootId(random_id())), Pass::Tick), Step::Keep(None), "absence is proved only by a full pass");
 }
+
+/// B5, N4: the wrapper's bytes are the ones captured from Rex 1.0.1
+/// (`tests/fixtures/execution/v1/rex/osc-7501.json`); Rex's answer reads
+/// into the mirror as a wrapper's record that's never the pane's app, its
+/// owner the foreground process; and fake-rex makes the same record from
+/// the same bytes.
+#[tokio::test]
+async fn the_osc_7501_record_is_rexs() {
+    let fx: Value = serde_json::from_str(&std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/execution/v1/rex/osc-7501.json")).unwrap()).unwrap();
+    let c = fx["correlation"].as_str().unwrap();
+    assert_eq!(super::wrapper::report(c), fx["report"].as_str().unwrap(), "the wrapper writes the captured bytes");
+    assert_eq!(super::wrapper::CLEAR, fx["clear"].as_str().unwrap());
+    assert_eq!(fx["clear_check"]["after"]["records"], json!([]), "Rex dropped the record on the clear");
+    // Rex's answer, as the mirror keeps it.
+    let rec: crate::mirror::Record = serde_json::from_value(fx["wrapper"]["program_status"]["records"][0].clone()).unwrap();
+    assert!(rec.is_wrapper() && rec.title.as_deref() == Some(c));
+    let fg = &fx["wrapper"]["process"]["foreground"];
+    let owner = rec.owner.clone().unwrap();
+    assert_eq!((json!(owner.pid), json!(owner.name)), (fg["pid"].clone(), fg["name"].clone()), "its owner is the foreground process");
+    let mut m = crate::mirror::Mirror::default();
+    m.apply_pane_status("s", "b", vec![rec.clone()], Some(&fx["wrapper"]["process"]), None);
+    assert!(!m.panes["b"].is_agent() && m.panes["b"].app().is_none());
+    let view = PaneView { process: Some("wh".into()), pid: Some(owner.pid), records: vec![rec.clone()], ..Default::default() };
+    assert!(view.runs("wh", owner.pid) && view.wrapper_record(c).is_some());
+    // fake-rex, from the same bytes.
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-wosc-{}", random_id().short())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let bytes = dir.0.join("report.bin");
+    std::fs::write(&bytes, fx["report"].as_str().unwrap()).unwrap();
+    let world = World(dir.0.join("world.json"));
+    std::fs::write(&world.0, json!({ "sessions": [], "exec_argv": true }).to_string()).unwrap();
+    let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/fake-rex");
+    let out = std::process::Command::new(&fake)
+        .env("WH_WORLD", &world.0)
+        .args(["new", "wheelhouse", "-c", "/", "--window", "osc", "--json", "--", "/bin/sh", "-c", &format!("cat {}; exec sleep 5", bytes.display())])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let mut made = None;
+    for _ in 0..100 {
+        made = world.blocks().first().and_then(|b| b["records"].as_array().and_then(|r| r.first().cloned()));
+        if made.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let made = made.expect("fake-rex keeps the record");
+    let want = &fx["wrapper"]["program_status"]["records"][0];
+    for k in ["id", "state", "app", "effective_app", "title", "msg"] {
+        assert_eq!(made[k], want[k], "{k}");
+    }
+    assert!(made["owner"]["pid"].is_u64() && made["owner"]["name"].is_string());
+    if let Some(pid) = world.blocks().first().and_then(|b| b["pid"].as_u64()) {
+        kill9(pid as u32);
+    }
+}

@@ -1,0 +1,56 @@
+{
+  "about": "The wrapper's OSC 7501 record (docs/fleet-v2.md \u00a78.3, B5, N4), captured from Rex 1.0.1 (commit fd6318a) on 2026-12-12 in a scratch session made for it and killed after. `report` is the exact bytes `wh __activate --correlation <correlation>` writes to its pane; `clear` is what it writes before its exec. `wrapper` is what Rex then answered for the wrapper's own pane (program_status, and the process call's foreground, cut to its pid and name); `clear_check` is a second pane that wrote `report`, then `clear`, read before and after. scripts/fake-rex makes the same record from the same bytes.",
+  "rex": "1.0.1",
+  "correlation": "c0441e1a7f3b5d9e2a4c6e8f0b2d4f6a",
+  "report": "\u001b]7501;state=working:id=wh:app=wh:title=YzA0NDFlMWE3ZjNiNWQ5ZTJhNGM2ZThmMGIyZDRmNmE=:msg=V2FpdGluZyBmb3IgV2hlZWxob3VzZSB0byBzdGFydCB0aGlzIGFnZW50\u001b\\",
+  "report_hex": "1b5d373530313b73746174653d776f726b696e673a69643d77683a6170703d77683a7469746c653d597a41304e44466c4d5745335a6a4e694e5751355a544a684e474d325a54686d4d4749795a44526d4e6d453d3a6d73673d5632467064476c755a79426d623349675632686c5a57786f6233567a5a5342306279427a644746796443423061476c7a4947466e5a5735301b5c",
+  "clear": "\u001b]7501;state=clear:id=wh\u001b\\",
+  "clear_hex": "1b5d373530313b73746174653d636c6561723a69643d77681b5c",
+  "wrapper": {
+    "program_status": {
+      "records": [
+        {
+          "id": "wh",
+          "state": "working",
+          "app": "wh",
+          "effective_app": "wh",
+          "title": "c0441e1a7f3b5d9e2a4c6e8f0b2d4f6a",
+          "msg": "Waiting for Wheelhouse to start this agent",
+          "updated_at": "2026-12-12T13:38:59.203836-05:00",
+          "owner": {
+            "pid": 99109,
+            "name": "wh"
+          }
+        }
+      ]
+    },
+    "process": {
+      "foreground": {
+        "pid": 99109,
+        "name": "wh"
+      }
+    }
+  },
+  "clear_check": {
+    "before": {
+      "records": [
+        {
+          "id": "wh",
+          "state": "working",
+          "app": "wh",
+          "effective_app": "wh",
+          "title": "c0441e1a7f3b5d9e2a4c6e8f0b2d4f6a",
+          "msg": "Waiting for Wheelhouse to start this agent",
+          "updated_at": "2026-12-12T13:39:08.051406-05:00",
+          "owner": {
+            "pid": 38331,
+            "name": "bash"
+          }
+        }
+      ]
+    },
+    "after": {
+      "records": []
+    }
+  }
+}

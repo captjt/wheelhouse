@@ -173,7 +173,7 @@ monitor() { # session block pid tty
              map(select((.id // "") != ($p.id // "")))
              + [{state: $p.state, updated_at: $at, owner: {pid: $pid, name: $n}}
                 + (if $p.id then {id: $p.id} else {} end)
-                + (if $p.app then {app: $p.app} else {} end)
+                + (if $p.app then {app: $p.app, effective_app: $p.app} else {} end)
                 + (if $p.kind then {kind: $p.kind} else {} end)
                 + (if $p.title then {title: ($p.title | @base64d)} else {} end)
                 + (if $p.msg then {msg: ($p.msg | @base64d)} else {} end)]
