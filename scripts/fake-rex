@@ -39,7 +39,8 @@
 # program status reports it writes become its records, as Rex keeps them
 # (a "clear" report removes one). When the process exits the pane closes,
 # as Rex closes a terminal whose command ended, unless "keep_open": true
-# leaves a shell in it. "drop_create_reply": true makes the pane (and runs
+# leaves a shell in it, with a pid above any real one (1000000 + the
+# program's), so nothing ever signals it. "drop_create_reply": true makes the pane (and runs
 # its argv) and then loses the reply, as a connection that drops after
 # the request went in. server.status says the server's "instance_id"
 # (a new one is a Rex restart). Each of "hosts" is another Rex server, reached with -S:
@@ -117,13 +118,15 @@ before_open() {
     sleep "$delay"
   fi
 }
-# Its reply, once it's open: as asked, or one that doesn't read, or none.
+# Its reply, once it's open: as asked, or one that doesn't read, or none;
+# held first while "hold_reply" stays true, then lost with "drop_create_reply".
 open_reply() { # json
   local i=0
   while [ "$(q '$w.hold_reply // false')" = true ] && [ $i -lt 600 ]; do
     sleep 0.1
     i=$((i + 1))
   done
+  drop_reply
   case "$(q '$w.open_reply // ""' | jq -r .)" in
     bad) echo '{"session_id": "trunc' ;;
     lost) echo 'Error: stream response "control-1" failed: connection lost' >&2; exit 1 ;;
@@ -193,7 +196,7 @@ monitor() { # session block pid tty
     if [ -z "$name" ]; then
       if [ "$(q '$w.keep_open // false')" = true ]; then
         edit '(.sessions[] | select(.session_id == $s) | .windows[].blocks[] | select(.block_id == $b)) |=
-          (.process = "zsh" | del(.pid) | .records = [(.records // [])[] | select(.state != "working" and .state != "blocked")])' --arg s "$sid" --arg b "$b"
+          (.process = "zsh" | .pid = $shell | .records = [(.records // [])[] | select(.state != "working" and .state != "blocked")])' --arg s "$sid" --arg b "$b" --argjson shell "$((1000000 + pid))"
       else
         edit '(.sessions[] | select(.session_id == $s) | .windows) |= [.[] | .blocks |= [.[] | select(.block_id != $b)] | select(.blocks | length > 0)]' --arg s "$sid" --arg b "$b"
       fi
@@ -314,7 +317,6 @@ case "${1:-}" in
     edit '.sessions += [{session_id: $s, label: $n, windows: [{window_id: $wi, label: $l, blocks: [$p]}]}]' \
       --arg s "$sid" --arg n "$name" --arg wi "$wid" --arg l "$label" --argjson p "$pane"
     [ "$(q '$w.exec_argv // false')" = true ] && follow_argv "$sid" "$bid"
-    drop_reply
     open_reply "$(jq -nc --arg s "$sid" --arg wi "$wid" --arg b "$bid" '{session_id: $s, initial_windows: [{window_id: $wi, block_ids: [$b]}]}')"
     ;;
   run)
@@ -346,7 +348,6 @@ case "${1:-}" in
         --arg s "$sid" --arg wi "$wid" --arg l "$label" --argjson p "$pane"
     fi
     [ "$(q '$w.exec_argv // false')" = true ] && follow_argv "$sid" "$bid"
-    drop_reply
     open_reply "$(jq -nc --arg wi "$wid" --arg b "$bid" '{window_id: $wi, block_ids: [$b]}')"
     ;;
   window)
@@ -421,6 +422,12 @@ case "${1:-}" in
       close)
         # block close -s SESSION BLOCK: the pane goes, and an empty window
         # with it; a program it really runs is ended, as Rex hangs it up.
+        # The next "fail_close" closes fail, the pane staying.
+        if [ "$(q '$w.fail_close // 0')" != 0 ]; then
+          edit '.fail_close -= 1'
+          echo "Error: block close: the pane didn't close" >&2
+          exit 1
+        fi
         pid=$(block "$4" "$5" '.pid // empty')
         [ -z "$pid" ] || kill -HUP "$pid" 2>/dev/null || true
         edit '(.sessions[] | select(.session_id == $s) | .windows) |= [.[] | .blocks |= [.[] | select(.block_id != $b)] | select(.blocks | length > 0)]' \
