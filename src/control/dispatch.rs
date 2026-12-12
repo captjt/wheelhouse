@@ -156,9 +156,21 @@ pub struct Runs {
     why: HashMap<RunId, String>,
     /// Dockets with a run held for its pen (S8): a change on one wakes the loop.
     held: BTreeSet<String>,
+    /// The embedded worker's link registered on this boot: until it has,
+    /// starts take the legacy path (D1-3).
+    linked: bool,
 }
 
 impl Runs {
+    /// Whether the embedded worker's link has registered on this boot.
+    pub fn linked(&self) -> bool {
+        self.linked
+    }
+
+    pub(crate) fn set_linked(&mut self) {
+        self.linked = true;
+    }
+
     /// The embedded worker's ID, once there's one.
     pub fn embedded(&self) -> Option<WorkerId> {
         self.worker.as_ref().map(|w| w.worker)
@@ -268,6 +280,20 @@ pub fn submit_in(
 ) -> Result<Accepted, ApiError> {
     #[cfg(test)]
     tests::SUBMITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // A replay of a request already accepted gets its first answer (or its
+    // conflict) from accept, whatever has changed since (D1-8).
+    let principal = by.principal();
+    let seen: bool = core
+        .store
+        .conn()
+        .query_row("SELECT EXISTS (SELECT 1 FROM exec_requests WHERE principal = ?1 AND request_id = ?2)", params![principal, request.hex()], |r| r.get(0))
+        .map_err(|e| unavailable("read its requests", &e.into()))?;
+    if seen {
+        let sub = Submission { principal, request_id: request, spec, supersede, origin: origin.word().into(), policy: cs::Policy::default() };
+        let acc = accept::submit_in(core, &sub)?;
+        core.runs.changed(acc.run);
+        return Ok(acc);
+    }
     // A shared docket stays outside the run model (§6.4, N9).
     if let Target::Docket { docket } = &spec.target
         && core.team.as_ref().is_some_and(|t| t.shares(docket) || t.aliases.contains_key(docket))

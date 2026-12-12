@@ -175,13 +175,26 @@ async fn register_answers_welcome_with_a_verdict_for_each_attempt() {
         crate::control::dispatch::Cancel { expected_revision: None, pane: crate::control::dispatch::Pane::Close, reason: None, command: None },
     )
     .unwrap();
+    // An attempt the control plane ended (a keep-pane cancel): it holds nothing now.
+    let (gone, done, _) = {
+        let mut core = shared.lock();
+        running(&mut core, "6b1f0e2d3c4a59687a6b5c4d3e2f1a0b", "block:93")
+    };
+    crate::control::dispatch::cancel(
+        &shared,
+        &crate::control::dispatch::Submitter::Owner,
+        gone.run,
+        crate::control::dispatch::Cancel { expected_revision: None, pane: crate::control::dispatch::Pane::Keep, reason: None, command: None },
+    )
+    .unwrap();
     let l = link(&shared);
     let stranger = AttemptRef { run: RunId(cs::new_id()), n: 1 };
     let written = vec![StreamCursor { stream: Stream::Attempt { attempt: me }, seq: 99 }];
-    let w = l.register(register(&l, &[me, other, stranger], written)).await.unwrap();
+    let w = l.register(register(&l, &[me, other, stranger, done], written)).await.unwrap();
     assert_eq!((w.header.connection, w.header.control, w.header.principal), (1, l.control, crate::control::admit::tests::principal()));
     let verdict = |a: AttemptRef| w.resume.iter().find(|v| v.attempt == a).map(|v| v.verdict);
     assert_eq!((verdict(me), verdict(other), verdict(stranger)), (Some(Verdict::Continue), Some(Verdict::Stop), Some(Verdict::Void)));
+    assert_eq!(verdict(done), Some(Verdict::Void), "D1-6: an attempt that ended is no longer held: void, as §10.4 says");
     assert_eq!(w.acks, [StreamCursor { stream: Stream::Attempt { attempt: me }, seq: 4 }], "what's committed, not what it wrote");
     let core = shared.lock();
     let rt: String = core.store.conn().query_row("SELECT worker_id FROM exec_runtimes WHERE instance = 'host-studio'", [], |r| r.get(0)).unwrap();

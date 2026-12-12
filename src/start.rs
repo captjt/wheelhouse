@@ -561,18 +561,28 @@ pub(crate) async fn request_within(
 ) -> std::result::Result<Value, Answer> {
     use crate::control::dispatch::{self, Origin, PolicyInput, Submitter};
     use crate::execution::codes::ErrorCode;
-    program(&b.app).map_err(|e| Answer::coded("invalid_spec", format!("{e:#}")))?;
+    // The answer's deadline counts from the request, not from accept, so
+    // a 502 always lands inside the client's own 45 s (D1-4).
+    let deadline = tokio::time::Instant::now() + wait;
+    let (bin, _) = program(&b.app).map_err(|e| Answer::coded("invalid_spec", format!("{e:#}")))?;
     let host = Host::parse(b.host.as_deref().unwrap_or("")).map_err(|e| Answer::coded("invalid_spec", format!("{e:#}")))?;
-    let docket = b.docket.as_deref().map(str::trim).filter(|d| !d.is_empty());
-    // Outside the run model (§7.2, N9): Herdr, a shared docket, and a hub
-    // with no worker, which runs as it did before M1.
+    // As M0 took it: an empty docket is refused as one that isn't there.
+    let docket = b.docket.as_deref();
+    // Outside the run model (§7.2, N9): Herdr, a shared docket; and, as the
+    // hub ran before M1, a hub whose worker isn't there or whose link hasn't
+    // registered yet (its boot pass, D1-3).
     let herdr_here = host == Host::Local && crate::runtime::spawn_kind() == crate::runtime::Kind::Herdr;
     let outside = {
         let core = shared.lock();
+        let unlinked = core.runs.worker.is_some() && !core.runs.linked();
+        if unlinked {
+            say!("runs: the worker's link hasn't registered yet: this start takes M0's path");
+        }
         matches!(host, Host::Herdr(_))
             || herdr_here
             || docket.is_some_and(|d| core.team.as_ref().is_some_and(|t| t.shares(d) || t.aliases.contains_key(d)))
             || core.runs.worker.is_none()
+            || unlinked
     };
     if outside {
         return legacy(shared, &b.app, &b.cwd, b.prompt.as_deref(), b.title.as_deref(), docket, b.host.as_deref()).await.map_err(Answer::plain);
@@ -609,7 +619,7 @@ pub(crate) async fn request_within(
             cwd
         }
         remote => {
-            let abs = crate::hosts::resolve(remote, &b.cwd).await.map_err(Answer::plain)?;
+            let abs = crate::hosts::resolve(remote, &b.cwd).await.map_err(|e| Answer::coded("invalid_spec", format!("{e:#}")))?;
             if let Some(id) = host_id(remote).await {
                 hosts.insert(remote.id(), id);
             }
@@ -629,9 +639,35 @@ pub(crate) async fn request_within(
         let ticket = core.starting.begin(&acc.docket);
         (acc, ticket)
     };
-    let bound = dispatch::until_bound(shared, acc.run, wait).await;
+    let bound = dispatch::until_bound(shared, acc.run, deadline.saturating_duration_since(tokio::time::Instant::now())).await;
     let mut core = shared.lock();
     drop(ticket);
+    answer(&mut core, &acc, request, &host, bin, wait, bound)
+}
+
+/// The route's answer, built under the lock it reads under: a pane bound
+/// a moment ago is read again here, so a cancel that committed in between
+/// isn't answered as a running pane (D1-5).
+fn answer(
+    core: &mut crate::hub::Core,
+    acc: &crate::control::accept::Accepted,
+    request: crate::execution::ids::RequestId,
+    host: &Host,
+    bin: &str,
+    wait: std::time::Duration,
+    bound: crate::control::dispatch::Bound,
+) -> std::result::Result<Value, Answer> {
+    use crate::control::dispatch::{self, Bound};
+    let bound = match bound {
+        Bound::Running { .. } => match dispatch::bound_now(core.store.conn(), acc.run) {
+            Ok(Some(now)) => now,
+            Ok(None) | Err(_) => match crate::control::store::run(core.store.conn(), acc.run) {
+                Ok(Some(r)) => Bound::Waiting { status: r.status, queue: None },
+                _ => Bound::Unknown { reason: crate::execution::codes::ReasonCode::Other },
+            },
+        },
+        other => other,
+    };
     let ids = |mut v: Value| {
         v["docket"] = Value::String(acc.docket.clone());
         v["run"] = Value::String(acc.run.hex());
@@ -639,35 +675,40 @@ pub(crate) async fn request_within(
         v
     };
     let unknown = |error: String| Answer { status: 502, body: ids(json!({ "error": error, "code": "outcome_unknown", "alias": acc.alias })) };
+    // What Rex or the worker said, in M0's words for a create on this Mac:
+    // `starting claude in Rex on this Mac: …` (D1-8).
+    let why = |core: &mut crate::hub::Core| -> Option<String> {
+        core.runs.take_why(acc.run).or_else(|| worker_said(core, acc.run).map(|w| format!("starting {bin} in Rex on {}: {w}", crate::hosts::host_name(host))))
+    };
     match bound {
-        dispatch::Bound::Running { binding, created } => {
+        Bound::Running { binding, created } => {
             let others = core
                 .store
                 .state(&acc.docket)
                 .ok()
                 .flatten()
-                .map_or(0, |st| st.agents_on().filter(|a| a.agent.block != created.block_id && agents::live(&core, &a.agent.block).is_some()).count());
+                .map_or(0, |st| st.agents_on().filter(|a| a.agent.block != created.block_id && agents::live(core, &a.agent.block).is_some()).count());
             Ok(ids(json!({ "block": created.block_id, "pane": format!("{SESSION}/{}", binding.label), "others": others, "attempt": binding.attempt.n })))
         }
-        dispatch::Bound::Ended(end) => {
-            let why = core
-                .runs
-                .take_why(acc.run)
-                .or_else(|| worker_said(&core, acc.run))
-                .unwrap_or_else(|| format!("its agent didn't start ({})", crate::control::store::word(&end.reason).replace('_', " ")));
+        Bound::Ended(end) => {
+            let why = why(core).unwrap_or_else(|| format!("its agent didn't start ({})", crate::control::store::word(&end.reason).replace('_', " ")));
             Err(Answer { status: 400, body: ids(json!({ "error": why, "code": crate::control::store::word(&end.reason) })) })
         }
-        dispatch::Bound::Unknown { .. } => {
-            let why = core.runs.take_why(acc.run).or_else(|| worker_said(&core, acc.run)).unwrap_or_else(|| "the runtime didn't say whether it opened the pane".into());
+        Bound::Unknown { .. } => {
+            let why = why(core).unwrap_or_else(|| "the runtime didn't say whether it opened the pane".into());
             Err(unknown(format!("{} stays open: its agent may have started: {why}. Look before starting another: wh run show {}", acc.docket, acc.alias)))
         }
-        dispatch::Bound::Waiting { status, .. } => Err(unknown(format!(
-            "{}'s agent wasn't running in {} s ({}): it may still start. Look before starting another: wh run show {}",
-            acc.docket,
-            wait.as_secs(),
-            crate::control::store::word(&status),
-            acc.alias
-        ))),
+        // The reason too, when one is known (a create that didn't go on the record, D1-7).
+        Bound::Waiting { status, .. } => {
+            let why = why(core).map(|w| format!(" ({w})")).unwrap_or_default();
+            Err(unknown(format!(
+                "{}'s agent wasn't running in {} s ({}){why}: it may still start. Look before starting another: wh run show {}",
+                acc.docket,
+                wait.as_secs(),
+                crate::control::store::word(&status),
+                acc.alias
+            )))
+        }
     }
 }
 
@@ -1788,6 +1829,53 @@ mod tests {
             let ends = crate::control::admit::tests::entries(&core, &acc.docket).into_iter().filter(|e| e.data["event"] == "ended").count();
             assert_eq!(ends, 1);
             assert!(cs::binding_of(core.store.conn(), a.attempt_ref()).unwrap().is_none(), "no pane was made");
+        }
+    }
+
+    // ==== Review m1-d1 r1, D1-5 and D1-7: the route's answer
+
+    mod answers {
+        use super::*;
+        use crate::control::dispatch::{self, Bound, Cancel, Pane, Submitter};
+        use crate::execution::ids::RequestId;
+
+        /// D1-5: a pane bound a moment ago, whose run a cancel ended before
+        /// the answer was built, isn't answered as a running pane: the
+        /// answer reads the run again under its own lock.
+        #[test]
+        fn a_cancel_before_the_answer_isnt_a_running_pane() {
+            let mut core = crate::control::admit::tests::core();
+            let (acc, _, _) = crate::control::admit::tests::running(&mut core, "d799ea38df6c4621924c0e6580551bf0", "block:91");
+            let bound = dispatch::bound_now(core.store.conn(), acc.run).unwrap().unwrap();
+            assert!(matches!(bound, Bound::Running { .. }));
+            let shared = Shared::new(core);
+            dispatch::cancel(&shared, &Submitter::Owner, acc.run, Cancel { expected_revision: None, pane: Pane::Keep, reason: None, command: None }).unwrap();
+            let mut core = shared.lock();
+            let e = answer(&mut core, &acc, RequestId(crate::control::store::new_id()), &Host::Local, "claude", START_WAIT, bound).unwrap_err();
+            assert_eq!((e.status, e.body["code"].as_str()), (400, Some("canceled_by_owner")), "{}", e.body);
+        }
+
+        /// D1-7: a start still waiting when the time's up says why, when a
+        /// reason is known (a basic create whose pane didn't go on the record).
+        #[test]
+        fn a_waiting_answer_says_why() {
+            let mut core = crate::control::admit::tests::core();
+            let acc =
+                crate::control::accept::submit_in(&mut core, &crate::control::admit::tests::submission(crate::control::admit::tests::spec_a(), "d799ea38df6c4621924c0e6580551bf0"))
+                    .unwrap();
+            core.runs.set_why(acc.run, "D-1's agent started in wheelhouse/D-1 on rex:mini, but it isn't on D-1".into());
+            let e = answer(
+                &mut core,
+                &acc,
+                RequestId(crate::control::store::new_id()),
+                &Host::Local,
+                "claude",
+                START_WAIT,
+                Bound::Waiting { status: crate::execution::state::RunStatus::Starting, queue: None },
+            )
+            .unwrap_err();
+            assert_eq!(e.status, 502);
+            assert!(e.body["error"].as_str().unwrap().contains("but it isn't on D-1"), "{}", e.body);
         }
     }
 }

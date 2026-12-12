@@ -111,6 +111,15 @@ impl Drop for Scratch {
 
 impl Scratch {
     pub(crate) async fn new(tag: &str, world: Value) -> Scratch {
+        let h = Scratch::unlinked(tag, world).await;
+        let mut h = h;
+        h.tasks.push(tokio::spawn(crate::control::embedded::run(h.shared.clone())));
+        h.until("the worker's link registers", || h.shared.lock().runs.linked()).await;
+        h
+    }
+
+    /// As `new`, with the worker's link never started: it never registers.
+    pub(crate) async fn unlinked(tag: &str, world: Value) -> Scratch {
         let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-d1{tag}-{}", cs::new_id().short())));
         let work = dir.0.join("work");
         let bin = dir.0.join("bin");
@@ -156,7 +165,6 @@ impl Scratch {
         let w = h.w.clone();
         h.tasks.push(tokio::spawn(async move { w.run().await }));
         h.tasks.push(tokio::spawn(super::run(h.shared.clone())));
-        h.tasks.push(tokio::spawn(crate::control::embedded::run(h.shared.clone())));
         h
     }
 
@@ -289,6 +297,7 @@ async fn a_start_rex_wont_make_is_400_with_rexs_words() {
     let (status, v) = h.post_start(json!({ "app": "claude", "cwd": h.work, "prompt": "Never made" }), None).await;
     assert_eq!((status, v["code"].as_str()), (400, Some("not_created")), "{v}");
     assert!(v["error"].as_str().unwrap().contains("no Rex server is running"), "{v}");
+    assert!(v["error"].as_str().unwrap().starts_with("starting claude in Rex on this Mac: "), "M0's words: {v}");
     let d = v["docket"].as_str().unwrap();
     let core = h.shared.lock();
     assert_eq!(core.store.state(d).unwrap().unwrap().status, "dropped");
@@ -346,6 +355,95 @@ async fn five_starts_on_a_slow_rex_bind_together() {
     }
     assert!(took < Duration::from_secs(20), "five starts took {took:?}: their creates waited on each other");
     assert_eq!(h.world.blocks(None).len(), 5);
+}
+
+/// D1-3 (review m1-d1 r1): until the embedded worker's link registers (its
+/// boot pass can take 30 s), a start takes M0's path, exactly as before M1:
+/// M0's pane, and no run.
+#[tokio::test]
+async fn a_start_before_the_worker_registers_answers_as_m0() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let h = Scratch::unlinked("unlinked", json!({ "exec_argv": false })).await;
+    assert!(!h.shared.lock().runs.linked());
+    let (status, v) = h.post_start(json!({ "app": "claude", "cwd": h.work, "prompt": "Before the link" }), None).await;
+    assert_eq!(status, 200, "{v}");
+    assert!(v.get("run").is_none(), "M0's answer: {v}");
+    let panes = h.world.blocks(None);
+    assert_eq!(panes.len(), 1);
+    assert_eq!(panes[0]["argv"][0], "env", "M0's argv, no wrapper: {}", panes[0]["argv"]);
+    assert_eq!(h.runs(), 0);
+    // D1-8 on this path too: a blank docket is refused as M0 refused it.
+    let (status, v) = h.post_start(json!({ "app": "claude", "cwd": h.work, "docket": " ", "prompt": "x" }), None).await;
+    assert_eq!(status, 400, "{v}");
+    assert_eq!(v["error"], "no docket  ", "M0's words");
+}
+
+/// D1-4: the start's deadline counts from the request, not from accept:
+/// with the checks before accept taking 2 s (a slow `rex hosts list`), a
+/// start that never binds still answers 502 inside its wait.
+#[tokio::test]
+async fn the_answers_deadline_counts_from_the_request() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let h =
+        Scratch::new("deadline", json!({ "hosts": { "mac": { "this_machine": true, "sessions": [] }, "mini": { "home": "/srv", "sessions": [], "host_id": "host-mini" } } })).await;
+    h.until("mini is followed", || h.shared.lock().mirror.host_links.get("mini").is_some_and(|l| l.connected)).await;
+    h.world.edit(|v| {
+        v["hosts_delay"] = json!(2);
+        v["hosts"]["mini"]["hold_reply"] = json!(true);
+    });
+    let b = crate::control::normalize::Legacy { app: "claude".into(), cwd: "/srv/app".into(), host: Some("rex:mini".into()), prompt: Some("Held".into()), ..Default::default() };
+    let t = std::time::Instant::now();
+    let e = crate::start::request_within(&h.shared, &b, None, Duration::from_secs(4)).await.unwrap_err();
+    let took = t.elapsed();
+    h.world.edit(|v| v["hosts"]["mini"]["hold_reply"] = json!(false));
+    assert_eq!((e.status, e.body["code"].as_str()), (502, Some("outcome_unknown")), "{}", e.body);
+    assert!(took < Duration::from_millis(5_000), "answered after {took:?}: its wait began after the 2 s of checks");
+}
+
+/// D1-8: M0's words and inputs. An empty or blank docket is refused as M0
+/// refused it ("no docket"), with no run; a folder the host can't resolve
+/// gets a code.
+#[tokio::test]
+async fn the_route_keeps_m0s_words_for_a_blank_docket_and_a_bad_folder() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let h =
+        Scratch::new("m0words", json!({ "hosts": { "mac": { "this_machine": true, "sessions": [] }, "mini": { "home": "/srv", "sessions": [], "host_id": "host-mini" } } })).await;
+    h.until("mini is followed", || h.shared.lock().mirror.host_links.get("mini").is_some_and(|l| l.connected)).await;
+    for d in ["", "  "] {
+        let (status, v) = h.post_start(json!({ "app": "claude", "cwd": h.work, "docket": d, "prompt": "x" }), None).await;
+        assert_eq!((status, v["code"].as_str()), (400, Some("not_found")), "{d:?}: {v}");
+        assert_eq!(v["error"].as_str().unwrap(), format!("no docket {d}"), "M0's words");
+    }
+    let (status, v) = h.post_start(json!({ "app": "claude", "host": "rex:mini", "cwd": "git/app", "prompt": "x" }), None).await;
+    assert_eq!((status, v["code"].as_str()), (400, Some("invalid_spec")), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("folder"), "{v}");
+    assert_eq!(h.runs(), 0);
+}
+
+/// D1-8: a replay by request ID gets its first answer before any check that
+/// could refuse it now: here S10, the host's Rex enrolled since.
+#[test]
+fn a_replay_is_found_before_the_checks_run() {
+    let mut core = crate::control::admit::tests::core();
+    let mut spec = crate::control::admit::tests::spec_a();
+    spec.placement = Placement::Basic { host: "rex:mini".into() };
+    let hosts = BTreeMap::from([("rex:mini".to_string(), "host-mini".to_string())]);
+    let first = submit_in(&mut core, &Submitter::Owner, rid(REQ), spec.clone(), None, Origin::Start, PolicyInput::start(), &hosts).unwrap();
+    let at = crate::time::now_ms();
+    core.store
+        .write(|tx| {
+            tx.conn().execute(
+                "INSERT INTO exec_workers (worker_id, kind, label, enrollment, state, grant_json, created_at, updated_at) VALUES ('a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3', 'host', 'laptop', 1, 'active', '{}', ?1, ?1)",
+                [&at],
+            )?;
+            tx.conn().execute("INSERT INTO exec_runtimes (runtime, instance, worker_id, seen_at) VALUES ('rex', 'host-mini', 'a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3', ?1)", [&at])?;
+            Ok(())
+        })
+        .unwrap();
+    let again = submit_in(&mut core, &Submitter::Owner, rid(REQ), spec.clone(), None, Origin::Start, PolicyInput::start(), &hosts).unwrap();
+    assert!(again.replayed && again.run == first.run && again.body == first.body);
+    let other = submit_in(&mut core, &Submitter::Owner, rid("2c3d4e5f60718293a4b5c6d7e8f90a1b"), spec, None, Origin::Start, PolicyInput::start(), &hosts).unwrap_err();
+    assert_eq!(other.code, ErrorCode::RuntimeEnrolled, "a new request is checked");
 }
 
 /// §7.2's refusals: 400 with today's words and a code, before any runtime

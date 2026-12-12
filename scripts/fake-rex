@@ -311,7 +311,8 @@ block() { # session block filter
 
 case "${1:-}" in
   hosts)
-    # hosts list --json: the next "fail_hosts" fail.
+    # hosts list --json: the next "fail_hosts" fail; "hosts_delay" seconds first.
+    sleep "$(q '$w.hosts_delay // 0')"
     if [ "$(q '$w.fail_hosts // 0')" != 0 ]; then
       edit '.fail_hosts -= 1'
       echo "Error: hosts list: the hosts couldn't be read" >&2

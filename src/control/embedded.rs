@@ -234,8 +234,12 @@ impl ControlLink for Embedded {
                 held.extend(r.inventory.launches.iter().map(|x| x.attempt));
                 let mut resume = Vec::new();
                 for attempt in held {
+                    // §10.4: `void` for what this control plane no longer
+                    // holds (an attempt that ended, or one it doesn't know);
+                    // `stop` for a live one canceled meanwhile; else `continue`.
                     let verdict = match (cs::run(c, attempt.run)?, cs::attempt(c, attempt)?) {
-                        (Some(run), Some(a)) if run.desired == crate::execution::state::Desired::Cancel && a.phase != crate::execution::state::AttemptPhase::Ended => Verdict::Stop,
+                        (_, Some(a)) if a.phase == crate::execution::state::AttemptPhase::Ended => Verdict::Void,
+                        (Some(run), Some(_)) if run.desired == crate::execution::state::Desired::Cancel => Verdict::Stop,
                         (Some(_), Some(_)) => Verdict::Continue,
                         _ => Verdict::Void,
                     };
@@ -243,6 +247,7 @@ impl ControlLink for Embedded {
                 }
                 Ok((connection as u64, cs::authority(c)?, acks, resume))
             })?;
+            core.runs.set_linked();
             core.runs.wake();
             let features = r.capabilities.as_ref().map(|c| c.features.iter().filter(|f| FEATURES.contains(&f.as_str())).cloned().collect()).unwrap_or_default();
             Ok(Welcome {
