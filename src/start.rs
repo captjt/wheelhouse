@@ -142,6 +142,17 @@ pub async fn start(shared: &Shared, app: &str, cwd: &str, prompt: Option<&str>, 
         Ok(c) => c,
         Err(e) => {
             let e = e.context(format!("starting {bin} in {} on {}", rt.kind().title(), crate::hosts::host_name(&host)));
+            // The pane may be open, with its task: the docket stays, saying
+            // so, and nothing is opened again.
+            if crate::runtime::maybe_created(&e) {
+                let place = format!("{SESSION}/{name}{}", if matches!(host, Host::Local) { String::new() } else { format!(" on {}", host.id()) });
+                let mut core = shared.lock();
+                let note = format!("Its agent may have started: {e:#}. Look for the pane {place} before starting another, and close {docket} if there's none.");
+                if let Err(x) = core.append(&docket, "note", &Who::Hub, Some(note), json!({ "start": "unknown", "pane": place })) {
+                    say!("{docket}: its agent may have started in {place}, and it couldn't be noted: {x:#}");
+                }
+                return Err(e.context(format!("{docket} stays open: its agent may have started")));
+            }
             // A docket made for this start, with nothing on it: it goes, the reason first.
             if made {
                 let mut core = shared.lock();

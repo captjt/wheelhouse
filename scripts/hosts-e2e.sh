@@ -178,7 +178,7 @@ n0=$(state | jq '.dockets | length')
 set_studio_world() { until mkdir "$t/rex.json.lock" 2>/dev/null; do sleep 0.05; done; jq "$1" "$t/rex.json" >"$t/rex.tmp" && mv "$t/rex.tmp" "$t/rex.json"; rmdir "$t/rex.json.lock"; }
 set_studio_world '.hosts.studio.fail_open = true'
 r=$(curl -sS -H 'x-wheelhouse: 1' -H 'content-type: application/json' -w '\n%{http_code}' -X POST "$base/api/agents/start" -d '{"app": "claude-code", "host": "rex:studio", "cwd": "~/git/app", "prompt": "Never starts"}')
-[ "$(tail -1 <<<"$r")" = 400 ] && grep -q 'went away' <<<"$r" || fail "a failed start wasn't refused: $r"
+[ "$(tail -1 <<<"$r")" = 400 ] && grep -q 'connection refused' <<<"$r" || fail "a failed start wasn't refused: $r"
 D_GONE=$(state | jq -r '[.dockets[] | select(.title == "Never starts")][0].id')
 [ -n "$D_GONE" ] && [ "$D_GONE" != null ] || fail "no docket for the failed start"
 api "$base/api/dockets/$D_GONE" | jq -e '.docket.status == "dropped" and ([.entries[] | select(.kind == "note") | .body] | any(startswith("Its agent didn'"'"'t start")))' >/dev/null ||
@@ -188,6 +188,24 @@ code_unknown=$(code -X POST "$base/api/agents/start" -d '{"app": "claude-code", 
 [ "$code_unknown" = 400 ] || fail "a host Wheelhouse doesn't follow wasn't refused: $code_unknown"
 [ "$(state | jq '.dockets | length')" = $((n0 + 1)) ] || fail "a refused start left a docket"
 ok "the start that failed on studio dropped its docket ($D_GONE), saying why; an unknown host refused before any docket"
+
+step "a pane made but its reply lost, or unreadable: its docket stays open, marked unknown"
+# Every pane in each Rex server's world, and the words each runs.
+panes() { jq '[.. | objects | select(has("block_id"))] | length' "$t/rex.json"; }
+told() { grep -c "$1" "$t/rex.json" || true; }
+for how in bad lost; do
+  set_studio_world ".hosts.studio.open_reply = \"$how\""
+  p0=$(panes)
+  r=$(curl -sS -H 'x-wheelhouse: 1' -H 'content-type: application/json' -w '\n%{http_code}' -X POST "$base/api/agents/start" -d "{\"app\": \"claude-code\", \"host\": \"rex:studio\", \"cwd\": \"~/git/app\", \"prompt\": \"Reply $how\"}")
+  set_studio_world 'del(.hosts.studio.open_reply)'
+  [ "$(tail -1 <<<"$r")" = 400 ] && grep -q 'stays open: its agent may have started' <<<"$r" || fail "an unknown start ($how) wasn't said: $r"
+  [ "$(panes)" = $((p0 + 1)) ] && [ "$(told "Reply $how")" = 1 ] || fail "the stand-in didn't make the pane ($how): $p0 -> $(panes)"
+  D_UNK=$(state | jq -r --arg t "Reply $how" '[.dockets[] | select(.title == $t)][0].id')
+  api "$base/api/dockets/$D_UNK" | jq -e '.docket.status != "dropped" and ([.entries[] | select(.kind == "note" and .data.start == "unknown")] | length) == 1' >/dev/null ||
+    fail "$D_UNK ($how) was dropped or not marked unknown: $(api "$base/api/dockets/$D_UNK" | jq -c '{s: .docket.status, n: [.entries[] | select(.kind == "note") | .body]}')"
+  api "$base/api/dockets/$D_UNK" | jq -e '[.entries[] | select(.kind == "note")][-1].body | test("Look for the pane wheelhouse/.* on rex:studio before starting another")' >/dev/null || fail "$D_UNK's note doesn't say where to look"
+  ok "reply $how: the pane was made once, $D_UNK stays open, its note says where to look"
+done
 
 # --- A restart ------------------------------------------------------------------
 

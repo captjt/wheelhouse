@@ -50,6 +50,16 @@ running keeps its panes where they are: every pane is driven by its own
 runtime, whatever the setting says now. A pane opened beside one in the
 other runtime gets a tab of its own.
 
+In Rex, opening a pane has three outcomes. Once Rex gives the new pane's
+ids it's started, and its name follows: a new session's first pane is
+renamed after it opens, and a rename that fails is tried again a moment
+later, never failing the start. When Rex refuses before making anything
+(its server isn't reached, say), nothing was started, and a docket made
+for that start is dropped, saying why. When the call fails after Rex took
+it (a timeout, a reply that doesn't read, a connection that drops), the
+pane may be open with its task: the docket stays open with a note saying
+so and where to look, and nothing is opened again.
+
 ## Agents on other hosts
 
 An agent can run on another machine: a **Herdr machine** (one you added
