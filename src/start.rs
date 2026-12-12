@@ -896,6 +896,29 @@ mod tests {
         shown(&mut shared.lock(), sid, "block:unk-d", Some(host), "claude", Some("window:unk-d"));
         joined(&d, "block:unk-d", &d);
 
+        // On this Mac, its agent's hook first, before the mirror had the
+        // pane (Rex took its 30 s): the docket the hook opened, with the
+        // prompt on it, goes once the pane's name is read.
+        let here = "session:unk-here-1-wh";
+        wheelhouse(&mut shared.lock(), here, None, &[]);
+        let f = opened(&shared, "Its hook first");
+        let o = {
+            let mut core = shared.lock();
+            agents::hook(&mut core, "SessionStart", "claude-code", "block:unk-f", &json!({ "session_id": "s-f", "source": "startup" })).unwrap();
+            agents::hook(&mut core, "UserPromptSubmit", "claude-code", "block:unk-f", &json!({ "session_id": "s-f", "prompt": "Fix it" })).unwrap();
+            core.agents.by_block["block:unk-f"].docket.clone()
+        };
+        assert_ne!(o, f);
+        unknown(&shared, started(&f, true));
+        shown(&mut shared.lock(), here, "block:unk-f", None, &f, None);
+        {
+            let core = shared.lock();
+            assert_eq!(core.agents.by_block["block:unk-f"].docket, f);
+            let c = claims(&core, &f);
+            assert!(c.len() == 1 && c[0]["agent"]["host"] == "local" && c[0]["agent"]["pane"] == f.as_str(), "{c:?}");
+        }
+        dropped_for(&o, &f);
+
         // A second agent on a docket that has one: `D-12-2` joins D-12.
         let e = opened(&shared, "Two agents");
         let t = shared.lock().starting.begin(&e);
