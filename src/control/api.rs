@@ -665,13 +665,22 @@ fn mark_lost(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, r: &RunRow, curren
 }
 
 /// A27 (§4.2): a quarantined attempt ends `lost` or `canceled`, your word,
-/// with stop or isolation proof: its pane shown gone, or never made.
+/// with stop proof: its recorded pane shown gone by the mirror.
 fn resolve(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, r: &RunRow, current: Option<AttemptRow>, cmd: &CommandBody, gone: Option<(String, bool)>) -> Result<()> {
     let a = live(r, current.as_ref(), "resolve")?;
     let step = tr::step(&a.attempt(), &Event::Resolve, Actor::Owner)
         .map_err(|_| refused_on(ErrorCode::InvalidState, format!("{} is {}: only a quarantined attempt is resolved.", alias_of(r, a), cs::word(&a.phase)), r))?;
     let block = block_of(tx.conn(), a)?;
-    let proven = block.is_empty() || gone.as_ref().is_some_and(|(b, g)| *b == block && *g);
+    // No pane on record is the "the create may have run" case (A9, A31u
+    // before A7): never proof (review r1, E1). Mark lost keeps its slot.
+    if block.is_empty() {
+        return Err(refused_on(
+            ErrorCode::InvalidState,
+            format!("{} has no pane on record, and its create may have run, so nothing proves it stopped: mark it lost instead.", alias_of(r, a)),
+            r,
+        ));
+    }
+    let proven = gone.as_ref().is_some_and(|(b, g)| *b == block && *g);
     if !proven {
         return Err(refused_on(
             ErrorCode::InvalidState,

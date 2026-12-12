@@ -828,6 +828,52 @@ async fn resolve_needs_its_words_and_stop_proof() {
     assert_eq!(ended.data["by"], "you");
 }
 
+/// E1 (review r1): an attempt with no pane on record (its create's reply
+/// lost, A9, then stalled, A33) may still run in Rex, so `resolve` never
+/// takes the missing pane as stop proof. It's refused, and nothing changes:
+/// the attempt stays quarantined, its slot claimed. Marking it lost works,
+/// and keeps the slot held.
+#[tokio::test]
+async fn resolve_never_takes_a_missing_pane_as_stop_proof() {
+    use crate::control::admit::tests::{last_bind, offer, send, spec_a, submission};
+    use crate::execution::wire::EventBody;
+    let mut c = core();
+    let acc = accept::submit_in(&mut c, &submission(spec_a(), REQ)).unwrap();
+    let a = offer(&mut c, acc.run);
+    let me = a.attempt_ref();
+    send(&mut c, me, &[EventBody::Reserved { offer: a.offer_id.unwrap(), workspace: None }, EventBody::Prepared { cwd: "/Users/you/git/api".into(), head: None }]);
+    let bind = last_bind(&c, me);
+    send(&mut c, me, &[EventBody::CreateUncertain { binding: bind.binding, why: "rex new: no reply in 30 s".into() }]);
+    to_phase(&mut c, me, Event::Stalled, Actor::Control, ReasonCode::Stalled);
+    assert_eq!(cs::attempt(c.store.conn(), me).unwrap().unwrap().phase, AttemptPhase::Quarantined);
+    assert!(cs::binding_of(c.store.conn(), me).unwrap().is_none(), "no pane on record");
+    let hub = Hub::new(c);
+    let uri = format!("/api/v1/runs/{}/commands", acc.run.hex());
+    let rev = revision(&hub, acc.run);
+    let claimed = |hub: &Hub| -> i64 {
+        hub.core().store.conn().query_row("SELECT COUNT(*) FROM exec_allocations WHERE run_id = ?1 AND state = 'claimed'", [acc.run.hex()], |r| r.get(0)).unwrap()
+    };
+    assert_eq!(claimed(&hub), 1);
+    let (st, _, v) = hub
+        .post(&uri, json!({ "command_id": "e1000000000000000000000000000001", "action": "resolve", "expected_revision": rev, "as": "canceled", "reason": "I think it's gone" }))
+        .await;
+    assert_eq!((st.as_u16(), v["error"]["code"].as_str()), (409, Some("invalid_state")), "{v}");
+    let msg = v["error"]["message"].as_str().unwrap();
+    assert!(msg.contains("nothing proves it stopped") && msg.contains("mark it lost"), "{msg}");
+    {
+        let core = hub.core();
+        let a = cs::attempt(core.store.conn(), me).unwrap().unwrap();
+        assert_eq!((a.phase, a.outcome), (AttemptPhase::Quarantined, None), "unchanged");
+        assert_eq!(rows(&core, "exec_owner_commands"), 0);
+    }
+    assert_eq!((claimed(&hub), revision(&hub, acc.run)), (1, rev), "its slot still claimed");
+    let (st, _, v) =
+        hub.post(&uri, json!({ "command_id": "e1000000000000000000000000000002", "action": "mark_lost", "expected_revision": rev, "reason": "Rex was reinstalled" })).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert!(cs::attempt(hub.core().store.conn(), me).unwrap().unwrap().held, "held until its pane is shown gone");
+    assert_eq!(claimed(&hub), 1);
+}
+
 /// A command's body is checked: an unknown action or field is 400, and so
 /// is a bad command ID; an unknown run is 404.
 #[tokio::test]
