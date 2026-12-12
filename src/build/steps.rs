@@ -10,6 +10,7 @@ use super::agents::{self as wall, Spec};
 use super::config::Config;
 use super::decide::{self, Reply};
 use super::{Attention, Dec, Task, plan};
+use crate::execution::spec::{RoleKind, RoleSpec};
 use crate::hub::{Shared, Who};
 use crate::review::panes::{self, Place};
 use crate::review::rounds::{fetch, git, set_status, status_in};
@@ -380,9 +381,31 @@ pub(super) async fn open_role(shared: &Shared, cfg: &Config, t: &mut Task, role:
             pane: label.clone(),
             cwd: Some(crate::paths::tilde(&w.to_string_lossy())),
         };
+        // The one claim records the role's attached run in its commit
+        // (docs/fleet-v2.md §7.2, S2): the pane a label closed above was
+        // the run before, which gives up `build:<docket>/<role>` here and
+        // ends when the tracker lets its pane go.
+        let kind = match role {
+            "builder" => RoleKind::Builder,
+            "checker" => RoleKind::Checker,
+            _ => RoleKind::Reviewer,
+        };
+        let spec = RoleSpec { kind, instance: Some(format!("build:{}/{role}", t.docket)), label: Some(format!("Build {role}")), round: None };
         let mut core = shared.lock();
         crate::agents::adopt(&mut core, &t.docket, &a, Some(prompt));
-        let _ = core.append(&t.docket, "claim", &Who::Hub, None, json!({ "source": "wheelhouse", "role": format!("Build {role}"), "agent": a }));
+        let opened = crate::agents::Opened {
+            docket: &t.docket,
+            agent: &a,
+            created: &created,
+            cwd: &w.to_string_lossy(),
+            claim: json!({ "source": "wheelhouse", "role": format!("Build {role}"), "agent": a }),
+            origin: "build",
+            role: spec,
+            agent_session: resume.as_deref(),
+        };
+        if let Err(e) = crate::agents::claim_opened(&mut core, opened) {
+            say!("build: {}: {label}'s claim wasn't kept: {e:#}", t.docket);
+        }
     }
     let settled = panes::settled(shared, &created.block_id, Duration::from_secs(180)).await;
     let why = match settled {

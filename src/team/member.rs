@@ -935,6 +935,10 @@ pub async fn share(shared: &Shared, local: &str) -> Result<Value> {
     let id = open_shared(shared, json!({ "local": local, "head": st.head, "entries": st.entries, "title": st.title, "status": st.status, "protocol": st.protocol, "intent": st.intent.as_ref().map(|i| i.body.clone()) }), vec![]).await?;
     {
         let mut core = shared.lock();
+        // Fleet v2: each run on a pane here ends on `local`'s own record
+        // first (`left`, via the share), before `local` becomes an alias;
+        // its panes then move as below, with no run (docs/fleet-v2.md §6.4).
+        crate::agents::end_runs_for_share(&mut core, local, &id);
         core.append(local, "set", &Who::Owner, None, json!({ "shared_as": id }))?;
         if let Some(t) = core.team.as_mut() {
             t.aliases.insert(local.to_string(), id.clone());

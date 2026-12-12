@@ -2114,11 +2114,16 @@ struct JoinReq {
     role: Option<String>,
 }
 
-/// An agent already running joins a docket, beside the agents on it.
+/// An agent already running joins a docket, beside the agents on it. It
+/// attaches, never allocates (docs/fleet-v2.md §7.2): a pane a dispatched
+/// run holds is refused with its code, `binding_managed`.
 async fn join_docket(State(shared): State<Shared>, Json(req): Json<JoinReq>) -> ApiResult {
     let mut core = shared.lock();
     let role = req.role.as_deref().map(str::trim).filter(|r| !r.is_empty());
-    agents::join(&mut core, &req.block, req.docket.trim(), role).map(Json).map_err(|e| fail(StatusCode::CONFLICT, format!("{e:#}")))
+    agents::join(&mut core, &req.block, req.docket.trim(), role).map(Json).map_err(|e| match e.downcast_ref::<crate::control::agent_tx::Managed>() {
+        Some(m) => (StatusCode::CONFLICT, Json(json!({ "error": m.0, "code": "binding_managed" }))),
+        None => fail(StatusCode::CONFLICT, format!("{e:#}")),
+    })
 }
 
 #[derive(Deserialize)]
@@ -4068,6 +4073,28 @@ mod tests {
             assert_eq!(get_json(&app, &format!("/api/memory/map?repo=o/none{i}")).await.0, StatusCode::OK);
         }
         assert!(crate::memory_view::layouts_kept() <= before + 1, "layouts kept for empty repos");
+    }
+
+    /// docs/fleet-v2.md §7.2: `wh join` from a pane a dispatched run holds
+    /// is refused 409 `binding_managed`, naming the run; a pane that isn't
+    /// a run's joins as today, with the same JSON.
+    #[tokio::test]
+    async fn a_join_from_a_dispatched_runs_pane_is_binding_managed() {
+        let mut core = crate::control::admit::tests::core();
+        let (acc, _, _) = crate::control::admit::tests::running(&mut core, "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1", "block:j1");
+        let fg = json!({ "foreground": { "name": "claude", "cwd": "/w" } });
+        for b in ["block:j1", "block:j2"] {
+            let rec = crate::mirror::Record { state: "idle".into(), app: Some("claude-code".into()), ..Default::default() };
+            core.mirror.apply_pane_status("s1", b, vec![rec], Some(&fg), None);
+        }
+        agents::reconcile(&mut core, ["block:j2".to_string()]);
+        let d = core.open(&Who::Owner, "Elsewhere", json!({ "protocol": "none" })).unwrap();
+        let app = router(Shared::new(core));
+        let (st, v) = post_json(&app, "/api/join", json!({ "block": "block:j1", "docket": d })).await;
+        assert_eq!((st, v["code"].as_str()), (StatusCode::CONFLICT, Some("binding_managed")), "{v}");
+        assert_eq!(v["error"], format!("this pane is {}'s", acc.alias));
+        let (st, v) = post_json(&app, "/api/join", json!({ "block": "block:j2", "docket": d })).await;
+        assert_eq!((st, v["docket"].as_str(), v["others"].as_u64()), (StatusCode::OK, Some(d.as_str()), Some(0)), "{v}");
     }
 
     #[tokio::test]

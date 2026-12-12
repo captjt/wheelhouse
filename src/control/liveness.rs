@@ -1,0 +1,322 @@
+//! The liveness safety net (docs/fleet-v2.md §4.6, V8): it bounds every
+//! stuck state §4.2's rows leave. An attempt that stays in Starting with no
+//! committed change for `starting_stall`, or in Unknown for
+//! `unknown_stall`, gets the §8.6 pass for that one attempt; whatever the
+//! pass proves moves it by its own row. If a later sweep finds it still in
+//! the same phase at the same revision, the pass couldn't settle it, and
+//! A33 moves it to Quarantined (actor Control, reason `stalled`), where a
+//! person sees it. Elapsed time alone never ends an attempt: it only moves
+//! it where a person sees it.
+//!
+//! The sweep runs every 60 s beside the dispatcher (`run`, supervised in
+//! `serve`). Its clock is this control plane's monotonic one, from the
+//! later of the attempt's last committed change, as the sweep saw it, and
+//! this boot.
+
+use anyhow::Result;
+use rusqlite::params;
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use super::admit::{self, Effects, End};
+use super::store::{self as cs, AttemptRow, RunRow};
+use crate::execution::codes::{Outcome, ReasonCode};
+use crate::execution::ids::{AttemptRef, ControlId};
+use crate::execution::state::AttemptPhase;
+use crate::execution::transition::{self as tr, Actor, AttemptKind, Edge, Event, Evidence};
+use crate::hub::{Core, Shared, Who};
+
+/// The sweep's settings (`execution.starting_stall`, `execution.unknown_stall`).
+#[derive(Clone, Copy, Debug)]
+pub struct Settings {
+    pub starting_stall: Duration,
+    pub unknown_stall: Duration,
+    /// How often it sweeps.
+    pub every: Duration,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings { starting_stall: Duration::from_millis(tr::STARTING_STALL_MS), unknown_stall: Duration::from_millis(tr::UNKNOWN_STALL_MS), every: Duration::from_secs(60) }
+    }
+}
+
+/// The §8.6 pass for one embedded attempt (§4.6 step 2), in process on the
+/// embedded worker: `worker::reconcile_one`. Called with no lock held.
+pub type Pass = Arc<dyn Fn(ControlId, AttemptRef) -> Pin<Box<dyn Future<Output = Ran> + Send>> + Send + Sync>;
+
+/// What a pass came to: it ran, finding what it found (or nothing it can
+/// prove), or it didn't run at all (no worker to ask, M2's remote worker
+/// unreached). Only a pass that ran lets the next sweep quarantine (§4.6
+/// step 3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ran {
+    Found(Option<Evidence>),
+    No,
+}
+
+/// The embedded worker's own pass, once `worker::boot` installed it. With
+/// no worker installed, no pass runs.
+pub fn embedded_pass() -> Pass {
+    Arc::new(|control, attempt| {
+        Box::pin(async move {
+            match crate::worker::installed() {
+                Some(w) => Ran::Found(w.reconcile_one(control, attempt).await),
+                None => Ran::No,
+            }
+        })
+    })
+}
+
+/// What the sweep keeps between its runs, in memory: a restart starts its
+/// clocks again (from this boot).
+pub struct Sweep {
+    pub settings: Settings,
+    boot: Instant,
+    pass: Pass,
+    seen: HashMap<AttemptRef, Seen>,
+}
+
+/// An attempt in Starting or Unknown as the sweep last saw it.
+#[derive(Clone, Copy, Debug)]
+struct Seen {
+    phase: AttemptPhase,
+    revision: u64,
+    /// Since when it's been in this phase at this revision, on this clock.
+    since: Instant,
+    /// The pass ran for it at this phase and revision.
+    passed: bool,
+}
+
+/// What a sweep does for one stalled attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Act {
+    /// Run the §8.6 pass for it.
+    Pass,
+    /// The pass ran, and it's still where it was: A33.
+    Quarantine,
+}
+
+/// A stalled attempt and what's done for it, at the phase and revision the
+/// sweep found it in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Due {
+    pub attempt: AttemptRef,
+    pub kind: AttemptKind,
+    pub phase: AttemptPhase,
+    pub revision: u64,
+    pub act: Act,
+}
+
+/// What one sweep did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Swept {
+    /// Passes run, with what each found.
+    pub passed: Vec<(AttemptRef, Option<Evidence>)>,
+    /// Edges the passes' findings took (A22, A23, A24).
+    pub moved: Vec<(AttemptRef, Edge)>,
+    /// Attempts A33 quarantined.
+    pub quarantined: Vec<AttemptRef>,
+}
+
+impl Sweep {
+    pub fn new(settings: Settings, pass: Pass, boot: Instant) -> Self {
+        Sweep { settings, boot, pass, seen: HashMap::new() }
+    }
+
+    /// Note each attempt in Starting or Unknown, and say which are stalled
+    /// at `now`: one whose pass hasn't run at this revision gets it; one
+    /// whose pass ran, still where it was, is quarantined.
+    pub fn due(&mut self, core: &Core, now: Instant) -> Result<Vec<Due>> {
+        let found = waiting(core)?;
+        self.seen.retain(|a, _| found.iter().any(|(_, x)| x.attempt_ref() == *a));
+        let mut out = Vec::new();
+        for (_, a) in found {
+            let me = a.attempt_ref();
+            // From this boot at the earliest: what moved before it, the
+            // sweep only knows as of now.
+            let since = now.max(self.boot);
+            let s = self.seen.entry(me).or_insert(Seen { phase: a.phase, revision: a.revision, since, passed: false });
+            if s.phase != a.phase || s.revision != a.revision {
+                *s = Seen { phase: a.phase, revision: a.revision, since, passed: false };
+            }
+            let stall = match a.phase {
+                AttemptPhase::Starting => self.settings.starting_stall,
+                _ => self.settings.unknown_stall,
+            };
+            if now.saturating_duration_since(s.since) < stall {
+                continue;
+            }
+            let act = if s.passed { Act::Quarantine } else { Act::Pass };
+            out.push(Due { attempt: me, kind: a.kind, phase: a.phase, revision: a.revision, act });
+        }
+        Ok(out)
+    }
+
+    /// The pass ran for `d`.
+    fn passed(&mut self, d: &Due) {
+        if let Some(s) = self.seen.get_mut(&d.attempt)
+            && s.phase == d.phase
+            && s.revision == d.revision
+        {
+            s.passed = true;
+        }
+    }
+}
+
+/// The current attempts in Starting or Unknown, with their runs.
+fn waiting(core: &Core) -> Result<Vec<(RunRow, AttemptRow)>> {
+    let c = core.store.conn();
+    let mut st = c.prepare(
+        "SELECT a.run_id, a.n FROM exec_attempts a JOIN exec_runs r ON r.run_id = a.run_id AND r.current_n = a.n
+         WHERE a.phase IN ('starting', 'unknown') ORDER BY a.run_id, a.n",
+    )?;
+    let keys = st.query_map(params![], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut out = Vec::new();
+    for (run, n) in keys {
+        let run = crate::execution::ids::RunId(crate::execution::ids::Id128::parse(&run).map_err(|e| anyhow::anyhow!("{run:?}: {e}"))?);
+        let (Some(r), Some(a)) = (cs::run(c, run)?, cs::attempt(c, AttemptRef { run, n })?) else { continue };
+        out.push((r, a));
+    }
+    Ok(out)
+}
+
+/// One sweep (§4.6): the stalled attempts' passes, off the hub's lock, then
+/// what they proved, then A33 for those a pass already ran for that are
+/// still where they were.
+pub async fn sweep(shared: &Shared, st: &mut Sweep, now: Instant) -> Swept {
+    let mut out = Swept::default();
+    let (due, control) = {
+        let core = shared.lock();
+        let due = st.due(&core, now).unwrap_or_else(|e| {
+            say!("runs: the liveness sweep couldn't read the attempts: {e:#}");
+            Vec::new()
+        });
+        (due, cs::control_id(core.store.conn()).ok())
+    };
+    for d in due.iter().filter(|d| d.act == Act::Quarantine) {
+        let done = quarantine(&mut shared.lock(), d);
+        match done {
+            Ok(true) => out.quarantined.push(d.attempt),
+            Ok(false) => {}
+            Err(e) => say!("runs: {} stalled, and couldn't be quarantined: {e:#}", d.attempt),
+        }
+    }
+    for d in due.iter().filter(|d| d.act == Act::Pass) {
+        let ran = match d.kind {
+            AttemptKind::Embedded => match control {
+                Some(c) => (st.pass)(c, d.attempt).await,
+                None => Ran::No,
+            },
+            // A basic attempt has no journal: its way back is its pane found
+            // by its label (A31a, V1), which the pass looks for once more.
+            AttemptKind::Basic => {
+                basic_pass(&mut shared.lock(), d);
+                Ran::Found(None)
+            }
+            // A remote attempt's pass is an `Inspect` to its worker (M2): no
+            // pass has run until it answers, so it's never quarantined
+            // before (D2: one unreached keeps its phase). An attached one is
+            // born Running and has no pass.
+            AttemptKind::Remote | AttemptKind::Attached => Ran::No,
+        };
+        // No pass ran: nothing settles or quarantines it. The next sweep
+        // tries again.
+        let Ran::Found(found) = ran else { continue };
+        st.passed(d);
+        out.passed.push((d.attempt, found));
+        if let Some(ev) = found {
+            let moved = prove(&mut shared.lock(), d, ev);
+            match moved {
+                Ok(Some(edge)) => out.moved.push((d.attempt, edge)),
+                Ok(None) => {}
+                Err(e) => say!("runs: {}: what its reconciliation found didn't commit: {e:#}", d.attempt),
+            }
+        }
+    }
+    out
+}
+
+/// A basic attempt's pass: its pane looked for by its label once more, as
+/// the follower does when the pane changes (A31a, V1).
+fn basic_pass(core: &mut Core, d: &Due) {
+    let docket = cs::run(core.store.conn(), d.attempt.run).ok().flatten().map(|r| r.docket);
+    if let Some(docket) = docket {
+        crate::agents::take_unknown_on(core, &docket);
+    }
+}
+
+/// What a pass proved, by the Observer's row for it (§4.5): A22 for doubt
+/// from Starting, A23 for a live binding from Unknown, A24 for one proved
+/// unstarted from Unknown. Any other is no row: it changes nothing (an
+/// Unknown attempt found in doubt again stays as it is), and the worker's
+/// own events move it by theirs. Only while it's where the sweep found it.
+fn prove(core: &mut Core, d: &Due, ev: Evidence) -> Result<Option<Edge>> {
+    let (moved, _) = core.commit(&[Who::Hub], |tx, s| {
+        let c = tx.conn();
+        let (Some(run), Some(a)) = (cs::run(c, d.attempt.run)?, cs::attempt(c, d.attempt)?) else { return Ok(None) };
+        if a.phase != d.phase || a.revision != d.revision {
+            return Ok(None);
+        }
+        let step = match tr::step(&a.attempt(), &Event::Reconcile(ev), Actor::Observer) {
+            Ok(step) => step,
+            Err(e) => {
+                say!("runs: {}.{}: its reconciliation found {ev:?}, which moves nothing: {e}", run.alias(), a.n);
+                return Ok(None);
+            }
+        };
+        let fx = match step.edge {
+            Edge::A22 => Effects { reason: Some(ReasonCode::Unreconciled), ..Default::default() },
+            Edge::A24 => Effects { end: Some(End::new(Outcome::NotStarted, ReasonCode::Stalled)), ..Default::default() },
+            Edge::A23 => Effects::default(),
+            // A25 is a remote attempt's alone (§8.6): an embedded one's end
+            // is the tracker's (B1).
+            _ => return Ok(None),
+        };
+        admit::apply(tx, s, &run, &a, step, fx)?;
+        Ok(Some(step.edge))
+    })?;
+    Ok(moved)
+}
+
+/// A33 (V8): the pass ran, and the attempt is still in the same phase at
+/// the same revision: Quarantined, reason `stalled`. It keeps its slot and
+/// workspace (I07), doesn't block the pen, and the owner sees it
+/// (`evidence::attention`). False when it moved meanwhile.
+pub fn quarantine(core: &mut Core, d: &Due) -> Result<bool> {
+    let (done, _) = core.commit(&[Who::Hub], |tx, s| {
+        let c = tx.conn();
+        let (Some(run), Some(a)) = (cs::run(c, d.attempt.run)?, cs::attempt(c, d.attempt)?) else { return Ok(false) };
+        if a.phase != d.phase || a.revision != d.revision {
+            return Ok(false);
+        }
+        let step = tr::step(&a.attempt(), &Event::Stalled, Actor::Control).map_err(|e| anyhow::anyhow!("{e}"))?;
+        admit::apply(tx, s, &run, &a, step, Effects { reason: Some(ReasonCode::Stalled), ..Default::default() })?;
+        say!("runs: {}.{} stalled {} and its reconciliation couldn't settle it: quarantined", run.alias(), a.n, cs::word(&d.phase));
+        Ok(true)
+    })?;
+    if done {
+        core.live_changed();
+    }
+    Ok(done)
+}
+
+/// The sweep, every `every`, for as long as the hub runs: supervised in
+/// `serve` beside the dispatcher.
+pub async fn run(shared: Shared) {
+    let mut st = Sweep::new(Settings::default(), embedded_pass(), Instant::now());
+    let mut t = tokio::time::interval(st.settings.every);
+    loop {
+        t.tick().await;
+        let swept = sweep(&shared, &mut st, Instant::now()).await;
+        if !swept.quarantined.is_empty() {
+            say!("runs: {} stalled attempt(s) quarantined", swept.quarantined.len());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
