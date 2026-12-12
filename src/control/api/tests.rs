@@ -949,7 +949,7 @@ async fn next_run(rx: &mut tokio::sync::broadcast::Receiver<Value>) -> Value {
 async fn each_revision_of_a_run_is_an_event() {
     let shared = Shared::new(core());
     let mut rx = shared.lock().events.subscribe();
-    let task = tokio::spawn(announce_every(shared.clone(), Duration::from_millis(40)));
+    let task = tokio::spawn(announce_paced(shared.clone(), Pace { gap: Duration::from_millis(20), idle: Duration::from_millis(40) }, Arc::default()));
     tokio::time::sleep(Duration::from_millis(60)).await;
     let acc = accept::submit(&shared, &crate::control::admit::tests::submission(crate::control::admit::tests::spec_a(), REQ)).unwrap();
     let v = next_run(&mut rx).await;
@@ -958,4 +958,94 @@ async fn each_revision_of_a_run_is_an_event() {
     let v = next_run(&mut rx).await;
     assert_eq!(v, json!({ "type": "run", "run": acc.run.hex(), "docket": acc.docket, "revision": 2 }), "A1 writes no entry, and is sent all the same");
     task.abort();
+}
+
+/// E3 (review r1): however many hub events come, the run event reads at
+/// most once per gap (250 ms); and the change made among them still goes
+/// out, once.
+#[tokio::test]
+async fn the_run_event_reads_at_most_once_per_gap() {
+    let shared = Shared::new(core());
+    let reads = Arc::new(AtomicUsize::new(0));
+    let (mut rx, tx) = {
+        let core = shared.lock();
+        (core.events.subscribe(), core.events.clone())
+    };
+    let pace = Pace { gap: Duration::from_millis(250), idle: Duration::from_secs(60) };
+    let task = tokio::spawn(announce_paced(shared.clone(), pace, reads.clone()));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let t0 = std::time::Instant::now();
+    let mut acc = None;
+    // A hundred hub events in about half a second, as `live` ones come.
+    for i in 0..100 {
+        let _ = tx.send(json!({ "type": "live" }));
+        if i == 50 {
+            acc = Some(accept::submit(&shared, &crate::control::admit::tests::submission(crate::control::admit::tests::spec_a(), REQ)).unwrap());
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let (n, took) = (reads.load(Ordering::SeqCst), t0.elapsed());
+    task.abort();
+    let most = took.as_millis() as usize / 250 + 2;
+    assert!((1..=most).contains(&n), "{n} reads in {took:?}: at most {most}");
+    let acc = acc.unwrap();
+    let mut sent = Vec::new();
+    while let Ok(v) = rx.try_recv() {
+        if v["type"] == "run" {
+            sent.push(v);
+        }
+    }
+    assert_eq!(sent, [run_event(acc.run, &acc.docket, 1)], "the change, once");
+}
+
+/// E3: a read takes what changed since its mark through the
+/// `exec_runs_updated` index (§5.2, M1-E r2), never a scan of every run.
+#[test]
+fn the_run_events_read_is_served_by_an_index() {
+    let c = core();
+    let mut st = c.store.conn().prepare(&format!("EXPLAIN QUERY PLAN {RUNS_SINCE}")).unwrap();
+    let plan: Vec<String> = st.query_map(["2026-12-12T00:00:00.000Z"], |r| r.get::<_, String>(3)).unwrap().map(Result::unwrap).collect();
+    assert!(plan.iter().any(|p| p.contains("USING INDEX exec_runs_updated")), "{plan:?}");
+    assert!(!plan.iter().any(|p| p.starts_with("SCAN exec_runs")), "{plan:?}");
+}
+
+/// E3: the high-water mark never misses a revision a read can see, and
+/// never sends one twice: two commits in the mark's own millisecond (the
+/// same run's next revision, and another run), a read again with nothing
+/// new, and a change stamped before the mark by a clock that went back.
+#[test]
+fn the_mark_never_misses_a_revision_nor_sends_one_twice() {
+    use crate::control::admit::tests::{spec_a, submission};
+    let mut c = core();
+    let a = accept::submit_in(&mut c, &submission(spec_a(), "b1000000000000000000000000000001")).unwrap();
+    let conn = c.store.conn();
+    let mut m = Mark::start(conn).unwrap();
+    let now = crate::time::now_ms();
+    assert!(m.since(conn, &now).unwrap().is_empty(), "what's there at the start isn't news");
+    let at: String = conn.query_row("SELECT updated_at FROM exec_runs WHERE run_id = ?1", [a.run.hex()], |r| r.get(0)).unwrap();
+
+    // In the mark's own millisecond: a's next revision, and another run.
+    conn.execute("UPDATE exec_runs SET revision = 2 WHERE run_id = ?1", [a.run.hex()]).unwrap();
+    let b = {
+        let mut sub = submission(spec_a(), "b1000000000000000000000000000002");
+        sub.spec.prompt.as_mut().unwrap().text = "Another".into();
+        accept::submit_in(&mut c, &sub).unwrap()
+    };
+    let conn = c.store.conn();
+    conn.execute("UPDATE exec_runs SET updated_at = ?2 WHERE run_id = ?1", [b.run.hex(), at.clone()]).unwrap();
+    let mut got = m.since(conn, &now).unwrap();
+    got.sort();
+    let mut want = vec![(a.run, a.docket.clone(), 2), (b.run, b.docket.clone(), 1)];
+    want.sort();
+    assert_eq!(got, want, "both, though neither is past the mark");
+    assert!(m.since(conn, &now).unwrap().is_empty(), "never twice");
+    conn.execute("UPDATE exec_runs SET revision = 3 WHERE run_id = ?1", [a.run.hex()]).unwrap();
+    assert_eq!(m.since(conn, &now).unwrap(), [(a.run, a.docket.clone(), 3)], "again in the same millisecond");
+
+    // A clock an hour back: the change is stamped before the mark.
+    let back = super::shift(&at, -3_600_000);
+    conn.execute("UPDATE exec_runs SET revision = 4, updated_at = ?2 WHERE run_id = ?1", [a.run.hex(), back.clone()]).unwrap();
+    assert_eq!(m.since(conn, &super::shift(&back, 1)).unwrap(), [(a.run, a.docket.clone(), 4)]);
+    assert!(m.since(conn, &super::shift(&back, 2)).unwrap().is_empty());
 }

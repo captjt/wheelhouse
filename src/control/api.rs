@@ -171,9 +171,9 @@ fn replayed(mut res: Response) -> Response {
 
 /// Read on a reader of its own, never under the hub lock (S6); a store in
 /// memory (tests) has none, so it's read under the lock there.
-fn read<R>(shared: &Shared, f: impl Fn(&Connection) -> Result<R>) -> Result<R> {
+fn read<R>(shared: &Shared, mut f: impl FnMut(&Connection) -> Result<R>) -> Result<R> {
     let readers = shared.lock().store.readers();
-    match readers.read(&f)? {
+    match readers.read(&mut f)? {
         Some(r) => Ok(r),
         None => f(shared.lock().store.conn()),
     }
@@ -917,74 +917,154 @@ pub fn run_event(run: RunId, docket: &str, revision: Revision) -> Value {
     json!({ "type": "run", "run": run.hex(), "docket": docket, "revision": revision })
 }
 
-/// How long an ended run is still watched for a last change.
-const RECENT: Duration = Duration::from_secs(600);
+/// How the run event's loop paces its reads (review r1, E3).
+#[derive(Clone, Copy, Debug)]
+pub struct Pace {
+    /// At most one read per `gap`: the hub events that come meanwhile are
+    /// one read.
+    pub gap: Duration,
+    /// A read at least this often with no hub event, for a change that
+    /// writes no record entry (Offered to Reserved).
+    pub idle: Duration,
+}
 
-/// `announce_every`, at the hub's pace: a look at once on each other hub
-/// event, and once a second whatever happens.
+impl Pace {
+    /// The hub's: a read at most every 250 ms, and at least every second.
+    pub const HUB: Pace = Pace { gap: Duration::from_millis(250), idle: Duration::from_secs(1) };
+}
+
+/// The run event at the hub's pace.
 pub async fn announce(shared: Shared) {
-    announce_every(shared, Duration::from_secs(1)).await
+    announce_paced(shared, Pace::HUB, Arc::default()).await
 }
 
 /// Send a `run` event for each new revision of a run (§9.2): every
 /// commit that changes one moves its revision (§3.1), whoever made it
 /// (accept, the dispatcher, the worker's events, the tracker, a command).
-/// It reads on a reader of its own, never under the hub lock, and looks
-/// on each other hub event (a record entry is a `docket` event) and every
-/// `tick`, so a change that writes no entry (Offered to Reserved) is sent
-/// within a tick.
-pub async fn announce_every(shared: Shared, tick: Duration) {
+///
+/// It looks on each other hub event (a record entry is a `docket` event)
+/// and every `pace.idle`, but reads at most once per `pace.gap`. Each read
+/// is on a reader of its own, never under the hub lock, and takes only
+/// the rows changed since its high-water mark, through the
+/// `exec_runs_updated` index ([`Mark`]). `reads` counts them.
+pub async fn announce_paced(shared: Shared, pace: Pace, reads: Arc<std::sync::atomic::AtomicUsize>) {
+    use tokio::sync::broadcast::error::{RecvError, TryRecvError};
     let (mut rx, tx) = {
         let core = shared.lock();
         (core.events.subscribe(), core.events.clone())
     };
-    let mut seen: HashMap<RunId, Revision> = match revisions(&shared) {
-        Ok(rows) => rows.into_iter().map(|(r, _, rev)| (r, rev)).collect(),
+    let mut mark = match read(&shared, Mark::start) {
+        Ok(m) => m,
         Err(e) => {
-            say!("runs: their events can't start: {e:#}");
-            HashMap::new()
+            say!("runs: their events start from now, as the runs can't be read: {e:#}");
+            Mark::new(crate::time::now_ms())
         }
     };
+    let mut last = tokio::time::Instant::now() - pace.gap;
     loop {
         tokio::select! {
             got = rx.recv() => match got {
                 // Its own events, and nothing new to look at.
                 Ok(v) if v["type"] == "run" => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                Err(RecvError::Closed) => return,
                 _ => {}
             },
-            _ = tokio::time::sleep(tick) => {}
+            _ = tokio::time::sleep(pace.idle) => {}
         }
-        let rows = match revisions(&shared) {
-            Ok(r) => r,
-            Err(e) => {
-                say!("runs: reading their revisions failed: {e:#}");
-                continue;
+        tokio::time::sleep_until(last + pace.gap).await;
+        // What came while it waited is this read's too.
+        loop {
+            match rx.try_recv() {
+                Ok(_) | Err(TryRecvError::Lagged(_)) => continue,
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Closed) => return,
             }
-        };
-        let mut now: HashMap<RunId, Revision> = HashMap::with_capacity(rows.len());
-        for (run, docket, rev) in rows {
-            if seen.get(&run) != Some(&rev) {
-                let _ = tx.send(run_event(run, &docket, rev));
-            }
-            now.insert(run, rev);
         }
-        seen = now;
+        last = tokio::time::Instant::now();
+        reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let now = crate::time::now_ms();
+        match read(&shared, |c| mark.since(c, &now)) {
+            Ok(changed) => {
+                for (run, docket, rev) in changed {
+                    let _ = tx.send(run_event(run, &docket, rev));
+                }
+            }
+            Err(e) => say!("runs: reading what changed failed: {e:#}"),
+        }
     }
 }
 
-/// Every live run's revision, and every run's that changed lately.
-fn revisions(shared: &Shared) -> Result<Vec<(RunId, String, Revision)>> {
-    let since = crate::time::ms_ago(RECENT.as_secs() as i64);
-    read(shared, |c| {
-        let mut st = c.prepare("SELECT run_id, docket, revision FROM exec_runs WHERE status <> 'ended' OR updated_at >= ?1")?;
-        let rows = st.query_map([&since], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))?;
-        rows.map(|x| {
-            let (run, docket, rev) = x?;
-            Ok((RunId::parse(&run).map_err(|e| anyhow!("{e}"))?, docket, rev as u64))
-        })
-        .collect()
-    })
+/// How far back of its mark a read looks. Commits are serialized under
+/// the hub lock and stamped inside it, so one a read can't see yet is
+/// stamped no earlier than about that read's time, less how long the
+/// commit took. Two in one millisecond share a stamp. The slack, with
+/// `sent`, covers all of these, and a small clock correction.
+const SLACK_MS: i64 = 10_000;
+
+/// The run event's high-water mark (E3). `at` is the latest `updated_at`
+/// read, but never later than that read's own time. `sent` is the
+/// revision sent for each run whose row is still in the read window. A read
+/// takes the rows from `min(at, now) - SLACK_MS` on, by the index, and
+/// sends a run's revision only when it isn't the one already sent. So no
+/// revision a read sees is missed, even two commits in one millisecond,
+/// and none is sent twice, even after the clock goes back.
+pub struct Mark {
+    at: String,
+    sent: HashMap<RunId, (Revision, String)>,
+}
+
+/// What a read takes: the rows changed since a time, oldest first.
+pub const RUNS_SINCE: &str = "SELECT run_id, docket, revision, updated_at FROM exec_runs WHERE updated_at >= ?1 ORDER BY updated_at, run_id";
+
+impl Mark {
+    fn new(at: String) -> Mark {
+        Mark { at, sent: HashMap::new() }
+    }
+
+    /// At the latest change there is: what's already there isn't news.
+    pub fn start(c: &Connection) -> Result<Mark> {
+        let at: Option<String> = c.query_row("SELECT MAX(updated_at) FROM exec_runs", [], |r| r.get(0))?;
+        let now = crate::time::now_ms();
+        let mut m = Mark::new(at.unwrap_or_else(|| now.clone()));
+        m.since(c, &now)?;
+        Ok(m)
+    }
+
+    /// The revisions changed since the last read, each once: (run, docket,
+    /// revision). `now` is this read's time, taken before it reads.
+    pub fn since(&mut self, c: &Connection, now: &str) -> Result<Vec<(RunId, String, Revision)>> {
+        let from = shift(self.at.as_str().min(now), -SLACK_MS);
+        let mut st = c.prepare_cached(RUNS_SINCE)?;
+        let rows = st.query_map([&from], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (run, docket, rev, at) = row?;
+            let run = RunId::parse(&run).map_err(|e| anyhow!("{e}"))?;
+            let rev = rev as Revision;
+            if self.sent.get(&run).map(|(r, _)| *r) != Some(rev) {
+                out.push((run, docket, rev));
+            }
+            if at > self.at {
+                self.at = at.clone();
+            }
+            self.sent.insert(run, (rev, at));
+        }
+        // Rows stamped after now (a clock that went back) are read again
+        // next time, and `sent` keeps them from going out twice.
+        if self.at.as_str() > now {
+            self.at = now.to_string();
+        }
+        self.sent.retain(|_, (_, at)| *at >= from);
+        Ok(out)
+    }
+}
+
+/// `at` (as `time::now_ms` writes it) moved by `ms`, in the same form.
+fn shift(at: &str, ms: i64) -> String {
+    match crate::time::parse(at) {
+        Some(t) => crate::time::from_unix_ms((t.unix_timestamp_nanos() / 1_000_000) as i64 + ms).unwrap_or_else(|| at.to_string()),
+        None => at.to_string(),
+    }
 }
 
 // ---- for the attention list ------------------------------------------------------------
