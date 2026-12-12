@@ -895,9 +895,15 @@ struct After {
 /// is a no-op.
 #[allow(clippy::result_large_err)] // The API's own error body (§3.5).
 pub fn cancel(shared: &Shared, by: &Submitter, run: RunId, req: Cancel) -> Result<RunState, ApiError> {
-    let mut core = shared.lock();
-    let (state, after) = cancel_in(&mut core, by, run, &req)?;
-    finish(&mut core, run, after);
+    cancel_locked(&mut shared.lock(), by, run, req)
+}
+
+/// `cancel`, under the hub lock the caller holds (the owner API's checks
+/// and the cancel in one hold). Its runtime calls still run off the lock.
+#[allow(clippy::result_large_err)] // The API's own error body (§3.5).
+pub fn cancel_locked(core: &mut Core, by: &Submitter, run: RunId, req: Cancel) -> Result<RunState, ApiError> {
+    let (state, after) = cancel_in(core, by, run, &req)?;
+    finish(core, run, after);
     Ok(state)
 }
 

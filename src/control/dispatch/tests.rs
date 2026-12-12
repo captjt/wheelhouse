@@ -825,7 +825,7 @@ fn a_cancel_of_an_embedded_run_goes_stopping_and_tells_its_worker() {
     assert_eq!(again.revision, 6);
     let e = cancel(&shared, &Submitter::Owner, acc.run, Cancel { expected_revision: Some(5), pane: Pane::Keep, reason: None, command: Some(cmd) }).unwrap_err();
     assert_eq!(e.code, ErrorCode::RequestConflict);
-    let noop = cancel(&shared, &Submitter::Owner, acc.run, cancel_req(None, Pane::Close)).unwrap();
+    let noop = cancel_locked(&mut shared.lock(), &Submitter::Owner, acc.run, cancel_req(None, Pane::Close)).unwrap();
     assert_eq!(noop.revision, 6, "a second cancel on Stopping changes nothing");
     assert_eq!(commands(&shared.lock()).iter().filter(|c| matches!(c.body, Command::Cancel(_))).count(), 1);
 }
