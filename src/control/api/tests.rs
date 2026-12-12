@@ -316,6 +316,8 @@ async fn what_isnt_a_request_never_reaches_the_dispatcher() {
     herdr["spec"]["placement"] = json!({ "mode": "basic", "host": "herdr:studio" });
     for (body, status, code) in [
         ("{".to_string(), 400, "malformed"),
+        ("[]".to_string(), 400, "malformed"),
+        (json!({ "request_id": "11111111111111111111111111111111" }).to_string(), 400, "malformed"),
         (dup, 400, "malformed"),
         (bad_id.to_string(), 400, "malformed"),
         (json!({ "v": 1 }).to_string(), 400, "malformed"),
@@ -728,6 +730,15 @@ async fn retry_supersedes_and_queues_the_run_again() {
     let (st, _, v) = hub.post(&uri, json!({ "command_id": "d0000000000000000000000000000004", "action": "retry", "expected_revision": rev + 1 })).await;
     assert_eq!((st, v["run"]["status"].as_str()), (StatusCode::OK, Some("queued")), "{v}");
     assert_eq!(kinds(&hub.core(), &acc.docket).last().unwrap(), "observed");
+
+    // A queued run has nothing to retry.
+    let mut c = core();
+    let acc = accept::submit_in(&mut c, &crate::control::admit::tests::submission(crate::control::admit::tests::spec_a(), REQ)).unwrap();
+    let hub = Hub::new(c);
+    let (st, _, v) =
+        hub.post(&format!("/api/v1/runs/{}/commands", acc.run.hex()), json!({ "command_id": "d0000000000000000000000000000006", "action": "retry", "expected_revision": 1 })).await;
+    assert_eq!((st.as_u16(), v["error"]["code"].as_str()), (409, Some("stale_revision")), "{v}");
+    assert!(v["error"]["message"].as_str().unwrap().ends_with("is queued: there's no ended attempt to retry."), "{v}");
 
     // A run that ended exited isn't retried.
     let mut c = core();

@@ -216,6 +216,9 @@ fn submitted(acc: &Accepted) -> Response {
 #[allow(clippy::result_large_err)] // The API's own error body (§3.5), answered as it is.
 fn request(shared: &Shared, body: &[u8]) -> std::result::Result<RunRequest, ApiError> {
     let v: Value = serde_json::from_slice(body).map_err(|e| api_error(ErrorCode::Malformed, format!("The body isn't JSON: {e}.")))?;
+    if !v.is_object() || v.get("v").is_none() {
+        return Err(api_error(ErrorCode::Malformed, "That isn't a run request: it's an object with \"v\", \"request_id\" and \"spec\"."));
+    }
     // The versions first: another version's shape may not read as this one's.
     if v.get("v").and_then(Value::as_u64) != Some(1) {
         return Err(api_error(ErrorCode::UnsupportedVersion, "This hub takes run requests of version 1 (\"v\": 1)."));
@@ -719,13 +722,17 @@ fn retry(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, r: &RunRow, current: O
             }
         }
     }
-    let rs = tr::run_step(&tr::Run { status: r.status, desired: r.desired, outcome: r.outcome }, &tr::RunEvent::Retry, Actor::Owner).map_err(|_| {
-        let how = r.outcome.map(|o| cs::word(&o).replace('_', " ")).unwrap_or_else(|| cs::word(&r.status));
-        refused_on(
+    let rs = tr::run_step(&tr::Run { status: r.status, desired: r.desired, outcome: r.outcome }, &tr::RunEvent::Retry, Actor::Owner).map_err(|_| match r.outcome {
+        Some(o) => refused_on(
             ErrorCode::AlreadyEnded,
-            format!("{} ended {how}: only a run that failed, was lost, never started or was superseded is retried. Start a new run instead.", r.alias()),
+            format!(
+                "{} ended {}: only a run that failed, was lost, never started or was superseded is retried. Start a new run instead.",
+                r.alias(),
+                cs::word(&o).replace('_', " ")
+            ),
             &r,
-        )
+        ),
+        None => refused_on(ErrorCode::StaleRevision, format!("{} is {}: there's no ended attempt to retry.", r.alias(), cs::word(&r.status).replace('_', " ")), &r),
     })?;
     if let Some(inst) = &r.role_instance
         && let Some(other) = cs::run_holding(tx.conn(), inst)?
