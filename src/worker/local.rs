@@ -17,11 +17,12 @@ use axum::routing::post;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::journal::Consumed;
 use super::{Admission, ExecStart, Worker};
 use crate::execution::codes::{ApiError, ErrorCode, ReasonCode};
 use crate::execution::ids::CorrelationId;
 use crate::execution::journal::{CreateOutcome, ExecReport, WrapperRegistration};
-use crate::execution::wire::{EventBody, Lane, Stream, WorkspaceDisposition};
+use crate::execution::wire::{EventBody, Lane, Stream};
 
 pub const REGISTER: &str = "/worker/local/v1/register";
 pub const ACTIVATE: &str = "/worker/local/v1/activate";
@@ -70,6 +71,30 @@ fn wait() -> Response {
 }
 
 const GONE: &str = "This launch was replaced: this pane gets nothing.";
+const CANCELED: &str = "This run was canceled: Wheelhouse didn't start this agent.";
+
+/// C6: a launch hands its Launch only to the wrapper in its own pane.
+/// Registered from another block than the one Rex made: 409.
+fn not_its_pane(l: &super::journal::Launch) -> Option<Response> {
+    match (&l.create, &l.registered) {
+        (CreateOutcome::Created { block, .. }, Some(r)) if &r.block != block => Some(error(ErrorCode::DuplicateWrapper, DUPLICATE)),
+        _ => None,
+    }
+}
+
+/// How a refused exec is journaled: `exec: refused` with its reason's
+/// snake-case name first, so a reconciliation after a restart ends the
+/// launch the same way (C3). A canceled run is `canceled_by_owner`.
+pub fn refusal_why(reason: ReasonCode, detail: &str) -> String {
+    let code = serde_json::to_value(reason).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_else(|| "other".into());
+    if detail.is_empty() { code } else { format!("{code}: {detail}") }
+}
+
+/// The reason a refused exec was journaled with (`refusal_why`).
+pub fn refusal_of(why: &str) -> ReasonCode {
+    let code = why.split(':').next().unwrap_or_default().trim();
+    serde_json::from_value(serde_json::Value::String(code.to_string())).unwrap_or(ReasonCode::NotAdmitted)
+}
 const DUPLICATE: &str = "Another pane already holds this launch: this one gets nothing.";
 
 /// §8.3 step 2. Void: 410, and the worker closes the pane. Another pane or
@@ -109,14 +134,23 @@ impl Worker {
             _ => String::new(),
         };
         let reg = WrapperRegistration { block: b.block.clone(), pid: b.pid, at: crate::time::now_ms() };
-        self.tx(|t| {
-            t.set_registered(l.binding, l.spawn, &reg)?;
+        // The first registration wins, in its own transaction: a second
+        // wrapper racing it gets 409 (C6).
+        let first = self.tx(|t| {
+            if !t.set_registered(l.binding, l.spawn, &reg)? {
+                return Ok(false);
+            }
             if !matches!(l.create, CreateOutcome::Created { .. }) {
                 t.set_create(l.binding, l.spawn, &CreateOutcome::Created { session, window: None, block: b.block.clone() })?;
             }
-            t.event(l.control, &Stream::Attempt { attempt: l.attempt }, Lane::Run, &EventBody::Registered { binding: l.binding, block: b.block.clone() })
+            t.event(l.control, &Stream::Attempt { attempt: l.attempt }, Lane::Run, &EventBody::Registered { binding: l.binding, block: b.block.clone() })?;
+            Ok(true)
         })?;
+        if !first {
+            return Ok(error(ErrorCode::DuplicateWrapper, DUPLICATE));
+        }
         self.partition.insert(&b.block);
+        self.made(&b.block);
         self.events.notify_waiters();
         Ok(wait())
     }
@@ -151,21 +185,22 @@ impl Worker {
         if l.registered.is_none() {
             return Ok(Some(error(ErrorCode::Malformed, "Register first.")));
         }
+        if let Some(r) = not_its_pane(&l) {
+            return Ok(Some(r));
+        }
         let Some(a) = &l.activation else { return Ok(None) };
         if matches!(a.exec, Some(ExecReport::Refused { .. })) {
             return Ok(Some(error(ErrorCode::AlreadyEnded, "Wheelhouse didn't start this agent.")));
         }
-        if a.consumed_at.is_none() {
-            let fenced = self.read(|t| t.fenced(l.control, l.attempt))?;
-            if fenced {
-                return Ok(Some(error(ErrorCode::AlreadyEnded, "This run was canceled: Wheelhouse didn't start this agent.")));
-            }
-            if a.boot != self.boot || self.mono_ms() > a.deadline_mono_ms {
-                return Ok(Some(error(ErrorCode::Gone, "This agent's activation expired.")));
-            }
-            if !self.tx(|t| t.consume(l.binding, l.spawn))? {
-                return Ok(Some(error(ErrorCode::Gone, GONE)));
-            }
+        // Every refusal is checked in the consume's own transaction (C4): a
+        // Cancel's fence can't slip in between a read and the consume.
+        let at = Some((self.boot, self.mono_ms()));
+        match self.tx(|t| t.consume_at(l.binding, l.spawn, at))? {
+            Consumed::Now | Consumed::Already => {}
+            Consumed::Missing => return Ok(None),
+            Consumed::Void => return Ok(Some(error(ErrorCode::Gone, GONE))),
+            Consumed::Fenced => return Ok(Some(error(ErrorCode::AlreadyEnded, CANCELED))),
+            Consumed::OtherBoot | Consumed::Expired => return Ok(Some(error(ErrorCode::Gone, "This agent's activation expired."))),
         }
         let Some(act) = &a.activate else {
             return Ok(Some(error(ErrorCode::Gone, "This agent's activation is gone.")));
@@ -197,6 +232,9 @@ impl Worker {
         let Some(a) = l.activation.clone().filter(|a| a.consumed_at.is_some()) else {
             return Ok(error(ErrorCode::StaleRevision, "This agent isn't activated: poll activate first."));
         };
+        if let Some(r) = not_its_pane(&l) {
+            return Ok(r);
+        }
         let start = ExecStart {
             control: l.control,
             attempt: l.attempt,
@@ -208,11 +246,20 @@ impl Worker {
         };
         if !b.ok {
             let why = b.why.clone().unwrap_or_else(|| "the agent didn't start".into());
-            let was_started = matches!(a.exec, Some(ExecReport::Started));
-            self.tx(|t| t.set_exec(l.binding, &ExecReport::Failed { why: why.clone() }))?;
-            // N10: after its admission, the tracker ends it (A19t, failed).
-            if was_started && let Some(admit) = self.admit() {
-                admit.exec_failed(&start, &why);
+            if l.ran() {
+                // N10: after its admission, the tracker ends it (A19t, failed).
+                self.tx(|t| t.set_exec(l.binding, &ExecReport::Failed { why: why.clone() }))?;
+                if let Some(admit) = self.admit() {
+                    admit.exec_failed(&start, &why);
+                }
+            } else {
+                // C3: before its admission, nothing ran: the launch ends now,
+                // its pane closed with proof, then `NotAdmitted {exec_failed}`
+                // (A12), or `Stopped {never_started}` if it was canceled.
+                let refused = ExecReport::Refused { why: refusal_why(ReasonCode::ExecFailed, &why) };
+                self.tx(|t| t.set_exec(l.binding, &refused))?;
+                let w = self.clone();
+                tokio::spawn(async move { w.end_refused(&l).await });
             }
             return Ok((StatusCode::OK, Json(json!({}))).into_response());
         }
@@ -220,6 +267,11 @@ impl Worker {
             Some(ExecReport::Started) => return Ok((StatusCode::OK, Json(json!({}))).into_response()),
             Some(ExecReport::Refused { .. }) => return Ok(error(ErrorCode::AlreadyEnded, "Wheelhouse didn't start this agent.")),
             _ => {}
+        }
+        // C1: canceled before its admission: no admission now, the Cancel
+        // stops it.
+        if l.fenced {
+            return Ok(error(ErrorCode::AlreadyEnded, CANCELED));
         }
         let Some(admit) = self.admit().cloned() else {
             return Ok(error(ErrorCode::Unavailable, "Wheelhouse can't start agents here yet: try again."));
@@ -240,10 +292,10 @@ impl Worker {
                 Ok((StatusCode::OK, Json(json!({}))).into_response())
             }
             Admission::Refused { reason, canceled } => {
-                let why = format!("{reason:?}");
+                let why = refusal_why(if canceled { ReasonCode::CanceledByOwner } else { reason }, "");
                 self.tx(|t| t.set_exec(l.binding, &ExecReport::Refused { why }))?;
                 let w = self.clone();
-                tokio::spawn(async move { w.refused(&l, reason, canceled).await });
+                tokio::spawn(async move { w.end_refused(&l).await });
                 let (code, msg) = if canceled {
                     (ErrorCode::AlreadyEnded, "This run was canceled: Wheelhouse didn't start this agent.")
                 } else {
@@ -258,27 +310,17 @@ impl Worker {
         }
     }
 
-    /// An exec the control plane refused: close the pane with proof, then
-    /// `NotAdmitted` (A12) or, for a canceled run, `Stopped {never_started}` (A21).
-    async fn refused(&self, l: &super::journal::Launch, reason: ReasonCode, canceled: bool) {
-        // The wrapper exits on its 409: give it a moment, then close.
+    /// An exec that won't happen (refused by the control plane, or failed
+    /// before its admission): once the wrapper has gone, its pane closed
+    /// with proof, then the end its journal says (`recover::end_unstarted`).
+    /// Without proof yet, the sweep tries again each pass (C2).
+    async fn end_refused(&self, l: &super::journal::Launch) {
+        // The wrapper exits on its answer: give it a moment, then close.
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        let Some(block) = l.block() else { return };
-        for _ in 0..30 {
-            if self.close_with_proof(l.session(), block).await {
-                let a = l.activation.as_ref().map(|a| a.activation);
-                let event = match (canceled, a) {
-                    (true, _) | (false, None) => EventBody::Stopped { never_started: true, process_gone: false, workspace: WorkspaceDisposition::Released },
-                    (false, Some(activation)) => EventBody::NotAdmitted { activation, binding: l.binding, reason },
-                };
-                if let Err(e) = self.end_launch(l, event) {
-                    say!("worker: ending {}: {e:#}", l.attempt);
-                }
-                return;
-            }
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let Ok(Some(now)) = self.read(|t| t.launch(l.binding, l.spawn)) else { return };
+        if let Err(e) = self.end_unstarted(&now, true).await {
+            say!("worker: ending {}: {e:#}", l.attempt);
         }
-        say!("worker: {block} didn't close after its exec was refused; the sweep tries again");
     }
 }
 

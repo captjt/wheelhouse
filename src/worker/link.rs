@@ -147,8 +147,9 @@ impl Worker {
                         t.fence(control, v.attempt)?;
                         t.launches_of(control, v.attempt)
                     })?;
-                    if let Some(l) = launches.into_iter().filter(|l| l.void.is_none() && !l.consumed()).max_by_key(|l| l.spawn) {
-                        self.stop_unstarted(&l).await?;
+                    // As a Cancel with its pane closed (C1).
+                    if let Some(l) = launches.into_iter().filter(|l| l.void.is_none()).max_by_key(|l| l.spawn) {
+                        self.stop(&l, true).await?;
                     }
                 }
             }
@@ -156,10 +157,35 @@ impl Worker {
         Ok(())
     }
 
+    /// A command that couldn't be applied is journaled `rejected`, and
+    /// `CommandRejected` says so (the control plane voids it), so the link
+    /// goes on past it rather than meeting it again after every Register
+    /// (C12). Only a journal that can't take even that stops the link.
+    fn reject(&self, control: ControlId, c: &crate::execution::wire::WireCommand, e: &anyhow::Error) -> Result<()> {
+        say!("worker: command {} ({}) wasn't applied: {e:#}", c.cmd_seq, c.command);
+        self.tx(|t| {
+            if t.command(control, c)?.is_none() {
+                t.put_command(control, c, "rejected")?;
+            }
+            let detail = crate::runtime::redact_secrets(&format!("{e:#}"));
+            t.event(
+                control,
+                &crate::execution::wire::Stream::Principal,
+                crate::execution::wire::Lane::Control,
+                &crate::execution::wire::EventBody::CommandRejected { command: c.command, reason: crate::execution::codes::ReasonCode::Other, detail },
+            )
+        })?;
+        self.events.notify_waiters();
+        Ok(())
+    }
+
     /// Drive one link until it fails: register, then exchange. The caller
     /// supervises it and calls again after a failure.
     pub async fn pump(&self, link: Arc<dyn ControlLink>) -> Result<()> {
         let control = link.control();
+        // §8.1: reconciliation, then offers. No Register, so no offers,
+        // until the boot's pass has run (C5).
+        self.until_booted().await;
         let welcome = link.register(self.register_message(link.as_ref())?).await?;
         self.welcome(control, &welcome).await?;
         let header: Header = welcome.header.clone();
@@ -179,7 +205,9 @@ impl Worker {
             let mut commands = reply.commands;
             commands.sort_by_key(|c| c.cmd_seq);
             for c in &commands {
-                self.apply(control, c).await?;
+                if let Err(e) = self.apply(control, c).await {
+                    self.reject(control, c, &e)?;
+                }
             }
         }
     }

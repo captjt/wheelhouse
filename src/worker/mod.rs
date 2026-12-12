@@ -71,6 +71,9 @@ pub struct Settings {
     /// How long the boot's reconciliation waits for complete coverage
     /// before it runs anyway (§8.6 step 2).
     pub boot_wait: Duration,
+    /// How often Rex's `instance_id` is read again while it's followed,
+    /// besides each time the follower reconnects (C13).
+    pub rex_check: Duration,
 }
 
 impl Settings {
@@ -84,6 +87,7 @@ impl Settings {
             path: None,
             tick: Duration::from_secs(1),
             boot_wait: recover::BOOT_WAIT,
+            rex_check: Duration::from_secs(30),
         }
     }
 
@@ -173,6 +177,9 @@ struct Memory {
     names: HashMap<(BindingId, u32), String>,
     /// Fenced launches whose pane isn't proven closed yet, and why.
     unproven: HashMap<(BindingId, u32), ReasonCode>,
+    /// Panes this boot learned of, and when: the mirror may not show one
+    /// yet, so its absence there proves nothing for a while.
+    made: HashMap<String, Instant>,
     draining: bool,
     revoked: bool,
 }
@@ -193,6 +200,9 @@ pub struct Inner {
     pub activations: tokio::sync::Notify,
     /// An event was journaled: wakes the link.
     pub events: tokio::sync::Notify,
+    /// The boot's reconciliation has run: the link registers, and so takes
+    /// offers, only after it (§8.1, C5).
+    booted: tokio::sync::watch::Sender<bool>,
     path_env: OnceLock<String>,
 }
 
@@ -244,6 +254,7 @@ impl Worker {
             mem: Mutex::new(Memory::default()),
             activations: tokio::sync::Notify::new(),
             events: tokio::sync::Notify::new(),
+            booted: tokio::sync::watch::Sender::new(false),
             path_env: OnceLock::new(),
         })))
     }
@@ -255,6 +266,29 @@ impl Worker {
 
     pub fn admit(&self) -> Option<&Arc<dyn Admit>> {
         self.admit.get()
+    }
+
+    /// Note that the boot's reconciliation has run.
+    pub fn set_booted(&self) {
+        self.booted.send_replace(true);
+    }
+
+    /// Wait until the boot's reconciliation has run.
+    pub async fn until_booted(&self) {
+        let mut rx = self.booted.subscribe();
+        let _ = rx.wait_for(|b| *b).await;
+    }
+
+    /// Note a pane this boot learned of (a create's reply, a registration,
+    /// a reconciliation's find).
+    pub fn made(&self, block: &str) {
+        self.mem(|m| m.made.insert(block.to_string(), Instant::now()));
+    }
+
+    /// Whether the mirror can't be trusted yet to show `block`: this boot
+    /// learned of it less than `gone_grace` ago.
+    pub fn fresh(&self, block: &str) -> bool {
+        self.mem(|m| m.made.get(block).is_some_and(|t| t.elapsed() < self.settings.gone_grace))
     }
 
     /// This boot's monotonic clock, in ms.
@@ -321,8 +355,8 @@ impl Worker {
             Some(s) => Some(s.to_string()),
             None => match self.observe.pane(block) {
                 observe::Seen::Here(p) => Some(p.session),
-                observe::Seen::Gone => return true,
-                observe::Seen::Unknown => None,
+                observe::Seen::Gone if !self.fresh(block) => return true,
+                observe::Seen::Gone | observe::Seen::Unknown => None,
             },
         };
         if let Some(s) = &session {
@@ -331,7 +365,9 @@ impl Worker {
                 Err(e) => say!("worker: closing {block}: {e:#}"),
             }
         }
-        matches!(self.observe.pane(block), observe::Seen::Gone)
+        // Absence proves the close only once the mirror can be trusted to
+        // show the pane: never for one this boot made a moment ago.
+        matches!(self.observe.pane(block), observe::Seen::Gone) && !self.fresh(block)
     }
 }
 

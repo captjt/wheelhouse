@@ -227,6 +227,8 @@ pub struct Launch {
     pub registered: Option<WrapperRegistration>,
     pub void: Option<LaunchVoid>,
     pub activation: Option<Activation>,
+    /// A Cancel fenced its attempt (`wj_fences`, S4).
+    pub fenced: bool,
 }
 
 impl Launch {
@@ -248,6 +250,13 @@ impl Launch {
 
     pub fn consumed(&self) -> bool {
         self.activation.as_ref().is_some_and(|a| a.consumed_at.is_some())
+    }
+
+    /// The agent ran: its exec was admitted (`exec: started`, N1). A
+    /// consumed activation alone isn't that: the wrapper may hold its
+    /// Launch with its admission still to come.
+    pub fn ran(&self) -> bool {
+        matches!(self.activation.as_ref().and_then(|a| a.exec.as_ref()), Some(ExecReport::Started))
     }
 
     /// §3.11's view, for the inventory and `wh worker status`.
@@ -461,7 +470,8 @@ pub struct Tx<'a> {
 
 const LAUNCH_COLS: &str = "l.control, l.binding_id, l.spawn, l.run_id, l.n, l.generation, l.correlation, l.idempotency_key, l.intent_at, l.create_state, l.session, \
     l.window, l.block, l.why, l.registered_block, l.registered_pid, l.registered_at, l.void, l.void_reason, l.voided_at, \
-    a.control, a.activation_id, a.boot_id, a.deadline_mono_ms, a.received_at, a.consumed_at, a.exec, a.exec_why, a.activate";
+    a.control, a.activation_id, a.boot_id, a.deadline_mono_ms, a.received_at, a.consumed_at, a.exec, a.exec_why, a.activate, \
+    f.run_id IS NOT NULL";
 
 fn launch_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Launch>> {
     let s = |i: usize| r.get::<_, Option<String>>(i);
@@ -472,6 +482,7 @@ fn launch_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Launch>> {
     let (void, void_reason, voided_at) = (r.get::<_, i64>(17)?, s(18)?, s(19)?);
     let (a_control, a_id, a_boot, a_deadline, a_received, a_consumed, a_exec, a_why, a_activate) =
         (s(20)?, s(21)?, s(22)?, r.get::<_, Option<i64>>(23)?, s(24)?, s(25)?, s(26)?, s(27)?, s(28)?);
+    let fenced = r.get::<_, bool>(29)?;
     Ok((|| {
         let create = match create_state.as_str() {
             "pending" => CreateOutcome::Pending,
@@ -516,6 +527,7 @@ fn launch_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Launch>> {
             registered,
             void,
             activation,
+            fenced,
         })
     })())
 }
@@ -547,6 +559,25 @@ fn reservation_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Reservation
 }
 
 const RESERVATION_COLS: &str = "offer_id, control, run_id, n, slots, workspace_key, boot_id, lease_until_mono_ms, state";
+
+/// What consuming an activation came to (§8.3 step 4, C4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Consumed {
+    /// Consumed now: its Launch may go to the wrapper.
+    Now,
+    /// Consumed before: the same Launch goes to the same wrapper again.
+    Already,
+    /// No launch, or no activation for it yet.
+    Missing,
+    /// The launch is void (V6).
+    Void,
+    /// A Cancel fenced the attempt (S4).
+    Fenced,
+    /// Received in another boot, never consumed: void (§8.6 step 1).
+    OtherBoot,
+    /// Past its deadline on this boot's monotonic clock.
+    Expired,
+}
 
 /// Why a reservation wasn't made.
 #[derive(Debug, PartialEq, Eq)]
@@ -693,12 +724,16 @@ impl Tx<'_> {
         Ok(())
     }
 
-    pub fn set_registered(&self, binding: BindingId, spawn: u32, reg: &WrapperRegistration) -> Result<()> {
-        self.tx.execute(
-            "UPDATE wj_launches SET registered_block = ?3, registered_pid = ?4, registered_at = ?5 WHERE binding_id = ?1 AND spawn = ?2",
+    /// Record the wrapper that proved its pane. Only the first: a launch
+    /// registered by another pane or pid keeps it, and this says false
+    /// (C6). The same wrapper again is true, and changes nothing.
+    pub fn set_registered(&self, binding: BindingId, spawn: u32, reg: &WrapperRegistration) -> Result<bool> {
+        let n = self.tx.execute(
+            "UPDATE wj_launches SET registered_block = ?3, registered_pid = ?4, registered_at = COALESCE(registered_at, ?5) \
+             WHERE binding_id = ?1 AND spawn = ?2 AND (registered_block IS NULL OR (registered_block = ?3 AND registered_pid = ?4))",
             params![binding.hex(), spawn, reg.block, reg.pid, reg.at],
         )?;
-        Ok(())
+        Ok(n == 1)
     }
 
     /// V6: fence a launch. Refused (false) when its binding's activation was
@@ -718,8 +753,10 @@ impl Tx<'_> {
     }
 
     fn launches_where(&self, cond: &str, p: impl rusqlite::Params) -> Result<Vec<Launch>> {
-        let sql =
-            format!("SELECT {LAUNCH_COLS} FROM wj_launches l LEFT JOIN wj_activations a ON a.binding_id = l.binding_id WHERE {cond} ORDER BY l.intent_at, l.binding_id, l.spawn");
+        let sql = format!(
+            "SELECT {LAUNCH_COLS} FROM wj_launches l LEFT JOIN wj_activations a ON a.binding_id = l.binding_id \
+             LEFT JOIN wj_fences f ON f.control = l.control AND f.run_id = l.run_id AND f.n = l.n WHERE {cond} ORDER BY l.intent_at, l.binding_id, l.spawn"
+        );
         let mut st = self.tx.prepare(&sql)?;
         let rows = st.query_map(p, launch_row)?;
         rows.map(|r| r?).collect()
@@ -761,12 +798,55 @@ impl Tx<'_> {
     /// Consume a binding's activation, unless its launch is void (V6): the
     /// fence and the consume can't both win. True when it's consumed now.
     pub fn consume(&self, binding: BindingId, spawn: u32) -> Result<bool> {
-        let void: i64 = self.tx.query_row("SELECT void FROM wj_launches WHERE binding_id = ?1 AND spawn = ?2", params![binding.hex(), spawn], |r| r.get(0))?;
+        Ok(self.consume_at(binding, spawn, None)? == Consumed::Now)
+    }
+
+    /// Consume a binding's activation, checking in this one transaction
+    /// everything that refuses it (C4): a void launch (V6), a Cancel's fence
+    /// (S4), and, given this boot and its monotonic now, an activation from
+    /// another boot or past its deadline. A consumed one stays consumed:
+    /// its Launch goes again to the same wrapper, unless it's fenced since.
+    pub fn consume_at(&self, binding: BindingId, spawn: u32, at: Option<(BootId, u64)>) -> Result<Consumed> {
+        let Some((void, fenced)) = self
+            .tx
+            .query_row(
+                "SELECT l.void, EXISTS (SELECT 1 FROM wj_fences f WHERE f.control = l.control AND f.run_id = l.run_id AND f.n = l.n) \
+                 FROM wj_launches l WHERE l.binding_id = ?1 AND l.spawn = ?2",
+                params![binding.hex(), spawn],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?)),
+            )
+            .optional()?
+        else {
+            return Ok(Consumed::Missing);
+        };
         if void != 0 {
-            return Ok(false);
+            return Ok(Consumed::Void);
         }
-        let n = self.tx.execute("UPDATE wj_activations SET consumed_at = ?2 WHERE binding_id = ?1 AND consumed_at IS NULL", params![binding.hex(), crate::time::now_ms()])?;
-        Ok(n == 1)
+        if fenced {
+            return Ok(Consumed::Fenced);
+        }
+        let Some((boot, deadline, consumed)) = self
+            .tx
+            .query_row("SELECT boot_id, deadline_mono_ms, consumed_at IS NOT NULL FROM wj_activations WHERE binding_id = ?1", [binding.hex()], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, bool>(2)?))
+            })
+            .optional()?
+        else {
+            return Ok(Consumed::Missing);
+        };
+        if consumed {
+            return Ok(Consumed::Already);
+        }
+        if let Some((this, now)) = at {
+            if boot != this.hex() {
+                return Ok(Consumed::OtherBoot);
+            }
+            if now > deadline as u64 {
+                return Ok(Consumed::Expired);
+            }
+        }
+        self.tx.execute("UPDATE wj_activations SET consumed_at = ?2 WHERE binding_id = ?1 AND consumed_at IS NULL", params![binding.hex(), crate::time::now_ms()])?;
+        Ok(Consumed::Now)
     }
 
     pub fn set_exec(&self, binding: BindingId, e: &ExecReport) -> Result<()> {
@@ -1039,6 +1119,65 @@ mod tests {
             let (f, k) = (fence.join().unwrap(), consume.join().unwrap());
             assert!(f ^ k, "fence {f}, consume {k}: exactly one wins");
         }
+    }
+
+    /// C4: the consume reports what refused it, checked in its own
+    /// transaction: a fence, a void launch, another boot, a passed deadline.
+    #[test]
+    fn the_consume_says_what_refused_it() {
+        let dir = temp_dir("consume-at");
+        let (mut j, _) = Journal::open(&dir.0).unwrap();
+        let (c, boot) = (control(), BootId(random_id()));
+        let make = |j: &mut Journal, deadline: u64, act_boot: BootId| {
+            let (a, b) = (attempt(), BindingId(random_id()));
+            j.tx(|t| t.put_launch(c, a, b, 1, 1, CorrelationId(random_id()), None)).unwrap();
+            let act = Activate {
+                attempt: a,
+                activation: ActivationId(random_id()),
+                binding: b,
+                generation: 1,
+                intent_revision: 3,
+                ttl_ms: 60_000,
+                launch: crate::execution::wire::Launch { argv: vec!["claude".into()], env: Default::default(), unset: vec![], cwd: "/w".into(), then_deliver: None, token: false },
+            };
+            j.tx(|t| t.put_activation(c, &act, act_boot, deadline)).unwrap();
+            (a, b)
+        };
+        let at = Some((boot, 1_000));
+        assert_eq!(j.tx(|t| t.consume_at(BindingId(random_id()), 1, at)).unwrap(), Consumed::Missing);
+        let (_, b) = make(&mut j, 5_000, boot);
+        assert_eq!(j.tx(|t| t.consume_at(b, 1, at)).unwrap(), Consumed::Now);
+        assert_eq!(j.tx(|t| t.consume_at(b, 1, at)).unwrap(), Consumed::Already, "the same Launch again");
+        let (a, b) = make(&mut j, 5_000, boot);
+        j.tx(|t| t.fence(c, a)).unwrap();
+        assert_eq!(j.tx(|t| t.consume_at(b, 1, at)).unwrap(), Consumed::Fenced);
+        let (_, b) = make(&mut j, 5_000, boot);
+        j.tx(|t| t.void_launch(b, 1, ReasonCode::WrapperGone)).unwrap();
+        assert_eq!(j.tx(|t| t.consume_at(b, 1, at)).unwrap(), Consumed::Void);
+        let (_, b) = make(&mut j, 5_000, BootId(random_id()));
+        assert_eq!(j.tx(|t| t.consume_at(b, 1, at)).unwrap(), Consumed::OtherBoot);
+        let (_, b) = make(&mut j, 500, boot);
+        assert_eq!(j.tx(|t| t.consume_at(b, 1, at)).unwrap(), Consumed::Expired);
+        // A consumed one fenced since: refused from now on.
+        let (a, b) = make(&mut j, 5_000, boot);
+        assert_eq!(j.tx(|t| t.consume_at(b, 1, at)).unwrap(), Consumed::Now);
+        j.tx(|t| t.fence(c, a)).unwrap();
+        assert_eq!(j.tx(|t| t.consume_at(b, 1, at)).unwrap(), Consumed::Fenced);
+        assert!(j.read(|t| t.launch(b, 1)).unwrap().unwrap().fenced, "the launch shows its fence");
+    }
+
+    /// C6: a second registrant is refused; the same wrapper again isn't.
+    #[test]
+    fn a_second_registrant_is_refused() {
+        let dir = temp_dir("register");
+        let (mut j, _) = Journal::open(&dir.0).unwrap();
+        let (c, b) = (control(), BindingId(random_id()));
+        j.tx(|t| t.put_launch(c, attempt(), b, 1, 1, CorrelationId(random_id()), None)).unwrap();
+        let reg = |block: &str, pid| WrapperRegistration { block: block.into(), pid, at: "x".into() };
+        assert!(j.tx(|t| t.set_registered(b, 1, &reg("block:91", 7))).unwrap());
+        assert!(j.tx(|t| t.set_registered(b, 1, &reg("block:91", 7))).unwrap(), "the same wrapper");
+        assert!(!j.tx(|t| t.set_registered(b, 1, &reg("block:91", 8))).unwrap(), "another pid");
+        assert!(!j.tx(|t| t.set_registered(b, 1, &reg("block:92", 7))).unwrap(), "another pane");
     }
 
     /// The launch's unique pane: one live launch per block.

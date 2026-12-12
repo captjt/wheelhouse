@@ -227,14 +227,23 @@ impl Worker {
     /// Journal and say a create's outcome. A wrapper that registered first
     /// proved the creation: its identity stands, and an Unknown or a
     /// NotCreated after it changes nothing (§8.3 step 2).
-    fn created(&self, control: ControlId, b: &Bind, label: &str, outcome: CreateOutcome) -> Result<()> {
+    pub(super) fn created(&self, control: ControlId, b: &Bind, label: &str, outcome: CreateOutcome) -> Result<()> {
         let stream = Stream::Attempt { attempt: b.attempt };
         let ins = self.capability_instance();
         let worker = self.worker;
         let block = self.tx(|t| {
             let Some(l) = t.launch(b.binding, b.spawn)? else { return Ok(None) };
             let registered = l.registered.is_some();
+            // C7: once the journal says Created (a registration, or the
+            // sweep's find of the wrapper's record), a create reply never
+            // downgrades it. The same pane's reply only fills in the session
+            // a registration couldn't know, and says Bound then.
+            let known = match &l.create {
+                CreateOutcome::Created { session, block, .. } => Some((session.clone(), block.clone())),
+                _ => None,
+            };
             match &outcome {
+                CreateOutcome::Created { block, .. } if known.as_ref().is_some_and(|(s, b)| !s.is_empty() || b != block) => Ok(None),
                 CreateOutcome::Created { session, window, block } => {
                     t.set_create(b.binding, b.spawn, &outcome)?;
                     let binding = crate::execution::binding::Binding {
@@ -255,7 +264,7 @@ impl Worker {
                     t.event(control, &stream, Lane::Run, &EventBody::Bound { binding })?;
                     Ok(Some(block.clone()))
                 }
-                _ if registered => Ok(None),
+                _ if registered || known.is_some() => Ok(None),
                 CreateOutcome::NotCreated { why } => {
                     t.set_create(b.binding, b.spawn, &outcome)?;
                     if b.spawn >= MAX_SPAWN
@@ -276,6 +285,7 @@ impl Worker {
         })?;
         if let Some(block) = block {
             self.partition.insert(&block);
+            self.made(&block);
             self.mem(|m| m.created_at.insert((b.binding, b.spawn), Instant::now()));
         }
         self.events.notify_waiters();
@@ -343,10 +353,20 @@ impl Worker {
             self.events.notify_waiters();
             return Ok(());
         };
-        let started = l.activation.as_ref().is_some_and(|a| a.consumed_at.is_some());
-        if started {
+        self.stop(&l, c.close_pane).await
+    }
+
+    /// Stop a launch its control plane canceled (a Cancel, or Welcome's
+    /// `Stop`), its fence already journaled. "Ran" means its exec was
+    /// admitted (C1): only then is the agent there, and the tracker owns its
+    /// end (B1): the worker closes its pane, or interrupts it. Anything
+    /// short of that, a consumed activation whose admission hasn't come
+    /// included, is closed with proof and ends `Stopped {never_started}`
+    /// (A21); without proof yet, the sweep tries again (C2).
+    pub(super) async fn stop(&self, l: &super::journal::Launch, close_pane: bool) -> Result<()> {
+        if l.ran() {
             if let (Some(block), Some(session)) = (l.block(), l.session()) {
-                if c.close_pane {
+                if close_pane {
                     let _ = self.rex.close(session, block).await;
                 } else {
                     let _ = self.rex.keys(session, block, &["escape"]).await;
@@ -354,30 +374,28 @@ impl Worker {
             }
             return Ok(());
         }
-        self.stop_unstarted(&l).await
-    }
-
-    /// Close a launch that never started with proof, then `Stopped
-    /// {never_started}` (A21). Without proof yet, the sweep tries again.
-    pub(super) async fn stop_unstarted(&self, l: &super::journal::Launch) -> Result<()> {
-        if let Some(block) = l.block()
-            && !self.close_with_proof(l.session(), block).await
-        {
-            return Ok(());
-        }
-        self.end_launch(l, EventBody::Stopped { never_started: true, process_gone: false, workspace: WorkspaceDisposition::Released })
+        self.end_unstarted(l, true).await.map(|_| ())
     }
 
     /// The worker ends a launch itself: the event, and its reservation
     /// released, in one journal transaction. (A cancel's fence is
     /// `wj_fences`; a launch is void only for §5.3's reasons.)
     pub(super) fn end_launch(&self, l: &super::journal::Launch, event: EventBody) -> Result<()> {
-        self.tx(|t| {
+        let ended = self.tx(|t| {
+            // Once only: a launch whose reservation is already released has
+            // had its end (the endpoint and a sweep can race to it).
             if let Some(r) = t.reservation_of(l.control, l.attempt)? {
+                if !matches!(r.state, ReservationState::Held | ReservationState::Preparing | ReservationState::Launched) {
+                    return Ok(false);
+                }
                 t.set_reservation(r.offer, ReservationState::Released)?;
             }
-            t.event(l.control, &Stream::Attempt { attempt: l.attempt }, Lane::Control, &event)
+            t.event(l.control, &Stream::Attempt { attempt: l.attempt }, Lane::Control, &event)?;
+            Ok(true)
         })?;
+        if !ended {
+            return Ok(());
+        }
         if let Some(b) = l.block() {
             self.partition.remove(b);
         }
@@ -415,5 +433,57 @@ impl Worker {
         })?;
         self.events.notify_waiters();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::execution::ids::{AttemptRef, BindingId, CorrelationId, RunId};
+    use crate::execution::wire::Place;
+    use crate::worker::journal::random_id;
+
+    /// C7: once the journal says Created, a create reply never downgrades
+    /// it; the same pane's reply fills in the session a registration
+    /// couldn't know, and says Bound once.
+    #[test]
+    fn a_create_reply_never_downgrades_created() {
+        let dir = crate::worker::journal::temp_dir("created");
+        let settings = crate::worker::Settings::new("/bin/wh".into(), dir.0.join("w.sock"));
+        let w =
+            Worker::open(&dir.0.join("worker"), settings, std::sync::Arc::new(crate::worker::observe::Later::default()), crate::worker::rex::RexAdapter::open(Default::default()))
+                .unwrap();
+        let control = ControlId(random_id());
+        let b = Bind {
+            attempt: AttemptRef { run: RunId(random_id()), n: 1 },
+            binding: BindingId(random_id()),
+            generation: 1,
+            spawn: 1,
+            correlation: CorrelationId(random_id()),
+            session_label: "wheelhouse".into(),
+            label: "D-50".into(),
+            place: Place::Tab,
+        };
+        w.tx(|t| t.put_launch(control, b.attempt, b.binding, 1, 1, b.correlation, None)).unwrap();
+        // A registration first: Created, its block, no session.
+        w.tx(|t| t.set_create(b.binding, 1, &CreateOutcome::Created { session: String::new(), window: None, block: "block:91".into() })).unwrap();
+        let kinds = |w: &Worker| -> Vec<String> {
+            w.journal(|j| j.unacked(control)).unwrap().iter().map(|e| serde_json::from_str::<serde_json::Value>(&e.bytes).unwrap()["type"].as_str().unwrap().to_string()).collect()
+        };
+        for late in [CreateOutcome::Unknown { why: "lost".into() }, CreateOutcome::NotCreated { why: "refused".into() }] {
+            w.created(control, &b, "D-50", late).unwrap();
+            assert!(matches!(w.read(|t| t.launch(b.binding, 1)).unwrap().unwrap().create, CreateOutcome::Created { .. }));
+        }
+        assert!(kinds(&w).is_empty(), "nothing said for a late reply: {:?}", kinds(&w));
+        // The same pane's reply: the session filled, Bound said once.
+        let reply = CreateOutcome::Created { session: "session:wh".into(), window: Some("window:7".into()), block: "block:91".into() };
+        w.created(control, &b, "D-50", reply.clone()).unwrap();
+        w.created(control, &b, "D-50", reply).unwrap();
+        assert_eq!(kinds(&w), ["bound"]);
+        assert_eq!(w.read(|t| t.launch(b.binding, 1)).unwrap().unwrap().session(), Some("session:wh"));
+        // Another pane's reply never replaces the first.
+        w.created(control, &b, "D-50", CreateOutcome::Created { session: "session:wh".into(), window: None, block: "block:99".into() }).unwrap();
+        assert_eq!(w.read(|t| t.launch(b.binding, 1)).unwrap().unwrap().block(), Some("block:91"));
+        assert_eq!(kinds(&w), ["bound"]);
     }
 }

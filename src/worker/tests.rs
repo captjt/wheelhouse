@@ -114,7 +114,12 @@ impl Drop for Harness {
     }
 }
 
+/// End a program a fake-rex pane runs. Never a pid above 99,999: no real
+/// process has one on macOS, and fake-rex gives its left-behind shells such pids.
 fn kill9(pid: u32) {
+    if pid > 99_999 {
+        return;
+    }
     let _ = std::process::Command::new("kill").arg("-9").arg(pid.to_string()).status();
 }
 
@@ -476,7 +481,7 @@ async fn a_rex_restore_that_leaves_a_shell_ends_through_wrapper_gone() {
         for s in w["sessions"].as_array_mut().unwrap() {
             for win in s["windows"].as_array_mut().unwrap() {
                 for b in win["blocks"].as_array_mut().unwrap() {
-                    b["pid"] = json!(99_999);
+                    b["pid"] = json!(1_999_999);
                 }
             }
         }
@@ -485,7 +490,7 @@ async fn a_rex_restore_that_leaves_a_shell_ends_through_wrapper_gone() {
     let changed = h.w.rex.refresh().await.unwrap();
     assert_eq!(changed.map(|b| b.boot), Some("rex-boot-1".into()), "the adapter sees the new instance_id");
     h.until("the follower reads Rex again", || h.w.observe.coverage() == crate::mirror::Coverage::Complete && h.w.observe.connected()).await;
-    h.until("the shell's pid shows", || matches!(h.w.observe.pane(&reg.block), Seen::Here(p) if p.pid == Some(99_999))).await;
+    h.until("the shell's pid shows", || matches!(h.w.observe.pane(&reg.block), Seen::Here(p) if p.pid == Some(1_999_999))).await;
     // The pass a changed instance_id runs; under load the follower's read
     // can be partial at that moment, and the next one settles it.
     h.eventually("the restart's pass ends it", async || {
@@ -807,6 +812,7 @@ async fn the_link_applies_commands_once_and_resends_until_acked() {
         body: Command::Settle(Settle { attempt: a, outcome: crate::execution::codes::Outcome::Exited, reason: ReasonCode::PaneClosed }),
     };
     let link = Arc::new(FakeLink { control: h.control, commands: Mutex::new(vec![offer, settle]), seen: Mutex::new(vec![]) });
+    h.w.sweep(Pass::Boot).await;
     let w = h.w.clone();
     let l2: Arc<dyn super::link::ControlLink> = link.clone();
     let pump = tokio::spawn(async move { w.pump(l2).await });
@@ -939,6 +945,7 @@ fn launch(create: CreateOutcome, registered: Option<u32>, activation: Option<(bo
             exec,
             activate: None,
         }),
+        fenced: false,
     }
 }
 
@@ -971,7 +978,7 @@ fn pane(process: &str, pid: u32, record: bool) -> PaneView {
 }
 
 fn facts(pane: Seen, record: Option<PaneView>, complete: bool, boot: BootId) -> Facts {
-    Facts { pane, record, complete, wrapper: "wh".into(), boot, now_mono: 1_000, register_late: false, settled: false }
+    Facts { pane, record, complete, wrapper: "wh".into(), boot, now_mono: 1_000, register_late: false, settled: false, in_flight: false }
 }
 
 /// §8.6's table, each row at boot (a full pass), with this boot's activations.
@@ -1026,7 +1033,7 @@ fn recovery_judges_every_row_of_section_8_6() {
     // activation consumed, exec started
     let l = launch(created(), Some(48_213), Some((true, Some(ExecReport::Started), 1_000_000)));
     assert_eq!(j(&l, Seen::Here(agent), None, true), Step::Keep(Some(Evidence::Live)), "Continue");
-    assert_eq!(j(&l, Seen::Here(shell()), None, true), Step::Keep(Some(Evidence::Live)), "the tracker's grace ends it (B1): the worker does nothing");
+    assert_eq!(j(&l, Seen::Here(shell()), None, true), Step::Keep(Some(Evidence::Doubt)), "a shell: never Continue (C8); the tracker's grace ends it (B1)");
     assert_eq!(j(&l, Seen::Gone, None, true), Step::Keep(Some(Evidence::Doubt)), "the tracker's, never Continue");
     // activation consumed, no exec report
     let l = launch(created(), Some(48_213), Some((true, None, 1_000_000)));
@@ -1046,11 +1053,11 @@ fn recovery_judges_every_row_of_section_8_6() {
 fn a_tick_waits_out_the_grace_and_a_restart_does_not() {
     let l = launch(created(), Some(48_213), None);
     let f = facts(Seen::Here(pane("zsh", 1, false)), None, true, BootId(random_id()));
-    assert_eq!(judge(&l, &f, Pass::Tick), Step::Keep(None));
+    assert_eq!(judge(&l, &f, Pass::Tick), Step::Keep(Some(Evidence::Doubt)));
     assert_eq!(judge(&l, &Facts { settled: true, ..f.clone() }, Pass::Tick), Step::WrapperGone { reason: ReasonCode::WrapperGone, close: true });
     assert_eq!(judge(&l, &f, Pass::RexRestart), Step::WrapperGone { reason: ReasonCode::WrapperGone, close: true });
     let fresh = launch(created(), None, None);
-    assert_eq!(judge(&fresh, &f, Pass::Tick), Step::Keep(None), "a login shell before the wrapper starts");
+    assert_eq!(judge(&fresh, &f, Pass::Tick), Step::Keep(Some(Evidence::Doubt)), "a login shell before the wrapper starts");
     let unseen = Facts { settled: true, ..facts(Seen::Gone, None, true, BootId(random_id())) };
     assert_eq!(judge(&fresh, &unseen, Pass::Tick), Step::Keep(Some(Evidence::Doubt)), "a new pane the mirror hasn't shown: its deadline decides");
     let intent = launch(CreateOutcome::Pending, None, None);
@@ -1139,3 +1146,578 @@ async fn the_boots_reconciliation_runs_under_partial_coverage_after_its_wait() {
     let ev = w.journal(|j| j.unacked(control)).unwrap();
     assert!(ev.iter().any(|e| e.bytes.contains("\"create_uncertain\"")));
 }
+
+// ==== Round 2 regressions (review-m1-c-r1.md C1–C13) ====
+//
+// Each uses only what 0f9af04 had too (the Harness, these helpers, the
+// worker's public calls), so it ran against that commit to show it failing.
+// The C13 test sets one setting that commit lacks (`rex_check`).
+
+/// A stand-in control plane over the link: it registers with a Welcome
+/// carrying `resume`, serves `commands` above the worker's ack, acks every
+/// event at once, and keeps what each exchange carried.
+struct R2Link {
+    control: ControlId,
+    resume: Vec<crate::execution::wire::ResumeVerdict>,
+    commands: Mutex<Vec<WireCommand>>,
+    registers: Mutex<usize>,
+    seen: Mutex<Vec<crate::execution::wire::ExchangeRequest>>,
+}
+
+impl R2Link {
+    fn new(control: ControlId, resume: Vec<crate::execution::wire::ResumeVerdict>, commands: Vec<WireCommand>) -> Arc<R2Link> {
+        Arc::new(R2Link { control, resume, commands: Mutex::new(commands), registers: Mutex::new(0), seen: Mutex::new(vec![]) })
+    }
+}
+
+impl super::link::ControlLink for R2Link {
+    fn control(&self) -> ControlId {
+        self.control
+    }
+    fn register(&self, r: crate::execution::wire::Register) -> super::link::BoxFut<'_, anyhow::Result<crate::execution::wire::Welcome>> {
+        Box::pin(async move {
+            *self.registers.lock().unwrap() += 1;
+            let header = crate::execution::wire::Header {
+                v: 1,
+                minor: 0,
+                control: self.control,
+                authority: 1,
+                principal: r.principal,
+                session: crate::execution::ids::SessionId(random_id()),
+                connection: 1,
+                boot: r.boot,
+            };
+            let tuning = crate::execution::wire::Tuning { max_wait_ms: 50, ..Default::default() };
+            Ok(crate::execution::wire::Welcome { header, features: Default::default(), grant: None, tuning, acks: vec![], resume: self.resume.clone(), signature: None })
+        })
+    }
+    fn exchange(&self, r: crate::execution::wire::ExchangeRequest) -> super::link::BoxFut<'_, anyhow::Result<crate::execution::wire::ExchangeResponse>> {
+        Box::pin(async move {
+            let acks = r.events.iter().map(|e| crate::execution::wire::StreamCursor { stream: e.stream.clone(), seq: e.seq }).collect();
+            let pending: Vec<WireCommand> = self.commands.lock().unwrap().iter().filter(|c| c.cmd_seq > r.ack_commands).cloned().collect();
+            let header = r.header.clone();
+            let idle = r.events.is_empty() && pending.is_empty();
+            self.seen.lock().unwrap().push(r);
+            if idle {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Ok(crate::execution::wire::ExchangeResponse { header, acks, commands: pending, need: vec![], snapshot_wanted: false })
+        })
+    }
+}
+
+/// Start an attempt whose wrapper holds its Launch while admission keeps
+/// failing: consumed, `exec: admitting`, never admitted.
+async fn r2_consumed_unadmitted(h: &Harness, label: &str) -> (Started, WrapperRegistration, PathBuf) {
+    h.admit.answers.lock().unwrap().extend((0..500).map(|_| Admission::Unavailable("the database is locked".into())));
+    let s = h.start(label).await;
+    let reg = h.registered(&s).await;
+    let out = h.work.join(format!("{label}.out"));
+    h.activate(&s, &agent(&out).iter().map(String::as_str).collect::<Vec<_>>(), 60_000).await;
+    h.until("its Launch is consumed, its admission failing", || {
+        h.launch(s.binding).activation.is_some_and(|a| a.consumed_at.is_some() && matches!(a.exec, Some(ExecReport::Admitting)))
+    })
+    .await;
+    (s, reg, out)
+}
+
+/// C1: a Cancel of an attempt whose wrapper holds its Launch but was never
+/// admitted ends it `Stopped {never_started}` (A21), never `NotAdmitted`
+/// (no edge from Stopping); its pane is closed and the agent never runs.
+#[tokio::test]
+async fn r2_c1_a_cancel_of_a_consumed_unadmitted_activation_stops_it() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let h = Harness::new("r2c1", json!({}), |_| {}).await;
+    let (s, reg, out) = r2_consumed_unadmitted(&h, "D-40").await;
+    h.apply(Command::Cancel(Cancel { attempt: s.a, generation: None, reason: ReasonCode::CanceledByOwner, close_pane: true })).await;
+    h.eventually("the cancel ends it", async || {
+        h.w.sweep(Pass::Tick).await;
+        h.kinds(s.a).iter().any(|k| k == "stopped" || k == "not_admitted")
+    })
+    .await;
+    // A few more passes: nothing else follows.
+    for _ in 0..4 {
+        h.w.sweep(Pass::Tick).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let ends: Vec<String> = h.kinds(s.a).into_iter().filter(|k| k == "stopped" || k == "not_admitted" || k == "wrapper_gone").collect();
+    assert_eq!(ends, ["stopped"], "{:?}", h.kinds(s.a));
+    assert_eq!(h.events(s.a).last().unwrap(), &json!({ "type": "stopped", "never_started": true, "process_gone": false, "workspace": "released" }));
+    assert!(h.world.block(&reg.block).is_none(), "its pane is closed");
+    assert!(!out.exists(), "the agent never ran");
+}
+
+/// C1: Welcome's `Stop` for the same attempt does the same.
+#[tokio::test]
+async fn r2_c1_welcomes_stop_stops_a_consumed_unadmitted_activation() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let h = Harness::new("r2c1w", json!({}), |_| {}).await;
+    let (s, reg, out) = r2_consumed_unadmitted(&h, "D-41").await;
+    h.until("the mirror shows the wrapper", || matches!(h.w.observe.pane(&reg.block), Seen::Here(p) if p.runs("wh", reg.pid))).await;
+    h.w.sweep(Pass::Boot).await;
+    let link = R2Link::new(h.control, vec![crate::execution::wire::ResumeVerdict { attempt: s.a, verdict: crate::execution::wire::Verdict::Stop }], vec![]);
+    let w = h.w.clone();
+    let l: Arc<dyn super::link::ControlLink> = link.clone();
+    let pump = tokio::spawn(async move { w.pump(l).await });
+    // What the link carried, and what's still to send: the link acks as it goes.
+    let kinds = || -> Vec<String> {
+        let sent: Vec<String> = link
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|r| r.events.iter())
+            .filter(|e| e.stream == crate::execution::wire::Stream::Attempt { attempt: s.a })
+            .map(|e| serde_json::from_str::<Value>(&e.bytes).unwrap()["type"].as_str().unwrap().to_string())
+            .collect();
+        [sent, h.kinds(s.a)].concat()
+    };
+    h.eventually("Stop ends it", async || {
+        h.w.sweep(Pass::Tick).await;
+        kinds().iter().any(|k| k == "stopped" || k == "not_admitted")
+    })
+    .await;
+    pump.abort();
+    assert!(kinds().iter().any(|k| k == "stopped") && !kinds().iter().any(|k| k == "not_admitted"), "{:?}", kinds());
+    assert!(h.world.block(&reg.block).is_none());
+    assert!(!out.exists());
+}
+
+/// C2: a Cancel whose close isn't proven yet is retried by the sweep until
+/// it is, then `Stopped {never_started}`.
+#[tokio::test]
+async fn r2_c2_a_cancel_whose_close_isnt_proven_is_retried() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let h = Harness::new("r2c2", json!({}), |_| {}).await;
+    let s = h.start("D-42").await;
+    let reg = h.registered(&s).await;
+    h.until("the mirror shows the wrapper", || matches!(h.w.observe.pane(&reg.block), Seen::Here(p) if p.runs("wh", reg.pid))).await;
+    h.world.edit(|w| w["fail_close"] = json!(1));
+    h.apply(Command::Cancel(Cancel { attempt: s.a, generation: None, reason: ReasonCode::CanceledByOwner, close_pane: true })).await;
+    assert!(!h.kinds(s.a).iter().any(|k| k == "stopped"), "no proof yet, no end yet");
+    assert!(h.world.block(&reg.block).is_some(), "the close failed");
+    h.eventually("a sweep closes it and ends it", async || {
+        h.w.sweep(Pass::Tick).await;
+        h.kinds(s.a).iter().any(|k| k == "stopped")
+    })
+    .await;
+    assert!(h.world.block(&reg.block).is_none());
+}
+
+/// C2: a fenced launch never ends through `WrapperGone` (no edge from
+/// Stopping), even when its wrapper dies before the close is proven.
+#[tokio::test]
+async fn r2_c2_a_fenced_launch_never_ends_through_wrapper_gone() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let h = Harness::new("r2c2g", json!({}), |_| {}).await;
+    let s = h.start("D-43").await;
+    let reg = h.registered(&s).await;
+    h.until("the mirror shows the wrapper", || matches!(h.w.observe.pane(&reg.block), Seen::Here(p) if p.runs("wh", reg.pid))).await;
+    h.world.edit(|w| w["fail_close"] = json!(100));
+    h.apply(Command::Cancel(Cancel { attempt: s.a, generation: None, reason: ReasonCode::CanceledByOwner, close_pane: true })).await;
+    kill9(reg.pid);
+    h.until("its pane closes with its program", || h.world.block(&reg.block).is_none()).await;
+    h.eventually("the sweep ends it", async || {
+        h.w.sweep(Pass::Tick).await;
+        h.kinds(s.a).iter().any(|k| k == "stopped" || k == "wrapper_gone")
+    })
+    .await;
+    assert!(h.kinds(s.a).iter().any(|k| k == "stopped") && !h.kinds(s.a).iter().any(|k| k == "wrapper_gone"), "{:?}", h.kinds(s.a));
+}
+
+/// C3: the wrapper can't apply its Launch (the folder is gone): nothing
+/// ran, and the launch ends now: its pane closed, `NotAdmitted
+/// {exec_failed}` (A12). No admission, no tracker call.
+#[tokio::test]
+async fn r2_c3_an_exec_that_fails_before_admission_ends_the_launch() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let h = Harness::new("r2c3", json!({}), |_| {}).await;
+    let s = h.start("D-44").await;
+    let reg = h.registered(&s).await;
+    let launch = Launch {
+        argv: vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()],
+        env: BTreeMap::new(),
+        unset: vec![],
+        cwd: "/no/such/folder".into(),
+        then_deliver: None,
+        token: false,
+    };
+    h.apply(Command::Activate(Activate { attempt: s.a, activation: ActivationId(random_id()), binding: s.binding, generation: 1, intent_revision: 3, ttl_ms: 60_000, launch }))
+        .await;
+    h.eventually("the launch ends", async || h.kinds(s.a).iter().any(|k| k == "not_admitted")).await;
+    let last = h.events(s.a).last().cloned().unwrap();
+    assert_eq!((last["type"].as_str(), last["reason"].as_str()), (Some("not_admitted"), Some("exec_failed")));
+    assert!(h.admit.calls.lock().unwrap().is_empty() && h.admit.failed.lock().unwrap().is_empty());
+    h.until("its pane is closed", || h.world.block(&reg.block).is_none()).await;
+}
+
+/// C4: the consume itself refuses a fenced attempt: a Cancel committed
+/// between a read and the consume can't let the Launch out.
+#[test]
+fn r2_c4_a_fenced_activation_is_never_consumed() {
+    let dir = super::journal::temp_dir("r2c4");
+    let (mut j, _) = super::journal::Journal::open(&dir.0).unwrap();
+    let (c, a, b) = (ControlId(random_id()), AttemptRef { run: RunId(random_id()), n: 1 }, BindingId(random_id()));
+    j.tx(|t| t.put_launch(c, a, b, 1, 1, CorrelationId(random_id()), None)).unwrap();
+    let act = Activate {
+        attempt: a,
+        activation: ActivationId(random_id()),
+        binding: b,
+        generation: 1,
+        intent_revision: 3,
+        ttl_ms: 60_000,
+        launch: Launch { argv: vec!["claude".into()], env: BTreeMap::new(), unset: vec![], cwd: "/".into(), then_deliver: None, token: false },
+    };
+    j.tx(|t| t.put_activation(c, &act, BootId(random_id()), 60_000)).unwrap();
+    j.tx(|t| t.fence(c, a)).unwrap();
+    assert!(!j.tx(|t| t.consume(b, 1)).unwrap(), "a fenced attempt's activation isn't consumed");
+    assert!(!j.read(|t| t.launch(b, 1)).unwrap().unwrap().consumed());
+}
+
+/// C5: a full pass doesn't close a fresh, unregistered wrapper whose record
+/// the mirror hasn't shown yet, nor a pane whose foreground isn't read yet:
+/// only a foreground known not to be the wrapper, or the deadline.
+#[test]
+fn r2_c5_a_full_pass_leaves_a_fresh_wrapper_to_its_deadline() {
+    let l = launch(created(), None, None);
+    let bare_wrapper = pane("wh", 48_213, false);
+    let unread = PaneView { block: "block:91".into(), session: "session:wh-1".into(), ..Default::default() };
+    for pass in [Pass::Boot, Pass::RexRestart] {
+        for p in [bare_wrapper.clone(), unread.clone()] {
+            let step = judge(&l, &facts(Seen::Here(p.clone()), None, true, BootId(random_id())), pass);
+            assert!(!matches!(step, Step::WrapperGone { .. }), "{pass:?} {p:?}: {step:?}");
+        }
+    }
+    let shell = judge(&l, &facts(Seen::Here(pane("zsh", 50_001, false)), None, true, BootId(random_id())), Pass::Boot);
+    assert_eq!(shell, Step::WrapperGone { reason: ReasonCode::WrapperTimeout, close: true }, "a shell from a restore still is (V4)");
+}
+
+/// C5: the link sends no Register, and so takes no offers, until the boot's
+/// reconciliation has run (§8.1).
+#[tokio::test]
+async fn r2_c5_no_register_before_the_boots_reconciliation() {
+    let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-wr2c5-{}", random_id().short())));
+    let mut settings = Settings::new(wh_bin(), dir.0.join("w.sock"));
+    settings.boot_wait = Duration::from_millis(500);
+    settings.tick = Duration::from_millis(50);
+    let blind = Arc::new(super::observe::Later::default());
+    let w = Worker::open(&dir.0.join("worker"), settings, blind, super::rex::RexAdapter::open(super::rex::RexSetting::Cli)).unwrap();
+    let link = R2Link::new(ControlId(random_id()), vec![], vec![]);
+    let l: Arc<dyn super::link::ControlLink> = link.clone();
+    let pump = tokio::spawn({
+        let w = w.clone();
+        async move { w.pump(l).await }
+    });
+    let run = tokio::spawn({
+        let w = w.clone();
+        async move { w.run().await }
+    });
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(*link.registers.lock().unwrap(), 0, "no Register before the boot's pass");
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(*link.registers.lock().unwrap(), 1, "then one");
+    pump.abort();
+    run.abort();
+}
+
+/// C6: the first registration wins, in its own transaction; a second
+/// wrapper's is refused and changes nothing.
+#[test]
+fn r2_c6_the_first_registration_wins() {
+    let dir = super::journal::temp_dir("r2c6");
+    let (mut j, _) = super::journal::Journal::open(&dir.0).unwrap();
+    let (c, a, b) = (ControlId(random_id()), AttemptRef { run: RunId(random_id()), n: 1 }, BindingId(random_id()));
+    j.tx(|t| t.put_launch(c, a, b, 1, 1, CorrelationId(random_id()), None)).unwrap();
+    let reg = |block: &str, pid: u32| WrapperRegistration { block: block.into(), pid, at: "2026-12-12T18:00:00.000Z".into() };
+    j.tx(|t| {
+        let _ = t.set_registered(b, 1, &reg("block:91", 48_213));
+        Ok(())
+    })
+    .unwrap();
+    j.tx(|t| {
+        let _ = t.set_registered(b, 1, &reg("block:92", 48_555));
+        Ok(())
+    })
+    .unwrap();
+    let r = j.read(|t| t.launch(b, 1)).unwrap().unwrap().registered.unwrap();
+    assert_eq!((r.block.as_str(), r.pid), ("block:91", 48_213));
+}
+
+/// C6: a launch hands its Launch only to the wrapper in the pane Rex made:
+/// registered from another block, `/activate` and `/exec` refuse it.
+#[tokio::test]
+async fn r2_c6_the_launch_goes_only_to_its_own_panes_wrapper() {
+    let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-wr2c6-{}", random_id().short())));
+    let mut settings = Settings::new(wh_bin(), dir.0.join("w.sock"));
+    settings.path = Some("/usr/bin:/bin".into());
+    let w = Worker::open(&dir.0.join("worker"), settings, Arc::new(super::observe::Later::default()), super::rex::RexAdapter::open(super::rex::RexSetting::Cli)).unwrap();
+    let (c, a, b, corr) = (ControlId(random_id()), AttemptRef { run: RunId(random_id()), n: 1 }, BindingId(random_id()), CorrelationId(random_id()));
+    w.tx(|t| t.put_launch(c, a, b, 1, 1, corr, None)).unwrap();
+    w.tx(|t| t.set_create(b, 1, &CreateOutcome::Created { session: "session:wh".into(), window: None, block: "block:made".into() })).unwrap();
+    w.tx(|t| {
+        let _ = t.set_registered(b, 1, &WrapperRegistration { block: "block:elsewhere".into(), pid: 7, at: "x".into() });
+        Ok(())
+    })
+    .unwrap();
+    let act = Activate {
+        attempt: a,
+        activation: ActivationId(random_id()),
+        binding: b,
+        generation: 1,
+        intent_revision: 3,
+        ttl_ms: 60_000,
+        launch: Launch { argv: vec!["claude".into()], env: BTreeMap::new(), unset: vec![], cwd: "/".into(), then_deliver: None, token: false },
+    };
+    w.tx(|t| t.put_activation(c, &act, w.boot, w.mono_ms() + 60_000)).unwrap();
+    let r = w.try_activate(corr).await.unwrap().unwrap();
+    assert_eq!(r.status(), 409, "not its pane's wrapper");
+    assert!(!w.read(|t| t.launch(b, 1)).unwrap().unwrap().consumed());
+}
+
+/// C7 (and C5): a create reply that comes after the journal says Created
+/// never downgrades it, and nothing says the create was uncertain after
+/// `Bound`. Here the reply is held while a reconciliation runs, then lost.
+#[tokio::test]
+async fn r2_c7_a_late_create_reply_never_downgrades_created() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let mut h = Harness::unserved("r2c7", json!({ "drop_create_reply": true, "hold_reply": true }), |_| {}).await;
+    let poke = async {
+        h.until("the mirror shows the wrapper's record", || h.w.observe.panes().iter().any(|p| p.records.iter().any(|r| r.is_wrapper()))).await;
+        h.w.sweep(Pass::Boot).await;
+        h.world.edit(|w| w["hold_reply"] = json!(false));
+    };
+    let (s, ()) = tokio::join!(h.start("D-45"), poke);
+    let kinds = h.kinds(s.a);
+    if let Some(bound) = kinds.iter().position(|k| k == "bound") {
+        assert!(!kinds[bound..].iter().any(|k| k == "create_uncertain" || k == "not_created"), "{kinds:?}");
+        assert!(matches!(h.launch(s.binding).create, CreateOutcome::Created { .. }), "{:?}", h.launch(s.binding).create);
+    }
+    // Its wrapper registers once the socket is up, and that settles it.
+    h.serve();
+    h.registered(&s).await;
+    assert!(matches!(h.launch(s.binding).create, CreateOutcome::Created { .. }));
+}
+
+/// C8: after its exec, a shell or a foreign process in the pane is doubt at
+/// most, never Continue (§8.6).
+#[test]
+fn r2_c8_a_shell_after_the_exec_is_never_live() {
+    let l = launch(created(), Some(48_213), Some((true, Some(ExecReport::Started), 1_000_000)));
+    for p in [pane("zsh", 50_001, false), pane("node", 61_000, false)] {
+        let step = judge(&l, &facts(Seen::Here(p), None, true, BootId(random_id())), Pass::Boot);
+        assert_eq!(step, Step::Keep(Some(Evidence::Doubt)));
+    }
+    let agent = judge(&l, &facts(Seen::Here(pane("claude", 48_213, false)), None, true, BootId(random_id())), Pass::Boot);
+    assert_eq!(agent, Step::Keep(Some(Evidence::Live)), "its own process: Continue");
+}
+
+/// C9: a word that isn't UTF-8 never panics `wh`, whatever the command.
+#[test]
+fn r2_c9_a_word_that_isnt_utf8_never_panics() {
+    use std::os::unix::ffi::OsStrExt;
+    for args in [vec![std::ffi::OsStr::from_bytes(b"\xff\xfe")], vec![std::ffi::OsStr::new("show"), std::ffi::OsStr::from_bytes(b"D-\xff")]] {
+        let out = std::process::Command::new(wh_bin()).args(&args).env("WH_SOCKET", "/nonexistent/wh.sock").output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_ne!(out.status.code(), Some(101), "{args:?}: {err}");
+        assert!(!err.contains("panicked"), "{args:?}: {err}");
+    }
+}
+
+/// C10: a record whose `owner` doesn't read is kept, owner-less: an
+/// agent's status never vanishes for it.
+#[test]
+fn r2_c10_a_bad_owner_keeps_its_record() {
+    for owner in [json!({ "name": "claude" }), json!("garbage"), json!({ "pid": -1, "name": 3 })] {
+        let rec = json!({ "id": "", "state": "blocked", "app": "claude-code", "updated_at": "2026-12-12T18:00:00Z", "owner": owner });
+        let r: crate::mirror::Record = serde_json::from_value(rec.clone()).unwrap_or_else(|e| panic!("{owner}: {e}"));
+        assert_eq!((r.state.as_str(), r.app.as_deref(), r.owner), ("blocked", Some("claude-code"), None));
+        let mut m = crate::mirror::Mirror::default();
+        let ev = json!({ "type": "session_event", "payload": { "session_id": "session:r2c10", "event": { "type": "block_event", "payload": {
+            "block_id": "block:r2c10", "creator_name": "com.superlogical.terminal", "name": "program_status_changed", "payload": { "id": "", "record": rec } } } } });
+        crate::runtime::rex::apply_event(&mut m, &ev);
+        assert_eq!(m.panes["block:r2c10"].records.get("").map(|r| r.state.as_str()), Some("blocked"), "{owner}");
+    }
+}
+
+/// C11: the wrapper keeps to its 120 s budget, whatever a poll's hold: here
+/// the endpoint holds each `activate` for 29 s. Slow (two minutes): run it
+/// with `--ignored`.
+#[test]
+#[ignore]
+fn r2_c11_the_wrapper_keeps_to_its_budget() {
+    use std::io::{Read, Write};
+    let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-wr2c11-{}", random_id().short())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let sock = dir.0.join("w.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    std::thread::spawn(move || {
+        for mut s in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut req = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match s.read(&mut buf) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => req.extend_from_slice(&buf[..n]),
+                    }
+                }
+                if String::from_utf8_lossy(&req).contains("/activate") {
+                    std::thread::sleep(Duration::from_secs(29));
+                }
+                let body = r#"{"wait":true}"#;
+                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            });
+        }
+    });
+    let start = std::time::Instant::now();
+    let out = std::process::Command::new(wh_bin())
+        .args(["__activate", "--correlation", "c0441e1a7f3b5d9e2a4c6e8f0b2d4f6a", "--socket"])
+        .arg(&sock)
+        .env("REX_BLOCK", "block:r2c11")
+        .output()
+        .unwrap();
+    let took = start.elapsed();
+    assert_eq!(out.status.code(), Some(75), "{}", String::from_utf8_lossy(&out.stdout));
+    assert!(took < Duration::from_secs(123), "it took {took:?} of a 120 s budget");
+}
+
+/// C12: a command that fails to apply is journaled `rejected` and
+/// `CommandRejected` says so; the link goes on to the next one.
+#[tokio::test]
+async fn r2_c12_a_command_that_fails_to_apply_is_rejected() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let h = Harness::new("r2c12", json!({}), |_| {}).await;
+    let a = AttemptRef { run: RunId(random_id()), n: 1 };
+    let (offer, binding, correlation) = (OfferId(random_id()), BindingId(random_id()), CorrelationId(random_id()));
+    let folder = h.work.to_string_lossy().into_owned();
+    let cmd = |seq: u64, body: Command| WireCommand { cmd_seq: seq, command: CommandId(random_id()), lane: Lane::Run, attempt: Some(a), expected_revision: None, body };
+    let bind = Command::Bind(Bind { attempt: a, binding, generation: 1, spawn: 1, correlation, session_label: "wheelhouse".into(), label: "D-46".into(), place: Place::Tab });
+    let dup = cmd(4, bind.clone());
+    let commands = vec![
+        cmd(
+            1,
+            Command::Offer(Offer {
+                offer,
+                attempt: a,
+                spec_digest: crate::execution::ids::Digest::of(b"spec"),
+                docket: "D-46".into(),
+                role: RoleSpec { kind: crate::execution::spec::RoleKind::Agent, instance: None, label: None, round: None },
+                agent: AgentProfile { app: crate::execution::spec::AgentApp::ClaudeCode, model: None, effort: None },
+                workspace: WorkspaceSpec::Folder { path: folder.clone() },
+                workspace_key: WorkspaceKey(format!("folder:x:{folder}")),
+                resources: Resources { slots: 1 },
+                ttl_ms: 30_000,
+            }),
+        ),
+        cmd(2, Command::Prepare(Prepare { offer, attempt: a, source: None, inputs: vec![], lease_ms: 120_000 })),
+        cmd(3, bind),
+        // The same Bind again under another command ID: it can't be applied.
+        dup.clone(),
+        cmd(5, Command::Drain(crate::execution::wire::Drain { reason: "a test".into() })),
+    ];
+    h.w.sweep(Pass::Boot).await;
+    let link = R2Link::new(h.control, vec![], commands);
+    let w = h.w.clone();
+    let l: Arc<dyn super::link::ControlLink> = link.clone();
+    let pump = tokio::spawn(async move { w.pump(l).await });
+    h.until("every command is acked", || link.seen.lock().unwrap().iter().any(|r| r.ack_commands == 5)).await;
+    pump.abort();
+    let principal: Vec<Value> = link
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .flat_map(|r| r.events.iter())
+        .filter(|e| e.stream == crate::execution::wire::Stream::Principal)
+        .map(|e| serde_json::from_str(&e.bytes).unwrap())
+        .collect();
+    let rejected = principal.iter().find(|e| e["type"] == "command_rejected").expect("a CommandRejected");
+    assert_eq!(rejected["command"], dup.command.hex());
+    assert!(principal.iter().any(|e| e["type"] == "drained"), "the link went on past it");
+}
+
+/// An Observe the C13 test drives: one pane, always followed in full.
+struct R2Observe(Mutex<PaneView>);
+
+impl super::observe::Observe for R2Observe {
+    fn coverage(&self) -> crate::mirror::Coverage {
+        crate::mirror::Coverage::Complete
+    }
+    fn connected(&self) -> bool {
+        true
+    }
+    fn pane(&self, block: &str) -> Seen {
+        let p = self.0.lock().unwrap().clone();
+        if p.block == block { Seen::Here(p) } else { Seen::Gone }
+    }
+    fn panes(&self) -> Vec<PaneView> {
+        vec![self.0.lock().unwrap().clone()]
+    }
+}
+
+/// C13: a Rex restart the follower recovers from between two looks at its
+/// link (here it never looks disconnected) is still caught: the worker
+/// reads `instance_id` again, sees it changed, and reconciles at once.
+#[tokio::test]
+async fn r2_c13_a_quick_rex_restart_is_caught() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-wr2c13-{}", random_id().short())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let world = World(dir.0.join("world.json"));
+    std::fs::write(&world.0, json!({ "sessions": [], "host_id": "host-r2c13", "instance_id": "rex-boot-1" }).to_string()).unwrap();
+    let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/fake-rex");
+    let _env = crate::settings::EnvGuard::set(&[("WH_REX", Some(&fake)), ("WH_WORLD", Some(&world.0))]);
+    let correlation = CorrelationId(random_id());
+    let wrapper = PaneView {
+        block: "block:r2c13".into(),
+        session: "session:wheelhouse".into(),
+        session_label: "wheelhouse".into(),
+        label: "D-47".into(),
+        process: Some("wh".into()),
+        pid: Some(4242),
+        records: vec![crate::mirror::Record { id: "wh".into(), state: "working".into(), app: Some("wh".into()), title: Some(correlation.hex()), ..Default::default() }],
+        current: true,
+        ..Default::default()
+    };
+    let observe = Arc::new(R2Observe(Mutex::new(wrapper)));
+    let mut settings = Settings::new(wh_bin(), dir.0.join("w.sock"));
+    settings.tick = Duration::from_secs(60);
+    settings.rex_check = Duration::from_millis(300);
+    let w = Worker::open(&dir.0.join("worker"), settings, observe.clone(), super::rex::RexAdapter::open(super::rex::RexSetting::Cli)).unwrap();
+    let (c, a, b) = (ControlId(random_id()), AttemptRef { run: RunId(random_id()), n: 1 }, BindingId(random_id()));
+    w.tx(|t| {
+        t.put_launch(c, a, b, 1, 1, correlation, None)?;
+        t.set_create(b, 1, &CreateOutcome::Created { session: "session:wheelhouse".into(), window: None, block: "block:r2c13".into() })?;
+        let _ = t.set_registered(b, 1, &WrapperRegistration { block: "block:r2c13".into(), pid: 4242, at: "x".into() })?;
+        Ok(())
+    })
+    .unwrap();
+    let run = tokio::spawn({
+        let w = w.clone();
+        async move { w.run().await }
+    });
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(w.read(|t| t.launch(b, 1)).unwrap().unwrap().void.is_none(), "alive at boot: kept");
+    // Rex restarts and comes back at once: a shell where the wrapper was.
+    {
+        let mut p = observe.0.lock().unwrap();
+        p.process = Some("zsh".into());
+        p.pid = Some(1_999_998);
+        p.records.clear();
+    }
+    world.edit(|v| v["instance_id"] = json!("rex-boot-2"));
+    let mut caught = false;
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if w.read(|t| t.launch(b, 1)).unwrap().unwrap().void.is_some() {
+            caught = true;
+            break;
+        }
+    }
+    run.abort();
+    assert!(caught, "the restart's reconciliation ran within 3 s");
+    let ev = w.journal(|j| j.unacked(c)).unwrap();
+    assert!(ev.iter().any(|e| e.bytes.contains("\"wrapper_gone\"")));
+}
+
+// ==== end of round 2 regressions ====
