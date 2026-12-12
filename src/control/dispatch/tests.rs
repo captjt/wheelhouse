@@ -386,6 +386,9 @@ async fn a_basic_start_is_the_hubs_with_no_wrapper() {
     assert_eq!((claim.data["agent"]["host"].as_str(), claim.data["run"].as_str()), (Some("rex:mini"), Some(run.hex().as_str())));
     let launches = h.w.read(|t| t.launches()).unwrap();
     assert!(launches.is_empty(), "no journal: {launches:?}");
+    // Its end will be signed with the hub's exec-control key (N7): the
+    // accept made it ready, outside any transaction (M1-B's B-3).
+    assert!(core.keys.iter().any(|k| k.name == "exec-control"));
 }
 
 /// N6: M0's other outcomes. NotCreated takes A31n (the docket made for it

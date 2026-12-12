@@ -30,7 +30,8 @@ fn exec_start(core: &crate::hub::Core, a: AttemptRef) -> ExecStart {
 }
 
 /// B2, N1: `started` is M1-B's admission, as the `/exec` handler reads it:
-/// admitted (A11, with the claim, and again idempotently); refused for a
+/// admitted (A11, with the claim, and again idempotently); admitted on a
+/// docket put on hold meanwhile, with a note (as M0's `settle`); refused for a
 /// run canceled meanwhile (the worker then stops it, A21); refused for a
 /// docket whose pen left (the worker closes the pane, `NotAdmitted`).
 #[tokio::test]
@@ -48,6 +49,18 @@ async fn admission_answers_as_the_exec_handler_reads_it() {
         assert_eq!(entries(&core, &acc.docket).iter().filter(|e| e.kind == "claim").count(), 1);
         assert!(core.agents.by_block.contains_key("block:91"), "adopted after the commit");
     }
+    // Put on hold meanwhile (N1): it starts anyway, and the record says so.
+    let mut core = crate::control::admit::tests::core();
+    let (acc, me, _, _) = registered(&mut core, "1f2e3d4c5b6a79880a9b8c7d6e5f4a3b", "block:94");
+    core.append(&acc.docket, "set", &Who::Owner, None, json!({ "hold": "waiting on review" })).unwrap();
+    let x = exec_start(&core, me);
+    let shared = Shared::new(core);
+    assert_eq!(HubAdmit(shared.clone()).started(&x), Admission::Admitted);
+    let core = shared.lock();
+    assert_eq!(cs::attempt(core.store.conn(), me).unwrap().unwrap().phase, AttemptPhase::Running);
+    let note = entries(&core, &acc.docket).into_iter().rev().find(|e| e.kind == "note" && e.data.get("via").is_none()).unwrap();
+    assert!(note.body.unwrap().contains("was put on hold (waiting on review) as it started"));
+    drop(core);
     // Canceled meanwhile.
     let mut core = crate::control::admit::tests::core();
     let (acc, me, _, _) = registered(&mut core, "2c3d4e5f60718293a4b5c6d7e8f90a1b", "block:92");
@@ -224,4 +237,40 @@ async fn an_exchange_admits_events_and_waits_for_commands() {
     let r = tokio::time::timeout(Duration::from_secs(2), waiting).await.expect("woken by the outbox").unwrap().unwrap();
     assert!(r.commands.iter().any(|c| matches!(c.body, Command::Bind(_))), "{:?}", r.commands);
     assert!(commands(&shared.lock()).iter().all(|c| !matches!(c.body, Command::Offer(_) | Command::Prepare(_))), "acknowledged");
+}
+
+/// A file-backed hub at `dir`, as `wh serve` opens one: mbp's.
+fn reopen(dir: &std::path::Path) -> crate::hub::Core {
+    let store = crate::store::Store::open(&dir.join("wheelhouse.db")).unwrap();
+    let s = crate::fleet::Settings { node: Some("mbp".into()), prefix: Some("D".into()), serve: Vec::new(), answer: Vec::new(), phone_origin: None };
+    let id = crate::fleet::resolve(&s, &store.fleet_recorded().unwrap()).unwrap();
+    crate::hub::Core::new_as(store, crate::record::Keyring::open(&dir.join("keys")).unwrap(), "you", id).unwrap()
+}
+
+/// T05's control-side kill points in the dispatcher: `dispatch.commit`
+/// (the Offer is in the outbox, and the worker gets it once its link
+/// registers again) and `activate.issued` (the control plane committed the
+/// Activate, the worker wasn't told: it's resent from the outbox), across a
+/// real restart of the hub's store, with nothing acknowledged before it.
+#[tokio::test]
+async fn t05_what_the_dispatcher_committed_reaches_the_worker_after_a_restart() {
+    let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-d1-t05-{}", cs::new_id().short())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let (offered, activated) = {
+        let (mut core, _) = crate::hub::fleet_tests::mbp_with_studio(&dir);
+        crate::control::admit::tests::enroll(&mut core);
+        let acc = crate::control::accept::submit_in(&mut core, &submission(crate::control::admit::tests::spec_a(), REQ)).unwrap();
+        crate::control::dispatch::place(&mut core, acc.run).unwrap();
+        let (_, me, _, act) = registered(&mut core, "2c3d4e5f60718293a4b5c6d7e8f90a1b", "block:91");
+        assert_eq!(act.attempt, me);
+        (AttemptRef { run: acc.run, n: 1 }, act.activation)
+        // The hub stops here: nothing was handed to the worker.
+    };
+    let shared = Shared::new(reopen(&dir));
+    let l = link(&shared);
+    let w = l.register(register(&l, &[], Vec::new())).await.unwrap();
+    let r = l.exchange(ExchangeRequest { header: w.header.clone(), ack_commands: 0, events: Vec::new(), inventory: None, wait_ms: 0 }).await.unwrap();
+    assert!(r.commands.iter().any(|c| matches!(&c.body, Command::Offer(o) if o.attempt == offered)), "dispatch.commit: the Offer, after the restart");
+    let activates: Vec<_> = r.commands.iter().filter_map(|c| if let Command::Activate(a) = &c.body { Some(a.activation) } else { None }).collect();
+    assert_eq!(activates, [activated], "activate.issued: the same Activate, once");
 }
