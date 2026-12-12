@@ -6,7 +6,7 @@
 //! `started_embedded` is the embedded worker's `/exec` admission (B2, N1,
 //! V3).
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail};
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 
@@ -504,14 +504,7 @@ pub fn batch(core: &mut Core, principal: &Principal, events: &[WireEvent]) -> Re
                 // Another event at a place already taken: the stream stops,
                 // and its attempt is quarantined (A26).
                 stopped.push(key.clone());
-                out.taken.push(Taken { stream: ev.stream.clone(), seq: ev.seq, disposition: Disposition::Conflict, reason: Some(ReasonCode::StreamConflict) });
-                if let Stream::Attempt { attempt } = ev.stream
-                    && let Some(a) = cs::attempt(tx.conn(), attempt)?
-                    && let Some(run) = cs::run(tx.conn(), attempt.run)?
-                    && let Ok(step) = tr::step(&a.attempt(), &Event::Conflict, Actor::Observer)
-                {
-                    apply(tx, s, &run, &a, step, Effects { reason: Some(ReasonCode::StreamConflict), ..Default::default() })?;
-                }
+                out.taken.push(conflict(tx, s, ev)?);
                 continue;
             }
             if ev.seq != committed + 1 {
@@ -519,7 +512,30 @@ pub fn batch(core: &mut Core, principal: &Principal, events: &[WireEvent]) -> Re
                 out.need.push(wire::Need { stream: ev.stream.clone(), from_seq: committed + 1 });
                 continue;
             }
-            let (disposition, reason, entry) = admit_one(tx, s, worker, ev)?;
+            // An event ID this worker used before, at a new place: the same
+            // contradiction (review round 1, B-1). Another worker's IDs are
+            // its own.
+            let reused: bool = tx.conn().query_row(
+                "SELECT EXISTS (SELECT 1 FROM exec_events WHERE principal = ?1 AND event_id = ?2)",
+                params![tag, ev.event.hex()],
+                |r| r.get(0),
+            )?;
+            if reused {
+                stopped.push(key.clone());
+                out.taken.push(conflict(tx, s, ev)?);
+                continue;
+            }
+            // Nothing in a worker's event fails the batch, only the
+            // database: what fails on it is refused, and its part of the
+            // transaction undone (B-2).
+            let (disposition, reason, entry) = match tx.savepoint(|tx| admit_one(tx, s, worker, ev)) {
+                Ok(x) => x,
+                Err(e) if from_the_database(&e) => return Err(e),
+                Err(e) => {
+                    say!("runs: {tag} {key} #{}: refused, it couldn't be taken: {e:#}", ev.seq);
+                    (Disposition::Refused, Some(ReasonCode::Other), None)
+                }
+            };
             tx.conn().execute(
                 "INSERT INTO exec_events (principal, stream, seq, event_id, digest, bytes, disposition, reason, entry, received_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
@@ -564,6 +580,31 @@ pub fn batch(core: &mut Core, principal: &Principal, events: &[WireEvent]) -> Re
     Ok(out)
 }
 
+/// A contradiction on a stream (A26): the place already taken by another
+/// event, or an event ID used before. Nothing is stored for the event; its
+/// attempt is quarantined, unless it's Ended or Quarantined already.
+fn conflict(tx: &mut Tx<'_>, s: &mut Signer<'_>, ev: &WireEvent) -> Result<Taken> {
+    if let Stream::Attempt { attempt } = ev.stream
+        && let Some(a) = cs::attempt(tx.conn(), attempt)?
+        && let Some(run) = cs::run(tx.conn(), attempt.run)?
+        && let Ok(step) = tr::step(&a.attempt(), &Event::Conflict, Actor::Observer)
+    {
+        apply(tx, s, &run, &a, step, Effects { reason: Some(ReasonCode::StreamConflict), ..Default::default() })?;
+    }
+    Ok(Taken { stream: ev.stream.clone(), seq: ev.seq, disposition: Disposition::Conflict, reason: Some(ReasonCode::StreamConflict) })
+}
+
+/// Whether an error is the database's own (a full disk, a broken file),
+/// which fails a batch; a constraint a worker's event broke, or a check its
+/// facts failed, isn't.
+fn from_the_database(e: &anyhow::Error) -> bool {
+    match e.chain().find_map(|c| c.downcast_ref::<rusqlite::Error>()) {
+        Some(rusqlite::Error::SqliteFailure(f, _)) => f.code != rusqlite::ErrorCode::ConstraintViolation,
+        Some(_) => true,
+        None => false,
+    }
+}
+
 type One = (Disposition, Option<ReasonCode>, Option<String>);
 
 fn refused(r: ReasonCode) -> Result<One> {
@@ -574,10 +615,6 @@ fn refused(r: ReasonCode) -> Result<One> {
 fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, worker: WorkerId, ev: &WireEvent) -> Result<One> {
     if !ev.digest_matches() {
         return refused(ReasonCode::Other);
-    }
-    let used: bool = tx.conn().query_row("SELECT EXISTS (SELECT 1 FROM exec_events WHERE event_id = ?1)", [ev.event.hex()], |r| r.get(0))?;
-    if used {
-        return refused(ReasonCode::IdentityConflict);
     }
     let Ok(body) = serde_json::from_str::<EventBody>(&ev.bytes) else { return refused(ReasonCode::Other) };
     let on = match tr::classify(&body) {
@@ -626,6 +663,15 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, worker: WorkerId, ev: &WireEve
         EventBody::Bound { binding: b } => {
             let Some(bind) = binds.iter().find(|x| x.binding == b.binding) else { return refused(ReasonCode::IdentityConflict) };
             if b.correlation != Some(bind.correlation) || b.generation != bind.generation || b.attempt != me {
+                return refused(ReasonCode::IdentityConflict);
+            }
+            // One live binding per pane: a pane another binding holds isn't this one's.
+            let held: bool = c.query_row(
+                "SELECT EXISTS (SELECT 1 FROM exec_bindings WHERE instance = ?1 AND block = ?2 AND state <> 'released' AND binding_id <> ?3)",
+                params![b.instance, b.block, b.binding.hex()],
+                |r| r.get(0),
+            )?;
+            if held {
                 return refused(ReasonCode::IdentityConflict);
             }
             Event::Bound
@@ -710,6 +756,15 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, worker: WorkerId, ev: &WireEve
     if step.edge == Edge::A20b {
         return Ok((Disposition::Admitted, None, None));
     }
+    // An end the edge can't record (a receipt saying `canceled` for A19):
+    // refused, with nothing changed (B-2).
+    if step.to == AttemptPhase::Ended
+        && let Some(end) = &fx.end
+        && !step.edge.outcomes().is_empty()
+        && !step.edge.outcomes().contains(&end.outcome)
+    {
+        return refused(ReasonCode::Other);
+    }
     if let Some(b) = &binding
         && matches!(step.to, AttemptPhase::Ended)
     {
@@ -770,7 +825,10 @@ fn verified_receipt(c: &rusqlite::Connection, worker: WorkerId, me: AttemptRef, 
     if env.verify_as(RECEIPT_PAYLOAD_TYPE, |k| k == key).is_err() {
         return Ok(None);
     }
-    let r: Receipt = serde_json::from_slice(&env.payload_bytes()?).context("a receipt's payload")?;
+    // Signed, and still the worker's own words: what doesn't read as a
+    // receipt is refused, never an error (B-2).
+    let Ok(bytes) = env.payload_bytes() else { return Ok(None) };
+    let Ok(r) = serde_json::from_slice::<Receipt>(&bytes) else { return Ok(None) };
     Ok((r.attempt == me && r.worker == worker).then_some(r))
 }
 

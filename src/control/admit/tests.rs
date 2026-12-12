@@ -420,3 +420,133 @@ fn acknowledged_commands_are_sent_once_and_a_refused_one_is_void() {
     assert!(commands(&core).is_empty());
     assert_eq!(cs::attempt(core.store.conn(), me).unwrap().unwrap().phase, AttemptPhase::Starting);
 }
+
+/// A remote attempt, Running, on a worker with `key`: what a remote worker's
+/// `Ended` is admitted against (A19's guard).
+fn remote_running(core: &mut Core, request: &str, w: WorkerId) -> (Accepted, AttemptRef) {
+    let acc = accept::submit_in(core, &submission(spec_a(), request)).unwrap();
+    let c = core.store.conn();
+    let at = crate::time::now_ms();
+    cs::insert_attempt(
+        c,
+        &cs::NewAttempt {
+            run_id: acc.run,
+            n: 1,
+            worker_id: w,
+            kind: AttemptKind::Remote,
+            phase: AttemptPhase::Running,
+            offer_id: Some(OfferId(cs::new_id())),
+            workspace_key: Some(&format!("folder:{w}:/Users/you/git/{request}")),
+            placement: None,
+            at: &at,
+        },
+    )
+    .unwrap();
+    let r = cs::run(c, acc.run).unwrap().unwrap();
+    let mut running = r.clone();
+    running.status = RunStatus::Running;
+    running.current_n = Some(1);
+    cs::put_run(c, &r, &running, &at).unwrap();
+    let run = acc.run;
+    (acc, AttemptRef { run, n: 1 })
+}
+
+/// Another worker, enrolled as a host: a second principal.
+fn host(core: &mut Core, label: &str) -> WorkerId {
+    let w = WorkerId(cs::new_id());
+    core.store
+        .conn()
+        .execute(
+            "INSERT INTO exec_workers (worker_id, kind, label, key, enrollment, state, grant_json, created_at, updated_at) VALUES (?1, 'host', ?2, ?3, 1, 'active', '{}', 'x', 'x')",
+            params![w.hex(), label, format!("ed25519:{}", w.hex().repeat(2))],
+        )
+        .unwrap();
+    w
+}
+
+/// B-1 (review round 1): an event ID used before by the same worker, at a
+/// new place, is a stream conflict: that stream stops and its attempt is
+/// quarantined (A26), and nothing is stored for it. The batch commits, and
+/// the worker's other streams go on. The same ID from another worker is
+/// that worker's own.
+#[test]
+fn a_reused_event_id_stops_its_stream_not_the_batch() {
+    let mut core = core();
+    let (acc, me, _, _) = registered(&mut core, "aaaa0000aaaa0000aaaa0000aaaa0000", "block:30");
+    let used: String =
+        core.store.conn().query_row("SELECT event_id FROM exec_events WHERE stream = ?1 AND seq = 1", [stream_key(&Stream::Attempt { attempt: me })], |r| r.get(0)).unwrap();
+    let used = EventId::parse(&used).unwrap();
+    // Another run on the same worker, its offer waiting.
+    let other = accept::submit_in(&mut core, &submission(spec_a(), "bbbb0000bbbb0000bbbb0000bbbb0000")).unwrap();
+    let o = offer(&mut core, other.run);
+    let mut again = event(me, 5, &EventBody::Resumed);
+    again.event = used;
+    let next = event(o.attempt_ref(), 1, &EventBody::Reserved { offer: o.offer_id.unwrap(), workspace: None });
+    let b = batch(&mut core, &principal(), &[again, next]).expect("only a database error fails a batch");
+    assert_eq!(b.taken.iter().map(|t| t.disposition).collect::<Vec<_>>(), [Disposition::Conflict, Disposition::Admitted]);
+    let a = cs::attempt(core.store.conn(), me).unwrap().unwrap();
+    assert_eq!((a.phase, a.reason), (AttemptPhase::Quarantined, Some(ReasonCode::StreamConflict)));
+    assert_eq!(cs::attempt(core.store.conn(), o.attempt_ref()).unwrap().unwrap().phase, AttemptPhase::Reserved, "the worker's other stream went on");
+    assert_eq!(entries(&core, &acc.docket).iter().filter(|e| e.data["event"] == "quarantined").count(), 1);
+    let stored: i64 = core.store.conn().query_row("SELECT COUNT(*) FROM exec_events WHERE event_id = ?1", [used.hex()], |r| r.get(0)).unwrap();
+    assert_eq!(stored, 1, "nothing stored for the reused one");
+    // The same ID from another worker is its own.
+    let w2 = host(&mut core, "studio");
+    let (_, theirs) = remote_running(&mut core, "cccc0000cccc0000cccc0000cccc0000", w2);
+    let mut ev = event(theirs, 1, &EventBody::Waiting { reason: ReasonCode::Question, prompt: None });
+    ev.event = used;
+    let b = batch(&mut core, &Principal::Worker { worker: w2, enrollment: 1 }, &[ev]).unwrap();
+    assert_eq!(b.taken[0].disposition, Disposition::Admitted);
+    assert_eq!(cs::attempt(core.store.conn(), theirs).unwrap().unwrap().phase, AttemptPhase::Waiting);
+}
+
+/// B-2 (review round 1): nothing in a worker's event fails its batch; only
+/// the database may. A validly signed receipt with an outcome A19 doesn't
+/// take, a signed payload that isn't a receipt, and a `Bound` naming a pane
+/// another binding holds are each refused with a reason, the cursor moves
+/// on, and nothing else changes.
+#[test]
+fn a_workers_signed_nonsense_is_refused_not_an_error() {
+    use crate::execution::receipt::ReceiptClass;
+    let mut core = core();
+    let (_, me) = remote_running(&mut core, "dddd0000dddd0000dddd0000dddd0000", worker());
+    let receipt = |outcome: Outcome| Receipt {
+        v: 1,
+        class: ReceiptClass::Worker,
+        control: cs::control_id(core.store.conn()).unwrap(),
+        worker: worker(),
+        enrollment: 1,
+        boot: crate::execution::ids::BootId(cs::new_id()),
+        attempt: me,
+        binding: None,
+        outcome,
+        reason: ReasonCode::CanceledByOwner,
+        exit: None,
+        events_through: 0,
+        workspace: wire::WorkspaceDisposition::Kept,
+        outputs: Vec::new(),
+        at: crate::time::now_ms(),
+    };
+    let signed = |payload: &[u8]| Envelope::sign_as(RECEIPT_PAYLOAD_TYPE, payload, &worker_key()).to_string_compact();
+    let canceled = signed(&serde_json::to_vec(&receipt(Outcome::Canceled)).unwrap());
+    let b = batch(&mut core, &principal(), &[event(me, 1, &EventBody::Ended { receipt: canceled })]).expect("a refused outcome isn't an error");
+    assert_eq!(b.taken[0].disposition, Disposition::Refused);
+    assert!(b.taken[0].reason.is_some());
+    let nonsense = signed(br#"{"v":1}"#);
+    let b = batch(&mut core, &principal(), &[event(me, 2, &EventBody::Ended { receipt: nonsense })]).expect("a payload that isn't a receipt isn't an error");
+    assert_eq!((b.taken[0].disposition, b.taken[0].reason), (Disposition::Refused, Some(ReasonCode::IdentityConflict)));
+    assert_eq!(b.acks, [StreamCursor { stream: Stream::Attempt { attempt: me }, seq: 2 }]);
+    let a = cs::attempt(core.store.conn(), me).unwrap().unwrap();
+    assert_eq!((a.phase, a.revision), (AttemptPhase::Running, 1), "nothing changed");
+    // A Bound naming a pane another binding holds.
+    let (_, _, _, _) = registered(&mut core, "eeee0000eeee0000eeee0000eeee0000", "block:31");
+    let acc = accept::submit_in(&mut core, &submission(spec_a(), "ffff0000ffff0000ffff0000ffff0000")).unwrap();
+    let a = offer(&mut core, acc.run);
+    let me = a.attempt_ref();
+    send(&mut core, me, &[EventBody::Reserved { offer: a.offer_id.unwrap(), workspace: None }, EventBody::Prepared { cwd: "/x".into(), head: None }]);
+    let bind = last_bind(&core, me);
+    let b = batch(&mut core, &principal(), &[event(me, 3, &bound(&bind, "block:31"))]).expect("a pane another binding holds isn't an error");
+    assert_eq!(b.taken[0].disposition, Disposition::Refused);
+    assert_eq!(cs::binding_of(core.store.conn(), me).unwrap(), None);
+    assert_eq!(cs::attempt(core.store.conn(), me).unwrap().unwrap().phase, AttemptPhase::Starting);
+}

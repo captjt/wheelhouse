@@ -752,6 +752,27 @@ impl Tx<'_> {
         std::mem::take(&mut self.staged)
     }
 
+    /// Run `f` as one part of this transaction (a SAVEPOINT): on an error,
+    /// what it wrote is undone, the parsed states and staged entries with
+    /// it, and the rest of the transaction goes on. For a batch whose items
+    /// may each be refused (`control::admit::batch`).
+    pub fn savepoint<R>(&mut self, f: impl FnOnce(&mut Tx<'_>) -> Result<R>) -> Result<R> {
+        let (states, staged) = (self.states.len(), self.staged.len());
+        self.tx.execute_batch("SAVEPOINT tx_part")?;
+        match f(self) {
+            Ok(r) => {
+                self.tx.execute_batch("RELEASE tx_part")?;
+                Ok(r)
+            }
+            Err(e) => {
+                self.tx.execute_batch("ROLLBACK TO tx_part; RELEASE tx_part")?;
+                self.states.truncate(states);
+                self.staged.truncate(staged);
+                Err(e)
+            }
+        }
+    }
+
     /// `Store::next_docket`, in this transaction.
     pub fn next_docket(&mut self, fleet: &crate::fleet::Identity) -> Result<(String, i64)> {
         let tx = &self.tx;
@@ -2090,6 +2111,44 @@ mod tests {
         w.write(|tx| seconds.iter().try_for_each(|x| mine(tx, x).map(|_| ()))).unwrap();
         assert_eq!(w.states().unwrap().iter().map(|x| x.entries).sum::<i64>(), 4);
         assert_eq!(on_disk(&w).iter().map(|x| (**x).clone()).collect::<Vec<_>>(), w.states().unwrap().iter().map(|x| (**x).clone()).collect::<Vec<_>>());
+    }
+
+    /// A part of a write that fails is undone, its folded state with it,
+    /// and the rest of the write commits (`Tx::savepoint`).
+    #[test]
+    fn a_failed_part_of_a_write_is_undone_and_the_rest_commits() {
+        let mut rnd = Rnd(11);
+        let recs = records(&mut rnd, 2, 30);
+        assert!(recs[0].len() >= 2, "D-1 has a second entry");
+        let mut s = Store::in_memory().unwrap();
+        let _ = s.states().unwrap();
+        let mine = |tx: &mut Tx<'_>, x: &Stored| {
+            let o = opened(x).unwrap();
+            tx.append_folded(&x.docket, &x.envelope, &o.kind, &o.at, &o.keyid, |s, was| {
+                let mut st = was;
+                fold_in(s, &o.with, &mut st);
+                st
+            })
+        };
+        s.write(|tx| {
+            mine(tx, &recs[0][0].0)?;
+            let part = tx.savepoint(|tx| -> Result<()> {
+                mine(tx, &recs[1][0].0)?;
+                tx.conn().execute("INSERT INTO meta (k, v) VALUES ('part', '1')", [])?;
+                anyhow::bail!("refused")
+            });
+            assert!(part.is_err());
+            assert!(tx.state(&recs[1][0].0.docket)?.is_none(), "undone inside the write");
+            tx.savepoint(|tx| mine(tx, &recs[0][1].0).map(|_| ()))
+        })
+        .unwrap();
+        assert_eq!(table(&s, "SELECT docket || '#' || seq FROM entries ORDER BY docket, seq"), ["D-1#1", "D-1#2"]);
+        assert_eq!(s.meta_get("part").unwrap(), None);
+        assert_eq!(
+            on_disk(&s).iter().map(|x| (**x).clone()).collect::<Vec<_>>(),
+            s.states().unwrap().iter().map(|x| (**x).clone()).collect::<Vec<_>>(),
+            "no parsed state of the undone part"
+        );
     }
 
     /// Two entries in one commit replicate as two appends do: each gets
