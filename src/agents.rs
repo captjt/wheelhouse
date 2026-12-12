@@ -616,6 +616,10 @@ pub(crate) fn take_unknown(core: &mut Core, p: &Pane) -> Result<bool> {
     let heard = from.as_deref().is_some_and(|o| core.store.state_arc(o).ok().flatten().is_some_and(|st| st.prompts > 0));
     let place = format!("{}/{}{}", crate::start::SESSION, agent.pane, if agent.host == "local" { String::new() } else { format!(" on {}", agent.host) });
     let claim = json!({ "source": "wheelhouse", "agent": agent });
+    // V10: its run was canceled while the create's outcome was unknown
+    // (A31us): adopted all the same, then closed, and the tracker ends it
+    // `canceled`.
+    let canceled = run.as_ref().is_some_and(|(r, _)| r.desired == crate::execution::state::Desired::Cancel);
     match run {
         // A31a (V1): the claim, with the run's fields, and its binding live,
         // in one commit.
@@ -628,6 +632,18 @@ pub(crate) fn take_unknown(core: &mut Core, p: &Pane) -> Result<bool> {
         if let Err(e) = gone.and_then(|_| core.append(o, "release", &Who::Hub, None, json!({ "reason": why, "block": p.block_id }))) {
             say!("{o}: couldn't drop it for {docket}, whose agent's pane {} is: {e:#}", p.block_id);
         }
+    }
+    if canceled {
+        adopt(core, &docket, &agent, None);
+        let (session, block) = (p.session_id.clone(), p.block_id.clone());
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                if let Err(e) = crate::runtime::for_id(&block).close(&session, &block).await {
+                    say!("runs: closing {block}, whose run was canceled before it turned up: {e:#}");
+                }
+            });
+        }
+        return Ok(true);
     }
     adopt(core, &docket, &agent, prompt.as_deref().filter(|_| !heard));
     let was = from.map(|o| format!(" Wheelhouse had opened {o} for it as it turned up, and dropped that."));

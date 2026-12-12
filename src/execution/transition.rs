@@ -481,12 +481,16 @@ pub enum Edge {
     A31n,
     A31u,
     A31a,
+    /// V10: a basic create's outcomes after a cancel.
+    A31s,
+    A31ns,
+    A31us,
     A32,
     A33,
 }
 
 impl Edge {
-    pub const ALL: [Edge; 41] = [
+    pub const ALL: [Edge; 44] = [
         Edge::A1,
         Edge::A2,
         Edge::A3,
@@ -526,6 +530,9 @@ impl Edge {
         Edge::A31n,
         Edge::A31u,
         Edge::A31a,
+        Edge::A31s,
+        Edge::A31ns,
+        Edge::A31us,
         Edge::A32,
         Edge::A33,
     ];
@@ -536,7 +543,7 @@ impl Edge {
             Edge::A3 | Edge::A6 | Edge::A8 | Edge::A12 | Edge::A24 | Edge::A31n => &[Outcome::NotStarted],
             Edge::A19 => &[Outcome::Exited, Outcome::Completed, Outcome::Failed],
             Edge::A19t => &[Outcome::Exited, Outcome::Canceled, Outcome::Failed],
-            Edge::A21 => &[Outcome::Canceled],
+            Edge::A21 | Edge::A31ns => &[Outcome::Canceled],
             Edge::A25 => &[Outcome::Lost],
             Edge::A27 => &[Outcome::Lost, Outcome::Canceled],
             Edge::A28 => &[Outcome::Superseded, Outcome::Lost],
@@ -659,6 +666,10 @@ pub const EDGES: &[Row] = &[
     row(Edge::A31n, &[Starting], &[(On::BasicNotCreated, Control)], G::Basic, Phase(Ended)),
     row(Edge::A31u, &[Starting], &[(On::BasicUnknown, Control)], G::Basic, Phase(Unknown)),
     row(Edge::A31a, &[Unknown], &[(On::Adopted, Tracker)], G::Basic, Phase(Running)), // V1
+    // V10: a basic create's outcome after the cancel committed.
+    row(Edge::A31s, &[Stopping], &[(On::BasicCreated, Control)], G::Basic, Same),
+    row(Edge::A31ns, &[Stopping], &[(On::BasicNotCreated, Control)], G::Basic, Phase(Ended)),
+    row(Edge::A31us, &[Stopping], &[(On::BasicUnknown, Control)], G::Basic, Phase(Unknown)),
     row(Edge::A33, &[Starting, Unknown], &[(On::Stalled, Control)], G::Always, Phase(Quarantined)), // V8
 ];
 

@@ -132,7 +132,7 @@ pub fn apply(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &AttemptRow, 
     if let Some(b) = &binding {
         if ended {
             cs::set_binding_state(c, b.binding_id, BindingState::Released, &at)?;
-        } else if matches!(step.edge, Edge::A11 | Edge::A23a | Edge::A31 | Edge::A31a) || (step.edge == Edge::A20a && fx.claim.is_some()) {
+        } else if matches!(step.edge, Edge::A11 | Edge::A23a | Edge::A31 | Edge::A31a | Edge::A31s) || (step.edge == Edge::A20a && fx.claim.is_some()) {
             cs::set_binding_state(c, b.binding_id, BindingState::Live, &at)?;
         }
     }
@@ -191,7 +191,7 @@ pub fn apply(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &AttemptRow, 
         Edge::A23a => {
             put(tx, s, entry("observed", observed("reconciled"), Vec::new()), true)?;
         }
-        Edge::A9 | Edge::A31u | Edge::A22 => {
+        Edge::A9 | Edge::A31u | Edge::A31us | Edge::A22 => {
             let mut d = observed("uncertain");
             d["reason"] = reason(next.reason);
             put(tx, s, entry("observed", d, Vec::new()), true)?;
@@ -214,7 +214,7 @@ pub fn apply(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &AttemptRow, 
         _ => {}
     }
     if let Some(claim) = &fx.claim
-        && matches!(step.edge, Edge::A11 | Edge::A23a | Edge::A31 | Edge::A31a | Edge::A20a)
+        && matches!(step.edge, Edge::A11 | Edge::A23a | Edge::A31 | Edge::A31a | Edge::A20a | Edge::A31s)
     {
         let mut d = claim.clone();
         d["run"] = Value::String(run.run_id.hex());
@@ -225,7 +225,8 @@ pub fn apply(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &AttemptRow, 
         }
         d["worker"] = Value::String(worker_label.clone());
         // An agent starting refuses on a pen that's away (N1): never queued.
-        put(tx, s, entry("claim", d, Vec::new()), step.edge == Edge::A20a)?;
+        // A start under way when the cancel committed (A20a, A31s, V10) queues instead.
+        put(tx, s, entry("claim", d, Vec::new()), matches!(step.edge, Edge::A20a | Edge::A31s))?;
     }
     if ended {
         let end = fx.end.as_ref().expect("checked above");
@@ -250,7 +251,7 @@ pub fn apply(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &AttemptRow, 
         // A docket made for a run that never started goes, the reason
         // first (as start.rs does). Only while its pen is here: a status
         // isn't queued (§6.2).
-        if matches!(step.edge, Edge::A8 | Edge::A12 | Edge::A31n) && run.made_docket && s.writable(tx, &run.docket).is_ok() {
+        if matches!(step.edge, Edge::A8 | Edge::A12 | Edge::A31n | Edge::A31ns) && run.made_docket && s.writable(tx, &run.docket).is_ok() {
             let note = s.sign(
                 tx,
                 &run.docket,

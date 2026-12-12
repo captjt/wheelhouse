@@ -734,7 +734,7 @@ pub async fn host_id(host: &Host) -> Option<String> {
     (!id.is_empty()).then(|| id.to_string())
 }
 
-// ---- A basic placement (A30, A31, A31n, A31u) ----------------------------------------
+// ---- A basic placement (A30, A31, A31n, A31u; after a cancel, V10) --------------------
 
 /// What a basic attempt's create needs, read under the hub lock.
 struct Basic {
@@ -751,13 +751,16 @@ struct Basic {
     sent: String,
     /// The host's Rex `host_id`, or its `rex:<label>` when Rex didn't say.
     instance: String,
+    /// Its cancel committed before its create was asked for (Stopping).
+    canceled: bool,
 }
 
 fn basic_plan(core: &crate::hub::Core, a: crate::execution::ids::AttemptRef) -> Result<Option<Basic>> {
     use crate::control::store as cs;
+    use crate::execution::state::AttemptPhase;
     let c = core.store.conn();
     let (Some(run), Some(at)) = (cs::run(c, a.run)?, cs::attempt(c, a)?) else { return Ok(None) };
-    if at.phase != crate::execution::state::AttemptPhase::Starting || at.kind != crate::execution::transition::AttemptKind::Basic {
+    if !matches!(at.phase, AttemptPhase::Starting | AttemptPhase::Stopping) || at.kind != crate::execution::transition::AttemptKind::Basic {
         return Ok(None);
     }
     let spec = run.spec()?;
@@ -783,7 +786,21 @@ fn basic_plan(core: &crate::hub::Core, a: crate::execution::ids::AttemptRef) -> 
     });
     let sent = prompt_elsewhere(prompt.as_deref(), &docket, &crate::hosts::host_name(&host), &brief);
     let instance = policy.rest.get("instance").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| host.id());
-    Ok(Some(Basic { attempt: a, pane: pane_name(core, &docket), docket, host, bin, app, session, cwd, shown: policy.shown.unwrap_or_default(), prompt, sent, instance }))
+    Ok(Some(Basic {
+        attempt: a,
+        pane: pane_name(core, &docket),
+        docket,
+        host,
+        bin,
+        app,
+        session,
+        cwd,
+        shown: policy.shown.unwrap_or_default(),
+        prompt,
+        sent,
+        instance,
+        canceled: at.phase == AttemptPhase::Stopping,
+    }))
 }
 
 /// A basic attempt's create (A30's follow-up): the hub opens the agent on
@@ -791,8 +808,12 @@ fn basic_plan(core: &crate::hub::Core, a: crate::execution::ids::AttemptRef) -> 
 /// and commits M0's outcome as A31 (created: the binding live, the claim),
 /// A31n (not created: ended, a docket made for it dropped) or A31u
 /// (unknown: the docket stays open, noted, and the tracker adopts the pane
-/// by its label if it turns up, A31a). It runs as a task of its own, so a
-/// caller that goes away doesn't cut it short.
+/// by its label if it turns up, A31a). A cancel that committed meanwhile
+/// takes V10's rows instead: A31s (created: the claim, then its pane
+/// closes, and the tracker ends it canceled), A31ns (not created, or never
+/// asked for: ended canceled), A31us (unknown: adopted and closed if it
+/// turns up). It runs as a task of its own, so a caller that goes away
+/// doesn't cut it short.
 pub(crate) async fn basic(shared: Shared, a: crate::execution::ids::AttemptRef) {
     let plan = {
         let core = shared.lock();
@@ -803,10 +824,15 @@ pub(crate) async fn basic(shared: Shared, a: crate::execution::ids::AttemptRef) 
         Ok(None) => return,
         Err(e) => {
             say!("runs: the basic attempt {a} can't start: {e:#}");
-            settle_basic_failed(&shared, a, &format!("{e:#}"));
+            settle_not_created(&shared, a, &format!("{e:#}"));
             return;
         }
     };
+    // Canceled between A30 and now: nothing is asked of Rex (A31ns).
+    if plan.canceled {
+        settle_not_created(&shared, a, "it was canceled before its pane was asked for");
+        return;
+    }
     // S10 again, from what Rex says now: one driver per Rex.
     if let Some(id) = host_id(&plan.host).await {
         let enrolled = {
@@ -814,7 +840,7 @@ pub(crate) async fn basic(shared: Shared, a: crate::execution::ids::AttemptRef) 
             crate::control::dispatch::snapshot(core.store.conn()).ok().is_some_and(|s| s.runtimes.contains_key(&id))
         };
         if enrolled {
-            settle_basic_failed(&shared, a, &format!("{}'s Rex is an enrolled worker's: one driver per Rex", plan.host.id()));
+            settle_not_created(&shared, a, &format!("{}'s Rex is an enrolled worker's: one driver per Rex", plan.host.id()));
             return;
         }
     }
@@ -822,16 +848,26 @@ pub(crate) async fn basic(shared: Shared, a: crate::execution::ids::AttemptRef) 
     settle_basic(&shared, &plan, opened);
 }
 
-/// A31n without a create: what stopped it before the runtime was asked.
-fn settle_basic_failed(shared: &Shared, a: crate::execution::ids::AttemptRef, why: &str) {
+/// How `basic_not_created` ends a basic attempt: A31n (`not_started`,
+/// `not_created`), or after a cancel A31ns (`canceled`, V10).
+fn not_created(edge: crate::execution::transition::Edge) -> crate::control::admit::End {
+    use crate::execution::codes::{Outcome, ReasonCode};
+    match edge {
+        crate::execution::transition::Edge::A31ns => crate::control::admit::End::new(Outcome::Canceled, ReasonCode::CanceledByOwner),
+        _ => crate::control::admit::End::new(Outcome::NotStarted, ReasonCode::NotCreated),
+    }
+}
+
+/// A31n, or A31ns after a cancel, with no pane made: what stopped it before
+/// the runtime was asked, or its definite `NotCreated`.
+fn settle_not_created(shared: &Shared, a: crate::execution::ids::AttemptRef, why: &str) {
     use crate::control::{admit, store as cs};
     use crate::execution::transition::{self as tr, Actor, Event};
     let mut core = shared.lock();
     let res = core.commit(&[Who::Hub], |tx, s| {
         let (Some(run), Some(at)) = (cs::run(tx.conn(), a.run)?, cs::attempt(tx.conn(), a)?) else { return Ok(()) };
         if let Ok(step) = tr::step(&at.attempt(), &Event::BasicNotCreated, Actor::Control) {
-            let end = admit::End::new(crate::execution::codes::Outcome::NotStarted, crate::execution::codes::ReasonCode::NotCreated);
-            admit::apply(tx, s, &run, &at, step, admit::Effects { end: Some(end), ..Default::default() })?;
+            admit::apply(tx, s, &run, &at, step, admit::Effects { end: Some(not_created(step.edge)), ..Default::default() })?;
         }
         Ok(())
     });
@@ -847,21 +883,60 @@ fn settle_basic_failed(shared: &Shared, a: crate::execution::ids::AttemptRef, wh
 enum Settled {
     /// A31: on the record; the tracker follows it now.
     Running,
-    /// Canceled or ended while it opened: its pane closes.
+    /// A31s (V10): on the record, an agent that started though its run was
+    /// canceled: the tracker follows it, and its pane closes now.
+    Canceled,
+    /// Ended or gone while it opened: its pane closes.
     Close,
 }
 
-/// Commit what the basic create came to (A31, A31n, A31u), as M0's
-/// `settle` does for the pane, the record and the tracker.
+/// Close a pane, off the hub lock.
+fn close_later(session: String, block: String) {
+    let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
+    rt.spawn(async move {
+        if let Err(e) = crate::runtime::for_id(&block).close(&session, &block).await {
+            say!("runs: closing {block}, whose run was canceled as it opened: {e:#}");
+        }
+    });
+}
+
+/// Commit what the basic create came to (A31, A31n, A31u; A31s, A31ns,
+/// A31us after a cancel), as M0's `settle` does for the pane, the record
+/// and the tracker.
 fn settle_basic(shared: &Shared, p: &Basic, opened: Result<crate::runtime::Created>) {
-    use crate::control::{admit, agent_tx, record_outbox, store as cs};
+    use crate::control::{admit, record_outbox, store as cs};
     use crate::execution::binding::BindingState;
-    use crate::execution::codes::{Outcome, ReasonCode};
+    use crate::execution::codes::ReasonCode;
     use crate::execution::state::AttemptPhase;
-    use crate::execution::transition::{self as tr, Actor, Event};
+    use crate::execution::transition::{self as tr, Actor, Edge, Event};
     let mut core = shared.lock();
     let docket = p.docket.as_str();
     let place = format!("{SESSION}/{} on {}", p.pane, p.host.id());
+    // Its pane, by name, for the tracker to fill in when it adopts it (A31a).
+    let named = |c: &rusqlite::Connection, a: &cs::AttemptRow, created: Option<&crate::runtime::Created>| -> Result<()> {
+        if cs::binding_of(c, p.attempt)?.is_some() {
+            return Ok(());
+        }
+        cs::insert_binding(
+            c,
+            &cs::NewBinding {
+                binding_id: crate::execution::ids::BindingId(cs::new_id()),
+                attempt: p.attempt,
+                generation: 1,
+                worker_id: a.worker_id.ok_or_else(|| anyhow::anyhow!("a basic attempt names the embedded worker"))?,
+                instance: &p.instance,
+                session: created.map(|c| c.session_id.as_str()),
+                window: created.and_then(|c| c.window_id.as_deref()),
+                block: created.map(|c| c.block_id.as_str()),
+                label: &p.pane,
+                agent_session: None,
+                activation: a.activation,
+                correlation: None,
+                state: BindingState::Pending,
+                at: &crate::time::now_ms(),
+            },
+        )
+    };
     match opened {
         Ok(created) => {
             let agent =
@@ -872,100 +947,71 @@ fn settle_basic(shared: &Shared, p: &Basic, opened: Result<crate::runtime::Creat
             let res = core.commit(&[Who::Hub, Who::Owner], |tx, s| {
                 let c = tx.conn();
                 let (Some(run), Some(a)) = (cs::run(c, p.attempt.run)?, cs::attempt(c, p.attempt)?) else { return Ok(Settled::Close) };
-                let binding = crate::execution::ids::BindingId(cs::new_id());
-                let bind = |c: &rusqlite::Connection| {
-                    cs::insert_binding(
-                        c,
-                        &cs::NewBinding {
-                            binding_id: binding,
-                            attempt: p.attempt,
-                            generation: 1,
-                            worker_id: a.worker_id.ok_or_else(|| anyhow::anyhow!("a basic attempt names the embedded worker"))?,
-                            instance: &p.instance,
-                            session: Some(&created.session_id),
-                            window: created.window_id.as_deref(),
-                            block: Some(&created.block_id),
-                            label: &p.pane,
-                            agent_session: None,
-                            activation: a.activation,
-                            correlation: None,
-                            state: BindingState::Pending,
-                            at: &crate::time::now_ms(),
-                        },
-                    )
-                };
-                match a.phase {
-                    AttemptPhase::Starting => {
-                        bind(c)?;
-                        if let Some(other) = &stray
-                            && s.writable(tx, other).is_ok()
-                        {
-                            let set = s.sign(tx, other, "set", &Who::Hub, None, json!({ "status": "dropped" }), Vec::new())?;
-                            tx.append_staged(&set)?;
-                            let rel = s.sign(
-                                tx,
-                                other,
-                                "release",
-                                &Who::Hub,
-                                None,
-                                json!({ "reason": format!("it's {docket}, started from Wheelhouse"), "block": created.block_id }),
-                                Vec::new(),
-                            )?;
-                            tx.append_staged(&rel)?;
-                        }
-                        let step = tr::step(&a.attempt(), &Event::BasicCreated, Actor::Control).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-                        admit::apply(tx, s, &run, &a, step, admit::Effects { claim: Some(json!({ "source": "wheelhouse", "agent": agent })), ..Default::default() })?;
-                        // Closed or put on hold while it opened: it's still started, and the record says so.
-                        let changed = tx.state(docket)?.and_then(|st| match &st.hold {
-                            _ if !st.is_open() => Some(format!("was {} as it started", st.status.replace('_', " "))),
-                            Some(h) => Some(format!("was put on hold ({h}) as it started")),
-                            None => None,
-                        });
-                        if let Some(ch) = &changed {
-                            let n = s.sign(
-                                tx,
-                                docket,
-                                "note",
-                                &Who::Hub,
-                                Some(format!("{docket} {ch}: its agent is in {place}. Stop it if it shouldn't go on.")),
-                                json!({ "block": created.block_id }),
-                                Vec::new(),
-                            )?;
-                            tx.append_staged(&n)?;
-                        } else if tx.state(docket)?.is_some_and(|st| st.status == "todo") {
-                            let set = s.sign(tx, docket, "set", &Who::Hub, None, json!({ "status": "in_progress" }), Vec::new())?;
-                            tx.append_staged(&set)?;
-                        }
-                        if let Some(pr) = &p.prompt {
-                            let n =
-                                s.sign(tx, docket, "note", &Who::Owner, Some(pr.clone()), json!({ "via": "prompt", "from": "wheelhouse", "block": created.block_id }), Vec::new())?;
-                            tx.append_staged(&n)?;
-                        }
-                        Ok(Settled::Running)
-                    }
-                    // Canceled while it opened (A20): it never reached its
-                    // docket; the tracker's end, then its pane closes.
-                    AttemptPhase::Stopping => {
-                        bind(c)?;
-                        agent_tx::release_only(tx, s, docket, &created.block_id, "canceled", agent_tx::TrackerEnd::new(ReasonCode::CanceledByOwner))?;
-                        Ok(Settled::Close)
-                    }
-                    _ => Ok(Settled::Close),
+                if !matches!(a.phase, AttemptPhase::Starting | AttemptPhase::Stopping) {
+                    return Ok(Settled::Close);
                 }
+                named(c, &a, Some(&created))?;
+                if let Some(other) = &stray
+                    && s.writable(tx, other).is_ok()
+                {
+                    let set = s.sign(tx, other, "set", &Who::Hub, None, json!({ "status": "dropped" }), Vec::new())?;
+                    tx.append_staged(&set)?;
+                    let rel = s.sign(
+                        tx,
+                        other,
+                        "release",
+                        &Who::Hub,
+                        None,
+                        json!({ "reason": format!("it's {docket}, started from Wheelhouse"), "block": created.block_id }),
+                        Vec::new(),
+                    )?;
+                    tx.append_staged(&rel)?;
+                }
+                // A31, or A31s after the cancel (V10): the binding live, the claim.
+                let step = tr::step(&a.attempt(), &Event::BasicCreated, Actor::Control).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                admit::apply(tx, s, &run, &a, step, admit::Effects { claim: Some(json!({ "source": "wheelhouse", "agent": agent })), ..Default::default() })?;
+                if step.edge == Edge::A31s {
+                    return Ok(Settled::Canceled);
+                }
+                // Closed or put on hold while it opened: it's still started, and the record says so.
+                let changed = tx.state(docket)?.and_then(|st| match &st.hold {
+                    _ if !st.is_open() => Some(format!("was {} as it started", st.status.replace('_', " "))),
+                    Some(h) => Some(format!("was put on hold ({h}) as it started")),
+                    None => None,
+                });
+                if let Some(ch) = &changed {
+                    let n = s.sign(
+                        tx,
+                        docket,
+                        "note",
+                        &Who::Hub,
+                        Some(format!("{docket} {ch}: its agent is in {place}. Stop it if it shouldn't go on.")),
+                        json!({ "block": created.block_id }),
+                        Vec::new(),
+                    )?;
+                    tx.append_staged(&n)?;
+                } else if tx.state(docket)?.is_some_and(|st| st.status == "todo") {
+                    let set = s.sign(tx, docket, "set", &Who::Hub, None, json!({ "status": "in_progress" }), Vec::new())?;
+                    tx.append_staged(&set)?;
+                }
+                if let Some(pr) = &p.prompt {
+                    let n = s.sign(tx, docket, "note", &Who::Owner, Some(pr.clone()), json!({ "via": "prompt", "from": "wheelhouse", "block": created.block_id }), Vec::new())?;
+                    tx.append_staged(&n)?;
+                }
+                Ok(Settled::Running)
             });
             match res {
                 Ok((Settled::Running, _)) => {
                     agents::adopt(&mut core, docket, &agent, p.prompt.as_deref());
                     core.live_changed();
                 }
-                Ok((Settled::Close, _)) => {
-                    let (session, block) = (created.session_id.clone(), created.block_id.clone());
-                    tokio::spawn(async move {
-                        if let Err(e) = crate::runtime::for_id(&block).close(&session, &block).await {
-                            say!("runs: closing {block}, whose run ended as it opened: {e:#}");
-                        }
-                    });
+                // V10: the tracker follows it, so its close ends the attempt (A19t, canceled).
+                Ok((Settled::Canceled, _)) => {
+                    agents::adopt(&mut core, docket, &agent, None);
+                    core.live_changed();
+                    close_later(created.session_id.clone(), created.block_id.clone());
                 }
+                Ok((Settled::Close, _)) => close_later(created.session_id.clone(), created.block_id.clone()),
                 Err(e) => {
                     // The docket's pen moved by force as it opened: the pane
                     // keeps a docket this Mac writes, as M0 does.
@@ -977,45 +1023,25 @@ fn settle_basic(shared: &Shared, p: &Basic, opened: Result<crate::runtime::Creat
         // The pane may be open, with its task: the docket stays, saying so,
         // and nothing is opened again. The note says where it would be, so
         // it joins the docket if it turns up (`agents::take_unknown`, A31a).
+        // After a cancel (A31us, V10) there's no note: it's adopted and
+        // closed if it turns up.
         Err(e) if crate::runtime::maybe_created(&e) => {
             let note = format!("Its agent may have started: {e:#}. Look for the pane {place} before starting another, and close {docket} if there's none.");
             let data = json!({ "start": "unknown", "pane": place, "name": p.pane, "host": p.host.id(), "runtime": "rex", "app": p.app, "cwd": p.shown, "prompt": p.prompt });
             let res = core.commit(&[Who::Hub], |tx, s| {
                 let (Some(run), Some(a)) = (cs::run(tx.conn(), p.attempt.run)?, cs::attempt(tx.conn(), p.attempt)?) else { return Ok(()) };
-                if let Ok(step) = tr::step(&a.attempt(), &Event::BasicUnknown, Actor::Control) {
-                    // The pane it may have: its name and its host's Rex, no
-                    // block yet. The tracker fills it in when it adopts the
-                    // pane by that name (A31a, V1).
-                    if let Some(worker) = a.worker_id
-                        && cs::binding_of(tx.conn(), p.attempt)?.is_none()
-                    {
-                        cs::insert_binding(
-                            tx.conn(),
-                            &cs::NewBinding {
-                                binding_id: crate::execution::ids::BindingId(cs::new_id()),
-                                attempt: p.attempt,
-                                generation: 1,
-                                worker_id: worker,
-                                instance: &p.instance,
-                                session: None,
-                                window: None,
-                                block: None,
-                                label: &p.pane,
-                                agent_session: None,
-                                activation: a.activation,
-                                correlation: None,
-                                state: BindingState::Pending,
-                                at: &crate::time::now_ms(),
-                            },
-                        )?;
-                    }
-                    admit::apply(tx, s, &run, &a, step, admit::Effects { reason: Some(ReasonCode::CreateUnknown), ..Default::default() })?;
+                let Ok(step) = tr::step(&a.attempt(), &Event::BasicUnknown, Actor::Control) else { return Ok(()) };
+                // The pane it may have: its name and its host's Rex, no block
+                // yet. The tracker fills it in when it adopts it (A31a, V1).
+                named(tx.conn(), &a, None)?;
+                admit::apply(tx, s, &run, &a, step, admit::Effects { reason: Some(ReasonCode::CreateUnknown), ..Default::default() })?;
+                if step.edge == Edge::A31u {
+                    record_outbox::write(
+                        tx,
+                        s,
+                        record_outbox::RunEntry { docket, kind: "note", body: Some(note.clone()), data: data.clone(), blobs: Vec::new(), run: run.run_id, n: Some(a.n) },
+                    )?;
                 }
-                record_outbox::write(
-                    tx,
-                    s,
-                    record_outbox::RunEntry { docket, kind: "note", body: Some(note.clone()), data: data.clone(), blobs: Vec::new(), run: run.run_id, n: Some(a.n) },
-                )?;
                 Ok(())
             });
             match res {
@@ -1028,7 +1054,7 @@ fn settle_basic(shared: &Shared, p: &Basic, opened: Result<crate::runtime::Creat
             let res = core.commit(&[Who::Hub], |tx, s| {
                 let (Some(run), Some(a)) = (cs::run(tx.conn(), p.attempt.run)?, cs::attempt(tx.conn(), p.attempt)?) else { return Ok(()) };
                 if let Ok(step) = tr::step(&a.attempt(), &Event::BasicNotCreated, Actor::Control) {
-                    admit::apply(tx, s, &run, &a, step, admit::Effects { end: Some(admit::End::new(Outcome::NotStarted, ReasonCode::NotCreated)), ..Default::default() })?;
+                    admit::apply(tx, s, &run, &a, step, admit::Effects { end: Some(not_created(step.edge)), ..Default::default() })?;
                 }
                 Ok(())
             });
@@ -1606,5 +1632,162 @@ mod tests {
         shown(&mut shared.lock(), sid, "block:unk-d", Some(host), &d, None);
         assert_eq!(shared.lock().agents.by_block["block:unk-d"].docket, j);
         untouched(&d);
+    }
+
+    // ==== Review m1-d1 r1, D1-1 and V10: a basic run canceled while its create is in flight
+
+    mod v10 {
+        use super::*;
+        use crate::control::dispatch::{self, Cancel, Origin, Pane, PolicyInput, Submitter, tests::Scratch};
+        use crate::control::store as cs;
+        use crate::execution::codes::{Outcome, ReasonCode};
+        use crate::execution::ids::{AttemptRef, RequestId, RunId};
+        use crate::execution::state::{AttemptPhase, RunStatus};
+
+        fn mini() -> Value {
+            json!({ "hosts": { "mac": { "this_machine": true, "sessions": [] }, "mini": { "home": "/srv", "sessions": [], "host_id": "host-mini" } } })
+        }
+
+        async fn scratch(tag: &str) -> Scratch {
+            let h = Scratch::new(tag, mini()).await;
+            h.until("mini is followed", || h.shared.lock().mirror.host_links.get("mini").is_some_and(|l| l.connected)).await;
+            h
+        }
+
+        /// A basic start on mini, accepted and placed (A30): the loop runs its create.
+        fn submit(h: &Scratch, prompt: &str) -> (RunId, String) {
+            let b = crate::control::normalize::Legacy {
+                app: "claude".into(),
+                cwd: "/srv/app".into(),
+                prompt: Some(prompt.into()),
+                host: Some("rex:mini".into()),
+                ..Default::default()
+            };
+            let worker = h.shared.lock().runs.embedded();
+            let spec = crate::control::normalize::legacy(&b, &crate::control::normalize::Ctx::here(worker)).unwrap();
+            let acc = dispatch::submit_spec(&h.shared, &Submitter::Owner, RequestId(cs::new_id()), spec, None, Origin::Start, PolicyInput::start(), &Default::default()).unwrap();
+            (acc.run, acc.docket)
+        }
+
+        fn cancel(h: &Scratch, run: RunId) {
+            let st = dispatch::cancel(&h.shared, &Submitter::Owner, run, Cancel { expected_revision: None, pane: Pane::Close, reason: None, command: None }).unwrap();
+            assert_eq!(st.status, RunStatus::Stopping, "A20: Stopping, its create still in flight");
+        }
+
+        fn attempt(h: &Scratch, run: RunId) -> cs::AttemptRow {
+            cs::attempt(h.shared.lock().store.conn(), AttemptRef { run, n: 1 }).unwrap().unwrap()
+        }
+
+        fn ended_once(h: &Scratch, run: RunId, docket: &str) {
+            let core = h.shared.lock();
+            let r = cs::run(core.store.conn(), run).unwrap().unwrap();
+            assert_eq!((r.status, r.outcome), (RunStatus::Ended, Some(Outcome::Canceled)));
+            let a = cs::attempt(core.store.conn(), AttemptRef { run, n: 1 }).unwrap().unwrap();
+            assert_eq!((a.phase, a.outcome, a.end_reason), (AttemptPhase::Ended, Some(Outcome::Canceled), Some(ReasonCode::CanceledByOwner)));
+            let ends = crate::control::admit::tests::entries(&core, docket).into_iter().filter(|e| e.kind == "observed" && e.data["event"] == "ended").count();
+            assert_eq!(ends, 1, "ended exactly once");
+        }
+
+        async fn held_pane(h: &Scratch) -> String {
+            h.until("mini made the pane, its reply held", || h.world.blocks(Some("mini")).len() == 1).await;
+            h.world.blocks(Some("mini"))[0]["block_id"].as_str().unwrap().to_string()
+        }
+
+        /// The reviewer's case: the create's reply held, a cancel with
+        /// `close_pane`, then the reply lost (A31us). The pane turns up, is
+        /// adopted by its label (A31a) and closed, as its run was canceled;
+        /// the tracker ends it `canceled`, once. No M0 `start: unknown` note.
+        #[tokio::test]
+        async fn canceled_then_unknown_is_adopted_closed_and_ended_once() {
+            let _lock = crate::settings::ENV_LOCK.lock().await;
+            let h = scratch("v10u").await;
+            h.world.edit(|v| v["hosts"]["mini"]["hold_reply"] = json!(true));
+            let (run, d) = submit(&h, "Reply lost after a cancel");
+            let block = held_pane(&h).await;
+            cancel(&h, run);
+            h.world.edit(|v| {
+                v["hosts"]["mini"]["hold_reply"] = json!(false);
+                v["hosts"]["mini"]["open_reply"] = json!("lost");
+            });
+            h.until("its pane is closed after its adoption", || h.world.blocks(Some("mini")).is_empty()).await;
+            assert!(crate::control::admit::tests::entries(&h.shared.lock(), &d).iter().all(|e| e.data["start"] != "unknown"), "no M0 note after a cancel");
+            assert_eq!(attempt(&h, run).phase, AttemptPhase::Running, "A31a, as it turned up");
+            crate::agents::gone_for_good(&mut h.shared.lock(), &block);
+            ended_once(&h, run, &d);
+        }
+
+        /// The reviewer's case: the cancel, then the create's reply (A31s):
+        /// an agent did start, so it's claimed and followed, its pane is
+        /// closed, and the tracker ends it `canceled`, once.
+        #[tokio::test]
+        async fn canceled_then_created_is_claimed_closed_and_ended_once() {
+            let _lock = crate::settings::ENV_LOCK.lock().await;
+            let h = scratch("v10c").await;
+            h.world.edit(|v| v["hosts"]["mini"]["hold_reply"] = json!(true));
+            let (run, d) = submit(&h, "Created after a cancel");
+            let block = held_pane(&h).await;
+            cancel(&h, run);
+            h.world.edit(|v| v["hosts"]["mini"]["hold_reply"] = json!(false));
+            h.until("its pane is closed", || h.world.blocks(Some("mini")).is_empty()).await;
+            {
+                let core = h.shared.lock();
+                let a = cs::attempt(core.store.conn(), AttemptRef { run, n: 1 }).unwrap().unwrap();
+                assert_eq!(a.phase, AttemptPhase::Stopping, "A31s: Same");
+                let b = cs::binding_of(core.store.conn(), a.attempt_ref()).unwrap().unwrap();
+                assert_eq!((b.state, b.block.as_deref()), (crate::execution::binding::BindingState::Live, Some(block.as_str())));
+                assert_eq!(crate::control::admit::tests::entries(&core, &d).iter().filter(|e| e.kind == "claim").count(), 1, "the claim: an agent did start");
+                assert!(core.agents.by_block.contains_key(&block), "followed, so its close ends it");
+            }
+            crate::agents::gone_for_good(&mut h.shared.lock(), &block);
+            ended_once(&h, run, &d);
+        }
+
+        /// A basic run accepted and placed (A30) on a hub with no loop: its
+        /// create is the test's to run.
+        fn placed() -> (Shared, crate::control::accept::Accepted) {
+            let mut core = crate::control::admit::tests::core();
+            let mut spec = crate::control::admit::tests::spec_a();
+            spec.placement = crate::execution::spec::Placement::Basic { host: "rex:mini".into() };
+            let mut sub = crate::control::admit::tests::submission(spec, "d799ea38df6c4621924c0e6580551bf0");
+            sub.policy.launch = None;
+            let acc = crate::control::accept::submit_in(&mut core, &sub).unwrap();
+            dispatch::place(&mut core, acc.run).unwrap();
+            assert_eq!(cs::attempt(core.store.conn(), AttemptRef { run: acc.run, n: 1 }).unwrap().unwrap().phase, AttemptPhase::Starting, "A30");
+            (Shared::new(core), acc)
+        }
+
+        /// The reviewer's case: the cancel, then Rex's definite NotCreated
+        /// (A31ns): ended `canceled`, once, and the docket made for it
+        /// dropped, the reason first.
+        #[tokio::test]
+        async fn canceled_then_not_created_ends_canceled() {
+            let (shared, acc) = placed();
+            let plan = basic_plan(&shared.lock(), AttemptRef { run: acc.run, n: 1 }).unwrap().unwrap();
+            dispatch::cancel(&shared, &Submitter::Owner, acc.run, Cancel { expected_revision: None, pane: Pane::Close, reason: None, command: None }).unwrap();
+            settle_basic(&shared, &plan, Err(anyhow::anyhow!("Error: no Rex server is running at /tmp/rex.sock, and autostart is disabled")));
+            let core = shared.lock();
+            let a = cs::attempt(core.store.conn(), AttemptRef { run: acc.run, n: 1 }).unwrap().unwrap();
+            assert_eq!((a.phase, a.outcome, a.end_reason), (AttemptPhase::Ended, Some(Outcome::Canceled), Some(ReasonCode::CanceledByOwner)));
+            let e = crate::control::admit::tests::entries(&core, &acc.docket);
+            assert_eq!(e.iter().filter(|x| x.data["event"] == "ended").count(), 1);
+            assert!(e.iter().any(|x| x.kind == "note" && x.body.as_deref().is_some_and(|b| b.starts_with("Its agent didn't start"))));
+            assert_eq!(core.store.state(&acc.docket).unwrap().unwrap().status, "dropped");
+        }
+
+        /// The reviewer's case: canceled between A30 and its plan: nothing is
+        /// asked of Rex, and it ends through A31ns, once.
+        #[tokio::test]
+        async fn canceled_before_its_create_asks_rex_nothing() {
+            let (shared, acc) = placed();
+            dispatch::cancel(&shared, &Submitter::Owner, acc.run, Cancel { expected_revision: None, pane: Pane::Close, reason: None, command: None }).unwrap();
+            // No WH_REX: a runtime call here would fail loudly, and none is made.
+            basic(shared.clone(), AttemptRef { run: acc.run, n: 1 }).await;
+            let core = shared.lock();
+            let a = cs::attempt(core.store.conn(), AttemptRef { run: acc.run, n: 1 }).unwrap().unwrap();
+            assert_eq!((a.phase, a.outcome), (AttemptPhase::Ended, Some(Outcome::Canceled)));
+            let ends = crate::control::admit::tests::entries(&core, &acc.docket).into_iter().filter(|e| e.data["event"] == "ended").count();
+            assert_eq!(ends, 1);
+            assert!(cs::binding_of(core.store.conn(), a.attempt_ref()).unwrap().is_none(), "no pane was made");
+        }
     }
 }
