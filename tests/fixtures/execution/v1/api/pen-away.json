@@ -1,0 +1,130 @@
+{
+  "about": "M1, D-62/r1 on the Mac's own worker. D-62's pen went to the Studio while its agent ran. Its pane then closes: the tracker's release (A19t) commits the control rows, and the record entries it can't sign now go into exec_record_outbox (V2). When the pen comes back, they're drained in order before agents::settle runs.",
+  "keys": {
+    "m1_worker": "ed25519:03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8",
+    "seeds": "M1 worker: bytes 0..31. Test only."
+  },
+  "given": {
+    "attempt": {
+      "attempt": {
+        "run": "8a0c2e4a6c8e0a2c4e6a8c0e2a4c6e8b",
+        "n": 1
+      },
+      "alias": "D-62/r1.1",
+      "worker": "5f0c2a9be1d84f7aa0c3e6d1b2f49a77",
+      "worker_label": "mbp",
+      "activation": "required",
+      "phase": "running",
+      "observation": {
+        "quality": "current",
+        "age_ms": 0
+      },
+      "revision": 5,
+      "created_at": "2026-12-12T21:00:00.000Z"
+    },
+    "pen": {
+      "docket": "D-62",
+      "at": "studio"
+    }
+  },
+  "steps": [
+    {
+      "step": "A19t: the tracker's grace passes. Signer::sign refuses with pen_away: the trigger to queue, not an error",
+      "receipt_envelope": "{\"payloadType\":\"application/vnd.wheelhouse.receipt+json\",\"payload\":\"eyJ2IjoxLCJjbGFzcyI6Im9ic2VydmVkX2V4aXQiLCJjb250cm9sIjoiOGYxNGU0NWZjZWVhMTY3YTVhMzZkZWRkNGJlYTI1NDMiLCJ3b3JrZXIiOiI1ZjBjMmE5YmUxZDg0ZjdhYTBjM2U2ZDFiMmY0OWE3NyIsImVucm9sbG1lbnQiOjEsImJvb3QiOiI5YjJlNGQ2ZjhhMWMzZTVmN2E5YjFkM2Y1ZTdjOWEyYiIsImF0dGVtcHQiOnsicnVuIjoiOGEwYzJlNGE2YzhlMGEyYzRlNmE4YzBlMmE0YzZlOGIiLCJuIjoxfSwiYmluZGluZyI6WyJhNmM4ZTBhMmM0ZTZhOGMwZTJhNGM2ZThhMGMyZTRhNiIsMV0sIm91dGNvbWUiOiJleGl0ZWQiLCJyZWFzb24iOiJwYW5lX2Nsb3NlZCIsImV2ZW50c190aHJvdWdoIjo0LCJ3b3Jrc3BhY2UiOiJrZXB0IiwiYXQiOiIyMDI2LTEyLTEyVDIxOjQwOjA1LjAwMFoifQ==\",\"signatures\":[{\"keyid\":\"ed25519:03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8\",\"sig\":\"ieeGrmH5f/ifWD4DzBkJzUbWn3LMFBdMluL/ed8aH34njrAJ2uLXpNVE6tl2/vyZbD5C4ETWK1BAsbYNjv+hDg==\"}]}",
+      "final_attempt_end": {
+        "outcome": "exited",
+        "reason": "pane_closed",
+        "at": "2026-12-12T21:40:05.000Z",
+        "receipt": "sha256:336d1196714ca1d63e6e5bce5cdfaf1c4f0d1007742472498dd7f8e58c9deb75"
+      },
+      "control_rows": {
+        "exec_attempts": {
+          "run_id": "8a0c2e4a6c8e0a2c4e6a8c0e2a4c6e8b",
+          "n": 1,
+          "phase": "ended",
+          "outcome": "exited",
+          "end_reason": "pane_closed"
+        },
+        "exec_receipts": {
+          "run_id": "8a0c2e4a6c8e0a2c4e6a8c0e2a4c6e8b",
+          "n": 1,
+          "digest": "sha256:336d1196714ca1d63e6e5bce5cdfaf1c4f0d1007742472498dd7f8e58c9deb75",
+          "worker_id": "5f0c2a9be1d84f7aa0c3e6d1b2f49a77",
+          "outcome": "exited",
+          "disposition": "admitted"
+        },
+        "exec_outbox": {
+          "principal": "worker:5f0c2a9be1d84f7aa0c3e6d1b2f49a77",
+          "type": "settle"
+        }
+      },
+      "exec_record_outbox": [
+        {
+          "seq": 1,
+          "docket": "D-62",
+          "kind": "release",
+          "data": "{\"reason\":\"pane closed\",\"block\":\"block:140\",\"run\":\"8a0c2e4a6c8e0a2c4e6a8c0e2a4c6e8b\",\"attempt\":1}",
+          "run_id": "8a0c2e4a6c8e0a2c4e6a8c0e2a4c6e8b",
+          "n": 1,
+          "queued_at": "2026-12-12T21:40:05.010Z"
+        },
+        {
+          "seq": 2,
+          "docket": "D-62",
+          "kind": "observed",
+          "data": "{\"what\":\"run\",\"v\":1,\"event\":\"ended\",\"run\":\"8a0c2e4a6c8e0a2c4e6a8c0e2a4c6e8b\",\"attempt\":1,\"outcome\":\"exited\",\"reason\":\"pane_closed\"}",
+          "blobs": "[\"sha256:336d1196714ca1d63e6e5bce5cdfaf1c4f0d1007742472498dd7f8e58c9deb75\"]",
+          "run_id": "8a0c2e4a6c8e0a2c4e6a8c0e2a4c6e8b",
+          "n": 1,
+          "queued_at": "2026-12-12T21:40:05.010Z"
+        }
+      ],
+      "record": []
+    },
+    {
+      "step": "the pen comes back (fleet/follow.rs:796): the drain signs each row in seq order as the hub, adds queued_at, appends it and deletes the row; then agents::settle finds the release on the record and writes nothing",
+      "record": [
+        {
+          "kind": "release",
+          "actor": {
+            "type": "hub",
+            "id": "hub@mbp"
+          },
+          "data": {
+            "reason": "pane closed",
+            "block": "block:140",
+            "run": "8a0c2e4a6c8e0a2c4e6a8c0e2a4c6e8b",
+            "attempt": 1,
+            "queued_at": "2026-12-12T21:40:05.010Z"
+          }
+        },
+        {
+          "kind": "observed",
+          "actor": {
+            "type": "hub",
+            "id": "hub@mbp"
+          },
+          "data": {
+            "what": "run",
+            "v": 1,
+            "event": "ended",
+            "run": "8a0c2e4a6c8e0a2c4e6a8c0e2a4c6e8b",
+            "attempt": 1,
+            "outcome": "exited",
+            "reason": "pane_closed",
+            "queued_at": "2026-12-12T21:40:05.010Z"
+          },
+          "blobs": [
+            "sha256:336d1196714ca1d63e6e5bce5cdfaf1c4f0d1007742472498dd7f8e58c9deb75"
+          ]
+        }
+      ],
+      "exec_record_outbox": [],
+      "settle_releases": 0
+    }
+  ],
+  "never_returns": {
+    "about": "A docket whose pen never comes back keeps its rows, and wh doctor says so. They're never dropped.",
+    "doctor": "D-62: 2 run entries wait for its pen, queued 2026-12-12T21:40:05.010Z"
+  }
+}

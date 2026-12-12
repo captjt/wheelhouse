@@ -1,0 +1,205 @@
+{
+  "about": "M1, D-61/r1 on the Mac's own worker. Its attempt went Unknown (A22) when Rex's view kept failing and stayed there for unknown_stall. The sweep's reconciliation can't settle it, so A33 quarantines it (`stalled`, V8). It keeps its slot, doesn't block the pen, and shows an attention item. Then two branches: a pen move notes it; or the owner marks it lost (A28, V8).",
+  "given": {
+    "attempt": {
+      "attempt": {
+        "run": "6f8a0c2e4a6c8e0a2c4e6a8c0e2a4c6f",
+        "n": 1
+      },
+      "alias": "D-61/r1.1",
+      "worker": "5f0c2a9be1d84f7aa0c3e6d1b2f49a77",
+      "worker_label": "mbp",
+      "activation": "required",
+      "phase": "unknown",
+      "prior_phase": "running",
+      "observation": {
+        "quality": "unknown",
+        "reason": "coverage_failed"
+      },
+      "revision": 7,
+      "reason": "coverage_failed",
+      "created_at": "2026-12-12T20:00:00.000Z"
+    },
+    "unknown_for_ms": 1800000,
+    "settings": {
+      "execution.starting_stall": "10m",
+      "execution.unknown_stall": "30m"
+    }
+  },
+  "steps": [
+    {
+      "step": "the sweep: stalled in Unknown; the §8.6 pass for this attempt (worker::reconcile_one) finds doubt again: no row takes it, nothing changes",
+      "event": {
+        "reconcile": "doubt"
+      },
+      "refused": "no_edge"
+    },
+    {
+      "step": "the next sweep: the pass ran, same phase, same revision: A33",
+      "event": "stalled",
+      "edge": "A33",
+      "run": {
+        "run": "6f8a0c2e4a6c8e0a2c4e6a8c0e2a4c6f",
+        "alias": "D-61/r1",
+        "docket": "D-61",
+        "role": {
+          "kind": "agent"
+        },
+        "spec_digest": "sha256:a4b08cf76bb7ac6416ee804bd00fe495fb8f5f01e58cab76627b818a7361949d",
+        "desired": "run",
+        "status": "uncertain",
+        "revision": 9,
+        "current": 1,
+        "created_at": "2026-12-12T20:00:00.000Z",
+        "updated_at": "2026-12-12T20:00:00.000Z",
+        "attempts": [
+          {
+            "attempt": {
+              "run": "6f8a0c2e4a6c8e0a2c4e6a8c0e2a4c6f",
+              "n": 1
+            },
+            "alias": "D-61/r1.1",
+            "worker": "5f0c2a9be1d84f7aa0c3e6d1b2f49a77",
+            "worker_label": "mbp",
+            "activation": "required",
+            "phase": "quarantined",
+            "observation": {
+              "quality": "unknown",
+              "reason": "coverage_failed"
+            },
+            "revision": 8,
+            "reason": "stalled",
+            "created_at": "2026-12-12T20:00:00.000Z"
+          }
+        ]
+      },
+      "record": [
+        {
+          "kind": "observed",
+          "actor": {
+            "type": "hub",
+            "id": "hub@mbp"
+          },
+          "data": {
+            "what": "run",
+            "v": 1,
+            "event": "quarantined",
+            "run": "6f8a0c2e4a6c8e0a2c4e6a8c0e2a4c6f",
+            "attempt": 1,
+            "reason": "stalled"
+          }
+        }
+      ],
+      "slot_charged": true,
+      "blocks_pen": false,
+      "attention": {
+        "docket": "D-61",
+        "kind": "quarantined",
+        "run": "6f8a0c2e4a6c8e0a2c4e6a8c0e2a4c6f",
+        "text": "D-61/r1.1 stalled while uncertain: inspect it, retry it, or mark it lost",
+        "actions": [
+          "wh run show D-61/r1",
+          "wh run retry D-61/r1 --supersede",
+          "wh run mark-lost D-61/r1 --reason TEXT"
+        ]
+      }
+    }
+  ],
+  "pen_move": {
+    "about": "An ordinary give goes ahead; the move writes a note naming the quarantined attempt first, as a forced give does for a start (§7.4).",
+    "request": {
+      "method": "POST",
+      "path": "/api/dockets/D-61/pen",
+      "body": {
+        "action": "give",
+        "to": "studio"
+      }
+    },
+    "record": [
+      {
+        "kind": "note",
+        "actor": {
+          "type": "hub",
+          "id": "hub@mbp"
+        },
+        "body": "D-61/r1.1 is quarantined (stalled) as D-61's pen went to studio: it keeps its slot until you retry it or mark it lost.",
+        "data": {
+          "via": "pen",
+          "quarantined": [
+            "D-61/r1.1"
+          ]
+        }
+      },
+      {
+        "kind": "pen",
+        "actor": {
+          "type": "hub",
+          "id": "hub@mbp"
+        },
+        "data": {
+          "to": "studio",
+          "request": {
+            "by": "you",
+            "on": "mbp",
+            "how": "give"
+          }
+        }
+      }
+    ]
+  },
+  "mark_lost": {
+    "about": "Instead, with the pen here: the owner's word ends it lost, with no new attempt (A28 on mark_lost, V8).",
+    "request": {
+      "method": "POST",
+      "path": "/api/v1/runs/6f8a0c2e4a6c8e0a2c4e6a8c0e2a4c6f/commands",
+      "body": {
+        "command_id": "3c5e7a9b1d3f5a7c9e1b3d5f7a9c1e3d",
+        "action": "mark_lost",
+        "expected_revision": 9,
+        "reason": "Rex on this Mac was reinstalled; the pane is gone"
+      }
+    },
+    "final_attempt_end": {
+      "outcome": "lost",
+      "reason": "lost",
+      "at": "2026-12-12T20:41:00.000Z"
+    },
+    "run_after": {
+      "status": "ended",
+      "outcome": "lost",
+      "revision": 10
+    },
+    "record": [
+      {
+        "kind": "release",
+        "actor": {
+          "type": "hub",
+          "id": "hub@mbp"
+        },
+        "data": {
+          "reason": "marked lost",
+          "block": "block:133",
+          "run": "6f8a0c2e4a6c8e0a2c4e6a8c0e2a4c6f",
+          "attempt": 1
+        }
+      },
+      {
+        "kind": "observed",
+        "actor": {
+          "type": "hub",
+          "id": "hub@mbp"
+        },
+        "data": {
+          "what": "run",
+          "v": 1,
+          "event": "ended",
+          "run": "6f8a0c2e4a6c8e0a2c4e6a8c0e2a4c6f",
+          "attempt": 1,
+          "outcome": "lost",
+          "reason": "lost",
+          "by": "you"
+        }
+      }
+    ]
+  }
+}
