@@ -169,7 +169,7 @@ fn quarantined(core: &Core, states: &[std::sync::Arc<DocketState>]) -> Vec<Value
         let (run, attempt) = (r.alias(), format!("{}.{}", r.alias(), a.n));
         let text = match a.reason {
             Some(crate::execution::codes::ReasonCode::Stalled) => {
-                let was = if stalled_uncertain(core, &r.docket, &r.run_id.hex(), a.n) { "while uncertain" } else { "starting" };
+                let was = if stalled_uncertain(core, &r, &a) { "while uncertain" } else { "starting" };
                 format!("{attempt} stalled {was}: inspect it, retry it, or mark it lost")
             }
             why => {
@@ -185,22 +185,53 @@ fn quarantined(core: &Core, states: &[std::sync::Arc<DocketState>]) -> Vec<Value
     out
 }
 
-/// Whether a stalled attempt was uncertain when it stalled: its last
-/// `run uncertain` came after its last `run reconciled` (A33 leaves
-/// Starting or Unknown, and only Unknown is entered with `uncertain`).
-fn stalled_uncertain(core: &Core, docket: &str, run: &str, n: u32) -> bool {
-    let Ok(entries) = core.store.entries(docket) else { return false };
-    entries
-        .iter()
-        .rev()
-        .filter_map(|s| s.entry().ok())
-        .filter(|e| e.kind == "observed" && e.data["what"] == "run" && e.data["run"] == run && e.data["attempt"].as_u64() == Some(n as u64))
-        .find_map(|e| match e.data["event"].as_str() {
-            Some("uncertain") => Some(true),
-            Some("reconciled") => Some(false),
-            _ => None,
-        })
-        .unwrap_or(false)
+/// Whether a stalled attempt was uncertain when it stalled (A33 leaves
+/// Starting or Unknown), worked out cheaply (review r1, E4). A33 clears
+/// `prior_phase`, so the row alone can't always tell.
+/// - An attempt whose binding went live ran, and can only have stalled
+///   Unknown (it can't go back to Starting). That's the common case, and
+///   it reads only its binding.
+/// - One that never ran stalled either Starting or Unknown with prior
+///   Starting (a lost create reply). Only its record tells: its last `run
+///   uncertain` against its last `run reconciled`. That's read once per
+///   attempt revision, and kept.
+fn stalled_uncertain(core: &Core, r: &crate::control::store::RunRow, a: &crate::control::store::AttemptRow) -> bool {
+    use crate::execution::binding::BindingState;
+    let me = a.attempt_ref();
+    if let Ok(Some(b)) = crate::control::store::binding_of(core.store.conn(), me)
+        && matches!(b.state, BindingState::Live | BindingState::Stale)
+    {
+        return true;
+    }
+    type Kept = std::collections::HashMap<crate::execution::ids::AttemptRef, (u64, bool)>;
+    static KEPT: std::sync::OnceLock<std::sync::Mutex<Kept>> = std::sync::OnceLock::new();
+    let kept = KEPT.get_or_init(Default::default);
+    if let Some((rev, was)) = kept.lock().unwrap_or_else(|e| e.into_inner()).get(&me)
+        && *rev == a.revision
+    {
+        return *was;
+    }
+    let run = r.run_id.hex();
+    let was = core.store.entries(&r.docket).ok().is_some_and(|entries| {
+        entries
+            .iter()
+            .rev()
+            .filter_map(|s| s.entry().ok())
+            .filter(|e| e.kind == "observed" && e.data["what"] == "run" && e.data["run"] == run.as_str() && e.data["attempt"].as_u64() == Some(a.n as u64))
+            .find_map(|e| match e.data["event"].as_str() {
+                Some("uncertain") => Some(true),
+                Some("reconciled") => Some(false),
+                _ => None,
+            })
+            .unwrap_or(false)
+    });
+    let mut kept = kept.lock().unwrap_or_else(|e| e.into_inner());
+    // Quarantined attempts are few: this only bounds a hub that runs for years.
+    if kept.len() >= 4096 {
+        kept.clear();
+    }
+    kept.insert(me, (a.revision, was));
+    was
 }
 
 #[cfg(test)]
@@ -264,6 +295,49 @@ mod tests {
         let states = c.store.states().unwrap();
         let a = attention(&c, &states).into_iter().find(|a| a["kind"] == "quarantined").unwrap();
         assert_eq!(a["text"], format!("{}.1 is quarantined (identity conflict): inspect it, retry it, or mark it lost", acc3.alias));
+    }
+
+    /// E4 (review r1): the stall's text comes from the attempt's own rows
+    /// where they can tell, and its record is read at most once per
+    /// attempt revision, not on every `/api/state`. With the docket's
+    /// entries gone from the store after the first look:
+    /// - an attempt that ran still reads "stalled while uncertain", from
+    ///   its live binding;
+    /// - one that never ran (its create's reply lost, A9) still reads what
+    ///   its record said the first time.
+    #[test]
+    fn the_stall_text_doesnt_read_the_record_each_time() {
+        use crate::control::admit::tests::{core, last_bind, offer, send, spec_a, submission};
+        use crate::control::api::tests::{quarantined, to_phase};
+        use crate::execution::codes::ReasonCode;
+        use crate::execution::transition::{Actor, Event};
+        use crate::execution::wire::EventBody;
+        let texts = |c: &Core| -> Vec<String> {
+            let states = c.store.states().unwrap();
+            attention(c, &states).into_iter().filter(|a| a["kind"] == "quarantined").map(|a| a["text"].as_str().unwrap().to_string()).collect()
+        };
+        let forget = |c: &Core, docket: &str| {
+            c.store.conn().execute("DELETE FROM entries WHERE docket = ?1", [docket]).unwrap();
+            assert!(c.store.entries(docket).unwrap().is_empty());
+        };
+
+        let mut c = core();
+        let (acc, _) = quarantined(&mut c, "e4000000000000000000000000000001", "block:133");
+        forget(&c, &acc.docket);
+        assert_eq!(texts(&c), [format!("{}.1 stalled while uncertain: inspect it, retry it, or mark it lost", acc.alias)], "from its live binding");
+
+        let mut c = core();
+        let acc = crate::control::accept::submit_in(&mut c, &submission(spec_a(), "e4000000000000000000000000000002")).unwrap();
+        let a = offer(&mut c, acc.run);
+        let me = a.attempt_ref();
+        send(&mut c, me, &[EventBody::Reserved { offer: a.offer_id.unwrap(), workspace: None }, EventBody::Prepared { cwd: "/Users/you/git/api".into(), head: None }]);
+        let bind = last_bind(&c, me);
+        send(&mut c, me, &[EventBody::CreateUncertain { binding: bind.binding, why: "lost".into() }]);
+        to_phase(&mut c, me, Event::Stalled, Actor::Control, ReasonCode::Stalled);
+        let want = [format!("{}.1 stalled while uncertain: inspect it, retry it, or mark it lost", acc.alias)];
+        assert_eq!(texts(&c), want, "its record, the first time");
+        forget(&c, &acc.docket);
+        assert_eq!(texts(&c), want, "kept, not read again");
     }
 
     #[test]

@@ -1069,12 +1069,19 @@ fn shift(at: &str, ms: i64) -> String {
 
 // ---- for the attention list ------------------------------------------------------------
 
+/// The quarantined attempts. `phase <> 'ended'` lets the partial index
+/// `exec_attempts_active` serve it: only live attempts are read, never
+/// every attempt there ever was (review r1, E4). It runs under the hub
+/// lock, for each `/api/state`.
+pub const QUARANTINED: &str = "SELECT run_id, n, updated_at FROM exec_attempts WHERE phase <> 'ended' AND phase = 'quarantined'";
+
 /// Every quarantined attempt, with its run, oldest change first (§4.6).
 pub fn quarantined(c: &Connection) -> Result<Vec<(RunRow, AttemptRow)>> {
-    let mut st = c.prepare("SELECT run_id, n FROM exec_attempts WHERE phase = 'quarantined' ORDER BY updated_at")?;
-    let refs = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut st = c.prepare_cached(QUARANTINED)?;
+    let mut refs = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?, r.get::<_, String>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    refs.sort_by(|a, b| a.2.cmp(&b.2));
     let mut out = Vec::new();
-    for (run, n) in refs {
+    for (run, n, _) in refs {
         let run = RunId::parse(&run).map_err(|e| anyhow!("{e}"))?;
         if let (Some(r), Some(a)) = (cs::run(c, run)?, cs::attempt(c, AttemptRef { run, n })?) {
             out.push((r, a));

@@ -1049,3 +1049,14 @@ fn the_mark_never_misses_a_revision_nor_sends_one_twice() {
     assert_eq!(m.since(conn, &super::shift(&back, 1)).unwrap(), [(a.run, a.docket.clone(), 4)]);
     assert!(m.since(conn, &super::shift(&back, 2)).unwrap().is_empty());
 }
+
+/// E4 (review r1): the attention list's query reads only live attempts,
+/// through the partial index `exec_attempts_active`, never every attempt.
+#[test]
+fn the_quarantined_list_is_served_by_the_partial_index() {
+    let c = core();
+    let mut st = c.store.conn().prepare(&format!("EXPLAIN QUERY PLAN {QUARANTINED}")).unwrap();
+    let plan: Vec<String> = st.query_map([], |r| r.get::<_, String>(3)).unwrap().map(Result::unwrap).collect();
+    assert!(plan.iter().any(|p| p.contains("USING INDEX exec_attempts_active")), "{plan:?}");
+    assert!(!plan.iter().any(|p| p == "SCAN exec_attempts"), "{plan:?}");
+}
