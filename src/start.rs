@@ -311,9 +311,11 @@ pub async fn folders(shared: &Shared, docket: Option<&str>) -> Result<Value> {
         if !full.is_dir() {
             continue;
         }
-        let Ok(Ok(out)) =
-            tokio::time::timeout(std::time::Duration::from_secs(2), tokio::process::Command::new("git").arg("-C").arg(&full).args(["worktree", "list", "--porcelain"]).output())
-                .await
+        let Ok(Ok(out)) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            tokio::process::Command::new("git").arg("-C").arg(&full).args(["worktree", "list", "--porcelain"]).envs(crate::paths::test_git_env()).output(),
+        )
+        .await
         else {
             continue;
         };

@@ -264,6 +264,7 @@ async fn run_with(dir: &Path, args: &[&str], ok: &[i32], max: usize, filters: &[
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_LITERAL_PATHSPECS", "1")
         .env("GIT_PAGER", "cat")
+        .envs(crate::paths::test_git_env())
         .env_remove("GIT_EXTERNAL_DIFF")
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
@@ -862,16 +863,7 @@ mod tests {
     }
 
     async fn sh(dir: &Path, cmd: &str) {
-        let ok = tokio::process::Command::new("sh")
-            .arg("-c")
-            .arg(cmd)
-            .current_dir(dir)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .status()
-            .await
-            .unwrap()
-            .success();
+        let ok = tokio::process::Command::new("sh").arg("-c").arg(cmd).current_dir(dir).envs(crate::paths::test_git_env()).status().await.unwrap().success();
         assert!(ok, "{cmd}");
     }
 

@@ -1091,7 +1091,7 @@ mod fleet_tests {
     async fn an_agents_docket_is_served_by_its_folders_repo_once_known() {
         let ds = scratch();
         let git = |dir: &std::path::Path, args: &[&str]| {
-            let ok = std::process::Command::new("git").args(args).current_dir(dir).output().unwrap().status.success();
+            let ok = std::process::Command::new("git").args(args).current_dir(dir).envs(crate::paths::test_git_env()).output().unwrap().status.success();
             assert!(ok, "git {args:?}");
         };
         let folder = |name: &str, remote: Option<&str>| {
@@ -2667,6 +2667,7 @@ mod fleet_tests {
                 .arg(dir)
                 .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "-c", "init.defaultBranch=main"])
                 .args(args)
+                .envs(crate::paths::test_git_env())
                 .output()
                 .unwrap();
             assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
