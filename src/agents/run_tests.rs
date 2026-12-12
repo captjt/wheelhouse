@@ -999,3 +999,20 @@ fn r2_t7_a_bad_binding_row_never_keeps_the_hub_from_starting() {
     load(&mut core).unwrap();
     assert_eq!(docket_of(&core, "block:t7b").as_deref(), Some(d.as_str()), "the other run's pane is tracked");
 }
+
+/// M1-D1's seam (message #13): before its own commit ends a pane's attempt
+/// (a cancel with `keep_pane`), the pane's pending turn goes on the record
+/// first, as before any release here.
+#[test]
+fn before_release_writes_the_panes_pending_turn_first() {
+    let mut core = at::core();
+    let (acc, _, _) = at::running(&mut core, "f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8", "block:br");
+    shown(&mut core, "block:br", &acc.docket);
+    hook_at(&mut core, "SessionStart", "block:br", json!({ "session_id": "s-1", "source": "startup" }));
+    hook_at(&mut core, "Stop", "block:br", json!({ "session_id": "s-1", "last_assistant_message": "Done: the retry test passes." }));
+    let n = core.store.entries(&acc.docket).unwrap().len();
+    before_release(&mut core, "block:br").unwrap();
+    assert_eq!(kinds_after(&core, &acc.docket, n), ["turn"]);
+    before_release(&mut core, "block:br").unwrap();
+    assert_eq!(core.store.entries(&acc.docket).unwrap().len(), n + 1, "once");
+}

@@ -909,7 +909,15 @@ pub fn cancel_locked(core: &mut Core, by: &Submitter, run: RunId, req: Cancel) -
 
 #[allow(clippy::result_large_err)]
 fn cancel_in(core: &mut Core, by: &Submitter, run: RunId, req: &Cancel) -> Result<(RunState, After), ApiError> {
-    let signer = core.runs.worker.as_ref().map(|w| Receipts(w.signer.clone()));
+    let signer = core.runs.worker.as_ref().map(|w| w.signer.clone());
+    // A pane its cancel keeps: its pending turn goes on the record first, as
+    // before any release (M1-D2's `before_release`).
+    if req.pane == Pane::Keep
+        && let Some(block) = keeps(core.store.conn(), run)
+        && let Err(e) = crate::agents::before_release(core, &block)
+    {
+        say!("runs: {block}'s turn before its cancel: {e:#}");
+    }
     let principal = by.principal();
     let digest =
         Digest::of(json!({ "action": "cancel", "run": run.hex(), "expected_revision": req.expected_revision, "keep_pane": req.pane == Pane::Keep }).to_string().as_bytes());
@@ -985,7 +993,7 @@ fn cancel_tx(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, r: &RunRow, by: &S
     let Some(a) = current else {
         // R2: still queued, with no attempt: it ends now.
         let rs = tr::run_step(&tr::Run { status: r.status, desired: r.desired, outcome: r.outcome }, &tr::RunEvent::Cancel, by.actor()).map_err(|e| {
-            let mut api = api_error(ErrorCode::StaleRevision, format!("{} can't be canceled now ({:?}): look again.", r.alias(), e.reason));
+            let mut api = api_error(ErrorCode::InvalidState, format!("{} can't be canceled now ({:?}): look again.", r.alias(), e.reason));
             api.revision = Some(r.revision);
             Refused(api)
         })?;
@@ -1008,7 +1016,7 @@ fn cancel_tx(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, r: &RunRow, by: &S
         return Ok(());
     }
     if a.phase == AttemptPhase::Quarantined {
-        let mut api = api_error(ErrorCode::StaleRevision, format!("{}.{} is quarantined: resolve it (wh run resolve) or mark it lost (wh run mark-lost).", r.alias(), a.n));
+        let mut api = api_error(ErrorCode::InvalidState, format!("{}.{} is quarantined: retry it, resolve it, or mark it lost.", r.alias(), a.n));
         api.revision = Some(r.revision);
         api.run = Some(r.run_id);
         return Err(Refused(api).into());
@@ -1048,7 +1056,7 @@ fn cancel_tx(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, r: &RunRow, by: &S
     }
     // A20: Stopping. The cancel commits first (§4.4).
     let step = tr::step(&a.attempt(), &Event::Cancel, by.actor()).map_err(|e| {
-        let mut api = api_error(ErrorCode::StaleRevision, format!("{}.{} can't be canceled while it's {} ({:?}).", r.alias(), a.n, cs::word(&a.phase), e.reason));
+        let mut api = api_error(ErrorCode::InvalidState, format!("{}.{} can't be canceled while it's {} ({:?}).", r.alias(), a.n, cs::word(&a.phase), e.reason));
         api.revision = Some(r.revision);
         Refused(api)
     })?;
@@ -1140,14 +1148,16 @@ pub fn cancel_blocking(core: &mut Core, docket: &str) -> Result<Vec<String>> {
     Ok(done)
 }
 
-/// The embedded worker's receipt signer, for the tracker's ends this module
-/// commits (A19t on a cancel with its pane kept).
-pub(crate) struct Receipts(pub crate::worker::ReceiptSigner);
-
-impl SignReceipt for Receipts {
-    fn observed_exit(&self, r: crate::execution::receipt::Receipt) -> Result<String> {
-        Ok(self.0.sign(&r))
+/// The pane a cancel with `keep_pane` would end in its own commit (A19t):
+/// the run's live, tracker-owned attempt's, when it has one and A19t
+/// takes it.
+fn keeps(c: &rusqlite::Connection, run: RunId) -> Option<String> {
+    let r = cs::run(c, run).ok()??;
+    let a = cs::attempt(c, AttemptRef { run, n: r.current_n? }).ok()??;
+    if !a.kind.tracker_owned() || tr::step(&a.attempt(), &Event::Release, Actor::Tracker).is_err() {
+        return None;
     }
+    cs::binding_of(c, a.attempt_ref()).ok()??.block
 }
 
 #[cfg(test)]

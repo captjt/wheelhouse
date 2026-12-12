@@ -148,8 +148,9 @@ fn cancel_for_pen(core: &mut Core, docket: &str, blocking: &[(String, crate::exe
     if blocking.is_empty() {
         return Vec::new();
     }
-    // M1-D1's `control::dispatch::cancel_for_pen(core, docket)` goes here
-    // once it lands (a line for the lead). Until then the move goes ahead,
+    // M1-D1's `control::dispatch::cancel_blocking(core, docket)` goes here
+    // once it lands (a line for the lead): it cancels each (A20, its pane
+    // closed) and returns their aliases. Until then the move goes ahead,
     // and the reply names them as not canceled.
     let _ = core;
     say!("fleet: {docket}'s pen moves past {} run(s) still starting: the dispatcher's cancel isn't in this build", blocking.len());

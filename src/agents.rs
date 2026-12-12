@@ -983,11 +983,19 @@ pub fn end_runs_for_share(core: &mut Core, local: &str, to: &str) -> Vec<crate::
     out
 }
 
+/// For a caller whose own commit ends a pane's attempt through
+/// `control::agent_tx` (M1-D1's cancel with `keep_pane`, N3): the pane's
+/// pending turn goes on the record first, as it does before any release
+/// here. After its commit, the caller drops the pane from
+/// `core.agents.by_block`.
+pub fn before_release(core: &mut Core, block: &str) -> Result<()> {
+    flush_turn(core, block)
+}
+
 /// N10: the agent's exec failed after its admission (`/exec {ok:
 /// false}`). The tracker lets its pane go and ends its attempt through
 /// A19t (`failed`, `exec_failed`) in one commit, with its receipt. The
 /// embedded link's `worker::Admit::exec_failed` calls it under the lock.
-#[allow(dead_code)] // Until M1-D1's embedded link calls it.
 pub fn exec_failed(core: &mut Core, block: &str) -> Result<()> {
     match release_why(core, block, "agent exited", ReasonCode::ExecFailed, Some("done"))? {
         Some(_) => Ok(()),

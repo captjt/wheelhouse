@@ -830,6 +830,28 @@ fn a_cancel_of_an_embedded_run_goes_stopping_and_tells_its_worker() {
     assert_eq!(commands(&shared.lock()).iter().filter(|c| matches!(c.body, Command::Cancel(_))).count(), 1);
 }
 
+/// A Quarantined attempt is resolved (A27) or marked lost (A28), never
+/// canceled: 409 `invalid_state` (M1-E r2), and nothing changes.
+#[test]
+fn a_quarantined_attempt_isnt_canceled() {
+    let mut core = crate::control::admit::tests::core();
+    let (acc, me, _) = running(&mut core, REQ, "block:91");
+    core.commit(&[Who::Hub], |tx, s| {
+        let r = cs::run(tx.conn(), acc.run)?.unwrap();
+        let a = cs::attempt(tx.conn(), me)?.unwrap();
+        let step = tr::step(&a.attempt(), &Event::Conflict, Actor::Observer).unwrap();
+        admit::apply(tx, s, &r, &a, step, Effects { reason: Some(ReasonCode::StreamConflict), ..Default::default() })
+    })
+    .unwrap();
+    let rev = cs::run(core.store.conn(), acc.run).unwrap().unwrap().revision;
+    let shared = Shared::new(core);
+    let e = cancel(&shared, &Submitter::Owner, acc.run, cancel_req(None, Pane::Close)).unwrap_err();
+    assert_eq!(e.code, ErrorCode::InvalidState, "{e:?}");
+    assert!(e.message.contains("is quarantined"), "{}", e.message);
+    let core = shared.lock();
+    assert_eq!(cs::run(core.store.conn(), acc.run).unwrap().unwrap().revision, rev, "nothing changed");
+}
+
 /// N3: a cancel with `keep_pane` of a tracker-owned attempt that runs ends
 /// it in the cancel's own commit (A19t, `canceled`): `cancel-requested`,
 /// the release, `run ended`, in that order, once; Settle for its worker;

@@ -10,6 +10,7 @@ use crate::execution::codes::Outcome;
 use crate::execution::ids::{ActivationId, AttemptRef, BootId, RunId};
 use crate::execution::state::AttemptPhase;
 use crate::execution::wire::{Command, Cursors, EventBody, Inventory};
+use crate::hub::Who;
 use serde_json::json;
 
 const REQ: &str = "d799ea38df6c4621924c0e6580551bf0";
@@ -101,7 +102,10 @@ async fn an_exec_failure_after_admission_ends_through_the_tracker() {
     let (d, block) = (v["docket"].as_str().unwrap().to_string(), v["block"].as_str().unwrap().to_string());
     let me = AttemptRef { run, n: 1 };
     let x = exec_start(&h.shared.lock(), me);
+    // The tracker signs with the installed worker's key; this test's worker isn't installed.
+    crate::agents::TEST_RECEIPTS.with(|r| *r.borrow_mut() = Some(h.w.signer.clone()));
     HubAdmit(h.shared.clone()).exec_failed(&x, "no such file: claude");
+    crate::agents::TEST_RECEIPTS.with(|r| *r.borrow_mut() = None);
     let core = h.shared.lock();
     let c = core.store.conn();
     let a = cs::attempt(c, me).unwrap().unwrap();

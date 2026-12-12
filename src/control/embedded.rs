@@ -24,13 +24,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::admit::{self, NotStarted};
-use super::agent_tx::{self, TrackerEnd};
-use super::dispatch::{self, Receipts};
+use super::dispatch;
 use super::store as cs;
 use crate::execution::codes::ReasonCode;
 use crate::execution::ids::{ControlId, SessionId, WorkerId};
 use crate::execution::wire::{self, ExchangeRequest, ExchangeResponse, Header, Principal, Register, ResumeVerdict, Stream, StreamCursor, Verdict, Welcome};
-use crate::hub::{Shared, Who};
+use crate::hub::Shared;
 use crate::worker::link::{BoxFut, ControlLink};
 use crate::worker::{Admission, Admit, ExecStart, Worker};
 
@@ -116,28 +115,15 @@ impl Admit for HubAdmit {
         }
     }
 
-    /// N10: the agent's exec failed after its admission. The tracker's end:
-    /// the pane's release and A19t (`failed`, `exec_failed`) in one commit,
-    /// with the worker's `observed_exit` receipt, then `Settle`.
+    /// N10: the agent's exec failed after its admission. The tracker's end
+    /// (M1-D2's `agents::exec_failed`): the pane's release and A19t
+    /// (`failed`, `exec_failed`) in one commit, with the worker's
+    /// `observed_exit` receipt, then `Settle`.
     fn exec_failed(&self, s: &ExecStart, why: &str) {
         let mut core = self.0.lock();
         say!("runs: {}'s agent didn't exec: {why}", s.attempt);
-        let receipts = core.runs.worker.as_ref().map(|w| Receipts(w.signer.clone()));
-        let docket = match cs::run(core.store.conn(), s.attempt.run) {
-            Ok(Some(r)) => r.docket,
-            Ok(None) => return,
-            Err(e) => {
-                say!("runs: reading {}: {e:#}", s.attempt);
-                return;
-            }
-        };
-        let res = core.commit(&[Who::Hub], |tx, sg| {
-            let end = TrackerEnd { why: ReasonCode::ExecFailed, receipts: receipts.as_ref().map(|r| r as &dyn agent_tx::SignReceipt) };
-            agent_tx::release_as(tx, sg, &docket, &s.block, "exec failed", "done", end)
-        });
-        match res {
-            Ok(_) => {
-                core.agents.by_block.remove(&s.block);
+        match crate::agents::exec_failed(&mut core, &s.block) {
+            Ok(()) => {
                 core.live_changed();
                 core.runs.outbox.notify_one();
             }
