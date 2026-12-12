@@ -46,16 +46,26 @@ impl Default for Settings {
 
 /// The §8.6 pass for one embedded attempt (§4.6 step 2), in process on the
 /// embedded worker: `worker::reconcile_one`. Called with no lock held.
-pub type Pass = Arc<dyn Fn(ControlId, AttemptRef) -> Pin<Box<dyn Future<Output = Option<Evidence>> + Send>> + Send + Sync>;
+pub type Pass = Arc<dyn Fn(ControlId, AttemptRef) -> Pin<Box<dyn Future<Output = Ran> + Send>> + Send + Sync>;
 
-/// The embedded worker's own pass, once `worker::boot` installed it: none
-/// before, and none for a hub with no worker.
+/// What a pass came to: it ran, finding what it found (or nothing it can
+/// prove), or it didn't run at all (no worker to ask, M2's remote worker
+/// unreached). Only a pass that ran lets the next sweep quarantine (§4.6
+/// step 3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ran {
+    Found(Option<Evidence>),
+    No,
+}
+
+/// The embedded worker's own pass, once `worker::boot` installed it. With
+/// no worker installed, no pass runs.
 pub fn embedded_pass() -> Pass {
     Arc::new(|control, attempt| {
         Box::pin(async move {
             match crate::worker::installed() {
-                Some(w) => w.reconcile_one(control, attempt).await,
-                None => None,
+                Some(w) => Ran::Found(w.reconcile_one(control, attempt).await),
+                None => Ran::No,
             }
         })
     })
@@ -196,21 +206,26 @@ pub async fn sweep(shared: &Shared, st: &mut Sweep, now: Instant) -> Swept {
         }
     }
     for d in due.iter().filter(|d| d.act == Act::Pass) {
-        let found = match d.kind {
+        let ran = match d.kind {
             AttemptKind::Embedded => match control {
                 Some(c) => (st.pass)(c, d.attempt).await,
-                None => None,
+                None => Ran::No,
             },
             // A basic attempt has no journal: its way back is its pane found
             // by its label (A31a, V1), which the pass looks for once more.
             AttemptKind::Basic => {
                 basic_pass(&mut shared.lock(), d);
-                None
+                Ran::Found(None)
             }
-            // A remote attempt's pass is an `Inspect` to its worker (M2);
-            // an attached one is born Running and never stalls.
-            AttemptKind::Remote | AttemptKind::Attached => None,
+            // A remote attempt's pass is an `Inspect` to its worker (M2): no
+            // pass has run until it answers, so it's never quarantined
+            // before (D2: one unreached keeps its phase). An attached one is
+            // born Running and has no pass.
+            AttemptKind::Remote | AttemptKind::Attached => Ran::No,
         };
+        // No pass ran: nothing settles or quarantines it. The next sweep
+        // tries again.
+        let Ran::Found(found) = ran else { continue };
         st.passed(d);
         out.passed.push((d.attempt, found));
         if let Some(ev) = found {

@@ -12,7 +12,7 @@ fn finds(ev: Option<Evidence>) -> (Pass, Arc<AtomicUsize>) {
     let m = n.clone();
     let pass: Pass = Arc::new(move |_, _| {
         m.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async move { ev })
+        Box::pin(async move { Ran::Found(ev) })
     });
     (pass, n)
 }
@@ -214,4 +214,43 @@ async fn a_stalled_basic_attempt_is_looked_for_by_its_label() {
     assert_eq!(sweep(&shared, &mut st, t0 + 30 * MIN).await.passed, [(me, None)]);
     assert_eq!(sweep(&shared, &mut st, t0 + 31 * MIN).await.quarantined, [me]);
     assert_eq!(calls.load(Ordering::SeqCst), 0, "no worker pass for a basic attempt");
+}
+
+// ==== Round 2 regressions (spec/review-m1-d2-r1.md) ====
+
+/// T5, §4.6 step 3: with no worker installed to ask, no pass runs for a
+/// stalled embedded attempt, so nothing quarantines it: each sweep asks
+/// again, and it keeps its phase.
+#[tokio::test]
+async fn r2_t5_with_no_worker_no_pass_runs_and_nothing_is_quarantined() {
+    let mut core = at::core();
+    let (_, me, _, _) = at::registered(&mut core, "f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5", "block:t5a");
+    let shared = Shared::new(core);
+    let t0 = Instant::now();
+    let mut st = Sweep::new(Settings::default(), embedded_pass(), t0);
+    sweep(&shared, &mut st, t0).await;
+    for m in [10, 11, 12, 60] {
+        let s = sweep(&shared, &mut st, t0 + m * MIN).await;
+        assert!(s.quarantined.is_empty(), "at {m} min: {s:?}");
+    }
+    assert_eq!(attempt(&shared, me).phase, AttemptPhase::Starting);
+}
+
+/// T5: a remote attempt's pass is its worker's answer to Inspect (M2):
+/// none has run, so it's never quarantined meanwhile (D2).
+#[tokio::test]
+async fn r2_t5_a_remote_attempt_isnt_quarantined_without_its_workers_pass() {
+    let mut core = at::core();
+    let (_, me, _, _) = at::registered(&mut core, "f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6", "block:t5b");
+    core.store.conn().execute("UPDATE exec_attempts SET kind = 'remote' WHERE run_id = ?1", [me.run.hex()]).unwrap();
+    let shared = Shared::new(core);
+    let (pass, calls) = finds(None);
+    let t0 = Instant::now();
+    let mut st = Sweep::new(Settings::default(), pass, t0);
+    sweep(&shared, &mut st, t0).await;
+    for m in [10, 11, 60] {
+        assert!(sweep(&shared, &mut st, t0 + m * MIN).await.quarantined.is_empty(), "at {m} min");
+    }
+    assert_eq!(attempt(&shared, me).phase, AttemptPhase::Starting);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
