@@ -179,6 +179,18 @@ impl Worker {
         Ok(())
     }
 
+    /// The events not acknowledged yet, and a listener for the next one,
+    /// made before they're read: nothing journaled after the read is missed.
+    fn unacked_and_listening(&self, control: ControlId) -> Result<(tokio::sync::futures::Notified<'_>, Vec<crate::execution::wire::WireEvent>)> {
+        let notified = self.events.notified();
+        let events = self.journal(|j| j.unacked(control))?;
+        #[cfg(test)]
+        if let Some(between) = AFTER_READ.with(|h| h.borrow_mut().take()) {
+            between();
+        }
+        Ok((notified, events))
+    }
+
     /// Drive one link until it fails: register, then exchange. The caller
     /// supervises it and calls again after a failure.
     pub async fn pump(&self, link: Arc<dyn ControlLink>) -> Result<()> {
@@ -190,12 +202,13 @@ impl Worker {
         self.welcome(control, &welcome).await?;
         let header: Header = welcome.header.clone();
         loop {
-            let events = self.journal(|j| j.unacked(control))?;
+            // A new event supersedes a waiting exchange (S4). Listened for
+            // before the journal is read, so an event another task journals
+            // in between wakes it, rather than waiting out the exchange.
+            let (notified, events) = self.unacked_and_listening(control)?;
             let ack_commands = self.journal(|j| j.commands_acked(control))?;
             let idle = events.is_empty();
             let req = ExchangeRequest { header: header.clone(), ack_commands, events, inventory: None, wait_ms: if idle { welcome.tuning.max_wait_ms } else { 0 } };
-            // A new event supersedes a waiting exchange (S4).
-            let notified = self.events.notified();
             let reply = tokio::select! {
                 r = link.exchange(req) => Some(r?),
                 _ = notified, if idle => None,
@@ -210,5 +223,39 @@ impl Worker {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For a test: what happens right after the pump reads its unacked
+    /// events (another task journaling one then).
+    pub(super) static AFTER_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::execution::ids::{AttemptRef, RunId};
+    use crate::execution::wire::{EventBody, Lane};
+    use crate::worker::journal::random_id;
+
+    /// Finding 3 (review m1-d1 r1): an event another task journals just
+    /// after the pump read its unacked events wakes the pump, instead of
+    /// waiting out an idle exchange (up to 10 s): the listener is made
+    /// before the read.
+    #[tokio::test]
+    async fn an_event_journaled_right_after_the_read_wakes_the_pump() {
+        let dir = crate::worker::journal::temp_dir("wake");
+        let settings = crate::worker::Settings::new("/bin/wh".into(), dir.0.join("w.sock"));
+        let w =
+            Worker::open(&dir.0.join("worker"), settings, Arc::new(crate::worker::observe::Later::default()), crate::worker::rex::RexAdapter::open(Default::default())).unwrap();
+        let control = ControlId(random_id());
+        let attempt = AttemptRef { run: RunId(random_id()), n: 1 };
+        let other = w.clone();
+        AFTER_READ.with(|h| *h.borrow_mut() = Some(Box::new(move || other.emit(control, attempt, Lane::Run, EventBody::Resumed).unwrap())));
+        let (notified, events) = w.unacked_and_listening(control).unwrap();
+        assert!(events.is_empty(), "read before the event");
+        tokio::time::timeout(std::time::Duration::from_millis(200), notified).await.expect("the event journaled after the read wakes the pump");
     }
 }

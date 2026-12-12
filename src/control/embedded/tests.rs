@@ -278,3 +278,45 @@ async fn t05_what_the_dispatcher_committed_reaches_the_worker_after_a_restart() 
     let activates: Vec<_> = r.commands.iter().filter_map(|c| if let Command::Activate(a) = &c.body { Some(a.activation) } else { None }).collect();
     assert_eq!(activates, [activated], "activate.issued: the same Activate, once");
 }
+
+/// When the worker says no `Bound` (its wrapper registered after the hub's
+/// mirror showed the pane, M1-C's C7), admission's A7 on `registered`
+/// writes the pending binding and activates it, and the exec fills in its
+/// session and window (the launch's, else the mirror's) and the name Rex
+/// shows: the run then answers as bound. (Found by the fleet suite's slow
+/// start, which stayed Starting.)
+#[tokio::test]
+async fn with_no_bound_the_exec_fills_in_the_pane_and_the_run_binds() {
+    use crate::control::admit::tests::last_bind;
+    let mut core = crate::control::admit::tests::core();
+    let acc = crate::control::accept::submit_in(&mut core, &submission(crate::control::admit::tests::spec_a(), REQ)).unwrap();
+    crate::control::dispatch::place(&mut core, acc.run).unwrap();
+    let me = AttemptRef { run: acc.run, n: 1 };
+    let offer = cs::attempt(core.store.conn(), me).unwrap().unwrap().offer_id.unwrap();
+    send(&mut core, me, &[EventBody::Reserved { offer, workspace: None }]);
+    crate::control::dispatch::drive(&mut core).unwrap();
+    send(&mut core, me, &[EventBody::Prepared { cwd: "/Users/you/git/api".into(), head: None }]);
+    let bind = last_bind(&core, me);
+    send(&mut core, me, &[EventBody::Registered { binding: bind.binding, block: "block:91".into() }]);
+    let act = commands(&core).into_iter().find_map(|c| if let Command::Activate(a) = c.body { Some(a) } else { None }).expect("activated at its registration");
+    // Rex named it after its program first: the Bind's name is kept.
+    let mut p = crate::mirror::Pane::new("session:wheelhouse", "block:91");
+    p.label = "claude".into();
+    p.window_id = Some("window:7".into());
+    core.mirror.panes.insert("block:91".into(), p);
+    let x = ExecStart {
+        control: cs::control_id(core.store.conn()).unwrap(),
+        attempt: me,
+        binding: bind.binding,
+        generation: 1,
+        activation: act.activation,
+        session: String::new(),
+        block: "block:91".into(),
+    };
+    let shared = Shared::new(core);
+    assert_eq!(HubAdmit(shared.clone()).started(&x), Admission::Admitted);
+    let core = shared.lock();
+    let b = cs::binding_of(core.store.conn(), me).unwrap().unwrap();
+    assert_eq!((b.session.as_deref(), b.window.as_deref(), b.label.as_str()), (Some("session:wheelhouse"), Some("window:7"), acc.docket.as_str()));
+    assert!(matches!(crate::control::dispatch::bound_now(core.store.conn(), acc.run).unwrap(), Some(crate::control::dispatch::Bound::Running { .. })));
+}

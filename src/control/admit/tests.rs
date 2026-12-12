@@ -550,3 +550,53 @@ fn a_workers_signed_nonsense_is_refused_not_an_error() {
     assert_eq!(cs::binding_of(core.store.conn(), me).unwrap(), None);
     assert_eq!(cs::attempt(core.store.conn(), me).unwrap().unwrap().phase, AttemptPhase::Starting);
 }
+
+// ==== Review m1-d1 r1, Findings 1 and 2: A7 on `registered`
+
+fn reserved_and_prepared(core: &mut Core, request: &str) -> (Accepted, AttemptRef, wire::Bind) {
+    let acc = accept::submit_in(core, &submission(spec_a(), request)).unwrap();
+    let a = offer(core, acc.run);
+    let me = a.attempt_ref();
+    send(core, me, &[EventBody::Reserved { offer: a.offer_id.unwrap(), workspace: None }, EventBody::Prepared { cwd: "/Users/you/git/api".into(), head: None }]);
+    let bind = last_bind(core, me);
+    (acc, me, bind)
+}
+
+fn activates(core: &Core) -> Vec<wire::WireCommand> {
+    commands(core).into_iter().filter(|c| matches!(c.body, Command::Activate(_))).collect()
+}
+
+/// Finding 1: a wrapper that registers before its create's reply has its
+/// `Registered` admitted before `Bound`. It's activated once, on the
+/// control lane (§10.6), and the `Bound` fills in its pane.
+#[test]
+fn registered_before_bound_is_activated_once_on_the_control_lane() {
+    let mut core = core();
+    let (_, me, bind) = reserved_and_prepared(&mut core, "d799ea38df6c4621924c0e6580551bf0");
+    send(&mut core, me, &[EventBody::Registered { binding: bind.binding, block: "block:91".into() }, bound(&bind, "block:91")]);
+    let a = activates(&core);
+    assert_eq!(a.len(), 1, "{a:?}");
+    assert_eq!(a[0].lane, Lane::Control);
+    let b = cs::binding_of(core.store.conn(), me).unwrap().unwrap();
+    assert_eq!((b.state, b.session.as_deref(), b.block.as_deref()), (BindingState::Pending, Some("session:wh-1"), Some("block:91")));
+}
+
+/// Finding 2: §4.2 A7's Persisted column for `registered`: the binding's
+/// pending row, written when no `Bound` came (the worker says none when its
+/// wrapper registered after the hub saw the pane, M1-C's C7), so the
+/// Activate goes out. A `Bound` after it would fill in its pane.
+#[test]
+fn a_registered_with_no_bound_writes_its_pending_binding() {
+    let mut core = core();
+    cs::enroll_embedded(core.store.conn(), worker(), "mbp", &worker_key().keyid(), &crate::time::now_ms()).unwrap();
+    core.store
+        .conn()
+        .execute("INSERT INTO exec_runtimes (runtime, instance, worker_id, seen_at) VALUES ('rex', 'host-mbp', ?1, '2026-12-12T00:00:00Z')", [worker().hex()])
+        .unwrap();
+    let (_, me, bind) = reserved_and_prepared(&mut core, "2c3d4e5f60718293a4b5c6d7e8f90a1b");
+    send(&mut core, me, &[EventBody::Registered { binding: bind.binding, block: "block:92".into() }]);
+    let b = cs::binding_of(core.store.conn(), me).unwrap().expect("its pending row");
+    assert_eq!((b.binding_id, b.state, b.block.as_deref(), b.instance.as_str()), (bind.binding, BindingState::Pending, Some("block:92"), "host-mbp"));
+    assert_eq!((b.label.as_str(), b.correlation, b.generation, b.session), (bind.label.as_str(), Some(bind.correlation), 1, None));
+    assert_eq!(activates(&core).len(), 1);
+}

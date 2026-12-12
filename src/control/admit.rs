@@ -678,8 +678,17 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, worker: WorkerId, ev: &WireEve
             }
             Event::Bound
         }
-        EventBody::Registered { binding: b, .. } => {
+        EventBody::Registered { binding: b, block } => {
             if !binds.iter().any(|x| x.binding == *b) {
+                return refused(ReasonCode::IdentityConflict);
+            }
+            // One live binding per pane: a pane another binding holds isn't this one's.
+            let held: bool = c.query_row(
+                "SELECT EXISTS (SELECT 1 FROM exec_bindings WHERE instance = ?1 AND block = ?2 AND state <> 'released' AND binding_id <> ?3)",
+                params![runtime_of(c, worker)?, block, b.hex()],
+                |r| r.get(0),
+            )?;
+            if held {
                 return refused(ReasonCode::IdentityConflict);
             }
             Event::Registered
@@ -802,6 +811,37 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, worker: WorkerId, ev: &WireEve
                 cs::set_binding_pane(tx.conn(), b, &crate::time::now_ms())?;
             }
         }
+        // §4.2 A7's Persisted column for `registered`: the binding's row
+        // `pending`, when its `Bound` hasn't come (a wrapper that registered
+        // before its create's reply, or after the hub already saw its pane:
+        // then the worker says no `Bound` at all, M1-C's C7). Its Bind gives
+        // the correlation, generation and name; its session comes with a
+        // later `Bound`, or at the exec (`control::embedded`).
+        (EventBody::Registered { binding: b, block }, Edge::A7) => {
+            if cs::binding(tx.conn(), *b)?.is_none()
+                && let Some(bind) = binds.iter().find(|x| x.binding == *b)
+            {
+                cs::insert_binding(
+                    tx.conn(),
+                    &cs::NewBinding {
+                        binding_id: *b,
+                        attempt: me,
+                        generation: bind.generation,
+                        worker_id: worker,
+                        instance: &runtime_of(tx.conn(), worker)?,
+                        session: None,
+                        window: None,
+                        block: Some(block),
+                        label: &bind.label,
+                        agent_session: None,
+                        activation: a.activation,
+                        correlation: Some(bind.correlation),
+                        state: BindingState::Pending,
+                        at: &crate::time::now_ms(),
+                    },
+                )?;
+            }
+        }
         (EventBody::Rebound { binding: b }, Edge::A29) => {
             tx.conn().execute(
                 "UPDATE exec_bindings SET generation = ?2, agent_session = ?3, updated_at = ?4 WHERE binding_id = ?1",
@@ -863,6 +903,9 @@ fn follow_up(tx: &mut Tx<'_>, run: &RunRow, applied: &Applied, step: Step, body:
             cs::outbox_push(tx.conn(), &cs::worker_principal(w), Lane::Run, Some(a.attempt_ref()), Some(a.revision), bind(n + 1), &at)?;
         }
         Edge::A7 if matches!(body, EventBody::Registered { .. }) => activate(tx, run, a, w, &at)?,
+        // A `Bound` after its wrapper's `Registered`: the Activate, if the
+        // registration couldn't issue it.
+        Edge::A7 if matches!(body, EventBody::Bound { binding } if registered(tx.conn(), a.attempt_ref(), binding.binding)?) => activate(tx, run, a, w, &at)?,
         _ => {}
     }
     Ok(())
@@ -900,8 +943,22 @@ fn activate(tx: &mut Tx<'_>, run: &RunRow, a: &AttemptRow, w: WorkerId, at: &str
         ttl_ms: wire::Tuning::default().activation_ttl_ms,
         launch,
     });
-    cs::outbox_push(c, &cs::worker_principal(w), Lane::Run, Some(a.attempt_ref()), Some(a.revision), body, at)?;
+    // The control lane (§10.6).
+    cs::outbox_push(c, &cs::worker_principal(w), Lane::Control, Some(a.attempt_ref()), Some(a.revision), body, at)?;
     Ok(())
+}
+
+/// Whether the wrapper of `binding` registered: its `Registered` admitted.
+fn registered(c: &rusqlite::Connection, a: AttemptRef, binding: BindingId) -> Result<bool> {
+    let mut st = c.prepare("SELECT bytes FROM exec_events WHERE stream = ?1 AND disposition = 'admitted' AND bytes LIKE '%\"type\":\"registered\"%'")?;
+    let rows = st.query_map([format!("attempt:{a}")], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows.iter().any(|b| matches!(serde_json::from_str::<EventBody>(b), Ok(EventBody::Registered { binding: x, .. }) if x == binding)))
+}
+
+/// A worker's Rex installation (`RuntimeCap::instance`), as its Register
+/// gave it (`exec_runtimes`); empty before it registered.
+fn runtime_of(c: &rusqlite::Connection, worker: WorkerId) -> Result<String> {
+    Ok(c.query_row("SELECT instance FROM exec_runtimes WHERE worker_id = ?1 ORDER BY seen_at DESC LIMIT 1", [worker.hex()], |r| r.get(0)).optional()?.unwrap_or_default())
 }
 
 #[cfg(test)]

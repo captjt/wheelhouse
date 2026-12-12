@@ -97,6 +97,9 @@ impl Admit for HubAdmit {
     /// after its commit under the same lock.
     fn started(&self, s: &ExecStart) -> Admission {
         let mut core = self.0.lock();
+        if let Err(e) = fill_pane(&mut core, s) {
+            say!("runs: {}'s pane couldn't be filled in: {e:#}", s.attempt);
+        }
         let r = admit::started_embedded(&mut core, admit::Exec { binding: s.binding, activation: s.activation, generation: s.generation });
         core.runs.changed(s.attempt.run);
         core.runs.wake();
@@ -131,6 +134,35 @@ impl Admit for HubAdmit {
         }
         core.runs.changed(s.attempt.run);
     }
+}
+
+/// A binding written at its wrapper's `Registered` (A7) has no session
+/// until a `Bound` says it, and the worker says none when its wrapper
+/// registered after the hub's mirror showed the pane (M1-C's C7). The exec
+/// knows it: its launch's session, else the mirror's; with the pane's
+/// window, and its name when Rex shows the one the worker gave it
+/// (`D-12`, `D-12-2`). Only a binding with no session is touched.
+fn fill_pane(core: &mut crate::hub::Core, s: &ExecStart) -> anyhow::Result<()> {
+    let Some(b) = cs::binding(core.store.conn(), s.binding)? else { return Ok(()) };
+    if b.session.is_some() {
+        return Ok(());
+    }
+    let pane = core.mirror.panes.get(&s.block).cloned();
+    let session = match (s.session.as_str(), &pane) {
+        ("", Some(p)) => p.session_id.clone(),
+        ("", None) => return Ok(()),
+        (x, _) => x.to_string(),
+    };
+    let window = pane.as_ref().and_then(|p| p.window_id.clone());
+    let named = |l: &str| l == b.label || l.strip_prefix(&format!("{}-", b.label)).is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()));
+    let label = pane.as_ref().map(|p| p.label.clone()).filter(|l| named(l)).unwrap_or_else(|| b.label.clone());
+    core.store.write(|tx| {
+        tx.conn().execute(
+            "UPDATE exec_bindings SET session = ?2, window = COALESCE(window, ?3), label = ?4, updated_at = ?5 WHERE binding_id = ?1 AND session IS NULL",
+            rusqlite::params![s.binding.hex(), session, window, label, crate::time::now_ms()],
+        )?;
+        Ok(())
+    })
 }
 
 // ---- the link (§10.4, §10.5) ---------------------------------------------------------

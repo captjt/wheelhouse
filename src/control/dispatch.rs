@@ -531,168 +531,18 @@ fn hold(c: &rusqlite::Connection, r: &RunRow, code: ReasonCode, text: String, at
     Ok(())
 }
 
-/// Drive what's placed: a reserved offer is prepared (A2, then Prepare),
-/// and a registered wrapper whose binding has no activation yet gets its
-/// Activate (A10). M1-B's admission issues the rest as their edges commit:
-/// Bind after Prepared (A5), a second Bind after a definite NotCreated
-/// (A8a), Settle after the tracker's end (A19t). It issues the Activate as
-/// `Registered` commits too, but a wrapper that registers before its
-/// create's reply has no binding row yet then, so the `Bound` after it
-/// would leave it waiting forever: this pass catches that. True when a
+/// Drive what's placed: a reserved offer is prepared (A2, then Prepare).
+/// M1-B's admission issues the rest as their edges commit: Bind after
+/// Prepared (A5), a second Bind after a definite NotCreated (A8a), the
+/// Activate once the wrapper registered (A10, from A7's `registered` or the
+/// `Bound` after it), Settle after the tracker's end (A19t). True when a
 /// command went into the outbox.
 pub fn drive(core: &mut Core) -> Result<bool> {
     let prepared = prepare(core)?;
-    bind_registered(core)?;
-    let activated = activate(core)?;
-    if prepared || activated {
+    if prepared {
         core.runs.outbox.notify_one();
     }
-    Ok(prepared || activated)
-}
-
-/// A7's Persisted column for `registered` (§4.2): "`exec_bindings` row
-/// `pending`, or its identity filled in". M1-B's admission writes the row
-/// on `Bound` only, and the worker says `Bound` once: when its wrapper
-/// registers after the hub's mirror already shows the pane, the create's
-/// reply adds nothing to what the registration filled in, and no `Bound`
-/// comes (M1-C's C7). So a registered binding with no row gets its pending
-/// row here: its Bind's correlation, generation and name, and the pane as
-/// the mirror shows it (the embedded worker reads the same mirror). One the
-/// mirror doesn't show yet waits for the next pass. A `Bound` after it
-/// fills in its identity, as A7 does.
-fn bind_registered(core: &mut Core) -> Result<()> {
-    use crate::execution::wire::EventBody;
-    let found: Vec<(AttemptRef, WorkerId, String)> = {
-        let c = core.store.conn();
-        let mut st = c.prepare(
-            "SELECT a.run_id, a.n, a.worker_id, e.bytes FROM exec_attempts a
-             JOIN exec_events e ON e.stream = 'attempt:' || a.run_id || '.' || a.n AND e.disposition = 'admitted' AND e.bytes LIKE '%\"type\":\"registered\"%'
-             WHERE a.phase = 'starting' AND a.kind = 'embedded' AND a.worker_id IS NOT NULL
-               AND NOT EXISTS (SELECT 1 FROM exec_bindings b WHERE b.run_id = a.run_id AND b.n = a.n AND b.state <> 'released')",
-        )?;
-        let rows =
-            st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut out = Vec::new();
-        for (run, n, worker, bytes) in rows {
-            out.push((AttemptRef { run: RunId::parse(&run).map_err(|e| anyhow!("{e}"))?, n }, WorkerId::parse(&worker).map_err(|e| anyhow!("{e}"))?, bytes));
-        }
-        out
-    };
-    for (me, worker, bytes) in found {
-        let Ok(EventBody::Registered { binding, block }) = serde_json::from_str::<EventBody>(&bytes) else { continue };
-        let Some(pane) = core.mirror.panes.get(&block).cloned() else { continue };
-        let c = core.store.conn();
-        if cs::binding(c, binding)?.is_some() {
-            continue;
-        }
-        let Some(bind) = cs::binds_of(c, me)?.into_iter().find(|b| b.binding == binding) else { continue };
-        let instance: String =
-            c.query_row("SELECT instance FROM exec_runtimes WHERE worker_id = ?1 ORDER BY seen_at DESC LIMIT 1", [worker.hex()], |r| r.get(0)).optional()?.unwrap_or_default();
-        let held: bool =
-            c.query_row("SELECT EXISTS (SELECT 1 FROM exec_bindings WHERE instance = ?1 AND block = ?2 AND state <> 'released')", params![instance, block], |r| r.get(0))?;
-        if held {
-            continue;
-        }
-        // Its name as the worker gave it; a pane Rex hasn't renamed yet keeps the Bind's.
-        let label = if pane.label == bind.label || pane.label.strip_prefix(&format!("{}-", bind.label)).is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit())) {
-            pane.label.clone()
-        } else {
-            bind.label.clone()
-        };
-        core.store.write(|tx| {
-            cs::insert_binding(
-                tx.conn(),
-                &cs::NewBinding {
-                    binding_id: binding,
-                    attempt: me,
-                    generation: bind.generation,
-                    worker_id: worker,
-                    instance: &instance,
-                    session: Some(&pane.session_id),
-                    window: pane.window_id.as_deref(),
-                    block: Some(&block),
-                    label: &label,
-                    agent_session: None,
-                    activation: crate::execution::state::ActivationMode::Required,
-                    correlation: Some(bind.correlation),
-                    state: crate::execution::binding::BindingState::Pending,
-                    at: &crate::time::now_ms(),
-                },
-            )
-        })?;
-        say!("runs: {me}'s wrapper registered with no Bound from its worker: its binding is {block}'s, from the mirror");
-    }
-    Ok(())
-}
-
-/// A10 for the bindings that wait for it: the attempt Starting, its binding
-/// pending, its wrapper's `Registered` admitted, no activation issued for
-/// it ever; the run still wanted, its docket open, unheld and written
-/// here, its worker active, and a Launch in its policy. One activation per
-/// binding, ever (`exec_activations.binding_id` is unique).
-fn activate(core: &mut Core) -> Result<bool> {
-    let waiting: Vec<(RunId, u32, String, WorkerId, i64, crate::execution::ids::BindingId, u32)> = {
-        let c = core.store.conn();
-        let mut st = c.prepare(
-            "SELECT a.run_id, a.n, r.docket, a.worker_id, a.revision, b.binding_id, b.generation
-             FROM exec_attempts a
-             JOIN exec_runs r ON r.run_id = a.run_id AND r.current_n = a.n AND r.desired = 'run'
-             JOIN exec_bindings b ON b.run_id = a.run_id AND b.n = a.n AND b.state = 'pending' AND b.correlation IS NOT NULL
-             JOIN exec_workers w ON w.worker_id = a.worker_id AND w.state = 'active'
-             WHERE a.phase = 'starting' AND a.kind IN ('embedded', 'remote')
-               AND NOT EXISTS (SELECT 1 FROM exec_activations x WHERE x.binding_id = b.binding_id)
-               AND EXISTS (SELECT 1 FROM exec_events e WHERE e.stream = 'attempt:' || a.run_id || '.' || a.n AND e.disposition = 'admitted'
-                           AND e.bytes LIKE '%\"type\":\"registered\"%' AND e.bytes LIKE '%' || b.binding_id || '%')",
-        )?;
-        let rows = st
-            .query_map([], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, i64>(4)?, r.get::<_, String>(5)?, r.get::<_, u32>(6)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut out = Vec::new();
-        for (run, n, docket, worker, rev, binding, generation) in rows {
-            let parse = |s: &str| crate::execution::ids::Id128::parse(s).map_err(|e| anyhow!("{s}: {e}"));
-            out.push((RunId(parse(&run)?), n, docket, WorkerId(parse(&worker)?), rev, crate::execution::ids::BindingId(parse(&binding)?), generation));
-        }
-        out
-    };
-    let mut issued = false;
-    for (run, n, docket, worker, rev, binding, generation) in waiting {
-        // Written here now (the pen trigger), open and unheld.
-        let open = core.store.state(&docket)?.is_some_and(|st| st.is_open() && st.hold.is_none());
-        if !open || !core.writable(&docket) {
-            continue;
-        }
-        let Some(r) = cs::run(core.store.conn(), run)? else { continue };
-        let Some(launch) = r.policy().launch else {
-            say!("runs: {} has no launch in its policy: its wrapper isn't activated", r.alias());
-            continue;
-        };
-        let me = AttemptRef { run, n };
-        core.store.write(|tx| {
-            let c = tx.conn();
-            let at = crate::time::now_ms();
-            let id = crate::execution::ids::ActivationId(cs::new_id());
-            c.execute(
-                "INSERT INTO exec_activations (activation_id, binding_id, run_id, n, intent_revision, state, issued_at) VALUES (?1, ?2, ?3, ?4, ?5, 'issued', ?6)",
-                params![id.hex(), binding.hex(), run.hex(), n, r.revision as i64, at],
-            )?;
-            let body = Command::Activate(wire::Activate {
-                attempt: me,
-                activation: id,
-                binding,
-                generation,
-                intent_revision: r.revision,
-                ttl_ms: wire::Tuning::default().activation_ttl_ms,
-                launch,
-            });
-            cs::outbox_push(c, &cs::worker_principal(worker), Lane::Control, Some(me), Some(rev as u64), body, &at)?;
-            Ok(())
-        })?;
-        say!("runs: {}.{n}'s wrapper registered before its pane's reply: activated now", r.alias());
-        issued = true;
-    }
-    Ok(issued)
+    Ok(prepared)
 }
 
 /// A reserved offer is prepared: Prepare, once.
