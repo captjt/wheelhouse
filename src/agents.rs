@@ -462,20 +462,32 @@ fn unsettled(core: &Core, docket: &str) -> Vec<Value> {
 /// as that start would have claimed it, and its prompt: in the `wheelhouse`
 /// session of the start's runtime and host, named as the start named it
 /// (`names`, [`start_names`]), the only pane there by that name, for one
-/// docket alone.
-fn unknown_start_of(core: &Core, p: &Pane, names: &[String]) -> Option<(String, AgentRef, Option<String>)> {
+/// docket alone. That start is M0's note of it, or a basic run's attempt
+/// in Unknown (A31u), whose run comes back with it (V1).
+fn unknown_start_of(core: &Core, p: &Pane, names: &[String]) -> Option<Unknown> {
     let host = crate::runtime::host_id(&p.block_id);
     let its = |n: &Value| n["host"] == host.as_str() && n["runtime"] == p.runtime.name() && names.iter().any(|x| n["name"] == x.as_str());
     let tracked = core.agents.by_block.get(&p.block_id).map(|t| t.docket.as_str());
     let mut dockets: Vec<String> = names.iter().flat_map(|n| named_dockets(n)).filter(|d| Some(d.as_str()) != tracked).collect();
     dockets.sort();
     dockets.dedup();
-    let mut found = dockets.into_iter().filter_map(|d| unsettled(core, &d).into_iter().rev().find(its).map(|n| (d, n)));
-    let (docket, note) = found.next()?;
+    let mut found = dockets.into_iter().filter_map(|d| {
+        let note = unsettled(core, &d).into_iter().rev().find(its);
+        let run = basic_unknown(core, &d, names, &host, p.runtime);
+        match (note, run) {
+            (None, None) => None,
+            (note, run) => Some((d, note, run)),
+        }
+    });
+    let (docket, note, run) = found.next()?;
     if found.next().is_some() {
         return None;
     }
-    let name = note["name"].as_str()?.to_string();
+    let name = match (&note, &run) {
+        (Some(n), _) => n["name"].as_str()?.to_string(),
+        (None, Some((r, _))) => basic_label(core, r)?,
+        (None, None) => return None,
+    };
     // Another pane by its name there may be the start's as well.
     let twins = core
         .mirror
@@ -485,9 +497,57 @@ fn unknown_start_of(core: &Core, p: &Pane, names: &[String]) -> Option<(String, 
     if twins {
         return None;
     }
-    let cwd = note["cwd"].as_str().map(str::to_string);
-    let agent = AgentRef { app: note["app"].as_str().unwrap_or("agent").to_string(), host, block: p.block_id.clone(), rex_session: crate::start::SESSION.into(), pane: name, cwd };
-    Some((docket, agent, note["prompt"].as_str().map(str::to_string)))
+    let spec = run.as_ref().and_then(|(r, _)| r.spec().ok());
+    let (app, cwd, prompt) = match (&note, &spec, &run) {
+        (Some(n), ..) => (n["app"].as_str().unwrap_or("agent").to_string(), n["cwd"].as_str().map(str::to_string), n["prompt"].as_str().map(str::to_string)),
+        (None, Some(s), Some((r, _))) => {
+            let shown = r.policy().shown.or_else(|| match &s.workspace {
+                crate::execution::spec::WorkspaceSpec::Folder { path } => Some(crate::paths::tilde(path)),
+                crate::execution::spec::WorkspaceSpec::Git { repo, .. } => Some(repo.clone()),
+            });
+            (cs::word(&s.agent.app), shown, s.prompt.as_ref().map(|x| x.text.clone()).filter(|t| !t.is_empty()))
+        }
+        _ => return None,
+    };
+    let agent = AgentRef { app, host, block: p.block_id.clone(), rex_session: crate::start::SESSION.into(), pane: name, cwd };
+    Some(Unknown { docket, agent, prompt, run })
+}
+
+/// A start whose outcome was unknown, as [`unknown_start_of`] finds its pane.
+struct Unknown {
+    docket: String,
+    agent: AgentRef,
+    prompt: Option<String>,
+    /// The basic run and its attempt in Unknown (A31u), when it's a run's.
+    run: Option<(cs::RunRow, cs::AttemptRow)>,
+}
+
+/// The pane name a basic run's start gave its pane: its binding's, else
+/// its policy's label, else its docket's (`start::pane_name`).
+fn basic_label(core: &Core, run: &cs::RunRow) -> Option<String> {
+    let c = core.store.conn();
+    let n = run.current_n?;
+    let bound = cs::binding_of(c, crate::execution::ids::AttemptRef { run: run.run_id, n }).ok().flatten().map(|b| b.label).filter(|l| !l.is_empty());
+    Some(bound.or_else(|| run.policy().label).unwrap_or_else(|| run.docket.clone()))
+}
+
+/// V1: the run on `docket` whose basic attempt is Unknown (A31u, its
+/// create's outcome unknown) and whose pane is one named `names` on
+/// `host`'s Rex: the tracker adopts that pane by its label (A31a). Only on
+/// a docket this hub writes now: an agent starting there can't wait for
+/// its pen (N1).
+fn basic_unknown(core: &Core, docket: &str, names: &[String], host: &str, runtime: crate::runtime::Kind) -> Option<(cs::RunRow, cs::AttemptRow)> {
+    if runtime != crate::runtime::Kind::Rex || !core.writable(docket) {
+        return None;
+    }
+    let c = core.store.conn();
+    let runs = cs::runs_on(c, docket).ok()?;
+    runs.into_iter().find_map(|r| {
+        let a = cs::attempt(c, crate::execution::ids::AttemptRef { run: r.run_id, n: r.current_n? }).ok()??;
+        let on = matches!(r.spec().ok()?.placement, crate::execution::spec::Placement::Basic { host: h } if h == host);
+        let named = basic_label(core, &r).is_some_and(|l| names.contains(&l));
+        (a.kind == AttemptKind::Basic && a.phase == crate::execution::state::AttemptPhase::Unknown && on && named).then_some((r, a))
+    })
 }
 
 /// Whether `docket` is one the hub opened for the pane `block` as it turned
@@ -517,7 +577,7 @@ pub(crate) fn take_unknown(core: &mut Core, p: &Pane) -> Result<bool> {
     if names.is_empty() {
         return Ok(false);
     }
-    let Some((docket, agent, prompt)) = unknown_start_of(core, p, &names) else { return Ok(false) };
+    let Some(Unknown { docket, agent, prompt, run }) = unknown_start_of(core, p, &names) else { return Ok(false) };
     let from = core.agents.by_block.get(&p.block_id).map(|t| t.docket.clone());
     if from.as_deref().is_some_and(|d| !opened_for(core, d, &p.block_id)) {
         return Ok(false);
@@ -526,7 +586,13 @@ pub(crate) fn take_unknown(core: &mut Core, p: &Pane) -> Result<bool> {
     // for it: then that prompt isn't waited for again.
     let heard = from.as_deref().is_some_and(|o| core.store.state_arc(o).ok().flatten().is_some_and(|st| st.prompts > 0));
     let place = format!("{}/{}{}", crate::start::SESSION, agent.pane, if agent.host == "local" { String::new() } else { format!(" on {}", agent.host) });
-    core.append(&docket, "claim", &Who::Hub, None, json!({ "source": "wheelhouse", "agent": agent }))?;
+    let claim = json!({ "source": "wheelhouse", "agent": agent });
+    match run {
+        // A31a (V1): the claim, with the run's fields, and its binding live,
+        // in one commit.
+        Some((r, _)) => adopt_basic(core, p, &r, &agent, claim)?,
+        None => drop(core.append(&docket, "claim", &Who::Hub, None, claim)?),
+    }
     if let Some(o) = &from {
         let gone = core.append(o, "set", &Who::Hub, None, json!({ "status": "dropped" }));
         let why = format!("it's {docket}'s agent, from a start whose outcome was unknown");
@@ -550,6 +616,83 @@ pub(crate) fn take_unknown(core: &mut Core, p: &Pane) -> Result<bool> {
         say!("{docket}: its agent's pane {} turned up, and this didn't go on the record: {e:#}", p.block_id);
     }
     Ok(true)
+}
+
+/// A31a (V1): a basic attempt in Unknown goes Running as the tracker adopts
+/// its pane by its label: its binding filled in with the pane (or made,
+/// when its start never knew one) and live, and the claim with the run's
+/// fields, in one commit. Read again inside it: one that moved since is
+/// left as it is, and the claim is the plain one.
+fn adopt_basic(core: &mut Core, p: &Pane, run: &cs::RunRow, agent: &AgentRef, claim: Value) -> Result<()> {
+    use crate::control::admit::{self, Effects};
+    use crate::execution::transition::{self as tr, Actor, Event};
+    let instance = rex_instance(&p.block_id);
+    let docket = run.docket.clone();
+    let (adopted, _) = core.commit(&[Who::Hub], |tx, s| {
+        let c = tx.conn();
+        let at = crate::time::now_ms();
+        let now = (cs::run(c, run.run_id)?, run.current_n);
+        let (Some(r), Some(n)) = now else { anyhow::bail!("{} is gone", run.alias()) };
+        let me = crate::execution::ids::AttemptRef { run: r.run_id, n };
+        let a = cs::attempt(c, me)?.ok_or_else(|| anyhow::anyhow!("no attempt {me}"))?;
+        let step = match tr::step(&a.attempt(), &Event::Adopted, Actor::Tracker) {
+            Ok(step) if a.kind == AttemptKind::Basic => step,
+            _ => {
+                let st = s.sign(tx, &docket, "claim", &Who::Hub, None, claim.clone(), Vec::new())?;
+                tx.append_staged(&st)?;
+                return Ok(None);
+            }
+        };
+        let worker = match a.worker_id {
+            Some(w) => w,
+            None => cs::embedded_worker(c)?.ok_or_else(|| anyhow::anyhow!("no embedded worker for {me}"))?,
+        };
+        match cs::binding_of(c, me)? {
+            Some(b) => {
+                let pane = crate::execution::binding::Binding {
+                    binding: b.binding_id,
+                    attempt: me,
+                    generation: b.generation,
+                    worker: b.worker_id,
+                    runtime: crate::execution::worker::RuntimeKind::Rex,
+                    instance: instance.clone(),
+                    session: p.session_id.clone(),
+                    window: p.window_id.clone(),
+                    block: p.block_id.clone(),
+                    label: agent.pane.clone(),
+                    agent_session: None,
+                    correlation: None,
+                    state: crate::execution::binding::BindingState::Live,
+                };
+                cs::set_binding_pane(c, &pane, &at)?;
+            }
+            None => cs::insert_binding(
+                c,
+                &cs::NewBinding {
+                    binding_id: crate::execution::ids::BindingId(cs::new_id()),
+                    attempt: me,
+                    generation: 1,
+                    worker_id: worker,
+                    instance: &instance,
+                    session: Some(&p.session_id),
+                    window: p.window_id.as_deref(),
+                    block: Some(&p.block_id),
+                    label: &agent.pane,
+                    agent_session: None,
+                    activation: AttemptKind::Basic.activation(),
+                    correlation: None,
+                    state: crate::execution::binding::BindingState::Pending,
+                    at: &at,
+                },
+            )?,
+        }
+        admit::apply(tx, s, &r, &a, step, Effects { claim: Some(claim.clone()), ..Default::default() })?;
+        Ok(Some(me))
+    })?;
+    if let Some(a) = adopted {
+        say!("runs: {docket}: {} turned up for {a}, whose start's outcome was unknown: Running", p.block_id);
+    }
+    Ok(())
 }
 
 /// Once a start on `docket` settled with its outcome unknown: its pane, if

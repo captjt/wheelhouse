@@ -463,3 +463,134 @@ fn at_boot_a_live_binding_wins_over_a_claim_with_a_session() {
     assert_eq!(docket_of(&core, "block:102").as_deref(), Some(acc.docket.as_str()), "the run's, over {stray}");
     assert_eq!(core.agents.by_block["block:102"].session.as_deref(), Some("s-1"), "its session, as its docket claims it");
 }
+
+/// A basic run (A30, `--host rex:<h>`) whose create's outcome is unknown
+/// (A31u), as M1-D1's basic placement leaves it.
+pub(super) fn basic_unknown_run(core: &mut Core, request: &str, host: &str) -> (crate::control::accept::Accepted, crate::execution::ids::AttemptRef) {
+    use crate::control::admit::{Effects, apply};
+    use crate::execution::transition::{self as tr, Actor, Event};
+    let mut spec = at::spec_a();
+    spec.placement = crate::execution::spec::Placement::Basic { host: host.into() };
+    let acc = crate::control::accept::submit_in(core, &at::submission(spec, request)).unwrap();
+    let me = crate::execution::ids::AttemptRef { run: acc.run, n: 1 };
+    let c = core.store.conn();
+    let now = crate::time::now_ms();
+    let new = cs::NewAttempt {
+        run_id: acc.run,
+        n: 1,
+        worker_id: at::worker(),
+        kind: AttemptKind::Basic,
+        phase: AttemptPhase::Starting,
+        offer_id: None,
+        workspace_key: None,
+        placement: None,
+        at: &now,
+    };
+    cs::insert_attempt(c, &new).unwrap();
+    let r = cs::run(c, acc.run).unwrap().unwrap();
+    let mut starting = r.clone();
+    starting.status = RunStatus::Starting;
+    starting.current_n = Some(1);
+    cs::put_run(c, &r, &starting, &now).unwrap();
+    core.commit(&[Who::Hub], |tx, s| {
+        let (run, a) = (cs::run(tx.conn(), acc.run)?.unwrap(), cs::attempt(tx.conn(), me)?.unwrap());
+        let step = tr::step(&a.attempt(), &Event::BasicUnknown, Actor::Control).unwrap();
+        apply(tx, s, &run, &a, step, Effects { reason: Some(ReasonCode::CreateUnknown), ..Default::default() })
+    })
+    .unwrap();
+    (acc, me)
+}
+
+/// The follower shows an agent's pane named `label` in the `wheelhouse`
+/// session on Rex host `host`.
+fn on_host(core: &mut Core, host: &str, block: &str, label: &str) {
+    use crate::mirror::{Coverage, Session};
+    let sid = format!("session:{host}-wh");
+    crate::runtime::rex::remember(&sid, Some(host));
+    crate::runtime::rex::remember(block, Some(host));
+    let session = Session {
+        runtime: crate::runtime::Kind::Rex,
+        session_id: sid.clone(),
+        label: crate::start::SESSION.into(),
+        windows: vec![],
+        host: Some(host.into()),
+        coverage: Coverage::Complete,
+    };
+    core.mirror.sessions.insert(sid.clone(), session);
+    let mut p = crate::mirror::Pane::new(&sid, block);
+    p.label = label.into();
+    p.host = Some(host.into());
+    p.process = Some("claude".into());
+    core.mirror.panes.insert(block.into(), p);
+    reconcile(core, [block.to_string()]);
+}
+
+/// V1, api/basic.json: a basic attempt whose create's outcome was unknown
+/// (A31u, which doesn't block the pen) goes Running when the tracker
+/// adopts its pane by its label (A31a): its binding live with the pane,
+/// and the one claim with the run's fields. Its close then ends it through
+/// the tracker (A19t) with a `control_observed` receipt the hub's
+/// `exec-control` key signs (N7, V9).
+#[test]
+fn a_basic_unknown_attempts_pane_is_adopted_by_its_label() {
+    let mut core = at::core();
+    let (acc, me) = basic_unknown_run(&mut core, "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1", "rex:mini");
+    assert_eq!(attempt(&core, me).phase, AttemptPhase::Unknown);
+    assert!(cs::blocking_pen(core.store.conn(), &acc.docket).unwrap().is_empty(), "A31u doesn't block the pen");
+    let rev = attempt(&core, me).revision;
+    let n = core.store.states().unwrap().len();
+    on_host(&mut core, "mini", "block:b7", &acc.docket);
+    assert_eq!(core.store.states().unwrap().len(), n, "no docket of its own");
+    let a = attempt(&core, me);
+    assert_eq!((a.phase, a.prior_phase, a.revision), (AttemptPhase::Running, None, rev + 1));
+    assert_eq!(cs::run(core.store.conn(), acc.run).unwrap().unwrap().status, RunStatus::Running);
+    let b = cs::binding_of(core.store.conn(), me).unwrap().expect("its binding");
+    assert_eq!((b.state, b.block.as_deref(), b.label.as_str(), b.instance.as_str(), b.correlation), (BindingState::Live, Some("block:b7"), acc.docket.as_str(), "rex:mini", None));
+    let claims: Vec<Value> = data_of(&core, &acc.docket).into_iter().filter(|(k, _)| k == "claim").map(|(_, d)| d).collect();
+    assert_eq!(claims.len(), 1, "one claim");
+    let c = &claims[0];
+    assert_eq!((c["source"].as_str(), c["agent"]["host"].as_str(), c["agent"]["pane"].as_str()), (Some("wheelhouse"), Some("rex:mini"), Some(acc.docket.as_str())));
+    assert_eq!((c["run"].as_str(), c["attempt"].as_u64(), c["generation"].as_u64(), c["worker"].as_str()), (Some(acc.run.hex().as_str()), Some(1), Some(1), Some("mbp")));
+    assert_eq!(c["binding"].as_str(), Some(b.binding_id.hex().as_str()));
+    assert_eq!(docket_of(&core, "block:b7").as_deref(), Some(acc.docket.as_str()));
+    assert!(data_of(&core, &acc.docket).iter().any(|(k, d)| k == "note" && d["start"] == "found"), "said, as M0 says it");
+
+    // Its pane closes: the tracker ends it, with a control_observed receipt.
+    core.mirror.set_host_link("mini", true, None);
+    core.mirror.panes.remove("block:b7");
+    core.mirror.gone.insert("block:b7".into());
+    reconcile(&mut core, ["block:b7".to_string()]);
+    pass(GRACE);
+    tick(&mut core);
+    assert_eq!(end_of(&core, me), (AttemptPhase::Ended, Some(Outcome::Exited), Some(ReasonCode::PaneClosed)));
+    let digest = attempt(&core, me).receipt.expect("a control_observed receipt");
+    let control = core.keys.iter().find(|k| k.name == crate::hub::CONTROL_KEY).map(|k| k.keyid()).unwrap();
+    let env: Envelope = serde_json::from_slice(&core.store.blob(digest.hex()).unwrap().unwrap()).unwrap();
+    assert_eq!(env.verify_as(RECEIPT_PAYLOAD_TYPE, |k| k == control).unwrap(), control);
+    let r: Receipt = serde_json::from_slice(&env.payload_bytes().unwrap()).unwrap();
+    assert_eq!(r.class, ReceiptClass::ControlObserved);
+    assert!(!at::commands(&core).iter().any(|c| matches!(c.body, Command::Settle(_))), "no worker holds a basic attempt");
+}
+
+/// V1 with M0's own note of the unknown start beside the run (m0-integrate's
+/// path): the same one claim, now the run's, and the note is settled by it.
+/// A pane on another host, or by another name, isn't the run's.
+#[test]
+fn a_basic_unknown_start_with_m0s_note_is_adopted_once() {
+    let mut core = at::core();
+    let (acc, me) = basic_unknown_run(&mut core, "c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2", "rex:mini");
+    let note = json!({ "start": "unknown", "pane": format!("wheelhouse/{}", acc.docket), "name": acc.docket, "host": "rex:mini", "runtime": "rex", "app": "claude-code", "cwd": "~/git/api", "prompt": "Fix the flaky retry test" });
+    core.append(&acc.docket, "note", &Who::Hub, Some("Its outcome is unknown.".into()), note).unwrap();
+    // Not its host, then not its name: not its pane.
+    on_host(&mut core, "studio", "block:s1", &acc.docket);
+    on_host(&mut core, "mini", "block:m1", "D-999");
+    assert_eq!(attempt(&core, me).phase, AttemptPhase::Unknown);
+    on_host(&mut core, "mini", "block:m2", &acc.docket);
+    assert_eq!(attempt(&core, me).phase, AttemptPhase::Running);
+    let claims: Vec<Value> = data_of(&core, &acc.docket).into_iter().filter(|(k, _)| k == "claim").map(|(_, d)| d).collect();
+    assert_eq!(claims.len(), 1);
+    assert_eq!((claims[0]["agent"]["block"].as_str(), claims[0]["run"].as_str()), (Some("block:m2"), Some(acc.run.hex().as_str())));
+    assert!(unsettled(&core, &acc.docket).is_empty(), "its note is settled by the claim");
+    let prompts = data_of(&core, &acc.docket).into_iter().filter(|(k, d)| k == "note" && d["via"] == "prompt").count();
+    assert_eq!(prompts, 1, "its first prompt, once");
+}
