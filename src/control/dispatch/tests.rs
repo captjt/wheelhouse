@@ -91,6 +91,21 @@ impl Drop for Scratch {
                 kill9(pid);
             }
         }
+        // What opened on a Rex host is remembered process-wide as that
+        // host's (`runtime::rex::remember`), by ids fake-rex gives every
+        // server alike (`session:wheelhouse`): forgotten, so another test's
+        // pane of the same id is its own server's.
+        let v = self.world.read();
+        for (_, host) in v["hosts"].as_object().cloned().unwrap_or_default() {
+            for s in host["sessions"].as_array().into_iter().flatten() {
+                crate::runtime::rex::remember(s["session_id"].as_str().unwrap_or_default(), None);
+                for w in s["windows"].as_array().into_iter().flatten() {
+                    for b in w["blocks"].as_array().into_iter().flatten() {
+                        crate::runtime::rex::remember(b["block_id"].as_str().unwrap_or_default(), None);
+                    }
+                }
+            }
+        }
     }
 }
 

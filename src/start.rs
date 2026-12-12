@@ -1312,6 +1312,17 @@ mod tests {
             }
             out.push((reply, d, gave_up, settled));
         }
+        // What opened on the host is remembered process-wide as its
+        // (`runtime::rex::remember`), by ids fake-rex gives every server
+        // alike (`session:wheelhouse`): forgotten, so a later test's local
+        // pane of that id isn't sent to m0-gone.
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&world).unwrap()).unwrap();
+        for s in v["hosts"][host]["sessions"].as_array().into_iter().flatten() {
+            crate::runtime::rex::remember(s["session_id"].as_str().unwrap_or_default(), None);
+            for b in s["windows"].as_array().into_iter().flatten().flat_map(|w| w["blocks"].as_array().cloned().unwrap_or_default()) {
+                crate::runtime::rex::remember(b["block_id"].as_str().unwrap_or_default(), None);
+            }
+        }
         unsafe {
             match prev_rex {
                 Some(v) => std::env::set_var("WH_REX", v),
