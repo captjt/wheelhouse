@@ -876,6 +876,10 @@ fn main() {
             }
             for a in items {
                 println!("{:<6} {:<9} {}", a["docket"].as_str().unwrap_or("-"), a["kind"].as_str().unwrap_or(""), a["text"].as_str().unwrap_or(""));
+                // A quarantined run's Inspect, Retry and Mark lost (§4.6).
+                for c in a["actions"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                    println!("{:<6} {:<9}   {c}", "", "");
+                }
             }
         }),
         Some(Cmd::Verify { docket, file }) => verify(docket.as_deref().map(normalize), file),

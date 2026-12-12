@@ -141,12 +141,66 @@ pub fn attention(core: &Core, states: &[std::sync::Arc<DocketState>]) -> Vec<Val
             push(5, "word", format!("Closed on your word: {why}"));
         }
     }
+    out.extend(quarantined(core, states).into_iter().map(|v| (1, v)));
     for (key, a) in &core.review.attention {
         let d = crate::review::docket_of(core, key);
         out.push((0, json!({ "docket": d, "title": key, "kind": "review", "text": format!("Review of {key}: {}", a.text), "at": null })));
     }
     out.sort_by_key(|(r, _)| *r);
     out.into_iter().map(|(_, v)| v).collect()
+}
+
+/// A quarantined attempt waits on its owner (docs/fleet-v2.md §4.6, V8):
+/// `{docket, kind: "quarantined", run, text, actions}`, one per attempt,
+/// with Inspect, Retry (a new attempt) and Mark lost as the commands that
+/// do them. The text says where it stalled (starting, or while uncertain)
+/// or, for a conflict, why it's quarantined.
+fn quarantined(core: &Core, states: &[std::sync::Arc<DocketState>]) -> Vec<Value> {
+    let held = match crate::control::api::quarantined(core.store.conn()) {
+        Ok(q) => q,
+        Err(e) => {
+            say!("runs: the quarantined attempts can't be read: {e:#}");
+            return Vec::new();
+        }
+    };
+    let mut out = Vec::new();
+    for (r, a) in held {
+        let Some(st) = states.iter().find(|s| s.id == r.docket) else { continue };
+        let (run, attempt) = (r.alias(), format!("{}.{}", r.alias(), a.n));
+        let text = match a.reason {
+            Some(crate::execution::codes::ReasonCode::Stalled) => {
+                let was = if stalled_uncertain(core, &r.docket, &r.run_id.hex(), a.n) { "while uncertain" } else { "starting" };
+                format!("{attempt} stalled {was}: inspect it, retry it, or mark it lost")
+            }
+            why => {
+                let why = why.map(|w| crate::control::store::word(&w).replace('_', " ")).unwrap_or_else(|| "contradictory evidence".into());
+                format!("{attempt} is quarantined ({why}): inspect it, retry it, or mark it lost")
+            }
+        };
+        out.push(json!({
+            "docket": r.docket, "title": st.title, "kind": "quarantined", "run": r.run_id.hex(), "text": text, "at": a.updated_at,
+            "actions": [format!("wh run show {run}"), format!("wh run retry {run} --supersede"), format!("wh run mark-lost {run} --reason TEXT")],
+        }));
+    }
+    out
+}
+
+/// Whether a stalled attempt was uncertain when it stalled: its last
+/// `run uncertain` came after its last `run reconciled` (A33 leaves
+/// Starting or Unknown, and only Unknown is entered with `uncertain`).
+fn stalled_uncertain(core: &Core, docket: &str, run: &str, n: u32) -> bool {
+    let Ok(entries) = core.store.entries(docket) else { return false };
+    entries
+        .iter()
+        .rev()
+        .filter_map(|s| s.entry().ok())
+        .filter(|e| e.kind == "observed" && e.data["what"] == "run" && e.data["run"] == run && e.data["attempt"].as_u64() == Some(n as u64))
+        .find_map(|e| match e.data["event"].as_str() {
+            Some("uncertain") => Some(true),
+            Some("reconciled") => Some(false),
+            _ => None,
+        })
+        .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -167,6 +221,49 @@ mod tests {
             blobs: vec![],
             replaces: None,
         }
+    }
+
+    /// V8, §4.6 (stalled.json): a quarantined attempt is an attention item
+    /// with its three actions, in `wh attention`'s list and the Inbox's;
+    /// it says it stalled while uncertain, or starting; it's gone once the
+    /// attempt is marked lost.
+    #[test]
+    fn a_quarantined_attempt_needs_its_owner() {
+        use crate::control::admit::tests::{core, registered};
+        use crate::control::api::tests::{quarantined, to_phase};
+        use crate::execution::codes::ReasonCode;
+        use crate::execution::transition::{Actor, Event};
+        let f: Value = serde_json::from_str(&std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/execution/v1/api/stalled.json")).unwrap()).unwrap();
+        let mut c = core();
+        let (acc, _) = quarantined(&mut c, "d799ea38df6c4621924c0e6580551bf0", "block:133");
+        let states = c.store.states().unwrap();
+        let items: Vec<Value> = attention(&c, &states).into_iter().filter(|a| a["kind"] == "quarantined").collect();
+        let mut want = f["steps"][1]["attention"].clone();
+        let alias = acc.alias.clone();
+        want["docket"] = json!(acc.docket);
+        want["run"] = json!(acc.run.hex());
+        want["text"] = json!(want["text"].as_str().unwrap().replace("D-61/r1", &alias));
+        want["actions"] = json!(want["actions"].as_array().unwrap().iter().map(|a| a.as_str().unwrap().replace("D-61/r1", &alias)).collect::<Vec<_>>());
+        let got = &items[0];
+        for k in ["docket", "kind", "run", "text", "actions"] {
+            assert_eq!(got[k], want[k], "{k}");
+        }
+        assert_eq!(items.len(), 1);
+
+        // Stalled while starting: registered, never started, then A33.
+        let mut c = core();
+        let (acc2, me2, _, _) = registered(&mut c, "e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1", "block:8");
+        to_phase(&mut c, me2, Event::Stalled, Actor::Control, ReasonCode::Stalled);
+        let states = c.store.states().unwrap();
+        let a = attention(&c, &states).into_iter().find(|a| a["kind"] == "quarantined").unwrap();
+        assert_eq!(a["text"], format!("{}.1 stalled starting: inspect it, retry it, or mark it lost", acc2.alias));
+        // A conflict says so.
+        let mut c = core();
+        let (acc3, me3, _, _) = registered(&mut c, "e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2", "block:9");
+        to_phase(&mut c, me3, Event::Conflict, Actor::Observer, ReasonCode::IdentityConflict);
+        let states = c.store.states().unwrap();
+        let a = attention(&c, &states).into_iter().find(|a| a["kind"] == "quarantined").unwrap();
+        assert_eq!(a["text"], format!("{}.1 is quarantined (identity conflict): inspect it, retry it, or mark it lost", acc3.alias));
     }
 
     #[test]
