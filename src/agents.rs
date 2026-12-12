@@ -1398,12 +1398,31 @@ fn claim_with(core: &mut Core, block: &str, session: &str, source: &str, here: O
         let signer = receipts();
         let end = TrackerEnd { why: ReasonCode::NewSession, receipts: signer.as_ref().map(|s| s as &dyn SignReceipt) };
         let docket = t.docket.clone();
-        core.commit(&[Who::Hub], |tx, s| {
+        let ends = |tx: &mut crate::store::Tx<'_>, s: &mut crate::hub::Signer<'_>| -> Result<()> {
             if let RunClaim::Ends(reason) = run {
                 agent_tx::release_only(tx, s, &docket, block, reason, end)?;
             }
+            Ok(())
+        };
+        let both = core.commit(&[Who::Hub], |tx, s| {
+            ends(tx, s)?;
+            // What waits for the docket (the end just queued behind earlier
+            // entries, V2) goes on the record first: the claim never
+            // overtakes it.
+            crate::control::record_outbox::drain_in(tx, s, &docket)?;
             agent_tx::claim_in(tx, s, &docket, block, session, source, &agent, matches!(run, RunClaim::Resume))
-        })?;
+        });
+        match both {
+            Ok(_) => {}
+            // The docket's pen is away: the attempt's end still commits, its
+            // entries waiting for the pen (V2). The claim is refused, as M0's
+            // is, and the next session's claims it once the pen is back.
+            Err(e) if matches!(run, RunClaim::Ends(_)) && matches!(e.downcast_ref::<crate::hub::Unwritable>(), Some(crate::hub::Unwritable::PenAway { .. })) => {
+                core.commit(&[Who::Hub], |tx, s| ends(tx, s))?;
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        }
     }
     if let Some(tt) = core.agents.by_block.get_mut(block) {
         tt.session = Some(session.to_string());

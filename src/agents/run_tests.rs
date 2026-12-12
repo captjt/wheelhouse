@@ -924,6 +924,65 @@ fn r2_t3_a_join_runs_pane_on_a_rex_host_waits_for_its_hosts_read() {
     assert_eq!(end_of(&core, a.attempt_ref()), (AttemptPhase::Ended, Some(Outcome::Exited), Some(ReasonCode::PaneClosed)));
 }
 
+/// T6: a new session's claim never overtakes what waits for its docket:
+/// the attempt's end, queued behind an entry already waiting, goes on the
+/// record with it, in order, and then the claim.
+#[test]
+fn r2_t6_a_new_sessions_claim_never_overtakes_what_waits() {
+    use crate::control::record_outbox::{self as ro, RunEntry};
+    let mut core = at::core();
+    let d = core.open(&Who::Owner, "Fix the retry test", json!({ "protocol": "none" })).unwrap();
+    shown(&mut core, "block:t6a", "api");
+    reconcile(&mut core, ["block:t6a".to_string()]);
+    hook_at(&mut core, "SessionStart", "block:t6a", json!({ "session_id": "s-1", "source": "startup" }));
+    join(&mut core, "block:t6a", &d, None).unwrap();
+    let (_, a, _) = join_run(&core, "block:t6a");
+    let other = crate::execution::ids::RunId(cs::new_id());
+    let waiting = RunEntry {
+        docket: &d,
+        kind: "release",
+        body: None,
+        data: json!({ "reason": "pane closed", "block": "block:t6z", "run": other.hex(), "attempt": 1 }),
+        blobs: Vec::new(),
+        run: other,
+        n: Some(1),
+    };
+    ro::queue(core.store.conn(), &waiting, "2026-12-12T21:40:05.010Z").unwrap();
+    let n = core.store.entries(&d).unwrap().len();
+    hook_at(&mut core, "SessionStart", "block:t6a", json!({ "session_id": "s-2", "source": "clear" }));
+    assert_eq!(end_of(&core, a.attempt_ref()).2, Some(ReasonCode::NewSession));
+    let tail: Vec<(String, Value)> = data_of(&core, &d)[n..].to_vec();
+    assert_eq!(tail.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["release", "release", "observed", "claim"]);
+    assert_eq!(tail[0].1["block"], "block:t6z", "what waited, first");
+    assert!(ro::queued(core.store.conn(), &d).unwrap().is_empty());
+}
+
+/// T6: a new session while the docket's pen is away still ends the
+/// attempt (A19t, its entries waiting for the pen, V2); the claim is
+/// refused, as M0's is. Before, the refused claim undid the end too.
+#[test]
+fn r2_t6_a_new_session_while_the_pen_is_away_still_ends_the_attempt() {
+    let dir = std::env::temp_dir().join(format!("wh-test-t6-pen-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _keep = crate::hub::TestDir(dir.clone());
+    let (mut core, _) = crate::hub::fleet_tests::mbp_with_studio(&dir);
+    at::enroll(&mut core);
+    let d = core.open(&Who::Owner, "Lent", json!({ "protocol": "none" })).unwrap();
+    shown(&mut core, "block:t6b", "api");
+    reconcile(&mut core, ["block:t6b".to_string()]);
+    hook_at(&mut core, "SessionStart", "block:t6b", json!({ "session_id": "s-1", "source": "startup" }));
+    join(&mut core, "block:t6b", &d, None).unwrap();
+    let (_, a, _) = join_run(&core, "block:t6b");
+    crate::hub::fleet_tests::pen_to_studio(&mut core, &d);
+    let n = core.store.entries(&d).unwrap().len();
+    assert!(hook(&mut core, "SessionStart", "claude-code", "block:t6b", &json!({ "session_id": "s-2", "source": "clear" })).is_err(), "the claim is refused, as M0's");
+    assert_eq!(end_of(&core, a.attempt_ref()), (AttemptPhase::Ended, Some(Outcome::Exited), Some(ReasonCode::NewSession)));
+    assert_eq!(core.store.entries(&d).unwrap().len(), n, "nothing on a record this Mac doesn't write");
+    let q = crate::control::record_outbox::queued(core.store.conn(), &d).unwrap();
+    assert_eq!(q.iter().map(|x| x.kind.as_str()).collect::<Vec<_>>(), ["release", "observed"]);
+}
+
 /// T7: a control row that doesn't read never keeps the hub from starting:
 /// `load` says it, skips it, and tracks every other run's pane.
 #[test]
