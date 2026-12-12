@@ -1,0 +1,356 @@
+//! Normalization (docs/fleet-v2.md §3.2): what a caller sent becomes the
+//! `RunSpec` that's digested and stored. Two inputs reach it: an owner's
+//! `RawRunSpec` (`POST /api/v1/runs`), and the legacy start body
+//! (`POST /api/agents/start`, `wh start`, the apps' Add an agent), which
+//! becomes a `RawRunSpec` first (vector A). It lives here, not in
+//! `src/execution/`, because it reads the filesystem and other modules'
+//! rules. `Ctx` is the submitting endpoint's, never the request's.
+//!
+//! A folder on this endpoint's worker is expanded and canonicalized here,
+//! before the accept transaction and outside the hub lock (S6), as
+//! `wh start` canonicalizes its `-C`: a path that can't be resolved is kept
+//! as it was written (absolute), and the worker's Prepare checks it.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+use super::accept::api_error;
+use crate::execution::codes::{ApiError, ErrorCode};
+use crate::execution::ids::WorkerId;
+use crate::execution::spec::{
+    AgentApp, AgentProfile, Placement, Priority, PromptSpec, RawAgent, RawPlacement, RawRunSpec, RawTarget, Resources, RoleKind, RunSpec, SPEC_VERSION, Target, WorkspaceSpec,
+};
+
+/// The submitting endpoint: its worker (none for a phone) and its home
+/// folder. Never read from the request.
+#[derive(Clone, Debug)]
+pub struct Ctx {
+    pub home: String,
+    pub worker: Option<WorkerId>,
+}
+
+impl Ctx {
+    /// This hub's own endpoint: the user's home, and its embedded worker.
+    pub fn here(worker: Option<WorkerId>) -> Self {
+        Ctx { home: crate::paths::home().to_string_lossy().into_owned(), worker }
+    }
+}
+
+/// The legacy start body (`POST /api/agents/start`): what `wh start` and
+/// the apps' Add an agent send, unchanged since M0.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Legacy {
+    #[serde(default)]
+    pub app: String,
+    #[serde(default)]
+    pub cwd: String,
+    #[serde(default)]
+    pub prompt: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    /// Work on this docket instead of opening a new one.
+    #[serde(default)]
+    pub docket: Option<String>,
+    /// Where: `local`, `herdr:<machine>` or `rex:<host>` (`crate::hosts`).
+    #[serde(default)]
+    pub host: Option<String>,
+}
+
+/// The legacy body as an owner's `RawRunSpec` (vector A): a new docket
+/// unless it names one; the agent role; the folder as written (`~` and an
+/// empty one mean the home folder); `local` pinned to this endpoint's
+/// worker, `rex:<h>` a basic placement. A Herdr host never gets here: the
+/// legacy path keeps it (§7.2).
+pub fn raw_of_legacy(b: &Legacy) -> RawRunSpec {
+    let target = match b.docket.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
+        Some(d) => RawTarget::Docket { docket: d.to_string() },
+        None => RawTarget::NewDocket,
+    };
+    let host = b.host.as_deref().map(str::trim).unwrap_or_default();
+    let placement = match host {
+        "" | "local" => RawPlacement::ThisDevice { requires: Vec::new() },
+        h => RawPlacement::Basic { host: h.to_string() },
+    };
+    let cwd = match b.cwd.trim() {
+        "" => "~".to_string(),
+        c => c.to_string(),
+    };
+    RawRunSpec {
+        v: SPEC_VERSION,
+        target,
+        role: crate::execution::spec::RoleSpec { kind: RoleKind::Agent, instance: None, label: None, round: None },
+        agent: RawAgent { app: b.app.clone(), model: None, effort: None },
+        prompt: b.prompt.as_ref().map(|p| PromptSpec { text: p.clone(), images: Vec::new() }),
+        workspace: WorkspaceSpec::Folder { path: cwd },
+        placement: Some(placement),
+        resources: None,
+        priority: None,
+        title: b.title.clone(),
+    }
+}
+
+/// The legacy body, normalized: `raw_of_legacy`, then `spec`.
+#[allow(clippy::result_large_err)] // The API's own error body (§3.5).
+pub fn legacy(b: &Legacy, ctx: &Ctx) -> Result<RunSpec, ApiError> {
+    spec(raw_of_legacy(b), ctx)
+}
+
+fn invalid(message: impl Into<String>) -> ApiError {
+    api_error(ErrorCode::InvalidSpec, message)
+}
+
+/// §3.2's rules, in its order. Every refusal is `invalid_spec`, but a
+/// version this build doesn't know (`unsupported_version`).
+#[allow(clippy::result_large_err)] // The API's own error body (§3.5).
+pub fn spec(raw: RawRunSpec, ctx: &Ctx) -> Result<RunSpec, ApiError> {
+    if raw.v != SPEC_VERSION {
+        return Err(api_error(ErrorCode::UnsupportedVersion, format!("This hub knows run spec version {SPEC_VERSION}, not {}.", raw.v)));
+    }
+    let target = match raw.target {
+        RawTarget::Docket { docket } => Target::Docket { docket: docket_id(&docket)? },
+        RawTarget::NewDocket => Target::NewDocket,
+    };
+    let agent = AgentProfile { app: app(&raw.agent.app)?, model: trimmed(raw.agent.model), effort: trimmed(raw.agent.effort) };
+    let prompt = raw.prompt.and_then(|p| {
+        let text = p.text.trim().to_string();
+        (!text.is_empty() || !p.images.is_empty()).then_some(PromptSpec { text, images: p.images })
+    });
+    let title = trimmed(raw.title);
+    if title.is_some() && target != Target::NewDocket {
+        return Err(invalid("A title is for a new docket only: the docket you named has its own."));
+    }
+    let placement = placement(raw.placement, ctx)?;
+    let workspace = workspace(raw.workspace, &placement, ctx)?;
+    let resources = match raw.resources {
+        None => Resources { slots: 1 },
+        Some(Resources { slots: 0 }) => return Err(invalid("A run takes at least one slot.")),
+        Some(r) => r,
+    };
+    let role = raw.role;
+    match (role.kind, role.instance.as_deref().map(str::trim)) {
+        (RoleKind::Agent, Some(_)) => return Err(invalid("An agent's run has no role instance: each one is its own.")),
+        (RoleKind::Agent, None) => {}
+        (_, None | Some("")) => return Err(invalid("A reviewer's, checker's, builder's or helper's run names its role instance.")),
+        _ => {}
+    }
+    let priority = raw.priority.unwrap_or(if role.kind == RoleKind::Agent { Priority::Interactive } else { Priority::Normal });
+    Ok(RunSpec { v: SPEC_VERSION, target, role, agent, prompt, workspace, placement, resources, priority, title })
+}
+
+/// Trimmed, upper-cased (as `wh`'s docket names are), and a docket ID: a
+/// fleet's (`D-12`) or a workspace's (`ACME-4`).
+#[allow(clippy::result_large_err)]
+fn docket_id(d: &str) -> Result<String, ApiError> {
+    let id = d.trim().to_ascii_uppercase();
+    if crate::fleet::DocketId::parse(&id).is_some_and(|x| x.n >= 1) { Ok(id) } else { Err(invalid(format!("{:?} isn't a docket.", d.trim()))) }
+}
+
+/// The app names `start::program` takes, as `AgentApp`.
+#[allow(clippy::result_large_err)]
+fn app(a: &str) -> Result<AgentApp, ApiError> {
+    match a.trim() {
+        "" | "claude" | "claude-code" => Ok(AgentApp::ClaudeCode),
+        "codex" => Ok(AgentApp::Codex),
+        "agy" | "antigravity" => Ok(AgentApp::Agy),
+        "pi" => Ok(AgentApp::Pi),
+        other => Err(invalid(format!("Wheelhouse starts Claude Code, Codex, Antigravity or Pi, not {other}."))),
+    }
+}
+
+fn trimmed(s: Option<String>) -> Option<String> {
+    s.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// Trimmed, lower-cased, deduplicated, empty strings dropped.
+fn requires(r: Vec<String>) -> BTreeSet<String> {
+    r.into_iter().map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()).collect()
+}
+
+#[allow(clippy::result_large_err)]
+fn placement(p: Option<RawPlacement>, ctx: &Ctx) -> Result<Placement, ApiError> {
+    Ok(match p {
+        None => Placement::Auto { requires: BTreeSet::new() },
+        Some(RawPlacement::Auto { requires: r }) => Placement::Auto { requires: requires(r) },
+        Some(RawPlacement::Pin { worker, requires: r }) => Placement::Pin { worker, requires: requires(r) },
+        Some(RawPlacement::Pool { pool, requires: r }) => Placement::Pool { pool: pool.trim().to_string(), requires: requires(r) },
+        Some(RawPlacement::ThisDevice { requires: r }) => match ctx.worker {
+            Some(worker) => Placement::Pin { worker, requires: requires(r) },
+            None => return Err(invalid("This device has no worker to run an agent on: pick a worker, or let Wheelhouse place it.")),
+        },
+        Some(RawPlacement::Basic { host }) => match crate::hosts::Host::parse(&host) {
+            Ok(h @ crate::hosts::Host::Rex(_)) => Placement::Basic { host: h.id() },
+            Ok(crate::hosts::Host::Local) => match ctx.worker {
+                Some(worker) => Placement::Pin { worker, requires: BTreeSet::new() },
+                None => return Err(invalid("This device has no worker to run an agent on.")),
+            },
+            Ok(crate::hosts::Host::Herdr(_)) => return Err(invalid("Fleet v2 runs agents in Rex only.")),
+            Err(e) => return Err(invalid(format!("{e:#}."))),
+        },
+    })
+}
+
+/// A folder on this endpoint's worker: `~` expanded with `Ctx.home`, then
+/// canonicalized there; one that doesn't resolve is kept as written, and
+/// the worker's Prepare checks it. On another worker or a basic host it must
+/// be absolute already: that machine validates it. A repo is `owner/name`.
+#[allow(clippy::result_large_err)]
+fn workspace(w: WorkspaceSpec, placement: &Placement, ctx: &Ctx) -> Result<WorkspaceSpec, ApiError> {
+    match w {
+        WorkspaceSpec::Folder { path } => {
+            let path = path.trim();
+            let here = matches!(placement, Placement::Pin { worker, .. } if Some(*worker) == ctx.worker) || matches!(placement, Placement::Auto { .. } if ctx.worker.is_some());
+            let expanded = if here { expand(path, &ctx.home) } else { path.to_string() };
+            if !expanded.starts_with('/') {
+                return Err(invalid(format!("{path:?} isn't an absolute folder.")));
+            }
+            let path = if here { std::fs::canonicalize(&expanded).map(|p| p.to_string_lossy().into_owned()).unwrap_or(expanded) } else { expanded };
+            Ok(WorkspaceSpec::Folder { path })
+        }
+        WorkspaceSpec::Git { repo, base, head, mode, lineage } => {
+            let repo = repo.trim().to_string();
+            if !repo.contains('/') || !crate::memory::valid_repo(&repo) {
+                return Err(invalid(format!("{repo:?} isn't a repo's owner/name.")));
+            }
+            Ok(WorkspaceSpec::Git { repo, base, head, mode, lineage: trimmed(lineage) })
+        }
+    }
+}
+
+fn expand(path: &str, home: &str) -> String {
+    match path {
+        "~" => home.to_string(),
+        p if p.starts_with("~/") => format!("{}{}", home.trim_end_matches('/'), &p[1..]),
+        p => p.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::execution::digest::{canonical, spec_digest};
+    use serde_json::Value;
+
+    fn vectors() -> Value {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/execution/v1/digest-vectors.json");
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    fn ctx(v: &Value) -> Ctx {
+        Ctx { home: v["home"].as_str().unwrap().into(), worker: Some(WorkerId::parse(v["worker"].as_str().unwrap()).unwrap()) }
+    }
+
+    /// §3.2's vectors are the oracle: the legacy body (A) and a loosely
+    /// spelled owner spec (B) each normalize to the fixture's spec, its
+    /// canonical bytes and its digest.
+    #[test]
+    fn the_digest_vectors_normalize_to_their_specs() {
+        let f = vectors();
+        for v in f["vectors"].as_array().unwrap() {
+            let name = v["name"].as_str().unwrap();
+            let ctx = ctx(&v["raw"]["ctx"]);
+            let got = match v["raw"]["kind"].as_str().unwrap() {
+                "legacy_start" => legacy(&serde_json::from_value(v["raw"]["body"].clone()).unwrap(), &ctx),
+                "raw_run_spec" => spec(serde_json::from_value(v["raw"]["body"].clone()).unwrap(), &ctx),
+                k => panic!("{name}: {k}"),
+            }
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            let want: RunSpec = serde_json::from_value(v["normalized"].clone()).unwrap();
+            assert_eq!(got, want, "{name}");
+            assert_eq!(canonical(&got), v["canonical"].as_str().unwrap(), "{name}");
+            assert_eq!(spec_digest(&got).as_str(), v["digest"].as_str().unwrap(), "{name}");
+        }
+    }
+
+    /// The fixture's five refusals, each with its code: a decode failure is
+    /// `malformed`, every rule `invalid_spec` or `unsupported_version`.
+    #[test]
+    fn the_refused_vectors_are_refused_with_their_codes() {
+        let f = vectors();
+        let ctx = ctx(&f["vectors"][0]["raw"]["ctx"]);
+        for r in f["refused"].as_array().unwrap() {
+            let name = r["name"].as_str().unwrap();
+            let want: ErrorCode = serde_json::from_value(r["code"].clone()).unwrap();
+            let got = match serde_json::from_value::<RawRunSpec>(r["raw"].clone()) {
+                Err(_) => ErrorCode::Malformed,
+                Ok(raw) => spec(raw, &ctx).expect_err(name).code,
+            };
+            assert_eq!(got, want, "{name}");
+        }
+    }
+
+    /// The rules beyond the vectors, one by one.
+    #[test]
+    fn each_rule_of_section_3_2() {
+        let w = WorkerId::parse("5f0c2a9be1d84f7aa0c3e6d1b2f49a77").unwrap();
+        let tmp = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-normalize-{}", crate::control::store::new_id().short())));
+        std::fs::create_dir_all(tmp.join("git/api")).unwrap();
+        let home = tmp.to_string_lossy().into_owned();
+        let ctx = Ctx { home: home.clone(), worker: Some(w) };
+        let body = |f: &dyn Fn(&mut Legacy)| {
+            let mut b = Legacy { app: "claude".into(), cwd: "~/git/api".into(), prompt: Some("Fix it".into()), ..Default::default() };
+            f(&mut b);
+            b
+        };
+        // A folder here is canonicalized (the temp folder's /private on macOS).
+        let real = std::fs::canonicalize(tmp.join("git/api")).unwrap().to_string_lossy().into_owned();
+        let s = legacy(&body(&|_| {}), &ctx).unwrap();
+        assert_eq!(s.workspace, WorkspaceSpec::Folder { path: real.clone() });
+        assert_eq!(s.placement, Placement::Pin { worker: w, requires: BTreeSet::new() });
+        // `~` alone and an empty folder are the home folder.
+        let home_real = std::fs::canonicalize(&home).unwrap().to_string_lossy().into_owned();
+        for cwd in ["", "~"] {
+            assert_eq!(legacy(&body(&|b| b.cwd = cwd.into()), &ctx).unwrap().workspace, WorkspaceSpec::Folder { path: home_real.clone() });
+        }
+        // A relative folder is refused.
+        assert_eq!(legacy(&body(&|b| b.cwd = "git/api".into()), &ctx).unwrap_err().code, ErrorCode::InvalidSpec);
+        // A docket is trimmed and upper-cased; anything else isn't one.
+        let s = legacy(&body(&|b| b.docket = Some(" d-12 ".into())), &ctx).unwrap();
+        assert_eq!(s.target, Target::Docket { docket: "D-12".into() });
+        assert_eq!(legacy(&body(&|b| b.docket = Some("../etc".into())), &ctx).unwrap_err().code, ErrorCode::InvalidSpec);
+        // A title, only for a new docket; an empty one is none.
+        assert_eq!(legacy(&body(&|b| b.title = Some("  ".into())), &ctx).unwrap().title, None);
+        assert_eq!(legacy(&body(&|b| b.title = Some(" Speed ".into())), &ctx).unwrap().title.as_deref(), Some("Speed"));
+        let both = body(&|b| {
+            b.docket = Some("D-12".into());
+            b.title = Some("x".into());
+        });
+        assert_eq!(legacy(&both, &ctx).unwrap_err().code, ErrorCode::InvalidSpec);
+        // An empty prompt is none.
+        assert_eq!(legacy(&body(&|b| b.prompt = Some(" \n".into())), &ctx).unwrap().prompt, None);
+        // Each app by each of its names.
+        for (a, want) in [("", AgentApp::ClaudeCode), ("claude-code", AgentApp::ClaudeCode), ("antigravity", AgentApp::Agy), ("codex", AgentApp::Codex), ("pi", AgentApp::Pi)] {
+            assert_eq!(legacy(&body(&|b| b.app = a.into()), &ctx).unwrap().agent.app, want, "{a}");
+        }
+        // `rex:<h>` is a basic placement; its folder must be absolute there.
+        let s = legacy(
+            &body(&|b| {
+                b.host = Some("rex:mini".into());
+                b.cwd = "/Users/you/git/api".into();
+            }),
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(s.placement, Placement::Basic { host: "rex:mini".into() });
+        assert_eq!(s.workspace, WorkspaceSpec::Folder { path: "/Users/you/git/api".into() }, "never resolved here");
+        assert_eq!(legacy(&body(&|b| b.host = Some("rex:mini".into())), &ctx).unwrap_err().code, ErrorCode::InvalidSpec, "~ isn't that host's");
+        // A phone has no worker: "this device" is refused.
+        let phone = Ctx { home: home.clone(), worker: None };
+        assert_eq!(legacy(&body(&|_| {}), &phone).unwrap_err().code, ErrorCode::InvalidSpec);
+        // An owner's spec: requires sets trimmed and lower-cased, priority by role.
+        let raw: RawRunSpec = serde_json::from_value(serde_json::json!({
+            "v": 1, "target": {"kind": "new_docket"}, "role": {"kind": "helper", "instance": "x"}, "agent": {"app": "pi"},
+            "workspace": {"kind": "folder", "path": "/abs"}, "placement": {"mode": "pool", "pool": " yard ", "requires": ["A", " a", ""]}
+        }))
+        .unwrap();
+        let s = spec(raw, &ctx).unwrap();
+        assert_eq!(s.placement, Placement::Pool { pool: "yard".into(), requires: ["a".to_string()].into() });
+        assert_eq!(s.priority, Priority::Normal);
+        // A Herdr host as a basic placement is refused: Fleet v2 is Rex only.
+        let raw: RawRunSpec = serde_json::from_value(serde_json::json!({
+            "v": 1, "target": {"kind": "new_docket"}, "role": {"kind": "agent"}, "agent": {"app": ""},
+            "workspace": {"kind": "folder", "path": "/abs"}, "placement": {"mode": "basic", "host": "herdr:dgx"}
+        }))
+        .unwrap();
+        assert!(spec(raw, &ctx).unwrap_err().message.contains("Rex only"));
+    }
+}
