@@ -160,6 +160,9 @@ pub struct Runs {
     /// The embedded worker's link registered on this boot: until it has,
     /// starts take the legacy path (D1-3).
     linked: bool,
+    /// Basic creates whose outcome was unknown (A31u): their route answers
+    /// as M0 did (502), even once the pane turned up and joined (A31a).
+    uncertain: std::collections::HashSet<RunId>,
 }
 
 impl Runs {
@@ -204,6 +207,15 @@ impl Runs {
 
     pub(crate) fn set_why(&mut self, run: RunId, why: String) {
         self.why.insert(run, why);
+    }
+
+    pub(crate) fn set_uncertain(&mut self, run: RunId) {
+        self.uncertain.insert(run);
+    }
+
+    /// Whether the basic create of `run` had an unknown outcome, said once.
+    pub fn take_uncertain(&mut self, run: RunId) -> bool {
+        self.uncertain.remove(&run)
     }
 
     pub(crate) fn push_basic(&mut self, a: AttemptRef) {

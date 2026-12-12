@@ -658,6 +658,7 @@ fn answer(
     bound: crate::control::dispatch::Bound,
 ) -> std::result::Result<Value, Answer> {
     use crate::control::dispatch::{self, Bound};
+    let uncertain = core.runs.take_uncertain(acc.run);
     let bound = match bound {
         Bound::Running { .. } => match dispatch::bound_now(core.store.conn(), acc.run) {
             Ok(Some(now)) => now,
@@ -666,6 +667,12 @@ fn answer(
                 _ => Bound::Unknown { reason: crate::execution::codes::ReasonCode::Other },
             },
         },
+        other => other,
+    };
+    // A basic create whose outcome was unknown is answered as M0 answered
+    // it, even when its pane turned up and joined at once (A31u, then A31a).
+    let bound = match bound {
+        Bound::Running { .. } if uncertain => Bound::Unknown { reason: crate::execution::codes::ReasonCode::CreateUnknown },
         other => other,
     };
     let ids = |mut v: Value| {
@@ -1070,8 +1077,8 @@ fn settle_basic(shared: &Shared, p: &Basic, opened: Result<crate::runtime::Creat
             let note = format!("Its agent may have started: {e:#}. Look for the pane {place} before starting another, and close {docket} if there's none.");
             let data = json!({ "start": "unknown", "pane": place, "name": p.pane, "host": p.host.id(), "runtime": "rex", "app": p.app, "cwd": p.shown, "prompt": p.prompt });
             let res = core.commit(&[Who::Hub], |tx, s| {
-                let (Some(run), Some(a)) = (cs::run(tx.conn(), p.attempt.run)?, cs::attempt(tx.conn(), p.attempt)?) else { return Ok(()) };
-                let Ok(step) = tr::step(&a.attempt(), &Event::BasicUnknown, Actor::Control) else { return Ok(()) };
+                let (Some(run), Some(a)) = (cs::run(tx.conn(), p.attempt.run)?, cs::attempt(tx.conn(), p.attempt)?) else { return Ok(false) };
+                let Ok(step) = tr::step(&a.attempt(), &Event::BasicUnknown, Actor::Control) else { return Ok(false) };
                 // The pane it may have: its name and its host's Rex, no block
                 // yet. The tracker fills it in when it adopts it (A31a, V1).
                 named(tx.conn(), &a, None)?;
@@ -1083,10 +1090,16 @@ fn settle_basic(shared: &Shared, p: &Basic, opened: Result<crate::runtime::Creat
                         record_outbox::RunEntry { docket, kind: "note", body: Some(note.clone()), data: data.clone(), blobs: Vec::new(), run: run.run_id, n: Some(a.n) },
                     )?;
                 }
-                Ok(())
+                Ok(step.edge == Edge::A31u)
             });
             match res {
-                Ok(_) => agents::take_unknown_on(&mut core, docket),
+                Ok((uncertain, _)) => {
+                    // Answered as M0 answered it, whatever its pane does next.
+                    if uncertain {
+                        core.runs.set_uncertain(p.attempt.run);
+                    }
+                    agents::take_unknown_on(&mut core, docket);
+                }
                 Err(x) => say!("{docket}: its agent may have started in {place}, and it couldn't be noted: {x:#}"),
             }
             core.runs.set_why(p.attempt.run, format!("{e:#}"));
@@ -1858,6 +1871,22 @@ mod tests {
             let mut core = shared.lock();
             let e = answer(&mut core, &acc, RequestId(crate::control::store::new_id()), &Host::Local, "claude", START_WAIT, bound).unwrap_err();
             assert_eq!((e.status, e.body["code"].as_str()), (400, Some("canceled_by_owner")), "{}", e.body);
+        }
+
+        /// hosts-e2e's late reply: a basic create whose outcome was unknown
+        /// (A31u) is answered 502 as M0 answered it, even when its pane was
+        /// already followed and joined in the same hold (A31a, M1-D2's).
+        #[test]
+        fn an_unknown_create_whose_pane_joined_is_still_502() {
+            let mut core = crate::control::admit::tests::core();
+            let (acc, _, _) = crate::control::admit::tests::running(&mut core, "d799ea38df6c4621924c0e6580551bf0", "block:91");
+            let bound = dispatch::bound_now(core.store.conn(), acc.run).unwrap().unwrap();
+            core.runs.set_uncertain(acc.run);
+            core.runs.set_why(acc.run, "rex new: the reply was lost".into());
+            let e = answer(&mut core, &acc, RequestId(crate::control::store::new_id()), &Host::Local, "claude", START_WAIT, bound).unwrap_err();
+            assert_eq!((e.status, e.body["code"].as_str()), (502, Some("outcome_unknown")), "{}", e.body);
+            assert!(e.body["error"].as_str().unwrap().contains("stays open: its agent may have started"), "{}", e.body);
+            assert!(!core.runs.take_uncertain(acc.run), "said once");
         }
 
         /// D1-7: a start still waiting when the time's up says why, when a
