@@ -650,11 +650,15 @@ pub(crate) async fn request_within(
             Ok(ids(json!({ "block": created.block_id, "pane": format!("{SESSION}/{}", binding.label), "others": others, "attempt": binding.attempt.n })))
         }
         dispatch::Bound::Ended(end) => {
-            let why = core.runs.take_why(acc.run).unwrap_or_else(|| format!("its agent didn't start ({})", crate::control::store::word(&end.reason).replace('_', " ")));
+            let why = core
+                .runs
+                .take_why(acc.run)
+                .or_else(|| worker_said(&core, acc.run))
+                .unwrap_or_else(|| format!("its agent didn't start ({})", crate::control::store::word(&end.reason).replace('_', " ")));
             Err(Answer { status: 400, body: ids(json!({ "error": why, "code": crate::control::store::word(&end.reason) })) })
         }
         dispatch::Bound::Unknown { .. } => {
-            let why = core.runs.take_why(acc.run).unwrap_or_else(|| "the runtime didn't say whether it opened the pane".into());
+            let why = core.runs.take_why(acc.run).or_else(|| worker_said(&core, acc.run)).unwrap_or_else(|| "the runtime didn't say whether it opened the pane".into());
             Err(unknown(format!("{} stays open: its agent may have started: {why}. Look before starting another: wh run show {}", acc.docket, acc.alias)))
         }
         dispatch::Bound::Waiting { status, .. } => Err(unknown(format!(
@@ -665,6 +669,24 @@ pub(crate) async fn request_within(
             acc.alias
         ))),
     }
+}
+
+/// What the worker last said of why the run's current attempt didn't start
+/// (Rex's own words for a create, as M0's answer gave them), if it did.
+fn worker_said(core: &crate::hub::Core, run: crate::execution::ids::RunId) -> Option<String> {
+    use crate::execution::wire::EventBody;
+    let c = core.store.conn();
+    let n = crate::control::store::run(c, run).ok()??.current_n?;
+    let mut st = c.prepare("SELECT bytes FROM exec_events WHERE stream = ?1 AND disposition = 'admitted' ORDER BY seq DESC").ok()?;
+    let rows = st.query_map([format!("attempt:{run}.{n}")], |r| r.get::<_, String>(0)).ok()?;
+    for bytes in rows.flatten() {
+        match serde_json::from_str::<EventBody>(&bytes) {
+            Ok(EventBody::NotCreated { why, .. } | EventBody::CreateUncertain { why, .. }) => return Some(why),
+            Ok(EventBody::PrepareFailed { detail, .. }) => return Some(detail),
+            _ => {}
+        }
+    }
+    None
 }
 
 /// `admits`, with the control plane's codes (§7.2's refusals): this hub

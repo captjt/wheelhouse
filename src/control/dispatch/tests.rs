@@ -263,6 +263,24 @@ async fn a_start_runs_the_real_wrapper_and_claims_once() {
     assert_eq!(kinds(&h.shared.lock(), &d).iter().filter(|k| *k == "claim").count(), 1);
 }
 
+/// A local start whose pane Rex won't make ends not started (A8a, then
+/// A8), and the route answers 400 with Rex's own words, as M0 did; the
+/// docket made for it is dropped, the reason first.
+#[tokio::test]
+async fn a_start_rex_wont_make_is_400_with_rexs_words() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let h = Scratch::new("notmade", json!({})).await;
+    h.world.edit(|v| v["fail_open"] = json!(true));
+    let (status, v) = h.post_start(json!({ "app": "claude", "cwd": h.work, "prompt": "Never made" }), None).await;
+    assert_eq!((status, v["code"].as_str()), (400, Some("not_created")), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("no Rex server is running"), "{v}");
+    let d = v["docket"].as_str().unwrap();
+    let core = h.shared.lock();
+    assert_eq!(core.store.state(d).unwrap().unwrap().status, "dropped");
+    let binds = cs::binds_of(core.store.conn(), AttemptRef { run: RunId::parse(v["run"].as_str().unwrap()).unwrap(), n: 1 }).unwrap();
+    assert_eq!(binds.iter().map(|b| b.spawn).collect::<Vec<_>>(), [1, 2], "one more spawn after a definite NotCreated (A8a), then the end (A8)");
+}
+
 /// The e2e suites' worlds don't run argvs: fake-rex plays the wrapper
 /// there (registers, is activated, execs through the worker's socket), so
 /// a scratch `wh serve` starts agents through its worker as a Mac does,
