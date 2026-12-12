@@ -40,6 +40,7 @@
     "body_bytes": "{\"run\":{\"run\":\"7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c\",\"alias\":\"D-57/r1\",\"docket\":\"D-57\",\"role\":{\"kind\":\"agent\"},\"spec_digest\":\"sha256:a4b08cf76bb7ac6416ee804bd00fe495fb8f5f01e58cab76627b818a7361949d\",\"desired\":\"run\",\"status\":\"queued\",\"revision\":1,\"created_at\":\"2026-12-12T18:04:11.120Z\",\"updated_at\":\"2026-12-12T18:04:11.120Z\"},\"request\":{\"id\":\"d799ea38df6c4621924c0e6580551bf0\",\"replayed\":false}}"
   },
   "then": {
+    "rows_note": "The *_final rows show the columns that matter here, not every column (V9).",
     "runtime_create_calls": 1,
     "exec_requests": [
       {
@@ -68,6 +69,7 @@
         "n": 1,
         "worker_id": "5f0c2a9be1d84f7aa0c3e6d1b2f49a77",
         "activation": "required",
+        "offer_id": "0f1e2d3c4b5a69788796a5b4c3d2e1f0",
         "phase": "running",
         "workspace_key": "folder:5f0c2a9be1d84f7aa0c3e6d1b2f49a77:/Users/you/git/api"
       }
