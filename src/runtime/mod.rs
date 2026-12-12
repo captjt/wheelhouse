@@ -592,7 +592,10 @@ impl Runtime {
     /// Open `argv` in a pane labelled `label`, in `cwd`, without taking
     /// focus: in the session `session` (an id), or a new session named
     /// `name` when it's `None`. `on`: another machine (Herdr) or server
-    /// (Rex) to open it on, none for this Mac.
+    /// (Rex) to open it on, none for this Mac. In Rex an error is a definite
+    /// "not created", unless it's [`MaybeCreated`] ([`maybe_created`]): then
+    /// the pane may be open. Naming it after it's made never fails the open.
+    /// Herdr's errors aren't told apart (Fleet v2 is Rex only).
     #[allow(clippy::too_many_arguments)]
     pub async fn open(&self, session: Option<&str>, name: &str, label: &str, cwd: &str, argv: &[String], place: Place<'_>, on: Option<&str>) -> Result<Created> {
         // An anchor in another runtime (the setting changed mid-task) can't
@@ -812,6 +815,27 @@ impl std::error::Error for MaybeTyped {}
 /// Whether an error from typing means don't type it again.
 pub fn pasted(e: &anyhow::Error) -> bool {
     e.downcast_ref::<PastedNoEnter>().is_some() || e.downcast_ref::<MaybeTyped>().is_some()
+}
+
+/// A call that makes a pane failed after it reached the runtime: it timed
+/// out, its reply didn't read, or the runtime failed without saying it
+/// refused first. The pane may be open, with its task, so it isn't opened
+/// again. A Rex open has three outcomes: created (its ids), not created
+/// (any other error), and this one, unknown.
+#[derive(Debug)]
+pub struct MaybeCreated(pub String);
+
+impl std::fmt::Display for MaybeCreated {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "it may have opened before the runtime failed ({}): look for its pane before starting it again", self.0)
+    }
+}
+
+impl std::error::Error for MaybeCreated {}
+
+/// Whether an error from opening a pane means it may be open anyway.
+pub fn maybe_created(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<MaybeCreated>().is_some()
 }
 
 #[cfg(test)]

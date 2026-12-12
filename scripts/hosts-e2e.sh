@@ -179,7 +179,7 @@ n0=$(state | jq '.dockets | length')
 set_studio_world() { until mkdir "$t/rex.json.lock" 2>/dev/null; do sleep 0.05; done; jq "$1" "$t/rex.json" >"$t/rex.tmp" && mv "$t/rex.tmp" "$t/rex.json"; rmdir "$t/rex.json.lock"; }
 set_studio_world '.hosts.studio.fail_open = true'
 r=$(curl -sS -H 'x-wheelhouse: 1' -H 'content-type: application/json' -w '\n%{http_code}' -X POST "$base/api/agents/start" -d '{"app": "claude-code", "host": "rex:studio", "cwd": "~/git/app", "prompt": "Never starts"}')
-[ "$(tail -1 <<<"$r")" = 400 ] && grep -q 'went away' <<<"$r" || fail "a failed start wasn't refused: $r"
+[ "$(tail -1 <<<"$r")" = 400 ] && grep -q 'no Rex server is running' <<<"$r" || fail "a failed start wasn't refused: $r"
 D_GONE=$(state | jq -r '[.dockets[] | select(.title == "Never starts")][0].id')
 [ -n "$D_GONE" ] && [ "$D_GONE" != null ] || fail "no docket for the failed start"
 api "$base/api/dockets/$D_GONE" | jq -e '.docket.status == "dropped" and ([.entries[] | select(.kind == "note") | .body] | any(startswith("Its agent didn'"'"'t start")))' >/dev/null ||
@@ -189,6 +189,62 @@ code_unknown=$(code -X POST "$base/api/agents/start" -d '{"app": "claude-code", 
 [ "$code_unknown" = 400 ] || fail "a host Wheelhouse doesn't follow wasn't refused: $code_unknown"
 [ "$(state | jq '.dockets | length')" = $((n0 + 1)) ] || fail "a refused start left a docket"
 ok "the start that failed on studio dropped its docket ($D_GONE), saying why; an unknown host refused before any docket"
+
+step "a start on a docket that's closed or on hold opens nothing, here or on studio"
+# Every pane in each Rex server's world, and the words each runs: a refused
+# start adds none, and its task goes nowhere.
+panes() { jq '[.. | objects | select(has("block_id"))] | length' "$t/rex.json"; }
+told() { grep -c "$1" "$t/rex.json" || true; }
+D_SHUT=$(api -X POST "$base/api/dockets" -d '{"title": "Shut already"}' | jq -r .docket)
+api -X POST "$base/api/dockets/$D_SHUT/set" -d '{"status": "done", "anyway": true}' >/dev/null || fail "closing $D_SHUT"
+D_HELD=$(api -X POST "$base/api/dockets" -d '{"title": "Held for now"}' | jq -r .docket)
+api -X POST "$base/api/dockets/$D_HELD/hold" -d '{"reason": "waiting on review"}' >/dev/null || fail "holding $D_HELD"
+p0=$(panes)
+for d in "$D_SHUT" "$D_HELD"; do
+  # A folder each host has: refused for the docket alone.
+  for hc in local:~/code/api rex:studio:~/git/app; do
+    h=${hc%:*} c=${hc##*:}
+    r=$(curl -sS -H 'x-wheelhouse: 1' -H 'content-type: application/json' -w '\n%{http_code}' -X POST "$base/api/agents/start" -d "{\"app\": \"claude-code\", \"host\": \"$h\", \"cwd\": \"$c\", \"docket\": \"$d\", \"prompt\": \"Refused task $d\"}")
+    [ "$(tail -1 <<<"$r")" = 400 ] || fail "a start on $d on $h wasn't refused: $r"
+    case $d in
+      "$D_SHUT") grep -q "$d is done: reopen it first" <<<"$r" || fail "the refusal on $h doesn't say $d is done: $r" ;;
+      *) grep -q "$d is on hold (waiting on review): resume it first" <<<"$r" || fail "the refusal on $h doesn't say $d is on hold: $r" ;;
+    esac
+  done
+done
+[ "$(panes)" = "$p0" ] || fail "a refused start opened a pane: $p0 -> $(panes) panes"
+[ "$(told "Refused task")" = 0 ] || fail "a refused start's task reached a pane"
+api "$base/api/dockets/$D_SHUT" | jq -e '.docket.status == "done" and (.docket.agents | length) == 0' >/dev/null || fail "$D_SHUT changed: $(api "$base/api/dockets/$D_SHUT" | jq -c '.docket | {status, agents}')"
+ok "$D_SHUT (done) and $D_HELD (on hold) refused on this Mac and studio: no pane, no task"
+
+step "a pane made but its reply lost, or unreadable: its docket stays open, marked unknown"
+for how in bad lost; do
+  set_studio_world ".hosts.studio.open_reply = \"$how\""
+  p0=$(panes)
+  r=$(curl -sS -H 'x-wheelhouse: 1' -H 'content-type: application/json' -w '\n%{http_code}' -X POST "$base/api/agents/start" -d "{\"app\": \"claude-code\", \"host\": \"rex:studio\", \"cwd\": \"~/git/app\", \"prompt\": \"Reply $how\"}")
+  set_studio_world 'del(.hosts.studio.open_reply)'
+  [ "$(tail -1 <<<"$r")" = 400 ] && grep -q 'stays open: its agent may have started' <<<"$r" || fail "an unknown start ($how) wasn't said: $r"
+  [ "$(panes)" = $((p0 + 1)) ] && [ "$(told "Reply $how")" = 1 ] || fail "the stand-in didn't make the pane ($how): $p0 -> $(panes)"
+  D_UNK=$(state | jq -r --arg t "Reply $how" '[.dockets[] | select(.title == $t)][0].id')
+  api "$base/api/dockets/$D_UNK" | jq -e '.docket.status != "dropped" and ([.entries[] | select(.kind == "note" and .data.start == "unknown")] | length) == 1' >/dev/null ||
+    fail "$D_UNK ($how) was dropped or not marked unknown: $(api "$base/api/dockets/$D_UNK" | jq -c '{s: .docket.status, n: [.entries[] | select(.kind == "note") | .body]}')"
+  api "$base/api/dockets/$D_UNK" | jq -e '[.entries[] | select(.kind == "note")][-1].body | test("Look for the pane wheelhouse/.* on rex:studio before starting another")' >/dev/null || fail "$D_UNK's note doesn't say where to look"
+  ok "reply $how: the pane was made once, $D_UNK stays open, its note says where to look"
+done
+
+step "a start whose caller gives up while Rex opens its pane still settles"
+set_studio_world '.hosts.studio.open_delay = 3'
+code_gone=$(curl -s -o /dev/null -m 1 -w '%{http_code}' -H 'x-wheelhouse: 1' -H 'content-type: application/json' -X POST "$base/api/agents/start" \
+  -d '{"app": "claude-code", "host": "rex:studio", "cwd": "~/git/app", "prompt": "Caller gave up"}' || true)
+[ "$code_gone" = 000 ] || fail "the caller didn't give up first: $code_gone"
+D_GAVE=$(state | jq -r '[.dockets[] | select(.title == "Caller gave up")][0].id')
+until_ "the start the caller gave up on ($D_GAVE) wasn't claimed" sh -c "curl -fsS -H 'x-wheelhouse: 1' $base/api/dockets/$D_GAVE | jq -e '[.entries[] | select(.kind == \"claim\")] | length == 1'"
+set_studio_world 'del(.hosts.studio.open_delay)'
+api "$base/api/dockets/$D_GAVE" | jq -e '([.entries[] | select(.kind == "claim")] | length) == 1 and .docket.agent.host == "rex:studio"' >/dev/null ||
+  fail "$D_GAVE isn't claimed on studio: $(api "$base/api/dockets/$D_GAVE" | jq -c '{s: .docket.status, k: [.entries[].kind]}')"
+[ "$(told "Caller gave up")" = 1 ] || fail "the pane wasn't made once"
+until_ "$D_GAVE's agent isn't followed" has --arg d "$D_GAVE" '.agents[] | select(.docket == $d and .host == "studio")'
+ok "$D_GAVE: the caller gave up after 1 s, and the start went on: one pane, claimed, followed"
 
 # --- A restart ------------------------------------------------------------------
 

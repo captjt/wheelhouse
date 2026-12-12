@@ -134,6 +134,13 @@ for path in "D-1/set" "D-1/intent" "D-1/hold"; do
   code=$(try -X POST "$(base studio)/api/dockets/$path" -d '{"title": "x", "text": "x", "reason": "x"}')
   [ "$code" -ge 400 ] || fail "the studio wrote $path: $code"
 done
+# Nor does it start an agent on its copy (T01): refused before its Rex is
+# asked for anything, so no pane opens there and the task goes nowhere.
+blocks() { jq '[.. | objects | select(has("block_id"))] | length' "$t/$1/rex.json"; }
+b0=$(blocks studio)
+code=$(try -X POST "$(base studio)/api/agents/start" -d "$(jq -nc --arg dir "$t/studio/code" '{cwd: $dir, docket: "D-1", prompt: "isolated test"}')")
+[ "$(blocks studio)" = "$b0" ] && ! grep -q "isolated test" "$t/studio/rex.json" || fail "a refused start on D-1 reached the studio's Rex: $b0 -> $(blocks studio) panes ($code)"
+[ "$code" = 400 ] && jq -e '.error | startswith("D-1 is written on mbp now, and this Mac holds a copy: start its agent on mbp")' "$t/body" >/dev/null || fail "a start on the studio's copy of D-1: $code $(cat "$t/body")"
 code=$(try -X POST "$(base studio)/api/dockets/D-1/note" -d '{"body": "from the studio"}')
 [ "$code" = 200 ] || fail "a live note to mbp: $code $(cat "$t/body")"
 # Written by mbp's hub, as told: never signed by mbp's owner key, whoever wrote it.
@@ -161,7 +168,7 @@ code=$(try -X POST "$(base studio)/api/dockets/D-1/note" -d '{"body": "while asl
 status studio | jq -e '.writes.by_outcome.sent >= 1 and .writes.by_outcome.asleep >= 1 and .writes.by_outcome.refused >= 1' >/dev/null || fail "the count: $(status studio | jq -c .writes)"
 db studio "SELECT count(*) FROM entries WHERE node = 'studio' AND docket LIKE 'D-%'" | grep -qx 0 || fail "the studio wrote a D- entry"
 start mbp || fail "mbp didn't start again"
-ok "sets refused, prompts and panes left to mbp, the note written by mbp, asleep said plainly; $(status studio | jq .writes.total) writes counted"
+ok "sets refused, an agent's start on D-1 refused with no pane, prompts and panes left to mbp, the note written by mbp, asleep said plainly; $(status studio | jq .writes.total) writes counted"
 
 step "the studio's agents from mbp: shown, refused until the studio takes answers, then the same guards, on the record with who"
 SD=$(api "$(base studio)/api/state" | jq -r '.agents[] | select(.block == "block:agent-1") | .docket')

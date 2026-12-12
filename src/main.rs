@@ -745,10 +745,13 @@ fn main() {
             } else {
                 ("claude-code", "Claude Code")
             };
-            client::json(
+            // Longer than Rex may take to open the pane (30 s), so its
+            // outcome is said here, not a timeout.
+            client::json_within(
                 "POST",
                 "/api/agents/start",
                 Some(&json!({ "app": app, "cwd": cwd, "prompt": prompt, "title": title, "docket": docket.as_deref().map(normalize), "host": host })),
+                std::time::Duration::from_secs(45),
             )
             .map(|v| {
                 let beside = match v["others"].as_u64().unwrap_or(0) {
@@ -1228,6 +1231,14 @@ fn pen(cmd: Option<PenCmd>, docket: Option<String>) -> Result<()> {
         let here: Vec<&str> = v["agents_here"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
         if !here.is_empty() {
             println!("Told {} that {d} isn't written here now: what they write on it is counted, not kept", here.join(", "));
+        }
+        match v["starting"].as_u64().unwrap_or(0) {
+            0 => {}
+            n => println!(
+                "{} starting on {d} here: said on {d}'s record. What {} on it here is counted, not kept",
+                if n == 1 { "An agent was".to_string() } else { format!("{n} agents were") },
+                if n == 1 { "it writes" } else { "they write" }
+            ),
         }
         if let Some(kept) = v["kept"].as_str() {
             println!("Its work went too ({}); the worktree here is kept as it was: {kept}", work_words(&v["work"]));

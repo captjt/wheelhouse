@@ -947,8 +947,10 @@ final class Store {
         var body: [String: Any] = ["app": app, "cwd": cwd, "prompt": prompt, "host": host]
         if let title, !title.isEmpty { body["title"] = title }
         if let docket { body["docket"] = docket }
-        // Another machine may be slow to answer: its folder is read there first.
-        guard let r = await act("/api/agents/start", body, slow: host != "local"), let id = r["docket"].str else { return nil }
+        // Patient: Rex may take up to 30 s to open the pane, and another
+        // machine reads its folder first. The hub settles the start either
+        // way; the app waits to say how it went.
+        guard let r = await act("/api/agents/start", body, slow: true), let id = r["docket"].str else { return nil }
         Where.remember(host: host, folder: cwd)
         let pane = r["pane"].text ?? id
         let others = r["others"].int ?? 0

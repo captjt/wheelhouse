@@ -14,8 +14,15 @@
 # "label", "blocks": [{"block_id", "label", "cwd", "process", "records": [...]}]}]}],
 # "previews": {"<item id>": "markdown"}, "home": "/Users/you", "restarts": 0,
 # "hosts": {"<label>": {"home", "sessions": [...]}}}. Adding to "restarts"
-# ends the event stream, as a server restart does; "fail_open": true makes
-# opening a session or a pane fail, as a server that goes away mid-start.
+# ends the event stream, as a server restart does. Errors are said as the
+# real CLI says them: an "Error: " line, and its exit status. Opening a
+# session or a pane: "fail_open": true refuses it before anything is made,
+# as a server that's gone does (exit 4); "open_reply": "bad" makes it and then answers with JSON
+# that doesn't read, and "lost" makes it and then fails, as a connection
+# that drops after the request went in; "open_delay": N waits N seconds
+# first (counting each wait in "opening"); and "fail_rename": N names a new
+# session's first pane after its program, as Rex does, and fails the next N
+# `block rename` calls.
 # Reads that fail alone, the rest answering: "fail_view" (a session's
 # session.view), "fail_status" (a pane's program_status) and "fail_process"
 # (a pane's process), each true for every one or a list of the session or
@@ -70,6 +77,25 @@ q() { # filter [jq args...]
 # Whether the read of `id` fails by this server's world: "KEY" true, or a list holding it.
 faulty() { # key id
   [ "$(q '($w[$k] // false) as $f | if $f == true then true elif ($f | type) == "array" then ($f | index($id)) != null else false end' --arg k "$1" --arg id "$2")" = true ]
+}
+
+# Before a pane opens: a server that's gone refuses, a slow one waits.
+before_open() {
+  if [ "$(q '$w.fail_open // false')" = true ]; then echo "Error: no Rex server is running at /tmp/rex.sock, and autostart is disabled" >&2; exit 4; fi
+  local delay
+  delay=$(q '$w.open_delay // 0')
+  if [ "$delay" != 0 ]; then
+    edit '.opening = ((.opening // 0) + 1)'
+    sleep "$delay"
+  fi
+}
+# Its reply, once it's open: as asked, or one that doesn't read, or none.
+open_reply() { # json
+  case "$(q '$w.open_reply // ""' | jq -r .)" in
+    bad) echo '{"session_id": "trunc' ;;
+    lost) echo 'Error: stream response "control-1" failed: connection lost' >&2; exit 1 ;;
+    *) printf '%s\n' "$1" ;;
+  esac
 }
 
 block() { # session block filter
@@ -131,14 +157,16 @@ case "${1:-}" in
       shift
     done
     [ "${1:-}" = -- ] && shift
-    # A server that goes away as the pane opens ("fail_open": true).
-    if [ "$(q '$w.fail_open // false')" = true ]; then echo "rex: the server went away" >&2; exit 1; fi
+    before_open
     n=$RANDOM
     sid="session:$name" wid="window:$label-$n" bid="block:$label-$n"
-    pane=$(pane_json "$bid" "$label" "$cwd" "$@")
+    # Named after its program until it's renamed, when renames fail.
+    first=$label
+    [ "$(q '$w.fail_rename // 0')" = 0 ] || first=claude
+    pane=$(pane_json "$bid" "$first" "$cwd" "$@")
     edit '.sessions += [{session_id: $s, label: $n, windows: [{window_id: $wi, label: $l, blocks: [$p]}]}]' \
       --arg s "$sid" --arg n "$name" --arg wi "$wid" --arg l "$label" --argjson p "$pane"
-    jq -nc --arg s "$sid" --arg wi "$wid" --arg b "$bid" '{session_id: $s, initial_windows: [{window_id: $wi, block_ids: [$b]}]}'
+    open_reply "$(jq -nc --arg s "$sid" --arg wi "$wid" --arg b "$bid" '{session_id: $s, initial_windows: [{window_id: $wi, block_ids: [$b]}]}')"
     ;;
   run)
     # run -s SESSION --label L -c CWD --focus=false --json [--split DIR -b ANCHOR] -- ARGV
@@ -149,8 +177,7 @@ case "${1:-}" in
       shift
     done
     [ "${1:-}" = -- ] && shift
-    # A server that goes away as the pane opens ("fail_open": true).
-    if [ "$(q '$w.fail_open // false')" = true ]; then echo "rex: the server went away" >&2; exit 1; fi
+    before_open
     n=$RANDOM
     bid="block:$label-$n"
     pane=$(pane_json "$bid" "$label" "$cwd" "$@")
@@ -164,7 +191,7 @@ case "${1:-}" in
       edit '(.sessions[] | select(.session_id == $s) | .windows) += [{window_id: $wi, label: $l, blocks: [$p]}]' \
         --arg s "$sid" --arg wi "$wid" --arg l "$label" --argjson p "$pane"
     fi
-    jq -nc --arg wi "$wid" --arg b "$bid" '{window_id: $wi, block_ids: [$b]}'
+    open_reply "$(jq -nc --arg wi "$wid" --arg b "$bid" '{window_id: $wi, block_ids: [$b]}')"
     ;;
   window)
     # window rename: the label was set when the window opened.
@@ -223,7 +250,12 @@ case "${1:-}" in
   block)
     case $2 in
       rename)
-        # block rename -s SESSION BLOCK NAME
+        # block rename -s SESSION BLOCK NAME: the next "fail_rename" fail.
+        if [ "$(q '$w.fail_rename // 0')" != 0 ]; then
+          edit '.fail_rename -= 1'
+          echo "Error: block rename: the pane isn't ready" >&2
+          exit 1
+        fi
         edit '(.sessions[] | select(.session_id == $s) | .windows[].blocks[] | select(.block_id == $b) | .label) = $l' \
           --arg s "$4" --arg b "$5" --arg l "$6"
         echo '{}'

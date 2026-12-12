@@ -6,6 +6,8 @@
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use crate::agents;
 use crate::hosts::Host;
@@ -33,13 +35,93 @@ fn expand(cwd: &str) -> String {
     }
 }
 
+/// Agents starting on each docket: admitted, their panes not on the record
+/// yet. A start holds its [`Ticket`] from the checks that admit it until
+/// its pane is on the record, or it ended without one. While one is held, a
+/// docket's pen moves only when forced (`fleet::pen`), so the checks still
+/// hold when the claim is written.
+#[derive(Clone, Default)]
+pub struct Starting(Arc<Mutex<HashMap<String, usize>>>);
+
+impl Starting {
+    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<String, usize>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// How many agents are starting on `docket` now.
+    pub fn on(&self, docket: &str) -> usize {
+        self.map().get(docket).copied().unwrap_or(0)
+    }
+
+    /// One more start on `docket`, until its ticket is dropped. Taken under
+    /// the hub's lock, with the checks that admitted it.
+    pub fn begin(&self, docket: &str) -> Ticket {
+        *self.map().entry(docket.to_string()).or_default() += 1;
+        Ticket { starting: self.clone(), docket: docket.to_string() }
+    }
+}
+
+/// One start in flight on a docket ([`Starting`]). Dropped, it's done,
+/// whatever became of it: a start cut short (its caller went away) too.
+pub struct Ticket {
+    starting: Starting,
+    docket: String,
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        let mut m = self.starting.map();
+        if let Some(n) = m.get_mut(&self.docket) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                m.remove(&self.docket);
+            }
+        }
+    }
+}
+
+/// Whether an agent may start on `docket`, checked before anything is done
+/// for it: this hub writes it (its own, or its pen is here; a shared one
+/// through its workspace), and it's open and not on hold.
+fn admits(core: &crate::hub::Core, docket: &str) -> Result<()> {
+    let st = core.store.state(docket)?.ok_or_else(|| anyhow::anyhow!("no docket {docket}"))?;
+    if let Some(why) = core.unwritable(docket) {
+        // A copy of another Mac's (never a shared one: its workspace orders it).
+        let shared = core.team.as_ref().is_some_and(|t| t.shares(docket) || t.aliases.contains_key(docket));
+        match core.pen_away(docket).filter(|_| !shared) {
+            Some(holder) => {
+                bail!("{docket} is written on {holder} now, and this Mac holds a copy: start its agent on {holder}, or ask {holder} for the pen first (wh pen ask {docket})")
+            }
+            None => bail!("{why}"),
+        }
+    }
+    if !st.is_open() {
+        bail!("{docket} is {}: reopen it first", st.status.replace('_', " "));
+    }
+    if let Some(h) = &st.hold {
+        bail!("{docket} is on hold ({h}): resume it first");
+    }
+    Ok(())
+}
+
 /// `docket`: an existing docket to work on, instead of a new one. It must be
 /// open; agents already on it stay, and this one joins them. `host`: where
 /// (crate::hosts), this Mac when `None`. On a Herdr machine it opens in
 /// Herdr, on a Rex host in Rex, whichever runtime new agents open in.
+///
+/// Everything that can refuse it is checked before the runtime is asked for
+/// anything, and checked again, under the same lock, as its ticket is taken
+/// ([`Starting`]). Its pane's opening in Rex then has three outcomes (`runtime::open`):
+/// created, and the pane goes on the record; not created, and a docket made
+/// for it is dropped; or unknown, and the docket stays open, saying so.
 pub async fn start(shared: &Shared, app: &str, cwd: &str, prompt: Option<&str>, title: Option<&str>, docket: Option<&str>, host: Option<&str>) -> Result<Value> {
     let (bin, app) = program(app)?;
     let host = crate::hosts::Host::parse(host.unwrap_or(""))?;
+    // An existing docket this Mac can't start an agent on: said before any
+    // call to a runtime (even one that only reads a folder elsewhere).
+    if let Some(d) = docket {
+        admits(&shared.lock(), d)?;
+    }
     // A Rex host its follower doesn't reach now: said at once, not after
     // `rex -S` gives up.
     if let Host::Rex(h) = &host {
@@ -67,7 +149,7 @@ pub async fn start(shared: &Shared, app: &str, cwd: &str, prompt: Option<&str>, 
         }
     };
     let prompt = prompt.map(str::trim).filter(|p| !p.is_empty());
-    let (docket, made, session, others, name, sent) = {
+    let (docket, made, ticket, session, others, name, sent) = {
         let mut core = shared.lock();
         let (t, src) = match (title.map(str::trim).filter(|t| !t.is_empty()), prompt.and_then(agents::title_from)) {
             (Some(t), _) => (t.to_string(), "person"),
@@ -76,18 +158,15 @@ pub async fn start(shared: &Shared, app: &str, cwd: &str, prompt: Option<&str>, 
         };
         let made = docket.is_none();
         let id = match docket {
+            // Checked again: it may have closed while the folder was found.
             Some(d) => {
-                let st = core.store.state(d)?.ok_or_else(|| anyhow::anyhow!("no docket {d}"))?;
-                if !st.is_open() {
-                    bail!("{d} is {}: reopen it first", st.status.replace('_', " "));
-                }
-                if let Some(h) = &st.hold {
-                    bail!("{d} is on hold ({h}): resume it first");
-                }
+                admits(&core, d)?;
                 d.to_string()
             }
             None => core.open(&Who::Owner, &t, json!({ "protocol": "agent", "title_source": src, "started": true }))?,
         };
+        // From here until its pane is on the record, its pen stays here.
+        let ticket = core.starting.begin(&id);
         let kind = runtime_for(&host);
         let session = core.mirror.sessions.values().find(|s| s.runtime == kind && s.label == SESSION && s.host.as_deref() == host_of_session(&host)).map(|s| s.session_id.clone());
         // Nothing below fails once a docket is made for this start, but the pane's opening.
@@ -105,12 +184,31 @@ pub async fn start(shared: &Shared, app: &str, cwd: &str, prompt: Option<&str>, 
                 Some(prompt_elsewhere(p, &id, &crate::hosts::host_name(remote), &brief))
             }
         };
-        (id, made, session, others, name, sent)
+        (id, made, ticket, session, others, name, sent)
     };
     // A runtime starts the agent from its own server, with its short login
     // PATH (`rex run` from Rex Server, `hc run` from herdr-core): no nvm,
     // pyenv or the rest `.zshrc` adds, so hooks that run `node` fail. It gets your shell's PATH, as Build's and Review's do.
-    let rt = runtime_for(&host).get();
+    // From here it runs as a task of its own: a caller that goes away (a
+    // client that gave up waiting) doesn't cut it short, so whatever the
+    // runtime did is settled on the record.
+    let started = Started { docket, made, app, host: host.id(), pane: name, shown, prompt: prompt.map(str::to_string), others };
+    let shared = shared.clone();
+    tokio::spawn(async move {
+        let opened = open(&host, bin, app, session.as_deref(), &started.pane, &cwd, sent.as_deref()).await;
+        settle(&shared, ticket, started, opened)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("the start stopped before it was settled: {e}"))?
+}
+
+/// Open `bin` (as `app`) in a new pane named `name` in the `wheelhouse`
+/// session on `host`, in `cwd`, with its first prompt `sent`.
+async fn open(host: &Host, bin: &str, app: &str, session: Option<&str>, name: &str, cwd: &str, sent: Option<&str>) -> Result<crate::runtime::Created> {
+    // A runtime starts the agent from its own server, with its short login
+    // PATH (`rex run` from Rex Server, `hc run` from herdr-core): no nvm,
+    // pyenv or the rest `.zshrc` adds, so hooks that run `node` fail. It gets your shell's PATH, as Build's and Review's do.
+    let rt = runtime_for(host).get();
     let opened = async {
         let mut argv = match host {
             Host::Local => {
@@ -133,20 +231,55 @@ pub async fn start(shared: &Shared, app: &str, cwd: &str, prompt: Option<&str>, 
             // Another machine: its own login shell's PATH, not this Mac's.
             _ => remote_argv(bin),
         };
-        if let Some(p) = &sent {
+        if let Some(p) = sent {
             argv.extend(prompt_args(app, p));
         }
-        rt.open(session.as_deref(), SESSION, &name, &cwd, &argv, crate::runtime::Place::Tab, host.on()).await
+        rt.open(session, SESSION, name, cwd, &argv, crate::runtime::Place::Tab, host.on()).await
     };
-    let created = match opened.await {
+    opened.await.map_err(|e| e.context(format!("starting {bin} in {} on {}", rt.kind().title(), crate::hosts::host_name(host))))
+}
+
+/// A start whose pane was asked for: what its settling needs.
+pub(crate) struct Started {
+    pub docket: String,
+    /// The docket was made for this start.
+    pub made: bool,
+    pub app: &'static str,
+    /// `Host::id`: `local`, `rex:studio`, `herdr:dgx`.
+    pub host: String,
+    /// The pane's name in the `wheelhouse` session.
+    pub pane: String,
+    /// Its folder, as the record shows it.
+    pub shown: String,
+    pub prompt: Option<String>,
+    pub others: usize,
+}
+
+/// What a start comes to, once the runtime answered (or didn't): its pane
+/// on the record, or the docket made for it dropped, or the docket kept
+/// with the outcome unknown. Its ticket ends here, with the hub's lock held.
+pub(crate) fn settle(shared: &Shared, ticket: Ticket, s: Started, opened: Result<crate::runtime::Created>) -> Result<Value> {
+    let docket = s.docket.as_str();
+    let place = format!("{SESSION}/{}{}", s.pane, if s.host == "local" { String::new() } else { format!(" on {}", s.host) });
+    let created = match opened {
         Ok(c) => c,
+        // The pane may be open, with its task: the docket stays, saying so,
+        // and nothing is opened again.
+        Err(e) if crate::runtime::maybe_created(&e) => {
+            let mut core = shared.lock();
+            let note = format!("Its agent may have started: {e:#}. Look for the pane {place} before starting another, and close {docket} if there's none.");
+            if let Err(x) = core.append(docket, "note", &Who::Hub, Some(note), json!({ "start": "unknown", "pane": place })) {
+                say!("{docket}: its agent may have started in {place}, and it couldn't be noted: {x:#}");
+            }
+            drop(ticket);
+            return Err(e.context(format!("{docket} stays open: its agent may have started")));
+        }
         Err(e) => {
-            let e = e.context(format!("starting {bin} in {} on {}", rt.kind().title(), crate::hosts::host_name(&host)));
             // A docket made for this start, with nothing on it: it goes, the reason first.
-            if made {
+            if s.made {
                 let mut core = shared.lock();
-                let note = core.append(&docket, "note", &Who::Hub, Some(format!("Its agent didn't start: {e:#}")), json!({}));
-                if let Err(x) = note.and_then(|_| core.append(&docket, "set", &Who::Hub, None, json!({ "status": "dropped" }))) {
+                let note = core.append(docket, "note", &Who::Hub, Some(format!("Its agent didn't start: {e:#}")), json!({}));
+                if let Err(x) = note.and_then(|_| core.append(docket, "set", &Who::Hub, None, json!({ "status": "dropped" }))) {
                     say!("{docket}: couldn't drop it after its start failed: {x:#}");
                 }
             }
@@ -154,22 +287,65 @@ pub async fn start(shared: &Shared, app: &str, cwd: &str, prompt: Option<&str>, 
         }
     };
     let mut core = shared.lock();
-    let agent = AgentRef { app: app.into(), host: host.id(), block: created.block_id.clone(), rex_session: SESSION.into(), pane: name.clone(), cwd: Some(shown) };
+    let agent =
+        AgentRef { app: s.app.into(), host: s.host.clone(), block: created.block_id.clone(), rex_session: SESSION.into(), pane: s.pane.clone(), cwd: Some(s.shown.clone()) };
     // The runtime may have shown the new pane to the mirror first, and it got a
-    // docket of its own: that one goes, and the pane is this docket's.
-    if let Some(other) = core.agents.by_block.get(&created.block_id).map(|t| t.docket.clone()).filter(|d| *d != docket) {
-        core.append(&other, "set", &Who::Hub, None, json!({ "status": "dropped" }))?;
-        core.append(&other, "release", &Who::Hub, None, json!({ "reason": format!("it's {docket}, started from Wheelhouse") }))?;
+    // docket of its own.
+    let other = core.agents.by_block.get(&created.block_id).map(|t| t.docket.clone()).filter(|d| d != docket);
+    // Checked again now it's open. Its pen can't have moved but by force
+    // (`fleet::pen` says so on the record first), and a shared docket's
+    // workspace may have stopped being followed: either way this Mac
+    // doesn't write it. The pane isn't put on it: it keeps a docket this
+    // Mac writes, the one the mirror made for it, now or once it's seen.
+    if let Some(why) = core.unwritable(docket) {
+        drop(ticket);
+        let kept = match &other {
+            Some(o) => format!("it stays on {o}, which this Mac writes"),
+            None => "it gets a docket of its own here once Wheelhouse sees it".to_string(),
+        };
+        say!("{docket}: its agent started in {place} ({}), but this Mac doesn't write {docket} now ({why}): {kept}", created.block_id);
+        bail!("{docket}'s agent started in {place}, but this Mac doesn't write {docket} now, so the agent isn't put on it: {kept}. {why}");
     }
-    agents::adopt(&mut core, &docket, &agent, prompt);
-    core.append(&docket, "claim", &Who::Hub, None, json!({ "source": "wheelhouse", "agent": agent }))?;
-    if core.store.state(&docket)?.is_some_and(|s| s.status == "todo") {
-        core.append(&docket, "set", &Who::Hub, None, json!({ "status": "in_progress" }))?;
+    // The mirror's docket for it goes, and the pane is this docket's.
+    if let Some(other) = other {
+        let gone = core.append(&other, "set", &Who::Hub, None, json!({ "status": "dropped" }));
+        if let Err(e) = gone.and_then(|_| core.append(&other, "release", &Who::Hub, None, json!({ "reason": format!("it's {docket}, started from Wheelhouse") }))) {
+            say!("{other}: couldn't drop it for {docket}'s new pane {}: {e:#}", created.block_id);
+        }
     }
-    if let Some(p) = prompt {
-        core.append(&docket, "note", &Who::Owner, Some(p.to_string()), json!({ "via": "prompt", "from": "wheelhouse", "block": created.block_id }))?;
+    // Followed here whatever comes next: it's open, with its task.
+    agents::adopt(&mut core, docket, &agent, s.prompt.as_deref());
+    // Closed or put on hold while it opened: it's still started, and the
+    // record says so.
+    let changed = core.store.state(docket).ok().flatten().and_then(|st| match &st.hold {
+        _ if !st.is_open() => Some(format!("was {} as it started", st.status.replace('_', " "))),
+        Some(h) => Some(format!("was put on hold ({h}) as it started")),
+        None => None,
+    });
+    core.append(docket, "claim", &Who::Hub, None, json!({ "source": "wheelhouse", "agent": agent }))
+        .with_context(|| format!("its agent started in {place}, but its claim on {docket} didn't go on the record"))?;
+    drop(ticket);
+    // On the record: what follows only adds to it.
+    let mut after = Vec::new();
+    if let Some(c) = &changed {
+        after.push(core.append(
+            docket,
+            "note",
+            &Who::Hub,
+            Some(format!("{docket} {c}: its agent is in {place}. Stop it if it shouldn't go on.")),
+            json!({ "block": created.block_id }),
+        ));
     }
-    Ok(json!({ "docket": docket, "block": created.block_id, "pane": format!("{SESSION}/{name}"), "others": others }))
+    if changed.is_none() && core.store.state(docket).ok().flatten().is_some_and(|st| st.status == "todo") {
+        after.push(core.append(docket, "set", &Who::Hub, None, json!({ "status": "in_progress" })));
+    }
+    if let Some(p) = &s.prompt {
+        after.push(core.append(docket, "note", &Who::Owner, Some(p.to_string()), json!({ "via": "prompt", "from": "wheelhouse", "block": created.block_id })));
+    }
+    for e in after.into_iter().filter_map(Result::err) {
+        say!("{docket}: its agent started in {place}, and this didn't go on the record: {e:#}");
+    }
+    Ok(json!({ "docket": docket, "block": created.block_id, "pane": format!("{SESSION}/{}", s.pane), "others": s.others }))
 }
 
 /// The first prompt for an agent on another machine, which has no `wh`:
@@ -421,5 +597,164 @@ mod tests {
         // `@src/x.rs …` would be a file to Pi, and a missing one at that.
         assert_eq!(prompt_args("pi", "@src/fold.rs is slow"), ["--", " @src/fold.rs is slow"]);
         assert_eq!(prompt_args("pi", "-v please"), ["--", "-v please"]);
+    }
+
+    fn started(docket: &str, made: bool) -> Started {
+        Started { docket: docket.into(), made, app: "claude-code", host: "local".into(), pane: docket.into(), shown: "~/code".into(), prompt: Some("Fix it".into()), others: 0 }
+    }
+
+    fn created(block: &str) -> crate::runtime::Created {
+        crate::runtime::Created { session_id: "session:wheelhouse".into(), window_id: None, block_id: block.into() }
+    }
+
+    fn kinds(core: &crate::hub::Core, d: &str) -> Vec<String> {
+        core.store.entries(d).unwrap().iter().map(|s| s.entry().unwrap().kind).collect()
+    }
+
+    /// What a start comes to once its runtime answered (T03): its pane on
+    /// the record, its docket dropped only when nothing was made, kept and
+    /// marked unknown when something may have been. Closed or put on hold
+    /// while it opened, it's still on the record, saying so. Each start's
+    /// ticket ends with it.
+    #[test]
+    fn a_start_keeps_whatever_its_runtime_may_have_made() {
+        let shared = Shared::new(crate::hub::test_core());
+        let open = |title: &str| {
+            let mut core = shared.lock();
+            let d = core.open(&Who::Owner, title, json!({ "protocol": "agent", "started": true })).unwrap();
+            let t = core.starting.begin(&d);
+            (d, t)
+        };
+
+        // Unknown: the docket stays open, saying so, and nothing's tracked.
+        let (d, t) = open("Maybe started");
+        let e = settle(&shared, t, started(&d, true), Err(crate::runtime::MaybeCreated("rex new: lost the connection".into()).into())).unwrap_err();
+        assert!(format!("{e:#}").starts_with(&format!("{d} stays open: its agent may have started")), "{e:#}");
+        {
+            let core = shared.lock();
+            let st = core.store.state(&d).unwrap().unwrap();
+            assert!(st.is_open() && st.agents.is_empty(), "{st:?}");
+            let note = core.store.entries(&d).unwrap().last().unwrap().entry().unwrap();
+            assert!(note.kind == "note" && note.data["start"] == "unknown" && note.body.as_deref().unwrap().contains(&format!("Look for the pane wheelhouse/{d}")), "{note:?}");
+            assert_eq!(core.starting.on(&d), 0);
+        }
+
+        // Not created: a docket made for it goes, saying why.
+        let (d, t) = open("Never started");
+        settle(&shared, t, started(&d, true), Err(anyhow::anyhow!("rex new: connection refused"))).unwrap_err();
+        {
+            let core = shared.lock();
+            assert_eq!(core.store.state(&d).unwrap().unwrap().status, "dropped");
+            assert_eq!(kinds(&core, &d), ["open", "note", "set"]);
+        }
+
+        // Created: claimed, in progress, its prompt kept, its pane followed.
+        let (d, t) = open("Started");
+        let v = settle(&shared, t, started(&d, true), Ok(created("block:3"))).unwrap();
+        assert_eq!(v["block"], "block:3");
+        {
+            let core = shared.lock();
+            let st = core.store.state(&d).unwrap().unwrap();
+            assert!(st.status == "in_progress" && st.agents_on().any(|a| a.agent.block == "block:3"), "{st:?}");
+            assert_eq!(core.agents.by_block["block:3"].docket, d);
+            assert_eq!(core.starting.on(&d), 0);
+        }
+
+        // Closed, or put on hold, while it opened: on the record all the same.
+        for (title, change, said) in [
+            ("Closed meanwhile", json!({ "status": "done" }), "was done as it started"),
+            ("Held meanwhile", json!({ "hold": "waiting on review" }), "was put on hold (waiting on review)"),
+        ] {
+            let (d, t) = open(title);
+            shared.lock().append(&d, "set", &Who::Owner, None, change).unwrap();
+            let b = format!("block:{title}");
+            settle(&shared, t, started(&d, false), Ok(created(&b))).unwrap();
+            let core = shared.lock();
+            let st = core.store.state(&d).unwrap().unwrap();
+            assert!(st.agents_on().any(|a| a.agent.block == b), "{title}: {st:?}");
+            assert!(if st.hold.is_some() { st.hold.as_deref() == Some("waiting on review") } else { st.status == "done" }, "{title}: left as it was set, {st:?}");
+            let notes: Vec<String> = core.store.entries(&d).unwrap().iter().filter_map(|s| s.entry().ok()).filter(|e| e.kind == "note").filter_map(|e| e.body).collect();
+            assert!(notes.iter().any(|n| n.contains(said) && n.contains(&format!("wheelhouse/{d}"))), "{title}: {notes:?}");
+        }
+
+        // A pane the mirror gave a docket of its own first: that one goes.
+        let (d, t) = open("Seen first");
+        let other = {
+            let mut core = shared.lock();
+            let o = core.open(&Who::Hub, "Claude Code in code", json!({ "protocol": "agent" })).unwrap();
+            crate::agents::adopt(
+                &mut core,
+                &o,
+                &AgentRef { app: "claude-code".into(), host: "local".into(), block: "block:6".into(), rex_session: SESSION.into(), pane: d.clone(), cwd: None },
+                None,
+            );
+            o
+        };
+        settle(&shared, t, started(&d, true), Ok(created("block:6"))).unwrap();
+        let core = shared.lock();
+        assert_eq!(core.store.state(&other).unwrap().unwrap().status, "dropped");
+        assert_eq!(core.agents.by_block["block:6"].docket, d);
+    }
+
+    /// A start runs to its end whatever its caller does (T03): a client
+    /// that gives up while Rex opens the pane (`wh start` after 15 s, the
+    /// Mac app after 20 s, before this round) doesn't cut it short. Its
+    /// pane is claimed on the record, its ticket ends, and an unknown
+    /// outcome is still noted. Against the stand-in Rex, on a Rex host (no
+    /// shell is asked for its PATH).
+    #[tokio::test]
+    async fn a_start_settles_after_its_caller_goes() {
+        let _env = crate::settings::ENV_LOCK.lock().await;
+        let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-start-gone-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let world = dir.0.join("world.json");
+        let host = "m0-gone";
+        let shared = Shared::new(crate::hub::test_core());
+        shared.lock().mirror.host_links.insert(host.into(), crate::mirror::Link { connected: true, error: None, installed: true });
+        let (prev_rex, prev_world) = (std::env::var_os("WH_REX"), std::env::var_os("WH_WORLD"));
+        unsafe {
+            std::env::set_var("WH_REX", std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/fake-rex"));
+            std::env::set_var("WH_WORLD", &world);
+        }
+        let mut out = Vec::new();
+        for reply in ["", "lost"] {
+            std::fs::write(&world, json!({ "sessions": [], "hosts": { host: { "sessions": [], "open_delay": 1, "open_reply": reply } } }).to_string()).unwrap();
+            let d = shared.lock().open(&Who::Owner, &format!("Gone early {reply}"), json!({})).unwrap();
+            let on = format!("rex:{host}");
+            let caller = start(&shared, "claude", "/tmp/m0-gone", Some("Fix it"), None, Some(&d), Some(&on));
+            let gave_up = tokio::time::timeout(std::time::Duration::from_millis(300), caller).await.is_err();
+            let mut settled = false;
+            for _ in 0..100 {
+                if shared.lock().starting.on(&d) == 0 {
+                    settled = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            out.push((reply, d, gave_up, settled));
+        }
+        unsafe {
+            match prev_rex {
+                Some(v) => std::env::set_var("WH_REX", v),
+                None => std::env::remove_var("WH_REX"),
+            }
+            match prev_world {
+                Some(v) => std::env::set_var("WH_WORLD", v),
+                None => std::env::remove_var("WH_WORLD"),
+            }
+        }
+        for (reply, d, gave_up, settled) in out {
+            assert!(gave_up && settled, "{reply}: the caller gave up ({gave_up}) and the start settled anyway ({settled})");
+            let core = shared.lock();
+            let st = core.store.state(&d).unwrap().unwrap();
+            let notes: Vec<String> = core.store.entries(&d).unwrap().iter().filter_map(|s| s.entry().ok()).filter(|e| e.kind == "note").filter_map(|e| e.body).collect();
+            if reply.is_empty() {
+                let a = st.agents_on().next().expect("its pane is claimed");
+                assert!(a.agent.host == format!("rex:{host}") && core.agents.by_block[&a.agent.block].docket == d, "{st:?}");
+            } else {
+                assert!(st.is_open() && st.agents.is_empty() && notes.iter().any(|n| n.starts_with("Its agent may have started")), "{reply}: {notes:?}");
+            }
+        }
     }
 }

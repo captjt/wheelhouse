@@ -732,10 +732,24 @@ async fn pen(State(shared): State<Shared>, Path(id): Path<String>, Json(req): Js
     let r = match req.action.as_str() {
         "give" => {
             // Agents at work on it here: refused, naming them, so the app
-            // can ask you to give it anyway (`force`).
+            // can ask you to give it anyway (`force`). Agents starting on
+            // it: refused, counting them (`starting`), for the same.
             let here = if req.force { Vec::new() } else { crate::fleet::pen::agents_here(&shared.lock(), &id) };
             match crate::fleet::pen::give(&shared, &id, req.to.as_deref(), req.force, req.without_work).await {
-                Err((s, m)) if s == StatusCode::CONFLICT && !here.is_empty() && m.contains("--force") => return Err((s, Json(json!({ "error": m, "agents": here })))),
+                Err((s, m)) if s == StatusCode::CONFLICT && m.contains("--force") => {
+                    let starting = shared.lock().starting.on(&id);
+                    if here.is_empty() && starting == 0 {
+                        return Err(fail(s, m));
+                    }
+                    let mut body = json!({ "error": m });
+                    if !here.is_empty() {
+                        body["agents"] = json!(here);
+                    }
+                    if starting > 0 {
+                        body["starting"] = json!(starting);
+                    }
+                    return Err((s, Json(body)));
+                }
                 r => r,
             }
         }

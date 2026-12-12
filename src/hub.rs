@@ -44,6 +44,11 @@ pub struct Core {
     /// Dockets whose work, its pen passed here, isn't taken in yet: each
     /// one's tries (`fleet::work::retry_pending`).
     pub work_tries: std::collections::HashMap<String, crate::fleet::work::Try>,
+    /// Agents starting on each docket: admitted, their panes not on the
+    /// record yet (`start::start`). A pen doesn't move from under one.
+    ///
+    /// Lock order: the hub lock first, then this one's, never the reverse.
+    pub starting: crate::start::Starting,
     /// Previews up now, by their tailnet port.
     pub previews: std::collections::BTreeMap<u16, crate::preview::Live>,
     /// The Review protocol's live state.
@@ -213,6 +218,7 @@ impl Core {
             linear_skipped: Default::default(),
             pen_skipped: Default::default(),
             work_tries: Default::default(),
+            starting: Default::default(),
             previews: Default::default(),
             review: Default::default(),
             build: Default::default(),
@@ -369,6 +375,34 @@ impl Core {
         docket != crate::fleet::roster::LOG && self.pen_away(docket).is_none()
     }
 
+    /// Why this hub can't write `docket` now, as `append` would refuse it,
+    /// or None: checked before anything is done for it that `append` can't
+    /// take back (an agent started on it, say). A shared docket is written
+    /// through its workspace, unless this hub stopped following it; any
+    /// other only by the Mac that holds its pen, and only one of this hub's
+    /// own, or one whose pen was passed here.
+    pub fn unwritable(&self, docket: &str) -> Option<String> {
+        let docket = self.team.as_ref().and_then(|t| t.aliases.get(docket)).map_or(docket, String::as_str);
+        if let Some(t) = self.team.as_ref().filter(|t| t.shares(docket)) {
+            return t.halted.get(docket).map(|why| format!("{docket} isn't followed: {why}"));
+        }
+        if docket == crate::fleet::roster::LOG {
+            return Some(format!("{docket} is the fleet's log, not a docket to work on"));
+        }
+        if let Some(holder) = self.pen_away(docket) {
+            return Some(away(docket, &holder));
+        }
+        (!self.owns_or_holds(docket)).then(|| format!("{docket} isn't one of this hub's dockets"))
+    }
+
+    /// This hub's own docket (its prefix's), or a fleet docket whose pen
+    /// was passed to it on the record (a pen is only ever passed on a
+    /// docket the receiver holds).
+    fn owns_or_holds(&self, docket: &str) -> bool {
+        let held = || self.store.state_arc(docket).ok().flatten().is_some_and(|st| st.pen.is_some());
+        self.fleet.owns(docket) || (crate::fleet::is_fleet(docket) && held())
+    }
+
     /// A `pen` this hub may write: by the hub, on a fleet docket, passing
     /// it to another live node of the fleet's, for a person's request. Who
     /// asked is said in `request`; the hub signs it.
@@ -463,15 +497,9 @@ impl Core {
             if moved && self.pen_skipped.insert(docket.to_string()) {
                 say!("fleet: {docket}'s pen is {holder}'s: what this Mac would write on it (its agents' turns, notes, claims) is counted and not kept (wh fleet)");
             }
-            anyhow::bail!(
-                "{docket} is written on {holder} now: this Mac holds a copy. A note for it goes to {holder} as a live call (wh note), when it's awake; or ask {holder} for the pen (wh pen ask {docket})"
-            );
+            anyhow::bail!("{}", away(docket, &holder));
         }
-        // This hub's own, or one whose pen it holds (passed to it on the
-        // record, so it's held here: a pen is only ever passed on a docket
-        // the receiver holds).
-        let held = || self.store.state_arc(docket).ok().flatten().is_some_and(|st| st.pen.is_some());
-        anyhow::ensure!(self.fleet.owns(docket) || (crate::fleet::is_fleet(docket) && held()), "{docket} isn't one of this hub's dockets");
+        anyhow::ensure!(self.owns_or_holds(docket), "{docket} isn't one of this hub's dockets");
         if kind == crate::record::fold::PEN {
             self.pen_ok(docket, who, &data)?;
         }
@@ -740,6 +768,13 @@ pub async fn run_live(shared: Shared) {
             let _ = events.send(json!({ "type": "live" }));
         }
     }
+}
+
+/// Why this hub doesn't write `docket`: `holder` does now.
+fn away(docket: &str, holder: &str) -> String {
+    format!(
+        "{docket} is written on {holder} now: this Mac holds a copy. A note for it goes to {holder} as a live call (wh note), when it's awake; or ask {holder} for the pen (wh pen ask {docket})"
+    )
 }
 
 #[cfg(test)]
@@ -3400,6 +3435,230 @@ mod fleet_tests {
 
     /// A hub on files in `dir`, as `wh serve` opens one: the identity
     /// `fleet::resolve` gives these settings and this store, or why not.
+    /// Two hubs in a fleet, mbp and studio, each serving its fleet routes
+    /// and knowing the other's, as passing pens; mbp serves every docket.
+    async fn live_pair(dm: &std::path::Path, ds: &std::path::Path) -> (Shared, Shared) {
+        use crate::fleet::roster::tests::{Log, key_data};
+        use crate::fleet::store as fs;
+        let mut mbp = hub(dm, Some("mbp"), Some("D")).unwrap();
+        let (mh, mo) = (mbp.keys.get_or_create("hub").unwrap().0.clone(), mbp.keys.get_or_create("owner").unwrap().0.clone());
+        let mut studio = hub(ds, Some("studio"), Some("S")).unwrap();
+        let (sh, so) = (studio.keys.get_or_create("hub").unwrap().0.clone(), studio.keys.get_or_create("owner").unwrap().0.clone());
+        let (mut log, _) = Log::fleet(&[("mbp", "owner", &mo), ("mbp", "hub", &mh)]);
+        log.push("node", serde_json::json!({ "node": "studio", "prefix": "S", "added_by": "root" })).unwrap();
+        let fid = log.roster.id.clone();
+        log.push("key", key_data(&fid, "studio", "hub", &sh)).unwrap();
+        log.push("key", key_data(&fid, "studio", "owner", &so)).unwrap();
+        mbp.link.roster = Some(log.roster.clone());
+        studio.link.roster = Some(log.roster.clone());
+        mbp.link.serve = vec!["*".into()];
+        let (mbp, studio) = (Shared::new(mbp), Shared::new(studio));
+        let mut at = std::collections::HashMap::new();
+        for (name, h) in [("mbp", &mbp), ("studio", &studio)] {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            at.insert(name, format!("http://{}", l.local_addr().unwrap()));
+            let app = crate::fleet::api::routes().with_state(h.clone());
+            tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        }
+        let peer = |node: &str, url: String| fs::Peer {
+            node: node.into(),
+            url,
+            journal_id: None,
+            cursor: 0,
+            hello: Some(serde_json::json!({ "pen": crate::fleet::pen::PEN })),
+            skew_ms: None,
+            last_ok: None,
+            last_error: None,
+        };
+        fs::peer_put(mbp.lock().store.conn(), &peer("studio", at["studio"].clone())).unwrap();
+        fs::peer_put(studio.lock().store.conn(), &peer("mbp", at["mbp"].clone())).unwrap();
+        (mbp, studio)
+    }
+
+    /// `from`'s entries that `to` takes in, as it follows it.
+    async fn follow(from: &Shared, to: &Shared, to_node: &str, from_node: &str) {
+        let wires = {
+            let core = from.lock();
+            let served = crate::fleet::link::served(&core).unwrap();
+            crate::fleet::store::changes(core.store.conn(), core.store.own(), 0, 500, |d| served.has_for(d, to_node)).unwrap().0
+        };
+        crate::fleet::follow::take(to, from_node, wires).await.unwrap();
+    }
+
+    /// A stand-in `rex` that keeps every call it gets, and makes nothing:
+    /// what a refused start must never reach (T01).
+    fn recorder(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        let log = dir.join("calls.log");
+        let bin = dir.join("runtime-recorder");
+        std::fs::write(
+            &bin,
+            format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >>'{}'\necho 'Error: no Rex server is running at /tmp/rex.sock, and autostart is disabled' >&2\nexit 4\n", log.display()),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (bin, log)
+    }
+
+    /// I04, T01: a start on a docket this hub holds only a copy of, or one
+    /// that's closed or on hold, is refused before any runtime call: no
+    /// pane, no task, and no start left in flight.
+    #[tokio::test]
+    async fn a_start_this_hub_cant_admit_reaches_no_runtime() {
+        let _env = crate::settings::ENV_LOCK.lock().await;
+        let (dm, ds, dr) = (scratch(), scratch(), scratch());
+        let (mbp, studio) = live_pair(&dm, &ds).await;
+        let d = mbp.lock().open(&Who::Owner, "mbp's", Value::Null).unwrap();
+        follow(&mbp, &studio, "studio", "mbp").await;
+        assert_eq!(studio.lock().pen_away(&d).as_deref(), Some("mbp"), "the studio holds a copy");
+        let (shut, held) = {
+            let mut core = studio.lock();
+            let shut = core.open(&Who::Owner, "Shut", Value::Null).unwrap();
+            core.append(&shut, "set", &Who::Owner, None, json!({ "status": "done" })).unwrap();
+            let held = core.open(&Who::Owner, "Held", Value::Null).unwrap();
+            core.append(&held, "set", &Who::Owner, None, json!({ "hold": "waiting on review" })).unwrap();
+            (shut, held)
+        };
+        let (bin, log) = recorder(&dr);
+        let prev: Vec<(&str, Option<std::ffi::OsString>)> = ["WH_REX", "WH_RUNTIME"].iter().map(|k| (*k, std::env::var_os(k))).collect();
+        unsafe {
+            std::env::set_var("WH_REX", &bin);
+            std::env::set_var("WH_RUNTIME", "rex");
+        }
+        let cwd = dr.to_string_lossy().to_string();
+        let mut refused = Vec::new();
+        for (docket, host) in [(&d, None), (&d, Some("rex:mini")), (&shut, None), (&held, None)] {
+            refused.push((docket.clone(), host, crate::start::start(&studio, "claude", &cwd, Some("isolated test"), None, Some(docket), host).await));
+        }
+        // The stand-in sees what does reach it: a pane opened directly.
+        let control =
+            crate::runtime::Kind::Rex.get().open(None, crate::start::SESSION, "control", &cwd, &["claude".into(), "control".into()], crate::runtime::Place::Tab, None).await;
+        unsafe {
+            for (k, v) in prev {
+                match v {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+        for (docket, host, r) in refused {
+            let e = format!("{:#}", r.expect_err("refused"));
+            let why = if docket == d {
+                "is written on mbp now, and this Mac holds a copy: start its agent on mbp"
+            } else if docket == shut {
+                "is done: reopen it first"
+            } else {
+                "is on hold (waiting on review)"
+            };
+            assert!(e.contains(why), "{docket} on {host:?}: {e}");
+            assert_eq!(studio.lock().starting.on(&docket), 0);
+        }
+        let calls = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(!calls.contains("isolated test"), "no task went out: {calls}");
+        let control = format!("{:#}", control.expect_err("the stand-in refuses"));
+        assert!(control.contains("no Rex server is running"), "{control}");
+        assert!(calls.lines().count() == 1 && calls.contains("new wheelhouse") && calls.contains("control"), "one call, the control's only: {calls}");
+        assert_eq!(studio.lock().store.entries(&d).unwrap().len(), mbp.lock().store.entries(&d).unwrap().len(), "nothing written on the copy");
+    }
+
+    /// T01: a docket's pen doesn't move from under an agent starting on it.
+    /// Given from here, or asked for from the other Mac, it's refused while
+    /// the start is in flight, saying so (and counting it, for the apps).
+    /// Forced, it goes, said on the record first; the start, once its pane
+    /// opens, leaves the pane on a docket this Mac writes (the one the
+    /// mirror made for it, when there's one) and says so.
+    #[tokio::test]
+    async fn a_pen_stays_while_an_agent_starts_on_its_docket() {
+        use crate::fleet::pen;
+        use axum::http::StatusCode;
+        let (dm, ds) = (scratch(), scratch());
+        let (mbp, studio) = live_pair(&dm, &ds).await;
+        let d = mbp.lock().open(&Who::Owner, "Starting", Value::Null).unwrap();
+        follow(&mbp, &studio, "studio", "mbp").await;
+        let pens = |h: &Shared| h.lock().store.entries(&d).unwrap().iter().filter(|s| s.entry().unwrap().kind == "pen").count();
+        let started = |prompt: Option<&str>| crate::start::Started {
+            docket: d.clone(),
+            made: false,
+            app: "claude-code",
+            host: "local".into(),
+            pane: d.clone(),
+            shown: "~/api".into(),
+            prompt: prompt.map(str::to_string),
+            others: 0,
+        };
+        let created = |b: &str| Ok(crate::runtime::Created { session_id: "session:wheelhouse".into(), window_id: None, block_id: b.into() });
+
+        // A start admitted on mbp, its pane opening: its ticket, as `start` takes it.
+        let ticket = mbp.lock().starting.begin(&d);
+        let (s, why) = pen::give(&mbp, &d, None, false, false).await.unwrap_err();
+        assert!(s == StatusCode::CONFLICT && why.contains(&format!("An agent is starting on {d} here")) && why.contains("--force"), "{s} {why}");
+        let (s, why) = pen::ask(&studio, &d).await.unwrap_err();
+        assert!(s == StatusCode::BAD_GATEWAY && why.contains(&format!("An agent is starting on {d} on mbp: ask again once it's done")), "{s} {why}");
+        assert!(mbp.lock().pen_away(&d).is_none() && pens(&mbp) == 0, "the pen stayed");
+        // The apps' refusal counts it, as it names agents at work, so a
+        // later app can offer to give it anyway.
+        {
+            use tower::ServiceExt;
+            let req = axum::http::Request::builder()
+                .method("POST")
+                .uri(format!("/api/dockets/{d}/pen"))
+                .header("host", "127.0.0.1:7500")
+                .header("x-wheelhouse", "1")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(r#"{"action": "give"}"#))
+                .unwrap();
+            let res = crate::server::router(mbp.clone()).oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::CONFLICT);
+            let v: Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap()).unwrap();
+            assert!(v["starting"] == 1 && v.get("agents").is_none() && v["error"].as_str().unwrap().contains("--force"), "{v}");
+        }
+
+        // Its pane on the record: the pen moves again.
+        let v = crate::start::settle(&mbp, ticket, started(None), created("block:first")).unwrap();
+        assert_eq!(v["block"], "block:first");
+        assert_eq!(mbp.lock().starting.on(&d), 0);
+        crate::agents::gone_for_good(&mut mbp.lock(), "block:first");
+
+        // Forced while two more start: on the record before the pen goes.
+        let ticket = mbp.lock().starting.begin(&d);
+        let ticket2 = mbp.lock().starting.begin(&d);
+        let v = pen::give(&mbp, &d, None, true, false).await.unwrap();
+        assert!(v["to"] == "studio" && v["starting"] == 2, "{v}");
+        let entries: Vec<crate::record::Entry> = mbp.lock().store.entries(&d).unwrap().iter().map(|s| s.entry().unwrap()).collect();
+        let (said, pen_entry) = (&entries[entries.len() - 2], &entries[entries.len() - 1]);
+        assert!(pen_entry.kind == "pen" && said.kind == "note" && said.data["starting"] == 2, "{said:?}");
+        assert!(said.body.as_deref().unwrap().contains("2 agents were starting on") && said.body.as_deref().unwrap().contains("counted, not kept"), "{said:?}");
+        let n = mbp.lock().store.entries(&d).unwrap().len();
+        // One pane opens after the mirror gave it a docket of its own: it
+        // stays there, a docket this Mac writes, and the start says so.
+        let mine = {
+            let mut core = mbp.lock();
+            let o = core.open(&Who::Hub, "Claude Code in api", json!({ "protocol": "agent" })).unwrap();
+            let a = crate::record::fold::AgentRef {
+                app: "claude-code".into(),
+                host: "local".into(),
+                block: "block:seen".into(),
+                rex_session: "wheelhouse".into(),
+                pane: d.clone(),
+                cwd: None,
+            };
+            crate::agents::adopt(&mut core, &o, &a, None);
+            o
+        };
+        let e = format!("{:#}", crate::start::settle(&mbp, ticket, started(Some("Fix it")), created("block:seen")).unwrap_err());
+        assert!(e.contains(&format!("{d}'s agent started in wheelhouse/{d}")) && e.contains(&format!("it stays on {mine}")) && e.contains("written on studio now"), "{e}");
+        // The other opens before the mirror sees it: it isn't put on the
+        // docket this Mac doesn't write, so the mirror gives it one.
+        let e = format!("{:#}", crate::start::settle(&mbp, ticket2, started(Some("Fix it")), created("block:late")).unwrap_err());
+        assert!(e.contains("it gets a docket of its own here once Wheelhouse sees it"), "{e}");
+        let core = mbp.lock();
+        assert_eq!(core.agents.by_block["block:seen"].docket, mine, "the pane keeps the docket this Mac writes");
+        assert!(core.store.state(&mine).unwrap().unwrap().is_open(), "{mine} isn't dropped");
+        assert!(!core.agents.by_block.contains_key("block:late"), "not followed on a docket this Mac doesn't write");
+        assert_eq!(core.store.entries(&d).unwrap().len(), n, "nothing written on a docket this Mac doesn't write");
+        assert_eq!(core.starting.on(&d), 0);
+    }
+
     fn hub(dir: &std::path::Path, node: Option<&str>, prefix: Option<&str>) -> Result<Core> {
         let store = Store::open(&dir.join("wheelhouse.db"))?;
         let s = crate::fleet::Settings { node: node.map(Into::into), prefix: prefix.map(Into::into), serve: Vec::new(), answer: Vec::new(), phone_origin: None };

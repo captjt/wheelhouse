@@ -103,6 +103,63 @@ fn rex_refused_before_paste(stderr: &str) -> bool {
         || lower.contains("simulated rex server down")
 }
 
+/// Whether a failed `rex new` or `rex run` definitely made nothing, read
+/// from Rex's own error line (`Error: …`, what the CLI prints last) and its
+/// exit status, never from other text a stray warning could carry:
+///
+/// - its words were refused as the CLI read them (exit 2, with its usage);
+/// - the server wasn't reached (exit 4: no server running there, an
+///   unknown host, a socket that isn't there or isn't the caller's);
+/// - the session to open it in isn't there (exit 3, `session target … not
+///   found`);
+/// - the server refused the call by a code that means it made nothing:
+///   Rex's create calls fail whole, closing anything they made first.
+///
+/// Anything else, `timeout` and `internal` among them, may have made the
+/// pane: unknown.
+fn rex_refused_create(status: Option<i32>, stderr: &str) -> bool {
+    let Some(line) = stderr.lines().find_map(|l| l.strip_prefix("Error: ")) else { return false };
+    if status == Some(2) && stderr.contains("\nUsage:\n") {
+        return true;
+    }
+    const UNREACHED: [&str; 5] = ["no Rex server is running", "connecting to Rex server", "permission denied connecting to", "no socket at this path", "no host has that label"];
+    if status == Some(4) && UNREACHED.iter().any(|p| line.contains(p)) {
+        return true;
+    }
+    if status == Some(3) && line.starts_with("session target ") && line.ends_with(" not found") {
+        return true;
+    }
+    let code = line.rsplit_once(" code=").map(|(_, c)| c.trim_end_matches(')'));
+    matches!(
+        code,
+        Some(
+            "bad_request"
+                | "not_found"
+                | "method_not_found"
+                | "session_not_found"
+                | "conflict"
+                | "not_supported"
+                | "refused"
+                | "client_unavailable"
+                | "too_large"
+                | "revision_too_low"
+        )
+    )
+}
+
+/// How long a call that makes a pane may take before its outcome is
+/// unknown: as long as any other Rex call.
+const CREATE_WAIT: Duration = Duration::from_secs(30);
+
+/// An id in the reply to a call that made a pane. One that's missing means
+/// the reply doesn't say what was made, not that nothing was.
+fn created_id(v: &Value, call: &str, what: &str) -> Result<String> {
+    match v.as_str().filter(|s| !s.is_empty()) {
+        Some(id) => Ok(id.to_string()),
+        None => Err(super::MaybeCreated(format!("{call}: its reply names no {what}")).into()),
+    }
+}
+
 impl Rex {
     pub fn on(server: Option<&str>) -> Self {
         Rex { server: server.map(str::to_string) }
@@ -246,37 +303,107 @@ impl Rex {
 
     /// Start `argv` in a new tab of a session, named `label`, in `cwd`,
     /// without taking focus. With no session id, make the session named
-    /// `name` first. (From rex-inbox.)
+    /// `name` first. (From rex-inbox.) Once Rex gives the new pane's ids,
+    /// it's created: naming it after that is cosmetic, and never fails the
+    /// start. A failure that may have come after the pane opened is
+    /// `MaybeCreated` (`create_json`).
     pub async fn start(&self, session: Option<&str>, name: &str, label: &str, cwd: &str, argv: &[&str]) -> Result<Created> {
-        let created = match session {
+        self.start_within(session, name, label, cwd, argv, CREATE_WAIT).await
+    }
+
+    async fn start_within(&self, session: Option<&str>, name: &str, label: &str, cwd: &str, argv: &[&str], wait: Duration) -> Result<Created> {
+        let (created, first) = match session {
             Some(sid) => {
                 let mut args = vec!["run", "-s", sid, "--label", label, "-c", cwd, "--focus=false", "--json", "--"];
                 args.extend_from_slice(argv);
-                let v = self.run_json(&args, None).await?;
-                Created {
-                    session_id: sid.to_string(),
-                    window_id: v["window_id"].as_str().map(str::to_string),
-                    block_id: v["block_ids"][0].as_str().context("rex run: no block")?.to_string(),
-                }
+                let v = self.create_json(&args, wait).await?;
+                (
+                    Created { session_id: sid.to_string(), window_id: v["window_id"].as_str().map(str::to_string), block_id: created_id(&v["block_ids"][0], "rex run", "pane")? },
+                    false,
+                )
             }
             None => {
                 let mut args = vec!["new", name, "-c", cwd, "--window", label, "--json", "--"];
                 args.extend_from_slice(argv);
-                let v = self.run_json(&args, None).await?;
+                let v = self.create_json(&args, wait).await?;
                 let w = &v["initial_windows"][0];
                 let c = Created {
-                    session_id: v["session_id"].as_str().context("rex new: no session")?.to_string(),
+                    session_id: created_id(&v["session_id"], "rex new", "session")?,
                     window_id: w["window_id"].as_str().map(str::to_string),
-                    block_id: w["block_ids"][0].as_str().context("rex new: no block")?.to_string(),
+                    block_id: created_id(&w["block_ids"][0], "rex new", "pane")?,
                 };
-                self.run(&["block", "rename", "-s", &c.session_id, &c.block_id, label], None).await?;
-                c
+                (c, true)
             }
         };
-        if let Some(w) = &created.window_id {
-            let _ = self.run(&["window", "rename", "-s", &created.session_id, w, label], None).await;
-        }
+        // Rex names a new session's first pane after its program: it's
+        // named as asked, so it's reached by that name, and its tab too.
+        self.name_later(&created, label, first);
         Ok(created)
+    }
+
+    /// Name a new pane's tab `label`, and the pane itself when it's a new
+    /// session's first (`block`), off the start's way: it's started once
+    /// Rex gave its ids, whatever its name. A pane's rename is tried again
+    /// twice, a little later, then it's said in the log and left as Rex
+    /// named it.
+    fn name_later(&self, c: &Created, label: &str, block: bool) {
+        if !block && c.window_id.is_none() {
+            return;
+        }
+        let (r, c, label) = (self.clone(), c.clone(), label.to_string());
+        tokio::spawn(async move {
+            if block {
+                let mut last = None;
+                for wait_ms in [0, 1000, 4000] {
+                    sleep(Duration::from_millis(wait_ms)).await;
+                    match r.rename_block(&c.session_id, &c.block_id, &label).await {
+                        Ok(()) => {
+                            last = None;
+                            break;
+                        }
+                        Err(e) if last.is_none() => {
+                            say!("rex: the new pane {} isn't named {label} yet: {e:#}", c.block_id);
+                            last = Some(e);
+                        }
+                        Err(e) => last = Some(e),
+                    }
+                }
+                if let Some(e) = last {
+                    say!("rex: left the new pane {} unnamed (it's still {label}'s): {e:#}", c.block_id);
+                }
+            }
+            if let Some(w) = &c.window_id {
+                let _ = r.run(&["window", "rename", "-s", &c.session_id, w, &label], None).await;
+            }
+        });
+    }
+
+    /// A call that makes a pane (`rex new`, `rex run`), and its reply.
+    /// Not created: the CLI didn't run, or Rex said it refused before
+    /// making anything (`rex_refused_create`). Once the request is in, a
+    /// timeout, a reply that doesn't read, or any other failure may come
+    /// after the pane opened: those are `MaybeCreated`, never a definite no.
+    async fn create_json(&self, args: &[&str], wait: Duration) -> Result<Value> {
+        // Said by the words before the program's (`--`): never its prompt.
+        let ours = args.iter().position(|a| *a == "--").map_or(args, |i| &args[..i]).join(" ");
+        let mut c = self.command(args);
+        c.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let child = c.spawn().with_context(|| format!("running {}", rex_bin().display()))?;
+        let out = match tokio::time::timeout(wait, child.wait_with_output()).await {
+            Ok(Ok(out)) => out,
+            Ok(Err(e)) => return Err(super::MaybeCreated(format!("rex {ours}: {e}")).into()),
+            Err(_) => return Err(super::MaybeCreated(format!("rex {ours} took over {}s", wait.as_secs_f32())).into()),
+        };
+        if !out.status.success() {
+            let err = super::redact_secrets(String::from_utf8_lossy(&out.stderr).trim());
+            if rex_refused_create(out.status.code(), &err) {
+                bail!("rex {ours}: {err}");
+            }
+            let detail = if err.is_empty() { format!("{}", out.status) } else { err };
+            return Err(super::MaybeCreated(format!("rex {ours}: {detail}")).into());
+        }
+        let reply = String::from_utf8_lossy(&out.stdout);
+        serde_json::from_str(reply.trim()).map_err(|e| super::MaybeCreated(format!("rex {ours}: its reply doesn't read ({e})")).into())
     }
 
     /// Start `argv` in an existing session: in a new tab named `label`, or
@@ -288,17 +415,11 @@ impl Rex {
         }
         args.push("--");
         args.extend(argv.iter().map(String::as_str));
-        let v = self.run_json(&args, None).await?;
-        let c = Created {
-            session_id: session.to_string(),
-            window_id: v["window_id"].as_str().map(str::to_string),
-            block_id: v["block_ids"][0].as_str().context("rex run: no block")?.to_string(),
-        };
-        if split.is_none()
-            && let Some(w) = &c.window_id
-        {
-            let _ = self.run(&["window", "rename", "-s", session, w, label], None).await;
-        }
+        let v = self.create_json(&args, CREATE_WAIT).await?;
+        let c = Created { session_id: session.to_string(), window_id: v["window_id"].as_str().map(str::to_string), block_id: created_id(&v["block_ids"][0], "rex run", "pane")? };
+        // A tab of its own is named after it; a split leaves its tab's name.
+        let tab = Created { window_id: c.window_id.clone().filter(|_| split.is_none()), ..c.clone() };
+        self.name_later(&tab, label, false);
         Ok(c)
     }
 
@@ -1855,5 +1976,116 @@ mod tests {
         remember("block:cov-a1", Some(host));
         assert_eq!(m.seen("block:cov-a1"), crate::mirror::Seen::Gone);
         assert!(m.current("block:cov-b1"));
+    }
+
+    /// Rex's own error lines, as its CLI prints them (`Error: …` and its
+    /// exit status, read from the real CLI with calls that make nothing):
+    /// only a refusal that made nothing is "not created".
+    #[test]
+    fn a_create_is_not_created_only_when_rex_says_it_refused() {
+        let no = |status: i32, err: &str| assert!(rex_refused_create(Some(status), err), "not created: {status} {err}");
+        let maybe = |status: i32, err: &str| assert!(!rex_refused_create(Some(status), err), "unknown: {status} {err}");
+        // Its words refused as the CLI read them.
+        no(2, "Error: unknown flag: --definitely-not-a-flag\n\nUsage:\n  rex new [LABEL] [-- COMMAND...] [flags]");
+        // No server reached: none running, an unknown host, a socket not there.
+        no(4, "Error: no Rex server is running at /tmp/rex.sock, and autostart is disabled");
+        no(4, "Error: REX_SERVER: no Rex server is running at /tmp/rex.sock, and autostart is disabled");
+        no(
+            4,
+            "Error: connecting to Rex server: probing https://nowhere: connecting to API control: failed to WebSocket dial: dial tcp: lookup nowhere: no such host\nprobing http://nowhere:7297: …",
+        );
+        // No session to open it in.
+        no(3, "Error: session target \"session:dead\" not found");
+        // The server refused it by a code that means nothing was made.
+        no(3, "Error: stream response \"control-1\" failed: netapi: no handler for method \"session.create\" (status=404 code=method_not_found)");
+        no(1, "Error: stream response \"control-1\" failed: too many sessions (status=409 code=conflict)");
+        // Anything else may have made it.
+        maybe(1, "Error: stream response \"control-1\" failed: connection lost");
+        maybe(1, "Error: stream response \"control-1\" failed: took too long (status=504 code=timeout)");
+        maybe(1, "Error: stream response \"control-1\" failed: oops (status=500 code=internal)");
+        maybe(1, "Error: stream response \"control-1\" failed: new (status=418 code=teapot)");
+        maybe(2, "Error: bad things");
+        maybe(4, "Error: lost the server after the request");
+        // Only Rex's own error line counts, never a warning before it.
+        maybe(1, "warning: connection refused earlier, retried\nError: stream response \"control-1\" failed: connection lost");
+        maybe(4, "no Rex server is running, said elsewhere");
+        maybe(1, "dial unix: connection refused");
+    }
+
+    /// A new pane's outcome (T03): created once Rex gives its ids, a rename
+    /// after that never undoing it; not created only when Rex refused
+    /// first; unknown when the reply is lost, doesn't read, names nothing,
+    /// or doesn't come in time.
+    #[tokio::test]
+    async fn a_new_pane_is_created_not_created_or_unknown() {
+        let _lock = crate::settings::ENV_LOCK.lock().await;
+        let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-rex-create-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let world = dir.0.join("world.json");
+        let fake_rex = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/fake-rex");
+        let script = |name: &str, body: &str| {
+            let p = dir.0.join(name);
+            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        let no_block = script("rex-no-block", r#"echo '{"session_id": "session:x", "initial_windows": [{"window_id": "window:x", "block_ids": []}]}'"#);
+        let hang = script("rex-hang", "sleep 5");
+        let (prev_rex, prev_world) = (std::env::var_os("WH_REX"), std::env::var_os("WH_WORLD"));
+        unsafe {
+            std::env::set_var("WH_REX", &fake_rex);
+            std::env::set_var("WH_WORLD", &world);
+        }
+        let panes = || -> usize {
+            let v: Value = serde_json::from_str(&std::fs::read_to_string(&world).unwrap()).unwrap();
+            v["sessions"].as_array().into_iter().flatten().flat_map(|s| s["windows"].as_array().into_iter().flatten()).map(|w| w["blocks"].as_array().map_or(0, Vec::len)).sum()
+        };
+        let open = |w: &str| {
+            std::fs::write(&world, w).unwrap();
+            async { Rex::default().start(None, "wheelhouse", "D-7", "/", &["claude", "--", "Fix it"]).await }
+        };
+        // Rex makes it, then won't name it yet: started, with its ids.
+        let made = open(r#"{"fail_rename": 1, "sessions": []}"#).await;
+        let made_panes = panes();
+        // Refused before anything was made: not created.
+        let refused = open(r#"{"fail_open": true, "sessions": []}"#).await;
+        let refused_panes = panes();
+        // Made, then a reply that doesn't read, or none: unknown.
+        let bad = open(r#"{"open_reply": "bad", "sessions": []}"#).await;
+        let bad_panes = panes();
+        let lost = open(r#"{"open_reply": "lost", "sessions": []}"#).await;
+        let lost_panes = panes();
+        // A reply that names no pane, and none in time: unknown.
+        unsafe { std::env::set_var("WH_REX", &no_block) };
+        let nameless = Rex::default().start(None, "wheelhouse", "D-7", "/", &["claude"]).await;
+        unsafe { std::env::set_var("WH_REX", &hang) };
+        let slow = Rex::default().start_within(Some("session:x"), "wheelhouse", "D-7", "/", &["claude"], Duration::from_millis(150)).await;
+        unsafe {
+            match prev_rex {
+                Some(v) => std::env::set_var("WH_REX", v),
+                None => std::env::remove_var("WH_REX"),
+            }
+            match prev_world {
+                Some(v) => std::env::set_var("WH_WORLD", v),
+                None => std::env::remove_var("WH_WORLD"),
+            }
+        }
+        let c = made.expect("a pane Rex made but couldn't name is started");
+        assert!(c.session_id == "session:wheelhouse" && c.block_id.starts_with("block:D-7-"), "{c:?}");
+        assert_eq!(made_panes, 1);
+        let e = refused.expect_err("refused");
+        assert!(!crate::runtime::maybe_created(&e), "a refusal before anything was made is a definite no: {e:#}");
+        assert_eq!(refused_panes, 0);
+        assert!(!format!("{e:#}").contains("Fix it"), "an error never carries the prompt: {e:#}");
+        for (what, r, n) in [("a reply that doesn't read", bad, bad_panes), ("a lost reply", lost, lost_panes)] {
+            let e = r.expect_err(what);
+            assert!(crate::runtime::maybe_created(&e), "{what} after the pane opened is unknown: {e:#}");
+            assert!(format!("{e:#}").contains("look for its pane"), "{e:#}");
+            assert_eq!(n, 1, "{what}: the pane opened");
+        }
+        assert!(crate::runtime::maybe_created(&nameless.expect_err("no pane named")));
+        assert!(crate::runtime::maybe_created(&slow.expect_err("too slow")));
     }
 }
