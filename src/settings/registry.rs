@@ -2862,10 +2862,9 @@ fn insert_path(root: &mut serde_json::Map<String, Value>, path: &[String], val: 
     }
 }
 
-/// The worker's settings (docs/fleet-v2.md §8.3, §8.8), from what
+/// The worker's two settings (docs/fleet-v2.md §8.3, §8.8), from what
 /// Settings set: `execution.register_deadline` and `execution.rex`, each
 /// its default when unset or not one this build takes.
-#[allow(dead_code)] // `worker::boot` reads it once its line lands (M1-E's report, Lines for other owners).
 pub fn worker_settings_from(set: &Value) -> (std::time::Duration, crate::worker::rex::RexSetting) {
     let value = |key: &str| {
         let s = REGISTRY.iter().find(|s| s.key == key).expect("a registered key");
@@ -2884,19 +2883,48 @@ pub fn worker_settings_from(set: &Value) -> (std::time::Duration, crate::worker:
     (deadline, rex)
 }
 
-/// `worker_settings_from` on settings.json as it is now.
-#[allow(dead_code)] // As above.
-pub fn worker_settings() -> (std::time::Duration, crate::worker::rex::RexSetting) {
-    worker_settings_from(&super::load().unwrap_or_default())
+/// What `worker::boot` runs with: `worker::Settings` with the register
+/// deadline Settings set, and how it drives Rex. Read once, at the hub's
+/// start (both settings say so).
+pub fn worker_settings(wrapper: std::path::PathBuf, socket: std::path::PathBuf) -> (crate::worker::Settings, crate::worker::rex::RexSetting) {
+    worker_settings_with(wrapper, socket, &super::load().unwrap_or_default())
+}
+
+/// `worker_settings` with what Settings set given.
+pub fn worker_settings_with(wrapper: std::path::PathBuf, socket: std::path::PathBuf, set: &Value) -> (crate::worker::Settings, crate::worker::rex::RexSetting) {
+    let (register_deadline, rex) = worker_settings_from(set);
+    let mut settings = crate::worker::Settings::new(wrapper, socket);
+    settings.register_deadline = register_deadline;
+    (settings, rex)
 }
 
 #[cfg(test)]
 mod tests {
+    /// E6 (review r1): `worker::boot` builds its settings through
+    /// `worker_settings`, so the two keys reach the worker. Boot itself
+    /// installs a process-wide worker, so this reads what it calls.
+    #[test]
+    fn the_worker_boots_with_its_settings() {
+        let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/worker/mod.rs")).unwrap();
+        let boot = &src[src.find("pub fn boot(").expect("worker::boot")..];
+        let boot = &boot[..boot.find("\n}\n").unwrap()];
+        assert!(boot.contains("crate::settings::registry::worker_settings("), "boot reads the settings:\n{boot}");
+        assert!(boot.contains("rex::RexAdapter::open(rex_setting)"), "and drives Rex as they say:\n{boot}");
+    }
+
     /// The worker's two keys (M1-C's report): their defaults are the
     /// contract's (60 s, the CLI); a value Settings saved is taken; one
     /// this build doesn't take is its default.
     #[test]
     fn the_workers_settings_have_the_contracts_defaults() {
+        // E6 (review r1): a changed deadline reaches `worker::Settings`, the
+        // rest as `Settings::new` makes them; unset, the contract's 60 s.
+        let (wrapper, socket) = (std::path::PathBuf::from("/x/wh"), std::path::PathBuf::from("/x/wh.sock"));
+        let (s, rex) = worker_settings_with(wrapper.clone(), socket.clone(), &json!({ "execution": { "register_deadline": 90, "rex": "cli" } }));
+        let plain = crate::worker::Settings::new(wrapper.clone(), socket.clone());
+        assert_eq!((s.register_deadline, rex), (std::time::Duration::from_secs(90), crate::worker::rex::RexSetting::Cli));
+        assert_eq!((s.activate_hold, s.gone_grace, s.tick, &s.wrapper, &s.socket), (plain.activate_hold, plain.gone_grace, plain.tick, &wrapper, &socket));
+        assert_eq!(worker_settings_with(wrapper, socket, &json!({})).0.register_deadline, std::time::Duration::from_secs(60));
         use crate::worker::rex::RexSetting;
         use std::time::Duration;
         assert_eq!(worker_settings_from(&json!({})), (Duration::from_secs(60), RexSetting::Cli));
