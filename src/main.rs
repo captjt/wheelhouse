@@ -2132,6 +2132,8 @@ fn show(d: &str) -> Result<()> {
     println!();
     let entries = v["entries"].as_array().map(Vec::as_slice).unwrap_or_default();
     let width = entries.iter().map(|e| who_wrote(e).chars().count()).max().unwrap_or(0).min(24);
+    // Run milestones are named by their run's alias (§6.5).
+    let aliases = diffs::run_aliases(entries.iter().map(|e| &e["data"]));
     for e in entries {
         let at = e["at"].as_str().unwrap_or_default();
         let hm = at.get(11..16).unwrap_or(at);
@@ -2141,6 +2143,7 @@ fn show(d: &str) -> Result<()> {
             Some("claim") => format!("session {} ({})", e["data"]["session"].as_str().unwrap_or("?"), e["data"]["source"].as_str().unwrap_or("?")),
             Some("release") => e["data"]["reason"].as_str().unwrap_or_default().to_string(),
             Some("observed") => match e["data"]["what"].as_str() {
+                Some("run") => diffs::run_label(&e["data"], e["data"]["run"].as_str().and_then(|r| aliases.get(r)).map(String::as_str)).unwrap_or_default(),
                 Some("linear") => {
                     let changed: Vec<&str> = e["data"]["changed"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
                     let i = &e["data"]["issue"];

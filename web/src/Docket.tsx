@@ -92,6 +92,7 @@ import { useToast } from "./ui";
 import { STATUSES, canStartAgent, startLabel, statusItems } from "./views";
 import { CheckOutput, VerifySection } from "./Verify";
 import { checkState, checkWord, independence, shortSha } from "./evidence";
+import { runAliases, runLine } from "./runs";
 import { IconAgents, IconPause, IconPlay } from "./icons";
 import { SubagentsSection } from "./Subagents";
 import { IconCode, IconDisplay } from "./icons";
@@ -2262,6 +2263,10 @@ function ActivityLine({
         );
       return sys(hubA, <>Linked {e.body}</>);
     case "observed":
+      if (data.what === "run") {
+        const line = runLine(data, runAliases(entries).get(data.run));
+        return line ? sys(hubA, <>{line}</>) : null;
+      }
       if (data.what === "listen")
         return sys(
           hubA,

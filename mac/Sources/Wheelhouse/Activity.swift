@@ -50,6 +50,32 @@ func line(_ bits: [Bit]) -> AttributedString {
 
 /// One entry, as the web app's activity feed shows it: a quiet line for what
 /// happened, a card for what someone said.
+/// A run milestone (`observed`, `what: "run"`) in one short line, as the
+/// hub's `diffs::run_label` writes it for `wh show` (docs/fleet-v2.md §6.5):
+/// "Run D-12/r2 requested", "Run D-12/r2 ended: exited". Named by the
+/// entry's alias, else its run ID's first 8; an attempt's own events name
+/// the attempt (D-12/r2.1). Nil for an entry that isn't one.
+func runLine(_ data: JSON, alias: String? = nil) -> String? {
+    guard data["what"].str == "run", let event = data["event"].str else { return nil }
+    guard let run = alias ?? data["alias"].str ?? data["run"].str.map({ String($0.prefix(8)) }) else { return nil }
+    let words = { (k: String) in data[k].str?.replacingOccurrences(of: "_", with: " ") }
+    let attempt = data["attempt"].int.map { "\(run).\($0)" } ?? run
+    let by = data["by"].str.map { ", by \($0)" } ?? ""
+    let why = words("reason").map { ": \($0)" } ?? ""
+    switch event {
+    case "requested": return "Run \(run) requested"
+    case "retried": return data["attempt"].int.map { "Run \(run) retried: attempt \($0)\(by)" } ?? "Run \(run) retried\(by)"
+    case "cancel-requested": return "Run \(run) cancel requested\(by)"
+    case "ended": return "Run \(run) ended: \(words("outcome") ?? "?")\(by)"
+    case "uncertain": return "Run \(attempt) uncertain\(why)"
+    case "reconciled": return "Run \(attempt) reconciled"
+    case "quarantined": return "Run \(attempt) quarantined\(why)"
+    case "suspended": return "Run \(attempt) suspended"
+    case "resumed": return "Run \(attempt) resumed"
+    default: return "Run \(run) \(event.replacingOccurrences(of: "_", with: " ").replacingOccurrences(of: "-", with: " "))"
+    }
+}
+
 struct ActivityRow: View {
     let e: Entry
     let d: Docket
@@ -251,6 +277,8 @@ struct ActivityRow: View {
         case "observed":
             switch data["what"].str {
             case "review" where data["source"].str == "wheelhouse": return .none
+            case "run":
+                return runLine(data).map { sys(.hub, [.t($0)]) } ?? .none
             case "listen":
                 return sys(.hub, [.t(e.body ?? "")], data["state"].str == "failed" ? "error" : nil)
             case "review-event":
