@@ -1,0 +1,109 @@
+{
+  "about": "M1. Cancel in the queue (R2), and cancel after activation with a late success (A20, A20a, A20b, A21; §4.4). Proves T12.",
+  "keys": {
+    "worker": "ed25519:03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8",
+    "seed": "bytes 0..31. Test only."
+  },
+  "in_queue": {
+    "given": {
+      "run": "1e2d3c4b5a69788796a5b4c3d2e1f0a9",
+      "alias": "D-58/r1",
+      "status": "queued",
+      "revision": 1
+    },
+    "request": {
+      "method": "POST",
+      "path": "/api/v1/runs/1e2d3c4b5a69788796a5b4c3d2e1f0a9/commands",
+      "body": {
+        "command_id": "1f2e3d4c5b6a79880a9b8c7d6e5f4a3b",
+        "action": "cancel",
+        "expected_revision": 1
+      }
+    },
+    "response": {
+      "status": 200,
+      "body": {
+        "run": {
+          "run": "1e2d3c4b5a69788796a5b4c3d2e1f0a9",
+          "alias": "D-58/r1",
+          "docket": "D-58",
+          "role": {
+            "kind": "agent"
+          },
+          "spec_digest": "sha256:a4b08cf76bb7ac6416ee804bd00fe495fb8f5f01e58cab76627b818a7361949d",
+          "desired": "cancel",
+          "status": "ended",
+          "revision": 2,
+          "outcome": "canceled",
+          "created_at": "2026-12-12T18:04:11.120Z",
+          "updated_at": "2026-12-12T18:04:11.120Z"
+        }
+      }
+    },
+    "then": {
+      "runtime_create_calls": 0,
+      "record": [
+        {
+          "kind": "observed",
+          "data": {
+            "what": "run",
+            "v": 1,
+            "event": "cancel-requested",
+            "run": "1e2d3c4b5a69788796a5b4c3d2e1f0a9",
+            "by": "you",
+            "reason": "canceled_by_owner"
+          }
+        },
+        {
+          "kind": "observed",
+          "data": {
+            "what": "run",
+            "v": 1,
+            "event": "ended",
+            "run": "1e2d3c4b5a69788796a5b4c3d2e1f0a9",
+            "outcome": "canceled",
+            "reason": "canceled_by_owner"
+          }
+        }
+      ]
+    }
+  },
+  "after_activation_with_late_success": {
+    "sequence": [
+      "A11: Started admitted (attempt 1 running, run rev 5)",
+      "A20: the cancel commits (desired cancel, attempt stopping, run rev 6); Cancel queued on the control lane",
+      "A20b: the worker sends Ended with a receipt saying exited: stored late, the attempt stays stopping",
+      "the worker sends Stopped {never_started: false, process_gone: true, workspace: kept}",
+      "A21: attempt ended canceled, with the receipt in end.late"
+    ],
+    "late_receipt_envelope": "{\"payloadType\":\"application/vnd.wheelhouse.receipt+json\",\"payload\":\"eyJ2IjoxLCJjb250cm9sIjoiOGYxNGU0NWZjZWVhMTY3YTVhMzZkZWRkNGJlYTI1NDMiLCJ3b3JrZXIiOiI1ZjBjMmE5YmUxZDg0ZjdhYTBjM2U2ZDFiMmY0OWE3NyIsImVucm9sbG1lbnQiOjEsImJvb3QiOiI5YjJlNGQ2ZjhhMWMzZTVmN2E5YjFkM2Y1ZTdjOWEyYiIsImF0dGVtcHQiOnsicnVuIjoiN2MxZTVhMGI5ZDJmNGU2YThiM2MxZDBlOWY4YTdiNmMiLCJuIjoxfSwiYmluZGluZyI6WyJiMTZkMGMzYTVlN2Y5YTFiM2M1ZDdlOWYxYTNiNWM3ZCIsMV0sIm91dGNvbWUiOiJleGl0ZWQiLCJyZWFzb24iOiJhZ2VudF9leGl0ZWQiLCJleGl0IjowLCJldmVudHNfdGhyb3VnaCI6Niwid29ya3NwYWNlIjoia2VwdCIsImF0IjoiMjAyNi0xMi0xMlQxODowOTowMi41NTFaIn0=\",\"signatures\":[{\"keyid\":\"ed25519:03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8\",\"sig\":\"ADLvc4t0cU8+LVDaxPMEsFu4ODy5A5fikOIB4wZWXVezSXbwM+eKULx684RzZpA3Ahnt3LQy/TcEnoyWFCKaDw==\"}]}",
+    "final_attempt_end": {
+      "outcome": "canceled",
+      "reason": "canceled_by_owner",
+      "at": "2026-12-12T18:09:03.010Z",
+      "late": [
+        "sha256:3dc3bb7ce2050856435b022fcc1809de79c0e21379311d7f1607a72b06be9034"
+      ]
+    },
+    "exec_receipts": [
+      {
+        "run_id": "7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c",
+        "n": 1,
+        "digest": "sha256:3dc3bb7ce2050856435b022fcc1809de79c0e21379311d7f1607a72b06be9034",
+        "worker_id": "5f0c2a9be1d84f7aa0c3e6d1b2f49a77",
+        "outcome": "exited",
+        "disposition": "late"
+      }
+    ],
+    "record": [
+      "observed run cancel-requested",
+      "release",
+      "observed run ended (outcome canceled)"
+    ]
+  },
+  "after_result": {
+    "about": "A receipt admitted first wins: a cancel then answers 409 already_ended.",
+    "status": 409,
+    "code": "already_ended"
+  }
+}
