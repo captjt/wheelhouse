@@ -484,20 +484,12 @@ impl Core {
             if prepared.contains(&name) {
                 continue;
             }
-            let (keyid, new) = {
-                let (key, new) = self.keys.get_or_create(&name)?;
-                (key.keyid(), new)
-            };
-            if new {
-                self.store.put_key(&keyid, &name, &crate::time::now_ms())?;
-            }
-            // On the fleet log before anything it signs goes out, on the Mac
-            // that holds the root. On another, its peers stop at what it signs
-            // until the root names it (wh fleet add, again), then follow on.
-            if let Err(err) = crate::fleet::link::new_key(self, &name) {
-                say!("fleet: the new key {name} isn't on the fleet log: {err:#}");
-            }
+            self.ready_key(&name)?;
             prepared.insert(name);
+        }
+        // The control key, made at start: ready if the keyring has it.
+        if self.keys.iter().any(|k| k.name == CONTROL_KEY) {
+            prepared.insert(CONTROL_KEY.to_string());
         }
         let Core { store, keys, fleet, fleet_held, owner, team, link, .. } = self;
         let mut signer = Signer { keys, fleet, fleet_held, owner, team: team.as_ref(), link, refused: Vec::new(), prepared, staged: Vec::new() };
@@ -519,6 +511,35 @@ impl Core {
             let _ = self.events.send(json!({ "type": "docket", "docket": st.docket }));
         }
         Ok((r, staged))
+    }
+
+    /// A key made ready to sign with, outside any transaction: in the
+    /// keyring (made the first time), named in the store's `keys`, and on
+    /// the fleet log when it's one a peer must know (`fleet::link::new_key`).
+    fn ready_key(&mut self, name: &str) -> Result<()> {
+        let (keyid, new) = {
+            let (key, new) = self.keys.get_or_create(name)?;
+            (key.keyid(), new)
+        };
+        if new {
+            self.store.put_key(&keyid, name, &crate::time::now_ms())?;
+        }
+        // On the fleet log before anything it signs goes out, on the Mac
+        // that holds the root. On another, its peers stop at what it signs
+        // until the root names it (wh fleet add, again), then follow on.
+        if let Err(err) = crate::fleet::link::new_key(self, name) {
+            say!("fleet: the new key {name} isn't on the fleet log: {err:#}");
+        }
+        Ok(())
+    }
+
+    /// Make the hub's `exec-control` key ready (docs/fleet-v2.md §5.1), the
+    /// way `commit` makes a signer's: before any transaction, never under
+    /// one. It signs Fleet v2's control messages and a basic attempt's
+    /// receipts, never a record entry, so it isn't on the fleet log. Once
+    /// made, every `commit` finds it ready (`Signer::sign_control`).
+    pub fn ready_control_key(&mut self) -> Result<()> {
+        self.ready_key(CONTROL_KEY)
     }
 
     /// Count a write refused because `docket`'s pen is another Mac's, and
@@ -1011,9 +1032,12 @@ impl Signer<'_> {
     }
 
     /// Sign `payload` under `payload_type` with this hub's `exec-control`
-    /// key (docs/fleet-v2.md §5.1), made the first time it's asked for: a
-    /// basic attempt's `control_observed` receipt (N7). Never a record entry.
+    /// key (docs/fleet-v2.md §5.1): a basic attempt's `control_observed`
+    /// receipt (N7). Never a record entry. The key is made before any
+    /// transaction (`Core::ready_control_key`); one that isn't ready is
+    /// refused, never made here under the transaction.
     pub fn sign_control(&mut self, payload_type: &str, payload: &[u8]) -> Result<String> {
+        anyhow::ensure!(self.prepared.contains(CONTROL_KEY), "the {CONTROL_KEY} key isn't ready: Core::ready_control_key makes it, outside a transaction");
         let (key, _) = self.keys.get_or_create(CONTROL_KEY)?;
         Ok(Envelope::sign_as(payload_type, payload, key).to_string_compact())
     }
@@ -4028,6 +4052,40 @@ pub(crate) mod fleet_tests {
         log.push("key", key_data(&fid, "studio", "owner", &so)).unwrap();
         mbp.link.roster = Some(log.roster.clone());
         (mbp, sh)
+    }
+
+    /// B-3: the hub's `exec-control` key is made outside any transaction,
+    /// the way a signer's key is (the keyring, then the store's `keys`);
+    /// every commit after finds it ready, and the receipt it signs verifies.
+    /// The fleet log doesn't name it: it signs no entry.
+    #[test]
+    fn the_control_key_is_made_outside_a_transaction() {
+        let dir = scratch();
+        let mut core = hub(&dir, Some("mbp"), Some("D")).unwrap();
+        let seed = dir.join("keys").join(format!("{CONTROL_KEY}.seed"));
+        assert!(!seed.exists(), "no hub makes it until it's asked for");
+        core.ready_control_key().unwrap();
+        assert!(seed.exists());
+        let named: Vec<String> = core.store.keys().unwrap().into_iter().filter(|(_, n)| n == CONTROL_KEY).map(|(k, _)| k).collect();
+        assert_eq!(named.len(), 1, "named in the store");
+        core.ready_control_key().unwrap();
+        assert_eq!(core.store.keys().unwrap().iter().filter(|(_, n)| n == CONTROL_KEY).count(), 1, "once");
+        let (env, _) = core.commit(&[Who::Hub], |_, s| s.sign_control("application/vnd.wheelhouse.receipt+json", b"{}")).unwrap();
+        let env: Envelope = serde_json::from_str(&env).unwrap();
+        assert_eq!(env.verify_as("application/vnd.wheelhouse.receipt+json", |k| k == named[0]).unwrap(), named[0]);
+    }
+
+    /// B-3: a signer only uses the control key a commit made ready; with
+    /// none, it refuses and makes none, so a transaction that rolls back
+    /// leaves no key behind.
+    #[test]
+    fn the_signer_never_makes_the_control_key() {
+        let dir = scratch();
+        let mut core = hub(&dir, Some("mbp"), Some("D")).unwrap();
+        core.keys = Keyring::in_memory();
+        let err = core.commit(&[Who::Hub], |_, s| s.sign_control("application/vnd.wheelhouse.receipt+json", b"{}")).unwrap_err();
+        assert!(err.to_string().contains("isn't ready"), "{err}");
+        assert!(!core.keys.iter().any(|k| k.name == CONTROL_KEY), "no key made under the transaction");
     }
 
     /// Pass `docket`'s pen to the studio, as a person's give does.

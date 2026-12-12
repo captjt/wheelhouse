@@ -416,7 +416,6 @@ fn receipt(
         outputs: Vec::new(),
         at: crate::time::now_ms(),
     };
-    let _ = run;
     Ok(match a.kind {
         AttemptKind::Embedded => match receipts {
             Some(signer) => Some((signer.observed_exit(r(ReceiptClass::ObservedExit))?, worker)),
@@ -424,7 +423,15 @@ fn receipt(
         },
         AttemptKind::Basic => {
             let payload = serde_json::to_vec(&r(ReceiptClass::ControlObserved))?;
-            Some((s.sign_control(RECEIPT_PAYLOAD_TYPE, &payload)?, worker))
+            match s.sign_control(RECEIPT_PAYLOAD_TYPE, &payload) {
+                Ok(env) => Some((env, worker)),
+                // The release goes on the record all the same: an end
+                // without its receipt beats no end.
+                Err(e) => {
+                    say!("runs: {}.{} ended with no receipt: {e:#}", run.alias(), a.n);
+                    None
+                }
+            }
         }
         _ => None,
     })

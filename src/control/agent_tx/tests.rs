@@ -262,3 +262,66 @@ fn a_resume_of_its_own_session_raises_the_generation() {
     let claim = data(&core, &acc.docket).pop().unwrap();
     assert_eq!((claim["session"].as_str(), claim["generation"].as_u64(), claim["run"].as_str()), (Some("s-2"), Some(2), Some(acc.run.hex().as_str())));
 }
+
+/// N7, V9, B-3: a basic attempt's end carries a `control_observed`
+/// receipt signed by the hub's `exec-control` key, which accepting a basic
+/// run made ready outside the transaction.
+#[test]
+fn a_basic_attempts_end_is_signed_with_the_control_key() {
+    use crate::control::admit::tests::{spec_a, submission};
+    let mut core = core();
+    let mut spec = spec_a();
+    spec.placement = crate::execution::spec::Placement::Basic { host: "rex:studio".into() };
+    let acc = crate::control::accept::submit_in(&mut core, &submission(spec, "abcdabcdabcdabcdabcdabcdabcdabcd")).unwrap();
+    let control = core.keys.iter().find(|k| k.name == crate::hub::CONTROL_KEY).map(|k| k.keyid()).expect("made ready by accept");
+    let c = core.store.conn();
+    let at = crate::time::now_ms();
+    cs::insert_attempt(
+        c,
+        &cs::NewAttempt {
+            run_id: acc.run,
+            n: 1,
+            worker_id: worker(),
+            kind: AttemptKind::Basic,
+            phase: AttemptPhase::Running,
+            offer_id: None,
+            workspace_key: None,
+            placement: None,
+            at: &at,
+        },
+    )
+    .unwrap();
+    let r = cs::run(c, acc.run).unwrap().unwrap();
+    let mut running = r.clone();
+    running.status = crate::execution::state::RunStatus::Running;
+    running.current_n = Some(1);
+    cs::put_run(c, &r, &running, &at).unwrap();
+    let me = AttemptRef { run: acc.run, n: 1 };
+    cs::insert_binding(
+        c,
+        &cs::NewBinding {
+            binding_id: BindingId(cs::new_id()),
+            attempt: me,
+            generation: 1,
+            worker_id: worker(),
+            instance: "studio-rex",
+            session: Some("session:wh-1"),
+            window: None,
+            block: Some("block:200"),
+            label: &acc.docket,
+            agent_session: None,
+            activation: AttemptKind::Basic.activation(),
+            correlation: None,
+            state: BindingState::Live,
+            at: &at,
+        },
+    )
+    .unwrap();
+    core.commit(&[Who::Hub], |tx, s| release_only(tx, s, &acc.docket, "block:200", "pane closed", TrackerEnd::new(ReasonCode::PaneClosed))).unwrap();
+    let a = cs::attempt(core.store.conn(), me).unwrap().unwrap();
+    let digest = a.receipt.expect("a control_observed receipt");
+    let env: Envelope = serde_json::from_slice(&core.store.blob(digest.hex()).unwrap().unwrap()).unwrap();
+    assert_eq!(env.verify_as(RECEIPT_PAYLOAD_TYPE, |k| k == control).unwrap(), control);
+    let r: Receipt = serde_json::from_slice(&env.payload_bytes().unwrap()).unwrap();
+    assert_eq!((r.class, r.outcome), (ReceiptClass::ControlObserved, Outcome::Exited));
+}

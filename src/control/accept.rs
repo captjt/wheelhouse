@@ -85,6 +85,13 @@ pub fn submit_in(core: &mut Core, sub: &Submission) -> std::result::Result<Accep
     let spec_bytes = digest::canonical(&sub.spec);
     let spec_digest = digest::spec_digest(&sub.spec);
     let policy = serde_json::to_string(&sub.policy).map_err(|e| api_error(ErrorCode::InvalidSpec, format!("its policy: {e}")))?;
+    // A basic attempt's end is signed with the control key (N7): made
+    // ready now, outside the transaction, never under one (B-3).
+    if matches!(sub.spec.placement, Placement::Basic { .. })
+        && let Err(e) = core.ready_control_key()
+    {
+        say!("runs: the control key isn't ready: {e:#}");
+    }
     let res = core.commit(&[Who::Hub, Who::Owner], |tx, s| accept(tx, s, sub, &spec_bytes, &spec_digest, &policy));
     match res {
         Ok((a, _)) => Ok(a),
