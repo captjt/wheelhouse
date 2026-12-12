@@ -462,6 +462,14 @@ async fn a_basic_starts_other_outcomes_are_a31n_and_a31u() {
     let run = RunId::parse(v["run"].as_str().unwrap()).unwrap();
     let a = cs::attempt(core.store.conn(), AttemptRef { run, n: 1 }).unwrap().unwrap();
     assert_eq!((a.phase, a.reason, a.prior_phase), (AttemptPhase::Unknown, Some(ReasonCode::CreateUnknown), Some(AttemptPhase::Starting)));
+    // Its pending binding, for the tracker's adoption by name (A31a): the
+    // pane's name and its host's Rex, no block yet.
+    let b = cs::binding_of(core.store.conn(), a.attempt_ref()).unwrap().unwrap();
+    assert_eq!(
+        (b.state, b.label.as_str(), b.instance.as_str(), b.block.as_deref(), b.correlation),
+        (crate::execution::binding::BindingState::Pending, d.as_str(), "host-mini", None, None)
+    );
+    assert_eq!(notes[0].data["name"], d.as_str(), "M0's note names the same pane");
     assert!(cs::blocking_pen(core.store.conn(), &d).unwrap().is_empty(), "a basic attempt in Unknown never blocks the pen (N6)");
 }
 

@@ -983,6 +983,32 @@ fn settle_basic(shared: &Shared, p: &Basic, opened: Result<crate::runtime::Creat
             let res = core.commit(&[Who::Hub], |tx, s| {
                 let (Some(run), Some(a)) = (cs::run(tx.conn(), p.attempt.run)?, cs::attempt(tx.conn(), p.attempt)?) else { return Ok(()) };
                 if let Ok(step) = tr::step(&a.attempt(), &Event::BasicUnknown, Actor::Control) {
+                    // The pane it may have: its name and its host's Rex, no
+                    // block yet. The tracker fills it in when it adopts the
+                    // pane by that name (A31a, V1).
+                    if let Some(worker) = a.worker_id
+                        && cs::binding_of(tx.conn(), p.attempt)?.is_none()
+                    {
+                        cs::insert_binding(
+                            tx.conn(),
+                            &cs::NewBinding {
+                                binding_id: crate::execution::ids::BindingId(cs::new_id()),
+                                attempt: p.attempt,
+                                generation: 1,
+                                worker_id: worker,
+                                instance: &p.instance,
+                                session: None,
+                                window: None,
+                                block: None,
+                                label: &p.pane,
+                                agent_session: None,
+                                activation: a.activation,
+                                correlation: None,
+                                state: BindingState::Pending,
+                                at: &crate::time::now_ms(),
+                            },
+                        )?;
+                    }
                     admit::apply(tx, s, &run, &a, step, admit::Effects { reason: Some(ReasonCode::CreateUnknown), ..Default::default() })?;
                 }
                 record_outbox::write(
