@@ -5,11 +5,11 @@
 | Input | Pinned |
 | --- | --- |
 | Code baseline | `3cea05b` (`main`). Line numbers below are at that commit. M0's fixes land first and don't change these contracts. |
-| S-30 intent | `spec/S-30-intent.md`, sha256 `515107d8…c98f` |
+| S-30 intent | `spec/S-30-intent.md`, sha256 `ab0b62ed…f253` (with D7 Yard and D8 Rex only) |
 | WH-FLEET r1 | `spec/fleet-implementation.md`, sha256 `eb0cbe10…66c7` |
 | Yard alignment | `spec/yard-alignment.md`, sha256 `9726cc52…cc06` (Yard `a06e50e`, rex-rs `42f24b8`) |
 | Architecture review | `spec/architecture.md`, sha256 `97dac883…f452` |
-| Runtime scope | The lead, for Jordan, 2026-12-12: **Fleet v2 is Rex only.** No Herdr worker, binding or parity. This overrides WH-FLEET D04's "preserve Herdr". The legacy hub's Herdr support stays as it is, untouched, until its removal is decided (§1, "Rex only"). |
+| Runtime scope | S-30 D8, 2026-12-12: **Fleet v2 is Rex only.** No Herdr worker, binding or parity. This overrides WH-FLEET D04's "preserve Herdr". The legacy hub's Herdr support stays as it is, untouched, until its removal is decided (§1, "Rex only"). |
 
 How to read it:
 
@@ -18,7 +18,7 @@ How to read it:
 - **[Yard n]** marks where one of the nine Yard constraints shapes a contract.
 - Fixtures for the shapes below are in `tests/fixtures/execution/v1/`. Nothing reads them yet. W01's first package decodes every one of them in a test.
 
-Contents: [1 Scope](#1-scope-and-decisions) · [2 Vocabulary](#2-vocabulary-and-identifiers) · [3 Types](#3-rust-types-srcexecution) · [4 State machine](#4-state-machine) · [5 Storage](#5-storage) · [6 Record](#6-record-integration) · [7 Dispatcher](#7-dispatcher-and-surfaces) · [8 Embedded worker](#8-the-embedded-worker-fleet-of-one) · [9 Owner API](#9-owner-api-v1-for-m1m2) · [10 Worker protocol](#10-worker-protocol-for-m2) · [11 Q1](#11-q1-one-driver-on-the-macbook-pro) · [12 k8s check](#12-k8s-readiness-check-d4) · [13 Yard](#13-yard-wheelhouse-steps-24-on-these-contracts) · [14 Fixtures and tests](#14-fixtures-and-tests) · [15 Work breakdown](#15-work-breakdown) · [16 Open questions](#16-open-questions)
+Contents: [1 Scope](#1-scope-and-decisions) · [2 Vocabulary](#2-vocabulary-and-identifiers) · [3 Types](#3-rust-types-srcexecution) · [4 State machine](#4-state-machine) · [5 Storage](#5-storage) · [6 Record](#6-record-integration) · [7 Dispatcher](#7-dispatcher-and-surfaces) · [8 Embedded worker](#8-the-embedded-worker-fleet-of-one) · [9 Owner API](#9-owner-api-v1-for-m1m2) · [10 Worker protocol](#10-worker-protocol-for-m2) · [11 Q1](#11-q1-one-driver-on-the-macbook-pro) · [12 k8s check](#12-k8s-readiness-check-d4) · [13 Yard](#13-yard-wheelhouse-steps-24-on-these-contracts) · [14 Fixtures and tests](#14-fixtures-and-tests) · [15 Work breakdown](#15-work-breakdown) · [16 Decisions](#16-decisions)
 
 ## 1. Scope and decisions
 
@@ -51,6 +51,8 @@ Contents: [1 Scope](#1-scope-and-decisions) · [2 Vocabulary](#2-vocabulary-and-
 | D4 Platform | Every contract passes the Linux pod walk in §12. The worker build has no macOS-only dependency in `src/execution/` or the worker protocol. Kubernetes workers aren't built. |
 | D5 Plan shape | Packages in §15 are cut by milestone. W-, T- and P-IDs stay as tags. |
 | D6 P0 bugs | M0 lands before M1. M1's dispatcher keeps M0's guarantees as part of its contract: refusal before any runtime call (T01), retained coverage (T02), and create outcomes `not_created`, `created`, `unknown` (T03). |
+| D7 Yard | Yard is a provider pool that the contracts admit without change: the nine constraints below, tagged **[Yard n]**, and §13. |
+| D8 Rex only | The section below. Herdr-only e2e suites (`build-herdr`, `review-herdr`) are off on `feat/fleet-v2`; a Herdr-only step that breaks in the mixed suites is removed, not fixed. |
 
 ### Rex only
 
@@ -60,7 +62,7 @@ Contents: [1 Scope](#1-scope-and-decisions) · [2 Vocabulary](#2-vocabulary-and-
 | `RuntimeKind` has one value, `rex`. No Herdr worker, binding, capability, inventory or parity test. | §3.6, §3.7, §5.2 |
 | Herdr starts (`--host herdr:<m>`, or a Mac whose spawn runtime is Herdr) and Review or Build on a Herdr Mac stay on the legacy path, untouched: no run, no attempt, no binding. | §7.2 |
 | The legacy hub's Herdr follower (`runtime::herdr::follow`), its adoption of Herdr terminals, hooks and answers stay as they are until Herdr's removal is decided. The worker never reads or acts on a Herdr terminal. | §7.3, §8.1, §11 |
-| WH-FLEET W04's "test Rex and Herdr capabilities" and T21's "both supported runtime adapters" become Rex only, plus a check that the legacy Herdr paths still pass `scripts/runtimes-e2e.sh`. | §14.2 |
+| WH-FLEET W04's "test Rex and Herdr capabilities" and T21's "both supported runtime adapters" become Rex only. The mixed suites keep running; a Herdr-only step in them that breaks is removed, not fixed (D8). | §14.2 |
 
 ### Yard constraints as constraints
 
@@ -2096,7 +2098,7 @@ All are written by the hub (`Who::Hub`, mark **witnessed**) in the same control 
 
 Ordering inside one transaction: `release` before `observed ended`, then the status `set` from `agents::release_as`. Order never depends on clock time.
 
-**Reported, not witnessed (M2).** When the worker isn't embedded, `observed run` entries that rest on its report carry `reported_by: {worker, label}` and name the signed receipt in `blobs`. **[decided here]** `record::mark` (`src/record/mod.rs:49`) gains one reader rule: an `observed` whose `data.reported_by` is set marks **said**. Older readers show it as witnessed. That's display only: `wh verify` is unaffected. §16 asks the lead to confirm it.
+**Reported, not witnessed (M2).** When the worker isn't embedded, `observed run` entries that rest on its report carry `reported_by: {worker, label}` and name the signed receipt in `blobs`. **[decided here]** `record::mark` (`src/record/mod.rs:49`) gains one reader rule: an `observed` whose `data.reported_by` is set marks **said**. Older readers show it as witnessed. That's display only: `wh verify` is unaffected. Decided (§16 Q3).
 
 ### 6.3 What stays off the record
 
@@ -2244,14 +2246,13 @@ What this guarantees:
 
 ### 8.4 Create idempotency: correcting WH-FLEET §6 step 4 [Yard 9]
 
-WH-FLEET §6 step 4 says not to assume Rex supports create-by-idempotency-key, and the S-30 intent says to assume no idempotent create. That's wrong for Rex's API: `session.create`, `session.new_window`, `session.new_split`, `session.new_block` and `session.new_layer` take an `idempotency_key` of up to 128 bytes (rex-rs `api/session.rs:201,823,873,927,994`, API revision 31). It holds for the same method by the same principal "a short time later", and it doesn't survive a Rex restart (Yard POC). The Rex CLI doesn't expose it.
+WH-FLEET §6 step 4 says not to assume Rex supports create-by-idempotency-key. That's wrong for Rex's API (S-30's intent already says so, D7 and its "Rex via rex-rs" paragraph): `session.create`, `session.new_window`, `session.new_split`, `session.new_block` and `session.new_layer` take an `idempotency_key` of up to 128 bytes (rex-rs `api/session.rs:201,823,873,927,994`, API revision 31). It holds for the same method by the same principal "a short time later", and it doesn't survive a Rex restart (Yard POC). The Rex CLI doesn't expose it.
 
 Rules:
 
 1. A worker whose `RexAdapter` uses the Api backend sends `wh-<binding id>-<spawn>` on the create call, and says `create_idempotency: server_lifetime`.
 2. The key never replaces the journal: the launch intent is committed before the call, and recovery after a restart searches by correlation (§8.6), as deckhand records each task's session on its volume before typing.
 3. The Cli backend (M1's only one) says `none`. The wrapper and journal carry the guarantee alone.
-4. The lead should update the intent's "Rex via rex-rs" paragraph to match. §16 Q1.
 
 ### 8.5 Safe input [Yard 8]
 
@@ -2651,7 +2652,7 @@ During M2 the laptop's legacy hub holds its `D-` dockets and observes its own Re
 
 **Alternative: a separate `wh worker serve` process** on the laptop, with its own rex-rs connection, and the legacy hub told to ignore the worker's panes (by session label or a shared exclusion list). Simpler code boundaries, and it's what a Linux host or pod runs anyway. But two processes observe one Rex, and a classification bug or a stale exclusion list lets both act on a pane: the "two drivers" WH-FLEET §9 refuses. Keep it for worker-only machines.
 
-What Jordan must agree to: the laptop keeps one `wh serve` with both roles through M2 (§16 Q5).
+**Decided** (the lead, 2026-12-12, §16 Q5): the laptop keeps one `wh serve` with both roles through M2. Jordan is told and can override.
 
 ## 12. k8s readiness check (D4)
 
@@ -2726,7 +2727,7 @@ M1-B adds the three store fixtures of §5.7. Nothing else is frozen here: a pack
 | M1-A types | Decode every fixture; digest vectors; the generated transition test over every `(phase, edge, actor)`; the import-whitelist test for `src/execution/` | T04 (digest), T12 (cancel edges) |
 | M1-B control store | `Store::write` commits all or nothing (extend `a_batch_that_crashes_partway_leaves_nothing`); every partial unique index refuses its second row (one active attempt per run, one live run per role instance, one writer per workspace, one admitted receipt, one live binding per pane, one activation per binding); accept replay and conflict, including two threads racing one request ID; the pen still refuses inside `Tx::append_folded`; migration from the three store fixtures; `every_table_is_classed` | T04, T05, T19 (old stores) |
 | M1-C worker core | Rex only: no Herdr adapter or parity tests (§1). Journal transactions and the `wj_lock` index; the wrapper against `scripts/fake-rex` with a new world flag `exec_argv: true` (a new pane runs its argv with `REX_BLOCK` set, so the wrapper really registers) and `drop_create_reply: true`; duplicate wrapper; activation expiry on the monotonic clock; §8.6's recovery table row by row; §8.5's delivery rules (port deckhand's `classify` tests: ready, placeholder, draft, dismissable upsell, trust dialog, sign-in, busy) | T02 (via M0's coverage), T03, T05, T06 (local), T21 |
-| M1-D dispatcher and surfaces | Every surface in §7.2 goes through `submit` (a test double counts calls); the legacy start route's 200, 400 and 502 shapes; `wh join` never creates (zero creates in fake-rex's world); Review and Build launches still pass `scripts/review-e2e.sh` and `scripts/build-e2e.sh`; Herdr starts and Herdr Review and Build keep today's behavior (`scripts/runtimes-e2e.sh` unchanged and passing); `agents::reconcile_one` doesn't adopt a pending binding; a pen move waits for a starting run | T01, T04, T12, T17 (shared dockets untouched), T21 |
+| M1-D dispatcher and surfaces | Every surface in §7.2 goes through `submit` (a test double counts calls); the legacy start route's 200, 400 and 502 shapes; `wh join` never creates (zero creates in fake-rex's world); Review and Build launches still pass `scripts/review-e2e.sh` and `scripts/build-e2e.sh`; Herdr starts and Herdr Review and Build take the legacy path untouched (no new Herdr tests; a Herdr-only step in a mixed suite that breaks is removed, D8); `agents::reconcile_one` doesn't adopt a pending binding; a pen move waits for a starting run | T01, T04, T12, T17 (shared dockets untouched), T21 |
 | M1-E owner API and CLI | Each endpoint against the `api/` fixtures, byte for byte where the fixture gives bytes; CLI exit codes 0 to 4; JSON output; completion of aliases | T04, T12, T16 (CLI part) |
 | M1-F qualification | **T05 kill matrix** below; T04 concurrency (100 identical submits in parallel: one run); T12 cancel at every phase; **P01**: local p95 from `wh start` to the claim, `3cea05b` against the M1 head, 50 starts each on fake-rex and 10 on real Rex, with `src/bench.rs`; a new suite `runs` in `scripts/e2e.sh` | T04, T05, T12, P01 |
 
@@ -2770,7 +2771,7 @@ Order: A, then B and C together, then D and E together, then F. M1 adds no UI be
 | Package | Scope | Owns | Needs | Proves |
 | --- | --- | --- | --- | --- |
 | **M2-A · Transport and enrollment** (W08 core) | `/worker/v1/*`; signed and bearer auth; invites and `enroll`; `register` and `Welcome`; `exchange`, cursors, lanes, limits; `ControlLink::Remote`; the `owner_only` and `guard` exemptions; `wh workers invite\|drain\|undrain\|revoke`, `wh worker enroll\|status\|leave`; secret redaction | `src/control/{worker_api,enroll}.rs`, `src/worker/link.rs`, `src/server.rs` (exemptions) | M1 | T07, T08, P03 (on stand-ins) |
-| **M2-B · The laptop's worker** (§11) | `execution.control` setting; the embedded worker on a remote link; the pane partition in `agents`; the Studio's `follow_hosts` skipping enrolled runtime instances; `RexAdapter`'s Api backend for create (if §16 Q2 is accepted) | `src/worker/`, `src/settings/` (the keys), `src/runtime/rex.rs` (`follow_hosts` skip), `Cargo.toml` (rex-rs) | M2-A | T02 (remote), T21, J1 step 4 |
+| **M2-B · The laptop's worker** (§11) | `execution.control` setting; the embedded worker on a remote link; the pane partition in `agents`; the Studio's `follow_hosts` skipping enrolled runtime instances; `RexAdapter`'s Api backend for create (§16 Q2) | `src/worker/`, `src/settings/` (the keys), `src/runtime/rex.rs` (`follow_hosts` skip), `Cargo.toml` (rex-rs) | M2-A | T02 (remote), T21, J1 step 4 |
 | **M2-C · Run-scoped `wh`** (W09) | Run tokens and their claim; `/agent/v1/*`; the local endpoint's proxy; `Hook` events into `agents::hook`; brief, recall, send, reply, wait, attach, images, checks (reported), share | `src/control/agent_api.rs`, `src/worker/local.rs`, `src/client.rs` (token file) | M2-A | T10 |
 | **M2-D · Live input by binding** | `Deliver`; `/api/v1/bindings/*/deliveries` and `answer`; `approve.rs` revalidation through the worker; the composer's `@agent` by binding | `src/approve.rs`, `src/worker/deliver.rs`, `send_to` in `src/server.rs` | M2-A, M1-C's delivery rules | T11 |
 | **M2-E · Web and phone** | Run and worker views (alias, placement, `uncertain`, `suspended`, `unreachable`), an invite flow, a binding's live prompt answered from the phone. The Mac app may trail to M3 | `web/src/` | M1-E | T16 (web and phone part) |
@@ -2778,20 +2779,23 @@ Order: A, then B and C together, then D and E together, then F. M1 adds no UI be
 
 M2-B, M2-C and M2-D can run side by side once M2-A lands.
 
-## 16. Open questions
+## 16. Decisions
 
-| # | Question | Recommendation |
+The lead decided each of these on 2026-12-12. Each was recommended here and accepted as written.
+
+| # | Question | Decision |
 | --- | --- | --- |
-| Q1 | The S-30 intent says to assume Rex has no idempotent create, and WH-FLEET §6 step 4 says the same. Rex's API has one (§8.4). Update the intent? | **Yes.** The lead edits the "Rex via rex-rs" paragraph: "Rex's API has a create idempotency key, scoped to one server's lifetime; use it through rex-rs beside the durable journal, never instead of it." |
-| Q2 | rex-rs for the worker's create call in M2, or all of rex-rs in M3? | **Create only, in M2** (§8.8). Observation moves in M3. |
-| Q3 | Should `record::mark` read `data.reported_by` as **said** (§6.2)? Older builds keep showing those entries as witnessed. | **Yes.** It's display only, and the alternative overstates a worker's word. |
-| Q4 | Should `wh join` make an attached run (§7.2)? | **Yes.** The run ledger then covers every agent the hub put on a docket on purpose, with no change to the record. |
-| Q5 | Q1's answer: through M2 the MacBook Pro runs one `wh serve` with both roles (legacy hub for its `D-` dockets, worker for the Studio). Jordan's call. | **Yes**, per §11. A separate worker process stays for worker-only machines. |
-| Q6 | Rollback for M1: keep the pre-M1 start path behind a setting for one release? | **No.** The new tables are ignored by older builds, so the previous binary is the rollback (tested with §5.7's fixtures). A second Rex start path would be untested code. (Herdr's legacy body stays for Herdr only, Q11.) |
-| Q7 | One activation per binding, ever: an expired activation ends the attempt (`not_started`) and the run requeues. | **Yes.** Simpler than reissuing, and an expiry is rare on one Mac. |
-| Q8 | No run milestones on shared (Teams) dockets in M1 and M2 (§6.4). | **Yes**, until Teams integration (W16) is planned. |
-| Q9 | Long-poll HTTPS rather than a WebSocket for the worker transport (§10.1). | **Long poll.** No new dependency, works through any proxy, and a paused sandbox holds nothing. |
-| Q10 | A replayed `POST /api/v1/runs` answers 202 with the stored bytes and `x-wh-replayed: true`. | **Yes.** A script sees one shape whether or not it retried. |
-| Q11 | Rex only: until Herdr's removal is decided, Herdr starts, and Review and Build on a Herdr Mac, keep the M0-fixed legacy body (`start::legacy`, `panes::open_in`'s direct open), outside the run model (§7.2). | **Yes**, as the lead directed. When removal is decided, delete those branches with `runtime::herdr`; no Fleet v2 contract changes. |
+| Q1 | WH-FLEET §6 step 4 assumes Rex has no idempotent create. Rex's API has one (§8.4). | **Yes, use it beside the journal.** The intent already says so (D7, D8, and its "Rex via rex-rs" paragraph): no intent edit. |
+| Q2 | rex-rs for the worker's create call in M2, or all of rex-rs in M3? | **rex-rs for create in M2, observation in M3** (§8.8). |
+| Q3 | Should `record::mark` read `data.reported_by` as **said** (§6.2)? Older builds keep showing those entries as witnessed. | **Yes.** |
+| Q4 | Should `wh join` make an attached run (§7.2)? | **Yes.** |
+| Q5 | Through M2, the MacBook Pro runs one `wh serve` with both roles: the legacy hub for its `D-` dockets, and the worker for the Studio (§11). | **Yes.** Decided by the lead; Jordan is told and can override. |
+| Q6 | Rollback for M1: keep the pre-M1 start path behind a setting for one release? | **No legacy setting.** The previous binary is the rollback (§5.7's fixtures test it). Herdr's legacy body stays for Herdr only (Q11). |
+| Q7 | One activation per binding, ever: an expired activation ends the attempt (`not_started`) and the run requeues. | **Yes.** |
+| Q8 | No run milestones on shared (Teams) dockets in M1 and M2 (§6.4). | **Yes.** |
+| Q9 | Long-poll HTTPS or a WebSocket for the worker transport (§10.1)? | **Long poll.** |
+| Q10 | A replayed `POST /api/v1/runs` answers 202 with the stored bytes and `x-wh-replayed: true`. | **Yes.** |
+| Q11 | Rex only: Herdr starts, and Review and Build on a Herdr Mac, keep the M0-fixed legacy body (`start::legacy`, `panes::open_in`'s direct open), outside the run model, until Herdr's removal is decided (§7.2). | **Yes.** |
+| Q12 | Review and Build's local launches (`review::panes::open_in`, `build::steps::open_role`) route through the dispatcher in M1 (§7.2). | **Yes, in M1-D.** |
 
 Nothing here blocks M1.
