@@ -2160,43 +2160,48 @@ pub fn view(
 #[cfg(test)]
 pub(crate) static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// Environment variables a test sets while it holds [`ENV_LOCK`], put back
+/// as they were when it's dropped.
+#[cfg(test)]
+pub(crate) struct EnvGuard {
+    prev: Vec<(&'static str, Option<std::ffi::OsString>)>,
+}
+
+#[cfg(test)]
+impl EnvGuard {
+    pub(crate) fn set(vars: &[(&'static str, Option<&Path>)]) -> Self {
+        let mut prev = Vec::new();
+        for (k, v) in vars {
+            prev.push((*k, std::env::var_os(k)));
+            // SAFETY: guarded by `ENV_LOCK` across every test that reads/writes these vars.
+            unsafe {
+                match v {
+                    Some(p) => std::env::set_var(k, p),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+        EnvGuard { prev }
+    }
+}
+
+#[cfg(test)]
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        for (k, v) in self.prev.drain(..).rev() {
+            unsafe {
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    struct EnvGuard {
-        prev: Vec<(&'static str, Option<std::ffi::OsString>)>,
-    }
-
-    impl EnvGuard {
-        fn set(vars: &[(&'static str, Option<&Path>)]) -> Self {
-            let mut prev = Vec::new();
-            for (k, v) in vars {
-                prev.push((*k, std::env::var_os(k)));
-                // SAFETY: guarded by `ENV_LOCK` across every test that reads/writes these vars.
-                unsafe {
-                    match v {
-                        Some(p) => std::env::set_var(k, p),
-                        None => std::env::remove_var(k),
-                    }
-                }
-            }
-            EnvGuard { prev }
-        }
-    }
-
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            for (k, v) in self.prev.drain(..).rev() {
-                unsafe {
-                    match v {
-                        Some(val) => std::env::set_var(k, val),
-                        None => std::env::remove_var(k),
-                    }
-                }
-            }
-        }
-    }
 
     fn test_env(name: &str) -> (crate::hub::TestDir, Shared, EnvGuard) {
         let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-set-{name}-{}", std::process::id())));
