@@ -622,3 +622,28 @@ fn only_a_join_runs_pane_moves_by_join() {
     let (run, a, _) = join_run(&core, "block:j5");
     assert_eq!((run.docket.as_str(), a.phase), (d.as_str(), AttemptPhase::Running));
 }
+
+/// N9, §6.4: a workspace's docket, and a local docket shared to one (its
+/// alias), take M0's path: their entries go through the workspace, never
+/// one `Core::commit`, and their panes get no run. The team e2e suite
+/// joins a shared docket from a Rex pane through it (T17).
+#[test]
+fn a_shared_docket_and_its_alias_stay_on_the_legacy_path() {
+    let mut core = at::core();
+    let mut aliases = std::collections::BTreeMap::new();
+    aliases.insert("D-1".to_string(), "ACME-1".to_string());
+    core.team = Some(crate::team::member::Team {
+        config: crate::team::member::Config { url: "http://127.0.0.1:9".into(), id: "ws".into(), name: "Acme".into(), prefix: "ACME".into(), handle: "you".into() },
+        roster: Default::default(),
+        people: Default::default(),
+        aliases,
+        halted: Default::default(),
+        online: false,
+        last_error: None,
+        cursor: 0,
+        wake: Default::default(),
+        busy: Default::default(),
+    });
+    assert!(shared(&core, "ACME-1") && shared(&core, "D-1"));
+    assert!(!shared(&core, "D-2"));
+}
