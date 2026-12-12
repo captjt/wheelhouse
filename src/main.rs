@@ -69,6 +69,10 @@ mod traffic;
 mod usage;
 mod views;
 mod watch;
+// Fleet v2's worker (docs/fleet-v2.md §8). Most of it waits for the
+// embedded control link (M1-B, M1-D) to drive it.
+#[allow(dead_code)]
+mod worker;
 
 use anyhow::{Context, Result, bail};
 use clap::{CommandFactory, Parser, Subcommand};
