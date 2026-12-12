@@ -856,3 +856,87 @@ fn r2_t1_a_resumed_launch_records_its_session_on_the_binding() {
     hook_at(&mut core, "SessionStart", "block:t1e", json!({ "session_id": "s-9", "source": "resume" }));
     assert_eq!(attempt(&core, x.attempt).phase, AttemptPhase::Running);
 }
+
+/// T2: a quarantined attempt's pane that closed is released once (plainly:
+/// no row ends it). After that, a restart doesn't track it again: no second
+/// `release`, and no `set done` over the owner's later status.
+#[test]
+fn r2_t2_a_quarantined_runs_gone_pane_isnt_released_at_each_start() {
+    let mut core = at::core();
+    let (acc, me, _) = at::running(&mut core, "f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2", "block:t2");
+    shown(&mut core, "block:t2", &acc.docket);
+    reconcile(&mut core, ["block:t2".to_string()]);
+    core.commit(&[Who::Hub], |tx, s| {
+        use crate::execution::transition::{self as tr, Actor, Event, Evidence};
+        let (run, a) = (cs::run(tx.conn(), me.run)?.unwrap(), cs::attempt(tx.conn(), me)?.unwrap());
+        let step = tr::step(&a.attempt(), &Event::Reconcile(Evidence::Doubt), Actor::Observer).unwrap();
+        crate::control::admit::apply(tx, s, &run, &a, step, crate::control::admit::Effects { reason: Some(ReasonCode::CoverageFailed), ..Default::default() })
+    })
+    .unwrap();
+    let a = attempt(&core, me);
+    let due = crate::control::liveness::Due { attempt: me, kind: a.kind, phase: a.phase, revision: a.revision, act: crate::control::liveness::Act::Quarantine };
+    assert!(crate::control::liveness::quarantine(&mut core, &due).unwrap());
+    let_go_of(&mut core, "block:t2");
+    assert_eq!(attempt(&core, me).phase, AttemptPhase::Quarantined);
+    core.append(&acc.docket, "set", &Who::Owner, None, json!({ "status": "in_progress" })).unwrap();
+    let n = core.store.entries(&acc.docket).unwrap().len();
+    // A restart.
+    core.agents.by_block.clear();
+    core.mirror = crate::mirror::Mirror::default();
+    load(&mut core).unwrap();
+    assert!(docket_of(&core, "block:t2").is_none(), "not tracked again");
+    let_go_of(&mut core, "block:t2");
+    assert_eq!(core.store.entries(&acc.docket).unwrap().len(), n, "nothing written");
+    assert_eq!(core.store.state(&acc.docket).unwrap().unwrap().status, "in_progress");
+}
+
+/// T3: a join run's pane on a Rex host, after a restart, waits for that
+/// host's own read: this Mac's Rex read in full never shows it gone. Its
+/// host's read then does, and its release ends the run.
+#[test]
+fn r2_t3_a_join_runs_pane_on_a_rex_host_waits_for_its_hosts_read() {
+    let mut core = at::core();
+    let d = core.open(&Who::Owner, "On the mini", json!({ "protocol": "none" })).unwrap();
+    on_host(&mut core, "t3mini", "block:t3", "api");
+    join(&mut core, "block:t3", &d, None).unwrap();
+    let (_, a, b) = join_run(&core, "block:t3");
+    assert_eq!(b.instance, "rex:t3mini");
+    // A restart: memory and the mirror gone, and which host the pane is on.
+    core.agents.by_block.clear();
+    core.mirror = crate::mirror::Mirror::default();
+    crate::runtime::rex::remember("block:t3", None);
+    load(&mut core).unwrap();
+    assert_eq!(docket_of(&core, "block:t3").as_deref(), Some(d.as_str()));
+    followed(&mut core);
+    for _ in 0..3 {
+        reconcile(&mut core, ["block:t3".to_string()]);
+        pass(GRACE);
+        tick(&mut core);
+    }
+    assert_eq!(attempt(&core, a.attempt_ref()).phase, AttemptPhase::Running, "this Mac's Rex isn't its host's");
+    assert_eq!(docket_of(&core, "block:t3").as_deref(), Some(d.as_str()));
+    // The host's own follower shows it closed.
+    core.mirror.set_host_link("t3mini", true, None);
+    core.mirror.gone.insert("block:t3".into());
+    reconcile(&mut core, ["block:t3".to_string()]);
+    pass(GRACE);
+    tick(&mut core);
+    assert_eq!(end_of(&core, a.attempt_ref()), (AttemptPhase::Ended, Some(Outcome::Exited), Some(ReasonCode::PaneClosed)));
+}
+
+/// T7: a control row that doesn't read never keeps the hub from starting:
+/// `load` says it, skips it, and tracks every other run's pane.
+#[test]
+fn r2_t7_a_bad_binding_row_never_keeps_the_hub_from_starting() {
+    let mut core = at::core();
+    let d = core.open(&Who::Owner, "Two panes", json!({ "protocol": "none" })).unwrap();
+    for b in ["block:t7a", "block:t7b"] {
+        shown(&mut core, b, "api");
+        reconcile(&mut core, [b.to_string()]);
+        join(&mut core, b, &d, None).unwrap();
+    }
+    core.store.conn().execute("UPDATE exec_bindings SET state = 'bogus' WHERE block = 'block:t7a'", []).unwrap();
+    core.agents.by_block.clear();
+    load(&mut core).unwrap();
+    assert_eq!(docket_of(&core, "block:t7b").as_deref(), Some(d.as_str()), "the other run's pane is tracked");
+}

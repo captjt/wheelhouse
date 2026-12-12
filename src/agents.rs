@@ -159,7 +159,7 @@ pub struct Tracker {
 /// grace runs only once its follower has read its server in full, and
 /// then its release ends the attempt (A19t).
 pub fn load(core: &mut Core) -> Result<()> {
-    let bound = bound_panes(core)?;
+    let bound = bound_panes(core);
     for (block, docket, app, session, host) in &bound {
         if let Some(h) = host {
             crate::runtime::note_host(block, h);
@@ -191,32 +191,61 @@ pub fn load(core: &mut Core) -> Result<()> {
 /// The panes of the runs the tracker owns the end of (B1), as `load`
 /// tracks them: each binding that's live (or stale: kept, M0) with its
 /// block, on its run's docket, with its app, its agent's session, and the
-/// Rex host a basic attempt's pane is on. A pending one isn't an agent yet
-/// (its wrapper waits to be activated): its admission tracks it (B2).
+/// Rex host its pane is on. Not:
+/// - a pending one: it isn't an agent yet (its wrapper waits to be
+///   activated), and its admission tracks it (B2);
+/// - a quarantined attempt's: no release ends it (A19t has no row from
+///   Quarantined), so its pane is the owner's to resolve, through its
+///   attention item, never released again at each start (V8);
+/// - one on a shared docket, or a local docket shared since: those have no
+///   runs (§6.4, N9).
+///
+/// A row that doesn't read is said and skipped: one bad row never keeps
+/// the hub from starting, nor the others from being tracked.
 type BoundPane = (String, String, String, Option<String>, Option<String>);
 
-fn bound_panes(core: &Core) -> Result<Vec<BoundPane>> {
+fn bound_panes(core: &Core) -> Vec<BoundPane> {
     use crate::execution::binding::BindingState;
+    use crate::execution::state::AttemptPhase;
     let c = core.store.conn();
+    let ids = (|| -> Result<Vec<String>> {
+        let mut st = c.prepare("SELECT binding_id FROM exec_bindings WHERE state <> 'released' ORDER BY created_at, binding_id")?;
+        let ids = st.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(ids)
+    })();
+    let ids = ids.unwrap_or_else(|e| {
+        say!("runs: the bindings couldn't be read, and no run's pane is tracked from them: {e:#}");
+        Vec::new()
+    });
     let mut out = Vec::new();
-    for b in cs::live_bindings(c)? {
-        let Some(block) = b.block.clone().filter(|_| matches!(b.state, BindingState::Live | BindingState::Stale)) else { continue };
-        let (Some(run), Some(a)) = (cs::run(c, b.run_id)?, cs::attempt(c, b.attempt_ref())?) else { continue };
-        if !a.kind.tracker_owned() || a.phase == crate::execution::state::AttemptPhase::Ended {
-            continue;
-        }
-        let spec = run.spec().ok();
-        let app = spec.as_ref().map_or_else(|| "agent".to_string(), |s| cs::word(&s.agent.app));
-        let host = match spec.map(|s| s.placement) {
-            Some(crate::execution::spec::Placement::Basic { host }) => Some(host),
-            _ => None,
+    for id in ids {
+        let one = || -> Result<Option<BoundPane>> {
+            let bid = crate::execution::ids::BindingId(crate::execution::ids::Id128::parse(&id).map_err(|e| anyhow::anyhow!("{e}"))?);
+            let Some(b) = cs::binding(c, bid)? else { return Ok(None) };
+            let Some(block) = b.block.clone().filter(|_| matches!(b.state, BindingState::Live | BindingState::Stale)) else { return Ok(None) };
+            let (Some(run), Some(a)) = (cs::run(c, b.run_id)?, cs::attempt(c, b.attempt_ref())?) else { return Ok(None) };
+            if !a.kind.tracker_owned() || matches!(a.phase, AttemptPhase::Ended | AttemptPhase::Quarantined) || shared(core, &run.docket) {
+                return Ok(None);
+            }
+            let spec = run.spec().ok();
+            let app = spec.as_ref().map_or_else(|| "agent".to_string(), |s| cs::word(&s.agent.app));
+            // The pane on the docket, as its claims last named it.
+            let on = core.store.state(&run.docket).ok().flatten().and_then(|st| st.agents_on().find(|x| x.agent.block == block).cloned());
+            // Its Rex host: the binding's server when it's a host's, else
+            // the claim's: an agent on a Rex host stays that host's, even
+            // before its follower connects (as the claims' loop notes it).
+            let host = Some(b.instance.clone()).filter(|i| i.starts_with("rex:")).or_else(|| on.as_ref().map(|x| x.agent.host.clone()).filter(|h| h.starts_with("rex:")));
+            // The agent's session, as its hooks last claimed it on the docket.
+            let session = b.agent_session.clone().or_else(|| on.and_then(|x| x.session));
+            Ok(Some((block, run.docket.clone(), app, session, host)))
         };
-        // The agent's session, as its hooks last claimed it on the docket.
-        let claimed = || core.store.state(&run.docket).ok().flatten().and_then(|st| st.agents_on().filter(|x| x.agent.block == block).find_map(|x| x.session.clone()));
-        let session = b.agent_session.clone().or_else(claimed);
-        out.push((block, run.docket.clone(), app, session, host));
+        match one() {
+            Ok(Some(p)) => out.push(p),
+            Ok(None) => {}
+            Err(e) => say!("runs: binding {id} doesn't read, and its pane isn't tracked from it: {e:#}"),
+        }
     }
-    Ok(out)
+    out
 }
 
 /// `docket`'s pen came back: each of this Mac's agents it still has on
