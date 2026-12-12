@@ -178,7 +178,7 @@ n0=$(state | jq '.dockets | length')
 set_studio_world() { until mkdir "$t/rex.json.lock" 2>/dev/null; do sleep 0.05; done; jq "$1" "$t/rex.json" >"$t/rex.tmp" && mv "$t/rex.tmp" "$t/rex.json"; rmdir "$t/rex.json.lock"; }
 set_studio_world '.hosts.studio.fail_open = true'
 r=$(curl -sS -H 'x-wheelhouse: 1' -H 'content-type: application/json' -w '\n%{http_code}' -X POST "$base/api/agents/start" -d '{"app": "claude-code", "host": "rex:studio", "cwd": "~/git/app", "prompt": "Never starts"}')
-[ "$(tail -1 <<<"$r")" = 400 ] && grep -q 'connection refused' <<<"$r" || fail "a failed start wasn't refused: $r"
+[ "$(tail -1 <<<"$r")" = 400 ] && grep -q 'no Rex server is running' <<<"$r" || fail "a failed start wasn't refused: $r"
 D_GONE=$(state | jq -r '[.dockets[] | select(.title == "Never starts")][0].id')
 [ -n "$D_GONE" ] && [ "$D_GONE" != null ] || fail "no docket for the failed start"
 api "$base/api/dockets/$D_GONE" | jq -e '.docket.status == "dropped" and ([.entries[] | select(.kind == "note") | .body] | any(startswith("Its agent didn'"'"'t start")))' >/dev/null ||

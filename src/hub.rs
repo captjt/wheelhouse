@@ -3489,7 +3489,11 @@ mod fleet_tests {
     fn recorder(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
         let log = dir.join("calls.log");
         let bin = dir.join("runtime-recorder");
-        std::fs::write(&bin, format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >>'{}'\necho 'connection refused' >&2\nexit 1\n", log.display())).unwrap();
+        std::fs::write(
+            &bin,
+            format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >>'{}'\necho 'Error: no Rex server is running at /tmp/rex.sock, and autostart is disabled' >&2\nexit 4\n", log.display()),
+        )
+        .unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         (bin, log)
@@ -3551,7 +3555,7 @@ mod fleet_tests {
         let calls = std::fs::read_to_string(&log).unwrap_or_default();
         assert!(!calls.contains("isolated test"), "no task went out: {calls}");
         let control = format!("{:#}", control.expect_err("the stand-in refuses"));
-        assert!(control.contains("connection refused"), "{control}");
+        assert!(control.contains("no Rex server is running"), "{control}");
         assert!(calls.lines().count() == 1 && calls.contains("new wheelhouse") && calls.contains("control"), "one call, the control's only: {calls}");
         assert_eq!(studio.lock().store.entries(&d).unwrap().len(), mbp.lock().store.entries(&d).unwrap().len(), "nothing written on the copy");
     }

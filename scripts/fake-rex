@@ -14,9 +14,10 @@
 # "label", "blocks": [{"block_id", "label", "cwd", "process", "records": [...]}]}]}],
 # "previews": {"<item id>": "markdown"}, "home": "/Users/you", "restarts": 0,
 # "hosts": {"<label>": {"home", "sessions": [...]}}}. Adding to "restarts"
-# ends the event stream, as a server restart does. Opening a session or a
-# pane: "fail_open": true refuses it before anything is made, as a server
-# that's gone does; "open_reply": "bad" makes it and then answers with JSON
+# ends the event stream, as a server restart does. Errors are said as the
+# real CLI says them: an "Error: " line, and its exit status. Opening a
+# session or a pane: "fail_open": true refuses it before anything is made,
+# as a server that's gone does (exit 4); "open_reply": "bad" makes it and then answers with JSON
 # that doesn't read, and "lost" makes it and then fails, as a connection
 # that drops after the request went in; "open_delay": N waits N seconds
 # first (counting each wait in "opening"); and "fail_rename": N names a new
@@ -71,7 +72,7 @@ q() { # filter [jq args...]
 
 # Before a pane opens: a server that's gone refuses, a slow one waits.
 before_open() {
-  if [ "$(q '$w.fail_open // false')" = true ]; then echo "rex: connection refused: the server isn't running" >&2; exit 1; fi
+  if [ "$(q '$w.fail_open // false')" = true ]; then echo "Error: no Rex server is running at /tmp/rex.sock, and autostart is disabled" >&2; exit 4; fi
   local delay
   delay=$(q '$w.open_delay // 0')
   if [ "$delay" != 0 ]; then
@@ -83,7 +84,7 @@ before_open() {
 open_reply() { # json
   case "$(q '$w.open_reply // ""' | jq -r .)" in
     bad) echo '{"session_id": "trunc' ;;
-    lost) echo "rex: lost the connection to the server" >&2; exit 1 ;;
+    lost) echo 'Error: stream response "control-1" failed: connection lost' >&2; exit 1 ;;
     *) printf '%s\n' "$1" ;;
   esac
 }
@@ -239,7 +240,7 @@ case "${1:-}" in
         # block rename -s SESSION BLOCK NAME: the next "fail_rename" fail.
         if [ "$(q '$w.fail_rename // 0')" != 0 ]; then
           edit '.fail_rename -= 1'
-          echo "rex: block rename: the pane isn't ready" >&2
+          echo "Error: block rename: the pane isn't ready" >&2
           exit 1
         fi
         edit '(.sessions[] | select(.session_id == $s) | .windows[].blocks[] | select(.block_id == $b) | .label) = $l' \

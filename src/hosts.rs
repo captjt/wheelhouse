@@ -152,7 +152,8 @@ pub async fn browse(host: &Host, path: &str) -> Result<Value> {
 /// path an agent starts in. `~/x` becomes the host's own home's `x`.
 pub async fn resolve(host: &Host, path: &str) -> Result<String> {
     // A Rex host lists folders only through a terminal there: with none, a
-    // full path is taken as it is (Rex refuses one that isn't there).
+    // full path is taken as it is. Rex doesn't refuse one that isn't there:
+    // its terminal starts in the home folder instead.
     if let Host::Rex(h) = host
         && !crate::runtime::rex::Rex::has_terminal(h)
     {

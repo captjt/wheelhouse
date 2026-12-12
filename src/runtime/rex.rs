@@ -90,10 +90,9 @@ pub fn remember(id: &str, host: Option<&str>) {
     }
 }
 
-/// Whether a failed Rex call definitely did nothing: the server wasn't
-/// reached, or its target was missing. Used for a paste (`rex api call
-/// block.event`) and for a call that makes a pane (`rex new`, `rex run`).
-fn rex_refused_before(stderr: &str) -> bool {
+/// Whether a failed `rex api call block.event` definitely did not paste into
+/// the pane (server unreachable or target missing before pasting).
+fn rex_refused_before_paste(stderr: &str) -> bool {
     let lower = stderr.to_ascii_lowercase();
     lower.contains("connection refused")
         || lower.contains("not running")
@@ -102,6 +101,50 @@ fn rex_refused_before(stderr: &str) -> bool {
         || lower.contains("session not found")
         || lower.contains("block not found")
         || lower.contains("simulated rex server down")
+}
+
+/// Whether a failed `rex new` or `rex run` definitely made nothing, read
+/// from Rex's own error line (`Error: …`, what the CLI prints last) and its
+/// exit status, never from other text a stray warning could carry:
+///
+/// - its words were refused as the CLI read them (exit 2, with its usage);
+/// - the server wasn't reached (exit 4: no server running there, an
+///   unknown host, a socket that isn't there or isn't the caller's);
+/// - the session to open it in isn't there (exit 3, `session target … not
+///   found`);
+/// - the server refused the call by a code that means it made nothing:
+///   Rex's create calls fail whole, closing anything they made first.
+///
+/// Anything else, `timeout` and `internal` among them, may have made the
+/// pane: unknown.
+fn rex_refused_create(status: Option<i32>, stderr: &str) -> bool {
+    let Some(line) = stderr.lines().find_map(|l| l.strip_prefix("Error: ")) else { return false };
+    if status == Some(2) && stderr.contains("\nUsage:\n") {
+        return true;
+    }
+    const UNREACHED: [&str; 5] = ["no Rex server is running", "connecting to Rex server", "permission denied connecting to", "no socket at this path", "no host has that label"];
+    if status == Some(4) && UNREACHED.iter().any(|p| line.contains(p)) {
+        return true;
+    }
+    if status == Some(3) && line.starts_with("session target ") && line.ends_with(" not found") {
+        return true;
+    }
+    let code = line.rsplit_once(" code=").map(|(_, c)| c.trim_end_matches(')'));
+    matches!(
+        code,
+        Some(
+            "bad_request"
+                | "not_found"
+                | "method_not_found"
+                | "session_not_found"
+                | "conflict"
+                | "not_supported"
+                | "refused"
+                | "client_unavailable"
+                | "too_large"
+                | "revision_too_low"
+        )
+    )
 }
 
 /// How long a call that makes a pane may take before its outcome is
@@ -242,7 +285,7 @@ impl Rex {
         };
         if !out.status.success() {
             let err = super::redact_secrets(String::from_utf8_lossy(&out.stderr).trim());
-            if rex_refused_before(&err) {
+            if rex_refused_before_paste(&err) {
                 bail!("rex api call block.event: {err}");
             }
             let detail = if err.is_empty() { format!("exit {}", out.status) } else { err };
@@ -323,7 +366,7 @@ impl Rex {
 
     /// A call that makes a pane (`rex new`, `rex run`), and its reply.
     /// Not created: the CLI didn't run, or Rex said it refused before
-    /// making anything (`rex_refused_before`). Once the request is in, a
+    /// making anything (`rex_refused_create`). Once the request is in, a
     /// timeout, a reply that doesn't read, or any other failure may come
     /// after the pane opened: those are `MaybeCreated`, never a definite no.
     async fn create_json(&self, args: &[&str], wait: Duration) -> Result<Value> {
@@ -339,7 +382,7 @@ impl Rex {
         };
         if !out.status.success() {
             let err = super::redact_secrets(String::from_utf8_lossy(&out.stderr).trim());
-            if rex_refused_before(&err) {
+            if rex_refused_create(out.status.code(), &err) {
                 bail!("rex {ours}: {err}");
             }
             let detail = if err.is_empty() { format!("{}", out.status) } else { err };
@@ -1221,6 +1264,40 @@ mod tests {
         assert!(!crate::runtime::pasted(&err_refused), "pre-paste connection refused must NOT be MaybeTyped, got: {err_refused:#}");
         let err_timeout = res_timeout.expect_err("timeout after paste must fail");
         assert!(crate::runtime::pasted(&err_timeout), "timeout after paste must be MaybeTyped, got: {err_timeout:#}");
+    }
+
+    /// Rex's own error lines, as its CLI prints them (`Error: …` and its
+    /// exit status, read from the real CLI with calls that make nothing):
+    /// only a refusal that made nothing is "not created".
+    #[test]
+    fn a_create_is_not_created_only_when_rex_says_it_refused() {
+        let no = |status: i32, err: &str| assert!(rex_refused_create(Some(status), err), "not created: {status} {err}");
+        let maybe = |status: i32, err: &str| assert!(!rex_refused_create(Some(status), err), "unknown: {status} {err}");
+        // Its words refused as the CLI read them.
+        no(2, "Error: unknown flag: --definitely-not-a-flag\n\nUsage:\n  rex new [LABEL] [-- COMMAND...] [flags]");
+        // No server reached: none running, an unknown host, a socket not there.
+        no(4, "Error: no Rex server is running at /tmp/rex.sock, and autostart is disabled");
+        no(4, "Error: REX_SERVER: no Rex server is running at /tmp/rex.sock, and autostart is disabled");
+        no(
+            4,
+            "Error: connecting to Rex server: probing https://nowhere: connecting to API control: failed to WebSocket dial: dial tcp: lookup nowhere: no such host\nprobing http://nowhere:7297: …",
+        );
+        // No session to open it in.
+        no(3, "Error: session target \"session:dead\" not found");
+        // The server refused it by a code that means nothing was made.
+        no(3, "Error: stream response \"control-1\" failed: netapi: no handler for method \"session.create\" (status=404 code=method_not_found)");
+        no(1, "Error: stream response \"control-1\" failed: too many sessions (status=409 code=conflict)");
+        // Anything else may have made it.
+        maybe(1, "Error: stream response \"control-1\" failed: connection lost");
+        maybe(1, "Error: stream response \"control-1\" failed: took too long (status=504 code=timeout)");
+        maybe(1, "Error: stream response \"control-1\" failed: oops (status=500 code=internal)");
+        maybe(1, "Error: stream response \"control-1\" failed: new (status=418 code=teapot)");
+        maybe(2, "Error: bad things");
+        maybe(4, "Error: lost the server after the request");
+        // Only Rex's own error line counts, never a warning before it.
+        maybe(1, "warning: connection refused earlier, retried\nError: stream response \"control-1\" failed: connection lost");
+        maybe(4, "no Rex server is running, said elsewhere");
+        maybe(1, "dial unix: connection refused");
     }
 
     /// A new pane's outcome (T03): created once Rex gives its ids, a rename
