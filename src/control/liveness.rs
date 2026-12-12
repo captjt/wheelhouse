@@ -307,7 +307,8 @@ pub fn quarantine(core: &mut Core, d: &Due) -> Result<bool> {
 /// The sweep, every `every`, for as long as the hub runs: supervised in
 /// `serve` beside the dispatcher.
 pub async fn run(shared: Shared) {
-    let mut st = Sweep::new(Settings::default(), embedded_pass(), Instant::now());
+    // `execution.starting_stall` and `execution.unknown_stall` (§4.6).
+    let mut st = Sweep::new(crate::settings::registry::liveness_settings(), embedded_pass(), Instant::now());
     let mut t = tokio::time::interval(st.settings.every);
     loop {
         t.tick().await;
