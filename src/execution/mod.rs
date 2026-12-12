@@ -109,6 +109,192 @@ mod tests {
         }
     }
 
+    // ---- §3 and §4, item for item ----------------------------------------------
+    //
+    // Every struct, enum, type alias and constant the doc's Rust blocks in §3
+    // and §4 define is here with the same attributes and members, token for
+    // token (comments and trailing commas aside), and every `pub fn` signature
+    // the doc gives is here too. Bodies aren't compared.
+
+    /// Rust source with its comments removed (string-aware).
+    fn strip_comments(src: &str) -> String {
+        let (mut out, mut chars) = (String::new(), src.chars().peekable());
+        let mut in_str = false;
+        while let Some(c) = chars.next() {
+            if in_str {
+                out.push(c);
+                if c == '\\' {
+                    out.extend(chars.next());
+                } else if c == '"' {
+                    in_str = false;
+                }
+            } else if c == '"' {
+                in_str = true;
+                out.push(c);
+            } else if c == '/' && chars.peek() == Some(&'/') {
+                while chars.peek().is_some_and(|&n| n != '\n') {
+                    chars.next();
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    /// Identifiers, string literals and single punctuation marks.
+    fn tokens(src: &str) -> Vec<String> {
+        let (mut out, mut chars) = (Vec::new(), src.chars().peekable());
+        while let Some(c) = chars.next() {
+            if c.is_whitespace() {
+                continue;
+            }
+            let mut t = c.to_string();
+            if c == '"' {
+                while let Some(n) = chars.next() {
+                    t.push(n);
+                    if n == '\\' {
+                        t.extend(chars.next());
+                    } else if n == '"' {
+                        break;
+                    }
+                }
+            } else if c.is_alphanumeric() || c == '_' {
+                while chars.peek().is_some_and(|n| n.is_alphanumeric() || *n == '_') {
+                    t.extend(chars.next());
+                }
+            }
+            out.push(t);
+        }
+        // A trailing comma is formatting, not shape.
+        let mut kept: Vec<String> = Vec::with_capacity(out.len());
+        for (i, t) in out.iter().enumerate() {
+            if t == "," && out.get(i + 1).is_some_and(|n| n == "}" || n == ")" || n == "]") {
+                continue;
+            }
+            kept.push(t.clone());
+        }
+        kept
+    }
+
+    /// The end of the item at `i` (exclusive): a struct's or enum's matching
+    /// brace (or a tuple struct's `;`), or a type's or constant's `;` at depth 0.
+    fn item_end(t: &[String], i: usize) -> usize {
+        let braced = (t[i + 1] == "struct" || t[i + 1] == "enum") && t.get(i + 3).is_some_and(|x| x == "{");
+        let mut depth = 0i32;
+        for (j, tok) in t.iter().enumerate().skip(i) {
+            match tok.as_str() {
+                "{" | "(" | "[" => depth += 1,
+                "}" | ")" | "]" => {
+                    depth -= 1;
+                    if braced && depth == 0 {
+                        return j + 1;
+                    }
+                }
+                ";" if depth == 0 => return j + 1,
+                _ => {}
+            }
+        }
+        t.len()
+    }
+
+    /// Items by name: `struct`, `enum`, `type` and `const` with the attributes
+    /// before them; and every `pub fn` signature, up to its body or `;`.
+    fn items(t: &[String]) -> (std::collections::BTreeMap<String, Vec<String>>, Vec<Vec<String>>) {
+        let mut found = std::collections::BTreeMap::new();
+        let mut sigs = Vec::new();
+        let mut i = 0;
+        while i + 2 < t.len() {
+            if t[i] == "pub" && ["struct", "enum", "type", "const"].contains(&t[i + 1].as_str()) && t[i + 2].starts_with(|c: char| c.is_alphabetic()) {
+                // The attributes just before: `# [ … ]` groups.
+                let mut start = i;
+                while start >= 1 && t[start - 1] == "]" {
+                    let mut depth = 0;
+                    let mut k = start - 1;
+                    loop {
+                        match t[k].as_str() {
+                            "]" => depth += 1,
+                            "[" => depth -= 1,
+                            _ => {}
+                        }
+                        if depth == 0 {
+                            break;
+                        }
+                        k -= 1;
+                    }
+                    if k >= 1 && t[k - 1] == "#" {
+                        start = k - 1;
+                    } else {
+                        break;
+                    }
+                }
+                let end = item_end(t, i);
+                found.entry(t[i + 2].clone()).or_insert_with(|| t[start..end].to_vec());
+                i = end;
+                continue;
+            }
+            if t[i] == "pub" && t[i + 1] == "fn" {
+                let mut depth = 0;
+                let mut j = i;
+                while j < t.len() {
+                    match t[j].as_str() {
+                        "(" | "[" | "<" => depth += 1,
+                        ")" | "]" => depth -= 1,
+                        ">" if t[j - 1] != "-" => depth -= 1,
+                        "{" | ";" if depth == 0 => break,
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                sigs.push(t[i..j].to_vec());
+            }
+            i += 1;
+        }
+        (found, sigs)
+    }
+
+    #[test]
+    fn types_match_sections_3_and_4_item_for_item() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let doc = std::fs::read_to_string(root.join("docs/fleet-v2.md")).unwrap();
+        let (a, b) = (doc.find("\n## 3. ").unwrap(), doc.find("\n## 5. ").unwrap());
+        let mut doc_code = String::new();
+        for block in doc[a..b].split("```rust").skip(1) {
+            doc_code.push_str(block.split("```").next().unwrap());
+            doc_code.push('\n');
+        }
+        let (want, want_sigs) = items(&tokens(&strip_comments(&doc_code)));
+        assert!(want.len() >= 150 && want_sigs.len() >= 18, "read {} items and {} signatures from the doc", want.len(), want_sigs.len());
+        eprintln!("{} items and {} signatures checked against the doc", want.len(), want_sigs.len());
+
+        let mut all = Vec::new();
+        files(&root.join("src/execution"), &mut all);
+        let mut ours = String::new();
+        for path in all.iter().filter(|p| !p.file_name().is_some_and(|n| n == "fixtures.rs" || n == "tests.rs")) {
+            let text = std::fs::read_to_string(path).unwrap();
+            ours.push_str(non_test(&text));
+            ours.push('\n');
+        }
+        let our_tokens = tokens(&strip_comments(&ours));
+        let (have, _) = items(&our_tokens);
+
+        let mut wrong = Vec::new();
+        for (name, doc_item) in &want {
+            match have.get(name) {
+                None => wrong.push(format!("{name}: missing")),
+                Some(item) if item != doc_item => wrong.push(format!("{name}:\n  doc:  {}\n  code: {}", doc_item.join(" "), item.join(" "))),
+                Some(_) => {}
+            }
+        }
+        let joined = format!(" {} ", our_tokens.join(" "));
+        for sig in &want_sigs {
+            if !joined.contains(&format!(" {} ", sig.join(" "))) {
+                wrong.push(format!("signature missing: {}", sig.join(" ")));
+            }
+        }
+        assert!(wrong.is_empty(), "{} differences from docs/fleet-v2.md:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
     #[test]
     fn the_whitelist_test_would_catch_an_import() {
         // Built at run time, so this file doesn't name them itself.

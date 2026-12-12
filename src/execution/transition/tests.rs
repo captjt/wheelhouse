@@ -713,3 +713,212 @@ fn run_status_is_derived_as_section_4_3_says() {
     assert_eq!(run_status(Desired::Run, Some(Ended), false), S::Ended);
     assert_eq!(run_status(Desired::Run, Some(Ended), true), S::Queued, "R4");
 }
+
+// ---- The doc, row for row ------------------------------------------------------------
+//
+// docs/fleet-v2.md §4.2, §4.3 and §4.5 and this file agree row for row and
+// in order (the lead, M1-A r1). A doc change to §4 needs the same change here,
+// and these tests fail until both say the same.
+
+fn doc() -> String {
+    std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/fleet-v2.md")).unwrap()
+}
+
+/// The table whose header line starts with `header`, as rows of trimmed cells.
+fn table(doc: &str, header: &str) -> Vec<Vec<String>> {
+    let start = doc.find(header).unwrap_or_else(|| panic!("no table {header:?} in the doc"));
+    doc[start..].lines().skip(2).take_while(|l| l.starts_with('|')).map(|l| l.trim().trim_matches('|').split('|').map(|c| c.trim().to_string()).collect()).collect()
+}
+
+/// Backticked words, in order.
+fn ticks(s: &str) -> Vec<String> {
+    s.split('`').skip(1).step_by(2).map(str::to_string).collect()
+}
+
+/// A text with its parenthesized parts removed.
+fn bare(s: &str) -> String {
+    let (mut out, mut depth) = (String::new(), 0);
+    for c in s.chars() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            _ if depth == 0 => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn from_name<T: serde::de::DeserializeOwned>(name: &str) -> T {
+    let snake: String =
+        name.chars().enumerate().flat_map(|(i, c)| if c.is_uppercase() && i > 0 { vec!['_', c.to_ascii_lowercase()] } else { vec![c.to_ascii_lowercase()] }).collect();
+    serde_json::from_value(serde_json::Value::String(snake)).unwrap_or_else(|e| panic!("{name:?}: {e}"))
+}
+
+/// "Offered, Reserved or Preparing", "Unknown, prior Starting", "Any phase but Ended and Quarantined".
+fn doc_phases<T: serde::de::DeserializeOwned + PartialEq + Copy>(s: &str, all: &[T]) -> Vec<T> {
+    let s = bare(s);
+    if let Some(but) = s.trim().strip_prefix("Any phase but ") {
+        let except: Vec<T> = but.split(" and ").map(|n| from_name(n.trim())).collect();
+        return all.iter().copied().filter(|p| !except.contains(p)).collect();
+    }
+    s.split(", ").flat_map(|x| x.split(" or ")).map(str::trim).filter(|x| !x.is_empty() && !x.starts_with("prior ")).map(from_name).collect()
+}
+
+/// "`declined` (Worker: …), `capacity_declined` (Provider), `void`, `new_boot` (Observer)":
+/// each event before a parenthesis, with each actor the parenthesis names before a colon.
+fn doc_on<E: serde::de::DeserializeOwned + Copy>(cell: &str) -> Vec<(E, Actor)> {
+    let (mut out, mut pending) = (vec![], vec![]);
+    let mut rest = cell;
+    while let Some(i) = rest.find(['`', '(']) {
+        if rest[i..].starts_with('`') {
+            let end = rest[i + 1..].find('`').unwrap() + i + 1;
+            pending.push(from_name::<E>(&rest[i + 1..end]));
+            rest = &rest[end + 1..];
+        } else {
+            let mut depth = 0;
+            let end = rest[i..]
+                .char_indices()
+                .find(|&(_, c)| {
+                    depth += match c {
+                        '(' => 1,
+                        ')' => -1,
+                        _ => 0,
+                    };
+                    depth == 0
+                })
+                .unwrap()
+                .0
+                + i;
+            let who = rest[i + 1..end].split(':').next().unwrap();
+            let actors: Vec<Actor> = who.split(", ").map(|a| from_name(a.trim())).collect();
+            for e in pending.drain(..) {
+                out.extend(actors.iter().map(|&a| (e, a)));
+            }
+            rest = &rest[end + 1..];
+        }
+    }
+    assert!(pending.is_empty(), "{cell}: an event with no actor");
+    out
+}
+
+#[test]
+fn edges_match_section_4_2_row_for_row() {
+    let doc = doc();
+    let rows = table(&doc, "| # | From → To | On (event, actor) | Guard | Persisted |");
+    let mut begins = vec![];
+    let mut steps = vec![];
+    for r in &rows {
+        if r[0] == "A13" {
+            continue; // removed in round 3 (N10)
+        }
+        let (from, to) = r[1].split_once(" → ").unwrap_or_else(|| panic!("{}: {}", r[0], r[1]));
+        if from.starts_with("none") {
+            begins.push((r[0].clone(), r[2].clone(), to.to_string()));
+        } else {
+            steps.push(r);
+        }
+    }
+    // A1, A30, A32.
+    assert_eq!(begins.len(), BEGINS.len());
+    for ((id, on, to), b) in begins.iter().zip(BEGINS) {
+        assert_eq!(id, &b.edge.to_string());
+        let actor: Actor = from_name(on.rsplit_once('(').unwrap().1.trim_end_matches(')').split(':').next().unwrap());
+        assert_eq!(actor, b.actor, "{id}'s actor");
+        assert_eq!(from_name::<AttemptPhase>(to.split_whitespace().next().unwrap()), b.to, "{id}'s first phase");
+    }
+    // Every step row, in order.
+    assert_eq!(steps.len(), EDGES.len(), "the doc has {} step rows, EDGES {}", steps.len(), EDGES.len());
+    for (r, row) in steps.iter().zip(EDGES) {
+        let id = &r[0];
+        assert_eq!(id, &row.edge.to_string(), "rows out of order");
+        let (from, to) = r[1].split_once(" → ").unwrap();
+        assert_eq!(doc_phases(from, &AttemptPhase::ALL), row.from, "{id}'s From");
+        let first = to.split(|c: char| c.is_whitespace() || c == '(').find(|w| !w.is_empty()).unwrap().trim_matches('`');
+        let target = match first {
+            "Same" => Target::Same,
+            "Prior" => Target::Prior,
+            p => Target::Phase(from_name(p)),
+        };
+        assert_eq!(target, row.to, "{id}'s To");
+        if target == Target::Phase(Ended) {
+            let outcomes: BTreeSet<String> = ticks(to).into_iter().filter(|w| serde_json::from_value::<Outcome>(serde_json::Value::String(w.clone())).is_ok()).collect();
+            let ours: BTreeSet<String> = row.edge.outcomes().iter().map(|o| serde_json::to_value(o).unwrap().as_str().unwrap().to_string()).collect();
+            assert_eq!(outcomes, ours, "{id}'s outcomes");
+        }
+        assert_eq!(doc_on::<On>(&r[2]), row.on, "{id}'s On");
+        let guard: Guard = from_name(&ticks(&r[3])[0]);
+        assert_eq!(guard, row.guard, "{id}'s guard");
+    }
+}
+
+#[test]
+fn run_edges_match_section_4_3_row_for_row() {
+    let doc = doc();
+    let rows = table(&doc, "| # | From → To | On (event, actor) | Guard | Persisted |");
+    // The first such table is §4.2's; §4.3's follows "### 4.3".
+    let s43 = &doc[doc.find("### 4.3 ").unwrap()..];
+    let rows43 = table(s43, "| # | From → To | On (event, actor) | Guard | Persisted |");
+    assert_ne!(rows.len(), rows43.len());
+    let (r1, rest) = rows43.split_first().unwrap();
+    assert_eq!(r1[0], "R1");
+    assert!(r1[1].starts_with("none → Queued") && r1[2].contains("(Control"), "R1 is run_begin, for Control");
+    assert_eq!(run_begin(Actor::Control).map(|s| (s.edge, s.to)), Ok((RunEdge::R1, RunStatus::Queued)));
+    assert_eq!(rest.len(), RUN_EDGES.len());
+    for (r, row) in rest.iter().zip(RUN_EDGES) {
+        let id = &r[0];
+        assert_eq!(id, &row.edge.to_string(), "rows out of order");
+        let (from, to) = r[1].split_once(" → ").unwrap();
+        let statuses = [
+            RunStatus::Queued,
+            RunStatus::Placing,
+            RunStatus::Starting,
+            RunStatus::Running,
+            RunStatus::Waiting,
+            RunStatus::Suspended,
+            RunStatus::Finishing,
+            RunStatus::Uncertain,
+            RunStatus::Stopping,
+            RunStatus::Ended,
+        ];
+        assert_eq!(doc_phases(from, &statuses), row.from, "{id}'s From");
+        let first = to.split_whitespace().next().unwrap();
+        let target = match (first, ticks(to).first()) {
+            ("Ended", Some(o)) => RunTarget::EndedAs(from_name(o)),
+            ("Ended", None) => RunTarget::EndedAsAttempt,
+            (s, _) => RunTarget::Status(from_name(s)),
+        };
+        assert_eq!(target, row.to, "{id}'s To");
+        assert_eq!(doc_on::<RunOn>(&r[2]), row.on, "{id}'s On");
+        assert_eq!(from_name::<RunGuard>(&ticks(&r[3])[0]), row.guard, "{id}'s guard");
+    }
+    for r in table(&doc, "| Run guard | Passes when |") {
+        let g: RunGuard = from_name(r[0].trim_matches('`'));
+        assert_eq!(g.definition(), r[1], "{}'s definition", r[0]);
+    }
+}
+
+#[test]
+fn guards_match_section_4_5() {
+    let doc = doc();
+    let rows = table(&doc, "| Guard | Passes when | Rows |");
+    assert_eq!(rows.len(), Guard::ALL.len());
+    for (r, g) in rows.iter().zip(Guard::ALL) {
+        assert_eq!(r[0].trim_matches('`'), g.name(), "guards out of order");
+        assert_eq!(g.definition(), r[1], "{}'s definition", g.name());
+        let mut listed = BTreeSet::new();
+        for item in bare(&r[2]).split(", ").map(str::trim) {
+            match item.split_once('–') {
+                Some((a, b)) => {
+                    let pos = |id: &str| Edge::ALL.iter().position(|e| e.to_string() == id).unwrap_or_else(|| panic!("{id}"));
+                    listed.extend(Edge::ALL[pos(a)..=pos(b)].iter().copied());
+                }
+                None => {
+                    listed.insert(*Edge::ALL.iter().find(|e| e.to_string() == item).unwrap_or_else(|| panic!("{item:?}")));
+                }
+            }
+        }
+        let used: BTreeSet<Edge> = EDGES.iter().filter(|row| row.guard == g).map(|row| row.edge).collect();
+        assert_eq!(listed, used, "the rows {} guards", g.name());
+    }
+}
