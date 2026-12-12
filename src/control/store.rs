@@ -1180,6 +1180,12 @@ pub fn outbox_push(
     Ok(cmd)
 }
 
+/// The worker journaled every command through `through` (§5.4 #5,
+/// `ack_commands`): they're acknowledged, and never sent again. The count.
+pub fn ack_commands(c: &Connection, principal: &str, through: u64) -> Result<usize> {
+    Ok(c.execute("UPDATE exec_outbox SET state = 'acked' WHERE principal = ?1 AND cmd_seq <= ?2 AND state = 'pending'", params![principal, through as i64])?)
+}
+
 /// The commands waiting for `principal`, in `cmd_seq` order.
 pub fn outbox_pending(c: &Connection, principal: &str) -> Result<Vec<crate::execution::wire::WireCommand>> {
     let mut st = c.prepare("SELECT body FROM exec_outbox WHERE principal = ?1 AND state = 'pending' ORDER BY cmd_seq")?;

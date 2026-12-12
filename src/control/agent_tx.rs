@@ -91,9 +91,14 @@ pub fn release_only(tx: &mut Tx<'_>, s: &mut Signer<'_>, docket: &str, block: &s
     let mut out = Released::default();
     let c = tx.conn();
     let at = crate::time::now_ms();
-    out.let_go = cs::held_on_block(c, block)?;
-    for a in &out.let_go {
-        cs::release_held(c, *a, &at)?;
+    // The pane shown gone, or its agent's process gone, is the absence
+    // proof an attempt `mark_lost` kept charged waits for (V8); a pane that
+    // only left its docket isn't.
+    if matches!(end.why, ReasonCode::PaneClosed | ReasonCode::AgentExited) {
+        out.let_go = cs::held_on_block(c, block)?;
+        for a in &out.let_go {
+            cs::release_held(c, *a, &at)?;
+        }
     }
     let bound = match cs::binding_by_block(c, block)? {
         Some(b) => Some((

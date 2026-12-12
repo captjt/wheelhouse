@@ -400,3 +400,23 @@ fn not_created_binds_once_more_then_ends() {
     let released: String = core.store.conn().query_row("SELECT state FROM exec_allocations WHERE run_id = ?1", [acc.run.hex()], |r| r.get(0)).unwrap();
     assert_eq!(released, "released");
 }
+
+/// §5.4 #5: what the worker journaled is acknowledged and never sent
+/// again; a command it refused is void.
+#[test]
+fn acknowledged_commands_are_sent_once_and_a_refused_one_is_void() {
+    let mut core = core();
+    let (_, me, _, _) = registered(&mut core, "99999999999999999999999999999999", "block:11");
+    let pending = commands(&core);
+    assert_eq!(pending.iter().map(|c| c.cmd_seq).collect::<Vec<_>>(), [1, 2], "Bind, then Activate");
+    let to = cs::worker_principal(worker());
+    assert_eq!(cs::ack_commands(core.store.conn(), &to, 1).unwrap(), 1);
+    assert_eq!(commands(&core).iter().map(|c| c.cmd_seq).collect::<Vec<_>>(), [2]);
+    let rejected = EventBody::CommandRejected { command: pending[1].command, reason: ReasonCode::Other, detail: "no".into() };
+    let bytes = serde_json::to_string(&rejected).unwrap();
+    let ev = WireEvent { stream: Stream::Principal, seq: 1, event: EventId(cs::new_id()), lane: Lane::Control, digest: Digest::of(bytes.as_bytes()), bytes };
+    let b = batch(&mut core, &principal(), &[ev]).unwrap();
+    assert_eq!(b.taken[0].disposition, Disposition::Admitted);
+    assert!(commands(&core).is_empty());
+    assert_eq!(cs::attempt(core.store.conn(), me).unwrap().unwrap().phase, AttemptPhase::Starting);
+}

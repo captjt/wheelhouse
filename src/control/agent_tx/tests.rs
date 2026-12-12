@@ -237,6 +237,10 @@ fn a_marked_lost_attempt_lets_go_once_its_pane_is_shown_gone() {
     assert_eq!(alloc(&core), "claimed", "its slot stays charged");
     let ended = entries(&core, &acc.docket).into_iter().rfind(|e| e.data["event"] == "ended").unwrap();
     assert_eq!((ended.data["outcome"].as_str(), ended.data["by"].as_str()), (Some("lost"), Some("you")));
+    // Leaving isn't proof the pane is gone: still charged.
+    let (out, _) = core.commit(&[Who::Hub], |tx, s| release_only(tx, s, &acc.docket, "block:97", "left", TrackerEnd::new(ReasonCode::Left))).unwrap();
+    assert!(out.let_go.is_empty());
+    assert_eq!(alloc(&core), "claimed");
     let n = core.store.entries(&acc.docket).unwrap().len();
     let (out, _) = core.commit(&[Who::Hub], |tx, s| release_only(tx, s, &acc.docket, "block:97", "pane closed", TrackerEnd::new(ReasonCode::PaneClosed))).unwrap();
     assert_eq!(out.let_go, [me]);
