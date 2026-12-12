@@ -611,7 +611,7 @@ fn audit(c: &Connection, action: &str, r: &RunRow, reason: Option<&str>) -> Resu
 fn live<'a>(r: &RunRow, current: Option<&'a AttemptRow>, doing: &str) -> Result<&'a AttemptRow> {
     match current {
         Some(a) if a.phase != AttemptPhase::Ended => Ok(a),
-        _ => Err(refused_on(ErrorCode::StaleRevision, format!("{} has no attempt under way to {doing}.", r.alias()), r)),
+        _ => Err(refused_on(ErrorCode::InvalidState, format!("{} has no attempt under way to {doing}.", r.alias()), r)),
     }
 }
 
@@ -646,7 +646,7 @@ fn mark_lost(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, r: &RunRow, curren
     let a = live(r, current.as_ref(), "mark lost")?;
     let step = tr::step(&a.attempt(), &Event::MarkLost, Actor::Owner).map_err(|_| {
         refused_on(
-            ErrorCode::StaleRevision,
+            ErrorCode::InvalidState,
             format!("{} is {}: only an uncertain or quarantined attempt can be marked lost. Cancel it instead.", alias_of(r, a), cs::word(&a.phase)),
             r,
         )
@@ -669,12 +669,12 @@ fn mark_lost(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, r: &RunRow, curren
 fn resolve(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, r: &RunRow, current: Option<AttemptRow>, cmd: &CommandBody, gone: Option<(String, bool)>) -> Result<()> {
     let a = live(r, current.as_ref(), "resolve")?;
     let step = tr::step(&a.attempt(), &Event::Resolve, Actor::Owner)
-        .map_err(|_| refused_on(ErrorCode::StaleRevision, format!("{} is {}: only a quarantined attempt is resolved.", alias_of(r, a), cs::word(&a.phase)), r))?;
+        .map_err(|_| refused_on(ErrorCode::InvalidState, format!("{} is {}: only a quarantined attempt is resolved.", alias_of(r, a), cs::word(&a.phase)), r))?;
     let block = block_of(tx.conn(), a)?;
     let proven = block.is_empty() || gone.as_ref().is_some_and(|(b, g)| *b == block && *g);
     if !proven {
         return Err(refused_on(
-            ErrorCode::StaleRevision,
+            ErrorCode::InvalidState,
             format!("{}'s pane ({block}) isn't shown closed, so nothing proves it stopped: close it first, or mark it lost.", alias_of(r, a)),
             r,
         ));
@@ -712,13 +712,13 @@ fn retry(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, r: &RunRow, current: O
             }
             AttemptPhase::Unknown | AttemptPhase::Quarantined => {
                 return Err(refused_on(
-                    ErrorCode::StaleRevision,
+                    ErrorCode::InvalidState,
                     format!("{} is {}: retry it with --supersede, which ends it as superseded first.", alias_of(&r, &a), cs::word(&a.phase)),
                     &r,
                 ));
             }
             p => {
-                return Err(refused_on(ErrorCode::StaleRevision, format!("{} is {} now: cancel it before you retry it.", alias_of(&r, &a), cs::word(&p)), &r));
+                return Err(refused_on(ErrorCode::InvalidState, format!("{} is {} now: cancel it before you retry it.", alias_of(&r, &a), cs::word(&p)), &r));
             }
         }
     }
@@ -732,7 +732,7 @@ fn retry(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, r: &RunRow, current: O
             ),
             &r,
         ),
-        None => refused_on(ErrorCode::StaleRevision, format!("{} is {}: there's no ended attempt to retry.", r.alias(), cs::word(&r.status).replace('_', " ")), &r),
+        None => refused_on(ErrorCode::InvalidState, format!("{} is {}: there's no ended attempt to retry.", r.alias(), cs::word(&r.status).replace('_', " ")), &r),
     })?;
     if let Some(inst) = &r.role_instance
         && let Some(other) = cs::run_holding(tx.conn(), inst)?
@@ -774,8 +774,8 @@ fn cancel(shared: &Shared, d: &dyn Dispatch, run: &str, cmd: &CommandBody) -> st
             None => false,
         };
         if quarantined {
-            let mut e = api_error(ErrorCode::StaleRevision, format!("{} is quarantined: retry it, resolve it, or mark it lost.", r.alias()));
-            (e.run, e.revision) = (Some(r.run_id), Some(r.revision));
+            let mut e = api_error(ErrorCode::InvalidState, format!("{} is quarantined: retry it, resolve it, or mark it lost.", r.alias()));
+            e.run = Some(r.run_id);
             return Err(e);
         }
         d.cancel(

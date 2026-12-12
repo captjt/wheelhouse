@@ -662,6 +662,7 @@ mod tests {
             (409, "docket_held", 2),
             (409, "already_ended", 2),
             (409, "stale_revision", 1),
+            (409, "invalid_state", 2),
             (422, "invalid_spec", 2),
             (429, "admission_pressure", 2),
             (502, "outcome_unknown", 3),

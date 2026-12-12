@@ -653,6 +653,7 @@ pub enum ErrorCode {
     Unavailable,          // 503 later
     OutcomeUnknown,       // 502 same_request the runtime may have acted: replay the request id
     RuntimeEnrolled,      // 409 never        a basic `rex:` start on an enrolled worker's Rex (S10)
+    InvalidState,         // 409 after_change the run's state doesn't take that command (M1-E r2)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -3025,7 +3026,7 @@ HTTP/1.1 409 Conflict
 | Normalization refused, unknown required feature | 422 |
 | No credentials | 401 |
 | Not allowed (or 404 where existence is private) | 403 / 404 |
-| Same request ID with another intent; docket closed, held or not writable; role busy; stale revision; already ended; binding managed; duplicate wrapper; label taken | 409 |
+| Same request ID with another intent; docket closed, held or not writable; role busy; stale revision; already ended; binding managed; duplicate wrapper; label taken; a command the run's state doesn't take (`invalid_state`, M1-E r2) | 409 |
 | A void launch, a token already claimed; cursor expired (M3) | 410 |
 | Admission pressure | 429 with `retry_after_ms` |
 | The runtime may have acted and the outcome isn't known yet | 502 `outcome_unknown` (only from the legacy start route and `until_bound` callers; v1 answers 202 and the run shows `uncertain`) |

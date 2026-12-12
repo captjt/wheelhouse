@@ -129,10 +129,11 @@ pub enum ErrorCode {
     Unavailable,        // 503 later
     OutcomeUnknown,     // 502 same_request the runtime may have acted: replay the request id
     RuntimeEnrolled,    // 409 never        a basic `rex:` start on an enrolled worker's Rex (S10)
+    InvalidState,       // 409 after_change the run's state doesn't take that command (M1-E r2)
 }
 
 impl ErrorCode {
-    pub const ALL: [ErrorCode; 23] = [
+    pub const ALL: [ErrorCode; 24] = [
         ErrorCode::Malformed,
         ErrorCode::UnsupportedVersion,
         ErrorCode::UnsupportedFeature,
@@ -156,6 +157,7 @@ impl ErrorCode {
         ErrorCode::Unavailable,
         ErrorCode::OutcomeUnknown,
         ErrorCode::RuntimeEnrolled,
+        ErrorCode::InvalidState,
     ];
 
     /// The HTTP status this code answers with (§3.5, §9.4).
@@ -168,7 +170,7 @@ impl ErrorCode {
             Forbidden => 403,
             NotFound => 404,
             RequestConflict | DocketClosed | DocketHeld | DocketNotWritable | RoleBusy | StaleRevision | AlreadyEnded | BindingManaged | DuplicateWrapper | LabelTaken
-            | RuntimeEnrolled => 409,
+            | RuntimeEnrolled | InvalidState => 409,
             Gone | CursorExpired => 410,
             AdmissionPressure => 429,
             Unavailable => 503,
@@ -180,7 +182,7 @@ impl ErrorCode {
     pub fn retry(self) -> Retry {
         use ErrorCode::*;
         match self {
-            DocketClosed | DocketHeld | DocketNotWritable | RoleBusy | StaleRevision | LabelTaken => Retry::AfterChange,
+            DocketClosed | DocketHeld | DocketNotWritable | RoleBusy | StaleRevision | LabelTaken | InvalidState => Retry::AfterChange,
             AdmissionPressure | Unavailable => Retry::Later,
             OutcomeUnknown => Retry::SameRequest,
             Malformed | UnsupportedVersion | UnsupportedFeature | InvalidSpec | Unauthenticated | Forbidden | NotFound | RequestConflict | AlreadyEnded | BindingManaged
@@ -255,6 +257,7 @@ mod tests {
             ("unavailable", 503, Retry::Later),
             ("outcome_unknown", 502, Retry::SameRequest),
             ("runtime_enrolled", 409, Retry::Never),
+            ("invalid_state", 409, Retry::AfterChange),
         ];
         assert_eq!(cases.len(), ErrorCode::ALL.len());
         for (i, (name, status, retry)) in cases.into_iter().enumerate() {

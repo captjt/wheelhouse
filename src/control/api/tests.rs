@@ -672,8 +672,49 @@ async fn a_quarantined_attempt_is_marked_lost_and_keeps_its_slot() {
             json!({ "command_id": "3c5e7a9b1d3f5a7c9e1b3d5f7a9c1e3f", "action": "mark_lost", "expected_revision": 5, "reason": "gone" }),
         )
         .await;
-    assert_eq!((st.as_u16(), v["error"]["code"].as_str(), v["error"]["revision"].as_u64()), (409, Some("stale_revision"), Some(5)), "{v}");
+    assert_eq!((st.as_u16(), v["error"]["code"].as_str(), v["error"]["revision"].as_u64()), (409, Some("invalid_state"), None), "{v}");
     assert_eq!(rows(&hub.core(), "exec_owner_commands"), 0);
+}
+
+/// E2 (review r1): a command the run's state doesn't take is 409
+/// `invalid_state`, after a change; `stale_revision` is a revision (or
+/// attempt) that doesn't match, and nothing else.
+#[tokio::test]
+async fn a_command_the_runs_state_doesnt_take_is_invalid_state() {
+    let mut c = core();
+    let (running_run, _, _) = running(&mut c, REQ, "block:91");
+    let (q, _) = quarantined(&mut c, "a7000000000000000000000000000001", "block:92");
+    let queued = accept::submit_in(&mut c, &crate::control::admit::tests::submission(crate::control::admit::tests::spec_a(), "a7000000000000000000000000000002")).unwrap();
+    let hub = Hub::new(c);
+    let qrev = revision(&hub, q.run);
+    let mut n = 0;
+    let mut ask = |run: RunId, body: Value| {
+        n += 1;
+        let mut body = body;
+        body["command_id"] = json!(format!("{n:032x}"));
+        let (hub, uri) = (&hub, format!("/api/v1/runs/{}/commands", run.hex()));
+        async move { hub.post(&uri, body).await }
+    };
+    for (run, body, says) in [
+        (running_run.run, json!({ "action": "mark_lost", "expected_revision": 5, "reason": "gone" }), "only an uncertain or quarantined attempt can be marked lost"),
+        (running_run.run, json!({ "action": "retry", "expected_revision": 5 }), "cancel it before you retry it"),
+        (running_run.run, json!({ "action": "resolve", "expected_revision": 5, "as": "lost", "reason": "closed" }), "only a quarantined attempt is resolved"),
+        (q.run, json!({ "action": "retry", "expected_revision": qrev }), "retry it with --supersede"),
+        (q.run, json!({ "action": "cancel", "expected_revision": qrev }), "is quarantined: retry it, resolve it, or mark it lost"),
+        (q.run, json!({ "action": "resolve", "expected_revision": qrev, "as": "lost", "reason": "closed" }), "isn't shown closed"),
+        (queued.run, json!({ "action": "retry", "expected_revision": 1 }), "there's no ended attempt to retry"),
+        (queued.run, json!({ "action": "mark_lost", "expected_revision": 1, "reason": "gone" }), "has no attempt under way"),
+    ] {
+        let (st, _, v) = ask(run, body.clone()).await;
+        assert_eq!((st.as_u16(), v["error"]["code"].as_str(), v["error"]["retry"].as_str()), (409, Some("invalid_state"), Some("after_change")), "{body}: {v}");
+        assert!(v["error"]["message"].as_str().unwrap().contains(says), "{body}: {v}");
+        assert_eq!(v["error"]["run"].as_str(), Some(run.hex().as_str()));
+    }
+    // A revision that doesn't match is still stale, with the current one.
+    let (st, _, v) = ask(running_run.run, json!({ "action": "cancel", "expected_revision": 4 })).await;
+    assert_eq!((st.as_u16(), v["error"]["code"].as_str(), v["error"]["revision"].as_u64()), (409, Some("stale_revision"), Some(5)), "{v}");
+    assert!(hub.d.cancels.lock().unwrap().is_empty(), "the dispatcher was never asked");
+    assert_eq!(rows(&hub.core(), "exec_owner_commands"), 0, "nothing kept");
 }
 
 /// R5 after A28 `superseded` (§4.6's Retry): the quarantined attempt ends
@@ -688,7 +729,7 @@ async fn retry_supersedes_and_queues_the_run_again() {
     let uri = format!("/api/v1/runs/{}/commands", acc.run.hex());
     let rev = revision(&hub, acc.run);
     let (st, _, v) = hub.post(&uri, json!({ "command_id": "d0000000000000000000000000000001", "action": "retry", "expected_revision": rev })).await;
-    assert_eq!((st.as_u16(), v["error"]["code"].as_str()), (409, Some("stale_revision")), "{v}");
+    assert_eq!((st.as_u16(), v["error"]["code"].as_str()), (409, Some("invalid_state")), "{v}");
     assert!(v["error"]["message"].as_str().unwrap().contains("--supersede"));
 
     let (st, _, v) = hub.post(&uri, json!({ "command_id": "d0000000000000000000000000000002", "action": "retry", "expected_revision": rev, "supersede": true })).await;
@@ -737,7 +778,7 @@ async fn retry_supersedes_and_queues_the_run_again() {
     let hub = Hub::new(c);
     let (st, _, v) =
         hub.post(&format!("/api/v1/runs/{}/commands", acc.run.hex()), json!({ "command_id": "d0000000000000000000000000000006", "action": "retry", "expected_revision": 1 })).await;
-    assert_eq!((st.as_u16(), v["error"]["code"].as_str()), (409, Some("stale_revision")), "{v}");
+    assert_eq!((st.as_u16(), v["error"]["code"].as_str()), (409, Some("invalid_state")), "{v}");
     assert!(v["error"]["message"].as_str().unwrap().ends_with("is queued: there's no ended attempt to retry."), "{v}");
 
     // A run that ended exited isn't retried.
@@ -777,7 +818,7 @@ async fn resolve_needs_its_words_and_stop_proof() {
     }
     let resolve = json!({ "command_id": "e0000000000000000000000000000003", "action": "resolve", "expected_revision": rev, "as": "canceled", "reason": "I closed the pane" });
     let (st, _, v) = hub.post(&uri, resolve.clone()).await;
-    assert_eq!((st.as_u16(), v["error"]["code"].as_str()), (409, Some("stale_revision")), "{v}");
+    assert_eq!((st.as_u16(), v["error"]["code"].as_str()), (409, Some("invalid_state")), "{v}");
     assert!(v["error"]["message"].as_str().unwrap().contains("isn't shown closed"));
     hub.core().mirror.gone.insert("block:133".into());
     let (st, _, v) = hub.post(&uri, resolve).await;
