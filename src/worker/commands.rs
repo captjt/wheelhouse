@@ -231,6 +231,15 @@ impl Worker {
                 say!("worker: {}'s create: {e:#}", b.attempt);
             }
             w.mem(|m| m.names.remove(&(b.binding, b.spawn)));
+            // A Cancel that came while Rex made the pane left its end to
+            // this task (`stop`): the pane it made is closed with proof now.
+            if let Ok(Some(l)) = w.read(|t| t.launch(b.binding, b.spawn))
+                && l.fenced
+                && !l.ran()
+                && let Err(e) = w.end_unstarted(&l, true).await
+            {
+                say!("worker: {} was canceled as its pane opened, and it couldn't be closed: {e:#}", b.attempt);
+            }
             w.creating(false);
         });
         Ok(())
@@ -384,6 +393,12 @@ impl Worker {
                     let _ = self.rex.keys(session, block, &["escape"]).await;
                 }
             }
+            return Ok(());
+        }
+        // Rex is still making its pane (a create runs beside the worker's
+        // other commands): nothing proves no pane is coming, so the create's
+        // own task closes the pane it makes, and ends it then.
+        if self.mem(|m| m.names.contains_key(&(l.binding, l.spawn))) {
             return Ok(());
         }
         self.end_unstarted(l, true).await.map(|_| ())

@@ -636,6 +636,47 @@ async fn a_cancel_fences_and_stops_what_never_started() {
     assert_eq!(h.events(a).last().unwrap()["reason"], "canceled_by_owner");
 }
 
+/// Review m1-d1 r1, after D1-2: a Cancel that comes while Rex is still
+/// making the pane (the create runs beside the worker's other commands)
+/// ends nothing yet, as nothing proves no pane is coming. Once Rex answers,
+/// the pane it made is closed with proof, and only then is
+/// `Stopped {never_started}` sent (A21), as when the Cancel came after.
+#[tokio::test]
+async fn a_cancel_during_the_create_closes_the_pane_it_makes() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let h = Harness::new("cancel-create", json!({}), |_| {}).await;
+    let a = AttemptRef { run: RunId(random_id()), n: 1 };
+    let (offer, binding, correlation) = (OfferId(random_id()), BindingId(random_id()), CorrelationId(random_id()));
+    let folder = h.work.to_string_lossy().into_owned();
+    h.apply(Command::Offer(Offer {
+        offer,
+        attempt: a,
+        spec_digest: crate::execution::ids::Digest::of(b"spec"),
+        docket: "D-19".into(),
+        role: RoleSpec { kind: crate::execution::spec::RoleKind::Agent, instance: None, label: None, round: None },
+        agent: AgentProfile { app: crate::execution::spec::AgentApp::ClaudeCode, model: None, effort: None },
+        workspace: WorkspaceSpec::Folder { path: folder.clone() },
+        workspace_key: WorkspaceKey(format!("folder:{}:{folder}", h.w.worker)),
+        resources: Resources { slots: 1 },
+        ttl_ms: 30_000,
+    }))
+    .await;
+    h.apply(Command::Prepare(Prepare { offer, attempt: a, source: None, inputs: vec![], lease_ms: 120_000 })).await;
+    h.world.edit(|w| w["open_delay"] = json!(2));
+    let bind =
+        h.cmd(Command::Bind(Bind { attempt: a, binding, generation: 1, spawn: 1, correlation, session_label: "wheelhouse".into(), label: "D-19".into(), place: Place::Tab }));
+    h.w.apply(h.control, &bind).await.unwrap();
+    let cancel = h.cmd(Command::Cancel(Cancel { attempt: a, generation: None, reason: ReasonCode::CanceledByOwner, close_pane: true }));
+    h.w.apply(h.control, &cancel).await.unwrap();
+    assert!(!h.kinds(a).contains(&"stopped".to_string()), "nothing ended while Rex makes the pane: {:?}", h.kinds(a));
+    h.w.until_created().await;
+    h.until("Stopped once its pane is closed", || h.kinds(a).contains(&"stopped".to_string())).await;
+    let block = h.launch(binding).block().map(str::to_string).expect("the pane Rex made");
+    assert!(h.world.block(&block).is_none(), "the pane it made is closed");
+    assert_eq!(h.events(a).last().unwrap(), &json!({ "type": "stopped", "never_started": true, "process_gone": false, "workspace": "released" }));
+    assert_eq!(h.kinds(a).iter().filter(|k| *k == "stopped").count(), 1);
+}
+
 /// N1: the control plane refuses the exec (the pen is gone): 409 to the
 /// wrapper, which exits without exec; the pane is closed with proof and
 /// `NotAdmitted` sent (A12). A canceled run: `Stopped {never_started}` (A21).
