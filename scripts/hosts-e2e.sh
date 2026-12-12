@@ -96,7 +96,10 @@ start_hub
 # --- Hosts and their folders ---------------------------------------------------
 
 step "the hosts: this Mac, the Rex host and the Herdr machine"
-until_ "the Rex host isn't followed" sh -c "curl -fsS -H 'x-wheelhouse: 1' $base/api/hosts | jq -e '.[] | select(.id == \"rex:studio\") | .ready'"
+# Its note says why when it isn't: "connecting" while no follower has it
+# (the hub's own `rex hosts` listing hasn't named it yet), else the follower's error.
+for _ in $(seq 60); do hosts | jq -e '.[] | select(.id == "rex:studio") | .ready' >/dev/null 2>&1 && break; sleep 0.5; done
+hosts | jq -e '.[] | select(.id == "rex:studio") | .ready' >/dev/null 2>&1 || fail "the Rex host isn't followed: $(hosts | jq -c '[.[] | {id, ready, note}]')"
 hosts | jq -e '[.[] | {id, kind, ready}] == [{id: "local", kind: "local", ready: true}, {id: "rex:studio", kind: "rex", ready: true}, {id: "herdr:dgx", kind: "herdr", ready: true}]' >/dev/null ||
   fail "the hosts: $(hosts | jq -c '[.[] | {id, kind, ready, note}]')"
 grep -q "following Rex on mac" "$t/hub.log" && fail "the hub follows this Mac as a host of its own"
