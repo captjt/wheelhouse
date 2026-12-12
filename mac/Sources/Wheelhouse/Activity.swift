@@ -48,8 +48,6 @@ func line(_ bits: [Bit]) -> AttributedString {
     return out
 }
 
-/// One entry, as the web app's activity feed shows it: a quiet line for what
-/// happened, a card for what someone said.
 /// A run milestone (`observed`, `what: "run"`) in one short line, as the
 /// hub's `diffs::run_label` writes it for `wh show` (docs/fleet-v2.md §6.5):
 /// "Run D-12/r2 requested", "Run D-12/r2 ended: exited". Named by the
@@ -76,10 +74,25 @@ func runLine(_ data: JSON, alias: String? = nil) -> String? {
     }
 }
 
+/// Each run's alias on a docket, from its `requested` entry, as the web app
+/// reads them (`web/src/runs.ts`): what the run milestones after it are
+/// named by. No entry carries its run's alias but that one.
+func runAliases(_ entries: [Entry]) -> [String: String] {
+    var out: [String: String] = [:]
+    for e in entries where e.data["what"].str == "run" && e.data["event"].str == "requested" {
+        if let run = e.data["run"].str, let alias = e.data["alias"].str { out[run] = alias }
+    }
+    return out
+}
+
+/// One entry, as the web app's activity feed shows it: a quiet line for what
+/// happened, a card for what someone said.
 struct ActivityRow: View {
     let e: Entry
     let d: Docket
     let owner: String
+    /// The docket's run aliases (`runAliases` of its page), for its run milestones.
+    var aliases: [String: String] = [:]
     @Environment(Nav.self) private var nav
     @Environment(\.docketImages) private var docketImages
     @Environment(\.carriedImages) private var carriedImages
@@ -159,7 +172,7 @@ struct ActivityRow: View {
         case none
     }
 
-    private var shape: Shape {
+    var shape: Shape {
         let data = e.data
         // The agent it's by or about: its own, by block, on a docket with
         // several; the docket's agent for an older entry.
@@ -278,7 +291,7 @@ struct ActivityRow: View {
             switch data["what"].str {
             case "review" where data["source"].str == "wheelhouse": return .none
             case "run":
-                return runLine(data).map { sys(.hub, [.t($0)]) } ?? .none
+                return runLine(data, alias: data["run"].str.flatMap { aliases[$0] }).map { sys(.hub, [.t($0)]) } ?? .none
             case "listen":
                 return sys(.hub, [.t(e.body ?? "")], data["state"].str == "failed" ? "error" : nil)
             case "review-event":
