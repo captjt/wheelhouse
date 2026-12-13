@@ -958,13 +958,20 @@ fn a_settle_keeps_the_workspace_while_its_pane_outlives_the_attempt() {
         let mut core = core();
         let block = format!("block:k{n}");
         let (acc, me, _) = running(&mut core, &format!("{n:02x}").repeat(16), &block);
-        core.commit(&[Who::Hub], |tx, s| crate::control::agent_tx::release_only(tx, s, &acc.docket, &block, "gone", crate::control::agent_tx::TrackerEnd { why, receipts: None })).unwrap();
+        core.commit(&[Who::Hub], |tx, s| crate::control::agent_tx::release_only(tx, s, &acc.docket, &block, "gone", crate::control::agent_tx::TrackerEnd { why, receipts: None }))
+            .unwrap();
         assert_eq!(settle_of(&core, me), want, "{why:?}");
     }
     // A cancel that keeps the pane: retained.
     let mut core = core();
     let (acc, me, _) = running(&mut core, "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c", "block:k5");
     let shared = crate::hub::Shared::new(core);
-    crate::control::dispatch::cancel(&shared, &crate::control::dispatch::Submitter::Owner, acc.run, crate::control::dispatch::Cancel::plain(crate::control::dispatch::Pane::Keep, None)).unwrap();
+    crate::control::dispatch::cancel(
+        &shared,
+        &crate::control::dispatch::Submitter::Owner,
+        acc.run,
+        crate::control::dispatch::Cancel::plain(crate::control::dispatch::Pane::Keep, None),
+    )
+    .unwrap();
     assert_eq!(settle_of(&shared.lock(), me), Some(wire::WorkspaceDisposition::Retained));
 }

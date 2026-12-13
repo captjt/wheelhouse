@@ -461,10 +461,11 @@ fn withdraw_json_replays_a3w() {
         .unwrap()
         .collect::<rusqlite::Result<_>>()
         .unwrap();
-    assert_eq!((rows[0].0, rows[0].1.as_str()), (17, "void"), "the pending Offer, voided");
-    let release: wire::WireCommand = serde_json::from_str(&rows[1].2).unwrap();
-    assert_eq!((rows[1].0, rows[1].1.as_str(), release.lane), (18, "pending", Lane::Run));
-    let mut want = w["outbox"][1]["body"].clone();
+    // V16: the pending Offer is rewritten in place as its ReleaseOffer, at 17, still pending.
+    assert_eq!(rows.len(), 1, "no second row: {rows:?}");
+    let release: wire::WireCommand = serde_json::from_str(&rows[0].2).unwrap();
+    assert_eq!((rows[0].0, rows[0].1.as_str(), release.lane, release.command), (17, "pending", Lane::Run, offer.command), "its cmd_seq and command_id kept");
+    let mut want = w["outbox"][0]["body"].clone();
     want["body"]["attempt"]["run"] = json!(run.hex());
     assert_eq!(serde_json::to_value(&release.body).unwrap(), want, "ReleaseOffer for when it's back");
     // Requeued uncounted, its place kept, nothing on the record; then the same pass placed it on the Studio.
@@ -554,4 +555,57 @@ async fn a_supersede_of_an_unknown_attempt_is_held_until_stop_proof() {
             assert_eq!((a.held, slot.state.as_str()), (false, "released"));
         }
     }
+}
+
+/// B1, decision V16: A3w rewrites the pending Offer in place, so the
+/// laptop's command stream has no hole. Back from sleep, it journals what's
+/// pending and acks its highest contiguous `cmd_seq`: the acks pass the
+/// rewritten row and the command after it, and nothing stays pending. (At
+/// `35b5e4a` the Offer was voided: the worker's ack stopped at 16, and the
+/// release and every later command stayed pending for good.)
+#[test]
+fn a3w_keeps_the_command_stream_contiguous() {
+    let x = crate::scheduler::fixtures::load("withdraw.json");
+    let (mut core, studio, mbp) = withdraw_world(&x, 16);
+    let run = queued(&mut core, git("acme/web", auto()), "ac000000000000000000000000000001");
+    place(&mut core, run).unwrap();
+    assert_eq!(cs::attempt(core.store.conn(), AttemptRef { run, n: 1 }).unwrap().unwrap().worker_id, Some(mbp));
+    // mbp sleeps before its next exchange: the Offer (cmd_seq 17) never reaches it.
+    let shared = at_155_s(core, studio, mbp);
+    let core = shared.lock();
+    let principal = cs::worker_principal(mbp);
+    cs::outbox_push(core.store.conn(), &principal, Lane::Control, None, None, Command::Undrain, "x").unwrap();
+    let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-m3b-hole-{}", cs::new_id().short())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let (mut j, _) = crate::worker::journal::Journal::open(&dir.0).unwrap();
+    let control = cs::control_id(core.store.conn()).unwrap();
+    j.tx(|t| {
+        for n in 1..=16u64 {
+            let cmd = wire::WireCommand {
+                cmd_seq: n,
+                command: crate::execution::ids::CommandId(crate::execution::ids::Id128::from_bytes([n as u8; 16])),
+                lane: Lane::Control,
+                attempt: None,
+                expected_revision: None,
+                body: Command::Undrain,
+            };
+            t.put_command(control, &cmd, "accepted")?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let sent = cs::outbox_pending(core.store.conn(), &principal).unwrap();
+    assert_eq!(sent.iter().map(|c| c.cmd_seq).collect::<Vec<_>>(), [17, 18], "contiguous: the release at 17, the Undrain at 18");
+    assert!(matches!(sent[0].body, Command::ReleaseOffer(_)));
+    j.tx(|t| {
+        for c in &sent {
+            t.put_command(control, c, "accepted")?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let ack = j.commands_acked(control).unwrap();
+    assert_eq!(ack, 18);
+    cs::ack_commands(core.store.conn(), &principal, ack).unwrap();
+    assert!(cs::outbox_pending(core.store.conn(), &principal).unwrap().is_empty(), "nothing stays pending");
 }

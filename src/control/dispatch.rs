@@ -896,13 +896,17 @@ fn withdraw_one(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, me: AttemptRef,
         return Ok(false);
     }
     let Ok(step) = tr::step(&a.attempt(), &Event::Withdraw, Actor::Scheduler) else { return Ok(false) };
-    c.execute(
-        "UPDATE exec_outbox SET state = 'void' WHERE run_id = ?1 AND n = ?2 AND state = 'pending'
-           AND (body LIKE '%\"type\":\"offer\"%' OR body LIKE '%\"type\":\"prepare\"%')",
-        params![me.run.hex(), me.n],
-    )?;
+    // V16: a principal's cmd_seq stays contiguous, so a pending Offer or
+    // Prepare for it is never voided (the worker's ack, its highest
+    // contiguous cmd_seq, would never pass the hole). Each is rewritten in
+    // place as its ReleaseOffer, same cmd_seq and command_id, still pending
+    // (M3r1-S9d: a reconnecting worker never reserves a dead offer). With
+    // none pending (the Offer was acked), one ReleaseOffer is queued.
     if let Some(offer) = a.offer_id {
-        cs::outbox_push(c, &cs::worker_principal(w), Lane::Run, Some(me), None, Command::ReleaseOffer(wire::ReleaseOffer { offer, attempt: me }), at)?;
+        let release = Command::ReleaseOffer(wire::ReleaseOffer { offer, attempt: me });
+        if rewrite_pending(c, me, &release)? == 0 {
+            cs::outbox_push(c, &cs::worker_principal(w), Lane::Run, Some(me), None, release, at)?;
+        }
     }
     let fx = if stopping {
         let why = a.reason.filter(|r| *r == ReasonCode::CanceledByController).unwrap_or(ReasonCode::CanceledByOwner);
@@ -914,6 +918,32 @@ fn withdraw_one(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, me: AttemptRef,
     admit::apply(tx, s, &r, &a, step, fx)?;
     say!("runs: {}.{} was taken back from {label}, {why}{}", r.alias(), a.n, if stopping { ", and ended canceled" } else { "" });
     Ok(true)
+}
+
+/// V16: an attempt's pending Offer and Prepare rows, rewritten in place as
+/// `cmd`, each keeping its principal, `cmd_seq` and `command_id`, still
+/// pending, on the run lane. A worker that never got them journals the
+/// release and acks past it; one that journaled the Offer already skips the
+/// row by its `command_id` (its Register's `Void` verdict lets the offer
+/// go). The rows rewritten.
+fn rewrite_pending(c: &rusqlite::Connection, me: AttemptRef, cmd: &Command) -> Result<usize> {
+    let rows: Vec<(String, i64, String)> = c
+        .prepare(
+            "SELECT principal, cmd_seq, body FROM exec_outbox WHERE run_id = ?1 AND n = ?2 AND state = 'pending'
+               AND (body LIKE '%\"type\":\"offer\"%' OR body LIKE '%\"type\":\"prepare\"%') ORDER BY cmd_seq",
+        )?
+        .query_map(params![me.run.hex(), me.n], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (principal, seq, body) in &rows {
+        let mut wc: wire::WireCommand = serde_json::from_str(body)?;
+        wc.body = cmd.clone();
+        wc.lane = Lane::Run;
+        c.execute(
+            "UPDATE exec_outbox SET body = ?3, lane = ?4 WHERE principal = ?1 AND cmd_seq = ?2 AND state = 'pending'",
+            params![principal, seq, serde_json::to_string(&wc)?, cs::word(&Lane::Run)],
+        )?;
+    }
+    Ok(rows.len())
 }
 
 // ---- reserving: the plan committed (§18.1 step 4) ---------------------------------------------

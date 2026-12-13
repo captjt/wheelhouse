@@ -1,5 +1,5 @@
 {
-  "about": "M3, on the Studio: A3w (§18.8, §27.1), round 2. An auto run offered to the laptop, which then stops reporting, is withdrawn at the start of the first pass 150 s (stale_after 30 s + withdraw_after 120 s) after the laptop's last exchange: no Bind was ever issued, so nothing was created. Its pending Offer is voided, the requeue is uncounted and keeps queue_seq and queued_at, and the same pass places it on the Studio. When the laptop comes back, its Register verdict for the old offer is void, and the Reserved it journaled before sleeping is stored late (the run has a newer current attempt). A run pinned to the laptop keeps its offer; a canceled run in Stopping with no Bind is withdrawn canceled.",
+  "about": "M3, on the Studio: A3w (§18.8, §27.1), round 2. An auto run offered to the laptop, which then stops reporting, is withdrawn at the start of the first pass 150 s (stale_after 30 s + withdraw_after 120 s) after the laptop's last exchange: no Bind was ever issued, so nothing was created. Its pending Offer is rewritten in place as its ReleaseOffer (V16: cmd_seq stays contiguous), the requeue is uncounted and keeps queue_seq and queued_at, and the same pass places it on the Studio. When the laptop comes back, its Register verdict for the old offer is void, and the Reserved it journaled before sleeping is stored late (the run has a newer current attempt). A run pinned to the laptop keeps its offer; a canceled run in Stopping with no Bind is withdrawn canceled.",
   "given": {
     "stale_after_ms": 30000,
     "withdraw_after_ms": 120000,
@@ -188,12 +188,7 @@
         {
           "principal": "worker:a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
           "cmd_seq": 17,
-          "state": "void",
-          "note": "the pending Offer, voided (M3r1-S9d)"
-        },
-        {
-          "principal": "worker:a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
-          "cmd_seq": 18,
+          "note": "the pending Offer, rewritten in place as its ReleaseOffer: same cmd_seq and command_id, still pending, so the sequence stays contiguous (V16; M3r1-S9d)",
           "lane": "run",
           "run_id": "942234f00aa9918b2a35da71fa2c382b",
           "n": 1,
@@ -286,7 +281,7 @@
       ],
       "commands": [
         {
-          "cmd_seq": 18,
+          "cmd_seq": 17,
           "type": "release_offer"
         }
       ],
