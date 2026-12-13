@@ -908,3 +908,34 @@ fn suspended_releases_its_slot_and_keeps_its_permits() {
     assert_eq!(cs::attempt(core.store.conn(), me).unwrap().unwrap().phase, AttemptPhase::Running);
     assert_eq!(state(&core), [("permit:claude".to_string(), "claimed".to_string()), (slot, "claimed".into())]);
 }
+
+/// §21.6 (M3-D's line): a resend at or below a stream's floor, its row
+/// compacted away, is acknowledged, admits nothing and stores nothing,
+/// counted `stale` with `below_floor`; the stream goes on past it in the
+/// same batch.
+#[test]
+fn a_resend_below_the_floor_is_acked_and_admits_nothing() {
+    let mut core = core();
+    let p = principal();
+    let ev = |seq: u64| {
+        let body = EventBody::CommandRejected { command: crate::execution::ids::CommandId(cs::new_id()), reason: ReasonCode::Other, detail: format!("event {seq}") };
+        let bytes = serde_json::to_string(&body).unwrap();
+        WireEvent { stream: Stream::Principal, seq, event: EventId(cs::new_id()), lane: Lane::Control, digest: Digest::of(bytes.as_bytes()), bytes }
+    };
+    let first: Vec<WireEvent> = (1..=3).map(ev).collect();
+    batch(&mut core, &p, &first).unwrap();
+    // A month on, compaction drops them: the stream's floor is 3.
+    let day = 24 * 3600 * 1000;
+    let now = crate::time::from_unix_ms((time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64 + 31 * day).unwrap();
+    let keep = crate::control::compact::Keep { changes_ms: 7 * day as u64, events_keep_ms: 7 * day as u64, events_drop_ms: 30 * day as u64 };
+    core.store.write(|tx| crate::control::compact::events_batch(tx.conn(), &now, &keep, 5000)).unwrap();
+    assert_eq!(crate::control::compact::stream_floor(core.store.conn(), &p.tag(), "principal").unwrap(), 3);
+
+    let b = batch(&mut core, &p, &[first[1].clone(), ev(4)]).unwrap();
+    let taken: Vec<_> = b.taken.iter().map(|t| (t.seq, t.disposition, t.reason)).collect();
+    assert_eq!(taken, [(2, Disposition::Stale, Some(ReasonCode::BelowFloor)), (4, Disposition::Admitted, None)]);
+    assert_eq!(b.acks, [StreamCursor { stream: Stream::Principal, seq: 4 }]);
+    assert!(b.need.is_empty());
+    let kept: i64 = core.store.conn().query_row("SELECT COUNT(*) FROM exec_events WHERE principal = ?1 AND stream = 'principal' AND seq <= 3", [p.tag()], |r| r.get(0)).unwrap();
+    assert_eq!(kept, 0, "nothing stored for the resend");
+}

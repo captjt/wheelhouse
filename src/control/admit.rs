@@ -531,6 +531,9 @@ pub enum Disposition {
     Conflict,
     /// The same event again (a lost acknowledgment): its first disposition stands.
     Duplicate,
+    /// At or below its stream's floor, its row compacted away (§21.6):
+    /// acknowledged, admitted nowhere, nothing stored.
+    Stale,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -617,6 +620,13 @@ pub fn batch(core: &mut Core, principal: &Principal, events: &[WireEvent]) -> Re
                 // worker trims it and waits again (M2-A r1).
                 stopped.push(key.clone());
                 out.taken.push(conflict(tx, s, ev, worker, &tag)?);
+                continue;
+            }
+            // §21.6 (M3-D's line): a resend at or below the stream's floor,
+            // its row compacted away, is acknowledged and admits nothing.
+            if crate::control::compact::below_floor(tx.conn(), &tag, &key, ev.seq)? {
+                say!("runs: {tag} {key} #{}: at or below the stream's floor, acknowledged (below_floor)", ev.seq);
+                out.taken.push(Taken { stream: ev.stream.clone(), seq: ev.seq, disposition: Disposition::Stale, reason: Some(ReasonCode::BelowFloor) });
                 continue;
             }
             if ev.seq != committed + 1 {
