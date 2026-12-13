@@ -160,11 +160,25 @@ until_ "$SB is still on $SX" sh -c "! curl -fsS $(base mbp)/api/state | jq -e --
 ok "$SX: give and ask refused while its agent started; then claimed and in progress on mbp, its pane followed and named $SX a moment after the rename failed"
 
 # Rolling back (WH_E2E_OLD: an older build's wh): what it makes of dockets
-# whose pen moved. With WH_E2E_OLD_BRIDGE=1 it's the bridge build (the first
-# whose own dockets are those it opened) or later, and must start on both
-# Macs. Run by hand; `just e2e` has one build.
+# whose pen moved, and of this build's runs. Two kinds of older build:
+# - one that knows pens (it has `wh pen`, as 3cea05b, the last before Fleet
+#   v2, does): it refuses writes on a docket whose pen is away, writes one
+#   whose pen it holds, and its verify passes on both Macs;
+# - one from before the pen: its verify fails naming the docket. With
+#   WH_E2E_OLD_BRIDGE=1 it's the bridge build (the first whose own dockets
+#   are those it opened) or later, and must start on both Macs.
+# Either way it leaves this build's runs (the exec_ tables) as they were.
+# Run by hand; `just e2e` has one build.
 if [ -n "${WH_E2E_OLD:-}" ]; then
-  step "rolled back to an older build with a pen away: where the docket is only read, it starts, refuses writes on it, and verify fails naming it; where it was written under the pen, the bridge build or later starts the same way (one before it refuses to start); upgraded again, nothing lost"
+  old_pen=""
+  "$WH_E2E_OLD" pen --help >/dev/null 2>&1 && old_pen=1
+  # This build's runs, as rows: an older build knows none of these tables.
+  runs_of() { db "$1" "SELECT 'run ' || run_id || ' ' || status || ' ' || revision FROM exec_runs UNION ALL SELECT 'attempt ' || run_id || '.' || n || ' ' || phase || ' ' || revision FROM exec_attempts UNION ALL SELECT 'binding ' || binding_id || ' ' || state FROM exec_bindings ORDER BY 1" 2>/dev/null; }
+  if [ -n "$old_pen" ]; then
+    step "rolled back to an older build that knows pens, with a pen away: it starts on both Macs, refuses $PD where its pen is away and writes it where it's held, both verify, and this build's runs are left as they were; upgraded again, nothing lost"
+  else
+    step "rolled back to an older build with a pen away: where the docket is only read, it starts, refuses writes on it, and verify fails naming it; where it was written under the pen, the bridge build or later starts the same way (one before it refuses to start); upgraded again, nothing lost"
+  fi
   as mbp "$wh" pen give "$PD" >/dev/null 2>&1 || fail "the pen to the studio again"
   until_ "the studio doesn't write $PD again" sh -c "[ \"\$(curl -fsS $(base studio)/api/dockets/$PD | jq -r '.docket.written_here')\" = true ]"
   api -X POST "$(base studio)/api/dockets/$PD/note" -d '{"body": "before the rollback"}' >/dev/null || fail "a note on the studio"
@@ -172,6 +186,9 @@ if [ -n "${WH_E2E_OLD:-}" ]; then
   held_before=$(db mbp "SELECT count(*) FROM entries WHERE docket = '$PD'")
   stop mbp
   stop studio
+  runs_mbp=$(runs_of mbp)
+  runs_studio=$(runs_of studio)
+  [ -n "$runs_mbp" ] || fail "mbp has no runs to keep across the rollback"
   new=$wh
   wh=$WH_E2E_OLD
   start mbp || fail "the older build didn't start on mbp: $(tail -3 "$t/mbp/hub.log")"
@@ -180,12 +197,18 @@ if [ -n "${WH_E2E_OLD:-}" ]; then
   [ "$(db mbp "SELECT count(*) FROM entries WHERE docket = '$PD'")" = "$held_before" ] || fail "the older build changed $PD"
   own=$(try -X POST "$(base mbp)/api/dockets/D-1/note" -d '{"body": "from the older build"}')
   [ "$own" = 200 ] || fail "the older build couldn't write its own D-1: $own $(cat "$t/body")"
-  if as mbp "$wh" verify >"$t/verify" 2>&1; then fail "the older build's verify passed with $PD's pen away: $(cat "$t/verify")"; fi
-  grep -q "$PD" "$t/verify" || fail "the older build's verify doesn't name $PD: $(cat "$t/verify")"
-  old_verify=$(grep -c "$PD" "$t/verify")
+  if [ -n "$old_pen" ]; then
+    as mbp "$wh" verify >"$t/verify" 2>&1 || fail "the older build's verify failed on mbp, though it knows pens: $(cat "$t/verify")"
+    old_mbp="its verify passed"
+  else
+    if as mbp "$wh" verify >"$t/verify" 2>&1; then fail "the older build's verify passed with $PD's pen away: $(cat "$t/verify")"; fi
+    grep -q "$PD" "$t/verify" || fail "the older build's verify doesn't name $PD: $(cat "$t/verify")"
+    old_mbp="its verify failed naming $PD ($(grep -c "$PD" "$t/verify") lines)"
+  fi
   cp "$t/verify" "$t/verify-older"
-  # The studio wrote mbp's docket under its pen. The bridge starts, holding it
-  # read only; a build before it reads it as a docket of its own numbered
+  # The studio wrote mbp's docket under its pen. A build that knows pens
+  # holds it there and writes it; the bridge starts, holding it read only;
+  # a build before the bridge reads it as a docket of its own numbered
   # under D-, and won't start, plainly.
   studio_before=$(db studio "SELECT count(*) || ' ' || COALESCE(MAX(journal), 0) FROM entries")
   studio_pd=$(db studio "SELECT count(*) FROM entries WHERE docket = '$PD'")
@@ -193,19 +216,28 @@ if [ -n "${WH_E2E_OLD:-}" ]; then
   if start studio; then
     studio_up=1
     smoved=$(try -X POST "$(base studio)/api/dockets/$PD/note" -d '{"body": "from the older build"}')
-    [ "$smoved" != 200 ] || fail "the older build on the studio wrote $PD"
-    [ "$(db studio "SELECT count(*) FROM entries WHERE docket = '$PD'")" = "$studio_pd" ] || fail "the older build changed $PD on the studio"
-    if as studio "$wh" verify >"$t/verify" 2>&1; then fail "the older build's verify on the studio passed with $PD's pen moved: $(cat "$t/verify")"; fi
-    grep -q "$PD" "$t/verify" || fail "the older build's verify on the studio doesn't name $PD: $(cat "$t/verify")"
-    old_studio="started, refused $PD ($smoved), its verify failed naming $PD"
+    if [ -n "$old_pen" ]; then
+      [ "$smoved" = 200 ] || fail "the older build on the studio couldn't write $PD, whose pen it holds: $smoved $(cat "$t/body")"
+      [ "$(db studio "SELECT count(*) FROM entries WHERE docket = '$PD'")" -gt "$studio_pd" ] || fail "the older build's note on $PD isn't on its record"
+      as studio "$wh" verify >"$t/verify" 2>&1 || fail "the older build's verify failed on the studio, though it knows pens: $(cat "$t/verify")"
+      old_studio="started, wrote $PD under its pen, its verify passed"
+    else
+      [ "$smoved" != 200 ] || fail "the older build on the studio wrote $PD"
+      [ "$(db studio "SELECT count(*) FROM entries WHERE docket = '$PD'")" = "$studio_pd" ] || fail "the older build changed $PD on the studio"
+      if as studio "$wh" verify >"$t/verify" 2>&1; then fail "the older build's verify on the studio passed with $PD's pen moved: $(cat "$t/verify")"; fi
+      grep -q "$PD" "$t/verify" || fail "the older build's verify on the studio doesn't name $PD: $(cat "$t/verify")"
+      old_studio="started, refused $PD ($smoved), its verify failed naming $PD"
+    fi
   else
-    [ -z "${WH_E2E_OLD_BRIDGE:-}" ] || fail "the bridge build didn't start on the studio: $(tail -3 "$t/studio/hub.log")"
+    [ -z "${WH_E2E_OLD_BRIDGE:-}$old_pen" ] || fail "the older build didn't start on the studio: $(tail -3 "$t/studio/hub.log")"
     grep -q "fleet.prefix is S, but this store's dockets are numbered under D- (1 docket)" "$t/studio/hub.log" || fail "the older build on the studio failed otherwise: $(tail -3 "$t/studio/hub.log")"
     [ "$(db studio "SELECT count(*) || ' ' || COALESCE(MAX(journal), 0) FROM entries")" = "$studio_before" ] || fail "the older build's refused start wrote on the studio"
     old_studio="refused to start, saying its dockets are numbered under D-, nothing written"
   fi
   stop mbp
   [ -z "$studio_up" ] || stop studio
+  [ "$(runs_of mbp)" = "$runs_mbp" ] || fail "the older build changed mbp's runs: $(diff <(echo "$runs_mbp") <(runs_of mbp) | head -5)"
+  [ "$(runs_of studio)" = "$runs_studio" ] || fail "the older build changed the studio's runs: $(diff <(echo "$runs_studio") <(runs_of studio) | head -5)"
   wh=$new
   start mbp || fail "mbp didn't start upgraded again"
   start studio || fail "the studio didn't start upgraded again"
@@ -213,7 +245,8 @@ if [ -n "${WH_E2E_OLD:-}" ]; then
   [ "$(writer studio "$PD")" = "studio true" ] || fail "$PD after upgrading: $(writer studio "$PD")"
   as mbp "$wh" verify >"$t/verify" 2>&1 || fail "verify on mbp, upgraded again: $(cat "$t/verify")"
   as studio "$wh" verify >"$t/verify" 2>&1 || fail "verify on the studio, upgraded again: $(cat "$t/verify")"
+  as mbp "$wh" run ls --all >"$t/runs" 2>&1 || fail "wh run ls on mbp, upgraded again: $(cat "$t/runs")"
   as studio "$wh" pen give "$PD" >/dev/null 2>&1 || fail "the pen back to mbp"
   until_ "mbp doesn't write $PD after the rollback" sh -c "[ \"\$(curl -fsS $(base mbp)/api/dockets/$PD | jq -r '.docket.written_here')\" = true ]"
-  ok "older build on mbp: started, refused $PD ($moved; $own on its own D-1), its verify failed naming $PD ($old_verify lines); on the studio: $old_studio; upgraded again, same heads, both verify"
+  ok "older build ($([ -n "$old_pen" ] && echo "knows pens" || echo "before the pen")) on mbp: started, refused $PD ($moved; $own on its own D-1), $old_mbp; on the studio: $old_studio; this build's runs as they were; upgraded again, same heads, both verify"
 fi
