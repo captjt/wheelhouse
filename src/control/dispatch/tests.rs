@@ -37,7 +37,10 @@ impl World {
         }
         let mut v = self.read();
         f(&mut v);
-        std::fs::write(&self.0, v.to_string()).unwrap();
+        // Whole or not at all, as fake-rex writes it: a read never sees half.
+        let tmp = PathBuf::from(format!("{}.edit", self.0.display()));
+        std::fs::write(&tmp, v.to_string()).unwrap();
+        std::fs::rename(&tmp, &self.0).unwrap();
         std::fs::remove_dir(&lock).unwrap();
     }
 
@@ -891,7 +894,10 @@ fn a_cancel_of_an_embedded_run_goes_stopping_and_tells_its_worker() {
     assert_eq!(e.code, ErrorCode::RequestConflict);
     let noop = cancel_locked(&mut shared.lock(), &Submitter::Owner, acc.run, cancel_req(None, Pane::Close)).unwrap();
     assert_eq!(noop.revision, 6, "a second cancel on Stopping changes nothing");
-    assert_eq!(commands(&shared.lock()).iter().filter(|c| matches!(c.body, Command::Cancel(_))).count(), 1);
+    // V13a: but it asks the worker to close the pane again.
+    let cancels: Vec<_> = commands(&shared.lock()).into_iter().filter_map(|c| if let Command::Cancel(x) = c.body { Some(x) } else { None }).collect();
+    assert_eq!(cancels.len(), 2);
+    assert!(cancels[1].close_pane && cancels[1].attempt == me);
 }
 
 /// A Quarantined attempt is resolved (A27) or marked lost (A28), never
@@ -1043,17 +1049,146 @@ fn the_launch_sites_are_only_the_ones_section_7_2_names() {
 /// on a docket whose pane isn't tracked yet (here placed, its offer out)
 /// is canceled before the docket is shared, on its own record, so it never
 /// reaches an admission the alias would refuse.
-#[test]
-fn a_share_cancels_the_runs_not_yet_on_a_pane() {
+#[tokio::test]
+async fn a_share_cancels_the_runs_not_yet_on_a_pane() {
     let mut core = crate::control::admit::tests::core();
     let d = core.open(&crate::hub::Who::Owner, "Retry webhooks", json!({ "protocol": "none" })).unwrap();
     let mut spec = crate::control::admit::tests::spec_a();
     spec.target = Target::Docket { docket: d.clone() };
     let acc = submit_in(&mut core, &Submitter::Owner, rid(REQ), spec, None, Origin::Start, PolicyInput::start(), &BTreeMap::new()).unwrap();
     assert_eq!(cs::run(core.store.conn(), acc.run).unwrap().unwrap().status, RunStatus::Placing);
-    crate::agents::end_runs_for_share(&mut core, &d, "ACME-3");
+    // The share's cancel is `clear_for_share`'s (V13d); here no worker
+    // ends the run, so the wait refuses, and the cancel stands.
+    let shared = Shared::new(core);
+    assert!(clear_for_share(&shared, &d, Duration::from_millis(300)).await.is_err());
+    let core = shared.lock();
     let r = cs::run(core.store.conn(), acc.run).unwrap().unwrap();
     assert_eq!(r.desired, Desired::Cancel, "canceled before the share");
     let e = entries(&core, &d);
     assert!(e.iter().any(|x| x.data["event"] == "cancel-requested" && x.data["run"] == acc.run.hex()), "on {d}'s own record");
+}
+
+/// R2-1, path 2 (V11a): a cancel of a run already at `desired = cancel` is a
+/// no-op 200 in every phase. Here A31us's state (Unknown, from Stopping):
+/// before V11 a second cancel took A20 again, a second `cancel-requested`,
+/// back to Stopping.
+#[test]
+fn r3_v11a_a_second_cancel_of_a_canceled_run_writes_nothing() {
+    let mut core = crate::control::admit::tests::core();
+    let (acc, me) = crate::agents::run_tests::basic_unknown_run(&mut core, "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdce", "rex:mini");
+    let first = cancel_locked(&mut core, &Submitter::Owner, acc.run, Cancel::plain(Pane::Close, None)).unwrap();
+    let n = entries(&core, &acc.docket).len();
+    let again = cancel_locked(&mut core, &Submitter::Owner, acc.run, Cancel::plain(Pane::Close, None)).unwrap();
+    assert_eq!(again.revision, first.revision, "nothing written");
+    assert_eq!(entries(&core, &acc.docket).len(), n, "one cancel-requested");
+    assert_eq!(cs::attempt(core.store.conn(), me).unwrap().unwrap().phase, AttemptPhase::Unknown);
+}
+
+// ==== Review m1-d1 r2: V11d, the share ====
+
+/// A local start, accepted and placed through the dispatcher (no route).
+fn start_here(h: &Scratch, prompt: &str) -> (RunId, String) {
+    let b = crate::control::normalize::Legacy { app: "claude".into(), cwd: h.work.to_string_lossy().into(), prompt: Some(prompt.into()), ..Default::default() };
+    let worker = h.shared.lock().runs.embedded();
+    let spec = crate::control::normalize::legacy(&b, &crate::control::normalize::Ctx::here(worker)).unwrap();
+    let acc = submit_spec(&h.shared, &Submitter::Owner, RequestId(cs::new_id()), spec, None, Origin::Start, PolicyInput::start(), &BTreeMap::new()).unwrap();
+    (acc.run, acc.docket)
+}
+
+fn current(h: &Scratch, run: RunId) -> cs::AttemptRow {
+    let c = h.shared.lock();
+    let r = cs::run(c.store.conn(), run).unwrap().unwrap();
+    cs::attempt(c.store.conn(), AttemptRef { run, n: r.current_n.unwrap() }).unwrap().unwrap()
+}
+
+/// R2-2 (V11d): a share with an embedded run starting on the docket (Rex
+/// slow to open its pane). The share cancels it and waits, without the
+/// lock, for it to end: it ends `canceled`, once, before the alias, and no
+/// pane is left in Rex.
+#[tokio::test]
+async fn r3_v11d_a_share_cancels_a_starting_run_and_waits_for_it_to_end() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let h = Scratch::new("v11dstart", json!({ "open_delay": 2 })).await;
+    let (run, d) = start_here(&h, "Started as it's shared");
+    h.until("it's starting", || current(&h, run).phase == AttemptPhase::Starting).await;
+    clear_for_share(&h.shared, &d, Duration::from_secs(30)).await.unwrap();
+    let a = current(&h, run);
+    assert_eq!((a.phase, a.outcome), (AttemptPhase::Ended, Some(crate::execution::codes::Outcome::Canceled)));
+    let ended = entries(&h.shared.lock(), &d).into_iter().filter(|e| e.data["event"] == "ended").count();
+    assert_eq!(ended, 1, "one run ended, on its own record");
+    h.until("no pane left in Rex", || h.world.blocks(None).is_empty()).await;
+}
+
+/// V11d: a run canceled for the share that doesn't end within the wait
+/// refuses the share, naming it and what to do.
+#[tokio::test]
+async fn r3_v11d_a_run_that_wont_end_refuses_the_share() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let h = Scratch::new("v11dslow", json!({ "open_delay": 6 })).await;
+    let (run, d) = start_here(&h, "Slow to stop");
+    h.until("it's starting", || current(&h, run).phase == AttemptPhase::Starting).await;
+    let alias = cs::run(h.shared.lock().store.conn(), run).unwrap().unwrap().alias();
+    let e = clear_for_share(&h.shared, &d, Duration::from_millis(500)).await.unwrap_err();
+    assert!(e.starts_with(&format!("{d} wasn't shared: ")) && e.contains(&format!("{alias} (stopping)")) && e.contains(&format!("wh run show {alias}")), "{e}");
+    h.until("it ends after all", || current(&h, run).phase == AttemptPhase::Ended).await;
+}
+
+/// R2-1 by the share (V11d): a basic run whose create's outcome is unknown
+/// is canceled (A20u: it stays Unknown); its pane doesn't turn up within
+/// the wait, so it's marked lost (A28), `via: share`, held until absence
+/// proof, and audited `shared`. One `run ended`.
+#[tokio::test]
+async fn r3_v11d_a_basic_unknown_run_is_marked_lost_by_the_share() {
+    let mut core = crate::control::admit::tests::core();
+    let (acc, me) = crate::agents::run_tests::basic_unknown_run(&mut core, "abababababababababababababababac", "rex:mini");
+    let shared = Shared::new(core);
+    clear_for_share(&shared, &acc.docket, Duration::from_millis(300)).await.unwrap();
+    // V13d: marked lost in the hold that makes the alias.
+    settle_for_share(&mut shared.lock(), &acc.docket).unwrap();
+    let core = shared.lock();
+    let a = cs::attempt(core.store.conn(), me).unwrap().unwrap();
+    assert_eq!((a.phase, a.outcome, a.held), (AttemptPhase::Ended, Some(crate::execution::codes::Outcome::Lost), true));
+    let ends: Vec<_> = entries(&core, &acc.docket).into_iter().filter(|e| e.data["event"] == "ended").collect();
+    assert_eq!(ends.len(), 1);
+    assert_eq!((ends[0].data["outcome"].as_str(), ends[0].data["via"].as_str()), (Some("lost"), Some("share")));
+    let why: String = core.store.conn().query_row("SELECT reason FROM exec_audit WHERE action = 'mark_lost'", [], |r| r.get(0)).unwrap();
+    assert_eq!(why, "shared");
+}
+
+// ==== Review m1-d1 r2: R2-8 ====
+
+/// R2-8: a replay by request ID is found before every check in the route,
+/// the legacy routing included. After a restart, inside the window before
+/// the worker's link registers, the same request gets its first run's
+/// answer, and no second agent starts.
+#[tokio::test]
+async fn r3_r2_8_a_replay_in_the_unlinked_window_starts_no_second_agent() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let h = Scratch::new("r28replay", json!({})).await;
+    let id = "e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0";
+    let (status, first) = h.post_start(json!({ "app": "claude", "cwd": h.work, "prompt": "Once" }), Some(id)).await;
+    assert_eq!(status, 200, "{first}");
+    h.shared.lock().runs.unlink();
+    let (status, again) = h.post_start(json!({ "app": "claude", "cwd": h.work, "prompt": "Once" }), Some(id)).await;
+    assert_eq!(status, 200, "{again}");
+    assert_eq!((again["run"].as_str(), again["block"].as_str()), (first["run"].as_str(), first["block"].as_str()), "its first answer");
+    assert_eq!(h.world.blocks(None).len(), 1, "no second agent");
+    assert_eq!(h.runs(), 1);
+}
+
+/// R2-8: what a route is told of a run (`why`, `uncertain`) is kept only
+/// while a route waits on it, and goes once the run ended with none
+/// waiting: the dispatcher's pass prunes it.
+#[test]
+fn r3_r2_8_what_a_route_is_told_goes_once_its_run_ended() {
+    let mut core = crate::control::admit::tests::core();
+    let acc = crate::control::accept::submit_in(&mut core, &crate::control::admit::tests::submission(crate::control::admit::tests::spec_a(), REQ)).unwrap();
+    core.runs.why_for_route(acc.run, "no route waits".into());
+    assert!(core.runs.take_why(acc.run).is_none(), "nothing kept with no route waiting");
+    core.runs.set_why(acc.run, "kept for a route".into());
+    core.runs.set_uncertain(acc.run);
+    cancel_locked(&mut core, &Submitter::Owner, acc.run, Cancel::plain(Pane::Close, None)).unwrap();
+    assert_eq!(cs::run(core.store.conn(), acc.run).unwrap().unwrap().status, RunStatus::Ended, "R2: ended in the queue");
+    let _ = pass(&mut core);
+    assert!(core.runs.take_why(acc.run).is_none() && !core.runs.take_uncertain(acc.run), "pruned once it ended");
 }

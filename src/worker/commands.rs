@@ -176,6 +176,11 @@ impl Worker {
         if let Ok(names) = self.pending_names() {
             taken.extend(names);
         }
+        // V13c: an open launch's name is taken, a fenced one with no pane
+        // known included: it may still find its pane by that name.
+        if let Ok(open) = self.read(super::open_launches) {
+            taken.extend(open.into_iter().filter_map(|l| l.label).filter_map(|n| n.split_once('/').filter(|(s, _)| *s == session_label).map(|(_, l)| l.to_string())));
+        }
         if !taken.contains(base) {
             return base.to_string();
         }
@@ -208,6 +213,7 @@ impl Worker {
                 return Ok(Some("this worker has no prepared folder for the attempt (it restarted since)".to_string()));
             }
             t.put_launch(control, b.attempt, b.binding, b.generation, b.spawn, b.correlation, None)?;
+            t.set_launch_label(b.binding, b.spawn, &format!("{}/{label}", b.session_label))?;
             if let Some(r) = t.reservation_of(control, b.attempt)? {
                 t.set_reservation(r.offer, ReservationState::Launched)?;
             }
@@ -248,10 +254,14 @@ impl Worker {
             }
             w.mem(|m| m.names.remove(&(b.binding, b.spawn)));
             // A Cancel that came while Rex made the pane left its end to
-            // this task (`stop`): the pane it made is closed with proof now.
+            // this task (`stop`): the pane it made is closed with proof now,
+            // or, refused, it ends. An outcome that isn't known proves
+            // nothing: the sweep's rule settles it (a record, or its pane by
+            // its name, or its absence under complete coverage; R2-4, C2).
             if let Ok(Some(l)) = w.read(|t| t.launch(b.binding, b.spawn))
                 && l.fenced
                 && !l.ran()
+                && matches!(l.create, CreateOutcome::Created { .. } | CreateOutcome::NotCreated { .. })
                 && let Err(e) = w.end_unstarted(&l, true).await
             {
                 say!("worker: {} was canceled as its pane opened, and it couldn't be closed: {e:#}", b.attempt);
@@ -304,7 +314,11 @@ impl Worker {
                 _ if registered || known.is_some() => Ok(None),
                 CreateOutcome::NotCreated { why } => {
                     t.set_create(b.binding, b.spawn, &outcome)?;
+                    // A fenced launch keeps its reservation: its `Stopped`
+                    // ends it, the only event that ends a Stopping attempt
+                    // (R2-3).
                     if b.spawn >= MAX_SPAWN
+                        && !l.fenced
                         && let Some(r) = t.reservation_of(control, b.attempt)?
                     {
                         t.set_reservation(r.offer, ReservationState::Released)?;
@@ -372,7 +386,7 @@ impl Worker {
     async fn cancel(&self, control: ControlId, cmd: &WireCommand, c: &Cancel) -> Result<()> {
         let launches = self.tx(|t| {
             t.put_command(control, cmd, "accepted")?;
-            t.fence(control, c.attempt)?;
+            t.fence_with(control, c.attempt, c.close_pane)?;
             t.launches_of(control, c.attempt)
         })?;
         let stream = Stream::Attempt { attempt: c.attempt };
@@ -421,7 +435,16 @@ impl Worker {
         if self.mem(|m| m.names.contains_key(&(l.binding, l.spawn))) {
             return Ok(());
         }
-        self.end_unstarted(l, true).await.map(|_| ())
+        // Read again: the create's task may have committed its outcome
+        // since the caller read it (R2-5).
+        let l = self.read(|t| t.launch(l.binding, l.spawn))?.unwrap_or_else(|| l.clone());
+        // No pane known, and Rex may have made one (no reply, or an earlier
+        // boot's create): nothing proves it isn't there. The sweep's rule
+        // settles it (R2-4, C2).
+        if l.block().is_none() && matches!(l.create, CreateOutcome::Pending | CreateOutcome::Unknown { .. }) {
+            return Ok(());
+        }
+        self.end_unstarted(&l, true).await.map(|_| ())
     }
 
     /// The worker ends a launch itself: the event, and its reservation

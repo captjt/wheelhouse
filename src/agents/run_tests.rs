@@ -528,7 +528,7 @@ pub(crate) fn basic_unknown_run(core: &mut Core, request: &str, host: &str) -> (
 
 /// The follower shows an agent's pane named `label` in the `wheelhouse`
 /// session on Rex host `host`.
-fn on_host(core: &mut Core, host: &str, block: &str, label: &str) {
+pub(crate) fn on_host(core: &mut Core, host: &str, block: &str, label: &str) {
     use crate::mirror::{Coverage, Session};
     let sid = format!("session:{host}-wh");
     crate::runtime::rex::remember(&sid, Some(host));
@@ -734,6 +734,13 @@ fn in_workspace(core: &mut Core) {
 /// the shared docket `to`: each run on a pane here ends first, then the
 /// `shared_as`, the alias, and each pane's move, as today.
 fn as_share_does(core: &mut Core, local: &str, to: &str) {
+    crate::control::dispatch::settle_for_share(core, local).unwrap();
+    alias_now(core, local, to);
+}
+
+/// The alias itself, as the share makes it after its checks: each run on a
+/// pane here ended, then the `shared_as`, the alias, and each pane's move.
+fn alias_now(core: &mut Core, local: &str, to: &str) {
     end_runs_for_share(core, local, to);
     core.append(local, "set", &Who::Owner, None, json!({ "shared_as": to })).unwrap();
     core.team.as_mut().unwrap().aliases.insert(local.into(), to.into());
@@ -1015,4 +1022,456 @@ fn before_release_writes_the_panes_pending_turn_first() {
     assert_eq!(kinds_after(&core, &acc.docket, n), ["turn"]);
     before_release(&mut core, "block:br").unwrap();
     assert_eq!(core.store.entries(&acc.docket).unwrap().len(), n + 1, "once");
+}
+
+// ==== Review m1-d1 r2: V11 ====
+
+/// R2-1 (V11a, A20u; the reviewer's probe): a basic run whose create's
+/// outcome was unknown (A31u) is canceled. It keeps its phase, Unknown with
+/// `desired = cancel`, and when its pane turns up, A31a adopts it on its own
+/// docket (the control plane then closes it, V10). Before V11 the cancel
+/// took it to Stopping, its pane got M0's plain claim, and nothing ended it.
+#[test]
+fn r3_v11a_a_canceled_basic_unknown_attempts_pane_is_adopted_when_it_turns_up() {
+    use crate::control::dispatch::{Cancel, Pane, Submitter, cancel_locked};
+    let mut core = at::core();
+    let (acc, me) = basic_unknown_run(&mut core, "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd", "rex:mini");
+    cancel_locked(&mut core, &Submitter::Owner, acc.run, Cancel::plain(Pane::Close, None)).unwrap();
+    assert_eq!(attempt(&core, me).phase, AttemptPhase::Unknown, "A20u keeps it Unknown");
+    assert_eq!(cs::run(core.store.conn(), acc.run).unwrap().unwrap().desired, crate::execution::state::Desired::Cancel);
+    on_host(&mut core, "mini", "block:bu1", &acc.docket);
+    assert_eq!(attempt(&core, me).phase, AttemptPhase::Running, "A31a adopted its pane");
+    assert_eq!(core.agents.by_block.get("block:bu1").map(|t| t.docket.as_str()), Some(acc.docket.as_str()), "on its own docket");
+}
+
+/// V11e (review m1-d1 r2, reviewer A's probe 3): a canceled basic run
+/// whose create's outcome is unknown (here A20u; a forced give's cancel
+/// during the create leaves A31us, the same), its docket's pen away. Its
+/// pane turns up: adopted (A31a) whatever the pen, so it's closed, its
+/// claim queued for the pen (V2). Before, it wasn't adopted, and nothing
+/// closed it.
+#[test]
+fn r3_v11e_a_canceled_runs_pane_is_adopted_to_close_it_with_its_pen_away() {
+    use crate::control::dispatch::{Cancel, Pane, Submitter, cancel_locked};
+    let dir = std::env::temp_dir().join(format!("wh-test-v11e-pen-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _keep = crate::hub::TestDir(dir.clone());
+    let (mut core, _) = crate::hub::fleet_tests::mbp_with_studio(&dir);
+    at::enroll(&mut core);
+    let (acc, me) = basic_unknown_run(&mut core, "efefefefefefefefefefefefefefefef", "rex:mini");
+    cancel_locked(&mut core, &Submitter::Owner, acc.run, Cancel::plain(Pane::Close, None)).unwrap();
+    crate::hub::fleet_tests::pen_to_studio(&mut core, &acc.docket);
+    on_host(&mut core, "mini", "block:pe1", &acc.docket);
+    assert_eq!(attempt(&core, me).phase, AttemptPhase::Running, "A31a, to close it");
+    assert_eq!(core.agents.by_block.get("block:pe1").map(|t| t.docket.as_str()), Some(acc.docket.as_str()), "followed, so its close ends it");
+    let q = crate::control::record_outbox::queued(core.store.conn(), &acc.docket).unwrap();
+    assert!(q.iter().any(|x| x.kind == "claim"), "its claim waits for the pen: {:?}", q.iter().map(|x| &x.kind).collect::<Vec<_>>());
+}
+
+/// V11d's backstop (review m1-d1 r2 R2-2, reviewer B's probe): a run on a
+/// docket canceled as it's shared, whose worker's `Stopped` comes after the
+/// alias. The admitted transition commits all the same (A21: ended), and
+/// its entries are dropped, said in its `exec_events` row. Before, the
+/// event was refused and the attempt stayed Stopping, holding its slot.
+#[test]
+fn r3_v11d_a_transition_after_the_alias_commits_and_drops_its_entries() {
+    use crate::execution::wire::EventBody;
+    let mut core = at::core();
+    in_workspace(&mut core);
+    let (acc, me, _, _) = at::registered(&mut core, "abababababababababababababababab", "block:sh1");
+    let d = acc.docket.clone();
+    // Forced: canceled, then made an alias with no wait (V13d's own rule
+    // never leaves a live run there; this is its backstop).
+    crate::control::dispatch::cancel_locked(
+        &mut core,
+        &crate::control::dispatch::Submitter::Owner,
+        acc.run,
+        crate::control::dispatch::Cancel::plain(crate::control::dispatch::Pane::Close, None),
+    )
+    .unwrap();
+    alias_now(&mut core, &d, "ACME-1");
+    assert_eq!(attempt(&core, me).phase, AttemptPhase::Stopping, "canceled before the share");
+    let stopped = EventBody::Stopped { never_started: true, process_gone: false, workspace: crate::execution::wire::WorkspaceDisposition::Released };
+    let stream = format!("attempt:{}.{}", me.run.hex(), me.n);
+    let committed: i64 = core.store.conn().query_row("SELECT COALESCE(MAX(committed), 0) FROM exec_cursors WHERE stream = ?1", [&stream], |r| r.get(0)).unwrap_or(0);
+    crate::control::admit::batch(&mut core, &at::principal(), &[at::event(me, committed as u64 + 1, &stopped)]).unwrap();
+    assert_eq!(attempt(&core, me).phase, AttemptPhase::Ended, "it ends once the alias is made");
+    let (disposition, entry): (String, Option<String>) =
+        core.store.conn().query_row("SELECT disposition, entry FROM exec_events WHERE stream = ?1 ORDER BY rowid DESC LIMIT 1", [&stream], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!(disposition, "admitted");
+    assert!(entry.as_deref().is_some_and(|e| e.starts_with("dropped: ") && e.contains("was shared after it")), "{entry:?}");
+}
+
+// ==== Review m1-d1 r3a (round 4) ====
+
+/// M2-E's line 2: a running embedded attempt whose pane the tracker follows,
+/// shown by a complete read, is seen `current` (§3.4), not `unknown:
+/// unreconciled`; once nothing has refreshed that within the stale window,
+/// it's unknown again.
+#[test]
+fn r4_a_followed_running_attempt_is_seen_current() {
+    let mut core = at::core();
+    let (acc, me, _) = at::running(&mut core, "f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f5", "block:ob1");
+    shown(&mut core, "block:ob1", &acc.docket);
+    followed(&mut core);
+    tick(&mut core);
+    let c = core.store.conn();
+    let r = cs::run(c, acc.run).unwrap().unwrap();
+    let st = cs::attempt_state(c, &r, &cs::attempt(c, me).unwrap().unwrap()).unwrap();
+    assert!(matches!(st.observation, crate::execution::state::Observation::Current { age_ms } if age_ms < 30_000), "{:?}", st.observation);
+    // Read past the stale window with nothing since: unknown again.
+    c.execute("UPDATE exec_attempts SET obs_at = ?3 WHERE run_id = ?1 AND n = ?2", rusqlite::params![me.run.hex(), me.n, crate::time::ms_ago(31)]).unwrap();
+    let st = cs::attempt_state(c, &r, &cs::attempt(c, me).unwrap().unwrap()).unwrap();
+    assert!(matches!(st.observation, crate::execution::state::Observation::Unknown { .. }), "{:?}", st.observation);
+}
+
+/// V12 (the lead's; M2-E's scratch case): a docket with a running run and
+/// a quarantined one. The running one is canceled, and its pane goes: the
+/// tracker ends it, but the docket isn't closed (`done`), as the other run
+/// on it isn't Ended. The next start on it is accepted.
+#[test]
+fn r4_v12_a_docket_with_a_live_run_isnt_closed_when_another_ends() {
+    use crate::control::dispatch::{Cancel, Origin, Pane, PolicyInput, Submitter, cancel_locked, submit_in};
+    use crate::execution::wire::EventBody;
+    signing();
+    let mut core = at::core();
+    let (acc, me, _) = at::running(&mut core, "f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5", "block:v12");
+    let d = acc.docket.clone();
+    // A second run on it, stalled and quarantined.
+    let mut spec = at::spec_a();
+    spec.target = crate::execution::spec::Target::Docket { docket: d.clone() };
+    let two = crate::control::accept::submit_in(&mut core, &at::submission(spec.clone(), "f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6")).unwrap();
+    let a = at::offer(&mut core, two.run);
+    at::send(
+        &mut core,
+        a.attempt_ref(),
+        &[EventBody::Reserved { offer: a.offer_id.unwrap(), workspace: None }, EventBody::Prepared { cwd: "/Users/you/git/api".into(), head: None }],
+    );
+    crate::control::api::tests::to_phase(
+        &mut core,
+        a.attempt_ref(),
+        crate::execution::transition::Event::Stalled,
+        crate::execution::transition::Actor::Control,
+        ReasonCode::Stalled,
+    );
+    assert_eq!(attempt(&core, a.attempt_ref()).phase, AttemptPhase::Quarantined);
+    // The running one canceled; its pane goes, and the tracker ends it.
+    cancel_locked(&mut core, &Submitter::Owner, acc.run, Cancel::plain(Pane::Close, None)).unwrap();
+    gone_for_good(&mut core, "block:v12");
+    assert_eq!(attempt(&core, me).phase, AttemptPhase::Ended);
+    assert_ne!(core.store.state(&d).unwrap().unwrap().status, "done", "not closed while a run on it is live");
+    let next = submit_in(&mut core, &Submitter::Owner, crate::execution::ids::RequestId(cs::new_id()), spec, None, Origin::Start, PolicyInput::start(), &Default::default());
+    assert!(next.is_ok(), "a start on it is accepted: {:?}", next.err().map(|e| e.message));
+}
+
+// ==== PROBES (review m1-d1 r3) ====
+
+/// PROBE r3-S1: the owner cancels a basic run whose create's outcome is
+/// unknown (A20u: Unknown, desired = cancel), the natural move after the
+/// route's 502, then shares its docket. `clear_for_share` cancels nothing
+/// new (`desired` is cancel already), so it returns at once: no wait, no
+/// mark-lost. The docket becomes an alias with the run live on it. Its pane
+/// then turns up and closes. Does the run end, or can the owner end it?
+#[test]
+fn probe_r3_a_share_after_the_owners_cancel_skips_v11d_and_the_run_never_ends() {
+    use crate::control::dispatch::{Cancel, Pane, Submitter, cancel_locked, clear_for_share};
+    use crate::execution::transition::{self as tr, Actor, Event};
+    let mut core = at::core();
+    in_workspace(&mut core);
+    let (acc, me) = basic_unknown_run(&mut core, "f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1", "rex:mini");
+    cancel_locked(&mut core, &Submitter::Owner, acc.run, Cancel::plain(Pane::Close, None)).unwrap();
+    assert_eq!(attempt(&core, me).phase, AttemptPhase::Unknown, "A20u");
+    let d = acc.docket.clone();
+    let shared = crate::hub::Shared::new(core);
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let t0 = std::time::Instant::now();
+    rt.block_on(clear_for_share(&shared, &d, std::time::Duration::from_secs(5))).unwrap();
+    drop(rt);
+    let mut core = shared.lock();
+    let a = attempt(&core, me);
+    eprintln!("PROBE r3-S1: clear_for_share returned Ok in {:?}; the attempt is {:?}, held {}", t0.elapsed(), a.phase, a.held);
+    as_share_does(&mut core, &d, "ACME-1");
+    eprintln!("PROBE r3-S1: shared; the attempt is {:?}", attempt(&core, me).phase);
+    // Its pane turns up: adopted to close it (V11e: whatever the pen).
+    on_host(&mut core, "mini", "block:s1x", &d);
+    eprintln!("PROBE r3-S1: its pane turned up; the attempt is {:?}, tracked on {:?}", attempt(&core, me).phase, core.agents.by_block.get("block:s1x").map(|t| t.docket.clone()));
+    // Its close (no runtime here: done by hand), then the tracker's grace.
+    gone_for_good(&mut core, "block:s1x");
+    let a = attempt(&core, me);
+    let r = cs::run(core.store.conn(), acc.run).unwrap().unwrap();
+    eprintln!(
+        "PROBE r3-S1: its pane closed; the attempt is {:?}, the run {:?} desired {:?}, tracked {}",
+        a.phase,
+        r.status,
+        r.desired,
+        core.agents.by_block.contains_key("block:s1x")
+    );
+    let again = cancel_locked(&mut core, &Submitter::Owner, acc.run, Cancel::plain(Pane::Close, None)).map(|s| s.status);
+    eprintln!(
+        "PROBE r3-S1: the owner's cancel: {again:?}; mark_lost: {:?}; resolve: {:?}; supersede: {:?}",
+        tr::step(&a.attempt(), &Event::MarkLost, Actor::Owner).map(|s| s.edge),
+        tr::step(&a.attempt(), &Event::Resolve, Actor::Owner).map(|s| s.edge),
+        tr::step(&a.attempt(), &Event::Supersede, Actor::Owner).map(|s| s.edge)
+    );
+    assert_eq!(attempt(&core, me).phase, AttemptPhase::Ended, "PROBE r3-S1: the run never ends, and no owner command applies");
+}
+
+/// PROBE r3-S2: V11b's A33 from Stopping, then what its attention item
+/// says to do: close its pane, then resolve it or mark it lost. A basic
+/// run Running on its pane, canceled with close_pane (Stopping; its close
+/// fails), quarantined by the sweep. The pane then closes: the tracker's
+/// release is refused for the attempt (no A19t from Quarantined) and goes
+/// on the record plain. Then mark-lost (A28). How many `release` entries
+/// for the pane?
+#[test]
+fn probe_r3_a_stopping_attempt_quarantined_then_resolved_has_one_release() {
+    use crate::control::dispatch::{Cancel, Pane, Submitter, cancel_locked};
+    use crate::execution::transition::{self as tr, Actor, Event};
+    let mut core = at::core();
+    let (acc, me) = basic_unknown_run(&mut core, "f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2", "rex:mini");
+    on_host(&mut core, "mini", "block:s2x", &acc.docket);
+    assert_eq!(attempt(&core, me).phase, AttemptPhase::Running, "A31a");
+    cancel_locked(&mut core, &Submitter::Owner, acc.run, Cancel::plain(Pane::Close, None)).unwrap();
+    let a = attempt(&core, me);
+    assert_eq!(a.phase, AttemptPhase::Stopping);
+    let d = crate::control::liveness::Due {
+        attempt: me,
+        kind: AttemptKind::Basic,
+        phase: AttemptPhase::Stopping,
+        revision: a.revision,
+        act: crate::control::liveness::Act::Quarantine,
+    };
+    assert!(crate::control::liveness::quarantine(&mut core, &d).unwrap(), "A33 from Stopping");
+    // The owner closes the pane, as the attention item says.
+    gone_for_good(&mut core, "block:s2x");
+    // Then marks it lost, as api::mark_lost does.
+    core.commit(&[Who::Hub, Who::Owner], |tx, s| {
+        let (r, a) = (cs::run(tx.conn(), acc.run)?.unwrap(), cs::attempt(tx.conn(), me)?.unwrap());
+        let step = tr::step(&a.attempt(), &Event::MarkLost, Actor::Owner).unwrap();
+        let fx = crate::control::admit::Effects {
+            end: Some(crate::control::admit::End::new(Outcome::Lost, ReasonCode::Lost)),
+            by: Some(s.owner().to_string()),
+            hold: true,
+            release: Some(json!({ "reason": "marked lost", "block": "block:s2x" })),
+            ..Default::default()
+        };
+        crate::control::admit::apply(tx, s, &r, &a, step, fx)
+    })
+    .unwrap();
+    let releases: Vec<Value> = data_of(&core, &acc.docket).into_iter().filter(|(k, d)| k == "release" && d["block"] == "block:s2x").map(|(_, d)| d).collect();
+    let ends = data_of(&core, &acc.docket).into_iter().filter(|(k, d)| k == "observed" && d["event"] == "ended").count();
+    eprintln!("PROBE r3-S2: {} release entries for block:s2x: {releases:?}; {ends} run ended", releases.len());
+    assert_eq!(releases.len(), 1, "PROBE r3-S2: the pane's release is on the record twice");
+}
+
+/// V13c (review m1-d1 r3): two panes carrying a canceled Unknown basic
+/// run's name: the adoption by name finds doubt and takes neither.
+#[test]
+fn r5_v13c_two_panes_by_one_name_move_nothing() {
+    use crate::control::dispatch::{Cancel, Pane, Submitter, cancel_locked};
+    use crate::mirror::{Coverage, Session};
+    let mut core = at::core();
+    let (acc, me) = basic_unknown_run(&mut core, "f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7", "rex:mini");
+    cancel_locked(&mut core, &Submitter::Owner, acc.run, Cancel::plain(Pane::Close, None)).unwrap();
+    let sid = "session:mini-wh";
+    crate::runtime::rex::remember(sid, Some("mini"));
+    core.mirror.sessions.insert(
+        sid.into(),
+        Session {
+            runtime: crate::runtime::Kind::Rex,
+            session_id: sid.into(),
+            label: crate::start::SESSION.into(),
+            windows: vec![],
+            host: Some("mini".into()),
+            coverage: Coverage::Complete,
+        },
+    );
+    for b in ["block:tw1", "block:tw2"] {
+        crate::runtime::rex::remember(b, Some("mini"));
+        let mut p = crate::mirror::Pane::new(sid, b);
+        p.label = acc.docket.clone();
+        p.host = Some("mini".into());
+        p.process = Some("claude".into());
+        core.mirror.panes.insert(b.into(), p);
+    }
+    reconcile(&mut core, ["block:tw1".to_string(), "block:tw2".to_string()]);
+    assert_eq!(attempt(&core, me).phase, AttemptPhase::Unknown, "neither adopted");
+    assert!(!core.agents.by_block.get("block:tw1").is_some_and(|t| t.docket == acc.docket) && !core.agents.by_block.get("block:tw2").is_some_and(|t| t.docket == acc.docket));
+}
+
+/// A run placed on `docket` (A1: offered) that no worker takes: canceled,
+/// it stays Stopping, a run a share's wait can't see end.
+fn placed_on(core: &mut Core, docket: &str, request: &str) -> crate::execution::ids::RunId {
+    let mut spec = at::spec_a();
+    spec.target = crate::execution::spec::Target::Docket { docket: docket.into() };
+    let acc = crate::control::accept::submit_in(core, &at::submission(spec, request)).unwrap();
+    crate::control::dispatch::place(core, acc.run).unwrap();
+    acc.run
+}
+
+/// V13d: a share refused because a run won't end within its wait marks
+/// nothing lost, though a canceled basic Unknown run is on the docket too;
+/// the cancels stand, and the refusal says so. The settle in the alias's
+/// hold refuses the same way.
+#[tokio::test]
+async fn r5_v13d_a_refused_share_marks_nothing_lost() {
+    use crate::control::dispatch::{clear_for_share, settle_for_share};
+    let mut core = at::core();
+    let (acc, me) = basic_unknown_run(&mut core, "f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8", "rex:mini");
+    let d = acc.docket.clone();
+    let other = placed_on(&mut core, &d, "f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9");
+    let shared = crate::hub::Shared::new(core);
+    let e = clear_for_share(&shared, &d, std::time::Duration::from_millis(300)).await.unwrap_err();
+    assert!(e.contains("Their cancels stand, and nothing was marked lost"), "{e}");
+    let mut core = shared.lock();
+    assert_eq!(cs::run(core.store.conn(), other).unwrap().unwrap().desired, crate::execution::state::Desired::Cancel, "its cancel stands");
+    assert_eq!(attempt(&core, me).phase, AttemptPhase::Unknown, "not marked lost");
+    assert!(settle_for_share(&mut core, &d).is_err());
+    assert_eq!(attempt(&core, me).phase, AttemptPhase::Unknown, "not marked lost in the hold either");
+}
+
+/// V13d: a second share after a refusal judges what's live: the run the
+/// first one canceled ended since, so this one goes, and marks the basic
+/// Unknown one lost in the alias's hold.
+#[tokio::test]
+async fn r5_v13d_a_second_share_after_a_refusal_goes() {
+    use crate::control::dispatch::{clear_for_share, settle_for_share};
+    let mut core = at::core();
+    let (acc, me) = basic_unknown_run(&mut core, "fafafafafafafafafafafafafafafafa", "rex:mini");
+    let d = acc.docket.clone();
+    let other = placed_on(&mut core, &d, "fbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfb");
+    let shared = crate::hub::Shared::new(core);
+    assert!(clear_for_share(&shared, &d, std::time::Duration::from_millis(300)).await.is_err());
+    // Meanwhile the run the first share canceled ends (its worker's Stopped: here, R2 by hand).
+    {
+        let mut core = shared.lock();
+        let a = cs::attempt(core.store.conn(), crate::execution::ids::AttemptRef { run: other, n: 1 }).unwrap().unwrap();
+        core.commit(&[Who::Hub], |tx, s| {
+            let r = cs::run(tx.conn(), other)?.unwrap();
+            let step = crate::execution::transition::step(
+                &a.attempt(),
+                &crate::execution::transition::Event::Stopped { never_started: true, process_gone: false },
+                crate::execution::transition::Actor::Worker,
+            )
+            .unwrap();
+            crate::control::admit::apply(
+                tx,
+                s,
+                &r,
+                &a,
+                step,
+                crate::control::admit::Effects { end: Some(crate::control::admit::End::new(Outcome::Canceled, ReasonCode::CanceledByOwner)), ..Default::default() },
+            )
+        })
+        .unwrap();
+    }
+    clear_for_share(&shared, &d, std::time::Duration::from_millis(300)).await.unwrap();
+    let mut core = shared.lock();
+    settle_for_share(&mut core, &d).unwrap();
+    let a = attempt(&core, me);
+    assert_eq!((a.phase, a.outcome), (AttemptPhase::Ended, Some(Outcome::Lost)));
+}
+
+/// V13d: a pen move during the share's wait refuses it at the next look,
+/// before the share would make anything on the workspace.
+#[tokio::test]
+async fn r5_v13d_a_pen_move_during_the_wait_refuses_the_share() {
+    let dir = std::env::temp_dir().join(format!("wh-test-v13d-pen-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _keep = crate::hub::TestDir(dir.clone());
+    let (mut core, _) = crate::hub::fleet_tests::mbp_with_studio(&dir);
+    at::enroll(&mut core);
+    let d = core.open(&Who::Owner, "Shared soon", json!({ "protocol": "none" })).unwrap();
+    placed_on(&mut core, &d, "fcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfc");
+    let shared = crate::hub::Shared::new(core);
+    let mover = {
+        let (shared, d) = (shared.clone(), d.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            crate::hub::fleet_tests::pen_to_studio(&mut shared.lock(), &d);
+        })
+    };
+    let t = std::time::Instant::now();
+    let e = crate::control::dispatch::clear_for_share(&shared, &d, std::time::Duration::from_secs(10)).await.unwrap_err();
+    mover.await.unwrap();
+    assert!(e.contains("its pen went to studio meanwhile"), "{e}");
+    assert!(t.elapsed() < std::time::Duration::from_secs(5), "refused at the next look, not after the wait");
+}
+
+/// Review m1-d1 r3 (§4.2's A10): a wrapper that registers while its
+/// docket's pen is away gets no Activate: admission's A10 checks the
+/// docket is writable here, as `Core::writable` says.
+#[test]
+fn r5_a_wrapper_registered_with_its_pen_away_isnt_activated() {
+    use crate::execution::wire::EventBody;
+    let dir = std::env::temp_dir().join(format!("wh-test-r5-a10-pen-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _keep = crate::hub::TestDir(dir.clone());
+    let (mut core, _) = crate::hub::fleet_tests::mbp_with_studio(&dir);
+    at::enroll(&mut core);
+    let (acc, me, bind) = at::reserved_and_prepared(&mut core, "fdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfd");
+    crate::hub::fleet_tests::pen_to_studio(&mut core, &acc.docket);
+    at::send(&mut core, me, &[EventBody::Registered { binding: bind.binding, block: "block:pa1".into() }]);
+    let activates = at::commands(&core).into_iter().filter(|c| matches!(c.body, Command::Activate(_))).count();
+    assert_eq!(activates, 0, "no Activate while its pen is away");
+    crate::control::dispatch::drive(&mut core).unwrap();
+    assert_eq!(at::commands(&core).into_iter().filter(|c| matches!(c.body, Command::Activate(_))).count(), 0, "nor on the dispatcher's pass");
+}
+
+/// The cancel family's table (review m1-d1 r3): a canceled basic run whose
+/// create's outcome is unknown is marked lost (A28, as a share does it,
+/// V13d) before the tracker saw its pane. The pane then turns up by the
+/// name on its binding: it closes, as the cancel stands (V13a), and isn't
+/// followed on any docket. Before, it was opened on a docket of its own,
+/// and the canceled agent kept running. (A test with no runtime: the close
+/// itself is the table's, against fake-rex.)
+#[test]
+fn r5_a_canceled_runs_pane_turning_up_after_it_was_marked_lost_closes() {
+    use crate::control::admit::{Effects, End, apply};
+    use crate::control::dispatch::{Cancel, Pane, Submitter, cancel_locked};
+    use crate::execution::codes::Outcome;
+    use crate::execution::transition::{self as tr, Actor, Event};
+    let mut core = at::core();
+    let (acc, me) = basic_unknown_run(&mut core, "c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5", "rex:mini");
+    // Its name on the record, as `start::basic` writes it before Rex is asked.
+    let c = core.store.conn();
+    let a = cs::attempt(c, me).unwrap().unwrap();
+    cs::insert_binding(
+        c,
+        &cs::NewBinding {
+            binding_id: crate::execution::ids::BindingId(cs::new_id()),
+            attempt: me,
+            generation: 1,
+            worker_id: a.worker_id.unwrap(),
+            instance: "rex-boot-1",
+            session: None,
+            window: None,
+            block: None,
+            label: &acc.docket,
+            agent_session: None,
+            activation: a.activation,
+            correlation: None,
+            state: crate::execution::binding::BindingState::Pending,
+            at: &crate::time::now_ms(),
+        },
+    )
+    .unwrap();
+    cancel_locked(&mut core, &Submitter::Owner, acc.run, Cancel::plain(Pane::Close, None)).unwrap();
+    core.commit(&[Who::Hub, Who::Owner], |tx, s| {
+        let (r, a) = (cs::run(tx.conn(), acc.run)?.unwrap(), cs::attempt(tx.conn(), me)?.unwrap());
+        let step = tr::step(&a.attempt(), &Event::MarkLost, Actor::Owner).unwrap();
+        apply(tx, s, &r, &a, step, Effects { end: Some(End::new(Outcome::Lost, ReasonCode::Lost)), hold: true, ..Default::default() })
+    })
+    .unwrap();
+    assert_eq!(attempt(&core, me).phase, AttemptPhase::Ended, "A28");
+    on_host(&mut core, "mini", "block:lc1", &acc.docket);
+    assert_eq!(core.agents.by_block.get("block:lc1").map(|t| t.docket.clone()), None, "closed, not followed on a docket of its own");
+    let again = crate::agents::lost_canceled_panes(&core);
+    assert_eq!(again, vec![("session:mini-wh".to_string(), "block:lc1".to_string())], "while it shows, each sweep closes it again");
+    // A pane by that name on another host isn't its.
+    on_host(&mut core, "studio", "block:lc2", &acc.docket);
+    assert!(core.agents.by_block.contains_key("block:lc2"), "another host's pane is followed as M0 follows it");
 }

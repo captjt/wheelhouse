@@ -12,7 +12,7 @@
 //! what an owner, a controller or a pen move asks to.
 
 use anyhow::{Result, anyhow};
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -31,7 +31,7 @@ use crate::execution::codes::{ApiError, ErrorCode, Outcome, ReasonCode};
 use crate::execution::ids::{AttemptRef, OfferId, RequestId, Revision, RunId, WorkerId};
 use crate::execution::spec::{Placement, RunRequest, RunSpec, Target, WorkspaceSpec};
 use crate::execution::state::{AttemptEnd, AttemptPhase, Desired, QueueReason, RunState, RunStatus};
-use crate::execution::transition::{self as tr, Actor, AttemptKind, Event};
+use crate::execution::transition::{self as tr, Actor, AttemptKind, Edge, Event};
 use crate::execution::wire::{self, Command, Lane, Place};
 use crate::execution::worker::{Capacity, WorkerState};
 use crate::hub::{Core, Shared, Unwritable, Who};
@@ -164,6 +164,12 @@ pub struct Runs {
     /// Basic creates whose outcome was unknown (A31u): their route answers
     /// as M0 did (502), even once the pane turned up and joined (A31a).
     uncertain: std::collections::HashSet<RunId>,
+    /// The basic attempts the last boot left were settled (V11c): once per
+    /// process, even when the loop is started again.
+    recovered: bool,
+    /// Dockets a share is under way for (V13d): a second share of one waits
+    /// its turn by refusing.
+    pub sharing: BTreeSet<String>,
 }
 
 impl Runs {
@@ -174,6 +180,18 @@ impl Runs {
 
     pub(crate) fn set_linked(&mut self) {
         self.linked = true;
+    }
+
+    /// For a test: a new boot's window before the link registers.
+    #[cfg(test)]
+    pub(crate) fn unlink(&mut self) {
+        self.linked = false;
+    }
+
+    /// For a test: a new boot, whose boot step hasn't run yet.
+    #[cfg(test)]
+    pub(crate) fn reboot(&mut self) {
+        self.recovered = false;
     }
 
     /// The embedded worker's ID, once there's one.
@@ -212,6 +230,41 @@ impl Runs {
 
     pub(crate) fn set_uncertain(&mut self, run: RunId) {
         self.uncertain.insert(run);
+    }
+
+    /// Whether a route waits on `run` now (`until_bound`'s watch).
+    pub(crate) fn awaited(&self, run: RunId) -> bool {
+        self.watches.get(&run).is_some_and(|tx| tx.receiver_count() > 0)
+    }
+
+    /// `set_why`, only while a route waits to say it (R2-8): a run started
+    /// through the API, or one whose route already answered, keeps nothing.
+    pub(crate) fn why_for_route(&mut self, run: RunId, why: String) {
+        if self.awaited(run) {
+            self.set_why(run, why);
+        }
+    }
+
+    /// `set_uncertain`, only while a route waits to answer it (R2-8).
+    pub(crate) fn uncertain_for_route(&mut self, run: RunId) {
+        if self.awaited(run) {
+            self.set_uncertain(run);
+        }
+    }
+
+    /// What's kept for a route of a run that ended, with no route waiting
+    /// on it any more, goes (R2-8).
+    fn prune(&mut self, c: &rusqlite::Connection) {
+        let mut kept: Vec<RunId> = self.why.keys().chain(self.uncertain.iter()).copied().collect();
+        kept.sort();
+        kept.dedup();
+        for run in kept {
+            let ended = cs::run(c, run).ok().flatten().is_none_or(|r| r.status == RunStatus::Ended);
+            if ended && !self.awaited(run) {
+                self.why.remove(&run);
+                self.uncertain.remove(&run);
+            }
+        }
     }
 
     /// Whether the basic create of `run` had an unknown outcome, said once.
@@ -592,10 +645,46 @@ fn hold(c: &rusqlite::Connection, r: &RunRow, code: ReasonCode, text: String, at
 /// command went into the outbox.
 pub fn drive(core: &mut Core) -> Result<bool> {
     let prepared = prepare(core)?;
-    if prepared {
+    let activated = activate_withheld(core)?;
+    if prepared || activated {
+        // Every waiting exchange looks again, each worker's (M2-A).
         core.runs.outbox.notify_waiters();
     }
-    Ok(prepared)
+    Ok(prepared || activated)
+}
+
+/// R2-7: a registered wrapper whose Activate A10 withheld, its docket held
+/// or closed then, gets it once that lifts: on the next pass after it.
+fn activate_withheld(core: &mut Core) -> Result<bool> {
+    let (any, _) = core.commit(&[Who::Hub], |tx, s| {
+        let c = tx.conn();
+        let mut st = c.prepare(
+            "SELECT a.run_id, a.n, b.binding_id FROM exec_attempts a
+             JOIN exec_runs r ON r.run_id = a.run_id AND r.current_n = a.n
+             JOIN exec_bindings b ON b.run_id = a.run_id AND b.n = a.n
+             WHERE a.phase = 'starting' AND r.desired = 'run' AND b.state = 'pending'
+               AND NOT EXISTS (SELECT 1 FROM exec_activations x WHERE x.binding_id = b.binding_id)",
+        )?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?, r.get::<_, String>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(st);
+        let at = crate::time::now_ms();
+        let mut any = false;
+        for (run, n, binding) in rows {
+            let me = AttemptRef { run: RunId::parse(&run).map_err(|e| anyhow!("{e}"))?, n };
+            let binding = crate::execution::ids::BindingId::parse(&binding).map_err(|e| anyhow!("{e}"))?;
+            if !admit::registered(tx.conn(), me, binding)? {
+                continue;
+            }
+            let (Some(r), Some(a)) = (cs::run(tx.conn(), me.run)?, cs::attempt(tx.conn(), me)?) else { continue };
+            let Some(w) = a.worker_id else { continue };
+            if admit::activate(tx, s, &r, &a, w, &at)? {
+                say!("runs: {}.{}'s wrapper is activated: its docket is open again", r.alias(), a.n);
+                any = true;
+            }
+        }
+        Ok(any)
+    })?;
+    Ok(any)
 }
 
 /// A reserved offer is prepared: Prepare, once.
@@ -650,6 +739,8 @@ fn pass(core: &mut Core) -> (Vec<AttemptRef>, BTreeSet<String>) {
     if let Err(e) = drive(core) {
         say!("runs: driving placed runs: {e:#}");
     }
+    let Core { runs, store, .. } = core;
+    runs.prune(store.conn());
     (std::mem::take(&mut core.runs.basic), core.runs.held.clone())
 }
 
@@ -657,6 +748,7 @@ fn pass(core: &mut Core) -> (Vec<AttemptRef>, BTreeSet<String>) {
 /// wake (a submit, an admitted edge, a requeue), a change on a docket whose
 /// pen holds a run (its return, S8 note), or five seconds.
 pub async fn run(shared: Shared) {
+    settle_left(&shared);
     let (wake, mut events) = {
         let core = shared.lock();
         (core.runs.wake.clone(), core.events.subscribe())
@@ -684,6 +776,57 @@ pub async fn run(shared: Shared) {
 }
 
 // ---- until_bound (§7.1, S6) --------------------------------------------------------
+
+/// V11c: before the loop's first pass, the basic attempts the last boot
+/// left, once per process (the loop may be started again).
+pub(crate) fn settle_left(shared: &Shared) {
+    let leftover = {
+        let mut core = shared.lock();
+        if std::mem::replace(&mut core.runs.recovered, true) {
+            Vec::new()
+        } else {
+            left_basic(core.store.conn()).unwrap_or_else(|e| {
+                say!("runs: the basic attempts from before the restart can't be read: {e:#}");
+                Vec::new()
+            })
+        }
+    };
+    for a in leftover {
+        crate::start::settle_restarted(shared, a);
+    }
+}
+
+/// V11c: the current basic attempts in Starting, or in Stopping with no
+/// live binding: a create the last boot ran, or was about to.
+fn left_basic(c: &rusqlite::Connection) -> Result<Vec<AttemptRef>> {
+    let mut st = c.prepare(
+        "SELECT a.run_id, a.n, a.phase FROM exec_attempts a JOIN exec_runs r ON r.run_id = a.run_id AND r.current_n = a.n
+         WHERE a.kind = 'basic' AND a.phase IN ('starting', 'stopping') ORDER BY a.created_at",
+    )?;
+    let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?, r.get::<_, String>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut out = Vec::new();
+    for (run, n, phase) in rows {
+        let a = AttemptRef { run: RunId::parse(&run).map_err(|e| anyhow!("{e}"))?, n };
+        if phase == "stopping" && live_pane(c, a)?.is_some() {
+            continue;
+        }
+        out.push(a);
+    }
+    Ok(out)
+}
+
+/// A request this principal made before, by its ID: what accept answered
+/// it, for a replay to answer again before any check that could refuse it
+/// now (R2-8).
+pub fn replay_of(core: &Core, by: &Submitter, request: RequestId) -> Result<Option<Accepted>> {
+    let c = core.store.conn();
+    let had: Option<(String, String)> = c
+        .query_row("SELECT run_id, response FROM exec_requests WHERE principal = ?1 AND request_id = ?2", params![by.principal(), request.hex()], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let Some((run, body)) = had else { return Ok(None) };
+    let Some(r) = cs::run(c, RunId::parse(&run).map_err(|e| anyhow!("{e}"))?)? else { return Ok(None) };
+    Ok(Some(Accepted { run: r.run_id, docket: r.docket.clone(), alias: r.alias(), body, replayed: true, made_docket: r.made_docket }))
+}
 
 /// For callers that need a pane back (the legacy start route, Review,
 /// Build): wait until the run's attempt is Running, Ended, or Unknown, or
@@ -941,7 +1084,22 @@ fn cancel_tx(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, r: &RunRow, by: &S
         }
         return Ok(());
     };
-    if a.phase == AttemptPhase::Stopping {
+    // V11: a run already canceled is a no-op, in every phase. V13a: it
+    // issues the close again, in any live phase, when it says `close_pane`,
+    // or `keep_pane` after a first that closed; the state doesn't change.
+    if r.desired == Desired::Cancel || a.phase == AttemptPhase::Stopping {
+        if req.pane == Pane::Close || closed_first(c, &a)? {
+            if a.kind.dispatched() {
+                if let Some(w) = a.worker_id {
+                    let generation = cs::binding_of(c, a.attempt_ref())?.map(|b| b.generation);
+                    let body = Command::Cancel(wire::Cancel { attempt: a.attempt_ref(), generation, reason: ReasonCode::CanceledByOwner, close_pane: true });
+                    cs::outbox_push(c, &cs::worker_principal(w), Lane::Control, Some(a.attempt_ref()), Some(a.revision), body, &at)?;
+                    after.outbox = true;
+                }
+            } else if let Some(pane) = pane_of(c, a.attempt_ref())? {
+                after.close.push(pane);
+            }
+        }
         return Ok(());
     }
     if a.phase == AttemptPhase::Quarantined {
@@ -991,6 +1149,11 @@ fn cancel_tx(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, r: &RunRow, by: &S
     })?;
     let mut want = r.clone();
     want.desired = Desired::Cancel;
+    // A20u keeps the attempt's phase (V11a): the run's `desired` is its
+    // change, written here (rev +1).
+    if step.edge == Edge::A20u {
+        want = cs::put_run(c, r, &want, &at)?;
+    }
     let reason_code = if matches!(by, Submitter::Controller(_)) { ReasonCode::CanceledByController } else { ReasonCode::CanceledByOwner };
     let applied = admit::apply(tx, s, &want, &a, step, Effects { reason: Some(reason_code), by: Some(who), ..Default::default() })?;
     if a.kind.dispatched()
@@ -1077,12 +1240,11 @@ pub fn cancel_blocking(core: &mut Core, docket: &str) -> Result<Vec<String>> {
     Ok(done)
 }
 
-/// Before `docket` is shared (§6.4, N9; M1-D2's open item, the lead's
-/// option b): each run on it whose pane the tracker doesn't hold yet
-/// (queued, placing, starting, or Unknown) is canceled (R2, or A20 with
-/// its pane closed), on the docket's own record while it's still written
-/// here. Runs on tracked panes are the tracker's to end (`left`). Their
-/// aliases.
+/// Before `docket` is shared (§6.4, N9; V11d): each live run on it whose
+/// pane the tracker doesn't hold is canceled (R2 in the queue; A20, or A20u
+/// for a basic one in Unknown, its pane closed), on the docket's own record
+/// while it's still written here. Runs on tracked panes are the tracker's
+/// to end (`left`). Their aliases.
 pub fn cancel_for_share(core: &mut Core, docket: &str, to: &str) -> Result<Vec<String>> {
     let runs: Vec<(RunId, String)> = {
         let c = core.store.conn();
@@ -1095,12 +1257,11 @@ pub fn cancel_for_share(core: &mut Core, docket: &str, to: &str) -> Result<Vec<S
                 Some(n) => cs::attempt(c, AttemptRef { run: r.run_id, n })?,
                 None => None,
             };
-            let early = matches!(r.status, RunStatus::Queued | RunStatus::Placing | RunStatus::Starting) || current.as_ref().is_some_and(|a| a.phase == AttemptPhase::Unknown);
             let tracked = match &current {
-                Some(a) => cs::binding_of(c, a.attempt_ref())?.and_then(|b| b.block).is_some_and(|b| core.agents.by_block.contains_key(&b)),
+                Some(a) => tracked(core, a.attempt_ref())?,
                 None => false,
             };
-            if early && !tracked {
+            if !tracked {
                 out.push((r.run_id, r.alias()));
             }
         }
@@ -1118,6 +1279,182 @@ pub fn cancel_for_share(core: &mut Core, docket: &str, to: &str) -> Result<Vec<S
         }
     }
     Ok(done)
+}
+
+/// An attempt's pane whatever its binding's state, once it has a block:
+/// (session, block).
+pub fn pane_of(c: &rusqlite::Connection, a: AttemptRef) -> Result<Option<(String, String)>> {
+    Ok(cs::binding_of(c, a)?.and_then(|b| Some((b.session.unwrap_or_default(), b.block?))))
+}
+
+/// Whether the cancel a canceled attempt already had asked to close its
+/// pane: an embedded one's Cancel says so; a basic or attached attempt
+/// still live after a cancel had one that closed (a `keep_pane` one of a
+/// followed pane ends it in its own commit, N3).
+fn closed_first(c: &rusqlite::Connection, a: &cs::AttemptRow) -> Result<bool> {
+    if !a.kind.dispatched() {
+        return Ok(true);
+    }
+    let bodies: Vec<String> = c
+        .prepare("SELECT body FROM exec_outbox WHERE run_id = ?1 AND n = ?2 AND body LIKE '%\"type\":\"cancel\"%'")?
+        .query_map(params![a.run_id.hex(), a.n], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(bodies.iter().any(|b| matches!(serde_json::from_str::<Command>(b), Ok(Command::Cancel(x)) if x.close_pane)))
+}
+
+/// An attempt's pane while its binding is live: (session, block).
+pub fn live_pane(c: &rusqlite::Connection, a: AttemptRef) -> Result<Option<(String, String)>> {
+    Ok(cs::binding_of(c, a)?.filter(|b| b.state == crate::execution::binding::BindingState::Live).and_then(|b| Some((b.session.unwrap_or_default(), b.block?))))
+}
+
+/// Whether the tracker holds the attempt's pane.
+fn tracked(core: &Core, a: AttemptRef) -> Result<bool> {
+    Ok(cs::binding_of(core.store.conn(), a)?.and_then(|b| b.block).is_some_and(|b| core.agents.by_block.contains_key(&b)))
+}
+
+/// How long a share waits for the runs it canceled to end (V11d): a basic
+/// create's wait, and a margin.
+pub const SHARE_WAIT: Duration = Duration::from_secs(45);
+
+/// V13d, before `docket` becomes a shared docket's alias (N9: a shared
+/// docket has no runs). It judges what's live, not what it canceled, under
+/// the hub lock each time it looks:
+/// 1. **Look:** every live run on the docket not on a tracked pane.
+/// 2. **Cancel** those not yet at `desired = cancel` (R2; A20, or A20u).
+/// 3. **Wait,** without the lock, up to `wait`, until the only ones left are
+///    basic Unknown runs at `desired = cancel`.
+///
+/// Each look also checks the share can still go (`share_ready`: its pen
+/// here, not shared meanwhile), so a pen move during the wait refuses it
+/// before anything is made on the workspace. A refusal marks nothing lost:
+/// the cancels stand, and it says so. Step 4 is `settle_for_share`, in the
+/// hold that makes the alias.
+pub async fn clear_for_share(shared: &Shared, docket: &str, wait: Duration) -> std::result::Result<(), String> {
+    let why = format!("{docket} is being shared");
+    {
+        let mut core = shared.lock();
+        share_ready(&core, docket)?;
+        cancel_for_share(&mut core, docket, &why).map_err(|e| format!("{docket}'s runs couldn't be canceled before its share: {e:#}"))?;
+    }
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        {
+            let core = shared.lock();
+            share_ready(&core, docket)?;
+            let (others, _) = for_share(&core, docket).map_err(|e| format!("{e:#}"))?;
+            if others.is_empty() {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(not_shared(docket, &others));
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// V13d step 4, in the same lock hold that makes the alias: everything
+/// rechecked (the pen, `shared_as`, the live runs). Only basic Unknown runs
+/// at `desired = cancel` left: they're marked lost (A28, `via: share`), and
+/// the alias can be made. Anything else live refuses, and nothing is
+/// marked lost. Runs on tracked panes are the tracker's (`left`).
+pub fn settle_for_share(core: &mut Core, docket: &str) -> std::result::Result<(), String> {
+    share_ready(core, docket)?;
+    let (others, lost) = for_share(core, docket).map_err(|e| format!("{e:#}"))?;
+    if !others.is_empty() {
+        return Err(not_shared(docket, &others));
+    }
+    for (r, a) in lost {
+        lost_for_share(core, &r, &a).map_err(|e| format!("{docket} wasn't shared: {}.{} couldn't be marked lost: {e:#}", r.alias(), a.n))?;
+    }
+    Ok(())
+}
+
+/// Whether `docket` can still be shared from here: its pen here, and not
+/// shared meanwhile.
+fn share_ready(core: &Core, docket: &str) -> std::result::Result<(), String> {
+    if let Some(h) = core.pen_away(docket) {
+        return Err(format!("{docket} wasn't shared: its pen went to {h} meanwhile. Its runs' cancels stand"));
+    }
+    match core.store.state(docket) {
+        Ok(Some(st)) => match st.shared_as {
+            Some(to) => Err(format!("{docket} was shared as {to} meanwhile")),
+            None => Ok(()),
+        },
+        Ok(None) => Err(format!("no docket {docket}")),
+        Err(e) => Err(format!("{docket} couldn't be read: {e:#}")),
+    }
+}
+
+/// The live runs on `docket` not on a tracked pane: (any but a canceled
+/// basic Unknown one, the canceled basic Unknown ones).
+type Live = (Vec<RunRow>, Vec<(RunRow, cs::AttemptRow)>);
+
+fn for_share(core: &Core, docket: &str) -> Result<Live> {
+    let (mut others, mut lost) = (Vec::new(), Vec::new());
+    for (r, a, tracked) in live_on(core, docket)? {
+        if tracked {
+            continue;
+        }
+        match a {
+            Some(a) if r.desired == Desired::Cancel && a.kind == AttemptKind::Basic && a.phase == AttemptPhase::Unknown => lost.push((r, a)),
+            _ => others.push(r),
+        }
+    }
+    Ok((others, lost))
+}
+
+/// The refusal: nothing moved, nothing marked lost, the cancels stand.
+fn not_shared(docket: &str, others: &[RunRow]) -> String {
+    let list: Vec<String> = others.iter().map(|r| format!("{} ({})", r.alias(), cs::word(&r.status).replace('_', " "))).collect();
+    format!(
+        "{docket} wasn't shared: its runs haven't ended: {}. Their cancels stand, and nothing was marked lost. Look with wh run show {}, and share it again once they have",
+        list.join(", "),
+        others[0].alias()
+    )
+}
+
+/// The runs on `docket` that haven't ended: each with its current attempt,
+/// and whether the tracker holds its pane.
+fn live_on(core: &Core, docket: &str) -> Result<Vec<(RunRow, Option<cs::AttemptRow>, bool)>> {
+    let c = core.store.conn();
+    let mut out = Vec::new();
+    for r in cs::runs_on(c, docket)? {
+        if r.status == RunStatus::Ended {
+            continue;
+        }
+        let a = match r.current_n {
+            Some(n) => cs::attempt(c, AttemptRef { run: r.run_id, n })?,
+            None => None,
+        };
+        let t = match &a {
+            Some(a) => tracked(core, a.attempt_ref())?,
+            None => false,
+        };
+        out.push((r, a, t));
+    }
+    Ok(out)
+}
+
+/// V11d: a basic run left Unknown by a share's wait ends `lost` (A28, as the
+/// owner's `mark_lost`), held until absence proof, `via: share`. Only a
+/// run at `desired = cancel` (V13d).
+fn lost_for_share(core: &mut Core, r: &RunRow, a: &cs::AttemptRow) -> Result<()> {
+    let me = a.attempt_ref();
+    core.commit(&[Who::Hub, Who::Owner], |tx, s| {
+        let (Some(r), Some(a)) = (cs::run(tx.conn(), r.run_id)?, cs::attempt(tx.conn(), me)?) else { return Ok(()) };
+        anyhow::ensure!(r.desired == Desired::Cancel, "{} isn't canceled", r.alias());
+        let step = tr::step(&a.attempt(), &Event::MarkLost, Actor::Owner).map_err(|e| anyhow!("{e}"))?;
+        let by = s.owner().to_string();
+        let fx = Effects { end: Some(admit::End::new(Outcome::Lost, ReasonCode::Lost)), by: Some(by), hold: true, via: Some("share"), ..Default::default() };
+        admit::apply(tx, s, &r, &a, step, fx)?;
+        api::audit(tx.conn(), "mark_lost", &r, Some("shared"))
+    })?;
+    core.runs.changed(r.run_id);
+    say!("runs: {}.{} was marked lost: its create's outcome is unknown, and {} was shared", r.alias(), a.n, r.docket);
+    // Its pane, if the mirror shows it already, closes: the cancel stands.
+    crate::agents::take_unknown_on(core, &r.docket);
+    Ok(())
 }
 
 /// The pane a cancel with `keep_pane` would end in its own commit (A19t):

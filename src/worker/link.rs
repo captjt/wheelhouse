@@ -159,7 +159,7 @@ impl Worker {
                 }
                 Verdict::Stop => {
                     let launches = self.tx(|t| {
-                        t.fence(control, v.attempt)?;
+                        t.fence_with(control, v.attempt, true)?;
                         t.launches_of(control, v.attempt)
                     })?;
                     // As a Cancel with its pane closed (C1).

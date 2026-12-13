@@ -254,3 +254,39 @@ async fn r2_t5_a_remote_attempt_isnt_quarantined_without_its_workers_pass() {
     assert_eq!(attempt(&shared, me).phase, AttemptPhase::Starting);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
+
+/// V11b (review m1-d1 r2): a Stopping attempt with no admitted progress
+/// for `starting_stall` gets the pass, then A33 once it didn't settle it.
+/// Its record says it was stopping, and its attention item says so, with
+/// resolve and mark lost (a retry would start a canceled run again).
+#[tokio::test]
+async fn r3_v11b_a_stalled_stopping_attempt_is_quarantined_and_says_so() {
+    use crate::control::dispatch::{Cancel, Pane, Submitter, cancel_locked};
+    let mut core = at::core();
+    let (acc, me, _) = at::running(&mut core, "d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9", "block:l9");
+    cancel_locked(&mut core, &Submitter::Owner, acc.run, Cancel::plain(Pane::Close, None)).unwrap();
+    assert_eq!(cs::attempt(core.store.conn(), me).unwrap().unwrap().phase, AttemptPhase::Stopping);
+    let shared = Shared::new(core);
+    let (pass, calls) = finds(None);
+    let t0 = Instant::now();
+    let mut st = Sweep::new(Settings::default(), pass, t0);
+    assert_eq!(sweep(&shared, &mut st, t0).await, Swept::default());
+    let s = sweep(&shared, &mut st, t0 + 10 * MIN).await;
+    assert_eq!(s.passed, vec![(me, None)], "one pass, at the stall");
+    let s = sweep(&shared, &mut st, t0 + 11 * MIN).await;
+    assert_eq!(s.quarantined, [me]);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let (kind, data) = last_entry(&shared, &acc.docket);
+    assert_eq!(
+        (kind.as_str(), data),
+        ("observed", json!({ "what": "run", "v": 1, "event": "quarantined", "run": acc.run.hex(), "attempt": 1, "reason": "stalled", "was": "stopping" }))
+    );
+    let core = shared.lock();
+    let states = core.store.states().unwrap();
+    let item = crate::evidence::attention(&core, &states).into_iter().find(|a| a["kind"] == "quarantined").unwrap();
+    assert_eq!(item["text"], format!("{}.1 stalled while stopping: close its pane and resolve it, or mark it lost", acc.alias));
+    assert_eq!(
+        item["actions"],
+        json!([format!("wh run show {}", acc.alias), format!("wh run resolve {} --as canceled --reason TEXT", acc.alias), format!("wh run mark-lost {} --reason TEXT", acc.alias)])
+    );
+}

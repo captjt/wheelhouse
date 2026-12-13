@@ -634,6 +634,14 @@ pub fn run(c: &Connection, run: RunId) -> Result<Option<RunRow>> {
 }
 
 /// A docket's runs, by ordinal.
+/// V12: whether a run on `docket` other than `except` hasn't ended
+/// (Unknown, Quarantined and Stopping count as live): the docket isn't
+/// closed by an automatic close then.
+pub fn live_runs_on(c: &Connection, docket: &str, except: Option<RunId>) -> Result<bool> {
+    let except = except.map(|r| r.hex()).unwrap_or_default();
+    Ok(c.query_row("SELECT EXISTS (SELECT 1 FROM exec_runs WHERE docket = ?1 AND status <> 'ended' AND run_id <> ?2)", params![docket, except], |r| r.get(0))?)
+}
+
 pub fn runs_on(c: &Connection, docket: &str) -> Result<Vec<RunRow>> {
     let mut st = c.prepare(&format!("SELECT {RUN_COLS} FROM exec_runs WHERE docket = ?1 ORDER BY ordinal"))?;
     let raws = st.query_map([docket], run_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1266,10 +1274,15 @@ pub fn attempt_state(c: &Connection, run: &RunRow, a: &AttemptRow) -> Result<Att
         c.query_row("SELECT obs_quality, obs_reason, obs_at FROM exec_attempts WHERE run_id = ?1 AND n = ?2", params![a.run_id.hex(), a.n], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         })?;
-    let observation = match obs.0.as_str() {
-        "current" => Observation::Current { age_ms: 0 },
+    // `current` as of `obs_at` (the tracker's complete read showed its pane,
+    // review m1-d1 r3a), within the stale window; past it, nothing says so.
+    let age = obs.2.as_deref().and_then(crate::time::parse).map(|t| (time::OffsetDateTime::now_utc() - t).whole_milliseconds().max(0) as u64);
+    let stale = u64::from(crate::execution::wire::Tuning::default().stale_after_ms);
+    let observation = match (obs.0.as_str(), age) {
+        ("current", Some(age_ms)) if age_ms <= stale => Observation::Current { age_ms },
+        ("current", _) => Observation::Unknown { reason: ReasonCode::Unreconciled },
         // Its remote worker missed `stale_after` (§10.8, M2-A).
-        "unreachable" => Observation::Unreachable { since: obs.2.clone().unwrap_or_default() },
+        ("unreachable", _) => Observation::Unreachable { since: obs.2.clone().unwrap_or_default() },
         _ => Observation::Unknown { reason: parse_opt(obs.1)?.unwrap_or(ReasonCode::Unreconciled) },
     };
     let binding = match binding_of(c, a.attempt_ref())? {
