@@ -181,12 +181,6 @@ mod tests {
         assert!(missing.is_empty(), "WH_* env vars in src/ missing from REGISTRY: {missing:?}");
     }
 
-    /// Fleet v2's object settings (docs/fleet-v2.md §18.13) that the web and
-    /// Mac apps don't render yet: both hide a setting whose kind they don't
-    /// know (`canRenderSchemaEntry`), and `wh settings` edits it. M3-G and
-    /// M3-H render them; each leaves this list as it lands.
-    const APP_PENDING_KINDS: &[&str] = &["accounts", "aging", "admission"];
-
     #[test]
     fn web_and_mac_renderers_support_every_registry_kind() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -199,7 +193,7 @@ mod tests {
                 kinds.insert(k.to_string());
             }
         }
-        for k in kinds.iter().filter(|k| !APP_PENDING_KINDS.contains(&k.as_str())) {
+        for k in &kinds {
             let quoted = format!("\"{k}\"");
             assert!(web_api.contains(&quoted), "web/src/settings/api.ts missing registry kind {quoted}");
             assert!(mac_model.contains(&quoted), "mac/Sources/Wheelhouse/SettingsModel.swift missing registry kind {quoted}");
