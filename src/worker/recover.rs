@@ -99,6 +99,10 @@ pub enum Step {
     /// A fenced launch that never ran: close with proof, then `Stopped
     /// {never_started}` (A21, C2).
     StopFenced { close: bool },
+    /// V13a: a fenced launch that ran, its cancel asking to close its pane,
+    /// and its pane still there: close it again. The tracker ends its
+    /// attempt (A19t) once it's gone.
+    CloseRan,
 }
 
 /// §8.6's table, row by row, for one launch that isn't void.
@@ -116,6 +120,14 @@ pub fn judge(l: &Launch, f: &Facts, pass: Pass) -> Step {
     // A create still in flight on this boot is the Bind's to settle (C5).
     if f.in_flight {
         return Step::Keep(None);
+    }
+    // V13a: a cancel is a standing order. A fenced launch that ran, whose
+    // cancel asked to close its pane, has it closed again while it's there.
+    if l.fenced && l.ran() && l.close_fenced {
+        return match &f.pane {
+            Seen::Here(_) => Step::CloseRan,
+            _ => Step::Keep(None),
+        };
     }
     // C2: a fenced launch that never ran ends one way only: its pane closed
     // with proof, then `Stopped {never_started}` (A21), retried each pass.
@@ -463,6 +475,14 @@ impl Worker {
             Step::StopFenced { close: false } => {
                 self.end_unstarted(l, false).await?;
                 Ok(Some(Evidence::Unstarted))
+            }
+            Step::CloseRan => {
+                if let (Some(block), Some(session)) = (l.block(), l.session())
+                    && let Err(e) = self.rex.close(session, block).await
+                {
+                    say!("worker: {}'s pane {block} didn't close again: {e:#}", l.attempt);
+                }
+                Ok(None)
             }
         }
     }

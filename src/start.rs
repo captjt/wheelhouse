@@ -1995,6 +1995,91 @@ mod tests {
             ended_once(&h, run, &d);
         }
 
+        /// V13a (review m1-d1 r3): a cancel is a standing order. For a basic,
+        /// an attached and an embedded run, Running, then canceled with
+        /// `close_pane` while Rex fails the first close (fake-rex
+        /// `fail_close: 1`), left Stopping, or quarantined from there (A33):
+        /// the pane is gone after the next sweep (the control plane's, for
+        /// basic and attached) or pass (the worker's, for embedded), and a run
+        /// left Stopping then ends once, `canceled`.
+        #[tokio::test]
+        async fn r5_v13a_a_failed_close_goes_again_in_every_kind_and_phase() {
+            let _lock = crate::settings::ENV_LOCK.lock().await;
+            let h = scratch("v13a").await;
+            let mut n = 0;
+            for kind in ["basic", "attached", "embedded"] {
+                for quarantined in [false, true] {
+                    n += 1;
+                    // Running, with its pane.
+                    let (run, docket, block, host) = match kind {
+                        "basic" => {
+                            let (run, d) = submit(&h, &format!("Basic {n}"));
+                            h.until("A31: Running", || attempt(&h, run).phase == AttemptPhase::Running).await;
+                            let b = cs::binding_of(h.shared.lock().store.conn(), AttemptRef { run, n: 1 }).unwrap().unwrap().block.unwrap();
+                            (run, d, b, Some("mini"))
+                        }
+                        "attached" => {
+                            let block = format!("block:att-{n}");
+                            let at = crate::time::now();
+                            h.world.edit(|v| {
+                                let pane = json!({ "block_id": block, "label": format!("att-{n}"), "cwd": "/srv", "process": "claude", "records": [{ "state": "idle", "app": "claude-code", "updated_at": at }] });
+                                // Its own session id: fake-rex names mini's `session:wheelhouse` too,
+                                // and the process-wide `rex::remember` would route a close there.
+                                v["sessions"] = json!([{ "session_id": format!("session:here-{n}"), "label": "wheelhouse", "windows": [{ "window_id": format!("window:att-{n}"), "label": "att", "blocks": [pane] }] }]);
+                            });
+                            h.until("the tracker follows it", || h.shared.lock().agents.by_block.contains_key(&block)).await;
+                            let d = h.shared.lock().open(&crate::hub::Who::Owner, &format!("Attached {n}"), json!({ "protocol": "none" })).unwrap();
+                            crate::agents::join(&mut h.shared.lock(), &block, &d, None).unwrap();
+                            let run = cs::runs_on(h.shared.lock().store.conn(), &d).unwrap()[0].run_id;
+                            (run, d, block, None)
+                        }
+                        _ => {
+                            let (status, v) = h.post_start(json!({ "app": "claude", "cwd": h.work, "prompt": format!("Embedded {n}") }), None).await;
+                            assert_eq!(status, 200, "{v}");
+                            let run = RunId::parse(v["run"].as_str().unwrap()).unwrap();
+                            (run, v["docket"].as_str().unwrap().to_string(), v["block"].as_str().unwrap().to_string(), None)
+                        }
+                    };
+                    assert_eq!(attempt(&h, run).phase, AttemptPhase::Running, "{kind}");
+                    let fail = |v: &mut Value, x: i64| match host {
+                        Some(hh) => v["hosts"][hh]["fail_close"] = json!(x),
+                        None => v["fail_close"] = json!(x),
+                    };
+                    h.world.edit(|v| fail(v, 1));
+                    cancel(&h, run);
+                    let consumed = |h: &Scratch| match host {
+                        Some(hh) => h.world.read()["hosts"][hh]["fail_close"] == 0,
+                        None => h.world.read()["fail_close"] == 0,
+                    };
+                    h.until("its first close failed", || consumed(&h)).await;
+                    let here = |h: &Scratch| h.world.blocks(host).iter().any(|b| b["block_id"] == block.as_str());
+                    assert!(here(&h), "{kind}: the pane stays, its close failed");
+                    if quarantined {
+                        let a = attempt(&h, run);
+                        let due = crate::control::liveness::Due {
+                            attempt: a.attempt_ref(),
+                            kind: a.kind,
+                            phase: a.phase,
+                            revision: a.revision,
+                            act: crate::control::liveness::Act::Quarantine,
+                        };
+                        assert!(crate::control::liveness::quarantine(&mut h.shared.lock(), &due).unwrap(), "{kind}: A33 from Stopping");
+                    }
+                    if kind != "embedded" {
+                        let mut st = crate::control::liveness::Sweep::new(Default::default(), crate::control::liveness::embedded_pass(), std::time::Instant::now());
+                        crate::control::liveness::sweep(&h.shared, &mut st, std::time::Instant::now()).await;
+                    }
+                    h.until(&format!("{kind} (quarantined: {quarantined}): its pane closed again"), || !here(&h)).await;
+                    if quarantined {
+                        assert_eq!(attempt(&h, run).phase, AttemptPhase::Quarantined, "the owner resolves it, its pane shown gone");
+                    } else {
+                        crate::agents::gone_for_good(&mut h.shared.lock(), &block);
+                        ended_once(&h, run, &docket);
+                    }
+                }
+            }
+        }
+
         /// A basic run accepted and placed (A30) on a hub with no loop: its
         /// create is the test's to run.
         fn placed() -> (Shared, crate::control::accept::Accepted) {
@@ -2044,6 +2129,46 @@ mod tests {
             assert_eq!(ends, 1);
             assert!(cs::binding_of(core.store.conn(), a.attempt_ref()).unwrap().is_none(), "no pane was made");
         }
+
+        /// PROBE r3-C1: A31u, the owner's cancel (A20u: Unknown, desired =
+        /// cancel), then the pane turns up and A31a adopts it (Running), and
+        /// its one close after that commit fails (as a restart between the
+        /// commit and the close would leave it). Does anything close it again?
+        #[tokio::test]
+        async fn probe_r3_a31a_after_a_cancel_whose_close_fails_is_never_closed_again() {
+            let _lock = crate::settings::ENV_LOCK.lock().await;
+            let h = scratch("p3c1").await;
+            h.world.edit(|v| {
+                v["hosts"]["mini"]["open_reply"] = json!("lost");
+                v["hosts"]["mini"]["fail_view"] = json!(true);
+            });
+            let (run, _d) = submit(&h, "Reply lost, canceled, its close fails");
+            h.until("A31u", || attempt(&h, run).phase == AttemptPhase::Unknown).await;
+            let plain = || Cancel { expected_revision: None, expected_attempt: None, pane: Pane::Close, reason: None, command: None };
+            dispatch::cancel(&h.shared, &Submitter::Owner, run, plain()).unwrap();
+            assert_eq!(attempt(&h, run).phase, AttemptPhase::Unknown, "A20u");
+            h.world.edit(|v| {
+                v["hosts"]["mini"]["fail_close"] = json!(1);
+                v["hosts"]["mini"]["fail_view"] = json!(false);
+            });
+            h.until("A31a", || attempt(&h, run).phase == AttemptPhase::Running).await;
+            h.until("its one close failed", || h.world.read()["hosts"]["mini"]["fail_close"] == 0).await;
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            assert_eq!(h.world.blocks(Some("mini")).len(), 1, "the pane stays, its close failed");
+            let mut st = crate::control::liveness::Sweep::new(Default::default(), crate::control::liveness::embedded_pass(), std::time::Instant::now());
+            let s = crate::control::liveness::sweep(&h.shared, &mut st, std::time::Instant::now()).await;
+            eprintln!("PROBE r3-C1: sweep closed {:?}", s.closed);
+            let again = dispatch::cancel(&h.shared, &Submitter::Owner, run, plain()).map(|x| x.status);
+            eprintln!("PROBE r3-C1: a second cancel: {again:?}");
+            let keep = dispatch::cancel(&h.shared, &Submitter::Owner, run, Cancel { pane: Pane::Keep, ..plain() }).map(|x| x.status);
+            eprintln!("PROBE r3-C1: a cancel with keep_pane: {keep:?}");
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            let a = attempt(&h, run);
+            let desired = cs::run(h.shared.lock().store.conn(), run).unwrap().unwrap().desired;
+            eprintln!("PROBE r3-C1: attempt {:?}, desired {:?}, panes on mini {}", a.phase, desired, h.world.blocks(Some("mini")).len());
+            assert!(h.world.blocks(Some("mini")).is_empty(), "PROBE r3-C1: the canceled run's agent keeps running, and nothing closes it again");
+        }
+
     }
 
     // ==== Review m1-d1 r1, D1-5 and D1-7: the route's answer

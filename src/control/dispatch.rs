@@ -1072,17 +1072,21 @@ fn cancel_tx(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, r: &RunRow, by: &S
         }
         return Ok(());
     };
-    // V11: a run already canceled is a no-op, in every phase. A basic or
-    // attached attempt in Stopping whose pane is live gets its close again
-    // with `close_pane`: the first one may have failed, or a restart cut it
-    // short (V11b).
+    // V11: a run already canceled is a no-op, in every phase. V13a: it
+    // issues the close again, in any live phase, when it says `close_pane`,
+    // or `keep_pane` after a first that closed; the state doesn't change.
     if r.desired == Desired::Cancel || a.phase == AttemptPhase::Stopping {
-        if req.pane == Pane::Close
-            && a.phase == AttemptPhase::Stopping
-            && !a.kind.dispatched()
-            && let Some(pane) = live_pane(c, a.attempt_ref())?
-        {
-            after.close.push(pane);
+        if req.pane == Pane::Close || closed_first(c, &a)? {
+            if a.kind.dispatched() {
+                if let Some(w) = a.worker_id {
+                    let generation = cs::binding_of(c, a.attempt_ref())?.map(|b| b.generation);
+                    let body = Command::Cancel(wire::Cancel { attempt: a.attempt_ref(), generation, reason: ReasonCode::CanceledByOwner, close_pane: true });
+                    cs::outbox_push(c, &cs::worker_principal(w), Lane::Control, Some(a.attempt_ref()), Some(a.revision), body, &at)?;
+                    after.outbox = true;
+                }
+            } else if let Some(pane) = pane_of(c, a.attempt_ref())? {
+                after.close.push(pane);
+            }
         }
         return Ok(());
     }
@@ -1263,6 +1267,27 @@ pub fn cancel_for_share(core: &mut Core, docket: &str, to: &str) -> Result<Vec<S
         }
     }
     Ok(done)
+}
+
+/// An attempt's pane whatever its binding's state, once it has a block:
+/// (session, block).
+pub fn pane_of(c: &rusqlite::Connection, a: AttemptRef) -> Result<Option<(String, String)>> {
+    Ok(cs::binding_of(c, a)?.and_then(|b| Some((b.session.unwrap_or_default(), b.block?))))
+}
+
+/// Whether the cancel a canceled attempt already had asked to close its
+/// pane: an embedded one's Cancel says so; a basic or attached attempt
+/// still live after a cancel had one that closed (a `keep_pane` one of a
+/// followed pane ends it in its own commit, N3).
+fn closed_first(c: &rusqlite::Connection, a: &cs::AttemptRow) -> Result<bool> {
+    if !a.kind.dispatched() {
+        return Ok(true);
+    }
+    let bodies: Vec<String> = c
+        .prepare("SELECT body FROM exec_outbox WHERE run_id = ?1 AND n = ?2 AND body LIKE '%\"type\":\"cancel\"%'")?
+        .query_map(params![a.run_id.hex(), a.n], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(bodies.iter().any(|b| matches!(serde_json::from_str::<Command>(b), Ok(Command::Cancel(x)) if x.close_pane)))
 }
 
 /// An attempt's pane while its binding is live: (session, block).

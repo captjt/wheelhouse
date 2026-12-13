@@ -193,10 +193,12 @@ fn waiting(core: &Core) -> Result<Vec<(RunRow, AttemptRow)>> {
 /// still where they were.
 pub async fn sweep(shared: &Shared, st: &mut Sweep, now: Instant) -> Swept {
     let mut out = Swept::default();
-    // V11b: a basic or attached attempt in Stopping whose pane is live gets
-    // its close again, on every sweep (the first at boot), until the
-    // tracker ends it: a close that failed, or a restart between the
-    // cancel's commit and its close, never leaves its agent running.
+    // V13a: a cancel is a standing order. A basic or attached attempt of a
+    // canceled run, in any live phase, whose binding has a block gets its
+    // close again, on every sweep (the first at boot), until the tracker
+    // ends it: a close that failed, or a restart between the cancel's (or
+    // A31s's, A31a's) commit and its close, never leaves its agent running.
+    // An embedded one is the worker's to close again (its recovery).
     let closes = stuck_closes(&shared.lock()).unwrap_or_else(|e| {
         say!("runs: the stopping attempts couldn't be read: {e:#}");
         Vec::new()
@@ -261,16 +263,22 @@ pub async fn sweep(shared: &Shared, st: &mut Sweep, now: Instant) -> Swept {
     out
 }
 
-/// V11b: the basic and attached attempts in Stopping whose binding is live
-/// with a block: (attempt, session, block), to close again.
+/// V13a (replacing V11b's Stopping only): the basic and attached attempts,
+/// in any live phase, of a run whose `desired` is `cancel`, whose binding has
+/// a block: (attempt, session, block), to close again. Running included
+/// (A31a after the cancel). An Ended one isn't: the tracker ended it.
 fn stuck_closes(core: &Core) -> Result<Vec<(AttemptRef, String, String)>> {
+    let c = core.store.conn();
+    let mut st = c.prepare(
+        "SELECT a.run_id, a.n FROM exec_attempts a JOIN exec_runs r ON r.run_id = a.run_id AND r.current_n = a.n
+         WHERE r.desired = 'cancel' AND a.phase <> 'ended' AND a.kind IN ('basic', 'attached') ORDER BY a.run_id, a.n",
+    )?;
+    let keys = st.query_map(params![], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
     let mut out = Vec::new();
-    for (_, a) in waiting(core)? {
-        if a.phase != AttemptPhase::Stopping || !matches!(a.kind, AttemptKind::Basic | AttemptKind::Attached) {
-            continue;
-        }
-        if let Some((session, block)) = super::dispatch::live_pane(core.store.conn(), a.attempt_ref())? {
-            out.push((a.attempt_ref(), session, block));
+    for (run, n) in keys {
+        let a = AttemptRef { run: crate::execution::ids::RunId(crate::execution::ids::Id128::parse(&run).map_err(|e| anyhow::anyhow!("{run:?}: {e}"))?), n };
+        if let Some((session, block)) = super::dispatch::pane_of(c, a)? {
+            out.push((a, session, block));
         }
     }
     Ok(out)

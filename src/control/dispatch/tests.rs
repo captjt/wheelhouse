@@ -891,7 +891,10 @@ fn a_cancel_of_an_embedded_run_goes_stopping_and_tells_its_worker() {
     assert_eq!(e.code, ErrorCode::RequestConflict);
     let noop = cancel_locked(&mut shared.lock(), &Submitter::Owner, acc.run, cancel_req(None, Pane::Close)).unwrap();
     assert_eq!(noop.revision, 6, "a second cancel on Stopping changes nothing");
-    assert_eq!(commands(&shared.lock()).iter().filter(|c| matches!(c.body, Command::Cancel(_))).count(), 1);
+    // V13a: but it asks the worker to close the pane again.
+    let cancels: Vec<_> = commands(&shared.lock()).into_iter().filter_map(|c| if let Command::Cancel(x) = c.body { Some(x) } else { None }).collect();
+    assert_eq!(cancels.len(), 2);
+    assert!(cancels[1].close_pane && cancels[1].attempt == me);
 }
 
 /// A Quarantined attempt is resolved (A27) or marked lost (A28), never

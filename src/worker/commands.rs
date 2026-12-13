@@ -365,7 +365,7 @@ impl Worker {
     async fn cancel(&self, control: ControlId, cmd: &WireCommand, c: &Cancel) -> Result<()> {
         let launches = self.tx(|t| {
             t.put_command(control, cmd, "accepted")?;
-            t.fence(control, c.attempt)?;
+            t.fence_with(control, c.attempt, c.close_pane)?;
             t.launches_of(control, c.attempt)
         })?;
         let stream = Stream::Attempt { attempt: c.attempt };

@@ -991,6 +991,7 @@ fn launch(create: CreateOutcome, registered: Option<u32>, activation: Option<(bo
         }),
         fenced: false,
         label: None,
+        close_fenced: false,
     }
 }
 
@@ -1942,4 +1943,97 @@ async fn r3_r2_5_a_stop_that_read_its_launch_before_the_create_answered_closes_t
     assert!(stopped == 0 || h.world.block(&block).is_none(), "Stopped sent with the pane still open");
     h.until("the pane is closed, then Stopped", || h.world.block(&block).is_none() && h.kinds(s.a).contains(&"stopped".to_string())).await;
     assert_eq!(h.kinds(s.a).iter().filter(|k| *k == "stopped").count(), 1);
+}
+
+// ==== PROBES (review m1-d1 r3) ====
+
+/// PROBE r3-W1: R2-3's other ordering. The control plane's cancel commits
+/// (Stopping) while the last spawn's create is in flight; Rex refuses it
+/// before the Cancel reaches the worker. `created` sees no fence yet, so it
+/// releases the reservation and sends NotCreated (refused from Stopping,
+/// `no_edge`). The Cancel arrives next. Does the worker still send Stopped?
+#[tokio::test]
+async fn probe_r3_cancel_after_the_last_spawns_refusal_sends_stopped() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let h = Harness::new("probe-r3-w1", json!({}), |_| {}).await;
+    let a = AttemptRef { run: RunId(random_id()), n: 1 };
+    let (offer, binding, correlation) = (OfferId(random_id()), BindingId(random_id()), CorrelationId(random_id()));
+    let folder = h.work.to_string_lossy().into_owned();
+    h.apply(Command::Offer(Offer {
+        offer,
+        attempt: a,
+        spec_digest: crate::execution::ids::Digest::of(b"spec"),
+        docket: "D-91".into(),
+        role: RoleSpec { kind: crate::execution::spec::RoleKind::Agent, instance: None, label: None, round: None },
+        agent: AgentProfile { app: crate::execution::spec::AgentApp::ClaudeCode, model: None, effort: None },
+        workspace: WorkspaceSpec::Folder { path: folder.clone() },
+        workspace_key: WorkspaceKey(format!("folder:{}:{folder}", h.w.worker)),
+        resources: Resources { slots: 1 },
+        ttl_ms: 30_000,
+    }))
+    .await;
+    h.apply(Command::Prepare(Prepare { offer, attempt: a, source: None, inputs: vec![], lease_ms: 120_000 })).await;
+    h.world.edit(|w| w["fail_open"] = json!(true));
+    h.apply(Command::Bind(Bind { attempt: a, binding, generation: 1, spawn: 1, correlation, session_label: "wheelhouse".into(), label: "D-91".into(), place: Place::Tab })).await;
+    let bind2 = h.cmd(Command::Bind(Bind {
+        attempt: a,
+        binding,
+        generation: 1,
+        spawn: 2,
+        correlation: CorrelationId(random_id()),
+        session_label: "wheelhouse".into(),
+        label: "D-91".into(),
+        place: Place::Tab,
+    }));
+    h.w.apply(h.control, &bind2).await.unwrap();
+    // Rex refuses spawn 2 before the Cancel gets here.
+    h.w.until_created().await;
+    eprintln!("PROBE r3-W1: before the Cancel: {:?}", h.kinds(a));
+    let cancel = h.cmd(Command::Cancel(Cancel { attempt: a, generation: None, reason: ReasonCode::CanceledByOwner, close_pane: true }));
+    h.w.apply(h.control, &cancel).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    for _ in 0..3 {
+        h.w.sweep(Pass::Tick).await;
+        h.w.sweep(Pass::One).await;
+    }
+    let one = h.w.reconcile_one(h.control, a).await;
+    let kinds = h.kinds(a);
+    eprintln!("PROBE r3-W1: after the Cancel and sweeps: {kinds:?}; reconcile_one: {one:?}");
+    // V13b: the control plane ends it on spawn 2's NotCreated (A8s),
+    // whether or not the Cancel had reached the worker then: what the worker
+    // owes it is that NotCreated (control::admit::tests::r5_v13b_…).
+    assert_eq!(kinds.iter().filter(|k| *k == "not_created").count(), 2, "both spawns' NotCreated: {kinds:?}");
+}
+
+/// PROBE r3-W3: V11b re-drives a stuck close for a basic or attached
+/// attempt only. An embedded agent that ran, canceled with close_pane: the
+/// worker's one close fails (`fail_close`). Does anything close it again?
+#[tokio::test]
+async fn probe_r3_an_embedded_agent_whose_cancel_close_failed_is_closed_again() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let h = Harness::new("probe-r3-w3", json!({}), |_| {}).await;
+    let s = h.start("D-93").await;
+    h.registered(&s).await;
+    let out = h.work.join("agent.out");
+    h.activate(&s, &agent(&out).iter().map(String::as_str).collect::<Vec<_>>(), 60_000).await;
+    h.until("the agent runs", || out.is_file()).await;
+    let block = h.launch(s.binding).block().unwrap().to_string();
+    h.world.edit(|w| w["fail_close"] = json!(1));
+    let cancel = h.cmd(Command::Cancel(Cancel { attempt: s.a, generation: None, reason: ReasonCode::CanceledByOwner, close_pane: true }));
+    h.w.apply(h.control, &cancel).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    for _ in 0..3 {
+        h.w.sweep(Pass::Tick).await;
+        h.w.sweep(Pass::One).await;
+        h.w.retry_unproven().await;
+    }
+    let one = h.w.reconcile_one(h.control, s.a).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    eprintln!(
+        "PROBE r3-W3: fail_close left {}; pane {block} there: {}; reconcile_one: {one:?}; events {:?}",
+        h.world.read()["fail_close"],
+        h.world.block(&block).is_some(),
+        h.kinds(s.a)
+    );
+    assert!(h.world.block(&block).is_none(), "PROBE r3-W3: the canceled embedded agent keeps running; nothing closes it again");
 }
