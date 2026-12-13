@@ -553,7 +553,7 @@ fn a_workers_signed_nonsense_is_refused_not_an_error() {
 
 // ==== Review m1-d1 r1, Findings 1 and 2: A7 on `registered`
 
-fn reserved_and_prepared(core: &mut Core, request: &str) -> (Accepted, AttemptRef, wire::Bind) {
+pub(crate) fn reserved_and_prepared(core: &mut Core, request: &str) -> (Accepted, AttemptRef, wire::Bind) {
     let acc = accept::submit_in(core, &submission(spec_a(), request)).unwrap();
     let a = offer(core, acc.run);
     let me = a.attempt_ref();
@@ -655,4 +655,24 @@ fn r3_r2_7_a_withheld_activate_is_issued_once_the_hold_lifts() {
     assert_eq!(a[0].lane, Lane::Control);
     crate::control::dispatch::drive(&mut core).unwrap();
     assert_eq!(activates(&core).len(), 1, "once");
+}
+
+/// R2-8 (review m1-d1 r2): the late `Bound` fills in a live attempt's
+/// binding only. One that came after the attempt was quarantined (or
+/// ended) is refused `no_edge`, as before, and fills in nothing.
+#[test]
+fn r3_r2_8_a_late_bound_fills_in_only_a_live_attempts_pane() {
+    use crate::control::api::tests::to_phase;
+    use crate::execution::transition::{Actor, Event, Evidence};
+    let mut core = core();
+    let (_, me, bind) = reserved_and_prepared(&mut core, "8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f");
+    send(&mut core, me, &[EventBody::Registered { binding: bind.binding, block: "block:99".into() }]);
+    let act = activates(&core).into_iter().find_map(|c| if let Command::Activate(a) = c.body { Some(a) } else { None }).unwrap();
+    started_embedded(&mut core, Exec { binding: bind.binding, activation: act.activation, generation: 1 }).unwrap().unwrap();
+    to_phase(&mut core, me, Event::Reconcile(Evidence::Doubt), Actor::Observer, ReasonCode::CoverageFailed);
+    to_phase(&mut core, me, Event::Stalled, Actor::Control, ReasonCode::Stalled);
+    assert_eq!(cs::attempt(core.store.conn(), me).unwrap().unwrap().phase, AttemptPhase::Quarantined);
+    let b = send(&mut core, me, &[bound(&bind, "block:99")]);
+    assert_eq!((b.taken[0].disposition, b.taken[0].reason), (Disposition::Refused, Some(ReasonCode::NoEdge)), "{:?}", b.taken);
+    assert!(cs::binding_of(core.store.conn(), me).unwrap().unwrap().session.is_none(), "nothing filled in");
 }

@@ -564,6 +564,19 @@ pub(crate) async fn request_within(
     // The answer's deadline counts from the request, not from accept, so
     // a 502 always lands inside the client's own 45 s (D1-4).
     let deadline = tokio::time::Instant::now() + wait;
+    // A replay by request ID gets its first answer before any check that
+    // could refuse it, or route it elsewhere, now (R2-8): after a restart,
+    // inside the window before the worker's link registers, it must never
+    // start a second agent.
+    if let Some(req) = request {
+        let replay = crate::control::dispatch::replay_of(&shared.lock(), &Submitter::Owner, req).map_err(|e| Answer::coded("unavailable", format!("{e:#}")))?;
+        if let Some(acc) = replay {
+            let bound = dispatch::until_bound(shared, acc.run, deadline.saturating_duration_since(tokio::time::Instant::now())).await;
+            let host = Host::parse(b.host.as_deref().unwrap_or("")).unwrap_or(Host::Local);
+            let bin = program(&b.app).map(|(bin, _)| bin).unwrap_or("agent");
+            return answer(&mut shared.lock(), &acc, req, &host, bin, wait, bound);
+        }
+    }
     let (bin, _) = program(&b.app).map_err(|e| Answer::coded("invalid_spec", format!("{e:#}")))?;
     let host = Host::parse(b.host.as_deref().unwrap_or("")).map_err(|e| Answer::coded("invalid_spec", format!("{e:#}")))?;
     // As M0 took it: an empty docket is refused as one that isn't there.
@@ -1004,7 +1017,7 @@ fn settle_not_created(shared: &Shared, a: crate::execution::ids::AttemptRef, why
     if let Err(e) = res {
         say!("runs: ending the basic attempt {a}: {e:#}");
     }
-    core.runs.set_why(a.run, why.to_string());
+    core.runs.why_for_route(a.run, why.to_string());
     core.runs.changed(a.run);
     core.runs.wake();
 }
@@ -1122,7 +1135,7 @@ fn settle_basic(shared: &Shared, p: &Basic, opened: Result<crate::runtime::Creat
                     // The docket's pen moved by force as it opened: the pane
                     // keeps a docket this Mac writes, as M0 does.
                     say!("{docket}: its agent started in {place} ({}), and it isn't on {docket}: {e:#}", created.block_id);
-                    core.runs.set_why(p.attempt.run, format!("{docket}'s agent started in {place}, but it isn't on {docket}: {e:#}"));
+                    core.runs.why_for_route(p.attempt.run, format!("{docket}'s agent started in {place}, but it isn't on {docket}: {e:#}"));
                 }
             }
         }
@@ -1154,13 +1167,13 @@ fn settle_basic(shared: &Shared, p: &Basic, opened: Result<crate::runtime::Creat
                 Ok((uncertain, _)) => {
                     // Answered as M0 answered it, whatever its pane does next.
                     if uncertain {
-                        core.runs.set_uncertain(p.attempt.run);
+                        core.runs.uncertain_for_route(p.attempt.run);
                     }
                     agents::take_unknown_on(&mut core, docket);
                 }
                 Err(x) => say!("{docket}: its agent may have started in {place}, and it couldn't be noted: {x:#}"),
             }
-            core.runs.set_why(p.attempt.run, format!("{e:#}"));
+            core.runs.why_for_route(p.attempt.run, format!("{e:#}"));
         }
         Err(e) => {
             let res = core.commit(&[Who::Hub], |tx, s| {
@@ -1173,7 +1186,7 @@ fn settle_basic(shared: &Shared, p: &Basic, opened: Result<crate::runtime::Creat
             if let Err(x) = res {
                 say!("{docket}: its agent didn't start ({e:#}), and that couldn't be noted: {x:#}");
             }
-            core.runs.set_why(p.attempt.run, format!("{e:#}"));
+            core.runs.why_for_route(p.attempt.run, format!("{e:#}"));
         }
     }
     core.runs.changed(p.attempt.run);
@@ -1906,6 +1919,22 @@ mod tests {
                 dispatch::settle_left(&shared);
                 assert_eq!(cs::attempt(shared.lock().store.conn(), me).unwrap().unwrap().phase, AttemptPhase::Running, "once per process");
             }
+        }
+
+        /// R2-8 (review m1-d1 r2): a basic run with no route waiting (started
+        /// through the API, or its route answered already) keeps nothing for
+        /// one when its create's outcome is unknown: a later replay of a
+        /// running pane isn't told 502.
+        #[tokio::test]
+        async fn r3_r2_8_with_no_route_waiting_nothing_is_kept_for_one() {
+            let (shared, acc) = placed();
+            let me = AttemptRef { run: acc.run, n: 1 };
+            let plan = basic_plan(&shared.lock(), me).unwrap().unwrap();
+            settle_basic(&shared, &plan, Err(anyhow::Error::new(crate::runtime::MaybeCreated("the reply was lost".into()))));
+            let mut core = shared.lock();
+            assert_eq!(cs::attempt(core.store.conn(), me).unwrap().unwrap().phase, AttemptPhase::Unknown, "A31u");
+            assert!(!core.runs.take_uncertain(acc.run), "nothing kept for a route");
+            assert!(core.runs.take_why(acc.run).is_none());
         }
 
         /// R2-1 (V11a): a basic start's reply is lost (A31u) while its pane

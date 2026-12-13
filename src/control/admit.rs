@@ -301,6 +301,16 @@ pub struct Exec {
     pub generation: BindingGen,
 }
 
+/// A binding's pane when no `Bound` gave its session (Finding 2): the
+/// session, window and label the mirror shows it with, written only in the
+/// commit of an `/exec` whose checks passed (review m1-d1 r2, R2-8).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Fill {
+    pub session: String,
+    pub window: Option<String>,
+    pub label: String,
+}
+
 /// A11 (or A23a) committed, or already: the wrapper may exec.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Started {
@@ -336,8 +346,19 @@ pub enum NotStarted {
 /// run's docket (memory only), so the agent's first hook finds it there.
 /// A database error is `Err`: the wrapper polls again (5xx).
 pub fn started_embedded(core: &mut Core, x: Exec) -> Result<std::result::Result<Started, NotStarted>> {
+    started_embedded_with(core, x, None)
+}
+
+/// `started_embedded`, filling in the binding's pane (`Fill`) in its commit
+/// once its checks pass: a refused `/exec` fills in nothing.
+pub fn started_embedded_with(core: &mut Core, x: Exec, fill: Option<Fill>) -> Result<std::result::Result<Started, NotStarted>> {
     let c = core.store.conn();
-    let Some(b) = cs::binding(c, x.binding)? else { return Ok(Err(NotStarted::Refused(ReasonCode::Other, format!("no binding {}", x.binding)))) };
+    let Some(mut b) = cs::binding(c, x.binding)? else { return Ok(Err(NotStarted::Refused(ReasonCode::Other, format!("no binding {}", x.binding)))) };
+    // Only a binding with no session yet takes it.
+    let fill = fill.filter(|_| b.session.is_none());
+    if let Some(f) = &fill {
+        b.label = f.label.clone();
+    }
     let (run, a) = run_and_attempt(c, b.attempt_ref())?;
     let block = b.block.clone().unwrap_or_default();
     let done = || Started { docket: run.docket.clone(), alias: run.alias(), block: block.clone(), edge: None };
@@ -382,6 +403,12 @@ pub fn started_embedded(core: &mut Core, x: Exec) -> Result<std::result::Result<
     let res = core.commit(&[Who::Hub, Who::Owner], |tx, s| {
         // Read again inside the transaction: nothing moved since.
         let (run, a) = run_and_attempt(tx.conn(), b.attempt_ref())?;
+        if let Some(f) = &fill {
+            tx.conn().execute(
+                "UPDATE exec_bindings SET session = ?2, window = COALESCE(window, ?3), label = ?4, updated_at = ?5 WHERE binding_id = ?1 AND session IS NULL",
+                params![x.binding.hex(), f.session, f.window, f.label, crate::time::now_ms()],
+            )?;
+        }
         let changed = tx.state(&run.docket)?.and_then(|st| match &st.hold {
             _ if !st.is_open() => Some(format!("was {} as it started", st.status.replace('_', " "))),
             Some(h) => Some(format!("was put on hold ({h}) as it started")),
@@ -776,8 +803,10 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, worker: WorkerId, ev: &WireEve
     // commands): no edge takes `bound` from Running, but it's the pane's
     // identity A7 writes, so it fills in the binding its `Registered` made,
     // for the same pane, and changes nothing else.
+    // Only for a live attempt: an Ended or Quarantined one refuses it
+    // (`no_edge`), as before (R2-8).
     if let EventBody::Bound { binding: b } = &body
-        && !matches!(a.phase, AttemptPhase::Starting | AttemptPhase::Unknown | AttemptPhase::Stopping)
+        && matches!(a.phase, AttemptPhase::Running | AttemptPhase::Waiting | AttemptPhase::Suspended | AttemptPhase::Finishing)
         && let Some(row) = cs::binding(tx.conn(), b.binding)?
         && row.session.is_none()
         && row.block.as_deref() == Some(b.block.as_str())

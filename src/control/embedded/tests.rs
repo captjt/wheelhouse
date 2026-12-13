@@ -362,3 +362,27 @@ async fn with_no_bound_the_exec_fills_in_the_pane_and_the_run_binds() {
     assert_eq!((b.session.as_deref(), b.window.as_deref(), b.label.as_str()), (Some("session:wheelhouse"), Some("window:7"), acc.docket.as_str()));
     assert!(matches!(crate::control::dispatch::bound_now(core.store.conn(), acc.run).unwrap(), Some(crate::control::dispatch::Bound::Running { .. })));
 }
+
+/// R2-8 (review m1-d1 r2): a wrapper registered with no `Bound` after it
+/// (Finding 2): its binding has no session. An `/exec` the control plane
+/// refuses (here, its run canceled) fills in nothing; one it admits fills
+/// in the pane in its own commit.
+#[test]
+fn r3_r2_8_a_refused_exec_fills_in_nothing() {
+    let mut core = crate::control::admit::tests::core();
+    let (acc, me, bind) = crate::control::admit::tests::reserved_and_prepared(&mut core, "8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e");
+    send(&mut core, me, &[EventBody::Registered { binding: bind.binding, block: "block:98".into() }]);
+    assert!(cs::binding_of(core.store.conn(), me).unwrap().unwrap().session.is_none());
+    let mut x = exec_start(&core, me);
+    x.session = "session:wh-1".into();
+    crate::control::dispatch::cancel_locked(
+        &mut core,
+        &crate::control::dispatch::Submitter::Owner,
+        acc.run,
+        crate::control::dispatch::Cancel::plain(crate::control::dispatch::Pane::Close, None),
+    )
+    .unwrap();
+    let shared = Shared::new(core);
+    assert_eq!(HubAdmit(shared.clone()).started(&x), Admission::Refused { reason: ReasonCode::CanceledByOwner, canceled: true });
+    assert!(cs::binding_of(shared.lock().store.conn(), me).unwrap().unwrap().session.is_none(), "refused: nothing filled in");
+}

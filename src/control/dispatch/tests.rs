@@ -1142,3 +1142,41 @@ async fn r3_v11d_a_basic_unknown_run_is_marked_lost_by_the_share() {
     let why: String = core.store.conn().query_row("SELECT reason FROM exec_audit WHERE action = 'mark_lost'", [], |r| r.get(0)).unwrap();
     assert_eq!(why, "shared");
 }
+
+// ==== Review m1-d1 r2: R2-8 ====
+
+/// R2-8: a replay by request ID is found before every check in the route,
+/// the legacy routing included. After a restart, inside the window before
+/// the worker's link registers, the same request gets its first run's
+/// answer, and no second agent starts.
+#[tokio::test]
+async fn r3_r2_8_a_replay_in_the_unlinked_window_starts_no_second_agent() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let h = Scratch::new("r28replay", json!({})).await;
+    let id = "e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0";
+    let (status, first) = h.post_start(json!({ "app": "claude", "cwd": h.work, "prompt": "Once" }), Some(id)).await;
+    assert_eq!(status, 200, "{first}");
+    h.shared.lock().runs.unlink();
+    let (status, again) = h.post_start(json!({ "app": "claude", "cwd": h.work, "prompt": "Once" }), Some(id)).await;
+    assert_eq!(status, 200, "{again}");
+    assert_eq!((again["run"].as_str(), again["block"].as_str()), (first["run"].as_str(), first["block"].as_str()), "its first answer");
+    assert_eq!(h.world.blocks(None).len(), 1, "no second agent");
+    assert_eq!(h.runs(), 1);
+}
+
+/// R2-8: what a route is told of a run (`why`, `uncertain`) is kept only
+/// while a route waits on it, and goes once the run ended with none
+/// waiting: the dispatcher's pass prunes it.
+#[test]
+fn r3_r2_8_what_a_route_is_told_goes_once_its_run_ended() {
+    let mut core = crate::control::admit::tests::core();
+    let acc = crate::control::accept::submit_in(&mut core, &crate::control::admit::tests::submission(crate::control::admit::tests::spec_a(), REQ)).unwrap();
+    core.runs.why_for_route(acc.run, "no route waits".into());
+    assert!(core.runs.take_why(acc.run).is_none(), "nothing kept with no route waiting");
+    core.runs.set_why(acc.run, "kept for a route".into());
+    core.runs.set_uncertain(acc.run);
+    cancel_locked(&mut core, &Submitter::Owner, acc.run, Cancel::plain(Pane::Close, None)).unwrap();
+    assert_eq!(cs::run(core.store.conn(), acc.run).unwrap().unwrap().status, RunStatus::Ended, "R2: ended in the queue");
+    let _ = pass(&mut core);
+    assert!(core.runs.take_why(acc.run).is_none() && !core.runs.take_uncertain(acc.run), "pruned once it ended");
+}

@@ -12,7 +12,7 @@
 //! what an owner, a controller or a pen move asks to.
 
 use anyhow::{Result, anyhow};
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -178,6 +178,12 @@ impl Runs {
         self.linked = true;
     }
 
+    /// For a test: a new boot's window before the link registers.
+    #[cfg(test)]
+    pub(crate) fn unlink(&mut self) {
+        self.linked = false;
+    }
+
     /// The embedded worker's ID, once there's one.
     pub fn embedded(&self) -> Option<WorkerId> {
         self.worker.as_ref().map(|w| w.worker)
@@ -214,6 +220,41 @@ impl Runs {
 
     pub(crate) fn set_uncertain(&mut self, run: RunId) {
         self.uncertain.insert(run);
+    }
+
+    /// Whether a route waits on `run` now (`until_bound`'s watch).
+    pub(crate) fn awaited(&self, run: RunId) -> bool {
+        self.watches.get(&run).is_some_and(|tx| tx.receiver_count() > 0)
+    }
+
+    /// `set_why`, only while a route waits to say it (R2-8): a run started
+    /// through the API, or one whose route already answered, keeps nothing.
+    pub(crate) fn why_for_route(&mut self, run: RunId, why: String) {
+        if self.awaited(run) {
+            self.set_why(run, why);
+        }
+    }
+
+    /// `set_uncertain`, only while a route waits to answer it (R2-8).
+    pub(crate) fn uncertain_for_route(&mut self, run: RunId) {
+        if self.awaited(run) {
+            self.set_uncertain(run);
+        }
+    }
+
+    /// What's kept for a route of a run that ended, with no route waiting
+    /// on it any more, goes (R2-8).
+    fn prune(&mut self, c: &rusqlite::Connection) {
+        let mut kept: Vec<RunId> = self.why.keys().chain(self.uncertain.iter()).copied().collect();
+        kept.sort();
+        kept.dedup();
+        for run in kept {
+            let ended = cs::run(c, run).ok().flatten().is_none_or(|r| r.status == RunStatus::Ended);
+            if ended && !self.awaited(run) {
+                self.why.remove(&run);
+                self.uncertain.remove(&run);
+            }
+        }
     }
 
     /// Whether the basic create of `run` had an unknown outcome, said once.
@@ -686,6 +727,8 @@ fn pass(core: &mut Core) -> (Vec<AttemptRef>, BTreeSet<String>) {
     if let Err(e) = drive(core) {
         say!("runs: driving placed runs: {e:#}");
     }
+    let Core { runs, store, .. } = core;
+    runs.prune(store.conn());
     (std::mem::take(&mut core.runs.basic), core.runs.held.clone())
 }
 
@@ -758,6 +801,19 @@ fn left_basic(c: &rusqlite::Connection) -> Result<Vec<AttemptRef>> {
         out.push(a);
     }
     Ok(out)
+}
+
+/// A request this principal made before, by its ID: what accept answered
+/// it, for a replay to answer again before any check that could refuse it
+/// now (R2-8).
+pub fn replay_of(core: &Core, by: &Submitter, request: RequestId) -> Result<Option<Accepted>> {
+    let c = core.store.conn();
+    let had: Option<(String, String)> = c
+        .query_row("SELECT run_id, response FROM exec_requests WHERE principal = ?1 AND request_id = ?2", params![by.principal(), request.hex()], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let Some((run, body)) = had else { return Ok(None) };
+    let Some(r) = cs::run(c, RunId::parse(&run).map_err(|e| anyhow!("{e}"))?)? else { return Ok(None) };
+    Ok(Some(Accepted { run: r.run_id, docket: r.docket.clone(), alias: r.alias(), body, replayed: true, made_docket: r.made_docket }))
 }
 
 /// For callers that need a pane back (the legacy start route, Review,
