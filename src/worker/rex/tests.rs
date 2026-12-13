@@ -305,6 +305,24 @@ async fn a_second_failure_or_a_failed_look_is_unknown() {
     assert_eq!(m.calls("session.new_window").len(), 1, "a look that fails sends nothing again");
 }
 
+/// §22.5 step 3 with no key (a caller that journaled none): the look still
+/// runs, but a create Rex couldn't dedupe is never sent again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_reply_with_no_key_is_never_sent_again() {
+    let m = MockRex::start(world()).await;
+    let a = api(&m).await;
+    let server = m.server.clone();
+    m.server.on("session.new_window", move |_| {
+        server.drop_controls();
+        Ok(json!({}))
+    });
+    let argv = argv();
+    let o = a.create(&req("wheelhouse", "D-12", &argv, &Place::Tab, None, None)).await;
+    assert!(matches!(&o, CreateOutcome::Unknown { why } if why.contains("no key")), "{o:?}");
+    assert_eq!(m.calls("session.new_window").len(), 1);
+    assert!(!m.calls("session.list_blocks").is_empty(), "it looked first");
+}
+
 /// §22.5 step 4: Rex restarted between the call and the look (another
 /// `instance_id`): never sent again, whatever the look would show. §8.6's
 /// recovery settles it by the wrapper's record.

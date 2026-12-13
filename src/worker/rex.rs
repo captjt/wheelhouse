@@ -772,9 +772,10 @@ impl ApiRex {
     /// §22.5 steps 3 and 4: the reply was lost with its connection. On the
     /// same server, look first: a pane by the launch's name, or the
     /// wrapper's record with its correlation, is the outcome. A complete
-    /// read that shows neither sends the same call with the same key, once.
-    /// Another server (Rex restarted), a read that fails or a second
-    /// failure: Unknown, for §8.6's recovery to settle.
+    /// read that shows neither sends the same call with the same key, once:
+    /// never a call with no key, which Rex couldn't dedupe at all. Another
+    /// server (Rex restarted), a read that fails or a second failure:
+    /// Unknown, for §8.6's recovery to settle.
     async fn after_loss(&self, req: &CreateReq<'_>, call: &Call, session: Option<&str>, boot: &str, why: String) -> CreateOutcome {
         let unknown = |more: String| CreateOutcome::Unknown { why: format!("{why}; {more}") };
         let c = match self.connected().await {
@@ -792,6 +793,9 @@ impl ApiRex {
             Ok(Some(found)) => return found,
             Ok(None) => {}
             Err(e) => return unknown(format!("the look for its pane failed ({e:#})")),
+        }
+        if req.idempotency_key.is_none() {
+            return unknown("Rex shows no pane for it, and with no key it's never sent again".into());
         }
         say!("worker: {} lost its reply, and Rex shows no pane for it: sending it once more with the same key", call.name());
         match self.send(&c, call).await {
