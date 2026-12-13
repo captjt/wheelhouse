@@ -132,6 +132,12 @@ pub(crate) fn gone_for_good(core: &mut Core, block: &str) {
 }
 
 impl Tracked {
+    /// A pane tracked on `docket`, for a test.
+    #[cfg(test)]
+    pub(crate) fn on_for_test(docket: &str, app: &str) -> Self {
+        Self::on(docket, app, None)
+    }
+
     fn on(docket: &str, app: &str, session: Option<String>) -> Self {
         Tracked {
             docket: docket.to_string(),

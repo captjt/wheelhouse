@@ -274,7 +274,12 @@ pub async fn answer(shared: &Shared, docket: &str, approve: bool, seen: &Seen, v
     // binding, checked against the prompt it reads there now (M2-D).
     let remote = crate::control::bindings::remote_on(&shared.lock(), docket, seen.block.as_deref()).map_err(|e| anyhow!(e))?;
     if let Some(b) = remote {
-        return answer_remote(shared, approve, seen, via, &b).await;
+        // Another Mac's forwarded answer never takes this path: who asked
+        // would be its word alone (M2-D r1).
+        if via.is_some() {
+            bail!("That agent runs on another Mac's worker: answer it from this hub's own Wheelhouse, not one forwarded from another Mac. Nothing was sent.");
+        }
+        return answer_remote(shared, approve, seen, &b).await;
     }
     let (session, block, app, mirrored) = {
         let core = shared.lock();
@@ -378,7 +383,7 @@ pub async fn answer(shared: &Shared, docket: &str, approve: bool, seen: &Seen, v
 /// one, the only one waiting, from an agent whose keys Wheelhouse knows;
 /// once per tap (`seen.nonce`) and once per prompt. Its `approval` entry
 /// is written when the worker's word comes.
-async fn answer_remote(shared: &Shared, approve: bool, seen: &Seen, via: Option<&crate::fleet::answer::Via>, b: &crate::control::store::BindingRow) -> Result<Value> {
+async fn answer_remote(shared: &Shared, approve: bool, seen: &Seen, b: &crate::control::store::BindingRow) -> Result<Value> {
     use crate::control::bindings::{AnswerRequest, Shown};
     use crate::execution::ids::DeliveryId;
     let verb = if approve { "approve" } else { "deny" };
@@ -391,7 +396,7 @@ async fn answer_remote(shared: &Shared, approve: bool, seen: &Seen, via: Option<
     // The app's mark for this press: sent twice, it's pressed once.
     let nonce = seen.nonce.as_deref().and_then(|n| DeliveryId::parse(n).ok()).unwrap_or_else(|| DeliveryId(crate::control::store::new_id()));
     let choice = if approve { crate::execution::input::AnswerChoice::Approve } else { crate::execution::input::AnswerChoice::Deny };
-    let by = via.map_or_else(|| json!(shared.lock().owner.clone()), |v| v.by.clone());
+    let by = json!(shared.lock().owner.clone());
     let shown = Shown { record: Some(seen.record.clone()).filter(|r| !r.is_empty()), words: seen.msg.clone().filter(|m| !wordless(Some(m))), by: Some(by) };
     let req = AnswerRequest { nonce, generation: b.generation, prompt, choice };
     let a = crate::control::bindings::answer(shared, b.binding_id, &req, shown).await.map_err(|e| anyhow!(e.message))?;

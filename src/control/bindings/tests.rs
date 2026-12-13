@@ -170,8 +170,8 @@ impl Drop for Wait {
 /// `D-7`, both in a pane numbered `block:1`. A message to mini's binding
 /// reaches mini's exchange alone; an answer to mbp's reaches mbp's alone;
 /// mini can't settle mbp's answer, only mbp can; the approval is on mbp's
-/// run's docket. A docket's pane-keyed routes resolve `block:1` to their
-/// own run's binding, never the other Mac's.
+/// run's docket. A docket's pane-keyed routes name a remote agent by its
+/// binding, never by `block:1`, which both Macs have.
 #[tokio::test]
 async fn two_workers_with_one_pane_label_each_get_only_their_own_input() {
     let shared = hub();
@@ -216,16 +216,19 @@ async fn two_workers_with_one_pane_label_each_get_only_their_own_input() {
     assert_eq!((on_b[0].data["decision"].as_str(), on_b[0].data["worker"].as_str()), (Some("approve"), Some("mbp")));
     assert_eq!(on_b[0].data["binding"], json!(bb));
     assert!(approvals(&dc).is_empty());
-    // A docket's own routes name `block:1` as their own run's binding.
+    // A docket's own routes name a remote agent by its binding, and only its own.
     let core = shared.lock();
-    assert_eq!(remote_on(&core, &db, Some("block:1")).unwrap().map(|x| x.binding_id), Some(bb));
-    assert_eq!(remote_on(&core, &dc, Some("block:1")).unwrap().map(|x| x.binding_id), Some(bc));
+    assert_eq!(remote_on(&core, &db, Some(&bb.hex())).unwrap().map(|x| x.binding_id), Some(bb));
+    assert_eq!(remote_on(&core, &db, Some(&bc.hex())).unwrap(), None, "mini's binding isn't on mbp's docket");
+    assert_eq!(remote_on(&core, &dc, Some(&bc.hex())).unwrap().map(|x| x.binding_id), Some(bc));
+    assert_eq!(remote_on(&core, &db, Some("block:1")).unwrap(), None, "a block is this hub's own pane, never a guess at another Mac's");
     assert_eq!(remote_on(&core, &db, None).unwrap().map(|x| x.binding_id), Some(bb), "its one remote agent");
 }
 
 /// Two of one docket's agents with one pane number (two Macs number their
-/// panes alike): the pane-keyed routes refuse, never guess. Named by its
-/// binding, each is its own; with none named, the docket has two.
+/// panes alike): the pane-keyed routes never guess. A block is this hub's
+/// own pane; named by its binding, each is its own; with none named, the
+/// docket has two, and that's refused.
 #[tokio::test]
 async fn one_dockets_two_agents_with_one_pane_number_are_never_guessed() {
     let shared = hub();
@@ -234,7 +237,7 @@ async fn one_dockets_two_agents_with_one_pane_number_are_never_guessed() {
     let (_, bb, d) = running(&shared, b.c.worker, AgentApp::ClaudeCode, "D-7", "block:1", "host-mbp", None);
     let (_, bc, _) = running(&shared, c.c.worker, AgentApp::ClaudeCode, "D-7-2", "block:1", "host-mini", Some(&d));
     let core = shared.lock();
-    assert!(remote_on(&core, &d, Some("block:1")).unwrap_err().contains("won't guess"));
+    assert_eq!(remote_on(&core, &d, Some("block:1")).unwrap(), None);
     assert!(remote_on(&core, &d, None).unwrap_err().contains("more than one Mac"));
     assert_eq!(remote_on(&core, &d, Some(&bb.hex())).unwrap().map(|x| x.binding_id), Some(bb));
     assert_eq!(remote_on(&core, &d, Some(&bc.hex())).unwrap().map(|x| x.binding_id), Some(bc));
@@ -486,4 +489,114 @@ fn a_prompt_digest_names_one_prompt() {
     let quiet = digest_of(&rec("perm-7", "t1", Some("  "))).unwrap();
     assert_eq!(digest_seen(&seen("perm-7", Some("t1"), None, Some(wordless_sha256("perm-7", "t1")))), Some(quiet.clone()));
     assert_eq!(digest_seen(&seen("perm-7", Some("t1"), None, None)), Some(quiet));
+}
+
+// ---- review round 1 ------------------------------------------------------------------
+
+/// Should-fix 1: an answer's expiry is scheduled when it's queued, so it
+/// expires even when its caller goes away first (a phone's request timed
+/// out): its command is rewritten and its row is `expired`.
+#[tokio::test]
+async fn r2_an_answer_expires_even_when_its_caller_goes_away() {
+    let shared = hub();
+    let b = Stand::new(&shared, "mbp", 1, "host-mbp").await;
+    let (_, bb, _) = running(&shared, b.c.worker, AgentApp::ClaudeCode, "D-7", "block:1", "host-mbp", None);
+    let _w = Wait::set(500);
+    let nonce = DeliveryId(cs::new_id());
+    let req = AnswerRequest { nonce, generation: 1, prompt: prompt("t1"), choice: AnswerChoice::Approve };
+    let sh = shared.clone();
+    let task = tokio::spawn(async move { answer(&sh, bb, &req, Shown::default()).await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    task.abort();
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    assert_eq!(state(&shared, nonce), "expired");
+    assert!(
+        matches!(&input_commands(&shared, b.c.worker)[..], [WireCommand { body: Command::Answer(a), .. }] if a.generation == 0 && a.ttl_ms == 0),
+        "{:?}",
+        input_commands(&shared, b.c.worker)
+    );
+}
+
+/// Nit 4: resolving an expired delivery neutralizes its command if the
+/// worker hasn't taken it, and says when the worker has it already: it may
+/// still type it.
+#[tokio::test]
+async fn r2_resolving_an_expired_delivery_says_whether_it_may_still_type() {
+    let shared = hub();
+    let mut b = Stand::new(&shared, "mbp", 1, "host-mbp").await;
+    let (_, bb, _) = running(&shared, b.c.worker, AgentApp::ClaudeCode, "D-7", "block:1", "host-mbp", None);
+    let uri = format!("/api/v1/bindings/{bb}/deliveries");
+    // Taken and acknowledged by the worker, then expired.
+    let taken = DeliveryId(cs::new_id());
+    owner(&shared, "POST", &uri, Some(message(taken, 1, "one"))).await;
+    assert_eq!(b.exchange(&shared, vec![]).await.len(), 1);
+    b.exchange(&shared, vec![]).await;
+    assert!(input_commands(&shared, b.c.worker).is_empty(), "acknowledged");
+    assert!(expire(&shared, taken).unwrap());
+    let (s, v) = owner(&shared, "POST", &format!("{uri}/{taken}/resolve"), Some(json!({}))).await;
+    assert_eq!((s, v["state"].as_str()), (StatusCode::OK, Some("resolved")), "{v}");
+    assert!(v["note"].as_str().is_some_and(|n| n.contains("may still type")), "{v}");
+    // Never taken: resolved, and its command can't type it.
+    let never = DeliveryId(cs::new_id());
+    owner(&shared, "POST", &uri, Some(message(never, 1, "two"))).await;
+    shared.lock().store.conn().execute("UPDATE exec_deliveries SET state = 'expired' WHERE delivery_id = ?1", [never.hex()]).unwrap();
+    let (s, v) = owner(&shared, "POST", &format!("{uri}/{never}/resolve"), Some(json!({}))).await;
+    assert_eq!((s, v["note"].as_str()), (StatusCode::OK, None), "{v}");
+    assert!(matches!(&input_commands(&shared, b.c.worker)[..], [WireCommand { body: Command::Deliver(d), .. }] if d.generation == 0), "neutralized");
+}
+
+/// Nit 6: a remote agent is named by its binding; a pane's block always
+/// means this hub's own pane, as before, even when a remote agent of the
+/// docket has the same block.
+#[tokio::test]
+async fn r2_remote_agents_are_named_by_binding_and_local_panes_as_before() {
+    let shared = hub();
+    let b = Stand::new(&shared, "mbp", 1, "host-mbp").await;
+    let (_, bb, d) = running(&shared, b.c.worker, AgentApp::ClaudeCode, "D-7", "block:1", "host-mbp", None);
+    let mut core = shared.lock();
+    core.agents.by_block.insert("block:1".into(), crate::agents::Tracked::on_for_test(&d, "claude-code"));
+    assert_eq!(remote_on(&core, &d, Some("block:1")).unwrap(), None, "this hub's own pane, as before");
+    assert_eq!(remote_on(&core, &d, Some(&bb.hex())).unwrap().map(|x| x.binding_id), Some(bb));
+    assert_eq!(remote_on(&core, &d, None).unwrap(), None, "a docket with a local agent: its own lead, as before");
+}
+
+/// Nit 7: a peer Mac's forwarded request (`via`) never takes the remote
+/// path, so its asker is never lost.
+#[tokio::test]
+async fn r2_a_peers_request_never_takes_the_remote_path() {
+    let shared = hub();
+    let b = Stand::new(&shared, "mbp", 1, "host-mbp").await;
+    let (_, _, d) = running(&shared, b.c.worker, AgentApp::ClaudeCode, "D-7", "block:1", "host-mbp", None);
+    let via = crate::fleet::answer::Via { node: "mini".into(), by: json!({ "type": "person" }), expires: None };
+    let seen = crate::approve::Seen { record: "perm-1".into(), updated_at: Some("t1".into()), msg: Some("Bash: ls".into()), block: None, prompt_sha256: None, nonce: None };
+    let e = crate::approve::answer(&shared, &d, true, &seen, Some(&via)).await.unwrap_err();
+    assert!(format!("{e:#}").contains("another Mac"), "{e:#}");
+    let req = crate::server::SendReq { text: "hi".into(), queue: false, block: None, steer: false, nonce: None };
+    let (s, _) = crate::server::send_to(&shared, d.clone(), req, Some(&via)).await.unwrap_err();
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert!(input_commands(&shared, b.c.worker).is_empty(), "nothing sent for a peer");
+}
+
+/// Nit 7: an approval whose asker was lost (a restart between the tap and
+/// the worker's word) says `unknown`, never "you".
+#[tokio::test]
+async fn r2_an_approval_whose_asker_was_lost_says_unknown() {
+    let shared = hub();
+    let mut b = Stand::new(&shared, "mbp", 1, "host-mbp").await;
+    let (run, bb, d) = running(&shared, b.c.worker, AgentApp::ClaudeCode, "D-7", "block:1", "host-mbp", None);
+    let nonce = DeliveryId(cs::new_id());
+    let sh = shared.clone();
+    let tap = tokio::spawn(async move {
+        let req = AnswerRequest { nonce, generation: 1, prompt: prompt("t1"), choice: AnswerChoice::Approve };
+        answer(&sh, bb, &req, Shown { by: Some(json!("you")), ..Default::default() }).await
+    });
+    while b.exchange(&shared, vec![]).await.is_empty() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    shown_take(nonce);
+    let ev = b.delivered(AttemptRef { run, n: 1 }, nonce, DeliveryDisposition::Delivered { started: true });
+    b.exchange(&shared, vec![ev]).await;
+    assert_eq!(tap.await.unwrap().unwrap().result, "confirmed");
+    let entry = crate::control::admit::tests::entries(&shared.lock(), &d).into_iter().find(|e| e.kind == "approval").unwrap();
+    assert_eq!(entry.data["by"], "unknown");
 }

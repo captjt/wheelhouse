@@ -262,26 +262,19 @@ pub fn remote_agents(c: &Connection, docket: &str) -> Result<Vec<(BindingRow, cr
 }
 
 /// Which remote binding a docket's pane-keyed route means (`send_to`,
-/// approve, the composer): `want`, a pane's block, when a remote binding of
-/// this docket has it; with none named, the docket's one remote agent when
-/// no agent of its is tracked here. `None`: the docket's own path, as
-/// today. A block two of its agents have (two Macs number panes alike),
-/// or several remote agents and none named, is refused: never a guess.
+/// approve, the composer). A remote agent is named by its binding's ID,
+/// never by a pane's block, which two Macs may number alike: a block
+/// always means this hub's own pane, as before (M2-D r1). With none named,
+/// the docket's one remote agent when no agent of its is tracked here.
+/// `None`: the docket's own path, as today. Several remote agents and none
+/// named is refused: never a guess.
 pub fn remote_on(core: &Core, docket: &str, want: Option<&str>) -> std::result::Result<Option<BindingRow>, String> {
     let remote = remote_agents(core.store.conn(), docket).map_err(|e| format!("{e:#}"))?;
     if remote.is_empty() {
         return Ok(None);
     }
-    let here = |b: &str| crate::agents::docket_of(core, b).as_deref() == Some(docket);
     match want.filter(|w| !w.is_empty()) {
-        Some(w) => {
-            let hits: Vec<&BindingRow> = remote.iter().map(|(b, _)| b).filter(|b| b.block.as_deref() == Some(w) || b.binding_id.hex() == w).collect();
-            match (hits.as_slice(), here(w)) {
-                ([], _) => Ok(None),
-                ([one], false) => Ok(Some((*one).clone())),
-                _ => Err(format!("More than one agent on {docket} has the pane {w}, on different Macs, so Wheelhouse won't guess. Name it by its binding, or answer it in Rex.")),
-            }
-        }
+        Some(w) => Ok(remote.into_iter().map(|(b, _)| b).find(|b| b.binding_id.hex() == w)),
         None => {
             let tracked = core.agents.by_block.values().any(|t| t.docket == docket);
             match remote.as_slice() {
@@ -474,31 +467,58 @@ fn expire_in(c: &Connection, id: DeliveryId) -> Result<bool> {
     if r.state != "queued" {
         return Ok(false);
     }
-    if let Some(b) = cs::binding(c, r.binding)? {
-        let principal = cs::worker_principal(b.worker_id);
-        let mut st = c.prepare("SELECT cmd_seq, body FROM exec_outbox WHERE principal = ?1 AND lane = 'input' AND state = 'pending' AND run_id = ?2 AND n = ?3")?;
-        let rows: Vec<(i64, String)> = st.query_map(params![principal, b.run_id.hex(), b.n], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
-        for (seq, body) in rows {
-            let mut cmd: crate::execution::wire::WireCommand = serde_json::from_str(&body)?;
-            let hit = match &mut cmd.body {
-                Command::Deliver(d) if d.delivery == id => {
-                    d.generation = 0;
-                    true
-                }
-                Command::Answer(a) if a.nonce == id => {
-                    a.generation = 0;
-                    a.ttl_ms = 0;
-                    true
-                }
-                _ => false,
-            };
-            if hit {
-                c.execute("UPDATE exec_outbox SET body = ?3 WHERE principal = ?1 AND cmd_seq = ?2", params![principal, seq, serde_json::to_string(&cmd)?])?;
-            }
-        }
-    }
+    neutralize(c, r.binding, id)?;
     c.execute("UPDATE exec_deliveries SET state = 'expired', updated_at = ?2 WHERE delivery_id = ?1", params![id.hex(), crate::time::now_ms()])?;
     Ok(true)
+}
+
+/// Where a delivery's command stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CommandNow {
+    /// None was found.
+    Missing,
+    /// Not taken by its worker: it names generation 0 now, so it types or
+    /// presses nothing whenever it arrives.
+    Neutral,
+    /// Its worker acknowledged it: it has it, and may still act on it.
+    Taken,
+}
+
+/// Make `id`'s command type or press nothing, if its worker hasn't taken
+/// it: rewritten in place to name generation 0 (and `ttl_ms: 0`), with the
+/// same `cmd_seq` and command ID, so the worker's acknowledgments stay
+/// contiguous. A command the worker acknowledged can't be called back.
+fn neutralize(c: &Connection, binding: BindingId, id: DeliveryId) -> Result<CommandNow> {
+    let Some(b) = cs::binding(c, binding)? else { return Ok(CommandNow::Missing) };
+    let principal = cs::worker_principal(b.worker_id);
+    let mut st = c.prepare("SELECT cmd_seq, state, body FROM exec_outbox WHERE principal = ?1 AND lane = 'input' AND run_id = ?2 AND n = ?3")?;
+    let rows: Vec<(i64, String, String)> = st.query_map(params![principal, b.run_id.hex(), b.n], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+    let mut found = CommandNow::Missing;
+    for (seq, state, body) in rows {
+        let mut cmd: crate::execution::wire::WireCommand = serde_json::from_str(&body)?;
+        let hit = match &mut cmd.body {
+            Command::Deliver(d) if d.delivery == id => {
+                d.generation = 0;
+                true
+            }
+            Command::Answer(a) if a.nonce == id => {
+                a.generation = 0;
+                a.ttl_ms = 0;
+                true
+            }
+            _ => false,
+        };
+        if !hit {
+            continue;
+        }
+        if state == "pending" {
+            c.execute("UPDATE exec_outbox SET body = ?3 WHERE principal = ?1 AND cmd_seq = ?2", params![principal, seq, serde_json::to_string(&cmd)?])?;
+            found = CommandNow::Neutral;
+        } else {
+            return Ok(CommandNow::Taken);
+        }
+    }
+    Ok(found)
 }
 
 /// At boot, before any worker registers: every delivery or answer still
@@ -537,17 +557,20 @@ pub fn resolve(shared: &Shared, b: BindingId, id: DeliveryId) -> std::result::Re
     if !matches!(r.state.as_str(), "expired" | "uncertain") {
         return Err(refuse(ErrorCode::InvalidState, format!("That delivery is {}: there's nothing to resolve.", r.state)));
     }
-    core.store
+    let taken = core
+        .store
         .write(|tx| {
-            if r.state == "expired" {
-                // Its command can't type it late either.
-                expire_in(tx.conn(), id)?;
-            }
+            // Its command can't type it late, unless its worker has it already.
+            let taken = r.state == "expired" && neutralize(tx.conn(), b, id)? == CommandNow::Taken;
             tx.conn().execute("UPDATE exec_deliveries SET state = 'resolved', updated_at = ?2 WHERE delivery_id = ?1", params![id.hex(), crate::time::now_ms()])?;
-            Ok(())
+            Ok(taken)
         })
         .map_err(|e| refuse(ErrorCode::Unavailable, format!("{e:#}")))?;
-    Ok(json!({ "delivery": id, "state": "resolved" }))
+    let mut v = json!({ "delivery": id, "state": "resolved" });
+    if taken {
+        v["note"] = json!("Its Mac has it already and hasn't said how it went, so it may still type it. Look at the pane.");
+    }
+    Ok(v)
 }
 
 /// A delivery or answer as it stands: its state and disposition.
@@ -730,6 +753,15 @@ pub async fn answer(shared: &Shared, b: BindingId, req: &AnswerRequest, shown: S
                     .map_err(store_err)?;
                 shown_put(req.nonce, shown);
                 poke(&core, &t.principal);
+                // Expired on time even when this caller goes away first (a
+                // phone's request timed out): never pressed late (M2-D r1).
+                let (sh, id, wait) = (shared.clone(), req.nonce, answer_wait());
+                tokio::spawn(async move {
+                    tokio::time::sleep(wait).await;
+                    if let Err(e) = expire(&sh, id) {
+                        say!("bindings: answer {id} couldn't be expired: {e:#}");
+                    }
+                });
                 true
             }
         }
@@ -770,7 +802,7 @@ pub fn delivered(tx: &mut Tx<'_>, s: &mut Signer<'_>, worker: WorkerId, id: Deli
         let label: String = c.query_row("SELECT label FROM exec_workers WHERE worker_id = ?1", [worker.hex()], |r| r.get(0)).unwrap_or_default();
         let shown = shown.unwrap_or_default();
         let mut data = json!({
-            "decision": r.kind, "by": shown.by.unwrap_or_else(|| json!("you")), "kind": "permission", "block": b.block, "binding": b.binding_id,
+            "decision": r.kind, "by": shown.by.unwrap_or_else(|| json!("unknown")), "kind": "permission", "block": b.block, "binding": b.binding_id,
             "generation": b.generation, "worker": label, "nonce": id, "cleared": started,
         });
         // The app showed a prompt with no words: the record says so.

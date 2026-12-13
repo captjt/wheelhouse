@@ -1176,6 +1176,14 @@ pub(crate) async fn send_to(shared: &Shared, id: String, mut req: SendReq, via: 
     // binding, only once it's ready, and never kept for later (M2-D).
     let remote = crate::control::bindings::remote_on(&shared.lock(), &id, req.block.as_deref()).map_err(|e| fail(StatusCode::CONFLICT, e))?;
     if let Some(b) = remote {
+        // Another Mac's forwarded message never takes this path: who sent
+        // it would be its word alone (M2-D r1).
+        if via.is_some() {
+            return Err(fail(
+                StatusCode::CONFLICT,
+                "That agent runs on another Mac's worker: send it from this hub's own Wheelhouse, not one forwarded from another Mac. Nothing was sent.",
+            ));
+        }
         if req.steer {
             return Err(fail(StatusCode::CONFLICT, "An agent on another Mac takes messages between turns only: send it without steering."));
         }
