@@ -353,7 +353,7 @@ fn reconcile_one(core: &mut Core, block: &str) -> Result<()> {
             }
             // 2. The worker's partition: a pane this Mac's worker runs for
             //    another control plane (the laptop in M2, B6) isn't this
-            //    tracker's at all. M2-B fills this in; in M1 none is.
+            //    tracker's at all.
             if served_elsewhere(core, block).is_some() {
                 return Ok(());
             }
@@ -405,7 +405,7 @@ pub fn served_elsewhere(core: &Core, block: &str) -> Option<crate::worker::parti
 pub fn elsewhere_refusal(core: &Core, block: &str) -> Option<String> {
     let h = served_elsewhere(core, block)?;
     let name = core.runs.worker.as_ref().and_then(|w| w.partition.name(h.control)).unwrap_or_else(|| h.control.short());
-    Some(format!("this pane runs {} for {name}, whose run it is: act on it there (wh run show {} at {name})", h.attempt, h.attempt.run.short()))
+    Some(format!("this pane runs {} for {name}, and it's {name}'s to drive: wh run show {} says how it's doing", h.attempt, h.attempt.run.short()))
 }
 
 /// Start, run or hold the grace of the tracked agent in `block` by what the
