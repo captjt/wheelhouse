@@ -856,6 +856,8 @@ struct StartHub {
     dir: PathBuf,
     port: u16,
     child: std::process::Child,
+    /// On a real Rex (`scripts/p01-real-rex.sh`'s scratch server), not fake-rex.
+    real: bool,
 }
 
 impl Drop for StartHub {
@@ -870,7 +872,9 @@ impl Drop for StartHub {
 }
 
 impl StartHub {
-    fn start(name: &str, wh: &std::path::Path, port: u16) -> StartHub {
+    /// `rex`: the Rex command the hub calls, a scratch server's own
+    /// (`scripts/p01-real-rex.sh`), or None for fake-rex.
+    fn start(name: &str, wh: &std::path::Path, port: u16, rex: Option<&str>) -> StartHub {
         let dir = std::env::temp_dir().join(format!("wh-p01-{name}-{}", std::process::id())).canonicalize().unwrap_or_else(|_| {
             let d = std::env::temp_dir().join(format!("wh-p01-{name}-{}", std::process::id()));
             std::fs::create_dir_all(&d).unwrap();
@@ -917,7 +921,7 @@ impl StartHub {
             .env("WH_GH", "/usr/bin/false")
             .env("WH_TAILSCALE", "/usr/bin/false")
             .env("WH_RUNTIME", "rex")
-            .env("WH_REX", scripts.join("fake-rex"))
+            .env("WH_REX", rex.map_or_else(|| scripts.join("fake-rex"), PathBuf::from))
             .env("WH_WORLD", dir.join("rex.json"))
             .env("WH_HC", "/usr/bin/false")
             .env("WH_HERDR_APP", "/usr/bin/true")
@@ -929,7 +933,7 @@ impl StartHub {
             .stderr(log)
             .spawn()
             .unwrap();
-        StartHub { name: name.to_string(), dir, port, child }
+        StartHub { name: name.to_string(), dir, port, child, real: rex.is_some() }
     }
 
     fn url(&self, path: &str) -> String {
@@ -982,6 +986,10 @@ impl StartHub {
         let text = r.text().await.unwrap_or_default();
         let took = t.elapsed();
         assert_eq!(status, reqwest::StatusCode::OK, "{}'s start: {text}", self.name);
+        // On a real Rex the panes stay until its scratch server goes.
+        if self.real {
+            return took;
+        }
         let mut pid = None;
         for _ in 0..200 {
             pid = self.panes().iter().find(|b| b["process"] == "claude").and_then(|b| b["pid"].as_u64());
@@ -1020,6 +1028,11 @@ fn percentile(sorted: &[Duration], p: f64) -> f64 {
 /// WHEELHOUSE_BENCH_WH_A=<3cea05b's wh> [WHEELHOUSE_BENCH_WH_B=<wh>] [WHEELHOUSE_BENCH_N=50] \
 ///   [WHEELHOUSE_BENCH_PORT=17950] cargo test --release bench_start_p95 -- --ignored --nocapture
 /// ```
+///
+/// On real Rex, each hub on a scratch Rex server of its own (never your
+/// own server, its socket or the Rex app): `scripts/p01-real-rex.sh`,
+/// which sets `WHEELHOUSE_BENCH_REX_A` and `_B` to the Rex commands for
+/// those servers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore]
 async fn bench_start_p95() {
@@ -1030,7 +1043,11 @@ async fn bench_start_p95() {
     let b = std::env::var("WHEELHOUSE_BENCH_WH_B").map(PathBuf::from).unwrap_or_else(|_| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/release/wh"));
     let n: usize = std::env::var("WHEELHOUSE_BENCH_N").ok().and_then(|v| v.parse().ok()).unwrap_or(50);
     let port: u16 = std::env::var("WHEELHOUSE_BENCH_PORT").ok().and_then(|v| v.parse().ok()).unwrap_or(17950);
-    let hubs = [StartHub::start("a", std::path::Path::new(&a), port), StartHub::start("b", &b, port + 1)];
+    let rex_a = std::env::var("WHEELHOUSE_BENCH_REX_A").ok();
+    let rex_b = std::env::var("WHEELHOUSE_BENCH_REX_B").ok();
+    assert_eq!(rex_a.is_some(), rex_b.is_some(), "WHEELHOUSE_BENCH_REX_A and _B go together: a scratch Rex server each");
+    let hubs = [StartHub::start("a", std::path::Path::new(&a), port, rex_a.as_deref()), StartHub::start("b", &b, port + 1, rex_b.as_deref())];
+    println!("P01 on {}", if rex_a.is_some() { "real Rex (two scratch servers)" } else { "fake-rex" });
     let client = reqwest::Client::builder().timeout(Duration::from_secs(60)).build().unwrap();
     for h in &hubs {
         h.ready(&client).await;
