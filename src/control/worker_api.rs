@@ -353,6 +353,37 @@ pub fn routes() -> Router<Shared> {
         .route("/worker/v1/register", post(register_route).layer(DefaultBodyLimit::max(tuning.max_body_bytes as usize)))
         .route("/worker/v1/exchange", post(exchange_route).layer(DefaultBodyLimit::max(tuning.max_body_bytes as usize)))
         .route("/worker/v1/blobs/{digest}", get(blob_get).put(blob_put).layer(DefaultBodyLimit::max(crate::artifacts::MAX)))
+        .route_layer(axum::middleware::from_fn(slow_client))
+}
+
+/// How long a worker's request may take, its body's upload and a long
+/// poll's wait included (`max_wait_ms` and room to spare): past it, the
+/// slow client is disconnected (T08), and what it held is let go.
+pub const REQUEST_DEADLINE: Duration = Duration::from_secs(40);
+
+async fn slow_client(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let deadline = deadline();
+    match tokio::time::timeout(deadline, next.run(req)).await {
+        Ok(res) => res,
+        Err(_) => {
+            say!("workers: a request took longer than {} s: its client is disconnected", deadline.as_secs());
+            (StatusCode::REQUEST_TIMEOUT, [(header::CONNECTION, "close")], "too slow: disconnected").into_response()
+        }
+    }
+}
+
+fn deadline() -> Duration {
+    #[cfg(test)]
+    if let Some(d) = DEADLINE.with(|d| *d.borrow()) {
+        return d;
+    }
+    REQUEST_DEADLINE
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's request deadline (T08's slow client).
+    pub static DEADLINE: std::cell::RefCell<Option<Duration>> = const { std::cell::RefCell::new(None) };
 }
 
 /// A JSON body, signed for `session` with the control key: `x-wh-control-sig` (S4).
@@ -993,5 +1024,7 @@ pub fn boot_of(c: &rusqlite::Connection, w: WorkerId) -> Result<Option<BootId>> 
     Ok(b.and_then(|b| BootId::parse(&b).ok()))
 }
 
+#[cfg(test)]
+mod p03;
 #[cfg(test)]
 pub(crate) mod tests;

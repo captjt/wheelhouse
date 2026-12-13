@@ -483,3 +483,91 @@ async fn drain_and_revoke_during_work() {
     let err = link.post("/worker/v1/register", b"{}".to_vec()).await.unwrap_err();
     assert_eq!(err.downcast_ref::<Refused>().map(|r| r.status), Some(401));
 }
+
+/// T08 on stand-ins: replies lost after their commit (the lost-ack
+/// example: the worker resends, the control plane answers the same cursor)
+/// and a slow link (each chunk of the control plane's answers held
+/// 150 ms). The run still goes Running with one Bind, one claim and no
+/// event taken twice; the cancel still reaches the worker and ends the
+/// attempt within seconds (control first).
+#[tokio::test]
+async fn t08_lost_replies_and_a_slow_link_take_nothing_twice_and_cancel_stays_quick() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let (_d, a, b, pin) = pair("t08").await;
+    *lock(&a.proxy.delay) = Some(Duration::from_millis(150));
+    a.proxy.cut();
+    a.shared.lock().workers.faults().drop_replies = 3;
+    let run = a.submit(pin.worker, &b.work, "Through a bad link");
+    until_phase(&b, &a, run, 1, AttemptPhase::Running).await;
+    assert_eq!(a.shared.lock().workers.faults().drop_replies, 0, "every planned loss happened");
+    let r = a.run(run);
+    let core = a.shared.lock();
+    let c = core.store.conn();
+    let binds: i64 = c.query_row("SELECT count(*) FROM exec_outbox WHERE body LIKE '%\"type\":\"bind\"%'", [], |r| r.get(0)).unwrap();
+    let refused: i64 = c.query_row("SELECT count(*) FROM exec_events WHERE disposition IN ('refused', 'conflict')", [], |r| r.get(0)).unwrap();
+    drop(core);
+    assert_eq!((binds, refused), (1, 0), "one create; nothing taken twice or refused");
+    assert_eq!(entries(&a, &r.docket).iter().filter(|e| e.kind == "claim").count(), 1);
+    let t = Instant::now();
+    crate::control::dispatch::cancel(
+        &a.shared,
+        &crate::control::dispatch::Submitter::Owner,
+        run,
+        crate::control::dispatch::Cancel { expected_revision: None, expected_attempt: None, pane: crate::control::dispatch::Pane::Close, reason: None, command: None },
+    )
+    .unwrap();
+    until_phase(&b, &a, run, 1, AttemptPhase::Ended).await;
+    let took = t.elapsed();
+    eprintln!("T08: cancel to ended through a slow link: {} ms", took.as_millis());
+    assert!(took < Duration::from_secs(8), "the cancel took {took:?}");
+    assert_eq!(a.attempt(run, 1).outcome, Some(crate::execution::codes::Outcome::Canceled));
+}
+
+/// T08's full outbox (§10.8): while the worker's outbox for the Studio is
+/// full, its offers are declined `disk_low` (visible in `wh worker
+/// status`), and the run is requeued, then ends `not_started` after R4's
+/// three requeues; control traffic still flows both ways (a Drain and its
+/// `Drained`). Once it drains, runs go on.
+#[tokio::test]
+async fn t08_a_full_outbox_declines_offers_and_control_still_flows() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let (_d, a, b, pin) = pair("full").await;
+    OUTBOX_LIMIT_TEST.with(|l| *l.borrow_mut() = Some(0));
+    let status = b.w.status().unwrap();
+    assert_eq!(status["controls"][0]["outbox"]["full"], true, "visible backpressure: {status}");
+    let run = a.submit(pin.worker, &b.work, "Not now");
+    b.until("the run ends not_started", || a.run(run).status == RunStatus::Ended).await;
+    let n = cs::attempts(a.shared.lock().store.conn(), run).unwrap();
+    assert_eq!(n.len(), 4, "the first attempt and R4's three requeues");
+    assert!(n.iter().all(|x| x.outcome == Some(crate::execution::codes::Outcome::NotStarted) && x.end_reason == Some(ReasonCode::DiskLow)));
+    // Control still flows: a drain reaches it, and its Drained comes back.
+    a.command(pin.worker, "drain", "check").unwrap();
+    b.until("the Drained is admitted", || {
+        a.shared.lock().store.conn().query_row("SELECT count(*) FROM exec_events WHERE bytes LIKE '%\"type\":\"drained\"%'", [], |r| r.get::<_, i64>(0)).unwrap() == 1
+    })
+    .await;
+    a.command(pin.worker, "undrain", "").unwrap();
+    OUTBOX_LIMIT_TEST.with(|l| *l.borrow_mut() = None);
+    let run = a.submit(pin.worker, &b.work, "Now");
+    until_phase(&b, &a, run, 1, AttemptPhase::Running).await;
+}
+
+/// T08's slow client: a request whose body doesn't come is cut off at the
+/// request deadline (408, the connection closed), not held.
+#[tokio::test]
+async fn t08_a_slow_client_is_disconnected() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let dir = TestDir(std::env::temp_dir().join(format!("wh-m2a-slow-{}", cs::new_id().short())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let a = Plane::start(&dir.0).await;
+    crate::control::worker_api::DEADLINE.with(|d| *d.borrow_mut() = Some(Duration::from_millis(400)));
+    let mut s = tokio::net::TcpStream::connect(("127.0.0.1", a.port)).await.unwrap();
+    s.write_all(b"POST /worker/v1/exchange HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-type: application/json\r\ncontent-length: 100000\r\n\r\n{\"header\":").await.unwrap();
+    let t = Instant::now();
+    let mut buf = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut buf)).await;
+    crate::control::worker_api::DEADLINE.with(|d| *d.borrow_mut() = None);
+    assert!(read.is_ok(), "the connection was held past 5 s");
+    assert!(String::from_utf8_lossy(&buf).starts_with("HTTP/1.1 408"), "{}", String::from_utf8_lossy(&buf));
+    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+}
