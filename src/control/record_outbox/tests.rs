@@ -81,6 +81,81 @@ async fn a_run_that_ends_while_its_pen_is_away_goes_on_the_record_when_it_comes_
     assert!(core.verify(&d).unwrap().ok);
 }
 
+/// Review m1-f r2, item 6: a quarantined attempt's pane, while its
+/// docket's pen is at the studio, is marked lost (A28, its `release` and
+/// `run ended` queued) and closes (the tracker's plain release, as A19t
+/// has no row from Quarantined, refused while the pen is away), in either
+/// order. When the pen comes back, the queue drains before
+/// `agents::settle` runs, so settle finds the queued release on the record
+/// and says no second one: one `release` per pane.
+#[tokio::test]
+async fn a_mark_lost_while_the_pen_is_away_and_its_return_release_the_pane_once() {
+    use crate::control::admit::{End, apply};
+    use crate::execution::codes::Outcome;
+    use crate::execution::transition::{self as tr, Actor, Event};
+    let dir = scratch("v2ml");
+    let (mut core, studio) = mbp_with_studio(&dir);
+    enroll(&mut core);
+    let signer = KeySigner(worker_key());
+    let mut cases = Vec::new();
+    for (request, block, lost_first) in [("8a0c2e4a6c8e0a2c4e6a8c0e2a4c6e81", "block:151", true), ("8a0c2e4a6c8e0a2c4e6a8c0e2a4c6e82", "block:152", false)] {
+        let (acc, me) = crate::control::api::tests::quarantined(&mut core, request, block);
+        let d = acc.docket.clone();
+        assert_eq!(cs::attempt(core.store.conn(), me).unwrap().unwrap().phase, AttemptPhase::Quarantined);
+        pen_to_studio(&mut core, &d);
+        let mark_lost = |core: &mut Core| {
+            core.commit(&[Who::Hub, Who::Owner], |tx, s| {
+                let (r, a) = (cs::run(tx.conn(), acc.run)?.unwrap(), cs::attempt(tx.conn(), me)?.unwrap());
+                let step = tr::step(&a.attempt(), &Event::MarkLost, Actor::Owner).unwrap();
+                let fx = crate::control::admit::Effects {
+                    end: Some(End::new(Outcome::Lost, ReasonCode::Lost)),
+                    by: Some(s.owner().to_string()),
+                    hold: true,
+                    release: Some(json!({ "reason": "marked lost", "block": block })),
+                    ..Default::default()
+                };
+                apply(tx, s, &r, &a, step, fx)
+            })
+            .unwrap();
+        };
+        // The tracker lets the pane go: its memory first, then a commit the
+        // pen refuses (a plain release can't be queued; settle says it).
+        let closes = |core: &mut Core| {
+            core.agents.by_block.remove(block);
+            let r = core.commit(&[Who::Hub], |tx, s| release_as(tx, s, &d, block, "pane closed", "done", TrackerEnd { why: ReasonCode::PaneClosed, receipts: Some(&signer) }));
+            assert!(r.is_err(), "refused while the pen is away");
+        };
+        if lost_first {
+            mark_lost(&mut core);
+            closes(&mut core);
+        } else {
+            closes(&mut core);
+            mark_lost(&mut core);
+        }
+        let q = queued(core.store.conn(), &d).unwrap();
+        assert_eq!(q.iter().map(|x| x.kind.as_str()).collect::<Vec<_>>(), ["release", "observed"], "A28's, queued");
+        assert!(core.store.state(&d).unwrap().unwrap().agents_on().any(|a| a.agent.block == block), "still on the record while the pen is away");
+        cases.push((d, block));
+    }
+    // The pens come back.
+    let backs: Vec<_> = cases.iter().map(|(d, _)| pen_back(&core, d, &studio)).collect();
+    let shared = crate::hub::Shared::new(core);
+    for back in backs {
+        crate::fleet::follow::take(&shared, "studio", vec![back]).await.unwrap();
+    }
+    let mut core = shared.lock();
+    for (d, block) in &cases {
+        assert!(core.writable(d) && queued(core.store.conn(), d).unwrap().is_empty());
+        let e = entries(&core, d);
+        let releases: Vec<&Value> = e.iter().filter(|x| x.kind == "release" && x.data["block"] == *block).map(|x| &x.data).collect();
+        assert_eq!(releases.len(), 1, "{d}: one release: {releases:?}");
+        assert_eq!(releases[0]["reason"], "marked lost", "{d}: A28's, drained");
+        assert_eq!(e.iter().filter(|x| x.kind == "observed" && x.data["event"] == "ended").count(), 1, "{d}");
+        assert!(core.store.state(d).unwrap().unwrap().agents_on().next().is_none(), "{d}: off the docket");
+        assert!(core.verify(d).unwrap().ok);
+    }
+}
+
 /// §5.4 #6: at boot, what waits for a docket written here goes on the
 /// record; a docket still away keeps its rows.
 #[test]
