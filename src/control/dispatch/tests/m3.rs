@@ -609,3 +609,78 @@ fn a3w_keeps_the_command_stream_contiguous() {
     cs::ack_commands(core.store.conn(), &principal, ack).unwrap();
     assert!(cs::outbox_pending(core.store.conn(), &principal).unwrap().is_empty(), "nothing stays pending");
 }
+
+fn writable(repo: &str, lineage: &str) -> RunSpec {
+    let mut s = at::spec_a();
+    s.workspace = WorkspaceSpec::Git { repo: repo.into(), base: None, head: GitOid::parse(&"3".repeat(40)).unwrap(), mode: IsolationMode::Writable, lineage: Some(lineage.into()) };
+    s.placement = auto();
+    s
+}
+
+/// A host whose capabilities take writable workspaces too (M4's; set by hand here).
+fn writable_host(core: &mut Core, n: u8) -> WorkerId {
+    let w = host(core, n, "mbp", 8, &["acme/api"]);
+    core.store
+        .conn()
+        .execute("UPDATE exec_workers SET capabilities = json_set(capabilities, '$.workspace.modes', json('[\"isolated\",\"writable\"]')) WHERE worker_id = ?1", [w.hex()])
+        .unwrap();
+    w
+}
+
+/// S1 (the reviewer's probe): two writable runs on one lineage and an
+/// unrelated isolated run, in one pass. The demand carries each writer's
+/// key, so the plan places one writer and the other waits
+/// `workspace_locked`; the unrelated run places. (At `35b5e4a` the plan
+/// placed both writers, the second's insert broke `exec_attempts_writer`,
+/// and the whole commit rolled back every pass, the unrelated run with it.)
+#[test]
+fn one_lineage_planned_twice_never_stalls_the_pass() {
+    let mut core = at::core();
+    writable_host(&mut core, 0xa3);
+    let a = queued(&mut core, writable("acme/api", "main"), "aa000000000000000000000000000001");
+    let b = queued(&mut core, writable("acme/api", "main"), "aa000000000000000000000000000002");
+    let c = queued(&mut core, git("acme/api", auto()), "aa000000000000000000000000000003");
+    let (_, plan, _) = planned(&core, &[a, b, c]);
+    assert_eq!(plan.offers.iter().map(|o| o.run).collect::<Vec<_>>(), [a, c], "one writer per lineage in a plan");
+    assert_eq!(plan.waits.iter().map(|w| (w.run, w.code)).collect::<Vec<_>>(), [(b, ReasonCode::WorkspaceLocked)]);
+    let shared = Shared::new(core);
+    let _ = pass(&shared);
+    let core = shared.lock();
+    assert_eq!((run_of(&core, a).status, run_of(&core, b).status, run_of(&core, c).status), (RunStatus::Placing, RunStatus::Queued, RunStatus::Placing));
+    // Two plans made apart race one lineage: the second's recheck (§18.1
+    // item 6) skips it, and a constraint the store refuses is a skip too,
+    // never the pass's error: the other offers in its plan commit.
+    drop(core);
+    let mut core = at::core();
+    writable_host(&mut core, 0xa4);
+    let a = queued(&mut core, writable("acme/api", "main"), "ab000000000000000000000000000001");
+    let b = queued(&mut core, writable("acme/api", "main"), "ab000000000000000000000000000002");
+    let c = queued(&mut core, git("acme/api", auto()), "ab000000000000000000000000000003");
+    let (sa, pa, fa) = planned(&core, &[a]);
+    let (sb, pb, fb) = planned(&core, &[b, c]);
+    commit_plan(&mut core, &pa, &sa, &fa).unwrap();
+    let done = commit_plan(&mut core, &pb, &sb, &fb).expect("one offer's fault isn't the pass's");
+    assert_eq!(done.skipped, 1);
+    assert_eq!((run_of(&core, b).status, run_of(&core, c).status), (RunStatus::Queued, RunStatus::Placing));
+}
+
+/// S1 (the reviewer's probe): a writer live on lineage `main` and another
+/// queued on it: the queued one waits `workspace_locked` in the plan and
+/// takes no slot, and an unrelated run places. (At `35b5e4a` every pass's
+/// commit failed, and the unrelated run never placed.)
+#[test]
+fn a_live_writer_never_blocks_the_fleet() {
+    let mut core = at::core();
+    writable_host(&mut core, 0xa5);
+    let a = queued(&mut core, writable("acme/api", "main"), "ac100000000000000000000000000001");
+    place(&mut core, a).unwrap();
+    assert_eq!(run_of(&core, a).status, RunStatus::Placing);
+    let b = queued(&mut core, writable("acme/api", "main"), "ac100000000000000000000000000002");
+    let c = queued(&mut core, git("acme/api", auto()), "ac100000000000000000000000000003");
+    let shared = Shared::new(core);
+    let _ = pass(&shared);
+    let core = shared.lock();
+    assert_eq!(run_of(&core, c).status, RunStatus::Placing, "the unrelated run places");
+    let q = run_of(&core, b).queue.unwrap();
+    assert_eq!((run_of(&core, b).status, q.code, q.text.as_str()), (RunStatus::Queued, ReasonCode::WorkspaceLocked, "Waiting · its workspace is still held by an earlier attempt"));
+}

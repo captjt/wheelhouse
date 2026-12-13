@@ -600,6 +600,9 @@ struct Load {
     /// Per account: charged with this pass's.
     permits: Vec<u32>,
     active: BTreeMap<ProjectKey, u32>,
+    /// Writer keys this pass placed a run on: a second writer of one
+    /// lineage waits `workspace_locked` (§18.3 row 11, M3r1-S2e).
+    locked: BTreeSet<String>,
 }
 
 impl Load {
@@ -609,6 +612,7 @@ impl Load {
             preparing: snap.workers.iter().map(|c| c.preparing).collect(),
             permits: snap.accounts.iter().map(|a| a.charged).collect(),
             active: snap.active.clone(),
+            locked: BTreeSet::new(),
         }
     }
 
@@ -870,6 +874,11 @@ impl<'a> Planner<'a> {
             .iter()
             .map(|(i, f, t)| {
                 let mut fails = f.clone();
+                // A writer key this pass already placed fails row 11 for every candidate.
+                if d.writer_key.as_ref().is_some_and(|w| self.load.locked.contains(w)) && !fails.contains(&(11, ReasonCode::WorkspaceLocked)) {
+                    let at = fails.iter().position(|(n, _)| *n > 11).unwrap_or(fails.len());
+                    fails.insert(at, (11, ReasonCode::WorkspaceLocked));
+                }
                 fails.extend(dynamic_rows(self.snap, d, *i, self.effective[k], &self.load));
                 Seen { i: *i, fails, rank: rank_at(self.snap, d, *i, &self.load, t) }
             })
@@ -977,6 +986,9 @@ impl<'a> Planner<'a> {
             }
             *self.load.active.entry(d.project.clone()).or_default() += 1;
         }
+        if let Some(w) = &d.writer_key {
+            self.load.locked.insert(w.clone());
+        }
         let flow = self.flow(k);
         self.fair.clock += 1;
         self.fair.served.insert(flow.clone(), self.fair.clock);
@@ -993,6 +1005,10 @@ impl<'a> Planner<'a> {
             Some(Fate::Capped(cap)) => return (ReasonCode::ProjectCap, format!("Waiting · {} has {cap} runs live, its limit", d.project.shown())),
             Some(Fate::Placed(_)) => return (ReasonCode::FairShare, FAIR_SHARE.into()),
             None => {}
+        }
+        // Its lineage went to another writer this pass: row 11's, not a slot lost.
+        if d.writer_key.as_ref().is_some_and(|w| self.load.locked.contains(w)) {
+            return (ReasonCode::WorkspaceLocked, "Waiting · its workspace is still held by an earlier attempt".into());
         }
         if self.at_start[k] || !self.reached[k] {
             return (ReasonCode::FairShare, FAIR_SHARE.into());

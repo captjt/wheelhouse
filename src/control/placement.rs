@@ -234,8 +234,10 @@ pub fn preview_on(c: &Connection, f: &Facts, s: &Settings, spec: &RunSpec) -> Re
         Err(scheduler::Refusal::Invalid(m)) => return Err(Refused(api_error(ErrorCode::InvalidSpec, m)).into()),
         Err(scheduler::Refusal::RuntimeEnrolled(m)) => return Err(Refused(api_error(ErrorCode::RuntimeEnrolled, m)).into()),
     }
+    let run = RunId(Id128::from_bytes([0; 16]));
+    let writer = dispatch::writer_key(&spec.workspace, run);
     let d = Demand {
-        run: RunId(Id128::from_bytes([0; 16])),
+        run,
         revision: 0,
         docket: match &spec.target {
             Target::Docket { docket } => docket.clone(),
@@ -246,10 +248,10 @@ pub fn preview_on(c: &Connection, f: &Facts, s: &Settings, spec: &RunSpec) -> Re
         queue_seq: u64::MAX,
         waited_ms: 0,
         origin: snap.embedded,
-        lineage_home: None,
+        lineage_home: writer.as_deref().map(|k| dispatch::lineage_home(c, k)).transpose()?.flatten(),
         needs: Default::default(),
         declined: Vec::new(),
-        writer_key: None,
+        writer_key: writer,
     };
     let mut x = scheduler::preview(&snap, &d, &f.fair);
     x.at = f.now.clone();

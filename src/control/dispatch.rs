@@ -772,6 +772,7 @@ fn demand_of(c: &rusqlite::Connection, f: &Facts, snap: &Snapshot) -> Result<Vec
             }
         };
         let project = scheduler::ProjectKey(r.project.clone().unwrap_or_else(|| cs::project_of(&spec)));
+        let writer = writer_key(&spec.workspace, r.run_id);
         let since = r.queued_at.clone().unwrap_or_else(|| r.updated_at.clone());
         out.push(Demand {
             run: r.run_id,
@@ -781,9 +782,9 @@ fn demand_of(c: &rusqlite::Connection, f: &Facts, snap: &Snapshot) -> Result<Vec
             queue_seq: r.queue_seq.unwrap_or(u64::MAX),
             waited_ms: ms_between(&since, &f.now),
             origin: r.origin_worker,
-            lineage_home: None,
+            lineage_home: writer.as_deref().map(|k| lineage_home(c, k)).transpose()?.flatten(),
             needs: BTreeSet::new(),
-            writer_key: None,
+            writer_key: writer,
             docket: r.docket.clone(),
             spec,
         });
@@ -1030,6 +1031,12 @@ pub fn commit_plan(core: &mut Core, plan: &Plan, snap: &Snapshot, facts: &Facts)
                         say!("runs: {}'s offer wasn't committed ({why}): it's planned again", o.run.short());
                         out.skipped += 1;
                     }
+                    // One offer the database refused (a unique index) is skipped:
+                    // its savepoint rolled back, and the rest of the pass commits.
+                    Err(e) if refused_by_a_constraint(&e) => {
+                        say!("runs: {}'s offer wasn't committed (the store refused it: {e:#}): it's planned again", o.run.short());
+                        out.skipped += 1;
+                    }
                     Err(e) => return Err(e),
                 },
             }
@@ -1133,6 +1140,12 @@ fn offer_in(
                     return Err(skip("an account is at its limit"));
                 }
             }
+            // 6. A writable lineage's key: free of any attempt not Ended, or held.
+            if let Some(k) = writer_key(&spec.workspace, o.run)
+                && key_held(c, &k)?
+            {
+                return Err(skip("its workspace is held by an earlier attempt"));
+            }
             // A1: the attempt, its allocations (slot and permits, provisional), its Offer.
             let offer = OfferId(cs::new_id());
             let key = workspace_key(&spec.workspace, *worker, me);
@@ -1207,8 +1220,38 @@ pub fn workspace_key(w: &WorkspaceSpec, worker: WorkerId, me: AttemptRef) -> Str
         WorkspaceSpec::Folder { path } => format!("folder:{worker}:{path}"),
         WorkspaceSpec::Git { repo, mode: IsolationMode::Isolated, .. } => format!("git:{repo}:isolated:{}.{}", me.run.hex(), me.n),
         WorkspaceSpec::Git { repo, mode: IsolationMode::Blind, .. } => format!("git:{repo}:blind:{}.{}", me.run.hex(), me.n),
-        WorkspaceSpec::Git { repo, mode: IsolationMode::Writable, lineage, .. } => format!("git:{repo}:writable:{}", lineage.clone().unwrap_or_else(|| me.run.hex())),
+        WorkspaceSpec::Git { mode: IsolationMode::Writable, .. } => writer_key(w, me.run).unwrap_or_default(),
     }
+}
+
+/// A writable workspace's key, `git:<repo>:writable:<lineage>` (§3.8): one
+/// writer at a time holds it, across attempts (`exec_attempts_writer`).
+/// None for any other workspace.
+pub fn writer_key(w: &WorkspaceSpec, run: RunId) -> Option<String> {
+    match w {
+        WorkspaceSpec::Git { repo, mode: IsolationMode::Writable, lineage, .. } => Some(format!("git:{repo}:writable:{}", lineage.clone().unwrap_or_else(|| run.hex()))),
+        _ => None,
+    }
+}
+
+/// The worker that holds a writable lineage's workspace: the last attempt's
+/// on its key (§26.5's home, as M3 knows it).
+pub fn lineage_home(c: &rusqlite::Connection, key: &str) -> Result<Option<WorkerId>> {
+    let w: Option<String> = c
+        .query_row("SELECT worker_id FROM exec_attempts WHERE workspace_key = ?1 AND worker_id IS NOT NULL ORDER BY created_at DESC, rowid DESC LIMIT 1", [key], |r| r.get(0))
+        .optional()?;
+    Ok(w.and_then(|w| WorkerId::parse(&w).ok()))
+}
+
+/// Whether an attempt not Ended, or held (V8), holds the key.
+fn key_held(c: &rusqlite::Connection, key: &str) -> Result<bool> {
+    Ok(c.query_row("SELECT EXISTS (SELECT 1 FROM exec_attempts WHERE workspace_key = ?1 AND (phase <> 'ended' OR held = 1))", [key], |r| r.get(0))?)
+}
+
+/// A constraint the database refused (a unique index, a CHECK): one
+/// offer's fault, never the pass's.
+fn refused_by_a_constraint(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| matches!(c.downcast_ref::<rusqlite::Error>(), Some(rusqlite::Error::SqliteFailure(f, _)) if f.code == rusqlite::ErrorCode::ConstraintViolation))
 }
 
 /// After a commit of the plan, under the same lock: offers go out, basic
