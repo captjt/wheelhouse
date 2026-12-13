@@ -216,11 +216,12 @@ fn a_pool_row_per_change_and_per_members_state_or_grant() {
     let other = wid(6);
     host(c, other, "odd", "not json");
     assert_eq!(writes(c, |c| exec(c, &format!("UPDATE exec_workers SET state = 'revoked' WHERE worker_id = '{}'", other.hex()))).len(), 1);
-    // A pool removed.
-    assert_eq!(
-        writes(c, |c| exec(c, "DELETE FROM exec_pools WHERE name = 'mac'")).iter().map(|x| (x.0.as_str(), x.1, x.2.as_str())).collect::<Vec<_>>(),
-        [("pool:mac", 2, "remove")]
-    );
+    // A pool removed, at the clock's time (review r1's nit).
+    let gone = writes(c, |c| assert!(delete_pool(c, "mac", "2026-12-13T11:00:00.000Z").unwrap()));
+    assert_eq!(gone, [("pool:mac".to_string(), 2, "remove".to_string(), None)]);
+    let at: String = c.query_row("SELECT at FROM exec_changes ORDER BY seq DESC LIMIT 1", [], |r| r.get(0)).unwrap();
+    assert_eq!(at, "2026-12-13T11:00:00.000Z");
+    assert!(!delete_pool(c, "mac", AT).unwrap(), "no such pool");
 }
 
 /// A provider's column trigger, as a worker's (§21.7; its routes are M5's).
@@ -717,4 +718,58 @@ fn every_open_makes_the_triggers_as_this_build_has_them() {
     let s = crate::store::Store::open(&path).unwrap();
     let sql: String = s.conn().query_row("SELECT sql FROM sqlite_master WHERE name = 'exec_changes_binding'", [], |r| r.get(0)).unwrap();
     assert!(sql.contains("OLD.instance IS NOT NEW.instance"), "{sql}");
+}
+
+fn m2_store(name: &str) -> (crate::hub::TestDir, std::path::PathBuf) {
+    let d = scratch(name);
+    let path = d.join("wheelhouse.db");
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(&std::fs::read_to_string(fixtures().join("m1.sql")).unwrap().replace("COMMIT;\n", &format!("{}COMMIT;\n", super::tests::M2_ROWS)))
+        .unwrap();
+    (d, path)
+}
+
+/// Review r1's nits on the rebuild: a row whose parent was gone before the
+/// upgrade (the reviewer's orphan probe) doesn't stop the store opening,
+/// and stays as it was; only what the copy itself would break fails it.
+#[test]
+fn an_orphan_from_before_the_upgrade_never_stops_the_store_opening() {
+    let (_d, path) = m2_store("orphan");
+    {
+        let c = Connection::open(&path).unwrap();
+        c.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+        c.execute(
+            "INSERT INTO exec_attempts (run_id, n, worker_id, phase, revision, activation, kind, obs_quality, created_at, updated_at)
+             VALUES ('30303030303030303030303030303030', 2, 'dededededededededededededededede', 'ended', 1, 'not_required', 'attached', 'unknown', 'x', 'x')",
+            [],
+        )
+        .unwrap();
+    }
+    let s = crate::store::Store::open(&path).unwrap_or_else(|e| panic!("{e:#}"));
+    let orphan = attempt(s.conn(), AttemptRef { run: RunId::parse("30303030303030303030303030303030").unwrap(), n: 2 }).unwrap();
+    assert!(orphan.is_some(), "kept as it was");
+    let sql: String = s.conn().query_row("SELECT sql FROM sqlite_master WHERE name = 'exec_attempts'", [], |r| r.get(0)).unwrap();
+    assert!(sql.contains("outcome IS 'superseded'"), "rebuilt");
+}
+
+/// A column the rebuild doesn't know (a development build's) is never
+/// dropped quietly: the upgrade fails, says which, and changes nothing.
+#[test]
+fn a_column_the_rebuild_doesnt_know_fails_it_whole() {
+    let (_d, path) = m2_store("unknown-column");
+    let rows = |c: &Connection| -> i64 { c.query_row("SELECT COUNT(*) FROM exec_attempts WHERE extra IS NULL", [], |r| r.get(0)).unwrap() };
+    let before = {
+        let c = Connection::open(&path).unwrap();
+        c.execute_batch("ALTER TABLE exec_attempts ADD COLUMN extra TEXT").unwrap();
+        rows(&c)
+    };
+    let err = format!("{:#}", crate::store::Store::open(&path).err().expect("refused"));
+    assert!(err.contains("extra"), "{err}");
+    let c = Connection::open(&path).unwrap();
+    assert_eq!(rows(&c), before);
+    let sql: String = c.query_row("SELECT sql FROM sqlite_master WHERE name = 'exec_attempts'", [], |r| r.get(0)).unwrap();
+    assert!(sql.contains("outcome IS 'lost')"), "the old table, as it was");
+    let made: i64 = c.query_row("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('exec_changes', 'exec_attempts_m3')", [], |r| r.get(0)).unwrap();
+    assert_eq!(made, 0, "nothing of M3's left");
 }

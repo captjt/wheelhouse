@@ -93,6 +93,14 @@ impl LinkSource for OneLink {
     fn link(&self, w: WorkerId) -> Option<LinkView> {
         (w == self.0).then(|| self.2.clone())
     }
+
+    fn runtimes(&self, w: WorkerId) -> Option<Vec<RuntimeSeen>> {
+        let caps: Capabilities = serde_json::from_value(caps()).unwrap();
+        let mut cap = caps.runtimes[0].clone();
+        cap.instance = "rex-seen".into();
+        cap.create_idempotency = CreateIdempotency::ServerLifetime;
+        (w == self.0).then(|| vec![RuntimeSeen { cap, coverage: Coverage::Partial { missing: vec!["s1".into()] } }])
+    }
 }
 
 /// §23.2: every field present, `null` when unknown; the control plane's
@@ -149,6 +157,10 @@ fn a_worker_view_is_complete_with_the_control_planes_slots() {
     };
     let said = CapacityNow { slots_free: 4, slots_total: 4, unmanaged_agents: 1, disk_free_mb: 30_000, draining: false };
     let v = worker_view(c, w, &OneLink(w, said, link), NOW).unwrap().unwrap();
+    // Its runtimes as the link's last inventory saw them (review r1, item 4).
+    assert_eq!(v.runtimes.len(), 1);
+    assert_eq!((v.runtimes[0].instance.as_str(), v.runtimes[0].backend.as_str()), ("rex-seen", "api"));
+    assert!(matches!(&v.runtimes[0].coverage, Coverage::Partial { missing } if missing == &["s1".to_string()]));
     let cap = v.capacity.unwrap();
     assert_eq!((cap.slots_free, cap.slots_total, cap.unmanaged_agents, cap.disk_free_mb), (2, 4, 1, 30_000), "4 − 1 charged − 1 unmanaged");
     assert_eq!(v.link.map(|l| l.inventory_rev), Some(41));

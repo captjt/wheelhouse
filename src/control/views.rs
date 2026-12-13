@@ -26,6 +26,15 @@ use crate::execution::worker::{Capabilities, CreateIdempotency, Grant, WorkerKin
 pub trait LinkSource {
     fn capacity(&self, w: WorkerId) -> Option<CapacityNow>; // none before its first report since boot
     fn link(&self, w: WorkerId) -> Option<LinkView>; // none for the embedded worker, or with no session
+    fn runtimes(&self, w: WorkerId) -> Option<Vec<RuntimeSeen>>; // M3-A r1: its last inventory's; none before its first since boot
+}
+
+/// One runtime as a worker's link last saw it (M3-A r1): its `RuntimeCap`
+/// and the coverage its last inventory reported for that instance.
+#[derive(Clone, Debug)]
+pub struct RuntimeSeen {
+    pub cap: crate::execution::worker::RuntimeCap,
+    pub coverage: Coverage,
 }
 
 /// No link facts at all: what a view shows of a worker before M3-E's
@@ -38,6 +47,10 @@ impl LinkSource for NoLinks {
     }
 
     fn link(&self, _: WorkerId) -> Option<LinkView> {
+        None
+    }
+
+    fn runtimes(&self, _: WorkerId) -> Option<Vec<RuntimeSeen>> {
         None
     }
 }
@@ -139,18 +152,29 @@ pub fn worker_view(c: &Connection, w: WorkerId, links: &dyn LinkSource, now: &st
         }
     };
     let quarantined = state == WorkerState::Quarantined;
-    let runtimes = capabilities
-        .iter()
-        .flat_map(|x| &x.runtimes)
+    // Its last inventory's runtimes, from the link (M3-E); until it says,
+    // each RuntimeCap of its capabilities, its coverage what it can report.
+    let seen = links.runtimes(w).unwrap_or_else(|| {
+        capabilities
+            .iter()
+            .flat_map(|x| &x.runtimes)
+            .map(|cap| RuntimeSeen {
+                cap: cap.clone(),
+                coverage: if cap.coverage { Coverage::Complete } else { Coverage::Failed { why: "this runtime can't list every pane".into() } },
+            })
+            .collect()
+    });
+    let runtimes = seen
+        .into_iter()
         .map(|rt| RuntimeView {
-            instance: rt.instance.clone(),
-            boot: rt.boot.clone(),
+            instance: rt.cap.instance,
+            boot: rt.cap.boot,
             // Only the Api backend creates with Rex's key (§8.4, §22.2).
-            backend: match rt.create_idempotency {
+            backend: match rt.cap.create_idempotency {
                 CreateIdempotency::ServerLifetime => "api".into(),
                 CreateIdempotency::None => "cli".into(),
             },
-            coverage: if rt.coverage { Coverage::Complete } else { Coverage::Failed { why: "this runtime can't list every pane".into() } },
+            coverage: rt.coverage,
             quarantined,
         })
         .collect();

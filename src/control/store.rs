@@ -522,7 +522,7 @@ CREATE TRIGGER IF NOT EXISTS exec_changes_pool AFTER UPDATE OF description, proj
   INSERT INTO exec_changes(subject, revision, op, docket, at) VALUES ('pool:' || NEW.name, NEW.revision + 1, 'upsert', NULL, NEW.updated_at);
 END;
 CREATE TRIGGER IF NOT EXISTS exec_changes_pool_gone AFTER DELETE ON exec_pools BEGIN
-  INSERT INTO exec_changes(subject, revision, op, docket, at) VALUES ('pool:' || OLD.name, OLD.revision, 'remove', NULL, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+  INSERT INTO exec_changes(subject, revision, op, docket, at) VALUES ('pool:' || OLD.name, OLD.revision, 'remove', NULL, OLD.updated_at);
 END;
 
 CREATE TRIGGER IF NOT EXISTS exec_changes_docket AFTER INSERT ON entries
@@ -572,9 +572,22 @@ pub fn migrate_m3(c: &Connection, now: &str) -> Result<()> {
     let fk: bool = c.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
     if rebuild {
         c.execute_batch("PRAGMA foreign_keys = OFF")?;
+        let still: bool = c.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
+        if still {
+            bail!("foreign keys are still on: exec_attempts can't be rebuilt safely");
+        }
     }
+    // What's broken already, before the rebuild: only what it adds fails it.
+    let broken = |c: &Connection| -> Result<i64> {
+        let mut n = 0;
+        for table in ["exec_attempts", "exec_bindings"] {
+            n += c.query_row(&format!("SELECT COUNT(*) FROM pragma_foreign_key_check('{table}')"), [], |r| r.get::<_, i64>(0))?;
+        }
+        Ok(n)
+    };
     let out = (|| -> Result<()> {
         let tx = c.unchecked_transaction()?;
+        let broken_before = if rebuild { broken(&tx)? } else { 0 };
         if rebuild {
             rebuild_attempts(&tx)?;
         }
@@ -603,11 +616,9 @@ pub fn migrate_m3(c: &Connection, now: &str) -> Result<()> {
             tx.execute_batch(&format!("DROP TRIGGER IF EXISTS {name};\n{statement};"))?;
         }
         if rebuild {
-            for table in ["exec_attempts", "exec_bindings"] {
-                let bad: bool = tx.query_row(&format!("SELECT EXISTS (SELECT 1 FROM pragma_foreign_key_check('{table}'))"), [], |r| r.get(0))?;
-                if bad {
-                    bail!("rebuilding exec_attempts left {table} with a row whose parent is gone");
-                }
+            let after = broken(&tx)?;
+            if after > broken_before {
+                bail!("rebuilding exec_attempts would leave {} more row(s) whose parent is gone ({broken_before} before it): nothing was changed", after - broken_before);
             }
         }
         tx.commit()?;
@@ -620,20 +631,34 @@ pub fn migrate_m3(c: &Connection, now: &str) -> Result<()> {
 }
 
 /// SQLite can't change a CHECK in place: `exec_attempts` is made again
-/// with §5.2's statement (the widened CHECK), its rows copied across, and
+/// with §5.2's statement (the widened CHECK) and the columns migrations add
+/// to it (`M3_COLUMNS`), its rows copied across with their rowids, and
 /// §5.2's indexes on it made again. No `ALTER TABLE … RENAME`, which would
 /// quote the table's name in its statement: an upgraded store keeps the
-/// very statement a new one has.
+/// very statement a new one has. A column the old table has that neither
+/// names (a development build's) fails the rebuild, and so the upgrade,
+/// whole: nothing is dropped quietly. A later milestone's rebuild (M4's)
+/// lists its table's statement and migration columns the same way.
 fn rebuild_attempts(c: &Connection) -> Result<()> {
     let statement = |head: &str| -> Result<String> {
         SCHEMA.split(";\n").find(|st| st.lines().any(|l| l.trim_start().starts_with(head))).map(str::to_string).ok_or_else(|| anyhow!("§5.2 has no {head}"))
     };
-    let mut st = c.prepare("SELECT name FROM pragma_table_info('exec_attempts') ORDER BY cid")?;
-    let cols: Vec<String> = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-    let cols = cols.join(", ");
-    // Each row keeps its rowid, so it reads back in the order it was written.
-    c.execute_batch(&format!("CREATE TABLE exec_attempts_m3 AS SELECT rowid AS m3_rowid, {cols} FROM exec_attempts ORDER BY rowid; DROP TABLE exec_attempts;"))?;
+    let columns = |table: &str| -> Result<Vec<String>> {
+        let mut st = c.prepare("SELECT name FROM pragma_table_info(?1) ORDER BY cid")?;
+        Ok(st.query_map([table], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    };
+    let old = columns("exec_attempts")?;
+    c.execute_batch(&format!("CREATE TABLE exec_attempts_m3 AS SELECT rowid AS m3_rowid, {} FROM exec_attempts ORDER BY rowid; DROP TABLE exec_attempts;", old.join(", ")))?;
     c.execute_batch(&statement("CREATE TABLE IF NOT EXISTS exec_attempts (")?)?;
+    for (_, column) in M3_COLUMNS.iter().filter(|(t, _)| *t == "exec_attempts") {
+        c.execute_batch(&format!("ALTER TABLE exec_attempts ADD COLUMN {column}"))?;
+    }
+    let new = columns("exec_attempts")?;
+    let unknown: Vec<&String> = old.iter().filter(|x| !new.contains(x)).collect();
+    if !unknown.is_empty() {
+        bail!("exec_attempts has column(s) this build doesn't know, {unknown:?}: it isn't rebuilt, and nothing was changed");
+    }
+    let cols = old.join(", ");
     c.execute_batch(&format!("INSERT INTO exec_attempts (rowid, {cols}) SELECT m3_rowid, {cols} FROM exec_attempts_m3 ORDER BY m3_rowid; DROP TABLE exec_attempts_m3;"))?;
     for index in ["exec_attempts_active", "exec_attempts_writer", "exec_attempts_worker"] {
         c.execute_batch(&statement(&format!("CREATE {}INDEX IF NOT EXISTS {index} ", if index == "exec_attempts_worker" { "" } else { "UNIQUE " }))?)?;
@@ -1707,6 +1732,15 @@ pub fn held_on_block(c: &Connection, block: &str) -> Result<Vec<AttemptRef>> {
     )?;
     let rows = st.query_map([block], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
     rows.into_iter().map(|(r, n)| Ok(AttemptRef { run: id(&r, RunId)?, n })).collect()
+}
+
+/// Remove a host pool (§19.6), its change row's `at` the clock's `at`: a
+/// trigger can't read the clock, so its `updated_at` is set first (no
+/// change row: the pool trigger watches what a client shows) and
+/// `exec_changes_pool_gone` writes it. False when there's no such pool.
+pub fn delete_pool(c: &Connection, name: &str, at: &str) -> Result<bool> {
+    c.execute("UPDATE exec_pools SET updated_at = ?2 WHERE name = ?1", params![name, at])?;
+    Ok(c.execute("DELETE FROM exec_pools WHERE name = ?1", [name])? == 1)
 }
 
 /// The held attempts on a worker: what a revoke releases, since revoking
