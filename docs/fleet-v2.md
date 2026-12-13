@@ -2644,6 +2644,8 @@ All are written by the hub (`Who::Hub`, mark **witnessed**) in the same control 
 
 Ordering inside one transaction: `release` before `observed ended`, then the status `set` from `agents::release_as`. Order never depends on clock time.
 
+A3 writes nothing unless the run ends with it (R6). **(M1-F, lead)**
+
 **While the docket's pen is away (V2).** An edge's control rows always commit. The record entries it names that this hub can't sign now, because `Signer::sign` refuses with `pen_away`, go into `exec_record_outbox` (§5.2) in the same transaction, in the order above, instead of the record. That's the trigger, not an error. The status `set` from `agents::release_as` isn't queued: like `agents::settle` on a pen's return, the drain writes the release and the run's entries, never a status the docket may have moved past while its pen was away **[decided here]**. It covers every edge that ends an attempt or a run (A8, A12, A19, A19t, A21, A24, A25, A27, A28, A31n, R2) and the observations that follow evidence (A9, A22, A26, A31u, A33), so a stall or a pane closing while the pen is away still commits. An edge that starts an agent (A11, A23a) refuses instead, as `/exec` does (N1). The queue drains in order when the docket is writable here again (§5.4 #6), and each entry's `data` gains `queued_at`. An entry for a docket that never comes back stays queued, and `wh doctor` lists it by docket and age. It's never dropped silently.
 
 **Reported, not witnessed (M2).** When the worker isn't embedded, `observed run` entries that rest on its report carry `reported_by: {worker, label}` and name the signed receipt in `blobs`. **[decided here]** `record::mark` (`src/record/mod.rs:49`) gains one reader rule: an `observed` whose `data.reported_by` is set marks **said**. Older readers show it as witnessed. That's display only: `wh verify` is unaffected. Decided (§16 Q3).
@@ -3379,7 +3381,7 @@ M1-B adds the three store fixtures of §5.7. Nothing else is frozen here: a pack
 | --- | --- |
 | `accept.commit` (before the reply) | The run exists; replaying the request ID returns it; no runtime call yet |
 | `dispatch.commit` | Offer in the outbox; the worker gets it on boot |
-| `reserve.journal` (before `Reserved` is sent) | Reservation held; `Reserved` resent; no second reservation |
+| `reserve.journal` (before `Reserved` is sent) | Reservation held; `Reserved` resent; no second reservation. **M1 (one process, M1-F, lead):** the new boot declines the reservation (A3 `new_boot`), and the run is placed again on attempt 2, with one pane and nothing on the record. The M2 reading, where only the control plane dies, is the row as written. |
 | `launch.intent` (before the create call) | §8.6 row 2: `NotCreated` under complete coverage, then a new spawn |
 | `launch.created` (before the receipt is journaled) | §8.6 row 1: found by correlation, `Created`; no second pane |
 | `wrapper.registered` | The wrapper registers again; nothing launched twice |
@@ -3388,7 +3390,7 @@ M1-B adds the three store fixtures of §5.7. Nothing else is frozen here: a pack
 | `exec.admitting` (after the journal says `admitting`, before A11 commits) | The wrapper is alive and retries (`/activate`, then `/exec`): the idempotent admission commits A11 once. With the wrapper gone: `NotAdmitted`, A12. Never Starting forever (N1, N11) |
 | `exec.admitted` (after A11 commits, before `exec: started` and the 200) | The wrapper's retried `/exec` gets 200 at once (already Running for this binding); one `claim` on the record (N1, N11) |
 | `tracker.release` (before its commit) | Nothing was written; the grace runs again after the restart and releases once, with one `release` and one `run ended`. After the commit: `Settle` is resent from the outbox (N11) |
-| `admit.commit` (before the ack) | The lost-ack branch: duplicate, same cursor, no second `release` |
+| `admit.commit` (before the ack) | The lost-ack branch: duplicate, same cursor, no second `release`. **M1 (one process, M1-F, lead):** the new boot declines the reservation (A3 `new_boot`), and the run is placed again on attempt 2, with one pane and nothing on the record. The M2 reading, where only the control plane dies, is the row as written. |
 
 M2 packages and their T-IDs are in §15.2. J1 steps 1 to 4 run with two scratch hubs on stand-ins first (`WH_STATE`, `WH_SOCKET`, `WH_HTTP`, `WH_TAILNET` per hub, `scripts/fake-rex` per hub), then on the two real Macs, recorded as separate results ("passed with stand-ins" and "qualified on hardware", WH-FLEET §15).
 

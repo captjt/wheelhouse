@@ -268,7 +268,13 @@ pub fn apply(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &AttemptRow, 
         if let Some(via) = fx.via {
             d["via"] = Value::String(via.into());
         }
-        put(tx, s, entry("observed", d, receipt_digest.iter().map(|d| d.as_str().to_string()).collect()), true)?;
+        // An offer or a reservation voided (A3) stays off the record (§6.3)
+        // unless the run ends with it (R6): placed again (R4), nothing is
+        // written (M1-F, lead).
+        let off_record = step.edge == Edge::A3 && !(run.current_n == Some(a.n) && r.status == RunStatus::Ended);
+        if !off_record {
+            put(tx, s, entry("observed", d, receipt_digest.iter().map(|d| d.as_str().to_string()).collect()), true)?;
+        }
         // A docket made for a run that never started goes, the reason
         // first (as start.rs does). Only while its pen is here: a status
         // isn't queued (§6.2).
