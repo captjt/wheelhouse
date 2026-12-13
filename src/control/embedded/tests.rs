@@ -362,3 +362,53 @@ async fn with_no_bound_the_exec_fills_in_the_pane_and_the_run_binds() {
     assert_eq!((b.session.as_deref(), b.window.as_deref(), b.label.as_str()), (Some("session:wheelhouse"), Some("window:7"), acc.docket.as_str()));
     assert!(matches!(crate::control::dispatch::bound_now(core.store.conn(), acc.run).unwrap(), Some(crate::control::dispatch::Bound::Running { .. })));
 }
+
+/// M1-F finding (T05's `launch.created`, under load): the hub died after
+/// Rex made the pane and before the create's reply was journaled, and the
+/// wrapper had registered first, so no `Bound` ever comes. After the
+/// restart its exec came before the hub's mirror read the pane again: the
+/// exec has no session to fill in, the attempt runs with a binding that
+/// has none, and `bound_now` never answers. The start route (and its
+/// replay) waits out its 44 s and says 502 "wasn't running" for an agent
+/// that runs. Nothing fills the session in later, even once the mirror
+/// shows the pane.
+#[tokio::test]
+#[ignore = "M1-F finding: an exec before the mirror shows its pane leaves a running attempt with no session, and the start route never answers 200"]
+async fn an_exec_before_the_mirror_shows_the_pane_still_binds() {
+    use crate::control::admit::tests::last_bind;
+    let mut core = crate::control::admit::tests::core();
+    let acc = crate::control::accept::submit_in(&mut core, &submission(crate::control::admit::tests::spec_a(), REQ)).unwrap();
+    crate::control::dispatch::place(&mut core, acc.run).unwrap();
+    let me = AttemptRef { run: acc.run, n: 1 };
+    let offer = cs::attempt(core.store.conn(), me).unwrap().unwrap().offer_id.unwrap();
+    send(&mut core, me, &[EventBody::Reserved { offer, workspace: None }]);
+    crate::control::dispatch::drive(&mut core).unwrap();
+    send(&mut core, me, &[EventBody::Prepared { cwd: "/Users/you/git/api".into(), head: None }]);
+    let bind = last_bind(&core, me);
+    send(&mut core, me, &[EventBody::Registered { binding: bind.binding, block: "block:91".into() }]);
+    let act = commands(&core).into_iter().find_map(|c| if let Command::Activate(a) = c.body { Some(a) } else { None }).expect("activated at its registration");
+    // The mirror hasn't read the pane yet (the hub just started).
+    let x = ExecStart {
+        control: cs::control_id(core.store.conn()).unwrap(),
+        attempt: me,
+        binding: bind.binding,
+        generation: 1,
+        activation: act.activation,
+        session: String::new(),
+        block: "block:91".into(),
+    };
+    let shared = Shared::new(core);
+    assert_eq!(HubAdmit(shared.clone()).started(&x), Admission::Admitted);
+    // Then it does.
+    let mut p = crate::mirror::Pane::new("session:wheelhouse", "block:91");
+    p.window_id = Some("window:7".into());
+    shared.lock().mirror.panes.insert("block:91".into(), p);
+    let core = shared.lock();
+    assert_eq!(cs::attempt(core.store.conn(), me).unwrap().unwrap().phase, AttemptPhase::Running);
+    let b = cs::binding_of(core.store.conn(), me).unwrap().unwrap();
+    assert!(
+        matches!(crate::control::dispatch::bound_now(core.store.conn(), acc.run).unwrap(), Some(crate::control::dispatch::Bound::Running { .. })),
+        "the attempt runs, but its binding has no session ({:?}), so the start route never answers",
+        b.session
+    );
+}

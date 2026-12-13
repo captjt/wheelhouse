@@ -896,7 +896,6 @@ impl StartHub {
         let world = serde_json::json!({ "home": dir.join("home"), "exec_argv": true, "host_id": "host-p01", "instance_id": "rex-boot-1",
             "sessions": [{ "session_id": "session:wheelhouse", "label": "wheelhouse", "windows": [] }] });
         std::fs::write(dir.join("rex.json"), world.to_string()).unwrap();
-        std::fs::write(dir.join("hc.json"), r#"{"terminals": [], "sent": [], "keys": [], "focused": [], "restarts": 0, "n": 0, "machines": []}"#).unwrap();
         std::fs::write(dir.join("settings.json"), "{}").unwrap();
         let scripts = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts");
         let log = std::fs::File::create(dir.join("hub.log")).unwrap();
@@ -920,8 +919,7 @@ impl StartHub {
             .env("WH_RUNTIME", "rex")
             .env("WH_REX", scripts.join("fake-rex"))
             .env("WH_WORLD", dir.join("rex.json"))
-            .env("WH_HC", scripts.join("fake-hc"))
-            .env("WH_HC_WORLD", dir.join("hc.json"))
+            .env("WH_HC", "/usr/bin/false")
             .env("WH_HERDR_APP", "/usr/bin/true")
             .env("WH_REVIEW_CONFIG", dir.join("none.lua"))
             .env("WH_BUILD_CONFIG", dir.join("none.lua"))
