@@ -916,10 +916,10 @@ fn withdraw_one(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, me: AttemptRef,
     }
     let fx = if stopping {
         let why = a.reason.filter(|r| *r == ReasonCode::CanceledByController).unwrap_or(ReasonCode::CanceledByOwner);
-        Effects { end: Some(admit::End::new(Outcome::Canceled, why)), ..Default::default() }
+        Effects { end: Some(admit::End::new(Outcome::Canceled, why)), at: Some(at.to_string()), ..Default::default() }
     } else {
         let end = admit::End { retryable: true, counted: false, ..admit::End::new(Outcome::NotStarted, ReasonCode::Withdrawn) };
-        Effects { end: Some(end), queue: Some((ReasonCode::Withdrawn, format!("Waiting · taken back from {label}, {why}"))), ..Default::default() }
+        Effects { end: Some(end), queue: Some((ReasonCode::Withdrawn, format!("Waiting · taken back from {label}, {why}"))), at: Some(at.to_string()), ..Default::default() }
     };
     admit::apply(tx, s, &r, &a, step, fx)?;
     say!("runs: {}.{} was taken back from {label}, {why}{}", r.alias(), a.n, if stopping { ", and ended canceled" } else { "" });

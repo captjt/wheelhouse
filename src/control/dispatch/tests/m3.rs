@@ -797,3 +797,44 @@ fn capacity_waits_are_written_once_while_their_code_moves() {
         assert!(writes <= 1, "{}: its wait was rewritten as its code moved: revisions {revs:?}, codes {:?}", r.short(), codes.get(r));
     }
 }
+
+/// S7: one clock (§18.14). A run's `queued_at` is the hub's clock's at
+/// accept, so aging follows a `FakeClock`; a decline admitted from a worker
+/// ends its attempt at the clock's time, so row 0's ten minutes follow it
+/// too. (At `35b5e4a` both were the system clock's: an advanced FakeClock
+/// moved neither.)
+#[test]
+fn aging_and_row_0_follow_the_hubs_clock() {
+    let mut core = at::core();
+    let clock = Arc::new(crate::clock::FakeClock::at("2030-01-01T00:00:00.000Z"));
+    core.clock = clock.clone();
+    let mbp = host(&mut core, 0xa3, "mbp", 4, &["acme/api"]);
+    let mini = host(&mut core, 0xb4, "mini", 4, &["acme/api"]);
+    let mut spec = git("acme/api", auto());
+    spec.priority = crate::execution::spec::Priority::Normal;
+    let run = queued(&mut core, spec, "d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7");
+    assert_eq!(run_of(&core, run).queued_at.as_deref(), Some("2030-01-01T00:00:00.000Z"));
+    clock.advance(11 * 60_000);
+    let f = facts(&core);
+    let (_, demand) = snapshot_on(core.store.conn(), &f, &Settings::now()).unwrap();
+    assert_eq!(demand.iter().find(|d| d.run == run).unwrap().waited_ms, 11 * 60_000, "aging on the hub's clock");
+    // mbp declines it: its attempt ends at the clock's time, and row 0 keeps mbp out for 10 min of it.
+    core.store.conn().execute("UPDATE exec_workers SET state = 'draining' WHERE worker_id = ?1", [mini.hex()]).unwrap();
+    place(&mut core, run).unwrap();
+    let a = cs::attempt(core.store.conn(), AttemptRef { run, n: 1 }).unwrap().unwrap();
+    assert_eq!(a.worker_id, Some(mbp));
+    core.store.conn().execute("UPDATE exec_workers SET state = 'active' WHERE worker_id = ?1", [mini.hex()]).unwrap();
+    let decline = EventBody::Declined { offer: a.offer_id.unwrap(), reason: ReasonCode::DiskLow, permanent: false };
+    admit::batch(&mut core, &Principal::Worker { worker: mbp, enrollment: 1 }, &[at::event(a.attempt_ref(), 1, &decline)]).unwrap();
+    let ended = cs::attempt(core.store.conn(), a.attempt_ref()).unwrap().unwrap();
+    assert_eq!(ended.ended_at.as_deref(), Some("2030-01-01T00:11:00.000Z"));
+    clock.advance(9 * 60_000);
+    let declined = |core: &Core| {
+        let f = facts(core);
+        let (_, demand) = snapshot_on(core.store.conn(), &f, &Settings::now()).unwrap();
+        demand.into_iter().find(|d| d.run == run).unwrap().declined
+    };
+    assert_eq!(declined(&core).iter().map(|d| (d.worker, d.ago_ms)).collect::<Vec<_>>(), [(mbp, 9 * 60_000)]);
+    clock.advance(60_000);
+    assert_eq!(declined(&core)[0].ago_ms, 10 * 60_000, "row 0 lets mbp go at 10 min of the hub's clock");
+}

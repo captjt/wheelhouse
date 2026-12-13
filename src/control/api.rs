@@ -583,6 +583,8 @@ fn command(shared: &Shared, d: &dyn Dispatch, run: &str, cmd: &CommandBody) -> s
     // A27's stop proof is the mirror's (the pane shown gone), read under the
     // same lock as the commit, so nothing moves between.
     let gone = (cmd.action == Action::Resolve).then(|| shown_gone(&core, run)).flatten();
+    // R5's new place and aging start on the hub's clock (§18.14).
+    let now = core.clock.wall();
     let res = core.commit(&[Who::Hub], |tx, s| {
         let r = checked(tx.conn(), run, cmd)?;
         let r = match r {
@@ -593,7 +595,7 @@ fn command(shared: &Shared, d: &dyn Dispatch, run: &str, cmd: &CommandBody) -> s
         let wake = match cmd.action {
             Action::MarkLost => mark_lost(tx, s, &r, current, cmd).map(|_| None)?,
             Action::Resolve => resolve(tx, s, &r, current, cmd, gone).map(|_| None)?,
-            Action::Retry => Some(retry(tx, s, &r, current, cmd)?),
+            Action::Retry => Some(retry(tx, s, &r, current, cmd, &now)?),
             Action::Cancel => unreachable!("taken above"),
         };
         let body = answer(tx.conn(), r.run_id)?;
@@ -804,7 +806,7 @@ fn resolve(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, r: &RunRow, current:
 /// attempt when `supersede` is set: the run is queued again for a new
 /// attempt, with `run retried` on the record. The dispatcher places it
 /// once this commits (its `wake`).
-fn retry(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, r: &RunRow, current: Option<AttemptRow>, cmd: &CommandBody) -> Result<RunId> {
+fn retry(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, r: &RunRow, current: Option<AttemptRow>, cmd: &CommandBody, now: &str) -> Result<RunId> {
     let by = s.owner().to_string();
     let mut r = r.clone();
     if let Some(a) = current.filter(|a| a.phase != AttemptPhase::Ended) {
@@ -858,7 +860,7 @@ fn retry(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, r: &RunRow, current: O
         return Err(refused_on(ErrorCode::RoleBusy, format!("{inst} is {}'s now: cancel it first.", other.alias()), &r));
     }
     let c = tx.conn();
-    let at = crate::time::now_ms();
+    let at = now.to_string();
     let mut next = r.clone();
     next.status = rs.to;
     next.outcome = rs.outcome;

@@ -72,6 +72,9 @@ pub struct Effects {
     /// The queue reason R4 writes when it requeues the run (A3w's
     /// `withdrawn`, M3r1 notes: the edge that requeues writes the reason).
     pub queue: Option<(ReasonCode, String)>,
+    /// The edge's time, the hub's clock's (§18.14): its `ended_at`, which
+    /// row 0 reads, and its rows' `updated_at`. None: the system clock.
+    pub at: Option<String>,
 }
 
 /// What `apply` committed.
@@ -91,7 +94,7 @@ pub struct Applied {
 /// here, so the caller's transaction refuses (`/exec`'s 409, N1). Any other
 /// edge's entries wait in `exec_record_outbox` while the pen is away (V2).
 pub fn apply(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &AttemptRow, step: Step, fx: Effects) -> Result<Applied> {
-    let at = crate::time::now_ms();
+    let at = fx.at.clone().unwrap_or_else(crate::time::now_ms);
     let c = tx.conn();
     let me = a.attempt_ref();
     let binding = cs::binding_of(c, me)?;
@@ -591,6 +594,7 @@ pub fn conflict_key(s: &Stream) -> String {
 pub fn batch(core: &mut Core, principal: &Principal, events: &[WireEvent]) -> Result<Batch> {
     let tag = principal.tag();
     let Principal::Worker { worker, .. } = *principal else { bail!("providers come with M2") };
+    let at = core.clock.wall();
     let (out, _) = core.commit(&[Who::Hub, Who::Owner], |tx, s| {
         let mut out = Batch::default();
         let mut stopped: Vec<String> = Vec::new();
@@ -676,7 +680,7 @@ pub fn batch(core: &mut Core, principal: &Principal, events: &[WireEvent]) -> Re
             // Nothing in a worker's event fails the batch, only the
             // database: what fails on it is refused, and its part of the
             // transaction undone (B-2).
-            let (disposition, reason, entry) = match tx.savepoint(|tx| admit_one(tx, s, worker, ev)) {
+            let (disposition, reason, entry) = match tx.savepoint(|tx| admit_one(tx, s, worker, ev, &at)) {
                 Ok(x) => x,
                 Err(e) if from_the_database(&e) => return Err(e),
                 Err(e) => {
@@ -767,7 +771,7 @@ fn refused(r: ReasonCode) -> Result<One> {
 }
 
 /// One event in its place: its checks, its edge, and what follows it.
-fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, worker: WorkerId, ev: &WireEvent) -> Result<One> {
+fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, worker: WorkerId, ev: &WireEvent, at: &str) -> Result<One> {
     if !ev.digest_matches() {
         return refused(ReasonCode::Other);
     }
@@ -815,7 +819,7 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, worker: WorkerId, ev: &WireEve
     let binding = cs::binding_of(c, me)?;
     let binds = cs::binds_of(c, me)?;
     // The facts a guard reads, and the checks the guards don't make (§4.2's Guard column).
-    let mut fx = Effects::default();
+    let mut fx = Effects { at: Some(at.to_string()), ..Default::default() };
     let event = match &body {
         EventBody::Reserved { offer, .. } | EventBody::Declined { offer, .. } if a.offer_id != Some(*offer) => return refused(ReasonCode::IdentityConflict),
         EventBody::Reserved { .. } => Event::Reserved,

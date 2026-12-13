@@ -107,7 +107,10 @@ pub fn submit_with(core: &mut Core, sub: &Submission, placing: &Placing) -> std:
     {
         say!("runs: the control key isn't ready: {e:#}");
     }
-    let res = core.commit(&[Who::Hub, Who::Owner], |tx, s| accept(tx, s, sub, placing, &spec_bytes, &spec_digest, &policy));
+    // The time a run is accepted and queued (`queued_at`, aging's start) is
+    // the hub's clock's (§18.14).
+    let at = core.clock.wall();
+    let res = core.commit(&[Who::Hub, Who::Owner], |tx, s| accept(tx, s, sub, placing, &spec_bytes, &spec_digest, &policy, &at));
     match res {
         Ok((a, _)) => Ok(a),
         Err(e) => match e.downcast::<Refused>() {
@@ -132,6 +135,7 @@ fn refuse_on(code: ErrorCode, message: impl Into<String>, docket: &str) -> anyho
     Refused(api).into()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn accept(
     tx: &mut Tx<'_>,
     s: &mut Signer<'_>,
@@ -140,6 +144,7 @@ fn accept(
     spec_bytes: &str,
     spec_digest: &crate::execution::ids::Digest,
     policy: &str,
+    at: &str,
 ) -> Result<Accepted> {
     let c = tx.conn();
     // 1. The request ID: a replay, or a conflict.
@@ -178,7 +183,7 @@ fn accept(
 
     // 3. The docket: checked inside the transaction, or opened for the run.
     let run_id = RunId(cs::new_id());
-    let at = crate::time::now_ms();
+    let at = at.to_string();
     let (docket, made) = match &sub.spec.target {
         Target::Docket { docket } => {
             check_docket(tx, s, docket)?;
