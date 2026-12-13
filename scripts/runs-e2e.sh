@@ -3,8 +3,18 @@
 # on stand-ins (scripts/runs-lib.sh), driven through its owner API and the
 # `wh` CLI. Each step names what it proves.
 #
-# - T04: 100 identical submits at once make one run; 100 different submits
-#   on 100 dockets make one run each, with no row lost or doubled.
+# - `wh start` through the dispatcher and the real wrapper to one claim;
+#   `wh run ls` and `show`; the timeline's run lines.
+# - `wh run cancel`, keeping the pane and closing it (T12 in Rex).
+# - A create whose reply was lost, settled by the wrapper's registration.
+# - A stall (a second hub, its create's outcome never learned): quarantined
+#   by the sweep and shown in `wh attention`; `wh run mark-lost`, then
+#   `wh run retry`, which runs.
+# - T04 (last, on a hub of its own): 100 identical submits at once make one
+#   run; 100 different submits on 100 dockets make one run each, with no row
+#   lost or doubled.
+# The pen refused while a run starts is the fleet suite's (p6, two Macs),
+# and a share ending its runs is the team suite's.
 #
 #   scripts/runs-e2e.sh           # exits non-zero on the first failure
 #   KEEP=1 scripts/runs-e2e.sh    # keep the scratch folder to look at
@@ -40,6 +50,23 @@ hub_setup "$d" "$port"
 hub_serve "$d" "$wh" || fail "the hub didn't start: $(tail -5 "$d/hub.log")"
 hub_linked "$d" || fail "the worker's link didn't register"
 
+# ---- the stall, on a hub of its own: it takes a few minutes --------------------------
+
+# Its create's reply is lost, nothing runs in its pane, and Rex is read
+# only in part, so nothing can settle it: Unknown, then, past the shortest
+# stall Settings allow (60 s), one reconciliation that finds only doubt,
+# then quarantine at the next sweep (they're a minute apart).
+b=$t/stall
+hub_setup "$b" $((port + 1))
+echo '{"execution": {"unknown_stall": 60}}' >"$b/settings.json"
+world "$b" '.exec_argv = false | .play_wrapper = false | .open_reply = "lost" | .fail_view = true'
+hub_serve "$b" "$wh" || fail "the stall's hub didn't start: $(tail -5 "$b/hub.log")"
+hub_linked "$b" || fail "the stall's worker didn't register"
+as_hub "$b" "$wh" run start -C "$b/home/code/api" "Stall me" >"$t/stall-start" 2>&1 || fail "wh run start: $(cat "$t/stall-start")"
+STALL=$(awk '{print $1; exit}' "$t/stall-start")
+stall_cleanup() { [ -f "$b/pid" ] && hub_cleanup "$b"; }
+trap 'stall_cleanup; [ -f "$t/t04/pid" ] && hub_cleanup "$t/t04"; cleanup' EXIT
+
 # A run request (§3.2) for a folder on this Mac, on a docket or a new one.
 run_request() { # request-id [docket]
   jq -nc --arg r "$1" --arg dk "${2:-}" --arg path "$d/home/code/api" '{v: 1, request_id: $r, spec: {v: 1,
@@ -53,7 +80,115 @@ submit() { # body out
     -X POST -d "$1" "$(hub_base "$d")/api/v1/runs" >"$2.status" 2>"$2.err" || true
 }
 
+# ---- wh start through the dispatcher, the wrapper and the stand-in ----------------------
+
+# Each run's alias, from `wh run ls --all`, by its docket.
+alias_on() { as_hub "$d" "$wh" run ls --all 2>/dev/null | awk -v d="$1" '!f && $1 ~ "^"d"/r" {print $1; f = 1}'; }
+run_row() { db "$d" "SELECT r.origin || ' ' || r.status || ' ' || COALESCE(r.outcome, '-') || ' ' || a.kind || ' ' || a.phase FROM exec_runs r JOIN exec_attempts a ON a.run_id = r.run_id AND a.n = r.current_n WHERE r.docket = '$1'"; }
+claude_in() { jq -e --arg b "$1" '[.sessions[].windows[].blocks[] | select(.block_id == $b and .process == "claude")] | length == 1' "$d/rex.json" >/dev/null; }
+block_of() { db "$d" "SELECT b.block FROM exec_bindings b JOIN exec_runs r ON r.run_id = b.run_id WHERE r.docket = '$1' ORDER BY b.created_at DESC LIMIT 1"; }
+
+step "wh start goes through the dispatcher and the real wrapper to one claim"
+c0=$(creates "$d")
+as_hub "$d" "$wh" start -C "$d/home/code/api" "Fix the login bug" >"$t/start1" 2>&1 || fail "wh start: $(cat "$t/start1")"
+D1=$(db "$d" "SELECT docket FROM exec_runs ORDER BY created_at DESC LIMIT 1")
+until_s "$D1's run runs" 30 sh -c "[ \"\$(sqlite3 '$d/state/wheelhouse.db' \"SELECT a.phase FROM exec_runs r JOIN exec_attempts a ON a.run_id = r.run_id AND a.n = r.current_n WHERE r.docket = '$D1'\")\" = running ]" || fail "$D1: $(run_row "$D1")"
+[ "$(run_row "$D1")" = "start running - embedded running" ] || fail "$D1's run: $(run_row "$D1")"
+B1=$(block_of "$D1")
+until_s "the stand-in runs in $B1" 30 claude_in "$B1" || fail "no stand-in in $B1: $(panes "$d")"
+[ "$(creates "$d")" = $((c0 + 1)) ] || fail "panes made: $(($(creates "$d") - c0))"
+[ "$(count_kind "$d" "$D1" claim)" = 1 ] || fail "claims on $D1: $(count_kind "$d" "$D1" claim)"
+[ "$(jdb "$d" "SELECT count(*) FROM wj_activations a JOIN wj_launches l ON l.binding_id = a.binding_id WHERE l.block = '$B1' AND a.exec = 'started'")" = 1 ] || fail "the wrapper's exec isn't started in the journal"
+R1=$(alias_on "$D1")
+[ -n "$R1" ] || fail "wh run ls --all doesn't list $D1's run: $(as_hub "$d" "$wh" run ls --all 2>&1)"
+# Into a file, then read: grep -q leaving early would fail the pipe (pipefail).
+as_hub "$d" "$wh" run ls >"$t/ls1" 2>&1 || fail "wh run ls: $(cat "$t/ls1")"
+grep -q "^$R1 .*running" "$t/ls1" || fail "wh run ls: $(cat "$t/ls1")"
+as_hub "$d" "$wh" run show "$R1" >"$t/show1" 2>&1 || fail "wh run show: $(cat "$t/show1")"
+grep -q "^$R1  running" "$t/show1" && grep -q "$R1.1  running on this-mac" "$t/show1" || fail "wh run show $R1: $(cat "$t/show1")"
+ok "$R1 runs on its embedded attempt in $B1, the stand-in exec'd by the real wrapper; one pane, one claim; listed and shown running"
+
+step "wh run cancel --keep-pane: the run ends canceled at once, and its agent keeps its pane"
+as_hub "$d" "$wh" run cancel "$R1" --keep-pane >"$t/cancel1" 2>&1 || fail "wh run cancel --keep-pane: $(cat "$t/cancel1")"
+[ "$(run_row "$D1")" = "start ended canceled embedded ended" ] || fail "$R1: $(run_row "$D1")"
+sleep 1
+claude_in "$B1" || fail "$B1 closed, or its agent gone, though the pane was kept: $(panes "$d")"
+[ "$(count_kind "$d" "$D1" release)" = 1 ] && [ "$(count_run "$d" "$D1" ended)" = 1 ] || fail "$D1: releases $(count_kind "$d" "$D1" release), run ended $(count_run "$d" "$D1" ended)"
+ok "$R1 ended canceled in its own commit; $B1 still runs its agent; one release, one run ended"
+
+step "wh run cancel: the pane closes, and the run ends canceled once"
+as_hub "$d" "$wh" start -C "$d/home/code/web" "Tidy the styles" >"$t/start2" 2>&1 || fail "wh start: $(cat "$t/start2")"
+D2=$(db "$d" "SELECT docket FROM exec_runs ORDER BY created_at DESC LIMIT 1")
+B2=$(block_of "$D2")
+until_s "the stand-in runs in $B2" 30 claude_in "$B2" || fail "no stand-in in $B2: $(panes "$d")"
+R2=$(alias_on "$D2")
+as_hub "$d" "$wh" run cancel "$R2" >"$t/cancel2" 2>&1 || fail "wh run cancel: $(cat "$t/cancel2")"
+until_s "$B2 closes" 30 sh -c "! jq -e --arg b '$B2' '[.sessions[].windows[].blocks[] | select(.block_id == \$b)] | length > 0' '$d/rex.json'" || fail "$B2 is still open: $(panes "$d")"
+until_s "$R2 ends" 30 sh -c "[ \"\$(sqlite3 '$d/state/wheelhouse.db' \"SELECT status FROM exec_runs WHERE docket = '$D2'\")\" = ended ]" || fail "$R2: $(run_row "$D2")"
+[ "$(run_row "$D2")" = "start ended canceled embedded ended" ] || fail "$R2: $(run_row "$D2")"
+[ "$(count_run "$d" "$D2" ended)" = 1 ] && [ "$(count_kind "$d" "$D2" claim)" = 1 ] && [ "$(count_kind "$d" "$D2" release)" = 1 ] ||
+  fail "$D2: run ended $(count_run "$d" "$D2" ended), claims $(count_kind "$d" "$D2" claim), releases $(count_kind "$d" "$D2" release)"
+ok "$R2 stopped, its pane closed by the worker, and the tracker ended it canceled: one claim, one release, one run ended"
+
+step "the timeline says each run's milestones"
+as_hub "$d" "$wh" show "$D1" >"$t/show-d1" 2>&1 || fail "wh show $D1: $(cat "$t/show-d1")"
+for line in "Run $R1 requested" "Run $R1 cancel requested, by you" "Run $R1 ended: canceled"; do
+  grep -qF "$line" "$t/show-d1" || fail "wh show $D1 doesn't say \"$line\": $(cat "$t/show-d1")"
+done
+ok "$D1's record shows: Run $R1 requested; cancel requested, by you; ended: canceled"
+
+step "a create whose reply was lost is settled by the wrapper's registration"
+world "$d" '.drop_create_reply = true'
+c0=$(creates "$d")
+as_hub "$d" "$wh" start -C "$d/home/code/api" "Lost reply" >"$t/start3" 2>&1 || true
+world "$d" 'del(.drop_create_reply)'
+D3=$(db "$d" "SELECT docket FROM exec_runs ORDER BY created_at DESC LIMIT 1")
+until_s "$D3's run runs" 30 sh -c "[ \"\$(sqlite3 '$d/state/wheelhouse.db' \"SELECT a.phase FROM exec_runs r JOIN exec_attempts a ON a.run_id = r.run_id AND a.n = r.current_n WHERE r.docket = '$D3'\")\" = running ]" || fail "$D3: $(run_row "$D3") ($(cat "$t/start3"))"
+B3=$(block_of "$D3")
+until_s "the stand-in runs in $B3" 30 claude_in "$B3" || fail "no stand-in in $B3: $(panes "$d")"
+[ "$(creates "$d")" = $((c0 + 1)) ] || fail "panes made: $(($(creates "$d") - c0)), not one"
+[ "$(count_kind "$d" "$D3" claim)" = 1 ] || fail "claims on $D3: $(count_kind "$d" "$D3" claim)"
+[ "$(jdb "$d" "SELECT count(*) FROM wj_launches l JOIN wj_activations a ON a.binding_id = l.binding_id WHERE l.block = '$B3'")" = 1 ] || fail "$B3's launch isn't the registered one"
+ok "Rex made $B3 and lost its reply; its wrapper's registration identified it: running, one pane, one claim"
+
+# ---- the stall, on its own hub ----------------------------------------------------------
+
+step "a stall is quarantined by the sweep and shown in wh attention"
+sdb() { sqlite3 "$b/state/wheelhouse.db" "$1"; }
+until_s "$STALL is quarantined" 240 sh -c "[ \"\$(sqlite3 '$b/state/wheelhouse.db' 'SELECT phase FROM exec_attempts WHERE n = 1')\" = quarantined ]" ||
+  fail "$STALL: $(sdb "SELECT phase, reason FROM exec_attempts")"
+[ "$(sdb "SELECT reason FROM exec_attempts WHERE n = 1")" = stalled ] || fail "$STALL's reason: $(sdb "SELECT reason FROM exec_attempts")"
+as_hub "$b" "$wh" attention >"$t/attention" 2>&1 || true
+grep -q "quarantined $STALL.1 stalled" "$t/attention" && grep -qF "wh run mark-lost $STALL" "$t/attention" || fail "wh attention: $(cat "$t/attention")"
+ok "$STALL.1 quarantined (stalled); wh attention shows it with what to do"
+
+step "wh run mark-lost ends it lost; wh run retry runs it again"
+as_hub "$b" "$wh" run mark-lost "$STALL" --reason "the suite: its pane never ran" >"$t/lost" 2>&1 || fail "wh run mark-lost: $(cat "$t/lost")"
+grep -q "$STALL ended: lost" "$t/lost" || fail "wh run mark-lost said: $(cat "$t/lost")"
+as_hub "$b" "$wh" attention >"$t/attention2" 2>&1 || true
+grep -q "Nothing needs your attention" "$t/attention2" || fail "wh attention after the mark-lost: $(cat "$t/attention2")"
+# Rex answers again, and its new panes run the played wrapper.
+world "$b" 'del(.open_reply) | del(.fail_view) | del(.play_wrapper)'
+as_hub "$b" "$wh" run retry "$STALL" >"$t/retry" 2>&1 || fail "wh run retry: $(cat "$t/retry")"
+until_s "attempt 2 runs" 60 sh -c "[ \"\$(sqlite3 '$b/state/wheelhouse.db' 'SELECT phase FROM exec_attempts WHERE n = 2')\" = running ]" ||
+  fail "$STALL after the retry: $(sdb "SELECT n, phase, outcome FROM exec_attempts")"
+SD=$(sdb "SELECT docket FROM exec_runs")
+[ "$(sdb "SELECT group_concat(n || ':' || phase || ':' || COALESCE(outcome, '-'), ' ') FROM (SELECT * FROM exec_attempts ORDER BY n)")" = "1:ended:lost 2:running:-" ] || fail "attempts: $(sdb "SELECT n, phase, outcome FROM exec_attempts")"
+[ "$(count_run "$b" "$SD" retried)" = 1 ] && [ "$(count_kind "$b" "$SD" claim)" = 1 ] || fail "$SD: retried $(count_run "$b" "$SD" retried), claims $(count_kind "$b" "$SD" claim)"
+as_hub "$b" "$wh" run show "$STALL" >"$t/show-stall" 2>&1 || true
+grep -q "$STALL.2  running" "$t/show-stall" || fail "wh run show: $(cat "$t/show-stall")"
+ok "$STALL ended lost on your word; retried, attempt 2 runs, with one claim"
+
 # ---- T04 ------------------------------------------------------------------------------
+
+# T04 last, on a fresh hub of its own: its 101 runs never start, and their
+# panes all close together at the register deadline (120 s), which would
+# crowd the other steps' hub.
+hub_cleanup "$d"
+d=$t/t04
+hub_setup "$d" $((port + 2))
+hub_serve "$d" "$wh" || fail "T04's hub didn't start: $(tail -5 "$d/hub.log")"
+hub_linked "$d" || fail "T04's worker didn't register"
 
 step "T04: 100 identical submits at once make one run"
 # The panes these runs open stay empty: nothing runs in them, and nothing
