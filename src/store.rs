@@ -65,9 +65,13 @@ pub struct Store {
     /// PR (hundreds, most finished long ago) was most of what that cost.
     /// `put_review_pr` writes through.
     review: std::sync::Mutex<Option<ReviewRows>>,
-    /// Notified after each commit (docs/fleet-v2.md §21.7): the change
-    /// feed's long poll arms itself on it before it reads (§21.4).
+    /// Notified after a commit that wrote a change row (docs/fleet-v2.md
+    /// §21.7): the change feed's long poll arms itself on it before it
+    /// reads (§21.4).
     changed: std::sync::Arc<tokio::sync::Notify>,
+    /// The newest change `seq` `changed` was notified for: a commit that
+    /// wrote none wakes nobody (review r1's nit).
+    notified_seq: std::sync::atomic::AtomicI64,
 }
 
 /// Review's PRs by (repo, number, key): the order the table is read in.
@@ -461,6 +465,13 @@ fn last_of(conn: &Connection, docket: &str) -> Result<Option<(i64, [u8; 32], Str
     let prev = chain::parse_chain(&c).context("a stored chain value isn't hex")?;
     let writer = if kind == crate::record::fold::PEN { pen.unwrap_or(node) } else { node };
     Ok(Some((seq, prev, writer)))
+}
+
+/// A docket's head as the change feed names it (§21.1): the journal number
+/// of the entry `last_of` reads as its last (its seq when it has none), the
+/// number its change row carries.
+pub(crate) fn head_of(conn: &Connection, docket: &str) -> Result<Option<i64>> {
+    Ok(conn.prepare_cached("SELECT COALESCE(journal, seq) FROM entries WHERE docket = ?1 ORDER BY seq DESC LIMIT 1")?.query_row(params![docket], |r| r.get(0)).optional()?)
 }
 
 /// Why `node` may not write `docket` next, held by `writer`.
@@ -879,6 +890,7 @@ impl Store {
             readers: std::sync::Arc::new(Readers { path: Some(path.to_path_buf()), idle: Default::default() }),
             review: Default::default(),
             changed: Default::default(),
+            notified_seq: Default::default(),
         })
     }
 
@@ -895,6 +907,7 @@ impl Store {
             readers: std::sync::Arc::new(Readers { path: None, idle: Default::default() }),
             review: Default::default(),
             changed: Default::default(),
+            notified_seq: Default::default(),
         })
     }
 
@@ -904,8 +917,17 @@ impl Store {
         &self.own
     }
 
+    /// After a commit: `changed` is notified when the newest change `seq`
+    /// moved (`sqlite_sequence`, which only grows), and not otherwise.
+    fn notify_changed(&self) {
+        let seq: i64 = self.conn.query_row("SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'exec_changes'), 0)", [], |r| r.get(0)).unwrap_or(0);
+        if self.notified_seq.swap(seq, std::sync::atomic::Ordering::SeqCst) != seq {
+            self.changed.notify_waiters();
+        }
+    }
+
     /// Notified after each commit of a write, an ordered insert or a
-    /// docket's drop (docs/fleet-v2.md §21.7). A waiter arms itself
+    /// docket's drop that wrote a change row (docs/fleet-v2.md §21.7). A waiter arms itself
     /// (`notified()`, then `enable()`) before it reads, since a notice sent
     /// before it armed never reaches it (§21.4).
     #[allow(dead_code)] // The feed's long poll (M3-D) waits on it.
@@ -1036,7 +1058,7 @@ impl Store {
         tx.execute("DELETE FROM dockets WHERE id = ?1", params![docket])?;
         tx.commit()?;
         self.forget_parsed();
-        self.changed.notify_waiters();
+        self.notify_changed();
         Ok(())
     }
 
@@ -1346,7 +1368,7 @@ impl Store {
         for json in states {
             self.parsed_put(&json);
         }
-        self.changed.notify_waiters();
+        self.notify_changed();
         Ok(out)
     }
 
@@ -1398,7 +1420,7 @@ impl Store {
         if let Some(json) = wrote {
             self.parsed_put(&json);
         }
-        self.changed.notify_waiters();
+        self.notify_changed();
         Ok(())
     }
 
@@ -1551,7 +1573,7 @@ impl Store {
         for json in &wrote {
             self.parsed_put(json);
         }
-        self.changed.notify_waiters();
+        self.notify_changed();
         Ok(Batch { taken, stopped })
     }
 
@@ -2099,24 +2121,27 @@ mod tests {
         assert_eq!(hints(&batched).len(), recs.len() + 1);
     }
 
-    /// `Store::changed` is notified after a write commits, so the feed's
-    /// long poll, armed before it reads, wakes (§21.4); nothing notifies
-    /// for a write that rolled back.
+    /// `Store::changed` is notified after a commit that wrote a change row,
+    /// so the feed's long poll, armed before it reads, wakes (§21.4); never
+    /// for a write that rolled back, nor for a commit that wrote none
+    /// (review r1's nit: the long poll doesn't wake for nothing).
     #[tokio::test]
-    async fn a_commit_notifies_changed() {
+    async fn a_commit_notifies_changed_when_it_wrote_a_change() {
         let mut s = Store::in_memory().unwrap();
         let changed = s.changed();
         let armed = changed.notified();
         tokio::pin!(armed);
         armed.as_mut().enable();
         let failed: Result<()> = s.write(|tx| {
-            tx.conn().execute("INSERT INTO meta (k, v) VALUES ('x', '1')", [])?;
+            tx.conn().execute("INSERT INTO exec_pools (name, generation, created_at, updated_at) VALUES ('mac', 1, 'x', 'x')", [])?;
             bail!("rolled back")
         });
         assert!(failed.is_err());
         assert!(tokio::time::timeout(std::time::Duration::from_millis(50), armed.as_mut()).await.is_err(), "nothing committed");
         s.write(|tx| Ok(tx.conn().execute("INSERT INTO meta (k, v) VALUES ('x', '1')", []).map(drop)?)).unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(1), armed).await.expect("notified after the commit");
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(50), armed.as_mut()).await.is_err(), "a commit with no change row");
+        s.write(|tx| Ok(tx.conn().execute("INSERT INTO exec_pools (name, generation, created_at, updated_at) VALUES ('mac', 1, 'x', 'x')", []).map(drop)?)).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), armed).await.expect("notified after the commit that wrote one");
     }
 
     /// The same entries give the same store, through a batch or one at a

@@ -773,3 +773,19 @@ fn a_column_the_rebuild_doesnt_know_fails_it_whole() {
     let made: i64 = c.query_row("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('exec_changes', 'exec_attempts_m3')", [], |r| r.get(0)).unwrap();
     assert_eq!(made, 0, "nothing of M3's left");
 }
+
+/// Review r1's nit: a priority or queue stage this build doesn't know (a
+/// newer build's, read after a rollback) reads as none, never an error.
+#[test]
+fn an_unknown_priority_or_stage_reads_as_none() {
+    let s = store();
+    let c = s.conn();
+    run_on(c, rid(1), "D-1", None).unwrap();
+    c.execute(
+        "UPDATE exec_runs SET priority = 'urgent', queue_code = 'no_capacity', queue_text = 't', queue_since = ?2, queue_stage = 'warp' WHERE run_id = ?1",
+        params![rid(1).hex(), AT],
+    )
+    .unwrap();
+    let r = run(c, rid(1)).unwrap().unwrap();
+    assert_eq!((r.priority, r.queue.as_ref().map(|q| (q.code, q.stage))), (None, Some((ReasonCode::NoCapacity, None))));
+}

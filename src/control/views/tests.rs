@@ -1,6 +1,7 @@
 use super::*;
 use crate::execution::ids::{AttemptRef, Id128, OfferId};
 use crate::execution::transition::AttemptKind;
+use rusqlite::params;
 
 const AT: &str = "2026-12-13T10:00:00.000Z";
 const NOW: &str = "2026-12-13T10:00:01.200Z";
@@ -277,7 +278,9 @@ fn a_run_object_is_its_state_and_whats_permitted() {
     assert!(run_object(c, rid(2)).unwrap().is_none());
 }
 
-/// The docket hint: its newest entry and its status.
+/// The docket hint (§21.1, as `m3/feed.json` gives it): its head is the
+/// journal number of the docket's last entry, the number its change row
+/// carries as its revision (review r1's nit), and its status.
 #[test]
 fn a_docket_hint_names_its_head_and_status() {
     let s = crate::store::Store::in_memory().unwrap();
@@ -286,5 +289,9 @@ fn a_docket_hint_names_its_head_and_status() {
     c.execute("INSERT INTO entries (docket, node, seq, id, chain, kind, at, keyid, envelope) VALUES ('D-1', '', 1, 'sha256:aa', '', 'open', ?1, 'k', '{}')", [AT]).unwrap();
     c.execute("INSERT INTO entries (docket, node, seq, id, chain, kind, at, keyid, envelope) VALUES ('D-1', '', 2, 'sha256:bb', '', 'note', ?1, 'k', '{}')", [AT]).unwrap();
     c.execute("INSERT INTO dockets (id, n, state) VALUES ('D-1', 1, '{\"status\":\"in_progress\"}')", []).unwrap();
-    assert_eq!(docket_hint(c, "D-1").unwrap().unwrap(), serde_json::json!({ "docket": "D-1", "head": "sha256:bb", "status": "in_progress" }));
+    let journal: i64 = c.query_row("SELECT COALESCE(journal, seq) FROM entries WHERE docket = 'D-1' AND seq = 2", [], |r| r.get(0)).unwrap();
+    let hint = docket_hint(c, "D-1").unwrap().unwrap();
+    assert_eq!(hint, serde_json::json!({ "docket": "D-1", "head": journal, "status": "in_progress" }));
+    let revision: i64 = c.query_row("SELECT revision FROM exec_changes WHERE subject = 'docket:D-1' ORDER BY seq DESC LIMIT 1", [], |r| r.get(0)).unwrap();
+    assert_eq!(hint["head"], revision, "the change row's revision");
 }

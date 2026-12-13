@@ -791,6 +791,22 @@ fn parse_opt<T: DeserializeOwned>(s: Option<String>) -> Result<Option<T>> {
     s.map(|x| parse(&x)).transpose()
 }
 
+/// An M3 column's word this build may not know (a newer build's, read
+/// after a rollback): none, said once per word, never an error (review r1).
+fn lenient<T: DeserializeOwned>(column: &str, s: Option<String>) -> Option<T> {
+    static SAID: std::sync::Mutex<Option<std::collections::BTreeSet<String>>> = std::sync::Mutex::new(None);
+    let word = s?;
+    match parse(&word) {
+        Ok(v) => Some(v),
+        Err(_) => {
+            if SAID.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(format!("{column}={word}")) {
+                say!("runs: exec_runs.{column} {word:?} isn't one this build knows: read as none");
+            }
+            None
+        }
+    }
+}
+
 fn id<T>(s: &str, make: impl FnOnce(Id128) -> T) -> Result<T> {
     Ok(make(Id128::parse(s).map_err(|e| anyhow!("{s:?}: {e}"))?))
 }
@@ -1055,7 +1071,9 @@ struct RawRun {
 impl RawRun {
     fn read(self) -> Result<RunRow> {
         let queue = match (self.queue_code, self.queue_text, self.queue_since) {
-            (Some(code), text, since) => Some(Queue { code: parse(&code)?, text: text.unwrap_or_default(), since: since.unwrap_or_default(), stage: parse_opt(self.queue_stage)? }),
+            (Some(code), text, since) => {
+                Some(Queue { code: parse(&code)?, text: text.unwrap_or_default(), since: since.unwrap_or_default(), stage: lenient("queue_stage", self.queue_stage) })
+            }
             _ => None,
         };
         Ok(RunRow {
@@ -1082,7 +1100,7 @@ impl RawRun {
             created_at: self.created_at,
             updated_at: self.updated_at,
             project: self.project,
-            priority: parse_opt(self.priority)?,
+            priority: lenient("priority", self.priority),
             queue_seq: self.queue_seq.map(|n| n as u64),
             queued_at: self.queued_at,
             origin_worker: self.origin_worker.map(|w| id(&w, WorkerId)).transpose()?,

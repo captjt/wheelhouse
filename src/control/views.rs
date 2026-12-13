@@ -9,7 +9,7 @@
 //! implements it on `worker_api::Links` (r2-N6).
 
 use anyhow::{Context, Result, anyhow};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
 
 use crate::control::store as cs;
@@ -311,11 +311,12 @@ fn provider_pools(c: &Connection) -> Result<Vec<PoolView>> {
 // ---- dockets ------------------------------------------------------------------------------
 
 /// The `docket:<D-n>` subject's object (§21.1): a hint, `{docket, head,
-/// status}`, where `head` is its newest entry's id; clients read the docket
-/// as they do today. None for a docket with no entry here.
+/// status}`, where `head` is the journal number of its last entry, as the
+/// store reads it (`store::head_of`), the revision its change row carries;
+/// clients read the docket as they do today. None for a docket with no
+/// entry here.
 pub fn docket_hint(c: &Connection, docket: &str) -> Result<Option<serde_json::Value>> {
-    let head: Option<String> = c.query_row("SELECT id FROM entries WHERE docket = ?1 ORDER BY seq DESC LIMIT 1", params![docket], |r| r.get(0)).optional()?;
-    let Some(head) = head else { return Ok(None) };
+    let Some(head) = crate::store::head_of(c, docket)? else { return Ok(None) };
     let state: Option<String> = c.query_row("SELECT state FROM dockets WHERE id = ?1", [docket], |r| r.get(0)).optional()?;
     let status = state.and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()).map(|v| v["status"].clone()).unwrap_or(serde_json::Value::Null);
     Ok(Some(serde_json::json!({ "docket": docket, "head": head, "status": status })))

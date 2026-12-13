@@ -4601,7 +4601,7 @@ A change names a **subject** and, when served, carries the subject's current obj
 | `worker:<id>` | `WorkerView` (§23.2) | `exec_workers` (insert; `state`, `grant_json`, `label`, `enrollment`, `key`, `capabilities`, `obs_quality`, `minor`); **`exec_attempts` and `exec_allocations` of the attempts it holds** (its `charged` and `attempts`, r2-N3) | revoked |
 | `provider:<id>` (M5) | `ProviderView` (§23.2) | `exec_providers` (insert; `state`, `grant_json`, `label`, `enrollment`, `pools`) | revoked |
 | `pool:<name>` | `PoolView` (§19.6) | `exec_pools` (insert, update, delete); **a member's `state` or `grant_json` change, for each pool in its grant before or after** (its `members`, r2-N3) | deleted |
-| `docket:<D-n>` | `{docket, head, status}`: a hint; clients read the docket as today | `entries` (insert), except bulk imports (§21.7) | never |
+| `docket:<D-n>` | `{docket, head, status}`: a hint, `head` the journal number of its last entry, its change row's revision (M3-A r1); clients read the docket as today | `entries` (insert), except bulk imports (§21.7) | never |
 | `effect:<id>` (M4) | `EffectView` (§25.3) | `exec_effects` (insert; `revision`) | never |
 | `lineage:<name>` (M4) | `LineageView` (§28.4) | `exec_lineages` (insert; `revision`) | never |
 
@@ -4847,7 +4847,7 @@ END;
 
 **Writers keep nothing in mind.** `exec_runs.revision` still moves on every committed change to the run row itself (§3.1, `put_run`, `src/control/store.rs:695`); every other change row comes from the triggers above. M2-A's freshness sweep (`worker_api.rs`) writes `exec_workers.obs_quality` on a transition (current, stale, unreachable) and never on a heartbeat, so 50 workers' exchanges don't flood the feed; it already writes `exec_attempts.obs_quality`, which the attempt trigger covers.
 
-`Store::write` (`src/store.rs`) notifies a `tokio::sync::Notify`, `Store::changed`, after each commit; the long poll arms itself on it (§21.4). **The paths that commit without `Store::write` notify it too (r2 notes):** `Store::insert_ordered` (`src/store.rs:1223`, one entry from a peer), `Store::insert_ordered_batch` (`:1292`, a peer's strand) and `Store::drop_docket` (`:901`). The migrations at open run before anything listens, so they don't. The entries trigger runs inside `Tx::append_folded`'s transaction, so a record entry and its hint commit together. `exec_changes` is **Local** (§5.6): "Change rows for clients' cursors; rebuilt as a new epoch if lost".
+`Store::write` (`src/store.rs`) notifies a `tokio::sync::Notify`, `Store::changed`, after each commit that wrote a change row (the newest `seq` in `sqlite_sequence` moved, M3-A r1), so a long poll never wakes for nothing; the long poll arms itself on it (§21.4). **The paths that commit without `Store::write` notify it too (r2 notes):** `Store::insert_ordered` (`src/store.rs:1223`, one entry from a peer), `Store::insert_ordered_batch` (`:1292`, a peer's strand) and `Store::drop_docket` (`:901`). The migrations at open run before anything listens, so they don't. The entries trigger runs inside `Tx::append_folded`'s transaction, so a record entry and its hint commit together. `exec_changes` is **Local** (§5.6): "Change rows for clients' cursors; rebuilt as a new epoch if lost".
 
 ### 21.8 What clients do
 
