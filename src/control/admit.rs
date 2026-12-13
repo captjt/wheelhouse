@@ -331,7 +331,15 @@ pub fn apply(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &AttemptRow, 
             && a.kind.dispatched()
             && let Some(w) = a.worker_id
         {
-            let body = Command::Settle(wire::Settle { attempt: me, outcome: end.outcome, reason: end.reason, workspace: None });
+            // A pane that outlives its attempt (a new session in it, `wh leave`,
+            // `wh join` elsewhere, a cancel that keeps it) still has the person's
+            // terminal in the workspace: the worker keeps it `retained`, then
+            // sweeps it after 7 days (§18.11, M3-I's line). A cancel that closes
+            // the pane ends from Stopping, and releases it.
+            let keeps_pane = matches!(end.reason, ReasonCode::NewSession | ReasonCode::Left | ReasonCode::JoinedElsewhere)
+                || (matches!(end.reason, ReasonCode::CanceledByOwner | ReasonCode::CanceledByController) && a.phase != AttemptPhase::Stopping);
+            let workspace = keeps_pane.then_some(wire::WorkspaceDisposition::Retained);
+            let body = Command::Settle(wire::Settle { attempt: me, outcome: end.outcome, reason: end.reason, workspace });
             cs::outbox_push(tx.conn(), &cs::worker_principal(w), Lane::Run, Some(me), Some(next.revision), body, &at)?;
         }
     }

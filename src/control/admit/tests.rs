@@ -939,3 +939,32 @@ fn a_resend_below_the_floor_is_acked_and_admits_nothing() {
     let kept: i64 = core.store.conn().query_row("SELECT COUNT(*) FROM exec_events WHERE principal = ?1 AND stream = 'principal' AND seq <= 3", [p.tag()], |r| r.get(0)).unwrap();
     assert_eq!(kept, 0, "nothing stored for the resend");
 }
+
+/// §18.11 (M3-I's line): the tracker's `Settle` says `retained` when the
+/// pane outlives its attempt (a new session in it, `wh leave`, `wh join`
+/// elsewhere, a cancel that keeps it), and released (none) when the pane
+/// went with it.
+#[test]
+fn a_settle_keeps_the_workspace_while_its_pane_outlives_the_attempt() {
+    let settle_of = |core: &Core, me: AttemptRef| -> Option<wire::WorkspaceDisposition> {
+        cs::outbox_of(core.store.conn(), me).unwrap().into_iter().find_map(|c| if let Command::Settle(s) = c.body { Some(s.workspace) } else { None }).expect("a Settle")
+    };
+    for (n, why, want) in [
+        (1u8, ReasonCode::NewSession, Some(wire::WorkspaceDisposition::Retained)),
+        (2, ReasonCode::Left, Some(wire::WorkspaceDisposition::Retained)),
+        (3, ReasonCode::JoinedElsewhere, Some(wire::WorkspaceDisposition::Retained)),
+        (4, ReasonCode::PaneClosed, None),
+    ] {
+        let mut core = core();
+        let block = format!("block:k{n}");
+        let (acc, me, _) = running(&mut core, &format!("{n:02x}").repeat(16), &block);
+        core.commit(&[Who::Hub], |tx, s| crate::control::agent_tx::release_only(tx, s, &acc.docket, &block, "gone", crate::control::agent_tx::TrackerEnd { why, receipts: None })).unwrap();
+        assert_eq!(settle_of(&core, me), want, "{why:?}");
+    }
+    // A cancel that keeps the pane: retained.
+    let mut core = core();
+    let (acc, me, _) = running(&mut core, "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c", "block:k5");
+    let shared = crate::hub::Shared::new(core);
+    crate::control::dispatch::cancel(&shared, &crate::control::dispatch::Submitter::Owner, acc.run, crate::control::dispatch::Cancel::plain(crate::control::dispatch::Pane::Keep, None)).unwrap();
+    assert_eq!(settle_of(&shared.lock(), me), Some(wire::WorkspaceDisposition::Retained));
+}
