@@ -1172,6 +1172,15 @@ pub(crate) async fn send_to(shared: &Shared, id: String, mut req: SendReq, via: 
             return Err(fail(StatusCode::BAD_REQUEST, why));
         }
     }
+    // An agent another Mac's worker drives: typed by that worker, by its
+    // binding, only once it's ready, and never kept for later (M2-D).
+    let remote = crate::control::bindings::remote_on(&shared.lock(), &id, req.block.as_deref()).map_err(|e| fail(StatusCode::CONFLICT, e))?;
+    if let Some(b) = remote {
+        if req.steer {
+            return Err(fail(StatusCode::CONFLICT, "An agent on another Mac takes messages between turns only: send it without steering."));
+        }
+        return crate::control::bindings::send(shared, &b, &text, req.nonce.as_deref()).await.map(Json).map_err(|(s, m)| fail(s, m));
+    }
     let (session, block, app, agent_session, steer) = {
         let mut core = shared.lock();
         let (s, b) = pane_of(&core, &id, req.block.as_deref())?;
@@ -1301,6 +1310,9 @@ struct ComposeReq {
     images: Vec<crate::images::Ref>,
 }
 
+/// The composer's key for a remote agent's target: its binding (M2-D).
+const REMOTE: &str = "binding:";
+
 /// Map typing/delivery errors: `MaybeTyped` and `PastedNoEnter` return 409
 /// Conflict (never 500) so no client retries a prompt that may already be in the pane.
 fn submit_err(e: anyhow::Error) -> (StatusCode, Json<Value>) {
@@ -1388,16 +1400,36 @@ async fn run_command_with(shared: &Shared, id: String, cmd: crate::compose::Comm
                         Some((a.agent.block.clone(), names, shown))
                     })
                     .collect();
+                // Agents another Mac's worker drives for it: by binding (M2-D).
+                let mut here = here;
+                for (b, run) in crate::control::bindings::remote_agents(core.store.conn(), &id).map_err(internal)? {
+                    let app = run.spec().map(|s| crate::control::store::word(&s.agent.app)).unwrap_or_default();
+                    let role = (run.role_kind != crate::execution::spec::RoleKind::Agent).then(|| crate::control::store::word(&run.role_kind));
+                    let names = crate::compose::names(&[&b.label], role.as_deref(), &app);
+                    let shown = format!("{} ({})", names.first().map(|n| format!("@{n}")).unwrap_or_default(), crate::mirror::app_name(&app));
+                    here.push((format!("{REMOTE}{}", b.binding_id), names, shown));
+                }
                 crate::compose::targets(&to, &here).map_err(conflict)?.into_iter().map(|(b, _, shown)| (b.clone(), shown.clone())).collect()
             };
             // Over the limit with its images' paths: refused below, before anything is kept.
             let here = with_images(shared, &id, &text, &images);
             let mut sent = Vec::new();
             for (block, shown) in targets {
+                // A remote agent, by its binding: typed by its worker (M2-D).
+                let remote = block.strip_prefix(REMOTE).and_then(|b| crate::execution::ids::BindingId::parse(b).ok());
                 // An agent on another machine can't open a path on this Mac: its images are named.
-                let elsewhere = !images.is_empty() && crate::hosts::elsewhere(&shared.lock(), &block).is_some();
+                let elsewhere = !images.is_empty() && (remote.is_some() || crate::hosts::elsewhere(&shared.lock(), &block).is_some());
                 let text = if elsewhere { crate::images::with_block(&text, &crate::images::block_elsewhere(&images)) } else { here.clone() };
-                let r = send_to(shared, id.clone(), SendReq { text, queue: true, block: Some(block), steer: false, nonce: None }, None).await;
+                let r = match remote {
+                    Some(b) => {
+                        let row = crate::control::store::binding(shared.lock().store.conn(), b).ok().flatten();
+                        match row {
+                            Some(row) => crate::control::bindings::send(shared, &row, &text, None).await.map(Json).map_err(|(s, m)| fail(s, m)),
+                            None => Err(fail(StatusCode::CONFLICT, "that agent's pane is gone")),
+                        }
+                    }
+                    None => send_to(shared, id.clone(), SendReq { text, queue: true, block: Some(block), steer: false, nonce: None }, None).await,
+                };
                 sent.push(match r {
                     Ok(Json(v)) => json!({ "to": shown, "ok": true, "queued": v["queued"].is_number() }),
                     Err((_, Json(e))) => json!({ "to": shown, "ok": false, "error": e["error"] }),

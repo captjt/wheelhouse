@@ -574,6 +574,53 @@ pub async fn settled(shared: &Shared, id: DeliveryId, wait: Duration) -> Result<
     }
 }
 
+// ---- a docket's Chat and the composer ----------------------------------------------------
+
+/// How long a message to a remote agent from a docket's Chat or the
+/// composer's `@agent` may wait for the agent to be ready. Never queued
+/// for later: past this it's refused, and nothing was typed.
+pub const SEND_WAIT_MS: u64 = 10_000;
+
+/// A refusal's reason in words.
+fn refused_words(r: &crate::execution::input::InputReadiness, screen: &[String]) -> String {
+    use crate::execution::input::InputReadiness as R;
+    match r {
+        R::Busy => "Its agent is in a turn. Send it again when the turn ends. Nothing was typed.".into(),
+        R::Dialog { title, .. } => format!("Its agent is waiting on a prompt ({title}). Answer that first. Nothing was typed."),
+        R::SignIn => "Its agent wants you to sign in, in its pane. Nothing was typed.".into(),
+        R::Draft => "Someone typed in its box and didn't send it. Look at the pane first. Nothing was typed.".into(),
+        R::Ready | R::Unknown => match screen.first() {
+            Some(why) if screen.len() == 1 => format!("{why} Nothing was typed."),
+            _ => "Wheelhouse can't tell whether its agent is ready for a message, so nothing was typed. Look at the pane.".into(),
+        },
+    }
+}
+
+/// A message to the agent of remote binding `b` from a docket's Chat or the
+/// composer: delivered by its worker (`nonce`, the app's mark, makes a
+/// second send of it a replay), waited for, and said as the docket's own
+/// send says it. 409: nothing typed. 502: it may have gone in, and it
+/// blocks more typing into that pane until it's resolved (T11).
+pub async fn send(shared: &Shared, b: &BindingRow, text: &str, nonce: Option<&str>) -> std::result::Result<Value, (StatusCode, String)> {
+    let id = nonce.and_then(|n| DeliveryId::parse(n).ok()).unwrap_or_else(|| DeliveryId(cs::new_id()));
+    let req = DeliveryRequest { delivery_id: id, generation: b.generation, kind: DeliveryKind::Message, text: text.to_string(), wait_ms: SEND_WAIT_MS };
+    let q = deliver(shared, b.binding_id, &req).map_err(|e| (StatusCode::from_u16(e.code.status()).unwrap_or(StatusCode::CONFLICT), e.message))?;
+    let (state, d) = if q.state == "queued" {
+        settled(shared, id, Duration::from_millis(SEND_WAIT_MS) + Duration::from_secs(5)).await.map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, format!("{e:#}")))?
+    } else {
+        (q.state, q.disposition)
+    };
+    let maybe = |why: &str| (StatusCode::BAD_GATEWAY, format!("{why}. It may have gone in: look at the pane. More messages to it wait until you resolve this one."));
+    match (state.as_str(), d.as_ref().map(first_of)) {
+        ("delivered", _) => Ok(json!({ "ok": true, "delivery": id, "binding": b.binding_id })),
+        ("refused", Some(DeliveryDisposition::Refused { readiness, screen })) => Err((StatusCode::CONFLICT, refused_words(readiness, screen))),
+        ("stale", _) => Err((StatusCode::CONFLICT, "That agent moved on: a new session, or its pane closed. Nothing was typed.".into())),
+        ("resolved", _) => Err((StatusCode::CONFLICT, "That message was resolved already.".into())),
+        (_, Some(DeliveryDisposition::Uncertain { why })) => Err(maybe(why.trim_end_matches('.'))),
+        _ => Err(maybe("Its Mac hasn't said whether it went in")),
+    }
+}
+
 // ---- answers -------------------------------------------------------------------------------
 
 /// What an answer came to (§9.2): `confirmed`, `stale`, `unavailable` or
@@ -814,5 +861,7 @@ async fn answer_post(State(shared): State<Shared>, Path(binding): Path<String>, 
     }
 }
 
+#[cfg(test)]
+mod t11;
 #[cfg(test)]
 pub(crate) mod tests;
