@@ -247,10 +247,12 @@ fn the_feed_drops_an_old_prefix_and_keeps_its_newest() {
     change_rows(c, &[old, old, old, old, young, old, old, young, young, young]);
     let first = seqs(c)[0];
     assert_eq!(changes_floor(c).unwrap(), 0);
-    assert_eq!(changes_batch(c, now, 7 * DAY, 0, BATCH).unwrap(), 4);
+    assert!(changes_batch(c, now, 7 * DAY, 0, BATCH).is_err(), "it never empties the feed (review r1, N1)");
+    assert_eq!(seqs(c).len(), 10);
+    assert_eq!(changes_batch(c, now, 7 * DAY, 1, BATCH).unwrap(), 4);
     assert_eq!(seqs(c).len(), 6);
     assert_eq!(changes_floor(c).unwrap(), (first + 3) as u64, "the lowest kept − 1");
-    assert_eq!(changes_batch(c, now, 7 * DAY, 0, BATCH).unwrap(), 0, "the young row holds the old ones after it");
+    assert_eq!(changes_batch(c, now, 7 * DAY, 1, BATCH).unwrap(), 0, "the young row holds the old ones after it");
 
     // All old: the newest 3 stay, the rest go 2 at a time.
     change_rows(c, &[old; 10]);
@@ -483,4 +485,114 @@ fn t08_shuffled_duplicated_or_omitted_events_never_ack_across_a_hole_or_a_floor(
         assert_eq!(admitted.len(), made.len(), "seed {seed}: every event admitted once");
         assert!(stream_floor(core.store.conn(), &tag, "principal").unwrap() > 0, "seed {seed}: compaction dropped some");
     }
+}
+
+// ---- review r1 ----------------------------------------------------------------------------
+
+/// N4 (review r1): `exec_attempts_ended` is made at every open, after
+/// `migrate_m3` (which may rebuild `exec_attempts` without it), and
+/// finding Ended attempts reads it. It's partial: a query of another phase
+/// never reads it (a full one took the attention list's query off
+/// `exec_attempts_active`, which `control::api`'s E4 test caught).
+#[test]
+fn compaction_has_its_index_after_every_open() {
+    let s = crate::store::Store::in_memory().unwrap();
+    let c = s.conn();
+    let has =
+        |c: &Connection| -> bool { c.query_row("SELECT EXISTS (SELECT 1 FROM pragma_index_list('exec_attempts') WHERE name = 'exec_attempts_ended')", [], |r| r.get(0)).unwrap() };
+    assert!(has(c));
+    c.execute_batch("DROP INDEX exec_attempts_ended").unwrap();
+    migrate(c).unwrap();
+    assert!(has(c), "made again");
+    let doc = include_str!("../../../docs/fleet-v2.md");
+    assert!(doc.contains("CREATE INDEX IF NOT EXISTS exec_attempts_ended ON exec_attempts(ended_at) WHERE phase = 'ended';"), "§21.6 names it as `migrate` makes it");
+    let plan: Vec<String> = {
+        let mut st = c.prepare("EXPLAIN QUERY PLAN SELECT run_id FROM exec_attempts a WHERE a.phase = 'ended' AND a.ended_at < '2026-12-01' AND a.held = 0").unwrap();
+        st.query_map([], |r| r.get::<_, String>(3)).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+    };
+    assert!(plan.iter().any(|p| p.contains("exec_attempts_ended")), "{plan:?}");
+    let other: Vec<String> = {
+        let mut st = c.prepare("EXPLAIN QUERY PLAN SELECT run_id FROM exec_attempts WHERE phase = 'quarantined'").unwrap();
+        st.query_map([], |r| r.get::<_, String>(3)).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+    };
+    assert!(!other.iter().any(|p| p.contains("exec_attempts_ended")), "{other:?}");
+}
+
+/// N4 (review r1): a batch holds to 2 MiB of event bytes as well as its
+/// rows, whether it tombstones or drops; a batch's first row always goes,
+/// however large; a pass goes on until a batch finds nothing.
+#[tokio::test]
+async fn a_batch_holds_to_its_bytes_too() {
+    let mib = "x".repeat(1 << 20);
+    let s = crate::store::Store::in_memory().unwrap();
+    let c = s.conn();
+    let now = "2026-12-13T00:00:00.000Z";
+    // Acked 10 days ago: past events_keep, short of events_drop.
+    let p = "worker:0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c";
+    for seq in 1..=3 {
+        stored(c, p, "principal", seq, &mib, "2026-12-03T00:00:00.000Z");
+    }
+    let mut got = Vec::new();
+    loop {
+        let e = events_batch(c, now, &keep(), BATCH).unwrap();
+        if e == Events::default() {
+            break;
+        }
+        got.push(e.tombstoned);
+    }
+    assert_eq!(got, [2, 1], "1 MiB + 1 MiB, then the third");
+    // Acked 40 days ago: dropped, two then one, the floor following.
+    let q = "worker:0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d";
+    for seq in 1..=3 {
+        stored(c, q, "principal", seq, &mib, "2026-11-01T00:00:00.000Z");
+    }
+    let mut floors = Vec::new();
+    loop {
+        let e = events_batch(c, now, &keep(), BATCH).unwrap();
+        if e == Events::default() {
+            break;
+        }
+        floors.push((e.dropped, stream_floor(c, q, "principal").unwrap()));
+    }
+    assert_eq!(floors, [(2, 2), (1, 3)]);
+    // One event larger than the whole budget still goes.
+    let r = "worker:0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e";
+    stored(c, r, "principal", 1, &"y".repeat(3 << 20), "2026-12-03T00:00:00.000Z");
+    assert_eq!(events_batch(c, now, &keep(), BATCH).unwrap(), Events { tombstoned: 1, dropped: 0 });
+
+    // Through a pass: every batch, until one finds nothing.
+    let mut core = crate::hub::test_core();
+    core.clock = std::sync::Arc::new(FakeClock::at(now));
+    for seq in 1..=5 {
+        stored(core.store.conn(), p, "principal", seq, &mib, "2026-12-03T00:00:00.000Z");
+    }
+    let shared = crate::hub::Shared::new(core);
+    assert_eq!(pass(&shared, &keep()).await.unwrap(), Pass { changes: 0, tombstoned: 5, dropped: 0 });
+}
+
+/// N5 (review r1): every resend found at or below a floor is counted, for
+/// compaction's hourly line and `wh doctor`; one above it isn't.
+#[test]
+fn a_resend_below_the_floor_is_counted() {
+    let s = crate::store::Store::in_memory().unwrap();
+    let c = s.conn();
+    let p = "worker:0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f";
+    for seq in 1..=3 {
+        stored(c, p, "principal", seq, "{}", "2026-11-01T00:00:00.000Z");
+    }
+    events_batch(c, "2026-12-13T00:00:00.000Z", &keep(), BATCH).unwrap();
+    // Other tests may count at the same time: this checks only that its own two were.
+    let before = below_floor_seen();
+    assert!(below_floor(c, p, "principal", 2).unwrap());
+    assert!(below_floor(c, p, "principal", 3).unwrap());
+    assert!(below_floor_seen() >= before + 2);
+    assert!(!below_floor(c, p, "principal", 4).unwrap());
+    assert!(!below_floor(c, "worker:nobody", "principal", 1).unwrap());
+
+    assert_eq!(summary(&Pass::default(), 0), None, "a quiet hour says nothing");
+    assert_eq!(
+        summary(&Pass::default(), 2).as_deref(),
+        Some("compaction: 0 change rows, 0 events kept as their digests, 0 events dropped; 2 resends at or below a floor acknowledged")
+    );
+    assert!(summary(&Pass { changes: 0, tombstoned: 3, dropped: 0 }, 0).unwrap().contains("3 events kept as their digests"));
 }

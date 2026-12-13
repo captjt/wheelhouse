@@ -4689,6 +4689,7 @@ pub struct ChangesPage {
 ### 21.5 Feed compaction and epochs
 
 - **Floor.** `control::compact::changes`, hourly, deletes `exec_changes` rows older than `execution.changes_keep` (7 days) but always keeps the newest 100,000, in batches of 5,000 per transaction under the lock. It writes meta `exec.changes_floor` = the lowest kept `seq` − 1. A cursor below it gets 410.
+- **What goes, exactly (M3-D r1).** Only a prefix by `seq`: a row's age is its `at` (the subject's `updated_at`, or an entry's `at`, when the trigger wrote it), so an old row after a young one waits, and the floor says exactly what's gone. A row whose `at` is older than its writing (an observation's flip keeps its attempt's `updated_at`) may go sooner than 7 days after it was written: never a silent hole, at worst an earlier 410. At least the newest row always stays, and the feed's `MAX(seq)` is read as never below the floor, so a snapshot's cursor is never one that's already 410.
 - **Epoch.** Meta `exec.changes_epoch`, 16 random hex digits, made by the migration. Every older cursor gets 410 once it changes. A new epoch never reuses an old one's sequence within one store: `seq` is `AUTOINCREMENT`.
 - **A restored store rotates it (M3r1-S14).** At its first open the hub writes a random `exec.store_instance` (32 hex) into `meta` and a copy into `<WH_STATE>/store-instance`, a file beside the database, outside it. At every open, `Store::open` compares them: a database copied from a backup brings an old `store_instance` that doesn't match the file (or there's no file), so the hub makes a new epoch, a new `store_instance` in both places, and raises `exec.authority` (WH-FLEET §13), before serving anything. And `wh store restore <backup>` (the CLI is M3-F's, `Store::restore_from` M3-A's), run with the hub stopped, copies the backup into place and does the same explicitly, saying so.
 - **What the check sees, and what it can't (M3-A r1).** A store older than M3 copied over an M3 store (no `exec.store_instance`, the file present) rotates too. `restore_from` copies the backup beside the store, checks it (`meta` and `entries`, SQLite's `quick_check`) and rotates the copy before anything is replaced; then the live store and its `-wal` and `-shm` move aside as `wheelhouse.db.before-restore`, and it says when the copy's `exec.control_id` differs. A whole-folder restore (Time Machine, `cp -R` of `WH_STATE`) brings the file with it, so it can't be told from a restart: `wh store restore` is the supported path, and after a folder restore the owner runs `wh store rotate` (M3-F), which rotates the epoch and raises the authority as a restore does.
@@ -4705,6 +4706,14 @@ pub struct ChangesPage {
 ```sql
 ALTER TABLE exec_cursors ADD COLUMN floor INTEGER NOT NULL DEFAULT 0;  -- events at or below it were dropped (§21.6)
 ```
+
+**Batches and their cost (M3-D r1).** Each batch holds to 5,000 rows and 2 MiB of event bytes (its first row always goes, however large), in its own transaction under the lock, which is let go between batches. Ended attempts are found by an index of their own, made at every open right after `migrate_m3`, partial so no query of another phase reads it (the attention list keeps `exec_attempts_active`):
+
+```sql
+CREATE INDEX IF NOT EXISTS exec_attempts_ended ON exec_attempts(ended_at) WHERE phase = 'ended';
+```
+
+A held attempt (V8) keeps its events whole until it's released; a live stream a conflict stopped keeps its marker, as a tombstone, so it stays stopped. Every resend found at or below a floor is counted (`compact::below_floor_seen`), and compaction's hourly log line gives the hour's count.
 
 Receipts aren't events: their blobs, named by the record, are never compacted. An event whose `entry` names a record entry loses only its bytes; the entry has everything a reader needs. A worker's journal trims on ack as it does now (§10.5), so the only thing a below-floor resend can be is a worker restored from an old backup, which §10.4's Register reconciles anyway. The floor's check is a line in `admit::batch` (M3-B's file), sent by M3-D (M3r1-B4).
 
