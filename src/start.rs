@@ -2263,8 +2263,23 @@ mod tests {
                 }
                 (acc.run, acc.docket)
             };
+            // The run's panes in Rex's world: by the name it was given, or
+            // by a block one of its bindings names, so a pane not renamed
+            // yet (a new session's first, named after its program) counts.
             let mine = |h: &Scratch| {
-                h.world.blocks(host).into_iter().filter(|b| b["label"].as_str().is_some_and(|l| l == docket || l.starts_with(&format!("{docket}-")))).collect::<Vec<_>>()
+                let blocks: Vec<String> = {
+                    let core = h.shared.lock();
+                    let mut st = core.store.conn().prepare("SELECT block FROM exec_bindings WHERE run_id = ?1 AND block IS NOT NULL").unwrap();
+                    st.query_map([run.hex()], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+                };
+                h.world
+                    .blocks(host)
+                    .into_iter()
+                    .filter(|b| {
+                        b["label"].as_str().is_some_and(|l| l == docket || l.starts_with(&format!("{docket}-")))
+                            || b["block_id"].as_str().is_some_and(|id| blocks.iter().any(|x| x == id))
+                    })
+                    .collect::<Vec<_>>()
             };
             let binding = |h: &Scratch| cs::binding_of(h.shared.lock().store.conn(), AttemptRef { run, n: 1 }).unwrap();
             let failing = |h: &Scratch| {
@@ -2341,10 +2356,9 @@ mod tests {
             }
             // Driven to its end: the sweeps close again what a cancel left
             // open (V13a), and the tracker ends a run whose pane is gone, for
-            // its whole grace (here at once, `gone_for_good`): once its mirror
-            // shows it gone, or Rex's world has on eight reads in a row (a
-            // host's mirror follows by polling).
-            let mut absent = 0;
+            // its whole grace (here at once, `gone_for_good`), only once the
+            // hub's mirror no longer shows it: a mirror that keeps showing a
+            // pane Rex closed is a product failure, and the case fails.
             let now = std::time::Instant::now();
             let mut st = crate::control::liveness::Sweep::new(Default::default(), crate::control::liveness::embedded_pass(), now);
             for _ in 0..200 {
@@ -2353,11 +2367,10 @@ mod tests {
                 if ended && panes.is_empty() {
                     break;
                 }
-                absent = if panes.is_empty() { absent + 1 } else { 0 };
                 if !ended
                     && panes.is_empty()
                     && let Some(b) = binding(h).and_then(|b| b.block)
-                    && (absent >= 8 || !h.shared.lock().mirror.panes.contains_key(&b))
+                    && !h.shared.lock().mirror.panes.contains_key(&b)
                 {
                     crate::agents::gone_for_good(&mut h.shared.lock(), &b);
                 }
