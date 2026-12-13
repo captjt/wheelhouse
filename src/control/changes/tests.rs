@@ -47,27 +47,13 @@ async fn get(app: &Router, path: &str) -> (StatusCode, Value) {
     call(app, path, None).await
 }
 
-/// What a page shows with every observation's age left out: ages count to
-/// the moment of the read (§21.1 leaves them untracked on purpose), and a
-/// worker's `since` is M3-A's builder's (see the report). A pool's members
-/// are compared in worker order, as the fixture lists them; the builder
-/// lists them by label (see the report too).
-fn masked(v: &Value) -> Value {
+/// A page with every observation's age left out: ages count to the
+/// moment of the read (§21.1 leaves them untracked on purpose). Nothing
+/// else is left out (review r1).
+fn ageless(v: &Value) -> Value {
     match v {
-        Value::Object(m) => Value::Object(
-            m.iter()
-                .map(|(k, x)| match (k.as_str(), x) {
-                    ("observation", Value::Object(o)) => (k.clone(), json!({ "quality": o.get("quality").cloned().unwrap_or(Value::Null) })),
-                    ("members", Value::Array(a)) => {
-                        let mut a = a.clone();
-                        a.sort_by(|x, y| x["worker"].as_str().cmp(&y["worker"].as_str()));
-                        (k.clone(), Value::Array(a))
-                    }
-                    _ => (k.clone(), masked(x)),
-                })
-                .collect(),
-        ),
-        Value::Array(a) => Value::Array(a.iter().map(masked).collect()),
+        Value::Object(m) => Value::Object(m.iter().filter(|(k, _)| k.as_str() != "age_ms").map(|(k, x)| (k.clone(), ageless(x))).collect()),
+        Value::Array(a) => Value::Array(a.iter().map(ageless).collect()),
         x => x.clone(),
     }
 }
@@ -229,7 +215,9 @@ fn feed_world(f: &Value) -> Core {
 /// with no run revision, a member's drain reaching its pool, a removal);
 /// an empty long poll whose `next` is the highest seq scanned; the three
 /// 410s; and the hint on `/api/events`. Objects are compared whole, but
-/// for observations' ages. The fixture's 25 s long poll waits 300 ms here.
+/// for observations' ages (review r1 dropped the other two masks: members
+/// are by worker ID and a worker's `since` is its `last_seen_at`). The
+/// fixture's 25 s long poll waits 300 ms here.
 #[tokio::test]
 async fn m3_feed_json_replays_through_the_routes() {
     let f = fixture();
@@ -248,7 +236,7 @@ async fn m3_feed_json_replays_through_the_routes() {
     for p in f["snapshot"].as_array().unwrap() {
         let (status, body) = get(&app, p["request"]["path"].as_str().unwrap()).await;
         assert_eq!(status.as_u16(), p["response"]["status"].as_u64().unwrap() as u16);
-        assert_eq!(masked(&body), masked(&p["response"]["body"]), "{}", p["request"]["path"]);
+        assert_eq!(ageless(&body), ageless(&p["response"]["body"]), "{}", p["request"]["path"]);
     }
 
     // The hint follows the commits below.
@@ -300,7 +288,7 @@ async fn m3_feed_json_replays_through_the_routes() {
         let (status, body) = get(&app, path).await;
         assert_eq!(status.as_u16(), p["response"]["status"].as_u64().unwrap() as u16, "{path}: {body}");
         if status == StatusCode::OK {
-            assert_eq!(masked(&body), masked(&p["response"]["body"]), "{path}");
+            assert_eq!(ageless(&body), ageless(&p["response"]["body"]), "{path}");
             if body["changes"].as_array().unwrap().is_empty() {
                 assert!(started.elapsed() >= Duration::from_millis(300), "{path}: an empty page waits its wait_ms out");
             }
@@ -658,7 +646,7 @@ impl Client {
     /// What it shows: runs, workers and pools (a closed docket's hint
     /// leaves a snapshot but not a client's cache).
     fn shown(&self) -> BTreeMap<String, Value> {
-        self.held.iter().filter(|(k, _)| !k.starts_with("docket:")).filter_map(|(k, (_, o))| o.as_ref().map(|o| (k.clone(), masked(o)))).collect()
+        self.held.iter().filter(|(k, _)| !k.starts_with("docket:")).filter_map(|(k, (_, o))| o.as_ref().map(|o| (k.clone(), ageless(o)))).collect()
     }
 }
 

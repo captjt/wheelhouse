@@ -702,7 +702,7 @@
                 "revision": 8,
                 "observation": {
                   "quality": "unreachable",
-                  "since": "2026-12-13T10:00:31.000Z"
+                  "since": "2026-12-13T10:00:01.000Z"
                 },
                 "capacity": {
                   "slots_free": 3,

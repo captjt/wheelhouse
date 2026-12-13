@@ -53,3 +53,16 @@ The lead authorized these (`spec/review-m3-a-r1.md`); each file's test in
 - `../api/success.json`, `../api/replayed.json` and `../api/canceled.json`:
   their runs show `RunState.project` and `.priority` (§28.2), as every run
   does from M3.
+
+## Changes in M3-D's review round 1
+
+The lead decided these (`spec/review-m3-d-r1.md`); M3-D's replay
+(`control::changes::tests::m3_feed_json_replays_through_the_routes`)
+compares every object whole, observations' ages aside.
+
+- `feed.json`: mbp's `WorkerView.observation.since` in the changes page
+  (1346) is its `last_seen_at`, `10:00:01`, as `control::views::worker_view`
+  builds it. It was `10:00:31`, when the sweep marked it, which is its
+  attempt's `obs_at` and stays the attempt's `since`.
+- A pool's `members` are in worker-ID order, as `feed.json` already lists
+  them: `control::views` orders them so now (it ordered them by label).
