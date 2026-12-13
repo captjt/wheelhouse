@@ -2169,29 +2169,20 @@ async fn whoami(State(shared): State<Shared>, axum::extract::Query(q): axum::ext
     Ok(Json(json!({ "addr": who.addr, "docket": docket, "agent": who.block.is_some() })))
 }
 
-#[derive(Deserialize)]
-struct StartReq {
-    #[serde(default)]
-    app: String,
-    #[serde(default)]
-    cwd: String,
-    #[serde(default)]
-    prompt: Option<String>,
-    #[serde(default)]
-    title: Option<String>,
-    /// Work on this docket instead of opening a new one.
-    #[serde(default)]
-    docket: Option<String>,
-    /// Where: `local`, `herdr:<machine>` or `rex:<host>` (crate::hosts).
-    #[serde(default)]
-    host: Option<String>,
-}
-
-async fn start_agent(State(shared): State<Shared>, Json(req): Json<StartReq>) -> ApiResult {
-    crate::start::start(&shared, &req.app, &req.cwd, req.prompt.as_deref(), req.title.as_deref(), req.docket.as_deref(), req.host.as_deref())
-        .await
-        .map(Json)
-        .map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))
+/// `POST /api/agents/start` (docs/fleet-v2.md §7.2): `wh start`'s and the
+/// apps' body, as a run through the dispatcher (`start::request`). The
+/// caller's `x-wh-request-id` replays one start; without it, each request
+/// is its own. 200 as today, plus `run`, `attempt` and `request_id`; 400
+/// `{error, code}`; 502 `outcome_unknown`.
+async fn start_agent(State(shared): State<Shared>, headers: axum::http::HeaderMap, Json(req): Json<crate::control::normalize::Legacy>) -> ApiResult {
+    let request = match headers.get("x-wh-request-id") {
+        None => None,
+        Some(v) => match v.to_str().ok().map(str::trim).and_then(|s| crate::execution::ids::RequestId::parse(s).ok()) {
+            Some(id) => Some(id),
+            None => return Err((StatusCode::BAD_REQUEST, Json(json!({ "error": "x-wh-request-id isn't a request ID (32 lowercase hex digits)", "code": "malformed" })))),
+        },
+    };
+    crate::start::request(&shared, &req, request).await.map(Json).map_err(|a| (StatusCode::from_u16(a.status).unwrap_or(StatusCode::BAD_REQUEST), Json(a.body)))
 }
 
 #[derive(Deserialize)]

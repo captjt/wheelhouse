@@ -49,6 +49,9 @@ pub struct Core {
     ///
     /// Lock order: the hub lock first, then this one's, never the reverse.
     pub starting: crate::start::Starting,
+    /// Fleet v2's dispatcher, for this boot: its embedded worker, its wakes
+    /// and the runs callers wait on (`control::dispatch`).
+    pub runs: crate::control::dispatch::Runs,
     /// Previews up now, by their tailnet port.
     pub previews: std::collections::BTreeMap<u16, crate::preview::Live>,
     /// The Review protocol's live state.
@@ -219,6 +222,7 @@ impl Core {
             pen_skipped: Default::default(),
             work_tries: Default::default(),
             starting: Default::default(),
+            runs: Default::default(),
             previews: Default::default(),
             review: Default::default(),
             build: Default::default(),
@@ -3919,6 +3923,39 @@ pub(crate) mod fleet_tests {
         assert!(control.contains("no Rex server is running"), "{control}");
         assert!(calls.lines().count() == 1 && calls.contains("new wheelhouse") && calls.contains("control"), "one call, the control's only: {calls}");
         assert_eq!(studio.lock().store.entries(&d).unwrap().len(), mbp.lock().store.entries(&d).unwrap().len(), "nothing written on the copy");
+    }
+
+    /// §7.4 with M1-D1's cancel (review m1-d1 r1 §4): a run starting on a
+    /// docket holds its pen; given with force, the run is canceled first
+    /// (A20, on the record before the pen), and the reply names it.
+    #[tokio::test]
+    async fn a_forced_give_cancels_the_runs_starting_and_names_them() {
+        use crate::control::admit::tests as at;
+        use crate::control::store as cs;
+        use crate::fleet::pen;
+        use axum::http::StatusCode;
+        let (dm, ds) = (scratch(), scratch());
+        let (mbp, studio) = live_pair(&dm, &ds).await;
+        let acc = {
+            let mut core = mbp.lock();
+            at::enroll(&mut core);
+            at::registered(&mut core, "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5", "block:p5").0
+        };
+        let d = acc.docket.clone();
+        follow(&mbp, &studio, "studio", "mbp").await;
+        let (s, why) = pen::give(&mbp, &d, None, false, false).await.unwrap_err();
+        assert!(s == StatusCode::CONFLICT && why.contains("has a run starting"), "{s} {why}");
+        let v = pen::give(&mbp, &d, None, true, false).await.unwrap();
+        let alias = format!("{}.1", acc.alias);
+        assert_eq!((&v["canceled"], &v["not_canceled"]), (&json!([alias]), &json!([])), "{v}");
+        let core = mbp.lock();
+        let r = cs::run(core.store.conn(), acc.run).unwrap().unwrap();
+        assert_eq!((r.desired, r.status), (crate::execution::state::Desired::Cancel, crate::execution::state::RunStatus::Stopping));
+        let kinds: Vec<(String, Value)> = core.store.entries(&d).unwrap().iter().map(|s| s.entry().unwrap()).map(|e| (e.kind, e.data)).collect();
+        let asked = kinds.iter().position(|(_, data)| data["event"] == "cancel-requested").expect("cancel-requested on the record");
+        let pen_at = kinds.iter().position(|(k, _)| k == "pen").expect("the pen");
+        assert!(asked < pen_at, "the cancel goes on the record while this Mac still writes it");
+        assert_eq!(core.pen_away(&d).as_deref(), Some("studio"));
     }
 
     /// T01: a docket's pen doesn't move from under an agent starting on it.

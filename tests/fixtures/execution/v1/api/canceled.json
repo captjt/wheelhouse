@@ -37,7 +37,8 @@
           "revision": 2,
           "outcome": "canceled",
           "created_at": "2026-12-12T18:04:11.120Z",
-          "updated_at": "2026-12-12T18:04:11.120Z"
+          "updated_at": "2026-12-12T18:04:11.120Z",
+          "permitted": []
         }
       }
     },

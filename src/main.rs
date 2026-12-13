@@ -59,6 +59,8 @@ mod record;
 mod review;
 mod runs_cli;
 mod runtime;
+// Fleet v2's placement (docs/fleet-v2.md §7.5): pure, the dispatcher's.
+mod scheduler;
 mod server;
 mod service;
 mod settings;
@@ -1395,6 +1397,10 @@ fn serve() -> Result<()> {
         agents::load(&mut core)?;
         let tracked = core.agents.by_block.len();
         let shared = hub::Shared::new(core);
+        // The control plane enrolls its embedded worker before its link
+        // registers (docs/fleet-v2.md §8.1, §8.2); without one, starts take
+        // the legacy path.
+        control::embedded::install_booted(&shared);
         say!("state in {} ({tracked} agent dockets open)", paths::tilde(&dir.to_string_lossy()));
         supervise("live events", shared.clone(), hub::run_live);
         supervise("settings watch", shared.clone(), watch::run);
@@ -1403,6 +1409,10 @@ fn serve() -> Result<()> {
         supervise("the Herdr mirror", shared.clone(), runtime::herdr::follow);
         supervise("agents", shared.clone(), agents::tick_loop);
         supervise("the worker", shared.clone(), worker::run_embedded);
+        supervise("the dispatcher", shared.clone(), control::dispatch::run);
+        supervise("the worker's link", shared.clone(), control::embedded::run);
+        // The stall sweep and its quarantine (docs/fleet-v2.md §4.6, V8).
+        supervise("liveness", shared.clone(), control::liveness::run);
         // Each run's new revision as a `run` event (docs/fleet-v2.md §9.2).
         supervise("run events", shared.clone(), control::api::announce);
         supervise("the tailnet", shared.clone(), tailnet::watch);

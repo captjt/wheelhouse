@@ -148,12 +148,11 @@ fn cancel_for_pen(core: &mut Core, docket: &str, blocking: &[(String, crate::exe
     if blocking.is_empty() {
         return Vec::new();
     }
-    // M1-D1's `control::dispatch::cancel_for_pen(core, docket)` goes here
-    // once it lands (a line for the lead). Until then the move goes ahead,
-    // and the reply names them as not canceled.
-    let _ = core;
-    say!("fleet: {docket}'s pen moves past {} run(s) still starting: the dispatcher's cancel isn't in this build", blocking.len());
-    Vec::new()
+    // M1-D1's cancel of each (A20, its pane closed): their aliases.
+    crate::control::dispatch::cancel_blocking(core, docket).unwrap_or_else(|e| {
+        say!("fleet: {docket}'s pen moves past {} run(s) still starting: they couldn't be canceled: {e:#}", blocking.len());
+        Vec::new()
+    })
 }
 
 /// The pen's own checks: a fleet docket this hub holds, between two Macs,
@@ -518,12 +517,16 @@ pub fn from_peer(core: &mut Core, from: &str, req: &Value) -> Result<Step, Refus
             if !core.writable(&docket) || !served.has_for(&docket, from) {
                 return Err(nothing());
             }
-            movable(core, &docket)?;
+            pen_moves(core, &docket)?;
             if let Some(w) = super::work::waiting(core, &docket) {
                 return Err(refuse(StatusCode::CONFLICT, format!("{w}: ask again once it's here")));
             }
             at_work(core, &docket)?;
             starting(core, &docket, true)?;
+            // M0's checks first, in M0's order, with M0's words (a start
+            // through the route holds its ticket as it did); then the runs
+            // M0 had no word for, as `give` checks them (§7.4).
+            runs_settled(core, &docket)?;
             Ok(Step::Hand(docket))
         }
         "offer" => {
@@ -729,6 +732,23 @@ mod tests {
         // A basic attempt whose create's outcome is unknown doesn't either (N6).
         let (b, _) = crate::agents::run_tests::basic_unknown_run(&mut core, "e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2", "rex:mini");
         assert!(movable(&core, &b.docket).is_ok());
+    }
+
+    /// fleet-e2e's slow start: a start through the route holds M0's ticket
+    /// and has a run starting; the other Mac's ask is refused in M0's
+    /// words, as `give` refuses it, and the runs' words come only for a
+    /// run M0 had no word for.
+    #[test]
+    fn an_ask_during_a_start_keeps_m0s_words() {
+        let mut core = mbp();
+        let (acc, _, _, _) = at::registered(&mut core, "e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6", "block:p6");
+        let d = acc.docket.clone();
+        let ticket = core.starting.begin(&d);
+        let (s, why) = ask(&mut core, &d).unwrap_err();
+        assert_eq!((s, why), (StatusCode::CONFLICT, format!("An agent is starting on {d} on mbp: ask again once it's done, or give the pen from mbp")));
+        drop(ticket);
+        let (_, why) = ask(&mut core, &d).unwrap_err();
+        assert_eq!(why, format!("{d} has a run starting ({}): try again when it's running, or cancel it", acc.alias));
     }
 
     /// §7.4, V8, api/stalled.json's pen move: a quarantined attempt doesn't

@@ -143,6 +143,31 @@ pub const REGISTRY: &[Setting] = &[
         restart: true,
         env: None,
     },
+    // ---- Fleet v2's control plane: the stall sweep (docs/fleet-v2.md §4.6, V8) ----
+    Setting {
+        key: "execution.starting_stall",
+        store: Store::Settings,
+        kind: Kind::Duration { min_s: 60, max_s: 3600 },
+        default: Some("600"),
+        label: "Stalled start after",
+        help: "How long a run's try may stay starting with no progress, in seconds. Past it, Wheelhouse checks it once more, and if that can't settle it, quarantines it for you to retry, resolve or mark lost (docs/fleet-v2.md §4.6). It's read as at least the wrapper register deadline plus 60 s, so a wrapper still inside its deadline is never quarantined.",
+        section: "Agents",
+        access: Access::Edit,
+        restart: true,
+        env: None,
+    },
+    Setting {
+        key: "execution.unknown_stall",
+        store: Store::Settings,
+        kind: Kind::Duration { min_s: 60, max_s: 86400 },
+        default: Some("1800"),
+        label: "Uncertain run quarantined after",
+        help: "How long a run's try may stay uncertain (it may be running, and nothing says so), in seconds. Past it, Wheelhouse checks it once more, and if that can't settle it, quarantines it for you to retry, resolve or mark lost (docs/fleet-v2.md §4.6).",
+        section: "Agents",
+        access: Access::Edit,
+        restart: true,
+        env: None,
+    },
     Setting {
         key: "execution.rex",
         store: Store::Settings,
@@ -2883,6 +2908,37 @@ pub fn worker_settings_from(set: &Value) -> (std::time::Duration, crate::worker:
     (deadline, rex)
 }
 
+/// The stall sweep's settings (docs/fleet-v2.md §4.6): `execution.starting_stall`
+/// and `execution.unknown_stall` from what Settings set, each its default
+/// when unset or out of bounds. Read once, at the hub's start.
+pub fn liveness_settings_from(set: &Value) -> crate::control::liveness::Settings {
+    let secs = |key: &str| {
+        let s = REGISTRY.iter().find(|s| s.key == key).expect("a registered key");
+        let mut cur = Some(set);
+        for seg in key.split('.') {
+            cur = cur.and_then(|c| c.get(seg));
+        }
+        cur.filter(|v| s.kind.validate(key, v).is_ok()).cloned().or_else(|| s.default_value()).and_then(|v| v.as_u64())
+    };
+    let mut out = crate::control::liveness::Settings::default();
+    if let Some(n) = secs("execution.starting_stall") {
+        out.starting_stall = std::time::Duration::from_secs(n);
+    }
+    // At least the register deadline and a minute: a wrapper still inside
+    // its deadline is never quarantined (review m1-d1 r2, R2-8).
+    let floor = worker_settings_from(set).0 + std::time::Duration::from_secs(60);
+    out.starting_stall = out.starting_stall.max(floor);
+    if let Some(n) = secs("execution.unknown_stall") {
+        out.unknown_stall = std::time::Duration::from_secs(n);
+    }
+    out
+}
+
+/// `liveness_settings_from` what Settings set now.
+pub fn liveness_settings() -> crate::control::liveness::Settings {
+    liveness_settings_from(&super::load().unwrap_or_default())
+}
+
 /// What `worker::boot` runs with: `worker::Settings` with the register
 /// deadline Settings set, and how it drives Rex. Read once, at the hub's
 /// start (both settings say so).
@@ -2920,6 +2976,15 @@ mod tests {
         // E6 (review r1): a changed deadline reaches `worker::Settings`, the
         // rest as `Settings::new` makes them; unset, the contract's 60 s.
         let (wrapper, socket) = (std::path::PathBuf::from("/x/wh"), std::path::PathBuf::from("/x/wh.sock"));
+        let l = liveness_settings_from(&json!({ "execution": { "starting_stall": 150, "unknown_stall": 120 } }));
+        assert_eq!((l.starting_stall, l.unknown_stall), (std::time::Duration::from_secs(150), std::time::Duration::from_secs(120)));
+        // R2-8: never under the register deadline and a minute.
+        let l = liveness_settings_from(&json!({ "execution": { "starting_stall": 60 } }));
+        assert_eq!(l.starting_stall, std::time::Duration::from_secs(120), "60 s deadline + 60 s");
+        let l = liveness_settings_from(&json!({ "execution": { "starting_stall": 120, "register_deadline": 300 } }));
+        assert_eq!(l.starting_stall, std::time::Duration::from_secs(360), "a wrapper inside its deadline is never quarantined");
+        let l = liveness_settings_from(&json!({ "execution": { "starting_stall": 5 } }));
+        assert_eq!((l.starting_stall, l.unknown_stall), (std::time::Duration::from_secs(600), std::time::Duration::from_secs(1800)), "out of bounds: the defaults");
         let (s, rex) = worker_settings_with(wrapper.clone(), socket.clone(), &json!({ "execution": { "register_deadline": 90, "rex": "cli" } }));
         let plain = crate::worker::Settings::new(wrapper.clone(), socket.clone());
         assert_eq!((s.register_deadline, rex), (std::time::Duration::from_secs(90), crate::worker::rex::RexSetting::Cli));

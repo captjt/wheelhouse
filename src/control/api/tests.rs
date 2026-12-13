@@ -76,11 +76,20 @@ impl Dispatch for StandIn {
         accept::submit(shared, &sub)
     }
 
-    fn cancel(&self, shared: &Shared, c: &Cancel) -> std::result::Result<(), ApiError> {
+    fn cancel(&self, shared: &Shared, c: &Cancel, cmd: &OwnerCommand) -> std::result::Result<(String, bool), ApiError> {
         self.cancels.lock().unwrap().push(c.clone());
         let res = shared.lock().commit(&[Who::Hub], |tx, s| {
+            match seen(tx.conn(), c.run, cmd)? {
+                Seen::New => {}
+                Seen::Replay(body) => return Ok((body, true)),
+                Seen::Conflict(e) => anyhow::bail!("{}", e.message),
+            }
             let r = cs::run(tx.conn(), c.run)?.unwrap();
             anyhow::ensure!(r.revision == c.expected_revision, "stale");
+            // A run already canceled: a no-op (V11), its command kept.
+            if r.desired == Desired::Cancel {
+                return Ok((keep(tx.conn(), c.run, cmd)?, false));
+            }
             let by = s.owner().to_string();
             let current = r.current_n.and_then(|n| cs::attempt(tx.conn(), AttemptRef { run: r.run_id, n }).unwrap()).filter(|a| a.phase != AttemptPhase::Ended);
             match current {
@@ -104,12 +113,12 @@ impl Dispatch for StandIn {
                     }
                 }
             }
-            Ok(())
+            Ok((keep(tx.conn(), c.run, cmd)?, false))
         });
-        res.map(|_| ()).map_err(|e| api_error(ErrorCode::StaleRevision, format!("{e:#}")))
+        res.map(|(v, _)| v).map_err(|e| api_error(ErrorCode::StaleRevision, format!("{e:#}")))
     }
 
-    fn wake(&self, _: &Shared, run: RunId) {
+    fn wake(&self, _: &Shared, run: RunId, _: crate::control::dispatch::Placed) {
         self.wakes.lock().unwrap().push(run);
     }
 }
@@ -360,15 +369,79 @@ async fn a_shared_docket_is_refused_before_the_dispatcher() {
     assert_eq!(hub.d.submits.load(Ordering::SeqCst), 0);
 }
 
-/// Before M1-D1's dispatcher is wired, a submit is 503 and keeps nothing.
+// ---- this build's dispatcher (M1-D1's, review m1-d1 r1 §4) ---------------------------
+
+/// This build's routes reach M1-D1's dispatcher: a submit is accepted and
+/// placed in its own commit (A1), with no 503 stand-in.
 #[tokio::test]
-async fn this_builds_dispatcher_isnt_wired_yet() {
+async fn this_builds_dispatcher_accepts_and_places() {
     let shared = Shared::new(core());
     let app = routes().with_state(shared.clone());
-    let (st, _, b) = call(app, "POST", "/api/v1/runs", &request(REQ).to_string(), &[]).await;
+    let mut body = request(REQ);
+    body["spec"]["workspace"]["path"] = json!(std::env::temp_dir().canonicalize().unwrap());
+    let (st, h, b) = call(app, "POST", "/api/v1/runs", &body.to_string(), &[]).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{b}");
+    assert!(h.get("x-wh-replayed").is_none());
     let v: Value = serde_json::from_str(&b).unwrap();
-    assert_eq!((st.as_u16(), v["error"]["code"].as_str(), v["error"]["retry"].as_str()), (503, Some("unavailable"), Some("later")));
-    assert_eq!(rows(&shared.lock(), "exec_runs"), 0);
+    let run = RunId::parse(v["run"]["run"].as_str().unwrap()).unwrap();
+    let core = shared.lock();
+    let r = cs::run(core.store.conn(), run).unwrap().unwrap();
+    assert_eq!((r.status, r.current_n), (RunStatus::Placing, Some(1)), "placed in the submit's commit");
+    assert_eq!(cs::attempt(core.store.conn(), AttemptRef { run, n: 1 }).unwrap().unwrap().phase, AttemptPhase::Offered);
+}
+
+/// A duplicate cancel that raced past the owner API's own look (both saw
+/// no row) gets the first one's stored bytes, replayed: the command's row
+/// is in the dispatcher's cancel commit. Another command under the ID is a
+/// conflict there too.
+#[test]
+fn a_racing_duplicate_cancel_gets_the_stored_bytes() {
+    let mut c = core();
+    let (acc, _, _) = running(&mut c, REQ, "block:91");
+    let shared = Shared::new(c);
+    let d = crate::control::dispatch::Dispatcher;
+    let cancel = Cancel { run: acc.run, expected_revision: 5, expected_attempt: Some(1), reason: None, keep_pane: false };
+    let key = |keep: bool| {
+        CommandBody {
+            command_id: CommandId::parse("c1000000000000000000000000000009").unwrap(),
+            action: Action::Cancel,
+            expected_revision: 5,
+            expected_attempt: Some(1),
+            reason: None,
+            as_: None,
+            supersede: false,
+            keep_pane: keep,
+        }
+        .key()
+    };
+    let (first, again) = d.cancel(&shared, &cancel, &key(false)).unwrap();
+    assert!(!again);
+    let v: Value = serde_json::from_str(&first).unwrap();
+    assert_eq!((v["run"]["status"].as_str(), v["run"]["revision"].as_u64()), (Some("stopping"), Some(6)));
+    let (second, again) = d.cancel(&shared, &cancel, &key(false)).unwrap();
+    assert_eq!((second.as_str(), again), (first.as_str(), true), "the stored bytes, replayed");
+    let e = d.cancel(&shared, &cancel, &key(true)).unwrap_err();
+    assert_eq!(e.code, ErrorCode::RequestConflict);
+    assert_eq!(rows(&shared.lock(), "exec_owner_commands"), 1);
+}
+
+/// A28 then A1 in one commit: a retry with `supersede` ends the quarantined
+/// attempt and places attempt 2 in the same transaction, through M1-D1's
+/// placement, so its 200 already shows attempt 2 offered.
+#[tokio::test]
+async fn a_retry_places_its_next_attempt_in_its_own_commit() {
+    let mut c = core();
+    let (acc, _) = quarantined(&mut c, REQ, "block:133");
+    let shared = Shared::new(c);
+    let rev = cs::run(shared.lock().store.conn(), acc.run).unwrap().unwrap().revision;
+    let app = routes().with_state(shared.clone());
+    let body = json!({ "command_id": "d0000000000000000000000000000002", "action": "retry", "expected_revision": rev, "supersede": true });
+    let (st, _, b) = call(app, "POST", &format!("/api/v1/runs/{}/commands", acc.run.hex()), &body.to_string(), &[]).await;
+    assert_eq!(st, StatusCode::OK, "{b}");
+    let v: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(v["run"]["attempts"][0]["end"]["outcome"], "superseded");
+    let next = &v["run"]["attempts"][1];
+    assert_eq!((v["run"]["status"].as_str(), next["attempt"]["n"].as_u64(), next["phase"].as_str()), (Some("placing"), Some(2), Some("offered")), "{v}");
 }
 
 // ---- GET /api/v1/runs/{run} and the list -------------------------------------------------
@@ -550,7 +623,7 @@ async fn a_cancel_goes_to_the_dispatcher_once() {
     for k in ["run", "alias", "docket", "created_at", "updated_at", "spec_digest"] {
         want[k] = v["run"][k].clone();
     }
-    assert_eq!(v["run"], want, "canceled.json's run: canceled, ended, revision 2");
+    assert_eq!(v["run"], want, "canceled.json's run: canceled, ended, revision 2, permitting nothing");
     assert_eq!(
         *hub.d.cancels.lock().unwrap(),
         [Cancel { run: acc.run, expected_revision: 1, expected_attempt: None, reason: None, keep_pane: false }],
@@ -600,7 +673,7 @@ async fn a_cancel_passes_what_it_was_asked_and_a_second_is_a_no_op() {
     let rev = v["run"]["revision"].as_u64().unwrap();
     let (st, _, v) = hub.post(&uri, json!({ "command_id": "c1000000000000000000000000000002", "action": "cancel", "expected_revision": rev })).await;
     assert_eq!((st, v["run"]["revision"].as_u64()), (StatusCode::OK, Some(rev)), "{v}");
-    assert_eq!(hub.d.cancels.lock().unwrap().len(), 1, "not asked again");
+    assert_eq!(hub.d.cancels.lock().unwrap().len(), 2, "asked again (V11): a no-op there");
     let (st, _, v) = hub.post(&uri, json!({ "command_id": "c1000000000000000000000000000003", "action": "cancel", "expected_revision": rev, "expected_attempt": 2 })).await;
     assert_eq!((st.as_u16(), v["error"]["code"].as_str(), v["error"]["revision"].as_u64()), (409, Some("stale_revision"), Some(rev)), "{v}");
 }
@@ -1059,4 +1132,21 @@ fn the_quarantined_list_is_served_by_the_partial_index() {
     let plan: Vec<String> = st.query_map([], |r| r.get::<_, String>(3)).unwrap().map(Result::unwrap).collect();
     assert!(plan.iter().any(|p| p.contains("USING INDEX exec_attempts_active")), "{plan:?}");
     assert!(!plan.iter().any(|p| p == "SCAN exec_attempts"), "{plan:?}");
+}
+
+/// Review m1-d1 r3a (M2-E's line 1): a command's answer carries the run's
+/// `permitted`, as `GET /api/v1/runs/{run}` gives it, so a client needn't
+/// read the run again.
+#[tokio::test]
+async fn r4_a_commands_answer_carries_permitted() {
+    let mut c = core();
+    let (acc, _) = quarantined(&mut c, REQ, "block:135");
+    let hub = Hub::new(c);
+    let uri = format!("/api/v1/runs/{}/commands", acc.run.hex());
+    let rev = revision(&hub, acc.run);
+    let (st, _, v) = hub.post(&uri, json!({ "command_id": "e4000000000000000000000000000001", "action": "mark_lost", "expected_revision": rev, "reason": "gone" })).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let (_, one) = hub.get(&format!("/api/v1/runs/{}", acc.run.hex())).await;
+    assert_eq!(v["run"]["permitted"], one["permitted"], "the same as GET's");
+    assert_eq!(v["run"]["permitted"], json!(["retry"]), "{v}");
 }
