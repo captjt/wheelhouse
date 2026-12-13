@@ -53,6 +53,7 @@ mod messages;
 mod mirror;
 mod notify;
 mod paths;
+mod peer;
 mod picker;
 mod power;
 mod preview;

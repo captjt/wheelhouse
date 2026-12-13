@@ -152,6 +152,8 @@ pub fn router(shared: Shared) -> Router {
         .merge(crate::worker::status::routes())
         .fallback(asset)
         .layer(middleware::from_fn(etag))
+        // An agent never answers its own permission prompt (crate::peer).
+        .layer(middleware::from_fn_with_state(shared.clone(), crate::peer::no_agent_answers))
         .layer(middleware::from_fn_with_state(shared.clone(), guard))
         .with_state(shared)
 }
@@ -214,7 +216,8 @@ pub async fn serve(shared: Shared) -> Result<()> {
         Some(w) => app.clone().merge(crate::worker::local::router(w)),
         None => app.clone(),
     };
-    let on_unix = async { axum::serve(unix, unix_app).await.context("socket") };
+    // Each request on the socket knows its peer (crate::peer).
+    let on_unix = async { crate::peer::serve(unix, unix_app).await.context("socket") };
     let on_http = async {
         let Some(addr) = http_addr() else { return std::future::pending::<Result<()>>().await };
         let tcp = tokio::net::TcpListener::bind(addr).await.with_context(|| format!("binding {addr}"))?;

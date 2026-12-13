@@ -1,0 +1,188 @@
+//! An agent never answers its own permission prompt (S-30's security
+//! follow-up): on the socket, a caller descended from an agent pane's
+//! process is refused, and the owner's call from a plain terminal goes
+//! through; the loopback and tailnet listeners can't tell, and pass.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use serde_json::json;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use super::*;
+
+#[test]
+fn only_a_prompts_answer_is_checked() {
+    for (m, p, want) in [
+        (Method::POST, "/api/dockets/D-12/approve", true),
+        (Method::POST, "/api/dockets/D-12/deny", true),
+        (Method::POST, "/api/dockets/D-12/pick", true),
+        (Method::POST, "/api/v1/bindings/8a0c2e4a6c8e0a2c4e6a8c0e2a4c6e8b/answer", true),
+        (Method::GET, "/api/dockets/D-12/picker", false),
+        (Method::POST, "/api/dockets/D-12/note", false),
+        (Method::POST, "/api/v1/bindings/8a0c2e4a6c8e0a2c4e6a8c0e2a4c6e8b/deliveries", false),
+        (Method::GET, "/api/dockets/D-12/approve", false),
+    ] {
+        assert_eq!(answers_a_prompt(&m, p), want, "{m} {p}");
+    }
+}
+
+#[test]
+fn a_process_descends_from_its_parents_up_to_launchd() {
+    let t = table("  1     0\n 400     1\n 500   400\n 600   500\n 700     1\nnot a line\n");
+    assert_eq!(t.len(), 5);
+    let agents: BTreeMap<u32, String> = [(500, "D-12".to_string())].into();
+    assert_eq!(descends(600, &t, &agents).as_deref(), Some("D-12"), "a child of the agent");
+    assert_eq!(descends(500, &t, &agents).as_deref(), Some("D-12"), "the agent itself");
+    assert_eq!(descends(400, &t, &agents), None, "its parent");
+    assert_eq!(descends(700, &t, &agents), None, "another tree");
+    assert_eq!(descends(9999, &t, &agents), None, "not in the table");
+}
+
+/// A hub with one agent pane on this Mac whose process is `pid`, its
+/// router served on a socket that knows each caller.
+struct Hub {
+    _dir: crate::hub::TestDir,
+    sock: PathBuf,
+    shared: Shared,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Hub {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Hub {
+    async fn new(agent_pid: u32) -> Hub {
+        let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-peer-{}", crate::control::store::new_id().short())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let shared = Shared::new(crate::hub::test_core());
+        {
+            let mut core = shared.lock();
+            let mut pane = crate::mirror::Pane::new("session:wh", "block:91");
+            pane.label = "D-12".into();
+            pane.pid = Some(agent_pid);
+            pane.records.insert(String::new(), crate::mirror::Record { state: "blocked".into(), app: Some("claude-code".into()), ..Default::default() });
+            core.mirror.panes.insert("block:91".into(), pane);
+            // A plain terminal's pane: no agent in it.
+            let mut shell = crate::mirror::Pane::new("session:wh", "block:92");
+            shell.pid = Some(1);
+            shell.process = Some("zsh".into());
+            core.mirror.panes.insert("block:92".into(), shell);
+        }
+        let sock = dir.0.join("h.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let app = crate::server::router(shared.clone());
+        let task = tokio::spawn(async move {
+            let _ = serve(listener, app).await;
+        });
+        Hub { _dir: dir, sock, shared, task }
+    }
+}
+
+fn seen() -> String {
+    json!({ "record": "", "msg": "Run tests?" }).to_string()
+}
+
+/// One request over the socket from this process: its status and body.
+async fn post(sock: &std::path::Path, path: &str, body: &str) -> (u16, String) {
+    let mut s = tokio::net::UnixStream::connect(sock).await.unwrap();
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nhost: 127.0.0.1:7500\r\nx-wheelhouse: 1\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).await.unwrap();
+    let status = out.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+    (status, out)
+}
+
+/// The agent's process calling, or one under it: 403 on approve, deny,
+/// pick and an answer by binding, each in its route's shape, and nothing
+/// answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_descended_caller_is_refused() {
+    let hub = Hub::new(std::process::id()).await;
+    for path in ["/api/dockets/D-12/approve", "/api/dockets/D-12/deny"] {
+        let (status, body) = post(&hub.sock, path, &seen()).await;
+        assert_eq!(status, 403, "{path}: {body}");
+        assert!(body.contains(r#""error":"An agent can't answer a permission prompt; you do""#) && body.contains(r#""code":"forbidden""#), "{body}");
+    }
+    let (status, body) = post(&hub.sock, "/api/dockets/D-12/pick", &json!({ "choice": 1 }).to_string()).await;
+    assert_eq!(status, 403, "{body}");
+    let (status, body) = post(&hub.sock, "/api/v1/bindings/8a0c2e4a6c8e0a2c4e6a8c0e2a4c6e8b/answer", "{}").await;
+    assert_eq!(status, 403, "{body}");
+    assert!(body.contains(r#""code":"forbidden""#) && body.contains(AGENT_ANSWER), "the owner API's shape: {body}");
+
+    // A process under it (a tool the agent ran) is refused as well.
+    let sock = hub.sock.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        std::process::Command::new("/usr/bin/curl")
+            .args(["-s", "-o", "/dev/null", "-w", "%{http_code}", "--unix-socket"])
+            .arg(&sock)
+            .args(["-H", "x-wheelhouse: 1", "-H", "content-type: application/json", "-d", &seen(), "http://127.0.0.1:7500/api/dockets/D-12/approve"])
+            .output()
+    })
+    .await
+    .unwrap();
+    if let Ok(out) = out {
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "403", "curl, a child of the agent's process");
+    }
+    // A route that answers no prompt isn't checked.
+    let (status, _) = post(&hub.sock, "/api/dockets/D-12/note", &json!({ "text": "hi" }).to_string()).await;
+    assert_ne!(status, 403);
+    drop(hub.shared.lock());
+}
+
+/// The owner's call from a plain terminal (no agent pane above it) reaches
+/// the route, which answers as it always did; and the loopback and tailnet
+/// listeners, which can't tell who's calling, are as they were.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_owners_call_from_a_terminal_goes_through() {
+    let mut other = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+    let hub = Hub::new(other.id()).await;
+    let (status, body) = post(&hub.sock, "/api/dockets/D-12/approve", &seen()).await;
+    assert_ne!(status, 403, "{body}");
+    assert!(!body.contains("An agent can't answer"), "{body}");
+    let _ = other.kill();
+    let _ = other.wait();
+
+    // Loopback: the same request with no socket peer passes the check.
+    let hub = Hub::new(std::process::id()).await;
+    use tower::ServiceExt;
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/api/dockets/D-12/approve")
+        .header("host", "127.0.0.1:7500")
+        .header("x-wheelhouse", "1")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(seen()))
+        .unwrap();
+    let res = crate::server::router(hub.shared.clone()).oneshot(req).await.unwrap();
+    assert_ne!(res.status().as_u16(), 403);
+}
+
+/// The agent pids: a tracked or agent pane's foreground process and its
+/// records' reporters, on this Mac only.
+#[test]
+fn agent_pids_are_this_macs_agent_panes() {
+    let mut core = crate::hub::test_core();
+    let mut a = crate::mirror::Pane::new("session:wh", "block:91");
+    a.pid = Some(4100);
+    a.records.insert(String::new(), crate::mirror::Record { app: Some("codex".into()), owner: Some(crate::mirror::Owner { pid: 4101, name: "wh".into() }), ..Default::default() });
+    core.mirror.panes.insert("block:91".into(), a);
+    let mut shell = crate::mirror::Pane::new("session:wh", "block:92");
+    shell.pid = Some(4200);
+    shell.process = Some("zsh".into());
+    core.mirror.panes.insert("block:92".into(), shell);
+    let mut far = crate::mirror::Pane::new("session:wh", "block:93");
+    far.host = Some("mini".into());
+    far.pid = Some(4300);
+    far.process = Some("claude".into());
+    core.mirror.panes.insert("block:93".into(), far);
+    let pids = agent_pids(&core);
+    assert_eq!(pids.keys().copied().collect::<Vec<_>>(), [4100, 4101]);
+}
