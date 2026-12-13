@@ -976,6 +976,9 @@ pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Resu
     core.runs.outbox.notify_waiters();
     core.runs.wake();
     core.live_changed();
+    // The host follower looks again: the Rex this worker drives is its
+    // worker's, never followed here as a basic host (§11; M2-B r1, S2).
+    core.link.foreign_changed.notify_one();
     drop(core);
     links.new_session(who.worker, session);
     links.seen_now(who.worker);

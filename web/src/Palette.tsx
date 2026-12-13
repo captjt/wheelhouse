@@ -992,7 +992,7 @@ export function NewDocket({
           busy={opening}
           onPick={(i) => {
             setOpening(i.identifier);
-            post<{ docket: string; existing?: boolean }>(
+            post<{ docket: string; existing?: boolean; control?: string }>(
               "/api/dockets/from-linear",
               { key: i.identifier },
             ).then(
@@ -1000,7 +1000,7 @@ export function NewDocket({
                 toast(
                   r.existing
                     ? `${i.identifier} is already ${r.docket}`
-                    : `${r.docket} created from ${i.identifier}`,
+                    : `${r.docket} created from ${i.identifier}${r.control ? ` on ${r.control}` : ""}`,
                 );
                 hub.reload();
                 onClose();

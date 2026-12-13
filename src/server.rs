@@ -695,9 +695,20 @@ async fn new_docket(State(shared): State<Shared>, Json(req): Json<NewDocket>) ->
     if title.is_empty() {
         return Err(fail(StatusCode::BAD_REQUEST, "a docket needs a title"));
     }
+    // On a Mac whose worker serves the Studio too, a new docket is the
+    // Studio's (an `S-` docket), as a start's is (docs/fleet-v2.md §11; the
+    // lead, M2-B r1): made there, or refused, saying so.
+    if let Some(s) = crate::control::forward::studio(&shared) {
+        return studio_answer(crate::control::forward::new_docket(&s, "/api/dockets", &json!({ "title": title })).await);
+    }
     let mut core = shared.lock();
     let id = core.open(&Who::Owner, title, json!({ "protocol": "none", "title_source": "person" })).map_err(internal)?;
     Ok(Json(json!({ "docket": id })))
+}
+
+/// The Studio's answer to a request this Mac sent it, as this hub answers.
+fn studio_answer((status, v): (StatusCode, Value)) -> ApiResult {
+    if status.is_success() { Ok(Json(v)) } else { Err((status, Json(v))) }
 }
 
 #[derive(Deserialize)]
@@ -712,6 +723,12 @@ async fn note(State(shared): State<Shared>, Path(id): Path<String>, Json(req): J
     let body = req.body.trim();
     if body.is_empty() {
         return Err(fail(StatusCode::BAD_REQUEST, "an empty note"));
+    }
+    let missing = shared.lock().store.state(&id).map_err(internal)?.is_none();
+    // A docket only the Studio has (one it just made for this Mac, M2-B r1):
+    // the note goes there, as the owner's.
+    if missing && let Some(s) = crate::control::forward::studio(&shared) {
+        return studio_answer(crate::control::forward::docket_write(&s, &format!("/api/dockets/{}/note", crate::enc(&id)), &json!({ "body": body })).await);
     }
     let (home, by) = {
         let core = shared.lock();
@@ -1844,6 +1861,15 @@ fn linear_error(e: anyhow::Error) -> (StatusCode, Json<Value>) {
 /// A new docket from a Linear issue: its title, its link, its description as
 /// the intent, and its comments on the thread.
 async fn from_linear(State(shared): State<Shared>, Json(req): Json<LinearKey>) -> ApiResult {
+    // The Studio's, when this Mac's worker serves one (M2-B r1), unless a
+    // docket here has that issue already.
+    if let Some(s) = crate::control::forward::studio(&shared) {
+        let here = crate::linear::docket_of_issue(&shared.lock(), &req.key.trim().to_ascii_uppercase()).map_err(internal)?;
+        if let Some(d) = here {
+            return Ok(Json(json!({ "docket": d, "existing": true })));
+        }
+        return studio_answer(crate::control::forward::new_docket(&s, "/api/dockets/from-linear", &json!({ "key": req.key.trim() })).await);
+    }
     let issue = crate::linear::issue(req.key.trim()).await.map_err(linear_error)?;
     let mut core = shared.lock();
     if let Some(d) = crate::linear::docket_of_issue(&core, &issue.identifier).map_err(internal)? {
@@ -2175,6 +2201,11 @@ async fn pane_name(State(shared): State<Shared>, Json(req): Json<NameReq>) -> Ap
     }
     let session = {
         let core = shared.lock();
+        // A pane this Mac's worker holds for another control plane keeps the
+        // name its run gave it (B6).
+        if let Some(why) = agents::elsewhere_refusal(&core, &req.block) {
+            return Err((StatusCode::CONFLICT, Json(json!({ "error": why, "code": "binding_managed" }))));
+        }
         core.mirror.panes.get(&req.block).map(|p| p.session_id.clone()).ok_or_else(|| fail(StatusCode::NOT_FOUND, "that pane isn't open"))?
     };
     crate::runtime::for_id(&req.block).rename(&session, &req.block, &name).await.map_err(internal)?;
@@ -3090,6 +3121,21 @@ async fn hook(State(shared): State<Shared>, Json(req): Json<Hook>) -> ApiResult 
     let mode = crate::memory::Mode::pick(req.memory.as_deref());
     let auto = crate::memory::auto_pick(req.memory_auto);
     let wanted = crate::memory::wanted(&req.agent, &req.event, mode, auto);
+    // B6 (docs/fleet-v2.md §11): a pane this Mac's worker holds for another
+    // control plane (one that lost WH_SOCKET) is never a docket's here: its
+    // hook goes to the worker, as a `Hook` event on its run's stream.
+    // The worker `wh serve` booted, read with no hub lock (M2-B r1, N9); a
+    // hub with none installed (a test's) is asked under its lock.
+    let held = match crate::worker::installed() {
+        Some(w) => w.partition.remote(&req.block).map(|h| (w, h)),
+        None => {
+            let core = shared.lock();
+            agents::served_elsewhere(&core, &req.block).and_then(|h| Some((core.runs.worker.clone()?, h)))
+        }
+    };
+    if let Some((w, h)) = held {
+        return w.hook_remote(h, &req.event, &req.agent, &req.payload).map(Json).map_err(internal);
+    }
     // The hook's own work first: memory can't hold it up.
     let mut v = agents::hook(&mut shared.lock(), &req.event, &req.agent, &req.block, &req.payload).map_err(internal)?;
     // Which repo: git, off the lock, with a deadline (the client waits 2s).

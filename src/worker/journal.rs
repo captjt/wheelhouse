@@ -724,6 +724,12 @@ impl Tx<'_> {
         }
     }
 
+    /// Slots held now across every control plane (S9): the reservations
+    /// held, preparing or launched, whichever link took them.
+    pub fn slots_held(&self) -> Result<u64> {
+        Ok(self.tx.query_row("SELECT COALESCE(SUM(slots), 0) FROM wj_reservations WHERE state IN ('held', 'preparing', 'launched')", [], |r| r.get::<_, i64>(0))?.max(0) as u64)
+    }
+
     pub fn reservation(&self, offer: OfferId) -> Result<Option<Reservation>> {
         let r = self.tx.query_row(&format!("SELECT {RESERVATION_COLS} FROM wj_reservations WHERE offer_id = ?1"), [offer.hex()], reservation_row).optional()?;
         r.transpose()
@@ -974,6 +980,14 @@ impl Tx<'_> {
         let next: Option<i64> =
             self.tx.query_row("SELECT next_seq FROM wj_cursors WHERE control = ?1 AND stream = ?2", params![control.hex(), stream_name(stream)], |r| r.get(0)).optional()?;
         Ok(next.unwrap_or(1) as u64)
+    }
+
+    /// How many of `stream`'s events wait for `control`'s ack.
+    pub fn unacked_on(&self, control: ControlId, stream: &Stream) -> Result<u64> {
+        Ok(self
+            .tx
+            .query_row("SELECT count(*) FROM wj_events WHERE control = ?1 AND stream = ?2 AND acked = 0", params![control.hex(), stream_name(stream)], |r| r.get::<_, i64>(0))?
+            as u64)
     }
 
     /// How many events wait for `control`'s ack: the outbox's fill (§10.8's backpressure).

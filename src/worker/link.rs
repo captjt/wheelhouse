@@ -60,10 +60,8 @@ impl Worker {
         })?;
         let panes = self.observe.panes();
         let mut seen = Vec::new();
-        let mut managed = std::collections::BTreeSet::new();
         for l in &launches {
             let Some(b) = l.block() else { continue };
-            managed.insert(b.to_string());
             if let Some(p) = panes.iter().find(|p| p.block == b) {
                 let state = p.records.iter().find(|r| r.is_root()).map(|r| r.state.clone());
                 seen.push(PaneSeen {
@@ -77,7 +75,11 @@ impl Worker {
                 });
             }
         }
-        let unmanaged = panes.iter().filter(|p| !managed.contains(&p.block) && p.records.iter().any(|r| !r.is_wrapper())).count() as u32;
+        // Capacity is this Mac's, across every control plane (S9): the
+        // other link's attempts are charged here too, never "unmanaged".
+        let unmanaged = self.unmanaged_agents(&panes)?;
+        let held = self.read(|t| t.slots_held())?;
+        let free = u64::from(self.settings.slots).saturating_sub(held + u64::from(unmanaged));
         let ids = self.rex.ids();
         let coverage = match self.observe.coverage() {
             crate::mirror::Coverage::Complete => crate::execution::wire::Coverage::Complete,
@@ -90,8 +92,21 @@ impl Worker {
             runtimes: vec![RuntimeInventory { instance: ids.instance, boot: ids.boot, coverage, panes: seen, unmanaged }],
             reservations,
             launches: launches.iter().map(|l| l.view()).collect(),
-            capacity: CapacityNow { slots_free: u32::MAX, slots_total: u32::MAX, unmanaged_agents: unmanaged, disk_free_mb: 0, draining: self.draining_for(control) },
+            capacity: CapacityNow {
+                slots_free: u32::try_from(free).unwrap_or(u32::MAX),
+                slots_total: self.settings.slots,
+                unmanaged_agents: unmanaged,
+                disk_free_mb: 0,
+                draining: self.draining_for(control),
+            },
         })
+    }
+
+    /// Agents in this Mac's Rex that no launch of any control plane holds:
+    /// what a person started by hand. They take slots too (§10.6's Offer).
+    pub fn unmanaged_agents(&self, panes: &[super::observe::PaneView]) -> Result<u32> {
+        let managed: std::collections::BTreeSet<String> = self.read(|t| Ok(super::open_launches(t)?.into_iter().filter_map(|l| l.block().map(str::to_string)).collect()))?;
+        Ok(panes.iter().filter(|p| !managed.contains(&p.block) && !self.partition.contains(&p.block) && p.is_agent()).count() as u32)
     }
 
     /// What this worker can do (§3.6): its Rex, the exec-gated activation
@@ -109,7 +124,7 @@ impl Worker {
             agents: vec![agent(AgentApp::ClaudeCode), agent(AgentApp::Codex), agent(AgentApp::Agy), agent(AgentApp::Pi)],
             tools: Default::default(),
             workspace: WorkspaceCaps { folder: true, modes: Default::default(), local_clone: false, bundles: false },
-            limits: Limits { slots: u32::MAX, disk_free_mb: 0, max_bundle_mb: 0 },
+            limits: Limits { slots: self.settings.slots, disk_free_mb: 0, max_bundle_mb: 0 },
             ephemeral: false,
         }
     }

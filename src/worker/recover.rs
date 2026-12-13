@@ -330,14 +330,20 @@ impl Worker {
     /// One pass over the launches that haven't ended. Returns what it found
     /// for each attempt it judged.
     pub async fn sweep(&self, pass: Pass) -> Vec<(ControlId, AttemptRef, Option<Evidence>)> {
-        let out = self.sweep_inner(pass).await;
+        self.sweep_for(None, pass).await
+    }
+
+    /// `sweep`, of one control plane's launches only (an Inspect of the
+    /// whole inventory, M2-B r1 N2), or of every one.
+    pub async fn sweep_for(&self, only: Option<ControlId>, pass: Pass) -> Vec<(ControlId, AttemptRef, Option<Evidence>)> {
+        let out = self.sweep_inner(only, pass).await;
         if pass == Pass::Boot {
             self.set_booted();
         }
         out
     }
 
-    async fn sweep_inner(&self, pass: Pass) -> Vec<(ControlId, AttemptRef, Option<Evidence>)> {
+    async fn sweep_inner(&self, only: Option<ControlId>, pass: Pass) -> Vec<(ControlId, AttemptRef, Option<Evidence>)> {
         let launches = match self.read(super::open_launches) {
             Ok(l) => l,
             Err(e) => {
@@ -345,6 +351,10 @@ impl Worker {
                 return vec![];
             }
         };
+        // B6: each open launch's block held for its control plane, and a
+        // remote one let go once its end is acknowledged.
+        self.refresh_partition(&launches);
+        let launches: Vec<Launch> = launches.into_iter().filter(|l| only.is_none_or(|c| l.control == c)).collect();
         if launches.is_empty() {
             return vec![];
         }
@@ -412,7 +422,7 @@ impl Worker {
                     t.set_create(l.binding, l.spawn, &created)?;
                     t.event(l.control, &stream, Lane::Run, &EventBody::Bound { binding })
                 })?;
-                self.partition.insert(&p.block);
+                self.hold_block(l.control, l.attempt, &p.block);
                 self.made(&p.block);
                 self.mem(|m| m.created_at.insert((l.binding, l.spawn), Instant::now()));
                 self.events.notify_waiters();
@@ -543,7 +553,7 @@ impl Worker {
             t.event(l.control, &Stream::Attempt { attempt: l.attempt }, Lane::Control, &EventBody::WrapperGone { binding: l.binding, reason })
         })?;
         if let Some(b) = l.block() {
-            self.partition.remove(b);
+            self.release_block(l.control, b);
         }
         self.mem(|m| m.unproven.remove(&(l.binding, l.spawn)));
         self.events.notify_waiters();
