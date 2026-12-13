@@ -37,6 +37,14 @@ Inbox row), Approve is offered only for one short line; anything longer
 opens where it's shown whole. The Mac's banner buttons work only on an
 unlocked Mac.
 
+**An agent can't answer its own prompt.** On the hub's socket, the kernel
+says which process is calling. An approve, deny or pick (or an answer by
+binding) from a process that runs under one of this Mac's agent panes is
+refused: "An agent can't answer a permission prompt; you do." That covers
+an agent's own `wh`, `curl` and the tools it starts. The app's listeners
+on 127.0.0.1 and the tailnet can't tell which process is calling, so they
+answer as before.
+
 **What agents and PRs write can't run in the app.** Agent turns, messages,
 PR descriptions, review drafts and Linear text are Markdown. Wheelhouse
 renders them to HTML, sanitizes it (DOMPurify), and inserts the result as
@@ -161,7 +169,9 @@ reviews. Running as you, an agent can:
 - undo the environment the wall sets up, and push with your credentials;
 - call the hub's API on 127.0.0.1 or its socket, the way the app and `wh`
   do. A caller that doesn't say which pane it's in counts as you, so it
-  can approve prompts, post reviews or start agents. It can change
+  can post reviews or start agents, and can approve prompts over
+  127.0.0.1, or from a process it detached from its own (a daemon, a
+  launchd job), which the socket's check doesn't see. It can change
   Settings too (docs/settings.md): a gate to `auto`, a repo's checks, a
   guide or brief. Settings refuses what reaches outside the wall: agents'
   programs and args, any extra argument to an agent but a model (`--model
