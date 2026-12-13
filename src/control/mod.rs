@@ -24,6 +24,8 @@
 //!   deliveries and answers through the worker that holds the pane.
 //! - `forward`: on a Mac whose worker serves the Studio too, a start or a
 //!   run command that's the Studio's, sent there (§11, S9).
+//! - `views`: what the owner API and the change feed serve for a run, a
+//!   worker, a pool and a docket (§21.1, §23.2), and `LinkSource` (M3).
 
 pub mod accept;
 pub mod admit;
@@ -38,4 +40,5 @@ pub mod liveness;
 pub mod normalize;
 pub mod record_outbox;
 pub mod store;
+pub mod views;
 pub mod worker_api;

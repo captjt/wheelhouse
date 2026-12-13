@@ -351,25 +351,10 @@ fn view(c: &Connection, id: RunId) -> Result<RunView> {
     Ok(RunView { run: r.state(states), permitted })
 }
 
-/// What a command may do to a run now (§9.2's `permitted`), in its order.
+/// What a command may do to a run now (§9.2's `permitted`): the feed's
+/// run object says the same (`control::views`, M3-A).
 fn permitted(r: &RunRow, current: Option<&AttemptRow>) -> Vec<&'static str> {
-    let phase = current.map(|a| a.phase).filter(|p| *p != AttemptPhase::Ended);
-    let uncertain = matches!(phase, Some(AttemptPhase::Unknown | AttemptPhase::Quarantined));
-    let mut out = Vec::new();
-    if r.status != RunStatus::Ended && r.desired == Desired::Run && phase != Some(AttemptPhase::Quarantined) {
-        out.push("cancel");
-    }
-    let retryable = r.status == RunStatus::Ended && matches!(r.outcome, Some(Outcome::Failed | Outcome::Lost | Outcome::NotStarted | Outcome::Superseded));
-    if retryable || uncertain {
-        out.push("retry");
-    }
-    if phase == Some(AttemptPhase::Quarantined) {
-        out.push("resolve");
-    }
-    if uncertain {
-        out.push("mark_lost");
-    }
-    out
+    crate::control::views::permitted(r, current)
 }
 
 #[derive(Deserialize)]

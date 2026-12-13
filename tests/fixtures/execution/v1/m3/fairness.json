@@ -331,7 +331,7 @@
         },
         "project": "repo:acme/noisy",
         "queue_seq": 3,
-        "waited_ms": 120000,
+        "waited_ms": 0,
         "origin": null,
         "lineage_home": null,
         "needs": [],
@@ -371,7 +371,7 @@
         },
         "project": "repo:acme/noisy",
         "queue_seq": 4,
-        "waited_ms": 660000,
+        "waited_ms": 0,
         "origin": null,
         "lineage_home": null,
         "needs": [],
@@ -411,7 +411,7 @@
         },
         "project": "repo:acme/noisy",
         "queue_seq": 5,
-        "waited_ms": 660000,
+        "waited_ms": 0,
         "origin": null,
         "lineage_home": null,
         "needs": [],
@@ -451,7 +451,7 @@
         },
         "project": "repo:acme/noisy",
         "queue_seq": 6,
-        "waited_ms": 660000,
+        "waited_ms": 0,
         "origin": null,
         "lineage_home": null,
         "needs": [],
@@ -491,7 +491,7 @@
         },
         "project": "repo:acme/noisy",
         "queue_seq": 7,
-        "waited_ms": 660000,
+        "waited_ms": 0,
         "origin": null,
         "lineage_home": null,
         "needs": [],
@@ -531,7 +531,7 @@
         },
         "project": "repo:acme/noisy",
         "queue_seq": 8,
-        "waited_ms": 660000,
+        "waited_ms": 0,
         "origin": null,
         "lineage_home": null,
         "needs": [],
@@ -571,7 +571,7 @@
         },
         "project": "repo:acme/noisy",
         "queue_seq": 9,
-        "waited_ms": 660000,
+        "waited_ms": 0,
         "origin": null,
         "lineage_home": null,
         "needs": [],
@@ -611,7 +611,7 @@
         },
         "project": "repo:acme/noisy",
         "queue_seq": 10,
-        "waited_ms": 660000,
+        "waited_ms": 0,
         "origin": null,
         "lineage_home": null,
         "needs": [],
@@ -651,7 +651,7 @@
         },
         "project": "repo:acme/noisy",
         "queue_seq": 11,
-        "waited_ms": 660000,
+        "waited_ms": 0,
         "origin": null,
         "lineage_home": null,
         "needs": [],
@@ -691,7 +691,7 @@
         },
         "project": "repo:acme/noisy",
         "queue_seq": 12,
-        "waited_ms": 660000,
+        "waited_ms": 0,
         "origin": null,
         "lineage_home": null,
         "needs": [],
@@ -753,13 +753,496 @@
       "892f7ca88a3063d09d5764913a3b18bb": "D-80/r11",
       "e1cae66ea1250107658ca352e5fec317": "D-80/r12",
       "ba18a31cfad1b5fc2edfc0868e67291d": "D-81/r1"
-    }
+    },
+    "demand_note": "noisy and late are each run as it enters the queue (waited_ms 0, its queue_seq its order). Each pass's demand is plan's input at that pass: the runs that have arrived and weren't offered before it, each with waited_ms = the pass's at_ms − its arrival (§18.2: now − queued_at; M3-A r1)."
   },
   "passes": [
     {
       "pass": 1,
       "at_ms": 0,
       "ended_before": [],
+      "demand": [
+        {
+          "run": "29f07633a2c1515402038081c1e9e62a",
+          "revision": 1,
+          "docket": "D-80",
+          "spec": {
+            "v": 1,
+            "target": {
+              "kind": "docket",
+              "docket": "D-80"
+            },
+            "role": {
+              "kind": "reviewer",
+              "instance": "review:acme/noisy#80/r1/n1"
+            },
+            "agent": {
+              "app": "claude-code"
+            },
+            "workspace": {
+              "kind": "git",
+              "repo": "acme/noisy",
+              "head": "2222222222222222222222222222222222222222",
+              "mode": "isolated"
+            },
+            "placement": {
+              "mode": "auto"
+            },
+            "resources": {
+              "slots": 1
+            },
+            "priority": "normal"
+          },
+          "project": "repo:acme/noisy",
+          "queue_seq": 1,
+          "waited_ms": 0,
+          "origin": null,
+          "lineage_home": null,
+          "needs": [],
+          "declined": [],
+          "writer_key": null
+        },
+        {
+          "run": "a161e97b545fe543421b1b30c4e2649c",
+          "revision": 1,
+          "docket": "D-80",
+          "spec": {
+            "v": 1,
+            "target": {
+              "kind": "docket",
+              "docket": "D-80"
+            },
+            "role": {
+              "kind": "reviewer",
+              "instance": "review:acme/noisy#80/r1/n2"
+            },
+            "agent": {
+              "app": "claude-code"
+            },
+            "workspace": {
+              "kind": "git",
+              "repo": "acme/noisy",
+              "head": "2222222222222222222222222222222222222222",
+              "mode": "isolated"
+            },
+            "placement": {
+              "mode": "auto"
+            },
+            "resources": {
+              "slots": 1
+            },
+            "priority": "normal"
+          },
+          "project": "repo:acme/noisy",
+          "queue_seq": 2,
+          "waited_ms": 0,
+          "origin": null,
+          "lineage_home": null,
+          "needs": [],
+          "declined": [],
+          "writer_key": null
+        },
+        {
+          "run": "431ac9d4a23d371e810213006514eb82",
+          "revision": 1,
+          "docket": "D-80",
+          "spec": {
+            "v": 1,
+            "target": {
+              "kind": "docket",
+              "docket": "D-80"
+            },
+            "role": {
+              "kind": "reviewer",
+              "instance": "review:acme/noisy#80/r1/n3"
+            },
+            "agent": {
+              "app": "claude-code"
+            },
+            "workspace": {
+              "kind": "git",
+              "repo": "acme/noisy",
+              "head": "2222222222222222222222222222222222222222",
+              "mode": "isolated"
+            },
+            "placement": {
+              "mode": "auto"
+            },
+            "resources": {
+              "slots": 1
+            },
+            "priority": "normal"
+          },
+          "project": "repo:acme/noisy",
+          "queue_seq": 3,
+          "waited_ms": 0,
+          "origin": null,
+          "lineage_home": null,
+          "needs": [],
+          "declined": [],
+          "writer_key": null
+        },
+        {
+          "run": "b79b1d3f29e46a9afbeb7b32a0d2c27a",
+          "revision": 1,
+          "docket": "D-80",
+          "spec": {
+            "v": 1,
+            "target": {
+              "kind": "docket",
+              "docket": "D-80"
+            },
+            "role": {
+              "kind": "reviewer",
+              "instance": "review:acme/noisy#80/r1/n4"
+            },
+            "agent": {
+              "app": "claude-code"
+            },
+            "workspace": {
+              "kind": "git",
+              "repo": "acme/noisy",
+              "head": "2222222222222222222222222222222222222222",
+              "mode": "isolated"
+            },
+            "placement": {
+              "mode": "auto"
+            },
+            "resources": {
+              "slots": 1
+            },
+            "priority": "normal"
+          },
+          "project": "repo:acme/noisy",
+          "queue_seq": 4,
+          "waited_ms": 0,
+          "origin": null,
+          "lineage_home": null,
+          "needs": [],
+          "declined": [],
+          "writer_key": null
+        },
+        {
+          "run": "004f07f40a3660a0854129f6a84a85f5",
+          "revision": 1,
+          "docket": "D-80",
+          "spec": {
+            "v": 1,
+            "target": {
+              "kind": "docket",
+              "docket": "D-80"
+            },
+            "role": {
+              "kind": "reviewer",
+              "instance": "review:acme/noisy#80/r1/n5"
+            },
+            "agent": {
+              "app": "claude-code"
+            },
+            "workspace": {
+              "kind": "git",
+              "repo": "acme/noisy",
+              "head": "2222222222222222222222222222222222222222",
+              "mode": "isolated"
+            },
+            "placement": {
+              "mode": "auto"
+            },
+            "resources": {
+              "slots": 1
+            },
+            "priority": "normal"
+          },
+          "project": "repo:acme/noisy",
+          "queue_seq": 5,
+          "waited_ms": 0,
+          "origin": null,
+          "lineage_home": null,
+          "needs": [],
+          "declined": [],
+          "writer_key": null
+        },
+        {
+          "run": "eb2f6f0d7373d47b5638cd9e4f47c623",
+          "revision": 1,
+          "docket": "D-80",
+          "spec": {
+            "v": 1,
+            "target": {
+              "kind": "docket",
+              "docket": "D-80"
+            },
+            "role": {
+              "kind": "reviewer",
+              "instance": "review:acme/noisy#80/r1/n6"
+            },
+            "agent": {
+              "app": "claude-code"
+            },
+            "workspace": {
+              "kind": "git",
+              "repo": "acme/noisy",
+              "head": "2222222222222222222222222222222222222222",
+              "mode": "isolated"
+            },
+            "placement": {
+              "mode": "auto"
+            },
+            "resources": {
+              "slots": 1
+            },
+            "priority": "normal"
+          },
+          "project": "repo:acme/noisy",
+          "queue_seq": 6,
+          "waited_ms": 0,
+          "origin": null,
+          "lineage_home": null,
+          "needs": [],
+          "declined": [],
+          "writer_key": null
+        },
+        {
+          "run": "3de5408ba538b8b0e14537bcc73c7fec",
+          "revision": 1,
+          "docket": "D-80",
+          "spec": {
+            "v": 1,
+            "target": {
+              "kind": "docket",
+              "docket": "D-80"
+            },
+            "role": {
+              "kind": "reviewer",
+              "instance": "review:acme/noisy#80/r1/n7"
+            },
+            "agent": {
+              "app": "claude-code"
+            },
+            "workspace": {
+              "kind": "git",
+              "repo": "acme/noisy",
+              "head": "2222222222222222222222222222222222222222",
+              "mode": "isolated"
+            },
+            "placement": {
+              "mode": "auto"
+            },
+            "resources": {
+              "slots": 1
+            },
+            "priority": "normal"
+          },
+          "project": "repo:acme/noisy",
+          "queue_seq": 7,
+          "waited_ms": 0,
+          "origin": null,
+          "lineage_home": null,
+          "needs": [],
+          "declined": [],
+          "writer_key": null
+        },
+        {
+          "run": "ebebdd5a009be40d48e7db808fd5e120",
+          "revision": 1,
+          "docket": "D-80",
+          "spec": {
+            "v": 1,
+            "target": {
+              "kind": "docket",
+              "docket": "D-80"
+            },
+            "role": {
+              "kind": "reviewer",
+              "instance": "review:acme/noisy#80/r1/n8"
+            },
+            "agent": {
+              "app": "claude-code"
+            },
+            "workspace": {
+              "kind": "git",
+              "repo": "acme/noisy",
+              "head": "2222222222222222222222222222222222222222",
+              "mode": "isolated"
+            },
+            "placement": {
+              "mode": "auto"
+            },
+            "resources": {
+              "slots": 1
+            },
+            "priority": "normal"
+          },
+          "project": "repo:acme/noisy",
+          "queue_seq": 8,
+          "waited_ms": 0,
+          "origin": null,
+          "lineage_home": null,
+          "needs": [],
+          "declined": [],
+          "writer_key": null
+        },
+        {
+          "run": "e52e767c70392def2ec64eeff3909ac9",
+          "revision": 1,
+          "docket": "D-80",
+          "spec": {
+            "v": 1,
+            "target": {
+              "kind": "docket",
+              "docket": "D-80"
+            },
+            "role": {
+              "kind": "reviewer",
+              "instance": "review:acme/noisy#80/r1/n9"
+            },
+            "agent": {
+              "app": "claude-code"
+            },
+            "workspace": {
+              "kind": "git",
+              "repo": "acme/noisy",
+              "head": "2222222222222222222222222222222222222222",
+              "mode": "isolated"
+            },
+            "placement": {
+              "mode": "auto"
+            },
+            "resources": {
+              "slots": 1
+            },
+            "priority": "normal"
+          },
+          "project": "repo:acme/noisy",
+          "queue_seq": 9,
+          "waited_ms": 0,
+          "origin": null,
+          "lineage_home": null,
+          "needs": [],
+          "declined": [],
+          "writer_key": null
+        },
+        {
+          "run": "b970e18313625b7ece763adf7be776ef",
+          "revision": 1,
+          "docket": "D-80",
+          "spec": {
+            "v": 1,
+            "target": {
+              "kind": "docket",
+              "docket": "D-80"
+            },
+            "role": {
+              "kind": "reviewer",
+              "instance": "review:acme/noisy#80/r1/n10"
+            },
+            "agent": {
+              "app": "claude-code"
+            },
+            "workspace": {
+              "kind": "git",
+              "repo": "acme/noisy",
+              "head": "2222222222222222222222222222222222222222",
+              "mode": "isolated"
+            },
+            "placement": {
+              "mode": "auto"
+            },
+            "resources": {
+              "slots": 1
+            },
+            "priority": "normal"
+          },
+          "project": "repo:acme/noisy",
+          "queue_seq": 10,
+          "waited_ms": 0,
+          "origin": null,
+          "lineage_home": null,
+          "needs": [],
+          "declined": [],
+          "writer_key": null
+        },
+        {
+          "run": "892f7ca88a3063d09d5764913a3b18bb",
+          "revision": 1,
+          "docket": "D-80",
+          "spec": {
+            "v": 1,
+            "target": {
+              "kind": "docket",
+              "docket": "D-80"
+            },
+            "role": {
+              "kind": "reviewer",
+              "instance": "review:acme/noisy#80/r1/n11"
+            },
+            "agent": {
+              "app": "claude-code"
+            },
+            "workspace": {
+              "kind": "git",
+              "repo": "acme/noisy",
+              "head": "2222222222222222222222222222222222222222",
+              "mode": "isolated"
+            },
+            "placement": {
+              "mode": "auto"
+            },
+            "resources": {
+              "slots": 1
+            },
+            "priority": "normal"
+          },
+          "project": "repo:acme/noisy",
+          "queue_seq": 11,
+          "waited_ms": 0,
+          "origin": null,
+          "lineage_home": null,
+          "needs": [],
+          "declined": [],
+          "writer_key": null
+        },
+        {
+          "run": "e1cae66ea1250107658ca352e5fec317",
+          "revision": 1,
+          "docket": "D-80",
+          "spec": {
+            "v": 1,
+            "target": {
+              "kind": "docket",
+              "docket": "D-80"
+            },
+            "role": {
+              "kind": "reviewer",
+              "instance": "review:acme/noisy#80/r1/n12"
+            },
+            "agent": {
+              "app": "claude-code"
+            },
+            "workspace": {
+              "kind": "git",
+              "repo": "acme/noisy",
+              "head": "2222222222222222222222222222222222222222",
+              "mode": "isolated"
+            },
+            "placement": {
+              "mode": "auto"
+            },
+            "resources": {
+              "slots": 1
+            },
+            "priority": "normal"
+          },
+          "project": "repo:acme/noisy",
+          "queue_seq": 12,
+          "waited_ms": 0,
+          "origin": null,
+          "lineage_home": null,
+          "needs": [],
+          "declined": [],
+          "writer_key": null
+        }
+      ],
       "arrived": null,
       "effective": {
         "D-80/r3": "normal",
@@ -845,6 +1328,447 @@
       "pass": 2,
       "at_ms": 60000,
       "ended_before": [],
+      "demand": [
+        {
+          "run": "431ac9d4a23d371e810213006514eb82",
+          "revision": 1,
+          "docket": "D-80",
+          "spec": {
+            "v": 1,
+            "target": {
+              "kind": "docket",
+              "docket": "D-80"
+            },
+            "role": {
+              "kind": "reviewer",
+              "instance": "review:acme/noisy#80/r1/n3"
+            },
+            "agent": {
+              "app": "claude-code"
+            },
+            "workspace": {
+              "kind": "git",
+              "repo": "acme/noisy",
+              "head": "2222222222222222222222222222222222222222",
+              "mode": "isolated"
+            },
+            "placement": {
+              "mode": "auto"
+            },
+            "resources": {
+              "slots": 1
+            },
+            "priority": "normal"
+          },
+          "project": "repo:acme/noisy",
+          "queue_seq": 3,
+          "waited_ms": 60000,
+          "origin": null,
+          "lineage_home": null,
+          "needs": [],
+          "declined": [],
+          "writer_key": null
+        },
+        {
+          "run": "b79b1d3f29e46a9afbeb7b32a0d2c27a",
+          "revision": 1,
+          "docket": "D-80",
+          "spec": {
+            "v": 1,
+            "target": {
+              "kind": "docket",
+              "docket": "D-80"
+            },
+            "role": {
+              "kind": "reviewer",
+              "instance": "review:acme/noisy#80/r1/n4"
+            },
+            "agent": {
+              "app": "claude-code"
+            },
+            "workspace": {
+              "kind": "git",
+              "repo": "acme/noisy",
+              "head": "2222222222222222222222222222222222222222",
+              "mode": "isolated"
+            },
+            "placement": {
+              "mode": "auto"
+            },
+            "resources": {
+              "slots": 1
+            },
+            "priority": "normal"
+          },
+          "project": "repo:acme/noisy",
+          "queue_seq": 4,
+          "waited_ms": 60000,
+          "origin": null,
+          "lineage_home": null,
+          "needs": [],
+          "declined": [],
+          "writer_key": null
+        },
+        {
+          "run": "004f07f40a3660a0854129f6a84a85f5",
+          "revision": 1,
+          "docket": "D-80",
+          "spec": {
+            "v": 1,
+            "target": {
+              "kind": "docket",
+              "docket": "D-80"
+            },
+            "role": {
+              "kind": "reviewer",
+              "instance": "review:acme/noisy#80/r1/n5"
+            },
+            "agent": {
+              "app": "claude-code"
+            },
+            "workspace": {
+              "kind": "git",
+              "repo": "acme/noisy",
+              "head": "2222222222222222222222222222222222222222",
+              "mode": "isolated"
+            },
+            "placement": {
+              "mode": "auto"
+            },
+            "resources": {
+              "slots": 1
+            },
+            "priority": "normal"
+          },
+          "project": "repo:acme/noisy",
+          "queue_seq": 5,
+          "waited_ms": 60000,
+          "origin": null,
+          "lineage_home": null,
+          "needs": [],
+          "declined": [],
+          "writer_key": null
+        },
+        {
+          "run": "eb2f6f0d7373d47b5638cd9e4f47c623",
+          "revision": 1,
+          "docket": "D-80",
+          "spec": {
+            "v": 1,
+            "target": {
+              "kind": "docket",
+              "docket": "D-80"
+            },
+            "role": {
+              "kind": "reviewer",
+              "instance": "review:acme/noisy#80/r1/n6"
+            },
+            "agent": {
+              "app": "claude-code"
+            },
+            "workspace": {
+              "kind": "git",
+              "repo": "acme/noisy",
+              "head": "2222222222222222222222222222222222222222",
+              "mode": "isolated"
+            },
+            "placement": {
+              "mode": "auto"
+            },
+            "resources": {
+              "slots": 1
+            },
+            "priority": "normal"
+          },
+          "project": "repo:acme/noisy",
+          "queue_seq": 6,
+          "waited_ms": 60000,
+          "origin": null,
+          "lineage_home": null,
+          "needs": [],
+          "declined": [],
+          "writer_key": null
+        },
+        {
+          "run": "3de5408ba538b8b0e14537bcc73c7fec",
+          "revision": 1,
+          "docket": "D-80",
+          "spec": {
+            "v": 1,
+            "target": {
+              "kind": "docket",
+              "docket": "D-80"
+            },
+            "role": {
+              "kind": "reviewer",
+              "instance": "review:acme/noisy#80/r1/n7"
+            },
+            "agent": {
+              "app": "claude-code"
+            },
+            "workspace": {
+              "kind": "git",
+              "repo": "acme/noisy",
+              "head": "2222222222222222222222222222222222222222",
+              "mode": "isolated"
+            },
+            "placement": {
+              "mode": "auto"
+            },
+            "resources": {
+              "slots": 1
+            },
+            "priority": "normal"
+          },
+          "project": "repo:acme/noisy",
+          "queue_seq": 7,
+          "waited_ms": 60000,
+          "origin": null,
+          "lineage_home": null,
+          "needs": [],
+          "declined": [],
+          "writer_key": null
+        },
+        {
+          "run": "ebebdd5a009be40d48e7db808fd5e120",
+          "revision": 1,
+          "docket": "D-80",
+          "spec": {
+            "v": 1,
+            "target": {
+              "kind": "docket",
+              "docket": "D-80"
+            },
+            "role": {
+              "kind": "reviewer",
+              "instance": "review:acme/noisy#80/r1/n8"
+            },
+            "agent": {
+              "app": "claude-code"
+            },
+            "workspace": {
+              "kind": "git",
+              "repo": "acme/noisy",
+              "head": "2222222222222222222222222222222222222222",
+              "mode": "isolated"
+            },
+            "placement": {
+              "mode": "auto"
+            },
+            "resources": {
+              "slots": 1
+            },
+            "priority": "normal"
+          },
+          "project": "repo:acme/noisy",
+          "queue_seq": 8,
+          "waited_ms": 60000,
+          "origin": null,
+          "lineage_home": null,
+          "needs": [],
+          "declined": [],
+          "writer_key": null
+        },
+        {
+          "run": "e52e767c70392def2ec64eeff3909ac9",
+          "revision": 1,
+          "docket": "D-80",
+          "spec": {
+            "v": 1,
+            "target": {
+              "kind": "docket",
+              "docket": "D-80"
+            },
+            "role": {
+              "kind": "reviewer",
+              "instance": "review:acme/noisy#80/r1/n9"
+            },
+            "agent": {
+              "app": "claude-code"
+            },
+            "workspace": {
+              "kind": "git",
+              "repo": "acme/noisy",
+              "head": "2222222222222222222222222222222222222222",
+              "mode": "isolated"
+            },
+            "placement": {
+              "mode": "auto"
+            },
+            "resources": {
+              "slots": 1
+            },
+            "priority": "normal"
+          },
+          "project": "repo:acme/noisy",
+          "queue_seq": 9,
+          "waited_ms": 60000,
+          "origin": null,
+          "lineage_home": null,
+          "needs": [],
+          "declined": [],
+          "writer_key": null
+        },
+        {
+          "run": "b970e18313625b7ece763adf7be776ef",
+          "revision": 1,
+          "docket": "D-80",
+          "spec": {
+            "v": 1,
+            "target": {
+              "kind": "docket",
+              "docket": "D-80"
+            },
+            "role": {
+              "kind": "reviewer",
+              "instance": "review:acme/noisy#80/r1/n10"
+            },
+            "agent": {
+              "app": "claude-code"
+            },
+            "workspace": {
+              "kind": "git",
+              "repo": "acme/noisy",
+              "head": "2222222222222222222222222222222222222222",
+              "mode": "isolated"
+            },
+            "placement": {
+              "mode": "auto"
+            },
+            "resources": {
+              "slots": 1
+            },
+            "priority": "normal"
+          },
+          "project": "repo:acme/noisy",
+          "queue_seq": 10,
+          "waited_ms": 60000,
+          "origin": null,
+          "lineage_home": null,
+          "needs": [],
+          "declined": [],
+          "writer_key": null
+        },
+        {
+          "run": "892f7ca88a3063d09d5764913a3b18bb",
+          "revision": 1,
+          "docket": "D-80",
+          "spec": {
+            "v": 1,
+            "target": {
+              "kind": "docket",
+              "docket": "D-80"
+            },
+            "role": {
+              "kind": "reviewer",
+              "instance": "review:acme/noisy#80/r1/n11"
+            },
+            "agent": {
+              "app": "claude-code"
+            },
+            "workspace": {
+              "kind": "git",
+              "repo": "acme/noisy",
+              "head": "2222222222222222222222222222222222222222",
+              "mode": "isolated"
+            },
+            "placement": {
+              "mode": "auto"
+            },
+            "resources": {
+              "slots": 1
+            },
+            "priority": "normal"
+          },
+          "project": "repo:acme/noisy",
+          "queue_seq": 11,
+          "waited_ms": 60000,
+          "origin": null,
+          "lineage_home": null,
+          "needs": [],
+          "declined": [],
+          "writer_key": null
+        },
+        {
+          "run": "e1cae66ea1250107658ca352e5fec317",
+          "revision": 1,
+          "docket": "D-80",
+          "spec": {
+            "v": 1,
+            "target": {
+              "kind": "docket",
+              "docket": "D-80"
+            },
+            "role": {
+              "kind": "reviewer",
+              "instance": "review:acme/noisy#80/r1/n12"
+            },
+            "agent": {
+              "app": "claude-code"
+            },
+            "workspace": {
+              "kind": "git",
+              "repo": "acme/noisy",
+              "head": "2222222222222222222222222222222222222222",
+              "mode": "isolated"
+            },
+            "placement": {
+              "mode": "auto"
+            },
+            "resources": {
+              "slots": 1
+            },
+            "priority": "normal"
+          },
+          "project": "repo:acme/noisy",
+          "queue_seq": 12,
+          "waited_ms": 60000,
+          "origin": null,
+          "lineage_home": null,
+          "needs": [],
+          "declined": [],
+          "writer_key": null
+        },
+        {
+          "run": "ba18a31cfad1b5fc2edfc0868e67291d",
+          "revision": 1,
+          "docket": "D-81",
+          "spec": {
+            "v": 1,
+            "target": {
+              "kind": "docket",
+              "docket": "D-81"
+            },
+            "role": {
+              "kind": "agent"
+            },
+            "agent": {
+              "app": "claude-code"
+            },
+            "workspace": {
+              "kind": "git",
+              "repo": "acme/late",
+              "head": "3333333333333333333333333333333333333333",
+              "mode": "isolated"
+            },
+            "placement": {
+              "mode": "auto"
+            },
+            "resources": {
+              "slots": 1
+            },
+            "priority": "interactive"
+          },
+          "project": "repo:acme/late",
+          "queue_seq": 13,
+          "waited_ms": 0,
+          "origin": null,
+          "lineage_home": null,
+          "needs": [],
+          "declined": [],
+          "writer_key": null
+        }
+      ],
       "arrived": "D-81/r1",
       "effective": {
         "D-80/r3": "normal",
@@ -919,6 +1843,408 @@
       "ended_before": [
         "D-80/r1"
       ],
+      "demand": [
+        {
+          "run": "431ac9d4a23d371e810213006514eb82",
+          "revision": 1,
+          "docket": "D-80",
+          "spec": {
+            "v": 1,
+            "target": {
+              "kind": "docket",
+              "docket": "D-80"
+            },
+            "role": {
+              "kind": "reviewer",
+              "instance": "review:acme/noisy#80/r1/n3"
+            },
+            "agent": {
+              "app": "claude-code"
+            },
+            "workspace": {
+              "kind": "git",
+              "repo": "acme/noisy",
+              "head": "2222222222222222222222222222222222222222",
+              "mode": "isolated"
+            },
+            "placement": {
+              "mode": "auto"
+            },
+            "resources": {
+              "slots": 1
+            },
+            "priority": "normal"
+          },
+          "project": "repo:acme/noisy",
+          "queue_seq": 3,
+          "waited_ms": 120000,
+          "origin": null,
+          "lineage_home": null,
+          "needs": [],
+          "declined": [],
+          "writer_key": null
+        },
+        {
+          "run": "b79b1d3f29e46a9afbeb7b32a0d2c27a",
+          "revision": 1,
+          "docket": "D-80",
+          "spec": {
+            "v": 1,
+            "target": {
+              "kind": "docket",
+              "docket": "D-80"
+            },
+            "role": {
+              "kind": "reviewer",
+              "instance": "review:acme/noisy#80/r1/n4"
+            },
+            "agent": {
+              "app": "claude-code"
+            },
+            "workspace": {
+              "kind": "git",
+              "repo": "acme/noisy",
+              "head": "2222222222222222222222222222222222222222",
+              "mode": "isolated"
+            },
+            "placement": {
+              "mode": "auto"
+            },
+            "resources": {
+              "slots": 1
+            },
+            "priority": "normal"
+          },
+          "project": "repo:acme/noisy",
+          "queue_seq": 4,
+          "waited_ms": 120000,
+          "origin": null,
+          "lineage_home": null,
+          "needs": [],
+          "declined": [],
+          "writer_key": null
+        },
+        {
+          "run": "004f07f40a3660a0854129f6a84a85f5",
+          "revision": 1,
+          "docket": "D-80",
+          "spec": {
+            "v": 1,
+            "target": {
+              "kind": "docket",
+              "docket": "D-80"
+            },
+            "role": {
+              "kind": "reviewer",
+              "instance": "review:acme/noisy#80/r1/n5"
+            },
+            "agent": {
+              "app": "claude-code"
+            },
+            "workspace": {
+              "kind": "git",
+              "repo": "acme/noisy",
+              "head": "2222222222222222222222222222222222222222",
+              "mode": "isolated"
+            },
+            "placement": {
+              "mode": "auto"
+            },
+            "resources": {
+              "slots": 1
+            },
+            "priority": "normal"
+          },
+          "project": "repo:acme/noisy",
+          "queue_seq": 5,
+          "waited_ms": 120000,
+          "origin": null,
+          "lineage_home": null,
+          "needs": [],
+          "declined": [],
+          "writer_key": null
+        },
+        {
+          "run": "eb2f6f0d7373d47b5638cd9e4f47c623",
+          "revision": 1,
+          "docket": "D-80",
+          "spec": {
+            "v": 1,
+            "target": {
+              "kind": "docket",
+              "docket": "D-80"
+            },
+            "role": {
+              "kind": "reviewer",
+              "instance": "review:acme/noisy#80/r1/n6"
+            },
+            "agent": {
+              "app": "claude-code"
+            },
+            "workspace": {
+              "kind": "git",
+              "repo": "acme/noisy",
+              "head": "2222222222222222222222222222222222222222",
+              "mode": "isolated"
+            },
+            "placement": {
+              "mode": "auto"
+            },
+            "resources": {
+              "slots": 1
+            },
+            "priority": "normal"
+          },
+          "project": "repo:acme/noisy",
+          "queue_seq": 6,
+          "waited_ms": 120000,
+          "origin": null,
+          "lineage_home": null,
+          "needs": [],
+          "declined": [],
+          "writer_key": null
+        },
+        {
+          "run": "3de5408ba538b8b0e14537bcc73c7fec",
+          "revision": 1,
+          "docket": "D-80",
+          "spec": {
+            "v": 1,
+            "target": {
+              "kind": "docket",
+              "docket": "D-80"
+            },
+            "role": {
+              "kind": "reviewer",
+              "instance": "review:acme/noisy#80/r1/n7"
+            },
+            "agent": {
+              "app": "claude-code"
+            },
+            "workspace": {
+              "kind": "git",
+              "repo": "acme/noisy",
+              "head": "2222222222222222222222222222222222222222",
+              "mode": "isolated"
+            },
+            "placement": {
+              "mode": "auto"
+            },
+            "resources": {
+              "slots": 1
+            },
+            "priority": "normal"
+          },
+          "project": "repo:acme/noisy",
+          "queue_seq": 7,
+          "waited_ms": 120000,
+          "origin": null,
+          "lineage_home": null,
+          "needs": [],
+          "declined": [],
+          "writer_key": null
+        },
+        {
+          "run": "ebebdd5a009be40d48e7db808fd5e120",
+          "revision": 1,
+          "docket": "D-80",
+          "spec": {
+            "v": 1,
+            "target": {
+              "kind": "docket",
+              "docket": "D-80"
+            },
+            "role": {
+              "kind": "reviewer",
+              "instance": "review:acme/noisy#80/r1/n8"
+            },
+            "agent": {
+              "app": "claude-code"
+            },
+            "workspace": {
+              "kind": "git",
+              "repo": "acme/noisy",
+              "head": "2222222222222222222222222222222222222222",
+              "mode": "isolated"
+            },
+            "placement": {
+              "mode": "auto"
+            },
+            "resources": {
+              "slots": 1
+            },
+            "priority": "normal"
+          },
+          "project": "repo:acme/noisy",
+          "queue_seq": 8,
+          "waited_ms": 120000,
+          "origin": null,
+          "lineage_home": null,
+          "needs": [],
+          "declined": [],
+          "writer_key": null
+        },
+        {
+          "run": "e52e767c70392def2ec64eeff3909ac9",
+          "revision": 1,
+          "docket": "D-80",
+          "spec": {
+            "v": 1,
+            "target": {
+              "kind": "docket",
+              "docket": "D-80"
+            },
+            "role": {
+              "kind": "reviewer",
+              "instance": "review:acme/noisy#80/r1/n9"
+            },
+            "agent": {
+              "app": "claude-code"
+            },
+            "workspace": {
+              "kind": "git",
+              "repo": "acme/noisy",
+              "head": "2222222222222222222222222222222222222222",
+              "mode": "isolated"
+            },
+            "placement": {
+              "mode": "auto"
+            },
+            "resources": {
+              "slots": 1
+            },
+            "priority": "normal"
+          },
+          "project": "repo:acme/noisy",
+          "queue_seq": 9,
+          "waited_ms": 120000,
+          "origin": null,
+          "lineage_home": null,
+          "needs": [],
+          "declined": [],
+          "writer_key": null
+        },
+        {
+          "run": "b970e18313625b7ece763adf7be776ef",
+          "revision": 1,
+          "docket": "D-80",
+          "spec": {
+            "v": 1,
+            "target": {
+              "kind": "docket",
+              "docket": "D-80"
+            },
+            "role": {
+              "kind": "reviewer",
+              "instance": "review:acme/noisy#80/r1/n10"
+            },
+            "agent": {
+              "app": "claude-code"
+            },
+            "workspace": {
+              "kind": "git",
+              "repo": "acme/noisy",
+              "head": "2222222222222222222222222222222222222222",
+              "mode": "isolated"
+            },
+            "placement": {
+              "mode": "auto"
+            },
+            "resources": {
+              "slots": 1
+            },
+            "priority": "normal"
+          },
+          "project": "repo:acme/noisy",
+          "queue_seq": 10,
+          "waited_ms": 120000,
+          "origin": null,
+          "lineage_home": null,
+          "needs": [],
+          "declined": [],
+          "writer_key": null
+        },
+        {
+          "run": "892f7ca88a3063d09d5764913a3b18bb",
+          "revision": 1,
+          "docket": "D-80",
+          "spec": {
+            "v": 1,
+            "target": {
+              "kind": "docket",
+              "docket": "D-80"
+            },
+            "role": {
+              "kind": "reviewer",
+              "instance": "review:acme/noisy#80/r1/n11"
+            },
+            "agent": {
+              "app": "claude-code"
+            },
+            "workspace": {
+              "kind": "git",
+              "repo": "acme/noisy",
+              "head": "2222222222222222222222222222222222222222",
+              "mode": "isolated"
+            },
+            "placement": {
+              "mode": "auto"
+            },
+            "resources": {
+              "slots": 1
+            },
+            "priority": "normal"
+          },
+          "project": "repo:acme/noisy",
+          "queue_seq": 11,
+          "waited_ms": 120000,
+          "origin": null,
+          "lineage_home": null,
+          "needs": [],
+          "declined": [],
+          "writer_key": null
+        },
+        {
+          "run": "e1cae66ea1250107658ca352e5fec317",
+          "revision": 1,
+          "docket": "D-80",
+          "spec": {
+            "v": 1,
+            "target": {
+              "kind": "docket",
+              "docket": "D-80"
+            },
+            "role": {
+              "kind": "reviewer",
+              "instance": "review:acme/noisy#80/r1/n12"
+            },
+            "agent": {
+              "app": "claude-code"
+            },
+            "workspace": {
+              "kind": "git",
+              "repo": "acme/noisy",
+              "head": "2222222222222222222222222222222222222222",
+              "mode": "isolated"
+            },
+            "placement": {
+              "mode": "auto"
+            },
+            "resources": {
+              "slots": 1
+            },
+            "priority": "normal"
+          },
+          "project": "repo:acme/noisy",
+          "queue_seq": 12,
+          "waited_ms": 120000,
+          "origin": null,
+          "lineage_home": null,
+          "needs": [],
+          "declined": [],
+          "writer_key": null
+        }
+      ],
       "arrived": null,
       "effective": {
         "D-80/r4": "normal",
@@ -991,6 +2317,368 @@
       "pass": 4,
       "at_ms": 660000,
       "ended_before": [],
+      "demand": [
+        {
+          "run": "b79b1d3f29e46a9afbeb7b32a0d2c27a",
+          "revision": 1,
+          "docket": "D-80",
+          "spec": {
+            "v": 1,
+            "target": {
+              "kind": "docket",
+              "docket": "D-80"
+            },
+            "role": {
+              "kind": "reviewer",
+              "instance": "review:acme/noisy#80/r1/n4"
+            },
+            "agent": {
+              "app": "claude-code"
+            },
+            "workspace": {
+              "kind": "git",
+              "repo": "acme/noisy",
+              "head": "2222222222222222222222222222222222222222",
+              "mode": "isolated"
+            },
+            "placement": {
+              "mode": "auto"
+            },
+            "resources": {
+              "slots": 1
+            },
+            "priority": "normal"
+          },
+          "project": "repo:acme/noisy",
+          "queue_seq": 4,
+          "waited_ms": 660000,
+          "origin": null,
+          "lineage_home": null,
+          "needs": [],
+          "declined": [],
+          "writer_key": null
+        },
+        {
+          "run": "004f07f40a3660a0854129f6a84a85f5",
+          "revision": 1,
+          "docket": "D-80",
+          "spec": {
+            "v": 1,
+            "target": {
+              "kind": "docket",
+              "docket": "D-80"
+            },
+            "role": {
+              "kind": "reviewer",
+              "instance": "review:acme/noisy#80/r1/n5"
+            },
+            "agent": {
+              "app": "claude-code"
+            },
+            "workspace": {
+              "kind": "git",
+              "repo": "acme/noisy",
+              "head": "2222222222222222222222222222222222222222",
+              "mode": "isolated"
+            },
+            "placement": {
+              "mode": "auto"
+            },
+            "resources": {
+              "slots": 1
+            },
+            "priority": "normal"
+          },
+          "project": "repo:acme/noisy",
+          "queue_seq": 5,
+          "waited_ms": 660000,
+          "origin": null,
+          "lineage_home": null,
+          "needs": [],
+          "declined": [],
+          "writer_key": null
+        },
+        {
+          "run": "eb2f6f0d7373d47b5638cd9e4f47c623",
+          "revision": 1,
+          "docket": "D-80",
+          "spec": {
+            "v": 1,
+            "target": {
+              "kind": "docket",
+              "docket": "D-80"
+            },
+            "role": {
+              "kind": "reviewer",
+              "instance": "review:acme/noisy#80/r1/n6"
+            },
+            "agent": {
+              "app": "claude-code"
+            },
+            "workspace": {
+              "kind": "git",
+              "repo": "acme/noisy",
+              "head": "2222222222222222222222222222222222222222",
+              "mode": "isolated"
+            },
+            "placement": {
+              "mode": "auto"
+            },
+            "resources": {
+              "slots": 1
+            },
+            "priority": "normal"
+          },
+          "project": "repo:acme/noisy",
+          "queue_seq": 6,
+          "waited_ms": 660000,
+          "origin": null,
+          "lineage_home": null,
+          "needs": [],
+          "declined": [],
+          "writer_key": null
+        },
+        {
+          "run": "3de5408ba538b8b0e14537bcc73c7fec",
+          "revision": 1,
+          "docket": "D-80",
+          "spec": {
+            "v": 1,
+            "target": {
+              "kind": "docket",
+              "docket": "D-80"
+            },
+            "role": {
+              "kind": "reviewer",
+              "instance": "review:acme/noisy#80/r1/n7"
+            },
+            "agent": {
+              "app": "claude-code"
+            },
+            "workspace": {
+              "kind": "git",
+              "repo": "acme/noisy",
+              "head": "2222222222222222222222222222222222222222",
+              "mode": "isolated"
+            },
+            "placement": {
+              "mode": "auto"
+            },
+            "resources": {
+              "slots": 1
+            },
+            "priority": "normal"
+          },
+          "project": "repo:acme/noisy",
+          "queue_seq": 7,
+          "waited_ms": 660000,
+          "origin": null,
+          "lineage_home": null,
+          "needs": [],
+          "declined": [],
+          "writer_key": null
+        },
+        {
+          "run": "ebebdd5a009be40d48e7db808fd5e120",
+          "revision": 1,
+          "docket": "D-80",
+          "spec": {
+            "v": 1,
+            "target": {
+              "kind": "docket",
+              "docket": "D-80"
+            },
+            "role": {
+              "kind": "reviewer",
+              "instance": "review:acme/noisy#80/r1/n8"
+            },
+            "agent": {
+              "app": "claude-code"
+            },
+            "workspace": {
+              "kind": "git",
+              "repo": "acme/noisy",
+              "head": "2222222222222222222222222222222222222222",
+              "mode": "isolated"
+            },
+            "placement": {
+              "mode": "auto"
+            },
+            "resources": {
+              "slots": 1
+            },
+            "priority": "normal"
+          },
+          "project": "repo:acme/noisy",
+          "queue_seq": 8,
+          "waited_ms": 660000,
+          "origin": null,
+          "lineage_home": null,
+          "needs": [],
+          "declined": [],
+          "writer_key": null
+        },
+        {
+          "run": "e52e767c70392def2ec64eeff3909ac9",
+          "revision": 1,
+          "docket": "D-80",
+          "spec": {
+            "v": 1,
+            "target": {
+              "kind": "docket",
+              "docket": "D-80"
+            },
+            "role": {
+              "kind": "reviewer",
+              "instance": "review:acme/noisy#80/r1/n9"
+            },
+            "agent": {
+              "app": "claude-code"
+            },
+            "workspace": {
+              "kind": "git",
+              "repo": "acme/noisy",
+              "head": "2222222222222222222222222222222222222222",
+              "mode": "isolated"
+            },
+            "placement": {
+              "mode": "auto"
+            },
+            "resources": {
+              "slots": 1
+            },
+            "priority": "normal"
+          },
+          "project": "repo:acme/noisy",
+          "queue_seq": 9,
+          "waited_ms": 660000,
+          "origin": null,
+          "lineage_home": null,
+          "needs": [],
+          "declined": [],
+          "writer_key": null
+        },
+        {
+          "run": "b970e18313625b7ece763adf7be776ef",
+          "revision": 1,
+          "docket": "D-80",
+          "spec": {
+            "v": 1,
+            "target": {
+              "kind": "docket",
+              "docket": "D-80"
+            },
+            "role": {
+              "kind": "reviewer",
+              "instance": "review:acme/noisy#80/r1/n10"
+            },
+            "agent": {
+              "app": "claude-code"
+            },
+            "workspace": {
+              "kind": "git",
+              "repo": "acme/noisy",
+              "head": "2222222222222222222222222222222222222222",
+              "mode": "isolated"
+            },
+            "placement": {
+              "mode": "auto"
+            },
+            "resources": {
+              "slots": 1
+            },
+            "priority": "normal"
+          },
+          "project": "repo:acme/noisy",
+          "queue_seq": 10,
+          "waited_ms": 660000,
+          "origin": null,
+          "lineage_home": null,
+          "needs": [],
+          "declined": [],
+          "writer_key": null
+        },
+        {
+          "run": "892f7ca88a3063d09d5764913a3b18bb",
+          "revision": 1,
+          "docket": "D-80",
+          "spec": {
+            "v": 1,
+            "target": {
+              "kind": "docket",
+              "docket": "D-80"
+            },
+            "role": {
+              "kind": "reviewer",
+              "instance": "review:acme/noisy#80/r1/n11"
+            },
+            "agent": {
+              "app": "claude-code"
+            },
+            "workspace": {
+              "kind": "git",
+              "repo": "acme/noisy",
+              "head": "2222222222222222222222222222222222222222",
+              "mode": "isolated"
+            },
+            "placement": {
+              "mode": "auto"
+            },
+            "resources": {
+              "slots": 1
+            },
+            "priority": "normal"
+          },
+          "project": "repo:acme/noisy",
+          "queue_seq": 11,
+          "waited_ms": 660000,
+          "origin": null,
+          "lineage_home": null,
+          "needs": [],
+          "declined": [],
+          "writer_key": null
+        },
+        {
+          "run": "e1cae66ea1250107658ca352e5fec317",
+          "revision": 1,
+          "docket": "D-80",
+          "spec": {
+            "v": 1,
+            "target": {
+              "kind": "docket",
+              "docket": "D-80"
+            },
+            "role": {
+              "kind": "reviewer",
+              "instance": "review:acme/noisy#80/r1/n12"
+            },
+            "agent": {
+              "app": "claude-code"
+            },
+            "workspace": {
+              "kind": "git",
+              "repo": "acme/noisy",
+              "head": "2222222222222222222222222222222222222222",
+              "mode": "isolated"
+            },
+            "placement": {
+              "mode": "auto"
+            },
+            "resources": {
+              "slots": 1
+            },
+            "priority": "normal"
+          },
+          "project": "repo:acme/noisy",
+          "queue_seq": 12,
+          "waited_ms": 660000,
+          "origin": null,
+          "lineage_home": null,
+          "needs": [],
+          "declined": [],
+          "writer_key": null
+        }
+      ],
       "arrived": null,
       "effective": {
         "D-80/r5": "interactive",

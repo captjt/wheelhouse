@@ -98,6 +98,31 @@ pub enum ReasonCode {
     NoEdge,
     AmbiguousEdge,
     Stalled,
+    // M3: eligibility and placement (§18.3, §18.10)
+    WorkerDraining,
+    WorkerQuarantined,
+    WorkerUnreachable,
+    NotInPool,
+    GrantRole,
+    GrantProject,
+    MissingFeature,
+    OsMismatch,
+    RuntimeUnavailable,
+    NoSource,
+    InteractiveReserve,
+    PreparingFull,
+    PermitExhausted,
+    FairShare,
+    ProjectCap,
+    Withdrawn,
+    DeclinedHere,
+    // M3: why a candidate won (§18.4's placement note)
+    RepoCached,
+    Origin,
+    MostFree,
+    HoldsLineage,
+    // M3: the event store (§21.6); `BelowFloor`, not "stale epoch" (M3r1 notes)
+    BelowFloor,
     #[serde(other)]
     Other,
 }

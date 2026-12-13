@@ -56,6 +56,10 @@ pub struct Core {
     /// waiting exchanges, events held past a hole, when each worker last
     /// exchanged. Cloned out and used off the hub lock.
     pub workers: crate::control::worker_api::Links,
+    /// The clock Fleet v2's timers read (docs/fleet-v2.md §18.14): the
+    /// system's in `serve`, a `FakeClock` in a test or the simulator.
+    #[allow(dead_code)] // Read from M3-B and M3-E (§18.1, §18.14).
+    pub clock: Arc<dyn crate::clock::Clock>,
     /// Previews up now, by their tailnet port.
     pub previews: std::collections::BTreeMap<u16, crate::preview::Live>,
     /// The Review protocol's live state.
@@ -228,6 +232,7 @@ impl Core {
             starting: Default::default(),
             runs: Default::default(),
             workers: Default::default(),
+            clock: Arc::new(crate::clock::SystemClock),
             previews: Default::default(),
             review: Default::default(),
             build: Default::default(),

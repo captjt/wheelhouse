@@ -81,9 +81,13 @@ pub struct Settings {
     /// besides each time the follower reconnects (C13).
     pub rex_check: Duration,
     /// The slots this Mac has, counted across every control plane it takes
-    /// offers from (S9), unmanaged agents included (§10.6's Offer). No
-    /// limit in M1 and M2 (§8.2); M3 makes it a setting.
+    /// offers from (S9), unmanaged agents included (§10.6's Offer).
+    /// `u32::MAX` is no limit (M1 and M2, §8.2); M3 makes it a setting,
+    /// `execution.slots`, whose 0 is read as `u32::MAX` (§18.13).
     pub slots: u32,
+    /// M3: what lists the repos it can prepare from a clone of its own
+    /// (§18.11), read at each Register; none lists nothing (tests).
+    pub repos: Option<fn() -> std::collections::BTreeSet<String>>,
 }
 
 impl Settings {
@@ -99,6 +103,7 @@ impl Settings {
             boot_wait: recover::BOOT_WAIT,
             rex_check: Duration::from_secs(30),
             slots: u32::MAX,
+            repos: None,
         }
     }
 

@@ -346,6 +346,7 @@ impl GrantInput {
             pools: self.pools,
             max_slots: self.max_slots.unwrap_or(DEFAULT_SLOTS),
             trust: self.trust.unwrap_or(TrustClass::Owner),
+            labels: Default::default(),
         }
     }
 }

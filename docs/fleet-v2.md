@@ -454,6 +454,10 @@ pub struct RunState {
     pub current: Option<u32>,                // the attempt that counts now
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<Outcome>,            // once Ended
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,             // (M3) `exec_runs.project` (§18.2): who it competes with for its turn
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<Priority>,          // (M3) `exec_runs.priority`
     pub created_at: String,
     pub updated_at: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -465,6 +469,8 @@ pub struct QueueReason {
     pub code: ReasonCode,
     pub text: String,                        // display-safe: no other project's names
     pub since: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<Stage>,                // (M3) the stored reason's stage (§18.10), `exec_runs.queue_stage`
 }
 ```
 
@@ -622,6 +628,14 @@ pub enum ReasonCode {
     NotAdmitted, Contended,
     // round 4: V7 (what `step()` refuses with, M1-A r1), V8
     NoEdge, AmbiguousEdge, Stalled,
+    // M3: eligibility and placement (§18.3, §18.10)
+    WorkerDraining, WorkerQuarantined, WorkerUnreachable, NotInPool, GrantRole, GrantProject,
+    MissingFeature, OsMismatch, RuntimeUnavailable, NoSource, InteractiveReserve, PreparingFull,
+    PermitExhausted, FairShare, ProjectCap, Withdrawn, DeclinedHere,
+    // M3: why a candidate won (§18.4's placement note)
+    RepoCached, Origin, MostFree, HoldsLineage,
+    // M3: the event store (§21.6); `BelowFloor`, not "stale epoch" (M3r1 notes)
+    BelowFloor,
     #[serde(other)]
     Other,
 }
@@ -812,6 +826,9 @@ pub struct WorkspaceCaps {
     pub modes: BTreeSet<IsolationMode>,
     pub local_clone: bool,                    // has configured roots with clones of its own
     pub bundles: bool,                        // takes code in, and returns it, as git bundles
+    /// (M3) Each `owner/name` whose clone is configured on this Mac (§18.11).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub repos: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -831,8 +848,11 @@ pub struct Grant {
     pub roles: BTreeSet<RoleKind>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub pools: BTreeSet<String>,
-    pub max_slots: u32,
+    pub max_slots: u32,                       // 0 or u32::MAX: unlimited (M3r1-S6)
     pub trust: TrustClass,
+    /// (M3) Owner-set labels a run's `requires: ["label:<x>"]` matches (§19.3).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub labels: BTreeSet<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1266,6 +1286,9 @@ pub struct ExchangeResponse {
     pub need: Vec<Need>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub snapshot_wanted: bool,                // inventory gap: send a full snapshot next
+    /// (M3) The worker's grant, from the first reply after it changed until its next Register (§19.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant: Option<Grant>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -1563,12 +1586,15 @@ pub struct Settle {
     pub attempt: AttemptRef,
     pub outcome: Outcome,
     pub reason: ReasonCode,
+    /// (M3) What becomes of its workspace (§18.11, M3r1-S15); none: `released`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<WorkspaceDisposition>,
 }
 ```
 
 ## 4. State machine
 
-**The edge model (V7).** `transition.rs` holds §4.2's table as data, `pub const EDGES: &[Row]`, one `Row` per table row, in the table's order. An edge's key is `(phase, event, actor, guard)`: a row stands for every phase in its From column with every `(event, actor)` pair in its On column, under its one guard. Each edge has its own `Edge` id, its `#`. A12, A20 and A29 take two rows each, one per guard. A1, A30 and A32 create an attempt (`BEGINS`, `begin`), so they're not rows: 47 ids in all, 3 begins and 44 step edges, in 47 rows (V10 added A31s, A31ns and A31us; V11 split A20 and added A20u; V13 added A8s; V14d added A21u). The guard is a named, pure predicate over the attempt (`Attempt`) and the event (`Event`, which carries the few facts a guard reads); §4.5 lists every guard with its definition. A row's target is a phase, `Same` (a loop: the phase doesn't change), or `Prior` (the phase before Unknown, kept on the attempt as `exec_attempts.prior_phase`).
+**The edge model (V7).** `transition.rs` holds §4.2's table as data, `pub const EDGES: &[Row]`, one `Row` per table row, in the table's order. An edge's key is `(phase, event, actor, guard)`: a row stands for every phase in its From column with every `(event, actor)` pair in its On column, under its one guard. Each edge has its own `Edge` id, its `#`. A12, A20 and A29 take two rows each, one per guard. A1, A30 and A32 create an attempt (`BEGINS`, `begin`), so they're not rows: 49 ids in all, 3 begins and 46 step edges, in 49 rows (V10 added A31s, A31ns and A31us; V11 split A20 and added A20u; V13 added A8s; V14d added A21u; M3 added A3w and A6r, §27.1). The guard is a named, pure predicate over the attempt (`Attempt`) and the event (`Event`, which carries the few facts a guard reads); §4.5 lists every guard with its definition. A row's target is a phase, `Same` (a loop: the phase doesn't change), or `Prior` (the phase before Unknown, kept on the attempt as `exec_attempts.prior_phase`).
 
 `step()` takes the rows whose From holds the attempt's phase and whose On holds the event's kind and the actor, and evaluates their guards in the table's order. Exactly one must pass. None passing is refused `no_edge`; two passing is refused `ambiguous_edge`. A refused worker event is stored with `exec_events.disposition = 'refused'` and that reason, and logged; it never changes state. A refused action of the control plane's own (a reconcile, a stall, an owner's command) changes nothing; a command's caller gets its error (§9). The generated test walks every `(phase, event, actor)` with every value of the facts the guards read: each row's keys succeed with its target exactly when its guard holds, everything else is refused `no_edge`, and no two rows' guards ever pass for one input, so `ambiguous_edge` is unreachable. `begin` has its own test.
 
@@ -1651,6 +1677,7 @@ pub enum Event {
     BasicCreated, BasicNotCreated, BasicUnknown,     // M0's three create outcomes for a basic attempt
     Adopted,                                         // V1: the tracker adopted a basic attempt's pane by its label
     Stalled,                                         // V8: a stall the reconciliation couldn't settle
+    Withdraw,                                        // M3, A3w: the scheduler takes back an offer no Bind was issued for (§18.8)
 }
 
 /// An event's kind, without its facts: what a row matches on. Serialized in
@@ -1664,6 +1691,7 @@ pub enum On {
     CapacityReserved, CapacityDeclined, SandboxSuspended,
     Activate, Cancel, Release, SessionStart, Void, NewBoot, Revoked, Reconcile, Conflict,
     Resolve, Supersede, MarkLost, BasicCreated, BasicNotCreated, BasicUnknown, Adopted, Stalled,
+    Withdraw, // M3 (§27.1)
 }
 
 /// The phases an attempt can leave for Unknown (A9, A22, A31u): the only
@@ -1712,6 +1740,7 @@ pub enum Edge {
     A1, A2, A3, A4, A5, A6, A7, A8a, A8, A8s, A9, A10, A11, A12, A14, A15, A16, A17, A17w, A18, A19,
     A19t, A20, A20u, A20a, A20b, A21, A21u, A22, A23, A23a, A24, A25, A26, A27, A28, A29, A30, A31, A31n,
     A31u, A31a, A31s, A31ns, A31us, A32, A33, // V10: A31s, A31ns, A31us; V11: A20u; V13: A8s; V14d: A21u
+    A3w, A6r,                                 // M3 (§27.1)
 }
 
 /// Where a row goes.
@@ -1870,8 +1899,10 @@ pub fn step(a: &Attempt, event: &Event, actor: Actor) -> Result<Step, Refused> {
 | A31us | Stopping → Unknown (prior Stopping) | `basic_unknown` (Control) | `basic` (V10). Checked first: M0's `Unknown`, after the cancel. | Control tx: phase, reason `create_unknown`, `prior_phase` Stopping. No M0 `start: unknown` note. Record: `run uncertain`. The pane, if it turns up, is adopted by its label (A31a) and closed after that commit, as `desired = cancel`; the tracker then ends it `canceled`. V8's `unknown_stall` bounds it if it never turns up. |
 | A32 | none → Running (`begin`, attached) | attach (Control) | Not a `step()` row (N6). Checked first: `wh join` from a Rex pane, or Review or Build recording the pane it opened (S2, S3). Not a Herdr terminal, and not a shared docket: those stay on the legacy path (N7, N9). No create, no activation. | In the same commit as the claim: run, attempt (`activation: not_required`, naming the embedded worker, N7), binding (`live`, no correlation). Record: the one `claim`, with run fields. |
 | A33 | Starting, Unknown or Stopping → Quarantined | `stalled` (Control) | `always` (V8, V11). Checked first: the attempt made no admitted progress in Starting or Stopping for `starting_stall`, or stayed Unknown for `unknown_stall`, and the §8.6 pass for this one attempt didn't settle it (§4.6). | Control tx: phase, reason `stalled`, `prior_phase` cleared; its slot and workspace stay charged (I07). Record: `run quarantined` with reason `stalled`, and `was: "stopping"` from Stopping (V11). After the commit: the owner's attention item (§4.6). |
+| A3w | Offered, Reserved, Preparing or Stopping → Ended (`not_started`; `canceled` from Stopping) (M3; Stopping: M3r1-S8) | `withdraw` (Scheduler) | `dispatched`. Checked first (§18.8): no `Bind` was ever issued for the attempt (no `exec_bindings` row, no `bind` in `exec_outbox`), so nothing was created; its worker's time since its last exchange (or since this control plane's boot, if none since) is at least `stale_after + withdraw_after` (the control plane's monotonic clock, M3r1-S9), or it's `draining`, `quarantined` or `revoked`; from Offered, Reserved or Preparing, the run's placement isn't a `pin` to it. | Control tx: allocations released; the attempt's pending `offer` and `prepare` rows in `exec_outbox` `void` (M3r1-S9d); outbox `ReleaseOffer {offer, attempt}` to its worker for when it's back. Not started: the run requeued (R4) with reason `withdrawn`, uncounted, keeping `queue_seq` and `queued_at` (§27.2). Canceled: R6 ends the run `canceled`; record `run ended`. |
+| A6r | Reserved → Ended (`not_started`) (M3) | `prepare_failed` (Worker) | `dispatched`. Checked first: nothing was created. A `PrepareFailed` the worker sends before any `Preparing`, from checking the `Prepare` alone: a folder's missing path, M3's `no_source` or `unsupported_mode`, M4's `invalid_input` (§26.3). Anything that fails once preparing has begun (a bundle that won't fetch, a restore that doesn't match) is A6 from Preparing (r2 notes). It closes contracts round 4's gap: A6 left only Preparing. | As A6: journal lock and reservation released; allocations released; requeue by §27.2. |
 
-Creating an attempt isn't a step: `transition::begin(kind) -> &Begin` gives its edge, the one actor that may make it, and its first phase (Offered for a host or pool, Starting for a basic placement, Running for an attached one), and "none" is never an `AttemptPhase` (N6, M1-A r1). The generated `step()` test walks every row here, A17w, A19t, A23a, A31a, A31n, A31u and A33 included, with their actors and guards (V7); `begin` has its own test (S3, N6).
+Creating an attempt isn't a step: `transition::begin(kind) -> &Begin` gives its edge, the one actor that may make it, and its first phase (Offered for a host or pool, Starting for a basic placement, Running for an attached one), and "none" is never an `AttemptPhase` (N6, M1-A r1). The generated `step()` test walks every row here, A17w, A19t, A23a, A31a, A31n, A31u, A33, A3w and A6r included, with their actors and guards (V7); `begin` has its own test (S3, N6).
 
 Every key not in this table is refused `no_edge` (V7). In particular: nothing leaves `Ended`; `Offered` can't jump to `Running`; a `Started` for an activation the control plane didn't issue is a conflict (A26), never a start.
 
@@ -1900,7 +1931,7 @@ Run edges are a table too, with the same model as §4.2 (M1-A r1): `RUN_EDGES` h
 | R1 | none → Queued | `run_begin` (Control: accept) | Not a `run_step()` row. Checked first: §5.4 step 1. | `exec_requests`, `exec_runs` rev 1, the `open` for a new docket, `run requested` |
 | R2 | Queued → Ended (`canceled`) | `cancel` (Owner, Controller) | `always`. Checked first: no active attempt. | `desired = cancel`, outcome. Record: `run cancel-requested`, then `run ended`. |
 | R3 | Queued → Placing | `dispatch` (Scheduler) | `desired_run`, with A1. | |
-| R4 | Placing, Starting, Running, Waiting, Suspended, Finishing, Uncertain or Stopping → Queued | `attempt_ended` (Control) | `requeue`: the attempt ended `not_started` for a retryable reason, `desired = run`, and fewer than `MAX_REQUEUES` (3) automatic requeues so far **[decided here]**. A loser of a contention between two control planes for one workspace (`contended`, S9 note) is held instead, retried when the workspace frees, and never counted toward the 3. | Run `queued` with the reason. No record entry. |
+| R4 | Placing, Starting, Running, Waiting, Suspended, Finishing, Uncertain or Stopping → Queued | `attempt_ended` (Control) | `requeue`: the attempt ended `not_started` for a retryable reason, `desired = run`, and the requeue is uncounted (M3, §27.2) or fewer than `MAX_REQUEUES` (3) automatic requeues came before it **[decided here]**. A loser of a contention between two control planes for one workspace (`contended`, S9 note) is held instead, retried when the workspace frees, and never counted toward the 3. | Run `queued` with the reason. No record entry. |
 | R5 | Ended (`failed`, `lost`, `not_started`, `superseded`) → Queued | `retry` (Owner) | `retryable_outcome`. Checked first: the last attempt is terminal, or A28 ends it in the same transaction; a `writable` workspace's lock is released. | Run `desired = run`, rev +1. Record: `run retried` with the new `n`. |
 | R6 | Placing, Starting, Running, Waiting, Suspended, Finishing, Uncertain or Stopping → Ended (the attempt's outcome) | `attempt_ended` (Control) | `no_requeue`: anything R4 doesn't take. | Outcome copied from the attempt. |
 
@@ -1908,7 +1939,7 @@ Run edges are a table too, with the same model as §4.2 (M1-A r1): `RUN_EDGES` h
 | --- | --- |
 | `always` | Always: nothing beyond the caller's checks. |
 | `desired_run` | `desired = run`. |
-| `requeue` | The `attempt_ended` says `not_started`, retryable, with fewer than `MAX_REQUEUES` requeues so far, and `desired = run`. |
+| `requeue` | The `attempt_ended` says `not_started`, retryable, and uncounted or with fewer than `MAX_REQUEUES` requeues so far, and `desired = run`. |
 | `no_requeue` | An `attempt_ended` that `requeue` doesn't take. |
 | `retryable_outcome` | The run ended `failed`, `lost`, `not_started` or `superseded`. |
 
@@ -1924,7 +1955,7 @@ pub struct Run { pub status: RunStatus, pub desired: Desired, pub outcome: Optio
 pub enum RunEvent {
     Cancel,                                                          // R2
     Dispatch,                                                        // R3, with A1
-    AttemptEnded { outcome: Outcome, retryable: bool, requeues: u32 }, // R4 or R6; a contended hold never counts (S9)
+    AttemptEnded { outcome: Outcome, retryable: bool, requeues: u32, counted: bool }, // R4 or R6; a contended hold never counts (S9); `counted` (M3, §27.2)
     Retry,                                                           // R5
 }
 
@@ -1938,7 +1969,8 @@ pub enum RunGuard { Always, DesiredRun, Requeue, NoRequeue, RetryableOutcome }
 
 impl RunGuard {
     pub fn passes(self, r: &Run, e: &RunEvent) -> bool {
-        let requeue = matches!(*e, RunEvent::AttemptEnded { outcome: Outcome::NotStarted, retryable: true, requeues } if requeues < MAX_REQUEUES)
+        let requeue = matches!(*e, RunEvent::AttemptEnded { outcome: Outcome::NotStarted, retryable: true, requeues, counted }
+                                if !counted || requeues < MAX_REQUEUES)
             && r.desired == Desired::Run;
         match self {
             RunGuard::Always => true,
@@ -2021,7 +2053,7 @@ Each guard reads only the `Attempt` and the `Event` (`Guard::passes`, §4). Rows
 | Guard | Passes when | Rows |
 | --- | --- | --- |
 | `always` | Always: nothing beyond the caller's checks of identity, generation and state. | A14, A15, A16, A20, A20a, A26, A27, A28, A33 |
-| `dispatched` | The attempt was dispatched (embedded or remote): it has an offer, a workspace, a wrapper and an activation (N7). | A2–A7, A8s, A9, A10, A11, A12 (from Starting) |
+| `dispatched` | The attempt was dispatched (embedded or remote): it has an offer, a workspace, a wrapper and an activation (N7). | A2–A7, A8s, A9, A10, A11, A12 (from Starting), A3w, A6r |
 | `remote` | The attempt is on a remote worker, whose own events end it (B1). | A18, A19, A20b, A29 (`rebound`) |
 | `tracker_owned` | The attempt is embedded, basic or attached: M0's tracker owns its end (B1). | A19t, A29 (`session_start`) |
 | `basic` | The attempt is basic (A30): the hub drives a legacy Rex host itself. | A20u, A31, A31n, A31u, A31a, A31s, A31ns, A31us |
@@ -2218,7 +2250,7 @@ CREATE TABLE IF NOT EXISTS exec_attempts (
   revision INTEGER NOT NULL,
   activation TEXT NOT NULL CHECK (activation IN ('required', 'not_required')),  -- N7
   kind TEXT NOT NULL CHECK (kind IN ('remote', 'embedded', 'basic', 'attached')),  -- AttemptKind: set by begin(), never changed (M1-A r1)
-  held INTEGER NOT NULL DEFAULT 0,         -- V8: 1 while an attempt ended by mark_lost keeps its slot and workspace lock, until stop or absence proof
+  held INTEGER NOT NULL DEFAULT 0,         -- V8: 1 while an attempt ended by mark_lost, or superseded from Unknown (M3, r2-call1), keeps its slot and workspace lock, until stop or absence proof
   offer_id TEXT UNIQUE,                    -- dispatched attempts only
   workspace_key TEXT,                      -- dispatched attempts only
   placement TEXT,                          -- PlacementNote, JSON
@@ -2236,7 +2268,7 @@ CREATE TABLE IF NOT EXISTS exec_attempts (
   CHECK (worker_id IS NOT NULL OR (provider_id IS NOT NULL AND phase IN ('offered', 'ended'))),
   CHECK ((activation = 'required') = (offer_id IS NOT NULL AND workspace_key IS NOT NULL)),  -- N7
   CHECK ((activation = 'required') = (kind IN ('remote', 'embedded'))),  -- M1-A r1
-  CHECK (held = 0 OR (phase = 'ended' AND outcome IS 'lost'))            -- V8
+  CHECK (held = 0 OR (phase = 'ended' AND (outcome IS 'lost' OR outcome IS 'superseded')))  -- V8; M3 widened it (r2-call1)
 );
 -- One active attempt per run; with exec_runs_role, one per role instance.
 CREATE UNIQUE INDEX IF NOT EXISTS exec_attempts_active ON exec_attempts(run_id) WHERE phase <> 'ended';
@@ -4058,7 +4090,7 @@ A worker's **effective slots** are `min(grant.max_slots, caps.limits.slots)`, wh
 **Charged** is the sum of `exec_allocations.amount` on `slot:<worker>` (or `pool:<provider>:<pool>`, or `permit:<account>`) with `state <> 'released'`. **Scheduling reads allocations only**: `AttemptPhase::charges_slot()` (§3.4), which leaves Offered out, describes a phase, and no placement reads it (M3r1 notes). Allocations are released only by the edges §4.2 names (A3, A3w, A6, A6r, A8, A16's slot, A19, A19t, A21, A24, A25, A27, A28 on a Quarantined attempt or with proof, §4.6 step 6), and by the release rules below. So:
 
 - **Unknown, Quarantined and held attempts stay charged.** They keep `claimed` allocations until an edge releases them (I07, V8). A worker whose report says `slots_free: 4` while the control plane charges 3 has `slots − 3 − unmanaged` free here: the worker's own number never frees what the control plane charges. That is "no unknown attempt treated as a free slot" (T22).
-- **A28 `supersede` of an Unknown attempt keeps it charged (M3r1 notes; r2-call1, replacing round 2's allocation state).** It takes `mark_lost`'s mechanism (V8), since the old process may still be running: `exec_attempts.held = 1`, its allocations left `claimed`, its workspace lock kept. V8's CHECK widens to `held = 0 OR (phase = 'ended' AND outcome IN ('lost', 'superseded'))` (§18.12), and `release_held` and `held_on_block` (`src/control/store.rs:1145`, `:1156`) release it by the same stop or absence proof (§4.6 step 6), or by revocation (below). There's no allocation-level `held` state.
+- **A28 `supersede` of an Unknown attempt keeps it charged (M3r1 notes; r2-call1, replacing round 2's allocation state).** It takes `mark_lost`'s mechanism (V8), since the old process may still be running: `exec_attempts.held = 1`, its allocations left `claimed`, its workspace lock kept. V8's CHECK widens to `held = 0 OR (phase = 'ended' AND (outcome IS 'lost' OR outcome IS 'superseded'))` (§18.12; `IS`, not `IN`, so a held row with no outcome never passes, as M1's `IS 'lost'` didn't: M3-A r1), and `release_held` and `held_on_block` (`src/control/store.rs:1145`, `:1156`) release it by the same stop or absence proof (§4.6 step 6), or by revocation (below). There's no allocation-level `held` state.
 - **Revocation is isolation proof (M3r1-S7).** Revoking a worker fences its runtime instance (A27's wording, "worker revoked and its runtime instance fenced"), so a revoke releases the allocations and workspace lock of every held attempt on that worker (`release_held` for each), in the revoke's transaction; a `mark_lost` or `supersede` of an attempt whose worker is already revoked releases at once. A lost laptop's two Unknown attempts never pin the fleet's `claude` permits for good.
 - **An unreachable worker's attempts stay charged** (D2), and it gets no new offer anyway (row 2).
 - **Suspended releases its slot, keeps its workspace** (A16), so a paused sandbox is no load.
@@ -4287,7 +4319,8 @@ UPDATE exec_runs SET project = CASE json_extract(spec, '$.workspace.kind')
          ELSE 'folder:' || json_extract(spec, '$.workspace.path') END
   WHERE project IS NULL;
 UPDATE exec_runs SET priority = json_extract(spec, '$.priority') WHERE priority IS NULL;
-UPDATE exec_runs SET queue_seq = rowid, queued_at = COALESCE(queue_since, updated_at) WHERE queue_seq IS NULL AND status = 'queued';
+-- M3-A r1: every run that hasn't ended, once, at the upgrade (meta `exec.m3_at` absent), never on a later open:
+UPDATE exec_runs SET queue_seq = rowid, queued_at = COALESCE(queue_since, updated_at) WHERE queue_seq IS NULL AND status <> 'ended';
 -- then meta `exec.queue_seq` = MAX(queue_seq), so the next run enters after every old one,
 -- and meta `exec.m3_at` = now (§18.5's replays).
 CREATE INDEX IF NOT EXISTS exec_runs_queue ON exec_runs(status, desired, queue_seq);
@@ -4317,10 +4350,13 @@ UPDATE exec_attempts SET first_enrollment = enrollment WHERE first_enrollment IS
 CREATE INDEX IF NOT EXISTS exec_allocations_class ON exec_allocations(class, state);
 
 -- r2-call1: V8's CHECK widens, so a supersede of an Unknown attempt is held as mark_lost's is (§18.7):
---   CHECK (held = 0 OR (phase = 'ended' AND outcome IN ('lost', 'superseded')))
--- SQLite can't change a CHECK in place: migrate_m3 rebuilds exec_attempts by SQLite's twelve steps
--- (a new table with the new CHECK, INSERT … SELECT, DROP, RENAME, then §5.2's indexes again) inside
--- its transaction, with foreign keys off, before §21.7's triggers are made.
+--   CHECK (held = 0 OR (phase = 'ended' AND (outcome IS 'lost' OR outcome IS 'superseded')))   (IS, as M1's: a NULL outcome never passes)
+-- SQLite can't change a CHECK in place: migrate_m3 rebuilds exec_attempts inside its transaction,
+-- with foreign keys off, before §21.7's triggers are made (M3-A r1): the rows (rowids kept) are copied
+-- out to a scratch table, the table is dropped and made again from §5.2's own statement (with the
+-- columns migrations add to it), the rows copied back, and §5.2's indexes made again. No
+-- ALTER TABLE … RENAME, which would quote the name in sqlite_master: an upgraded store keeps the very
+-- statement a new one has. A foreign key the copy would break fails it; one broken before stays as it was.
 ```
 
 **V8's CHECK (r2-call1).** M3-A changes §5.2's line and `src/control/store.rs`'s schema in the same commit as the rebuild, as §28.2 says for §3's blocks: a fresh store gets the widened CHECK from the schema, an existing one from the rebuild.
@@ -4333,7 +4369,7 @@ The pools, invites and change-feed tables are in §19.5 and §21.7. `exec_alloca
 
 ### 18.13 Settings
 
-Owned by M3-A in `src/settings/registry.rs`, beside `execution.starting_stall`:
+Owned by M3-A in `src/settings/registry.rs`, beside `execution.starting_stall`. **Defaults are as the registry stores them (M3-A r1):** a duration in seconds, as every duration setting is (`execution.starting_stall` is `600`), a size in MB; only `execution.aging`, an object, takes words (`10m`) or seconds.
 
 | Key | Default | Where | Meaning |
 | --- | --- | --- | --- |
@@ -4344,13 +4380,13 @@ Owned by M3-A in `src/settings/registry.rs`, beside `execution.starting_stall`:
 | `execution.max_offers_per_pass` | `64` | control plane | §18.6's budget. |
 | `execution.aging` | `{"normal": "10m", "background": "30m"}` | control plane | §18.6. |
 | `execution.project_max_active` | none | control plane | §18.6's optional cap. |
-| `execution.min_disk` | `2GB` | control plane | Row 12. |
-| `execution.withdraw_after` | `2m` | control plane | §18.8: withdrawn at `stale_after` + this after the last exchange. |
-| `execution.declined_for` | `10m` | control plane | Row 0 (M3r1-S3). |
+| `execution.min_disk` | `2048` (MB) | control plane | Row 12. |
+| `execution.withdraw_after` | `120` (s) | control plane | §18.8: withdrawn at `stale_after` + this after the last exchange. |
+| `execution.declined_for` | `600` (s) | control plane | Row 0 (M3r1-S3). |
 | `execution.rex` | `auto` | each worker | §22.3 (M1's `cli` default changes). |
 | `execution.admission` | `{"submit_per_s": 20, "submit_burst": 100, "queued_max": 1000, "queued_per_project": 200}` | control plane | §20.1 (r2-A3). An object: a missing key takes its default; 0 turns that limit off; any other key, or a value that isn't a non-negative integer, is refused when it's set. |
-| `execution.events_keep`, `execution.events_drop` | `7d`, `30d` | control plane | §21.6. |
-| `execution.changes_keep` | `7d` | control plane | §21.5. |
+| `execution.events_keep`, `execution.events_drop` | `604800`, `2592000` (s: 7 and 30 days) | control plane | §21.6. |
+| `execution.changes_keep` | `604800` (s: 7 days) | control plane | §21.5. |
 
 ### 18.14 The clock (M3r1-S17)
 
@@ -4565,7 +4601,7 @@ A change names a **subject** and, when served, carries the subject's current obj
 | `worker:<id>` | `WorkerView` (§23.2) | `exec_workers` (insert; `state`, `grant_json`, `label`, `enrollment`, `key`, `capabilities`, `obs_quality`, `minor`); **`exec_attempts` and `exec_allocations` of the attempts it holds** (its `charged` and `attempts`, r2-N3) | revoked |
 | `provider:<id>` (M5) | `ProviderView` (§23.2) | `exec_providers` (insert; `state`, `grant_json`, `label`, `enrollment`, `pools`) | revoked |
 | `pool:<name>` | `PoolView` (§19.6) | `exec_pools` (insert, update, delete); **a member's `state` or `grant_json` change, for each pool in its grant before or after** (its `members`, r2-N3) | deleted |
-| `docket:<D-n>` | `{docket, head, status}`: a hint; clients read the docket as today | `entries` (insert), except bulk imports (§21.7) | never |
+| `docket:<D-n>` | `{docket, head, status}`: a hint, `head` the journal number of its last entry, its change row's revision (M3-A r1); clients read the docket as today | `entries` (insert), except bulk imports (§21.7) | never |
 | `effect:<id>` (M4) | `EffectView` (§25.3) | `exec_effects` (insert; `revision`) | never |
 | `lineage:<name>` (M4) | `LineageView` (§28.4) | `exec_lineages` (insert; `revision`) | never |
 
@@ -4654,6 +4690,7 @@ pub struct ChangesPage {
 - **Floor.** `control::compact::changes`, hourly, deletes `exec_changes` rows older than `execution.changes_keep` (7 days) but always keeps the newest 100,000, in batches of 5,000 per transaction under the lock. It writes meta `exec.changes_floor` = the lowest kept `seq` − 1. A cursor below it gets 410.
 - **Epoch.** Meta `exec.changes_epoch`, 16 random hex digits, made by the migration. Every older cursor gets 410 once it changes. A new epoch never reuses an old one's sequence within one store: `seq` is `AUTOINCREMENT`.
 - **A restored store rotates it (M3r1-S14).** At its first open the hub writes a random `exec.store_instance` (32 hex) into `meta` and a copy into `<WH_STATE>/store-instance`, a file beside the database, outside it. At every open, `Store::open` compares them: a database copied from a backup brings an old `store_instance` that doesn't match the file (or there's no file), so the hub makes a new epoch, a new `store_instance` in both places, and raises `exec.authority` (WH-FLEET §13), before serving anything. And `wh store restore <backup>` (the CLI is M3-F's, `Store::restore_from` M3-A's), run with the hub stopped, copies the backup into place and does the same explicitly, saying so.
+- **What the check sees, and what it can't (M3-A r1).** A store older than M3 copied over an M3 store (no `exec.store_instance`, the file present) rotates too. `restore_from` copies the backup beside the store, checks it (`meta` and `entries`, SQLite's `quick_check`) and rotates the copy before anything is replaced; then the live store and its `-wal` and `-shm` move aside as `wheelhouse.db.before-restore`, and it says when the copy's `exec.control_id` differs. A whole-folder restore (Time Machine, `cp -R` of `WH_STATE`) brings the file with it, so it can't be told from a restart: `wh store restore` is the supported path, and after a folder restore the owner runs `wh store rotate` (M3-F), which rotates the epoch and raises the authority as a restore does.
 
 ### 21.6 Compacting the event store (§10.5's "M3")
 
@@ -4682,62 +4719,127 @@ CREATE TABLE IF NOT EXISTS exec_changes (
   at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS exec_changes_subject ON exec_changes(subject, seq);
+```
 
--- Runs: the run row, and every row below it that its object shows (M3r1-B1).
--- None of these touch exec_runs.revision, so put_run_moved's `WHERE revision = …` is never upset.
+**The triggers, exactly (M3-A r1).** The block below is `control::store::M3_TRIGGERS` word for word; a test compares the two, as §5.2's block is compared with `SCHEMA`. `migrate_m3` makes each one again at every open (dropped and made in its transaction), so a store never keeps an older text of one. What they add to round 3's text, each authorized in review r1:
+
+- **Every update trigger fires on a new value only:** `WHEN OLD.x IS NOT NEW.x` for each column it watches. A write of the same value (the tracker rewriting an attempt's `obs_quality = 'current'` with a new `obs_at`, a register rewriting the same capabilities) writes no row, as §21.1 asks.
+- **A worker's row that an attempt or an allocation writes is a `remove` once the worker is revoked**, as the worker's own row is: otherwise a revoke's A3 or A22, committed after the revoke's own `remove`, brings the worker back in every client.
+- **A new worker writes its pools' rows** (an enrollment whose grant names a pool changes its `members`), and **a worker's rename** writes its pools' rows and a run row for each run with a live or held attempt on it (`AttemptState.worker_label`). **A binding's `instance`** is watched.
+- **A grant that isn't JSON names no pool** (`json_valid`): it never stops a write to its worker, a revoke included.
+- **`exec_changes_pool_gone`'s `at` is the pool's `updated_at`**, which `control::store::delete_pool` sets from the `Clock` just before it deletes; a trigger can't read the clock.
+
+```sql
 CREATE TRIGGER IF NOT EXISTS exec_changes_run_new AFTER INSERT ON exec_runs BEGIN
   INSERT INTO exec_changes(subject, revision, op, docket, at) VALUES ('run:' || NEW.run_id, NEW.revision, 'upsert', NEW.docket, NEW.updated_at);
 END;
-CREATE TRIGGER IF NOT EXISTS exec_changes_run AFTER UPDATE OF revision ON exec_runs BEGIN
+CREATE TRIGGER IF NOT EXISTS exec_changes_run AFTER UPDATE OF revision ON exec_runs WHEN OLD.revision IS NOT NEW.revision BEGIN
   INSERT INTO exec_changes(subject, revision, op, docket, at) VALUES ('run:' || NEW.run_id, NEW.revision, 'upsert', NEW.docket, NEW.updated_at);
 END;
+
 CREATE TRIGGER IF NOT EXISTS exec_changes_attempt_new AFTER INSERT ON exec_attempts BEGIN
   INSERT INTO exec_changes(subject, revision, op, docket, at)
   SELECT 'run:' || r.run_id, r.revision, 'upsert', r.docket, NEW.updated_at FROM exec_runs r WHERE r.run_id = NEW.run_id;
+  INSERT INTO exec_changes(subject, revision, op, docket, at)
+  SELECT 'worker:' || w.worker_id, w.revision, CASE w.state WHEN 'revoked' THEN 'remove' ELSE 'upsert' END, NULL, NEW.updated_at FROM exec_workers w
+  WHERE w.worker_id = NEW.worker_id;
 END;
 CREATE TRIGGER IF NOT EXISTS exec_changes_attempt AFTER UPDATE OF phase, prior_phase, reason, revision, held, worker_id, placement,
-    obs_quality, obs_reason, outcome, end_reason, exit, receipt, enrollment ON exec_attempts BEGIN
+    obs_quality, obs_reason, outcome, end_reason, exit, receipt, enrollment ON exec_attempts
+  WHEN OLD.phase IS NOT NEW.phase OR OLD.prior_phase IS NOT NEW.prior_phase OR OLD.reason IS NOT NEW.reason OR OLD.revision IS NOT NEW.revision
+    OR OLD.held IS NOT NEW.held OR OLD.worker_id IS NOT NEW.worker_id OR OLD.placement IS NOT NEW.placement OR OLD.obs_quality IS NOT NEW.obs_quality
+    OR OLD.obs_reason IS NOT NEW.obs_reason OR OLD.outcome IS NOT NEW.outcome OR OLD.end_reason IS NOT NEW.end_reason OR OLD.exit IS NOT NEW.exit
+    OR OLD.receipt IS NOT NEW.receipt OR OLD.enrollment IS NOT NEW.enrollment BEGIN
+  INSERT INTO exec_changes(subject, revision, op, docket, at)
+  SELECT 'run:' || r.run_id, r.revision, 'upsert', r.docket, NEW.updated_at FROM exec_runs r WHERE r.run_id = NEW.run_id;
+  INSERT INTO exec_changes(subject, revision, op, docket, at)
+  SELECT 'worker:' || w.worker_id, w.revision, CASE w.state WHEN 'revoked' THEN 'remove' ELSE 'upsert' END, NULL, NEW.updated_at FROM exec_workers w
+  WHERE w.worker_id = NEW.worker_id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS exec_changes_binding_new AFTER INSERT ON exec_bindings BEGIN
   INSERT INTO exec_changes(subject, revision, op, docket, at)
   SELECT 'run:' || r.run_id, r.revision, 'upsert', r.docket, NEW.updated_at FROM exec_runs r WHERE r.run_id = NEW.run_id;
 END;
--- The same pair for exec_bindings (insert; update of state, generation, session, window, block, label, agent_session)
--- and for exec_allocations (insert; update of state, amount), each writing 'run:' || NEW.run_id.
-
--- r2-N3: the worker an attempt or allocation charges shows it (`charged`, `attempts`): one more
--- statement in each exec_attempts and exec_allocations trigger above, at the worker's own revision.
---   INSERT INTO exec_changes(subject, revision, op, docket, at)
---   SELECT 'worker:' || w.worker_id, w.revision, 'upsert', NULL, NEW.updated_at FROM exec_workers w
---   WHERE w.worker_id = (SELECT worker_id FROM exec_attempts WHERE run_id = NEW.run_id AND n = NEW.n);
--- (M4) exec_results: a run row per admitted version (RunState.results).
-CREATE TRIGGER IF NOT EXISTS exec_changes_result AFTER INSERT ON exec_results BEGIN
+CREATE TRIGGER IF NOT EXISTS exec_changes_binding AFTER UPDATE OF state, generation, instance, session, window, block, label, agent_session ON exec_bindings
+  WHEN OLD.state IS NOT NEW.state OR OLD.generation IS NOT NEW.generation OR OLD.instance IS NOT NEW.instance OR OLD.session IS NOT NEW.session
+    OR OLD.window IS NOT NEW.window OR OLD.block IS NOT NEW.block OR OLD.label IS NOT NEW.label OR OLD.agent_session IS NOT NEW.agent_session BEGIN
   INSERT INTO exec_changes(subject, revision, op, docket, at)
-  SELECT 'run:' || r.run_id, r.revision, 'upsert', r.docket, NEW.at FROM exec_runs r WHERE r.run_id = NEW.run_id;
+  SELECT 'run:' || r.run_id, r.revision, 'upsert', r.docket, NEW.updated_at FROM exec_runs r WHERE r.run_id = NEW.run_id;
 END;
 
--- Workers, providers and pools: column triggers raise the revision and write the row (M3r1-B1).
--- Recursive triggers are off (SQLite's default), so the revision UPDATE doesn't fire them again.
+CREATE TRIGGER IF NOT EXISTS exec_changes_allocation_new AFTER INSERT ON exec_allocations BEGIN
+  INSERT INTO exec_changes(subject, revision, op, docket, at)
+  SELECT 'run:' || r.run_id, r.revision, 'upsert', r.docket, NEW.updated_at FROM exec_runs r WHERE r.run_id = NEW.run_id;
+  INSERT INTO exec_changes(subject, revision, op, docket, at)
+  SELECT 'worker:' || w.worker_id, w.revision, CASE w.state WHEN 'revoked' THEN 'remove' ELSE 'upsert' END, NULL, NEW.updated_at FROM exec_workers w
+  WHERE w.worker_id = (SELECT worker_id FROM exec_attempts WHERE run_id = NEW.run_id AND n = NEW.n);
+END;
+CREATE TRIGGER IF NOT EXISTS exec_changes_allocation AFTER UPDATE OF state, amount ON exec_allocations
+  WHEN OLD.state IS NOT NEW.state OR OLD.amount IS NOT NEW.amount BEGIN
+  INSERT INTO exec_changes(subject, revision, op, docket, at)
+  SELECT 'run:' || r.run_id, r.revision, 'upsert', r.docket, NEW.updated_at FROM exec_runs r WHERE r.run_id = NEW.run_id;
+  INSERT INTO exec_changes(subject, revision, op, docket, at)
+  SELECT 'worker:' || w.worker_id, w.revision, CASE w.state WHEN 'revoked' THEN 'remove' ELSE 'upsert' END, NULL, NEW.updated_at FROM exec_workers w
+  WHERE w.worker_id = (SELECT worker_id FROM exec_attempts WHERE run_id = NEW.run_id AND n = NEW.n);
+END;
+
 CREATE TRIGGER IF NOT EXISTS exec_changes_worker_new AFTER INSERT ON exec_workers BEGIN
   INSERT INTO exec_changes(subject, revision, op, docket, at) VALUES ('worker:' || NEW.worker_id, NEW.revision, 'upsert', NULL, NEW.updated_at);
+  INSERT INTO exec_changes(subject, revision, op, docket, at)
+  SELECT 'pool:' || p.name, p.revision, 'upsert', NULL, NEW.updated_at FROM exec_pools p
+  WHERE json_valid(NEW.grant_json) AND p.name IN (SELECT value FROM json_each(NEW.grant_json, '$.pools'));
 END;
-CREATE TRIGGER IF NOT EXISTS exec_changes_worker AFTER UPDATE OF state, grant_json, label, enrollment, key, capabilities, obs_quality, minor ON exec_workers BEGIN
+CREATE TRIGGER IF NOT EXISTS exec_changes_worker AFTER UPDATE OF state, grant_json, label, enrollment, key, capabilities, obs_quality, minor ON exec_workers
+  WHEN OLD.state IS NOT NEW.state OR OLD.grant_json IS NOT NEW.grant_json OR OLD.label IS NOT NEW.label OR OLD.enrollment IS NOT NEW.enrollment
+    OR OLD.key IS NOT NEW.key OR OLD.capabilities IS NOT NEW.capabilities OR OLD.obs_quality IS NOT NEW.obs_quality OR OLD.minor IS NOT NEW.minor BEGIN
   UPDATE exec_workers SET revision = revision + 1 WHERE worker_id = NEW.worker_id;
   INSERT INTO exec_changes(subject, revision, op, docket, at)
   VALUES ('worker:' || NEW.worker_id, NEW.revision + 1, CASE NEW.state WHEN 'revoked' THEN 'remove' ELSE 'upsert' END, NULL, NEW.updated_at);
+  INSERT INTO exec_changes(subject, revision, op, docket, at)
+  SELECT 'pool:' || p.name, p.revision, 'upsert', NULL, NEW.updated_at FROM exec_pools p
+  WHERE p.name IN (SELECT value FROM json_each(CASE WHEN json_valid(NEW.grant_json) THEN NEW.grant_json ELSE '{}' END, '$.pools')
+                   UNION SELECT value FROM json_each(CASE WHEN json_valid(OLD.grant_json) THEN OLD.grant_json ELSE '{}' END, '$.pools'))
+    AND (NEW.state IS NOT OLD.state OR NEW.grant_json IS NOT OLD.grant_json OR NEW.label IS NOT OLD.label);
+  INSERT INTO exec_changes(subject, revision, op, docket, at)
+  SELECT DISTINCT 'run:' || r.run_id, r.revision, 'upsert', r.docket, NEW.updated_at FROM exec_runs r JOIN exec_attempts a ON a.run_id = r.run_id
+  WHERE a.worker_id = NEW.worker_id AND (a.phase <> 'ended' OR a.held = 1) AND NEW.label IS NOT OLD.label;
 END;
--- The same for exec_providers (columns state, grant_json, label, enrollment, pools: 'provider:'), and for
--- exec_pools (AFTER INSERT; AFTER UPDATE OF description, projects, roles, raising revision; AFTER DELETE with 'remove': 'pool:').
--- r2-N3: a member's state or grant changes its pools' `members`. One more statement in exec_changes_worker,
--- at each pool's own revision, for the pools in its grant before and after:
---   INSERT INTO exec_changes(subject, revision, op, docket, at)
---   SELECT 'pool:' || p.name, p.revision, 'upsert', NULL, NEW.updated_at FROM exec_pools p
---   WHERE p.name IN (SELECT value FROM json_each(NEW.grant_json, '$.pools')
---                    UNION SELECT value FROM json_each(OLD.grant_json, '$.pools'))
---     AND (NEW.state IS NOT OLD.state OR NEW.grant_json IS NOT OLD.grant_json);
 
--- Dockets: a hint per record entry, except inside a bulk import (below).
+CREATE TRIGGER IF NOT EXISTS exec_changes_provider_new AFTER INSERT ON exec_providers BEGIN
+  INSERT INTO exec_changes(subject, revision, op, docket, at) VALUES ('provider:' || NEW.provider_id, NEW.revision, 'upsert', NULL, NEW.updated_at);
+END;
+CREATE TRIGGER IF NOT EXISTS exec_changes_provider AFTER UPDATE OF state, grant_json, label, enrollment, pools ON exec_providers
+  WHEN OLD.state IS NOT NEW.state OR OLD.grant_json IS NOT NEW.grant_json OR OLD.label IS NOT NEW.label OR OLD.enrollment IS NOT NEW.enrollment
+    OR OLD.pools IS NOT NEW.pools BEGIN
+  UPDATE exec_providers SET revision = revision + 1 WHERE provider_id = NEW.provider_id;
+  INSERT INTO exec_changes(subject, revision, op, docket, at)
+  VALUES ('provider:' || NEW.provider_id, NEW.revision + 1, CASE NEW.state WHEN 'revoked' THEN 'remove' ELSE 'upsert' END, NULL, NEW.updated_at);
+END;
+
+CREATE TRIGGER IF NOT EXISTS exec_changes_pool_new AFTER INSERT ON exec_pools BEGIN
+  INSERT INTO exec_changes(subject, revision, op, docket, at) VALUES ('pool:' || NEW.name, NEW.revision, 'upsert', NULL, NEW.updated_at);
+END;
+CREATE TRIGGER IF NOT EXISTS exec_changes_pool AFTER UPDATE OF description, projects, roles ON exec_pools
+  WHEN OLD.description IS NOT NEW.description OR OLD.projects IS NOT NEW.projects OR OLD.roles IS NOT NEW.roles BEGIN
+  UPDATE exec_pools SET revision = revision + 1 WHERE name = NEW.name;
+  INSERT INTO exec_changes(subject, revision, op, docket, at) VALUES ('pool:' || NEW.name, NEW.revision + 1, 'upsert', NULL, NEW.updated_at);
+END;
+CREATE TRIGGER IF NOT EXISTS exec_changes_pool_gone AFTER DELETE ON exec_pools BEGIN
+  INSERT INTO exec_changes(subject, revision, op, docket, at) VALUES ('pool:' || OLD.name, OLD.revision, 'remove', NULL, OLD.updated_at);
+END;
+
 CREATE TRIGGER IF NOT EXISTS exec_changes_docket AFTER INSERT ON entries
   WHEN NOT EXISTS (SELECT 1 FROM meta WHERE k = 'exec.changes_bulk') BEGIN
   INSERT INTO exec_changes(subject, revision, op, docket, at) VALUES ('docket:' || NEW.docket, COALESCE(NEW.journal, NEW.seq), 'upsert', NEW.docket, NEW.at);
+END;
+```
+
+```sql
+-- (M4) exec_results: a run row per admitted version (RunState.results). M4-A makes it with its table (r2-N3).
+CREATE TRIGGER IF NOT EXISTS exec_changes_result AFTER INSERT ON exec_results BEGIN
+  INSERT INTO exec_changes(subject, revision, op, docket, at)
+  SELECT 'run:' || r.run_id, r.revision, 'upsert', r.docket, NEW.at FROM exec_runs r WHERE r.run_id = NEW.run_id;
 END;
 ```
 
@@ -4745,7 +4847,7 @@ END;
 
 **Writers keep nothing in mind.** `exec_runs.revision` still moves on every committed change to the run row itself (§3.1, `put_run`, `src/control/store.rs:695`); every other change row comes from the triggers above. M2-A's freshness sweep (`worker_api.rs`) writes `exec_workers.obs_quality` on a transition (current, stale, unreachable) and never on a heartbeat, so 50 workers' exchanges don't flood the feed; it already writes `exec_attempts.obs_quality`, which the attempt trigger covers.
 
-`Store::write` (`src/store.rs`) notifies a `tokio::sync::Notify`, `Store::changed`, after each commit; the long poll arms itself on it (§21.4). **The paths that commit without `Store::write` notify it too (r2 notes):** `Store::insert_ordered` (`src/store.rs:1223`, one entry from a peer), `Store::insert_ordered_batch` (`:1292`, a peer's strand) and `Store::drop_docket` (`:901`). The migrations at open run before anything listens, so they don't. The entries trigger runs inside `Tx::append_folded`'s transaction, so a record entry and its hint commit together. `exec_changes` is **Local** (§5.6): "Change rows for clients' cursors; rebuilt as a new epoch if lost".
+`Store::write` (`src/store.rs`) notifies a `tokio::sync::Notify`, `Store::changed`, after each commit that wrote a change row (the newest `seq` in `sqlite_sequence` moved, M3-A r1), so a long poll never wakes for nothing; the long poll arms itself on it (§21.4). **The paths that commit without `Store::write` notify it too (r2 notes):** `Store::insert_ordered` (`src/store.rs:1223`, one entry from a peer), `Store::insert_ordered_batch` (`:1292`, a peer's strand) and `Store::drop_docket` (`:901`). The migrations at open run before anything listens, so they don't. The entries trigger runs inside `Tx::append_folded`'s transaction, so a record entry and its hint commit together. `exec_changes` is **Local** (§5.6): "Change rows for clients' cursors; rebuilt as a new epoch if lost".
 
 ### 21.8 What clients do
 
@@ -4885,6 +4987,7 @@ Every command below takes `--json` and prints the API's body, or `{"error": ApiE
 | `wh providers ls\|show\|drain\|undrain\|revoke\|grant` | `/api/v1/providers…` | M5 (M3r1-S19). |
 | `wh worker status` | the local journal and links | The full `WorkerStatus` (§23.4). |
 | `wh worker rotate` | `POST /worker/v1/enroll` | New (§19.4). |
+| `wh store restore <backup>`, `wh store rotate` | the store, with the hub stopped | New (§21.5, M3-A r1): `restore` on `Store::restore_from`; `rotate` on `control::store::rotate_instance`, for after a whole-folder restore. |
 
 ### 23.2 `WorkerView`, complete
 
@@ -4935,8 +5038,15 @@ pub struct AttemptBrief { pub attempt: AttemptRef, pub alias: String, pub phase:
 pub trait LinkSource {
     fn capacity(&self, w: WorkerId) -> Option<CapacityNow>;   // none before its first report since boot
     fn link(&self, w: WorkerId) -> Option<LinkView>;          // none for the embedded worker, or with no session
+    fn runtimes(&self, w: WorkerId) -> Option<Vec<RuntimeSeen>>; // M3-A r1: its last inventory's; none before its first since boot
 }
+
+/// One runtime as a worker's link last saw it (M3-A r1): its `RuntimeCap`
+/// and the coverage its last inventory reported for that instance.
+pub struct RuntimeSeen { pub cap: RuntimeCap, pub coverage: Coverage }
 ```
+
+**`RuntimeView`'s source (M3-A r1).** `runtimes` gives each runtime's `RuntimeCap` and its last inventory's coverage; M3-E implements it on `Links`. Until it answers (or for a worker with no session), `worker_view` takes each `RuntimeCap` of the worker's stored capabilities, with `Complete` coverage when the cap says it can report one. Either way `backend` is `api` when the runtime creates with Rex's key (`create_idempotency: server_lifetime`, §8.4) and `cli` otherwise, and `quarantined` is the worker's own state.
 
 `ProviderView` is the same shape for a provider, with `pools: Vec<PoolView>` and no `runtimes`: a type only in M3; served from M5 (M3r1-S19). A run's `allocations` (in `wh run show --json`) are `[{attempt, class, amount, state}]`.
 
@@ -5733,7 +5843,7 @@ let requeue = matches!(*e, RunEvent::AttemptEnded { outcome: Outcome::NotStarted
 
 An **uncounted** requeue passes whatever the count, and doesn't increment `exec_runs.requeues`. Uncounted are: `contended` (S9 note), `withdrawn` (A3w), a decline or prepare failure for a grant reason (§19.2, M3r1-S12), a decline from a worker that is now `draining`, and a per-worker permanent failure while another candidate exists (§18.3, M3r1-S3). So a flapping laptop can't use up a run's three automatic requeues, and a run with `requeues = 3` isn't ended because a laptop slept. M3-A's generated `run_step` walk covers `counted` both ways.
 
-**An R4 for `not_started` keeps the run's `queue_seq` and `queued_at`** (M3r1-S5): a withdrawn or declined run keeps its place in its flow and its aging. Only R1 (accept) and R5 (an owner's retry) set new ones.
+**An R4 for `not_started` keeps the run's `queue_seq` and `queued_at`** (M3r1-S5): a withdrawn or declined run keeps its place in its flow and its aging. Only R1 (accept) and R5 (an owner's retry) set new ones. A run with none (one an older build made after the upgrade, since §18.12's backfill runs once) takes the next place when it's queued, as R1's does (`put_run_moved`, M3-A r1).
 
 ### 27.3 Outcomes for roles with a required result (M4)
 
@@ -5929,7 +6039,7 @@ CLI for M4: `wh effect ls [--docket D] [--state unknown]`, `wh effect show E`, `
 
 | Package | Tests | T-IDs |
 | --- | --- | --- |
-| M3-A types, storage, views | Decode `m3/`; `transition`'s generated walk with A3w (Stopping included) and A6r (49 ids); `run_step` with `counted` both ways; `migrate_m3` on the three §5.7 stores and on an M2 store, twice, converging; the triggers: a run row per attempt, binding and allocation change with `exec_runs.revision` untouched, a worker row per column change and none for `last_seen_at`, no `docket:` row per entry inside `insert_ordered_batch`; the store-instance check rotates the epoch on a copied store; `every_table_is_classed`; V8's widened CHECK after the rebuild (a superseded attempt held, any other outcome refused) on a fresh store and a migrated one (r2-call1); worker rows from an attempt's and an allocation's change, pool rows from a member's state and grant, a run row from a result (r2-N3) | T22, T08 (pre) |
+| M3-A types, storage, views | Decode `m3/`; `transition`'s generated walk with A3w (Stopping included) and A6r (49 ids); `run_step` with `counted` both ways; `migrate_m3` on the three §5.7 stores and on an M2 store, twice, converging; the triggers: a run row per attempt, binding and allocation change with `exec_runs.revision` untouched, a worker row per column change and none for `last_seen_at`, no `docket:` row per entry inside `insert_ordered_batch`; the store-instance check rotates the epoch on a copied store; `every_table_is_classed`; V8's widened CHECK after the rebuild (a superseded attempt held, any other outcome refused) on a fresh store and a migrated one (r2-call1); worker rows from an attempt's and an allocation's change, pool rows from a member's state and grant (r2-N3) | T22, T08 (pre) |
 | M3-B scheduler, dispatch, run edges | `m3/placement.json`, `fairness.json`, `withdraw.json` replayed byte for byte through `plan` and `commit_plan`; §27.5's properties; the recheck: a placement whose run, worker or pool revision, slot, permit or account settings changed between plan and commit writes nothing and is planned again; a wait whose run moved is skipped; the fast path places a lone run in the submit's commit; a retry is placed by the pass; an old-key receipt after a rotation is admitted; the import whitelist for `src/scheduler/`; row 0 skipped for a pin and for a sole candidate (r2-N6); a pen hold written as a wait while every other failed recheck writes nothing (r2-N8); a supersede of an Unknown attempt held, then released by stop proof (r2-call1) | T06, T22, P02 (sim) |
 | M3-I isolated workspaces | Prepare from a local clone; two fetches on one clone serialized; a worktree removed on every kind of end (receipt, `Settle`, void, decline, A6, A6r); the sweeper | T09 |
 | M3-C rex-rs adapter | Every operation on `rex::testing::MockServer`; §22.5: no resend on a timeout, a resend only after `session.view` shows nothing, none across a restart; `EventsLost` makes coverage partial and resyncs; the two followers give one mirror on one scripted world; `auto` picks Cli under `WH_REX`; a switch re-registers | T02, T03, T21 |
@@ -5958,7 +6068,7 @@ Each result is recorded "passed with stand-ins" and labeled **simulated** (WH-FL
 
 | Package | Tests | T-IDs |
 | --- | --- | --- |
-| M4-A types and storage | Decode `m4/`; the effect walk (§27.4); `migrate_m4` on M3 stores; protocol minor 1's negotiation: a minor-0 worker is never sent a minor-1 command, and is ineligible for roles that need one (`missing_feature`) | T13, T15 (pre) |
+| M4-A types and storage | Decode `m4/`; the effect walk (§27.4); `migrate_m4` on M3 stores; a run row from a result (r2-N3, moved from M3-A: `exec_results` is M4's, M3-A r1); protocol minor 1's negotiation: a minor-0 worker is never sent a minor-1 command, and is ineligible for roles that need one (`missing_feature`) | T13, T15 (pre) |
 | M4-B publisher | `m4/effects.json` replayed through the publisher against `scripts/fake-gh` and a bare repo (`WH_GIT_BASE`); E1 to E14 each by a test; a failed lookup is never absence; absence needs the 2 min and two-read rules; a 422 "already exists" is Found; deferrals don't count; an older generation's answer is dropped; one in flight per repo; the kill switch; hooks re-driven at boot; the grep rule (§25.2, `#[ignore]` until M4-Q); kill points `publisher.sending`, `publisher.sent` and `publisher.confirmed`; E14 and its `v<n+1>` in one transaction (r2-N2); a `ParentRef` resolved at send, and refused outside `ReviewersRequest` under a `pr_create` (r2-N2b) | T15, T14, T20 (provider half) |
 | M4-C workspaces, results and checkpoints | `blind`, `isolated` from a bundle, `writable` lineage on stand-in workers with real git; `m4/checkpoint.json`'s tree digest; a restore to an empty worker; each blocked handoff (incomplete bundle, missing file, unsupported mode, old writer active, a mismatch); the grace window; `m4/results.json`; kill points `checkpoint.cut`, `results.admit`, `lineage.move`; `worker::checkpoint::pack` reproduces `m4/checkpoint.json`'s tar byte for byte (r2-N7); a parked lineage failing row 11, its old home's return after a failed restore reviving nothing, `lineage_seq` deciding the pointer (r2-N4) | T13 |
 | M4-D Review | `scripts/review-e2e.sh` with dispatched runs on two scratch workers; `m4/review-runs.json`; blind contexts (a reviewer's token can't list another's draft); changed head with `Refresh` and a delta; checker-only refresh; partial drafts; `ask`, `auto`, `rule`; a missing marker lookup; a lost reply | T14 |

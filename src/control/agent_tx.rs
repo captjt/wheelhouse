@@ -292,6 +292,8 @@ pub fn attach(tx: &mut Tx<'_>, s: &mut Signer<'_>, x: &Attach<'_>) -> Result<Opt
             made_docket: false,
             parent_run: None,
             at: &at,
+            project: None,
+            origin_worker: None,
         },
     )?;
     let begin = tr::begin(AttemptKind::Attached);
