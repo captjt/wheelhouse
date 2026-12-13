@@ -35,8 +35,9 @@ impl Worker {
                     Some(a) => {
                         self.reconcile_one(control, a).await;
                     }
+                    // Its own control plane's launches only (S9; M2-B r1, N2).
                     None => {
-                        self.sweep(super::recover::Pass::One).await;
+                        self.sweep_for(Some(control), super::recover::Pass::One).await;
                     }
                 }
             }
@@ -46,18 +47,37 @@ impl Worker {
                 let d = d.clone();
                 tokio::spawn(async move { w.deliver(control, &d).await });
             }
+            // §9.2's answer by binding (M2-D): re-read and pressed in `deliver.rs`.
+            Command::Answer(a) => {
+                self.tx(|t| t.put_command(control, cmd, "accepted"))?;
+                let w = self.clone();
+                let a = a.clone();
+                tokio::spawn(async move { w.answer(control, &a).await });
+            }
             Command::Drain(_) | Command::Undrain => {
                 let drain = matches!(cmd.body, Command::Drain(_));
-                self.mem(|m| m.draining = drain);
-                let active: Vec<AttemptRef> = self.read(|t| Ok(open_launches(t)?.into_iter().map(|l| l.attempt).collect()))?;
+                // A remote control plane drains its own offers only (M2-A).
+                if self.is_remote(control) {
+                    self.remote_drain(control, drain);
+                } else {
+                    self.mem(|m| m.draining = drain);
+                    // Kept in the journal, so a restart is still drained (M2-A r1).
+                    self.journal(|j| if drain { j.set_meta("draining", "1") } else { j.forget_meta("draining").map(|_| ()) })?;
+                }
+                // Its own control plane's attempts only (S9; M2-B r1, N1).
+                let active: Vec<AttemptRef> = self.read(|t| Ok(open_launches(t)?.into_iter().filter(|l| l.control == control).map(|l| l.attempt).collect()))?;
                 self.tx(|t| {
                     t.put_command(control, cmd, "accepted")?;
                     t.event(control, &Stream::Principal, Lane::Control, &EventBody::Drained { active })
                 })?;
                 self.events.notify_waiters();
             }
-            Command::Revoke(_) => {
-                self.mem(|m| m.revoked = true);
+            Command::Revoke(r) => {
+                if self.is_remote(control) {
+                    self.remote_revoke(control, &r.reason);
+                } else {
+                    self.mem(|m| m.revoked = true);
+                }
                 self.tx(|t| t.put_command(control, cmd, "accepted"))?;
             }
             // Provider commands aren't a worker's.
@@ -79,9 +99,18 @@ impl Worker {
 
     /// §5.4 #3a: decide locally and atomically. A fence from an earlier
     /// Cancel declines it (S4); so does a draining worker; the workspace
-    /// lock is `wj_lock`. Slots are `u32::MAX` in M1 (§8.2): nothing queues.
+    /// lock is `wj_lock`. Slots are counted in the same transaction across
+    /// every control plane this worker takes offers from (S9), so two links
+    /// offering the last slot at once get one reservation between them;
+    /// unmanaged agents count too. No limit in M1 and M2 (§8.2).
     fn offer(&self, control: ControlId, cmd: &WireCommand, o: &Offer) -> Result<()> {
-        let stopped = self.mem(|m| m.draining || m.revoked);
+        // Drained or revoked per link (S9; M2-B r1, N3): this hub's own
+        // control plane's drain never refuses another's offers.
+        let stopped = if self.is_remote(control) { self.remote_stopped(control) } else { self.mem(|m| m.draining || m.revoked) };
+        // §10.8: a full outbox takes no new work; control and terminal events go on.
+        let full = self.outbox_full(control);
+        // Read before the journal's lock: the mirror is the hub's (§5.4).
+        let unmanaged = if self.settings.slots == u32::MAX { 0 } else { self.unmanaged_agents(&self.observe.panes())? };
         let stream = Stream::Attempt { attempt: o.attempt };
         let reserved = self.tx(|t| {
             t.put_command(control, cmd, "accepted")?;
@@ -91,6 +120,12 @@ impl Worker {
             }
             if stopped {
                 return decline(ReasonCode::Declined, false);
+            }
+            if full {
+                return decline(ReasonCode::DiskLow, false);
+            }
+            if t.slots_held()? + u64::from(unmanaged) + u64::from(o.resources.slots) > u64::from(self.settings.slots) {
+                return decline(ReasonCode::NoCapacity, false);
             }
             let r = Reservation {
                 offer: o.offer,
@@ -123,6 +158,12 @@ impl Worker {
         let stream = Stream::Attempt { attempt: p.attempt };
         let prepared = self.tx(|t| {
             t.put_command(control, cmd, "accepted")?;
+            // Another control plane's offer is never touched (S9): this one
+            // holds no such reservation here.
+            if t.reservation(p.offer)?.is_some_and(|r| r.control != control) {
+                let detail = "this worker holds no such offer for this control plane".to_string();
+                return t.event(control, &stream, Lane::Run, &EventBody::PrepareFailed { reason: ReasonCode::OfferExpired, permanent: false, detail }).map(|_| None);
+            }
             let failed = |reason, permanent, detail: String| {
                 t.set_reservation(p.offer, ReservationState::Released)?;
                 t.event(control, &stream, Lane::Run, &EventBody::PrepareFailed { reason, permanent, detail }).map(|_| None)
@@ -160,6 +201,11 @@ impl Worker {
         if let Ok(names) = self.pending_names() {
             taken.extend(names);
         }
+        // V13c: an open launch's name is taken, a fenced one with no pane
+        // known included: it may still find its pane by that name.
+        if let Ok(open) = self.read(super::open_launches) {
+            taken.extend(open.into_iter().filter_map(|l| l.label).filter_map(|n| n.split_once('/').filter(|(s, _)| *s == session_label).map(|(_, l)| l.to_string())));
+        }
         if !taken.contains(base) {
             return base.to_string();
         }
@@ -174,6 +220,11 @@ impl Worker {
     /// then journal what Rex said (M0's three outcomes) and say it.
     async fn bind(&self, control: ControlId, cmd: &WireCommand, b: &Bind) -> Result<()> {
         let stream = Stream::Attempt { attempt: b.attempt };
+        // A binding another control plane's launch has here isn't this
+        // one's to replace or void (S9): the command is rejected.
+        if let Some(other) = self.read(|t| t.latest_launch(b.binding))?.filter(|l| l.control != control) {
+            anyhow::bail!("binding {} is another control plane's here ({})", b.binding.short(), other.control.short());
+        }
         // The folder Prepare checked. A restart since then lost it: nothing
         // is created, which is definite (A8a, then A8).
         let cwd = self.read(|t| Ok(t.reservation_of(control, b.attempt)?.map(|r| r.offer)))?.and_then(|o| self.mem(|m| m.spaces.get(&o).and_then(|s| s.1.clone())));
@@ -192,6 +243,7 @@ impl Worker {
                 return Ok(Some("this worker has no prepared folder for the attempt (it restarted since)".to_string()));
             }
             t.put_launch(control, b.attempt, b.binding, b.generation, b.spawn, b.correlation, None)?;
+            t.set_launch_label(b.binding, b.spawn, &format!("{}/{label}", b.session_label))?;
             if let Some(r) = t.reservation_of(control, b.attempt)? {
                 t.set_reservation(r.offer, ReservationState::Launched)?;
             }
@@ -213,7 +265,10 @@ impl Worker {
         let cwd = cwd.unwrap_or_default();
         let argv = self.wrapper_argv(b.correlation);
         let anchor = match &b.place {
-            crate::execution::wire::Place::Beside { anchor, .. } => self.read(|t| Ok(t.latest_launch(*anchor)?.and_then(|l| l.block().map(str::to_string))))?,
+            // Beside one of its own control plane's panes only (S9).
+            crate::execution::wire::Place::Beside { anchor, .. } => {
+                self.read(|t| Ok(t.latest_launch(*anchor)?.filter(|l| l.control == control).and_then(|l| l.block().map(str::to_string))))?
+            }
             crate::execution::wire::Place::Tab => None,
         };
         // The create is a task of its own (review m1-d1 r1, D1-2): its
@@ -232,10 +287,14 @@ impl Worker {
             }
             w.mem(|m| m.names.remove(&(b.binding, b.spawn)));
             // A Cancel that came while Rex made the pane left its end to
-            // this task (`stop`): the pane it made is closed with proof now.
+            // this task (`stop`): the pane it made is closed with proof now,
+            // or, refused, it ends. An outcome that isn't known proves
+            // nothing: the sweep's rule settles it (a record, or its pane by
+            // its name, or its absence under complete coverage; R2-4, C2).
             if let Ok(Some(l)) = w.read(|t| t.launch(b.binding, b.spawn))
                 && l.fenced
                 && !l.ran()
+                && matches!(l.create, CreateOutcome::Created { .. } | CreateOutcome::NotCreated { .. })
                 && let Err(e) = w.end_unstarted(&l, true).await
             {
                 say!("worker: {} was canceled as its pane opened, and it couldn't be closed: {e:#}", b.attempt);
@@ -288,7 +347,11 @@ impl Worker {
                 _ if registered || known.is_some() => Ok(None),
                 CreateOutcome::NotCreated { why } => {
                     t.set_create(b.binding, b.spawn, &outcome)?;
+                    // A fenced launch keeps its reservation: its `Stopped`
+                    // ends it, the only event that ends a Stopping attempt
+                    // (R2-3).
                     if b.spawn >= MAX_SPAWN
+                        && !l.fenced
                         && let Some(r) = t.reservation_of(control, b.attempt)?
                     {
                         t.set_reservation(r.offer, ReservationState::Released)?;
@@ -305,7 +368,7 @@ impl Worker {
             }
         })?;
         if let Some(block) = block {
-            self.partition.insert(&block);
+            self.hold_block(control, b.attempt, &block);
             self.made(&block);
             self.mem(|m| m.created_at.insert((b.binding, b.spawn), Instant::now()));
         }
@@ -331,7 +394,7 @@ impl Worker {
             match launch {
                 _ if t.fenced(control, a.attempt)? => refuse(ReasonCode::CanceledByOwner),
                 None => refuse(ReasonCode::ActivationRefused),
-                Some(l) if l.void.is_some() || l.generation != a.generation || l.attempt != a.attempt => refuse(ReasonCode::ActivationRefused),
+                Some(l) if l.control != control || l.void.is_some() || l.generation != a.generation || l.attempt != a.attempt => refuse(ReasonCode::ActivationRefused),
                 Some(l) if l.activation.is_some() => refuse(ReasonCode::ActivationRefused),
                 Some(_) => {
                     t.put_activation(control, a, self.boot, deadline)?;
@@ -356,7 +419,7 @@ impl Worker {
     async fn cancel(&self, control: ControlId, cmd: &WireCommand, c: &Cancel) -> Result<()> {
         let launches = self.tx(|t| {
             t.put_command(control, cmd, "accepted")?;
-            t.fence(control, c.attempt)?;
+            t.fence_with(control, c.attempt, c.close_pane)?;
             t.launches_of(control, c.attempt)
         })?;
         let stream = Stream::Attempt { attempt: c.attempt };
@@ -385,6 +448,10 @@ impl Worker {
     /// included, is closed with proof and ends `Stopped {never_started}`
     /// (A21); without proof yet, the sweep tries again (C2).
     pub(super) async fn stop(&self, l: &super::journal::Launch, close_pane: bool) -> Result<()> {
+        // A remote attempt that ran proves its own stop (A21, M2-A).
+        if self.stop_remote(l, close_pane).await? {
+            return Ok(());
+        }
         if l.ran() {
             if let (Some(block), Some(session)) = (l.block(), l.session()) {
                 if close_pane {
@@ -401,7 +468,16 @@ impl Worker {
         if self.mem(|m| m.names.contains_key(&(l.binding, l.spawn))) {
             return Ok(());
         }
-        self.end_unstarted(l, true).await.map(|_| ())
+        // Read again: the create's task may have committed its outcome
+        // since the caller read it (R2-5).
+        let l = self.read(|t| t.launch(l.binding, l.spawn))?.unwrap_or_else(|| l.clone());
+        // No pane known, and Rex may have made one (no reply, or an earlier
+        // boot's create): nothing proves it isn't there. The sweep's rule
+        // settles it (R2-4, C2).
+        if l.block().is_none() && matches!(l.create, CreateOutcome::Pending | CreateOutcome::Unknown { .. }) {
+            return Ok(());
+        }
+        self.end_unstarted(&l, true).await.map(|_| ())
     }
 
     /// The worker ends a launch itself: the event, and its reservation
@@ -424,7 +500,7 @@ impl Worker {
             return Ok(());
         }
         if let Some(b) = l.block() {
-            self.partition.remove(b);
+            self.release_block(l.control, b);
         }
         self.events.notify_waiters();
         Ok(())
@@ -441,7 +517,7 @@ impl Worker {
             Ok(t.launches_of(control, s.attempt)?.into_iter().filter_map(|l| l.block().map(str::to_string)).collect::<Vec<_>>())
         })?;
         for b in blocks {
-            self.partition.remove(&b);
+            self.release_block(control, &b);
         }
         Ok(())
     }
@@ -451,6 +527,7 @@ impl Worker {
         self.tx(|t| {
             t.put_command(control, cmd, "accepted")?;
             if let Some(res) = t.reservation(r.offer)?
+                && res.control == control
                 && matches!(res.state, ReservationState::Held | ReservationState::Preparing)
             {
                 t.set_reservation(r.offer, ReservationState::Released)?;

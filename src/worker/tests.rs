@@ -990,6 +990,8 @@ fn launch(create: CreateOutcome, registered: Option<u32>, activation: Option<(bo
             activate: None,
         }),
         fenced: false,
+        label: None,
+        close_fenced: false,
     }
 }
 
@@ -1022,7 +1024,7 @@ fn pane(process: &str, pid: u32, record: bool) -> PaneView {
 }
 
 fn facts(pane: Seen, record: Option<PaneView>, complete: bool, boot: BootId) -> Facts {
-    Facts { pane, record, complete, wrapper: "wh".into(), boot, now_mono: 1_000, register_late: false, settled: false, in_flight: false }
+    Facts { pane, record, complete, wrapper: "wh".into(), boot, now_mono: 1_000, register_late: false, settled: false, in_flight: false, labelled: None, ambiguous: false }
 }
 
 /// §8.6's table, each row at boot (a full pass), with this boot's activations.
@@ -1758,10 +1760,399 @@ async fn r2_c13_a_quick_rex_restart_is_caught() {
             break;
         }
     }
-    run.abort();
     assert!(caught, "the restart's reconciliation ran within 3 s");
-    let ev = w.journal(|j| j.unacked(c)).unwrap();
-    assert!(ev.iter().any(|e| e.bytes.contains("\"wrapper_gone\"")));
+    // The fence comes first, then the pane's close through Rex, then
+    // `WrapperGone`: under load the close takes a while (M2-B).
+    let mut said = false;
+    for _ in 0..30 {
+        if w.journal(|j| j.unacked(c)).unwrap().iter().any(|e| e.bytes.contains("\"wrapper_gone\"")) {
+            said = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    run.abort();
+    assert!(said, "WrapperGone follows the fence");
 }
 
 // ==== end of round 2 regressions ====
+
+// ==== Review m1-d1 r2: R2-3, R2-4 (the reviewer's probes) ====
+
+/// Review m1-d1 r2 (the reviewer's probe): a Cancel during the create, then the worker restarts
+/// before Rex answers (its create task gone with it). The new boot's
+/// passes find the launch fenced, create Pending, no pane: does anything
+/// end it?
+#[tokio::test]
+async fn r3_r2_4_a_cancel_during_the_create_then_a_restart_ends_with_proof() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let h = Harness::new("probe-restart", json!({}), |_| {}).await;
+    let a = AttemptRef { run: RunId(random_id()), n: 1 };
+    let (offer, binding, correlation) = (OfferId(random_id()), BindingId(random_id()), CorrelationId(random_id()));
+    let folder = h.work.to_string_lossy().into_owned();
+    h.apply(Command::Offer(Offer {
+        offer,
+        attempt: a,
+        spec_digest: crate::execution::ids::Digest::of(b"spec"),
+        docket: "D-77".into(),
+        role: RoleSpec { kind: crate::execution::spec::RoleKind::Agent, instance: None, label: None, round: None },
+        agent: AgentProfile { app: crate::execution::spec::AgentApp::ClaudeCode, model: None, effort: None },
+        workspace: WorkspaceSpec::Folder { path: folder.clone() },
+        workspace_key: WorkspaceKey(format!("folder:{}:{folder}", h.w.worker)),
+        resources: Resources { slots: 1 },
+        ttl_ms: 30_000,
+    }))
+    .await;
+    h.apply(Command::Prepare(Prepare { offer, attempt: a, source: None, inputs: vec![], lease_ms: 120_000 })).await;
+    h.world.edit(|w| w["open_delay"] = json!(4));
+    let bind =
+        h.cmd(Command::Bind(Bind { attempt: a, binding, generation: 1, spawn: 1, correlation, session_label: "wheelhouse".into(), label: "D-77".into(), place: Place::Tab }));
+    h.w.apply(h.control, &bind).await.unwrap();
+    let cancel = h.cmd(Command::Cancel(Cancel { attempt: a, generation: None, reason: ReasonCode::CanceledByOwner, close_pane: true }));
+    h.w.apply(h.control, &cancel).await.unwrap();
+    // The restart: a new boot on the same journal, nothing in memory.
+    let w2 =
+        Worker::open(&h._dir.0.join("worker"), h.w.settings.clone(), Arc::new(MirrorObserve(h.shared.clone())), super::rex::RexAdapter::open(super::rex::RexSetting::Cli)).unwrap();
+    let l = w2.read(|t| t.launch(binding, 1)).unwrap().unwrap();
+    assert!(l.fenced && l.block().is_none() && matches!(l.create, CreateOutcome::Pending), "fenced, its create's reply never journaled");
+    for pass in [super::recover::Pass::Boot, super::recover::Pass::RexRestart, super::recover::Pass::One, super::recover::Pass::Tick] {
+        w2.sweep(pass).await;
+    }
+    let events: Vec<String> = w2
+        .journal(|j| j.unacked(h.control))
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.stream == crate::execution::wire::Stream::Attempt { attempt: a })
+        .map(|e| serde_json::from_str::<Value>(&e.bytes).unwrap()["type"].as_str().unwrap().to_string())
+        .collect();
+    assert!(events.contains(&"stopped".to_string()), "the new boot's passes never end the canceled launch: {events:?}");
+}
+
+/// Review m1-d1 r2 (the reviewer's probe): the last spawn's create (spawn 2 = MAX_SPAWN) is in
+/// flight when the Cancel comes, and Rex refuses it (NotCreated). Does the
+/// worker still send `Stopped`, the only event that ends a Stopping attempt?
+#[tokio::test]
+async fn r3_r2_3_a_cancel_during_the_last_spawns_refused_create_sends_stopped() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let h = Harness::new("probe-spawn2", json!({}), |_| {}).await;
+    let a = AttemptRef { run: RunId(random_id()), n: 1 };
+    let (offer, binding, correlation) = (OfferId(random_id()), BindingId(random_id()), CorrelationId(random_id()));
+    let folder = h.work.to_string_lossy().into_owned();
+    h.apply(Command::Offer(Offer {
+        offer,
+        attempt: a,
+        spec_digest: crate::execution::ids::Digest::of(b"spec"),
+        docket: "D-78".into(),
+        role: RoleSpec { kind: crate::execution::spec::RoleKind::Agent, instance: None, label: None, round: None },
+        agent: AgentProfile { app: crate::execution::spec::AgentApp::ClaudeCode, model: None, effort: None },
+        workspace: WorkspaceSpec::Folder { path: folder.clone() },
+        workspace_key: WorkspaceKey(format!("folder:{}:{folder}", h.w.worker)),
+        resources: Resources { slots: 1 },
+        ttl_ms: 30_000,
+    }))
+    .await;
+    h.apply(Command::Prepare(Prepare { offer, attempt: a, source: None, inputs: vec![], lease_ms: 120_000 })).await;
+    h.world.edit(|w| w["fail_open"] = json!(true));
+    // Spawn 1: refused (A8a on the control plane sends spawn 2).
+    h.apply(Command::Bind(Bind { attempt: a, binding, generation: 1, spawn: 1, correlation, session_label: "wheelhouse".into(), label: "D-78".into(), place: Place::Tab })).await;
+    assert_eq!(h.kinds(a).last().map(String::as_str), Some("not_created"));
+    // Spawn 2, and the owner's Cancel while its create runs.
+    let bind2 = h.cmd(Command::Bind(Bind {
+        attempt: a,
+        binding,
+        generation: 1,
+        spawn: 2,
+        correlation: CorrelationId(random_id()),
+        session_label: "wheelhouse".into(),
+        label: "D-78".into(),
+        place: Place::Tab,
+    }));
+    h.w.apply(h.control, &bind2).await.unwrap();
+    let cancel = h.cmd(Command::Cancel(Cancel { attempt: a, generation: None, reason: ReasonCode::CanceledByOwner, close_pane: true }));
+    h.w.apply(h.control, &cancel).await.unwrap();
+    h.w.until_created().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    for _ in 0..3 {
+        h.w.sweep(Pass::Tick).await;
+        h.w.sweep(Pass::One).await;
+    }
+    let kinds = h.kinds(a);
+    assert!(kinds.contains(&"stopped".to_string()), "no Stopped: the Stopping attempt has no event that ends it: {kinds:?}");
+}
+
+/// Review m1-d1 r2 (the reviewer's probe): a Cancel during the create, and Rex's reply is lost
+/// after it made the pane (Unknown). Is `Stopped {never_started}` sent
+/// while that pane is still there?
+#[tokio::test]
+async fn r3_r2_4_a_cancel_during_a_create_whose_reply_is_lost_closes_its_pane_first() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let h = Harness::new("probe-unknown", json!({ "exec_argv": false, "play_wrapper": false }), |_| {}).await;
+    let a = AttemptRef { run: RunId(random_id()), n: 1 };
+    let (offer, binding, correlation) = (OfferId(random_id()), BindingId(random_id()), CorrelationId(random_id()));
+    let folder = h.work.to_string_lossy().into_owned();
+    h.apply(Command::Offer(Offer {
+        offer,
+        attempt: a,
+        spec_digest: crate::execution::ids::Digest::of(b"spec"),
+        docket: "D-79".into(),
+        role: RoleSpec { kind: crate::execution::spec::RoleKind::Agent, instance: None, label: None, round: None },
+        agent: AgentProfile { app: crate::execution::spec::AgentApp::ClaudeCode, model: None, effort: None },
+        workspace: WorkspaceSpec::Folder { path: folder.clone() },
+        workspace_key: WorkspaceKey(format!("folder:{}:{folder}", h.w.worker)),
+        resources: Resources { slots: 1 },
+        ttl_ms: 30_000,
+    }))
+    .await;
+    h.apply(Command::Prepare(Prepare { offer, attempt: a, source: None, inputs: vec![], lease_ms: 120_000 })).await;
+    h.world.edit(|w| {
+        w["open_delay"] = json!(1);
+        w["open_reply"] = json!("lost");
+    });
+    let bind =
+        h.cmd(Command::Bind(Bind { attempt: a, binding, generation: 1, spawn: 1, correlation, session_label: "wheelhouse".into(), label: "D-79".into(), place: Place::Tab }));
+    h.w.apply(h.control, &bind).await.unwrap();
+    let cancel = h.cmd(Command::Cancel(Cancel { attempt: a, generation: None, reason: ReasonCode::CanceledByOwner, close_pane: true }));
+    h.w.apply(h.control, &cancel).await.unwrap();
+    h.w.until_created().await;
+    let kinds = h.kinds(a);
+    let panes: Vec<String> =
+        h.world.blocks().iter().filter(|b| b["label"].as_str().is_some_and(|l| l.starts_with("D-79"))).map(|b| b["block_id"].as_str().unwrap().to_string()).collect();
+    assert!(!(kinds.contains(&"stopped".to_string()) && !panes.is_empty()), "Stopped sent with the pane it made still open");
+    // The sweep's rule: its pane, by the name it was given, is identified,
+    // then closed with proof, and only then is Stopped sent (R2-4, C2).
+    h.eventually("Stopped once its pane is closed", async || {
+        h.w.sweep(Pass::Tick).await;
+        h.kinds(a).contains(&"stopped".to_string())
+    })
+    .await;
+    assert!(h.world.blocks().iter().all(|b| !b["label"].as_str().is_some_and(|l| l.starts_with("D-79"))), "the pane it made is closed");
+    assert_eq!(h.kinds(a).iter().filter(|k| *k == "stopped").count(), 1);
+}
+
+/// R2-5 (review m1-d1 r2, found by reading): a Cancel reads its launch in
+/// the fence's transaction; the create's task can commit `Created` and
+/// drop its name before `stop` looks. `stop` reads the launch again, so the
+/// pane Rex made is closed with proof before `Stopped` is sent. Before, it
+/// ended the stale launch, with no block: `Stopped`, the pane still open.
+#[tokio::test]
+async fn r3_r2_5_a_stop_that_read_its_launch_before_the_create_answered_closes_the_pane() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let h = Harness::new("stale", json!({}), |_| {}).await;
+    let s = h.start("D-80").await;
+    let l = h.launch(s.binding);
+    let block = l.block().expect("created").to_string();
+    // What the Cancel read before the create's task committed its reply.
+    let mut stale = l.clone();
+    stale.create = CreateOutcome::Pending;
+    stale.registered = None;
+    stale.fenced = true;
+    h.w.tx(|t| t.fence(h.control, s.a)).unwrap();
+    h.w.stop(&stale, true).await.unwrap();
+    let stopped = h.kinds(s.a).iter().filter(|k| *k == "stopped").count();
+    assert!(stopped == 0 || h.world.block(&block).is_none(), "Stopped sent with the pane still open");
+    h.until("the pane is closed, then Stopped", || h.world.block(&block).is_none() && h.kinds(s.a).contains(&"stopped".to_string())).await;
+    assert_eq!(h.kinds(s.a).iter().filter(|k| *k == "stopped").count(), 1);
+}
+
+// ==== PROBES (review m1-d1 r3) ====
+
+/// PROBE r3-W1: R2-3's other ordering. The control plane's cancel commits
+/// (Stopping) while the last spawn's create is in flight; Rex refuses it
+/// before the Cancel reaches the worker. `created` sees no fence yet, so it
+/// releases the reservation and sends NotCreated (refused from Stopping,
+/// `no_edge`). The Cancel arrives next. Does the worker still send Stopped?
+#[tokio::test]
+async fn probe_r3_cancel_after_the_last_spawns_refusal_sends_stopped() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let h = Harness::new("probe-r3-w1", json!({}), |_| {}).await;
+    let a = AttemptRef { run: RunId(random_id()), n: 1 };
+    let (offer, binding, correlation) = (OfferId(random_id()), BindingId(random_id()), CorrelationId(random_id()));
+    let folder = h.work.to_string_lossy().into_owned();
+    h.apply(Command::Offer(Offer {
+        offer,
+        attempt: a,
+        spec_digest: crate::execution::ids::Digest::of(b"spec"),
+        docket: "D-91".into(),
+        role: RoleSpec { kind: crate::execution::spec::RoleKind::Agent, instance: None, label: None, round: None },
+        agent: AgentProfile { app: crate::execution::spec::AgentApp::ClaudeCode, model: None, effort: None },
+        workspace: WorkspaceSpec::Folder { path: folder.clone() },
+        workspace_key: WorkspaceKey(format!("folder:{}:{folder}", h.w.worker)),
+        resources: Resources { slots: 1 },
+        ttl_ms: 30_000,
+    }))
+    .await;
+    h.apply(Command::Prepare(Prepare { offer, attempt: a, source: None, inputs: vec![], lease_ms: 120_000 })).await;
+    h.world.edit(|w| w["fail_open"] = json!(true));
+    h.apply(Command::Bind(Bind { attempt: a, binding, generation: 1, spawn: 1, correlation, session_label: "wheelhouse".into(), label: "D-91".into(), place: Place::Tab })).await;
+    let bind2 = h.cmd(Command::Bind(Bind {
+        attempt: a,
+        binding,
+        generation: 1,
+        spawn: 2,
+        correlation: CorrelationId(random_id()),
+        session_label: "wheelhouse".into(),
+        label: "D-91".into(),
+        place: Place::Tab,
+    }));
+    h.w.apply(h.control, &bind2).await.unwrap();
+    // Rex refuses spawn 2 before the Cancel gets here.
+    h.w.until_created().await;
+    eprintln!("PROBE r3-W1: before the Cancel: {:?}", h.kinds(a));
+    let cancel = h.cmd(Command::Cancel(Cancel { attempt: a, generation: None, reason: ReasonCode::CanceledByOwner, close_pane: true }));
+    h.w.apply(h.control, &cancel).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    for _ in 0..3 {
+        h.w.sweep(Pass::Tick).await;
+        h.w.sweep(Pass::One).await;
+    }
+    let one = h.w.reconcile_one(h.control, a).await;
+    let kinds = h.kinds(a);
+    eprintln!("PROBE r3-W1: after the Cancel and sweeps: {kinds:?}; reconcile_one: {one:?}");
+    // V13b: the control plane ends it on spawn 2's NotCreated (A8s),
+    // whether or not the Cancel had reached the worker then: what the worker
+    // owes it is that NotCreated (control::admit::tests::r5_v13b_…).
+    assert_eq!(kinds.iter().filter(|k| *k == "not_created").count(), 2, "both spawns' NotCreated: {kinds:?}");
+}
+
+/// PROBE r3-W2: R2-4's "a pane by the name its Bind gave it". A Cancel
+/// during a create whose reply is lost, and Rex in fact made nothing (here
+/// its pane taken out of the world unseen): the fenced launch waits, with no
+/// block, for the absence grace. Meanwhile the next start on the same docket
+/// gets the same name (no pane shows it), and Rex shows its pane before its
+/// reply. Is the new launch's pane left alone?
+#[tokio::test]
+async fn probe_r3_a_fenced_unknown_launch_takes_the_next_launchs_pane_by_its_name() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let h = Harness::new("probe-r3-w2", json!({ "exec_argv": false, "play_wrapper": false }), |s| s.gone_grace = Duration::from_secs(10)).await;
+    let folder = h.work.to_string_lossy().into_owned();
+    let offer_prepare = async |a: AttemptRef, offer: OfferId| {
+        h.apply(Command::Offer(Offer {
+            offer,
+            attempt: a,
+            spec_digest: crate::execution::ids::Digest::of(b"spec"),
+            docket: "D-82".into(),
+            role: RoleSpec { kind: crate::execution::spec::RoleKind::Agent, instance: None, label: None, round: None },
+            agent: AgentProfile { app: crate::execution::spec::AgentApp::ClaudeCode, model: None, effort: None },
+            workspace: WorkspaceSpec::Folder { path: folder.clone() },
+            workspace_key: WorkspaceKey(format!("folder:{}:{folder}", h.w.worker)),
+            resources: Resources { slots: 1 },
+            ttl_ms: 30_000,
+        }))
+        .await;
+        h.apply(Command::Prepare(Prepare { offer, attempt: a, source: None, inputs: vec![], lease_ms: 120_000 })).await;
+    };
+    // Attempt A: its reply lost, canceled while Rex worked.
+    let a = AttemptRef { run: RunId(random_id()), n: 1 };
+    let (ab, ac) = (BindingId(random_id()), CorrelationId(random_id()));
+    offer_prepare(a, OfferId(random_id())).await;
+    h.world.edit(|w| {
+        w["open_delay"] = json!(1);
+        w["open_reply"] = json!("lost");
+    });
+    let bind = h.cmd(Command::Bind(Bind {
+        attempt: a,
+        binding: ab,
+        generation: 1,
+        spawn: 1,
+        correlation: ac,
+        session_label: "wheelhouse".into(),
+        label: "D-82".into(),
+        place: Place::Tab,
+    }));
+    h.w.apply(h.control, &bind).await.unwrap();
+    let cancel = h.cmd(Command::Cancel(Cancel { attempt: a, generation: None, reason: ReasonCode::CanceledByOwner, close_pane: true }));
+    h.w.apply(h.control, &cancel).await.unwrap();
+    h.w.until_created().await;
+    // Rex made nothing after all.
+    h.world.edit(|w| {
+        w["sessions"] = json!([]);
+        w["open_delay"] = json!(0);
+        w["open_reply"] = Value::Null;
+    });
+    h.until("the mirror shows no pane", || h.w.observe.panes().is_empty()).await;
+    eprintln!("PROBE r3-W2: A is {:?} with no block: {:?}", h.launch(ab).create, h.kinds(a));
+    // Attempt B, the next start on D-82: its reply held, so its pane shows first.
+    let b = AttemptRef { run: RunId(random_id()), n: 1 };
+    let (bb, bc) = (BindingId(random_id()), CorrelationId(random_id()));
+    offer_prepare(b, OfferId(random_id())).await;
+    h.world.edit(|w| w["hold_reply"] = json!(true));
+    let bind_b = h.cmd(Command::Bind(Bind {
+        attempt: b,
+        binding: bb,
+        generation: 1,
+        spawn: 1,
+        correlation: bc,
+        session_label: "wheelhouse".into(),
+        label: "D-82".into(),
+        place: Place::Tab,
+    }));
+    h.w.apply(h.control, &bind_b).await.unwrap();
+    h.until("B's pane shows", || h.w.observe.panes().iter().any(|p| p.label.starts_with("D-82"))).await;
+    let b_pane = h.w.observe.panes().into_iter().find(|p| p.label.starts_with("D-82")).unwrap();
+    // V13c: A's open launch holds D-82, so B's pane gets a name of its own.
+    assert_eq!(b_pane.label, "D-82-2", "B's own name");
+    let b_block = b_pane.block.clone();
+    for _ in 0..3 {
+        h.w.sweep(Pass::Tick).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    eprintln!("PROBE r3-W2: A's launch now {:?}; A's events {:?}; B's pane {b_block} there: {}", h.launch(ab).create, h.kinds(a), h.world.block(&b_block).is_some());
+    h.world.edit(|w| w["hold_reply"] = json!(false));
+    h.w.until_created().await;
+    eprintln!("PROBE r3-W2: B's launch {:?}; B's events {:?}", h.launch(bb).create, h.kinds(b));
+    assert!(h.world.block(&b_block).is_some(), "PROBE r3-W2: the canceled launch A took B's pane by its name and closed it");
+}
+
+/// PROBE r3-W3: V11b re-drives a stuck close for a basic or attached
+/// attempt only. An embedded agent that ran, canceled with close_pane: the
+/// worker's one close fails (`fail_close`). Does anything close it again?
+#[tokio::test]
+async fn probe_r3_an_embedded_agent_whose_cancel_close_failed_is_closed_again() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let h = Harness::new("probe-r3-w3", json!({}), |_| {}).await;
+    let s = h.start("D-93").await;
+    h.registered(&s).await;
+    let out = h.work.join("agent.out");
+    h.activate(&s, &agent(&out).iter().map(String::as_str).collect::<Vec<_>>(), 60_000).await;
+    h.until("the agent runs", || out.is_file()).await;
+    let block = h.launch(s.binding).block().unwrap().to_string();
+    h.world.edit(|w| w["fail_close"] = json!(1));
+    let cancel = h.cmd(Command::Cancel(Cancel { attempt: s.a, generation: None, reason: ReasonCode::CanceledByOwner, close_pane: true }));
+    h.w.apply(h.control, &cancel).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    for _ in 0..3 {
+        h.w.sweep(Pass::Tick).await;
+        h.w.sweep(Pass::One).await;
+        h.w.retry_unproven().await;
+    }
+    let one = h.w.reconcile_one(h.control, s.a).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    eprintln!(
+        "PROBE r3-W3: fail_close left {}; pane {block} there: {}; reconcile_one: {one:?}; events {:?}",
+        h.world.read()["fail_close"],
+        h.world.block(&block).is_some(),
+        h.kinds(s.a)
+    );
+    assert!(h.world.block(&block).is_none(), "PROBE r3-W3: the canceled embedded agent keeps running; nothing closes it again");
+}
+
+/// V13c (review m1-d1 r3): a fenced launch with no pane known looks for its
+/// pane by its name only when the name is its own: with two panes carrying
+/// it (or another create in flight using it), the judge finds doubt and
+/// moves nothing, never taking the first; with one, it identifies it.
+#[test]
+fn r5_v13c_a_name_two_panes_carry_moves_nothing() {
+    let boot = BootId(random_id());
+    let mut l = launch(CreateOutcome::Unknown { why: "the reply was lost".into() }, None, None);
+    l.fenced = true;
+    l.label = Some("wheelhouse/D-84".into());
+    let mut f = facts(Seen::Unknown, None, true, boot);
+    f.ambiguous = true;
+    for pass in [Pass::Tick, Pass::One, Pass::Boot] {
+        assert_eq!(judge(&l, &f, pass), Step::Keep(Some(Evidence::Doubt)), "{pass:?}");
+    }
+    let mut one = pane("claude", 7, false);
+    one.label = "D-84".into();
+    let f = Facts { ambiguous: false, labelled: Some(one.clone()), ..facts(Seen::Unknown, None, true, boot) };
+    assert_eq!(judge(&l, &f, Pass::Tick), Step::Created(one), "one pane by its name: its own");
+}

@@ -1163,8 +1163,15 @@ pub async fn follow_hosts(shared: Shared) {
         if let Ok(hosts) = listed {
             // A Mac in the fleet with its own hub runs its own panes: this hub
             // keeps off its Rex, even when it's still in rex hosts (fleet).
-            let foreign = shared.lock().link.foreign("rex");
-            let theirs: BTreeSet<String> = hosts.iter().filter(|h| entry_hosts(h).iter().any(|e| foreign.contains(e))).filter_map(host_label).map(str::to_string).collect();
+            // So does an enrolled worker's Rex (docs/fleet-v2.md §11): its
+            // worker drives it, and one driver per Rex holds (I06, S10).
+            let (foreign, enrolled) = {
+                let core = shared.lock();
+                (core.link.foreign("rex"), enrolled_instances(core.store.conn()))
+            };
+            let workers: BTreeSet<String> = hosts.iter().filter(|h| entry_host_id(h).is_some_and(|i| enrolled.contains(i))).filter_map(host_label).map(str::to_string).collect();
+            let theirs: BTreeSet<String> =
+                hosts.iter().filter(|h| entry_hosts(h).iter().any(|e| foreign.contains(e))).filter_map(host_label).map(str::to_string).chain(workers.iter().cloned()).collect();
             let labels: BTreeSet<String> =
                 hosts.iter().filter_map(host_label).filter(|l| crate::hosts::Host::parse(&format!("rex:{l}")).is_ok() && !theirs.contains(*l)).map(str::to_string).collect();
             for l in &labels {
@@ -1198,7 +1205,9 @@ pub async fn follow_hosts(shared: Shared) {
                     core.live_changed();
                 }
                 forget_host(&l);
-                if theirs.contains(&l) {
+                if workers.contains(&l) {
+                    say!("stopped following Rex on {l}: it's an enrolled worker's, and its worker drives it");
+                } else if theirs.contains(&l) {
                     say!("stopped following Rex on {l}: it's another Mac's in the fleet, with its own hub");
                 } else {
                     say!("stopped following Rex on {l}: it's no longer in rex hosts");
@@ -1223,6 +1232,36 @@ pub async fn follow_hosts(shared: Shared) {
 
 /// How many `rex hosts` listings in a row a host must be missing from before it's let go.
 const HOST_MISSES: u32 = 3;
+
+/// A `rex hosts` entry's Rex installation (`host_id`), as a worker's
+/// `RuntimeCap::instance` names it (B5).
+pub fn entry_host_id(h: &Value) -> Option<&str> {
+    h["host_id"].as_str().or_else(|| h["host"]["host_id"].as_str()).filter(|i| !i.is_empty())
+}
+
+/// Which workers' Rex installations are theirs, never a basic host here
+/// (§11, S10): every live worker's but this hub's own embedded one (whose
+/// Rex is this Mac's), and a revoked one's while any attempt it ran hasn't
+/// ended: its agents may still run there (M2-B r1, S2).
+const ENROLLED: &str = "w.kind <> 'embedded' AND (w.state <> 'revoked' OR EXISTS (SELECT 1 FROM exec_attempts a WHERE a.worker_id = w.worker_id AND a.phase <> 'ended'))";
+
+/// The label of the worker that drives the Rex installation `instance`, if
+/// one does ([`ENROLLED`]).
+pub fn enrolled_worker(c: &rusqlite::Connection, instance: &str) -> Option<String> {
+    c.query_row(&format!("SELECT w.label FROM exec_runtimes r JOIN exec_workers w ON w.worker_id = r.worker_id WHERE r.instance = ?1 AND {ENROLLED}"), [instance], |r| r.get(0))
+        .ok()
+}
+
+/// The Rex installations enrolled workers drive (`exec_runtimes`,
+/// [`ENROLLED`]), never followed here as basic hosts. A store that can't be
+/// read gives none, as before M2.
+pub fn enrolled_instances(c: &rusqlite::Connection) -> BTreeSet<String> {
+    let read = || -> rusqlite::Result<BTreeSet<String>> {
+        let mut st = c.prepare(&format!("SELECT r.instance FROM exec_runtimes r JOIN exec_workers w ON w.worker_id = r.worker_id WHERE {ENROLLED}"))?;
+        st.query_map([], |r| r.get::<_, String>(0))?.collect()
+    };
+    read().unwrap_or_default()
+}
 
 /// Host panes that closed, to forget once nothing tracks them.
 static FORGET: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());

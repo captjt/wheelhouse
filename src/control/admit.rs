@@ -62,6 +62,8 @@ pub struct Effects {
     pub by: Option<String>,
     /// A28 on `mark_lost` (V8): the attempt keeps its slot and lock.
     pub hold: bool,
+    /// What ended it, said on its `run ended`: `share` (V11d).
+    pub via: Option<&'static str>,
 }
 
 /// What `apply` committed.
@@ -200,6 +202,10 @@ pub fn apply(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &AttemptRow, 
         Edge::A26 | Edge::A33 => {
             let mut d = observed("quarantined");
             d["reason"] = reason(next.reason);
+            // V11: stalled while stopping, for the attention item to say.
+            if a.phase == AttemptPhase::Stopping {
+                d["was"] = Value::String("stopping".into());
+            }
             put(tx, s, entry("observed", d, Vec::new()), true)?;
         }
         Edge::A16 | Edge::A17 | Edge::A17w => {
@@ -207,7 +213,7 @@ pub fn apply(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &AttemptRow, 
             d["worker"] = Value::String(worker_label.clone());
             put(tx, s, entry("observed", d, Vec::new()), true)?;
         }
-        Edge::A20 => {
+        Edge::A20 | Edge::A20u => {
             let d = json!({ "what": "run", "v": 1, "event": "cancel-requested", "run": run.run_id.hex(), "by": fx.by, "reason": reason(fx.reason.or(Some(ReasonCode::CanceledByOwner))) });
             put(tx, s, RunEntry { n: None, ..entry("observed", d, Vec::new()) }, true)?;
         }
@@ -225,12 +231,24 @@ pub fn apply(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &AttemptRow, 
         }
         d["worker"] = Value::String(worker_label.clone());
         // An agent starting refuses on a pen that's away (N1): never queued.
-        // A start under way when the cancel committed (A20a, A31s, V10) queues instead.
-        put(tx, s, entry("claim", d, Vec::new()), matches!(step.edge, Edge::A20a | Edge::A31s))?;
+        // A start under way when the cancel committed (A20a, A31s, V10) queues
+        // instead, as does a canceled run's pane adopted to close it (V11e).
+        let canceled = step.edge == Edge::A31a && run.desired == crate::execution::state::Desired::Cancel;
+        put(tx, s, entry("claim", d, Vec::new()), matches!(step.edge, Edge::A20a | Edge::A31s) || canceled)?;
     }
     if ended {
         let end = fx.end.as_ref().expect("checked above");
-        if claimed && let Some(rel) = &fx.release {
+        // Once per pane on the record: not when the tracker wrote a plain
+        // release for it since (A19t refused from Quarantined, then the
+        // owner's resolve or mark-lost).
+        let on_docket = |tx: &Tx<'_>, rel: &Value| -> Result<bool> {
+            let Some(block) = rel["block"].as_str() else { return Ok(true) };
+            Ok(tx.state(&run.docket)?.is_none_or(|st| st.agents_on().any(|x| x.agent.block == block)))
+        };
+        if claimed
+            && let Some(rel) = &fx.release
+            && on_docket(tx, rel)?
+        {
             let mut d = rel.clone();
             d["run"] = Value::String(run.run_id.hex());
             d["attempt"] = json!(a.n);
@@ -247,11 +265,19 @@ pub fn apply(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &AttemptRow, 
         {
             d["by"] = Value::String(by.clone());
         }
+        if let Some(via) = fx.via {
+            d["via"] = Value::String(via.into());
+        }
         put(tx, s, entry("observed", d, receipt_digest.iter().map(|d| d.as_str().to_string()).collect()), true)?;
         // A docket made for a run that never started goes, the reason
         // first (as start.rs does). Only while its pen is here: a status
         // isn't queued (§6.2).
-        if matches!(step.edge, Edge::A8 | Edge::A12 | Edge::A31n | Edge::A31ns) && run.made_docket && s.writable(tx, &run.docket).is_ok() {
+        // V12: not while another run on it hasn't ended.
+        if matches!(step.edge, Edge::A8 | Edge::A12 | Edge::A31n | Edge::A31ns)
+            && run.made_docket
+            && s.writable(tx, &run.docket).is_ok()
+            && !cs::live_runs_on(tx.conn(), &run.docket, Some(run.run_id))?
+        {
             let note = s.sign(
                 tx,
                 &run.docket,
@@ -290,6 +316,16 @@ pub struct Exec {
     pub generation: BindingGen,
 }
 
+/// A binding's pane when no `Bound` gave its session (Finding 2): the
+/// session, window and label the mirror shows it with, written only in the
+/// commit of an `/exec` whose checks passed (review m1-d1 r2, R2-8).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Fill {
+    pub session: String,
+    pub window: Option<String>,
+    pub label: String,
+}
+
 /// A11 (or A23a) committed, or already: the wrapper may exec.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Started {
@@ -325,8 +361,19 @@ pub enum NotStarted {
 /// run's docket (memory only), so the agent's first hook finds it there.
 /// A database error is `Err`: the wrapper polls again (5xx).
 pub fn started_embedded(core: &mut Core, x: Exec) -> Result<std::result::Result<Started, NotStarted>> {
+    started_embedded_with(core, x, None)
+}
+
+/// `started_embedded`, filling in the binding's pane (`Fill`) in its commit
+/// once its checks pass: a refused `/exec` fills in nothing.
+pub fn started_embedded_with(core: &mut Core, x: Exec, fill: Option<Fill>) -> Result<std::result::Result<Started, NotStarted>> {
     let c = core.store.conn();
-    let Some(b) = cs::binding(c, x.binding)? else { return Ok(Err(NotStarted::Refused(ReasonCode::Other, format!("no binding {}", x.binding)))) };
+    let Some(mut b) = cs::binding(c, x.binding)? else { return Ok(Err(NotStarted::Refused(ReasonCode::Other, format!("no binding {}", x.binding)))) };
+    // Only a binding with no session yet takes it.
+    let fill = fill.filter(|_| b.session.is_none());
+    if let Some(f) = &fill {
+        b.label = f.label.clone();
+    }
     let (run, a) = run_and_attempt(c, b.attempt_ref())?;
     let block = b.block.clone().unwrap_or_default();
     let done = || Started { docket: run.docket.clone(), alias: run.alias(), block: block.clone(), edge: None };
@@ -371,6 +418,12 @@ pub fn started_embedded(core: &mut Core, x: Exec) -> Result<std::result::Result<
     let res = core.commit(&[Who::Hub, Who::Owner], |tx, s| {
         // Read again inside the transaction: nothing moved since.
         let (run, a) = run_and_attempt(tx.conn(), b.attempt_ref())?;
+        if let Some(f) = &fill {
+            tx.conn().execute(
+                "UPDATE exec_bindings SET session = ?2, window = COALESCE(window, ?3), label = ?4, updated_at = ?5 WHERE binding_id = ?1 AND session IS NULL",
+                params![x.binding.hex(), f.session, f.window, f.label, crate::time::now_ms()],
+            )?;
+        }
         let changed = tx.state(&run.docket)?.and_then(|st| match &st.hold {
             _ if !st.is_open() => Some(format!("was {} as it started", st.status.replace('_', " "))),
             Some(h) => Some(format!("was put on hold ({h}) as it started")),
@@ -378,6 +431,7 @@ pub fn started_embedded(core: &mut Core, x: Exec) -> Result<std::result::Result<
         });
         if let Some(other) = &stray
             && s.writable(tx, other).is_ok()
+            && !cs::live_runs_on(tx.conn(), other, None)?
         {
             let set = s.sign(tx, other, "set", &Who::Hub, None, json!({ "status": "dropped" }), Vec::new())?;
             tx.append_staged(&set)?;
@@ -461,6 +515,10 @@ pub struct Batch {
     pub taken: Vec<Taken>,
     pub acks: Vec<StreamCursor>,
     pub need: Vec<wire::Need>,
+    /// Events on attempts the sender doesn't hold (or that don't exist):
+    /// dropped before anything of them is kept (M2-A r1, Sec-1). Each one's
+    /// place, for its ack (M2-A r2, N1).
+    pub dropped: Vec<(Stream, u64)>,
 }
 
 /// The stream's name in `exec_events` and `exec_cursors`.
@@ -469,6 +527,12 @@ pub fn stream_key(s: &Stream) -> String {
         Stream::Attempt { attempt } => format!("attempt:{attempt}"),
         Stream::Principal => "principal".into(),
     }
+}
+
+/// Where a stream that a conflict stopped keeps its marker: the
+/// conflicting event's bytes, beside the stream (§10.5's `conflict`).
+pub fn conflict_key(s: &Stream) -> String {
+    format!("{}!conflict", stream_key(s))
 }
 
 /// §5.4 #4 and #5: a worker's events, in one commit, each in its stream's
@@ -489,6 +553,16 @@ pub fn batch(core: &mut Core, principal: &Principal, events: &[WireEvent]) -> Re
             if stopped.contains(&key) {
                 continue;
             }
+            // Sec-1 (M2-A r1): an attempt stream is its worker's alone. An
+            // event on another worker's attempt, or on one that doesn't
+            // exist, is dropped here: nothing of it is kept, no cursor
+            // moves, no attempt is touched.
+            if let Stream::Attempt { attempt } = ev.stream
+                && !cs::attempt(tx.conn(), attempt)?.is_some_and(|a| a.worker_id == Some(worker))
+            {
+                out.dropped.push((ev.stream.clone(), ev.seq));
+                continue;
+            }
             let c = tx.conn();
             let committed: u64 = c
                 .query_row("SELECT committed FROM exec_cursors WHERE principal = ?1 AND stream = ?2", params![tag, key], |r| r.get::<_, i64>(0))
@@ -505,9 +579,11 @@ pub fn batch(core: &mut Core, principal: &Principal, events: &[WireEvent]) -> Re
                     continue;
                 }
                 // Another event at a place already taken: the stream stops,
-                // and its attempt is quarantined (A26).
+                // its marker keeps the conflicting bytes, and its attempt is
+                // quarantined (A26). The place stays acknowledged, so the
+                // worker trims it and waits again (M2-A r1).
                 stopped.push(key.clone());
-                out.taken.push(conflict(tx, s, ev)?);
+                out.taken.push(conflict(tx, s, ev, worker, &tag)?);
                 continue;
             }
             if ev.seq != committed + 1 {
@@ -523,9 +599,25 @@ pub fn batch(core: &mut Core, principal: &Principal, events: &[WireEvent]) -> Re
                 params![tag, ev.event.hex()],
                 |r| r.get(0),
             )?;
-            if reused {
+            // A stream a conflict stopped refuses what comes after: kept
+            // with no bytes, its place acknowledged (§10.5, M2-A r1).
+            let was_stopped: bool =
+                tx.conn().query_row("SELECT EXISTS (SELECT 1 FROM exec_events WHERE principal = ?1 AND stream = ?2)", params![tag, conflict_key(&ev.stream)], |r| r.get(0))?;
+            if reused || was_stopped {
+                if reused {
+                    conflict(tx, s, ev, worker, &tag)?;
+                }
+                tx.conn().execute(
+                    "INSERT INTO exec_events (principal, stream, seq, event_id, digest, bytes, disposition, reason, received_at) VALUES (?1, ?2, ?3, ?4, ?5, '', ?6, 'stream_conflict', ?7)",
+                    params![tag, key, ev.seq as i64, cs::new_id().hex(), ev.digest.as_str(), if reused { "conflict" } else { "refused" }, crate::time::now_ms()],
+                )?;
+                tx.conn().execute(
+                    "INSERT INTO exec_cursors (principal, stream, committed) VALUES (?1, ?2, ?3) ON CONFLICT (principal, stream) DO UPDATE SET committed = ?3",
+                    params![tag, key, ev.seq as i64],
+                )?;
                 stopped.push(key.clone());
-                out.taken.push(conflict(tx, s, ev)?);
+                let disposition = if reused { Disposition::Conflict } else { Disposition::Refused };
+                out.taken.push(Taken { stream: ev.stream.clone(), seq: ev.seq, disposition, reason: Some(ReasonCode::StreamConflict) });
                 continue;
             }
             // Nothing in a worker's event fails the batch, only the
@@ -584,11 +676,18 @@ pub fn batch(core: &mut Core, principal: &Principal, events: &[WireEvent]) -> Re
 }
 
 /// A contradiction on a stream (A26): the place already taken by another
-/// event, or an event ID used before. Nothing is stored for the event; its
-/// attempt is quarantined, unless it's Ended or Quarantined already.
-fn conflict(tx: &mut Tx<'_>, s: &mut Signer<'_>, ev: &WireEvent) -> Result<Taken> {
+/// event, or an event ID used before. The stream's marker keeps the
+/// conflicting bytes (`conflict_key`), so the stream refuses what comes
+/// after; its attempt is quarantined, unless it's Ended or Quarantined
+/// already, and only when the sender holds it (Sec-1).
+fn conflict(tx: &mut Tx<'_>, s: &mut Signer<'_>, ev: &WireEvent, worker: WorkerId, tag: &str) -> Result<Taken> {
+    tx.conn().execute(
+        "INSERT OR IGNORE INTO exec_events (principal, stream, seq, event_id, digest, bytes, disposition, reason, received_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'conflict', 'stream_conflict', ?7)",
+        params![tag, conflict_key(&ev.stream), ev.seq as i64, cs::new_id().hex(), ev.digest.as_str(), ev.bytes, crate::time::now_ms()],
+    )?;
     if let Stream::Attempt { attempt } = ev.stream
         && let Some(a) = cs::attempt(tx.conn(), attempt)?
+        && a.worker_id == Some(worker)
         && let Some(run) = cs::run(tx.conn(), attempt.run)?
         && let Ok(step) = tr::step(&a.attempt(), &Event::Conflict, Actor::Observer)
     {
@@ -623,10 +722,14 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, worker: WorkerId, ev: &WireEve
     let on = match tr::classify(&body) {
         tr::Classified::Transition(on) => on,
         tr::Classified::Beside(_) => {
-            // §4.2's events beside the table: a refused command is void.
-            // The rest (hooks, deliveries, a provider's) come with M2.
+            // §4.2's events beside the table: a refused command is void;
+            // a delivery's or answer's disposition settles its row (M2-D).
+            // The rest (hooks, a provider's) come with M2.
             if let EventBody::CommandRejected { command, .. } = &body {
                 tx.conn().execute("UPDATE exec_outbox SET state = 'void' WHERE command_id = ?1 AND principal = ?2", params![command.hex(), cs::worker_principal(worker)])?;
+            }
+            if let EventBody::Delivered { delivery, disposition } = &body {
+                crate::control::bindings::delivered(tx, s, worker, *delivery, disposition)?;
             }
             return Ok((Disposition::Admitted, None, None));
         }
@@ -640,6 +743,16 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, worker: WorkerId, ev: &WireEve
     // V8 (§4.6 point 5): the worker's stop or absence proof for an attempt
     // `mark_lost` ended and kept charged lets its slot and lock go.
     if a.held && matches!(body, EventBody::Stopped { .. } | EventBody::WrapperGone { .. } | EventBody::NotAdmitted { .. }) {
+        cs::release_held(c, me, &crate::time::now_ms())?;
+        return Ok((Disposition::Admitted, None, None));
+    }
+    // A remote worker's verified receipt is stop proof too (M2-A r1, Proto-S1).
+    if a.held
+        && let EventBody::Ended { receipt } = &body
+    {
+        if verified_receipt(c, worker, me, receipt)?.is_none() {
+            return refused(ReasonCode::IdentityConflict);
+        }
         cs::release_held(c, me, &crate::time::now_ms())?;
         return Ok((Disposition::Admitted, None, None));
     }
@@ -706,9 +819,22 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, worker: WorkerId, ev: &WireEve
             fx.reason = Some(ReasonCode::CreateUnknown);
             Event::CreateUncertain
         }
-        EventBody::Started { binding: b, .. } => {
+        EventBody::Started { binding: b, activation, generation } => {
             if binding.as_ref().map(|x| x.binding_id) != Some(*b) {
                 return refused(ReasonCode::IdentityConflict);
+            }
+            // A remote `Started` needs the activation this control plane
+            // issued for its binding and generation, as the embedded path's
+            // admission checks (§4.2 A11's Control check). One it never
+            // issued is a contradiction (A26), never a start (M2-A r1, Proto-S3).
+            if a.kind == AttemptKind::Remote {
+                let issued = cs::activation(c, *activation)?.is_some_and(|(bid, state)| bid == *b && matches!(state.as_str(), "issued" | "consumed"));
+                if !issued || binding.as_ref().is_some_and(|x| x.generation != *generation) {
+                    if let Ok(step) = tr::step(&a.attempt(), &Event::Conflict, Actor::Observer) {
+                        apply(tx, s, &run, &a, step, Effects { reason: Some(ReasonCode::StreamConflict), ..Default::default() })?;
+                    }
+                    return refused(ReasonCode::StreamConflict);
+                }
             }
             Event::Started
         }
@@ -754,6 +880,11 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, worker: WorkerId, ev: &WireEve
             Event::Ended
         }
         EventBody::Stopped { never_started, process_gone, .. } => {
+            // A21u (V14d): from Unknown, a stop proves an end only for a run
+            // that was canceled.
+            if a.phase == AttemptPhase::Unknown && run.desired != Desired::Cancel {
+                return refused(ReasonCode::Other);
+            }
             fx.end = Some(End::new(Outcome::Canceled, ReasonCode::CanceledByOwner));
             Event::Stopped { never_started: *never_started, process_gone: *process_gone }
         }
@@ -765,8 +896,10 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, worker: WorkerId, ev: &WireEve
     // commands): no edge takes `bound` from Running, but it's the pane's
     // identity A7 writes, so it fills in the binding its `Registered` made,
     // for the same pane, and changes nothing else.
+    // Only for a live attempt: an Ended or Quarantined one refuses it
+    // (`no_edge`), as before (R2-8).
     if let EventBody::Bound { binding: b } = &body
-        && !matches!(a.phase, AttemptPhase::Starting | AttemptPhase::Unknown | AttemptPhase::Stopping)
+        && matches!(a.phase, AttemptPhase::Running | AttemptPhase::Waiting | AttemptPhase::Suspended | AttemptPhase::Finishing)
         && let Some(row) = cs::binding(tx.conn(), b.binding)?
         && row.session.is_none()
         && row.block.as_deref() == Some(b.block.as_str())
@@ -778,6 +911,11 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, worker: WorkerId, ev: &WireEve
         Ok(st) => st,
         Err(e) => return refused(e.reason.into()),
     };
+    // V13b: a create refused after the cancel committed ends it canceled.
+    if step.edge == Edge::A8s {
+        let why = if run.desired == Desired::Cancel { ReasonCode::CanceledByOwner } else { ReasonCode::NotCreated };
+        fx.end = Some(End::new(Outcome::Canceled, why));
+    }
     // A20b keeps the receipt and changes nothing else.
     if step.edge == Edge::A20b {
         return Ok((Disposition::Admitted, None, None));
@@ -798,6 +936,12 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, worker: WorkerId, ev: &WireEve
     }
     if step.edge == Edge::A20a && matches!(body, EventBody::Started { .. }) {
         fx.claim = binding.as_ref().map(|b| json!({ "source": "wheelhouse", "agent": { "app": "agent", "host": "local", "block": b.block, "rex_session": "", "pane": b.label } }));
+    }
+    // A remote attempt's start (A11, A23a): the claim the embedded path's
+    // `started_embedded` writes, its agent on the worker's Rex (M2-A).
+    let remote_start = matches!(step.edge, Edge::A11 | Edge::A23a) && a.kind == AttemptKind::Remote && matches!(body, EventBody::Started { .. });
+    if remote_start && let Some(b) = &binding {
+        fx.claim = Some(remote_claim(tx.conn(), &run, b, worker)?);
     }
     // Same-phase edges that only record a binding's facts (A7, A29).
     match (&body, step.edge) {
@@ -866,12 +1010,88 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, worker: WorkerId, ev: &WireEve
         _ => {}
     }
     let applied = apply(tx, s, &run, &a, step, fx)?;
-    follow_up(tx, &run, &applied, step, &body)?;
-    let entry = applied.written.iter().find_map(|w| match w {
+    if remote_start {
+        remote_started(tx, s, &run, binding.as_ref())?;
+    }
+    // A remote end of an agent that ran (A19, and A21 or A21u with its
+    // process gone): the tracker's status rule for a release, the one the
+    // embedded path's A19t takes, V12's included (Proto-S4).
+    let ran = match &body {
+        EventBody::Stopped { process_gone, .. } => *process_gone,
+        _ => true,
+    };
+    if a.kind == AttemptKind::Remote && matches!(step.edge, Edge::A19 | Edge::A21 | Edge::A21u) && ran {
+        super::agent_tx::status_on_release(tx, s, &run.docket, "done")?;
+    }
+    follow_up(tx, s, &run, &applied, step, &body)?;
+    // The entry it produced; or, when its docket was shared after the fact,
+    // that its entries were dropped (V11d's backstop).
+    let stored = applied.written.iter().find_map(|w| match w {
         Written::Stored(st) => Some(st.id.clone()),
-        Written::Queued(_) => None,
+        _ => None,
+    });
+    let entry = stored.or_else(|| {
+        applied.written.iter().find_map(|w| match w {
+            Written::Dropped(why) => Some(format!("dropped: {why}")),
+            _ => None,
+        })
     });
     Ok((Disposition::Admitted, None, entry))
+}
+
+/// The claim a remote attempt's start writes (A11's Record column): as
+/// `started_embedded`'s, its pane on the worker's Rex, named by the worker.
+fn remote_claim(c: &rusqlite::Connection, run: &RunRow, b: &cs::BindingRow, worker: WorkerId) -> Result<Value> {
+    let spec = run.spec()?;
+    let policy = run.policy();
+    let shown = policy.shown.clone().unwrap_or_else(|| match &spec.workspace {
+        crate::execution::spec::WorkspaceSpec::Folder { path } => crate::paths::tilde(path),
+        crate::execution::spec::WorkspaceSpec::Git { repo, .. } => repo.clone(),
+    });
+    let session = if policy.session_label.is_empty() { crate::start::SESSION.to_string() } else { policy.session_label.clone() };
+    // The worker's name, as `worker:<label>`: never a Rex host's (`rex:`)
+    // nor this Mac's, so nothing here takes the pane for one of its own
+    // (M2-A r1, Proto-B2).
+    let host = format!("worker:{}", cs::worker(c, worker)?.map(|w| w.label).unwrap_or_default());
+    let agent = crate::record::fold::AgentRef {
+        app: cs::word(&spec.agent.app),
+        host,
+        block: b.block.clone().unwrap_or_default(),
+        rex_session: session,
+        pane: b.label.clone(),
+        cwd: Some(shown),
+    };
+    let mut claim = json!({ "source": "wheelhouse", "agent": agent });
+    if let Some(role) = &spec.role.label {
+        claim["role"] = Value::String(role.clone());
+    }
+    Ok(claim)
+}
+
+/// After a remote attempt's start commits its claim: the docket goes
+/// `in_progress` from `todo`, and its prompt is noted, as the embedded
+/// path does (A11's Record column).
+fn remote_started(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, b: Option<&cs::BindingRow>) -> Result<()> {
+    if let Some(b) = b {
+        tx.conn().execute(
+            "UPDATE exec_activations SET state = 'consumed', settled_at = ?2 WHERE binding_id = ?1 AND state = 'issued'",
+            params![b.binding_id.hex(), crate::time::now_ms()],
+        )?;
+    }
+    if s.writable(tx, &run.docket).is_err() {
+        return Ok(());
+    }
+    if tx.state(&run.docket)?.is_some_and(|st| st.status == "todo") {
+        let set = s.sign(tx, &run.docket, "set", &Who::Hub, None, json!({ "status": "in_progress" }), Vec::new())?;
+        tx.append_staged(&set)?;
+    }
+    let prompt = run.spec()?.prompt.map(|p| p.text).filter(|p| !p.is_empty());
+    if let Some(p) = prompt {
+        let block = b.and_then(|b| b.block.clone()).unwrap_or_default();
+        let n = s.sign(tx, &run.docket, "note", &Who::Owner, Some(p), json!({ "via": "prompt", "from": "wheelhouse", "block": block }), Vec::new())?;
+        tx.append_staged(&n)?;
+    }
+    Ok(())
 }
 
 /// A remote worker's receipt, checked (§4.2 A19): it verifies under the
@@ -892,7 +1112,7 @@ fn verified_receipt(c: &rusqlite::Connection, worker: WorkerId, me: AttemptRef, 
 /// The commands an edge leads to (§4.2): Bind after Prepared (A5), a second
 /// Bind after a definite NotCreated (A8a), and the Activate once the
 /// wrapper registered (A10).
-fn follow_up(tx: &mut Tx<'_>, run: &RunRow, applied: &Applied, step: Step, body: &EventBody) -> Result<()> {
+fn follow_up(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, applied: &Applied, step: Step, body: &EventBody) -> Result<()> {
     let a = &applied.attempt;
     let Some(w) = a.worker_id else { return Ok(()) };
     let at = crate::time::now_ms();
@@ -917,32 +1137,48 @@ fn follow_up(tx: &mut Tx<'_>, run: &RunRow, applied: &Applied, step: Step, body:
             let n = cs::binds_of(tx.conn(), a.attempt_ref())?.len() as u32;
             cs::outbox_push(tx.conn(), &cs::worker_principal(w), Lane::Run, Some(a.attempt_ref()), Some(a.revision), bind(n + 1), &at)?;
         }
-        Edge::A7 if matches!(body, EventBody::Registered { .. }) => activate(tx, run, a, w, &at)?,
+        Edge::A7 if matches!(body, EventBody::Registered { .. }) => {
+            activate(tx, s, run, a, w, &at)?;
+        }
         // A `Bound` after its wrapper's `Registered`: the Activate, if the
         // registration couldn't issue it.
-        Edge::A7 if matches!(body, EventBody::Bound { binding } if registered(tx.conn(), a.attempt_ref(), binding.binding)?) => activate(tx, run, a, w, &at)?,
+        Edge::A7 if matches!(body, EventBody::Bound { binding } if registered(tx.conn(), a.attempt_ref(), binding.binding)?) => {
+            activate(tx, s, run, a, w, &at)?;
+        }
         _ => {}
     }
     Ok(())
 }
 
 /// A10: the Activate for a registered wrapper, when nothing stands in its
-/// way: the run still wanted, the docket open, unheld and writable here, no
-/// activation issued for the binding before. One activation per binding,
-/// ever (`exec_activations.binding_id` is unique).
-fn activate(tx: &mut Tx<'_>, run: &RunRow, a: &AttemptRow, w: WorkerId, at: &str) -> Result<()> {
-    let c = tx.conn();
-    let Some(b) = cs::binding_of(c, a.attempt_ref())? else { return Ok(()) };
-    if run.desired != Desired::Run || cs::activation_of(c, b.binding_id)?.is_some() || b.state != BindingState::Pending {
-        return Ok(());
+/// way: the attempt Starting (A10's only phase: from Unknown, A23 is the
+/// way back, R2-6), the run still wanted, the docket open, unheld and
+/// writable here, no activation issued for the binding before. One
+/// activation per binding, ever (`exec_activations.binding_id` is unique).
+/// Whether it issued one.
+pub(crate) fn activate(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &AttemptRow, w: WorkerId, at: &str) -> Result<bool> {
+    if a.phase != AttemptPhase::Starting {
+        return Ok(false);
     }
+    let c = tx.conn();
+    let Some(b) = cs::binding_of(c, a.attempt_ref())? else { return Ok(false) };
+    if run.desired != Desired::Run || cs::activation_of(c, b.binding_id)?.is_some() || b.state != BindingState::Pending {
+        return Ok(false);
+    }
+    // Held or closed: withheld (A10), and issued once that lifts
+    // (`dispatch::drive`, R2-7).
     let open = tx.state(&run.docket)?.is_some_and(|st| st.is_open() && st.hold.is_none());
-    if !open {
-        return Ok(());
+    // And writable here (`Core::writable`, A10's pen trigger).
+    if !open || s.writable(tx, &run.docket).is_err() {
+        return Ok(false);
     }
     let Some(launch) = run.policy().launch else {
-        say!("runs: {} has no launch in its policy: its wrapper isn't activated", run.alias());
-        return Ok(());
+        // Said once per attempt, not on every pass.
+        static SAID: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<AttemptRef>>> = std::sync::OnceLock::new();
+        if SAID.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).insert(a.attempt_ref()) {
+            say!("runs: {} has no launch in its policy: its wrapper isn't activated", run.alias());
+        }
+        return Ok(false);
     };
     let id = ActivationId(cs::new_id());
     c.execute(
@@ -960,11 +1196,11 @@ fn activate(tx: &mut Tx<'_>, run: &RunRow, a: &AttemptRow, w: WorkerId, at: &str
     });
     // The control lane (§10.6).
     cs::outbox_push(c, &cs::worker_principal(w), Lane::Control, Some(a.attempt_ref()), Some(a.revision), body, at)?;
-    Ok(())
+    Ok(true)
 }
 
 /// Whether the wrapper of `binding` registered: its `Registered` admitted.
-fn registered(c: &rusqlite::Connection, a: AttemptRef, binding: BindingId) -> Result<bool> {
+pub(crate) fn registered(c: &rusqlite::Connection, a: AttemptRef, binding: BindingId) -> Result<bool> {
     let mut st = c.prepare("SELECT bytes FROM exec_events WHERE stream = ?1 AND disposition = 'admitted' AND bytes LIKE '%\"type\":\"registered\"%'")?;
     let rows = st.query_map([format!("attempt:{a}")], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows.iter().any(|b| matches!(serde_json::from_str::<EventBody>(b), Ok(EventBody::Registered { binding: x, .. }) if x == binding)))

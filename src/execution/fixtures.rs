@@ -389,7 +389,10 @@ fn api_canceled() {
     // In the queue (R2).
     let q = &f["in_queue"];
     id(&q["request"]["body"]["command_id"], "command_id", CommandId::parse);
-    let run: RunState = round(&q["response"]["body"]["run"], "RunState");
+    // A command's answer: the run, plus what it permits now (§9.2, M1-D1 r4).
+    let mut answer = q["response"]["body"]["run"].clone();
+    assert_eq!(answer.as_object_mut().unwrap().remove("permitted"), Some(serde_json::json!([])), "a canceled run permits nothing");
+    let run: RunState = round(&answer, "RunState");
     assert_eq!((run.status, run.outcome), (RunStatus::Ended, Some(Outcome::Canceled)));
     q["then"]["record"].as_array().unwrap().iter().for_each(record_entry);
 

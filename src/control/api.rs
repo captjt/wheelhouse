@@ -221,6 +221,16 @@ async fn runs_submit(State(shared): State<Shared>, Extension(d): Extension<Arc<d
         Ok(r) => r,
         Err(e) => return error(e),
     };
+    // S9 (§11): a run for a docket this hub doesn't write is the Studio's,
+    // when this Mac's worker serves one: sent there with its request ID. A
+    // request this hub took already is its own, and replays here; one sent
+    // there before goes there again, or, the Studio not reached, is never
+    // started here (M2-B r1, N6).
+    match super::forward::route(&shared, Some(req.request_id), true, &req.spec.target, req.spec.placement.as_ref()) {
+        super::forward::Route::Here => {}
+        super::forward::Route::There(s) => return super::forward::submit(&shared, &s, req).await,
+        super::forward::Route::Refuse(e) => return error(e),
+    }
     let sh = shared.clone();
     let res = tokio::task::spawn_blocking(move || d.submit(&sh, req).map_err(Box::new)).await;
     match res {
@@ -297,16 +307,48 @@ struct RunView {
 async fn runs_one(State(shared): State<Shared>, Path(run): Path<String>) -> Response {
     let res = read(&shared, |c| {
         let id = find_run(c, &run)?;
-        let r = cs::run(c, id)?.ok_or_else(|| refused(ErrorCode::NotFound, format!("There's no run {run}.")))?;
-        let attempts = cs::attempts(c, id)?;
-        let permitted = permitted(&r, attempts.iter().find(|a| Some(a.n) == r.current_n));
-        let states = attempts.iter().map(|a| cs::attempt_state(c, &r, a)).collect::<Result<Vec<_>>>()?;
-        Ok(RunView { run: r.state(states), permitted })
+        cs::run(c, id)?.ok_or_else(|| refused(ErrorCode::NotFound, format!("There's no run {run}.")))?;
+        view(c, id)
     });
     match res {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => error(as_api(e)),
+        Ok(v) => {
+            // An alias both hubs gave (a docket whose pen moved between them)
+            // is asked about, never guessed (M2-B r1, N6).
+            if let Some(refused) = two_runs(&shared, &run, v.run.run).await {
+                return error(refused);
+            }
+            Json(v).into_response()
+        }
+        Err(e) => {
+            let e = as_api(e);
+            match (e.code, super::forward::studio(&shared)) {
+                // S9: any run this hub doesn't have is the Studio's to show.
+                (ErrorCode::NotFound, Some(s)) => super::forward::run_call(&s, reqwest::Method::GET, &format!("/api/v1/runs/{}", crate::enc(&run)), None).await,
+                _ => error(e),
+            }
+        }
     }
+}
+
+/// When `name` is an alias and the Studio has a run by it too: the refusal
+/// that asks which one is meant (M2-B r1, N6). Asked only for an alias, and
+/// only while this Mac's worker serves a Studio.
+async fn two_runs(shared: &Shared, name: &str, here: RunId) -> Option<ApiError> {
+    if !name.contains('/') {
+        return None;
+    }
+    let s = super::forward::studio(shared)?;
+    let there = super::forward::also_there(&s, name).await?;
+    (there != here.hex()).then(|| super::forward::two_runs(&s, name.trim(), &here.hex(), &there))
+}
+
+/// A run with its attempts and what's allowed now.
+fn view(c: &Connection, id: RunId) -> Result<RunView> {
+    let r = cs::run(c, id)?.ok_or_else(|| anyhow!("run {id} wasn't kept"))?;
+    let attempts = cs::attempts(c, id)?;
+    let permitted = permitted(&r, attempts.iter().find(|a| Some(a.n) == r.current_n));
+    let states = attempts.iter().map(|a| cs::attempt_state(c, &r, a)).collect::<Result<Vec<_>>>()?;
+    Ok(RunView { run: r.state(states), permitted })
 }
 
 /// What a command may do to a run now (§9.2's `permitted`), in its order.
@@ -361,7 +403,21 @@ async fn runs_list(State(shared): State<Shared>, Query(q): Query<ListQ>) -> Resp
     let docket = q.docket.as_deref().map(|d| d.trim().to_ascii_uppercase()).filter(|d| !d.is_empty());
     let res = read(&shared, |c| list(c, docket.as_deref(), status, limit, after));
     match res {
-        Ok((runs, next)) => Json(json!({ "runs": runs, "next": next })).into_response(),
+        Ok((runs, next)) => {
+            let mut v = json!({ "runs": runs, "next": next });
+            // S9: the runs other control planes placed on this Mac, from its
+            // worker's journal, labeled with their control plane's name. On
+            // the first page of the live ones, for no docket in particular.
+            if after.is_none() && docket.is_none() && status != "ended" {
+                let w = shared.lock().runs.worker.clone();
+                match w.map(|w| w.elsewhere()) {
+                    Some(Ok(e)) if !e.is_empty() => v["elsewhere"] = json!(e),
+                    Some(Err(e)) => say!("runs: the worker's journal didn't read for the runs placed here: {e:#}"),
+                    _ => {}
+                }
+            }
+            Json(v).into_response()
+        }
         Err(e) => error(as_api(e)),
     }
 }
@@ -494,6 +550,26 @@ impl CommandBody {
 /// command ID with the same body answers its first bytes again, with
 /// `x-wh-replayed` (§9.1).
 async fn runs_command(State(shared): State<Shared>, Extension(d): Extension<Arc<dyn Dispatch>>, Path(run): Path<String>, body: Bytes) -> Response {
+    // S9: a command for a run this hub doesn't have goes to the Studio, as
+    // it was sent (`wh run cancel` and the rest).
+    if let Some(s) = super::forward::studio(&shared) {
+        let here = read(&shared, |c| {
+            let id = find_run(c, &run)?;
+            cs::run(c, id)?.ok_or_else(|| refused(ErrorCode::NotFound, format!("There's no run {run}.")))
+        })
+        .map_err(as_api);
+        match here {
+            Err(e) if e.code == ErrorCode::NotFound => {
+                return super::forward::run_call(&s, reqwest::Method::POST, &format!("/api/v1/runs/{}/commands", crate::enc(&run)), Some(body.to_vec())).await;
+            }
+            Ok(r) => {
+                if let Some(refused) = two_runs(&shared, &run, r.run_id).await {
+                    return error(refused);
+                }
+            }
+            Err(_) => {}
+        }
+    }
     let cmd: CommandBody = match serde_json::from_slice(&body) {
         Ok(c) => c,
         Err(e) => return error(api_error(ErrorCode::Malformed, format!("That isn't a run command: {e}."))),
@@ -546,6 +622,14 @@ fn command(shared: &Shared, d: &dyn Dispatch, run: &str, cmd: &CommandBody) -> s
         remember(tx.conn(), &r, cmd, &body)?;
         Ok((body, false, wake))
     });
+    // A canceled run marked lost: its pane, if the mirror shows it already,
+    // closes (the cancel stands, V13a).
+    if cmd.action == Action::MarkLost
+        && matches!(&res, Ok(((_, false, _), _)))
+        && let Ok(Some(r)) = find_run(core.store.conn(), run).and_then(|id| cs::run(core.store.conn(), id))
+    {
+        crate::agents::take_unknown_on(&mut core, &r.docket);
+    }
     drop(core);
     match res {
         Ok(((body, again, wake), _)) => {
@@ -564,8 +648,16 @@ fn shown_gone(core: &crate::hub::Core, run: &str) -> Option<(String, bool)> {
     let c = core.store.conn();
     let r = cs::run(c, find_run(c, run).ok()?).ok()??;
     let a = cs::attempt(c, AttemptRef { run: r.run_id, n: r.current_n? }).ok()??;
-    let block = cs::binding_of(c, a.attempt_ref()).ok()??.block?;
-    let gone = core.mirror.seen(&block) == crate::mirror::Seen::Gone;
+    let b = cs::binding_of(c, a.attempt_ref()).ok()??;
+    let block = b.block.clone()?;
+    // A remote attempt's pane is on its worker's Rex: only its worker shows
+    // it gone (its inventory, an Inspect's answer, a `Stopped`), never this
+    // Mac's mirror (M2-A r1, Proto-B2).
+    let gone = if a.kind == crate::execution::transition::AttemptKind::Remote {
+        crate::control::worker_api::shown_gone_by_worker(core, &a, &b)
+    } else {
+        core.mirror.seen(&block) == crate::mirror::Seen::Gone
+    };
     Some((block, gone))
 }
 
@@ -615,9 +707,10 @@ fn checked(c: &Connection, run: &str, cmd: &CommandBody) -> Result<Checked> {
 }
 
 /// The 200's body: the run as it is now, with its attempts.
+/// With its `permitted`, as `GET /api/v1/runs/{run}` gives it, so a client
+/// needn't read the run again (review m1-d1 r3a).
 fn answer(c: &Connection, run: RunId) -> Result<String> {
-    let st = cs::run_state(c, run)?.ok_or_else(|| anyhow!("run {run} wasn't kept"))?;
-    Ok(serde_json::to_string(&json!({ "run": st }))?)
+    Ok(serde_json::to_string(&json!({ "run": view(c, run)? }))?)
 }
 
 /// Keep a command's answer by its ID (`exec_owner_commands`).
@@ -630,7 +723,7 @@ fn remember(c: &Connection, r: &RunRow, cmd: &CommandBody, body: &str) -> Result
 }
 
 /// An owner's word on a run, kept with its reason (`exec_audit`).
-fn audit(c: &Connection, action: &str, r: &RunRow, reason: Option<&str>) -> Result<()> {
+pub(crate) fn audit(c: &Connection, action: &str, r: &RunRow, reason: Option<&str>) -> Result<()> {
     c.execute(
         "INSERT INTO exec_audit (at, principal, action, subject, reason) VALUES (?1, ?2, ?3, ?4, ?5)",
         params![crate::time::now_ms(), OWNER, action, format!("run:{}", r.run_id.hex()), reason],
@@ -797,8 +890,8 @@ fn retry(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, r: &RunRow, current: O
 
 /// A cancel goes to the dispatcher (N3) after this command's checks: the
 /// dispatcher checks them again in its own commit, and keeps the command's
-/// row in it. A second cancel of a run already stopping changes nothing
-/// (A20's note): its row alone is kept.
+/// row in it. A second cancel of a run already canceled changes nothing
+/// there (V11): its row alone is kept.
 #[allow(clippy::result_large_err)] // The API's own error body (§3.5), answered as it is.
 fn cancel(shared: &Shared, d: &dyn Dispatch, run: &str, cmd: &CommandBody) -> std::result::Result<(String, bool), ApiError> {
     let r = {
@@ -818,22 +911,14 @@ fn cancel(shared: &Shared, d: &dyn Dispatch, run: &str, cmd: &CommandBody) -> st
             e.run = Some(r.run_id);
             return Err(e);
         }
-        return d.cancel(
-            shared,
-            &Cancel { run: r.run_id, expected_revision: cmd.expected_revision, expected_attempt: cmd.expected_attempt, reason: cmd.reason(), keep_pane: cmd.keep_pane },
-            &cmd.key(),
-        );
     }
-    let key = cmd.key();
-    shared
-        .lock()
-        .store
-        .write(|tx| match seen(tx.conn(), r.run_id, &key)? {
-            Seen::New => Ok((keep(tx.conn(), r.run_id, &key)?, false)),
-            Seen::Replay(body) => Ok((body, true)),
-            Seen::Conflict(e) => Err(Refused(e).into()),
-        })
-        .map_err(as_api)
+    // A run already canceled goes to the dispatcher too: a no-op there, in
+    // every phase, but for a stuck close it issues again (V11).
+    d.cancel(
+        shared,
+        &Cancel { run: r.run_id, expected_revision: cmd.expected_revision, expected_attempt: cmd.expected_attempt, reason: cmd.reason(), keep_pane: cmd.keep_pane },
+        &cmd.key(),
+    )
 }
 
 // ---- GET /api/v1/workers ------------------------------------------------------------------
@@ -845,6 +930,9 @@ pub struct WorkerView {
     pub label: String,
     pub kind: String,
     pub state: String,
+    /// Its enrollment generation: a drain, undrain or revoke names the one
+    /// it saw (`expected_enrollment`, §9.2, M2-A).
+    pub enrollment: crate::execution::ids::EnrollmentGen,
     pub observation: Observation,
     pub capacity: CapacityNow,
     /// A summary of its last `Capabilities`: os, runtimes, agents, tools.
@@ -898,12 +986,13 @@ async fn workers_one(State(shared): State<Shared>, Path(worker): Path<String>) -
     }
 }
 
-fn worker_view(c: &Connection, w: WorkerId, installed: Option<WorkerId>) -> Result<WorkerView> {
-    type Row = (String, String, String, String, Option<String>, Option<String>);
-    let (label, kind, state, grant, caps, seen): Row =
-        c.query_row("SELECT label, kind, state, grant_json, capabilities, last_seen_at FROM exec_workers WHERE worker_id = ?1", [w.hex()], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+pub(crate) fn worker_view(c: &Connection, w: WorkerId, installed: Option<WorkerId>) -> Result<WorkerView> {
+    type Row = (String, String, String, String, Option<String>, Option<String>, i64);
+    let (label, kind, state, grant, caps, seen, enrollment): Row =
+        c.query_row("SELECT label, kind, state, grant_json, capabilities, last_seen_at, enrollment FROM exec_workers WHERE worker_id = ?1", [w.hex()], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
         })?;
+    let enrollment = enrollment as crate::execution::ids::EnrollmentGen;
     let grant: Value = serde_json::from_str(&grant).unwrap_or(Value::Null);
     let caps: Option<Value> = caps.and_then(|c| serde_json::from_str(&c).ok());
     let mut st = c.prepare("SELECT run_id, n FROM exec_attempts WHERE worker_id = ?1 AND (phase <> 'ended' OR held = 1) ORDER BY created_at, run_id, n")?;
@@ -935,7 +1024,7 @@ fn worker_view(c: &Connection, w: WorkerId, installed: Option<WorkerId>) -> Resu
             "tools": c.get("tools").cloned().unwrap_or_else(|| json!([])),
         })
     });
-    Ok(WorkerView { worker: w, label, kind, state, observation, capacity, capabilities, grant, attempts, last_seen_at: seen })
+    Ok(WorkerView { worker: w, label, kind, state, enrollment, observation, capacity, capabilities, grant, attempts, last_seen_at: seen })
 }
 
 /// A worker not heard from for three exchange intervals is unreachable

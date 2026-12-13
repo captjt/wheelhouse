@@ -553,7 +553,7 @@ fn a_workers_signed_nonsense_is_refused_not_an_error() {
 
 // ==== Review m1-d1 r1, Findings 1 and 2: A7 on `registered`
 
-fn reserved_and_prepared(core: &mut Core, request: &str) -> (Accepted, AttemptRef, wire::Bind) {
+pub(crate) fn reserved_and_prepared(core: &mut Core, request: &str) -> (Accepted, AttemptRef, wire::Bind) {
     let acc = accept::submit_in(core, &submission(spec_a(), request)).unwrap();
     let a = offer(core, acc.run);
     let me = a.attempt_ref();
@@ -619,4 +619,98 @@ fn a_bound_after_the_attempt_runs_fills_in_its_pane() {
     let row = cs::binding_of(core.store.conn(), me).unwrap().unwrap();
     assert_eq!((row.state, row.session.as_deref(), row.window.as_deref()), (BindingState::Live, Some("session:wh-1"), Some("window:7")));
     assert_eq!(cs::attempt(core.store.conn(), me).unwrap().unwrap().revision, rev, "no edge");
+}
+
+/// R2-6 (review m1-d1 r2, reviewer A's probe 6): A9 (the create's outcome
+/// uncertain, prior Starting), then the wrapper's `Registered`. A7 writes
+/// its pending binding, but no Activate is issued: A10 is from Starting
+/// only, and A23 is the way back.
+#[test]
+fn r3_r2_6_a_registered_wrapper_of_an_unknown_attempt_isnt_activated() {
+    let mut core = core();
+    let (_, me, bind) = reserved_and_prepared(&mut core, "6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c");
+    send(&mut core, me, &[EventBody::CreateUncertain { binding: bind.binding, why: "the reply was lost".into() }]);
+    assert_eq!(cs::attempt(core.store.conn(), me).unwrap().unwrap().phase, AttemptPhase::Unknown);
+    send(&mut core, me, &[EventBody::Registered { binding: bind.binding, block: "block:96".into() }]);
+    assert!(cs::binding_of(core.store.conn(), me).unwrap().is_some(), "A7 writes its row");
+    assert!(activates(&core).is_empty(), "no Activate from Unknown");
+}
+
+/// R2-7 (review m1-d1 r2): a wrapper that registered while its docket was
+/// held gets no Activate then (A10's guard); once the hold lifts, the
+/// dispatcher's next pass issues it, on the control lane, once.
+#[test]
+fn r3_r2_7_a_withheld_activate_is_issued_once_the_hold_lifts() {
+    let mut core = core();
+    let (acc, me, bind) = reserved_and_prepared(&mut core, "7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d");
+    core.append(&acc.docket, "set", &Who::Owner, None, json!({ "hold": "waiting on review" })).unwrap();
+    send(&mut core, me, &[EventBody::Registered { binding: bind.binding, block: "block:97".into() }]);
+    assert!(activates(&core).is_empty(), "withheld while held");
+    crate::control::dispatch::drive(&mut core).unwrap();
+    assert!(activates(&core).is_empty(), "still held");
+    core.append(&acc.docket, "set", &Who::Owner, None, json!({ "hold": null })).unwrap();
+    crate::control::dispatch::drive(&mut core).unwrap();
+    let a = activates(&core);
+    assert_eq!(a.len(), 1, "issued once the hold lifts");
+    assert_eq!(a[0].lane, Lane::Control);
+    crate::control::dispatch::drive(&mut core).unwrap();
+    assert_eq!(activates(&core).len(), 1, "once");
+}
+
+/// R2-8 (review m1-d1 r2): the late `Bound` fills in a live attempt's
+/// binding only. One that came after the attempt was quarantined (or
+/// ended) is refused `no_edge`, as before, and fills in nothing.
+#[test]
+fn r3_r2_8_a_late_bound_fills_in_only_a_live_attempts_pane() {
+    use crate::control::api::tests::to_phase;
+    use crate::execution::transition::{Actor, Event, Evidence};
+    let mut core = core();
+    let (_, me, bind) = reserved_and_prepared(&mut core, "8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f");
+    send(&mut core, me, &[EventBody::Registered { binding: bind.binding, block: "block:99".into() }]);
+    let act = activates(&core).into_iter().find_map(|c| if let Command::Activate(a) = c.body { Some(a) } else { None }).unwrap();
+    started_embedded(&mut core, Exec { binding: bind.binding, activation: act.activation, generation: 1 }).unwrap().unwrap();
+    to_phase(&mut core, me, Event::Reconcile(Evidence::Doubt), Actor::Observer, ReasonCode::CoverageFailed);
+    to_phase(&mut core, me, Event::Stalled, Actor::Control, ReasonCode::Stalled);
+    assert_eq!(cs::attempt(core.store.conn(), me).unwrap().unwrap().phase, AttemptPhase::Quarantined);
+    let b = send(&mut core, me, &[bound(&bind, "block:99")]);
+    assert_eq!((b.taken[0].disposition, b.taken[0].reason), (Disposition::Refused, Some(ReasonCode::NoEdge)), "{:?}", b.taken);
+    assert!(cs::binding_of(core.store.conn(), me).unwrap().unwrap().session.is_none(), "nothing filled in");
+}
+
+/// V13b (review m1-d1 r3, the reviewer's W1 ordering): the cancel commits
+/// (Stopping) while the last spawn's create is in flight, and Rex refuses it
+/// before the Cancel reaches the worker. Its `NotCreated` ends the attempt
+/// `canceled` (A8s), whatever spawn it names, with no new spawn; a `Stopped`
+/// after it is a duplicate, and changes nothing.
+#[test]
+fn r5_v13b_a_create_refused_after_the_cancel_ends_it_canceled() {
+    for last in [false, true] {
+        let mut core = core();
+        let acc = accept::submit_in(&mut core, &submission(spec_a(), if last { "7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7b" } else { "7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7c" })).unwrap();
+        let a = offer(&mut core, acc.run);
+        let me = a.attempt_ref();
+        send(&mut core, me, &[EventBody::Reserved { offer: a.offer_id.unwrap(), workspace: None }, EventBody::Prepared { cwd: "/x".into(), head: None }]);
+        if last {
+            let one = last_bind(&core, me);
+            send(&mut core, me, &[EventBody::NotCreated { binding: one.binding, why: "no Rex".into() }]);
+        }
+        let bind = last_bind(&core, me);
+        assert_eq!(bind.spawn, if last { 2 } else { 1 });
+        crate::control::dispatch::cancel_locked(
+            &mut core,
+            &crate::control::dispatch::Submitter::Owner,
+            acc.run,
+            crate::control::dispatch::Cancel::plain(crate::control::dispatch::Pane::Close, None),
+        )
+        .unwrap();
+        assert_eq!(cs::attempt(core.store.conn(), me).unwrap().unwrap().phase, AttemptPhase::Stopping);
+        let binds = cs::binds_of(core.store.conn(), me).unwrap().len();
+        send(&mut core, me, &[EventBody::NotCreated { binding: bind.binding, why: "no Rex".into() }]);
+        let a = cs::attempt(core.store.conn(), me).unwrap().unwrap();
+        assert_eq!((a.phase, a.outcome, a.end_reason), (AttemptPhase::Ended, Some(Outcome::Canceled), Some(ReasonCode::CanceledByOwner)), "spawn {}", bind.spawn);
+        assert_eq!(cs::binds_of(core.store.conn(), me).unwrap().len(), binds, "no new spawn");
+        let b = send(&mut core, me, &[EventBody::Stopped { never_started: true, process_gone: false, workspace: wire::WorkspaceDisposition::Released }]);
+        assert_ne!(b.taken[0].disposition, Disposition::Admitted, "a duplicate");
+        assert_eq!(entries(&core, &acc.docket).iter().filter(|e| e.data["event"] == "ended").count(), 1);
+    }
 }

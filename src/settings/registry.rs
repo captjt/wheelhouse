@@ -150,7 +150,7 @@ pub const REGISTRY: &[Setting] = &[
         kind: Kind::Duration { min_s: 60, max_s: 3600 },
         default: Some("600"),
         label: "Stalled start after",
-        help: "How long a run's try may stay starting with no progress, in seconds. Past it, Wheelhouse checks it once more, and if that can't settle it, quarantines it for you to retry, resolve or mark lost (docs/fleet-v2.md §4.6).",
+        help: "How long a run's try may stay starting with no progress, in seconds. Past it, Wheelhouse checks it once more, and if that can't settle it, quarantines it for you to retry, resolve or mark lost (docs/fleet-v2.md §4.6). It's read as at least the wrapper register deadline plus 60 s, so a wrapper still inside its deadline is never quarantined.",
         section: "Agents",
         access: Access::Edit,
         restart: true,
@@ -178,6 +178,19 @@ pub const REGISTRY: &[Setting] = &[
         section: "Agents",
         access: Access::Edit,
         restart: true,
+        env: None,
+    },
+    // ---- Fleet v2: a second control plane for this Mac's worker (docs/fleet-v2.md §11, S9) ----
+    Setting {
+        key: "execution.control",
+        store: Store::Settings,
+        kind: Kind::Text { multiline: false },
+        default: None,
+        label: "Studio control plane",
+        help: "The Studio's control plane this Mac's worker also takes runs from, as its URL (https://studio.<tailnet>.ts.net:7500), beside this Mac's own control plane, never instead of it. While this Mac's worker is enrolled there, a new docket, or a run for a docket this Mac doesn't write, starts on the Studio and runs here, and wh run show and wh run cancel reach the Studio for its runs. Dockets this Mac writes keep running here. wh worker enroll sets it, and wh worker leave clears it (docs/fleet-v2.md §11).",
+        section: "Agents",
+        access: Access::Edit,
+        restart: false,
         env: None,
     },
     Setting {
@@ -2762,12 +2775,30 @@ fn check_value(key: &str, v: &Value) -> Result<(), SettingsError> {
             Some(p) => bad(format!("{p} isn't a pattern: *, memory:*, memory:owner/name, owner/name or owner/*")),
             None => Ok(()),
         },
+        ("execution.control", Some(u)) if !u.is_empty() && control_url(u).is_none() => {
+            bad(format!("{u} isn't a control plane's address: an https:// URL with a host and no path, as https://studio.<tailnet>.ts.net:7500 (http:// only for a test hub)"))
+        }
         ("fleet.answer", _) => match v.as_array().into_iter().flatten().find(|n| !n.as_str().is_some_and(crate::fleet::node_ok)) {
             Some(n) => bad(format!("{n} isn't a node id: 2 to 12 lowercase letters and digits, as mbp")),
             None => Ok(()),
         },
         _ => Ok(()),
     }
+}
+
+/// `execution.control` as it's compared with a worker's pins: an http or
+/// https URL with a host, without a trailing slash; None for anything else.
+pub fn control_url(u: &str) -> Option<String> {
+    let u = u.trim().trim_end_matches('/');
+    let rest = u.strip_prefix("https://").or_else(|| u.strip_prefix("http://"))?;
+    let ok = !rest.is_empty() && !rest.contains(['/', '?', '#', '@']) && !rest.chars().any(|c| c.is_whitespace() || c.is_control());
+    ok.then(|| u.to_string())
+}
+
+/// `execution.control` from what Settings set: the Studio's URL, when one is
+/// set and reads as one (S9).
+pub fn control_from(set: &Value) -> Option<String> {
+    set.get("execution").and_then(|e| e.get("control")).and_then(Value::as_str).and_then(control_url)
 }
 
 pub fn validate_patch(patch: &serde_json::Map<String, Value>) -> Result<ValidatedPatch, SettingsError> {
@@ -2924,6 +2955,10 @@ pub fn liveness_settings_from(set: &Value) -> crate::control::liveness::Settings
     if let Some(n) = secs("execution.starting_stall") {
         out.starting_stall = std::time::Duration::from_secs(n);
     }
+    // At least the register deadline and a minute: a wrapper still inside
+    // its deadline is never quarantined (review m1-d1 r2, R2-8).
+    let floor = worker_settings_from(set).0 + std::time::Duration::from_secs(60);
+    out.starting_stall = out.starting_stall.max(floor);
     if let Some(n) = secs("execution.unknown_stall") {
         out.unknown_stall = std::time::Duration::from_secs(n);
     }
@@ -2972,8 +3007,13 @@ mod tests {
         // E6 (review r1): a changed deadline reaches `worker::Settings`, the
         // rest as `Settings::new` makes them; unset, the contract's 60 s.
         let (wrapper, socket) = (std::path::PathBuf::from("/x/wh"), std::path::PathBuf::from("/x/wh.sock"));
-        let l = liveness_settings_from(&json!({ "execution": { "starting_stall": 90, "unknown_stall": 120 } }));
-        assert_eq!((l.starting_stall, l.unknown_stall), (std::time::Duration::from_secs(90), std::time::Duration::from_secs(120)));
+        let l = liveness_settings_from(&json!({ "execution": { "starting_stall": 150, "unknown_stall": 120 } }));
+        assert_eq!((l.starting_stall, l.unknown_stall), (std::time::Duration::from_secs(150), std::time::Duration::from_secs(120)));
+        // R2-8: never under the register deadline and a minute.
+        let l = liveness_settings_from(&json!({ "execution": { "starting_stall": 60 } }));
+        assert_eq!(l.starting_stall, std::time::Duration::from_secs(120), "60 s deadline + 60 s");
+        let l = liveness_settings_from(&json!({ "execution": { "starting_stall": 120, "register_deadline": 300 } }));
+        assert_eq!(l.starting_stall, std::time::Duration::from_secs(360), "a wrapper inside its deadline is never quarantined");
         let l = liveness_settings_from(&json!({ "execution": { "starting_stall": 5 } }));
         assert_eq!((l.starting_stall, l.unknown_stall), (std::time::Duration::from_secs(600), std::time::Duration::from_secs(1800)), "out of bounds: the defaults");
         let (s, rex) = worker_settings_with(wrapper.clone(), socket.clone(), &json!({ "execution": { "register_deadline": 90, "rex": "cli" } }));

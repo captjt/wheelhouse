@@ -37,6 +37,8 @@ suites=(
   "shared|7654|0|scripts/shared-e2e.sh"
   "hosts|7644|0|scripts/hosts-e2e.sh"
   "fleet|7740|0 1 2|scripts/fleet-e2e.sh"
+  # Fleet v2's worker transport: a second hub's worker enrolls with the first (M2-A).
+  "workers|7790|0 1|scripts/workers-e2e.sh"
 )
 
 usage() { sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; }

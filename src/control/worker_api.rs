@@ -1,0 +1,1646 @@
+//! The worker transport on the control plane (docs/fleet-v2.md §10.1,
+//! §10.2, §10.4–§10.8): `/worker/v1/register`, `exchange` and `blobs`,
+//! with `enroll` from [`super::enroll`].
+//!
+//! - **Authentication (§10.2).** A host worker signs each request with its
+//!   enrolled key over `wh-worker-req/v1` and the request's lines. The
+//!   signature is checked off the hub lock and the worker's row again
+//!   under it; the time is within `fleet::wire::WINDOW_MS` (replay only);
+//!   a request is taken once (`Seen`, and `fleet_seen` for POST and PUT
+//!   across a restart).
+//! - **Register (§10.4).** At most 8 at once, then 429 with
+//!   `retry_after_ms` and jitter. Negotiation, a new session and
+//!   connection, the Rex installations it drives (a duplicate quarantines
+//!   both workers, I06), a verdict per attempt in its inventory, and the
+//!   acks. `Welcome` is signed with the `exec-control` key.
+//! - **Exchange (§10.5, §10.8).** One session's newest exchange answers the
+//!   one waiting. Events are admitted per stream (`admit::batch`), with at
+//!   most 64 held per stream past a hole; a cursor never moves across one.
+//!   Commands go in lane order, control first, never left out for room.
+//!   Every reply carries `x-wh-control-sig`. A waiting exchange is the
+//!   heartbeat; `stale_after` without one makes its attempts `unreachable`.
+//!
+//! [`Links`] is what this keeps in memory per hub, beside `Core` (its own
+//! locks are leaves: none is held while the hub's is taken).
+
+// The API's own error body (§3.5) is answered as it is: it isn't boxed.
+#![allow(clippy::result_large_err)]
+
+use anyhow::{Result, anyhow};
+use axum::Router;
+use axum::body::Body;
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Extension, Path, Query, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use rusqlite::{OptionalExtension, params};
+use serde::Deserialize;
+use serde_json::json;
+use sha2::Digest as _;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use super::accept::api_error;
+use super::admit::{self, Effects, End};
+use super::enroll::{self, Enroll, NotEnrolled, error};
+use super::store as cs;
+use crate::execution::codes::{ApiError, ErrorCode, Outcome, ReasonCode};
+use crate::execution::ids::{AttemptRef, BootId, ControlId, Digest, EnrollmentGen, SessionId, WorkerId};
+use crate::execution::state::AttemptPhase;
+use crate::execution::transition::{self as tr, Actor, Event, Evidence};
+use crate::execution::wire::{
+    self, Command, Coverage, ExchangeRequest, ExchangeResponse, Header, Inventory, Lane, Principal, Register, ResumeVerdict, Stream, StreamCursor, Tuning, Verdict, Welcome,
+    WireCommand, WireEvent,
+};
+use crate::fleet::wire::{Refusal, Seen, WINDOW_MS, skew_words};
+use crate::hub::{Shared, Who};
+use crate::record::keys::Key;
+
+/// The domain line a worker's request signature starts with (§10.2).
+pub const REQ_DOMAIN: &str = "wh-worker-req/v1";
+/// Registers processed at once (§10.4, WH-FLEET §5's cold handshakes).
+pub const MAX_REGISTERS: usize = 8;
+/// Events held past a hole, per stream (§10.5).
+pub const HOLD_MAX: usize = 64;
+/// What this control plane says it can do (§10.4's negotiation).
+pub const FEATURES: [&str; 1] = ["activation.exec_gate"];
+
+// ---- signed requests (§10.2) -----------------------------------------------------------
+
+/// The bytes a worker's request signature covers: the domain, the control
+/// ID, the worker, its enrollment, the method, the path and query, the
+/// time (Unix ms) and the hex SHA-256 of the body, one a line.
+pub fn request_lines(control: ControlId, worker: WorkerId, enrollment: EnrollmentGen, method: &str, path: &str, time_ms: i64, body: &[u8]) -> Vec<u8> {
+    request_lines_for(control, worker, enrollment, method, path, time_ms, &body_hash(body))
+}
+
+/// `request_lines` with the body named by its hex SHA-256, as the request's
+/// `x-wh-content-sha256` says (V14g).
+#[allow(clippy::too_many_arguments)]
+pub fn request_lines_for(control: ControlId, worker: WorkerId, enrollment: EnrollmentGen, method: &str, path: &str, time_ms: i64, body_sha256: &str) -> Vec<u8> {
+    format!("{REQ_DOMAIN}\n{control}\n{worker}\n{enrollment}\n{}\n{path}\n{time_ms}\n{body_sha256}", method.to_ascii_uppercase()).into_bytes()
+}
+
+/// A body's lowercase hex SHA-256.
+pub fn body_hash(body: &[u8]) -> String {
+    crate::record::hex::encode(&sha2::Sha256::digest(body))
+}
+
+/// The headers that sign a worker's request: the worker, the time, the
+/// body's hash (V14g), and the signature.
+#[allow(clippy::too_many_arguments)]
+pub fn sign_request(key: &Key, control: ControlId, worker: WorkerId, enrollment: EnrollmentGen, method: &str, path: &str, body: &[u8], now_ms: i64) -> [(&'static str, String); 4] {
+    use base64::Engine;
+    let sig = key.sign(&request_lines(control, worker, enrollment, method, path, now_ms, body));
+    [("x-wh-worker", worker.hex()), ("x-wh-time", now_ms.to_string()), (wire::CONTENT_SHA256, body_hash(body)), ("x-wh-sig", base64::engine::general_purpose::STANDARD.encode(sig))]
+}
+
+/// A request that checked: whose, at which enrollment, with which key.
+#[derive(Clone, Debug)]
+pub struct Authed {
+    pub worker: WorkerId,
+    pub enrollment: EnrollmentGen,
+    pub key: String,
+    pub control: ControlId,
+    pub authority: u64,
+    pub label: String,
+}
+
+impl Authed {
+    pub fn principal(&self) -> Principal {
+        Principal::Worker { worker: self.worker, enrollment: self.enrollment }
+    }
+}
+
+/// A worker's row as authentication reads it.
+#[derive(Clone, Debug, PartialEq)]
+struct Row {
+    key: String,
+    enrollment: EnrollmentGen,
+    state: String,
+    kind: String,
+    label: String,
+}
+
+fn row(c: &rusqlite::Connection, w: WorkerId) -> Result<Option<Row>> {
+    Ok(c.query_row("SELECT key, enrollment, state, kind, label FROM exec_workers WHERE worker_id = ?1", [w.hex()], |r| {
+        Ok(Row { key: r.get::<_, Option<String>>(0)?.unwrap_or_default(), enrollment: r.get::<_, i64>(1)? as EnrollmentGen, state: r.get(2)?, kind: r.get(3)?, label: r.get(4)? })
+    })
+    .optional()?)
+}
+
+fn unauthenticated(msg: impl Into<String>) -> ApiError {
+    api_error(ErrorCode::Unauthenticated, msg)
+}
+
+/// The boots one worker and enrollment registered with, and when.
+type Boots = Vec<(BootId, Instant)>;
+
+/// What an exchange's admission gives back: the acks, the holes to fill,
+/// whether a snapshot is wanted. `None` when its session is over.
+type Taken = Option<(Vec<StreamCursor>, Vec<wire::Need>, bool)>;
+
+/// Why a worker's request was refused: the API's error, and for a refusal
+/// that's final, why (M2-A r1, Sec-2): `revoked`, or `not_enrolled`. Only
+/// those stop a worker's link for good; any other 401 re-registers.
+#[derive(Debug)]
+pub struct Deny {
+    pub api: ApiError,
+    pub refusal: Option<&'static str>,
+}
+
+impl From<ApiError> for Deny {
+    fn from(api: ApiError) -> Self {
+        Deny { api, refusal: None }
+    }
+}
+
+/// A final refusal: the worker stops asking.
+pub const REVOKED: &str = "revoked";
+pub const NOT_ENROLLED: &str = "not_enrolled";
+
+fn final_401(msg: &str, why: &'static str) -> Deny {
+    Deny { api: unauthenticated(msg), refusal: Some(why) }
+}
+
+/// A refusal that passes: 503 with `retry_after_ms` (never a retry-less 401).
+fn transient(msg: &str) -> Deny {
+    let mut api = api_error(ErrorCode::Unavailable, msg);
+    api.retry_after_ms = Some(500 + jitter(1000));
+    Deny { api, refusal: None }
+}
+
+/// `{"error": ApiError}` with its status, and `refusal` when it's final.
+pub fn deny(d: Deny) -> Response {
+    let status = StatusCode::from_u16(d.api.code.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let mut v = json!({ "error": d.api });
+    if let Some(r) = d.refusal {
+        v["refusal"] = json!(r);
+    }
+    (status, axum::Json(v)).into_response()
+}
+
+/// The signing headers, read and checked before anything else is: the
+/// worker, its time within the window. (M2-A r1, Sec-7: no body is read
+/// before these and the worker's row check out.)
+struct Headers<'a> {
+    worker: WorkerId,
+    time: i64,
+    sig: &'a str,
+    /// The body's hex SHA-256, as `x-wh-content-sha256` names it (V14g).
+    body: &'a str,
+}
+
+fn headers<'a>(h: &'a HeaderMap, now: i64) -> std::result::Result<Headers<'a>, Deny> {
+    let header = |k: &str| h.get(k).and_then(|v| v.to_str().ok());
+    let (Some(worker), Some(time), Some(sig), Some(body)) = (header("x-wh-worker"), header("x-wh-time"), header("x-wh-sig"), header(wire::CONTENT_SHA256)) else {
+        return Err(unauthenticated("A worker's request is signed (x-wh-worker, x-wh-time, x-wh-content-sha256, x-wh-sig).").into());
+    };
+    if worker.len() > 64 || time.len() > 20 || sig.len() > 128 {
+        return Err(unauthenticated("Its signing headers are too long.").into());
+    }
+    if body.len() != 64 || !body.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        return Err(unauthenticated("x-wh-content-sha256 isn't a lowercase hex SHA-256.").into());
+    }
+    let worker = WorkerId::parse(worker).map_err(|_| Deny::from(unauthenticated("x-wh-worker isn't a worker ID.")))?;
+    let t: i64 = time.parse().map_err(|_| Deny::from(unauthenticated("x-wh-time isn't a number.")))?;
+    let off = t.checked_sub(now).ok_or_else(|| Deny::from(unauthenticated("x-wh-time isn't a time.")))?;
+    if off.unsigned_abs() > WINDOW_MS as u64 {
+        let mut e = unauthenticated(Refusal::Skew(off).to_string());
+        e.message = format!("This worker's clock is {} the control plane's: more than 5 minutes. Set its clock, then it connects again.", skew_words(off));
+        // Not a revocation: the worker waits, then tries again.
+        e.retry_after_ms = Some(60_000);
+        return Err(e.into());
+    }
+    Ok(Headers { worker, time: t, sig, body })
+}
+
+/// The worker a request names, as it is now: known, a host, and taking
+/// requests (`active`, `draining`, or `quarantined`, which still reports).
+fn known(c: &rusqlite::Connection, worker: WorkerId) -> std::result::Result<Row, Deny> {
+    let r = row(c, worker).map_err(|e| Deny::from(unavailable("reading a worker", &e)))?;
+    match r {
+        Some(r) if r.kind == "host" && matches!(r.state.as_str(), "active" | "draining" | "quarantined") => Ok(r),
+        Some(r) if r.state == "revoked" => Err(final_401("This worker was revoked here.", REVOKED)),
+        _ => Err(final_401("This worker isn't enrolled here.", NOT_ENROLLED)),
+    }
+}
+
+/// §10.2's host row, from the headers alone (V14g): the key is the
+/// worker's enrolled one, at its current enrollment, its state `active` or
+/// `draining` (or `quarantined`, which still reports); the time within the
+/// window; within its rate, and never seen before, in that worker's own
+/// memory and then `fleet_seen` (a 429 writes nothing, N6). The signature
+/// covers the body's hash in `x-wh-content-sha256`, so it's checked before
+/// the body is read; the body is checked against that hash once it is
+/// (`body_ok`). The signature is checked off the hub lock, the row again
+/// under it.
+pub fn authenticate(shared: &Shared, method: &Method, uri: &Uri, h: &HeaderMap) -> std::result::Result<Authed, Deny> {
+    let now = crate::fleet::link::now_ms();
+    let Headers { worker, time: t, sig, body } = headers(h, now)?;
+    let path = uri.path_and_query().map(|p| p.as_str()).unwrap_or(uri.path()).to_string();
+    let (r, control, authority, links) = {
+        let core = shared.lock();
+        let c = core.store.conn();
+        let r = known(c, worker)?;
+        let control: Option<String> = c
+            .query_row("SELECT v FROM meta WHERE k = ?1", [cs::META_CONTROL], |x| x.get(0))
+            .optional()
+            .map_err(|e| Deny::from(unavailable("reading the control ID", &e.into())))?;
+        let authority = cs::authority(c).map_err(|e| Deny::from(unavailable("reading the authority", &e)))?;
+        (r, control, authority, core.workers.clone())
+    };
+    let control = control.and_then(|c| ControlId::parse(&c).ok()).ok_or_else(|| final_401("This control plane enrolls no workers yet.", NOT_ENROLLED))?;
+    let msg = request_lines_for(control, worker, r.enrollment, method.as_str(), &path, t, body);
+    let raw = {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.decode(sig).map_err(|_| Deny::from(unauthenticated("x-wh-sig isn't base64.")))?
+    };
+    // Off the hub lock.
+    if !crate::record::keys::verify_by(&r.key, &msg, &raw) {
+        return Err(unauthenticated("The request's signature isn't this worker's, at its enrollment.").into());
+    }
+    #[cfg(test)]
+    if let Some(f) = CHECKED.with(|c| c.borrow_mut().take()) {
+        f();
+    }
+    let what = format!("{}\n{}", r.key, crate::record::hex::encode(&sha2::Sha256::digest(&msg)));
+    {
+        let core = shared.lock();
+        // Revoked or enrolled again while it was checked: a final refusal
+        // when it's so now, else one that passes (M2-A r1, Proto-S6).
+        match known(core.store.conn(), worker) {
+            Ok(now_r) if now_r == r => {}
+            Ok(_) => return Err(transient("This worker changed as its request was checked: try again.")),
+            Err(d) => return Err(d),
+        }
+        // Its rate and its own memory first: a request over its rate costs
+        // no database write (M2-A r2, N6).
+        links.remember(worker, &what, now)?;
+        if method != Method::GET && method != Method::HEAD {
+            let fresh = crate::fleet::store::seen_put(core.store.conn(), &what, now, 2 * WINDOW_MS).map_err(|e| Deny::from(unavailable("remembering a request", &e)))?;
+            if !fresh {
+                return Err(unauthenticated("This request was sent before: a request is taken once.").into());
+            }
+        }
+    }
+    Ok(Authed { worker, enrollment: r.enrollment, key: r.key, control, authority, label: r.label })
+}
+
+/// The body hash a signed request named (`x-wh-content-sha256`), for its
+/// handler to check the body against once it's read (V14g).
+#[derive(Clone, Debug)]
+pub struct BodyHash(pub String);
+
+/// Whether `body` is the one its request's signature named: if not, 400.
+/// The request was already remembered as seen, so it isn't taken again.
+fn body_ok(named: &BodyHash, body: &[u8]) -> std::result::Result<(), Response> {
+    if body_hash(body) == named.0 { Ok(()) } else { Err(error(api_error(ErrorCode::Malformed, "The body isn't the one its x-wh-content-sha256 names."))) }
+}
+
+/// A signed request, checked from its headers before its body is read
+/// (Sec-7, V14g): its signature, its worker's row, its window, its rate
+/// and its replay. Only then does a blob upload take one of its worker's
+/// two upload slots, and one of the control plane's eight, until it's
+/// answered. An unsigned request takes none.
+async fn pre_check(State(shared): State<Shared>, mut req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let who = match authenticate(&shared, req.method(), req.uri(), req.headers()) {
+        Ok(w) => w,
+        Err(d) => return deny(d),
+    };
+    let named = BodyHash(req.headers().get(wire::CONTENT_SHA256).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string());
+    let links = shared.lock().workers.clone();
+    let _slots = if req.method() == Method::PUT {
+        match links.upload_slot(who.worker) {
+            Some(s) => Some(s),
+            None => {
+                let mut e = api_error(ErrorCode::AdmissionPressure, "Too many uploads at once: try again shortly.");
+                e.retry_after_ms = Some(500 + jitter(1500));
+                return deny(e.into());
+            }
+        }
+    } else {
+        None
+    };
+    req.extensions_mut().insert(who);
+    req.extensions_mut().insert(named);
+    next.run(req).await
+}
+
+/// V14e: a refusal from `register`, `exchange` or `blobs` is signed by the
+/// control key, bound to the request it answers (`wire::refusal_lines`), so
+/// the worker acts on its final codes, `retry_after_ms` or a 413 only when
+/// it checks against its pin. One whose request named no worker, or
+/// carried no signature, is left unsigned: no worker acts on it.
+async fn sign_refusals(State(shared): State<Shared>, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let worker = req.headers().get("x-wh-worker").and_then(|v| v.to_str().ok()).and_then(|w| WorkerId::parse(w).ok());
+    let request_sig = req.headers().get("x-wh-sig").map(|v| v.as_bytes().to_vec());
+    let res = next.run(req).await;
+    let (Some(worker), Some(request_sig)) = (worker, request_sig) else { return res };
+    if res.status().is_success() {
+        return res;
+    }
+    let (mut parts, body) = res.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, 1 << 20).await else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "a refusal too large to sign").into_response();
+    };
+    let sig = {
+        let mut core = shared.lock();
+        let c = core.store.conn();
+        let control: Option<ControlId> = c.query_row("SELECT v FROM meta WHERE k = ?1", [cs::META_CONTROL], |x| x.get::<_, String>(0)).ok().and_then(|v| ControlId::parse(&v).ok());
+        let enrollment = row(c, worker).ok().flatten().map_or(0, |r| r.enrollment);
+        control.and_then(|control| {
+            let key = enroll::control_key(&mut core).ok()?;
+            Some(enroll::sign_lines(&key, &wire::refusal_lines(control, &worker.hex(), enrollment, parts.status.as_u16(), &bytes, &request_sig)))
+        })
+    };
+    if let Some(v) = sig.and_then(|s| HeaderValue::from_str(&s).ok()) {
+        parts.headers.insert("x-wh-control-sig", v);
+    }
+    Response::from_parts(parts, Body::from(bytes))
+}
+
+fn unavailable(what: &str, e: &anyhow::Error) -> ApiError {
+    let mut api = api_error(ErrorCode::Unavailable, "The control plane couldn't take this just now. Try again.");
+    say!("workers: {what} failed ({}): {e:#}", api.correlation);
+    api.retry_after_ms = Some(1000);
+    api
+}
+
+// ---- what's kept in memory (per hub) ---------------------------------------------------
+
+/// The worker transport's memory: requests seen, registers under way,
+/// each principal's waiting exchange, events held past a hole, and when
+/// each worker last exchanged (this control plane's monotonic clock).
+#[derive(Clone)]
+pub struct Links(Arc<Inner>);
+
+pub struct Inner {
+    /// Each worker's own memory of its requests, and its rate (Sec-2): one
+    /// worker's flood fills only its own.
+    seen: Mutex<HashMap<WorkerId, Remembered>>,
+    registers: Arc<tokio::sync::Semaphore>,
+    /// Blob uploads under way: 8 in all, 2 per worker (Sec-7).
+    uploads: Arc<tokio::sync::Semaphore>,
+    worker_uploads: Mutex<HashMap<WorkerId, Arc<tokio::sync::Semaphore>>>,
+    /// What each attempt has put: blobs and bytes (Sec-4), this boot.
+    put: Mutex<HashMap<AttemptRef, (usize, u64)>>,
+    /// The boots each worker and enrollment registered with lately (Proto-S8).
+    boots: Mutex<HashMap<(WorkerId, EnrollmentGen), Boots>>,
+    /// Workers found cloned: refused until an owner revokes them.
+    cloned: Mutex<BTreeSet<WorkerId>>,
+    waiters: Mutex<HashMap<String, Waiter>>,
+    /// The session each worker registered with this boot: one from before
+    /// a restart is over (M2-A r4).
+    sessions: Mutex<HashMap<WorkerId, SessionId>>,
+    held: Mutex<HashMap<(String, String), BTreeMap<u64, WireEvent>>>,
+    last: Mutex<HashMap<WorkerId, Instant>>,
+    /// Workers whose attempts are marked unreachable now.
+    unreachable: Mutex<BTreeSet<WorkerId>>,
+    /// When each worker's last complete inventory came (P03).
+    healthy: Mutex<HashMap<WorkerId, Instant>>,
+    /// Each worker's latest inventory, and when it came: what A27's stop
+    /// proof reads for a remote pane (M2-A r1, Proto-B2).
+    inventories: Mutex<HashMap<WorkerId, (Instant, Inventory)>>,
+    boot: Instant,
+    ticket: AtomicU64,
+    /// Test seam: what an exchange's reply does before it goes (T08).
+    #[cfg(test)]
+    pub faults: Mutex<Faults>,
+}
+
+/// One worker's requests remembered, and its rate: a bucket of `RATE_BURST`
+/// requests refilled at `RATE_PER_S`.
+struct Remembered {
+    seen: Seen,
+    tokens: f64,
+    at: Instant,
+}
+
+/// A worker's requests at most this fast, beyond a burst.
+pub const RATE_PER_S: f64 = 100.0;
+pub const RATE_BURST: f64 = 400.0;
+/// Events held past holes per worker, and their bytes (Sec-3).
+pub const HOLD_WORKER_MAX: usize = 512;
+pub const HOLD_WORKER_BYTES: usize = 8 << 20;
+/// Blobs one attempt may put, and their bytes (Sec-4).
+pub const PUT_MAX: usize = 16;
+pub const PUT_BYTES: u64 = 200 << 20;
+/// Two boots taking turns registering one worker within this long are a clone (Proto-S8).
+pub const CLONE_WINDOW: Duration = Duration::from_secs(120);
+
+#[derive(Clone)]
+struct Waiter {
+    ticket: u64,
+    session: SessionId,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+/// T08's fault injection on the control plane's side of an exchange.
+#[cfg(test)]
+#[derive(Default)]
+pub struct Faults {
+    /// Drop this many replies after their commit (the worker never hears).
+    pub drop_replies: usize,
+    /// Hold each reply this long before it's sent (a slow client's read).
+    pub delay: Option<Duration>,
+}
+
+impl Default for Links {
+    fn default() -> Self {
+        Links(Arc::new(Inner {
+            seen: Mutex::new(HashMap::new()),
+            registers: Arc::new(tokio::sync::Semaphore::new(MAX_REGISTERS)),
+            uploads: Arc::new(tokio::sync::Semaphore::new(8)),
+            worker_uploads: Mutex::new(HashMap::new()),
+            put: Mutex::new(HashMap::new()),
+            boots: Mutex::new(HashMap::new()),
+            cloned: Mutex::new(BTreeSet::new()),
+            waiters: Mutex::new(HashMap::new()),
+            sessions: Mutex::new(HashMap::new()),
+            held: Mutex::new(HashMap::new()),
+            last: Mutex::new(HashMap::new()),
+            unreachable: Mutex::new(BTreeSet::new()),
+            healthy: Mutex::new(HashMap::new()),
+            inventories: Mutex::new(HashMap::new()),
+            boot: Instant::now(),
+            ticket: AtomicU64::new(0),
+            #[cfg(test)]
+            faults: Mutex::new(Faults::default()),
+        }))
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Links {
+    /// Remember a request of `worker`'s that checked: a second time, it's
+    /// refused (401). Past its rate, or with its memory full, it waits
+    /// (429 with `retry_after_ms`): its own requests only, never another
+    /// worker's (Sec-2).
+    fn remember(&self, worker: WorkerId, what: &str, now: i64) -> std::result::Result<(), Deny> {
+        let mut all = lock(&self.0.seen);
+        let r = all.entry(worker).or_insert_with(|| Remembered { seen: Seen::default(), tokens: RATE_BURST, at: Instant::now() });
+        r.tokens = (r.tokens + r.at.elapsed().as_secs_f64() * RATE_PER_S).min(RATE_BURST);
+        r.at = Instant::now();
+        let slow = |msg: &str| {
+            let mut e = api_error(ErrorCode::AdmissionPressure, msg);
+            e.retry_after_ms = Some(1000 + jitter(1000));
+            Deny::from(e)
+        };
+        if r.tokens < 1.0 {
+            return Err(slow("This worker sends too many requests: it waits a moment."));
+        }
+        r.tokens -= 1.0;
+        match r.seen.remember(what, now) {
+            Ok(()) => Ok(()),
+            Err(e) if e.to_string().contains("too many") => Err(slow("This worker's recent requests fill its memory: it waits a moment.")),
+            Err(_) => Err(unauthenticated("This request was sent before: a request is taken once.").into()),
+        }
+    }
+
+    /// One of the control plane's upload slots and one of `worker`'s, if
+    /// both are free (Sec-7).
+    fn upload_slot(&self, worker: WorkerId) -> Option<(tokio::sync::OwnedSemaphorePermit, tokio::sync::OwnedSemaphorePermit)> {
+        let mine = lock(&self.0.worker_uploads).entry(worker).or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(2))).clone();
+        let a = mine.try_acquire_owned().ok()?;
+        let b = self.0.uploads.clone().try_acquire_owned().ok()?;
+        Some((a, b))
+    }
+
+    /// Count a blob `attempt` puts, if its quota has room (Sec-4).
+    fn put(&self, attempt: AttemptRef, bytes: u64) -> bool {
+        let mut put = lock(&self.0.put);
+        let (n, b) = put.entry(attempt).or_insert((0, 0));
+        if *n >= PUT_MAX || *b + bytes > PUT_BYTES {
+            return false;
+        }
+        *n += 1;
+        *b += bytes;
+        true
+    }
+
+    /// Note a register's boot; whether `worker` now looks cloned: two boots
+    /// taking turns within `CLONE_WINDOW` (A, then B, then A again). A
+    /// single restart (A, then B) never is (Proto-S8).
+    fn note_boot(&self, worker: WorkerId, enrollment: EnrollmentGen, boot: BootId) -> bool {
+        let mut boots = lock(&self.0.boots);
+        let seen = boots.entry((worker, enrollment)).or_default();
+        seen.retain(|(_, t)| t.elapsed() < CLONE_WINDOW);
+        let cloned = seen.iter().any(|(b, _)| *b == boot) && seen.last().is_some_and(|(b, _)| *b != boot);
+        seen.push((boot, Instant::now()));
+        if cloned {
+            lock(&self.0.cloned).insert(worker);
+        }
+        cloned || lock(&self.0.cloned).contains(&worker)
+    }
+
+    /// Whether `worker` was found cloned (and not revoked since).
+    fn is_cloned(&self, worker: WorkerId) -> bool {
+        lock(&self.0.cloned).contains(&worker)
+    }
+
+    /// Whether `session` is the one `worker` registered with on this boot of
+    /// the control plane. A restart ends every session: what this control
+    /// plane keeps in memory for one (held events, the last inventory, its
+    /// health) went with the boot, so the worker registers again, its
+    /// inventory in full (M2-A r4).
+    fn knows(&self, worker: WorkerId, session: SessionId) -> bool {
+        lock(&self.0.sessions).get(&worker) == Some(&session)
+    }
+
+    /// Whether `worker` registered with this control plane this boot (M2-D:
+    /// live input goes only to a worker that's linked now).
+    pub fn registered(&self, worker: WorkerId) -> bool {
+        lock(&self.0.sessions).contains_key(&worker)
+    }
+
+    /// An owner revoked `worker`: whatever was found of it is forgotten.
+    pub fn forget(&self, worker: WorkerId) {
+        lock(&self.0.sessions).remove(&worker);
+        lock(&self.0.cloned).remove(&worker);
+        lock(&self.0.boots).retain(|(w, _), _| *w != worker);
+        lock(&self.0.seen).remove(&worker);
+    }
+
+    /// Wake `principal`'s waiting exchange, if one waits: it looks again
+    /// at its commands and its worker's state.
+    pub fn poke(&self, principal: &str) {
+        if let Some(w) = lock(&self.0.waiters).get(principal) {
+            w.notify.notify_waiters();
+        }
+    }
+
+    /// A new exchange of `principal` in `session`: the one waiting is
+    /// answered at once (S4). Returns this one's generation and its waker.
+    fn begin(&self, principal: &str, session: SessionId) -> (u64, Arc<tokio::sync::Notify>) {
+        let ticket = self.0.ticket.fetch_add(1, Ordering::Relaxed) + 1;
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let old = lock(&self.0.waiters).insert(principal.to_string(), Waiter { ticket, session, notify: notify.clone() });
+        if let Some(o) = old {
+            o.notify.notify_waiters();
+        }
+        (ticket, notify)
+    }
+
+    /// Whether `ticket` is still `principal`'s newest exchange.
+    fn current(&self, principal: &str, ticket: u64) -> bool {
+        lock(&self.0.waiters).get(principal).is_some_and(|w| w.ticket == ticket)
+    }
+
+    /// A new session: whatever waits for the old one is answered.
+    fn new_session(&self, worker: WorkerId, session: SessionId) {
+        lock(&self.0.sessions).insert(worker, session);
+        let principal = cs::worker_principal(worker);
+        let principal = principal.as_str();
+        let gone = lock(&self.0.waiters).remove(principal);
+        if let Some(w) = gone {
+            w.notify.notify_waiters();
+        }
+        lock(&self.0.held).retain(|(p, _), _| p != principal);
+    }
+
+    fn seen_now(&self, w: WorkerId) {
+        lock(&self.0.last).insert(w, Instant::now());
+    }
+
+    /// How long since `w` last exchanged, on this control plane's clock
+    /// (since this boot, for one not heard from since).
+    pub fn since(&self, w: WorkerId) -> Duration {
+        lock(&self.0.last).get(&w).copied().unwrap_or(self.0.boot).elapsed()
+    }
+
+    /// When `w`'s last complete inventory came, if one has this boot.
+    pub fn healthy_at(&self, w: WorkerId) -> Option<Instant> {
+        lock(&self.0.healthy).get(&w).copied()
+    }
+
+    /// Keep `w`'s inventory as its latest.
+    fn took_inventory(&self, w: WorkerId, inv: &Inventory) {
+        if complete(inv) {
+            lock(&self.0.healthy).insert(w, Instant::now());
+        }
+        lock(&self.0.inventories).insert(w, (Instant::now(), inv.clone()));
+    }
+
+    /// `w`'s latest inventory, if it's fresh (within `stale_after`).
+    pub fn fresh_inventory(&self, w: WorkerId) -> Option<Inventory> {
+        let stale = Duration::from_millis(u64::from(Tuning::default().stale_after_ms));
+        lock(&self.0.inventories).get(&w).filter(|(t, _)| t.elapsed() < stale).map(|(_, i)| i.clone())
+    }
+
+    #[cfg(test)]
+    pub fn faults(&self) -> std::sync::MutexGuard<'_, Faults> {
+        lock(&self.0.faults)
+    }
+
+    /// The events `principal` has held past a hole, taken out.
+    fn take_held(&self, principal: &str) -> Vec<WireEvent> {
+        let mut held = lock(&self.0.held);
+        let keys: Vec<_> = held.keys().filter(|(p, _)| p == principal).cloned().collect();
+        keys.into_iter().flat_map(|k| held.remove(&k).unwrap_or_default().into_values()).collect()
+    }
+
+    /// Hold what came past a hole, at most `HOLD_MAX` per stream, and
+    /// `HOLD_WORKER_MAX` events and `HOLD_WORKER_BYTES` per worker (Sec-3),
+    /// the lowest sequences first.
+    fn hold(&self, principal: &str, stream: &str, events: Vec<WireEvent>) {
+        if events.is_empty() {
+            return;
+        }
+        let mut held = lock(&self.0.held);
+        let (mut n, mut bytes) =
+            held.iter().filter(|((p, s), _)| p == principal && s != stream).flat_map(|(_, h)| h.values()).fold((0usize, 0usize), |(n, b), e| (n + 1, b + e.bytes.len()));
+        let h = held.entry((principal.to_string(), stream.to_string())).or_default();
+        for e in events {
+            h.insert(e.seq, e);
+        }
+        while h.len() > HOLD_MAX {
+            h.pop_last();
+        }
+        let mut keep = BTreeMap::new();
+        for (seq, e) in std::mem::take(h) {
+            if n + 1 > HOLD_WORKER_MAX || bytes + e.bytes.len() > HOLD_WORKER_BYTES {
+                break;
+            }
+            n += 1;
+            bytes += e.bytes.len();
+            keep.insert(seq, e);
+        }
+        *h = keep;
+    }
+
+    /// How many events `principal` holds now (T08's bound).
+    pub fn held_count(&self, principal: &str) -> usize {
+        lock(&self.0.held).iter().filter(|((p, _), _)| p == principal).map(|(_, h)| h.len()).sum()
+    }
+}
+
+// ---- routes -----------------------------------------------------------------------------
+
+pub fn routes(shared: Shared) -> Router<Shared> {
+    let tuning = Tuning::default();
+    // The signed routes: their headers checked before any body is read (Sec-7).
+    let signed = Router::new()
+        .route("/worker/v1/register", post(register_route).layer(DefaultBodyLimit::max(tuning.max_body_bytes as usize)))
+        .route("/worker/v1/exchange", post(exchange_route).layer(DefaultBodyLimit::max(tuning.max_body_bytes as usize)))
+        .route("/worker/v1/blobs/{digest}", get(blob_get).put(blob_put).layer(DefaultBodyLimit::max(crate::artifacts::MAX)))
+        .route_layer(axum::middleware::from_fn_with_state(shared.clone(), pre_check))
+        // Outside the check: its refusals are signed too (V14e).
+        .route_layer(axum::middleware::from_fn_with_state(shared, sign_refusals));
+    Router::new().route("/worker/v1/enroll", post(enroll_route)).merge(signed).route_layer(axum::middleware::from_fn(slow_client))
+}
+
+/// Whether `path` is one of the worker transport's routes, exactly
+/// (`/worker/v1/blobs/{digest}` with one segment): what the tailnet
+/// listener and the site check let through unchecked (M2-A r1).
+pub fn is_route(path: &str) -> bool {
+    match path {
+        "/worker/v1/enroll" | "/worker/v1/register" | "/worker/v1/exchange" => true,
+        p => p.strip_prefix("/worker/v1/blobs/").is_some_and(|d| Digest::parse(d).is_ok()),
+    }
+}
+
+/// How long a worker's request may take, its body's upload and a long
+/// poll's wait included (`max_wait_ms` and room to spare): past it, the
+/// slow client is disconnected (T08), and what it held is let go.
+pub const REQUEST_DEADLINE: Duration = Duration::from_secs(40);
+
+async fn slow_client(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let deadline = deadline();
+    match tokio::time::timeout(deadline, next.run(req)).await {
+        Ok(res) => res,
+        Err(_) => {
+            say!("workers: a request took longer than {} s: its client is disconnected", deadline.as_secs());
+            (StatusCode::REQUEST_TIMEOUT, [(header::CONNECTION, "close")], "too slow: disconnected").into_response()
+        }
+    }
+}
+
+fn deadline() -> Duration {
+    #[cfg(test)]
+    if let Some(d) = DEADLINE.with(|d| *d.borrow()) {
+        return d;
+    }
+    REQUEST_DEADLINE
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What a test does while a request's signature is checked, off the
+    /// hub's lock (a drain or a revoke landing then).
+    pub static CHECKED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's request deadline (T08's slow client).
+    pub static DEADLINE: std::cell::RefCell<Option<Duration>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A JSON body, signed for `session` with the control key: `x-wh-control-sig` (S4).
+fn signed(status: StatusCode, key: &Key, control: ControlId, session: SessionId, body: Vec<u8>) -> Response {
+    let sig = enroll::sign_lines(key, &wire::exchange_reply_lines(control, session, &body));
+    let mut res = (status, [(header::CONTENT_TYPE, "application/json")], body).into_response();
+    if let Ok(v) = HeaderValue::from_str(&sig) {
+        res.headers_mut().insert("x-wh-control-sig", v);
+    }
+    res
+}
+
+async fn enroll_route(State(shared): State<Shared>, body: Bytes) -> Response {
+    let req: Enroll = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(_) => return forbidden(),
+    };
+    let sh = shared.clone();
+    match tokio::task::spawn_blocking(move || enroll::enroll(&sh, &req)).await {
+        Ok(Ok(e)) => (StatusCode::OK, axum::Json(e)).into_response(),
+        Ok(Err(NotEnrolled::Code)) => forbidden(),
+        Ok(Err(NotEnrolled::Bad(e))) => error(e),
+        Err(e) => error(unavailable("enrolling", &anyhow!("{e}"))),
+    }
+}
+
+/// A used, expired or unknown code: 403, with nothing more said (§10.3).
+fn forbidden() -> Response {
+    error(api_error(ErrorCode::Forbidden, "This code can't enroll a worker."))
+}
+
+// ---- register (§10.4) -------------------------------------------------------------------
+
+async fn register_route(State(shared): State<Shared>, Extension(who): Extension<Authed>, Extension(named): Extension<BodyHash>, body: Bytes) -> Response {
+    if let Err(r) = body_ok(&named, &body) {
+        return r;
+    }
+    let links = shared.lock().workers.clone();
+    // At most 8 at once, once authenticated; the ninth waits, with jitter (§10.4).
+    let Ok(_permit) = links.0.registers.clone().try_acquire_owned() else {
+        let mut e = api_error(ErrorCode::AdmissionPressure, "The control plane is taking other workers' registers: try again shortly.");
+        e.retry_after_ms = Some(500 + jitter(1500));
+        return error(e);
+    };
+    let r: Register = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => return error(api_error(ErrorCode::Malformed, format!("That isn't a Register: {e}."))),
+    };
+    let sh = shared.clone();
+    let res = tokio::task::spawn_blocking(move || register(&sh, &who, r).map(|w| (w, who.control))).await;
+    match res {
+        Ok(Ok((w, control))) => {
+            // V14a: the reply is signed over its exact bytes, as an exchange's is.
+            let body = serde_json::to_vec(&w).unwrap_or_default();
+            let key = enroll::control_key(&mut shared.lock());
+            let key = match key {
+                Ok(k) => k,
+                Err(e) => return error(unavailable("the control key", &e)),
+            };
+            let sig = enroll::sign_lines(&key, &wire::register_reply_lines(control, w.header.session, &body));
+            let mut res = (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], body).into_response();
+            if let Ok(v) = HeaderValue::from_str(&sig) {
+                res.headers_mut().insert("x-wh-control-sig", v);
+            }
+            res
+        }
+        Ok(Err(e)) => deny(e),
+        Err(e) => error(unavailable("a register", &anyhow!("{e}"))),
+    }
+}
+
+/// Up to `max` ms, from the system's randomness.
+fn jitter(max: u64) -> u64 {
+    let b = crate::record::keys::random32();
+    u64::from_le_bytes(b[..8].try_into().unwrap_or_default()) % max.max(1)
+}
+
+/// Negotiate the minor version (§10.4): `min(theirs.max, ours.max)` if it's
+/// at least `max(theirs.min, ours.min)`.
+pub fn negotiate(v: u16, theirs: (u16, u16)) -> Option<u16> {
+    if v != wire::PROTOCOL_MAJOR {
+        return None;
+    }
+    let ours = (0, wire::PROTOCOL_MINOR);
+    let minor = theirs.1.min(ours.1);
+    (minor >= theirs.0.max(ours.0)).then_some(minor)
+}
+
+/// §10.4 under the hub lock, in one transaction: negotiation, the new
+/// session, the Rex installations, the verdicts, the acks; then the
+/// signed Welcome.
+pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Result<Welcome, Deny> {
+    let principal = r.principal;
+    if principal != who.principal() {
+        return Err(unauthenticated("The Register names another worker, or another enrollment, than its signature.").into());
+    }
+    if r.control != who.control {
+        return Err(unauthenticated(format!("This control plane is {}, not {}.", who.control, r.control)).into());
+    }
+    let Some(minor) = negotiate(r.v, (r.minor_min, r.minor_max)) else {
+        return Err(api_error(
+            ErrorCode::UnsupportedVersion,
+            format!(
+                "This control plane speaks protocol {}.0 to {}.{}; the worker speaks {}.{} to {}.{}. Update the older one.",
+                wire::PROTOCOL_MAJOR,
+                wire::PROTOCOL_MAJOR,
+                wire::PROTOCOL_MINOR,
+                r.v,
+                r.minor_min,
+                r.v,
+                r.minor_max
+            ),
+        )
+        .into());
+    };
+    let features: BTreeSet<String> = r.capabilities.as_ref().map(|c| c.features.iter().filter(|f| FEATURES.contains(&f.as_str())).cloned().collect()).unwrap_or_default();
+    let tag = principal.tag();
+    let session = SessionId(new_session_id());
+    let at = crate::time::now_ms();
+    let caps = r.capabilities.as_ref().map(serde_json::to_string).transpose().map_err(|e| Deny::from(unavailable("a register", &e.into())))?;
+    let mut core = shared.lock();
+    let key = enroll::control_key(&mut core).map_err(|e| Deny::from(unavailable("the control key", &e)))?;
+    let links = core.workers.clone();
+    // Proto-S8: two boots taking turns as this worker are a clone: it's
+    // quarantined, its attempts inspected, and both are refused.
+    if links.note_boot(who.worker, who.enrollment, r.boot) {
+        let w = who.worker;
+        let res = core.store.write(|tx| {
+            let c = tx.conn();
+            let n =
+                c.execute("UPDATE exec_workers SET state = 'quarantined', updated_at = ?2 WHERE worker_id = ?1 AND state NOT IN ('revoked', 'quarantined')", params![w.hex(), at])?;
+            if n > 0 {
+                enroll::audit(c, "control", "quarantine", &cs::worker_principal(w), Some("two machines register as this worker"), &at)?;
+                inspect_all(c, w, &at)?;
+                say!("workers: {} ({}) registers from two machines: it's quarantined until an owner revokes it", who.label, w.short());
+            }
+            Ok(())
+        });
+        if let Err(e) = res {
+            return Err(unavailable("a register", &e).into());
+        }
+        drop(core);
+        links.poke(&cs::worker_principal(w));
+        return Err(api_error(
+            ErrorCode::DuplicateWorker,
+            format!(
+                "Two machines register as {}: it's quarantined. Revoke it (wh workers revoke {}), then on each machine run wh worker leave --new-key and enroll it on its own.",
+                who.label, who.label
+            ),
+        )
+        .into());
+    }
+    let res = core.commit(&[Who::Hub, Who::Owner], |tx, s| {
+        let c = tx.conn();
+        let w = who.worker;
+        let (state, enrollment, old_boot, grant): (String, i64, Option<String>, String) =
+            c.query_row("SELECT state, enrollment, boot_id, grant_json FROM exec_workers WHERE worker_id = ?1", [w.hex()], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?, x.get(3)?)))?;
+        if state == "revoked" {
+            return Ok(Err(final_401("This worker was revoked here.", REVOKED)));
+        }
+        if enrollment != i64::from(who.enrollment) {
+            return Ok(Err(final_401("This worker enrolled again elsewhere: this enrollment is over.", NOT_ENROLLED)));
+        }
+        c.execute(
+            "UPDATE exec_workers SET connection = connection + 1, session_id = ?2, boot_id = ?3, capabilities = COALESCE(?4, capabilities), inventory_rev = ?5,
+               commands_acked = ?6, last_seen_at = ?7, updated_at = ?7 WHERE worker_id = ?1",
+            params![w.hex(), session.hex(), r.boot.hex(), caps, r.inventory.revision as i64, r.cursors.commands_acked as i64, at],
+        )?;
+        let connection: i64 = c.query_row("SELECT connection FROM exec_workers WHERE worker_id = ?1", [w.hex()], |x| x.get(0))?;
+        // One driver per Rex (I06): a Rex another live worker drives is a
+        // duplicate, and both are quarantined until an owner revokes one;
+        // each is audited once, and the other's attempts are inspected too.
+        let mut instances: BTreeSet<String> = r.inventory.runtimes.iter().map(|rt| rt.instance.clone()).collect();
+        if let Some(caps) = &r.capabilities {
+            instances.extend(caps.runtimes.iter().map(|rt| rt.instance.clone()));
+        }
+        instances.remove("");
+        let mut duplicate = false;
+        for i in &instances {
+            let holder: Option<(String, String)> = c
+                .query_row(
+                    "SELECT r.worker_id, w.state FROM exec_runtimes r JOIN exec_workers w ON w.worker_id = r.worker_id WHERE r.runtime = 'rex' AND r.instance = ?1",
+                    [i],
+                    |x| Ok((x.get(0)?, x.get(1)?)),
+                )
+                .optional()?;
+            match holder {
+                Some((other, st)) if other != w.hex() && st != "revoked" => {
+                    duplicate = true;
+                    for q in [other.as_str(), w.hex().as_str()] {
+                        let n = c.execute(
+                            "UPDATE exec_workers SET state = 'quarantined', updated_at = ?2 WHERE worker_id = ?1 AND state NOT IN ('revoked', 'quarantined')",
+                            params![q, at],
+                        )?;
+                        if n > 0 {
+                            enroll::audit(c, "control", "quarantine", &format!("worker:{q}"), Some(&format!("Rex {i} is driven by two workers")), &at)?;
+                            say!("workers: Rex {i} is driven by two workers ({} and {}): both are quarantined until one is revoked", &other[..8], w.short());
+                        }
+                    }
+                    if let Ok(o) = WorkerId::parse(&other) {
+                        inspect_all(c, o, &at)?;
+                    }
+                }
+                Some((other, _)) if other == w.hex() => {
+                    c.execute("UPDATE exec_runtimes SET seen_at = ?2 WHERE runtime = 'rex' AND instance = ?1", params![i, at])?;
+                }
+                _ => {
+                    c.execute(
+                        "INSERT INTO exec_runtimes (runtime, instance, worker_id, seen_at) VALUES ('rex', ?1, ?2, ?3)
+                         ON CONFLICT (runtime, instance) DO UPDATE SET worker_id = ?2, seen_at = ?3",
+                        params![i, w.hex(), at],
+                    )?;
+                }
+            }
+        }
+        let quarantined = duplicate || state == "quarantined";
+        cs::ack_commands(c, &cs::worker_principal(w), r.cursors.commands_acked)?;
+        let mut acks = Vec::new();
+        for sc in &r.cursors.written {
+            let committed: Option<i64> =
+                c.query_row("SELECT committed FROM exec_cursors WHERE principal = ?1 AND stream = ?2", params![tag, admit::stream_key(&sc.stream)], |x| x.get(0)).optional()?;
+            if let Some(seq) = committed {
+                acks.push(StreamCursor { stream: sc.stream.clone(), seq: seq as u64 });
+            }
+        }
+        let resume = verdicts(tx, s, w, &r, quarantined, &at)?;
+        let new_boot = old_boot.is_some_and(|b| b != r.boot.hex());
+        if new_boot {
+            void_unused(tx, s, w, &r)?;
+        }
+        let grant: Option<crate::execution::worker::Grant> = serde_json::from_str(&grant).ok();
+        Ok(Ok((connection as u64, acks, resume, grant)))
+    });
+    let (connection, acks, resume, grant) = match res {
+        Ok((Ok(x), _)) => x,
+        Ok((Err(e), _)) => return Err(e),
+        Err(e) => return Err(unavailable("a register", &e).into()),
+    };
+    core.runs.outbox.notify_waiters();
+    core.runs.wake();
+    core.live_changed();
+    // The host follower looks again: the Rex this worker drives is its
+    // worker's, never followed here as a basic host (§11; M2-B r1, S2).
+    core.link.foreign_changed.notify_one();
+    drop(core);
+    links.new_session(who.worker, session);
+    links.seen_now(who.worker);
+    lock(&links.0.unreachable).remove(&who.worker);
+    links.took_inventory(who.worker, &r.inventory);
+    let mut w = Welcome {
+        header: Header { v: wire::PROTOCOL_MAJOR, minor, control: who.control, authority: who.authority, principal, session, connection, boot: r.boot },
+        features,
+        grant,
+        tuning: Tuning::default(),
+        acks,
+        resume,
+        signature: None,
+    };
+    w.signature = Some(enroll::sign_lines(&key, &w.signed_lines()));
+    say!("workers: {} ({}) registered: connection {connection}, boot {}", who.label, who.worker.short(), r.boot.short());
+    Ok(w)
+}
+
+/// Queue `Inspect {attempt}` for `worker` unless one is pending for it
+/// already: one at a time per attempt (M2-A r1).
+pub fn inspect(c: &rusqlite::Connection, worker: WorkerId, attempt: AttemptRef, revision: u64, at: &str) -> Result<bool> {
+    inspect_seq(c, worker, attempt, revision, at).map(|(_, new)| new)
+}
+
+/// `inspect`, with the `cmd_seq` of the Inspect pending for `attempt` (the
+/// one already there, or the one queued now), and whether it's new: V8's
+/// sweep counts a remote pass once the worker acknowledges it (Open 3).
+pub fn inspect_seq(c: &rusqlite::Connection, worker: WorkerId, attempt: AttemptRef, revision: u64, at: &str) -> Result<(u64, bool)> {
+    let principal = cs::worker_principal(worker);
+    let pending: Option<i64> = c
+        .query_row(
+            "SELECT cmd_seq FROM exec_outbox WHERE principal = ?1 AND state = 'pending' AND run_id = ?2 AND n = ?3 AND json_extract(body, '$.body.type') = 'inspect'
+             ORDER BY cmd_seq LIMIT 1",
+            params![principal, attempt.run.hex(), attempt.n],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(seq) = pending {
+        return Ok((seq as u64, false));
+    }
+    let cmd = cs::outbox_push(c, &principal, Lane::Control, Some(attempt), Some(revision), Command::Inspect(wire::Inspect { attempt: Some(attempt) }), at)?;
+    Ok((cmd.cmd_seq, true))
+}
+
+/// A canceled run's live attempt on `worker`: its `Cancel` (closing its
+/// pane) queued again, unless one is pending for it already (V13a).
+fn cancel_again(c: &rusqlite::Connection, worker: WorkerId, a: &cs::AttemptRow, at: &str) -> Result<bool> {
+    let principal = cs::worker_principal(worker);
+    let me = a.attempt_ref();
+    let pending: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM exec_outbox WHERE principal = ?1 AND state = 'pending' AND run_id = ?2 AND n = ?3 AND json_extract(body, '$.body.type') = 'cancel')",
+        params![principal, me.run.hex(), me.n],
+        |r| r.get(0),
+    )?;
+    if pending {
+        return Ok(false);
+    }
+    let generation = cs::binding_of(c, me)?.map(|b| b.generation);
+    let body = Command::Cancel(wire::Cancel { attempt: me, generation, reason: ReasonCode::CanceledByOwner, close_pane: true });
+    cs::outbox_push(c, &principal, Lane::Control, Some(me), Some(a.revision), body, at)?;
+    Ok(true)
+}
+
+/// An Inspect for each of `worker`'s live attempts.
+fn inspect_all(c: &rusqlite::Connection, worker: WorkerId, at: &str) -> Result<()> {
+    let mut st = c.prepare("SELECT run_id, n, revision FROM exec_attempts WHERE worker_id = ?1 AND phase <> 'ended'")?;
+    let rows: Vec<(String, u32, i64)> = st.query_map([worker.hex()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+    for (run, n, rev) in rows {
+        let a = AttemptRef { run: crate::execution::ids::RunId::parse(&run).map_err(|e| anyhow!("{e}"))?, n };
+        inspect(c, worker, a, rev as u64, at)?;
+    }
+    Ok(())
+}
+
+/// A new session's ID; a test may fix the next one (the wire fixtures).
+fn new_session_id() -> crate::execution::ids::Id128 {
+    #[cfg(test)]
+    if let Some(id) = NEXT_SESSION.with(|n| n.borrow_mut().take()) {
+        return id;
+    }
+    cs::new_id()
+}
+
+#[cfg(test)]
+thread_local! {
+    pub static NEXT_SESSION: std::cell::RefCell<Option<crate::execution::ids::Id128>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Whether an inventory reads every runtime in full.
+fn complete(inv: &Inventory) -> bool {
+    !inv.runtimes.is_empty() && inv.runtimes.iter().all(|rt| matches!(rt.coverage, Coverage::Complete))
+}
+
+/// One verdict per attempt in the worker's inventory (§10.4 step 2, §8.6):
+/// - `stop` for one this control plane ended, canceled or superseded while
+///   the worker had launched it (a launch, or its reservation Launched), or
+///   doesn't know but the worker launched (M2-A r1, Proto-S1);
+/// - `void` only for an offer or reservation never launched that this
+///   control plane doesn't hold;
+/// - `inspect` under partial coverage of any runtime, on a quarantined Rex,
+///   or for an attempt a stream conflict quarantined (an Inspect follows);
+/// - else `continue`, and an Unknown attempt the inventory shows live,
+///   with its correlation and generation under complete coverage, is
+///   restored (A23).
+///
+/// Each one seen is current. A live attempt of this worker's that a
+/// complete inventory doesn't hold gets an Inspect too.
+fn verdicts(tx: &mut crate::store::Tx<'_>, s: &mut crate::hub::Signer<'_>, w: WorkerId, r: &Register, quarantined: bool, at: &str) -> Result<Vec<ResumeVerdict>> {
+    let mut held: BTreeSet<AttemptRef> = r.inventory.reservations.iter().map(|x| x.attempt).collect();
+    held.extend(r.inventory.launches.iter().map(|x| x.attempt));
+    let full = complete(&r.inventory);
+    let mut out = Vec::new();
+    for attempt in held.iter().copied() {
+        let c = tx.conn();
+        let launched = r.inventory.launches.iter().any(|l| l.attempt == attempt)
+            || r.inventory.reservations.iter().any(|x| x.attempt == attempt && x.state == crate::execution::journal::ReservationState::Launched);
+        let verdict = match (cs::run(c, attempt.run)?, cs::attempt(c, attempt)?) {
+            (Some(run), Some(a)) if a.worker_id == Some(w) && a.phase != AttemptPhase::Ended => {
+                let launch = r.inventory.launches.iter().filter(|l| l.attempt == attempt).max_by_key(|l| l.spawn);
+                let live = launch.is_some_and(|l| {
+                    r.inventory.runtimes.iter().flat_map(|rt| rt.panes.iter()).any(|p| p.binding == Some((l.binding, l.generation)) && p.correlation == Some(l.correlation))
+                });
+                c.execute(
+                    "UPDATE exec_attempts SET obs_quality = 'current', obs_reason = NULL, obs_at = ?3 WHERE run_id = ?1 AND n = ?2",
+                    params![attempt.run.hex(), attempt.n, at],
+                )?;
+                if run.desired == crate::execution::state::Desired::Cancel {
+                    // V13a: a cancel is a standing order. The Cancel the run
+                    // sent may have died with a revoke or an old enrollment
+                    // (V14c): it's issued again, beside the Stop.
+                    cancel_again(c, w, &a, at)?;
+                    Verdict::Stop
+                } else if run.current_n != Some(attempt.n) {
+                    Verdict::Stop
+                } else if quarantined || !full || a.reason == Some(ReasonCode::StreamConflict) {
+                    inspect(c, w, attempt, a.revision, at)?;
+                    Verdict::Inspect
+                } else {
+                    if a.phase == AttemptPhase::Unknown
+                        && live
+                        && let Ok(step) = tr::step(&a.attempt(), &Event::Reconcile(Evidence::Live), Actor::Observer)
+                    {
+                        admit::apply(tx, s, &run, &a, step, Effects::default())?;
+                    }
+                    Verdict::Continue
+                }
+            }
+            // Ended here, another worker's, or unknown: a launched one is
+            // stopped; one never launched is let go.
+            _ if launched => Verdict::Stop,
+            _ => Verdict::Void,
+        };
+        out.push(ResumeVerdict { attempt, verdict });
+    }
+    // What a complete inventory leaves out of this worker's live attempts
+    // (past Reserved: it had them) is inspected.
+    if full {
+        let rows: Vec<(String, u32, i64)> = {
+            let c = tx.conn();
+            let mut st = c.prepare("SELECT run_id, n, revision FROM exec_attempts WHERE worker_id = ?1 AND phase NOT IN ('ended', 'offered')")?;
+            st.query_map([w.hex()], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?)))?.collect::<rusqlite::Result<_>>()?
+        };
+        for (run, n, rev) in rows {
+            let a = AttemptRef { run: crate::execution::ids::RunId::parse(&run).map_err(|e| anyhow!("{e}"))?, n };
+            if !held.contains(&a) {
+                inspect(tx.conn(), w, a, rev as u64, at)?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// A new boot voids the offers its old boot took and lost (A3): an
+/// attempt Offered, Reserved or Preparing on this worker whose Offer it
+/// acknowledged, that its inventory doesn't hold now. One whose Offer
+/// hasn't reached it yet goes on to this boot.
+fn void_unused(tx: &mut crate::store::Tx<'_>, s: &mut crate::hub::Signer<'_>, w: WorkerId, r: &Register) -> Result<()> {
+    let held: BTreeSet<AttemptRef> = r.inventory.reservations.iter().map(|x| x.attempt).chain(r.inventory.launches.iter().map(|x| x.attempt)).collect();
+    let rows: Vec<(String, u32)> = {
+        let c = tx.conn();
+        let mut st = c.prepare(
+            "SELECT a.run_id, a.n FROM exec_attempts a WHERE a.worker_id = ?1 AND a.phase IN ('offered', 'reserved', 'preparing')
+               AND EXISTS (SELECT 1 FROM exec_outbox o WHERE o.run_id = a.run_id AND o.n = a.n AND o.principal = ?2 AND o.state = 'acked' AND o.body LIKE '%\"type\":\"offer\"%')",
+        )?;
+        st.query_map(params![w.hex(), cs::worker_principal(w)], |x| Ok((x.get(0)?, x.get(1)?)))?.collect::<rusqlite::Result<_>>()?
+    };
+    for (run, n) in rows {
+        let me = AttemptRef { run: crate::execution::ids::RunId::parse(&run).map_err(|e| anyhow!("{e}"))?, n };
+        if held.contains(&me) {
+            continue;
+        }
+        let (Some(run), Some(a)) = (cs::run(tx.conn(), me.run)?, cs::attempt(tx.conn(), me)?) else { continue };
+        if let Ok(step) = tr::step(&a.attempt(), &Event::NewBoot, Actor::Observer) {
+            admit::apply(tx, s, &run, &a, step, Effects { end: Some(End { retryable: true, ..End::new(Outcome::NotStarted, ReasonCode::NewBoot) }), ..Default::default() })?;
+        }
+    }
+    Ok(())
+}
+
+// ---- exchange (§10.5, §10.8) ------------------------------------------------------------
+
+async fn exchange_route(State(shared): State<Shared>, Extension(who): Extension<Authed>, Extension(named): Extension<BodyHash>, body: Bytes) -> Response {
+    if let Err(r) = body_ok(&named, &body) {
+        return r;
+    }
+    let req: ExchangeRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => return error(api_error(ErrorCode::Malformed, format!("That isn't an exchange: {e}."))),
+    };
+    match exchange(&shared, &who, req).await {
+        Ok((key, control, session, bytes)) => {
+            #[cfg(test)]
+            {
+                let links = shared.lock().workers.clone();
+                let (drop, delay) = {
+                    let mut f = links.faults();
+                    let d = f.drop_replies > 0;
+                    if d {
+                        f.drop_replies -= 1;
+                    }
+                    (d, f.delay)
+                };
+                if let Some(d) = delay {
+                    tokio::time::sleep(d).await;
+                }
+                if drop {
+                    return error(api_error(ErrorCode::Unavailable, "a reply lost on its way (a test's fault)"));
+                }
+            }
+            signed(StatusCode::OK, &key, control, session, bytes)
+        }
+        Err(e) => deny(e),
+    }
+}
+
+/// One exchange: checked against the session, its commands acknowledged,
+/// its events admitted (with what's held past a hole), its inventory taken
+/// or a snapshot asked for; then, if it brought nothing and nothing waits
+/// for it, it waits up to `wait_ms` for a command, or until a newer
+/// exchange of its session comes. The reply's bytes, for signing.
+pub async fn exchange(shared: &Shared, who: &Authed, req: ExchangeRequest) -> std::result::Result<(Key, ControlId, SessionId, Vec<u8>), Deny> {
+    let tuning = Tuning::default();
+    let h = &req.header;
+    if h.v != wire::PROTOCOL_MAJOR || h.control != who.control || h.authority != who.authority || h.principal != who.principal() {
+        return Err(unauthenticated("The exchange's header isn't this worker's, at this control plane and enrollment.").into());
+    }
+    if req.events.len() > tuning.max_events as usize {
+        return Err(api_error(ErrorCode::Malformed, format!("An exchange carries at most {} events.", tuning.max_events)).into());
+    }
+    if req.events.iter().any(|e| e.bytes.len() > tuning.max_event_bytes as usize) {
+        return Err(api_error(ErrorCode::Malformed, format!("An event is at most {} bytes.", tuning.max_event_bytes)).into());
+    }
+    let principal = cs::worker_principal(who.worker);
+    let (key, links) = {
+        let mut core = shared.lock();
+        (enroll::control_key(&mut core).map_err(|e| Deny::from(unavailable("the control key", &e)))?, core.workers.clone())
+    };
+    if links.is_cloned(who.worker) {
+        return Err(api_error(ErrorCode::DuplicateWorker, format!("Two machines register as {}: it's quarantined until an owner revokes it.", who.label)).into());
+    }
+    let (ticket, notify) = links.begin(&principal, h.session);
+    links.seen_now(who.worker);
+    let had_events = !req.events.is_empty();
+    // Proto-S7: the session's check, under the same lock as its admission.
+    let (acks, need, snapshot_wanted) = match take(shared, &links, who, &principal, &req) {
+        Ok(Some(x)) => x,
+        // An older session's exchanges are refused from its successor's Register on (§10.4).
+        Ok(None) => return Err(unauthenticated("This session is over: the worker registers again.").into()),
+        Err(e) => return Err(unavailable("an exchange", &e).into()),
+    };
+    let wait = Duration::from_millis(u64::from(req.wait_ms.min(tuning.max_wait_ms)));
+    let deadline = tokio::time::Instant::now() + wait;
+    let outbox = shared.lock().runs.outbox.clone();
+    let commands = loop {
+        let woken = outbox.notified();
+        let poked = notify.notified();
+        let (commands, gone, revoked) = {
+            let core = shared.lock();
+            let c = core.store.conn();
+            let pending = cs::outbox_pending(c, &principal).map_err(|e| Deny::from(unavailable("reading commands", &e)))?;
+            let st: Option<(Option<String>, String)> = c
+                .query_row("SELECT session_id, state FROM exec_workers WHERE worker_id = ?1", [who.worker.hex()], |x| Ok((x.get(0)?, x.get(1)?)))
+                .optional()
+                .map_err(|e| Deny::from(unavailable("reading a worker", &e.into())))?;
+            let revoked = st.as_ref().is_some_and(|(_, state)| state == "revoked");
+            let gone = st.is_none_or(|(s, state)| state == "revoked" || s.as_deref() != Some(h.session.hex().as_str()));
+            (pending, gone, revoked)
+        };
+        // Revoked as it waits: answered 200, signed, with the Revoke that
+        // `enroll::command` queued, as §10.6 says (V14f); what comes after
+        // is the signed final 401 (V14e).
+        if revoked {
+            let revoke: Vec<WireCommand> = commands.into_iter().filter(|c| matches!(c.body, Command::Revoke(_))).collect();
+            if revoke.is_empty() {
+                return Err(final_401("This worker was revoked here.", REVOKED));
+            }
+            break revoke;
+        }
+        // Woken for a session that's over: 401, with no command (Proto-S7).
+        if gone {
+            return Err(unauthenticated("This session is over: the worker registers again.").into());
+        }
+        let superseded = !links.current(&principal, ticket);
+        if !commands.is_empty() || had_events || superseded || tokio::time::Instant::now() >= deadline {
+            // A superseded exchange is answered empty but for acks (S4).
+            break if superseded { Vec::new() } else { commands };
+        }
+        tokio::select! {
+            _ = woken => {}
+            _ = poked => {}
+            _ = tokio::time::sleep_until(deadline) => {}
+        }
+    };
+    links.seen_now(who.worker);
+    let reply = ExchangeResponse { header: req.header.clone(), acks, commands: fill(commands, &tuning), need, snapshot_wanted };
+    let bytes = serde_json::to_vec(&reply).map_err(|e| Deny::from(unavailable("an exchange's reply", &e.into())))?;
+    Ok((key, who.control, h.session, bytes))
+}
+
+/// What an exchange brings, under the hub lock in one commit: commands
+/// acknowledged, events admitted with what's held, the inventory. Returns
+/// the acks, the holes to fill, and whether a snapshot is wanted.
+fn take(shared: &Shared, links: &Links, who: &Authed, principal: &str, req: &ExchangeRequest) -> Result<Taken> {
+    let mut core = shared.lock();
+    let at = crate::time::now_ms();
+    let w = who.worker;
+    // The session, its connection and the worker's state, read under the
+    // lock its admission holds: no Register or revoke lands in between.
+    let now: Option<(Option<String>, i64, String)> = core
+        .store
+        .conn()
+        .query_row("SELECT session_id, connection, state FROM exec_workers WHERE worker_id = ?1", [w.hex()], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?)))
+        .optional()?;
+    let h = &req.header;
+    if !links.knows(w, h.session) {
+        return Ok(None);
+    }
+    if !now.is_some_and(|(s, conn, state)| s.as_deref() == Some(h.session.hex().as_str()) && conn as u64 == h.connection && state != "revoked") {
+        return Ok(None);
+    }
+    let inv_rev: i64 = core.store.write(|tx| {
+        let c = tx.conn();
+        cs::ack_commands(c, principal, req.ack_commands)?;
+        c.execute("UPDATE exec_workers SET last_seen_at = ?2, commands_acked = MAX(commands_acked, ?3) WHERE worker_id = ?1", params![w.hex(), at, req.ack_commands as i64])?;
+        // Seen again: its attempts are current (§10.8's freshness).
+        c.execute(
+            "UPDATE exec_attempts SET obs_quality = 'current', obs_reason = NULL, obs_at = ?2 WHERE worker_id = ?1 AND phase <> 'ended' AND obs_quality = 'unreachable'",
+            params![w.hex(), at],
+        )?;
+        Ok(c.query_row("SELECT inventory_rev FROM exec_workers WHERE worker_id = ?1", [w.hex()], |x| x.get(0))?)
+    })?;
+    lock(&links.0.unreachable).remove(&w);
+    // The inventory: a snapshot, or a delta on the last revision taken (§10.4 step 4).
+    let mut snapshot_wanted = false;
+    if let Some(inv) = &req.inventory {
+        match inv.base {
+            Some(b) if b as i64 != inv_rev => snapshot_wanted = true,
+            _ => {
+                core.store.write(|tx| {
+                    tx.conn().execute("UPDATE exec_workers SET inventory_rev = ?2 WHERE worker_id = ?1", params![w.hex(), inv.revision as i64])?;
+                    Ok(())
+                })?;
+                links.took_inventory(w, inv);
+            }
+        }
+    }
+    // Its live attempts are current as of now while its last complete
+    // inventory is fresh: the worker reconciles its own panes each tick and
+    // says what changed, so a quiet exchange is "nothing changed". Past
+    // `stale_after` with none, they age to unknown in the API's view, as an
+    // embedded one does once the tracker's read is old (M1-D1 r3a).
+    let stale = Duration::from_millis(u64::from(Tuning::default().stale_after_ms));
+    if links.healthy_at(w).is_some_and(|t| t.elapsed() < stale) {
+        core.store.write(|tx| {
+            tx.conn().execute("UPDATE exec_attempts SET obs_at = ?2 WHERE worker_id = ?1 AND phase <> 'ended' AND obs_quality = 'current'", params![w.hex(), at])?;
+            Ok(())
+        })?;
+    }
+    // Events, with what was held past a hole: per stream in order.
+    let mut events: Vec<WireEvent> = req.events.clone();
+    for e in links.take_held(principal) {
+        if !events.iter().any(|x| x.stream == e.stream && x.seq == e.seq) {
+            events.push(e);
+        }
+    }
+    if events.is_empty() {
+        return Ok(Some((Vec::new(), Vec::new(), snapshot_wanted)));
+    }
+    let mut order: Vec<Stream> = Vec::new();
+    for e in &events {
+        if !order.contains(&e.stream) {
+            order.push(e.stream.clone());
+        }
+    }
+    let mut sorted = Vec::with_capacity(events.len());
+    for s in &order {
+        let mut mine: Vec<WireEvent> = events.iter().filter(|e| &e.stream == s).cloned().collect();
+        mine.sort_by_key(|e| e.seq);
+        mine.dedup_by_key(|e| e.seq);
+        sorted.extend(mine);
+    }
+    let mut b = admit::batch(&mut core, &who.principal(), &sorted)?;
+    if !b.dropped.is_empty() {
+        say!("workers: {} sent {} event(s) on attempts it doesn't hold: dropped", who.label, b.dropped.len());
+    }
+    // A dropped event's place is acknowledged, and nothing else of it is
+    // kept: no row, no cursor. The worker trims it and long-polls again,
+    // never sending it forever (M2-A r2, N1).
+    for (stream, seq) in &b.dropped {
+        match b.acks.iter_mut().find(|a| &a.stream == stream) {
+            Some(a) => a.seq = a.seq.max(*seq),
+            None => b.acks.push(StreamCursor { stream: stream.clone(), seq: *seq }),
+        }
+    }
+    // What came past a hole waits for it, at most 64 per stream (and the
+    // worker's bounds); only its own live attempts' events, or its
+    // principal stream's, are held (Sec-3). The stream's cursor is
+    // answered as it is, never past the hole.
+    for n in &b.need {
+        let holds = match n.stream {
+            Stream::Principal => true,
+            Stream::Attempt { attempt } => cs::attempt(core.store.conn(), attempt)?.is_some_and(|a| a.worker_id == Some(w) && a.phase != AttemptPhase::Ended),
+        };
+        let past: Vec<WireEvent> = if holds { sorted.iter().filter(|e| e.stream == n.stream && e.seq > n.from_seq).cloned().collect() } else { Vec::new() };
+        links.hold(principal, &admit::stream_key(&n.stream), past);
+        if n.from_seq > 1 && !b.acks.iter().any(|a| a.stream == n.stream) {
+            b.acks.push(StreamCursor { stream: n.stream.clone(), seq: n.from_seq - 1 });
+        }
+    }
+    for t in &b.taken {
+        if let Stream::Attempt { attempt } = t.stream {
+            core.runs.changed(attempt.run);
+        }
+    }
+    if let Err(e) = super::dispatch::drive(&mut core) {
+        say!("runs: driving after {}'s events: {e:#}", who.label);
+    }
+    core.runs.wake();
+    core.live_changed();
+    Ok(Some((b.acks, b.need, snapshot_wanted)))
+}
+
+/// The commands a reply carries (§10.8): lane order, control first, each
+/// lane in `cmd_seq` order; every control command, then the rest while
+/// they fit the body's bound and the count.
+pub fn fill(mut commands: Vec<WireCommand>, t: &Tuning) -> Vec<WireCommand> {
+    commands.sort_by_key(|c| (c.lane, c.cmd_seq));
+    let budget = (t.max_body_bytes as usize).saturating_sub(t.max_event_bytes as usize);
+    let mut used = 0usize;
+    let mut out = Vec::new();
+    let mut full: Vec<Lane> = Vec::new();
+    for c in commands {
+        let size = serde_json::to_vec(&c).map(|v| v.len()).unwrap_or(0);
+        let control = c.lane == Lane::Control;
+        // A lane stops at the first command that doesn't fit, so one
+        // attempt's commands never go out of order (M2-A r1).
+        if !control && (full.contains(&c.lane) || used + size > budget || out.len() >= t.max_events as usize) {
+            full.push(c.lane);
+            continue;
+        }
+        used += size;
+        out.push(c);
+    }
+    out
+}
+
+// ---- blobs (§10.1) ----------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct BlobQuery {
+    attempt: String,
+    #[serde(default)]
+    purpose: Option<String>,
+}
+
+fn attempt_of(s: &str) -> Option<AttemptRef> {
+    let (run, n) = s.rsplit_once('.')?;
+    Some(AttemptRef { run: crate::execution::ids::RunId::parse(run).ok()?, n: n.parse().ok()? })
+}
+
+/// `GET /worker/v1/blobs/{digest}?attempt=<run>.<n>`: the bytes, only for an
+/// input or bundle that attempt's Prepare named, to its own worker.
+async fn blob_get(
+    State(shared): State<Shared>,
+    Extension(who): Extension<Authed>,
+    Extension(named): Extension<BodyHash>,
+    Path(digest): Path<String>,
+    Query(q): Query<BlobQuery>,
+) -> Response {
+    if let Err(r) = body_ok(&named, b"") {
+        return r;
+    }
+    let not_found = || error(api_error(ErrorCode::NotFound, "There's no such input for this attempt."));
+    let (Ok(d), Some(a)) = (Digest::parse(&digest), attempt_of(&q.attempt)) else { return not_found() };
+    let core = shared.lock();
+    let c = core.store.conn();
+    let Ok(Some(row)) = cs::attempt(c, a) else { return not_found() };
+    if row.worker_id != Some(who.worker) {
+        return not_found();
+    }
+    let named = cs::outbox_of(c, a).unwrap_or_default().into_iter().any(|cmd| match &cmd.body {
+        Command::Prepare(p) => p.inputs.iter().any(|i| i.digest == d) || matches!(&p.source, Some(crate::execution::workspace::CodeSource::Bundle { digest, .. }) if *digest == d),
+        _ => false,
+    });
+    if !named {
+        return not_found();
+    }
+    match core.store.blob(d.hex()) {
+        Ok(Some(bytes)) => (StatusCode::OK, [(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response(),
+        _ => not_found(),
+    }
+}
+
+/// `PUT /worker/v1/blobs/{digest}?attempt=<run>.<n>&purpose=<p>`: 201 once
+/// the bytes hash to the digest, for its own attempt; at most 25 MiB.
+async fn blob_put(
+    State(shared): State<Shared>,
+    Extension(who): Extension<Authed>,
+    Extension(named): Extension<BodyHash>,
+    Path(digest): Path<String>,
+    Query(q): Query<BlobQuery>,
+    body: Bytes,
+) -> Response {
+    if let Err(r) = body_ok(&named, &body) {
+        return r;
+    }
+    let Ok(d) = Digest::parse(&digest) else { return error(api_error(ErrorCode::Malformed, "That isn't a digest.")) };
+    if Digest::of(&body) != d {
+        return error(api_error(ErrorCode::Malformed, "The bytes don't hash to that digest."));
+    }
+    if !q.purpose.as_deref().is_some_and(|p| matches!(p, "receipt" | "artifact" | "return_bundle")) {
+        return error(api_error(ErrorCode::Malformed, "A blob's purpose is receipt, artifact or return_bundle."));
+    }
+    let Some(a) = attempt_of(&q.attempt) else { return error(api_error(ErrorCode::Malformed, "attempt is <run>.<n>.")) };
+    let mut core = shared.lock();
+    // Only for a live attempt the worker holds, within its quota (Sec-4).
+    let ok = cs::attempt(core.store.conn(), a).ok().flatten().is_some_and(|row| row.worker_id == Some(who.worker) && row.phase != AttemptPhase::Ended);
+    if !ok {
+        return error(api_error(ErrorCode::NotFound, "There's no such live attempt on this worker."));
+    }
+    let known = core.store.blob(d.hex()).ok().flatten().is_some();
+    if !known && !core.workers.put(a, body.len() as u64) {
+        return error(api_error(ErrorCode::Forbidden, format!("This attempt has put its {PUT_MAX} blobs, or {} MiB, already.", PUT_BYTES >> 20)));
+    }
+    let at = crate::time::now_ms();
+    match core.store.put_blob(d.hex(), &body, &at) {
+        Ok(()) => (StatusCode::CREATED, axum::Json(json!({ "digest": d }))).into_response(),
+        Err(e) => error(unavailable("keeping a blob", &e)),
+    }
+}
+
+// ---- freshness (§10.8) ------------------------------------------------------------------
+
+/// The sweep, supervised in `serve`: a remote worker not heard from for
+/// `stale_after` has its live attempts' observation made `unreachable`
+/// (D2: a sleeping laptop stays in phase). Its next exchange makes them
+/// current again.
+pub async fn run(shared: Shared) {
+    loop {
+        if let Err(e) = sweep(&shared) {
+            say!("workers: the freshness sweep: {e:#}");
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+/// One freshness pass. Returns the workers it found unreachable now.
+pub fn sweep(shared: &Shared) -> Result<Vec<WorkerId>> {
+    let stale = Duration::from_millis(u64::from(Tuning::default().stale_after_ms));
+    sweep_after(shared, stale)
+}
+
+pub fn sweep_after(shared: &Shared, stale: Duration) -> Result<Vec<WorkerId>> {
+    let mut core = shared.lock();
+    let links = core.workers.clone();
+    let hosts: Vec<WorkerId> = {
+        let c = core.store.conn();
+        let mut st = c.prepare("SELECT worker_id FROM exec_workers WHERE kind = 'host' AND state <> 'revoked'")?;
+        st.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?.iter().filter_map(|w| WorkerId::parse(w).ok()).collect()
+    };
+    let mut out = Vec::new();
+    for w in hosts {
+        if links.since(w) < stale {
+            continue;
+        }
+        out.push(w);
+        if !lock(&links.0.unreachable).insert(w) {
+            continue;
+        }
+        let at = crate::time::now_ms();
+        let n = core.store.write(|tx| {
+            Ok(tx.conn().execute(
+                "UPDATE exec_attempts SET obs_quality = 'unreachable', obs_reason = 'unreachable', obs_at = ?2 WHERE worker_id = ?1 AND phase <> 'ended' AND obs_quality <> 'unreachable'",
+                params![w.hex(), at],
+            )?)
+        })?;
+        say!("workers: {} hasn't exchanged for {} s: its {n} live attempt(s) are unreachable", w.short(), stale.as_secs());
+        if n > 0 {
+            core.live_changed();
+        }
+    }
+    Ok(out)
+}
+
+/// A27's stop proof for a remote attempt's pane (M2-A r1, Proto-B2): only
+/// its worker shows it gone. Its own `Stopped {process_gone}` or `Ended`
+/// for the attempt, kept even when refused; or its fresh, complete
+/// inventory with neither the binding's pane nor the attempt's launch.
+/// Never this Mac's mirror.
+///
+/// The inventory's proof lives in this control plane's memory: it doesn't
+/// survive a restart, so after one only the worker's events (or its next
+/// full inventory) prove it. That's conservative: an absence is never
+/// taken for longer than it was seen (M2-A r2, N9).
+pub fn shown_gone_by_worker(core: &crate::hub::Core, a: &cs::AttemptRow, b: &cs::BindingRow) -> bool {
+    let Some(w) = a.worker_id else { return false };
+    let c = core.store.conn();
+    let me = a.attempt_ref();
+    // Only events it kept, whose bytes are JSON: a conflict's or a
+    // refusal's row keeps none (N9).
+    let said: bool = c
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM exec_events WHERE principal = ?1 AND stream = ?2 AND disposition NOT IN ('conflict', 'refused')
+               AND CASE WHEN json_valid(bytes) THEN json_extract(bytes, '$.type') = 'ended'
+                          OR (json_extract(bytes, '$.type') = 'stopped' AND json_extract(bytes, '$.process_gone') = 1) ELSE 0 END)",
+            params![format!("worker:{w}"), admit::stream_key(&Stream::Attempt { attempt: me })],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if said {
+        return true;
+    }
+    // A full inventory only: a delta says what changed, not what's there.
+    let Some(inv) = core.workers.fresh_inventory(w) else { return false };
+    inv.base.is_none()
+        && complete(&inv)
+        && !inv.runtimes.iter().flat_map(|rt| rt.panes.iter()).any(|p| p.binding.is_some_and(|(id, _)| id == b.binding_id) || Some(p.block.as_str()) == b.block.as_deref())
+        && !inv.launches.iter().any(|l| l.attempt == me)
+}
+
+/// A worker's boot, as its Register said it (for tests and status).
+pub fn boot_of(c: &rusqlite::Connection, w: WorkerId) -> Result<Option<BootId>> {
+    let b: Option<String> = c.query_row("SELECT boot_id FROM exec_workers WHERE worker_id = ?1", [w.hex()], |r| r.get(0)).optional()?.flatten();
+    Ok(b.and_then(|b| BootId::parse(&b).ok()))
+}
+
+#[cfg(test)]
+mod fixtures;
+#[cfg(test)]
+mod p03;
+#[cfg(test)]
+mod r2;
+#[cfg(test)]
+mod r3;
+#[cfg(test)]
+mod r4;
+#[cfg(test)]
+pub(crate) mod tests;

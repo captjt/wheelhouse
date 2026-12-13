@@ -142,6 +142,7 @@ pub fn attention(core: &Core, states: &[std::sync::Arc<DocketState>]) -> Vec<Val
         }
     }
     out.extend(quarantined(core, states).into_iter().map(|v| (1, v)));
+    out.extend(quarantined_workers(core).into_iter().map(|v| (1, v)));
     for (key, a) in &core.review.attention {
         let d = crate::review::docket_of(core, key);
         out.push((0, json!({ "docket": d, "title": key, "kind": "review", "text": format!("Review of {key}: {}", a.text), "at": null })));
@@ -167,6 +168,16 @@ fn quarantined(core: &Core, states: &[std::sync::Arc<DocketState>]) -> Vec<Value
     for (r, a) in held {
         let Some(st) = states.iter().find(|s| s.id == r.docket) else { continue };
         let (run, attempt) = (r.alias(), format!("{}.{}", r.alias(), a.n));
+        // V11b: stalled while stopping (its run canceled): its pane closed,
+        // then resolved, or marked lost; a retry would start it again.
+        if a.reason == Some(crate::execution::codes::ReasonCode::Stalled) && r.desired == crate::execution::state::Desired::Cancel && stalled_stopping(core, &r, &a) {
+            out.push(json!({
+                "docket": r.docket, "title": st.title, "kind": "quarantined", "run": r.run_id.hex(), "alias": run, "at": a.updated_at,
+                "text": format!("{attempt} stalled while stopping: close its pane and resolve it, or mark it lost"),
+                "actions": [format!("wh run show {run}"), format!("wh run resolve {run} --as canceled --reason TEXT"), format!("wh run mark-lost {run} --reason TEXT")],
+            }));
+            continue;
+        }
         let text = match a.reason {
             Some(crate::execution::codes::ReasonCode::Stalled) => {
                 let was = if stalled_uncertain(core, &r, &a) { "while uncertain" } else { "starting" };
@@ -178,11 +189,76 @@ fn quarantined(core: &Core, states: &[std::sync::Arc<DocketState>]) -> Vec<Value
             }
         };
         out.push(json!({
-            "docket": r.docket, "title": st.title, "kind": "quarantined", "run": r.run_id.hex(), "text": text, "at": a.updated_at,
+            "docket": r.docket, "title": st.title, "kind": "quarantined", "run": r.run_id.hex(), "alias": run, "text": text, "at": a.updated_at,
             "actions": [format!("wh run show {run}"), format!("wh run retry {run} --supersede"), format!("wh run mark-lost {run} --reason TEXT")],
         }));
     }
     out
+}
+
+/// A quarantined worker waits on its owner (Proto-S8): two machines
+/// registering as one, or two workers driving one Rex. `{docket: null,
+/// kind: "worker", worker, text, actions}`, one per worker, saying why
+/// and that revoking it is the way out.
+fn quarantined_workers(core: &Core) -> Vec<Value> {
+    // Label, worker ID, when it changed, and the latest quarantine's reason.
+    type Row = (String, String, String, Option<String>);
+    let read = || -> anyhow::Result<Vec<Row>> {
+        let c = core.store.conn();
+        let mut st = c.prepare(
+            "SELECT w.label, w.worker_id, w.updated_at,
+                    (SELECT a.reason FROM exec_audit a WHERE a.action = 'quarantine' AND a.subject = 'worker:' || w.worker_id ORDER BY a.rowid DESC LIMIT 1)
+             FROM exec_workers w WHERE w.state = 'quarantined' ORDER BY w.label",
+        )?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    };
+    match read() {
+        Ok(rows) => rows
+            .into_iter()
+            .map(|(label, id, at, why)| {
+                let why = why.unwrap_or_else(|| "contradictory evidence".into());
+                json!({
+                    "docket": null, "title": label, "kind": "worker", "worker": id, "at": at,
+                    "text": format!("Worker {label} is quarantined ({why}): revoke it, then on each machine run wh worker leave --new-key and enroll it on its own"),
+                    "actions": [format!("wh workers revoke {label} --reason TEXT"), "wh worker leave --new-key".to_string()],
+                })
+            })
+            .collect(),
+        Err(e) => {
+            say!("workers: the quarantined workers can't be read: {e:#}");
+            Vec::new()
+        }
+    }
+}
+
+/// Whether a stalled attempt stalled in Stopping (V11b): its A33 entry
+/// says `was: stopping`. Read once per attempt revision, and kept.
+fn stalled_stopping(core: &Core, r: &crate::control::store::RunRow, a: &crate::control::store::AttemptRow) -> bool {
+    type Kept = std::collections::HashMap<crate::execution::ids::AttemptRef, (u64, bool)>;
+    static KEPT: std::sync::OnceLock<std::sync::Mutex<Kept>> = std::sync::OnceLock::new();
+    let me = a.attempt_ref();
+    let kept = KEPT.get_or_init(Default::default);
+    if let Some((rev, was)) = kept.lock().unwrap_or_else(|e| e.into_inner()).get(&me)
+        && *rev == a.revision
+    {
+        return *was;
+    }
+    let run = r.run_id.hex();
+    let was = core.store.entries(&r.docket).ok().is_some_and(|entries| {
+        entries
+            .iter()
+            .rev()
+            .filter_map(|s| s.entry().ok())
+            .find(|e| e.kind == "observed" && e.data["event"] == "quarantined" && e.data["run"] == run.as_str() && e.data["attempt"].as_u64() == Some(a.n as u64))
+            .is_some_and(|e| e.data["was"] == "stopping")
+    });
+    let mut kept = kept.lock().unwrap_or_else(|e| e.into_inner());
+    if kept.len() >= 4096 {
+        kept.clear();
+    }
+    kept.insert(me, (a.revision, was));
+    was
 }
 
 /// Whether a stalled attempt was uncertain when it stalled (A33 leaves
@@ -258,6 +334,18 @@ mod tests {
     /// with its three actions, in `wh attention`'s list and the Inbox's;
     /// it says it stalled while uncertain, or starting; it's gone once the
     /// attempt is marked lost.
+    /// Review m1-d1 r3a (M2-E's line 3): a quarantined run's attention
+    /// item carries its alias beside its ID, so the web and the phone show
+    /// it with no second read.
+    #[test]
+    fn r4_a_quarantined_runs_attention_item_names_its_alias() {
+        let mut c = crate::control::admit::tests::core();
+        let (acc, _) = crate::control::api::tests::quarantined(&mut c, "d799ea38df6c4621924c0e6580551bf0", "block:136");
+        let states = c.store.states().unwrap();
+        let item = attention(&c, &states).into_iter().find(|a| a["kind"] == "quarantined").unwrap();
+        assert_eq!((item["run"].as_str(), item["alias"].as_str()), (Some(acc.run.hex().as_str()), Some(acc.alias.as_str())));
+    }
+
     #[test]
     fn a_quarantined_attempt_needs_its_owner() {
         use crate::control::admit::tests::{core, registered};

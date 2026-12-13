@@ -66,6 +66,13 @@ pub struct Facts {
     pub settled: bool,
     /// Its create call is in flight on this boot (C5).
     pub in_flight: bool,
+    /// With no block of its own, a pane by its name (`session_label/label`)
+    /// that no other launch made: Rex made it, and its wrapper says nothing
+    /// (R2-4).
+    pub labelled: Option<PaneView>,
+    /// V13c: its name isn't its own to go by: two panes carry it, or
+    /// another create in flight is using it. Doubt: acted on neither way.
+    pub ambiguous: bool,
 }
 
 /// What a launch comes to.
@@ -95,6 +102,10 @@ pub enum Step {
     /// A fenced launch that never ran: close with proof, then `Stopped
     /// {never_started}` (A21, C2).
     StopFenced { close: bool },
+    /// V13a: a fenced launch that ran, its cancel asking to close its pane,
+    /// and its pane still there: close it again. The tracker ends its
+    /// attempt (A19t) once it's gone.
+    CloseRan,
 }
 
 /// §8.6's table, row by row, for one launch that isn't void.
@@ -113,6 +124,14 @@ pub fn judge(l: &Launch, f: &Facts, pass: Pass) -> Step {
     if f.in_flight {
         return Step::Keep(None);
     }
+    // V13a: a cancel is a standing order. A fenced launch that ran, whose
+    // cancel asked to close its pane, has it closed again while it's there.
+    if l.fenced && l.ran() && l.close_fenced {
+        return match &f.pane {
+            Seen::Here(_) => Step::CloseRan,
+            _ => Step::Keep(None),
+        };
+    }
     // C2: a fenced launch that never ran ends one way only: its pane closed
     // with proof, then `Stopped {never_started}` (A21), retried each pass.
     // Never `WrapperGone` or `NotAdmitted`: neither has an edge from Stopping.
@@ -121,8 +140,16 @@ pub fn judge(l: &Launch, f: &Facts, pass: Pass) -> Step {
             (Some(_), _) => Step::StopFenced { close: !gone },
             // Created after all, by its wrapper's record: identify it first.
             (None, Some(p)) => Step::Created(p.clone()),
-            // Never made: nothing to close, once Rex is read in full.
-            (None, None) if f.complete && !matches!(l.create, CreateOutcome::Pending) => Step::StopFenced { close: false },
+            // V13c: a name that isn't its own to go by moves nothing.
+            (None, None) if f.ambiguous => Step::Keep(Some(Evidence::Doubt)),
+            // Made by the name it was given, its wrapper saying nothing (a
+            // reply lost, an earlier boot's create): identify it, then the
+            // next pass closes it with proof (R2-4).
+            (None, None) if f.complete && f.labelled.is_some() => Step::Created(f.labelled.clone().expect("checked")),
+            // Never made: nothing to close, once Rex is read in full and the
+            // absence held (a full pass judges at once). A create no boot is
+            // waiting on any more (C5) is judged so too.
+            (None, None) if f.complete && (pass.full() || f.settled) => Step::StopFenced { close: false },
             (None, None) => Step::Keep(Some(Evidence::Doubt)),
         };
     }
@@ -266,10 +293,27 @@ impl Worker {
         let register_late = l.registered.is_none()
             && matches!(l.create, CreateOutcome::Created { .. })
             && self.mem(|m| *m.created_at.entry(key).or_insert(now)).elapsed() > self.settings.register_deadline;
+        let (labelled, ambiguous) = match (l.block(), l.label.as_deref()) {
+            (None, Some(name)) => {
+                let named: Vec<&PaneView> = panes.iter().filter(|p| format!("{}/{}", p.session_label, p.label) == name).collect();
+                let bare = name.split_once('/').map_or(name, |(_, l)| l);
+                let in_flight = self.mem(|m| m.names.iter().any(|(k, n)| *k != key && n == bare));
+                let ours: Vec<&PaneView> = named.iter().copied().filter(|p| !self.partition.contains(&p.block) && !p.records.iter().any(|r| r.is_wrapper())).collect();
+                match ours.as_slice() {
+                    _ if named.len() > 1 || in_flight => (None, true),
+                    [one] => (Some((*one).clone()), false),
+                    _ => (None, false),
+                }
+            }
+            _ => (None, false),
+        };
         let bad = match &pane {
             Seen::Here(p) => l.registered.as_ref().is_some_and(|r| !p.runs(&self.settings.wrapper_name(), r.pid)) && !l.consumed(),
             Seen::Gone => true,
-            Seen::Unknown => false,
+            // A fenced launch with no pane known, none by its record or its
+            // name: absent only once that holds for the grace, as the
+            // mirror can show a new pane a read late (R2-4).
+            Seen::Unknown => l.fenced && l.block().is_none() && record.is_none() && labelled.is_none() && !ambiguous,
         };
         let settled = self.mem(|m| {
             if bad {
@@ -280,20 +324,26 @@ impl Worker {
             }
         });
         let in_flight = self.mem(|m| m.names.contains_key(&key));
-        Facts { pane, record, complete, wrapper: self.settings.wrapper_name(), boot: self.boot, now_mono: self.mono_ms(), register_late, settled, in_flight }
+        Facts { ambiguous, pane, record, complete, wrapper: self.settings.wrapper_name(), boot: self.boot, now_mono: self.mono_ms(), register_late, settled, in_flight, labelled }
     }
 
     /// One pass over the launches that haven't ended. Returns what it found
     /// for each attempt it judged.
     pub async fn sweep(&self, pass: Pass) -> Vec<(ControlId, AttemptRef, Option<Evidence>)> {
-        let out = self.sweep_inner(pass).await;
+        self.sweep_for(None, pass).await
+    }
+
+    /// `sweep`, of one control plane's launches only (an Inspect of the
+    /// whole inventory, M2-B r1 N2), or of every one.
+    pub async fn sweep_for(&self, only: Option<ControlId>, pass: Pass) -> Vec<(ControlId, AttemptRef, Option<Evidence>)> {
+        let out = self.sweep_inner(only, pass).await;
         if pass == Pass::Boot {
             self.set_booted();
         }
         out
     }
 
-    async fn sweep_inner(&self, pass: Pass) -> Vec<(ControlId, AttemptRef, Option<Evidence>)> {
+    async fn sweep_inner(&self, only: Option<ControlId>, pass: Pass) -> Vec<(ControlId, AttemptRef, Option<Evidence>)> {
         let launches = match self.read(super::open_launches) {
             Ok(l) => l,
             Err(e) => {
@@ -301,6 +351,10 @@ impl Worker {
                 return vec![];
             }
         };
+        // B6: each open launch's block held for its control plane, and a
+        // remote one let go once its end is acknowledged.
+        self.refresh_partition(&launches);
+        let launches: Vec<Launch> = launches.into_iter().filter(|l| only.is_none_or(|c| l.control == c)).collect();
         if launches.is_empty() {
             return vec![];
         }
@@ -326,6 +380,12 @@ impl Worker {
 
     async fn settle_launch(&self, l: &Launch, panes: &[PaneView], complete: bool, pass: Pass) -> Option<Evidence> {
         let f = self.facts(l, panes, complete);
+        // A remote attempt whose agent ran ends by its worker's events (B1).
+        match self.settle_remote(l, &f, pass.full()).await {
+            Ok(Some(ev)) => return ev,
+            Ok(None) => {}
+            Err(e) => say!("worker: settling {}: {e:#}", l.attempt),
+        }
         let step = judge(l, &f, pass);
         let r = self.act(l, &f, step).await;
         match r {
@@ -362,7 +422,7 @@ impl Worker {
                     t.set_create(l.binding, l.spawn, &created)?;
                     t.event(l.control, &stream, Lane::Run, &EventBody::Bound { binding })
                 })?;
-                self.partition.insert(&p.block);
+                self.hold_block(l.control, l.attempt, &p.block);
                 self.made(&p.block);
                 self.mem(|m| m.created_at.insert((l.binding, l.spawn), Instant::now()));
                 self.events.notify_waiters();
@@ -444,6 +504,14 @@ impl Worker {
                 self.end_unstarted(l, false).await?;
                 Ok(Some(Evidence::Unstarted))
             }
+            Step::CloseRan => {
+                if let (Some(block), Some(session)) = (l.block(), l.session())
+                    && let Err(e) = self.rex.close(session, block).await
+                {
+                    say!("worker: {}'s pane {block} didn't close again: {e:#}", l.attempt);
+                }
+                Ok(None)
+            }
         }
     }
 
@@ -485,7 +553,7 @@ impl Worker {
             t.event(l.control, &Stream::Attempt { attempt: l.attempt }, Lane::Control, &EventBody::WrapperGone { binding: l.binding, reason })
         })?;
         if let Some(b) = l.block() {
-            self.partition.remove(b);
+            self.release_block(l.control, b);
         }
         self.mem(|m| m.unproven.remove(&(l.binding, l.spawn)));
         self.events.notify_waiters();

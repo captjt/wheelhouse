@@ -28,6 +28,16 @@ pub trait ControlLink: Send + Sync {
     fn enrollment(&self) -> EnrollmentGen {
         1
     }
+    /// The worker ID this control plane knows the worker by: a remote one
+    /// gave it at enrollment (§10.3); the embedded one knows the journal's.
+    fn worker(&self) -> Option<crate::execution::ids::WorkerId> {
+        None
+    }
+    /// Over the network (M2-A): events packed to §10.8's limits, the
+    /// inventory sent as deltas, the heartbeat jittered.
+    fn remote(&self) -> bool {
+        false
+    }
     fn register(&self, r: Register) -> BoxFut<'_, Result<Welcome>>;
     /// Answers at once with what's there, or waits up to `wait_ms` for a
     /// command. A newer exchange supersedes a waiting one (S4).
@@ -50,10 +60,8 @@ impl Worker {
         })?;
         let panes = self.observe.panes();
         let mut seen = Vec::new();
-        let mut managed = std::collections::BTreeSet::new();
         for l in &launches {
             let Some(b) = l.block() else { continue };
-            managed.insert(b.to_string());
             if let Some(p) = panes.iter().find(|p| p.block == b) {
                 let state = p.records.iter().find(|r| r.is_root()).map(|r| r.state.clone());
                 seen.push(PaneSeen {
@@ -67,7 +75,11 @@ impl Worker {
                 });
             }
         }
-        let unmanaged = panes.iter().filter(|p| !managed.contains(&p.block) && p.records.iter().any(|r| !r.is_wrapper())).count() as u32;
+        // Capacity is this Mac's, across every control plane (S9): the
+        // other link's attempts are charged here too, never "unmanaged".
+        let unmanaged = self.unmanaged_agents(&panes)?;
+        let held = self.read(|t| t.slots_held())?;
+        let free = u64::from(self.settings.slots).saturating_sub(held + u64::from(unmanaged));
         let ids = self.rex.ids();
         let coverage = match self.observe.coverage() {
             crate::mirror::Coverage::Complete => crate::execution::wire::Coverage::Complete,
@@ -80,8 +92,21 @@ impl Worker {
             runtimes: vec![RuntimeInventory { instance: ids.instance, boot: ids.boot, coverage, panes: seen, unmanaged }],
             reservations,
             launches: launches.iter().map(|l| l.view()).collect(),
-            capacity: CapacityNow { slots_free: u32::MAX, slots_total: u32::MAX, unmanaged_agents: unmanaged, disk_free_mb: 0, draining: self.mem(|m| m.draining) },
+            capacity: CapacityNow {
+                slots_free: u32::try_from(free).unwrap_or(u32::MAX),
+                slots_total: self.settings.slots,
+                unmanaged_agents: unmanaged,
+                disk_free_mb: 0,
+                draining: self.draining_for(control),
+            },
         })
+    }
+
+    /// Agents in this Mac's Rex that no launch of any control plane holds:
+    /// what a person started by hand. They take slots too (§10.6's Offer).
+    pub fn unmanaged_agents(&self, panes: &[super::observe::PaneView]) -> Result<u32> {
+        let managed: std::collections::BTreeSet<String> = self.read(|t| Ok(super::open_launches(t)?.into_iter().filter_map(|l| l.block().map(str::to_string)).collect()))?;
+        Ok(panes.iter().filter(|p| !managed.contains(&p.block) && !self.partition.contains(&p.block) && p.is_agent()).count() as u32)
     }
 
     /// What this worker can do (§3.6): its Rex, the exec-gated activation
@@ -99,7 +124,7 @@ impl Worker {
             agents: vec![agent(AgentApp::ClaudeCode), agent(AgentApp::Codex), agent(AgentApp::Agy), agent(AgentApp::Pi)],
             tools: Default::default(),
             workspace: WorkspaceCaps { folder: true, modes: Default::default(), local_clone: false, bundles: false },
-            limits: Limits { slots: u32::MAX, disk_free_mb: 0, max_bundle_mb: 0 },
+            limits: Limits { slots: self.settings.slots, disk_free_mb: 0, max_bundle_mb: 0 },
             ephemeral: false,
         }
     }
@@ -112,7 +137,7 @@ impl Worker {
             minor_min: 0,
             minor_max: crate::execution::wire::PROTOCOL_MINOR,
             control,
-            principal: Principal::Worker { worker: self.worker, enrollment: link.enrollment() },
+            principal: Principal::Worker { worker: link.worker().unwrap_or(self.worker), enrollment: link.enrollment() },
             boot: self.boot,
             capabilities: Some(self.capabilities()),
             pools: vec![],
@@ -133,18 +158,23 @@ impl Worker {
                     self.reconcile_one(control, v.attempt).await;
                 }
                 Verdict::Void => {
-                    self.tx(|t| {
-                        if let Some(r) = t.reservation_of(control, v.attempt)?
-                            && matches!(r.state, ReservationState::Held | ReservationState::Preparing)
-                        {
+                    let launched = self.tx(|t| match t.reservation_of(control, v.attempt)? {
+                        Some(r) if matches!(r.state, ReservationState::Held | ReservationState::Preparing) => {
                             t.set_reservation(r.offer, ReservationState::Void)?;
+                            Ok(false)
                         }
-                        Ok(())
+                        Some(r) => Ok(r.state == ReservationState::Launched),
+                        None => Ok(false),
                     })?;
+                    // Void lets go of what never launched; a launched one
+                    // isn't touched by it, and that's said (M2-A r1, Proto-S1).
+                    if launched {
+                        say!("worker: {} said void for {}, which launched here: kept until a stop or its end", control.short(), v.attempt);
+                    }
                 }
                 Verdict::Stop => {
                     let launches = self.tx(|t| {
-                        t.fence(control, v.attempt)?;
+                        t.fence_with(control, v.attempt, true)?;
                         t.launches_of(control, v.attempt)
                     })?;
                     // As a Cancel with its pane closed (C1).
@@ -201,19 +231,41 @@ impl Worker {
         let welcome = link.register(self.register_message(link.as_ref())?).await?;
         self.welcome(control, &welcome).await?;
         let header: Header = welcome.header.clone();
+        let mut out = Outgoing::default();
         loop {
             // A new event supersedes a waiting exchange (S4). Listened for
             // before the journal is read, so an event another task journals
             // in between wakes it, rather than waiting out the exchange.
             let (notified, events) = self.unacked_and_listening(control)?;
             let ack_commands = self.journal(|j| j.commands_acked(control))?;
+            let (events, inventory, wait_ms) =
+                if link.remote() { self.outgoing(control, events, &welcome.tuning, &mut out).await? } else { (events, None, welcome.tuning.max_wait_ms) };
             let idle = events.is_empty();
-            let req = ExchangeRequest { header: header.clone(), ack_commands, events, inventory: None, wait_ms: if idle { welcome.tuning.max_wait_ms } else { 0 } };
+            let sent = events.len();
+            let first = events.first().map(|e| e.stream.clone());
+            let req = ExchangeRequest { header: header.clone(), ack_commands, events, inventory, wait_ms: if idle { wait_ms } else { 0 } };
             let reply = tokio::select! {
-                r = link.exchange(req) => Some(r?),
+                r = link.exchange(req) => Some(r),
                 _ = notified, if idle => None,
             };
             let Some(reply) = reply else { continue };
+            // A body the control plane takes as too large (413): half as
+            // many events next time; one alone is refused here, and its
+            // stream reported, never sent again (M2-A r1, Proto-S5).
+            // Only a signed 413 (V14e); one with no events in it backs off
+            // as any failure does, never retried at once (M2-A r2).
+            let reply = match reply {
+                Err(e) if link.remote() && sent > 0 && e.downcast_ref::<super::remote::Refused>().is_some_and(|r| r.too_large()) => {
+                    match (sent, first) {
+                        (1, Some(stream)) => self.refuse_stream(control, &stream, &mut out),
+                        _ => out.limit = Some((sent / 2).max(1)),
+                    }
+                    continue;
+                }
+                r => r?,
+            };
+            out.limit = None;
+            out.snapshot |= reply.snapshot_wanted;
             self.journal(|j| j.ack(control, &reply.acks))?;
             let mut commands = reply.commands;
             commands.sort_by_key(|c| c.cmd_seq);
@@ -224,6 +276,128 @@ impl Worker {
             }
         }
     }
+}
+
+/// What a remote link sends next, beyond the journal's events (§10.4
+/// step 4, §10.8): the inventory's revision and what it last sent, and
+/// the events it sent last time.
+#[derive(Default)]
+struct Outgoing {
+    revision: u64,
+    last: Option<String>,
+    /// The control plane asked for a snapshot (`snapshot_wanted`).
+    snapshot: bool,
+    sent: Vec<(String, u64)>,
+    /// After a 413: at most this many events next time.
+    limit: Option<usize>,
+    /// Streams with an event too large to ever send (refused here).
+    refused: std::collections::BTreeSet<String>,
+}
+
+impl Worker {
+    /// A remote exchange's events, inventory and wait (§10.8): events to the
+    /// limits, in the journal's lane order (an event over the size limit is
+    /// never sent: it's said once, and its stream waits); the inventory as
+    /// a delta on the revision sent last when it changed, or a snapshot
+    /// when one was asked for; the wait jittered by up to 2 s. The same
+    /// events sent again with no ack between wait half a second first.
+    async fn outgoing(
+        &self,
+        control: ControlId,
+        events: Vec<crate::execution::wire::WireEvent>,
+        t: &crate::execution::wire::Tuning,
+        o: &mut Outgoing,
+    ) -> Result<(Vec<crate::execution::wire::WireEvent>, Option<Inventory>, u32)> {
+        if o.revision == 0 {
+            // Register sent revision 1, in full.
+            o.revision = 1;
+            o.last = Some(Self::inventory_key(&self.inventory(control)?));
+        }
+        let now = self.inventory(control)?;
+        let key = Self::inventory_key(&now);
+        let inventory = if o.snapshot || o.last.as_deref() != Some(key.as_str()) {
+            let base = if o.snapshot { None } else { Some(o.revision) };
+            o.revision += 1;
+            o.snapshot = false;
+            o.last = Some(key);
+            Some(Inventory { revision: o.revision, base, ..now })
+        } else {
+            None
+        };
+        // The inventory's own bytes come out of the body's room.
+        let room = serde_json::to_vec(&inventory).map(|v| v.len()).unwrap_or(0) + 4096;
+        let events: Vec<_> = events.into_iter().filter(|e| !o.refused.contains(&super::journal::stream_name(&e.stream))).collect();
+        for e in events.iter().filter(|e| e.bytes.len() > t.max_event_bytes as usize) {
+            let name = super::journal::stream_name(&e.stream);
+            if o.refused.insert(name.clone()) {
+                say!("worker: event {} of {name} is {} bytes, over the limit: it isn't sent, and its stream waits", e.seq, e.bytes.len());
+                self.refused_stream(control, &name);
+            }
+        }
+        let mut events = pack_within(events, t, room);
+        if let Some(n) = o.limit {
+            events.truncate(n);
+        }
+        let sent: Vec<(String, u64)> = events.iter().map(|e| (super::journal::stream_name(&e.stream), e.seq)).collect();
+        if !sent.is_empty() && sent == o.sent {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+        o.sent = sent;
+        let jitter = (crate::record::keys::random32()[0] as u32 * 2000 / 255).min(t.max_wait_ms);
+        Ok((events, inventory, t.max_wait_ms - jitter))
+    }
+
+    /// An event the control plane won't take even alone (413): its stream
+    /// is refused here and reported in `wh worker status`, never resent.
+    fn refuse_stream(&self, control: ControlId, stream: &crate::execution::wire::Stream, o: &mut Outgoing) {
+        let name = super::journal::stream_name(stream);
+        say!("worker: {} refused an event of {name} as too large even alone: the stream isn't sent again", control.short());
+        o.refused.insert(name.clone());
+        self.refused_stream(control, &name);
+    }
+
+    /// What an inventory says, without its revision: whether it changed.
+    fn inventory_key(i: &Inventory) -> String {
+        let mut v = serde_json::to_value(i).unwrap_or_default();
+        v["revision"] = serde_json::Value::Null;
+        v["base"] = serde_json::Value::Null;
+        v.to_string()
+    }
+}
+
+/// Events to §10.8's limits: at most `max_events`, each at most
+/// `max_event_bytes`, the body under `max_body_bytes`. A stream stops at
+/// the first event that doesn't fit, so nothing after a hole is sent.
+pub fn pack(events: Vec<crate::execution::wire::WireEvent>, t: &crate::execution::wire::Tuning) -> Vec<crate::execution::wire::WireEvent> {
+    pack_within(events, t, 4096)
+}
+
+/// `pack`, leaving `room` bytes of the body for the rest of the request.
+/// Each event is measured as it's sent: its JSON, escapes and all (M2-A
+/// r1, Proto-S5). One over `max_event_bytes` isn't packed, and stops its
+/// stream; the caller says so.
+pub fn pack_within(events: Vec<crate::execution::wire::WireEvent>, t: &crate::execution::wire::Tuning, room: usize) -> Vec<crate::execution::wire::WireEvent> {
+    let budget = (t.max_body_bytes as usize).saturating_sub(room);
+    let mut used = 0usize;
+    let mut stopped: Vec<crate::execution::wire::Stream> = Vec::new();
+    let mut out = Vec::new();
+    for e in events {
+        if stopped.contains(&e.stream) {
+            continue;
+        }
+        if e.bytes.len() > t.max_event_bytes as usize {
+            stopped.push(e.stream.clone());
+            continue;
+        }
+        let size = serde_json::to_vec(&e).map(|v| v.len()).unwrap_or(usize::MAX) + 1;
+        if out.len() >= t.max_events as usize || used.saturating_add(size) > budget {
+            stopped.push(e.stream.clone());
+            continue;
+        }
+        used += size;
+        out.push(e);
+    }
+    out
 }
 
 #[cfg(test)]

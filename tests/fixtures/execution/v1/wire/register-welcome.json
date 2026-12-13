@@ -236,5 +236,8 @@
       "obs_quality": "current"
     },
     "worker_resends": "event 6 of the attempt stream (written 6, acked 5)"
+  },
+  "headers": {
+    "x-wh-control-sig": "b+xXzsnDgLi+/81/F0MYUo+OrLFMlxy6QwBwsOdGDU+Uu2KKi5Bt1xTgPuBdxrLW/CQUTPZs+Tvhr3ExN1ydCA=="
   }
 }

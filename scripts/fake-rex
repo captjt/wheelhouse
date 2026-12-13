@@ -8,7 +8,9 @@
 # and the worktree's files. What's pasted into a pane goes in "pasted", the
 # keys pressed in "keys", and the panes shown in "focused"; pressing 1 or
 # escape answers a blocked agent, which goes idle, and Enter is a quick turn
-# (its status is reported again, now). (From rex-inbox's.)
+# (its status is reported again, now). "drop_keys_reply": true presses the
+# keys and then loses the reply, as a connection that drops after the
+# request went in. (From rex-inbox's.)
 #
 # The world is JSON: {"sessions": [{"session_id", "label", "windows": [{"window_id",
 # "label", "blocks": [{"block_id", "label", "cwd", "process", "records": [...]}]}]}],
@@ -166,7 +168,9 @@ monitor() { # session block pid tty
       return
     fi
     if kill -0 "$pid" 2>/dev/null; then
-      name=$(ps -o comm= -p "$pid" 2>/dev/null | sed 's#.*/##')
+      # The program can end between the two looks: ps then fails, and with
+      # set -e that would end this monitor, leaving the pane as it was.
+      name=$(ps -o comm= -p "$pid" 2>/dev/null | sed 's#.*/##' || true)
       [ -n "$name" ] || name=$last
     else
       name=""
@@ -510,9 +514,10 @@ case "${1:-}" in
       close)
         # block close -s SESSION BLOCK: the pane goes, and an empty window
         # with it; a program it really runs is ended, as Rex hangs it up.
-        # The next "fail_close" closes fail, the pane staying.
-        if [ "$(q '$w.fail_close // 0')" != 0 ]; then
-          edit '.fail_close -= 1'
+        # The next "fail_close" closes fail, the pane staying. Two closes at
+        # once may both fail on its last one; it never goes below zero.
+        if [ "$(q '($w.fail_close // 0) > 0')" = true ]; then
+          edit '.fail_close |= (if (. // 0) > 0 then . - 1 else 0 end)'
           echo "Error: block close: the pane didn't close" >&2
           exit 1
         fi
@@ -572,6 +577,10 @@ case "${1:-}" in
         elif $k == ["enter"] then
           (.sessions[].windows[].blocks[] | select(.block_id == $b) | .records) |= map(.updated_at = $at)
         else . end' --arg b "$b" --argjson k "$keys" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    if [ "$(q '$w.drop_keys_reply // false')" = true ]; then
+      echo 'Error: stream response "control-1" failed: connection lost' >&2
+      exit 1
+    fi
     echo '{}'
     ;;
   focus)

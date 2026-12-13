@@ -161,7 +161,29 @@ pub fn redact_secrets(input: &str) -> String {
     let mut s = redact_url_userinfo(input);
     s = redact_auth_headers(&s);
     s = redact_kv_secrets(&s);
-    redact_long_tokens(&s)
+    s = redact_long_tokens(&s);
+    redact_fleet_secrets(&s)
+}
+
+/// Fleet v2's own secrets, wherever they are (docs/fleet-v2.md §10.2): an
+/// invite code (`whinv1_`), a run token (`whrun1_`) and a sandbox
+/// credential (`whsbx1.`), each to the end of its token.
+pub const FLEET_SECRET_PREFIXES: [&str; 3] = ["whinv1_", "whrun1_", "whsbx1."];
+
+fn redact_fleet_secrets(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    loop {
+        let next = FLEET_SECRET_PREFIXES.iter().filter_map(|p| rest.find(p)).min();
+        let Some(at) = next else { break };
+        out.push_str(&rest[..at]);
+        out.push_str("[redacted]");
+        let after = &rest[at..];
+        let end = after.find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '='))).unwrap_or(after.len());
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn redact_url_userinfo(input: &str) -> String {
@@ -961,6 +983,24 @@ mod tests {
     fn default_spawn_kind_is_rex_when_installed_else_herdr() {
         assert_eq!(default_spawn_kind_with(true), Kind::Rex);
         assert_eq!(default_spawn_kind_with(false), Kind::Herdr);
+    }
+
+    #[test]
+    fn redact_secrets_strips_fleet_v2_secrets() {
+        let code = "whinv1_9n2kQf0aZbXc7Lm3Rt5Vw8Yp1Ds4Gh6Jk0Uq2Ei9Oa.9f2c41ab0d3e5f71";
+        let cases = [
+            (format!("wh worker enroll --code {code} --server https://studio"), "wh worker enroll --code [redacted] --server https://studio".to_string()),
+            ("token whrun1_abcDEF123-_xyz in a log".to_string(), "token [redacted] in a log".to_string()),
+            ("Authorization: Bearer whsbx1.eyJ2IjoxfQ.c2ln".to_string(), "Authorization: Bearer [redacted]".to_string()),
+            (format!("{{\"code\":\"{code}\"}}"), "{\"code\":\"[redacted]\"}".to_string()),
+        ];
+        for (raw, want) in cases {
+            let red = redact_secrets(&raw);
+            assert_eq!(red, want, "from {raw:?}");
+            for p in FLEET_SECRET_PREFIXES {
+                assert!(!red.contains(p), "{p} leaked in {red:?}");
+            }
+        }
     }
 
     #[test]

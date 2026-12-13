@@ -14,7 +14,7 @@
 //! this boot.
 
 use anyhow::Result;
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -78,6 +78,19 @@ pub struct Sweep {
     boot: Instant,
     pass: Pass,
     seen: HashMap<AttemptRef, Seen>,
+    /// The Inspect each remote attempt's pass sent, at the phase and
+    /// revision it was sent for (Open 3).
+    inspects: HashMap<AttemptRef, Inspected>,
+}
+
+/// A remote attempt's pass, sent: its `Inspect`, by its place in its
+/// worker's outbox.
+#[derive(Clone, Debug)]
+struct Inspected {
+    phase: AttemptPhase,
+    revision: u64,
+    principal: String,
+    cmd_seq: u64,
 }
 
 /// An attempt in Starting or Unknown as the sweep last saw it.
@@ -120,11 +133,13 @@ pub struct Swept {
     pub moved: Vec<(AttemptRef, Edge)>,
     /// Attempts A33 quarantined.
     pub quarantined: Vec<AttemptRef>,
+    /// Basic or attached attempts in Stopping whose close went again (V11b).
+    pub closed: Vec<AttemptRef>,
 }
 
 impl Sweep {
     pub fn new(settings: Settings, pass: Pass, boot: Instant) -> Self {
-        Sweep { settings, boot, pass, seen: HashMap::new() }
+        Sweep { settings, boot, pass, seen: HashMap::new(), inspects: HashMap::new() }
     }
 
     /// Note each attempt in Starting or Unknown, and say which are stalled
@@ -133,6 +148,7 @@ impl Sweep {
     pub fn due(&mut self, core: &Core, now: Instant) -> Result<Vec<Due>> {
         let found = waiting(core)?;
         self.seen.retain(|a, _| found.iter().any(|(_, x)| x.attempt_ref() == *a));
+        self.inspects.retain(|a, _| found.iter().any(|(_, x)| x.attempt_ref() == *a));
         let mut out = Vec::new();
         for (_, a) in found {
             let me = a.attempt_ref();
@@ -143,8 +159,9 @@ impl Sweep {
             if s.phase != a.phase || s.revision != a.revision {
                 *s = Seen { phase: a.phase, revision: a.revision, since, passed: false };
             }
+            // V11b: Stopping is bounded as Starting is.
             let stall = match a.phase {
-                AttemptPhase::Starting => self.settings.starting_stall,
+                AttemptPhase::Starting | AttemptPhase::Stopping => self.settings.starting_stall,
                 _ => self.settings.unknown_stall,
             };
             if now.saturating_duration_since(s.since) < stall {
@@ -167,12 +184,13 @@ impl Sweep {
     }
 }
 
-/// The current attempts in Starting or Unknown, with their runs.
+/// The current attempts in Starting, Unknown or Stopping (V11b), with
+/// their runs.
 fn waiting(core: &Core) -> Result<Vec<(RunRow, AttemptRow)>> {
     let c = core.store.conn();
     let mut st = c.prepare(
         "SELECT a.run_id, a.n FROM exec_attempts a JOIN exec_runs r ON r.run_id = a.run_id AND r.current_n = a.n
-         WHERE a.phase IN ('starting', 'unknown') ORDER BY a.run_id, a.n",
+         WHERE a.phase IN ('starting', 'unknown', 'stopping') ORDER BY a.run_id, a.n",
     )?;
     let keys = st.query_map(params![], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
     let mut out = Vec::new();
@@ -189,6 +207,30 @@ fn waiting(core: &Core) -> Result<Vec<(RunRow, AttemptRow)>> {
 /// still where they were.
 pub async fn sweep(shared: &Shared, st: &mut Sweep, now: Instant) -> Swept {
     let mut out = Swept::default();
+    // V13a: a cancel is a standing order. A basic or attached attempt of a
+    // canceled run, in any live phase, whose binding has a block gets its
+    // close again, on every sweep (the first at boot), until the tracker
+    // ends it: a close that failed, or a restart between the cancel's (or
+    // A31s's, A31a's) commit and its close, never leaves its agent running.
+    // An embedded one is the worker's to close again (its recovery).
+    let closes = stuck_closes(&shared.lock()).unwrap_or_else(|e| {
+        say!("runs: the stopping attempts couldn't be read: {e:#}");
+        Vec::new()
+    });
+    for (a, session, block) in closes {
+        if let Err(e) = crate::runtime::for_id(&block).close(&session, &block).await {
+            say!("runs: {a}'s pane {block} didn't close again: {e:#}");
+        }
+        out.closed.push(a);
+    }
+    // And the pane of a canceled run marked lost (A28) before it was seen,
+    // turning up by its own name: closed again each pass until it's gone.
+    let lost = crate::agents::lost_canceled_panes(&shared.lock());
+    for (session, block) in lost {
+        if let Err(e) = crate::runtime::for_id(&block).close(&session, &block).await {
+            say!("runs: {block}, the pane of a run canceled and then marked lost, didn't close again: {e:#}");
+        }
+    }
     let (due, control) = {
         let core = shared.lock();
         let due = st.due(&core, now).unwrap_or_else(|e| {
@@ -198,6 +240,11 @@ pub async fn sweep(shared: &Shared, st: &mut Sweep, now: Instant) -> Swept {
         (due, cs::control_id(core.store.conn()).ok())
     };
     for d in due.iter().filter(|d| d.act == Act::Quarantine) {
+        // A remote attempt whose worker is unreachable now isn't quarantined:
+        // its phase waits for its worker (D2, Open 3).
+        if d.kind == AttemptKind::Remote && unreachable(&shared.lock(), d.attempt) {
+            continue;
+        }
         let done = quarantine(&mut shared.lock(), d);
         match done {
             Ok(true) => out.quarantined.push(d.attempt),
@@ -211,17 +258,22 @@ pub async fn sweep(shared: &Shared, st: &mut Sweep, now: Instant) -> Swept {
                 Some(c) => (st.pass)(c, d.attempt).await,
                 None => Ran::No,
             },
+            // A basic or attached attempt in Stopping: its pass is the close
+            // this sweep issued again (V11b).
+            AttemptKind::Basic | AttemptKind::Attached if d.phase == AttemptPhase::Stopping => Ran::Found(None),
             // A basic attempt has no journal: its way back is its pane found
             // by its label (A31a, V1), which the pass looks for once more.
             AttemptKind::Basic => {
                 basic_pass(&mut shared.lock(), d);
                 Ran::Found(None)
             }
-            // A remote attempt's pass is an `Inspect` to its worker (M2): no
-            // pass has run until it answers, so it's never quarantined
-            // before (D2: one unreached keeps its phase). An attached one is
-            // born Running and has no pass.
-            AttemptKind::Remote | AttemptKind::Attached => Ran::No,
+            // A remote attempt's pass is an `Inspect` to its worker (Open 3):
+            // it has run once the worker acknowledged it, never before, and
+            // none is sent while the worker is unreachable (D2: one unreached
+            // keeps its phase).
+            AttemptKind::Remote => remote_pass(&mut shared.lock(), st, d),
+            // An attached one is born Running and has no pass.
+            AttemptKind::Attached => Ran::No,
         };
         // No pass ran: nothing settles or quarantines it. The next sweep
         // tries again.
@@ -238,6 +290,77 @@ pub async fn sweep(shared: &Shared, st: &mut Sweep, now: Instant) -> Swept {
         }
     }
     out
+}
+
+/// Open 3 (lead, M2-A r1): a remote attempt's pass is `Inspect {attempt}`
+/// to its worker, one pending at a time per attempt. It counts as run once
+/// the worker's `ack_commands` passes that command: what the worker finds
+/// comes back as its own events, which move the attempt by their rows
+/// (§8.6), so the pass itself proves nothing here. While the worker is
+/// unreachable nothing is sent, and nothing counts. A sent Inspect that was
+/// voided, or left with an old enrollment (V14c), is sent again.
+fn remote_pass(core: &mut Core, st: &mut Sweep, d: &Due) -> Ran {
+    match remote_pass_in(core, st, d) {
+        Ok(r) => r,
+        Err(e) => {
+            say!("runs: {}'s Inspect couldn't be sent: {e:#}", d.attempt);
+            Ran::No
+        }
+    }
+}
+
+fn remote_pass_in(core: &mut Core, st: &mut Sweep, d: &Due) -> Result<Ran> {
+    if unreachable(core, d.attempt) {
+        return Ok(Ran::No);
+    }
+    let Some(w) = cs::attempt(core.store.conn(), d.attempt)?.and_then(|a| a.worker_id) else { return Ok(Ran::No) };
+    if let Some(i) = st.inspects.get(&d.attempt)
+        && i.phase == d.phase
+        && i.revision == d.revision
+    {
+        let state: Option<String> =
+            core.store.conn().query_row("SELECT state FROM exec_outbox WHERE principal = ?1 AND cmd_seq = ?2", params![i.principal, i.cmd_seq as i64], |r| r.get(0)).optional()?;
+        match state.as_deref() {
+            Some("acked") => return Ok(Ran::Found(None)),
+            Some("pending") => return Ok(Ran::No),
+            _ => {}
+        }
+    }
+    let at = crate::time::now_ms();
+    let (cmd_seq, _) = core.store.write(|tx| super::worker_api::inspect_seq(tx.conn(), w, d.attempt, d.revision, &at))?;
+    st.inspects.insert(d.attempt, Inspected { phase: d.phase, revision: d.revision, principal: cs::worker_principal(w), cmd_seq });
+    core.runs.outbox.notify_waiters();
+    Ok(Ran::No)
+}
+
+/// Whether a remote attempt's worker is unreachable now (§10.8's
+/// `stale_after`, `obs_quality`).
+fn unreachable(core: &Core, a: AttemptRef) -> bool {
+    core.store
+        .conn()
+        .query_row("SELECT obs_quality FROM exec_attempts WHERE run_id = ?1 AND n = ?2", params![a.run.hex(), a.n], |r| r.get::<_, String>(0))
+        .is_ok_and(|q| q == "unreachable")
+}
+
+/// V13a (replacing V11b's Stopping only): the basic and attached attempts,
+/// in any live phase, of a run whose `desired` is `cancel`, whose binding has
+/// a block: (attempt, session, block), to close again. Running included
+/// (A31a after the cancel). An Ended one isn't: the tracker ended it.
+fn stuck_closes(core: &Core) -> Result<Vec<(AttemptRef, String, String)>> {
+    let c = core.store.conn();
+    let mut st = c.prepare(
+        "SELECT a.run_id, a.n FROM exec_attempts a JOIN exec_runs r ON r.run_id = a.run_id AND r.current_n = a.n
+         WHERE r.desired = 'cancel' AND a.phase <> 'ended' AND a.kind IN ('basic', 'attached') ORDER BY a.run_id, a.n",
+    )?;
+    let keys = st.query_map(params![], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut out = Vec::new();
+    for (run, n) in keys {
+        let a = AttemptRef { run: crate::execution::ids::RunId(crate::execution::ids::Id128::parse(&run).map_err(|e| anyhow::anyhow!("{run:?}: {e}"))?), n };
+        if let Some((session, block)) = super::dispatch::pane_of(c, a)? {
+            out.push((a, session, block));
+        }
+    }
+    Ok(out)
 }
 
 /// A basic attempt's pass: its pane looked for by its label once more, as

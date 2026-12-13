@@ -101,6 +101,12 @@ impl Keyring {
         Ok((&self.keys[name], new))
     }
 
+    /// Put a key made from a known seed (a fixture's), for a test.
+    #[cfg(test)]
+    pub fn insert(&mut self, key: Key) {
+        self.keys.insert(key.name.clone(), key);
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = &Key> {
         self.keys.values()
     }

@@ -149,18 +149,32 @@ pub fn release_with(tx: &mut Tx<'_>, s: &mut Signer<'_>, docket: &str, block: &s
 /// away (§6.2): the drain writes the release and the run's entries only.
 pub fn release_as(tx: &mut Tx<'_>, s: &mut Signer<'_>, docket: &str, block: &str, reason: &str, status: &str, end: TrackerEnd<'_>) -> Result<Released> {
     let out = release_only(tx, s, docket, block, reason, end)?;
+    status_on_release(tx, s, docket, status)?;
+    Ok(out)
+}
+
+/// The status a release sets on `docket` when it was the last agent there:
+/// only on a docket whose status is its own to set (not a Review's or a
+/// Build's), only while its pen is here (a status is never queued, §6.2),
+/// and not while a run on it hasn't ended (V12: this release's own run, if
+/// it ended, doesn't count; one requeued does). One rule for the tracker's
+/// release of an embedded, basic or attached run (A19t) and a remote
+/// worker's end of one that ran (A19, A21, A21u; M2-A r1, Proto-S4).
+/// Whether it set it.
+pub fn status_on_release(tx: &mut Tx<'_>, s: &mut Signer<'_>, docket: &str, status: &str) -> Result<bool> {
     if s.writable(tx, docket).is_err() {
-        return Ok(out);
+        return Ok(false);
     }
     let st = tx.state(docket)?;
     let build: bool = tx.conn().query_row("SELECT EXISTS (SELECT 1 FROM build_tasks WHERE docket = ?1)", [docket], |r| r.get(0))?;
     let ours = st.as_ref().is_none_or(|s| s.protocol != "review") && !build;
     let last = st.as_ref().is_none_or(|s| s.agents_on().next().is_none());
-    if ours && last {
+    if ours && last && !cs::live_runs_on(tx.conn(), docket, None)? {
         let set = s.sign(tx, docket, "set", &Who::Hub, None, json!({ "status": status }), Vec::new())?;
         tx.append_staged(&set)?;
+        return Ok(true);
     }
-    Ok(out)
+    Ok(false)
 }
 
 /// `agents::claim_in`'s record: the pane claims its session on its docket.

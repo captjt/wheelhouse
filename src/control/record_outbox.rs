@@ -33,6 +33,9 @@ pub enum Written {
     Stored(Stored),
     /// Waiting for the docket's pen, at this place in the queue.
     Queued(i64),
+    /// Not kept: its docket was shared after the fact (V11d's backstop, which
+    /// V11d's own rule should leave unreached). Why, for the event's row.
+    Dropped(String),
 }
 
 /// Sign `e` as the hub and store it; or queue it (V2): when its docket's
@@ -41,7 +44,16 @@ pub enum Written {
 /// isn't counted as a write this Mac skipped. Any other refusal is an
 /// error.
 pub fn write(tx: &mut Tx<'_>, s: &mut Signer<'_>, e: RunEntry<'_>) -> Result<Written> {
-    let away = matches!(s.writable(tx, e.docket), Err(Unwritable::PenAway { .. }));
+    let writable = s.writable(tx, e.docket);
+    // V11d's backstop: an admitted transition never fails because its docket
+    // was shared after the fact. It commits; its entry is dropped, and said.
+    if let Err(Unwritable::Shared { .. }) = &writable {
+        let what = e.data["event"].as_str().map(|ev| format!("{} {ev}", e.kind)).unwrap_or_else(|| e.kind.to_string());
+        let note = format!("{}'s {what} for run {} wasn't kept: {} was shared after it", e.docket, e.run.short(), e.docket);
+        say!("runs: {note}");
+        return Ok(Written::Dropped(note));
+    }
+    let away = matches!(writable, Err(Unwritable::PenAway { .. }));
     if away || waits(tx.conn(), e.docket)? {
         return Ok(Written::Queued(queue(tx.conn(), &e, &crate::time::now_ms())?));
     }
