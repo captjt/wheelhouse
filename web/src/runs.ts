@@ -448,6 +448,9 @@ export async function sendCommand(f: Fetcher, r: RunState, c: Command, commandId
   return { kind: "stale", message: err.message, run: fresh, again: !!fresh.permitted?.includes(c.action) };
 }
 
+/** Past this many runs in one burst, their docket's list is read once instead of each run. */
+export const BURST_READS = 5;
+
 /** What a read holds of one run: it, and the ETag of the bytes it came as (only from its own GET). */
 type Held = { run: RunState; etag: string | null };
 
@@ -632,15 +635,25 @@ export class RunBook {
   onEvents(events: Iterable<RunEvent>): Promise<void>[] {
     const reads: Promise<void>[] = [];
     const lists = new Set<string>();
+    const singles: RunEvent[] = [];
     for (const ev of events) {
       const had = this.runs.get(ev.run);
       if (had) {
         if (had.run.revision >= ev.revision) continue;
-        if (this.shown(ev.run)) reads.push(this.readRun(ev.run).catch(() => {}));
+        if (this.shown(ev.run)) singles.push(ev);
         else this.runs.delete(ev.run);
-      } else if (this.shownLists.has(ev.docket) && this.lists.has(ev.docket)) {
+      } else if (this.shownLists.has(ev.docket)) {
+        // Its list is shown, and maybe still being read for the first
+        // time: read it (again), so a run that came meanwhile isn't missed.
         lists.add(ev.docket);
       }
+    }
+    // Many runs in one burst: their dockets' lists, once each, rather than
+    // a read per run. A run shown only on its own is still read alone.
+    const many = singles.length > BURST_READS;
+    for (const ev of singles) {
+      if (many && this.shownLists.has(ev.docket) && this.lists.get(ev.docket)?.ids.includes(ev.run)) lists.add(ev.docket);
+      else reads.push(this.readRun(ev.run).catch(() => {}));
     }
     for (const d of lists) reads.push(this.readList(d).catch(() => {}));
     return reads;

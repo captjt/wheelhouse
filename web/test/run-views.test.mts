@@ -470,6 +470,56 @@ test("r2 item 3: another Mac's run event reads nothing on this hub", async () =>
   assert.equal(asked.length, 0);
 });
 
+test("r2 nits: past five runs in one burst, the list is read once instead of each run", async () => {
+  const listPath = "/api/v1/runs?docket=D-57&status=all&limit=200";
+  const ids = Array.from({ length: 30 }, (_, i) => i.toString(16).padStart(32, "0"));
+  const { b, asked } = book({
+    [listPath]: () => ({ status: 200, etag: null, body: { runs: ids.map((id) => run({ run: id, revision: 1 })), next: null } }),
+  });
+  b.showList("D-57");
+  await b.readList("D-57");
+  await Promise.all(b.follow(burst(...ids.map((id) => ({ type: "run", run: id, docket: "D-57", revision: 2 })))));
+  assert.deepEqual(
+    asked.map((a) => a.path),
+    [listPath, listPath],
+  );
+  // Five or fewer: each alone.
+  const { b: b2, asked: asked2 } = book({
+    [listPath]: () => ({ status: 200, etag: null, body: { runs: ids.slice(0, 5).map((id) => run({ run: id, revision: 1 })), next: null } }),
+    ...Object.fromEntries(ids.slice(0, 5).map((id) => [`/api/v1/runs/${id}`, () => ({ status: 200, etag: null, body: run({ run: id, revision: 2 }) })])),
+  });
+  b2.showList("D-57");
+  await b2.readList("D-57");
+  await Promise.all(b2.follow(burst(...ids.slice(0, 5).map((id) => ({ type: "run", run: id, docket: "D-57", revision: 2 })))));
+  assert.equal(asked2.filter((a) => a.path.startsWith("/api/v1/runs/")).length, 5);
+});
+
+test("r2 nits: a run that comes while a docket's list is first read is read after it", async () => {
+  const listPath = "/api/v1/runs?docket=D-57&status=all&limit=200";
+  let release: () => void = () => {};
+  let reads = 0;
+  const b = new RunBook(
+    async (path) => {
+      assert.equal(path, listPath);
+      reads++;
+      if (reads === 1) await new Promise<void>((r) => (release = r));
+      return { status: 200, etag: null, body: { runs: reads === 1 ? [run()] : [run({ run: "f".repeat(32), alias: "D-57/r2", created_at: "2026-12-12T19:00:00.000Z" }), run()], next: null } };
+    },
+    { gap: 0 },
+  );
+  b.showList("D-57");
+  const first = b.readList("D-57");
+  const during = b.follow(burst({ type: "run", run: "f".repeat(32), docket: "D-57", revision: 1 }));
+  release();
+  await first;
+  await Promise.all(during);
+  assert.equal(reads, 2);
+  assert.deepEqual(
+    b.list("D-57")?.map((r) => r.alias),
+    ["D-57/r2", "D-57/r1"],
+  );
+});
+
 test("r2 nits: Resolve has no default, a command's ID stays while what it sends stays, and its words", async () => {
   const q = run({ status: "uncertain", permitted: ["resolve"], attempts: [attempt({ phase: "quarantined" })] });
   const c = commandFor(q, "resolve");
@@ -500,3 +550,4 @@ test("r2 nits: Resolve has no default, a command's ID stays while what it sends 
   assert.equal(failed.run, null);
   assert.equal(failed.reread, "The hub can't read runs now.");
 });
+

@@ -66,13 +66,13 @@ export const since = (iso?: string | null) => {
 /** Every view of runs reads through this one book. */
 export const runBook = new RunBook(fetchV1);
 
+const subscribe = (fn: () => void) => runBook.subscribe(fn);
+const version = () => runBook.version;
+
 /** Renders again when the book changes, and gives each burst of the hub's events to it. */
 function useBook(): number {
   useChanges((c) => void runBook.follow(c));
-  return useSyncExternalStore(
-    (fn) => runBook.subscribe(fn),
-    () => runBook.version,
-  );
+  return useSyncExternalStore(subscribe, version);
 }
 
 /** A docket's runs, live ones first, read once and then as `run` events name them. Null: none to read here. */
