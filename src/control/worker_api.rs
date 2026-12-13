@@ -554,6 +554,11 @@ impl Links {
         lock(&self.0.sessions).get(&worker) == Some(&session)
     }
 
+    /// The session `worker` registered with on this boot, if it did.
+    pub fn session_of(&self, worker: WorkerId) -> Option<SessionId> {
+        lock(&self.0.sessions).get(&worker).copied()
+    }
+
     /// An owner revoked `worker`: whatever was found of it is forgotten.
     pub fn forget(&self, worker: WorkerId) {
         lock(&self.0.sessions).remove(&worker);
@@ -684,6 +689,7 @@ pub fn routes(shared: Shared) -> Router<Shared> {
         .route("/worker/v1/register", post(register_route).layer(DefaultBodyLimit::max(tuning.max_body_bytes as usize)))
         .route("/worker/v1/exchange", post(exchange_route).layer(DefaultBodyLimit::max(tuning.max_body_bytes as usize)))
         .route("/worker/v1/blobs/{digest}", get(blob_get).put(blob_put).layer(DefaultBodyLimit::max(crate::artifacts::MAX)))
+        .route("/worker/v1/tokens/claim", post(tokens_claim_route).layer(DefaultBodyLimit::max(4096)))
         .route_layer(axum::middleware::from_fn_with_state(shared.clone(), pre_check))
         // Outside the check: its refusals are signed too (V14e).
         .route_layer(axum::middleware::from_fn_with_state(shared, sign_refusals));
@@ -695,7 +701,7 @@ pub fn routes(shared: Shared) -> Router<Shared> {
 /// listener and the site check let through unchecked (M2-A r1).
 pub fn is_route(path: &str) -> bool {
     match path {
-        "/worker/v1/enroll" | "/worker/v1/register" | "/worker/v1/exchange" => true,
+        "/worker/v1/enroll" | "/worker/v1/register" | "/worker/v1/exchange" | "/worker/v1/tokens/claim" => true,
         p => p.strip_prefix("/worker/v1/blobs/").is_some_and(|d| Digest::parse(d).is_ok()),
     }
 }
@@ -745,6 +751,43 @@ fn signed(status: StatusCode, key: &Key, control: ControlId, session: SessionId,
         res.headers_mut().insert("x-wh-control-sig", v);
     }
     res
+}
+
+#[derive(Deserialize)]
+struct ClaimReq {
+    activation: crate::execution::ids::ActivationId,
+}
+
+/// `POST /worker/v1/tokens/claim {activation}` (§10.1, §10.7 step 1): a
+/// run token, once per activation (`control::agent_api::claim`), then 410
+/// `gone`. Its reply is signed as an exchange's is, for the session the
+/// worker registered with on this boot.
+async fn tokens_claim_route(State(shared): State<Shared>, Extension(who): Extension<Authed>, Extension(named): Extension<BodyHash>, body: Bytes) -> Response {
+    if let Err(r) = body_ok(&named, &body) {
+        return r;
+    }
+    let req: ClaimReq = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => return error(api_error(ErrorCode::Malformed, format!("That isn't a token claim: {e}."))),
+    };
+    let links = shared.lock().workers.clone();
+    let Some(session) = links.session_of(who.worker) else {
+        return deny(unauthenticated("Register first: a token is claimed in a session.").into());
+    };
+    let mut core = shared.lock();
+    let claimed = super::agent_api::claim(core.store.conn(), who.worker, req.activation);
+    let key = match enroll::control_key(&mut core) {
+        Ok(k) => k,
+        Err(e) => return deny(unavailable("the control key", &e).into()),
+    };
+    match claimed {
+        Ok(Ok(c)) => match serde_json::to_vec(&c) {
+            Ok(bytes) => signed(StatusCode::OK, &key, who.control, session, bytes),
+            Err(e) => deny(unavailable("a token's reply", &e.into()).into()),
+        },
+        Ok(Err(e)) => error(e),
+        Err(e) => deny(unavailable("claiming a token", &e).into()),
+    }
 }
 
 async fn enroll_route(State(shared): State<Shared>, body: Bytes) -> Response {

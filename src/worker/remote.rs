@@ -841,6 +841,12 @@ impl Worker {
     /// Said even when its reservation went already (an `Ended` before the
     /// cancel came: the cancel's stop still needs its proof, A21).
     pub(super) fn end_remote(&self, l: &Launch, closed: bool) -> Result<()> {
+        self.end_remote_as(l, if closed { ReasonCode::PaneClosed } else { ReasonCode::AgentExited })
+    }
+
+    /// `end_remote`, for `reason`: also a new session in the pane, which
+    /// ends the attempt as `/clear` ends a local one (B3, `new_session`).
+    pub(super) fn end_remote_as(&self, l: &Launch, reason: ReasonCode) -> Result<()> {
         let pin = self.pins()?.into_iter().find(|p| p.control == l.control);
         let Some(pin) = pin else { bail!("{}'s control plane isn't pinned here", l.attempt) };
         let stream = Stream::Attempt { attempt: l.attempt };
@@ -871,7 +877,7 @@ impl Worker {
                 attempt: l.attempt,
                 binding: Some((l.binding, l.generation)),
                 outcome: Outcome::Exited,
-                reason: if closed { ReasonCode::PaneClosed } else { ReasonCode::AgentExited },
+                reason,
                 exit: None,
                 events_through: t.next_seq(l.control, &stream)?,
                 workspace,

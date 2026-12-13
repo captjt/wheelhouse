@@ -20,14 +20,20 @@
 //!   §9.2's M2 rows); the sandbox credential's check (S5, contract only).
 //! - `worker_api`: the worker transport, `/worker/v1/*` (§10.1, §10.2,
 //!   §10.4–§10.8): signed requests, register, exchange, blobs, freshness.
+//! - `agent_api`: run tokens and their claim, and the agent's `wh` by
+//!   token, `/agent/v1/*` (§9.6, §10.7).
+//! - `live`: remote bindings, keyed by binding (B6): who each agent is,
+//!   what its worker's events said lately, and its hooks' entries.
 
 pub mod accept;
 pub mod admit;
+pub mod agent_api;
 pub mod agent_tx;
 pub mod api;
 pub mod dispatch;
 pub mod embedded;
 pub mod enroll;
+pub mod live;
 pub mod liveness;
 pub mod normalize;
 pub mod record_outbox;

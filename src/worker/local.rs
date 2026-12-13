@@ -210,6 +210,30 @@ impl Worker {
         let mut launch = act.launch.clone();
         launch.then_deliver = None;
         launch.env.insert("PATH".into(), self.path_env().await);
+        // A remote run's agent reaches `wh` through this worker (§9.6): its
+        // socket, its run and binding, and its token's file. These are the
+        // worker's to say, and win over the Activate's (M2-C).
+        if self.is_remote(l.control) {
+            launch.env.insert("WH_SOCKET".into(), self.settings.socket.to_string_lossy().into_owned());
+            launch.env.insert("WH_RUN".into(), l.attempt.run.hex());
+            launch.env.insert("WH_BINDING".into(), l.binding.hex());
+            launch.env.remove(TOKEN_FILE);
+            if launch.token {
+                match self.run_token(&l, a.activation).await {
+                    Ok(Some(file)) => {
+                        launch.env.insert(TOKEN_FILE.into(), file.to_string_lossy().into_owned());
+                    }
+                    Ok(None) => {}
+                    // The control plane can't be reached: the wrapper asks
+                    // again, within its own budget.
+                    Err(e) => {
+                        say!("worker: {}'s run token: {e:#}; the wrapper asks again", l.attempt);
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                        return Ok(Some(wait()));
+                    }
+                }
+            }
+        }
         Ok(Some((StatusCode::OK, Json(serde_json::to_value(&launch)?)).into_response()))
     }
 }
@@ -332,4 +356,545 @@ impl Worker {
 /// What a 2xx body carries for the wrapper: a Launch, or a wait.
 pub fn is_wait(v: &Value) -> bool {
     v["wait"] == json!(true)
+}
+
+// ---- the agent's `wh` through its worker (§9.6, §10.7) ----------------------------------
+
+/// The variable that names a run token's file (§9.6).
+pub const TOKEN_FILE: &str = "WH_RUN_TOKEN_FILE";
+
+/// A connection's peer on the socket: its process and user, from the
+/// kernel (`LOCAL_PEEREPID` and `getpeereid` on macOS, `SO_PEERCRED` on
+/// Linux), never from anything the caller says.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Peer {
+    pub pid: Option<i32>,
+    pub uid: Option<u32>,
+}
+
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, tokio::net::UnixListener>> for Peer {
+    fn connect_info(stream: axum::serve::IncomingStream<'_, tokio::net::UnixListener>) -> Self {
+        match stream.io().peer_cred() {
+            Ok(c) => Peer { pid: c.pid(), uid: Some(c.uid()) },
+            Err(_) => Peer::default(),
+        }
+    }
+}
+
+/// Serve `app` on the socket, each request knowing its peer ([`Peer`]).
+pub async fn serve(listener: tokio::net::UnixListener, app: Router) -> std::io::Result<()> {
+    axum::serve(listener, app.into_make_service_with_connect_info::<Peer>()).await
+}
+
+/// What the agent routes need: the worker, and the hub it runs in (for a
+/// preview on this Mac, its checks' settings, a hook from a pane that's
+/// no run's any more).
+#[derive(Clone)]
+pub struct Agents {
+    w: Worker,
+    hub: Option<crate::hub::Shared>,
+}
+
+/// `app`, with `/agent/v1/*` answered by the worker for the run whose pane
+/// the caller is in: hooks as `Hook` events on its attempt's stream, a
+/// share and checks on this Mac, the rest forwarded to the run's control
+/// plane with its token, signed as this worker too (§10.7 step 2).
+pub fn with_agents(app: Router, w: Worker, hub: Option<crate::hub::Shared>) -> Router {
+    app.layer(axum::middleware::from_fn_with_state(Agents { w, hub }, agent_routes))
+}
+
+async fn agent_routes(State(a): State<Agents>, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    if !crate::control::agent_api::is_route(req.uri().path()) {
+        return next.run(req).await;
+    }
+    a.handle(req).await
+}
+
+/// A run's own folder on this worker: `<journal>/runs/<run>.<n>` (0700).
+impl Worker {
+    pub fn run_dir(&self, a: crate::execution::ids::AttemptRef) -> anyhow::Result<std::path::PathBuf> {
+        let base = self.journal(|j| Ok(j.path().parent().map(|p| p.to_path_buf()).unwrap_or_default()))?;
+        Ok(base.join("runs").join(format!("{}.{}", a.run, a.n)))
+    }
+
+    /// §10.7 step 1: the run's token, claimed once and written to
+    /// `<run dir>/token` (0600). One already written (a wrapper that asked
+    /// again, a restart) is used again. `None` when the control plane says
+    /// it was claimed before and its secret isn't here: the agent runs
+    /// without one. An error when it can't be reached: ask again.
+    pub async fn run_token(&self, l: &super::journal::Launch, activation: crate::execution::ids::ActivationId) -> anyhow::Result<Option<std::path::PathBuf>> {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        static CLAIMING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _one = CLAIMING.lock().await;
+        let dir = self.run_dir(l.attempt)?;
+        let file = dir.join("token");
+        if std::fs::read_to_string(&file).is_ok_and(|s| crate::control::agent_api::is_secret(s.trim())) {
+            return Ok(Some(file));
+        }
+        let pin = self.pins()?.into_iter().find(|p| p.control == l.control).ok_or_else(|| anyhow::anyhow!("{}'s control plane isn't pinned here", l.attempt))?;
+        let session = self.link(l.control).session.ok_or_else(|| anyhow::anyhow!("the link to {} isn't registered", pin.endpoint))?;
+        let body = serde_json::to_vec(&json!({ "activation": activation }))?;
+        let (status, headers, bytes) = signed(self, &pin, "POST", "/worker/v1/tokens/claim", body, None, std::time::Duration::from_secs(30)).await?;
+        match status {
+            200 => {}
+            410 => {
+                say!("worker: {}'s run token was claimed before and isn't here: its agent runs without one", l.attempt);
+                return Ok(None);
+            }
+            s if s >= 500 || s == 429 || s == 401 => anyhow::bail!("the control plane answered {s}"),
+            s => {
+                say!("worker: {}'s run token was refused ({s}): its agent runs without one", l.attempt);
+                return Ok(None);
+            }
+        }
+        // Signed as an exchange's reply is (S4), for this link's session.
+        let sig = headers.get("x-wh-control-sig").and_then(|v| v.to_str().ok()).ok_or_else(|| anyhow::anyhow!("a token's reply with no x-wh-control-sig: refused"))?;
+        anyhow::ensure!(
+            crate::control::enroll::verify_lines(&pin.key, &crate::execution::wire::exchange_reply_lines(pin.control, session, &bytes), sig),
+            "a token's reply the pinned control key didn't sign: refused"
+        );
+        let c: crate::control::agent_api::Claimed = serde_json::from_slice(&bytes)?;
+        anyhow::ensure!(crate::control::agent_api::is_secret(&c.secret) && c.scope.binding == l.binding, "a token's reply for another binding: refused");
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+        let tmp = dir.join("token.new");
+        let _ = std::fs::remove_file(&tmp);
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+            f.write_all(c.secret.as_bytes())?;
+            f.sync_all()?;
+        }
+        std::fs::rename(&tmp, &file)?;
+        Ok(Some(file))
+    }
+}
+
+/// A request to a control plane, signed as this worker over its method,
+/// path and query, time and body (§10.2): its status, headers and body.
+pub(crate) async fn signed(
+    w: &Worker,
+    pin: &super::remote::Pin,
+    method: &str,
+    path: &str,
+    body: Vec<u8>,
+    bearer: Option<&str>,
+    timeout: std::time::Duration,
+) -> anyhow::Result<(u16, axum::http::HeaderMap, axum::body::Bytes)> {
+    let now = crate::fleet::link::now_ms();
+    let heads = crate::control::worker_api::sign_request(&w.signer.key(), pin.control, pin.worker, pin.enrollment, method, path, &body, now);
+    let client = reqwest::Client::builder().timeout(timeout).connect_timeout(std::time::Duration::from_secs(10)).build()?;
+    let method = reqwest::Method::from_bytes(method.as_bytes())?;
+    let mut rb = client.request(method, format!("{}{path}", pin.endpoint)).header("content-type", "application/json").body(body);
+    for (k, v) in heads {
+        rb = rb.header(k, v);
+    }
+    if let Some(t) = bearer {
+        rb = rb.header("authorization", format!("Bearer {t}"));
+    }
+    let res = rb.send().await.map_err(|e| anyhow::anyhow!("reaching {}: {}", pin.endpoint, crate::runtime::redact_secrets(&e.to_string())))?;
+    let status = res.status().as_u16();
+    let headers = res.headers().clone();
+    Ok((status, headers, res.bytes().await?))
+}
+
+/// A process's parent, for every process now (`ps`, as `hooks` reads it).
+async fn parents() -> std::collections::HashMap<i32, i32> {
+    let out = tokio::time::timeout(std::time::Duration::from_secs(2), tokio::process::Command::new("ps").args(["-A", "-o", "pid=,ppid="]).kill_on_drop(true).output()).await;
+    let Ok(Ok(out)) = out else { return Default::default() };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| {
+            let mut it = l.split_whitespace();
+            Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?))
+        })
+        .collect()
+}
+
+/// What a run's check did, kept for `wh check --wait` (this boot only).
+#[derive(Clone, Default)]
+struct CheckRun {
+    names: Vec<String>,
+    done: bool,
+    error: Option<String>,
+    results: Vec<Value>,
+}
+
+static CHECK_RUNS: std::sync::Mutex<std::collections::BTreeMap<String, CheckRun>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn check_runs<R>(f: impl FnOnce(&mut std::collections::BTreeMap<String, CheckRun>) -> R) -> R {
+    f(&mut CHECK_RUNS.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+fn agent_error(code: ErrorCode, message: &str) -> Response {
+    error(code, message)
+}
+
+/// The fields of a hook's payload a `Hook` event carries, each text cut to
+/// `HOOK_TEXT_MAX`: what `control::live::hook` reads, and an event fits
+/// §10.8's 64 KiB.
+pub fn hook_data(agent: &str, p: &Value) -> Value {
+    const KEEP: [&str; 12] = [
+        "session_id", "conversationId", "source", "prompt", "lastUserInput", "invocationNum", "last_assistant_message", "stop_hook_active", "continuationActive",
+        "terminationReason", "cwd", "hook_event_name",
+    ];
+    let max = crate::control::live::HOOK_TEXT_MAX;
+    let mut out = serde_json::Map::new();
+    for k in KEEP {
+        let v = &p[k];
+        let v = match v.as_str() {
+            Some(s) if s.len() > max => {
+                let mut end = max;
+                while !s.is_char_boundary(end) {
+                    end -= 1;
+                }
+                Value::String(s[..end].to_string())
+            }
+            _ if v.is_string() || v.is_number() || v.is_boolean() => v.clone(),
+            _ => continue,
+        };
+        out.insert(k.to_string(), v);
+    }
+    out.insert("agent".into(), Value::String(agent.chars().take(40).collect()));
+    Value::Object(out)
+}
+
+impl Agents {
+    async fn handle(&self, req: axum::extract::Request) -> Response {
+        use axum::extract::ConnectInfo;
+        let peer = req.extensions().get::<ConnectInfo<Peer>>().map(|c| c.0).unwrap_or_default();
+        let (parts, body) = req.into_parts();
+        let path = parts.uri.path().to_string();
+        let Ok(bytes) = axum::body::to_bytes(body, crate::control::agent_api::BODY_MAX).await else {
+            return agent_error(ErrorCode::Malformed, "The request's body is too large.");
+        };
+        let launch = match peer.pid {
+            Some(pid) => self.launch_of(pid).await,
+            None => None,
+        };
+        let Some(l) = launch else {
+            // A hook from a pane that's no run's now (its attempt ended on a
+            // new session, B3): this hub's own tracker takes it, as any.
+            if path == "/agent/v1/hook"
+                && let Some(hub) = &self.hub
+            {
+                return legacy_hook(hub, &bytes);
+            }
+            return agent_error(ErrorCode::Forbidden, "This process isn't in a Wheelhouse run's pane: a run's token works only from its own pane.");
+        };
+        // The token the caller read from its run's file: this pane's run's,
+        // never another's.
+        let bearer = parts
+            .headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
+        let mine = self.w.run_dir(l.attempt).ok().and_then(|d| std::fs::read_to_string(d.join("token")).ok()).map(|s| s.trim().to_string());
+        if mine.as_deref().is_none_or(|m| m.is_empty() || m != bearer) {
+            return agent_error(ErrorCode::Unauthenticated, "That run token isn't this pane's run's.");
+        }
+        let pq = parts.uri.path_and_query().map(|p| p.as_str()).unwrap_or(&path).to_string();
+        match (parts.method.as_str(), path.as_str()) {
+            ("POST", "/agent/v1/hook") => self.hook(&l, &bytes),
+            ("POST", "/agent/v1/share") => self.share(&l, &bearer, &bytes).await,
+            ("POST", "/agent/v1/share/stop") => self.share_stop(&l, &bearer, &bytes).await,
+            ("POST", "/agent/v1/checks") => self.checks(&l, &bearer),
+            ("GET", p) if p.starts_with("/agent/v1/checks/") => check_state(&p["/agent/v1/checks/".len()..]),
+            _ => {
+                // A wait holds as long as it asked, then some.
+                let secs = if path == "/agent/v1/messages/wait" {
+                    parts.uri.query().and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("timeout=")).and_then(|t| t.parse::<u64>().ok())).unwrap_or(300).min(900) + 30
+                } else {
+                    150
+                };
+                self.forward(&l, &bearer, parts.method.as_str(), &pq, bytes.to_vec(), std::time::Duration::from_secs(secs)).await
+            }
+        }
+    }
+
+    /// The live remote launch whose agent `pid` is, or descends from (the
+    /// peer-pid check): the registered wrapper's pid is the agent's after
+    /// its exec, and its pane still shows it in the foreground.
+    async fn launch_of(&self, pid: i32) -> Option<super::journal::Launch> {
+        let launches: Vec<super::journal::Launch> =
+            self.w.read(super::open_launches).ok()?.into_iter().filter(|l| l.ran() && self.w.is_remote(l.control) && l.registered.is_some()).collect();
+        if launches.is_empty() {
+            return None;
+        }
+        let by_pid: std::collections::HashMap<i32, &super::journal::Launch> = launches.iter().filter_map(|l| l.registered.as_ref().map(|r| (r.pid as i32, l))).collect();
+        let parents = parents().await;
+        let mut p = pid;
+        for _ in 0..64 {
+            if let Some(l) = by_pid.get(&p) {
+                // A pid used again by another process isn't the agent: its
+                // pane's foreground says whose it is now (N5). A pane this
+                // boot made a moment ago may not be in the mirror yet: its
+                // absence there proves nothing until then.
+                let block = l.block()?;
+                return match self.w.observe.pane(block) {
+                    super::observe::Seen::Here(v) if v.pid.is_none_or(|x| x as i32 == p) => Some((*l).clone()),
+                    super::observe::Seen::Here(_) => None,
+                    super::observe::Seen::Gone if !self.w.fresh(block) => None,
+                    _ => Some((*l).clone()),
+                };
+            }
+            match parents.get(&p) {
+                Some(&pp) if pp > 1 && pp != p => p = pp,
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// §10.7 step 3: a hook becomes a `Hook` event on the attempt's stream,
+    /// after its `Started`. A `SessionStart` with a session other than the
+    /// pane's first ends the attempt, as `/clear` ends a local one (B3): its
+    /// `Ended` follows, and the pane is this Mac's own again.
+    fn hook(&self, l: &super::journal::Launch, body: &[u8]) -> Response {
+        let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+        let Some(event) = v["event"].as_str().filter(|e| !e.is_empty() && e.len() <= 64) else {
+            return agent_error(ErrorCode::Malformed, "A hook names its event.");
+        };
+        let data = hook_data(v["agent"].as_str().unwrap_or("agent"), &v["payload"]);
+        let session = data["session_id"].as_str().or_else(|| data["conversationId"].as_str()).filter(|s| !s.is_empty()).map(str::to_string);
+        if let Err(e) = self.w.emit(l.control, l.attempt, Lane::Run, EventBody::Hook { event: event.to_string(), session: session.clone(), data }) {
+            return failed(e);
+        }
+        if event == "SessionStart"
+            && let Some(s) = session
+        {
+            let key = format!("hook.{}.session", l.binding);
+            let was = self.w.journal(|j| j.meta(&key));
+            match was {
+                Ok(None) => {
+                    if let Err(e) = self.w.journal(|j| j.set_meta(&key, &s)) {
+                        return failed(e);
+                    }
+                }
+                Ok(Some(cur)) if cur == s => {}
+                Ok(Some(_)) => {
+                    if let Err(e) = self.w.end_remote_as(l, ReasonCode::NewSession) {
+                        say!("worker: ending {} on its new session: {e:#}", l.attempt);
+                    }
+                }
+                Err(e) => return failed(e),
+            }
+        }
+        (StatusCode::OK, Json(json!({}))).into_response()
+    }
+
+    /// Forward to the run's control plane, with its token, signed as this
+    /// worker; its answer as it came.
+    async fn forward(&self, l: &super::journal::Launch, token: &str, method: &str, path: &str, body: Vec<u8>, timeout: std::time::Duration) -> Response {
+        let pin = match self.w.pins() {
+            Ok(p) => p.into_iter().find(|p| p.control == l.control && p.stopped.is_none()),
+            Err(e) => return failed(e),
+        };
+        let Some(pin) = pin else { return agent_error(ErrorCode::Unavailable, "This run's control plane isn't linked here now.") };
+        match signed(&self.w, &pin, method, path, body, Some(token), timeout).await {
+            Ok((status, headers, bytes)) => {
+                let mut res = (StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY), bytes).into_response();
+                if let Some(ct) = headers.get(axum::http::header::CONTENT_TYPE) {
+                    res.headers_mut().insert(axum::http::header::CONTENT_TYPE, ct.clone());
+                }
+                res
+            }
+            Err(e) => {
+                say!("worker: an agent's request to {}: {e:#}", pin.endpoint);
+                agent_error(ErrorCode::Unavailable, "This run's control plane can't be reached now: try again.")
+            }
+        }
+    }
+
+    /// `wh share PORT` from a remote run's pane (WH-FLEET §9 step 4): the
+    /// preview opens here, on this Mac's loopback service, and its message
+    /// goes to you from the run's control plane. It comes down when you
+    /// answer, the pane closes, the app goes quiet, or the agent stops it.
+    async fn share(&self, l: &super::journal::Launch, token: &str, body: &[u8]) -> Response {
+        let Some(hub) = self.hub.clone() else { return agent_error(ErrorCode::Unavailable, "This worker has no hub to open a preview in.") };
+        let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+        let Some(port) = v["port"].as_u64().and_then(|p| u16::try_from(p).ok()) else { return agent_error(ErrorCode::Malformed, "Which port? wh share 5173") };
+        let opened = match crate::preview::open(&hub, port).await {
+            Ok(o) => o,
+            Err(e) => return agent_error(ErrorCode::Malformed, &format!("{e:#}")),
+        };
+        let ask = json!({ "port": port, "url": opened.url, "local": opened.local, "https_port": opened.https_port, "title": v["title"], "ask": v["ask"], "options": v["options"].as_array().cloned().unwrap_or_default() });
+        let pin = self.w.pins().ok().and_then(|p| p.into_iter().find(|p| p.control == l.control));
+        let answer = match &pin {
+            Some(pin) => signed(&self.w, pin, "POST", "/agent/v1/share", serde_json::to_vec(&ask).unwrap_or_default(), Some(token), std::time::Duration::from_secs(30)).await.ok(),
+            None => None,
+        };
+        let Some((200, _, bytes)) = answer.as_ref().map(|(s, h, b)| (*s, h, b.clone())) else {
+            crate::preview::abandon(opened).await;
+            return match answer {
+                Some((s, h, b)) => {
+                    let mut r = (StatusCode::from_u16(s).unwrap_or(StatusCode::BAD_GATEWAY), b).into_response();
+                    if let Some(ct) = h.get(axum::http::header::CONTENT_TYPE) {
+                        r.headers_mut().insert(axum::http::header::CONTENT_TYPE, ct.clone());
+                    }
+                    r
+                }
+                None => agent_error(ErrorCode::Unavailable, "This run's control plane can't be reached now: try again."),
+            };
+        };
+        let reply: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        let Some(message) = reply["message"].as_i64() else {
+            crate::preview::abandon(opened).await;
+            return agent_error(ErrorCode::Unavailable, "The control plane's answer named no message.");
+        };
+        let https = opened.https_port;
+        crate::preview::keep_remote(&hub, opened, port, l.block().map(str::to_string), message);
+        if let Some(pin) = pin {
+            tokio::spawn(watch_share(self.w.clone(), hub, pin, token.to_string(), https, message));
+        }
+        (StatusCode::OK, Json(reply)).into_response()
+    }
+
+    /// `wh share --stop [PORT]` from a remote run's pane: its previews here.
+    async fn share_stop(&self, l: &super::journal::Launch, token: &str, body: &[u8]) -> Response {
+        let Some(hub) = self.hub.clone() else { return (StatusCode::OK, Json(json!({ "stopped": 0 }))).into_response() };
+        let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+        let port = v["port"].as_u64();
+        let block = l.block().map(str::to_string);
+        let mine: Vec<(u16, i64)> =
+            hub.lock().previews.iter().filter(|(_, p)| p.remote && p.block == block && port.is_none_or(|x| u64::from(p.app_port) == x)).map(|(k, p)| (*k, p.message)).collect();
+        let pin = self.w.pins().ok().and_then(|p| p.into_iter().find(|p| p.control == l.control));
+        for (https, message) in &mine {
+            crate::preview::take_down(&hub, *https, "the agent stopped it").await;
+            if let Some(pin) = &pin {
+                let body = serde_json::to_vec(&json!({ "why": "the agent stopped it" })).unwrap_or_default();
+                let _ = signed(&self.w, pin, "POST", &format!("/agent/v1/share/{message}/down"), body, Some(token), std::time::Duration::from_secs(15)).await;
+            }
+        }
+        (StatusCode::OK, Json(json!({ "stopped": mine.len() }))).into_response()
+    }
+
+    /// `wh check` from a remote run's pane: its repo's checks, by this Mac's
+    /// settings, run here in the run's folder (the worker that holds the
+    /// checkout), each reported to the run's control plane as it finishes.
+    /// They're **reported**, never witnessed (M4 repeats them).
+    fn checks(&self, l: &super::journal::Launch, token: &str) -> Response {
+        let Some(cwd) = l.activation.as_ref().and_then(|a| a.activate.as_ref()).map(|a| a.launch.cwd.clone()) else {
+            return agent_error(ErrorCode::NotFound, "This run has no folder here.");
+        };
+        let cfg = match crate::build::config::load() {
+            Ok(c) => c,
+            Err(e) => return agent_error(ErrorCode::InvalidState, &format!("This Mac's settings don't read: {e:#}")),
+        };
+        let t = match crate::checks::target_for_dir(&cfg, std::path::Path::new(&cwd)) {
+            Ok(t) => t,
+            Err(e) => return agent_error(ErrorCode::InvalidState, &format!("{e:#}")),
+        };
+        if t.specs.is_empty() {
+            return agent_error(ErrorCode::InvalidState, &format!("{} has no checks yet: add them in Settings, under Repos, or in build.lua", t.repo));
+        }
+        let names: Vec<String> = t.specs.iter().map(|s| s.name.clone()).collect();
+        let run = format!("{}-{}", l.attempt, crate::time::now_ms().replace([':', '.', '-'], ""));
+        let going = check_runs(|m| m.iter().find(|(k, r)| k.starts_with(&format!("{}-", l.attempt)) && !r.done).map(|(k, _)| k.clone()));
+        if let Some(r) = going {
+            return agent_error(ErrorCode::InvalidState, &format!("This run's checks are already running ({r})."));
+        }
+        check_runs(|m| m.insert(run.clone(), CheckRun { names: names.clone(), ..CheckRun::default() }));
+        let pin = self.w.pins().ok().and_then(|p| p.into_iter().find(|p| p.control == l.control));
+        let (w, token, id) = (self.w.clone(), token.to_string(), run.clone());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<crate::checks::Ran>();
+        let ran_id = run.clone();
+        tokio::spawn(async move {
+            let out = crate::checks::run_here(&t, tx.clone()).await;
+            check_runs(|m| {
+                if let Some(r) = m.get_mut(&ran_id) {
+                    r.error = out.err().map(|e| format!("{e:#}"));
+                }
+            });
+            // Only now is the run's end seen: after its error, if any.
+            drop(tx);
+        });
+        tokio::spawn(async move {
+            while let Some(ran) = rx.recv().await {
+                use base64::Engine;
+                let report = json!({
+                    "run": id, "name": ran.name, "command": ran.command, "required": ran.required, "repo": ran.repo, "head": ran.head,
+                    "dirty": ran.dirty, "exit": ran.exit, "ms": ran.ms, "output": base64::engine::general_purpose::STANDARD.encode(&ran.output),
+                });
+                let sent = match &pin {
+                    Some(pin) => signed(&w, pin, "POST", "/agent/v1/checks", serde_json::to_vec(&report).unwrap_or_default(), Some(&token), std::time::Duration::from_secs(60))
+                        .await
+                        .ok()
+                        .map(|(s, _, _)| s),
+                    None => None,
+                };
+                let result = json!({ "name": ran.name, "command": ran.command, "required": ran.required, "ok": ran.exit == Some(0), "exit": ran.exit, "ms": ran.ms, "reported": sent == Some(200) });
+                check_runs(|m| {
+                    if let Some(r) = m.get_mut(&id) {
+                        r.results.push(result);
+                    }
+                });
+            }
+            // The runner is done (its sender dropped), and each result reported.
+            check_runs(|m| {
+                if let Some(r) = m.get_mut(&id) {
+                    r.done = true;
+                }
+            });
+        });
+        (StatusCode::OK, Json(json!({ "run": run, "checks": names }))).into_response()
+    }
+}
+
+/// `GET /agent/v1/checks/{run}`: how a run's checks went, so far.
+fn check_state(run: &str) -> Response {
+    match check_runs(|m| m.get(run).cloned()) {
+        Some(r) => (StatusCode::OK, Json(json!({ "run": run, "running": !r.done, "checks": r.names, "results": r.results, "error": r.error }))).into_response(),
+        None => agent_error(ErrorCode::NotFound, "No check run of that name here."),
+    }
+}
+
+/// A hook from a pane that holds no run now: as `/api/hook` takes one.
+fn legacy_hook(hub: &crate::hub::Shared, body: &[u8]) -> Response {
+    let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    let (Some(event), Some(block)) = (v["event"].as_str(), v["block"].as_str()) else { return (StatusCode::OK, Json(json!({}))).into_response() };
+    let agent = v["agent"].as_str().unwrap_or("claude-code");
+    let done = crate::agents::hook(&mut hub.lock(), event, agent, block, &v["payload"]);
+    match done {
+        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Err(e) => failed(e),
+    }
+}
+
+/// A remote preview's watch, every five seconds: down when you answered
+/// its message (or its run's token stopped working: the run ended), or
+/// when this hub took it down (the pane closed, the app went quiet). The
+/// control plane hears that it's down.
+async fn watch_share(w: Worker, hub: crate::hub::Shared, pin: super::remote::Pin, token: String, https: u16, message: i64) {
+    let down = |why: &'static str| {
+        let (w, pin, token) = (w.clone(), pin.clone(), token.clone());
+        async move {
+            let body = serde_json::to_vec(&json!({ "why": why })).unwrap_or_default();
+            let _ = signed(&w, &pin, "POST", &format!("/agent/v1/share/{message}/down"), body, Some(&token), std::time::Duration::from_secs(15)).await;
+        }
+    };
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        if !crate::preview::is_up(&hub, https) {
+            down("the preview came down").await;
+            return;
+        }
+        match signed(&w, &pin, "GET", &format!("/agent/v1/share/{message}"), Vec::new(), Some(&token), std::time::Duration::from_secs(15)).await {
+            Ok((200, _, b)) => {
+                let v: Value = serde_json::from_slice(&b).unwrap_or(Value::Null);
+                if v["status"].as_str().is_some_and(|s| s != "open") {
+                    crate::preview::take_down(&hub, https, "you answered it").await;
+                    down("you answered it").await;
+                    return;
+                }
+            }
+            Ok((401 | 403 | 404, _, _)) => {
+                crate::preview::take_down(&hub, https, "the agent's run ended").await;
+                return;
+            }
+            _ => {}
+        }
+    }
 }

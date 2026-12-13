@@ -144,6 +144,7 @@ pub fn router(shared: Shared) -> Router {
         .merge(crate::control::api::routes())
         .merge(crate::control::enroll::routes())
         .merge(crate::control::worker_api::routes(shared.clone()))
+        .merge(crate::control::agent_api::routes(shared.clone()))
         .merge(crate::worker::remote::routes())
         .fallback(asset)
         .layer(middleware::from_fn(etag))
@@ -204,12 +205,14 @@ pub async fn serve(shared: Shared) -> Result<()> {
     // Vectors and other words the memory search lacks (crate::memory_find).
     crate::memory_find::warm(shared.clone());
     let tailnet_app = router(shared.clone()).layer(middleware::from_fn_with_state(shared.clone(), owner_only));
-    // The worker's local endpoint is on the socket only (docs/fleet-v2.md §8.1).
+    // The worker's local endpoint is on the socket only (docs/fleet-v2.md
+    // §8.1), and an agent's `/agent/v1/*` there goes through its worker,
+    // which knows each caller's process (§9.6, §10.7).
     let unix_app = match crate::worker::installed() {
-        Some(w) => app.clone().merge(crate::worker::local::router(w)),
+        Some(w) => crate::worker::local::with_agents(app.clone().merge(crate::worker::local::router(w.clone())), w, Some(shared.clone())),
         None => app.clone(),
     };
-    let on_unix = async { axum::serve(unix, unix_app).await.context("socket") };
+    let on_unix = async { crate::worker::local::serve(unix, unix_app).await.context("socket") };
     let on_http = async {
         let Some(addr) = http_addr() else { return std::future::pending::<Result<()>>().await };
         let tcp = tokio::net::TcpListener::bind(addr).await.with_context(|| format!("binding {addr}"))?;
@@ -232,7 +235,9 @@ pub(crate) async fn owner_only(State(shared): State<Shared>, mut req: Request, n
     // A worker's routes are signed by its enrolled key on every request
     // (docs/fleet-v2.md §10.1): a tagged node or a sandbox carries no
     // Tailscale login. The host-name check still applies (`guard`).
-    if is_worker_route(req.uri().path()) {
+    // So is an agent's, by its run token (§9.6), and through its worker,
+    // by the worker's key too (`control::agent_api`).
+    if is_worker_route(req.uri().path()) || crate::control::agent_api::is_route(req.uri().path()) {
         req.extensions_mut().insert(TailnetWorker);
         return next.run(req).await;
     }
@@ -262,7 +267,7 @@ async fn guard(State(shared): State<Shared>, req: Request, next: Next) -> Respon
     // (`fleet::api`), and a worker's by its enrolled key (`/worker/v1`,
     // `control::worker_api`): never a browser's, so neither carries a site
     // to check.
-    let peer = req.uri().path().starts_with("/fleet/v1/") || is_worker_route(req.uri().path());
+    let peer = req.uri().path().starts_with("/fleet/v1/") || is_worker_route(req.uri().path()) || crate::control::agent_api::is_route(req.uri().path());
     // The phone's one app, at another Mac's address (fleet phase 8): that
     // exact address, as a live member's hello names it, and only on what a
     // docket's page and the Inbox call. Anything else is as it always was.
@@ -372,7 +377,7 @@ fn same_origin(h: &HeaderMap, origin: &str) -> bool {
 
 // ---- handlers ----
 
-type ApiResult = std::result::Result<Json<Value>, (StatusCode, Json<Value>)>;
+pub(crate) type ApiResult = std::result::Result<Json<Value>, (StatusCode, Json<Value>)>;
 
 fn fail(status: StatusCode, msg: impl std::fmt::Display) -> (StatusCode, Json<Value>) {
     (status, Json(json!({ "error": msg.to_string() })))
@@ -2913,7 +2918,7 @@ async fn artifacts_list(State(shared): State<Shared>, Path(id): Path<String>) ->
 }
 
 #[derive(Deserialize)]
-struct Attach {
+pub(crate) struct Attach {
     #[serde(default)]
     title: Option<String>,
     #[serde(default)]
@@ -2924,7 +2929,7 @@ struct Attach {
     #[serde(default)]
     url: Option<String>,
     #[serde(default)]
-    block: Option<String>,
+    pub(crate) block: Option<String>,
     /// An image kept to compare with one already on the docket (its #):
     /// a screenshot of what was built, against the reference it follows.
     #[serde(default)]
@@ -2933,12 +2938,19 @@ struct Attach {
 
 /// Keep a file or a link on a docket: `wh attach`, or the app.
 async fn artifacts_attach(State(shared): State<Shared>, Path(id): Path<String>, Json(req): Json<Attach>) -> ApiResult {
-    use base64::Engine;
     let mut core = shared.lock();
+    let from = crate::messages::caller(&core, req.block.as_deref());
+    attach_as(&mut core, &id, &from, req)
+}
+
+/// `artifacts_attach` for a caller already known: a local pane's, or a
+/// remote agent's by its run token (`control::agent_api`).
+pub(crate) fn attach_as(core: &mut crate::hub::Core, id: &str, from: &crate::messages::Caller, req: Attach) -> ApiResult {
+    use base64::Engine;
+    let id = id.to_string();
     if core.store.state(&id).map_err(internal)?.is_none() {
         return Err(fail(StatusCode::NOT_FOUND, format!("no docket {id}")));
     }
-    let from = crate::messages::caller(&core, req.block.as_deref());
     let bytes = match &req.content {
         Some(c) => Some(base64::engine::general_purpose::STANDARD.decode(c).map_err(|e| fail(StatusCode::BAD_REQUEST, format!("content isn't base64: {e}")))?),
         None => None,
@@ -2956,7 +2968,7 @@ async fn artifacts_attach(State(shared): State<Shared>, Path(id): Path<String>, 
         && let Some(b) = &bytes
     {
         let digest = format!("sha256:{}", crate::record::hex::encode(&<sha2::Sha256 as sha2::Digest>::digest(b)));
-        if let Some(seq) = crate::artifacts::existing(&core, &id, Some(&digest), None, &crate::artifacts::clean_name(&name), &json!({})).map_err(internal)? {
+        if let Some(seq) = crate::artifacts::existing(core, &id, Some(&digest), None, &crate::artifacts::clean_name(&name), &json!({})).map_err(internal)? {
             return Ok(Json(json!({ "seq": seq, "new": false })));
         }
     }
@@ -2976,14 +2988,14 @@ async fn artifacts_attach(State(shared): State<Shared>, Path(id): Path<String>, 
             };
             return Err(fail(StatusCode::BAD_REQUEST, format!("--against compares an image an agent can open with an image: {why}")));
         }
-        let found = crate::images::list(&core, &id).map_err(internal)?.into_iter().any(|a| a["seq"] == n);
+        let found = crate::images::list(core, &id).map_err(internal)?.into_iter().any(|a| a["seq"] == n);
         if !found {
             return Err(fail(StatusCode::BAD_REQUEST, format!("#{n} isn't an image on {id}: `wh images {id}` lists them")));
         }
         extra["against"] = json!(n);
     }
     let a = crate::artifacts::New { title, name, bytes, url: req.url.clone(), source: source.into(), group: Some("Attached".into()), extra };
-    let (seq, new) = crate::artifacts::attach(&mut core, &id, &from.who, a).map_err(bad)?;
+    let (seq, new) = crate::artifacts::attach(core, &id, &from.who, a).map_err(bad)?;
     Ok(Json(json!({ "seq": seq, "new": new })))
 }
 
@@ -3197,27 +3209,27 @@ async fn memory_remember(State(shared): State<Shared>, Json(mut req): Json<Memor
 }
 
 #[derive(Deserialize)]
-struct MemoryRecall {
+pub(crate) struct MemoryRecall {
     #[serde(default)]
-    query: Option<String>,
+    pub(crate) query: Option<String>,
     #[serde(default)]
-    id: Option<String>,
+    pub(crate) id: Option<String>,
     #[serde(default)]
-    repo: Option<String>,
+    pub(crate) repo: Option<String>,
     #[serde(default)]
-    cwd: Option<String>,
+    pub(crate) cwd: Option<String>,
     #[serde(default)]
-    limit: Option<usize>,
+    pub(crate) limit: Option<usize>,
     /// Agents' memories not yet accepted too.
     #[serde(default)]
-    all: bool,
+    pub(crate) all: bool,
     #[serde(default)]
-    block: Option<String>,
+    pub(crate) block: Option<String>,
     #[serde(default)]
-    mode: Option<String>,
+    pub(crate) mode: Option<String>,
 }
 
-async fn memory_recall(State(shared): State<Shared>, Json(req): Json<MemoryRecall>) -> ApiResult {
+pub(crate) async fn memory_recall(State(shared): State<Shared>, Json(req): Json<MemoryRecall>) -> ApiResult {
     use crate::memory as m;
     if let Some(id) = req.id.as_deref() {
         let core = shared.lock();

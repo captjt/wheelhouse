@@ -56,6 +56,9 @@ pub struct Core {
     /// waiting exchanges, events held past a hole, when each worker last
     /// exchanged. Cloned out and used off the hub lock.
     pub workers: crate::control::worker_api::Links,
+    /// Remote bindings' views, fed by their workers' events (B6,
+    /// `control::live`); a remote block never enters `agents.by_block`.
+    pub live: crate::control::live::Bindings,
     /// Previews up now, by their tailnet port.
     pub previews: std::collections::BTreeMap<u16, crate::preview::Live>,
     /// The Review protocol's live state.
@@ -228,6 +231,7 @@ impl Core {
             starting: Default::default(),
             runs: Default::default(),
             workers: Default::default(),
+            live: Default::default(),
             previews: Default::default(),
             review: Default::default(),
             build: Default::default(),
