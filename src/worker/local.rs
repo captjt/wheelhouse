@@ -101,8 +101,14 @@ const DUPLICATE: &str = "Another pane already holds this launch: this one gets n
 /// pid holds it: 409. A registration before the create's reply proves the
 /// creation and fills in the identity.
 async fn register(State(w): State<Worker>, PeerPid(peer): PeerPid, Json(b): Json<RegisterBody>) -> Response {
-    // The pid it names is the caller's own, as the kernel says (M2-C r1).
-    if peer.is_some_and(|p| p != b.pid as i32) {
+    // The pid it names is the caller's own, as the kernel says (M2-C r1):
+    // never another live process's. A pid no process has (fake-rex's played
+    // wrapper, above any real one) can't be checked, and looks gone to the
+    // liveness sweep at once.
+    if let Some(p) = peer
+        && p != b.pid as i32
+        && ancestry().await.contains_key(&(b.pid as i32))
+    {
         return error(ErrorCode::Forbidden, "The pid a wrapper registers is its own.");
     }
     match w.register(&b) {
@@ -164,13 +170,16 @@ impl Worker {
 /// consumed once (V6: never for a void launch).
 async fn activate(State(w): State<Worker>, PeerPid(peer): PeerPid, Json(b): Json<ActivateBody>) -> Response {
     // Only the registered wrapper, or a process under it, asks for its
-    // Launch (M2-C r1).
+    // Launch (M2-C r1), when that wrapper is a live process (as `register`).
     if let Some(p) = peer
         && let Ok(Some(l)) = w.read(|t| t.launch_by_correlation(b.correlation))
         && let Some(r) = &l.registered
-        && !descends(&ancestry().await, p, r.pid as i32)
+        && p != r.pid as i32
     {
-        return error(ErrorCode::Forbidden, "This launch's Launch goes to its own wrapper.");
+        let anc = ancestry().await;
+        if anc.contains_key(&(r.pid as i32)) && !descends(&anc, p, r.pid as i32) {
+            return error(ErrorCode::Forbidden, "This launch's Launch goes to its own wrapper.");
+        }
     }
     let until = tokio::time::Instant::now() + w.settings.activate_hold;
     loop {

@@ -289,9 +289,14 @@ async fn r2_s7_a_stray_token_file_goes_at_boot() {
 async fn r2_nit_register_names_the_callers_own_pid() {
     let _lock = crate::settings::ENV_LOCK.lock().await;
     let (_d, _a, b, _pin) = pair("r2reg").await;
+    // Another live process's pid (launchd's, 1): refused.
     let body = json!({ "correlation": cs::new_id(), "block": "block:x", "pid": 1 }).to_string();
     let (status, resp) = raw(&b.dir.0.join("w.sock"), "POST", "/worker/local/v1/register", "", &body).await;
     assert_eq!(status, 403, "{resp}");
+    // The caller's own pid passes the check (and finds no launch here).
+    let body = json!({ "correlation": cs::new_id(), "block": "block:x", "pid": std::process::id() }).to_string();
+    let (status, resp) = raw(&b.dir.0.join("w.sock"), "POST", "/worker/local/v1/register", "", &body).await;
+    assert_eq!(status, 404, "{resp}");
 }
 
 /// Nit: a `claude -p` the pane's agent runs from a tool fires hooks too.
