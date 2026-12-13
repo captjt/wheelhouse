@@ -358,6 +358,8 @@ async fn r2_proto_s1_an_ended_receipt_releases_a_held_attempt() {
     let (_d, a, b, pin) = pair("r2-held").await;
     let run = a.submit(pin.worker, &b.work, "lose me");
     until_phase(&b, &a, run, 1, AttemptPhase::Running).await;
+    // Its agent runs (the wrapper exec'd): the quit below ends the agent.
+    b.until("the agent ran", || b.ran().is_some_and(|r| r.len() == 3)).await;
     let block = cs::binding_of(a.shared.lock().store.conn(), AttemptRef { run, n: 1 }).unwrap().unwrap().block.unwrap();
     quarantine(&a, run);
     let rev = a.run(run).revision;

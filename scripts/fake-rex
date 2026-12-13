@@ -166,7 +166,9 @@ monitor() { # session block pid tty
       return
     fi
     if kill -0 "$pid" 2>/dev/null; then
-      name=$(ps -o comm= -p "$pid" 2>/dev/null | sed 's#.*/##')
+      # The program can end between the two looks: ps then fails, and with
+      # set -e that would end this monitor, leaving the pane as it was.
+      name=$(ps -o comm= -p "$pid" 2>/dev/null | sed 's#.*/##' || true)
       [ -n "$name" ] || name=$last
     else
       name=""
