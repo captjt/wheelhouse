@@ -374,7 +374,7 @@ async fn events_past_a_hole_are_held_and_no_ack_crosses_it() {
     other.bytes = serde_json::to_string(&EventBody::Drained { active: vec![AttemptRef { run: RunId(cs::new_id()), n: 1 }] }).unwrap();
     other.digest = Digest::of(other.bytes.as_bytes());
     let r = go(vec![other]).await;
-    assert_eq!(acked(&r), 3 + 1 + HOLD_MAX as u64, "the cursor doesn't move");
+    assert!(r.acks.is_empty(), "a stopped stream isn't acknowledged (the lost-ack fixture's second branch): {:?}", r.acks);
     let committed: i64 =
         shared.lock().store.conn().query_row("SELECT committed FROM exec_cursors WHERE principal = ?1 AND stream = 'principal'", [&principal], |r| r.get(0)).unwrap();
     assert_eq!(committed as u64, 3 + 1 + HOLD_MAX as u64);

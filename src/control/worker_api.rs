@@ -854,6 +854,10 @@ fn take(shared: &Shared, links: &Links, who: &Authed, principal: &str, req: &Exc
         sorted.extend(mine);
     }
     let mut b = admit::batch(&mut core, &who.principal(), &sorted)?;
+    // A stream stopped by a conflict is acknowledged no further (A26, the
+    // lost-ack example's second branch): the worker keeps its own bytes.
+    let conflicted: Vec<Stream> = b.taken.iter().filter(|t| t.disposition == admit::Disposition::Conflict).map(|t| t.stream.clone()).collect();
+    b.acks.retain(|a| !conflicted.contains(&a.stream));
     // What came past a hole waits for it, at most 64 per stream; the
     // stream's cursor is answered as it is, never past the hole.
     for n in &b.need {
@@ -1024,6 +1028,8 @@ pub fn boot_of(c: &rusqlite::Connection, w: WorkerId) -> Result<Option<BootId>> 
     Ok(b.and_then(|b| BootId::parse(&b).ok()))
 }
 
+#[cfg(test)]
+mod fixtures;
 #[cfg(test)]
 mod p03;
 #[cfg(test)]

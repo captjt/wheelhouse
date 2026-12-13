@@ -571,3 +571,100 @@ async fn t08_a_slow_client_is_disconnected() {
     assert!(String::from_utf8_lossy(&buf).starts_with("HTTP/1.1 408"), "{}", String::from_utf8_lossy(&buf));
     assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
 }
+
+/// The worker's side of the `wire/` fixtures: pinned to the Studio's
+/// control key (32 bytes of 7), its link takes the fixture's Welcome and
+/// exchange replies as they are, and refuses each one with a byte changed,
+/// a Welcome from another control plane, and a reply with no signature.
+#[tokio::test]
+async fn the_link_takes_the_fixtures_signed_replies_and_refuses_a_changed_byte() {
+    use axum::routing::post;
+    let load = |name: &str| -> Value {
+        let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/execution/v1").join(name);
+        serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
+    };
+    let rw = load("wire/register-welcome.json");
+    let ex = load("wire/exchange.json");
+    // What the stand-in serves: a Welcome, then an exchange reply's signature and bytes.
+    type Served = (Vec<u8>, Option<String>, Vec<u8>);
+    let served: Arc<Mutex<Served>> = Arc::default();
+    let s1 = served.clone();
+    let s2 = served.clone();
+    let app = axum::Router::new()
+        .route(
+            "/worker/v1/register",
+            post(move || {
+                let s = s1.clone();
+                async move { (axum::http::StatusCode::OK, lock(&s).0.clone()) }
+            }),
+        )
+        .route(
+            "/worker/v1/exchange",
+            post(move || {
+                let s = s2.clone();
+                async move {
+                    let (_, sig, body) = lock(&s).clone();
+                    let mut r = axum::response::IntoResponse::into_response((axum::http::StatusCode::OK, body));
+                    if let Some(sig) = sig {
+                        r.headers_mut().insert("x-wh-control-sig", sig.parse().unwrap());
+                    }
+                    r
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let dir = crate::worker::journal::temp_dir("fixtures");
+    let w = Worker::open(
+        &dir.0.join("worker"),
+        super::super::Settings::new("/bin/wh".into(), dir.0.join("w.sock")),
+        Arc::new(super::super::observe::Later::default()),
+        super::super::rex::RexAdapter::open(Default::default()),
+    )
+    .unwrap();
+    let control_key = Key::from_seed(crate::hub::CONTROL_KEY, &[7u8; 32]).unwrap();
+    let welcome: Welcome = serde_json::from_value(rw["welcome"].clone()).unwrap();
+    let register: Register = serde_json::from_value(rw["register"].clone()).unwrap();
+    let pin = Pin {
+        control: welcome.header.control,
+        worker: WorkerId::parse("a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3").unwrap(),
+        enrollment: 1,
+        key: control_key.keyid(),
+        endpoint: format!("http://127.0.0.1:{port}"),
+        label: "mbp".into(),
+        authority: 1,
+        stopped: None,
+    };
+    let link = RemoteLink::new(&w, pin.clone()).unwrap();
+    // Register: the fixture's Welcome is taken; changed, or another control plane's, refused.
+    lock(&served).0 = serde_json::to_vec(&rw["welcome"]).unwrap();
+    let got = link.register(register.clone()).await.unwrap();
+    assert_eq!(got.header.session, welcome.header.session);
+    let mut changed = rw["welcome"].clone();
+    changed["header"]["connection"] = json!(4);
+    lock(&served).0 = serde_json::to_vec(&changed).unwrap();
+    assert!(link.register(register.clone()).await.unwrap_err().to_string().contains("isn't signed by the pinned control key"));
+    let other = RemoteLink::new(&w, Pin { control: ControlId(cs::new_id()), ..pin.clone() }).unwrap();
+    lock(&served).0 = serde_json::to_vec(&rw["welcome"]).unwrap();
+    assert!(other.register(register.clone()).await.is_err(), "a Welcome for another control plane");
+    // Exchange: each fixture reply is taken with its signature; a changed byte or none, refused.
+    for x in ex["exchanges"].as_array().unwrap() {
+        let req: ExchangeRequest = serde_json::from_value(x["request"].clone()).unwrap();
+        let body = x["response_bytes"].as_str().unwrap().as_bytes().to_vec();
+        let sig = x["headers"]["x-wh-control-sig"].as_str().unwrap().to_string();
+        *lock(&served) = (Vec::new(), Some(sig.clone()), body.clone());
+        let r = link.exchange(req.clone()).await.unwrap();
+        assert_eq!(serde_json::to_vec(&r).unwrap(), body);
+        let mut bent = body.clone();
+        let at = bent.len() - 3;
+        bent[at] = if bent[at] == b'1' { b'2' } else { b'1' };
+        *lock(&served) = (Vec::new(), Some(sig.clone()), bent);
+        assert!(link.exchange(req.clone()).await.unwrap_err().to_string().contains("didn't sign"));
+        *lock(&served) = (Vec::new(), None, body);
+        assert!(link.exchange(req).await.unwrap_err().to_string().contains("no x-wh-control-sig"));
+    }
+    server.abort();
+}

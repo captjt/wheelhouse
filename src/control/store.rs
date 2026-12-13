@@ -334,6 +334,10 @@ pub const META_EMBEDDED: &str = "exec.embedded_worker";
 
 /// A new 128-bit ID: 32 lowercase hex on the wire (§2.1).
 pub fn new_id() -> Id128 {
+    #[cfg(test)]
+    if let Some(id) = NEXT_IDS.with(|q| q.borrow_mut().pop_front()) {
+        return id;
+    }
     let r = crate::record::keys::random32();
     let mut b = [0u8; 16];
     b.copy_from_slice(&r[..16]);
@@ -1193,6 +1197,12 @@ pub fn outbox_pending(c: &Connection, principal: &str) -> Result<Vec<crate::exec
     let mut st = c.prepare("SELECT body FROM exec_outbox WHERE principal = ?1 AND state = 'pending' ORDER BY cmd_seq")?;
     let rows = st.query_map([principal], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
     rows.iter().map(|b| Ok(serde_json::from_str(b)?)).collect()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For a test that replays a fixture: the IDs `new_id` gives next, in order.
+    pub static NEXT_IDS: std::cell::RefCell<std::collections::VecDeque<Id128>> = const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
 }
 
 /// Every command issued for an attempt, whatever came of it, oldest first
