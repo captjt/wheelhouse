@@ -623,11 +623,7 @@ async fn a_cancel_goes_to_the_dispatcher_once() {
     for k in ["run", "alias", "docket", "created_at", "updated_at", "spec_digest"] {
         want[k] = v["run"][k].clone();
     }
-    // The answer's run carries `permitted` too (review m1-d1 r3a), which
-    // canceled.json doesn't give yet: a canceled run permits nothing.
-    let mut got = v["run"].clone();
-    assert_eq!(got.as_object_mut().unwrap().remove("permitted"), Some(json!([])));
-    assert_eq!(got, want, "canceled.json's run: canceled, ended, revision 2");
+    assert_eq!(v["run"], want, "canceled.json's run: canceled, ended, revision 2, permitting nothing");
     assert_eq!(
         *hub.d.cancels.lock().unwrap(),
         [Cancel { run: acc.run, expected_revision: 1, expected_attempt: None, reason: None, keep_pane: false }],
