@@ -1313,7 +1313,7 @@ fn prepare(core: &mut Core) -> Result<bool> {
 /// lock; read the snapshot and plan off it; commit the plan and drive what's
 /// placed under it again. Returns the basic creates to run, and the dockets
 /// a run is held for.
-fn pass(shared: &Shared) -> (Vec<AttemptRef>, BTreeSet<String>) {
+pub(crate) fn pass(shared: &Shared) -> (Vec<AttemptRef>, BTreeSet<String>) {
     // 1. Withdraw what's stuck, then copy the facts. Nothing is planned
     // until the embedded worker's link has registered on this boot (§18.7:
     // no queue opens on a half-read budget); what's placed is still driven.
