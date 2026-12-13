@@ -14,11 +14,13 @@ fn rid(n: u8) -> RunId {
     RunId(Id128::from_bytes([n; 16]))
 }
 
-/// The feed fixture's worker capabilities: a full `Capabilities` (r2-N7).
+/// The feed fixture's capabilities for mbp: a full `Capabilities` (r2-N7).
 fn caps() -> serde_json::Value {
     let f: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/execution/v1/m3/feed.json")).unwrap()).unwrap();
-    f["snapshot"][0]["response"]["body"]["items"][1]["object"]["capabilities"].clone()
+    let items = f["snapshot"][0]["response"]["body"]["items"].as_array().unwrap();
+    let mbp = items.iter().find(|i| i["subject"]["worker"] == "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3").expect("mbp's view");
+    mbp["object"]["capabilities"].clone()
 }
 
 fn host(c: &Connection, w: WorkerId, label: &str, grant: &str, caps: Option<&str>) {
@@ -127,7 +129,8 @@ fn a_worker_view_is_complete_with_the_control_planes_slots() {
     assert!(matches!(v.observation, Observation::Current { age_ms: 1200 }), "{:?}", v.observation);
     assert_eq!(v.capabilities.as_ref().map(|x| x.limits.slots), Some(4));
     assert_eq!(v.runtimes.len(), 1);
-    assert_eq!((v.runtimes[0].backend.as_str(), v.runtimes[0].quarantined), ("cli", false));
+    // Its RuntimeCap creates with Rex's key (`server_lifetime`): the Api backend.
+    assert_eq!((v.runtimes[0].backend.as_str(), v.runtimes[0].quarantined), ("api", false));
     assert_eq!(v.attempts.len(), 1);
     assert_eq!((v.attempts[0].alias.as_str(), v.attempts[0].phase, v.attempts[0].held), ("D-12/r1.1", AttemptPhase::Running, false));
     let json = serde_json::to_value(&v).unwrap();
