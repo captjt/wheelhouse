@@ -442,3 +442,54 @@ async fn t21_mixed_panes_one_driver_no_duplicate_docket() {
     assert!(b.s.w.inventory(h.pin.control).unwrap().capacity.unmanaged_agents >= 1);
     let _ = std::process::Command::new("kill").arg("-9").arg(pid.to_string()).status();
 }
+
+/// T02 (remote), §15.2's M2-B row: a failed read on the laptop never
+/// completes the Studio's live work. With A's run going on B, B's Rex
+/// restarts and its pane's session view fails, then its program status:
+/// held past every grace, A's attempt stays Running, no end reaches A, and
+/// B makes no docket. Complete evidence restores it with no second start;
+/// the true exit is then handled once.
+#[tokio::test]
+async fn t02_a_failed_read_on_the_laptop_never_ends_the_studios_run() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let h = TwoHubs::new("t02", json!({})).await;
+    let (a, b) = (&h.a, &h.b);
+    let work = b.s.work.to_string_lossy().into_owned();
+    let (status, v) = b.s.post_start(json!({ "app": "claude", "cwd": work, "prompt": "Keep at it" }), None).await;
+    assert_eq!(status, 200, "{v}");
+    let run = run_id(&v["run"]);
+    let block = v["block"].as_str().unwrap().to_string();
+    let session = b.s.world.read()["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["windows"].as_array().unwrap().iter().any(|w| w["blocks"].as_array().unwrap().iter().any(|x| x["block_id"] == block.as_str())))
+        .unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let dockets = b.dockets();
+    let restart = |b: &Laptop| b.s.world.edit(|w| w["restarts"] = json!(w["restarts"].as_u64().unwrap_or(0) + 1));
+    for (key, id) in [("fail_view", session.as_str()), ("fail_status", block.as_str())] {
+        b.s.world.edit(|w| w[key] = json!([id]));
+        restart(b);
+        b.s.until(&format!("B's read with {key} is partial"), || b.s.w.observe.coverage() == crate::mirror::Coverage::Partial).await;
+        // Past the worker's grace (600 ms here) and several sweeps.
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert_eq!(a.attempt(run, 1).phase, AttemptPhase::Running, "{key}: a failed read ended A's run");
+        assert!(h.a_events(run, 1, "ended").is_empty() && h.a_events(run, 1, "stopped").is_empty(), "{key}: no end reached A");
+        assert!(b.s.w.partition.remote(&block).is_some(), "{key}: still held for A");
+        assert_eq!(b.dockets(), dockets, "{key}: no docket on B");
+        b.s.world.edit(|w| w[key] = json!(false));
+        restart(b);
+        b.s.until("B's read is complete again", || b.s.w.observe.coverage() == crate::mirror::Coverage::Complete).await;
+    }
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(a.attempt(run, 1).phase, AttemptPhase::Running);
+    assert_eq!((h.a_run(run).current_n, h.a_binds(run), b.panes().len()), (Some(1), 1, 1), "no second start");
+    // The true exit, once.
+    b.quit(&block);
+    h.until_a_phase(run, AttemptPhase::Ended).await;
+    assert_eq!(h.a_events(run, 1, "ended").iter().filter(|e| e["disposition"] == "admitted").count(), 1);
+    assert_eq!(b.dockets(), dockets);
+}
