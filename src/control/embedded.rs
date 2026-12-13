@@ -261,6 +261,9 @@ impl ControlLink for Embedded {
                 }
                 Ok((connection as u64, cs::authority(c)?, acks, resume))
             })?;
+            // Its capacity and runtimes, for the views (§23.2): it has no
+            // link of its own to show.
+            core.workers.embedded_registered(worker, &r);
             core.runs.set_linked();
             core.runs.wake();
             let features = r.capabilities.as_ref().map(|c| c.features.iter().filter(|f| FEATURES.contains(&f.as_str())).cloned().collect()).unwrap_or_default();

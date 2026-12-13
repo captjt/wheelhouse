@@ -11,6 +11,7 @@ use crate::execution::wire::{CapacityNow, Cursors, EventBody, Need, RuntimeInven
 use crate::record::keys::Key;
 use axum::body::Body;
 use serde_json::Value;
+use std::time::Instant;
 use tower::ServiceExt;
 
 /// The laptop's key in the fixtures: bytes 32 to 63.
@@ -301,26 +302,30 @@ async fn a_rex_two_workers_drive_quarantines_both_until_one_is_revoked() {
     assert!(audit.iter().filter(|a| *a == "quarantine").count() >= 2 && audit.contains(&"revoke".to_string()) && audit.contains(&"resolve".to_string()), "{audit:?}");
 }
 
-/// §10.4: at most 8 registers at once; the ninth gets 429 with
-/// `retry_after_ms` and jitter.
+/// §10.4 and §20.1: at most 8 registers at once; the ninth gets 429 with
+/// `retry_after_ms` = 500 + 250 × min(6, refused in the last second) + 0 to
+/// 500 ms of jitter, and `retry-after` in whole seconds.
 #[tokio::test]
 async fn the_ninth_register_at_once_gets_429_with_jitter() {
     let shared = hub();
     let c = Caller::new(&shared, "mbp", laptop_key());
     let links = shared.lock().workers.clone();
     let held: Vec<_> = (0..MAX_REGISTERS).map(|_| links.0.registers.clone().try_acquire_owned().unwrap()).collect();
-    let mut waits = BTreeSet::new();
-    for _ in 0..5 {
+    let mut jitters = BTreeSet::new();
+    for k in 0..8u64 {
         let body = serde_json::to_vec(&c.register_body(BootId(cs::new_id()), "host-mbp")).unwrap();
-        let (status, _, bytes) = send(&shared, c.request("POST", "/worker/v1/register", &body)).await;
+        let (status, headers, bytes) = send(&shared, c.request("POST", "/worker/v1/register", &body)).await;
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
         let e = error_of(&bytes);
         assert_eq!(e["code"], "admission_pressure");
         let ms = e["retry_after_ms"].as_u64().unwrap();
-        assert!((500..2000).contains(&ms), "{ms}");
-        waits.insert(ms);
+        let base = 500 + 250 * k.min(6);
+        assert!((base..=base + 500).contains(&ms), "refusal {k}: {ms}");
+        assert_eq!(headers["retry-after"], ms.div_ceil(1000).to_string().as_str());
+        assert!(headers.contains_key("x-wh-control-sig"), "signed (V14e)");
+        jitters.insert(ms - base);
     }
-    assert!(waits.len() > 1, "jittered: {waits:?}");
+    assert!(jitters.len() > 1, "jittered: {jitters:?}");
     drop(held);
     register_http(&shared, &c, BootId(cs::new_id()), "host-mbp").await;
 }

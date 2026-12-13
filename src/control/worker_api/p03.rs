@@ -14,6 +14,7 @@ use super::tests::{fixture, hub, inventory};
 use super::*;
 use crate::control::enroll::{EnrollKind, InviteRequest, invite};
 use crate::record::keys::Key;
+use std::time::Instant;
 
 /// One stand-in worker: a key, an enrollment, a clock offset.
 struct Sim {
@@ -98,8 +99,9 @@ async fn pass(n: usize, quiet: usize, slow_inventory: bool, offsets: bool) -> Re
         sims.push(Arc::new(Sim { key, worker: e.worker, enrollment: e.enrollment, control: e.control, offset_ms, base: base.clone(), client: client.clone() }));
     }
     let links = shared.lock().workers.clone();
-    // Handshake availability: the listener is up, every worker tries now.
-    let ready = Instant::now();
+    // Handshake availability: the listener is up, every worker tries now
+    // (on the hub's clock, as the links read it).
+    let ready = links.now();
     let retried = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let stop: Vec<Arc<std::sync::atomic::AtomicBool>> = (0..n).map(|_| Arc::default()).collect();
     let (offers_tx, mut offers) = tokio::sync::mpsc::unbounded_channel::<(WorkerId, Instant)>();
@@ -133,9 +135,9 @@ async fn pass(n: usize, quiet: usize, slow_inventory: bool, offsets: bool) -> Re
     // Every worker's healthy inventory.
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut took: Vec<Duration> = loop {
-        let t: Vec<Option<Instant>> = sims.iter().map(|s| links.healthy_at(s.worker)).collect();
+        let t: Vec<Option<u64>> = sims.iter().map(|s| links.healthy_at(s.worker)).collect();
         if t.iter().all(Option::is_some) {
-            break t.into_iter().map(|x| x.unwrap().saturating_duration_since(ready)).collect();
+            break t.into_iter().map(|x| Duration::from_millis(x.unwrap().saturating_sub(ready))).collect();
         }
         assert!(Instant::now() < deadline, "not every worker's inventory was taken in 30 s");
         tokio::time::sleep(Duration::from_millis(20)).await;
