@@ -166,6 +166,9 @@ pub struct Runs {
     /// The basic attempts the last boot left were settled (V11c): once per
     /// process, even when the loop is started again.
     recovered: bool,
+    /// Dockets a share is under way for (V13d): a second share of one waits
+    /// its turn by refusing.
+    pub sharing: BTreeSet<String>,
 }
 
 impl Runs {
@@ -1304,55 +1307,102 @@ fn tracked(core: &Core, a: AttemptRef) -> Result<bool> {
 /// create's wait, and a margin.
 pub const SHARE_WAIT: Duration = Duration::from_secs(45);
 
-/// V11d, before `docket` becomes a shared docket's alias (N9: a shared
-/// docket has no runs). Each live run on a pane the tracker doesn't hold
-/// is canceled (`cancel_for_share`); then, without the hub lock, up to
-/// `wait`, each run canceled is waited for to end. After it:
-/// - a run on a tracked pane is the tracker's, ended at the alias (`left`);
-/// - a basic run left Unknown (A31us, A20u) is marked lost (A28, `lost`,
-///   `via: share`, audited `shared`), held until absence proof; its pane,
-///   if it turns up, takes M0's path onto the shared docket;
-/// - any other run still live refuses the share, naming each.
+/// V13d, before `docket` becomes a shared docket's alias (N9: a shared
+/// docket has no runs). It judges what's live, not what it canceled, under
+/// the hub lock each time it looks:
+/// 1. **Look:** every live run on the docket not on a tracked pane.
+/// 2. **Cancel** those not yet at `desired = cancel` (R2; A20, or A20u).
+/// 3. **Wait,** without the lock, up to `wait`, until the only ones left are
+///    basic Unknown runs at `desired = cancel`.
+///
+/// Each look also checks the share can still go (`share_ready`: its pen
+/// here, not shared meanwhile), so a pen move during the wait refuses it
+/// before anything is made on the workspace. A refusal marks nothing lost:
+/// the cancels stand, and it says so. Step 4 is `settle_for_share`, in the
+/// hold that makes the alias.
 pub async fn clear_for_share(shared: &Shared, docket: &str, wait: Duration) -> std::result::Result<(), String> {
     let why = format!("{docket} is being shared");
-    let canceled = {
+    {
         let mut core = shared.lock();
-        cancel_for_share(&mut core, docket, &why).map_err(|e| format!("{docket}'s runs couldn't be canceled before its share: {e:#}"))?
-    };
-    if canceled.is_empty() {
-        return Ok(());
+        share_ready(&core, docket)?;
+        cancel_for_share(&mut core, docket, &why).map_err(|e| format!("{docket}'s runs couldn't be canceled before its share: {e:#}"))?;
     }
     let deadline = tokio::time::Instant::now() + wait;
     loop {
-        let left = live_on(&shared.lock(), docket).map_err(|e| format!("{e:#}"))?;
-        if left.iter().all(|(_, _, tracked)| *tracked) || tokio::time::Instant::now() >= deadline {
-            break;
+        {
+            let core = shared.lock();
+            share_ready(&core, docket)?;
+            let (others, _) = for_share(&core, docket).map_err(|e| format!("{e:#}"))?;
+            if others.is_empty() {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(not_shared(docket, &others));
+            }
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    let mut core = shared.lock();
-    let mut refused = Vec::new();
-    for (r, a, tracked) in live_on(&core, docket).map_err(|e| format!("{e:#}"))? {
+}
+
+/// V13d step 4, in the same lock hold that makes the alias: everything
+/// rechecked (the pen, `shared_as`, the live runs). Only basic Unknown runs
+/// at `desired = cancel` left: they're marked lost (A28, `via: share`), and
+/// the alias can be made. Anything else live refuses, and nothing is
+/// marked lost. Runs on tracked panes are the tracker's (`left`).
+pub fn settle_for_share(core: &mut Core, docket: &str) -> std::result::Result<(), String> {
+    share_ready(core, docket)?;
+    let (others, lost) = for_share(core, docket).map_err(|e| format!("{e:#}"))?;
+    if !others.is_empty() {
+        return Err(not_shared(docket, &others));
+    }
+    for (r, a) in lost {
+        lost_for_share(core, &r, &a).map_err(|e| format!("{docket} wasn't shared: {}.{} couldn't be marked lost: {e:#}", r.alias(), a.n))?;
+    }
+    Ok(())
+}
+
+/// Whether `docket` can still be shared from here: its pen here, and not
+/// shared meanwhile.
+fn share_ready(core: &Core, docket: &str) -> std::result::Result<(), String> {
+    if let Some(h) = core.pen_away(docket) {
+        return Err(format!("{docket} wasn't shared: its pen went to {h} meanwhile. Its runs' cancels stand"));
+    }
+    match core.store.state(docket) {
+        Ok(Some(st)) => match st.shared_as {
+            Some(to) => Err(format!("{docket} was shared as {to} meanwhile")),
+            None => Ok(()),
+        },
+        Ok(None) => Err(format!("no docket {docket}")),
+        Err(e) => Err(format!("{docket} couldn't be read: {e:#}")),
+    }
+}
+
+/// The live runs on `docket` not on a tracked pane: (any but a canceled
+/// basic Unknown one, the canceled basic Unknown ones).
+type Live = (Vec<RunRow>, Vec<(RunRow, cs::AttemptRow)>);
+
+fn for_share(core: &Core, docket: &str) -> Result<Live> {
+    let (mut others, mut lost) = (Vec::new(), Vec::new());
+    for (r, a, tracked) in live_on(core, docket)? {
         if tracked {
             continue;
         }
         match a {
-            Some(a) if a.kind == AttemptKind::Basic && a.phase == AttemptPhase::Unknown => {
-                if let Err(e) = lost_for_share(&mut core, &r, &a) {
-                    refused.push(format!("{} ({e:#})", r.alias()));
-                }
-            }
-            _ => refused.push(format!("{} ({})", r.alias(), cs::word(&r.status).replace('_', " "))),
+            Some(a) if r.desired == Desired::Cancel && a.kind == AttemptKind::Basic && a.phase == AttemptPhase::Unknown => lost.push((r, a)),
+            _ => others.push(r),
         }
     }
-    if refused.is_empty() {
-        return Ok(());
-    }
-    Err(format!(
-        "{docket} wasn't shared: its runs canceled for the share haven't ended: {}. Look with wh run show {}, and share it again once they have",
-        refused.join(", "),
-        refused[0].split(' ').next().unwrap_or_default()
-    ))
+    Ok((others, lost))
+}
+
+/// The refusal: nothing moved, nothing marked lost, the cancels stand.
+fn not_shared(docket: &str, others: &[RunRow]) -> String {
+    let list: Vec<String> = others.iter().map(|r| format!("{} ({})", r.alias(), cs::word(&r.status).replace('_', " "))).collect();
+    format!(
+        "{docket} wasn't shared: its runs haven't ended: {}. Their cancels stand, and nothing was marked lost. Look with wh run show {}, and share it again once they have",
+        list.join(", "),
+        others[0].alias()
+    )
 }
 
 /// The runs on `docket` that haven't ended: each with its current attempt,
@@ -1378,11 +1428,13 @@ fn live_on(core: &Core, docket: &str) -> Result<Vec<(RunRow, Option<cs::AttemptR
 }
 
 /// V11d: a basic run left Unknown by a share's wait ends `lost` (A28, as the
-/// owner's `mark_lost`), held until absence proof, `via: share`.
+/// owner's `mark_lost`), held until absence proof, `via: share`. Only a
+/// run at `desired = cancel` (V13d).
 fn lost_for_share(core: &mut Core, r: &RunRow, a: &cs::AttemptRow) -> Result<()> {
     let me = a.attempt_ref();
     core.commit(&[Who::Hub, Who::Owner], |tx, s| {
         let (Some(r), Some(a)) = (cs::run(tx.conn(), r.run_id)?, cs::attempt(tx.conn(), me)?) else { return Ok(()) };
+        anyhow::ensure!(r.desired == Desired::Cancel, "{} isn't canceled", r.alias());
         let step = tr::step(&a.attempt(), &Event::MarkLost, Actor::Owner).map_err(|e| anyhow!("{e}"))?;
         let by = s.owner().to_string();
         let fx = Effects { end: Some(admit::End::new(Outcome::Lost, ReasonCode::Lost)), by: Some(by), hold: true, via: Some("share"), ..Default::default() };

@@ -930,15 +930,31 @@ pub async fn share(shared: &Shared, local: &str) -> Result<Value> {
         ensure!(!matches!(st.protocol.as_str(), "review" | "build"), "{local} is {}'s; sharing protocol dockets comes later", st.protocol);
         st
     };
-    // V11d: the docket keeps no live run once it's shared (N9). Each one not
-    // on a tracked pane is canceled and waited for, without the lock; one
-    // that won't end refuses the share, and nothing moves.
+    // V13d: the docket keeps no live run once it's shared (N9). One share of
+    // it at a time.
+    {
+        let mut core = shared.lock();
+        if !core.runs.sharing.insert(local.to_string()) {
+            bail!("{local} is being shared already");
+        }
+    }
+    let _sharing = Sharing { shared: shared.clone(), docket: local.to_string() };
+    // Each live run not on a tracked pane is canceled and waited for,
+    // without the lock; one that won't end refuses the share, with nothing
+    // made on the workspace and nothing marked lost.
     crate::control::dispatch::clear_for_share(shared, local, crate::control::dispatch::SHARE_WAIT).await.map_err(|e| anyhow!(e))?;
     // The local history stays here: it has your approvals and prompts in it,
     // unredacted. The share names it by its head, so you can show it later.
     let id = open_shared(shared, json!({ "local": local, "head": st.head, "entries": st.entries, "title": st.title, "status": st.status, "protocol": st.protocol, "intent": st.intent.as_ref().map(|i| i.body.clone()) }), vec![]).await?;
     {
         let mut core = shared.lock();
+        // V13d step 4, in this hold: everything rechecked; the canceled basic
+        // runs left Unknown marked lost; anything else live refuses. (The
+        // workspace has the shared docket by now: said, for its owner.)
+        if let Err(e) = crate::control::dispatch::settle_for_share(&mut core, local) {
+            say!("teams: {local} wasn't shared, though the workspace has {id} for it now: {e}");
+            bail!(e);
+        }
         // Fleet v2: each run on a pane here ends on `local`'s own record
         // first (`left`, via the share), before `local` becomes an alias;
         // its panes then move as below, with no run (docs/fleet-v2.md §6.4).
@@ -1338,6 +1354,19 @@ pub fn gate_answered(core: &mut Core, ask: i64, choice: Option<&str>) -> Result<
     save_gates(core, &g)?;
     core.live_changed();
     Ok(())
+}
+
+/// The share under way for a docket (V13d): another one of it is refused
+/// until this one ends, however it ends.
+struct Sharing {
+    shared: Shared,
+    docket: String,
+}
+
+impl Drop for Sharing {
+    fn drop(&mut self) {
+        self.shared.lock().runs.sharing.remove(&self.docket);
+    }
 }
 
 #[cfg(test)]

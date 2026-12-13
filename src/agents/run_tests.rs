@@ -734,6 +734,13 @@ fn in_workspace(core: &mut Core) {
 /// the shared docket `to`: each run on a pane here ends first, then the
 /// `shared_as`, the alias, and each pane's move, as today.
 fn as_share_does(core: &mut Core, local: &str, to: &str) {
+    crate::control::dispatch::settle_for_share(core, local).unwrap();
+    alias_now(core, local, to);
+}
+
+/// The alias itself, as the share makes it after its checks: each run on a
+/// pane here ended, then the `shared_as`, the alias, and each pane's move.
+fn alias_now(core: &mut Core, local: &str, to: &str) {
     end_runs_for_share(core, local, to);
     core.append(local, "set", &Who::Owner, None, json!({ "shared_as": to })).unwrap();
     core.team.as_mut().unwrap().aliases.insert(local.into(), to.into());
@@ -1074,7 +1081,16 @@ fn r3_v11d_a_transition_after_the_alias_commits_and_drops_its_entries() {
     in_workspace(&mut core);
     let (acc, me, _, _) = at::registered(&mut core, "abababababababababababababababab", "block:sh1");
     let d = acc.docket.clone();
-    as_share_does(&mut core, &d, "ACME-1");
+    // Forced: canceled, then made an alias with no wait (V13d's own rule
+    // never leaves a live run there; this is its backstop).
+    crate::control::dispatch::cancel_locked(
+        &mut core,
+        &crate::control::dispatch::Submitter::Owner,
+        acc.run,
+        crate::control::dispatch::Cancel::plain(crate::control::dispatch::Pane::Close, None),
+    )
+    .unwrap();
+    alias_now(&mut core, &d, "ACME-1");
     assert_eq!(attempt(&core, me).phase, AttemptPhase::Stopping, "canceled before the share");
     let stopped = EventBody::Stopped { never_started: true, process_gone: false, workspace: crate::execution::wire::WorkspaceDisposition::Released };
     let stream = format!("attempt:{}.{}", me.run.hex(), me.n);
@@ -1149,6 +1165,58 @@ fn r4_v12_a_docket_with_a_live_run_isnt_closed_when_another_ends() {
     assert!(next.is_ok(), "a start on it is accepted: {:?}", next.err().map(|e| e.message));
 }
 
+// ==== PROBES (review m1-d1 r3) ====
+
+/// PROBE r3-S1: the owner cancels a basic run whose create's outcome is
+/// unknown (A20u: Unknown, desired = cancel), the natural move after the
+/// route's 502, then shares its docket. `clear_for_share` cancels nothing
+/// new (`desired` is cancel already), so it returns at once: no wait, no
+/// mark-lost. The docket becomes an alias with the run live on it. Its pane
+/// then turns up and closes. Does the run end, or can the owner end it?
+#[test]
+fn probe_r3_a_share_after_the_owners_cancel_skips_v11d_and_the_run_never_ends() {
+    use crate::control::dispatch::{Cancel, Pane, Submitter, cancel_locked, clear_for_share};
+    use crate::execution::transition::{self as tr, Actor, Event};
+    let mut core = at::core();
+    in_workspace(&mut core);
+    let (acc, me) = basic_unknown_run(&mut core, "f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1", "rex:mini");
+    cancel_locked(&mut core, &Submitter::Owner, acc.run, Cancel::plain(Pane::Close, None)).unwrap();
+    assert_eq!(attempt(&core, me).phase, AttemptPhase::Unknown, "A20u");
+    let d = acc.docket.clone();
+    let shared = crate::hub::Shared::new(core);
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let t0 = std::time::Instant::now();
+    rt.block_on(clear_for_share(&shared, &d, std::time::Duration::from_secs(5))).unwrap();
+    drop(rt);
+    let mut core = shared.lock();
+    let a = attempt(&core, me);
+    eprintln!("PROBE r3-S1: clear_for_share returned Ok in {:?}; the attempt is {:?}, held {}", t0.elapsed(), a.phase, a.held);
+    as_share_does(&mut core, &d, "ACME-1");
+    eprintln!("PROBE r3-S1: shared; the attempt is {:?}", attempt(&core, me).phase);
+    // Its pane turns up: adopted to close it (V11e: whatever the pen).
+    on_host(&mut core, "mini", "block:s1x", &d);
+    eprintln!("PROBE r3-S1: its pane turned up; the attempt is {:?}, tracked on {:?}", attempt(&core, me).phase, core.agents.by_block.get("block:s1x").map(|t| t.docket.clone()));
+    // Its close (no runtime here: done by hand), then the tracker's grace.
+    gone_for_good(&mut core, "block:s1x");
+    let a = attempt(&core, me);
+    let r = cs::run(core.store.conn(), acc.run).unwrap().unwrap();
+    eprintln!(
+        "PROBE r3-S1: its pane closed; the attempt is {:?}, the run {:?} desired {:?}, tracked {}",
+        a.phase,
+        r.status,
+        r.desired,
+        core.agents.by_block.contains_key("block:s1x")
+    );
+    let again = cancel_locked(&mut core, &Submitter::Owner, acc.run, Cancel::plain(Pane::Close, None)).map(|s| s.status);
+    eprintln!(
+        "PROBE r3-S1: the owner's cancel: {again:?}; mark_lost: {:?}; resolve: {:?}; supersede: {:?}",
+        tr::step(&a.attempt(), &Event::MarkLost, Actor::Owner).map(|s| s.edge),
+        tr::step(&a.attempt(), &Event::Resolve, Actor::Owner).map(|s| s.edge),
+        tr::step(&a.attempt(), &Event::Supersede, Actor::Owner).map(|s| s.edge)
+    );
+    assert_eq!(attempt(&core, me).phase, AttemptPhase::Ended, "PROBE r3-S1: the run never ends, and no owner command applies");
+}
+
 /// V13c (review m1-d1 r3): two panes carrying a canceled Unknown basic
 /// run's name: the adoption by name finds doubt and takes neither.
 #[test]
@@ -1182,4 +1250,104 @@ fn r5_v13c_two_panes_by_one_name_move_nothing() {
     reconcile(&mut core, ["block:tw1".to_string(), "block:tw2".to_string()]);
     assert_eq!(attempt(&core, me).phase, AttemptPhase::Unknown, "neither adopted");
     assert!(!core.agents.by_block.get("block:tw1").is_some_and(|t| t.docket == acc.docket) && !core.agents.by_block.get("block:tw2").is_some_and(|t| t.docket == acc.docket));
+}
+
+/// A run placed on `docket` (A1: offered) that no worker takes: canceled,
+/// it stays Stopping, a run a share's wait can't see end.
+fn placed_on(core: &mut Core, docket: &str, request: &str) -> crate::execution::ids::RunId {
+    let mut spec = at::spec_a();
+    spec.target = crate::execution::spec::Target::Docket { docket: docket.into() };
+    let acc = crate::control::accept::submit_in(core, &at::submission(spec, request)).unwrap();
+    crate::control::dispatch::place(core, acc.run).unwrap();
+    acc.run
+}
+
+/// V13d: a share refused because a run won't end within its wait marks
+/// nothing lost, though a canceled basic Unknown run is on the docket too;
+/// the cancels stand, and the refusal says so. The settle in the alias's
+/// hold refuses the same way.
+#[tokio::test]
+async fn r5_v13d_a_refused_share_marks_nothing_lost() {
+    use crate::control::dispatch::{clear_for_share, settle_for_share};
+    let mut core = at::core();
+    let (acc, me) = basic_unknown_run(&mut core, "f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8", "rex:mini");
+    let d = acc.docket.clone();
+    let other = placed_on(&mut core, &d, "f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9");
+    let shared = crate::hub::Shared::new(core);
+    let e = clear_for_share(&shared, &d, std::time::Duration::from_millis(300)).await.unwrap_err();
+    assert!(e.contains("Their cancels stand, and nothing was marked lost"), "{e}");
+    let mut core = shared.lock();
+    assert_eq!(cs::run(core.store.conn(), other).unwrap().unwrap().desired, crate::execution::state::Desired::Cancel, "its cancel stands");
+    assert_eq!(attempt(&core, me).phase, AttemptPhase::Unknown, "not marked lost");
+    assert!(settle_for_share(&mut core, &d).is_err());
+    assert_eq!(attempt(&core, me).phase, AttemptPhase::Unknown, "not marked lost in the hold either");
+}
+
+/// V13d: a second share after a refusal judges what's live: the run the
+/// first one canceled ended since, so this one goes, and marks the basic
+/// Unknown one lost in the alias's hold.
+#[tokio::test]
+async fn r5_v13d_a_second_share_after_a_refusal_goes() {
+    use crate::control::dispatch::{clear_for_share, settle_for_share};
+    let mut core = at::core();
+    let (acc, me) = basic_unknown_run(&mut core, "fafafafafafafafafafafafafafafafa", "rex:mini");
+    let d = acc.docket.clone();
+    let other = placed_on(&mut core, &d, "fbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfb");
+    let shared = crate::hub::Shared::new(core);
+    assert!(clear_for_share(&shared, &d, std::time::Duration::from_millis(300)).await.is_err());
+    // Meanwhile the run the first share canceled ends (its worker's Stopped: here, R2 by hand).
+    {
+        let mut core = shared.lock();
+        let a = cs::attempt(core.store.conn(), crate::execution::ids::AttemptRef { run: other, n: 1 }).unwrap().unwrap();
+        core.commit(&[Who::Hub], |tx, s| {
+            let r = cs::run(tx.conn(), other)?.unwrap();
+            let step = crate::execution::transition::step(
+                &a.attempt(),
+                &crate::execution::transition::Event::Stopped { never_started: true, process_gone: false },
+                crate::execution::transition::Actor::Worker,
+            )
+            .unwrap();
+            crate::control::admit::apply(
+                tx,
+                s,
+                &r,
+                &a,
+                step,
+                crate::control::admit::Effects { end: Some(crate::control::admit::End::new(Outcome::Canceled, ReasonCode::CanceledByOwner)), ..Default::default() },
+            )
+        })
+        .unwrap();
+    }
+    clear_for_share(&shared, &d, std::time::Duration::from_millis(300)).await.unwrap();
+    let mut core = shared.lock();
+    settle_for_share(&mut core, &d).unwrap();
+    let a = attempt(&core, me);
+    assert_eq!((a.phase, a.outcome), (AttemptPhase::Ended, Some(Outcome::Lost)));
+}
+
+/// V13d: a pen move during the share's wait refuses it at the next look,
+/// before the share would make anything on the workspace.
+#[tokio::test]
+async fn r5_v13d_a_pen_move_during_the_wait_refuses_the_share() {
+    let dir = std::env::temp_dir().join(format!("wh-test-v13d-pen-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _keep = crate::hub::TestDir(dir.clone());
+    let (mut core, _) = crate::hub::fleet_tests::mbp_with_studio(&dir);
+    at::enroll(&mut core);
+    let d = core.open(&Who::Owner, "Shared soon", json!({ "protocol": "none" })).unwrap();
+    placed_on(&mut core, &d, "fcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfc");
+    let shared = crate::hub::Shared::new(core);
+    let mover = {
+        let (shared, d) = (shared.clone(), d.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            crate::hub::fleet_tests::pen_to_studio(&mut shared.lock(), &d);
+        })
+    };
+    let t = std::time::Instant::now();
+    let e = crate::control::dispatch::clear_for_share(&shared, &d, std::time::Duration::from_secs(10)).await.unwrap_err();
+    mover.await.unwrap();
+    assert!(e.contains("its pen went to studio meanwhile"), "{e}");
+    assert!(t.elapsed() < std::time::Duration::from_secs(5), "refused at the next look, not after the wait");
 }

@@ -1074,14 +1074,10 @@ pub fn end_runs_for_share(core: &mut Core, local: &str, to: &str) -> Vec<crate::
     if !out.is_empty() {
         settle_wake(core);
     }
-    // A run with no pane tracked here yet (queued, placing, starting, or
-    // Unknown) is canceled (A20) through M1-D1's cancel, the lead's option
-    // (b): once `local` is an alias, its admission couldn't write it.
-    match crate::control::dispatch::cancel_for_share(core, local, to) {
-        Ok(c) if !c.is_empty() => say!("runs: {local}: {} canceled before its share", c.join(", ")),
-        Ok(_) => {}
-        Err(e) => say!("runs: {local}: its starting runs couldn't be read before the share: {e:#}"),
-    }
+    // A run with no pane tracked here was canceled and waited for before
+    // (`dispatch::clear_for_share`), and settled in this hold
+    // (`dispatch::settle_for_share`, V13d): nothing is canceled here.
+    let _ = to;
     out
 }
 

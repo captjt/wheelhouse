@@ -1046,15 +1046,19 @@ fn the_launch_sites_are_only_the_ones_section_7_2_names() {
 /// on a docket whose pane isn't tracked yet (here placed, its offer out)
 /// is canceled before the docket is shared, on its own record, so it never
 /// reaches an admission the alias would refuse.
-#[test]
-fn a_share_cancels_the_runs_not_yet_on_a_pane() {
+#[tokio::test]
+async fn a_share_cancels_the_runs_not_yet_on_a_pane() {
     let mut core = crate::control::admit::tests::core();
     let d = core.open(&crate::hub::Who::Owner, "Retry webhooks", json!({ "protocol": "none" })).unwrap();
     let mut spec = crate::control::admit::tests::spec_a();
     spec.target = Target::Docket { docket: d.clone() };
     let acc = submit_in(&mut core, &Submitter::Owner, rid(REQ), spec, None, Origin::Start, PolicyInput::start(), &BTreeMap::new()).unwrap();
     assert_eq!(cs::run(core.store.conn(), acc.run).unwrap().unwrap().status, RunStatus::Placing);
-    crate::agents::end_runs_for_share(&mut core, &d, "ACME-3");
+    // The share's cancel is `clear_for_share`'s (V13d); here no worker
+    // ends the run, so the wait refuses, and the cancel stands.
+    let shared = Shared::new(core);
+    assert!(clear_for_share(&shared, &d, Duration::from_millis(300)).await.is_err());
+    let core = shared.lock();
     let r = cs::run(core.store.conn(), acc.run).unwrap().unwrap();
     assert_eq!(r.desired, Desired::Cancel, "canceled before the share");
     let e = entries(&core, &d);
@@ -1136,6 +1140,8 @@ async fn r3_v11d_a_basic_unknown_run_is_marked_lost_by_the_share() {
     let (acc, me) = crate::agents::run_tests::basic_unknown_run(&mut core, "abababababababababababababababac", "rex:mini");
     let shared = Shared::new(core);
     clear_for_share(&shared, &acc.docket, Duration::from_millis(300)).await.unwrap();
+    // V13d: marked lost in the hold that makes the alias.
+    settle_for_share(&mut shared.lock(), &acc.docket).unwrap();
     let core = shared.lock();
     let a = cs::attempt(core.store.conn(), me).unwrap().unwrap();
     assert_eq!((a.phase, a.outcome, a.held), (AttemptPhase::Ended, Some(crate::execution::codes::Outcome::Lost), true));
