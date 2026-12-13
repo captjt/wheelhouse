@@ -35,7 +35,7 @@ use crate::execution::transition::{self as tr, Actor, AttemptKind, Edge, Event};
 use crate::execution::wire::{self, Command, Lane, Place};
 use crate::execution::worker::{Capacity, WorkerState};
 use crate::hub::{Core, Shared, Unwritable, Who};
-use crate::scheduler::{self, Candidate, Choice, Snapshot};
+use crate::scheduler::m1::{self as scheduler, Candidate, Choice, Snapshot};
 use crate::store::Tx;
 
 /// Who submits a run (not the wire `Principal`, which is a worker or
