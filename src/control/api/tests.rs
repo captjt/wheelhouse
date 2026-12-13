@@ -542,7 +542,7 @@ fn what_a_run_permits_follows_its_state() {
     let get = |c: &Core| {
         let r = cs::run(c.store.conn(), acc.run).unwrap().unwrap();
         let a = cs::attempt(c.store.conn(), me).unwrap();
-        permitted(&r, a.as_ref())
+        crate::control::views::permitted(&r, a.as_ref())
     };
     assert_eq!(get(&c), ["cancel"]);
     to_phase(&mut c, me, Event::Reconcile(Evidence::Doubt), Actor::Observer, ReasonCode::CoverageFailed);
@@ -987,9 +987,10 @@ async fn the_embedded_worker_is_listed_with_its_live_attempts() {
         (w["worker"].as_str(), w["label"].as_str(), w["kind"].as_str(), w["state"].as_str()),
         (Some(worker().hex().as_str()), Some("mbp"), Some("embedded"), Some("active"))
     );
-    assert_eq!(w["attempts"], json!([{ "run": me.run.hex(), "n": 1 }]));
-    assert_eq!((w["capacity"]["slots_total"].as_u64(), w["capacity"]["slots_free"].as_u64()), (Some(u32::MAX as u64), Some(u32::MAX as u64 - 1)), "one slot charged");
-    assert_eq!(w["observation"]["quality"], "unknown", "no worker runs in this test");
+    // M3: §23.2's view, in full (control::views).
+    assert_eq!(w["attempts"][0]["attempt"], json!({ "run": me.run.hex(), "n": 1 }));
+    assert_eq!((w["charged"].as_u64(), &w["slots"]), (Some(1), &Value::Null), "one slot charged, of no limit");
+    assert_eq!(w["observation"]["quality"], "current", "the hub's own worker");
     assert_eq!(w["grant"]["trust"], "owner");
     for name in ["mbp", WORKER_HEX] {
         let (st, one) = hub.get(&format!("/api/v1/workers/{name}")).await;
