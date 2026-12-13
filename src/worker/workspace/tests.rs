@@ -814,3 +814,25 @@ async fn an_activate_runs_its_agent_in_the_attempts_own_worktree() {
     let (f, _) = h.offer_and_prepare(WorkspaceSpec::Folder { path: folder.to_string_lossy().into_owned() }, None).await;
     assert_eq!(h.w.launch_cwd(h.control, f, "/somewhere"), Some("/somewhere".to_string()));
 }
+
+/// A look that decided to remove a worktree checks again once it has the
+/// clone's lock: one a prepare began making meanwhile stays.
+#[tokio::test]
+async fn a_look_never_removes_what_a_prepare_began_meanwhile() {
+    let h = H::new("race", |_, _| {});
+    let (a, offer) = prepared(&h).await;
+    h.w.tx(|t| t.set_reservation(offer, ReservationState::Released)).unwrap();
+    let lock = clone_lock(&h.s.clone);
+    let held = lock.lock().await;
+    let w = h.w.clone();
+    let look = tokio::spawn(async move { release(&w).await });
+    // The look waits on the clone's lock, its mind made up.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!look.is_finished());
+    let making = Making::new(&h.w.ws_path(a));
+    drop(held);
+    assert!(look.await.unwrap().unwrap().is_empty());
+    assert!(h.w.ws_path(a).is_dir());
+    drop(making);
+    assert_eq!(release(&h.w).await.unwrap(), [h.w.ws_path(a)]);
+}

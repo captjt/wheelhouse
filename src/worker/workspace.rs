@@ -605,14 +605,25 @@ fn clone_of(worktree: &Path) -> Option<PathBuf> {
 /// Remove a worktree under `ws/`, its clone's lock taken: through git when
 /// its clone is known, then whatever is left.
 async fn remove(git: &Git, path: &Path) {
+    remove_if(git, path, || true).await;
+}
+
+/// As `remove`, if `still` holds once the clone's lock is taken (a look
+/// checks again that no prepare has begun making it). True when removed.
+async fn remove_if(git: &Git, path: &Path, still: impl Fn() -> bool) -> bool {
     match clone_of(path) {
         Some(clone) => {
             let lock = clone_lock(&clone);
             let _held = lock.lock().await;
+            if !still() {
+                return false;
+            }
             remove_locked(git, &clone, path).await;
         }
+        None if !still() => return false,
         None => remove_left(path).await,
     }
+    true
 }
 
 /// As `remove`, the caller holding the clone's lock.
@@ -674,7 +685,9 @@ async fn sweep_with(w: &Worker, full: Option<&dyn Clock>) -> Result<Vec<PathBuf>
         if keep.is_some_and(|k| !expired(k)) {
             continue;
         }
-        remove(&git, &path).await;
+        if !remove_if(&git, &path, || !making().contains(&path)).await {
+            continue;
+        }
         if let (Some(a), Some(_)) = (a, keep) {
             w.journal(|j| j.forget_meta(&keep_key(a)))?;
         }
