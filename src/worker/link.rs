@@ -28,6 +28,16 @@ pub trait ControlLink: Send + Sync {
     fn enrollment(&self) -> EnrollmentGen {
         1
     }
+    /// The worker ID this control plane knows the worker by: a remote one
+    /// gave it at enrollment (§10.3); the embedded one knows the journal's.
+    fn worker(&self) -> Option<crate::execution::ids::WorkerId> {
+        None
+    }
+    /// Over the network (M2-A): events packed to §10.8's limits, the
+    /// inventory sent as deltas, the heartbeat jittered.
+    fn remote(&self) -> bool {
+        false
+    }
     fn register(&self, r: Register) -> BoxFut<'_, Result<Welcome>>;
     /// Answers at once with what's there, or waits up to `wait_ms` for a
     /// command. A newer exchange supersedes a waiting one (S4).
@@ -112,7 +122,7 @@ impl Worker {
             minor_min: 0,
             minor_max: crate::execution::wire::PROTOCOL_MINOR,
             control,
-            principal: Principal::Worker { worker: self.worker, enrollment: link.enrollment() },
+            principal: Principal::Worker { worker: link.worker().unwrap_or(self.worker), enrollment: link.enrollment() },
             boot: self.boot,
             capabilities: Some(self.capabilities()),
             pools: vec![],
@@ -201,19 +211,23 @@ impl Worker {
         let welcome = link.register(self.register_message(link.as_ref())?).await?;
         self.welcome(control, &welcome).await?;
         let header: Header = welcome.header.clone();
+        let mut out = Outgoing::default();
         loop {
             // A new event supersedes a waiting exchange (S4). Listened for
             // before the journal is read, so an event another task journals
             // in between wakes it, rather than waiting out the exchange.
             let (notified, events) = self.unacked_and_listening(control)?;
             let ack_commands = self.journal(|j| j.commands_acked(control))?;
+            let (events, inventory, wait_ms) =
+                if link.remote() { self.outgoing(control, events, &welcome.tuning, &mut out).await? } else { (events, None, welcome.tuning.max_wait_ms) };
             let idle = events.is_empty();
-            let req = ExchangeRequest { header: header.clone(), ack_commands, events, inventory: None, wait_ms: if idle { welcome.tuning.max_wait_ms } else { 0 } };
+            let req = ExchangeRequest { header: header.clone(), ack_commands, events, inventory, wait_ms: if idle { wait_ms } else { 0 } };
             let reply = tokio::select! {
                 r = link.exchange(req) => Some(r?),
                 _ = notified, if idle => None,
             };
             let Some(reply) = reply else { continue };
+            out.snapshot |= reply.snapshot_wanted;
             self.journal(|j| j.ack(control, &reply.acks))?;
             let mut commands = reply.commands;
             commands.sort_by_key(|c| c.cmd_seq);
@@ -224,6 +238,95 @@ impl Worker {
             }
         }
     }
+}
+
+/// What a remote link sends next, beyond the journal's events (§10.4
+/// step 4, §10.8): the inventory's revision and what it last sent, and
+/// the events it sent last time.
+#[derive(Default)]
+struct Outgoing {
+    revision: u64,
+    last: Option<String>,
+    /// The control plane asked for a snapshot (`snapshot_wanted`).
+    snapshot: bool,
+    sent: Vec<(String, u64)>,
+}
+
+impl Worker {
+    /// A remote exchange's events, inventory and wait (§10.8): events to the
+    /// limits, in the journal's lane order (an event over the size limit is
+    /// never sent: it's said once, and its stream waits); the inventory as
+    /// a delta on the revision sent last when it changed, or a snapshot
+    /// when one was asked for; the wait jittered by up to 2 s. The same
+    /// events sent again with no ack between wait half a second first.
+    async fn outgoing(
+        &self,
+        control: ControlId,
+        events: Vec<crate::execution::wire::WireEvent>,
+        t: &crate::execution::wire::Tuning,
+        o: &mut Outgoing,
+    ) -> Result<(Vec<crate::execution::wire::WireEvent>, Option<Inventory>, u32)> {
+        let events = pack(events, t);
+        let sent: Vec<(String, u64)> = events.iter().map(|e| (super::journal::stream_name(&e.stream), e.seq)).collect();
+        if !sent.is_empty() && sent == o.sent {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+        o.sent = sent;
+        if o.revision == 0 {
+            // Register sent revision 1, in full.
+            o.revision = 1;
+            o.last = Some(Self::inventory_key(&self.inventory(control)?));
+        }
+        let now = self.inventory(control)?;
+        let key = Self::inventory_key(&now);
+        let inventory = if o.snapshot || o.last.as_deref() != Some(key.as_str()) {
+            let base = if o.snapshot { None } else { Some(o.revision) };
+            o.revision += 1;
+            o.snapshot = false;
+            o.last = Some(key);
+            Some(Inventory { revision: o.revision, base, ..now })
+        } else {
+            None
+        };
+        let jitter = (crate::record::keys::random32()[0] as u32 * 2000 / 255).min(t.max_wait_ms);
+        Ok((events, inventory, t.max_wait_ms - jitter))
+    }
+
+    /// What an inventory says, without its revision: whether it changed.
+    fn inventory_key(i: &Inventory) -> String {
+        let mut v = serde_json::to_value(i).unwrap_or_default();
+        v["revision"] = serde_json::Value::Null;
+        v["base"] = serde_json::Value::Null;
+        v.to_string()
+    }
+}
+
+/// Events to §10.8's limits: at most `max_events`, each at most
+/// `max_event_bytes`, the body under `max_body_bytes`. A stream stops at
+/// the first event that doesn't fit, so nothing after a hole is sent.
+pub fn pack(events: Vec<crate::execution::wire::WireEvent>, t: &crate::execution::wire::Tuning) -> Vec<crate::execution::wire::WireEvent> {
+    let budget = (t.max_body_bytes as usize).saturating_sub(64 << 10);
+    let mut used = 0usize;
+    let mut stopped: Vec<crate::execution::wire::Stream> = Vec::new();
+    let mut out = Vec::new();
+    for e in events {
+        if stopped.contains(&e.stream) {
+            continue;
+        }
+        let size = e.bytes.len() + 512;
+        if e.bytes.len() > t.max_event_bytes as usize {
+            say!("worker: event {} of {} is {} bytes, over the limit: its stream waits", e.seq, super::journal::stream_name(&e.stream), e.bytes.len());
+            stopped.push(e.stream.clone());
+            continue;
+        }
+        if out.len() >= t.max_events as usize || used + size > budget {
+            stopped.push(e.stream.clone());
+            continue;
+        }
+        used += size;
+        out.push(e);
+    }
+    out
 }
 
 #[cfg(test)]

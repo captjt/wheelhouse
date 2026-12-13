@@ -1411,6 +1411,8 @@ fn serve() -> Result<()> {
         supervise("the worker", shared.clone(), worker::run_embedded);
         supervise("the dispatcher", shared.clone(), control::dispatch::run);
         supervise("the worker's link", shared.clone(), control::embedded::run);
+        supervise("the worker's remote links", shared.clone(), worker::remote::run_installed);
+        supervise("worker freshness", shared.clone(), control::worker_api::run);
         // The stall sweep and its quarantine (docs/fleet-v2.md §4.6, V8).
         supervise("liveness", shared.clone(), control::liveness::run);
         // Each run's new revision as a `run` event (docs/fleet-v2.md §9.2).

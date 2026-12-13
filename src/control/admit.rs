@@ -799,6 +799,12 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, worker: WorkerId, ev: &WireEve
     if step.edge == Edge::A20a && matches!(body, EventBody::Started { .. }) {
         fx.claim = binding.as_ref().map(|b| json!({ "source": "wheelhouse", "agent": { "app": "agent", "host": "local", "block": b.block, "rex_session": "", "pane": b.label } }));
     }
+    // A remote attempt's start (A11, A23a): the claim the embedded path's
+    // `started_embedded` writes, its agent on the worker's Rex (M2-A).
+    let remote_start = matches!(step.edge, Edge::A11 | Edge::A23a) && a.kind == AttemptKind::Remote && matches!(body, EventBody::Started { .. });
+    if remote_start && let Some(b) = &binding {
+        fx.claim = Some(remote_claim(tx.conn(), &run, b, worker)?);
+    }
     // Same-phase edges that only record a binding's facts (A7, A29).
     match (&body, step.edge) {
         (EventBody::Bound { binding: b }, Edge::A7) => {
@@ -866,12 +872,67 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, worker: WorkerId, ev: &WireEve
         _ => {}
     }
     let applied = apply(tx, s, &run, &a, step, fx)?;
+    if remote_start {
+        remote_started(tx, s, &run, binding.as_ref())?;
+    }
     follow_up(tx, &run, &applied, step, &body)?;
     let entry = applied.written.iter().find_map(|w| match w {
         Written::Stored(st) => Some(st.id.clone()),
         Written::Queued(_) => None,
     });
     Ok((Disposition::Admitted, None, entry))
+}
+
+/// The claim a remote attempt's start writes (A11's Record column): as
+/// `started_embedded`'s, its pane on the worker's Rex, named by the worker.
+fn remote_claim(c: &rusqlite::Connection, run: &RunRow, b: &cs::BindingRow, worker: WorkerId) -> Result<Value> {
+    let spec = run.spec()?;
+    let policy = run.policy();
+    let shown = policy.shown.clone().unwrap_or_else(|| match &spec.workspace {
+        crate::execution::spec::WorkspaceSpec::Folder { path } => crate::paths::tilde(path),
+        crate::execution::spec::WorkspaceSpec::Git { repo, .. } => repo.clone(),
+    });
+    let session = if policy.session_label.is_empty() { crate::start::SESSION.to_string() } else { policy.session_label.clone() };
+    let host = cs::worker(c, worker)?.map(|w| w.label).unwrap_or_default();
+    let agent = crate::record::fold::AgentRef {
+        app: cs::word(&spec.agent.app),
+        host,
+        block: b.block.clone().unwrap_or_default(),
+        rex_session: session,
+        pane: b.label.clone(),
+        cwd: Some(shown),
+    };
+    let mut claim = json!({ "source": "wheelhouse", "agent": agent });
+    if let Some(role) = &spec.role.label {
+        claim["role"] = Value::String(role.clone());
+    }
+    Ok(claim)
+}
+
+/// After a remote attempt's start commits its claim: the docket goes
+/// `in_progress` from `todo`, and its prompt is noted, as the embedded
+/// path does (A11's Record column).
+fn remote_started(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, b: Option<&cs::BindingRow>) -> Result<()> {
+    if let Some(b) = b {
+        tx.conn().execute(
+            "UPDATE exec_activations SET state = 'consumed', settled_at = ?2 WHERE binding_id = ?1 AND state = 'issued'",
+            params![b.binding_id.hex(), crate::time::now_ms()],
+        )?;
+    }
+    if s.writable(tx, &run.docket).is_err() {
+        return Ok(());
+    }
+    if tx.state(&run.docket)?.is_some_and(|st| st.status == "todo") {
+        let set = s.sign(tx, &run.docket, "set", &Who::Hub, None, json!({ "status": "in_progress" }), Vec::new())?;
+        tx.append_staged(&set)?;
+    }
+    let prompt = run.spec()?.prompt.map(|p| p.text).filter(|p| !p.is_empty());
+    if let Some(p) = prompt {
+        let block = b.and_then(|b| b.block.clone()).unwrap_or_default();
+        let n = s.sign(tx, &run.docket, "note", &Who::Owner, Some(p), json!({ "via": "prompt", "from": "wheelhouse", "block": block }), Vec::new())?;
+        tx.append_staged(&n)?;
+    }
+    Ok(())
 }
 
 /// A remote worker's receipt, checked (§4.2 A19): it verifies under the

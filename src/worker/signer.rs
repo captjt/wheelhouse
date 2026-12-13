@@ -21,6 +21,12 @@ impl ReceiptSigner {
         ReceiptSigner { key: Arc::new(key) }
     }
 
+    /// The worker's key itself: a remote link signs its requests with it,
+    /// the key it enrolled (docs/fleet-v2.md §10.2).
+    pub fn key(&self) -> Key {
+        (*self.key).clone()
+    }
+
     /// `ed25519:<hex>`: the key a control plane verifies the receipt by.
     pub fn keyid(&self) -> String {
         self.key.keyid()

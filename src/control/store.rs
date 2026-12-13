@@ -1195,6 +1195,14 @@ pub fn outbox_pending(c: &Connection, principal: &str) -> Result<Vec<crate::exec
     rows.iter().map(|b| Ok(serde_json::from_str(b)?)).collect()
 }
 
+/// Every command issued for an attempt, whatever came of it, oldest first
+/// (what a blob request checks its Prepare against, §10.1).
+pub fn outbox_of(c: &Connection, a: AttemptRef) -> Result<Vec<crate::execution::wire::WireCommand>> {
+    let mut st = c.prepare("SELECT body FROM exec_outbox WHERE run_id = ?1 AND n = ?2 ORDER BY principal, cmd_seq")?;
+    let rows = st.query_map(params![a.run.hex(), a.n], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.iter().map(|b| Ok(serde_json::from_str(b)?)).collect()
+}
+
 /// Every Bind issued for an attempt, oldest first: the spawn a `NotCreated`
 /// names is its place here (A8a, A8).
 pub fn binds_of(c: &Connection, a: AttemptRef) -> Result<Vec<crate::execution::wire::Bind>> {
@@ -1244,10 +1252,14 @@ pub fn attempt_state(c: &Connection, run: &RunRow, a: &AttemptRow) -> Result<Att
         Some(w) => worker(c, w)?.map(|x| x.label).unwrap_or_default(),
         None => String::new(),
     };
-    let obs: (String, Option<String>) =
-        c.query_row("SELECT obs_quality, obs_reason FROM exec_attempts WHERE run_id = ?1 AND n = ?2", params![a.run_id.hex(), a.n], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let obs: (String, Option<String>, Option<String>) =
+        c.query_row("SELECT obs_quality, obs_reason, obs_at FROM exec_attempts WHERE run_id = ?1 AND n = ?2", params![a.run_id.hex(), a.n], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
     let observation = match obs.0.as_str() {
         "current" => Observation::Current { age_ms: 0 },
+        // Its remote worker missed `stale_after` (§10.8, M2-A).
+        "unreachable" => Observation::Unreachable { since: obs.2.clone().unwrap_or_default() },
         _ => Observation::Unknown { reason: parse_opt(obs.1)?.unwrap_or(ReasonCode::Unreconciled) },
     };
     let binding = match binding_of(c, a.attempt_ref())? {

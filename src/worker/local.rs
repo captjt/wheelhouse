@@ -273,6 +273,11 @@ impl Worker {
         if l.fenced {
             return Ok(error(ErrorCode::AlreadyEnded, CANCELED));
         }
+        // A remote control plane's attempt: the worker admits it (§5.4 #3b).
+        if self.is_remote(l.control) {
+            self.exec_remote(&l, &a)?;
+            return Ok((StatusCode::OK, Json(json!({}))).into_response());
+        }
         let Some(admit) = self.admit().cloned() else {
             return Ok(error(ErrorCode::Unavailable, "Wheelhouse can't start agents here yet: try again."));
         };

@@ -147,7 +147,8 @@ pub struct Runs {
     pub worker: Option<crate::worker::Worker>,
     /// Wakes the dispatcher's loop.
     pub wake: Arc<Notify>,
-    /// New commands in the outbox: wakes the embedded link's waiting exchange.
+    /// New commands in the outbox: wakes every link's waiting exchange (the
+    /// embedded one and the remote workers', `notify_waiters`).
     pub outbox: Arc<Notify>,
     /// A run's watch: its count of changes, for `until_bound` (S6).
     watches: HashMap<RunId, watch::Sender<u64>>,
@@ -451,7 +452,7 @@ pub fn place_tx(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, run: RunId) -> 
 pub fn after_place(core: &mut Core, run: RunId, placed: Placed) {
     match placed {
         Placed::Nothing => {}
-        Placed::Offered(_) => core.runs.outbox.notify_one(),
+        Placed::Offered(_) => core.runs.outbox.notify_waiters(),
         Placed::Basic(a) => core.runs.push_basic(a),
         Placed::Held { docket, pen } => {
             if pen {
@@ -592,7 +593,7 @@ fn hold(c: &rusqlite::Connection, r: &RunRow, code: ReasonCode, text: String, at
 pub fn drive(core: &mut Core) -> Result<bool> {
     let prepared = prepare(core)?;
     if prepared {
-        core.runs.outbox.notify_one();
+        core.runs.outbox.notify_waiters();
     }
     Ok(prepared)
 }
@@ -1023,7 +1024,7 @@ fn finish(core: &mut Core, run: RunId, after: After) {
         core.live_changed();
     }
     if after.outbox {
-        core.runs.outbox.notify_one();
+        core.runs.outbox.notify_waiters();
     }
     core.runs.changed(run);
     core.runs.wake();

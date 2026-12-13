@@ -48,7 +48,12 @@ impl Worker {
             }
             Command::Drain(_) | Command::Undrain => {
                 let drain = matches!(cmd.body, Command::Drain(_));
-                self.mem(|m| m.draining = drain);
+                // A remote control plane drains its own offers only (M2-A).
+                if self.is_remote(control) {
+                    self.remote_drain(control, drain);
+                } else {
+                    self.mem(|m| m.draining = drain);
+                }
                 let active: Vec<AttemptRef> = self.read(|t| Ok(open_launches(t)?.into_iter().map(|l| l.attempt).collect()))?;
                 self.tx(|t| {
                     t.put_command(control, cmd, "accepted")?;
@@ -56,8 +61,12 @@ impl Worker {
                 })?;
                 self.events.notify_waiters();
             }
-            Command::Revoke(_) => {
-                self.mem(|m| m.revoked = true);
+            Command::Revoke(r) => {
+                if self.is_remote(control) {
+                    self.remote_revoke(control, &r.reason);
+                } else {
+                    self.mem(|m| m.revoked = true);
+                }
                 self.tx(|t| t.put_command(control, cmd, "accepted"))?;
             }
             // Provider commands aren't a worker's.
@@ -81,7 +90,9 @@ impl Worker {
     /// Cancel declines it (S4); so does a draining worker; the workspace
     /// lock is `wj_lock`. Slots are `u32::MAX` in M1 (§8.2): nothing queues.
     fn offer(&self, control: ControlId, cmd: &WireCommand, o: &Offer) -> Result<()> {
-        let stopped = self.mem(|m| m.draining || m.revoked);
+        let stopped = self.mem(|m| m.draining || m.revoked) || self.remote_stopped(control);
+        // §10.8: a full outbox takes no new work; control and terminal events go on.
+        let full = self.outbox_full(control);
         let stream = Stream::Attempt { attempt: o.attempt };
         let reserved = self.tx(|t| {
             t.put_command(control, cmd, "accepted")?;
@@ -91,6 +102,9 @@ impl Worker {
             }
             if stopped {
                 return decline(ReasonCode::Declined, false);
+            }
+            if full {
+                return decline(ReasonCode::DiskLow, false);
             }
             let r = Reservation {
                 offer: o.offer,
@@ -385,6 +399,10 @@ impl Worker {
     /// included, is closed with proof and ends `Stopped {never_started}`
     /// (A21); without proof yet, the sweep tries again (C2).
     pub(super) async fn stop(&self, l: &super::journal::Launch, close_pane: bool) -> Result<()> {
+        // A remote attempt that ran proves its own stop (A21, M2-A).
+        if self.stop_remote(l, close_pane).await? {
+            return Ok(());
+        }
         if l.ran() {
             if let (Some(block), Some(session)) = (l.block(), l.session()) {
                 if close_pane {

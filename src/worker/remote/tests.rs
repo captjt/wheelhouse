@@ -1,0 +1,485 @@
+//! Two hubs on stand-ins, in process (docs/fleet-v2.md §14.2, M2-A): a
+//! control plane ("the Studio", A) serving `/worker/v1` on loopback HTTP,
+//! and a worker ("mbp", B) on its own fake-rex world whose only link is
+//! remote. B enrolls with A's invite; a run pinned to B goes Running with a
+//! stand-in agent and ends; a cancel follows the same path; A, then B,
+//! restart mid-run with no second create; B is drained, then revoked.
+
+use super::*;
+use crate::control::dispatch::tests::{World, wh_bin};
+use crate::control::store as cs;
+use crate::execution::ids::RunId;
+use crate::execution::state::{AttemptPhase, RunStatus};
+use crate::hub::{Shared, TestDir};
+use std::path::{Path, PathBuf};
+
+/// A loopback TCP proxy in front of the control plane: what a restart cuts
+/// (every connection through it), and where T08's faults go in.
+pub(crate) struct Proxy {
+    pub port: u16,
+    upstream: Arc<std::sync::atomic::AtomicU16>,
+    conns: Arc<Mutex<tokio::task::JoinSet<()>>>,
+    /// Hold each connection's bytes from the control plane this long (a slow link).
+    pub delay: Arc<Mutex<Option<Duration>>>,
+    accept: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Proxy {
+    fn drop(&mut self) {
+        self.accept.abort();
+        lock(&self.conns).abort_all();
+    }
+}
+
+impl Proxy {
+    pub(crate) async fn start(upstream: u16) -> Proxy {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let up = Arc::new(std::sync::atomic::AtomicU16::new(upstream));
+        let conns: Arc<Mutex<tokio::task::JoinSet<()>>> = Arc::default();
+        let delay: Arc<Mutex<Option<Duration>>> = Arc::default();
+        let (u, c, d) = (up.clone(), conns.clone(), delay.clone());
+        let accept = tokio::spawn(async move {
+            loop {
+                let Ok((mut inbound, _)) = listener.accept().await else { return };
+                let port = u.load(std::sync::atomic::Ordering::SeqCst);
+                let d = d.clone();
+                lock(&c).spawn(async move {
+                    let Ok(mut out) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await else { return };
+                    let pause = *lock(&d);
+                    if let Some(p) = pause {
+                        // A slow client: the control plane's answer reaches it late.
+                        let (mut ri, mut wi) = inbound.split();
+                        let (mut ro, mut wo) = out.split();
+                        let up = tokio::io::copy(&mut ri, &mut wo);
+                        let down = async {
+                            let mut buf = vec![0u8; 64 << 10];
+                            loop {
+                                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                                let n = ro.read(&mut buf).await?;
+                                if n == 0 {
+                                    return Ok::<_, std::io::Error>(());
+                                }
+                                tokio::time::sleep(p).await;
+                                wi.write_all(&buf[..n]).await?;
+                            }
+                        };
+                        let _ = tokio::join!(up, down);
+                    } else {
+                        let _ = tokio::io::copy_bidirectional(&mut inbound, &mut out).await;
+                    }
+                });
+            }
+        });
+        Proxy { port, upstream: up, conns, delay, accept }
+    }
+
+    /// Cut every connection through it now.
+    pub(crate) fn cut(&self) {
+        lock(&self.conns).abort_all();
+    }
+
+    pub(crate) fn point(&self, upstream: u16) {
+        self.upstream.store(upstream, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// The control plane: a file-backed hub (it restarts), its routes on a
+/// loopback port behind a proxy, and its dispatcher.
+pub(crate) struct Plane {
+    pub dir: PathBuf,
+    pub shared: Shared,
+    pub port: u16,
+    pub proxy: Proxy,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for Plane {
+    fn drop(&mut self) {
+        for t in &self.tasks {
+            t.abort();
+        }
+    }
+}
+
+pub(crate) fn plane_core(dir: &Path) -> crate::hub::Core {
+    let store = crate::store::Store::open(&dir.join("wheelhouse.db")).unwrap();
+    let s = crate::fleet::Settings { node: Some("studio".into()), prefix: Some("S".into()), serve: Vec::new(), answer: Vec::new(), phone_origin: None };
+    let id = crate::fleet::resolve(&s, &store.fleet_recorded().unwrap()).unwrap();
+    crate::hub::Core::new_as(store, crate::record::Keyring::open(&dir.join("keys")).unwrap(), "you", id).unwrap()
+}
+
+impl Plane {
+    pub(crate) async fn start(dir: &Path) -> Plane {
+        let (shared, port, tasks) = Self::serve(dir).await;
+        let proxy = Proxy::start(port).await;
+        Plane { dir: dir.to_path_buf(), shared, port, proxy, tasks }
+    }
+
+    async fn serve(dir: &Path) -> (Shared, u16, Vec<tokio::task::JoinHandle<()>>) {
+        let shared = Shared::new(plane_core(dir));
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = crate::server::router(shared.clone());
+        let tasks = vec![
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            }),
+            tokio::spawn(crate::control::dispatch::run(shared.clone())),
+        ];
+        (shared, port, tasks)
+    }
+
+    /// Stop it, every connection to it cut, and start it again on the same
+    /// store and keys, at the same address.
+    pub(crate) async fn restart(mut self) -> Plane {
+        for t in self.tasks.drain(..) {
+            t.abort();
+            let _ = t.await;
+        }
+        self.proxy.cut();
+        let (shared, port, tasks) = Self::serve(&self.dir).await;
+        self.proxy.point(port);
+        self.shared = shared;
+        self.port = port;
+        self.tasks = tasks;
+        self
+    }
+
+    pub(crate) fn url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.proxy.port)
+    }
+
+    pub(crate) fn invite(&self, label: &str) -> String {
+        let req: crate::control::enroll::InviteRequest = serde_json::from_value(json!({ "label": label, "grant": { "roles": ["agent"], "max_slots": 4 } })).unwrap();
+        crate::control::enroll::invite(&self.shared, req).unwrap().code
+    }
+
+    /// `POST /api/v1/runs`, pinned to `worker`, in `folder`.
+    pub(crate) fn submit(&self, worker: WorkerId, folder: &Path, prompt: &str) -> RunId {
+        let spec = json!({
+            "v": 1, "target": { "kind": "new_docket" }, "role": { "kind": "agent" }, "agent": { "app": "claude-code" },
+            "prompt": { "text": prompt }, "workspace": { "kind": "folder", "path": folder }, "placement": { "mode": "pin", "worker": worker },
+        });
+        let req: crate::execution::spec::RunRequest = serde_json::from_value(json!({ "v": 1, "request_id": cs::new_id(), "spec": spec })).unwrap();
+        let acc = crate::control::dispatch::submit(
+            &self.shared,
+            &crate::control::dispatch::Submitter::Owner,
+            req,
+            crate::control::dispatch::Origin::Api,
+            crate::control::dispatch::PolicyInput::start(),
+        )
+        .unwrap();
+        acc.run
+    }
+
+    pub(crate) fn run(&self, run: RunId) -> cs::RunRow {
+        cs::run(self.shared.lock().store.conn(), run).unwrap().unwrap()
+    }
+
+    pub(crate) fn attempt(&self, run: RunId, n: u32) -> cs::AttemptRow {
+        cs::attempt(self.shared.lock().store.conn(), AttemptRef { run, n }).unwrap().unwrap()
+    }
+
+    pub(crate) fn worker_row(&self, w: WorkerId) -> (String, i64, Option<String>, i64) {
+        self.shared
+            .lock()
+            .store
+            .conn()
+            .query_row("SELECT state, enrollment, session_id, connection FROM exec_workers WHERE worker_id = ?1", [w.hex()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+    }
+
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn command(&self, w: WorkerId, action: &str, reason: &str) -> std::result::Result<Value, ApiError> {
+        let enrollment = self.worker_row(w).1;
+        let cmd: crate::control::enroll::WorkerCommand =
+            serde_json::from_value(json!({ "command_id": cs::new_id(), "action": action, "expected_enrollment": enrollment, "reason": reason })).unwrap();
+        crate::control::enroll::command(&self.shared, &w.hex(), &cmd).map(|v| serde_json::from_str(&v).unwrap())
+    }
+}
+
+/// The worker's Mac: its hub (whose follower keeps the mirror the worker
+/// reads), a fake-rex world whose panes really run their argv, and the
+/// worker, restartable on its own journal. Its only link is remote.
+pub(crate) struct Mac {
+    pub dir: TestDir,
+    _env: crate::settings::EnvGuard,
+    pub work: PathBuf,
+    pub world: World,
+    pub hub: Shared,
+    pub w: Worker,
+    hub_tasks: Vec<tokio::task::JoinHandle<()>>,
+    worker_tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for Mac {
+    fn drop(&mut self) {
+        for t in self.worker_tasks.iter().chain(&self.hub_tasks) {
+            t.abort();
+        }
+        for b in self.world.blocks(None) {
+            if let Some(pid) = b["pid"].as_u64().filter(|p| *p <= 99_999) {
+                let _ = std::process::Command::new("kill").arg("-9").arg(pid.to_string()).status();
+            }
+        }
+    }
+}
+
+impl Mac {
+    pub(crate) async fn new(tag: &str) -> Mac {
+        let dir = TestDir(std::env::temp_dir().join(format!("wh-m2a-{tag}-{}", cs::new_id().short())));
+        let work = dir.0.join("work");
+        let bin = dir.0.join("bin");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        let agent = bin.join("claude");
+        std::fs::write(&agent, format!("#!/bin/sh\n{{ pwd; for a in \"$@\"; do printf '%s\\n' \"$a\"; done; }} > '{}'\nexec sleep 600\n", dir.0.join("ran").display())).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let world_path = dir.0.join("world.json");
+        std::fs::write(&world_path, json!({ "sessions": [], "exec_argv": true, "host_id": "host-mbp", "instance_id": "rex-boot-1", "home": dir.0 }).to_string()).unwrap();
+        let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/fake-rex");
+        let env = crate::settings::EnvGuard::set(&[("WH_REX", Some(&fake)), ("WH_WORLD", Some(&world_path)), ("WH_RUNTIME", Some(Path::new("rex")))]);
+        let hub = Shared::new(crate::hub::test_core());
+        let hub_tasks = vec![tokio::spawn(crate::runtime::rex::follow(hub.clone()))];
+        let w = Self::open_worker(&dir.0, &hub);
+        let mut m = Mac { dir, _env: env, work, world: World(world_path), hub, w, hub_tasks, worker_tasks: Vec::new() };
+        m.until("the follower reads fake-rex", || m.w.observe.coverage() == crate::mirror::Coverage::Complete).await;
+        m.start_worker().await;
+        m
+    }
+
+    fn open_worker(dir: &Path, hub: &Shared) -> Worker {
+        let mut settings = super::super::Settings::new(wh_bin(), dir.join("w.sock"));
+        settings.path = Some(format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", dir.join("bin").display()));
+        settings.gone_grace = Duration::from_millis(600);
+        settings.tick = Duration::from_millis(200);
+        Worker::open(
+            &dir.join("worker"),
+            settings,
+            Arc::new(super::super::observe::MirrorObserve(hub.clone())),
+            super::super::rex::RexAdapter::open(super::super::rex::RexSetting::Cli),
+        )
+        .unwrap()
+    }
+
+    async fn start_worker(&mut self) {
+        let sock = self.dir.0.join("w.sock");
+        let _ = std::fs::remove_file(&sock);
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let app = super::super::local::router(self.w.clone());
+        self.worker_tasks.push(tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        }));
+        let _ = self.w.rex.refresh().await;
+        let w = self.w.clone();
+        self.worker_tasks.push(tokio::spawn(async move { w.run().await }));
+        let w = self.w.clone();
+        self.worker_tasks.push(tokio::spawn(run(w)));
+    }
+
+    /// The worker stops (its links, sweep and endpoint) and starts again on
+    /// its journal: a new boot. The agents in its panes go on.
+    pub(crate) async fn restart_worker(&mut self) {
+        for t in self.worker_tasks.drain(..) {
+            t.abort();
+            let _ = t.await;
+        }
+        self.w = Self::open_worker(&self.dir.0, &self.hub);
+        self.start_worker().await;
+    }
+
+    pub(crate) async fn until(&self, what: &str, mut f: impl FnMut() -> bool) {
+        for _ in 0..600 {
+            if f() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("timed out waiting until {what}; world: {}", self.world.read());
+    }
+
+    pub(crate) fn ran(&self) -> Option<Vec<String>> {
+        std::fs::read_to_string(self.dir.0.join("ran")).ok().map(|s| s.lines().map(str::to_string).collect())
+    }
+
+    /// The agent's process in the pane `block` ends, as when you quit it.
+    pub(crate) fn quit(&self, block: &str) {
+        let pid = self.world.blocks(None).into_iter().find(|b| b["block_id"] == block).and_then(|b| b["pid"].as_u64()).expect("the pane runs a process");
+        assert!(pid <= 99_999, "a real process");
+        let _ = std::process::Command::new("kill").arg("-9").arg(pid.to_string()).status();
+    }
+}
+
+/// A Studio and an enrolled mbp, linked.
+pub(crate) async fn pair(tag: &str) -> (TestDir, Plane, Mac, Pin) {
+    let dir = TestDir(std::env::temp_dir().join(format!("wh-m2a-cp-{tag}-{}", cs::new_id().short())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let a = Plane::start(&dir.0).await;
+    let b = Mac::new(tag).await;
+    let code = a.invite("mbp");
+    let pin = b.w.enroll(&a.url(), &code, Some("mbp")).await.unwrap();
+    b.until("mbp registers with the Studio", || a.worker_row(pin.worker).2.is_some()).await;
+    (dir, a, b, pin)
+}
+
+async fn until_phase(b: &Mac, a: &Plane, run: RunId, n: u32, phase: AttemptPhase) {
+    for _ in 0..600 {
+        if cs::attempt(a.shared.lock().store.conn(), AttemptRef { run, n }).unwrap().is_some_and(|x| x.phase == phase) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let core = a.shared.lock();
+    let c = core.store.conn();
+    let at = cs::attempt(c, AttemptRef { run, n }).unwrap();
+    let mut st = c.prepare("SELECT cmd_seq, state, body FROM exec_outbox ORDER BY cmd_seq").unwrap();
+    let out: Vec<(i64, String, String)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(|x| x.unwrap()).collect();
+    let mut st = c.prepare("SELECT stream, seq, disposition, reason, bytes FROM exec_events ORDER BY received_at").unwrap();
+    let ev: Vec<(String, i64, String, Option<String>, String)> =
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).unwrap().map(|x| x.unwrap()).collect();
+    panic!(
+        "timed out waiting until {run}.{n} is {phase:?}: it's {:?}\noutbox: {out:#?}\nevents: {ev:#?}\nworker: {}\nworld: {}",
+        at.map(|a| (a.phase, a.reason)),
+        b.w.status().unwrap(),
+        b.world.read()
+    );
+}
+
+fn entries(a: &Plane, docket: &str) -> Vec<crate::record::Entry> {
+    crate::control::admit::tests::entries(&a.shared.lock(), docket)
+}
+
+/// The brief's two-hub proof, in process: mbp enrolls with the Studio; a
+/// run pinned to mbp goes Offer → Reserved → Prepare → Prepared (its
+/// folder) → Bind → Bound and Registered → Activate → Started → Running,
+/// with the real wrapper and a stand-in agent; the claim is on the
+/// Studio's record; quitting the agent ends the attempt through the
+/// worker's receipt (A19); a cancel ends the next one through its stop
+/// proof (A21).
+#[tokio::test]
+async fn a_pinned_run_goes_running_on_the_remote_worker_and_ends() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let (_d, a, b, pin) = pair("e2e").await;
+    let (state, enrollment, _, connection) = a.worker_row(pin.worker);
+    assert_eq!((state.as_str(), enrollment, connection), ("active", 1, 1));
+    assert_eq!(b.w.link(pin.control).state, "linked");
+    // The run, pinned to mbp.
+    let run = a.submit(pin.worker, &b.work, "Fix the flaky retry test");
+    until_phase(&b, &a, run, 1, AttemptPhase::Running).await;
+    b.until("the agent ran", || b.ran().is_some_and(|r| r.len() == 3)).await;
+    let ran = b.ran().unwrap();
+    assert_eq!(std::fs::canonicalize(&ran[0]).unwrap(), std::fs::canonicalize(&b.work).unwrap(), "in its folder");
+    assert_eq!(ran[1..], ["--", "Fix the flaky retry test"]);
+    let r = a.run(run);
+    assert_eq!(r.status, RunStatus::Running);
+    let at = a.attempt(run, 1);
+    assert_eq!((at.kind, at.worker_id), (crate::execution::transition::AttemptKind::Remote, Some(pin.worker)));
+    let bound = cs::binding_of(a.shared.lock().store.conn(), at.attempt_ref()).unwrap().unwrap();
+    assert_eq!(bound.state, crate::execution::binding::BindingState::Live);
+    let block = bound.block.clone().unwrap();
+    let e = entries(&a, &r.docket);
+    let claims: Vec<_> = e.iter().filter(|x| x.kind == "claim").collect();
+    assert_eq!(claims.len(), 1, "one claim");
+    assert_eq!(claims[0].data["agent"]["host"], "mbp");
+    assert_eq!(claims[0].data["agent"]["block"], block.as_str());
+    assert_eq!(b.world.blocks(None).len(), 1, "one pane");
+    // Quit the agent: the worker's receipt ends it (A19).
+    b.quit(&block);
+    until_phase(&b, &a, run, 1, AttemptPhase::Ended).await;
+    let at = a.attempt(run, 1);
+    assert_eq!(at.outcome, Some(crate::execution::codes::Outcome::Exited));
+    assert!(at.receipt.is_some(), "the worker's receipt is kept");
+    b.until("the run ended", || a.run(run).status == RunStatus::Ended).await;
+    let e = entries(&a, &r.docket);
+    assert_eq!(e.iter().filter(|x| x.kind == "release").count(), 1, "one release");
+    assert!(e.iter().any(|x| x.kind == "observed" && x.data["event"] == "ended" && x.data["outcome"] == "exited"));
+    // A cancel follows the same path: Stopping, the pane closed, Stopped {process_gone} (A21).
+    let run2 = a.submit(pin.worker, &b.work, "Second");
+    until_phase(&b, &a, run2, 1, AttemptPhase::Running).await;
+    let t = Instant::now();
+    crate::control::dispatch::cancel(
+        &a.shared,
+        &crate::control::dispatch::Submitter::Owner,
+        run2,
+        crate::control::dispatch::Cancel { expected_revision: None, expected_attempt: None, pane: crate::control::dispatch::Pane::Close, reason: None, command: None },
+    )
+    .unwrap();
+    until_phase(&b, &a, run2, 1, AttemptPhase::Ended).await;
+    assert!(t.elapsed() < Duration::from_secs(10), "the cancel took {:?}", t.elapsed());
+    assert_eq!(a.attempt(run2, 1).outcome, Some(crate::execution::codes::Outcome::Canceled));
+    assert!(b.world.blocks(None).is_empty(), "its pane closed");
+}
+
+/// T07's reconnect with a new boot, and the brief's restarts: the Studio
+/// restarts mid-run, then mbp's worker does. No second create; the
+/// Welcome's verdict for the live attempt is `continue`; the attempt stays
+/// Running; the connection rises with each register.
+#[tokio::test]
+async fn restarts_on_either_side_make_no_second_create() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let (_d, a, mut b, pin) = pair("restart").await;
+    let run = a.submit(pin.worker, &b.work, "Go on");
+    until_phase(&b, &a, run, 1, AttemptPhase::Running).await;
+    let me = AttemptRef { run, n: 1 };
+    // The Studio restarts.
+    let before = a.worker_row(pin.worker).3;
+    let a = a.restart().await;
+    b.until("mbp registers again", || b.w.link(pin.control).connection as i64 > before || a.worker_row(pin.worker).3 > before).await;
+    b.until("its verdict", || b.w.link(pin.control).resume.iter().any(|v| v.attempt == me)).await;
+    assert_eq!(b.w.link(pin.control).resume.iter().find(|v| v.attempt == me).unwrap().verdict, wire::Verdict::Continue);
+    assert_eq!(a.attempt(run, 1).phase, AttemptPhase::Running);
+    // mbp's worker restarts: a new boot.
+    let boot = b.w.boot;
+    b.restart_worker().await;
+    assert_ne!(b.w.boot, boot);
+    b.until("the new boot registers", || crate::control::worker_api::boot_of(a.shared.lock().store.conn(), pin.worker).unwrap() == Some(b.w.boot)).await;
+    b.until("its verdict", || b.w.link(pin.control).resume.iter().any(|v| v.attempt == me)).await;
+    assert_eq!(b.w.link(pin.control).resume.iter().find(|v| v.attempt == me).unwrap().verdict, wire::Verdict::Continue);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(a.attempt(run, 1).phase, AttemptPhase::Running, "still running");
+    assert_eq!(b.world.blocks(None).len(), 1, "no second pane");
+    let launches = b.w.read(|t| t.launches()).unwrap();
+    assert_eq!(launches.len(), 1, "one launch, ever");
+    let creates: i64 = a.shared.lock().store.conn().query_row("SELECT count(*) FROM exec_outbox WHERE body LIKE '%\"type\":\"bind\"%'", [], |r| r.get(0)).unwrap();
+    assert_eq!(creates, 1, "one Bind");
+    // The agent still ends through its worker.
+    let block = cs::binding_of(a.shared.lock().store.conn(), me).unwrap().unwrap().block.unwrap();
+    b.quit(&block);
+    until_phase(&b, &a, run, 1, AttemptPhase::Ended).await;
+}
+
+/// T07's drain and revoke during work: a drained worker keeps its running
+/// attempt and takes no new one (the run waits `pinned_worker_draining`);
+/// undrained, it takes it. Revoked, its live attempt goes Unknown (A22),
+/// its link stops, and the Studio refuses its next request (401).
+#[tokio::test]
+async fn drain_and_revoke_during_work() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let (_d, a, b, pin) = pair("drain").await;
+    let run = a.submit(pin.worker, &b.work, "Keep going");
+    until_phase(&b, &a, run, 1, AttemptPhase::Running).await;
+    a.command(pin.worker, "drain", "maintenance").unwrap();
+    b.until("mbp hears it's drained", || b.w.link(pin.control).draining).await;
+    let waiting = a.submit(pin.worker, &b.work, "Later");
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let w = a.run(waiting);
+    assert_eq!((w.status, w.queue.as_ref().map(|q| q.code)), (RunStatus::Queued, Some(ReasonCode::PinnedWorkerDraining)));
+    assert_eq!(a.attempt(run, 1).phase, AttemptPhase::Running, "the running one goes on");
+    // A stale enrollment is refused.
+    let cmd: crate::control::enroll::WorkerCommand = serde_json::from_value(json!({ "command_id": cs::new_id(), "action": "undrain", "expected_enrollment": 7 })).unwrap();
+    assert_eq!(crate::control::enroll::command(&a.shared, &pin.worker.hex(), &cmd).unwrap_err().code, crate::execution::codes::ErrorCode::StaleRevision);
+    a.command(pin.worker, "undrain", "").unwrap();
+    until_phase(&b, &a, waiting, 1, AttemptPhase::Running).await;
+    // Revoked: live attempts go Unknown, the link stops.
+    a.command(pin.worker, "revoke", "lost the laptop").unwrap();
+    assert_eq!(a.attempt(run, 1).phase, AttemptPhase::Unknown);
+    assert_eq!(a.attempt(run, 1).reason, Some(ReasonCode::WorkerRevoked));
+    b.until("mbp's link stops", || b.w.link(pin.control).state == "stopped").await;
+    assert_eq!(a.worker_row(pin.worker).0, "revoked");
+    // Its next request is 401.
+    let link = RemoteLink::new(&b.w, pin.clone()).unwrap();
+    let err = link.post("/worker/v1/register", b"{}".to_vec()).await.unwrap_err();
+    assert_eq!(err.downcast_ref::<Refused>().map(|r| r.status), Some(401));
+}

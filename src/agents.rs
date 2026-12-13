@@ -917,7 +917,7 @@ fn let_go(core: &mut Core, docket: &str, block: &str, reason: &str, why: ReasonC
 /// in the same commit): the embedded link's waiting exchange hands it on
 /// now, rather than at its next heartbeat.
 fn settle_wake(core: &Core) {
-    core.runs.outbox.notify_one();
+    core.runs.outbox.notify_waiters();
 }
 
 /// The embedded worker's receipt signer (M1-C's `worker::signer()`), once

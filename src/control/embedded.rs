@@ -128,7 +128,7 @@ impl Admit for HubAdmit {
         match crate::agents::exec_failed(&mut core, &s.block) {
             Ok(()) => {
                 core.live_changed();
-                core.runs.outbox.notify_one();
+                core.runs.outbox.notify_waiters();
             }
             Err(e) => say!("runs: ending {} after its failed exec: {e:#}", s.attempt),
         }

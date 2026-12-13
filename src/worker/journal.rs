@@ -352,6 +352,18 @@ impl Journal {
         Ok(())
     }
 
+    /// Every `wj_meta` row whose key starts with `prefix`, by key.
+    pub fn metas(&self, prefix: &str) -> Result<Vec<(String, String)>> {
+        let mut st = self.conn.prepare("SELECT k, v FROM wj_meta WHERE substr(k, 1, length(?1)) = ?1 ORDER BY k")?;
+        let rows = st.query_map([prefix], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Forget every `wj_meta` row whose key starts with `prefix`.
+    pub fn forget_meta(&mut self, prefix: &str) -> Result<usize> {
+        Ok(self.conn.execute("DELETE FROM wj_meta WHERE substr(k, 1, length(?1)) = ?1", [prefix])?)
+    }
+
     /// A new boot: its ID in `wj_meta` (§8.6 step 1).
     pub fn begin_boot(&mut self) -> Result<BootId> {
         let boot = BootId(random_id());
@@ -895,6 +907,18 @@ impl Tx<'_> {
     }
 
     // ---- the event outbox (§10.5) ----
+
+    /// The seq the stream's next event gets.
+    pub fn next_seq(&self, control: ControlId, stream: &Stream) -> Result<u64> {
+        let next: Option<i64> =
+            self.tx.query_row("SELECT next_seq FROM wj_cursors WHERE control = ?1 AND stream = ?2", params![control.hex(), stream_name(stream)], |r| r.get(0)).optional()?;
+        Ok(next.unwrap_or(1) as u64)
+    }
+
+    /// How many events wait for `control`'s ack: the outbox's fill (§10.8's backpressure).
+    pub fn unacked_count(&self, control: ControlId) -> Result<u64> {
+        Ok(self.tx.query_row("SELECT count(*) FROM wj_events WHERE control = ?1 AND acked = 0", [control.hex()], |r| r.get::<_, i64>(0))? as u64)
+    }
 
     /// Journal an event's exact bytes, with the stream's next seq.
     pub fn event(&self, control: ControlId, stream: &Stream, lane: Lane, body: &EventBody) -> Result<WireEvent> {
