@@ -554,14 +554,22 @@ fn remote_workers(c: &rusqlite::Connection) -> Result<Vec<WorkerId>> {
     Ok(ids.iter().filter_map(|w| WorkerId::parse(w).ok()).collect())
 }
 
-/// One remote worker's link as `Links` knows it now.
+/// One remote worker's link as `Links` knows it now, through M3-E's
+/// `LinkSource`: the time since its last exchange (or this boot) on the
+/// hub's clock, its session's minor and features, and its last report.
 fn link_facts(core: &Core, w: WorkerId) -> LinkFacts {
+    use crate::control::views::LinkSource;
     #[cfg(test)]
     if let Some(ms) = core.runs.since.get(&w) {
         return LinkFacts { since_last_exchange_ms: *ms, ..Default::default() };
     }
-    let since = u64::try_from(core.workers.since(w).as_millis()).unwrap_or(u64::MAX);
-    LinkFacts { since_last_exchange_ms: since, minor: 0, features: BTreeSet::new(), capacity: core.workers.fresh_inventory(w).map(|i| i.capacity) }
+    let link = LinkSource::link(&core.workers, w);
+    LinkFacts {
+        since_last_exchange_ms: u64::try_from(core.workers.since(w).as_millis()).unwrap_or(u64::MAX),
+        minor: link.as_ref().map_or(0, |l| l.minor),
+        features: link.map(|l| l.features).unwrap_or_default(),
+        capacity: LinkSource::capacity(&core.workers, w),
+    }
 }
 
 /// What `snapshot_on` reads beside the store: §18.13's settings, and how
