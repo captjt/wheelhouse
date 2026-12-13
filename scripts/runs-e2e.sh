@@ -108,34 +108,53 @@ as_hub "$d" "$wh" run show "$R1" >"$t/show1" 2>&1 || fail "wh run show: $(cat "$
 grep -q "^$R1  running" "$t/show1" && grep -q "$R1.1  running on this-mac" "$t/show1" || fail "wh run show $R1: $(cat "$t/show1")"
 ok "$R1 runs on its embedded attempt in $B1, the stand-in exec'd by the real wrapper; one pane, one claim; listed and shown running"
 
-step "wh run cancel --keep-pane: the run ends canceled at once, and its agent keeps its pane"
-as_hub "$d" "$wh" run cancel "$R1" --keep-pane >"$t/cancel1" 2>&1 || fail "wh run cancel --keep-pane: $(cat "$t/cancel1")"
-[ "$(run_row "$D1")" = "start ended canceled embedded ended" ] || fail "$R1: $(run_row "$D1")"
-sleep 1
-claude_in "$B1" || fail "$B1 closed, or its agent gone, though the pane was kept: $(panes "$d")"
-[ "$(count_kind "$d" "$D1" release)" = 1 ] && [ "$(count_run "$d" "$D1" ended)" = 1 ] || fail "$D1: releases $(count_kind "$d" "$D1" release), run ended $(count_run "$d" "$D1" ended)"
-ok "$R1 ended canceled in its own commit; $B1 still runs its agent; one release, one run ended"
+# A close, until the run ends: its pane gone from Rex, the run ended
+# canceled once, with one claim and one release.
+close_cancel() { # run docket block
+  as_hub "$d" "$wh" run cancel "$1" >"$t/cancel-$2" 2>&1 || fail "wh run cancel: $(cat "$t/cancel-$2")"
+  until_s "$3 closes" 30 sh -c "! jq -e --arg b '$3' '[.sessions[].windows[].blocks[] | select(.block_id == \$b)] | length > 0' '$d/rex.json'" || fail "$3 is still open: $(panes "$d")"
+  until_s "$1 ends" 30 sh -c "[ \"\$(sqlite3 '$d/state/wheelhouse.db' \"SELECT status FROM exec_runs WHERE docket = '$2'\")\" = ended ]" || fail "$1: $(run_row "$2")"
+  [ "$(run_row "$2")" = "start ended canceled embedded ended" ] || fail "$1: $(run_row "$2")"
+  [ "$(count_run "$d" "$2" ended)" = 1 ] && [ "$(count_kind "$d" "$2" claim)" = 1 ] && [ "$(count_kind "$d" "$2" release)" = 1 ] ||
+    fail "$2: run ended $(count_run "$d" "$2" ended), claims $(count_kind "$d" "$2" claim), releases $(count_kind "$d" "$2" release)"
+}
 
 step "wh run cancel: the pane closes, and the run ends canceled once"
+close_cancel "$R1" "$D1" "$B1"
+ok "$R1 stopped, its pane closed by the worker, and the tracker ended it canceled: one claim, one release, one run ended"
+
+step "wh run cancel --keep-pane: the run ends canceled at once, and its agent keeps its pane"
 as_hub "$d" "$wh" start -C "$d/home/code/web" "Tidy the styles" >"$t/start2" 2>&1 || fail "wh start: $(cat "$t/start2")"
 D2=$(db "$d" "SELECT docket FROM exec_runs ORDER BY created_at DESC LIMIT 1")
 B2=$(block_of "$D2")
 until_s "the stand-in runs in $B2" 30 claude_in "$B2" || fail "no stand-in in $B2: $(panes "$d")"
 R2=$(alias_on "$D2")
-as_hub "$d" "$wh" run cancel "$R2" >"$t/cancel2" 2>&1 || fail "wh run cancel: $(cat "$t/cancel2")"
-until_s "$B2 closes" 30 sh -c "! jq -e --arg b '$B2' '[.sessions[].windows[].blocks[] | select(.block_id == \$b)] | length > 0' '$d/rex.json'" || fail "$B2 is still open: $(panes "$d")"
-until_s "$R2 ends" 30 sh -c "[ \"\$(sqlite3 '$d/state/wheelhouse.db' \"SELECT status FROM exec_runs WHERE docket = '$D2'\")\" = ended ]" || fail "$R2: $(run_row "$D2")"
+as_hub "$d" "$wh" run cancel "$R2" --keep-pane >"$t/cancel2" 2>&1 || fail "wh run cancel --keep-pane: $(cat "$t/cancel2")"
 [ "$(run_row "$D2")" = "start ended canceled embedded ended" ] || fail "$R2: $(run_row "$D2")"
-[ "$(count_run "$d" "$D2" ended)" = 1 ] && [ "$(count_kind "$d" "$D2" claim)" = 1 ] && [ "$(count_kind "$d" "$D2" release)" = 1 ] ||
-  fail "$D2: run ended $(count_run "$d" "$D2" ended), claims $(count_kind "$d" "$D2" claim), releases $(count_kind "$d" "$D2" release)"
-ok "$R2 stopped, its pane closed by the worker, and the tracker ended it canceled: one claim, one release, one run ended"
+sleep 1
+claude_in "$B2" || fail "$B2 closed, or its agent gone, though the pane was kept: $(panes "$d")"
+[ "$(count_kind "$d" "$D2" release)" = 1 ] && [ "$(count_run "$d" "$D2" ended)" = 1 ] || fail "$D2: releases $(count_kind "$d" "$D2" release), run ended $(count_run "$d" "$D2" ended)"
+ok "$R2 ended canceled in its own commit; $B2 still runs its agent; one release, one run ended"
+
+# M1-F's finding R3-4: after a keep-pane cancel, a later start's close-cancel
+# can leave its run stopping (the hub's mirror never shows the new pane, so
+# the tracker never sees it close). RUNS_R3_4=1 runs it.
+if [ -n "${RUNS_R3_4:-}" ]; then
+  step "R3-4: a close-cancel after a keep-pane cancel ends its run"
+  as_hub "$d" "$wh" start -C "$d/home/code/api" "After the keep" >"$t/start-r34" 2>&1 || fail "wh start: $(cat "$t/start-r34")"
+  D4=$(db "$d" "SELECT docket FROM exec_runs ORDER BY created_at DESC LIMIT 1")
+  B4=$(block_of "$D4")
+  until_s "the stand-in runs in $B4" 30 claude_in "$B4" || fail "no stand-in in $B4: $(panes "$d")"
+  close_cancel "$(alias_on "$D4")" "$D4" "$B4"
+  ok "R3-4 holds"
+fi
 
 step "the timeline says each run's milestones"
-as_hub "$d" "$wh" show "$D1" >"$t/show-d1" 2>&1 || fail "wh show $D1: $(cat "$t/show-d1")"
-for line in "Run $R1 requested" "Run $R1 cancel requested, by you" "Run $R1 ended: canceled"; do
-  grep -qF "$line" "$t/show-d1" || fail "wh show $D1 doesn't say \"$line\": $(cat "$t/show-d1")"
+as_hub "$d" "$wh" show "$D2" >"$t/show-d2" 2>&1 || fail "wh show $D2: $(cat "$t/show-d2")"
+for line in "Run $R2 requested" "Run $R2 cancel requested, by you" "Run $R2 ended: canceled"; do
+  grep -qF "$line" "$t/show-d2" || fail "wh show $D2 doesn't say \"$line\": $(cat "$t/show-d2")"
 done
-ok "$D1's record shows: Run $R1 requested; cancel requested, by you; ended: canceled"
+ok "$D2's record shows: Run $R2 requested; cancel requested, by you; ended: canceled"
 
 step "a create whose reply was lost is settled by the wrapper's registration"
 world "$d" '.drop_create_reply = true'
