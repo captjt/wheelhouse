@@ -1,11 +1,42 @@
-import { useRef, useState } from "react";
-import { promptWords, sendAnswer, Taps, type Answered, type Choice, type PromptAsk } from "./bindings";
-import { useHub } from "./live";
-import { fetchV1, since } from "./book";
+import { useMemo, useRef, useState } from "react";
+import type { Docket } from "./api";
+import {
+  promptWords,
+  readDelivery,
+  remoteAgents,
+  resolveDelivery,
+  sendAnswer,
+  Taps,
+  type Answered,
+  type Choice,
+  type PromptAsk,
+  type RemoteAgent,
+} from "./bindings";
+import type { Change } from "./follow";
+import { docketFrom } from "./hubs";
+import { useData, useHub } from "./live";
+import { fetchV1, since, useDocketRuns } from "./book";
+import { currentAttempt, type WorkerView } from "./runs";
 import { useToast } from "./ui";
 
 // A run's agent on another Mac (docs/fleet-v2.md §9.2's binding rows, M2-D):
-// its permission prompt answered from here, by its binding, once per tap.
+// its permission prompt answered from here, by its binding, once per tap;
+// and the block on typing to it while a message may have gone in (T11).
+
+const followRuns = (c: Change) => c.runs.size > 0;
+
+/**
+ * A docket's agents that another Mac's worker drives: its live runs bound
+ * on a worker that isn't this hub's own. The workers are read only when a
+ * live run has a binding; another Mac's docket (fleet phase 8) has none here.
+ */
+export function useRemoteAgents(d: Docket): RemoteAgent[] {
+  const own = !docketFrom(d.id);
+  const { runs } = useDocketRuns(own ? d.id : null);
+  const bound = !!runs?.some((r) => r.status !== "ended" && !!currentAttempt(r)?.binding?.binding);
+  const { data } = useData<{ workers: WorkerView[] }>(bound ? "/api/v1/workers" : null, followRuns, { every: 30_000 });
+  return useMemo(() => remoteAgents(runs, data?.workers), [runs, data]);
+}
 
 // ---- a remote prompt, answered ------------------------------------------------
 
@@ -118,5 +149,57 @@ export function PromptCard({ p, row }: { p: PromptAsk; row?: boolean }) {
         </El>
       )}
     </El>
+  );
+}
+
+// ---- typing to it, and T11's block ---------------------------------------------
+
+/** A message that may have gone in: it blocks more typing into that pane until it's resolved (T11). */
+export type Block = { binding: string; delivery: string | null; alias: string; worker: string; words: string };
+
+/**
+ * The block, above the Chat's box: what the hub said, the message's state
+ * now (Check), and Resolve once the pane was looked at. When the hub didn't
+ * name the message that blocks, only Check is offered: sending again says.
+ */
+export function DeliveryBlock({ b, onClear }: { b: Block; onClear: (words: string) => void }) {
+  const [busy, setBusy] = useState<"check" | "resolve" | null>(null);
+  const [now, setNow] = useState<string | null>(null);
+  const check = async () => {
+    if (!b.delivery) return;
+    setBusy("check");
+    const r = await readDelivery(fetchV1, b.binding, b.delivery);
+    setBusy(null);
+    if ("error" in r) return setNow(`Reading it failed: ${r.error}`);
+    if (!r.blocks) return onClear(r.words);
+    setNow(r.words);
+  };
+  const resolve = async () => {
+    if (!b.delivery) return;
+    setBusy("resolve");
+    const r = await resolveDelivery(fetchV1, b.binding, b.delivery);
+    setBusy(null);
+    if (r.ok) onClear(r.note ? `Resolved. ${r.note}` : `Resolved: you can type to ${b.alias} again.`);
+    else setNow(r.words);
+  };
+  return (
+    <div className="callout callout-blocked chat-t11" role="alert">
+      <div className="chat-t11-text">
+        <strong>
+          A message to {b.alias} on {b.worker} may have gone in.
+        </strong>{" "}
+        Look at its pane, then resolve it to type more. <span className="muted">{now ?? b.words}</span>
+      </div>
+      {b.delivery && (
+        <div className="chat-t11-actions">
+          <button className="btn btn-small" disabled={!!busy} onClick={() => void check()}>
+            {busy === "check" ? "Checking…" : "Check"}
+          </button>
+          <button className="btn btn-small btn-primary" disabled={!!busy} onClick={() => void resolve()}>
+            {busy === "resolve" ? "Resolving…" : "Resolve"}
+          </button>
+        </div>
+      )}
+    </div>
   );
 }

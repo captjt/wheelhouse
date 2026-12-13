@@ -403,6 +403,28 @@
   margin-top: 10px;
 }
 
+/* A docket's Chat with its agent on another Mac, and T11's block on typing. */
+.chat-remote {
+  color: var(--text-2);
+}
+.chat-t11 {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin: 0 12px 8px;
+}
+.chat-t11-text {
+  flex: 1 1 260px;
+  min-width: 0;
+  line-height: 1.5;
+}
+.chat-t11-actions {
+  display: flex;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
 @media (max-width: 760px) {
   /* A phone: rows wrap instead of scrolling sideways, and every control is a thumb's size. */
   .run-line,
@@ -417,6 +439,7 @@
   .run-form-foot .btn,
   .att-run-actions .btn,
   .prompt-actions .btn,
+  .chat-t11-actions .btn,
   .worker-code-row .btn {
     min-height: 44px;
     flex: 1 1 auto;
@@ -430,6 +453,12 @@
   }
   .worker-invite select.run-input {
     max-width: none;
+  }
+  .chat-t11-actions {
+    flex: 1 1 100%;
+  }
+  .chat-t11-actions .btn {
+    flex: 1 1 0;
   }
   .worker-attempt {
     min-height: 44px;

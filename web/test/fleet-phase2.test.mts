@@ -8,9 +8,17 @@ import { test } from "node:test";
 import {
   answerBody,
   answeredFrom,
+  blockedBy,
+  deliveredFrom,
+  deliveryState,
   promptOf,
   promptWords,
+  readDelivery,
+  remoteAgents,
+  remoteSendBody,
+  resolveDelivery,
   sendAnswer,
+  sendRemote,
   Taps,
   type PromptAsk,
 } from "../src/bindings.ts";
@@ -32,7 +40,7 @@ import {
   type Invited,
   type InviteStep,
 } from "../src/enroll.ts";
-import type { Fetcher, Got, WorkerView } from "../src/runs.ts";
+import type { Fetcher, Got, RunState, WorkerView } from "../src/runs.ts";
 
 // ---- a fake hub --------------------------------------------------------------
 
@@ -301,6 +309,89 @@ test("one tap is one nonce: a double tap sends once, and Check again sends that 
   );
 });
 
+// ---- a message to a remote agent, and T11 ---------------------------------------------
+
+const AGENT = { binding: "0b1c2d3e4f5061728394a5b6c7d8e9f0" };
+const NONCE = "1".repeat(32);
+const BLOCKER = "2".repeat(32);
+
+test("a message to a remote agent: delivered, refused with its reason, unclear, or blocked by an earlier one", () => {
+  assert.deepEqual(remoteSendBody(AGENT, "Run the tests", NONCE), { text: "Run the tests", block: AGENT.binding, nonce: NONCE, queue: false });
+  assert.deepEqual(deliveredFrom(got(200, { ok: true, delivery: NONCE, binding: AGENT.binding }), AGENT, NONCE), { kind: "delivered", delivery: NONCE });
+  assert.deepEqual(deliveredFrom(got(409, { error: "Its agent is in a turn. Send it again when the turn ends. Nothing was typed." }), AGENT, NONCE), {
+    kind: "refused",
+    words: "Its agent is in a turn. Send it again when the turn ends. Nothing was typed.",
+  });
+  const maybe = "The paste's reply was lost. It may have gone in: look at the pane. More messages to it wait until you resolve this one.";
+  assert.deepEqual(deliveredFrom(got(502, { error: maybe }), AGENT, NONCE), { kind: "unclear", words: maybe, binding: AGENT.binding, delivery: NONCE });
+  const t11 = `The last message to S-61/r1 (${BLOCKER}) may have gone in. Look at its pane, then resolve that one before typing more. Nothing was sent.`;
+  assert.deepEqual(deliveredFrom(got(409, { error: t11 }), AGENT, NONCE), { kind: "blocked", words: t11, binding: AGENT.binding, delivery: BLOCKER });
+  assert.equal(blockedBy(`The last message to S-61/r1 (${BLOCKER}) is still being typed. Look at its pane…`), BLOCKER);
+  assert.equal(blockedBy("Its agent is in a turn."), null);
+  assert.deepEqual(deliveredFrom(got(503, { error: "mbp isn't linked now: nothing is kept for later." }), AGENT, NONCE), { kind: "refused", words: "mbp isn't linked now: nothing is kept for later." });
+});
+
+test("nothing back from a send blocks too: it may have gone in", async () => {
+  const r = await sendRemote(hub(() => "timeout").f, "S-61", { ...AGENT, run: "r", alias: "S-61/r1", generation: 1, worker: "mbp", ready: true, why: null }, "Run the tests", NONCE);
+  assert.deepEqual(r, { kind: "unclear", words: "The hub didn't answer in 30 s. It may have gone in: look at the pane.", binding: AGENT.binding, delivery: NONCE });
+});
+
+test("an unclear delivery's state, and resolving it", async () => {
+  assert.deepEqual(deliveryState("uncertain"), { words: "It may have gone in.", blocks: true });
+  assert.deepEqual(deliveryState("expired"), { words: "Its Mac didn't take it in time, and may still type it.", blocks: true });
+  assert.deepEqual(deliveryState("delivered"), { words: "It went in.", blocks: false });
+  assert.equal(deliveryState("queued").blocks, true);
+  assert.equal(deliveryState("resolved").blocks, false);
+  const read = await readDelivery(hub(() => got(200, { delivery: BLOCKER, binding: AGENT.binding, generation: 1, kind: "message", state: "delivered" })).f, AGENT.binding, BLOCKER);
+  assert.deepEqual(read, { state: "delivered", words: "It went in.", blocks: false });
+  assert.deepEqual(await readDelivery(hub(() => got(404, { error: { code: "not_found", message: "No delivery" } })).f, AGENT.binding, BLOCKER), {
+    state: "missing",
+    words: "The hub has no such message: nothing of it was typed.",
+    blocks: false,
+  });
+  const h = hub(() => got(200, { delivery: BLOCKER, state: "resolved", note: "Its Mac has it already and hasn't said how it went, so it may still type it. Look at the pane." }));
+  assert.deepEqual(await resolveDelivery(h.f, AGENT.binding, BLOCKER), { ok: true, note: "Its Mac has it already and hasn't said how it went, so it may still type it. Look at the pane." });
+  assert.deepEqual(h.calls[0], { path: `/api/v1/bindings/${AGENT.binding}/deliveries/${BLOCKER}/resolve`, method: "POST", body: {} });
+  assert.deepEqual(await resolveDelivery(hub(() => got(200, { delivery: BLOCKER, state: "resolved" })).f, AGENT.binding, BLOCKER), { ok: true, note: null });
+  // Its word came meanwhile: nothing left to resolve, and nothing blocks.
+  const settled = await resolveDelivery(hub(() => got(409, { error: { code: "invalid_state", message: "That delivery is delivered: there's nothing to resolve." } })).f, AGENT.binding, BLOCKER);
+  assert.deepEqual(settled, { ok: true, note: "That delivery is delivered: there's nothing to resolve." });
+  assert.deepEqual(await resolveDelivery(hub(() => "throw").f, AGENT.binding, BLOCKER), { ok: false, words: "Failed to fetch. Try again." });
+});
+
+test("a docket's remote agents: only a live run bound on a worker that isn't this hub's own", () => {
+  const run = (over: Partial<RunState>, a: Record<string, unknown>): RunState =>
+    ({
+      run: "7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c",
+      alias: "S-61/r1",
+      docket: "S-61",
+      role: { kind: "agent" },
+      desired: "run",
+      status: "running",
+      revision: 4,
+      current: 1,
+      created_at: "",
+      updated_at: "",
+      attempts: [{ attempt: { run: "7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c", n: 1 }, alias: "S-61/r1.1", worker_label: "mbp", phase: "running", observation: { quality: "current", age_ms: 0 }, revision: 4, created_at: "", ...a }],
+      ...over,
+    }) as RunState;
+  const bound = { worker: MBP.worker, binding: { binding: AGENT.binding, generation: 2, state: "live", block: "block:1" } };
+  const workers = [{ worker: MBP.worker, kind: "host", label: "mbp" }, { worker: "e".repeat(32), kind: "embedded", label: "this-mac" }];
+  assert.deepEqual(remoteAgents([run({}, bound)], workers), [
+    { run: "7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c", alias: "S-61/r1", binding: AGENT.binding, generation: 2, worker: "mbp", ready: true, why: null },
+  ]);
+  assert.deepEqual(remoteAgents([run({}, { ...bound, worker: "e".repeat(32) })], workers), [], "this hub's own worker: the docket's own path");
+  assert.deepEqual(remoteAgents([run({}, bound)], null), [], "workers not read yet: never taken for remote");
+  assert.deepEqual(remoteAgents([run({ status: "ended" }, bound)], workers), []);
+  assert.deepEqual(remoteAgents([run({}, { ...bound, binding: { ...bound.binding, state: "released" } })], workers), []);
+  const starting = remoteAgents([run({ status: "starting" }, { ...bound, phase: "starting" })], workers)[0];
+  assert.deepEqual([starting.ready, starting.why], [false, "S-61/r1 on mbp is starting: it takes no messages now"]);
+  const opening = remoteAgents([run({}, { ...bound, binding: { ...bound.binding, state: "pending" } })], workers)[0];
+  assert.deepEqual([opening.ready, opening.why], [false, "S-61/r1 on mbp is still opening its pane: it takes no messages yet"]);
+  const unsure = remoteAgents([run({ status: "uncertain" }, { ...bound, phase: "unknown" })], workers)[0];
+  assert.equal(unsure.why, "S-61/r1 on mbp is uncertain: it takes no messages now");
+});
+
 // ---- the runs another control plane placed here --------------------------------------
 
 test("a run placed here by another control plane, as wh run ls lists it", () => {
@@ -318,4 +409,13 @@ test("a remote agent's prompt counts as waiting on you, in the badge too", async
   assert.equal(needsYouCount(state, Date.now(), {}), 1);
   assert.equal(hasUrgent(state, Date.now(), {}), true);
   assert.equal(needsYouCount({ dockets: [], messages: [] }, Date.now(), {}), 0, "no attention: as before");
+});
+
+test("the block's words add only what its headline doesn't say", async () => {
+  const { blockWords } = await import("../src/bindings.ts");
+  const maybe = "The paste's reply was lost. It may have gone in: look at the pane. More messages to it wait until you resolve this one.";
+  assert.equal(blockWords({ kind: "unclear", words: maybe, binding: AGENT.binding, delivery: NONCE }), "Why: The paste's reply was lost.");
+  assert.equal(blockWords({ kind: "unclear", words: "The hub didn't answer in 30 s. It may have gone in: look at the pane.", binding: AGENT.binding, delivery: NONCE }), "Why: The hub didn't answer in 30 s.");
+  assert.equal(blockWords({ kind: "unclear", words: "Something else.", binding: AGENT.binding, delivery: NONCE }), "Something else.");
+  assert.equal(blockWords({ kind: "blocked", words: `The last message to S-61/r1 (${BLOCKER}) may have gone in. …`, binding: AGENT.binding, delivery: BLOCKER }), "Nothing was sent just now: that one comes first.");
 });
