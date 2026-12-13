@@ -620,3 +620,39 @@ fn a_bound_after_the_attempt_runs_fills_in_its_pane() {
     assert_eq!((row.state, row.session.as_deref(), row.window.as_deref()), (BindingState::Live, Some("session:wh-1"), Some("window:7")));
     assert_eq!(cs::attempt(core.store.conn(), me).unwrap().unwrap().revision, rev, "no edge");
 }
+
+/// R2-6 (review m1-d1 r2, reviewer A's probe 6): A9 (the create's outcome
+/// uncertain, prior Starting), then the wrapper's `Registered`. A7 writes
+/// its pending binding, but no Activate is issued: A10 is from Starting
+/// only, and A23 is the way back.
+#[test]
+fn r3_r2_6_a_registered_wrapper_of_an_unknown_attempt_isnt_activated() {
+    let mut core = core();
+    let (_, me, bind) = reserved_and_prepared(&mut core, "6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c");
+    send(&mut core, me, &[EventBody::CreateUncertain { binding: bind.binding, why: "the reply was lost".into() }]);
+    assert_eq!(cs::attempt(core.store.conn(), me).unwrap().unwrap().phase, AttemptPhase::Unknown);
+    send(&mut core, me, &[EventBody::Registered { binding: bind.binding, block: "block:96".into() }]);
+    assert!(cs::binding_of(core.store.conn(), me).unwrap().is_some(), "A7 writes its row");
+    assert!(activates(&core).is_empty(), "no Activate from Unknown");
+}
+
+/// R2-7 (review m1-d1 r2): a wrapper that registered while its docket was
+/// held gets no Activate then (A10's guard); once the hold lifts, the
+/// dispatcher's next pass issues it, on the control lane, once.
+#[test]
+fn r3_r2_7_a_withheld_activate_is_issued_once_the_hold_lifts() {
+    let mut core = core();
+    let (acc, me, bind) = reserved_and_prepared(&mut core, "7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d");
+    core.append(&acc.docket, "set", &Who::Owner, None, json!({ "hold": "waiting on review" })).unwrap();
+    send(&mut core, me, &[EventBody::Registered { binding: bind.binding, block: "block:97".into() }]);
+    assert!(activates(&core).is_empty(), "withheld while held");
+    crate::control::dispatch::drive(&mut core).unwrap();
+    assert!(activates(&core).is_empty(), "still held");
+    core.append(&acc.docket, "set", &Who::Owner, None, json!({ "hold": null })).unwrap();
+    crate::control::dispatch::drive(&mut core).unwrap();
+    let a = activates(&core);
+    assert_eq!(a.len(), 1, "issued once the hold lifts");
+    assert_eq!(a[0].lane, Lane::Control);
+    crate::control::dispatch::drive(&mut core).unwrap();
+    assert_eq!(activates(&core).len(), 1, "once");
+}

@@ -936,32 +936,43 @@ fn follow_up(tx: &mut Tx<'_>, run: &RunRow, applied: &Applied, step: Step, body:
             let n = cs::binds_of(tx.conn(), a.attempt_ref())?.len() as u32;
             cs::outbox_push(tx.conn(), &cs::worker_principal(w), Lane::Run, Some(a.attempt_ref()), Some(a.revision), bind(n + 1), &at)?;
         }
-        Edge::A7 if matches!(body, EventBody::Registered { .. }) => activate(tx, run, a, w, &at)?,
+        Edge::A7 if matches!(body, EventBody::Registered { .. }) => {
+            activate(tx, run, a, w, &at)?;
+        }
         // A `Bound` after its wrapper's `Registered`: the Activate, if the
         // registration couldn't issue it.
-        Edge::A7 if matches!(body, EventBody::Bound { binding } if registered(tx.conn(), a.attempt_ref(), binding.binding)?) => activate(tx, run, a, w, &at)?,
+        Edge::A7 if matches!(body, EventBody::Bound { binding } if registered(tx.conn(), a.attempt_ref(), binding.binding)?) => {
+            activate(tx, run, a, w, &at)?;
+        }
         _ => {}
     }
     Ok(())
 }
 
 /// A10: the Activate for a registered wrapper, when nothing stands in its
-/// way: the run still wanted, the docket open, unheld and writable here, no
-/// activation issued for the binding before. One activation per binding,
-/// ever (`exec_activations.binding_id` is unique).
-fn activate(tx: &mut Tx<'_>, run: &RunRow, a: &AttemptRow, w: WorkerId, at: &str) -> Result<()> {
-    let c = tx.conn();
-    let Some(b) = cs::binding_of(c, a.attempt_ref())? else { return Ok(()) };
-    if run.desired != Desired::Run || cs::activation_of(c, b.binding_id)?.is_some() || b.state != BindingState::Pending {
-        return Ok(());
+/// way: the attempt Starting (A10's only phase: from Unknown, A23 is the
+/// way back, R2-6), the run still wanted, the docket open, unheld and
+/// writable here, no activation issued for the binding before. One
+/// activation per binding, ever (`exec_activations.binding_id` is unique).
+/// Whether it issued one.
+pub(crate) fn activate(tx: &mut Tx<'_>, run: &RunRow, a: &AttemptRow, w: WorkerId, at: &str) -> Result<bool> {
+    if a.phase != AttemptPhase::Starting {
+        return Ok(false);
     }
+    let c = tx.conn();
+    let Some(b) = cs::binding_of(c, a.attempt_ref())? else { return Ok(false) };
+    if run.desired != Desired::Run || cs::activation_of(c, b.binding_id)?.is_some() || b.state != BindingState::Pending {
+        return Ok(false);
+    }
+    // Held or closed: withheld (A10), and issued once that lifts
+    // (`dispatch::drive`, R2-7).
     let open = tx.state(&run.docket)?.is_some_and(|st| st.is_open() && st.hold.is_none());
     if !open {
-        return Ok(());
+        return Ok(false);
     }
     let Some(launch) = run.policy().launch else {
         say!("runs: {} has no launch in its policy: its wrapper isn't activated", run.alias());
-        return Ok(());
+        return Ok(false);
     };
     let id = ActivationId(cs::new_id());
     c.execute(
@@ -979,11 +990,11 @@ fn activate(tx: &mut Tx<'_>, run: &RunRow, a: &AttemptRow, w: WorkerId, at: &str
     });
     // The control lane (§10.6).
     cs::outbox_push(c, &cs::worker_principal(w), Lane::Control, Some(a.attempt_ref()), Some(a.revision), body, at)?;
-    Ok(())
+    Ok(true)
 }
 
 /// Whether the wrapper of `binding` registered: its `Registered` admitted.
-fn registered(c: &rusqlite::Connection, a: AttemptRef, binding: BindingId) -> Result<bool> {
+pub(crate) fn registered(c: &rusqlite::Connection, a: AttemptRef, binding: BindingId) -> Result<bool> {
     let mut st = c.prepare("SELECT bytes FROM exec_events WHERE stream = ?1 AND disposition = 'admitted' AND bytes LIKE '%\"type\":\"registered\"%'")?;
     let rows = st.query_map([format!("attempt:{a}")], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows.iter().any(|b| matches!(serde_json::from_str::<EventBody>(b), Ok(EventBody::Registered { binding: x, .. }) if x == binding)))

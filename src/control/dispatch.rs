@@ -594,10 +594,44 @@ fn hold(c: &rusqlite::Connection, r: &RunRow, code: ReasonCode, text: String, at
 /// command went into the outbox.
 pub fn drive(core: &mut Core) -> Result<bool> {
     let prepared = prepare(core)?;
-    if prepared {
+    let activated = activate_withheld(core)?;
+    if prepared || activated {
         core.runs.outbox.notify_one();
     }
-    Ok(prepared)
+    Ok(prepared || activated)
+}
+
+/// R2-7: a registered wrapper whose Activate A10 withheld, its docket held
+/// or closed then, gets it once that lifts: on the next pass after it.
+fn activate_withheld(core: &mut Core) -> Result<bool> {
+    core.store.write(|tx| {
+        let c = tx.conn();
+        let mut st = c.prepare(
+            "SELECT a.run_id, a.n, b.binding_id FROM exec_attempts a
+             JOIN exec_runs r ON r.run_id = a.run_id AND r.current_n = a.n
+             JOIN exec_bindings b ON b.run_id = a.run_id AND b.n = a.n
+             WHERE a.phase = 'starting' AND r.desired = 'run' AND b.state = 'pending'
+               AND NOT EXISTS (SELECT 1 FROM exec_activations x WHERE x.binding_id = b.binding_id)",
+        )?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?, r.get::<_, String>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(st);
+        let at = crate::time::now_ms();
+        let mut any = false;
+        for (run, n, binding) in rows {
+            let me = AttemptRef { run: RunId::parse(&run).map_err(|e| anyhow!("{e}"))?, n };
+            let binding = crate::execution::ids::BindingId::parse(&binding).map_err(|e| anyhow!("{e}"))?;
+            if !admit::registered(tx.conn(), me, binding)? {
+                continue;
+            }
+            let (Some(r), Some(a)) = (cs::run(tx.conn(), me.run)?, cs::attempt(tx.conn(), me)?) else { continue };
+            let Some(w) = a.worker_id else { continue };
+            if admit::activate(tx, &r, &a, w, &at)? {
+                say!("runs: {}.{}'s wrapper is activated: its docket is open again", r.alias(), a.n);
+                any = true;
+            }
+        }
+        Ok(any)
+    })
 }
 
 /// A reserved offer is prepared: Prepare, once.
