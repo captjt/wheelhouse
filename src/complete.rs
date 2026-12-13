@@ -167,6 +167,11 @@ pub fn workers() -> ArgValueCandidates {
     ArgValueCandidates::new(|| get("/api/v1/workers").map(|v| worker_candidates(&v)).unwrap_or_default())
 }
 
+/// A host pool, by its name: `wh pools show <Tab>`, `wh run start --pool <Tab>`.
+pub fn pools() -> ArgValueCandidates {
+    ArgValueCandidates::new(|| get("/api/v1/pools").map(|v| pool_candidates(&v)).unwrap_or_default())
+}
+
 /// A message to you, or to this pane: `wh reply <Tab>`.
 pub fn messages() -> ArgValueCandidates {
     ArgValueCandidates::new(|| inbox().map(|v| message_candidates(&v)).unwrap_or_default())
@@ -353,6 +358,21 @@ fn worker_candidates(list: &Value) -> Vec<CompletionCandidate> {
         .collect()
 }
 
+/// Host pools only: a provider's pool is placed onto by name, but isn't
+/// one an owner edits (§19.6).
+fn pool_candidates(list: &Value) -> Vec<CompletionCandidate> {
+    list["pools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| p["kind"] == "host")
+        .filter_map(|p| {
+            let n = p["members"].as_array().map_or(0, Vec::len);
+            Some(cand(p["name"].as_str()?, format!("{n} worker{}", if n == 1 { "" } else { "s" })))
+        })
+        .collect()
+}
+
 fn docket_candidates(state: &Value, typed: &str) -> Vec<CompletionCandidate> {
     let (lead, digits) = typed.split_at(typed.find(|c: char| c.is_ascii_digit()).unwrap_or(typed.len()));
     if !digits.chars().all(|c| c.is_ascii_digit()) {
@@ -504,10 +524,22 @@ mod tests {
         let workers = json!({ "workers": [{ "label": "mbp", "kind": "embedded", "state": "active" }] });
         let c = worker_candidates(&workers);
         assert_eq!((values(&c), helps(&c)), (vec!["mbp".to_string()], vec!["embedded · active".to_string()]));
-        // The commands are there to complete.
-        assert_eq!(tab(&["wh", "run", ""]), ["start", "ls", "show", "follow", "cancel", "retry", "resolve", "mark-lost", "help"]);
-        assert_eq!(tab(&["wh", "workers", ""]), ["ls", "show", "invite", "drain", "undrain", "revoke", "help"]);
-        assert_eq!(tab(&["wh", "worker", ""]), ["enroll", "status", "leave", "help"]);
+        // The commands are there to complete (M3, §23.1).
+        assert_eq!(tab(&["wh", "run", ""]), ["start", "ls", "show", "why", "follow", "cancel", "retry", "resolve", "mark-lost", "help"]);
+        assert_eq!(tab(&["wh", "workers", ""]), ["ls", "show", "invite", "grant", "drain", "undrain", "revoke", "help"]);
+        assert_eq!(tab(&["wh", "worker", ""]), ["enroll", "status", "rotate", "leave", "help"]);
+        assert_eq!(tab(&["wh", "pools", ""]), ["ls", "show", "set", "rm", "help"]);
+        assert_eq!(tab(&["wh", "store", ""]), ["restore", "rotate", "help"]);
+        assert_eq!(tab(&["wh", "run", "start", "--priority", ""]), ["interactive", "normal", "background"]);
+        assert_eq!(tab(&["wh", "run", "ls", "--status", ""]), ["queued"]);
+        // Pools by name, host pools only (a provider's isn't an owner's to edit).
+        let pools = json!({ "pools": [
+            { "name": "mac", "kind": "host", "members": [{ "label": "mbp" }, { "label": "studio" }] },
+            { "name": "gpu", "kind": "host", "members": [] },
+            { "name": "yard:rex-claude", "kind": "provider", "members": [] },
+        ] });
+        let c = pool_candidates(&pools);
+        assert_eq!((values(&c), helps(&c)), (vec!["mac".to_string(), "gpu".to_string()], vec!["2 workers".to_string(), "0 workers".to_string()]));
         assert_eq!(tab(&["wh", "run", "resolve", "D-1/r1", "--as", ""]), ["lost", "canceled"]);
     }
 
