@@ -928,3 +928,19 @@ fn a_plan_at_p02s_size_is_quick() {
     assert!(a.workers.iter().all(|c| c.charged <= 3), "the interactive reserve kept on every worker");
     assert!(took < std::time::Duration::from_secs(2), "{took:?}");
 }
+
+/// S4 (the reviewer's P1): `os_mismatch`'s words name the platform
+/// requirement that fails on the candidate, not the first in the list.
+/// (At `35b5e4a`, `arch:aarch64` and `os:linux` on a macOS arm64 worker
+/// said "no worker has aarch64".)
+#[test]
+fn os_mismatch_names_the_requirement_that_fails() {
+    let s = snap_of(vec![worker(1, 4)]);
+    let mut d = demand(1, "acme/api", Priority::Interactive);
+    d.spec.placement = Placement::Auto { requires: ["arch:aarch64".to_string(), "os:linux".to_string()].into() };
+    let p = plan(&s, std::slice::from_ref(&d), &Fair::default());
+    assert_eq!((p.waits[0].code, p.waits[0].text.as_str()), (ReasonCode::OsMismatch, "Waiting · no worker has linux"));
+    d.spec.placement = Placement::Auto { requires: ["arch:x86_64".to_string(), "os:macos".to_string()].into() };
+    let p = plan(&s, std::slice::from_ref(&d), &Fair::default());
+    assert_eq!(p.waits[0].text, "Waiting · no worker has x86_64");
+}

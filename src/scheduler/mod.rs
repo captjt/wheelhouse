@@ -1125,7 +1125,16 @@ fn why(snap: &Snapshot, d: &Demand, seen: &[Seen], load: &Load) -> (ReasonCode, 
             format!("Waiting · no worker has {what}")
         }
         ReasonCode::OsMismatch => {
-            let what = requires.iter().find_map(|r| r.strip_prefix("os:").or_else(|| r.strip_prefix("arch:")).map(str::to_string)).unwrap_or_else(|| "its platform".into());
+            // The first platform requirement that fails on this candidate.
+            let caps = c.caps.as_ref();
+            let what = requires
+                .iter()
+                .find_map(|r| match (r.strip_prefix("os:"), r.strip_prefix("arch:")) {
+                    (Some(os), _) if !caps.is_none_or(|k| k.os.eq_ignore_ascii_case(os)) => Some(os.to_string()),
+                    (_, Some(arch)) if !caps.is_none_or(|k| k.arch.eq_ignore_ascii_case(arch)) => Some(arch.to_string()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| "its platform".into());
             format!("Waiting · no worker has {what}")
         }
         ReasonCode::MissingAgent => {
