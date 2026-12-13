@@ -88,8 +88,8 @@ async fn t11_answers_by_binding_through_the_worker() {
     let (docket, bound, block) = live(&a, &b, pin.worker).await;
     let uri = format!("/api/v1/bindings/{}/answer", bound.binding_id);
     // A duplicate tap: two at once with one nonce, one key.
-    pane(&b, &block, blocked("perm-1", "2026-12-13T10:00:01Z", "Bash: ls", "claude-code"), None).await;
-    let d1 = digest("perm-1", "2026-12-13T10:00:01Z", "Bash: ls");
+    pane(&b, &block, blocked("perm-1", "2099-12-13T10:00:01Z", "Bash: ls", "claude-code"), None).await;
+    let d1 = digest("perm-1", "2099-12-13T10:00:01Z", "Bash: ls");
     let n1 = DeliveryId(cs::new_id());
     let (x, y) = tokio::join!(owner(&a.shared, "POST", &uri, Some(ask(n1, 1, &d1, "approve"))), owner(&a.shared, "POST", &uri, Some(ask(n1, 1, &d1, "approve"))));
     assert_eq!((x.0, x.1["result"].as_str()), (StatusCode::OK, Some("confirmed")), "{}", x.1);
@@ -97,30 +97,30 @@ async fn t11_answers_by_binding_through_the_worker() {
     assert_eq!(keys(&b, &block).len(), 1, "one key for one tap");
     assert_eq!(keys(&b, &block)[0]["keys"], json!(["1"]));
     // The same prompt still showing, a second tap with another nonce: answered already.
-    pane(&b, &block, blocked("perm-1", "2026-12-13T10:00:01Z", "Bash: ls", "claude-code"), None).await;
+    pane(&b, &block, blocked("perm-1", "2099-12-13T10:00:01Z", "Bash: ls", "claude-code"), None).await;
     let (s, v) = owner(&a.shared, "POST", &uri, Some(ask(DeliveryId(cs::new_id()), 1, &d1, "deny"))).await;
     assert_eq!((s, v["result"].as_str()), (StatusCode::CONFLICT, Some("stale")), "{v}");
     assert_eq!(keys(&b, &block).len(), 1, "never a second key for one prompt");
     // Replaced after the person saw it: stale, nothing pressed.
-    let d2 = digest("perm-2", "2026-12-13T10:00:02Z", "Bash: ls");
-    pane(&b, &block, blocked("perm-3", "2026-12-13T10:00:03Z", "Bash: rm -rf ~", "claude-code"), None).await;
+    let d2 = digest("perm-2", "2099-12-13T10:00:02Z", "Bash: ls");
+    pane(&b, &block, blocked("perm-3", "2099-12-13T10:00:03Z", "Bash: rm -rf ~", "claude-code"), None).await;
     let (s, v) = owner(&a.shared, "POST", &uri, Some(ask(DeliveryId(cs::new_id()), 1, &d2, "approve"))).await;
     assert_eq!((s, v["result"].as_str()), (StatusCode::CONFLICT, Some("stale")), "{v}");
     // The same words asked again, at another time, aren't the prompt seen either.
-    pane(&b, &block, blocked("perm-1", "2026-12-13T10:00:04Z", "Bash: ls", "claude-code"), None).await;
+    pane(&b, &block, blocked("perm-1", "2099-12-13T10:00:04Z", "Bash: ls", "claude-code"), None).await;
     let (s, _) = owner(&a.shared, "POST", &uri, Some(ask(DeliveryId(cs::new_id()), 1, &d1, "approve"))).await;
     assert_eq!(s, StatusCode::CONFLICT);
     assert_eq!(keys(&b, &block).len(), 1);
     // The pane's agent is one whose keys Wheelhouse doesn't know: unavailable.
-    pane(&b, &block, blocked("perm-5", "2026-12-13T10:00:05Z", "Bash: ls", "codex"), None).await;
-    let (s, v) = owner(&a.shared, "POST", &uri, Some(ask(DeliveryId(cs::new_id()), 1, &digest("perm-5", "2026-12-13T10:00:05Z", "Bash: ls"), "approve"))).await;
+    pane(&b, &block, blocked("perm-5", "2099-12-13T10:00:05Z", "Bash: ls", "codex"), None).await;
+    let (s, v) = owner(&a.shared, "POST", &uri, Some(ask(DeliveryId(cs::new_id()), 1, &digest("perm-5", "2099-12-13T10:00:05Z", "Bash: ls"), "approve"))).await;
     assert_eq!((s, v["result"].as_str()), (StatusCode::OK, Some("unavailable")), "{v}");
     assert!(v["why"].as_str().unwrap().contains("Codex"), "{v}");
     assert_eq!(keys(&b, &block).len(), 1);
     // A lost reply to the key: uncertain; the same tap again and another
     // tap on the same prompt press nothing more.
-    let d6 = digest("perm-6", "2026-12-13T10:00:06Z", "Bash: ls");
-    pane(&b, &block, blocked("perm-6", "2026-12-13T10:00:06Z", "Bash: ls", "claude-code"), None).await;
+    let d6 = digest("perm-6", "2099-12-13T10:00:06Z", "Bash: ls");
+    pane(&b, &block, blocked("perm-6", "2099-12-13T10:00:06Z", "Bash: ls", "claude-code"), None).await;
     b.world.edit(|w| w["drop_keys_reply"] = json!(true));
     let n6 = DeliveryId(cs::new_id());
     let (s, v) = owner(&a.shared, "POST", &uri, Some(ask(n6, 1, &d6, "approve"))).await;
@@ -129,15 +129,15 @@ async fn t11_answers_by_binding_through_the_worker() {
     assert_eq!(keys(&b, &block).len(), 2, "pressed once");
     let (s, _) = owner(&a.shared, "POST", &uri, Some(ask(n6, 1, &d6, "approve"))).await;
     assert_eq!(s, StatusCode::BAD_GATEWAY, "the same tap: its first word");
-    pane(&b, &block, blocked("perm-6", "2026-12-13T10:00:06Z", "Bash: ls", "claude-code"), None).await;
+    pane(&b, &block, blocked("perm-6", "2099-12-13T10:00:06Z", "Bash: ls", "claude-code"), None).await;
     let (s, v) = owner(&a.shared, "POST", &uri, Some(ask(DeliveryId(cs::new_id()), 1, &d6, "approve"))).await;
     assert_eq!((s, v["result"].as_str()), (StatusCode::OK, Some("unavailable")), "another tap on that prompt: {v}");
     assert!(v["why"].as_str().unwrap().contains("may not have gone in"), "{v}");
     assert_eq!(keys(&b, &block).len(), 2, "never pressed again");
     // A push for generation 2: refused at the control plane. With the
     // control plane moved on alone, the worker refuses it: its launch is at 1.
-    let d7 = digest("perm-7", "2026-12-13T10:00:07Z", "Bash: ls");
-    pane(&b, &block, blocked("perm-7", "2026-12-13T10:00:07Z", "Bash: ls", "claude-code"), None).await;
+    let d7 = digest("perm-7", "2099-12-13T10:00:07Z", "Bash: ls");
+    pane(&b, &block, blocked("perm-7", "2099-12-13T10:00:07Z", "Bash: ls", "claude-code"), None).await;
     let (s, _) = owner(&a.shared, "POST", &uri, Some(ask(DeliveryId(cs::new_id()), 2, &d7, "approve"))).await;
     assert_eq!(s, StatusCode::CONFLICT);
     a.shared.lock().store.conn().execute("UPDATE exec_bindings SET generation = 2 WHERE binding_id = ?1", [bound.binding_id.hex()]).unwrap();
@@ -146,7 +146,7 @@ async fn t11_answers_by_binding_through_the_worker() {
     a.shared.lock().store.conn().execute("UPDATE exec_bindings SET generation = 1 WHERE binding_id = ?1", [bound.binding_id.hex()]).unwrap();
     assert_eq!(keys(&b, &block).len(), 2);
     // The docket's own Approve, from what the app showed: through the worker.
-    let seen = json!({ "record": "perm-7", "updated_at": "2026-12-13T10:00:07Z", "msg": "Bash: ls", "nonce": cs::new_id() });
+    let seen = json!({ "record": "perm-7", "updated_at": "2099-12-13T10:00:07Z", "msg": "Bash: ls", "nonce": cs::new_id() });
     let (s, v) = owner(&a.shared, "POST", &format!("/api/dockets/{docket}/approve"), Some(seen)).await;
     assert_eq!((s, v["answer"].as_str(), v["cleared"].as_bool()), (StatusCode::OK, Some("approve"), Some(true)), "{v}");
     assert_eq!(keys(&b, &block).len(), 3);
