@@ -838,3 +838,324 @@ fn aging_and_row_0_follow_the_hubs_clock() {
     clock.advance(60_000);
     assert_eq!(declined(&core)[0].ago_ms, 10 * 60_000, "row 0 lets mbp go at 10 min of the hub's clock");
 }
+
+/// S6: `placement.json`'s `given.facts`, decoded, through `snapshot_on` on a
+/// store holding its workers, their live attempts and allocations, gives
+/// `given.snapshot`: reachability from each link's time since its last
+/// exchange (mini, 95 s: unreachable) and the embedded link; unmanaged
+/// agents from each report; a reported disk of 0 as unknown (mbp); slots,
+/// charges, permits and live attempts per project from the rows. The held
+/// docket's run is left out of the demand. Planned from it, the fixture's
+/// demand gives the fixture's plan. One gap: `given.facts.links` has no
+/// entry for the Studio, whose `unmanaged` is 1 in the snapshot; its
+/// register's report (`LinkSource`, the embedded worker's) is added here.
+#[test]
+fn placement_json_facts_derive_its_snapshot() {
+    use crate::scheduler::fixtures;
+    let f = fixtures::load("placement.json");
+    let g = &f["given"];
+    let want = fixtures::snapshot(&g["snapshot"]);
+    let mut core = at::core();
+    let c = core.store.conn();
+    let at_ = g["facts"]["now"].as_str().unwrap().to_string();
+    for w in g["snapshot"]["workers"].as_array().unwrap() {
+        let (id, kind) = (w["worker"].as_str().unwrap(), w["kind"].as_str().unwrap());
+        let caps = w["caps"].to_string();
+        let grant = w["grant"].to_string();
+        if kind == "embedded" {
+            c.execute(
+                "UPDATE exec_workers SET label = ?2, capabilities = ?3, grant_json = ?4, created_at = '2026-12-01T00:00:00.000Z' WHERE worker_id = ?1",
+                params![id, w["label"].as_str().unwrap(), caps, grant],
+            )
+            .unwrap();
+        } else {
+            let key = crate::record::Key::from_seed("worker", &[id.as_bytes()[0]; 32]).unwrap().keyid();
+            c.execute(
+                "INSERT INTO exec_workers (worker_id, kind, label, key, enrollment, state, grant_json, capabilities, created_at, updated_at) VALUES (?1, 'host', ?2, ?3, 1, 'active', ?4, ?5, ?6, ?6)",
+                params![id, w["label"].as_str().unwrap(), key, grant, caps, at_],
+            )
+            .unwrap();
+        }
+        c.execute("UPDATE exec_workers SET revision = ?2 WHERE worker_id = ?1", params![id, w["revision"].as_i64().unwrap()]).unwrap();
+    }
+    // Seven live attempts: six on the Studio, one on mbp; four of acme/api, three of acme/web; four claude permits, two codex.
+    let studio = WorkerId::parse(g["snapshot"]["embedded"].as_str().unwrap()).unwrap();
+    let mbp = WorkerId::parse("a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3").unwrap();
+    let live = [
+        (studio, "repo:acme/api", Some("claude")),
+        (studio, "repo:acme/api", Some("claude")),
+        (studio, "repo:acme/api", Some("codex")),
+        (studio, "repo:acme/api", Some("codex")),
+        (studio, "repo:acme/web", Some("claude")),
+        (studio, "repo:acme/web", None),
+        (mbp, "repo:acme/web", Some("claude")),
+    ];
+    for (k, (w, project, permit)) in live.iter().enumerate() {
+        let sub = at::submission(at::spec_a(), &format!("{:032x}", 0xe000 + k));
+        let acc = accept::submit_with(&mut core, &sub, &accept::Placing { project: Some(project.to_string()), origin_worker: None }).unwrap();
+        let c = core.store.conn();
+        let me = AttemptRef { run: acc.run, n: 1 };
+        let kind = if *w == studio { AttemptKind::Embedded } else { AttemptKind::Remote };
+        let key = format!("folder:{w}:/Users/you/git/{k}");
+        cs::insert_attempt(
+            c,
+            &cs::NewAttempt {
+                run_id: acc.run,
+                n: 1,
+                worker_id: *w,
+                kind,
+                phase: AttemptPhase::Running,
+                offer_id: Some(crate::execution::ids::OfferId(cs::new_id())),
+                workspace_key: Some(&key),
+                placement: None,
+                at: &at_,
+            },
+        )
+        .unwrap();
+        c.execute("UPDATE exec_runs SET status = 'running', current_n = 1 WHERE run_id = ?1", [acc.run.hex()]).unwrap();
+        cs::allocate(c, me, &cs::slot_class(*w), 1, "claimed", &at_).unwrap();
+        if let Some(p) = permit {
+            cs::allocate(c, me, &cs::permit_class(p), 1, "claimed", &at_).unwrap();
+        }
+    }
+    // A run on the held docket, queued: never in the demand.
+    let held = queued(&mut core, git("acme/api", auto()), "e100000000000000000000000000000f");
+    let held_docket = run_of(&core, held).docket;
+    // The facts, decoded.
+    let gf = &g["facts"];
+    let mut links: BTreeMap<WorkerId, LinkFacts> = gf["links"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(id, l)| {
+            let lf = LinkFacts {
+                since_last_exchange_ms: l["since_last_exchange_ms"].as_u64().unwrap(),
+                minor: l["minor"].as_u64().unwrap() as u16,
+                features: serde_json::from_value(l["features"].clone()).unwrap(),
+                capacity: serde_json::from_value(l["capacity"].clone()).unwrap(),
+            };
+            (WorkerId::parse(id).unwrap(), lf)
+        })
+        .collect();
+    links.insert(studio, LinkFacts { capacity: Some(CapacityNow { slots_free: 1, slots_total: 8, unmanaged_agents: 1, disk_free_mb: 0, draining: false }), ..Default::default() });
+    let mut held_map: BTreeMap<String, ReasonCode> = serde_json::from_value(gf["held"].clone()).unwrap();
+    held_map.insert(held_docket, ReasonCode::PenAway);
+    let facts = Facts {
+        clock: Arc::new(crate::clock::SystemClock),
+        now_mono_ms: 0,
+        now: gf["now"].as_str().unwrap().into(),
+        embedded_linked: gf["embedded_linked"].as_bool().unwrap(),
+        links,
+        held: held_map,
+        fair: Default::default(),
+        pass: 0,
+    };
+    let mut exec = execution_settings_from(&json!({}));
+    exec.accounts = serde_json::from_value(
+        serde_json::to_value(
+            g["snapshot"]["accounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| json!({ "name": a["name"], "apps": a["apps"], "workers": a["workers"], "max": a["max"] }))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let settings = Settings { exec, stale_after_ms: 30_000 };
+    let (snap, demand) = snapshot_on(core.store.conn(), &facts, &settings).unwrap();
+    assert!(demand.iter().all(|d| d.run != held), "the held docket's run isn't planned");
+    assert_eq!(snap.embedded, want.embedded);
+    assert_eq!(snap.workers.len(), want.workers.len());
+    for (got, w) in snap.workers.iter().zip(&want.workers) {
+        let who = |c: &Candidate| (c.worker, c.label.clone(), c.kind, c.state, c.enrollment, c.revision, c.reachable);
+        let load = |c: &Candidate| (c.slots, c.charged, c.unmanaged, c.preparing, c.disk_free_mb, c.repos.clone(), c.minor, c.features.clone());
+        assert_eq!(who(got), who(w), "{}", w.label);
+        assert_eq!(load(got), load(w), "{}", w.label);
+        assert_eq!(serde_json::to_value(&got.grant).unwrap(), serde_json::to_value(&w.grant).unwrap(), "{}", w.label);
+    }
+    let accounts = |s: &Snapshot| s.accounts.iter().map(|a| (a.name.clone(), a.apps.clone(), a.workers.clone(), a.max, a.charged)).collect::<Vec<_>>();
+    assert_eq!(accounts(&snap), accounts(&want));
+    assert_eq!((snap.active.clone(), snap.locked.clone(), snap.host_pools.len()), (want.active.clone(), want.locked.clone(), 0));
+    let t = |s: &Snapshot| format!("{:?}", s.tuning);
+    assert_eq!(t(&snap), t(&want));
+    // The fixture's demand, planned from the derived snapshot: the fixture's plan.
+    let fixture_demand = fixtures::demand(&g["demand"]);
+    let mut derived = snap.clone();
+    derived.host_pools = want.host_pools.clone();
+    let p = crate::scheduler::plan(&derived, &fixture_demand, &Default::default());
+    let offers: Vec<(String, u32)> = p.offers.iter().map(|o| (o.run.hex(), o.rank.free_permille as u32)).collect();
+    let want_offers: Vec<(String, u32)> =
+        f["plan"]["offers"].as_array().unwrap().iter().map(|o| (o["run"].as_str().unwrap().to_string(), o["rank"]["free_permille"].as_u64().unwrap() as u32)).collect();
+    assert_eq!(offers, want_offers);
+    let waits: Vec<(String, String)> = p.waits.iter().map(|w| (w.run.hex(), w.text.clone())).collect();
+    let want_waits: Vec<(String, String)> =
+        f["plan"]["waits"].as_array().unwrap().iter().map(|w| (w["run"].as_str().unwrap().to_string(), w["text"].as_str().unwrap().to_string())).collect();
+    assert_eq!(waits, want_waits);
+}
+
+/// Calls `routes` with a body, as an owner's client does.
+async fn call(shared: &Shared, method: &str, uri: &str, body: &str) -> (axum::http::StatusCode, Value) {
+    use tower::ServiceExt;
+    let req = axum::http::Request::builder().method(method).uri(uri).header("content-type", "application/json").body(axum::body::Body::from(body.to_string())).unwrap();
+    let res = crate::control::placement::routes().with_state(shared.clone()).oneshot(req).await.unwrap();
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+/// S6: placement's routes. `run_placement` is 404 for a run it doesn't know.
+/// `preview_route` is 400 for a body that isn't one, 422 for a spec
+/// normalization or `check` refuses, and 200 with the explanation of a run
+/// not made: built as the pass's demand would be (its writer key, so a
+/// held lineage waits; its held docket, held). `targets_route` starts the
+/// picker at the docket's last run's placement, else this Mac for a
+/// docket with a folder, else auto.
+#[tokio::test]
+async fn placement_routes_answer_as_section_28_4_says() {
+    let mut core = at::core();
+    let mbp = host(&mut core, 0xa3, "mbp", 4, &["acme/api"]);
+    let shared = Shared::new(core);
+    // 404.
+    let (st, v) = call(&shared, "GET", &format!("/api/v1/runs/{}/placement", cs::new_id().hex()), "").await;
+    assert_eq!((st.as_u16(), v["error"]["code"].as_str()), (404, Some("not_found")), "{v}");
+    // 400 and 422.
+    let (st, v) = call(&shared, "POST", "/api/v1/placement/preview", "not json").await;
+    assert_eq!((st.as_u16(), v["error"]["code"].as_str()), (400, Some("malformed")));
+    let (st, _) = call(&shared, "POST", "/api/v1/placement/preview", "{}").await;
+    assert_eq!(st.as_u16(), 400);
+    let spec = |placement: Value, workspace: Value| {
+        json!({ "spec": { "v": 1, "target": { "kind": "new_docket" }, "role": { "kind": "agent" }, "agent": { "app": "claude" }, "workspace": workspace, "placement": placement } })
+            .to_string()
+    };
+    let folder = json!({ "kind": "folder", "path": "/abs" });
+    let repo = json!({ "kind": "git", "repo": "acme/api", "head": "2".repeat(40), "mode": "isolated" });
+    let (st, v) = call(&shared, "POST", "/api/v1/placement/preview", &spec(json!({ "mode": "pool", "pool": "mac" }), folder)).await;
+    assert_eq!((st.as_u16(), v["error"]["code"].as_str()), (422, Some("invalid_spec")));
+    let (st, v) = call(&shared, "POST", "/api/v1/placement/preview", &spec(json!({ "mode": "pool", "pool": "gpu" }), repo.clone())).await;
+    assert_eq!((st.as_u16(), v["error"]["message"].as_str()), (422, Some("There's no pool `gpu`.")));
+    // 200: where it would start, written nothing.
+    let (st, v) = call(&shared, "POST", "/api/v1/placement/preview", &spec(json!({ "mode": "auto" }), repo)).await;
+    assert_eq!(st.as_u16(), 200, "{v}");
+    assert_eq!((v.get("run"), v["stage"].as_str()), (None, Some("queue")));
+    assert!(v["text"].as_str().unwrap().starts_with("Would start on mbp"), "{v}");
+    assert_eq!(count(&shared.lock(), "SELECT COUNT(*) FROM exec_runs"), 0, "nothing written");
+    // The demand it builds: a writable lineage held by a live writer waits.
+    {
+        let mut core = shared.lock();
+        core.store
+            .conn()
+            .execute("UPDATE exec_workers SET capabilities = json_set(capabilities, '$.workspace.modes', json('[\"isolated\",\"writable\"]')) WHERE worker_id = ?1", [mbp.hex()])
+            .unwrap();
+        let a = queued(&mut core, writable("acme/api", "main"), "f1000000000000000000000000000001");
+        place(&mut core, a).unwrap();
+    }
+    let w = json!({ "spec": { "v": 1, "target": { "kind": "new_docket" }, "role": { "kind": "agent" }, "agent": { "app": "claude" }, "workspace": { "kind": "git", "repo": "acme/api", "head": "2".repeat(40), "mode": "writable", "lineage": "main" } } });
+    let (_, v) = call(&shared, "POST", "/api/v1/placement/preview", &w.to_string()).await;
+    assert_eq!(v["code"], "workspace_locked", "{v}");
+    // Targets: no docket, auto; a docket whose last run was pinned, that worker.
+    let (st, v) = call(&shared, "GET", "/api/v1/placement/targets", "").await;
+    assert_eq!((st.as_u16(), v["default"]["kind"].as_str()), (200, Some("auto")));
+    let docket = {
+        let mut core = shared.lock();
+        let mut pin = at::spec_a();
+        pin.placement = Placement::Pin { worker: mbp, requires: Default::default() };
+        let r = queued(&mut core, pin, "f1000000000000000000000000000002");
+        run_of(&core, r).docket
+    };
+    let (_, v) = call(&shared, "GET", &format!("/api/v1/placement/targets?docket={docket}"), "").await;
+    assert_eq!(v["default"], json!({ "kind": "worker", "worker": mbp }), "{v}");
+    // A docket with no run whose agent works in a folder: this Mac.
+    let folder_docket = {
+        let mut core = shared.lock();
+        let d = core.open(&Who::Owner, "A folder's", json!({ "protocol": "agent" })).unwrap();
+        let claim = json!({ "source": "wheelhouse", "agent": { "app": "claude-code", "host": "local", "block": "block:t1", "rex_session": "wheelhouse", "pane": d, "cwd": "/Users/you/git/api" } });
+        core.append(&d, "claim", &Who::Hub, None, claim).unwrap();
+        d
+    };
+    let (_, v) = call(&shared, "GET", &format!("/api/v1/placement/targets?docket={}", folder_docket.to_lowercase()), "").await;
+    assert_eq!(v["default"], json!({ "kind": "worker", "worker": at::worker() }), "{v}");
+}
+
+/// S6: `explain_on` at each stage: queued (the plan's live code), Preparation
+/// (A3w's words for a quiet worker and a draining one; a pin's), Startup,
+/// Placed (the placement note), and Ended.
+#[test]
+fn a_runs_explanation_says_where_it_is() {
+    let mut core = at::core();
+    core.clock = Arc::new(crate::clock::FakeClock::at("2030-01-01T00:00:00.000Z"));
+    let mbp = host(&mut core, 0xa3, "mbp", 4, &["acme/api"]);
+    let explain = |core: &Core, run: RunId| {
+        let f = facts(core);
+        crate::control::placement::explain_on(core.store.conn(), &f, &Settings::now(), &run.hex()).unwrap()
+    };
+    // Queued: the live code.
+    let mut gone = at::spec_a();
+    gone.placement = Placement::Pin { worker: WorkerId::parse(&"9".repeat(32)).unwrap(), requires: Default::default() };
+    let q = queued(&mut core, gone, "e2000000000000000000000000000001");
+    let x = explain(&core, q);
+    assert_eq!((x.stage, x.code, x.status), (crate::execution::placement::Stage::Eligibility, Some(ReasonCode::PinnedWorkerOffline), Some(RunStatus::Queued)));
+    // Offered to a quiet mbp: A3w takes it back at its time; draining: now.
+    let r = queued(&mut core, git("acme/api", auto()), "e2000000000000000000000000000002");
+    place(&mut core, r).unwrap();
+    core.runs.since.insert(mbp, 60_000);
+    let x = explain(&core, r);
+    assert_eq!(
+        (x.stage, x.text.as_str()),
+        (crate::execution::placement::Stage::Preparation, "Offered to mbp, which isn't reporting: A3w takes it back at 2030-01-01T00:01:30.000Z")
+    );
+    core.runs.since.insert(mbp, 1_000);
+    assert_eq!(explain(&core, r).text, "Offered to mbp");
+    core.store.conn().execute("UPDATE exec_workers SET state = 'draining' WHERE worker_id = ?1", [mbp.hex()]).unwrap();
+    assert!(explain(&core, r).text.starts_with("Offered to mbp, which is draining: A3w takes it back at "), "{}", explain(&core, r).text);
+    core.store.conn().execute("UPDATE exec_workers SET state = 'active' WHERE worker_id = ?1", [mbp.hex()]).unwrap();
+    // Startup and Placed, through the embedded worker's events; then Ended.
+    let (acc, me, bind, _) = at::registered(&mut core, "e2000000000000000000000000000003", "block:e3");
+    assert_eq!(explain(&core, acc.run).text, format!("Starting on {}", cs::worker(core.store.conn(), at::worker()).unwrap().unwrap().label));
+    assert_eq!(explain(&core, acc.run).stage, crate::execution::placement::Stage::Startup);
+    let _ = (me, bind);
+    let (acc, _, _) = at::running(&mut core, "e2000000000000000000000000000004", "block:e4");
+    let c = core.store.conn();
+    c.execute("UPDATE exec_attempts SET placement = '{\"codes\":[\"pinned\"],\"text\":\"This Mac · pinned\"}' WHERE run_id = ?1", [acc.run.hex()]).unwrap();
+    let x = explain(&core, acc.run);
+    assert_eq!((x.stage, x.text.as_str()), (crate::execution::placement::Stage::Placed, "This Mac · pinned"));
+    cancel_locked(&mut core, &Submitter::Owner, q, Cancel::plain(Pane::Close, None)).unwrap();
+    let x = explain(&core, q);
+    assert_eq!((x.stage, x.text.as_str()), (crate::execution::placement::Stage::Ended, "Ended: canceled"));
+}
+
+/// S6: a v1 request accepted before M3 (a folder with `auto`, which M1 kept
+/// `auto`) replays through `submit` after the upgrade: normalized under the
+/// rules it was accepted with, its stored digest matches, and it gets its
+/// first answer. One accepted after `exec.m3_at` is normalized as M3 does.
+#[test]
+fn a_request_accepted_before_m3_replays_through_submit() {
+    let req = || -> RunRequest {
+        serde_json::from_value(json!({
+            "v": 1, "request_id": "0123456789abcdef0123456789abcdef",
+            "spec": { "v": 1, "target": { "kind": "new_docket" }, "role": { "kind": "agent" }, "agent": { "app": "claude" },
+                      "workspace": { "kind": "folder", "path": "/tmp" }, "placement": { "mode": "auto" } }
+        }))
+        .unwrap()
+    };
+    let accepted = |backdate: bool| {
+        let shared = Shared::new(at::core());
+        let r = req();
+        // As M1 accepted it, with the endpoint `submit` uses: the folder with `auto` stays `auto`.
+        let here = Ctx::here(shared.lock().runs.embedded());
+        let spec = normalize::spec_under(r.spec.clone(), &here, normalize::Rules::M1).unwrap();
+        assert!(matches!(spec.placement, Placement::Auto { .. }), "M1 kept a folder's auto");
+        let first = submit_spec(&shared, &Submitter::Owner, r.request_id, spec, None, Origin::Api, PolicyInput::start(), &BTreeMap::new()).unwrap();
+        if backdate {
+            shared.lock().store.conn().execute("UPDATE exec_requests SET created_at = '2020-01-01T00:00:00.000Z'", []).unwrap();
+        }
+        (shared, first)
+    };
+    let (shared, first) = accepted(true);
+    let again = submit(&shared, &Submitter::Owner, req(), Origin::Api, PolicyInput::start()).unwrap();
+    assert_eq!((again.replayed, again.run, again.body), (true, first.run, first.body));
+    let (shared, _) = accepted(false);
+    let e = submit(&shared, &Submitter::Owner, req(), Origin::Api, PolicyInput::start()).unwrap_err();
+    assert!(matches!(e.code, ErrorCode::RequestConflict | ErrorCode::InvalidSpec), "after m3_at, M3's rules: {e:?}");
+}

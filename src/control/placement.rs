@@ -147,17 +147,31 @@ pub fn explain_on(c: &Connection, f: &Facts, s: &Settings, run: &str) -> Result<
             };
             let (stage, text) = match a.phase {
                 AttemptPhase::Offered | AttemptPhase::Reserved | AttemptPhase::Preparing => {
-                    let quiet = a.worker_id.and_then(|w| f.links.get(&w)).filter(|l| l.since_last_exchange_ms >= s.stale_after_ms);
+                    let state = match a.worker_id {
+                        Some(w) => cs::worker(c, w)?.map(|x| x.state).unwrap_or_default(),
+                        None => String::new(),
+                    };
+                    let since = a.worker_id.and_then(|w| f.links.get(&w)).map(|l| l.since_last_exchange_ms);
                     let pinned = matches!(r.spec()?.placement, Placement::Pin { worker, .. } if Some(worker) == a.worker_id);
-                    let text = match quiet {
-                        None => format!("Offered to {label}"),
-                        Some(_) if pinned => format!("Offered to {label}, which isn't reporting: it starts when {label} is back"),
-                        Some(l) => {
-                            let left = s.stale_after_ms.saturating_add(s.exec.withdraw_after_ms).saturating_sub(l.since_last_exchange_ms);
+                    // §18.8: a worker that's draining, quarantined or revoked
+                    // loses its unbound offers at the next pass; a quiet one at
+                    // stale_after + withdraw_after after its last exchange. A
+                    // pin waits for its worker.
+                    let (why, left) = match (state.as_str(), since) {
+                        ("draining" | "quarantined" | "revoked", _) => (Some(format!("which is {state}")), 0),
+                        (_, Some(ms)) if ms >= s.stale_after_ms => {
+                            (Some("which isn't reporting".to_string()), s.stale_after_ms.saturating_add(s.exec.withdraw_after_ms).saturating_sub(ms))
+                        }
+                        _ => (None, 0),
+                    };
+                    let text = match why {
+                        Some(why) if pinned => format!("Offered to {label}, {why}: it starts when {label} is back"),
+                        Some(why) => {
                             let when =
                                 crate::time::parse(&f.now).and_then(|t| crate::time::from_unix_ms((t.unix_timestamp_nanos() / 1_000_000) as i64 + left as i64)).unwrap_or_default();
-                            format!("Offered to {label}, which isn't reporting: A3w takes it back at {when}")
+                            format!("Offered to {label}, {why}: A3w takes it back at {when}")
                         }
+                        None => format!("Offered to {label}"),
                     };
                     (Stage::Preparation, text)
                 }
@@ -228,6 +242,19 @@ async fn preview_route(State(shared): State<Shared>, body: Bytes) -> Response {
 /// §18.10 for a run not made: the spec, normalized, checked as a submit
 /// checks it (§18.5), then explained against the snapshot; nothing written.
 pub fn preview_on(c: &Connection, f: &Facts, s: &Settings, spec: &RunSpec) -> Result<Explanation> {
+    // A run on a held docket would be held: nothing is tried (M3r1-B3).
+    if let Target::Docket { docket } = &spec.target
+        && let Some(code) = f.held.get(docket)
+    {
+        let stored: Option<String> = c
+            .query_row("SELECT queue_text FROM exec_runs WHERE docket = ?1 AND status = 'queued' AND queue_code = ?2 LIMIT 1", params![docket, cs::word(code)], |r| r.get(0))
+            .optional()?
+            .flatten();
+        let text = stored.unwrap_or_else(|| format!("Waiting · {docket} can't be written here now: it starts when it can"));
+        let mut x = Explanation { run: None, revision: None, status: None, ..scheduler::held(RunId(Id128::from_bytes([0; 16])), 0, *code, &text) };
+        x.at = f.now.clone();
+        return Ok(x);
+    }
     let (snap, _) = dispatch::snapshot_on(c, f, s)?;
     match scheduler::check(&snap, spec) {
         Ok(()) => {}

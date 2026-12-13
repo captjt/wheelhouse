@@ -106,7 +106,9 @@ fn placement_json_replays_through_plan_explain_and_preview() {
 
     // The held run: nothing tried, its stored reason.
     let h = &f["held"]["explanation"];
-    let mut x = super::held(held, h["revision"].as_u64().unwrap(), ReasonCode::PenAway, h["text"].as_str().unwrap());
+    // Its words as the commit's pen hold writes them, computed: D-65's pen is on mbp.
+    let text = crate::control::dispatch::pen_away_text(f["held"]["docket"].as_str().unwrap(), "mbp");
+    let mut x = super::held(held, h["revision"].as_u64().unwrap(), ReasonCode::PenAway, &text);
     x.at = now.into();
     assert_eq!(serde_json::to_value(&x).unwrap(), *h);
 
@@ -178,6 +180,13 @@ fn fairness_json_replays_four_passes() {
         let waits: Vec<Value> = p.waits.iter().take(shown).map(|w| json!({ "alias": alias_of(aliases, w.run), "code": w.code, "text": w.text })).collect();
         assert_eq!(waits[..], want[..shown], "pass {n}'s waits");
         assert_eq!(p.waits.len() - shown, want[shown]["more"].as_u64().unwrap() as usize, "pass {n}'s other waits");
+        // Every wait of the pass: the rest wait as the last shown, in the demand's order.
+        let last = &want[shown - 1];
+        let order: Vec<RunId> = demand.iter().map(|d| d.run).filter(|r| p.waits.iter().any(|w| w.run == *r)).collect();
+        assert_eq!(p.waits.iter().map(|w| w.run).collect::<Vec<_>>(), order, "pass {n}: waits in the demand's order");
+        for w in p.waits.iter().skip(shown) {
+            assert_eq!((json!(w.code), w.text.as_str()), (last["code"].clone(), last["text"].as_str().unwrap()), "pass {n}: {}", alias_of(aliases, w.run));
+        }
         // Each wait's class after aging.
         for w in &p.waits {
             let d = demand.iter().find(|d| d.run == w.run).unwrap();

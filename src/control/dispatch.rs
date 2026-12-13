@@ -505,7 +505,8 @@ pub struct Facts {
     pub now_mono_ms: u64,      // clock.mono_ms() at the copy
     pub now: String,           // clock.wall() at the copy, RFC 3339 ms
     pub embedded_linked: bool, // Runs::linked
-    /// Per remote worker, from M2-A's `worker_api::Links`.
+    /// Per worker, from `worker_api::Links` through `LinkSource` (the
+    /// embedded worker's for its report only).
     pub links: BTreeMap<WorkerId, LinkFacts>,
     /// Dockets a run is held for (pen away, or otherwise unwritable): `Runs::held` (M3r1-B3).
     pub held: BTreeMap<String, ReasonCode>,
@@ -530,7 +531,7 @@ pub const HELD_FOR_MS: u64 = 60_000;
 /// link, the held dockets and `Fair`.
 pub fn facts(core: &Core) -> Facts {
     let clock = core.clock.clone();
-    let hosts = remote_workers(core.store.conn()).unwrap_or_else(|e| {
+    let hosts = linked_workers(core.store.conn()).unwrap_or_else(|e| {
         say!("runs: reading the workers: {e:#}");
         Vec::new()
     });
@@ -547,9 +548,11 @@ pub fn facts(core: &Core) -> Facts {
     }
 }
 
-/// The workers that aren't this control plane's own and aren't revoked.
-fn remote_workers(c: &rusqlite::Connection) -> Result<Vec<WorkerId>> {
-    let mut st = c.prepare("SELECT worker_id FROM exec_workers WHERE kind <> 'embedded' AND state <> 'revoked'")?;
+/// The workers not revoked, this control plane's own included: its
+/// register's report (unmanaged agents, disk) comes through `LinkSource`
+/// too; its reachability is its link's (`embedded_linked`), not `since`.
+fn linked_workers(c: &rusqlite::Connection) -> Result<Vec<WorkerId>> {
+    let mut st = c.prepare("SELECT worker_id FROM exec_workers WHERE state <> 'revoked'")?;
     let ids = st.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(ids.iter().filter_map(|w| WorkerId::parse(w).ok()).collect())
 }
@@ -1071,6 +1074,12 @@ fn wait_in(tx: &mut Tx<'_>, run: RunId, revision: u64, code: ReasonCode, text: &
     Ok(true)
 }
 
+/// A pen hold's words (S8), as the wait stores them and a held run's
+/// explanation shows them.
+pub fn pen_away_text(docket: &str, holder: &str) -> String {
+    format!("Waiting · {docket}'s pen is on {holder}: it starts when the pen comes back")
+}
+
 /// One planned offer, rechecked (§18.1's six checks), then committed.
 fn offer_in(
     tx: &mut Tx<'_>,
@@ -1096,7 +1105,7 @@ fn offer_in(
     match s.writable(tx, &r.docket) {
         Ok(()) => {}
         Err(Unwritable::PenAway { holder, .. }) => {
-            let text = format!("Waiting · {}'s pen is on {holder}: it starts when the pen comes back", r.docket);
+            let text = pen_away_text(&r.docket, &holder);
             return Err(Recheck::Hold { docket: r.docket.clone(), code: ReasonCode::PenAway, text }.into());
         }
         Err(e) => return Err(Recheck::Hold { docket: r.docket.clone(), code: ReasonCode::DocketNotWritable, text: format!("Waiting · {e}") }.into()),
