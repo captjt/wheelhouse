@@ -337,11 +337,10 @@ pub fn join(
     tx.state(docket)?.ok_or_else(|| anyhow!("no docket {docket}"))?;
     if let Some(b) = cs::binding_by_block(tx.conn(), block)?
         && let Some(a) = cs::attempt(tx.conn(), b.attempt_ref())?
-        && a.kind != AttemptKind::Attached
-        && a.phase != AttemptPhase::Ended
+        && ((a.kind != AttemptKind::Attached && a.phase != AttemptPhase::Ended) || a.phase == AttemptPhase::Quarantined)
+        && let Some(run) = cs::run(tx.conn(), b.run_id)?
     {
-        let run = cs::run(tx.conn(), b.run_id)?.map(|r| r.alias()).unwrap_or_default();
-        return Err(Managed(format!("this pane is {run}'s")).into());
+        return Err(Managed(managed_words(&run, &a)).into());
     }
     let attached = match attach {
         Some(x) => self::attach(tx, s, x)?,
@@ -365,6 +364,16 @@ pub fn join(
 /// `wh join` from a pane a dispatched run holds: 409 `binding_managed`.
 #[derive(Debug)]
 pub struct Managed(pub String);
+
+/// What `binding_managed` says of the run holding a pane: whose it is,
+/// and for a quarantined attempt, what to do first (R5-2).
+pub fn managed_words(run: &RunRow, a: &AttemptRow) -> String {
+    if a.phase == AttemptPhase::Quarantined {
+        format!("this pane is {}'s, quarantined: resolve it or mark it lost first", run.alias())
+    } else {
+        format!("this pane is {}'s", run.alias())
+    }
+}
 
 impl std::fmt::Display for Managed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

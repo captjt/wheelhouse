@@ -2580,6 +2580,53 @@ mod tests {
             eprintln!("PROBE r3-C2: after run 2's reply: run 1 {:?}, run 2 {:?}, panes on mini {}", attempt(&h, run1).phase, second.phase, h.world.blocks(Some("mini")).len());
             assert_eq!(h.world.blocks(Some("mini")).len(), 1, "PROBE r3-C2: run 2's new agent was closed as run 1's (canceled) pane");
         }
+
+        /// R5-2 (review m1-f r2): a join run canceled while Rex refuses its
+        /// close, quarantined from Stopping (A33). `wh join` from its pane,
+        /// still there, was let through as a join run's (B3), but A19t has
+        /// no row from Quarantined, so the new run's binding hit the unique
+        /// index on the pane (`UNIQUE constraint failed`). It's refused
+        /// `binding_managed` now, saying what to do, and nothing changes.
+        /// The index stays: it keeps V13a's sweep off a pane that joined
+        /// elsewhere.
+        #[tokio::test]
+        async fn r5_2_a_join_from_a_quarantined_join_runs_pane_is_binding_managed() {
+            let _lock = crate::settings::ENV_LOCK.lock().await;
+            let h = scratch("p5a1").await;
+            let block = "block:att-p5".to_string();
+            let at = crate::time::now();
+            h.world.edit(|v| {
+                let pane =
+                    json!({ "block_id": block, "label": "att-p5", "cwd": "/srv", "process": "claude", "records": [{ "state": "idle", "app": "claude-code", "updated_at": at }] });
+                v["sessions"] =
+                    json!([{ "session_id": "session:here-p5", "label": "wheelhouse", "windows": [{ "window_id": "window:att-p5", "label": "att", "blocks": [pane] }] }]);
+            });
+            h.until("the tracker follows it", || h.shared.lock().agents.by_block.contains_key(&block)).await;
+            let d1 = h.shared.lock().open(&crate::hub::Who::Owner, "Joined first", json!({ "protocol": "none" })).unwrap();
+            crate::agents::join(&mut h.shared.lock(), &block, &d1, None).unwrap();
+            let run1 = cs::runs_on(h.shared.lock().store.conn(), &d1).unwrap()[0].run_id;
+            assert_eq!(attempt(&h, run1).phase, AttemptPhase::Running);
+            // Rex refuses closes for a while: the cancel's and the sweeps'.
+            h.world.edit(|v| v["fail_close"] = json!(100_000));
+            cancel(&h, run1);
+            let a = attempt(&h, run1);
+            let due =
+                crate::control::liveness::Due { attempt: a.attempt_ref(), kind: a.kind, phase: a.phase, revision: a.revision, act: crate::control::liveness::Act::Quarantine };
+            assert!(crate::control::liveness::quarantine(&mut h.shared.lock(), &due).unwrap(), "A33 from Stopping");
+            assert_eq!(attempt(&h, run1).phase, AttemptPhase::Quarantined);
+            assert!(h.world.blocks(None).iter().any(|b| b["block_id"] == block.as_str()), "the pane stays: Rex refused its close");
+            let d2 = h.shared.lock().open(&crate::hub::Who::Owner, "Joined second", json!({ "protocol": "none" })).unwrap();
+            let j = crate::agents::join(&mut h.shared.lock(), &block, &d2, None);
+            let e = j.expect_err("a quarantined join run's pane doesn't join elsewhere");
+            let m = e.downcast_ref::<crate::control::agent_tx::Managed>().unwrap_or_else(|| panic!("binding_managed, not: {e:#}"));
+            let alias = cs::run(h.shared.lock().store.conn(), run1).unwrap().unwrap().alias();
+            assert_eq!(m.0, format!("this pane is {alias}'s, quarantined: resolve it or mark it lost first"));
+            let core = h.shared.lock();
+            assert_eq!(cs::attempt(core.store.conn(), AttemptRef { run: run1, n: 1 }).unwrap().unwrap().phase, AttemptPhase::Quarantined, "nothing moved");
+            assert!(cs::runs_on(core.store.conn(), &d2).unwrap().is_empty(), "no run on {d2}");
+            assert!(core.store.state(&d2).unwrap().unwrap().agents_on().next().is_none(), "no agent on {d2}");
+            assert_eq!(core.agents.by_block.get(&block).map(|t| t.docket.clone()), Some(d1.clone()), "still followed on {d1}");
+        }
     }
 
     // ==== Review m1-d1 r1, D1-5 and D1-7: the route's answer

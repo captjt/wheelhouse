@@ -1267,10 +1267,13 @@ pub fn join(core: &mut Core, block: &str, docket: &str, role: Option<&str>) -> R
     }
     // A pane another run holds isn't joined elsewhere (§7.2, 409
     // `binding_managed`): a dispatched or basic run's, or Review's or
-    // Build's. A join run's is exempt: the move ends it below (B3).
+    // Build's. A join run's is exempt: the move ends it below (B3). Not a
+    // quarantined one's, which no release ends (A19t has no row from
+    // Quarantined): its owner resolves it or marks it lost first (R5-2).
     let bound = binding_of(core, block);
-    if let Some((_, run, _)) = bound.as_ref().filter(|(_, run, a)| a.phase != crate::execution::state::AttemptPhase::Ended && run.origin != "join") {
-        return Err(agent_tx::Managed(format!("this pane is {}'s", run.alias())).into());
+    use crate::execution::state::AttemptPhase;
+    if let Some((_, run, a)) = bound.as_ref().filter(|(_, run, a)| a.phase != AttemptPhase::Ended && (run.origin != "join" || a.phase == AttemptPhase::Quarantined)) {
+        return Err(agent_tx::Managed(agent_tx::managed_words(run, a)).into());
     }
     let app = p.app().unwrap_or("agent").to_string();
     let session = t.as_ref().and_then(|t| t.session.clone());
