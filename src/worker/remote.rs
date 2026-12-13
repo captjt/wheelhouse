@@ -28,7 +28,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -140,6 +140,9 @@ pub struct LinkState {
     /// The last Welcome's verdicts, one per attempt it held then (§10.4).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub resume: Vec<wire::ResumeVerdict>,
+    /// Streams with an event too large to ever send: refused here (Proto-S5).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub refused_streams: Vec<String>,
     #[serde(skip)]
     last: Option<Instant>,
 }
@@ -170,6 +173,15 @@ impl Worker {
         lock(&self.remote.links).get(&control).cloned().unwrap_or_default()
     }
 
+    /// Note a stream refused here as too large to send (Proto-S5).
+    pub(super) fn refused_stream(&self, control: ControlId, stream: &str) {
+        self.link_state(control, |l| {
+            if !l.refused_streams.iter().any(|s| s == stream) {
+                l.refused_streams.push(stream.to_string());
+            }
+        });
+    }
+
     fn link_state(&self, control: ControlId, f: impl FnOnce(&mut LinkState)) {
         f(lock(&self.remote.links).entry(control).or_default());
     }
@@ -177,12 +189,25 @@ impl Worker {
     /// Whether offers from `control` are declined now: it drained or
     /// revoked this worker.
     pub fn remote_stopped(&self, control: ControlId) -> bool {
-        lock(&self.remote.links).get(&control).is_some_and(|l| l.draining || l.revoked)
+        lock(&self.remote.links).get(&control).is_some_and(|l| l.revoked) || self.remote_draining(control)
+    }
+
+    /// Whether `control` drained this worker: kept in the journal, so it
+    /// holds across a restart (M2-A r1).
+    fn remote_draining(&self, control: ControlId) -> bool {
+        self.journal(|j| j.meta(&format!("{META}{control}.draining"))).ok().flatten().as_deref() == Some("1")
+    }
+
+    /// Whether this worker is draining for `control`, as its inventory says.
+    pub fn draining_for(&self, control: ControlId) -> bool {
+        if self.is_remote(control) { self.remote_draining(control) } else { self.mem(|m| m.draining) }
     }
 
     /// §10.6 Drain and Undrain from a remote control plane: its offers only.
     pub fn remote_drain(&self, control: ControlId, drain: bool) {
         self.link_state(control, |l| l.draining = drain);
+        let k = format!("{META}{control}.draining");
+        let _ = self.journal(|j| if drain { j.set_meta(&k, "1") } else { j.forget_meta(&k).map(|_| ()) });
     }
 
     /// §10.6 Revoke from a remote control plane: nothing more is taken from
@@ -221,11 +246,28 @@ thread_local! {
 
 // ---- enrollment (§10.3) -----------------------------------------------------------------
 
-/// Why a request to the control plane was refused: its status and error.
+/// Why a request to the control plane was refused: its status, its
+/// error, and for a final refusal, why (`revoked`, `not_enrolled`).
 #[derive(Debug)]
 pub struct Refused {
     pub status: u16,
     pub error: Option<ApiError>,
+    pub refusal: Option<String>,
+}
+
+impl Refused {
+    fn of(status: u16, body: &[u8]) -> Refused {
+        let v: Option<Value> = serde_json::from_slice(body).ok();
+        let error = v.as_ref().and_then(|v| serde_json::from_value(v["error"].clone()).ok());
+        let refusal = v.as_ref().and_then(|v| v["refusal"].as_str().map(str::to_string));
+        Refused { status, error, refusal }
+    }
+
+    /// The control plane says this worker is done there: revoked, or not
+    /// enrolled (any more). Only this stops a link for good (M2-A r1).
+    pub fn is_final(&self) -> bool {
+        self.status == 401 && matches!(self.refusal.as_deref(), Some("revoked" | "not_enrolled"))
+    }
 }
 
 impl std::fmt::Display for Refused {
@@ -254,7 +296,7 @@ impl Worker {
     /// `wh worker enroll`: enroll with the control plane at `server`, check
     /// its reply against the code's fingerprint, then pin it (§10.3 steps 2
     /// to 4). A link starts for it at once.
-    pub async fn enroll(&self, server: &str, code: &str, name: Option<&str>) -> Result<Pin> {
+    pub async fn enroll(&self, server: &str, code: &str, name: Option<&str>, own: Option<ControlId>) -> Result<Pin> {
         let (_, fp) = enroll::check_code(code)?;
         let endpoint = server.trim().trim_end_matches('/').to_string();
         anyhow::ensure!(endpoint.starts_with("https://") || endpoint.starts_with("http://"), "the server is a URL: https://studio.<tailnet>.ts.net:7500");
@@ -268,15 +310,33 @@ impl Worker {
             bail!("the control plane refused the code: it was used, it expired, or it isn't one. Ask for a new one there (wh workers invite {label}).");
         }
         if !status.is_success() {
-            let e: Option<ApiError> = serde_json::from_slice::<Value>(&body).ok().and_then(|v| serde_json::from_value(v["error"].clone()).ok());
-            return Err(Refused { status: status.as_u16(), error: e }.into());
+            return Err(Refused::of(status.as_u16(), &body).into());
         }
         let e: Enrolled = serde_json::from_slice(&body).context("the control plane's reply isn't Enrolled")?;
         // Pinned only once its key is the one the code names, and it signed.
         anyhow::ensure!(enroll::fingerprint(&e.control_key).as_deref() == Some(fp.as_str()), "the control plane's key isn't the one the code names: nothing was pinned");
         anyhow::ensure!(enroll::verify_lines(&e.control_key, &e.signed_lines(&key), &e.signature), "the control plane's reply isn't signed by its key: nothing was pinned");
+        // Sec-6: never this hub's own control plane, and never a control ID
+        // pinned to another key (until `wh worker leave` for it). The same
+        // key enrolling again is a rotation (V14c): that control plane's
+        // commands and principal stream start again, the old enrollment's
+        // kept apart in the journal.
+        anyhow::ensure!(Some(e.control) != own, "that's this hub's own control plane: nothing was pinned");
+        let had = self.pins()?.into_iter().find(|p| p.control == e.control);
+        if let Some(old) = &had {
+            anyhow::ensure!(
+                old.key == e.control_key,
+                "this worker is pinned to control plane {} with another key: nothing was pinned. To trust the new one, leave the old first (wh worker leave --control {})",
+                e.control,
+                e.control
+            );
+        }
+        let retired = had.as_ref().map_or(e.enrollment.saturating_sub(1), |p| p.enrollment);
         let pin = Pin { control: e.control, worker: e.worker, enrollment: e.enrollment, key: e.control_key, endpoint, label, authority: e.authority, stopped: None };
-        self.journal(|j| pin.put(j))?;
+        self.journal(|j| {
+            j.retire(pin.control, retired)?;
+            pin.put(j)
+        })?;
         lock(&self.remote.known).insert(pin.control, true);
         lock(&self.remote.links).remove(&pin.control);
         self.remote.changed.notify_waiters();
@@ -297,7 +357,9 @@ impl Worker {
             },
         };
         let live: Vec<AttemptRef> = self.read(|t| Ok(super::open_launches(t)?.into_iter().filter(|l| l.control == pin.control).map(|l| l.attempt).collect()))?;
-        if !live.is_empty() {
+        // A control plane that stopped this worker (revoked it) can't be
+        // waited on: its runs here are reconciled if it's enrolled again.
+        if !live.is_empty() && pin.stopped.is_none() {
             bail!(
                 "{} attempt(s) from {} haven't ended here ({}): finish or cancel them first",
                 live.len(),
@@ -322,6 +384,8 @@ impl Worker {
             let l = links.get(&p.control).cloned().unwrap_or_default();
             let (unacked, acked) = self.journal(|j| Ok((j.read(|t| t.unacked_count(p.control))?, j.commands_acked(p.control)?)))?;
             let mut v = serde_json::to_value(&p)?;
+            let mut l = l;
+            l.draining = self.remote_draining(p.control);
             v["link"] = serde_json::to_value(&l)?;
             v["link"]["last_exchange_ms"] = l.last.map(|t| json!(t.elapsed().as_millis() as u64)).unwrap_or(Value::Null);
             v["outbox"] = json!({ "unacked": unacked, "limit": self.remote_limit(), "full": unacked >= self.remote_limit() });
@@ -363,8 +427,7 @@ impl RemoteLink {
         let headers = res.headers().clone();
         let bytes = res.bytes().await?;
         if !status.is_success() {
-            let e: Option<ApiError> = serde_json::from_slice::<Value>(&bytes).ok().and_then(|v| serde_json::from_value(v["error"].clone()).ok());
-            return Err(Refused { status: status.as_u16(), error: e }.into());
+            return Err(Refused::of(status.as_u16(), &bytes).into());
         }
         Ok((headers, bytes))
     }
@@ -392,8 +455,15 @@ impl ControlLink for RemoteLink {
     fn register(&self, r: Register) -> BoxFut<'_, Result<Welcome>> {
         Box::pin(async move {
             self.w.link_state(self.pin.control, |l| l.state = "connecting".into());
-            let (_, body) = self.post("/worker/v1/register", serde_json::to_vec(&r)?).await?;
+            let (headers, body) = self.post("/worker/v1/register", serde_json::to_vec(&r)?).await?;
             let w: Welcome = serde_json::from_slice(&body).context("the control plane's reply isn't a Welcome")?;
+            // V14a: the whole reply is signed, before any verdict, ack,
+            // grant, tuning or feature in it is acted on.
+            let reply_sig = headers.get("x-wh-control-sig").and_then(|v| v.to_str().ok()).ok_or_else(|| anyhow!("a Welcome with no x-wh-control-sig: refused"))?;
+            anyhow::ensure!(
+                enroll::verify_lines(&self.pin.key, &wire::register_reply_lines(self.pin.control, w.header.session, &body), reply_sig),
+                "a Welcome whose body the pinned control key didn't sign: refused"
+            );
             let sig = w.signature.as_deref().ok_or_else(|| anyhow!("the Welcome isn't signed: refused"))?;
             anyhow::ensure!(enroll::verify_lines(&self.pin.key, &w.signed_lines(), sig), "the Welcome isn't signed by the pinned control key: refused");
             anyhow::ensure!(w.header.control == self.pin.control, "a Welcome from another control plane ({}): refused", w.header.control);
@@ -453,19 +523,18 @@ pub async fn run(w: Worker) {
                 Vec::new()
             }
         };
-        let live: BTreeSet<ControlId> = pins.iter().filter(|p| p.stopped.is_none()).map(|p| p.control).collect();
-        running.retain(|c, h| {
-            let keep = live.contains(c) && !h.is_finished();
+        let live: HashMap<ControlId, Pin> = pins.into_iter().filter(|p| p.stopped.is_none()).map(|p| (p.control, p)).collect();
+        // A link whose pin changed (enrolled again) starts again on the new
+        // one: a stale link never acts for it (Sec-6).
+        running.retain(|c, (pin, h)| {
+            let keep = live.get(c).is_some_and(|p| same_pin(p, pin)) && !h.is_finished();
             if !keep {
                 h.abort();
             }
             keep
         });
-        for p in pins.into_iter().filter(|p| p.stopped.is_none()) {
-            if !running.contains_key(&p.control) {
-                let control = p.control;
-                running.insert(control, tokio::spawn(link_loop(w.clone(), p)));
-            }
+        for (control, p) in live {
+            running.entry(control).or_insert_with(|| (p.clone(), tokio::spawn(link_loop(w.clone(), p))));
         }
         tokio::select! {
             _ = changed => {}
@@ -474,14 +543,31 @@ pub async fn run(w: Worker) {
     }
 }
 
-/// The links `run` keeps: stopped with it (a task aborted drops this).
+/// The links `run` keeps, each with the pin it started on: stopped with it
+/// (a task aborted drops this).
 #[derive(Default)]
-struct Running(HashMap<ControlId, tokio::task::JoinHandle<()>>);
+struct Running(HashMap<ControlId, (Pin, tokio::task::JoinHandle<()>)>);
 
 impl Drop for Running {
     fn drop(&mut self) {
-        for h in self.0.values() {
+        for (_, h) in self.0.values() {
             h.abort();
+        }
+    }
+}
+
+/// Whether two pins are the same enrollment with the same control plane.
+fn same_pin(a: &Pin, b: &Pin) -> bool {
+    a.control == b.control && a.enrollment == b.enrollment && a.key == b.key && a.endpoint == b.endpoint && a.worker == b.worker
+}
+
+impl Worker {
+    /// Mark `pin` stopped, only while it's still the pin for its control
+    /// plane: a stale link never writes onto a newer enrollment (Sec-6).
+    fn stop_pin(&self, pin: &Pin, why: &str) {
+        let now = self.pins().ok().and_then(|ps| ps.into_iter().find(|p| p.control == pin.control));
+        if now.is_some_and(|p| same_pin(&p, pin)) {
+            let _ = self.journal(|j| j.set_meta(&format!("{META}{}.stopped", pin.control), why));
         }
     }
 }
@@ -505,20 +591,22 @@ pub async fn link_loop(w: Worker, pin: Pin) {
         let Err(e) = r else { continue };
         if w.remote_stopped(control) && lock(&w.remote.links).get(&control).is_some_and(|l| l.revoked) {
             say!("worker: {} revoked this worker: its link stops", pin.endpoint);
+            w.stop_pin(&pin, "revoked");
             return;
         }
         let refused = e.downcast_ref::<Refused>();
         let wait = match refused {
-            // Its Register refused: revoked here, or enrolled again (§10.3).
-            Some(Refused { status: 401, error }) if lock(&link.session).is_none() && error.as_ref().and_then(|e| e.retry_after_ms).is_none() => {
-                let why = error.as_ref().map(|e| e.message.clone()).unwrap_or_else(|| "refused".into());
-                say!("worker: {} refused this worker's Register ({why}): its link stops", pin.endpoint);
-                let stopped = format!("refused: {why}");
+            // Only an explicit final refusal stops the link: revoked here, or
+            // not enrolled (any more). Any other 401 registers again (M2-A r1).
+            Some(r) if r.is_final() => {
+                let why = r.error.as_ref().map(|e| e.message.clone()).unwrap_or_else(|| "refused".into());
+                say!("worker: {} refused this worker ({why}): its link stops", pin.endpoint);
+                let stopped = format!("{}: {why}", r.refusal.as_deref().unwrap_or("refused"));
                 w.link_state(control, |l| {
                     l.state = "stopped".into();
                     l.error = Some(stopped.clone());
                 });
-                let _ = w.journal(|j| j.set_meta(&format!("{META}{control}.stopped"), &stopped));
+                w.stop_pin(&pin, &stopped);
                 return;
             }
             Some(Refused { error: Some(ApiError { retry_after_ms: Some(ms), .. }), .. }) => Duration::from_millis(*ms),
@@ -528,7 +616,8 @@ pub async fn link_loop(w: Worker, pin: Pin) {
                 }
                 let b = backoff;
                 backoff = (backoff * 2).min(Duration::from_secs(30));
-                b
+                // Jittered, so many workers never retry in step.
+                b + Duration::from_millis(u64::from(crate::record::keys::random32()[0]) * b.as_millis().min(1000) as u64 / 255)
             }
         };
         // A 401 on an exchange (an older session): register again.
@@ -752,7 +841,14 @@ async fn enroll_route(State(shared): State<crate::hub::Shared>, axum::Json(b): a
     {
         return fail(StatusCode::BAD_REQUEST, "A worker's name is 1 to 40 letters, digits, dashes, dots or underscores");
     }
-    match w.enroll(&b.server, &b.code, b.name.as_deref()).await {
+    let own = shared
+        .lock()
+        .store
+        .conn()
+        .query_row("SELECT v FROM meta WHERE k = ?1", [crate::control::store::META_CONTROL], |r| r.get::<_, String>(0))
+        .ok()
+        .and_then(|c| ControlId::parse(&c).ok());
+    match w.enroll(&b.server, &b.code, b.name.as_deref(), own).await {
         Ok(p) => axum::Json(json!({ "pin": p })).into_response(),
         Err(e) => {
             let status = match e.downcast_ref::<Refused>() {
@@ -780,5 +876,7 @@ async fn leave_route(State(shared): State<crate::hub::Shared>, body: axum::body:
     }
 }
 
+#[cfg(test)]
+mod r2;
 #[cfg(test)]
 mod tests;

@@ -143,7 +143,7 @@ pub fn router(shared: Shared) -> Router {
         .merge(crate::fleet::api::routes())
         .merge(crate::control::api::routes())
         .merge(crate::control::enroll::routes())
-        .merge(crate::control::worker_api::routes())
+        .merge(crate::control::worker_api::routes(shared.clone()))
         .merge(crate::worker::remote::routes())
         .fallback(asset)
         .layer(middleware::from_fn(etag))
@@ -336,9 +336,10 @@ pub(crate) struct ViaTailnet;
 #[derive(Clone, Copy)]
 pub(crate) struct TailnetWorker;
 
-/// The worker transport's routes (docs/fleet-v2.md §10.1).
+/// The worker transport's routes (docs/fleet-v2.md §10.1), exactly: no
+/// other path under `/worker/v1/` skips a check (M2-A r1).
 fn is_worker_route(path: &str) -> bool {
-    path.starts_with("/worker/v1/")
+    crate::control::worker_api::is_route(path)
 }
 
 /// Loopback names always; a tailnet name only through the tailnet listener,

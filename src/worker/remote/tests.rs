@@ -319,12 +319,12 @@ pub(crate) async fn pair(tag: &str) -> (TestDir, Plane, Mac, Pin) {
     let a = Plane::start(&dir.0).await;
     let b = Mac::new(tag).await;
     let code = a.invite("mbp");
-    let pin = b.w.enroll(&a.url(), &code, Some("mbp")).await.unwrap();
+    let pin = b.w.enroll(&a.url(), &code, Some("mbp"), None).await.unwrap();
     b.until("mbp registers with the Studio", || a.worker_row(pin.worker).2.is_some()).await;
     (dir, a, b, pin)
 }
 
-async fn until_phase(b: &Mac, a: &Plane, run: RunId, n: u32, phase: AttemptPhase) {
+pub(crate) async fn until_phase(b: &Mac, a: &Plane, run: RunId, n: u32, phase: AttemptPhase) {
     for _ in 0..600 {
         if cs::attempt(a.shared.lock().store.conn(), AttemptRef { run, n }).unwrap().is_some_and(|x| x.phase == phase) {
             return;
@@ -347,7 +347,7 @@ async fn until_phase(b: &Mac, a: &Plane, run: RunId, n: u32, phase: AttemptPhase
     );
 }
 
-fn entries(a: &Plane, docket: &str) -> Vec<crate::record::Entry> {
+pub(crate) fn entries(a: &Plane, docket: &str) -> Vec<crate::record::Entry> {
     crate::control::admit::tests::entries(&a.shared.lock(), docket)
 }
 
@@ -382,7 +382,7 @@ async fn a_pinned_run_goes_running_on_the_remote_worker_and_ends() {
     let e = entries(&a, &r.docket);
     let claims: Vec<_> = e.iter().filter(|x| x.kind == "claim").collect();
     assert_eq!(claims.len(), 1, "one claim");
-    assert_eq!(claims[0].data["agent"]["host"], "mbp");
+    assert_eq!(claims[0].data["agent"]["host"], "worker:mbp", "never a Rex host's or this Mac's (Proto-B2)");
     assert_eq!(claims[0].data["agent"]["block"], block.as_str());
     assert_eq!(b.world.blocks(None).len(), 1, "one pane");
     // Quit the agent: the worker's receipt ends it (A19).
@@ -554,16 +554,30 @@ async fn t08_a_full_outbox_declines_offers_and_control_still_flows() {
 }
 
 /// T08's slow client: a request whose body doesn't come is cut off at the
-/// request deadline (408, the connection closed), not held.
+/// request deadline (408, the connection closed), not held. Its headers
+/// name an enrolled worker in the window: an unknown one's body is never
+/// read at all (Sec-7).
 #[tokio::test]
 async fn t08_a_slow_client_is_disconnected() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let dir = TestDir(std::env::temp_dir().join(format!("wh-m2a-slow-{}", cs::new_id().short())));
     std::fs::create_dir_all(&dir.0).unwrap();
     let a = Plane::start(&dir.0).await;
+    let code = a.invite("slow");
+    let key = Key::from_seed("worker", &[8u8; 32]).unwrap().keyid();
+    let e = crate::control::enroll::enroll(
+        &a.shared,
+        &crate::control::enroll::Enroll { v: 1, code, kind: crate::control::enroll::EnrollKind::Host, key, label: "slow".into(), capabilities: None },
+    )
+    .unwrap();
     crate::control::worker_api::DEADLINE.with(|d| *d.borrow_mut() = Some(Duration::from_millis(400)));
     let mut s = tokio::net::TcpStream::connect(("127.0.0.1", a.port)).await.unwrap();
-    s.write_all(b"POST /worker/v1/exchange HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-type: application/json\r\ncontent-length: 100000\r\n\r\n{\"header\":").await.unwrap();
+    let head = format!(
+        "POST /worker/v1/exchange HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-type: application/json\r\nx-wh-worker: {}\r\nx-wh-time: {}\r\nx-wh-sig: AAAA\r\ncontent-length: 100000\r\n\r\n{{\"header\":",
+        e.worker,
+        crate::fleet::link::now_ms()
+    );
+    s.write_all(head.as_bytes()).await.unwrap();
     let t = Instant::now();
     let mut buf = Vec::new();
     let read = tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut buf)).await;
@@ -596,7 +610,14 @@ async fn the_link_takes_the_fixtures_signed_replies_and_refuses_a_changed_byte()
             "/worker/v1/register",
             post(move || {
                 let s = s1.clone();
-                async move { (axum::http::StatusCode::OK, lock(&s).0.clone()) }
+                async move {
+                    let (body, sig, _) = lock(&s).clone();
+                    let mut r = axum::response::IntoResponse::into_response((axum::http::StatusCode::OK, body));
+                    if let Some(sig) = sig {
+                        r.headers_mut().insert("x-wh-control-sig", sig.parse().unwrap());
+                    }
+                    r
+                }
             }),
         )
         .route(
@@ -640,16 +661,25 @@ async fn the_link_takes_the_fixtures_signed_replies_and_refuses_a_changed_byte()
         stopped: None,
     };
     let link = RemoteLink::new(&w, pin.clone()).unwrap();
-    // Register: the fixture's Welcome is taken; changed, or another control plane's, refused.
-    lock(&served).0 = serde_json::to_vec(&rw["welcome"]).unwrap();
+    // Register: the fixture's Welcome is taken with its reply's signature;
+    // with none, with a changed byte (verdicts and acks included, V14a), or
+    // another control plane's, refused.
+    let reply_sig = rw["headers"]["x-wh-control-sig"].as_str().unwrap().to_string();
+    *lock(&served) = (serde_json::to_vec(&rw["welcome"]).unwrap(), Some(reply_sig.clone()), Vec::new());
     let got = link.register(register.clone()).await.unwrap();
     assert_eq!(got.header.session, welcome.header.session);
+    *lock(&served) = (serde_json::to_vec(&rw["welcome"]).unwrap(), None, Vec::new());
+    assert!(link.register(register.clone()).await.unwrap_err().to_string().contains("no x-wh-control-sig"));
+    let mut forged = rw["welcome"].clone();
+    forged["resume"][0]["verdict"] = json!("stop");
+    *lock(&served) = (serde_json::to_vec(&forged).unwrap(), Some(reply_sig.clone()), Vec::new());
+    assert!(link.register(register.clone()).await.unwrap_err().to_string().contains("didn't sign"), "a verdict changed under a valid Welcome.signature");
     let mut changed = rw["welcome"].clone();
     changed["header"]["connection"] = json!(4);
-    lock(&served).0 = serde_json::to_vec(&changed).unwrap();
-    assert!(link.register(register.clone()).await.unwrap_err().to_string().contains("isn't signed by the pinned control key"));
+    *lock(&served) = (serde_json::to_vec(&changed).unwrap(), Some(reply_sig.clone()), Vec::new());
+    assert!(link.register(register.clone()).await.is_err());
     let other = RemoteLink::new(&w, Pin { control: ControlId(cs::new_id()), ..pin.clone() }).unwrap();
-    lock(&served).0 = serde_json::to_vec(&rw["welcome"]).unwrap();
+    *lock(&served) = (serde_json::to_vec(&rw["welcome"]).unwrap(), Some(reply_sig), Vec::new());
     assert!(other.register(register.clone()).await.is_err(), "a Welcome for another control plane");
     // Exchange: each fixture reply is taken with its signature; a changed byte or none, refused.
     for x in ex["exchanges"].as_array().unwrap() {

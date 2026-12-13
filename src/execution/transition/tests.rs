@@ -158,15 +158,18 @@ fn the_table_has_every_edge_of_section_4() {
     // §4.2 lists A1–A32 with A8a, A19t, A20a, A20b, A23a, A31n and A31u, less
     // A13 (removed, N10): 38. Round 4 adds A31a (V1) and A33 (V8), and A17's
     // two targets need two ids (A17, A17w, V7): 41. V10 adds A31s, A31ns and
-    // A31us: 44.
-    assert_eq!(Edge::ALL.len(), 44);
-    assert_eq!((begins.len(), in_rows.len()), (3, 41));
-    assert_eq!(EDGES.len(), 43, "A12 and A29 take two rows each");
+    // A31us: 44. V14d adds A21u: 45.
+    assert_eq!(Edge::ALL.len(), 45);
+    assert_eq!((begins.len(), in_rows.len()), (3, 42));
+    assert_eq!(EDGES.len(), 44, "A12 and A29 take two rows each");
     let keys: usize = EDGES.iter().map(|r| r.from.len() * r.on.len()).sum();
     let distinct: HashSet<(AttemptPhase, On, Actor, Guard)> =
         EDGES.iter().flat_map(|r| r.from.iter().flat_map(move |&p| r.on.iter().map(move |&(on, actor)| (p, on, actor, r.guard)))).collect();
     assert_eq!(keys, distinct.len(), "no (phase, event, actor, guard) key is listed twice");
-    assert_eq!(keys, 122, "118 in round 3's reading, less A26 from Quarantined, plus A28's mark_lost from Unknown and Quarantined, plus V10's three from Stopping");
+    assert_eq!(
+        keys, 123,
+        "118 in round 3's reading, less A26 from Quarantined, plus A28's mark_lost from Unknown and Quarantined, plus V10's three from Stopping, plus V14d's A21u"
+    );
 }
 
 #[test]

@@ -646,6 +646,7 @@ pub enum ErrorCode {
     AlreadyEnded,         // 409 never
     BindingManaged,       // 409 never        wh join from a pane another run holds
     DuplicateWrapper,     // 409 never        a second wrapper for one launch gets nothing
+    DuplicateWorker,      // 409 never        two machines register as one worker (M2-A r1, the lead's review)
     LabelTaken,           // 409 after_change a live worker or provider has that label
     Gone,                 // 410 never        a void launch, a token already claimed
     CursorExpired,        // 410 never        take a fresh snapshot
@@ -1547,7 +1548,7 @@ pub struct Settle {
 
 ## 4. State machine
 
-**The edge model (V7).** `transition.rs` holds §4.2's table as data, `pub const EDGES: &[Row]`, one `Row` per table row, in the table's order. An edge's key is `(phase, event, actor, guard)`: a row stands for every phase in its From column with every `(event, actor)` pair in its On column, under its one guard. Each edge has its own `Edge` id, its `#`. A12 and A29 take two rows each, one per guard. A1, A30 and A32 create an attempt (`BEGINS`, `begin`), so they're not rows: 44 ids in all, 3 begins and 41 step edges, in 43 rows (V10 added A31s, A31ns and A31us). The guard is a named, pure predicate over the attempt (`Attempt`) and the event (`Event`, which carries the few facts a guard reads); §4.5 lists every guard with its definition. A row's target is a phase, `Same` (a loop: the phase doesn't change), or `Prior` (the phase before Unknown, kept on the attempt as `exec_attempts.prior_phase`).
+**The edge model (V7).** `transition.rs` holds §4.2's table as data, `pub const EDGES: &[Row]`, one `Row` per table row, in the table's order. An edge's key is `(phase, event, actor, guard)`: a row stands for every phase in its From column with every `(event, actor)` pair in its On column, under its one guard. Each edge has its own `Edge` id, its `#`. A12 and A29 take two rows each, one per guard. A1, A30 and A32 create an attempt (`BEGINS`, `begin`), so they're not rows: 45 ids in all, 3 begins and 42 step edges, in 44 rows (V10 added A31s, A31ns and A31us; V14d added A21u). The guard is a named, pure predicate over the attempt (`Attempt`) and the event (`Event`, which carries the few facts a guard reads); §4.5 lists every guard with its definition. A row's target is a phase, `Same` (a loop: the phase doesn't change), or `Prior` (the phase before Unknown, kept on the attempt as `exec_attempts.prior_phase`).
 
 `step()` takes the rows whose From holds the attempt's phase and whose On holds the event's kind and the actor, and evaluates their guards in the table's order. Exactly one must pass. None passing is refused `no_edge`; two passing is refused `ambiguous_edge`. A refused worker event is stored with `exec_events.disposition = 'refused'` and that reason, and logged; it never changes state. A refused action of the control plane's own (a reconcile, a stall, an owner's command) changes nothing; a command's caller gets its error (§9). The generated test walks every `(phase, event, actor)` with every value of the facts the guards read: each row's keys succeed with its target exactly when its guard holds, everything else is refused `no_edge`, and no two rows' guards ever pass for one input, so `ambiguous_edge` is unreachable. `begin` has its own test.
 
@@ -1689,8 +1690,8 @@ impl Guard {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Edge {
     A1, A2, A3, A4, A5, A6, A7, A8a, A8, A9, A10, A11, A12, A14, A15, A16, A17, A17w, A18, A19,
-    A19t, A20, A20a, A20b, A21, A22, A23, A23a, A24, A25, A26, A27, A28, A29, A30, A31, A31n,
-    A31u, A31a, A31s, A31ns, A31us, A32, A33, // V10: A31s, A31ns, A31us
+    A19t, A20, A20a, A20b, A21, A21u, A22, A23, A23a, A24, A25, A26, A27, A28, A29, A30, A31, A31n,
+    A31u, A31a, A31s, A31ns, A31us, A32, A33, // V10: A31s, A31ns, A31us; V14d: A21u
 }
 
 /// Where a row goes.
@@ -1825,6 +1826,7 @@ pub fn step(a: &Attempt, event: &Event, actor: Actor) -> Result<Step, Refused> {
 | A20a | Stopping → `Same` | `bound`, `registered`, `started`, `waiting`, `resumed`, `suspended`, `woken`, `finishing` (Worker) | `always`: progress that was already under way when the cancel committed. | Control tx: kept as evidence; binding facts recorded (a `Started` makes it `live`, so the stop can be proven). No Activate. Record: a `Started` writes the `claim` (an agent did start), so A21's `release` closes it. |
 | A20b | Stopping → `Same` | `ended` (Worker) | `remote`. The cancel committed first (§4.4). | Control tx: `exec_receipts` `late`, its blob kept. Record: none. |
 | A21 | Stopping → Ended (`canceled`) | `stopped` (Worker) | `stop_proven`: the `Stopped` says `never_started` for a dispatched attempt (embedded or remote; an `/exec` refused because the run was canceled meanwhile, N1), or `process_gone` for a remote one, with a workspace disposition (an embedded one that ran ends through A19t, B1). A deadline never proves an exit. | Control tx: binding `released`, allocations released, late receipts in `AttemptEnd.late`. Record: `release` if claimed, then `run ended`. |
+| A21u | Unknown → Ended (`canceled`) | `stopped` (Worker) | `stop_proven` (V14d). Checked first: the run's `desired` is `cancel`. A Stopping attempt a revoke or a doubt (A22) moved to Unknown: the next enrollment's Welcome says `Stop`, and the worker proves the stop. | As A21. |
 | A22 | Starting, Running, Waiting, Suspended, Finishing or Stopping → Unknown | `reconcile` (Observer) | `doubt`: the reconciliation found positive grounds for doubt: the worker reports uncertainty; a new boot's inventory can't confirm the binding (partial coverage); a journaled launch intent with no create reply under partial coverage (reason `create_unknown`: A9's former Observer case, V7); a stream gap that can't be filled; the worker is revoked with live work; `SandboxGone` without its volume. A sleeping laptop stays in phase with observation `unreachable` **[decided here]**. | Control tx: phase, reason; the phase it left kept in `exec_attempts.prior_phase`. Record: `run uncertain`. |
 | A23 | Unknown → `Prior` | `reconcile` (Observer, Tracker) | `restorable`: the reconciliation found the binding live (complete coverage shows it with its correlation and generation; from a prior phase of Starting, a pending binding whose registered wrapper is alive by its process, name and pid, N5, not just its pane present, with no activation issued), the attempt isn't basic (V1: its way back is A31a), and its prior phase is one Unknown is entered from. | Control tx: `prior_phase` cleared. Record: `run reconciled`. |
 | A23a | Unknown (prior Starting) → Running | `started` (Worker) | `prior_starting`: positive evidence (N2), a `Started` for the activation issued for this binding. The embedded `/exec` handler's `started_embedded` takes it as it takes A11 (V3). | As A11: binding `live`, run `running`, `prior_phase` cleared. Record: the `claim`, as A11. |
@@ -2005,7 +2007,7 @@ Each guard reads only the `Attempt` and the `Event` (`Guard::passes`, §4). Rows
 | `prior_starting` | Dispatched, and the attempt left Starting for Unknown (`prior_phase` is `starting`, V3). | A12 (from Unknown), A23a |
 | `agent_running` | The woken binding's agent isn't waiting on a person (`Woken {waiting: false}`, from the inventory's program status). | A17 |
 | `agent_waiting` | The woken binding's agent waits on a person (`Woken {waiting: true}`). | A17w |
-| `stop_proven` | The `Stopped` proves the stop: `never_started` for a dispatched attempt, or `process_gone` for a remote one. | A21 |
+| `stop_proven` | The `Stopped` proves the stop: `never_started` for a dispatched attempt, or `process_gone` for a remote one. | A21, A21u |
 | `doubt` | The reconciliation found `doubt`. | A22 |
 | `restorable` | The reconciliation found `live`, the attempt isn't basic (V1), and its prior phase is one Unknown is entered from (`UNKNOWN_FROM`). | A23 |
 | `proved_unstarted` | The reconciliation found `unstarted`. | A24 |
@@ -3052,7 +3054,7 @@ HTTP/1.1 409 Conflict
 | `wh workers ls [--json]`, `wh workers show WORKER [--json]` | `GET /api/v1/workers` | M1 lists the embedded worker (a basic placement has no worker of its own, N7). |
 | `wh workers invite NAME [--projects 'captjt/*'] [--roles agent,reviewer] [--pool P] [--provider] [--ttl 15m]` | `POST /api/v1/workers/invites` | M2. Prints the code once, with the control key's fingerprint. |
 | `wh workers drain\|undrain WORKER [--reason TEXT]`, `wh workers revoke WORKER --reason TEXT` | `POST /api/v1/workers/{w}/commands` | M2. |
-| `wh worker enroll --server URL --code CODE [--name mbp]` | `POST /worker/v1/enroll` on the control plane | M2, on the worker machine (§10.3). |
+| `wh worker enroll --server URL [--name mbp] [--code -]` | `POST /worker/v1/enroll` on the control plane | M2, on the worker machine (§10.3). It asks for the code with no echo; `--code -` reads it from stdin. The code never goes in argv (V14b). |
 | `wh worker status [--json]`, `wh worker leave` | the local journal and link | M2. |
 
 Exit codes for `wh run` and `wh workers`: **0** done (accepted, or for `follow`, ended `exited` or `completed`); **1** an error not listed here; **2** refused (4xx other than a stale revision); **3** uncertain: transport failure after sending, or `outcome_unknown`. It prints the request ID and the command that shows the run. **4** ended otherwise (`failed`, `lost`, `canceled`, `not_started`), from `follow`. `--json` prints the response body, or `{"error": ApiError}`, on stdout in every case. Shell completion lists live run aliases and worker labels (`src/complete.rs`).
@@ -3081,7 +3083,7 @@ Worker-initiated HTTPS, request and response, with a bounded long poll. No WebSo
 | `PUT /worker/v1/blobs/{digest}?attempt=<run>.<n>&purpose=<p>` | a worker, for a receipt, artifact or return bundle | 201 once the bytes hash to the digest; ≤ 25 MiB (`artifacts::MAX`) |
 | `POST /worker/v1/tokens/claim` | a worker, once per activation that asked for a token | `{activation}` → `{token, secret, expires_at, scope}`; 410 `gone` after the first claim |
 
-Every reply to `enroll`, `register`, `exchange` and `tokens/claim` is signed by the control plane (§10.2, S4), so a TLS-terminating gateway can't alter a `Launch`.
+Every reply to `enroll`, `register`, `exchange` and `tokens/claim` is signed by the control plane (§10.2, S4), so a TLS-terminating gateway can't alter a `Launch`. A `register` reply's signature covers its whole body, as an exchange's does (V14a).
 
 Where it listens: the control plane's tailnet listener (`tailnet::listen_addr`, 127.0.0.1:7501), published by `wh web --publish` at `https://<studio>.<tailnet>.ts.net:7500` (`src/tailnet.rs`). `/worker/v1/*` is outside `owner_only` (`src/server.rs:222`): a tagged node or a sandbox carries no `Tailscale-User-Login`. It's also exempt from `guard`'s same-site write check, as `/fleet/v1/` is (`src/server.rs:239–247`). Each request is authenticated by worker credentials instead (§10.2). The host-name check stays.
 
@@ -3112,7 +3114,7 @@ What's not reused: the fleet's hub-to-hub routes and the roster. A worker isn't 
 | Provider | The same scheme with `x-wh-provider`, against `exec_providers.key`. | The same. |
 | Sandbox worker | `Authorization: Bearer whsbx1.<base64url payload>.<base64url signature>`. The payload is `{v: 1, control, provider, sandbox, worker, boot, exp}` (`exp` in Unix seconds); the provider's key signs `wh-sandbox-cred/v1\n` followed by the payload bytes. At most 15 minutes from issue. | The provider is `active`; the signature verifies; `exp` hasn't passed by the control plane's clock (the same 5-minute allowance); `worker` equals the derived ID (§10.3); the sandbox isn't gone. |
 | Managed agent | A run token (§9.6). | `exec_tokens` by hash: not revoked, not expired, the generation current. |
-| The control plane, to a worker | TLS to the enrolled endpoint, and `Welcome.signature`: base64 of the `exec-control` key's Ed25519 signature over the lines `wh-welcome/v1\n<control>\n<authority>\n<principal kind>:<id>\n<enrollment>\n<session>\n<connection>\n<boot>`. `Enrolled` is signed the same way over `wh-enrolled/v1\n<control>\n<authority>\n<worker or provider id>\n<enrollment>\n<its key>`. Every `exchange` and `tokens/claim` reply carries `x-wh-control-sig`: the same key's signature over `wh-exchange-resp/v1\n<control>\n<session>\n<lowercase hex SHA-256 of the exact body bytes>` (S4). | The worker checks it against the fingerprint it pinned at enrollment, before acting on anything in the reply. A Welcome with another control ID, or an older authority generation, is refused; so is a reply whose signature doesn't check. |
+| The control plane, to a worker | TLS to the enrolled endpoint, and `Welcome.signature`: base64 of the `exec-control` key's Ed25519 signature over the lines `wh-welcome/v1\n<control>\n<authority>\n<principal kind>:<id>\n<enrollment>\n<session>\n<connection>\n<boot>`. `Enrolled` is signed the same way over `wh-enrolled/v1\n<control>\n<authority>\n<worker or provider id>\n<enrollment>\n<its key>`. Every `exchange` and `tokens/claim` reply carries `x-wh-control-sig`: the same key's signature over `wh-exchange-resp/v1\n<control>\n<session>\n<lowercase hex SHA-256 of the exact body bytes>` (S4). A `register` reply carries it too, over `wh-register-resp/v1\n<control>\n<session>\n<lowercase hex SHA-256 of the exact body bytes>`, and the worker checks it before it acts on any verdict, ack, grant, tuning or feature; `Welcome.signature` stays (V14a). | The worker checks it against the fingerprint it pinned at enrollment, before acting on anything in the reply. A Welcome with another control ID, or an older authority generation, is refused; so is a reply whose signature doesn't check. |
 
 Secrets never go in argv, logs, events or the record. `runtime::redact_secrets` learns the `whinv1_`, `whrun1_` and `whsbx1.` prefixes. For its expiry sweep of `fleet_seen`, M2-A adds `CREATE INDEX IF NOT EXISTS fleet_seen_at ON fleet_seen(at)` (S6).
 
@@ -3121,8 +3123,8 @@ Secrets never go in argv, logs, events or the record. `runtime::redact_secrets` 
 **A Mac, or any host with a person present (M2).**
 
 1. On the Studio: `wh workers invite mbp --projects 'captjt/*'`. The control plane stores the code's hash in `exec_invites` and prints, once:
-   `whinv1_<43 base64url chars>.<16 hex: the control key's fingerprint>`, the endpoint URL, and an expiry (15 minutes).
-2. On the MacBook Pro: `wh worker enroll --server https://studio.<tailnet>.ts.net:7500 --code whinv1_….9f2c41ab…`. The worker makes its key, then sends
+   `whinv1_<43 base64url chars>.<32 hex: the control key's fingerprint, the first 16 bytes of the SHA-256 of its public key>` (V14b), the endpoint URL, and an expiry (15 minutes).
+2. On the MacBook Pro: `wh worker enroll --server https://studio.<tailnet>.ts.net:7500`, which asks for the code with no echo (`--code -` reads it from stdin; it never goes in argv, V14b). The worker makes its key, then sends
    `POST /worker/v1/enroll {v: 1, code, kind: "host", key: "ed25519:…", label: "mbp", capabilities}`.
 3. The control plane, under the hub lock: the code's hash is in `exec_invites`, unused, unexpired → mark it used, insert `exec_workers` (`enrollment: 1`, the invite's grant), append `exec_audit`. Reply `Enrolled {control, authority, worker, enrollment, grant, control_key}`, signed with the control key.
 4. The worker checks the signature against the fingerprint in the code, pins the control ID, key and endpoint in `wj_meta`, then registers (§10.4).
@@ -3165,7 +3167,7 @@ At `CapacityReserved` (A2), or at its first `register` if that comes first, the 
 - A `Cancel` for an attempt the worker hasn't seen leaves a fence (`wj_fences`), and its later `Offer` is declined (`canceled_by_owner`).
 - Lanes order streams, never events within one: a stream's events in an exchange are a contiguous run by `seq`.
 
-**Commands (control plane → worker).** `cmd_seq` grows by one per principal, never reused, across sessions and boots (`exec_outbox`). Every exchange returns all unacked commands for that principal, in lane order, up to the limits. The worker applies them in `cmd_seq` order, journals each in `wj_commands`, and sends `ack_commands` = its highest contiguous journaled `cmd_seq`. A command seen before (`command_id` in `wj_commands`) isn't applied again: its first disposition stands. A command whose deadline passed when it arrives is rejected (`expired`). On an ack the control plane marks rows `acked`.
+**Commands (control plane → worker).** `cmd_seq` grows by one per principal and enrollment, never reused, across sessions and boots (`exec_outbox`). A new enrollment starts at `cmd_seq` 1, and so does its `principal` event stream at `seq` 1, on both sides; the worker's journal keeps them per control plane and enrollment. Attempt streams stay per attempt: an attempt a rotated worker's inventory still holds continues its stream. An old enrollment's pending commands are void (V14c). Every exchange returns all unacked commands for that principal, in lane order, up to the limits. The worker applies them in `cmd_seq` order, journals each in `wj_commands`, and sends `ack_commands` = its highest contiguous journaled `cmd_seq`. A command seen before (`command_id` in `wj_commands`) isn't applied again: its first disposition stands. A command whose deadline passed when it arrives is rejected (`expired`). On an ack the control plane marks rows `acked`.
 
 **Events (worker → control plane).** Each stream (`attempt:<run>.<n>`, or `principal`) has its own `seq` from 1 with no gaps. The worker journals the event's exact bytes and digest before sending (`wj_events`) and resends everything unacked on each exchange. The control plane, per stream:
 

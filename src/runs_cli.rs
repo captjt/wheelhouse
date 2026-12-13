@@ -200,13 +200,15 @@ pub enum WorkersCmd {
 #[derive(Subcommand)]
 pub enum WorkerCmd {
     /// Enroll this Mac's worker with a control plane, with a code from
-    /// `wh workers invite` there. `--code -` reads it from stdin.
+    /// `wh workers invite` there: it asks for the code, which never goes
+    /// on the command line; `--code -` reads it from stdin.
     Enroll {
         /// The control plane's address: https://studio.<tailnet>.ts.net:7500.
         #[arg(long)]
         server: String,
+        /// Only `-`: read the code from stdin. Without it, it's asked for.
         #[arg(long)]
-        code: String,
+        code: Option<String>,
         /// What it's called there (the invite's name is the one kept).
         #[arg(long)]
         name: Option<String>,
@@ -712,7 +714,7 @@ pub fn invite_text(name: &str, v: &Value) -> String {
     let server = v["control"]["endpoint"].as_str().filter(|e| !e.is_empty()).unwrap_or("https://<this Mac>.<tailnet>.ts.net:7500");
     let fp = v["control"]["fingerprint"].as_str().unwrap_or("?");
     format!(
-        "Invite for {name}, good until {until}:\n  {code}\nOn {name}: wh worker enroll --server {server} --code <the code above>\nThe control key's fingerprint is {fp}. The code is shown once: Wheelhouse keeps only its hash.\n"
+        "Invite for {name}, good until {until}:\n  {code}\nOn {name}: wh worker enroll --server {server}\nIt asks for the code (or give --code - and pipe it in): it never goes on the command line. The control key's fingerprint is {fp}. The code is shown once: Wheelhouse keeps only its hash.\n"
     )
 }
 
@@ -758,7 +760,12 @@ fn worker_command(worker: &str, action: &str, reason: Option<String>, json_out: 
 pub fn worker(cmd: WorkerCmd) -> Result<()> {
     match cmd {
         WorkerCmd::Enroll { server, code, name, json: json_out } => {
-            let code = if code == "-" { crate::text_or_stdin(Some("-".into()))?.trim().to_string() } else { code };
+            // V14b: the code never goes in argv, where `ps` shows it.
+            let code = match code.as_deref() {
+                Some("-") => crate::text_or_stdin(Some("-".into()))?.trim().to_string(),
+                Some(_) => return Err(exit(2, Some("The code never goes on the command line: leave --code out to be asked for it, or give --code - and pipe it in.".into()))),
+                None => rpassword::prompt_password("Invite code (from wh workers invite): ")?.trim().to_string(),
+            };
             let body = json!({ "server": server, "code": code, "name": name });
             let a = ask("POST", "/api/v1/worker/enroll", &[], Some(&body), json_out, "wh worker status shows what it's enrolled with")?;
             if !a.ok() {
@@ -954,11 +961,14 @@ mod tests {
             [duration_s("15m"), duration_s("90s"), duration_s("1h"), duration_s("600"), duration_s("x"), duration_s("")],
             [Some(900), Some(90), Some(3600), Some(600), None, None]
         );
-        let v = json!({ "invite": "0".repeat(32), "code": "whinv1_abc.0123456789abcdef", "expires_at": "2026-12-12T18:19:11.120Z",
-            "control": { "id": "c9f0f895fb98ab9159f51fd0297e236d", "fingerprint": "0123456789abcdef", "endpoint": "https://studio.tail1.ts.net:7500" } });
+        let fp = "0123456789abcdef0123456789abcdef";
+        let v = json!({ "invite": "0".repeat(32), "code": format!("whinv1_abc.{fp}"), "expires_at": "2026-12-12T18:19:11.120Z",
+            "control": { "id": "c9f0f895fb98ab9159f51fd0297e236d", "fingerprint": fp, "endpoint": "https://studio.tail1.ts.net:7500" } });
         assert_eq!(
             invite_text("mbp", &v),
-            "Invite for mbp, good until 2026-12-12 18:19:11.120Z:\n  whinv1_abc.0123456789abcdef\nOn mbp: wh worker enroll --server https://studio.tail1.ts.net:7500 --code <the code above>\nThe control key's fingerprint is 0123456789abcdef. The code is shown once: Wheelhouse keeps only its hash.\n"
+            format!(
+                "Invite for mbp, good until 2026-12-12 18:19:11.120Z:\n  whinv1_abc.{fp}\nOn mbp: wh worker enroll --server https://studio.tail1.ts.net:7500\nIt asks for the code (or give --code - and pipe it in): it never goes on the command line. The control key's fingerprint is {fp}. The code is shown once: Wheelhouse keeps only its hash.\n"
+            )
         );
     }
 

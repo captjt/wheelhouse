@@ -28,14 +28,22 @@ fn cmd(action: &str, enrollment: EnrollmentGen, reason: Option<&str>) -> WorkerC
 fn a_code_names_its_key_and_is_kept_only_by_hash() {
     let key = Key::from_seed("exec-control", &[7u8; 32]).unwrap();
     let fp = fingerprint(&key.keyid()).unwrap();
-    assert_eq!(fp.len(), 16);
+    assert_eq!(fp.len(), 32, "128 bits (V14b)");
     let (code, hash) = new_code(&fp);
     let (secret, f) = parse_code(&code).unwrap();
     assert_eq!(f, fp);
     assert!(secret.starts_with(INVITE_PREFIX) && secret.len() == INVITE_PREFIX.len() + 43);
     assert_eq!(code_hash(secret), hash);
     assert_ne!(new_code(&fp).0, code, "each code new");
-    for bad in ["", "whinv1_short.0123456789abcdef", &code.replace('.', "-"), &format!("{secret}.XYZ"), &format!("{secret}.0123456789ABCDEF"), "whinv2_x.0123456789abcdef"] {
+    for bad in [
+        "",
+        "whinv1_short.0123456789abcdef",
+        &code.replace('.', "-"),
+        &format!("{secret}.XYZ"),
+        &format!("{secret}.0123456789ABCDEF0123456789ABCDEF"),
+        &format!("{secret}.0123456789abcdef"),
+        "whinv2_x.0123456789abcdef0123456789abcdef",
+    ] {
         assert!(parse_code(bad).is_none(), "{bad:?}");
     }
     assert_eq!(fingerprint("ed25519:nothex"), None);

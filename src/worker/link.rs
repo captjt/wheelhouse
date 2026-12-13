@@ -90,7 +90,7 @@ impl Worker {
             runtimes: vec![RuntimeInventory { instance: ids.instance, boot: ids.boot, coverage, panes: seen, unmanaged }],
             reservations,
             launches: launches.iter().map(|l| l.view()).collect(),
-            capacity: CapacityNow { slots_free: u32::MAX, slots_total: u32::MAX, unmanaged_agents: unmanaged, disk_free_mb: 0, draining: self.mem(|m| m.draining) },
+            capacity: CapacityNow { slots_free: u32::MAX, slots_total: u32::MAX, unmanaged_agents: unmanaged, disk_free_mb: 0, draining: self.draining_for(control) },
         })
     }
 
@@ -143,14 +143,19 @@ impl Worker {
                     self.reconcile_one(control, v.attempt).await;
                 }
                 Verdict::Void => {
-                    self.tx(|t| {
-                        if let Some(r) = t.reservation_of(control, v.attempt)?
-                            && matches!(r.state, ReservationState::Held | ReservationState::Preparing)
-                        {
+                    let launched = self.tx(|t| match t.reservation_of(control, v.attempt)? {
+                        Some(r) if matches!(r.state, ReservationState::Held | ReservationState::Preparing) => {
                             t.set_reservation(r.offer, ReservationState::Void)?;
+                            Ok(false)
                         }
-                        Ok(())
+                        Some(r) => Ok(r.state == ReservationState::Launched),
+                        None => Ok(false),
                     })?;
+                    // Void lets go of what never launched; a launched one
+                    // isn't touched by it, and that's said (M2-A r1, Proto-S1).
+                    if launched {
+                        say!("worker: {} said void for {}, which launched here: kept until a stop or its end", control.short(), v.attempt);
+                    }
                 }
                 Verdict::Stop => {
                     let launches = self.tx(|t| {
@@ -221,12 +226,28 @@ impl Worker {
             let (events, inventory, wait_ms) =
                 if link.remote() { self.outgoing(control, events, &welcome.tuning, &mut out).await? } else { (events, None, welcome.tuning.max_wait_ms) };
             let idle = events.is_empty();
+            let sent = events.len();
+            let first = events.first().map(|e| e.stream.clone());
             let req = ExchangeRequest { header: header.clone(), ack_commands, events, inventory, wait_ms: if idle { wait_ms } else { 0 } };
             let reply = tokio::select! {
-                r = link.exchange(req) => Some(r?),
+                r = link.exchange(req) => Some(r),
                 _ = notified, if idle => None,
             };
             let Some(reply) = reply else { continue };
+            // A body the control plane takes as too large (413): half as
+            // many events next time; one alone is refused here, and its
+            // stream reported, never sent again (M2-A r1, Proto-S5).
+            let reply = match reply {
+                Err(e) if link.remote() && e.downcast_ref::<super::remote::Refused>().is_some_and(|r| r.status == 413) => {
+                    match (sent, first) {
+                        (1, Some(stream)) => self.refuse_stream(control, &stream, &mut out),
+                        _ => out.limit = Some((sent / 2).max(1)),
+                    }
+                    continue;
+                }
+                r => r?,
+            };
+            out.limit = None;
             out.snapshot |= reply.snapshot_wanted;
             self.journal(|j| j.ack(control, &reply.acks))?;
             let mut commands = reply.commands;
@@ -250,6 +271,10 @@ struct Outgoing {
     /// The control plane asked for a snapshot (`snapshot_wanted`).
     snapshot: bool,
     sent: Vec<(String, u64)>,
+    /// After a 413: at most this many events next time.
+    limit: Option<usize>,
+    /// Streams with an event too large to ever send (refused here).
+    refused: std::collections::BTreeSet<String>,
 }
 
 impl Worker {
@@ -266,12 +291,6 @@ impl Worker {
         t: &crate::execution::wire::Tuning,
         o: &mut Outgoing,
     ) -> Result<(Vec<crate::execution::wire::WireEvent>, Option<Inventory>, u32)> {
-        let events = pack(events, t);
-        let sent: Vec<(String, u64)> = events.iter().map(|e| (super::journal::stream_name(&e.stream), e.seq)).collect();
-        if !sent.is_empty() && sent == o.sent {
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        }
-        o.sent = sent;
         if o.revision == 0 {
             // Register sent revision 1, in full.
             o.revision = 1;
@@ -288,8 +307,36 @@ impl Worker {
         } else {
             None
         };
+        // The inventory's own bytes come out of the body's room.
+        let room = serde_json::to_vec(&inventory).map(|v| v.len()).unwrap_or(0) + 4096;
+        let events: Vec<_> = events.into_iter().filter(|e| !o.refused.contains(&super::journal::stream_name(&e.stream))).collect();
+        for e in events.iter().filter(|e| e.bytes.len() > t.max_event_bytes as usize) {
+            let name = super::journal::stream_name(&e.stream);
+            if o.refused.insert(name.clone()) {
+                say!("worker: event {} of {name} is {} bytes, over the limit: it isn't sent, and its stream waits", e.seq, e.bytes.len());
+                self.refused_stream(control, &name);
+            }
+        }
+        let mut events = pack_within(events, t, room);
+        if let Some(n) = o.limit {
+            events.truncate(n);
+        }
+        let sent: Vec<(String, u64)> = events.iter().map(|e| (super::journal::stream_name(&e.stream), e.seq)).collect();
+        if !sent.is_empty() && sent == o.sent {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+        o.sent = sent;
         let jitter = (crate::record::keys::random32()[0] as u32 * 2000 / 255).min(t.max_wait_ms);
         Ok((events, inventory, t.max_wait_ms - jitter))
+    }
+
+    /// An event the control plane won't take even alone (413): its stream
+    /// is refused here and reported in `wh worker status`, never resent.
+    fn refuse_stream(&self, control: ControlId, stream: &crate::execution::wire::Stream, o: &mut Outgoing) {
+        let name = super::journal::stream_name(stream);
+        say!("worker: {} refused an event of {name} as too large even alone: the stream isn't sent again", control.short());
+        o.refused.insert(name.clone());
+        self.refused_stream(control, &name);
     }
 
     /// What an inventory says, without its revision: whether it changed.
@@ -305,7 +352,15 @@ impl Worker {
 /// `max_event_bytes`, the body under `max_body_bytes`. A stream stops at
 /// the first event that doesn't fit, so nothing after a hole is sent.
 pub fn pack(events: Vec<crate::execution::wire::WireEvent>, t: &crate::execution::wire::Tuning) -> Vec<crate::execution::wire::WireEvent> {
-    let budget = (t.max_body_bytes as usize).saturating_sub(64 << 10);
+    pack_within(events, t, 4096)
+}
+
+/// `pack`, leaving `room` bytes of the body for the rest of the request.
+/// Each event is measured as it's sent: its JSON, escapes and all (M2-A
+/// r1, Proto-S5). One over `max_event_bytes` isn't packed, and stops its
+/// stream; the caller says so.
+pub fn pack_within(events: Vec<crate::execution::wire::WireEvent>, t: &crate::execution::wire::Tuning, room: usize) -> Vec<crate::execution::wire::WireEvent> {
+    let budget = (t.max_body_bytes as usize).saturating_sub(room);
     let mut used = 0usize;
     let mut stopped: Vec<crate::execution::wire::Stream> = Vec::new();
     let mut out = Vec::new();
@@ -313,13 +368,12 @@ pub fn pack(events: Vec<crate::execution::wire::WireEvent>, t: &crate::execution
         if stopped.contains(&e.stream) {
             continue;
         }
-        let size = e.bytes.len() + 512;
         if e.bytes.len() > t.max_event_bytes as usize {
-            say!("worker: event {} of {} is {} bytes, over the limit: its stream waits", e.seq, super::journal::stream_name(&e.stream), e.bytes.len());
             stopped.push(e.stream.clone());
             continue;
         }
-        if out.len() >= t.max_events as usize || used + size > budget {
+        let size = serde_json::to_vec(&e).map(|v| v.len()).unwrap_or(usize::MAX) + 1;
+        if out.len() >= t.max_events as usize || used.saturating_add(size) > budget {
             stopped.push(e.stream.clone());
             continue;
         }

@@ -364,6 +364,21 @@ impl Journal {
         Ok(self.conn.execute("DELETE FROM wj_meta WHERE substr(k, 1, length(?1)) = ?1", [prefix])?)
     }
 
+    /// A rotation (V14c): `control`'s commands and principal stream of the
+    /// enrollment before are kept apart under `<control>#<enrollment>`, so
+    /// the new enrollment's start at cmd_seq 1 and principal seq 1. Attempt
+    /// streams go on.
+    pub fn retire(&mut self, control: ControlId, enrollment: u32) -> Result<()> {
+        let old = format!("{control}#{enrollment}");
+        self.tx(|t| {
+            t.tx.execute("UPDATE wj_commands SET control = ?2 WHERE control = ?1", params![control.hex(), old])?;
+            for table in ["wj_events", "wj_cursors"] {
+                t.tx.execute(&format!("UPDATE {table} SET control = ?2 WHERE control = ?1 AND stream = 'principal'"), params![control.hex(), old])?;
+            }
+            Ok(())
+        })
+    }
+
     /// A new boot: its ID in `wj_meta` (§8.6 step 1).
     pub fn begin_boot(&mut self) -> Result<BootId> {
         let boot = BootId(random_id());

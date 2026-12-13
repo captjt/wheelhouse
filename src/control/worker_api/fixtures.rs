@@ -173,15 +173,35 @@ async fn to_running(shared: &Shared) {
 #[tokio::test]
 #[ignore]
 async fn write_the_wire_fixtures() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/execution/v1/wire");
+    let write = |name: &str, f: &Value| std::fs::write(dir.join(name), serde_json::to_string_pretty(f).unwrap() + "\n").unwrap();
+    // exchange.json: every reply and its signature.
     let shared = studio();
     let made = to_running_as(&shared, false).await;
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/execution/v1/wire/exchange.json");
     let mut f = fixture("wire/exchange.json");
     for (i, (bytes, sig)) in made.into_iter().enumerate() {
         f["exchanges"][i]["response_bytes"] = Value::String(bytes);
         f["exchanges"][i]["headers"]["x-wh-control-sig"] = Value::String(sig);
     }
-    std::fs::write(&path, serde_json::to_string_pretty(&f).unwrap() + "\n").unwrap();
+    write("exchange.json", &f);
+    // register-welcome.json: the reply's signature over its bytes (V14a).
+    let shared = studio();
+    to_running(&shared).await;
+    shared.lock().store.conn().execute("UPDATE exec_workers SET connection = 2, boot_id = ?2 WHERE worker_id = ?1", params![WORKER, cs::new_id().hex()]).unwrap();
+    let mut f = fixture("wire/register-welcome.json");
+    let (_, sig) = reconnect(&shared, &f);
+    f["headers"] = json!({ "x-wh-control-sig": sig });
+    write("register-welcome.json", &f);
+    // lost-ack.json: the conflict's reply acknowledges the place as stored.
+    let shared = studio();
+    to_running(&shared).await;
+    set_committed(&shared, 12);
+    let mut f = fixture("wire/lost-ack.json");
+    let e13 = event(&f["given"]["event_13"]);
+    send(&shared, vec![e13]).await;
+    let r = send(&shared, vec![event(&f["branches"][1]["send"][0])]).await;
+    f["branches"][1]["reply_acks"] = serde_json::to_value(&r.acks).unwrap();
+    write("lost-ack.json", &f);
 }
 
 fn attempt(shared: &Shared) -> cs::AttemptRow {
@@ -216,11 +236,10 @@ async fn register_welcome_json_replays_byte_for_byte() {
             .execute("UPDATE exec_workers SET connection = 2, boot_id = ?2, session_id = ?3 WHERE worker_id = ?1", params![WORKER, cs::new_id().hex(), cs::new_id().hex()])
             .unwrap();
     }
-    let reg: Register = serde_json::from_value(f["register"].clone()).unwrap();
-    NEXT_SESSION.with(|n| *n.borrow_mut() = Some(id(SESSION)));
-    let w = register(&shared, &who(), reg).unwrap();
+    let (w, sig) = reconnect(&shared, &f);
     assert_eq!(serde_json::to_value(&w).unwrap(), f["welcome"], "the Welcome, field for field");
     assert_eq!(w.signed_lines(), f["welcome_signed_lines"].as_str().unwrap());
+    assert_eq!(sig, f["headers"]["x-wh-control-sig"].as_str().unwrap(), "the reply's x-wh-control-sig over its exact bytes (V14a)");
     let then = &f["then"];
     let (boot, connection, session): (String, i64, String) = shared
         .lock()
@@ -233,6 +252,17 @@ async fn register_welcome_json_replays_byte_for_byte() {
     assert_eq!(a.phase, AttemptPhase::Running);
     let obs: String = shared.lock().store.conn().query_row("SELECT obs_quality FROM exec_attempts WHERE run_id = ?1", [RUN], |r| r.get(0)).unwrap();
     assert_eq!(obs, then["attempt"]["obs_quality"].as_str().unwrap());
+}
+
+/// register-welcome.json's Register through `register`: the Welcome, and
+/// the signature its reply carries over its exact bytes (V14a).
+fn reconnect(shared: &Shared, f: &Value) -> (Welcome, String) {
+    let reg: Register = serde_json::from_value(f["register"].clone()).unwrap();
+    NEXT_SESSION.with(|n| *n.borrow_mut() = Some(id(SESSION)));
+    let w = register(shared, &who(), reg).unwrap();
+    let bytes = serde_json::to_vec(&w).unwrap();
+    let sig = enroll::sign_lines(&control_key(), &wire::register_reply_lines(w.header.control, w.header.session, &bytes));
+    (w, sig)
 }
 
 /// A worker event as `lost-ack.json` writes it.
@@ -295,7 +325,14 @@ async fn lost_ack_json_replays_its_four_branches() {
     let other = event(&branches[1]["send"][0]);
     assert_ne!(other.digest, e13.digest);
     let r = send(&shared, vec![other]).await;
-    assert_eq!(r.acks, cursors(&branches[1]["reply_acks"]));
+    assert_eq!(r.acks, cursors(&branches[1]["reply_acks"]), "the place is acknowledged as stored: the worker trims it (M2-A r1)");
+    let marker: (String, String) = shared
+        .lock()
+        .store
+        .conn()
+        .query_row("SELECT disposition, reason FROM exec_events WHERE stream LIKE '%!conflict' AND seq = 13", [], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap();
+    assert_eq!(marker, ("conflict".to_string(), "stream_conflict".to_string()), "stored conflict (§10.5)");
     assert_eq!(attempt(&shared).phase, AttemptPhase::Ended);
     assert_eq!(ended(&shared), results);
 
@@ -336,3 +373,6 @@ async fn lost_ack_json_replays_its_four_branches() {
     let after = cs::attempt(shared.lock().store.conn(), AttemptRef { run: RunId::parse(RUN).unwrap(), n: 2 }).unwrap().unwrap();
     assert_eq!((after.phase, after.revision), (before.phase, before.revision), "attempt 2 unchanged");
 }
+
+#[cfg(test)]
+mod r2;

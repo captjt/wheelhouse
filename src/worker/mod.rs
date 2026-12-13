@@ -233,6 +233,8 @@ impl Worker {
     /// the partition is rebuilt from the launches that haven't ended (N8).
     pub fn open(dir: &Path, settings: Settings, observe: Arc<dyn Observe>, rex: rex::RexAdapter) -> Result<Worker> {
         let (mut journal, Identity { worker, key }) = Journal::open(dir)?;
+        // Drained before it stopped: still drained (M2-A r1).
+        let draining = journal.meta("draining")?.as_deref() == Some("1");
         let boot = journal.begin_boot()?;
         let partition = Partition::default();
         journal.tx(|t| {
@@ -261,7 +263,7 @@ impl Worker {
             observe,
             settings,
             admit: OnceLock::new(),
-            mem: Mutex::new(Memory::default()),
+            mem: Mutex::new(Memory { draining, ..Memory::default() }),
             activations: tokio::sync::Notify::new(),
             events: tokio::sync::Notify::new(),
             booted: tokio::sync::watch::Sender::new(false),

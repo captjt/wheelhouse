@@ -127,6 +127,13 @@ pub fn exchange_reply_lines(control: ControlId, session: SessionId, body: &[u8])
     format!("wh-exchange-resp/v1\n{control}\n{session}\n{}", super::ids::hex(&sha2::Sha256::digest(body)))
 }
 
+/// The bytes a `register` reply's `x-wh-control-sig` covers (V14a):
+/// `wh-register-resp/v1`, the control ID, the new session, and the
+/// lowercase hex SHA-256 of the reply's exact body bytes.
+pub fn register_reply_lines(control: ControlId, session: SessionId, body: &[u8]) -> String {
+    format!("wh-register-resp/v1\n{control}\n{session}\n{}", super::ids::hex(&sha2::Sha256::digest(body)))
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Tuning {
     pub max_wait_ms: u32,       // 10_000: also the heartbeat

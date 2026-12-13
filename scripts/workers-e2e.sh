@@ -135,10 +135,11 @@ inv=$(on a "$wh" workers invite mbp --json) || fail "the invite: $inv"
 code=$(jq -r .code <<<"$inv")
 [[ $code == whinv1_*.* ]] || fail "the code: $code"
 grep -q "${code%%.*}" "$t/a.log" && fail "the code is in A's log"
-out=$(on b "$wh" worker enroll --server "$a_url" --code "$code" --name mbp) || fail "enroll: $out"
+on b "$wh" worker enroll --server "$a_url" --code "$code" --name mbp >/dev/null 2>&1 && fail "a code in argv was taken (V14b)"
+out=$(printf '%s\n' "$code" | on b "$wh" worker enroll --server "$a_url" --code - --name mbp) || fail "enroll: $out"
 grep -q "Enrolled with $a_url as mbp" <<<"$out" || fail "enroll said: $out"
 until_ "B registers with A" 20 mbp_current
-on b "$wh" worker enroll --server "$a_url" --code "$code" --name mbp >/dev/null 2>&1 && fail "the code enrolled twice"
+printf '%s\n' "$code" | on b "$wh" worker enroll --server "$a_url" --code - --name mbp >/dev/null 2>&1 && fail "the code enrolled twice"
 st=$(on b "$wh" worker status --json)
 jq -e '.controls[0].link.state == "linked" and .controls[0].label == "mbp"' <<<"$st" >/dev/null || fail "B's status: $st"
 on a "$wh" workers invite mbp >/dev/null 2>&1 && fail "an invite for a live label isn't refused"

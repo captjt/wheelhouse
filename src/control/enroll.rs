@@ -3,7 +3,7 @@
 //! drain, undrain and revoke. Every owner action is appended to
 //! `exec_audit`.
 //!
-//! - An invite's code is shown once: `whinv1_<43 base64url chars>.<16 hex>`,
+//! - An invite's code is shown once: `whinv1_<43 base64url chars>.<32 hex>`,
 //!   the secret and the control key's fingerprint. Only the secret's hash
 //!   is kept (`exec_invites.code_hash`).
 //! - A worker enrolls with the code and a key it made. A used, expired or
@@ -118,11 +118,11 @@ pub fn verify_lines(keyid: &str, lines: &str, sig: &str) -> bool {
     keys::verify_by(keyid, lines.as_bytes(), &raw)
 }
 
-/// A key's fingerprint as an invite code carries it: the first 8 bytes of
-/// the SHA-256 of its 32 public bytes, as 16 hex digits.
+/// A key's fingerprint as an invite code carries it: the first 16 bytes
+/// (128 bits) of the SHA-256 of its 32 public bytes, as 32 hex digits (V14b).
 pub fn fingerprint(keyid: &str) -> Option<String> {
     let pk = keys::public_from_keyid(keyid)?;
-    Some(crate::record::hex::encode(&sha2::Sha256::digest(pk.as_ref())[..8]))
+    Some(crate::record::hex::encode(&sha2::Sha256::digest(pk.as_ref())[..16]))
 }
 
 /// A new code for a key with `fingerprint`: the code to show once, and the
@@ -139,7 +139,7 @@ pub fn parse_code(code: &str) -> Option<(&str, &str)> {
     let (secret, fp) = code.trim().split_once('.')?;
     let body = secret.strip_prefix(INVITE_PREFIX)?;
     let ok = body.len() == 43 && body.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-    (ok && fp.len() == 16 && fp.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))).then_some((secret, fp))
+    (ok && fp.len() == 32 && fp.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))).then_some((secret, fp))
 }
 
 /// What's kept of a code: the hex SHA-256 of its secret.
@@ -489,8 +489,17 @@ pub fn enroll(shared: &Shared, req: &Enroll) -> std::result::Result<Enrolled, No
                        session_id = NULL, boot_id = NULL, inventory_rev = 0, updated_at = ?6 WHERE worker_id = ?1",
                     params![worker.hex(), req.key, enrollment as i64, grant_s, caps, at],
                 )?;
-                // The old enrollment's commands die with it.
-                c.execute("UPDATE exec_outbox SET state = 'void' WHERE principal = ?1 AND state = 'pending'", [cs::worker_principal(worker)])?;
+                // The old enrollment's commands die with it, and its commands
+                // and principal stream are kept apart under its own name
+                // (`worker:<id>#<n>`): the new one starts at cmd_seq 1 and
+                // principal seq 1 (V14c). Attempt streams go on.
+                let live = cs::worker_principal(worker);
+                let old = format!("{live}#{n}");
+                c.execute("UPDATE exec_outbox SET state = 'void' WHERE principal = ?1 AND state = 'pending'", [&live])?;
+                c.execute("UPDATE exec_outbox SET principal = ?2 WHERE principal = ?1", params![live, old])?;
+                for t in ["exec_events", "exec_cursors"] {
+                    c.execute(&format!("UPDATE {t} SET principal = ?2 WHERE principal = ?1 AND stream IN ('principal', 'principal!conflict')"), params![live, old])?;
+                }
                 (worker, enrollment)
             }
             None => {
@@ -652,6 +661,9 @@ pub fn command(shared: &Shared, name: &str, cmd: &WorkerCommand) -> std::result:
                 core.runs.outbox.notify_waiters();
                 core.runs.wake();
                 drop(core);
+                if cmd.action == WorkerAction::Revoke {
+                    links.forget(worker);
+                }
                 links.poke(&cs::worker_principal(worker));
                 say!("workers: {} {:?}", worker.short(), cmd.action);
             }

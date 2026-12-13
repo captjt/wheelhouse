@@ -53,6 +53,8 @@ impl Worker {
                     self.remote_drain(control, drain);
                 } else {
                     self.mem(|m| m.draining = drain);
+                    // Kept in the journal, so a restart is still drained (M2-A r1).
+                    self.journal(|j| if drain { j.set_meta("draining", "1") } else { j.forget_meta("draining").map(|_| ()) })?;
                 }
                 let active: Vec<AttemptRef> = self.read(|t| Ok(open_launches(t)?.into_iter().map(|l| l.attempt).collect()))?;
                 self.tx(|t| {

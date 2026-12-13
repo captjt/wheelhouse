@@ -243,7 +243,7 @@ async fn an_older_sessions_exchanges_are_401_and_a_newer_exchange_answers_the_wa
     tokio::time::sleep(Duration::from_millis(200)).await;
     let t = Instant::now();
     let w2 = register_http(&shared, &c, BootId(cs::new_id()), "host-mbp").await;
-    assert_eq!(waiting.await.unwrap(), StatusCode::OK);
+    assert_eq!(waiting.await.unwrap(), StatusCode::UNAUTHORIZED, "its session is over: 401, with no command (Proto-S7)");
     assert!(t.elapsed() < Duration::from_secs(2), "answered at once, not after its wait: {:?}", t.elapsed());
     assert_eq!((w2.header.connection, w1.header.connection), (2, 1));
     assert_ne!(w2.header.session, w1.header.session);
@@ -374,10 +374,26 @@ async fn events_past_a_hole_are_held_and_no_ack_crosses_it() {
     other.bytes = serde_json::to_string(&EventBody::Drained { active: vec![AttemptRef { run: RunId(cs::new_id()), n: 1 }] }).unwrap();
     other.digest = Digest::of(other.bytes.as_bytes());
     let r = go(vec![other]).await;
-    assert!(r.acks.is_empty(), "a stopped stream isn't acknowledged (the lost-ack fixture's second branch): {:?}", r.acks);
+    assert_eq!(acked(&r), 3 + 1 + HOLD_MAX as u64, "the place is acknowledged as stored: the worker trims it (M2-A r1)");
+    let marker: String =
+        shared.lock().store.conn().query_row("SELECT disposition FROM exec_events WHERE principal = ?1 AND stream = 'principal!conflict'", [&principal], |r| r.get(0)).unwrap();
+    assert_eq!(marker, "conflict", "stored conflict (§10.5)");
+    // The stream stopped: what comes next is refused, kept with no bytes, its place acknowledged.
+    let next = ev[3 + 1 + HOLD_MAX].clone();
+    let r = go(vec![next.clone()]).await;
+    assert_eq!(acked(&r), next.seq);
+    let (disp, bytes): (String, String) = shared
+        .lock()
+        .store
+        .conn()
+        .query_row("SELECT disposition, bytes FROM exec_events WHERE principal = ?1 AND stream = 'principal' AND seq = ?2", params![principal, next.seq as i64], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!((disp.as_str(), bytes.as_str()), ("refused", ""));
     let committed: i64 =
         shared.lock().store.conn().query_row("SELECT committed FROM exec_cursors WHERE principal = ?1 AND stream = 'principal'", [&principal], |r| r.get(0)).unwrap();
-    assert_eq!(committed as u64, 3 + 1 + HOLD_MAX as u64);
+    assert_eq!(committed as u64, next.seq);
 }
 
 /// §10.8: an exchange carries at most 256 events of at most 64 KiB, in a

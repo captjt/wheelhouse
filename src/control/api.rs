@@ -564,8 +564,16 @@ fn shown_gone(core: &crate::hub::Core, run: &str) -> Option<(String, bool)> {
     let c = core.store.conn();
     let r = cs::run(c, find_run(c, run).ok()?).ok()??;
     let a = cs::attempt(c, AttemptRef { run: r.run_id, n: r.current_n? }).ok()??;
-    let block = cs::binding_of(c, a.attempt_ref()).ok()??.block?;
-    let gone = core.mirror.seen(&block) == crate::mirror::Seen::Gone;
+    let b = cs::binding_of(c, a.attempt_ref()).ok()??;
+    let block = b.block.clone()?;
+    // A remote attempt's pane is on its worker's Rex: only its worker shows
+    // it gone (its inventory, an Inspect's answer, a `Stopped`), never this
+    // Mac's mirror (M2-A r1, Proto-B2).
+    let gone = if a.kind == crate::execution::transition::AttemptKind::Remote {
+        crate::control::worker_api::shown_gone_by_worker(core, &a, &b)
+    } else {
+        core.mirror.seen(&block) == crate::mirror::Seen::Gone
+    };
     Some((block, gone))
 }
 
