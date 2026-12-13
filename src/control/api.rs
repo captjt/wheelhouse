@@ -537,7 +537,10 @@ async fn runs_command(State(shared): State<Shared>, Extension(d): Extension<Arc<
     // S9: a command for a run this hub doesn't have goes to the Studio, as
     // it was sent (`wh run cancel` and the rest).
     if let Some(s) = super::forward::studio(&shared)
-        && let Err(e) = read(&shared, |c| find_run(c, &run))
+        && let Err(e) = read(&shared, |c| {
+            let id = find_run(c, &run)?;
+            cs::run(c, id)?.ok_or_else(|| refused(ErrorCode::NotFound, format!("There's no run {run}.")))
+        })
         && as_api(e).code == ErrorCode::NotFound
     {
         return super::forward::run_call(&s, reqwest::Method::POST, &format!("/api/v1/runs/{}/commands", crate::enc(&run)), Some(body.to_vec())).await;

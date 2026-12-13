@@ -106,7 +106,7 @@ impl Worker {
     /// what a person started by hand. They take slots too (§10.6's Offer).
     pub fn unmanaged_agents(&self, panes: &[super::observe::PaneView]) -> Result<u32> {
         let managed: std::collections::BTreeSet<String> = self.read(|t| Ok(super::open_launches(t)?.into_iter().filter_map(|l| l.block().map(str::to_string)).collect()))?;
-        Ok(panes.iter().filter(|p| !managed.contains(&p.block) && !self.partition.contains(&p.block) && p.records.iter().any(|r| !r.is_wrapper())).count() as u32)
+        Ok(panes.iter().filter(|p| !managed.contains(&p.block) && !self.partition.contains(&p.block) && p.is_agent()).count() as u32)
     }
 
     /// What this worker can do (§3.6): its Rex, the exec-gated activation
