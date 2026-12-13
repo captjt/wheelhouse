@@ -1,0 +1,553 @@
+//! The Rex adapter on rex-rs (docs/fleet-v2.md §22, §29.2's M3-C row):
+//! every operation on `rex::testing::MockServer`, §22.5's resend rule, and
+//! the backend's choice and fallback (§22.3). MockServer doesn't implement
+//! Rex's idempotency key, so these test the adapter's rules, not Rex's
+//! dedupe (§22.5 step 6).
+
+use super::mock::MockRex;
+use super::*;
+use crate::execution::ids::BindingId;
+use serde_json::json;
+
+const WRAPPER_CORRELATION: &str = "0123456789abcdef0123456789abcdef";
+
+fn quick() -> Waits {
+    Waits {
+        create: Duration::from_millis(200),
+        create_hard: Duration::from_millis(700),
+        call: Duration::from_secs(5),
+        enter: [Duration::from_millis(5); 3],
+        backoff: Duration::from_millis(20),
+    }
+}
+
+/// A world with the `wheelhouse` session and one agent's pane in it.
+fn world() -> Value {
+    json!({
+        "host_id": "host-m3c", "instance_id": "rex-boot-1",
+        "sessions": [{ "session_id": "session:wh", "label": "wheelhouse", "windows": [{ "window_id": "window:ship", "label": "ship", "blocks": [
+            { "block_id": "block:ship", "label": "ship", "cwd": "/w", "process": "claude", "pid": 4242,
+              "screen": "line 1\nline 2\n> ",
+              "records": [{ "state": "idle", "app": "claude-code", "updated_at": "2026-12-13T00:00:00Z" }] }
+        ] }] }]
+    })
+}
+
+fn argv() -> Vec<String> {
+    ["/usr/local/bin/wh", "__activate", "--correlation", WRAPPER_CORRELATION, "--socket", "/tmp/w.sock"].map(str::to_string).to_vec()
+}
+
+fn req<'a>(session_label: &'a str, label: &'a str, argv: &'a [String], place: &'a Place, anchor: Option<&'a str>, key: Option<&'a str>) -> CreateReq<'a> {
+    CreateReq { session_label, label, cwd: "/w", argv, place, anchor, idempotency_key: key }
+}
+
+/// A Created outcome's ids.
+fn made(o: &CreateOutcome) -> Option<(&str, Option<&str>, &str)> {
+    match o {
+        CreateOutcome::Created { session, window, block } => Some((session, window.as_deref(), block)),
+        _ => None,
+    }
+}
+
+async fn api(m: &MockRex) -> RexAdapter {
+    let a = RexAdapter::with_waits(RexSetting::Api, m.server.endpoint(), quick());
+    a.choose().await;
+    a
+}
+
+/// Every operation on the Api backend (§22.2), each by the call §22.2
+/// names, with what it answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_operation_goes_through_rex_rs() {
+    let m = MockRex::start(world()).await;
+    let a = api(&m).await;
+    assert_eq!(a.in_use(), InUse { backend: "api", why: "api".into() });
+    assert!(matches!(a.backend(), RexBackend::Api(_)));
+
+    // ids: server.status, read on the connection, and again on each refresh.
+    assert_eq!(a.ids(), RexIds { instance: "host-m3c".into(), boot: "rex-boot-1".into() });
+    assert_eq!(a.refresh().await.unwrap(), None, "unchanged");
+    m.edit(|w| w["instance_id"] = json!("rex-boot-1b"));
+    assert_eq!(a.refresh().await.unwrap().map(|b| b.boot), Some("rex-boot-1".to_string()), "a new instance_id gives the ids before");
+    m.edit(|w| w["instance_id"] = json!("rex-boot-1"));
+    a.refresh().await.unwrap();
+    let cap = a.capability();
+    assert_eq!((cap.instance.as_str(), cap.boot.as_str()), ("host-m3c", "rex-boot-1"));
+    assert!(matches!(cap.create_idempotency, CreateIdempotency::ServerLifetime), "Api creates with Rex's key (§8.4)");
+
+    // create: in a session that's there, a tab of its own, with the key.
+    let argv = argv();
+    let o = a.create(&req("wheelhouse", "D-1", &argv, &Place::Tab, None, Some("wh-b1-1"))).await;
+    let CreateOutcome::Created { session, window, block } = o else { panic!("{o:?}") };
+    assert_eq!(session, "session:wh");
+    assert!(window.is_some() && m.blocks().contains(&block));
+    let nw = m.calls("session.new_window");
+    assert_eq!(nw.len(), 1);
+    assert_eq!(nw[0]["idempotency_key"], "wh-b1-1");
+    assert_eq!(nw[0]["window_label"], "D-1");
+    assert_eq!(nw[0]["focus"], false, "never takes focus, as `rex run --focus=false`");
+    assert_eq!(nw[0]["layout"]["block"]["label"], "D-1");
+    assert_eq!(nw[0]["layout"]["block"]["options"]["command"], json!(argv));
+    assert_eq!(nw[0]["layout"]["block"]["options"]["cwd"], "/w");
+    assert!(nw[0]["layout"]["block"]["options"].get("env").is_none(), "nothing per-run in Rex's saved environment (§3.12)");
+    assert!(a.api.keys_in_flight().is_empty(), "the key is in flight only during its call");
+
+    // create: beside an anchor, a split.
+    let beside = Place::Beside { anchor: BindingId(crate::worker::journal::random_id()), dir: "right".into() };
+    let o = a.create(&req("wheelhouse", "D-1b", &argv, &beside, Some("block:ship"), Some("wh-b2-1"))).await;
+    assert!(matches!(&o, CreateOutcome::Created { window: None, .. }), "{o:?}");
+    let ns = m.calls("session.new_split");
+    assert_eq!((ns[0]["anchor_id"].as_str(), ns[0]["direction"].as_str(), ns[0]["side"].as_str()), (Some("block:ship"), Some("horizontal"), Some("after")));
+    assert_eq!(ns[0]["idempotency_key"], "wh-b2-1");
+
+    // create: no such session yet, so a new one, labeled.
+    let o = a.create(&req("Review", "R-1", &argv, &Place::Tab, None, Some("wh-b3-1"))).await;
+    let CreateOutcome::Created { session: review, .. } = o else { panic!("{o:?}") };
+    let c = m.calls("session.create");
+    assert_eq!((c[0]["label"].as_str(), c[0]["idempotency_key"].as_str()), (Some("Review"), Some("wh-b3-1")));
+    assert_eq!(c[0]["initial_windows"][0]["window_label"], "R-1");
+    assert!(m.read()["sessions"].as_array().unwrap().iter().any(|s| s["session_id"] == review.as_str() && s["label"] == "Review"));
+
+    // records, foreground, capture, readiness.
+    let records = a.records("session:wh", "block:ship").await.unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].state, "idle");
+    assert_eq!(a.foreground("session:wh", "block:ship").await.unwrap(), Some(Foreground { name: "claude".into(), pid: Some(4242) }));
+    assert_eq!(a.capture("session:wh", "block:ship", 2).await.unwrap(), "line 2\n> ");
+    assert_eq!(m.calls(&format!("{}.format", crate::mirror::TERMINAL))[0]["args"], json!({ "format": "text", "trim": true }));
+    let (ready, lines) = a.readiness("session:wh", "block:ship", AgentApp::Codex).await;
+    assert_eq!(ready, InputReadiness::Ready, "{lines:?}");
+
+    // type_text: read first, the paste as Rex's paste event, then Enter alone.
+    assert_eq!(a.type_text("session:wh", "block:ship", "Fix the bug").await, Typed::Sent);
+    let w = m.read();
+    assert_eq!(w["pasted"], json!([{ "block": "block:ship", "text": "Fix the bug" }]));
+    assert_eq!(w["written"], json!([{ "block": "block:ship", "data": "\r" }]));
+
+    // An agent mid-turn isn't typed into, and nothing is pasted.
+    m.edit(|w| w["sessions"][0]["windows"][0]["blocks"][0]["records"][0]["state"] = json!("working"));
+    assert!(matches!(a.type_text("session:wh", "block:ship", "Again").await, Typed::NotSent(_)));
+    assert_eq!(m.read()["pasted"].as_array().unwrap().len(), 1);
+
+    // keys: each by its bytes, all known before any is pressed.
+    a.keys("session:wh", "block:ship", &["escape", "1", "enter"]).await.unwrap();
+    assert_eq!(m.read()["written"].as_array().unwrap()[1..].iter().map(|w| w["data"].as_str().unwrap()).collect::<Vec<_>>(), ["\x1b", "1", "\r"]);
+    assert!(a.keys("session:wh", "block:ship", &["1", "hyper-f13"]).await.is_err());
+    assert_eq!(m.read()["written"].as_array().unwrap().len(), 4, "a key it doesn't know presses nothing");
+
+    // rename and close.
+    a.rename("session:wh", "block:ship", "ship-2").await.unwrap();
+    assert_eq!(m.read()["sessions"][0]["windows"][0]["blocks"][0]["label"], "ship-2");
+    a.close("session:wh", "block:ship").await.unwrap();
+    assert!(!m.blocks().contains(&"block:ship".to_string()));
+    assert!(a.close("session:wh", "block:ship").await.is_err(), "a pane that's gone");
+}
+
+/// M0's three outcomes on the Api backend (§22.2): Created with its ids;
+/// NotCreated only when Rex refused (or nothing was sent); Unknown when a
+/// reply names no pane, or Rex fails in a way that may come after the pane.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_create_is_created_not_created_or_unknown() {
+    let m = MockRex::start(world()).await;
+    let a = api(&m).await;
+    let argv = argv();
+    let tab = req("wheelhouse", "D-2", &argv, &Place::Tab, None, Some("wh-b-1"));
+    for (code, status) in [(::rex::ErrorCode::Conflict, 409), (::rex::ErrorCode::NotFound, 404), (::rex::ErrorCode::BadRequest, 400)] {
+        m.server.fail("session.new_window", code.clone(), status, "refused");
+        let o = a.create(&tab).await;
+        assert!(matches!(o, CreateOutcome::NotCreated { .. }), "{code:?}: {o:?}");
+    }
+    for (code, status) in [(::rex::ErrorCode::Internal, 500), (::rex::ErrorCode::Timeout, 504)] {
+        m.server.fail("session.new_window", code.clone(), status, "may have made it");
+        let o = a.create(&tab).await;
+        assert!(matches!(o, CreateOutcome::Unknown { .. }), "{code:?}: {o:?}");
+    }
+    m.server.reply("session.new_window", json!({ "window_id": "window:x", "block_ids": [], "revision": 1 }));
+    let o = a.create(&tab).await;
+    assert!(matches!(&o, CreateOutcome::Unknown { why } if why.contains("names no pane")), "{o:?}");
+    // A split in a direction there's none of: nothing is sent.
+    let odd = Place::Beside { anchor: BindingId(crate::worker::journal::random_id()), dir: "sideways".into() };
+    let before = m.calls("session.new_split").len();
+    assert!(matches!(a.create(&req("wheelhouse", "D-3", &argv, &odd, Some("block:ship"), None)).await, CreateOutcome::NotCreated { .. }));
+    assert_eq!(m.calls("session.new_split").len(), before);
+    // A session list that fails: nothing was sent.
+    m.server.fail("session.list", ::rex::ErrorCode::Internal, 500, "busy");
+    assert!(matches!(a.create(&tab).await, CreateOutcome::NotCreated { .. }));
+}
+
+/// §22.5 step 2: on a timeout the first call may still finish, so it's
+/// never sent again; the outcome is Unknown once the hard wait is out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_create_that_times_out_is_never_sent_again() {
+    let m = MockRex::start(world()).await;
+    let a = api(&m).await;
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let rx = Mutex::new(rx);
+    m.server.on("session.new_window", move |_| {
+        // Rex takes its time: past the hard wait.
+        let _ = rx.lock().unwrap().recv_timeout(Duration::from_secs(3));
+        Ok(json!({ "window_id": "window:late", "block_ids": ["block:late"], "revision": 1 }))
+    });
+    let argv = argv();
+    let o = a.create(&req("wheelhouse", "D-4", &argv, &Place::Tab, None, Some("wh-b4-1"))).await;
+    let _ = tx.send(());
+    assert!(matches!(&o, CreateOutcome::Unknown { why } if why.contains("may still finish")), "{o:?}");
+    assert_eq!(m.calls("session.new_window").len(), 1, "sent once, never again while it may still run");
+    assert!(m.calls("session.list_blocks").is_empty(), "no look either: the connection never closed");
+}
+
+/// §22.5 step 3: the reply is lost with its connection. Rex made the pane:
+/// the look finds it by its name, and nothing is sent again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_reply_is_looked_for_and_its_pane_found() {
+    let m = MockRex::start(world()).await;
+    let a = api(&m).await;
+    let (server, world) = (m.server.clone(), m.world.clone());
+    m.server.on("session.new_window", move |p| {
+        // Made, then the connection drops before the reply.
+        let b = json!({ "block_id": "block:made", "label": p["window_label"], "cwd": "/w", "process": "claude", "records": [] });
+        world.lock().unwrap()["sessions"][0]["windows"].as_array_mut().unwrap().push(json!({ "window_id": "window:made", "label": p["window_label"], "blocks": [b] }));
+        server.drop_controls();
+        Ok(json!({ "window_id": "window:made", "block_ids": ["block:made"], "revision": 1 }))
+    });
+    let argv = argv();
+    let o = a.create(&req("wheelhouse", "D-5", &argv, &Place::Tab, None, Some("wh-b5-1"))).await;
+    assert_eq!(made(&o), Some(("session:wh", Some("window:made"), "block:made")), "{o:?}");
+    assert_eq!(m.calls("session.new_window").len(), 1, "found by the look: never sent again");
+    assert!(!m.calls("session.list_blocks").is_empty(), "the look read the session");
+}
+
+/// §22.5 step 3, by the wrapper's record: a pane Rex named otherwise is
+/// found by the `wh` record whose title is the launch's correlation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_reply_is_found_by_the_wrappers_record() {
+    let m = MockRex::start(world()).await;
+    let a = api(&m).await;
+    let (server, world) = (m.server.clone(), m.world.clone());
+    m.server.on("session.new_window", move |_| {
+        let wrapper = json!({ "state": "working", "app": "wh", "title": WRAPPER_CORRELATION });
+        let b = json!({ "block_id": "block:wrapped", "label": "zsh", "cwd": "/w", "process": "wh", "records": [wrapper] });
+        world.lock().unwrap()["sessions"][0]["windows"].as_array_mut().unwrap().push(json!({ "window_id": "window:w", "label": "zsh", "blocks": [b] }));
+        server.drop_controls();
+        Ok(json!({}))
+    });
+    let argv = argv();
+    let o = a.create(&req("wheelhouse", "D-6", &argv, &Place::Tab, None, Some("wh-b6-1"))).await;
+    assert_eq!(made(&o), Some(("session:wh", Some("window:w"), "block:wrapped")), "{o:?}");
+    assert_eq!(m.calls("session.new_window").len(), 1);
+}
+
+/// §22.5 step 3: the reply is lost, and a complete read on the same
+/// server shows nothing made. Only then is the same call sent again, with
+/// the same key, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_resend_comes_only_after_the_look_shows_nothing() {
+    let m = MockRex::start(world()).await;
+    let a = api(&m).await;
+    let (server, sent) = (m.server.clone(), Arc::new(std::sync::atomic::AtomicU32::new(0)));
+    let world = m.world.clone();
+    let s2 = sent.clone();
+    m.server.on("session.new_window", move |p| {
+        if s2.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            // Lost before Rex made anything.
+            server.drop_controls();
+            return Ok(json!({}));
+        }
+        let b = json!({ "block_id": "block:second", "label": p["window_label"], "cwd": "/w", "process": "claude", "records": [] });
+        world.lock().unwrap()["sessions"][0]["windows"].as_array_mut().unwrap().push(json!({ "window_id": "window:second", "label": p["window_label"], "blocks": [b] }));
+        Ok(json!({ "window_id": "window:second", "block_ids": ["block:second"], "revision": 1 }))
+    });
+    let argv = argv();
+    let o = a.create(&req("wheelhouse", "D-7", &argv, &Place::Tab, None, Some("wh-b7-1"))).await;
+    assert_eq!(made(&o), Some(("session:wh", Some("window:second"), "block:second")), "{o:?}");
+    let order: Vec<String> =
+        m.server.requests().into_iter().map(|r| r.method).filter(|m| m == "session.new_window" || m == "session.list_blocks" || m == "server.status").collect();
+    let first = order.iter().position(|m| m == "session.new_window").unwrap();
+    let resend = order.iter().rposition(|m| m == "session.new_window").unwrap();
+    assert!(first < resend, "{order:?}");
+    assert!(
+        order[first..resend].iter().any(|m| m == "server.status") && order[first..resend].iter().any(|m| m == "session.list_blocks"),
+        "the server and the look, before the resend: {order:?}"
+    );
+    let calls = m.calls("session.new_window");
+    assert_eq!(calls.len(), 2, "sent again once");
+    assert_eq!(calls[0]["idempotency_key"], calls[1]["idempotency_key"], "with the same key");
+    assert_eq!(calls[0]["idempotency_key"], "wh-b7-1");
+}
+
+/// §22.5: a second failure, or a look that fails, is Unknown; nothing is
+/// sent a third time, nor sent again without a complete look.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_failure_or_a_failed_look_is_unknown() {
+    let m = MockRex::start(world()).await;
+    let a = api(&m).await;
+    let server = m.server.clone();
+    m.server.on("session.new_window", move |_| {
+        server.drop_controls();
+        Ok(json!({}))
+    });
+    let argv = argv();
+    let tab = req("wheelhouse", "D-8", &argv, &Place::Tab, None, Some("wh-b8-1"));
+    let o = a.create(&tab).await;
+    assert!(matches!(&o, CreateOutcome::Unknown { why } if why.contains("sent again")), "{o:?}");
+    assert_eq!(m.calls("session.new_window").len(), 2, "once, and once again: never a third");
+
+    let m = MockRex::start(world()).await;
+    let a = api(&m).await;
+    let server = m.server.clone();
+    m.server.on("session.new_window", move |_| {
+        server.drop_controls();
+        Ok(json!({}))
+    });
+    m.edit(|w| w["fail_list"] = json!(true));
+    let o = a.create(&tab).await;
+    assert!(matches!(&o, CreateOutcome::Unknown { why } if why.contains("look")), "{o:?}");
+    assert_eq!(m.calls("session.new_window").len(), 1, "a look that fails sends nothing again");
+}
+
+/// §22.5 step 4: Rex restarted between the call and the look (another
+/// `instance_id`): never sent again, whatever the look would show. §8.6's
+/// recovery settles it by the wrapper's record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_reply_across_a_restart_is_never_sent_again() {
+    let m = MockRex::start(world()).await;
+    let a = api(&m).await;
+    let (server, world) = (m.server.clone(), m.world.clone());
+    m.server.on("session.new_window", move |_| {
+        world.lock().unwrap()["instance_id"] = json!("rex-boot-2");
+        server.drop_controls();
+        Ok(json!({}))
+    });
+    let argv = argv();
+    let o = a.create(&req("wheelhouse", "D-9", &argv, &Place::Tab, None, Some("wh-b9-1"))).await;
+    assert!(matches!(&o, CreateOutcome::Unknown { why } if why.contains("restarted")), "{o:?}");
+    assert_eq!(m.calls("session.new_window").len(), 1);
+    assert!(m.calls("session.list_blocks").is_empty(), "no look across a restart");
+    assert_eq!(a.ids().boot, "rex-boot-2", "the reconnect read the new instance");
+}
+
+/// T03 on the Api backend: a create that Rex made is Created with its ids
+/// even when naming the pane afterwards fails, since a rename is cosmetic
+/// and the Api backend names the pane in its create call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_rename_never_undoes_a_create() {
+    let m = MockRex::start(world()).await;
+    let a = api(&m).await;
+    m.server.fail("session.set_block_label", ::rex::ErrorCode::Internal, 500, "not ready");
+    let argv = argv();
+    let o = a.create(&req("wheelhouse", "D-10", &argv, &Place::Tab, None, Some("wh-b10-1"))).await;
+    let CreateOutcome::Created { session, block, .. } = o else { panic!("{o:?}") };
+    assert!(a.rename(&session, &block, "D-10").await.is_err());
+    assert!(m.blocks().contains(&block), "the pane stays, Created");
+    assert!(m.calls("session.set_block_label").len() <= 1);
+}
+
+// ---- Choosing the backend (§22.3) -----------------------------------------------
+
+/// `auto` with `WH_REX` set is the CLI: the stand-in speaks only the CLI,
+/// so every e2e suite runs unchanged. Rex's API isn't even tried.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn auto_is_the_cli_under_wh_rex() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let fake = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/fake-rex");
+    let _env = crate::settings::EnvGuard::set(&[("WH_REX", Some(&fake))]);
+    let m = MockRex::start(world()).await;
+    let a = RexAdapter::with_waits(RexSetting::Auto, m.server.endpoint(), quick());
+    assert!(a.api_client().await.unwrap().is_none());
+    assert_eq!(a.in_use(), InUse { backend: "cli", why: "cli: WH_REX set".into() });
+    assert!(matches!(a.capability().create_idempotency, CreateIdempotency::None));
+    assert!(m.server.hellos().is_empty(), "Rex's API never tried");
+}
+
+/// `auto` with no stand-in: Api when Rex answers on revision 31, Cli when
+/// it shares no revision or isn't there. `cli` is the CLI whatever answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn auto_is_the_api_when_rex_answers_else_the_cli() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let _env = crate::settings::EnvGuard::set(&[("WH_REX", None)]);
+    let m = MockRex::start(world()).await;
+    let a = RexAdapter::with_waits(RexSetting::Auto, m.server.endpoint(), quick());
+    a.choose().await;
+    assert_eq!(a.in_use(), InUse { backend: "api", why: "api".into() });
+    assert!(matches!(a.capability().create_idempotency, CreateIdempotency::ServerLifetime));
+    let hello = &m.server.hellos()[0];
+    assert_eq!((hello["client"]["name"].as_str(), hello["client"]["kind"].as_str()), (Some("wheelhouse-worker"), Some("wheelhouse")));
+    assert!(!m.calls("session.attach_all").is_empty(), "every connection asks for every session's events");
+
+    let old = MockRex::start(world()).await;
+    old.server.set_revisions(0, ::rex::api::API_REVISION - 1);
+    let a = RexAdapter::with_waits(RexSetting::Auto, old.server.endpoint(), quick());
+    a.choose().await;
+    assert_eq!(a.in_use(), InUse { backend: "cli", why: "cli: no common revision".into() });
+
+    let gone = RexAdapter::with_waits(RexSetting::Auto, ::rex::Endpoint::Unix(std::env::temp_dir().join("wh-m3c-no-such.sock")), quick());
+    gone.choose().await;
+    assert!(gone.in_use().why.starts_with("cli: Rex's API didn't answer"), "{:?}", gone.in_use());
+
+    let cli = RexAdapter::with_waits(RexSetting::Cli, m.server.endpoint(), quick());
+    let hellos = m.server.hellos().len();
+    cli.choose().await;
+    assert_eq!(cli.in_use(), InUse { backend: "cli", why: "cli: execution.rex is cli".into() });
+    assert_eq!(m.server.hellos().len(), hellos);
+}
+
+/// `api` never falls back: a Rex that doesn't answer is the worker's
+/// fault, said by `in_use`, and a create sends nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn api_never_falls_back() {
+    let a = RexAdapter::with_waits(RexSetting::Api, ::rex::Endpoint::Unix(std::env::temp_dir().join("wh-m3c-none.sock")), quick());
+    a.choose().await;
+    let u = a.in_use();
+    assert!(u.backend == "api" && u.why.starts_with("api: not connected"), "{u:?}");
+    for _ in 0..5 {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let _ = a.api_client().await;
+    }
+    assert!(matches!(a.backend(), RexBackend::Api(_)), "still Api after failed reconnects");
+    let argv = argv();
+    assert!(matches!(a.create(&req("wheelhouse", "D-11", &argv, &Place::Tab, None, None)).await, CreateOutcome::NotCreated { .. }));
+}
+
+/// Under `auto`, three reconnects in a row that fail switch to the CLI
+/// (§22.3): `RuntimeCap` says `none` now, and a link waiting in
+/// `until_switched` ends, to register again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn three_failed_reconnects_fall_back_to_the_cli_and_re_register() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let _env = crate::settings::EnvGuard::set(&[("WH_REX", None)]);
+    let m = MockRex::start(world()).await;
+    let a = Arc::new(RexAdapter::with_waits(RexSetting::Auto, m.server.endpoint(), quick()));
+    a.choose().await;
+    assert!(matches!(a.capability().create_idempotency, CreateIdempotency::ServerLifetime));
+    let link = {
+        let a = a.clone();
+        tokio::spawn(async move { a.until_switched(std::future::pending::<Result<()>>()).await })
+    };
+    // Rex goes away: its connections drop and its socket is gone.
+    m.server.drop_controls();
+    drop(m);
+    let mut tries = 0;
+    while matches!(a.backend(), RexBackend::Api(_)) && tries < 100 {
+        tries += 1;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let _ = a.api_client().await;
+    }
+    assert_eq!(a.in_use(), InUse { backend: "cli", why: format!("cli: fell back after {FALLBACK_AFTER} failed reconnects") });
+    assert!(a.api.failures() >= FALLBACK_AFTER);
+    assert!(matches!(a.capability().create_idempotency, CreateIdempotency::None));
+    let ended = tokio::time::timeout(Duration::from_secs(2), link).await.expect("the link stops").unwrap();
+    assert!(ended.is_err_and(|e| e.to_string().contains("backend changed")), "and registers again");
+}
+
+/// A Rex restart, under `auto` on the CLI with no stand-in, makes the
+/// choice again; nothing else does (§22.3).
+#[test]
+fn a_new_instance_makes_the_choice_again_only_under_auto_on_the_cli() {
+    use RexSetting::*;
+    assert!(choose_again(Auto, false, false, "boot-1", "boot-2"), "a restart");
+    assert!(choose_again(Auto, false, false, "", "boot-1"), "a Rex that wasn't up at boot");
+    assert!(!choose_again(Auto, false, false, "boot-1", "boot-1"));
+    assert!(!choose_again(Auto, false, false, "boot-1", ""), "no instance read");
+    assert!(!choose_again(Auto, true, false, "boot-1", "boot-2"), "WH_REX: the CLI for good");
+    assert!(!choose_again(Auto, false, true, "boot-1", "boot-2"), "already on the API");
+    assert!(!choose_again(Cli, false, false, "boot-1", "boot-2"));
+    assert!(!choose_again(Api, false, false, "boot-1", "boot-2"));
+}
+
+/// The create key (§8.4 rule 1, §22.5 steps 1 and 5): on the Api backend
+/// only, one per spawn, within Rex's 128 bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_create_key_is_the_bindings_and_spawns_on_the_api_only() {
+    let m = MockRex::start(world()).await;
+    let a = api(&m).await;
+    let b = BindingId(crate::worker::journal::random_id());
+    let k1 = a.create_key(b, 1).unwrap();
+    assert_eq!(k1, format!("wh-{}-1", b.0.hex()));
+    assert!(k1.len() <= 128);
+    assert_ne!(Some(k1), a.create_key(b, 2), "a new spawn, a new key");
+    let cli = RexAdapter::with_waits(RexSetting::Cli, m.server.endpoint(), quick());
+    cli.choose().await;
+    assert_eq!(cli.create_key(b, 1), None, "the CLI has no key");
+}
+
+#[test]
+fn the_wrappers_correlation_and_the_keys_bytes() {
+    assert_eq!(correlation_of(&argv()), Some(WRAPPER_CORRELATION));
+    assert_eq!(correlation_of(&["claude".to_string()]), None);
+    assert_eq!(key_bytes("enter"), Some("\r"));
+    assert_eq!(key_bytes("escape"), Some("\x1b"));
+    assert_eq!(key_bytes("1"), Some("1"));
+    assert_eq!(key_bytes("f13"), None);
+}
+
+/// The Api backend on a real Rex: a scratch server of the test's own (its
+/// socket, state folder and config under a scratch folder), never the
+/// default one, with stand-in programs in its panes. Run by hand:
+///
+/// ```sh
+/// d=$(mktemp -d); : >"$d/init.lua"
+/// rex server run --listen "unix://$d/rex.sock" --state-dir "$d/state" --restore=false --config "$d/init.lua" &
+/// REX_SCRATCH_SERVER="unix://$d/rex.sock" cargo test --bin wh scratch_rex -- --ignored --nocapture
+/// kill %1; rm -rf "$d"
+/// ```
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a scratch Rex server at REX_SCRATCH_SERVER"]
+async fn on_a_scratch_rex_server() {
+    let Ok(at) = std::env::var("REX_SCRATCH_SERVER") else { return };
+    let a = RexAdapter::with_endpoint(RexSetting::Api, ::rex::Endpoint::parse(&at).unwrap());
+    a.choose().await;
+    assert_eq!(a.in_use(), InUse { backend: "api", why: "api".into() });
+    let c = a.api_client().await.unwrap().expect("on its API");
+    let list = api_call(&c, "session.list", json!({})).await.unwrap();
+    assert!(list["sessions"].as_array().is_some_and(|s| s.iter().all(|s| s["label"] != "wh-scratch")), "a scratch server only: {list}");
+    let ids = a.ids();
+    assert!(!ids.boot.is_empty(), "{ids:?}");
+
+    let argv = vec!["/bin/sleep".to_string(), "600".to_string()];
+    let made_in = |o: &CreateOutcome| made(o).map(|(s, w, b)| (s.to_string(), w.map(str::to_string), b.to_string())).unwrap_or_else(|| panic!("{o:?}"));
+    // A new session, a tab in it, and a split beside the first pane.
+    let (session, _, first) = made_in(&a.create(&req("wh-scratch", "D-1", &argv, &Place::Tab, None, Some("wh-scratch-1"))).await);
+    let (s2, w2, second) = made_in(&a.create(&req("wh-scratch", "D-2", &argv, &Place::Tab, None, Some("wh-scratch-2"))).await);
+    assert_eq!(s2, session);
+    assert!(w2.is_some());
+    let beside = Place::Beside { anchor: BindingId(crate::worker::journal::random_id()), dir: "right".into() };
+    let (_, _, third) = made_in(&a.create(&req("wh-scratch", "D-3", &argv, &beside, Some(&first), Some("wh-scratch-3"))).await);
+    let blocks = api_call(&c, "session.list_blocks", json!({ "session_id": session })).await.unwrap();
+    let labels: BTreeMap<String, String> =
+        blocks["blocks"].as_array().unwrap().iter().map(|b| (b["block_id"].as_str().unwrap().to_string(), b["label"].as_str().unwrap_or_default().to_string())).collect();
+    assert_eq!((labels[&first].as_str(), labels[&second].as_str(), labels[&third].as_str()), ("D-1", "D-2", "D-3"), "named as the create asked: {blocks}");
+
+    // Rex's own dedupe (§22.5): the same call with the same key, a moment
+    // later, makes nothing and answers the first call's pane.
+    let again = req("wh-scratch", "D-2", &argv, &Place::Tab, None, Some("wh-scratch-2"));
+    let replay = Call::of(&again, Some(&session)).unwrap().send(&c).await.unwrap();
+    say!("scratch Rex: a create sent again with its key answered {replay:?}");
+    let after = api_call(&c, "session.list_blocks", json!({ "session_id": session })).await.unwrap();
+    assert_eq!(after["blocks"].as_array().unwrap().len(), 3, "the key made nothing new: {after}");
+    assert_eq!(made(&replay).map(|(_, _, b)| b.to_string()), Some(second.clone()), "and answered the first call's pane");
+
+    // §22.5's look finds a pane by its name.
+    let found = a.api.look(&c, &req("wh-scratch", "D-2", &argv, &Place::Tab, None, None), Some(&session)).await.unwrap();
+    assert_eq!(found.as_ref().and_then(made).map(|(_, _, b)| b.to_string()), Some(second.clone()));
+    assert!(a.api.look(&c, &req("wh-scratch", "D-9", &argv, &Place::Tab, None, None), Some(&session)).await.unwrap().is_none());
+
+    // Reads, typing and keys.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let fg = a.foreground(&session, &first).await.unwrap().expect("a foreground process");
+    assert_eq!(fg.name, "sleep", "{fg:?}");
+    assert!(fg.pid.is_some());
+    a.records(&session, &first).await.unwrap();
+    a.capture(&session, &first, 10).await.unwrap();
+    assert!(matches!(a.type_text(&session, &first, "never typed").await, Typed::NotSent(_)), "no agent between turns there");
+    a.keys(&session, &first, &["escape"]).await.unwrap();
+    a.rename(&session, &first, "D-1b").await.unwrap();
+
+    // Closed, each; then the session, which Rex keeps once it's empty.
+    for b in [&first, &second, &third] {
+        a.close(&session, b).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let left = api_call(&c, "session.list_blocks", json!({ "session_id": session })).await.unwrap();
+    assert!(left["blocks"].as_array().is_some_and(|b| b.is_empty()), "{left}");
+    api_call(&c, "session.destroy", json!({ "session_id": session })).await.unwrap();
+}

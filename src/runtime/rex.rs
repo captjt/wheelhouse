@@ -615,8 +615,31 @@ fn listing_of(v: &Value) -> Result<crate::hosts::Listing> {
 }
 
 /// The records in a `program_status` answer.
-fn records_of(v: &Value) -> Vec<Record> {
+pub(crate) fn records_of(v: &Value) -> Vec<Record> {
     v["records"].as_array().map(|a| a.iter().filter_map(|r| serde_json::from_value(r.clone()).ok()).collect()).unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------
+// Rex's API through rex-rs (docs/fleet-v2.md §22)
+
+/// How long a call on rex-rs may take: as long as a CLI call.
+const API_WAIT: Duration = Duration::from_secs(30);
+
+/// A method on rex-rs's connection `c`, by name, with its JSON arguments:
+/// its JSON result, as `rex api call` prints it. Given up after 30 s, as a
+/// CLI call is.
+pub(crate) async fn api_call(c: &::rex::Client, method: &str, payload: Value) -> Result<Value> {
+    match tokio::time::timeout(API_WAIT, c.call_raw(method, payload)).await {
+        Ok(Ok(r)) => Ok(r.payload),
+        Ok(Err(e)) => Err(anyhow::Error::new(e).context(format!("rex-rs {method}"))),
+        Err(_) => Err(anyhow::Error::new(::rex::Error::Timeout(API_WAIT)).context(format!("rex-rs {method}"))),
+    }
+}
+
+/// A terminal block's method by its short name (`program_status`,
+/// `process`, `pwd`, `format`, `write`): what `rex block call` prints.
+pub(crate) async fn api_block(c: &::rex::Client, session: &str, block: &str, method: &str, args: Value) -> Result<Value> {
+    api_call(c, &format!("{TERMINAL}.{method}"), json!({ "session_id": session, "block_id": block, "args": args })).await
 }
 
 // ---------------------------------------------------------------------------
