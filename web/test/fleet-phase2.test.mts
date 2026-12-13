@@ -6,6 +6,15 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  answerBody,
+  answeredFrom,
+  promptOf,
+  promptWords,
+  sendAnswer,
+  Taps,
+  type PromptAsk,
+} from "../src/bindings.ts";
+import {
   elsewhereWords,
   emptyInvite,
   enrollCommand,
@@ -185,6 +194,113 @@ test("a worker command names the enrollment seen; a stale one reads the worker a
   assert.deepEqual(u, { kind: "unknown", message: "The hub didn't answer in 30 s. It may have gone through: look at mbp again." });
 });
 
+// ---- a remote prompt and its answer ------------------------------------------------
+
+const ITEM = {
+  docket: "S-61",
+  title: "Fix the flaky retry test",
+  kind: "prompt",
+  run: "7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c",
+  alias: "S-61/r1",
+  binding: "0b1c2d3e4f5061728394a5b6c7d8e9f0",
+  generation: 1,
+  worker: "mbp",
+  prompt: { record: "perm-2", updated_at: "2026-12-13T10:00:02Z", kind: "permission", words: "Bash: rm -rf build", digest: "sha256:9f2c0d1e" },
+  text: "S-61/r1 on mbp asks: Bash: rm -rf build",
+  at: "2026-12-13T10:00:02Z",
+};
+const P = promptOf(ITEM) as PromptAsk;
+
+test("a remote prompt's attention item: only one with all an answer needs is offered", () => {
+  assert.ok(P);
+  assert.equal(P.worker, "mbp");
+  assert.equal(promptWords(P), "Bash: rm -rf build");
+  assert.equal(promptOf({ ...ITEM, kind: "quarantined" }), null);
+  assert.equal(promptOf({ ...ITEM, binding: null }), null, "no binding: nothing to answer by");
+  assert.equal(promptOf({ ...ITEM, generation: null }), null, "no generation: never a guess");
+  assert.equal(promptOf({ ...ITEM, prompt: { ...ITEM.prompt, digest: "" } }), null, "no digest: nothing to check the prompt by");
+  assert.equal(promptWords({ ...P, prompt: { ...P.prompt, words: "  " } }), "A permission prompt with no words: look at its pane before approving.");
+  assert.deepEqual(answerBody(P, "approve", "f".repeat(32)), { nonce: "f".repeat(32), generation: 1, prompt: "sha256:9f2c0d1e", choice: "approve" });
+});
+
+test("an answer's four results, each said honestly", async () => {
+  const at = (status: number, body: unknown) => answeredFrom(got(status, body), P, "approve");
+  assert.deepEqual(at(200, { result: "confirmed", nonce: "n", cleared: true }), { result: "confirmed", cleared: true, headline: "Approved: Bash: rm -rf build", detail: null });
+  assert.deepEqual(answeredFrom(got(200, { result: "confirmed", cleared: false }), P, "deny"), {
+    result: "confirmed",
+    cleared: false,
+    headline: "Denied, but the prompt is still showing.",
+    detail: "Look at the pane.",
+  });
+  assert.deepEqual(at(409, { result: "stale", why: "The prompt changed since you saw it, or was answered already. Nothing was sent.", error: { code: "stale_revision", message: "…" } }), {
+    result: "stale",
+    headline: "It changed: look again.",
+    detail: "The prompt changed since you saw it, or was answered already. Nothing was sent.",
+  });
+  // Unavailable: the hub's own words, e.g. a second tap after an uncertain one.
+  const twice = "That prompt was answered from Wheelhouse already, and the key may not have gone in. Answer it in Rex.";
+  assert.deepEqual(at(200, { result: "unavailable", why: twice }), { result: "unavailable", headline: twice, detail: null });
+  assert.deepEqual(at(200, { result: "unavailable", why: "Wheelhouse doesn't answer Codex's prompts yet. Answer it in Rex." }).headline, "Wheelhouse doesn't answer Codex's prompts yet. Answer it in Rex.");
+  assert.deepEqual(at(502, { result: "uncertain", why: "The key's reply was lost.", error: { code: "outcome_unknown", message: "…" } }), {
+    result: "uncertain",
+    headline: "It may have gone in.",
+    detail: "The key's reply was lost. Check again before answering it another way.",
+  });
+  // Not an answer at all: the hub refused the request, in its words.
+  assert.deepEqual(at(404, { error: { code: "not_found", message: "No binding 0b1c2d3e." } }), { result: "error", headline: "No binding 0b1c2d3e.", detail: null });
+  // Nothing came back: uncertain, never "failed".
+  const t = await sendAnswer(hub(() => "timeout").f, P, "approve", "f".repeat(32));
+  assert.deepEqual(t, { result: "uncertain", headline: "It may have gone in.", detail: "The hub didn't answer in 30 s. Check again before answering it another way." });
+});
+
+test("one tap is one nonce: a double tap sends once, and Check again sends that tap's nonce", async () => {
+  let n = 0;
+  const taps = new Taps(() => `nonce-${++n}`);
+  const first = taps.tap(P, "approve");
+  assert.equal(first, "nonce-1");
+  assert.equal(taps.tap(P, "approve"), null, "a second tap while the first is out sends nothing");
+  assert.equal(taps.tap(P, "deny"), null);
+  assert.equal(taps.again(P, "approve"), null, "nor does Check again");
+  taps.done();
+  // The same tap again: its own nonce, so the hub answers with the first one's word.
+  assert.equal(taps.again(P, "approve"), "nonce-1");
+  taps.done();
+  assert.equal(taps.again(P, "deny"), null, "another choice is never the same tap");
+  assert.equal(taps.again({ ...P, prompt: { ...P.prompt, digest: "sha256:other" } }, "approve"), null, "nor another prompt");
+  // A new tap is a new nonce.
+  assert.equal(taps.tap(P, "deny"), "nonce-2");
+  taps.done();
+
+  // Through the hub: two taps at once make one request; Check again resends that nonce.
+  let release: () => void = () => {};
+  const slow = new Promise<void>((r) => (release = r));
+  const h = hub(async (c) => {
+    if (h.calls.length === 1) await slow;
+    return c.method === "POST" && h.calls.length === 1 ? got(502, { result: "uncertain", why: "The key's reply was lost." }) : got(200, { result: "confirmed", cleared: true });
+  });
+  const t2 = new Taps(() => "a".repeat(32));
+  const press = async (again = false) => {
+    const nonce = again ? t2.again(P, "approve") : t2.tap(P, "approve");
+    if (!nonce) return null;
+    try {
+      return await sendAnswer(h.f, P, "approve", nonce);
+    } finally {
+      t2.done();
+    }
+  };
+  const [a, b] = [press(), press()];
+  release();
+  assert.equal((await a)?.result, "uncertain");
+  assert.equal(await b, null);
+  assert.equal(h.calls.length, 1, "one tap, one request");
+  assert.equal((await press(true))?.result, "confirmed");
+  assert.deepEqual(
+    h.calls.map((c) => (c.body as { nonce: string }).nonce),
+    ["a".repeat(32), "a".repeat(32)],
+    "Check again is the same tap",
+  );
+});
+
 // ---- the runs another control plane placed here --------------------------------------
 
 test("a run placed here by another control plane, as wh run ls lists it", () => {
@@ -193,4 +309,13 @@ test("a run placed here by another control plane, as wh run ls lists it", () => 
     { id: "6f8a0c2e.1", state: "running", on: "on studio", pane: "pane S-61" },
   );
   assert.equal(elsewhereWords({ control: "c", name: "", run: "6f8a0c2e1b2c", attempt: 2, state: "starting" }).on, "on another control plane");
+});
+
+test("a remote agent's prompt counts as waiting on you, in the badge too", async () => {
+  const { hasUrgent, needsYouCount, remotePrompts } = await import("../src/keymap.ts");
+  const state = { dockets: [], messages: [], attention: [ITEM, { ...ITEM, kind: "quarantined" }] };
+  assert.equal(remotePrompts(state), 1);
+  assert.equal(needsYouCount(state, Date.now(), {}), 1);
+  assert.equal(hasUrgent(state, Date.now(), {}), true);
+  assert.equal(needsYouCount({ dockets: [], messages: [] }, Date.now(), {}), 0, "no attention: as before");
 });

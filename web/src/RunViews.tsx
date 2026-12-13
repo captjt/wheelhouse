@@ -25,6 +25,8 @@ import {
   type Sent,
 } from "./runs";
 import { Modal, useToast } from "./ui";
+import { promptOf, type PromptAsk } from "./bindings";
+import { PromptCard } from "./Remote";
 
 // A docket's runs (docs/fleet-v2.md §3, §9): what `wh run ls --docket` and
 // `wh run show` say, with the commands a run permits. The runs come from the
@@ -182,6 +184,9 @@ export function RunDetail({ id, action, onClose }: { id: string; action?: Action
   useClock();
   const { run: r, error } = useRun(id);
   const [asking, setAsking] = useState<Action | null>(action ?? null);
+  const hub = useHub();
+  // Its agent on another Mac, waiting on a permission prompt (M2-D): answered here, by its binding.
+  const prompts = (hub.state?.attention ?? []).map(promptOf).filter((p): p is PromptAsk => !!p && p.run === id);
   return (
     <Modal onClose={onClose} className="ask-modal run-modal">
       <div className="nd-head run-head">
@@ -203,6 +208,9 @@ export function RunDetail({ id, action, onClose }: { id: string; action?: Action
             </p>
             {r.desired === "cancel" && r.status !== "ended" && <p className="run-note">Canceling: it stops once its pane is shown closed.</p>}
             {r.queue?.text && <p className="run-note">Waiting: {r.queue.text}</p>}
+            {prompts.map((p) => (
+              <PromptCard key={`${p.binding}:${p.generation}`} p={p} />
+            ))}
             <ul className="run-attempts">
               {(r.attempts ?? []).map((a) => (
                 <AttemptRow key={a.alias} a={a} current={a.attempt.n === r.current && r.status !== "ended"} />

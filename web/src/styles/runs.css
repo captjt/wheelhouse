@@ -356,6 +356,53 @@
   margin-top: 16px;
 }
 
+/* A remote agent's permission prompt (M2-D): Approve and Deny, and what came of it. */
+.prompt-card {
+  display: block;
+  margin: 0 0 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--line-2);
+  border-radius: 9px;
+  background: var(--warning-tint);
+}
+.prompt-card.prompt-row {
+  margin: 8px 0 0;
+  padding: 8px 10px;
+}
+.prompt-head {
+  display: block;
+  margin-bottom: 6px;
+}
+.prompt-words {
+  display: block;
+  font-family: var(--mono);
+  font-size: 12.5px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.prompt-said {
+  display: block;
+  margin-top: 8px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-2);
+}
+.prompt-said.ok strong {
+  color: var(--working);
+}
+.prompt-said.warn strong {
+  color: var(--blocked);
+}
+.prompt-said.bad strong {
+  color: var(--error);
+}
+.prompt-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+
 @media (max-width: 760px) {
   /* A phone: rows wrap instead of scrolling sideways, and every control is a thumb's size. */
   .run-line,
@@ -369,6 +416,7 @@
   .run-actions .btn,
   .run-form-foot .btn,
   .att-run-actions .btn,
+  .prompt-actions .btn,
   .worker-code-row .btn {
     min-height: 44px;
     flex: 1 1 auto;
