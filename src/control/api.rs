@@ -552,6 +552,14 @@ fn command(shared: &Shared, d: &dyn Dispatch, run: &str, cmd: &CommandBody) -> s
         remember(tx.conn(), &r, cmd, &body)?;
         Ok((body, false, wake))
     });
+    // A canceled run marked lost: its pane, if the mirror shows it already,
+    // closes (the cancel stands, V13a).
+    if cmd.action == Action::MarkLost
+        && matches!(&res, Ok(((_, false, _), _)))
+        && let Ok(Some(r)) = find_run(core.store.conn(), run).and_then(|id| cs::run(core.store.conn(), id))
+    {
+        crate::agents::take_unknown_on(&mut core, &r.docket);
+    }
     drop(core);
     match res {
         Ok(((body, again, wake), _)) => {

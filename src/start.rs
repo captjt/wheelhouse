@@ -465,11 +465,15 @@ pub(crate) fn prompt_args(app: &str, p: &str) -> Vec<String> {
 fn pane_name(core: &crate::hub::Core, docket: &str) -> String {
     // V13c: a name a live basic run's binding holds is taken too, pending or
     // Unknown included, though no pane shows it: a canceled Unknown run could
-    // still claim a pane by it.
+    // still claim a pane by it. So is one an attempt marked lost still holds
+    // (A28 kept it charged): its pane, turning up, closes by that name.
     let held: std::collections::BTreeSet<String> = core
         .store
         .conn()
-        .prepare("SELECT b.label FROM exec_bindings b JOIN exec_attempts a ON a.run_id = b.run_id AND a.n = b.n WHERE a.kind = 'basic' AND a.phase <> 'ended'")
+        .prepare(
+            "SELECT b.label FROM exec_bindings b JOIN exec_attempts a ON a.run_id = b.run_id AND a.n = b.n
+             WHERE a.kind = 'basic' AND (a.phase <> 'ended' OR a.held = 1)",
+        )
         .and_then(|mut st| st.query_map([], |r| r.get::<_, String>(0))?.collect())
         .unwrap_or_else(|e| {
             say!("runs: the basic runs' pane names couldn't be read: {e}");
@@ -928,8 +932,12 @@ pub(crate) async fn basic(shared: Shared, a: crate::execution::ids::AttemptRef) 
                 None => Ok(()),
             }
         });
+        // Unnamed, it isn't asked for: a boot finding no name knows Rex
+        // was never asked (`settle_restarted`).
         if let Err(e) = named {
             say!("runs: {a}'s pane couldn't be named before its create: {e:#}");
+            settle_not_created(&shared, a, &format!("its pane couldn't be named before its create: {e:#}"));
+            return;
         }
     }
     let opened = open(&plan.host, plan.bin, plan.app, plan.session.as_deref(), &plan.pane, &plan.cwd, Some(&plan.sent)).await;
@@ -979,6 +987,22 @@ fn name_pane(c: &rusqlite::Connection, p: &Basic, a: &crate::control::store::Att
 /// its pane is found by its label) or A31us. It's then V11a's and V10's,
 /// bounded by A33.
 pub(crate) fn settle_restarted(shared: &Shared, a: crate::execution::ids::AttemptRef) {
+    // No name on the record, released or not: Rex was never asked (`basic`
+    // names its pane first), so nothing was made. It ends not created
+    // (A31n), or canceled after a cancel (A31ns), with no owner needed.
+    let asked = {
+        let core = shared.lock();
+        core.store.conn().query_row("SELECT EXISTS (SELECT 1 FROM exec_bindings WHERE run_id = ?1 AND n = ?2)", rusqlite::params![a.run.hex(), a.n], |r| r.get::<_, bool>(0))
+    };
+    match asked {
+        Ok(false) => {
+            say!("runs: {a} was waiting for its create as Wheelhouse stopped: Rex was never asked, so nothing was made");
+            settle_not_created(shared, a, "Wheelhouse restarted before its pane was asked for");
+            return;
+        }
+        Ok(true) => {}
+        Err(e) => say!("runs: the basic attempt {a}, left from before the restart, can't be read: {e:#}"),
+    }
     let plan = {
         let core = shared.lock();
         basic_plan(&core, a).map(|p| {
@@ -1046,7 +1070,7 @@ enum Settled {
 }
 
 /// Close a pane, off the hub lock.
-fn close_later(session: String, block: String) {
+pub(crate) fn close_later(session: String, block: String) {
     let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
     rt.spawn(async move {
         if let Err(e) = crate::runtime::for_id(&block).close(&session, &block).await {
@@ -1932,6 +1956,36 @@ mod tests {
                 drop(core);
                 dispatch::settle_left(&shared);
                 assert_eq!(cs::attempt(shared.lock().store.conn(), me).unwrap().unwrap().phase, AttemptPhase::Running, "once per process");
+            }
+        }
+
+        /// The cancel family's table (review m1-d1 r3): a basic attempt a
+        /// restart left with no name on the record was never handed to Rex
+        /// (`basic` names its pane first). At boot it ends not created
+        /// (A31n), or canceled after a cancel (A31ns), with nothing for the
+        /// owner. Before, it went Unknown with nothing to find, until A33.
+        #[test]
+        fn r5_a_basic_attempt_never_asked_for_ends_not_created_at_boot() {
+            for canceled in [false, true] {
+                let (shared, acc) = placed();
+                let me = AttemptRef { run: acc.run, n: 1 };
+                if canceled {
+                    dispatch::cancel(
+                        &shared,
+                        &Submitter::Owner,
+                        acc.run,
+                        Cancel { expected_revision: None, expected_attempt: None, pane: Pane::Close, reason: None, command: None },
+                    )
+                    .unwrap();
+                }
+                // The restart: the loop's first step on a new boot.
+                dispatch::settle_left(&shared);
+                let core = shared.lock();
+                let a = cs::attempt(core.store.conn(), me).unwrap().unwrap();
+                let want = if canceled { (Outcome::Canceled, ReasonCode::CanceledByOwner) } else { (Outcome::NotStarted, ReasonCode::NotCreated) };
+                assert_eq!((a.phase, a.outcome, a.end_reason), (AttemptPhase::Ended, Some(want.0), Some(want.1)), "canceled: {canceled}");
+                let ends = crate::control::admit::tests::entries(&core, &acc.docket).into_iter().filter(|e| e.data["event"] == "ended").count();
+                assert_eq!(ends, 1, "canceled: {canceled}");
             }
         }
 

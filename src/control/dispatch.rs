@@ -1444,6 +1444,8 @@ fn lost_for_share(core: &mut Core, r: &RunRow, a: &cs::AttemptRow) -> Result<()>
     })?;
     core.runs.changed(r.run_id);
     say!("runs: {}.{} was marked lost: its create's outcome is unknown, and {} was shared", r.alias(), a.n, r.docket);
+    // Its pane, if the mirror shows it already, closes: the cancel stands.
+    crate::agents::take_unknown_on(core, &r.docket);
     Ok(())
 }
 

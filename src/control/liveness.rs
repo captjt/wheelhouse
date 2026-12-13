@@ -209,6 +209,14 @@ pub async fn sweep(shared: &Shared, st: &mut Sweep, now: Instant) -> Swept {
         }
         out.closed.push(a);
     }
+    // And the pane of a canceled run marked lost (A28) before it was seen,
+    // turning up by its own name: closed again each pass until it's gone.
+    let lost = crate::agents::lost_canceled_panes(&shared.lock());
+    for (session, block) in lost {
+        if let Err(e) = crate::runtime::for_id(&block).close(&session, &block).await {
+            say!("runs: {block}, the pane of a run canceled and then marked lost, didn't close again: {e:#}");
+        }
+    }
     let (due, control) = {
         let core = shared.lock();
         let due = st.due(&core, now).unwrap_or_else(|e| {

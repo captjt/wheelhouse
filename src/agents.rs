@@ -643,6 +643,80 @@ fn basic_unknown(core: &Core, docket: &str, names: &[String], host: &str, runtim
     })
 }
 
+/// V13a after A28: the name `p` carries, when it's the pane of a canceled
+/// basic run that was marked lost (by its owner, or by a share, V13d)
+/// before its pane was seen. The cancel stands, so the pane closes; nothing
+/// goes on the record, its attempt having ended. Only by a name that's its
+/// own (V13c): one such run, still held (A28 kept it charged), whose
+/// binding, never given a pane, carries the name on `p`'s host, and no
+/// other pane by that name there. Looked for as a pane turns up or
+/// changes, and over the panes shown already once a run is marked lost
+/// ([`take_unknown_on`]).
+fn lost_canceled_of(core: &Core, p: &Pane, names: &[String]) -> Option<String> {
+    if p.runtime != crate::runtime::Kind::Rex {
+        return None;
+    }
+    let host = crate::runtime::host_id(&p.block_id);
+    let c = core.store.conn();
+    let mut dockets: Vec<String> = names.iter().flat_map(|n| named_dockets(n)).collect();
+    dockets.sort();
+    dockets.dedup();
+    let mut found = Vec::new();
+    for d in dockets {
+        for r in cs::runs_on(c, &d).ok()? {
+            let Some(n) = r.current_n else { continue };
+            let me = crate::execution::ids::AttemptRef { run: r.run_id, n };
+            let Some(a) = cs::attempt(c, me).ok()? else { continue };
+            let canceled = r.desired == crate::execution::state::Desired::Cancel;
+            if !canceled || a.kind != AttemptKind::Basic || a.phase != crate::execution::state::AttemptPhase::Ended || !a.held {
+                continue;
+            }
+            let on = matches!(r.spec().ok().map(|s| s.placement), Some(crate::execution::spec::Placement::Basic { host: h }) if h == host);
+            // Its binding, released as A28 ended the attempt.
+            let bound: Option<(String, Option<String>)> = c
+                .query_row("SELECT label, block FROM exec_bindings WHERE run_id = ?1 AND n = ?2 ORDER BY created_at DESC LIMIT 1", rusqlite::params![me.run.hex(), me.n], |x| {
+                    Ok((x.get(0)?, x.get(1)?))
+                })
+                .ok();
+            let Some((label, block)) = bound else { continue };
+            if on && block.is_none() && !label.is_empty() && names.contains(&label) {
+                found.push(label);
+            }
+        }
+    }
+    let [name] = found.as_slice() else { return None };
+    let twins = core
+        .mirror
+        .panes
+        .values()
+        .any(|o| o.block_id != p.block_id && o.runtime == p.runtime && crate::runtime::host_id(&o.block_id) == host && start_names(core, o).contains(name));
+    (!twins).then(|| name.clone())
+}
+
+/// V13a after A28, each sweep: the panes [`lost_canceled_of`] finds now,
+/// as (session, block), to close again until they're gone. Nothing to look
+/// for while no canceled basic attempt is kept charged.
+pub(crate) fn lost_canceled_panes(core: &Core) -> Vec<(String, String)> {
+    let any = core.store.conn().query_row(
+        "SELECT EXISTS (SELECT 1 FROM exec_attempts a JOIN exec_runs r ON r.run_id = a.run_id AND r.current_n = a.n
+         WHERE a.held = 1 AND a.kind = 'basic' AND r.desired = 'cancel')",
+        [],
+        |r| r.get::<_, bool>(0),
+    );
+    if !any.unwrap_or(false) {
+        return Vec::new();
+    }
+    core.mirror
+        .panes
+        .values()
+        .filter(|p| p.is_agent())
+        .filter_map(|p| {
+            let names = start_names(core, p);
+            lost_canceled_of(core, p, &names).map(|_| (p.session_id.clone(), p.block_id.clone()))
+        })
+        .collect()
+}
+
 /// Whether `docket` is one the hub opened for the pane `block` as it turned
 /// up (`open_for`), still open, with no other agent on it ever.
 fn opened_for(core: &Core, docket: &str, block: &str) -> bool {
@@ -670,7 +744,16 @@ pub(crate) fn take_unknown(core: &mut Core, p: &Pane) -> Result<bool> {
     if names.is_empty() {
         return Ok(false);
     }
-    let Some(Unknown { docket, agent, prompt, run }) = unknown_start_of(core, p, &names) else { return Ok(false) };
+    let Some(Unknown { docket, agent, prompt, run }) = unknown_start_of(core, p, &names) else {
+        // V13a after A28: a canceled run's pane turning up after it was
+        // marked lost still closes.
+        if let Some(name) = lost_canceled_of(core, p, &names) {
+            say!("runs: {} turned up as {name}, the pane of a run canceled and then marked lost: it closes, as its cancel stands", p.block_id);
+            crate::start::close_later(p.session_id.clone(), p.block_id.clone());
+            return Ok(true);
+        }
+        return Ok(false);
+    };
     let from = core.agents.by_block.get(&p.block_id).map(|t| t.docket.clone());
     if from.as_deref().is_some_and(|d| !opened_for(core, d, &p.block_id)) {
         return Ok(false);

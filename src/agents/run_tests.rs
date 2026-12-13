@@ -1420,3 +1420,58 @@ fn r5_a_wrapper_registered_with_its_pen_away_isnt_activated() {
     crate::control::dispatch::drive(&mut core).unwrap();
     assert_eq!(at::commands(&core).into_iter().filter(|c| matches!(c.body, Command::Activate(_))).count(), 0, "nor on the dispatcher's pass");
 }
+
+/// The cancel family's table (review m1-d1 r3): a canceled basic run whose
+/// create's outcome is unknown is marked lost (A28, as a share does it,
+/// V13d) before the tracker saw its pane. The pane then turns up by the
+/// name on its binding: it closes, as the cancel stands (V13a), and isn't
+/// followed on any docket. Before, it was opened on a docket of its own,
+/// and the canceled agent kept running. (A test with no runtime: the close
+/// itself is the table's, against fake-rex.)
+#[test]
+fn r5_a_canceled_runs_pane_turning_up_after_it_was_marked_lost_closes() {
+    use crate::control::admit::{Effects, End, apply};
+    use crate::control::dispatch::{Cancel, Pane, Submitter, cancel_locked};
+    use crate::execution::codes::Outcome;
+    use crate::execution::transition::{self as tr, Actor, Event};
+    let mut core = at::core();
+    let (acc, me) = basic_unknown_run(&mut core, "c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5", "rex:mini");
+    // Its name on the record, as `start::basic` writes it before Rex is asked.
+    let c = core.store.conn();
+    let a = cs::attempt(c, me).unwrap().unwrap();
+    cs::insert_binding(
+        c,
+        &cs::NewBinding {
+            binding_id: crate::execution::ids::BindingId(cs::new_id()),
+            attempt: me,
+            generation: 1,
+            worker_id: a.worker_id.unwrap(),
+            instance: "rex-boot-1",
+            session: None,
+            window: None,
+            block: None,
+            label: &acc.docket,
+            agent_session: None,
+            activation: a.activation,
+            correlation: None,
+            state: crate::execution::binding::BindingState::Pending,
+            at: &crate::time::now_ms(),
+        },
+    )
+    .unwrap();
+    cancel_locked(&mut core, &Submitter::Owner, acc.run, Cancel::plain(Pane::Close, None)).unwrap();
+    core.commit(&[Who::Hub, Who::Owner], |tx, s| {
+        let (r, a) = (cs::run(tx.conn(), acc.run)?.unwrap(), cs::attempt(tx.conn(), me)?.unwrap());
+        let step = tr::step(&a.attempt(), &Event::MarkLost, Actor::Owner).unwrap();
+        apply(tx, s, &r, &a, step, Effects { end: Some(End::new(Outcome::Lost, ReasonCode::Lost)), hold: true, ..Default::default() })
+    })
+    .unwrap();
+    assert_eq!(attempt(&core, me).phase, AttemptPhase::Ended, "A28");
+    on_host(&mut core, "mini", "block:lc1", &acc.docket);
+    assert_eq!(core.agents.by_block.get("block:lc1").map(|t| t.docket.clone()), None, "closed, not followed on a docket of its own");
+    let again = crate::agents::lost_canceled_panes(&core);
+    assert_eq!(again, vec![("session:mini-wh".to_string(), "block:lc1".to_string())], "while it shows, each sweep closes it again");
+    // A pane by that name on another host isn't its.
+    on_host(&mut core, "studio", "block:lc2", &acc.docket);
+    assert!(core.agents.by_block.contains_key("block:lc2"), "another host's pane is followed as M0 follows it");
+}
