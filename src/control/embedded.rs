@@ -300,6 +300,7 @@ impl ControlLink for Embedded {
                     (Vec::new(), Vec::new())
                 } else {
                     let b = admit::batch(&mut core, &req.header.principal, &req.events)?;
+                    crate::fault::point("admit.commit");
                     for t in &b.taken {
                         if let Stream::Attempt { attempt } = t.stream {
                             core.runs.changed(attempt.run);
@@ -320,6 +321,9 @@ impl ControlLink for Embedded {
                 };
                 let done = !commands.is_empty() || !req.events.is_empty() || tokio::time::Instant::now() >= deadline;
                 if done {
+                    if commands.iter().any(|c| matches!(c.body, wire::Command::Activate(_))) {
+                        crate::fault::point("activate.issued");
+                    }
                     return Ok(ExchangeResponse { header: req.header.clone(), acks, commands, need, snapshot_wanted: false });
                 }
                 tokio::select! {

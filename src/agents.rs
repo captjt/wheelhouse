@@ -902,11 +902,13 @@ fn let_go(core: &mut Core, docket: &str, block: &str, reason: &str, why: ReasonC
     }
     let signer = receipts();
     let end = TrackerEnd { why, receipts: signer.as_ref().map(|s| s as &dyn SignReceipt) };
+    crate::fault::point("tracker.release");
     let (out, _) = core.commit(&[Who::Hub], |tx, s| match status {
         Some(status) => agent_tx::release_as(tx, s, docket, block, reason, status, end),
         None => agent_tx::release_only(tx, s, docket, block, reason, end),
     })?;
     if let Some(a) = out.ended {
+        crate::fault::point("tracker.released");
         say!("runs: {docket}: {block} left ({reason}), and its attempt {a} ended");
         settle_wake(core);
     }

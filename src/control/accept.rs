@@ -94,7 +94,12 @@ pub fn submit_in(core: &mut Core, sub: &Submission) -> std::result::Result<Accep
     }
     let res = core.commit(&[Who::Hub, Who::Owner], |tx, s| accept(tx, s, sub, &spec_bytes, &spec_digest, &policy));
     match res {
-        Ok((a, _)) => Ok(a),
+        Ok((a, _)) => {
+            if !a.replayed {
+                crate::fault::point("accept.commit");
+            }
+            Ok(a)
+        }
         Err(e) => match e.downcast::<Refused>() {
             Ok(Refused(api)) => Err(api),
             Err(e) => {

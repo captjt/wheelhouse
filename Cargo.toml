@@ -14,6 +14,11 @@ publish = false
 name = "wh"
 path = "src/main.rs"
 
+[features]
+# Fault points for the T05 kill matrix (src/fault.rs, scripts/t05-e2e.sh):
+# WH_FAULT=<name> aborts the hub there. Never in a build anyone runs.
+faults = []
+
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
 

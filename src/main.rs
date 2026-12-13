@@ -26,6 +26,7 @@ mod decisions;
 mod diffs;
 mod doctor;
 mod evidence;
+mod fault;
 // Fleet v2's execution contracts (docs/fleet-v2.md §3, §4). Nothing uses them
 // until M1-B and M1-C land.
 #[allow(dead_code)]

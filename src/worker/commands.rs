@@ -109,6 +109,7 @@ impl Worker {
             }
         })?;
         if reserved {
+            crate::fault::point("reserve.journal");
             self.mem(|m| m.spaces.insert(o.offer, (o.workspace.clone(), None)));
         }
         self.events.notify_waiters();
@@ -210,6 +211,7 @@ impl Worker {
             return Ok(());
         }
         self.mem(|m| m.names.insert((b.binding, b.spawn), label.clone()));
+        crate::fault::point("launch.intent");
         let cwd = cwd.unwrap_or_default();
         let argv = self.wrapper_argv(b.correlation);
         let anchor = match &b.place {
@@ -227,6 +229,9 @@ impl Worker {
             let req =
                 super::rex::CreateReq { session_label: &b.session_label, label: &label, cwd: &cwd, argv: &argv, place: &b.place, anchor: anchor.as_deref(), idempotency_key: None };
             let outcome = w.rex.create(&req).await;
+            if matches!(outcome, CreateOutcome::Created { .. }) {
+                crate::fault::point("launch.created");
+            }
             if let Err(e) = w.created(control, &b, &label, outcome) {
                 say!("worker: {}'s create: {e:#}", b.attempt);
             }

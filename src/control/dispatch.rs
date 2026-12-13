@@ -435,6 +435,9 @@ pub enum Placed {
 pub fn place(core: &mut Core, run: RunId) -> Result<()> {
     let snap = snapshot(core.store.conn())?;
     let (placed, _) = core.commit(&[Who::Hub], |tx, s| place_in(tx, s, run, &snap))?;
+    if matches!(placed, Placed::Offered(_)) {
+        crate::fault::point("dispatch.commit");
+    }
     after_place(core, run, placed);
     Ok(())
 }
