@@ -1,0 +1,331 @@
+{
+  "about": "M4: a Build's checkpoint (§26.5), round 2. The builder's attempt on mbp (the lineage's last writer) ended with a changed file, a mode change, a deletion and an untracked file; the checkpoint is a thin bundle of base..tip, one tar of every written file, and the manifest: three blobs. Its tree covers what a restore produces (the untracked file in, the excluded tracked vendor/model.bin out), worked out line by line; the control plane recomputes it before the lineage points at it. The owner previews, then moves the lineage to the Studio; the restore matches. One whose src/lib.rs differs ends the attempt checkpoint_mismatch and parks the lineage.",
+  "files_after_restore": [
+    {
+      "path": "README.md",
+      "mode": 33188,
+      "mode_octal": "100644",
+      "content": "# api\n",
+      "digest": "sha256:9038e328a47f981eb88244c71986da1de14f6d269663be79a76aa1a94e6eb587"
+    },
+    {
+      "path": "link",
+      "mode": 40960,
+      "mode_octal": "120000",
+      "content": "README.md",
+      "digest": "sha256:b335630551682c19a781afebcf4d07bf978fb1f8ac04c6bf87428ed5106870f5"
+    },
+    {
+      "path": "notes.txt",
+      "mode": 33188,
+      "mode_octal": "100644",
+      "content": "try a bounded retry\n",
+      "digest": "sha256:10c58c8d15aa05fedeca1a203aef8be3ca94e4463677e2297cb721736e59d1b5"
+    },
+    {
+      "path": "scripts/run.sh",
+      "mode": 33261,
+      "mode_octal": "100755",
+      "content": "#!/bin/sh\necho run\n",
+      "digest": "sha256:a4e0317eafab5cf1bc4a0041c7c8aeb6ece56fe72e7b2b3017a8a6574614cd35"
+    },
+    {
+      "path": "src/lib.rs",
+      "mode": 33188,
+      "mode_octal": "100644",
+      "content": "pub fn retry() -> u32 {\n    3\n}\n",
+      "digest": "sha256:81f1a8f4cd0e7e701118fe88baf82987e4bac300c3969f89638ae64fcf284e85"
+    }
+  ],
+  "tree_lines": "100644 9038e328a47f981eb88244c71986da1de14f6d269663be79a76aa1a94e6eb587 README.md\n120000 b335630551682c19a781afebcf4d07bf978fb1f8ac04c6bf87428ed5106870f5 link\n100644 10c58c8d15aa05fedeca1a203aef8be3ca94e4463677e2297cb721736e59d1b5 notes.txt\n100755 a4e0317eafab5cf1bc4a0041c7c8aeb6ece56fe72e7b2b3017a8a6574614cd35 scripts/run.sh\n100644 81f1a8f4cd0e7e701118fe88baf82987e4bac300c3969f89638ae64fcf284e85 src/lib.rs\n",
+  "tree_input": "wh-tree/v1\n100644 9038e328a47f981eb88244c71986da1de14f6d269663be79a76aa1a94e6eb587 README.md\n120000 b335630551682c19a781afebcf4d07bf978fb1f8ac04c6bf87428ed5106870f5 link\n100644 10c58c8d15aa05fedeca1a203aef8be3ca94e4463677e2297cb721736e59d1b5 notes.txt\n100755 a4e0317eafab5cf1bc4a0041c7c8aeb6ece56fe72e7b2b3017a8a6574614cd35 scripts/run.sh\n100644 81f1a8f4cd0e7e701118fe88baf82987e4bac300c3969f89638ae64fcf284e85 src/lib.rs\n",
+  "tree": "sha256:0cd120a171e486595579241a10d135cdc6c730d2d959e7908883ebc4aac0bb92",
+  "checkpoint": {
+    "v": 1,
+    "lineage": "build:D-40",
+    "generation": 1,
+    "repo": "acme/api",
+    "base": "1111111111111111111111111111111111111111",
+    "tip": "4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b",
+    "bundle": {
+      "digest": "sha256:984c05ebb497614e2e1cbbc56416f5a6444861f3ed870264b02b85e59deac69d",
+      "bytes": 74,
+      "base": "1111111111111111111111111111111111111111",
+      "refs": {
+        "refs/heads/wh/D-40": "4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b"
+      }
+    },
+    "dirty": [
+      {
+        "change": "delete",
+        "path": "docs/old.md"
+      },
+      {
+        "change": "write",
+        "path": "notes.txt",
+        "mode": 33188,
+        "digest": "sha256:10c58c8d15aa05fedeca1a203aef8be3ca94e4463677e2297cb721736e59d1b5",
+        "bytes": 20,
+        "untracked": true
+      },
+      {
+        "change": "write",
+        "path": "scripts/run.sh",
+        "mode": 33261,
+        "digest": "sha256:a4e0317eafab5cf1bc4a0041c7c8aeb6ece56fe72e7b2b3017a8a6574614cd35",
+        "bytes": 19
+      },
+      {
+        "change": "write",
+        "path": "src/lib.rs",
+        "mode": 33188,
+        "digest": "sha256:81f1a8f4cd0e7e701118fe88baf82987e4bac300c3969f89638ae64fcf284e85",
+        "bytes": 32
+      }
+    ],
+    "files": "sha256:166483f41a11f2881ad404a2d0eb6fce50ccc36161af2e9500ab0893aad7b5a8",
+    "excluded": [
+      {
+        "path": ".env",
+        "why": "ignored"
+      },
+      {
+        "path": "vendor/model.bin",
+        "why": "oversized"
+      }
+    ],
+    "tree": "sha256:0cd120a171e486595579241a10d135cdc6c730d2d959e7908883ebc4aac0bb92",
+    "creator": {
+      "run": "f94c9a505f809e136adb174d89c121f0",
+      "n": 1
+    },
+    "worker": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+    "at": "2026-12-13T11:20:00.000Z"
+  },
+  "checkpoint_bytes": "{\"v\":1,\"lineage\":\"build:D-40\",\"generation\":1,\"repo\":\"acme/api\",\"base\":\"1111111111111111111111111111111111111111\",\"tip\":\"4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b\",\"bundle\":{\"digest\":\"sha256:984c05ebb497614e2e1cbbc56416f5a6444861f3ed870264b02b85e59deac69d\",\"bytes\":74,\"base\":\"1111111111111111111111111111111111111111\",\"refs\":{\"refs/heads/wh/D-40\":\"4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b\"}},\"dirty\":[{\"change\":\"delete\",\"path\":\"docs/old.md\"},{\"change\":\"write\",\"path\":\"notes.txt\",\"mode\":33188,\"digest\":\"sha256:10c58c8d15aa05fedeca1a203aef8be3ca94e4463677e2297cb721736e59d1b5\",\"bytes\":20,\"untracked\":true},{\"change\":\"write\",\"path\":\"scripts/run.sh\",\"mode\":33261,\"digest\":\"sha256:a4e0317eafab5cf1bc4a0041c7c8aeb6ece56fe72e7b2b3017a8a6574614cd35\",\"bytes\":19},{\"change\":\"write\",\"path\":\"src/lib.rs\",\"mode\":33188,\"digest\":\"sha256:81f1a8f4cd0e7e701118fe88baf82987e4bac300c3969f89638ae64fcf284e85\",\"bytes\":32}],\"files\":\"sha256:166483f41a11f2881ad404a2d0eb6fce50ccc36161af2e9500ab0893aad7b5a8\",\"excluded\":[{\"path\":\".env\",\"why\":\"ignored\"},{\"path\":\"vendor/model.bin\",\"why\":\"oversized\"}],\"tree\":\"sha256:0cd120a171e486595579241a10d135cdc6c730d2d959e7908883ebc4aac0bb92\",\"creator\":{\"run\":\"f94c9a505f809e136adb174d89c121f0\",\"n\":1},\"worker\":\"a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3\",\"at\":\"2026-12-13T11:20:00.000Z\"}",
+  "checkpoint_digest": "sha256:150cebf5db8c8231611ee762c5fce3631f5ae2ec391ff8163a421167299186b7",
+  "tar": {
+    "format": "POSIX ustar, §26.5 (r2-N7): paths in byte order, mode from the Write & 0o7777, uid, gid and mtime 0, no extended headers, two zero blocks and no record padding",
+    "entries": [
+      {
+        "path": "notes.txt",
+        "mode_octal": "0644",
+        "bytes": 20,
+        "header_offset": 0
+      },
+      {
+        "path": "scripts/run.sh",
+        "mode_octal": "0755",
+        "bytes": 19,
+        "header_offset": 1024
+      },
+      {
+        "path": "src/lib.rs",
+        "mode_octal": "0644",
+        "bytes": 32,
+        "header_offset": 2048
+      }
+    ],
+    "bytes": 4096,
+    "base64": "bm90ZXMudHh0AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADAwMDA2NDQAMDAwMDAwMAAwMDAwMDAwADAwMDAwMDAwMDI0ADAwMDAwMDAwMDAwADAxMTA3MgAgMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB1c3RhcgAwMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAwMDAwMDAwADAwMDAwMDAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB0cnkgYSBib3VuZGVkIHJldHJ5CgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHNjcmlwdHMvcnVuLnNoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAwMDAwNzU1ADAwMDAwMDAAMDAwMDAwMAAwMDAwMDAwMDAyMwAwMDAwMDAwMDAwMAAwMTIwMzIAIDAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAdXN0YXIAMDAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMDAwMDAwMAAwMDAwMDAwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIyEvYmluL3NoCmVjaG8gcnVuCgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABzcmMvbGliLnJzAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMDAwMDY0NAAwMDAwMDAwADAwMDAwMDAAMDAwMDAwMDAwNDAAMDAwMDAwMDAwMDAAMDExMTAyACAwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHVzdGFyADAwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADAwMDAwMDAAMDAwMDAwMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHB1YiBmbiByZXRyeSgpIC0+IHUzMiB7CiAgICAzCn0KAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
+    "digest": "sha256:166483f41a11f2881ad404a2d0eb6fce50ccc36161af2e9500ab0893aad7b5a8"
+  },
+  "event": {
+    "stream": {
+      "kind": "attempt",
+      "attempt": {
+        "run": "f94c9a505f809e136adb174d89c121f0",
+        "n": 1
+      }
+    },
+    "body": {
+      "type": "checkpoint_ready",
+      "checkpoint": "sha256:150cebf5db8c8231611ee762c5fce3631f5ae2ec391ff8163a421167299186b7"
+    }
+  },
+  "blobs": [
+    {
+      "digest": "sha256:984c05ebb497614e2e1cbbc56416f5a6444861f3ed870264b02b85e59deac69d",
+      "purpose": "return_bundle"
+    },
+    {
+      "digest": "sha256:166483f41a11f2881ad404a2d0eb6fce50ccc36161af2e9500ab0893aad7b5a8",
+      "purpose": "checkpoint_files"
+    },
+    {
+      "digest": "sha256:150cebf5db8c8231611ee762c5fce3631f5ae2ec391ff8163a421167299186b7",
+      "purpose": "checkpoint"
+    }
+  ],
+  "verify": [
+    "every blob present with its digest and size",
+    "git fetch <bundle> refs/heads/wh/D-40:refs/wh/checkpoints/150cebf5db8c8231…: its tip is 4a5b6c7, which descends from 1111111",
+    "a scratch worktree of the control plane's clone at the tip; the tar applied; docs/old.md deleted; the excluded paths removed; the tree digest recomputed: equal",
+    "the checkpoint's generation (1) is the lineage's, and its creator is the lineage's last writer: the pointer moves (M4r1-B5)"
+  ],
+  "verified": {
+    "exec_checkpoints": {
+      "digest": "sha256:150cebf5db8c8231611ee762c5fce3631f5ae2ec391ff8163a421167299186b7",
+      "lineage": "build:D-40",
+      "generation": 1,
+      "run_id": "f94c9a505f809e136adb174d89c121f0",
+      "n": 1,
+      "worker_id": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+      "tip": "4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b",
+      "tree": "sha256:0cd120a171e486595579241a10d135cdc6c730d2d959e7908883ebc4aac0bb92",
+      "files": "sha256:166483f41a11f2881ad404a2d0eb6fce50ccc36161af2e9500ab0893aad7b5a8",
+      "state": "verified"
+    },
+    "exec_lineages": {
+      "lineage": "build:D-40",
+      "repo": "acme/api",
+      "docket": "D-40",
+      "worker_id": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+      "generation": 1,
+      "checkpoint": "sha256:150cebf5db8c8231611ee762c5fce3631f5ae2ec391ff8163a421167299186b7",
+      "last_writer_run": "f94c9a505f809e136adb174d89c121f0",
+      "last_writer_n": 1,
+      "writer_seq": 3,
+      "state": "live"
+    },
+    "exec_attempts": {
+      "run_id": "f94c9a505f809e136adb174d89c121f0",
+      "n": 1,
+      "lineage_seq": 3
+    },
+    "note": "The creator's lineage_seq (3) is the lineage's writer_seq: it is the last writer, so the pointer moves (r2-N4)."
+  },
+  "preview": {
+    "request": {
+      "method": "POST",
+      "path": "/api/v1/lineages/build:D-40/commands",
+      "body": {
+        "command_id": "11f5b5dc8b867351ccbab7110d145e47",
+        "action": "preview_move",
+        "to": "5f0c2a9be1d84f7aa0c3e6d1b2f49a77",
+        "expected_revision": 4,
+        "reason": "mbp is going away"
+      }
+    },
+    "response": {
+      "status": 200,
+      "body": {
+        "checkpoint": "sha256:150cebf5db8c8231611ee762c5fce3631f5ae2ec391ff8163a421167299186b7",
+        "tip": "4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b",
+        "excluded": [
+          {
+            "path": ".env",
+            "why": "ignored"
+          },
+          {
+            "path": "vendor/model.bin",
+            "why": "oversized"
+          }
+        ],
+        "expected_checkpoint": "sha256:150cebf5db8c8231611ee762c5fce3631f5ae2ec391ff8163a421167299186b7"
+      }
+    }
+  },
+  "move": {
+    "request": {
+      "method": "POST",
+      "path": "/api/v1/lineages/build:D-40/commands",
+      "body": {
+        "command_id": "be6095d2a9b050f2e5c9de05d7099fef",
+        "action": "move",
+        "to": "5f0c2a9be1d84f7aa0c3e6d1b2f49a77",
+        "expected_checkpoint": "sha256:150cebf5db8c8231611ee762c5fce3631f5ae2ec391ff8163a421167299186b7",
+        "expected_revision": 4,
+        "reason": "mbp is going away"
+      }
+    },
+    "exec_lineages_after": {
+      "worker_id": null,
+      "prev_worker": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+      "generation": 2,
+      "state": "moving"
+    },
+    "outbox": [
+      {
+        "principal": "worker:a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+        "lane": "control",
+        "body": {
+          "type": "release_lineage",
+          "body": {
+            "lineage": "build:D-40",
+            "generation": 1
+          }
+        }
+      }
+    ],
+    "record": {
+      "kind": "observed",
+      "data": {
+        "what": "lineage",
+        "v": 1,
+        "event": "moved",
+        "lineage": "build:D-40",
+        "from": "mbp",
+        "generation": 2,
+        "checkpoint": "sha256:150cebf5db8c8231611ee762c5fce3631f5ae2ec391ff8163a421167299186b7",
+        "excluded": [
+          ".env",
+          "vendor/model.bin"
+        ]
+      }
+    },
+    "prepare": {
+      "type": "prepare",
+      "body": {
+        "offer": "503a36a5f1ec4faf54c1f7273c3e6592",
+        "attempt": {
+          "run": "7dc0679e35c0c81fbc52f038793f475a",
+          "n": 1
+        },
+        "source": {
+          "kind": "bundle",
+          "digest": "sha256:984c05ebb497614e2e1cbbc56416f5a6444861f3ed870264b02b85e59deac69d",
+          "bytes": 74,
+          "refs": {
+            "refs/heads/wh/D-40": "4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b"
+          },
+          "base": "1111111111111111111111111111111111111111"
+        },
+        "lease_ms": 120000,
+        "checkpoint": "sha256:150cebf5db8c8231611ee762c5fce3631f5ae2ec391ff8163a421167299186b7"
+      }
+    },
+    "note": "The Studio has acme/api, so the bundle is thin (base set); a worker without it would get a full bundle of the tip (M4r1-S3)."
+  },
+  "restored": {
+    "prepared": {
+      "type": "prepared",
+      "cwd": "/Users/you/.local/state/wheelhouse/worker/lineages/build:D-40/2",
+      "head": "4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b",
+      "tree": "sha256:0cd120a171e486595579241a10d135cdc6c730d2d959e7908883ebc4aac0bb92"
+    },
+    "a5": "head equals the checkpoint's tip and tree equals its tree: Starting; the lineage is live at the Studio, generation 2"
+  },
+  "mismatch": {
+    "tree_lines": "100644 9038e328a47f981eb88244c71986da1de14f6d269663be79a76aa1a94e6eb587 README.md\n120000 b335630551682c19a781afebcf4d07bf978fb1f8ac04c6bf87428ed5106870f5 link\n100644 10c58c8d15aa05fedeca1a203aef8be3ca94e4463677e2297cb721736e59d1b5 notes.txt\n100755 a4e0317eafab5cf1bc4a0041c7c8aeb6ece56fe72e7b2b3017a8a6574614cd35 scripts/run.sh\n100644 127f8cd4558be68def9738ca49ae7c33b984b8d33623b9eed9c9f38449832bf5 src/lib.rs\n",
+    "tree": "sha256:8161e6d8b545776a25b510832647eec3757e1ec5309da1c81174f83997ccfe04",
+    "answer": {
+      "type": "prepare_failed",
+      "reason": "checkpoint_mismatch",
+      "permanent": true,
+      "detail": "restored tree differs from the checkpoint's"
+    },
+    "edge": "A6: the attempt ends not_started (M4r1-S6)",
+    "exec_lineages_after": {
+      "state": "parked",
+      "reason": "checkpoint_mismatch",
+      "generation": 2,
+      "worker_id": null
+    },
+    "after": [
+      "every candidate fails row 11 with checkpoint_mismatch while it is parked (r2-N4)",
+      "mbp coming back revives nothing: it holds generation 1, and the lineage is at 2; its ReleaseLineage {generation: 1} releases that worktree",
+      "only the owner's move with accept_loss, or restore_from_branch, leaves parked"
+    ]
+  }
+}
