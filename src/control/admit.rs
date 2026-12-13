@@ -722,10 +722,14 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, worker: WorkerId, ev: &WireEve
     let on = match tr::classify(&body) {
         tr::Classified::Transition(on) => on,
         tr::Classified::Beside(_) => {
-            // §4.2's events beside the table: a refused command is void.
-            // The rest (hooks, deliveries, a provider's) come with M2.
+            // §4.2's events beside the table: a refused command is void;
+            // a delivery's or answer's disposition settles its row (M2-D).
+            // The rest (hooks, a provider's) come with M2.
             if let EventBody::CommandRejected { command, .. } = &body {
                 tx.conn().execute("UPDATE exec_outbox SET state = 'void' WHERE command_id = ?1 AND principal = ?2", params![command.hex(), cs::worker_principal(worker)])?;
+            }
+            if let EventBody::Delivered { delivery, disposition } = &body {
+                crate::control::bindings::delivered(tx, s, worker, *delivery, disposition)?;
             }
             return Ok((Disposition::Admitted, None, None));
         }

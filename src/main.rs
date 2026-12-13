@@ -1407,6 +1407,9 @@ fn serve() -> Result<()> {
         // registers (docs/fleet-v2.md §8.1, §8.2); without one, starts take
         // the legacy path.
         control::embedded::install_booted(&shared);
+        // Before any worker registers: input kept from the last boot is
+        // expired, never typed late (M2-D).
+        control::bindings::expire_left(&shared);
         say!("state in {} ({tracked} agent dockets open)", paths::tilde(&dir.to_string_lossy()));
         supervise("live events", shared.clone(), hub::run_live);
         supervise("settings watch", shared.clone(), watch::run);

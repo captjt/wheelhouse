@@ -20,11 +20,14 @@
 //!   §9.2's M2 rows); the sandbox credential's check (S5, contract only).
 //! - `worker_api`: the worker transport, `/worker/v1/*` (§10.1, §10.2,
 //!   §10.4–§10.8): signed requests, register, exchange, blobs, freshness.
+//! - `bindings`: live input by binding, `/api/v1/bindings/*` (§9.2, M2-D):
+//!   deliveries and answers through the worker that holds the pane.
 
 pub mod accept;
 pub mod admit;
 pub mod agent_tx;
 pub mod api;
+pub mod bindings;
 pub mod dispatch;
 pub mod embedded;
 pub mod enroll;

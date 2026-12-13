@@ -66,6 +66,24 @@ pub fn digest_of(r: &Record) -> Option<Digest> {
     Some(prompt_digest(&r.id, at, words.as_deref()))
 }
 
+/// The digest of the prompt the person saw, from what the app sent: its
+/// words (or their hash, from another Mac), its record and its report time.
+/// None when that can't name one prompt: no time, words and a hash that
+/// disagree, or no words and no record id.
+pub fn digest_seen(seen: &Seen) -> Option<Digest> {
+    let at = seen.updated_at.as_deref()?;
+    let said = seen.msg.as_deref().filter(|m| !wordless(Some(m))).map(prompt_sha256);
+    let hashed = seen.prompt_sha256.clone().filter(|h| *h != wordless_sha256(&seen.record, at));
+    let words = match (said, hashed) {
+        (Some(a), Some(b)) if a != b => return None,
+        (a, b) => a.or(b),
+    };
+    if words.is_none() && seen.record.is_empty() {
+        return None;
+    }
+    Some(prompt_digest(&seen.record, at, words.as_deref()))
+}
+
 /// Whether a prompt says nothing of what it asks: no words, or only blanks
 /// (many of Claude Code's permission reports).
 pub fn wordless(msg: Option<&str>) -> bool {
@@ -252,6 +270,12 @@ impl Drop for Answering {
 /// this Mac, or (`via`) from a peer's hub that may answer it.
 pub async fn answer(shared: &Shared, docket: &str, approve: bool, seen: &Seen, via: Option<&crate::fleet::answer::Via>) -> Result<Value> {
     let verb = if approve { "approve" } else { "deny" };
+    // A pane another Mac's worker drives: answered by that worker, by its
+    // binding, checked against the prompt it reads there now (M2-D).
+    let remote = crate::control::bindings::remote_on(&shared.lock(), docket, seen.block.as_deref()).map_err(|e| anyhow!(e))?;
+    if let Some(b) = remote {
+        return answer_remote(shared, approve, seen, via, &b).await;
+    }
     let (session, block, app, mirrored) = {
         let core = shared.lock();
         let st = core.store.state(docket)?.ok_or_else(|| anyhow!("no docket {docket}"))?;
@@ -346,6 +370,36 @@ pub async fn answer(shared: &Shared, docket: &str, approve: bool, seen: &Seen, v
         }
     }
     Ok(json!({ "answer": verb, "cleared": false, "recorded": recorded, "now": "still waiting after 5s" }))
+}
+
+/// Approve or deny through the worker that holds the pane (M2-D): the
+/// prompt the person saw, by its digest, at the binding's generation now.
+/// The worker reads the prompt again and presses a key only if it's that
+/// one, the only one waiting, from an agent whose keys Wheelhouse knows;
+/// once per tap (`seen.nonce`) and once per prompt. Its `approval` entry
+/// is written when the worker's word comes.
+async fn answer_remote(shared: &Shared, approve: bool, seen: &Seen, via: Option<&crate::fleet::answer::Via>, b: &crate::control::store::BindingRow) -> Result<Value> {
+    use crate::control::bindings::{AnswerRequest, Shown};
+    use crate::execution::ids::DeliveryId;
+    let verb = if approve { "approve" } else { "deny" };
+    if !plain(seen.msg.as_deref()) {
+        bail!("That prompt has characters in it that don't show, so what you'd approve isn't what you read. Answer it in Rex.");
+    }
+    let Some(prompt) = digest_seen(seen) else {
+        bail!("Wheelhouse can't tell that prompt from a later one, so it won't answer it from here. Answer it in Rex.");
+    };
+    // The app's mark for this press: sent twice, it's pressed once.
+    let nonce = seen.nonce.as_deref().and_then(|n| DeliveryId::parse(n).ok()).unwrap_or_else(|| DeliveryId(crate::control::store::new_id()));
+    let choice = if approve { crate::execution::input::AnswerChoice::Approve } else { crate::execution::input::AnswerChoice::Deny };
+    let by = via.map_or_else(|| json!(shared.lock().owner.clone()), |v| v.by.clone());
+    let shown = Shown { record: Some(seen.record.clone()).filter(|r| !r.is_empty()), words: seen.msg.clone().filter(|m| !wordless(Some(m))), by: Some(by) };
+    let req = AnswerRequest { nonce, generation: b.generation, prompt, choice };
+    let a = crate::control::bindings::answer(shared, b.binding_id, &req, shown).await.map_err(|e| anyhow!(e.message))?;
+    match a.result {
+        "confirmed" => Ok(json!({ "answer": verb, "cleared": a.cleared, "recorded": true, "now": if a.cleared { "answered" } else { "still waiting" }, "binding": b.binding_id })),
+        "uncertain" => Err(anyhow::Error::new(crate::fleet::answer::MaybeIn(a.why.unwrap_or_default()))),
+        _ => bail!("{}", a.why.unwrap_or_else(|| "Nothing was sent.".into())),
+    }
 }
 
 #[cfg(test)]
