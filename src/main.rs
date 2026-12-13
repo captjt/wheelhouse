@@ -33,6 +33,10 @@ mod execution;
 mod fleet;
 
 mod calls;
+// One injectable clock for every timer Fleet v2 reads (docs/fleet-v2.md
+// §18.14). The dispatcher and the links read it from M3-B and M3-E.
+#[allow(dead_code)]
+mod clock;
 mod comments;
 mod compose;
 mod hooks;
