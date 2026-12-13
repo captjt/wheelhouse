@@ -85,7 +85,21 @@ impl Pin {
         Ok(())
     }
 
-    fn all(j: &super::journal::Journal) -> Result<Vec<Pin>> {
+    /// The control plane's name, as the laptop's clients label its runs
+    /// (S9): its endpoint's first host label (`studio` of
+    /// `https://studio.<tailnet>.ts.net:7500`), or the host and port for
+    /// an address.
+    pub fn name(&self) -> String {
+        let rest = self.endpoint.split_once("://").map_or(self.endpoint.as_str(), |(_, r)| r);
+        let host = rest.split(['/', '?']).next().unwrap_or(rest);
+        let bare = host.rsplit_once(':').filter(|(_, p)| p.chars().all(|c| c.is_ascii_digit())).map_or(host, |(h, _)| h);
+        if bare.parse::<std::net::IpAddr>().is_ok() || bare.starts_with('[') || bare == "localhost" || bare.is_empty() {
+            return host.to_string();
+        }
+        bare.split('.').next().unwrap_or(bare).to_string()
+    }
+
+    pub(super) fn all(j: &super::journal::Journal) -> Result<Vec<Pin>> {
         let mut by: BTreeMap<String, HashMap<String, String>> = BTreeMap::new();
         for (k, v) in j.metas(META)? {
             let Some((control, field)) = k[META.len()..].split_once('.') else { continue };
@@ -111,6 +125,11 @@ impl Pin {
         }
         Ok(out)
     }
+}
+
+/// Whether `control` is pinned in this journal: a remote control plane's.
+pub(super) fn pinned(j: &super::journal::Journal, control: ControlId) -> bool {
+    j.meta(&format!("{META}{control}.endpoint")).ok().flatten().is_some()
 }
 
 /// What the worker keeps in memory of its remote links.
@@ -781,8 +800,10 @@ impl Worker {
             )?;
             Ok(())
         })?;
+        // Held for its control plane before the wrapper hears and execs the
+        // agent: the legacy hub never sees it as an agent of its own (B6).
         if let Some(block) = l.block() {
-            self.partition.insert(block);
+            self.hold_block(l.control, l.attempt, block);
         }
         self.events.notify_waiters();
         if let Some(d) = a.activate.as_ref().and_then(|x| x.launch.then_deliver.clone()) {
@@ -881,8 +902,9 @@ impl Worker {
             t.event(l.control, &stream, Lane::Control, &EventBody::Ended { receipt: self.signer.sign(&receipt) })?;
             Ok(true)
         })?;
+        // Kept until its end is acknowledged (S9 note): the sweep lets it go.
         if let Some(b) = l.block() {
-            self.partition.remove(b);
+            self.release_block(l.control, b);
         }
         self.mem(|m| {
             m.remote_gone.remove(&(l.binding, l.spawn));

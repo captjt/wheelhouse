@@ -21,9 +21,12 @@
 pub mod commands;
 pub mod deliver;
 pub mod journal;
+#[cfg(test)]
+mod laptop;
 pub mod link;
 pub mod local;
 pub mod observe;
+pub mod partition;
 pub mod readiness;
 pub mod recover;
 pub mod remote;
@@ -34,9 +37,9 @@ mod tests;
 pub mod wrapper;
 
 use anyhow::{Context, Result};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::execution::codes::ReasonCode;
@@ -46,6 +49,7 @@ use crate::execution::spec::WorkspaceSpec;
 use crate::execution::wire::{EventBody, Lane, Stream};
 use journal::{Identity, Journal, Launch};
 use observe::Observe;
+pub use partition::Partition;
 pub use signer::ReceiptSigner;
 
 /// The worker's settings. Defaults are §10.8's.
@@ -76,6 +80,10 @@ pub struct Settings {
     /// How often Rex's `instance_id` is read again while it's followed,
     /// besides each time the follower reconnects (C13).
     pub rex_check: Duration,
+    /// The slots this Mac has, counted across every control plane it takes
+    /// offers from (S9), unmanaged agents included (§10.6's Offer). No
+    /// limit in M1 and M2 (§8.2); M3 makes it a setting.
+    pub slots: u32,
 }
 
 impl Settings {
@@ -90,37 +98,13 @@ impl Settings {
             tick: Duration::from_secs(1),
             boot_wait: recover::BOOT_WAIT,
             rex_check: Duration::from_secs(30),
+            slots: u32::MAX,
         }
     }
 
     /// The wrapper's process name: its binary's file name (N5).
     pub fn wrapper_name(&self) -> String {
         self.wrapper.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "wh".into())
-    }
-}
-
-/// `worker::Partition` (§8.1, B6): the blocks this worker holds, in memory.
-/// Filled from `Bound` or `Registered`; an embedded attempt's block leaves
-/// at `Settle` or the attempt's end. Its lock is a leaf: never held while
-/// another lock is taken.
-#[derive(Clone, Default)]
-pub struct Partition(Arc<RwLock<BTreeSet<String>>>);
-
-impl Partition {
-    pub fn contains(&self, block: &str) -> bool {
-        self.0.read().unwrap_or_else(|e| e.into_inner()).contains(block)
-    }
-
-    pub fn insert(&self, block: &str) {
-        self.0.write().unwrap_or_else(|e| e.into_inner()).insert(block.to_string());
-    }
-
-    pub fn remove(&self, block: &str) {
-        self.0.write().unwrap_or_else(|e| e.into_inner()).remove(block);
-    }
-
-    pub fn blocks(&self) -> BTreeSet<String> {
-        self.0.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 }
 
@@ -237,21 +221,26 @@ impl Worker {
         let draining = journal.meta("draining")?.as_deref() == Some("1");
         let boot = journal.begin_boot()?;
         let partition = Partition::default();
-        journal.tx(|t| {
+        let held = journal.tx(|t| {
             for r in t.reservations()? {
                 if r.boot != boot && matches!(r.state, ReservationState::Held | ReservationState::Preparing) {
                     t.set_reservation(r.offer, ReservationState::Void)?;
                     t.event(r.control, &Stream::Attempt { attempt: r.attempt }, Lane::Run, &EventBody::Declined { offer: r.offer, reason: ReasonCode::NewBoot, permanent: false })?;
                 }
             }
-            for l in open_launches(t)? {
-                if let Some(b) = l.block() {
-                    partition.insert(b);
-                }
-            }
+            let held: Vec<(String, ControlId, AttemptRef)> = open_launches(t)?.into_iter().filter_map(|l| Some((l.block()?.to_string(), l.control, l.attempt))).collect();
             t.settle_deliveries()?;
-            Ok(())
+            Ok(held)
         })?;
+        // Each with whom it's held for (B6): a remote control plane's is
+        // the legacy hub's never, from before `agents::load` (N8).
+        for (block, control, attempt) in held {
+            let remote = remote::pinned(&journal, control);
+            partition.hold(&block, partition::Held { control, attempt, remote });
+        }
+        for p in remote::Pin::all(&journal)? {
+            partition.set_name(p.control, p.name());
+        }
         Ok(Worker(Arc::new(Inner {
             journal: Mutex::new(journal),
             worker,

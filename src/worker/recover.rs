@@ -345,6 +345,9 @@ impl Worker {
                 return vec![];
             }
         };
+        // B6: each open launch's block held for its control plane, and a
+        // remote one let go once its end is acknowledged.
+        self.refresh_partition(&launches);
         if launches.is_empty() {
             return vec![];
         }
@@ -412,7 +415,7 @@ impl Worker {
                     t.set_create(l.binding, l.spawn, &created)?;
                     t.event(l.control, &stream, Lane::Run, &EventBody::Bound { binding })
                 })?;
-                self.partition.insert(&p.block);
+                self.hold_block(l.control, l.attempt, &p.block);
                 self.made(&p.block);
                 self.mem(|m| m.created_at.insert((l.binding, l.spawn), Instant::now()));
                 self.events.notify_waiters();
@@ -543,7 +546,7 @@ impl Worker {
             t.event(l.control, &Stream::Attempt { attempt: l.attempt }, Lane::Control, &EventBody::WrapperGone { binding: l.binding, reason })
         })?;
         if let Some(b) = l.block() {
-            self.partition.remove(b);
+            self.release_block(l.control, b);
         }
         self.mem(|m| m.unproven.remove(&(l.binding, l.spawn)));
         self.events.notify_waiters();
