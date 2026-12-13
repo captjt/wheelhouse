@@ -979,6 +979,25 @@ pub enum DeliveryDisposition {
     Stale,                                    // the binding or generation moved on
     Duplicate { first: Box<DeliveryDisposition> }, // the id was seen: its first disposition
 }
+
+/// §9.2's answer to a permission prompt, by binding (M2-D). The worker reads
+/// the prompt again and presses its key only if it's the one the person
+/// saw. Its disposition comes back as `Delivered` under `nonce`:
+/// `Delivered` is confirmed, `Stale` and `Refused` press nothing.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Answer {
+    pub nonce: DeliveryId,                    // the tap's: at most once per nonce, ever; a delivery ID
+    pub binding: BindingId,
+    pub generation: BindingGen,               // refused unless it's the binding's current one
+    pub prompt: Digest,                       // the prompt the person saw: `approve::prompt_digest`
+    pub choice: AnswerChoice,
+    pub issued_at_ms: u64,                    // the control plane's clock
+    pub ttl_ms: u32,                          // refused once this long has passed, by the worker's clock
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnswerChoice { Approve, Deny }
 ```
 
 ### 3.10 Receipts (`receipt.rs`)
@@ -1313,6 +1332,7 @@ pub enum Command {
     Bind(Bind),
     Activate(Activate),
     Deliver(Delivery),                        // §3.9
+    Answer(Answer),                           // §3.9 (M2-D)
     Inspect(Inspect),
     Cancel(Cancel),
     ReleaseOffer(ReleaseOffer),
@@ -2481,11 +2501,12 @@ CREATE TABLE IF NOT EXISTS wj_activations (
 );
 CREATE TABLE IF NOT EXISTS wj_deliveries (
   control TEXT NOT NULL,                   -- S9 note
-  delivery_id TEXT PRIMARY KEY,
+  delivery_id TEXT NOT NULL,               -- a delivery's, or an answer's nonce (M2-D)
   binding_id TEXT NOT NULL,
   generation INTEGER NOT NULL,
   intent_at TEXT NOT NULL,                 -- committed before typing
-  disposition TEXT                         -- JSON; NULL after a crash mid-type means uncertain
+  disposition TEXT,                        -- JSON; NULL after a crash mid-type means uncertain
+  PRIMARY KEY (control, delivery_id)       -- another control plane's IDs are its own (M2-D r1)
 );
 CREATE TABLE IF NOT EXISTS wj_events (     -- the durable outbox
   control TEXT NOT NULL,
@@ -3250,6 +3271,7 @@ At `CapacityReserved` (A2), or at its first `register` if that comes first, the 
 | `Bind` | run | §8.3 step 1 | `Bound`, `NotCreated`, `CreateUncertain`, later `Registered` | |
 | `Activate` | control | §8.3 steps 4 and 5 | `Started`, `ActivationRefused`, `ExecFailed` | Delayed past its TTL, or after a newer generation: refused |
 | `Deliver` | input | §8.5 | `Delivered` | Never queued for later if the binding isn't live: `Stale` at once |
+| `Answer` | input | §9.2's answer (M2-D): read the prompt again now and press its key only if it's the one named (its digest), at the binding's current generation, the only prompt waiting, from an agent whose keys Wheelhouse knows. The nonce, then the prompt, journaled before the key. Refused once `ttl_ms` passed since `issued_at_ms` | `Delivered` under the nonce: `Delivered` (confirmed), `Stale`, `Refused` (unavailable), `Uncertain` | Once per nonce and once per prompt. Never kept for a worker that's away: the control plane answers `unavailable`, and rewrites one its worker didn't take in time to generation 0, so it can only come back `Stale` |
 | `Inspect` | control | Answer from the journal and a fresh inventory, with coverage | an inventory snapshot, then events for anything it settles | Resolves uncertainty only on positive evidence |
 | `Cancel` | control | Fence: an unconsumed activation for that attempt is refused from now on; for an attempt not seen yet, a `wj_fences` row declines its later Offer (S4). Then stop the agent (close the pane, or with `close_pane: false`, interrupt and release it), release the workspace by policy | `Stopped` | Cancel is never a success (WH-FLEET §5) |
 | `ReleaseOffer` | run | Release an unused reservation for that offer, if any | `Declined {reason: offer_expired}` | Only unused capacity; a launched attempt ignores it |

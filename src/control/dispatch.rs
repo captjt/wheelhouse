@@ -145,6 +145,10 @@ pub struct Runs {
     /// The embedded worker, once `control::embedded::install` enrolled it.
     /// Without one, starts take the legacy path (as the hub ran before M1).
     pub worker: Option<crate::worker::Worker>,
+    /// The booted worker's partition, from `worker::boot` on, before the
+    /// tracker loads (N8): what it holds for another control plane is never
+    /// the tracker's, even before `install` sets `worker` (M2-B r1, S1).
+    pub partition: Option<crate::worker::Partition>,
     /// Wakes the dispatcher's loop.
     pub wake: Arc<Notify>,
     /// New commands in the outbox: wakes every link's waiting exchange (the
@@ -458,7 +462,11 @@ pub fn snapshot(c: &rusqlite::Connection) -> Result<Snapshot> {
             folders: grant["trust"] == "owner",
         });
     }
-    let mut st = c.prepare("SELECT r.instance, r.worker_id FROM exec_runtimes r JOIN exec_workers w ON w.worker_id = r.worker_id WHERE w.state <> 'revoked'")?;
+    // A revoked worker's Rex stays its while an attempt it ran hasn't ended (M2-B r1, S2).
+    let mut st = c.prepare(
+        "SELECT r.instance, r.worker_id FROM exec_runtimes r JOIN exec_workers w ON w.worker_id = r.worker_id
+         WHERE w.state <> 'revoked' OR EXISTS (SELECT 1 FROM exec_attempts a WHERE a.worker_id = w.worker_id AND a.phase <> 'ended')",
+    )?;
     let runtimes = st
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?

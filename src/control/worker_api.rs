@@ -554,6 +554,12 @@ impl Links {
         lock(&self.0.sessions).get(&worker) == Some(&session)
     }
 
+    /// Whether `worker` registered with this control plane this boot (M2-D:
+    /// live input goes only to a worker that's linked now).
+    pub fn registered(&self, worker: WorkerId) -> bool {
+        lock(&self.0.sessions).contains_key(&worker)
+    }
+
     /// An owner revoked `worker`: whatever was found of it is forgotten.
     pub fn forget(&self, worker: WorkerId) {
         lock(&self.0.sessions).remove(&worker);
@@ -976,6 +982,9 @@ pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Resu
     core.runs.outbox.notify_waiters();
     core.runs.wake();
     core.live_changed();
+    // The host follower looks again: the Rex this worker drives is its
+    // worker's, never followed here as a basic host (§11; M2-B r1, S2).
+    core.link.foreign_changed.notify_one();
     drop(core);
     links.new_session(who.worker, session);
     links.seen_now(who.worker);

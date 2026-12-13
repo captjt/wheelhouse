@@ -663,6 +663,7 @@ async fn the_link_takes_the_fixtures_signed_replies_and_refuses_a_changed_byte()
         label: "mbp".into(),
         authority: 1,
         stopped: None,
+        node: None,
     };
     let link = RemoteLink::new(&w, pin.clone()).unwrap();
     // Register: the fixture's Welcome is taken with its reply's signature;

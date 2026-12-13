@@ -1393,7 +1393,7 @@ fn serve() -> Result<()> {
         );
         // Fleet v2's worker, before the agents load (N8): its journal, boot,
         // partition and receipt signer. Without it the hub runs as before.
-        if let Err(e) = worker::boot(&dir) {
+        if let Err(e) = worker::boot_into(&mut core, &dir) {
             say!("the worker didn't start: {e:#}");
         }
         // Run entries queued while a docket's pen was away, for dockets
@@ -1411,6 +1411,9 @@ fn serve() -> Result<()> {
         // registers (docs/fleet-v2.md §8.1, §8.2); without one, starts take
         // the legacy path.
         control::embedded::install_booted(&shared);
+        // Before any worker registers: input kept from the last boot is
+        // expired, never typed late (M2-D).
+        control::bindings::expire_left(&shared);
         say!("state in {} ({tracked} agent dockets open)", paths::tilde(&dir.to_string_lossy()));
         supervise("live events", shared.clone(), hub::run_live);
         supervise("settings watch", shared.clone(), watch::run);
@@ -1900,7 +1903,9 @@ fn new_docket(title: Option<String>, linear: Option<String>) -> Result<()> {
         (None, None) => bail!("give a title, or --linear ENG-142"),
     };
     let id = v["docket"].as_str().unwrap_or_default();
-    println!("{id}{}", if v["existing"].as_bool() == Some(true) { " (already open for that issue)" } else { "" });
+    // Made on the Studio, when this Mac's worker serves one (M2-B r1).
+    let whose = v["control"].as_str().map(|c| format!(" (on {c})")).unwrap_or_default();
+    println!("{id}{whose}{}", if v["existing"].as_bool() == Some(true) { " (already open for that issue)" } else { "" });
     Ok(())
 }
 

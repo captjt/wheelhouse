@@ -1760,10 +1760,19 @@ async fn r2_c13_a_quick_rex_restart_is_caught() {
             break;
         }
     }
-    run.abort();
     assert!(caught, "the restart's reconciliation ran within 3 s");
-    let ev = w.journal(|j| j.unacked(c)).unwrap();
-    assert!(ev.iter().any(|e| e.bytes.contains("\"wrapper_gone\"")));
+    // The fence comes first, then the pane's close through Rex, then
+    // `WrapperGone`: under load the close takes a while (M2-B).
+    let mut said = false;
+    for _ in 0..30 {
+        if w.journal(|j| j.unacked(c)).unwrap().iter().any(|e| e.bytes.contains("\"wrapper_gone\"")) {
+            said = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    run.abort();
+    assert!(said, "WrapperGone follows the fence");
 }
 
 // ==== end of round 2 regressions ====

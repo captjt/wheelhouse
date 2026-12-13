@@ -108,10 +108,8 @@ impl Worker {
         })?;
         let panes = self.observe.panes();
         let mut seen = Vec::new();
-        let mut managed = std::collections::BTreeSet::new();
         for l in &launches {
             let Some(b) = l.block() else { continue };
-            managed.insert(b.to_string());
             if let Some(p) = panes.iter().find(|p| p.block == b) {
                 let state = p.records.iter().find(|r| r.is_root()).map(|r| r.state.clone());
                 seen.push(PaneSeen {
@@ -125,23 +123,16 @@ impl Worker {
                 });
             }
         }
-        let unmanaged = panes.iter().filter(|p| !managed.contains(&p.block) && p.records.iter().any(|r| !r.is_wrapper())).count() as u32;
+        // Capacity is this Mac's, across every control plane (S9): the
+        // other link's attempts are charged here too, never "unmanaged".
+        let unmanaged = self.unmanaged_agents(&panes)?;
+        let held = self.read(|t| t.slots_held())?;
+        let free = u64::from(self.settings.slots).saturating_sub(held + u64::from(unmanaged));
         let ids = self.rex.ids();
         let coverage = match self.observe.coverage() {
             crate::mirror::Coverage::Complete => crate::execution::wire::Coverage::Complete,
             crate::mirror::Coverage::Partial => crate::execution::wire::Coverage::Partial { missing: vec![] },
             crate::mirror::Coverage::Failed => crate::execution::wire::Coverage::Failed { why: "Rex isn't read now".into() },
-        };
-        // Its own count: the control plane charges its own (§18.7).
-        let total = self.slots();
-        let held = reservations.iter().map(|r| r.slots).fold(0u32, u32::saturating_add);
-        let free = if total == u32::MAX { u32::MAX } else { total.saturating_sub(held) };
-        let capacity = CapacityNow {
-            slots_free: free,
-            slots_total: total,
-            unmanaged_agents: unmanaged,
-            disk_free_mb: disk_free_mb(&crate::paths::state_dir()),
-            draining: self.draining_for(control),
         };
         Ok(Inventory {
             revision: 1,
@@ -149,14 +140,27 @@ impl Worker {
             runtimes: vec![RuntimeInventory { instance: ids.instance, boot: ids.boot, coverage, panes: seen, unmanaged }],
             reservations,
             launches: launches.iter().map(|l| l.view()).collect(),
-            capacity,
+            capacity: CapacityNow {
+                slots_free: u32::try_from(free).unwrap_or(u32::MAX),
+                slots_total: self.slots(),
+                unmanaged_agents: unmanaged,
+                disk_free_mb: disk_free_mb(&crate::paths::state_dir()),
+                draining: self.draining_for(control),
+            },
         })
     }
 
-    /// Its slots as it reports them (`Limits.slots`): `execution.slots`, with
-    /// 0, unlimited, sent as `u32::MAX`, as M1's workers did (§18.7).
+    /// Its slots as it reports them (`Limits.slots`): `execution.slots`,
+    /// where `u32::MAX` (and a 0 that reached it) is no limit (§18.7).
     pub fn slots(&self) -> u32 {
         if self.settings.slots == 0 { u32::MAX } else { self.settings.slots }
+    }
+
+    /// Agents in this Mac's Rex that no launch of any control plane holds:
+    /// what a person started by hand. They take slots too (§10.6's Offer).
+    pub fn unmanaged_agents(&self, panes: &[super::observe::PaneView]) -> Result<u32> {
+        let managed: std::collections::BTreeSet<String> = self.read(|t| Ok(super::open_launches(t)?.into_iter().filter_map(|l| l.block().map(str::to_string)).collect()))?;
+        Ok(panes.iter().filter(|p| !managed.contains(&p.block) && !self.partition.contains(&p.block) && p.is_agent()).count() as u32)
     }
 
     /// What this worker can do (§3.6): its Rex, the exec-gated activation

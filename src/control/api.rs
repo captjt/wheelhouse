@@ -221,6 +221,16 @@ async fn runs_submit(State(shared): State<Shared>, Extension(d): Extension<Arc<d
         Ok(r) => r,
         Err(e) => return error(e),
     };
+    // S9 (§11): a run for a docket this hub doesn't write is the Studio's,
+    // when this Mac's worker serves one: sent there with its request ID. A
+    // request this hub took already is its own, and replays here; one sent
+    // there before goes there again, or, the Studio not reached, is never
+    // started here (M2-B r1, N6).
+    match super::forward::route(&shared, Some(req.request_id), true, &req.spec.target, req.spec.placement.as_ref()) {
+        super::forward::Route::Here => {}
+        super::forward::Route::There(s) => return super::forward::submit(&shared, &s, req).await,
+        super::forward::Route::Refuse(e) => return error(e),
+    }
     let sh = shared.clone();
     let res = tokio::task::spawn_blocking(move || d.submit(&sh, req).map_err(Box::new)).await;
     match res {
@@ -301,9 +311,35 @@ async fn runs_one(State(shared): State<Shared>, Path(run): Path<String>) -> Resp
         view(c, id)
     });
     match res {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => error(as_api(e)),
+        Ok(v) => {
+            // An alias both hubs gave (a docket whose pen moved between them)
+            // is asked about, never guessed (M2-B r1, N6).
+            if let Some(refused) = two_runs(&shared, &run, v.run.run).await {
+                return error(refused);
+            }
+            Json(v).into_response()
+        }
+        Err(e) => {
+            let e = as_api(e);
+            match (e.code, super::forward::studio(&shared)) {
+                // S9: any run this hub doesn't have is the Studio's to show.
+                (ErrorCode::NotFound, Some(s)) => super::forward::run_call(&s, reqwest::Method::GET, &format!("/api/v1/runs/{}", crate::enc(&run)), None).await,
+                _ => error(e),
+            }
+        }
     }
+}
+
+/// When `name` is an alias and the Studio has a run by it too: the refusal
+/// that asks which one is meant (M2-B r1, N6). Asked only for an alias, and
+/// only while this Mac's worker serves a Studio.
+async fn two_runs(shared: &Shared, name: &str, here: RunId) -> Option<ApiError> {
+    if !name.contains('/') {
+        return None;
+    }
+    let s = super::forward::studio(shared)?;
+    let there = super::forward::also_there(&s, name).await?;
+    (there != here.hex()).then(|| super::forward::two_runs(&s, name.trim(), &here.hex(), &there))
 }
 
 /// A run with its attempts and what's allowed now.
@@ -352,7 +388,21 @@ async fn runs_list(State(shared): State<Shared>, Query(q): Query<ListQ>) -> Resp
     let docket = q.docket.as_deref().map(|d| d.trim().to_ascii_uppercase()).filter(|d| !d.is_empty());
     let res = read(&shared, |c| list(c, docket.as_deref(), status, limit, after));
     match res {
-        Ok((runs, next)) => Json(json!({ "runs": runs, "next": next })).into_response(),
+        Ok((runs, next)) => {
+            let mut v = json!({ "runs": runs, "next": next });
+            // S9: the runs other control planes placed on this Mac, from its
+            // worker's journal, labeled with their control plane's name. On
+            // the first page of the live ones, for no docket in particular.
+            if after.is_none() && docket.is_none() && status != "ended" {
+                let w = shared.lock().runs.worker.clone();
+                match w.map(|w| w.elsewhere()) {
+                    Some(Ok(e)) if !e.is_empty() => v["elsewhere"] = json!(e),
+                    Some(Err(e)) => say!("runs: the worker's journal didn't read for the runs placed here: {e:#}"),
+                    _ => {}
+                }
+            }
+            Json(v).into_response()
+        }
         Err(e) => error(as_api(e)),
     }
 }
@@ -485,6 +535,26 @@ impl CommandBody {
 /// command ID with the same body answers its first bytes again, with
 /// `x-wh-replayed` (§9.1).
 async fn runs_command(State(shared): State<Shared>, Extension(d): Extension<Arc<dyn Dispatch>>, Path(run): Path<String>, body: Bytes) -> Response {
+    // S9: a command for a run this hub doesn't have goes to the Studio, as
+    // it was sent (`wh run cancel` and the rest).
+    if let Some(s) = super::forward::studio(&shared) {
+        let here = read(&shared, |c| {
+            let id = find_run(c, &run)?;
+            cs::run(c, id)?.ok_or_else(|| refused(ErrorCode::NotFound, format!("There's no run {run}.")))
+        })
+        .map_err(as_api);
+        match here {
+            Err(e) if e.code == ErrorCode::NotFound => {
+                return super::forward::run_call(&s, reqwest::Method::POST, &format!("/api/v1/runs/{}/commands", crate::enc(&run)), Some(body.to_vec())).await;
+            }
+            Ok(r) => {
+                if let Some(refused) = two_runs(&shared, &run, r.run_id).await {
+                    return error(refused);
+                }
+            }
+            Err(_) => {}
+        }
+    }
     let cmd: CommandBody = match serde_json::from_slice(&body) {
         Ok(c) => c,
         Err(e) => return error(api_error(ErrorCode::Malformed, format!("That isn't a run command: {e}."))),

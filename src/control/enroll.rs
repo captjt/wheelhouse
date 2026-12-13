@@ -524,6 +524,16 @@ pub fn enroll(shared: &Shared, req: &Enroll) -> std::result::Result<Enrolled, No
             }
         };
         c.execute("UPDATE exec_invites SET used_at = ?2, used_by = ?3 WHERE invite_id = ?1", params![invite, at, worker.hex()])?;
+        // §11, S10: the Rex it drives is recorded now, so this hub's host
+        // follower keeps off it and a basic start on it is refused, before
+        // its first Register. One another worker holds stays theirs: the
+        // Register's duplicate check judges it (I06).
+        for r in req.capabilities.iter().flat_map(|c| c.runtimes.iter()).filter(|r| !r.instance.is_empty()) {
+            c.execute(
+                "INSERT INTO exec_runtimes (runtime, instance, worker_id, seen_at) VALUES ('rex', ?1, ?2, ?3) ON CONFLICT (runtime, instance) DO NOTHING",
+                params![r.instance, worker.hex(), at],
+            )?;
+        }
         audit(c, &format!("invite:{invite}"), "enroll", &cs::worker_principal(worker), Some(&format!("{label}, enrollment {enrollment}")), &at)?;
         let control = cs::control_id(c)?;
         let authority = cs::authority(c)?;
@@ -534,6 +544,8 @@ pub fn enroll(shared: &Shared, req: &Enroll) -> std::result::Result<Enrolled, No
         Ok(Err(e)) => return Err(e),
         Err(e) => return Err(NotEnrolled::Bad(unavailable("enrolling a worker", &e))),
     };
+    // The host follower looks again: an enrolled worker's Rex isn't its (§11).
+    core.link.foreign_changed.notify_one();
     drop(core);
     let mut e = Enrolled { control, authority, worker, enrollment, grant, control_key: key.keyid(), signature: String::new() };
     e.signature = sign_lines(&key, &e.signed_lines(&req.key, &req.code));
@@ -671,6 +683,11 @@ pub fn command(shared: &Shared, name: &str, cmd: &WorkerCommand) -> std::result:
                 let links = core.workers.clone();
                 core.runs.outbox.notify_waiters();
                 core.runs.wake();
+                // The host follower looks again: a revoked worker's Rex is a
+                // basic host once its attempts have ended (M2-B r1, S2).
+                if cmd.action == WorkerAction::Revoke {
+                    core.link.foreign_changed.notify_one();
+                }
                 drop(core);
                 if cmd.action == WorkerAction::Revoke {
                     links.forget(worker);

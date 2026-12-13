@@ -358,6 +358,13 @@ pub fn send_with(core: &mut Core, from: &Caller, to: &str, subject: Option<Strin
         if Some(&p.block_id) == from.block.as_ref() {
             bail!("that's your own pane");
         }
+        // A pane this Mac's worker runs for another control plane (the
+        // Studio's run, on the laptop) takes input only through that control
+        // plane: this hub never types into it (docs/fleet-v2.md §11, B6).
+        if let Some(h) = agents::served_elsewhere(core, &p.block_id) {
+            let name = agents::elsewhere_name(core, &h);
+            bail!("{} is {name}'s: its run's input goes through {name}. Send it there (wh send on {name}, or {name}'s app)", addr_of(core, p));
+        }
         (addr_of(core, p), Some(p.block_id.clone()))
     };
     if let Some(b) = &to_block {
@@ -744,6 +751,11 @@ fn plan(core: &Core, last: &std::collections::HashMap<String, (Option<String>, I
         let Some(block) = m.to_block.clone() else { continue };
         // Oldest first, one per pane per pass.
         if !seen.insert(block.clone()) {
+            continue;
+        }
+        // A pane this Mac's worker holds for another control plane is never
+        // typed into from here (B6): anything queued for it before stays queued.
+        if agents::served_elsewhere(core, &block).is_some() {
             continue;
         }
         // A pane that closed keeps its messages; `wh inbox` there finds none.
@@ -1280,6 +1292,43 @@ mod tests {
     fn queued_prompts_go_in_together_in_order() {
         assert_eq!(together(["Also run lint", "  ", "Then push it\n"].into_iter()), "Also run lint\n\nThen push it");
         assert_eq!(together(std::iter::empty()), "");
+    }
+
+    /// B6, §11 (M2-B r1, B1): this hub never types into a pane its worker
+    /// holds for another control plane. A message to it is refused, saying
+    /// whose it is; one queued for it before (by an older build) is never
+    /// delivered, while one for this hub's own agent still is.
+    #[test]
+    fn a_pane_held_for_another_control_plane_is_never_typed_into() {
+        use crate::runtime::Kind::Rex;
+        let mut core = test_core();
+        agent_in(&mut core, Rex, "wheelhouse", "block:r1", "planner");
+        agent_in(&mut core, Rex, "wheelhouse", "block:studio", "S-4");
+        let dir = crate::worker::journal::temp_dir("b1");
+        let w = crate::worker::Worker::open(
+            &dir.0.join("worker"),
+            crate::worker::Settings::new("/bin/wh".into(), dir.0.join("w.sock")),
+            std::sync::Arc::new(crate::worker::observe::Later::default()),
+            crate::worker::rex::RexAdapter::open(Default::default()),
+        )
+        .unwrap();
+        crate::worker::expose(&mut core, &w);
+        let me = caller(&core, None);
+        // Queued before the partition held it (an older build's message).
+        let old = send(&mut core, &me, "block:studio", None, "Queued before", vec![]).unwrap();
+        let held = crate::worker::partition::Held {
+            control: crate::execution::ids::ControlId(crate::worker::journal::random_id()),
+            attempt: crate::execution::ids::AttemptRef { run: crate::execution::ids::RunId(crate::worker::journal::random_id()), n: 1 },
+            remote: true,
+        };
+        w.partition.hold("block:studio", held);
+        for to in ["block:studio", "wheelhouse/S-4"] {
+            let e = send(&mut core, &me, to, None, "Typed in by the laptop", vec![]).unwrap_err().to_string();
+            assert!(e.contains("its run's input goes through"), "{to}: {e}");
+        }
+        send(&mut core, &me, "planner", None, "Still yours", vec![]).unwrap();
+        let due: Vec<String> = plan(&core, &Default::default()).into_iter().map(|d| d.2).collect();
+        assert_eq!(due, ["block:r1"], "message {} stays queued, never typed into the Studio's pane", old.id);
     }
 
     #[test]
