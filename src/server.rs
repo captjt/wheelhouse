@@ -228,7 +228,7 @@ pub async fn serve(shared: Shared) -> Result<()> {
 
 /// The tailnet listener answers only the Mac's own Tailscale user, as
 /// `tailscale serve` reports them. Nothing else is trusted there.
-async fn owner_only(State(shared): State<Shared>, mut req: Request, next: Next) -> Response {
+pub(crate) async fn owner_only(State(shared): State<Shared>, mut req: Request, next: Next) -> Response {
     // A worker's routes are signed by its enrolled key on every request
     // (docs/fleet-v2.md §10.1): a tagged node or a sandbox carries no
     // Tailscale login. The host-name check still applies (`guard`).

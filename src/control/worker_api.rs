@@ -142,7 +142,8 @@ pub fn authenticate(shared: &Shared, method: &Method, uri: &Uri, h: &HeaderMap, 
     if off.unsigned_abs() > WINDOW_MS as u64 {
         let mut e = unauthenticated(Refusal::Skew(off).to_string());
         e.message = format!("This worker's clock is {} the control plane's: more than 5 minutes. Set its clock, then it connects again.", skew_words(off));
-        e.retry_after_ms = None;
+        // Not a revocation: the worker waits, then tries again.
+        e.retry_after_ms = Some(60_000);
         return Err(e);
     }
     let path = uri.path_and_query().map(|p| p.as_str()).unwrap_or(uri.path()).to_string();
@@ -821,11 +822,15 @@ fn take(shared: &Shared, links: &Links, who: &Authed, principal: &str, req: &Exc
         mine.dedup_by_key(|e| e.seq);
         sorted.extend(mine);
     }
-    let b = admit::batch(&mut core, &who.principal(), &sorted)?;
-    // What came past a hole waits for it, at most 64 per stream.
+    let mut b = admit::batch(&mut core, &who.principal(), &sorted)?;
+    // What came past a hole waits for it, at most 64 per stream; the
+    // stream's cursor is answered as it is, never past the hole.
     for n in &b.need {
         let past: Vec<WireEvent> = sorted.iter().filter(|e| e.stream == n.stream && e.seq > n.from_seq).cloned().collect();
         links.hold(principal, &admit::stream_key(&n.stream), past);
+        if n.from_seq > 1 && !b.acks.iter().any(|a| a.stream == n.stream) {
+            b.acks.push(StreamCursor { stream: n.stream.clone(), seq: n.from_seq - 1 });
+        }
     }
     for t in &b.taken {
         if let Stream::Attempt { attempt } = t.stream {
@@ -989,4 +994,4 @@ pub fn boot_of(c: &rusqlite::Connection, w: WorkerId) -> Result<Option<BootId>> 
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

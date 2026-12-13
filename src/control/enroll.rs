@@ -728,12 +728,18 @@ fn release_duplicates(c: &Connection, revoked: WorkerId, at: &str) -> Result<()>
     Ok(())
 }
 
-/// The Rex installations a worker last said it drives (its capabilities).
+/// The Rex installations a worker last said it drives (its capabilities),
+/// and those `exec_runtimes` names it for.
 pub fn runtimes_of(c: &Connection, w: WorkerId) -> Result<BTreeSet<String>> {
+    let mut out = BTreeSet::new();
     let caps: Option<String> = c.query_row("SELECT capabilities FROM exec_workers WHERE worker_id = ?1", [w.hex()], |r| r.get(0)).optional()?.flatten();
-    let Some(caps) = caps else { return Ok(BTreeSet::new()) };
-    let v: Value = serde_json::from_str(&caps).context("a worker's capabilities")?;
-    Ok(v["runtimes"].as_array().into_iter().flatten().filter_map(|r| r["instance"].as_str()).filter(|i| !i.is_empty()).map(str::to_string).collect())
+    if let Some(caps) = caps {
+        let v: Value = serde_json::from_str(&caps).context("a worker's capabilities")?;
+        out.extend(v["runtimes"].as_array().into_iter().flatten().filter_map(|r| r["instance"].as_str()).filter(|i| !i.is_empty()).map(str::to_string));
+    }
+    let mut st = c.prepare("SELECT instance FROM exec_runtimes WHERE worker_id = ?1")?;
+    out.extend(st.query_map([w.hex()], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?);
+    Ok(out)
 }
 
 /// Read a code the owner pasted: a code, or nothing.
