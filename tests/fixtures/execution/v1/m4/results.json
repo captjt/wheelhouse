@@ -1,0 +1,142 @@
+{
+  "about": "M4: results (§26.6, §27.3). The claude reviewer hands in its draft, then a second version after a delta moved the head; the codex reviewer's attempt ends with no draft. The checker gets the admitted draft as inputs; the claude reviewer ends completed and the codex one exited, result_missing.",
+  "contents": {
+    "claude review.json v1": "{\"event\":\"COMMENT\",\"findings\":[{\"id\":\"B1\",\"severity\":\"blocking\",\"title\":\"Retries aren't bounded.\"}]}\n",
+    "claude report.md": "# Report\n\nOne blocking finding.\n",
+    "claude review.json v2": "{\"event\":\"COMMENT\",\"findings\":[]}\n"
+  },
+  "events": [
+    {
+      "stream": {
+        "kind": "attempt",
+        "attempt": {
+          "run": "b32cf326f93f2360f0eb63a6f7be0d67",
+          "n": 1
+        }
+      },
+      "bytes": "{\"type\":\"result_ready\",\"name\":\"draft\",\"version\":1,\"marker\":\"READY_TO_POST 2222222\",\"files\":[{\"path\":\".tmp/rounds/2/review.json\",\"digest\":\"sha256:5c2c39fba90ca9abae3be623ec01bc967dc1d078b37be4af06dc788b384f5e30\",\"bytes\":101},{\"path\":\".tmp/rounds/2/report.md\",\"digest\":\"sha256:a496aa129fb1e39da454a41cf8053df0ff6bada09b924b10c5c44c6630d9afd5\",\"bytes\":32}]}",
+      "digest": "sha256:251e4a334249918bbd3969a6ef78d1c0a7e4892e5967cb38dd9aa80834249e6a"
+    },
+    {
+      "stream": {
+        "kind": "attempt",
+        "attempt": {
+          "run": "b32cf326f93f2360f0eb63a6f7be0d67",
+          "n": 1
+        }
+      },
+      "bytes": "{\"type\":\"result_ready\",\"name\":\"draft\",\"version\":2,\"marker\":\"READY_TO_POST 5555555\",\"files\":[{\"path\":\".tmp/rounds/2/review.json\",\"digest\":\"sha256:63f434e181a3d7b14c52291ff025a05b8ece45d19f03a97756c884738e0020a9\",\"bytes\":34},{\"path\":\".tmp/rounds/2/report.md\",\"digest\":\"sha256:a496aa129fb1e39da454a41cf8053df0ff6bada09b924b10c5c44c6630d9afd5\",\"bytes\":32}]}",
+      "digest": "sha256:61d7ff781d2c08e6a3e00d4387970111470ede05d25ba0bb1422555b63852b4c"
+    }
+  ],
+  "exec_results": [
+    {
+      "run_id": "b32cf326f93f2360f0eb63a6f7be0d67",
+      "n": 1,
+      "name": "draft",
+      "version": 1,
+      "marker": "READY_TO_POST 2222222",
+      "files": [
+        {
+          "path": ".tmp/rounds/2/review.json",
+          "digest": "sha256:5c2c39fba90ca9abae3be623ec01bc967dc1d078b37be4af06dc788b384f5e30",
+          "bytes": 101
+        },
+        {
+          "path": ".tmp/rounds/2/report.md",
+          "digest": "sha256:a496aa129fb1e39da454a41cf8053df0ff6bada09b924b10c5c44c6630d9afd5",
+          "bytes": 32
+        }
+      ],
+      "bundle": null,
+      "disposition": "admitted"
+    },
+    {
+      "run_id": "b32cf326f93f2360f0eb63a6f7be0d67",
+      "n": 1,
+      "name": "draft",
+      "version": 2,
+      "marker": "READY_TO_POST 5555555",
+      "files": [
+        {
+          "path": ".tmp/rounds/2/review.json",
+          "digest": "sha256:63f434e181a3d7b14c52291ff025a05b8ece45d19f03a97756c884738e0020a9",
+          "bytes": 34
+        },
+        {
+          "path": ".tmp/rounds/2/report.md",
+          "digest": "sha256:a496aa129fb1e39da454a41cf8053df0ff6bada09b924b10c5c44c6630d9afd5",
+          "bytes": 32
+        }
+      ],
+      "bundle": null,
+      "disposition": "admitted"
+    }
+  ],
+  "ends": [
+    {
+      "run": "b32cf326f93f2360f0eb63a6f7be0d67",
+      "edge": "A19t",
+      "release": "the tracker saw the pane close after the post",
+      "required": [
+        "draft"
+      ],
+      "admitted": [
+        "draft"
+      ],
+      "outcome": "completed",
+      "reason": "pane_closed"
+    },
+    {
+      "run": "5c1adc0dc18fd6895320da48974f8b9d",
+      "edge": "A19",
+      "receipt_outcome": "exited",
+      "required": [
+        "draft"
+      ],
+      "admitted": [],
+      "outcome": "exited",
+      "reason": "result_missing",
+      "attention": {
+        "docket": "D-42",
+        "kind": "review",
+        "run": "5c1adc0dc18fd6895320da48974f8b9d",
+        "text": "codex ended without a draft: retry it, or check with the drafts there are"
+      }
+    }
+  ],
+  "checker_prepare": {
+    "type": "prepare",
+    "body": {
+      "offer": "c41dbe8455bdc1cbb71188552fb2f23f",
+      "attempt": {
+        "run": "96edf436a782529c24f24c92a2f6082f",
+        "n": 1
+      },
+      "source": {
+        "kind": "local_clone",
+        "repo": "acme/api"
+      },
+      "inputs": [
+        {
+          "digest": "sha256:63f434e181a3d7b14c52291ff025a05b8ece45d19f03a97756c884738e0020a9",
+          "bytes": 34,
+          "name": "claude-review.json",
+          "purpose": "draft"
+        },
+        {
+          "digest": "sha256:a496aa129fb1e39da454a41cf8053df0ff6bada09b924b10c5c44c6630d9afd5",
+          "bytes": 32,
+          "name": "claude-report.md",
+          "purpose": "draft"
+        }
+      ],
+      "lease_ms": 120000
+    },
+    "lands_at": [
+      ".tmp/inputs/draft/claude-review.json",
+      ".tmp/inputs/draft/claude-report.md"
+    ],
+    "note": "The delta moved the round head to 5555555 (§26.8), so the checker runs at it and gets the admitted version whose marker names it (v2), never v1."
+  }
+}

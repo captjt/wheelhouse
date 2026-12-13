@@ -1,0 +1,355 @@
+{
+  "about": "M3, on the Studio: A3w (§18.8, §27.1). An auto run offered to the laptop, which then stops reporting, is withdrawn after 120 s (no Bind was ever issued, so nothing was created), requeued without counting, and placed on the Studio. When the laptop comes back, its Register verdict for the old offer is void, and the Reserved it journaled before sleeping is refused. A run pinned to the laptop keeps its offer.",
+  "given": {
+    "stale_after_ms": 30000,
+    "withdraw_after_ms": 120000,
+    "workers": [
+      {
+        "worker": "5f0c2a9be1d84f7aa0c3e6d1b2f49a77",
+        "label": "studio",
+        "kind": "embedded"
+      },
+      {
+        "worker": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+        "label": "mbp",
+        "kind": "host"
+      }
+    ],
+    "run": {
+      "run": "942234f00aa9918b2a35da71fa2c382b",
+      "alias": "S-70/r1",
+      "spec": {
+        "v": 1,
+        "target": {
+          "kind": "docket",
+          "docket": "S-70"
+        },
+        "role": {
+          "kind": "agent"
+        },
+        "agent": {
+          "app": "claude-code"
+        },
+        "workspace": {
+          "kind": "git",
+          "repo": "acme/web",
+          "head": "3333333333333333333333333333333333333333",
+          "mode": "isolated"
+        },
+        "placement": {
+          "mode": "auto"
+        },
+        "resources": {
+          "slots": 1
+        },
+        "priority": "interactive"
+      },
+      "requeues": 0
+    }
+  },
+  "steps": [
+    {
+      "at_ms": 0,
+      "what": "A1: auto places it on mbp (studio was full then)",
+      "attempt": {
+        "attempt": {
+          "run": "942234f00aa9918b2a35da71fa2c382b",
+          "n": 1
+        },
+        "kind": "remote",
+        "phase": "offered",
+        "worker": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+        "offer_id": "49a711a2f346ca9af4ad9c55d976fb24"
+      },
+      "allocations": [
+        {
+          "class": "slot:a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+          "amount": 1,
+          "state": "provisional"
+        },
+        {
+          "class": "permit:claude",
+          "amount": 1,
+          "state": "provisional"
+        }
+      ],
+      "outbox": [
+        {
+          "principal": "worker:a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+          "cmd_seq": 17,
+          "lane": "run",
+          "run_id": "942234f00aa9918b2a35da71fa2c382b",
+          "n": 1,
+          "body": {
+            "type": "offer",
+            "body": {
+              "offer": "49a711a2f346ca9af4ad9c55d976fb24",
+              "attempt": {
+                "run": "942234f00aa9918b2a35da71fa2c382b",
+                "n": 1
+              },
+              "spec_digest": "sha256:1b22d2bc82b1a4750a37db87087009118a0cdf47a4d73e5775f154b37d28f015",
+              "docket": "S-70",
+              "role": {
+                "kind": "agent"
+              },
+              "agent": {
+                "app": "claude-code"
+              },
+              "workspace": {
+                "kind": "git",
+                "repo": "acme/web",
+                "head": "3333333333333333333333333333333333333333",
+                "mode": "isolated"
+              },
+              "workspace_key": "git:acme/web:isolated:942234f00aa9918b2a35da71fa2c382b.1",
+              "resources": {
+                "slots": 1
+              },
+              "ttl_ms": 30000
+            }
+          }
+        }
+      ]
+    },
+    {
+      "at_ms": 5000,
+      "what": "mbp's last exchange; it journals Reserved (seq 1) but its lid closes before the next exchange",
+      "worker_journal": {
+        "wj_reservations": [
+          {
+            "offer_id": "49a711a2f346ca9af4ad9c55d976fb24",
+            "state": "held"
+          }
+        ],
+        "wj_events": [
+          {
+            "stream": "attempt:942234f00aa9918b2a35da71fa2c382b.1",
+            "seq": 1,
+            "bytes": "{\"type\":\"reserved\",\"offer\":\"49a711a2f346ca9af4ad9c55d976fb24\",\"workspace\":\"git:acme/web:isolated:942234f00aa9918b2a35da71fa2c382b.1\"}",
+            "digest": "sha256:e1a4c8cc080c21550f995243902eb83a980d11f225ba7858dc63f16381a15a76",
+            "acked": 0
+          }
+        ]
+      }
+    },
+    {
+      "at_ms": 35000,
+      "what": "mbp is unreachable: 30 s with no exchange",
+      "observation": {
+        "quality": "unreachable",
+        "since": "2026-12-13T10:00:35.000Z"
+      }
+    },
+    {
+      "at_ms": 155000,
+      "what": "drive: 120 s unreachable, no Bind issued, not a pin: A3w",
+      "step": {
+        "attempt": {
+          "phase": "offered",
+          "prior": null,
+          "kind": "remote"
+        },
+        "event": "withdraw",
+        "actor": "scheduler",
+        "result": {
+          "edge": "A3w",
+          "to": "ended"
+        }
+      },
+      "attempt": {
+        "attempt": {
+          "run": "942234f00aa9918b2a35da71fa2c382b",
+          "n": 1
+        },
+        "phase": "ended",
+        "outcome": "not_started",
+        "end_reason": "withdrawn"
+      },
+      "allocations": [
+        {
+          "class": "slot:a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+          "amount": 1,
+          "state": "released"
+        },
+        {
+          "class": "permit:claude",
+          "amount": 1,
+          "state": "released"
+        }
+      ],
+      "outbox": [
+        {
+          "principal": "worker:a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+          "cmd_seq": 18,
+          "lane": "run",
+          "run_id": "942234f00aa9918b2a35da71fa2c382b",
+          "n": 1,
+          "body": {
+            "type": "release_offer",
+            "body": {
+              "offer": "49a711a2f346ca9af4ad9c55d976fb24",
+              "attempt": {
+                "run": "942234f00aa9918b2a35da71fa2c382b",
+                "n": 1
+              }
+            }
+          }
+        }
+      ],
+      "run_step": {
+        "run": {
+          "status": "placing",
+          "desired": "run",
+          "outcome": null
+        },
+        "event": {
+          "attempt_ended": {
+            "outcome": "not_started",
+            "retryable": true,
+            "requeues": 0
+          }
+        },
+        "result": {
+          "edge": "R4",
+          "to": "queued"
+        }
+      },
+      "run": {
+        "status": "queued",
+        "requeues": 0,
+        "queue": {
+          "code": "withdrawn",
+          "text": "Waiting · taken back from mbp, which stopped reporting"
+        }
+      },
+      "record": []
+    },
+    {
+      "at_ms": 155000,
+      "what": "the same pass places it on studio (a slot freed meanwhile)",
+      "attempt": {
+        "attempt": {
+          "run": "942234f00aa9918b2a35da71fa2c382b",
+          "n": 2
+        },
+        "kind": "embedded",
+        "phase": "offered",
+        "worker": "5f0c2a9be1d84f7aa0c3e6d1b2f49a77",
+        "offer_id": "f61c0cc681e2bb0ffd078a0175ede561"
+      },
+      "run": {
+        "status": "placing",
+        "current_n": 2,
+        "requeues": 0
+      }
+    },
+    {
+      "at_ms": 600000,
+      "what": "mbp opens its lid and registers; its inventory still holds the reservation for offer 1",
+      "register_inventory_reservations": [
+        {
+          "offer": "49a711a2f346ca9af4ad9c55d976fb24",
+          "attempt": {
+            "run": "942234f00aa9918b2a35da71fa2c382b",
+            "n": 1
+          },
+          "state": "held"
+        }
+      ],
+      "welcome_resume": [
+        {
+          "attempt": {
+            "run": "942234f00aa9918b2a35da71fa2c382b",
+            "n": 1
+          },
+          "verdict": "void"
+        }
+      ],
+      "commands": [
+        {
+          "cmd_seq": 18,
+          "type": "release_offer"
+        }
+      ],
+      "worker_after": {
+        "wj_reservations": [
+          {
+            "offer_id": "49a711a2f346ca9af4ad9c55d976fb24",
+            "state": "void"
+          }
+        ]
+      }
+    },
+    {
+      "at_ms": 600500,
+      "what": "mbp's unacked Reserved arrives; the attempt is Ended, so it's refused and the cursor moves past it",
+      "event": {
+        "stream": {
+          "kind": "attempt",
+          "attempt": {
+            "run": "942234f00aa9918b2a35da71fa2c382b",
+            "n": 1
+          }
+        },
+        "seq": 1,
+        "bytes": "{\"type\":\"reserved\",\"offer\":\"49a711a2f346ca9af4ad9c55d976fb24\",\"workspace\":\"git:acme/web:isolated:942234f00aa9918b2a35da71fa2c382b.1\"}",
+        "digest": "sha256:e1a4c8cc080c21550f995243902eb83a980d11f225ba7858dc63f16381a15a76"
+      },
+      "step": {
+        "attempt": {
+          "phase": "ended",
+          "prior": null,
+          "kind": "remote"
+        },
+        "event": "reserved",
+        "actor": "worker",
+        "result": {
+          "refused": "no_edge"
+        }
+      },
+      "exec_events": {
+        "disposition": "refused",
+        "reason": "no_edge"
+      },
+      "ack": {
+        "stream": {
+          "kind": "attempt",
+          "attempt": {
+            "run": "942234f00aa9918b2a35da71fa2c382b",
+            "n": 1
+          }
+        },
+        "seq": 1
+      }
+    }
+  ],
+  "pinned": {
+    "about": "S-71/r1 is pinned to mbp: its offer stays when mbp goes quiet, and it starts when mbp comes back.",
+    "run": "0162fd2a37e243b2243b05f2f709624a",
+    "placement": {
+      "mode": "pin",
+      "worker": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3"
+    },
+    "at_ms": 155000,
+    "attempt": {
+      "attempt": {
+        "run": "0162fd2a37e243b2243b05f2f709624a",
+        "n": 1
+      },
+      "phase": "offered",
+      "worker": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+      "offer_id": "f15668b0268a1dee19ea88fc45892d58",
+      "observation": {
+        "quality": "unreachable",
+        "since": "2026-12-13T10:00:35.000Z"
+      }
+    },
+    "withdrawn": false,
+    "why": "A3w is checked first against the placement: a pin to the attempt's own worker waits for it.",
+    "explanation": {
+      "stage": "preparation",
+      "text": "Offered to mbp, which isn't reporting: it starts when mbp is back"
+    }
+  }
+}

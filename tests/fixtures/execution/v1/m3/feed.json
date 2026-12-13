@@ -1,0 +1,403 @@
+{
+  "about": "M3, on the Studio: the change feed (§21). A snapshot in two pages from cursor 1342; a changes page where run D-12/r2 changed twice (sent once, at its last row) and a worker was revoked (a removal); an empty long poll; and 410 for a cursor below the floor and for another epoch. The epoch and floor are meta exec.changes_epoch and exec.changes_floor.",
+  "given": {
+    "epoch": "3f9a2c4e5b6d7081",
+    "floor": 1200,
+    "max_seq_at_snapshot": 1342
+  },
+  "snapshot": [
+    {
+      "request": {
+        "method": "GET",
+        "path": "/api/v1/snapshot?limit=2"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "cursor": "c1.3f9a2c4e5b6d7081.1342",
+          "items": [
+            {
+              "seq": 0,
+              "subject": {
+                "kind": "run",
+                "run": "d3a8b6676c7f581c469403bd19b45747"
+              },
+              "op": "upsert",
+              "revision": 3,
+              "object": {
+                "run": "d3a8b6676c7f581c469403bd19b45747",
+                "alias": "D-12/r2",
+                "docket": "D-12",
+                "role": {
+                  "kind": "agent"
+                },
+                "spec_digest": "sha256:a4b08cf76bb7ac6416ee804bd00fe495fb8f5f01e58cab76627b818a7361949d",
+                "desired": "run",
+                "status": "running",
+                "revision": 3,
+                "current": 1,
+                "project": "folder:/Users/you/git/api",
+                "priority": "interactive",
+                "created_at": "2026-12-13T09:58:00.000Z",
+                "updated_at": "2026-12-13T09:59:30.000Z",
+                "permitted": [
+                  "cancel"
+                ]
+              }
+            },
+            {
+              "seq": 0,
+              "subject": {
+                "kind": "worker",
+                "worker": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3"
+              },
+              "op": "upsert",
+              "revision": 6,
+              "object": {
+                "worker": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+                "label": "mbp",
+                "kind": "host",
+                "state": "active",
+                "enrollment": 1,
+                "revision": 6,
+                "observation": {
+                  "quality": "current",
+                  "age_ms": 1200
+                },
+                "capacity": {
+                  "slots_free": 3,
+                  "slots_total": 4,
+                  "unmanaged_agents": 0,
+                  "disk_free_mb": 30000,
+                  "draining": false
+                },
+                "charged": 1,
+                "slots": 4,
+                "capabilities": null,
+                "grant": {
+                  "revision": 1,
+                  "projects": [
+                    "acme/*"
+                  ],
+                  "roles": [
+                    "agent",
+                    "reviewer"
+                  ],
+                  "pools": [
+                    "mac"
+                  ],
+                  "max_slots": 4,
+                  "trust": "owner"
+                },
+                "pools": [
+                  "mac"
+                ],
+                "runtimes": [
+                  {
+                    "instance": "0e9d6c1f-4a3b-4a52-9c85-2f6d3f6f2f10",
+                    "boot": "7d7e9aca-9a92-41b1-b849-418e76d8f84b",
+                    "backend": "api",
+                    "coverage": {
+                      "coverage": "complete"
+                    },
+                    "quarantined": false
+                  }
+                ],
+                "link": {
+                  "connection": 3,
+                  "session_age_ms": 120000,
+                  "minor": 0,
+                  "features": [
+                    "activation.exec_gate"
+                  ],
+                  "commands_pending": 0,
+                  "events_held": 0,
+                  "streams_stopped": 0,
+                  "inventory_rev": 41,
+                  "last_register_at": "2026-12-13T09:58:00.000Z"
+                },
+                "attempts": [],
+                "quarantine": null,
+                "last_seen_at": "2026-12-13T10:00:01.000Z"
+              }
+            }
+          ],
+          "page": "p1.3f9a2c4e5b6d7081.1342.worker.a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "path": "/api/v1/snapshot?limit=2&page=p1.3f9a2c4e5b6d7081.1342.worker.a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "cursor": "c1.3f9a2c4e5b6d7081.1342",
+          "items": [
+            {
+              "seq": 0,
+              "subject": {
+                "kind": "pool",
+                "pool": "mac"
+              },
+              "op": "upsert",
+              "revision": 1,
+              "object": {
+                "name": "mac",
+                "kind": "host",
+                "projects": [],
+                "roles": [],
+                "members": [
+                  {
+                    "worker": "5f0c2a9be1d84f7aa0c3e6d1b2f49a77",
+                    "label": "studio",
+                    "state": "active"
+                  },
+                  {
+                    "worker": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+                    "label": "mbp",
+                    "state": "active"
+                  }
+                ],
+                "revision": 1
+              }
+            },
+            {
+              "seq": 0,
+              "subject": {
+                "kind": "docket",
+                "docket": "D-12"
+              },
+              "op": "upsert",
+              "revision": 907,
+              "object": {
+                "docket": "D-12",
+                "head": 907,
+                "status": "in_progress"
+              }
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "exec_changes_after": [
+    {
+      "seq": 1343,
+      "subject": "run:d3a8b6676c7f581c469403bd19b45747",
+      "revision": 4,
+      "op": "upsert",
+      "docket": "D-12"
+    },
+    {
+      "seq": 1344,
+      "subject": "worker:a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+      "revision": 7,
+      "op": "upsert",
+      "docket": null
+    },
+    {
+      "seq": 1345,
+      "subject": "run:d3a8b6676c7f581c469403bd19b45747",
+      "revision": 5,
+      "op": "upsert",
+      "docket": "D-12"
+    },
+    {
+      "seq": 1346,
+      "subject": "worker:c3d4e5f6a7b8493a8b1c2d3e4f5a6b7c",
+      "revision": 3,
+      "op": "remove",
+      "docket": null
+    }
+  ],
+  "changes": [
+    {
+      "request": {
+        "method": "GET",
+        "path": "/api/v1/changes?cursor=c1.3f9a2c4e5b6d7081.1342&limit=500&wait_ms=25000"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "changes": [
+            {
+              "seq": 1344,
+              "subject": {
+                "kind": "worker",
+                "worker": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3"
+              },
+              "op": "upsert",
+              "revision": 7,
+              "object": {
+                "worker": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+                "label": "mbp",
+                "kind": "host",
+                "state": "draining",
+                "enrollment": 1,
+                "revision": 7,
+                "observation": {
+                  "quality": "current",
+                  "age_ms": 800
+                },
+                "capacity": {
+                  "slots_free": 3,
+                  "slots_total": 4,
+                  "unmanaged_agents": 0,
+                  "disk_free_mb": 30000,
+                  "draining": false
+                },
+                "charged": 1,
+                "slots": 4,
+                "capabilities": null,
+                "grant": {
+                  "revision": 1,
+                  "projects": [
+                    "acme/*"
+                  ],
+                  "roles": [
+                    "agent",
+                    "reviewer"
+                  ],
+                  "pools": [
+                    "mac"
+                  ],
+                  "max_slots": 4,
+                  "trust": "owner"
+                },
+                "pools": [
+                  "mac"
+                ],
+                "runtimes": [
+                  {
+                    "instance": "0e9d6c1f-4a3b-4a52-9c85-2f6d3f6f2f10",
+                    "boot": "7d7e9aca-9a92-41b1-b849-418e76d8f84b",
+                    "backend": "api",
+                    "coverage": {
+                      "coverage": "complete"
+                    },
+                    "quarantined": false
+                  }
+                ],
+                "link": {
+                  "connection": 3,
+                  "session_age_ms": 120000,
+                  "minor": 0,
+                  "features": [
+                    "activation.exec_gate"
+                  ],
+                  "commands_pending": 0,
+                  "events_held": 0,
+                  "streams_stopped": 0,
+                  "inventory_rev": 41,
+                  "last_register_at": "2026-12-13T09:58:00.000Z"
+                },
+                "attempts": [],
+                "quarantine": null,
+                "last_seen_at": "2026-12-13T10:00:01.000Z"
+              }
+            },
+            {
+              "seq": 1345,
+              "subject": {
+                "kind": "run",
+                "run": "d3a8b6676c7f581c469403bd19b45747"
+              },
+              "op": "upsert",
+              "revision": 5,
+              "object": {
+                "run": "d3a8b6676c7f581c469403bd19b45747",
+                "alias": "D-12/r2",
+                "docket": "D-12",
+                "role": {
+                  "kind": "agent"
+                },
+                "spec_digest": "sha256:a4b08cf76bb7ac6416ee804bd00fe495fb8f5f01e58cab76627b818a7361949d",
+                "desired": "run",
+                "status": "stopping",
+                "revision": 5,
+                "current": 1,
+                "project": "folder:/Users/you/git/api",
+                "priority": "interactive",
+                "created_at": "2026-12-13T09:58:00.000Z",
+                "updated_at": "2026-12-13T10:01:10.000Z",
+                "permitted": [
+                  "cancel"
+                ]
+              }
+            },
+            {
+              "seq": 1346,
+              "subject": {
+                "kind": "worker",
+                "worker": "c3d4e5f6a7b8493a8b1c2d3e4f5a6b7c"
+              },
+              "op": "remove",
+              "revision": 3
+            }
+          ],
+          "next": "c1.3f9a2c4e5b6d7081.1346",
+          "more": false
+        }
+      },
+      "note": "Row 1343 is collapsed into 1345: one change per subject per page, at its last row, with the object as it is now."
+    },
+    {
+      "request": {
+        "method": "GET",
+        "path": "/api/v1/changes?cursor=c1.3f9a2c4e5b6d7081.1346&wait_ms=25000"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "changes": [],
+          "next": "c1.3f9a2c4e5b6d7081.1346",
+          "more": false
+        }
+      },
+      "note": "Nothing after 1346 for 25 s: an empty page."
+    },
+    {
+      "request": {
+        "method": "GET",
+        "path": "/api/v1/changes?cursor=c1.3f9a2c4e5b6d7081.1100"
+      },
+      "response": {
+        "status": 410,
+        "body": {
+          "error": {
+            "code": "cursor_expired",
+            "message": "That cursor is older than the changes Wheelhouse keeps. Take a fresh snapshot.",
+            "retry": "never",
+            "correlation": "0c41d2aa"
+          }
+        }
+      },
+      "note": "1100 is below the floor (1200)."
+    },
+    {
+      "request": {
+        "method": "GET",
+        "path": "/api/v1/changes?cursor=c1.0000000000000001.1345"
+      },
+      "response": {
+        "status": 410,
+        "body": {
+          "error": {
+            "code": "cursor_expired",
+            "message": "That cursor is from before this hub was restored. Take a fresh snapshot.",
+            "retry": "never",
+            "correlation": "7e02b915"
+          }
+        }
+      },
+      "note": "Another epoch: the store was restored since."
+    }
+  ],
+  "hint": {
+    "type": "changes",
+    "seq": 1346
+  }
+}

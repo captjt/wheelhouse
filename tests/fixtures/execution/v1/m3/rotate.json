@@ -1,0 +1,169 @@
+{
+  "about": "M3: rotating the laptop's key by invite (§19.4). The invite names the live worker mbp; wh worker rotate proves continuity with the old key; the control plane swaps the key, raises the enrollment, and keeps the attempt's phase until the new enrollment registers.",
+  "keys": {
+    "old": "ed25519:29acbae141bccaf0b22e1a94d34d0bc7361e526d0bfe12c89794bc9322966dd7",
+    "new": "ed25519:174553b456dddfc6908ecab1c101fe6ab21e2baa0617795b7d43a63482993fd5",
+    "control": "ed25519:ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+    "seeds": "old: bytes 32..63 (the laptop, as wire/); new: bytes 96..127; control: 32 bytes of 7. Test only."
+  },
+  "invite": {
+    "request": {
+      "method": "POST",
+      "path": "/api/v1/workers/invites",
+      "body": {
+        "label": "mbp",
+        "kind": "host",
+        "rotate": true
+      }
+    },
+    "response": {
+      "status": 201,
+      "body": {
+        "invite": "6850f5f46a9a458a6e4c5803183195e4",
+        "code": "whinv1_ERERERERERERERERERERERERERERERERERERERERERE.fe812c12f3ab4ce6ac5db69ac352f906",
+        "expires_at": "2026-12-13T10:15:00.000Z",
+        "control": {
+          "id": "c9f0f895fb98ab9159f51fd0297e236d",
+          "fingerprint": "fe812c12f3ab4ce6ac5db69ac352f906",
+          "endpoint": "https://studio.example.ts.net:7500"
+        },
+        "rotates": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3"
+      }
+    },
+    "exec_invites": {
+      "invite_id": "6850f5f46a9a458a6e4c5803183195e4",
+      "code_hash": "f539d5fc0db34b5a7f6136d0933237b2d5acc982650a93a3638f8e0755789f6f",
+      "kind": "host",
+      "label": "mbp",
+      "rotates": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+      "used_at": null
+    }
+  },
+  "enroll": {
+    "prior_signed_lines": "wh-rotate/v1\nc9f0f895fb98ab9159f51fd0297e236d\na3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3\n1\ned25519:174553b456dddfc6908ecab1c101fe6ab21e2baa0617795b7d43a63482993fd5\nb5ea7321e31bb37f70d6883b81bb32a5e14628c33a45864b02641cc25e3ed829",
+    "request": {
+      "method": "POST",
+      "path": "/worker/v1/enroll",
+      "body": {
+        "v": 1,
+        "code": "whinv1_ERERERERERERERERERERERERERERERERERERERERERE.fe812c12f3ab4ce6ac5db69ac352f906",
+        "kind": "host",
+        "key": "ed25519:174553b456dddfc6908ecab1c101fe6ab21e2baa0617795b7d43a63482993fd5",
+        "label": "mbp",
+        "prior": {
+          "worker": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+          "enrollment": 1,
+          "sig": "k+HyWA4FkOSlGszS+lZ11F0mDUGAmRVkZziJzeEeF0Nmxw6KKmM5z+rFmxH96itKK8xUReUPT0jzi4z3dLz4Cw=="
+        }
+      }
+    },
+    "response": {
+      "status": 200,
+      "body": {
+        "control": "c9f0f895fb98ab9159f51fd0297e236d",
+        "authority": 1,
+        "worker": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+        "enrollment": 2,
+        "grant": {
+          "revision": 1,
+          "projects": [
+            "captjt/*"
+          ],
+          "roles": [
+            "agent",
+            "reviewer"
+          ],
+          "max_slots": 4,
+          "trust": "owner"
+        },
+        "control_key": "ed25519:ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+        "signature": "3fd4yevJk0uhWhX6LSMxfSsQll3f24ILTrisfNVD+l0PlHqlflpCRhtveo2oi+XIMCiXbJKJs0/dWg6oF8FcDw=="
+      }
+    },
+    "enrolled_signed_lines": "wh-enrolled/v1\nc9f0f895fb98ab9159f51fd0297e236d\n1\na3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3\n2\ned25519:174553b456dddfc6908ecab1c101fe6ab21e2baa0617795b7d43a63482993fd5\nb5ea7321e31bb37f70d6883b81bb32a5e14628c33a45864b02641cc25e3ed829"
+  },
+  "exec_workers": {
+    "before": {
+      "worker_id": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+      "key": "ed25519:29acbae141bccaf0b22e1a94d34d0bc7361e526d0bfe12c89794bc9322966dd7",
+      "enrollment": 1,
+      "connection": 3,
+      "state": "active"
+    },
+    "after": {
+      "worker_id": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+      "key": "ed25519:174553b456dddfc6908ecab1c101fe6ab21e2baa0617795b7d43a63482993fd5",
+      "enrollment": 2,
+      "connection": 0,
+      "session_id": null,
+      "state": "active"
+    }
+  },
+  "exec_audit": [
+    {
+      "principal": "owner",
+      "action": "invite",
+      "subject": "worker:a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+      "reason": "rotate"
+    },
+    {
+      "principal": "worker:a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+      "action": "rotate",
+      "subject": "worker:a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+      "reason": null
+    }
+  ],
+  "attempts": [
+    {
+      "attempt": {
+        "run": "4807490032634aa8bd19a8b06c2a2c2a",
+        "n": 1
+      },
+      "phase_before": "running",
+      "phase_after": "running",
+      "observation_after": {
+        "quality": "unknown",
+        "reason": "unreconciled"
+      },
+      "then": "the new enrollment's Register: verdict continue (A23 not needed: the phase never left Running)"
+    }
+  ],
+  "refused": [
+    {
+      "case": "prior signed by another key",
+      "status": 403,
+      "body": {
+        "error": {
+          "code": "forbidden",
+          "message": "That code can't be used.",
+          "retry": "never",
+          "correlation": "4d1a7b20"
+        }
+      }
+    },
+    {
+      "case": "a second rotation invite for mbp",
+      "status": 409,
+      "body": {
+        "error": {
+          "code": "label_taken",
+          "message": "mbp already has a rotation invite, until 10:15.",
+          "retry": "after_change",
+          "correlation": "83cc0e19"
+        }
+      }
+    },
+    {
+      "case": "rotate a revoked worker",
+      "status": 404,
+      "body": {
+        "error": {
+          "code": "not_found",
+          "message": "There's no live worker mbp to rotate: invite it again instead.",
+          "retry": "never",
+          "correlation": "a90f2d55"
+        }
+      }
+    }
+  ]
+}

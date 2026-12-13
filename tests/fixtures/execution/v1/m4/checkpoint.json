@@ -1,0 +1,206 @@
+{
+  "about": "M4: a Build's checkpoint (§26.5). The builder's attempt on mbp ended with a dirty file, a mode change and a deletion; the checkpoint is a bundle of base..tip plus each changed file's bytes, with what it leaves out listed. Its tree digest is worked out line by line. A restore on the Studio that matches is Prepared; one whose src/lib.rs differs is checkpoint_mismatch.",
+  "files_after_restore": [
+    {
+      "path": "README.md",
+      "mode": 33188,
+      "mode_octal": "100644",
+      "content": "# api\n",
+      "digest": "sha256:9038e328a47f981eb88244c71986da1de14f6d269663be79a76aa1a94e6eb587"
+    },
+    {
+      "path": "link",
+      "mode": 40960,
+      "mode_octal": "120000",
+      "content": "README.md",
+      "digest": "sha256:b335630551682c19a781afebcf4d07bf978fb1f8ac04c6bf87428ed5106870f5"
+    },
+    {
+      "path": "scripts/run.sh",
+      "mode": 33261,
+      "mode_octal": "100755",
+      "content": "#!/bin/sh\necho run\n",
+      "digest": "sha256:a4e0317eafab5cf1bc4a0041c7c8aeb6ece56fe72e7b2b3017a8a6574614cd35"
+    },
+    {
+      "path": "src/lib.rs",
+      "mode": 33188,
+      "mode_octal": "100644",
+      "content": "pub fn retry() -> u32 {\n    3\n}\n",
+      "digest": "sha256:81f1a8f4cd0e7e701118fe88baf82987e4bac300c3969f89638ae64fcf284e85"
+    }
+  ],
+  "tree_lines": "100644 9038e328a47f981eb88244c71986da1de14f6d269663be79a76aa1a94e6eb587 README.md\n120000 b335630551682c19a781afebcf4d07bf978fb1f8ac04c6bf87428ed5106870f5 link\n100755 a4e0317eafab5cf1bc4a0041c7c8aeb6ece56fe72e7b2b3017a8a6574614cd35 scripts/run.sh\n100644 81f1a8f4cd0e7e701118fe88baf82987e4bac300c3969f89638ae64fcf284e85 src/lib.rs\n",
+  "tree_input": "wh-tree/v1\n100644 9038e328a47f981eb88244c71986da1de14f6d269663be79a76aa1a94e6eb587 README.md\n120000 b335630551682c19a781afebcf4d07bf978fb1f8ac04c6bf87428ed5106870f5 link\n100755 a4e0317eafab5cf1bc4a0041c7c8aeb6ece56fe72e7b2b3017a8a6574614cd35 scripts/run.sh\n100644 81f1a8f4cd0e7e701118fe88baf82987e4bac300c3969f89638ae64fcf284e85 src/lib.rs\n",
+  "tree": "sha256:9573f6d1387941d4479b74c6287ec9c145d2f63593672fc50cc0f6b99b8d2d41",
+  "checkpoint": {
+    "v": 1,
+    "lineage": "build:D-40",
+    "generation": 1,
+    "repo": "acme/api",
+    "base": "1111111111111111111111111111111111111111",
+    "tip": "4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b",
+    "bundle": {
+      "digest": "sha256:e957755da2a016f07ace4035af2742b7f47db1aeaf7ccde26649cebf90b9d4dd",
+      "bytes": 69,
+      "base": "1111111111111111111111111111111111111111",
+      "refs": {
+        "refs/heads/wh/D-40": "4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b"
+      }
+    },
+    "dirty": [
+      {
+        "change": "delete",
+        "path": "docs/old.md"
+      },
+      {
+        "change": "write",
+        "path": "scripts/run.sh",
+        "mode": 33261,
+        "digest": "sha256:a4e0317eafab5cf1bc4a0041c7c8aeb6ece56fe72e7b2b3017a8a6574614cd35",
+        "bytes": 19
+      },
+      {
+        "change": "write",
+        "path": "src/lib.rs",
+        "mode": 33188,
+        "digest": "sha256:81f1a8f4cd0e7e701118fe88baf82987e4bac300c3969f89638ae64fcf284e85",
+        "bytes": 32
+      }
+    ],
+    "excluded": [
+      {
+        "path": "notes.txt",
+        "why": "untracked"
+      },
+      {
+        "path": "vendor/model.bin",
+        "why": "oversized"
+      }
+    ],
+    "tree": "sha256:9573f6d1387941d4479b74c6287ec9c145d2f63593672fc50cc0f6b99b8d2d41",
+    "creator": {
+      "run": "f94c9a505f809e136adb174d89c121f0",
+      "n": 1
+    },
+    "worker": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+    "at": "2026-12-13T11:20:00.000Z"
+  },
+  "checkpoint_bytes": "{\"v\":1,\"lineage\":\"build:D-40\",\"generation\":1,\"repo\":\"acme/api\",\"base\":\"1111111111111111111111111111111111111111\",\"tip\":\"4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b\",\"bundle\":{\"digest\":\"sha256:e957755da2a016f07ace4035af2742b7f47db1aeaf7ccde26649cebf90b9d4dd\",\"bytes\":69,\"base\":\"1111111111111111111111111111111111111111\",\"refs\":{\"refs/heads/wh/D-40\":\"4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b\"}},\"dirty\":[{\"change\":\"delete\",\"path\":\"docs/old.md\"},{\"change\":\"write\",\"path\":\"scripts/run.sh\",\"mode\":33261,\"digest\":\"sha256:a4e0317eafab5cf1bc4a0041c7c8aeb6ece56fe72e7b2b3017a8a6574614cd35\",\"bytes\":19},{\"change\":\"write\",\"path\":\"src/lib.rs\",\"mode\":33188,\"digest\":\"sha256:81f1a8f4cd0e7e701118fe88baf82987e4bac300c3969f89638ae64fcf284e85\",\"bytes\":32}],\"excluded\":[{\"path\":\"notes.txt\",\"why\":\"untracked\"},{\"path\":\"vendor/model.bin\",\"why\":\"oversized\"}],\"tree\":\"sha256:9573f6d1387941d4479b74c6287ec9c145d2f63593672fc50cc0f6b99b8d2d41\",\"creator\":{\"run\":\"f94c9a505f809e136adb174d89c121f0\",\"n\":1},\"worker\":\"a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3\",\"at\":\"2026-12-13T11:20:00.000Z\"}",
+  "checkpoint_digest": "sha256:90a6a25bb90e15992f3f7cbcc2c568a7303f38a10c29a3f3a0bf01b4363958c8",
+  "event": {
+    "stream": {
+      "kind": "attempt",
+      "attempt": {
+        "run": "f94c9a505f809e136adb174d89c121f0",
+        "n": 1
+      }
+    },
+    "body": {
+      "type": "checkpoint_ready",
+      "checkpoint": "sha256:90a6a25bb90e15992f3f7cbcc2c568a7303f38a10c29a3f3a0bf01b4363958c8"
+    }
+  },
+  "blobs": [
+    {
+      "digest": "sha256:e957755da2a016f07ace4035af2742b7f47db1aeaf7ccde26649cebf90b9d4dd",
+      "purpose": "return_bundle"
+    },
+    {
+      "digest": "sha256:90a6a25bb90e15992f3f7cbcc2c568a7303f38a10c29a3f3a0bf01b4363958c8",
+      "purpose": "checkpoint"
+    },
+    {
+      "digest": "sha256:a4e0317eafab5cf1bc4a0041c7c8aeb6ece56fe72e7b2b3017a8a6574614cd35",
+      "purpose": "checkpoint"
+    },
+    {
+      "digest": "sha256:81f1a8f4cd0e7e701118fe88baf82987e4bac300c3969f89638ae64fcf284e85",
+      "purpose": "checkpoint"
+    }
+  ],
+  "verified": {
+    "exec_checkpoints": {
+      "digest": "sha256:90a6a25bb90e15992f3f7cbcc2c568a7303f38a10c29a3f3a0bf01b4363958c8",
+      "lineage": "build:D-40",
+      "generation": 1,
+      "run_id": "f94c9a505f809e136adb174d89c121f0",
+      "n": 1,
+      "worker_id": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+      "tip": "4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b",
+      "tree": "sha256:9573f6d1387941d4479b74c6287ec9c145d2f63593672fc50cc0f6b99b8d2d41",
+      "state": "verified"
+    },
+    "exec_lineages": {
+      "lineage": "build:D-40",
+      "repo": "acme/api",
+      "docket": "D-40",
+      "worker_id": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+      "generation": 1,
+      "checkpoint": "sha256:90a6a25bb90e15992f3f7cbcc2c568a7303f38a10c29a3f3a0bf01b4363958c8",
+      "state": "live"
+    }
+  },
+  "move": {
+    "request": {
+      "method": "POST",
+      "path": "/api/v1/lineages/build:D-40/commands",
+      "body": {
+        "command_id": "be6095d2a9b050f2e5c9de05d7099fef",
+        "action": "move",
+        "to": "5f0c2a9be1d84f7aa0c3e6d1b2f49a77",
+        "expected_revision": 4,
+        "reason": "mbp is going away"
+      }
+    },
+    "exec_lineages_after": {
+      "worker_id": null,
+      "generation": 2,
+      "state": "moving"
+    },
+    "prepare": {
+      "type": "prepare",
+      "body": {
+        "offer": "503a36a5f1ec4faf54c1f7273c3e6592",
+        "attempt": {
+          "run": "7dc0679e35c0c81fbc52f038793f475a",
+          "n": 1
+        },
+        "source": {
+          "kind": "bundle",
+          "digest": "sha256:e957755da2a016f07ace4035af2742b7f47db1aeaf7ccde26649cebf90b9d4dd",
+          "bytes": 69,
+          "base": "1111111111111111111111111111111111111111",
+          "refs": {
+            "refs/heads/wh/D-40": "4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b"
+          }
+        },
+        "lease_ms": 120000,
+        "checkpoint": "sha256:90a6a25bb90e15992f3f7cbcc2c568a7303f38a10c29a3f3a0bf01b4363958c8"
+      }
+    }
+  },
+  "restored": {
+    "prepared": {
+      "type": "prepared",
+      "cwd": "/Users/you/.local/state/wheelhouse/worker/lineages/build:D-40",
+      "head": "4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b",
+      "tree": "sha256:9573f6d1387941d4479b74c6287ec9c145d2f63593672fc50cc0f6b99b8d2d41"
+    },
+    "a5": "head equals the checkpoint's tip and tree equals its tree: Starting"
+  },
+  "mismatch": {
+    "tree_lines": "100644 9038e328a47f981eb88244c71986da1de14f6d269663be79a76aa1a94e6eb587 README.md\n120000 b335630551682c19a781afebcf4d07bf978fb1f8ac04c6bf87428ed5106870f5 link\n100755 a4e0317eafab5cf1bc4a0041c7c8aeb6ece56fe72e7b2b3017a8a6574614cd35 scripts/run.sh\n100644 127f8cd4558be68def9738ca49ae7c33b984b8d33623b9eed9c9f38449832bf5 src/lib.rs\n",
+    "tree": "sha256:60d573a92d937c2b1f7cc7bd088b8166aedcb0d418b9c9e348faf58d1a8b69d9",
+    "answer": {
+      "type": "prepare_failed",
+      "reason": "checkpoint_mismatch",
+      "permanent": true,
+      "detail": "restored tree differs from the checkpoint's"
+    },
+    "exec_lineages_after": {
+      "state": "parked",
+      "reason": "checkpoint_mismatch"
+    }
+  }
+}

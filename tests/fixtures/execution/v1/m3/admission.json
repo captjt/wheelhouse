@@ -1,0 +1,116 @@
+{
+  "about": "M3: 429s (§20). Over the submitter's token bucket, over the fleet's queue cap, a 9th register at once; and a replay, which is never limited.",
+  "cases": [
+    {
+      "name": "bucket",
+      "given": {
+        "principal": "controller:review",
+        "tokens": 0,
+        "next_token_ms": 50,
+        "jitter_ms": 112
+      },
+      "request": {
+        "method": "POST",
+        "path": "/api/v1/runs",
+        "body_request_id": "6029fe570537de3c5d8c36888c560915"
+      },
+      "response": {
+        "status": 429,
+        "headers": {
+          "retry-after": "1"
+        },
+        "body": {
+          "error": {
+            "code": "admission_pressure",
+            "message": "Review is starting runs faster than Wheelhouse takes them: try again in a moment.",
+            "retry": "later",
+            "correlation": "91c0de4f",
+            "retry_after_ms": 162
+          }
+        }
+      }
+    },
+    {
+      "name": "queue",
+      "given": {
+        "queued": 1000,
+        "max_queued": 1000,
+        "jitter_ms": 412
+      },
+      "request": {
+        "method": "POST",
+        "path": "/api/v1/runs",
+        "body_request_id": "6029fe570537de3c5d8c36888c560915"
+      },
+      "response": {
+        "status": 429,
+        "headers": {
+          "retry-after": "6"
+        },
+        "body": {
+          "error": {
+            "code": "admission_pressure",
+            "message": "Wheelhouse has 1000 runs waiting: try again in a few seconds.",
+            "retry": "later",
+            "correlation": "5b1e09c2",
+            "retry_after_ms": 5412
+          }
+        }
+      }
+    },
+    {
+      "name": "register",
+      "given": {
+        "registers_running": 8,
+        "registers_waiting": 5,
+        "jitter_ms": 300
+      },
+      "request": {
+        "method": "POST",
+        "path": "/worker/v1/register"
+      },
+      "response": {
+        "status": 429,
+        "headers": {
+          "retry-after": "2",
+          "x-wh-control-sig": "<signed as V14e says>"
+        },
+        "body": {
+          "error": {
+            "code": "admission_pressure",
+            "message": "Eight workers are registering: try again shortly.",
+            "retry": "later",
+            "correlation": "2f8e6a10",
+            "retry_after_ms": 1550
+          }
+        }
+      },
+      "note": "retry_after_ms = min(2000, 250 × 5) + 300 of jitter."
+    },
+    {
+      "name": "replay",
+      "given": {
+        "queued": 1000,
+        "exec_requests": [
+          {
+            "principal": "owner",
+            "request_id": "d799ea38df6c4621924c0e6580551bf0"
+          }
+        ]
+      },
+      "request": {
+        "method": "POST",
+        "path": "/api/v1/runs",
+        "body_request_id": "d799ea38df6c4621924c0e6580551bf0"
+      },
+      "response": {
+        "status": 202,
+        "headers": {
+          "x-wh-replayed": "true"
+        },
+        "body": "<the stored body, byte for byte (api/replayed.json)>"
+      },
+      "note": "Checked before any limit: a replay answers its stored body."
+    }
+  ]
+}

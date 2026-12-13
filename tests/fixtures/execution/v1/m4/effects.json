@@ -1,0 +1,288 @@
+{
+  "about": "M4: the effect ledger (§25). (1) T15: a Build's push confirms; the publisher crashes after GitHub made the PR and before it wrote that down; at boot the PR effect is Unknown, its lookup finds the PR by its branch, and no second PR is made. (2) T14: a review posts but the reply is lost; the lookup finds it by its marker. (3) A lookup that fails stays Unknown; the next proves the reply absent and it's sent once more. (4) T20's provider half: the store is restored from before the push; at boot both effects are Unknown (restored), and their lookups find what GitHub has. fake-gh's writes.jsonl shows one push, one PR, one review, one reply.",
+  "payloads": [
+    {
+      "effect": "5ff69b3ad5bb7e468bc7b922752f60d2",
+      "bytes": "{\"kind\":\"push\",\"repo\":\"acme/api\",\"branch\":\"wh/D-40\",\"new\":\"4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b\",\"bundle\":\"sha256:e957755da2a016f07ace4035af2742b7f47db1aeaf7ccde26649cebf90b9d4dd\",\"rewrite\":false}",
+      "digest": "sha256:2bb2484edac4e28325659e2ea8dd7fc714c0e44899f10dff568ea97ffbf7c4ac"
+    },
+    {
+      "effect": "5f2af97c7f55e80de20289756831369b",
+      "bytes": "{\"kind\":\"pr_create\",\"repo\":\"acme/api\",\"base\":\"main\",\"branch\":\"wh/D-40\",\"head\":\"4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b\",\"title\":\"fix(pay): bound the retry\",\"body\":\"sha256:8879f558ba3c84df6e6ae07ad3b465c95f9750365fe347fe9676236f811dee5e\",\"draft\":false}",
+      "digest": "sha256:fec2b2151c6e1d02eb51d310fcd29a0f6ffa209a7bbb1cf0b454c0c9c0099986"
+    },
+    {
+      "effect": "196459b0f53b8ad2739bd3221600550f",
+      "bytes": "{\"kind\":\"review_post\",\"repo\":\"acme/api\",\"pr\":61,\"head\":\"2222222222222222222222222222222222222222\",\"marker\":\"round=2 head=2222222222222222222222222222222222222222\",\"review\":{\"event\":\"COMMENT\",\"commit_id\":\"2222222222222222222222222222222222222222\",\"body\":\"Two findings.\\n\\n<!-- pr-review round=2 head=2222222222222222222222222222222222222222 -->\",\"comments\":[]}}",
+      "digest": "sha256:af187ee942ff66696d4e7aa369b7275fec021531303d6b790f9eda9f1a330548"
+    },
+    {
+      "effect": "837c47bd6253613287f2887b83c31896",
+      "bytes": "{\"kind\":\"comment_reply\",\"repo\":\"acme/api\",\"pr\":61,\"reply_to\":9001,\"body\":\"Fixed in 4a5b6c7.\\n\\n<!-- wh-effect 837c47bd6253613287f2887b83c31896 -->\"}",
+      "digest": "sha256:951c3c958aba0a6671e5e55a6f4fcde09592f43eddd15c0da8c1ebf48e8f3023"
+    },
+    {
+      "name": "the PR body",
+      "bytes": "Adds a bounded retry.\n\nCloses #17",
+      "digest": "sha256:8879f558ba3c84df6e6ae07ad3b465c95f9750365fe347fe9676236f811dee5e"
+    }
+  ],
+  "t15": [
+    {
+      "step": "E1, E1",
+      "what": "open_pr proposes the push, then the PR with the push as its parent",
+      "rows": [
+        {
+          "effect_id": "5ff69b3ad5bb7e468bc7b922752f60d2",
+          "op_key": "build:D-40:open:push:wh/D-40:4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b",
+          "controller": "build",
+          "kind": "push",
+          "docket": "D-40",
+          "repo": "acme/api",
+          "payload": "sha256:2bb2484edac4e28325659e2ea8dd7fc714c0e44899f10dff568ea97ffbf7c4ac",
+          "state": "proposed",
+          "revision": 1
+        },
+        {
+          "effect_id": "5f2af97c7f55e80de20289756831369b",
+          "op_key": "build:D-40:open:pr:wh/D-40",
+          "controller": "build",
+          "kind": "pr_create",
+          "docket": "D-40",
+          "repo": "acme/api",
+          "payload": "sha256:fec2b2151c6e1d02eb51d310fcd29a0f6ffa209a7bbb1cf0b454c0c9c0099986",
+          "state": "proposed",
+          "parent": "5ff69b3ad5bb7e468bc7b922752f60d2",
+          "revision": 1
+        }
+      ]
+    },
+    {
+      "step": "E2, E2",
+      "what": "your answer at the open gate authorizes both",
+      "basis": {
+        "kind": "approval",
+        "entry": "sha256:66cf4f028caff07a6abc233a609db241d4c964ce761e61654663db93fbb27dd2",
+        "detail": "you approved opening the PR at 4a5b6c7"
+      }
+    },
+    {
+      "step": "E5",
+      "what": "preflight: ls-remote has no wh/D-40 (lease none holds); Sending committed before the push",
+      "effect": "5ff69b3ad5bb7e468bc7b922752f60d2",
+      "state": "sending",
+      "sends": 1,
+      "publisher": 3
+    },
+    {
+      "step": "E6",
+      "what": "pushed",
+      "effect": "5ff69b3ad5bb7e468bc7b922752f60d2",
+      "state": "confirmed",
+      "receipt": {
+        "kind": "pushed",
+        "branch": "wh/D-40",
+        "sha": "4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b"
+      }
+    },
+    {
+      "step": "E5",
+      "what": "the parent is Confirmed; preflight: gh pr list --head wh/D-40 is empty; Sending committed",
+      "effect": "5f2af97c7f55e80de20289756831369b",
+      "state": "sending",
+      "sends": 1,
+      "publisher": 3
+    },
+    {
+      "step": "crash",
+      "what": "WH_FAULT=publisher.sent: GitHub made #88; the process died before E6 committed",
+      "fake_gh_writes": [
+        {
+          "kind": "pr",
+          "number": 88,
+          "head": "wh/D-40"
+        }
+      ]
+    },
+    {
+      "step": "E8",
+      "what": "boot: publisher generation 4; every Sending row is Unknown",
+      "effect": "5f2af97c7f55e80de20289756831369b",
+      "state": "unknown",
+      "reason": "publisher_restarted"
+    },
+    {
+      "step": "E9",
+      "what": "lookup: gh pr list --repo acme/api --head wh/D-40 --state all",
+      "lookup_answer": [
+        {
+          "number": 88,
+          "url": "https://github.com/acme/api/pull/88",
+          "headRefOid": "4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b",
+          "state": "OPEN"
+        }
+      ],
+      "effect": "5f2af97c7f55e80de20289756831369b",
+      "state": "confirmed",
+      "receipt": {
+        "kind": "pr",
+        "number": 88,
+        "url": "https://github.com/acme/api/pull/88",
+        "reused": false
+      }
+    },
+    {
+      "step": "after",
+      "what": "build::on_effect writes pr_number 88 and the opened event; no second create",
+      "fake_gh_writes_total": {
+        "push": 1,
+        "pr": 1
+      }
+    }
+  ],
+  "t14_lost_reply": [
+    {
+      "step": "E1, E2",
+      "what": "post = auto: the checker's request, authorized by policy",
+      "row": {
+        "effect_id": "196459b0f53b8ad2739bd3221600550f",
+        "op_key": "review:acme/api#61:r2:post:2222222222222222222222222222222222222222:v1",
+        "controller": "review",
+        "kind": "review_post",
+        "docket": "D-42",
+        "repo": "acme/api",
+        "payload": "sha256:af187ee942ff66696d4e7aa369b7275fec021531303d6b790f9eda9f1a330548",
+        "state": "authorized",
+        "revision": 2
+      },
+      "basis": {
+        "kind": "policy",
+        "detail": "post = auto"
+      }
+    },
+    {
+      "step": "E5",
+      "what": "preflight: find_posted finds no review with the marker; the PR is open at the head",
+      "state": "sending"
+    },
+    {
+      "step": "E8",
+      "what": "GitHub posted it; the connection dropped before the answer",
+      "state": "unknown",
+      "reason": "lookup_needed",
+      "fake_gh_writes": [
+        {
+          "kind": "review",
+          "pr": 61,
+          "id": 5001
+        }
+      ]
+    },
+    {
+      "step": "E9",
+      "what": "lookup: find_posted(acme/api, 61, \"round=2 head=2222…\")",
+      "lookup_answer": {
+        "id": 5001,
+        "state": "COMMENTED",
+        "html_url": "https://github.com/acme/api/pull/61#pullrequestreview-5001"
+      },
+      "state": "confirmed",
+      "receipt": {
+        "kind": "review",
+        "id": 5001,
+        "url": "https://github.com/acme/api/pull/61#pullrequestreview-5001",
+        "state": "COMMENTED"
+      }
+    }
+  ],
+  "lookup_fails": [
+    {
+      "step": "E8",
+      "what": "the reply timed out",
+      "row": {
+        "effect_id": "837c47bd6253613287f2887b83c31896",
+        "op_key": "review:acme/api#61:r2:reply:9001:v1",
+        "controller": "review",
+        "kind": "comment_reply",
+        "docket": "D-42",
+        "repo": "acme/api",
+        "payload": "sha256:951c3c958aba0a6671e5e55a6f4fcde09592f43eddd15c0da8c1ebf48e8f3023",
+        "state": "unknown",
+        "parent": "196459b0f53b8ad2739bd3221600550f",
+        "reason": "lookup_needed",
+        "sends": 1
+      }
+    },
+    {
+      "step": "lookup",
+      "what": "GitHub answers 502 to the comments list: a failed lookup is not absence",
+      "state": "unknown",
+      "next_at_after_ms": 60000
+    },
+    {
+      "step": "E10",
+      "what": "the next lookup lists the PR's comments without the marker: proved absent; sends 1 < 3",
+      "state": "authorized"
+    },
+    {
+      "step": "E5, E6",
+      "what": "sent again; confirmed",
+      "state": "confirmed",
+      "sends": 2,
+      "receipt": {
+        "kind": "comment",
+        "id": 9002,
+        "url": "https://github.com/acme/api/pull/61#discussion_r9002"
+      }
+    }
+  ],
+  "t20_restore": [
+    {
+      "step": "backup",
+      "what": "the store is backed up with both effects Authorized, before the push"
+    },
+    {
+      "step": "sent after the backup",
+      "what": "the push and the PR went out (as in t15)"
+    },
+    {
+      "step": "restore",
+      "what": "restored into a new hub; exec.authority 1 → 2"
+    },
+    {
+      "step": "E13",
+      "what": "boot: exec.authority (2) differs from exec.publisher_authority (1): every row not terminal is Unknown",
+      "rows": [
+        {
+          "effect": "5ff69b3ad5bb7e468bc7b922752f60d2",
+          "state": "unknown",
+          "reason": "restored"
+        },
+        {
+          "effect": "5f2af97c7f55e80de20289756831369b",
+          "state": "unknown",
+          "reason": "restored"
+        }
+      ]
+    },
+    {
+      "step": "E9",
+      "what": "push: ls-remote shows wh/D-40 at the new tip",
+      "effect": "5ff69b3ad5bb7e468bc7b922752f60d2",
+      "state": "confirmed"
+    },
+    {
+      "step": "E9",
+      "what": "pr: gh pr list finds #88",
+      "effect": "5f2af97c7f55e80de20289756831369b",
+      "state": "confirmed"
+    },
+    {
+      "step": "after",
+      "fake_gh_writes_total": {
+        "push": 1,
+        "pr": 1
+      }
+    }
+  ]
+}

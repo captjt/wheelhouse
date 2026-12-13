@@ -1,0 +1,507 @@
+{
+  "about": "M3: fairness and aging over four passes (§18.6). Two workers of 2 slots, an interactive reserve of 1, no accounts. A noisy project queues 12 normal reviewers; a late interactive agent of another project arrives at 60 s and places in that pass; normal runs use one slot per worker until they have waited 10 min, then count as interactive and take the reserved slots. Computed from the rules.",
+  "given": {
+    "snapshot": {
+      "embedded": "5f0c2a9be1d84f7aa0c3e6d1b2f49a77",
+      "workers": [
+        {
+          "worker": "5f0c2a9be1d84f7aa0c3e6d1b2f49a77",
+          "label": "studio",
+          "kind": "embedded",
+          "state": "active",
+          "enrollment": 1,
+          "reachable": true,
+          "grant": {
+            "revision": 1,
+            "projects": [
+              "acme/*"
+            ],
+            "roles": [
+              "agent",
+              "reviewer",
+              "checker",
+              "builder",
+              "helper"
+            ],
+            "pools": [
+              "mac"
+            ],
+            "max_slots": 2,
+            "trust": "owner"
+          },
+          "caps": {
+            "os": "macos",
+            "arch": "aarch64",
+            "tools": [
+              "git"
+            ],
+            "agents": [
+              "claude-code"
+            ],
+            "modes": [
+              "isolated"
+            ],
+            "folder": true,
+            "local_clone": true,
+            "bundles": false,
+            "repos": [
+              "acme/noisy",
+              "acme/late"
+            ]
+          },
+          "minor": 0,
+          "slots": 2,
+          "charged": 0,
+          "unmanaged": 0,
+          "preparing": 0,
+          "disk_free_mb": 40000
+        },
+        {
+          "worker": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+          "label": "mbp",
+          "kind": "host",
+          "state": "active",
+          "enrollment": 1,
+          "reachable": true,
+          "grant": {
+            "revision": 1,
+            "projects": [
+              "acme/*"
+            ],
+            "roles": [
+              "agent",
+              "reviewer",
+              "checker",
+              "builder",
+              "helper"
+            ],
+            "pools": [
+              "mac"
+            ],
+            "max_slots": 2,
+            "trust": "owner"
+          },
+          "caps": {
+            "os": "macos",
+            "arch": "aarch64",
+            "tools": [
+              "git"
+            ],
+            "agents": [
+              "claude-code"
+            ],
+            "modes": [
+              "isolated"
+            ],
+            "folder": true,
+            "local_clone": true,
+            "bundles": false,
+            "repos": [
+              "acme/noisy",
+              "acme/late"
+            ]
+          },
+          "minor": 0,
+          "slots": 2,
+          "charged": 0,
+          "unmanaged": 0,
+          "preparing": 0,
+          "disk_free_mb": 40000
+        }
+      ],
+      "pools": [],
+      "host_pools": {},
+      "accounts": [],
+      "tuning": {
+        "interactive_reserve": 1,
+        "max_offers_per_pass": 64,
+        "max_preparing": 4,
+        "normal_ages_ms": 600000,
+        "background_ages_ms": 1800000,
+        "project_max_active": null,
+        "min_disk_mb": 2048
+      }
+    },
+    "tuning": {
+      "interactive_reserve": 1,
+      "max_offers_per_pass": 64,
+      "max_preparing": 4,
+      "normal_ages_ms": 600000,
+      "background_ages_ms": 1800000,
+      "project_max_active": null,
+      "min_disk_mb": 2048
+    },
+    "noisy": [
+      {
+        "alias": "D-80/r1",
+        "run": "29f07633a2c1515402038081c1e9e62a",
+        "queue_seq": 1
+      },
+      {
+        "alias": "D-80/r2",
+        "run": "a161e97b545fe543421b1b30c4e2649c",
+        "queue_seq": 2
+      },
+      {
+        "alias": "D-80/r3",
+        "run": "431ac9d4a23d371e810213006514eb82",
+        "queue_seq": 3
+      },
+      {
+        "alias": "D-80/r4",
+        "run": "b79b1d3f29e46a9afbeb7b32a0d2c27a",
+        "queue_seq": 4
+      },
+      {
+        "alias": "D-80/r5",
+        "run": "004f07f40a3660a0854129f6a84a85f5",
+        "queue_seq": 5
+      },
+      {
+        "alias": "D-80/r6",
+        "run": "eb2f6f0d7373d47b5638cd9e4f47c623",
+        "queue_seq": 6
+      },
+      {
+        "alias": "D-80/r7",
+        "run": "3de5408ba538b8b0e14537bcc73c7fec",
+        "queue_seq": 7
+      },
+      {
+        "alias": "D-80/r8",
+        "run": "ebebdd5a009be40d48e7db808fd5e120",
+        "queue_seq": 8
+      },
+      {
+        "alias": "D-80/r9",
+        "run": "e52e767c70392def2ec64eeff3909ac9",
+        "queue_seq": 9
+      },
+      {
+        "alias": "D-80/r10",
+        "run": "b970e18313625b7ece763adf7be776ef",
+        "queue_seq": 10
+      },
+      {
+        "alias": "D-80/r11",
+        "run": "892f7ca88a3063d09d5764913a3b18bb",
+        "queue_seq": 11
+      },
+      {
+        "alias": "D-80/r12",
+        "run": "e1cae66ea1250107658ca352e5fec317",
+        "queue_seq": 12
+      }
+    ],
+    "late": {
+      "alias": "D-81/r1",
+      "run": "ba18a31cfad1b5fc2edfc0868e67291d",
+      "queue_seq": 13,
+      "arrives_at_ms": 60000
+    }
+  },
+  "passes": [
+    {
+      "pass": 1,
+      "at_ms": 0,
+      "ended_before": [],
+      "arrived": null,
+      "effective": {
+        "D-80/r3": "normal",
+        "D-80/r4": "normal",
+        "D-80/r5": "normal",
+        "D-80/r6": "normal",
+        "D-80/r7": "normal",
+        "D-80/r8": "normal",
+        "D-80/r9": "normal",
+        "D-80/r10": "normal",
+        "D-80/r11": "normal",
+        "D-80/r12": "normal"
+      },
+      "offers": [
+        {
+          "alias": "D-80/r1",
+          "worker": "5f0c2a9be1d84f7aa0c3e6d1b2f49a77",
+          "label": "studio",
+          "rank": {
+            "affinity": 1,
+            "origin": false,
+            "free_permille": 500,
+            "tie": "8bde5539009007da"
+          },
+          "note": {
+            "codes": [
+              "repo_cached"
+            ],
+            "text": "This Mac · checkout here"
+          }
+        },
+        {
+          "alias": "D-80/r2",
+          "worker": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+          "label": "mbp",
+          "rank": {
+            "affinity": 1,
+            "origin": false,
+            "free_permille": 500,
+            "tie": "a6a51864e8563051"
+          },
+          "note": {
+            "codes": [
+              "only_worker",
+              "repo_cached"
+            ],
+            "text": "mbp · the only worker · checkout here"
+          }
+        }
+      ],
+      "waits": [
+        {
+          "alias": "D-80/r3",
+          "code": "interactive_reserve",
+          "text": "Waiting · studio's last free slot is kept for interactive work (this run counts as interactive in 10 min)"
+        },
+        {
+          "alias": "D-80/r4",
+          "code": "interactive_reserve",
+          "text": "Waiting · studio's last free slot is kept for interactive work (this run counts as interactive in 10 min)"
+        },
+        {
+          "alias": "D-80/r5",
+          "code": "interactive_reserve",
+          "text": "Waiting · mbp's last free slot is kept for interactive work (this run counts as interactive in 10 min)"
+        },
+        {
+          "more": 7
+        }
+      ],
+      "fair": {
+        "clock": 2,
+        "served": [
+          {
+            "project": "repo:acme/noisy",
+            "role": "reviewer",
+            "at": 2
+          }
+        ]
+      }
+    },
+    {
+      "pass": 2,
+      "at_ms": 60000,
+      "ended_before": [],
+      "arrived": "D-81/r1",
+      "effective": {
+        "D-80/r3": "normal",
+        "D-80/r4": "normal",
+        "D-80/r5": "normal",
+        "D-80/r6": "normal",
+        "D-80/r7": "normal",
+        "D-80/r8": "normal",
+        "D-80/r9": "normal",
+        "D-80/r10": "normal",
+        "D-80/r11": "normal",
+        "D-80/r12": "normal"
+      },
+      "offers": [
+        {
+          "alias": "D-81/r1",
+          "worker": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+          "label": "mbp",
+          "rank": {
+            "affinity": 1,
+            "origin": false,
+            "free_permille": 0,
+            "tie": "bcf103029f4b7c04"
+          },
+          "note": {
+            "codes": [
+              "repo_cached"
+            ],
+            "text": "mbp · checkout here"
+          }
+        }
+      ],
+      "waits": [
+        {
+          "alias": "D-80/r3",
+          "code": "interactive_reserve",
+          "text": "Waiting · studio's last free slot is kept for interactive work (this run counts as interactive in 9 min)"
+        },
+        {
+          "alias": "D-80/r4",
+          "code": "interactive_reserve",
+          "text": "Waiting · studio's last free slot is kept for interactive work (this run counts as interactive in 9 min)"
+        },
+        {
+          "alias": "D-80/r5",
+          "code": "interactive_reserve",
+          "text": "Waiting · mbp's last free slot is kept for interactive work (this run counts as interactive in 9 min)"
+        },
+        {
+          "more": 7
+        }
+      ],
+      "fair": {
+        "clock": 3,
+        "served": [
+          {
+            "project": "repo:acme/late",
+            "role": "agent",
+            "at": 3
+          },
+          {
+            "project": "repo:acme/noisy",
+            "role": "reviewer",
+            "at": 2
+          }
+        ]
+      }
+    },
+    {
+      "pass": 3,
+      "at_ms": 120000,
+      "ended_before": [
+        "D-80/r1"
+      ],
+      "arrived": null,
+      "effective": {
+        "D-80/r4": "normal",
+        "D-80/r5": "normal",
+        "D-80/r6": "normal",
+        "D-80/r7": "normal",
+        "D-80/r8": "normal",
+        "D-80/r9": "normal",
+        "D-80/r10": "normal",
+        "D-80/r11": "normal",
+        "D-80/r12": "normal"
+      },
+      "offers": [
+        {
+          "alias": "D-80/r3",
+          "worker": "5f0c2a9be1d84f7aa0c3e6d1b2f49a77",
+          "label": "studio",
+          "rank": {
+            "affinity": 1,
+            "origin": false,
+            "free_permille": 500,
+            "tie": "11fe3e06483a6fa6"
+          },
+          "note": {
+            "codes": [
+              "only_worker",
+              "repo_cached"
+            ],
+            "text": "This Mac · the only worker · checkout here"
+          }
+        }
+      ],
+      "waits": [
+        {
+          "alias": "D-80/r4",
+          "code": "interactive_reserve",
+          "text": "Waiting · studio's last free slot is kept for interactive work (this run counts as interactive in 8 min)"
+        },
+        {
+          "alias": "D-80/r5",
+          "code": "interactive_reserve",
+          "text": "Waiting · mbp's last free slot is kept for interactive work (this run counts as interactive in 8 min)"
+        },
+        {
+          "alias": "D-80/r6",
+          "code": "interactive_reserve",
+          "text": "Waiting · studio's last free slot is kept for interactive work (this run counts as interactive in 8 min)"
+        },
+        {
+          "more": 6
+        }
+      ],
+      "fair": {
+        "clock": 4,
+        "served": [
+          {
+            "project": "repo:acme/late",
+            "role": "agent",
+            "at": 3
+          },
+          {
+            "project": "repo:acme/noisy",
+            "role": "reviewer",
+            "at": 4
+          }
+        ]
+      }
+    },
+    {
+      "pass": 4,
+      "at_ms": 660000,
+      "ended_before": [],
+      "arrived": null,
+      "effective": {
+        "D-80/r5": "interactive",
+        "D-80/r6": "interactive",
+        "D-80/r7": "interactive",
+        "D-80/r8": "interactive",
+        "D-80/r9": "interactive",
+        "D-80/r10": "interactive",
+        "D-80/r11": "interactive",
+        "D-80/r12": "interactive"
+      },
+      "offers": [
+        {
+          "alias": "D-80/r4",
+          "worker": "5f0c2a9be1d84f7aa0c3e6d1b2f49a77",
+          "label": "studio",
+          "rank": {
+            "affinity": 1,
+            "origin": false,
+            "free_permille": 0,
+            "tie": "3371cc6007ee22c0"
+          },
+          "note": {
+            "codes": [
+              "only_worker",
+              "repo_cached"
+            ],
+            "text": "This Mac · the only worker · checkout here"
+          }
+        }
+      ],
+      "waits": [
+        {
+          "alias": "D-80/r5",
+          "code": "no_capacity",
+          "text": "Waiting · no free slot: mbp 2 of 2, studio 2 of 2"
+        },
+        {
+          "alias": "D-80/r6",
+          "code": "no_capacity",
+          "text": "Waiting · no free slot: studio 2 of 2, mbp 2 of 2"
+        },
+        {
+          "alias": "D-80/r7",
+          "code": "no_capacity",
+          "text": "Waiting · no free slot: mbp 2 of 2, studio 2 of 2"
+        },
+        {
+          "more": 5
+        }
+      ],
+      "fair": {
+        "clock": 5,
+        "served": [
+          {
+            "project": "repo:acme/late",
+            "role": "agent",
+            "at": 3
+          },
+          {
+            "project": "repo:acme/noisy",
+            "role": "reviewer",
+            "at": 5
+          }
+        ]
+      }
+    }
+  ]
+}

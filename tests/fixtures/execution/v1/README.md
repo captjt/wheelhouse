@@ -33,3 +33,9 @@ They sign nothing outside these files. The `api/` files are M1 on one Mac
 (`S-` dockets).
 
 A change to any file here needs a revision of `docs/fleet-v2.md` first.
+
+## M3 and M4
+
+`m3/` and `m4/` hold the shapes `docs/fleet-v2.md` §17 to §29 fix for M3 and
+M4. Each has its own README. They aren't decoded yet: M3-A and M4-A add their
+directories to the fixture test's walk (§29.1).
