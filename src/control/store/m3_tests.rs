@@ -651,3 +651,70 @@ fn every_live_run_keeps_its_queue_order_across_the_upgrade() {
     let next = put_run(c, &r, &now, "2026-12-13T09:00:00.000Z").unwrap();
     assert_eq!((next.queue_seq, next.queued_at.as_deref()), (Some(last + 1), Some("2026-12-13T09:00:00.000Z")), "after every place issued");
 }
+
+/// Review r1 item 5: a worker's label shows in its pools' `members` and in
+/// the runs whose live (or held) attempts it holds (`worker_label`), so a
+/// rename writes their rows too; a run whose attempt there ended doesn't
+/// get one. A binding's `instance` shows in its run, so it's watched.
+#[test]
+fn a_workers_rename_reaches_its_pools_and_its_runs() {
+    let s = store();
+    let c = s.conn();
+    exec(c, &format!("INSERT INTO exec_pools (name, generation, created_at, updated_at) VALUES ('mac', 1, '{AT}', '{AT}')"));
+    let w = wid(5);
+    host(c, w, "mbp", r#"{"revision":1,"roles":["agent"],"pools":["mac"],"max_slots":4,"trust":"owner"}"#);
+    for i in 1..=3u8 {
+        run_on(c, rid(i), &format!("D-{i}"), None).unwrap();
+        attempt_on(c, rid(i), 1, w, AttemptKind::Remote, AttemptPhase::Running, Some(&format!("folder:/{i}"))).unwrap();
+    }
+    exec(c, &format!("UPDATE exec_attempts SET phase = 'ended', outcome = 'exited' WHERE run_id = '{}'", rid(3).hex()));
+    exec(c, &format!("UPDATE exec_attempts SET phase = 'ended', outcome = 'superseded', held = 1 WHERE run_id = '{}'", rid(2).hex()));
+    let mut rows = writes(c, |c| exec(c, &format!("UPDATE exec_workers SET label = 'laptop' WHERE worker_id = '{}'", w.hex())));
+    assert_eq!(rows.remove(0).0, format!("worker:{w}"));
+    let mut subjects: Vec<String> = rows.into_iter().map(|r| r.0).collect();
+    subjects.sort();
+    let mut want = vec!["pool:mac".to_string(), format!("run:{}", rid(1)), format!("run:{}", rid(2))];
+    want.sort();
+    assert_eq!(subjects, want, "its pool, its live run and its held run; not the run that ended there");
+    assert_eq!(writes(c, |c| exec(c, &format!("UPDATE exec_workers SET label = 'laptop' WHERE worker_id = '{}'", w.hex()))), [], "the same label");
+
+    // A binding's instance.
+    let nb = NewBinding {
+        binding_id: BindingId(new_id()),
+        attempt: AttemptRef { run: rid(1), n: 1 },
+        generation: 1,
+        worker_id: w,
+        instance: "rex-1",
+        session: None,
+        window: None,
+        block: None,
+        label: "D-1",
+        agent_session: None,
+        activation: ActivationMode::Required,
+        correlation: Some(CorrelationId(new_id())),
+        state: BindingState::Pending,
+        at: AT,
+    };
+    insert_binding(c, &nb).unwrap();
+    let moved = writes(c, |c| exec(c, &format!("UPDATE exec_bindings SET instance = 'rex-2' WHERE binding_id = '{}'", nb.binding_id.hex())));
+    assert_eq!(moved, [up(&format!("run:{}", rid(1)), 1, Some("D-1"))]);
+}
+
+/// A store an earlier build migrated keeps no older text of a trigger: each
+/// is made again at every open (review r1, item 5's triggers).
+#[test]
+fn every_open_makes_the_triggers_as_this_build_has_them() {
+    let names: Vec<&str> = m3_triggers().iter().map(|(n, _)| *n).collect();
+    assert_eq!(names.len(), 16, "{names:?}");
+    assert!(m3_triggers().iter().all(|(_, st)| st.starts_with("CREATE TRIGGER IF NOT EXISTS ") && st.ends_with("END")));
+    let d = scratch("triggers-again");
+    let path = d.join("wheelhouse.db");
+    drop(crate::store::Store::open(&path).unwrap());
+    {
+        let c = Connection::open(&path).unwrap();
+        c.execute_batch("DROP TRIGGER exec_changes_binding; CREATE TRIGGER exec_changes_binding AFTER UPDATE OF state ON exec_bindings BEGIN SELECT 1; END;").unwrap();
+    }
+    let s = crate::store::Store::open(&path).unwrap();
+    let sql: String = s.conn().query_row("SELECT sql FROM sqlite_master WHERE name = 'exec_changes_binding'", [], |r| r.get(0)).unwrap();
+    assert!(sql.contains("OLD.instance IS NOT NEW.instance"), "{sql}");
+}

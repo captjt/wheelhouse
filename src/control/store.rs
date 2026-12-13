@@ -421,7 +421,9 @@ const M3_QUEUE_BACKFILL: &str = "UPDATE exec_runs SET queue_seq = rowid, queued_
 /// NEW.x`): a write of the same value, a heartbeat's `last_seen_at` or an
 /// observation's `obs_at`, writes no row. A worker's row that an attempt
 /// or an allocation writes is a removal once the worker is revoked, as the
-/// worker's own is. A grant that isn't JSON names no pool: it never stops
+/// worker's own is. A worker's rename reaches what shows its label: its
+/// pools' `members` and the runs whose live or held attempts it holds
+/// (`worker_label`, review r1 item 5). A grant that isn't JSON names no pool: it never stops
 /// a write to its worker. `exec_results`' trigger is M4's, with its table.
 pub const M3_TRIGGERS: &str = r"
 CREATE TRIGGER IF NOT EXISTS exec_changes_run_new AFTER INSERT ON exec_runs BEGIN
@@ -455,9 +457,9 @@ CREATE TRIGGER IF NOT EXISTS exec_changes_binding_new AFTER INSERT ON exec_bindi
   INSERT INTO exec_changes(subject, revision, op, docket, at)
   SELECT 'run:' || r.run_id, r.revision, 'upsert', r.docket, NEW.updated_at FROM exec_runs r WHERE r.run_id = NEW.run_id;
 END;
-CREATE TRIGGER IF NOT EXISTS exec_changes_binding AFTER UPDATE OF state, generation, session, window, block, label, agent_session ON exec_bindings
-  WHEN OLD.state IS NOT NEW.state OR OLD.generation IS NOT NEW.generation OR OLD.session IS NOT NEW.session OR OLD.window IS NOT NEW.window
-    OR OLD.block IS NOT NEW.block OR OLD.label IS NOT NEW.label OR OLD.agent_session IS NOT NEW.agent_session BEGIN
+CREATE TRIGGER IF NOT EXISTS exec_changes_binding AFTER UPDATE OF state, generation, instance, session, window, block, label, agent_session ON exec_bindings
+  WHEN OLD.state IS NOT NEW.state OR OLD.generation IS NOT NEW.generation OR OLD.instance IS NOT NEW.instance OR OLD.session IS NOT NEW.session
+    OR OLD.window IS NOT NEW.window OR OLD.block IS NOT NEW.block OR OLD.label IS NOT NEW.label OR OLD.agent_session IS NOT NEW.agent_session BEGIN
   INSERT INTO exec_changes(subject, revision, op, docket, at)
   SELECT 'run:' || r.run_id, r.revision, 'upsert', r.docket, NEW.updated_at FROM exec_runs r WHERE r.run_id = NEW.run_id;
 END;
@@ -494,7 +496,10 @@ CREATE TRIGGER IF NOT EXISTS exec_changes_worker AFTER UPDATE OF state, grant_js
   SELECT 'pool:' || p.name, p.revision, 'upsert', NULL, NEW.updated_at FROM exec_pools p
   WHERE p.name IN (SELECT value FROM json_each(CASE WHEN json_valid(NEW.grant_json) THEN NEW.grant_json ELSE '{}' END, '$.pools')
                    UNION SELECT value FROM json_each(CASE WHEN json_valid(OLD.grant_json) THEN OLD.grant_json ELSE '{}' END, '$.pools'))
-    AND (NEW.state IS NOT OLD.state OR NEW.grant_json IS NOT OLD.grant_json);
+    AND (NEW.state IS NOT OLD.state OR NEW.grant_json IS NOT OLD.grant_json OR NEW.label IS NOT OLD.label);
+  INSERT INTO exec_changes(subject, revision, op, docket, at)
+  SELECT DISTINCT 'run:' || r.run_id, r.revision, 'upsert', r.docket, NEW.updated_at FROM exec_runs r JOIN exec_attempts a ON a.run_id = r.run_id
+  WHERE a.worker_id = NEW.worker_id AND (a.phase <> 'ended' OR a.held = 1) AND NEW.label IS NOT OLD.label;
 END;
 
 CREATE TRIGGER IF NOT EXISTS exec_changes_provider_new AFTER INSERT ON exec_providers BEGIN
@@ -525,6 +530,22 @@ CREATE TRIGGER IF NOT EXISTS exec_changes_docket AFTER INSERT ON entries
   INSERT INTO exec_changes(subject, revision, op, docket, at) VALUES ('docket:' || NEW.docket, COALESCE(NEW.journal, NEW.seq), 'upsert', NEW.docket, NEW.at);
 END;
 ";
+
+/// `M3_TRIGGERS`, one `(name, statement)` each, in order: each statement
+/// from `CREATE TRIGGER` to its `END`.
+pub fn m3_triggers() -> Vec<(&'static str, &'static str)> {
+    const HEAD: &str = "CREATE TRIGGER IF NOT EXISTS ";
+    let mut out = Vec::new();
+    let mut rest = M3_TRIGGERS;
+    while let Some(at) = rest.find(HEAD) {
+        let from = &rest[at..];
+        let len = from.find("\nEND;").map_or(from.len(), |i| i + "\nEND".len());
+        let name = from[HEAD.len()..].split_whitespace().next().unwrap_or_default();
+        out.push((name, &from[..len]));
+        rest = &from[len..];
+    }
+    out
+}
 
 /// Meta keys M3 adds: the next run's place in the queue (§18.12), when this
 /// store took M3 (§18.5's replays), the feed's epoch (§21.5), the flag a
@@ -577,7 +598,10 @@ pub fn migrate_m3(c: &Connection, now: &str) -> Result<()> {
         tx.execute("INSERT OR REPLACE INTO meta (k, v) VALUES (?1, ?2)", params![META_QUEUE_SEQ, max.max(had).to_string()])?;
         tx.execute("INSERT OR IGNORE INTO meta (k, v) VALUES (?1, ?2)", params![META_M3_AT, now])?;
         tx.execute("INSERT OR IGNORE INTO meta (k, v) VALUES (?1, ?2)", params![META_CHANGES_EPOCH, new_epoch()])?;
-        tx.execute_batch(M3_TRIGGERS)?;
+        // Each made again at every open, so a store keeps no older text of one.
+        for (name, statement) in m3_triggers() {
+            tx.execute_batch(&format!("DROP TRIGGER IF EXISTS {name};\n{statement};"))?;
+        }
         if rebuild {
             for table in ["exec_attempts", "exec_bindings"] {
                 let bad: bool = tx.query_row(&format!("SELECT EXISTS (SELECT 1 FROM pragma_foreign_key_check('{table}'))"), [], |r| r.get(0))?;
