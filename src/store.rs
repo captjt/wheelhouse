@@ -184,6 +184,10 @@ pub struct Restored {
     pub epoch: String,
     pub authority: u64,
     pub instance: String,
+    /// Where the store it replaced was moved, with its write-ahead files.
+    pub before: std::path::PathBuf,
+    /// The control plane IDs, (the replaced store's, the copy's), when they differ.
+    pub control: Option<(String, String)>,
 }
 
 /// The most entries `insert_ordered_batch` takes at once: a workspace's
@@ -909,13 +913,19 @@ impl Store {
         self.changed.clone()
     }
 
-    /// `wh store restore` (§21.5): with the hub stopped, copy `backup` into
-    /// place at `db` (a consistent copy, its write-ahead log included), then
-    /// rotate it as the check at open would: a new feed epoch, a new store
-    /// instance in the store and the file beside it, and the authority
-    /// raised. What it did, for the CLI to say.
+    /// `wh store restore` (§21.5), with the hub stopped. Nothing live is
+    /// touched until the copy has passed: `backup` is copied beside the
+    /// store (a consistent copy, its write-ahead log included), checked (a
+    /// Wheelhouse store: `meta` and `entries`, and SQLite's `quick_check`),
+    /// and rotated as the check at open would (a new feed epoch, a new store
+    /// instance, the authority raised). Then the live store and its
+    /// write-ahead files move aside as `<db>.before-restore` (`.2`, `.3`, …
+    /// when one is there already), the copy takes its place, and the file
+    /// beside it names the copy's instance. What it did, for the CLI to say,
+    /// including whether the copy is another control plane's.
     #[allow(dead_code)] // `wh store restore` (M3-F) calls it.
     pub fn restore_from(backup: &Path, db: &Path) -> Result<Restored> {
+        use crate::control::store as cs;
         ensure!(backup.is_file(), "{} isn't a file", backup.display());
         if let (Ok(a), Ok(b)) = (backup.canonicalize(), db.canonicalize()) {
             ensure!(a != b, "{} is the store itself", backup.display());
@@ -923,27 +933,68 @@ impl Store {
         if let Some(dir) = db.parent() {
             std::fs::create_dir_all(dir)?;
         }
+        let control_of = |c: &Connection| -> Option<String> { c.query_row("SELECT v FROM meta WHERE k = ?1", [cs::META_CONTROL], |r| r.get(0)).optional().ok().flatten() };
+        let not_ours = |why: String| anyhow!("{} isn't a Wheelhouse store: {why}", backup.display());
+        // 1. The copy, beside the store, checked and rotated.
         let tmp = db.with_extension("restoring");
         let _ = std::fs::remove_file(&tmp);
-        {
-            let src = Connection::open_with_flags(backup, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX)
-                .with_context(|| format!("opening {}", backup.display()))?;
-            src.execute("VACUUM INTO ?1", [tmp.to_string_lossy()]).with_context(|| format!("copying {}", backup.display()))?;
-        }
-        for ext in ["db-wal", "db-shm"] {
-            let _ = std::fs::remove_file(db.with_extension(ext));
-        }
-        std::fs::rename(&tmp, db).with_context(|| format!("putting {} in place", db.display()))?;
-        let beside = db.parent().unwrap_or(Path::new(".")).join(crate::control::store::STORE_INSTANCE_FILE);
-        let rotated = {
-            let c = Connection::open(db)?;
-            crate::control::store::rotate_instance(&c, &beside)?
+        let copied = (|| -> Result<(String, String, u64, Option<String>)> {
+            {
+                let src = Connection::open_with_flags(backup, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX)
+                    .map_err(|e| not_ours(e.to_string()))?;
+                src.execute("VACUUM INTO ?1", [tmp.to_string_lossy()]).map_err(|e| not_ours(e.to_string()))?;
+            }
+            let c = Connection::open(&tmp)?;
+            let check: String = c.query_row("PRAGMA quick_check", [], |r| r.get(0)).map_err(|e| not_ours(e.to_string()))?;
+            ensure!(check == "ok", not_ours(format!("SQLite's check says {check}")));
+            for table in ["meta", "entries"] {
+                let has: bool = c.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)", [table], |r| r.get(0))?;
+                ensure!(has, not_ours(format!("it has no {table} table")));
+            }
+            let theirs = control_of(&c);
+            let (epoch, instance, authority) = cs::rotate_meta(&c)?;
+            Ok((epoch, instance, authority, theirs))
+        })();
+        let (epoch, instance, authority, theirs) = match copied {
+            Ok(x) => x,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
         };
+        // 2. The live store aside, whole, then the copy in its place.
+        let name = db.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "wheelhouse.db".into());
+        let dir = db.parent().unwrap_or(Path::new("."));
+        let mut before = dir.join(format!("{name}.before-restore"));
+        let mut n = 1;
+        while before.exists() {
+            n += 1;
+            before = dir.join(format!("{name}.before-restore.{n}"));
+        }
+        let ours = if db.exists() {
+            let live = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX).ok();
+            let ours = live.as_ref().and_then(control_of);
+            drop(live);
+            std::fs::rename(db, &before).with_context(|| format!("moving {} aside", db.display()))?;
+            for suffix in ["-wal", "-shm"] {
+                let from = dir.join(format!("{name}{suffix}"));
+                if from.exists() {
+                    std::fs::rename(&from, dir.join(format!("{}{suffix}", before.file_name().unwrap_or_default().to_string_lossy())))?;
+                }
+            }
+            ours
+        } else {
+            None
+        };
+        std::fs::rename(&tmp, db).with_context(|| format!("putting {} in place", db.display()))?;
+        cs::write_instance(&dir.join(cs::STORE_INSTANCE_FILE), &instance)?;
         // Migrated as any open migrates; the instance now matches.
-        let store = Store::open(db)?;
-        let crate::control::store::Instance::Rotated { epoch, authority } = rotated else { unreachable!("rotate_instance rotates") };
-        let instance = store.meta_get(crate::control::store::META_STORE_INSTANCE)?.unwrap_or_default();
-        Ok(Restored { epoch, authority, instance })
+        drop(Store::open(db)?);
+        let control = match (ours, theirs) {
+            (Some(a), Some(b)) if a != b => Some((a, b)),
+            _ => None,
+        };
+        Ok(Restored { epoch, authority, instance, before, control })
     }
 
     /// Read-only connections to the same database, to read without the

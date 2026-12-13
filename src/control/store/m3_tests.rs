@@ -490,3 +490,82 @@ fn a_copied_store_rotates_its_epoch_and_raises_its_authority() {
     assert_eq!(std::fs::read_to_string(&beside).unwrap().trim(), restored.instance);
     assert!(crate::store::Store::restore_from(&path, &path).is_err(), "never onto itself");
 }
+
+/// The live store's every table, as a list, and a meta value.
+fn tables_and(path: &std::path::Path, k: &str) -> (Vec<String>, Option<String>) {
+    let c = Connection::open(path).unwrap();
+    let mut st = c.prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").unwrap();
+    let tables = st.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    let v = c.query_row("SELECT v FROM meta WHERE k = ?1", [k], |r| r.get(0)).optional().unwrap();
+    (tables, v)
+}
+
+/// Review r1 item 1: `restore_from` checks the copy before anything is
+/// replaced. A SQLite file that isn't a Wheelhouse store, or a file that
+/// isn't SQLite, is refused, and the live store and its folder are as they
+/// were: no copy left, nothing moved aside.
+#[test]
+fn restore_from_refuses_what_isnt_a_store_and_leaves_the_live_one() {
+    let d = scratch("restore-wrong");
+    let path = d.join("wheelhouse.db");
+    {
+        let s = crate::store::Store::open(&path).unwrap();
+        s.conn().execute("INSERT OR REPLACE INTO meta (k, v) VALUES ('probe', 'live')", []).unwrap();
+    }
+    let before = tables_and(&path, "probe");
+    let files = |d: &crate::hub::TestDir| {
+        let mut v: Vec<String> = std::fs::read_dir(&d.0).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        v.sort();
+        v
+    };
+    let listed = files(&d);
+    let other = scratch("restore-wrong-src");
+    let notes = other.join("notes.db");
+    Connection::open(&notes).unwrap().execute_batch("CREATE TABLE notes (x TEXT); INSERT INTO notes VALUES ('hello');").unwrap();
+    let text = other.join("text.db");
+    std::fs::write(&text, "not a database at all").unwrap();
+    for wrong in [&notes, &text] {
+        let err = crate::store::Store::restore_from(wrong, &path).expect_err("refused");
+        assert!(format!("{err:#}").contains("isn't a Wheelhouse store"), "{err:#}");
+        assert_eq!(tables_and(&path, "probe"), before, "the live store is untouched");
+        assert_eq!(files(&d), listed, "nothing left beside it, nothing moved aside");
+    }
+}
+
+/// Review r1 item 1: a restore moves the live store aside (with its
+/// write-ahead files) before the checked copy takes its place, rotates the
+/// copy, and says when the copy is another control plane's.
+#[test]
+fn restore_from_moves_the_live_store_aside_and_says_whose_the_copy_is() {
+    let d = scratch("restore-aside");
+    let path = d.join("wheelhouse.db");
+    let live_control = {
+        let s = crate::store::Store::open(&path).unwrap();
+        s.conn().execute("INSERT OR REPLACE INTO meta (k, v) VALUES ('probe', 'live')", []).unwrap();
+        control_id(s.conn()).unwrap()
+    };
+    // A backup of another control plane's store.
+    let other = scratch("restore-aside-src");
+    let backup = other.join("backup.db");
+    let theirs = {
+        let s = crate::store::Store::open(&backup).unwrap();
+        s.conn().execute("INSERT OR REPLACE INTO meta (k, v) VALUES ('probe', 'backup')", []).unwrap();
+        control_id(s.conn()).unwrap()
+    };
+    assert_ne!(live_control, theirs);
+    let r = crate::store::Store::restore_from(&backup, &path).unwrap();
+    assert_eq!(tables_and(&path, "probe").1.as_deref(), Some("backup"), "the copy is in place");
+    let aside = d.join("wheelhouse.db.before-restore");
+    assert_eq!(r.before, aside);
+    assert_eq!(tables_and(&aside, "probe").1.as_deref(), Some("live"), "the live store, moved aside whole");
+    assert_eq!(r.control, Some((live_control.hex(), theirs.hex())), "another control plane's copy is said");
+    assert!(!d.join("wheelhouse.restoring").exists());
+    let s = crate::store::Store::open(&path).unwrap();
+    assert_eq!(s.meta_get(META_STORE_INSTANCE).unwrap(), Some(r.instance.clone()));
+    assert_eq!(std::fs::read_to_string(d.join(STORE_INSTANCE_FILE)).unwrap().trim(), r.instance);
+    drop(s);
+    // A second restore keeps the first one's aside, under a name of its own.
+    let r2 = crate::store::Store::restore_from(&backup, &path).unwrap();
+    assert_eq!(r2.before, d.join("wheelhouse.db.before-restore.2"));
+    assert!(aside.exists());
+}

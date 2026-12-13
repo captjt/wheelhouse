@@ -657,6 +657,17 @@ pub fn check_instance(c: &Connection, file: &std::path::Path) -> Result<Instance
 /// raised by one, in one transaction. `Store::restore_from` and the check
 /// at open both use it.
 pub fn rotate_instance(c: &Connection, file: &std::path::Path) -> Result<Instance> {
+    let (epoch, made, authority) = rotate_meta(c)?;
+    // After the store: a crash between the two rotates again at the next
+    // open, which is harmless.
+    write_instance(file, &made)?;
+    Ok(Instance::Rotated { epoch, authority })
+}
+
+/// The store's half of a rotation, in one transaction: a new feed epoch, a
+/// new store instance and the authority raised by one. What it wrote:
+/// (epoch, instance, authority). The file beside the store is the caller's.
+pub fn rotate_meta(c: &Connection) -> Result<(String, String, u64)> {
     let (epoch, made) = (new_epoch(), new_instance());
     let tx = c.unchecked_transaction()?;
     let authority = authority(&tx)? + 1;
@@ -664,10 +675,7 @@ pub fn rotate_instance(c: &Connection, file: &std::path::Path) -> Result<Instanc
         tx.execute("INSERT OR REPLACE INTO meta (k, v) VALUES (?1, ?2)", params![k, v])?;
     }
     tx.commit()?;
-    // After the store: a crash between the two rotates again at the next
-    // open, which is harmless.
-    write_instance(file, &made)?;
-    Ok(Instance::Rotated { epoch, authority })
+    Ok((epoch, made, authority))
 }
 
 fn new_instance() -> String {
@@ -675,7 +683,7 @@ fn new_instance() -> String {
 }
 
 /// Write the file whole or not at all.
-fn write_instance(file: &std::path::Path, v: &str) -> Result<()> {
+pub fn write_instance(file: &std::path::Path, v: &str) -> Result<()> {
     let tmp = file.with_extension("tmp");
     std::fs::write(&tmp, format!("{v}\n")).with_context(|| format!("writing {}", tmp.display()))?;
     std::fs::rename(&tmp, file).with_context(|| format!("writing {}", file.display()))?;
