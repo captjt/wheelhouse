@@ -1430,6 +1430,10 @@ fn serve() -> Result<()> {
         supervise("liveness", shared.clone(), control::liveness::run);
         // Each run's new revision as a `run` event (docs/fleet-v2.md §9.2).
         supervise("run events", shared.clone(), control::api::announce);
+        // Compacting the change feed and the event store, hourly (§21.5,
+        // §21.6). The feed's hint on /api/events (`changes::hints`) waits
+        // for the web and Mac apps to read it (M3-G, M3-H).
+        supervise("compaction", shared.clone(), control::compact::run);
         supervise("the tailnet", shared.clone(), tailnet::watch);
         supervise("Linear", shared.clone(), linear::follow);
         supervise("message delivery", shared.clone(), messages::deliver_loop);

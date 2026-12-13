@@ -142,6 +142,8 @@ pub fn router(shared: Shared) -> Router {
         .merge(crate::team::api::routes())
         .merge(crate::fleet::api::routes())
         .merge(crate::control::api::routes())
+        .merge(crate::control::changes::routes())
+        .merge(crate::control::pools::routes())
         .merge(crate::control::bindings::routes())
         .merge(crate::control::enroll::routes())
         .merge(crate::control::worker_api::routes(shared.clone()))
