@@ -86,6 +86,9 @@ fn studio() -> Shared {
             .unwrap();
         }
     }
+    // Its session, registered with this boot of the control plane.
+    let links = shared.lock().workers.clone();
+    links.new_session(WorkerId::parse(WORKER).unwrap(), SessionId(id(SESSION)));
     shared
 }
 

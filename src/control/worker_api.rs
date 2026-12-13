@@ -393,6 +393,9 @@ pub struct Inner {
     /// Workers found cloned: refused until an owner revokes them.
     cloned: Mutex<BTreeSet<WorkerId>>,
     waiters: Mutex<HashMap<String, Waiter>>,
+    /// The session each worker registered with this boot: one from before
+    /// a restart is over (M2-A r4).
+    sessions: Mutex<HashMap<WorkerId, SessionId>>,
     held: Mutex<HashMap<(String, String), BTreeMap<u64, WireEvent>>>,
     last: Mutex<HashMap<WorkerId, Instant>>,
     /// Workers whose attempts are marked unreachable now.
@@ -457,6 +460,7 @@ impl Default for Links {
             boots: Mutex::new(HashMap::new()),
             cloned: Mutex::new(BTreeSet::new()),
             waiters: Mutex::new(HashMap::new()),
+            sessions: Mutex::new(HashMap::new()),
             held: Mutex::new(HashMap::new()),
             last: Mutex::new(HashMap::new()),
             unreachable: Mutex::new(BTreeSet::new()),
@@ -541,8 +545,18 @@ impl Links {
         lock(&self.0.cloned).contains(&worker)
     }
 
+    /// Whether `session` is the one `worker` registered with on this boot of
+    /// the control plane. A restart ends every session: what this control
+    /// plane keeps in memory for one (held events, the last inventory, its
+    /// health) went with the boot, so the worker registers again, its
+    /// inventory in full (M2-A r4).
+    fn knows(&self, worker: WorkerId, session: SessionId) -> bool {
+        lock(&self.0.sessions).get(&worker) == Some(&session)
+    }
+
     /// An owner revoked `worker`: whatever was found of it is forgotten.
     pub fn forget(&self, worker: WorkerId) {
+        lock(&self.0.sessions).remove(&worker);
         lock(&self.0.cloned).remove(&worker);
         lock(&self.0.boots).retain(|(w, _), _| *w != worker);
         lock(&self.0.seen).remove(&worker);
@@ -574,7 +588,10 @@ impl Links {
     }
 
     /// A new session: whatever waits for the old one is answered.
-    fn new_session(&self, principal: &str) {
+    fn new_session(&self, worker: WorkerId, session: SessionId) {
+        lock(&self.0.sessions).insert(worker, session);
+        let principal = cs::worker_principal(worker);
+        let principal = principal.as_str();
         let gone = lock(&self.0.waiters).remove(principal);
         if let Some(w) = gone {
             w.notify.notify_waiters();
@@ -960,7 +977,7 @@ pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Resu
     core.runs.wake();
     core.live_changed();
     drop(core);
-    links.new_session(&cs::worker_principal(who.worker));
+    links.new_session(who.worker, session);
     links.seen_now(who.worker);
     lock(&links.0.unreachable).remove(&who.worker);
     links.took_inventory(who.worker, &r.inventory);
@@ -1294,6 +1311,9 @@ fn take(shared: &Shared, links: &Links, who: &Authed, principal: &str, req: &Exc
         .query_row("SELECT session_id, connection, state FROM exec_workers WHERE worker_id = ?1", [w.hex()], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?)))
         .optional()?;
     let h = &req.header;
+    if !links.knows(w, h.session) {
+        return Ok(None);
+    }
     if !now.is_some_and(|(s, conn, state)| s.as_deref() == Some(h.session.hex().as_str()) && conn as u64 == h.connection && state != "revoked") {
         return Ok(None);
     }

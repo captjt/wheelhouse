@@ -70,8 +70,11 @@ async fn r2_sec2_a_flood_slows_its_worker_only() {
     let evil = Caller::new(&shared, "evil", evil_key());
     let mine = pinned(&shared, evil.worker);
     let q = format!("/worker/v1/blobs/sha256:{}?attempt={}.{}", "0".repeat(64), mine.run, mine.n);
+    // Faster than its refill (RATE_PER_S) it's slowed once its burst is
+    // spent, however long that takes under load: bounded by requests sent,
+    // not by time.
     let mut slowed = None;
-    for i in 0..600 {
+    for i in 0..5000 {
         let (status, _, bytes) = send(&shared, evil.request("GET", &q, b"")).await;
         if status == StatusCode::TOO_MANY_REQUESTS {
             let e: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
@@ -80,7 +83,7 @@ async fn r2_sec2_a_flood_slows_its_worker_only() {
             break;
         }
     }
-    assert!(slowed.is_some(), "600 requests at once are never slowed");
+    assert!(slowed.is_some(), "5000 requests as fast as they go are never slowed");
     let w = register_http(&shared, &victim, BootId(cs::new_id()), "host-mbp").await;
     assert_eq!(w.header.connection, 1, "another worker's register goes through");
 }

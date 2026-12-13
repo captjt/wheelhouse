@@ -190,9 +190,18 @@ async fn r3_n6_a_429_writes_nothing() {
     let count = || -> i64 { shared.lock().store.conn().query_row("SELECT count(*) FROM fleet_seen", [], |r| r.get(0)).unwrap() };
     let before = count();
     let (mut ok, mut slow) = (0i64, 0i64);
-    for _ in 0..700 {
+    // Until it's been slowed 50 times: bounded by requests sent, not by
+    // time, so a loaded machine still gets there.
+    for _ in 0..5000 {
         let (s, _, _) = send(&shared, c.request("POST", "/worker/v1/exchange", &exchange_body(&w.header, 0, vec![], 0))).await;
-        if s == StatusCode::TOO_MANY_REQUESTS { slow += 1 } else { ok += 1 }
+        if s == StatusCode::TOO_MANY_REQUESTS {
+            slow += 1
+        } else {
+            ok += 1
+        }
+        if slow >= 50 {
+            break;
+        }
     }
     assert!(slow > 0, "never slowed");
     assert_eq!(count() - before, ok, "{ok} taken, {slow} slowed");

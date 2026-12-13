@@ -75,3 +75,30 @@ async fn r4_a_quiet_exchange_keeps_a_remote_attempt_current() {
     assert_eq!(status, StatusCode::OK);
     assert!(matches!(observation(), crate::execution::state::Observation::Current { .. }), "{:?}", observation());
 }
+
+/// A control plane's restart ends every session (M2-A r4): what it kept in
+/// memory for one (held events, the last inventory, its health) went with
+/// its boot. The old session's next exchange is a 401 that isn't final,
+/// signed; the worker registers again and goes on. This is what made
+/// `restarts_on_either_side_make_no_second_create` flaky: a cut that only
+/// closed an idle connection was retried by the client, and the worker
+/// went on in its old session, never registering again.
+#[tokio::test]
+async fn r4_a_restart_ends_every_session() {
+    let shared = hub();
+    let c = Caller::new(&shared, "mbp", laptop_key());
+    let w = register_http(&shared, &c, BootId(cs::new_id()), "host-mbp").await;
+    let (status, _, _) = send(&shared, c.request("POST", "/worker/v1/exchange", &exchange_body(&w.header, 0, vec![], 0))).await;
+    assert_eq!(status, StatusCode::OK);
+    // The restart: the store stays, the memory goes.
+    shared.lock().workers = Links::default();
+    let (status, h, bytes) = send(&shared, c.request("POST", "/worker/v1/exchange", &exchange_body(&w.header, 0, vec![], 0))).await;
+    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{v}");
+    assert!(v.get("refusal").is_none(), "not final: it registers again");
+    assert!(h.get("x-wh-control-sig").is_some(), "signed (V14e)");
+    let w2 = register_http(&shared, &c, BootId(cs::new_id()), "host-mbp").await;
+    assert_eq!(w2.header.connection, w.header.connection + 1);
+    let (status, _, _) = send(&shared, c.request("POST", "/worker/v1/exchange", &exchange_body(&w2.header, 0, vec![], 0))).await;
+    assert_eq!(status, StatusCode::OK);
+}
