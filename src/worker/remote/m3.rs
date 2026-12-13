@@ -336,3 +336,165 @@ async fn r1_an_offer_outside_the_grant_is_declined_through_apply_never_permanent
     assert_eq!((declined["reason"].as_str(), declined["permanent"].as_bool()), (Some("grant_role"), Some(false)), "{declined}");
     assert_eq!(ev.iter().filter(|e| e["type"] == "reserved").count(), 1, "the agent's is reserved: {ev:?}");
 }
+
+fn crash_at(point: Option<&'static str>) {
+    super::super::rotate::CRASH_AT.with(|c| *c.borrow_mut() = point);
+}
+
+fn next_files(b: &super::tests::Mac) -> (bool, bool) {
+    (b.dir.0.join("worker/worker.seed.next").exists(), b.dir.0.join("worker/worker.enroll.next").exists())
+}
+
+/// Review r1 S1: the rotation's journal step (retire, the pin rewritten,
+/// its drain kept) is one transaction. A crash between the pin's delete
+/// and its rewrite leaves the old pin whole and both files, and the next
+/// boot finishes the rotation by sending it again. A crash after that
+/// transaction and before the key's rename leaves the pin raised and the
+/// next key in `worker.seed.next`: the next boot finishes it with nothing
+/// sent.
+#[tokio::test]
+async fn r1_s1_a_crash_in_the_rotations_journal_step_leaves_the_old_pin_whole() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let (_d, a, mut b, pin) = pair("r1-s1").await;
+    let old = b.w.signer.keyid();
+    let p = b.w.prepare_rotation(None, &rotate_code(&a, "mbp")).unwrap();
+    crash_at(Some("pin.forgotten"));
+    let r = b.w.finish_rotation().await;
+    crash_at(None);
+    assert!(r.is_err(), "the crash: {r:?}");
+    let now = b.w.pins().unwrap();
+    assert_eq!(now, vec![pin.clone()], "the old pin, whole");
+    assert_eq!((b.w.signer.keyid(), next_files(&b)), (old.clone(), (true, true)), "the old key, and both files");
+    assert_eq!(key_there(&a, pin.worker), p.enroll.key, "committed there");
+    b.restart_worker().await;
+    b.until("the boot finishes the rotation", || b.w.rotation_pending().is_none() && b.w.signer.keyid() == p.enroll.key).await;
+    assert_eq!(b.w.pins().unwrap()[0].enrollment, 2);
+    b.until("mbp registers its new enrollment", || a.worker_row(pin.worker).2.is_some()).await;
+    // A crash after the journal's commit, before the key's rename.
+    let p2 = b.w.prepare_rotation(None, &rotate_code(&a, "mbp")).unwrap();
+    crash_at(Some("pin.raised"));
+    let r = b.w.finish_rotation().await;
+    crash_at(None);
+    assert!(r.is_err(), "{r:?}");
+    assert_eq!(b.w.pins().unwrap()[0].enrollment, 3, "raised in the journal");
+    assert_eq!((b.w.signer.keyid(), next_files(&b)), (p.enroll.key.clone(), (true, true)), "the key not swapped yet");
+    b.restart_worker().await;
+    b.until("the boot finishes it", || b.w.rotation_pending().is_none() && b.w.signer.keyid() == p2.enroll.key).await;
+    assert_eq!(next_files(&b), (false, false));
+    let seed = std::fs::read_to_string(b.dir.0.join("worker/worker.seed")).unwrap();
+    assert_eq!(super::super::rotate::tests::key_of_seed(&seed), p2.enroll.key, "worker.seed holds the new key");
+    b.until("mbp registers enrollment 3", || a.worker_row(pin.worker).1 == 3 && a.worker_row(pin.worker).2.is_some()).await;
+}
+
+/// Review r1 S2 (the reviewer's probes): two finishers at once give one
+/// `Rotated` and one `Idle`; a late apply that read the pin before the
+/// first applied retires nothing of the new enrollment's.
+#[tokio::test]
+async fn r1_s2_one_finisher_at_a_time_and_a_stale_apply_retires_nothing() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let (_d, a, b, pin) = pair("r1-s2").await;
+    let p = b.w.prepare_rotation(None, &rotate_code(&a, "mbp")).unwrap();
+    let (x, y) = tokio::join!(b.w.finish_rotation(), b.w.finish_rotation());
+    let (x, y) = (x.unwrap(), y.unwrap());
+    let rotated = [&x, &y].iter().filter(|s| matches!(s, Sent::Rotated(_))).count();
+    let idle = [&x, &y].iter().filter(|s| matches!(s, Sent::Idle)).count();
+    assert_eq!((rotated, idle), (1, 1), "{x:?} / {y:?}");
+    // The new enrollment journals a command.
+    let cmd = wire::WireCommand {
+        cmd_seq: 999,
+        command: crate::execution::ids::CommandId(cs::new_id()),
+        lane: Lane::Control,
+        attempt: None,
+        expected_revision: None,
+        body: wire::Command::Undrain,
+    };
+    b.w.tx(|t| t.put_command(pin.control, &cmd, "accepted")).unwrap();
+    // A late finisher that read the pin at enrollment 1 applies the same Enrolled.
+    let e = crate::control::enroll::enroll(&a.shared, &p.enroll).unwrap();
+    let raised = b.w.apply_rotation(&pin, &e, None, &b.dir.0.join("worker/worker.seed.next")).unwrap();
+    assert_eq!(raised.enrollment, 2);
+    assert!(b.w.read(|t| t.command(pin.control, &cmd)).unwrap().is_some(), "the new enrollment's command stays");
+}
+
+/// Review r1 N1 and N2: the finisher stops (1) when its pin is stopped,
+/// dropping the rotation; (2) on a 403 signed for an enrollment it can't
+/// check (its control plane moved on), keeping the files and saying so in
+/// `wh worker status`; (3) after `MAX_REJECTED` signed refusals in a row
+/// that aren't 403 or 429. A next key with no Enroll beside it goes at
+/// boot.
+#[tokio::test]
+async fn r1_n1_the_finisher_stops_and_n2_a_lone_next_key_goes_at_boot() {
+    use super::super::rotate::MAX_REJECTED;
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let (_d, a, mut b, pin) = pair("r1-n1").await;
+    // (3) A signed 400, again and again.
+    let p = b.w.prepare_rotation(None, &rotate_code(&a, "mbp")).unwrap();
+    let path = b.dir.0.join("worker/worker.enroll.next");
+    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    v["enroll"]["v"] = json!(2);
+    std::fs::write(&path, v.to_string()).unwrap();
+    for i in 1..MAX_REJECTED {
+        let s = b.w.finish_rotation().await.unwrap();
+        assert!(matches!(s, Sent::Rejected(400, _)), "{i}: {s:?}");
+    }
+    let s = b.w.finish_rotation().await.unwrap();
+    assert!(matches!(s, Sent::Stopped(_)), "{s:?}");
+    assert_eq!(next_files(&b), (true, true), "kept for the owner");
+    assert!(b.w.status().unwrap()["rotation"]["stopped"].is_string());
+    std::fs::remove_file(&path).unwrap();
+    std::fs::remove_file(b.dir.0.join("worker/worker.seed.next")).unwrap();
+    a.shared.lock().store.write(|tx| Ok(tx.conn().execute("UPDATE exec_invites SET expires_at = '2026-01-01T00:00:00.000Z' WHERE used_at IS NULL", [])?)).unwrap();
+    // (2) A 403 signed for an enrollment it doesn't hold.
+    let _p = b.w.prepare_rotation(None, &rotate_code(&a, "mbp")).unwrap();
+    assert!(b.w.status().unwrap()["rotation"]["stopped"].is_null(), "a new rotation clears the note");
+    a.shared.lock().store.write(|tx| Ok(tx.conn().execute("UPDATE exec_workers SET enrollment = enrollment + 5 WHERE worker_id = ?1", [pin.worker.hex()])?)).unwrap();
+    let s = b.w.finish_rotation().await.unwrap();
+    assert!(matches!(s, Sent::Stopped(_)), "{s:?}");
+    assert_eq!(next_files(&b), (true, true));
+    a.shared.lock().store.write(|tx| Ok(tx.conn().execute("UPDATE exec_workers SET enrollment = enrollment - 5 WHERE worker_id = ?1", [pin.worker.hex()])?)).unwrap();
+    // (1) Its pin stopped: dropped.
+    assert!(b.w.stop_pin(&pin, "revoked: lost"));
+    let s = b.w.finish_rotation().await.unwrap();
+    assert!(matches!(s, Sent::Refused(_)), "{s:?}");
+    assert_eq!(next_files(&b), (false, false));
+    let _ = p;
+    // N2: a next key with no Enroll beside it goes at boot.
+    std::fs::write(b.dir.0.join("worker/worker.seed.next"), "00\n").unwrap();
+    b.restart_worker().await;
+    b.until("the lone next key goes", || next_files(&b) == (false, false)).await;
+}
+
+/// Review r1 N3: the hub's own control plane takes the new key before the
+/// signer swaps to it, at a rotation and at `leave --new-key`, so no
+/// tracker receipt names the old enrollment with the new key.
+#[tokio::test]
+async fn r1_n3_the_hub_takes_the_new_key_before_the_signer_swaps() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let (_d, a, b, pin) = pair("r1-n3").await;
+    let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+    let s = seen.clone();
+    *lock(&b.w.remote.rekey_hook) = Some(Arc::new(move |w: &Worker, key: &str| lock(&s).push((w.signer.keyid(), key.to_string()))));
+    let old = b.w.signer.keyid();
+    let sent = b.w.rotate(None, &rotate_code(&a, "mbp")).await.unwrap();
+    assert!(matches!(sent, Sent::Rotated(_)), "{sent:?}");
+    let new = b.w.signer.keyid();
+    assert_eq!(lock(&seen).clone(), vec![(old, new.clone())], "called with the new key while the old one still signed");
+    b.w.leave_with(Some(pin.control), true).unwrap();
+    let newer = b.w.signer.keyid();
+    assert_eq!(lock(&seen)[1], (new, newer));
+}
+
+/// Review r1 S5: `wh worker enroll` is refused while a rotation is
+/// finishing, saying so, and its code isn't spent.
+#[tokio::test]
+async fn r1_s5_no_enrollment_while_a_rotation_is_finishing() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let (_d, a, b, _pin) = pair("r1-s5").await;
+    b.w.prepare_rotation(None, &rotate_code(&a, "mbp")).unwrap();
+    let req: crate::control::enroll::InviteRequest = serde_json::from_value(json!({ "label": "mbp2" })).unwrap();
+    let code = crate::control::enroll::invite(&a.shared, req).unwrap().code;
+    let e = b.w.enroll(&a.url(), &code, Some("mbp2"), None).await.unwrap_err();
+    assert!(format!("{e:#}").contains("rotation"), "{e:#}");
+    let unused: i64 = a.shared.lock().store.conn().query_row("SELECT COUNT(*) FROM exec_invites WHERE label = 'mbp2' AND used_at IS NULL", [], |r| r.get(0)).unwrap();
+    assert_eq!(unused, 1, "the code is still good");
+}

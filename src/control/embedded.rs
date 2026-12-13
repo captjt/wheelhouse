@@ -76,13 +76,19 @@ pub fn install(shared: &Shared, w: &Worker) -> Result<()> {
 /// a rotation (§19.4, r2-N1), so its receipts are checked by the key of
 /// their own enrollment from now on.
 pub fn rekeyed(shared: &Shared, w: &Worker) -> Result<()> {
+    rekeyed_to(shared, w, &w.signer.keyid())
+}
+
+/// `rekeyed` with the key the worker is about to sign with: called before
+/// its signer swaps, so no tracker receipt names the old enrollment with
+/// the new key (review r1 N3). The same key again changes nothing.
+pub fn rekeyed_to(shared: &Shared, w: &Worker, key: &str) -> Result<()> {
     let mut core = shared.lock();
     if core.runs.worker.as_ref().is_none_or(|x| x.worker != w.worker) {
         return Ok(());
     }
-    let key = w.signer.keyid();
     let at = crate::time::now_ms();
-    let moved = core.store.write(|tx| rekey(tx.conn(), w.worker, &key, &at))?;
+    let moved = core.store.write(|tx| rekey(tx.conn(), w.worker, key, &at))?;
     if moved {
         core.runs.wake();
         say!("runs: this hub's own worker has a new key (enrollment raised)");

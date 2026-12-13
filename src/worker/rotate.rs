@@ -58,10 +58,46 @@ pub struct Pending {
 pub enum Sent {
     /// Applied: the worker signs with the new key at the new enrollment.
     Rotated(Pin),
+    /// Nothing under way: another finisher applied it already, or it was
+    /// dropped (review r1 S2).
+    Idle,
     /// Refused for good: the rotation never committed, and the old key stays.
     Refused(String),
     /// No answer to act on: the same `Enroll` goes again later.
     Later(String),
+    /// A signed refusal other than a 403 or a 429 (a 400, say): sent again,
+    /// at most `MAX_REJECTED` times in a row (review r1 N1).
+    Rejected(u16, String),
+    /// The finisher stops, its files kept for an owner, said in `wh worker
+    /// status`: a refusal signed for an enrollment it can't check, or too
+    /// many `Rejected` in a row (review r1 N1).
+    Stopped(String),
+}
+
+/// Signed refusals other than 403 and 429 in a row before the finisher
+/// stops (review r1 N1).
+pub const MAX_REJECTED: u32 = 10;
+
+/// The hub's own control plane taking this worker's next key (its rekey,
+/// r2-N1), called with that key's ID before the signer swaps to it, so no
+/// receipt the tracker signs names the old enrollment with the new key
+/// (review r1 N3). `run_installed` sets it.
+pub type Rekeyed = std::sync::Arc<dyn Fn(&Worker, &str) + Send + Sync>;
+
+#[cfg(test)]
+thread_local! {
+    /// A test's crash, by its point's name: that step fails, as a process
+    /// killed there would leave it (review r1 S1).
+    pub static CRASH_AT: std::cell::RefCell<Option<&'static str>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Fails at `point` when a test asked for a crash there.
+#[cfg(test)]
+pub fn crash_point(point: &'static str) -> Result<()> {
+    if CRASH_AT.with(|c| *c.borrow() == Some(point)) {
+        bail!("a crash at {point} (a test's)");
+    }
+    Ok(())
 }
 
 fn write_0600(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -95,8 +131,9 @@ impl Worker {
     /// more than one control plane is pinned (one key serves every pin, so
     /// the others would lose it), and while a rotation is under way.
     pub async fn rotate(&self, control: Option<ControlId>, code: &str) -> Result<Sent> {
+        let _one = self.remote.rotating.lock().await;
         self.prepare_rotation(control, code)?;
-        self.finish_rotation().await
+        self.finish_locked().await
     }
 
     /// §19.4 step 2 up to the send: the next key in `worker.seed.next` and
@@ -134,38 +171,50 @@ impl Worker {
         let req = Enroll { v: 1, code, kind: EnrollKind::Host, key: next.keyid(), label: pin.label.clone(), capabilities: Some(self.capabilities()), prior: Some(prior) };
         let pending = Pending { control: pin.control, endpoint: pin.endpoint.clone(), enroll: req };
         write_0600(&dir.join(ENROLL_NEXT), &serde_json::to_vec(&pending)?)?;
+        *self.remote.rotation_note.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.remote.rejected.store(0, std::sync::atomic::Ordering::SeqCst);
         say!("worker: rotating its key with {} ({})", pin.name(), pin.endpoint);
         Ok(pending)
     }
 
     /// Send the kept `Enroll` once, and act on its answer (§19.4 step 4,
-    /// r2-call5). Nothing pending: `Later` with nothing to do is never
-    /// returned; it's `Refused` saying so.
+    /// r2-call5). One finisher at a time (review r1 S2): the run loop's and
+    /// the owner's route take turns, and the second finds it `Idle`.
     pub async fn finish_rotation(&self) -> Result<Sent> {
+        let _one = self.remote.rotating.lock().await;
+        self.finish_locked().await
+    }
+
+    async fn finish_locked(&self) -> Result<Sent> {
         let dir = self.key_dir()?;
         let (seed_path, enroll_path) = (dir.join(SEED_NEXT), dir.join(ENROLL_NEXT));
         let Some(pending) = self.rotation_pending() else {
             // A next key never sent (the Enroll wasn't written): nothing to finish.
             let _ = std::fs::remove_file(&seed_path);
-            return Ok(Sent::Refused("no rotation is under way".into()));
+            return Ok(Sent::Idle);
         };
         let Some(pin) = self.pins()?.into_iter().find(|p| p.control == pending.control) else {
             self.drop_rotation();
             return Ok(Sent::Refused(format!("this worker isn't enrolled with {} any more", pending.control)));
         };
+        // A pin its control plane stopped (revoked, not enrolled) can't take
+        // a rotation: it goes, and the old key stays (review r1 N1).
+        if let Some(why) = &pin.stopped {
+            self.drop_rotation();
+            return Ok(Sent::Refused(format!("{} stopped this worker ({why}): the rotation can't finish there", pin.endpoint)));
+        }
         let Some(prior) = pending.enroll.prior.clone() else {
             self.drop_rotation();
             return Ok(Sent::Refused("the kept Enroll isn't a rotation".into()));
         };
-        // Applied already (the seed renamed, the pin raised): only the file is left.
-        if pin.enrollment > prior.enrollment && self.signer.keyid() == pending.enroll.key {
-            let _ = std::fs::remove_file(&enroll_path);
-            return Ok(Sent::Rotated(pin));
-        }
         let next = match std::fs::read_to_string(&seed_path) {
             Ok(t) => Some(seed_key(&t)?),
             // Renamed over worker.seed before a crash: the signer has it already.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && self.signer.keyid() == pending.enroll.key => None,
+            Err(_) if pin.enrollment > prior.enrollment => {
+                // Raised, and its key lost: nothing here can finish it.
+                return Ok(self.stop_rotation("the pin was raised, but the next key is gone: revoke this worker there, invite it and enroll it again"));
+            }
             Err(_) => {
                 self.drop_rotation();
                 return Ok(Sent::Refused("the next key is gone: the rotation can't finish, and the old key stays".into()));
@@ -174,6 +223,14 @@ impl Worker {
         if next.as_ref().is_some_and(|k| k.keyid() != pending.enroll.key) {
             self.drop_rotation();
             return Ok(Sent::Refused("the next key isn't the one the kept Enroll names".into()));
+        }
+        // Raised already (a verified Enrolled was applied in the journal,
+        // and a crash came before the key's rename or swap): finished
+        // here, with nothing sent (review r1 S1).
+        if pin.enrollment > prior.enrollment {
+            let pin = self.apply_key(&pin, next, &seed_path)?;
+            let _ = std::fs::remove_file(&enroll_path);
+            return Ok(Sent::Rotated(pin));
         }
         let answer = match self.send_rotation(&pending, &pin).await {
             Ok(e) => e,
@@ -187,8 +244,25 @@ impl Worker {
                 say!("worker: {} refused the rotation ({why}): the old key stays", pin.endpoint);
                 return Ok(Sent::Refused(why));
             }
+            // Signed for an enrollment this worker can't check: its control
+            // plane moved on. It may be a forgery on the path, so nothing is
+            // dropped; the owner decides (review r1 N1).
+            Err(r) if r.status == 403 && r.signed && !r.verified => {
+                return Ok(self.stop_rotation(&format!(
+                    "{} refused the rotation, signed for an enrollment this worker doesn't hold: revoke it there, or delete {ENROLL_NEXT} and {SEED_NEXT} here",
+                    pin.endpoint
+                )));
+            }
+            Err(r) if r.verified && (400..500).contains(&r.status) && r.status != 429 => {
+                let n = self.remote.rejected.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                if n >= MAX_REJECTED {
+                    return Ok(self.stop_rotation(&format!("{} refused the rotation {n} times ({r}): it isn't sent again until the worker restarts", pin.endpoint)));
+                }
+                return Ok(Sent::Rejected(r.status, r.to_string()));
+            }
             Err(r) => return Ok(Sent::Later(r.to_string())),
         };
+        self.remote.rejected.store(0, std::sync::atomic::Ordering::SeqCst);
         // V14h: the reply is the pinned control key's, to this Enroll, for this worker.
         let checks = e.control == pin.control
             && e.worker == pin.worker
@@ -198,10 +272,23 @@ impl Worker {
         if !checks {
             return Ok(Sent::Later("an Enrolled that doesn't verify against the pin: not applied".into()));
         }
+        // The hub's own control plane takes the new key first (review r1 N3).
+        let hook = self.remote.rekey_hook.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(h) = hook {
+            h(self, &pending.enroll.key);
+        }
         let pin = self.apply_rotation(&pin, &e, next, &seed_path)?;
         let _ = std::fs::remove_file(&enroll_path);
         say!("worker: rotated its key with {}: enrollment {}", pin.endpoint, pin.enrollment);
         Ok(Sent::Rotated(pin))
+    }
+
+    /// The finisher stops here: said in the log and in `wh worker status`,
+    /// its files kept.
+    fn stop_rotation(&self, why: &str) -> Sent {
+        say!("worker: the rotation stops: {why}");
+        *self.remote.rotation_note.lock().unwrap_or_else(|e| e.into_inner()) = Some(why.to_string());
+        Sent::Stopped(why.to_string())
     }
 
     /// The rotation's Enroll, signed as the old key's request so a refusal
@@ -226,6 +313,7 @@ impl Worker {
             return Ok(serde_json::from_slice::<Enrolled>(&bytes).map_err(|_| Refused::unsigned(status.as_u16(), &bytes)));
         }
         let mut r = Refused::unsigned(status.as_u16(), &bytes);
+        r.signed = headers.contains_key("x-wh-control-sig");
         r.verified = headers.get("x-wh-control-sig").and_then(|v| v.to_str().ok()).is_some_and(|sig| {
             // At the enrollment it had, the one after it, or none (V14e).
             [pin.enrollment, pin.enrollment + 1, 0].iter().any(|&n| {
@@ -236,30 +324,81 @@ impl Worker {
         Ok(Err(r))
     }
 
-    /// §19.4 step 4: the new key in `worker.seed` and the signer, the old
-    /// enrollment retired (V14c), the pin raised, in one journal call. The
-    /// link starts again on the new pin.
-    fn apply_rotation(&self, pin: &Pin, e: &Enrolled, next: Option<Key>, seed_path: &Path) -> Result<Pin> {
-        let raised = Pin { enrollment: e.enrollment, authority: e.authority.max(pin.authority), ..pin.clone() };
-        self.journal(|j| {
-            if let Some(k) = &next {
-                let dir = j.path().parent().ok_or_else(|| anyhow!("the journal has no folder"))?;
-                std::fs::rename(seed_path, dir.join("worker.seed")).context("putting the new key in worker.seed")?;
-                self.signer.replace(k.clone());
-            }
-            j.retire(pin.control, pin.enrollment)?;
-            // A drained worker stays drained through its rotation, as its
-            // row stays `draining` there: the pin's rewrite keeps the flag.
-            let flag = format!("control.{}.draining", pin.control);
-            let draining = j.meta(&flag)?;
-            raised.put(j)?;
-            if let Some(v) = draining {
-                j.set_meta(&flag, &v)?;
-            }
-            Ok(())
+    /// §19.4 step 4: the old enrollment retired (V14c), the pin raised and
+    /// its drain kept, in one journal transaction (review r1 S1); then the
+    /// new key in `worker.seed` and the signer. All under the journal's
+    /// lock, which a receipt's pin read and signature take too (S2). The
+    /// pin is read again under that lock: one at or above `e.enrollment`
+    /// was raised already, and nothing of the new enrollment's is retired
+    /// (S2). The link starts again on the new pin.
+    pub(crate) fn apply_rotation(&self, pin: &Pin, e: &Enrolled, next: Option<Key>, seed_path: &Path) -> Result<Pin> {
+        let raised = self.journal(|j| {
+            let now = Pin::all(j)?.into_iter().find(|p| p.control == pin.control).ok_or_else(|| anyhow!("{} isn't pinned here any more", pin.control))?;
+            let raised = if now.enrollment < e.enrollment {
+                let raised = Pin { enrollment: e.enrollment, authority: e.authority.max(now.authority), ..now.clone() };
+                j.tx(|t| {
+                    t.retire(now.control, now.enrollment)?;
+                    // A drained worker stays drained, as its row stays `draining` there.
+                    let flag = format!("control.{}.draining", now.control);
+                    let draining = t.meta(&flag)?;
+                    raised.put_in(t)?;
+                    if let Some(v) = draining {
+                        t.set_meta(&flag, &v)?;
+                    }
+                    Ok(())
+                })?;
+                raised
+            } else {
+                now
+            };
+            #[cfg(test)]
+            crash_point("pin.raised")?;
+            self.swap_key(j, next.as_ref(), seed_path)?;
+            Ok(raised)
         })?;
         self.links_changed(pin.control);
         Ok(raised)
+    }
+
+    /// A rotation whose pin was raised already: only its key's rename and
+    /// swap are left (a crash came between them and the journal's commit).
+    fn apply_key(&self, pin: &Pin, next: Option<Key>, seed_path: &Path) -> Result<Pin> {
+        if let Some(k) = &next {
+            let hook = self.remote.rekey_hook.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(h) = hook {
+                h(self, &k.keyid());
+            }
+        }
+        self.journal(|j| self.swap_key(j, next.as_ref(), seed_path))?;
+        self.links_changed(pin.control);
+        say!("worker: finished its rotation with {}: enrollment {}", pin.endpoint, pin.enrollment);
+        Ok(pin.clone())
+    }
+
+    /// `worker.seed.next` renamed over `worker.seed`, and the signer on the
+    /// new key, under the journal lock the caller holds.
+    fn swap_key(&self, j: &mut super::journal::Journal, next: Option<&Key>, seed_path: &Path) -> Result<()> {
+        let Some(k) = next else { return Ok(()) };
+        let dir = j.path().parent().ok_or_else(|| anyhow!("the journal has no folder"))?;
+        if seed_path.exists() {
+            std::fs::rename(seed_path, dir.join("worker.seed")).context("putting the new key in worker.seed")?;
+        }
+        self.signer.replace(k.clone());
+        Ok(())
+    }
+
+    /// At boot: a next key with no `Enroll` beside it was never sent, so it
+    /// goes (review r1 N2). One finisher's lock, so no rotation being
+    /// prepared loses its key.
+    pub async fn clean_rotation(&self) {
+        let _one = self.remote.rotating.lock().await;
+        if let Ok(dir) = self.key_dir()
+            && !dir.join(ENROLL_NEXT).exists()
+            && dir.join(SEED_NEXT).exists()
+        {
+            let _ = std::fs::remove_file(dir.join(SEED_NEXT));
+            say!("worker: a next key was made and never sent: it's gone, and the old key stays");
+        }
     }
 
     /// Forget a rotation that can't finish: both files go, the old key stays.
@@ -285,26 +424,16 @@ impl Worker {
     }
 }
 
-/// What runs once a rotation is applied: the hub's own control plane
-/// takes the new key (`control::embedded::rekeyed`).
-pub type Rekeyed = std::sync::Arc<dyn Fn(&Worker) + Send + Sync>;
-
 /// The finisher for a rotation sent and not answered: the same `Enroll`
-/// again with backoff (1 s, doubling to 30 s), until it's applied or
-/// refused for good (r2-call5). `rekeyed` runs after it's applied: the
-/// hub's own control plane takes the new key (§19.4's embedded rekey).
-pub async fn finish(w: Worker, rekeyed: Option<Rekeyed>) {
+/// again with backoff (1 s, doubling to 30 s), until it's applied, refused
+/// for good, or stopped (r2-call5, review r1 N1).
+pub async fn finish(w: Worker) {
     let mut backoff = Duration::from_secs(1);
     loop {
         match w.finish_rotation().await {
-            Ok(Sent::Rotated(_)) => {
-                if let Some(f) = &rekeyed {
-                    f(&w);
-                }
-                return;
-            }
-            Ok(Sent::Refused(_)) => return,
+            Ok(Sent::Rotated(_) | Sent::Idle | Sent::Refused(_) | Sent::Stopped(_)) => return,
             Ok(Sent::Later(why)) => say!("worker: the rotation's answer didn't come ({why}); it's sent again in {} s", backoff.as_secs()),
+            Ok(Sent::Rejected(status, why)) => say!("worker: the control plane refused the rotation ({status}: {why}); it's sent again in {} s", backoff.as_secs()),
             Err(e) => say!("worker: finishing the rotation: {e:#}; again in {} s", backoff.as_secs()),
         }
         tokio::time::sleep(backoff).await;
@@ -313,4 +442,4 @@ pub async fn finish(w: Worker, rekeyed: Option<Rekeyed>) {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

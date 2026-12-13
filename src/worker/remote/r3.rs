@@ -85,12 +85,12 @@ async fn r3_v14e_an_unsigned_wait_is_never_taken() {
 fn r3_v14e_a_signed_wait_is_at_most_a_minute() {
     let e: ApiError =
         serde_json::from_value(json!({ "code": "admission_pressure", "message": "wait", "retry": "later", "retry_after_ms": 3_600_000u64, "correlation": "00000000" })).unwrap();
-    let signed = Refused { status: 429, error: Some(e.clone()), refusal: None, verified: true };
+    let signed = Refused { status: 429, error: Some(e.clone()), refusal: None, verified: true, signed: true };
     assert_eq!(signed.retry_after(), Some(RETRY_AFTER_MAX));
     assert_eq!(RETRY_AFTER_MAX, Duration::from_secs(60));
-    let unsigned = Refused { status: 429, error: Some(e), refusal: None, verified: false };
+    let unsigned = Refused { status: 429, error: Some(e), refusal: None, verified: false, signed: false };
     assert_eq!(unsigned.retry_after(), None);
-    let final_unsigned = Refused { status: 401, error: None, refusal: Some("revoked".into()), verified: false };
+    let final_unsigned = Refused { status: 401, error: None, refusal: Some("revoked".into()), verified: false, signed: false };
     assert!(!final_unsigned.is_final());
 }
 

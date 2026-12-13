@@ -74,20 +74,38 @@ pub struct Pin {
 }
 
 impl Pin {
+    /// The pin, written whole in one journal transaction: none of its
+    /// keys is ever left half written (M3-E review r1 S1).
     pub(super) fn put(&self, j: &mut super::journal::Journal) -> Result<()> {
-        let p = format!("{META}{}.", self.control);
-        j.forget_meta(&p)?;
-        j.set_meta(&format!("{p}key"), &self.key)?;
-        j.set_meta(&format!("{p}worker_id"), &self.worker.hex())?;
-        j.set_meta(&format!("{p}enrollment"), &self.enrollment.to_string())?;
-        j.set_meta(&format!("{p}endpoint"), &self.endpoint)?;
-        j.set_meta(&format!("{p}label"), &self.label)?;
-        j.set_meta(&format!("{p}authority"), &self.authority.to_string())?;
+        j.tx(|t| self.put_in(t))
+    }
+
+    /// Its `control.<id>.` keys, forgotten, then written again, in the
+    /// caller's transaction.
+    pub(super) fn put_in(&self, t: &super::journal::Tx<'_>) -> Result<()> {
+        t.forget_meta(&self.prefix())?;
+        #[cfg(test)]
+        super::rotate::crash_point("pin.forgotten")?;
+        self.write_in(t)
+    }
+
+    fn prefix(&self) -> String {
+        format!("{META}{}.", self.control)
+    }
+
+    fn write_in(&self, t: &super::journal::Tx<'_>) -> Result<()> {
+        let p = self.prefix();
+        t.set_meta(&format!("{p}key"), &self.key)?;
+        t.set_meta(&format!("{p}worker_id"), &self.worker.hex())?;
+        t.set_meta(&format!("{p}enrollment"), &self.enrollment.to_string())?;
+        t.set_meta(&format!("{p}endpoint"), &self.endpoint)?;
+        t.set_meta(&format!("{p}label"), &self.label)?;
+        t.set_meta(&format!("{p}authority"), &self.authority.to_string())?;
         if let Some(s) = &self.stopped {
-            j.set_meta(&format!("{p}stopped"), s)?;
+            t.set_meta(&format!("{p}stopped"), s)?;
         }
         if let Some(n) = &self.node {
-            j.set_meta(&format!("{p}node"), n)?;
+            t.set_meta(&format!("{p}node"), n)?;
         }
         Ok(())
     }
@@ -163,6 +181,16 @@ pub struct Remotes {
     /// Each control plane's grant to this worker, as its last Welcome or
     /// reply carried it (§19.2): what an Offer is judged by.
     grants: Mutex<HashMap<ControlId, crate::execution::worker::Grant>>,
+    /// One rotation finisher at a time: the run loop's and the owner's
+    /// route take turns (§19.4; review r1 S2).
+    pub(super) rotating: tokio::sync::Mutex<()>,
+    /// Why the rotation's finisher stopped, for `wh worker status` (review r1 N1).
+    pub(super) rotation_note: Mutex<Option<String>>,
+    /// Signed refusals other than 403 and 429 in a row (review r1 N1).
+    pub(super) rejected: std::sync::atomic::AtomicU32,
+    /// The hub's own control plane taking a new key before the signer swaps
+    /// to it (`run_installed` sets it; review r1 N3).
+    pub(super) rekey_hook: Mutex<Option<super::rotate::Rekeyed>>,
     /// Whether each control plane is remote, as the journal says.
     known: Mutex<HashMap<ControlId, bool>>,
     /// Pins changed (an enrollment, a leave): `run` looks again.
@@ -364,6 +392,8 @@ pub struct Refused {
     pub error: Option<ApiError>,
     pub refusal: Option<String>,
     pub verified: bool,
+    /// It carried an `x-wh-control-sig`, whether or not it checked.
+    pub signed: bool,
 }
 
 /// The longest a refusal's `retry_after_ms` makes a worker wait (V14e).
@@ -379,7 +409,7 @@ impl Refused {
         let v: Option<Value> = serde_json::from_slice(body).ok();
         let error = v.as_ref().and_then(|v| serde_json::from_value(v["error"].clone()).ok());
         let refusal = v.as_ref().and_then(|v| v["refusal"].as_str().map(str::to_string));
-        Refused { status, error, refusal, verified: false }
+        Refused { status, error, refusal, verified: false, signed: false }
     }
 
     /// The control plane says this worker is done there: revoked, or not
@@ -455,6 +485,11 @@ impl Worker {
     /// to 4). A link starts for it at once.
     pub async fn enroll(&self, server: &str, code: &str, name: Option<&str>, own: Option<&Own>) -> Result<Pin> {
         let (_, fp) = enroll::check_code(code)?;
+        // A rotation finishing names this worker's next key: an enrollment
+        // now would pin the key that's about to go (review r1 S5).
+        if let Some(p) = self.rotation_pending() {
+            bail!("a key rotation with {} is finishing: enroll once it's done (wh worker status shows it). Nothing was sent, and the code is still good", p.endpoint);
+        }
         // V14h: a code for this hub's own control plane is refused here,
         // before it's sent, so it isn't spent.
         if own.and_then(|o| o.fingerprint.as_deref()) == Some(fp.as_str()) {
@@ -526,8 +561,10 @@ impl Worker {
         let node = theirs.and_then(|(n, _)| n);
         let pin = Pin { control: e.control, worker: e.worker, enrollment: e.enrollment, key: e.control_key, endpoint, label, authority: e.authority, stopped: None, node };
         self.journal(|j| {
-            j.retire(pin.control, retired)?;
-            pin.put(j)
+            j.tx(|t| {
+                t.retire(pin.control, retired)?;
+                pin.put_in(t)
+            })
         })?;
         lock(&self.remote.known).insert(pin.control, true);
         lock(&self.remote.links).remove(&pin.control);
@@ -580,9 +617,15 @@ impl Worker {
     }
 
     /// A new key for this worker, in `worker.seed`, signing from now on.
+    /// The hub's own control plane takes it before the signer swaps to it
+    /// (review r1 N3).
     fn new_key(&self) -> Result<String> {
         let key = self.journal(|j| j.new_key())?;
         let id = key.keyid();
+        let hook = lock(&self.remote.rekey_hook).clone();
+        if let Some(h) = hook {
+            h(self, &id);
+        }
         self.signer.replace(key);
         say!("worker: made a new key ({id}): enroll it as a machine of its own");
         Ok(id)
@@ -633,7 +676,12 @@ impl Worker {
             out.push(v);
         }
         let live = self.read(|t| Ok(super::open_launches(t)?.len()))?;
-        Ok(json!({ "worker": self.worker, "key": self.signer.keyid(), "boot": self.boot, "live": live, "controls": out }))
+        // A rotation under way, and why its finisher stopped (review r1 N1).
+        let rotation = json!({
+            "pending": self.rotation_pending().map(|p| p.endpoint),
+            "stopped": lock(&self.remote.rotation_note).clone(),
+        });
+        Ok(json!({ "worker": self.worker, "key": self.signer.keyid(), "boot": self.boot, "live": live, "controls": out, "rotation": rotation }))
     }
 }
 
@@ -670,6 +718,7 @@ impl RemoteLink {
         let bytes = res.bytes().await?;
         if !status.is_success() {
             let mut r = Refused::of(status.as_u16(), &bytes);
+            r.signed = headers.contains_key("x-wh-control-sig");
             r.verified = headers.get("x-wh-control-sig").and_then(|v| v.to_str().ok()).is_some_and(|sig| self.refusal_signed(status.as_u16(), &bytes, &request_sig, sig));
             return Err(r.into());
         }
@@ -765,37 +814,38 @@ impl ControlLink for RemoteLink {
     }
 }
 
-/// `run` for the worker `wh serve` booted, if it booted one. A rotation it
-/// finishes is this hub's own control plane's new key too (r2-N1).
+/// `run` for the worker `wh serve` booted, if it booted one. A new key it
+/// takes (a rotation, or `leave --new-key`) is this hub's own control
+/// plane's too, taken before the signer swaps to it (r2-N1, review r1 N3).
 pub async fn run_installed(shared: crate::hub::Shared) {
     if let Some(w) = super::installed() {
-        let rekeyed: super::rotate::Rekeyed = Arc::new(move |w: &Worker| {
-            if let Err(e) = crate::control::embedded::rekeyed(&shared, w) {
+        let rekeyed: super::rotate::Rekeyed = Arc::new(move |w: &Worker, key: &str| {
+            if let Err(e) = crate::control::embedded::rekeyed_to(&shared, w, key) {
                 say!("worker: this hub's control plane didn't take the new key: {e:#}");
             }
         });
-        run_with(w, Some(rekeyed)).await
+        *lock(&w.remote.rekey_hook) = Some(rekeyed);
+        run(w).await
     }
 }
 
 /// The worker's remote links, supervised in `serve`: one per pin, started
 /// when it's pinned and stopped when it's left. A link whose Register is
-/// refused 401 (revoked, or the worker enrolled again elsewhere) stops.
+/// refused 401 (revoked, or the worker enrolled again elsewhere) stops. A
+/// rotation sent and not answered (at boot, or after a failure) is sent
+/// again until it is, by its own task (§19.4, r2-call5); a next key never
+/// sent goes at boot (review r1 N2).
 pub async fn run(w: Worker) {
-    run_with(w, None).await
-}
-
-/// `run`, and a rotation sent and not answered (at boot, or after a
-/// failure) sent again until it is, by its own task (§19.4, r2-call5).
-pub async fn run_with(w: Worker, rekeyed: Option<super::rotate::Rekeyed>) {
     hint_routing(&w);
+    w.clean_rotation().await;
     let mut running = Running::default();
     // Stopped with the links when this is (a task aborted drops it).
     let mut finisher = Finisher(None);
     let running = &mut running.0;
     loop {
-        if w.rotation_pending().is_some() && finisher.0.as_ref().is_none_or(|h| h.is_finished()) {
-            finisher.0 = Some(tokio::spawn(super::rotate::finish(w.clone(), rekeyed.clone())));
+        let stopped = lock(&w.remote.rotation_note).is_some();
+        if !stopped && w.rotation_pending().is_some() && finisher.0.as_ref().is_none_or(|h| h.is_finished()) {
+            finisher.0 = Some(tokio::spawn(super::rotate::finish(w.clone())));
         }
         let changed = w.remote.changed.notified();
         let pins = match w.pins() {
@@ -1164,7 +1214,9 @@ async fn rotate_route(State(shared): State<crate::hub::Shared>, axum::Json(b): a
             axum::Json(json!({ "rotated": true, "pin": pin, "key": w.signer.keyid() })).into_response()
         }
         Ok(super::rotate::Sent::Refused(why)) => fail(StatusCode::FORBIDDEN, format!("The control plane refused the rotation ({why}): this worker keeps its key")),
-        Ok(super::rotate::Sent::Later(why)) => {
+        Ok(super::rotate::Sent::Stopped(why)) => fail(StatusCode::CONFLICT, format!("The rotation stopped: {why}")),
+        Ok(super::rotate::Sent::Idle) => fail(StatusCode::CONFLICT, "No rotation is under way"),
+        Ok(super::rotate::Sent::Later(why) | super::rotate::Sent::Rejected(_, why)) => {
             // The run loop's finisher sends it again until it's answered.
             w.remote.changed.notify_waiters();
             (StatusCode::ACCEPTED, axum::Json(json!({ "rotated": false, "pending": true, "why": crate::runtime::redact_secrets(&why) }))).into_response()

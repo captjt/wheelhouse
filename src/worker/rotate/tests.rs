@@ -10,3 +10,8 @@ fn a_seed_reads_back_as_its_key() {
     assert_eq!(k.keyid(), Key::from_seed("worker", &seed).unwrap().keyid());
     assert!(seed_key("not hex").is_err());
 }
+
+/// A worker seed file's key, as `worker.seed` holds it.
+pub(crate) fn key_of_seed(text: &str) -> String {
+    seed_key(text).unwrap().keyid()
+}
