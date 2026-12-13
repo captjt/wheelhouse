@@ -53,6 +53,12 @@ impl Connected<axum::serve::IncomingStream<'_, tokio::net::UnixListener>> for Pe
     }
 }
 
+/// Marks a request that came on the socket, apart from how it's served: a
+/// prompt's answer on the socket with no [`Peer`] to read is refused, so a
+/// socket served without one fails closed, never open.
+#[derive(Clone, Copy, Debug)]
+pub struct OnSocket;
+
 /// Serve `app` on the socket, each request knowing its peer.
 pub async fn serve(listener: tokio::net::UnixListener, app: Router) -> std::io::Result<()> {
     axum::serve(listener, app.into_make_service_with_connect_info::<Peer>()).await
@@ -168,12 +174,16 @@ pub async fn no_agent_answers(State(shared): State<Shared>, req: Request, next: 
     if !answers_a_prompt(req.method(), req.uri().path()) {
         return next.run(req).await;
     }
-    // The tailnet and loopback listeners can't tell which process is
-    // calling: they stay as they are (see the module's notes).
+    let path = req.uri().path().to_string();
+    let on_socket = req.extensions().get::<OnSocket>().is_some();
     let Some(ConnectInfo(peer)) = req.extensions().get::<ConnectInfo<Peer>>().copied() else {
+        if on_socket {
+            return refuse(&path, "Wheelhouse can't tell which process is asking on its socket, so it doesn't take this answer from it: answer in the app.");
+        }
+        // The tailnet and loopback listeners can't tell which process is
+        // calling: they stay as they are (see the module's notes).
         return next.run(req).await;
     };
-    let path = req.uri().path().to_string();
     let Some(pid) = peer.pid.and_then(|p| u32::try_from(p).ok()) else {
         return refuse(&path, "Wheelhouse can't tell which process is asking on its socket, so it doesn't take this answer from it: answer in the app.");
     };

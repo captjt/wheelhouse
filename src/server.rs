@@ -216,7 +216,9 @@ pub async fn serve(shared: Shared) -> Result<()> {
         Some(w) => app.clone().merge(crate::worker::local::router(w)),
         None => app.clone(),
     };
-    // Each request on the socket knows its peer (crate::peer).
+    // Each request on the socket knows its peer (crate::peer), and is
+    // marked as the socket's, so one served without a peer fails closed.
+    let unix_app = unix_app.layer(axum::Extension(crate::peer::OnSocket));
     let on_unix = async { crate::peer::serve(unix, unix_app).await.context("socket") };
     let on_http = async {
         let Some(addr) = http_addr() else { return std::future::pending::<Result<()>>().await };

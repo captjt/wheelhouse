@@ -165,6 +165,27 @@ async fn the_owners_call_from_a_terminal_goes_through() {
     assert_ne!(res.status().as_u16(), 403);
 }
 
+/// A request marked as the socket's with no peer to read (a socket served
+/// some other way) is refused, never let through.
+#[tokio::test]
+async fn the_socket_without_a_peer_fails_closed() {
+    use tower::ServiceExt;
+    let shared = Shared::new(crate::hub::test_core());
+    let app = crate::server::router(shared).layer(axum::Extension(OnSocket));
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/api/dockets/D-12/approve")
+        .header("host", "127.0.0.1:7500")
+        .header("x-wheelhouse", "1")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(seen()))
+        .unwrap();
+    let res = app.oneshot(req).await.unwrap();
+    assert_eq!(res.status().as_u16(), 403);
+    let b = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+    assert!(String::from_utf8_lossy(&b).contains("can't tell which process is asking"));
+}
+
 /// The agent pids: a tracked or agent pane's foreground process and its
 /// records' reporters, on this Mac only.
 #[test]
