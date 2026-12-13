@@ -632,7 +632,7 @@ fn hold(c: &rusqlite::Connection, r: &RunRow, code: ReasonCode, text: String, at
         return Ok(());
     }
     let mut next = r.clone();
-    next.queue = Some(Queue { code, text, since: at.to_string() });
+    next.queue = Some(Queue { code, text, since: at.to_string(), stage: None });
     cs::put_run(c, r, &next, at)?;
     Ok(())
 }
@@ -850,7 +850,7 @@ pub async fn until_bound(shared: &Shared, run: RunId, timeout: Duration) -> Boun
         if left.is_zero() {
             let core = shared.lock();
             return match cs::run(core.store.conn(), run) {
-                Ok(Some(r)) => Bound::Waiting { status: r.status, queue: r.queue.map(|q| QueueReason { code: q.code, text: q.text, since: q.since }) },
+                Ok(Some(r)) => Bound::Waiting { status: r.status, queue: r.queue.map(|q| QueueReason { code: q.code, text: q.text, since: q.since, stage: q.stage }) },
                 _ => Bound::Waiting { status: RunStatus::Queued, queue: None },
             };
         }

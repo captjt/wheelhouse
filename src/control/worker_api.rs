@@ -1291,7 +1291,7 @@ pub async fn exchange(shared: &Shared, who: &Authed, req: ExchangeRequest) -> st
         }
     };
     links.seen_now(who.worker);
-    let reply = ExchangeResponse { header: req.header.clone(), acks, commands: fill(commands, &tuning), need, snapshot_wanted };
+    let reply = ExchangeResponse { header: req.header.clone(), acks, commands: fill(commands, &tuning), need, snapshot_wanted, grant: None };
     let bytes = serde_json::to_vec(&reply).map_err(|e| Deny::from(unavailable("an exchange's reply", &e.into())))?;
     Ok((key, who.control, h.session, bytes))
 }

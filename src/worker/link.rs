@@ -108,7 +108,7 @@ impl Worker {
             runtimes: vec![self.rex.capability()],
             agents: vec![agent(AgentApp::ClaudeCode), agent(AgentApp::Codex), agent(AgentApp::Agy), agent(AgentApp::Pi)],
             tools: Default::default(),
-            workspace: WorkspaceCaps { folder: true, modes: Default::default(), local_clone: false, bundles: false },
+            workspace: WorkspaceCaps { folder: true, modes: Default::default(), local_clone: false, bundles: false, repos: Default::default() },
             limits: Limits { slots: u32::MAX, disk_free_mb: 0, max_bundle_mb: 0 },
             ephemeral: false,
         }

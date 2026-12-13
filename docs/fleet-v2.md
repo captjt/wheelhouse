@@ -454,6 +454,10 @@ pub struct RunState {
     pub current: Option<u32>,                // the attempt that counts now
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<Outcome>,            // once Ended
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,             // (M3) `exec_runs.project` (§18.2): who it competes with for its turn
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<Priority>,          // (M3) `exec_runs.priority`
     pub created_at: String,
     pub updated_at: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -465,6 +469,8 @@ pub struct QueueReason {
     pub code: ReasonCode,
     pub text: String,                        // display-safe: no other project's names
     pub since: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<Stage>,                // (M3) the stored reason's stage (§18.10), `exec_runs.queue_stage`
 }
 ```
 
@@ -622,6 +628,14 @@ pub enum ReasonCode {
     NotAdmitted, Contended,
     // round 4: V7 (what `step()` refuses with, M1-A r1), V8
     NoEdge, AmbiguousEdge, Stalled,
+    // M3: eligibility and placement (§18.3, §18.10)
+    WorkerDraining, WorkerQuarantined, WorkerUnreachable, NotInPool, GrantRole, GrantProject,
+    MissingFeature, OsMismatch, RuntimeUnavailable, NoSource, InteractiveReserve, PreparingFull,
+    PermitExhausted, FairShare, ProjectCap, Withdrawn, DeclinedHere,
+    // M3: why a candidate won (§18.4's placement note)
+    RepoCached, Origin, MostFree, HoldsLineage,
+    // M3: the event store (§21.6); `BelowFloor`, not "stale epoch" (M3r1 notes)
+    BelowFloor,
     #[serde(other)]
     Other,
 }
@@ -812,6 +826,9 @@ pub struct WorkspaceCaps {
     pub modes: BTreeSet<IsolationMode>,
     pub local_clone: bool,                    // has configured roots with clones of its own
     pub bundles: bool,                        // takes code in, and returns it, as git bundles
+    /// (M3) Each `owner/name` whose clone is configured on this Mac (§18.11).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub repos: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -831,8 +848,11 @@ pub struct Grant {
     pub roles: BTreeSet<RoleKind>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub pools: BTreeSet<String>,
-    pub max_slots: u32,
+    pub max_slots: u32,                       // 0 or u32::MAX: unlimited (M3r1-S6)
     pub trust: TrustClass,
+    /// (M3) Owner-set labels a run's `requires: ["label:<x>"]` matches (§19.3).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub labels: BTreeSet<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1247,6 +1267,9 @@ pub struct ExchangeResponse {
     pub need: Vec<Need>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub snapshot_wanted: bool,                // inventory gap: send a full snapshot next
+    /// (M3) The worker's grant, from the first reply after it changed until its next Register (§19.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant: Option<Grant>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -1543,6 +1566,9 @@ pub struct Settle {
     pub attempt: AttemptRef,
     pub outcome: Outcome,
     pub reason: ReasonCode,
+    /// (M3) What becomes of its workspace (§18.11, M3r1-S15); none: `released`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<WorkspaceDisposition>,
 }
 ```
 

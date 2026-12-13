@@ -855,7 +855,7 @@ fn api_pen_away() {
     id(&rows["exec_receipts"]["worker_id"], "worker_id", WorkerId::parse);
     let principal = s(&rows["exec_outbox"]["principal"], "principal");
     id(&Value::from(principal.strip_prefix("worker:").unwrap()), "principal", WorkerId::parse);
-    let settle = Command::Settle(Settle { attempt: r.attempt, outcome: end.outcome, reason: end.reason });
+    let settle = Command::Settle(Settle { attempt: r.attempt, outcome: end.outcome, reason: end.reason, workspace: None });
     assert_eq!(serde_json::to_value(&settle).unwrap()["type"], rows["exec_outbox"]["type"]);
     // Nothing is signed while the pen is away: the entries wait in order (V2).
     assert_eq!(first["record"], serde_json::json!([]));

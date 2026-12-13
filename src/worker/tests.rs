@@ -820,7 +820,7 @@ async fn the_link_applies_commands_once_and_resends_until_acked() {
                 if !sent_events && pending.is_empty() {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
-                Ok(ExchangeResponse { header, acks, commands: pending, need: vec![], snapshot_wanted: false })
+                Ok(ExchangeResponse { header, acks, commands: pending, need: vec![], snapshot_wanted: false, grant: None })
             })
         }
     }
@@ -853,7 +853,7 @@ async fn the_link_applies_commands_once_and_resends_until_acked() {
         lane: Lane::Control,
         attempt: Some(a),
         expected_revision: None,
-        body: Command::Settle(Settle { attempt: a, outcome: crate::execution::codes::Outcome::Exited, reason: ReasonCode::PaneClosed }),
+        body: Command::Settle(Settle { attempt: a, outcome: crate::execution::codes::Outcome::Exited, reason: ReasonCode::PaneClosed, workspace: None }),
     };
     let link = Arc::new(FakeLink { control: h.control, commands: Mutex::new(vec![offer, settle]), seen: Mutex::new(vec![]) });
     h.w.sweep(Pass::Boot).await;
@@ -1247,7 +1247,7 @@ impl super::link::ControlLink for R2Link {
             if idle {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            Ok(crate::execution::wire::ExchangeResponse { header, acks, commands: pending, need: vec![], snapshot_wanted: false })
+            Ok(crate::execution::wire::ExchangeResponse { header, acks, commands: pending, need: vec![], snapshot_wanted: false, grant: None })
         })
     }
 }

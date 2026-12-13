@@ -329,7 +329,7 @@ impl ControlLink for Embedded {
                 };
                 let done = !commands.is_empty() || !req.events.is_empty() || tokio::time::Instant::now() >= deadline;
                 if done {
-                    return Ok(ExchangeResponse { header: req.header.clone(), acks, commands, need, snapshot_wanted: false });
+                    return Ok(ExchangeResponse { header: req.header.clone(), acks, commands, need, snapshot_wanted: false, grant: None });
                 }
                 tokio::select! {
                     _ = notified => {}

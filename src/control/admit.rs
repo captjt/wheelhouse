@@ -155,7 +155,12 @@ pub fn apply(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &AttemptRow, 
             if rs.edge == tr::RunEdge::R4 {
                 r.status = RunStatus::Queued;
                 r.requeues += 1;
-                r.queue = Some(Queue { code: end.reason, text: format!("attempt {} ended before it started ({}): queued again", a.n, cs::word(&end.reason)), since: at.clone() });
+                r.queue = Some(Queue {
+                    code: end.reason,
+                    text: format!("attempt {} ended before it started ({}): queued again", a.n, cs::word(&end.reason)),
+                    since: at.clone(),
+                    stage: None,
+                });
                 r.outcome = None;
             } else {
                 r.status = RunStatus::Ended;
@@ -298,7 +303,7 @@ pub fn apply(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &AttemptRow, 
             && a.kind.dispatched()
             && let Some(w) = a.worker_id
         {
-            let body = Command::Settle(wire::Settle { attempt: me, outcome: end.outcome, reason: end.reason });
+            let body = Command::Settle(wire::Settle { attempt: me, outcome: end.outcome, reason: end.reason, workspace: None });
             cs::outbox_push(tx.conn(), &cs::worker_principal(w), Lane::Run, Some(me), Some(next.revision), body, &at)?;
         }
     }

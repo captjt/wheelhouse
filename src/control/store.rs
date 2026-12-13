@@ -496,9 +496,11 @@ impl RunRow {
             desired: self.desired,
             status: self.status,
             revision: self.revision,
-            queue: self.queue.as_ref().map(|q| QueueReason { code: q.code, text: q.text.clone(), since: q.since.clone() }),
+            queue: self.queue.as_ref().map(|q| QueueReason { code: q.code, text: q.text.clone(), since: q.since.clone(), stage: q.stage }),
             current: self.current_n,
             outcome: self.outcome,
+            project: None,
+            priority: None,
             created_at: self.created_at.clone(),
             updated_at: self.updated_at.clone(),
             attempts,
@@ -512,6 +514,8 @@ pub struct Queue {
     pub code: ReasonCode,
     pub text: String,
     pub since: String,
+    /// The stored reason's stage (§18.10), `exec_runs.queue_stage` (M3, r2-A2).
+    pub stage: Option<crate::execution::placement::Stage>,
 }
 
 /// The effective policy `exec_runs.policy` keeps (§7.1): what the
@@ -598,7 +602,7 @@ struct RawRun {
 impl RawRun {
     fn read(self) -> Result<RunRow> {
         let queue = match (self.queue_code, self.queue_text, self.queue_since) {
-            (Some(code), text, since) => Some(Queue { code: parse(&code)?, text: text.unwrap_or_default(), since: since.unwrap_or_default() }),
+            (Some(code), text, since) => Some(Queue { code: parse(&code)?, text: text.unwrap_or_default(), since: since.unwrap_or_default(), stage: None }),
             _ => None,
         };
         Ok(RunRow {
