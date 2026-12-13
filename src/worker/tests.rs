@@ -245,6 +245,28 @@ impl Harness {
         Started { a, binding, correlation }
     }
 
+    /// Offer and Prepare one attempt, with no Bind: its reservation held.
+    async fn start_held(&self, label: &str) -> AttemptRef {
+        let a = AttemptRef { run: RunId(random_id()), n: 1 };
+        let offer = OfferId(random_id());
+        let folder = self.work.to_string_lossy().into_owned();
+        self.apply(Command::Offer(Offer {
+            offer,
+            attempt: a,
+            spec_digest: crate::execution::ids::Digest::of(b"spec"),
+            docket: label.into(),
+            role: RoleSpec { kind: crate::execution::spec::RoleKind::Agent, instance: None, label: None, round: None },
+            agent: AgentProfile { app: crate::execution::spec::AgentApp::ClaudeCode, model: None, effort: None },
+            workspace: WorkspaceSpec::Folder { path: folder.clone() },
+            workspace_key: WorkspaceKey(format!("folder:{}:{folder}", self.w.worker)),
+            resources: Resources { slots: 1 },
+            ttl_ms: 30_000,
+        }))
+        .await;
+        self.apply(Command::Prepare(Prepare { offer, attempt: a, source: None, inputs: vec![], lease_ms: 120_000 })).await;
+        a
+    }
+
     async fn registered(&self, s: &Started) -> WrapperRegistration {
         self.until("the wrapper registers", || self.launch(s.binding).registered.is_some()).await;
         self.launch(s.binding).registered.unwrap()
@@ -466,14 +488,14 @@ async fn a_wrapper_killed_after_registering_is_gone() {
     assert_eq!(h.kinds(s.a).last().map(String::as_str), Some("activation_refused"));
 }
 
-/// M1-F finding (T05's `launch.intent`): the folder an attempt's Prepare
+/// M1-F's F2 (T05's `launch.intent`): the folder an attempt's Prepare
 /// checked is kept in memory only. After a restart, the next spawn's Bind
-/// (A8a, once §8.6 row 2 found the first not created) is refused "this
-/// worker has no prepared folder", so the run ends `not_started` where
-/// T05 wants a new spawn that runs. The folder is still in the launched
-/// reservation's workspace key.
+/// (A8a, once §8.6 row 2 found the first not created) was refused "this
+/// worker has no prepared folder", so the run ended `not_started` where
+/// T05 wants a new spawn that runs. The folder comes from the launched
+/// reservation's workspace key now, checked as Prepare checks it. A
+/// reservation no spawn was launched from still gives none.
 #[tokio::test]
-#[ignore = "M1-F finding: after a restart, a prepared attempt's next spawn has no folder and is never created"]
 async fn a_restarted_worker_creates_a_prepared_attempts_next_spawn() {
     let _lock = crate::settings::ENV_LOCK.lock().await;
     let h = Harness::new("spawn2", json!({}), |_| {}).await;
@@ -491,7 +513,7 @@ async fn a_restarted_worker_creates_a_prepared_attempts_next_spawn() {
         label: "D-31".into(),
         place: Place::Tab,
     };
-    w2.apply(h.control, &h.cmd(Command::Bind(bind))).await.unwrap();
+    w2.apply(h.control, &h.cmd(Command::Bind(bind.clone()))).await.unwrap();
     w2.until_created().await;
     let said: Vec<Value> = w2
         .journal(|j| j.unacked(h.control))
@@ -502,6 +524,24 @@ async fn a_restarted_worker_creates_a_prepared_attempts_next_spawn() {
         .collect();
     let last = said.last().unwrap();
     assert_ne!(last["type"], "not_created", "spawn 2 wasn't created: {last}");
+    let made = w2.read(|t| t.latest_launch(bind.binding)).unwrap().unwrap();
+    let block = made.block().expect("spawn 2 has its pane").to_string();
+    assert_eq!(h.world.block(&block).unwrap()["cwd"].as_str(), Some(h.work.to_string_lossy().as_ref()), "in the folder Prepare checked");
+
+    // A reservation held, never launched, gives no folder after a restart.
+    let held = h.start_held("D-32").await;
+    let w3 = Worker::open(&dir, h.w.settings.clone(), Arc::new(MirrorObserve(h.shared.clone())), super::rex::RexAdapter::open(super::rex::RexSetting::Cli)).unwrap();
+    let bind = Bind { attempt: held, binding: BindingId(random_id()), spawn: 1, correlation: CorrelationId(random_id()), label: "D-32".into(), ..bind };
+    w3.apply(h.control, &h.cmd(Command::Bind(bind))).await.unwrap();
+    let last: Value = w3
+        .journal(|j| j.unacked(h.control))
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.stream == crate::execution::wire::Stream::Attempt { attempt: held })
+        .filter_map(|e| serde_json::from_str(&e.bytes).ok())
+        .next_back()
+        .unwrap();
+    assert_eq!(last["type"], "not_created", "{last}");
 }
 
 /// P01 (M1-F): the create takes the session the mirror knows, with no

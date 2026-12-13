@@ -172,6 +172,21 @@ impl Worker {
         (2..).map(|i| format!("{base}-{i}")).find(|n| !taken.contains(n)).unwrap_or_else(|| base.to_string())
     }
 
+    /// After a restart, the folder of a reservation a spawn was launched
+    /// from (M1-F's F2): its workspace key, `folder:<this worker>:<path>`,
+    /// checked again as Prepare checks it (still a folder on this Mac).
+    /// Never a held one's (the new boot declines it, A3), nor another
+    /// worker's key.
+    fn launched_folder(&self, r: &Reservation) -> Option<String> {
+        if r.state != ReservationState::Launched {
+            return None;
+        }
+        let key = r.workspace.as_ref()?;
+        let path = key.0.strip_prefix(&format!("folder:{}:", self.worker))?;
+        let p = std::path::Path::new(path);
+        (p.is_absolute() && p.is_dir()).then(|| path.to_string())
+    }
+
     fn pending_names(&self) -> Result<Vec<String>> {
         Ok(self.mem(|m| m.names.values().cloned().collect()))
     }
@@ -180,9 +195,11 @@ impl Worker {
     /// then journal what Rex said (M0's three outcomes) and say it.
     async fn bind(&self, control: ControlId, cmd: &WireCommand, b: &Bind) -> Result<()> {
         let stream = Stream::Attempt { attempt: b.attempt };
-        // The folder Prepare checked. A restart since then lost it: nothing
-        // is created, which is definite (A8a, then A8).
-        let cwd = self.read(|t| Ok(t.reservation_of(control, b.attempt)?.map(|r| r.offer)))?.and_then(|o| self.mem(|m| m.spaces.get(&o).and_then(|s| s.1.clone())));
+        // The folder Prepare checked, kept in memory. After a restart, a
+        // launched reservation's own key names it (F2). With neither,
+        // nothing is created, which is definite (A8a, then A8).
+        let cwd =
+            self.read(|t| t.reservation_of(control, b.attempt))?.and_then(|r| self.mem(|m| m.spaces.get(&r.offer).and_then(|s| s.1.clone())).or_else(|| self.launched_folder(&r)));
         let fenced = self.read(|t| t.fenced(control, b.attempt))?;
         let label = self.pane_name(&b.session_label, &b.label);
         let wrong = self.tx(|t| {
